@@ -45,13 +45,19 @@ use cerulion_core::wire::MaxSliceLen;
 use iceoryx2::node::NodeBuilder;
 use iceoryx2::prelude::ServiceName;
 use iceoryx2::service::ipc_threadsafe::Service as CerService;
-use rmw_cerulion::ffi::{self, RMW_RET_ERROR, RMW_RET_OK};
+use rmw_cerulion::ffi::{self, RMW_RET_ERROR, RMW_RET_OK, RMW_RET_TIMEOUT};
 use rmw_cerulion::*;
 
 /// Set to "1" only on a spawned child, so a bare `-- --ignored` run does nothing.
 const ENV_CHILD: &str = "CER_RMW_GRAPH_XPROC_CHILD";
 /// Set to "1" on a child that installs [`PanicOnGraphReport`] before rmw init.
 const ENV_PANICKING_LOG: &str = "CER_RMW_GRAPH_XPROC_PANICKING_LOG";
+/// Set to "1" on a child that panics when `cerulion_core::transport::rmw_graph_registry`
+/// emits a degraded warning (fires after snapshot publish during `notify_change`).
+const ENV_PANIC_ON_CORE_GRAPH_WARN: &str = "CER_RMW_GRAPH_XPROC_PANIC_CORE_WARN";
+/// Set to "1" on a child that creates an incompatible `/__cerulion/rmw_graph/change`
+/// service BEFORE `rmw_init` / `rmw_create_node` opens the normal one.
+const ENV_HOLD_BAD_CHANGE_BEFORE_NODE: &str = "CER_RMW_GRAPH_XPROC_BAD_CHANGE_BEFORE_NODE";
 const ENV_PREINIT_SHARED_TRANSPORT: &str = "CER_RMW_GRAPH_XPROC_PREINIT_SHARED";
 const ENV_EXPECT_INIT_ERR: &str = "CER_RMW_GRAPH_XPROC_EXPECT_INIT_ERR";
 const CHILD_TEST: &str = "subprocess_child_rmw_process";
@@ -303,6 +309,31 @@ impl tracing::Subscriber for PanicOnGraphReport {
     fn exit(&self, _: &tracing::span::Id) {}
 }
 
+static CORE_GRAPH_WARN_PANICS: AtomicUsize = AtomicUsize::new(0);
+
+struct PanicOnCoreGraphWarn;
+
+impl tracing::Subscriber for PanicOnCoreGraphWarn {
+    fn enabled(&self, _: &tracing::Metadata<'_>) -> bool {
+        true
+    }
+    fn new_span(&self, _: &tracing::span::Attributes<'_>) -> tracing::span::Id {
+        tracing::span::Id::from_u64(1)
+    }
+    fn record(&self, _: &tracing::span::Id, _: &tracing::span::Record<'_>) {}
+    fn record_follows_from(&self, _: &tracing::span::Id, _: &tracing::span::Id) {}
+    fn event(&self, event: &tracing::Event<'_>) {
+        if event.metadata().target() == "cerulion_core::transport::rmw_graph_registry"
+            && *event.metadata().level() == tracing::Level::WARN
+        {
+            CORE_GRAPH_WARN_PANICS.fetch_add(1, Ordering::SeqCst);
+            panic!("injected host subscriber panic on rmw_graph_registry warn");
+        }
+    }
+    fn enter(&self, _: &tracing::span::Id) {}
+    fn exit(&self, _: &tracing::span::Id) {}
+}
+
 // =====================================================================
 // THE CHILD: one rmw process on the arm's isolated root.
 // =====================================================================
@@ -316,7 +347,59 @@ struct ChildState {
     natives: Vec<cerulion_core::transport::publisher::CerulionPublisher>,
     /// Every reader slot of the registry service, held by `hog`.
     held_slots: Vec<iceoryx2::port::subscriber::Subscriber<CerService, [u8], ()>>,
+    /// Incompatible change service kept alive for the child's lifetime when
+    /// `ENV_HOLD_BAD_CHANGE_BEFORE_NODE=1`.
+    _bad_change_service: Option<iceoryx2::service::port_factory::event::PortFactory<CerService>>,
     raw_node: Option<iceoryx2::node::Node<CerService>>,
+    /// In-flight background `rmw_wait` on this node's `graph_guard_condition`.
+    pending_wait: Option<std::thread::JoinHandle<String>>,
+}
+
+unsafe fn wait_graph_guard_once(
+    context: *mut ffi::rmw_context_t,
+    node: *mut ffi::rmw_node_t,
+    timeout_ms: u64,
+) -> String {
+    let graph_guard = rmw_node_get_graph_guard_condition(node);
+    assert!(!graph_guard.is_null(), "graph_guard_condition");
+    let wait_set = rmw_create_wait_set(context, 1);
+    assert!(!wait_set.is_null(), "rmw_create_wait_set");
+    let mut guard_ptrs = [(*graph_guard).data];
+    let mut guards = ffi::rmw_guard_conditions_t {
+        guard_condition_count: 1,
+        guard_conditions: guard_ptrs.as_mut_ptr(),
+    };
+    let timeout = ffi::rmw_time_t {
+        sec: timeout_ms / 1000,
+        nsec: (timeout_ms % 1000) * 1_000_000,
+    };
+    let started = Instant::now();
+    let ret = rmw_wait(
+        std::ptr::null_mut(),
+        &mut guards,
+        std::ptr::null_mut(),
+        std::ptr::null_mut(),
+        std::ptr::null_mut(),
+        wait_set,
+        &timeout,
+    );
+    let elapsed_ms = started.elapsed().as_millis();
+    assert_eq!(rmw_destroy_wait_set(wait_set), RMW_RET_OK);
+    if ret == RMW_RET_OK {
+        assert!(
+            !guard_ptrs[0].is_null(),
+            "RMW_RET_OK must leave graph_guard_condition non-null"
+        );
+        format!("woke:{elapsed_ms}")
+    } else if ret == RMW_RET_TIMEOUT {
+        assert!(
+            guard_ptrs[0].is_null(),
+            "RMW_RET_TIMEOUT must null out graph_guard_condition"
+        );
+        format!("timeout:{elapsed_ms}")
+    } else {
+        format!("err:{ret}")
+    }
 }
 
 impl ChildState {
@@ -505,7 +588,11 @@ impl ChildState {
                 for i in 0..info.size {
                     let record = &*info.info_array.add(i);
                     assert_eq!(record.endpoint_type, ffi::RMW_ENDPOINT_PUBLISHER);
-                    assert_eq!(CStr::from_ptr(record.node_name), c"graph_xproc_child");
+                    let node_name = CStr::from_ptr(record.node_name);
+                    assert!(
+                        node_name == c"graph_xproc_child" || node_name == c"graph_xproc_reinit",
+                        "unexpected node_name {node_name:?}"
+                    );
                     assert_eq!(CStr::from_ptr(record.node_namespace), c"/");
                     assert_eq!(record.qos_profile.history, qos.history);
                     let profile = record.qos_profile;
@@ -587,6 +674,7 @@ impl ChildState {
                 self.held_slots.clear();
                 "ok".into()
             }
+            ["core_warn_panics"] => CORE_GRAPH_WARN_PANICS.load(Ordering::SeqCst).to_string(),
             ["prefix"] => {
                 let rt = rmw_cerulion::runtime::runtime().expect("runtime");
                 rt.transport.iox_config().global.prefix.to_string()
@@ -634,6 +722,188 @@ impl ChildState {
                 assert_eq!(rmw_shutdown(self.context), RMW_RET_OK, "rmw_shutdown");
                 "ok".into()
             }
+            ["drain_graph_guard"] => {
+                let res = wait_graph_guard_once(self.context, self.node, 0);
+                if res.starts_with("woke:") {
+                    "fired".into()
+                } else if res.starts_with("timeout:") {
+                    "clear".into()
+                } else {
+                    res
+                }
+            }
+            ["guard_triggered"] => {
+                let graph_guard = rmw_node_get_graph_guard_condition(self.node);
+                assert!(!graph_guard.is_null(), "graph_guard_condition");
+                let state =
+                    &*((*graph_guard).data as *const rmw_cerulion::runtime::GuardConditionState);
+                if state.triggered.load(Ordering::Acquire) {
+                    "true".into()
+                } else {
+                    "false".into()
+                }
+            }
+            ["clear_guard_flag"] => {
+                let graph_guard = rmw_node_get_graph_guard_condition(self.node);
+                assert!(!graph_guard.is_null(), "graph_guard_condition");
+                let state =
+                    &*((*graph_guard).data as *const rmw_cerulion::runtime::GuardConditionState);
+                state.triggered.store(false, Ordering::Release);
+                if let Some(d) = &state.doorbell {
+                    d.drain();
+                }
+                "ok".into()
+            }
+            ["wait_graph_guard", timeout_ms] => {
+                let ms: u64 = timeout_ms.parse().expect("timeout_ms");
+                wait_graph_guard_once(self.context, self.node, ms)
+            }
+            ["start_wait_graph_guard", timeout_ms] => {
+                assert!(
+                    self.pending_wait.is_none(),
+                    "a background graph guard wait is already running"
+                );
+                let ms: u64 = timeout_ms.parse().expect("timeout_ms");
+                let ctx_addr = self.context as usize;
+                let node_addr = self.node as usize;
+                let baseline = rmw_cerulion::test_seams::rmw_wait_block_entries();
+                let handle = std::thread::spawn(move || {
+                    wait_graph_guard_once(
+                        ctx_addr as *mut ffi::rmw_context_t,
+                        node_addr as *mut ffi::rmw_node_t,
+                        ms,
+                    )
+                });
+                assert!(
+                    rmw_cerulion::test_seams::wait_until_rmw_wait_blocks(
+                        baseline,
+                        Duration::from_secs(5),
+                    ),
+                    "background waiter did not reach rmw_wait's blocking boundary"
+                );
+                self.pending_wait = Some(handle);
+                "waiting".into()
+            }
+            ["join_wait_graph_guard"] => {
+                let handle = self
+                    .pending_wait
+                    .take()
+                    .expect("no background graph guard wait in flight");
+                handle.join().expect("waiter thread panicked")
+            }
+            ["watcher_wakes"] => {
+                let rt = rmw_cerulion::runtime::runtime().expect("runtime");
+                let slot = rt.graph_watcher.lock().unwrap_or_else(|e| e.into_inner());
+                match slot.as_ref() {
+                    Some(w) => w.wakes().to_string(),
+                    None => "none".into(),
+                }
+            }
+            ["burst_pub", topic_prefix, count] => {
+                let n: usize = count.parse().expect("burst count");
+                let ts = self.ts("Point");
+                let opts: ffi::rmw_publisher_options_t = std::mem::zeroed();
+                for i in 0..n {
+                    let topic = format!("{topic_prefix}/{i}");
+                    let topic_c = CString::new(topic).expect("topic");
+                    let p = rmw_create_publisher(self.node, ts, topic_c.as_ptr(), &qos, &opts);
+                    assert!(!p.is_null(), "burst create publisher {i}");
+                    assert_eq!(rmw_destroy_publisher(self.node, p), RMW_RET_OK);
+                }
+                "ok".into()
+            }
+            ["reinit_pub_then_destroy_stale", topic, type_name] => {
+                let old_pub = self
+                    .publishers
+                    .remove(*topic)
+                    .expect("stale publisher from shut-down context");
+                let old_node = self.node;
+                let mut options: Box<ffi::rmw_init_options_t> = Box::new(std::mem::zeroed());
+                let allocator: ffi::rcutils_allocator_t = std::mem::zeroed();
+                assert_eq!(rmw_init_options_init(&mut *options, allocator), RMW_RET_OK);
+                let new_ctx: *mut ffi::rmw_context_t = Box::leak(Box::new(std::mem::zeroed()));
+                assert_eq!(rmw_init(&*options, new_ctx), RMW_RET_OK);
+                let new_node = rmw_create_node(new_ctx, cstr("graph_xproc_reinit"), cstr("/"));
+                assert!(!new_node.is_null(), "new_node");
+
+                let ts = self.ts(type_name);
+                let topic_c = CString::new(*topic).expect("topic");
+                let opts: ffi::rmw_publisher_options_t = std::mem::zeroed();
+                let new_pub = rmw_create_publisher(new_node, ts, topic_c.as_ptr(), &qos, &opts);
+                assert!(!new_pub.is_null(), "new_pub");
+
+                // Destroy the stale publisher from the shut-down context AFTER
+                // the new context registered the same (topic, type).
+                assert_eq!(rmw_destroy_publisher(old_node, old_pub), RMW_RET_OK);
+
+                self.context = new_ctx;
+                self.node = new_node;
+                self.publishers.insert(topic.to_string(), new_pub);
+                "ok".into()
+            }
+            ["race_shutdown_and_reinit", topic, type_name, rounds] => {
+                let n: usize = rounds.parse().expect("rounds");
+                let ts = self.ts(type_name) as usize;
+                let topic_str = (*topic).to_string();
+                let mut cur_ctx = self.context;
+                let mut cur_node = self.node;
+                let mut cur_pub = self
+                    .publishers
+                    .remove(*topic)
+                    .expect("initial publisher for race");
+
+                for _ in 0..n {
+                    let barrier = Arc::new(std::sync::Barrier::new(2));
+                    let b_shut = Arc::clone(&barrier);
+                    let shut_ctx_addr = cur_ctx as usize;
+                    let shut_handle = std::thread::spawn(move || {
+                        b_shut.wait();
+                        assert_eq!(
+                            rmw_shutdown(shut_ctx_addr as *mut ffi::rmw_context_t),
+                            RMW_RET_OK
+                        );
+                    });
+
+                    let b_init = Arc::clone(&barrier);
+                    let t_clone = topic_str.clone();
+                    let init_handle = std::thread::spawn(move || {
+                        let mut options: Box<ffi::rmw_init_options_t> =
+                            Box::new(std::mem::zeroed());
+                        let allocator: ffi::rcutils_allocator_t = std::mem::zeroed();
+                        assert_eq!(rmw_init_options_init(&mut *options, allocator), RMW_RET_OK);
+                        let next_ctx: *mut ffi::rmw_context_t =
+                            Box::leak(Box::new(std::mem::zeroed()));
+                        b_init.wait();
+                        assert_eq!(rmw_init(&*options, next_ctx), RMW_RET_OK);
+                        let next_node =
+                            rmw_create_node(next_ctx, cstr("graph_xproc_raced"), cstr("/"));
+                        assert!(!next_node.is_null(), "next_node");
+                        let topic_c = CString::new(t_clone).expect("topic");
+                        let opts: ffi::rmw_publisher_options_t = std::mem::zeroed();
+                        let next_pub = rmw_create_publisher(
+                            next_node,
+                            ts as *const ffi::rosidl_message_type_support_t,
+                            topic_c.as_ptr(),
+                            &qos,
+                            &opts,
+                        );
+                        assert!(!next_pub.is_null(), "next_pub");
+                        (next_ctx as usize, next_node as usize, next_pub as usize)
+                    });
+
+                    shut_handle.join().expect("shutdown thread");
+                    let (next_ctx_a, next_node_a, next_pub_a) =
+                        init_handle.join().expect("reinit thread");
+                    assert_eq!(rmw_destroy_publisher(cur_node, cur_pub), RMW_RET_OK);
+                    cur_ctx = next_ctx_a as *mut ffi::rmw_context_t;
+                    cur_node = next_node_a as *mut ffi::rmw_node_t;
+                    cur_pub = next_pub_a as *mut ffi::rmw_publisher_t;
+                }
+                self.context = cur_ctx;
+                self.node = cur_node;
+                self.publishers.insert(topic_str, cur_pub);
+                "ok".into()
+            }
             other => panic!("unknown child command {other:?}"),
         }
     }
@@ -678,7 +948,32 @@ fn subprocess_child_rmw_process() {
     if std::env::var(ENV_PANICKING_LOG).as_deref() == Ok("1") {
         tracing::subscriber::set_global_default(PanicOnGraphReport)
             .expect("the first subscriber of this process");
+    } else if std::env::var(ENV_PANIC_ON_CORE_GRAPH_WARN).as_deref() == Ok("1") {
+        tracing::subscriber::set_global_default(PanicOnCoreGraphWarn)
+            .expect("the first subscriber of this process");
     }
+    let (early_raw_node, early_bad_change) =
+        if std::env::var(ENV_HOLD_BAD_CHANGE_BEFORE_NODE).as_deref() == Ok("1") {
+            let config = child_iceoryx_config().expect("the isolated root");
+            let node = NodeBuilder::new()
+                .config(&sweep_node_config(&config))
+                .create::<CerService>()
+                .expect("raw node");
+            let name: ServiceName =
+                cerulion_core::transport::rmw_graph_registry::RMW_GRAPH_CHANGE_SERVICE_NAME
+                    .try_into()
+                    .expect("service name");
+            let service = node
+                .service_builder(&name)
+                .event()
+                .max_listeners(1)
+                .max_notifiers(1)
+                .open_or_create()
+                .expect("incompatible change service before node creation");
+            (Some(node), Some(service))
+        } else {
+            (None, None)
+        };
     let is_replay = std::env::var_os("CERULION_RMW_REPLAY").is_some_and(|v| !v.is_empty());
     let preinit_shared =
         !is_replay || std::env::var(ENV_PREINIT_SHARED_TRANSPORT).as_deref() == Ok("1");
@@ -733,7 +1028,9 @@ fn subprocess_child_rmw_process() {
             subscriptions: HashMap::new(),
             natives: Vec::new(),
             held_slots: Vec::new(),
-            raw_node: None,
+            _bad_change_service: early_bad_change,
+            raw_node: early_raw_node,
+            pending_wait: None,
         };
         // A leading newline: libtest has printed `test <name> ... ` already.
         writeln!(out).expect("reply");
@@ -1728,4 +2025,470 @@ fn a_replayed_process_refuses_cleanly_on_invalid_run_scope_before_transport_init
         refused_msg.contains(scope_env),
         "verdict must record the {scope_env} refusal instead of staying running: {verdict:#}"
     );
+}
+
+#[test]
+#[serial]
+fn remote_publisher_appearance_removal_and_repeated_lifecycle_wake_blocked_wait_set() {
+    let root = IsolatedRoot::mint("rgxw1");
+    let p = prefix("w1");
+
+    // Startup order A: listener is already running and blocked in rmw_wait
+    // BEFORE the remote publisher process even starts.
+    let mut listener = Child::spawn(&root, "listener");
+    assert_eq!(listener.ask("drain_graph_guard"), "fired");
+    assert_eq!(listener.ask("drain_graph_guard"), "clear");
+
+    // Item 2 (no publisher): waiting with no remote publisher times out cleanly.
+    let idle = listener.ask("wait_graph_guard 150");
+    assert!(
+        idle.starts_with("timeout:"),
+        "must not falsely wake with no remote publisher, got {idle}"
+    );
+    assert_eq!(listener.ask("watcher_wakes"), "0");
+
+    // Start remote publisher process; listener is ALREADY blocked in rmw_wait.
+    let mut publisher = Child::spawn(&root, "publisher");
+
+    // Items 1 & 4 (appearance + removal + repeated create -> remove -> create -> remove).
+    for cycle in 0..2 {
+        assert_eq!(listener.ask("start_wait_graph_guard 5000"), "waiting");
+        assert_eq!(publisher.ask(&format!("pub {p}/chatter Point")), "ok");
+        let woke_add = listener.ask("join_wait_graph_guard");
+        assert!(
+            woke_add.starts_with("woke:"),
+            "cycle {cycle}: remote publisher appearance must wake blocked rmw_wait, got {woke_add}"
+        );
+        assert_eq!(
+            listener.ask(&format!("list {p}")),
+            format!("{p}/chatter=rmw_gx/msg/Point"),
+            "cycle {cycle}: topic must be visible immediately after wake"
+        );
+        let expected_pub = format!(
+            "rmw_gx/msg/Point={}",
+            publisher.ask(&format!("gid {p}/chatter"))
+        );
+        assert_eq!(
+            listener.ask(&format!("publishers {p}/chatter")),
+            expected_pub,
+            "cycle {cycle}: publisher marker must already be visible immediately after wake"
+        );
+
+        assert_eq!(listener.ask("start_wait_graph_guard 5000"), "waiting");
+        assert_eq!(publisher.ask(&format!("unpub {p}/chatter")), "ok");
+        let woke_rm = listener.ask("join_wait_graph_guard");
+        assert!(
+            woke_rm.starts_with("woke:"),
+            "cycle {cycle}: remote publisher removal must wake blocked rmw_wait, got {woke_rm}"
+        );
+        assert_eq!(
+            listener.ask(&format!("list {p}")),
+            "",
+            "cycle {cycle}: topic must be gone immediately after removal wake"
+        );
+        assert_eq!(
+            listener.ask(&format!("publishers {p}/chatter")),
+            "",
+            "cycle {cycle}: publisher marker must be gone immediately after removal wake"
+        );
+    }
+
+    listener.exit_without_destroying();
+    publisher.exit_without_destroying();
+}
+
+#[test]
+#[serial]
+fn remote_publisher_started_before_listener_and_removal_still_wakes() {
+    let root = IsolatedRoot::mint("rgxw2");
+    let p = prefix("w2");
+
+    // Startup order B: remote publisher starts and creates its publisher BEFORE
+    // the listener process starts.
+    let mut publisher = Child::spawn(&root, "early_pub");
+    assert_eq!(publisher.ask(&format!("pub {p}/early Point")), "ok");
+
+    let mut listener = Child::spawn(&root, "late_listener");
+    // Initial node-create guard fires; listing immediately sees the existing remote publisher.
+    assert_eq!(listener.ask("drain_graph_guard"), "fired");
+    assert_eq!(
+        listener.ask(&format!("list {p}")),
+        format!("{p}/early=rmw_gx/msg/Point")
+    );
+
+    // Subsequent removal of that remote publisher wakes an already-blocked wait set.
+    assert_eq!(listener.ask("start_wait_graph_guard 5000"), "waiting");
+    assert_eq!(publisher.ask(&format!("unpub {p}/early")), "ok");
+    let woke_rm = listener.ask("join_wait_graph_guard");
+    assert!(
+        woke_rm.starts_with("woke:"),
+        "removal of pre-existing remote publisher must wake blocked rmw_wait, got {woke_rm}"
+    );
+    assert_eq!(listener.ask(&format!("list {p}")), "");
+
+    listener.exit_without_destroying();
+    publisher.exit_without_destroying();
+}
+
+#[test]
+#[serial]
+fn steady_state_and_rapid_remote_churn_do_not_cause_wake_storms() {
+    let root = IsolatedRoot::mint("rgxw3");
+    let p = prefix("w3");
+
+    let mut listener = Child::spawn(&root, "listener");
+    assert_eq!(listener.ask("drain_graph_guard"), "fired");
+    let mut publisher = Child::spawn(&root, "publisher");
+
+    // Create one steady publisher and consume its appearance wake.
+    assert_eq!(listener.ask("start_wait_graph_guard 5000"), "waiting");
+    assert_eq!(publisher.ask(&format!("pub {p}/steady Point")), "ok");
+    let woke = listener.ask("join_wait_graph_guard");
+    assert!(woke.starts_with("woke:"), "got {woke}");
+    let _ = listener.ask("drain_graph_guard");
+
+    // Steady state: multiple topic listings (gather doorbell rings) + waiting
+    // past the 500ms republish interval must NOT wake the graph guard.
+    let wakes_before_steady: u64 = listener.ask("watcher_wakes").parse().expect("wakes");
+    for _ in 0..3 {
+        assert_eq!(
+            listener.ask(&format!("list {p}")),
+            format!("{p}/steady=rmw_gx/msg/Point")
+        );
+    }
+    let steady_wait = listener.ask("wait_graph_guard 650");
+    assert!(
+        steady_wait.starts_with("timeout:"),
+        "steady-state republish/gathers must not wake graph guard, got {steady_wait}"
+    );
+    let wakes_after_steady: u64 = listener.ask("watcher_wakes").parse().expect("wakes");
+    assert_eq!(wakes_after_steady, wakes_before_steady);
+
+    // Rapid burst: 20 creates + 20 destroys (40 transitions) must coalesce cleanly
+    // with bounded wakes and zero lingering wake storm.
+    assert_eq!(publisher.ask(&format!("burst_pub {p}/burst 20")), "ok");
+    std::thread::sleep(Duration::from_millis(50));
+    let wakes_after_burst: u64 = listener.ask("watcher_wakes").parse().expect("wakes");
+    let burst_delta = wakes_after_burst - wakes_after_steady;
+    assert!(
+        (1..=40).contains(&burst_delta),
+        "burst wakes must be bounded (got {burst_delta})"
+    );
+    let _ = listener.ask("drain_graph_guard");
+    let post_burst = listener.ask("wait_graph_guard 150");
+    assert!(
+        post_burst.starts_with("timeout:"),
+        "must not continue waking after burst settles, got {post_burst}"
+    );
+
+    listener.exit_without_destroying();
+    publisher.exit_without_destroying();
+}
+
+#[test]
+#[serial]
+fn local_endpoint_create_and_destroy_wake_graph_guard_without_self_echo() {
+    let root = IsolatedRoot::mint("rgxw4");
+    let p = prefix("w4");
+
+    let mut local = Child::spawn(&root, "local");
+    assert_eq!(local.ask("drain_graph_guard"), "fired");
+    assert_eq!(local.ask("drain_graph_guard"), "clear");
+
+    assert_eq!(local.ask(&format!("pub {p}/local Point")), "ok");
+    assert_eq!(local.ask("drain_graph_guard"), "fired");
+    let after_pub = local.ask("wait_graph_guard 120");
+    assert!(
+        after_pub.starts_with("timeout:"),
+        "local create must not trigger a delayed self-echo wake, got {after_pub}"
+    );
+
+    assert_eq!(local.ask(&format!("unpub {p}/local")), "ok");
+    assert_eq!(local.ask("drain_graph_guard"), "fired");
+    let after_unpub = local.ask("wait_graph_guard 120");
+    assert!(
+        after_unpub.starts_with("timeout:"),
+        "local destroy must not trigger a delayed self-echo wake, got {after_unpub}"
+    );
+    assert_eq!(local.ask("watcher_wakes"), "0");
+
+    local.exit_without_destroying();
+}
+
+#[test]
+#[serial]
+fn replay_mode_is_isolated_from_live_remote_graph_transitions() {
+    let root = IsolatedRoot::mint("rgxw5");
+    let logs = ScratchDir::mint("rgxw5_logs");
+    let cfg_dir = ScratchDir::mint("rgxw5_cfg");
+    write_iox_config(&cfg_dir.0, &root);
+    let logs_dir = logs.0.to_str().expect("utf-8 path").to_string();
+    let p = prefix("w5");
+
+    // Record a minimal delivery log so the replayed child can boot in Replay mode.
+    let mut recorder = Child::spawn_with(
+        &root,
+        "recorder",
+        &[("CERULION_RMW_DELIVERY_LOG", logs_dir.as_str())],
+    );
+    assert_eq!(recorder.ask(&format!("pub {p}/rec Point")), "ok");
+    assert_eq!(recorder.ask("shutdown"), "ok");
+    recorder.exit_without_destroying();
+
+    let log_path = std::fs::read_dir(&logs.0)
+        .expect("recording dir")
+        .map(|e| e.expect("entry").path())
+        .find(|path| path.to_string_lossy().ends_with(".rdl.mcap"))
+        .expect("delivery log");
+    let log = log_path.to_str().expect("utf-8").to_string();
+
+    let mut replayed = Child::spawn_in(
+        &root,
+        Some(&cfg_dir.0),
+        "replayed",
+        &[("CERULION_RMW_REPLAY", log.as_str())],
+    );
+    // Replay mode must never start the cross-process graph change watcher.
+    assert_eq!(replayed.ask("watcher_wakes"), "none");
+    assert_eq!(replayed.ask("clear_guard_flag"), "ok");
+    assert_eq!(replayed.ask("guard_triggered"), "false");
+
+    // Live remote publisher transitions on the shared root must NOT wake the replayed node.
+    let mut live_pub = Child::spawn(&root, "live_pub");
+    assert_eq!(live_pub.ask(&format!("pub {p}/live Point")), "ok");
+    assert_eq!(live_pub.ask(&format!("unpub {p}/live")), "ok");
+    std::thread::sleep(Duration::from_millis(100));
+    assert_eq!(
+        replayed.ask("guard_triggered"),
+        "false",
+        "replayed node's graph_guard_condition must stay isolated from live remote transitions"
+    );
+
+    assert_eq!(replayed.ask("shutdown"), "ok");
+    replayed.exit_without_destroying();
+    live_pub.exit_without_destroying();
+}
+
+#[test]
+#[serial]
+fn remote_publisher_orderly_shutdown_and_abrupt_exit_both_wake_blocked_wait_set() {
+    let root = IsolatedRoot::mint("rgxw6");
+    let p = prefix("w6");
+
+    let mut listener = Child::spawn(&root, "listener");
+    assert_eq!(listener.ask("drain_graph_guard"), "fired");
+
+    // 1. Orderly rmw_shutdown with a live publisher (never explicitly destroyed).
+    let mut pub_shutdown = Child::spawn(&root, "pub_shutdown");
+    assert_eq!(listener.ask("start_wait_graph_guard 5000"), "waiting");
+    assert_eq!(pub_shutdown.ask(&format!("pub {p}/orderly Point")), "ok");
+    let woke_add = listener.ask("join_wait_graph_guard");
+    assert!(woke_add.starts_with("woke:"), "got {woke_add}");
+    assert_eq!(
+        listener.ask(&format!("list {p}")),
+        format!("{p}/orderly=rmw_gx/msg/Point")
+    );
+
+    assert_eq!(listener.ask("start_wait_graph_guard 5000"), "waiting");
+    assert_eq!(pub_shutdown.ask("shutdown"), "ok");
+    let woke_shutdown = listener.ask("join_wait_graph_guard");
+    assert!(
+        woke_shutdown.starts_with("woke:"),
+        "orderly rmw_shutdown must wake blocked wait set, got {woke_shutdown}"
+    );
+    assert_eq!(listener.ask(&format!("list {p}")), "");
+    pub_shutdown.exit_without_destroying();
+
+    // 2. Abrupt process::exit(0) with a live publisher (bypasses rmw_shutdown
+    //    and rmw_destroy_publisher completely).
+    let mut pub_abrupt = Child::spawn(&root, "pub_abrupt");
+    assert_eq!(listener.ask("start_wait_graph_guard 5000"), "waiting");
+    assert_eq!(pub_abrupt.ask(&format!("pub {p}/abrupt Point")), "ok");
+    let woke_add2 = listener.ask("join_wait_graph_guard");
+    assert!(woke_add2.starts_with("woke:"), "got {woke_add2}");
+    assert_eq!(
+        listener.ask(&format!("list {p}")),
+        format!("{p}/abrupt=rmw_gx/msg/Point")
+    );
+
+    assert_eq!(listener.ask("start_wait_graph_guard 5000"), "waiting");
+    pub_abrupt.exit_without_destroying();
+    let woke_exit = listener.ask("join_wait_graph_guard");
+    assert!(
+        woke_exit.starts_with("woke:"),
+        "abrupt publisher process exit must wake blocked wait set, got {woke_exit}"
+    );
+    assert_eq!(listener.ask(&format!("list {p}")), "");
+
+    listener.exit_without_destroying();
+}
+
+#[test]
+#[serial]
+fn shutdown_reinit_race_and_stale_destroy_preserve_new_context_topics() {
+    let root = IsolatedRoot::mint("rgxw7");
+    let p = prefix("w7");
+
+    let mut listener = Child::spawn(&root, "listener");
+    assert_eq!(listener.ask("drain_graph_guard"), "fired");
+
+    // 1. Stale endpoint destroy after shutdown + re-init must not delete the
+    //    new context's registration for the same (topic, type).
+    let mut publisher = Child::spawn(&root, "publisher");
+    assert_eq!(listener.ask("start_wait_graph_guard 5000"), "waiting");
+    assert_eq!(publisher.ask(&format!("pub {p}/reinit Point")), "ok");
+    let woke_add = listener.ask("join_wait_graph_guard");
+    assert!(woke_add.starts_with("woke:"), "got {woke_add}");
+    assert_eq!(
+        listener.ask(&format!("list {p}")),
+        format!("{p}/reinit=rmw_gx/msg/Point")
+    );
+
+    assert_eq!(listener.ask("start_wait_graph_guard 5000"), "waiting");
+    assert_eq!(publisher.ask("shutdown"), "ok");
+    let woke_shut = listener.ask("join_wait_graph_guard");
+    assert!(woke_shut.starts_with("woke:"), "got {woke_shut}");
+    assert_eq!(listener.ask(&format!("list {p}")), "");
+
+    assert_eq!(listener.ask("start_wait_graph_guard 5000"), "waiting");
+    assert_eq!(
+        publisher.ask(&format!("reinit_pub_then_destroy_stale {p}/reinit Point")),
+        "ok"
+    );
+    let woke_reinit = listener.ask("join_wait_graph_guard");
+    assert!(woke_reinit.starts_with("woke:"), "got {woke_reinit}");
+    assert_eq!(
+        listener.ask(&format!("list {p}")),
+        format!("{p}/reinit=rmw_gx/msg/Point"),
+        "destroying stale handle from shut-down context must not hide new context's topic"
+    );
+
+    // 2. Concurrent rmw_shutdown racing rmw_init + rmw_create_publisher across
+    //    repeated rounds must never retire the newly-registered live topic.
+    assert_eq!(
+        publisher.ask(&format!("race_shutdown_and_reinit {p}/reinit Point 10")),
+        "ok"
+    );
+    assert_eq!(
+        listener.ask(&format!("list {p}")),
+        format!("{p}/reinit=rmw_gx/msg/Point"),
+        "racing shutdown must never hide a topic created on a concurrently initialized context"
+    );
+
+    listener.exit_without_destroying();
+    publisher.exit_without_destroying();
+}
+
+#[test]
+#[serial]
+fn panic_after_snapshot_publish_still_preserves_epoch_for_destroy_removal() {
+    let root = IsolatedRoot::mint("rgxw8");
+    let p = prefix("w8");
+
+    // Pre-create an incompatible change service BEFORE any RMW node opens the
+    // normal change service, so `notify_change` emits a warning AFTER
+    // `state.publish()` has already published the snapshot.
+    let holder = Child::spawn_with(&root, "holder", &[(ENV_HOLD_BAD_CHANGE_BEFORE_NODE, "1")]);
+
+    let mut listener = Child::spawn(&root, "listener");
+    let mut publisher = Child::spawn_with(
+        &root,
+        "panicking_pub",
+        &[(ENV_PANIC_ON_CORE_GRAPH_WARN, "1")],
+    );
+    assert_eq!(publisher.ask("core_warn_panics"), "0");
+
+    // `rmw_create_publisher` succeeds despite the host subscriber panicking
+    // inside `notify_change` after the snapshot was published.
+    assert_eq!(publisher.ask(&format!("pub {p}/panic_rm Point")), "ok");
+    let panics: usize = publisher
+        .ask("core_warn_panics")
+        .parse()
+        .expect("panic count");
+    assert!(
+        panics >= 1,
+        "expected injected panic on rmw_graph_registry warn during pub, got {panics}"
+    );
+    assert_eq!(
+        listener.ask(&format!("list {p}")),
+        format!("{p}/panic_rm=rmw_gx/msg/Point")
+    );
+
+    // Destroying the publisher MUST still remove the topic from remote lists
+    // (the saved epoch was recorded before the panic, not left at 0).
+    assert_eq!(publisher.ask(&format!("unpub {p}/panic_rm")), "ok");
+    assert_eq!(
+        listener.ask(&format!("list {p}")),
+        "",
+        "destroyed topic must be removed even when add panicked after snapshot publish"
+    );
+
+    holder.exit_without_destroying();
+    listener.exit_without_destroying();
+    publisher.exit_without_destroying();
+}
+
+#[test]
+#[serial]
+fn orderly_shutdown_clears_remote_publisher_queries_and_reinit_restores_them() {
+    let root = IsolatedRoot::mint("rgxw9");
+    let p = prefix("w9");
+    let topic = format!("{p}/shut_pub");
+
+    let mut listener = Child::spawn(&root, "listener");
+    assert_eq!(listener.ask("drain_graph_guard"), "fired");
+
+    let mut publisher = Child::spawn(&root, "publisher");
+    assert_eq!(listener.ask("start_wait_graph_guard 5000"), "waiting");
+    assert_eq!(publisher.ask(&format!("pub {topic} Point")), "ok");
+    let woke_add = listener.ask("join_wait_graph_guard");
+    assert!(woke_add.starts_with("woke:"), "got {woke_add}");
+    let gid1 = format!(
+        "rmw_gx/msg/Point={}",
+        publisher.ask(&format!("gid {topic}"))
+    );
+    assert_eq!(listener.ask(&format!("publishers {topic}")), gid1);
+
+    // Final rmw_shutdown with the publisher still undestroyed: both
+    // rmw_count_publishers and rmw_get_publishers_info_by_topic (checked inside
+    // `publishers`) must report zero immediately after the shutdown wake.
+    assert_eq!(listener.ask("start_wait_graph_guard 5000"), "waiting");
+    assert_eq!(publisher.ask("shutdown"), "ok");
+    let woke_shut = listener.ask("join_wait_graph_guard");
+    assert!(
+        woke_shut.starts_with("woke:"),
+        "orderly shutdown must wake blocked wait set, got {woke_shut}"
+    );
+    assert_eq!(listener.ask(&format!("list {p}")), "");
+    assert_eq!(
+        listener.ask(&format!("publishers {topic}")),
+        "",
+        "remote publisher count and info must be empty after final rmw_shutdown"
+    );
+
+    // Re-init + new publisher on the same topic restores remote publisher
+    // visibility, and destroying the stale handle does not remove it.
+    assert_eq!(listener.ask("start_wait_graph_guard 5000"), "waiting");
+    assert_eq!(
+        publisher.ask(&format!("reinit_pub_then_destroy_stale {topic} Point")),
+        "ok"
+    );
+    let woke_reinit = listener.ask("join_wait_graph_guard");
+    assert!(
+        woke_reinit.starts_with("woke:"),
+        "re-init publisher must wake blocked wait set, got {woke_reinit}"
+    );
+    let gid2 = format!(
+        "rmw_gx/msg/Point={}",
+        publisher.ask(&format!("gid {topic}"))
+    );
+    assert_ne!(gid1, gid2);
+    assert_eq!(
+        listener.ask(&format!("publishers {topic}")),
+        gid2,
+        "new publisher created after rmw_init must be visible to remote queries"
+    );
+
+    listener.exit_without_destroying();
+    publisher.exit_without_destroying();
 }

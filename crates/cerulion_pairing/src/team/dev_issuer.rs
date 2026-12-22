@@ -26,7 +26,7 @@ use zeroize::Zeroize;
 
 use super::{
     issue_leaf, issue_team_ca, LeafParams, SignedTeamTrustBundle, TeamId, TeamRole, TeamShort,
-    TeamTrustBundle,
+    TeamTrustBundle, TEAM_STATEMENT_VERSION,
 };
 use crate::format::{IntermediateCert, PublicKey, RootSet, Scope, Validity, FORMAT_VERSION};
 use crate::identity::{create_secret_dir, io_err, write_new_private, IdentityLayout, TeamDirName};
@@ -278,7 +278,7 @@ impl DevIssuer {
         }
         .sign_by_roots(&[&key(&self.state.root_seed)]);
         let bundle = TeamTrustBundle {
-            version: 1,
+            version: TEAM_STATEMENT_VERSION,
             team_id: self.state.team_id,
             team_short: self.state.team.clone(),
             generation: self.state.generation,
