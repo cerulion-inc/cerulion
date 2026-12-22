@@ -367,12 +367,46 @@ fn record_birth_exclusion(outcome: ExclusionOutcome) {
 /// Callers that want a WINDOW rather than a lifetime take two snapshots.
 pub fn sweep_birth_exclusions_at_arm() -> ForkExclusionSweep {
     use std::sync::atomic::Ordering::Relaxed;
-    ForkExclusionSweep {
+    // Built against the iceoryx2 fork that excludes each shared memory block
+    // from `fork` inheritance as it is mapped, run one `/proc/self/maps` pass
+    // here (off the tick path, once at arm) so blocks mapped by any other
+    // linked copy of iceoryx2 in this process (under any prefix) are also
+    // excluded and any failure reaches this process's ledger before it is read.
+    #[cfg(all(
+        iceoryx2_shm_advice_at_mapping,
+        any(target_os = "linux", target_os = "android")
+    ))]
+    if let Err(errno) = crate::transport::shm_guard::exclude_all_iceoryx2_shm_at_arm() {
+        record_birth_exclusion(ExclusionOutcome::Failed(errno));
+        tracing::warn!(
+            mapping = ForkExcludedMapping::IceoryxPool.label(),
+            errno,
+            "could NOT exclude a mapping from fork inheritance; a capture child \
+             that reads it would see live, torn bytes instead of faulting"
+        );
+    }
+    let mut sweep = ForkExclusionSweep {
         excluded: BIRTH_EXCLUDED.load(Relaxed),
         unsupported: BIRTH_UNSUPPORTED.load(Relaxed),
         failed: BIRTH_FAILED.load(Relaxed),
         last_errno: BIRTH_LAST_ERRNO.load(Relaxed),
+    };
+    // Add the fork's mapping-time outcomes from this linked copy so a block
+    // that failed at mapping and later succeeded in the arm-time pass still
+    // leaves `failed >= 1` and `every_attempt_succeeded() == false`.
+    #[cfg(all(
+        iceoryx2_shm_advice_at_mapping,
+        any(target_os = "linux", target_os = "android")
+    ))]
+    {
+        let from_fork = iceoryx2_bb_posix::memory_mapping::shared_memory_dontfork_outcomes();
+        sweep.excluded = sweep.excluded.saturating_add(from_fork.excluded);
+        sweep.failed = sweep.failed.saturating_add(from_fork.failed);
+        if from_fork.failed > 0 && sweep.last_errno == 0 {
+            sweep.last_errno = from_fork.last_errno;
+        }
     }
+    sweep
 }
 
 /// What a sweep did, so it is observable rather than assumed (Principle #3).

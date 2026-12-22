@@ -751,7 +751,19 @@ spill lifetime, repeat views, state refusal and allocation-detector controls.
   oversized iceoryx2 publisher (firing `shm_guard::advise_shm_pools_no_hugepage`), then
   reads `/proc/self/smaps` and asserts every shared `iox2_` pool mapping carries the
   `nh` VmFlag. It needs a real `/proc/self/smaps`, so it is Linux-only and `#[ignore]`d;
-  run it by hand on a Linux host. `PowerOfTwo` breaks the zero-alloc gates and has a
+  run it by hand on a Linux host.
+  Built against the iceoryx2 fork that advises each shared memory block as it is
+  mapped (`DEP_ICEORYX2_SHM_ADVICE_AT_MAPPING`), the fork applies
+  `MADV_NOHUGEPAGE` and `MADV_DONTFORK` inside `create_mapping`, before the
+  block's creator can write to it, and
+  `shm_guard::advise_shm_pools_no_hugepage`, which the three create hooks
+  (`finish_publisher`, `finish_subscriber`, `create_data_only_subscriber`)
+  call, returns before the `/proc/self/maps` scan on Linux and Android. A
+  block a subscriber maps later, on its first `receive`, is advised as it is
+  mapped; with the scan it waited for the next port creation. The fork records each `MADV_DONTFORK` outcome, and
+  `sweep_birth_exclusions_at_arm` adds those outcomes, failures included, to
+  the birth ledger. Built against the released iceoryx2, the scan stays.
+  macOS keeps the scan either way. `PowerOfTwo` breaks the zero-alloc gates and has a
   hard realloc-lifetime wall.
 - macOS select() path: any fd NUMBER >= 1024 entering a WaitSet aborts the process (the
   fd number, not the count). Host-attached fds are guarded; iceoryx2's internal fds are

@@ -12,7 +12,7 @@ use std::path::{Path, PathBuf};
 use crate::error::{CliError, CliResult};
 
 const ICEORYX2_FORK_GIT: &str = "https://github.com/cerulion-inc/iceoryx2";
-const ICEORYX2_FORK_REV: &str = "f8af8ffb7f4f2ade0b21ca107dc4a4ec46b27c17";
+const ICEORYX2_FORK_REV: &str = "296b0dc30c2582bdfd11aaaa0cd8f55661ec08d8";
 /// Keep these names aligned with the root Cargo.toml pin; a test enforces it.
 const ICEORYX2_FORK_CRATES: &[&str] = &[
     "iceoryx2",
