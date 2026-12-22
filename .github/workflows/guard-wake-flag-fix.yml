@@ -1,0 +1,120 @@
+name: Guard wake flag fix checks and interleaved benchmark
+
+on:
+  push:
+    branches: [tmp/guard-wake-flag-fix]
+
+permissions:
+  contents: read
+
+defaults:
+  run:
+    shell: bash
+
+env:
+  CARGO_TERM_COLOR: never
+  CERULION_RMW_EXPECT_BINDINGS: vendored
+  FIX_COMMIT: 0152e18770eee0ad44114998dc12608e88bebefc
+  MAIN_COMMIT: 6945a4142216ea9ad45fcf7864173f2835814fd8
+
+jobs:
+  build-lib-gate:
+    runs-on: ubuntu-latest
+    timeout-minutes: 25
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          fetch-depth: 0
+      - uses: dtolnay/rust-toolchain@stable
+        with:
+          components: rustfmt, clippy
+      - name: Compile lib first (gate before suites and benchmark)
+        run: |
+          set -euo pipefail
+          git checkout -q "$FIX_COMMIT"
+          cargo fmt --all -- --check
+          cargo check -p rmw_cerulion --lib
+          cargo check -p rmw_cerulion --lib --features test-seams
+
+  rmw-checks:
+    needs: build-lib-gate
+    runs-on: ubuntu-latest
+    timeout-minutes: 60
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          fetch-depth: 0
+      - uses: dtolnay/rust-toolchain@stable
+        with:
+          components: rustfmt, clippy
+      - name: Run fmt, clippy, rmw_cerulion suites, and missed-wake stress
+        run: |
+          set -uo pipefail
+          mkdir -p logs
+          git checkout -q "$FIX_COMMIT"
+          git rev-parse HEAD | tee logs/fix-commit.txt
+          rc_all=0
+          run_step() {
+            local name="$1"; shift
+            echo "=== $name ==="
+            local rc=0
+            "$@" > "logs/$name.log" 2>&1 || rc=$?
+            echo "$name rc=$rc" | tee -a logs/exit-codes.txt
+            grep -E "^test result:|FAILED|panicked|^error(\[|:)|cap_misses=" "logs/$name.log" | tail -25 || true
+            if [ "$rc" -ne 0 ]; then rc_all=1; fi
+          }
+          run_step fmt cargo fmt --all -- --check
+          run_step clippy-all cargo clippy -p rmw_cerulion --all-targets --features test-seams -- -D warnings
+          run_step clippy-lib cargo clippy -p rmw_cerulion --lib -- -D warnings
+          run_step unit-before-release cargo test -p rmw_cerulion --lib --features test-seams a_ring_just_before_release_is_drained_and_the_next_wait_blocks -- --nocapture
+          run_step stress-cap-off cargo test -p rmw_cerulion --features test-seams --test rmw_wait_event_test guard_wake_stress_never_misses_a_trigger_with_the_cap_lengthened -- --nocapture
+          run_step rmw-all cargo test -p rmw_cerulion --features test-seams -- --test-threads=1
+          cat logs/exit-codes.txt
+          exit $rc_all
+      - uses: actions/upload-artifact@v4
+        if: always()
+        with:
+          name: flag-fix-checks
+          path: logs/
+
+  interleaved-bench:
+    needs: build-lib-gate
+    runs-on: ubuntu-latest
+    timeout-minutes: 60
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          fetch-depth: 0
+      - uses: dtolnay/rust-toolchain@stable
+      - name: Install strace
+        run: sudo apt-get update -qq && sudo apt-get install -y -qq strace
+      - name: Build main and flag-fix bench binaries and run 5 alternating passes + strace
+        run: |
+          set -euo pipefail
+          mkdir -p logs
+          git worktree add -f --detach /tmp/wt_branch "$FIX_COMMIT"
+          (cd /tmp/wt_branch && cargo test --release -p rmw_cerulion --features test-seams --test rmw_guard_wait_bench --no-run) > logs/build-branch.log 2>&1
+          BIN_BRANCH=$(find /tmp/wt_branch/target/release/deps -maxdepth 1 -type f -executable -name 'rmw_guard_wait_bench-*' ! -name '*.d' | head -n1)
+          git worktree add -f --detach /tmp/wt_main "$MAIN_COMMIT"
+          cp /tmp/wt_branch/crates/rmw_cerulion/tests/rmw_guard_wait_bench.rs /tmp/wt_main/crates/rmw_cerulion/tests/rmw_guard_wait_bench.rs
+          (cd /tmp/wt_main && cargo test --release -p rmw_cerulion --features test-seams --test rmw_guard_wait_bench --no-run) > logs/build-main.log 2>&1
+          BIN_MAIN=$(find /tmp/wt_main/target/release/deps -maxdepth 1 -type f -executable -name 'rmw_guard_wait_bench-*' ! -name '*.d' | head -n1)
+          echo "BIN_MAIN=$BIN_MAIN" | tee logs/bins.txt
+          echo "BIN_BRANCH=$BIN_BRANCH" | tee -a logs/bins.txt
+
+          for i in 1 2 3 4 5; do
+            echo "=== pass $i main ==="
+            "$BIN_MAIN" --ignored --nocapture --test-threads=1 > "logs/park-main-$i.log" 2>&1
+            echo "=== pass $i branch ==="
+            "$BIN_BRANCH" --ignored --nocapture --test-threads=1 > "logs/park-branch-$i.log" 2>&1
+          done
+
+          echo "=== strace main subs_and_guards_bench ==="
+          strace -f -c -o logs/strace-main-subs.txt "$BIN_MAIN" subs_and_guards_bench --ignored --nocapture --test-threads=1 > logs/strace-main-subs.out 2>&1
+          echo "=== strace branch subs_and_guards_bench ==="
+          strace -f -c -o logs/strace-branch-subs.txt "$BIN_BRANCH" subs_and_guards_bench --ignored --nocapture --test-threads=1 > logs/strace-branch-subs.out 2>&1
+      - uses: actions/upload-artifact@v4
+        if: always()
+        with:
+          name: flag-fix-interleaved-bench
+          path: logs/
