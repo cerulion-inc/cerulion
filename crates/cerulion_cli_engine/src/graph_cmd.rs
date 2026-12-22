@@ -7767,7 +7767,6 @@ fn descriptor_presize_skipped_by_mutant() -> bool {
 /// without, clears `running`, which stops the others at their next step
 /// boundary, and the process reports the worst outcome: an error, then a
 /// node-fatal verdict, then success.
-
 pub fn graph_run_worker_host(
     workspace_root: &Path,
     plan_paths: &[std::path::PathBuf],
