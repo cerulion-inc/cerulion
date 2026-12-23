@@ -497,11 +497,13 @@ naming gate (pull requests only);
 `tools/scripts/**` recursively and over the extensionless hooks in `tools/hooks` (`-type f`
 deduplicates a symlink into a scanned subdirectory); and `actionlint` over every workflow.
 
-EVERY job runs on a GitHub-hosted runner, and the macOS jobs run on `pull_request` and
-`merge_group` events like everything else: there is no cost gate and no stub job standing
-in for a skipped required check. There is ONE routing expression: `test-macos` takes its
-runner from the classifier's `code` class, described with that job below; the legs it
-routes to Linux are that job itself, under its own names.
+EVERY job runs on a GitHub-hosted runner. On `pull_request`, all `test-macos-core-*`
+jobs run on macOS (routed to Linux via `needs.changes.outputs.code == 'true'` when no
+package is touched), while the 26 `crate-macos-*` parts of `Crate tests (macos-latest)`
+defer their builds and tests to `merge_group`, `push` (`main`), and `workflow_dispatch`
+(running a deferral marker on `ubuntu-latest` during `pull_request` so the required
+aggregator stays green while all workspace packages are tested on Linux on every PR and
+on macOS before landing on `main`).
 
 `lint` gates the four push-only jobs that depend on it (`fuzz`, `miri`, `test-latency` and
 `cli-e2e-latency`), which no pull request and no queued batch runs: their `if:` carries no
@@ -774,14 +776,19 @@ so a red reports a flake and blocks no merge. Its cache is restore-only (the mac
 archive).
 
 The `changes` job classifies a pull request's changed paths (rules and a
-`--self-test` table in `tools/scripts/ci_changed_paths.sh`, executed by `lint-gates`) into five
-outputs (`packaging`, `code`, `docs`, `pkgs`, and `python_macos`). `python_macos` is derived from
-`tools/scripts/ci_test_router.py --python-client` (from `crates/cerulion_py` metadata, the
-root-workspace `-p` builds in `ci.yml`'s `python-client` job, repo-root files read by
-`crates/cerulion_py/tests/*.py`, and `include_str!`/`include_bytes!`/`include!` targets in
-non-test closure Rust sources): `Python client (macos-latest)` runs on `push` to `main`,
-`workflow_dispatch`, and on `pull_request` / `merge_group` runs where `python_macos` is `true`,
-while `Python client (ubuntu-latest)` runs on every event as before. `packaging` only ever makes a job RUN that would otherwise skip: a pull request
+`--self-test` table in `tools/scripts/ci_changed_paths.sh`, executed by `lint-gates`) into six
+outputs (`packaging`, `code`, `docs`, `pkgs`, `python_macos`, and `android`). On `merge_group`,
+`python_macos` is derived from `tools/scripts/ci_test_router.py --python-client` (from
+`crates/cerulion_py` metadata, the root-workspace `-p` builds in `ci.yml`'s `python-client`
+job, repo-root files read by `crates/cerulion_py/tests/*.py`, and
+`include_str!`/`include_bytes!`/`include!` targets in non-test closure Rust sources); on
+`pull_request`, `python_macos` is `true` for changes directly under `crates/cerulion_py/` or
+`docs/python.md` while `Python client (ubuntu-latest)` and `Python client Rust checks (ubuntu-latest)`
+cover the full `cerulion_core` closure on every PR, and `push` to `main` / `workflow_dispatch`
+always run both OS legs. `android` is `true` on `pull_request` for changes touching Android
+crates, scripts, docs, or root lock/toolchain files; `android-check` and `android-host-jni`
+run unconditionally on `push` to `main`, `workflow_dispatch`, and every code `merge_group`.
+`packaging` only ever makes a job RUN that would otherwise skip: a pull request
 that touches the packaging inputs themselves runs the 22-minute Debian and APT smoke,
 because those are the only pull requests that can break it and "caught on the merge to
 main" means a revert rather than a red check. EVERY job that `needs:` the classifier opens
@@ -819,7 +826,8 @@ direction: they SKIP test steps. Five rules bound them.
   selects every package. Nothing else may read it: a step is gated on the classifier's
   OUTPUT, never on the variable, and `ci_test_coverage_test` refuses any other shape.
 * STEPS, NEVER A REQUIRED JOB. Every job that reports a required context still runs and
-  still reports it; `android-check`, which reports none, is the one job gated whole. A
+  still reports it; `android-check` and `android-host-jni`, which report none, are gated
+  whole on `pull_request` via `android` and run on every code `merge_group` and `push`. A
   gated step carries the one condition the coverage walk credits,
   `contains(fromJSON(needs.changes.outputs.pkgs), '<package>')`, and a companion step
   under the exact negation of that condition prints one line beginning `selection:`, so
@@ -842,11 +850,12 @@ direction: they SKIP test steps. Five rules bound them.
   line when it skips.
 
 The supported subset, stated plainly: the selection narrows PER-PACKAGE test steps on pull
-requests and on harness-only merge groups, and a change that reaches no package also moves
-`test-macos` to Linux with every step skipped. It does NOT narrow the workspace build of a change
-that reaches a package, it gates one job whole and no other, `android-check`, which reports no
-required status context, it does not apply to `push` or `workflow_dispatch`, and it never removes
-a required status context.
+requests and on harness-only merge groups, a change that reaches no package also moves
+`test-macos` to Linux with every step skipped, and `crate-macos-*` defers to `merge_group`
+and `main` on `pull_request`. It does NOT narrow the workspace build of a change
+that reaches a package, it gates only the unrequired Android jobs (`android-check` and
+`android-host-jni`) whole on `pull_request`, it does not apply to `push` or
+`workflow_dispatch`, and it never removes a required status context.
 
 EVERY test step names its PACKAGES explicitly; there is no blanket `cargo test --workspace`
 on the root workspace, which makes coverage a hand list.
