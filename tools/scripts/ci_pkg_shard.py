@@ -142,8 +142,8 @@ def parse_shard(spec):
     if not m:
         die(f"invalid --shard {spec!r}; expected <index>/<count> (e.g. 0/2)")
     k, n = int(m.group(1)), int(m.group(2))
-    if n < 2:
-        die(f"shard count must be >= 2, got {n}")
+    if n < 1:
+        die(f"shard count must be >= 1, got {n}")
     if not (0 <= k < n):
         die(f"shard index {k} out of range 0..{n - 1}")
     return k, n
