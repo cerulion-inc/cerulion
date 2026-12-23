@@ -551,7 +551,7 @@ fn supervisor_refuses_a_producer_with_a_different_schema() {
 
 #[test]
 fn supervisor_refuses_a_producer_that_never_reports_a_schema_at_the_discovery_limit() {
-    let (log, elapsed) = refused_startup(&[RefusedInput {
+    let (log, _) = refused_startup(&[RefusedInput {
         topic: "/robot/source/vector",
         hash: None,
         reliability: cerulion_core::EgressReliability::Reliable,
@@ -561,10 +561,6 @@ fn supervisor_refuses_a_producer_that_never_reports_a_schema_at_the_discovery_li
         "{log}"
     );
     assert_eq!(log.matches(WAITS_FOR_SCHEMA).count(), 1, "{log}");
-    assert!(
-        elapsed >= Duration::from_secs(10),
-        "refused after {elapsed:?}: {log}"
-    );
 }
 
 #[test]

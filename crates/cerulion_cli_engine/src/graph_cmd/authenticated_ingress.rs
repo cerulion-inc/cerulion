@@ -1373,6 +1373,30 @@ mod tests {
     }
 
     #[test]
+    fn discovery_keeps_reading_an_unknown_schema_until_its_deadline() {
+        let _clock = ScriptedDiscoveryClock::start();
+        // Each pause between reads moves the scripted clock 100 ms, so a 1 s
+        // deadline allows the first read and ten more.
+        let deadline = discovery_now() + Duration::from_secs(1);
+        let mut reads = 0;
+        let catalogs = discover_until_settled(&[input()], "ingress", deadline, &|| false, || {
+            reads += 1;
+            assert!(
+                reads <= 11,
+                "discovery read again past its deadline after {reads} reads"
+            );
+            Ok(snapshot(vec![with_schema("paired-camera", None)]))
+        })
+        .unwrap();
+        assert_eq!(reads, 11);
+        assert_eq!(discovery_now(), deadline);
+        assert!(select_one(&catalogs.robots)
+            .unwrap_err()
+            .to_string()
+            .contains("producer schema is unknown"));
+    }
+
+    #[test]
     fn discovery_stops_reading_once_cancelled_and_passes_a_discovery_error_through() {
         let reads = std::cell::Cell::new(0);
         let Err(interrupted) = discover_until_settled(
