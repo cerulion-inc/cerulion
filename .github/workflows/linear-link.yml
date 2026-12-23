@@ -19,10 +19,8 @@ jobs:
           EVENT_NAME: ${{ github.event_name }}
           # Title and body are read from the event payload file, not passed
           # through ${{ }}, so they never land in the run log.
-          PR_TITLE_JQ: >-
-            objects | if has("pull_request") then .pull_request.title | strings else "" end
-          PR_BODY_JQ: >-
-            objects | if has("pull_request") then .pull_request | objects | select(has("body")) | .body // "" | strings else "" end
+          PR_TITLE_JQ: 'objects | if has("pull_request") then .pull_request.title | strings else "" end'
+          PR_BODY_JQ: 'objects | if has("pull_request") then .pull_request | objects | select(has("body")) | .body // "" | strings else "" end'
           PR_BRANCH: ${{ github.event.pull_request.head.ref }}
           PR_AUTHOR: ${{ github.event.pull_request.user.login }}
           PR_LABELS: ${{ join(github.event.pull_request.labels.*.name, ',') }}
