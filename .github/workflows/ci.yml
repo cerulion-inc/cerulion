@@ -8118,14 +8118,17 @@ jobs:
           pid_pip=$!
           # The debug CLI build and the release wheel build write different
           # profiles, so run them side by side in separate target directories.
-          # Hard links seed the wheel directory with the restored cache; cargo
-          # replaces files by rename, so neither build edits the other's files.
-          (cd ../.. && CARGO_TARGET_DIR="$PY_TARGET" cargo build --timings --locked --no-default-features -p cerulion_cli -p test_node_macro_period_cdylib --features test_node_macro_period_cdylib/default > "$RUNNER_TEMP/py-cli-build.log" 2>&1; echo "$?" > "$RUNNER_TEMP/py-cli-build.status") & disown
-          wait "$pid_pip"
-          mkdir -p dist
+          # Hard links give the wheel build the restored cache; cargo replaces
+          # files by rename, so neither build edits the other's files.
+          # Seed the wheel directory from the restored cache BEFORE the debug
+          # build starts: copying while cargo writes and removes intermediates
+          # races with it (cp: cannot stat ... .rcgu.o).
           wheel_target="$PWD/target-wheel"
           rm -rf "$wheel_target"
           if [ -d "$PY_TARGET" ]; then cp -al "$PY_TARGET" "$wheel_target"; else mkdir -p "$wheel_target"; fi
+          (cd ../.. && CARGO_TARGET_DIR="$PY_TARGET" cargo build --timings --locked --no-default-features -p cerulion_cli -p test_node_macro_period_cdylib --features test_node_macro_period_cdylib/default > "$RUNNER_TEMP/py-cli-build.log" 2>&1; echo "$?" > "$RUNNER_TEMP/py-cli-build.status") & disown
+          wait "$pid_pip"
+          mkdir -p dist
           CARGO_TARGET_DIR="$wheel_target" "$RUNNER_TEMP/pyvenv/bin/maturin" build --release --locked -m Cargo.toml -o dist
           while [ ! -f "$RUNNER_TEMP/py-cli-build.status" ]; do sleep 2; done
           cat "$RUNNER_TEMP/py-cli-build.log"
