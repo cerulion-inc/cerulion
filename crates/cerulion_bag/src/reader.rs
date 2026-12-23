@@ -567,70 +567,29 @@ struct LegacyBuildNotes {
     remap_topics: BTreeMap<String, TopicRemapNotes>,
 }
 
-/// Per-topic coalesced hash-remap outcomes matching
-/// [`BagReader::hash_remap_latches`]. Keeping runs per topic avoids fragmenting
-/// alternating failing topics, and folding single-frame `(Miss, Hit)` cycles
-/// keeps per-frame switching bounded without changing any warning or counter.
-#[derive(Default)]
+/// Per-topic bounded hash-remap summary collected while building
+/// [`LegacyFrames`]. Fixed O(1) size per topic regardless of how frames
+/// alternate between distinct unexpected hashes or between misses and hits.
+#[derive(Debug, Default, Clone, Copy, PartialEq, Eq)]
 struct TopicRemapNotes {
-    runs: Vec<TopicRemapRun>,
-    failing: bool,
-    seen_leading_hit: bool,
-}
-
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
-enum TopicRemapRun {
-    Hit,
-    Miss {
-        miss: HashRemapMiss,
-        count: u64,
-    },
-    /// A single miss immediately closed by a hit, repeated `cycles` times.
-    AlternatingMissHit {
-        miss: HashRemapMiss,
-        cycles: u64,
-    },
+    leading_hit: bool,
+    first_miss: Option<HashRemapMiss>,
+    misses: u64,
+    trailing_hit: bool,
 }
 
 impl TopicRemapNotes {
     fn record_miss(&mut self, miss: HashRemapMiss) {
-        self.failing = true;
-        if let Some(TopicRemapRun::Miss {
-            miss: last_miss,
-            count,
-        }) = self.runs.last_mut()
-        {
-            if *last_miss == miss {
-                *count += 1;
-                return;
-            }
-        }
-        self.runs.push(TopicRemapRun::Miss { miss, count: 1 });
+        self.first_miss.get_or_insert(miss);
+        self.misses += 1;
+        self.trailing_hit = false;
     }
 
     fn record_hit(&mut self, reader_has_prior_misses: bool) {
-        if self.failing {
-            self.failing = false;
-            if let Some(&TopicRemapRun::Miss { miss, count: 1 }) = self.runs.last() {
-                self.runs.pop();
-                if let Some(TopicRemapRun::AlternatingMissHit {
-                    miss: prev_miss,
-                    cycles,
-                }) = self.runs.last_mut()
-                {
-                    if *prev_miss == miss {
-                        *cycles += 1;
-                        return;
-                    }
-                }
-                self.runs
-                    .push(TopicRemapRun::AlternatingMissHit { miss, cycles: 1 });
-            } else {
-                self.runs.push(TopicRemapRun::Hit);
-            }
-        } else if reader_has_prior_misses && !self.seen_leading_hit {
-            self.seen_leading_hit = true;
-            self.runs.push(TopicRemapRun::Hit);
+        if self.misses > 0 {
+            self.trailing_hit = true;
+        } else if reader_has_prior_misses {
+            self.leading_hit = true;
         }
     }
 }
@@ -1397,21 +1356,16 @@ impl BagReader {
             }
         }
         for (topic, topic_notes) in notes.remap_topics {
-            for run in topic_notes.runs {
-                match run {
-                    TopicRemapRun::Hit => self.note_hash_remap_hit(&topic),
-                    TopicRemapRun::Miss { miss, count } => {
-                        for _ in 0..count {
-                            self.note_hash_remap_miss(&topic, &miss);
-                        }
-                    }
-                    TopicRemapRun::AlternatingMissHit { miss, cycles } => {
-                        for _ in 0..cycles {
-                            self.note_hash_remap_miss(&topic, &miss);
-                            self.note_hash_remap_hit(&topic);
-                        }
-                    }
+            if topic_notes.leading_hit {
+                self.note_hash_remap_hit(&topic);
+            }
+            if let Some(miss) = topic_notes.first_miss {
+                for _ in 0..topic_notes.misses {
+                    self.note_hash_remap_miss(&topic, &miss);
                 }
+            }
+            if topic_notes.trailing_hit {
+                self.note_hash_remap_hit(&topic);
             }
         }
     }
@@ -3833,7 +3787,7 @@ mod log_time_tests {
 
 #[cfg(test)]
 mod legacy_build_notes_tests {
-    use super::{LegacyBuildNotes, TopicRemapRun};
+    use super::{LegacyBuildNotes, TopicRemapNotes};
     use crate::HashRemapMiss;
 
     #[test]
@@ -3847,21 +3801,24 @@ mod legacy_build_notes_tests {
             let topic = if i % 2 == 0 { "/topic_a" } else { "/topic_b" };
             notes.record_remap_miss(topic, miss);
         }
-        let total_entries: usize = notes.remap_topics.values().map(|t| t.runs.len()).sum();
-        assert_eq!(total_entries, 2);
+        assert_eq!(notes.remap_topics.len(), 2);
         assert_eq!(
-            notes.remap_topics["/topic_a"].runs,
-            vec![TopicRemapRun::Miss {
-                miss,
-                count: 500_000
-            }]
+            notes.remap_topics["/topic_a"],
+            TopicRemapNotes {
+                leading_hit: false,
+                first_miss: Some(miss),
+                misses: 500_000,
+                trailing_hit: false,
+            }
         );
         assert_eq!(
-            notes.remap_topics["/topic_b"].runs,
-            vec![TopicRemapRun::Miss {
-                miss,
-                count: 500_000
-            }]
+            notes.remap_topics["/topic_b"],
+            TopicRemapNotes {
+                leading_hit: false,
+                first_miss: Some(miss),
+                misses: 500_000,
+                trailing_hit: false,
+            }
         );
     }
 
@@ -3879,14 +3836,42 @@ mod legacy_build_notes_tests {
                 notes.record_remap_hit("/topic_a", false);
             }
         }
-        let total_entries: usize = notes.remap_topics.values().map(|t| t.runs.len()).sum();
-        assert_eq!(total_entries, 1);
+        assert_eq!(notes.remap_topics.len(), 1);
         assert_eq!(
-            notes.remap_topics["/topic_a"].runs,
-            vec![TopicRemapRun::AlternatingMissHit {
-                miss,
-                cycles: 500_000
-            }]
+            notes.remap_topics["/topic_a"],
+            TopicRemapNotes {
+                leading_hit: false,
+                first_miss: Some(miss),
+                misses: 500_000,
+                trailing_hit: true,
+            }
+        );
+    }
+
+    #[test]
+    fn one_topic_alternating_between_distinct_unexpected_hashes_stays_bounded() {
+        let miss_a = HashRemapMiss::Different {
+            expected: 0x1111,
+            found: 0x2222,
+        };
+        let miss_b = HashRemapMiss::Different {
+            expected: 0x1111,
+            found: 0x3333,
+        };
+        let mut notes = LegacyBuildNotes::default();
+        for i in 0..1_000_000usize {
+            let miss = if i % 2 == 0 { miss_a } else { miss_b };
+            notes.record_remap_miss("/topic_a", miss);
+        }
+        assert_eq!(notes.remap_topics.len(), 1);
+        assert_eq!(
+            notes.remap_topics["/topic_a"],
+            TopicRemapNotes {
+                leading_hit: false,
+                first_miss: Some(miss_a),
+                misses: 1_000_000,
+                trailing_hit: false,
+            }
         );
     }
 }
