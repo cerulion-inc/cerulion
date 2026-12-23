@@ -11,8 +11,7 @@
 //!
 //! Every `extern "C"` function upholds the rmw contract: null-check all
 //! pointers; verify the implementation identifier on entities whose
-//! `data` payload is dereferenced (pure-default getters like
-//! `*_get_actual_qos` only null-check); never unwind across the FFI
+//! `data` payload is dereferenced; never unwind across the FFI
 //! boundary. Substantive entry points — including the init.rs bootstrap
 //! surface — wrap their bodies in `ffi::ffi_guard` (catch_unwind →
 //! `RMW_RET_ERROR`/null + `tracing::error!`), so even an internal logic
