@@ -504,19 +504,39 @@ select_packages() {
 #
 # Runs unconditionally on `push` to `main`, `workflow_dispatch`, when
 # `CI_SELECTION` is not `on`, or when `merge_group` has no changed paths (e.g.
-# unresolved merge base). On `pull_request` (and `merge_group` with changed
-# paths), delegates to `tools/scripts/ci_test_router.py --python-client`, which
-# derives the inputs from `crates/cerulion_py` metadata, ci.yml's `python-client`
-# root builds, and pytest source references. Fails closed (`true`) on any error.
+# unresolved merge base).
+#
+# On `merge_group`, delegates to `tools/scripts/ci_test_router.py --python-client`
+# (the full code-derived closure: `crates/cerulion_py` metadata, ci.yml root
+# builds, and pytest source references), so every queue batch touching any
+# Python client input runs on macOS before landing on `main`.
+#
+# On `pull_request`, `Python client (ubuntu-latest)` already runs for the full
+# `cerulion_core` closure; the macOS leg runs on PRs that directly touch
+# `crates/cerulion_py/` or `docs/python.md` (and on `merge_group` + `main` for
+# indirect root-crate changes). Fails closed (`true`) on any router error.
 classify_python_macos() {
     local input=$1 switch=${CI_SELECTION:-on} event=${GITHUB_EVENT_NAME:-}
-    local out val why
+    local out val why path
     if [ "$event" != "pull_request" ] && [ "$event" != "merge_group" ]; then
         printf 'python_macos=true\nreason=event:%s\n' "${event:-none}"
         return 0
     fi
     if [ "$switch" != "on" ]; then
         printf 'python_macos=true\nreason=switch:%s\n' "$switch"
+        return 0
+    fi
+    if [ "$event" = "pull_request" ]; then
+        while IFS= read -r path; do
+            [ -n "$path" ] || continue
+            case "$path" in
+                crates/cerulion_py|crates/cerulion_py/*|docs/python.md)
+                    printf 'python_macos=true\nreason=pr-direct:%s\n' "$path"
+                    return 0
+                    ;;
+            esac
+        done <<< "$input"
+        printf 'python_macos=false\nreason=pr-deferred-to-merge-group\n'
         return 0
     fi
     if [ "$event" = "merge_group" ] && [ -z "${input//[[:space:]]/}" ]; then
@@ -917,16 +937,19 @@ workflow_dispatch;;crates/cerulion_viz/bin/cerulion_vizd/src/main.rs|true
 pull_request;off;crates/cerulion_viz/bin/cerulion_vizd/src/main.rs|true
 pull_request;on;crates/cerulion_py/src/lib.rs|true
 pull_request;on;docs/python.md|true
-pull_request;on;crates/cerulion_cli_engine/src/starters/obstacle_avoidance/README.md|true
-pull_request;on;crates/cerulion_cli_engine/AGENTS.md|false
-pull_request;on;crates/cerulion_core/src/wire.rs|true
-pull_request;on;crates/cerulion_core/tests/replay_test.rs|false
+pull_request;on;crates/cerulion_core/src/wire.rs|false
+pull_request;on;.github/workflows/ci.yml|false
 pull_request;on;crates/cerulion_viz/bin/cerulion_vizd/src/main.rs|false
 pull_request;on;docs/user-api.md|false
 pull_request;on;harness/install.sh|false
-pull_request;on;.github/workflows/ci.yml|true
 merge_group;on;crates/cerulion_viz/bin/cerulion_vizd/src/main.rs|false
 merge_group;on;crates/cerulion_py/src/lib.rs|true
+merge_group;on;docs/python.md|true
+merge_group;on;crates/cerulion_cli_engine/src/starters/obstacle_avoidance/README.md|true
+merge_group;on;crates/cerulion_cli_engine/AGENTS.md|false
+merge_group;on;crates/cerulion_core/src/wire.rs|true
+merge_group;on;crates/cerulion_core/tests/replay_test.rs|false
+merge_group;on;.github/workflows/ci.yml|true
 merge_group;on;|true
 '
     while IFS= read -r line; do
