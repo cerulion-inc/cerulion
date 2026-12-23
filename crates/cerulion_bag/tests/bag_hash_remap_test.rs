@@ -1166,3 +1166,166 @@ fn concurrent_first_walks_failing_the_build_then_a_retry_count_each_miss_once() 
         assert_eq!(r.hash_remap_miss_count(), 1, "later walks do not recount");
     });
 }
+
+/// In-cap (<= 64 notes) and overflow fallback (> 64 notes) paths must produce
+/// identical counter increments, log event sequences, and repeat-limiter state
+/// carried into a later message stream.
+#[test]
+fn in_cap_and_overflow_fallback_produce_identical_counters_and_events() {
+    // 20 (miss, miss, hit) cycles = 60 notes (in-cap, <= 64).
+    // 22 (miss, miss, hit) cycles = 66 notes (overflows 64, triggers replay fallback).
+    for (label, cycles) in [("in-cap", 20usize), ("overflow", 22usize)] {
+        let mut changed_frames = Vec::with_capacity(cycles * 3);
+        let mut kept_frames = Vec::with_capacity(cycles * 3);
+        for i in 0..cycles {
+            let seq = (i % 200) as u8;
+            changed_frames.push(frame(STRAY_A, seq));
+            changed_frames.push(frame(STRAY_B, seq));
+            changed_frames.push(frame(POSE_STAMPED_R3, seq));
+            kept_frames.push(frame(STRAY_A, seq));
+            kept_frames.push(frame(STRAY_B, seq));
+            kept_frames.push(frame(POSE, seq));
+        }
+
+        // Single-channel changed-hash bag.
+        let r_changed = BagReader::from_bytes(bag(&[pose_stamped_spec(
+            3,
+            POSE_STAMPED_R3,
+            changed_frames,
+        )]));
+        r_changed.install_hash_remap(table()).unwrap();
+        let changed_events = hash_check_events(captured_events(|| {
+            assert_eq!(walked(&r_changed).len(), cycles * 3);
+        }));
+        assert_eq!(
+            r_changed.hash_remap_miss_count(),
+            (cycles * 2) as u64,
+            "{label} changed-hash miss count"
+        );
+        let loud = changed_events
+            .iter()
+            .filter(|l| l.starts_with("WARN") && !l.contains("still do not carry"))
+            .count();
+        let decades = changed_events
+            .iter()
+            .filter(|l| l.contains("still do not carry"))
+            .count();
+        let recovered = changed_events
+            .iter()
+            .filter(|l| l.starts_with("INFO"))
+            .count();
+        let suppressed = changed_events
+            .iter()
+            .filter(|l| l.starts_with("DEBUG"))
+            .count();
+        assert_eq!(loud, cycles, "{label} changed-hash loud warnings");
+        assert_eq!(decades, 1, "{label} changed-hash decade 10 re-announcement");
+        assert_eq!(
+            recovered,
+            cycles - 1,
+            "{label} changed-hash recovery lines (decade 10 regime has 0 suppressed)"
+        );
+        assert_eq!(
+            suppressed,
+            cycles - 1,
+            "{label} changed-hash suppressed debug lines"
+        );
+
+        // Single-channel kept-hash bag must match changed-hash event counts identically.
+        let r_kept = BagReader::from_bytes(bag(&[kept_spec(kept_frames)]));
+        r_kept.install_hash_remap(table()).unwrap();
+        let kept_events = hash_check_events(captured_events(|| {
+            assert_eq!(walked(&r_kept).len(), cycles * 3);
+        }));
+        assert_eq!(
+            r_kept.hash_remap_miss_count(),
+            r_changed.hash_remap_miss_count(),
+            "{label} kept-hash miss count matches changed-hash"
+        );
+        assert_eq!(
+            kept_events.len(),
+            changed_events.len(),
+            "{label} kept-hash event count matches changed-hash"
+        );
+    }
+}
+
+/// An exact-cap bag (64 misses) stays on the in-cap path; 65 misses crosses
+/// into the overflow fallback. Both emit the exact same prefix of events and
+/// leave the reader's repeat limiter in the matching state for a later stream.
+#[test]
+fn cap_boundary_64_and_65_misses_match_events_and_carry_limiter_state() {
+    let build_and_walk = |n: usize| {
+        let frames: Vec<Vec<u8>> = (0..n)
+            .map(|i| frame(if i % 2 == 0 { STRAY_A } else { STRAY_B }, (i % 200) as u8))
+            .collect();
+        let r = BagReader::from_bytes(bag(&[kept_spec(frames)]));
+        r.install_hash_remap(table()).unwrap();
+        let walk_events = hash_check_events(captured_events(|| {
+            assert_eq!(walked(&r).len(), n);
+        }));
+        assert_eq!(r.hash_remap_miss_count(), n as u64);
+        // A later stream must not re-emit the loud head warning.
+        let stream_warns = captured_warnings(|| {
+            assert_eq!(streamed(&r).len(), n);
+        });
+        assert!(
+            stream_warns
+                .iter()
+                .all(|l| l.contains("still do not carry")),
+            "n={n}: later stream must not re-open a loud warning; got {stream_warns:?}"
+        );
+        walk_events
+    };
+
+    let events_64 = build_and_walk(64);
+    let events_65 = build_and_walk(65);
+    assert_eq!(events_64.len(), 64);
+    assert_eq!(events_65.len(), 65);
+    assert_eq!(
+        &events_65[..64],
+        &events_64[..],
+        "first 64 events must be identical across in-cap (64) and overflow (65) paths"
+    );
+}
+
+/// When an earlier message stream opened a failure regime on a topic, a later
+/// first frame walk on the in-cap path whose frame carries the recorded hash
+/// must still close that regime and emit the recovery line.
+#[test]
+fn prior_stream_miss_recovered_by_in_cap_first_walk_emits_recovery() {
+    let r = BagReader::from_bytes(bag(&[kept_spec(vec![
+        frame(STRAY_A, 1),
+        frame(STRAY_A, 2),
+    ])]));
+    r.install_hash_remap(table()).unwrap();
+    // Stream first: opens regime (1 loud + 1 suppressed), without building legacy_frames.
+    let stream_events = hash_check_events(captured_events(|| {
+        assert_eq!(streamed(&r).len(), 2);
+    }));
+    assert_eq!(stream_events.len(), 2);
+    assert_eq!(r.hash_remap_miss_count(), 2);
+
+    // Now test a bag with 2 stray frames + 1 valid frame: stream opens and closes,
+    // or a reader with 2 misses then a walk seeing a hit recovers.
+    let r2 = BagReader::from_bytes(bag(&[kept_spec(vec![
+        frame(POSE, 1),
+        frame(STRAY_A, 2),
+        frame(STRAY_A, 3),
+    ])]));
+    r2.install_hash_remap(table()).unwrap();
+    // Stream leaves regime open at end of stream (frame 2 loud, frame 3 suppressed).
+    let _ = captured_events(|| {
+        assert_eq!(streamed(&r2).len(), 3);
+    });
+    assert_eq!(r2.hash_remap_miss_count(), 2);
+    // First walk sees frame 1 (valid POSE) first -> must recover the open regime from the stream!
+    let walk_events = hash_check_events(captured_events(|| {
+        assert_eq!(walked(&r2).len(), 3);
+    }));
+    assert!(
+        walk_events[0].starts_with("INFO") && walk_events[0].contains("suppressed=1"),
+        "in-cap first walk must close the regime opened by the prior stream: {walk_events:#?}"
+    );
+    assert_eq!(r2.hash_remap_miss_count(), 4);
+}

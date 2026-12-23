@@ -554,6 +554,119 @@ fn check_recorded_hash(src: &[u8], recorded: u64) -> Result<(), HashRemapMiss> {
     remap_frame_schema_hash(&mut head[..n], recorded, recorded)
 }
 
+/// Cap on check notes kept in memory during one [`BagReader::legacy_frames`]
+/// build. A normal bag (no stray or passthrough frames) stores nothing; a bag
+/// with at most this many state-changing check notes publishes them directly
+/// without a replay walk; past this cap the buffer drops its entries and falls
+/// back to [`BagReader::publish_legacy_build_checks`], keeping build memory
+/// bounded on adversarial inputs.
+const LEGACY_BUILD_NOTE_CAP: usize = 64;
+
+enum LegacyBuildNote<'a> {
+    Passthrough {
+        topic: &'a str,
+        error: FrameUpgradeError,
+    },
+    RemapMiss {
+        topic: &'a str,
+        miss: HashRemapMiss,
+    },
+    RemapHit {
+        topic: &'a str,
+    },
+}
+
+struct LegacyBuildNotes<'a> {
+    entries: Vec<LegacyBuildNote<'a>>,
+    /// Topics that may currently have an open failure regime in
+    /// [`BagReader::hash_remap_latches`] (opened by a miss in this build, or
+    /// already open from an earlier stream). Only a hit on a topic in this set
+    /// can close a regime; consecutive hits are no-ops and are not recorded.
+    open_regimes: std::collections::HashSet<&'a str>,
+    overflowed: bool,
+}
+
+impl<'a> LegacyBuildNotes<'a> {
+    // hot-path-alloc-ok-fn: once per reader, a version 1 or earlier-hash recording only.
+    fn new(prior_misses: bool, built: &LegacyFrames, topic_by_id: &BTreeMap<u16, &'a str>) -> Self {
+        let mut notes = Self {
+            entries: Vec::new(),
+            open_regimes: std::collections::HashSet::new(),
+            overflowed: false,
+        };
+        if prior_misses {
+            for id in built.remaps.keys().chain(built.kept.keys()) {
+                let topic = topic_by_id.get(id).copied().unwrap_or("<unknown>");
+                notes.open_regimes.insert(topic);
+                if notes.open_regimes.len() > LEGACY_BUILD_NOTE_CAP {
+                    notes.overflow();
+                    break;
+                }
+            }
+        }
+        notes
+    }
+
+    #[inline]
+    fn is_overflowed(&self) -> bool {
+        self.overflowed
+    }
+
+    #[inline]
+    fn needs_hit_note(&self) -> bool {
+        !self.overflowed && !self.open_regimes.is_empty()
+    }
+
+    fn overflow(&mut self) {
+        self.overflowed = true;
+        self.entries.clear();
+        self.entries.shrink_to_fit();
+        self.open_regimes.clear();
+        self.open_regimes.shrink_to_fit();
+    }
+
+    // hot-path-alloc-ok-fn: bounded to LEGACY_BUILD_NOTE_CAP entries on cold recording read path.
+    fn push(&mut self, note: LegacyBuildNote<'a>) {
+        if self.overflowed {
+            return;
+        }
+        if self.entries.len() >= LEGACY_BUILD_NOTE_CAP {
+            self.overflow();
+            return;
+        }
+        self.entries.push(note);
+    }
+
+    // hot-path-alloc-ok-fn: bounded to LEGACY_BUILD_NOTE_CAP entries on cold recording read path.
+    fn record_passthrough(&mut self, topic: &'a str, error: FrameUpgradeError) {
+        self.push(LegacyBuildNote::Passthrough { topic, error });
+    }
+
+    // hot-path-alloc-ok-fn: bounded to LEGACY_BUILD_NOTE_CAP entries on cold recording read path.
+    fn record_remap_miss(&mut self, topic: &'a str, miss: HashRemapMiss) {
+        if self.overflowed {
+            return;
+        }
+        if self.entries.len() >= LEGACY_BUILD_NOTE_CAP {
+            self.overflow();
+            return;
+        }
+        self.entries
+            .push(LegacyBuildNote::RemapMiss { topic, miss });
+        self.open_regimes.insert(topic);
+    }
+
+    // hot-path-alloc-ok-fn: bounded to LEGACY_BUILD_NOTE_CAP entries on cold recording read path.
+    fn record_remap_hit(&mut self, topic: &'a str) {
+        if self.overflowed || self.open_regimes.is_empty() {
+            return;
+        }
+        if self.open_regimes.remove(topic) {
+            self.push(LegacyBuildNote::RemapHit { topic });
+        }
+    }
+}
+
 impl LegacyFrames {
     /// How a mapped frame of a version 1 channel is served; `None` only for a
     /// frame the copy was not built from (unreachable for one walk of one bag).
@@ -1127,7 +1240,8 @@ impl BagReader {
         // the current recipe, or of the previous one with a hash the installed
         // remap holds.
         let mut migrate_takes_all = true;
-        if let Ok(chans) = self.channels() {
+        let chans = self.channels().unwrap_or_default();
+        {
             for c in &chans {
                 match channel_header(&c.topic, c.descriptor.as_ref()) {
                     ChannelHeader::Current => {}
@@ -1159,6 +1273,15 @@ impl BagReader {
                 }
             }
         }
+        if built.channels.is_empty() && built.kept.is_empty() {
+            let _ = self.legacy.set(built);
+            return Ok(self.legacy.get().expect("legacy frames just initialized"));
+        }
+        let topic_by_id: BTreeMap<u16, &str> =
+            chans.iter().map(|c| (c.id, c.topic.as_str())).collect();
+        let topic_of = |id: u16| topic_by_id.get(&id).copied().unwrap_or("<unknown>");
+        let prior_misses = self.hash_remap_misses.load(Ordering::Relaxed) > 0;
+        let mut notes = LegacyBuildNotes::new(prior_misses, &built, &topic_by_id);
         if !built.channels.is_empty() {
             let grow = WireHeader::SIZE - V1_HEADER_SIZE;
             let mut total = 0usize;
@@ -1211,10 +1334,11 @@ impl BagReader {
                             Some(n)
                         }
                         Err(
-                            _e @ (FrameUpgradeError::TooShort { .. }
+                            e @ (FrameUpgradeError::TooShort { .. }
                             | FrameUpgradeError::SizeMismatch { .. }),
                         ) => {
                             built.arena.truncate(at);
+                            notes.record_passthrough(topic_of(channel_id), e);
                             None
                         }
                         Err(e) => {
@@ -1232,8 +1356,14 @@ impl BagReader {
                     continue;
                 };
                 if let Some(&(recorded, current)) = built.remaps.get(&channel_id) {
-                    let _ =
-                        remap_frame_schema_hash(&mut built.arena[at..at + n], recorded, current);
+                    match remap_frame_schema_hash(&mut built.arena[at..at + n], recorded, current) {
+                        Ok(()) => {
+                            if notes.needs_hit_note() {
+                                notes.record_remap_hit(topic_of(channel_id));
+                            }
+                        }
+                        Err(miss) => notes.record_remap_miss(topic_of(channel_id), miss),
+                    }
                 }
                 built.index.push((span.offset, LegacySlot::Upgraded(at, n)));
             }
@@ -1248,21 +1378,41 @@ impl BagReader {
                 let Some(&hash) = built.kept.get(&channel_id) else {
                     continue;
                 };
-                // The first 8 bytes only: the hash is checked and, being kept,
-                // rewritten to itself on a stack copy of them.
-                let src = self.frame(&span);
-                let n = src.len().min(8);
-                let mut head = [0u8; 8];
-                head[..n].copy_from_slice(&src[..n]);
-                let _ = remap_frame_schema_hash(&mut head[..n], hash, hash);
+                if notes.is_overflowed() {
+                    continue;
+                }
+                match check_recorded_hash(self.frame(&span), hash) {
+                    Ok(()) => {
+                        if notes.needs_hit_note() {
+                            notes.record_remap_hit(topic_of(channel_id));
+                        }
+                    }
+                    Err(miss) => notes.record_remap_miss(topic_of(channel_id), miss),
+                }
             }
         }
-        // Every walk succeeded. Replay the checks in the order the build made
-        // them and publish their counts and warnings now, before
+        // Every walk succeeded. Publish the check counts and warnings before
         // `self.legacy.set(built)` makes the frames visible, so any thread
-        // observing `self.legacy.get()` sees the committed counts. Nothing is
-        // kept per frame between the check and the publish.
-        self.publish_legacy_build_checks(&built)?;
+        // observing `self.legacy.get()` sees the committed counts. Normal bags
+        // and small miss bursts publish directly from the bounded note buffer;
+        // only an overflowed buffer falls back to the replay walk.
+        if notes.is_overflowed() {
+            self.publish_legacy_build_checks(&built)?;
+        } else {
+            for note in notes.entries {
+                match note {
+                    LegacyBuildNote::Passthrough { topic, error } => {
+                        self.note_legacy_passthrough(topic, &error);
+                    }
+                    LegacyBuildNote::RemapMiss { topic, miss } => {
+                        self.note_hash_remap_miss(topic, &miss);
+                    }
+                    LegacyBuildNote::RemapHit { topic } => {
+                        self.note_hash_remap_hit(topic);
+                    }
+                }
+            }
+        }
         let _ = self.legacy.set(built);
         Ok(self.legacy.get().expect("legacy frames just initialized"))
     }
@@ -3831,5 +3981,57 @@ mod log_time_tests {
             "the trailing reserved message was skipped"
         );
         std::fs::remove_file(&path).ok();
+    }
+    #[test]
+    fn legacy_build_notes_stays_in_cap_at_limit_and_overflows_past_it() {
+        use super::{
+            BTreeMap, HashRemapMiss, LegacyBuildNotes, LegacyFrames, LEGACY_BUILD_NOTE_CAP,
+        };
+        let built = LegacyFrames::default();
+        let topics = BTreeMap::new();
+        let mut notes = LegacyBuildNotes::new(false, &built, &topics);
+        let miss = HashRemapMiss::Different {
+            expected: 1,
+            found: 2,
+        };
+        // Consecutive hits with no open regime record nothing.
+        for _ in 0..100 {
+            assert!(!notes.needs_hit_note());
+            notes.record_remap_hit("/a");
+        }
+        assert!(notes.entries.is_empty());
+        assert!(!notes.is_overflowed());
+
+        // Fill up to the exact cap: 64 misses stay in-cap.
+        for _ in 0..LEGACY_BUILD_NOTE_CAP {
+            notes.record_remap_miss("/a", miss);
+        }
+        assert!(!notes.is_overflowed());
+        assert_eq!(notes.entries.len(), LEGACY_BUILD_NOTE_CAP);
+
+        // One more note overflows and frees the buffer.
+        notes.record_remap_hit("/a");
+        assert!(notes.is_overflowed());
+        assert!(notes.entries.is_empty());
+        assert_eq!(notes.entries.capacity(), 0);
+        assert!(notes.open_regimes.is_empty());
+    }
+
+    #[test]
+    fn legacy_build_notes_deduplicates_consecutive_hits_and_tracks_prior_misses() {
+        use super::{BTreeMap, LegacyBuildNotes, LegacyFrames};
+        let mut built = LegacyFrames::default();
+        built.kept.insert(1, 0xAA);
+        let mut topics = BTreeMap::new();
+        topics.insert(1u16, "/kept");
+        let mut notes = LegacyBuildNotes::new(true, &built, &topics);
+        assert!(notes.needs_hit_note());
+        // First hit closes the pre-existing open regime; later hits are no-ops.
+        notes.record_remap_hit("/kept");
+        notes.record_remap_hit("/kept");
+        notes.record_remap_hit("/kept");
+        assert!(!notes.is_overflowed());
+        assert_eq!(notes.entries.len(), 1);
+        assert!(!notes.needs_hit_note());
     }
 }
