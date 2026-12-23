@@ -169,6 +169,7 @@ is shown only when it fails; its stderr and the toolchain download stay on the
 terminal. The CLI then checks again and carries on with the command. When the
 new Cargo is only in `${CARGO_HOME:-$HOME/.cargo}/bin`, `node build` runs it
 from there and prints the PATH line to add.
+When `PATH` has no `cargo` but one is installed in `$CARGO_HOME/bin`, or in `~/.cargo/bin` when `CARGO_HOME` is unset, `node build` runs that `cargo` the same way, whether or not this call installed it. A `cargo` on `PATH` still wins.
 
 Off a terminal nothing is asked: the CLI prints `Rust 1.95 or newer is needed to
 build nodes.` and the command that installs it. After a no it prints the command.
