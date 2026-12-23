@@ -2987,7 +2987,7 @@ jobs:
 
   test-macos-core-0:
     name: Test (macOS) core 0 of 9
-    runs-on: ${{ needs.changes.outputs.code == 'true' && 'macos-latest' || 'ubuntu-latest' }}
+    runs-on: ${{ github.event_name != 'pull_request' && needs.changes.outputs.code == 'true' && 'macos-latest' || 'ubuntu-latest' }}
     needs: [changes]
     if: ${{ !cancelled() }}
     permissions:
@@ -2998,21 +2998,21 @@ jobs:
       CARGO_PROFILE_DEV_DEBUG: line-tables-only
     steps:
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
-        if: needs.changes.outputs.code == 'true'
+        if: github.event_name != 'pull_request' && needs.changes.outputs.code == 'true'
         with:
           fetch-depth: 200
           filter: blob:none
       - name: Prep runner
-        if: needs.changes.outputs.code == 'true'
+        if: github.event_name != 'pull_request' && needs.changes.outputs.code == 'true'
         run: python3 -B tools/scripts/ci_pkg_shard.py --prep macos
       - name: Install Rust toolchain
-        if: needs.changes.outputs.code == 'true'
+        if: github.event_name != 'pull_request' && needs.changes.outputs.code == 'true'
         uses: dtolnay/rust-toolchain@02cb101ec7c40f2c49e1d9714d64511d8e1b74de # master
         with:
           toolchain: stable
       - name: Cache cargo (restore)
         id: cache-restore-1
-        if: needs.changes.outputs.code == 'true'
+        if: github.event_name != 'pull_request' && needs.changes.outputs.code == 'true'
         uses: actions/cache/restore@55cc8345863c7cc4c66a329aec7e433d2d1c52a9 # v6.1.0
         with:
           path: |
@@ -3024,7 +3024,7 @@ jobs:
             cargo-${{ runner.os }}-main-
             cargo-${{ runner.os }}-
       - name: Restore git mtimes
-        if: needs.changes.outputs.code == 'true'
+        if: github.event_name != 'pull_request' && needs.changes.outputs.code == 'true'
         run: python3 -B tools/scripts/ci_restore_git_mtime.py target
       - name: Cache cargo, per-shard archive (age the restored fingerprints)
         if: >-
@@ -3035,25 +3035,25 @@ jobs:
           && needs.changes.outputs.code == 'true'
         run: bash tools/scripts/ci_cache_trim_target.sh age target
       - name: Build exact prerequisites for shard 0 of 9
-        if: needs.changes.outputs.code == 'true' && contains(fromJSON(needs.changes.outputs.pkgs), 'cerulion_core')
+        if: github.event_name != 'pull_request' && needs.changes.outputs.code == 'true' && contains(fromJSON(needs.changes.outputs.pkgs), 'cerulion_core')
         run: python3 -B tools/scripts/ci_pkg_shard.py --core-prereqs 0/9
       - name: Tool tarball cache key
-        if: needs.changes.outputs.code == 'true'
+        if: github.event_name != 'pull_request' && needs.changes.outputs.code == 'true'
         id: tool-tarballs-key
         run: ./tools/scripts/tool_tarball_cache.sh key >> "$GITHUB_OUTPUT"
       - name: Restore the pinned tool tarballs
-        if: needs.changes.outputs.code == 'true'
+        if: github.event_name != 'pull_request' && needs.changes.outputs.code == 'true'
         uses: actions/cache/restore@55cc8345863c7cc4c66a329aec7e433d2d1c52a9 # v6.1.0
         with:
           path: ~/.cache/cerulion-tool-tarballs
           key: ${{ steps.tool-tarballs-key.outputs.key }}
       - name: Install cargo-nextest
-        if: needs.changes.outputs.code == 'true'
+        if: github.event_name != 'pull_request' && needs.changes.outputs.code == 'true'
         env:
           CERULION_TOOL_TARBALLS: ~/.cache/cerulion-tool-tarballs
         run: ./tools/scripts/install_nextest.sh
       - name: cerulion_core tests (shard 0 of 9, nextest)
-        if: needs.changes.outputs.code == 'true' && contains(fromJSON(needs.changes.outputs.pkgs), 'cerulion_core')
+        if: github.event_name != 'pull_request' && needs.changes.outputs.code == 'true' && contains(fromJSON(needs.changes.outputs.pkgs), 'cerulion_core')
         env:
           CI_SELECTED_PACKAGES: ${{ needs.changes.outputs.pkgs }}
           CI_TEST_SHARD_EXTRA: "--timings"
@@ -3065,6 +3065,10 @@ jobs:
           SELECTED: ${{ needs.changes.outputs.pkgs }}
         run: |
           echo "selection: skipped cerulion_core (selected: $SELECTED)"
+      - name: PR deferral marker, cerulion_core
+        if: github.event_name == 'pull_request' && needs.changes.outputs.code == 'true'
+        run: |
+          echo "pr-deferral: cerulion_core macOS tests deferred to merge_group and main"
       - name: Collect the cargo timing reports
         if: always() && needs.changes.outputs.code == 'true'
         timeout-minutes: 2
@@ -3119,7 +3123,7 @@ jobs:
 
   test-macos-core-1:
     name: Test (macOS) core 1 of 9
-    runs-on: ${{ needs.changes.outputs.code == 'true' && 'macos-latest' || 'ubuntu-latest' }}
+    runs-on: ${{ github.event_name != 'pull_request' && needs.changes.outputs.code == 'true' && 'macos-latest' || 'ubuntu-latest' }}
     needs: [changes]
     if: ${{ !cancelled() }}
     timeout-minutes: 45
@@ -3127,21 +3131,21 @@ jobs:
       CARGO_PROFILE_DEV_DEBUG: line-tables-only
     steps:
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
-        if: needs.changes.outputs.code == 'true'
+        if: github.event_name != 'pull_request' && needs.changes.outputs.code == 'true'
         with:
           fetch-depth: 200
           filter: blob:none
       - name: Prep runner
-        if: needs.changes.outputs.code == 'true'
+        if: github.event_name != 'pull_request' && needs.changes.outputs.code == 'true'
         run: python3 -B tools/scripts/ci_pkg_shard.py --prep macos
       - name: Install Rust toolchain
-        if: needs.changes.outputs.code == 'true'
+        if: github.event_name != 'pull_request' && needs.changes.outputs.code == 'true'
         uses: dtolnay/rust-toolchain@02cb101ec7c40f2c49e1d9714d64511d8e1b74de # master
         with:
           toolchain: stable
       - name: Cache cargo (restore)
         id: cache-restore-1
-        if: needs.changes.outputs.code == 'true'
+        if: github.event_name != 'pull_request' && needs.changes.outputs.code == 'true'
         uses: actions/cache/restore@55cc8345863c7cc4c66a329aec7e433d2d1c52a9 # v6.1.0
         with:
           path: |
@@ -3153,28 +3157,28 @@ jobs:
             cargo-${{ runner.os }}-main-
             cargo-${{ runner.os }}-
       - name: Restore git mtimes
-        if: needs.changes.outputs.code == 'true'
+        if: github.event_name != 'pull_request' && needs.changes.outputs.code == 'true'
         run: python3 -B tools/scripts/ci_restore_git_mtime.py target
       - name: Build exact prerequisites for shard 1 of 9
-        if: needs.changes.outputs.code == 'true' && contains(fromJSON(needs.changes.outputs.pkgs), 'cerulion_core')
+        if: github.event_name != 'pull_request' && needs.changes.outputs.code == 'true' && contains(fromJSON(needs.changes.outputs.pkgs), 'cerulion_core')
         run: python3 -B tools/scripts/ci_pkg_shard.py --core-prereqs 1/9
       - name: Tool tarball cache key
-        if: needs.changes.outputs.code == 'true'
+        if: github.event_name != 'pull_request' && needs.changes.outputs.code == 'true'
         id: tool-tarballs-key
         run: ./tools/scripts/tool_tarball_cache.sh key >> "$GITHUB_OUTPUT"
       - name: Restore the pinned tool tarballs
-        if: needs.changes.outputs.code == 'true'
+        if: github.event_name != 'pull_request' && needs.changes.outputs.code == 'true'
         uses: actions/cache/restore@55cc8345863c7cc4c66a329aec7e433d2d1c52a9 # v6.1.0
         with:
           path: ~/.cache/cerulion-tool-tarballs
           key: ${{ steps.tool-tarballs-key.outputs.key }}
       - name: Install cargo-nextest
-        if: needs.changes.outputs.code == 'true'
+        if: github.event_name != 'pull_request' && needs.changes.outputs.code == 'true'
         env:
           CERULION_TOOL_TARBALLS: ~/.cache/cerulion-tool-tarballs
         run: ./tools/scripts/install_nextest.sh
       - name: cerulion_core tests (shard 1 of 9, nextest)
-        if: needs.changes.outputs.code == 'true' && contains(fromJSON(needs.changes.outputs.pkgs), 'cerulion_core')
+        if: github.event_name != 'pull_request' && needs.changes.outputs.code == 'true' && contains(fromJSON(needs.changes.outputs.pkgs), 'cerulion_core')
         env:
           CI_SELECTED_PACKAGES: ${{ needs.changes.outputs.pkgs }}
           CI_TEST_SHARD_EXTRA: "--timings"
@@ -3185,6 +3189,10 @@ jobs:
           SELECTED: ${{ needs.changes.outputs.pkgs }}
         run: |
           echo "selection: skipped cerulion_core (selected: $SELECTED)"
+      - name: PR deferral marker, cerulion_core
+        if: github.event_name == 'pull_request' && needs.changes.outputs.code == 'true'
+        run: |
+          echo "pr-deferral: cerulion_core macOS tests deferred to merge_group and main"
       - name: Collect the cargo timing reports
         if: always() && needs.changes.outputs.code == 'true'
         timeout-minutes: 2
@@ -3205,7 +3213,7 @@ jobs:
 
   test-macos-core-2:
     name: Test (macOS) core 2 of 9
-    runs-on: ${{ needs.changes.outputs.code == 'true' && 'macos-latest' || 'ubuntu-latest' }}
+    runs-on: ${{ github.event_name != 'pull_request' && needs.changes.outputs.code == 'true' && 'macos-latest' || 'ubuntu-latest' }}
     needs: [changes]
     if: ${{ !cancelled() }}
     timeout-minutes: 45
@@ -3213,21 +3221,21 @@ jobs:
       CARGO_PROFILE_DEV_DEBUG: line-tables-only
     steps:
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
-        if: needs.changes.outputs.code == 'true'
+        if: github.event_name != 'pull_request' && needs.changes.outputs.code == 'true'
         with:
           fetch-depth: 200
           filter: blob:none
       - name: Prep runner
-        if: needs.changes.outputs.code == 'true'
+        if: github.event_name != 'pull_request' && needs.changes.outputs.code == 'true'
         run: python3 -B tools/scripts/ci_pkg_shard.py --prep macos
       - name: Install Rust toolchain
-        if: needs.changes.outputs.code == 'true'
+        if: github.event_name != 'pull_request' && needs.changes.outputs.code == 'true'
         uses: dtolnay/rust-toolchain@02cb101ec7c40f2c49e1d9714d64511d8e1b74de # master
         with:
           toolchain: stable
       - name: Cache cargo (restore)
         id: cache-restore-1
-        if: needs.changes.outputs.code == 'true'
+        if: github.event_name != 'pull_request' && needs.changes.outputs.code == 'true'
         uses: actions/cache/restore@55cc8345863c7cc4c66a329aec7e433d2d1c52a9 # v6.1.0
         with:
           path: |
@@ -3239,28 +3247,28 @@ jobs:
             cargo-${{ runner.os }}-main-
             cargo-${{ runner.os }}-
       - name: Restore git mtimes
-        if: needs.changes.outputs.code == 'true'
+        if: github.event_name != 'pull_request' && needs.changes.outputs.code == 'true'
         run: python3 -B tools/scripts/ci_restore_git_mtime.py target
       - name: Build exact prerequisites for shard 2 of 9
-        if: needs.changes.outputs.code == 'true' && contains(fromJSON(needs.changes.outputs.pkgs), 'cerulion_core')
+        if: github.event_name != 'pull_request' && needs.changes.outputs.code == 'true' && contains(fromJSON(needs.changes.outputs.pkgs), 'cerulion_core')
         run: python3 -B tools/scripts/ci_pkg_shard.py --core-prereqs 2/9
       - name: Tool tarball cache key
-        if: needs.changes.outputs.code == 'true'
+        if: github.event_name != 'pull_request' && needs.changes.outputs.code == 'true'
         id: tool-tarballs-key
         run: ./tools/scripts/tool_tarball_cache.sh key >> "$GITHUB_OUTPUT"
       - name: Restore the pinned tool tarballs
-        if: needs.changes.outputs.code == 'true'
+        if: github.event_name != 'pull_request' && needs.changes.outputs.code == 'true'
         uses: actions/cache/restore@55cc8345863c7cc4c66a329aec7e433d2d1c52a9 # v6.1.0
         with:
           path: ~/.cache/cerulion-tool-tarballs
           key: ${{ steps.tool-tarballs-key.outputs.key }}
       - name: Install cargo-nextest
-        if: needs.changes.outputs.code == 'true'
+        if: github.event_name != 'pull_request' && needs.changes.outputs.code == 'true'
         env:
           CERULION_TOOL_TARBALLS: ~/.cache/cerulion-tool-tarballs
         run: ./tools/scripts/install_nextest.sh
       - name: cerulion_core tests (shard 2 of 9, nextest)
-        if: needs.changes.outputs.code == 'true' && contains(fromJSON(needs.changes.outputs.pkgs), 'cerulion_core')
+        if: github.event_name != 'pull_request' && needs.changes.outputs.code == 'true' && contains(fromJSON(needs.changes.outputs.pkgs), 'cerulion_core')
         env:
           CI_SELECTED_PACKAGES: ${{ needs.changes.outputs.pkgs }}
           CI_TEST_SHARD_EXTRA: "--timings"
@@ -3271,6 +3279,10 @@ jobs:
           SELECTED: ${{ needs.changes.outputs.pkgs }}
         run: |
           echo "selection: skipped cerulion_core (selected: $SELECTED)"
+      - name: PR deferral marker, cerulion_core
+        if: github.event_name == 'pull_request' && needs.changes.outputs.code == 'true'
+        run: |
+          echo "pr-deferral: cerulion_core macOS tests deferred to merge_group and main"
       - name: Collect the cargo timing reports
         if: always() && needs.changes.outputs.code == 'true'
         timeout-minutes: 2
@@ -3291,7 +3303,7 @@ jobs:
 
   test-macos-core-3:
     name: Test (macOS) core 3 of 9
-    runs-on: ${{ needs.changes.outputs.code == 'true' && 'macos-latest' || 'ubuntu-latest' }}
+    runs-on: ${{ github.event_name != 'pull_request' && needs.changes.outputs.code == 'true' && 'macos-latest' || 'ubuntu-latest' }}
     needs: [changes]
     if: ${{ !cancelled() }}
     timeout-minutes: 45
@@ -3299,21 +3311,21 @@ jobs:
       CARGO_PROFILE_DEV_DEBUG: line-tables-only
     steps:
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
-        if: needs.changes.outputs.code == 'true'
+        if: github.event_name != 'pull_request' && needs.changes.outputs.code == 'true'
         with:
           fetch-depth: 200
           filter: blob:none
       - name: Prep runner
-        if: needs.changes.outputs.code == 'true'
+        if: github.event_name != 'pull_request' && needs.changes.outputs.code == 'true'
         run: python3 -B tools/scripts/ci_pkg_shard.py --prep macos
       - name: Install Rust toolchain
-        if: needs.changes.outputs.code == 'true'
+        if: github.event_name != 'pull_request' && needs.changes.outputs.code == 'true'
         uses: dtolnay/rust-toolchain@02cb101ec7c40f2c49e1d9714d64511d8e1b74de # master
         with:
           toolchain: stable
       - name: Cache cargo (restore)
         id: cache-restore-1
-        if: needs.changes.outputs.code == 'true'
+        if: github.event_name != 'pull_request' && needs.changes.outputs.code == 'true'
         uses: actions/cache/restore@55cc8345863c7cc4c66a329aec7e433d2d1c52a9 # v6.1.0
         with:
           path: |
@@ -3325,28 +3337,28 @@ jobs:
             cargo-${{ runner.os }}-main-
             cargo-${{ runner.os }}-
       - name: Restore git mtimes
-        if: needs.changes.outputs.code == 'true'
+        if: github.event_name != 'pull_request' && needs.changes.outputs.code == 'true'
         run: python3 -B tools/scripts/ci_restore_git_mtime.py target
       - name: Build exact prerequisites for shard 3 of 9
-        if: needs.changes.outputs.code == 'true' && contains(fromJSON(needs.changes.outputs.pkgs), 'cerulion_core')
+        if: github.event_name != 'pull_request' && needs.changes.outputs.code == 'true' && contains(fromJSON(needs.changes.outputs.pkgs), 'cerulion_core')
         run: python3 -B tools/scripts/ci_pkg_shard.py --core-prereqs 3/9
       - name: Tool tarball cache key
-        if: needs.changes.outputs.code == 'true'
+        if: github.event_name != 'pull_request' && needs.changes.outputs.code == 'true'
         id: tool-tarballs-key
         run: ./tools/scripts/tool_tarball_cache.sh key >> "$GITHUB_OUTPUT"
       - name: Restore the pinned tool tarballs
-        if: needs.changes.outputs.code == 'true'
+        if: github.event_name != 'pull_request' && needs.changes.outputs.code == 'true'
         uses: actions/cache/restore@55cc8345863c7cc4c66a329aec7e433d2d1c52a9 # v6.1.0
         with:
           path: ~/.cache/cerulion-tool-tarballs
           key: ${{ steps.tool-tarballs-key.outputs.key }}
       - name: Install cargo-nextest
-        if: needs.changes.outputs.code == 'true'
+        if: github.event_name != 'pull_request' && needs.changes.outputs.code == 'true'
         env:
           CERULION_TOOL_TARBALLS: ~/.cache/cerulion-tool-tarballs
         run: ./tools/scripts/install_nextest.sh
       - name: cerulion_core tests (shard 3 of 9, nextest)
-        if: needs.changes.outputs.code == 'true' && contains(fromJSON(needs.changes.outputs.pkgs), 'cerulion_core')
+        if: github.event_name != 'pull_request' && needs.changes.outputs.code == 'true' && contains(fromJSON(needs.changes.outputs.pkgs), 'cerulion_core')
         env:
           CI_SELECTED_PACKAGES: ${{ needs.changes.outputs.pkgs }}
           CI_TEST_SHARD_EXTRA: "--timings"
@@ -3357,6 +3369,10 @@ jobs:
           SELECTED: ${{ needs.changes.outputs.pkgs }}
         run: |
           echo "selection: skipped cerulion_core (selected: $SELECTED)"
+      - name: PR deferral marker, cerulion_core
+        if: github.event_name == 'pull_request' && needs.changes.outputs.code == 'true'
+        run: |
+          echo "pr-deferral: cerulion_core macOS tests deferred to merge_group and main"
       - name: Collect the cargo timing reports
         if: always() && needs.changes.outputs.code == 'true'
         timeout-minutes: 2
@@ -3377,7 +3393,7 @@ jobs:
 
   test-macos-core-4:
     name: Test (macOS) core 4 of 9
-    runs-on: ${{ needs.changes.outputs.code == 'true' && 'macos-latest' || 'ubuntu-latest' }}
+    runs-on: ${{ github.event_name != 'pull_request' && needs.changes.outputs.code == 'true' && 'macos-latest' || 'ubuntu-latest' }}
     needs: [changes]
     if: ${{ !cancelled() }}
     timeout-minutes: 45
@@ -3385,21 +3401,21 @@ jobs:
       CARGO_PROFILE_DEV_DEBUG: line-tables-only
     steps:
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
-        if: needs.changes.outputs.code == 'true'
+        if: github.event_name != 'pull_request' && needs.changes.outputs.code == 'true'
         with:
           fetch-depth: 200
           filter: blob:none
       - name: Prep runner
-        if: needs.changes.outputs.code == 'true'
+        if: github.event_name != 'pull_request' && needs.changes.outputs.code == 'true'
         run: python3 -B tools/scripts/ci_pkg_shard.py --prep macos
       - name: Install Rust toolchain
-        if: needs.changes.outputs.code == 'true'
+        if: github.event_name != 'pull_request' && needs.changes.outputs.code == 'true'
         uses: dtolnay/rust-toolchain@02cb101ec7c40f2c49e1d9714d64511d8e1b74de # master
         with:
           toolchain: stable
       - name: Cache cargo (restore)
         id: cache-restore-1
-        if: needs.changes.outputs.code == 'true'
+        if: github.event_name != 'pull_request' && needs.changes.outputs.code == 'true'
         uses: actions/cache/restore@55cc8345863c7cc4c66a329aec7e433d2d1c52a9 # v6.1.0
         with:
           path: |
@@ -3411,28 +3427,28 @@ jobs:
             cargo-${{ runner.os }}-main-
             cargo-${{ runner.os }}-
       - name: Restore git mtimes
-        if: needs.changes.outputs.code == 'true'
+        if: github.event_name != 'pull_request' && needs.changes.outputs.code == 'true'
         run: python3 -B tools/scripts/ci_restore_git_mtime.py target
       - name: Build exact prerequisites for shard 4 of 9
-        if: needs.changes.outputs.code == 'true' && contains(fromJSON(needs.changes.outputs.pkgs), 'cerulion_core')
+        if: github.event_name != 'pull_request' && needs.changes.outputs.code == 'true' && contains(fromJSON(needs.changes.outputs.pkgs), 'cerulion_core')
         run: python3 -B tools/scripts/ci_pkg_shard.py --core-prereqs 4/9
       - name: Tool tarball cache key
-        if: needs.changes.outputs.code == 'true'
+        if: github.event_name != 'pull_request' && needs.changes.outputs.code == 'true'
         id: tool-tarballs-key
         run: ./tools/scripts/tool_tarball_cache.sh key >> "$GITHUB_OUTPUT"
       - name: Restore the pinned tool tarballs
-        if: needs.changes.outputs.code == 'true'
+        if: github.event_name != 'pull_request' && needs.changes.outputs.code == 'true'
         uses: actions/cache/restore@55cc8345863c7cc4c66a329aec7e433d2d1c52a9 # v6.1.0
         with:
           path: ~/.cache/cerulion-tool-tarballs
           key: ${{ steps.tool-tarballs-key.outputs.key }}
       - name: Install cargo-nextest
-        if: needs.changes.outputs.code == 'true'
+        if: github.event_name != 'pull_request' && needs.changes.outputs.code == 'true'
         env:
           CERULION_TOOL_TARBALLS: ~/.cache/cerulion-tool-tarballs
         run: ./tools/scripts/install_nextest.sh
       - name: cerulion_core tests (shard 4 of 9, nextest)
-        if: needs.changes.outputs.code == 'true' && contains(fromJSON(needs.changes.outputs.pkgs), 'cerulion_core')
+        if: github.event_name != 'pull_request' && needs.changes.outputs.code == 'true' && contains(fromJSON(needs.changes.outputs.pkgs), 'cerulion_core')
         env:
           CI_SELECTED_PACKAGES: ${{ needs.changes.outputs.pkgs }}
           CI_TEST_SHARD_EXTRA: "--timings"
@@ -3443,6 +3459,10 @@ jobs:
           SELECTED: ${{ needs.changes.outputs.pkgs }}
         run: |
           echo "selection: skipped cerulion_core (selected: $SELECTED)"
+      - name: PR deferral marker, cerulion_core
+        if: github.event_name == 'pull_request' && needs.changes.outputs.code == 'true'
+        run: |
+          echo "pr-deferral: cerulion_core macOS tests deferred to merge_group and main"
       - name: Collect the cargo timing reports
         if: always() && needs.changes.outputs.code == 'true'
         timeout-minutes: 2
@@ -3463,7 +3483,7 @@ jobs:
 
   test-macos-core-5:
     name: Test (macOS) core 5 of 9
-    runs-on: ${{ needs.changes.outputs.code == 'true' && 'macos-latest' || 'ubuntu-latest' }}
+    runs-on: ${{ github.event_name != 'pull_request' && needs.changes.outputs.code == 'true' && 'macos-latest' || 'ubuntu-latest' }}
     needs: [changes]
     if: ${{ !cancelled() }}
     timeout-minutes: 45
@@ -3471,21 +3491,21 @@ jobs:
       CARGO_PROFILE_DEV_DEBUG: line-tables-only
     steps:
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
-        if: needs.changes.outputs.code == 'true'
+        if: github.event_name != 'pull_request' && needs.changes.outputs.code == 'true'
         with:
           fetch-depth: 200
           filter: blob:none
       - name: Prep runner
-        if: needs.changes.outputs.code == 'true'
+        if: github.event_name != 'pull_request' && needs.changes.outputs.code == 'true'
         run: python3 -B tools/scripts/ci_pkg_shard.py --prep macos
       - name: Install Rust toolchain
-        if: needs.changes.outputs.code == 'true'
+        if: github.event_name != 'pull_request' && needs.changes.outputs.code == 'true'
         uses: dtolnay/rust-toolchain@02cb101ec7c40f2c49e1d9714d64511d8e1b74de # master
         with:
           toolchain: stable
       - name: Cache cargo (restore)
         id: cache-restore-1
-        if: needs.changes.outputs.code == 'true'
+        if: github.event_name != 'pull_request' && needs.changes.outputs.code == 'true'
         uses: actions/cache/restore@55cc8345863c7cc4c66a329aec7e433d2d1c52a9 # v6.1.0
         with:
           path: |
@@ -3497,28 +3517,28 @@ jobs:
             cargo-${{ runner.os }}-main-
             cargo-${{ runner.os }}-
       - name: Restore git mtimes
-        if: needs.changes.outputs.code == 'true'
+        if: github.event_name != 'pull_request' && needs.changes.outputs.code == 'true'
         run: python3 -B tools/scripts/ci_restore_git_mtime.py target
       - name: Build exact prerequisites for shard 5 of 9
-        if: needs.changes.outputs.code == 'true' && contains(fromJSON(needs.changes.outputs.pkgs), 'cerulion_core')
+        if: github.event_name != 'pull_request' && needs.changes.outputs.code == 'true' && contains(fromJSON(needs.changes.outputs.pkgs), 'cerulion_core')
         run: python3 -B tools/scripts/ci_pkg_shard.py --core-prereqs 5/9
       - name: Tool tarball cache key
-        if: needs.changes.outputs.code == 'true'
+        if: github.event_name != 'pull_request' && needs.changes.outputs.code == 'true'
         id: tool-tarballs-key
         run: ./tools/scripts/tool_tarball_cache.sh key >> "$GITHUB_OUTPUT"
       - name: Restore the pinned tool tarballs
-        if: needs.changes.outputs.code == 'true'
+        if: github.event_name != 'pull_request' && needs.changes.outputs.code == 'true'
         uses: actions/cache/restore@55cc8345863c7cc4c66a329aec7e433d2d1c52a9 # v6.1.0
         with:
           path: ~/.cache/cerulion-tool-tarballs
           key: ${{ steps.tool-tarballs-key.outputs.key }}
       - name: Install cargo-nextest
-        if: needs.changes.outputs.code == 'true'
+        if: github.event_name != 'pull_request' && needs.changes.outputs.code == 'true'
         env:
           CERULION_TOOL_TARBALLS: ~/.cache/cerulion-tool-tarballs
         run: ./tools/scripts/install_nextest.sh
       - name: cerulion_core tests (shard 5 of 9, nextest)
-        if: needs.changes.outputs.code == 'true' && contains(fromJSON(needs.changes.outputs.pkgs), 'cerulion_core')
+        if: github.event_name != 'pull_request' && needs.changes.outputs.code == 'true' && contains(fromJSON(needs.changes.outputs.pkgs), 'cerulion_core')
         env:
           CI_SELECTED_PACKAGES: ${{ needs.changes.outputs.pkgs }}
           CI_TEST_SHARD_EXTRA: "--timings"
@@ -3529,6 +3549,10 @@ jobs:
           SELECTED: ${{ needs.changes.outputs.pkgs }}
         run: |
           echo "selection: skipped cerulion_core (selected: $SELECTED)"
+      - name: PR deferral marker, cerulion_core
+        if: github.event_name == 'pull_request' && needs.changes.outputs.code == 'true'
+        run: |
+          echo "pr-deferral: cerulion_core macOS tests deferred to merge_group and main"
       - name: Collect the cargo timing reports
         if: always() && needs.changes.outputs.code == 'true'
         timeout-minutes: 2
@@ -3549,7 +3573,7 @@ jobs:
 
   test-macos-core-6:
     name: Test (macOS) core 6 of 9
-    runs-on: ${{ needs.changes.outputs.code == 'true' && 'macos-latest' || 'ubuntu-latest' }}
+    runs-on: ${{ github.event_name != 'pull_request' && needs.changes.outputs.code == 'true' && 'macos-latest' || 'ubuntu-latest' }}
     needs: [changes]
     if: ${{ !cancelled() }}
     timeout-minutes: 45
@@ -3557,21 +3581,21 @@ jobs:
       CARGO_PROFILE_DEV_DEBUG: line-tables-only
     steps:
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
-        if: needs.changes.outputs.code == 'true'
+        if: github.event_name != 'pull_request' && needs.changes.outputs.code == 'true'
         with:
           fetch-depth: 200
           filter: blob:none
       - name: Prep runner
-        if: needs.changes.outputs.code == 'true'
+        if: github.event_name != 'pull_request' && needs.changes.outputs.code == 'true'
         run: python3 -B tools/scripts/ci_pkg_shard.py --prep macos
       - name: Install Rust toolchain
-        if: needs.changes.outputs.code == 'true'
+        if: github.event_name != 'pull_request' && needs.changes.outputs.code == 'true'
         uses: dtolnay/rust-toolchain@02cb101ec7c40f2c49e1d9714d64511d8e1b74de # master
         with:
           toolchain: stable
       - name: Cache cargo (restore)
         id: cache-restore-1
-        if: needs.changes.outputs.code == 'true'
+        if: github.event_name != 'pull_request' && needs.changes.outputs.code == 'true'
         uses: actions/cache/restore@55cc8345863c7cc4c66a329aec7e433d2d1c52a9 # v6.1.0
         with:
           path: |
@@ -3583,28 +3607,28 @@ jobs:
             cargo-${{ runner.os }}-main-
             cargo-${{ runner.os }}-
       - name: Restore git mtimes
-        if: needs.changes.outputs.code == 'true'
+        if: github.event_name != 'pull_request' && needs.changes.outputs.code == 'true'
         run: python3 -B tools/scripts/ci_restore_git_mtime.py target
       - name: Build exact prerequisites for shard 6 of 9
-        if: needs.changes.outputs.code == 'true' && contains(fromJSON(needs.changes.outputs.pkgs), 'cerulion_core')
+        if: github.event_name != 'pull_request' && needs.changes.outputs.code == 'true' && contains(fromJSON(needs.changes.outputs.pkgs), 'cerulion_core')
         run: python3 -B tools/scripts/ci_pkg_shard.py --core-prereqs 6/9
       - name: Tool tarball cache key
-        if: needs.changes.outputs.code == 'true'
+        if: github.event_name != 'pull_request' && needs.changes.outputs.code == 'true'
         id: tool-tarballs-key
         run: ./tools/scripts/tool_tarball_cache.sh key >> "$GITHUB_OUTPUT"
       - name: Restore the pinned tool tarballs
-        if: needs.changes.outputs.code == 'true'
+        if: github.event_name != 'pull_request' && needs.changes.outputs.code == 'true'
         uses: actions/cache/restore@55cc8345863c7cc4c66a329aec7e433d2d1c52a9 # v6.1.0
         with:
           path: ~/.cache/cerulion-tool-tarballs
           key: ${{ steps.tool-tarballs-key.outputs.key }}
       - name: Install cargo-nextest
-        if: needs.changes.outputs.code == 'true'
+        if: github.event_name != 'pull_request' && needs.changes.outputs.code == 'true'
         env:
           CERULION_TOOL_TARBALLS: ~/.cache/cerulion-tool-tarballs
         run: ./tools/scripts/install_nextest.sh
       - name: cerulion_core tests (shard 6 of 9, nextest)
-        if: needs.changes.outputs.code == 'true' && contains(fromJSON(needs.changes.outputs.pkgs), 'cerulion_core')
+        if: github.event_name != 'pull_request' && needs.changes.outputs.code == 'true' && contains(fromJSON(needs.changes.outputs.pkgs), 'cerulion_core')
         env:
           CI_SELECTED_PACKAGES: ${{ needs.changes.outputs.pkgs }}
           CI_TEST_SHARD_EXTRA: "--timings"
@@ -3615,6 +3639,10 @@ jobs:
           SELECTED: ${{ needs.changes.outputs.pkgs }}
         run: |
           echo "selection: skipped cerulion_core (selected: $SELECTED)"
+      - name: PR deferral marker, cerulion_core
+        if: github.event_name == 'pull_request' && needs.changes.outputs.code == 'true'
+        run: |
+          echo "pr-deferral: cerulion_core macOS tests deferred to merge_group and main"
       - name: Collect the cargo timing reports
         if: always() && needs.changes.outputs.code == 'true'
         timeout-minutes: 2
@@ -3635,7 +3663,7 @@ jobs:
 
   test-macos-core-7:
     name: Test (macOS) core 7 of 9
-    runs-on: ${{ needs.changes.outputs.code == 'true' && 'macos-latest' || 'ubuntu-latest' }}
+    runs-on: ${{ github.event_name != 'pull_request' && needs.changes.outputs.code == 'true' && 'macos-latest' || 'ubuntu-latest' }}
     needs: [changes]
     if: ${{ !cancelled() }}
     timeout-minutes: 45
@@ -3643,21 +3671,21 @@ jobs:
       CARGO_PROFILE_DEV_DEBUG: line-tables-only
     steps:
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
-        if: needs.changes.outputs.code == 'true'
+        if: github.event_name != 'pull_request' && needs.changes.outputs.code == 'true'
         with:
           fetch-depth: 200
           filter: blob:none
       - name: Prep runner
-        if: needs.changes.outputs.code == 'true'
+        if: github.event_name != 'pull_request' && needs.changes.outputs.code == 'true'
         run: python3 -B tools/scripts/ci_pkg_shard.py --prep macos
       - name: Install Rust toolchain
-        if: needs.changes.outputs.code == 'true'
+        if: github.event_name != 'pull_request' && needs.changes.outputs.code == 'true'
         uses: dtolnay/rust-toolchain@02cb101ec7c40f2c49e1d9714d64511d8e1b74de # master
         with:
           toolchain: stable
       - name: Cache cargo (restore)
         id: cache-restore-1
-        if: needs.changes.outputs.code == 'true'
+        if: github.event_name != 'pull_request' && needs.changes.outputs.code == 'true'
         uses: actions/cache/restore@55cc8345863c7cc4c66a329aec7e433d2d1c52a9 # v6.1.0
         with:
           path: |
@@ -3669,28 +3697,28 @@ jobs:
             cargo-${{ runner.os }}-main-
             cargo-${{ runner.os }}-
       - name: Restore git mtimes
-        if: needs.changes.outputs.code == 'true'
+        if: github.event_name != 'pull_request' && needs.changes.outputs.code == 'true'
         run: python3 -B tools/scripts/ci_restore_git_mtime.py target
       - name: Build exact prerequisites for shard 7 of 9
-        if: needs.changes.outputs.code == 'true' && contains(fromJSON(needs.changes.outputs.pkgs), 'cerulion_core')
+        if: github.event_name != 'pull_request' && needs.changes.outputs.code == 'true' && contains(fromJSON(needs.changes.outputs.pkgs), 'cerulion_core')
         run: python3 -B tools/scripts/ci_pkg_shard.py --core-prereqs 7/9
       - name: Tool tarball cache key
-        if: needs.changes.outputs.code == 'true'
+        if: github.event_name != 'pull_request' && needs.changes.outputs.code == 'true'
         id: tool-tarballs-key
         run: ./tools/scripts/tool_tarball_cache.sh key >> "$GITHUB_OUTPUT"
       - name: Restore the pinned tool tarballs
-        if: needs.changes.outputs.code == 'true'
+        if: github.event_name != 'pull_request' && needs.changes.outputs.code == 'true'
         uses: actions/cache/restore@55cc8345863c7cc4c66a329aec7e433d2d1c52a9 # v6.1.0
         with:
           path: ~/.cache/cerulion-tool-tarballs
           key: ${{ steps.tool-tarballs-key.outputs.key }}
       - name: Install cargo-nextest
-        if: needs.changes.outputs.code == 'true'
+        if: github.event_name != 'pull_request' && needs.changes.outputs.code == 'true'
         env:
           CERULION_TOOL_TARBALLS: ~/.cache/cerulion-tool-tarballs
         run: ./tools/scripts/install_nextest.sh
       - name: cerulion_core tests (shard 7 of 9, nextest)
-        if: needs.changes.outputs.code == 'true' && contains(fromJSON(needs.changes.outputs.pkgs), 'cerulion_core')
+        if: github.event_name != 'pull_request' && needs.changes.outputs.code == 'true' && contains(fromJSON(needs.changes.outputs.pkgs), 'cerulion_core')
         env:
           CI_SELECTED_PACKAGES: ${{ needs.changes.outputs.pkgs }}
           CI_TEST_SHARD_EXTRA: "--timings -E not(binary(=upstream_waivers_test))"
@@ -3701,6 +3729,10 @@ jobs:
           SELECTED: ${{ needs.changes.outputs.pkgs }}
         run: |
           echo "selection: skipped cerulion_core (selected: $SELECTED)"
+      - name: PR deferral marker, cerulion_core
+        if: github.event_name == 'pull_request' && needs.changes.outputs.code == 'true'
+        run: |
+          echo "pr-deferral: cerulion_core macOS tests deferred to merge_group and main"
       - name: Collect the cargo timing reports
         if: always() && needs.changes.outputs.code == 'true'
         timeout-minutes: 2
@@ -3721,7 +3753,7 @@ jobs:
 
   test-macos-core-8:
     name: Test (macOS) core 8 of 9
-    runs-on: ${{ needs.changes.outputs.code == 'true' && 'macos-latest' || 'ubuntu-latest' }}
+    runs-on: ${{ github.event_name != 'pull_request' && needs.changes.outputs.code == 'true' && 'macos-latest' || 'ubuntu-latest' }}
     needs: [changes]
     if: ${{ !cancelled() }}
     timeout-minutes: 45
@@ -3729,21 +3761,21 @@ jobs:
       CARGO_PROFILE_DEV_DEBUG: line-tables-only
     steps:
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
-        if: needs.changes.outputs.code == 'true'
+        if: github.event_name != 'pull_request' && needs.changes.outputs.code == 'true'
         with:
           fetch-depth: 200
           filter: blob:none
       - name: Prep runner
-        if: needs.changes.outputs.code == 'true'
+        if: github.event_name != 'pull_request' && needs.changes.outputs.code == 'true'
         run: python3 -B tools/scripts/ci_pkg_shard.py --prep macos
       - name: Install Rust toolchain
-        if: needs.changes.outputs.code == 'true'
+        if: github.event_name != 'pull_request' && needs.changes.outputs.code == 'true'
         uses: dtolnay/rust-toolchain@02cb101ec7c40f2c49e1d9714d64511d8e1b74de # master
         with:
           toolchain: stable
       - name: Cache cargo (restore)
         id: cache-restore-1
-        if: needs.changes.outputs.code == 'true'
+        if: github.event_name != 'pull_request' && needs.changes.outputs.code == 'true'
         uses: actions/cache/restore@55cc8345863c7cc4c66a329aec7e433d2d1c52a9 # v6.1.0
         with:
           path: |
@@ -3755,28 +3787,28 @@ jobs:
             cargo-${{ runner.os }}-main-
             cargo-${{ runner.os }}-
       - name: Restore git mtimes
-        if: needs.changes.outputs.code == 'true'
+        if: github.event_name != 'pull_request' && needs.changes.outputs.code == 'true'
         run: python3 -B tools/scripts/ci_restore_git_mtime.py target
       - name: Build exact prerequisites for shard 8 of 9
-        if: needs.changes.outputs.code == 'true' && contains(fromJSON(needs.changes.outputs.pkgs), 'cerulion_core')
+        if: github.event_name != 'pull_request' && needs.changes.outputs.code == 'true' && contains(fromJSON(needs.changes.outputs.pkgs), 'cerulion_core')
         run: python3 -B tools/scripts/ci_pkg_shard.py --core-prereqs 8/9
       - name: Tool tarball cache key
-        if: needs.changes.outputs.code == 'true'
+        if: github.event_name != 'pull_request' && needs.changes.outputs.code == 'true'
         id: tool-tarballs-key
         run: ./tools/scripts/tool_tarball_cache.sh key >> "$GITHUB_OUTPUT"
       - name: Restore the pinned tool tarballs
-        if: needs.changes.outputs.code == 'true'
+        if: github.event_name != 'pull_request' && needs.changes.outputs.code == 'true'
         uses: actions/cache/restore@55cc8345863c7cc4c66a329aec7e433d2d1c52a9 # v6.1.0
         with:
           path: ~/.cache/cerulion-tool-tarballs
           key: ${{ steps.tool-tarballs-key.outputs.key }}
       - name: Install cargo-nextest
-        if: needs.changes.outputs.code == 'true'
+        if: github.event_name != 'pull_request' && needs.changes.outputs.code == 'true'
         env:
           CERULION_TOOL_TARBALLS: ~/.cache/cerulion-tool-tarballs
         run: ./tools/scripts/install_nextest.sh
       - name: cerulion_core tests (shard 8 of 9, nextest)
-        if: needs.changes.outputs.code == 'true' && contains(fromJSON(needs.changes.outputs.pkgs), 'cerulion_core')
+        if: github.event_name != 'pull_request' && needs.changes.outputs.code == 'true' && contains(fromJSON(needs.changes.outputs.pkgs), 'cerulion_core')
         env:
           CI_SELECTED_PACKAGES: ${{ needs.changes.outputs.pkgs }}
           CI_TEST_SHARD_EXTRA: "--timings"
@@ -3787,6 +3819,10 @@ jobs:
           SELECTED: ${{ needs.changes.outputs.pkgs }}
         run: |
           echo "selection: skipped cerulion_core (selected: $SELECTED)"
+      - name: PR deferral marker, cerulion_core
+        if: github.event_name == 'pull_request' && needs.changes.outputs.code == 'true'
+        run: |
+          echo "pr-deferral: cerulion_core macOS tests deferred to merge_group and main"
       - name: Collect the cargo timing reports
         if: always() && needs.changes.outputs.code == 'true'
         timeout-minutes: 2
@@ -3807,7 +3843,7 @@ jobs:
 
   test-macos-core-lib:
     name: Test (macOS) core lib & doc
-    runs-on: ${{ needs.changes.outputs.code == 'true' && 'macos-latest' || 'ubuntu-latest' }}
+    runs-on: ${{ github.event_name != 'pull_request' && needs.changes.outputs.code == 'true' && 'macos-latest' || 'ubuntu-latest' }}
     needs: [changes]
     if: ${{ !cancelled() }}
     timeout-minutes: 45
@@ -3815,21 +3851,21 @@ jobs:
       CARGO_PROFILE_DEV_DEBUG: line-tables-only
     steps:
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
-        if: needs.changes.outputs.code == 'true'
+        if: github.event_name != 'pull_request' && needs.changes.outputs.code == 'true'
         with:
           fetch-depth: 200
           filter: blob:none
       - name: Prep runner
-        if: needs.changes.outputs.code == 'true'
+        if: github.event_name != 'pull_request' && needs.changes.outputs.code == 'true'
         run: python3 -B tools/scripts/ci_pkg_shard.py --prep macos
       - name: Install Rust toolchain
-        if: needs.changes.outputs.code == 'true'
+        if: github.event_name != 'pull_request' && needs.changes.outputs.code == 'true'
         uses: dtolnay/rust-toolchain@02cb101ec7c40f2c49e1d9714d64511d8e1b74de # master
         with:
           toolchain: stable
       - name: Cache cargo (restore)
         id: cache-restore-1
-        if: needs.changes.outputs.code == 'true'
+        if: github.event_name != 'pull_request' && needs.changes.outputs.code == 'true'
         uses: actions/cache/restore@55cc8345863c7cc4c66a329aec7e433d2d1c52a9 # v6.1.0
         with:
           path: |
@@ -3841,31 +3877,31 @@ jobs:
             cargo-${{ runner.os }}-main-
             cargo-${{ runner.os }}-
       - name: Restore git mtimes
-        if: needs.changes.outputs.code == 'true'
+        if: github.event_name != 'pull_request' && needs.changes.outputs.code == 'true'
         run: python3 -B tools/scripts/ci_restore_git_mtime.py target
       - name: Tool tarball cache key
-        if: needs.changes.outputs.code == 'true'
+        if: github.event_name != 'pull_request' && needs.changes.outputs.code == 'true'
         id: tool-tarballs-key
         run: ./tools/scripts/tool_tarball_cache.sh key >> "$GITHUB_OUTPUT"
       - name: Restore the pinned tool tarballs
-        if: needs.changes.outputs.code == 'true'
+        if: github.event_name != 'pull_request' && needs.changes.outputs.code == 'true'
         uses: actions/cache/restore@55cc8345863c7cc4c66a329aec7e433d2d1c52a9 # v6.1.0
         with:
           path: ~/.cache/cerulion-tool-tarballs
           key: ${{ steps.tool-tarballs-key.outputs.key }}
       - name: Install cargo-nextest
-        if: needs.changes.outputs.code == 'true'
+        if: github.event_name != 'pull_request' && needs.changes.outputs.code == 'true'
         env:
           CERULION_TOOL_TARBALLS: ~/.cache/cerulion-tool-tarballs
         run: ./tools/scripts/install_nextest.sh
       - name: Build test_node_cdylib fixture for cerulion_core unit tests
-        if: needs.changes.outputs.code == 'true' && contains(fromJSON(needs.changes.outputs.pkgs), 'cerulion_core')
+        if: github.event_name != 'pull_request' && needs.changes.outputs.code == 'true' && contains(fromJSON(needs.changes.outputs.pkgs), 'cerulion_core')
         run: cargo build --timings --locked -p cerulion_core --lib --test doc_inventory_discipline_test -p test_node_cdylib
       - name: cerulion_core unit tests (--lib, nextest)
-        if: needs.changes.outputs.code == 'true' && contains(fromJSON(needs.changes.outputs.pkgs), 'cerulion_core')
+        if: github.event_name != 'pull_request' && needs.changes.outputs.code == 'true' && contains(fromJSON(needs.changes.outputs.pkgs), 'cerulion_core')
         run: cargo nextest run --profile ci --timings --locked -p cerulion_core --lib
       - name: cerulion_core doctests
-        if: needs.changes.outputs.code == 'true' && contains(fromJSON(needs.changes.outputs.pkgs), 'cerulion_core')
+        if: github.event_name != 'pull_request' && needs.changes.outputs.code == 'true' && contains(fromJSON(needs.changes.outputs.pkgs), 'cerulion_core')
         env:
           RUSTDOCFLAGS: -C debuginfo=0
         run: cargo test --timings -p cerulion_core --doc
@@ -3875,6 +3911,10 @@ jobs:
           SELECTED: ${{ needs.changes.outputs.pkgs }}
         run: |
           echo "selection: skipped cerulion_core (selected: $SELECTED)"
+      - name: PR deferral marker, cerulion_core
+        if: github.event_name == 'pull_request' && needs.changes.outputs.code == 'true'
+        run: |
+          echo "pr-deferral: cerulion_core macOS tests deferred to merge_group and main"
       - name: Collect the cargo timing reports
         if: always() && needs.changes.outputs.code == 'true'
         timeout-minutes: 2
@@ -3895,7 +3935,7 @@ jobs:
 
   test-macos-core-waivers:
     name: Test (macOS) core waivers
-    runs-on: ${{ needs.changes.outputs.code == 'true' && 'macos-latest' || 'ubuntu-latest' }}
+    runs-on: ${{ github.event_name != 'pull_request' && needs.changes.outputs.code == 'true' && 'macos-latest' || 'ubuntu-latest' }}
     needs: [changes]
     if: ${{ !cancelled() }}
     timeout-minutes: 45
@@ -3903,21 +3943,21 @@ jobs:
       CARGO_PROFILE_DEV_DEBUG: line-tables-only
     steps:
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
-        if: needs.changes.outputs.code == 'true'
+        if: github.event_name != 'pull_request' && needs.changes.outputs.code == 'true'
         with:
           fetch-depth: 200
           filter: blob:none
       - name: Prep runner
-        if: needs.changes.outputs.code == 'true'
+        if: github.event_name != 'pull_request' && needs.changes.outputs.code == 'true'
         run: python3 -B tools/scripts/ci_pkg_shard.py --prep macos
       - name: Install Rust toolchain
-        if: needs.changes.outputs.code == 'true'
+        if: github.event_name != 'pull_request' && needs.changes.outputs.code == 'true'
         uses: dtolnay/rust-toolchain@02cb101ec7c40f2c49e1d9714d64511d8e1b74de # master
         with:
           toolchain: stable
       - name: Cache cargo (restore)
         id: cache-restore-1
-        if: needs.changes.outputs.code == 'true'
+        if: github.event_name != 'pull_request' && needs.changes.outputs.code == 'true'
         uses: actions/cache/restore@55cc8345863c7cc4c66a329aec7e433d2d1c52a9 # v6.1.0
         with:
           path: |
@@ -3929,10 +3969,10 @@ jobs:
             cargo-${{ runner.os }}-main-
             cargo-${{ runner.os }}-
       - name: Restore git mtimes
-        if: needs.changes.outputs.code == 'true'
+        if: github.event_name != 'pull_request' && needs.changes.outputs.code == 'true'
         run: python3 -B tools/scripts/ci_restore_git_mtime.py target
       - name: Build waived binaries and run upstream_waivers_test
-        if: needs.changes.outputs.code == 'true' && contains(fromJSON(needs.changes.outputs.pkgs), 'cerulion_core')
+        if: github.event_name != 'pull_request' && needs.changes.outputs.code == 'true' && contains(fromJSON(needs.changes.outputs.pkgs), 'cerulion_core')
         run: python3 -B tools/scripts/ci_pkg_shard.py --run-waivers
       - name: selection marker, cerulion_core
         if: ${{ !contains(fromJSON(needs.changes.outputs.pkgs), 'cerulion_core') }}
@@ -3940,6 +3980,10 @@ jobs:
           SELECTED: ${{ needs.changes.outputs.pkgs }}
         run: |
           echo "selection: skipped cerulion_core (selected: $SELECTED)"
+      - name: PR deferral marker, cerulion_core
+        if: github.event_name == 'pull_request' && needs.changes.outputs.code == 'true'
+        run: |
+          echo "pr-deferral: cerulion_core macOS tests deferred to merge_group and main"
 
   test-macos-0:
     name: Test (macOS) shard 0
