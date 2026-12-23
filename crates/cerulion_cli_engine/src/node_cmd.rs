@@ -1501,7 +1501,7 @@ fn build_node(
     let path = std::env::var_os("PATH").unwrap_or_default();
     let fallback_dir = cargo_dir
         .is_none()
-        .then(|| crate::rust_setup::fallback_cargo_dir(&path))
+        .then(|| crate::rust_setup::fallback_cargo_dir(&path, workspace_root))
         .flatten();
     let effective_cargo_dir = cargo_dir.or(fallback_dir.as_deref());
     let mut cmd = match effective_cargo_dir

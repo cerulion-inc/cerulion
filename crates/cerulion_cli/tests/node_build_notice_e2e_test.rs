@@ -374,8 +374,8 @@ fn node_build_off_a_terminal_names_what_each_machine_needs() {
             toolchain_file: false,
             expected: Some(|home_bin, _| {
                 format!(
-                    "{RUST_NEEDED} Cargo is installed in {}, which is not on your PATH.\n\
-                     Add it to your PATH, for example in your shell startup file: {}\n",
+                    "Cargo was found in {}, which is not on your PATH. This build used it anyway.\n\
+                     To add it to your PATH, for example in your shell startup file: {}\n",
                     home_bin.display(),
                     export_path_line(home_bin)
                 )
