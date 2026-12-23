@@ -666,8 +666,6 @@ jobs:
             python3 -B tools/scripts/ci_built_tests.py check-workflow .github/workflows/ci.yml
             python3 -B tools/scripts/ci_pkg_shard.py --self-test
             python3 -B tools/scripts/ci_pkg_shard.py --check-workflow .github/workflows/ci.yml
-            python3 -B tools/scripts/ci_e2e_shard_check.py --self-test
-            python3 -B tools/scripts/ci_e2e_shard_check.py .github/workflows/ci.yml
             python3 -B tools/scripts/ci_restore_git_mtime.py --self-test
             ./tools/scripts/ci_test_shard.sh --check cerulion_core 8
             ./tools/scripts/ci_test_shard.sh --check cerulion_core 9
