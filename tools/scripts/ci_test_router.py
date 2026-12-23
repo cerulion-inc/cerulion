@@ -3906,6 +3906,58 @@ def dump(doc):
     return json.dumps(doc, indent=1, sort_keys=True) + '\n'
 
 
+def _load_or_build_python_client_inputs(repo, cache_path):
+    """Load or populate cached static inputs for `--python-client` self-tests."""
+    if cache_path and os.path.isfile(cache_path) and os.path.getsize(cache_path) > 0:
+        try:
+            with open(cache_path, encoding='utf-8') as handle:
+                cached = json.load(handle)
+            return (
+                cached['root_metadata'],
+                cached['py_metadata'],
+                cached['ci_text'],
+                cached['test_files'],
+                cached['embedded_files'],
+            )
+        except (OSError, ValueError, KeyError):
+            pass
+
+    root_metadata = load_metadata(repo, None)
+    py_metadata = load_metadata(repo, None, manifest_path=os.path.join(
+        repo, PY_WORKSPACE_DIR, 'Cargo.toml'))
+    ci_path = os.path.join(repo, CI_WORKFLOW)
+    try:
+        with open(ci_path, encoding='utf-8') as handle:
+            ci_text = handle.read()
+    except OSError as err:
+        raise RouterError('cannot read %s: %s' % (ci_path, err))
+    root_packages = build_model(root_metadata)
+    ci_pkgs = python_client_ci_packages(ci_text, set(root_packages))
+    closure = python_client_package_closure(root_packages, py_metadata, ci_pkgs)
+    test_files = sorted(python_client_test_files(repo))
+    embedded_files = sorted(python_client_embedded_files(
+        repo, root_packages, py_metadata, closure))
+
+    if cache_path:
+        tmp_path = '%s.tmp.%d' % (cache_path, os.getpid())
+        try:
+            with open(tmp_path, 'w', encoding='utf-8') as handle:
+                json.dump({
+                    'root_metadata': root_metadata,
+                    'py_metadata': py_metadata,
+                    'ci_text': ci_text,
+                    'test_files': test_files,
+                    'embedded_files': embedded_files,
+                }, handle)
+            os.replace(tmp_path, cache_path)
+        except OSError:
+            try:
+                os.unlink(tmp_path)
+            except OSError:
+                pass
+    return root_metadata, py_metadata, ci_text, test_files, embedded_files
+
+
 def main(argv):
     parser = argparse.ArgumentParser(description='Per-binary test selection, shadow mode.')
     parser.add_argument('--base', help='the base commit')
@@ -3928,7 +3980,17 @@ def main(argv):
             os.path.abspath(__file__))))
         try:
             paths = [line.strip() for line in sys.stdin.read().splitlines() if line.strip()]
-            selected, reasons = classify_python_client_paths(paths, repo)
+            cache_path = os.environ.get('CI_TEST_ROUTER_PY_INPUTS_CACHE') or ''
+            if cache_path:
+                root_md, py_md, ci_txt, test_files, embedded_files = (
+                    _load_or_build_python_client_inputs(repo, cache_path)
+                )
+                selected, reasons = classify_python_client_paths(
+                    paths, repo, root_metadata=root_md, py_metadata=py_md,
+                    ci_text=ci_txt, extra_test_files=test_files,
+                    extra_embedded_files=embedded_files)
+            else:
+                selected, reasons = classify_python_client_paths(paths, repo)
         except RouterError as err:
             print('ci_test_router: %s' % err, file=sys.stderr)
             return 2

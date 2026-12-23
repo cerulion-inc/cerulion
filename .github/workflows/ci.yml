@@ -861,117 +861,131 @@ jobs:
         with:
           fetch-depth: 0
 
-      - name: Release installer self-test
-        run: ./tools/scripts/install.sh --self-test
-
-      - name: Rust and Cargo bootstrap self-test
-        run: ./tools/scripts/test_install_rust.sh
-
-      # Offline: `curl` is a PATH shim serving fixture tarballs, so the route
-      # fallback, its annotations and the pin recipe run here on every pull
-      # request without touching either download host.
-      - name: Nextest installer self-test
-        run: ./tools/scripts/test_install_nextest.sh
-
-      - name: actionlint installer self-test
-        run: ./tools/scripts/test_install_actionlint.sh
-
-      - name: cargo-deny installer self-test
-        run: ./tools/scripts/test_install_cargo_deny.sh
-
-      - name: Tool tarball cache key self-test
-        run: ./tools/scripts/test_tool_tarball_cache.sh
-
-      # Every download in the workflows and in the tool and toolchain fetchers
-      # (`tools/scripts/install_*.sh`, `tools/scripts/build_*_container.sh`)
-      # is retried, has each attempt bounded and writes to a file. The
-      # checker's self-test runs first, so a reader that finds nothing cannot
-      # pass, and the check itself exits 2 when it finds no download at all.
-      - name: Tool downloads are retried and bounded
-        run: |
-          python3 -B tools/scripts/check_tool_downloads.py --self-test
-          python3 -B tools/scripts/check_tool_downloads.py
-
-      # The rendered formula is Ruby, and parsing it is the headline assertion
-      # of the self-test, which refuses to skip that check under CI. No other
-      # step in any workflow reads Ruby, so this step installs an interpreter if
-      # the runner image does not already carry one.
-      - name: Homebrew formula render self-test
+      # Run the independent self-tests and static gates across four parallel
+      # lanes on the 4-vCPU runner. Each lane buffers to its own log under
+      # RUNNER_TEMP, prints in deterministic order, and fails the step if any
+      # lane exits nonzero.
+      - name: Parallel lint gates and self-tests
+        env:
+          PYTHONDONTWRITEBYTECODE: "1"
         run: |
           set -euo pipefail
-          if ! command -v ruby >/dev/null 2>&1; then
-            if command -v sudo >/dev/null 2>&1; then
-              sudo apt-get update
-              sudo apt-get install -y --no-install-recommends ruby
-            else
-              apt-get update
-              apt-get install -y --no-install-recommends ruby
+          log_dir=$(mktemp -d "${RUNNER_TEMP:-/tmp}/lint-gates.XXXXXX")
+          trap 'rm -rf "$log_dir"' EXIT
+
+          lane_installer() {
+            ./tools/scripts/install.sh --self-test
+          }
+
+          lane_public_surface() {
+            ./tools/scripts/check_public_surface.sh --self-test
+            ./tools/scripts/check_public_surface.sh
+            python3 tools/scripts/build_media_theme_variants.py --check
+            python3 -B docs/media/charts/build_harness_charts.py --check
+            python3 -B tools/scripts/check_added_lines.py --self-test
+            ./tools/scripts/check_hot_path_allocs.sh --self-test
+            ./tools/scripts/check_hot_path_allocs.sh
+            ./tools/scripts/check_agents_md.sh --self-test
+            ./tools/scripts/check_agents_md.sh
+          }
+
+          lane_scripts() {
+            ./tools/scripts/test_install_rust.sh
+            ./tools/scripts/test_install_nextest.sh
+            ./tools/scripts/test_install_actionlint.sh
+            ./tools/scripts/test_install_cargo_deny.sh
+            ./tools/scripts/test_tool_tarball_cache.sh
+            python3 -B tools/scripts/check_tool_downloads.py --self-test
+            python3 -B tools/scripts/check_tool_downloads.py
+            if ! command -v ruby >/dev/null 2>&1; then
+              if command -v sudo >/dev/null 2>&1; then
+                sudo apt-get update
+                sudo apt-get install -y --no-install-recommends ruby
+              else
+                apt-get update
+                apt-get install -y --no-install-recommends ruby
+              fi
             fi
-          fi
-          ruby --version
-          ./tools/scripts/test_render_homebrew_formula.sh
+            ruby --version
+            ./tools/scripts/test_render_homebrew_formula.sh
+            ./tools/scripts/stage_harness.sh --self-test
+            ./tools/scripts/test_wait_for_crates_io.sh
+            ./tools/scripts/test_publish_crates.sh
+            ./tools/scripts/test_advisory_issue.sh
+            ./tools/scripts/test_nightly_full_run.sh
+            ./tools/scripts/test_ci_queue_watchdog.sh
+            ./tools/scripts/test_android_e2e_probe_verdict.sh
+            bash tools/scripts/android_emulator_e2e.sh self-test
+            ./tools/scripts/test_verify_published.sh
+            python3 -I tools/scripts/test_package_android_java.py
+            python3 -I tools/scripts/test_android_release_docs.py
+          }
 
-      # Every release package ships the harness that stage_harness.sh stages,
-      # so the paths it leaves out and the modes it sets are checked here.
-      - name: Harness staging self-test
-        run: ./tools/scripts/stage_harness.sh --self-test
+          lane_shellcheck_and_routing() {
+            shellcheck --version
+            files=$(find tools/scripts tools/hooks tools/ci -type f \( -name '*.sh' -o -path 'tools/hooks/*' \) | sort)
+            count=$(printf '%s\n' "$files" | grep -c . || true)
+            expected=0
+            while IFS= read -r f; do
+              [ -f "$f" ] && [ ! -L "$f" ] && expected=$((expected + 1))
+            done < <(git ls-files 'tools/scripts/*.sh' 'tools/hooks/*' 'tools/ci/*.sh' | sort -u)
+            if [ "$count" -ne "$expected" ] || [ "$count" -eq 0 ]; then
+              echo "::error::shellcheck swept ${count} script(s) but git tracks ${expected}: the find is not reaching the trees"
+              exit 1
+            fi
+            # shellcheck disable=SC2086  # $files is a newline list of paths, split on purpose
+            shellcheck -x -P SCRIPTDIR $files
+            echo "shellchecked ${count} script(s)"
 
-      - name: Crates.io wait guard self-test
-        run: ./tools/scripts/test_wait_for_crates_io.sh
+            bash tools/scripts/ci_cache_prune.sh --self-test
+            bash tools/scripts/ci_cache_trim_target.sh --self-test
+            python3 tools/scripts/ci_cache_policy_check.py --self-test
+            python3 tools/scripts/ci_cache_policy_check.py .github/workflows
 
-      - name: Crates.io publish retry self-test
-        run: ./tools/scripts/test_publish_crates.sh
+            python3 -B tools/scripts/leak_scan.py --self-test
+            python3 -B tools/scripts/leak_scan.py tree --no-private --offline
 
-      - name: Advisory issue bookkeeping self-test
-        run: ./tools/scripts/test_advisory_issue.sh
+            python3 -B tools/scripts/ci_selected_packages.py --self-test
+            python3 -B tools/scripts/ci_built_tests.py --self-test
+            python3 -B tools/scripts/ci_built_tests.py check-workflow .github/workflows/ci.yml
+            python3 -B tools/scripts/ci_pkg_shard.py --self-test
+            python3 -B tools/scripts/ci_pkg_shard.py --check-workflow .github/workflows/ci.yml
+            python3 -B tools/scripts/ci_restore_git_mtime.py --self-test
+            ./tools/scripts/ci_test_shard.sh --check cerulion_core 8
+            ./tools/scripts/ci_test_shard.sh --check cerulion_core 9
 
-      # `nightly.yml` and `nightly-alarm.yml` run on a clock, so the script
-      # they share is pinned here, on every pull request.
-      - name: Nightly full run bookkeeping self-test
-        run: ./tools/scripts/test_nightly_full_run.sh
+            ./tools/scripts/ci_changed_paths.sh --self-test
+            python3 -B tools/scripts/ci_test_router.py --self-test
+            python3 -B tools/scripts/ci_router_escapes.py --self-test
+          }
 
-      # `queue-watchdog.yml` runs on merge-queue runs only, so its decision is
-      # pinned here, on every pull request.
-      - name: Queue run watchdog self-test
-        run: ./tools/scripts/test_ci_queue_watchdog.sh
+          lanes=(installer public_surface scripts shellcheck_and_routing)
+          pids=()
+          ( set -euo pipefail; lane_installer ) > "$log_dir/installer.log" 2>&1 &
+          pids+=("$!")
+          ( set -euo pipefail; lane_public_surface ) > "$log_dir/public_surface.log" 2>&1 &
+          pids+=("$!")
+          ( set -euo pipefail; lane_scripts ) > "$log_dir/scripts.log" 2>&1 &
+          pids+=("$!")
+          ( set -euo pipefail; lane_shellcheck_and_routing ) > "$log_dir/shellcheck_and_routing.log" 2>&1 &
+          pids+=("$!")
 
-      # The Android e2e runs on a path filter, so the verdict it applies to the
-      # direct data demand probe is pinned here, on every pull request.
-      - name: Android e2e demand probe verdict self-test
-        run: ./tools/scripts/test_android_e2e_probe_verdict.sh
-
-      # The emulator e2e reads its millisecond clock from bash 5's
-      # $EPOCHREALTIME, not GNU date. Its self-test needs no device, so it
-      # runs here on every pull request.
-      - name: Android e2e millisecond clock self-test
-        run: bash tools/scripts/android_emulator_e2e.sh self-test
-
-      # Offline: the registry, the archives and the tag lookup are PATH shims,
-      # so this runs here rather than in the release workflow, where the script
-      # itself reads crates.io after an upload.
-      - name: Published crates verification self-test
-        run: ./tools/scripts/test_verify_published.sh
-
-      # The release attaches the Android Java facade as an archive this script
-      # builds; the release workflow runs it only outside pull requests, so
-      # its oracle table runs here on every pull request.
-      - name: Android Java facade asset self-test
-        run: python3 -I tools/scripts/test_package_android_java.py
-
-      # Two pieces of release text a reader acts on: the Android app copy step
-      # in docs/android.md must compose with its own Cargo.toml example, and
-      # the CHANGELOG states the empty MAC key fix once, with no key length.
-      - name: Android release docs self-test
-        run: python3 -I tools/scripts/test_android_release_docs.py
-
-      # NO ADDED LINE CARRIES A TYPOGRAPHIC DASH. Diff-scoped, not tree-wide:
-      # the cut tree carries an em or en dash in over a thousand files, almost
-      # all of it in comments, so a tree scan would red `main` and say nothing
-      # about the change under review. `check_public_surface.py` reads only
-      # string literals in non-test Rust files and no Python at all, which is
-      # the hole this closes.
-      - name: Added-line dash gate (self-test)
-        run: python3 -B tools/scripts/check_added_lines.py --self-test
+          failed=0
+          for i in "${!lanes[@]}"; do
+            name="${lanes[$i]}"
+            rc=0
+            wait "${pids[$i]}" || rc=$?
+            if [ "$rc" -ne 0 ]; then
+              echo "::error::lint-gates lane '${name}' failed (exit ${rc})"
+              cat "$log_dir/${name}.log"
+              failed=1
+            else
+              echo "::group::lint-gates lane: ${name} (ok)"
+              cat "$log_dir/${name}.log"
+              echo "::endgroup::"
+            fi
+          done
+          exit "$failed"
 
       # PULL REQUESTS ONLY, and `fetch-depth: 0` above is what makes their base
       # commit reachable. A `merge_group` or `push` run has no pull-request base
@@ -995,59 +1009,6 @@ jobs:
           BASE_SHA: ${{ github.event.pull_request.base.sha }}
         run: python3 -B tools/scripts/check_added_lines.py --base "$BASE_SHA"
 
-      # A static linter is the only automated reader most of these scripts
-      # get: CI executes only a few of them (the two gates this workflow runs,
-      # `check_agents_md.sh` and `check_pr_title.sh`, and the shard runner that
-      # decides what the test jobs run); the rest drive benches and real
-      # hardware. shellcheck is preinstalled on the runner image, so this costs
-      # an install of nothing and runs in about a second. `--version` is
-      # printed so a future divergence between the runner's shellcheck and a
-      # developer's is diagnosable from the log rather than guessed at.
-      - name: Shell scripts pass shellcheck
-        run: |
-          set -euo pipefail
-          shellcheck --version
-          # RECURSIVE over both script trees, not two globs. `tools/scripts/*.sh`
-          # alone missed `tools/scripts/benchmarks/**` entirely and double-linted
-          # `tools/scripts/reproduce_benchmarks.sh`, which is a SYMLINK into that
-          # directory — so `-type f` also deduplicates it.
-          #
-          # `-x -P SCRIPTDIR`: follow `source`d files, resolving them against
-          # each script's OWN directory. Without it the two `source` lines in
-          # `benchmarks/reproduce.sh` resolve against the process CWD and
-          # report a false "does not exist".
-          #
-          # `tools/hooks` carries the leak guard's git hooks, which have no
-          # extension (git looks them up by bare name), so that tree is matched
-          # by path rather than by suffix.
-          # `tools/ci` carries the CI-only gates (the rmw distro lanes).
-          files=$(find tools/scripts tools/hooks tools/ci -type f \( -name '*.sh' -o -path 'tools/hooks/*' \) | sort)
-          count=$(printf '%s\n' "$files" | grep -c . || true)
-          # The find must reach every tracked regular-file script in those trees: the expected
-          # count is derived from git (symlinks excluded, as the find excludes them), never a
-          # hand-kept floor that the real count leaves behind.
-          expected=0
-          while IFS= read -r f; do [ -f "$f" ] && [ ! -L "$f" ] && expected=$((expected + 1)); done < <(git ls-files 'tools/scripts/*.sh' 'tools/hooks/*' 'tools/ci/*.sh' | sort -u)
-          if [ "$count" -ne "$expected" ] || [ "$count" -eq 0 ]; then
-            echo "::error::shellcheck swept ${count} script(s) but git tracks ${expected}: the find is not reaching the trees"
-            exit 1
-          fi
-          # shellcheck disable=SC2086  # $files is a newline list of paths, split on purpose
-          shellcheck -x -P SCRIPTDIR $files
-          echo "shellchecked ${count} script(s)"
-
-      # The workflows themselves had NO linter. That is the same gap the
-      # shellcheck step above closed for scripts, one level up: `ci.yml` is the
-      # largest and most-edited file in the repo, it is not compiled, not
-      # tested, and not type-checked, and a mistake in it is found by a job
-      # behaving oddly — or not at all. Three real defects this catches are
-      # already on the record here: a duplicated `allowed_bots` key, a retired
-      # `macos-13` label, and a heredoc at column 0 that broke `apt-repo.yml`.
-      #
-      # actionlint also runs shellcheck over every `run:` block, which is how
-      # those blocks get linted at all — the step above sweeps `tools/scripts/`,
-      # and a `run:` block does not live there.
-      #
       # Bare `actionlint` lints every workflow in `.github/workflows`; it is not
       # given a file list, so a workflow added tomorrow is covered without
       # editing this step (the same default-cover argument as the viz lanes).
@@ -1058,132 +1019,6 @@ jobs:
           export PATH="$HOME/.local/bin:$PATH"
           actionlint -version
           actionlint
-
-      # The cache save policy (CACHE_SAVE_* in `env`) is enforced by a checker
-      # over EVERY workflow in the directory, not a hand list of the two that
-      # were known to cache: two others were writing into the same store with
-      # the combined `actions/cache` action, ungated and unpruned, while a
-      # two-file invocation reported clean. Its self-test and the prune
-      # script's self-test run first so a silent checker cannot pass. The
-      # target trim's self-test also fails when this runner's filesystem does
-      # not update access times, the signal the trim reads.
-      - name: Cache save policy (self-tests, then the workflows)
-        run: |
-          set -euo pipefail
-          bash tools/scripts/ci_cache_prune.sh --self-test
-          bash tools/scripts/ci_cache_trim_target.sh --self-test
-          python3 tools/scripts/ci_cache_policy_check.py --self-test
-          python3 tools/scripts/ci_cache_policy_check.py .github/workflows
-
-      # Grep-based lint — heap-allocation patterns in hot-path files
-      # (transport/, the graph level executor, the scheduler) must carry an
-      # explicit `// hot-path-alloc-ok:` / `-ok-fn:` / `-known:` annotation
-      # (see script header for the allowlist semantics).
-      # Pure bash/awk, no cargo involvement.
-      #
-      # The self-test runs FIRST and as its own step: the real tree is clean by
-      # construction, so CI never drives the annotation grammar over a file that
-      # VIOLATES it — a rule that stopped working would look exactly like
-      # success.
-      - name: Hot-path allocation lint (self-test)
-        run: ./tools/scripts/check_hot_path_allocs.sh --self-test
-
-      - name: Hot-path allocation lint
-        run: ./tools/scripts/check_hot_path_allocs.sh
-
-      # The agent-docs gate. Context files (`AGENTS.md` / `CLAUDE.md`) are
-      # loaded by coding agents with SILENT truncation and nearest-file-wins
-      # chaining, so a budget nothing enforces reinflates and a file that
-      # quietly stopped being read looks exactly like one that is. This script
-      # is what makes the repo the alarm: per-file and whole-chain size
-      # budgets, a `CLAUDE.md` shim beside every `AGENTS.md`, no symlinked
-      # context file (a symlink dodges every check while tools happily read
-      # the target), and a banned-token scan over the public agent docs.
-      #
-      # It was written, and then ran nowhere — the class this change exists to
-      # close. Pure bash, no cargo, ~0 s, and it belongs in `lint-gates` for the
-      # same reason the hot-path lint above does: ubuntu minutes, fails in
-      # seconds, and reds `Lint`.
-      #
-      # It guards a real set now (the tree carries a root `AGENTS.md` plus one
-      # per crate), and since the Linux lane landed it also carries a narrower
-      # HOST-IDENTITY rule over the operator-facing files (`tools/scripts/*.sh` and
-      # `.github/workflows/*.yml`), where a machine name or overlay-network address would turn
-      # published CI tooling into a map of somebody's network. That rule is
-      # separate from the banned-token tiers rather than a widened scope,
-      # because those tiers are about tracker-id shapes, not machine names.
-      #
-      # `--self-test` runs FIRST and as its own step, the same shape as the
-      # hot-path lint and `check_pr_title.sh`: the real tree is clean by
-      # construction, so CI would otherwise never drive these patterns over
-      # content that VIOLATES them — and a banned-token gate whose regex has
-      # stopped matching looks exactly like a clean tree.
-      - name: Agent-docs gate (self-test)
-        run: ./tools/scripts/check_agents_md.sh --self-test
-
-      - name: Agent-docs gate (budgets, shims, banned tokens, host identity)
-        run: ./tools/scripts/check_agents_md.sh
-
-      # The leak guard's blocking floor. `lint` is already required and gates
-      # every other job, so these two steps block the day they land with no
-      # branch-protection edit. GENERIC classes only, deliberately: this job
-      # holds no secret, so the private tier lives in leak-guard.yml, which is
-      # given one at step level. `--no-private` makes that explicit rather than
-      # relying on an absent file.
-      # Same shape as the gates above: the self-test runs FIRST as its own step.
-      - name: Leak guard (self-test)
-        run: python3 -B tools/scripts/leak_scan.py --self-test
-
-      # `--offline` keeps this step off the network: it scans the WHOLE tree, so
-      # resolving every reference in it would spend half a minute asking the
-      # forge about files this pull request did not touch. The changed files are
-      # resolved for real in leak-guard.yml on the same event, and the whole
-      # tree is resolved there on every push to main.
-      - name: Leak guard (tree, generic classes)
-        run: python3 -B tools/scripts/leak_scan.py tree --no-private --offline
-
-      # Which packages a change can reach: the touched packages plus their
-      # reverse-dependency closure. The table is hand-built metadata documents
-      # with their closures written out beside them, and the live rows run the
-      # walk over this workspace: those rows shell out to `cargo metadata
-      # --no-deps`, which the runner's preinstalled cargo answers, as it does
-      # for the `changes` job.
-      - name: Selected-packages closure self-test
-        run: python3 -B tools/scripts/ci_selected_packages.py --self-test
-
-      # The runner the test shards build their package tests with and then run
-      # them through: command-line reading, selection rule, environment replay,
-      # attribution of compiled units, the workflow wiring rules, and the
-      # modes end to end over a fake cargo. Then the shard jobs' own wiring.
-      - name: Built-test runner self-test and the shard wiring
-        run: |
-          python3 -B tools/scripts/ci_built_tests.py --self-test
-          python3 -B tools/scripts/ci_built_tests.py check-workflow .github/workflows/ci.yml
-          python3 -B tools/scripts/ci_pkg_shard.py --self-test
-          python3 -B tools/scripts/ci_pkg_shard.py --check-workflow .github/workflows/ci.yml
-          python3 -B tools/scripts/ci_restore_git_mtime.py --self-test
-          ./tools/scripts/ci_test_shard.sh --check cerulion_core 8
-          ./tools/scripts/ci_test_shard.sh --check cerulion_core 9
-
-      # The path classifier the `changes` job runs. Its table is what decides
-      # which test steps a pull request pays for and whether it pays for the
-      # 22-minute packaging smoke, so it is executed here rather than only read
-      # by shellcheck. It sits beside the selector rather than with the other
-      # pure-shell gates because its last rows drive the whole pipeline, which
-      # resolves the workspace with `cargo metadata`.
-      - name: Changed-path classifier self-test
-        run: ./tools/scripts/ci_changed_paths.sh --self-test
-
-      # The per-binary router the `router-shadow` job runs, and the scorer that
-      # judges its answer against a full run. Both tables are hand-built
-      # fixtures with every answer written out beside them; neither reads this
-      # checkout, so a change to the real tree cannot red this step (the
-      # router's check over the real tree runs in `router-shadow`).
-      - name: Test router self-test (shadow mode)
-        run: python3 -B tools/scripts/ci_test_router.py --self-test
-
-      - name: Test router escape scorer self-test
-        run: python3 -B tools/scripts/ci_router_escapes.py --self-test
 
       # THE SHARD PARTITION AND ITS SELECTION READER. `--check` proves the
       # partition of `cerulion_core`'s test files is total and disjoint, that
@@ -1201,123 +1036,16 @@ jobs:
       - name: Shard partition and selection check
         run: ./tools/scripts/ci_test_shard.sh --check
 
-      # The public-surface gate. The week before the public cut, seven classes
-      # of mistake in the shipped tree were found and fixed BY HAND, one page
-      # at a time: example programs that were not workspaces (several node
-      # types in one file, a graph built in code, run with `cargo run`), links
-      # and `cerulion` verbs and pre-move paths that did not exist, media
-      # files nothing referenced, benchmark packages nothing cited, typographic
-      # dashes and tracker ids in shipped text, figures no shipped package
-      # backed, and a tracker-id scrub that rewrote the inside of a test's
-      # string literal. Each of those is a shape a script can see, so this
-      # gate reports them as `file:line: class: message` findings with one
-      # remedy line per class, and it belongs in `lint-gates` for the same reason
-      # the gates above do: pure python3 over `git ls-files`, no cargo, seconds.
-      #
-      # The same class also keeps a page in words (no pictograph: the emoji
-      # planes, a curated set of sign and emoji-twin characters, and the
-      # variation selector that forces emoji presentation; the BARE check mark
-      # and ballot X a support table draws with are typography and stay) and
-      # holds the project's legal name to one spelling everywhere in shipped
-      # text. The name is DECLARED in public_surface_entity.txt, one line, and
-      # is parsed out of no prose: a notice lists other holders, so reading one
-      # to find the name takes whichever line comes first. Any defect of that
-      # file is exit 3. Every mention is then matched past case, a comma, one
-      # hard wrap and the suffix family, and a mention that does not read as the
-      # declared spelling is a finding: exact in the letters, their case, the
-      # comma and the suffix word, with a final full stop forgiven only when the
-      # page ADDED one. A second suffix on the same line is its own finding, and
-      # zero mentions is a finding rather than a clean run. A third-party holder
-      # is a candidate only where it begins with the declared name's first word
-      # and adds no word the name does not have: one that drops a word is
-      # judged, one that adds a word is not a mention at all.
-      #
-      # It reads data files beside it: an allow list whose entries name
-      # one finding each and FAIL when stale, a phrase list of claims the
-      # README contradicts, and a per-file dash LEDGER that only burns down
-      # (the tree carried thousands of dashes when the gate landed; a new one
-      # fails, the existing debt stays until it is cleaned up, and a lowered count is the only
-      # edit the ledger ever takes). The verb tree comes from the clap
-      # definitions in `crates/cerulion_cli/src/cli.rs`, never from running
-      # the binary, so the check cannot drift from the CLI.
-      #
-      # An eighth class, work-state, keeps project history out of shipped text
-      # (who decided, a plan step, a review round, one of our machines, a to-do
-      # list): shipped text describes the product to its user. Its patterns are
-      # one more data file and its per-file LEDGER burns down the same way,
-      # except that a user-facing page is never listed: it reads zero.
-      #
-      # `--self-test` runs FIRST and as its own step, the same shape as every
-      # gate above: the real tree is clean by construction, so CI would never
-      # drive these patterns over content that VIOLATES them, and a rule that
-      # stopped matching would look exactly like success.
-      - name: Public-surface gate (self-test)
-        run: ./tools/scripts/check_public_surface.sh --self-test
-
-      - name: Public-surface gate (examples, docs, media, benchmarks, shipped text, figures)
-        run: ./tools/scripts/check_public_surface.sh
-
-      # The README shows its logo and two schematics through <picture>, one
-      # fixed-palette file per GitHub theme, because an SVG inside an <img>
-      # follows the viewer's operating system and never the GitHub theme they
-      # picked. The twins are generated from the theme-aware sources; this
-      # fails when one is stale, missing, or still carries a theme rule.
-      - name: README theme twins are current
-        run: python3 tools/scripts/build_media_theme_variants.py --check
-
-      # The harness charts are drawn from their results package, and the
-      # README's chart embeds the committed Cerulion lockup twins: this fails
-      # when a chart differs from what the package and those twins give.
-      - name: Harness charts are current
-        run: python3 -B docs/media/charts/build_harness_charts.py --check
-
       # PR naming. `<type>(<scope>): <description>` for the title,
-      # `<type>/<kebab-slug>` for the branch — no personal prefix, and no
-      # tracker id baked into a branch name (a branch name is permanent and
-      # public; the id belongs in the body, where it links and is editable).
-      #
-      # IN-REPO BASH, not a marketplace action: a third-party action is code
-      # this repo executes with its own token, and the ones on offer are a
-      # hundred lines of JavaScript for a regex. The script also runs locally
-      # and is covered by `shellcheck tools/scripts/*.sh` below.
-      #
-      # `--self-test` runs FIRST, deliberately. It drives its whole oracle
-      # table through both patterns — including the accept rows, so a pattern
-      # tightened into uselessness fails HERE rather than by rejecting every
-      # future pull request. A gate whose own regex is broken must not be
-      # discovered by an author who cannot merge.
-      #
-      # The values come from the event payload, never interpolated into the
-      # shell: a PR title is attacker-controlled text and the title expression
-      # inside a `run:` block is a script-injection seam. The title is read out
-      # of the payload file by this step's own `run:` block and handed to the
-      # script with `--title`, not through the step's `env:` block: the run log
-      # prints a step's env values, and that copy would outlive an edit of the
-      # title. The script does not print a title it refuses, for the same reason.
+      # `<type>/<kebab-slug>` for the branch: no personal prefix, and no
+      # tracker id baked into a branch name.
       - name: PR title and branch convention
-        # PULL REQUESTS ONLY, deliberately not merge_group: this step reads
-        # `github.event.pull_request.title` and `.head.ref`, and a merge_group
-        # payload has no pull_request object at all — the check would run against
-        # empty strings and pass without asserting anything. The title and branch
-        # were already checked on the PR that entered the queue, which is the only
-        # place they exist.
         if: github.event_name == 'pull_request'
         env:
           PR_BRANCH: ${{ github.event.pull_request.head.ref }}
-          # The number is minted by THIS repository and never reused; the head
-          # ref is fork-controlled text. The grandfather list in the script is
-          # keyed on the pair, so a fork pushing a grandfathered name gets no
-          # exemption.
           PR_NUMBER: ${{ github.event.pull_request.number }}
-          # The AUTHOR's login, which the script compares to its bot list to
-          # accept a head branch the forge minted (`dependabot/<ecosystem>/<name>`,
-          # configured in .github/dependabot.yml). `user.login` is set when the
-          # pull request opens; `github.actor` is whoever pushed the run, so a
-          # maintainer push to a bot branch would change it.
           PR_AUTHOR: ${{ github.event.pull_request.user.login }}
         run: |
-          # The run shell is `bash -e`, so a payload that cannot be read stops
-          # the step rather than checking an empty title.
           PR_TITLE=$(jq -e -j '.pull_request.title' "$GITHUB_EVENT_PATH")
           ./tools/scripts/check_pr_title.sh --self-test
           ./tools/scripts/check_pr_title.sh --title "$PR_TITLE" --branch "$PR_BRANCH" --pr "$PR_NUMBER" --author "$PR_AUTHOR"

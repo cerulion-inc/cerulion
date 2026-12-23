@@ -467,6 +467,14 @@ $1
 # array. A workspace this script cannot even list is a REFUSAL: the classifier
 # exits nonzero, the `changes` job goes red, and every job that needs it stops.
 # An empty `pkgs` would read as "run nothing" on every gated step.
+workspace_metadata() {
+    if [ -n "${CI_CHANGED_PATHS_METADATA_FILE:-}" ] && [ -s "$CI_CHANGED_PATHS_METADATA_FILE" ]; then
+        cat "$CI_CHANGED_PATHS_METADATA_FILE"
+        return 0
+    fi
+    (cd "$ROOT" && cargo metadata --format-version 1 --no-deps 2>/dev/null)
+}
+
 select_packages() {
     local touched=$1 out
     if [ -z "$touched" ]; then
@@ -475,7 +483,7 @@ select_packages() {
     fi
     if [ "$touched" != "$EVERY" ]; then
         # shellcheck disable=SC2086
-        if out=$(cd "$ROOT" && cargo metadata --format-version 1 --no-deps 2>/dev/null \
+        if out=$(workspace_metadata \
                 | python3 -B "$ROOT/$SELECTOR_REL" \
                     --observation-edges "$ROOT/$OBSERVATION_EDGES_REL" $touched 2>&1); then
             printf '%s\n' "$out"
@@ -483,7 +491,7 @@ select_packages() {
         fi
         printf 'ci_changed_paths: the selector refused, selecting everything: %s\n' "$out" >&2
     fi
-    if out=$(cd "$ROOT" && cargo metadata --format-version 1 --no-deps 2>/dev/null \
+    if out=$(workspace_metadata \
             | python3 -B "$ROOT/$SELECTOR_REL" --all 2>&1); then
         printf '%s\n' "$out"
         return 0
@@ -563,6 +571,13 @@ classify() {
     printf 'python_macos=%s\n' "$python_macos"
 }
 
+_SELF_TEST_TMP=""
+_cleanup_self_test_tmp() {
+    if [ -n "$_SELF_TEST_TMP" ] && [ -d "$_SELF_TEST_TMP" ]; then
+        rm -rf "$_SELF_TEST_TMP"
+    fi
+}
+
 self_test() {
     local fails=0
     # EVERY CASE THIS SUITE JUDGES, counted in one place: the packaging rows,
@@ -571,6 +586,19 @@ self_test() {
     # it is what the nested run below is judged on, so a suite that stops
     # judging rows reports a smaller number rather than the same `OK`.
     local cases=0
+
+    # Cache static workspace metadata and python-client inputs once for the
+    # duration of this self-test (and its two nested runs), so repeated calls
+    # to `classify` and `classify_python_macos` do not run `cargo metadata`
+    # over a hundred times against an unchanging checkout.
+    if [ -z "${CI_CHANGED_PATHS_METADATA_FILE:-}" ]; then
+        _SELF_TEST_TMP=$(mktemp -d)
+        trap _cleanup_self_test_tmp EXIT
+        (cd "$ROOT" && cargo metadata --format-version 1 --no-deps 2>/dev/null) \
+            > "$_SELF_TEST_TMP/metadata.json"
+        export CI_CHANGED_PATHS_METADATA_FILE="$_SELF_TEST_TMP/metadata.json"
+        export CI_TEST_ROUTER_PY_INPUTS_CACHE="$_SELF_TEST_TMP/py_inputs.json"
+    fi
 
     # ---- the packaging table, unchanged -----------------------------------
     # `<input paths>|<expected packaging>`; `;` separates paths.
@@ -898,24 +926,36 @@ merge_group;on;|true
                 fails=$((fails + 1))
             fi
         }
-        if nested_out=$(CI_SELECTION=off CI_CHANGED_PATHS_NESTED_SELF_TEST=1 \
-                "$ROOT/tools/scripts/ci_changed_paths.sh" --self-test 2>/dev/null); then
+        local off_file unset_file pid_off pid_unset
+        off_file="${_SELF_TEST_TMP:-/tmp}/nested_off.$$.out"
+        unset_file="${_SELF_TEST_TMP:-/tmp}/nested_unset.$$.out"
+        (CI_SELECTION=off CI_CHANGED_PATHS_NESTED_SELF_TEST=1 \
+            "$ROOT/tools/scripts/ci_changed_paths.sh" --self-test \
+            > "$off_file" 2>/dev/null) &
+        pid_off=$!
+        # The other side, with the switch REALLY unset: `env -u` removes it, so
+        # this arm differs from the one above on every event. Inheriting it made
+        # the two runs the same command under the repository variable
+        # `CI_SELECTION=off`, which is the one state the block exists for.
+        (env -u CI_SELECTION CI_CHANGED_PATHS_NESTED_SELF_TEST=1 \
+            "$ROOT/tools/scripts/ci_changed_paths.sh" --self-test \
+            > "$unset_file" 2>/dev/null) &
+        pid_unset=$!
+        if wait "$pid_off"; then
+            nested_out=$(cat "$off_file")
             judge_nested 'under CI_SELECTION=off' "$nested_out"
         else
             printf 'ci_changed_paths self-test: the suite fails under CI_SELECTION=off, so the emergency stop reds the Lint job\n' >&2
             fails=$((fails + 1))
         fi
-        # The other side, with the switch REALLY unset: `env -u` removes it, so
-        # this arm differs from the one above on every event. Inheriting it made
-        # the two runs the same command under the repository variable
-        # `CI_SELECTION=off`, which is the one state the block exists for.
-        if nested_out=$(env -u CI_SELECTION CI_CHANGED_PATHS_NESTED_SELF_TEST=1 \
-                "$ROOT/tools/scripts/ci_changed_paths.sh" --self-test 2>/dev/null); then
+        if wait "$pid_unset"; then
+            nested_out=$(cat "$unset_file")
             judge_nested 'with the switch unset' "$nested_out"
         else
             printf 'ci_changed_paths self-test: the suite fails with the switch unset, so the arm above tells nothing apart\n' >&2
             fails=$((fails + 1))
         fi
+        rm -f "$off_file" "$unset_file"
         cases=$((cases + 2))
     fi
 
