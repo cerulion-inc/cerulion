@@ -17,8 +17,12 @@ jobs:
         shell: bash
         env:
           EVENT_NAME: ${{ github.event_name }}
-          PR_TITLE: ${{ github.event.pull_request.title }}
-          PR_BODY: ${{ github.event.pull_request.body }}
+          # Title and body are read from the event payload file, not passed
+          # through ${{ }}, so they never land in the run log.
+          PR_TITLE_JQ: >-
+            objects | if has("pull_request") then .pull_request.title | strings else "" end
+          PR_BODY_JQ: >-
+            objects | if has("pull_request") then .pull_request | objects | select(has("body")) | .body // "" | strings else "" end
           PR_BRANCH: ${{ github.event.pull_request.head.ref }}
           PR_AUTHOR: ${{ github.event.pull_request.user.login }}
           PR_LABELS: ${{ join(github.event.pull_request.labels.*.name, ',') }}
@@ -41,7 +45,14 @@ jobs:
               exit 0
             fi
           done
-          if printf '%s\n%s\n%s\n' "$PR_TITLE" "$PR_BODY" "$PR_BRANCH" | grep -qiE 'CER-[0-9]+'; then
+          if ! PR_TITLE=$(jq -e -j "$PR_TITLE_JQ" "$GITHUB_EVENT_PATH") \
+             || ! PR_BODY=$(jq -e -j "$PR_BODY_JQ" "$GITHUB_EVENT_PATH"); then
+            echo "::error title=linear-link::Could not read the PR title or body from the event payload."
+            exit 1
+          fi
+          shopt -s nocasematch
+          cer='CER-[0-9]+'
+          if [[ "$PR_TITLE" =~ $cer || "$PR_BODY" =~ $cer || "$PR_BRANCH" =~ $cer ]]; then
             echo "linear-link: found a CER issue id"
             exit 0
           fi
