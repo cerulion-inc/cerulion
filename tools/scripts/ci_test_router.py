@@ -3608,17 +3608,20 @@ def load_metadata(repo, path, manifest_path=None):
 
 PY_WORKSPACE_DIR = 'crates/cerulion_py'
 PY_JOB_ID = 'python-client'
+PY_JOB_IDS = (PY_JOB_ID, 'python-client-cli-e2e')
 
 
 def python_client_ci_packages(ci_text, members):
-    """Root-workspace packages named by `-p`/`--package` in ci.yml's python-client job."""
+    """Root-workspace packages named by `-p`/`--package` in ci.yml's python-client jobs."""
     found = set()
-    body = dict(ci_jobs(ci_text)).get(PY_JOB_ID, '')
-    for line in _code_lines(body):
-        for match in re.finditer(r'(?:^|\s)(?:-p|--package)(?:\s+|=)([A-Za-z0-9_-]+)', line):
-            pkg = match.group(1)
-            if pkg in members:
-                found.add(pkg)
+    jobs = dict(ci_jobs(ci_text))
+    for job_id in PY_JOB_IDS:
+        body = jobs.get(job_id, '')
+        for line in _code_lines(body):
+            for match in re.finditer(r'(?:^|\s)(?:-p|--package)(?:\s+|=)([A-Za-z0-9_-]+)', line):
+                pkg = match.group(1)
+                if pkg in members:
+                    found.add(pkg)
     return sorted(found)
 
 
