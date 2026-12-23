@@ -196,6 +196,17 @@ fn a_one_kilohertz_node_with_a_slow_tick_stays_on_its_grid() {
     );
 }
 
+/// Lower bound on the node's pending grid deadline, with a known error.
+///
+/// The grid is fixed: a Period node's deadline only moves forward by whole
+/// periods (`period_advance`). `deadline_lb <= deadline` always, and
+/// `deadline - deadline_lb <= err`.
+#[derive(Clone, Copy)]
+struct GridBound {
+    deadline_lb: u64,
+    err: u64,
+}
+
 #[test]
 #[serial]
 fn after_a_slow_step_the_wait_is_the_time_left_not_a_period() {
@@ -203,45 +214,78 @@ fn after_a_slow_step_the_wait_is_the_time_left_not_a_period() {
     let ticks = Arc::new(Mutex::new(Vec::new()));
     let mut rt = runtime(Arc::clone(&ticks), &transport);
     let started = Instant::now();
+    let period_ns = PERIOD.as_nanos() as u64;
+    let floor = Duration::from_nanos(10_000);
+    let mut grid: Option<GridBound> = None;
     let mut judged = 0;
     while judged < 20 && started.elapsed() < BUDGET {
         let before = ticks.lock().expect("tick log").len();
         let sized_at = cerulion_core::clock::real_ns();
         let timeout = rt.live_timeout_for_test();
+        let sized_done = cerulion_core::clock::real_ns();
+        // Re-anchor on the pending deadline whenever it is still ahead. The
+        // clock read inside `live_timeout` lies between `sized_at` and
+        // `sized_done`, so the deadline is in
+        // [sized_at + timeout, sized_done + timeout] for an exact wait, and in
+        // [sized_at, sized_done + 10 us] when the 10 us deadline floor applied.
+        // A poll-floor wait (the node is due) says nothing new; keep the bound
+        // carried from earlier steps.
+        let call_ns = sized_done.saturating_sub(sized_at);
+        if timeout > floor && timeout < PERIOD {
+            grid = Some(GridBound {
+                deadline_lb: sized_at.saturating_add(timeout.as_nanos() as u64),
+                err: call_ns,
+            });
+        } else if timeout == floor {
+            grid = Some(GridBound {
+                deadline_lb: sized_at,
+                err: call_ns.saturating_add(floor.as_nanos() as u64),
+            });
+        }
         rt.run_live_step_once_for_test(timeout);
         let log = ticks.lock().expect("tick log").clone();
+        let fired = log.len().saturating_sub(before) as u64;
+        let pending = grid;
+        // Each fire moves the deadline forward by one period (uncapped
+        // catch-up), so the bound follows it.
+        if let (Some(g), true) = (grid.as_mut(), fired > 0) {
+            g.deadline_lb = g
+                .deadline_lb
+                .saturating_add(fired.saturating_mul(period_ns));
+        }
         // Judge only a step that fired exactly once, past the warm-up burst.
-        if log.len() < WARMUP || log.len() != before + 1 {
+        if log.len() < WARMUP || fired != 1 {
             continue;
         }
+        let Some(pending) = pending else {
+            continue;
+        };
+        // One fire means the step decided before the next slot, so the next
+        // deadline is the pending one plus one period.
+        let next_lb = pending.deadline_lb.saturating_add(period_ns);
         let fired_at = log[log.len() - 1];
         let before_wait = cerulion_core::clock::real_ns();
         let wait = rt.live_timeout_for_test();
         let after_wait = cerulion_core::clock::real_ns();
-        // Judge only when the next deadline is still ahead after `wait` is
-        // read. A stall of ~700 us (or a late park wake) can push `now` past
-        // the next 1 ms grid slot, where the live loop intentionally uses its
-        // 1 ms poll floor (`LIVE_POLL_FLOOR_NS`).
-        let deadline_upper = fired_at.saturating_add(PERIOD.as_nanos() as u64);
-        let deadline_lower = if timeout > Duration::from_micros(10) && timeout < PERIOD {
-            sized_at
-                .saturating_add(timeout.as_nanos() as u64)
-                .saturating_add(PERIOD.as_nanos() as u64)
-        } else {
-            deadline_upper
-        };
-        if after_wait >= deadline_lower {
+        // Judge only when the next grid deadline is still ahead after `wait`
+        // is read. Past it the live loop uses its 1 ms poll floor on purpose.
+        // `next_lb <= next deadline`, so this never judges a read taken past
+        // the deadline, however late the tick fired.
+        if after_wait >= next_lb {
             continue;
         }
-        let since = Duration::from_nanos(before_wait.saturating_sub(fired_at));
-        let left = PERIOD.saturating_sub(since);
+        let left = Duration::from_nanos(next_lb.saturating_sub(before_wait));
+        // The bound is at most `err` below the deadline, so allow `err`.
+        let slack = Duration::from_micros(100).saturating_add(Duration::from_nanos(pending.err));
         assert!(
             wait < PERIOD,
             "the wait after a {TICK_WORK:?} step that fired is {wait:?}: a whole period or more"
         );
         assert!(
-            wait <= left + Duration::from_micros(100),
-            "the wait {wait:?} overshoots the {left:?} left to the deadline"
+            wait <= left + slack,
+            "the wait {wait:?} overshoots the {left:?} left to the scheduled deadline \
+             (fired {} us after it)",
+            fired_at.saturating_sub(pending.deadline_lb) / 1_000
         );
         judged += 1;
     }
