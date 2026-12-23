@@ -54,5 +54,5 @@ jobs:
             echo "linear-link: found a CER issue id"
             exit 0
           fi
-          echo "::error title=linear-link::No Linear issue id found. Add CER-123 (your Linear issue id) to the PR title, body, or branch name, or add the 'no-linear' label if this PR intentionally has no Linear issue."
+          echo "::error title=linear-link::No Linear issue id found. Add the Linear issue id (CER- followed by its number) to the pull request title, body, or branch name, or add the 'no-linear' label if the pull request intentionally has no Linear issue."
           exit 1
