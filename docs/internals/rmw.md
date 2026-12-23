@@ -809,6 +809,12 @@ dependency, and loud loss with debug off and on.
   (`ROS_TOPIC_SUBSCRIBER_SLICE_BUDGET`) divided by the type's slice ceiling, at most 32
   (`ROS_TOPIC_CREATE_SUBSCRIBERS`), so 8 at the 128 MiB tier, where 32 slots would
   reserve 72 to 80 GiB of virtual address space per publisher (18 to 20 GiB at 8).
+  Under a small usable address space (detected once from the `[stack]` top in
+  `/proc/self/maps` and the soft `RLIMIT_AS` in `/proc/self/limits`), the publisher
+  slice ceiling of a default above the cap (46 MiB at 512 GiB) is lowered by
+  `address_space_cap`; history depth and the subscriber floor keep using the uncapped
+  ceiling, explicit `CERULION_RMW_SLICE_CEILING` entries are kept, and one warning is
+  logged per process.
   Both are applied as the create-leg-only `create_publisher_floor` /
   `create_subscriber_floor`. A floored create also sets the data service's `max_nodes` to `publishers + subscribers` (64 for a small
   type, 40 at the 128 MiB tier; iceoryx2's default is 20 processes per service), and

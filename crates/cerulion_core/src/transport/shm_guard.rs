@@ -535,6 +535,97 @@ pub(crate) fn advise_shm_pools_no_hugepage(site: PoolAdviseSite, shm_prefix: &st
 #[cfg(not(any(target_os = "linux", target_os = "android")))]
 pub(crate) fn advise_shm_pools_no_hugepage(_site: PoolAdviseSite, _shm_prefix: &str) {}
 
+/// The kernel user address-space sizes a Linux process can have, in bytes,
+/// as the top of the range the main thread stack is placed under: 39-bit
+/// (512 GiB), 42-bit (4 TiB) and 48-bit (256 TiB) on arm64, 47-bit (128 TiB)
+/// and 56-bit (64 PiB) on x86_64. arm64 kernels with 52-bit support keep the
+/// stack under the 48-bit default mapping window unless built with
+/// CONFIG_ARM64_FORCE_52BIT, and an x86_64 5-level process keeps its stack
+/// under the 47-bit window unless it asks for more, so a stack top classifies
+/// the space the kernel maps by default.
+#[cfg(any(test, target_os = "linux"))]
+const USER_ADDRESS_SPACE_TOPS: [u64; 5] = [1 << 39, 1 << 42, 1 << 47, 1 << 48, 1 << 56];
+
+/// The end address of the mapping labelled [stack] in a /proc/self/maps
+/// blob, or None when there is no such line.
+///
+/// The stack is placed at STACK_TOP and moved down by at most the stack
+/// ASLR range (1 GiB on arm64, 16 GiB on x86_64), so its end sits just below
+/// the top of the user address space.
+#[cfg(any(test, target_os = "linux"))]
+pub(crate) fn stack_end_from_maps(maps: &str) -> Option<u64> {
+    maps.lines().find_map(|line| {
+        let mut fields = line.split_whitespace();
+        let range = fields.next()?;
+        if fields.last() != Some("[stack]") {
+            return None;
+        }
+        let (_, end) = range.split_once('-')?;
+        u64::from_str_radix(end, 16).ok()
+    })
+}
+
+/// The user address-space size whose top is the lowest candidate at or above
+/// stack_end, or None when stack_end is above every candidate (then the
+/// size is unknown and callers keep today's defaults).
+#[cfg(any(test, target_os = "linux"))]
+pub(crate) fn user_address_space_bytes_from_stack_end(stack_end: u64) -> Option<u64> {
+    USER_ADDRESS_SPACE_TOPS
+        .iter()
+        .copied()
+        .find(|&top| stack_end <= top)
+}
+
+/// The soft RLIMIT_AS from a /proc/self/limits blob, None when the line
+/// is missing or the soft limit is unlimited.
+#[cfg(any(test, target_os = "linux"))]
+pub(crate) fn rlimit_as_soft_from_limits(limits: &str) -> Option<u64> {
+    limits.lines().find_map(|line| {
+        let rest = line.strip_prefix("Max address space")?;
+        let soft = rest.split_whitespace().next()?;
+        soft.parse::<u64>().ok()
+    })
+}
+
+/// The smaller of the kernel user address-space size and a bounded
+/// RLIMIT_AS. None (unknown) only when the kernel size is unknown and
+/// RLIMIT_AS is unbounded.
+#[cfg(any(test, target_os = "linux"))]
+pub(crate) fn address_space_budget(
+    kernel_bytes: Option<u64>,
+    rlimit_soft: Option<u64>,
+) -> Option<u64> {
+    match (kernel_bytes, rlimit_soft) {
+        (Some(k), Some(r)) => Some(k.min(r)),
+        (Some(k), None) => Some(k),
+        (None, r) => r,
+    }
+}
+
+/// The virtual address space this process can map, read once from
+/// /proc/self/maps and /proc/self/limits and cached. None means unknown.
+/// Linux only; other targets report unknown.
+#[cfg(target_os = "linux")]
+pub fn usable_address_space_bytes() -> Option<u64> {
+    static BUDGET: std::sync::OnceLock<Option<u64>> = std::sync::OnceLock::new();
+    *BUDGET.get_or_init(|| {
+        let kernel = std::fs::read_to_string("/proc/self/maps")
+            .ok()
+            .and_then(|maps| stack_end_from_maps(&maps))
+            .and_then(user_address_space_bytes_from_stack_end);
+        let rlimit = std::fs::read_to_string("/proc/self/limits")
+            .ok()
+            .and_then(|limits| rlimit_as_soft_from_limits(&limits));
+        address_space_budget(kernel, rlimit)
+    })
+}
+
+/// Non-Linux targets do not read /proc; the budget is unknown.
+#[cfg(not(target_os = "linux"))]
+pub fn usable_address_space_bytes() -> Option<u64> {
+    None
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -848,5 +939,88 @@ zzzz-yyyy rw-s 00000000 00:1f 11111    /dev/shm/iox2_bad
             Vec::<(usize, usize)>::new(),
             "a hardcoded default marker misses it (the custom-prefix regression)"
         );
+    }
+
+    // --- user address-space detection: oracle vectors -----------------------
+
+    #[test]
+    fn stack_end_is_read_from_the_stack_line_only() {
+        let maps = "\
+55a000000000-55a000021000 rw-p 00000000 00:00 0                          [heap]
+7f75f2f8c000-7f75f2f8e000 r-xp 00000000 00:00 0                          [vdso]
+7ffe5f709000-7ffe5f72a000 rw-p 00000000 00:00 0                          [stack]
+ffffffffff600000-ffffffffff601000 --xp 00000000 00:00 0                  [vsyscall]
+";
+        assert_eq!(stack_end_from_maps(maps), Some(0x7ffe_5f72_a000));
+        assert_eq!(
+            stack_end_from_maps("55a000000000-55a000021000 rw-p 0 00:00 0 [heap]\n"),
+            None
+        );
+        assert_eq!(stack_end_from_maps(""), None);
+    }
+
+    #[test]
+    fn stack_top_classifies_each_user_address_space_size() {
+        // Each row: a stack end at or below the top (within the ASLR range),
+        // and the size it classifies as.
+        let rows = [
+            (0x00_7f_ffff_0000_u64, 1_u64 << 39),
+            ((1_u64 << 39) - (1 << 30), 1 << 39),
+            ((1_u64 << 42) - (1 << 30), 1 << 42),
+            (0x7ffe_5f72_a000, 1 << 47),
+            ((1_u64 << 47) - (16 << 30), 1 << 47),
+            ((1_u64 << 48) - (1 << 30), 1 << 48),
+            ((1_u64 << 56) - (1 << 30), 1 << 56),
+        ];
+        for (stack_end, expect) in rows {
+            assert_eq!(
+                user_address_space_bytes_from_stack_end(stack_end),
+                Some(expect),
+                "stack end {stack_end:#x}"
+            );
+        }
+        assert_eq!(
+            user_address_space_bytes_from_stack_end((1_u64 << 56) + 1),
+            None
+        );
+    }
+
+    #[test]
+    fn limits_soft_address_space_parses_numbers_and_unlimited() {
+        let bounded = "Limit                     Soft Limit           Hard Limit           Units\n\
+Max address space         549755813888         unlimited            bytes\n";
+        assert_eq!(rlimit_as_soft_from_limits(bounded), Some(549_755_813_888));
+        let unlimited =
+            "Max address space         unlimited            unlimited            bytes\n";
+        assert_eq!(rlimit_as_soft_from_limits(unlimited), None);
+        assert_eq!(rlimit_as_soft_from_limits(""), None);
+    }
+
+    #[test]
+    fn budget_is_the_smaller_known_bound() {
+        assert_eq!(address_space_budget(Some(1 << 47), None), Some(1 << 47));
+        assert_eq!(
+            address_space_budget(Some(1 << 47), Some(1 << 39)),
+            Some(1 << 39)
+        );
+        assert_eq!(address_space_budget(None, Some(1 << 39)), Some(1 << 39));
+        assert_eq!(address_space_budget(None, None), None);
+        assert_eq!(
+            address_space_budget(Some(1 << 39), Some(1 << 47)),
+            Some(1 << 39)
+        );
+    }
+
+    #[cfg(target_os = "linux")]
+    #[test]
+    fn live_budget_matches_the_proc_files_on_this_host() {
+        let maps = std::fs::read_to_string("/proc/self/maps").expect("maps");
+        let limits = std::fs::read_to_string("/proc/self/limits").expect("limits");
+        let expect = address_space_budget(
+            stack_end_from_maps(&maps).and_then(user_address_space_bytes_from_stack_end),
+            rlimit_as_soft_from_limits(&limits),
+        );
+        assert_eq!(usable_address_space_bytes(), expect);
+        assert!(expect.is_some(), "a Linux host reports a known budget");
     }
 }

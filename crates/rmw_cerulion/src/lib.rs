@@ -52,6 +52,7 @@
 // `cargo check` meaningful on a non-unix target: the crate is simply absent.
 #![cfg(unix)]
 
+mod address_space_cap;
 pub mod adopt_take;
 pub mod borrow_degrade_latch;
 pub mod bridge;
