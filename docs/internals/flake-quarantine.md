@@ -32,6 +32,7 @@ repeated runs.
 | `bootstrap_first_frame_deadline_closes_one_byte_staller_and_frees_permit` and `stalled_refused_and_skeleton_connections_share_the_unpaired_cap` | `crates/cerulion_remoted/tests/estop_starvation_test.rs` | A robot refuses a connection while the test fills all 64 unpaired slots, because concurrent loopback dials pass the per-source pending limit. |
 | `a_clock_that_follows_the_wall_excludes_the_paused_time` | `crates/cerulion_core/tests/pause_runtime_iox2_test.rs` | The clock check failed once on a macOS runner. |
 | `a_repeatable_publish_still_waits_for_a_late_subscriber_and_stamps_its_send` | `crates/cerulion_remoted/src/act_verbs.rs` | A remote publish that waits for a late subscriber fails now and then. |
+| `owner_pair::controller::transition::serving_transition_restores_canonical_and_observer_pins_on_the_same_subscribers` | `crates/cerulion_netd/tests/wan_plane_iroh_test/owner_pair_transition.rs` | On a macOS merge queue run, restoring the outbound reader pins failed with `outbound shared operation deadline expired`, for both the canonical and the observer reader. |
 
 ## Adding an entry
 
