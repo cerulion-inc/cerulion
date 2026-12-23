@@ -545,6 +545,15 @@ enum LegacySlot {
     Unchanged,
 }
 
+/// Check that `src` carries the schema hash `recorded`, without rewriting it:
+/// the same decision [`remap_frame_schema_hash`] reaches on those bytes.
+fn check_recorded_hash(src: &[u8], recorded: u64) -> Result<(), HashRemapMiss> {
+    let n = src.len().min(8);
+    let mut head = [0u8; 8];
+    head[..n].copy_from_slice(&src[..n]);
+    remap_frame_schema_hash(&mut head[..n], recorded, recorded)
+}
+
 impl LegacyFrames {
     /// How a mapped frame of a version 1 channel is served; `None` only for a
     /// frame the copy was not built from (unreachable for one walk of one bag).
@@ -554,73 +563,6 @@ impl LegacyFrames {
             .binary_search_by_key(&mapped_offset, |&(raw, _)| raw)
             .ok()?;
         Some(self.index[i].1)
-    }
-}
-
-/// Local counters and per-topic flood-suppression runs collected while building
-/// [`LegacyFrames`], published onto [`BagReader`] only once the build succeeds
-/// and is stored.
-#[derive(Default)]
-struct LegacyBuildNotes {
-    passthrough_total: u64,
-    passthrough_first_errors: BTreeMap<String, FrameUpgradeError>,
-    remap_topics: BTreeMap<String, TopicRemapNotes>,
-}
-
-/// Per-topic bounded hash-remap summary collected while building
-/// [`LegacyFrames`]. Fixed O(1) size per topic regardless of how frames
-/// alternate between distinct unexpected hashes or between misses and hits.
-#[derive(Debug, Default, Clone, Copy, PartialEq, Eq)]
-struct TopicRemapNotes {
-    leading_hit: bool,
-    first_miss: Option<HashRemapMiss>,
-    misses: u64,
-    trailing_hit: bool,
-}
-
-impl TopicRemapNotes {
-    fn record_miss(&mut self, miss: HashRemapMiss) {
-        self.first_miss.get_or_insert(miss);
-        self.misses += 1;
-        self.trailing_hit = false;
-    }
-
-    fn record_hit(&mut self, reader_has_prior_misses: bool) {
-        if self.misses > 0 {
-            self.trailing_hit = true;
-        } else if reader_has_prior_misses {
-            self.leading_hit = true;
-        }
-    }
-}
-
-impl LegacyBuildNotes {
-    fn record_passthrough(&mut self, topic: &str, error: FrameUpgradeError) {
-        self.passthrough_total += 1;
-        if !self.passthrough_first_errors.contains_key(topic) {
-            self.passthrough_first_errors
-                .insert(topic.to_string(), error);
-        }
-    }
-
-    fn record_remap_miss(&mut self, topic: &str, miss: HashRemapMiss) {
-        if let Some(entry) = self.remap_topics.get_mut(topic) {
-            entry.record_miss(miss);
-        } else {
-            let mut entry = TopicRemapNotes::default();
-            entry.record_miss(miss);
-            self.remap_topics.insert(topic.to_string(), entry);
-        }
-    }
-
-    fn record_remap_hit(&mut self, topic: &str, reader_has_prior_misses: bool) {
-        if let Some(entry) = self.remap_topics.get_mut(topic) {
-            entry.record_hit(reader_has_prior_misses);
-        } else if reader_has_prior_misses {
-            let mut entry = TopicRemapNotes::default();
-            entry.record_hit(true);
-            self.remap_topics.insert(topic.to_string(), entry);
-        }
     }
 }
 
@@ -1181,7 +1123,6 @@ impl BagReader {
             return Ok(built);
         }
         let mut built = LegacyFrames::default();
-        let mut notes = LegacyBuildNotes::default();
         // Whether `cerulion bag migrate` takes every version 1 channel: one of
         // the current recipe, or of the previous one with a hash the installed
         // remap holds.
@@ -1270,11 +1211,10 @@ impl BagReader {
                             Some(n)
                         }
                         Err(
-                            e @ (FrameUpgradeError::TooShort { .. }
+                            _e @ (FrameUpgradeError::TooShort { .. }
                             | FrameUpgradeError::SizeMismatch { .. }),
                         ) => {
                             built.arena.truncate(at);
-                            notes.record_passthrough(walk.topic(channel_id), e);
                             None
                         }
                         Err(e) => {
@@ -1292,13 +1232,8 @@ impl BagReader {
                     continue;
                 };
                 if let Some(&(recorded, current)) = built.remaps.get(&channel_id) {
-                    match remap_frame_schema_hash(&mut built.arena[at..at + n], recorded, current) {
-                        Ok(()) => notes.record_remap_hit(
-                            walk.topic(channel_id),
-                            self.hash_remap_misses.load(Ordering::Relaxed) > 0,
-                        ),
-                        Err(miss) => notes.record_remap_miss(walk.topic(channel_id), miss),
-                    }
+                    let _ =
+                        remap_frame_schema_hash(&mut built.arena[at..at + n], recorded, current);
                 }
                 built.index.push((span.offset, LegacySlot::Upgraded(at, n)));
             }
@@ -1319,55 +1254,70 @@ impl BagReader {
                 let n = src.len().min(8);
                 let mut head = [0u8; 8];
                 head[..n].copy_from_slice(&src[..n]);
-                match remap_frame_schema_hash(&mut head[..n], hash, hash) {
-                    Ok(()) => notes.record_remap_hit(
-                        walk.topic(channel_id),
-                        self.hash_remap_misses.load(Ordering::Relaxed) > 0,
-                    ),
-                    Err(miss) => notes.record_remap_miss(walk.topic(channel_id), miss),
-                }
+                let _ = remap_frame_schema_hash(&mut head[..n], hash, hash);
             }
         }
-        // Publish local totals before making `self.legacy` visible so any
-        // thread observing `self.legacy.get()` sees the committed counts.
-        self.publish_legacy_build_notes(notes);
+        // Every walk succeeded. Replay the checks in the order the build made
+        // them and publish their counts and warnings now, before
+        // `self.legacy.set(built)` makes the frames visible, so any thread
+        // observing `self.legacy.get()` sees the committed counts. Nothing is
+        // kept per frame between the check and the publish.
+        self.publish_legacy_build_checks(&built)?;
         let _ = self.legacy.set(built);
         Ok(self.legacy.get().expect("legacy frames just initialized"))
     }
 
-    fn publish_legacy_build_notes(&self, notes: LegacyBuildNotes) {
-        if notes.passthrough_total > 0 {
-            self.legacy_passthrough
-                .fetch_add(notes.passthrough_total, Ordering::Relaxed);
-            let mut warned = self
-                .legacy_passthrough_warned
-                .lock()
-                .unwrap_or_else(std::sync::PoisonError::into_inner);
-            for (topic, error) in notes.passthrough_first_errors {
-                if warned.insert(topic.clone()) {
-                    tracing::warn!(
-                        topic = %topic,
-                        error = %error,
-                        "a frame recorded with the version 1 wire header cannot be upgraded (it is \
-                         shorter than the header or declares a size past its end), so it is served \
-                         unchanged; later ones on this topic are counted only"
-                    );
+    /// Replay the version 1 passthrough and hash-remap checks of a finished
+    /// [`LegacyFrames`] build onto this reader's counters and repeat limiters:
+    /// first the copied channels (version 1 and rewritten) in file order, then
+    /// the kept-hash channels in file order, the order the build checked them.
+    /// Reads the same mapped bytes the build read. Stores nothing per frame.
+    // hot-path-alloc-ok-fn: once per reader, a version 1 or earlier-hash recording only.
+    fn publish_legacy_build_checks(&self, built: &LegacyFrames) -> BagResult<()> {
+        if !built.channels.is_empty() {
+            let mut walk = self.raw_user_frames()?;
+            while let Some((channel_id, span)) = walk.next_user_frame()? {
+                if !built.channels.contains(&channel_id) {
+                    continue;
+                }
+                let src = self.frame(&span);
+                if built.v1.contains(&channel_id)
+                    && matches!(built.lookup(span.offset), Some(LegacySlot::Unchanged))
+                {
+                    // Served unchanged by the build, so not checked against
+                    // the remap. Recover why the upgrade refused it.
+                    let error = if src.len() < V1_HEADER_SIZE {
+                        FrameUpgradeError::TooShort { len: src.len() }
+                    } else {
+                        FrameUpgradeError::SizeMismatch {
+                            declared: u32::from_le_bytes([src[8], src[9], src[10], src[11]]),
+                            len: src.len(),
+                        }
+                    };
+                    self.note_legacy_passthrough(walk.topic(channel_id), &error);
+                    continue;
+                }
+                if let Some(&(recorded, _)) = built.remaps.get(&channel_id) {
+                    match check_recorded_hash(src, recorded) {
+                        Ok(()) => self.note_hash_remap_hit(walk.topic(channel_id)),
+                        Err(miss) => self.note_hash_remap_miss(walk.topic(channel_id), &miss),
+                    }
                 }
             }
         }
-        for (topic, topic_notes) in notes.remap_topics {
-            if topic_notes.leading_hit {
-                self.note_hash_remap_hit(&topic);
-            }
-            if let Some(miss) = topic_notes.first_miss {
-                for _ in 0..topic_notes.misses {
-                    self.note_hash_remap_miss(&topic, &miss);
+        if !built.kept.is_empty() {
+            let mut walk = self.raw_user_frames()?;
+            while let Some((channel_id, span)) = walk.next_user_frame()? {
+                let Some(&hash) = built.kept.get(&channel_id) else {
+                    continue;
+                };
+                match check_recorded_hash(self.frame(&span), hash) {
+                    Ok(()) => self.note_hash_remap_hit(walk.topic(channel_id)),
+                    Err(miss) => self.note_hash_remap_miss(walk.topic(channel_id), &miss),
                 }
             }
-            if topic_notes.trailing_hit {
-                self.note_hash_remap_hit(&topic);
-            }
         }
+        Ok(())
     }
 
     /// Serve the frames of every channel recorded with the earlier schema hash
@@ -3782,96 +3732,5 @@ mod log_time_tests {
             "the trailing reserved message was skipped"
         );
         std::fs::remove_file(&path).ok();
-    }
-}
-
-#[cfg(test)]
-mod legacy_build_notes_tests {
-    use super::{LegacyBuildNotes, TopicRemapNotes};
-    use crate::HashRemapMiss;
-
-    #[test]
-    fn two_alternating_failing_topics_over_a_million_frames_keep_two_entries() {
-        let miss = HashRemapMiss::Different {
-            expected: 0x1111,
-            found: 0x2222,
-        };
-        let mut notes = LegacyBuildNotes::default();
-        for i in 0..1_000_000usize {
-            let topic = if i % 2 == 0 { "/topic_a" } else { "/topic_b" };
-            notes.record_remap_miss(topic, miss);
-        }
-        assert_eq!(notes.remap_topics.len(), 2);
-        assert_eq!(
-            notes.remap_topics["/topic_a"],
-            TopicRemapNotes {
-                leading_hit: false,
-                first_miss: Some(miss),
-                misses: 500_000,
-                trailing_hit: false,
-            }
-        );
-        assert_eq!(
-            notes.remap_topics["/topic_b"],
-            TopicRemapNotes {
-                leading_hit: false,
-                first_miss: Some(miss),
-                misses: 500_000,
-                trailing_hit: false,
-            }
-        );
-    }
-
-    #[test]
-    fn one_topic_switching_between_miss_and_hit_every_frame_stays_bounded() {
-        let miss = HashRemapMiss::Different {
-            expected: 0x1111,
-            found: 0x2222,
-        };
-        let mut notes = LegacyBuildNotes::default();
-        for i in 0..1_000_000usize {
-            if i % 2 == 0 {
-                notes.record_remap_miss("/topic_a", miss);
-            } else {
-                notes.record_remap_hit("/topic_a", false);
-            }
-        }
-        assert_eq!(notes.remap_topics.len(), 1);
-        assert_eq!(
-            notes.remap_topics["/topic_a"],
-            TopicRemapNotes {
-                leading_hit: false,
-                first_miss: Some(miss),
-                misses: 500_000,
-                trailing_hit: true,
-            }
-        );
-    }
-
-    #[test]
-    fn one_topic_alternating_between_distinct_unexpected_hashes_stays_bounded() {
-        let miss_a = HashRemapMiss::Different {
-            expected: 0x1111,
-            found: 0x2222,
-        };
-        let miss_b = HashRemapMiss::Different {
-            expected: 0x1111,
-            found: 0x3333,
-        };
-        let mut notes = LegacyBuildNotes::default();
-        for i in 0..1_000_000usize {
-            let miss = if i % 2 == 0 { miss_a } else { miss_b };
-            notes.record_remap_miss("/topic_a", miss);
-        }
-        assert_eq!(notes.remap_topics.len(), 1);
-        assert_eq!(
-            notes.remap_topics["/topic_a"],
-            TopicRemapNotes {
-                leading_hit: false,
-                first_miss: Some(miss_a),
-                misses: 1_000_000,
-                trailing_hit: false,
-            }
-        );
     }
 }

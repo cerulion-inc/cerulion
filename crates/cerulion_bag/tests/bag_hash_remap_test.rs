@@ -867,17 +867,39 @@ impl tracing::Subscriber for ThreadLocalSink {
             let Some(lines) = slot.as_mut() else {
                 return;
             };
-            struct Msg(String);
-            impl tracing::field::Visit for Msg {
-                fn record_debug(&mut self, f: &tracing::field::Field, v: &dyn std::fmt::Debug) {
+            #[derive(Default)]
+            struct Msg {
+                message: String,
+                fields: Vec<String>,
+            }
+            impl Msg {
+                fn push(&mut self, f: &tracing::field::Field, v: String) {
                     if f.name() == "message" {
-                        self.0.push_str(&format!("{v:?}"));
+                        self.message = v;
+                    } else {
+                        self.fields.push(format!("{}={v}", f.name()));
                     }
                 }
             }
-            let mut msg = Msg(String::new());
+            impl tracing::field::Visit for Msg {
+                fn record_debug(&mut self, f: &tracing::field::Field, v: &dyn std::fmt::Debug) {
+                    self.push(f, format!("{v:?}"));
+                }
+                fn record_str(&mut self, f: &tracing::field::Field, v: &str) {
+                    self.push(f, v.to_string());
+                }
+                fn record_u64(&mut self, f: &tracing::field::Field, v: u64) {
+                    self.push(f, v.to_string());
+                }
+            }
+            let mut msg = Msg::default();
             event.record(&mut msg);
-            lines.push(format!("{} {}", event.metadata().level(), msg.0));
+            lines.push(format!(
+                "{} {} | {}",
+                event.metadata().level(),
+                msg.message,
+                msg.fields.join(" ")
+            ));
         });
     }
     fn enter(&self, _: &tracing::Id) {}
@@ -937,4 +959,210 @@ fn a_walk_carries_its_repeat_limiter_state_into_a_later_stream() {
         );
         assert_eq!(r.hash_remap_miss_count(), 2);
     }
+}
+
+/// Every tracing event emitted by `f` on this thread, at any level.
+fn captured_events(f: impl FnOnce()) -> Vec<String> {
+    static INIT: std::sync::Once = std::sync::Once::new();
+    INIT.call_once(|| {
+        let _ = tracing::subscriber::set_global_default(ThreadLocalSink);
+    });
+    tracing::callsite::rebuild_interest_cache();
+    CAPTURED_LOGS.with(|slot| *slot.borrow_mut() = Some(Vec::new()));
+    f();
+    CAPTURED_LOGS.with(|slot| slot.borrow_mut().take().unwrap_or_default())
+}
+
+/// The hash-check lines of `events`: the loud first miss of a regime, the
+/// decade re-announcements, the suppressed repeats, and the recovery lines.
+fn hash_check_events(events: Vec<String>) -> Vec<String> {
+    events
+        .into_iter()
+        .filter(|l| {
+            l.contains("carry the schema hash")
+                || l.contains("carry the schema hash their channel recorded again")
+        })
+        .collect()
+}
+
+const STRAY_A: u64 = 0x0BAD_0BAD_0BAD_0BAD;
+const STRAY_B: u64 = 0x0BAD_0BAD_0BAD_0BEE;
+
+fn kept_spec(frames: Vec<Vec<u8>>) -> Spec {
+    Spec {
+        topic: "/pose_fixed",
+        schema: "geometry_msgs/Pose",
+        recipe: 3,
+        hash: POSE,
+        frames,
+    }
+}
+
+/// Frames repeating (miss, miss, hit): every regime has two misses, so each
+/// one opens with a loud warning, suppresses its second miss, and closes with
+/// a recovery line. Nothing is deferred per frame, and the regimes stay separate.
+#[test]
+fn repeated_miss_miss_hit_cycles_keep_every_recovery_and_loud_warning() {
+    const CYCLES: usize = 20_000;
+    let mut frames = Vec::with_capacity(CYCLES * 3);
+    for i in 0..CYCLES {
+        let seq = (i % 200) as u8;
+        frames.push(frame(STRAY_A, seq));
+        frames.push(frame(STRAY_A, seq));
+        frames.push(frame(POSE, seq));
+    }
+    let r = BagReader::from_bytes(bag(&[kept_spec(frames)]));
+    r.install_hash_remap(table()).unwrap();
+    let events = hash_check_events(captured_events(|| {
+        assert_eq!(walked(&r).len(), CYCLES * 3);
+    }));
+    assert_eq!(r.hash_remap_miss_count(), (CYCLES * 2) as u64);
+    let loud = events
+        .iter()
+        .filter(|l| l.starts_with("WARN") && !l.contains("still do not carry"))
+        .count();
+    let recovered = events.iter().filter(|l| l.starts_with("INFO")).count();
+    assert_eq!(loud, CYCLES, "one loud warning per regime; got {events:#?}");
+    // A regime whose second miss lands on a decade (10, 100, 1000, 10000) is
+    // re-announced there instead of suppressed, so it closes without a
+    // recovery line.
+    let silent_regimes = [10u64, 100, 1000, 10000]
+        .iter()
+        .filter(|&&d| d <= (CYCLES * 2) as u64)
+        .count();
+    assert_eq!(
+        recovered,
+        CYCLES - silent_regimes,
+        "one recovery line per regime, except regimes closed on a decade"
+    );
+}
+
+/// Frames alternating two different unexpected hashes never recover, so the
+/// regime stays open: one loud warning naming the first stray hash, then
+/// decade re-announcements that each name the hash of the frame at that
+/// decade. Nothing per frame is kept, however long the alternation.
+#[test]
+fn alternating_distinct_unexpected_hashes_log_the_hash_at_each_decade() {
+    const N: usize = 100_000;
+    let frames: Vec<Vec<u8>> = (0..N)
+        .map(|i| frame(if i % 2 == 0 { STRAY_A } else { STRAY_B }, (i % 200) as u8))
+        .collect();
+    let r = BagReader::from_bytes(bag(&[kept_spec(frames)]));
+    r.install_hash_remap(table()).unwrap();
+    let events = hash_check_events(captured_events(|| {
+        assert_eq!(walked(&r).len(), N);
+    }));
+    assert_eq!(r.hash_remap_miss_count(), N as u64);
+    assert!(events[0].starts_with("WARN"), "{events:#?}");
+    assert!(
+        events[0].contains(&format!("0x{:016x}", STRAY_A)),
+        "the loud warning names the first stray hash: {}",
+        events[0]
+    );
+    let decades: Vec<&String> = events
+        .iter()
+        .filter(|l| l.contains("still do not carry"))
+        .collect();
+    assert_eq!(decades.len(), 5, "decades 10, 100, 1000, 10000, 100000");
+    for (k, line) in decades.iter().enumerate() {
+        let total = 10u64.pow(k as u32 + 1);
+        // Frame index total - 1: even indices carry STRAY_A.
+        let want = if (total - 1).is_multiple_of(2) {
+            STRAY_A
+        } else {
+            STRAY_B
+        };
+        assert!(
+            line.contains(&format!("total_failures={total}")),
+            "decade {total}: {line}"
+        );
+        assert!(
+            line.contains(&format!("0x{:016x}", want)),
+            "decade {total} names the hash of its own frame: {line}"
+        );
+    }
+    assert!(
+        events.iter().all(|l| !l.starts_with("INFO")),
+        "no recovery without a hit"
+    );
+}
+
+/// Run `f` and fail if it does not finish within `limit`.
+fn within(limit: std::time::Duration, f: impl FnOnce() + Send + 'static) {
+    let (tx, rx) = std::sync::mpsc::channel();
+    std::thread::spawn(move || {
+        f();
+        let _ = tx.send(());
+    });
+    rx.recv_timeout(limit)
+        .expect("the concurrent first walks and the retry finished without deadlock");
+}
+
+/// Concurrent first walks whose build is forced to fail publish nothing, and
+/// a later retry that succeeds counts each miss once. The failure is forced
+/// by lowering the upgraded-copy limit below the copy size, then restored.
+#[test]
+fn concurrent_first_walks_failing_the_build_then_a_retry_count_each_miss_once() {
+    let stray = frame(STRAY_A, 1);
+    let changed_frames: Vec<Vec<u8>> = std::iter::once(stray.clone())
+        .chain((0..500u32).map(|i| frame(POSE_STAMPED_R3, (i % 250) as u8)))
+        .collect();
+    let bytes = bag(&[pose_stamped_spec(3, POSE_STAMPED_R3, changed_frames)]);
+    within(std::time::Duration::from_secs(60), move || {
+        use std::sync::{Arc, Barrier};
+        let r = Arc::new(BagReader::from_bytes(bytes));
+        r.install_hash_remap(table()).unwrap();
+        r.set_legacy_upgrade_cap_for_test(0);
+        for round in 0..5 {
+            let barrier = Arc::new(Barrier::new(4));
+            let handles: Vec<_> = (0..4)
+                .map(|_| {
+                    let r = Arc::clone(&r);
+                    let barrier = Arc::clone(&barrier);
+                    std::thread::spawn(move || {
+                        barrier.wait();
+                        assert!(
+                            matches!(r.user_frames(), Err(BagError::LegacyUpgrade { .. })),
+                            "round {round}: the lowered copy limit refuses the build"
+                        );
+                    })
+                })
+                .collect();
+            for h in handles {
+                h.join().unwrap();
+            }
+            assert_eq!(
+                r.hash_remap_miss_count(),
+                0,
+                "round {round}: a failed build publishes nothing"
+            );
+        }
+        r.set_legacy_upgrade_cap_for_test(usize::MAX);
+        let barrier = Arc::new(Barrier::new(4));
+        let handles: Vec<_> = (0..4)
+            .map(|_| {
+                let r = Arc::clone(&r);
+                let barrier = Arc::clone(&barrier);
+                std::thread::spawn(move || {
+                    barrier.wait();
+                    let mut walk = r.user_frames().unwrap();
+                    let mut count = 0usize;
+                    while walk.next_user_frame().unwrap().is_some() {
+                        count += 1;
+                    }
+                    assert_eq!(count, 501);
+                })
+            })
+            .collect();
+        for h in handles {
+            h.join().unwrap();
+        }
+        assert_eq!(
+            r.hash_remap_miss_count(),
+            1,
+            "the successful retry counts the stray frame once"
+        );
+        assert_eq!(walked(&r).len(), 501);
+        assert_eq!(r.hash_remap_miss_count(), 1, "later walks do not recount");
+    });
 }
