@@ -7,6 +7,9 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ## [Unreleased]
 
+### Added
+- `cerulion` Python package (`0.1.0`, unreleased; versioned separately from the CLI): packaging and wheel builds for Python 3.10 through 3.14 on Linux `x86_64`, Linux `aarch64`, and macOS `arm64` (`cp311-abi3` for Python 3.11 through 3.14, a separate non-`abi3` `cp310` wheel for Python 3.10, and a pure-Python `py3-none-any` wheel with `cerulion.rcp` and `cerulion.so101`). Not yet published to PyPI.
+
 ### Fixed
 
 - ROS 2 system topics such as `/parameter_events`, `/rosout` and `/bond` now allow 32 subscribers instead of 8. This covers 18 message types, each with a message size limit:
