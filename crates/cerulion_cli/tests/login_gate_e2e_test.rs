@@ -113,6 +113,7 @@ fn run_binary_at(
     cmd.args(args)
         .current_dir(cwd)
         .env_remove("CERULION_LOGIN_GATE")
+        .env_remove("CERULION_TOKEN")
         .env("CERULION_HOME", home)
         .env("CERULION_ACCOUNT_SERVICE", "http://127.0.0.1:1");
     for (k, v) in extra_env {
@@ -143,6 +144,10 @@ fn assert_is_the_refusal(stderr: &str) {
         "the refusal must name the fix for a person; stderr={stderr}"
     );
     assert!(
+        stderr.contains("CERULION_TOKEN"),
+        "the refusal must name CERULION_TOKEN for automation; stderr={stderr}"
+    );
+    assert!(
         stderr.contains("CERULION_HOME"),
         "the refusal must name the fix for automation; stderr={stderr}"
     );
@@ -151,7 +156,7 @@ fn assert_is_the_refusal(stderr: &str) {
 /// The refusal a user reads, WHOLE, transcribed by hand from the two lines the
 /// binary prints (the `Error: ` frame `main` puts in front of every `CliError`
 /// included) when `CERULION_ACCOUNT_SERVICE=http://127.0.0.1:1`.
-const REFUSAL_A_USER_READS: &str = "Error: This command requires the Cerulion account service (http://127.0.0.1:1), and this machine has never signed in.\nRun `cerulion login` once in a terminal, or for automation point CERULION_HOME at a directory holding the state of a machine that did.";
+const REFUSAL_A_USER_READS: &str = "Error: This command requires the Cerulion account service (http://127.0.0.1:1), and this machine has never signed in.\nRun `cerulion login` once in a terminal, or for automation set CERULION_TOKEN (or point CERULION_HOME at a signed-in config directory).";
 
 /// Point a spawned `cerulion` at a private iceoryx2 registry under `root`, by
 /// writing the PROJECT-LOCAL config file into `cwd`.
@@ -537,6 +542,7 @@ fn account_service_refusal_names_override_and_default_url() {
         cmd.args(["account", "devices", "list"])
             .current_dir(cwd.path())
             .env_remove("CERULION_LOGIN_GATE")
+            .env_remove("CERULION_TOKEN")
             .env_remove("CERULION_ACCOUNT_SERVICE")
             .env("CERULION_HOME", home.path());
         if let Some(url) = override_url {
@@ -550,7 +556,7 @@ fn account_service_refusal_names_override_and_default_url() {
             "stderr={stderr}"
         );
         let want = format!(
-            "Error: This command requires the Cerulion account service ({expected_url}), and this machine has never signed in.\nRun `cerulion login` once in a terminal, or for automation point CERULION_HOME at a directory holding the state of a machine that did."
+            "Error: This command requires the Cerulion account service ({expected_url}), and this machine has never signed in.\nRun `cerulion login` once in a terminal, or for automation set CERULION_TOKEN (or point CERULION_HOME at a signed-in config directory)."
         );
         assert!(stderr.contains(&want), "want:\n{want}\ngot:\n{stderr}");
         assert_no_identity_was_written(home.path());
@@ -1050,7 +1056,7 @@ fn account_service_refusal_redacts_url_credentials_and_query() {
     );
     assert_eq!(code, Some(i32::from(EXIT_AUTH_REQUIRED)), "stderr={stderr}");
     assert!(stdout.is_empty(), "stdout={stdout}");
-    let expected = "Error: This command requires the Cerulion account service (https://auth.example.com:8443/v1), and this machine has never signed in.\nRun `cerulion login` once in a terminal, or for automation point CERULION_HOME at a directory holding the state of a machine that did.";
+    let expected = "Error: This command requires the Cerulion account service (https://auth.example.com:8443/v1), and this machine has never signed in.\nRun `cerulion login` once in a terminal, or for automation set CERULION_TOKEN (or point CERULION_HOME at a signed-in config directory).";
     assert!(
         stderr.contains(expected),
         "refusal must show redacted URL; want:\n{expected}\ngot:\n{stderr}"
@@ -1062,4 +1068,235 @@ fn account_service_refusal_redacts_url_credentials_and_query() {
         );
     }
     assert_no_identity_was_written(home.path());
+}
+
+#[test]
+fn cerulion_token_authenticates_account_devices_list_with_zero_home_writes() {
+    use std::io::{Read, Write};
+    use std::net::TcpListener;
+
+    let listener = TcpListener::bind("127.0.0.1:0").unwrap();
+    let addr = listener.local_addr().unwrap();
+    let (auth_tx, auth_rx) = std::sync::mpsc::channel::<String>();
+    let server = std::thread::spawn(move || {
+        let (mut stream, _) = listener.accept().unwrap();
+        let mut buf = [0u8; 4096];
+        let n = stream.read(&mut buf).unwrap_or(0);
+        let req = String::from_utf8_lossy(&buf[..n]).to_string();
+        let _ = auth_tx.send(req);
+        let body = r#"{"devices":[]}"#;
+        let resp = format!(
+            "HTTP/1.1 200 OK\r\nContent-Type: application/json\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{}",
+            body.len(),
+            body
+        );
+        stream.write_all(resp.as_bytes()).unwrap();
+    });
+
+    let empty_home = tempfile::tempdir().unwrap();
+    let cwd = tempfile::tempdir().unwrap();
+    let out = Command::new(env!("CARGO_BIN_EXE_cerulion"))
+        .args(["account", "devices", "list"])
+        .current_dir(cwd.path())
+        .env_remove("CERULION_LOGIN_GATE")
+        .env_remove("CERULION_HOME")
+        .env("HOME", empty_home.path())
+        .env("CERULION_ACCOUNT_SERVICE", format!("http://{addr}"))
+        .env("CERULION_TOKEN", "cer_sa_ci_e2e_token")
+        .output()
+        .expect("spawn cerulion");
+    server.join().unwrap();
+    let stdout = String::from_utf8_lossy(&out.stdout);
+    let stderr = String::from_utf8_lossy(&out.stderr);
+    assert_eq!(
+        out.status.code(),
+        Some(0),
+        "stdout={stdout}\nstderr={stderr}"
+    );
+    assert!(stdout.contains("no devices"), "stdout={stdout}");
+
+    let raw_req = auth_rx.recv().unwrap();
+    assert!(
+        raw_req
+            .lines()
+            .any(|l| l.eq_ignore_ascii_case("authorization: Bearer cer_sa_ci_e2e_token")),
+        "request must carry Bearer CERULION_TOKEN:\n{raw_req}"
+    );
+    assert!(
+        std::fs::read_dir(empty_home.path())
+            .unwrap()
+            .next()
+            .is_none(),
+        "empty HOME must remain completely untouched (zero disk writes)"
+    );
+}
+
+#[test]
+fn cerulion_token_401_reports_invalid_token_and_writes_nothing_to_home() {
+    use std::io::{Read, Write};
+    use std::net::TcpListener;
+
+    let listener = TcpListener::bind("127.0.0.1:0").unwrap();
+    let addr = listener.local_addr().unwrap();
+    let server = std::thread::spawn(move || {
+        let (mut stream, _) = listener.accept().unwrap();
+        let mut buf = [0u8; 4096];
+        let _ = stream.read(&mut buf);
+        let body =
+            r#"{"error":"unauthorized","error_description":"service account token expired"}"#;
+        let resp = format!(
+            "HTTP/1.1 401 Unauthorized\r\nContent-Type: application/json\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{}",
+            body.len(),
+            body
+        );
+        stream.write_all(resp.as_bytes()).unwrap();
+    });
+
+    let empty_home = tempfile::tempdir().unwrap();
+    let cwd = tempfile::tempdir().unwrap();
+    let out = Command::new(env!("CARGO_BIN_EXE_cerulion"))
+        .args(["account", "devices", "list"])
+        .current_dir(cwd.path())
+        .env_remove("CERULION_LOGIN_GATE")
+        .env_remove("CERULION_HOME")
+        .env("HOME", empty_home.path())
+        .env("CERULION_ACCOUNT_SERVICE", format!("http://{addr}"))
+        .env("CERULION_TOKEN", "cer_sa_expired_token")
+        .output()
+        .expect("spawn cerulion");
+    server.join().unwrap();
+    let stderr = String::from_utf8_lossy(&out.stderr);
+    assert_ne!(out.status.code(), Some(0));
+    assert_ne!(
+        out.status.code(),
+        Some(i32::from(EXIT_AUTH_REQUIRED)),
+        "login gate should pass on CERULION_TOKEN and fail on server 401; stderr={stderr}"
+    );
+    assert!(stderr.contains("CERULION_TOKEN"), "stderr={stderr}");
+    assert!(
+        stderr.contains("invalid, expired, or revoked"),
+        "stderr={stderr}"
+    );
+    assert!(!stderr.contains("cerulion login"), "stderr={stderr}");
+    assert!(
+        std::fs::read_dir(empty_home.path())
+            .unwrap()
+            .next()
+            .is_none(),
+        "empty HOME must remain untouched on 401"
+    );
+}
+
+#[test]
+fn cerulion_token_with_bag_play_resim_verify_writes_nothing_to_empty_home() {
+    let empty_home = tempfile::tempdir().unwrap();
+    let cwd = tempfile::tempdir().unwrap();
+    let missing_bag = cwd.path().join("missing.mcap");
+    let out = Command::new(env!("CARGO_BIN_EXE_cerulion"))
+        .args([
+            "bag",
+            "play",
+            missing_bag.to_str().unwrap(),
+            "--resim",
+            "all",
+            "--verify",
+        ])
+        .current_dir(cwd.path())
+        .env_remove("CERULION_LOGIN_GATE")
+        .env_remove("CERULION_HOME")
+        .env("HOME", empty_home.path())
+        .env("CERULION_TOKEN", "cer_sa_ci_verify")
+        .output()
+        .expect("spawn cerulion bag play");
+    // Missing bag fails cleanly with non-auth exit code and writes nothing under HOME.
+    assert_ne!(out.status.code(), Some(i32::from(EXIT_AUTH_REQUIRED)));
+    assert!(
+        std::fs::read_dir(empty_home.path())
+            .unwrap()
+            .next()
+            .is_none(),
+        "bag play --resim --verify with CERULION_TOKEN must write nothing under HOME"
+    );
+}
+
+#[test]
+fn cerulion_token_suppresses_telemetry_writes_even_with_posthog_key_configured() {
+    use std::io::{Read, Write};
+    use std::net::TcpListener;
+    use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
+    use std::sync::Arc;
+
+    let account_listener = TcpListener::bind("127.0.0.1:0").unwrap();
+    let account_addr = account_listener.local_addr().unwrap();
+    let account_server = std::thread::spawn(move || {
+        let (mut stream, _) = account_listener.accept().unwrap();
+        let mut buf = [0u8; 4096];
+        let _ = stream.read(&mut buf);
+        let body = r#"{"devices":[]}"#;
+        let resp = format!(
+            "HTTP/1.1 200 OK\r\nContent-Type: application/json\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{}",
+            body.len(),
+            body
+        );
+        stream.write_all(resp.as_bytes()).unwrap();
+    });
+
+    let sink_listener = TcpListener::bind("127.0.0.1:0").unwrap();
+    sink_listener.set_nonblocking(true).unwrap();
+    let sink_addr = sink_listener.local_addr().unwrap();
+    let sink_hits = Arc::new(AtomicUsize::new(0));
+    let sink_hits_bg = sink_hits.clone();
+    let sink_done = Arc::new(AtomicBool::new(false));
+    let sink_done_bg = sink_done.clone();
+    let sink_thread = std::thread::spawn(move || {
+        while !sink_done_bg.load(Ordering::Relaxed) {
+            if let Ok((mut stream, _)) = sink_listener.accept() {
+                sink_hits_bg.fetch_add(1, Ordering::SeqCst);
+                let _ = stream.write_all(b"HTTP/1.1 200 OK\r\nContent-Length: 0\r\n\r\n");
+            }
+            std::thread::sleep(Duration::from_millis(10));
+        }
+    });
+
+    let empty_home = tempfile::tempdir().unwrap();
+    let cwd = tempfile::tempdir().unwrap();
+    let out = Command::new(env!("CARGO_BIN_EXE_cerulion"))
+        .args(["account", "devices", "list"])
+        .current_dir(cwd.path())
+        .env_remove("CERULION_LOGIN_GATE")
+        .env_remove("CERULION_HOME")
+        .env_remove("CERULION_TELEMETRY")
+        .env_remove("DO_NOT_TRACK")
+        .env("HOME", empty_home.path())
+        .env("CI", "true")
+        .env("POSTHOG_API_KEY", "phc_test_key")
+        .env("POSTHOG_HOST", format!("http://{sink_addr}"))
+        .env("CERULION_ACCOUNT_SERVICE", format!("http://{account_addr}"))
+        .env("CERULION_TOKEN", "cer_sa_ci_telemetry_no_write")
+        .output()
+        .expect("spawn cerulion with telemetry configured");
+    account_server.join().unwrap();
+    sink_done.store(true, Ordering::Relaxed);
+    sink_thread.join().unwrap();
+
+    let stdout = String::from_utf8_lossy(&out.stdout);
+    let stderr = String::from_utf8_lossy(&out.stderr);
+    assert_eq!(
+        out.status.code(),
+        Some(0),
+        "stdout={stdout}\nstderr={stderr}"
+    );
+    assert_eq!(
+        sink_hits.load(Ordering::SeqCst),
+        0,
+        "CERULION_TOKEN run must not emit telemetry events"
+    );
+    let entries: Vec<_> = std::fs::read_dir(empty_home.path())
+        .unwrap()
+        .map(|e| e.unwrap().file_name())
+        .collect();
+    assert!(
+        entries.is_empty(),
+        "CERULION_TOKEN run with telemetry enabled must create zero files under HOME (including telemetry.json.lock), found: {entries:?}"
+    );
 }

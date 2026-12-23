@@ -99,7 +99,7 @@ pub fn pk(k: &SigningKey) -> PublicKey {
 pub fn wide() -> Validity {
     Validity {
         not_before_ns: 0,
-        not_after_ns: 100_000_000_000_000,
+        not_after_ns: u64::MAX,
     }
 }
 

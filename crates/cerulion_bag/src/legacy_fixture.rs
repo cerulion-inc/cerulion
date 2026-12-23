@@ -187,3 +187,111 @@ fn rewrite_user_channels(
     }
     out.into_inner()
 }
+
+/// Options for [`write_upstream_bag_with_options`], letting tests build valid
+/// upstream-MCAP bags with optional summary records disabled.
+#[derive(Debug, Clone)]
+pub struct UpstreamBagOptions {
+    /// Emit repeated Schema and Channel records in the summary section.
+    pub repeat_channels: bool,
+    /// Emit AttachmentIndex records in the summary section.
+    pub use_attachment_index: bool,
+    /// Emit MetadataIndex records in the summary section.
+    pub use_metadata_index: bool,
+    /// Emit ChunkIndex records in the summary section.
+    pub use_chunk_index: bool,
+    /// Emit Statistics in the summary section.
+    pub use_statistics: bool,
+    /// Use Zstd chunk compression instead of uncompressed chunks.
+    pub zstd: bool,
+}
+
+/// Rewrite a finalized Cerulion bag through the upstream `mcap` writer using
+/// custom summary-index options, plus optional extra empty channels (declared
+/// with zero messages) and metadata records.
+pub fn write_upstream_bag_with_options(
+    bytes: &[u8],
+    opts: &UpstreamBagOptions,
+    extra_empty_topics: &[crate::TopicSchema],
+    extra_metadata: &[(&str, BTreeMap<String, String>)],
+) -> Vec<u8> {
+    let summary = mcap::Summary::read(bytes)
+        .expect("a readable summary")
+        .expect("a finalized bag");
+    let mut out = std::io::Cursor::new(Vec::new());
+    {
+        let mut wopts = mcap::WriteOptions::new()
+            .compression(if opts.zstd {
+                Some(mcap::Compression::Zstd)
+            } else {
+                None
+            })
+            .profile(crate::writer::PROFILE)
+            .library("upstream_mcap_test")
+            .repeat_channels(opts.repeat_channels)
+            .repeat_schemas(opts.repeat_channels)
+            .emit_attachment_indexes(opts.use_attachment_index)
+            .emit_metadata_indexes(opts.use_metadata_index)
+            .emit_chunk_indexes(opts.use_chunk_index)
+            .emit_statistics(opts.use_statistics);
+        // Disable summary offsets when optional indexes are disabled so writers
+        // can emit minimal valid summaries (e.g. Statistics only).
+        if !opts.repeat_channels {
+            wopts = wopts.emit_summary_offsets(false);
+        }
+        let mut w = wopts.create(&mut out).expect("writer");
+        let mut channel_ids: Vec<u16> = summary.channels.keys().copied().collect();
+        channel_ids.sort_unstable();
+        let mut new_id: BTreeMap<u16, u16> = BTreeMap::new();
+        for id in channel_ids {
+            let ch = &summary.channels[&id];
+            let schema_id = match &ch.schema {
+                Some(s) => w.add_schema(&s.name, &s.encoding, &s.data).expect("schema"),
+                None => 0,
+            };
+            let cid = w
+                .add_channel(schema_id, &ch.topic, &ch.message_encoding, &ch.metadata)
+                .expect("channel");
+            new_id.insert(id, cid);
+        }
+        for extra in extra_empty_topics {
+            let desc = SchemaDescriptor::new(extra.schema_hash, extra.wire_fixed_size).encode();
+            let sid = w
+                .add_schema(&extra.schema_name, SCHEMA_ENCODING, &desc)
+                .expect("extra schema");
+            w.add_channel(sid, &extra.topic, SCHEMA_ENCODING, &BTreeMap::new())
+                .expect("extra channel");
+        }
+        for m in mcap::MessageStream::new(bytes).expect("message stream") {
+            let m = m.expect("a whole message");
+            let cid = new_id[&m.channel.id];
+            w.write_to_known_channel(
+                &mcap::records::MessageHeader {
+                    channel_id: cid,
+                    sequence: m.sequence,
+                    log_time: m.log_time,
+                    publish_time: m.publish_time,
+                },
+                &m.data,
+            )
+            .expect("message");
+        }
+        for index in &summary.attachment_indexes {
+            let a = mcap::read::attachment(bytes, index).expect("attachment");
+            w.attach(&a).expect("attach");
+        }
+        for index in &summary.metadata_indexes {
+            let md = mcap::read::metadata(bytes, index).expect("metadata");
+            w.write_metadata(&md).expect("write metadata");
+        }
+        for (name, kv) in extra_metadata {
+            w.write_metadata(&mcap::records::Metadata {
+                name: (*name).to_string(),
+                metadata: kv.clone(),
+            })
+            .expect("write extra metadata");
+        }
+        w.finish().expect("finish");
+    }
+    out.into_inner()
+}

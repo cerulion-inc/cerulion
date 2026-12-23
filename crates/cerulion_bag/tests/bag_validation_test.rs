@@ -997,6 +997,13 @@ fn a_poisoned_writer_refuses_every_later_call() {
     );
     assert!(
         matches!(
+            w.write_metadata("meta", &std::collections::BTreeMap::new()),
+            Err(BagError::Poisoned { .. })
+        ),
+        "write_metadata must refuse"
+    );
+    assert!(
+        matches!(
             w.register_topic(&topic("/late")),
             Err(BagError::Poisoned { .. })
         ),
@@ -1107,6 +1114,7 @@ const WRITER_PUBLIC_SURFACE: &[(&str, &str)] = &[
     ("flush_chunk", "Guarded"),
     ("write_attachment", "Guarded"),
     ("write_schema_catalog", "Guarded"),
+    ("write_metadata", "Guarded"),
     ("finalize", "Guarded"),
     // --- Cannot reach the sink (5) ------------------------------------------
     (
@@ -1131,10 +1139,12 @@ const WRITER_PUBLIC_SURFACE: &[(&str, &str)] = &[
         "fault_inject_flush_failures_for_test",
         "test seam behind #[cfg] — sets two counters, touches no sink/arena/table",
     ),
-    // --- Constructors: no writer exists yet to poison (4) --------------------
+    // --- Constructors: no writer exists yet to poison (6) --------------------
     ("create", "BagWriter constructor"),
+    ("create_new", "BagWriter constructor"),
     ("with_sink", "BagWriter constructor"),
     ("create", "FileSink constructor — a sink, not a writer"),
+    ("create_new", "FileSink constructor, a sink, not a writer"),
     ("from_file", "FileSink constructor — a sink, not a writer"),
     // --- Read-only (11) ------------------------------------------------------
     ("channel_id", "read-only"),

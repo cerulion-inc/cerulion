@@ -93,7 +93,8 @@ sha_count=$(grep -c '^ *sha256 "' "$formula")
 [ "$sha_count" = 4 ] || fail "rendered formula has $sha_count checksums, expected 4"
 
 want_line '  version "9.8.7"'
-want_line '    ["cerulion", "cerulion-netd", "cerulion-connectd", "cerulion-remoted"].each do |binary|'
+want_line '    ["cerulion", "cerulion-netd", "cerulion-connectd", "cerulion-remoted", "cerulion-rcpd"].each do |binary|'
+want_line '    assert_match version.to_s, shell_output("#{bin}/cerulion-rcpd --version")'
 want_line '  def caveats'
 # The harness tree installs beside the binaries in bin, the directory the CLI
 # resolves it from, and a release archive without it stops the install.

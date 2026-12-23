@@ -286,7 +286,7 @@ fn fetch_access_by_session(
     if is_stopping(stopping) {
         return Err(told_to_stop());
     }
-    let token = account_cmd::require_session_unrenewed(Some(stopping)).map_err(|e| {
+    let token = account_cmd::require_saved_session_unrenewed(Some(stopping)).map_err(|e| {
         if login_cmd::is_stop_refusal(&e) {
             told_to_stop()
         } else {
@@ -655,7 +655,7 @@ fn prepare_locked(bundle_path: &Path, initial: LoginSnapshot) -> CliResult<Boots
     // robots never refresh a session or fetch trust roots on this path.
     let service = login_cmd::account_service_base();
     let authority = trusted_service_url(&service)?;
-    let session = account_cmd::require_session()?;
+    let session = account_cmd::require_saved_session()?;
     let before = login_snapshot()?;
     if before.state.account_id != initial.state.account_id || before.key != initial.key {
         return Err(refused("the login changed before robot registration"));
@@ -1039,6 +1039,9 @@ mod tests {
             version: FORMAT_VERSION,
             robot: RobotId([0x0B; 32]),
             epoch: 1,
+            min_robot_epoch: 0,
+            pruned_before_ns: 0,
+            device_pruned_before_ns: 0,
             revoked_accounts: vec![],
             revoked_devices: revoked,
             issued_at_ns: 6,

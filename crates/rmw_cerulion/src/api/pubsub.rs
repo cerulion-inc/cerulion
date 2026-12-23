@@ -163,6 +163,51 @@ pub(crate) fn ros_topic_history_depth(slice_len: MaxSliceLen) -> usize {
     }
 }
 
+/// Types moved out of the 128 MiB catch-all into the per-type slice ceiling
+/// table. 2.2.0 creates their topics with the large-slice history of 12 and
+/// a buffer ceiling of 16, so they keep history 12, also when a
+/// `CERULION_RMW_SLICE_CEILING` entry names them: a publisher or
+/// subscription can then open a service that processes without the
+/// override, or a 2.2.0 process, created (a TRANSIENT_LOCAL publisher asks
+/// for a buffer ceiling of `(history * 4).div_ceil(3)`, which is 16 at
+/// history 12 and 22 at history 16).
+const NEWLY_LISTED_LARGE_SLICE_HISTORY_TYPES: &[&str] = &[
+    "bond/Status",
+    "geometry_msgs/VelocityWithCovarianceStamped",
+    "lifecycle_msgs/State",
+    "lifecycle_msgs/Transition",
+    "lifecycle_msgs/TransitionDescription",
+    "lifecycle_msgs/TransitionEvent",
+    "nav_msgs/Goals",
+    "nav_msgs/Trajectory",
+    "rcl_interfaces/ListParametersResult",
+    "rcl_interfaces/Log",
+    "rcl_interfaces/LoggerLevel",
+    "rcl_interfaces/Parameter",
+    "rcl_interfaces/ParameterDescriptor",
+    "rcl_interfaces/ParameterEvent",
+    "rcl_interfaces/ParameterEventDescriptors",
+    "rcl_interfaces/ParameterValue",
+    "rcl_interfaces/SetLoggerLevelsResult",
+    "rcl_interfaces/SetParametersResult",
+];
+
+/// The history limit of a ROS topic of `bridge`'s type whose slices are
+/// `slice_len` bytes: [`ROS_TOPIC_LARGE_SLICE_HISTORY_DEPTH`] for a type in
+/// [`NEWLY_LISTED_LARGE_SLICE_HISTORY_TYPES`], with or without a
+/// `CERULION_RMW_SLICE_CEILING` entry, otherwise
+/// [`ros_topic_history_depth`]. The publisher and the subscription both call
+/// this at create time, so they create and open with the same per-type value;
+/// nothing runs per publish.
+fn ros_topic_history_depth_for_type(bridge: &AnyBridge, slice_len: MaxSliceLen) -> usize {
+    let qualified = bridge.qualified_name();
+    if NEWLY_LISTED_LARGE_SLICE_HISTORY_TYPES.contains(&qualified) {
+        ROS_TOPIC_LARGE_SLICE_HISTORY_DEPTH
+    } else {
+        ros_topic_history_depth(slice_len)
+    }
+}
+
 /// How many retained messages a TRANSIENT_LOCAL endpoint asks for: a
 /// publisher's history, or what a subscription takes when it connects.
 /// KEEP_ALL does not bound history by depth, so it asks for the topic's
@@ -229,6 +274,25 @@ pub(crate) fn resolve_subscription_durability(requested: u32, publishers_retain:
         ffi::RMW_QOS_POLICY_DURABILITY_TRANSIENT_LOCAL
     } else {
         ffi::RMW_QOS_POLICY_DURABILITY_VOLATILE
+    }
+}
+
+/// The concrete reliability policy an rmw PUBLISHER is created with:
+/// `BEST_EFFORT` stays `BEST_EFFORT`; `RELIABLE`, `SYSTEM_DEFAULT`,
+/// `BEST_AVAILABLE` (Iron+), and any other value (including `UNKNOWN`) resolve
+/// to `RELIABLE`, matching `default_actual_qos()` and ROS 2 publisher
+/// semantics. Shared by `rmw_publisher_get_actual_qos`, endpoint introspection,
+/// and `rmw_publisher_wait_for_all_acked`.
+pub(crate) fn resolve_publisher_reliability(requested: u32) -> u32 {
+    match requested {
+        ffi::RMW_QOS_POLICY_RELIABILITY_BEST_EFFORT => ffi::RMW_QOS_POLICY_RELIABILITY_BEST_EFFORT,
+        ffi::RMW_QOS_POLICY_RELIABILITY_RELIABLE
+        | ffi::RMW_QOS_POLICY_RELIABILITY_SYSTEM_DEFAULT => {
+            ffi::RMW_QOS_POLICY_RELIABILITY_RELIABLE
+        }
+        #[cfg(cerulion_has_durability_best_available)]
+        ffi::RMW_QOS_POLICY_RELIABILITY_BEST_AVAILABLE => ffi::RMW_QOS_POLICY_RELIABILITY_RELIABLE,
+        _ => ffi::RMW_QOS_POLICY_RELIABILITY_RELIABLE,
     }
 }
 
@@ -327,8 +391,21 @@ pub fn borrow_destroy_leak_count() -> u64 {
 
 pub(crate) unsafe fn bridge_for(
     type_support: *const ffi::rosidl_message_type_support_t,
+    create_context: Option<(&str, &str)>,
 ) -> Result<Arc<AnyBridge>, rmw_ret_t> {
-    let handle = super::resolve_introspection(type_support).ok_or(RMW_RET_INVALID_ARGUMENT)?;
+    let Some(handle) = super::resolve_introspection(type_support) else {
+        // On the create path, the C++ bridge gate sets its own rcl error
+        // when it refuses, so only a plain resolution failure gets the
+        // message below.
+        if let Some((entity_kind, ros_topic)) = create_context {
+            if super::cpp_typesupport_gate().refusal_message().is_none() {
+                let _ = ffi::rcutils_set_error_state_best_effort(&format!(
+                    "{entity_kind} creation failed for topic '{ros_topic}': invalid or unsupported message type support"
+                ));
+            }
+        }
+        return Err(RMW_RET_INVALID_ARGUMENT);
+    };
     let bridge = match handle {
         super::IntrospectionHandle::C(members) => BridgedMessage::new(members).map(AnyBridge::C),
         super::IntrospectionHandle::Cpp(members) => {
@@ -338,7 +415,14 @@ pub(crate) unsafe fn bridge_for(
     match bridge {
         Ok(b) => Ok(Arc::new(b)),
         Err(e) => {
-            tracing::error!(error = %e, "type bridge registration failed");
+            if let Some((entity_kind, ros_topic)) = create_context {
+                tracing::error!(topic = %ros_topic, error = %e, "type bridge registration failed");
+                let _ = ffi::rcutils_set_error_state_best_effort(&format!(
+                    "{entity_kind} creation failed for topic '{ros_topic}': type bridge registration failed: {e}"
+                ));
+            } else {
+                tracing::error!(error = %e, "type bridge registration failed");
+            }
             Err(RMW_RET_ERROR)
         }
     }
@@ -589,26 +673,55 @@ static GRAPH_REGISTRY_FAILURES: Mutex<FailureRegimeLatch> = Mutex::new(FailureRe
 ///
 /// Best-effort and panic-contained, like [`register_dynamic_egress`]: it runs on
 /// a handle that is already built and in the local graph, so neither a refused
-/// name nor a panic may fail the create. Shared-memory failures are kept and
-/// retried inside the writer and logged there; what reaches this latch is a
-/// refused name (empty, or over the frame bound) or a caught panic.
-fn list_on_graph_registry(rt: &runtime::Runtime, topic: &str, type_name: &str) {
+/// name nor a panic may fail the create. The writer retries topic registration.
+/// A failed publisher marker leaves the topic pair intact until destroy.
+fn list_on_graph_registry(
+    rt: &runtime::Runtime,
+    topic: &str,
+    type_name: &str,
+    publisher: Option<&runtime::EndpointRecord>,
+) -> u64 {
     let Some(writer) = &rt.graph_registry else {
-        return;
+        return 0;
     };
+    let mut registered_epoch = 0u64;
+    let mut notified = publisher.is_none();
     contain_panic(|| {
         // `AssertUnwindSafe`: the writer recovers its own poisoned locks, and
-        // a panic after the count moved leaves a count that the matching
-        // destroy still removes.
+        // `add_in_epoch_recording` writes `registered_epoch` immediately after
+        // counting `(topic, type_name)` and BEFORE publish/notify, so a panic
+        // in a host tracing subscriber still leaves the exact epoch needed for
+        // destroy-time removal. For publishers, defer the remote change ring
+        // until after `advertise_publisher` so woken remote watchers never
+        // observe the topic before its publisher marker exists.
         let outcome = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
-            writer.add(topic, type_name)
+            let epoch = writer
+                .add_in_epoch_recording(
+                    topic,
+                    type_name,
+                    &mut registered_epoch,
+                    publisher.is_none(),
+                )
+                .map_err(|e| e.to_string())?;
+            if let Some(record) = publisher {
+                let advertise = writer.advertise_publisher(topic, record);
+                notified = true;
+                writer.notify_remote_change();
+                advertise.map_err(|e| e.to_string())?;
+            }
+            Ok::<_, String>(epoch)
         }));
+        if !notified && registered_epoch != 0 {
+            let _ = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
+                writer.notify_remote_change();
+            }));
+        }
         let error = match outcome {
-            Ok(Ok(())) => {
+            Ok(Ok(_epoch)) => {
                 report_graph_registry_success(topic);
                 return;
             }
-            Ok(Err(error)) => error.to_string(),
+            Ok(Err(error)) => error,
             Err(payload) => format!(
                 "graph registry add panicked: {}",
                 panic_message(payload.as_ref())
@@ -616,19 +729,35 @@ fn list_on_graph_registry(rt: &runtime::Runtime, topic: &str, type_name: &str) {
         };
         report_graph_registry_failure(topic, &error);
     });
+    registered_epoch
 }
 
-/// Count one less local endpoint on `(topic, type_name)`; the inverse of
-/// [`list_on_graph_registry`]. A pair that was never counted (its add was
-/// refused) changes nothing, so a remove never reports a recovery.
-fn unlist_from_graph_registry(rt: &runtime::Runtime, topic: &str, type_name: &str) {
+/// Count one less local endpoint on `(topic, type_name)` for the retirement
+/// `epoch` returned by [`list_on_graph_registry`]. A pair that was never
+/// counted (`epoch == 0`) or belongs to an already-retired epoch changes
+/// nothing, so a remove never reports a recovery.
+fn unlist_from_graph_registry(
+    rt: &runtime::Runtime,
+    topic: &str,
+    type_name: &str,
+    publisher: Option<[u8; 16]>,
+    epoch: u64,
+) {
+    if epoch == 0 && publisher.is_none() {
+        return;
+    }
     let Some(writer) = &rt.graph_registry else {
         return;
     };
     contain_panic(|| {
         // `AssertUnwindSafe`: see `list_on_graph_registry`.
         let outcome = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
-            writer.remove(topic, type_name)
+            if let Some(gid) = publisher {
+                writer.withdraw_publisher(gid);
+            }
+            if epoch != 0 {
+                writer.remove_in_epoch(topic, type_name, epoch);
+            }
         }));
         if let Err(payload) = outcome {
             report_graph_registry_failure(
@@ -670,7 +799,7 @@ fn report_graph_registry_failure(topic: &str, error: &str) {
             topic = %topic,
             error = %error,
             "rmw graph registry: an endpoint is not listed for other processes; \
-             ros2 topic list in another process does not show it. Local pub/sub is \
+             its topic may still be listed. Local pub/sub is \
              unaffected. Repeats log at debug"
         ),
         RegimeDecision::StillFailing { total, suppressed } => tracing::warn!(
@@ -712,22 +841,37 @@ pub unsafe extern "C" fn rmw_create_publisher(
 ) -> *mut ffi::rmw_publisher_t {
     ffi::ffi_guard(std::ptr::null_mut(), || unsafe {
         if node.is_null() || qos.is_null() || publisher_options.is_null() {
+            let _ = ffi::rcutils_set_error_state_best_effort(
+                "rmw_create_publisher: node, qos, or publisher_options is null",
+            );
             return std::ptr::null_mut();
         }
         if !ffi::is_our_identifier((*node).implementation_identifier) {
+            let _ = ffi::rcutils_set_error_state_best_effort(
+                "rmw_create_publisher: node belongs to a different RMW implementation",
+            );
             return std::ptr::null_mut();
         }
         let Some(ros_topic) = ffi::cstr(topic_name) else {
+            let _ = ffi::rcutils_set_error_state_best_effort(
+                "rmw_create_publisher: topic name is null or not valid UTF-8",
+            );
             return std::ptr::null_mut();
         };
-        let Ok(rt) = runtime::runtime() else {
-            return std::ptr::null_mut();
+        let rt = match runtime::runtime() {
+            Ok(rt) => rt,
+            Err(error) => {
+                let _ = ffi::rcutils_set_error_state_best_effort(&format!(
+                    "publisher creation failed for topic '{ros_topic}': rmw runtime is not initialized ({error})"
+                ));
+                return std::ptr::null_mut();
+            }
         };
-        let Ok(bridge) = bridge_for(type_support) else {
+        let Ok(bridge) = bridge_for(type_support, Some(("publisher", ros_topic))) else {
             return std::ptr::null_mut();
         };
 
-        // The ROS name IS the Cerulion canonical name (identity mapping — see
+        // The ROS name IS the Cerulion canonical name (identity mapping, see
         // `runtime::ros_topic_to_cerulion`). A relative name cannot arrive
         // through rcl; one reaching here is refused LOUDLY, never prefixed.
         let topic = match runtime::ros_topic_to_cerulion(ros_topic) {
@@ -738,6 +882,9 @@ pub unsafe extern "C" fn rmw_create_publisher(
                     error = %error,
                     "publisher creation refused: the ROS name is not a fully-qualified topic name"
                 );
+                let _ = ffi::rcutils_set_error_state_best_effort(&format!(
+                    "publisher creation failed for topic '{ros_topic}': {error}"
+                ));
                 return std::ptr::null_mut();
             }
         };
@@ -768,7 +915,7 @@ pub unsafe extern "C" fn rmw_create_publisher(
         // The per-type slice ceiling also sets the topic's history limit
         // (`ros_topic_history_depth`), the clamp below and the create floor.
         let slice_len = slice_len_for(&bridge);
-        let history_limit = ros_topic_history_depth(slice_len);
+        let history_limit = ros_topic_history_depth_for_type(&bridge, slice_len);
         let durability = resolve_publisher_durability((*qos).durability);
         let (history, depth_governs_retention) =
             if durability == ffi::RMW_QOS_POLICY_DURABILITY_TRANSIENT_LOCAL {
@@ -797,8 +944,9 @@ pub unsafe extern "C" fn rmw_create_publisher(
         //   history_size > subscriber_max_buffer_size * 3 / 4
         // (transport/mod.rs — CORRECT and left untouched), so a latched
         // /rosout-class topic (rclpy asks TRANSIENT_LOCAL depth 1000, clamped
-        // to the type's limit: 12 for `rcl_interfaces/Log`, which takes the
-        // 128 MiB catch-all tier) would trip it on EVERY rclpy process. Raise the ceiling to the
+        // to the type's limit: 12 for `rcl_interfaces/Log`, which is listed
+        // at 1 MiB but keeps history 12, as when it took the 128 MiB
+        // catch-all tier) would trip it on EVERY rclpy process. Raise the ceiling to the
         // smallest `c` with `history <= c*3/4` in that integer expression:
         // `c*3/4 >= history` ⇔ `c >= 4*history/3` ⇔ `c = ceil(4*history/3) =
         // (history*4).div_ceil(3)`. Then late-joiners CAN hold the full
@@ -882,6 +1030,9 @@ pub unsafe extern "C" fn rmw_create_publisher(
         // ceiling, a later open merely tolerates it).
         if let Err(error) = rt.claim_topic_scope(&topic) {
             tracing::error!(topic = %topic, error = %error, "publisher scope admission failed");
+            let _ = ffi::rcutils_set_error_state_best_effort(&format!(
+                "publisher creation failed for topic '{topic}': {error}"
+            ));
             return std::ptr::null_mut();
         }
         let publisher = match rt.transport.create_publisher_with_topic_config(
@@ -892,6 +1043,7 @@ pub unsafe extern "C" fn rmw_create_publisher(
         ) {
             Ok(p) => p,
             Err(e) => {
+                let _ = ffi::rcutils_set_error_state_best_effort(&e.to_string());
                 tracing::error!(topic = %topic, error = %e, "publisher creation failed");
                 return std::ptr::null_mut();
             }
@@ -979,9 +1131,11 @@ pub unsafe extern "C" fn rmw_create_publisher(
         // windowed borrow. rclcpp routes `borrow_loaned_message` through
         // the rmw exactly when this is set.
         let can_loan_messages = can_loan || windowed_geo.is_some();
+        let reliability = resolve_publisher_reliability((*qos).reliability);
         let data = Box::new(PublisherData {
             topic: topic.clone(),
             type_name,
+            reliability,
             bridge,
             // Loan bookkeeping is reserved to the loan budget at CREATE so
             // the publish-side loan path never allocates for an in-budget
@@ -999,11 +1153,13 @@ pub unsafe extern "C" fn rmw_create_publisher(
             }),
             gid,
             sequence: std::sync::atomic::AtomicU64::new(0),
+            graph_registry_epoch: std::sync::atomic::AtomicU64::new(0),
             malformed_header_rejects: std::sync::Mutex::new(Default::default()),
             schema_hash_rejects: std::sync::Mutex::new(Default::default()),
             windowed_borrow: windowed_geo,
             borrow_degrades: std::sync::Mutex::new(Default::default()),
             wrong_thread_returns: std::sync::Mutex::new(Default::default()),
+            over_ceiling_refusals: std::sync::Mutex::new(Default::default()),
             borrow_adopted_frames: std::sync::atomic::AtomicU64::new(0),
             borrow_copied_frames: std::sync::atomic::AtomicU64::new(0),
         });
@@ -1041,19 +1197,32 @@ pub unsafe extern "C" fn rmw_create_publisher(
         );
         // Endpoint record for rmw_get_publishers_info_by_topic:
         // node name/namespace from the owning node, gid + type from the
-        // publisher just built, QoS carrying BOTH the requested profile and
-        // the depth this create really provisioned (the depth
-        // served to ROS is the provisioned one; the other three axes are
-        // the request).
-        // Process-LOCAL only.
+        // publisher just built, QoS carrying the resolved concrete reliability
+        // (`resolve_publisher_reliability`), the provisioned retention depth,
+        // and the requested durability/history.
         let node_data = &*((*node).data as *const runtime::NodeData);
+        if !crate::replay::on_endpoint_schema(
+            EntityKind::Publisher,
+            (*ptr).data as usize,
+            &data_ref.topic,
+            node_data,
+            Some((
+                &data_ref.bridge,
+                (*qos).durability == ffi::RMW_QOS_POLICY_DURABILITY_TRANSIENT_LOCAL,
+            )),
+        ) {
+            super::unleak_ros_name((*ptr).topic_name);
+            drop(Box::from_raw((*ptr).data as *mut PublisherData));
+            drop(Box::from_raw(ptr));
+            return std::ptr::null_mut();
+        }
         let record = runtime::EndpointRecord {
             node_name: node_data.name.clone(),
             node_namespace: node_data.namespace.clone(),
             type_name: data_ref.type_name.clone(),
             endpoint_gid: data_ref.gid,
             qos: runtime::QosSnapshot {
-                reliability: (*qos).reliability,
+                reliability: data_ref.reliability,
                 durability: (*qos).durability,
                 history: (*qos).history,
                 requested_depth,
@@ -1067,9 +1236,12 @@ pub unsafe extern "C" fn rmw_create_publisher(
         // same reason.
         {
             let mut graph = rt.graph.write().unwrap_or_else(|e| e.into_inner());
-            GraphRegistry::add_endpoint(&mut graph.publishers, &data_ref.topic, record);
+            GraphRegistry::add_endpoint(&mut graph.publishers, &data_ref.topic, record.clone());
         }
-        list_on_graph_registry(rt, &data_ref.topic, &data_ref.type_name);
+        let epoch = list_on_graph_registry(rt, &data_ref.topic, &data_ref.type_name, Some(&record));
+        data_ref
+            .graph_registry_epoch
+            .store(epoch, Ordering::Release);
         // Register for the rmw_wait event pump (TRANSIENT_LOCAL history
         // to late joiners on idle publishers).
         {
@@ -1106,13 +1278,7 @@ pub unsafe extern "C" fn rmw_create_publisher(
                 data_ref.bridge.schema_hash(),
             );
         }
-        // Delivery log / replay: the publisher's stable name (`pub:<topic>#n`).
-        crate::replay::on_entity(
-            EntityKind::Publisher,
-            (*ptr).data as usize,
-            &data_ref.topic,
-            &(*((*node).data as *const runtime::NodeData)).name,
-        );
+        crate::replay::on_entity_meta((*ptr).data as usize, 0, 0, data_ref.bridge.schema_hash(), 0);
         ptr
     })
 }
@@ -1165,7 +1331,8 @@ pub unsafe extern "C" fn rmw_destroy_publisher(
                     let mut graph = rt.graph.write().unwrap_or_else(|e| e.into_inner());
                     GraphRegistry::remove_endpoint(&mut graph.publishers, &data.topic, &data.gid);
                 }
-                unlist_from_graph_registry(rt, &data.topic, &data.type_name);
+                let epoch = data.graph_registry_epoch.load(Ordering::Acquire);
+                unlist_from_graph_registry(rt, &data.topic, &data.type_name, Some(data.gid), epoch);
             }
             runtime::notify_graph_change();
             // Principle #3: the adopted/copied totals'
@@ -1404,6 +1571,7 @@ fn capture_frame_output(frame: &[u8]) {
         .filter(|&n| (WireHeader::SIZE..=frame.len()).contains(&n))
         .unwrap_or(frame.len());
     crate::replay::capture_output_body(frame.get(WireHeader::SIZE..end).unwrap_or(&[]));
+    crate::replay::capture_output_frame(&frame[..end]);
 }
 
 /// Delivery log / replay: hash the packed encoding of the message struct
@@ -1428,6 +1596,98 @@ unsafe fn capture_struct_output(data: &PublisherData, msg: *const c_void) {
             crate::replay::capture_output_body(&[]);
         }
     }
+}
+
+/// The iceoryx2 loan error Display for a loan larger than the publisher's
+/// slice ceiling.
+const EXCEEDS_MAX_LOAN_SIZE: &str = "LoanError::ExceedsMaxLoanSize";
+
+/// Whether a failed loan or publish failed because the frame is larger than
+/// the publisher's slice ceiling, as opposed to any other loan failure.
+fn is_over_ceiling(error: &TransportError) -> bool {
+    matches!(
+        error,
+        TransportError::Loan { reason, .. } if reason == EXCEEDS_MAX_LOAN_SIZE
+    )
+}
+
+/// The refusal text for a frame larger than its publisher's slice ceiling.
+/// A fixed-layout type gets the first sentence only, because
+/// CERULION_RMW_SLICE_CEILING entries naming a fixed-layout type are ignored.
+fn over_ceiling_message(
+    frame: usize,
+    topic: &str,
+    type_name: &str,
+    ceiling: u32,
+    fixed_layout: bool,
+) -> String {
+    let first = format!(
+        "message of {frame} bytes on topic '{topic}' ({type_name}) exceeds this publisher's slice ceiling of {ceiling} bytes."
+    );
+    if fixed_layout {
+        first
+    } else {
+        format!(
+            "{first} Set CERULION_RMW_SLICE_CEILING={type_name}:{frame} to at least {frame} bytes and restart the process."
+        )
+    }
+}
+
+/// Handle a failed publish loan or raw publish.
+///
+/// When the frame is larger than the publisher's slice ceiling
+/// (LoanError::ExceedsMaxLoanSize), log the refusal text at error level the
+/// first time this publisher refuses a message, set the rcl error string to the
+/// same text so the caller can read it, and return RMW_RET_ERROR. Any other
+/// failure logs the fallback text exactly as before and returns
+/// RMW_RET_ERROR, with no size advice. Error path only: a publish that fits never calls it.
+pub(crate) fn report_publish_failure(
+    data: &PublisherData,
+    ceiling: u32,
+    error: &TransportError,
+    frame: usize,
+    fallback: &str,
+) -> rmw_ret_t {
+    if !is_over_ceiling(error) {
+        tracing::error!(topic = %data.topic, error = %error, "{fallback}");
+        return RMW_RET_ERROR;
+    }
+    let text = over_ceiling_message(
+        frame,
+        &data.topic,
+        data.bridge.qualified_name(),
+        ceiling,
+        data.bridge.layout().is_fixed(),
+    );
+    // One latch per publisher, for the over-limit condition only. The limit
+    // is fixed for the publisher's life, so a smaller message getting
+    // through is not a recovery: on_success is never called.
+    let decision = lock_regime_latch(&data.over_ceiling_refusals).on_failure();
+    match decision {
+        RegimeDecision::Loud => tracing::error!(
+            topic = %data.topic,
+            type_name = %data.bridge.qualified_name(),
+            frame_bytes = frame,
+            "{text}"
+        ),
+        RegimeDecision::StillFailing { total, suppressed } => tracing::error!(
+            topic = %data.topic,
+            type_name = %data.bridge.qualified_name(),
+            frame_bytes = frame,
+            total_failures = total,
+            suppressed,
+            "{text}"
+        ),
+        RegimeDecision::Suppressed { suppressed } => tracing::debug!(
+            topic = %data.topic,
+            type_name = %data.bridge.qualified_name(),
+            frame_bytes = frame,
+            suppressed,
+            "{text}"
+        ),
+    }
+    let _ = ffi::rcutils_set_error_state_best_effort(&text);
+    ffi::RMW_RET_ERROR
 }
 
 /// # Safety
@@ -1515,6 +1775,8 @@ unsafe fn publish_impl(
                 }
             }
             capture_frame_output(&frame);
+            let ceiling = inner.publisher.max_slice_len().get();
+            let frame_len = frame.len();
             match inner.publisher.publish_raw(&frame) {
                 Ok(_recipients) => {
                     // Native history: TRANSIENT_LOCAL
@@ -1533,10 +1795,7 @@ unsafe fn publish_impl(
                     wake_after_send(&mut inner.publisher, &data.topic);
                     RMW_RET_OK
                 }
-                Err(e) => {
-                    tracing::error!(topic = %data.topic, error = %e, "publish failed");
-                    RMW_RET_ERROR
-                }
+                Err(e) => report_publish_failure(data, ceiling, &e, frame_len, "publish failed"),
             }
         } else {
             // VOLATILE hot path (flatten-into-loan): size
@@ -1552,11 +1811,17 @@ unsafe fn publish_impl(
                     return RMW_RET_ERROR;
                 }
             };
+            let ceiling = inner.publisher.max_slice_len().get();
             let mut loan = match inner.publisher.loan_raw_uninit(frame_size) {
                 Ok(l) => l,
                 Err(e) => {
-                    tracing::error!(topic = %data.topic, error = %e, "SHM loan failed");
-                    return RMW_RET_ERROR;
+                    return report_publish_failure(
+                        data,
+                        ceiling,
+                        &e,
+                        frame_size,
+                        "SHM loan failed",
+                    );
                 }
             };
             // Placeholder sequence (0) for the same no-burned-numbers
@@ -2180,11 +2445,11 @@ unsafe fn publish_copy_of_slot_struct(
             return RMW_RET_ERROR;
         }
     };
+    let ceiling = inner.publisher.max_slice_len().get();
     let mut copy_loan = match inner.publisher.loan_raw_uninit(frame_size) {
         Ok(l) => l,
         Err(e) => {
-            tracing::error!(topic = %data.topic, error = %e, "SHM loan failed");
-            return RMW_RET_ERROR;
+            return report_publish_failure(data, ceiling, &e, frame_size, "SHM loan failed");
         }
     };
     let written = match data
@@ -2579,11 +2844,22 @@ pub unsafe extern "C" fn rmw_publisher_get_actual_qos(
     publisher: *const ffi::rmw_publisher_t,
     qos: *mut ffi::rmw_qos_profile_t,
 ) -> rmw_ret_t {
-    if publisher.is_null() || qos.is_null() {
-        return RMW_RET_INVALID_ARGUMENT;
-    }
-    *qos = default_actual_qos();
-    RMW_RET_OK
+    ffi::ffi_guard(RMW_RET_ERROR, || {
+        if publisher.is_null() || qos.is_null() {
+            return RMW_RET_INVALID_ARGUMENT;
+        }
+        if !ffi::is_our_identifier((*publisher).implementation_identifier) {
+            return ffi::RMW_RET_INCORRECT_RMW_IMPLEMENTATION;
+        }
+        let Some(data) = (*publisher).data.cast::<PublisherData>().as_ref() else {
+            return RMW_RET_INVALID_ARGUMENT;
+        };
+        *qos = ffi::rmw_qos_profile_t {
+            reliability: data.reliability,
+            ..default_actual_qos()
+        };
+        RMW_RET_OK
+    })
 }
 
 /// # Safety
@@ -2638,12 +2914,21 @@ pub unsafe extern "C" fn rmw_create_subscription(
 ) -> *mut ffi::rmw_subscription_t {
     ffi::ffi_guard(std::ptr::null_mut(), || unsafe {
         if node.is_null() || qos.is_null() || subscription_options.is_null() {
+            let _ = ffi::rcutils_set_error_state_best_effort(
+                "rmw_create_subscription: node, qos, or subscription_options is null",
+            );
             return std::ptr::null_mut();
         }
         if !ffi::is_our_identifier((*node).implementation_identifier) {
+            let _ = ffi::rcutils_set_error_state_best_effort(
+                "rmw_create_subscription: node belongs to a different RMW implementation",
+            );
             return std::ptr::null_mut();
         }
         let Some(ros_topic) = ffi::cstr(topic_name) else {
+            let _ = ffi::rcutils_set_error_state_best_effort(
+                "rmw_create_subscription: topic name is null or not valid UTF-8",
+            );
             return std::ptr::null_mut();
         };
         // Lyrical and Rolling: `acceptable_buffer_backends`. CPU is always
@@ -2678,17 +2963,19 @@ pub unsafe extern "C" fn rmw_create_subscription(
                 }
             }
         }
-        let Ok(rt) = runtime::runtime() else {
-            return std::ptr::null_mut();
+        let rt = match runtime::runtime() {
+            Ok(rt) => rt,
+            Err(error) => {
+                let _ = ffi::rcutils_set_error_state_best_effort(&format!(
+                    "subscription creation failed for topic '{ros_topic}': rmw runtime is not initialized ({error})"
+                ));
+                return std::ptr::null_mut();
+            }
         };
-        let Ok(bridge) = bridge_for(type_support) else {
+        let Ok(bridge) = bridge_for(type_support, Some(("subscription", ros_topic))) else {
             return std::ptr::null_mut();
         };
 
-        // Identity mapping — see `rmw_create_publisher`. A subscription on ROS
-        // `/chatter` reads the canonical `/chatter`, which is ALSO where a desk
-        // mirror of a remote `/chatter` is re-injected — the reverse direction
-        // a slash-stripped spelling would break.
         let topic = match runtime::ros_topic_to_cerulion(ros_topic) {
             Ok(topic) => topic,
             Err(error) => {
@@ -2697,33 +2984,30 @@ pub unsafe extern "C" fn rmw_create_subscription(
                     error = %error,
                     "subscription creation refused: the ROS name is not a fully-qualified topic name"
                 );
+                let _ = ffi::rcutils_set_error_state_best_effort(&format!(
+                    "subscription creation failed for topic '{ros_topic}': {error}"
+                ));
                 return std::ptr::null_mut();
             }
         };
-        // The subscriber-slot reporting rule: `create_subscriber` forwards
-        // the transport DEFAULTS — the caller's `depth`/`history` are read
-        // exactly once, below, to fill an introspection record, and are never
-        // applied to the iceoryx2 queue (the port buffer passed below is the
-        // transport default; the depth only sizes the history request). So the
-        // depth this endpoint really got is the transport's default subscriber
-        // buffer, and that is what endpoint info reports instead of
-        // echoing an ask that changed nothing.
-        let requested_depth = (*qos).depth;
-        let provisioned_depth = rt.transport.subscriber_buffer_size();
-        // Same create-config shape as `create_subscriber` (the
-        // transport defaults; see the note above), plus the port floors on
-        // every type and, for loanable (plain) types, the create-leg borrow
-        // floor, so a subscription-first create also mints the service loan-ready
-        // (order-independent with the publisher-side floor; the core keeps
-        // the OPEN leg requirement-free, so a pre-existing smaller service
-        // still attaches).
+        // Size only this reader's port. The shared service must still admit
+        // deeper readers and publishers regardless of who opens it first.
         let mut topic_config = rt.transport.default_topic_config();
+        let requested_depth = (*qos).depth;
+        let limit = topic_config.subscriber_max_buffer_size;
+        let keep_last =
+            (*qos).history == ffi::RMW_QOS_POLICY_HISTORY_KEEP_LAST && requested_depth != 0;
+        let provisioned_depth = if keep_last {
+            requested_depth.min(limit)
+        } else {
+            limit
+        };
         // Whichever endpoint creates the service sizes its port caps, so the
         // subscription carries the publisher's floors too, the subscriber
         // floor from the same per-type slice ceiling the publisher uses.
         topic_config.create_publisher_floor = Some(ROS_TOPIC_CREATE_PUBLISHERS);
         let slice_len = slice_len_for(&bridge);
-        let history_limit = ros_topic_history_depth(slice_len);
+        let history_limit = ros_topic_history_depth_for_type(&bridge, slice_len);
         topic_config.create_subscriber_floor = Some(ros_topic_create_subscribers(slice_len));
         // The same history floor the publisher carries, so a subscription
         // that creates the topic first creates the service any TRANSIENT_LOCAL
@@ -2794,9 +3078,18 @@ pub unsafe extern "C" fn rmw_create_subscription(
         }
         if let Err(error) = rt.claim_input_scope(&topic) {
             tracing::error!(topic = %topic, error = %error, "subscription scope admission failed");
+            let _ = ffi::rcutils_set_error_state_best_effort(&format!(
+                "subscription creation failed for topic '{topic}': {error}"
+            ));
             return std::ptr::null_mut();
         }
-        let subscriber = match rt.transport.create_subscriber_with_history_request(
+        let create = if keep_last {
+            TransportManager::create_keep_last_subscriber
+        } else {
+            TransportManager::create_subscriber_with_history_request
+        };
+        let subscriber = match create(
+            &rt.transport,
             &topic,
             topic_config,
             provisioned_depth,
@@ -2804,6 +3097,7 @@ pub unsafe extern "C" fn rmw_create_subscription(
         ) {
             Ok(s) => s,
             Err(e) => {
+                let _ = ffi::rcutils_set_error_state_best_effort(&e.to_string());
                 tracing::error!(topic = %topic, error = %e, "subscription creation failed");
                 return std::ptr::null_mut();
             }
@@ -2859,18 +3153,14 @@ pub unsafe extern "C" fn rmw_create_subscription(
                  sequences serve SHM in place; the app's free() releases each sample"
             );
         }
-        // The ask is DROPPED on this path, so say so at create time
-        // rather than letting the introspection API report the request back as
-        // though it had been honoured.
         if requested_depth != provisioned_depth {
             tracing::warn!(
                 topic = %topic,
                 requested_depth,
                 provisioned_depth,
-                "requested QoS depth differs from the depth Cerulion provisioned — \
-                 an rmw subscription's requested depth is NOT applied to its queue, \
-                 so the queue is the transport default; endpoint info reports \
-                 the provisioned depth"
+                "requested QoS depth differs from the depth Cerulion provisioned: \
+                 the subscription uses the transport limit for oversized KEEP_LAST \
+                 requests, zero depth and other history policies"
             );
         }
 
@@ -2888,9 +3178,15 @@ pub unsafe extern "C" fn rmw_create_subscription(
         // scratch Vecs before the one allocation the contract allows. Zero
         // for a type with no forgeable member (no reservation at all).
         let forgeable_members = bridge.forged_sequence_count();
+        let loans_opted_in = crate::take_gate::subscription_loans_opted_in(
+            std::env::var_os(crate::take_gate::ROS_DISABLE_LOANED_MESSAGES_ENV).as_deref(),
+        );
+        let can_loan_messages =
+            can_loan_take && loans_opted_in && crate::replay::subscription_loans_allowed();
         let data = Box::new(SubscriptionData {
             topic: topic.clone(),
             type_name,
+            provisioned_depth,
             bridge,
             inner: std::sync::Mutex::new(SubscriptionInner {
                 subscriber,
@@ -2914,8 +3210,12 @@ pub unsafe extern "C" fn rmw_create_subscription(
                 // the first adopted take grows neither (see above).
                 adopt_ranges: Vec::with_capacity(forgeable_members),
                 adopt_registered: Vec::with_capacity(forgeable_members),
+                loans_handed_out: 0,
+                loans_returned: 0,
+                loans_disabled_unreturned: false,
             }),
             gid,
+            graph_registry_epoch: std::sync::atomic::AtomicU64::new(0),
             decode_failures: crate::gated_latch::GatedLatch::new(
                 crate::decode_failure_latch::DecodeFailureLatch::new(),
             ),
@@ -2931,7 +3231,12 @@ pub unsafe extern "C" fn rmw_create_subscription(
             loan_copies: std::sync::Mutex::new(
                 cerulion_core::transport::failure_regime_latch::FailureRegimeLatch::new(),
             ),
+            loan_hook_fallbacks: std::sync::Mutex::new(
+                cerulion_core::transport::failure_regime_latch::FailureRegimeLatch::new(),
+            ),
             adopt,
+            loaned_topic_tag: crate::adopt_take::LoanedRangeTag::new(&topic),
+            loans_offered_at_create: can_loan_messages,
         });
 
         // Computed BEFORE `Box::into_raw(data)` so an OOM panic here drops
@@ -2951,20 +3256,21 @@ pub unsafe extern "C" fn rmw_create_subscription(
         rmw_sub.data = Box::into_raw(data) as *mut c_void;
         rmw_sub.topic_name = topic_name_ptr;
         rmw_sub.options = *subscription_options;
-        // Loaned takes: for plain (recursively-
-        // fixed) types AND for types carrying a forgeable primitive sequence
-        // (`Image.data`, `LaserScan.ranges`, …). NOT the publisher's gate:
-        // a borrow must hand out a whole SHM-resident struct, a take only has
-        // to hand out a readable one. rclcpp's executor routes EVERY
-        // subscription of a `can_loan_messages` topic through
-        // `rmw_take_loaned_message` — the mutable `SharedPtr` callback shape
-        // included, which is why the read-only loan contract is documented
-        // beside the fixed-type rule — and Jazzy additionally gates on
-        // `ROS_DISABLE_LOANED_MESSAGES=0`, above the rmw.
+        // Loaned takes: for plain (recursively-fixed) types AND for types
+        // carrying a forgeable primitive sequence (`Image.data`,
+        // `LaserScan.ranges`, ...). Offered ONLY when the user explicitly
+        // sets `ROS_DISABLE_LOANED_MESSAGES=0` on every distro, so distros
+        // without that variable (Foxy, Galactic) or with older rcl (Humble,
+        // Iron) never get loaned takes by surprise.
         // A replay serves takes from the delivery log by copy, so it offers
         // no loans (rclcpp then takes through the copying path, which
         // delivers the same message).
-        rmw_sub.can_loan_messages = can_loan_take && crate::replay::subscription_loans_allowed();
+        rmw_sub.can_loan_messages = can_loan_messages;
+        if can_loan_take && forgeable_members > 0 {
+            if let Some(api) = crate::heaphook::active_hook() {
+                let _ = crate::adopt_take::ensure_release_callback_installed(&api, true);
+            }
+        }
         let ptr = Box::into_raw(rmw_sub);
         // Registry mutation last (see rmw_create_publisher).
         {
@@ -2982,7 +3288,7 @@ pub unsafe extern "C" fn rmw_create_subscription(
             tracing::info!(
                 topic = %data_ref.topic,
                 type_name = %data_ref.type_name,
-                zero_copy = can_loan_take,
+                zero_copy = can_loan_messages,
                 forged_sequences = data_ref.bridge.forged_sequence_count(),
                 "subscription created (zero_copy=false ⇒ copying take/unflatten; \
                  zero_copy=true ⇒ loaned take holds the SHM sample across the C ABI, \
@@ -2992,6 +3298,21 @@ pub unsafe extern "C" fn rmw_create_subscription(
             // Endpoint record for rmw_get_subscriptions_info_by_topic
             // — mirrors the publisher side.
             let node_data = &*((*node).data as *const runtime::NodeData);
+            if !crate::replay::on_endpoint_schema(
+                EntityKind::Subscription,
+                (*ptr).data as usize,
+                &data_ref.topic,
+                node_data,
+                Some((
+                    &data_ref.bridge,
+                    (*qos).durability == ffi::RMW_QOS_POLICY_DURABILITY_TRANSIENT_LOCAL,
+                )),
+            ) {
+                super::unleak_ros_name((*ptr).topic_name);
+                drop(Box::from_raw((*ptr).data as *mut SubscriptionData));
+                drop(Box::from_raw(ptr));
+                return std::ptr::null_mut();
+            }
             let record = runtime::EndpointRecord {
                 node_name: node_data.name.clone(),
                 node_namespace: node_data.namespace.clone(),
@@ -3007,16 +3328,25 @@ pub unsafe extern "C" fn rmw_create_subscription(
             };
             let mut graph = rt.graph.write().unwrap_or_else(|e| e.into_inner());
             GraphRegistry::add_endpoint(&mut graph.subscriptions, &data_ref.topic, record);
-            // Delivery log / replay: the stable name (`sub:<topic>#n`).
-            crate::replay::on_entity(
-                EntityKind::Subscription,
+            drop(graph);
+            let recorded_depth = if durability == ffi::RMW_QOS_POLICY_DURABILITY_TRANSIENT_LOCAL {
+                history_request
+            } else {
+                provisioned_depth
+            };
+            crate::replay::on_entity_meta(
                 (*ptr).data as usize,
-                &data_ref.topic,
-                &node_data.name,
+                durability,
+                recorded_depth,
+                data_ref.bridge.schema_hash(),
+                0,
             );
         }
         let data_ref = &*((*ptr).data as *const SubscriptionData);
-        list_on_graph_registry(rt, &data_ref.topic, &data_ref.type_name);
+        let epoch = list_on_graph_registry(rt, &data_ref.topic, &data_ref.type_name, None);
+        data_ref
+            .graph_registry_epoch
+            .store(epoch, Ordering::Release);
         runtime::notify_graph_change();
         ptr
     })
@@ -3097,7 +3427,8 @@ pub unsafe extern "C" fn rmw_destroy_subscription(
                         &data.gid,
                     );
                 }
-                unlist_from_graph_registry(rt, &data.topic, &data.type_name);
+                let epoch = data.graph_registry_epoch.load(Ordering::Acquire);
+                unlist_from_graph_registry(rt, &data.topic, &data.type_name, None, epoch);
             }
             runtime::notify_graph_change();
         }
@@ -3232,37 +3563,40 @@ unsafe fn take_impl_live(
         tracing::error!("entity wedged by an earlier panic; failing call");
         return RMW_RET_ERROR;
     };
-    // Under the adopt grant, the plain take is
-    // served by ADOPTION — forgeable sequences aim at the held sample,
-    // whose byte ranges are registered with the preloaded heap hook so the
-    // app's eventual free() releases it. No grant (the `adopt` field is
-    // `None`), and everything below is the plain copying take.
-    if let Some(adopt) = data.adopt.as_ref() {
-        // The grant proves the hook
-        // was live at subscription CREATE; it does not prove the release
-        // callback is still installed NOW. The final context's `rmw_shutdown`
-        // clears it, and nothing in rmw or rcl guarantees every subscription
-        // is destroyed first — an executor still spinning, or node destructors
-        // running after `rclcpp::shutdown()`, both take afterwards. Adopting
-        // then registers ranges with a hook that has no callback to call, so
-        // the app's `free()` takes the hook's no-callback path and LEAKS the
-        // range by design: the cookie is never reclaimed, `outstanding` never
-        // drains, and the SHM borrow plus its pool slot are pinned for the
-        // life of the process. The copying take is the correct fallback —
-        // it serves the same bytes and holds nothing.
-        let callback_epoch = crate::adopt_take::release_callback_epoch();
-        if callback_epoch != 0 {
-            return take_adopted(
-                data,
-                adopt,
-                inner,
-                ros_message,
-                taken,
-                message_info,
-                callback_epoch,
-            );
+    // Under the adopt grant, the plain take is served by ADOPTION unless the
+    // unreturned-loan detector has disabled loans on this subscription. When
+    // unreturned loans already hold `ceiling - 1` borrows, adopting a plain
+    // take would consume the last reserved borrow and stall a retaining
+    // callback; falling through to the copying take receives into the reserved
+    // borrow and releases it immediately on every message.
+    if !inner.loans_disabled_unreturned {
+        if let Some(adopt) = data.adopt.as_ref() {
+            // The grant proves the hook
+            // was live at subscription CREATE; it does not prove the release
+            // callback is still installed NOW. The final context's `rmw_shutdown`
+            // clears it, and nothing in rmw or rcl guarantees every subscription
+            // is destroyed first: an executor still spinning, or node destructors
+            // running after `rclcpp::shutdown()`, both take afterwards. Adopting
+            // then registers ranges with a hook that has no callback to call, so
+            // the app's `free()` takes the hook's no-callback path and LEAKS the
+            // range by design: the cookie is never reclaimed, `outstanding` never
+            // drains, and the SHM borrow plus its pool slot are pinned for the
+            // life of the process. The copying take is the correct fallback:
+            // it serves the same bytes and holds nothing.
+            let callback_epoch = crate::adopt_take::release_callback_epoch();
+            if callback_epoch != 0 {
+                return take_adopted(
+                    data,
+                    adopt,
+                    inner,
+                    ros_message,
+                    taken,
+                    message_info,
+                    callback_epoch,
+                );
+            }
+            warn_adopt_degraded_after_shutdown(&data.topic);
         }
-        warn_adopt_degraded_after_shutdown(&data.topic);
     }
     let mut result = RMW_RET_OK;
     let mut took = false;
@@ -3328,6 +3662,14 @@ unsafe fn take_impl_live(
                 &crate::type_bridge_cpp::bool_seq_no_assign_detail(path),
             );
             return;
+        }
+        if data.adopt.is_some() {
+            // A caller reusing a message from an earlier adopted take still
+            // has forgeable sequences pointing into read-only SHM. Release and
+            // empty them before `unflatten` copies into `ros_message`,
+            // otherwise a same-or-smaller array writes into read-only SHM and
+            // faults.
+            data.bridge.release_forgeable_members(ros_message);
         }
         if data.bridge.unflatten(msg.payload(), ros_message) {
             took = true;
@@ -4578,9 +4920,42 @@ unsafe fn take_loaned_impl(
     // budget, or fewer on a pre-existing service created smaller. A take that
     // would hold the last of them as a zero-copy loan is served by copy
     // instead, so retained loans never reach the refusal arms below.
+    //
+    // If the unreturned-loan detector has already cleared `can_loan_messages`,
+    // an in-flight loaned call (e.g. a second MultiThreadedExecutor thread that
+    // read `can_loan_messages == true` before the lock was acquired) must NOT
+    // return `RMW_RET_UNSUPPORTED` (which `rclcpp` turns into `RCLError`):
+    // serve it through the same private-copy path so the transition is
+    // error-free while subsequent executes observe `can_loan_messages == false`
+    // and switch to `rmw_take`.
     let ceiling = RMW_TAKE_LOAN_BORROW_BUDGET.min(inner.subscriber.max_borrowed_samples());
     let held_loans = inner.pending_takes.len();
-    let by_copy = crate::take_gate::loaned_take_serves_copy(held_loans, ceiling);
+    let by_copy = inner.loans_disabled_unreturned
+        || crate::take_gate::loaned_take_serves_copy(held_loans, ceiling);
+    // Forged loaned takes require an active heap hook so `free()`/`realloc()`
+    // on a grown received array is intercepted and stopped before an SHM
+    // address can reach libc `free()`. Without the heap hook, forgeable arrays
+    // are served as private copies instead of forged into read-only SHM.
+    let mut hook_fallback_reason: Option<(&'static str, i32)> = None;
+    let forged_hook = if forged && !by_copy {
+        match crate::heaphook::active_hook() {
+            Some(api) => match crate::adopt_take::ensure_release_callback_installed(&api, true) {
+                Ok(Some(epoch)) => Some((api, epoch)),
+                Ok(None) => {
+                    hook_fallback_reason = Some(("no_live_context", 0));
+                    None
+                }
+                Err(rc) => {
+                    hook_fallback_reason = Some(("set_release_callback_failed", rc));
+                    None
+                }
+            },
+            None => None,
+        }
+    } else {
+        None
+    };
+    let mut serve_by_copy = by_copy || (forged && forged_hook.is_none());
     // A forged take needs its shadow BEFORE the receive: a refusal here
     // consumes NO frame, so the queued frame is served by a later take. A
     // zero-copy take recycles one from the pool; a take served by copy builds
@@ -4592,16 +4967,16 @@ unsafe fn take_loaned_impl(
     let mut shadow = None;
     let mut copy_shadow = None;
     if forged {
-        let acquired = if by_copy {
+        let acquired = if serve_by_copy {
             build_copy_shadow(&data.bridge)
         } else {
             inner.shadows.acquire(&data.bridge)
         };
         match acquired {
-            Ok(s) if by_copy => copy_shadow = Some(s),
+            Ok(s) if serve_by_copy => copy_shadow = Some(s),
             Ok(s) => shadow = Some(s),
             Err(kind) => {
-                let budget = if by_copy {
+                let budget = if serve_by_copy {
                     ceiling
                 } else {
                     inner.shadows.capacity()
@@ -4721,9 +5096,16 @@ unsafe fn take_loaned_impl(
     let seq = header.sequence as u64;
     // Delivery log: the body this take hands out (kept only if it is taken).
     crate::replay::capture_take_body(&owned.payload()[WireHeader::SIZE..], seq as i64, ts as i64);
+    // Deferred hook-registration fallback/recovery metadata so its tracing
+    // reports run inside the `untrack_take`-guarded block below.
+    let mut hook_fallback_report: Option<(&'static str, i32, usize, usize)> = None;
+    let mut hook_registered_clean = false;
     let loaned_ptr: *mut c_void = if let Some(copy_shadow) = copy_shadow {
         match serve_forged_copy(data, &mut inner, owned, copy_shadow) {
-            Some(ptr) => ptr,
+            Some(ptr) => {
+                hook_fallback_report = hook_fallback_reason.map(|(reason, rc)| (reason, rc, 0, 0));
+                ptr
+            }
             None => return RMW_RET_OK,
         }
     } else if let Some(mut shadow) = shadow {
@@ -4770,21 +5152,96 @@ unsafe fn take_loaned_impl(
         } else {
             crate::loan_refusal_latch::report_forge_clean(&data.forge_fallbacks, &data.topic);
         }
-        // Hand-out: the SHADOW is the loaned message. Its forged sequences
-        // alias the held sample, whose SHM mapping is READ-ONLY on the
-        // subscriber side (iceoryx2 opens data segments `AccessMode::Read`):
-        // a caller writing through a forged `data()` faults LOUDLY, never
-        // silently and never into another subscriber's view — the documented
-        // loaned-take contract (message valid until the loan is returned, which
-        // rclcpp before 28.1.23 does right after the callback; read-only). The
-        // shadow's own fields are ordinary heap memory.
-        let ptr = shadow.as_ptr();
-        inner.pending_takes.push(runtime::PendingTake {
-            key: ptr as usize,
-            shadow: Some(shadow),
-            sample: owned,
-        });
-        ptr
+        // Register each forged array range with the active heap hook so a
+        // `free()`/`realloc()` triggered by growing the array is intercepted
+        // and aborts the node naming the topic instead of handing an SHM
+        // address to libc `free()`. Withdrawn unconditionally when the shadow
+        // is un-forged on return or dropped on destroy/error/panic.
+        let mut registration_failure: Option<(&'static str, i32, usize, usize)> = None;
+        let mut registered_any = false;
+        if outcome.forged != 0 {
+            let (api, callback_epoch) =
+                forged_hook.expect("forged zero-copy arm requires an active heap hook");
+            let inner_state = &mut *inner;
+            inner_state.adopt_ranges.clear();
+            data.bridge.forged_entry_ranges(
+                shadow.as_ptr(),
+                outcome.forged,
+                &mut inner_state.adopt_ranges,
+            );
+            let ranges_total = inner_state.adopt_ranges.len();
+            let mut registered_count = 0usize;
+            for &(range_ptr, range_len) in &inner_state.adopt_ranges {
+                let cookie = crate::adopt_take::mint_loaned_range_cookie(&data.loaned_topic_tag);
+                let rc = (api.register_segment)(range_ptr as *mut c_void, range_len, cookie);
+                if rc == crate::heaphook::RC_OK {
+                    shadow.record_registered_range(api, range_ptr, cookie);
+                    registered_count += 1;
+                } else {
+                    crate::adopt_take::reclaim_loaned_range_cookie(cookie);
+                    registration_failure = Some((
+                        "register_segment_failed",
+                        rc,
+                        registered_count,
+                        ranges_total,
+                    ));
+                    break;
+                }
+            }
+            if registration_failure.is_none()
+                && ranges_total > 0
+                && crate::adopt_take::release_callback_epoch() != callback_epoch
+            {
+                registration_failure =
+                    Some(("callback_epoch_changed", 0, registered_count, ranges_total));
+            }
+            registered_any = registration_failure.is_none() && registered_count > 0;
+        }
+        if let Some((reason, rc, registered_before_failure, ranges_total)) = registration_failure {
+            // Withdraw any ranges registered above, un-forge and recycle/retire
+            // the shadow, and fall back to serving this frame as a private copy.
+            inner.shadows.release(shadow);
+            let fallback_shadow = match build_copy_shadow(&data.bridge) {
+                Ok(s) => s,
+                Err(kind) => {
+                    crate::loan_refusal_latch::report_loan_refused(
+                        &data.loan_refusals,
+                        &data.topic,
+                        kind,
+                        held_loans,
+                        0,
+                        ceiling,
+                        "",
+                    );
+                    return RMW_RET_ERROR;
+                }
+            };
+            serve_by_copy = true;
+            match serve_forged_copy(data, &mut inner, owned, fallback_shadow) {
+                Some(ptr) => {
+                    hook_fallback_report =
+                        Some((reason, rc, registered_before_failure, ranges_total));
+                    ptr
+                }
+                None => return RMW_RET_OK,
+            }
+        } else {
+            hook_registered_clean = registered_any;
+            // Hand-out: the SHADOW is the loaned message. Its forged sequences
+            // alias the held sample, whose SHM mapping is READ-ONLY on the
+            // subscriber side (iceoryx2 opens data segments `AccessMode::Read`):
+            // a caller writing through a forged `data()` faults LOUDLY, never
+            // silently and never into another subscriber's view, and growing a
+            // forged array hits the registered heap-hook range and aborts with
+            // the topic named. The shadow's own fields are ordinary heap memory.
+            let ptr = shadow.as_ptr();
+            inner.pending_takes.push(runtime::PendingTake {
+                key: ptr as usize,
+                shadow: Some(shadow),
+                sample: owned,
+            });
+            ptr
+        }
     } else {
         // FIXED shape. Framing gate, BEFORE the pointer escapes. A plain
         // type's frame is EXACTLY WireHeader + fixed section, and its header
@@ -4893,6 +5350,21 @@ unsafe fn take_loaned_impl(
         inner.copy_regime_open = false;
     }
     let served = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
+        if let Some((reason, rc, registered_before_failure, ranges_total)) = hook_fallback_report {
+            crate::loan_refusal_latch::report_loan_hook_fallback(
+                &data.loan_hook_fallbacks,
+                &data.topic,
+                reason,
+                rc,
+                registered_before_failure,
+                ranges_total,
+            );
+        } else if hook_registered_clean {
+            crate::loan_refusal_latch::report_loan_hook_clean(
+                &data.loan_hook_fallbacks,
+                &data.topic,
+            );
+        }
         crate::loan_refusal_latch::report_loan_served(
             &data.loan_refusals,
             &data.topic,
@@ -4916,9 +5388,28 @@ unsafe fn take_loaned_impl(
     if let Err(payload) = served {
         // Dropping the entry releases the borrow (and its shadow), or frees
         // the copy.
-        untrack_take(&mut inner, loaned_ptr as usize, by_copy);
+        untrack_take(&mut inner, loaned_ptr as usize, serve_by_copy);
         std::panic::resume_unwind(payload);
     }
+    // Unreturned-loan detector: track loans handed out vs returned.
+    // Past the bound with zero returns ever observed, clear `can_loan_messages`
+    // so rclcpp switches to the copying take on its next execute, and emit one
+    // warning naming the topic. Already handed-out loans stay valid until the
+    // subscription is destroyed.
+    inner.loans_handed_out = inner.loans_handed_out.saturating_add(1);
+    let disable_loans_now = crate::take_gate::should_disable_unreturned_loans(
+        inner.loans_handed_out,
+        inner.loans_returned,
+        inner.loans_disabled_unreturned,
+    );
+    let unreturned_count = inner.loans_handed_out;
+    if disable_loans_now {
+        inner.loans_disabled_unreturned = true;
+        // Clear `can_loan_messages` so rclcpp re-reads it on its next execute
+        // and switches to the copying take.
+        set_subscription_can_loan_messages(subscription, false);
+    }
+    drop(inner);
     *loaned_message = loaned_ptr;
     *taken = true;
     if !message_info.is_null() {
@@ -4933,6 +5424,19 @@ unsafe fn take_loaned_impl(
         super::stamp_publisher_gid(&mut info, Some(origin));
         info.from_intra_process = false;
         *message_info = info;
+    }
+    if disable_loans_now {
+        let _ = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
+            tracing::warn!(
+                topic = %data.topic,
+                unreturned_loans = unreturned_count,
+                "subscription handed out loaned messages with zero returns ever observed; \
+                 disabling subscription loans and switching to the copying take (already \
+                 handed-out loans stay valid until the subscription is destroyed). Rebuild \
+                 this node against the installed ROS 2 release so its rclcpp deleter \
+                 returns loans"
+            );
+        }));
     }
     RMW_RET_OK
 }
@@ -4996,6 +5500,33 @@ pub unsafe extern "C" fn rmw_take_loaned_message_with_info(
     })
 }
 
+/// Atomically update `rmw_subscription_t::can_loan_messages` so `rclcpp`
+/// observes the change on its next execute without a data race.
+///
+/// ROS 2 C ABI constraint: `rclcpp` re-reads `rmw_subscription_t::can_loan_messages`
+/// via `rcl_subscription_can_loan_messages` on every execute (with no lock on
+/// the C struct field in `rcl`), and throws `RCLError` if
+/// `rmw_take_loaned_message_with_info` returns `RMW_RET_UNSUPPORTED`. Updating
+/// this field atomically is therefore required to switch `rclcpp` cleanly to
+/// the copying take (and back on large-cache recovery).
+///
+/// # Safety
+/// `subscription` must point to a live `rmw_subscription_t` heap-allocated by
+/// `rmw_create_subscription`.
+unsafe fn set_subscription_can_loan_messages(
+    subscription: *const ffi::rmw_subscription_t,
+    value: bool,
+) {
+    const _: () = assert!(
+        std::mem::size_of::<bool>() == std::mem::size_of::<std::sync::atomic::AtomicBool>()
+            && std::mem::align_of::<bool>()
+                == std::mem::align_of::<std::sync::atomic::AtomicBool>()
+    );
+    let flag_ptr = std::ptr::addr_of!((*subscription).can_loan_messages)
+        as *const std::sync::atomic::AtomicBool;
+    (*flag_ptr).store(value, Ordering::Release);
+}
+
 /// Return a loaned take — pop the held sample by its loaned pointer
 /// and drop it, releasing the iceoryx2 borrow (the publisher-pool slot and
 /// the `subscriber_max_borrowed_samples` unit). A take served by copy is
@@ -5030,6 +5561,16 @@ pub unsafe extern "C" fn rmw_return_loaned_message_from_subscription(
         };
         if let Some(pos) = inner.pending_takes.iter().position(|t| t.key == key) {
             let runtime::PendingTake { shadow, sample, .. } = inner.pending_takes.swap_remove(pos);
+            inner.loans_returned = inner.loans_returned.saturating_add(1);
+            // A consumer that fills a large cache (e.g. > 128 messages) before
+            // its first eviction returns a loan here; re-enable subscription
+            // loans (and adopt-take) seamlessly now that returns are proven.
+            if inner.loans_disabled_unreturned {
+                inner.loans_disabled_unreturned = false;
+                if data.loans_offered_at_create {
+                    set_subscription_can_loan_messages(subscription, true);
+                }
+            }
             // Ordering, load-bearing: the shadow is
             // UN-FORGED (inside `release`) and back in the pool BEFORE
             // the sample's SHM borrow is released: nothing in the rmw
@@ -5044,6 +5585,13 @@ pub unsafe extern "C" fn rmw_return_loaned_message_from_subscription(
         // (a forged type's through its typesupport `fini`).
         match inner.copied_takes.iter().position(|c| c.key() == key) {
             Some(pos) => {
+                inner.loans_returned = inner.loans_returned.saturating_add(1);
+                if inner.loans_disabled_unreturned {
+                    inner.loans_disabled_unreturned = false;
+                    if data.loans_offered_at_create {
+                        set_subscription_can_loan_messages(subscription, true);
+                    }
+                }
                 drop(inner.copied_takes.swap_remove(pos));
                 RMW_RET_OK
             }
@@ -5106,11 +5654,22 @@ pub unsafe extern "C" fn rmw_subscription_get_actual_qos(
     subscription: *const ffi::rmw_subscription_t,
     qos: *mut ffi::rmw_qos_profile_t,
 ) -> rmw_ret_t {
-    if subscription.is_null() || qos.is_null() {
-        return RMW_RET_INVALID_ARGUMENT;
-    }
-    *qos = default_actual_qos();
-    RMW_RET_OK
+    ffi::ffi_guard(RMW_RET_ERROR, || {
+        if subscription.is_null() || qos.is_null() {
+            return RMW_RET_INVALID_ARGUMENT;
+        }
+        if !ffi::is_our_identifier((*subscription).implementation_identifier) {
+            return ffi::RMW_RET_INCORRECT_RMW_IMPLEMENTATION;
+        }
+        let Some(data) = (*subscription).data.cast::<SubscriptionData>().as_ref() else {
+            return RMW_RET_INVALID_ARGUMENT;
+        };
+        *qos = ffi::rmw_qos_profile_t {
+            depth: data.provisioned_depth,
+            ..default_actual_qos()
+        };
+        RMW_RET_OK
+    })
 }
 
 // Content-filtered topics arrived with Humble: on an older distro
@@ -5620,6 +6179,83 @@ mod slice_ceiling_tests {
         );
         assert_eq!(slice_len_with_overrides(&colons, &narrowed).get(), 1024);
     }
+
+    /// A type newly listed in the slice ceiling table keeps history 12,
+    /// also when a CERULION_RMW_SLICE_CEILING entry names it.
+    #[test]
+    fn a_newly_listed_type_keeps_history_12_with_or_without_an_override() {
+        let log = variable_bridge("rcl_interfaces__msg", "Log");
+        let none = SliceCeilingOverrides::default();
+        assert_eq!(
+            ros_topic_history_depth_for_type(&log, slice_len_with_overrides(&log, &none)),
+            12,
+            "rcl_interfaces/Log without an override keeps history 12"
+        );
+        let one_mib = SliceCeilingOverrides::parse("rcl_interfaces/Log:1048576");
+        assert_eq!(
+            ros_topic_history_depth_for_type(&log, slice_len_with_overrides(&log, &one_mib)),
+            12,
+            "rcl_interfaces/Log with a 1 MiB override still keeps history 12"
+        );
+        let two_mib = SliceCeilingOverrides::parse("rcl_interfaces/Log:2097152");
+        assert_eq!(
+            ros_topic_history_depth_for_type(&log, slice_len_with_overrides(&log, &two_mib)),
+            12,
+            "rcl_interfaces/Log with a 2 MiB override still keeps history 12"
+        );
+        let big = SliceCeilingOverrides::parse("rcl_interfaces/Log:134217728");
+        assert_eq!(
+            ros_topic_history_depth_for_type(&log, slice_len_with_overrides(&log, &big)),
+            12,
+            "a 128 MiB override keeps history 12"
+        );
+    }
+
+    /// With an override naming it, every newly listed type keeps history
+    /// 12, so a transient-local publisher of an override process asks for
+    /// the buffer ceiling 16 that processes without the override created.
+    #[test]
+    fn every_newly_listed_type_keeps_history_12_under_an_override() {
+        for name in NEWLY_LISTED_LARGE_SLICE_HISTORY_TYPES {
+            let (pkg, ty) = name.split_once('/').expect("pkg/Type");
+            let bridge = variable_bridge(&format!("{pkg}__msg"), ty);
+            let overrides = SliceCeilingOverrides::parse(&format!("{name}:2097152"));
+            let slice_len = slice_len_with_overrides(&bridge, &overrides);
+            assert_eq!(
+                slice_len.get(),
+                2 * 1024 * 1024,
+                "override for {name} applies"
+            );
+            assert_eq!(
+                ros_topic_history_depth_for_type(&bridge, slice_len),
+                12,
+                "{name} keeps history 12 under an override"
+            );
+        }
+    }
+
+    /// Every type in the newly listed history list keeps 12; a type that is
+    /// not in the list keeps the slice-size rule.
+    #[test]
+    fn every_newly_listed_type_keeps_history_12_and_other_types_follow_slice_size() {
+        assert_eq!(NEWLY_LISTED_LARGE_SLICE_HISTORY_TYPES.len(), 18);
+        for name in NEWLY_LISTED_LARGE_SLICE_HISTORY_TYPES {
+            let (pkg, ty) = name.split_once('/').expect("pkg/Type");
+            let bridge = variable_bridge(&format!("{pkg}__msg"), ty);
+            assert_eq!(bridge.qualified_name(), *name);
+            assert_eq!(
+                ros_topic_history_depth_for_type(&bridge, MaxSliceLen::const_new(16 * 1024)),
+                12,
+                "{name} keeps history 12"
+            );
+        }
+        let string = variable_bridge("std_msgs__msg", "String");
+        assert_eq!(
+            ros_topic_history_depth_for_type(&string, MaxSliceLen::const_new(4 * 1024 * 1024)),
+            16,
+            "std_msgs/String was listed before and keeps history 16"
+        );
+    }
 }
 
 /// The durability resolvers against hand-written verdicts: BEST_AVAILABLE by
@@ -5765,6 +6401,52 @@ mod transient_local_history_tests {
         assert!(!depth_sets_history(KEEP_ALL));
         for policy in [KEEP_LAST, SYSTEM_DEFAULT, UNKNOWN, 99] {
             assert!(depth_sets_history(policy), "{policy}");
+        }
+    }
+}
+
+/// The publisher reliability resolver against hand-written verdicts:
+/// BEST_EFFORT stays BEST_EFFORT, and every other value (RELIABLE,
+/// SYSTEM_DEFAULT, BEST_AVAILABLE on Iron+, UNKNOWN, or out-of-range) resolves
+/// to RELIABLE.
+#[cfg(test)]
+mod reliability_resolution_tests {
+    use super::*;
+
+    const SYSTEM_DEFAULT: u32 = ffi::RMW_QOS_POLICY_RELIABILITY_SYSTEM_DEFAULT;
+    const RELIABLE: u32 = ffi::RMW_QOS_POLICY_RELIABILITY_RELIABLE;
+    const BEST_EFFORT: u32 = ffi::RMW_QOS_POLICY_RELIABILITY_BEST_EFFORT;
+    const UNKNOWN: u32 = ffi::RMW_QOS_POLICY_RELIABILITY_UNKNOWN;
+
+    #[test]
+    fn best_effort_resolves_to_best_effort_and_others_resolve_to_reliable() {
+        assert_eq!(resolve_publisher_reliability(BEST_EFFORT), BEST_EFFORT);
+        for requested in [RELIABLE, SYSTEM_DEFAULT, UNKNOWN, 99, u32::MAX] {
+            assert_eq!(
+                resolve_publisher_reliability(requested),
+                RELIABLE,
+                "requested {requested}"
+            );
+        }
+    }
+
+    #[cfg(cerulion_has_durability_best_available)]
+    #[test]
+    fn best_available_publisher_reliability_resolves_to_reliable() {
+        assert_eq!(ffi::RMW_QOS_POLICY_RELIABILITY_BEST_AVAILABLE, 4);
+        assert_eq!(
+            resolve_publisher_reliability(ffi::RMW_QOS_POLICY_RELIABILITY_BEST_AVAILABLE),
+            RELIABLE
+        );
+    }
+
+    #[test]
+    fn publisher_reliability_resolution_is_deterministic() {
+        for requested in [SYSTEM_DEFAULT, RELIABLE, BEST_EFFORT, UNKNOWN] {
+            let first = resolve_publisher_reliability(requested);
+            for _ in 0..3 {
+                assert_eq!(resolve_publisher_reliability(requested), first);
+            }
         }
     }
 }

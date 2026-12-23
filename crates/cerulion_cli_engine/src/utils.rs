@@ -75,7 +75,15 @@ pub fn validate_python_identifier(name: &str) -> CliResult<()> {
     }
     const RESERVED: &[&str] = &[
         "now_ns",
+        "virt_ns",
+        "ext_ns",
+        "real_ns",
+        "publish",
+        "capture_state",
+        "restore_state",
+        "external_source",
         "request_shutdown",
+        "raw_ingress",
         "env",
         "loan",
         "tick",
@@ -93,6 +101,13 @@ pub fn validate_python_identifier(name: &str) -> CliResult<()> {
         )));
     }
     Ok(())
+}
+
+pub(crate) fn isolated_python(python: &std::path::Path, script: &str) -> std::process::Command {
+    let mut command = std::process::Command::new(python);
+    // Keep node-local files and installed startup hooks off the stdlib path.
+    command.args(["-I", "-S", "-B", "-c", script]);
+    command
 }
 
 #[cfg(test)]
@@ -162,7 +177,13 @@ mod tests {
             let err = validate_python_identifier(name).unwrap_err();
             assert!(err.to_string().contains("is a Python keyword"));
         }
-        for name in ["loan", "tick"] {
+        for name in [
+            "loan",
+            "tick",
+            "raw_ingress",
+            "external_source",
+            "capture_state",
+        ] {
             let err = validate_python_identifier(name).unwrap_err();
             assert!(err
                 .to_string()

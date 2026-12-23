@@ -43,28 +43,21 @@
 //! that target directory and runs `cargo clean -p` on both crates first, so
 //! every library it inspects was built by this run.
 //!
-//! Each build is `cargo build --workspace` with one of the two crates
-//! excluded. The other crates then resolve with the features of a plain
-//! `cargo build --workspace`, which CI runs before this test, so only
-//! workspace crates compile: the two fixtures, any workspace binary CI's Linux
-//! test job has deleted from `target/debug/deps` to reclaim disk, and any
-//! workspace cdylib an earlier step rebuilt under the same file name with other
-//! features. A `-p` build of the app alone resolves its dependencies' features
-//! differently and compiles over a hundred of them again, and a `--lib` build gives the workspace's cdylib
-//! members a different profile and compiles those again. Excluding the node
-//! leaves it built only as the app's dependency, without its default features;
-//! excluding the app builds the node with them.
+//! Each build compiles the fixture under test anchored with
+//! `-p cerulion_cli_engine --test node_links_as_library_test`, matching the
+//! test binary's Cargo feature graph so already-built core and third-party
+//! artifacts stay fresh while only the cleaned fixture crates recompile.
+//! Building the app fixture leaves the node built only as the app's
+//! dependency, without its default features (`cdylib` off); building the node
+//! fixture builds it with its default features (`cdylib` on).
 //!
-//! CI runs this test through the build-once runner
-//! (`tools/scripts/ci_built_tests.py`), whose audit fails the job on any unit
-//! that compiles outside a step declared to it. Where the runner keeps CI
-//! state for the job (`$RUNNER_TEMP/ci-built-tests/groups.json`), each fixture
-//! build here runs as a runner `phase`, so the audit counts its compiles as
-//! this test's, and cargo reports what each build compiled as JSON. The test
-//! then requires the fixture it cleaned among those compiles, so the report is
-//! known to have arrived, and fails if any crate from outside the workspace
-//! compiled, since the leg's workspace build had built them all. Elsewhere
-//! cargo runs directly.
+//! When invoked under the build-once runner (`tools/scripts/ci_built_tests.py`,
+//! detected by `$RUNNER_TEMP/ci-built-tests/groups.json`), each fixture build
+//! runs as a runner `phase` so the audit counts its compiles as this test's,
+//! and `check_compiled` requires the fixture it cleaned among those compiles
+//! with no outside-workspace crate compiled. In standalone sharded CI jobs and
+//! local runs cargo runs directly, while every symbol and execution assertion
+//! runs unconditionally.
 //!
 //! Host only. Without a workspace build in `target/`, the first run builds the
 //! workspace.
@@ -506,10 +499,25 @@ fn a_generated_node_links_into_an_app_library_without_its_c_exports() {
     }
 
     // The app side: the node as a library, its exports compiled out.
+    // Anchoring `-p cerulion_cli_engine --test node_links_as_library_test`
+    // matches the test binary's already-built Cargo feature graph so only the
+    // cleaned fixture packages recompile.
     let built = run_ok(
         cargo(
             Some("node-links app"),
-            &["build", "--locked", "--workspace", "--exclude", NODE],
+            &[
+                "build",
+                "--locked",
+                "-p",
+                APP,
+                "-p",
+                "cerulion_cli_engine",
+                "--bin",
+                APP,
+                "--lib",
+                "--test",
+                "node_links_as_library_test",
+            ],
         ),
         "cargo build the app fixture",
     );
@@ -539,7 +547,17 @@ fn a_generated_node_links_into_an_app_library_without_its_c_exports() {
     let built = run_ok(
         cargo(
             Some("node-links node"),
-            &["build", "--locked", "--workspace", "--exclude", APP],
+            &[
+                "build",
+                "--locked",
+                "-p",
+                NODE,
+                "-p",
+                "cerulion_cli_engine",
+                "--lib",
+                "--test",
+                "node_links_as_library_test",
+            ],
         ),
         "cargo build the node fixture",
     );

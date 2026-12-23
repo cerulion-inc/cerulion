@@ -11,7 +11,7 @@
 
 use std::sync::atomic::{AtomicU64, Ordering};
 use std::sync::Arc;
-use std::time::{SystemTime, UNIX_EPOCH};
+use std::time::{Instant, SystemTime, UNIX_EPOCH};
 
 /// A trusted time source. Cloneable; a [`RemotedClock::Fixed`] clone shares the
 /// same advanceable instant (so a test can move the clock forward mid-ceremony).
@@ -63,6 +63,74 @@ impl RemotedClock {
     pub fn set(&self, now_ns: u64) {
         if let RemotedClock::Fixed(a) = self {
             a.store(now_ns, Ordering::SeqCst);
+        }
+    }
+}
+
+/// A trusted monotonic time source for control-lease age, renewal, and deadman
+/// expiry. Unlike [`RemotedClock`], monotonic time never jumps forward or
+/// backward on NTP or manual wall-clock adjustments.
+#[derive(Clone)]
+pub enum MonotonicClock {
+    /// Process-anchored monotonic clock backed by [`Instant`]. Production.
+    System(Arc<Instant>),
+    /// A fixed, advanceable monotonic clock (tests only).
+    Fixed(Arc<AtomicU64>),
+}
+
+impl std::fmt::Debug for MonotonicClock {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        match self {
+            MonotonicClock::System(_) => f.write_str("MonotonicClock::System"),
+            MonotonicClock::Fixed(a) => {
+                write!(f, "MonotonicClock::Fixed({})", a.load(Ordering::SeqCst))
+            }
+        }
+    }
+}
+
+impl MonotonicClock {
+    /// A production monotonic clock anchored at creation time.
+    pub fn system() -> Self {
+        MonotonicClock::System(Arc::new(Instant::now()))
+    }
+
+    /// A fixed monotonic clock pinned at `now_ns` (tests).
+    pub fn fixed(now_ns: u64) -> Self {
+        MonotonicClock::Fixed(Arc::new(AtomicU64::new(now_ns)))
+    }
+
+    /// Monotonic nanoseconds elapsed since the clock's anchor.
+    pub fn now_ns(&self) -> u64 {
+        match self {
+            MonotonicClock::System(origin) => {
+                u64::try_from(origin.elapsed().as_nanos()).unwrap_or(u64::MAX)
+            }
+            MonotonicClock::Fixed(a) => a.load(Ordering::SeqCst),
+        }
+    }
+
+    /// Set a [`MonotonicClock::Fixed`] clock to `now_ns` (tests). A no-op on
+    /// [`MonotonicClock::System`].
+    pub fn set(&self, now_ns: u64) {
+        if let MonotonicClock::Fixed(a) = self {
+            a.store(now_ns, Ordering::SeqCst);
+        }
+    }
+
+    /// Advance a [`MonotonicClock::Fixed`] clock by `delta_ns` (tests). A
+    /// no-op on [`MonotonicClock::System`].
+    pub fn advance(&self, delta_ns: u64) {
+        if let MonotonicClock::Fixed(a) = self {
+            let mut cur = a.load(Ordering::SeqCst);
+            while let Err(next) = a.compare_exchange_weak(
+                cur,
+                cur.saturating_add(delta_ns),
+                Ordering::SeqCst,
+                Ordering::SeqCst,
+            ) {
+                cur = next;
+            }
         }
     }
 }

@@ -91,6 +91,10 @@ pub struct Receipt {
     pub args_digest: String,
     /// The invocation outcome.
     pub outcome: ReceiptOutcome,
+    /// Optional monotonic fencing token of the control lease under which the
+    /// call ran. Omitted when absent so pre-existing logs verify unchanged.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub fencing_token: Option<u64>,
     /// The previous entry's `entry_hash` (or [`GENESIS_HASH`] for seq 0).
     pub prev_hash: String,
     /// This entry's hash over all the fields above.
@@ -138,9 +142,10 @@ pub fn args_digest(args: &serde_json::Value) -> String {
     sha256_hex(&canonical_json_bytes(args))
 }
 
-/// Compute the entry hash over an entry's fields. Pure and injection-safe: the
-/// preimage is canonical JSON of a struct, not a delimited string, so a `|`
-/// (or any byte) inside `caller`/`verb` cannot forge a different field split.
+/// Compute the entry hash over an entry's fields (without a fencing token).
+/// Pure and injection-safe: the preimage is canonical JSON of a struct, not a
+/// delimited string, so a `|` (or any byte) inside `caller`/`verb` cannot forge
+/// a different field split.
 pub fn compute_entry_hash(
     prev_hash: &str,
     seq: u64,
@@ -150,7 +155,33 @@ pub fn compute_entry_hash(
     args_digest: &str,
     outcome: &ReceiptOutcome,
 ) -> String {
-    let preimage = serde_json::json!({
+    compute_entry_hash_with_fencing_token(
+        prev_hash,
+        seq,
+        timestamp_ns,
+        caller,
+        verb,
+        args_digest,
+        outcome,
+        None,
+    )
+}
+
+/// Compute the entry hash over an entry's fields including an optional control
+/// lease `fencing_token`. When `fencing_token` is `None`, the preimage is
+/// byte-identical to [`compute_entry_hash`], keeping pre-existing logs valid.
+#[allow(clippy::too_many_arguments)]
+pub fn compute_entry_hash_with_fencing_token(
+    prev_hash: &str,
+    seq: u64,
+    timestamp_ns: u64,
+    caller: &str,
+    verb: &str,
+    args_digest: &str,
+    outcome: &ReceiptOutcome,
+    fencing_token: Option<u64>,
+) -> String {
+    let mut preimage = serde_json::json!({
         "prev_hash": prev_hash,
         "seq": seq,
         "timestamp_ns": timestamp_ns,
@@ -159,6 +190,9 @@ pub fn compute_entry_hash(
         "args_digest": args_digest,
         "outcome": outcome.hash_tag(),
     });
+    if let (Some(token), Some(obj)) = (fencing_token, preimage.as_object_mut()) {
+        obj.insert("fencing_token".to_string(), serde_json::Value::from(token));
+    }
     sha256_hex(&canonical_json_bytes(&preimage))
 }
 
@@ -167,7 +201,7 @@ pub fn compute_entry_hash(
 /// [`ChainError`] found, or `Ok(())` for an intact chain (empty is intact).
 ///
 /// A boundary-truncated log (a valid PREFIX of a longer chain, cut at a line
-/// boundary) verifies as that prefix — the returned `Ok(())` covers exactly the
+/// boundary) verifies as that prefix; the returned `Ok(())` covers exactly the
 /// entries passed, so a shorter slice is a shorter-but-valid chain, not a
 /// tamper. Callers that need the full history across rotations concatenate the
 /// rotated files' entries before verifying.
@@ -181,7 +215,7 @@ pub fn verify_chain(entries: &[Receipt]) -> Result<(), ChainError> {
                 found_prev: r.prev_hash.clone(),
             });
         }
-        let recomputed = compute_entry_hash(
+        let recomputed = compute_entry_hash_with_fencing_token(
             &r.prev_hash,
             r.seq,
             r.timestamp_ns,
@@ -189,6 +223,7 @@ pub fn verify_chain(entries: &[Receipt]) -> Result<(), ChainError> {
             &r.verb,
             &r.args_digest,
             &r.outcome,
+            r.fencing_token,
         );
         if recomputed != r.entry_hash {
             return Err(ChainError::Tampered { index });
@@ -338,7 +373,28 @@ impl ReceiptLog {
         args_digest: &str,
         outcome: ReceiptOutcome,
     ) -> CerudResult<Receipt> {
-        self.record_at(caller, verb, args_digest, outcome, now_ns())
+        self.record_at_with_fencing_token(caller, verb, args_digest, outcome, now_ns(), None)
+    }
+
+    /// Append a receipt carrying an optional control-lease `fencing_token`,
+    /// stamping the current wall-clock time. Durable (`sync_data`) before
+    /// returning.
+    pub fn record_with_fencing_token(
+        &mut self,
+        caller: &str,
+        verb: &str,
+        args_digest: &str,
+        outcome: ReceiptOutcome,
+        fencing_token: Option<u64>,
+    ) -> CerudResult<Receipt> {
+        self.record_at_with_fencing_token(
+            caller,
+            verb,
+            args_digest,
+            outcome,
+            now_ns(),
+            fencing_token,
+        )
     }
 
     /// Append with an explicit timestamp (deterministic; used by tests).
@@ -350,6 +406,19 @@ impl ReceiptLog {
         outcome: ReceiptOutcome,
         timestamp_ns: u64,
     ) -> CerudResult<Receipt> {
+        self.record_at_with_fencing_token(caller, verb, args_digest, outcome, timestamp_ns, None)
+    }
+
+    /// Append with an explicit timestamp and optional `fencing_token`.
+    pub fn record_at_with_fencing_token(
+        &mut self,
+        caller: &str,
+        verb: &str,
+        args_digest: &str,
+        outcome: ReceiptOutcome,
+        timestamp_ns: u64,
+        fencing_token: Option<u64>,
+    ) -> CerudResult<Receipt> {
         if self.fail_next_record {
             self.fail_next_record = false;
             return Err(CerudError::Receipt(
@@ -357,7 +426,14 @@ impl ReceiptLog {
             ));
         }
         self.maybe_rotate()?; // may append an anchor first, updating prev/seq
-        let entry = self.build_entry(caller, verb, args_digest, outcome, timestamp_ns);
+        let entry = self.build_entry(
+            caller,
+            verb,
+            args_digest,
+            outcome,
+            timestamp_ns,
+            fencing_token,
+        );
         self.write_entry(&entry)?;
         Ok(entry)
     }
@@ -374,9 +450,10 @@ impl ReceiptLog {
         args_digest: &str,
         outcome: ReceiptOutcome,
         timestamp_ns: u64,
+        fencing_token: Option<u64>,
     ) -> Receipt {
         let seq = self.next_seq;
-        let entry_hash = compute_entry_hash(
+        let entry_hash = compute_entry_hash_with_fencing_token(
             &self.prev_hash,
             seq,
             timestamp_ns,
@@ -384,6 +461,7 @@ impl ReceiptLog {
             verb,
             args_digest,
             &outcome,
+            fencing_token,
         );
         Receipt {
             seq,
@@ -392,6 +470,7 @@ impl ReceiptLog {
             verb: verb.to_string(),
             args_digest: args_digest.to_string(),
             outcome,
+            fencing_token,
             prev_hash: self.prev_hash.clone(),
             entry_hash,
         }
@@ -488,6 +567,7 @@ impl ReceiptLog {
             &anchor_digest,
             ReceiptOutcome::Ok,
             now_ns(),
+            None,
         );
         self.write_entry(&anchor)?;
         tracing::info!(
@@ -634,7 +714,7 @@ fn fragment_is_sealed_entry(fragment: &[u8], prior_hash: &str) -> bool {
     let Ok(r) = serde_json::from_str::<Receipt>(text) else {
         return false;
     };
-    let recomputed = compute_entry_hash(
+    let recomputed = compute_entry_hash_with_fencing_token(
         &r.prev_hash,
         r.seq,
         r.timestamp_ns,
@@ -642,6 +722,7 @@ fn fragment_is_sealed_entry(fragment: &[u8], prior_hash: &str) -> bool {
         &r.verb,
         &r.args_digest,
         &r.outcome,
+        r.fencing_token,
     );
     recomputed == r.entry_hash && r.prev_hash == prior_hash
 }

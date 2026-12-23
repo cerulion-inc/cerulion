@@ -116,7 +116,7 @@ fn pk(k: &SigningKey) -> PublicKey {
 fn wide() -> Validity {
     Validity {
         not_before_ns: 0,
-        not_after_ns: 100_000_000_000_000,
+        not_after_ns: u64::MAX,
     }
 }
 fn viewer_scope() -> Scope {
@@ -198,6 +198,9 @@ fn epoch_signed_by(
         version: FORMAT_VERSION,
         robot,
         epoch: n,
+        min_robot_epoch: 0,
+        pruned_before_ns: 0,
+        device_pruned_before_ns: 0,
         revoked_accounts: accounts,
         revoked_devices: devices,
         issued_at_ns: ISSUED,

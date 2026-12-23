@@ -45,6 +45,7 @@ crashed() {
 # The positive control every rmw library defines: without it an empty, truncated or unreadable
 # symbol table would satisfy a "none of these are present" check for free.
 NM_CONTROL_SYMBOL="rmw_init"
+NM_STATE_HOOKS="cerulion_rmw_register_state_hooks cerulion_rmw_unregister_state_hooks"
 
 # defined_symbols <nm output>: the defined symbol NAMES, one per line, sorted and unique.
 # `nm -D --defined-only` prints "<address> <type> <name>" and has already dropped the undefined
@@ -62,10 +63,12 @@ symbol_audit() {
     local nm_out="$1" absent_list="$2"
     local defined bad=0 s
     defined="$(defined_symbols "$nm_out")"
-    if ! printf '%s\n' "$defined" | grep -qx -- "$NM_CONTROL_SYMBOL"; then
-        echo "SYMBOL AUDIT FAIL: the control symbol $NM_CONTROL_SYMBOL is NOT defined, so an empty or unreadable symbol table cannot pass by default"
-        return 1
-    fi
+    for s in "$NM_CONTROL_SYMBOL" $NM_STATE_HOOKS; do
+        if ! grep -Fxq -- "$s" <<< "$defined"; then
+            echo "SYMBOL AUDIT FAIL: required export $s is missing"
+            return 1
+        fi
+    done
     # shellcheck disable=SC2086  # the list is deliberately word-split into symbol names
     for s in $absent_list; do
         if printf '%s\n' "$defined" | grep -qx -- "$s"; then
