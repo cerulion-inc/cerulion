@@ -1280,7 +1280,7 @@ impl BagReader {
         let topic_by_id: BTreeMap<u16, &str> =
             chans.iter().map(|c| (c.id, c.topic.as_str())).collect();
         let topic_of = |id: u16| topic_by_id.get(&id).copied().unwrap_or("<unknown>");
-        let prior_misses = self.hash_remap_misses.load(Ordering::Relaxed) > 0;
+        let prior_misses = self.hash_remap_misses.load(Ordering::Acquire) > 0;
         let mut notes = LegacyBuildNotes::new(prior_misses, &built, &topic_by_id);
         if !built.channels.is_empty() {
             let grow = WireHeader::SIZE - V1_HEADER_SIZE;
@@ -1396,7 +1396,9 @@ impl BagReader {
         // observing `self.legacy.get()` sees the committed counts. Normal bags
         // and small miss bursts publish directly from the bounded note buffer;
         // only an overflowed buffer falls back to the replay walk.
-        if notes.is_overflowed() {
+        let stale_prior_misses =
+            !prior_misses && self.hash_remap_misses.load(Ordering::Acquire) > 0;
+        if notes.is_overflowed() || stale_prior_misses {
             self.publish_legacy_build_checks(&built)?;
         } else {
             for note in notes.entries {
@@ -1518,7 +1520,7 @@ impl BagReader {
 
     // hot-path-alloc-ok-fn: recording read path, cold, once per unmatched frame.
     fn note_hash_remap_miss(&self, topic: &str, miss: &HashRemapMiss) {
-        self.hash_remap_misses.fetch_add(1, Ordering::Relaxed);
+        self.hash_remap_misses.fetch_add(1, Ordering::Release);
         let decision = self
             .hash_remap_latches
             .lock()

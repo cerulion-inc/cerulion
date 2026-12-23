@@ -1225,9 +1225,14 @@ fn in_cap_and_overflow_fallback_produce_identical_counters_and_events() {
             cycles - 1,
             "{label} changed-hash recovery lines (decade 10 regime has 0 suppressed)"
         );
+        let expected_suppressed =
+            if tracing::level_filters::STATIC_MAX_LEVEL >= tracing::Level::DEBUG {
+                cycles - 1
+            } else {
+                0
+            };
         assert_eq!(
-            suppressed,
-            cycles - 1,
+            suppressed, expected_suppressed,
             "{label} changed-hash suppressed debug lines"
         );
 
@@ -1280,12 +1285,18 @@ fn cap_boundary_64_and_65_misses_match_events_and_carry_limiter_state() {
 
     let events_64 = build_and_walk(64);
     let events_65 = build_and_walk(65);
-    assert_eq!(events_64.len(), 64);
-    assert_eq!(events_65.len(), 65);
+    if tracing::level_filters::STATIC_MAX_LEVEL >= tracing::Level::DEBUG {
+        assert_eq!(events_64.len(), 64);
+        assert_eq!(events_65.len(), 65);
+    } else {
+        // Under release_max_level_info, only the loud head + decade 10 WARN emit.
+        assert_eq!(events_64.len(), 2);
+        assert_eq!(events_65.len(), 2);
+    }
     assert_eq!(
-        &events_65[..64],
+        &events_65[..events_64.len()],
         &events_64[..],
-        "first 64 events must be identical across in-cap (64) and overflow (65) paths"
+        "visible events must be identical across in-cap (64) and overflow (65) paths"
     );
 }
 
@@ -1303,7 +1314,13 @@ fn prior_stream_miss_recovered_by_in_cap_first_walk_emits_recovery() {
     let stream_events = hash_check_events(captured_events(|| {
         assert_eq!(streamed(&r).len(), 2);
     }));
-    assert_eq!(stream_events.len(), 2);
+    let expected_stream_events =
+        if tracing::level_filters::STATIC_MAX_LEVEL >= tracing::Level::DEBUG {
+            2
+        } else {
+            1
+        };
+    assert_eq!(stream_events.len(), expected_stream_events);
     assert_eq!(r.hash_remap_miss_count(), 2);
 
     // Now test a bag with 2 stray frames + 1 valid frame: stream opens and closes,

@@ -6,8 +6,9 @@
 //! Timing mode (default, 200k frames, 15 runs x 3 sessions):
 //!   cargo bench -p cerulion_bag --bench legacy_first_walk -- --frames 200000 --runs 15 --sessions 3
 //!
-//! RSS mode (1M frames, run one case per process under `/usr/bin/time -l`):
-//!   cargo bench -p cerulion_bag --bench legacy_first_walk -- --rss-case adversarial_alternating --frames 1000000
+//! RSS mode (1M frames, generate fixture first, then open with `BagReader::open` in a fresh process):
+//!   cargo bench -p cerulion_bag --bench legacy_first_walk -- --write-fixture /tmp/bag.mcap --rss-case adversarial_alternating --frames 1000000
+//!   /usr/bin/time -l target/release/deps/legacy_first_walk-* --rss-file /tmp/bag.mcap --rss-case adversarial_alternating --frames 1000000
 
 #![allow(
     clippy::print_stdout,
@@ -114,13 +115,12 @@ fn remap_table() -> HashRemap {
     t
 }
 
-fn run_once(
+fn run_reader(
     case: &str,
-    bytes: &[u8],
+    reader: BagReader,
     install_remap: bool,
     expected_frames: usize,
 ) -> (f64, u64, u64) {
-    let reader = BagReader::from_bytes(bytes.to_vec());
     if install_remap {
         reader
             .install_hash_remap(remap_table())
@@ -170,6 +170,26 @@ fn run_once(
         reader.hash_remap_miss_count(),
         reader.legacy_passthrough_count(),
     )
+}
+
+fn run_once(
+    case: &str,
+    bytes: &[u8],
+    install_remap: bool,
+    expected_frames: usize,
+) -> (f64, u64, u64) {
+    let reader = BagReader::from_bytes(bytes.to_vec());
+    run_reader(case, reader, install_remap, expected_frames)
+}
+
+fn case_meta(name: &str, frames: usize) -> (bool, u64) {
+    match name {
+        "current" | "v1" => (false, 0),
+        "changed_hash" | "kept_hash" => (true, 0),
+        "adversarial_alternating" => (true, frames as u64),
+        "adversarial_cycles" => (true, (0..frames).filter(|i| i % 3 != 2).count() as u64),
+        other => panic!("unknown case: {other}"),
+    }
 }
 
 fn median(samples: &mut [f64]) -> f64 {
@@ -316,6 +336,30 @@ fn main() {
     let args: Vec<String> = std::env::args_os()
         .map(|a| a.to_string_lossy().into_owned())
         .collect();
+    if let Some(path) = parse_arg_str(&args, "--write-fixture") {
+        let case = parse_arg_str(&args, "--rss-case").expect("--write-fixture requires --rss-case");
+        let frames = parse_arg_usize(&args, "--frames", 1_000_000);
+        let (bytes, _, _) = build_case(case, frames);
+        std::fs::write(path, &bytes).expect("write fixture bag");
+        println!(
+            "wrote_fixture={path} case={case} frames={frames} bytes={}",
+            bytes.len()
+        );
+        return;
+    }
+
+    if let Some(path) = parse_arg_str(&args, "--rss-file") {
+        let case = parse_arg_str(&args, "--rss-case").expect("--rss-file requires --rss-case");
+        let frames = parse_arg_usize(&args, "--frames", 1_000_000);
+        let (install_remap, expected_misses) = case_meta(case, frames);
+        let reader = BagReader::open(path).expect("open fixture bag");
+        let (ms, misses, passthrough) = run_reader(case, reader, install_remap, frames);
+        assert_eq!(misses, expected_misses, "{case}: miss count mismatch");
+        assert_eq!(passthrough, 0, "{case}: unexpected passthrough");
+        println!("rss_case={case} frames={frames} elapsed_ms={ms:.2} misses={misses}");
+        return;
+    }
+
     if let Some(case) = parse_arg_str(&args, "--rss-case") {
         let frames = parse_arg_usize(&args, "--frames", 1_000_000);
         let (bytes, install_remap, expected_misses) = build_case(case, frames);
