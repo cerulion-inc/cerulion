@@ -650,8 +650,12 @@ registered with, or `BagError` names both hashes. A topic that is unregistered,
 or reserved (`__cerulion/`), raises `BagError` and writes nothing.
 `write_metadata()` and `write_attachment()` add MCAP records, `flush()` ends the
 open chunk so what was written survives a crash, `finalize()` writes the summary
-and `abandon()` closes the file without one. As a context manager the writer
-finalizes on a normal exit and abandons on an exception.
+and `abandon()` closes the file without one. Prefer using `BagWriter` in a
+`with` block (or calling `finalize()` explicitly): as a context manager, the
+writer finalizes on a normal exit (raising any finalize error) and abandons on
+an exception. Dropping an open writer without `finalize()` or `abandon()` runs
+a best-effort finalize and emits a `ResourceWarning` (or `RuntimeWarning` if
+finalizing fails).
 
 ```python
 import pathlib

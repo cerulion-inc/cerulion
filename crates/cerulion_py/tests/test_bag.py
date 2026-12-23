@@ -1,7 +1,10 @@
+import gc
 import os
 import struct
 import subprocess
 import sys
+import threading
+import warnings
 
 import pytest
 
@@ -1084,3 +1087,194 @@ def test_closed_recovered_bag_iterators_do_not_break_after_close(tmp_path):
             next(it)
         with pytest.raises(StopIteration):
             next(it)
+
+
+def _open_fd_count():
+    for fd_dir in ("/proc/self/fd", "/dev/fd"):
+        if os.path.isdir(fd_dir):
+            return len(os.listdir(fd_dir))
+    pytest.skip("no process fd directory available")
+
+
+def test_writer_drop_on_same_thread_finalizes_and_warns(tmp_path):
+    path = tmp_path / "drop-same-thread.mcap"
+    with warnings.catch_warnings(record=True) as caught:
+        warnings.simplefilter("always")
+        writer = cerulion.create_bag(path, [("/t", "pkg/T", HASH_A, 0)])
+        for seq in range(20):
+            writer.write_message("/t", small_frame(seq, 100 + seq))
+        del writer
+        gc.collect()
+
+    resource_warnings = [w for w in caught if issubclass(w.category, ResourceWarning)]
+    assert len(resource_warnings) == 1
+    assert str(resource_warnings[0].message) == (
+        f'cerulion: bag writer for {path} was not finalized; finalized it on drop. '
+        f'Use "with" or call finalize().'
+    )
+    with cerulion.open_bag(path) as bag:
+        assert bag.completeness == "finalized"
+        assert [r.sequence for _, r in bag.messages()] == list(range(20))
+
+
+def test_writer_drop_on_another_thread_finalizes_without_leaking(tmp_path):
+    unraisable = []
+    prev_hook = sys.unraisablehook
+    sys.unraisablehook = unraisable.append
+    try:
+        def drop_on_worker(holder):
+            def worker():
+                holder.clear()
+                gc.collect()
+
+            thread = threading.Thread(target=worker)
+            thread.start()
+            thread.join()
+
+        # 1. overwrite=False: finalized on drop, 20 messages readable, no leaked fd.
+        gc.collect()
+        fds_before = _open_fd_count()
+        plain = tmp_path / "other-thread.mcap"
+        with warnings.catch_warnings(record=True) as caught:
+            warnings.simplefilter("always")
+            holder = [cerulion.create_bag(plain, [("/t", "pkg/T", HASH_A, 0)])]
+            for seq in range(20):
+                holder[0].write_message("/t", small_frame(seq, 100 + seq))
+            drop_on_worker(holder)
+        assert _open_fd_count() == fds_before
+        resource_warnings = [w for w in caught if issubclass(w.category, ResourceWarning)]
+        assert len(resource_warnings) == 1
+        assert str(resource_warnings[0].message) == (
+            f'cerulion: bag writer for {plain} was not finalized; finalized it on drop. '
+            f'Use "with" or call finalize().'
+        )
+        with cerulion.open_bag(plain) as bag:
+            assert bag.completeness == "finalized"
+            assert [r.sequence for _, r in bag.messages()] == list(range(20))
+
+        # 2. overwrite=True: finalized and renamed on drop, 20 messages readable,
+        #    no leaked fd, and no leftover temp file.
+        ow_dir = tmp_path / "overwrite"
+        ow_dir.mkdir()
+        target = ow_dir / "target.mcap"
+        target.write_bytes(b"original")
+        gc.collect()
+        fds_before = _open_fd_count()
+        with warnings.catch_warnings(record=True) as caught:
+            warnings.simplefilter("always")
+            holder = [cerulion.create_bag(target, [("/t", "pkg/T", HASH_A, 0)], overwrite=True)]
+            for seq in range(20):
+                holder[0].write_message("/t", small_frame(seq, 200 + seq))
+            drop_on_worker(holder)
+        assert _open_fd_count() == fds_before
+        assert [p.name for p in ow_dir.iterdir()] == ["target.mcap"]
+        resource_warnings = [w for w in caught if issubclass(w.category, ResourceWarning)]
+        assert len(resource_warnings) == 1
+        assert str(resource_warnings[0].message) == (
+            f'cerulion: bag writer for {target} was not finalized; finalized it on drop. '
+            f'Use "with" or call finalize().'
+        )
+        with cerulion.open_bag(target) as bag:
+            assert bag.completeness == "finalized"
+            assert [r.sequence for _, r in bag.messages()] == list(range(20))
+
+        # 3. Already-finalized writer dropped on another thread emits no warning or error.
+        closed_path = tmp_path / "closed-other-thread.mcap"
+        with warnings.catch_warnings(record=True) as caught:
+            warnings.simplefilter("always")
+            holder = [cerulion.create_bag(closed_path, [("/t", "pkg/T", HASH_A, 0)])]
+            holder[0].write_message("/t", small_frame(0, 1))
+            holder[0].finalize()
+            drop_on_worker(holder)
+        assert caught == []
+        assert unraisable == []
+    finally:
+        sys.unraisablehook = prev_hook
+
+
+def test_writer_drop_finalize_failure_warns_and_keeps_recoverable_temp_file(tmp_path):
+    ro_dir = tmp_path / "ro"
+    ro_dir.mkdir()
+    target = ro_dir / "target.mcap"
+    writer = cerulion.create_bag(target, [("/t", "pkg/T", HASH_A, 0)], overwrite=True)
+    for seq in range(20):
+        writer.write_message("/t", small_frame(seq, 300 + seq))
+    staged_files = [p for p in ro_dir.iterdir() if ".cerulion-tmp-" in p.name]
+    assert len(staged_files) == 1
+    temp_path = staged_files[0]
+
+    use_chmod = os.geteuid() != 0
+    if use_chmod:
+        ro_dir.chmod(0o555)
+    else:
+        target.mkdir()
+    try:
+        with warnings.catch_warnings(record=True) as caught:
+            warnings.simplefilter("always")
+            del writer
+            gc.collect()
+    finally:
+        if use_chmod:
+            ro_dir.chmod(0o755)
+
+    runtime_warnings = [w for w in caught if issubclass(w.category, RuntimeWarning)]
+    assert len(runtime_warnings) == 1
+    msg = str(runtime_warnings[0].message)
+    assert msg.startswith(
+        f"cerulion: bag writer for {temp_path} was dropped without finalize and finalizing failed ("
+    )
+    assert msg.endswith("); the bag may be incomplete. Open it with allow_unfinalized=True to recover.")
+    assert temp_path.is_file(), "temp file must be kept on drop finalize failure"
+    with cerulion.open_bag(temp_path, allow_unfinalized=True) as bag:
+        assert [r.sequence for _, r in bag.messages()] == list(range(20))
+
+
+def test_writer_with_block_finalizes_without_warning_and_raises_finalize_errors(tmp_path):
+    path = tmp_path / "with-ok.mcap"
+    with warnings.catch_warnings(record=True) as caught:
+        warnings.simplefilter("always")
+        with cerulion.create_bag(path, [("/t", "pkg/T", HASH_A, 0)]) as writer:
+            for seq in range(20):
+                writer.write_message("/t", small_frame(seq, 400 + seq))
+        del writer
+        gc.collect()
+    assert caught == []
+    with cerulion.open_bag(path) as bag:
+        assert bag.completeness == "finalized"
+        assert [r.sequence for _, r in bag.messages()] == list(range(20))
+
+    # Native PyBagWriter also implements the context manager protocol directly.
+    native_path = tmp_path / "with-native.mcap"
+    with warnings.catch_warnings(record=True) as caught:
+        warnings.simplefilter("always")
+        with cerulion._native.create_bag(
+            native_path, [("/t", "pkg/T", HASH_A, 0)]
+        ) as native_writer:
+            for seq in range(20):
+                native_writer.write_message("/t", small_frame(seq, 500 + seq))
+        del native_writer
+        gc.collect()
+    assert caught == []
+    with cerulion.open_bag(native_path) as bag:
+        assert bag.completeness == "finalized"
+        assert [r.sequence for _, r in bag.messages()] == list(range(20))
+
+    # __exit__ lets finalize errors raise (rather than swallowing them).
+    ro_dir = tmp_path / "with-ro"
+    ro_dir.mkdir()
+    ro_target = ro_dir / "target.mcap"
+    use_chmod = os.geteuid() != 0
+    try:
+        with pytest.raises(cerulion.BagError):
+            with cerulion.create_bag(
+                ro_target, [("/t", "pkg/T", HASH_A, 0)], overwrite=True
+            ) as writer:
+                writer.write_message("/t", small_frame(0, 1))
+                if use_chmod:
+                    ro_dir.chmod(0o555)
+                else:
+                    ro_target.mkdir()
+    finally:
+        if use_chmod:
+            ro_dir.chmod(0o755)
+

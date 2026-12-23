@@ -7,15 +7,16 @@ use cerulion_bag::{
     CompressionErrorKind, FileSink, TopicSchema, WalkPosition, RESERVED_PREFIX,
 };
 use cerulion_core::WireHeader;
-use pyo3::exceptions::PyValueError;
+use pyo3::exceptions::{PyResourceWarning, PyRuntimeWarning, PyValueError, PyWarning};
 use pyo3::prelude::*;
 use pyo3::types::{PyBytes, PyString};
 use std::cell::RefCell;
 use std::collections::{BTreeMap, HashMap, HashSet};
-use std::ffi::OsString;
+use std::ffi::{CString, OsString};
 use std::path::{Path, PathBuf};
 use std::rc::Rc;
 use std::sync::atomic::{AtomicU64, Ordering};
+use std::sync::{Mutex, MutexGuard};
 
 /// The user messages of an unfinalized bag, read once at open and kept in
 /// file order. The reader has no summary to answer `topics()` from and no
@@ -549,12 +550,9 @@ struct StagedReplace {
     dest: PathBuf,
 }
 
-/// A bag being written. `finalize()` closes it with its summary; `abandon()`
-/// closes it without one and leaves the file as written so far (or removes the
-/// staged sibling file when `overwrite=True`, leaving the destination intact).
-#[pyclass(unsendable, name = "BagWriter")]
-pub struct PyBagWriter {
-    writer: Option<BagWriter<FileSink>>,
+struct OpenWriter {
+    writer: BagWriter<FileSink>,
+    path: PathBuf,
     staged: Option<StagedReplace>,
     /// The topics the caller registered, with the channel and schema hash a
     /// frame written to them must carry. The reserved `__cerulion/` channels
@@ -562,12 +560,100 @@ pub struct PyBagWriter {
     topics: HashMap<String, RegisteredTopic>,
 }
 
+/// A bag being written. `finalize()` closes it with its summary; `abandon()`
+/// closes it without one and leaves the file as written so far (or removes the
+/// staged sibling file when `overwrite=True`, leaving the destination intact).
+/// Dropped without `finalize()` or `abandon()`, it runs a best-effort finalize
+/// and emits a Python warning.
+#[pyclass(name = "BagWriter")]
+pub struct PyBagWriter {
+    state: Mutex<Option<OpenWriter>>,
+}
+
+impl PyBagWriter {
+    fn lock_state(&self) -> MutexGuard<'_, Option<OpenWriter>> {
+        self.state
+            .lock()
+            .unwrap_or_else(|poisoned| poisoned.into_inner())
+    }
+}
+
+fn finalize_on_drop(mut open: OpenWriter) -> Result<PathBuf, (PathBuf, String)> {
+    let recovery_path = open
+        .staged
+        .as_ref()
+        .map(|s| s.temp.clone())
+        .unwrap_or_else(|| open.path.clone());
+    let flush_err = open.writer.flush_chunk().err();
+    if let Err(err) = open.writer.finalize() {
+        let reported = flush_err.unwrap_or(err);
+        return Err((recovery_path, reported.to_string()));
+    }
+    if let Some(staged) = open.staged {
+        if let Err(err) = std::fs::rename(&staged.temp, &staged.dest) {
+            return Err((staged.temp, err.to_string()));
+        }
+        return Ok(staged.dest);
+    }
+    Ok(open.path)
+}
+
+fn emit_drop_warning(is_failure: bool, text: &str) {
+    let warned = Python::try_attach(|py| {
+        let Ok(c_text) = CString::new(text.replace('\0', "")) else {
+            return false;
+        };
+        let result = if is_failure {
+            PyErr::warn(py, &py.get_type::<PyRuntimeWarning>(), &c_text, 1)
+        } else {
+            PyErr::warn(py, &py.get_type::<PyResourceWarning>(), &c_text, 1)
+        };
+        match result {
+            Ok(()) => true,
+            Err(err) => err.is_instance_of::<PyWarning>(py),
+        }
+    })
+    .unwrap_or(false);
+    if !warned {
+        #[allow(clippy::print_stderr)]
+        // Required fallback when Python warnings are unavailable at shutdown.
+        {
+            eprintln!("{text}");
+        }
+    }
+}
+
 impl Drop for PyBagWriter {
     fn drop(&mut self) {
-        drop(self.writer.take());
-        if let Some(staged) = self.staged.take() {
-            let _ = std::fs::remove_file(&staged.temp);
-        }
+        let Some(open) = self
+            .state
+            .get_mut()
+            .unwrap_or_else(|poisoned| poisoned.into_inner())
+            .take()
+        else {
+            return;
+        };
+        let _ = std::panic::catch_unwind(std::panic::AssertUnwindSafe(
+            move || match finalize_on_drop(open) {
+                Ok(path) => {
+                    let msg = format!(
+                        "cerulion: bag writer for {} was not finalized; finalized it on drop. \
+                         Use \"with\" or call finalize().",
+                        path.display()
+                    );
+                    emit_drop_warning(false, &msg);
+                }
+                Err((path, err)) => {
+                    let msg = format!(
+                        "cerulion: bag writer for {} was dropped without finalize and finalizing \
+                         failed ({err}); the bag may be incomplete. Open it with \
+                         allow_unfinalized=True to recover.",
+                        path.display()
+                    );
+                    emit_drop_warning(true, &msg);
+                }
+            },
+        ));
     }
 }
 
@@ -681,11 +767,11 @@ pub fn create_bag(
         .collect();
     let dest = bag_path(path)?;
     let (writer, staged) = if overwrite {
-        let (writer, staged) = create_staged_writer(dest, config, &topics)?;
+        let (writer, staged) = create_staged_writer(dest.clone(), config, &topics)?;
         (writer, Some(staged))
     } else {
         (
-            BagWriter::create_new(dest, config, &topics).map_err(map_bag_err)?,
+            BagWriter::create_new(&dest, config, &topics).map_err(map_bag_err)?,
             None,
         )
     };
@@ -703,9 +789,12 @@ pub fn create_bag(
         })
         .collect();
     Ok(PyBagWriter {
-        writer: Some(writer),
-        staged,
-        topics: registered,
+        state: Mutex::new(Some(OpenWriter {
+            writer,
+            path: dest,
+            staged,
+            topics: registered,
+        })),
     })
 }
 
@@ -714,20 +803,22 @@ impl PyBagWriter {
     /// `True` once the writer is finalized or abandoned.
     #[getter]
     fn closed(&self) -> bool {
-        self.writer.is_none()
+        self.lock_state().is_none()
     }
 
     /// Register a topic after creation; returns its channel id. A reserved
     /// `__cerulion/` topic or one already registered raises `BagError`.
     fn register_topic(
-        &mut self,
+        &self,
         topic: String,
         schema_name: String,
         schema_hash: u64,
         wire_fixed_size: u32,
     ) -> PyResult<u16> {
-        let writer = self.writer.as_mut().ok_or_else(writer_closed)?;
-        let channel_id = writer
+        let mut guard = self.lock_state();
+        let open = guard.as_mut().ok_or_else(writer_closed)?;
+        let channel_id = open
+            .writer
             .register_topic(&topic_schema(
                 topic.clone(),
                 schema_name,
@@ -735,7 +826,7 @@ impl PyBagWriter {
                 wire_fixed_size,
             ))
             .map_err(map_bag_err)?;
-        self.topics.insert(
+        open.topics.insert(
             topic,
             RegisteredTopic {
                 channel_id,
@@ -753,7 +844,7 @@ impl PyBagWriter {
     /// `log_time_ns` to `publish_time_ns`. No clock is read.
     #[pyo3(signature = (topic, frame, *, sequence=None, log_time_ns=None, publish_time_ns=None))]
     fn write_message(
-        &mut self,
+        &self,
         topic: &str,
         frame: &Bound<'_, PyBytes>,
         sequence: Option<u32>,
@@ -776,8 +867,9 @@ impl PyBagWriter {
             )));
         }
         let publish_time = publish_time_ns.unwrap_or(header.timestamp_ns);
-        let writer = self.writer.as_mut().ok_or_else(writer_closed)?;
-        let registered = match self.topics.get(topic) {
+        let mut guard = self.lock_state();
+        let open = guard.as_mut().ok_or_else(writer_closed)?;
+        let registered = match open.topics.get(topic) {
             Some(registered) => *registered,
             None if topic.starts_with(RESERVED_PREFIX) => {
                 return Err(BagError::new_err(format!(
@@ -797,7 +889,7 @@ impl PyBagWriter {
                 header.schema_hash, registered.schema_hash
             )));
         }
-        writer
+        open.writer
             .write_message(
                 registered.channel_id,
                 sequence.unwrap_or(header.sequence),
@@ -809,23 +901,27 @@ impl PyBagWriter {
     }
 
     /// Write an MCAP Metadata record.
-    fn write_metadata(&mut self, name: &str, values: BTreeMap<String, String>) -> PyResult<()> {
-        let writer = self.writer.as_mut().ok_or_else(writer_closed)?;
-        writer.write_metadata(name, &values).map_err(map_bag_err)
+    fn write_metadata(&self, name: &str, values: BTreeMap<String, String>) -> PyResult<()> {
+        let mut guard = self.lock_state();
+        let open = guard.as_mut().ok_or_else(writer_closed)?;
+        open.writer
+            .write_metadata(name, &values)
+            .map_err(map_bag_err)
     }
 
     /// Write an attachment. Both times default to 0: no clock is read.
     #[pyo3(signature = (name, media_type, data, *, log_time_ns=0, create_time_ns=0))]
     fn write_attachment(
-        &mut self,
+        &self,
         name: &str,
         media_type: &str,
         data: &Bound<'_, PyBytes>,
         log_time_ns: u64,
         create_time_ns: u64,
     ) -> PyResult<()> {
-        let writer = self.writer.as_mut().ok_or_else(writer_closed)?;
-        writer
+        let mut guard = self.lock_state();
+        let open = guard.as_mut().ok_or_else(writer_closed)?;
+        open.writer
             .write_attachment(
                 name,
                 media_type,
@@ -837,23 +933,23 @@ impl PyBagWriter {
     }
 
     /// End the open chunk now, so everything written so far survives a crash.
-    fn flush(&mut self) -> PyResult<()> {
-        let writer = self.writer.as_mut().ok_or_else(writer_closed)?;
-        writer.flush_chunk().map_err(map_bag_err)
+    fn flush(&self) -> PyResult<()> {
+        let mut guard = self.lock_state();
+        let open = guard.as_mut().ok_or_else(writer_closed)?;
+        open.writer.flush_chunk().map_err(map_bag_err)
     }
 
     /// Write the summary and footer and close the file. A writer is finalized
     /// once; a failure here leaves it closed.
-    fn finalize(&mut self) -> PyResult<()> {
-        let writer = self.writer.take().ok_or_else(writer_closed)?;
-        let staged = self.staged.take();
-        if let Err(err) = writer.finalize() {
-            if let Some(staged) = staged {
+    fn finalize(&self) -> PyResult<()> {
+        let open = self.lock_state().take().ok_or_else(writer_closed)?;
+        if let Err(err) = open.writer.finalize() {
+            if let Some(staged) = open.staged {
                 let _ = std::fs::remove_file(&staged.temp);
             }
             return Err(map_bag_err(err));
         }
-        if let Some(staged) = staged {
+        if let Some(staged) = open.staged {
             if let Err(err) = std::fs::rename(&staged.temp, &staged.dest) {
                 let _ = std::fs::remove_file(&staged.temp);
                 return Err(map_bag_err(err.into()));
@@ -866,12 +962,32 @@ impl PyBagWriter {
     /// bag that opens with `allow_unfinalized`), or removing the staged file
     /// when `overwrite=True` so any existing destination stays untouched. A
     /// closed writer is left alone.
-    fn abandon(&mut self) {
-        if let Some(writer) = self.writer.take() {
-            writer.abandon();
+    fn abandon(&self) {
+        if let Some(open) = self.lock_state().take() {
+            open.writer.abandon();
+            if let Some(staged) = open.staged {
+                let _ = std::fs::remove_file(&staged.temp);
+            }
         }
-        if let Some(staged) = self.staged.take() {
-            let _ = std::fs::remove_file(&staged.temp);
+    }
+
+    fn __enter__(slf: Py<Self>) -> Py<Self> {
+        slf
+    }
+
+    fn __exit__(
+        &self,
+        exc_type: Option<&Bound<'_, PyAny>>,
+        _exc: Option<&Bound<'_, PyAny>>,
+        _tb: Option<&Bound<'_, PyAny>>,
+    ) -> PyResult<bool> {
+        if !self.closed() {
+            if exc_type.is_none() {
+                self.finalize()?;
+            } else {
+                self.abandon();
+            }
         }
+        Ok(false)
     }
 }
