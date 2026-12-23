@@ -727,7 +727,9 @@ impl Commands {
             Commands::Bag { action } => match action {
                 BagAction::Play { .. } => QuietRuntime,
                 BagAction::Record { .. } => LongRunning,
-                BagAction::Info { .. } | BagAction::Migrate { .. } => OneShot,
+                BagAction::Info { .. }
+                | BagAction::Migrate { .. }
+                | BagAction::Slice { .. } => OneShot,
             },
             // ── One-shot verbs: QUIET (`warn`) default ──
             // `account devices list/revoke` and `logout` run-and-exit.
@@ -849,8 +851,8 @@ pub enum Ros2Action {
     /// `AMENT_PREFIX_PATH` prepend of a minimal ament prefix so ROS 2 can load
     /// `librmw_cerulion.so`, and, when it ships beside the binary, an
     /// `LD_PRELOAD` of the Cerulion heap hook), then exec()s
-    /// `ros2 run <ARGS...>`, replacing this process so stdio, signals and the
-    /// exit code pass through untouched.
+    /// `ros2 run <ARGS...>`. Edit replay supervises `ros2` and its children
+    /// in a separate process group.
     ///
     /// ALL arguments are forwarded to `ros2 run` verbatim, a `--help` after
     /// the verb included: read THIS page with `cerulion help ros2 run`, and
@@ -866,14 +868,23 @@ pub enum Ros2Action {
     /// malloc/free).
     ///
     /// `--record-deliveries <DIR>` records what the process consumed, in the
-    /// order it consumed it, into `<DIR>/<exe>-<pid>.rdl.mcap`.
-    /// `--replay-deliveries <LOG>` replays that one process against its log
-    /// and writes `<LOG>.verdict.json` (identical, or the first node, topic
-    /// and window whose outputs diverged). The two exclude each other. See
-    /// docs/ros2_replay.md for what replays exactly and what is refused.
+    /// order it consumed it, into `<DIR>/<exe>-<pid>.rdl.mcap`. With recording,
+    /// `--anchor-every <SEC>` sets the state hook capture interval.
+    /// `--replay-deliveries <LOG>` verifies that one process and writes
+    /// `<LOG>.verdict.json` (identical, or the first node, topic and window
+    /// whose outputs diverged). Use `--verify` to select that default
+    /// explicitly, or `--resume-at <ROS_SEC|anchor:N>` (with optional
+    /// `--preroll <SEC>`, default 15 seconds) to compare a suffix after a code
+    /// edit. `--edit` lets you change parameters and topology, then writes
+    /// `<LOG>.edit.json`; with `--edit`, `--input-bag <BAG>` can feed added
+    /// subscriptions and `--record-out <OUT.mcap>` saves outputs to a new bag.
+    /// Put these flags before the package and executable. Recording and
+    /// replay exclude each other. See docs/ros2_replay.md.
     ///
-    /// Exit codes (pre-exec failures only; a successful exec inherits ros2's
-    /// own): 69 = `librmw_cerulion.so` missing or `--adopt-take` given,
+    /// Exit codes (pre-exec failures for pass-through runs; edit replay returns
+    /// 0 on a complete report, 1 if the report records `refused` or
+    /// `capture_failed` on a zero child exit, and otherwise the child's status
+    /// or 128 + signal): 69 = `librmw_cerulion.so` missing or `--adopt-take` given,
     /// 2 = a refused delivery-log flag, 127 = `ros2` not on PATH, 1 = other.
     /// Unix-only.
     Run {
@@ -1160,7 +1171,7 @@ pub enum NodeAction {
         #[arg(short = 'T', long = "trigger-input", num_args = 2, value_names = ["SCHEMA", "NAME"])]
         trigger_input: Vec<String>,
         /// Trigger policy. SPEC is one of `period_ms=N`, `sync_window_ms=N`,
-        /// `external`, `data_trigger=NAME` (or `trigger=NAME`). N must be
+        /// `unbounded_sync`, `external`, `data_trigger=NAME` (or `trigger=NAME`). N must be
         /// greater than 0, and a bare `period_ms` (no `=N`) is rejected.
         ///
         /// `period_ms=N` fires the node every N milliseconds.
@@ -1176,12 +1187,12 @@ pub enum NodeAction {
         /// `cerulion graph run` refuses to run: replace it with a device `Fd`
         /// or a `Blocking` source first.
         ///
-        /// `sync_window_ms=N` fires the node when every `#[input(trigger)]`
-        /// input has received a message within an N ms window. It needs two or
-        /// more trigger inputs, which one `node create` call cannot write:
-        /// after creating the node, add the inputs with
-        /// `cerulion node modify <TYPE> -i SCHEMA NAME` and mark each input to
-        /// align as `#[input(trigger)]` in `nodes/<TYPE>/src/lib.rs`.
+        /// `sync_window_ms=N` aligns inputs within N milliseconds.
+        /// `unbounded_sync` aligns a complete set with no time bound. Both
+        /// need at least two trigger inputs. For Python, repeat
+        /// `-i SCHEMA NAME` to declare them at creation. For Rust, add the
+        /// inputs with `cerulion node modify <TYPE> -i SCHEMA NAME` and
+        /// mark them as `#[input(trigger)]` in `nodes/<TYPE>/src/lib.rs`.
         ///
         /// When `--policy` is omitted: with `-T`, the node is data-triggered on
         /// that input. With no `-T` and no `-i`, the command is refused, because
@@ -1221,7 +1232,7 @@ pub enum NodeAction {
         #[arg(short = 'o', long = "output", num_args = 2, value_names = ["SCHEMA", "NAME"])]
         output: Vec<String>,
         /// Set the trigger policy. SPEC is one of `period_ms=N`,
-        /// `sync_window_ms=N`, `external`, `data_trigger=NAME` (or
+        /// `sync_window_ms=N`, `unbounded_sync`, `external`, `data_trigger=NAME` (or
         /// `trigger=NAME`). N must be greater than 0, and a bare `period_ms`
         /// (no `=N`) is rejected.
         ///
@@ -1236,6 +1247,10 @@ pub enum NodeAction {
         /// or `-T`.
         #[arg(long, value_name = "SPEC")]
         policy: Option<String>,
+        /// Clear input triggers on a Python node. Data and sync nodes switch
+        /// to a 100 ms period.
+        #[arg(long, conflicts_with_all = ["policy", "trigger_input"])]
+        no_trigger: bool,
     },
     /// Build a node crate
     Build {
@@ -2044,6 +2059,16 @@ pub enum TopicAction {
     },
 }
 
+/// CLI value for `--compression` on `cerulion bag record` and `cerulion bag slice`.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Default, clap::ValueEnum)]
+pub enum BagCompressionArg {
+    /// Uncompressed MCAP chunks.
+    #[default]
+    None,
+    /// Single-threaded deterministic Zstd chunk compression.
+    Zstd,
+}
+
 /// The `cerulion bag` verb family: bag as a data source.
 #[derive(Subcommand)]
 pub enum BagAction {
@@ -2395,6 +2420,50 @@ pub enum BagAction {
             default_missing_value = ""
         )]
         run: Option<String>,
+        /// MCAP chunk compression mode (`none` or `zstd`).
+        #[arg(long, value_enum, default_value_t = BagCompressionArg::None)]
+        compression: BagCompressionArg,
+    },
+    /// Extract a time- and topic-filtered slice of a bag into a new `.mcap` file.
+    ///
+    /// Preserves schemas, filtered user channels, attachments (including schema
+    /// provenance and embedded graph config), and metadata records. The input
+    /// bag is never modified.
+    Slice {
+        /// Path to the input `.mcap` bag (read-only).
+        #[arg(add = ArgValueCompleter::new(
+            PathCompleter::any().filter(|p| {
+                p.is_dir() || p.extension().is_some_and(|e| e.eq_ignore_ascii_case("mcap"))
+            })
+        ))]
+        input: PathBuf,
+        /// Where to write the sliced `.mcap` bag. Must not be the input path
+        /// and must not already exist.
+        #[arg(
+            short = 'o',
+            long = "output",
+            value_name = "PATH",
+            add = ArgValueCompleter::new(
+                PathCompleter::any().filter(|p| {
+                    p.is_dir() || p.extension().is_some_and(|e| e.eq_ignore_ascii_case("mcap"))
+                })
+            )
+        )]
+        output: PathBuf,
+        /// Inclusive lower bound on message `log_time` in nanoseconds.
+        #[arg(long = "t0", value_name = "NS")]
+        t0: Option<u64>,
+        /// Inclusive upper bound on message `log_time` in nanoseconds.
+        #[arg(long = "t1", value_name = "NS")]
+        t1: Option<u64>,
+        /// User topics to include (repeatable or comma-separated). Omit to keep
+        /// all user topics in the input bag.
+        #[arg(long = "topics", value_name = "TOPIC", value_delimiter = ',')]
+        topics: Vec<String>,
+        /// Output chunk compression (`none` or `zstd`). Omit to preserve the
+        /// input bag's compression.
+        #[arg(long = "compression", value_enum)]
+        compression: Option<BagCompressionArg>,
     },
 }
 
@@ -5749,6 +5818,67 @@ mod local_scope_flag_tests {
                 clap::error::ErrorKind::UnknownArgument,
                 "{argv:?}"
             );
+        }
+    }
+
+    #[test]
+    fn bag_slice_and_record_compression_parse_cleanly() {
+        let cli = Cli::try_parse_from([
+            "cerulion",
+            "bag",
+            "slice",
+            "in.mcap",
+            "-o",
+            "out.mcap",
+            "--t0",
+            "100",
+            "--t1",
+            "500",
+            "--topics",
+            "/imu,/cmd_vel",
+            "--compression",
+            "zstd",
+        ])
+        .expect("`bag slice` must parse");
+        assert_eq!(cli.command.log_verb_class(), VerbLogClass::OneShot);
+        match cli.command {
+            Commands::Bag {
+                action:
+                    BagAction::Slice {
+                        input,
+                        output,
+                        t0,
+                        t1,
+                        topics,
+                        compression,
+                    },
+            } => {
+                assert_eq!(input, PathBuf::from("in.mcap"));
+                assert_eq!(output, PathBuf::from("out.mcap"));
+                assert_eq!(t0, Some(100));
+                assert_eq!(t1, Some(500));
+                assert_eq!(topics, vec!["/imu", "/cmd_vel"]);
+                assert_eq!(compression, Some(BagCompressionArg::Zstd));
+            }
+            _ => panic!("expected BagAction::Slice"),
+        }
+
+        let rec = Cli::try_parse_from([
+            "cerulion",
+            "bag",
+            "record",
+            "/imu",
+            "-o",
+            "rec.mcap",
+            "--compression",
+            "zstd",
+        ])
+        .expect("`bag record --compression zstd` must parse");
+        match rec.command {
+            Commands::Bag {
+                action: BagAction::Record { compression, .. },
+            } => assert_eq!(compression, BagCompressionArg::Zstd),
+            _ => panic!("expected BagAction::Record"),
         }
     }
 }

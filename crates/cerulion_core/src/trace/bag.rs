@@ -59,6 +59,12 @@ use super::publish::PublishTraceEntry;
 /// than in a `#[serde(default)]` attribute.
 pub const HASH_RECIPE: u32 = 4;
 
+/// The recipe before [`HASH_RECIPE`], the one every recording made before
+/// recipe 4 carries. A reader recognizes such a recording by this value and
+/// maps each recorded hash to the current one by finding the schema whose
+/// `MessageSchema::schema_hash_recipe3` equals it.
+pub const PREVIOUS_HASH_RECIPE: u32 = 3;
+
 /// Retention policy: when the total bag-directory size exceeds the
 /// configured limits, the oldest file(s) get deleted.
 #[derive(Debug, Clone)]

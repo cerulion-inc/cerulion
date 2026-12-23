@@ -666,3 +666,232 @@ fn epilogue_truncation_is_never_classified_finalized() {
 
     std::fs::remove_file(&path).ok();
 }
+
+#[test]
+fn torn_uncompressed_chunk_recovers_every_complete_record_before_the_tear() {
+    use cerulion_bag::BagCompleteness as C;
+
+    let topic = |name: &str| TopicSchema {
+        topic: name.into(),
+        schema_name: "std_msgs/UInt8MultiArray".into(),
+        schema_hash: 0x2,
+        wire_fixed_size: 200,
+    };
+    let path = tmp();
+    let cfg = BagWriterConfig {
+        chunk_max_bytes: 64 * 1024,
+        ..Default::default()
+    };
+    let mut w = BagWriter::create(&path, cfg, &[topic("/a"), topic("/b")]).unwrap();
+    let payload = [0x5Au8; 200];
+    for seq in 0..8u32 {
+        let name = if seq % 2 == 0 { "/a" } else { "/b" };
+        w.write_message(
+            name,
+            seq,
+            (seq as u64 + 1) * 10,
+            (seq as u64 + 1) * 10,
+            &[&payload],
+        )
+        .unwrap();
+    }
+    w.finalize().unwrap();
+    let data = std::fs::read(&path).unwrap();
+    std::fs::remove_file(&path).ok();
+
+    let summary = mcap::Summary::read(&data).unwrap().unwrap();
+    assert_eq!(
+        summary.chunk_indexes.len(),
+        1,
+        "all 8 messages live in one uncompressed chunk"
+    );
+    let chunk_body_start = summary.chunk_indexes[0].chunk_start_offset as usize
+        + 9
+        + cerulion_bag::record::CHUNK_HEADER_LEN;
+    let rec_stride = 9 + cerulion_bag::record::MESSAGE_HEADER_LEN + payload.len();
+
+    let upstream_seqs = |cut: &[u8]| -> Vec<u32> {
+        let mut seqs = Vec::new();
+        for item in
+            mcap::MessageStream::new_with_options(cut, mcap::read::Options::IgnoreEndMagic.into())
+                .unwrap()
+        {
+            match item {
+                Ok(m) => seqs.push(m.sequence),
+                Err(_) => break,
+            }
+        }
+        seqs
+    };
+
+    let mid_cut = chunk_body_start + 4 * rec_stride + rec_stride / 2;
+    let cut_bytes = &data[..mid_cut];
+    let r = BagReader::from_bytes(cut_bytes.to_vec());
+    let (msgs, completeness) = r.recover_messages().unwrap();
+    assert!(
+        matches!(completeness, C::TornTail(_)),
+        "mid-chunk cut must report TornTail; got {completeness:?}"
+    );
+    let got_seqs: Vec<u32> = msgs.iter().map(|m| m.sequence).collect();
+    assert_eq!(got_seqs, vec![0, 1, 2, 3]);
+    assert_eq!(got_seqs, upstream_seqs(cut_bytes));
+
+    let mut on_a = Vec::new();
+    let mut saw_err = false;
+    for item in r.recover_messages_on_topic("/a").unwrap() {
+        match item {
+            Ok(m) => on_a.push(m.sequence),
+            Err(_) => {
+                saw_err = true;
+                break;
+            }
+        }
+    }
+    assert!(
+        saw_err,
+        "recover_messages_on_topic must surface the tear error"
+    );
+    assert_eq!(on_a, vec![0, 2]);
+
+    let boundary_cut = chunk_body_start + 4 * rec_stride;
+    let boundary_bytes = &data[..boundary_cut];
+    let r = BagReader::from_bytes(boundary_bytes.to_vec());
+    let (msgs, completeness) = r.recover_messages().unwrap();
+    assert!(
+        matches!(completeness, C::TornTail(_)),
+        "inner record boundary inside a torn chunk must still report TornTail; got {completeness:?}"
+    );
+    let got_seqs: Vec<u32> = msgs.iter().map(|m| m.sequence).collect();
+    assert_eq!(got_seqs, vec![0, 1, 2, 3]);
+    assert_eq!(got_seqs, upstream_seqs(boundary_bytes));
+
+    let strict_items: Vec<_> = r.messages().unwrap().collect();
+    assert_eq!(strict_items.len(), 1);
+    assert!(strict_items[0].is_err());
+}
+
+#[test]
+fn torn_uncompressed_chunk_rejects_invalid_inner_opcodes_without_panicking() {
+    use cerulion_bag::BagCompleteness as C;
+    use cerulion_bag::BagError;
+
+    let build_torn_bag_with_inner = |inner: &[u8]| -> Vec<u8> {
+        let mut bag = Vec::new();
+        bag.extend_from_slice(&cerulion_bag::record::MAGIC);
+        cerulion_bag::record::encode_header(&mut bag, cerulion_bag::PROFILE, "invalid_inner_test");
+        cerulion_bag::record::encode_channel(&mut bag, 1, 0, "/a", "raw", &[]);
+        let declared_body_len = (inner.len() + 64) as u64;
+        cerulion_bag::record::encode_chunk_header(
+            &mut bag,
+            10,
+            20,
+            declared_body_len,
+            0,
+            "",
+            declared_body_len,
+        );
+        bag.extend_from_slice(inner);
+        bag
+    };
+
+    let mut bad_attachment = Vec::new();
+    bad_attachment.push(cerulion_bag::record::op::ATTACHMENT);
+    let mut att_body = Vec::new();
+    att_body.extend_from_slice(&0u64.to_le_bytes());
+    att_body.extend_from_slice(&0u64.to_le_bytes());
+    att_body.extend_from_slice(&0u32.to_le_bytes());
+    att_body.extend_from_slice(&0u32.to_le_bytes());
+    att_body.extend_from_slice(&0u64.to_le_bytes());
+    bad_attachment.extend_from_slice(&(att_body.len() as u64).to_le_bytes());
+    bad_attachment.extend_from_slice(&att_body);
+
+    let r = BagReader::from_bytes(build_torn_bag_with_inner(&bad_attachment));
+    let (msgs, completeness) = r.recover_messages().unwrap();
+    assert!(msgs.is_empty());
+    assert!(
+        matches!(completeness, C::TornTail(BagError::Malformed { .. })),
+        "invalid inner attachment must report TornTail(Malformed); got {completeness:?}"
+    );
+
+    let mut partial_nested_chunk = Vec::new();
+    partial_nested_chunk.push(cerulion_bag::record::op::CHUNK);
+    partial_nested_chunk.extend_from_slice(&32u64.to_le_bytes());
+    partial_nested_chunk.extend_from_slice(&[0u8; 4]);
+
+    let r = BagReader::from_bytes(build_torn_bag_with_inner(&partial_nested_chunk));
+    let (msgs, completeness) = r.recover_messages().unwrap();
+    assert!(msgs.is_empty());
+    assert!(
+        matches!(completeness, C::TornTail(BagError::Malformed { .. })),
+        "incomplete nested chunk must report TornTail(Malformed); got {completeness:?}"
+    );
+
+    for short_nested_chunk in [
+        &[cerulion_bag::record::op::CHUNK][..],
+        &[cerulion_bag::record::op::CHUNK, 0x20, 0x00, 0x00][..],
+    ] {
+        let r = BagReader::from_bytes(build_torn_bag_with_inner(short_nested_chunk));
+        let (msgs, completeness) = r.recover_messages().unwrap();
+        assert!(msgs.is_empty());
+        assert!(
+            matches!(completeness, C::TornTail(BagError::Malformed { .. })),
+            "nested chunk torn inside header ({} bytes) must report TornTail(Malformed); got {completeness:?}",
+            short_nested_chunk.len()
+        );
+    }
+
+    let short_valid_message = [cerulion_bag::record::op::MESSAGE, 0x20, 0x00, 0x00];
+    let r = BagReader::from_bytes(build_torn_bag_with_inner(&short_valid_message));
+    let (msgs, completeness) = r.recover_messages().unwrap();
+    assert!(msgs.is_empty());
+    assert!(
+        matches!(
+            &completeness,
+            C::TornTail(BagError::Mcap(msg)) if *msg == mcap::McapError::UnexpectedEof.to_string()
+        ),
+        "valid message opcode torn inside header must report TornTail(UnexpectedEof); got {completeness:?}"
+    );
+}
+
+#[test]
+fn torn_zstd_chunk_preserves_prior_chunks_and_reports_torn_tail() {
+    use cerulion_bag::BagCompleteness as C;
+
+    let path = tmp();
+    let cfg = BagWriterConfig {
+        chunk_max_bytes: 256,
+        compression: cerulion_bag::ChunkCompression::zstd_default(),
+        ..Default::default()
+    };
+    let mut w = BagWriter::create(
+        &path,
+        cfg,
+        &[TopicSchema {
+            topic: "/z".into(),
+            schema_name: "std_msgs/UInt8MultiArray".into(),
+            schema_hash: 0x3,
+            wire_fixed_size: 300,
+        }],
+    )
+    .unwrap();
+    let payload = [0x33u8; 300];
+    w.write_message("/z", 0, 10, 10, &[&payload]).unwrap();
+    w.flush_chunk().unwrap();
+    w.write_message("/z", 1, 20, 20, &[&payload]).unwrap();
+    w.flush_chunk().unwrap();
+    w.finalize().unwrap();
+    let data = std::fs::read(&path).unwrap();
+    std::fs::remove_file(&path).ok();
+
+    let summary = mcap::Summary::read(&data).unwrap().unwrap();
+    assert!(summary.chunk_indexes.len() >= 2);
+    let second_chunk = summary.chunk_indexes[1].chunk_start_offset as usize;
+    let cut = second_chunk + 9 + cerulion_bag::record::chunk_header_len("zstd") + 5;
+    let r = BagReader::from_bytes(data[..cut].to_vec());
+    let (msgs, completeness) = r.recover_messages().unwrap();
+    assert!(
+        matches!(completeness, C::TornTail(_)),
+        "torn zstd chunk must report TornTail; got {completeness:?}"
+    );
+    assert_eq!(msgs.iter().map(|m| m.sequence).collect::<Vec<_>>(), vec![0]);
+}

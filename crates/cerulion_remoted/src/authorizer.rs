@@ -26,6 +26,8 @@
 //! | `estop-status` | Normal | `CAP_OBSERVE` and role `VIEWER` or higher: read the e-stop latch. |
 //! | `topic-publish` / `service-call` | Normal | `CAP_TELEOP` AND role ≥ `OPERATOR`: act on the robot's shared memory (`act_verbs`). |
 //! | `topic-snapshot` / `topic-echo-once` | Normal | `CAP_OBSERVE` (role ≥ `VIEWER`): read one frame. |
+//! | `acquire-lease` / `renew-lease` / `release-lease` | Normal | `CAP_TELEOP` AND role ≥ `OPERATOR`: control lease lifecycle (preemption in `acquire-lease` additionally requires `OWNER`). |
+//! | `lease-status` | Normal | `CAP_OBSERVE` (role ≥ `VIEWER`): read the current control lease state. |
 //! | *any other* | — | **DENY** (deny-by-default; an unclassified verb is refused, never fail-open — a new mutating verb must be classified here). |
 //!
 //! Before the class is consulted, a key whose access is
@@ -148,6 +150,16 @@ fn classify_verb(verb: &str) -> Option<VerbClass> {
             max_role: Role::VIEWER,
         }),
         crate::act_verbs::TOPIC_ECHO_ONCE => VerbClass::Normal(AccessRequirement {
+            required_caps: Scope::CAP_OBSERVE,
+            max_role: Role::VIEWER,
+        }),
+        verbs::ACQUIRE_LEASE | verbs::RENEW_LEASE | verbs::RELEASE_LEASE => {
+            VerbClass::Normal(AccessRequirement {
+                required_caps: Scope::CAP_TELEOP,
+                max_role: Role::OPERATOR,
+            })
+        }
+        verbs::LEASE_STATUS => VerbClass::Normal(AccessRequirement {
             required_caps: Scope::CAP_OBSERVE,
             max_role: Role::VIEWER,
         }),
@@ -700,6 +712,28 @@ mod tests {
             Some(VerbClass::Normal(AccessRequirement {
                 required_caps: Scope::CAP_TELEOP,
                 max_role: Role::OPERATOR,
+            }))
+        );
+        // Control lease verbs.
+        for v in [
+            verbs::ACQUIRE_LEASE,
+            verbs::RENEW_LEASE,
+            verbs::RELEASE_LEASE,
+        ] {
+            assert_eq!(
+                classify_verb(v),
+                Some(VerbClass::Normal(AccessRequirement {
+                    required_caps: Scope::CAP_TELEOP,
+                    max_role: Role::OPERATOR,
+                })),
+                "{v} should be teleop-class"
+            );
+        }
+        assert_eq!(
+            classify_verb(verbs::LEASE_STATUS),
+            Some(VerbClass::Normal(AccessRequirement {
+                required_caps: Scope::CAP_OBSERVE,
+                max_role: Role::VIEWER,
             }))
         );
         // Deny-by-default for anything else.

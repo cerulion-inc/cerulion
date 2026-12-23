@@ -11,7 +11,32 @@ name = "cerulion_py"
 crate-type = ["cdylib"]
 
 [workspace]
-members = [".", "fixtures", "crates/cerulion_pynode"]
+members = [
+    ".",
+    "fixtures",
+    "crates/cerulion_pynode",
+    "fixtures/pynodes/builtin",
+    "fixtures/pynodes/counter",
+    "fixtures/pynodes/doubler",
+    "fixtures/pynodes/errors",
+    "fixtures/pynodes/varlen",
+    "fixtures/pynodes/wrongmeta",
+    "fixtures/pynodes/shared/nodes/counter",
+    "fixtures/pynodes/shared/nodes/doubler",
+    "fixtures/pynodes/shared/nodes/errors",
+    "fixtures/pynodes/parity/nodes/accumulate",
+    "fixtures/pynodes/parity/nodes/core",
+    "fixtures/pynodes/parity/nodes/custom",
+    "fixtures/pynodes/parity/nodes/events",
+    "fixtures/pynodes/parity/nodes/external",
+    "fixtures/pynodes/parity/nodes/fast",
+    "fixtures/pynodes/parity/nodes/fifo",
+    "fixtures/pynodes/parity/nodes/latest",
+    "fixtures/pynodes/parity/nodes/slow",
+    "fixtures/pynodes/parity/nodes/stateful",
+    "fixtures/pynodes/parity/nodes/unbounded",
+]
+default-members = [".", "fixtures", "crates/cerulion_pynode"]
 
 # Copied verbatim from the root Cargo.toml's [workspace.lints] (rust +
 # clippy tables): this is a SEPARATE workspace so the same lint set is
@@ -40,10 +65,15 @@ workspace = true
 [profile.release]
 strip = true
 
+[features]
+default = ["abi3"]
+abi3 = ["pyo3/abi3-py311"]
+
 [dependencies]
-pyo3 = { version = "=0.29.2", features = ["abi3-py311", "extension-module"] }
+pyo3 = { version = "=0.29.2", features = ["extension-module"] }
 cerulion_core = { path = "../cerulion_core" }
 cerulion_bag = { path = "../cerulion_bag" }
+cerulion_tf = { path = "../cerulion_tf" }
 native_ros2_messages = { path = "../native_ros2_messages" }
 libc = "=0.2.189"
 tracing = "=0.1.44"
@@ -52,25 +82,25 @@ tracing = "=0.1.44"
 # workspace boundaries, and both workspaces must resolve the same iceoryx2 family.
 # The root comment above that block explains why this fork is required.
 [patch.crates-io]
-iceoryx2 = { git = "https://github.com/cerulion-inc/iceoryx2", rev = "2ad707a8b855c4fde4e7ea1f21505fbda64922ed" }
-iceoryx2-bb-concurrency = { git = "https://github.com/cerulion-inc/iceoryx2", rev = "2ad707a8b855c4fde4e7ea1f21505fbda64922ed" }
-iceoryx2-bb-container = { git = "https://github.com/cerulion-inc/iceoryx2", rev = "2ad707a8b855c4fde4e7ea1f21505fbda64922ed" }
-iceoryx2-bb-derive-macros = { git = "https://github.com/cerulion-inc/iceoryx2", rev = "2ad707a8b855c4fde4e7ea1f21505fbda64922ed" }
-iceoryx2-bb-elementary = { git = "https://github.com/cerulion-inc/iceoryx2", rev = "2ad707a8b855c4fde4e7ea1f21505fbda64922ed" }
-iceoryx2-bb-elementary-traits = { git = "https://github.com/cerulion-inc/iceoryx2", rev = "2ad707a8b855c4fde4e7ea1f21505fbda64922ed" }
-iceoryx2-bb-flatbuffers = { git = "https://github.com/cerulion-inc/iceoryx2", rev = "2ad707a8b855c4fde4e7ea1f21505fbda64922ed" }
-iceoryx2-bb-linux = { git = "https://github.com/cerulion-inc/iceoryx2", rev = "2ad707a8b855c4fde4e7ea1f21505fbda64922ed" }
-iceoryx2-bb-lock-free = { git = "https://github.com/cerulion-inc/iceoryx2", rev = "2ad707a8b855c4fde4e7ea1f21505fbda64922ed" }
-iceoryx2-bb-loggers = { git = "https://github.com/cerulion-inc/iceoryx2", rev = "2ad707a8b855c4fde4e7ea1f21505fbda64922ed" }
-iceoryx2-bb-memory = { git = "https://github.com/cerulion-inc/iceoryx2", rev = "2ad707a8b855c4fde4e7ea1f21505fbda64922ed" }
-iceoryx2-bb-posix = { git = "https://github.com/cerulion-inc/iceoryx2", rev = "2ad707a8b855c4fde4e7ea1f21505fbda64922ed" }
-iceoryx2-bb-print = { git = "https://github.com/cerulion-inc/iceoryx2", rev = "2ad707a8b855c4fde4e7ea1f21505fbda64922ed" }
-iceoryx2-bb-system-types = { git = "https://github.com/cerulion-inc/iceoryx2", rev = "2ad707a8b855c4fde4e7ea1f21505fbda64922ed" }
-iceoryx2-cal = { git = "https://github.com/cerulion-inc/iceoryx2", rev = "2ad707a8b855c4fde4e7ea1f21505fbda64922ed" }
-iceoryx2-log = { git = "https://github.com/cerulion-inc/iceoryx2", rev = "2ad707a8b855c4fde4e7ea1f21505fbda64922ed" }
-iceoryx2-log-types = { git = "https://github.com/cerulion-inc/iceoryx2", rev = "2ad707a8b855c4fde4e7ea1f21505fbda64922ed" }
-iceoryx2-pal-concurrency-sync = { git = "https://github.com/cerulion-inc/iceoryx2", rev = "2ad707a8b855c4fde4e7ea1f21505fbda64922ed" }
-iceoryx2-pal-configuration = { git = "https://github.com/cerulion-inc/iceoryx2", rev = "2ad707a8b855c4fde4e7ea1f21505fbda64922ed" }
-iceoryx2-pal-os-api = { git = "https://github.com/cerulion-inc/iceoryx2", rev = "2ad707a8b855c4fde4e7ea1f21505fbda64922ed" }
-iceoryx2-pal-posix = { git = "https://github.com/cerulion-inc/iceoryx2", rev = "2ad707a8b855c4fde4e7ea1f21505fbda64922ed" }
-iceoryx2-pal-print = { git = "https://github.com/cerulion-inc/iceoryx2", rev = "2ad707a8b855c4fde4e7ea1f21505fbda64922ed" }
+iceoryx2 = { git = "https://github.com/cerulion-inc/iceoryx2", rev = "f8af8ffb7f4f2ade0b21ca107dc4a4ec46b27c17" }
+iceoryx2-bb-concurrency = { git = "https://github.com/cerulion-inc/iceoryx2", rev = "f8af8ffb7f4f2ade0b21ca107dc4a4ec46b27c17" }
+iceoryx2-bb-container = { git = "https://github.com/cerulion-inc/iceoryx2", rev = "f8af8ffb7f4f2ade0b21ca107dc4a4ec46b27c17" }
+iceoryx2-bb-derive-macros = { git = "https://github.com/cerulion-inc/iceoryx2", rev = "f8af8ffb7f4f2ade0b21ca107dc4a4ec46b27c17" }
+iceoryx2-bb-elementary = { git = "https://github.com/cerulion-inc/iceoryx2", rev = "f8af8ffb7f4f2ade0b21ca107dc4a4ec46b27c17" }
+iceoryx2-bb-elementary-traits = { git = "https://github.com/cerulion-inc/iceoryx2", rev = "f8af8ffb7f4f2ade0b21ca107dc4a4ec46b27c17" }
+iceoryx2-bb-flatbuffers = { git = "https://github.com/cerulion-inc/iceoryx2", rev = "f8af8ffb7f4f2ade0b21ca107dc4a4ec46b27c17" }
+iceoryx2-bb-linux = { git = "https://github.com/cerulion-inc/iceoryx2", rev = "f8af8ffb7f4f2ade0b21ca107dc4a4ec46b27c17" }
+iceoryx2-bb-lock-free = { git = "https://github.com/cerulion-inc/iceoryx2", rev = "f8af8ffb7f4f2ade0b21ca107dc4a4ec46b27c17" }
+iceoryx2-bb-loggers = { git = "https://github.com/cerulion-inc/iceoryx2", rev = "f8af8ffb7f4f2ade0b21ca107dc4a4ec46b27c17" }
+iceoryx2-bb-memory = { git = "https://github.com/cerulion-inc/iceoryx2", rev = "f8af8ffb7f4f2ade0b21ca107dc4a4ec46b27c17" }
+iceoryx2-bb-posix = { git = "https://github.com/cerulion-inc/iceoryx2", rev = "f8af8ffb7f4f2ade0b21ca107dc4a4ec46b27c17" }
+iceoryx2-bb-print = { git = "https://github.com/cerulion-inc/iceoryx2", rev = "f8af8ffb7f4f2ade0b21ca107dc4a4ec46b27c17" }
+iceoryx2-bb-system-types = { git = "https://github.com/cerulion-inc/iceoryx2", rev = "f8af8ffb7f4f2ade0b21ca107dc4a4ec46b27c17" }
+iceoryx2-cal = { git = "https://github.com/cerulion-inc/iceoryx2", rev = "f8af8ffb7f4f2ade0b21ca107dc4a4ec46b27c17" }
+iceoryx2-log = { git = "https://github.com/cerulion-inc/iceoryx2", rev = "f8af8ffb7f4f2ade0b21ca107dc4a4ec46b27c17" }
+iceoryx2-log-types = { git = "https://github.com/cerulion-inc/iceoryx2", rev = "f8af8ffb7f4f2ade0b21ca107dc4a4ec46b27c17" }
+iceoryx2-pal-concurrency-sync = { git = "https://github.com/cerulion-inc/iceoryx2", rev = "f8af8ffb7f4f2ade0b21ca107dc4a4ec46b27c17" }
+iceoryx2-pal-configuration = { git = "https://github.com/cerulion-inc/iceoryx2", rev = "f8af8ffb7f4f2ade0b21ca107dc4a4ec46b27c17" }
+iceoryx2-pal-os-api = { git = "https://github.com/cerulion-inc/iceoryx2", rev = "f8af8ffb7f4f2ade0b21ca107dc4a4ec46b27c17" }
+iceoryx2-pal-posix = { git = "https://github.com/cerulion-inc/iceoryx2", rev = "f8af8ffb7f4f2ade0b21ca107dc4a4ec46b27c17" }
+iceoryx2-pal-print = { git = "https://github.com/cerulion-inc/iceoryx2", rev = "f8af8ffb7f4f2ade0b21ca107dc4a4ec46b27c17" }

@@ -33,6 +33,11 @@ pub mod account_robots;
 // like `replay_cmd`.
 #[cfg(unix)]
 pub mod bag_cmd;
+// Which current schema hash a recording made with the earlier hash recipe maps
+// to: the table `bag play` and `bag play --resim` apply on read. Reads bags via
+// `cerulion_bag`, so `cfg(unix)` like `bag_cmd`.
+#[cfg(unix)]
+pub mod bag_hash_remap;
 // `cerulion bag migrate` — rewrite a bag whose embedded `graph.yaml`
 // carries keys the graph format no longer defines (an older bag embeds the
 // ON-DISK graph file, which could still carry a legacy `policy:` block, and
@@ -40,6 +45,10 @@ pub mod bag_cmd;
 // writer — never in place — so the module is `cfg(unix)` like `bag_cmd`.
 #[cfg(unix)]
 pub mod bag_migrate;
+// `cerulion bag slice`: extract a time- and topic-filtered slice of a bag into
+// a new finalized `.mcap` file without modifying the input.
+#[cfg(unix)]
+pub mod bag_slice;
 // Making a signal Cerulion SENDS a child actually REACH it. An ignored
 // disposition AND the blocked set both survive `execve`, so a launcher that
 // ignores or blocks SIGINT (a shell script's `cmd &`, `nohup`) would otherwise
@@ -79,6 +88,7 @@ pub mod error;
 // one surface a capture refusal's loud, numbered report has to reach.
 #[cfg(unix)]
 pub mod flashback_cmd;
+pub mod fleet;
 pub mod graph_cmd;
 pub mod graph_edit;
 pub mod graph_launch_args;
@@ -104,6 +114,8 @@ pub mod node_metadata;
 mod node_metadata_accumulate;
 mod node_metadata_consume;
 pub mod node_params_info;
+mod py_lint;
+mod py_modify;
 // The `cerulion pair` verb's engine: PURE eid/name resolution ladder + the
 // `cerulion-connectd pair` argv builder + robots.toml pinning (the CLI stays
 // iroh-free; the CPace ceremony lives in the spawned sibling). No `cerulion`
@@ -269,6 +281,7 @@ pub mod ros_attach_root;
 // rmw_cerulion`). Platform-independent plan building; the exec() half is
 // `#[cfg(unix)]` with a loud non-Unix stub (mirrors `bagd`'s stub).
 pub mod ros2_cmd;
+pub mod ros2_loan_check;
 // `ros2:` graph entries — spawn + supervise stock ROS 2 processes beside a
 // native graph under `cerulion graph run` (v1: spawn/supervise only, no
 // scheduling). Reuses the multi-process supervisor's `ChildGuard`.

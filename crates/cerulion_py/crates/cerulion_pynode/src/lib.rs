@@ -8,21 +8,35 @@
 //! extension. This host is intended for deterministic graph ticks, not kHz
 //! Python loops. The stable table uses host-owned snapshot, trigger drain
 //! and Sync services, so the scheduler serves Python inputs exactly as Rust
-//! inputs. Python nodes restart from `init` without state capture or restore. A leaked
+//! inputs. Declared `cerulion.state` fields are encoded into a Rust-owned
+//! checkpoint image when each callback returns, so a Flashback capture copies
+//! that image (and the host accumulators) without entering CPython. A leaked
 //! memoryview of a discarded loan pins one publisher pool slot until Python
-//! releases it.
+//! releases it. Declared params are resolved against the node info before
+//! `node.py` runs; `@on_event` handlers run after a committed tick.
 #![deny(unsafe_op_in_unsafe_fn)]
 
-use backend::{Context as NodeContext, Loan as RawShmLoan, Publishers};
+use backend::{
+    Context as NodeContext, ContextServices, Event, EventKind, Loan as RawShmLoan, Publishers,
+};
 use cerulion_core::codegen::{parse_rosmsg, MessageSchema};
 use cerulion_core::dynamic::{FrameEncoder, SchemaSet};
-use cerulion_core::graph::node::NodeContext as NativeContext;
+use cerulion_core::error::{NodeErrorKind, TransportError};
+use cerulion_core::graph::node::{
+    BackpressurePolicy, DylibNodeEntry, NodeContext as NativeContext,
+};
+use cerulion_core::graph::params::{
+    params_from_json, resolve_params, ParamSpec, ParamType, ParamValue, ParamValues,
+};
+use cerulion_core::node_abi::{external, ExternalSourceV1};
+use cerulion_core::scheduler::{LivelinessCause, LivelinessState};
+use cerulion_core::state::StateError;
 use cerulion_core::transport::subscriber::RawInputView;
 use cerulion_core::wire::WireHeader;
 use pyo3::exceptions::{PyBufferError, PyRuntimeError, PyValueError};
 use pyo3::ffi;
 use pyo3::prelude::*;
-use pyo3::types::PyList;
+use pyo3::types::{PyDict, PyList};
 use std::cell::{Cell, RefCell};
 use std::collections::HashMap;
 #[cfg(all(not(Py_LIMITED_API), not(cerulion_pynode_limited)))]
@@ -30,7 +44,7 @@ use std::ffi::CString;
 use std::ffi::OsString;
 use std::path::PathBuf;
 use std::rc::Rc;
-use std::sync::atomic::{AtomicPtr, Ordering};
+use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::Arc;
 #[cfg(all(not(Py_LIMITED_API), not(cerulion_pynode_limited)))]
 use std::sync::{Once, OnceLock};
@@ -38,7 +52,14 @@ use std::sync::{Once, OnceLock};
 pub use cerulion_core;
 
 mod backend;
+mod raw_ingress;
 pub mod stable;
+mod state;
+
+#[doc(hidden)]
+pub use state::HostSpec;
+
+use raw_ingress::{HostRawIngress, HostRawPublisher, RawPorts};
 
 fn builtin_schemas() -> Vec<MessageSchema> {
     native_ros2_messages::BUILTIN_MSGS
@@ -118,43 +139,110 @@ fn python_error(error: PyErr) -> String {
     })
 }
 
+/// A failed node callback: the text the host reports (a Python traceback, or
+/// the host's own diagnostic) and the kind a `cerulion.NodeError` declared.
+/// Any other failure has no kind, and the runtime reports it as an untyped
+/// node error.
+#[derive(Debug)]
+pub struct HostError {
+    pub(crate) kind: Option<NodeErrorKind>,
+    pub(crate) reason: String,
+}
+
+impl HostError {
+    /// The error the runtime acts on: [`TransportError::NodeFailed`] for a
+    /// typed failure (a fatal one stops the node), else the untyped
+    /// [`TransportError::NodeError`], with the reason text unchanged.
+    pub fn into_transport(self, node_id: &str) -> TransportError {
+        match self.kind {
+            Some(kind) => TransportError::NodeFailed {
+                node_id: node_id.into(),
+                kind,
+                reason: self.reason,
+            },
+            None => TransportError::NodeError {
+                node_id: node_id.into(),
+                reason: self.reason,
+            },
+        }
+    }
+}
+
+impl From<String> for HostError {
+    fn from(reason: String) -> Self {
+        Self { kind: None, reason }
+    }
+}
+
+impl std::fmt::Display for HostError {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.write_str(&self.reason)
+    }
+}
+
+fn python_failure(error: PyErr) -> HostError {
+    let kind = Python::attach(|py| {
+        py.import("cerulion._errors")
+            .and_then(|errors| errors.call_method1("_error_kind", (error.value(py),)))
+            .and_then(|code| code.extract::<Option<u32>>())
+            .ok()
+            .flatten()
+            .and_then(NodeErrorKind::from_code)
+    });
+    HostError {
+        kind,
+        reason: python_error(error),
+    }
+}
+
 #[pyclass]
 struct HostCtx {
-    ptr: Arc<AtomicPtr<NodeContext>>,
+    active: Arc<AtomicBool>,
+    services: ContextServices,
+    raw_ports: raw_ingress::PortAccess,
+}
+
+impl HostCtx {
+    fn with_services<T>(&self, read: impl FnOnce(&ContextServices) -> T) -> PyResult<T> {
+        if !self.active.load(Ordering::Acquire) {
+            return Err(PyRuntimeError::new_err("node context is no longer alive"));
+        }
+        Ok(read(&self.services))
+    }
 }
 
 #[pymethods]
 impl HostCtx {
     fn now_ns(&self) -> PyResult<u64> {
-        let ptr = self.ptr.load(Ordering::Acquire);
-        if ptr.is_null() {
-            return Err(PyRuntimeError::new_err("node context is no longer alive"));
-        }
-        // SAFETY: Host nulls the pointer in shutdown and Drop before releasing
-        // the boxed NodeContext; the GIL serializes all access.
-        Ok(unsafe { (*ptr).clock().now_ns() })
+        self.with_services(|services| services.clock().now_ns())
+    }
+
+    fn virt_ns(&self) -> PyResult<Option<u64>> {
+        self.with_services(|services| services.clock().virt_ns())
+    }
+
+    fn ext_ns(&self) -> PyResult<Option<u64>> {
+        self.with_services(|services| services.clock().ext_ns())
+    }
+
+    fn real_ns(&self) -> PyResult<u64> {
+        self.with_services(ContextServices::real_ns)
     }
 
     #[pyo3(signature = (name, default=None))]
     fn env(&self, name: &str, default: Option<String>) -> PyResult<Option<String>> {
-        let ptr = self.ptr.load(Ordering::Acquire);
-        if ptr.is_null() {
-            return Err(PyRuntimeError::new_err("node context is no longer alive"));
-        }
-        // SAFETY: Host nulls the pointer in shutdown and Drop before releasing
-        // the boxed NodeContext; the GIL serializes all access.
-        Ok(unsafe { (*ptr).env_opt(name) }.or(default))
+        self.with_services(|services| services.env_opt(name).or(default))
     }
 
     fn request_shutdown(&self) -> PyResult<()> {
-        let ptr = self.ptr.load(Ordering::Acquire);
-        if ptr.is_null() {
+        self.with_services(ContextServices::request_shutdown)
+    }
+
+    fn raw_ingress(&self) -> PyResult<HostRawIngress> {
+        if !self.active.load(Ordering::Acquire) {
             return Err(PyRuntimeError::new_err("node context is no longer alive"));
         }
-        // SAFETY: Host nulls the pointer in shutdown and Drop before releasing
-        // the boxed NodeContext; the GIL serializes all access.
-        unsafe { (*ptr).request_shutdown() };
-        Ok(())
+        raw_ingress::open_ingress(&self.raw_ports)
     }
 }
 
@@ -236,6 +324,21 @@ impl HostFrame {
         self.released.get()
     }
 
+    fn _wire_header(&self) -> PyResult<(u64, u32, u32, u64, u64)> {
+        if self.released.get() {
+            return Err(PyValueError::new_err("input frame was released"));
+        }
+        let header = WireHeader::read_from_buf(self.bytes())
+            .ok_or_else(|| PyValueError::new_err("input frame has no valid wire header"))?;
+        Ok((
+            header.schema_hash,
+            header.total_size,
+            header.sequence,
+            header.timestamp_ns,
+            header.step_tag.raw(),
+        ))
+    }
+
     fn _check_alive(&self, py: Python<'_>) -> PyResult<()> {
         if !self.released.get() {
             return Ok(());
@@ -260,6 +363,137 @@ struct NodeMetadata {
     input_names: Vec<String>,
     input_hashes: HashMap<String, u64>,
     outputs: HashMap<String, LoanMeta>,
+}
+
+struct NodeParams {
+    specs: Vec<ParamSpec>,
+    values: ParamValues,
+}
+
+impl NodeParams {
+    fn resolve(info: &[u8], supplied: &[u8]) -> Result<Self, String> {
+        let text = std::str::from_utf8(info.strip_suffix(&[0]).unwrap_or(info))
+            .map_err(|error| format!("node metadata is not UTF-8: {error}"))?;
+        let specs = DylibNodeEntry::parse_info_json_labeled(text, "Python node")?
+            .params()
+            .to_vec();
+        let supplied = if supplied.is_empty() {
+            ParamValues::new()
+        } else {
+            let text = std::str::from_utf8(supplied)
+                .map_err(|error| format!("node params are not UTF-8: {error}"))?;
+            params_from_json(text).map_err(|error| format!("invalid node params: {error}"))?
+        };
+        let values = resolve_params("Python node", &specs, &supplied)
+            .map_err(|problem| problem.to_string())?;
+        Ok(Self { specs, values })
+    }
+
+    /// The values as the Python node reads them. An `f32` param is narrowed
+    /// to the `f32` a Rust node's field holds.
+    fn to_python<'py>(&self, py: Python<'py>) -> PyResult<Bound<'py, PyDict>> {
+        let values = PyDict::new(py);
+        for (name, value) in &self.values {
+            let narrow = self
+                .specs
+                .iter()
+                .any(|spec| spec.name == *name && spec.ty == ParamType::F32);
+            match value {
+                ParamValue::Bool(flag) => values.set_item(name, *flag)?,
+                ParamValue::Int(integer) => values.set_item(name, *integer)?,
+                ParamValue::UInt(integer) => values.set_item(name, *integer)?,
+                ParamValue::Float(float) if narrow => {
+                    values.set_item(name, f64::from(*float as f32))?
+                }
+                ParamValue::Float(float) => values.set_item(name, *float)?,
+                ParamValue::Str(text) => values.set_item(name, text)?,
+            }
+        }
+        Ok(values)
+    }
+}
+
+struct EventHandler {
+    kind: EventKind,
+    port: String,
+    method: String,
+}
+
+impl EventHandler {
+    fn declared(class: &Bound<'_, PyAny>) -> Result<Vec<Self>, String> {
+        class
+            .getattr("__cerulion_event_handlers__")
+            .and_then(|handlers| handlers.extract::<Vec<(String, String, String)>>())
+            .map_err(python_error)?
+            .into_iter()
+            .map(|(kind, port, method)| {
+                let kind = EventKind::from_name(&kind)
+                    .ok_or_else(|| format!("unknown event kind {kind:?} on handler {method:?}"))?;
+                Ok(Self { kind, port, method })
+            })
+            .collect()
+    }
+}
+
+/// The handler's keyword fields for `cerulion._events`' class of `event`.
+fn event_fields<'py>(py: Python<'py>, event: &Event) -> PyResult<Bound<'py, PyDict>> {
+    let fields = PyDict::new(py);
+    match event {
+        Event::Backpressure(event) => {
+            match event.policy {
+                BackpressurePolicy::DropOldest => fields.set_item("policy", "drop_oldest")?,
+                BackpressurePolicy::Block => fields.set_item("policy", "block")?,
+                BackpressurePolicy::Sample(every) => {
+                    let sample = PyDict::new(py);
+                    sample.set_item("sample", every)?;
+                    fields.set_item("policy", sample)?;
+                }
+            }
+            fields.set_item("input_name", &*event.input_name)?;
+            fields.set_item("count_total", event.count_total)?;
+            fields.set_item("count_in_regime", event.count_in_regime)?;
+            fields.set_item("dropped", event.dropped)?;
+            fields.set_item("regime_started_at_ns", event.regime_started_at_ns)?;
+            fields.set_item("buffer_capacity", event.buffer_capacity)?;
+        }
+        Event::ExpectWithin(event) => {
+            fields.set_item("input_name", &*event.input_name)?;
+            fields.set_item("expect_within_ms", event.expect_within_ms)?;
+            fields.set_item("elapsed_ms", event.elapsed_ms)?;
+            fields.set_item("count_total", event.count_total)?;
+            fields.set_item("missed_at_ns", event.missed_at_ns)?;
+        }
+        Event::PromiseWithin(event) => {
+            fields.set_item("output_name", &*event.output_name)?;
+            fields.set_item("promise_within_ms", event.promise_within_ms)?;
+            fields.set_item("elapsed_ms", event.elapsed_ms)?;
+            fields.set_item("count_total", event.count_total)?;
+            fields.set_item("missed_at_ns", event.missed_at_ns)?;
+        }
+        Event::Liveliness(event) => {
+            fields.set_item("input_name", &*event.input_name)?;
+            fields.set_item(
+                "state",
+                match event.state {
+                    LivelinessState::Alive => "alive",
+                    LivelinessState::Lost => "lost",
+                    _ => "unknown",
+                },
+            )?;
+            fields.set_item(
+                "cause",
+                match event.cause {
+                    LivelinessCause::PublisherConnected => "publisher_connected",
+                    LivelinessCause::PublisherDisconnected => "publisher_disconnected",
+                    _ => "unknown",
+                },
+            )?;
+            fields.set_item("count_total", event.count_total)?;
+            fields.set_item("changed_at_ns", event.changed_at_ns)?;
+            fields.set_item("publisher_count", event.publisher_count)?;
+        }
+    }
+    Ok(fields)
 }
 
 #[pyclass(unsendable)]
@@ -456,6 +690,8 @@ fn install_host_module(py: Python<'_>) -> PyResult<()> {
     module.add_class::<HostCtx>()?;
     module.add_class::<HostTick>()?;
     module.add_class::<HostFrame>()?;
+    module.add_class::<HostRawIngress>()?;
+    module.add_class::<HostRawPublisher>()?;
     py.import("sys")?
         .getattr("modules")?
         .set_item("cerulion_pynode._host", module)?;
@@ -561,7 +797,9 @@ fn initialize_python() -> Result<(), String> {
 
 pub struct Host {
     ctx: Box<NodeContext>,
-    ctx_ptr: Arc<AtomicPtr<NodeContext>>,
+    ctx_active: Arc<AtomicBool>,
+    raw_ports: RawPorts,
+    external: Option<Result<ExternalSourceV1, String>>,
     runtime: Py<PyAny>,
     schemas: Rc<SchemaSet>,
     input_names: Vec<String>,
@@ -573,35 +811,55 @@ pub struct Host {
     /// (`None` for an input with no frame). Emptied at the end of every tick
     /// and reused, so the steady-state tick pushes without allocating.
     frame_scratch: Vec<Option<Py<HostFrame>>>,
+    /// The `@on_event` handlers, polled in this order after each committed tick.
+    handlers: Vec<EventHandler>,
     warned_threads: bool,
+    /// The state schema the library was built with.
+    spec: HostSpec,
+    /// The captured user state as of the last callback.
+    image: state::CheckpointImage,
+    /// Whether the Python runtime checkpoints its state; a `cerulion`
+    /// package that predates state does not, and every capture is refused.
+    checkpoints: bool,
+    /// The host-owned buffers of the `input(accumulate=True)` inputs.
+    accumulators: cerulion_core::graph::node_plugin_abi::AccumulatorSet,
+    /// One cap per input in declaration order, `None` for a plain input.
+    accumulate_caps: Vec<Option<usize>>,
+    /// The accumulated frame objects of the tick in progress, with their
+    /// input index. Emptied at the end of every tick, capacity kept.
+    batch_scratch: Vec<(usize, Py<HostFrame>)>,
 }
 
-/// Nulls the shared context pointer unless disarmed: `Host::init` hands Python
-/// a `HostCtx` before every later check has passed, and a node that keeps that
-/// handle through a failed `init` must get "no longer alive", never a read of
-/// the context the failure then frees.
-struct CtxPtrGuard<'a> {
-    ptr: &'a AtomicPtr<NodeContext>,
+/// Clears the shared context liveness flag unless disarmed: `Host::init` hands
+/// Python a `HostCtx` before every later check has passed, and a node that
+/// keeps that handle through a failed `init` must get "no longer alive".
+struct CtxActiveGuard<'a> {
+    active: &'a AtomicBool,
     armed: bool,
 }
 
-impl Drop for CtxPtrGuard<'_> {
+impl Drop for CtxActiveGuard<'_> {
     fn drop(&mut self) {
         if self.armed {
-            self.ptr.store(std::ptr::null_mut(), Ordering::Release);
+            self.active.store(false, Ordering::Release);
         }
     }
 }
 
-// SAFETY: Hosts are only entered while CPython's process-wide GIL is held.
-// The ABI map may move a Host between callers, but no Host state is accessed
-// concurrently; the embedded interpreter and NodeContext remain serialized by
-// that GIL invariant.
+// SAFETY: Hosts are entered under CPython's process-wide GIL for all Python
+// callbacks and interpreter state, while `raw_ports` is internally synchronized
+// by a `Mutex` so `Host::drop` can close raw publishers without holding the
+// GIL. The ABI map may move a Host between callers, and no unsynchronized Host
+// state is accessed concurrently.
 unsafe impl Send for Host {}
 
 impl Drop for Host {
     fn drop(&mut self) {
-        self.ctx_ptr.store(std::ptr::null_mut(), Ordering::Release);
+        self.ctx_active.store(false, Ordering::Release);
+        self.raw_ports.close();
+        Python::attach(|py| {
+            let _ = self.runtime.call_method0(py, "_release_handles");
+        });
     }
 }
 
@@ -978,21 +1236,66 @@ impl Host {
     /// Load the node module and build its instance. `first_instance` is false
     /// when another instance of this node type (another `Host` of the same
     /// cdylib) is alive in the process; node-directory activation uses the
-    /// process-wide Python registry.
+    /// process-wide Python registry. This entry carries no params, so every
+    /// declared param runs with its default. `host_spec` is the library's
+    /// baked host spec (empty for a library built without one).
     pub fn init(
         ctx: Box<NativeContext>,
         module_name: &str,
         sys_path: &[&str],
         info: &[u8],
+        host_spec: &[u8],
         first_instance: bool,
-    ) -> Result<Self, String> {
+    ) -> Result<Self, HostError> {
+        let spec = HostSpec::parse(host_spec, module_name)?;
         Self::init_backend(
             Box::new(NodeContext::Native(ctx)),
             module_name,
             sys_path,
             info,
+            &[],
             first_instance,
+            spec,
         )
+    }
+
+    /// Refuse a Python declaration whose state, custom hooks or accumulate
+    /// caps differ from the baked host spec, then register each accumulate
+    /// input before any user code runs, as a Rust node does.
+    fn bind_host_spec(
+        class: &Bound<'_, PyAny>,
+        spec: &HostSpec,
+        info: &[u8],
+        module_name: &str,
+        inputs: &[String],
+        ctx: &mut NodeContext,
+        accumulators: &mut cerulion_core::graph::node_plugin_abi::AccumulatorSet,
+    ) -> Result<Vec<Option<usize>>, String> {
+        let declared = match class.getattr("__cerulion_host_spec__") {
+            Ok(method) => method
+                .call0()
+                .and_then(|document| document.extract::<String>())
+                .map_err(python_error)?,
+            // A `cerulion` package that predates state declares none.
+            Err(_) => String::new(),
+        };
+        let declared = HostSpec::parse(declared.as_bytes(), module_name)
+            .map_err(|error| format!("invalid Python host spec: {error}"))?;
+        spec.check_declaration(&declared, inputs.len())?;
+        if spec.external() != crate::stable::is_external(info) {
+            return Err(
+                "node metadata is stale: baked host spec external flag disagrees with baked info; \
+                 rebuild the node with `cerulion node build`"
+                    .into(),
+            );
+        }
+        let caps = spec.accumulate_caps(inputs.len());
+        for (name, cap) in inputs.iter().zip(&caps) {
+            if let Some(cap) = cap {
+                ctx.register_accumulate(accumulators, name, *cap)?;
+            }
+        }
+        Ok(caps)
     }
 
     fn init_backend(
@@ -1000,10 +1303,13 @@ impl Host {
         module_name: &str,
         sys_path: &[&str],
         info: &[u8],
+        params: &[u8],
         first_instance: bool,
-    ) -> Result<Self, String> {
+        spec: HostSpec,
+    ) -> Result<Self, HostError> {
+        let params = NodeParams::resolve(info, params)?;
         initialize_python()?;
-        Python::attach(|py| -> Result<Self, String> {
+        Python::attach(|py| -> Result<Self, HostError> {
             install_host_module(py).map_err(python_error)?;
             Self::install_search_path(py, sys_path)?;
             Self::activate_node_dir(py, sys_path.first().copied(), first_instance)?;
@@ -1024,7 +1330,7 @@ impl Host {
                 .and_then(|sys| sys.getattr("modules"))
                 .and_then(|modules| modules.call_method1("pop", (module_name, py.None())))
                 .map_err(python_error)?;
-            let module = py.import(module_name).map_err(python_error)?;
+            let module = py.import(module_name).map_err(python_failure)?;
             let mut classes = Vec::new();
             for (name, value) in module.dict().iter() {
                 if value.hasattr("__cerulion_ports__").map_err(python_error)? {
@@ -1034,21 +1340,36 @@ impl Host {
             if classes.len() != 1 {
                 return Err(format!(
                     "module {module_name:?} must contain exactly one class with __cerulion_ports__"
-                ));
+                )
+                .into());
             }
             let metadata = Self::metadata(info, &classes[0].1)?;
+            let handlers = EventHandler::declared(&classes[0].1)?;
+            let mut accumulators = cerulion_core::graph::node_plugin_abi::AccumulatorSet::new();
+            let accumulate_caps = Self::bind_host_spec(
+                &classes[0].1,
+                &spec,
+                info,
+                module_name,
+                &metadata.input_names,
+                &mut ctx,
+                &mut accumulators,
+            )?;
             let schemas = node_schemas(&workspace)?;
-            let ctx_ptr = Arc::new(AtomicPtr::new((&mut *ctx) as *mut NodeContext));
+            let ctx_active = Arc::new(AtomicBool::new(true));
             // Armed from here: Python can retain the HostCtx handed out below,
-            // and every `?` until the Host exists frees `ctx` on the way out.
-            let mut guard = CtxPtrGuard {
-                ptr: &ctx_ptr,
+            // and every `?` until the Host exists marks it dead on the way out.
+            let mut guard = CtxActiveGuard {
+                active: &ctx_active,
                 armed: true,
             };
+            let raw_ports = RawPorts::new(ctx.raw_ingress());
             let host_ctx = Py::new(
                 py,
                 HostCtx {
-                    ptr: ctx_ptr.clone(),
+                    active: Arc::clone(&ctx_active),
+                    services: ctx.services(),
+                    raw_ports: raw_ports.access(),
                 },
             )
             .map_err(python_error)?;
@@ -1056,6 +1377,7 @@ impl Host {
                 .import("cerulion._node")
                 .and_then(|m| m.getattr("_Runtime"))
                 .map_err(python_error)?;
+            let param_values = params.to_python(py).map_err(python_error)?;
             let runtime = runtime_cls
                 .call1((
                     classes[0].1.clone(),
@@ -1063,8 +1385,9 @@ impl Host {
                     py.None(),
                     workspace.to_string_lossy().into_owned(),
                     sys_path.first().copied(),
+                    param_values,
                 ))
-                .map_err(python_error)?;
+                .map_err(python_failure)?;
             let declaration = classes[0]
                 .1
                 .getattr("__cerulion_info__")
@@ -1073,12 +1396,13 @@ impl Host {
                 .map_err(python_error)?;
             Self::validate_declaration_metadata(&metadata, &declaration)?;
             Self::validate_declaration_matches_info(info, &declaration)?;
-            guard.armed = false;
-            drop(guard);
+            let checkpoints = runtime.hasattr("checkpoint").map_err(python_error)?;
             let runtime = runtime.unbind();
             let mut host = Self {
                 ctx,
-                ctx_ptr,
+                ctx_active: Arc::clone(&ctx_active),
+                raw_ports,
+                external: None,
                 runtime,
                 schemas: Rc::new(schemas),
                 input_names: metadata.input_names,
@@ -1087,11 +1411,141 @@ impl Host {
                 next_sequences: HashMap::new(),
                 held_copies: HashMap::new(),
                 frame_scratch: Vec::new(),
+                handlers,
                 warned_threads: false,
+                spec,
+                image: state::CheckpointImage::default(),
+                checkpoints,
+                accumulators,
+                accumulate_caps,
+                batch_scratch: Vec::new(),
             };
+            // The state `init` leaves is the first capture; a value that cannot
+            // be captured fails the node here, not at its first anchor.
+            host.refresh_checkpoint().map_err(|error| HostError {
+                kind: error.kind,
+                reason: format!("state checkpoint after init failed: {}", error.reason),
+            })?;
+            guard.armed = false;
+            drop(guard);
             Self::warn_extra_threads(py, &mut host.warned_threads);
             Ok(host)
         })
+    }
+
+    /// Re-encode the declared state into the checkpoint image. Runs under
+    /// the GIL when a callback returns; a failure keeps the previous image
+    /// and refuses every capture until a later refresh succeeds.
+    fn refresh_checkpoint(&mut self) -> Result<(), HostError> {
+        if !self.checkpoints {
+            self.image.refuse(
+                "the installed cerulion package predates Python node state, so this node \
+                 has no capture; install the cerulion that matches this node library",
+            );
+            return Ok(());
+        }
+        let image = &mut self.image;
+        let schema = self.spec.schema();
+        let runtime = &self.runtime;
+        Python::attach(|py| {
+            let read = (|| -> Result<_, HostError> {
+                let state = runtime
+                    .call_method0(py, "checkpoint")
+                    .map_err(python_failure)?;
+                // hot-path-alloc-ok: the declared state crosses as Python values.
+                let (values, custom, refusal): (
+                    Bound<'_, PyList>,
+                    Option<Bound<'_, PyAny>>,
+                    Option<String>,
+                ) = state.bind(py).extract().map_err(python_error)?;
+                Ok((values, custom, refusal))
+            })();
+            match read {
+                Ok((values, custom, refusal)) => image
+                    .refresh(schema, &values, custom.as_ref(), refusal)
+                    .map_err(HostError::from),
+                Err(error) => {
+                    image.invalidate(&error.reason);
+                    Err(error)
+                }
+            }
+        })
+    }
+
+    pub(crate) fn capture_refusal(&self) -> Option<&str> {
+        self.image.refusal()
+    }
+
+    pub(crate) fn capture(
+        &self,
+        sink: &mut dyn cerulion_core::state::StateSink,
+    ) -> Result<(), TransportError> {
+        let bytes = self.image.bytes();
+        if !bytes.is_empty() && sink.write(bytes).is_err() {
+            sink.refuse();
+            return Err(TransportError::GraphError {
+                reason: StateError::SinkFull.to_string(),
+            });
+        }
+        self.accumulators.capture(sink)
+    }
+
+    // hot-path-alloc-ok-fn: state restore is a cold lifecycle operation.
+    pub(crate) fn restore(&mut self, bytes: &[u8]) -> Result<(), TransportError> {
+        let codec = |error: StateError| TransportError::GraphError {
+            reason: error.to_string(),
+        };
+        let mut cursor = cerulion_core::state::StateCursor::new(bytes);
+        let staged =
+            state::StagedRestore::decode(self.spec.schema(), &mut cursor).map_err(codec)?;
+        let mut scan = cursor.clone();
+        self.accumulators.validate_only(&mut scan)?;
+        scan.finish().map_err(codec)?;
+        let canonical = staged.encode_canonical(self.spec.schema()).map_err(codec)?;
+
+        let mut backup = Vec::new();
+        if !self.accumulators.is_empty() {
+            let mut backup_sink = state::BufferSink(&mut backup);
+            self.accumulators.capture(&mut backup_sink)?;
+            if let Err(error) = self.accumulators.restore(&mut cursor) {
+                let mut rollback = cerulion_core::state::StateCursor::new(&backup);
+                let _ = self.accumulators.restore(&mut rollback);
+                return Err(error);
+            }
+            if let Some(failure) = self.ctx.take_failure() {
+                let mut rollback = cerulion_core::state::StateCursor::new(&backup);
+                let _ = self.accumulators.restore(&mut rollback);
+                return Err(failure);
+            }
+        }
+
+        let schema = self.spec.schema();
+        let runtime = &self.runtime;
+        let applied = Python::attach(|py| -> Result<(), HostError> {
+            let (values, custom) = staged.to_python(py, schema).map_err(python_error)?;
+            if values.is_empty() && custom.is_none() {
+                return Ok(());
+            }
+            runtime
+                .call_method1(py, "restore", (values, custom))
+                .map_err(python_failure)?;
+            Ok(())
+        });
+        if let Err(error) = applied {
+            if !backup.is_empty() {
+                let mut rollback = cerulion_core::state::StateCursor::new(&backup);
+                let _ = self.accumulators.restore(&mut rollback);
+            }
+            let _ = self.refresh_checkpoint();
+            return Err(TransportError::GraphError {
+                reason: format!(
+                    "the Python node refused the restored state: {}",
+                    error.reason
+                ),
+            });
+        }
+        self.image.adopt(&canonical);
+        cursor.finish().map_err(codec)
     }
 
     /// Run one Python tick and commit its touched outputs.
@@ -1114,15 +1568,113 @@ impl Host {
     /// happens: the frame, tick and loan objects Python code receives are
     /// CPython heap objects by nature, each wrapping the SHM bytes without a
     /// copy, and the touched-output list crosses back as Python values.
-    pub fn tick(&mut self) -> Result<(), String> {
+    ///
+    /// # Events
+    ///
+    /// Only after the tick succeeded and its outputs are committed, with the
+    /// tick handle, input views and loans closed, is each `@on_event`
+    /// handler's event polled, once, in declaration order. A failed tick
+    /// polls none; a failing handler ends the round with its error.
+    ///
+    /// # State
+    ///
+    /// The declared state is checkpointed after every tick, committed or
+    /// failed, and after its event handlers: a capture then holds exactly the
+    /// state the next callback starts from.
+    pub fn tick(&mut self) -> Result<(), HostError> {
+        let result = self.commit_tick().and_then(|()| self.dispatch_events());
+        let checkpoint = self.refresh_checkpoint();
+        match (result, checkpoint) {
+            (Err(mut error), Err(checkpoint)) => {
+                error.reason.push_str(&format!(
+                    "\nstate checkpoint also failed: {}",
+                    checkpoint.reason
+                ));
+                Err(error)
+            }
+            (Err(error), Ok(())) => Err(error),
+            (Ok(()), Err(checkpoint)) => Err(HostError {
+                kind: checkpoint.kind,
+                reason: format!("state checkpoint after tick failed: {}", checkpoint.reason),
+            }),
+            (Ok(()), Ok(())) => Ok(()),
+        }
+    }
+
+    fn dispatch_events(&mut self) -> Result<(), HostError> {
+        if self.handlers.is_empty() {
+            return Ok(());
+        }
+        let ctx = &mut self.ctx;
+        let runtime = &self.runtime;
+        Python::attach(|py| {
+            for handler in &self.handlers {
+                let Some(event) = ctx.take_event(handler.kind, &handler.port) else {
+                    continue;
+                };
+                // hot-path-alloc-ok: only a pending event crosses, as the
+                // dataclass the handler takes.
+                let fields = event_fields(py, &event).map_err(python_error)?;
+                runtime
+                    .call_method1(
+                        py,
+                        "on_event",
+                        (handler.method.as_str(), handler.kind.name(), fields),
+                    )
+                    .map_err(python_failure)?;
+            }
+            Ok(())
+        })
+    }
+
+    fn commit_tick(&mut self) -> Result<(), HostError> {
         let clock = self.ctx.clock().clone();
         let (mut publishers, mut subscribers) = self.ctx.split();
         let publishers_ptr = (&mut publishers as *mut Publishers<'_>).cast::<()>();
+        if !self.accumulators.is_empty() {
+            // Offer each accumulated batch once for this fire, as the Rust
+            // tick adapter does before the user body.
+            self.accumulators.mark_all_served();
+        }
         Python::attach(|py| {
             let frames = &mut self.frame_scratch;
             frames.clear();
-            let result = (|| -> Result<(), String> {
-                for name in &self.input_names {
+            let batches = &mut self.batch_scratch;
+            batches.clear();
+            let result = (|| -> Result<(), HostError> {
+                for (index, name) in self.input_names.iter().enumerate() {
+                    if self.accumulate_caps.get(index).copied().flatten().is_some() {
+                        frames.push(None);
+                        let hash = self.input_hashes[name];
+                        let served = self.accumulators.serving_info(name).unwrap_or_default();
+                        for frame_index in 0..served.count as usize {
+                            let read = self
+                                .accumulators
+                                .raw_frame(name, frame_index, hash)
+                                .map_err(|error| {
+                                    HostError::from(format!(
+                                        "accumulated input '{name}' frame {frame_index}: {}",
+                                        cerulion_core::graph::node_plugin_abi::diagnostic_reason(
+                                            &error
+                                        )
+                                    ))
+                                })?;
+                            // hot-path-alloc-ok: one CPython object per accumulated
+                            // frame, wrapping the host-held bytes without a copy.
+                            let frame = Py::new(
+                                py,
+                                HostFrame {
+                                    backing: FrameBacking::Plugin(read),
+                                    schema_hash: hash,
+                                    released: Cell::new(false),
+                                    exports: Cell::new(0),
+                                },
+                            )
+                            .map_err(python_error)?;
+                            batches.push((index, frame));
+                        }
+                        continue;
+                    }
                     let backing = match self.input_hashes.get(name) {
                         Some(&hash) => subscribers.read(name, hash, &mut self.held_copies)?,
                         None => None,
@@ -1173,69 +1725,115 @@ impl Host {
                         .map(|frame| frame.as_ref().map(|frame| frame.clone_ref(py))),
                 )
                 .map_err(python_error)?;
+                // hot-path-alloc-ok: an accumulate node's batches cross as one
+                // CPython list per tick, `(frames, dropped, dropped_total)` per
+                // accumulate input and `None` per plain input.
+                let batch_list = if self.accumulators.is_empty() {
+                    None
+                } else {
+                    let list = PyList::empty(py);
+                    for (index, name) in self.input_names.iter().enumerate() {
+                        if self.accumulate_caps.get(index).copied().flatten().is_none() {
+                            list.append(py.None()).map_err(python_error)?;
+                            continue;
+                        }
+                        let served = self.accumulators.serving_info(name).unwrap_or_default();
+                        let served_frames = PyList::new(
+                            py,
+                            batches
+                                .iter()
+                                .filter(|(input, _)| *input == index)
+                                .map(|(_, frame)| frame.clone_ref(py)),
+                        )
+                        .map_err(python_error)?;
+                        list.append((served_frames, served.dropped, served.dropped_total))
+                            .map_err(python_error)?;
+                    }
+                    Some(list)
+                };
                 // hot-path-alloc-ok: the touched outputs cross back from Python as
                 // `(name, loan)` pairs, one small Vec per tick.
-                let call_result = (|| -> Result<Vec<(String, Py<HostLoan>)>, String> {
-                    self.runtime
-                        .call_method1(py, "begin_tick", (tick.clone_ref(py), frame_list))
-                        .map_err(python_error)?;
+                let call_result = (|| -> Result<Vec<(String, Py<HostLoan>)>, HostError> {
+                    match &batch_list {
+                        Some(batch_list) => self.runtime.call_method1(
+                            py,
+                            "begin_tick",
+                            (tick.clone_ref(py), frame_list, batch_list),
+                        ),
+                        None => self.runtime.call_method1(
+                            py,
+                            "begin_tick",
+                            (tick.clone_ref(py), frame_list),
+                        ),
+                    }
+                    .map_err(python_failure)?;
                     self.runtime
                         .call_method0(py, "run_tick")
-                        .map_err(python_error)?;
+                        .map_err(python_failure)?;
                     self.runtime
                         .call_method0(py, "end_tick")
                         .and_then(|value| value.extract(py))
-                        .map_err(python_error)
+                        .map_err(python_failure)
                 })();
                 state.active.set(false);
                 state.publishers.set(std::ptr::null_mut());
                 let (touched, tick_error) = match call_result {
                     Ok(touched) if publishers.pending_failure() => (
                         touched,
-                        Some("host service failed during Python tick".into()),
+                        Some(HostError::from(
+                            "host service failed during Python tick".to_string(),
+                        )),
                     ),
                     Ok(touched) => (touched, None),
-                    Err(error) => {
-                        let mut message = error;
+                    Err(mut failure) => {
                         if let Err(cleanup_error) = self
                             .runtime
                             .call_method0(py, "abort_tick")
                             .map(|_| ())
                             .map_err(python_error)
                         {
-                            message.push_str(&format!(
+                            failure.reason.push_str(&format!(
                                 "\nfailed tick cleanup failed: {cleanup_error}"
                             ));
                         }
-                        (Vec::new(), Some(message))
+                        (Vec::new(), Some(failure))
                     }
                 };
                 // Every frame is released at tick end; one still exported (a NumPy
                 // array or memoryview kept past `tick()`) names the input.
-                let retained_input =
-                    frames
-                        .iter()
-                        .zip(&self.input_names)
-                        .find_map(|(frame, name)| {
-                            let frame_ref = frame.as_ref()?.bind(py).borrow();
-                            frame_ref.released.set(true);
-                            (frame_ref.exports.get() > 0).then_some(name.as_str())
-                        });
+                let mut retained_input: Option<&str> = None;
+                for (frame, name) in frames.iter().zip(&self.input_names) {
+                    let Some(frame) = frame else { continue };
+                    let frame_ref = frame.bind(py).borrow();
+                    frame_ref.released.set(true);
+                    if retained_input.is_none() && frame_ref.exports.get() > 0 {
+                        retained_input = Some(name.as_str());
+                    }
+                }
+                for (index, frame) in batches.iter() {
+                    let frame_ref = frame.bind(py).borrow();
+                    frame_ref.released.set(true);
+                    if retained_input.is_none() && frame_ref.exports.get() > 0 {
+                        retained_input = Some(self.input_names[*index].as_str());
+                    }
+                }
                 if tick_error.is_some() || retained_input.is_some() {
                     for loan in state.loans.borrow().iter() {
                         loan.bind(py).borrow_mut().discard();
                     }
                     let had_tick_error = tick_error.is_some();
-                    let mut message = tick_error.unwrap_or_else(|| {
-                    format!(
-                        "retained view of input '{}' escaped tick(); NumPy/memoryview views of inputs are tick-scoped",
-                        retained_input.unwrap_or("<unknown>")
-                    )
-                });
+                    let mut failure = tick_error.unwrap_or_else(|| {
+                        HostError::from(format!(
+                            "retained view of input '{}' escaped tick(); NumPy/memoryview views of inputs are tick-scoped",
+                            retained_input.unwrap_or("<unknown>")
+                        ))
+                    });
                     if had_tick_error && retained_input.is_some() {
-                        message.push_str("\ninput view retained across a failed tick");
+                        failure
+                            .reason
+                            .push_str("\ninput view retained across a failed tick");
                     }
-                    return Err(message);
+                    return Err(failure);
                 }
                 let preflight = (|| -> Result<(), String> {
                     for (index, (name, loan_object)) in touched.iter().enumerate() {
@@ -1289,7 +1887,7 @@ impl Host {
                     for remaining in state.loans.borrow().iter() {
                         remaining.bind(py).borrow_mut().discard();
                     }
-                    return Err(error);
+                    return Err(error.into());
                 }
                 let total_outputs = touched.len();
                 let mut committed = 0usize;
@@ -1344,36 +1942,82 @@ impl Host {
                         }
                         return Err(format!(
                         "output '{name}' publish failed after {committed} of {total_outputs} outputs were committed: {error}"
-                    ));
+                    )
+                        .into());
                     }
                 }
                 Self::warn_extra_threads(py, &mut self.warned_threads);
                 Ok(())
             })();
             // The frame objects go with the tick, under the GIL, so each SHM
-            // sample is released now and not on some later attach; the Vec
-            // keeps its capacity for the next tick.
+            // sample is released now and not on some later attach; the Vecs
+            // keep their capacity for the next tick.
             frames.clear();
+            batches.clear();
             result
         })
     }
 
-    pub fn shutdown(&mut self) -> Result<(), String> {
+    /// Query and cache the node's source once. A doorbell fd is handed off
+    /// exactly once by the Python callback, even if the ABI is queried again.
+    pub fn external_source(&mut self) -> Result<ExternalSourceV1, String> {
+        if !self.ctx_active.load(Ordering::Acquire) {
+            return Err("node context is no longer alive".into());
+        }
+        self.external
+            .get_or_insert_with(|| {
+                let (kind, fd) = Python::attach(|py| {
+                    self.runtime
+                        .call_method0(py, "external_source")
+                        .and_then(|source| source.extract::<(String, i32)>(py))
+                        .map_err(python_error)
+                })?;
+                let (kind, flags) = match kind.as_str() {
+                    "device_fd" if fd >= 0 => (external::DEVICE_FD, 0),
+                    "doorbell_fd" if fd >= 0 => (
+                        external::DOORBELL_FD,
+                        external::HOST_CLOSES | external::RETAIN_PROCESS,
+                    ),
+                    "host_driven" if fd == -1 => (external::HOST_DRIVEN, 0),
+                    _ => return Err("invalid external source kind or fd".into()),
+                };
+                Ok(ExternalSourceV1 {
+                    kind,
+                    flags,
+                    fd: i64::from(fd),
+                })
+            })
+            .clone()
+    }
+
+    pub fn shutdown(&mut self) -> Result<(), HostError> {
+        if !self.ctx_active.load(Ordering::Acquire) {
+            return Ok(());
+        }
         let result = Python::attach(|py| {
             self.runtime
                 .call_method0(py, "shutdown")
-                .map_err(python_error)?;
+                .map_err(python_failure)?;
             Ok(())
         });
-        self.ctx_ptr.store(std::ptr::null_mut(), Ordering::Release);
+        self.ctx_active.store(false, Ordering::Release);
+        self.raw_ports.close();
         result
     }
 }
 
+/// Export one Python node type from its cdylib: the stable node table and
+/// the legacy native entry points. `info` is the node's `NodeInfo` JSON;
+/// `host_spec` is the `__cerulion_host_spec__()` JSON the library was built
+/// with (its declared state, custom hooks and accumulate caps). Without
+/// `host_spec` the library hosts a stateless node with no accumulate input.
 #[macro_export]
 macro_rules! export_node {
-    (module: $module:literal, sys_path: [$($path:expr),* $(,)?], info: $info:ident) => {
-        $crate::export_stable_node! { module: $module, sys_path: [$($path),*], info: $info }
+    (module: $module:literal, sys_path: [$($path:expr),* $(,)?], info: $info:ident $(,)?) => {
+        $crate::export_node! { module: $module, sys_path: [$($path),*], info: $info, host_spec: b"" }
+    };
+    (module: $module:literal, sys_path: [$($path:expr),* $(,)?], info: $info:ident, host_spec: $spec:expr $(,)?) => {
+        $crate::export_stable_node! { module: $module, sys_path: [$($path),*], info: $info, host_spec: $spec }
         static NODES: ::std::sync::Mutex<
             ::std::option::Option<::std::collections::HashMap<u64, $crate::Host>>,
         > = ::std::sync::Mutex::new(::std::option::Option::None);
@@ -1449,7 +2093,7 @@ macro_rules! export_node {
                 };
                 let first_instance = nodes.as_ref().is_none_or(|nodes| nodes.is_empty());
                 let init = ::std::panic::catch_unwind(::std::panic::AssertUnwindSafe(|| {
-                    $crate::Host::init(ctx, $module, &[$($path),*], $info, first_instance)
+                    $crate::Host::init(ctx, $module, &[$($path),*], $info, $spec, first_instance)
                 }));
                 match init {
                     Ok(Ok(host)) => {
@@ -1457,7 +2101,7 @@ macro_rules! export_node {
                         nodes.get_or_insert_with(::std::collections::HashMap::new).insert(handle, host);
                         handle
                     }
-                    Ok(Err(error)) => { __set_error(error); 0 }
+                    Ok(Err(error)) => { __set_error(error.to_string()); 0 }
                     Err(_) => { __set_error("cerulion_node_init: panic caught by catch_unwind".into()); 0 }
                 }
             }));
@@ -1468,7 +2112,7 @@ macro_rules! export_node {
             let result = ::std::panic::catch_unwind(::std::panic::AssertUnwindSafe(|| {
                 let mut nodes = match NODES.lock() { Ok(v) => v, Err(_) => { __set_error("mutex poisoned".into()); return 3; } };
                 match nodes.as_mut().and_then(|v| v.get_mut(&handle)) {
-                    Some(host) => match host.tick() { Ok(()) => 0, Err(error) => { __set_error(error); 1 } },
+                    Some(host) => match host.tick() { Ok(()) => 0, Err(error) => { __set_error(error.to_string()); 1 } },
                     None => { __set_error(format!("handle {handle} not found")); 4 }
                 }
             }));
@@ -1479,7 +2123,7 @@ macro_rules! export_node {
             let result = ::std::panic::catch_unwind(::std::panic::AssertUnwindSafe(|| {
                 let mut nodes = match NODES.lock() { Ok(v) => v, Err(_) => { __set_error("mutex poisoned".into()); return 3; } };
                 match nodes.as_mut().and_then(|v| v.remove(&handle)) {
-                    Some(mut host) => match host.shutdown() { Ok(()) => 0, Err(error) => { __set_error(error); 1 } },
+                    Some(mut host) => match host.shutdown() { Ok(()) => 0, Err(error) => { __set_error(error.to_string()); 1 } },
                     None => { __set_error(format!("handle {handle} not found")); 4 }
                 }
             }));
@@ -1491,6 +2135,7 @@ macro_rules! export_node {
 #[cfg(test)]
 mod tests {
     use super::Host;
+    use cerulion_core::graph::params::ParamValue;
 
     #[test]
     fn workspace_resolution_uses_explicit_then_node_ancestor_then_cwd() {
@@ -1652,5 +2297,100 @@ mod tests {
         assert!(Host::validate_declaration_matches_info(b"{", "{}")
             .unwrap_err()
             .starts_with("invalid node metadata"));
+    }
+
+    const PARAM_INFO: &[u8] = br#"{"inputs":[],"outputs":[],"policy":{"period_ms":10},"params":[{"name":"count","type":"u32","default":50,"min":1,"max":1000},{"name":"gain","type":"f64","default":1.5},{"name":"label","type":"String","default":"left"}]}"#;
+
+    fn resolved(supplied: &str) -> Result<Vec<(String, ParamValue)>, String> {
+        super::NodeParams::resolve(PARAM_INFO, supplied.as_bytes())
+            .map(|params| params.values.into_iter().collect())
+    }
+
+    #[test]
+    fn params_resolve_to_defaults_then_host_values_in_declaration_order() {
+        let defaults = vec![
+            ("count".to_string(), ParamValue::UInt(50)),
+            ("gain".to_string(), ParamValue::Float(1.5)),
+            ("label".to_string(), ParamValue::Str("left".into())),
+        ];
+        assert_eq!(resolved(""), Ok(defaults.clone()));
+        assert_eq!(resolved("{}"), Ok(defaults));
+        assert_eq!(
+            resolved(r#"{"label":"right","count":7}"#),
+            Ok(vec![
+                ("count".to_string(), ParamValue::UInt(7)),
+                ("gain".to_string(), ParamValue::Float(1.5)),
+                ("label".to_string(), ParamValue::Str("right".into())),
+            ])
+        );
+    }
+
+    #[test]
+    fn params_outside_the_declaration_are_refused_before_python_runs() {
+        assert_eq!(
+            resolved(r#"{"count":0}"#),
+            Err("node 'Python node': param 'count' = 0 is outside [1, 1000]".to_string())
+        );
+        assert_eq!(
+            resolved(r#"{"gain":2}"#),
+            Err(
+                "node 'Python node': param 'gain' expects f64, got integer 2; a float param \
+                 takes a float value, for example 2.0"
+                    .to_string()
+            )
+        );
+        assert!(resolved(r#"{"gian":2.0}"#)
+            .unwrap_err()
+            .starts_with("node 'Python node': unknown param 'gian' (did you mean 'gain'?)"));
+        assert!(resolved("[1]")
+            .unwrap_err()
+            .starts_with("invalid node params: "));
+    }
+
+    #[test]
+    fn a_stale_param_declaration_is_reported_against_the_compiled_info() {
+        let declaration = r#"{"inputs":[],"outputs":[],"policy":{"period_ms":10},"params":[{"name":"count","type":"u32","default":60,"min":1,"max":1000},{"name":"gain","type":"f64","default":1.5},{"name":"label","type":"String","default":"left"}]}"#;
+        assert!(
+            Host::validate_declaration_matches_info(PARAM_INFO, declaration)
+                .unwrap_err()
+                .starts_with("node metadata is stale: compiled params ")
+        );
+    }
+
+    #[test]
+    fn a_typed_failure_keeps_its_kind_and_an_untyped_one_has_none() {
+        use cerulion_core::error::{NodeErrorKind, TransportError};
+        let typed = super::HostError {
+            kind: Some(NodeErrorKind::Fatal),
+            reason: "FatalNodeError: map lost\n".into(),
+        };
+        match typed.into_transport("Python node") {
+            TransportError::NodeFailed { kind, reason, .. } => {
+                assert_eq!(
+                    (kind, reason.as_str()),
+                    (NodeErrorKind::Fatal, "FatalNodeError: map lost\n")
+                )
+            }
+            other => panic!("typed failure became {other:?}"),
+        }
+        let untyped = super::HostError::from("RuntimeError: probe\n".to_string());
+        match untyped.into_transport("Python node") {
+            TransportError::NodeError { reason, .. } => assert_eq!(reason, "RuntimeError: probe\n"),
+            other => panic!("untyped failure became {other:?}"),
+        }
+    }
+
+    #[test]
+    fn every_event_kind_round_trips_its_declared_name() {
+        use super::EventKind;
+        for kind in [
+            EventKind::Backpressure,
+            EventKind::ExpectWithin,
+            EventKind::PromiseWithin,
+            EventKind::Liveliness,
+        ] {
+            assert_eq!(EventKind::from_name(kind.name()), Some(kind));
+        }
+        assert_eq!(EventKind::from_name("deadline"), None);
     }
 }

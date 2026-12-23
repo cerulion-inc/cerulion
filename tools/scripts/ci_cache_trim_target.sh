@@ -150,6 +150,20 @@ trim_profile() {
   grep -v '/\.fingerprint/' "$stale" | while IFS= read -r p; do rm -rf "$p"; done
   grep '/\.fingerprint/' "$stale" | while IFS= read -r p; do rm -rf "$p"; done
   rm -rf "$prof/incremental"
+  # Drop macOS debug bundles and hashed test/bin executables in deps/: later
+  # jobs reuse the compiled libraries (.rlib/.rmeta/.dylib/.so/.a/.o) and never
+  # execute another shard's hashed test binaries.
+  if [ -d "$prof/deps" ]; then
+    find "$prof/deps" -mindepth 1 -maxdepth 1 -name '*.dSYM' -exec rm -rf {} + 2>/dev/null || true
+    find "$prof/deps" -mindepth 1 -maxdepth 1 -type f -perm -111 2>/dev/null \
+      | awk -F/ '
+          BEGIN { h = "[0-9a-f]"; re = "-" h h h h h h h h h h h h h h h h "$" }
+          {
+            name = $NF
+            if (match(name, re)) { print $0 }
+          }' \
+      | while IFS= read -r p; do rm -f "$p"; done
+  fi
   local n_stale
   n_stale=$(awk '{ print $1 }' "$entries" | sort -u \
             | awk 'NR == FNR { live[$1] = 1; next } !($1 in live) { n++ } END { print n + 0 }' "$live" -)
@@ -246,6 +260,9 @@ self_test() {
   mkunit "$t/debug" foo 0123456789abcdef
   mkunit "$t/debug" foo fedcba9876543210
   mkunit "$t/debug" bar 00000000000000aa
+  printf 'x' > "$t/debug/deps/foo-0123456789abcdef" && chmod +x "$t/debug/deps/foo-0123456789abcdef"
+  mkdir -p "$t/debug/deps/foo-0123456789abcdef.dSYM"
+  printf 'x' > "$t/debug/deps/libfoo-0123456789abcdef.dylib" && chmod +x "$t/debug/deps/libfoo-0123456789abcdef.dylib"
   printf 'x' > "$t/debug/libfoo.rlib"            # uplifted copy: no hash
   printf 'x' > "$t/debug/deps/orphan-1111111111111111"  # no fingerprint at all
   mkdir -p "$t/debug/incremental/foo-abc"
@@ -258,6 +275,9 @@ self_test() {
   read_unit "$t/tmp/cli-scaffold-target/debug" node 2222222222222222
   cmd_trim "$t" > /dev/null
   [ -e "$t/debug/deps/libfoo-0123456789abcdef.rlib" ] || fail "case 1: live rlib removed"
+  [ -e "$t/debug/deps/libfoo-0123456789abcdef.dylib" ] || fail "case 1: live dylib removed"
+  [ ! -e "$t/debug/deps/foo-0123456789abcdef" ] || fail "case 1: hashed test executable kept"
+  [ ! -d "$t/debug/deps/foo-0123456789abcdef.dSYM" ] || fail "case 1: dSYM bundle kept"
   [ -e "$t/debug/deps/foo-0123456789abcdef.cgu0.rcgu.o" ] || fail "case 1: live object removed"
   [ -d "$t/debug/.fingerprint/foo-0123456789abcdef" ] || fail "case 1: live fingerprint removed"
   [ -d "$t/debug/build/bar-00000000000000aa" ] || fail "case 1: live build dir removed"

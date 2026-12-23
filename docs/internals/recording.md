@@ -20,7 +20,10 @@ User-facing recording docs live in `docs/bag.md`.
   metadata, and `node_inputs`, each native node's inputs with the
   backpressure and depth the run's topology reads them with
   (`replay_engine::node_input_queues`), and `env_names_left_out`, the count of names `env.json` left out
-  for not being valid UTF-8), `record_health.json` (per-topic drain health),
+  for not being valid UTF-8), `record_health.json` (per-topic drain health;
+  Flashback captures carry `capture_recorder_health.json` with cumulative
+  recorder-lifetime counts snapshotted at capture close, matching `--record`
+  accounting rather than only frames retained inside the rolling window),
   `record_coverage.json` (what was and was not recorded, and why), plus
   `graph.yaml` and `env.json` for replay.
 - The bag's `env.json` attachment and the run directory's `env.json` are
@@ -51,7 +54,7 @@ The format crate is a byte-determinism contract plus a torn-tail crash model.
 | Payloads are COPIED into the chunk arena | `write_message` copies immediately; the caller's buffer carries no lifetime obligation after return | `bag_roundtrip_test` |
 | Torn tail is readable | A truncated bag (crash before finalize) recovers every complete chunk; a corrupted chunk body is detected, never silently returned | `bag_crash_recovery_test` |
 | Reserved prefix | `__cerulion/` topics (scheduler trace, nondeterminism markers) are writer-internal; user topics under the prefix are rejected | `bag_validation_test` |
-| Schema identity travels | Every schema entry carries `hash_recipe` (u32) = `HASH_RECIPE` in `cerulion_core::trace::bag`; an absent recipe in old artifacts means the original recipe | `bag_schema_catalog_test`, `bag_roundtrip_test` |
+| Schema identity travels | Every schema entry carries `hash_recipe` (u32) = `HASH_RECIPE` in `cerulion_core::trace::bag`; an absent recipe in old artifacts means the original recipe. A recipe-3 recording (`PREVIOUS_HASH_RECIPE`) is read through `BagReader::install_hash_remap`, a table `cerulion_cli_engine::bag_hash_remap` builds from definitions whose recipe-3 hash is the recorded one; `bag play` patches bytes 0 to 8 of a frame copy instead | `bag_schema_catalog_test`, `bag_roundtrip_test` |
 | Disk writes are `writev(2)` batches | IOV_MAX batching, partial-write resumption, EINTR retry, hard error on no progress | `bag_writer_syscall_test` |
 
 The recorder copies the payload rather than borrowing it. A pointer-stashing
@@ -146,7 +149,9 @@ upstream `mcap` crate, never only our own reader; the format claim is
   worker is legitimately silent on a settled machine, so classifying that as a
   stall would warn on every healthy recording. The heartbeat verdict is
   classified by `classify_scanner_silence` and reported once per regime through
-  `ScanSilenceLatch`. Nothing here may be silent: a scanner that has stopped
+  `ScanSilenceLatch`. An exited worker is detected without waiting for the
+  heartbeat timeout. Each interruption increments `enumeration_failures` in
+  the saved coverage manifest. Nothing here may be silent: a scanner that has stopped
   working lets the recorder settle on a tap set that is already stale and report
   it as complete, which is the outcome the settle contract exists to prevent.
 - **Defaults.** Live topic discovery is ON for `--topics-json` (the argv shape
@@ -221,7 +226,7 @@ by definition and must stay so:
 
 | Counter | Meaning | Producer |
 |---|---|---|
-| `frames_lost` | Never reached the recorder: the topic's SHM queue overflowed before the drain got there | Wire sequence-gap accounting in the tap drain (`record_health.json`, `TopicHealth`) |
+| `frames_lost` | Missing wire sequences between observations on a tap. A gap alone does not establish the cause. | Count once at continuous flush commit or window-only harvest, before retention cuts (`TopicHealth`). |
 | `prefix_lost` | Committed on the wire before the tap's first recorded frame: head truncation, proven by sequence arithmetic | The pure `prove_prefix_loss` predicate (`TappedTopic::prefix_lost`) |
 | `dropped_unwritten` | Reached the recorder but never reached the bag: the writer thread died with frames handed off | The dead-writer hand-off, its ONLY producer |
 
@@ -251,7 +256,9 @@ by definition and must stay so:
 - `record_coverage.json` reporting rules: `enumerated` records the OUTCOME of
   scanning, never configured intent; `is_incomplete()`, not `gap_count()`,
   escalates bagd's terminal summary line; a live producer that is NOT recorded
-  is named with its reason.
+  is named with its reason when discovery saw it. The bag reports incomplete
+  coverage after a discovery worker interruption even if no missing producer
+  could be named.
 - `RecordCoverage::mirrors_established: Option<bool>`: `Some(false)`
   escalates `is_incomplete()` and prints an UNVERIFIED coverage line; `None`
   means NO CLAIM (unknown, not failure). Additive field, no

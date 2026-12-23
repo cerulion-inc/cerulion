@@ -1743,7 +1743,7 @@ pub fn render_remote_schema(reply: &cerulion_core::SchemaReply) -> String {
 /// encoding (`.msg` → `parse_rosmsg`, YAML → the workspace `schemas:` parser).
 /// `None` on a parse failure (the caller warns + skips) — a served doc is
 /// never coerced into a phantom schema.
-fn parse_remote_doc(doc: &cerulion_core::SchemaDoc) -> Option<MessageSchema> {
+pub(crate) fn parse_remote_doc(doc: &cerulion_core::SchemaDoc) -> Option<MessageSchema> {
     match doc.encoding {
         cerulion_core::SchemaEncoding::Msg => {
             let (package, name) = match doc.qualified.split_once('/') {

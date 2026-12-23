@@ -500,7 +500,7 @@ combination is refused by name with the reason, never silently ignored.
 | `-u`, `--duration D` | both | Cover only the first `D` SECONDS of BAG TIME (fractional accepted). Playback stops republishing a channel once it has advanced that far through its OWN timeline, and it stays stopped for the rest of the pass, because the one way a later frame reads as back inside the window is a stamp that went BACKWARDS, which is a producer RESTART (the epoch reset) rather than a new window; a resim stops re-executing a rank once a recorded boundary reaches the run's bag-time ORIGIN plus `D`. The window is half-open on BOTH halves (ONE rule, `replay_rank::beyond_duration_bound`), so `--duration 0` covers nothing and a bound EXACTLY equal to a frame's (or a boundary's) own bag-time elapsed EXCLUDES it. (One rule for both halves matters: if playback excluded at `> D` while a resim excluded at `>= D`, `bag play --duration 0` would republish each channel's first frame while `bag play --resim all --duration 0` executed nothing.) Legal in both resim modes: it bounds the RUN, not the comparison. **The bound is in TIME, not in steps**: a per-rank resim has k step axes and no shared step number, while a bound in TIME has a shared ORIGIN: `replay_rank::run_epoch_ns`, the MINIMUM first-boundary target across the ranks. That is what makes `D` mean one thing for the whole run; it does NOT make the run rank-uniform. Under free-run each rank's clock starts at its own live-loop entry, so the ranks share an origin rather than an epoch value, `D` names one wall interval measured from that origin rather than each rank's own first `D` seconds, and a rank that entered later loses more of its OWN tail. Expect per-rank `ticks_replayed` under a bound to differ (see `rank_execution` in the report). `--max-ticks` is not accepted: it is clap's unknown-argument error (exit 2), never a silently accepted no-op. |
 | `--strict-state` | resim | Refuse the re-execution unless EVERY executed node's state was restored. Inert on a bag that begins at step 0: nothing is restored there. Legal in both resim modes: it is a PRECONDITION on the run, not a claim about the recording, so a neutral resim honours it too (its refusal is the exit-2 not-replay-grade arm, which neutral mode never swallows). |
 | `--allow-param-change` | resim | On a bag that begins MID-RUN, resume on the param values in force even where they differ from the ones the recording names. A param is not node state, so a restore never writes one; without this flag each difference refuses the run with exit 2, one line per param naming the node, the param, the recorded value and the current value. Inert on a bag that begins at step 0. Legal in both resim modes. |
-| `--record-out PATH` | resim | Write the re-executed frames to a new bag at `PATH`: one channel per graph-produced topic holding every frame the re-executed graph published, as the full wire frame stamped with the sequence and timestamp in its own header (a frame shorter than the header is written whole with sequence and timestamp 0, as the recorder does). Each channel's schema hash is the one the re-executed graph publishes: the current workspace's when it resolves, otherwise the input channel's when it was recorded under this build's hash recipe, otherwise the hash in the topic's first frame. Provisioning is copied from the input bag's channel. Its schema name and fixed wire size are copied too when the input channel's hash, under this build's recipe, is the label; otherwise (a schema changed since recording, a legacy recipe, a node added since the recording) the channel takes the current workspace's schema name, else the input's, else `unknown`, and a fixed wire size of 0. A frame whose header names a different schema hash than its channel fails the run, so the output never mislabels a frame; a channel waiting for its first frame to learn its hash, whose first frame has no header, is labelled 0 and holds to it (a headerless frame on a channel already labelled is written under that label). The recorded external inputs a resim injects are not copied, including those re-published on a topic that another rank's graph also writes: they are unchanged and already in the input bag. A custom-type schema catalog in the input bag is carried over, pruned to the schema hashes the output's channels carry (a legacy recipe's hash is not bound in it, so it brings no definition). The output carries no scheduler trace, so it is a recording to read or index, not a bag `--resim` can re-execute. `PATH` must not exist: an existing file (the input bag included) is refused with exit 2 and never overwritten. The file is created only after the bag's whole-run checks, so a bag they refuse leaves no file, and that refusal is reported ahead of a `PATH` that cannot be created. A run that stops after the file is created removes the partial file; if it cannot, a warning says a partial file is left at the `--record-out` path, for you to delete. Legal in both resim modes: it shapes what the run produces, not the comparison. With `--report`, the JSON gains a `record_out` field naming the written path (absent without the flag). `--record-out` and `--report` may not name the same file, however each is spelled (`out.mcap` and `./out.mcap`, or a symlink to it). A bag that cannot be finished fails a run that would otherwise exit 0 with exit 5 and removes the file. |
+| `--record-out PATH` | resim | Write the re-executed frames to a new bag at `PATH`: one channel per graph-produced topic holding every frame the re-executed graph published, as the full wire frame stamped with the sequence and timestamp in its own header (a frame shorter than the header is written whole with sequence and timestamp 0, as the recorder does). Each channel's schema hash is the one the re-executed graph publishes: the current workspace's when it resolves, otherwise the input channel's when it was recorded under this build's hash recipe (or under the earlier one, mapped to the current hash as `bag play --resim` serves it), otherwise the hash in the topic's first frame. Provisioning is copied from the input bag's channel. Its schema name and fixed wire size are copied too when the input channel's hash, under this build's recipe, is the label; otherwise (a schema changed since recording, a legacy recipe, a node added since the recording) the channel takes the current workspace's schema name, else the input's, else `unknown`, and a fixed wire size of 0. A frame whose header names a different schema hash than its channel fails the run, so the output never mislabels a frame; a channel waiting for its first frame to learn its hash, whose first frame has no header, is labelled 0 and holds to it (a headerless frame on a channel already labelled is written under that label). The recorded external inputs a resim injects are not copied, including those re-published on a topic that another rank's graph also writes: they are unchanged and already in the input bag. A custom-type schema catalog in the input bag is carried over, pruned to the schema hashes the output's channels carry (a channel mapped from the earlier recipe is bound under its current hash, so its definition is carried; a legacy recipe's hash that no definition reproduces is not bound, so it brings no definition). The output carries no scheduler trace, so it is a recording to read or index, not a bag `--resim` can re-execute. `PATH` must not exist: an existing file (the input bag included) is refused with exit 2 and never overwritten. The file is created only after the bag's whole-run checks, so a bag they refuse leaves no file, and that refusal is reported ahead of a `PATH` that cannot be created. A run that stops after the file is created removes the partial file; if it cannot, a warning says a partial file is left at the `--record-out` path, for you to delete. Legal in both resim modes: it shapes what the run produces, not the comparison. With `--report`, the JSON gains a `record_out` field naming the written path (absent without the flag). `--record-out` and `--report` may not name the same file, however each is spelled (`out.mcap` and `./out.mcap`, or a symlink to it). A bag that cannot be finished fails a run that would otherwise exit 0 with exit 5 and removes the file. |
 | `--report PATH` | resim + `--verify` | Persist the machine-readable verdict JSON. Needs `--verify`: its `passed` / `violations` fields ARE the verdict a bare `--resim` declines to make. Beside the verdict it carries the per-rank REPORT-ONLY arrays, none of which move the exit code: `rank_execution` (one entry per pass: steps executed, first/last step, and whether the `--duration` bound is what stopped it; the per-rank breakdown `ticks_replayed` sums away), `injection_anomalies` (a bag-fed topic whose injected stream differed from the recording's: a sequence the plan did not name, a schedule that over-named the stream, or recorded frames a steered schedule left unaccounted for), and `replay_input_shortfalls` (a node whose trace-driven burst asked for the next recorded frame and got nothing, so it fired on its held head). Read all three before attributing a byte mismatch to the candidate: each says the replay's INPUT differed first. A `byte-mismatch` violation's `class` keeps `index`, `first_diff_byte_offset`, `recorded_len` and `replayed_len` and adds `difference`, one object with the keys `kind` (`field`, `header`, `schema_hash`, `layout` or `undecoded`), `path`, `recorded`, `replayed`, `field_byte`, `field_char`, `byte_offset`, `region` (`fixed_section_padding`, `offset_table`, `field_framing`, `unused_variable_bytes` or `trailing_bytes`), `reason` (`recorded_frame_too_short`, `replayed_frame_too_short`, `unknown_schema_hash`, `recorded_frame_undecodable` or `replayed_frame_undecodable`, the last two whichever decoder refused the frame) and `more`. `more` is an integer, 0 where nothing else is counted (always on `schema_hash`, `layout` and `undecoded`); any other key the kind does not use is `null`. `path` is the field's path for `field`, the wire-header field for `header` and `schema_hash`, and the framed field for `layout` in `field_framing`. `recorded` and `replayed` are a JSON number or boolean where the value is one; a string value is the string itself, without quotes; anything else (`.nan`, a byte such as `0x4c`, a window of a long string) is the line's text. On `field`, `field_byte` is the byte `<k>` inside the field that the line names (`byte <k> of its opaque bytes`, `byte <k> of its bytes`, or `past the NUL at field byte <k>`, where `recorded` and `replayed` then carry the same text), and `field_char` is the `<d>` of `from char <d>`. `first_diff_byte_offset` is the first differing byte in byte order, so it can sit in another field than `path`, which follows declaration order. |
 | `--tolerance PATH` | resim + `--verify` | Relax the byte-comparison per field. Needs `--verify`: there is no comparison to relax without it. |
 | `--feed-index-budget BYTES` | resim + `--verify` | The bytes a fed replay's index of recorded frames is charged (default 1073741824, 1 GiB): 40 for each frame the replayed reads consume, the index's key and slot for it, and 40 for each producer label of the topics they consume, which the build reads to tell a topic's writers apart. The index holds only the frames the replayed reads consume, up to `--duration` when it is given; a replay that needs more is refused with exit 2 (`read_identity_feed_index_budget`), naming the bytes it needs, the budget and this flag. Needs `--verify`: only a verifying resim feeds reads by recorded identity (see "Read identity" below). |
@@ -533,6 +533,47 @@ recording do I want to act on".
 - **No per-frame allocation.** The frame path is `mmap slice → publish_raw →
   loaned SHM slot`: one memcpy (the bytes must cross from a file mapping into
   the SHM segment) and zero heap allocations in the loop.
+
+### A recording made with the earlier schema hash
+
+A recording made before hash recipe 4 stamps its frames with the schema hash of
+the earlier recipe (its channel descriptor says `hash_recipe` 3), and a node
+built with this release computes another hash for every type that holds a
+variable-size nested type or a nested array. `bag play` publishes such a
+channel's frames with the current hash of its type, so the node receives them.
+The recording is not changed.
+
+- **How the current hash is found.** A definition whose earlier hash is the
+  recorded one is the definition the channel was recorded with, and its
+  current hash is the answer. The built-in types and the definitions in the
+  bag's own `__cerulion/schemas.json` are tried first, the recording's
+  definition winning on a name both define; this machine's workspace
+  `schemas/` folder and message store are tried only when they hold nothing
+  for that hash, and only when the match is exact. The earlier hash leaves the
+  layout of a variable nested type out, so a recording without the type's
+  definition cannot show that the nested type is unchanged. A workspace
+  definition is therefore used only when its current hash equals the recorded
+  one, or when every nested type it folds is a built-in type. Otherwise the
+  channel is played as recorded and the banner names it. A type that changed
+  since the recording, with its definition in the recording, refuses the
+  frames, which is the check working.
+- **What is rewritten.** The first 8 bytes of each frame, the hash, on a copy
+  reserved before the first frame. A type that kept its hash plays as it is,
+  takes no part of that copy and is checked in place.
+  A frame that does not carry its channel's recorded hash is not published
+  and is counted as rejected in the summary.
+- **What is refused.** A recorded hash that no definition reproduces, or that
+  two definitions of one set reproduce with different current hashes, is not
+  guessed. The banner names its topics, and `bag play` publishes their frames
+  as recorded, so a node built with this release refuses them. Add the type to
+  the workspace `schemas/` folder, or play the recording with the release that
+  made it.
+
+`bag play --resim` serves such a recording the same way,
+from the in-memory copy described under "What a bag carries about its own
+types", and the schema-drift check compares a rewritten channel by the hash it
+is served with. `bag migrate` writes such a recording as a current one, with
+the same mapping (see below).
 
 ### Topics already owned by a live producer are refused BY NAME
 
@@ -698,7 +739,7 @@ limits).
 | `-b` / `--max-bag-size` | *(not mirrored)* | One recording is one file. Size-cap rotation is not supported: it would produce N sibling files with the coverage/health manifests in only the last one, so `bag info` on any earlier file would report a recorder that "never measured what else was live", false of a recording that measured it one file along. |
 | `-d` / `--max-bag-duration` | *(not mirrored)* | Neither splitting flag is mirrored. `--duration` STOPS the recording; it does not split it. |
 | `--storage` | *(not mirrored)* | Cerulion writes MCAP and nothing else. |
-| `--compression-*` | *(not mirrored)* | Cerulion bags are always uncompressed; the reader refuses a compressed chunk rather than mis-indexing it. |
+| `--compression-*` | `--compression none` (default) or `--compression zstd` | Controls MCAP chunk compression. Cerulion does not accept the ROS 2 flags. The reader enforces decompression limits for Zstd chunks and rejects other compression formats, including LZ4. |
 | `--max-cache-size`, `--polling-interval`, `--no-discovery`, `--snapshot-mode`, `--qos-profile-overrides-path` | *(not mirrored)* | No Cerulion equivalent. |
 
 Exactly ONE topic source is allowed: positional names, `-a`, or `-e`.
@@ -919,7 +960,7 @@ A topic that is silent through the whole `--schema-wait-ms` window gets a
 hash-0 placeholder, permanently for that bag: MCAP channels are immutable once
 written.
 
-### Loss is reported, never hidden
+### What sequence gaps tell you
 
 A data-only tap has no listener, so it is never sent late-joiner history: it
 records only what is published after it attaches. The summary reports bagd's own
@@ -935,9 +976,24 @@ per-topic accounting, rendered from its **per-tap** health record so that:
   never happened, so each says why: *UNKNOWN, not zero* / *UNKNOWN by
   construction*.
 
-The bag carries the full detail (including first/last sequence and the
-reconciliation terms) in its `__cerulion/record_health.json` attachment, which
-the summary always names.
+The summary names the bag's `__cerulion/record_health.json` attachment, which
+includes `first_seq`, `last_seq`, and the reconciliation terms.
+
+When gap detection is armed, zero detected gaps means the recorder found no
+skips between the sequence numbers it observed. `last_seq` is the last
+sequence the recorder observed, not the last sequence the publisher sent.
+A short-lived local replacement publisher can exit before an already attached
+recorder receives its final sample. Without a later sequence to reveal the
+gap, `frames_lost` and `gap_events` can both stay at zero.
+
+When you control the publishers, finish publishing but keep them alive.
+Press Ctrl-C in `cerulion bag record` and wait for the `bag record finalized:`
+summary before stopping those publishers. The summary does not confirm that
+the final sample arrived. A delay or a publisher's recipient count does not
+prove delivery. To verify capture, check the finalized MCAP for the expected
+final payload on that topic. Identify the payload independently of the
+recording, using a value that distinguishes the final sample from earlier
+samples and samples from other publishers.
 
 ---
 
@@ -964,6 +1020,17 @@ re-simulate as recorded. It covers two cases:
   copy would pass 2 GiB; `bag migrate` upgrades one message at a time and
   writes a current copy of any size.
 
+- A recording made with the earlier schema hash (a channel whose descriptor
+  says `hash_recipe` 3, see "A recording made with the earlier schema hash"
+  under `bag play`) is migrated even when its graph parses, or when it has no
+  graph. Each such channel is written with the hash `bag play` serves it with:
+  the first 8 bytes of every frame, the channel descriptor, which now says
+  `hash_recipe` 4, and the hash binding in `__cerulion/schemas.json`. A type
+  that kept its hash is rewritten too, since its descriptor changes recipe.
+  The two verbs share one mapping, so a channel `bag play` serves as recorded
+  is never rewritten here. The result is a bag a node built with this release
+  takes with no rewrite on play.
+
 It lists every key it would remove, with its path and its line in the embedded
 document, and every topic whose frames it upgrades, and asks before writing.
 `--dry-run` shows the list and writes nothing (it wins over `--yes`); `--yes`
@@ -974,14 +1041,20 @@ writes without asking and is required when stdin is not a terminal.
 | Input | Read, never modified. The migrated bag is a second file, `<name>.migrated.mcap` beside the original unless `-o` says otherwise. |
 | Output path | A path that already exists, or that is the input, is refused rather than overwritten. |
 | Frames | Every recorded frame (user topics and Cerulion's internal streams alike) is copied with its topic, sequence, timestamps and payload bytes, in file order, except the header upgrade above. |
-| Attachments | The scheduler trace and every other attachment are copied unchanged. `graph.yaml`, when the bag has one, is replaced by the corrected graph, and one new `__cerulion/migration.json` attachment records the date, the source bag's name, size and SHA-256, the keys removed, and the upgraded topics under `wire_header_upgraded_topics`. |
+| Attachments | The scheduler trace and every other attachment are copied unchanged, except that the hash bindings of `__cerulion/schemas.json` for a channel recorded with the earlier schema hash name the current hash. `graph.yaml`, when the bag has one, is replaced by the corrected graph, and one new `__cerulion/migration.json` attachment records the date, the source bag's name, size and SHA-256, the keys removed, and the upgraded topics under `wire_header_upgraded_topics` (32-byte header) and `hash_recipe_upgraded_topics` (earlier schema hash). |
 | The migrated graph | When the bag has one, re-rendered from the parsed config, so YAML comments and key order do not survive (the same normalization `graph run --record` applies). Your own `graphs/<name>.yaml` is not touched. |
 
 It refuses, writing nothing, when:
 
-- the bag's graph already parses and its frames already carry the current
-  header, or it has no embedded graph and its frames carry the current header
-  (nothing to migrate);
+- the bag's graph already parses, its frames already carry the current header
+  and its channels the current hash recipe, or it has no embedded graph and
+  its frames and channels are current (nothing to migrate);
+- a channel was recorded with the earlier schema hash and no single
+  definition in the recording or on this machine reproduces its hash. The
+  refusal names the channel and its hash; add the type to the workspace
+  `schemas/` folder and migrate again, or play the recording with the release
+  that made it, as `bag play` does for such a channel;
+- a frame of such a channel does not carry the hash its channel recorded;
 - a 32-byte-header frame cannot be upgraded (shorter than the header, or
   declaring a size past its end); `cerulion bag info` counts such frames;
 - the bag is not finalized (a torn bag has no attachment index;
@@ -989,11 +1062,14 @@ It refuses, writing nothing, when:
 - the graph fails to parse for a reason other than an undefined key, which is
   YAML damage a rewrite cannot repair;
 - the bag already carries a `__cerulion/migration.json` attachment and still
-  needs migrating; migrate the original recording instead;
+  needs migrating (the refusal says why: the graph, the 32-byte header or the
+  earlier schema hash; `bag play` still plays a recording made with the earlier
+  schema hash); migrate the original recording instead;
 - the bag records a channel this build's bag writer cannot register (it was
   written by a newer release); migrate with that release;
 - a channel's schema descriptor, hash recipe or encoding is one this build
-  cannot reproduce faithfully.
+  cannot reproduce faithfully. A recording made with a hash recipe before the
+  earlier one (`hash_recipe` 2 or lower) is one.
 
 If the graph has simply moved on, re-recording from the current graph is the
 better answer; migration is for a recording of something you cannot do again.
@@ -1136,7 +1212,7 @@ DRIVERS and how each input queued its frames.
 | `trace_format` | "Can this binary decode my trace records at all?" A reader refuses a bag stamped ABOVE its own supported version, rather than decoding a stream it does not understand |
 | `coordination` | "Which execution contract was I recorded under?": `lockstep` or `free_run` |
 | `node_external` | "Which of my nodes ran as `external` (driver) nodes?": a map of node id to `true` or `false`, one entry for every node of the recorded graph but its `ros2:` entries, `true` where the loaded node declared the `external` policy. A resim judges drivers by it and refuses a build that declares any node differently (exit 2, naming each node). ABSENT on a bag recorded before the key existed: the build you replay declares the drivers, and a warning says so. A value that is not such a map (`null` included), or one that names a node the embedded graph does not run or leaves one out, is refused with exit 2. A Cerulion older than the key reads the bag and ignores it |
-| `node_inputs` | "How did each of my inputs queue its frames?": a map of node id to a map of input name to `{"backpressure": ..., "depth": ...}`, one entry for every node of the recorded graph but its `ros2:` entries, holding every input the graph wires it. `backpressure` is `block`, `drop_oldest` or `sample(N)` and `depth` the queue depth, as the run read the input: the graph's `backpressure:` and `depth:` keys where it sets them, the node's `#[input]` declaration otherwise. A `--verify` resim allows for a `block` input holding its producer only where this map names the input `block` at the depth the build you replay gives it; any other input's slot is judged as if nothing held its producer. ABSENT on a bag recorded before the key: a `block` input counts only where the embedded graph sets both `backpressure: block` and `depth:` for it. A value that is not such a map counts as absent. A Cerulion older than the key reads the bag and ignores it |
+| `node_inputs` | "How did each of my inputs queue its frames?": a map of node id to a map of input name to `{"backpressure": ..., "depth": ...}`, one entry for every node of the recorded graph but its `ros2:` entries, holding every input the graph wires it. `backpressure` is `block`, `drop_oldest` or `sample(N)` and `depth` the queue depth, as the run read the input: the graph's `backpressure:` and `depth:` keys where it sets them, the node's `#[input]` declaration otherwise. A `--verify` resim allows for a `block` input holding a producer in its own worker process only where this map names the input `block` at the depth the build you replay gives it; any other such input's slot is judged as if nothing held its producer. A `block` input in another worker process stands its producer down whatever this map says, by the split-edge rules of [`docs/replay_determinism_footguns.md`](replay_determinism_footguns.md). ABSENT on a bag recorded before the key: a `block` input counts only where the embedded graph sets both `backpressure: block` and `depth:` for it. A value that is not such a map counts as absent. A Cerulion older than the key reads the bag and ignores it |
 
 `recorder.json` also carries `env_names_left_out`: how many environment
 variables the bag's `env.json` left out because their name is not valid UTF-8,
@@ -1166,6 +1242,21 @@ units runs them in one worker process and stamps `free_run`, one rank per unit.
 The variable is an execution-mode switch rather than a tuning knob; see
 [`docs/multi_process.md`](multi_process.md) for the contract. All four rows
 describe current behaviour.
+
+**A bag from a newer Cerulion is refused with the upgrade remedy.** A resim
+refuses (exit 2) a bag stamped with a `trace_format` above the highest this
+build reads, and a bag whose `coordination` stamp this build does not know at
+a format it reads, before it reads the bag's graph or any trace record. The
+message says a newer Cerulion recorded the bag, adds
+the bag's `cerulion_version` in parentheses when it is a plain version token
+(ASCII letters, digits, `.`, `-` and `+`, at most 64 bytes) whose
+`MAJOR.MINOR.PATCH` is above this build's, names the format
+or the stamp and this Cerulion's version, and ends
+`Upgrade Cerulion to replay it.` The recording is sound, and an upgraded
+Cerulion replays it. On 2.1.0 or an earlier release the same refusal names the
+newer scheduler-trace format, or the unknown `coordination` stamp, and then
+calls the recording corrupt or hand-edited and says to re-record it. That
+recording is sound too: upgrade Cerulion to replay it.
 
 
 **A stamp never under-claims, which means every bag this build writes with a
@@ -1493,8 +1584,8 @@ did before format 10. A reader below 10 reads past the flag and would judge a
 node stopped before the checkpoint as one that owed fires, so the stamp moves
 and that reader refuses the bag. A later section version can define more flag
 bits, which this build reads past; a change to what they mean for a resim
-comes with a new `trace_format`, which this build refuses with "upgrade to
-replay it".
+comes with a new `trace_format`, which this build refuses with "Upgrade
+Cerulion to replay it."
 
 ### Window heads (`trace_format` 11)
 
@@ -1552,16 +1643,16 @@ compared, because a resim never gives a driver its device. A stop the resim
 makes in a short rank's tolerated ragged tail is tolerated with the re-fire
 that made it, under the same window as the fire comparison.
 
-A NODE-STOP record whose cause is none of the three is refused (exit 2). In a
-bag stamped past the formats this build reads, a newer or foreign writer added
-the cause, and the resim refuses it as it refuses an unknown record kind,
-saying to upgrade cerulion. In a bag stamped 12 or below, the cause cannot be
-a newer writer's, since a format at or below this build's defines no other
-cause, so the bag is corrupt (`bag internal consistency check failed`).
+A NODE-STOP record whose cause is none of the three is refused (exit 2). For
+a bag stamped past the formats this build reads, the resim never reaches its
+records: `cerulion bag play --resim` refuses it by its format first, saying a
+newer Cerulion recorded it and to upgrade. In a bag stamped 12 or below, the cause
+cannot be a newer writer's, since a format at or below this build's defines no
+other cause, so the bag is corrupt (`bag internal consistency check failed`).
 A Flashback capture that holds one is not resimmable, and its
-`anchor.resimmable_reason` reads the capture's own stamp the same way: a newer
-or foreign writer's cause, with the upgrade remedy, past the formats this
-build reads, and a corrupt trace at 12 or below.
+`anchor.resimmable_reason` reads the capture's own stamp: a newer or foreign
+writer's cause, with the upgrade remedy, past the formats this build reads,
+and a corrupt trace at 12 or below.
 Four more stop records are refused before the first replayed step as a
 corrupt bag (`bag internal consistency check failed`, exit 2): one stamped
 with a rank the bag has no trace manifest for, and three shapes no recorder
@@ -1645,8 +1736,14 @@ message at a time. A frame walk (`bag play`, `--resim`, the Python frame
 iterator) builds one upgraded copy of the bag's user frames on its first walk,
 reserved at its exact size and held for as long as the bag is open, and refuses
 a bag whose copy would pass 2 GiB, naming `cerulion bag migrate`, which writes a
-current copy of any size. `bag info` reads the recorded bytes and builds no
-copy; it reports how much a walk would hold.
+current copy of any size. A channel recorded with the earlier schema hash
+(`hash_recipe` 3) joins that copy, with its hash rewritten to the current one
+(see "A recording made with the earlier schema hash" under `bag play`), and the
+same limit applies; the refusal then names `bag play` without `--resim`, which
+holds none of them, and `bag migrate` writes a current copy of any size with
+the hash mapped as `bag play` maps it. `bag info` reads the recorded
+bytes and builds no copy; it reports how much a walk would hold and which
+topics `bag play` would publish with another hash.
 
 The descriptor is per-CHANNEL and cannot hold a schema CLOSURE: `unitree_go/LowState` needs
 `unitree_go/BmsState` and friends, which are not channels of the bag at all. So
@@ -1706,10 +1803,10 @@ Each channel resolves to exactly one of SEVEN readings (six markers plus the
 unmarked case), and they are kept apart because they mean different things and
 carry different remedies:
 
-| Reading | Meaning | Renders? |
+| Reading | Meaning | Renders if the viewer resolves the frame's schema hash? |
 |---|---|---|
 | (no marker) | The hash resolves against THIS machine's own corpus | yes |
-| `[from the bag's own schema records]` | This machine never compiled it; the bag brought the definition | yes: `bag play` hands it to the viewer |
+| `[from the bag's own schema records]` | This machine never compiled it; the bag brought the definition | Only if the viewer can also resolve its nested types. A workspace override of a built-in dependency can prevent rendering. |
 | `[defined by the bag, but the viewer cannot use that form]` | The definition is workspace-YAML. `topic echo` / `bag info` read it; `cerulion-vizd` parses only ROS `.msg` (the YAML parser lives in the CLI engine, which the daemon must not depend on) | decodes, does not render: express the type as a `.msg` and re-record |
 | `[defined by the bag under a BUILT-IN name — the viewer refuses it]` | The bag carries a definition under a name that is ALSO a built-in; the viewer refuses to guess which one is meant | no: rename the type, or re-record against the built-in |
 | `[named, but this build cannot decode it]` | The bag says what the type is and carries no text, and this build's copy hashes differently, a corpus skew | no |
@@ -1723,6 +1820,13 @@ nothing while looking fine.
 
 ### How a played bag reaches the viewer
 
+The marker `[from the bag's own schema records]` tells you where the CLI found
+the definition. The viewer must also resolve the frame's schema hash. For
+example, if a custom message uses a workspace override of a built-in type,
+the viewer can accept the outer message but keep its own built-in definition.
+The resulting layout can have a different hash. Give the override its own
+package name and update the outer message before recording again.
+
 `cerulion-vizd` builds its `FrameWalker` at daemon boot from
 `native_ros2_messages::BUILTIN_MSGS` plus, if `DDS_BRIDGE_CONFIG` is set, that
 config's `msg_dirs`. The other way to grow it at runtime, a REMOTE attach's
@@ -1733,11 +1837,11 @@ it does so quietly: vizd attaches `ok: true`, `cerulion viz` prints
 `warn!` per unknown hash in `vizd.log`.
 
 So vizd takes a `schemas` control request that side-loads definitions into that
-walker, and `bag play` offers the bag's definitions over it while it plays:
+walker, and `bag play` offers the `.msg` definitions for selected topics and their dependencies:
 
 ```
 cerulion bag play go2.mcap        # publishes, and keeps offering its definitions
-cerulion viz /lowstate            # spawns vizd if needed; it learns the type and renders
+cerulion viz /lowstate            # starts vizd if needed; rendering requires a matching schema hash
 ```
 
 The offer REPEATS (every 2 s) rather than firing once, because of the order the
@@ -1759,6 +1863,7 @@ holding those `.msg` files, or point `DDS_BRIDGE_CONFIG` at a config whose
 
 | Limit | Why | Remedy |
 |---|---|---|
+| [A recording can miss its final sample with no detected gap](#what-sequence-gaps-tell-you) | A gap needs a later observed sequence. | Press Ctrl-C in `cerulion bag record` and wait for `bag record finalized:` before stopping publishers you control. Check the expected final payload in the finalized MCAP when it matters. |
 | Playback is not confined to this machine: its frames reach every consumer of those topics here, and while `cerulion-netd` exports one of those topics for another run, every machine netd serves receives that topic's frames too | Playback publishes onto this machine's shared-memory namespace under the recorded topic names, so whatever reads those topics on this machine receives the frames, netd's egress included; under `CERULION_LAN_ACCESS=open` netd also serves any live topic a peer demands by name, and `cerulion-remoted` streams any topic a paired desk with observe access demands; a `cerulion graph run` with an enabled `network:` block runs its own gateway, which serves the topics its `egress:` marks `external: true`, and a `cerulion graph run`, `cerulion node run` or `cerulion ros2 attach` that cannot use `cerulion-netd` runs its own permissive gateway, which serves any live topic a peer demands by name | To keep a bag's frames on this machine, play it while no Cerulion process here serves topics to the network: no `cerulion-vizd` unless it was started with exactly `CERULION_NETD_NETWORK=off`, no `cerulion-netd` unless it was started that way, no `cerulion-remoted`, and every `cerulion graph run`, `cerulion node run` and `cerulion ros2 attach` here running local-only (`--local` on `graph run` and `node run`, or `CERULION_NETWORK=off` for any of them). `cerulion viz` starts vizd; it runs until it is sent SIGINT or SIGTERM and starts `cerulion-netd` again within seconds of netd stopping, so stop vizd before netd. With neither daemon running, `CERULION_NETD_NETWORK=off CERULION_VIZD_NETWORK=off cerulion viz <TOPIC>` starts both local-only, and `cerulion topic echo --local` starts no daemon. A networked `cerulion graph run`, `cerulion node run` or `cerulion ros2 attach`, `cerulion viz`, and `cerulion topic` and `cerulion schema info` commands that reach the network start netd when it is not running; it then stays up until nothing has been connected to it for its idle grace (30 s by default; each `daemon.netd` check of `cerulion doctor` restarts that wait), and never exits on its own if it was started with `CERULION_NETD_LISTEN` set |
 | Inter-topic alignment comes from file position, so it is accurate to the recorder's flush window (~100 ms), not better | Cross-channel stamp comparison is the forbidden operation: stamps from different producers share no number line | None: inherent to the design |
 | A channel behind by more than 16 of its own deltas fast-forwards at up to 4x its recorded rate until it catches up | The deficit is carried in full so alignment is preserved; only the RATE is bounded, using the channel's own cadence. Routine write-batching deficits fall inside the free window and cost no wall time | None: inherent to the trade-off (the alternative is an unbounded backlog dump) |

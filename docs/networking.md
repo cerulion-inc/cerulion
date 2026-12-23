@@ -116,14 +116,16 @@ namespace under their declared topic names, so while a `cerulion-netd` (or
 another gateway on this machine) exports one of those topics for another run,
 the profile run's live frames can leave the machine too (the same
 shared-namespace caveat as plain `cerulion bag play`). Re-execution
-(`cerulion bag play <bag> --resim all`) is likewise network-inert by
-construction (the bag is the input, and a replay must match the live run):
-it runs on a private shared-memory namespace, so neither `cerulion-netd` nor
+(`cerulion bag play <bag> --resim all`) and ROS 2 delivery replay
+(`cerulion ros2 run --replay-deliveries`) are likewise network-inert by
+construction (the recording is the input, and a replay must match the live
+run): each runs on a private shared-memory namespace (`cer_resim_<slot>_`,
+from a shared 256-slot pool), so neither `cerulion-netd` nor
 `cerulion-remoted` on the same machine sees its frames. Cerulion opens no
-network session for it, but a re-executed node that drives hardware or
+network session for either, but a replayed node that drives hardware or
 another network directly (for example a robot's own command channel opened
-in `init`) still does so; run a resim of such a node only where its devices
-are safe to drive or disconnected.
+in `init`, a serial port, or a CAN bus) still does so; run a replay of such
+a node only where its devices are safe to drive or disconnected.
 
 ## Local inspection and compatibility
 
@@ -732,7 +734,13 @@ and preserves queued frames, with `wan_refused` distinct from `wan_dropped`.
 A missing policy is unverified; best-effort datagram graph ingress is refused
 on the authenticated wire path. Before releasing graph workers, the CLI resolves
 each declared ingress topic to exactly one authenticated account or paired
-producer and checks its schema, reliable policy and single live writer. The
+producer and checks its schema, reliable policy and single live writer. A
+robot reads each schema from a message its producer publishes, and it spends at
+most one second per catalog on topics whose schema it has not seen yet, in name
+order, so a catalog can list a topic without its schema while the producer
+publishes. While no declared input is refused and some input lacks only its
+schema, the CLI keeps reading catalogs until 10 seconds have passed, at startup
+and on each reconnect, and then refuses with `producer schema is unknown`. The
 producer's native service must also allow at most one publisher; a
 multi-publisher service with one live writer is refused for graph import.
 Missing or ambiguous producers fail startup. Held demands reconnect to the
