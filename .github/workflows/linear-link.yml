@@ -1,0 +1,49 @@
+name: linear-link
+
+on:
+  pull_request:
+    types: [opened, edited, synchronize, reopened, labeled, unlabeled]
+  merge_group:
+
+permissions: {}
+
+jobs:
+  linear-link:
+    name: linear-link
+    runs-on: ubuntu-latest
+    timeout-minutes: 1
+    steps:
+      - name: require a Linear issue id
+        shell: bash
+        env:
+          EVENT_NAME: ${{ github.event_name }}
+          PR_TITLE: ${{ github.event.pull_request.title }}
+          PR_BODY: ${{ github.event.pull_request.body }}
+          PR_BRANCH: ${{ github.event.pull_request.head.ref }}
+          PR_AUTHOR: ${{ github.event.pull_request.user.login }}
+          PR_LABELS: ${{ join(github.event.pull_request.labels.*.name, ',') }}
+        run: |
+          set -euo pipefail
+          if [ "$EVENT_NAME" = "merge_group" ]; then
+            echo "linear-link: merge_group event, passing"
+            exit 0
+          fi
+          case "$PR_AUTHOR" in
+            *'[bot]')
+              echo "linear-link: skipped for bot author $PR_AUTHOR"
+              exit 0
+              ;;
+          esac
+          IFS=',' read -r -a labels <<< "$PR_LABELS"
+          for label in "${labels[@]}"; do
+            if [ "$label" = "no-linear" ]; then
+              echo "linear-link: skipped, PR is labeled no-linear"
+              exit 0
+            fi
+          done
+          if printf '%s\n%s\n%s\n' "$PR_TITLE" "$PR_BODY" "$PR_BRANCH" | grep -qiE 'CER-[0-9]+'; then
+            echo "linear-link: found a CER issue id"
+            exit 0
+          fi
+          echo "::error title=linear-link::No Linear issue id found. Add CER-123 (your Linear issue id) to the PR title, body, or branch name, or add the 'no-linear' label if this PR intentionally has no Linear issue."
+          exit 1
