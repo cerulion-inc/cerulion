@@ -1628,14 +1628,350 @@ fn key_file_matches_seed(path: &Path, seed: &[u8; 32]) -> Result<bool, String> {
     Ok(diff == 0)
 }
 
+const DEVICE_KEY_BACKUP_FILENAME: &str = "device.key.bak";
+const DEVICE_KEY_ROTATION_STATE_FILENAME: &str = "device.key.rotation";
+const ROTATION_PHASE_PREPARED: &[u8] = b"prepared\n";
+const ROTATION_PHASE_REPLACED: &[u8] = b"replaced\n";
+const ROTATION_PHASE_REGISTERED: &[u8] = b"registered\n";
+
+fn rotation_backup_path(layout: &cerulion_pairing::identity::IdentityLayout) -> PathBuf {
+    layout.identity_dir().join(DEVICE_KEY_BACKUP_FILENAME)
+}
+
+fn rotation_state_path(layout: &cerulion_pairing::identity::IdentityLayout) -> PathBuf {
+    layout
+        .identity_dir()
+        .join(DEVICE_KEY_ROTATION_STATE_FILENAME)
+}
+
+fn create_secret_dir(dir: &Path, step: &'static str) -> CliResult<()> {
+    let mut builder = std::fs::DirBuilder::new();
+    builder.recursive(true);
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::DirBuilderExt;
+        builder.mode(0o700);
+    }
+    builder
+        .create(dir)
+        .map_err(|e| CliError::Login(format!("{step} ({}): {e}", dir.display())))
+}
+
+fn open_private_new(path: &Path) -> std::io::Result<std::fs::File> {
+    let mut opts = std::fs::OpenOptions::new();
+    opts.write(true).create_new(true);
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::OpenOptionsExt;
+        opts.mode(0o600);
+    }
+    opts.open(path)
+}
+
+fn sync_parent_dir(path: &Path, step: &'static str) -> CliResult<()> {
+    #[cfg(unix)]
+    if let Some(dir) = path.parent().filter(|p| !p.as_os_str().is_empty()) {
+        std::fs::File::open(dir)
+            .and_then(|d| d.sync_all())
+            .map_err(|e| CliError::Login(format!("{step} ({}): {e}", dir.display())))?;
+    }
+    #[cfg(not(unix))]
+    let _ = (path, step);
+    Ok(())
+}
+
+fn unique_rotation_sibling(path: &Path) -> PathBuf {
+    use std::sync::atomic::{AtomicU64, Ordering};
+    static NEXT: AtomicU64 = AtomicU64::new(0);
+    let mut name = std::ffi::OsString::from(".");
+    name.push(path.file_name().unwrap_or_default());
+    name.push(format!(
+        ".rot.{}.{}",
+        std::process::id(),
+        NEXT.fetch_add(1, Ordering::Relaxed)
+    ));
+    path.with_file_name(name)
+}
+
+fn write_private_atomic(path: &Path, bytes: &[u8], step: &'static str) -> CliResult<()> {
+    const ATTEMPTS: usize = 1024;
+    let mut attempt = 0;
+    let (tmp, mut file) = loop {
+        let tmp = unique_rotation_sibling(path);
+        match open_private_new(&tmp) {
+            Ok(file) => break (tmp, file),
+            Err(e) if e.kind() == std::io::ErrorKind::AlreadyExists && attempt + 1 < ATTEMPTS => {
+                attempt += 1;
+            }
+            Err(e) => {
+                return Err(CliError::Login(format!("{step} ({}): {e}", path.display())));
+            }
+        }
+    };
+    let write_res = file.write_all(bytes).and_then(|()| file.sync_all());
+    drop(file);
+    if let Err(e) = write_res {
+        let _ = std::fs::remove_file(&tmp);
+        return Err(CliError::Login(format!("{step} ({}): {e}", path.display())));
+    }
+    if let Err(e) = std::fs::rename(&tmp, path) {
+        let _ = std::fs::remove_file(&tmp);
+        return Err(CliError::Login(format!("{step} ({}): {e}", path.display())));
+    }
+    sync_parent_dir(path, step)
+}
+
+fn remove_if_present_and_sync(path: &Path, step: &'static str) -> CliResult<bool> {
+    match std::fs::remove_file(path) {
+        Ok(()) => {
+            sync_parent_dir(path, step)?;
+            Ok(true)
+        }
+        Err(e) if e.kind() == std::io::ErrorKind::NotFound => Ok(false),
+        Err(e) => Err(CliError::Login(format!("{step} ({}): {e}", path.display()))),
+    }
+}
+
+/// Remove `leaf.der`, `bundle`, and `high_water` from every team directory
+/// under `identity_dir`. Never unlinks `high_water.lock` because another
+/// process may hold an exclusive lock on its inode.
+fn clear_all_team_credentials(identity_dir: &Path) -> CliResult<()> {
+    let entries = match std::fs::read_dir(identity_dir) {
+        Ok(entries) => entries,
+        Err(e) if e.kind() == std::io::ErrorKind::NotFound => return Ok(()),
+        Err(e) => {
+            return Err(CliError::Login(format!(
+                "clearing team credentials ({}): {e}",
+                identity_dir.display()
+            )));
+        }
+    };
+    for entry in entries {
+        let entry = entry.map_err(|e| {
+            CliError::Login(format!(
+                "clearing team credentials ({}): {e}",
+                identity_dir.display()
+            ))
+        })?;
+        let file_type = entry.file_type().map_err(|e| {
+            CliError::Login(format!(
+                "clearing team credentials ({}): {e}",
+                entry.path().display()
+            ))
+        })?;
+        if !file_type.is_dir() {
+            continue;
+        }
+        let team_dir = entry.path();
+        let mut removed_any = false;
+        for name in [
+            cerulion_pairing::identity::LEAF_FILENAME,
+            cerulion_pairing::identity::BUNDLE_FILENAME,
+            cerulion_pairing::identity::HIGH_WATER_FILENAME,
+        ] {
+            let target = team_dir.join(name);
+            match std::fs::remove_file(&target) {
+                Ok(()) => removed_any = true,
+                Err(e) if e.kind() == std::io::ErrorKind::NotFound => {}
+                Err(e) => {
+                    return Err(CliError::Login(format!(
+                        "clearing team credentials ({}): {e}",
+                        target.display()
+                    )));
+                }
+            }
+        }
+        if removed_any {
+            sync_parent_dir(
+                &team_dir.join(cerulion_pairing::identity::LEAF_FILENAME),
+                "clearing team credentials",
+            )?;
+        }
+    }
+    Ok(())
+}
+
+/// In-flight atomic rotation of this machine's Ed25519 key.
+///
+/// Writes a small phase journal at `identity/device.key.rotation` alongside the
+/// 0600 backup `identity/device.key.bak`:
+/// - `prepared`: backup written; keys may not yet be replaced. Recovery on load
+///   restores the old key onto both `identity/device.key` and `desk.key` and
+///   removes the backup and marker.
+/// - `replaced`: both `identity/device.key` and `desk.key` hold the new key and
+///   registration is pending. Recovery on load keeps the new key on both names
+///   and leaves the backup and marker so the next login registers the new key
+///   and completes the commit.
+/// - `registered`: retry registration succeeded; commit is pending. Recovery on
+///   load clears team `leaf.der`, `bundle`, and `high_water` (never
+///   `high_water.lock`), then removes the backup and marker.
+struct MachineKeyRotation {
+    layout: cerulion_pairing::identity::IdentityLayout,
+    old_key: cerulion_pairing::identity::MachineKey,
+    new_key: cerulion_pairing::identity::MachineKey,
+}
+
+impl MachineKeyRotation {
+    fn begin(layout: &cerulion_pairing::identity::IdentityLayout) -> CliResult<Self> {
+        let canonical = layout.device_key_path();
+        let old_key = layout
+            .load_machine_key()
+            .map_err(|e| CliError::Login(format!("reading existing machine key before rotation: {e}")))?
+            .ok_or_else(|| {
+                CliError::Login(format!(
+                    "reading existing machine key before rotation ({}): no existing machine key to rotate",
+                    canonical.display()
+                ))
+            })?;
+        create_secret_dir(&layout.identity_dir(), "creating identity directory")?;
+
+        let mut seed = [0u8; 32];
+        getrandom::fill(&mut seed).map_err(|e| {
+            CliError::Login(format!(
+                "generating new machine key ({}): {e}",
+                canonical.display()
+            ))
+        })?;
+        let new_key = cerulion_pairing::identity::MachineKey::from_seed(seed);
+        seed.fill(0);
+
+        let backup_path = rotation_backup_path(layout);
+        let state_path = rotation_state_path(layout);
+        let legacy = layout.legacy_desk_key_path();
+
+        write_private_atomic(&backup_path, old_key.seed(), "backing up old machine key")?;
+        if let Err(err) = write_private_atomic(
+            &state_path,
+            ROTATION_PHASE_PREPARED,
+            "recording prepared machine key rotation state",
+        ) {
+            let _ = remove_if_present_and_sync(&backup_path, "removing machine key backup");
+            return Err(err);
+        }
+
+        if let Err(err) =
+            write_private_atomic(&canonical, new_key.seed(), "writing new machine key")
+        {
+            let _ = remove_if_present_and_sync(&backup_path, "removing machine key backup");
+            let _ = remove_if_present_and_sync(&state_path, "removing machine key rotation state");
+            return Err(err);
+        }
+
+        if let Err(err) = write_private_atomic(&legacy, new_key.seed(), "updating legacy desk.key")
+        {
+            if write_private_atomic(&canonical, old_key.seed(), "restoring old machine key").is_ok()
+            {
+                let _ = remove_if_present_and_sync(&backup_path, "removing machine key backup");
+                let _ =
+                    remove_if_present_and_sync(&state_path, "removing machine key rotation state");
+            }
+            return Err(err);
+        }
+
+        if let Err(err) = write_private_atomic(
+            &state_path,
+            ROTATION_PHASE_REPLACED,
+            "recording replaced machine key rotation state",
+        ) {
+            if write_private_atomic(&canonical, old_key.seed(), "restoring old machine key").is_ok()
+                && write_private_atomic(&legacy, old_key.seed(), "restoring legacy desk.key")
+                    .is_ok()
+            {
+                let _ = remove_if_present_and_sync(&backup_path, "removing machine key backup");
+                let _ =
+                    remove_if_present_and_sync(&state_path, "removing machine key rotation state");
+            }
+            return Err(err);
+        }
+
+        Ok(Self {
+            layout: layout.clone(),
+            old_key,
+            new_key,
+        })
+    }
+
+    fn new_key(&self) -> &cerulion_pairing::identity::MachineKey {
+        &self.new_key
+    }
+
+    fn old_fingerprint(&self) -> String {
+        self.old_key.short_fingerprint()
+    }
+
+    fn new_fingerprint(&self) -> String {
+        self.new_key.short_fingerprint()
+    }
+
+    fn commit(self) -> CliResult<()> {
+        let backup_path = rotation_backup_path(&self.layout);
+        let state_path = rotation_state_path(&self.layout);
+        write_private_atomic(
+            &state_path,
+            ROTATION_PHASE_REGISTERED,
+            "recording registered machine key rotation state",
+        )?;
+        clear_all_team_credentials(&self.layout.identity_dir())?;
+        remove_if_present_and_sync(&backup_path, "removing machine key backup")?;
+        remove_if_present_and_sync(&state_path, "removing machine key rotation state")?;
+        Ok(())
+    }
+
+    fn rollback(self) -> CliResult<()> {
+        let canonical = self.layout.device_key_path();
+        let legacy = self.layout.legacy_desk_key_path();
+        let backup_path = rotation_backup_path(&self.layout);
+        let state_path = rotation_state_path(&self.layout);
+        write_private_atomic(
+            &state_path,
+            ROTATION_PHASE_PREPARED,
+            "recording prepared machine key rotation state for rollback",
+        )?;
+        write_private_atomic(&canonical, self.old_key.seed(), "restoring old machine key")?;
+        write_private_atomic(&legacy, self.old_key.seed(), "restoring legacy desk.key")?;
+        remove_if_present_and_sync(&backup_path, "removing machine key backup")?;
+        remove_if_present_and_sync(&state_path, "removing machine key rotation state")?;
+        Ok(())
+    }
+}
+
+/// Complete a prior rotation that crashed in the `replaced` phase once a
+/// subsequent login has successfully registered the new key.
+fn finish_pending_replaced_rotation(
+    layout: &cerulion_pairing::identity::IdentityLayout,
+) -> CliResult<bool> {
+    let backup_path = rotation_backup_path(layout);
+    let state_path = rotation_state_path(layout);
+    let has_backup = std::fs::symlink_metadata(&backup_path).is_ok();
+    let has_state = std::fs::symlink_metadata(&state_path).is_ok();
+    if !has_backup && !has_state {
+        return Ok(false);
+    }
+    write_private_atomic(
+        &state_path,
+        ROTATION_PHASE_REGISTERED,
+        "recording registered machine key rotation state",
+    )?;
+    clear_all_team_credentials(&layout.identity_dir())?;
+    remove_if_present_and_sync(&backup_path, "removing machine key backup")?;
+    remove_if_present_and_sync(&state_path, "removing machine key rotation state")?;
+    Ok(true)
+}
+
 /// Refuse to rotate the machine key if this machine is also a robot sharing
-/// that key under `<config>/robot-state/`. Fails safe if robot state exists
-/// and cannot be read or parsed.
+/// that key under the resolved robot state root (`CERULION_STATE_ROOT`, else
+/// `<config>/robot-state`). Fails safe if robot state exists and cannot be read
+/// or parsed.
 fn ensure_not_shared_with_robot(
     layout: &cerulion_pairing::identity::IdentityLayout,
     current_seed: &[u8; 32],
 ) -> CliResult<()> {
-    let robot_state_dir = layout.config_dir().join("robot-state");
+    let robot_state_dir = cerulion_discovery::robot_state::resolve_from(
+        std::env::var_os("CERULION_STATE_ROOT").as_deref(),
+        Some(layout.config_dir().as_os_str()),
+        None,
+    )
+    .unwrap_or_else(|| layout.config_dir().join("robot-state"));
     let reg_path = robot_state_dir.join("robot-registration.json");
     match std::fs::symlink_metadata(&reg_path) {
         Err(e) if e.kind() == std::io::ErrorKind::NotFound => {}
@@ -1730,53 +2066,82 @@ fn register_device_for_login(
     let layout = auth::identity_layout().ok_or_else(|| {
         CliError::Login("no home directory (set CERULION_HOME) to store the device key".into())
     })?;
-    let seed = ensure_device_key_seed_in(&layout)?;
+    let auth_path = auth::auth_json_path().ok_or_else(|| {
+        CliError::Login(
+            "no home directory (set CERULION_HOME) to store ~/.cerulion/auth.json".into(),
+        )
+    })?;
+    // Run machine-key load (including any crash recovery) under the store lock.
+    let seed = auth::with_store_lock(&auth_path, || Ok(ensure_device_key_seed_in(&layout)))
+        .map_err(|e| {
+            CliError::Login(format!("locking credential store for device key load: {e}"))
+        })??;
     match register_device_key_attempt(client, base, session_token, &seed, "human")? {
-        DeviceRegistrationAttempt::Issued(issued) => Ok(Some(issued)),
+        DeviceRegistrationAttempt::Issued(issued) => {
+            auth::with_store_lock(&auth_path, || Ok(finish_pending_replaced_rotation(&layout)))
+                .map_err(|e| {
+                    CliError::Login(format!(
+                        "locking credential store to finish pending key rotation: {e}"
+                    ))
+                })??;
+            Ok(Some(issued))
+        }
         DeviceRegistrationAttempt::Unsupported => Ok(None),
         DeviceRegistrationAttempt::Revoked { .. } => {
-            ensure_not_shared_with_robot(&layout, &seed)?;
-            let rotation = layout
-                .begin_machine_key_rotation()
-                .map_err(|e| CliError::Login(format!("rotating revoked device key failed: {e}")))?;
-            let retry_seed = *rotation.new_key().seed();
-            match register_device_with_seed(client, base, session_token, retry_seed) {
-                Ok(Some(issued)) => {
-                    let old_fp = rotation.old_fingerprint();
-                    let new_fp = rotation.new_fingerprint();
-                    rotation.commit().map_err(|e| {
-                        CliError::Login(format!(
-                            "re-registered rotated device key ({old_fp} -> {new_fp}), but finalizing local key rotation failed: {e}"
-                        ))
+            auth::with_store_lock(&auth_path, || {
+                Ok((|| -> CliResult<Option<IssuedRegistration>> {
+                    let locked_seed = ensure_device_key_seed_in(&layout)?;
+                    ensure_not_shared_with_robot(&layout, &locked_seed)?;
+                    let rotation = MachineKeyRotation::begin(&layout).map_err(|e| {
+                        CliError::Login(format!("rotating revoked device key failed: {e}"))
                     })?;
-                    tracing::info!(
-                        old_fingerprint = %old_fp,
-                        new_fingerprint = %new_fp,
-                        "rotated revoked device key, cleared team credentials, and re-registered"
-                    );
-                    writeln!(
-                        out,
-                        "Rotated revoked device key ({old_fp} -> {new_fp}), cleared local team credentials, and re-registered this machine."
-                    )?;
-                    Ok(Some(issued))
-                }
-                retry_failure => {
-                    let retry_msg = match retry_failure {
-                        Err(e) => e.to_string(),
-                        Ok(None) => "account service returned 404 for device registration on retry"
-                            .to_string(),
-                        Ok(Some(_)) => unreachable!(),
-                    };
-                    match rotation.rollback() {
-                        Ok(()) => Err(CliError::Login(format!(
-                            "re-registering rotated device key failed ({retry_msg}); restored the previous device key"
-                        ))),
-                        Err(rollback_err) => Err(CliError::Login(format!(
-                            "re-registering rotated device key failed ({retry_msg}); rolling back to the previous device key also failed: {rollback_err}"
-                        ))),
+                    let retry_seed = *rotation.new_key().seed();
+                    match register_device_with_seed(client, base, session_token, retry_seed) {
+                        Ok(Some(issued)) => {
+                            let old_fp = rotation.old_fingerprint();
+                            let new_fp = rotation.new_fingerprint();
+                            rotation.commit().map_err(|e| {
+                                CliError::Login(format!(
+                                    "re-registered rotated device key ({old_fp} -> {new_fp}), but finalizing local key rotation failed: {e}"
+                                ))
+                            })?;
+                            tracing::info!(
+                                old_fingerprint = %old_fp,
+                                new_fingerprint = %new_fp,
+                                "rotated revoked device key, cleared team credentials, and re-registered"
+                            );
+                            writeln!(
+                                out,
+                                "Rotated revoked device key ({old_fp} -> {new_fp}), cleared local team credentials, and re-registered this machine."
+                            )?;
+                            Ok(Some(issued))
+                        }
+                        retry_failure => {
+                            let retry_msg = match retry_failure {
+                                Err(e) => e.to_string(),
+                                Ok(None) => {
+                                    "account service returned 404 for device registration on retry"
+                                        .to_string()
+                                }
+                                Ok(Some(_)) => unreachable!(),
+                            };
+                            match rotation.rollback() {
+                                Ok(()) => Err(CliError::Login(format!(
+                                    "re-registering rotated device key failed ({retry_msg}); restored the previous device key"
+                                ))),
+                                Err(rollback_err) => Err(CliError::Login(format!(
+                                    "re-registering rotated device key failed ({retry_msg}); rolling back to the previous device key also failed: {rollback_err}"
+                                ))),
+                            }
+                        }
                     }
-                }
-            }
+                })())
+            })
+            .map_err(|e| {
+                CliError::Login(format!(
+                    "locking credential store for device key rotation: {e}"
+                ))
+            })?
         }
     }
 }
@@ -3773,10 +4138,15 @@ mod tests {
             std::fs::read(layout.legacy_desk_key_path()).unwrap(),
             new_seed
         );
-        assert!(!layout.device_key_backup_path().exists());
+        assert!(!rotation_backup_path(&layout).exists());
+        assert!(!rotation_state_path(&layout).exists());
         assert!(!layout.leaf_path(&team).exists());
         assert!(!layout.bundle_path(&team).exists());
         assert!(!layout.high_water_path(&team).exists());
+        assert!(
+            layout.team_dir(&team).join("high_water.lock").exists(),
+            "high_water.lock must never be unlinked during rotation"
+        );
 
         let new_key = layout.load_machine_key().unwrap().unwrap();
         let new_fp = new_key.short_fingerprint();
@@ -3839,7 +4209,8 @@ mod tests {
             std::fs::read(layout.legacy_desk_key_path()).unwrap(),
             old_seed
         );
-        assert!(!layout.device_key_backup_path().exists());
+        assert!(!rotation_backup_path(&layout).exists());
+        assert!(!rotation_state_path(&layout).exists());
         assert!(layout.leaf_path(&team).exists());
         assert!(layout.bundle_path(&team).exists());
         assert!(layout.high_water_path(&team).exists());
@@ -3936,7 +4307,8 @@ mod tests {
             std::fs::read(layout.legacy_desk_key_path()).unwrap(),
             old_seed
         );
-        assert!(!layout.device_key_backup_path().exists());
+        assert!(!rotation_backup_path(&layout).exists());
+        assert!(!rotation_state_path(&layout).exists());
         assert!(layout.leaf_path(&team).exists());
         assert!(layout.bundle_path(&team).exists());
         assert!(layout.high_water_path(&team).exists());
@@ -3982,9 +4354,219 @@ mod tests {
             std::fs::read(layout.legacy_desk_key_path()).unwrap(),
             old_seed
         );
-        assert!(!layout.device_key_backup_path().exists());
+        assert!(!rotation_backup_path(&layout).exists());
+        assert!(!rotation_state_path(&layout).exists());
         assert!(layout.leaf_path(&team).exists());
         assert!(layout.bundle_path(&team).exists());
         assert!(layout.high_water_path(&team).exists());
+    }
+
+    #[test]
+    fn login_refuses_rotation_when_cerulion_state_root_points_to_robot_elsewhere() {
+        let _g = env_lock();
+        let home_dir = tempfile::tempdir().unwrap();
+        let state_dir = tempfile::tempdir().unwrap();
+        let (layout, old_seed, _old_fp, team) = seed_home_with_key_and_team(home_dir.path());
+        std::fs::write(
+            state_dir.path().join("robot-registration.json"),
+            serde_json::json!({
+                "version": 1,
+                "robot_id": "00112233445566778899aabbccddeeff00112233445566778899aabbccddeeff",
+                "owner_account": "acct-1",
+                "device_key_file": layout.device_key_path(),
+                "root_set_postcard": "root",
+                "intermediate_postcard": "inter",
+                "device_cert_postcard": "cert",
+                "owner_grant_postcard": "grant"
+            })
+            .to_string(),
+        )
+        .unwrap();
+
+        let (base, seen_pubkeys, handle) = spawn_login_mock_server(vec![MockDeviceReply {
+            status: "409 Conflict",
+            body: serde_json::json!({
+                "error": "conflict",
+                "error_description": "this device key is REVOKED"
+            })
+            .to_string(),
+        }]);
+        let _home = EnvGuard::set("CERULION_HOME", home_dir.path().to_str().unwrap());
+        let _state = EnvGuard::set("CERULION_STATE_ROOT", state_dir.path().to_str().unwrap());
+        let _svc = EnvGuard::set(ACCOUNT_SERVICE_ENV, &base);
+
+        let mut out = Vec::new();
+        let waits = PollWaitLog::default();
+        let err = waits
+            .shorten_during(|| run_login(&mut out))
+            .expect_err("robot under CERULION_STATE_ROOT sharing key must refuse rotation");
+        shutdown_mock_server(&base, handle);
+
+        let msg = err.to_string();
+        assert!(
+            msg.contains("checking robot state") && msg.contains("robot must be paired again"),
+            "unexpected error: {msg}"
+        );
+        assert_eq!(seen_pubkeys.lock().unwrap().len(), 1);
+        assert_eq!(std::fs::read(layout.device_key_path()).unwrap(), old_seed);
+        assert!(layout.leaf_path(&team).exists());
+    }
+
+    #[test]
+    fn robot_guard_parses_full_registration_bundle_and_allows_unrelated_key() {
+        let _g = env_lock();
+        let home_dir = tempfile::tempdir().unwrap();
+        let state_dir = tempfile::tempdir().unwrap();
+        let (layout, old_seed, _old_fp, _team) = seed_home_with_key_and_team(home_dir.path());
+        let other_key_path = state_dir.path().join("other_robot.key");
+        let other_seed = [0xABu8; 32];
+        assert_ne!(other_seed, old_seed);
+        std::fs::write(&other_key_path, other_seed).unwrap();
+        std::fs::write(
+            state_dir.path().join("robot-registration.json"),
+            serde_json::json!({
+                "version": 1,
+                "robot_id": "00112233445566778899aabbccddeeff00112233445566778899aabbccddeeff",
+                "owner_account": "acct-1",
+                "device_key_file": other_key_path,
+                "root_set_postcard": "root",
+                "intermediate_postcard": "inter",
+                "device_cert_postcard": "cert",
+                "owner_grant_postcard": "grant"
+            })
+            .to_string(),
+        )
+        .unwrap();
+
+        let _state = EnvGuard::set("CERULION_STATE_ROOT", state_dir.path().to_str().unwrap());
+        ensure_not_shared_with_robot(&layout, &old_seed)
+            .expect("full RegistrationBundle pointing at a different key must allow rotation");
+    }
+
+    #[test]
+    fn login_finishes_pending_replaced_rotation_after_crash_and_clears_team_state() {
+        let _g = env_lock();
+        let dir = tempfile::tempdir().unwrap();
+        let (layout, old_seed, _old_fp, team) = seed_home_with_key_and_team(dir.path());
+        let new_seed = [0x77u8; 32];
+        assert_ne!(new_seed, old_seed);
+        // Reconstruct on-disk state after a crash in the `replaced` phase.
+        write_private_atomic(&rotation_backup_path(&layout), &old_seed, "test backup").unwrap();
+        write_private_atomic(&layout.device_key_path(), &new_seed, "test new key").unwrap();
+        write_private_atomic(&layout.legacy_desk_key_path(), &new_seed, "test new desk").unwrap();
+        write_private_atomic(
+            &rotation_state_path(&layout),
+            ROTATION_PHASE_REPLACED,
+            "test replaced marker",
+        )
+        .unwrap();
+
+        let (base, seen_pubkeys, handle) = spawn_login_mock_server(vec![MockDeviceReply {
+            status: "200 OK",
+            body: serde_json::json!({
+                "device_id": "dev-new",
+                "device_cert": "cert-new",
+                "intermediate": "inter-new",
+                "account_id": "acct-1"
+            })
+            .to_string(),
+        }]);
+        let _home = EnvGuard::set("CERULION_HOME", dir.path().to_str().unwrap());
+        let _svc = EnvGuard::set(ACCOUNT_SERVICE_ENV, &base);
+
+        let mut out = Vec::new();
+        let waits = PollWaitLog::default();
+        let state = waits
+            .shorten_during(|| run_login(&mut out))
+            .expect("login after replaced crash must register new key and finish commit");
+        let _ = handle.join();
+
+        assert_eq!(state.account_id, "acct-1");
+        assert_eq!(seen_pubkeys.lock().unwrap().len(), 1);
+        assert_eq!(std::fs::read(layout.device_key_path()).unwrap(), new_seed);
+        assert_eq!(
+            std::fs::read(layout.legacy_desk_key_path()).unwrap(),
+            new_seed
+        );
+        assert!(!rotation_backup_path(&layout).exists());
+        assert!(!rotation_state_path(&layout).exists());
+        assert!(!layout.leaf_path(&team).exists());
+        assert!(!layout.bundle_path(&team).exists());
+        assert!(!layout.high_water_path(&team).exists());
+        assert!(layout.team_dir(&team).join("high_water.lock").exists());
+    }
+
+    #[test]
+    fn machine_key_rotation_commit_rollback_and_missing_key_behaviour() {
+        let dir = tempfile::tempdir().unwrap();
+        let layout = cerulion_pairing::identity::IdentityLayout::at(dir.path());
+        let missing = MachineKeyRotation::begin(&layout)
+            .err()
+            .expect("rotation without an existing key must fail");
+        assert!(
+            missing
+                .to_string()
+                .contains("reading existing machine key before rotation"),
+            "unexpected error: {missing}"
+        );
+
+        let (old_key, _) = layout.load_or_create_machine_key().unwrap();
+        let old_seed = *old_key.seed();
+        let acme = cerulion_pairing::identity::TeamDirName::new("acme").unwrap();
+        std::fs::create_dir_all(layout.team_dir(&acme)).unwrap();
+        std::fs::write(layout.leaf_path(&acme), b"leaf").unwrap();
+        std::fs::write(layout.bundle_path(&acme), b"bundle").unwrap();
+        layout
+            .raise_high_water(
+                &acme,
+                &old_key,
+                cerulion_pairing::identity::HighWater {
+                    clock_unix_s: 10,
+                    bundle_generation: 1,
+                    status_seq: 2,
+                },
+            )
+            .unwrap();
+
+        let rot1 = MachineKeyRotation::begin(&layout).unwrap();
+        assert!(rotation_backup_path(&layout).exists());
+        assert_eq!(
+            std::fs::read(rotation_state_path(&layout)).unwrap(),
+            ROTATION_PHASE_REPLACED
+        );
+        #[cfg(unix)]
+        {
+            use std::os::unix::fs::PermissionsExt;
+            let mode = |p: &Path| std::fs::metadata(p).unwrap().permissions().mode() & 0o777;
+            assert_eq!(mode(&rotation_backup_path(&layout)), 0o600);
+            assert_eq!(mode(&rotation_state_path(&layout)), 0o600);
+            assert_eq!(mode(&layout.device_key_path()), 0o600);
+            assert_eq!(mode(&layout.legacy_desk_key_path()), 0o600);
+        }
+        rot1.rollback().unwrap();
+        assert_eq!(std::fs::read(layout.device_key_path()).unwrap(), old_seed);
+        assert_eq!(
+            std::fs::read(layout.legacy_desk_key_path()).unwrap(),
+            old_seed
+        );
+        assert!(!rotation_backup_path(&layout).exists());
+        assert!(!rotation_state_path(&layout).exists());
+        assert!(layout.leaf_path(&acme).exists());
+
+        let rot2 = MachineKeyRotation::begin(&layout).unwrap();
+        let new_seed = *rot2.new_key().seed();
+        assert_ne!(new_seed, old_seed);
+        rot2.commit().unwrap();
+        assert_eq!(std::fs::read(layout.device_key_path()).unwrap(), new_seed);
+        assert_eq!(
+            std::fs::read(layout.legacy_desk_key_path()).unwrap(),
+            new_seed
+        );
+        assert!(!rotation_backup_path(&layout).exists());
+        assert!(!rotation_state_path(&layout).exists());
+        assert!(!layout.leaf_path(&acme).exists());
+        assert!(!layout.bundle_path(&acme).exists());
+        assert!(!layout.high_water_path(&acme).exists());
+        assert!(layout.team_dir(&acme).join("high_water.lock").exists());
     }
 }

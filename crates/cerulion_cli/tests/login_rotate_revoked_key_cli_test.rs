@@ -1,0 +1,393 @@
+// SPDX-License-Identifier: AGPL-3.0-only
+//! Process-level tests for `cerulion login` revoked-device-key rotation.
+//!
+//! Spawns the built `cerulion` binary against a local mock account service and
+//! asserts the actual process exit status:
+//! - exit 0 on revoked-key rotation success
+//! - non-zero exit on robot shared-key refusal
+//! - non-zero exit on retry failure with rollback
+
+use std::io::{Read as _, Write as _};
+use std::net::TcpListener;
+use std::path::{Path, PathBuf};
+use std::process::Command;
+use std::sync::{Arc, Mutex};
+use std::time::Duration;
+
+/// URL-safe base64 (no padding) of `[0x11u8; 32]`.
+const MOCK_ACCOUNT_ID_B64: &str = "ERERERERERERERERERERERERERERERERERERERERERE";
+
+struct SeededPaths {
+    identity_dir: PathBuf,
+    device_key: PathBuf,
+    legacy_desk_key: PathBuf,
+    team_dir: PathBuf,
+    leaf: PathBuf,
+    bundle: PathBuf,
+    high_water: PathBuf,
+    high_water_lock: PathBuf,
+}
+
+#[derive(Clone)]
+struct MockReply {
+    status: &'static str,
+    body: String,
+}
+
+fn spawn_mock_account_service(
+    device_replies: Vec<MockReply>,
+) -> (String, Arc<Mutex<Vec<String>>>, std::thread::JoinHandle<()>) {
+    let listener = TcpListener::bind("127.0.0.1:0").expect("bind mock listener");
+    let port = listener.local_addr().unwrap().port();
+    let base = format!("http://127.0.0.1:{port}");
+    let seen_pubkeys = Arc::new(Mutex::new(Vec::new()));
+    let seen_clone = Arc::clone(&seen_pubkeys);
+    let account_b64 = MOCK_ACCOUNT_ID_B64.to_string();
+
+    let handle = std::thread::spawn(move || {
+        let mut replies = device_replies.into_iter();
+        let mut done = false;
+        while !done {
+            let Ok((mut stream, _)) = listener.accept() else {
+                break;
+            };
+            let _ = stream.set_read_timeout(Some(Duration::from_secs(5)));
+            let mut raw = Vec::new();
+            let mut buf = [0u8; 4096];
+            let mut header_end = None;
+            let mut content_len = 0usize;
+            while let Ok(n) = stream.read(&mut buf) {
+                if n == 0 {
+                    break;
+                }
+                raw.extend_from_slice(&buf[..n]);
+                if header_end.is_none() {
+                    if let Some(pos) = raw.windows(4).position(|w| w == b"\r\n\r\n") {
+                        header_end = Some(pos + 4);
+                        let headers = String::from_utf8_lossy(&raw[..pos]);
+                        for line in headers.lines() {
+                            if let Some((k, v)) = line.split_once(':') {
+                                if k.trim().eq_ignore_ascii_case("content-length") {
+                                    content_len = v.trim().parse().unwrap_or(0);
+                                }
+                            }
+                        }
+                    }
+                }
+                if let Some(end) = header_end {
+                    if raw.len() >= end + content_len {
+                        break;
+                    }
+                }
+            }
+            let head_end = header_end.unwrap_or(raw.len());
+            let head = String::from_utf8_lossy(&raw[..head_end]);
+            let path = head
+                .lines()
+                .next()
+                .unwrap_or("")
+                .split_whitespace()
+                .nth(1)
+                .unwrap_or("");
+            let body_bytes = &raw[head_end..raw.len().min(head_end + content_len)];
+
+            let (status, resp_body) = match path {
+                "/v1/auth/device/start" => (
+                    "200 OK",
+                    serde_json::json!({
+                        "device_code": "dc-proc-1",
+                        "user_code": "PROC-1234",
+                        "verification_uri": format!("http://127.0.0.1:{port}/verify"),
+                        "verification_uri_complete": format!("http://127.0.0.1:{port}/verify?code=PROC-1234"),
+                        "expires_in": 60,
+                        "interval": 0
+                    })
+                    .to_string(),
+                ),
+                "/v1/auth/device/poll" => (
+                    "200 OK",
+                    serde_json::json!({
+                        "session_token": "sess-proc-1",
+                        "refresh_token": "ref-proc-1",
+                        "expires_in": 3600
+                    })
+                    .to_string(),
+                ),
+                "/v1/devices/challenge" => (
+                    "200 OK",
+                    serde_json::json!({
+                        "challenge": "chal-proc-1",
+                        "account_id": account_b64,
+                        "expires_in": 300
+                    })
+                    .to_string(),
+                ),
+                "/v1/devices" => {
+                    if let Ok(v) = serde_json::from_slice::<serde_json::Value>(body_bytes) {
+                        if let Some(pk) = v.get("public_key").and_then(|p| p.as_str()) {
+                            seen_clone.lock().unwrap().push(pk.to_string());
+                        }
+                    }
+                    if let Some(next) = replies.next() {
+                        (next.status, next.body)
+                    } else {
+                        (
+                            "500 Internal Server Error",
+                            r#"{"error":"unexpected","error_description":"unexpected /v1/devices call"}"#
+                                .to_string(),
+                        )
+                    }
+                }
+                "/v1/me" => {
+                    done = true;
+                    (
+                        "200 OK",
+                        serde_json::json!({ "account_id": "acct-proc-1" }).to_string(),
+                    )
+                }
+                "/__shutdown" => {
+                    done = true;
+                    ("200 OK", "{}".to_string())
+                }
+                _ => ("404 Not Found", "{}".to_string()),
+            };
+
+            let response = format!(
+                "HTTP/1.1 {status}\r\nContent-Type: application/json\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{resp_body}",
+                resp_body.len()
+            );
+            let _ = stream.write_all(response.as_bytes());
+            let _ = stream.flush();
+        }
+    });
+
+    (base, seen_pubkeys, handle)
+}
+
+fn shutdown_mock(base: &str, handle: std::thread::JoinHandle<()>) {
+    let host_port = base.trim_start_matches("http://");
+    if let Ok(mut s) = std::net::TcpStream::connect(host_port) {
+        let _ = s
+            .write_all(b"GET /__shutdown HTTP/1.1\r\nHost: localhost\r\nConnection: close\r\n\r\n");
+    }
+    let _ = handle.join();
+}
+
+fn write_secret(path: &Path, bytes: &[u8]) {
+    std::fs::write(path, bytes).unwrap();
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::PermissionsExt as _;
+        std::fs::set_permissions(path, std::fs::Permissions::from_mode(0o600)).unwrap();
+    }
+}
+
+fn seed_home(home: &Path) -> (SeededPaths, [u8; 32]) {
+    let old_seed = [0x42u8; 32];
+    let identity_dir = home.join("identity");
+    std::fs::create_dir_all(&identity_dir).unwrap();
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::PermissionsExt as _;
+        std::fs::set_permissions(&identity_dir, std::fs::Permissions::from_mode(0o700)).unwrap();
+    }
+    let device_key = identity_dir.join("device.key");
+    let legacy_desk_key = home.join("desk.key");
+    write_secret(&device_key, &old_seed);
+    write_secret(&legacy_desk_key, &old_seed);
+
+    let team_dir = home.join("teams").join("acme");
+    std::fs::create_dir_all(&team_dir).unwrap();
+    let leaf = team_dir.join("leaf.der");
+    let bundle = team_dir.join("bundle");
+    let high_water = team_dir.join("high_water");
+    let high_water_lock = team_dir.join("high_water.lock");
+    std::fs::write(&leaf, b"old-leaf").unwrap();
+    std::fs::write(&bundle, b"old-bundle").unwrap();
+    std::fs::write(&high_water, b"old-high-water").unwrap();
+    std::fs::write(&high_water_lock, b"").unwrap();
+
+    (
+        SeededPaths {
+            identity_dir,
+            device_key,
+            legacy_desk_key,
+            team_dir,
+            leaf,
+            bundle,
+            high_water,
+            high_water_lock,
+        },
+        old_seed,
+    )
+}
+
+fn run_login_process(
+    home: &Path,
+    cwd: &Path,
+    base: &str,
+    state_root: Option<&Path>,
+) -> std::process::Output {
+    let mut cmd = Command::new(env!("CARGO_BIN_EXE_cerulion"));
+    cmd.current_dir(cwd)
+        .arg("login")
+        .env("CERULION_HOME", home)
+        .env("CERULION_ACCOUNT_SERVICE", base)
+        .env("CERULION_TELEMETRY", "0")
+        .env_remove("CERULION_TOKEN")
+        .env_remove("CERULION_STATE_ROOT")
+        .env_remove("CERULION_NETD_DEVICE_CERT")
+        .env_remove("CERULION_NETD_DESK_KEY");
+    if let Some(root) = state_root {
+        cmd.env("CERULION_STATE_ROOT", root);
+    }
+    cmd.output().expect("spawn cerulion login")
+}
+
+#[test]
+fn cerulion_login_rotates_revoked_key_and_exits_zero() {
+    let home = tempfile::tempdir().unwrap();
+    let cwd = tempfile::tempdir().unwrap();
+    let (paths, old_seed) = seed_home(home.path());
+    let (base, seen_pubkeys, handle) = spawn_mock_account_service(vec![
+        MockReply {
+            status: "409 Conflict",
+            body: serde_json::json!({
+                "error": "conflict",
+                "error_description": "this device key is REVOKED and cannot obtain a new device cert"
+            })
+            .to_string(),
+        },
+        MockReply {
+            status: "200 OK",
+            body: serde_json::json!({
+                "device_id": "dev-new",
+                "device_cert": "cert-new",
+                "intermediate": "inter-new",
+                "account_id": "acct-proc-1"
+            })
+            .to_string(),
+        },
+    ]);
+
+    let output = run_login_process(home.path(), cwd.path(), &base, None);
+    let _ = handle.join();
+
+    let stderr = String::from_utf8_lossy(&output.stderr);
+    assert_eq!(
+        output.status.code(),
+        Some(0),
+        "cerulion login must exit 0 after rotating revoked key; stderr:\n{stderr}"
+    );
+    assert!(
+        stderr.contains("Rotated revoked device key")
+            && stderr.contains("cleared local team credentials"),
+        "stderr must report rotation: {stderr}"
+    );
+    let seen = seen_pubkeys.lock().unwrap().clone();
+    assert_eq!(seen.len(), 2);
+    assert_ne!(seen[0], seen[1]);
+    let new_seed = std::fs::read(&paths.device_key).unwrap();
+    assert_ne!(new_seed.as_slice(), &old_seed);
+    assert_eq!(std::fs::read(&paths.legacy_desk_key).unwrap(), new_seed);
+    assert!(!paths.identity_dir.join("device.key.bak").exists());
+    assert!(!paths.identity_dir.join("device.key.rotation").exists());
+    assert!(!paths.leaf.exists());
+    assert!(!paths.bundle.exists());
+    assert!(!paths.high_water.exists());
+    assert!(paths.high_water_lock.exists());
+    assert!(paths.team_dir.exists());
+}
+
+#[test]
+fn cerulion_login_refuses_robot_shared_key_and_exits_nonzero() {
+    let home = tempfile::tempdir().unwrap();
+    let state_root = tempfile::tempdir().unwrap();
+    let cwd = tempfile::tempdir().unwrap();
+    let (paths, old_seed) = seed_home(home.path());
+    std::fs::write(
+        state_root.path().join("robot-registration.json"),
+        serde_json::json!({
+            "version": 1,
+            "robot_id": "00112233445566778899aabbccddeeff00112233445566778899aabbccddeeff",
+            "owner_account": "acct-proc-1",
+            "device_key_file": paths.device_key,
+            "root_set_postcard": "root",
+            "intermediate_postcard": "inter",
+            "device_cert_postcard": "cert",
+            "owner_grant_postcard": "grant"
+        })
+        .to_string(),
+    )
+    .unwrap();
+
+    let (base, seen_pubkeys, handle) = spawn_mock_account_service(vec![MockReply {
+        status: "409 Conflict",
+        body: serde_json::json!({
+            "error": "conflict",
+            "error_description": "this device key is REVOKED"
+        })
+        .to_string(),
+    }]);
+
+    let output = run_login_process(home.path(), cwd.path(), &base, Some(state_root.path()));
+    shutdown_mock(&base, handle);
+
+    let stderr = String::from_utf8_lossy(&output.stderr);
+    assert!(
+        !output.status.success(),
+        "cerulion login must exit non-zero on robot refusal; stderr:\n{stderr}"
+    );
+    assert!(
+        stderr.contains("robot must be paired again"),
+        "stderr must explain robot refusal: {stderr}"
+    );
+    assert_eq!(seen_pubkeys.lock().unwrap().len(), 1);
+    assert_eq!(std::fs::read(&paths.device_key).unwrap(), old_seed);
+    assert_eq!(std::fs::read(&paths.legacy_desk_key).unwrap(), old_seed);
+    assert!(paths.leaf.exists());
+}
+
+#[test]
+fn cerulion_login_rolls_back_on_retry_failure_and_exits_nonzero() {
+    let home = tempfile::tempdir().unwrap();
+    let cwd = tempfile::tempdir().unwrap();
+    let (paths, old_seed) = seed_home(home.path());
+    let (base, seen_pubkeys, handle) = spawn_mock_account_service(vec![
+        MockReply {
+            status: "409 Conflict",
+            body: serde_json::json!({
+                "error": "device_revoked",
+                "error_description": "device key revoked"
+            })
+            .to_string(),
+        },
+        MockReply {
+            status: "503 Service Unavailable",
+            body: serde_json::json!({
+                "error": "unavailable",
+                "error_description": "backend down during retry"
+            })
+            .to_string(),
+        },
+    ]);
+
+    let output = run_login_process(home.path(), cwd.path(), &base, None);
+    shutdown_mock(&base, handle);
+
+    let stderr = String::from_utf8_lossy(&output.stderr);
+    assert!(
+        !output.status.success(),
+        "cerulion login must exit non-zero on retry failure; stderr:\n{stderr}"
+    );
+    assert!(
+        stderr.contains("restored the previous device key"),
+        "stderr must report rollback: {stderr}"
+    );
+    assert_eq!(seen_pubkeys.lock().unwrap().len(), 2);
+    assert_eq!(std::fs::read(&paths.device_key).unwrap(), old_seed);
+    assert_eq!(std::fs::read(&paths.legacy_desk_key).unwrap(), old_seed);
+    assert!(!paths.identity_dir.join("device.key.bak").exists());
+    assert!(!paths.identity_dir.join("device.key.rotation").exists());
+    assert!(paths.leaf.exists());
+}

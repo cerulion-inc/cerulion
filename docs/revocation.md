@@ -365,6 +365,30 @@ robot-management flows live in Studio / the web account page, not the CLI). The
 account-service endpoints + the `cerulion_cli_engine::account_cmd::{revoke_robot_access,
 fetch_robot_access}` engine functions are the tested, ready seam those surfaces call.
 
+### Re-signing in after a device is revoked
+
+When a revoked desk runs `cerulion login`, `POST /v1/devices` answers `409 Conflict`
+naming the revoked key. Under the local credential store lock, `cerulion login` rotates
+the machine's Ed25519 key (`identity/device.key` and `desk.key`), retries device
+registration once with the fresh key, clears local team `leaf.der`, `bundle`, and
+`high_water` files across all team directories (leaving `high_water.lock` in place),
+and prints the old and new key fingerprints and what it cleared. If the retry fails,
+`cerulion login` restores the previous key on both names, leaves team state untouched,
+and exits non-zero. (User-facing message wording is provisional.)
+
+If the machine is also a registered robot sharing that machine key (checked under
+`CERULION_STATE_ROOT`, or `<config>/robot-state` by default), `cerulion login` refuses
+rotation and exits non-zero: replacing the key alone will not restore robot access, so
+the robot must be paired again.
+
+Key rotation writes a 0600 backup (`identity/device.key.bak`) and a phase marker
+(`identity/device.key.rotation`) through `prepared`, `replaced`, and `registered`
+phases. If the process crashes mid-rotation, the next machine-key load reconciles both
+key names deterministically: `prepared` restores the old key on both names and removes
+the backup; `replaced` keeps the new key on both names and leaves the backup until the
+next login registers the new key and clears team state; `registered` finishes clearing
+team `leaf.der`, `bundle`, and `high_water` before removing the backup and marker.
+
 ## The Team & access page
 
 The owner-facing surface for all of the above is the **Team & access page**, a
