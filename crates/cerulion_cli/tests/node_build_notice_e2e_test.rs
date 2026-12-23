@@ -162,7 +162,7 @@ fn a_node_with_no_declaration_prints_no_system_dep_notice() {
 /// engine's unit tests pin the pure mapping; a refactor routing the spawn
 /// error through `CliError::Io` keeps every one of them green while the user
 /// is back to the raw text. Hermetic: the child's PATH, HOME, and CARGO_HOME
-/// are EMPTY DIRECTORIES (not unset — libc replaces an absent PATH with a
+/// are EMPTY DIRECTORIES (not unset; libc replaces an absent PATH with a
 /// default search list), so the spawn fails at exec time in milliseconds on
 /// any machine; a child-only `env` avoids any `set_var` race with the parallel
 /// tests in this binary.
