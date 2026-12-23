@@ -520,7 +520,7 @@ pub fn run_login_carrying(
     let mut discard_cert = false;
     let mut issued_cert: Option<String> = None;
     let mut issued_intermediate: Option<String> = None;
-    let account_id = match register_device(&client, &base, &tokens.session_token)? {
+    let account_id = match register_device_for_login(&client, &base, &tokens.session_token, out)? {
         Some(issued) => {
             let profile = fetch_account_profile(&client, &base, &tokens.session_token)?;
             let account = verified_session_account(profile, &issued)?;
@@ -1567,13 +1567,218 @@ fn refresh_publication(
 /// challenge and signs it with the key before presenting it, so the account service
 /// certifies only a key the caller actually controls (closing the device-key
 /// registration-squatting DoS).
-fn register_device(
+enum DeviceRegistrationAttempt {
+    Issued(IssuedRegistration),
+    Unsupported,
+    Revoked { detail: String },
+}
+
+/// Classify a non-success `POST /v1/devices` response as a revoked device key
+/// conflict (HTTP 409). Matches `error: "device_revoked"` or `error: "conflict"`
+/// with a revoked-key description; does not match other 409s such as
+/// `other_owner` ("registered to a different account").
+fn is_revoked_device_conflict(status: reqwest::StatusCode, err: &ErrorBody) -> bool {
+    if status != reqwest::StatusCode::CONFLICT {
+        return false;
+    }
+    if err.error.eq_ignore_ascii_case("device_revoked") {
+        return true;
+    }
+    if err.error.eq_ignore_ascii_case("conflict") {
+        let desc = err.error_description.to_ascii_lowercase();
+        return desc.contains("device key is revoked");
+    }
+    false
+}
+
+#[derive(Deserialize)]
+struct RobotRegistrationKeyRef {
+    #[serde(default)]
+    device_key_file: Option<PathBuf>,
+}
+
+fn robot_shared_key_refusal(reason: &str) -> CliError {
+    CliError::Login(format!(
+        "refused to rotate revoked device key while checking robot state ({reason}): \
+         this machine is also a robot sharing the machine key, so a new key alone will not \
+         restore robot access and the robot must be paired again"
+    ))
+}
+
+fn paths_refer_to_same_file(a: &Path, b: &Path) -> bool {
+    if a == b {
+        return true;
+    }
+    match (std::fs::canonicalize(a), std::fs::canonicalize(b)) {
+        (Ok(ca), Ok(cb)) => ca == cb,
+        _ => false,
+    }
+}
+
+fn key_file_matches_seed(path: &Path, seed: &[u8; 32]) -> Result<bool, String> {
+    let bytes =
+        std::fs::read(path).map_err(|e| format!("reading {} failed: {e}", path.display()))?;
+    let found: [u8; 32] = bytes
+        .try_into()
+        .map_err(|_| format!("{} is not a 32-byte key file", path.display()))?;
+    let diff = found
+        .iter()
+        .zip(seed.iter())
+        .fold(0u8, |acc, (a, b)| acc | (a ^ b));
+    Ok(diff == 0)
+}
+
+/// Refuse to rotate the machine key if this machine is also a robot sharing
+/// that key under `<config>/robot-state/`. Fails safe if robot state exists
+/// and cannot be read or parsed.
+fn ensure_not_shared_with_robot(
+    layout: &cerulion_pairing::identity::IdentityLayout,
+    current_seed: &[u8; 32],
+) -> CliResult<()> {
+    let robot_state_dir = layout.config_dir().join("robot-state");
+    let reg_path = robot_state_dir.join("robot-registration.json");
+    match std::fs::symlink_metadata(&reg_path) {
+        Err(e) if e.kind() == std::io::ErrorKind::NotFound => {}
+        Err(e) => {
+            return Err(robot_shared_key_refusal(&format!(
+                "inspecting {} failed: {e}",
+                reg_path.display()
+            )));
+        }
+        Ok(_) => {
+            let text = std::fs::read_to_string(&reg_path).map_err(|e| {
+                robot_shared_key_refusal(&format!("reading {} failed: {e}", reg_path.display()))
+            })?;
+            let parsed: RobotRegistrationKeyRef = serde_json::from_str(&text).map_err(|e| {
+                robot_shared_key_refusal(&format!("parsing {} failed: {e}", reg_path.display()))
+            })?;
+            let key_path = parsed.device_key_file.ok_or_else(|| {
+                robot_shared_key_refusal(&format!(
+                    "{} is present without device_key_file",
+                    reg_path.display()
+                ))
+            })?;
+            let resolved = if key_path.is_relative() {
+                robot_state_dir.join(&key_path)
+            } else {
+                key_path
+            };
+            if paths_refer_to_same_file(&resolved, &layout.device_key_path())
+                || paths_refer_to_same_file(&resolved, &layout.legacy_desk_key_path())
+            {
+                return Err(robot_shared_key_refusal(&format!(
+                    "{} references this machine's device key at {}",
+                    reg_path.display(),
+                    resolved.display()
+                )));
+            }
+            match key_file_matches_seed(&resolved, current_seed) {
+                Ok(true) => {
+                    return Err(robot_shared_key_refusal(&format!(
+                        "{} points to {} holding the same machine key",
+                        reg_path.display(),
+                        resolved.display()
+                    )));
+                }
+                Ok(false) => {}
+                Err(reason) => {
+                    return Err(robot_shared_key_refusal(&format!(
+                        "{} references {} ({reason})",
+                        reg_path.display(),
+                        resolved.display()
+                    )));
+                }
+            }
+        }
+    }
+
+    let remoted_key_path = robot_state_dir.join("remoted").join("device_key");
+    match std::fs::symlink_metadata(&remoted_key_path) {
+        Err(e) if e.kind() == std::io::ErrorKind::NotFound => {}
+        Err(e) => {
+            return Err(robot_shared_key_refusal(&format!(
+                "inspecting {} failed: {e}",
+                remoted_key_path.display()
+            )));
+        }
+        Ok(_) => match key_file_matches_seed(&remoted_key_path, current_seed) {
+            Ok(true) => {
+                return Err(robot_shared_key_refusal(&format!(
+                    "{} holds the same machine key",
+                    remoted_key_path.display()
+                )));
+            }
+            Ok(false) => {}
+            Err(reason) => {
+                return Err(robot_shared_key_refusal(&reason));
+            }
+        },
+    }
+
+    Ok(())
+}
+
+/// Register this machine's ed25519 device key during `cerulion login`,
+/// rotating the key atomically and retrying once if the service reports the
+/// existing key is revoked (409).
+fn register_device_for_login(
     client: &reqwest::blocking::Client,
     base: &str,
     session_token: &str,
+    out: &mut dyn Write,
 ) -> CliResult<Option<IssuedRegistration>> {
-    let seed = ensure_device_key_seed()?;
-    register_device_with_seed(client, base, session_token, seed)
+    let layout = auth::identity_layout().ok_or_else(|| {
+        CliError::Login("no home directory (set CERULION_HOME) to store the device key".into())
+    })?;
+    let seed = ensure_device_key_seed_in(&layout)?;
+    match register_device_key_attempt(client, base, session_token, &seed, "human")? {
+        DeviceRegistrationAttempt::Issued(issued) => Ok(Some(issued)),
+        DeviceRegistrationAttempt::Unsupported => Ok(None),
+        DeviceRegistrationAttempt::Revoked { .. } => {
+            ensure_not_shared_with_robot(&layout, &seed)?;
+            let rotation = layout
+                .begin_machine_key_rotation()
+                .map_err(|e| CliError::Login(format!("rotating revoked device key failed: {e}")))?;
+            let retry_seed = *rotation.new_key().seed();
+            match register_device_with_seed(client, base, session_token, retry_seed) {
+                Ok(Some(issued)) => {
+                    let old_fp = rotation.old_fingerprint();
+                    let new_fp = rotation.new_fingerprint();
+                    rotation.commit().map_err(|e| {
+                        CliError::Login(format!(
+                            "re-registered rotated device key ({old_fp} -> {new_fp}), but finalizing local key rotation failed: {e}"
+                        ))
+                    })?;
+                    tracing::info!(
+                        old_fingerprint = %old_fp,
+                        new_fingerprint = %new_fp,
+                        "rotated revoked device key, cleared team credentials, and re-registered"
+                    );
+                    writeln!(
+                        out,
+                        "Rotated revoked device key ({old_fp} -> {new_fp}), cleared local team credentials, and re-registered this machine."
+                    )?;
+                    Ok(Some(issued))
+                }
+                retry_failure => {
+                    let retry_msg = match retry_failure {
+                        Err(e) => e.to_string(),
+                        Ok(None) => "account service returned 404 for device registration on retry"
+                            .to_string(),
+                        Ok(Some(_)) => unreachable!(),
+                    };
+                    match rotation.rollback() {
+                        Ok(()) => Err(CliError::Login(format!(
+                            "re-registering rotated device key failed ({retry_msg}); restored the previous device key"
+                        ))),
+                        Err(rollback_err) => Err(CliError::Login(format!(
+                            "re-registering rotated device key failed ({retry_msg}); rolling back to the previous device key also failed: {rollback_err}"
+                        ))),
+                    }
+                }
+            }
+        }
+    }
 }
 
 fn register_device_with_seed(
@@ -1622,11 +1827,27 @@ fn register_device_key(
     seed: &[u8; 32],
     principal_kind: &str,
 ) -> CliResult<Option<IssuedRegistration>> {
+    match register_device_key_attempt(client, base, session_token, seed, principal_kind)? {
+        DeviceRegistrationAttempt::Issued(issued) => Ok(Some(issued)),
+        DeviceRegistrationAttempt::Unsupported => Ok(None),
+        DeviceRegistrationAttempt::Revoked { detail } => Err(CliError::Login(format!(
+            "device registration refused (409 Conflict): {detail}"
+        ))),
+    }
+}
+
+fn register_device_key_attempt(
+    client: &reqwest::blocking::Client,
+    base: &str,
+    session_token: &str,
+    seed: &[u8; 32],
+    principal_kind: &str,
+) -> CliResult<DeviceRegistrationAttempt> {
     let signing = ed25519_dalek::SigningKey::from_bytes(seed);
     let public_key = signing.verifying_key().to_bytes();
     let Some((pop_challenge, pop_account)) = fetch_pop_challenge(client, base, session_token)?
     else {
-        return Ok(None);
+        return Ok(DeviceRegistrationAttempt::Unsupported);
     };
     let pop_signature = sign_pop(
         &signing,
@@ -1648,23 +1869,26 @@ fn register_device_key(
         .send()
         .map_err(|e| CliError::Login(format!("registering the device key failed: {e}")))?;
     if resp.status().as_u16() == 404 {
-        return Ok(None);
+        return Ok(DeviceRegistrationAttempt::Unsupported);
     }
     if !resp.status().is_success() {
         let status = resp.status();
         let err: ErrorBody = resp.json().unwrap_or_default();
+        let detail = if err.error_description.is_empty() {
+            err.error.clone()
+        } else {
+            err.error_description.clone()
+        };
+        if is_revoked_device_conflict(status, &err) {
+            return Ok(DeviceRegistrationAttempt::Revoked { detail });
+        }
         return Err(CliError::Login(format!(
-            "device registration refused ({status}): {}",
-            if err.error_description.is_empty() {
-                err.error
-            } else {
-                err.error_description
-            }
+            "device registration refused ({status}): {detail}"
         )));
     }
     resp.json::<RegisterDeviceResponse>()
         .map(|response| {
-            Some(IssuedRegistration {
+            DeviceRegistrationAttempt::Issued(IssuedRegistration {
                 response,
                 challenge_account: pop_account,
                 device_key: public_key,
@@ -3283,5 +3507,484 @@ mod tests {
              ClientConfig::builder() in two-provider builds — build through \
              http_client instead; found builders in: {builders:?}"
         );
+    }
+
+    #[test]
+    fn revoked_device_conflict_classifier_distinguishes_revoked_from_other_conflicts() {
+        let conflict = reqwest::StatusCode::CONFLICT;
+        assert!(is_revoked_device_conflict(
+            conflict,
+            &ErrorBody {
+                error: "conflict".into(),
+                error_description: "this device key is REVOKED and cannot obtain a new device cert"
+                    .into(),
+            }
+        ));
+        assert!(is_revoked_device_conflict(
+            conflict,
+            &ErrorBody {
+                error: "device_revoked".into(),
+                error_description: String::new(),
+            }
+        ));
+        assert!(!is_revoked_device_conflict(
+            conflict,
+            &ErrorBody {
+                error: "conflict".into(),
+                error_description: "this device key is registered to a different account".into(),
+            }
+        ));
+        assert!(!is_revoked_device_conflict(
+            conflict,
+            &ErrorBody {
+                error: "other_owner".into(),
+                error_description: "this device key is registered to a different account".into(),
+            }
+        ));
+        assert!(!is_revoked_device_conflict(
+            reqwest::StatusCode::INTERNAL_SERVER_ERROR,
+            &ErrorBody {
+                error: "device_revoked".into(),
+                error_description: "this device key is REVOKED".into(),
+            }
+        ));
+    }
+
+    #[derive(Clone)]
+    struct MockDeviceReply {
+        status: &'static str,
+        body: String,
+    }
+
+    fn spawn_login_mock_server(
+        device_replies: Vec<MockDeviceReply>,
+    ) -> (
+        String,
+        std::sync::Arc<std::sync::Mutex<Vec<String>>>,
+        std::thread::JoinHandle<()>,
+    ) {
+        use std::io::{Read as _, Write as _};
+        let listener = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
+        listener.set_nonblocking(false).expect("blocking listener");
+        let port = listener.local_addr().unwrap().port();
+        let base = format!("http://127.0.0.1:{port}");
+        let seen_pubkeys = std::sync::Arc::new(std::sync::Mutex::new(Vec::new()));
+        let seen_clone = std::sync::Arc::clone(&seen_pubkeys);
+        let account_b64 = URL_SAFE_NO_PAD.encode([0x11u8; 32]);
+        let handle = std::thread::spawn(move || {
+            let mut reply_iter = device_replies.into_iter();
+            let mut done = false;
+            listener.set_nonblocking(false).expect("blocking listener");
+            while !done {
+                let Ok((mut stream, _)) = listener.accept() else {
+                    break;
+                };
+                let _ = stream.set_read_timeout(Some(Duration::from_secs(5)));
+                let mut raw = Vec::new();
+                let mut buf = [0u8; 4096];
+                let mut header_end = None;
+                let mut content_len = 0usize;
+                while let Ok(n) = stream.read(&mut buf) {
+                    if n == 0 {
+                        break;
+                    }
+                    raw.extend_from_slice(&buf[..n]);
+                    if header_end.is_none() {
+                        if let Some(pos) = raw.windows(4).position(|w| w == b"\r\n\r\n") {
+                            header_end = Some(pos + 4);
+                            let headers = String::from_utf8_lossy(&raw[..pos]);
+                            for line in headers.lines() {
+                                if let Some((k, v)) = line.split_once(':') {
+                                    if k.trim().eq_ignore_ascii_case("content-length") {
+                                        content_len = v.trim().parse().unwrap_or(0);
+                                    }
+                                }
+                            }
+                        }
+                    }
+                    if let Some(end) = header_end {
+                        if raw.len() >= end + content_len {
+                            break;
+                        }
+                    }
+                }
+                let head_end = header_end.unwrap_or(raw.len());
+                let head = String::from_utf8_lossy(&raw[..head_end]);
+                let first_line = head.lines().next().unwrap_or("");
+                let path = first_line.split_whitespace().nth(1).unwrap_or("");
+                let body_bytes = &raw[head_end..raw.len().min(head_end + content_len)];
+
+                let (status, resp_body) = match path {
+                    "/v1/auth/device/start" => (
+                        "200 OK",
+                        serde_json::json!({
+                            "device_code": "dc-1",
+                            "user_code": "ABCD-EFGH",
+                            "verification_uri": format!("http://127.0.0.1:{port}/verify"),
+                            "verification_uri_complete": format!("http://127.0.0.1:{port}/verify?code=ABCD-EFGH"),
+                            "expires_in": 60,
+                            "interval": 0
+                        })
+                        .to_string(),
+                    ),
+                    "/v1/auth/device/poll" => (
+                        "200 OK",
+                        serde_json::json!({
+                            "session_token": "sess-1",
+                            "refresh_token": "ref-1",
+                            "expires_in": 3600
+                        })
+                        .to_string(),
+                    ),
+                    "/v1/devices/challenge" => (
+                        "200 OK",
+                        serde_json::json!({
+                            "challenge": "chal-1",
+                            "account_id": account_b64,
+                            "expires_in": 300
+                        })
+                        .to_string(),
+                    ),
+                    "/v1/devices" => {
+                        if let Ok(v) = serde_json::from_slice::<serde_json::Value>(body_bytes) {
+                            if let Some(pk) = v.get("public_key").and_then(|p| p.as_str()) {
+                                seen_clone.lock().unwrap().push(pk.to_string());
+                            }
+                        }
+                        if let Some(next) = reply_iter.next() {
+                            (next.status, next.body)
+                        } else {
+                            (
+                                "500 Internal Server Error",
+                                r#"{"error":"unexpected","error_description":"unexpected extra /v1/devices call"}"#.to_string(),
+                            )
+                        }
+                    }
+                    "/v1/me" => {
+                        done = true;
+                        (
+                            "200 OK",
+                            serde_json::json!({
+                                "account_id": "acct-1"
+                            })
+                            .to_string(),
+                        )
+                    }
+                    "/__shutdown" => {
+                        done = true;
+                        ("200 OK", "{}".to_string())
+                    }
+                    _ => ("404 Not Found", "{}".to_string()),
+                };
+
+                let response = format!(
+                    "HTTP/1.1 {status}\r\nContent-Type: application/json\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{resp_body}",
+                    resp_body.len()
+                );
+                let _ = stream.write_all(response.as_bytes());
+                let _ = stream.flush();
+            }
+        });
+        (base, seen_pubkeys, handle)
+    }
+
+    fn shutdown_mock_server(base: &str, handle: std::thread::JoinHandle<()>) {
+        let _ = http_client()
+            .unwrap()
+            .get(format!("{base}/__shutdown"))
+            .send();
+        let _ = handle.join();
+    }
+
+    fn seed_home_with_key_and_team(
+        home: &Path,
+    ) -> (
+        cerulion_pairing::identity::IdentityLayout,
+        [u8; 32],
+        String,
+        cerulion_pairing::identity::TeamDirName,
+    ) {
+        let layout = cerulion_pairing::identity::IdentityLayout::at(home);
+        let (key, _) = layout.load_or_create_machine_key().unwrap();
+        let old_seed = *key.seed();
+        let old_fp = key.short_fingerprint();
+        let team = cerulion_pairing::identity::TeamDirName::new("acme").unwrap();
+        layout.set_active_team(&team).unwrap();
+        std::fs::create_dir_all(layout.team_dir(&team)).unwrap();
+        std::fs::write(layout.leaf_path(&team), b"old-leaf").unwrap();
+        std::fs::write(layout.bundle_path(&team), b"old-bundle").unwrap();
+        layout
+            .raise_high_water(
+                &team,
+                &key,
+                cerulion_pairing::identity::HighWater {
+                    clock_unix_s: 123,
+                    bundle_generation: 2,
+                    status_seq: 4,
+                },
+            )
+            .unwrap();
+        (layout, old_seed, old_fp, team)
+    }
+
+    #[test]
+    fn login_rotates_revoked_device_key_clears_team_state_retries_once_and_succeeds() {
+        let _g = env_lock();
+        let dir = tempfile::tempdir().unwrap();
+        let (layout, old_seed, old_fp, team) = seed_home_with_key_and_team(dir.path());
+        let (base, seen_pubkeys, handle) = spawn_login_mock_server(vec![
+            MockDeviceReply {
+                status: "409 Conflict",
+                body: serde_json::json!({
+                    "error": "conflict",
+                    "error_description": "this device key is REVOKED and cannot obtain a new device cert"
+                })
+                .to_string(),
+            },
+            MockDeviceReply {
+                status: "200 OK",
+                body: serde_json::json!({
+                    "device_id": "dev-new",
+                    "device_cert": "cert-new",
+                    "intermediate": "inter-new",
+                    "account_id": "acct-1"
+                })
+                .to_string(),
+            },
+        ]);
+        let _home = EnvGuard::set("CERULION_HOME", dir.path().to_str().unwrap());
+        let _svc = EnvGuard::set(ACCOUNT_SERVICE_ENV, &base);
+
+        let mut out = Vec::new();
+        let waits = PollWaitLog::default();
+        let state = waits
+            .shorten_during(|| run_login(&mut out))
+            .expect("login must succeed after rotating revoked key");
+        let _ = handle.join();
+
+        assert_eq!(state.account_id, "acct-1");
+        let seen = seen_pubkeys.lock().unwrap().clone();
+        assert_eq!(seen.len(), 2, "must attempt registration exactly twice");
+        assert_ne!(seen[0], seen[1], "retry must present the rotated key");
+
+        let new_seed = std::fs::read(layout.device_key_path()).unwrap();
+        assert_ne!(new_seed.as_slice(), &old_seed);
+        assert_eq!(
+            std::fs::read(layout.legacy_desk_key_path()).unwrap(),
+            new_seed
+        );
+        assert!(!layout.device_key_backup_path().exists());
+        assert!(!layout.leaf_path(&team).exists());
+        assert!(!layout.bundle_path(&team).exists());
+        assert!(!layout.high_water_path(&team).exists());
+
+        let new_key = layout.load_machine_key().unwrap().unwrap();
+        let new_fp = new_key.short_fingerprint();
+        let output = String::from_utf8(out).unwrap();
+        assert!(
+            output.contains(&old_fp)
+                && output.contains(&new_fp)
+                && output.contains("cleared local team credentials")
+                && output.contains("re-registered"),
+            "login output must report rotation details: {output}"
+        );
+    }
+
+    #[test]
+    fn login_rolls_back_revoked_key_rotation_on_retry_failure_and_retries_only_once() {
+        let _g = env_lock();
+        let dir = tempfile::tempdir().unwrap();
+        let (layout, old_seed, _old_fp, team) = seed_home_with_key_and_team(dir.path());
+        let (base, seen_pubkeys, handle) = spawn_login_mock_server(vec![
+            MockDeviceReply {
+                status: "409 Conflict",
+                body: serde_json::json!({
+                    "error": "device_revoked",
+                    "error_description": "device key revoked"
+                })
+                .to_string(),
+            },
+            MockDeviceReply {
+                status: "503 Service Unavailable",
+                body: serde_json::json!({
+                    "error": "unavailable",
+                    "error_description": "backend down during retry"
+                })
+                .to_string(),
+            },
+        ]);
+        let _home = EnvGuard::set("CERULION_HOME", dir.path().to_str().unwrap());
+        let _svc = EnvGuard::set(ACCOUNT_SERVICE_ENV, &base);
+
+        let mut out = Vec::new();
+        let waits = PollWaitLog::default();
+        let err = waits
+            .shorten_during(|| run_login(&mut out))
+            .expect_err("retry failure must fail login");
+        shutdown_mock_server(&base, handle);
+
+        let msg = err.to_string();
+        assert!(
+            msg.contains("re-registering rotated device key failed")
+                && msg.contains("restored the previous device key"),
+            "error must name failed step and rollback: {msg}"
+        );
+        assert_eq!(
+            seen_pubkeys.lock().unwrap().len(),
+            2,
+            "must retry only once"
+        );
+        assert_eq!(std::fs::read(layout.device_key_path()).unwrap(), old_seed);
+        assert_eq!(
+            std::fs::read(layout.legacy_desk_key_path()).unwrap(),
+            old_seed
+        );
+        assert!(!layout.device_key_backup_path().exists());
+        assert!(layout.leaf_path(&team).exists());
+        assert!(layout.bundle_path(&team).exists());
+        assert!(layout.high_water_path(&team).exists());
+    }
+
+    #[test]
+    fn login_does_not_rotate_on_other_owner_409_conflict() {
+        let _g = env_lock();
+        let dir = tempfile::tempdir().unwrap();
+        let (layout, old_seed, _old_fp, team) = seed_home_with_key_and_team(dir.path());
+        let (base, seen_pubkeys, handle) = spawn_login_mock_server(vec![MockDeviceReply {
+            status: "409 Conflict",
+            body: serde_json::json!({
+                "error": "other_owner",
+                "error_description": "this device key is registered to a different account"
+            })
+            .to_string(),
+        }]);
+        let _home = EnvGuard::set("CERULION_HOME", dir.path().to_str().unwrap());
+        let _svc = EnvGuard::set(ACCOUNT_SERVICE_ENV, &base);
+
+        let mut out = Vec::new();
+        let waits = PollWaitLog::default();
+        let err = waits
+            .shorten_during(|| run_login(&mut out))
+            .expect_err("other_owner 409 must fail without rotating");
+        shutdown_mock_server(&base, handle);
+
+        assert!(
+            err.to_string()
+                .contains("this device key is registered to a different account"),
+            "unexpected error: {err}"
+        );
+        assert_eq!(
+            seen_pubkeys.lock().unwrap().len(),
+            1,
+            "must not retry on other_owner conflict"
+        );
+        assert_eq!(std::fs::read(layout.device_key_path()).unwrap(), old_seed);
+        assert_eq!(
+            std::fs::read(layout.legacy_desk_key_path()).unwrap(),
+            old_seed
+        );
+        assert!(layout.leaf_path(&team).exists());
+        assert!(layout.bundle_path(&team).exists());
+        assert!(layout.high_water_path(&team).exists());
+    }
+
+    #[test]
+    fn login_refuses_rotation_when_robot_registration_json_shares_machine_key() {
+        let _g = env_lock();
+        let dir = tempfile::tempdir().unwrap();
+        let (layout, old_seed, _old_fp, team) = seed_home_with_key_and_team(dir.path());
+        let robot_state = dir.path().join("robot-state");
+        std::fs::create_dir_all(&robot_state).unwrap();
+        std::fs::write(
+            robot_state.join("robot-registration.json"),
+            serde_json::json!({
+                "version": 1,
+                "device_key_file": layout.device_key_path()
+            })
+            .to_string(),
+        )
+        .unwrap();
+
+        let (base, seen_pubkeys, handle) = spawn_login_mock_server(vec![MockDeviceReply {
+            status: "409 Conflict",
+            body: serde_json::json!({
+                "error": "conflict",
+                "error_description": "this device key is REVOKED"
+            })
+            .to_string(),
+        }]);
+        let _home = EnvGuard::set("CERULION_HOME", dir.path().to_str().unwrap());
+        let _svc = EnvGuard::set(ACCOUNT_SERVICE_ENV, &base);
+
+        let mut out = Vec::new();
+        let waits = PollWaitLog::default();
+        let err = waits
+            .shorten_during(|| run_login(&mut out))
+            .expect_err("robot-computer sharing machine key must refuse rotation");
+        shutdown_mock_server(&base, handle);
+
+        let msg = err.to_string();
+        assert!(
+            msg.contains("checking robot state")
+                && msg.contains("new key alone will not restore robot access")
+                && msg.contains("robot must be paired again"),
+            "refusal message must name step and pairing requirement: {msg}"
+        );
+        assert_eq!(seen_pubkeys.lock().unwrap().len(), 1);
+        assert_eq!(std::fs::read(layout.device_key_path()).unwrap(), old_seed);
+        assert_eq!(
+            std::fs::read(layout.legacy_desk_key_path()).unwrap(),
+            old_seed
+        );
+        assert!(!layout.device_key_backup_path().exists());
+        assert!(layout.leaf_path(&team).exists());
+        assert!(layout.bundle_path(&team).exists());
+        assert!(layout.high_water_path(&team).exists());
+    }
+
+    #[test]
+    fn login_refuses_rotation_when_remoted_device_key_shares_machine_key() {
+        let _g = env_lock();
+        let dir = tempfile::tempdir().unwrap();
+        let (layout, old_seed, _old_fp, team) = seed_home_with_key_and_team(dir.path());
+        let remoted_dir = dir.path().join("robot-state").join("remoted");
+        std::fs::create_dir_all(&remoted_dir).unwrap();
+        std::fs::write(remoted_dir.join("device_key"), old_seed).unwrap();
+
+        let (base, seen_pubkeys, handle) = spawn_login_mock_server(vec![MockDeviceReply {
+            status: "409 Conflict",
+            body: serde_json::json!({
+                "error": "conflict",
+                "error_description": "this device key is REVOKED"
+            })
+            .to_string(),
+        }]);
+        let _home = EnvGuard::set("CERULION_HOME", dir.path().to_str().unwrap());
+        let _svc = EnvGuard::set(ACCOUNT_SERVICE_ENV, &base);
+
+        let mut out = Vec::new();
+        let waits = PollWaitLog::default();
+        let err = waits
+            .shorten_during(|| run_login(&mut out))
+            .expect_err("robot-state/remoted/device_key sharing machine key must refuse rotation");
+        shutdown_mock_server(&base, handle);
+
+        let msg = err.to_string();
+        assert!(
+            msg.contains("checking robot state")
+                && msg.contains("new key alone will not restore robot access")
+                && msg.contains("robot must be paired again"),
+            "refusal message must name step and pairing requirement: {msg}"
+        );
+        assert_eq!(seen_pubkeys.lock().unwrap().len(), 1);
+        assert_eq!(std::fs::read(layout.device_key_path()).unwrap(), old_seed);
+        assert_eq!(
+            std::fs::read(layout.legacy_desk_key_path()).unwrap(),
+            old_seed
+        );
+        assert!(!layout.device_key_backup_path().exists());
+        assert!(layout.leaf_path(&team).exists());
+        assert!(layout.bundle_path(&team).exists());
+        assert!(layout.high_water_path(&team).exists());
     }
 }

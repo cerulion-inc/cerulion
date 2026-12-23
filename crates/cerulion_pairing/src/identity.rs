@@ -75,6 +75,8 @@ pub const DEFAULT_CONFIG_DIR_NAME: &str = ".cerulion";
 pub const IDENTITY_SUBDIR: &str = "identity";
 /// The machine key file name inside [`IDENTITY_SUBDIR`].
 pub const DEVICE_KEY_FILENAME: &str = "device.key";
+/// The backup machine key file name inside [`IDENTITY_SUBDIR`] during rotation.
+pub const DEVICE_KEY_BACKUP_FILENAME: &str = "device.key.bak";
 /// The legacy machine key file name directly under the config directory.
 pub const LEGACY_DESK_KEY_FILENAME: &str = "desk.key";
 /// The high-water file name inside a team directory.
@@ -199,6 +201,11 @@ impl IdentityLayout {
         self.identity_dir().join(DEVICE_KEY_FILENAME)
     }
 
+    /// `<config>/identity/device.key.bak`, the backup created during key rotation.
+    pub fn device_key_backup_path(&self) -> PathBuf {
+        self.identity_dir().join(DEVICE_KEY_BACKUP_FILENAME)
+    }
+
     /// `<config>/desk.key`, the legacy name of the machine key.
     pub fn legacy_desk_key_path(&self) -> PathBuf {
         self.config_dir.join(LEGACY_DESK_KEY_FILENAME)
@@ -272,6 +279,73 @@ impl IdentityLayout {
     /// As [`IdentityLayout::load_or_create_machine_key`].
     pub fn load_machine_key(&self) -> Result<Option<MachineKey>, PairingError> {
         Ok(self.load_existing()?.map(|(k, _)| k))
+    }
+
+    /// Begin an atomic rotation of this machine's Ed25519 key.
+    ///
+    /// Backs up the existing key atomically to `identity/device.key.bak` (0600,
+    /// fsynced), then atomically replaces both `identity/device.key` and
+    /// `desk.key` with a freshly generated 32-byte seed (0600, fsynced).
+    ///
+    /// Call [`MachineKeyRotation::commit`] once the new key is accepted
+    /// upstream (removing the backup and clearing team credentials), or
+    /// [`MachineKeyRotation::rollback`] to atomically restore the previous key
+    /// and leave team state untouched.
+    ///
+    /// # Errors
+    ///
+    /// [`PairingError::MachineKeyConflict`], [`PairingError::MachineKeyMalformed`]
+    /// or [`PairingError::IdentityIo`] naming the step that failed.
+    pub fn begin_machine_key_rotation(&self) -> Result<MachineKeyRotation, PairingError> {
+        let canonical = self.device_key_path();
+        let (old_key, _) = self.load_existing()?.ok_or_else(|| {
+            io_err(
+                "reading existing machine key before rotation",
+                &canonical,
+                std::io::Error::new(ErrorKind::NotFound, "no existing machine key to rotate"),
+            )
+        })?;
+        create_secret_dir(&self.identity_dir())?;
+
+        let mut seed = [0u8; SEED_LEN];
+        getrandom::fill(&mut seed).map_err(|e| {
+            io_err(
+                "generating new machine key",
+                &canonical,
+                std::io::Error::other(e.to_string()),
+            )
+        })?;
+        let new_key = MachineKey::from_seed(seed);
+        seed.zeroize();
+
+        let backup_path = self.device_key_backup_path();
+        write_private_atomic_step(&backup_path, old_key.seed(), "backing up old machine key")?;
+
+        if let Err(err) =
+            write_private_atomic_step(&canonical, new_key.seed(), "writing new machine key")
+        {
+            remove_quietly(&backup_path);
+            return Err(err);
+        }
+
+        let legacy = self.legacy_desk_key_path();
+        if let Err(err) =
+            write_private_atomic_step(&legacy, new_key.seed(), "updating legacy desk.key")
+        {
+            // Best-effort restore of canonical key so we do not leave a split-brain conflict.
+            if write_private_atomic_step(&canonical, old_key.seed(), "restoring old machine key")
+                .is_ok()
+            {
+                remove_quietly(&backup_path);
+            }
+            return Err(err);
+        }
+
+        Ok(MachineKeyRotation {
+            layout: self.clone(),
+            old_key,
+            new_key,
+        })
     }
 
     /// The shared read path: canonical and legacy reconciled, `None` when
@@ -1008,4 +1082,164 @@ pub(crate) fn write_private_atomic(path: &Path, bytes: &[u8]) -> Result<(), Pair
         return Err(io_err("replacing", path, e));
     }
     sync_parent(path)
+}
+
+/// Replace `path` with `bytes` atomically, tagging any I/O error with `step`.
+fn write_private_atomic_step(
+    path: &Path,
+    bytes: &[u8],
+    step: &'static str,
+) -> Result<(), PairingError> {
+    write_private_atomic(path, bytes).map_err(|err| match err {
+        PairingError::IdentityIo {
+            path: err_path,
+            source,
+            ..
+        } => PairingError::IdentityIo {
+            op: step,
+            path: err_path,
+            source,
+        },
+        other => other,
+    })
+}
+
+/// Remove `path` if it exists, tagging any non-NotFound I/O error with `step`.
+fn remove_if_present(path: &Path, step: &'static str) -> Result<bool, PairingError> {
+    match std::fs::remove_file(path) {
+        Ok(()) => Ok(true),
+        Err(e) if e.kind() == ErrorKind::NotFound => Ok(false),
+        Err(e) => Err(io_err(step, path, e)),
+    }
+}
+
+/// An in-flight atomic rotation of this machine's Ed25519 key.
+///
+/// Created by [`IdentityLayout::begin_machine_key_rotation`]. Call
+/// [`MachineKeyRotation::commit`] once the new key is accepted upstream, or
+/// [`MachineKeyRotation::rollback`] to restore the previous key.
+#[derive(Debug)]
+pub struct MachineKeyRotation {
+    layout: IdentityLayout,
+    old_key: MachineKey,
+    new_key: MachineKey,
+}
+
+impl MachineKeyRotation {
+    /// The newly generated machine key now stored on disk.
+    pub fn new_key(&self) -> &MachineKey {
+        &self.new_key
+    }
+
+    /// The previous machine key saved in the backup file.
+    pub fn old_key(&self) -> &MachineKey {
+        &self.old_key
+    }
+
+    /// Short hex fingerprint of the previous machine key.
+    pub fn old_fingerprint(&self) -> String {
+        self.old_key.short_fingerprint()
+    }
+
+    /// Short hex fingerprint of the new machine key.
+    pub fn new_fingerprint(&self) -> String {
+        self.new_key.short_fingerprint()
+    }
+
+    /// Path of the backup file created for this rotation.
+    pub fn backup_path(&self) -> PathBuf {
+        self.layout.device_key_backup_path()
+    }
+
+    /// Finalize the rotation: remove the backup file and clear team `leaf.der`,
+    /// `bundle`, `high_water`, and `high_water.lock` in every team directory
+    /// under `<config>/identity/`.
+    ///
+    /// # Errors
+    ///
+    /// [`PairingError::IdentityIo`] naming the step that failed.
+    pub fn commit(self) -> Result<(), PairingError> {
+        let backup = self.layout.device_key_backup_path();
+        if remove_if_present(&backup, "removing machine key backup")? {
+            sync_parent(&backup).map_err(|err| match err {
+                PairingError::IdentityIo { path, source, .. } => PairingError::IdentityIo {
+                    op: "removing machine key backup",
+                    path,
+                    source,
+                },
+                other => other,
+            })?;
+        }
+        clear_all_team_credentials(&self.layout.identity_dir())
+    }
+
+    /// Abort the rotation: atomically restore the previous key to both
+    /// `identity/device.key` and `desk.key`, remove the backup file, and leave
+    /// all team state untouched.
+    ///
+    /// # Errors
+    ///
+    /// [`PairingError::IdentityIo`] naming the step that failed.
+    pub fn rollback(self) -> Result<(), PairingError> {
+        let canonical = self.layout.device_key_path();
+        let legacy = self.layout.legacy_desk_key_path();
+        let backup = self.layout.device_key_backup_path();
+        write_private_atomic_step(&canonical, self.old_key.seed(), "restoring old machine key")?;
+        write_private_atomic_step(&legacy, self.old_key.seed(), "restoring legacy desk.key")?;
+        if remove_if_present(&backup, "removing machine key backup")? {
+            sync_parent(&backup).map_err(|err| match err {
+                PairingError::IdentityIo { path, source, .. } => PairingError::IdentityIo {
+                    op: "removing machine key backup",
+                    path,
+                    source,
+                },
+                other => other,
+            })?;
+        }
+        Ok(())
+    }
+}
+
+/// Remove `leaf.der`, `bundle`, `high_water`, and `high_water.lock` from every
+/// team directory under `identity_dir`.
+fn clear_all_team_credentials(identity_dir: &Path) -> Result<(), PairingError> {
+    let entries = match std::fs::read_dir(identity_dir) {
+        Ok(entries) => entries,
+        Err(e) if e.kind() == ErrorKind::NotFound => return Ok(()),
+        Err(e) => return Err(io_err("clearing team credentials", identity_dir, e)),
+    };
+    let lock_name = format!("{HIGH_WATER_FILENAME}.lock");
+    for entry in entries {
+        let entry = entry.map_err(|e| io_err("clearing team credentials", identity_dir, e))?;
+        let file_type = entry
+            .file_type()
+            .map_err(|e| io_err("clearing team credentials", &entry.path(), e))?;
+        if !file_type.is_dir() {
+            continue;
+        }
+        let team_dir = entry.path();
+        let mut removed_any = false;
+        for name in [
+            LEAF_FILENAME,
+            BUNDLE_FILENAME,
+            HIGH_WATER_FILENAME,
+            lock_name.as_str(),
+        ] {
+            let target = team_dir.join(name);
+            if remove_if_present(&target, "clearing team credentials")? {
+                removed_any = true;
+            }
+        }
+        if removed_any {
+            sync_parent(&team_dir.join(LEAF_FILENAME)).map_err(|err| match err {
+                PairingError::IdentityIo { path, source, .. } => PairingError::IdentityIo {
+                    op: "clearing team credentials",
+                    path,
+                    source,
+                },
+                other => other,
+            })?;
+        }
+    }
+    Ok(())
 }
