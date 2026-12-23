@@ -284,20 +284,88 @@ fn shared_endpoint_serving_discovery_lists_two_online_and_one_offline_without_lo
     assert_eq!(runs[0], runs[1]);
 }
 
-/// A release whose undemand waits on a robot that died without closing ends
-/// soon after the outbound server drops. The robot's runtime and endpoint drop
-/// without a close, so its undemand gets no reply; without the stop allowance
-/// the drop's join waits out the 15 s round-trip bound.
+/// A robot on a current-thread runtime of its own that serves the wire plane
+/// until told to freeze, then blocks that runtime: its connection stays open,
+/// unclosed and unnoticed by the desk, but nothing on it is ever answered
+/// again. Dropping the guard unblocks the runtime, which ends.
+struct FrozenRobot {
+    eid: EndpointId,
+    addrs: Vec<SocketAddr>,
+    manager: Arc<TransportManager>,
+    freeze: Option<tokio::sync::oneshot::Sender<()>>,
+    blocked: std::sync::mpsc::Receiver<()>,
+    _thaw: std::sync::mpsc::Sender<()>,
+}
+
+impl FrozenRobot {
+    fn start(tag: &str, authz: Arc<PairingAuthorizer>) -> Self {
+        let manager = test_manager(&format!("robot_{tag}"));
+        let plane = Arc::new(WirePlane::with_manager(
+            format!("robot-{tag}"),
+            manager.clone(),
+        ));
+        let (bound_tx, bound) = std::sync::mpsc::channel();
+        let (freeze, frozen) = tokio::sync::oneshot::channel::<()>();
+        let (thaw, thawed) = std::sync::mpsc::channel::<()>();
+        let (blocked_tx, blocked) = std::sync::mpsc::channel();
+        std::thread::spawn(move || {
+            let runtime = tokio::runtime::Builder::new_current_thread()
+                .enable_all()
+                .build()
+                .unwrap();
+            runtime.block_on(async move {
+                let endpoint = disabled_endpoint(unique_secret()).await;
+                bound_tx
+                    .send((endpoint.id(), loopback_sockets(&endpoint.bound_sockets())))
+                    .unwrap();
+                let serve = tokio::spawn(robot_serve_loop(endpoint.clone(), authz, plane));
+                let _ = frozen.await;
+                // Block the runtime's only thread: no packet is read or sent.
+                let _ = blocked_tx.send(());
+                let _thawed = thawed.recv();
+                serve.abort();
+                drop(endpoint);
+            });
+        });
+        let (eid, addrs) = bound
+            .recv_timeout(Duration::from_secs(20))
+            .expect("the robot binds");
+        Self {
+            eid,
+            addrs,
+            manager,
+            freeze: Some(freeze),
+            blocked,
+            _thaw: thaw,
+        }
+    }
+
+    /// Returns once the robot's runtime is blocked.
+    fn freeze(&mut self) {
+        if let Some(freeze) = self.freeze.take() {
+            let _ = freeze.send(());
+            self.blocked
+                .recv_timeout(Duration::from_secs(20))
+                .expect("the robot freezes");
+        }
+    }
+}
+
+/// A release whose undemand waits on a robot that stopped answering without
+/// closing ends soon after the outbound server drops. The robot's runtime is
+/// blocked, so its connection stays open and its undemand gets no reply;
+/// without the stop allowance the drop's join waits out the 15 s round-trip
+/// bound.
 #[test]
 fn dropping_the_server_bounds_a_release_waiting_on_a_dead_robot() {
     const DROP_BOUND: Duration = Duration::from_secs(5);
     // The release reaches the server's worker over a local socket long before
-    // this; the drop below must find it waiting on the dead robot.
+    // this; the drop below must find it waiting on the frozen robot.
     const SETTLE: Duration = Duration::from_millis(500);
     let seed = unique_secret();
     let rt = tokio::runtime::Runtime::new().unwrap();
     let endpoint = rt.block_on(disabled_endpoint(seed));
-    let remote = RobotFixture::start("release_dead", Arc::new(claimed_paired(public_of(&seed))));
+    let mut remote = FrozenRobot::start("release_dead", Arc::new(claimed_paired(public_of(&seed))));
     let manager = test_manager("release_dead_host");
     let directory = tempfile::tempdir().unwrap();
     let socket = directory.path().join("outbound.sock");
@@ -334,8 +402,8 @@ fn dropping_the_server_bounds_a_release_waiting_on_a_dead_robot() {
     stop.store(true, Ordering::Relaxed);
     producer.join().unwrap();
 
-    // The robot dies without closing its connection.
-    drop(remote);
+    // The robot stops answering without closing its connection.
+    remote.freeze();
     let release = std::thread::spawn(move || {
         let released = plane.release_mirror(&key);
         drop(plane);
@@ -344,7 +412,7 @@ fn dropping_the_server_bounds_a_release_waiting_on_a_dead_robot() {
     std::thread::sleep(SETTLE);
     assert!(
         !release.is_finished(),
-        "the release waits on the dead robot"
+        "the release waits on the frozen robot"
     );
 
     let started = Instant::now();
@@ -359,6 +427,7 @@ fn dropping_the_server_bounds_a_release_waiting_on_a_dead_robot() {
         stopped < DROP_BOUND,
         "dropping the server took {stopped:?}, over the {DROP_BOUND:?} bound"
     );
+    drop(remote);
     let _closed = rt
         .block_on(async { tokio::time::timeout(Duration::from_secs(20), endpoint.close()).await });
 }
