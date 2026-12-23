@@ -2110,7 +2110,11 @@ mod tests {
         // The CLI runs from <ws>/graphs, not from the workspace root.
         assert_ne!(graphs, root);
 
-        let path = std::env::join_paths([Path::new("tools/bin"), Path::new("/usr/bin")]).unwrap();
+        // The second entry is an empty directory of this test, so a cargo
+        // installed on the host (for example /usr/bin/cargo) cannot decide it.
+        let other_bin = tmp.path().join("other_bin");
+        std::fs::create_dir_all(&other_bin).unwrap();
+        let path = std::env::join_paths([Path::new("tools/bin"), other_bin.as_path()]).unwrap();
         assert_eq!(
             find_on_from(&path, "cargo", &root),
             Some(tools_cargo.clone())
