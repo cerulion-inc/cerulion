@@ -289,6 +289,19 @@ struct ServerReplyState {
     prewarm_enabled: bool,
     reply_max_slice_len: MaxSliceLen,
     transport: Arc<TransportManager>,
+    /// The request data service, opened once when the server is created and
+    /// shared so the worker can read its live port counts straight from
+    /// shared memory. `None` when that open failed; the gate then lets the
+    /// scan run and discovery falls back as before.
+    request_ports: Option<
+        Arc<
+            iceoryx2::service::port_factory::publish_subscribe::PortFactory<
+                super::CerService,
+                [u8],
+                (),
+            >,
+        >,
+    >,
     /// Per-client reply publisher slots, separate from request_sub so
     /// off-thread pre-warm and departed-client cleanup never hold the server
     /// lock across disk I/O.
@@ -349,17 +362,9 @@ impl ServerReplyState {
         }
     }
 
+    /// Caller must have verified the sole-server gate (exactly one subscriber
+    /// on the request topic) for this server.
     fn try_prewarm_guid(&self, guid: &[u8; 16]) {
-        // Duplicate/overlapping server rule: pre-warm only when this server
-        // is the sole subscriber on the request topic so discovery timing
-        // never steals a SingleWriter reply slot from another server.
-        if self
-            .transport
-            .topic_subscriber_count_checked(&self.request_topic)
-            != Some(1)
-        {
-            return;
-        }
         {
             let mut slots = self.slots.lock().unwrap_or_else(|e| e.into_inner());
             if slots.contains_key(guid) || slots.len() >= MAX_PREWARMED_REPLY_PUBS_PER_SERVER {
@@ -369,16 +374,12 @@ impl ServerReplyState {
         }
 
         let topic = reply_topic(&self.service, guid);
-        // Re-check sole-server and live-client outside the lock before creating.
-        let still_sole_server = self
-            .transport
-            .topic_subscriber_count_checked(&self.request_topic)
-            == Some(1);
+        // Only pre-warm a reply topic whose client is still subscribed.
         let client_live = self
             .transport
             .topic_subscriber_count_checked(&topic)
             .is_some_and(|n| n > 0);
-        let created = if still_sole_server && client_live {
+        let created = if client_live {
             Some(self.transport.create_reply_publisher(
                 &topic,
                 self.reply_max_slice_len,
@@ -511,6 +512,39 @@ impl ServerReplyState {
         drop(to_drop);
     }
 
+    /// Zero-disk-I/O gate for the `list_topics()` discovery scan: true when
+    /// this server is the sole request subscriber, is below the pre-warm cap,
+    /// and (unless `periodic`) has more request publishers than known clients.
+    ///
+    /// The A-leaves/B-joins same-count race is covered by the 5 s periodic
+    /// tick (`periodic`) plus the lazy fallback on the client's first request.
+    fn wants_list_scan(&self, periodic: bool) -> bool {
+        let Some(request_ports) = self.request_ports.as_ref() else {
+            return true;
+        };
+        let cfg = request_ports.dynamic_config();
+        let (publishers, subscribers) = (cfg.number_of_publishers(), cfg.number_of_subscribers());
+        if subscribers != 1 {
+            return false;
+        }
+        let slots = self.slots.lock().unwrap_or_else(|e| e.into_inner());
+        if slots.len() >= MAX_PREWARMED_REPLY_PUBS_PER_SERVER {
+            return false;
+        }
+        let known = slots
+            .values()
+            .filter(|slot| matches!(slot, ReplySlot::Ready(_)))
+            .count();
+        periodic || publishers > known
+    }
+
+    /// Sole-server gate read from the already-open request data service.
+    fn is_sole_request_server(&self) -> bool {
+        self.request_ports
+            .as_ref()
+            .is_none_or(|request_ports| request_ports.dynamic_config().number_of_subscribers() == 1)
+    }
+
     fn known_client_count(&self) -> usize {
         let slots = self.slots.lock().unwrap_or_else(|e| e.into_inner());
         slots
@@ -548,10 +582,29 @@ pub fn departed_cleanup_runs_for_test() -> u64 {
     SWEEP_RUNS.load(Ordering::Relaxed)
 }
 
+#[cfg(any(test, feature = "test-helpers"))]
+static PREWARM_LIST_SCANS: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
+
+/// Test seam: how many `list_topics()` scans the pre-warm worker has run.
+#[cfg(any(test, feature = "test-helpers"))]
+pub fn prewarm_list_scans_for_test() -> u64 {
+    PREWARM_LIST_SCANS.load(Ordering::Relaxed)
+}
+
+/// In-process client announcement: (transport pointer key, normalized
+/// request topic, client GUID). The pointer is only compared, never
+/// dereferenced.
+struct DirectPrewarmNotify {
+    transport_key: usize,
+    request_topic: String,
+    guid: [u8; 16],
+}
+
 struct PrewarmWorkerState {
     servers: Vec<Weak<ServerReplyState>>,
     wake_generation: u64,
     prewarm_dirty: bool,
+    direct: Vec<DirectPrewarmNotify>,
 }
 
 struct ServicePrewarmWorker {
@@ -568,6 +621,7 @@ impl ServicePrewarmWorker {
                     servers: Vec::new(),
                     wake_generation: 0,
                     prewarm_dirty: false,
+                    direct: Vec::new(),
                 }),
                 cv: Condvar::new(),
             });
@@ -589,6 +643,17 @@ impl ServicePrewarmWorker {
         self.cv.notify_one();
     }
 
+    fn notify_client(&self, transport_key: usize, request_topic: String, guid: [u8; 16]) {
+        let mut state = self.state.lock().unwrap_or_else(|e| e.into_inner());
+        state.direct.push(DirectPrewarmNotify {
+            transport_key,
+            request_topic,
+            guid,
+        });
+        state.wake_generation = state.wake_generation.wrapping_add(1);
+        self.cv.notify_one();
+    }
+
     fn wake(&self, prewarm_dirty: bool) {
         let mut state = self.state.lock().unwrap_or_else(|e| e.into_inner());
         if prewarm_dirty {
@@ -601,14 +666,16 @@ impl ServicePrewarmWorker {
     fn run(self: Arc<Self>) {
         let mut watchers: BTreeMap<usize, RmwGraphChangeWatcher> = BTreeMap::new();
         let mut last_list_scan: Option<Instant> = None;
+        let mut last_periodic = Instant::now();
         let mut seen_gen = 0u64;
         loop {
-            let (live_servers, should_prewarm) = {
+            let (live_servers, should_prewarm, direct, periodic) = {
                 let mut state = self.state.lock().unwrap_or_else(|e| e.into_inner());
                 state.servers.retain(|w| w.strong_count() > 0);
                 if state.servers.is_empty() {
                     // Release all graph watchers while idle so dropped
                     // TransportManagers are never retained by the singleton.
+                    state.direct.clear();
                     drop(state);
                     watchers.clear();
                     let mut state = self.state.lock().unwrap_or_else(|e| e.into_inner());
@@ -616,25 +683,42 @@ impl ServicePrewarmWorker {
                         state = self.cv.wait(state).unwrap_or_else(|e| e.into_inner());
                     }
                     seen_gen = state.wake_generation;
+                    last_periodic = Instant::now();
                     let prewarm = std::mem::take(&mut state.prewarm_dirty);
+                    let direct = std::mem::take(&mut state.direct);
                     let live: Vec<_> = state.servers.iter().filter_map(Weak::upgrade).collect();
-                    (live, prewarm)
+                    (live, prewarm, direct, false)
                 } else {
-                    if state.wake_generation == seen_gen {
-                        let (guard, timed_out) = self
-                            .cv
-                            .wait_timeout(state, PREWARM_FALLBACK_TICK)
-                            .unwrap_or_else(|e| e.into_inner());
-                        state = guard;
-                        if timed_out.timed_out() {
-                            state.prewarm_dirty = true;
+                    if state.wake_generation == seen_gen && state.direct.is_empty() {
+                        // Wake at the periodic tick, or earlier when a pending
+                        // scan only waits out the rest of the debounce window.
+                        // Direct notifies always wake the condvar immediately.
+                        let mut timeout =
+                            PREWARM_FALLBACK_TICK.saturating_sub(last_periodic.elapsed());
+                        if state.prewarm_dirty {
+                            let remaining = last_list_scan
+                                .map(|last| GRAPH_SCAN_DEBOUNCE.saturating_sub(last.elapsed()))
+                                .unwrap_or(Duration::ZERO);
+                            timeout = timeout.min(remaining);
+                        }
+                        if !timeout.is_zero() {
+                            let (guard, _) = self
+                                .cv
+                                .wait_timeout(state, timeout)
+                                .unwrap_or_else(|e| e.into_inner());
+                            state = guard;
                         }
                     }
                     seen_gen = state.wake_generation;
+                    let periodic = last_periodic.elapsed() >= PREWARM_FALLBACK_TICK;
+                    if periodic {
+                        last_periodic = Instant::now();
+                    }
                     state.servers.retain(|w| w.strong_count() > 0);
-                    let prewarm = std::mem::take(&mut state.prewarm_dirty);
+                    let prewarm = std::mem::take(&mut state.prewarm_dirty) || periodic;
+                    let direct = std::mem::take(&mut state.direct);
                     let live: Vec<_> = state.servers.iter().filter_map(Weak::upgrade).collect();
-                    (live, prewarm)
+                    (live, prewarm, direct, periodic)
                 }
             };
 
@@ -662,15 +746,34 @@ impl ServicePrewarmWorker {
                 }
             }
 
-            // 1. Departed-client cleanup for all services (off-thread).
+            // 1. Departed-client cleanup for all services (off-thread). Runs
+            // only on an explicit request or the low-rate periodic tick, never
+            // on raw graph-change bursts.
             for server in &live_servers {
                 let requested = server.sweep_requested.swap(false, Ordering::AcqRel);
-                if requested || (server.prewarm_enabled && should_prewarm) {
+                if requested || periodic {
                     server.sweep_departed_clients();
                 }
             }
 
-            // 2. Scoped /_action/send_goal pre-warm.
+            // 2. Direct in-process client notifies, handled even while the
+            // list scan is debounced.
+            for notify in &direct {
+                for server in &live_servers {
+                    if !server.prewarm_enabled
+                        || Arc::as_ptr(&server.transport) as usize != notify.transport_key
+                        || server.request_topic != notify.request_topic
+                    {
+                        continue;
+                    }
+                    if server.is_sole_request_server() {
+                        server.try_prewarm_guid(&notify.guid);
+                    }
+                }
+            }
+
+            // 3. Scoped /_action/send_goal discovery scan for clients that did
+            // not announce in-process (other processes, client before server).
             if should_prewarm && !active_prewarm_transports.is_empty() {
                 let debounce_ok = last_list_scan
                     .map(|t| t.elapsed() >= GRAPH_SCAN_DEBOUNCE)
@@ -680,28 +783,35 @@ impl ServicePrewarmWorker {
                     state.prewarm_dirty = true;
                     continue;
                 }
-                last_list_scan = Some(Instant::now());
-                // Scan CerService::list at most once per TransportManager.
+                let scan_servers: Vec<&Arc<ServerReplyState>> = live_servers
+                    .iter()
+                    .filter(|s| s.prewarm_enabled && s.wants_list_scan(periodic))
+                    .collect();
+                if scan_servers.is_empty() {
+                    continue;
+                }
                 let mut topics_by_transport: BTreeMap<usize, Vec<String>> = BTreeMap::new();
-                for (&key, transport) in &active_prewarm_transports {
-                    if let Ok(topics) = transport.list_topics() {
-                        topics_by_transport.insert(key, topics);
+                for server in &scan_servers {
+                    let key = Arc::as_ptr(&server.transport) as usize;
+                    if let std::collections::btree_map::Entry::Vacant(entry) =
+                        topics_by_transport.entry(key)
+                    {
+                        #[cfg(any(test, feature = "test-helpers"))]
+                        PREWARM_LIST_SCANS.fetch_add(1, Ordering::Relaxed);
+                        if let Ok(topics) = server.transport.list_topics() {
+                            entry.insert(topics);
+                        }
                     }
                 }
-                for server in &live_servers {
-                    if !server.prewarm_enabled {
-                        continue;
-                    }
+                // Stamp after the scan returns so a slow scan cannot make the
+                // next one immediately eligible.
+                last_list_scan = Some(Instant::now());
+                for server in scan_servers {
                     let key = Arc::as_ptr(&server.transport) as usize;
                     let Some(topics) = topics_by_transport.get(&key) else {
                         continue;
                     };
-                    // Sole-server check once before scanning matching topics.
-                    if server
-                        .transport
-                        .topic_subscriber_count_checked(&server.request_topic)
-                        != Some(1)
-                    {
+                    if !server.is_sole_request_server() {
                         continue;
                     }
                     for topic in topics {
@@ -1508,7 +1618,11 @@ impl TransportManager {
         )?;
         tracing::debug!(service = %service, "service client created");
         if is_action_send_goal_service(service) {
-            ServicePrewarmWorker::global().wake(true);
+            ServicePrewarmWorker::global().notify_client(
+                Arc::as_ptr(self) as usize,
+                request_topic(service),
+                client_guid,
+            );
         }
         Ok(ServiceClient {
             service: service.to_string(),
@@ -1559,6 +1673,21 @@ impl TransportManager {
             prewarm_enabled: is_action_send_goal_service(service),
             reply_max_slice_len: max_slice_len,
             transport: Arc::clone(self),
+            request_ports: {
+                let name: Result<iceoryx2::prelude::ServiceName, _> =
+                    format!("{}/data", request_topic(service))
+                        .as_str()
+                        .try_into();
+                name.ok()
+                    .and_then(|name| {
+                        self.node
+                            .service_builder(&name)
+                            .publish_subscribe::<[u8]>()
+                            .open()
+                            .ok()
+                    })
+                    .map(Arc::new)
+            },
             slots: Mutex::new(BTreeMap::new()),
             slot_cv: Condvar::new(),
             last_seen_seq: Mutex::new(BTreeMap::new()),
