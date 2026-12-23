@@ -206,6 +206,7 @@ fn after_a_slow_step_the_wait_is_the_time_left_not_a_period() {
     let mut judged = 0;
     while judged < 20 && started.elapsed() < BUDGET {
         let before = ticks.lock().expect("tick log").len();
+        let sized_at = cerulion_core::clock::real_ns();
         let timeout = rt.live_timeout_for_test();
         rt.run_live_step_once_for_test(timeout);
         let log = ticks.lock().expect("tick log").clone();
@@ -214,8 +215,25 @@ fn after_a_slow_step_the_wait_is_the_time_left_not_a_period() {
             continue;
         }
         let fired_at = log[log.len() - 1];
+        let before_wait = cerulion_core::clock::real_ns();
         let wait = rt.live_timeout_for_test();
-        let since = Duration::from_nanos(cerulion_core::clock::real_ns().saturating_sub(fired_at));
+        let after_wait = cerulion_core::clock::real_ns();
+        // Judge only when the next deadline is still ahead after `wait` is
+        // read. A stall of ~700 us (or a late park wake) can push `now` past
+        // the next 1 ms grid slot, where the live loop intentionally uses its
+        // 1 ms poll floor (`LIVE_POLL_FLOOR_NS`).
+        let deadline_upper = fired_at.saturating_add(PERIOD.as_nanos() as u64);
+        let deadline_lower = if timeout > Duration::from_micros(10) && timeout < PERIOD {
+            sized_at
+                .saturating_add(timeout.as_nanos() as u64)
+                .saturating_add(PERIOD.as_nanos() as u64)
+        } else {
+            deadline_upper
+        };
+        if after_wait >= deadline_lower {
+            continue;
+        }
+        let since = Duration::from_nanos(before_wait.saturating_sub(fired_at));
         let left = PERIOD.saturating_sub(since);
         assert!(
             wait < PERIOD,
