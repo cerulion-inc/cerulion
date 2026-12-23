@@ -1822,6 +1822,22 @@ fn an_idle_wait_set_climbs_the_ladder_and_stops_burning_wakeups() {
             data.timeout_wakes.load(Ordering::Relaxed),
             waited.as_micros()
         );
+        // CI runs without `--nocapture`, so a passing test's stderr is hidden.
+        // The macOS rmw job uploads `$RUNNER_TEMP/cargo-timings`, so also write
+        // the line there, where a passing run can still be read.
+        if let Some(runner_temp) = std::env::var_os("RUNNER_TEMP") {
+            let dir = std::path::Path::new(&runner_temp).join("cargo-timings");
+            let _ = std::fs::create_dir_all(&dir);
+            let _ = std::fs::write(
+                dir.join("ladder-ii.txt"),
+                format!(
+                    "ladder(ii) idle 250ms: blocks={blocks} block_backoffs={backoffs} \
+                     timeout_wakes={} waited_us={} mean_block_us={mean_block_us}\n",
+                    data.timeout_wakes.load(Ordering::Relaxed),
+                    waited.as_micros()
+                ),
+            );
+        }
         assert!(
             backoffs > 0,
             "an idle wait set must back off (got 0 backoffs)"
