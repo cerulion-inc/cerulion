@@ -1,4 +1,0 @@
-Rust 1.95 or newer is needed to build nodes.
-To install it, run: curl --proto '=https' --tlsv1.2 -sSf https://sh.rustup.rs | sh -s -- -y --profile minimal --default-toolchain stable
-Building 'timer'. The first build of a workspace also compiles the Cerulion runtime and can take a few minutes; nothing more is printed until the build finishes.
-Error: Build failed for 'timer': `cargo` was not found on PATH. `cerulion node build` compiles the node with the Rust toolchain: install Rust 1.95+ from https://rustup.rs (plus a C linker: build-essential on Ubuntu/Debian, Xcode Command Line Tools on macOS) and retry
