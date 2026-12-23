@@ -9828,3 +9828,127 @@ jobs:
       # The Python client's own workspace and lockfile, under the same policy.
       - name: Run cargo-deny (crates/cerulion_py)
         run: cargo deny --manifest-path crates/cerulion_py/Cargo.toml --config tools/release/deny.toml check advisories licenses bans sources
+
+  heaphook-tls-matrix:
+    name: Heaphook TLS matrix (${{ matrix.os }})
+    runs-on: ${{ matrix.os }}
+    needs: [changes]
+    if: ${{ !cancelled() && contains(fromJSON(needs.changes.outputs.pkgs), 'cerulion_heaphook') }}
+    timeout-minutes: 20
+    strategy:
+      fail-fast: false
+      matrix:
+        os: [ubuntu-22.04, ubuntu-24.04, ubuntu-24.04-arm]
+    env:
+      CARGO_PROFILE_DEV_DEBUG: line-tables-only
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+      - name: Install Rust toolchain
+        uses: dtolnay/rust-toolchain@02cb101ec7c40f2c49e1d9714d64511d8e1b74de # master
+        with:
+          toolchain: stable
+      - name: Build heaphook shared library and probes
+        run: cargo build --locked -p cerulion_heaphook -p heaphook_probe -p heaphook_shim
+      - name: cerulion_heaphook e2e tests
+        run: cargo test --locked -p cerulion_heaphook --test heaphook_e2e_test
+      - name: Build release heaphook
+        if: ${{ !cancelled() }}
+        run: cargo build --release --locked -p cerulion_heaphook
+      - name: Dynamic TLS reachability on the release library
+        if: ${{ !cancelled() }}
+        run: python3 tools/ci/check_heaphook_dynamic_tls.py target/release/libcerulion_heaphook.so
+      - name: Dynamic TLS reachability fails on the published 2.2.0 library
+        if: ${{ !cancelled() }}
+        run: |
+          set -euo pipefail
+          arch=$(uname -m)
+          case "$arch" in
+            x86_64) triple=x86_64-unknown-linux-gnu ;;
+            aarch64) triple=aarch64-unknown-linux-gnu ;;
+            *) echo "unexpected arch $arch"; exit 1 ;;
+          esac
+          curl -fsSL --retry 5 --retry-delay 5 --connect-timeout 30 --max-time 300 -o /tmp/cerulion-2.2.0.tar.gz "https://github.com/cerulion-inc/cerulion/releases/download/v2.2.0/cerulion-2.2.0-${triple}.tar.gz"
+          mkdir -p /tmp/cerulion-2.2.0
+          tar -xzf /tmp/cerulion-2.2.0.tar.gz -C /tmp/cerulion-2.2.0
+          old=$(find /tmp/cerulion-2.2.0 -name libcerulion_heaphook.so | head -n 1)
+          sha256sum "$old"
+          set +e
+          python3 tools/ci/check_heaphook_dynamic_tls.py "$old"
+          rc=$?
+          set -e
+          # The checker exits 0 when clean, 1 only when a hooked function
+          # reaches dynamic TLS, and 2 when it could not analyze the library.
+          if [ "$rc" -ne 1 ]; then
+            echo "published 2.2.0 library did not fail with the dynamic-TLS exit code 1 (exit $rc)"
+            exit 1
+          fi
+          echo "published 2.2.0 library failed the check as expected (exit $rc)"
+      - name: Allocation cost before and after
+        if: ${{ !cancelled() }}
+        env:
+          BASE_SHA: ${{ github.event.pull_request.base.sha || github.event.before }}
+        run: |
+          set -euo pipefail
+          pub220=$(find /tmp/cerulion-2.2.0 -name libcerulion_heaphook.so | head -n 1)
+          base_ref="${BASE_SHA:-}"
+          if [ -z "$base_ref" ] || [ "$base_ref" = "0000000000000000000000000000000000000000" ]; then
+            git fetch --depth=1 origin main
+            base_ref="origin/main"
+          else
+            git fetch --depth=1 origin "$base_ref"
+          fi
+          rm -rf /tmp/base-heaphook
+          git worktree add --detach /tmp/base-heaphook "$base_ref"
+          (cd /tmp/base-heaphook && cargo build --release --locked -p cerulion_heaphook)
+          base_so=/tmp/base-heaphook/target/release/libcerulion_heaphook.so
+          gcc -O2 -pthread tools/ci/heaphook_alloc_cost.c -o /tmp/heaphook_alloc_cost
+          python3 tools/ci/heaphook_alloc_cost.py /tmp/heaphook_alloc_cost "$base_so" target/release/libcerulion_heaphook.so "$pub220"
+          git worktree remove --force /tmp/base-heaphook || rm -rf /tmp/base-heaphook
+  heaphook-gz-sim:
+    name: Heaphook gz sim (${{ matrix.os }})
+    runs-on: ${{ matrix.os }}
+    needs: [changes]
+    if: ${{ !cancelled() && contains(fromJSON(needs.changes.outputs.pkgs), 'cerulion_heaphook') }}
+    timeout-minutes: 40
+    strategy:
+      fail-fast: false
+      matrix:
+        os: [ubuntu-24.04, ubuntu-24.04-arm]
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+      - name: Install Rust toolchain
+        uses: dtolnay/rust-toolchain@02cb101ec7c40f2c49e1d9714d64511d8e1b74de # master
+        with:
+          toolchain: stable
+      - name: Build release heaphook
+        run: cargo build --release --locked -p cerulion_heaphook
+      - name: gz sim on Jazzy with the runner-built hook
+        run: |
+          set -euo pipefail
+          arch=$(uname -m)
+          case "$arch" in
+            x86_64) triple=x86_64-unknown-linux-gnu ;;
+            aarch64) triple=aarch64-unknown-linux-gnu ;;
+            *) echo "unexpected arch $arch"; exit 1 ;;
+          esac
+          curl -fsSL --retry 5 --retry-delay 5 --connect-timeout 30 --max-time 300 -o /tmp/cerulion-2.2.0.tar.gz "https://github.com/cerulion-inc/cerulion/releases/download/v2.2.0/cerulion-2.2.0-${triple}.tar.gz"
+          mkdir -p /tmp/cerulion-2.2.0
+          tar -xzf /tmp/cerulion-2.2.0.tar.gz -C /tmp/cerulion-2.2.0
+          old=$(find /tmp/cerulion-2.2.0 -name libcerulion_heaphook.so | head -n 1)
+          new="$PWD/target/release/libcerulion_heaphook.so"
+          sha256sum "$old" "$new"
+          mkdir -p "$PWD/gz-sim-evidence"
+          docker run --rm \
+            -e "HOST_ARCH=$arch" \
+            -v "$old:/hooks/old.so:ro" \
+            -v "$new:/hooks/new.so:ro" \
+            -v "$PWD/tools/ci/run_gz_sim_heaphook.sh:/hooks/run_gz_sim.sh:ro" \
+            -v "$PWD/gz-sim-evidence:/evidence" \
+            ros:jazzy bash /hooks/run_gz_sim.sh
+      - name: Upload gz sim evidence
+        if: always()
+        uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
+        with:
+          name: heaphook-gz-sim-evidence-${{ matrix.os }}
+          path: gz-sim-evidence/
+          retention-days: 7
