@@ -185,8 +185,8 @@ fn match_shared_lane_takes<'a>(
     let mut last_wait_of_thread: HashMap<u32, usize> = HashMap::new();
     let mut wp = 0usize;
 
-    // Threads that took since their latest wait on this lane.
-    let mut took_since_wait: HashSet<u32> = HashSet::new();
+    // (thread, entity) pairs taken since the thread's latest wait on this lane.
+    let mut took_since_wait: HashSet<(u32, EntityId)> = HashSet::new();
     // owner_delivery[(p, entity)]: lane_takes index of the first successful
     // take of entity by the thread that owns lane wait p, after wait p and
     // before that thread's next wait.
@@ -210,7 +210,8 @@ fn match_shared_lane_takes<'a>(
     for (idx, &t) in lane_takes.iter().enumerate() {
         while wp < lane_waits.len() && lane_waits[wp].k <= t.k {
             last_wait_of_thread.insert(lane_waits[wp].thread, wp);
-            took_since_wait.remove(&lane_waits[wp].thread);
+            let waited = lane_waits[wp].thread;
+            took_since_wait.retain(|&(thread, _)| thread != waited);
             for &entity in &ready_sets[wp] {
                 ready_waits_by_entity
                     .entry(entity)
@@ -238,11 +239,13 @@ fn match_shared_lane_takes<'a>(
             .or_else(|| {
                 let q = ready_waits_by_entity.get_mut(&t.entity)?;
                 // An empty take does not claim a sibling wait whose owner has
-                // not taken since that wait and takes t.entity successfully
-                // before its next wait: that later take is the sibling's own
-                // delivery, and binding the empty take here would put both in
-                // one window, where push_window_units keeps only the empty
-                // take. Reserved waits stay queued, in order, for their owner.
+                // not taken t.entity since that wait and takes t.entity
+                // successfully before its next wait: that later take is the
+                // sibling's own delivery, and binding the empty take here
+                // would put both in one window, where push_window_units keeps
+                // only the empty take. A take of another entity by the owner
+                // does not end the reservation. Reserved waits stay queued, in
+                // order, for their owner.
                 let mut reserved: Vec<usize> = Vec::new();
                 let mut found = None;
                 while let Some(p) = q.pop_front() {
@@ -252,7 +255,7 @@ fn match_shared_lane_takes<'a>(
                     let owner = lane_waits[p].thread;
                     let owner_delivers_later = !t.taken
                         && owner != t.thread
-                        && !took_since_wait.contains(&owner)
+                        && !took_since_wait.contains(&(owner, t.entity))
                         && owner_delivery.get(&(p, t.entity)).is_some_and(|&j| j > idx);
                     if owner_delivers_later {
                         reserved.push(p);
@@ -277,7 +280,7 @@ fn match_shared_lane_takes<'a>(
             last_matched_by_thread_entity.insert((t.thread, t.entity), p);
             matched_takes[p].push(t);
         }
-        took_since_wait.insert(t.thread);
+        took_since_wait.insert((t.thread, t.entity));
     }
     matched_takes
 }
@@ -4732,5 +4735,97 @@ mod tests {
             "sibling thread 1's delivery k=16 was lost"
         );
         assert_eq!(tq.unserved(), 0);
+    }
+
+    #[test]
+    fn shared_lane_empty_drain_take_keeps_sibling_delivery_after_owner_took_other_entity() {
+        // Thread 1 returns from wait(12) with [A, B] ready and takes B at
+        // k=14, a different entity, before its take of A. Thread 0 takes A at
+        // k=11 and later drains an empty A take at k=15. Thread 1 then takes
+        // A at k=16 without waiting again. Thread 1's take of B must not end
+        // the reservation of wait(12)'s A entry for k=16, or the empty k=15
+        // claims wait(12), which then holds both 15 and 16, keeps only the
+        // empty take, and thread 1's A delivery is lost.
+        let lanes = LaneMap::from_pairs(&[(0, 1)]);
+        let guards: HashSet<EntityId> = [GUARD].into_iter().collect();
+        let waits = [
+            wait(10, 0, RMW_RET_OK, &[A]),
+            wait(12, 1, RMW_RET_OK, &[A, B]),
+        ];
+        let mut empty_a = take(15, 0, A);
+        empty_a.taken = false;
+        let takes = [take(11, 0, A), take(14, 1, B), empty_a, take(16, 1, A)];
+
+        let matched = match_takes_to_waits(&waits, &takes, &lanes);
+        assert_eq!(
+            matched.get(&16),
+            Some(&12),
+            "thread 1's successful take k=16 must bind to its own wait(12): {matched:?}"
+        );
+        assert_eq!(
+            matched.get(&15),
+            Some(&10),
+            "empty drain take k=15 must stay on thread 0's wait(10): {matched:?}"
+        );
+
+        let s = Schedule::build_with_lanes(
+            &waits,
+            &takes,
+            &clock_set(),
+            &guards,
+            &lanes,
+            &HashMap::new(),
+        );
+        let summary: Vec<(u64, Vec<EntityId>)> =
+            s.units.iter().map(|u| (u.key, u.ready.clone())).collect();
+        assert!(
+            s.units
+                .iter()
+                .any(|u| u.retire_on_take == Some((16, A)) || (u.key == 16 && u.ready == vec![A])),
+            "schedule must keep a delivery unit for take k=16: {summary:?}"
+        );
+        assert!(
+            !s.units.iter().any(|u| u.retire_on_take == Some((15, A))),
+            "empty drain take k=15 must not own a delivery unit: {summary:?}"
+        );
+
+        // Replay in recorded take order: each served unit yields the next
+        // recorded take of its entity. Thread 0 drains empty k=15 directly
+        // after k=14 without returning to rmw_wait.
+        let gate = Gate::new(&s);
+        let mut tq = TakeQueues::new_with_lanes(&takes, false, &lanes);
+        let mut replayed = Vec::new();
+        loop {
+            match gate.wait_turn_for(0, 0, |_| panic!("no stall")) {
+                Turn::Serve(idx) => {
+                    let ent = s.units[idx]
+                        .ready
+                        .iter()
+                        .copied()
+                        .find(|&e| e != GUARD)
+                        .expect("unit with a take entity");
+                    let served = tq.serve(Some(0), ent, TakeKind::Message, "sub");
+                    assert!(served.mismatch.is_none(), "{served:?}");
+                    let rec = served.rec.expect("recorded take");
+                    gate.take_turn_for(0, 0, rec.k, rec.entity, |_| panic!("no stall"));
+                    replayed.push((rec.k, rec.entity, rec.taken));
+                }
+                Turn::Exhausted => break,
+                other => panic!("unexpected turn {other:?}"),
+            }
+            if replayed.last().map(|r| r.0) == Some(14) {
+                let served = tq.serve(Some(0), A, TakeKind::Message, "sub");
+                let rec = served.rec.expect("empty take");
+                assert_eq!((rec.k, rec.taken), (15, false));
+                gate.take_turn_for(0, 0, rec.k, rec.entity, |_| {
+                    panic!("empty drain must not stall")
+                });
+                replayed.push((rec.k, rec.entity, rec.taken));
+            }
+        }
+        assert!(
+            replayed.contains(&(16, A, true)),
+            "sibling thread 1's A delivery k=16 was lost: {replayed:?}"
+        );
     }
 }
