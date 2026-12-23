@@ -536,9 +536,67 @@ classify_python_macos() {
     printf 'python_macos=true\nreason=router-fallback\n'
 }
 
+# Paths that trigger `android-check` and `android-host-jni` on a pull request.
+# Non-Android PRs still run full Android verification in `merge_group` and on
+# `main`. `.github/workflows/ci.yml` is deliberately excluded (matching
+# `PACKAGING_PATHS`) so workflow edits do not pay a 20-minute NDK build on PRs.
+ANDROID_PATHS='
+crates/cerulion_android/
+crates/cerulion_android_remote/
+crates/android_e2e_demand_probe/
+crates/temi_safety_gate/
+tools/scripts/android_
+tools/scripts/test_android_
+tools/scripts/package_android_java.py
+tools/scripts/test_package_android_java.py
+docs/android.md
+docs/android/
+Cargo.lock
+Cargo.toml
+.cargo/
+'
+
+matches_android() {
+    # $1 is one changed path.
+    local path=$1 entry
+    case "$path" in
+        rust-toolchain|rust-toolchain.*) return 0 ;;
+    esac
+    while IFS= read -r entry; do
+        [ -n "$entry" ] || continue
+        case "$entry" in
+            */|*_ ) case "$path" in "$entry"*) return 0 ;; esac ;;
+            *)      [ "$path" = "$entry" ] && return 0 ;;
+        esac
+    done <<< "$ANDROID_PATHS"
+    return 1
+}
+
+classify_android() {
+    local input=$1 switch=${CI_SELECTION:-on} event=${GITHUB_EVENT_NAME:-}
+    local path
+    if [ "$event" != "pull_request" ]; then
+        printf 'android=true\nreason=event:%s\n' "${event:-none}"
+        return 0
+    fi
+    if [ "$switch" != "on" ]; then
+        printf 'android=true\nreason=switch:%s\n' "$switch"
+        return 0
+    fi
+    while IFS= read -r path; do
+        [ -n "$path" ] || continue
+        if matches_android "$path"; then
+            printf 'android=true\nreason=path:%s\n' "$path"
+            return 0
+        fi
+    done <<< "$input"
+    printf 'android=false\nreason=none\n'
+}
+
 classify() {
     local packaging=false path lines code docs touched reason pkgs
     local py_lines python_macos py_reason
+    local android_lines android android_reason
     local input
     input=$(cat)
     while IFS= read -r path; do
@@ -559,16 +617,22 @@ classify() {
     python_macos=$(printf '%s\n' "$py_lines" | sed -n 's/^python_macos=//p')
     py_reason=$(printf '%s\n' "$py_lines" | sed -n 's/^reason=//p')
 
+    android_lines=$(classify_android "$input")
+    android=$(printf '%s\n' "$android_lines" | sed -n 's/^android=//p')
+    android_reason=$(printf '%s\n' "$android_lines" | sed -n 's/^reason=//p')
+
     # THE REASON, on its own line with the fixed `selection:` prefix, and NOT as
     # a `<name>=<value>` output: it is for the reader of the log, and the step
     # that consumes this writes only the named classes to `$GITHUB_OUTPUT`.
     printf 'selection: reason=%s\n' "$reason"
     printf 'selection: python-macos %s (%s)\n' "$python_macos" "${py_reason:-none}"
+    printf 'selection: android %s (%s)\n' "$android" "${android_reason:-none}"
     printf 'packaging=%s\n' "$packaging"
     printf 'code=%s\n' "$code"
     printf 'docs=%s\n' "$docs"
     printf 'pkgs=%s\n' "$pkgs"
     printf 'python_macos=%s\n' "$python_macos"
+    printf 'android=%s\n' "$android"
 }
 
 _SELF_TEST_TMP=""
@@ -882,6 +946,45 @@ merge_group;on;|true
             fails=$((fails + 1))
         fi
     done <<< "$py_cases"
+
+    # ---- android PR routing ------------------------------------------------
+    # `<event>;<switch>;<paths>|<expected android>`
+    local android_cases='
+push;;crates/cerulion_core/src/wire.rs|true
+merge_group;on;crates/cerulion_core/src/wire.rs|true
+workflow_dispatch;;crates/cerulion_core/src/wire.rs|true
+pull_request;off;crates/cerulion_core/src/wire.rs|true
+pull_request;on;crates/cerulion_android/src/lib.rs|true
+pull_request;on;crates/cerulion_android_remote/src/lib.rs|true
+pull_request;on;crates/android_e2e_demand_probe/src/main.rs|true
+pull_request;on;crates/temi_safety_gate/src/lib.rs|true
+pull_request;on;tools/scripts/android_jnilibs_gate.sh|true
+pull_request;on;tools/scripts/test_android_release_docs.py|true
+pull_request;on;docs/android.md|true
+pull_request;on;Cargo.lock|true
+pull_request;on;rust-toolchain.toml|true
+pull_request;on;crates/cerulion_core/src/wire.rs|false
+pull_request;on;.github/workflows/ci.yml|false
+pull_request;on;docs/user-api.md|false
+pull_request;on;|false
+'
+    while IFS= read -r line; do
+        [ -n "$line" ] || continue
+        cases=$((cases + 1))
+        head=${line%%|*}
+        event=${head%%;*}
+        head=${head#*;}
+        switch=${head%%;*}
+        paths=${head#*;}
+        want=${line#*|}
+        got=$(GITHUB_EVENT_NAME=$event CI_SELECTION=$switch classify_android "${paths//,/$'\n'}" \
+              | sed -n 's/^android=//p')
+        if [ "$got" != "$want" ]; then
+            printf 'ci_changed_paths self-test: android [%s %s] %s -> %s, wanted %s\n' \
+                "$event" "${switch:-<unset>}" "${paths:-<empty>}" "$got" "$want" >&2
+            fails=$((fails + 1))
+        fi
+    done <<< "$android_cases"
 
     # ---- THE EMERGENCY STOP DOES NOT BREAK THIS GATE ---------------------
     # `lint-gates` runs this self-test with the workflow-level environment, so the

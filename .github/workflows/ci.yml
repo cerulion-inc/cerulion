@@ -272,6 +272,7 @@ jobs:
       docs: ${{ steps.classify.outputs.docs }}
       pkgs: ${{ steps.classify.outputs.pkgs }}
       python_macos: ${{ steps.classify.outputs.python_macos }}
+      android: ${{ steps.classify.outputs.android }}
     steps:
       # `fetch-depth: 0` because the diff is against the base this job resolves
       # below, which a shallow checkout does not have. It is the whole cost of
@@ -373,13 +374,14 @@ jobs:
           docs=$(sed -n 's/^docs=//p' "$RUNNER_TEMP/classes.txt")
           pkgs=$(sed -n 's/^pkgs=//p' "$RUNNER_TEMP/classes.txt")
           python_macos=$(sed -n 's/^python_macos=//p' "$RUNNER_TEMP/classes.txt")
+          android=$(sed -n 's/^android=//p' "$RUNNER_TEMP/classes.txt")
           # FAIL CLOSED on a class the classifier did not produce. An absent
           # output is the empty string in every job that consults it: `== 'true'`
           # is then false on every event, and `fromJSON('')` is an expression
           # error that fails the step rather than running it.
-          for value in "$packaging" "$code" "$docs" "$pkgs" "$python_macos"; do
+          for value in "$packaging" "$code" "$docs" "$pkgs" "$python_macos" "$android"; do
             if [ -z "$value" ]; then
-              echo "the classifier produced no value for one of its five classes" >&2
+              echo "the classifier produced no value for one of its six classes" >&2
               exit 1
             fi
           done
@@ -394,6 +396,7 @@ jobs:
             echo "docs=$docs"
             echo "pkgs=$pkgs"
             echo "python_macos=$python_macos"
+            echo "android=$android"
           } >> "$GITHUB_OUTPUT"
 
   # THE PER-BINARY TEST ROUTER, IN SHADOW MODE. It computes which test binaries
@@ -1541,28 +1544,15 @@ jobs:
     name: Android check (arm64-v8a)
     runs-on: ubuntu-latest
     needs: [changes]
+    # On pull requests, run only when Android crates, scripts, docs, or
+    # workspace lock/toolchain inputs change. Every code merge_group and every
+    # push to main runs full Android verification unconditionally.
     if: >-
       ${{ !cancelled()
-          && (
-            contains(fromJSON(needs.changes.outputs.pkgs), 'cerulion_core')
-            || contains(fromJSON(needs.changes.outputs.pkgs), 'native_ros2_messages')
-            || contains(fromJSON(needs.changes.outputs.pkgs), 'cerulion-wire')
-            || contains(fromJSON(needs.changes.outputs.pkgs), 'cerulion_pairing')
-            || contains(fromJSON(needs.changes.outputs.pkgs), 'cerulion_hygiene')
-            || contains(fromJSON(needs.changes.outputs.pkgs), 'cerulion_discovery')
-            || contains(fromJSON(needs.changes.outputs.pkgs), 'cerulion_mdns')
-            || contains(fromJSON(needs.changes.outputs.pkgs), 'cerud')
-            || contains(fromJSON(needs.changes.outputs.pkgs), 'cerulion_bag')
-            || contains(fromJSON(needs.changes.outputs.pkgs), 'cerulion_netd')
-            || contains(fromJSON(needs.changes.outputs.pkgs), 'cerulion_bagd')
-            || contains(fromJSON(needs.changes.outputs.pkgs), 'cerulion_wireclient')
-            || contains(fromJSON(needs.changes.outputs.pkgs), 'cerulion_link')
-            || contains(fromJSON(needs.changes.outputs.pkgs), 'cerulion_connectd')
-            || contains(fromJSON(needs.changes.outputs.pkgs), 'cerulion_remoted')
-            || contains(fromJSON(needs.changes.outputs.pkgs), 'rmw_cerulion')
-            || contains(fromJSON(needs.changes.outputs.pkgs), 'cerulion_dds')
-            || contains(fromJSON(needs.changes.outputs.pkgs), 'cerulion_android')
-          ) }}
+          && (github.event_name == 'push'
+              || github.event_name == 'workflow_dispatch'
+              || (github.event_name == 'merge_group' && needs.changes.outputs.code == 'true')
+              || (github.event_name == 'pull_request' && needs.changes.outputs.android == 'true')) }}
     # `actions: write` is for the cache prune step only. The default cache-save
     # policy does not include this namespace, so it restores but does not save
     # until `CACHE_SAVE_NAMESPACES` names `android-arm64`.
@@ -1572,6 +1562,9 @@ jobs:
     timeout-minutes: 45
     steps:
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          fetch-depth: 200
+          filter: blob:none
 
       - name: Log the runner's CPU and memory
         run: |
@@ -1607,6 +1600,11 @@ jobs:
             cargo-android-arm64-${{ github.ref == 'refs/heads/main' && 'main' || 'pr' }}-
             cargo-android-arm64-main-
             cargo-android-arm64-
+
+      - name: Restore git mtimes
+        run: |
+          python3 -B tools/scripts/ci_restore_git_mtime.py target
+          python3 -B tools/scripts/ci_restore_git_mtime.py crates/cerulion_android/android/runtime/target
 
       - name: Build Android runtime crates
         run: |
@@ -1657,27 +1655,6 @@ jobs:
             exit 1
           fi
 
-      # The Java facade against a host build of the same runtime library:
-      # load it by name, see the linked node types and run the sample graph.
-      - name: Build the sample app runtime library on the host
-        working-directory: crates/cerulion_android/android/runtime
-        run: cargo build --timings -p cerulion_sample_runtime
-
-      - name: Java JNI smoke test against the sample runtime library
-        run: |
-          CERULION_APP_RUNTIME_LIB="$PWD/crates/cerulion_android/android/runtime/target/debug/libcerulion_sample_runtime.so" \
-            cargo test --timings -p cerulion_android --test jni_java_test -- --ignored --test-threads=1
-
-      - name: Temi V3 JVM adapter merge-gating tests
-        run: |
-          out="$RUNNER_TEMP/temi-jvm-tests"
-          rm -rf "$out" && mkdir -p "$out"
-          javac -d "$out" \
-            crates/cerulion_android/java/com/cerulion/android/temi/*.java \
-            crates/cerulion_android/java_tests/com/cerulion/android/temi/TemiPhase1BMergeGateTest.java
-          java -cp "$out" com.cerulion.android.temi.TemiPhase1BMergeGateTest
-          rm -rf "$out"
-
       - name: Collect the cargo timing reports
         if: always()
         timeout-minutes: 2
@@ -1721,6 +1698,102 @@ jobs:
             target
             crates/cerulion_android/android/runtime/target
           key: cargo-android-arm64-${{ github.ref == 'refs/heads/main' && 'main' || 'pr' }}-${{ hashFiles('**/Cargo.lock') }}
+
+  # Split out of `android-check` so the host JNI smoke and Temi V3 JVM tests
+  # run in parallel with the NDK cross-compile and warm from the Linux host
+  # cargo cache without waiting on NDK installation.
+  android-host-jni:
+    name: Android JNI smoke (host)
+    runs-on: ubuntu-latest
+    needs: [changes]
+    if: >-
+      ${{ !cancelled()
+          && (github.event_name == 'push'
+              || github.event_name == 'workflow_dispatch'
+              || (github.event_name == 'merge_group' && needs.changes.outputs.code == 'true')
+              || (github.event_name == 'pull_request' && needs.changes.outputs.android == 'true')) }}
+    permissions:
+      contents: read
+    timeout-minutes: 30
+    env:
+      CARGO_PROFILE_DEV_DEBUG: line-tables-only
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          fetch-depth: 200
+          filter: blob:none
+
+      - name: Log the runner's CPU and memory
+        run: |
+          mkdir -p "$RUNNER_TEMP/cargo-timings"
+          { uname -m; if [ "$RUNNER_OS" = macOS ]; then sysctl -n machdep.cpu.brand_string hw.ncpu hw.memsize; else nproc; lscpu | grep -m1 'Model name' || true; grep MemTotal /proc/meminfo; fi; } | tee "$RUNNER_TEMP/cargo-timings/runner.txt"
+
+      - name: Install Rust toolchain
+        uses: dtolnay/rust-toolchain@02cb101ec7c40f2c49e1d9714d64511d8e1b74de # master
+        with:
+          toolchain: stable
+
+      - name: Cache cargo (restore)
+        id: cache-restore-1
+        uses: actions/cache/restore@55cc8345863c7cc4c66a329aec7e433d2d1c52a9 # v6.1.0
+        with:
+          path: |
+            ~/.cargo/registry
+            ~/.cargo/git
+            target
+          key: cargo-crates-${{ runner.os }}-${{ github.ref == 'refs/heads/main' && 'main' || 'pr' }}-${{ hashFiles('Cargo.lock') }}
+          restore-keys: |
+            cargo-crates-${{ runner.os }}-${{ github.ref == 'refs/heads/main' && 'main' || 'pr' }}-
+            cargo-crates-${{ runner.os }}-main-
+            cargo-crates-${{ runner.os }}-
+            cargo-${{ runner.os }}-main-
+
+      - name: Restore git mtimes
+        run: python3 -B tools/scripts/ci_restore_git_mtime.py target
+
+      # The Java facade against a host build of the same runtime library:
+      # load it by name, see the linked node types and run the sample graph.
+      # Share the root target directory so the host build reuses the restored
+      # Linux cargo cache.
+      - name: Build the sample app runtime library on the host
+        working-directory: crates/cerulion_android/android/runtime
+        env:
+          CARGO_TARGET_DIR: ${{ github.workspace }}/target
+        run: cargo build --timings -p cerulion_sample_runtime
+
+      - name: Java JNI smoke test against the sample runtime library
+        run: |
+          CERULION_APP_RUNTIME_LIB="$PWD/target/debug/libcerulion_sample_runtime.so" \
+            cargo test --timings -p cerulion_android --test jni_java_test -- --ignored --test-threads=1
+
+      - name: Temi V3 JVM adapter merge-gating tests
+        run: |
+          out="$RUNNER_TEMP/temi-jvm-tests"
+          rm -rf "$out" && mkdir -p "$out"
+          javac -d "$out" \
+            crates/cerulion_android/java/com/cerulion/android/temi/*.java \
+            crates/cerulion_android/java_tests/com/cerulion/android/temi/TemiPhase1BMergeGateTest.java
+          java -cp "$out" com.cerulion.android.temi.TemiPhase1BMergeGateTest
+          rm -rf "$out"
+
+      - name: Collect the cargo timing reports
+        if: always()
+        timeout-minutes: 2
+        run: |
+          for dir in target; do
+            if [ -d "$dir/cargo-timings" ]; then rm -f "$dir/cargo-timings/cargo-timing.html" || true; if ! { mkdir -p "$RUNNER_TEMP/cargo-timings/$dir" && mv "$dir/cargo-timings" "$RUNNER_TEMP/cargo-timings/$dir/"; }; then echo "::warning::$dir/cargo-timings could not be moved, so it is deleted"; rm -rf "$dir/cargo-timings"; fi; fi
+          done
+
+      - name: Upload the cargo timing reports
+        if: always()
+        continue-on-error: true
+        timeout-minutes: 5
+        uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
+        with:
+          name: cargo-timings-android-host-jni-attempt-${{ github.run_attempt }}
+          path: ${{ runner.temp }}/cargo-timings
+          retention-days: 7
+          if-no-files-found: ignore
 
   local-transport:
     name: Local transport
