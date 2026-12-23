@@ -50170,6 +50170,22 @@ fn write_capture_shaped_bag(
     path: &std::path::Path,
     covered_through_ns: u64,
 ) {
+    write_capture_shaped_bag_with(
+        rec,
+        trace,
+        path,
+        replay_engine::CoordinationMode::FreeRun,
+        serde_json::json!({ "anchor": { "resim_covered_through_ns": covered_through_ns } }),
+    );
+}
+
+fn write_capture_shaped_bag_with(
+    rec: &Recording,
+    trace: &[TraceRingRecord],
+    path: &std::path::Path,
+    mode: replay_engine::CoordinationMode,
+    flashback: serde_json::Value,
+) {
     let topics: Vec<TopicSchema> = rec
         .messages
         .keys()
@@ -50226,7 +50242,7 @@ fn write_capture_shaped_bag(
         "application/json",
         0,
         0,
-        &pre_stamp_recorder_json(replay_engine::CoordinationMode::FreeRun),
+        &pre_stamp_recorder_json(mode),
     )
     .unwrap();
     w.write_attachment(
@@ -50234,10 +50250,7 @@ fn write_capture_shaped_bag(
         "application/json",
         0,
         0,
-        &serde_json::to_vec(&serde_json::json!({
-            "anchor": { "resim_covered_through_ns": covered_through_ns }
-        }))
-        .unwrap(),
+        &serde_json::to_vec(&flashback).unwrap(),
     )
     .unwrap();
     w.finalize().unwrap();
@@ -50251,6 +50264,200 @@ fn capture_last_boundary_target(trace: &[TraceRingRecord]) -> u64 {
         .map(|r| r.fire_time_ns)
         .next_back()
         .expect("the trace carries a boundary")
+}
+
+#[test]
+#[serial]
+fn single_worker_capture_verifies_only_through_its_last_proven_step() {
+    use replay_engine::CoordinationMode::{FreeRun, Lockstep};
+
+    const TOPIC: &str = "/partial/source/out";
+    const LEGACY_CUT: &str = "1 step(s) removed from the end of the trace (2 scheduler-trace record(s)): at the close the trace held no next step boundary";
+    let yaml = "name: partial
+prefix: partial
+nodes:
+  - id: source
+    type: quiet_source_node
+    outputs:
+      - name: out
+        schema: geometry_msgs/Vector3
+";
+    let factories = || factories(vec![("source", Box::new(QuietSourceNodeEntry::new()))]);
+    let live = record_uniform_with_read_log(yaml, factories, &[], 6);
+    let tied = record_reference_impl(yaml, factories, &[], &[5, 5, 5, 5, 0], 16, true);
+    let dir = tempfile::tempdir().unwrap();
+    for mode in [Lockstep, FreeRun] {
+        for (case, kept_x, trace_last, verify_last, trailing, expected_exit) in [
+            ("complete", &[1.0, 2.0, 3.0][..], 5, 5, 0, 0),
+            ("boundary", &[1.0, 2.0], 5, 4, 0, 0),
+            ("missing_earlier", &[2.0, 3.0], 5, 4, 1, 1),
+            ("tail_frame", &[1.0, 2.0, 3.0], 5, 4, 1, 0),
+            ("idle_numeric", &[1.0, 2.0, 3.0], 4, 4, 1, 0),
+            ("idle_legacy", &[1.0, 2.0, 3.0], 4, 4, 1, 0),
+            ("idle_zero", &[1.0, 2.0, 3.0], 4, 3, 1, 0),
+            ("idle_null", &[1.0, 2.0, 3.0], 4, 3, 1, 0),
+            ("idle_string", &[1.0, 2.0, 3.0], 4, 3, 1, 0),
+            ("idle_negative", &[1.0, 2.0, 3.0], 4, 3, 1, 0),
+            ("idle_fractional", &[1.0, 2.0, 3.0], 4, 3, 1, 0),
+            ("idle_missing_earlier", &[2.0, 3.0], 4, 4, 1, 1),
+            ("tied", &[1.0, 2.0], 4, 3, 0, 0),
+            ("tied_missing_earlier", &[1.0], 4, 3, 0, 1),
+        ] {
+            let mut rec = if case.starts_with("tied") {
+                tied.clone()
+            } else {
+                live.clone()
+            };
+            let declared_ns = if case.starts_with("tied") {
+                20_000_000
+            } else {
+                (trace_last + 1) * 5_000_000
+            };
+            let mut manifest = serde_json::json!({
+                "anchor": { "resim_covered_through_ns": declared_ns }
+            });
+            match case {
+                "boundary" | "missing_earlier" | "tail_frame" => {
+                    rec.trace
+                        .retain(|r| r.step < 5 || r.record_type == RECORD_TYPE_STEP_BOUNDARY);
+                    let saved = rec.messages.get_mut(TOPIC).unwrap();
+                    if case == "boundary" {
+                        saved.pop().unwrap();
+                    } else if case == "missing_earlier" {
+                        saved.remove(0);
+                    }
+                }
+                case if case.starts_with("idle_") => {
+                    let cut = cerulion_bagd::end_at_last_complete_step(rec.trace);
+                    assert_eq!((cut.steps_cut, cut.cut), (1, 2));
+                    rec.trace = cut.records;
+                    let mut handoff = serde_json::json!({ "trace_end_cut": LEGACY_CUT });
+                    if case != "idle_legacy" {
+                        handoff["trace_end_cut_steps"] = match case {
+                            "idle_numeric" | "idle_missing_earlier" => {
+                                handoff["trace_end_cut"] = serde_json::json!("One step removed.");
+                                serde_json::json!(1)
+                            }
+                            "idle_zero" => serde_json::json!(0),
+                            "idle_null" => serde_json::Value::Null,
+                            "idle_string" => serde_json::json!("1"),
+                            "idle_negative" => serde_json::json!(-1),
+                            "idle_fractional" => serde_json::json!(1.5),
+                            _ => unreachable!(),
+                        };
+                    }
+                    if case == "idle_missing_earlier" {
+                        rec.messages.get_mut(TOPIC).unwrap().remove(0);
+                    }
+                    manifest["handoff"] = handoff;
+                }
+                "tied_missing_earlier" => {
+                    rec.messages.get_mut(TOPIC).unwrap().pop().unwrap();
+                }
+                _ => {}
+            }
+
+            let bag = dir.path().join(format!("{mode:?}-{case}.mcap"));
+            write_capture_shaped_bag_with(&rec, &rec.trace, &bag, mode, manifest);
+            let report = bag.with_extension("json");
+            let (outcome, _) = ri_replay_stamped(
+                &bag,
+                factories,
+                replay_engine::ReplayPurpose::Verify,
+                None,
+                None,
+                Some(report.clone()),
+                RecordHealthReport::Absent,
+                None,
+            );
+            let outcome = outcome.unwrap();
+            let exit = bh_verify_exit(&outcome);
+            let saved_trace = BagReader::open(&bag).unwrap().scheduler_trace().unwrap();
+            let boundaries = saved_trace
+                .iter()
+                .filter(|r| r.record_type == RECORD_TYPE_STEP_BOUNDARY)
+                .map(|r| r.step)
+                .collect::<Vec<_>>();
+            assert_eq!(boundaries, (0..=trace_last).collect::<Vec<_>>());
+            assert_eq!(saved_trace, rec.trace);
+            let saved = ro_frames(&bag, TOPIC);
+            assert_eq!(saved.iter().map(|f| frame_x(f)).collect::<Vec<_>>(), kept_x);
+            assert_eq!(saved, rec.messages[TOPIC]);
+            let covered = outcome.covered_range.as_ref().unwrap();
+            let unverified = (trace_last > verify_last).then_some(trace_last);
+            let report: serde_json::Value =
+                serde_json::from_slice(&std::fs::read(report).unwrap()).unwrap();
+            assert_eq!(
+                report.pointer("/covered_range/unverified_final_step"),
+                unverified.map(serde_json::Value::from).as_ref(),
+            );
+            assert_eq!(
+                (
+                    covered.through_ns,
+                    outcome.rank_execution[0].last_step,
+                    covered.trailing_frames.get(TOPIC).copied().unwrap_or(0),
+                    covered.unverified_final_step,
+                    exit,
+                ),
+                (
+                    (verify_last + 1) * 5_000_000,
+                    Some(verify_last),
+                    trailing,
+                    unverified,
+                    expected_exit
+                ),
+                "{mode:?} {case}"
+            );
+            let verdict = replay_engine::render_verdict(&outcome, &bag);
+            assert_eq!(verdict.contains("was not verified"), unverified.is_some());
+            assert!(outcome.trace_divergence.is_none(), "{mode:?} {case}");
+            if case.ends_with("missing_earlier") && case != "tied_missing_earlier" {
+                assert!(outcome.violations.iter().any(|v| v.topic == TOPIC
+                    && matches!(v.class, ViolationClass::ByteMismatch { index: 0, .. })));
+            }
+        }
+    }
+
+    // The comparison can stop early, but frames inside the original trace
+    // window must still have a real boundary timestamp.
+    let mut invalid_stamp = live.clone();
+    invalid_stamp
+        .trace
+        .retain(|r| r.step < 5 || r.record_type == RECORD_TYPE_STEP_BOUNDARY);
+    let tail = invalid_stamp
+        .messages
+        .get_mut(TOPIC)
+        .unwrap()
+        .last_mut()
+        .unwrap();
+    let mut header = WireHeader::read_from_buf(tail).unwrap();
+    header.timestamp_ns = 27_000_000;
+    header.write_to_buf(tail);
+    let bag = dir.path().join("invalid-stamp.mcap");
+    write_capture_shaped_bag(&invalid_stamp, &invalid_stamp.trace, &bag, 30_000_000);
+    let result = ri_replay(&bag, factories, replay_engine::ReplayPurpose::Verify).0;
+    assert!(
+        matches!(result, Err(ReplayError::RecordingInconsistent { detail })
+        if detail.contains("27000000") && detail.contains("matches NO"))
+    );
+
+    let mut before_first_fire = live;
+    before_first_fire.trace.truncate(1);
+    before_first_fire.messages.get_mut(TOPIC).unwrap().clear();
+    let bag = dir.path().join("boundary-only.mcap");
+    write_capture_shaped_bag(
+        &before_first_fire,
+        &before_first_fire.trace,
+        &bag,
+        5_000_000,
+    );
+    let result = ri_replay(&bag, factories, replay_engine::ReplayPurpose::Verify).0;
+    let error = result.expect_err("there is no proven step to verify");
+    assert!(matches!(
+        error,
+        ReplayError::CaptureNoProvenSteps { step: 0 }
+    ));
+    assert_eq!(error.exit_code(), 2);
 }
 
 /// A CAPTURE CUT BETWEEN AN OUTPUT AND ITS READ RECORD, replayed both ways.
