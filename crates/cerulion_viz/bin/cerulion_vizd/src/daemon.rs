@@ -4327,7 +4327,8 @@ impl Ctx {
     /// Honors the injected gather fault in builds with the test seams.
     fn gather_mirror_provenance_checked_for_attach(
         &self,
-    ) -> cerulion_core::TransportResult<cerulion_core::transport::mirror_registry::MirrorGather> {
+    ) -> cerulion_core::TransportResult<cerulion_core::transport::mirror_registry::MirrorGather>
+    {
         #[cfg(any(test, feature = "test-helpers"))]
         {
             if take_one_fault(&self.provenance_gather_faults) {
@@ -4414,14 +4415,16 @@ impl Ctx {
             walker.excluded_recipe3_hash_for(&name),
             catalog_hash,
         );
-        let fell_back_to_recipe4 = matches!(selected, SelectedDemandHash::Recipe4(_))
-            && catalog_hash != Some(r4_hash);
+        let fell_back_to_recipe4 =
+            matches!(selected, SelectedDemandHash::Recipe4(_)) && catalog_hash != Some(r4_hash);
         if fell_back_to_recipe4 {
             // The robot may still be sending recipe-3 frames, so compare its
             // definitions before any recipe-3 frame is decoded.
             return match self.verify_remote_recipe3_definition(&walker, &robot, &name, None) {
                 Ok(()) => LocalRecipe3Check::Decode,
-                Err(err) if err.recipe3_definition_refusal => LocalRecipe3Check::Refuse(err.message),
+                Err(err) if err.recipe3_definition_refusal => {
+                    LocalRecipe3Check::Refuse(err.message)
+                }
                 Err(_) => LocalRecipe3Check::WithholdRecipe3,
             };
         }
@@ -4509,8 +4512,10 @@ impl Ctx {
                     return Response::error(Some(id), e.to_string(), Some(topic));
                 }
             };
-            st.stats.entry(topic.clone()).or_default().recipe3_unverified =
-                matches!(recipe3_check, LocalRecipe3Check::WithholdRecipe3);
+            st.stats
+                .entry(topic.clone())
+                .or_default()
+                .recipe3_unverified = matches!(recipe3_check, LocalRecipe3Check::WithholdRecipe3);
             let already = matches!(outcome, AttachOutcome::AlreadyAttached { .. });
             // A LOCAL topic asks for a wake too, so `status` can
             // tell a local topic running on the timer (listener refused, or

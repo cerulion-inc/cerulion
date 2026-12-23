@@ -1589,7 +1589,6 @@ fn wait_for_seq_row(client: &mut Client, topic: &str, seq: u32) -> Value {
     }
 }
 
-
 /// Re-attaching a seeded custom recipe-3 topic after the
 /// robot changed a nested definition is refused, and the tap that is still
 /// attached must stop decoding that topic with the old definition.
@@ -1721,7 +1720,6 @@ fn p1_local_attach_of_existing_mirror_checks_robot_recipe3_definitions() {
     daemon.shutdown();
 }
 
-
 fn publish_seq(
     publisher: &mut cerulion_core::transport::publisher::CerulionPublisher,
     frame: &[u8],
@@ -1800,7 +1798,8 @@ fn local_mirror_attach_and_sample(
         &track_frame(track_r4, 9, 2.5, 2),
         2,
     );
-    let resp = client.request(json!({ "id": 90, "method": "sample", "topic": "/m/track", "n": 30 }));
+    let resp =
+        client.request(json!({ "id": 90, "method": "sample", "topic": "/m/track", "n": 30 }));
     let r3_row = resp["rows"]
         .as_array()
         .and_then(|rows| rows.iter().find(|r| r["seq"].as_u64() == Some(1)))
@@ -1904,8 +1903,13 @@ fn local_mirror_attach_checks_definitions_when_catalog_hash_falls_back_to_recipe
         assert!(manager
             .register_mirror_provenance("/m/track", "bot210")
             .expect("register mirror provenance"));
-        let (sock, mut daemon) =
-            spawn_daemon(&dir.0, "viz1", Arc::clone(&manager), viewer.clone(), plane.clone());
+        let (sock, mut daemon) = spawn_daemon(
+            &dir.0,
+            "viz1",
+            Arc::clone(&manager),
+            viewer.clone(),
+            plane.clone(),
+        );
         let mut client = Client::connect(&sock);
         let (a, r3_row, _) =
             local_mirror_attach_and_sample(&mut client, &mut publisher, track_r3, track_r4);
@@ -1934,7 +1938,9 @@ fn stale_mirror_provenance_does_not_refuse_a_local_topic_reusing_the_name() {
     let manager = network_manager("r3_stale_prov");
     let slice = MaxSliceLen::try_new(16 * 1024).unwrap();
     // An earlier mirror of /m/track, attached without a robot, fills the cache.
-    let mirror = manager.create_publisher("/m/track", slice, 8).expect("mirror");
+    let mirror = manager
+        .create_publisher("/m/track", slice, 8)
+        .expect("mirror");
     assert!(manager
         .register_mirror_provenance("/m/track", "bot210")
         .expect("register mirror provenance"));
@@ -1949,7 +1955,9 @@ fn stale_mirror_provenance_does_not_refuse_a_local_topic_reusing_the_name() {
         .unregister_mirror_provenance("/m/track")
         .expect("unregister mirror provenance"));
     drop(mirror);
-    let mut publisher = manager.create_publisher("/m/track", slice, 8).expect("local pub");
+    let mut publisher = manager
+        .create_publisher("/m/track", slice, 8)
+        .expect("local pub");
 
     let a = client.request(json!({"id": 2, "method": "attach", "topic": "/m/track"}));
     assert_eq!(
