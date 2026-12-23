@@ -2097,6 +2097,12 @@ pub(crate) struct CaptureManifest<'a> {
     /// A borrowed VERDICT rather than a `bool` beside a `String`, so the
     /// manifest structurally cannot render a claim its own reason contradicts.
     pub resim: &'a Result<(), cerulion_core::flashback::resim::ResimGap>,
+    /// Whether the trace this capture carries begins at its run's own step 0,
+    /// which is what makes a resimmable verdict a replay FROM THE START rather
+    /// than a resume from the checkpoint. Read off the carried trace, never off
+    /// the anchor: a capture can carry a checkpoint and still replay from the
+    /// start, when the trim through it would leave a resume the replay refuses.
+    pub resim_from_start: bool,
     /// `target(S−1)`: the gating-clock value at the ANCHOR
     /// step's own boundary. `None` when that boundary is not in the retention.
     ///
@@ -2626,27 +2632,28 @@ impl AnchorReport {
     fn render(
         &self,
         resim: &Result<(), cerulion_core::flashback::resim::ResimGap>,
+        from_start: bool,
         covered_through_ns: Option<u64>,
     ) -> String {
         let resimmable = resim.is_ok();
         // The POSITIVE claim has two shapes, and one sentence cannot serve both.
-        // `RESIMMABLE_REASON` says the capture "carries … a complete
-        // checkpoint", which is exactly what the ABSENT arm does NOT have: it is
-        // resimmable because its window reaches the run's own step 0 and needs
-        // no anchor. Serving the anchor sentence there tells a reader the bag
-        // holds a checkpoint it can inspect, and it holds none.
+        // `RESIMMABLE_REASON` says the capture "carries … a trace trimmed to its
+        // anchor" and resumes from it, which is not true of a capture whose
+        // carried trace begins at the run's own step 0: that one replays from
+        // the start and reads no checkpoint, whether or not it carries one.
+        // So the shape follows the carried trace (`from_start`), not the
+        // anchor arm. An ABSENT capture that is resimmable is always the
+        // from-start shape, since only a trace that begins at step 0 needs no
+        // anchor.
         //
         // Both positive shapes now name the COVERED RANGE, through the
         // one composer — a renderer that appended it to only one of them would
         // publish a verdict whose scope depended on which arm it took.
-        let reason = esc(&match (resim, self) {
-            (Ok(()), Self::Absent(_)) => {
-                cerulion_core::flashback::resim::resimmable_reason(true, covered_through_ns)
+        let reason = esc(&match resim {
+            Ok(()) => {
+                cerulion_core::flashback::resim::resimmable_reason(from_start, covered_through_ns)
             }
-            (Ok(()), _) => {
-                cerulion_core::flashback::resim::resimmable_reason(false, covered_through_ns)
-            }
-            (Err(gap), _) => gap.reason(),
+            Err(gap) => gap.reason(),
         });
         // JSON `null` for "no boundary to end a range at", never 0 —
         // 0 is a REAL gating-clock value (a run's own step 0 runs at it), and
@@ -2793,6 +2800,40 @@ pub struct FlashbackManifest {
     /// Tapped topics contributing NO frame to the achieved range.
     #[serde(default)]
     pub topics_with_no_frames: Option<u64>,
+    /// Recorded triggers in the order they were retained. None means no list was recorded.
+    #[serde(default)]
+    pub causes: Option<Vec<FlashbackTrigger>>,
+    /// Omitted trigger count, which may include repeats.
+    #[serde(default)]
+    pub causes_dropped: Option<u32>,
+    /// Whether the omitted count is exact for distinct triggers.
+    #[serde(default)]
+    pub causes_dropped_exact: Option<bool>,
+    /// The recorder's replay evidence. Its presence does not imply a checkpoint was embedded.
+    #[serde(default)]
+    pub anchor: Option<FlashbackReplayEvidence>,
+}
+
+/// A trigger recorded in a Flashback capture.
+#[derive(Debug, Clone, PartialEq, Eq, serde::Deserialize)]
+pub struct FlashbackTrigger {
+    /// Wire name of the trigger kind. New kinds remain readable.
+    pub kind: String,
+    /// What triggered the capture, if the trigger named a subject.
+    pub subject: String,
+    /// Recorded trigger detail, including an operator note on a manual capture.
+    pub detail: String,
+}
+
+/// The recorder's replay assessment, as carried in the manifest's anchor object.
+#[derive(Debug, Clone, PartialEq, Eq, serde::Deserialize)]
+pub struct FlashbackReplayEvidence {
+    /// Recorded eligibility. None means no verdict was recorded.
+    pub resimmable: Option<bool>,
+    /// The recorded reason for the verdict.
+    pub resimmable_reason: Option<String>,
+    /// The end of the range the verdict covers, on the recorded gating clock.
+    pub resim_covered_through_ns: Option<u64>,
 }
 
 pub(crate) fn render_capture_manifest(m: &CaptureManifest<'_>, plane: &FlashbackPlane) -> Vec<u8> {
@@ -2810,6 +2851,7 @@ pub(crate) fn render_capture_manifest(m: &CaptureManifest<'_>, plane: &Flashback
         ref anchor,
         handoff,
         resim,
+        resim_from_start,
         anchor_target_ns,
         resim_covered_through_ns,
     } = *m;
@@ -2898,7 +2940,7 @@ pub(crate) fn render_capture_manifest(m: &CaptureManifest<'_>, plane: &Flashback
             Some(ns) => ns.to_string(),
             None => "null".to_string(),
         },
-        anchor.render(resim, resim_covered_through_ns),
+        anchor.render(resim, resim_from_start, resim_covered_through_ns),
         handoff.render(),
     );
     json.into_bytes()
@@ -3117,6 +3159,7 @@ mod tests {
                 truncated_trace_records: 5,
                 handoff: no_handoff(),
                 resim: &no_trace(),
+                resim_from_start: false,
                 anchor_target_ns: None,
                 resim_covered_through_ns: None,
             },
@@ -3146,6 +3189,22 @@ mod tests {
         let parsed: serde_json::Value = serde_json::from_str(&text)
             .unwrap_or_else(|e| panic!("the manifest must be valid JSON: {e}\n{text}"));
         assert_eq!(parsed["causes_dropped_exact"], serde_json::json!(false));
+
+        let manifest: FlashbackManifest = serde_json::from_str(&text).unwrap();
+        assert_eq!(
+            manifest.causes.unwrap(),
+            [FlashbackTrigger {
+                kind: "process_fault".into(),
+                subject: "p1".into(),
+                detail: "worker \"p1\" died\nSIGSEGV".into(),
+            }]
+        );
+        let replay = manifest.anchor.unwrap();
+        assert_eq!(replay.resimmable, Some(false));
+        assert!(replay
+            .resimmable_reason
+            .unwrap()
+            .contains("no scheduler trace"));
     }
 
     /// The exact half of the same claim — without this, the arm above passes
@@ -3178,6 +3237,7 @@ mod tests {
                 truncated_trace_records: 0,
                 handoff: no_handoff(),
                 resim: &no_trace(),
+                resim_from_start: false,
                 anchor_target_ns: None,
                 resim_covered_through_ns: None,
             },
@@ -3729,9 +3789,8 @@ mod tests {
     /// blocks are what makes a manifest self-describing, a reader that has to
     /// tell "no per-rank block because k=1" from "no per-rank block because this
     /// bag predates them" has to guess, and the readers of this bag consume them
-    /// unconditionally. Every typed reader tolerates the addition by construction
-    /// (`FlashbackManifest` names no `anchor` field and sets no
-    /// `deny_unknown_fields`), which
+    /// unconditionally. Typed inspection ignores the per-rank keys in the
+    /// `anchor` object, which
     /// [`a_two_rank_manifest_joins_the_per_rank_block_to_the_untouched_scalars`]
     /// asserts.
     ///
@@ -4006,6 +4065,9 @@ mod tests {
         trace_records_carried: u64,
         resim: &Result<(), ResimGap>,
     ) -> String {
+        // The fixture's carried trace begins at step 0 exactly when no anchor is
+        // embedded, which is the one shape an anchorless capture is resimmable in.
+        let from_start = matches!(anchor, AnchorReport::Absent(_));
         let plane = FlashbackPlane::new(settings(std::path::PathBuf::from("/tmp/fb")), None);
         let finished = FinishedCapture {
             seq: 1,
@@ -4037,6 +4099,7 @@ mod tests {
                     ..no_handoff()
                 },
                 resim,
+                resim_from_start: from_start,
                 anchor_target_ns: Some(4_321),
                 // A DISTINCT value from `anchor_target_ns`, and above
                 // it — the two are the range's endpoints, so an arm that read
@@ -4061,6 +4124,9 @@ mod tests {
         resim: &Result<(), ResimGap>,
         covered_through_ns: Option<u64>,
     ) -> String {
+        // The fixture's carried trace begins at step 0 exactly when no anchor is
+        // embedded, which is the one shape an anchorless capture is resimmable in.
+        let from_start = matches!(anchor, AnchorReport::Absent(_));
         let plane = FlashbackPlane::new(settings(std::path::PathBuf::from("/tmp/fb")), None);
         let finished = FinishedCapture {
             seq: 1,
@@ -4090,6 +4156,7 @@ mod tests {
                     ..no_handoff()
                 },
                 resim,
+                resim_from_start: from_start,
                 anchor_target_ns: Some(4_321),
                 resim_covered_through_ns: covered_through_ns,
             },
@@ -4172,9 +4239,11 @@ mod tests {
                 "{label}: the LOWER endpoint is still its own field: {text}"
             );
 
-            let reason = parsed["anchor"]["resimmable_reason"]
-                .as_str()
-                .unwrap_or_default();
+            let manifest: FlashbackManifest = serde_json::from_str(&text).unwrap();
+            let replay = manifest.anchor.unwrap();
+            assert_eq!(replay.resimmable, Some(true));
+            assert_eq!(replay.resim_covered_through_ns, Some(9_876));
+            let reason = replay.resimmable_reason.unwrap();
             assert!(
                 reason.contains("9876 ns"),
                 "{label}: the operator-facing sentence names the range too: {reason}"
@@ -4355,9 +4424,7 @@ mod tests {
                     // multi-process deployment provisions.
                     rank_space_walked: true,
                 },
-                // The stored reason says what a record carries from format
-                // version 1 and what is still rankless: the reader.
-                "What is rankless is the READER",
+                "Replay cannot resume several checkpoint streams",
             ),
             (ResimGap::NoBoundary, "no step-boundary record"),
             (
@@ -4451,6 +4518,7 @@ mod tests {
                     ..no_handoff()
                 },
                 resim: &no_trace(),
+                resim_from_start: false,
                 anchor_target_ns: None,
                 resim_covered_through_ns: None,
             },
@@ -4581,6 +4649,7 @@ mod tests {
                 anchor: AnchorReport::Absent(NoAnchorReason::NothingRetained),
                 handoff: no_handoff(),
                 resim: &no_trace(),
+                resim_from_start: false,
                 anchor_target_ns: None,
                 resim_covered_through_ns: None,
             },
@@ -4674,6 +4743,7 @@ mod tests {
                 anchor: AnchorReport::Absent(NoAnchorReason::NothingRetained),
                 handoff: no_handoff(),
                 resim: &no_trace(),
+                resim_from_start: false,
                 anchor_target_ns: None,
                 resim_covered_through_ns: None,
             },
@@ -4728,6 +4798,7 @@ mod tests {
                 anchor: AnchorReport::Absent(NoAnchorReason::NothingRetained),
                 handoff: no_handoff(),
                 resim: &no_trace(),
+                resim_from_start: false,
                 anchor_target_ns: None,
                 resim_covered_through_ns: None,
             },
@@ -4926,6 +4997,7 @@ mod tests {
                 anchor: AnchorReport::Absent(NoAnchorReason::NothingRetained),
                 truncated_trace_records: 0,
                 resim: &no_trace(),
+                resim_from_start: false,
                 anchor_target_ns: None,
                 resim_covered_through_ns: None,
                 finished: &finished,
@@ -5206,6 +5278,7 @@ mod tests {
                     anchor: AnchorReport::Absent(NoAnchorReason::NothingRetained),
                     truncated_trace_records: truncated,
                     resim: &no_trace(),
+                    resim_from_start: false,
                     anchor_target_ns: None,
                     resim_covered_through_ns: None,
                     finished: &finished,
@@ -5395,6 +5468,7 @@ mod tests {
                 anchor: AnchorReport::Absent(NoAnchorReason::NothingRetained),
                 truncated_trace_records: 0,
                 resim: &no_trace(),
+                resim_from_start: false,
                 anchor_target_ns: None,
                 resim_covered_through_ns: None,
                 finished: &finished,
@@ -5470,6 +5544,7 @@ mod tests {
                 anchor: AnchorReport::Absent(NoAnchorReason::NothingRetained),
                 truncated_trace_records: 0,
                 resim: &no_trace(),
+                resim_from_start: false,
                 anchor_target_ns: None,
                 resim_covered_through_ns: None,
                 finished: &finished,
@@ -6195,5 +6270,56 @@ mod tests {
         );
 
         std::fs::remove_dir_all(&dir).ok();
+    }
+
+    /// The positive reason follows where the CARRIED trace begins, not the
+    /// anchor arm. One embedded checkpoint, three verdicts: beside a trace that
+    /// begins at step 0 it reads as a replay from the start, beside a trimmed
+    /// trace as a resume from the checkpoint, and a refusal keeps its own
+    /// sentence whatever the trace's start.
+    #[test]
+    fn a_resimmable_reason_follows_where_the_carried_trace_begins() {
+        let embedded = with_sole_rank(
+            AnchorReport::Embedded {
+                run_id: 0xABCD,
+                step: 0,
+                nodes: 2,
+                complete: 2,
+                records: 2,
+                fit: AnchorFit::CoversTheClaimedWindow,
+                taken_at_ns: 0,
+                frames_before_anchor_ms: 0,
+                frames_missing_after_anchor_ms: 0,
+                per_rank: std::collections::BTreeMap::new(),
+                missing_ranks: Vec::new(),
+            },
+            CAPTURE_SEQ,
+        );
+        let reason = |resim: &Result<(), ResimGap>, from_start: bool| -> String {
+            let block: serde_json::Value =
+                serde_json::from_str(&embedded.render(resim, from_start, None))
+                    .expect("the anchor block is JSON");
+            assert_eq!(block["embedded"], serde_json::json!(true), "{block}");
+            block["resimmable_reason"]
+                .as_str()
+                .expect("a verdict states its reason")
+                .to_string()
+        };
+        assert_eq!(
+            reason(&Ok(()), true),
+            "this capture's window reaches its run's own step 0, so it carries a scheduler \
+             trace and needs no checkpoint: `cerulion bag play <bag> --resim all` re-executes \
+             it from the start"
+        );
+        assert_eq!(
+            reason(&Ok(()), false),
+            "this capture carries a scheduler trace trimmed to its anchor and a complete \
+             checkpoint: `cerulion bag play <bag> --resim all` resumes from it"
+        );
+        assert_eq!(reason(&no_trace(), true), reason(&no_trace(), false));
+        assert!(
+            reason(&no_trace(), true).starts_with("no scheduler trace in this capture"),
+            "a refusal keeps its own sentence"
+        );
     }
 }

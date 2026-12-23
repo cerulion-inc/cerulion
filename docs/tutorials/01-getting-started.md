@@ -43,17 +43,17 @@ Three nodes forming a reactive pipeline:
   with `xcode-select --install`. The installer above says so too when it finds
   no C linker on the machine.
 
-- A Cerulion account. Almost every `cerulion` command runs under one (`ros2 run`,
-  `ros2 launch` and `doctor` are among those that do not), and signing in is a
-  once-per-machine step that later commands read locally, so they keep working
-  offline:
+- A Cerulion account (optional for local offline work). Local workspace, node,
+  graph, topic, and bag commands run without signing in. Sign in once per
+  machine when you want to serve topics across machines, connect to remote
+  robots, or manage your account:
 
   ```bash
   cerulion login
   ```
 
-  A robot or a headless box prints a short code to approve from a browser on any
-  machine.
+  Later runs read that state locally, so they keep working offline. A robot or
+  a headless box prints a short code to approve from a browser on any machine.
 
 - Rust from [rustup.rs](https://rustup.rs) (the distro `cargo` package is
   usually too old). `cerulion node build` compiles your nodes with your
@@ -309,7 +309,7 @@ cerulion schema info sensor_msgs/LaserScan
 schema: sensor_msgs/LaserScan
 source: built-in (ROS 2)
 wire fixed size: 28 bytes
-hash: 0x64cc8631dc24946b
+hash: 0x983637f60bf66408
 fields: 10
   header: std_msgs/Header (variable)
     stamp: builtin_interfaces/Time (fixed)
@@ -751,8 +751,8 @@ graph YAML carries topology only):
 |--------|-----------------|----------|
 | **Period** | `#[cerulion_node(period_ms = N)]` | Fire every N ms regardless of data |
 | **Data** | `#[input(trigger)]` on a field | Fire when that input port has new data |
-| **Sync (bounded)** | `#[cerulion_node(sync_window_ms = N)]` + `#[input(trigger)]` on two or more ports | Fire **once per complete aligned set**: one message from each trigger port, all within an N-ms window of each other. Each message is used by at most one set, so a burst holding three complete sets fires three times, each tick reading its own set. |
-| **Sync (unbounded)** | `#[cerulion_node(unbounded_sync)]` + `#[input(trigger)]` on two or more ports | Fire **once per complete set, as soon as every trigger port has an unconsumed message**. No timing bound; not recommended for control loops because worst-case fire latency is the slowest publisher's inter-arrival interval, unbounded if it stops. |
+| **Sync (bounded)** | `#[cerulion_node(sync_window_ms = N)]` + `#[input(trigger)]` on two or more ports | Fire **once per complete aligned set**: one message from each trigger port, all within an N-ms window of each other. Each message is used by at most one set, so a burst holding three complete sets fires three times, each tick reading its own set. Keep `N` strictly below `input_period - skew`: a window at or above that bound can silently pair every sample after a dropped frame with the previous period. |
+| **Sync (unbounded)** | `#[cerulion_node(unbounded_sync)]` + `#[input(trigger)]` on two or more ports | Fire **once per complete set, as soon as every trigger port has an unconsumed message**. No timing bound; not recommended for control loops because worst-case fire latency is the slowest publisher's inter-arrival interval (unbounded if it stops), and after a single dropped frame on an earlier-arriving periodic stream it can silently pair every subsequent sample with the previous period. |
 | **Data + deadline watchdog** | `#[input(trigger, expect_within_ms = N)]` | Fire on data arrival AND record a miss if no fresh data lands within N ms (the timeout records a miss, it does **not** fire the node). Replaces the removed `deadline_ms` trigger. |
 | **External** | `#[cerulion_node(external)]` + an `external_source()` method | A **driver** node: it watches something outside Cerulion (a device file descriptor, a blocking SDK call) and fires itself when that signals. See "External nodes" in `docs/user-api.md`. |
 
@@ -961,7 +961,7 @@ cerulion topic echo /demo/lidar_sensor/scan --truncate-length 4
 ```
 
 ```
-# seq=331 ts=1997429329506375ns schema=0x64cc8631dc24946b size=1361
+# seq=331 ts=1997429329506375ns schema=0x983637f60bf66408 size=1361
 # sensor_msgs/LaserScan
 header:
   stamp:
@@ -1014,7 +1014,7 @@ cerulion topic info /demo/lidar_sensor/scan
 
 ```
 Topic: /demo/lidar_sensor/scan
-Schema: sensor_msgs/LaserScan (0x64cc8631dc24946b)
+Schema: sensor_msgs/LaserScan (0x983637f60bf66408)
 Last sequence: 516
 Last timestamp: 1997447829523916ns
 ```
@@ -1211,9 +1211,12 @@ contributes name-only, and a layout change inside such a target is not caught.
   ports receive a message within a time window. Declare `sync_window_ms`
   on the macro plus a `(trigger)` marker on every input that must
   participate (two or more of them); the graph YAML wires each input's
-  `source:` as usual.
+  `source:` as usual. Keep `sync_window_ms` strictly below `input_period - skew`
+  (for example `15` ms stays well below a 30 Hz camera's ~33 ms frame period
+  minus arrival skew) so a dropped frame is discarded instead of pairing every
+  subsequent sample with the previous period.
   ```rust
-  #[cerulion_node(sync_window_ms = 50)]
+  #[cerulion_node(sync_window_ms = 15)]
   #[derive(Default)]
   struct FusionNode {
       #[input(trigger)] image: sensor_msgs::Image,

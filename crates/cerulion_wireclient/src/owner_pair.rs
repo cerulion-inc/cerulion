@@ -51,10 +51,22 @@ struct PairArgs<'a> {
 }
 
 #[derive(Serialize)]
+struct ShareGrantPairArgs<'a> {
+    presentation_postcard: &'a str,
+}
+
+#[derive(Serialize)]
 struct PairRequest<'a> {
     id: u64,
     verb: &'static str,
     args: PairArgs<'a>,
+}
+
+#[derive(Serialize)]
+struct ShareGrantPairRequest<'a> {
+    id: u64,
+    verb: &'static str,
+    args: ShareGrantPairArgs<'a>,
 }
 
 #[derive(Deserialize)]
@@ -113,6 +125,70 @@ pub fn present_owner_certificate_checked<S: Read + Write>(
         &hex::encode(presentation.device_cert.cert.account.0),
         before_pair,
     )
+}
+
+/// Present a cached cloud-issued share grant (`presentation_postcard` hex blob
+/// from [`crate::resolve_share_grant`]) to the robot over its ops stream.
+///
+/// The robot verifies the intermediate, device cert, and 24-hour share grant
+/// offline against its root set and updates the caller's access row expiry.
+pub fn present_share_grant<S: Read + Write>(
+    stream: &mut S,
+    presentation_hex: &str,
+    expected_account_hex: &str,
+) -> ConnectResult<()> {
+    write_json(
+        stream,
+        &Hello {
+            min_version: OWNER_PAIR_MIN_PROTOCOL_VERSION,
+            max_version: OWNER_PAIR_PROTOCOL_VERSION,
+        },
+    )?;
+    match read_json::<HandshakeReply>(stream)? {
+        HandshakeReply::Ack { chosen_version, .. }
+            if (OWNER_PAIR_MIN_PROTOCOL_VERSION..=OWNER_PAIR_PROTOCOL_VERSION)
+                .contains(&chosen_version) => {}
+        HandshakeReply::Ack { chosen_version, .. } => {
+            return Err(ConnectError::Protocol(format!(
+                "ops server selected unsupported version {chosen_version}"
+            )));
+        }
+        HandshakeReply::Reject { message, .. } => {
+            return Err(ConnectError::Control(format!(
+                "share grant handshake refused: {}",
+                sanitize_peer_text(&message)
+            )));
+        }
+    }
+    write_json(
+        stream,
+        &ShareGrantPairRequest {
+            id: 0,
+            verb: "pair",
+            args: ShareGrantPairArgs {
+                presentation_postcard: presentation_hex,
+            },
+        },
+    )?;
+    match read_json::<PairResponse>(stream)? {
+        PairResponse::Ok { id: 0, result }
+            if result.paired
+                && result.account == expected_account_hex
+                && result.source == "strong_chain" =>
+        {
+            Ok(())
+        }
+        PairResponse::Ok { id, .. } | PairResponse::Err { id, .. } if id != 0 => Err(
+            ConnectError::Protocol("share grant response id mismatch".into()),
+        ),
+        PairResponse::Ok { .. } => Err(ConnectError::Protocol(
+            "share grant response did not confirm the expected account and strong chain".into(),
+        )),
+        PairResponse::Err { message, .. } => Err(ConnectError::Control(format!(
+            "share grant refused: {}",
+            sanitize_peer_text(&message)
+        ))),
+    }
 }
 
 #[cfg(test)]

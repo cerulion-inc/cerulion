@@ -522,7 +522,7 @@ fn a_deferred_node_is_captured_by_the_fork_child_with_its_own_bytes() {
         .last_anchor_carriers()
         .expect("the boundary at step 4 took an anchor");
     assert_eq!(split.inline_nodes, 1);
-    assert_eq!(split.forked_nodes, 1);
+    assert_eq!(split.deferred_nodes, 1);
 
     wait_for_reap(&mut h.runtime);
 
@@ -709,6 +709,55 @@ fn a_cadence_reached_while_a_peer_is_encoding_is_skipped_and_says_so() {
 
 #[test]
 #[serial]
+fn same_step_peer_claim_does_not_skip_step_zero_as_still_encoding() {
+    // Regression for the step-0 StillEncoding peer race: when rank 0 holds a
+    // live claim for step 0, rank 1 arriving at step 0 must NOT skip step 0 as
+    // StillEncoding; only a later cadence (step 4 > 0) skips while rank 0's
+    // step-0 claim is still active.
+    let mut factories: IndexMap<String, Box<dyn NodeEntry>> = IndexMap::new();
+    factories.insert("counter".to_string(), Box::new(CounterEntry::new()));
+    let ids = vec!["counter".to_string()];
+    let mut h = harness("same_step0", factories, &ids, RING_RECORDS);
+
+    h.arm.arm(4, 0);
+    h.runtime.attach_state_arm(Arc::clone(&h.arm));
+
+    let self_pid = unsafe { libc::getpid() };
+    let peer_slot = h
+        .arm
+        .claim_for_step(self_pid, 1024, 0)
+        .expect("a free claim slot");
+    assert_eq!(h.arm.busy_workers(), 1);
+
+    // Step 0 runs while peer's step-0 claim is active: must anchor, not skip.
+    step_n(&mut h.runtime, 1);
+    let at_zero = drain(&h.ring_name);
+    assert!(
+        skips(&at_zero).is_empty(),
+        "peer encoding step 0 must not cause step 0 to skip as StillEncoding: {:?}",
+        skips(&at_zero)
+    );
+    assert!(
+        completes(&at_zero).iter().any(|(s, _, _)| *s == 0),
+        "step 0 must produce a complete anchor alongside a peer encoding step 0"
+    );
+
+    // Advancing to step 4 while peer's step-0 claim is STILL held (0 < 4) must
+    // skip step 4 as StillEncoding.
+    step_n(&mut h.runtime, 4);
+    let at_four = drain(&h.ring_name);
+    assert_eq!(
+        skips(&at_four),
+        vec![(4, 0, SkipCause::StillEncoding)],
+        "peer still draining earlier step 0 must cause step 4 to skip as StillEncoding"
+    );
+
+    h.arm.release(peer_slot, self_pid);
+    assert_eq!(h.arm.busy_workers(), 0);
+}
+
+#[test]
+#[serial]
 fn a_cadence_skipped_while_our_own_child_ran_is_named_once_the_ring_is_ours_again() {
     // The half a peer's claim cannot show. When the busy child is OUR OWN, the ring's
     // producer role is the child's for its lifetime — so the `StillEncoding`
@@ -814,7 +863,7 @@ fn a_node_whose_encoder_refuses_in_the_child_is_never_published_as_a_complete_an
         .last_anchor_carriers()
         .expect("the boundary at step 4 took an anchor");
     assert_eq!(
-        split.forked_nodes, 1,
+        split.deferred_nodes, 1,
         "the hand-written node must reach the FORK carrier, or this drives nothing"
     );
     wait_for_reap(&mut h.runtime);
@@ -1264,7 +1313,7 @@ fn a_forked_anchor_states_the_same_stop_bytes() {
         .last_anchor_carriers()
         .expect("the boundary at step 4 took an anchor");
     assert_eq!(split.inline_nodes, 1);
-    assert_eq!(split.forked_nodes, 1);
+    assert_eq!(split.deferred_nodes, 1);
 
     wait_for_reap(&mut h.runtime);
 

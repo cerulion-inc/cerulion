@@ -804,7 +804,7 @@ pub fn embedded_live_monitor_wait_policy() -> cerulion_core::MonitorWaitPolicy {
     })
 }
 
-/// Build a (schema name → recipe-3 `schema_hash`) map from every
+/// Build a (schema name → wire `schema_hash`) map from every
 /// `*.yaml` in the workspace `schemas/` directory PLUS every workspace
 /// `.msg` store schema (`schemas/<pkg>/msg/<Type>.msg`, read via the shared
 /// [`crate::schema_store::SchemaStore`] seam — msg-store parity: a store
@@ -835,7 +835,7 @@ pub fn embedded_live_monitor_wait_policy() -> cerulion_core::MonitorWaitPolicy {
 /// set BEFORE hashing — a fixed-nested field (whose target is recursively
 /// fixed-size) is inlined into the parent's fixed section, which changes
 /// the parent's `wire_fixed_size()` and folds the target's own hash into
-/// the parent (recipe 3). So this builder parses EVERY workspace
+/// the parent. So this builder parses EVERY workspace
 /// `schemas/*.yaml` into one combined set, resolves it once, and only then
 /// hashes — hashing a single file's schemas in isolation would diverge
 /// from codegen for any schema with a fixed-nested field and fire the warn
@@ -1035,7 +1035,7 @@ pub fn build_workspace_schema_hashes(
             // ROS2 `std_msgs/Header` (out-of-set)). Codegen resolves the
             // external type against its broader set (native_ros2_messages)
             // while a workspace-only resolution leaves it unresolved, so
-            // the inlined layout — and thus the recipe-3 hash folded up
+            // the inlined layout, and thus the wire hash folded up
             // into A — diverges from codegen's `SCHEMA_HASH`. Emitting a
             // hash would false-positive the divergence warn. Skip — emit NO
             // entry. (A DIRECT external ref is the depth-0 case of the same
@@ -1238,7 +1238,7 @@ impl ProvenancedSchemas {
 /// Why transitive: a DIRECT-only check passes
 /// for schema A → B (in-set) even when B → C (external/ROS2, out-of-set).
 /// But codegen resolves C against its broader set and folds C's resolved
-/// layout into B and then into A's recipe-3 hash, whereas a workspace-only
+/// layout into B and then into A's wire hash, whereas a workspace-only
 /// resolution leaves C unresolved → A's builder hash diverges from its
 /// `SCHEMA_HASH` → a false-positive divergence warn on A. Only a schema
 /// whose entire closure is in-set can be hashed to match codegen.
@@ -2405,6 +2405,7 @@ const CDYLIB_CHECK_PREFIX: &str = "cdylib '";
 /// itself, so these are re-performed exactly like topology.
 const DATA_TRIGGER_CHECK_PREFIX: &str = "data_trigger binding '";
 const SYNC_TRIGGER_CHECK_PREFIX: &str = "sync trigger binding '";
+const SYNC_WINDOW_CHECK_PREFIX: &str = "sync window '";
 
 /// True when a failing report check would ALSO stop the run under
 /// `--no-validate`, so advertising that flag against it would be false.
@@ -3524,6 +3525,7 @@ fn graph_validate_with_cache(
     if topology_valid {
         if let Ok(entry_infos) = &loaded_infos {
             checks.extend(input_backpressure_check(config, entry_infos));
+            checks.extend(sync_window_period_checks(config, entry_infos));
         }
     }
 
@@ -3715,6 +3717,62 @@ fn input_backpressure_check(
             ),
         )
     })
+}
+
+/// Advisory `sync window '<node>'` lines mirroring `GraphRuntime::build`'s
+/// `check_sync_window_periods` warning. Emits zero checks when every Sync
+/// node's window stays strictly below its slowest resolved trigger-input period
+/// (or when any trigger input's period cannot be resolved), so clean graphs
+/// keep their existing check count.
+fn sync_window_period_checks(
+    config: &GraphConfig,
+    entry_infos: &indexmap::IndexMap<String, cerulion_core::NodeInfo>,
+) -> Vec<ValidationCheck> {
+    let mut infos = entry_infos.clone();
+    let Ok(()) = cerulion_core::graph::topology::apply_input_backpressure_overrides(
+        config,
+        &mut infos,
+        cerulion_core::graph::topology::MissingInputMeta::Refuse,
+    ) else {
+        return Vec::new();
+    };
+    let Ok(topology) = cerulion_core::graph::GraphTopology::build(config, &infos) else {
+        return Vec::new();
+    };
+    cerulion_core::graph::check_sync_window_periods(config, &topology, &infos)
+        .into_iter()
+        .map(|w| {
+            let label = format!("{SYNC_WINDOW_CHECK_PREFIX}{}'", w.node_id);
+            match w.kind {
+                cerulion_core::graph::SyncWindowKind::Bounded { window_ms } => {
+                    ValidationCheck::pass_with_warning(
+                        label,
+                        format!(
+                            "sync_window_ms = {window_ms} >= slowest trigger input '{}' period \
+                             ({} ms)",
+                            w.slowest_input, w.slowest_period_ms
+                        ),
+                        "a window at or above input_period - skew can silently pair every \
+                         subsequent sample with the previous period after one drop; lower \
+                         sync_window_ms strictly below period - skew",
+                    )
+                }
+                cerulion_core::graph::SyncWindowKind::Unbounded => {
+                    ValidationCheck::pass_with_warning(
+                        label,
+                        format!(
+                            "unbounded_sync aligns periodic trigger inputs (slowest '{}' period \
+                             {} ms)",
+                            w.slowest_input, w.slowest_period_ms
+                        ),
+                        "with no window bound, one dropped frame can silently pair every \
+                         subsequent sample with the previous period; prefer sync_window_ms \
+                         strictly below period - skew",
+                    )
+                }
+            }
+        })
+        .collect()
 }
 
 /// `GraphRuntime::build`'s refusal of a queue deeper than
@@ -4220,6 +4278,85 @@ pub fn resolve_run_network(
     // 4. Real clock, no (or disabled) block ⇒ PERMISSIVE default. Permissive
     //    carries no ingress, so `--record` needs no special handling here.
     Ok(RunNetwork::Permissive(permissive_network_config()?))
+}
+
+/// Whether this machine already holds at least one saved explicit robot pairing
+/// in `robots.toml` (which can satisfy paired graph ingress without an account
+/// sign-in). Local file read only, zero network.
+fn has_saved_paired_robots() -> bool {
+    #[cfg(unix)]
+    {
+        crate::account_robot_access::automatic::paired_robots().is_ok_and(|pins| !pins.is_empty())
+    }
+    #[cfg(not(unix))]
+    {
+        false
+    }
+}
+
+/// Apply the local serving-authority and paired-ingress login rules to a
+/// resolved [`RunNetwork`].
+///
+/// - [`RunNetwork::Strict`] with declared `egress:` requires a prior login or
+///   robot pairing and returns `Err(CliError::Validation)` when absent.
+/// - [`RunNetwork::Strict`] with declared `ingress:` under explicit Open LAN
+///   access (`LanAccess::Open`) requires serving authority before startup so
+///   the gateway child does not exit mid-run leaving declared inputs absent.
+/// - [`RunNetwork::Strict`] with declared `ingress:` under paired access
+///   (`LanAccess::Paired`) checks saved explicit robot pairings (`robots.toml`)
+///   first; when none exist, it runs the login gate (`ensure_login`) so an
+///   interactive terminal can sign in and a non-interactive run fails with
+///   [`CliError::AuthRequired`] (exit 7) before touching workspace files or
+///   starting nodes.
+/// - [`RunNetwork::Strict`] with neither `egress:` nor `ingress:` skips both
+///   checks and stays `Strict`.
+/// - [`RunNetwork::Permissive`] keeps serving when authority is present, and
+///   degrades to [`RunNetwork::Off`] with one loud warning when absent so an
+///   offline or never-signed-in machine runs local-only and never opens a
+///   network listener without a sign-in.
+/// - [`RunNetwork::Off`] and [`RunNetwork::Inert`] skip both checks and return
+///   unchanged.
+pub fn apply_serving_authority_with(
+    graph_identity: &str,
+    config: &GraphConfig,
+    run_network: RunNetwork,
+    lan_access: cerulion_core::LanAccess,
+    has_paired_robots: impl FnOnce() -> bool,
+    check_authority: impl FnOnce() -> Result<(), &'static str>,
+    ensure_login: impl FnOnce() -> CliResult<()>,
+) -> CliResult<RunNetwork> {
+    match run_network {
+        RunNetwork::Strict(net) => {
+            let (has_egress, has_ingress) =
+                config.network.as_ref().map_or((false, false), |network| {
+                    (!network.egress.is_empty(), !network.ingress.is_empty())
+                });
+            if has_egress || (has_ingress && lan_access == cerulion_core::LanAccess::Open) {
+                check_authority().map_err(|error| CliError::Validation(error.into()))?;
+            }
+            if has_ingress && lan_access == cerulion_core::LanAccess::Paired && !has_paired_robots()
+            {
+                ensure_login().map_err(|err| match err {
+                    CliError::Login(msg) => CliError::AuthRequired(msg),
+                    other => other,
+                })?;
+            }
+            Ok(RunNetwork::Strict(net))
+        }
+        RunNetwork::Permissive(net) => match check_authority() {
+            Ok(()) => Ok(RunNetwork::Permissive(net)),
+            Err(_) => {
+                tracing::warn!(
+                    graph = %graph_identity,
+                    "running local-only: network serving was skipped because this machine has no \
+                     prior login or robot pairing; run `cerulion login` to serve topics over the \
+                     network"
+                );
+                Ok(RunNetwork::Off)
+            }
+        },
+        off @ (RunNetwork::Off | RunNetwork::Inert) => Ok(off),
+    }
 }
 
 /// The SYNTHESIZED permissive-default `NetworkConfig`, peer mode, gossip
@@ -6350,30 +6487,26 @@ pub fn graph_run(
     // Local workers share SHM; paired networking is held on netd, and explicit
     // open compatibility uses its locator-based gateway.
     let run_network = resolve_run_network(&config, network_off, time_source, record.is_some())?;
-    let will_serve = match &run_network {
-        RunNetwork::Strict(_) => config
-            .network
-            .as_ref()
-            .is_some_and(|network| !network.egress.is_empty()),
-        RunNetwork::Permissive(_) => {
-            config.nodes.iter().any(|node| !node.outputs.is_empty()) || config.has_ros2_nodes()
-        }
-        RunNetwork::Off | RunNetwork::Inert => false,
-    };
-    if will_serve {
-        cerulion_netd::serving_login::require_serving_authority()
-            .map_err(|error| CliError::Validation(error.into()))?;
-    }
-    // The permissive default applies to every normal
-    // real-clock live run reaching this function — `graph run`, `node run`'s
-    // temp single-node graph, AND `ros2 attach` (the flagship automagic surface:
-    // attach a robot and it is network-viewable with zero config). Serving
-    // requires saved local authority for producers; producer-free runs skip
-    // that gate. Network suppressors are `--network off` /
-    // `CERULION_NETWORK=off`, the virtual/external clocks, and the
-    // record+declared-ingress refusal — all already folded into `run_network`
-    // above. (`graph profile` never routes through this function — see the
-    // explicit local-only profile arm in `resolve_run_network`'s docs.)
+    let run_network = apply_serving_authority_with(
+        config.identity(),
+        &config,
+        run_network,
+        cerulion_core::LanAccess::from_env(),
+        has_saved_paired_robots,
+        cerulion_netd::serving_login::require_serving_authority,
+        || crate::login_cmd::ensure_login_gate(&mut std::io::stderr()),
+    )?;
+    // The permissive default applies to every normal real-clock live run
+    // reaching this function: `graph run`, `node run`'s temp single-node
+    // graph, AND `ros2 attach` (which checks `require_serving_authority` before
+    // entering `graph_run`). Under `RunNetwork::Permissive`, a machine with no
+    // prior login or robot pairing degrades to `RunNetwork::Off` with one loud
+    // warning so offline runs work without ever opening a network listener;
+    // explicit `network: egress:` stays refused. Network suppressors are
+    // `--network off` / `CERULION_NETWORK=off`, the virtual/external clocks,
+    // and the record+declared-ingress refusal, all already folded into
+    // `run_network` above. (`graph profile` never routes through this function:
+    // see the explicit local-only profile arm in `resolve_run_network`'s docs.)
 
     // The execution mode is read from the environment exactly once per run,
     // HERE, and the result threaded to every reader below.
@@ -6977,7 +7110,7 @@ pub fn graph_run(
         );
     }
 
-    // Workspace schema-name → recipe-3 hash map for the
+    // Workspace schema-name → wire hash map for the
     // YAML-`schema:`-vs-macro-output divergence warn. Advisory only;
     // best-effort (a missing/malformed schemas/ dir yields an empty map and
     // simply produces no divergence warns).
@@ -7176,10 +7309,12 @@ pub fn graph_run(
             // time-based triggers (period/deadline) will not fire. Warn loudly.
             // This run's pause page, when the clock below is the pausable one.
             // Declared before the clock so it outlives the runtime that reads it.
+            // Wrapped in `PausePageNameGuard` so graceful teardown unlinks the
+            // `/cer_pau_<hex>` name even though `TransportManager::init` retains
+            // `PausableClock` (and its cloned `Arc<MappedPausePage>`) inside a
+            // process-global `OnceLock` that never drops.
             #[cfg(unix)]
-            let mut pause_page: Option<
-                Arc<cerulion_core::pause_page::MappedPausePage>,
-            > = None;
+            let mut pause_page = PausePageNameGuard::empty();
             let clock: Arc<dyn cerulion_core::clock::Clock> = match time_source {
                 TimeSource::External => {
                     tracing::warn!(
@@ -7201,7 +7336,7 @@ pub fn graph_run(
                 ) {
                     Some(page) => {
                         let clock = Arc::new(cerulion_core::PausableClock::new(Arc::clone(&page)));
-                        pause_page = Some(page);
+                        pause_page.set(page);
                         clock
                     }
                     None => Arc::new(cerulion_core::RealClock),
@@ -7259,15 +7394,21 @@ pub fn graph_run(
             // degraded park (see the fn doc — the sleep-recheck tier is not
             // a C-state mitigation; cap + park is the harmless pairing).
             let policy_park = mw_policy.monitor_wait();
-            let mut runtime =
-                cerulion_core::GraphRuntime::build_live_with_schema_hashes_and_policy(
-                    config,
-                    factories,
-                    &transport,
-                    clock,
-                    Some(&schema_hashes),
-                    mw_policy,
-                )?;
+            #[cfg(unix)]
+            let flashback_tap_budget =
+                resolve_window_only_flashback_tap_budget(!no_rings && !flashback_switched_off());
+            #[cfg(not(unix))]
+            let flashback_tap_budget: Option<u64> = None;
+            let mut runtime = cerulion_core::GraphRuntime::build_live_free_run(
+                config,
+                factories,
+                &transport,
+                clock,
+                Some(&schema_hashes),
+                mw_policy,
+                cerulion_core::graph::runtime::CrossProcessWiring::none()
+                    .with_flashback_tap_budget(flashback_tap_budget),
+            )?;
             // This single process owns the run: it reports what its one build
             // left out of the nodes' environment.
             runtime.node_env_left_out().warn();
@@ -7567,6 +7708,9 @@ pub fn graph_run(
 ///
 /// Mp workers are always network-free: the separate gateway process owns the
 /// robot's whole network plane.
+///
+/// The transport choice and the checkpoint carrier choice read one predicate,
+/// [`plan_shares_its_process`], so the two cannot drift apart.
 fn worker_transport(
     plan: &crate::multiprocess::WorkerPlan,
     clock: Arc<dyn cerulion_core::clock::Clock>,
@@ -7578,12 +7722,21 @@ fn worker_transport(
         subscriber_buffer_size: 16,
         network: None,
     };
-    let transport = if plan.host.is_some() {
+    let transport = if plan_shares_its_process(plan) {
         cerulion_core::TransportManager::detached_with_config(config, ix_config)?
     } else {
         cerulion_core::TransportManager::init_with_config(config, ix_config)?
     };
     Ok(transport)
+}
+
+/// True when this plan's executor unit runs in one process with other units
+/// ([`WorkerPlan::host`](crate::multiprocess::WorkerPlan::host) is stamped exactly
+/// for those). Such a unit gets a detached transport, and its runtime is armed for
+/// checkpoints without the fork carrier: a fork copies one thread, so a lock a
+/// sibling unit's thread holds at that instant would stay held in the child.
+fn plan_shares_its_process(plan: &crate::multiprocess::WorkerPlan) -> bool {
+    plan.host.is_some()
 }
 
 /// Under the `oracle-mutants` feature, setting this variable makes a process
@@ -8053,7 +8206,9 @@ pub fn graph_run_worker(
     )
     .with_sibling_topics(&plan.sibling_topics)
     .with_sibling_consumed_topics(&plan.sibling_consumed_topics)
-    .with_paced_topic_warnings(&plan.paced_topic_warnings);
+    .with_paced_topic_warnings(&plan.paced_topic_warnings)
+    .with_sync_window_period_warnings(&plan.sync_window_period_warnings)
+    .with_flashback_tap_budget(plan.flashback_tap_budget_bytes);
 
     // (6) resolve the subgraph's node cdylibs. The plan's subgraph already holds
     // ONLY this worker's nodes, so this shares `graph_run`'s loader filtered to
@@ -8648,6 +8803,24 @@ pub fn graph_run_worker(
                 return None;
             }
         };
+        // A unit that shares its process with other units is armed WITHOUT the
+        // fork carrier and captures on its own thread. It still asks admission (the
+        // kill switch and the knobs), but the memory gate does not judge it: no
+        // child copies its memory.
+        if plan_shares_its_process(&plan) {
+            crate::state_arm_attach::admit_capture_plane(
+                crate::state_arm_attach::PlaneRole::HostedUnit { rank },
+                tag,
+                runtime.tightest_timing_ns(),
+            )?;
+            return crate::state_arm_attach::attach_state_capture_no_fork_from(
+                &mut runtime,
+                tag,
+                crate::state_arm_attach::ArmTagSource::Explicit,
+                rank,
+                &recording_node_ids,
+            );
+        }
         // THIS WORKER decides whether IT can afford
         // to be checkpointed, on ITS OWN resident memory.
         //
@@ -10834,6 +11007,25 @@ fn stamp_paced_topic_warnings(
     }
 }
 
+/// Stamp into each worker plan the sync-window period warnings for Sync nodes
+/// in that worker's subgraph. Each Sync node lives in exactly one worker plan,
+/// so its full-graph warning fires once (never zero on a cross-worker split,
+/// never twice). Pure (plan in, plan out).
+fn stamp_sync_window_period_warnings(
+    plan: &mut crate::multiprocess::DeploymentPlan,
+    warnings: &[cerulion_core::graph::SyncWindowPeriodWarning],
+) {
+    for w in &mut plan.workers {
+        let members: std::collections::HashSet<&str> =
+            w.subgraph.nodes.iter().map(|n| n.id.as_str()).collect();
+        w.sync_window_period_warnings = warnings
+            .iter()
+            .filter(|warning| members.contains(warning.node_id.as_str()))
+            .cloned()
+            .collect();
+    }
+}
+
 /// Stamp the user's `--no-cpu-dma-lock` opt-out into EVERY
 /// worker plan — if `graph_run_worker`'s (8.7) cap block hardcoded
 /// `CpuDmaLockMode::Auto`, an explicit opt-out would be silently ignored by
@@ -11614,13 +11806,20 @@ fn graph_run_supervisor(
         .map(|v| v.iter().map(|r| r.topic.clone()).collect());
     #[cfg(not(unix))]
     let recorded_set: Option<std::collections::HashSet<String>> = None;
-    let runtime = cerulion_core::GraphRuntime::build_with_schema_hashes_provisioning_and_recorded(
+    #[cfg(unix)]
+    let flashback_tap_budget = resolve_window_only_flashback_tap_budget(
+        record.is_none() && !no_rings && !flashback_switched_off(),
+    );
+    #[cfg(not(unix))]
+    let flashback_tap_budget: Option<u64> = None;
+    let runtime = cerulion_core::GraphRuntime::build_with_schema_hashes_wiring_and_recorded(
         config.clone(),
         planning_factories,
         &planning_transport,
         planning_clock.clone(),
         Some(&schema_hashes),
-        None,
+        cerulion_core::graph::runtime::CrossProcessWiring::none()
+            .with_flashback_tap_budget(flashback_tap_budget),
         recorded_set.as_ref(),
         // PLANNING ONLY: this runtime is read (`levels`, the tightest timing,
         // the provisioning harvests below) and shut down before any worker
@@ -12072,6 +12271,17 @@ fn graph_run_supervisor(
         &mut plan,
         &loaded_topology_for_reconcile.paced_topic_warnings(),
     );
+    // Each worker logs the sync-window period warnings for Sync nodes in its
+    // own subgraph, derived here from the whole graph so producers in other
+    // process groups are resolved even under `graph run --no-validate`.
+    stamp_sync_window_period_warnings(
+        &mut plan,
+        &cerulion_core::graph::check_sync_window_periods(
+            &config,
+            &loaded_topology_for_reconcile,
+            &loaded_entry_infos,
+        ),
+    );
     if !credit_edges.is_empty() {
         // Name the EDGES, not just a count. An
         // operator asking "did my split `block` edge really get a word?" is
@@ -12089,6 +12299,11 @@ fn graph_run_supervisor(
     // all groups' consumers (cross-group snapshot/depth/count requirements the
     // split otherwise loses).
     stamp_topic_requirements(&mut plan, &topic_requirements);
+    // Stamp the resolved window-only Flashback tap budget ONCE from the
+    // supervisor's decision (`record.is_none() && !no_rings && !flashback_switched_off()`),
+    // independent of checkpoint arming (`state_arm_tag`): `--no-rings` disables
+    // the window recorder even when checkpoints fit and arm.
+    stamp_flashback_tap_budget(&mut plan, flashback_tap_budget);
     // Stamp every worker's recording-ring TAG (the pure
     // planner leaves `recording_ring` None). Each worker creates its ring under
     // this tag BEFORE touching READY, so all-READY ⇒ all rings exist
@@ -12130,22 +12345,18 @@ fn graph_run_supervisor(
     let mut _capture_plane: Option<std::sync::Arc<cerulion_core::state_arm::MappedStateArm>> = None;
     #[cfg(unix)]
     let armed_tag: Option<String> = {
-        // An anchor forks the rank's process; a fork copies only the forking
-        // thread and every lock another thread holds at that instant, so a
-        // process running several units cannot be anchored by a fork.
-        let state_arm_tag = match (state_arm_tag.as_deref(), units.plan.splits_any()) {
-            (Some(_), true) => {
-                tracing::warn!(
-                    graph = %config.identity(),
-                    hosts = ?units.plan.split_hosts().map(|(h, _)| h).collect::<Vec<_>>(),
-                    "flashback checkpoints are OFF for this run: at least one process hosts \
-                     more than one executor unit, and a checkpoint forks its process, which \
-                     copies one thread, so this run takes none"
-                );
-                None
-            }
-            (tag, _) => tag.map(str::to_string),
-        };
+        // Every rank creates its own state ring, so the deployment's rings are
+        // checked against `/dev/shm` together, before any rank creates one: a
+        // check per rank cannot see a sibling's ring, which charges no page
+        // until it fills. Decided once, here, like the kill switch: a tag that
+        // is not stamped is a plane no rank opens.
+        let state_arm_tag = state_arm_tag.filter(|_| {
+            deployment_state_rings_fit(config.identity(), plan.workers.len(), no_rings)
+        });
+        // A process that hosts several executor units is armed like any other:
+        // each of its units attaches WITHOUT the fork carrier (`graph_run_worker`,
+        // `plan_shares_its_process`), since a fork would copy one thread and leave
+        // a lock a sibling unit holds held in the child.
         let armed = state_arm_tag.as_deref().and_then(|tag| {
             // Every worker plan carries the SAME `handed_quantum_ns` by
             // construction (multiprocess.rs: it is the min over the full graph),
@@ -12244,11 +12455,7 @@ fn graph_run_supervisor(
         // plus a 40 KiB one) fits with room to spare. A gate that rejects a
         // deployment it could have admitted costs the run its whole capture
         // plane, so the arithmetic has to be the arithmetic.
-        let departure_bytes =
-            cerulion_core::trace_ring::apparent_ring_bytes(DEPARTURE_RING_CAPACITY);
-        let plan_bytes = ring_bytes
-            .saturating_mul(plan.workers.len() as u64)
-            .saturating_add(departure_bytes);
+        let plan_bytes = trace_plan_bytes(plan.workers.len());
         // Written `if !no_rings` rather than `if no_rings { .. } else { .. }` so
         // the stamp below sits in a block whose GOVERNING CONDITION is exactly
         // the flag — which is what makes the structural pin a real pin: any
@@ -17803,19 +18010,19 @@ pub fn render_recorder_json(
         // in which every complete checkpoint part of a stopped node carries
         // the stopped flag, v11 one in which every read site names its
         // writer again at every checkpoint window head and the boundary there
-        // carries the reopen flag, and v12 one in which every fire that
-        // stopped its node is followed by a NODE-STOP record, all five also
-        // every bag this binary writes.
+        // carries the reopen flag, v12 one in which every fire that
+        // stopped its node is followed by a NODE-STOP record, and v13 one in
+        // which every single-frame take is a read record, all six also every
+        // bag this binary writes.
         // A replaying binary that supports a LOWER version
-        // refuses this bag with a clear "recorded by a newer Cerulion, upgrade
-        // to replay" message (rather than mis-decoding it). An absent field =
-        // v1 (back-compat).
+        // refuses this bag (exit 2) rather than mis-decoding it. An absent
+        // field = v1 (back-compat).
         "trace_format": crate::replay_engine::stamp_trace_format(
             coordination,
             // THIS binary's claims, with whether THIS run folds identical runs
             // read from the one switch. The node stops, window heads, stops,
             // identity and consult terms are tested first, so every bag this
-            // binary writes stamps 12 with folding on or off.
+            // binary writes stamps 13 with folding on or off.
             crate::replay_engine::RecorderClaims::of_this_recorder(
                 cerulion_core::read_outcome::fold_enabled(),
             ),
@@ -18534,8 +18741,8 @@ fn report_record_schema_coverage(
         //
         // The SENTENCE stays scoped to what was actually checked — a resolved
         // HASH, not a verified closure. `deps_of` silently drops a dep whose
-        // file is unreadable, and a variable nested field does not fold its
-        // target's hash (recipe 3 folds FIXED-resolved targets only), so a doc
+        // file is unreadable, and an unresolved reference folds only its name
+        // rather than its target's hash, so a doc
         // can ship with a dangling reference while its own hash resolves fine.
         // Claiming closure sufficiency here would be a claim this check cannot
         // support.
@@ -19179,6 +19386,15 @@ fn flashback_switched_off() -> bool {
         ),
         cerulion_core::flashback::PlaneSwitch::Off
     )
+}
+
+#[cfg(unix)]
+fn resolve_window_only_flashback_tap_budget(enabled: bool) -> Option<u64> {
+    if !enabled {
+        return None;
+    }
+    let raw = std::env::var(cerulion_core::flashback::FLASHBACK_TAP_BUDGET_MB_ENV).ok();
+    Some(cerulion_core::flashback::resolve_tap_budget_bytes(raw.as_deref()).0)
 }
 
 /// The run-context artifacts an always-on recorder can be handed.
@@ -21179,6 +21395,56 @@ fn gate_trace_ring(free_bytes: Option<u64>, apparent_bytes: u64) -> TraceRingGat
     }
 }
 
+/// The APPARENT bytes a deployment of `workers` ranks reserves for its
+/// scheduler-trace rings: one full ring per rank plus the supervisor's departure
+/// ring at its own, much smaller, size.
+#[cfg(unix)]
+fn trace_plan_bytes(workers: usize) -> u64 {
+    cerulion_core::trace_ring::apparent_ring_bytes(
+        cerulion_core::trace_ring::default_capacity_records(),
+    )
+    .saturating_mul(workers as u64)
+    .saturating_add(cerulion_core::trace_ring::apparent_ring_bytes(
+        DEPARTURE_RING_CAPACITY,
+    ))
+}
+
+/// PURE: what a deployment of `workers` ranks asks of `/dev/shm`: one state ring
+/// of `state_ring_bytes` per rank, and its trace rings unless `no_rings`.
+#[cfg(unix)]
+fn deployment_shm_ask(workers: usize, state_ring_bytes: u64, no_rings: bool) -> (u64, Option<u64>) {
+    (
+        state_ring_bytes.saturating_mul(workers as u64),
+        (!no_rings).then(|| trace_plan_bytes(workers)),
+    )
+}
+
+/// Whether this deployment's checkpoint state rings fit in `/dev/shm`, one per
+/// rank, beside the trace rings it provisions unless `no_rings`. A refusal is
+/// one loud warn: the run takes no checkpoints and runs normally.
+#[cfg(unix)]
+fn deployment_state_rings_fit(graph: &str, workers: usize, no_rings: bool) -> bool {
+    let (state_bytes, trace_bytes) = deployment_shm_ask(
+        workers,
+        crate::state_arm_attach::state_ring_apparent_bytes(),
+        no_rings,
+    );
+    match crate::state_arm_attach::gate_state_rings(shm_free_bytes(), state_bytes, trace_bytes) {
+        Ok(()) => true,
+        Err(reason) => {
+            tracing::warn!(
+                graph = %graph,
+                workers,
+                error = %reason,
+                "this run cannot provision its checkpoint state rings, so it takes no Flashback \
+                 checkpoints. The graph runs normally. Free space under /dev/shm, or lower \
+                 CERULION_FLASHBACK_STATE_RING_MB"
+            );
+            false
+        }
+    }
+}
+
 /// Read `/dev/shm`'s free bytes, on the one platform where
 /// that path means anything.
 ///
@@ -21188,7 +21454,7 @@ fn gate_trace_ring(free_bytes: Option<u64>, apparent_bytes: u64) -> TraceRingGat
 /// `/dev/shm` mount behind them, so a `statvfs` there describes an unrelated
 /// filesystem (or fails), and either way it is not evidence about the ring.
 #[cfg(all(unix, target_os = "linux"))]
-fn shm_free_bytes() -> Option<u64> {
+pub(crate) fn shm_free_bytes() -> Option<u64> {
     use std::os::unix::ffi::OsStrExt;
     let path = std::ffi::CString::new(std::ffi::OsStr::new("/dev/shm").as_bytes())
         .expect("a literal path contains no interior NUL");
@@ -21211,7 +21477,7 @@ fn shm_free_bytes() -> Option<u64> {
 }
 
 #[cfg(all(unix, not(target_os = "linux")))]
-fn shm_free_bytes() -> Option<u64> {
+pub(crate) fn shm_free_bytes() -> Option<u64> {
     None
 }
 
@@ -22168,6 +22434,19 @@ fn stamp_state_arm_tag(plan: &mut crate::multiprocess::DeploymentPlan, tag: Opti
     }
 }
 
+/// Stamp the supervisor's resolved window-only Flashback tap budget into every
+/// worker plan so workers share the exact provisioning decision (separate from
+/// [`stamp_state_arm_tag`], because `--no-rings` disables the window recorder
+/// even when checkpoints are armed).
+fn stamp_flashback_tap_budget(
+    plan: &mut crate::multiprocess::DeploymentPlan,
+    budget_bytes: Option<u64>,
+) {
+    for w in &mut plan.workers {
+        w.flashback_tap_budget_bytes = budget_bytes;
+    }
+}
+
 /// Stamp the run DIRECTORY into every worker plan, so each
 /// rank can flock its own `worker-<rank>.lock` before READY.
 ///
@@ -22185,6 +22464,41 @@ fn stamp_run_dir(plan: &mut crate::multiprocess::DeploymentPlan, run_dir: Option
 fn stamp_pause_tag(plan: &mut crate::multiprocess::DeploymentPlan, tag: Option<&str>) {
     for w in &mut plan.workers {
         w.pause_tag = tag.map(str::to_string);
+    }
+}
+
+/// Unlinks the owned `/cer_pau_<hex>` SHM name when dropped.
+///
+/// `graph_run`'s single-process live arm hands a `PausableClock` holding a
+/// cloned `Arc<MappedPausePage>` to `TransportManager::init`, which stores it
+/// in a process-global `OnceLock` that never drops on exit. Relying on
+/// `MappedPausePage::drop` alone would leak `/cer_pau_<hex>` on every graceful
+/// exit; this guard unlinks the name deterministically when the run scope ends
+/// while leaving any retained mapping valid.
+#[cfg(unix)]
+struct PausePageNameGuard(Option<Arc<cerulion_core::pause_page::MappedPausePage>>);
+
+#[cfg(unix)]
+impl PausePageNameGuard {
+    fn empty() -> Self {
+        Self(None)
+    }
+
+    fn set(&mut self, page: Arc<cerulion_core::pause_page::MappedPausePage>) {
+        self.0 = Some(page);
+    }
+
+    fn as_ref(&self) -> Option<&Arc<cerulion_core::pause_page::MappedPausePage>> {
+        self.0.as_ref()
+    }
+}
+
+#[cfg(unix)]
+impl Drop for PausePageNameGuard {
+    fn drop(&mut self) {
+        if let Some(page) = &self.0 {
+            page.unlink_name();
+        }
     }
 }
 
@@ -27341,6 +27655,25 @@ process_groups:
         );
     }
 
+    /// A deployment asks for one state ring per rank and, unless `--no-rings`,
+    /// one trace ring per rank plus the departure ring. Three ranks with
+    /// default rings: 3 * 67 174 464 state bytes, and 3 * 42 008 640 + 106 560
+    /// trace bytes.
+    #[cfg(unix)]
+    #[test]
+    fn a_deployment_asks_for_a_state_ring_and_a_trace_ring_per_rank() {
+        assert_eq!(
+            deployment_shm_ask(3, 67_174_464, false),
+            (201_523_392, Some(126_132_480))
+        );
+        assert_eq!(
+            deployment_shm_ask(3, 67_174_464, true),
+            (201_523_392, None),
+            "`--no-rings` provisions no trace ring, so none is charged"
+        );
+        assert_eq!(deployment_shm_ask(1, 7, false), (7, Some(42_115_200)));
+    }
+
     /// The `/dev/shm` gate refuses only on POSITIVE evidence,
     /// and it is pinned on both sides of its boundary.
     #[cfg(unix)]
@@ -31407,17 +31740,18 @@ nodes:
             )
         );
         assert_eq!(
-            v["trace_format"], 12,
+            v["trace_format"], 13,
             "every bag this binary writes carries read-site roles, folds runs, \
              records an empty consult a replay also makes, names the writer and \
              sequence of every frame each read consumed when its batch fits the \
              read stage's window, flags every complete checkpoint part of a stopped \
-             node, names every read site's writer at every checkpoint window head \
-             AND records every stop: a reader below 11 never mirrors the reopen, so \
-             an ungated stage near its rim reports a false read_log_diverged, and \
-             never checks the flags word; a reader below 12 refuses a bag that \
-             holds a stop record as an unknown record kind, and the stamp makes it \
-             refuse one that holds none by its format"
+             node, names every read site's writer at every checkpoint window head, \
+             records every stop AND records every single-frame take: a reader below \
+             11 never mirrors the reopen, so an ungated stage near its rim reports a \
+             false read_log_diverged, and never checks the flags word; a reader below \
+             12 refuses a bag that holds a stop record as an unknown record kind; and \
+             a reader below 13 would replay every take unrecorded, so the stamp makes \
+             each of them refuse the bag by its format"
         );
     }
 
@@ -31429,12 +31763,13 @@ nodes:
     /// Each later term overrides the free-run arm in turn: the role term takes
     /// it to 5, folding to 6, the consult record to 7, read identity to 8,
     /// per-frame batch identity to 9, checkpoint stops to 10, checkpoint
-    /// window heads to 11 and node stops to the 12 asserted here.
+    /// window heads to 11, node stops to 12 and single takes to the 13 asserted
+    /// here.
     /// The test NAME is part of the oracle: it states the number the renderer
     /// stamps.
     #[cfg(unix)]
     #[test]
-    fn a_free_run_recorder_json_stamps_free_run_and_the_node_stops_format() {
+    fn a_free_run_recorder_json_stamps_free_run_and_the_single_take_format() {
         use crate::replay_engine::CoordinationMode;
         let now = Duration::from_nanos(7);
         let v: serde_json::Value = serde_json::from_slice(&render_recorder_json(
@@ -31452,9 +31787,10 @@ nodes:
         // every consumed frame of a batch is named. 10, not 9: every complete
         // checkpoint part of a stopped node carries the stopped flag. 11, not
         // 10: every read site names its writer at every checkpoint window head.
-        // 12, not 11: every stop is a NODE-STOP record (`stamp_trace_format`'s
-        // hand table pins the whole matrix).
-        assert_eq!(v["trace_format"], 12);
+        // 12, not 11: every stop is a NODE-STOP record. 13, not 12: every
+        // single-frame take is a recorded read (`stamp_trace_format`'s hand
+        // table pins the whole matrix).
+        assert_eq!(v["trace_format"], 13);
     }
 
     /// The driver flags render in id order whatever order the nodes arrive in,
@@ -31489,7 +31825,7 @@ nodes:
         let b = render(&backward);
         assert_eq!(a, b, "the node order must not reach the bytes");
         let expected = format!(
-            r#"{{"arch":"{}","cerulion_version":"{}","coordination":"free_run","env_names_left_out":0,"node_external":{{"cam":true,"meter":false}},"node_inputs":{{}},"os":"{}","recorded_at_ns":7,"trace_format":12}}"#,
+            r#"{{"arch":"{}","cerulion_version":"{}","coordination":"free_run","env_names_left_out":0,"node_external":{{"cam":true,"meter":false}},"node_inputs":{{}},"os":"{}","recorded_at_ns":7,"trace_format":13}}"#,
             std::env::consts::ARCH,
             env!("CARGO_PKG_VERSION"),
             std::env::consts::OS,
@@ -38218,6 +38554,252 @@ nodes:
                 }
             }
         }
+    }
+
+    // ─── `sync window`: build-time sync window period advisory at validate ─
+
+    fn sync_window_workspace(yaml: &str) -> (tempfile::TempDir, PathBuf) {
+        let (tmp, graphs_dir) = setup_workspace();
+        let ws_root = graphs_dir.parent().unwrap().to_path_buf();
+        for node_type in ["cam", "imu", "fuse"] {
+            let src = ws_root.join("nodes").join(node_type).join("src");
+            std::fs::create_dir_all(&src).unwrap();
+            std::fs::write(src.join("lib.rs"), "").unwrap();
+            touch_cdylib(&ws_root, node_type, "debug");
+        }
+        std::fs::write(graphs_dir.join("sync_win.yaml"), yaml).unwrap();
+        (tmp, ws_root)
+    }
+
+    fn sync_window_graph_yaml() -> &'static str {
+        r#"prefix: sw
+nodes:
+  - id: cam
+    type: cam
+    outputs:
+      - name: image
+        schema: sensor_msgs/Image
+  - id: imu
+    type: imu
+    outputs:
+      - name: sample
+        schema: sensor_msgs/Imu
+  - id: fuse
+    type: fuse
+    inputs:
+      - name: image
+        source: cam/image
+      - name: imu
+        source: imu/sample
+"#
+    }
+
+    fn sync_window_infos(
+        cam_period_ms: u64,
+        imu_period_ms: u64,
+        fuse_policy: cerulion_core::MacroPolicy,
+    ) -> DeclaredInfos {
+        sync_window_infos_with_backpressure(
+            cam_period_ms,
+            imu_period_ms,
+            fuse_policy,
+            cerulion_core::graph::node::BackpressurePolicy::DropOldest,
+        )
+    }
+
+    /// [`sync_window_infos`] with `backpressure` on both of `fuse`'s trigger
+    /// inputs.
+    fn sync_window_infos_with_backpressure(
+        cam_period_ms: u64,
+        imu_period_ms: u64,
+        fuse_policy: cerulion_core::MacroPolicy,
+        backpressure: cerulion_core::graph::node::BackpressurePolicy,
+    ) -> DeclaredInfos {
+        use cerulion_core::graph::node::{InputMeta, OutputMeta};
+        let trigger_in = |name: &str| InputMeta {
+            name: name.to_string(),
+            schema_hash: 0x5eed,
+            trigger: true,
+            depth: 4,
+            backpressure,
+            expect_within_ms: None,
+            accumulate: false,
+            consume: Default::default(),
+        };
+        DeclaredInfos(vec![
+            (
+                "cam",
+                cerulion_core::NodeInfo::with_meta(
+                    Vec::new(),
+                    vec![OutputMeta::new("image".to_string(), 0x5eed, None)],
+                )
+                .with_policy(cerulion_core::MacroPolicy::Period {
+                    period_ms: cam_period_ms,
+                }),
+            ),
+            (
+                "imu",
+                cerulion_core::NodeInfo::with_meta(
+                    Vec::new(),
+                    vec![OutputMeta::new("sample".to_string(), 0x5eed, None)],
+                )
+                .with_policy(cerulion_core::MacroPolicy::Period {
+                    period_ms: imu_period_ms,
+                }),
+            ),
+            (
+                "fuse",
+                cerulion_core::NodeInfo::with_meta(
+                    vec![trigger_in("image"), trigger_in("imu")],
+                    Vec::new(),
+                )
+                .with_policy(fuse_policy),
+            ),
+        ])
+    }
+
+    #[test]
+    fn graph_validate_warns_when_sync_window_reaches_declared_period() {
+        let _env = unset_target_dir_for_test();
+        let (_tmp, ws_root) = sync_window_workspace(sync_window_graph_yaml());
+
+        // Bounded sync: sync_window_ms = 33 >= slowest period 33 ms.
+        let bounded = sync_window_infos(33, 5, cerulion_core::MacroPolicy::Sync { window_ms: 33 });
+        let report = graph_validate_with_inspector(&ws_root, "sync_win", false, &bounded).unwrap();
+        assert!(
+            report.all_passed(),
+            "sync window warning must remain a non-fatal WARN:\n{report}"
+        );
+        let check = report
+            .checks
+            .iter()
+            .find(|c| c.label == "sync window 'fuse'")
+            .unwrap_or_else(|| panic!("expected sync window check line in:\n{report}"));
+        assert!(check.passed, "check must pass with warning:\n{report}");
+        assert!(
+            check.detail.contains("sync_window_ms = 33")
+                && check.detail.contains("image")
+                && check.detail.contains("33 ms"),
+            "detail must name window, slowest input, and period: {}",
+            check.detail
+        );
+        let warn = check
+            .warning
+            .as_deref()
+            .expect("sync window check must carry a warning");
+        assert!(
+            warn.contains("period - skew") && warn.contains("previous period"),
+            "warning must name the period - skew bound and phase-lock hazard: {warn}"
+        );
+
+        // Unbounded sync over periodic inputs also warns without failing validation.
+        let unbounded = sync_window_infos(33, 33, cerulion_core::MacroPolicy::UnboundedSync);
+        let report_unb =
+            graph_validate_with_inspector(&ws_root, "sync_win", false, &unbounded).unwrap();
+        assert!(
+            report_unb.all_passed(),
+            "unbounded_sync must still pass:\n{report_unb}"
+        );
+        let check_unb = report_unb
+            .checks
+            .iter()
+            .find(|c| c.label == "sync window 'fuse'")
+            .unwrap_or_else(|| {
+                panic!("expected unbounded sync window check line in:\n{report_unb}")
+            });
+        assert!(check_unb.passed);
+        assert!(
+            check_unb.detail.contains("unbounded_sync") && check_unb.detail.contains("33 ms"),
+            "unexpected detail: {}",
+            check_unb.detail
+        );
+        assert!(
+            check_unb
+                .warning
+                .as_deref()
+                .is_some_and(|w| w.contains("period - skew")),
+            "unexpected warning: {:?}",
+            check_unb.warning
+        );
+    }
+
+    #[test]
+    fn graph_validate_emits_no_sync_window_line_when_window_is_safe() {
+        let _env = unset_target_dir_for_test();
+        let (_tmp, ws_root) = sync_window_workspace(sync_window_graph_yaml());
+        let safe = sync_window_infos(33, 5, cerulion_core::MacroPolicy::Sync { window_ms: 15 });
+        let report = graph_validate_with_inspector(&ws_root, "sync_win", false, &safe).unwrap();
+        assert!(report.all_passed(), "safe sync graph must pass:\n{report}");
+        assert!(
+            !report
+                .checks
+                .iter()
+                .any(|c| c.label.starts_with("sync window '")),
+            "safe window 15 < 33 must emit zero sync window check lines:\n{report}"
+        );
+    }
+
+    #[test]
+    fn graph_validate_sync_window_verdict_is_deterministic_across_two_runs() {
+        let _env = unset_target_dir_for_test();
+        let (_tmp, ws_root) = sync_window_workspace(sync_window_graph_yaml());
+        let infos = sync_window_infos(33, 5, cerulion_core::MacroPolicy::Sync { window_ms: 50 });
+        let run1 = graph_validate_with_inspector(&ws_root, "sync_win", false, &infos).unwrap();
+        let run2 = graph_validate_with_inspector(&ws_root, "sync_win", false, &infos).unwrap();
+        let text1 = run1.to_string();
+        let text2 = run2.to_string();
+        assert!(
+            text1.contains("sync window 'fuse': sync_window_ms = 50 >= slowest trigger input 'image' period (33 ms)"),
+            "missing expected hand-written check text:\n{text1}"
+        );
+        assert_eq!(text1, text2, "two validate runs must render identically");
+    }
+
+    #[test]
+    fn graph_validate_reports_the_producer_period_under_a_sample_gate() {
+        let _env = unset_target_dir_for_test();
+        let (_tmp, ws_root) = sync_window_workspace(sync_window_graph_yaml());
+
+        let make_sampled = |window_ms: u64| {
+            sync_window_infos_with_backpressure(
+                30,
+                30,
+                cerulion_core::MacroPolicy::Sync { window_ms },
+                cerulion_core::graph::node::BackpressurePolicy::Sample(31),
+            )
+        };
+
+        // 30 ms streams with sample(31): a dropped frame moves a gate onto a
+        // different producer tick, so the bound stays the 30 ms producer
+        // period. Window 29 is below it and emits no sync-window line.
+        let safe_infos = make_sampled(29);
+        let safe_report =
+            graph_validate_with_inspector(&ws_root, "sync_win", false, &safe_infos).unwrap();
+        assert!(safe_report.all_passed(), "report:\n{safe_report}");
+        assert!(
+            !safe_report
+                .checks
+                .iter()
+                .any(|c| c.label.starts_with("sync window '")),
+            "window 29 < producer period 30 must not warn:\n{safe_report}"
+        );
+
+        // Window 32 reaches the 30 ms producer period and reports 30 ms, not
+        // the 60 ms admitted spacing.
+        let warn_infos = make_sampled(32);
+        let warn_report =
+            graph_validate_with_inspector(&ws_root, "sync_win", false, &warn_infos).unwrap();
+        assert!(warn_report.all_passed(), "report:\n{warn_report}");
+        let check = warn_report
+            .checks
+            .iter()
+            .find(|c| c.label == "sync window 'fuse'")
+            .unwrap_or_else(|| panic!("expected sync window check line in:\n{warn_report}"));
+        assert!(
+            check.detail.contains("sync_window_ms = 32") && check.detail.contains("(30 ms)"),
+            "expected producer period 30 ms in detail, got: {}",
+            check.detail
+        );
     }
 
     /// A graph with no `network:` block gets no `network ingress` line.
@@ -45923,10 +46505,12 @@ mod worker_tests {
             // No credit-backed cross-process `block` edge.
             credit_edges: Vec::new(),
             paced_topic_warnings: Vec::new(),
+            sync_window_period_warnings: Vec::new(),
             // Not recording (every case fails before the ring seam).
             recording_ring: None,
             trace_ring: None,
             state_arm_tag: None,
+            flashback_tap_budget_bytes: None,
             run_dir: None,
             wedge_page: None,
             pause_tag: None,
@@ -47250,10 +47834,12 @@ mod supervisor_tests {
             sibling_consumed_topics: cerulion_core::graph::SiblingConsumedTopics::default(),
             credit_edges: Vec::new(),
             paced_topic_warnings: Vec::new(),
+            sync_window_period_warnings: Vec::new(),
             // Not recording (the stamping tests never touch the ring).
             recording_ring: None,
             trace_ring: None,
             state_arm_tag: None,
+            flashback_tap_budget_bytes: None,
             run_dir: None,
             wedge_page: None,
             pause_tag: None,
@@ -47594,6 +48180,48 @@ mod supervisor_tests {
         assert!(empty.workers.is_empty());
     }
 
+    #[test]
+    fn stamp_flashback_tap_budget_is_independent_of_state_arm_tag_and_additive() {
+        let mut plan = bare_plan();
+        for w in &plan.workers {
+            assert_eq!(w.flashback_tap_budget_bytes, None);
+        }
+
+        // `--no-rings` shape: checkpoints can be armed (`state_arm_tag = Some`),
+        // while the supervisor resolved no window-only tap budget (`None`).
+        // Workers must keep `flashback_tap_budget_bytes = None` so they match
+        // supervisor pre-creation instead of inferring a budget from the arm tag.
+        stamp_state_arm_tag(&mut plan, Some("cer_run_no_rings"));
+        stamp_flashback_tap_budget(&mut plan, None);
+        for w in &plan.workers {
+            assert_eq!(w.state_arm_tag.as_deref(), Some("cer_run_no_rings"));
+            assert_eq!(w.flashback_tap_budget_bytes, None);
+        }
+
+        // Window-only Flashback shape: stamps one shared byte budget into every worker.
+        let budget = 64 * 1024 * 1024;
+        stamp_flashback_tap_budget(&mut plan, Some(budget));
+        for w in &plan.workers {
+            assert_eq!(w.flashback_tap_budget_bytes, Some(budget));
+        }
+
+        // Additive serde contract: round-trips when stamped, and an older plan
+        // JSON without the key deserializes to `None`.
+        let encoded = serde_json::to_string(&plan.workers[0]).expect("serialize");
+        let decoded: crate::multiprocess::WorkerPlan =
+            serde_json::from_str(&encoded).expect("deserialize stamped");
+        assert_eq!(decoded.flashback_tap_budget_bytes, Some(budget));
+
+        let mut value: serde_json::Value = serde_json::from_str(&encoded).expect("json value");
+        value
+            .as_object_mut()
+            .expect("object")
+            .remove("flashback_tap_budget_bytes");
+        let legacy: crate::multiprocess::WorkerPlan =
+            serde_json::from_value(value).expect("deserialize without field");
+        assert_eq!(legacy.flashback_tap_budget_bytes, None);
+    }
+
     /// The new plan field is ADDITIVE in both directions — an OLD
     /// plan file (written before it existed) still deserializes, as an un-armed
     /// worker, and a stamped one round-trips.
@@ -47688,6 +48316,34 @@ mod supervisor_tests {
         assert!(
             MappedPausePage::open_unowned(&tag).is_err(),
             "the owner removes the page"
+        );
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn pause_page_name_guard_unlinks_name_even_when_pausable_clock_retains_arc() {
+        use cerulion_core::clock::Clock;
+        use cerulion_core::pause_page::{pause_tag_for_run, MappedPausePage};
+        let run_id: u128 =
+            0x5ef3_0000_0000_0000_0000_0000_0000_0000 | u128::from(std::process::id());
+        let tag = pause_tag_for_run(run_id);
+
+        let page = create_run_pause_page(run_id, "g", false, true).expect("page");
+        // Simulates `TransportManager::init`'s `OnceLock` retaining a
+        // `PausableClock` (and thus an `Arc<MappedPausePage>`) past run exit.
+        let retained_clock = cerulion_core::PausableClock::new(Arc::clone(&page));
+        let mut guard = PausePageNameGuard::empty();
+        guard.set(page);
+        assert!(MappedPausePage::open_unowned(&tag).is_ok());
+
+        drop(guard);
+
+        let err = MappedPausePage::open_unowned(&tag)
+            .expect_err("guard drop must unlink /cer_pau_ even with a retained PausableClock");
+        assert_eq!(err.kind(), std::io::ErrorKind::NotFound, "{err}");
+        assert!(
+            retained_clock.now_ns() > 0,
+            "retained PausableClock mapping remains valid after name unlink"
         );
     }
 
@@ -47838,6 +48494,136 @@ mod supervisor_tests {
             .workers
             .iter()
             .all(|w| w.paced_topic_warnings.is_empty()));
+    }
+
+    /// `stamp_sync_window_period_warnings` hands each worker the full-graph
+    /// warnings of the Sync nodes in its subgraph, and no others, and the
+    /// stamped list survives plan JSON round-trip with back-compat default.
+    #[test]
+    fn stamp_sync_window_period_warnings_goes_to_the_sync_nodes_worker_once() {
+        use cerulion_core::graph::{SyncWindowKind, SyncWindowPeriodWarning};
+
+        let yaml = r#"
+prefix: swp_mp
+process_groups:
+  producers:
+    - cam
+    - imu
+  fusion:
+    - fuse
+nodes:
+  - id: cam
+    type: cam
+    outputs:
+      - name: image
+        schema: sensor_msgs/Image
+  - id: imu
+    type: imu
+    outputs:
+      - name: sample
+        schema: sensor_msgs/Imu
+  - id: fuse
+    type: fuse
+    inputs:
+      - name: image
+        source: cam/image
+      - name: imu
+        source: imu/sample
+"#;
+        let config = cerulion_core::graph::parse_graph(yaml).unwrap();
+        let trigger_in = |name: &str| cerulion_core::graph::node::InputMeta {
+            name: name.to_string(),
+            schema_hash: 0x5eed,
+            trigger: true,
+            depth: 4,
+            backpressure: cerulion_core::graph::node::BackpressurePolicy::DropOldest,
+            expect_within_ms: None,
+            accumulate: false,
+            consume: Default::default(),
+        };
+        let mut infos: indexmap::IndexMap<String, cerulion_core::NodeInfo> =
+            indexmap::IndexMap::new();
+        infos.insert(
+            "cam".to_string(),
+            cerulion_core::NodeInfo::from_names(vec![], vec!["image".to_string()])
+                .with_policy(cerulion_core::MacroPolicy::Period { period_ms: 33 }),
+        );
+        infos.insert(
+            "imu".to_string(),
+            cerulion_core::NodeInfo::from_names(vec![], vec!["sample".to_string()])
+                .with_policy(cerulion_core::MacroPolicy::Period { period_ms: 5 }),
+        );
+        infos.insert(
+            "fuse".to_string(),
+            cerulion_core::NodeInfo::with_meta(
+                vec![trigger_in("image"), trigger_in("imu")],
+                Vec::new(),
+            )
+            .with_policy(cerulion_core::MacroPolicy::Sync { window_ms: 33 }),
+        );
+        let topo = cerulion_core::graph::GraphTopology::build(&config, &infos).unwrap();
+        let full_warnings = cerulion_core::graph::check_sync_window_periods(&config, &topo, &infos);
+        let expected = SyncWindowPeriodWarning {
+            node_id: "fuse".to_string(),
+            kind: SyncWindowKind::Bounded { window_ms: 33 },
+            slowest_input: "image".to_string(),
+            slowest_period_ms: 33,
+        };
+        assert_eq!(full_warnings, vec![expected.clone()]);
+
+        let mut plan = bare_plan();
+        plan.workers[0].subgraph.nodes = vec![config.nodes[0].clone(), config.nodes[1].clone()];
+        plan.workers[1].subgraph.nodes = vec![config.nodes[2].clone()];
+        stamp_sync_window_period_warnings(&mut plan, &full_warnings);
+
+        assert!(
+            plan.workers[0].sync_window_period_warnings.is_empty(),
+            "producer worker must receive zero sync-window warnings"
+        );
+        assert_eq!(
+            plan.workers[1].sync_window_period_warnings,
+            vec![expected.clone()],
+            "fusion worker must receive the Sync node's warning once"
+        );
+
+        let json = serde_json::to_string(&plan.workers[1]).expect("serialize worker plan");
+        let back: WorkerPlan = serde_json::from_str(&json).expect("deserialize worker plan");
+        assert_eq!(
+            back.sync_window_period_warnings,
+            plan.workers[1].sync_window_period_warnings
+        );
+
+        // Old plan files without `sync_window_period_warnings` deserialize empty.
+        let mut raw_value: serde_json::Value = serde_json::from_str(&json).unwrap();
+        raw_value
+            .as_object_mut()
+            .unwrap()
+            .remove("sync_window_period_warnings");
+        let back_compat: WorkerPlan = serde_json::from_value(raw_value).unwrap();
+        assert!(back_compat.sync_window_period_warnings.is_empty());
+
+        // Unknown fields inside `SyncWindowPeriodWarning` are refused.
+        let bad_warning = serde_json::json!({
+            "node_id": "fuse",
+            "kind": { "Bounded": { "window_ms": 33 } },
+            "slowest_input": "image",
+            "slowest_period_ms": 33,
+            "bogus": true
+        });
+        assert!(serde_json::from_value::<SyncWindowPeriodWarning>(bad_warning).is_err());
+
+        // A warning for a node in neither worker stamps nothing on either.
+        let other = SyncWindowPeriodWarning {
+            node_id: "elsewhere".to_string(),
+            kind: SyncWindowKind::Unbounded,
+            slowest_input: "image".to_string(),
+            slowest_period_ms: 33,
+        };
+        stamp_sync_window_period_warnings(&mut plan, &[other]);
+        assert!(plan
+            .workers
+            .iter()
+            .all(|w| w.sync_window_period_warnings.is_empty()));
     }
 
     /// The ONE-RECIPE depth cross-check accepts an agreeing pair

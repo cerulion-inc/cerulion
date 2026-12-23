@@ -63,69 +63,19 @@
 //!
 //! # The regime, and why "not spammy" is inherited rather than rebuilt
 //!
-//! Every anti-spam rule already lives in
+//! The monitor emits a single raise when it confirms a stall and a clear
+//! when the topic recovers. A continuous stall never re-arms on a timer.
+//! The last frozen baseline still qualifies a recovered topic for stall
+//! detection while the monitor learns its rate again.
+//!
 //! [`FlashbackTriggerGate`](cerulion_core::flashback::trigger::FlashbackTriggerGate)
-//! and is already oracle-tested there. This module's whole contribution to it is
-//! choosing the SUBJECT — the regime key — and calling `recover` on the clearing
-//! edge. With those two right, the behaviour falls out:
-//!
-//! * a topic stalls ⇒ ONE capture; it stays stalled ⇒ nothing further is asked
-//!   for at all;
-//! * it recovers ⇒ the regime closes;
-//! * it stalls AGAIN ⇒ a new regime, a new capture;
-//! * three topics stall together ⇒ the first captures and the rest COALESCE into
-//!   that same bag as extra causes. One incident, one bag.
-//!
-//! **TWO layers do that suppressing, and which one does the work here is worth
-//! stating, because the first version of this module got it backwards.** The
-//! engine's own raise is a ONE-SHOT — `ConditionTracker` reports a transition and
-//! then nothing until the condition CLEARS — so on a steadily-stalled topic no
-//! second request is ever constructed and the gate is never asked. MEASURED: a
-//! stall driven for six further sampling passes yields exactly one
-//! `TriggerDecision` and `TriggerStats::requests == 1`. The gate's per-cause
-//! latch is therefore the SECOND line, and what it covers is the shape the
-//! engine cannot see — a duplicate observer, or a raise whose clearing edge never
-//! reached the gate. Both layers are load-bearing and neither is redundant, but a
-//! reader tracing "why did this not spam" will find the answer in the engine, not
-//! in the latch. Its practical consequence is that `recover` normally reports
-//! `Some(0)`: the regime was genuinely open, and it swallowed nothing because
-//! nothing was re-asked.
-//!
-//! A monitor verdict is the one trigger kind with a recovery EDGE
-//! ([`TriggerKind::has_recovery_edge`]), which is why its regime is deliberately
-//! not RE-ARMED by the refractory floor: a permanently bad monitor must not
-//! capture once a minute forever, and its clearing edge is the real signal that
-//! the next occurrence is news.
-//!
-//! **That is not the same as being exempt from the floor, and the distinction is
-//! MEASURED rather than assumed.** The floor is stamped at CAPTURE time and
-//! deliberately SURVIVES a recovery (the gate's own flapper rule), so a topic
-//! that heals and re-stalls INSIDE
-//! [`DEFAULT_FLASHBACK_REFRACTORY_MS`](cerulion_core::flashback::trigger::DEFAULT_FLASHBACK_REFRACTORY_MS)
-//! is refused as `Refractory` — with the retry time — rather than captured. That
-//! is the behaviour a bag-per-oscillation would otherwise produce, and it is what
-//! `a_flapper_re_firing_inside_the_refractory_floor_is_refused_and_told_when_to_retry`
-//! pins; its twin waits the floor out and captures. Both sides of that boundary
-//! are asserted, because either alone reads as the other's bug.
-//!
-//! **The re-arm IS immediate, and the spam bound is the floor rather than a
-//! learning delay.** This used to say the opposite, and the opposite
-//! was a bug: the wipe discards the RATE baseline on any clear, and the stall
-//! gate read that same baseline, so a recovered topic was `stalled`-ineligible
-//! until it re-learned — which a topic that never recovered (a publisher that
-//! DIED, whose absent rate is itself what cleared the deviation) could not do at
-//! all. The engine now keeps the LAST FROZEN baseline as its stall basis, so
-//! eligibility survives the clear and a death reaching this module is a
-//! transition like any other. Nothing here changed to make that true; what
-//! changed is that the transition now arrives.
-//!
-//! What bounds the spam is therefore stated where it actually lives: the
-//! engine's raise is a ONE-SHOT (a steadily-stalled topic constructs no second
-//! request at all), the gate's refractory floor is stamped at CAPTURE time and
-//! deliberately survives a recovery, and the rolling-hour cap is above both. A
-//! topic that heals and immediately re-stalls now REACHES the gate and is
-//! refused `Refractory` with a retry time — which is a bounded, attributable
-//! answer, where the old behaviour was to never ask.
+//! coalesces causes into an active capture. Otherwise, even after recovery,
+//! the same cause cannot start another capture inside the
+//! [refractory floor](cerulion_core::flashback::trigger::DEFAULT_FLASHBACK_REFRACTORY_MS).
+//! For a new stall refused on that ground, the recorder keeps one deadline
+//! per subject and submits the original verdict once more when due. It
+//! processes clears first, so a recovery on the same pass cancels the retry.
+//! The gate still decides whether to start, extend or refuse a capture.
 //!
 //! # Two clock domains, named
 //!
@@ -135,26 +85,61 @@
 //! used consistently inside its own subsystem and neither is ever compared to the
 //! other.
 //!
-//! # What is deliberately NOT here
+//! # Capture settings
 //!
-//! No new CLI flag, YAML key or env var. `CERULION_FLASHBACK=off` already kills
-//! the plane and therefore this trigger; `CERULION_FLASHBACK_MAX_PER_HOUR`
-//! already throttles it; `CERULION_TOPIC_LIVENESS=off` already disables the
-//! record book, and an operator who turned liveness off getting no verdicts is
-//! the same answer the desk gives.
+//! Stall exclusions apply to automatic stall capture requests only. They do
+//! not change liveness observations or window retention.
+//!
+//! `CERULION_FLASHBACK=off` disables the capture plane.
+//! `CERULION_FLASHBACK_MAX_PER_HOUR` caps automatic captures.
+//! `CERULION_TOPIC_LIVENESS=off` disables the record book and its verdicts.
 
-use std::collections::BTreeSet;
+use std::collections::{BTreeMap, BTreeSet};
+use std::ffi::OsStr;
 use std::sync::Arc;
 
 use cerulion_core::flashback::switch::{TriggerPosture, TriggerSwitch};
 use cerulion_core::flashback::trigger::{CaptureRequest, TriggerKind};
 use cerulion_core::monitor::{
-    Alert, MonitorEngine, MonitorRow, MonitorSample, MONITOR_SAMPLE_INTERVAL_NS,
+    Alert, MonitorCondition, MonitorEngine, MonitorRow, MonitorSample, MONITOR_SAMPLE_INTERVAL_NS,
 };
 use cerulion_core::transport::liveness::{
     read_liveness, DrainObservation, TopicLiveness, TopicLivenessObserver,
 };
 use cerulion_core::transport::TransportManager;
+
+pub(crate) const FLASHBACK_STALL_EXCLUDE_TOPICS_ENV: &str =
+    "CERULION_FLASHBACK_STALL_EXCLUDE_TOPICS";
+
+pub(crate) fn parse_stall_exclusions(raw: Option<&OsStr>) -> BTreeSet<String> {
+    let Some(raw) = raw else {
+        return BTreeSet::new();
+    };
+    let Some(raw) = raw.to_str() else {
+        tracing::warn!(
+            env = FLASHBACK_STALL_EXCLUDE_TOPICS_ENV,
+            "flashback: ignoring stall exclusions because the list is not valid UTF-8"
+        );
+        return BTreeSet::new();
+    };
+    let mut topics = BTreeSet::new();
+    for topic in raw
+        .split(',')
+        .map(str::trim)
+        .filter(|topic| !topic.is_empty())
+    {
+        if topic.contains('*') {
+            tracing::warn!(
+                env = FLASHBACK_STALL_EXCLUDE_TOPICS_ENV,
+                topic,
+                "flashback: ignoring a stall exclusion; use an exact topic name"
+            );
+        } else {
+            topics.insert(topic.to_owned());
+        }
+    }
+    topics
+}
 
 /// The trigger kind everything this module mints belongs to.
 ///
@@ -165,6 +150,41 @@ use cerulion_core::transport::TransportManager;
 /// kind fails silently — it finds no regime, returns `None`, and leaves the real
 /// one open forever, swallowing every later occurrence.
 pub const VERDICT_KIND: TriggerKind = TriggerKind::MonitorVerdict;
+
+#[derive(Default)]
+pub(crate) struct StallRetries {
+    by_subject: BTreeMap<String, (u64, String)>,
+    next_check_ns: Option<u64>,
+}
+
+impl StallRetries {
+    pub(crate) fn defer(&mut self, request: CaptureRequest, retry_at_ns: u64, raised_at_ms: u64) {
+        let detail = format!("At monitor time {raised_at_ms} ms: {}", request.detail);
+        self.by_subject
+            .insert(request.subject, (retry_at_ns, detail));
+        self.next_check_ns = Some(
+            self.next_check_ns
+                .map_or(retry_at_ns, |t| t.min(retry_at_ns)),
+        );
+    }
+
+    pub(crate) fn cancel(&mut self, subject: &str) {
+        self.by_subject.remove(subject);
+    }
+
+    pub(crate) fn take_due(&mut self, now_ns: u64) -> Vec<CaptureRequest> {
+        if self.next_check_ns.is_none_or(|t| now_ns < t) {
+            return Vec::new();
+        }
+        let due = self
+            .by_subject
+            .extract_if(.., |_, (at, _)| *at <= now_ns)
+            .map(|(subject, (_, detail))| CaptureRequest::monitor_verdict(subject, detail))
+            .collect();
+        self.next_check_ns = self.by_subject.values().map(|(at, _)| *at).min();
+        due
+    }
+}
 
 /// What one confirmed monitor transition asks the recorder to do.
 ///
@@ -332,7 +352,8 @@ pub struct VerdictObserver {
     actions: u64,
     /// This robot's per-condition POSTURE (decisions 110-B + 112-G).
     posture: TriggerPosture,
-    /// Captures WITHHELD by that posture, ever. Unconditional; nothing resets it.
+    stall_exclusions: BTreeSet<String>,
+    /// Captures withheld by the trigger switches or stall exclusions.
     ///
     /// Its own counter rather than a share of `actions`, because a robot whose
     /// `silent` rows are firing steadily and being withheld reads, on every other
@@ -357,6 +378,14 @@ impl VerdictObserver {
     /// here; a test hands one built by hand, which is what keeps the posture arms
     /// free of `set_var` and therefore parallel-safe.
     pub fn with_posture(manager: Arc<TransportManager>, posture: TriggerPosture) -> Self {
+        Self::with_stall_exclusions(manager, posture, BTreeSet::new())
+    }
+
+    pub(crate) fn with_stall_exclusions(
+        manager: Arc<TransportManager>,
+        posture: TriggerPosture,
+        stall_exclusions: BTreeSet<String>,
+    ) -> Self {
         Self {
             liveness: TopicLivenessObserver::new(Arc::clone(&manager)),
             manager,
@@ -366,6 +395,7 @@ impl VerdictObserver {
             passes: 0,
             actions: 0,
             posture,
+            stall_exclusions,
             withheld: 0,
         }
     }
@@ -469,6 +499,14 @@ impl VerdictObserver {
     where
         I: IntoIterator<Item = &'a str>,
     {
+        self.sample_with(topics, |_, action| action)
+    }
+
+    pub(crate) fn sample_with<'a, T>(
+        &mut self,
+        topics: impl IntoIterator<Item = &'a str>,
+        map: impl Fn(&Alert, VerdictAction) -> T,
+    ) -> Vec<T> {
         // ONE clock read for the whole pass: the throttle, the liveness ages and
         // the engine's sample stamps must all be dated from the SAME instant, or a
         // row's age and the span its confirmation is measured over disagree.
@@ -489,7 +527,7 @@ impl VerdictObserver {
                 MonitorSample::new(topic, None, now_ns, liveness, true)
             })
             .collect();
-        self.observe_samples(&samples, now_ns)
+        self.observe_samples_with(&samples, now_ns, map)
     }
 
     /// Run ONE engine pass over samples the caller already holds.
@@ -517,6 +555,15 @@ impl VerdictObserver {
         samples: &[MonitorSample],
         now_ns: u64,
     ) -> Vec<VerdictAction> {
+        self.observe_samples_with(samples, now_ns, |_, action| action)
+    }
+
+    fn observe_samples_with<T>(
+        &mut self,
+        samples: &[MonitorSample],
+        now_ns: u64,
+        map: impl Fn(&Alert, VerdictAction) -> T,
+    ) -> Vec<T> {
         if !self.due_at(now_ns) {
             return Vec::new();
         }
@@ -525,10 +572,16 @@ impl VerdictObserver {
         let mut actions = Vec::new();
         for sample in samples {
             for alert in self.engine.observe(sample) {
-                match admit_action(&alert, self.posture) {
-                    Some(action) => actions.push(action),
-                    // WITHHELD by this robot's posture. Counted, never silent —
-                    // see the field.
+                let stall_excluded = alert.condition == MonitorCondition::Stalled
+                    && alert.cleared_at_ms.is_none()
+                    && self.stall_exclusions.contains(&alert.topic);
+                let action = if stall_excluded {
+                    None
+                } else {
+                    admit_action(&alert, self.posture)
+                };
+                match action {
+                    Some(action) => actions.push(map(&alert, action)),
                     None => self.withheld += 1,
                 }
             }
@@ -542,7 +595,7 @@ impl VerdictObserver {
         self.posture
     }
 
-    /// Captures withheld by the posture since this observer opened. Never reset.
+    /// Captures withheld by trigger switches or stall exclusions since this observer opened.
     pub fn withheld(&self) -> u64 {
         self.withheld
     }
@@ -613,6 +666,21 @@ mod tests {
     use cerulion_core::flashback::channel::MAX_FLASHBACK_SUBJECT_LEN;
     use cerulion_core::monitor::MonitorCondition;
     use cerulion_core::LivenessState;
+
+    #[test]
+    #[tracing_test::traced_test]
+    fn stall_exclusions_accept_only_exact_names() {
+        use std::os::unix::ffi::OsStrExt;
+
+        assert!(parse_stall_exclusions(None).is_empty());
+        assert!(parse_stall_exclusions(Some(OsStr::from_bytes(b"/camera/\xff"))).is_empty());
+        assert!(logs_contain("the list is not valid UTF-8"));
+        assert_eq!(
+            parse_stall_exclusions(Some(OsStr::new(" /cam/a, ,*, /cam/*,/cam/a,/cam/b "))),
+            BTreeSet::from(["/cam/a".to_owned(), "/cam/b".to_owned()])
+        );
+        assert!(logs_contain("use an exact topic name"));
+    }
 
     /// A RAISED alert, hand-built — the engine's own shape, minted here so these
     /// arms are oracles rather than a re-run of the engine's tests.

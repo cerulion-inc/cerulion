@@ -275,59 +275,25 @@ fn dispatch(cli: Cli, switch: &network_switch::SwitchEnv) -> ExitCode {
     // because both bridges have the same destination semantics.
     let _ = cerulion_core::iceoryx_logger::install_iceoryx2_tracing_bridge();
 
-    // The first-need runtime login gate. Every
-    // identity-needing command runs under a logged-in-ever account — the gate
-    // reads LOCAL state (microseconds; zero network on the proceed path) and, on
-    // a machine that has never signed in, either runs the device-code flow
-    // inline (at a terminal) or refuses at once (anywhere else). The gate is on
+    // The first-need runtime login gate. Every command that calls the Cerulion
+    // account service or authenticates to a remote robot runs under a
+    // logged-in-ever account (`command_needs_identity` / `VerbFamily::needs_identity`).
+    // Local and offline verbs do not enter this gate. The gate reads LOCAL state
+    // (microseconds; zero network on the proceed path) and, on a machine that has
+    // never signed in, either runs the device-code flow inline (at a terminal) or
+    // refuses at once naming the account service (anywhere else). The gate is on
     // in every build, released or built from source; the one escape is this
     // repository's own runs, which set `CERULION_LOGIN_GATE=off` (see
-    // `login_cmd` and `docs/internals/cli.md`). Internal
-    // subprocess verbs (bagd, already dispatched above; `graph
-    // run-worker`/`run-gateway`, spawned by a gated parent) and `login` itself
-    // are exempt (`command_needs_identity`). The prompt/refusal rides stderr so
-    // it never pollutes a command's stdout.
+    // `login_cmd` and `docs/internals/cli.md`). The prompt/refusal rides stderr
+    // so it never pollutes a command's stdout.
     //
-    // A REMOVED verb needs no intercept here. `cerulion replay` must not be
-    // blocked on a device-code prompt before the user learns it is gone, and
-    // with no variant declared for it that refusal
-    // comes EARLIER (clap rejects it while parsing) and on every
-    // platform, so the property holds without any code here.
+    // A REMOVED verb needs no intercept here. `cerulion replay` is rejected by
+    // clap while parsing before dispatch.
     //
-    // A malformed resim invocation is answered
-    // here, ABOVE the login gate, for the same reason the removed `replay` verb
-    // is — you do not have to prove who you are to be told your command line is
-    // wrong. `bag play` is identity-gated (`command_needs_identity` exempts only
-    // `login`, `completions`, `clean` and the two internal `graph run-worker` /
-    // `run-gateway` subprocess verbs), and on a never-signed-in machine
-    // `ensure_login_gate` runs the DEVICE-CODE FLOW inline, so `cerulion bag
-    // play b.mcap --verify` would open a browser prompt and exit 7 (auth)
-    // instead of exit 2 (usage), never reaching the refusal that would have
-    // named `--resim`.
-    //
-    // Only the VALIDATION is hoisted, never the run: `resolve_play_mode` is a
-    // pure function of the parsed flags (no I/O, no transport, no bag read), so
-    // it is safe above the gate. A WELL-FORMED resim still falls through to the
-    // gate and authenticates before a single node executes — re-execution is a
-    // runtime verb and stays gated.
-    //
-    // The cost is that `resolve_play_mode` runs twice on the happy path. It is
-    // pure and total, so the second call is the same answer for free; the
-    // alternative (threading the resolved mode down) would put the gate INSIDE
-    // the resim path and make the ordering an implementation detail rather than
-    // a visible property of `main`.
-    //
-    // The refusal is hoisted for EVERY `bag play`, not
-    // only the resim family. `--duration` is legal on BOTH halves, so a
-    // malformed one (`--duration -1`) on the playback half fell through to the
-    // generic dispatch and exited 1 — while the identical mistake on
-    // `--start-offset` exited 2, because that flag puts the invocation in the
-    // family. A malformed VALUE is a usage error on both halves, and on this
-    // surface 1 means "your code diverged": a CI job cannot be left to tell a
-    // typo from a regression by reading stderr. `resolve_play_mode` is pure and
-    // total and answers `Ok(Playback)` for every well-formed playback
-    // invocation, so widening the gate refuses nothing it did not refuse
-    // before — it only changes which CODE the refusal spends.
+    // A malformed `bag play` / resim invocation is answered here, before
+    // dispatch, so usage errors always exit 2 (distinct from exit 1 for data
+    // divergence) across both playback and re-execution forms. `resolve_play_mode`
+    // is a pure function of the parsed flags (no I/O, no transport, no bag read).
     if let Commands::Bag { action } = &cli.command {
         if let Some(refusal) = resim_usage_refusal(action) {
             eprintln!("Error: {refusal}");
@@ -446,6 +412,7 @@ fn cli_error_exit_code(err: &cerulion_cli_engine::error::CliError) -> u8 {
     use cerulion_cli_engine::error::{CliError, EXIT_NODE_FATAL};
     match err {
         CliError::AmbiguousTopic(_) => 2,
+        CliError::AuthRequired(_) => cerulion_cli_engine::login_cmd::EXIT_AUTH_REQUIRED,
         CliError::NodeFatal { .. }
         | CliError::WorkerNodeFatal { .. }
         | CliError::WorkerNodeFatalAnnounced => EXIT_NODE_FATAL,
@@ -538,6 +505,7 @@ fn play_flags_of(action: &BagAction) -> Option<cerulion_cli_engine::resim_cmd::P
         allow_param_change,
         record_out,
         feed_index_budget,
+        verifier_record_budget,
         ..
     } = action
     else {
@@ -558,6 +526,7 @@ fn play_flags_of(action: &BagAction) -> Option<cerulion_cli_engine::resim_cmd::P
         allow_param_change: *allow_param_change,
         record_out: record_out.clone(),
         feed_index_budget: *feed_index_budget,
+        verifier_record_budget: *verifier_record_budget,
     })
 }
 
@@ -592,6 +561,7 @@ fn is_resim_family(action: &BagAction) -> bool {
             allow_param_change,
             record_out,
             feed_index_budget,
+            verifier_record_budget,
             ..
         } => {
             // The two BOTH-HALVES flags are deliberately ABSENT
@@ -625,10 +595,14 @@ fn is_resim_family(action: &BagAction) -> bool {
                 || *allow_param_change
                 || record_out.is_some()
                 || feed_index_budget.is_some()
+                || verifier_record_budget.is_some()
         }
         // `bag migrate` REWRITES a bag rather than executing one — no
         // resim flags exist on it, so it can never be a resim-surface misuse.
-        BagAction::Info { .. } | BagAction::Record { .. } | BagAction::Migrate { .. } => false,
+        BagAction::Info { .. }
+        | BagAction::Record { .. }
+        | BagAction::Migrate { .. }
+        | BagAction::Slice { .. } => false,
     }
 }
 
@@ -701,6 +675,7 @@ fn run_bag(action: BagAction) -> CliResult<()> {
             allow_param_change,
             record_out,
             feed_index_budget,
+            verifier_record_budget,
         } => {
             // A `--resim` invocation never reaches here — `main`
             // intercepts it for the 0–6 exit contract. What DOES reach here is
@@ -721,6 +696,7 @@ fn run_bag(action: BagAction) -> CliResult<()> {
                     allow_param_change,
                     record_out,
                     feed_index_budget,
+                    verifier_record_budget,
                 },
             )
             .map_err(cerulion_cli_engine::error::CliError::Validation)?;
@@ -773,6 +749,7 @@ fn run_bag(action: BagAction) -> CliResult<()> {
             duration,
             schema_wait_ms,
             run,
+            compression,
         } => {
             let started = std::time::Instant::now();
             let running = setup_ctrlc_handler().inspect_err(|_| {
@@ -813,6 +790,14 @@ fn run_bag(action: BagAction) -> CliResult<()> {
                     // text into the bag. Outside one, the bag still records
                     // exactly as before.
                     schemas_dir: discover_workspace().ok().map(|w| w.schemas_dir),
+                    compression: match compression {
+                        cli::BagCompressionArg::None => {
+                            cerulion_cli_engine::bag_slice::ChunkCompression::None
+                        }
+                        cli::BagCompressionArg::Zstd => {
+                            cerulion_cli_engine::bag_slice::ChunkCompression::zstd_default()
+                        }
+                    },
                 },
                 running,
                 &mut out,
@@ -857,10 +842,15 @@ fn run_bag(action: BagAction) -> CliResult<()> {
             use cerulion_cli_engine::bag_migrate;
             use std::io::IsTerminal as _;
 
+            // Workspace-OPTIONAL, as for `bag play`: inside one, its
+            // `schemas/` folder finds the definition of a custom type that a
+            // recording made with the earlier schema hash does not carry.
+            let schemas_dir = discover_workspace().ok().map(|w| w.schemas_dir);
             let opts = bag_migrate::MigrateOptions {
                 out: out_path,
                 dry_run,
                 assume_yes: yes,
+                schemas_dir,
             };
             let is_tty = std::io::stdin().is_terminal();
             let mut confirm =
@@ -887,6 +877,30 @@ fn run_bag(action: BagAction) -> CliResult<()> {
                     println!("\naborted — nothing written.");
                 }
             }
+            std::io::stdout().flush()?;
+            Ok(())
+        }
+        BagAction::Slice {
+            input,
+            output,
+            t0,
+            t1,
+            topics,
+            compression,
+        } => {
+            use cerulion_cli_engine::bag_slice;
+
+            let opts = bag_slice::SliceOptions {
+                t0,
+                t1,
+                topics,
+                compression: compression.map(|c| match c {
+                    cli::BagCompressionArg::None => bag_slice::ChunkCompression::None,
+                    cli::BagCompressionArg::Zstd => bag_slice::ChunkCompression::zstd_default(),
+                }),
+            };
+            let report = bag_slice::bag_slice(&input, &output, &opts)?;
+            print!("{}", bag_slice::render_slice_summary(&report));
             std::io::stdout().flush()?;
             Ok(())
         }
@@ -1073,8 +1087,10 @@ fn ros2_exit_code(
     if let Some(notice) = ros2_cmd::delivery_notice(&plan) {
         eprintln!("{notice}");
     }
-    // exec() returns ONLY on failure — on success this process IS ros2 now.
-    let err = ros2_cmd::exec_ros2(&plan);
+    let err = match ros2_cmd::run_ros2(&plan) {
+        Ok(code) => return ExitCode::from(code),
+        Err(err) => err,
+    };
     let code = ros2_cmd::classify(&err);
     if code == ros2_cmd::EXIT_ROS2_NOT_FOUND {
         eprintln!(
@@ -1363,12 +1379,19 @@ fn run(cli: Cli) -> CliResult<()> {
                             _ => None,
                         });
                     // Computed before `resolved_policy` moves into the engine call.
-                    let build_note = node_create_build_note(
-                        &node_type,
-                        resolved_policy.as_ref(),
-                        trigger_name.is_some(),
-                        raw_ffi,
-                    );
+                    // Python nodes always require an explicit policy and all
+                    // sync inputs up front, so they build as written without a
+                    // Rust `#[input(trigger)]` build note.
+                    let build_note = if matches!(lang, NodeLanguage::Python) {
+                        None
+                    } else {
+                        node_create_build_note(
+                            &node_type,
+                            resolved_policy.as_ref(),
+                            trigger_name.is_some(),
+                            raw_ffi,
+                        )
+                    };
                     let options = node_cmd::NodeCreateOptions {
                         outputs,
                         inputs: combined_inputs,
@@ -1403,6 +1426,7 @@ fn run(cli: Cli) -> CliResult<()> {
                     trigger_input,
                     output,
                     policy,
+                    no_trigger,
                 } => {
                     // Same raw-vec length check as Create. With
                     // `num_args = 2` on the args, each valid invocation
@@ -1434,17 +1458,18 @@ fn run(cli: Cli) -> CliResult<()> {
                     // ambiguous/unknown names error with the node
                     // source untouched. The engine re-resolves as the
                     // enforcement backstop (idempotent, free).
+                    let python = ws.nodes_dir.join(&node_type).join("node.py").is_file();
                     let regular_inputs: Vec<(String, String)> = if input.is_empty() {
                         vec![]
                     } else {
                         let (schema, name) = parse_port_args(&input);
-                        vec![(resolve_and_report(&ws.schemas_dir, &schema, true)?, name)]
+                        vec![(resolve_and_report(&ws.schemas_dir, &schema, !python)?, name)]
                     };
                     let trigger_inputs: Vec<(String, String)> = if trigger_input.is_empty() {
                         vec![]
                     } else {
                         let (schema, name) = parse_port_args(&trigger_input);
-                        vec![(resolve_and_report(&ws.schemas_dir, &schema, true)?, name)]
+                        vec![(resolve_and_report(&ws.schemas_dir, &schema, !python)?, name)]
                     };
                     let explicit_policy = match policy.as_deref() {
                         Some(spec) => Some(parse_policy_spec(spec)?),
@@ -1484,6 +1509,47 @@ fn run(cli: Cli) -> CliResult<()> {
                         }
                         (None, None) => None,
                     };
+                    let outputs: Vec<(String, String)> = if output.is_empty() {
+                        vec![]
+                    } else {
+                        let (schema, name) = parse_port_args(&output);
+                        vec![(resolve_and_report(&ws.schemas_dir, &schema, !python)?, name)]
+                    };
+                    let python_policy = match effective_policy.as_ref() {
+                        Some(spec) => node_cmd::PythonPolicyEdit::Set(spec),
+                        None if no_trigger => node_cmd::PythonPolicyEdit::ClearTrigger,
+                        None => node_cmd::PythonPolicyEdit::Keep,
+                    };
+                    let inputs = trigger_inputs
+                        .iter()
+                        .chain(&regular_inputs)
+                        .cloned()
+                        .collect::<Vec<_>>();
+                    if let Some(changed) = node_cmd::node_modify_python(
+                        &ws.nodes_dir,
+                        &node_type,
+                        node_cmd::PythonNodeEdit {
+                            inputs: &inputs,
+                            outputs: &outputs,
+                            policy: python_policy,
+                        },
+                    )? {
+                        if changed {
+                            println!("Modified Python node '{}'", node_type);
+                        } else if !inputs.is_empty()
+                            || !outputs.is_empty()
+                            || policy.is_some()
+                            || no_trigger
+                        {
+                            println!("Python node '{}' is unchanged", node_type);
+                        }
+                        return Ok(());
+                    }
+                    if no_trigger {
+                        return Err(cerulion_cli_engine::error::CliError::Validation(
+                            "--no-trigger applies to Python nodes".to_string(),
+                        ));
+                    }
                     // For `data_trigger=NAME` the named input must be
                     // declared somewhere reachable: this call (`-i` /
                     // `-T`) or a prior modify.
@@ -1509,15 +1575,12 @@ fn run(cli: Cli) -> CliResult<()> {
                             }
                         }
                     }
-                    if !output.is_empty() {
-                        let (schema, name) = parse_port_args(&output);
-                        // Same resolve-and-report as the input arms.
-                        let schema = resolve_and_report(&ws.schemas_dir, &schema, true)?;
+                    for (schema, name) in &outputs {
                         node_cmd::node_modify_add_port(
                             &ws.nodes_dir,
                             &node_type,
-                            &name,
-                            Some(&schema),
+                            name,
+                            Some(schema),
                             true,
                             false,
                         )?;
@@ -3198,7 +3261,9 @@ fn map_levels_partition_result(partition_error: Option<String>) -> CliResult<()>
 /// removed; the state-file half stays a bounded read; and the report closes
 /// by saying nothing was removed.
 fn clean_iceoryx2_state(mode: SweepMode) -> CliResult<()> {
-    let (result, converged) = clean_dead_nodes(mode);
+    let (result, default_converged) = clean_dead_nodes(mode);
+    let resim_converged = clean_resim_slots(mode);
+    let converged = default_converged && resim_converged;
     // The reclamation is DOWNGRADED to a report when the sweep above
     // left dead nodes registered. A `.shm_state` file is the only mapping from
     // an iceoryx2 resource name to the object behind it, so removing one that a
@@ -3223,6 +3288,78 @@ fn clean_iceoryx2_state(mode: SweepMode) -> CliResult<()> {
         println!("{NOTHING_WAS_REMOVED}");
     }
     result
+}
+
+/// Sweep every lockable resim private namespace slot and print its summary.
+/// Returns whether every lockable slot's node registry converged.
+fn clean_resim_slots(mode: SweepMode) -> bool {
+    let report = cerulion_cli_engine::ipc_cleanup::sweep_resim_slots_global(mode, None);
+    for line in render_resim_slot_sweep(&report, mode) {
+        println!("{line}");
+    }
+    report.nodes_converged()
+}
+
+/// Render the resim-slot section for `cerulion clean` and `clean --report-only`.
+/// Empty when lockable resim slots have nothing to report and no errors.
+fn render_resim_slot_sweep(
+    report: &cerulion_cli_engine::ipc_cleanup::ResimSweepReport,
+    mode: SweepMode,
+) -> Vec<String> {
+    let has_activity = match mode {
+        SweepMode::ReportOnly => {
+            report.dead_nodes > 0 || report.leftover_segments > 0 || !report.errors.is_empty()
+        }
+        SweepMode::Remove => {
+            report.cleaned_nodes > 0
+                || report.failed_node_cleanups > 0
+                || report.segments_removed > 0
+                || report.segments_failed > 0
+                || !report.errors.is_empty()
+        }
+    };
+    if !has_activity {
+        return Vec::new();
+    }
+    let mut lines = Vec::new();
+    match mode {
+        SweepMode::ReportOnly => {
+            if report.dead_nodes > 0 || report.leftover_segments > 0 {
+                lines.push(format!(
+                    "Resim namespace slots `cerulion clean` would sweep: {} dead iceoryx2 node(s) \
+                     and {} leftover shared-memory segment(s) across {} lockable slot(s) \
+                     (report only; none was removed)",
+                    report.dead_nodes, report.leftover_segments, report.slots_checked
+                ));
+            }
+        }
+        SweepMode::Remove => {
+            if report.cleaned_nodes > 0
+                || report.failed_node_cleanups > 0
+                || report.segments_removed > 0
+                || report.segments_failed > 0
+            {
+                lines.push(format!(
+                    "Resim namespace slots: cleaned {} dead iceoryx2 node(s) ({} failed); \
+                     removed {} leftover shared-memory segment(s) ({} failed).",
+                    report.cleaned_nodes,
+                    report.failed_node_cleanups,
+                    report.segments_removed,
+                    report.segments_failed
+                ));
+            }
+        }
+    }
+    if !report.errors.is_empty() {
+        lines.push("Resim namespace slot errors:".to_string());
+        for err in report.errors.iter().take(NODES_SHOWN) {
+            lines.push(format!("  {err}"));
+        }
+        if report.errors.len() > NODES_SHOWN {
+            lines.push(format!("  and {} more", report.errors.len() - NODES_SHOWN));
+        }
+    }
+    lines
 }
 
 /// The closing line of every `--report-only` run: the whole verb's promise,
@@ -3764,6 +3901,7 @@ fn node_create_build_note(
 /// Accepted forms:
 /// - `period_ms=N` → `Period { period_ms: N }`
 /// - `sync_window_ms=N` → `Sync { window_ms: N }`
+/// - `unbounded_sync` → `UnboundedSync`
 /// - `external` → `External`
 /// - `data_trigger=NAME` or `trigger=NAME` → `DataTrigger { input_name: NAME }`
 ///
@@ -3778,6 +3916,9 @@ fn parse_policy_spec(spec: &str) -> CliResult<cerulion_core::MacroPolicy> {
     let trimmed = spec.trim();
     if trimmed.eq_ignore_ascii_case("external") {
         return Ok(MacroPolicy::External);
+    }
+    if trimmed.eq_ignore_ascii_case("unbounded_sync") {
+        return Ok(MacroPolicy::UnboundedSync);
     }
     let (key, value) = match trimmed.split_once('=') {
         Some((k, v)) => (k.trim(), Some(v.trim())),
@@ -3832,7 +3973,7 @@ fn parse_policy_spec(spec: &str) -> CliResult<cerulion_core::MacroPolicy> {
         }),
         other => Err(CliError::Validation(format!(
             "unknown policy spec `{other}`. Accepted: \
-             `period_ms=N`, `sync_window_ms=N`, `external`, \
+             `period_ms=N`, `sync_window_ms=N`, `unbounded_sync`, `external`, \
              `data_trigger=NAME` (or `trigger=NAME`)"
         ))),
     }
@@ -3865,64 +4006,62 @@ fn prompt_yes_no(preview: &str, question: &str) -> CliResult<bool> {
     Ok(matches!(line.trim(), "y" | "Y" | "yes" | "Yes" | "YES"))
 }
 
-/// Whether a command must run under a logged-in-ever identity (the
-/// runtime login gate — "every command requires a logged-in-ever
-/// identity"). Everything a user invokes gates, `account` and its sub-verbs
-/// included: those talk to the account service and need a session anyway, so
-/// exempting them would only move the failure later and word it worse.
+/// Whether `command` calls the Cerulion account service or authenticates to a
+/// remote robot, and therefore enters the runtime login gate before dispatch.
 ///
-/// Two more things answer above this gate and therefore need no exemption here:
-/// clap's own `--help` and `--version`, which exit inside the clap parse
-/// (`Cli::command().get_matches()`) before the dispatch runs, and the usage
-/// refusals `main` performs before the gate call (a moved verb, the hidden
-/// `pair` stub, a malformed resim invocation). You do not have to
-/// prove who you are to be told a command line is wrong.
-///
-/// The exemptions are:
-///
-/// - **`login`** itself — it IS the login (gating it would auto-trigger a device
-///   flow BEFORE the real login runs — a doubled/confusing login).
-/// - **`graph run-worker` / `graph run-gateway`** — the internal subprocess
-///   verbs the multi-process supervisor / monolith parent spawns. **Why exempt
-///   is safe:** the PARENT already passed this gate, and it spawns these children
-///   with the parent's env (the cached auth is visible); gating them would make
-///   each spawned worker re-hit the gate and — on a child env without a visible
-///   auth cache — auto-trigger an interactive device-code login MID-SPAWN,
-///   wedging the whole run. (`bagd` is also internal but is dispatched away in
-///   `main` BEFORE this hook, so it never reaches here.)
-/// - **`clean`** — it sweeps the iceoryx2 bookkeeping that provably dead
-///   processes left behind on THIS machine: it reads no account, sends nothing
-///   anywhere and reaches no network. The desks that need it most have never
-///   signed in — a CI runner, a fresh install a `kill -9` left wedged — and a
-///   machine must be able to clear its own state. Gating it would also make the
-///   remedy for a wedged desk depend on a device-code flow that the wedge is
-///   perfectly capable of outliving.
-///
-/// The enforcement boundary: `run-worker` and `run-gateway` are hidden from
-/// help but still reachable as standalone `cerulion graph run-worker`
-/// invocations, so a machine that has never signed in can run them ungated.
-/// The local gate is a convenience check on a user's own machine; access to
-/// an account and its robots is enforced by the account service.
+/// The match is exhaustive over `Commands`, `GraphAction`, and `TopicAction` so
+/// every new verb requires a compile-time decision. Local and offline verbs
+/// return `false` and run without an account session; access to an account and
+/// its robots is still enforced by the account service and the robot.
 fn command_needs_identity(command: &Commands) -> bool {
-    !matches!(
-        command,
-        Commands::Login
-            // Consent must be changeable without an account: opting out
-            // may not require signing in first.
-            | Commands::Telemetry { .. }
-            // Signing out must work on a machine whose session is gone or
-            // expired, and must never start a sign-in.
-            | Commands::Logout
-            // Emitting a completion script is a pure local text
-            // render — gating it behind the login flow would make `cerulion
-            // completions zsh` in a shell rc file block startup on a device
-            // -code prompt nobody is watching.
-            | Commands::Completions { .. }
-            | Commands::Clean { .. }
-            | Commands::Graph {
-                action: GraphAction::RunWorker { .. } | GraphAction::RunGateway { .. },
-            }
-    )
+    match command {
+        Commands::Account { .. } | Commands::Connect { .. } => true,
+        Commands::Viz { robot, .. } => robot.is_some(),
+        Commands::Graph { action } => match action {
+            GraphAction::Live { .. } | GraphAction::Fires { .. } => true,
+            GraphAction::Create { .. }
+            | GraphAction::Run { .. }
+            | GraphAction::Validate { .. }
+            | GraphAction::List
+            | GraphAction::Levels { .. }
+            | GraphAction::Plan { .. }
+            | GraphAction::Profile { .. }
+            | GraphAction::Partition { .. }
+            | GraphAction::Pause { .. }
+            | GraphAction::Resume { .. }
+            | GraphAction::RunWorker { .. }
+            | GraphAction::RunGateway { .. } => false,
+        },
+        Commands::Topic { action } => match action {
+            TopicAction::Echo { robot, .. }
+            | TopicAction::Hz { robot, .. }
+            | TopicAction::Info { robot, .. } => robot.is_some(),
+            TopicAction::List { .. } => false,
+        },
+        #[cfg(unix)]
+        Commands::BootstrapRobot { .. } | Commands::RobotSyncEpoch { .. } => false,
+        Commands::Workspace { .. }
+        | Commands::Node { .. }
+        | Commands::Ros { .. }
+        | Commands::Ros2 { .. }
+        | Commands::Pair { .. }
+        | Commands::Login
+        | Commands::Logout
+        | Commands::Telemetry { .. }
+        | Commands::Tui
+        | Commands::Trace { .. }
+        | Commands::Bag { .. }
+        | Commands::Completions { .. }
+        | Commands::Clean { .. } => false,
+        #[cfg(unix)]
+        Commands::Flashback { .. } => false,
+        #[cfg(not(unix))]
+        Commands::Flashback => false,
+        #[cfg(unix)]
+        Commands::Bagd(..) => false,
+        #[cfg(not(unix))]
+        Commands::Bagd => false,
+    }
 }
 
 /// The network kill-switch refusal of a `Commands` verb under `switch`, which
@@ -4289,9 +4428,10 @@ mod login_gate_exemption_tests {
 
     #[test]
     fn the_android_viz_refusal_fires_before_the_identity_gate() {
-        // A never-signed-in Android device must see the platform refusal, not
-        // a sign-in prompt: `viz_refusal` is what `dispatch` checks above the
-        // gate, and `viz` stays gated underneath it (it is NOT exempted).
+        // Local `viz` does not enter the identity gate, while `viz --robot`
+        // does; on Android or when `--robot` omits TOPIC, `viz_refusal` answers
+        // above the gate so a never-signed-in machine never sees a sign-in
+        // prompt instead of the platform or usage refusal.
         let viz = Commands::Viz {
             topics: vec!["/t".to_string()],
             robot: None,
@@ -4299,7 +4439,7 @@ mod login_gate_exemption_tests {
             listen: Vec::new(),
             detach: false,
         };
-        assert!(command_needs_identity(&viz));
+        assert!(!command_needs_identity(&viz));
         assert_eq!(
             viz_refusal(&viz, true),
             cerulion_cli_engine::viz_client::unsupported_viz_message(true)
@@ -4308,7 +4448,7 @@ mod login_gate_exemption_tests {
         assert!(viz_refusal(&viz, false).is_none());
         assert!(viz_refusal(&Commands::Login, true).is_none());
         // `--robot` with no TOPIC is refused above the gate too, after the
-        // platform refusal; with a TOPIC it is not.
+        // platform refusal; with a TOPIC it enters the identity gate.
         let robot_only = Commands::Viz {
             topics: Vec::new(),
             robot: Some("go2".to_string()),
@@ -4316,6 +4456,7 @@ mod login_gate_exemption_tests {
             listen: Vec::new(),
             detach: false,
         };
+        assert!(command_needs_identity(&robot_only));
         assert!(viz_refusal(&robot_only, false)
             .is_some_and(|r| r.starts_with("cerulion viz --robot needs at least one TOPIC")));
         assert_eq!(
@@ -4329,31 +4470,110 @@ mod login_gate_exemption_tests {
             listen: Vec::new(),
             detach: false,
         };
+        assert!(command_needs_identity(&robot_topic));
         assert!(viz_refusal(&robot_topic, false).is_none());
     }
 
     #[test]
-    fn ordinary_verbs_are_gated() {
-        // A representative spread of user-facing verbs must gate. Without this
-        // arm every assertion above would still hold for a build that exempted
-        // everything. `topic list` is the twin of the behavioural control in
-        // `tests/login_gate_e2e_test.rs`.
-        assert!(command_needs_identity(&Commands::Topic {
-            action: TopicAction::List {
-                all: false,
-                no_network: true,
-                connect: Vec::new(),
-                listen: Vec::new(),
-                scan: false,
-                show_types: false,
-            },
-        }));
-        assert!(command_needs_identity(&Commands::Graph {
-            action: GraphAction::List,
-        }));
-        assert!(command_needs_identity(&Commands::Node {
-            action: NodeAction::List,
-        }));
+    fn identity_partition_gates_only_account_and_remote_robot_verbs() {
+        let needs = |argv: &[&str]| {
+            let matches = families::cli_command()
+                .try_get_matches_from(std::iter::once("cerulion").chain(argv.iter().copied()))
+                .unwrap_or_else(|e| panic!("{argv:?} failed to parse: {e}"));
+            families::needs_identity(&matches)
+        };
+
+        let gated: &[&[&str]] = &[
+            &["account", "devices", "list"],
+            &["account", "devices", "revoke", "dev-1"],
+            &["connect", "bench-arm"],
+            &["rcp", "bench-arm"],
+            &["viz", "/camera", "--robot", "bench-arm"],
+            &["graph", "live"],
+            &["graph", "live", "--robot", "bench-arm"],
+            &["graph", "fires"],
+            &["graph", "fires", "--robot", "bench-arm"],
+            &["topic", "echo", "/camera", "--robot", "bench-arm"],
+            &["topic", "hz", "/camera", "--robot", "bench-arm"],
+            &["topic", "info", "/camera", "--robot", "bench-arm"],
+            &[
+                "topic",
+                "pub",
+                "/cmd_vel",
+                "std_msgs/String",
+                "{data: hi}",
+                "--robot",
+                "bench-arm",
+            ],
+            &["topic", "snapshot", "/camera", "--robot", "bench-arm"],
+            &[
+                "service",
+                "call",
+                "/reset",
+                "std_srvs/srv/Trigger",
+                "--robot",
+                "bench-arm",
+            ],
+        ];
+        for argv in gated {
+            let first = needs(argv);
+            assert!(first, "{argv:?} must require identity");
+            assert_eq!(needs(argv), first, "{argv:?} must be deterministic");
+        }
+
+        let local: &[&[&str]] = &[
+            &["workspace", "create", "demo"],
+            &["workspace", "init"],
+            &["node", "list"],
+            &["node", "run", "Demo"],
+            &["graph", "validate", "demo"],
+            &["graph", "run", "demo"],
+            &["graph", "list"],
+            &["graph", "levels", "demo"],
+            &["graph", "plan", "demo"],
+            &["graph", "profile", "demo"],
+            &["graph", "partition", "demo"],
+            &["graph", "pause", "run-1"],
+            &["graph", "resume", "run-1"],
+            &["topic", "list"],
+            &["topic", "echo", "/camera"],
+            &["topic", "hz", "/camera"],
+            &["topic", "info", "/camera"],
+            &["topic", "type", "/camera"],
+            &["topic", "find", "std_msgs/String"],
+            &["topic", "bw", "/camera"],
+            &["topic", "pub", "/cmd_vel", "std_msgs/String", "{data: hi}"],
+            &["topic", "snapshot", "/camera"],
+            &["service", "call", "/reset", "std_srvs/srv/Trigger"],
+            &["schema", "list"],
+            &["schema", "info", "std_msgs/String"],
+            &["schema", "create", "Demo"],
+            &["schema", "delete", "Demo"],
+            &["bag", "info", "run.mcap"],
+            &["bag", "play", "run.mcap"],
+            &["bag", "record", "/camera"],
+            &["bag", "migrate", "run.mcap"],
+            &["trace", "inspect", "traces"],
+            &["flashback"],
+            &["tui"],
+            &["viz", "/camera"],
+            &["rcp", "--sim"],
+            &["rcp", "bench", "--model", "m"],
+            &["rcp", "bench", "--verify"],
+            &["ros2", "migrate", "--workspace", "ws"],
+            &["ros2", "attach", "--iface", "127.0.0.1"],
+            &["doctor", "--local"],
+            &["login"],
+            &["logout"],
+            &["telemetry", "status"],
+            &["completions", "zsh"],
+            &["clean", "--report-only"],
+        ];
+        for argv in local {
+            let first = needs(argv);
+            assert!(!first, "{argv:?} must not require identity");
+            assert_eq!(needs(argv), first, "{argv:?} must be deterministic");
+        }
     }
 }
 
@@ -4582,6 +4802,15 @@ mod parse_policy_spec_tests {
             err.to_string().contains("unknown policy spec"),
             "got: {err}"
         );
+    }
+
+    #[test]
+    fn unbounded_sync_keyword_round_trips() {
+        assert_eq!(
+            parse_policy_spec("unbounded_sync").unwrap(),
+            MacroPolicy::UnboundedSync
+        );
+        assert!(parse_policy_spec("unbounded_sync=2").is_err());
     }
 
     #[test]
@@ -5189,6 +5418,9 @@ mod resim_flag_mapping_tests {
             record_out: Some(PathBuf::from("/tmp/o.mcap")),
             // Rides the `verify` switch, so the arm without it maps none.
             feed_index_budget: verify.then_some(4096),
+            // Rides the `strict_state` switch so one arm maps it and the
+            // other maps none.
+            verifier_record_budget: strict_state.then_some(500_000),
         }
     }
 
@@ -5227,6 +5459,11 @@ mod resim_flag_mapping_tests {
             Some(4096),
             "`--feed-index-budget` must survive the variant -> PlayFlags mapping"
         );
+        assert_eq!(
+            f.verifier_record_budget,
+            Some(500_000),
+            "`--verifier-record-budget` must survive the variant -> PlayFlags mapping"
+        );
     }
 
     #[test]
@@ -5241,9 +5478,38 @@ mod resim_flag_mapping_tests {
         assert!(f.rate.is_none());
         assert!(f.topics.is_empty());
         assert!(f.feed_index_budget.is_none());
+        assert!(f.verifier_record_budget.is_none());
         // The two bag-time bounds are `Option`s for the same
         // reason `--rate` is — the refusal seam has to tell "asked for nothing"
         // from "asked for the default".
+    }
+
+    #[test]
+    fn resim_verifier_budget_flag_wiring() {
+        use clap::Parser as _;
+        let cli = cli::Cli::try_parse_from([
+            "cerulion",
+            "bag",
+            "play",
+            "b.mcap",
+            "--resim",
+            "all",
+            "--verify",
+            "--verifier-record-budget",
+            "750000",
+        ])
+        .expect("clap parses --verifier-record-budget");
+        let Commands::Bag { action } = cli.command else {
+            panic!("expected bag command");
+        };
+        let flags = play_flags_of(&action).expect("bag play maps to PlayFlags");
+        assert_eq!(flags.verifier_record_budget, Some(750_000));
+        let mode = cerulion_cli_engine::resim_cmd::resolve_play_mode(flags)
+            .expect("resolve_play_mode accepts positive verifier record budget");
+        let cerulion_cli_engine::resim_cmd::PlayMode::Resim { options, .. } = mode else {
+            panic!("expected resim mode");
+        };
+        assert_eq!(options.verifier_record_budget, Some(750_000));
     }
 
     #[test]
@@ -5285,6 +5551,7 @@ mod is_resim_family_tests {
         allow_param_change: bool,
         record_out: Option<PathBuf>,
         feed_index_budget: Option<u64>,
+        verifier_record_budget: Option<u64>,
     }
 
     fn play(f: Flags) -> BagAction {
@@ -5303,6 +5570,7 @@ mod is_resim_family_tests {
             allow_param_change: f.allow_param_change,
             record_out: f.record_out,
             feed_index_budget: f.feed_index_budget,
+            verifier_record_budget: f.verifier_record_budget,
         }
     }
 
@@ -5419,6 +5687,13 @@ mod is_resim_family_tests {
                 "--feed-index-budget",
                 play(Flags {
                     feed_index_budget: Some(4096),
+                    ..Flags::default()
+                }),
+            ),
+            (
+                "--verifier-record-budget",
+                play(Flags {
+                    verifier_record_budget: Some(500_000),
                     ..Flags::default()
                 }),
             ),

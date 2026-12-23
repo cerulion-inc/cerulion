@@ -759,6 +759,69 @@ pub(crate) fn report_adopt_registration_clean(latch: &Mutex<FailureRegimeLatch>,
     }
 }
 
+/// Forged loaned take: record a take that fell back to a private copy because
+/// heap-hook segment registration failed or the release callback could not be
+/// installed (e.g. after final `rmw_shutdown`). Flood-suppressed with an
+/// unconditional counter (`SubscriptionData::loan_hook_fallback_count`).
+pub(crate) fn report_loan_hook_fallback(
+    latch: &Mutex<FailureRegimeLatch>,
+    topic: &str,
+    reason: &str,
+    rc: i32,
+    registered_before_failure: usize,
+    ranges_total: usize,
+) {
+    let (decision, total) = observe_failure(latch);
+    match decision {
+        RegimeDecision::Loud => tracing::warn!(
+            topic = %topic,
+            reason,
+            rc,
+            registered_before_failure,
+            ranges_total,
+            total_failures = total,
+            "forged loaned take heap-hook registration failed: serving a private copy \
+             instead (any prior sibling ranges were withdrawn; repeats are logged at \
+             debug until a forged registration succeeds)"
+        ),
+        RegimeDecision::StillFailing { total, suppressed } => tracing::warn!(
+            topic = %topic,
+            reason,
+            rc,
+            registered_before_failure,
+            ranges_total,
+            total_failures = total,
+            suppressed_count = suppressed,
+            "forged loaned take heap-hook registration still failing: serving private \
+             copies on this topic"
+        ),
+        RegimeDecision::Suppressed { suppressed } => tracing::debug!(
+            topic = %topic,
+            reason,
+            rc,
+            registered_before_failure,
+            ranges_total,
+            total_failures = total,
+            suppressed_count = suppressed,
+            "forged loaned take heap-hook registration failed (suppressed repeat)"
+        ),
+    }
+}
+
+/// Forged loaned take: record a take whose heap-hook segment registrations all
+/// succeeded, closing an open fallback regime if any repeats were suppressed.
+pub(crate) fn report_loan_hook_clean(latch: &Mutex<FailureRegimeLatch>, topic: &str) {
+    let (recovered, total) = observe_success(latch);
+    if let Some(suppressed) = recovered {
+        tracing::info!(
+            topic = %topic,
+            suppressed_count = suppressed,
+            total_failures = total,
+            "forged loaned take heap-hook registration recovered"
+        );
+    }
+}
+
 /// Record a forged take in which every forgeable entry was forged: closes an
 /// open fallback regime (one recovery line if anything was suppressed) and
 /// re-arms.

@@ -219,7 +219,7 @@ pub use flashback_plane::{FlashbackSettings, FlashbackStats};
 // stays hand-rolled beside the plane; this is the reader's half, and
 // `render_capture_manifest`'s own arms parse through it so the two cannot drift.
 pub use capture::FLASHBACK_ATTACHMENT;
-pub use flashback_plane::FlashbackManifest;
+pub use flashback_plane::{FlashbackManifest, FlashbackReplayEvidence, FlashbackTrigger};
 
 // The rule a capture's trace END is cut by: per rank, records at or after the
 // last step boundary are removed, with every step before it tied to its target.
@@ -824,7 +824,7 @@ pub struct RecordedTopic {
     pub topic: String,
     /// The qualified schema name (e.g. `sensor_msgs/Image`).
     pub schema_name: String,
-    /// The layout-sensitive schema hash (recipe-3).
+    /// The layout-sensitive schema hash.
     pub schema_hash: u64,
     /// The schema's fixed wire size in bytes.
     pub wire_fixed_size: u32,
@@ -1375,6 +1375,30 @@ pub struct BagdArgs {
     /// there, use `CERULION_RECORD_SCHEMA_DEMAND_MS`, which reaches every path.
     #[arg(long = "schema-demand-timeout-ms", default_value_t = DEFAULT_SCHEMA_DEMAND_MS)]
     pub schema_demand_timeout_ms: u64,
+
+    /// MCAP chunk compression mode (`none` or `zstd`).
+    #[arg(long, value_enum, default_value_t = BagCompressionArg::None)]
+    pub compression: BagCompressionArg,
+}
+
+/// CLI choice for `--compression` on `cerulion bagd`.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Default, clap::ValueEnum)]
+pub enum BagCompressionArg {
+    /// Uncompressed MCAP chunks.
+    #[default]
+    None,
+    /// Single-threaded deterministic Zstd chunk compression.
+    Zstd,
+}
+
+impl BagCompressionArg {
+    /// Convert to [`cerulion_bag::ChunkCompression`].
+    pub const fn to_chunk_compression(self) -> cerulion_bag::ChunkCompression {
+        match self {
+            Self::None => cerulion_bag::ChunkCompression::None,
+            Self::Zstd => cerulion_bag::ChunkCompression::zstd_default(),
+        }
+    }
 }
 
 /// The discovery-default POLICY — pure, so the one line the whole fix
@@ -2298,6 +2322,7 @@ fn bagd_cli_run(args: BagdArgs) -> Result<(), Box<dyn std::error::Error>> {
     config.status_period = status_period;
     config.status_display_dir = args.status_display_dir;
     config.schema_wait = Duration::from_millis(args.schema_wait_timeout_ms);
+    config.compression = args.compression.to_chunk_compression();
     // The caller's ARM-ORDERING guarantee, recorded verbatim — the
     // recorder never infers it (see the field's doc).
     config.armed_before_producers = args.armed_before_producers;
@@ -2494,6 +2519,11 @@ fn bagd_cli_run(args: BagdArgs) -> Result<(), Box<dyn std::error::Error>> {
             tap_budget_bytes,
         }
     });
+    if config.flashback.is_some() {
+        let raw = std::env::var_os(verdict_observer::FLASHBACK_STALL_EXCLUDE_TOPICS_ENV);
+        config.flashback_stall_exclusions =
+            verdict_observer::parse_stall_exclusions(raw.as_deref());
+    }
 
     // See `explicit_topic_selection` above + the flag's own doc.
     let env_off = discovery_disabled_by_env();
@@ -2566,15 +2596,15 @@ fn bagd_cli_run(args: BagdArgs) -> Result<(), Box<dyn std::error::Error>> {
             prefix_lost,
             untapped,
             mirrors_established = ?summary.record_coverage.mirrors_established,
-            "bagd recording complete WITH ANOMALIES: frames_lost frames overflowed a tap's queue, \
+            "bagd recording complete WITH ANOMALIES: frames_lost counts missing wire sequences, \
              and ANY dropped_unwritten frames were drained but never written (a dead or errored \
              writer thread) — neither is in the bag; prefix_lost frames were committed before a \
              tap's FIRST recorded frame, so they are missing from the HEAD of that topic (a loss \
              frames_lost cannot see, having no baseline to compare against yet); headerless frames \
              carry fabricated seq/time 0; untapped counts LIVE producers absent from the bag \
              entirely; mirrors_established=Some(false) means a topic IN the bag may be another \
-             robot's mirrored stream — see the record_health.json + record_coverage.json \
-             attachments"
+             robot's mirrored stream. See the attachment fields in the finalization warning \
+             above, if listed"
         );
     } else {
         tracing::info!(
@@ -2760,6 +2790,8 @@ pub struct BagdConfig {
     pub schema_wait: Duration,
     /// The bag writer's per-chunk flush ceiling (bytes).
     pub chunk_max_bytes: usize,
+    /// MCAP chunk compression mode (`ChunkCompression::None` by default).
+    pub compression: cerulion_bag::ChunkCompression,
     /// Named metadata attachments embedded into EVERY bag file
     /// (each `(name, bytes)` → one MCAP Attachment record, `media_type` inferred
     /// from the name's extension). The graph-integrated recorder passes
@@ -2781,6 +2813,8 @@ pub struct BagdConfig {
     /// window on for a caller who did not ask for it is exactly the silent
     /// inference this crate refuses.
     pub flashback: Option<flashback_plane::FlashbackSettings>,
+    /// Exact topic names that cannot start an automatic Flashback stall capture.
+    pub flashback_stall_exclusions: BTreeSet<String>,
     /// The RECORDING MACHINE's schema knowledge — every custom type it
     /// can resolve, with its verbatim text and its `schema_hash` → name binding.
     /// The recorder does two things with it, both at bag-creation time:
@@ -3319,8 +3353,10 @@ impl BagdConfig {
             status_period: Some(Duration::from_millis(DEFAULT_STATUS_PERIOD_MS)),
             schema_wait: Duration::from_millis(DEFAULT_SCHEMA_WAIT_MS),
             chunk_max_bytes: DEFAULT_CHUNK_MAX_BYTES,
+            compression: cerulion_bag::ChunkCompression::None,
             attachments: Vec::new(),
             flashback: None,
+            flashback_stall_exclusions: BTreeSet::new(),
             schema_catalog: None,
             // See the field's doc: the USER-FACING default is ON (resolved by
             // `resolve_discovery` at the CLI, where the tap set's provenance is
@@ -3476,9 +3512,8 @@ pub struct BagdSummary {
     /// terminal log lines so the degradation is visible at both ends of a
     /// long run.
     pub status_unavailable: bool,
-    /// Total frames LOST to tap-queue overflow across all taps (sum of
-    /// `record_health.json`'s per-topic `frames_lost`). `> 0` means the bag is
-    /// silently missing frames — the terminal log escalates to a WARN.
+    /// Sum of per-topic wire sequence gap sizes across all taps.
+    /// A nonzero count escalates the terminal log to a warning.
     pub frames_lost: u64,
     /// The machine-readable per-recording health report also embedded
     /// as the [`RECORD_HEALTH_ATTACHMENT`] bag attachment.
@@ -3720,8 +3755,8 @@ pub struct RecordCoverage {
     /// `false` and renders a window as a continuous recording. A
     /// [`RECORD_COVERAGE_VERSION`] bump would not help — `bag_cmd`'s reader never
     /// consults the version — and the old reader's alternative was no manifest at
-    /// all, so it is still strictly better off. `replay` never reads this field
-    /// in either direction.
+    /// all, so it is still strictly better off. Replay also uses a positive
+    /// window marker to refuse mixed starts without a Flashback manifest.
     ///
     /// Additive and skipped at `false`, so every `--record` manifest stays
     /// byte-identical and no [`RECORD_COVERAGE_VERSION`] bump is needed (the
@@ -3751,7 +3786,7 @@ pub struct RecordCoverage {
     /// — different situations with different remedies.
     #[serde(default)]
     pub discovery_requested: bool,
-    /// How many live-topic enumerations FAILED during this recording.
+    /// Failed live-topic scans plus one failure per discovery worker interruption.
     ///
     /// `> 0` means the untapped list is incomplete by an unknown amount, which
     /// is why it escalates the terminal line exactly like a coverage gap.
@@ -5045,11 +5080,11 @@ pub struct RecordHealth {
 /// One tapped topic's health entry within a [`RecordHealth`].
 #[derive(Debug, Clone, PartialEq, Eq, serde::Serialize, serde::Deserialize)]
 pub struct TopicHealth {
-    /// Frames recorded on this topic (the per-topic count bagd already tracks).
+    /// Frames committed on this topic (to the continuous recording, or into the
+    /// rolling window on a window-only run).
     pub frames_recorded: u64,
-    /// Sum of wire-`sequence` gap sizes — frames iceoryx2 reclaimed before the
-    /// tap drained them (silent loss). `0` when healthy or when detection is
-    /// disabled.
+    /// Missing wire sequences between observations on this tap, across the
+    /// recorder run. A gap alone does not identify where frames went missing.
     pub frames_lost: u64,
     /// Number of distinct sequence gaps observed on this topic.
     pub gap_events: u64,
@@ -5488,12 +5523,8 @@ pub enum BagdError {
 /// What [`Recorder::decide_flashback_request`] did with a request, from the
 /// point of view of a caller that holds the ONLY copy of it.
 ///
-/// A `bool` would do the job and would not say which way round it reads; the two
-/// names are the whole point, because the wrong reading silently drops the last
-/// request of a black box. Deliberately NOT a general "was it captured" verdict
-/// either: `Suppressed` is a DECISION and must not be retried, so grouping it
-/// with the busy refusal would flood the log with one warn per drive pass
-/// forever.
+/// Only a busy writer permits an immediate retry. A refractory refusal
+/// carries a deadline for a new stall that remains open.
 ///
 /// `#[must_use]`: ignoring this is how a single-copy request gets dropped, and
 /// that is not hypothetical — the run-vanished latch was found doing exactly it,
@@ -5506,6 +5537,9 @@ enum RequestDisposition {
     /// The recorder decided — captured, extended, or suppressed. Nothing to
     /// re-offer.
     Settled,
+    Refractory {
+        retry_at_ns: u64,
+    },
     /// Refused because a capture is still being WRITTEN, which is transient. A
     /// caller holding the only copy of the request may offer it again on a later
     /// pass; one that does not (a channel request, re-published by its
@@ -5523,8 +5557,7 @@ enum RequestDisposition {
 /// assignment both appeared somewhere in a 60-line function, not that the
 /// assignment sat in the `RetryLater` branch.
 ///
-/// Only the transient writer-busy refusal is worth re-offering; see
-/// [`RequestDisposition`].
+/// Only a busy writer re-latches a run-vanished request.
 fn should_relatch(disposition: RequestDisposition) -> bool {
     matches!(disposition, RequestDisposition::RetryLater)
 }
@@ -5713,9 +5746,8 @@ struct TapState {
     /// Drive-loop passes on which this tap's staging was already full,
     /// so the drain STOPPED for it (never blocked, never evicted).
     ///
-    /// The recorder-side half of the overload story. Per-topic `frames_lost`
-    /// says the topic's own queue overflowed; this says WHY the recorder was
-    /// not taking frames out of it. Zero on every healthy run.
+    /// Unlike `frames_lost`, this measures pressure on the recorder's staging
+    /// buffer even when the topic queue absorbs the backlog.
     staging_full_passes: u64,
     /// Whether the staging-full warn has fired for this tap (once per run).
     staging_full_warned: bool,
@@ -5967,9 +5999,8 @@ impl GapDisableReason {
 /// The pure per-tap wire-sequence gap + reconciliation state
 /// machine. Owns NO transport — every field is plain data, so the whole thing is
 /// oracle-testable in isolation (see `unit_tests`). Fed one committed wire
-/// `sequence` at a time via [`GapObserver::observe`]; the flush commit path and
-/// the durable-prefix salvage path both call it, so their accounting is
-/// identical by construction.
+/// `sequence` at a time via [`GapObserver::observe`] when the writer takes
+/// a batch or a window-only recorder moves it into the window.
 #[derive(Debug, Clone)]
 struct GapObserver {
     topic: String,
@@ -5979,8 +6010,7 @@ struct GapObserver {
     /// reset to `None` is exactly the silent-loss suspect the
     /// `baseline_resets_after_first` probe below counts).
     last_seq: Option<u32>,
-    /// Sum of gap sizes on this topic (frames iceoryx2 reclaimed before bagd's
-    /// tap drained them — the silent-loss count). Zeroed if detection disables.
+    /// Sum of gap sizes on this topic. A non-monotonic sequence clears it.
     frames_lost: u64,
     /// Number of distinct sequence gaps observed on this topic.
     gap_events: u64,
@@ -6139,9 +6169,8 @@ impl GapObserver {
                         got_seq = seq,
                         lost,
                         frames_lost = self.frames_lost,
-                        "bagd tap LOST frames: wire sequence gap detected — the recorder tap \
-                         fell behind and iceoryx2 reclaimed samples before drain; the bag is \
-                         MISSING frames on this topic (warned once per topic, counted always)"
+                        "bagd tap LOST frames: wire sequence gap detected on this topic \
+                         (warned once per topic, counted always)"
                     );
                 }
             }
@@ -6255,16 +6284,8 @@ impl TapState {
             .unwrap_or_else(|| self.placeholder_schema())
     }
 
-    /// Observe one COMMITTED frame's wire
-    /// `sequence` — the threaded flush commit path (`flush_threaded`, after the
-    /// frames truly leave the drain side). Delegates to the pure
-    /// [`GapObserver::observe`], which mirrors the successful-flush commit
-    /// semantics (baseline/consecutive advance quietly, a gap counts + warns
-    /// once, a non-monotone observation disables detection and zeroes the
-    /// counts) and layers the first/last-seq + `baseline_resets_after_first`
-    /// probes. Without a shared observer the salvage re-flush would seed gap
-    /// detection from a STALE `last_seq` and count an already-committed prefix
-    /// as a FALSE forward gap.
+    /// Observe a sequence once when its frame leaves staging for good.
+    /// A window copy or a deferred writer flush leaves the frame staged.
     fn observe_committed_seq(&mut self, seq: u32) {
         self.gap.observe(seq);
     }
@@ -6577,7 +6598,7 @@ fn merge_schema_closures(
 ///
 /// The VERIFICATION is not optional and not deferrable: a demanded answer is a
 /// claim about identity made by a machine the recorder does not control, so the served text
-/// is parsed with its closure, its recipe-3 hash recomputed, and the answer used
+/// is parsed with its closure, its schema hash recomputed, and the answer used
 /// only if that hash equals the one the frames on this topic actually carry. A
 /// refusal is LOUD and leaves the channel `"unknown"` — a channel that lies
 /// about its own type is worse than one that admits it does not know, because
@@ -6713,11 +6734,7 @@ fn note_headerless(tap: &mut TapState, hl: u64) {
     }
 }
 
-/// The outcome of observing one wire `sequence` against the previous
-/// one on a tap. A graph-owned topic has exactly one publisher (single-writer),
-/// so its per-topic sequences are strictly consecutive; a gap means the tap's
-/// bounded queue overflowed and iceoryx2 reclaimed the missing samples before
-/// bagd drained them (the silent-loss bug).
+/// The relation between consecutive wire sequence observations on one tap.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 enum SeqObservation {
     /// The first sequence seen — establishes the baseline (no false gap on the
@@ -7209,6 +7226,7 @@ struct WriterInit {
     display_dir: Option<PathBuf>,
     size_cap_bytes: Option<u64>,
     chunk_max_bytes: usize,
+    compression: cerulion_bag::ChunkCompression,
     /// The channel descriptors the bag is created with (reused on rotation).
     created_topics: Vec<TopicSchema>,
     /// This recording's pruned schema provenance, written into EVERY
@@ -7279,6 +7297,7 @@ struct WriterCore {
     display_dir: Option<PathBuf>,
     size_cap_bytes: Option<u64>,
     chunk_max_bytes: usize,
+    compression: cerulion_bag::ChunkCompression,
     created_topics: Vec<TopicSchema>,
     /// This recording's pruned schema provenance, written into EVERY
     /// file (rotation included, so each is self-describing). Empty writes nothing.
@@ -7485,6 +7504,7 @@ impl WriterCore {
     fn create(init: WriterInit) -> Result<Self, BagdError> {
         let cfg = BagWriterConfig {
             chunk_max_bytes: init.chunk_max_bytes,
+            compression: init.compression,
             library: BAGD_LIBRARY.to_string(),
             ..Default::default()
         };
@@ -7526,6 +7546,7 @@ impl WriterCore {
             display_dir: init.display_dir,
             size_cap_bytes: init.size_cap_bytes,
             chunk_max_bytes: init.chunk_max_bytes,
+            compression: init.compression,
             created_topics: init.created_topics,
             schema_catalog: init.schema_catalog,
             ring_manifest_attachments: init.ring_manifest_attachments,
@@ -8645,6 +8666,7 @@ impl WriterCore {
         let path = rotated_path(&self.out, self.file_index);
         let cfg = BagWriterConfig {
             chunk_max_bytes: self.chunk_max_bytes,
+            compression: self.compression,
             library: BAGD_LIBRARY.to_string(),
             ..Default::default()
         };
@@ -9059,15 +9081,9 @@ fn map_ring_err(ring_name: &str, e: ShmRingError) -> BagdError {
 ///
 /// # The two facts this has to get right
 ///
-/// `rings_declared` is the number of DISTINCT rings the checkpoint's anchors came
-/// from, because a restore engine refuses `> 1`: from state record format
-/// version 1 a state record carries its producer's rank, but the restore
-/// reader's index table is keyed by `node_idx` alone and its assembler groups
-/// parts by `(run_id, step, node_idx)`, so two workers both numbering their
-/// nodes from zero collide in THOSE keys before the coverage manifest's ring to
-/// rank join can be consulted. Reporting the recorder's ring COUNT instead would
-/// make a single-ring capture off a multi-rank run look ambiguous, and a
-/// multi-ring one look exact.
+/// `rings_declared` counts only rings that contributed checkpoints. Their
+/// records provide the rank for each ring, so a reader can resolve local
+/// node indices even when several rings number their first node zero.
 ///
 /// A node whose id the ring's manifest could not resolve is reported under
 /// `unattributed_indices`, never invented: an anchor nobody can name is one no
@@ -9095,14 +9111,8 @@ fn map_ring_err(ring_name: &str, e: ShmRingError) -> BagdError {
 /// this closes the REPORTING gap rather than duplicating that judgement.
 ///
 /// A seeded row carries a `node_idx` ONLY when its ring contributed to this
-/// checkpoint. `node_idx` is scoped to one ring's manifest and every ring
-/// numbers its nodes from 0, so publishing an index from a ring whose records
-/// are NOT in this bag would put a colliding entry in the reader's
-/// `node_idx → node` table and let a present record resolve to an absent node —
-/// the confident mis-attribution `replay_state` refuses a multi-ring bag to
-/// avoid. Seeds also never MODIFY a row an anchor already wrote: that row's
-/// index is backed by records this bag carries, and a declaration is weaker
-/// evidence than a record.
+/// checkpoint. Only contributing rings have a rank in this manifest.
+/// A seed never overwrites a row backed by records.
 fn build_capture_state_coverage(
     checkpoints: &[&anchor_window::Checkpoint],
     armed: Option<state_coverage::StateArmCoverage>,
@@ -9133,7 +9143,10 @@ fn build_capture_state_coverage(
     // `rings` is what `rings_declared` counts, `ring_ranks` is the join a reader
     // resolves `node_idx` through, and both are wrong by a factor of k if only
     // one member is walked.
-    for anchor in checkpoints.iter().flat_map(|c| c.anchors.iter()) {
+    for (checkpoint, anchor) in checkpoints
+        .iter()
+        .flat_map(|c| c.anchors.iter().map(move |anchor| (*c, anchor)))
+    {
         rings.insert(anchor.ring.as_str());
         if let Some(rank) = producer_rank(&anchor.records) {
             match ring_ranks.get(&anchor.ring) {
@@ -9161,6 +9174,10 @@ fn build_capture_state_coverage(
             node_idx: Some(anchor.node_idx),
             anchors_complete: complete,
             anchors_skipped: 1 - complete,
+            // The step the checkpoint holding this COMPLETE anchor was taken at.
+            // A SKIP covers no step, so a node with only skips stays `None`,
+            // which is the one case `bag info` may call "NO complete anchor".
+            last_complete_step: is_complete.then_some(checkpoint.step),
             // PAYLOAD bytes of COMPLETE anchors only. The field
             // means "how much STATE does this node's coverage account for", and
             // a SKIP carries none — it is one record saying a node was voided,
@@ -9201,6 +9218,7 @@ fn build_capture_state_coverage(
                     }
                     held.anchors_complete += entry.anchors_complete;
                     held.anchors_skipped += entry.anchors_skipped;
+                    held.last_complete_step = held.last_complete_step.max(entry.last_complete_step);
                     held.bytes += entry.bytes;
                 }
             },
@@ -9224,8 +9242,7 @@ fn build_capture_state_coverage(
             };
             slot.insert(StateNodeCoverage {
                 ring: ring.clone(),
-                // See the fn docs: an index from a ring that contributed no
-                // records to this bag would collide in the reader's index table.
+                // An absent ring has no rank to pair with the index.
                 node_idx: contributed.then_some(idx as u32),
                 ..Default::default()
             });
@@ -9760,33 +9777,10 @@ struct TraceRingCoverage {
     unreadable: usize,
 }
 
-/// Deliberately NOT bundled into a spec struct, unlike `RecordingInputSpec`,
-/// which clippy's ceiling also forced. That bundling RETIRED a real
-/// hazard — two adjacent `&str`s (`graph_name`, `graph_file`) that legitimately
-/// differ, so a silent swap compiled clean. Nothing here has that shape: every
-/// parameter is a distinct type, and this function is a pure ADAPTER whose arg
-/// list IS the fact list it flattens into `ResimFacts`, so a struct would be a
-/// second shape of the same data one line from its only use.
-///
-/// `required_nodes_known` in particular stays a CALLER's argument rather than
-/// being derived here from the ring identities, even though it could be: it must
-/// move in lockstep with `trim_node_ids`, which is built at the call site, and
-/// separating the two is exactly the drift its comment there warns about.
-/// Is the bag's embedded graph attachment USABLE — present, UTF-8, parseable
-/// and valid — and if not, WHY?
-///
-/// The three steps used to be `.ok()` / `.is_ok()` in one chain, so every
-/// failure collapsed to `graph_attachment_present: false` carrying no reason.
-/// An operator reading a capture that claims `resimmable: false` had nothing
-/// to act on: an attachment that is missing, one that is truncated, one whose
-/// graph carries a key the format no longer defines and one that fails
-/// validation all looked identical — and the last two are exactly the
-/// shape of an older bag, which is FIXABLE if you are told about it.
-///
-/// The verdict is unchanged; only the silence is. Each failure now says which
-/// step failed and carries the underlying error, at `warn!` — the judge runs
-/// once per capture, not on a hot path.
-fn graph_attachment_usable(attachments: &[(String, Vec<u8>)]) -> bool {
+/// Validate the embedded graph once for both replay eligibility and port evidence.
+fn capture_graph(
+    attachments: &[(String, Vec<u8>)],
+) -> Option<cerulion_core::graph::config::GraphConfig> {
     let Some((_, bytes)) = attachments
         .iter()
         .find(|(name, _)| name == GRAPH_ATTACHMENT)
@@ -9794,7 +9788,7 @@ fn graph_attachment_usable(attachments: &[(String, Vec<u8>)]) -> bool {
         // Not an anomaly: `cerulion bagd` takes `--attach` and `--ring`
         // independently, so a standalone recorder legitimately has none. The
         // verdict says so; there is nothing to report.
-        return false;
+        return None;
     };
     let yaml = match std::str::from_utf8(bytes) {
         Ok(y) => y,
@@ -9805,7 +9799,7 @@ fn graph_attachment_usable(attachments: &[(String, Vec<u8>)]) -> bool {
                 "bag's embedded graph attachment is not valid UTF-8 — captures from this bag \
                  are reported as not resimmable, and `bag play --resim` will refuse it"
             );
-            return false;
+            return None;
         }
     };
     let config = match cerulion_core::graph::parse_graph(yaml) {
@@ -9843,7 +9837,7 @@ fn graph_attachment_usable(attachments: &[(String, Vec<u8>)]) -> bool {
                      but an undefined key. Re-record from the current graph"
                 );
             }
-            return false;
+            return None;
         }
     };
     if let Err(e) = cerulion_core::graph::validate_graph(&config) {
@@ -9853,16 +9847,96 @@ fn graph_attachment_usable(attachments: &[(String, Vec<u8>)]) -> bool {
             "bag's embedded graph attachment parsed but failed validation — captures from \
              this bag are reported as not resimmable"
         );
-        return false;
+        return None;
     }
-    true
+    Some(config)
+}
+
+fn rank_io(
+    graph: Option<&cerulion_core::graph::config::GraphConfig>,
+    per: &trace_window::RankTrim,
+    trace_format: u32,
+) -> cerulion_core::flashback::resim::RankIo {
+    use cerulion_core::flashback::resim::RankIo;
+    use cerulion_core::trace_ring::{SINGLE_TAKE_MIN_TRACE_FORMAT, SUPPORTED_TRACE_FORMAT};
+    let Some(graph) = graph else {
+        return RankIo::Unverified;
+    };
+    if per.uncertain_reads || per.executed_nodes.is_empty() {
+        return RankIo::Unverified;
+    }
+    let mut inputs = 0;
+    for id in &per.executed_nodes {
+        let Some(node) = graph.nodes.iter().find(|n| n.id == *id) else {
+            return RankIo::Unverified;
+        };
+        if node.ros2.is_some() || !node.outputs.is_empty() {
+            return RankIo::Unverified;
+        }
+        inputs += node.inputs.len();
+    }
+    match inputs {
+        0 if per.identified_reads == 0 => RankIo::NoPorts,
+        1 if per.executed_nodes.len() == 1
+            && !per.unmatched_fire
+            && per.pending_fire.is_none()
+            && per.identified_reads > 0
+            && (SINGLE_TAKE_MIN_TRACE_FORMAT..=SUPPORTED_TRACE_FORMAT).contains(&trace_format) =>
+        {
+            RankIo::RecordedInputs {
+                frames: per.identified_reads,
+            }
+        }
+        _ => RankIo::Unverified,
+    }
+}
+
+/// Choose between the anchor-trimmed trace and the untrimmed step-0 trace for a
+/// capture bag.
+///
+/// When an embedded anchor produced a trimmed trace that `judge` refused, and
+/// the untrimmed trace still begins at step 0 on every rank:
+/// - if `judge(&whole)` is `Ok(())`, carry `whole` with `Ok(())`;
+/// - if `judge(&whole)` fails with `ResimGap::FrameNotHeld`, carry `whole` and
+///   surface that `FrameNotHeld` refusal instead of reverting to the trimmed
+///   trace and reporting a misleading `RankedStarts` refusal;
+/// - for any other refusal on `whole`, keep the trimmed trace and its refusal.
+fn select_capture_trace_and_verdict(
+    anchor_report: &flashback_plane::AnchorReport,
+    trimmed: crate::trace_window::TrimmedTrace,
+    trimmed_verdict: Result<(), cerulion_core::flashback::resim::ResimGap>,
+    select_whole: impl FnOnce() -> crate::trace_window::TrimmedTrace,
+    judge: &impl Fn(
+        &crate::trace_window::TrimmedTrace,
+    ) -> Result<(), cerulion_core::flashback::resim::ResimGap>,
+) -> (
+    crate::trace_window::TrimmedTrace,
+    Result<(), cerulion_core::flashback::resim::ResimGap>,
+) {
+    match (anchor_report, trimmed_verdict) {
+        (flashback_plane::AnchorReport::Embedded { .. }, Err(trimmed_err)) => {
+            let whole = select_whole();
+            if whole.begins_at_step_zero() {
+                match judge(&whole) {
+                    Ok(()) => (whole, Ok(())),
+                    Err(err @ cerulion_core::flashback::resim::ResimGap::FrameNotHeld { .. }) => {
+                        (whole, Err(err))
+                    }
+                    Err(_) => (trimmed, Err(trimmed_err)),
+                }
+            } else {
+                (trimmed, Err(trimmed_err))
+            }
+        }
+        (_, verdict) => (trimmed, verdict),
+    }
 }
 
 #[allow(clippy::too_many_arguments)]
 fn judge_capture_resimmable(
     trimmed: &crate::trace_window::TrimmedTrace,
     anchor: &flashback_plane::AnchorReport,
-    anchor_facts: &[cerulion_core::state_restore::AnchorFact],
+    anchor_facts: &BTreeMap<u32, Vec<cerulion_core::state_restore::AnchorFact>>,
     state_rings_declared: usize,
     attachments: &[(String, Vec<u8>)],
     required_nodes_known: bool,
@@ -9891,18 +9965,42 @@ fn judge_capture_resimmable(
         .iter()
         .find(|(name, _)| name == RECORDER_JSON_ATTACHMENT)
         .map(|(_, bytes)| bytes.as_slice());
+    use cerulion_core::flashback::resim::{RankFacts, RecordedCoordination};
+    let graph = capture_graph(attachments);
+    let coordination = cerulion_core::flashback::resim::recorded_coordination(recorder_json);
+    let trace_format = cerulion_core::flashback::resim::recorded_trace_format(recorder_json);
+    let ranked = (coordination == RecordedCoordination::FreeRun && worker_manifest_ranks.len() > 1)
+        .then(|| {
+            trimmed
+                .per_rank
+                .iter()
+                .map(|(&rank, per)| {
+                    let anchors = anchor_facts.get(&rank).map_or(&[][..], Vec::as_slice);
+                    let io = rank_io(graph.as_ref(), per, trace_format);
+                    (
+                        rank,
+                        RankFacts {
+                            executed_nodes: &per.executed_nodes,
+                            anchors,
+                            io,
+                        },
+                    )
+                })
+                .collect()
+        });
     cerulion_core::flashback::resim::judge_resimmable(
         &cerulion_core::flashback::resim::ResimFacts {
             trace_records: trimmed.records.len(),
             departure_records: trimmed.departures,
             rank_first_steps: &rank_first_steps,
+            ranked: ranked.as_ref(),
             // The contract the capture's own `recorder.json` states, the stamp
             // `bag play --resim` reads off the same attachment. No document
             // reads as an unstamped recording.
-            coordination: cerulion_core::flashback::resim::recorded_coordination(recorder_json),
+            coordination,
             // The stamp the same document states, which words an unknown stop
             // cause as `bag play --resim` words it.
-            trace_format: cerulion_core::flashback::resim::recorded_trace_format(recorder_json),
+            trace_format,
             // The hole this recorder watched open in its own
             // read of the ring, and the edges of the record stream that has to
             // straddle it for this capture to be holding it. Measured HERE, over
@@ -9940,8 +10038,9 @@ fn judge_capture_resimmable(
             // `source:` names no producer, a depth below 1 — does the same). The
             // rule the whole shared judge exists for is that the verdict runs
             // the GATE's predicate, so it runs all three steps here.
-            graph_attachment_present: graph_attachment_usable(attachments),
-            required_nodes_known,
+            graph_attachment_present: graph.is_some(),
+            required_nodes_known: required_nodes_known
+                && (ranked.is_some() || worker_manifest_ranks.len() == 1),
             worker_manifest_ranks,
             first_record_refusal,
             state_rings_declared,
@@ -9963,7 +10062,7 @@ fn judge_capture_resimmable(
             // while another rank kept one. The recorder alone can say so: the
             // bag carries no record of a rank's removed steps.
             ranks_without_a_kept_step: &trimmed.ranks_without_a_kept_step,
-            anchor_facts,
+            anchor_facts: anchor_facts.get(&0).map_or(&[][..], Vec::as_slice),
             // The first frame a kept read consumed that the window does not
             // hold. The recorder alone knows it: its taps hold frames from the
             // moment they attached, while it can read the trace and the checkpoint
@@ -10615,6 +10714,7 @@ struct Recorder {
     /// this trigger with it (one kill switch for the whole feature, no second
     /// knob).
     verdict: Option<verdict_observer::VerdictObserver>,
+    stall_retries: verdict_observer::StallRetries,
     taps: Vec<TapState>,
     rings: Vec<TraceRingConsumer>,
     /// Index-aligned with [`rings`](Self::rings) — each ring's
@@ -11224,6 +11324,30 @@ fn fold_price(sticky: Option<u64>, live: Option<u64>) -> Option<u64> {
     }
 }
 
+/// Whether an unsettled ledger entry should be reconsidered on retry (and kept
+/// from being overwritten by `AppearedAfterBagCreation` once the bag exists).
+fn is_unsettled_retryable(reason: &UntappedReason) -> bool {
+    !reason.is_terminal() || matches!(reason, UntappedReason::BudgetExhausted { .. })
+}
+
+/// Whether a skipped verdict should be settled into `discovery_known` now.
+///
+/// `BudgetExhausted` is only final once the count of successfully attached
+/// discovered taps reaches `DISCOVERY_MAX_TAPS` (or the bag already exists).
+fn should_settle_skipped(
+    reason: &UntappedReason,
+    attached_discovered_taps: usize,
+    bag_created: bool,
+) -> bool {
+    if bag_created {
+        return true;
+    }
+    match reason {
+        UntappedReason::BudgetExhausted { .. } => attached_discovered_taps >= DISCOVERY_MAX_TAPS,
+        _ => reason.is_terminal(),
+    }
+}
+
 fn open_tap(
     mgr: &TransportManager,
     topic: &str,
@@ -11711,7 +11835,7 @@ impl Recorder {
         // call sites already hold an `Arc`, so this is a widening rather than a
         // new requirement — every existing `mgr.` use auto-derefs unchanged.
         mgr: &Arc<TransportManager>,
-        cfg: BagdConfig,
+        mut cfg: BagdConfig,
         shutdown: &AtomicBool,
     ) -> Result<Self, BagdError> {
         // A WINDOW recorder may legitimately declare NOTHING.
@@ -12094,9 +12218,10 @@ impl Recorder {
         // condition is on — the gate refusing kinds under one posture while the
         // observer withholds conditions under another.
         let verdict = flashback.as_ref().map(|plane| {
-            verdict_observer::VerdictObserver::with_posture(
+            verdict_observer::VerdictObserver::with_stall_exclusions(
                 Arc::clone(mgr),
                 plane.settings().posture,
+                std::mem::take(&mut cfg.flashback_stall_exclusions),
             )
         });
         if let Some(v) = verdict.as_ref() {
@@ -12113,6 +12238,7 @@ impl Recorder {
             cfg,
             flashback,
             verdict,
+            stall_retries: Default::default(),
             taps,
             rings,
             ring_gates,
@@ -13139,9 +13265,9 @@ impl Recorder {
     /// Tap what the recording is not yet covering — "data is truth"
     /// (Principle #2) applied to the recorder's own topic universe.
     ///
-    /// Takes an ALREADY-COMPLETED enumeration so the caller decides where the
-    /// directory walk happens (the drive loop's comes off a worker
-    /// thread, arm time's is inline). It judges a scan and never performs one:
+    /// Takes an already completed enumeration. The caller decides where the
+    /// directory walk happens (on the worker during recording, inline at arm
+    /// time). It judges a scan and never performs one:
     /// the enumeration bookkeeping is here, the decision is `plan_and_attach`,
     /// which the refused-attach retry shares.
     ///
@@ -13205,7 +13331,7 @@ impl Recorder {
             .discovery_ledger
             .iter()
             .filter(|(topic, reason)| {
-                !reason.is_terminal() && !self.discovery_known.contains(*topic)
+                is_unsettled_retryable(reason) && !self.discovery_known.contains(*topic)
             })
             .map(|(topic, _)| topic.clone())
             .collect();
@@ -13221,10 +13347,9 @@ impl Recorder {
     ///
     /// `live` is a full enumeration when a scan calls this and the retryable
     /// topics alone when `retry_refused_attaches` does. The prune below keeps a
-    /// verdict only for a topic in `live` or a terminal one. A retry's `live`
-    /// holds every unsettled non-terminal verdict, and settled ones (kept out
-    /// of it) only exist once the bag does, when the first plan has already
-    /// settled or pruned every non-terminal verdict, so a retry prunes nothing.
+    /// verdict only for a topic in `live`, a settled terminal one, or
+    /// `DeclaredNotLive`. A retry's `live` holds every unsettled retryable
+    /// verdict, so a retry prunes nothing.
     fn plan_and_attach(&mut self, mgr: &TransportManager, live: &[String]) {
         let bag_created = self.bag_exists();
         let discovered_taps = self
@@ -13303,20 +13428,22 @@ impl Recorder {
             }
         }
 
+        let attached_discovered_taps = discovered_taps + added;
         for (topic, reason) in decision.skipped {
-            // A topic that was live all along and merely failed
-            // to ATTACH must not be re-labelled "appeared after bag creation".
-            // That verdict is terminal, so it would overwrite the true reason
-            // (and its transport error) permanently, and its remedy — widen the
-            // discovery window — cannot help a tap that could not be opened.
+            // A topic that was live all along and merely failed to ATTACH (or
+            // was held out by a planned-but-failed attach's tentative budget
+            // slot) must not be re-labelled "appeared after bag creation".
             // Keep the substantive prior reason and simply stop re-deciding it.
             let reason = match (&reason, self.discovery_ledger.get(&topic)) {
-                (UntappedReason::AppearedAfterBagCreation, Some(prior)) if !prior.is_terminal() => {
+                (UntappedReason::AppearedAfterBagCreation, Some(prior))
+                    if is_unsettled_retryable(prior) =>
+                {
                     prior.clone()
                 }
                 _ => reason,
             };
-            let terminal_now = reason.is_terminal() || bag_created;
+            let terminal_now =
+                should_settle_skipped(&reason, attached_discovered_taps, bag_created);
             if terminal_now {
                 // Settled: never re-decide, never re-log.
                 self.discovery_known.insert(topic.clone());
@@ -13340,13 +13467,29 @@ impl Recorder {
         }
 
         // Prune verdicts for producers that are GONE: a transient topic that
-        // failed to attach once must not keep the recording marked
-        // coverage-INCOMPLETE for a producer that no longer exists. Terminal
-        // verdicts stay — they describe a decision this run made, not a
-        // condition that can lapse.
+        // failed to attach (or was only tentatively budget-refused while a slot
+        // remained free) must not keep the recording marked coverage-INCOMPLETE
+        // for a producer that no longer exists. Settled terminal verdicts and
+        // `DeclaredNotLive` stay; a declared-untapped topic whose transient
+        // producer disappeared reverts to its seeded verdict instead of
+        // vanishing from coverage.
         let live_set: BTreeSet<&String> = live.iter().collect();
-        self.discovery_ledger
-            .retain(|topic, reason| reason.is_terminal() || live_set.contains(topic));
+        let mut restore_declared = Vec::new();
+        self.discovery_ledger.retain(|topic, reason| {
+            let keep_if_gone = reason.is_terminal()
+                && (!matches!(reason, UntappedReason::BudgetExhausted { .. })
+                    || self.discovery_known.contains(topic));
+            if keep_if_gone || live_set.contains(topic) {
+                return true;
+            }
+            if let Some((_, seeded)) = self.cfg.declared_untapped.iter().find(|(t, _)| t == topic) {
+                restore_declared.push((topic.clone(), seeded.clone()));
+            }
+            false
+        });
+        for (topic, seeded) in restore_declared {
+            self.discovery_ledger.insert(topic, seeded);
+        }
 
         // Settle accounting: only a tap ACTUALLY ADDED re-opens the window. A
         // topic that keeps failing to attach is re-planned on every scan, and
@@ -14620,6 +14763,7 @@ impl Recorder {
             display_dir: self.cfg.status_display_dir.clone(),
             size_cap_bytes: self.cfg.size_cap_bytes,
             chunk_max_bytes: self.cfg.chunk_max_bytes,
+            compression: self.cfg.compression,
             created_topics: topics,
             schema_catalog: self.resolved_catalog.clone(),
             ring_manifest_attachments,
@@ -14721,6 +14865,14 @@ impl Recorder {
             writable,
             ring_records_live,
         });
+        // Channel set is now closed: settle any pending tentative
+        // `BudgetExhausted` verdicts so a subsequent disappearance scan cannot
+        // prune the coverage gap before a retry runs.
+        for (topic, reason) in &self.discovery_ledger {
+            if matches!(reason, UntappedReason::BudgetExhausted { .. }) {
+                self.discovery_known.insert(topic.clone());
+            }
+        }
         Ok(())
     }
 
@@ -16217,10 +16369,9 @@ impl Recorder {
     /// hand somebody else's `cerulion flashback` invocation this capture's
     /// verdict. Nobody waits on this one — `publish_outcome` sends it where no
     /// requester is listening, and is a no-op outright when the responder is
-    /// absent — so the mint buys uniqueness for one clock read per CONFIRMED
-    /// verdict, which is a rare event by construction.
+    /// absent. Each confirmed verdict and its possible retry get distinct ids.
     fn service_monitor_verdicts(&mut self, now_ns: u64) {
-        use cerulion_core::flashback::channel::{mint_request_id, FlashbackRequestFrame};
+        use cerulion_core::monitor::MonitorCondition;
 
         // Disjoint field borrows: `verdict`, `taps` and `flashback` are three
         // fields, so the sample can be taken while the tap list is borrowed. The
@@ -16237,9 +16388,13 @@ impl Recorder {
             // number lines. Passing this one made every age `saturating_sub` to 0
             // on a long-uptime robot, so every topic read `Streaming` forever and
             // `stalled` could never fire. See `VerdictObserver::now_ns`.
-            v.sample(topics)
+            v.sample_with(topics, |alert, action| {
+                let stall =
+                    (alert.condition == MonitorCondition::Stalled).then_some(alert.raised_at_ms);
+                (action, stall)
+            })
         };
-        for action in actions {
+        for (action, stall_raised_at_ms) in actions {
             match action {
                 verdict_observer::VerdictAction::Capture(request) => {
                     // WARN: a topic that stalls or changes rate mid-run is a
@@ -16250,40 +16405,10 @@ impl Recorder {
                         detail = %request.detail,
                         "flashback: a monitor verdict fired — asking to capture the moment"
                     );
-                    let frame = FlashbackRequestFrame {
-                        request_id: mint_request_id(),
-                        request,
-                    };
-                    // This site is the SAME single-copy shape
-                    // as the run-vanished latch — `VerdictObserver` emits a
-                    // `Capture` once per TRANSITION and re-arms only after a
-                    // `Recover` edge, so nothing re-publishes a verdict refused
-                    // while a capture is mid-write, and the condition must clear
-                    // and re-occur before another is offered.
-                    //
-                    // NOT latched here, deliberately and with the cost stated: a
-                    // verdict queue needs its own bound, its own dedup and its own
-                    // arms, which is a feature of its own rather than a fix to
-                    // this site. What ships instead is the necessary
-                    // minimum — the loss is COUNTED and said out loud rather than
-                    // discarded in silence, which is the actual defect class.
-                    // Latching is not implemented.
-                    if matches!(
-                        self.decide_flashback_request(&frame, now_ns),
-                        RequestDisposition::RetryLater
-                    ) {
-                        tracing::warn!(
-                            subject = %frame.request.subject,
-                            "flashback: a monitor verdict asked for a capture while a \
-                             previous one was still being written — this verdict is LOST, and \
-                             the monitor will not ask again until the condition clears and \
-                             re-occurs"
-                        );
-                        self.monitor_verdict_captures_lost =
-                            self.monitor_verdict_captures_lost.saturating_add(1);
-                    }
+                    self.request_monitor_capture(request, now_ns, stall_raised_at_ms);
                 }
                 verdict_observer::VerdictAction::Recover { subject } => {
+                    self.stall_retries.cancel(&subject);
                     // The recovery EDGE. Without it the regime stays open for
                     // the rest of the run and a LATER, genuinely new occurrence
                     // of the same condition is silently swallowed — which is
@@ -16307,6 +16432,43 @@ impl Recorder {
                     }
                 }
             }
+        }
+        for request in self.stall_retries.take_due(now_ns) {
+            self.request_monitor_capture(request, now_ns, None);
+        }
+    }
+
+    fn request_monitor_capture(
+        &mut self,
+        request: cerulion_core::flashback::trigger::CaptureRequest,
+        now_ns: u64,
+        stall_raised_at_ms: Option<u64>,
+    ) {
+        use cerulion_core::flashback::channel::{mint_request_id, FlashbackRequestFrame};
+
+        let frame = FlashbackRequestFrame {
+            request_id: mint_request_id(),
+            request,
+        };
+        match self.decide_flashback_request(&frame, now_ns) {
+            RequestDisposition::Refractory { retry_at_ns } => {
+                if let Some(raised_at_ms) = stall_raised_at_ms {
+                    self.stall_retries
+                        .defer(frame.request, retry_at_ns, raised_at_ms);
+                }
+            }
+            RequestDisposition::RetryLater => {
+                tracing::warn!(
+                    subject = %frame.request.subject,
+                    "flashback: a monitor verdict asked for a capture while a \
+                     previous one was still being written. This verdict is LOST, and \
+                     the monitor will not ask again until the condition clears and \
+                     re-occurs"
+                );
+                self.monitor_verdict_captures_lost =
+                    self.monitor_verdict_captures_lost.saturating_add(1);
+            }
+            RequestDisposition::Settled => {}
         }
     }
 
@@ -16462,7 +16624,7 @@ impl Recorder {
                 // per regime (`runtime_rate_cap_latch`), since such a requester
                 // re-publishes the same request while it lingers. Every other
                 // refusal stays INFO: an open regime or a refractory floor means
-                // the cause already has its capture, `Disabled` is a switch an
+                // the cause has a previous capture, `Disabled` is a switch an
                 // operator turned off, and a manual, e-stop or declared request
                 // is not one the runtime raised (a manual request's verb prints
                 // its own refusal).
@@ -16499,14 +16661,20 @@ impl Recorder {
                         "flashback: request suppressed"
                     );
                 }
+                let disposition = match reason {
+                    cerulion_core::flashback::trigger::SuppressReason::Refractory {
+                        retry_in_ns,
+                    } => RequestDisposition::Refractory {
+                        retry_at_ns: now_ns.saturating_add(retry_in_ns),
+                    },
+                    _ => RequestDisposition::Settled,
+                };
                 if let Some(plane) = self.flashback.as_ref() {
                     plane.publish_outcome(frame.request_id, FlashbackOutcome::Suppressed(reason));
                 }
+                return disposition;
             }
         }
-        // Captured, extended or SUPPRESSED — all three are decisions this
-        // recorder has made about this request. Only the writer-busy refusal
-        // above is transient.
         RequestDisposition::Settled
     }
 
@@ -16819,13 +16987,6 @@ impl Recorder {
         // an acceptable conservatism while only a `--record` run held rings;
         // now every multi-process run does, so it would be the DEFAULT verdict
         // on the smallest shape there is.
-        //
-        // Built from ONE filtered vector, and `required_nodes_known` below is
-        // derived from the SAME one. `required_nodes_known` is deliberately NOT
-        // relaxed here: it gates the anchor-completeness REFUSAL, that refusal
-        // belongs to the reader work, and relaxing it in the same commit that
-        // fills the table would turn a conservative refusal into an acceptance
-        // whose reader is not ready for it.
         let worker_rings: Vec<&RingIdentity> = self
             .ring_identities
             .iter()
@@ -16835,7 +16996,8 @@ impl Recorder {
             .iter()
             .map(|r| (r.rank, r.node_ids.clone()))
             .collect();
-        let required_nodes_known = worker_rings.len() == 1;
+        let required_nodes_known =
+            !worker_rings.is_empty() && worker_rings.len() == trim_node_ids.len();
 
         let Some(closed) = self.flashback.as_mut().and_then(|p| p.finish_capture()) else {
             return;
@@ -17065,45 +17227,32 @@ impl Recorder {
                     // nothing: it can satisfy no required node, and inventing an id
                     // for it would let a capture claim coverage of a node that does
                     // not exist.
-                    let facts: Vec<cerulion_core::state_restore::AnchorFact> = checkpoints
-                        .iter()
-                        .flat_map(|checkpoint| {
-                            checkpoint.anchors.iter().map(move |a| (*checkpoint, a))
-                        })
-                        .filter_map(|(checkpoint, a)| {
-                            let node = a.node.clone()?;
-                            Some(cerulion_core::state_restore::AnchorFact {
-                                // Each fact carries ITS OWN member's run and
-                                // step, never the folded scalar: the ranks may
-                                // sit at different steps, and stamping one rank's
-                                // step onto another rank's anchor would describe
-                                // a checkpoint that was never taken.
+                    use cerulion_core::state_restore::{AnchorFact, AnchorOutcome};
+                    let mut facts: BTreeMap<u32, Vec<AnchorFact>> = BTreeMap::new();
+                    for checkpoint in &checkpoints {
+                        for a in &checkpoint.anchors {
+                            let (Some(node), Some(rank)) =
+                                (&a.node, anchor_window::producer_rank(&a.records))
+                            else {
+                                continue;
+                            };
+                            let outcome = match a.kind {
+                                anchor_window::AnchorKind::Complete => AnchorOutcome::Complete,
+                                anchor_window::AnchorKind::Skipped => {
+                                    let Some(cause) = a.skip_cause() else {
+                                        continue;
+                                    };
+                                    AnchorOutcome::Skipped(cause)
+                                }
+                            };
+                            facts.entry(rank).or_default().push(AnchorFact {
                                 run_id: checkpoint.run_id,
                                 step: checkpoint.step,
-                                node,
-                                outcome: match a.kind {
-                                    anchor_window::AnchorKind::Complete => {
-                                        cerulion_core::state_restore::AnchorOutcome::Complete
-                                    }
-                                    // The cause is READ from the skip record rather
-                                    // than assumed — `plan_restore` renders it into
-                                    // the sentence an operator reads, so a wrong one
-                                    // would send them after the wrong problem. A
-                                    // skip whose record cannot be read reports the
-                                    // anchor MISSING (absent from the facts), which
-                                    // is the conservative direction.
-                                    anchor_window::AnchorKind::Skipped => match a.skip_cause() {
-                                        Some(cause) => {
-                                            cerulion_core::state_restore::AnchorOutcome::Skipped(
-                                                cause,
-                                            )
-                                        }
-                                        None => return None,
-                                    },
-                                },
-                            })
-                        })
-                        .collect();
+                                node: node.clone(),
+                                outcome,
+                            });
+                        }
+                    }
                     // The FOLD, and the rule it follows: counts SUM over the
                     // ranks, the two instants take the CONSERVATIVE extreme, and
                     // the fit is the worst rank's. No scalar is ever one ring's
@@ -17268,20 +17417,8 @@ impl Recorder {
                 // written, so such a capture stays byte-identical to an older
                 // one.
                 //
-                // The ring count handed to the verdict is the SAME
-                // number the coverage manifest is written with, and it used to be
-                // a literal `0`. That put the capture's own two answers out of
-                // step on the ordinary multi-process no-anchor path: the bag said
-                // `rings_declared: N` while the judge was told `0`, so it skipped
-                // the `MultiRingAmbiguous` arm and reported whatever came next —
-                // an ANCHOR-shaped reason — against a replay that refuses at
-                // `read_bag_anchors` on the very count in the bag. The judge reads
-                // the manifest's number because the manifest is what resim reads.
-                //
-                // Read off `self.cfg.state_rings` rather than off the Embedded
-                // arm's discovered-ring set, for the reason that arm cannot be
-                // used here: with no checkpoint there is nothing to discover
-                // rings FROM, and what resim consults is the DECLARED count.
+                // With no checkpoint, the coverage manifest and the judge
+                // both use the declared ring count.
                 Err(reason) => (
                     None,
                     observed_arm
@@ -17289,7 +17426,7 @@ impl Recorder {
                         .map(|arm| build_arm_only_state_coverage(arm, self.cfg.state_rings.len())),
                     flashback_plane::AnchorReport::Absent(reason),
                     format!("none ({})", reason.as_wire()),
-                    (Vec::new(), self.cfg.state_rings.len()),
+                    (BTreeMap::new(), self.cfg.state_rings.len()),
                 ),
             };
         // Strictly never frames-only, by design.
@@ -17414,79 +17551,90 @@ impl Recorder {
         // read ONCE and used by both the verdict and the manifest, so the two
         // cannot disagree about the same run.
         let drain = trace_drain::snapshot(&self.trace_drain_state);
-        let trace_records = trimmed.records.len();
-        let resim = judge_capture_resimmable(
-            &trimmed,
+        let worker_ranks = worker_manifest_ranks(&self.ring_identities);
+        let rank_counts = rank_node_counts(&self.ring_identities);
+        let held_frames = held_frames_by_writer(&batches, &first_origins);
+        let trace_ring_coverage = TraceRingCoverage {
+            declared: self.cfg.rings.len(),
+            // DISJOINT by construction: a ring that never opened is in
+            // `rings_unavailable` and never reached the drain, and one the
+            // drain lost is in `rings_retired` and never was unavailable.
+            // A LAP is in neither: the drain re-attaches, and what that
+            // costs is the HOLE the judge is handed below.
+            unreadable: self.rings_unavailable.len() + drain.rings_retired.len(),
+        };
+        // ONE judge for every trace this capture could carry, so the trace it
+        // carries and the verdict it states are about the same records.
+        let judge = |trace: &crate::trace_window::TrimmedTrace| {
+            judge_capture_resimmable(
+                trace,
+                &anchor_report,
+                &anchor_facts,
+                rings_seen,
+                &attachments,
+                // One node table per worker, excluding the departure ring.
+                required_nodes_known,
+                // The worker roster `run_replay`'s gate 5 checks for
+                // contiguity, built by the rule that gate uses, see
+                // `worker_manifest_ranks`.
+                &worker_ranks,
+                // The SAME walk `run_replay`'s gate makes over the SAME records, in
+                // the SAME order, against the rank tables this capture is about to
+                // attach, see `rank_node_counts`.
+                cerulion_core::trace_ring::first_trace_record_refusal(
+                    trace.records.iter(),
+                    &rank_counts,
+                ),
+                // The hole this capture CARRIES, if any. Chosen
+                // through the SAME `TraceGap::spans` predicate the judge re-asks
+                // over the same bounds, so the recorder is selecting WHICH hole
+                // rather than deciding the rule: the rule stays in one place, in
+                // the crate the replayer also reads.
+                //
+                // The BOUNDS are capture-wide, over every record this capture
+                // carries whatever ring it came from, see `gap_spanning_carried`
+                // for why that is the correct judge and a per-ring one is not.
+                drain
+                    .gap_spanning_carried(&trace.records)
+                    .filter(|_| !trace.records.is_empty()),
+                // What this recorder was DECLARED versus what
+                // it has a reader for.
+                trace_ring_coverage,
+                // The rank holes, through the SAME method the warn calls, so the
+                // sentence a capture stores and the sentence the operator was
+                // warned with name the same ranks by construction rather than by
+                // two copies of one rule agreeing. See `Self::state_rank_holes`,
+                // which also states why it recomputes, and the read above for why
+                // the call cannot sit here.
+                &state_rank_holes,
+                // …and whether the walk that fills it ran at all, read at the same
+                // place and for the same borrow reason.
+                state_rank_space_walked,
+                // Every frame the kept reads consumed, against the frames this
+                // capture writes.
+                cerulion_core::flashback::resim::first_frame_gap(&trace.named_frames, &held_frames),
+            )
+        };
+        let trimmed_verdict = judge(&trimmed);
+        // A checkpoint must not cost a capture the start it already holds. A
+        // trace trimmed through its checkpoints is resumed from them, and a
+        // replay refuses some resumes (several state rings: per-rank resume is
+        // not supported). When it refuses this one, and the WHOLE retention
+        // still begins at step 0 on every rank, the replay can run from the
+        // start instead, reading no checkpoint at all: the capture carries the
+        // whole trace, keeps its checkpoints, and states that verdict. If the
+        // whole step-0 trace itself fails with `ResimGap::FrameNotHeld`, keep
+        // the whole trace and surface that `FrameNotHeld` refusal instead of
+        // reverting to the step-1-trimmed trace and reporting a misleading
+        // `RankedStarts` refusal.
+        let (trimmed, resim) = select_capture_trace_and_verdict(
             &anchor_report,
-            &anchor_facts,
-            rings_seen,
-            &attachments,
-            // The node map is KNOWN iff exactly one WORKER trace ring supplied
-            // it. Computed beside `trim_node_ids`, from the SAME filtered
-            // vector, so the two cannot drift — the pairing is what stops an
-            // empty node list being read as "no node executed", and relaxing the
-            // count without moving `trim_node_ids` in lockstep would turn a
-            // conservative refusal into a VACUOUS acceptance.
-            //
-            // **The departure ring is excluded from BOTH.** Before that,
-            // a ONE-worker-group multi-process run (rank 0 plus the departure
-            // ring) reported `AmbiguousNodeMap` for a ring that by construction
-            // names no node — conservative in the safe direction, and tolerable
-            // while only a `--record` run held rings. With every multi-process
-            // run holding them it would be the DEFAULT verdict on the smallest
-            // deployment there is.
-            required_nodes_known,
-            // The worker roster `run_replay`'s gate 5 checks for
-            // contiguity, built by the rule that gate uses — see
-            // `worker_manifest_ranks`.
-            &worker_manifest_ranks(&self.ring_identities),
-            // The SAME walk `run_replay`'s gate makes over the SAME records, in
-            // the SAME order, against the rank tables this capture is about to
-            // attach — see `rank_node_counts`.
-            cerulion_core::trace_ring::first_trace_record_refusal(
-                trimmed.records.iter(),
-                &rank_node_counts(&self.ring_identities),
-            ),
-            // The hole this capture CARRIES, if any. Chosen
-            // through the SAME `TraceGap::spans` predicate the judge re-asks
-            // over the same bounds, so the recorder is selecting WHICH hole
-            // rather than deciding the rule — the rule stays in one place, in
-            // the crate the replayer also reads.
-            //
-            // The BOUNDS are capture-wide, over every record this capture
-            // carries whatever ring it came from — see `gap_spanning_carried`
-            // for why that is the correct judge and a per-ring one is not.
-            drain
-                .gap_spanning_carried(&trimmed.records)
-                .filter(|_| trace_records > 0),
-            // What this recorder was DECLARED versus what
-            // it has a reader for.
-            TraceRingCoverage {
-                declared: self.cfg.rings.len(),
-                // DISJOINT by construction: a ring that never opened is in
-                // `rings_unavailable` and never reached the drain, and one the
-                // drain lost is in `rings_retired` and never was unavailable.
-                // A LAP is in neither — the drain re-attaches, and what that
-                // costs is the HOLE above.
-                unreadable: self.rings_unavailable.len() + drain.rings_retired.len(),
-            },
-            // The rank holes, through the SAME method the warn calls, so the
-            // sentence a capture stores and the sentence the operator was
-            // warned with name the same ranks by construction rather than by
-            // two copies of one rule agreeing. See `Self::state_rank_holes`,
-            // which also states why it recomputes, and the read above for why
-            // the call cannot sit here.
-            &state_rank_holes,
-            // …and whether the walk that fills it ran at all, read at the same
-            // place and for the same borrow reason.
-            state_rank_space_walked,
-            // Every frame the kept reads consumed, against the frames this
-            // capture writes.
-            cerulion_core::flashback::resim::first_frame_gap(
-                &trimmed.named_frames,
-                &held_frames_by_writer(&batches, &first_origins),
-            ),
+            trimmed,
+            trimmed_verdict,
+            || plane.select_trace_untrimmed(&trace_snapshot, &trim_node_ids),
+            &judge,
         );
+        let trace_records = trimmed.records.len();
         // The earlier handoff, with the seam it left OPEN now CLOSED.
         //
         // `trace_records_carried` is a literal `0` here, and for good reason:
@@ -17549,6 +17697,9 @@ impl Recorder {
                 anchor: anchor_report,
                 handoff,
                 resim: &resim,
+                // Off the trace this capture CARRIES, which is what a replay
+                // starts from.
+                resim_from_start: trimmed.begins_at_step_zero(),
                 // `target(S-1)`, recovered from the boundary
                 // record the trim discards — the value resim's own scoping
                 // comment says it cannot compute.
@@ -17571,6 +17722,7 @@ impl Recorder {
             coverage,
             record_coverage,
             chunk_max_bytes,
+            compression: self.cfg.compression,
             anchor,
             state_coverage,
             trace: trimmed.records,
@@ -17892,11 +18044,33 @@ impl Recorder {
             }
             if move_out {
                 // Nothing else consumes this buffer, so it MOVES whole and the
-                // mark is trivially zero afterwards.
+                // mark is trivially zero afterwards. Window-only mode has no
+                // continuous writer thread (`flush_threaded` never runs), so
+                // commit per-tap health counters (`frames_recorded`,
+                // `frames_lost`, `gap_events`, headerless, and producer labels)
+                // right here as each batch enters the rolling window.
                 if tap.held.is_empty() {
                     continue;
                 }
-                plane.harvest(idx, now_ns, std::mem::take(&mut tap.held));
+                let batch = std::mem::take(&mut tap.held);
+                let mut headerless = 0u64;
+                let mut labels = 0u64;
+                for (header, origin, _payload) in batch.iter() {
+                    if origin.is_labeled() {
+                        labels += 1;
+                    }
+                    match header {
+                        Some((seq, _)) => tap.observe_committed_seq(seq),
+                        None => headerless += 1,
+                    }
+                }
+                tap.count += batch.len() as u64;
+                tap.producer_labels += labels;
+                if tap.producers.take_catch_up().is_some() {
+                    tap.label_catch_up = true;
+                }
+                note_headerless(tap, headerless);
+                plane.harvest(idx, now_ns, batch);
                 tap.window_harvested = 0;
             } else {
                 // A `--record` tap's staging is emptied at a FLUSH, not here, so
@@ -19342,7 +19516,8 @@ pub fn run_bagd(
         tracing::info!(ready_file = %ready.display(), "bagd wrote ready-file");
     }
 
-    if let Err(e) = drive_loop(&mut rec, &mgr, &shutdown) {
+    let scanner = discovery_scan::DiscoveryScanner::start(&mgr, rec.cfg.discover_live);
+    if let Err(e) = drive_loop(&mut rec, &mgr, &shutdown, scanner) {
         // The single error choke point: every
         // error class that escapes the loop (tap drain, ring drain incl.
         // RingOverrun, writer creation, flush, rotation) salvages already-held
@@ -19400,7 +19575,15 @@ pub fn run_bagd(
                 || summary.frames_lost > 0
                 || coverage_incomplete
             {
+                let wrote_continuous = !summary.bag_paths.is_empty();
+                let wrote_flashback = rec
+                    .flashback
+                    .as_ref()
+                    .is_some_and(|plane| plane.stats().captures_written > 0);
                 tracing::warn!(
+                    continuous_health_attachment = wrote_continuous.then_some(RECORD_HEALTH_ATTACHMENT),
+                    flashback_health_attachment = wrote_flashback.then_some(CAPTURE_RECORDER_HEALTH_ATTACHMENT),
+                    coverage_attachment = (wrote_continuous || wrote_flashback).then_some(RECORD_COVERAGE_ATTACHMENT),
                     files = summary.bag_paths.len(),
                     messages = summary.messages,
                     chunks = summary.chunks,
@@ -19411,7 +19594,7 @@ pub fn run_bagd(
                     prefix_lost = summary.record_coverage.prefix_lost_total(),
                     untapped,
                     mirrors_established = ?summary.record_coverage.mirrors_established,
-                    "bagd finalized WITH ANOMALIES: frames_lost frames overflowed a tap's queue, \
+                    "bagd finalized WITH ANOMALIES: frames_lost counts missing wire sequences, \
                      and ANY dropped_unwritten frames were drained but never written (a dead or \
                      errored writer thread) — neither is in the bag; prefix_lost frames were \
                      committed before a tap's FIRST recorded frame, so they are missing from the \
@@ -19419,8 +19602,8 @@ pub fn run_bagd(
                      compare against yet); headerless frames carry fabricated seq/time 0; \
                      untapped counts LIVE producers absent from the bag entirely; \
                      mirrors_established=Some(false) means a topic IN the bag may be another \
-                     robot's mirrored stream — see the record_health.json + \
-                     record_coverage.json attachments"
+                     robot's mirrored stream. See the listed health and coverage attachments, \
+                     if any"
                 );
             } else {
                 // Clean finalize: `debug!`. The same counters print once more
@@ -19492,6 +19675,7 @@ fn drive_loop(
     rec: &mut Recorder,
     mgr: &Arc<TransportManager>,
     shutdown: &AtomicBool,
+    mut scanner: discovery_scan::DiscoveryScanner,
 ) -> Result<(), BagdError> {
     let start = Instant::now();
     // Hand the recorder the ONE clock the settle hold is measured
@@ -19507,15 +19691,6 @@ fn drive_loop(
     let mut last_status = Instant::now();
     // The absorbance verdict's own throttle mark.
     let mut last_absorbance = Instant::now();
-    // Live-topic discovery. An OBSERVATION of the machine, not part
-    // of the write path, and it has no clock at all: a worker thread blocks on
-    // a kernel watch of the iceoryx2 service directory and enumerates when
-    // something actually changes. The loop consumes whatever that worker has
-    // published (O(1)) and never walks the directory itself - a walk costs
-    // 117.5 ms at 86 live topics and overflowed the fast topics' queues while it
-    // ran. The one-apply-per-enumeration rule and every decision a scan feeds
-    // are unchanged; see `discovery_scan`.
-    let mut scanner = discovery_scan::DiscoveryScanner::start(mgr, rec.cfg.discover_live);
     // The state-ring sweep's own cadence clock. `None` so pass 1
     // sweeps immediately — a mid-run attach's rings are already there and
     // waiting a full interval for them would only delay the first anchor.
@@ -19672,10 +19847,7 @@ fn drive_loop(
         // `ensure_writer` so a producer that appeared during the schema-wait
         // grace still gets a channel in the bag.
         //
-        // `next_scan` is a mutex take on the shipping path — the walk
-        // itself happened on the worker thread, and only because the service
-        // directory changed. It hands back at most ONE scan per enumeration, so
-        // the loop can never be handed the same snapshot twice.
+        // The worker hands off each completed snapshot at most once.
         if let Some(scan) = scanner.next_scan(mgr) {
             // A PLANNED scan re-tried the refused attaches itself.
             if rec.apply_discovery(mgr, scan) {
@@ -19687,6 +19859,9 @@ fn drive_loop(
             // file in the service directory, so nothing prompts a walk.
             last_attach_retry = Some(Instant::now());
             let _replanned = rec.retry_refused_attaches(mgr);
+        }
+        if scanner.observe_worker_interruption() {
+            rec.enumeration_failures += 1;
         }
         // The settle decision, AFTER this pass's scan is applied: a scan that
         // just added a tap has restarted the quiet window, so the bag is never
@@ -19877,7 +20052,7 @@ impl Recorder {
     /// writer) for exercising [`drain_rings`](Self::drain_rings)' multi-process rank
     /// stamping in isolation. Trace rings are plain POSIX SHM, so no iceoryx2 is
     /// involved; every non-ring field is empty/zero. NOT a production path —
-    /// `setup` still requires at least one tap.
+    /// `setup` needs a tap set or a window recorder with live discovery.
     fn rings_only_for_test(rings: Vec<TraceRingConsumer>) -> Self {
         Self {
             cfg: BagdConfig::new(PathBuf::from("/dev/null"), Vec::new()),
@@ -19885,6 +20060,7 @@ impl Recorder {
             // No plane, so no verdict observer — the production gating rule,
             // restated here rather than worked around.
             verdict: None,
+            stall_retries: Default::default(),
             taps: Vec::new(),
             // No gate is needed: this constructor's rings are never drained
             // (the tests it serves drive reporting, not the write path), and a
@@ -23694,6 +23870,111 @@ mod tap_listener_drain_tests {
 }
 
 #[cfg(test)]
+mod discovery_interruption_tests {
+    use super::*;
+    use cerulion_bag::BagReader;
+    use cerulion_core::clock::VirtualClock;
+    use cerulion_core::flashback::channel::{mint_request_id, FlashbackRequestFrame};
+    use cerulion_core::flashback::trigger::CaptureRequest;
+    use cerulion_core::testing::iceoryx_test_config;
+    use cerulion_core::transport::TransportConfig;
+
+    #[test]
+    #[serial_test::serial]
+    fn a_source_missed_after_discovery_stopped_leaves_unknown_coverage_in_the_bag() {
+        let dir = tempfile::tempdir().unwrap();
+        let out = dir.path().join("fresh.mcap");
+        let mgr = TransportManager::init_for_test(
+            TransportConfig {
+                node_name: "bagd_discovery_interruption".into(),
+                clock: Arc::new(VirtualClock::new()),
+                subscriber_buffer_size: 16,
+                network: None,
+            },
+            iceoryx_test_config(),
+        )
+        .unwrap();
+        assert!(mgr.list_topics().unwrap().is_empty());
+        let mut cfg = BagdConfig::new(out, Vec::new());
+        cfg.flashback = Some(flashback_plane::FlashbackSettings {
+            window_span: Duration::from_secs(30),
+            window_max_bytes: 1 << 20,
+            anchor_max_bytes: 1 << 20,
+            anchor_cap_basis: cerulion_core::flashback::CapBasis::Env,
+            trace_max_bytes: 1 << 20,
+            dir: dir.path().to_path_buf(),
+            label: "discovery".into(),
+            caps: Default::default(),
+            policy: Default::default(),
+            posture: Default::default(),
+            exclude_topics: Default::default(),
+            window_only: true,
+            tap_budget_bytes: 1 << 20,
+        });
+        cfg.discover_live = true;
+        cfg.status_period = None;
+        let shutdown = AtomicBool::new(false);
+        let mut rec = Recorder::setup(&mgr, cfg, &shutdown).unwrap();
+        let mut scanner = discovery_scan::DiscoveryScanner::start(&mgr, true);
+        let deadline = Instant::now() + Duration::from_secs(5);
+        loop {
+            if let Some(scan) = scanner.next_scan(&mgr) {
+                assert!(!scan.result.unwrap().iter().any(|topic| topic == "/camera"));
+                break;
+            }
+            assert!(Instant::now() < deadline, "no empty baseline scan");
+            std::thread::yield_now();
+        }
+        scanner.stop_worker_for_test();
+
+        let mut camera = mgr
+            .create_publisher("/camera", MaxSliceLen::const_new(64), 0)
+            .unwrap();
+        let mut frame = [0; WireHeader::SIZE + 1];
+        let mut header = WireHeader::new(7, 0, 1_000);
+        header.total_size = frame.len() as u32;
+        header.write_to_buf(&mut frame[..WireHeader::SIZE]);
+        frame[WireHeader::SIZE] = 42;
+        assert_eq!(camera.publish_raw(&frame).unwrap(), 0);
+
+        let request = FlashbackRequestFrame {
+            request_id: mint_request_id(),
+            request: CaptureRequest::manual("discovery interrupted"),
+        };
+        let _ = rec.decide_flashback_request(&request, 0);
+        let path = rec
+            .flashback
+            .as_ref()
+            .and_then(|plane| plane.active_path())
+            .expect("manual request opens a window")
+            .to_path_buf();
+
+        shutdown.store(true, Ordering::Relaxed);
+        drive_loop(&mut rec, &mgr, &shutdown, scanner).unwrap();
+        rec.finalize().unwrap();
+
+        let reader = BagReader::open(&path).unwrap();
+        let (messages, completeness) = reader.recover_messages().unwrap();
+        assert!(completeness.is_finalized());
+        assert!(!messages.iter().any(|message| message.topic == "/camera"));
+        let attachment = reader
+            .attachment(RECORD_COVERAGE_ATTACHMENT)
+            .unwrap()
+            .unwrap();
+        let coverage: RecordCoverage = serde_json::from_slice(&attachment.data).unwrap();
+        assert!(coverage.window_capture);
+        assert!(coverage.enumerated, "discovery worked at startup");
+        assert!(!coverage.tapped.contains_key("/camera"));
+        assert!(!coverage.untapped.contains_key("/camera"));
+        assert!(
+            coverage.is_incomplete(),
+            "a bag that missed a source while discovery was down must not report complete coverage: {coverage:?}"
+        );
+        assert_eq!(coverage.enumeration_failures, 1);
+    }
+}
+
+#[cfg(test)]
 mod refused_attach_retry_tests {
     //! A discovered topic whose attach the transport REFUSED is retried by
     //! `Recorder::retry_refused_attaches`, with no scan, and attached once the
@@ -23846,6 +24127,425 @@ mod refused_attach_retry_tests {
             }
         }
     }
+
+    fn read_saved_coverage(path: &std::path::Path) -> RecordCoverage {
+        let reader = cerulion_bag::BagReader::open(path).expect("open finalized bag");
+        let att = reader
+            .attachment(RECORD_COVERAGE_ATTACHMENT)
+            .expect("read attachment")
+            .expect("record_coverage.json must be present");
+        serde_json::from_slice(&att.data).expect("parse record_coverage.json")
+    }
+
+    /// 255 discovered taps + live A (one-slot held, fails open) + live B
+    /// (sorted after A): B is budget-refused while A occupies the planned slot,
+    /// stays unsettled because only 255 taps actually attached, and is
+    /// reconsidered and attached once A disappears.
+    #[test]
+    #[serial]
+    fn budget_refused_topic_is_reconsidered_after_planned_attach_fails_and_disappears() {
+        let mgr = isolated_manager();
+        let declared = "/budget_retry/declared";
+        let _declared_pub = mgr
+            .create_publisher(declared, MaxSliceLen::const_new(64), 0)
+            .expect("declared publisher");
+
+        let filler_pubs: Vec<CerulionPublisher> = (0..(DISCOVERY_MAX_TAPS - 1))
+            .map(|i| {
+                let name = format!("/budget_retry/d{i:03}");
+                mgr.create_publisher(&name, MaxSliceLen::const_new(64), 0)
+                    .expect("filler publisher")
+            })
+            .collect();
+        let topic_a = "/budget_retry/z_a";
+        let topic_b = "/budget_retry/z_b";
+        let pub_a = one_slot_publisher(&mgr, topic_a);
+        let holder = mgr
+            .create_data_only_subscriber(topic_a)
+            .expect("hold A's only subscriber slot");
+        let _pub_b = mgr
+            .create_publisher(topic_b, MaxSliceLen::const_new(64), 0)
+            .expect("B publisher");
+
+        let mut rec = armed_recorder(&mgr, declared, "budget_reconsider");
+
+        let discovered_count = |r: &Recorder| {
+            r.taps
+                .iter()
+                .filter(|t| matches!(t.source, TapSource::Discovered))
+                .count()
+        };
+        assert_eq!(discovered_count(&rec), DISCOVERY_MAX_TAPS - 1);
+        assert!(!tapped(&rec, topic_a));
+        assert!(!tapped(&rec, topic_b));
+        assert!(
+            matches!(
+                rec.discovery_ledger.get(topic_a),
+                Some(UntappedReason::AttachFailed { .. })
+            ),
+            "A must be AttachFailed: {:?}",
+            rec.discovery_ledger
+        );
+        assert_eq!(
+            rec.discovery_ledger.get(topic_b),
+            Some(&UntappedReason::BudgetExhausted {
+                budget: DISCOVERY_MAX_TAPS
+            }),
+            "B must be BudgetExhausted while A consumes the planned slot"
+        );
+
+        // While A is still live and failing, sorted order keeps A planned first
+        // and B as BudgetExhausted without exceeding the 256 ceiling.
+        let _ = rec.retry_refused_attaches(&mgr);
+        assert_eq!(discovered_count(&rec), DISCOVERY_MAX_TAPS - 1);
+        assert!(!tapped(&rec, topic_b));
+        assert_eq!(
+            rec.discovery_ledger.get(topic_b),
+            Some(&UntappedReason::BudgetExhausted {
+                budget: DISCOVERY_MAX_TAPS
+            })
+        );
+
+        // A disappears: B must be reconsidered and attached into the free slot.
+        drop(holder);
+        drop(pub_a);
+        rec.rescan_discovery(&mgr);
+
+        assert!(
+            tapped(&rec, topic_b),
+            "B must attach once A disappears and the 256th slot is free"
+        );
+        assert_eq!(discovered_count(&rec), DISCOVERY_MAX_TAPS);
+        assert!(!rec.discovery_ledger.contains_key(topic_b));
+        assert!(!rec.discovery_ledger.contains_key(topic_a));
+        assert!(rec.discovery_known.contains(topic_b));
+        assert_eq!(rec.retry_refused_attaches(&mgr), 0);
+
+        rec.ensure_writer(true).expect("force-create bag");
+        let summary = rec.finalize().expect("finalize bag");
+        assert!(summary.record_coverage.tapped.contains_key(topic_b));
+        assert!(!summary.record_coverage.untapped.contains_key(topic_b));
+        assert!(!summary.record_coverage.untapped.contains_key(topic_a));
+        for path in &summary.bag_paths {
+            let saved = read_saved_coverage(path);
+            assert!(saved.tapped.contains_key(topic_b));
+            assert!(!saved.untapped.contains_key(topic_b));
+            assert!(!saved.untapped.contains_key(topic_a));
+            let _ = std::fs::remove_file(path);
+        }
+        drop(filler_pubs);
+    }
+
+    /// Negative control: when 256 discovered taps are genuinely attached, a
+    /// budget-refused topic is settled into `discovery_known` and is not
+    /// re-planned repeatedly.
+    #[test]
+    #[serial]
+    fn genuinely_full_budget_stays_terminal_and_stops_retrying() {
+        let mgr = isolated_manager();
+        let declared = "/budget_full/declared";
+        let _declared_pub = mgr
+            .create_publisher(declared, MaxSliceLen::const_new(64), 0)
+            .expect("declared publisher");
+
+        let filler_pubs: Vec<CerulionPublisher> = (0..DISCOVERY_MAX_TAPS)
+            .map(|i| {
+                let name = format!("/budget_full/d{i:03}");
+                mgr.create_publisher(&name, MaxSliceLen::const_new(64), 0)
+                    .expect("filler publisher")
+            })
+            .collect();
+        let extra = "/budget_full/z_extra";
+        let _extra_pub = mgr
+            .create_publisher(extra, MaxSliceLen::const_new(64), 0)
+            .expect("extra publisher");
+
+        let mut rec = armed_recorder(&mgr, declared, "budget_full");
+        let discovered_count = rec
+            .taps
+            .iter()
+            .filter(|t| matches!(t.source, TapSource::Discovered))
+            .count();
+        assert_eq!(discovered_count, DISCOVERY_MAX_TAPS);
+        assert!(!tapped(&rec, extra));
+        assert_eq!(
+            rec.discovery_ledger.get(extra),
+            Some(&UntappedReason::BudgetExhausted {
+                budget: DISCOVERY_MAX_TAPS
+            })
+        );
+        assert!(
+            rec.discovery_known.contains(extra),
+            "genuinely full budget must settle the refusal into discovery_known"
+        );
+        assert_eq!(
+            rec.retry_refused_attaches(&mgr),
+            0,
+            "settled budget refusal must not churn retry_refused_attaches"
+        );
+
+        rec.rescan_discovery(&mgr);
+        assert!(!tapped(&rec, extra));
+        assert_eq!(rec.retry_refused_attaches(&mgr), 0);
+        drop(filler_pubs);
+    }
+
+    /// If the bag is created while B is an unsettled `BudgetExhausted`, B must
+    /// settle with its `BudgetExhausted` reason rather than being relabelled
+    /// `AppearedAfterBagCreation`.
+    #[test]
+    #[serial]
+    fn unsettled_budget_refusal_keeps_reason_after_bag_creation() {
+        let mgr = isolated_manager();
+        let declared = "/budget_bag/declared";
+        let _declared_pub = mgr
+            .create_publisher(declared, MaxSliceLen::const_new(64), 0)
+            .expect("declared publisher");
+
+        let filler_pubs: Vec<CerulionPublisher> = (0..(DISCOVERY_MAX_TAPS - 1))
+            .map(|i| {
+                let name = format!("/budget_bag/d{i:03}");
+                mgr.create_publisher(&name, MaxSliceLen::const_new(64), 0)
+                    .expect("filler publisher")
+            })
+            .collect();
+        let topic_a = "/budget_bag/z_a";
+        let topic_b = "/budget_bag/z_b";
+        let _pub_a = one_slot_publisher(&mgr, topic_a);
+        let _holder = mgr
+            .create_data_only_subscriber(topic_a)
+            .expect("hold A's only subscriber slot");
+        let _pub_b = mgr
+            .create_publisher(topic_b, MaxSliceLen::const_new(64), 0)
+            .expect("B publisher");
+
+        let mut rec = armed_recorder(&mgr, declared, "budget_after_bag");
+        assert!(
+            !rec.discovery_known.contains(topic_b),
+            "B must stay unsettled while only 255 discovered taps are attached"
+        );
+        rec.ensure_writer(true).expect("force-create bag");
+        assert!(rec.bag_exists());
+
+        let _ = rec.retry_refused_attaches(&mgr);
+        assert!(!tapped(&rec, topic_b));
+        assert_eq!(
+            rec.discovery_ledger.get(topic_b),
+            Some(&UntappedReason::BudgetExhausted {
+                budget: DISCOVERY_MAX_TAPS
+            }),
+            "unsettled BudgetExhausted must not become AppearedAfterBagCreation"
+        );
+        assert!(rec.discovery_known.contains(topic_b));
+        assert_eq!(rec.retry_refused_attaches(&mgr), 0);
+
+        if let Ok(summary) = rec.finalize() {
+            for path in summary.bag_paths {
+                let _ = std::fs::remove_file(path);
+            }
+        }
+        drop(filler_pubs);
+    }
+
+    /// When A's subscriber slot frees and A attaches into the 256th slot,
+    /// B's previously unsettled `BudgetExhausted` settles into `discovery_known`
+    /// and stops retrying.
+    #[test]
+    #[serial]
+    fn budget_refusal_settles_once_planned_attach_succeeds_and_fills_cap() {
+        let mgr = isolated_manager();
+        let declared = "/budget_heal/declared";
+        let _declared_pub = mgr
+            .create_publisher(declared, MaxSliceLen::const_new(64), 0)
+            .expect("declared publisher");
+
+        let filler_pubs: Vec<CerulionPublisher> = (0..(DISCOVERY_MAX_TAPS - 1))
+            .map(|i| {
+                let name = format!("/budget_heal/d{i:03}");
+                mgr.create_publisher(&name, MaxSliceLen::const_new(64), 0)
+                    .expect("filler publisher")
+            })
+            .collect();
+        let topic_a = "/budget_heal/z_a";
+        let topic_b = "/budget_heal/z_b";
+        let _pub_a = one_slot_publisher(&mgr, topic_a);
+        let holder = mgr
+            .create_data_only_subscriber(topic_a)
+            .expect("hold A's only subscriber slot");
+        let _pub_b = mgr
+            .create_publisher(topic_b, MaxSliceLen::const_new(64), 0)
+            .expect("B publisher");
+
+        let mut rec = armed_recorder(&mgr, declared, "budget_heal");
+        assert!(!rec.discovery_known.contains(topic_b));
+
+        drop(holder);
+        assert_eq!(rec.retry_refused_attaches(&mgr), 2);
+        assert!(tapped(&rec, topic_a));
+        assert!(!tapped(&rec, topic_b));
+        assert!(
+            rec.discovery_known.contains(topic_b),
+            "B must settle once the 256th discovered tap actually attaches"
+        );
+        assert_eq!(
+            rec.discovery_ledger.get(topic_b),
+            Some(&UntappedReason::BudgetExhausted {
+                budget: DISCOVERY_MAX_TAPS
+            })
+        );
+        assert_eq!(rec.retry_refused_attaches(&mgr), 0);
+        drop(filler_pubs);
+    }
+
+    /// After bag creation, if a tentatively budget-refused producer exits and a
+    /// scan runs before any retry, the saved coverage must still report its
+    /// `BudgetExhausted` gap.
+    #[test]
+    #[serial]
+    fn budget_refusal_survives_departure_scan_after_bag_creation() {
+        let mgr = isolated_manager();
+        let declared = "/budget_depart/declared";
+        let _declared_pub = mgr
+            .create_publisher(declared, MaxSliceLen::const_new(64), 0)
+            .expect("declared publisher");
+
+        let filler_pubs: Vec<CerulionPublisher> = (0..(DISCOVERY_MAX_TAPS - 1))
+            .map(|i| {
+                let name = format!("/budget_depart/d{i:03}");
+                mgr.create_publisher(&name, MaxSliceLen::const_new(64), 0)
+                    .expect("filler publisher")
+            })
+            .collect();
+        let topic_a = "/budget_depart/z_a";
+        let topic_b = "/budget_depart/z_b";
+        let _pub_a = one_slot_publisher(&mgr, topic_a);
+        let _holder = mgr
+            .create_data_only_subscriber(topic_a)
+            .expect("hold A's only subscriber slot");
+        let pub_b = mgr
+            .create_publisher(topic_b, MaxSliceLen::const_new(64), 0)
+            .expect("B publisher");
+
+        let mut rec = armed_recorder(&mgr, declared, "budget_depart");
+        assert!(!rec.discovery_known.contains(topic_b));
+
+        rec.ensure_writer(true).expect("force-create bag");
+        assert!(rec.bag_exists());
+        assert!(rec.discovery_known.contains(topic_b));
+
+        // B exits and a full scan runs before any retry_refused_attaches.
+        drop(pub_b);
+        rec.rescan_discovery(&mgr);
+
+        assert_eq!(
+            rec.discovery_ledger.get(topic_b),
+            Some(&UntappedReason::BudgetExhausted {
+                budget: DISCOVERY_MAX_TAPS
+            })
+        );
+
+        let summary = rec.finalize().expect("finalize bag");
+        assert_eq!(
+            summary.record_coverage.untapped.get(topic_b),
+            Some(&UntappedReason::BudgetExhausted {
+                budget: DISCOVERY_MAX_TAPS
+            })
+        );
+        for path in &summary.bag_paths {
+            let saved = read_saved_coverage(path);
+            assert_eq!(
+                saved.untapped.get(topic_b),
+                Some(&UntappedReason::BudgetExhausted {
+                    budget: DISCOVERY_MAX_TAPS
+                })
+            );
+            let _ = std::fs::remove_file(path);
+        }
+        drop(filler_pubs);
+    }
+
+    /// A caller-declared `DeclaredNotLive` topic that appears behind a failing
+    /// planned attach, gets an unsettled `BudgetExhausted`, and then disappears
+    /// untapped must revert to `DeclaredNotLive` (still eligible for discovery)
+    /// rather than vanishing from saved coverage.
+    #[test]
+    #[serial]
+    fn declared_not_live_topic_reverts_when_tentative_budget_refusal_disappears() {
+        let mgr = isolated_manager();
+        let declared = "/budget_declared/declared";
+        let _declared_pub = mgr
+            .create_publisher(declared, MaxSliceLen::const_new(64), 0)
+            .expect("declared publisher");
+
+        let filler_pubs: Vec<CerulionPublisher> = (0..(DISCOVERY_MAX_TAPS - 1))
+            .map(|i| {
+                let name = format!("/budget_declared/d{i:03}");
+                mgr.create_publisher(&name, MaxSliceLen::const_new(64), 0)
+                    .expect("filler publisher")
+            })
+            .collect();
+        let topic_a = "/budget_declared/z_a";
+        let topic_b = "/budget_declared/z_b";
+        let _pub_a = one_slot_publisher(&mgr, topic_a);
+        let _holder = mgr
+            .create_data_only_subscriber(topic_a)
+            .expect("hold A's only subscriber slot");
+
+        let out = std::env::temp_dir().join(format!(
+            "bagd_retry_budget_declared_{}.mcap",
+            std::process::id()
+        ));
+        let mut cfg = BagdConfig::new(out, vec![TapSpec::attach(declared)]);
+        cfg.discover_live = true;
+        cfg.status_period = None;
+        cfg.declared_untapped = vec![(topic_b.to_string(), UntappedReason::DeclaredNotLive)];
+        let mut rec = Recorder::setup(&mgr, cfg, &AtomicBool::new(false)).expect("Recorder::setup");
+
+        assert_eq!(
+            rec.discovery_ledger.get(topic_b),
+            Some(&UntappedReason::DeclaredNotLive)
+        );
+        assert!(!rec.discovery_known.contains(topic_b));
+
+        // B appears behind failing A and gets a tentative BudgetExhausted.
+        let pub_b = mgr
+            .create_publisher(topic_b, MaxSliceLen::const_new(64), 0)
+            .expect("B publisher");
+        rec.rescan_discovery(&mgr);
+        assert_eq!(
+            rec.discovery_ledger.get(topic_b),
+            Some(&UntappedReason::BudgetExhausted {
+                budget: DISCOVERY_MAX_TAPS
+            })
+        );
+        assert!(!rec.discovery_known.contains(topic_b));
+
+        // B disappears untapped: its seeded DeclaredNotLive verdict must be
+        // restored and stay unsettled for future discovery.
+        drop(pub_b);
+        rec.rescan_discovery(&mgr);
+        assert_eq!(
+            rec.discovery_ledger.get(topic_b),
+            Some(&UntappedReason::DeclaredNotLive)
+        );
+        assert!(!rec.discovery_known.contains(topic_b));
+
+        rec.ensure_writer(true).expect("force-create bag");
+        let summary = rec.finalize().expect("finalize bag");
+        assert_eq!(
+            summary.record_coverage.untapped.get(topic_b),
+            Some(&UntappedReason::DeclaredNotLive)
+        );
+        for path in &summary.bag_paths {
+            let saved = read_saved_coverage(path);
+            assert_eq!(
+                saved.untapped.get(topic_b),
+                Some(&UntappedReason::DeclaredNotLive)
+            );
+            let _ = std::fs::remove_file(path);
+        }
+        drop(filler_pubs);
+    }
 }
 
 #[cfg(test)]
@@ -23930,6 +24630,142 @@ mod pre_close_drain_marker_tests {
                 * 1024
                 * 1024,
         }
+    }
+
+    fn check_capture_gaps(window_only: bool, paced: bool) {
+        let mgr = isolated_manager("gaps", 2);
+        let topic = "/preclose/gaps";
+        let mut publisher = mgr
+            .create_publisher(topic, MaxSliceLen::const_new(64), 0)
+            .unwrap();
+        let dir = tempfile::tempdir().unwrap();
+        let mut cfg = BagdConfig::new(
+            dir.path().join("continuous.mcap"),
+            vec![TapSpec::attach(topic)],
+        );
+        cfg.flashback = Some(settings(dir.path(), window_only));
+        let mut rec = Recorder::setup(&mgr, cfg, &AtomicBool::new(false)).unwrap();
+
+        // Roll one batch out of retention before opening the capture.
+        let start = 31_000_000_000;
+        publisher.publish_raw(&frame(39, 8)).unwrap();
+        assert!(rec.drain_taps().unwrap());
+        rec.harvest_window(1);
+        for seq in 40..=47 {
+            publisher.publish_raw(&frame(seq, 8)).unwrap();
+            if paced || seq == 40 || seq == 43 {
+                assert!(rec.drain_taps().unwrap());
+                rec.harvest_window(start + u64::from(seq));
+            }
+        }
+        if !window_only {
+            assert!(rec.drain_taps().unwrap());
+            rec.harvest_window(start + 48);
+            rec.ensure_writer(true).unwrap();
+            rec.flush_threaded(true).unwrap();
+        }
+        let request = FlashbackRequestFrame {
+            request_id: mint_request_id(),
+            request: CaptureRequest::manual("sequence gaps"),
+        };
+        let _ = rec.decide_flashback_request(&request, start + 50);
+        let path = rec
+            .flashback
+            .as_ref()
+            .unwrap()
+            .active_path()
+            .unwrap()
+            .to_owned();
+        rec.service_flashback(start + 51 + POST_WINDOW_NS);
+        let summary = rec.finalize().unwrap();
+
+        let bytes = std::fs::read(path).unwrap();
+        let index = mcap::Summary::read(&bytes)
+            .unwrap()
+            .expect("finalized MCAP");
+        let sequences: Vec<_> = mcap::MessageStream::new(&bytes)
+            .unwrap()
+            .map(Result::unwrap)
+            .filter(|m| m.channel.topic == topic)
+            .map(|m| {
+                assert_eq!(m.data.as_ref(), frame(m.sequence, 8));
+                m.sequence
+            })
+            .collect();
+        let health_index = index
+            .attachment_indexes
+            .iter()
+            .find(|a| a.name == CAPTURE_RECORDER_HEALTH_ATTACHMENT)
+            .unwrap();
+        let attachment = mcap::read::attachment(&bytes, health_index).unwrap();
+        let health: RecordHealth = serde_json::from_slice(&attachment.data).unwrap();
+        let (expected, lost, events): (&[u32], _, _) = if paced {
+            (&[40, 41, 42, 43, 44, 45, 46, 47], 0, 0)
+        } else {
+            // The two-slot queue keeps the last two frames of each burst.
+            (&[40, 42, 43, 46, 47], 3, 2)
+        };
+        let row = &health.topics[topic];
+        assert_eq!(sequences, expected);
+        assert_eq!((row.frames_lost, row.gap_events), (lost, events));
+        assert_eq!((row.first_seq, row.last_seq), (Some(39), Some(47)));
+        assert_eq!(summary.frames_lost, lost);
+        assert_eq!(summary.record_health.topics[topic].gap_events, events);
+        assert_eq!(row.frames_recorded, 1 + expected.len() as u64);
+    }
+
+    #[test]
+    #[serial]
+    fn capture_gaps_paced_window() {
+        check_capture_gaps(true, true);
+    }
+
+    #[test]
+    #[serial]
+    fn capture_gaps_saturated_window() {
+        check_capture_gaps(true, false);
+    }
+
+    #[test]
+    #[serial]
+    fn capture_gaps_count_once_with_continuous_recording() {
+        check_capture_gaps(false, false);
+    }
+
+    #[test]
+    #[serial]
+    fn capture_gaps_keep_wrapping_and_shared_sequences_separate() {
+        let mgr = isolated_manager("streams", 8);
+        let single = "/preclose/wrapping";
+        let shared = "/preclose/shared";
+        let mut a = mgr
+            .create_publisher(single, MaxSliceLen::const_new(64), 0)
+            .unwrap();
+        let mut b = mgr
+            .create_publisher(shared, MaxSliceLen::const_new(64), 0)
+            .unwrap();
+        let mut multi = TapSpec::attach(shared);
+        multi.multi_publisher = true;
+        let dir = tempfile::tempdir().unwrap();
+        let mut cfg = BagdConfig::new(
+            dir.path().join("unused.mcap"),
+            vec![TapSpec::attach(single), multi],
+        );
+        cfg.attached_mid_run = true;
+        cfg.flashback = Some(settings(dir.path(), true));
+        let mut rec = Recorder::setup(&mgr, cfg, &AtomicBool::new(false)).unwrap();
+        for (seq, other) in [(u32::MAX, 10), (0, 40), (2, 90)] {
+            a.publish_raw(&frame(seq, 8)).unwrap();
+            b.publish_raw(&frame(other, 8)).unwrap();
+            assert!(rec.drain_taps().unwrap());
+            rec.harvest_window(other.into());
+        }
+        let summary = rec.finalize().unwrap();
+        assert_eq!(summary.frames_lost, 1);
+        let rows = &summary.record_health.topics;
+        assert_eq!((rows[single].frames_lost, rows[single].gap_events), (1, 1));
+        assert_eq!((rows[shared].frames_lost, rows[shared].gap_events), (0, 0));
+        assert_eq!(summary.record_coverage.tapped[single].prefix_lost, None);
     }
 
     /// What one arm does to the tap between the clean pass and the close.
@@ -24271,7 +25107,7 @@ mod flashback_verdict_level_tests {
     use cerulion_core::clock::VirtualClock;
     use cerulion_core::flashback::channel::{mint_request_id, FlashbackRequestFrame};
     use cerulion_core::flashback::trigger::{CaptureRequest, TriggerPolicy};
-    use cerulion_core::monitor::MONITOR_SAMPLE_INTERVAL_NS;
+    use cerulion_core::monitor::{MonitorCondition, MONITOR_SAMPLE_INTERVAL_NS};
     use cerulion_core::testing::{count_at, iceoryx_test_config, line_level};
     use cerulion_core::transport::TransportConfig;
     use cerulion_core::LivenessState;
@@ -24321,6 +25157,14 @@ mod flashback_verdict_level_tests {
         }
 
         fn with_policy(tag: &str, policy: TriggerPolicy) -> Self {
+            Self::with_config(tag, policy, |_, _| ()).0
+        }
+
+        fn with_config<T>(
+            tag: &str,
+            policy: TriggerPolicy,
+            configure: impl FnOnce(&Arc<TransportManager>, &mut BagdConfig) -> T,
+        ) -> (Self, T) {
             let clock = Arc::new(VirtualClock::new());
             let mgr = TransportManager::init_for_test(
                 TransportConfig {
@@ -24359,31 +25203,34 @@ mod flashback_verdict_level_tests {
                     * 1024
                     * 1024,
             });
+            let extra = configure(&mgr, &mut cfg);
             let rec = Recorder::setup(&mgr, cfg, &AtomicBool::new(false))
                 .expect("Recorder::setup opens the data-only tap");
-            Self {
-                rec,
-                publisher,
-                clock,
-                topic,
-                dir,
-                seq: 0,
-                at_ns: 0,
-            }
+            (
+                Self {
+                    rec,
+                    publisher,
+                    clock,
+                    topic,
+                    dir,
+                    seq: 0,
+                    at_ns: 0,
+                },
+                extra,
+            )
         }
 
         /// One drive pass one monitor interval later, publishing one frame
         /// stamped on the manager's clock first when `publish` is set.
         fn pass(&mut self, publish: bool) {
-            self.at_ns += MONITOR_SAMPLE_INTERVAL_NS;
+            self.drive(MONITOR_SAMPLE_INTERVAL_NS, publish);
+        }
+
+        fn drive(&mut self, elapsed_ns: u64, publish: bool) {
+            self.at_ns += elapsed_ns;
             self.clock.set(self.at_ns);
             if publish {
-                let total = WireHeader::SIZE + 24;
-                let mut header = WireHeader::new(HASH, self.seq, self.at_ns);
-                header.total_size = total as u32;
-                let mut frame = vec![0x5A; total];
-                header.write_to_buf(&mut frame[..WireHeader::SIZE]);
-                self.publisher.publish_raw(&frame).expect("publish");
+                publish_frame(&mut self.publisher, self.seq, self.at_ns);
                 self.seq += 1;
             }
             self.rec.drain_taps().expect("a clean drain");
@@ -24414,11 +25261,74 @@ mod flashback_verdict_level_tests {
         }
 
         fn captures_on_disk(&self) -> usize {
+            self.capture_paths().len()
+        }
+
+        fn stream_then_stall(&mut self) {
+            for _ in 0..STREAMING_PASSES {
+                self.pass(true);
+            }
+            assert!(self.conditions(&self.topic).is_empty());
+            for _ in 0..STALL_CEILING_PASSES {
+                self.pass(false);
+                if self
+                    .conditions(&self.topic)
+                    .contains(&MonitorCondition::Stalled)
+                {
+                    eprintln!("stall confirmed at {} ns", self.at_ns);
+                    return;
+                }
+            }
+            panic!("a periodic source stopped without a stall verdict");
+        }
+
+        fn finish_stall_capture(&mut self) {
+            self.pass(false);
+            let plane = self.rec.flashback.as_mut().unwrap();
+            let joined = plane.join_writer(CAPTURE_SHUTDOWN_DEADLINE);
+            self.rec.settle_join_outcome(joined);
+            assert!(!self.rec.flashback.as_ref().unwrap().writer_busy());
+        }
+
+        fn assert_stall_bags(&self, expected: usize) {
+            let paths = self.capture_paths();
+            eprintln!("at {} ns: {paths:?}", self.at_ns);
+            for path in &paths {
+                let bag = cerulion_bag::BagReader::open(path).unwrap();
+                let manifest = bag
+                    .attachment("__cerulion/flashback.json")
+                    .unwrap()
+                    .unwrap();
+                let json: serde_json::Value = serde_json::from_slice(&manifest.data).unwrap();
+                let causes = json["causes"].as_array().unwrap();
+                assert_eq!(causes.len(), 1);
+                assert_eq!(causes[0]["kind"], "monitor_verdict");
+                assert_eq!(
+                    causes[0]["subject"],
+                    format!("stalled:local:{}", self.topic)
+                );
+            }
+            assert_eq!(paths.len(), expected);
+        }
+
+        fn capture_paths(&self) -> Vec<PathBuf> {
             std::fs::read_dir(&self.dir)
                 .expect("read the flashback dir")
-                .filter_map(|e| e.ok().map(|e| e.path()))
+                .map(|entry| entry.expect("capture directory entry").path())
                 .filter(|p| p.extension().is_some_and(|x| x == "mcap"))
-                .count()
+                .collect()
+        }
+
+        fn conditions(&self, topic: &str) -> Vec<MonitorCondition> {
+            self.rec
+                .verdict
+                .as_ref()
+                .expect("verdict observer")
+                .rows()
+                .into_iter()
+                .find(|row| row.topic == topic)
+                .expect("observed topic")
+                .conditions
         }
     }
 
@@ -24426,6 +25336,356 @@ mod flashback_verdict_level_tests {
         fn drop(&mut self) {
             let _ = std::fs::remove_dir_all(&self.dir);
         }
+    }
+
+    fn publish_frame(publisher: &mut CerulionPublisher, seq: u32, at_ns: u64) {
+        const TOTAL: usize = WireHeader::SIZE + 24;
+        let mut header = WireHeader::new(HASH, seq, at_ns);
+        header.total_size = TOTAL as u32;
+        let mut frame = [0x5A; TOTAL];
+        header.write_to_buf(&mut frame[..WireHeader::SIZE]);
+        publisher.publish_raw(&frame).expect("publish");
+    }
+
+    #[test]
+    #[serial]
+    #[tracing_test::traced_test]
+    fn without_an_opt_out_each_stalled_topic_starts_a_capture() {
+        check_request_driven_camera(None, 1);
+    }
+
+    #[test]
+    #[serial]
+    #[tracing_test::traced_test]
+    fn an_on_demand_camera_stays_in_the_window_without_triggering_a_stall_capture() {
+        check_request_driven_camera(Some("/verdict_level/camera"), 0);
+    }
+
+    fn check_request_driven_camera(exclusions: Option<&str>, expected_camera_captures: usize) {
+        const CAMERA: &str = "/verdict_level/camera";
+        const REQUEST: &str = "/verdict_level/requests";
+        const STEP_NS: u64 = 100_000_000;
+        let (mut h, (mut camera, mut requests, mut camera_inbox)) = Harness::with_config(
+            "camera_status",
+            TriggerPolicy {
+                post_window_ns: POST_WINDOW_NS,
+                ..Default::default()
+            },
+            |mgr, cfg| {
+                let camera = mgr
+                    .create_publisher(CAMERA, MaxSliceLen::const_new(64), 0)
+                    .expect("camera publisher");
+                let requests = mgr
+                    .create_publisher(REQUEST, MaxSliceLen::const_new(64), 0)
+                    .expect("camera request publisher");
+                let camera_inbox = mgr
+                    .create_data_only_subscriber(REQUEST)
+                    .expect("camera receives requests");
+                cfg.taps.push(TapSpec::attach(CAMERA));
+                cfg.flashback_stall_exclusions =
+                    verdict_observer::parse_stall_exclusions(exclusions.map(std::ffi::OsStr::new));
+                (camera, requests, camera_inbox)
+            },
+        );
+        let mut samples = Vec::new();
+        let mut request_log = Vec::new();
+        for seq in 0..160 {
+            let at = h.at_ns + STEP_NS;
+            publish_frame(&mut requests, seq, at);
+            assert_eq!(camera_inbox.drain_owned(1, &mut samples).unwrap(), 1);
+            let sample = samples.pop().unwrap();
+            let request = sample.wire_header().expect("camera request header");
+            assert_eq!(request.sequence, seq);
+            request_log.push((request.sequence, request.timestamp_ns));
+            publish_frame(&mut camera, request.sequence, at);
+            h.drive(STEP_NS, true);
+        }
+        let camera_row = h
+            .rec
+            .verdict
+            .as_ref()
+            .unwrap()
+            .rows()
+            .into_iter()
+            .find(|row| row.topic == CAMERA)
+            .unwrap();
+        assert_eq!(camera_row.baseline_mhz, Some(10_000));
+
+        let stall_ceiling = STALL_CEILING_PASSES * MONITOR_SAMPLE_INTERVAL_NS / STEP_NS;
+        for _ in 0..stall_ceiling {
+            h.drive(STEP_NS, true);
+            if h.conditions(CAMERA).contains(&MonitorCondition::Stalled) {
+                break;
+            }
+        }
+        let camera_conditions = h.conditions(CAMERA);
+        let periodic_conditions = h.conditions(&h.topic);
+        let withheld = h.rec.verdict.as_ref().unwrap().withheld();
+        eprintln!("monitor during camera silence: camera={camera_conditions:?}, periodic={periodic_conditions:?}, withheld={withheld}");
+        assert_eq!(camera_conditions, [MonitorCondition::Stalled]);
+        assert!(periodic_conditions.is_empty());
+        h.drive(STEP_NS, true);
+        let joined = h
+            .rec
+            .flashback
+            .as_mut()
+            .unwrap()
+            .join_writer(CAPTURE_SHUTDOWN_DEADLINE);
+        h.rec.settle_join_outcome(joined);
+        let before_stop = h.capture_paths();
+
+        for _ in 0..stall_ceiling {
+            h.drive(STEP_NS, false);
+            if h.conditions(&h.topic).contains(&MonitorCondition::Stalled) {
+                break;
+            }
+        }
+        let periodic_conditions = h.conditions(&h.topic);
+        eprintln!("monitor after the periodic source stops: {periodic_conditions:?}");
+        assert_eq!(periodic_conditions, [MonitorCondition::Stalled]);
+        h.stop();
+        let mut captures = h.capture_paths();
+        captures.sort();
+        let mut capture_causes = Vec::new();
+        for path in &captures {
+            let bag = cerulion_bag::BagReader::open(path).expect("readable capture");
+            let manifest = bag
+                .attachment("__cerulion/flashback.json")
+                .unwrap()
+                .expect("capture manifest");
+            let manifest: serde_json::Value = serde_json::from_slice(&manifest.data).unwrap();
+            capture_causes.push(manifest["causes"].clone());
+        }
+        eprintln!("camera request log (sequence, time in ns): {request_log:?}");
+        eprintln!("captures during camera silence: {before_stop:?}");
+        eprintln!(
+            "captures after the periodic source stops: {captures:?}, causes: {capture_causes:?}"
+        );
+        assert_eq!(
+            before_stop.len(),
+            expected_camera_captures,
+            "the opt-out controls the camera's stall capture"
+        );
+        assert_eq!(
+            captures.len(),
+            expected_camera_captures + 1,
+            "the periodic stall adds one capture"
+        );
+        let mut captures_by_subject = BTreeMap::new();
+        for (path, causes) in captures.iter().zip(&capture_causes) {
+            assert_eq!(causes.as_array().unwrap().len(), 1);
+            assert_eq!(causes[0]["kind"], "monitor_verdict");
+            let subject = causes[0]["subject"].as_str().unwrap();
+            assert!(captures_by_subject.insert(subject, path).is_none());
+        }
+        assert_eq!(
+            captures_by_subject.contains_key("stalled:local:/verdict_level/camera"),
+            expected_camera_captures == 1
+        );
+        let periodic_path = captures_by_subject["stalled:local:/verdict_level/camera_status"];
+        let bag = cerulion_bag::BagReader::open(periodic_path).unwrap();
+        let (messages, _) = bag.recover_messages().unwrap();
+        assert!(messages
+            .iter()
+            .any(|message| message.topic == CAMERA && message.sequence == 159));
+    }
+
+    const COOLDOWN_NS: u64 = 60_000_000_000;
+
+    #[test]
+    #[serial]
+    #[tracing_test::traced_test]
+    fn stall_cooldown_does_not_repeat_a_continuous_stall() {
+        let mut h = Harness::new("continuous");
+        h.stream_then_stall();
+        h.finish_stall_capture();
+        h.drive(2 * COOLDOWN_NS, false);
+        h.stop();
+        h.assert_stall_bags(1);
+        assert_eq!(
+            h.rec.flashback.as_ref().unwrap().trigger_stats().requests,
+            1
+        );
+    }
+
+    #[test]
+    #[serial]
+    fn stall_cooldown_does_not_retry_a_stall_that_joined_an_open_capture() {
+        let post_window_ns = 30_000_000_000;
+        let mut h = Harness::with_policy(
+            "joined",
+            TriggerPolicy {
+                post_window_ns,
+                ..Default::default()
+            },
+        );
+        h.stream_then_stall();
+        let first = h.at_ns;
+        h.stream_then_stall();
+        assert!(h.at_ns - first < COOLDOWN_NS);
+        let joined = h.rec.flashback.as_ref().unwrap().trigger_stats();
+        assert_eq!(
+            (joined.requests, joined.captures, joined.coalesced),
+            (2, 1, 1)
+        );
+        h.drive(post_window_ns, false);
+        h.finish_stall_capture();
+        h.drive(2 * COOLDOWN_NS, false);
+        h.stop();
+        h.assert_stall_bags(1);
+        assert_eq!(h.rec.flashback.as_ref().unwrap().trigger_stats(), joined);
+    }
+
+    #[test]
+    #[serial]
+    #[tracing_test::traced_test]
+    fn stall_cooldown_recovery_cancels_the_retry() {
+        let mut h = Harness::new("recovered");
+        h.stream_then_stall();
+        let expiry = h.at_ns + COOLDOWN_NS;
+        h.finish_stall_capture();
+        h.stream_then_stall();
+        assert!(logs_contain("Refractory"));
+        while h.at_ns < expiry {
+            h.pass(true);
+        }
+        assert!(h.conditions(&h.topic).is_empty());
+        h.stop();
+        h.assert_stall_bags(1);
+        assert_eq!(
+            h.rec.flashback.as_ref().unwrap().trigger_stats().requests,
+            2
+        );
+    }
+
+    #[test]
+    #[serial]
+    #[tracing_test::traced_test]
+    fn stall_cooldown_retries_once_at_expiry() {
+        let mut h = Harness::new("restall");
+        h.stream_then_stall();
+        let expiry = h.at_ns + COOLDOWN_NS;
+        h.finish_stall_capture();
+        h.assert_stall_bags(1);
+        h.stream_then_stall();
+        let raised_at_ms = h.at_ns / 1_000_000;
+        assert!(logs_contain("Refractory"));
+        while h.at_ns + MONITOR_SAMPLE_INTERVAL_NS < expiry {
+            h.pass(false);
+        }
+        h.drive(expiry - h.at_ns - 1, false);
+        assert_eq!(
+            h.rec.flashback.as_ref().unwrap().trigger_stats().requests,
+            2
+        );
+        h.drive(1, false);
+        let at_expiry = h.rec.flashback.as_ref().unwrap().trigger_stats();
+        let causes = h.rec.flashback.as_ref().unwrap().active_causes();
+        h.finish_stall_capture();
+        h.drive(2 * COOLDOWN_NS, false);
+        h.stop();
+        h.assert_stall_bags(2);
+        assert_eq!((at_expiry.requests, at_expiry.captures), (3, 2));
+        assert!(causes[0]
+            .detail
+            .contains(&format!("monitor time {raised_at_ms} ms")));
+        assert_eq!(h.rec.flashback.as_ref().unwrap().trigger_stats(), at_expiry);
+    }
+
+    #[test]
+    #[serial]
+    fn stall_cooldown_clears_only_the_recovered_subject_on_the_expiry_pass() {
+        const SIBLING: &str = "/verdict_level/sibling";
+        const EXCLUDED: &str = "/verdict_level/on_demand";
+        let (mut h, (mut sibling, mut excluded)) = Harness::with_config(
+            "periodic",
+            TriggerPolicy {
+                post_window_ns: POST_WINDOW_NS,
+                ..Default::default()
+            },
+            |mgr, cfg| {
+                cfg.flashback_stall_exclusions.insert(EXCLUDED.into());
+                let mut attach = |name: &str| {
+                    cfg.taps.push(TapSpec::attach(name));
+                    mgr.create_publisher(name, MaxSliceLen::const_new(64), 0)
+                        .unwrap()
+                };
+                (attach(SIBLING), attach(EXCLUDED))
+            },
+        );
+        let mut stall_all = |h: &mut Harness| {
+            for _ in 0..STREAMING_PASSES {
+                let at = h.at_ns + MONITOR_SAMPLE_INTERVAL_NS;
+                publish_frame(&mut sibling, h.seq, at);
+                publish_frame(&mut excluded, h.seq, at);
+                h.pass(true);
+            }
+            for _ in 0..STALL_CEILING_PASSES {
+                h.pass(false);
+                if h.conditions(&h.topic).contains(&MonitorCondition::Stalled) {
+                    break;
+                }
+            }
+            for topic in [&h.topic[..], SIBLING, EXCLUDED] {
+                assert_eq!(h.conditions(topic), [MonitorCondition::Stalled]);
+            }
+        };
+        stall_all(&mut h);
+        let expiry = h.at_ns + COOLDOWN_NS;
+        h.finish_stall_capture();
+        stall_all(&mut h);
+        let before = h.rec.flashback.as_ref().unwrap().trigger_stats();
+        assert_eq!(
+            (before.requests, before.coalesced, before.suppressed),
+            (4, 1, 2)
+        );
+        h.drive(expiry - h.at_ns - MONITOR_SAMPLE_INTERVAL_NS, true);
+        h.pass(true);
+        assert!(h.conditions(&h.topic).is_empty());
+        let plane = h.rec.flashback.as_ref().unwrap();
+        assert_eq!(plane.trigger_stats().requests, 5);
+        let causes = plane.active_causes();
+        assert_eq!(causes.len(), 1);
+        assert_eq!(causes[0].subject, format!("stalled:local:{SIBLING}"));
+        h.stop();
+        assert_eq!(h.captures_on_disk(), 2);
+    }
+
+    #[test]
+    #[serial]
+    #[tracing_test::traced_test]
+    fn stall_cooldown_retries_after_restart_with_a_saved_cause() {
+        let (mut h, mgr) = Harness::with_config(
+            "restart",
+            TriggerPolicy {
+                post_window_ns: POST_WINDOW_NS,
+                ..Default::default()
+            },
+            |mgr, _| mgr.clone(),
+        );
+        h.stream_then_stall();
+        h.stop();
+        h.assert_stall_bags(1);
+        h.rec.flashback = None;
+        h.rec.taps.clear();
+        h.at_ns = 0;
+        h.clock.set(0);
+        h.rec = Recorder::setup(&mgr, h.rec.cfg.clone(), &AtomicBool::new(false)).unwrap();
+        h.stream_then_stall();
+        assert!(logs_contain("Refractory"));
+        assert_eq!(
+            h.rec.flashback.as_ref().unwrap().trigger_stats().captures,
+            0
+        );
+        h.drive(COOLDOWN_NS - h.at_ns, false);
+        h.finish_stall_capture();
+        h.drive(COOLDOWN_NS, false);
+        h.stop();
+        h.assert_stall_bags(2);
+        assert_eq!(
+            h.rec.flashback.as_ref().unwrap().trigger_stats().requests,
+            2
+        );
     }
 
     /// A topic that stops mid-run: the monitor's `stalled` verdict and the
@@ -27022,6 +28282,32 @@ mod capture_coverage_tests {
         serde_json::from_slice(&bytes).expect("the capture manifest must be valid JSON")
     }
 
+    /// A node whose complete anchor sits in the checkpoint taken at step 42
+    /// reports step 42 as its last complete step, so `bag info` can print it
+    /// instead of "NO complete anchor". A node with only a skip has no complete
+    /// anchor and no step.
+    #[test]
+    fn a_complete_anchor_publishes_the_step_of_its_checkpoint() {
+        let cov = coverage_of(vec![
+            complete("r0", Some("scanner"), 0, &[1u8; 16]),
+            skip("r0", Some("starved"), 1),
+        ]);
+        assert_eq!(cov.nodes["scanner"].anchors_complete, 1);
+        assert_eq!(cov.nodes["scanner"].last_complete_step, Some(42));
+        assert_eq!(cov.nodes["starved"].anchors_complete, 0);
+        assert_eq!(
+            cov.nodes["starved"].last_complete_step, None,
+            "a skip covers no step: {cov:?}"
+        );
+
+        // The same node on two rings merges its tallies and keeps its step.
+        let merged = coverage_of(vec![
+            complete("r0", Some("dup"), 0, &[1u8; 16]),
+            skip("r1", Some("dup"), 0),
+        ]);
+        assert_eq!(merged.nodes["dup"].last_complete_step, Some(42));
+    }
+
     fn arm_word() -> state_coverage::StateArmCoverage {
         state_coverage::StateArmCoverage {
             tag: "probe".into(),
@@ -29054,10 +30340,10 @@ mod judge_remedy_tests {
     #[test]
     #[traced_test]
     fn a_retired_key_is_offered_the_migrate_remedy() {
-        let usable = graph_attachment_usable(&atts(
+        let usable = capture_graph(&atts(
             "nodes:\n  - id: a\n    type: t\n    policy:\n      period_ms: 10\n",
         ));
-        assert!(!usable, "the verdict is unchanged — only the advice moved");
+        assert!(usable.is_none());
         logs_assert(|lines: &[&str]| {
             let offers: Vec<&&str> = lines
                 .iter()
@@ -29082,8 +30368,8 @@ mod judge_remedy_tests {
     #[test]
     #[traced_test]
     fn real_yaml_damage_is_not_offered_a_remedy_that_would_refuse_it() {
-        let usable = graph_attachment_usable(&atts("nodes: [\n"));
-        assert!(!usable);
+        let usable = capture_graph(&atts("nodes: [\n"));
+        assert!(usable.is_none());
         logs_assert(|lines: &[&str]| {
             let warns: Vec<&&str> = lines
                 .iter()
@@ -29110,8 +30396,8 @@ mod judge_remedy_tests {
     #[test]
     #[traced_test]
     fn a_healthy_graph_attachment_says_nothing_at_all() {
-        let usable = graph_attachment_usable(&atts("prefix: p\nnodes:\n  - id: a\n    type: t\n"));
-        assert!(usable, "this graph parses AND validates");
+        let usable = capture_graph(&atts("prefix: p\nnodes:\n  - id: a\n    type: t\n"));
+        assert!(usable.is_some(), "this graph parses AND validates");
         logs_assert(|lines: &[&str]| {
             let warns: Vec<&&str> = lines
                 .iter()
@@ -29129,7 +30415,7 @@ mod judge_remedy_tests {
     #[test]
     #[traced_test]
     fn a_bag_with_no_graph_attachment_is_silent() {
-        assert!(!graph_attachment_usable(&[]));
+        assert!(capture_graph(&[]).is_none());
         logs_assert(|lines: &[&str]| {
             let warns: Vec<&&str> = lines.iter().filter(|l| l.contains("WARN")).collect();
             if !warns.is_empty() {
@@ -29271,7 +30557,7 @@ mod frame_coverage_judge_tests {
         judge_capture_resimmable(
             &trimmed,
             &report,
-            &anchors,
+            &BTreeMap::from([(0, anchors)]),
             1,
             &[(
                 GRAPH_ATTACHMENT.to_string(),
@@ -29293,6 +30579,99 @@ mod frame_coverage_judge_tests {
                 &held_frames_by_writer(frames, &first_origins),
             ),
         )
+    }
+
+    #[test]
+    fn whole_step_zero_frame_not_held_is_surfaced_instead_of_trimmed_ranked_starts() {
+        let records = lockstep();
+        let nodes = BTreeMap::from([(0u32, vec!["ticker".to_string(), "relay".to_string()])]);
+        let trimmed_step1 = trace_window::trim_to_anchor(
+            records.iter().copied(),
+            &BTreeMap::from([(0, 0)]),
+            &nodes,
+        );
+        let whole_step0 = trace_window::keep_all(records.iter().copied(), &nodes);
+        assert!(whole_step0.begins_at_step_zero());
+        assert!(!trimmed_step1.begins_at_step_zero());
+
+        let report = flashback_plane::AnchorReport::Embedded {
+            run_id: RUN,
+            step: 0,
+            nodes: 2,
+            complete: 2,
+            records: 2,
+            fit: anchor_window::AnchorFit::CoversTheClaimedWindow,
+            taken_at_ns: 0,
+            frames_before_anchor_ms: 0,
+            frames_missing_after_anchor_ms: 0,
+            per_rank: BTreeMap::new(),
+            missing_ranks: Vec::new(),
+        };
+        let ranked_err = ResimGap::RankedStarts {
+            starts: BTreeMap::new(),
+            frame_gap: None,
+        };
+        let frame_not_held_err = ResimGap::FrameNotHeld {
+            resume_step: 0,
+            gap: cerulion_core::flashback::resim::FrameGap {
+                step: 1,
+                writer: 42,
+                sequence: 1,
+                held_from: Some(cerulion_core::flashback::resim::HeldFrom {
+                    topic: TICKER_TOPIC.to_string(),
+                    first_sequence: 0,
+                }),
+            },
+        };
+
+        // Case 1: whole begins at step 0 and fails with FrameNotHeld -> carry
+        // whole and surface FrameNotHeld instead of RankedStarts.
+        let (chosen, verdict) = select_capture_trace_and_verdict(
+            &report,
+            trimmed_step1.clone(),
+            Err(ranked_err.clone()),
+            || whole_step0.clone(),
+            &|t| {
+                assert!(t.begins_at_step_zero());
+                Err(frame_not_held_err.clone())
+            },
+        );
+        assert!(chosen.begins_at_step_zero());
+        assert_eq!(verdict, Err(frame_not_held_err));
+
+        // Case 2: whole begins at step 0 and passes -> carry whole and Ok(()).
+        let (chosen_ok, verdict_ok) = select_capture_trace_and_verdict(
+            &report,
+            trimmed_step1.clone(),
+            Err(ranked_err.clone()),
+            || whole_step0.clone(),
+            &|_| Ok(()),
+        );
+        assert!(chosen_ok.begins_at_step_zero());
+        assert_eq!(verdict_ok, Ok(()));
+
+        // Case 3: whole begins at step 0 but fails with a non-FrameNotHeld
+        // refusal -> keep the trimmed trace and its refusal.
+        let (chosen_other, verdict_other) = select_capture_trace_and_verdict(
+            &report,
+            trimmed_step1.clone(),
+            Err(ranked_err.clone()),
+            || whole_step0.clone(),
+            &|_| Err(ResimGap::NoBoundary),
+        );
+        assert!(!chosen_other.begins_at_step_zero());
+        assert_eq!(verdict_other, Err(ranked_err.clone()));
+
+        // Case 4: whole does NOT begin at step 0 -> keep the trimmed trace.
+        let (chosen_late, verdict_late) = select_capture_trace_and_verdict(
+            &report,
+            trimmed_step1.clone(),
+            Err(ranked_err.clone()),
+            || trimmed_step1.clone(),
+            &|_| unreachable!("judge must not be called when whole does not begin at step 0"),
+        );
+        assert!(!chosen_late.begins_at_step_zero());
+        assert_eq!(verdict_late, Err(ranked_err));
     }
 
     /// Step k reads sequence k (the lockstep shape), or the frame of step k - 1
@@ -29318,6 +30697,155 @@ mod frame_coverage_judge_tests {
                 }),
             },
         })
+    }
+
+    fn sink_trace(kind: ReadOutcomeKind, popped: u32) -> Vec<TraceRingRecord> {
+        use cerulion_core::trace_ring::{RECORD_TYPE_FIRE, RECORD_TYPE_STEP_BOUNDARY};
+        let mut records = Vec::new();
+        for rec in lockstep() {
+            if rec.record_type == RECORD_TYPE_STEP_BOUNDARY
+                || (rec.record_type == RECORD_TYPE_FIRE && rec.node_idx == TICKER)
+            {
+                records.push(rec);
+            }
+            if rec.step > 0
+                && (rec.record_type == RECORD_TYPE_STEP_BOUNDARY || rec.node_idx == RELAY)
+            {
+                let rec = if rec.record_type == cerulion_core::trace_ring::RECORD_TYPE_READ_OUTCOME
+                {
+                    TraceRingRecord::read_outcome(
+                        rec.step,
+                        0,
+                        0,
+                        kind,
+                        Some(rec.step as u32),
+                        ReadRun::once(popped),
+                        ReadSiteRole::Drain,
+                    )
+                } else {
+                    rec
+                };
+                records.push(TraceRingRecord {
+                    reserved: 1,
+                    node_idx: 0,
+                    ..rec
+                });
+                if rec.step == 1 && rec.record_type == RECORD_TYPE_FIRE {
+                    records.push(TraceRingRecord {
+                        reserved: 1,
+                        ..TraceRingRecord::read_outcome_producer(
+                            1,
+                            0,
+                            0,
+                            Some(1),
+                            w(),
+                            ReadSiteRole::Drain,
+                        )
+                    });
+                }
+            }
+        }
+        records
+    }
+
+    fn inspect_sink(records: &[TraceRingRecord], origin: FrameOrigin, format: u32) -> String {
+        let trace = trace_window::keep_all(
+            records.iter().copied(),
+            &BTreeMap::from([
+                (0, vec!["ticker".to_string()]),
+                (1, vec!["relay".to_string()]),
+            ]),
+        );
+        let held = held_frames_by_writer(&window(1..=5, origin), &Default::default());
+        let graph = b"prefix: p
+nodes:
+  - id: ticker
+    type: t
+    outputs:
+      - name: cmd
+        schema: geometry_msgs/Vector3
+  - id: relay
+    type: t
+    inputs:
+      - name: inp
+        source: ticker/cmd
+";
+        let attachments = [
+            (GRAPH_ATTACHMENT.to_string(), graph.to_vec()),
+            (
+                RECORDER_JSON_ATTACHMENT.to_string(),
+                serde_json::to_vec(
+                    &serde_json::json!({"coordination":"free_run","trace_format":format}),
+                )
+                .unwrap(),
+            ),
+        ];
+        judge_capture_resimmable(
+            &trace,
+            &flashback_plane::AnchorReport::Absent(anchor_window::NoAnchorReason::NothingRetained),
+            &BTreeMap::new(),
+            0,
+            &attachments,
+            true,
+            &[0, 1],
+            None,
+            None,
+            TraceRingCoverage {
+                declared: 2,
+                unreadable: 0,
+            },
+            &[],
+            true,
+            cerulion_core::flashback::resim::first_frame_gap(&trace.named_frames, &held),
+        )
+        .unwrap_err()
+        .reason()
+    }
+
+    #[test]
+    fn a_recorded_drain_cannot_rule_out_an_unrecorded_single_take_before_format_13() {
+        let records = sink_trace(ReadOutcomeKind::Served, 1);
+        for format in [8, 9, 10, 11, 12] {
+            let reason = inspect_sink(&records, FrameOrigin::Labeled(TICKER_ID), format);
+            assert!(
+                reason.starts_with("PARTIAL UNVERIFIED"),
+                "{format}: {reason}"
+            );
+        }
+    }
+
+    #[test]
+    fn a_trigger_drain_must_identify_one_frame_per_fire() {
+        let inspect = |popped| {
+            inspect_sink(
+                &sink_trace(ReadOutcomeKind::DrainedBatch, popped),
+                FrameOrigin::Labeled(TICKER_ID),
+                13,
+            )
+        };
+        assert!(inspect(1).starts_with("PARTIAL RECONSTRUCTED"));
+        assert!(inspect(2).starts_with("PARTIAL UNVERIFIED"));
+        let mut deferred = sink_trace(ReadOutcomeKind::DrainedBatch, 1);
+        deferred.last_mut().unwrap().step += 1;
+        let reason = inspect_sink(&deferred, FrameOrigin::Labeled(TICKER_ID), 13);
+        assert!(reason.starts_with("PARTIAL UNVERIFIED"), "{reason}");
+    }
+
+    #[test]
+    fn a_missing_sink_checkpoint_needs_every_identified_input() {
+        let mut records = sink_trace(ReadOutcomeKind::Served, 1);
+        let complete = inspect_sink(&records, FrameOrigin::Labeled(TICKER_ID), 13);
+        assert!(complete.starts_with("PARTIAL RECONSTRUCTED"), "{complete}");
+        assert!(complete.contains("5 input frame(s)"), "{complete}");
+        let foreign = inspect_sink(&records, FrameOrigin::Labeled(OTHER_ID), 13);
+        assert!(foreign.starts_with("PARTIAL UNVERIFIED"), "{foreign}");
+        assert!(
+            foreign.contains("rank 1 starts at step 1") && foreign.contains("sequence 1"),
+            "{foreign}"
+        );
+        records.pop();
+        let incomplete = inspect_sink(&records, FrameOrigin::Labeled(TICKER_ID), 13);
+        assert!(incomplete.starts_with("PARTIAL UNVERIFIED"), "{incomplete}");
     }
 
     /// The defect: the capture resumes at step 1 off the step-0 checkpoint and
@@ -29654,12 +31182,11 @@ mod ranks_begin_apart_judge_tests {
         judge_capture_resimmable(
             &trimmed,
             &report,
-            &anchors,
+            &BTreeMap::from([(shape.anchored.unwrap_or(0), anchors)]),
             // The checkpoint's anchors come from the one anchored rank's ring.
             usize::from(shape.anchored.is_some()),
             &attachments,
-            // The production rule: the node map is known iff one worker ring.
-            shape.worker_ranks.len() == 1,
+            true,
             shape.worker_ranks,
             cerulion_core::trace_ring::first_trace_record_refusal(
                 trimmed.records.iter(),
@@ -29751,64 +31278,42 @@ mod ranks_begin_apart_judge_tests {
         assert_eq!(firsts(rank_1_keeps_no_boundary()), [(0, Some(0))]);
     }
 
-    /// The free-run stamp: ranks that begin apart, in either direction, are
-    /// refused by name, and a rank 0 that resumes mid-run beside a peer that
-    /// begins past step 0 reads the replay's own free-run mid-run refusal.
     #[test]
-    fn a_free_run_capture_whose_ranks_begin_apart_is_refused_by_name() {
-        let reason = |shape: Shape| match verdict(&shape, Stamp::FreeRun) {
-            Err(gap @ ResimGap::MixedStart(_)) => gap.reason(),
-            other => panic!("expected MixedStart, got {other:?}"),
-        };
-        assert_eq!(
-            reason(rank_1_begins_later()),
-            "worker rank 1 of this free-run capture begins at step 6 while rank 0 begins at \
-             step 0, and re-executing a rank that begins past step 0 beside one that begins at \
-             step 0 is not supported: record the run from its first step with `cerulion graph \
-             run --record`"
-        );
-        assert_eq!(
-            reason(rank_0_begins_later()),
-            "worker rank 0 of this free-run capture begins at step 6 while rank 1 begins at \
-             step 0, and re-executing a rank that begins past step 0 beside one that begins at \
-             step 0 is not supported: record the run from its first step with `cerulion graph \
-             run --record`"
-        );
-        assert_eq!(
-            reason(rank_1_begins_later_of_three()),
-            "worker rank 1 of this free-run capture begins at step 6 while ranks 0 and 2 begin \
-             at step 0, and re-executing a rank that begins past step 0 beside one that begins \
-             at step 0 is not supported: record the run from its first step with `cerulion \
-             graph run --record`"
-        );
-        let past = verdict(&both_begin_past_step_0(), Stamp::FreeRun);
-        assert_eq!(
-            past,
-            Err(ResimGap::FreeRunResumeUnsupported {
-                first_step: 6,
-                ranks: 2
-            })
-        );
-        assert!(past.is_err_and(|gap| gap.reason().starts_with(
-            "this capture is stamped `coordination: free_run`, its recording begins MID-RUN \
-             (its first recorded STEP_BOUNDARY is step 6, not step 0), and it holds 2 worker ranks"
-        )));
-        // One capture, judged twice, is one verdict.
-        for shape in [
-            rank_1_begins_later,
-            rank_0_begins_later,
-            rank_1_begins_later_of_three,
-            rank_1_keeps_no_boundary,
-            both_begin_past_step_0,
+    fn free_run_workers_use_their_own_steps_and_anchors() {
+        for (shape, expected) in [
+            (
+                rank_1_begins_later(),
+                "rank 1 starts at step 6 with checkpoint 5 complete",
+            ),
+            (
+                rank_0_begins_later(),
+                "rank 0 starts at step 6 with checkpoint 5 complete",
+            ),
+            (
+                rank_1_begins_later_of_three(),
+                "rank 2 starts at step 0 from startup",
+            ),
         ] {
-            assert_eq!(
-                verdict(&shape(), Stamp::FreeRun),
-                verdict(&shape(), Stamp::FreeRun)
-            );
+            let gap = verdict(&shape, Stamp::FreeRun).unwrap_err();
+            assert!(gap.reason().contains(expected), "{gap:?}");
+            assert!(gap.reason().starts_with("Checkpoints complete"), "{gap:?}");
+            assert_eq!(verdict(&shape, Stamp::FreeRun), Err(gap));
         }
+        let reason = verdict(&both_begin_past_step_0(), Stamp::FreeRun)
+            .unwrap_err()
+            .reason();
+        assert!(reason.starts_with("PARTIAL RECONSTRUCTED"), "{reason}");
+        assert!(
+            reason.contains("rank 0 starts at step 6 with checkpoint 5 complete"),
+            "{reason}"
+        );
+        assert!(
+            reason.contains("rank 1 starts at step 2 but cannot resume from checkpoint 1"),
+            "{reason}"
+        );
+        assert!(reason.contains("no inputs or outputs"), "{reason}");
     }
 
-    /// The documents that state no readable contract.
     const UNREADABLE: [Stamp; 2] = [Stamp::Unknown, Stamp::NotJson];
 
     /// Under the lockstep stamp, a document with no stamp or no document, the
@@ -29860,8 +31365,7 @@ mod ranks_begin_apart_judge_tests {
             not_json.reason(),
             "this capture's `__cerulion/recorder.json` is not JSON, so it states no \
              coordination contract, and `cerulion bag play --resim` refuses a recording whose \
-             contract it cannot read before it re-executes anything. The frames, the state and \
-             the trace are in the bag and readable"
+             contract it cannot read before it re-executes anything"
         );
     }
 
@@ -29983,7 +31487,7 @@ mod run_id_arg_tests {
 ///
 /// Extracted so the decision has an ORACLE rather than only a source walk. The
 /// walk in `run_lifetime_e2e_test` can now scope itself to this fn's branch; what
-/// it cannot check is the rule ITSELF, which is what these two vectors are.
+/// it cannot check is the rule ITSELF.
 #[cfg(test)]
 mod relatch_rule_tests {
     use super::{should_relatch, RequestDisposition};
@@ -29991,7 +31495,7 @@ mod relatch_rule_tests {
     /// The transient refusal — and the ONLY one. A writer that is busy now will
     /// not be busy later, so a caller holding the only copy may offer it again.
     #[test]
-    fn only_a_writer_busy_refusal_is_worth_re_offering() {
+    fn only_a_writer_busy_refusal_relatches_a_vanished_run() {
         assert!(
             should_relatch(RequestDisposition::RetryLater),
             "a writer-busy refusal is transient and the request is re-offered"
@@ -30004,14 +31508,15 @@ mod relatch_rule_tests {
         );
     }
 
-    /// Both variants are covered above, so the rule cannot gain a third arm
-    /// without this failing to compile — which is the point of matching
-    /// exhaustively rather than asserting on two values.
     #[test]
     fn the_rule_is_total_over_the_disposition() {
-        for d in [RequestDisposition::Settled, RequestDisposition::RetryLater] {
+        for d in [
+            RequestDisposition::Settled,
+            RequestDisposition::Refractory { retry_at_ns: 1 },
+            RequestDisposition::RetryLater,
+        ] {
             let expected = match d {
-                RequestDisposition::Settled => false,
+                RequestDisposition::Settled | RequestDisposition::Refractory { .. } => false,
                 RequestDisposition::RetryLater => true,
             };
             assert_eq!(

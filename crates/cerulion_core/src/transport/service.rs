@@ -110,8 +110,10 @@
 //!   evidence — contiguous client sequences from 1), so displacement is
 //!   never silent.
 //! - `send_response` WARNS when a response reaches zero subscribers.
-//! - There is NO timeout/retransmit layer here; that lives in the caller
-//!   (rcl retries; native callers own their deadline policy).
+//! - There is NO timeout/retransmit layer here: the caller owns its deadline and
+//!   any resend. A caller that waits for [`ServiceClient::server_available`]
+//!   before it sends once is not exposed to a request sent before a new server
+//!   can receive it: that count is the one a send goes by.
 //!
 //! # Known limits
 //!
@@ -325,6 +327,9 @@ pub struct ServiceClient {
     guid: [u8; 16],
     request_pub: CerulionPublisher,
     reply_sub: CerulionSubscriber,
+    /// Read by [`Self::server_count`] only against an iceoryx2 that cannot count
+    /// a publisher's connections.
+    #[cfg(not(iceoryx2_connected_subscribers))]
     transport: Arc<TransportManager>,
     /// Replay-stable monotonic sequence counter (first request = 1,
     /// matching rmw conventions where 0 is "no request").
@@ -537,20 +542,35 @@ impl ServiceClient {
         }
     }
 
-    /// True when at least one server is subscribed to this service's
-    /// request topic (backs `rmw_service_server_is_available`).
-    /// Cross-process: iceoryx2's service registry is host-global.
+    /// True when a request sent now reaches at least one server (backs
+    /// `rmw_service_server_is_available`): at least one server is subscribed to
+    /// this service's request topic AND connected to this client's request
+    /// publisher. Cross-process: iceoryx2's service registry is host-global.
+    ///
+    /// A server is counted by the request topic a moment before this client
+    /// can send to it, so a client that waits on the topic's count and sends
+    /// once can reach nobody; this reads the count a send goes by
+    /// ([`CerulionPublisher::connected_subscribers`]). Against an iceoryx2
+    /// without that count it reads the topic-wide count.
     pub fn server_available(&self) -> bool {
-        self.transport
-            .topic_subscriber_count(&request_topic(&self.service))
-            > 0
+        self.server_count() > 0
     }
 
-    /// How many servers are subscribed to this service's request topic now,
-    /// from every process on this host.
+    /// How many servers a request sent now reaches, from every process on this
+    /// host: those subscribed to this service's request topic and connected to
+    /// this client's request publisher. A server whose connection cannot be
+    /// established is left out of the count (iceoryx2 logs the warning); see
+    /// [`Self::server_available`].
     pub fn server_count(&self) -> usize {
-        self.transport
-            .topic_subscriber_count(&request_topic(&self.service))
+        #[cfg(iceoryx2_connected_subscribers)]
+        {
+            self.request_pub.reachable_subscribers()
+        }
+        #[cfg(not(iceoryx2_connected_subscribers))]
+        {
+            self.transport
+                .topic_subscriber_count(&request_topic(&self.service))
+        }
     }
 
     /// The backpressure strategy of the request publisher's port.
@@ -971,6 +991,7 @@ impl TransportManager {
             guid: client_guid,
             request_pub,
             reply_sub,
+            #[cfg(not(iceoryx2_connected_subscribers))]
             transport: Arc::clone(self),
             next_sequence: 1,
             request_schema_hash,

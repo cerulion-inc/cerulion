@@ -274,11 +274,13 @@ fn write_worker_plan(dir: &Path, ns: &str, ready: &Path, ix_config_json: String)
         // No credit-backed cross-process `block` edge.
         credit_edges: Vec::new(),
         paced_topic_warnings: Vec::new(),
+        sync_window_period_warnings: Vec::new(),
         // Not recording in this harness (the supervisor stamps the
         // ring tag in production; the worker recording seam has its own pins).
         recording_ring: None,
         trace_ring: None,
         state_arm_tag: None,
+        flashback_tap_budget_bytes: None,
         run_dir: None,
         wedge_page: None,
         pause_tag: None,

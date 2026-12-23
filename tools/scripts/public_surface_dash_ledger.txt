@@ -24,7 +24,7 @@
 1 crates/cerulion_bag/src/catalog.rs
 8 crates/cerulion_bag/src/error.rs
 3 crates/cerulion_bag/src/provisioning.rs
-10 crates/cerulion_bag/src/reader.rs
+5 crates/cerulion_bag/src/reader.rs
 1 crates/cerulion_bag/src/writer.rs
 11 crates/cerulion_bagd/src/absorbance.rs
 10 crates/cerulion_bagd/src/anchor_window.rs
@@ -32,9 +32,9 @@
 6 crates/cerulion_bagd/src/discovery.rs
 0 crates/cerulion_bagd/src/discovery_scan.rs
 27 crates/cerulion_bagd/src/flashback_plane.rs
-200 crates/cerulion_bagd/src/lib.rs
+195 crates/cerulion_bagd/src/lib.rs
 3 crates/cerulion_bagd/src/producer_labeling.rs
-13 crates/cerulion_bagd/src/schema_resolve.rs
+12 crates/cerulion_bagd/src/schema_resolve.rs
 12 crates/cerulion_bagd/src/state_coverage.rs
 16 crates/cerulion_bagd/src/trace_drain.rs
 1 crates/cerulion_bagd/src/trace_window.rs
@@ -48,8 +48,8 @@
 35 crates/cerulion_cli/src/main.rs
 12 crates/cerulion_cli_engine/src/account_cmd.rs
 7 crates/cerulion_cli_engine/src/auth.rs
-153 crates/cerulion_cli_engine/src/bag_cmd.rs
-22 crates/cerulion_cli_engine/src/bag_migrate.rs
+148 crates/cerulion_cli_engine/src/bag_cmd.rs
+20 crates/cerulion_cli_engine/src/bag_migrate.rs
 7 crates/cerulion_cli_engine/src/connect_cmd.rs
 4 crates/cerulion_cli_engine/src/device_binding.rs
 6 crates/cerulion_cli_engine/src/discovery_ladder.rs
@@ -67,8 +67,8 @@
 5 crates/cerulion_cli_engine/src/pair_cmd.rs
 34 crates/cerulion_cli_engine/src/partition_emit.rs
 1 crates/cerulion_cli_engine/src/peer_cache.rs
-39 crates/cerulion_cli_engine/src/replay_cmd.rs
-177 crates/cerulion_cli_engine/src/replay_engine.rs
+36 crates/cerulion_cli_engine/src/replay_cmd.rs
+176 crates/cerulion_cli_engine/src/replay_engine.rs
 8 crates/cerulion_cli_engine/src/replay_field_registry.rs
 7 crates/cerulion_cli_engine/src/replay_inject.rs
 11 crates/cerulion_cli_engine/src/replay_rank.rs
@@ -86,7 +86,7 @@
 48 crates/cerulion_cli_engine/src/schema_cmd.rs
 16 crates/cerulion_cli_engine/src/schema_serve.rs
 30 crates/cerulion_cli_engine/src/shm_state.rs
-15 crates/cerulion_cli_engine/src/state_arm_attach.rs
+14 crates/cerulion_cli_engine/src/state_arm_attach.rs
 6 crates/cerulion_cli_engine/src/subnet_sweep.rs
 8 crates/cerulion_cli_engine/src/system_deps.rs
 4 crates/cerulion_cli_engine/src/templates.rs
@@ -107,7 +107,7 @@
 50 crates/cerulion_core/src/codegen/generator/structs.rs
 2 crates/cerulion_core/src/codegen/generator/wire_impl.rs
 1 crates/cerulion_core/src/codegen/layout.rs
-5 crates/cerulion_core/src/codegen/resolve.rs
+4 crates/cerulion_core/src/codegen/resolve.rs
 1 crates/cerulion_core/src/codegen/route_budget.rs
 1 crates/cerulion_core/src/codegen/schema.rs
 9 crates/cerulion_core/src/codegen/slice_ceiling.rs
@@ -213,7 +213,7 @@
 6 crates/cerulion_remoted/src/daemon.rs
 3 crates/cerulion_remoted/src/device_index.rs
 8 crates/cerulion_remoted/src/flashback.rs
-2 crates/cerulion_remoted/src/ops.rs
+1 crates/cerulion_remoted/src/ops.rs
 4 crates/cerulion_remoted/src/tap.rs
 1 crates/cerulion_remoted/src/trust.rs
 5 crates/cerulion_remoted/src/wire.rs
@@ -246,11 +246,11 @@
 2 crates/native_ros2_messages/build.rs
 1 crates/native_ros2_messages/src/lib.rs
 27 crates/rmw_cerulion/build.rs
-12 crates/rmw_cerulion/src/adopt_take.rs
+11 crates/rmw_cerulion/src/adopt_take.rs
 8 crates/rmw_cerulion/src/api/guard_wait.rs
-4 crates/rmw_cerulion/src/api/init.rs
+3 crates/rmw_cerulion/src/api/init.rs
 1 crates/rmw_cerulion/src/api/misc.rs
-26 crates/rmw_cerulion/src/api/pubsub.rs
+25 crates/rmw_cerulion/src/api/pubsub.rs
 8 crates/rmw_cerulion/src/borrow_degrade_latch.rs
 13 crates/rmw_cerulion/src/decode_failure_latch.rs
 5 crates/rmw_cerulion/src/era.rs

@@ -11,8 +11,7 @@
 //!
 //! Every `extern "C"` function upholds the rmw contract: null-check all
 //! pointers; verify the implementation identifier on entities whose
-//! `data` payload is dereferenced (pure-default getters like
-//! `*_get_actual_qos` only null-check); never unwind across the FFI
+//! `data` payload is dereferenced; never unwind across the FFI
 //! boundary. Substantive entry points — including the init.rs bootstrap
 //! surface — wrap their bodies in `ffi::ffi_guard` (catch_unwind →
 //! `RMW_RET_ERROR`/null + `tracing::error!`), so even an internal logic
@@ -51,7 +50,8 @@ mod node;
 #[cfg(any(test, cerulion_period_park))]
 mod period_learner;
 mod pubsub;
-mod services;
+pub(crate) mod services;
+pub(crate) mod state_hooks;
 
 pub use guard_wait::*;
 pub use init::*;
@@ -555,7 +555,7 @@ mod dispatch_tests {
                 matches!(&*bridge, AnyBridge::Cpp(_)),
                 "cpp dispatcher must yield the AnyBridge::Cpp arm"
             );
-            // recipe-3: the bridged frame carries the NATIVE schema hash,
+            // the bridged frame carries the NATIVE schema hash,
             // proving cpp-resolved frames interop byte-for-byte.
             assert_eq!(
                 bridge.schema_hash(),

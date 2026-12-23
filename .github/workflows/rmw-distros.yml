@@ -49,7 +49,7 @@ env:
   # names `rmw-distros-<distro>` or `all`. The PRUNE runs on every
   # default-branch run of this lane either way, so a restore-only namespace is
   # emptied rather than left holding archives nothing will replace.
-  CACHE_SAVE_NAMESPACES: ${{ vars.CACHE_SAVE_NAMESPACES || 'macOS Linux' }}
+  CACHE_SAVE_NAMESPACES: ${{ vars.CACHE_SAVE_NAMESPACES || 'macOS Linux py-macOS py-Linux' }}
   CACHE_SAVE_ON_PULL_REQUEST: ${{ vars.CACHE_SAVE_ON_PULL_REQUEST }}
   # CARGO BUILD-DIR LAYOUT, the same variable and value as ci.yml's `env`
   # block, whose comment says what it does. Here it keeps the build-script
@@ -88,8 +88,7 @@ jobs:
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
       - name: Install the bindgen toolchain
         run: |
-          apt-get update
-          DEBIAN_FRONTEND=noninteractive apt-get install -y --no-install-recommends \
+          bash tools/ci/rmw-distros/apt_install.sh setup \
             build-essential curl ca-certificates git clang libclang-dev pkg-config procps
       - name: Install Rust (stable, with rustfmt for the bindgen layout-test reader)
         uses: dtolnay/rust-toolchain@02cb101ec7c40f2c49e1d9714d64511d8e1b74de # master
@@ -142,9 +141,7 @@ jobs:
         shell: bash
         run: |
           set -euo pipefail
-          apt-get update
-          DEBIAN_FRONTEND=noninteractive apt-get install -y --no-install-recommends \
-            ca-certificates curl jq
+          bash tools/ci/rmw-distros/apt_install.sh setup ca-certificates curl jq
           install -m 0755 -d /usr/share/keyrings
           # Plain --retry: the focal images' curl 7.68 predates
           # --retry-all-errors. --connect-timeout and --max-time bound one
@@ -156,8 +153,7 @@ jobs:
           arch=$(dpkg --print-architecture)
           printf 'deb [arch=%s signed-by=/usr/share/keyrings/githubcli-archive-keyring.gpg] https://cli.github.com/packages stable main\n' \
             "$arch" > /etc/apt/sources.list.d/github-cli.list
-          apt-get update
-          DEBIAN_FRONTEND=noninteractive apt-get install -y --no-install-recommends gh
+          bash tools/ci/rmw-distros/apt_install.sh setup gh
           gh --version
           jq --version
 
@@ -210,7 +206,7 @@ jobs:
       contents: read
     # QEMU user-mode runs arm64 at roughly 5-20x slowdown; a from-scratch
     # clang+bindgen+rustc build of the whole dep tree, the exchange test-target
-    # pre-build and the three exchanges (the in-process serial suite is deferred on
+    # pre-build and the four exchanges (the in-process serial suite is deferred on
     # this leg) fit under this ceiling (GitHub caps at 6 h; this run measured ~65 min).
     timeout-minutes: 350
     steps:
@@ -297,9 +293,7 @@ jobs:
           # bindgen toolchain (same package set as the amd64 lane) + Rust via
           # rustup (the arm64 ros image ships no Rust); rustfmt matches the amd64
           # lane (the bindgen layout-test reader needs it).
-          export DEBIAN_FRONTEND=noninteractive
-          apt-get update
-          apt-get install -y --no-install-recommends \
+          bash tools/ci/rmw-distros/apt_install.sh setup \
             build-essential curl ca-certificates git clang libclang-dev pkg-config procps
           # To a file, not a pipe: curl discards a partial file before a retry,
           # which it cannot do for output already sent into `sh`. Plain --retry,
@@ -318,24 +312,29 @@ jobs:
           bash tools/ci/rmw-distros/gate_selftest.sh </dev/null
 
           # Scope on this emulated leg: build + nm symbol audit + the staged-
-          # library digest + 3 fresh-process rclpy exchanges (both directions) +
+          # library digest + 4 fresh-process rclpy exchanges (both directions and the topic listing) +
           # the wrong-payload self-test + the 3 rclcpp talker/listener pairs.
           # The in-process serial suite is skipped
           # (RMW_GATE_SKIP_SERIAL_SUITE=1); the POLICY line names the two tests
           # that drove the skip, so the gate reports what it judged.
-          echo "POLICY: emulated aarch64 Foxy runs build + symbol audit + staged-library digest + 3 fresh-process rclpy exchanges + the wrong-payload self-test + 3 rclcpp talker/listener pairs; the in-process serial suite is deferred (two of its tests behave differently under emulation; both pass on the amd64 foxy lane in the same run)."
+          echo "POLICY: emulated aarch64 Foxy runs build + symbol audit + staged-library digest + 4 fresh-process rclpy exchanges + the wrong-payload self-test + 3 rclcpp talker/listener pairs; the in-process serial suite is deferred (two of its tests behave differently under emulation; both pass on the amd64 foxy lane in the same run)."
           echo "POLICY detail: rmw_wait_event_test::a_nine_entity_hop_drains_and_probes_only_what_fired breaches its per-hop drain budget under emulation (timing-sensitive)."
           echo "POLICY detail: rmw_shadow_take_test::c_copied_then_malformed_frame_retires_the_shadow_instead_of_recycling_it terminates the harness by SIGBUS under emulation (undiagnosed, under investigation)."
-          bash tools/ci/rmw-distros/gate.sh foxy </dev/null
+          gate_rc=0
+          bash tools/ci/rmw-distros/gate.sh foxy </dev/null || gate_rc=$?
 
           # [rule 46 + teeth] the freshly built .so must be an AArch64 ELF --
           # proves the compile produced arm64 code, not a leaked amd64 artifact.
           # Uses the predicate the self-test proved discriminates.
           so="target/release/librmw_cerulion.so"
+          if [ "$gate_rc" -ne 0 ] && [ ! -f "$so" ]; then
+            exit "$gate_rc"
+          fi
           machine="$(readelf -h "$so" | awk -F: '/Machine:/ {gsub(/^[ \t]+/,"",$2); print $2}')"
           echo "BUILT .so MACHINE: ${machine}"
           is_aarch64_elf "${machine}" || { echo "::error::rule 46: ${so} is NOT an AArch64 ELF (Machine=${machine})"; exit 1; }
           echo "ELF TEETH OK: ${so} is AArch64"
+          exit "$gate_rc"
           CONTAINER
           rc=${PIPESTATUS[0]}
           set -e
@@ -374,4 +373,4 @@ jobs:
           grep -qE '^POLICY: emulated aarch64 Foxy ' "$plain" \
             || { echo "::error::the POLICY line that names the deferred tests is absent"; exit 1; }
 
-          echo "Foxy aarch64 (QEMU) PASSED: planted-failure self-test + real arm64 compile + symbol audit + staged-library digest + 3 fresh-process rclpy exchanges + wrong-payload self-test (glibc 2.31, aarch64)."
+          echo "Foxy aarch64 (QEMU) PASSED: planted-failure self-test + real arm64 compile + symbol audit + staged-library digest + 4 fresh-process rclpy exchanges + wrong-payload self-test (glibc 2.31, aarch64)."

@@ -46,9 +46,12 @@ the same entry instead of running the daemon.
   once for both hosts. A library host
   (`RemotePlane::new`) refuses the daemon-only verbs by name with
   `unsupported_host`: `restart` (it restarts a systemd unit), `engage-estop`
-  (it engages the daemon's control lease, sends an `estop` to rcpd and asks for
-  an incident capture; a library host has neither that lease nor an rcpd
-  link), and the act verbs
+  (it engages the daemon's control lease, persists `estop.latch`, sends an
+  `estop` to rcpd and asks for an incident capture; a library host has neither
+  that lease nor an rcpd link), `clear-estop` (it clears the daemon's persisted
+  e-stop latch and syncs `estop_clear` to rcpd), the control-lease verbs
+  `acquire-lease`, `renew-lease`, `release-lease` and `lease-status` (they
+  manage the daemon's exclusive actuation control lease), and the act verbs
   `topic-publish`, `service-call`, `topic-snapshot` and `topic-echo-once` (they
   run on the process's transport singleton and the daemon's schema directory, and
   the two that send are gated by the daemon's e-stop, which a library host does
@@ -191,6 +194,26 @@ the same entry instead of running the daemon.
 | `cerulion_accountd` | cloud | AGPL-3.0-only | **no** (web stack) | issuer/CA + accounts + OAuth/device-code login + revocation endpoints + the Team page |
 
 Load-bearing boundary contracts:
+
+- **Recording file writes**: Unix `session_recording::RecordingFile` creates a
+  private audit file without overwriting existing paths. Session IDs are single
+  filename components and the Started event must name that ID. Appends preview
+  the hash chain before the byte-cap decision, reserving room for Exit. Serialized
+  lines, including their newline, must fit the same event limit as both readers.
+  A refused event leaves the file and commitment unchanged; a write or sync error poisons
+  the writer and may leave uncommitted bytes. Started and Exit are synced before
+  success. Ordinary events need a separate durable flush before their witness
+  is advertised. Callers run blocking file work away from async executor threads
+  and forward bytes only after append succeeds. Session audit JSONL is not a bag.
+
+- **Session work ownership**: `session_work::SessionWork` registers work before
+  starting it and retains the first failure. A `CriticalTicket` stays outstanding
+  until dropped; marking it complete records its result, while an unfinished
+  drop records failure. Dropping a blocking task's join handle does not detach it
+  from the registry. After the session driver has joined, `drain` waits for every
+  ticket and seals admission. Nested producers retain their parent ticket until
+  registering their children. `settled` reports sealing, including failed work;
+  it is not a success result. Callers own cancellation and any shutdown deadline.
 
 - **Session audit inspection**: `remote_session::list_recordings_with_incomplete`
   returns sorted complete heads and unfinished paths. A locally computed head
@@ -513,9 +536,12 @@ ops protocol still runs the verbs the robot registers (for example `restart` and
 `engage-estop`), the act verbs among them (§5.1): with `CAP_TELEOP` and
 role ≥ OPERATOR a desk publishes a message on a robot topic (`topic-publish`) or
 calls a robot service (`service-call`), both refused while the e-stop latch is
-engaged and neither taking the control lease, and with `CAP_OBSERVE` and
-role ≥ VIEWER it reads one message of a topic (`topic-echo-once`) or a camera
-snapshot (`topic-snapshot`).
+engaged or while another operator holds an active control lease (e-stop checked
+first), and with `CAP_OBSERVE` and role ≥ VIEWER it reads one message of a topic
+(`topic-echo-once`), a camera snapshot (`topic-snapshot`), or the control lease
+state (`lease-status`). With `CAP_TELEOP` and role ≥ OPERATOR a desk manages the
+exclusive control lease (`acquire-lease`, `renew-lease`, `release-lease`);
+preempting an active operator lease additionally requires role `OWNER`.
 
 - **The verb → capability table is the sacred security surface** (module docs of
   `authorizer.rs`): bootstrap verbs (`claim`/`pair`/`present-grant`/
@@ -529,10 +555,11 @@ snapshot (`topic-snapshot`).
   role ≥ OPERATOR; `clear-estop` needs the OPERATOR role or higher and is
   refused to a row whose principal is cloud whether the allow-from-cloud switch
   is on or off (class `NonCloud`: the authorizer refuses it before dispatch, so
-  the refusal is receipted `Denied`); `estop-status` needs `CAP_OBSERVE` AND the
-  VIEWER role or higher; no host registers either e-stop verb, so a caller
-  the authorizer admits gets `unknown_verb`; an UNCLASSIFIED verb is DENIED,
-  never fail-open. Lower `Role` value = higher privilege.
+  the refusal is receipted `Denied`), and is registered on the daemon (refused
+  with `unsupported_host` on an embedded host); `estop-status` needs
+  `CAP_OBSERVE` AND the VIEWER role or higher (no host registers `estop-status`
+  yet, so a caller the authorizer admits gets `unknown_verb`); an UNCLASSIFIED
+  verb is DENIED, never fail-open. Lower `Role` value = higher privilege.
 - **The pairing subject is always the authenticated device key**, never read
   from client args (`pairing_verbs.rs` module docs; `ops_loopback_test.rs`).
   Validity, anti-rollback and the CPace TTL are evaluated against the robot's
@@ -549,12 +576,24 @@ snapshot (`topic-snapshot`).
 - **E-stop is not serialized behind other sessions at the transport layer**: ops sessions are served
   CONCURRENTLY over one `Arc<cerud::OpsServer>` whose receipt sink is a
   brief-append mutex; a stalled/hostile session parks on a blocking read holding
-  no lock; a paired `engage-estop` reaches the lease immediately, its safety
-  EFFECT running BEFORE its audit receipt (e-stop is non-mutating, so no intent
-  receipt precedes it; see `crates/cerud/src/server.rs`). Each session is bounded by
+  no lock. Unpaired `OpsBootstrapOnly`, refused, unknown-ALPN, and no-plane
+  skeleton connections share a 64-permit concurrency cap
+  (`MAX_UNPAIRED_SESSIONS` / `needs_unpaired_session_permit` in `daemon.rs`),
+  closing excess arrivals immediately with `unpaired session cap` (flood-suppressed
+  via `FailureRegimeLatch`), and unpaired bootstrap sessions must deliver their
+  opening `cerud` frame asynchronously within
+  `OPS_BOOTSTRAP_FIRST_FRAME_DEADLINE` (5 s, `ops.rs`) before entering
+  `spawn_blocking`. Paired `OpsAdmit`, `WireAdmit`, and `RcpAdmit` sessions on
+  their wired planes are exempt from the 64-permit cap so throwaway peers cannot
+  saturate the runtime's 512-thread blocking pool ahead of a paired
+  `engage-estop`; paired sessions still share that 512-thread blocking pool with
+  one another. Once admitted to the ops
+  server, a paired `engage-estop` runs its safety EFFECT BEFORE its audit
+  receipt (e-stop is non-mutating, so no intent receipt precedes it; see
+  `crates/cerud/src/server.rs`). Each session is bounded by
   `OPS_SESSION_DEADLINE` (120 s, `ops.rs`; a resource guard, not a
   serialization point). Pinned by `estop_starvation_test.rs`, which also
-  doc-pins the 120 s value. Engaging the e-stop additionally publishes ONE
+  doc-pins the 120 s and 5 s values. Engaging the e-stop additionally publishes ONE
   incident capture request onto the machine-local flashback channel
   (`remoted/src/flashback.rs`), best-effort by design: a failed ask never
   fails the e-stop, and the verb type cannot be built without a real ask in a
@@ -1266,7 +1305,7 @@ platforms: most in the crate-tests job; `cerulion_connectd` and
 | `crates/cerulion_remoted/tests/loopback_test.rs` | Accept-gate routing over real endpoints (wire refuses unpaired; ops bootstraps) |
 | `crates/cerulion_remoted/tests/ops_loopback_test.rs` | The real ops plane over iroh: verbs, receipts, pair-then-allowed |
 | `crates/cerulion_remoted/tests/wire_plane_test.rs` | Wire plane e2e: catalog/demand/schema/status, byte-exact frames, demand gate |
-| `crates/cerulion_remoted/tests/estop_starvation_test.rs` | E-stop bounded latency under hostile concurrent sessions; the 120 s doc pin |
+| `crates/cerulion_remoted/tests/estop_starvation_test.rs` | E-stop bounded latency under 600 stalled bootstrap sessions and shared 64-permit unpaired/refused/skeleton cap; 5 s bootstrap first-frame deadline and error arms; 120 s and 5 s doc pins |
 | `crates/cerulion_remoted/tests/offline_connect_test.rs` | Established pairing connects with issuer down + relay unreachable |
 | `crates/cerulion_remoted/tests/epoch_push_e2e_test.rs` | Desk-push epoch through production plane/sink/gate/sweep |
 | `crates/cerulion_remoted/tests/daemon_epoch_sink_test.rs` / `daemon_demand_gate_test.rs` | Inert-wiring pins: the sink/authorizer wired by `serve_endpoint` itself |

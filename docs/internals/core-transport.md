@@ -116,7 +116,8 @@ spill lifetime, repeat views, state refusal and allocation-detector controls.
   it; one shorter than the header, or declaring a size past its end or below the
   header, is served unchanged and counted (`bag migrate` refuses such a bag). The canonical schema-hash recipe lives in
   exactly ONE place: `MessageSchema::schema_hash` (`src/codegen/schema.rs`). Never
-  re-implement it. The recipe identifier is the `HASH_RECIPE` constant
+  re-implement it. `MessageSchema::schema_hash_recipe3` is the previous recipe, the hash a
+  recording made before recipe 4 carries; it shares the same body. The recipe identifier is the `HASH_RECIPE` constant
   (`src/trace/bag.rs`); an artifact with an absent recipe field means the original
   recipe.
 - A data service created with a history floor (`TopicServiceConfig::create_history_floor`,
@@ -134,6 +135,10 @@ spill lifetime, repeat views, state refusal and allocation-detector controls.
   created, a native publisher's declared history does not reach native subscribers either.
   Data-only taps (`bag record`, the viz daemon) do not read the attribute and take the
   service history either way.
+- `create_keep_last_subscriber` checks the opened service's safe overflow
+  setting before attaching the subscriber. The creator's setting determines
+  whether a full queue replaces its oldest sample. The reader's local config
+  may differ. Other subscriber constructors keep the service's queue policy.
 - A data publisher whose own history request is above 0 is created with the iceoryx2 port
   name `cerulion.retains` (`transport::RETAINING_PUBLISHER_NAME`, set in `finish_publisher`,
   the one place every data publisher is built); a publisher that asks for none keeps the
@@ -220,6 +225,30 @@ spill lifetime, repeat views, state refusal and allocation-detector controls.
   state IS the late-attach shape). After touching elision or the resweep, run
   `cargo test -p cerulion_core --test notify_elision_resweep_iox2_test --test
   notify_elision_iox2_test -- --test-threads=1`.
+- **Connected count**: a sender that waits for a subscriber count and then sends once
+  must wait on the count its OWN publisher sends by, not on the topic's. The data
+  service counts a subscriber when it claims its slot and raises the change counter a
+  moment later; the publisher's connection update, which every send runs first, acts
+  on the counter. In between the topic-wide count is nonzero and a send reaches nobody
+  (`Ok(0)` recipients, the frame lost). The fork's
+  `Publisher::number_of_connected_subscribers` runs that update and counts the
+  publisher's own connections; `build.rs` turns the fork's
+  `DEP_ICEORYX2_CONNECTED_SUBSCRIBERS` into `cfg(iceoryx2_connected_subscribers)`, and
+  `CerulionPublisher::connected_subscribers` reads it. `ServiceClient::server_available`
+  / `server_count` and `IngressInjector::subscriber_count` read it, and keep the
+  topic-wide count against an iceoryx2 without it. The count is per publisher, and a
+  subscriber with a full queue is still counted. A read runs the update a send runs, so a
+  publisher with history delivers it to a new subscriber during the read; the
+  `SentHistory` wake still follows from `check_subscriber_events`. A connection that
+  cannot be established is not retried by a later read while the subscribers stay as
+  they are. The publishers use iceoryx2's default `Warn` degradation, under which
+  iceoryx2 logs the warning and the count leaves that subscriber out, so a waiting
+  caller polls on and a wait ends at its own deadline; the `Err` arm of
+  `connected_subscribers` (read as no subscriber, after one warning) is reached only by
+  a publisher built with `DegradeAndFail`. `TransportManager::topic_subscriber_count`
+  stays the "is anything subscribed on this host" read. Oracle:
+  `connected_subscribers_iox2_test` (fresh-publisher shape under a lowest-priority
+  subscriber thread, history wake, availability).
 - **Late-joiner history** is iceoryx2-native (`update_connections` / `pump_history` on
   the transport); there is no Cerulion-side heap history buffer. Subscriber
   `buffer_size` must be >= the requested history.
@@ -348,6 +377,20 @@ spill lifetime, repeat views, state refusal and allocation-detector controls.
   (`wire_header_refusal_latch_overlong_count` on the producer,
   `wire_header_refused_ack_latch_overlong_count` on the demander, surfaced on
   `GatewayRuntime` as `demand_*`).
+- The demander's harvested producer identity set (`DemandGetState.identities` in
+  `transport/network.rs`) is bounded in COUNT (`HARVESTED_IDENTITIES_CAP`, 256) and byte
+  LENGTH (`HARVESTED_IDENTITY_MAX_LEN`, 256 bytes, the ack peer set's limit), and reclaims
+  entries absent for `HARVESTED_IDENTITY_STALE_PASSES` (3) consecutive complete harvests
+  so departed or withdrawn producers cannot permanently block replacement streams while
+  partial harvests do not prematurely evict healthy producers. Incomplete or timed-out
+  announce harvests (`query_announce_entries_with_completeness`) never advance the
+  staleness counter or evict entries, and successful demand-GET grants (`ACK_ENABLED` in
+  `record_ack`) refresh an already-harvested producer's liveness so working streams are
+  never evicted. Self-identity filtering runs first; an identity already in the set is
+  idempotent at the cap. Any refused identity is counted
+  (`harvested_identity_overflow_count` and `harvested_identity_overlong_count` on
+  `DemandGetState` and `GatewayRuntime`) and reported through a shared `FailureRegimeLatch`
+  (`harvested_identity_overflow_latch`).
 - Three older latches predate the shared machine, each serving one site:
   `graph/drain_latch.rs` (pre-step drain warnings), `transport/output_discard_latch.rs`
   (incomplete-output discards) and `transport/notify_delivery_latch.rs` (notify-delivery
@@ -568,6 +611,53 @@ spill lifetime, repeat views, state refusal and allocation-detector controls.
   refuses as before. Oracle tests: the `marker_teardown`, `egress_scope` and
   `mirror_origin` unit tests, which inject the teardown through the open seam
   and pin one open for `Never`.
+- Rmw graph registry (`transport/rmw_graph_registry.rs`, `/__cerulion/rmw_graph`, the
+  gather doorbell `/__cerulion/rmw_graph/event`, and the change-notification event service
+  `/__cerulion/rmw_graph/change`): a process that lists its rmw endpoints holds
+  one `RmwGraphWriter` (`TransportManager::open_rmw_graph_writer`). It is a handle that
+  keeps the manager alive, not a manager field, so the pinned manager layout does not
+  move. `add`/`remove` count endpoints per `(topic, type_name)`; the publisher opens on
+  the first call, and a failed open keeps the counts and runs again on the next call.
+  The writer id is the publisher id, and a gather drops a frame whose writer id is not
+  its sender's publisher id. A change sends the snapshot (one generation, one or more
+  parts); the pump sends again on a doorbell ring or every 500 ms. On `add`, `remove`,
+  `retire`, or non-empty `Drop`, the writer notifies `/__cerulion/rmw_graph/change` after
+  committing the snapshot (skipping when `total_listeners <= local_watchers`, tracked
+  out-of-line by node id so `TransportManager`'s layout stays fixed). Periodic republishes
+  and gather doorbell rings never notify the change service. `TransportManager::watch_rmw_graph_changes`
+  starts an `RmwGraphChangeWatcher` that blocks in `poll(2)` alongside a local shutdown
+  doorbell and kernel process-exit monitoring (`pidfd_open` on Linux, `kqueue`
+  `EVFILT_PROC` `NOTE_EXIT` on macOS) so remote endpoint transitions and abrupt writer
+  exits wake listeners with zero idle CPU and coalesced bursts. One send carries at
+  most `send_budget(listed publishers)` parts (an even share of half a reader queue, so
+  a queue holds two sends of every writer) from a cursor that moves on by every part
+  sent, so a snapshot larger than the 128-frame queue still lands whole within
+  `parts.div_ceil(budget)` sends. A test that counts the sends one ring causes holds the
+  interval sends with `hold_timed_sends_for_test` (`test-helpers`), because an interval
+  send that ends just before a ring is answered adds a second send to the count.
+  `gather_rmw_graph(own_writer, window)` waits only for
+  the listed publishers whose owner node is not `Dead` when the gather starts, minus
+  `own_writer` (`required_writers`); it reads the node list once and never reaps, and
+  reads the publisher list on each pass, so a writer that leaves the list mid-gather
+  stops being required. No required writer: `Settled` at once, no ring. A gather rings at
+  most once per drain pass (`next_pass`): again as soon as a pass brings a frame of a writer
+  that is not whole yet, with 1 ms between passes, else once every 20 ms; so a snapshot of many sends is
+  paced by the writer's answers, not by 20 ms per send. `RmwGraphGatherWindow` ends a
+  gather that has not settled after `idle` with no progress or at `limit` in all
+  (`time_left`); `fixed(d)` sets both to `d`. Static config and frame v1 are
+  fixed for the two service names; a change takes new names. The consumer is
+  `rmw_cerulion`: one writer per process
+  (`Runtime::graph_registry`, none in a replay) and one gather per
+  `rmw_get_topic_names_and_types` (`docs/internals/rmw.md`).
+  An RMW publisher holds an event service named `/__cerulion/rmw_publisher/v1/<port id>`
+  with the data port ID in hexadecimal. The static attributes carry the topic, type,
+  node name, namespace and QoS. Readers inspect `{topic}/data` via `Service::details` and
+  list marker services via `Service::list` without opening `{topic}/data` or taking a
+  node slot, matching each marker's live owner node against `{topic}/data`'s live nodes.
+  Lookup failures propagate as errors rather than silent partial results; absence of
+  `{topic}/data` is an empty result. Destroy drops the marker even if an outstanding loan
+  keeps the data port alive. Neither topic frames nor native ports alone identify ROS
+  publishers.
 - Run registry (`transport/run_registry.rs`, `/__cerulion/runs`): exactly one record per
   run for its whole life: no register/unregister, only `set_state` (`Live` → `Ending`).
   `Ending` is a LAST WORD, not a durable state: a fresh-subscriber poll structurally
@@ -678,6 +768,19 @@ spill lifetime, repeat views, state refusal and allocation-detector controls.
   version in the middle of the name (`isolated_root_evidence_test`). Crashed runs also
   leave stale `*.event` sockets under `/tmp/iceoryx2/` (not `/dev/shm`); sweep both
   locations.
+- On macOS and FreeBSD a state file on that segment that names absent shared memory, or
+  an empty one (a process stopped between writing the file and creating the segment),
+  made the released `open_or_create` retry open ("does not exist") and create ("already
+  exists") forever, so every node creation in the namespace spun at full CPU. The
+  workspace builds against a fork revision that bounds the retry by the builder timeout:
+  node creation now fails after the config's `creation_timeout` (1 s by default) with
+  `UnableToGenerateUniqueNodeId`. Every `TransportManager` constructor returns that as
+  `TransportError::NodeCreation`, whose message names `cerulion clean`; the singleton
+  stays unset, so a later call tries again. The fork does not remove the stale file.
+  `cerulion clean` removes it when no node is registered in the namespace and the file
+  is provably unused: its named creator is gone, or, for an empty file, it is older
+  than `EMPTY_STATE_FILE_MIN_AGE` (24 h), so a fresh empty file blocks the namespace
+  until then (`dangling_shm_state_iox2_test`).
 - Binding a listener's datagram socket moves the PROCESS umask, and 0.10 leaks it. iceoryx2's
   `UnixDatagramSocket::bind` sets a process global umask of `!permission` for the bind and
   restores it on scope exit; concurrent binds each save what the other installed, so the
@@ -714,6 +817,7 @@ spill lifetime, repeat views, state refusal and allocation-detector controls.
 | `failure_regime_latch_test.rs` | shared latch decisions, decade ladder, frame-drop reporting layer |
 | `network_ingress_test.rs` / `network_ingress_e2e_test.rs` | byte-identical re-inject; loop exclusion; cross-session hop |
 | `iceoryx2_version_lockstep_test.rs` | exact-pin + single-version workspace resolution |
+| `connected_subscribers_iox2_test.rs` | a sender that waits on its publisher's connected count and sends once loses no frame (fresh publisher, service-call and topic-pub shapes); history wake after a count read; server availability |
 
 ### Raw node ingress services
 

@@ -1160,6 +1160,51 @@ mod tests {
     }
 
     #[test]
+    fn a_different_producer_schema_ends_discovery_on_the_first_catalog() {
+        let mismatched_arm = |mut source: RobotCatalog| {
+            source = with_best_effort_arm(source);
+            let arm = &mut source.catalog.as_mut().unwrap().entries[1];
+            arm.schema_hash = Some(8);
+            arm.egress_qos.as_mut().unwrap().reliability = EgressReliability::Reliable;
+            source
+        };
+        for (inputs, source, refusal) in [
+            (
+                vec![input()],
+                with_schema("paired-camera", Some(8)),
+                "graph ingress '/camera/vector': producer schema 0x0000000000000008 does not \
+                 match the consuming graph's 0x0000000000000007",
+            ),
+            (
+                vec![input(), arm_input()],
+                mismatched_arm(with_schema("paired-camera", None)),
+                "graph ingress '/arm/state': producer schema 0x0000000000000008 does not \
+                 match the consuming graph's 0x0000000000000009",
+            ),
+        ] {
+            let mut catalogs = vec![snapshot(vec![source])];
+            let settled = discover_until_settled(
+                &inputs,
+                "ingress",
+                Instant::now() + Duration::from_secs(60),
+                &|| false,
+                || {
+                    Ok(catalogs
+                        .pop()
+                        .expect("discovery read past a refused catalog"))
+                },
+            )
+            .unwrap();
+            assert_eq!(
+                select_producers(&inputs, &settled.robots)
+                    .unwrap_err()
+                    .to_string(),
+                refusal
+            );
+        }
+    }
+
+    #[test]
     fn discovery_past_its_deadline_keeps_the_snapshot_and_refuses_the_unknown_schema() {
         let mut reads = 0;
         let catalogs =

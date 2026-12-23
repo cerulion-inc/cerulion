@@ -689,6 +689,12 @@ struct ScheduledNode {
     /// trailing refill (see [`Scheduler::set_replay_trailing_refills`])? Set
     /// by `take_planned_fire` from the plan, read by `tick_replay_burst`.
     replay_trailing_refill: bool,
+    /// Should [`Scheduler::tick_replay_burst`] drive per-set `Sync` refill
+    /// alignment between and after fires (with `mark_sync_heads_emitted` after
+    /// each fire)? Armed by `GraphRuntime` only when a per-set `Sync` node's
+    /// trigger stage is armed under a replay read plan, and cleared on disarm
+    /// so unfed replays keep their existing burst path untouched.
+    sync_replay_refill: bool,
     /// Refills whose empty answer the REPLAY READ GATE caused, a queued frame
     /// the recording had not read yet. Split out from
     /// [`Self::replay_refill_shortfalls`] rather than folded into it because
@@ -2680,6 +2686,7 @@ impl Scheduler {
             // Only a trace-driven replay burst ever bumps this.
             replay_refill_shortfalls: 0,
             replay_trailing_refill: false,
+            sync_replay_refill: false,
             replay_enforced_empty_refills: 0,
             // No pauses until a replay engine installs some.
             replay_pauses: NodeReplayPauses::default(),
@@ -2979,19 +2986,21 @@ impl Scheduler {
 
     /// Mark the nodes of the installed plan whose recorded burst at `step`
     /// ended on a TRAILING REFILL: after the live burst's last fire its refill
-    /// hook popped one more frame, and the [`DATA_PENDING_CARRY_CLAMP`] cap or
-    /// the node's pre-fire check stopped the burst with that frame frozen
-    /// unfired (`tick_data_burst`'s `refilled_unfired` arm). The trace-driven
-    /// burst then drives the refill hook once after its last fire, as the live
-    /// burst did, so the next step's first fire serves the same frame.
+    /// hook (for a unified `Data` node) or refill align pass (for a per-set
+    /// `Sync` node) popped one more frame, and the [`DATA_PENDING_CARRY_CLAMP`]
+    /// cap or the node's pre-fire check stopped the burst with that frame
+    /// frozen unfired (`tick_data_burst`'s `refilled_unfired` arm, or
+    /// `tick_sync_burst`'s post-fire `SyncAlignSite::Refill`). The trace-driven
+    /// burst then drives the refill once after its last fire, as the live burst
+    /// did, so the next step's first fire serves the same frame.
     ///
     /// # Errors
     ///
     /// [`TransportError::GraphError`] when no plan is installed for `step`, or
-    /// a named node has no planned fire there, is not a `Data` node with a
-    /// refill hook, or neither fires the cap at that step nor carries a
-    /// pre-fire check or the mark a replay build sets on the producer of a
-    /// `block` edge it feeds from its recording
+    /// a named node has no planned fire there, is neither a `Data` node with a
+    /// refill hook nor a per-set `Sync` node, or neither fires the cap at that
+    /// step nor carries a pre-fire check or the mark a replay build sets on the
+    /// producer of a `block` edge it feeds from its recording
     /// (`mark_held_by_bag_fed_block_edge`): a recording cannot hold a
     /// trailing refill on such a node.
     pub fn set_replay_trailing_refills(
@@ -3013,8 +3022,16 @@ impl Scheduler {
                     node_id: (*node_id).to_string(),
                 });
             };
-            if !matches!(node.policy, TriggerPolicy::Data) || node.trigger_refill.is_none() {
-                return Err(refuse(node_id, "it is not a Data node with a refill hook"));
+            let has_refill = match &node.policy {
+                TriggerPolicy::Data => node.trigger_refill.is_some(),
+                TriggerPolicy::Sync { .. } => node.sync_ops.is_some(),
+                _ => false,
+            };
+            if !has_refill {
+                return Err(refuse(
+                    node_id,
+                    "it is not a Data node with a refill hook or a per-set Sync node",
+                ));
             }
             let deferrable = node.pre_fire_check.is_some() || node.held_by_bag_fed_block_edge;
             let Some(plan) = self.replay_plan.as_mut().filter(|p| p.step == step) else {
@@ -3068,6 +3085,15 @@ impl Scheduler {
         self.nodes
             .get(node_id)
             .is_some_and(|n| n.trigger_refill.is_some())
+    }
+
+    /// Does `node_id` carry per-set `Sync` head ops? `false` for an unknown
+    /// node or a legacy `Sync` binding.
+    #[must_use]
+    pub fn has_sync_ops(&self, node_id: &str) -> bool {
+        self.nodes
+            .get(node_id)
+            .is_some_and(|n| n.sync_ops.is_some())
     }
 
     /// Drop the trace-driven fire plan — the scheduler decides
@@ -3633,7 +3659,13 @@ impl Scheduler {
             // by being empty. Same consumption, and it goes through the one
             // helper every other fire path uses so the latch recovery it
             // carries cannot drift away from it.
-            TriggerPolicy::Sync { .. } => Self::mark_sync_heads_emitted(node),
+            TriggerPolicy::Sync { .. } => {
+                node.sync_backlog_hint = false;
+                node.sync_counters
+                    .backlog_pending
+                    .store(false, Ordering::Release);
+                Self::mark_sync_heads_emitted(node);
+            }
             TriggerPolicy::External => node.external_triggered = false,
             TriggerPolicy::Period { .. } => {}
         }
@@ -6523,6 +6555,14 @@ impl Scheduler {
         Ok(())
     }
 
+    /// Enable or disable per-set `Sync` refill alignment inside
+    /// [`Self::tick_replay_burst`] for `node_id`.
+    pub(crate) fn set_sync_replay_refill(&mut self, node_id: &str, enabled: bool) {
+        if let Some(node) = self.nodes.get_mut(node_id) {
+            node.sync_replay_refill = enabled;
+        }
+    }
+
     /// Run ONE alignment pass over a Sync node's heads, driving the
     /// matcher's verdicts against transport.
     ///
@@ -7257,9 +7297,12 @@ impl Scheduler {
                 set_max_ns = hi,
                 window_ns,
                 "sync discarded an UNMATCHABLE frame: a partner ran past it by more than \
-                 the window. Widen `sync_window_ms`, fix a stalled or skewed producer, or \
-                 raise the fast input's `depth` above the fast:slow rate ratio (below it, \
-                 `drop_oldest` evicts the frames the matcher needed before it sees them)"
+                 the window. Fix a stalled or skewed producer, or raise the fast input's \
+                 `depth` above the fast:slow rate ratio (below it, `drop_oldest` evicts \
+                 the frames the matcher needed before it sees them). If you raise \
+                 `sync_window_ms`, keep it strictly below `input_period - skew`: a window \
+                 at or above that bound can silently pair every subsequent sample with \
+                 the previous period after one drop"
             ),
             RegimeDecision::StillFailing { total, suppressed } => tracing::warn!(
                 node_id = %id,
@@ -8224,8 +8267,9 @@ impl Scheduler {
     /// refill calls (never a bypass — a bypass injection would silently lose the
     /// drain's accounting and its `BackpressureEvent` dispatch).
     ///
-    /// A node with no refill hook (`Period`, `Sync`, `External`, or a `Separate`
-    /// data binding) has nothing to pop and the loop is a plain k-fire walk.
+    /// A node with no refill hook (`Period`, `External`, a `Separate` data
+    /// binding, or an unarmed `Sync` node on an unmarked step) has nothing to
+    /// pop and the loop is a plain k-fire walk.
     ///
     /// # A refill that pops NOTHING still fires
     ///
@@ -8262,10 +8306,17 @@ impl Scheduler {
         // clones two `Arc`s (`Arc<str>` + `Arc<dyn Fn>`) — two refcount bumps, mirroring
         // `tick_data_burst`'s live twin — and this fn runs only under a REPLAY plan.
         let refill = node.trigger_refill.clone();
+        let trailing = std::mem::take(&mut node.replay_trailing_refill);
+        #[cfg(feature = "oracle-mutants")]
+        let trailing = trailing && !crate::replay_feed::mutants::trailing_refills_dropped();
+        let sync_refill = node.sync_replay_refill && node.sync_ops.is_some();
+        let sync_trailing = !sync_refill && trailing && node.sync_ops.is_some();
         let mut fire_time = first_fire_ns;
         for i in 0..fire_count {
             if i > 0 {
-                if let Some(r) = refill.as_ref() {
+                if sync_refill || sync_trailing {
+                    let _ = Self::align_node_sync_heads(id, node, SyncAlignSite::Refill);
+                } else if let Some(r) = refill.as_ref() {
                     let outcome = (r.drain)();
                     // The POP COUNT first, exactly as the live burst reads it,
                     // and the cause only where a zero pop leaves something to
@@ -8307,6 +8358,9 @@ impl Scheduler {
                 }
             }
             Self::fire_node_into(id, node, fire_time, global_level, step, sink);
+            if sync_refill || sync_trailing {
+                Self::mark_sync_heads_emitted(node);
+            }
             // The INTRA-STEP seam. Placed after the fire and its
             // bookkeeping, and BEFORE the `disabled` break, so a slot the
             // recording holds after the burst's LAST fire is still delivered —
@@ -8321,15 +8375,36 @@ impl Scheduler {
                 break;
             }
         }
+        if sync_refill && !node.disabled {
+            // Drain any trailing post-fire head fill recorded in this step
+            // (e.g. a faster partner filling a head after a tied fire, or a
+            // held/capped Sync set). Empty partner queues withhold silently
+            // under `empty_recorded = false`.
+            if Self::align_node_sync_heads(id, node, SyncAlignSite::Refill)
+                == AlignOutcome::Complete
+            {
+                node.sync_backlog_hint = true;
+                node.sync_counters
+                    .backlog_pending
+                    .store(true, Ordering::Release);
+            }
+        }
         // The recorded burst ended on a TRAILING REFILL: the live burst's
-        // refill popped one more frame after its last fire and the cap froze it
-        // unfired. Drive the hook once more so the same frame sits in the
-        // frozen slot, and set the backlog hint as the live burst does.
-        let trailing = std::mem::take(&mut node.replay_trailing_refill);
-        #[cfg(feature = "oracle-mutants")]
-        let trailing = trailing && !crate::replay_feed::mutants::trailing_refills_dropped();
+        // refill popped one more frame after its last fire and the cap or a
+        // pre-fire check froze it unfired. Drive the hook (or Sync refill
+        // align) once more so the same frame sits in the frozen slot, and set
+        // the backlog hint as the live burst does.
         if trailing && !node.disabled {
-            if let Some(r) = refill.as_ref() {
+            if sync_trailing {
+                if Self::align_node_sync_heads(id, node, SyncAlignSite::Refill)
+                    == AlignOutcome::Complete
+                {
+                    node.sync_backlog_hint = true;
+                    node.sync_counters
+                        .backlog_pending
+                        .store(true, Ordering::Release);
+                }
+            } else if let Some(r) = refill.as_ref() {
                 let outcome = (r.drain)();
                 // A trailing refill that finds nothing precedes no fire, so it
                 // is no input shortfall: the frame it would have frozen is the
@@ -12650,6 +12725,551 @@ mod align_driver_tests {
         assert!(
             msg.contains("DECLARATION POSITION"),
             "the refusal must name WHY order matters; got: {msg}"
+        );
+    }
+
+    /// A planned per-set `Sync` burst with `sync_replay_refill` enabled marks
+    /// each fire's heads emitted, aligns between Fire 0 and Fire 1, and runs
+    /// one trailing refill align after the last fire; a disabled/panicked node
+    /// skips the trailing refill, and an unarmed node (`sync_replay_refill ==
+    /// false`) runs no refill passes at all.
+    #[test]
+    fn replay_burst_with_sync_replay_refill_aligns_between_and_after_fires() {
+        // Happy path: 2-fire planned burst with a trailing partner frame (a has
+        // 3 frames, b has 2). Boundary fills (a0, b0), Fire 0 fires and emits
+        // heads, Refill fills (a1, b1), Fire 1 fires and emits heads, trailing
+        // Refill fills a2 while b is empty.
+        let events: Arc<Mutex<Vec<String>>> = Arc::new(Mutex::new(Vec::new()));
+        let mut inputs = IndexMap::new();
+        inputs.insert(
+            "a".to_string(),
+            FakeInput::with(&[1_000_000, 2_000_000, 3_000_000]),
+        );
+        inputs.insert("b".to_string(), FakeInput::with(&[1_000_000, 2_000_000]));
+        let transport = Arc::new(Mutex::new(FakeTransport {
+            inputs,
+            fail_head_ops_for: None,
+            fail_all_head_ops: false,
+            fail_only_kinds: Vec::new(),
+            ops_run: 0,
+            descent_ops: 0,
+        }));
+
+        let mut scheduler = Scheduler::with_virtual_clock(Arc::new(VirtualClock::new()));
+        let ev_cb = Arc::clone(&events);
+        scheduler
+            .add_node(NodeConfig {
+                id: "fuse".to_string(),
+                policy: TriggerPolicy::Sync {
+                    inputs: vec!["a".to_string(), "b".to_string()],
+                    window: Some(Duration::from_millis(50)),
+                },
+                callback: Box::new(move || {
+                    ev_cb.lock().expect("events").push("fire".to_string());
+                }),
+            })
+            .expect("add sync node");
+        let ops_t = Arc::clone(&transport);
+        let ev_ops = Arc::clone(&events);
+        scheduler
+            .set_sync_ops(
+                "fuse",
+                &["a".to_string(), "b".to_string()],
+                move |input, op| {
+                    if matches!(op, SyncHeadOp::FillRefill) {
+                        ev_ops
+                            .lock()
+                            .expect("events")
+                            .push(format!("refill:{input}"));
+                    }
+                    ops_t.lock().expect("transport").run(input, op)
+                },
+            )
+            .expect("install sync ops");
+
+        scheduler.set_sync_replay_refill("fuse", true);
+        scheduler
+            .set_replay_fire_plan(
+                0,
+                &[ReplayFire {
+                    node_id: "fuse",
+                    first_fire_ns: 1_000_000,
+                    fire_count: 2,
+                    interval_ns: 0,
+                }],
+            )
+            .expect("install plan");
+        let _ = scheduler.align_sync_heads("fuse", SyncAlignSite::Boundary);
+        scheduler.step_ms(1);
+
+        assert_eq!(
+            *events.lock().expect("events"),
+            vec!["fire", "refill:a", "refill:b", "fire", "refill:a", "refill:b",],
+            "sync_replay_refill must align between Fire 0 and Fire 1 and once after Fire 1"
+        );
+        // Trailing refill popped a2 while b had nothing left (incomplete set).
+        assert!(
+            !scheduler.nodes["fuse"]
+                .sync_counters
+                .backlog_pending
+                .load(Ordering::Acquire),
+            "incomplete armed trailing refill leaves backlog_pending false"
+        );
+        let t = transport.lock().expect("transport");
+        assert!(
+            t.inputs["a"].queue.is_empty(),
+            "a2 consumed by trailing refill"
+        );
+        assert!(t.inputs["b"].queue.is_empty(), "b drained cleanly");
+        drop(t);
+
+        // Armed sync_replay_refill with a complete trailing set raises
+        // backlog_pending, and clears it on the next step when the final
+        // refill comes back incomplete.
+        let mut bl_inputs = IndexMap::new();
+        bl_inputs.insert(
+            "a".to_string(),
+            FakeInput::with(&[1_000_000, 2_000_000, 3_000_000]),
+        );
+        bl_inputs.insert(
+            "b".to_string(),
+            FakeInput::with(&[1_000_000, 2_000_000, 3_000_000]),
+        );
+        let bl_transport = Arc::new(Mutex::new(FakeTransport {
+            inputs: bl_inputs,
+            fail_head_ops_for: None,
+            fail_all_head_ops: false,
+            fail_only_kinds: Vec::new(),
+            ops_run: 0,
+            descent_ops: 0,
+        }));
+        let mut bl_sched = Scheduler::with_virtual_clock(Arc::new(VirtualClock::new()));
+        bl_sched
+            .add_node(NodeConfig {
+                id: "fuse".to_string(),
+                policy: TriggerPolicy::Sync {
+                    inputs: vec!["a".to_string(), "b".to_string()],
+                    window: Some(Duration::from_millis(50)),
+                },
+                callback: Box::new(|| {}),
+            })
+            .expect("add sync node");
+        let bl_ops_t = Arc::clone(&bl_transport);
+        bl_sched
+            .set_sync_ops(
+                "fuse",
+                &["a".to_string(), "b".to_string()],
+                move |inp, op| bl_ops_t.lock().expect("transport").run(inp, op),
+            )
+            .expect("install sync ops");
+        bl_sched.set_sync_replay_refill("fuse", true);
+        bl_sched
+            .set_replay_fire_plan(
+                0,
+                &[ReplayFire {
+                    node_id: "fuse",
+                    first_fire_ns: 1_000_000,
+                    fire_count: 2,
+                    interval_ns: 0,
+                }],
+            )
+            .expect("install step 0 plan");
+        let _ = bl_sched.align_sync_heads("fuse", SyncAlignSite::Boundary);
+        bl_sched.step_ms(1);
+        assert!(
+            bl_sched.nodes["fuse"]
+                .sync_counters
+                .backlog_pending
+                .load(Ordering::Acquire),
+            "complete armed trailing refill must raise backlog_pending"
+        );
+        bl_sched
+            .set_replay_fire_plan(
+                1,
+                &[ReplayFire {
+                    node_id: "fuse",
+                    first_fire_ns: 2_000_000,
+                    fire_count: 1,
+                    interval_ns: 0,
+                }],
+            )
+            .expect("install step 1 plan");
+        let _ = bl_sched.align_sync_heads("fuse", SyncAlignSite::Boundary);
+        bl_sched.step_ms(1);
+        assert!(
+            !bl_sched.nodes["fuse"]
+                .sync_counters
+                .backlog_pending
+                .load(Ordering::Acquire),
+            "incomplete armed trailing refill after firing waiting set clears backlog_pending"
+        );
+
+        // Edge: disabled node (fatal stop on Fire 0) breaks out and skips both
+        // Fire 1 and the trailing refill.
+        let stop_events: Arc<Mutex<Vec<String>>> = Arc::new(Mutex::new(Vec::new()));
+        let mut p_inputs = IndexMap::new();
+        p_inputs.insert("a".to_string(), FakeInput::with(&[1_000_000, 2_000_000]));
+        p_inputs.insert("b".to_string(), FakeInput::with(&[1_000_000, 2_000_000]));
+        let p_transport = Arc::new(Mutex::new(FakeTransport {
+            inputs: p_inputs,
+            fail_head_ops_for: None,
+            fail_all_head_ops: false,
+            fail_only_kinds: Vec::new(),
+            ops_run: 0,
+            descent_ops: 0,
+        }));
+        let mut p_sched = Scheduler::with_virtual_clock(Arc::new(VirtualClock::new()));
+        let stop_flag = Arc::new(std::sync::atomic::AtomicU8::new(0));
+        let stop_flag_cb = Arc::clone(&stop_flag);
+        let pev_cb = Arc::clone(&stop_events);
+        p_sched
+            .add_node(NodeConfig {
+                id: "fuse".to_string(),
+                policy: TriggerPolicy::Sync {
+                    inputs: vec!["a".to_string(), "b".to_string()],
+                    window: Some(Duration::from_millis(50)),
+                },
+                callback: Box::new(move || {
+                    pev_cb
+                        .lock()
+                        .expect("events")
+                        .push("fatal_fire".to_string());
+                    stop_flag_cb.store(NodeStopCause::FatalError.code(), Ordering::Release);
+                }),
+            })
+            .expect("add sync node");
+        p_sched
+            .set_node_stop_signal("fuse", stop_flag)
+            .expect("set stop signal");
+        let pops_t = Arc::clone(&p_transport);
+        let pev_ops = Arc::clone(&stop_events);
+        p_sched
+            .set_sync_ops(
+                "fuse",
+                &["a".to_string(), "b".to_string()],
+                move |input, op| {
+                    if matches!(op, SyncHeadOp::FillRefill) {
+                        pev_ops
+                            .lock()
+                            .expect("events")
+                            .push(format!("refill:{input}"));
+                    }
+                    pops_t.lock().expect("transport").run(input, op)
+                },
+            )
+            .expect("install sync ops");
+        p_sched.set_sync_replay_refill("fuse", true);
+        p_sched
+            .set_replay_fire_plan(
+                0,
+                &[ReplayFire {
+                    node_id: "fuse",
+                    first_fire_ns: 1_000_000,
+                    fire_count: 2,
+                    interval_ns: 0,
+                }],
+            )
+            .expect("install plan");
+        let _ = p_sched.align_sync_heads("fuse", SyncAlignSite::Boundary);
+        p_sched.step_ms(1);
+
+        assert_eq!(
+            *stop_events.lock().expect("events"),
+            vec!["fatal_fire"],
+            "a disabled node must skip both subsequent fires and the trailing refill"
+        );
+        // Control: unarmed node (sync_replay_refill = false) performs zero refills.
+        let mut c_sched = Scheduler::with_virtual_clock(Arc::new(VirtualClock::new()));
+        let c_refills = Arc::new(AtomicU64::new(0));
+        c_sched
+            .add_node(NodeConfig {
+                id: "fuse".to_string(),
+                policy: TriggerPolicy::Sync {
+                    inputs: vec!["a".to_string(), "b".to_string()],
+                    window: Some(Duration::from_millis(50)),
+                },
+                callback: Box::new(|| {}),
+            })
+            .expect("add sync node");
+        let c_refills_ops = Arc::clone(&c_refills);
+        c_sched
+            .set_sync_ops("fuse", &["a".to_string(), "b".to_string()], move |_, op| {
+                if matches!(op, SyncHeadOp::FillRefill) {
+                    c_refills_ops.fetch_add(1, Ordering::Relaxed);
+                }
+                SyncOpAnswer::Nothing
+            })
+            .expect("install sync ops");
+        c_sched
+            .set_replay_fire_plan(
+                0,
+                &[ReplayFire {
+                    node_id: "fuse",
+                    first_fire_ns: 1_000_000,
+                    fire_count: 2,
+                    interval_ns: 0,
+                }],
+            )
+            .expect("install plan");
+        c_sched.step_ms(1);
+        assert_eq!(c_refills.load(Ordering::Relaxed), 0);
+    }
+
+    /// `set_replay_trailing_refills` and `has_sync_ops` on `Sync` nodes:
+    /// refused without `sync_ops` or below the cap without a pre-fire check or
+    /// bag-fed mark; accepted at the cap, with a pre-fire check, or after
+    /// `mark_held_by_bag_fed_block_edge`.
+    #[test]
+    fn sync_trailing_refill_refusal_and_acceptance_rules() {
+        let cap = DATA_PENDING_CARRY_CLAMP as u32;
+        let mut s = Scheduler::with_virtual_clock(Arc::new(VirtualClock::new()));
+        let add_sync = |s: &mut Scheduler, id: &str, with_ops: bool| {
+            s.add_node(NodeConfig {
+                id: id.to_string(),
+                policy: TriggerPolicy::Sync {
+                    inputs: vec!["a".to_string(), "b".to_string()],
+                    window: Some(Duration::from_millis(50)),
+                },
+                callback: Box::new(|| {}),
+            })
+            .expect("add sync node");
+            if with_ops {
+                s.set_sync_ops(id, &["a".to_string(), "b".to_string()], |_, _| {
+                    SyncOpAnswer::Nothing
+                })
+                .expect("install sync ops");
+            }
+        };
+        add_sync(&mut s, "legacy", false);
+        add_sync(&mut s, "fuse", true);
+        add_sync(&mut s, "held_check", true);
+        add_sync(&mut s, "held_mark", true);
+        s.set_pre_fire_check("held_check", |_| false)
+            .expect("install pre-fire check");
+
+        assert!(!s.has_sync_ops("ghost"));
+        assert!(!s.has_sync_ops("legacy"));
+        assert!(s.has_sync_ops("fuse"));
+
+        let plan = |fires: u32| {
+            [
+                ReplayFire {
+                    node_id: "legacy",
+                    first_fire_ns: 1_000_000,
+                    fire_count: cap,
+                    interval_ns: 0,
+                },
+                ReplayFire {
+                    node_id: "fuse",
+                    first_fire_ns: 1_000_000,
+                    fire_count: fires,
+                    interval_ns: 0,
+                },
+                ReplayFire {
+                    node_id: "held_check",
+                    first_fire_ns: 1_000_000,
+                    fire_count: fires,
+                    interval_ns: 0,
+                },
+                ReplayFire {
+                    node_id: "held_mark",
+                    first_fire_ns: 1_000_000,
+                    fire_count: fires,
+                    interval_ns: 0,
+                },
+            ]
+        };
+        // Legacy Sync node without sync_ops is refused even at cap.
+        s.set_replay_fire_plan(0, &plan(1)).unwrap();
+        let err = s.set_replay_trailing_refills(0, &["legacy"]).unwrap_err();
+        assert!(err.to_string().contains("refill hook"), "{err}");
+        // Below cap without pre-fire check or bag-fed mark is refused.
+        let err = s.set_replay_trailing_refills(0, &["fuse"]).unwrap_err();
+        assert!(err.to_string().contains("not the cap"), "{err}");
+        let err = s
+            .set_replay_trailing_refills(0, &["held_mark"])
+            .unwrap_err();
+        assert!(err.to_string().contains("not the cap"), "{err}");
+        // Below cap with pre-fire check is accepted.
+        s.set_replay_trailing_refills(0, &["held_check"]).unwrap();
+        // Below cap after mark_held_by_bag_fed_block_edge is accepted; unmarked stays refused.
+        s.mark_held_by_bag_fed_block_edge("held_mark").unwrap();
+        s.set_replay_trailing_refills(0, &["held_mark"]).unwrap();
+        let err = s.set_replay_trailing_refills(0, &["fuse"]).unwrap_err();
+        assert!(err.to_string().contains("not the cap"), "{err}");
+        // At cap is accepted without pre-fire check or mark.
+        s.set_replay_fire_plan(0, &plan(cap)).unwrap();
+        s.set_replay_trailing_refills(0, &["fuse"]).unwrap();
+    }
+
+    /// A planned per-set `Sync` burst marked with `set_replay_trailing_refills`
+    /// drives `SyncAlignSite::Refill` between fires and once after the last
+    /// fire, sets the backlog hint when a complete set refills, skips the
+    /// refill when disabled, and never double-refills when `sync_replay_refill`
+    /// is already armed.
+    #[test]
+    fn sync_trailing_refill_drives_refill_between_and_after_fires_and_respects_guards() {
+        let make_sched = |a_ts: &[u64], b_ts: &[u64], stop_on_fire: bool| {
+            let events: Arc<Mutex<Vec<String>>> = Arc::new(Mutex::new(Vec::new()));
+            let mut inputs = IndexMap::new();
+            inputs.insert("a".to_string(), FakeInput::with(a_ts));
+            inputs.insert("b".to_string(), FakeInput::with(b_ts));
+            let transport = Arc::new(Mutex::new(FakeTransport {
+                inputs,
+                fail_head_ops_for: None,
+                fail_all_head_ops: false,
+                fail_only_kinds: Vec::new(),
+                ops_run: 0,
+                descent_ops: 0,
+            }));
+            let mut s = Scheduler::with_virtual_clock(Arc::new(VirtualClock::new()));
+            let stop_flag = Arc::new(std::sync::atomic::AtomicU8::new(0));
+            let stop_flag_cb = Arc::clone(&stop_flag);
+            let ev_cb = Arc::clone(&events);
+            s.add_node(NodeConfig {
+                id: "fuse".to_string(),
+                policy: TriggerPolicy::Sync {
+                    inputs: vec!["a".to_string(), "b".to_string()],
+                    window: Some(Duration::from_millis(50)),
+                },
+                callback: Box::new(move || {
+                    ev_cb.lock().expect("events").push("fire".to_string());
+                    if stop_on_fire {
+                        stop_flag_cb.store(NodeStopCause::FatalError.code(), Ordering::Release);
+                    }
+                }),
+            })
+            .expect("add sync node");
+            if stop_on_fire {
+                s.set_node_stop_signal("fuse", stop_flag)
+                    .expect("set stop signal");
+            }
+            let ops_t = Arc::clone(&transport);
+            let ev_ops = Arc::clone(&events);
+            s.set_sync_ops(
+                "fuse",
+                &["a".to_string(), "b".to_string()],
+                move |input, op| {
+                    if matches!(op, SyncHeadOp::FillRefill) {
+                        ev_ops
+                            .lock()
+                            .expect("events")
+                            .push(format!("refill:{input}"));
+                    }
+                    ops_t.lock().expect("transport").run(input, op)
+                },
+            )
+            .expect("install sync ops");
+            s.mark_held_by_bag_fed_block_edge("fuse").unwrap();
+            (s, events, transport)
+        };
+
+        // 1. Multi-fire burst (2 fires) with trailing refill: aligns between
+        // Fire 0 and Fire 1 and once after Fire 1, refilling set 2 into the
+        // heads and setting the backlog hint.
+        let (mut s, events, transport) = make_sched(
+            &[1_000_000, 2_000_000, 3_000_000],
+            &[1_000_000, 2_000_000, 3_000_000],
+            false,
+        );
+        s.set_replay_fire_plan(
+            0,
+            &[ReplayFire {
+                node_id: "fuse",
+                first_fire_ns: 1_000_000,
+                fire_count: 2,
+                interval_ns: 0,
+            }],
+        )
+        .unwrap();
+        s.set_replay_trailing_refills(0, &["fuse"]).unwrap();
+        let _ = s.align_sync_heads("fuse", SyncAlignSite::Boundary);
+        s.step_ms(1);
+        assert_eq!(
+            *events.lock().expect("events"),
+            vec!["fire", "refill:a", "refill:b", "fire", "refill:a", "refill:b"]
+        );
+        assert!(
+            s.nodes["fuse"]
+                .sync_counters
+                .backlog_pending
+                .load(Ordering::Acquire),
+            "complete trailing refill sets sync_backlog_pending"
+        );
+        {
+            let t = transport.lock().expect("transport");
+            assert!(t.inputs["a"].queue.is_empty());
+            assert!(t.inputs["b"].queue.is_empty());
+        }
+        // Step 1 fires the held set without a trailing refill: backlog clears
+        // and no extra refill runs.
+        events.lock().expect("events").clear();
+        s.set_replay_fire_plan(
+            1,
+            &[ReplayFire {
+                node_id: "fuse",
+                first_fire_ns: 2_000_000,
+                fire_count: 1,
+                interval_ns: 0,
+            }],
+        )
+        .unwrap();
+        let _ = s.align_sync_heads("fuse", SyncAlignSite::Boundary);
+        s.step_ms(1);
+        assert_eq!(*events.lock().expect("events"), vec!["fire"]);
+        assert!(
+            !s.nodes["fuse"]
+                .sync_counters
+                .backlog_pending
+                .load(Ordering::Acquire),
+            "firing without a trailing refill clears sync_backlog_pending"
+        );
+
+        // 2. Disabled node skips remaining fires and the trailing refill.
+        let (mut d_sched, d_events, _) =
+            make_sched(&[1_000_000, 2_000_000], &[1_000_000, 2_000_000], true);
+        d_sched
+            .set_replay_fire_plan(
+                0,
+                &[ReplayFire {
+                    node_id: "fuse",
+                    first_fire_ns: 1_000_000,
+                    fire_count: 2,
+                    interval_ns: 0,
+                }],
+            )
+            .unwrap();
+        d_sched.set_replay_trailing_refills(0, &["fuse"]).unwrap();
+        let _ = d_sched.align_sync_heads("fuse", SyncAlignSite::Boundary);
+        d_sched.step_ms(1);
+        assert_eq!(*d_events.lock().expect("events"), vec!["fire"]);
+
+        // 3. When sync_replay_refill is already true, trailing refill must not
+        // double-refill.
+        let (mut b_sched, b_events, _) = make_sched(
+            &[1_000_000, 2_000_000, 3_000_000, 4_000_000],
+            &[1_000_000, 2_000_000, 3_000_000, 4_000_000],
+            false,
+        );
+        b_sched.set_sync_replay_refill("fuse", true);
+        b_sched
+            .set_replay_fire_plan(
+                0,
+                &[ReplayFire {
+                    node_id: "fuse",
+                    first_fire_ns: 1_000_000,
+                    fire_count: 2,
+                    interval_ns: 0,
+                }],
+            )
+            .unwrap();
+        b_sched.set_replay_trailing_refills(0, &["fuse"]).unwrap();
+        let _ = b_sched.align_sync_heads("fuse", SyncAlignSite::Boundary);
+        b_sched.step_ms(1);
+        assert_eq!(
+            *b_events.lock().expect("events"),
+            vec!["fire", "refill:a", "refill:b", "fire", "refill:a", "refill:b"],
+            "sync_replay_refill + trailing refill must not double-refill"
         );
     }
 

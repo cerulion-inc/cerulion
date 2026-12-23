@@ -108,6 +108,7 @@ mod estop_policy;
 pub mod flashback;
 pub mod forward;
 pub mod host;
+pub mod lease_verbs;
 mod local_schema;
 pub mod log_writer;
 pub mod ops;
@@ -118,6 +119,9 @@ pub mod rcp;
 pub mod remote_session;
 pub mod robot_settings;
 pub mod serving_hold;
+#[cfg(unix)]
+pub mod session_recording;
+pub mod session_work;
 pub mod shell_config;
 pub mod shell_policy;
 pub mod shutdown;
@@ -128,7 +132,7 @@ pub mod wire;
 
 pub use authorizer::{AcceptDecision, PairingAuthorizer};
 pub use beacon_facts::BeaconFacts;
-pub use clock::RemotedClock;
+pub use clock::{MonotonicClock, RemotedClock};
 pub use config::{
     classify_network, network_disabled, resolve_network_disabled, resolve_network_disabled_loud,
     NetworkSetting, RemotedConfig,
@@ -141,7 +145,9 @@ pub use device_index::DeviceAccountIndex;
 pub use error::RemotedError;
 pub use estop_lease::EstopLease;
 pub use flashback::{EstopCaptureAsk, TransportAsk};
-pub use host::{BoundPlane, KeyFiles, KeyProvider, RemotePlane};
+pub use host::{
+    BoundPlane, EmbeddedEstopHook, EmbeddedTeleopProfile, KeyFiles, KeyProvider, RemotePlane,
+};
 pub use local_schema::SchemaSource;
 pub use ops::OpsServing;
 pub use rcp::{RcpLink, RcpPlane};

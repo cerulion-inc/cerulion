@@ -1795,6 +1795,11 @@ impl NodeContext {
         Arc::clone(&self.env_snapshot)
     }
 
+    /// Share the frozen run environment snapshot without holding a borrow on the context.
+    pub fn env_snapshot(&self) -> Arc<std::collections::HashMap<String, String>> {
+        Arc::clone(&self.env_snapshot)
+    }
+
     /// Create a context with explicit clock + signal + env snapshot.
     ///
     /// This is the canonical production
@@ -2296,6 +2301,19 @@ impl NodeContext {
     /// across the cdylib `init()` FFI. Not part of the user API.
     pub(crate) fn set_node_id_for_recon(&mut self, node_id: String) {
         self.node_id = Some(node_id);
+    }
+
+    /// Graph node id stamped by `GraphRuntime::build_with_scheduler` before
+    /// `init()`, when present. Not part of the user API.
+    pub(crate) fn node_id(&self) -> Option<&str> {
+        self.node_id.as_deref()
+    }
+
+    /// Test-only setter for `node_id` on contexts built outside `GraphRuntime`.
+    // hot-path-alloc-ok-fn: test-only node identity setup
+    #[cfg(any(test, feature = "test-helpers"))]
+    pub fn set_node_id_for_test(&mut self, node_id: impl Into<String>) {
+        self.node_id = Some(node_id.into());
     }
 
     /// Declare this context's teardown reconciliation line already surfaced,

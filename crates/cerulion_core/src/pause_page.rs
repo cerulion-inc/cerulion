@@ -414,7 +414,7 @@ pub struct MappedPausePage {
     ptr: *mut PausePage,
     name: std::ffi::CString,
     name_str: String,
-    owns_name: bool,
+    owns_name: std::sync::atomic::AtomicBool,
 }
 
 // SAFETY: the mapped object is a `PausePage` (atomics plus two fields written once
@@ -442,7 +442,7 @@ impl MappedPausePage {
             ptr,
             name,
             name_str,
-            owns_name: true,
+            owns_name: std::sync::atomic::AtomicBool::new(true),
         })
     }
 
@@ -485,7 +485,7 @@ impl MappedPausePage {
             ptr,
             name,
             name_str,
-            owns_name: false,
+            owns_name: std::sync::atomic::AtomicBool::new(false),
         })
     }
 
@@ -509,6 +509,23 @@ impl MappedPausePage {
             Err(e) => e.err.kind() != std::io::ErrorKind::NotFound,
         }
     }
+
+    /// Unlink the POSIX SHM name if this handle owns it.
+    ///
+    /// Idempotent: calling this more than once (or dropping the handle
+    /// afterwards) unlinks the name at most once. Existing mappings in this
+    /// process or in peers stay valid until they unmap.
+    ///
+    /// Call this at run teardown when an `Arc<MappedPausePage>` is also
+    /// retained by a process-global singleton (such as `TransportManager`'s
+    /// clock) whose `Drop` never runs on process exit.
+    pub fn unlink_name(&self) {
+        if self.owns_name.swap(false, Ordering::AcqRel) {
+            // Removes the NAME only: any live mapping survives until its own
+            // munmap.
+            unlink(&self.name);
+        }
+    }
 }
 
 impl std::ops::Deref for MappedPausePage {
@@ -524,7 +541,7 @@ impl std::fmt::Debug for MappedPausePage {
     fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
         f.debug_struct("MappedPausePage")
             .field("name", &self.name_str)
-            .field("owns_name", &self.owns_name)
+            .field("owns_name", &self.owns_name.load(Ordering::Relaxed))
             .finish()
     }
 }
@@ -536,11 +553,7 @@ impl Drop for MappedPausePage {
         unsafe {
             unmap(self.ptr as *mut std::ffi::c_void, PAUSE_PAGE_BYTES);
         }
-        if self.owns_name {
-            // Removes the NAME only: a peer's live mapping survives until its own
-            // munmap.
-            unlink(&self.name);
-        }
+        self.unlink_name();
     }
 }
 
@@ -900,5 +913,42 @@ mod tests {
             PauseTransition::Changed,
             "the peer still maps it"
         );
+    }
+
+    #[test]
+    fn unlink_name_removes_the_shm_name_while_cloned_arc_mapping_stays_valid() {
+        let t = tag("unlink_arc");
+        let owner = std::sync::Arc::new(MappedPausePage::create_owned(&t).expect("create"));
+        let retained = std::sync::Arc::clone(&owner);
+        assert!(owner.name_is_live());
+        assert!(MappedPausePage::open_unowned(&t).is_ok());
+
+        owner.unlink_name();
+        // Idempotent second call must not panic or fail.
+        owner.unlink_name();
+        drop(owner);
+
+        // Even while `retained` (e.g. a process-global singleton clock) still
+        // holds an `Arc<MappedPausePage>`, the POSIX SHM name is gone.
+        let err = MappedPausePage::open_unowned(&t).expect_err("name must be unlinked");
+        assert_eq!(err.kind(), std::io::ErrorKind::NotFound, "{err}");
+        assert!(!retained.name_is_live());
+
+        // The retained mapping stays readable and writable until it drops.
+        assert_eq!(retained.pause(), PauseTransition::Changed);
+        assert_eq!(retained.resume(), PauseTransition::Changed);
+    }
+
+    #[test]
+    fn unowned_unlink_name_does_not_remove_the_owners_name() {
+        let t = tag("unowned_unlink");
+        let owner = MappedPausePage::create_owned(&t).expect("create");
+        let peer = MappedPausePage::open_unowned(&t).expect("open");
+        peer.unlink_name();
+        assert!(
+            owner.name_is_live(),
+            "an unowned peer must not unlink the owner's pause page"
+        );
+        assert!(MappedPausePage::open_unowned(&t).is_ok());
     }
 }

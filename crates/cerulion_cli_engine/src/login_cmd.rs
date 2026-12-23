@@ -13,8 +13,8 @@
 //!   surface at all; the hosted default does not, and login then takes the
 //!   account id from `/v1/me` (see [`DEFAULT_ACCOUNT_SERVICE`]),
 //! - persists `~/.cerulion/auth.json` (with `logged_in_ever: true`), and
-//! - exposes [`ensure_login_gate`] — the entry every command consults, which
-//!   **auto-triggers** the login flow at first-ever need.
+//! - exposes [`ensure_login_gate`], the entry every account or remote-robot
+//!   command consults, which **auto-triggers** the login flow at first-ever need.
 //!
 //! ## Endpoint resolution
 //!
@@ -26,10 +26,10 @@
 //!
 //! ## Enforcement
 //!
-//! The gate is on in every build. Every command outside the small exempt set
-//! (`login`, `completions`, and the internal `graph run-worker` / `run-gateway`
-//! subprocess verbs) runs under a logged-in-ever identity, in a released binary
-//! and in one built from source alike.
+//! The gate is on in every build. Every command that calls the account service
+//! or authenticates to a remote robot runs under a logged-in-ever identity, in
+//! a released binary and in one built from source alike. Local and offline
+//! commands do not enter this gate.
 //!
 //! It is asked once per machine, not once per command. The device-code flow
 //! writes a durable `logged_in_ever` marker, and from then on the gate is a
@@ -93,7 +93,7 @@ const POLL_HARD_CAP: Duration = Duration::from_secs(600);
 /// Per-request HTTP timeout.
 const HTTP_TIMEOUT: Duration = cerulion_discovery::robot_state::ACCOUNT_HTTP_TIMEOUT;
 
-/// Resolve the account-service base URL (env override → production default),
+/// Resolve the account-service base URL (env override -> production default),
 /// trailing slash trimmed.
 pub fn account_service_base() -> String {
     let base = std::env::var(ACCOUNT_SERVICE_ENV)
@@ -101,6 +101,68 @@ pub fn account_service_base() -> String {
         .filter(|s| !s.trim().is_empty())
         .unwrap_or_else(|| DEFAULT_ACCOUNT_SERVICE.to_string());
     base.trim_end_matches('/').to_string()
+}
+
+/// Strip userinfo, query parameters, and fragments from an account-service URL
+/// before printing it to stderr, logs, or error messages. Malformed values fail
+/// closed to a placeholder so credentials can never leak.
+#[must_use]
+pub fn redact_service_url(raw: &str) -> String {
+    match reqwest::Url::parse(raw.trim()) {
+        Ok(mut parsed) => {
+            let _ = parsed.set_username("");
+            let _ = parsed.set_password(None);
+            parsed.set_query(None);
+            parsed.set_fragment(None);
+            parsed.as_str().trim_end_matches('/').to_string()
+        }
+        Err(_) => "<invalid CERULION_ACCOUNT_SERVICE URL>".to_string(),
+    }
+}
+
+/// Enforce encrypted transport when authenticating with [`auth::TOKEN_ENV`].
+///
+/// Non-expiring automation tokens must never be sent over plaintext HTTP to a
+/// non-loopback host. Accepts `https://` URLs with a host, or `http://` URLs
+/// targeting loopback (`localhost`, `127.0.0.0/8`, `::1`), and refuses
+/// embedded URL credentials, query parameters, or fragments.
+pub(crate) fn validate_token_transport_url(base: &str) -> CliResult<()> {
+    let url = reqwest::Url::parse(base.trim()).map_err(|_| {
+        CliError::Login(format!(
+            "{} requires a valid https:// {} URL (or a loopback http:// URL for local testing)",
+            auth::TOKEN_ENV,
+            ACCOUNT_SERVICE_ENV,
+        ))
+    })?;
+    let Some(host) = url.host_str() else {
+        return Err(CliError::Login(format!(
+            "{} requires a valid https:// {} URL (or a loopback http:// URL for local testing)",
+            auth::TOKEN_ENV,
+            ACCOUNT_SERVICE_ENV,
+        )));
+    };
+    let is_loopback = host.eq_ignore_ascii_case("localhost")
+        || host
+            .trim_matches(['[', ']'])
+            .parse::<std::net::IpAddr>()
+            .ok()
+            .is_some_and(|ip| ip.is_loopback());
+    let scheme_ok = url.scheme() == "https" || (url.scheme() == "http" && is_loopback);
+    if !scheme_ok
+        || !url.username().is_empty()
+        || url.password().is_some()
+        || url.query().is_some()
+        || url.fragment().is_some()
+    {
+        return Err(CliError::Login(format!(
+            "{} requires an https:// {} URL (or a loopback http:// URL for local testing) \
+             without URL credentials, query, or fragment; refusing {}",
+            auth::TOKEN_ENV,
+            ACCOUNT_SERVICE_ENV,
+            redact_service_url(base),
+        )));
+    }
+    Ok(())
 }
 
 // ===========================================================================
@@ -242,19 +304,42 @@ fn gate_off_breadcrumb() {
 }
 
 /// The two-line refusal a machine that has never signed in receives when the
-/// device-code flow has nobody to talk to. `main` renders it after `Error: `,
-/// then exits [`EXIT_AUTH_REQUIRED`].
+/// device-code flow has nobody to talk to (default account service). `main`
+/// renders the formatted refusal from [`non_interactive_refusal`] after
+/// `Error: `, then exits [`EXIT_AUTH_REQUIRED`].
 ///
-/// It names BOTH fixes, because the two callers who hit it want different ones:
-/// a person who piped the output wants the first, and a CI job or a service
-/// wants the second. `CERULION_HOME` is the whole provisioning story on the
-/// automation side: point it at a directory holding the state of a machine that
-/// signed in, and the gate reads that state instead.
-pub const NON_INTERACTIVE_REFUSAL: &str = "This machine has never signed in to a Cerulion account, and every command needs one.\nRun `cerulion login` once in a terminal, or for automation point CERULION_HOME at a directory holding the state of a machine that did.";
+/// It names the account service and BOTH fixes, because the two callers who
+/// hit it want different ones: a person who piped the output wants the first,
+/// and a CI job or a service wants the second. `CERULION_HOME` is the whole
+/// provisioning story on the automation side: point it at a directory holding
+/// the state of a machine that signed in, and the gate reads that state
+/// instead.
+pub const NON_INTERACTIVE_REFUSAL: &str = "This command requires the Cerulion account service (https://app.cerulion.com), and this machine has never signed in.\nRun `cerulion login` once in a terminal, or for automation set CERULION_TOKEN (or point CERULION_HOME at a signed-in config directory).";
 
 /// The refusal an identity-needing command gets on a signed-out machine
-/// ([`LocalGate::RefuseSignedOut`]) when no terminal can run the login.
-pub const SIGNED_OUT_REFUSAL: &str = "This machine is signed out of its Cerulion account, and every command needs one.\nRun `cerulion login` in a terminal to sign in again.";
+/// ([`LocalGate::RefuseSignedOut`]) when no terminal can run the login
+/// (default account service).
+pub const SIGNED_OUT_REFUSAL: &str = "This command requires the Cerulion account service (https://app.cerulion.com), and this machine is signed out.\nRun `cerulion login` in a terminal to sign in again.";
+
+/// Format the non-interactive never-signed-in refusal naming `service`
+/// (with any URL credentials, query, or fragment stripped).
+#[must_use]
+pub fn non_interactive_refusal(service: &str) -> String {
+    let service = redact_service_url(service);
+    format!(
+        "This command requires the Cerulion account service ({service}), and this machine has never signed in.\nRun `cerulion login` once in a terminal, or for automation set CERULION_TOKEN (or point CERULION_HOME at a signed-in config directory)."
+    )
+}
+
+/// Format the non-interactive signed-out refusal naming `service`
+/// (with any URL credentials, query, or fragment stripped).
+#[must_use]
+pub fn signed_out_refusal(service: &str) -> String {
+    let service = redact_service_url(service);
+    format!(
+        "This command requires the Cerulion account service ({service}), and this machine is signed out.\nRun `cerulion login` in a terminal to sign in again."
+    )
+}
 
 /// Whether the device-code flow can actually reach a person here.
 ///
@@ -319,6 +404,11 @@ fn gate_with(
     interactive: bool,
     telemetry_anon_id: impl FnOnce() -> Option<String>,
 ) -> CliResult<Option<LoginOutcome>> {
+    // Non-interactive bearer token in CERULION_TOKEN authenticates directly
+    // without touching ~/.cerulion or auth.json.
+    if auth::env_token().is_some() {
+        return Ok(None);
+    }
     // The same local authority as supervised serving and graph registration:
     // a validated claimed robot keeps working without an auth.json or enrollment.
     #[cfg(unix)]
@@ -329,18 +419,20 @@ fn gate_with(
     match auth::local_gate(&loaded, auth::now_unix_ns()) {
         LocalGate::ProceedValidSession | LocalGate::ProceedExpiredLocalForever => Ok(None),
         gate @ (LocalGate::RefuseNeverLoggedIn | LocalGate::RefuseSignedOut) => {
+            let service = redact_service_url(&account_service_base());
             if !interactive {
                 let refusal = if gate == LocalGate::RefuseSignedOut {
-                    SIGNED_OUT_REFUSAL
+                    signed_out_refusal(&service)
                 } else {
-                    NON_INTERACTIVE_REFUSAL
+                    non_interactive_refusal(&service)
                 };
-                return Err(CliError::Login(refusal.to_string()));
+                return Err(CliError::Login(refusal));
             }
             writeln!(
                 out,
-                "\nThis machine is not signed in to a Cerulion account, and Cerulion requires \
-                 one. Signing you in now (you can also run `cerulion login` yourself)...\n"
+                "\nThis command requires the Cerulion account service ({service}), and this \
+                 machine is not signed in. Signing you in now (you can also run `cerulion login` \
+                 yourself)...\n"
             )?;
             run_login_carrying(out, telemetry_anon_id).map(Some)
         }
@@ -437,8 +529,9 @@ pub fn run_login_carrying(
             account
         }
         None => {
+            let service = redact_service_url(&base);
             tracing::info!(
-                service = %base,
+                service = %service,
                 "the account service issues no device certificates; resolving the account id via /v1/me"
             );
             discard_cert = true;
@@ -1146,7 +1239,11 @@ fn revoke_session_with_timeout(state: &AuthState, timeout: Duration) -> CliResul
         }))
         .send()
         .map_err(|e| {
-            CliError::Login(format!("the account service ({base}) is unreachable: {e}"))
+            let service = redact_service_url(&base);
+            CliError::Login(format!(
+                "the account service ({service}) is unreachable: {}",
+                e.without_url()
+            ))
         })?;
     let status = resp.status();
     if status.is_success() {
@@ -1238,6 +1335,27 @@ fn refresh_remaining(
     now: std::time::Instant,
 ) -> Duration {
     deadline.map_or(fallback, |deadline| deadline.saturating_duration_since(now))
+}
+
+/// Retire a rotated session that was never persisted to disk, bounded by the
+/// larger of what remains of the request budget and the settlement window.
+fn revoke_unpublished_session(
+    state: &AuthState,
+    deadline: Option<std::time::Instant>,
+    settlement_deadline: Option<std::time::Instant>,
+    now: std::time::Instant,
+) -> CliResult<()> {
+    let remaining = refresh_remaining(deadline, HTTP_TIMEOUT, now).max(refresh_remaining(
+        settlement_deadline,
+        Duration::ZERO,
+        now,
+    ));
+    if remaining.is_zero() {
+        return Err(CliError::Login(
+            "session refresh exceeded its time budget".into(),
+        ));
+    }
+    revoke_session_with_timeout(state, remaining)
 }
 
 /// The refresh both public wrappers call: [`refresh_session_with_settlement`]
@@ -1336,7 +1454,7 @@ fn refresh_session_with_settlement(
     // So the exchange runs unlocked and the publication is conditional — a peer
     // that signed out or logged in while we were refreshing is NOT overwritten
     // with the session it just retired.
-    let publication = auth::with_store_lock_within(
+    let publication = match auth::with_store_lock_within(
         &auth_path,
         refresh_remaining(settlement_deadline, settlement, now()),
         || {
@@ -1353,8 +1471,41 @@ fn refresh_session_with_settlement(
                 other => Ok(other),
             }
         },
-    )
-    .map_err(|e| CliError::Login(format!("could not persist the refreshed session: {e}")))?;
+    ) {
+        Ok(publication) => publication,
+        Err(e) => {
+            // A peer holding the store lock past the settlement budget may
+            // have already published this same replayed pair (from the account
+            // service's reuse window). `auth.json` is renamed atomically, so a
+            // lock-free read catches that case before revoking a live session.
+            if auth::load_from(&auth_path)
+                .state()
+                .is_some_and(|c| c.refresh_token == new_state.refresh_token)
+            {
+                return Ok(Some(new_state));
+            }
+            // `write_to` is atomic (stage + rename), so any other lock timeout
+            // or write error leaves `new_state` unpersisted while the
+            // single-use refresh token is already spent. Retire the rotated
+            // pair so no orphaned session remains live at the account service.
+            return Err(
+                match revoke_unpublished_session(&new_state, deadline, settlement_deadline, now()) {
+                    Ok(()) => CliError::Login(format!(
+                        "could not persist the refreshed session: {e}; the rotated session was revoked"
+                    )),
+                    Err(revoke_err) => {
+                        tracing::warn!(
+                            error = %revoke_err,
+                            "could not revoke the unpublished refreshed session"
+                        );
+                        CliError::Login(format!(
+                            "could not persist the refreshed session: {e}; revoking the rotated session also failed: {revoke_err}"
+                        ))
+                    }
+                },
+            );
+        }
+    };
     if publication == RefreshPublication::AlreadyStored {
         // A peer writer (Studio's team page) stored this same pair first: the
         // service's reuse window answered both exchanges with the pair one
@@ -1367,15 +1518,8 @@ fn refresh_session_with_settlement(
         // revoked only the pair we exchanged, and a login or a peer's refresh
         // holds a different session. Retire it whatever replaced it, so no
         // session stays live at the service that this machine cannot sign out.
-        let remaining = refresh_remaining(settlement_deadline, HTTP_TIMEOUT, now());
-        let revoked = if remaining.is_zero() {
-            Err(CliError::Login(
-                "session refresh exceeded its time budget".into(),
-            ))
-        } else {
-            revoke_session_with_timeout(&new_state, remaining)
-        };
-        if let Err(e) = revoked {
+        if let Err(e) = revoke_unpublished_session(&new_state, deadline, settlement_deadline, now())
+        {
             tracing::warn!(error = %e, "could not revoke the unpublished refreshed session");
         }
         tracing::warn!(
@@ -1561,8 +1705,10 @@ pub(crate) fn fetch_pop_challenge(
         .bearer_auth(session_token)
         .send()
         .map_err(|e| {
+            let service = redact_service_url(base);
             CliError::Login(format!(
-                "requesting a proof-of-possession challenge ({base}) failed: {e}"
+                "requesting a proof-of-possession challenge ({service}) failed: {}",
+                e.without_url()
             ))
         })?;
     if resp.status().as_u16() == 404 {
@@ -1769,7 +1915,11 @@ fn post_json<T: for<'de> Deserialize<'de>>(
         .json(body)
         .send()
         .map_err(|e| {
-            CliError::Login(format!("the account service ({base}) is unreachable: {e}"))
+            let service = redact_service_url(base);
+            CliError::Login(format!(
+                "the account service ({service}) is unreachable: {}",
+                e.without_url()
+            ))
         })?;
     if !resp.status().is_success() {
         let status = resp.status();
@@ -1929,31 +2079,42 @@ mod tests {
     }
 
     #[test]
-    fn the_non_interactive_refusal_is_two_lines_naming_both_fixes() {
-        // Hand oracle. The first line says what is wrong, the second says what to
-        // do about it on BOTH sides (a person at a terminal, and automation), and
-        // there are exactly two of them so the whole answer is readable in a CI
-        // log that shows one line of stderr.
+    fn the_non_interactive_refusal_is_two_lines_naming_service_and_both_fixes() {
+        // Hand oracle. The first line names the account service and states the
+        // condition; the second says what to do about it on BOTH sides (a
+        // person at a terminal, and automation).
         let lines: Vec<&str> = NON_INTERACTIVE_REFUSAL.lines().collect();
         assert_eq!(lines.len(), 2, "{NON_INTERACTIVE_REFUSAL}");
-        assert!(
-            lines[0].contains("never signed in"),
-            "line 1 must state the condition: {}",
-            lines[0]
+        assert_eq!(
+            lines[0],
+            "This command requires the Cerulion account service (https://app.cerulion.com), and this machine has never signed in."
         );
-        assert!(
-            lines[1].contains("cerulion login"),
-            "line 2 must name the interactive fix: {}",
-            lines[1]
+        assert_eq!(
+            lines[1],
+            "Run `cerulion login` once in a terminal, or for automation set CERULION_TOKEN (or point CERULION_HOME at a signed-in config directory)."
         );
-        assert!(
-            lines[1].contains("CERULION_HOME"),
-            "line 2 must name the automation fix: {}",
-            lines[1]
+        assert_eq!(
+            NON_INTERACTIVE_REFUSAL,
+            non_interactive_refusal(DEFAULT_ACCOUNT_SERVICE)
         );
         assert!(
             !NON_INTERACTIVE_REFUSAL.contains("CERULION_LOGIN_GATE"),
-            "the refusal must not name a variable that no longer exists"
+            "the refusal must not name the internal test variable"
+        );
+
+        let signed_out_lines: Vec<&str> = SIGNED_OUT_REFUSAL.lines().collect();
+        assert_eq!(signed_out_lines.len(), 2, "{SIGNED_OUT_REFUSAL}");
+        assert_eq!(
+            signed_out_lines[0],
+            "This command requires the Cerulion account service (https://app.cerulion.com), and this machine is signed out."
+        );
+        assert_eq!(
+            signed_out_lines[1],
+            "Run `cerulion login` in a terminal to sign in again."
+        );
+        assert_eq!(
+            SIGNED_OUT_REFUSAL,
+            signed_out_refusal(DEFAULT_ACCOUNT_SERVICE)
         );
     }
 
@@ -2010,6 +2171,7 @@ mod tests {
         // connection or sit in the poll loop, and either way it would not return
         // the refusal below.
         let _g = env_lock();
+        let _tok = EnvGuard::unset(auth::TOKEN_ENV);
         let dir = tempfile::tempdir().unwrap();
         let _home = EnvGuard::set("CERULION_HOME", dir.path().to_str().unwrap());
         let _svc = EnvGuard::set(ACCOUNT_SERVICE_ENV, "http://127.0.0.1:1");
@@ -2017,7 +2179,34 @@ mod tests {
         let started = std::time::Instant::now();
         let err = ensure_login_gate_with(&mut out, false)
             .expect_err("a never-signed-in machine with no terminal is refused");
-        assert_eq!(err.to_string(), NON_INTERACTIVE_REFUSAL);
+        assert_eq!(
+            err.to_string(),
+            "This command requires the Cerulion account service (http://127.0.0.1:1), and this machine has never signed in.\nRun `cerulion login` once in a terminal, or for automation set CERULION_TOKEN (or point CERULION_HOME at a signed-in config directory)."
+        );
+        // Determinism: a second call returns byte-identical refusal text.
+        let err2 = ensure_login_gate_with(&mut out, false)
+            .expect_err("a never-signed-in machine with no terminal is refused deterministically");
+        assert_eq!(err.to_string(), err2.to_string());
+        // With CERULION_ACCOUNT_SERVICE unset, the refusal names the production default.
+        drop(_svc);
+        let _unset_svc = EnvGuard::unset(ACCOUNT_SERVICE_ENV);
+        let default_err = ensure_login_gate_with(&mut out, false)
+            .expect_err("unset account service still refuses with default URL");
+        assert_eq!(default_err.to_string(), NON_INTERACTIVE_REFUSAL);
+        // Corrupt auth.json refuses with the same never-signed-in message (no dial).
+        std::fs::write(dir.path().join("auth.json"), "{not-json").unwrap();
+        let corrupt_err = ensure_login_gate_with(&mut out, false)
+            .expect_err("corrupt auth.json refuses non-interactively");
+        assert_eq!(corrupt_err.to_string(), NON_INTERACTIVE_REFUSAL);
+        // Signed-out auth.json refuses with the signed-out message naming the account service.
+        std::fs::write(
+            dir.path().join("auth.json"),
+            r#"{"account_id":"acct","logged_in_ever":true,"signed_out":true}"#,
+        )
+        .unwrap();
+        let signed_out_err = ensure_login_gate_with(&mut out, false)
+            .expect_err("signed-out machine refuses non-interactively");
+        assert_eq!(signed_out_err.to_string(), SIGNED_OUT_REFUSAL);
         assert!(
             out.is_empty(),
             "the refusal is the returned error, not a prompt: {}",
@@ -2028,6 +2217,86 @@ mod tests {
             started.elapsed() < std::time::Duration::from_secs(5),
             "the refusal must be immediate, not a poll"
         );
+    }
+
+    #[test]
+    fn refusal_and_prompt_redact_credentials_and_query_from_account_url() {
+        let _g = env_lock();
+        let _tok = EnvGuard::unset(auth::TOKEN_ENV);
+        let dir = tempfile::tempdir().unwrap();
+        let _home = EnvGuard::set("CERULION_HOME", dir.path().to_str().unwrap());
+        let secret_url = "http://alice:s3cr3t@127.0.0.1:1/api?token=topsecret#frag";
+        let _svc = EnvGuard::set(ACCOUNT_SERVICE_ENV, secret_url);
+
+        // 1. Never-signed-in non-interactive refusal.
+        let mut out = Vec::new();
+        let err = ensure_login_gate_with(&mut out, false)
+            .expect_err("never-signed-in non-interactive must refuse")
+            .to_string();
+        assert_eq!(
+            err,
+            "This command requires the Cerulion account service (http://127.0.0.1:1/api), and this machine has never signed in.\nRun `cerulion login` once in a terminal, or for automation set CERULION_TOKEN (or point CERULION_HOME at a signed-in config directory)."
+        );
+        for secret in ["alice", "s3cr3t", "topsecret", "frag"] {
+            assert!(!err.contains(secret), "refusal leaked {secret:?}: {err}");
+        }
+
+        // 2. Signed-out non-interactive refusal.
+        std::fs::write(
+            dir.path().join("auth.json"),
+            r#"{"account_id":"acct","logged_in_ever":true,"signed_out":true}"#,
+        )
+        .unwrap();
+        let signed_out = ensure_login_gate_with(&mut out, false)
+            .expect_err("signed-out non-interactive must refuse")
+            .to_string();
+        assert_eq!(
+            signed_out,
+            "This command requires the Cerulion account service (http://127.0.0.1:1/api), and this machine is signed out.\nRun `cerulion login` in a terminal to sign in again."
+        );
+        for secret in ["alice", "s3cr3t", "topsecret", "frag"] {
+            assert!(
+                !signed_out.contains(secret),
+                "signed-out refusal leaked {secret:?}: {signed_out}"
+            );
+        }
+
+        // 3. Interactive prompt and unreachable error redact credentials too.
+        let mut prompt_out = Vec::new();
+        let interactive_err = ensure_login_gate_with(&mut prompt_out, true)
+            .expect_err("closed loopback port must fail login start")
+            .to_string();
+        let prompt = String::from_utf8_lossy(&prompt_out);
+        assert!(
+            prompt.contains("(http://127.0.0.1:1/api)"),
+            "prompt must name redacted service: {prompt}"
+        );
+        for secret in ["alice", "s3cr3t", "topsecret", "frag"] {
+            assert!(
+                !prompt.contains(secret),
+                "interactive prompt leaked {secret:?}: {prompt}"
+            );
+            assert!(
+                !interactive_err.contains(secret),
+                "unreachable error leaked {secret:?}: {interactive_err}"
+            );
+        }
+
+        // 4. Malformed URL fails closed without echoing raw text.
+        drop(_svc);
+        let _bad = EnvGuard::set(
+            ACCOUNT_SERVICE_ENV,
+            "not-a-url alice:badpass?api_key=leakme",
+        );
+        let bad_err = ensure_login_gate_with(&mut out, false)
+            .expect_err("malformed URL still refuses")
+            .to_string();
+        for secret in ["alice", "badpass", "leakme", "not-a-url"] {
+            assert!(
+                !bad_err.contains(secret),
+                "malformed URL refusal leaked {secret:?}: {bad_err}"
+            );
+        }
     }
 
     #[test]
@@ -2047,6 +2316,67 @@ mod tests {
                 out.is_empty(),
                 "no prompt when already signed in (interactive={interactive})"
             );
+        }
+    }
+
+    #[test]
+    fn cerulion_token_short_circuits_login_gate_with_zero_disk_writes() {
+        let _g = env_lock();
+        let dir = tempfile::tempdir().unwrap();
+        let _home = EnvGuard::set("CERULION_HOME", dir.path().to_str().unwrap());
+        let _svc = EnvGuard::set(ACCOUNT_SERVICE_ENV, "http://127.0.0.1:1");
+        let _tok = EnvGuard::set(auth::TOKEN_ENV, "  cer_sa_ci_token  ");
+
+        for interactive in [false, true] {
+            let mut out = Vec::new();
+            let outcome = gate_with(&mut out, interactive, || None)
+                .expect("CERULION_TOKEN must pass the login gate without dialing");
+            assert!(outcome.is_none());
+            assert!(out.is_empty());
+        }
+        assert!(
+            std::fs::read_dir(dir.path()).unwrap().next().is_none(),
+            "CERULION_TOKEN must write zero files under CERULION_HOME"
+        );
+
+        // Whitespace-only CERULION_TOKEN counts as unset and still refuses non-interactively.
+        drop(_tok);
+        let _blank = EnvGuard::set(auth::TOKEN_ENV, "   \t  ");
+        let mut out = Vec::new();
+        let err = ensure_login_gate_with(&mut out, false)
+            .expect_err("whitespace-only CERULION_TOKEN must still refuse");
+        assert!(err.to_string().contains("CERULION_TOKEN"), "{err}");
+    }
+
+    #[test]
+    fn validate_token_transport_url_allows_https_and_loopback_and_refuses_cleartext_remote() {
+        for ok in [
+            "https://app.cerulion.com",
+            "https://accounts.example.com:8443/v1",
+            "http://127.0.0.1:8787",
+            "http://127.0.0.2:8080",
+            "http://localhost:8787",
+            "http://[::1]:8787",
+        ] {
+            validate_token_transport_url(ok).unwrap_or_else(|e| panic!("{ok} should pass: {e}"));
+        }
+
+        for bad in [
+            "http://app.cerulion.com",
+            "http://192.0.2.1:8787",
+            "http://10.0.0.5:8787",
+            "ftp://accounts.example.com",
+            "https://alice:s3cr3t@app.cerulion.com",
+            "https://app.cerulion.com?token=leak",
+            "https://app.cerulion.com#frag",
+            "not-a-url",
+        ] {
+            let err = validate_token_transport_url(bad)
+                .expect_err(&format!("{bad} must be refused"))
+                .to_string();
+            assert!(err.contains("CERULION_TOKEN"), "{bad}: {err}");
+            assert!(!err.contains("s3cr3t"), "leaked password: {err}");
+            assert!(!err.contains("leak"), "leaked query: {err}");
         }
     }
 
@@ -2347,6 +2677,10 @@ mod tests {
         /// [`refresh_session_with_settlement`] with this settlement window,
         /// bounded at [`FIXTURE_CEILING`] on the moved clock.
         Settling(Duration),
+        /// [`refresh_session_with_settlement`] with this settlement window,
+        /// bounded at [`FIXTURE_CEILING`] on the real monotonic clock (the
+        /// request budget remains open after `settlement` elapses).
+        BoundedWithinBudget(Duration),
         /// [`refresh_session_until`], the entry both public wrappers call,
         /// bounded at [`FIXTURE_CEILING`] on the moved clock. It picks the
         /// settlement budget itself.
@@ -2354,6 +2688,16 @@ mod tests {
         /// The public [`refresh_session_if_stale`]: no request deadline, on the
         /// monotonic clock.
         Unbounded,
+    }
+
+    /// How the fake account service answers `POST /v1/auth/revoke`.
+    #[cfg(unix)]
+    enum RevokeReply {
+        Ok,
+        Error {
+            status: &'static str,
+            body: &'static str,
+        },
     }
 
     /// The stale pair the busy-store fixture seeds: its refresh token is the
@@ -2393,6 +2737,16 @@ mod tests {
         refresh: BusyRefresh,
         release: StoreRelease,
     ) -> BusyRefreshResult {
+        refresh_after_busy_store_with_revoke(replacement, refresh, release, RevokeReply::Ok)
+    }
+
+    #[cfg(unix)]
+    fn refresh_after_busy_store_with_revoke(
+        replacement: Option<AuthState>,
+        refresh: BusyRefresh,
+        release: StoreRelease,
+        revoke_reply: RevokeReply,
+    ) -> BusyRefreshResult {
         use std::io::{BufRead, BufReader, Read, Write};
         use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
         use std::sync::Arc;
@@ -2412,6 +2766,14 @@ mod tests {
         let (held, holding) = std::sync::mpsc::channel();
         let (rotated, rotation) = std::sync::mpsc::channel();
         let (returned, returning) = std::sync::mpsc::channel();
+        let (published, publication) = std::sync::mpsc::channel();
+        // A peer that keeps the store past the client's return and publishes a
+        // replacement there must have finished that write before the client
+        // sees the refresh reply. Otherwise the client can spend its whole
+        // settlement budget before the peer is scheduled, time out, and read
+        // the store before the replacement lands.
+        let publish_before_reply =
+            replacement.is_some() && matches!(release, StoreRelease::AfterReturn);
         let peer_path = path.clone();
         let peer = std::thread::spawn(move || {
             auth::with_store_lock(&peer_path, || {
@@ -2422,6 +2784,8 @@ mod tests {
                 if let Some(replacement) = replacement {
                     auth::write_to(&peer_path, &replacement)?;
                 }
+                // Dropped unread when the service did not wait for it.
+                let _ = published.send(());
                 if let StoreRelease::AfterReturn = release {
                     returning
                         .recv_timeout(FIXTURE_CEILING)
@@ -2489,7 +2853,15 @@ mod tests {
                 reader.read_exact(&mut body).unwrap();
                 drop(reader);
                 let body: serde_json::Value = serde_json::from_slice(&body).unwrap();
-                let reply = if operation == "refresh" {
+                if operation == "refresh" && publish_before_reply {
+                    rotated
+                        .send(())
+                        .expect("the peer holding the store exited early");
+                    publication
+                        .recv_timeout(FIXTURE_CEILING)
+                        .expect("the peer never published its replacement");
+                }
+                let (status_line, reply) = if operation == "refresh" {
                     assert!(
                         served.is_empty(),
                         "a refresh arrived after {served:?}; the single-use token is exchanged once"
@@ -2500,17 +2872,23 @@ mod tests {
                     );
                     // The client reads its clock again only after this reply.
                     service_clock.fetch_add(CLOCK_JUMP.as_secs(), Ordering::SeqCst);
-                    r#"{"session_token":"rotated-session","refresh_token":"rotated-refresh","expires_in":60}"#
+                    (
+                        "200 OK",
+                        r#"{"session_token":"rotated-session","refresh_token":"rotated-refresh","expires_in":60}"#,
+                    )
                 } else {
                     assert!(authorized_rotation);
                     assert_eq!(
                         body,
                         serde_json::json!({"refresh_token":"rotated-refresh", "token":"rotated-refresh"})
                     );
-                    "{}"
+                    match revoke_reply {
+                        RevokeReply::Ok => ("200 OK", "{}"),
+                        RevokeReply::Error { status, body } => (status, body),
+                    }
                 };
-                write!(stream, "HTTP/1.1 200 OK\r\nContent-Type: application/json\r\nConnection: close\r\nContent-Length: {}\r\n\r\n{reply}", reply.len()).unwrap();
-                if operation == "refresh" {
+                write!(stream, "HTTP/1.1 {status_line}\r\nContent-Type: application/json\r\nConnection: close\r\nContent-Length: {}\r\n\r\n{reply}", reply.len()).unwrap();
+                if operation == "refresh" && !publish_before_reply {
                     rotated.send(()).unwrap();
                 }
                 served.push(operation);
@@ -2525,6 +2903,12 @@ mod tests {
             BusyRefresh::Settling(settlement) => {
                 refresh_session_with_settlement(Some(deadline), &now, settlement, None)
             }
+            BusyRefresh::BoundedWithinBudget(settlement) => refresh_session_with_settlement(
+                Some(std::time::Instant::now() + FIXTURE_CEILING),
+                &std::time::Instant::now,
+                settlement,
+                None,
+            ),
             BusyRefresh::Shipped => refresh_session_until(Some(deadline), &now),
             BusyRefresh::Unbounded => refresh_session_if_stale(),
         };
@@ -2610,7 +2994,9 @@ mod tests {
     /// of the entry both public wrappers call ends at that budget. The wait is
     /// measured from the reply: a zero wait, or one taken from the passed
     /// request deadline, reports 0ms, and one longer than the shipped budget
-    /// reports more than 1000ms. The original pair stays.
+    /// reports more than 1000ms. Because the request deadline already passed,
+    /// no revoke is sent and the error reports the budget exhaustion. The
+    /// original pair stays.
     #[test]
     #[cfg(unix)]
     fn a_bounded_refresh_stops_waiting_for_a_busy_store_at_the_settlement_budget() {
@@ -2624,24 +3010,26 @@ mod tests {
             "could not persist the refreshed session: another Cerulion process is writing {} and did not finish within ",
             result.auth_path.display()
         );
+        let suffix =
+            "ms; revoking the rotated session also failed: session refresh exceeded its time budget";
         let waited_ms: u128 = error
             .strip_prefix(&prefix)
-            .and_then(|text| text.strip_suffix("ms"))
+            .and_then(|text| text.strip_suffix(suffix))
             .unwrap_or_else(|| panic!("the busy store must end the refresh: {error}"))
             .parse()
             .unwrap();
         assert!((1..=1_000).contains(&waited_ms), "{error}");
         assert_eq!(result.stored, busy_store_seeded_pair());
         assert_eq!(
-            result.served.first(),
-            Some(&"refresh"),
-            "the store wait follows the exchange"
+            result.served,
+            ["refresh"],
+            "the passed request budget skips the revoke without hanging"
         );
     }
 
     /// While a peer holds the store, the public unbounded refresh waits for it
-    /// exactly the settlement budget, as its refusal reports: a zero wait
-    /// reports 0ms, and the HTTP timeout 30000ms. The original pair stays.
+    /// exactly the settlement budget, then revokes the unpersisted rotated pair
+    /// at the account service and says so in the error. The original pair stays.
     #[test]
     #[cfg(unix)]
     fn an_unbounded_refresh_stops_waiting_for_a_busy_store_at_the_settlement_budget() {
@@ -2654,15 +3042,118 @@ mod tests {
         assert_eq!(
             error,
             format!(
-                "could not persist the refreshed session: another Cerulion process is writing {} and did not finish within 1000ms",
+                "could not persist the refreshed session: another Cerulion process is writing {} and did not finish within 1000ms; the rotated session was revoked",
                 result.auth_path.display()
             )
         );
         assert_eq!(result.stored, busy_store_seeded_pair());
         assert_eq!(
-            result.served.first(),
-            Some(&"refresh"),
-            "the store wait follows the exchange"
+            result.served,
+            ["refresh", "revoke"],
+            "the unpersisted rotated pair must be revoked at the account service"
+        );
+    }
+
+    /// When a bounded refresh times out waiting for the store lock while time
+    /// remains in the request budget, it revokes the unpersisted rotated pair
+    /// within that remaining budget and says so in the error.
+    #[test]
+    #[cfg(unix)]
+    fn a_bounded_refresh_with_remaining_budget_revokes_the_rotated_session_on_store_lock_timeout() {
+        let result = refresh_after_busy_store(
+            None,
+            BusyRefresh::BoundedWithinBudget(Duration::from_millis(50)),
+            StoreRelease::AfterReturn,
+        );
+        let error = result
+            .refreshed
+            .expect_err("a store held past the settlement budget refuses the publication")
+            .to_string();
+        let prefix = format!(
+            "could not persist the refreshed session: another Cerulion process is writing {} and did not finish within ",
+            result.auth_path.display()
+        );
+        let waited_ms: u128 = error
+            .strip_prefix(&prefix)
+            .and_then(|text| text.strip_suffix("ms; the rotated session was revoked"))
+            .unwrap_or_else(|| panic!("expected revoke confirmation in error: {error}"))
+            .parse()
+            .unwrap();
+        assert!((1..=50).contains(&waited_ms), "{error}");
+        assert_eq!(result.stored, busy_store_seeded_pair());
+        assert_eq!(
+            result.served,
+            ["refresh", "revoke"],
+            "the unpersisted rotated pair must be revoked within the remaining request budget"
+        );
+    }
+
+    /// When the revoke endpoint fails after a store-lock timeout, the error
+    /// reports the revoke failure rather than claiming the session was revoked.
+    #[test]
+    #[cfg(unix)]
+    fn a_failed_revoke_after_store_lock_timeout_reports_the_revoke_failure() {
+        let result = refresh_after_busy_store_with_revoke(
+            None,
+            BusyRefresh::BoundedWithinBudget(Duration::from_millis(50)),
+            StoreRelease::AfterReturn,
+            RevokeReply::Error {
+                status: "500 Internal Server Error",
+                body: r#"{"error":"server_error","error_description":"revoke backend unavailable"}"#,
+            },
+        );
+        let error = result
+            .refreshed
+            .expect_err("a store held past the settlement budget refuses the publication")
+            .to_string();
+        assert!(
+            error.starts_with("could not persist the refreshed session:"),
+            "{error}"
+        );
+        assert!(
+            error.ends_with(
+                "; revoking the rotated session also failed: /v1/auth/revoke refused (500 Internal Server Error): revoke backend unavailable"
+            ),
+            "{error}"
+        );
+        assert!(
+            !error.contains("the rotated session was revoked"),
+            "{error}"
+        );
+        assert_eq!(result.stored, busy_store_seeded_pair());
+        assert_eq!(result.served, ["refresh", "revoke"]);
+    }
+
+    /// When a peer holds the store lock past the settlement budget after
+    /// already publishing the same rotated pair (service reuse window), the
+    /// lock-timeout path must keep that saved pair instead of revoking it.
+    #[test]
+    #[cfg(unix)]
+    fn a_store_lock_timeout_does_not_revoke_a_rotated_pair_already_saved_by_the_lock_holder() {
+        let already_saved = AuthState {
+            account_id: "publication-account".into(),
+            session_token: "rotated-session".into(),
+            refresh_token: "rotated-refresh".into(),
+            expires_at_ns: auth::now_unix_ns().saturating_add(60_000_000_000),
+            logged_in_ever: true,
+            role: None,
+        };
+        let result = refresh_after_busy_store(
+            Some(already_saved.clone()),
+            BusyRefresh::BoundedWithinBudget(Duration::from_millis(50)),
+            StoreRelease::AfterReturn,
+        );
+        let returned = result
+            .refreshed
+            .unwrap()
+            .expect("the rotated pair already saved by the lock holder must be kept");
+        assert_eq!(returned.session_token, "rotated-session");
+        assert_eq!(returned.refresh_token, "rotated-refresh");
+        assert_eq!(result.stored, already_saved);
+        assert_eq!(
+            result.served,
+            ["refresh"],
+            "a rotated pair already saved in auth.json must not be revoked"
         );
     }
 

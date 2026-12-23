@@ -1,6 +1,6 @@
 # Cerulion Debian and APT distribution
 
-The Debian package is named `cerulion` and installs the CLI, the three daemon
+The Debian package is named `cerulion` and installs the CLI, the four daemon
 binaries, the ROS 2 Jazzy rmw, the heap hook and the agent harness tree into
 `/usr/bin`:
 
@@ -8,6 +8,7 @@ binaries, the ROS 2 Jazzy rmw, the heap hook and the agent harness tree into
 * `cerulion-netd`
 * `cerulion-connectd`
 * `cerulion-remoted`
+* `cerulion-rcpd`
 * `librmw_cerulion.so`
 * `libcerulion_heaphook.so`
 * `harness/`, from 2.1.0
@@ -69,7 +70,7 @@ is under. `NOTICE` is the hand-written attribution for the components a reader
 is most likely to care about, including the vendored ROS 2 message packages.
 `LICENSE-BSD-3-CLAUSE` is the BSD text that seven of those message packages
 require. `THIRD-PARTY-LICENSES.md` is the exhaustive machine-generated
-inventory: every crate linked into the four binaries, grouped by license,
+inventory: every crate linked into the five binaries, grouped by license,
 with each license text reproduced once. It is produced by `cargo about` from
 the locked dependency graph under the policy in `tools/release/about.toml`, whose accepted license list mirrors the `[licenses]` allow list in
 `deny.toml` so the release cannot ship a license CI would refuse. In the

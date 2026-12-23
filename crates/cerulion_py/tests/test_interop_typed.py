@@ -4,6 +4,9 @@ import numpy as np
 import pytest
 
 import cerulion
+from cerulion.msgs.geometry_msgs import PoseArray
+from cerulion.msgs.sensor_msgs import Image, JointState
+from cerulion.msgs.tf2_msgs import TFMessage
 
 from conftest import finish_proc, spawn_fixture, unique_topic, wait_ready
 
@@ -266,6 +269,75 @@ def test_python_dict_pins_laserscan_bytes(session, fixture_bin):
         "interop-python-dict-laserscan",
         LASER_SCAN_VALUES,
     )
+
+
+@pytest.mark.parametrize("loan", [False, True], ids=["publish", "loan"])
+def test_builtin_complex_writes_decode_in_the_rust_walker(session, loan):
+    header = {"stamp": {"sec": 7, "nanosec": 91}, "frame_id": "cámara"}
+    rotation = {"x": 0.0, "y": 0.0, "z": 0.0, "w": 1.0}
+    position = {"x": 1.0, "y": -2.0, "z": 3.0}
+    pose = {"position": position, "orientation": rotation}
+    transform = {
+        "transform": {"translation": position, "rotation": rotation},
+        "header": header,
+        "child_frame_id": "wheel",
+    }
+    cases = [
+        (Image, {
+            "height": 1, "width": 3, "is_bigendian": 0, "step": 3, "data": [9, 17, 255],
+            "header": header, "encoding": "mono8",
+        }, ("header", "encoding")),
+        (JointState, {
+            "header": header, "name": ("rótula", "wheel"), "position": [-0.5, 2.0],
+            "velocity": [1.0, -2.0], "effort": [],
+        }, ("header", "name")),
+        (PoseArray, {"header": header, "poses": [pose, pose]}, ("header", "poses")),
+        (TFMessage, {
+            "transforms": [transform, dict(transform, child_frame_id="camera")],
+        }, ("transforms",)),
+    ]
+    schemas = cerulion.SchemaSet.builtins()
+    for cls, values, seeds in cases:
+        topic = unique_topic("interop-builtins")
+        pub = session.publisher(topic, schema=cls)
+        sub = session.subscriber(topic, schema=cls)
+        layout = schemas.layout(cls.__cerulion_schema__)
+        if loan:
+            fields = {name: values[name] for name in seeds}
+            fields.update({
+                field.name: len(values[field.name]) for field in layout.variable_fields
+                if field.name not in seeds
+            })
+            with pub.loan(**fields) as message:
+                for name in values.keys() - seeds:
+                    message[name] = values[name]
+        else:
+            pub.publish(values)
+        frame = sub.receive(1000)
+        assert frame is not None
+        assert bytes(frame.payload) == schemas.encode_body(cls, values)
+        view = frame.view()
+        if cls is Image:
+            assert (view.height, view.width, view.step) == (1, 3, 3)
+            assert (view.encoding, bytes(view.data)) == ("mono8", b"\x09\x11\xff")
+        if cls is JointState:
+            assert view.name == ["rótula", "wheel"]
+            assert view.position.tolist() == [-0.5, 2.0]
+            assert view.velocity.tolist() == [1.0, -2.0]
+        if cls is PoseArray:
+            assert len(view.poses) == 2
+            assert [p.position.y for p in view.poses] == [-2.0, -2.0]
+            assert view.poses[1].orientation.w == 1.0
+        if cls is TFMessage:
+            assert [t.child_frame_id for t in view.transforms] == ["wheel", "camera"]
+            assert view.transforms[0].transform.translation.z == 3.0
+            headers = [t.header for t in view.transforms]
+        else:
+            headers = [view.header]
+        for decoded in headers:
+            assert (decoded.stamp.sec, decoded.stamp.nanosec) == (7, 91)
+            assert decoded.frame_id == "cámara"
+        frame.release()
 
 
 def test_rust_subscribe_typed_rejects_wrong_schema_hash(session, fixture_bin):

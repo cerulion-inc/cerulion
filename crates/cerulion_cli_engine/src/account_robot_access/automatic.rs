@@ -32,6 +32,33 @@ impl RemoteCatalogs {
         if let Some(robot) = select(&self.robots, selector)? {
             return Ok(Some(robot));
         }
+        if let Some(id) = cerulion_netd::account_access::parse_robot_route(selector)
+            .map_err(CliError::Validation)?
+        {
+            if let Some(directory) = self._account.as_ref().filter(|d| d.is_env_token()) {
+                if let Some(account_robots::RobotEndpoint::Known(key)) = directory
+                    .robots
+                    .iter()
+                    .find(|robot| robot.robot_id.0 == id)
+                    .map(|robot| &robot.endpoint)
+                {
+                    let mut matching = self.robots.iter().filter(|robot| {
+                        robot.trust == RobotTrustSource::Paired && robot.endpoint_key == Some(key.0)
+                    });
+                    let first = matching.next();
+                    if matching.next().is_some() {
+                        return Err(CliError::Validation(
+                            "account robot matches multiple local pairings; select a pairing alias"
+                                .into(),
+                        ));
+                    }
+                    if first.is_some() {
+                        return Ok(first);
+                    }
+                }
+            }
+            return Ok(None);
+        }
         let Some(pin) = self._paired.iter().find(|pin| pin.name == selector) else {
             return Ok(None);
         };
@@ -117,9 +144,11 @@ pub fn discover() -> CliResult<RemoteCatalogs> {
         Ok(pins) => (pins, None),
         Err(error) => (Vec::new(), Some(super::display_text(&error.to_string()))),
     };
-    let signed_in = auth::load()
-        .state()
-        .is_some_and(|state| state.logged_in_ever);
+    let has_env_token = auth::env_token().is_some();
+    let signed_in = !has_env_token
+        && auth::load()
+            .state()
+            .is_some_and(|state| state.logged_in_ever);
     let mut result = RemoteCatalogs {
         _paired: pins.clone(),
         ..Default::default()
@@ -127,10 +156,20 @@ pub fn discover() -> CliResult<RemoteCatalogs> {
     if let Some(error) = pairing_error {
         result.diagnostics.push(error);
     }
-    if !signed_in && pins.is_empty() {
+    if !signed_in && !has_env_token && pins.is_empty() {
         return Ok(result);
     }
-    let directory = if signed_in {
+    let directory = if has_env_token {
+        match account_robots::fetch_within(account_robots::LISTING_FETCH_BUDGET) {
+            Ok(directory) => Some(directory),
+            Err(error) => {
+                result
+                    .diagnostics
+                    .push(super::display_text(&error.to_string()));
+                None
+            }
+        }
+    } else if signed_in {
         // Finish single-use token rotation on this thread before the read-only
         // directory worker starts. A failed refresh falls back to the saved directory.
         let fetched =
@@ -176,19 +215,21 @@ pub fn discover() -> CliResult<RemoteCatalogs> {
         None
     };
     if let Some(directory) = &directory {
-        let epoch_rows: Vec<_> = directory
-            .robots
-            .iter()
-            .cloned()
-            .map(|robot| super::AccountRobotStatus {
-                robot,
-                presence: RobotPresence::Unknown {
-                    reason: "metadata not checked".into(),
-                },
-            })
-            .collect();
-        if let Some(diagnostic) = super::sync_epochs(directory, &epoch_rows) {
-            result.diagnostics.push(diagnostic);
+        if !directory.is_env_token() {
+            let epoch_rows: Vec<_> = directory
+                .robots
+                .iter()
+                .cloned()
+                .map(|robot| super::AccountRobotStatus {
+                    robot,
+                    presence: RobotPresence::Unknown {
+                        reason: "metadata not checked".into(),
+                    },
+                })
+                .collect();
+            if let Some(diagnostic) = super::sync_epochs(directory, &epoch_rows) {
+                result.diagnostics.push(diagnostic);
+            }
         }
         for robot in &directory.robots {
             result.robots.push(RobotCatalog {
@@ -229,6 +270,16 @@ pub fn discover() -> CliResult<RemoteCatalogs> {
     if directory.is_none() && pins.is_empty() {
         return Ok(result);
     }
+    if directory.as_ref().is_some_and(|d| d.is_env_token()) && pins.is_empty() {
+        if let Some(directory) = &directory {
+            directory.validate_current_login()?;
+        }
+        result
+            .robots
+            .sort_by(|a, b| (&a.name, &a.route).cmp(&(&b.name, &b.route)));
+        result._account = directory;
+        return Ok(result);
+    }
     let attempt = (|| {
         if let Some(directory) = &directory {
             directory.validate_current_login()?;
@@ -237,7 +288,9 @@ pub fn discover() -> CliResult<RemoteCatalogs> {
         // Installations and every robot share one deadline after bounded daemon startup.
         let deadline = Instant::now() + Duration::from_secs(4);
         if let Some(directory) = &directory {
-            super::install_directory_until(directory, &mut client, deadline)?;
+            if !directory.is_env_token() {
+                super::install_directory_until(directory, &mut client, deadline)?;
+            }
         }
         client
             .account_access_until(
@@ -267,7 +320,12 @@ pub fn discover() -> CliResult<RemoteCatalogs> {
     })();
     match attempt {
         Ok((client, robots)) => {
-            result.robots = robots;
+            if has_env_token {
+                result.robots =
+                    merge_env_token_with_daemon_robots(std::mem::take(&mut result.robots), robots);
+            } else {
+                result.robots = robots;
+            }
             result._hold = Some(client);
         }
         Err(error) => result
@@ -286,6 +344,41 @@ pub fn discover() -> CliResult<RemoteCatalogs> {
         explain_device_enrollment(signed_in, complete_certificate, robot);
     }
     Ok(result)
+}
+
+/// Merge `CERULION_TOKEN` account rows (whose account routes are not installed
+/// in `cerulion-netd`) with daemon discovery output:
+///
+/// 1. Filter daemon rows to `RobotTrustSource::Paired` only so any cached
+///    account rows from a previous saved login in the running daemon never leak
+///    into a `CERULION_TOKEN` listing or selection.
+/// 2. When a paired daemon row shares an `endpoint_key` with an uninstalled
+///    token-account row, keep the paired row (with its usable paired route,
+///    presence, and live catalog) in place of the uninstalled token row.
+fn merge_env_token_with_daemon_robots(
+    account_robots: Vec<RobotCatalog>,
+    daemon_robots: Vec<RobotCatalog>,
+) -> Vec<RobotCatalog> {
+    let paired_robots: Vec<RobotCatalog> = daemon_robots
+        .into_iter()
+        .filter(|robot| robot.trust == RobotTrustSource::Paired)
+        .collect();
+    let mut merged = Vec::with_capacity(account_robots.len() + paired_robots.len());
+    for account_robot in account_robots {
+        if account_robot.trust != RobotTrustSource::Account {
+            continue;
+        }
+        let shadowed_by_paired = account_robot.endpoint_key.is_some_and(|key| {
+            paired_robots
+                .iter()
+                .any(|paired| paired.endpoint_key == Some(key))
+        });
+        if !shadowed_by_paired {
+            merged.push(account_robot);
+        }
+    }
+    merged.extend(paired_robots);
+    merged
 }
 
 const MISSING_DEVICE_CERTIFICATE: &str = crate::login_cmd::DEVICE_ENROLLMENT_REQUIRED;
@@ -862,5 +955,102 @@ mod tests {
         let original = robot.clone();
         explain_device_enrollment(true, false, &mut robot);
         assert_eq!(robot, original);
+    }
+
+    #[test]
+    fn env_token_merge_excludes_foreign_daemon_account_rows_and_preserves_working_pairings() {
+        let shared_key = [0x11; 32];
+        let token_only_key = [0x22; 32];
+        let paired_only_key = [0x33; 32];
+        let foreign_account_key = [0x44; 32];
+
+        let token_account_robots = vec![
+            RobotCatalog {
+                route: "account:0101010101010101010101010101010101010101010101010101010101010101"
+                    .into(),
+                name: "shared-arm".into(),
+                endpoint_key: Some(shared_key),
+                trust: RobotTrustSource::Account,
+                presence: RobotPresence::Unknown {
+                    reason: "metadata not checked".into(),
+                },
+                path: RobotPath::Unknown,
+                catalog: None,
+            },
+            RobotCatalog {
+                route: "account:0202020202020202020202020202020202020202020202020202020202020202"
+                    .into(),
+                name: "token-only-bot".into(),
+                endpoint_key: Some(token_only_key),
+                trust: RobotTrustSource::Account,
+                presence: RobotPresence::Unknown {
+                    reason: "metadata not checked".into(),
+                },
+                path: RobotPath::Unknown,
+                catalog: None,
+            },
+        ];
+
+        let daemon_robots = vec![
+            // Stale account row from a different saved login inside the running daemon.
+            RobotCatalog {
+                route: "account:0404040404040404040404040404040404040404040404040404040404040404"
+                    .into(),
+                name: "foreign-human-bot".into(),
+                endpoint_key: Some(foreign_account_key),
+                trust: RobotTrustSource::Account,
+                presence: RobotPresence::Online,
+                path: RobotPath::Direct,
+                catalog: Some(catalog("foreign", "/secret")),
+            },
+            // Working paired row sharing an endpoint key with `shared-arm`.
+            RobotCatalog {
+                route: "lab-arm".into(),
+                name: "lab-arm".into(),
+                endpoint_key: Some(shared_key),
+                trust: RobotTrustSource::Paired,
+                presence: RobotPresence::Online,
+                path: RobotPath::Direct,
+                catalog: Some(catalog("lab-arm", "/joint_states")),
+            },
+            // Independent paired robot.
+            RobotCatalog {
+                route: "rover".into(),
+                name: "rover".into(),
+                endpoint_key: Some(paired_only_key),
+                trust: RobotTrustSource::Paired,
+                presence: RobotPresence::Online,
+                path: RobotPath::Direct,
+                catalog: Some(catalog("rover", "/odom")),
+            },
+        ];
+
+        let merged = merge_env_token_with_daemon_robots(token_account_robots, daemon_robots);
+        let routes: Vec<&str> = merged.iter().map(|r| r.route.as_str()).collect();
+        // Foreign daemon account row is excluded.
+        assert!(
+            !merged.iter().any(|r| r.name == "foreign-human-bot"),
+            "foreign saved-login daemon row must not leak: {routes:?}"
+        );
+        // Token-only robot stays visible.
+        assert!(
+            merged.iter().any(|r| r.name == "token-only-bot"),
+            "token-only account robot must remain: {routes:?}"
+        );
+        // Shared endpoint keeps the working paired route and live catalog (not the uninstalled token placeholder).
+        let shared_rows: Vec<&RobotCatalog> = merged
+            .iter()
+            .filter(|r| r.endpoint_key == Some(shared_key))
+            .collect();
+        assert_eq!(shared_rows.len(), 1);
+        assert_eq!(shared_rows[0].route, "lab-arm");
+        assert_eq!(shared_rows[0].trust, RobotTrustSource::Paired);
+        assert_eq!(shared_rows[0].presence, RobotPresence::Online);
+        assert!(
+            shared_rows[0].catalog.is_some(),
+            "working paired catalog must be preserved"
+        );
+        // Independent paired robot is included.
+        assert!(merged.iter().any(|r| r.route == "rover"));
     }
 }

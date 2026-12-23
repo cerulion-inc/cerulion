@@ -25,9 +25,6 @@ pub unsafe extern "C" fn rmw_create_node(
         let (Some(name_s), Some(ns_s)) = (ffi::cstr(name), ffi::cstr(namespace_)) else {
             return std::ptr::null_mut();
         };
-        // Delivery log: record the node. Replay: refuse a node the recording
-        // did not create at this point (the message is already logged and on
-        // rcl's error channel).
         if crate::replay::on_node(name_s, ns_s).is_err() {
             return std::ptr::null_mut();
         }
@@ -35,9 +32,7 @@ pub unsafe extern "C" fn rmw_create_node(
             return std::ptr::null_mut();
         };
 
-        // Graph guard condition for this node (rcl wires it into executors;
-        // we trigger it on local graph changes).
-        let graph_guard = super::create_guard_condition_raw();
+        let graph_guard = super::create_guard_condition_raw_with_owner(Some((name_s, ns_s)));
         if graph_guard.is_null() {
             return std::ptr::null_mut();
         }
@@ -60,6 +55,7 @@ pub unsafe extern "C" fn rmw_create_node(
         });
         let node_ptr = Box::into_raw(node);
         let data_ref = &*((*node_ptr).data as *const NodeData);
+        crate::replay::on_node_registered(&data_ref.name, &data_ref.namespace);
         tracing::info!(node = %data_ref.name, namespace = %data_ref.namespace, "node created");
 
         // Registration is the LAST step: register the
@@ -72,6 +68,7 @@ pub unsafe extern "C" fn rmw_create_node(
             // unregistered here before being freed in rmw_destroy_node.
             guards.push(runtime::GraphGuardPtr::new(state));
         }
+        rt.ensure_graph_watcher();
         {
             let mut graph = rt.graph.write().unwrap_or_else(|e| e.into_inner());
             graph
@@ -115,6 +112,7 @@ pub unsafe extern "C" fn rmw_destroy_node(node: *mut ffi::rmw_node_t) -> rmw_ret
                 }
                 runtime::notify_graph_change();
             }
+            crate::replay::on_node_destroyed(&data.name, &data.namespace);
             tracing::info!(node = %data.name, "node destroyed");
             data.graph_guard
         };
@@ -175,7 +173,8 @@ pub unsafe extern "C" fn rmw_publisher_assert_liveliness(
     RMW_RET_OK
 }
 
-/// All acked: SHM delivery is synchronous at send; nothing to wait for.
+/// Best effort needs no acknowledgment. A shared-memory send does not
+/// report peer receipt, so a reliable wait is unsupported.
 ///
 /// # Safety
 /// `publisher` must be a valid publisher.
@@ -184,10 +183,24 @@ pub unsafe extern "C" fn rmw_publisher_wait_for_all_acked(
     publisher: *const ffi::rmw_publisher_t,
     _wait_timeout: ffi::rmw_time_t,
 ) -> rmw_ret_t {
-    if publisher.is_null() {
-        return RMW_RET_INVALID_ARGUMENT;
-    }
-    RMW_RET_OK
+    ffi::ffi_guard(RMW_RET_ERROR, || unsafe {
+        let Some(publisher) = publisher.as_ref() else {
+            return RMW_RET_INVALID_ARGUMENT;
+        };
+        if !ffi::is_our_identifier(publisher.implementation_identifier) {
+            return ffi::RMW_RET_INCORRECT_RMW_IMPLEMENTATION;
+        }
+        let Some(data) = publisher.data.cast::<runtime::PublisherData>().as_ref() else {
+            return RMW_RET_INVALID_ARGUMENT;
+        };
+        if data.reliability == ffi::RMW_QOS_POLICY_RELIABILITY_BEST_EFFORT {
+            return RMW_RET_OK;
+        }
+        let _ = ffi::rcutils_set_error_state_cstr(
+            c"rmw_cerulion does not support waiting for publisher acknowledgments",
+        );
+        ffi::RMW_RET_UNSUPPORTED
+    })
 }
 
 /// # Safety
