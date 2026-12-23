@@ -1348,6 +1348,12 @@ jobs:
       actions: write
     timeout-minutes: 45
     steps:
+      # The NDK download and unzip do not need the checkout, so start them first
+      # and join before the build.
+      - name: Install Android NDK (background)
+        run: |
+          ( set +e; "$ANDROID_HOME/cmdline-tools/latest/bin/sdkmanager" --install "ndk;27.2.12479018" > "$RUNNER_TEMP/ndk-install.log" 2>&1; rc=$?; printf "%s\n" "$rc" > "$RUNNER_TEMP/ndk-install.status.tmp"; mv "$RUNNER_TEMP/ndk-install.status.tmp" "$RUNNER_TEMP/ndk-install.status" ) & disown
+
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
         with:
           fetch-depth: 200
@@ -1364,14 +1370,37 @@ jobs:
           toolchain: stable
           targets: aarch64-linux-android
 
-      - name: Install Android NDK
+      - name: Install Android NDK (join)
         run: |
-          "$ANDROID_HOME/cmdline-tools/latest/bin/sdkmanager" --install "ndk;27.2.12479018"
+          waited=0
+          while [ ! -f "$RUNNER_TEMP/ndk-install.status" ]; do
+            if [ "$waited" -ge 1500 ]; then
+              echo "::error::NDK install wrote no status file"
+              cat "$RUNNER_TEMP/ndk-install.log" || true
+              exit 1
+            fi
+            sleep 1
+            waited=$((waited + 1))
+          done
+          cat "$RUNNER_TEMP/ndk-install.log" || true
+          status=$(cat "$RUNNER_TEMP/ndk-install.status")
+          [ "$status" = 0 ] || { echo "::error::NDK install failed with status $status"; exit "$status"; }
+          test -d "$ANDROID_HOME/ndk/27.2.12479018"
           echo "ANDROID_NDK_HOME=$ANDROID_HOME/ndk/27.2.12479018" >> "$GITHUB_ENV"
           echo "ANDROID_NDK_ROOT=$ANDROID_HOME/ndk/27.2.12479018" >> "$GITHUB_ENV"
 
       - name: Install cargo-ndk
-        run: cargo install cargo-ndk --locked --version 4.1.2
+        run: |
+          case "$(uname -m)" in
+            x86_64) triple=x86_64-unknown-linux-gnu; sha=9451622c4567e8abb2c8005001855e32901c0b716ccdd3a173a4375fd03426e1 ;;
+            aarch64|arm64) triple=aarch64-unknown-linux-gnu; sha=87ff3bf1fa9dfe630b4037f3ce90b3ab9af90477b8dfc772208e466cbcaa4e57 ;;
+            *) echo "::error::no prebuilt cargo-ndk for $(uname -m)"; exit 1 ;;
+          esac
+          curl -fsSL --retry 3 --connect-timeout 20 --max-time 120 -o "$RUNNER_TEMP/cargo-ndk.tgz" "https://github.com/bbqsrc/cargo-ndk/releases/download/v4.1.2/cargo-ndk-$triple-v4.1.2.tgz"
+          echo "$sha  $RUNNER_TEMP/cargo-ndk.tgz" | sha256sum -c -
+          mkdir -p "$HOME/.cargo/bin"
+          tar -xzf "$RUNNER_TEMP/cargo-ndk.tgz" -C "$HOME/.cargo/bin" --strip-components=1
+          cargo ndk --version
 
       - name: Cache cargo (restore)
         id: cache-restore-1
@@ -1393,6 +1422,12 @@ jobs:
       # An app ships one native library: its runtime crate links
       - name: Build the sample app runtime library on Android
         working-directory: crates/cerulion_android/android/runtime
+        # Same release build at opt-level 0. The gate checks the library count,
+        # ELF machine, 16 KB LOAD alignment and exported/forbidden symbols,
+        # none of which depend on the optimization level. The cold build is
+        # mostly LLVM codegen, which opt-level 0 shortens.
+        env:
+          CARGO_PROFILE_RELEASE_OPT_LEVEL: "0"
         run: cargo ndk -t arm64-v8a --platform 30 build --timings --release -p cerulion_sample_runtime
 
       - name: Gate the sample app's jniLibs
@@ -1639,6 +1674,76 @@ jobs:
         if: contains(fromJSON(needs.changes.outputs.pkgs), 'cerulion_core')
         run: cargo test --timings -p cerulion_core --features local-transport --test gateway_iox2_test -- --test-threads=1
 
+      - name: selection marker, cerulion_core
+        if: ${{ !contains(fromJSON(needs.changes.outputs.pkgs), 'cerulion_core') }}
+        env:
+          SELECTED: ${{ needs.changes.outputs.pkgs }}
+        run: |
+          echo "selection: skipped cerulion_core (selected: $SELECTED)"
+
+      - name: Collect the cargo timing reports
+        if: always()
+        timeout-minutes: 2
+        run: |
+          for dir in target; do
+            if [ -d "$dir/cargo-timings" ]; then rm -f "$dir/cargo-timings/cargo-timing.html" || true; if ! { mkdir -p "$RUNNER_TEMP/cargo-timings/$dir" && mv "$dir/cargo-timings" "$RUNNER_TEMP/cargo-timings/$dir/"; }; then echo "::warning::$dir/cargo-timings could not be moved, so it is deleted"; rm -rf "$dir/cargo-timings"; fi; fi
+          done
+
+      - name: Upload the cargo timing reports
+        if: always()
+        continue-on-error: true
+        timeout-minutes: 5
+        uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
+        with:
+          name: cargo-timings-local-transport-attempt-${{ github.run_attempt }}
+          path: ${{ runner.temp }}/cargo-timings
+          retention-days: 7
+          if-no-files-found: ignore
+
+  local-transport-cdylib:
+    name: Local transport (cdylib delivery)
+    needs: [changes]
+    if: ${{ !cancelled() }}
+    runs-on: ubuntu-latest
+    permissions:
+      contents: read
+    timeout-minutes: 50
+    env:
+      CARGO_PROFILE_DEV_DEBUG: line-tables-only
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          fetch-depth: 200
+          filter: blob:none
+
+      - name: Log the runner's CPU and memory
+        run: |
+          mkdir -p "$RUNNER_TEMP/cargo-timings"
+          { uname -m; if [ "$RUNNER_OS" = macOS ]; then sysctl -n machdep.cpu.brand_string hw.ncpu hw.memsize; else nproc; lscpu | grep -m1 'Model name' || true; grep MemTotal /proc/meminfo; fi; } | tee "$RUNNER_TEMP/cargo-timings/runner.txt"
+
+      - name: Install Rust toolchain
+        uses: dtolnay/rust-toolchain@02cb101ec7c40f2c49e1d9714d64511d8e1b74de # master
+        with:
+          toolchain: stable
+
+      - name: Cache cargo (restore)
+        id: cache-restore-1
+        uses: actions/cache/restore@55cc8345863c7cc4c66a329aec7e433d2d1c52a9 # v6.1.0
+        with:
+          path: |
+            ~/.cargo/registry
+            ~/.cargo/git
+            target
+          key: cargo-crates-${{ runner.os }}-${{ github.ref == 'refs/heads/main' && 'main' || 'pr' }}-${{ hashFiles('Cargo.lock') }}
+          restore-keys: |
+            cargo-crates-${{ runner.os }}-${{ github.ref == 'refs/heads/main' && 'main' || 'pr' }}-
+            cargo-crates-${{ runner.os }}-main-
+            cargo-crates-${{ runner.os }}-
+            cargo-${{ runner.os }}-main-
+
+      - name: Restore git mtimes
+        run: python3 -B tools/scripts/ci_restore_git_mtime.py target
+
       - name: local-transport cdylib delivery tests
         if: contains(fromJSON(needs.changes.outputs.pkgs), 'cerulion_core')
         run: |
@@ -1694,12 +1799,13 @@ jobs:
         timeout-minutes: 5
         uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
         with:
-          name: cargo-timings-local-transport-attempt-${{ github.run_attempt }}
+          name: cargo-timings-local-transport-cdylib-attempt-${{ github.run_attempt }}
           path: ${{ runner.temp }}/cargo-timings
           retention-days: 7
           if-no-files-found: ignore
 
   # The in-process transport is the one an Android app runs on: this graph runs
+
   local-transport-android:
     name: Local transport (android)
     needs: [changes]
@@ -1878,9 +1984,13 @@ jobs:
           if-no-files-found: ignore
 
   period-park-x86-tests:
-    name: Period park (x86_64 Linux, tests)
+    name: Period park (x86_64 Linux, tests ${{ matrix.shard }}/2)
     runs-on: ubuntu-latest
     needs: [changes]
+    strategy:
+      fail-fast: false
+      matrix:
+        shard: [0, 1]
     if: ${{ !cancelled() }}
     timeout-minutes: 35
     env:
@@ -1909,7 +2019,74 @@ jobs:
         if: contains(fromJSON(needs.changes.outputs.pkgs), 'rmw_cerulion')
         env:
           CERULION_RMW_EXPECT_BINDINGS: vendored
-        run: cargo test --timings -p rmw_cerulion --features period-park -- --test-threads=1
+        run: |
+          set -euo pipefail
+          # Two legs split the serial suites. Each leg keeps --test-threads=1.
+          # Shard 0: lib, bins, doctests, and the three slowest cross-process suites.
+          # Shard 1: every other integration test.
+          if [ "${{ matrix.shard }}" = 0 ]; then
+            cargo test --timings -p rmw_cerulion --features period-park --lib --bins -- --test-threads=1
+            cargo test --timings -p rmw_cerulion --features period-park --doc -- --test-threads=1
+            cargo test --timings -p rmw_cerulion --features period-park \
+              --test rmw_matched_count_test \
+              --test rmw_replay_mt_xproc_test \
+              --test rmw_flashback_xproc_test \
+              -- --test-threads=1
+          else
+            cargo test --timings -p rmw_cerulion --features period-park \
+              --test borrow_seal_bridge_test \
+              --test bridge_test \
+              --test canonical_element_body_test \
+              --test cpp_bridge_test \
+              --test forged_take_bridge_test \
+              --test rclpy_xproc_test \
+              --test rmw_absent_export_table_test \
+              --test rmw_adopt_take_linux_test \
+              --test rmw_adopt_take_test \
+              --test rmw_adopt_zero_alloc_test \
+              --test rmw_borrow_publish_test \
+              --test rmw_borrow_window_linux_test \
+              --test rmw_borrow_zero_alloc_test \
+              --test rmw_canonical_names_test \
+              --test rmw_count_publishers_alloc_test \
+              --test rmw_cpp_bridge_refusal_test \
+              --test rmw_cpp_bypass_warn_test \
+              --test rmw_e2e_test \
+              --test rmw_endpoint_info_test \
+              --test rmw_era_guard_test \
+              --test rmw_graph_xproc_test \
+              --test rmw_heaphook_counter_log_test \
+              --test rmw_leak_at_destroy_registry_test \
+              --test rmw_loan_refusal_latch_test \
+              --test rmw_loaned_take_safety_test \
+              --test rmw_open_file_limit_test \
+              --test rmw_parameter_events_slots_test \
+              --test rmw_period_park_switch_alloc_test \
+              --test rmw_period_park_switch_warn_test \
+              --test rmw_publish_reject_test \
+              --test rmw_publisher_gid_test \
+              --test rmw_replay_edges_test \
+              --test rmw_replay_edit_xproc_test \
+              --test rmw_replay_rclcpp_mixer_test \
+              --test rmw_replay_rclcpp_probe_test \
+              --test rmw_replay_rclpy_probe_test \
+              --test rmw_replay_refusal_test \
+              --test rmw_replay_token_test \
+              --test rmw_schema_mismatch_test \
+              --test rmw_service_endpoint_info_test \
+              --test rmw_shadow_take_test \
+              --test rmw_slice_ceiling_e2e_test \
+              --test rmw_topic_open_order_test \
+              --test rmw_transient_local_ceiling_test \
+              --test rmw_vendored_gate_named_runtime_test \
+              --test rmw_vendored_gate_unnamed_runtime_test \
+              --test rmw_wait_event_test \
+              --test rmw_wait_pingpong_discriminator_test \
+              --test rmw_wait_spin_test \
+              --test rosidl_buffer_downgrade_test \
+              --test rosidl_buffer_warn_test \
+              -- --test-threads=1
+          fi
       - name: selection marker, rmw_cerulion
         if: ${{ !contains(fromJSON(needs.changes.outputs.pkgs), 'rmw_cerulion') }}
         env:
@@ -4459,7 +4636,6 @@ jobs:
             target
           key: cargo-crates-Linux-${{ github.ref == 'refs/heads/main' && 'main' || 'pr' }}-${{ hashFiles('Cargo.lock') }}
           restore-keys: |
-            cargo-Linux-shard1-main-
             cargo-Linux-main-
       # doc-pin: cerulion_cli::packaged_harness_install_test reads tools
       - name: CLI packaged harness install test (unified build and run)
@@ -5102,12 +5278,38 @@ jobs:
           key: cargo-crates-Linux-${{ github.ref == 'refs/heads/main' && 'main' || 'pr' }}-${{ hashFiles('Cargo.lock') }}
           restore-keys: |
             cargo-Linux-main-
+      # The fixture build writes its own target dir in the background while the
+      # lib tests run; the join step moves the four cdylibs into target/debug,
+      # where the integration tests load them, and fails if the build failed.
+      - name: Build the Android runtime test fixture (background)
+        if: contains(fromJSON(needs.changes.outputs.pkgs), 'cerulion_android')
+        run: |
+          mkdir -p "$RUNNER_TEMP/android-fixture"
+          ( set +e; CARGO_TARGET_DIR="$RUNNER_TEMP/android-fixture" cargo build --timings -p test_node_macro_period_cdylib -p test_node_macro_external_cdylib -p test_node_hang_cdylib -p test_node_failing_cdylib > "$RUNNER_TEMP/android-fixture.log" 2>&1; rc=$?; printf "%s\n" "$rc" > "$RUNNER_TEMP/android-fixture.status.tmp"; mv "$RUNNER_TEMP/android-fixture.status.tmp" "$RUNNER_TEMP/android-fixture.status" ) & disown
+          echo "fixture build started in background"
       - name: cerulion_android host tests
         if: contains(fromJSON(needs.changes.outputs.pkgs), 'cerulion_android')
         run: cargo test --timings -p cerulion_android --lib -- --test-threads=1
-      - name: Build the Android runtime test fixture
+      - name: Build the Android runtime test fixture (join)
         if: contains(fromJSON(needs.changes.outputs.pkgs), 'cerulion_android')
-        run: cargo build --timings -p test_node_macro_period_cdylib -p test_node_macro_external_cdylib -p test_node_hang_cdylib -p test_node_failing_cdylib
+        run: |
+          waited=0
+          while [ ! -f "$RUNNER_TEMP/android-fixture.status" ]; do
+            if [ "$waited" -ge 1500 ]; then
+              echo "::error::fixture build wrote no status file"
+              cat "$RUNNER_TEMP/android-fixture.log" || true
+              exit 1
+            fi
+            sleep 2
+            waited=$((waited + 2))
+          done
+          cat "$RUNNER_TEMP/android-fixture.log" || true
+          status=$(cat "$RUNNER_TEMP/android-fixture.status")
+          [ "$status" = 0 ] || { echo "::error::fixture build failed with status $status"; exit "$status"; }
+          mkdir -p target/debug
+          for lib in libtest_node_macro_period_cdylib libtest_node_macro_external_cdylib libtest_node_hang_cdylib libtest_node_failing_cdylib; do
+            cp -v "$RUNNER_TEMP/android-fixture/debug/$lib.so" target/debug/
+          done
       - name: cerulion_android embedded runtime integration tests (serial)
         if: contains(fromJSON(needs.changes.outputs.pkgs), 'cerulion_android')
         run: cargo test --timings -p cerulion_android --test embedded_runtime_test -- --test-threads=1
@@ -5204,7 +5406,7 @@ jobs:
         if: always()
         timeout-minutes: 2
         run: |
-          for dir in target; do
+          for dir in target "$RUNNER_TEMP/android-fixture"; do
             if [ -d "$dir/cargo-timings" ]; then rm -f "$dir/cargo-timings/cargo-timing.html" || true; if ! { mkdir -p "$RUNNER_TEMP/cargo-timings/$dir" && mv "$dir/cargo-timings" "$RUNNER_TEMP/cargo-timings/$dir/"; }; then echo "::warning::$dir/cargo-timings could not be moved, so it is deleted"; rm -rf "$dir/cargo-timings"; fi; fi
           done
       - name: Upload the cargo timing reports
@@ -5355,7 +5557,6 @@ jobs:
             target
           key: cargo-crates-Linux-${{ github.ref == 'refs/heads/main' && 'main' || 'pr' }}-${{ hashFiles('Cargo.lock') }}
           restore-keys: |
-            cargo-Linux-shard1-main-
             cargo-Linux-main-
       - name: CLI engine robot registration e2e test (unified build and run)
         run: python3 -B tools/scripts/ci_pkg_shard.py --only robot_registration_e2e_test --build-and-run --anchor cerulion_cli,cerulion_remoted,cerulion_netd:wan -- cargo test --timings -p cerulion_cli_engine
@@ -7941,13 +8142,14 @@ jobs:
           key: cargo-py-${{ runner.os }}-${{ github.ref == 'refs/heads/main' && 'main' || 'pr' }}-${{ hashFiles('crates/cerulion_py/Cargo.lock', 'Cargo.lock') }}
 
   python-client-cli-e2e:
-    name: Python client CLI e2e (${{ matrix.os }})
+    name: Python client CLI e2e (${{ matrix.os }}, ${{ matrix.shard }}/4)
     needs: [changes]
     if: ${{ !cancelled() }}
     strategy:
       fail-fast: false
       matrix:
         os: ${{ fromJSON(github.event_name != 'pull_request' && '["ubuntu-latest", "macos-latest"]' || '["ubuntu-latest"]') }}
+        shard: [0, 1, 2, 3]
     runs-on: ${{ matrix.os }}
     permissions:
       contents: read
@@ -8003,10 +8205,33 @@ jobs:
           python3 -m venv "$RUNNER_TEMP/pyvenv"
           "$RUNNER_TEMP/pyvenv/bin/pip" install -q 'maturin>=1.15,<2' 'numpy>=1.26' 'pytest>=8,<9' 'pyright==1.1.414' &
           pid_pip=$!
-          (cd ../.. && CARGO_TARGET_DIR="$PY_TARGET" cargo build --timings --locked --no-default-features -p cerulion_cli -p test_node_macro_period_cdylib --features test_node_macro_period_cdylib/default)
+          # The debug CLI build and the release wheel build write different
+          # profiles, so run them side by side in separate target directories.
+          # Hard links give the wheel build the restored cache; cargo replaces
+          # files by rename, so neither build edits the other's files.
+          # Seed the wheel directory from the restored cache BEFORE the debug
+          # build starts: copying while cargo writes and removes intermediates
+          # races with it (cp: cannot stat ... .rcgu.o).
+          wheel_target="$PWD/target-wheel"
+          rm -rf "$wheel_target"
+          if [ -d "$PY_TARGET" ]; then cp -al "$PY_TARGET" "$wheel_target"; else mkdir -p "$wheel_target"; fi
+          ( set +e; cd ../.. && CARGO_TARGET_DIR="$PY_TARGET" cargo build --timings --locked --no-default-features -p cerulion_cli -p test_node_macro_period_cdylib --features test_node_macro_period_cdylib/default > "$RUNNER_TEMP/py-cli-build.log" 2>&1; rc=$?; printf "%s\n" "$rc" > "$RUNNER_TEMP/py-cli-build.status.tmp"; mv "$RUNNER_TEMP/py-cli-build.status.tmp" "$RUNNER_TEMP/py-cli-build.status" ) & disown
           wait "$pid_pip"
           mkdir -p dist
-          "$RUNNER_TEMP/pyvenv/bin/maturin" build --release --locked -m Cargo.toml -o dist
+          CARGO_TARGET_DIR="$wheel_target" "$RUNNER_TEMP/pyvenv/bin/maturin" build --release --locked -m Cargo.toml -o dist
+          waited=0
+          while [ ! -f "$RUNNER_TEMP/py-cli-build.status" ]; do
+            if [ "$waited" -ge 1500 ]; then
+              echo "::error::debug CLI build wrote no status file"
+              cat "$RUNNER_TEMP/py-cli-build.log" || true
+              exit 1
+            fi
+            sleep 2
+            waited=$((waited + 2))
+          done
+          cat "$RUNNER_TEMP/py-cli-build.log" || true
+          status=$(cat "$RUNNER_TEMP/py-cli-build.status")
+          [ "$status" = 0 ] || { echo "::error::debug CLI build failed with status $status"; exit "$status"; }
 
       - name: pytest (CLI Python-node e2e, run from outside the tree)
         if: contains(fromJSON(needs.changes.outputs.pkgs), 'cerulion_core')
@@ -8021,9 +8246,29 @@ jobs:
           export CERULION_PY_PATH
           tests="$PWD/tests"
           cd "$RUNNER_TEMP"
+          # Four legs split the six tests; every test runs on exactly one leg.
+          # Each slow test has its own leg.
+          if [ "${{ matrix.shard }}" = 0 ]; then
+            shard_tests=(
+              "$tests/test_cli_pynode.py::test_cli_python_node_build_info_and_graph_run"
+            )
+          elif [ "${{ matrix.shard }}" = 1 ]; then
+            shard_tests=(
+              "$tests/test_cli_pynode.py::test_cli_python_node_builds_builtin_schema_without_workspace_schema"
+            )
+          elif [ "${{ matrix.shard }}" = 2 ]; then
+            shard_tests=(
+              "$tests/test_cli_pynode.py::test_cli_one_msg_file_types_a_rust_and_a_python_port"
+            )
+          else
+            shard_tests=(
+              "$tests/test_cli_pynode.py::test_cli_python_node_modify_lint_policies_and_state"
+              "$tests/test_cli_pynode.py::test_cli_python_sync_node_takes_repeated_inputs_and_rejects_one"
+              "$tests/test_node_decl.py::test_rust_period_node_metadata_matches_python_declaration"
+            )
+          fi
           "$RUNNER_TEMP/pyvenv/bin/python" -m pytest -p no:cacheprovider \
-            "$tests/test_cli_pynode.py" \
-            "$tests/test_node_decl.py::test_rust_period_node_metadata_matches_python_declaration" \
+            "${shard_tests[@]}" \
             -q --durations=0
 
       - name: selection marker, cerulion_core
@@ -8048,7 +8293,7 @@ jobs:
         timeout-minutes: 5
         uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
         with:
-          name: cargo-timings-python-client-cli-e2e-${{ matrix.os }}-attempt-${{ github.run_attempt }}
+          name: cargo-timings-python-client-cli-e2e-${{ matrix.os }}-${{ matrix.shard }}-attempt-${{ github.run_attempt }}
           path: ${{ runner.temp }}/cargo-timings
           retention-days: 7
           if-no-files-found: ignore
@@ -8840,7 +9085,7 @@ jobs:
         if: contains(fromJSON(needs.changes.outputs.pkgs), 'cerulion_netd')
         run: |
           set -euo pipefail
-          cargo build -p cerulion_cli -p cerulion_remoted
+          cargo build -p cerulion_remoted
           for run in $(seq 1 20); do
             echo "owner pair transition test: run $run of 20"
             cargo test -p cerulion_netd --features wan --test wan_plane_iroh_test -- \
