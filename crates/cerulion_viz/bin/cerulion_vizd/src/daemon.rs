@@ -126,6 +126,10 @@ const RETRY_CLAUSE: &str = "Retry in a few seconds — a robot that is still boo
 struct AttachError {
     message: String,
     retry: Option<RetryHint>,
+    /// Set when a recipe-3 definition check refused the topic: the robot's
+    /// definitions differ, are missing for a custom type, or conflict with
+    /// definitions this viewer saw earlier.
+    recipe3_definition_refusal: bool,
 }
 
 impl From<String> for AttachError {
@@ -133,6 +137,7 @@ impl From<String> for AttachError {
         Self {
             message,
             retry: None,
+            recipe3_definition_refusal: false,
         }
     }
 }
@@ -144,6 +149,16 @@ impl AttachError {
         Self {
             message,
             retry: Some(retry_hint_for(gather)),
+            recipe3_definition_refusal: false,
+        }
+    }
+
+    /// A recipe-3 definition refusal (see `recipe3_definition_refusal`).
+    fn recipe3_definition_refusal(message: String) -> Self {
+        Self {
+            message,
+            retry: None,
+            recipe3_definition_refusal: true,
         }
     }
 }
@@ -2821,16 +2836,17 @@ impl Ctx {
                 // Recipe 3 folds only fixed-size direct/fixed-array nested types.
                 // Compare the robot's definition closure against ours (including all
                 // nested types) before demanding or decoding a recipe-3 topic.
-                self.verify_remote_recipe3_definition(&walker, robot, &name, fetched_docs)
-                    .map_err(AttachError::from)?;
+                self.verify_remote_recipe3_definition(&walker, robot, &name, fetched_docs)?;
                 Ok((name, hash))
             }
-            SelectedDemandHash::ConflictedRecipe3 => Err(AttachError::from(format!(
+            SelectedDemandHash::ConflictedRecipe3 => {
+                Err(AttachError::recipe3_definition_refusal(format!(
                 "'{name}' from robot '{robot}' can't be shown because this viewer has received two \
                  different definitions of it, or of a type inside it, and Cerulion 2.1.0 messages \
                  don't say which one they use. Use the same message definitions everywhere, then \
                  restart the viewer."
-            ))),
+                )))
+            }
         }
     }
 
@@ -2846,24 +2862,39 @@ impl Ctx {
         robot: &str,
         name: &str,
         already_fetched: Option<Vec<SchemaDoc>>,
-    ) -> Result<(), String> {
+    ) -> Result<(), AttachError> {
         let outcome = match already_fetched {
             Some(docs) => SchemaFetchOutcome::Served(docs),
-            None => self.fetch_schema_outcome(robot, name)?,
+            None => self
+                .fetch_schema_outcome(robot, name)
+                .map_err(AttachError::from)?,
         };
         match outcome {
             SchemaFetchOutcome::Served(docs) => {
                 if walker.verify_remote_recipe3_docs(name, &docs) {
                     Ok(())
                 } else {
-                    Err(recipe3_remote_definition_mismatch_error(name, robot))
+                    // Remember the robot's differing definitions as history and
+                    // rebuild, without replacing the active definitions, so a tap
+                    // that is already attached stops decoding this recipe-3 type
+                    // (and any type containing it) with the old layout.
+                    let fetched: Vec<SchemaDoc> = docs
+                        .into_iter()
+                        .filter(|d| d.encoding == cerulion_core::SchemaEncoding::Msg)
+                        .collect();
+                    self.seed_walker_with_docs_and_history(Vec::new(), fetched);
+                    Err(AttachError::recipe3_definition_refusal(
+                        recipe3_remote_definition_mismatch_error(name, robot),
+                    ))
                 }
             }
             SchemaFetchOutcome::NotServed(_) | SchemaFetchOutcome::NoAnswer => {
                 if walker.has_builtin_only_closure(name) {
                     Ok(())
                 } else {
-                    Err(recipe3_remote_definition_missing_error(name, robot))
+                    Err(AttachError::recipe3_definition_refusal(
+                        recipe3_remote_definition_missing_error(name, robot),
+                    ))
                 }
             }
         }
@@ -4280,10 +4311,25 @@ impl Ctx {
         }
     }
 
+    /// A locally visible topic that is a known netd mirror carries frames from
+    /// its origin robot, so a no-robot attach checks that robot's recipe-3
+    /// definitions exactly as a remote attach does, without demanding anything.
+    /// Returns the refusal when the robot's definitions differ, are missing for a
+    /// custom type, or conflict with definitions this viewer saw earlier.
+    fn check_local_mirror_recipe3_definition(&self, topic: &str) -> Option<String> {
+        self.manager.network()?;
+        let robot = self.gather_mirror_provenance().get(topic).cloned()?;
+        let err = self.resolve_remote_type(topic, &robot, None).err()?;
+        err.recipe3_definition_refusal.then_some(err.message)
+    }
+
     /// The genuine-LOCAL tap path (the local half of `attach`). Opens a tap on a
     /// locally-visible `topic` and commits its render route.
     fn attach_local(&self, id: u64, topic: String, entity_override: Option<String>) -> Response {
         let route_key = route_key_for_topic(&topic, entity_override.as_deref());
+        if let Some(refusal) = self.check_local_mirror_recipe3_definition(&topic) {
+            return Response::error(Some(id), refusal, Some(topic));
+        }
 
         // Open the tap + record the route atomically under the lock (fast — no
         // blocking peek here). Guardrail 5: the entity-override stability

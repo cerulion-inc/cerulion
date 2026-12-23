@@ -44,7 +44,7 @@ const BOUND: Duration = Duration::from_secs(15);
 /// `(robot, topic)` with a different hash.
 struct StrictNetdPlane {
     catalogs: Vec<CatalogReply>,
-    schemas: BTreeMap<String, Vec<SchemaReply>>,
+    schemas: Mutex<BTreeMap<String, Vec<SchemaReply>>>,
     catalog_error: Option<String>,
     active: Mutex<BTreeMap<(String, String), (u64, usize)>>,
     demand_log: Mutex<Vec<(String, String, u64)>>,
@@ -54,7 +54,7 @@ impl StrictNetdPlane {
     fn new(catalogs: Vec<CatalogReply>, schemas: BTreeMap<String, Vec<SchemaReply>>) -> Self {
         Self {
             catalogs,
-            schemas,
+            schemas: Mutex::new(schemas),
             catalog_error: None,
             active: Mutex::new(BTreeMap::new()),
             demand_log: Mutex::new(Vec::new()),
@@ -127,7 +127,13 @@ impl DemandPlane for StrictNetdPlane {
     }
 
     fn query_schema(&self, _robot: &str, requested: &str) -> Result<Vec<SchemaReply>, String> {
-        Ok(self.schemas.get(requested).cloned().unwrap_or_default())
+        Ok(self
+            .schemas
+            .lock()
+            .unwrap()
+            .get(requested)
+            .cloned()
+            .unwrap_or_default())
     }
 }
 
@@ -1479,6 +1485,245 @@ fn item1_recipe4_replaced_definition_marks_old_stream_undecodable_and_recovers()
         assert!(Instant::now() < deadline, "r4 topic never recovered: {s}");
         std::thread::sleep(Duration::from_millis(20));
     }
+
+    drop(client);
+    daemon.shutdown();
+}
+
+impl StrictNetdPlane {
+    fn set_schema(&self, requested: &str, reply: SchemaReply) {
+        self.schemas
+            .lock()
+            .unwrap()
+            .insert(requested.to_string(), vec![reply]);
+    }
+}
+
+fn track_docs(inner_extra: bool) -> Vec<SchemaDoc> {
+    let inner = if inner_extra {
+        "string tag\nfloat64 x\nfloat64 extra\n"
+    } else {
+        "string tag\nfloat64 x\n"
+    };
+    vec![
+        SchemaDoc {
+            qualified: "my_msgs/Info".to_string(),
+            encoding: SchemaEncoding::Msg,
+            text: inner.to_string(),
+            deps: Vec::new(),
+        },
+        SchemaDoc {
+            qualified: "my_msgs/Track".to_string(),
+            encoding: SchemaEncoding::Msg,
+            text: "my_msgs/Info info\nint32 id\n".to_string(),
+            deps: vec!["my_msgs/Info".to_string()],
+        },
+    ]
+}
+
+fn track_reply(inner_extra: bool) -> SchemaReply {
+    SchemaReply {
+        version: 1,
+        robot: "bot210".to_string(),
+        requested: "my_msgs/Track".to_string(),
+        docs: track_docs(inner_extra),
+        error: None,
+    }
+}
+
+fn track_frame(hash: u64, id: i32, x: f64, seq: u32) -> Vec<u8> {
+    // my_msgs/Track { my_msgs/Info info; int32 id }, my_msgs/Info { string tag; float64 x }.
+    // Track: id at 0, info offset entry at 4, info bytes at 12.
+    // Info: x at 0, tag offset entry at 8, empty tag at 16 (16 bytes).
+    let mut payload = vec![0u8; 28];
+    payload[0..4].copy_from_slice(&id.to_le_bytes());
+    payload[4..8].copy_from_slice(&12u32.to_le_bytes());
+    payload[8..12].copy_from_slice(&16u32.to_le_bytes());
+    payload[12..20].copy_from_slice(&x.to_le_bytes());
+    payload[20..24].copy_from_slice(&16u32.to_le_bytes());
+    payload[24..28].copy_from_slice(&0u32.to_le_bytes());
+    let mut frame = vec![0u8; WireHeader::SIZE];
+    WireHeader {
+        schema_hash: hash,
+        total_size: (WireHeader::SIZE + payload.len()) as u32,
+        offset_table_offset: (WireHeader::SIZE + 4) as u32,
+        offset_table_count: 1,
+        sequence: seq,
+        timestamp_ns: 10_000,
+        step_tag: StepTag::UNTAGGED,
+    }
+    .write_to_buf(&mut frame);
+    frame.extend_from_slice(&payload);
+    frame
+}
+
+fn network_manager(node: &str) -> Arc<TransportManager> {
+    TransportManager::init_for_test(
+        TransportConfig {
+            node_name: node.into(),
+            clock: Arc::new(VirtualClock::new()),
+            network: Some(cerulion_core::transport::network::NetworkConfig::default()),
+            ..TransportConfig::default()
+        },
+        cerulion_core::testing::iceoryx_test_config(),
+    )
+    .expect("manager")
+}
+
+/// Poll sample until a row with seq arrives (bounded), returning that row.
+fn wait_for_seq_row(client: &mut Client, topic: &str, seq: u32) -> Value {
+    let deadline = Instant::now() + BOUND;
+    loop {
+        let resp = client.request(json!({ "id": 90, "method": "sample", "topic": topic, "n": 30 }));
+        if let Some(row) = resp["rows"].as_array().and_then(|rows| {
+            rows.iter()
+                .find(|r| r["seq"].as_u64() == Some(u64::from(seq)))
+        }) {
+            return row.clone();
+        }
+        assert!(
+            Instant::now() < deadline,
+            "seq {seq} never arrived on {topic}; last resp={resp}"
+        );
+        std::thread::sleep(Duration::from_millis(20));
+    }
+}
+
+fn publish_seq(
+    publisher: &mut cerulion_core::transport::publisher::CerulionPublisher,
+    frame: &[u8],
+) {
+    for _ in 0..3 {
+        publisher.publish_raw(frame).expect("publish raw");
+        std::thread::sleep(Duration::from_millis(20));
+    }
+}
+
+/// Greptile P1 (daemon.rs): re-attaching a seeded custom recipe-3 topic after the
+/// robot changed a nested definition is refused, and the tap that is still
+/// attached must stop decoding that topic with the old definition.
+#[test]
+fn p1_reattach_after_robot_changes_nested_definition_stops_existing_tap_decoding() {
+    let dir = unique_dir("p1_reattach_nested");
+    let w = VizWalker::with_store_and_docs(&[], &track_docs(false));
+    let track_r3 = w.recipe3_hash_for("my_msgs/Track").unwrap();
+
+    let mut schemas = BTreeMap::new();
+    schemas.insert("my_msgs/Track".to_string(), vec![track_reply(false)]);
+    let plane = Arc::new(StrictNetdPlane::new(
+        vec![catalog_reply(
+            "bot210",
+            "/a/track",
+            "my_msgs/Track",
+            Some(track_r3),
+        )],
+        schemas,
+    ));
+    let manager = network_manager("r3_p1_reattach");
+    let slice = MaxSliceLen::try_new(16 * 1024).unwrap();
+    let mut raw_pub = manager.create_publisher("/a/track", slice, 8).expect("pub");
+
+    let (sock, mut daemon) =
+        spawn_daemon(&dir.0, "viz1", manager, VizWalker::builtin(), plane.clone());
+    let mut client = Client::connect(&sock);
+
+    let a1 = client
+        .request(json!({"id": 1, "method": "attach", "topic": "/a/track", "robot": "bot210"}));
+    assert_eq!(a1["ok"], json!(true), "initial attach: {a1}");
+    let _ = client.request(json!({"id": 2, "method": "sample", "topic": "/a/track", "n": 5}));
+    publish_seq(&mut raw_pub, &track_frame(track_r3, 7, 1.5, 1));
+    let row = wait_for_seq_row(&mut client, "/a/track", 1);
+    assert_eq!(row["fields"]["id"], json!(7), "baseline decode: {row}");
+    assert_eq!(
+        row["fields"]["info"]["x"],
+        json!(1.5),
+        "baseline decode: {row}"
+    );
+
+    // The robot redeploys with a changed nested my_msgs/Info.
+    plane.set_schema("my_msgs/Track", track_reply(true));
+    let a2 = client
+        .request(json!({"id": 3, "method": "attach", "topic": "/a/track", "robot": "bot210"}));
+    assert_eq!(
+        a2["ok"],
+        json!(false),
+        "re-attach after nested change must be refused: {a2}"
+    );
+
+    // The still-attached tap must not keep decoding recipe-3 Track frames.
+    let deadline = Instant::now() + BOUND;
+    loop {
+        publish_seq(&mut raw_pub, &track_frame(track_r3, 8, 2.5, 100));
+        let row = wait_for_seq_row(&mut client, "/a/track", 100);
+        if row["fields"].is_null() {
+            break;
+        }
+        assert!(
+            Instant::now() < deadline,
+            "existing tap kept decoding recipe-3 Track after the nested-definition conflict: {row}"
+        );
+    }
+    let status = client.request(json!({"id": 4, "method": "status"}));
+    let srow = status["topics"]
+        .as_array()
+        .and_then(|t| t.iter().find(|e| e["topic"] == json!("/a/track")))
+        .cloned()
+        .unwrap_or(Value::Null);
+    assert_eq!(
+        srow["undecodable"]["reason"],
+        json!("schema_version_skew"),
+        "status must report the conflicted topic as undecodable: {status}"
+    );
+
+    drop(client);
+    daemon.shutdown();
+}
+
+/// Greptile P1 (sink.rs): a recipe-3 custom topic whose netd mirror is already
+/// live locally, attached WITHOUT a robot, must still be checked against the
+/// robot's definitions.
+#[test]
+fn p1_local_attach_of_existing_mirror_checks_robot_recipe3_definitions() {
+    let dir = unique_dir("p1_mirror_local");
+    let viewer = VizWalker::with_store_and_docs(&[], &track_docs(false));
+    let track_r3 = viewer.recipe3_hash_for("my_msgs/Track").unwrap();
+
+    let mut schemas = BTreeMap::new();
+    schemas.insert("my_msgs/Track".to_string(), vec![track_reply(true)]);
+    let plane = Arc::new(StrictNetdPlane::new(
+        vec![catalog_reply(
+            "bot210",
+            "/m/track",
+            "my_msgs/Track",
+            Some(track_r3),
+        )],
+        schemas,
+    ));
+    let manager = network_manager("r3_p1_mirror");
+    let slice = MaxSliceLen::try_new(16 * 1024).unwrap();
+    // Another local program already holds the netd mirror, registered with provenance.
+    let _mirror = manager
+        .create_publisher("/m/track", slice, 8)
+        .expect("mirror");
+    assert!(manager
+        .register_mirror_provenance("/m/track", "bot210")
+        .expect("register mirror provenance"));
+
+    let (sock, mut daemon) =
+        spawn_daemon(&dir.0, "viz1", Arc::clone(&manager), viewer, plane.clone());
+    let mut client = Client::connect(&sock);
+
+    let a = client.request(json!({"id": 1, "method": "attach", "topic": "/m/track"}));
+    assert_eq!(
+        a["ok"],
+        json!(false),
+        "local attach of a mirror whose robot defines a nested type differently must be refused: {a}"
+    );
+    assert!(
+        plane.demands().is_empty(),
+        "a local attach of an existing mirror must not demand: {:?}",
+        plane.demands()
+    );
 
     drop(client);
     daemon.shutdown();
