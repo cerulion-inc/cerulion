@@ -340,6 +340,11 @@ struct TopicStat {
     /// definitions could not be read. While set, frames that decode only through
     /// recipe 3 are not rendered, sampled or resolved for this tap. Recipe 4
     /// frames are unaffected. Dies with the tap's stats on detach.
+    ///
+    /// Known gap: a remote attach naming the robot does not lift the withhold on
+    /// the same tap. While the tap is attached without a robot, such an attach is
+    /// refused with "already attached from another source". Detach the topic and
+    /// attach it again, with the robot once it is reachable, to check it.
     recipe3_unverified: bool,
     /// Walker generation at which [`Self::resolved`] was last verified against a
     /// live frame. When the walker has not been replaced (`resolved_walker_gen ==
@@ -4318,6 +4323,24 @@ impl Ctx {
         }
     }
 
+    /// The checked mirror-provenance gather used by a no-robot local attach.
+    /// Honors the injected gather fault in builds with the test seams.
+    fn gather_mirror_provenance_checked_for_attach(
+        &self,
+    ) -> cerulion_core::TransportResult<cerulion_core::transport::mirror_registry::MirrorGather> {
+        #[cfg(any(test, feature = "test-helpers"))]
+        {
+            if take_one_fault(&self.provenance_gather_faults) {
+                return Err(cerulion_core::TransportError::Internal {
+                    reason: "mirror registry: gather refused by an injected fault".to_string(),
+                });
+            }
+        }
+        self.manager.gather_mirror_provenance_checked(
+            cerulion_core::transport::mirror_registry::MIRROR_GATHER_WINDOW,
+        )
+    }
+
     /// Decide how a no-robot attach to a locally visible `topic` treats recipe-3
     /// frames. The topic may be a genuine local producer or a live netd mirror of
     /// a robot, and only a CURRENT provenance answer can tell them apart.
@@ -4336,9 +4359,7 @@ impl Ctx {
     /// provenance entry left by an earlier mirror cannot refuse a genuine local
     /// topic that reuses the name.
     fn check_local_mirror_recipe3_definition(&self, topic: &str) -> LocalRecipe3Check {
-        let gathered = self.manager.gather_mirror_provenance_checked(
-            cerulion_core::transport::mirror_registry::MIRROR_GATHER_WINDOW,
-        );
+        let gathered = self.gather_mirror_provenance_checked_for_attach();
         let robot = match gathered {
             Ok(gather) => {
                 let robot = gather
@@ -8209,7 +8230,7 @@ enum LocalRecipe3Check {
 /// Whether wire hash `hash` is unknown to recipe 4 but names a type through
 /// recipe 3 (current or excluded by a conflict).
 fn hash_decodes_only_via_recipe3(walker: &VizWalker, hash: u64) -> bool {
-    walker.schema_name_for_hash(hash).is_none()
+    walker.frame_walker().schema_name_for_hash(hash).is_none()
         && (walker.recipe3_table().name_for_hash(hash).is_some()
             || walker.excluded_recipe3_name_for_hash(hash).is_some())
 }

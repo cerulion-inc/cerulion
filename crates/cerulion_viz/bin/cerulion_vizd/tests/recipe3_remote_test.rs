@@ -1973,3 +1973,64 @@ fn stale_mirror_provenance_does_not_refuse_a_local_topic_reusing_the_name() {
     drop(client);
     daemon.shutdown();
 }
+
+/// Known gap: a tap attached without a robot that withholds recipe-3 frames
+/// stays withheld when a remote attach names the robot, because that attach is
+/// refused while the topic is attached from another source. Detaching and
+/// attaching again without a robot, once provenance can be read, checks it.
+#[test]
+fn remote_attach_on_a_withholding_local_tap_is_refused_and_the_withhold_stays() {
+    let dir = unique_dir("r3_lift");
+    let viewer = VizWalker::with_store_and_docs(&[], &track_docs(false));
+    let track_r3 = viewer.recipe3_hash_for("my_msgs/Track").unwrap();
+    let track_r4 = viewer.schema_hash_for("my_msgs/Track").unwrap();
+    let plane = mirror_plane(Some(track_r3), false);
+    let manager = network_manager("r3_lift");
+    let slice = MaxSliceLen::try_new(16 * 1024).unwrap();
+    let mut publisher = manager.create_publisher("/m/track", slice, 8).expect("pub");
+    assert!(manager
+        .register_mirror_provenance("/m/track", "bot210")
+        .expect("register mirror provenance"));
+    let (sock, mut daemon) =
+        spawn_daemon(&dir.0, "viz1", Arc::clone(&manager), viewer, plane.clone());
+    daemon.fail_next_provenance_gathers_for_test(1);
+    let mut client = Client::connect(&sock);
+
+    let (a, r3_row, r4_row) =
+        local_mirror_attach_and_sample(&mut client, &mut publisher, track_r3, track_r4);
+    assert_eq!(a["ok"], json!(true), "local attach: {a}");
+    assert_eq!(r4_row["fields"]["id"], json!(9), "recipe-4 row: {r4_row}");
+    assert!(
+        r3_row["fields"].is_null(),
+        "recipe-3 frame decoded although provenance could not be read: {r3_row}"
+    );
+
+    let remote = client
+        .request(json!({"id": 10, "method": "attach", "topic": "/m/track", "robot": "bot210"}));
+    assert_eq!(remote["ok"], json!(false), "remote attach: {remote}");
+    assert!(
+        remote["error"]
+            .as_str()
+            .is_some_and(|e| e.contains("already attached from another source")),
+        "remote attach: {remote}"
+    );
+
+    let d = client.request(json!({"id": 11, "method": "detach", "topic": "/m/track"}));
+    assert_eq!(d["ok"], json!(true), "detach: {d}");
+    let again = client.request(json!({"id": 12, "method": "attach", "topic": "/m/track"}));
+    assert_eq!(again["ok"], json!(true), "local re-attach: {again}");
+    let row = publish_and_wait(
+        &mut publisher,
+        &mut client,
+        "/m/track",
+        &track_frame(track_r3, 11, 3.5, 3),
+        3,
+    );
+    assert_eq!(
+        row["fields"]["id"],
+        json!(11),
+        "recipe-3 frame withheld after detach and a checked local re-attach: {row}"
+    );
+    drop(client);
+    daemon.shutdown();
+}
