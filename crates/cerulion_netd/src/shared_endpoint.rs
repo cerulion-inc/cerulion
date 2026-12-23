@@ -828,12 +828,12 @@ impl SharedMirrorPlane {
 
 /// Local control service hosted beside the machine's one serving endpoint.
 /// Its transport manager is shared with serving; other namespaces are refused.
-/// Dropping it closes its clients' sockets, cancels the mirror demands they
-/// have in flight and joins its threads. A metadata query or release in flight
-/// is not cancelled: it runs to its own timeout.
+/// Dropping it closes its clients' sockets, cancels the mirror demands, probes
+/// and catalog and schema queries they have in flight and joins its threads. A
+/// release in flight is not cancelled: its undemand runs to its own timeout.
 pub struct OutboundServer {
     running: Arc<AtomicBool>,
-    /// Set on drop; every client's plane abandons its in-flight mirror demand.
+    /// Set on drop; every client's plane abandons its in-flight WAN call.
     stopping: watch::Sender<bool>,
     clients: Arc<Mutex<HashMap<u64, UnixStream>>>,
     accept: Option<JoinHandle<()>>,
@@ -975,7 +975,7 @@ impl Drop for OutboundServer {
                 let _closed = stream.shutdown(Shutdown::Both);
             }
         }
-        // A demand on a peer that died without closing would otherwise hold its
+        // A WAN call on a peer that died without closing would otherwise hold its
         // worker, and the join below, for the whole dial timeout. Set after the
         // sockets close, so its client sees a lost connection, as on any stop.
         self.stopping.send_replace(true);
@@ -1463,6 +1463,135 @@ mod tests {
             runtime.block_on(async { tokio::time::timeout(STEP, endpoint.close()).await });
         drop(thaw);
         peer.join().unwrap();
+    }
+
+    /// A probe, a catalog query and a schema query, each dialing a peer that
+    /// died without closing, end when the server drops. The peer is a bare UDP
+    /// socket: the dial reaches it and nothing ever answers, so without the
+    /// cancel each call holds its worker, and the drop's join, until its 15 s
+    /// budget runs out.
+    #[test]
+    fn dropping_the_server_cancels_metadata_calls_waiting_on_a_dead_peer() {
+        const DROP_BOUND: Duration = Duration::from_secs(5);
+        const STEP: Duration = Duration::from_secs(20);
+        const BUDGET: Duration = Duration::from_secs(15);
+        let runtime = tokio::runtime::Runtime::new().unwrap();
+        let build = |seed| {
+            runtime
+                .block_on(cerulion_link::build_endpoint(
+                    cerulion_link::EndpointConfig::new(seed).with_relay(RelayConfig::Disabled),
+                ))
+                .unwrap()
+        };
+        // One dead peer per call: a key nobody serves and a socket that never
+        // answers. Its first datagram says that call's dial is in flight.
+        let mut robots = HashMap::new();
+        let mut dialed = Vec::new();
+        let mut sinks = Vec::new();
+        for (index, robot) in ["probed", "catalogued", "schemed"].into_iter().enumerate() {
+            let ghost = build([0x50 + index as u8; 32]);
+            let eid = ghost.id();
+            runtime.block_on(async {
+                let _closed = tokio::time::timeout(STEP, ghost.close()).await;
+            });
+            let sink = std::net::UdpSocket::bind((std::net::Ipv4Addr::LOCALHOST, 0)).unwrap();
+            let address = sink.local_addr().unwrap();
+            let (reached_tx, reached) = std::sync::mpsc::channel();
+            sinks.push(std::thread::spawn(move || {
+                sink.set_read_timeout(Some(STEP)).unwrap();
+                let mut datagram = [0u8; 2048];
+                if sink.recv_from(&mut datagram).is_ok() {
+                    let _ = reached_tx.send(());
+                }
+            }));
+            dialed.push(reached);
+            robots.insert(
+                robot.to_owned(),
+                WanRobot {
+                    eid,
+                    direct_addrs: vec![address],
+                },
+            );
+        }
+
+        let seed = [0x4f; 32];
+        let endpoint = build(seed);
+        let manager = TransportManager::init_for_test(
+            Default::default(),
+            cerulion_core::testing::iceoryx_test_config(),
+        )
+        .unwrap();
+        let directory = tempfile::tempdir().unwrap();
+        let socket = directory.path().join("outbound.sock");
+        let server = OutboundServer::start(
+            socket.clone(),
+            endpoint.clone(),
+            runtime.handle().clone(),
+            seed,
+            manager.clone(),
+        )
+        .unwrap();
+        let plane = || {
+            IrohMirrorPlane::new_shared(
+                manager.clone(),
+                Arc::new(WanRegistry::new(
+                    robots.clone(),
+                    seed,
+                    RelayConfig::Disabled,
+                )),
+                socket.clone(),
+            )
+            .unwrap()
+        };
+        let (probing, cataloguing, scheming) = (plane(), plane(), plane());
+        let calls = [
+            std::thread::spawn(move || {
+                probing
+                    .probe_robot("probed", BUDGET)
+                    .map(|outcome| format!("{outcome:?}"))
+            }),
+            std::thread::spawn(move || {
+                cataloguing
+                    .query_catalog("catalogued", BUDGET)
+                    .map(|catalog| format!("{catalog:?}"))
+            }),
+            std::thread::spawn(move || {
+                scheming
+                    .query_schema("schemed", "/dead", BUDGET)
+                    .map(|schema| format!("{schema:?}"))
+            }),
+        ];
+        for reached in &dialed {
+            reached
+                .recv_timeout(STEP)
+                .expect("the call dialed its dead peer");
+        }
+        assert_eq!(server.active_clients().unwrap(), 3);
+        assert!(
+            calls.iter().all(|call| !call.is_finished()),
+            "every call waits on its dead peer"
+        );
+
+        let started = Instant::now();
+        drop(server);
+        let stopped = started.elapsed();
+        for call in calls {
+            let ended = call.join().unwrap();
+            assert!(
+                ended.is_err(),
+                "a cancelled call reports no answer: {ended:?}"
+            );
+        }
+        assert!(
+            stopped < DROP_BOUND,
+            "dropping the server took {stopped:?}, over the {DROP_BOUND:?} bound"
+        );
+        // Teardown only, bounded so it cannot hang the suite.
+        let _closed =
+            runtime.block_on(async { tokio::time::timeout(STEP, endpoint.close()).await });
+        for sink in sinks {
+            sink.join().unwrap();
+        }
     }
 
     #[test]

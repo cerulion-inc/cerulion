@@ -293,7 +293,8 @@ pub struct IrohMirrorPlane {
     missing_cache_noted: Arc<std::sync::Mutex<HashSet<String>>>,
     shared_control: Option<crate::shared_endpoint::SharedMirrorPlane>,
     /// On a plane serving an outbound control client: turns true, or loses its
-    /// sender, when that server stops. An in-flight demand is then abandoned.
+    /// sender, when that server stops. An in-flight demand, probe, catalog or
+    /// schema query is then abandoned.
     owner_stop: Option<watch::Receiver<bool>>,
 }
 
@@ -384,8 +385,9 @@ impl IrohMirrorPlane {
         Ok(plane)
     }
 
-    /// Abandon an in-flight demand as soon as `stop` turns true or its sender
-    /// drops: the outbound server that owns this plane is shutting down.
+    /// Abandon an in-flight demand, probe, catalog or schema query as soon as
+    /// `stop` turns true or its sender drops: the outbound server that owns
+    /// this plane is shutting down.
     pub(crate) fn with_owner_stop(mut self, stop: watch::Receiver<bool>) -> Self {
         self.owner_stop = Some(stop);
         self
@@ -691,7 +693,7 @@ impl IrohMirrorPlane {
         if let Some(control) = &self.shared_control {
             return control.probe(robot, timeout);
         }
-        self.rt.block_on(async {
+        let probe = async {
             match tokio::time::timeout(timeout, async {
                 let mut state = self.inner.lock().await;
                 let wan = self
@@ -724,7 +726,10 @@ impl IrohMirrorPlane {
                     reason: "robot reachability check exceeded its time budget".into(),
                 }),
             }
-        })
+        };
+        self.rt
+            .block_on(self.until_owner_stops("probe", robot, None, probe))
+            .unwrap_or_else(|| Err(crate::shared_endpoint::OWNER_STOPPING.to_owned()))
     }
 
     /// Fetch fresh authorized metadata after enrollment and the cached epoch push.
@@ -751,7 +756,7 @@ impl IrohMirrorPlane {
         if let Some(control) = &self.shared_control {
             return control.catalog(robot, timeout);
         }
-        self.rt.block_on(async {
+        let catalog = async {
             tokio::time::timeout(timeout, async {
                 let mut state = self.inner.lock().await;
                 let endpoint = self.query_endpoint(&mut state).await?;
@@ -790,7 +795,10 @@ impl IrohMirrorPlane {
             })
             .await
             .map_err(|_| "robot catalog query exceeded its time budget".to_owned())?
-        })
+        };
+        self.rt
+            .block_on(self.until_owner_stops("catalog", robot, None, catalog))
+            .unwrap_or_else(|| Err(crate::shared_endpoint::OWNER_STOPPING.to_owned()))
     }
 
     /// Fetch the schema for a topic after enrollment and the cached epoch push.
@@ -805,7 +813,7 @@ impl IrohMirrorPlane {
         if let Some(control) = &self.shared_control {
             return control.schema(robot, topic, timeout);
         }
-        self.rt.block_on(async {
+        let schema = async {
             tokio::time::timeout(timeout, async {
                 let mut state = self.inner.lock().await;
                 let endpoint = self.query_endpoint(&mut state).await?;
@@ -839,7 +847,10 @@ impl IrohMirrorPlane {
             })
             .await
             .map_err(|_| "robot schema query exceeded its time budget".to_owned())?
-        })
+        };
+        self.rt
+            .block_on(self.until_owner_stops("schema", robot, Some(topic), schema))
+            .unwrap_or_else(|| Err(crate::shared_endpoint::OWNER_STOPPING.to_owned()))
     }
 
     async fn query_endpoint(&self, state: &mut IrohState) -> Result<Endpoint, String> {
@@ -1659,30 +1670,34 @@ impl IrohMirrorPlane {
         result
     }
 
-    /// [`Self::ensure_async`], abandoned the moment the owning outbound server
-    /// stops. Dropping the demand drops its dial or closes the connection it
-    /// holds (`CloseOnDrop`, `DemandGuard`) at once instead of after the dial
-    /// timeout, so a peer that died without closing cannot hold the shutdown.
-    async fn ensure_until_owner_stops(
+    /// `work`, abandoned the moment the owning outbound server stops: `None`
+    /// then, logged at info. Dropping `work` drops its dial or closes the
+    /// connection it holds (`CloseOnDrop`, `DemandGuard`) at once instead of
+    /// after its timeout, so a peer that died without closing cannot hold the
+    /// shutdown. A plane with no owner runs `work` to its end.
+    async fn until_owner_stops<T>(
         &self,
-        key: &TopicKey,
-        schema_hash: u64,
-    ) -> Result<(), String> {
+        operation: &'static str,
+        robot: &str,
+        topic: Option<&str>,
+        work: impl Future<Output = T>,
+    ) -> Option<T> {
         let Some(mut stop) = self.owner_stop.clone() else {
-            return self.ensure_async(key, schema_hash).await;
+            return Some(work.await);
         };
         tokio::select! {
             biased;
             // A dropped sender also ends the wait: the server is gone.
             _ = stop.wait_for(|stopping| *stopping) => {
                 tracing::info!(
-                    robot = %key.robot,
-                    topic = %key.topic,
-                    "cerulion-netd: outbound demand cancelled by shutdown"
+                    robot = %robot,
+                    topic = topic.unwrap_or_default(),
+                    operation,
+                    "cerulion-netd: outbound call cancelled by shutdown"
                 );
-                Err(crate::shared_endpoint::OWNER_STOPPING.to_owned())
+                None
             }
-            result = self.ensure_async(key, schema_hash) => result,
+            result = work => Some(result),
         }
     }
 
@@ -2010,7 +2025,13 @@ impl MirrorPlane for IrohMirrorPlane {
                 });
         }
         self.rt
-            .block_on(self.ensure_until_owner_stops(key, schema_hash))
+            .block_on(self.until_owner_stops(
+                "demand",
+                &key.robot,
+                Some(&key.topic),
+                self.ensure_async(key, schema_hash),
+            ))
+            .unwrap_or_else(|| Err(crate::shared_endpoint::OWNER_STOPPING.to_owned()))
             .map_err(|reason| MirrorError::Iroh {
                 key: key.clone(),
                 reason,

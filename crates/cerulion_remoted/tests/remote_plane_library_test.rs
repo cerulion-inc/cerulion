@@ -988,3 +988,129 @@ async fn an_estop_answered_before_the_stop_survives_the_outbound_cancel() {
     drop(peer);
     bounded("desk close", desk.close()).await;
 }
+
+/// An ops stream whose reads, once `armed`, wait for one `release` first: a
+/// reply the daemon sent then stays unread on the desk until the test lets it.
+struct HeldReads<S> {
+    stream: S,
+    armed: Arc<std::sync::atomic::AtomicBool>,
+    release: Option<std::sync::mpsc::Receiver<()>>,
+}
+
+impl<S: std::io::Read> std::io::Read for HeldReads<S> {
+    fn read(&mut self, buf: &mut [u8]) -> std::io::Result<usize> {
+        if self.armed.load(Ordering::SeqCst) {
+            if let Some(release) = self.release.take() {
+                let _released = release.recv();
+            }
+        }
+        self.stream.read(buf)
+    }
+}
+
+impl<S: std::io::Write> std::io::Write for HeldReads<S> {
+    fn write(&mut self, buf: &[u8]) -> std::io::Result<usize> {
+        self.stream.write(buf)
+    }
+    fn flush(&mut self) -> std::io::Result<()> {
+        self.stream.flush()
+    }
+}
+
+/// An e-stop whose final reply is still in flight when the stop cancels an
+/// outbound demand waiting on a dead peer reaches the desk. The desk's ops
+/// connection is served before the stop and stays open through the shutdown
+/// stage; the stop starts once the daemon has receipted the e-stop, and the
+/// desk reads the reply only after the daemon has stopped and closed its
+/// endpoint.
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn an_estop_reply_in_flight_at_the_outbound_cancel_reaches_the_open_connection() {
+    const REASON: &str = "reply in flight while the stop cancels a demand";
+    let root = tempfile::tempdir().unwrap();
+    provision(root.path(), public(ROBOT_SEED));
+    let manager = isolated_manager();
+    let plane = daemon_on(root.path(), &manager).await;
+    let desk = disabled_endpoint([DESK_SEED; 32]).await;
+    wait_until_serving(&desk, &plane).await;
+    let (demand, peer) = demand_on_a_dead_peer(root.path(), manager).await;
+
+    let connection = bounded("dial ops", dial(&desk, plane.address.clone(), alpn::OPS))
+        .await
+        .expect("ops dial");
+    let (send, recv) = bounded("open ops stream", open_frame_stream(&connection))
+        .await
+        .expect("ops stream");
+    let armed = Arc::new(std::sync::atomic::AtomicBool::new(false));
+    let (release, released) = std::sync::mpsc::channel();
+    let (connected_tx, connected) = oneshot::channel();
+    let (go, gone) = std::sync::mpsc::channel::<()>();
+    let held = armed.clone();
+    let estop = tokio::task::spawn_blocking(move || {
+        let stream = HeldReads {
+            stream: QuicOpsStream::new(send, recv),
+            armed: held.clone(),
+            release: Some(released),
+        };
+        let mut client = OpsClient::connect_current(stream).expect("ops handshake");
+        let _ = connected_tx.send(client.server_name().to_owned());
+        gone.recv().expect("the test starts the e-stop");
+        held.store(true, Ordering::SeqCst);
+        client.call("engage-estop", serde_json::json!({ "reason": REASON }))
+    });
+    let server = bounded("ops handshake", connected)
+        .await
+        .expect("the ops session is served");
+    assert_eq!(server, "cerulion-remoted");
+    go.send(()).unwrap();
+    // Receipted means the daemon ran the e-stop and writes its reply next;
+    // the desk holds its read, so the reply stays in flight through the stop.
+    let receipts = root.path().join("remoted").join("receipts.log");
+    bounded("the daemon receipts the e-stop", async {
+        while read_all(&receipts).map_or(0, |rows| rows.len()) == 0 {
+            tokio::time::sleep(Duration::from_millis(5)).await;
+        }
+    })
+    .await;
+    assert!(!estop.is_finished(), "the desk has not read the reply");
+    assert!(
+        connection.close_reason().is_none(),
+        "the connection is open"
+    );
+
+    let started = Instant::now();
+    plane.stop().await;
+    let stopped = started.elapsed();
+    assert!(
+        joined(demand).await.is_err(),
+        "a cancelled demand reports no mirror"
+    );
+    assert!(
+        stopped < STOP_BOUND,
+        "the daemon took {stopped:?} to stop, over the {STOP_BOUND:?} bound"
+    );
+    assert!(
+        connection.close_reason().is_some(),
+        "the stop closed the connection that stayed open through it"
+    );
+
+    release.send(()).unwrap();
+    let engaged = bounded("the desk reads the reply", estop)
+        .await
+        .expect("the e-stop session did not panic")
+        .expect("the e-stop reply in flight at the stop reaches the desk");
+    assert_eq!(engaged["engaged"], true);
+    assert_eq!(
+        receipt_rows(root.path()),
+        vec![("engage-estop".into(), ReceiptOutcome::Ok)]
+    );
+    let receipts = read_all(&receipts).unwrap();
+    assert_eq!(receipts[0].caller, hex::encode(public(DESK_SEED).0));
+    verify_chain(&receipts).expect("the receipt chain is intact");
+    let latch = EstopLatchRecord::parse_strict(
+        &std::fs::read(root.path().join("remoted").join("estop.latch")).unwrap(),
+    )
+    .expect("the e-stop latch persists across the stop");
+    assert_eq!(latch.reason, REASON);
+    drop(peer);
+    bounded("desk close", desk.close()).await;
+}

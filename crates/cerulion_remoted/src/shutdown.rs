@@ -187,7 +187,8 @@ const STAGE_ALLOWANCE: Duration = Duration::from_secs(18);
 /// and longer on a path with a long round-trip time, and a peer that died
 /// without closing its connection never does. The entry stops waiting at this
 /// allowance, logs a warning and returns. The close continues on a task of its
-/// own while the host's runtime runs; the daemon's runtime ends it at exit.
+/// own while the host's runtime runs. The daemon's runtime ends it at exit, and
+/// a second warning then says the close did not finish.
 pub(crate) const ENDPOINT_CLOSE_ALLOWANCE: Duration = Duration::from_secs(3);
 
 /// The nominal share for thread scheduling and the runtime teardown of the

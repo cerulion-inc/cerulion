@@ -737,9 +737,17 @@ impl BoundPlane {
         // A peer that died without closing never acknowledges the close. The
         // close runs on its own task and keeps running past the allowance for
         // as long as this runtime does, so a host whose runtime outlives the
-        // serve does not leave the endpoint half closed.
+        // serve does not leave the endpoint half closed. A runtime dropped
+        // first, as the daemon's is at exit, ends the close and says so.
         let allowance = crate::shutdown::ENDPOINT_CLOSE_ALLOWANCE;
-        match ends_within(async move { endpoint.close().await }, allowance).await {
+        let closed = ends_within(async move { endpoint.close().await }, allowance, || {
+            tracing::warn!(
+                "cerulion_remoted: endpoint close ended before it finished; \
+                 its runtime stopped or the close task failed"
+            );
+        })
+        .await;
+        match closed {
             Some(Ok(())) => {}
             Some(Err(error)) => tracing::warn!(
                 error = %error,
@@ -748,7 +756,7 @@ impl BoundPlane {
             None => tracing::warn!(
                 allowance_ms = allowance.as_millis() as u64,
                 "cerulion_remoted: endpoint close did not finish within its allowance; \
-                 returning while it continues on its own task"
+                 returning while it continues on its own task until the runtime stops"
             ),
         }
         result
@@ -756,15 +764,38 @@ impl BoundPlane {
 }
 
 /// Run `work` on a task of its own and wait at most `allowance` for it to end.
-/// `None` past the allowance, while the work keeps running; otherwise how its
-/// task ended, a panic included.
+/// `None` past the allowance, while the work keeps running on its task for as
+/// long as the runtime does; otherwise how its task ended, a panic included.
+/// `unfinished` runs if the work never finishes: the runtime dropped its task
+/// first, or it panicked.
 async fn ends_within(
     work: impl std::future::Future<Output = ()> + Send + 'static,
     allowance: std::time::Duration,
+    unfinished: impl FnOnce() + Send + 'static,
 ) -> Option<Result<(), tokio::task::JoinError>> {
-    tokio::time::timeout(allowance, tokio::spawn(work))
-        .await
-        .ok()
+    let notice = UnlessFinished(Some(unfinished));
+    let task = tokio::spawn(async move {
+        work.await;
+        notice.finished();
+    });
+    tokio::time::timeout(allowance, task).await.ok()
+}
+
+/// Runs its callback when dropped before the work it watches cleared it.
+struct UnlessFinished<F: FnOnce()>(Option<F>);
+
+impl<F: FnOnce()> UnlessFinished<F> {
+    fn finished(mut self) {
+        self.0 = None;
+    }
+}
+
+impl<F: FnOnce()> Drop for UnlessFinished<F> {
+    fn drop(&mut self) {
+        if let Some(unfinished) = self.0.take() {
+            unfinished();
+        }
+    }
 }
 
 impl RemotedConfig {
@@ -830,16 +861,27 @@ mod tests {
 
     /// The bound on the endpoint close: work that ends in time reports how it
     /// ended, a panic included; work past the allowance reports `None` at the
-    /// allowance and still runs to its end.
+    /// allowance and still runs to its end. Only work that never finishes runs
+    /// its notice.
     #[tokio::test]
     async fn work_past_its_allowance_returns_and_keeps_running() {
         const ALLOWANCE: Duration = Duration::from_millis(50);
         const STEP: Duration = Duration::from_secs(10);
+        let (noticed_tx, noticed) = std::sync::mpsc::channel::<&str>();
+        let notice = |what: &'static str| {
+            let noticed = noticed_tx.clone();
+            move || noticed.send(what).unwrap()
+        };
         assert!(matches!(
-            ends_within(async {}, ALLOWANCE).await,
+            ends_within(async {}, ALLOWANCE, notice("finished")).await,
             Some(Ok(()))
         ));
-        let panicked = ends_within(async { panic!("close task panics") }, ALLOWANCE).await;
+        let panicked = ends_within(
+            async { panic!("close task panics") },
+            ALLOWANCE,
+            notice("panicked"),
+        )
+        .await;
         assert!(matches!(panicked, Some(Err(error)) if error.is_panic()));
         let (release, released) = tokio::sync::oneshot::channel::<()>();
         let (ended_tx, ended) = tokio::sync::oneshot::channel();
@@ -847,7 +889,7 @@ mod tests {
             let _ = released.await;
             let _ = ended_tx.send(());
         };
-        let bounded = tokio::time::timeout(STEP, ends_within(pending, ALLOWANCE))
+        let bounded = tokio::time::timeout(STEP, ends_within(pending, ALLOWANCE, notice("late")))
             .await
             .expect("the wait returns at its allowance");
         assert!(bounded.is_none(), "unfinished work reports no outcome");
@@ -856,6 +898,61 @@ mod tests {
             .await
             .expect("the work kept running past its allowance")
             .expect("the work ran to its end");
+        drop(noticed_tx);
+        assert_eq!(noticed.iter().collect::<Vec<_>>(), ["panicked"]);
+    }
+
+    /// Work still running past its allowance keeps running while its runtime
+    /// does; dropping the runtime ends it, and its notice then says so. Work
+    /// that finished never runs its notice.
+    #[test]
+    fn dropping_the_runtime_ends_unfinished_work_and_runs_its_notice() {
+        const ALLOWANCE: Duration = Duration::from_millis(50);
+        const STEP: Duration = Duration::from_secs(10);
+        let runtime = tokio::runtime::Builder::new_multi_thread()
+            .worker_threads(2)
+            .enable_all()
+            .build()
+            .unwrap();
+        let (noticed_tx, noticed) = std::sync::mpsc::channel::<&str>();
+        let notice = |what: &'static str| {
+            let noticed = noticed_tx.clone();
+            move || noticed.send(what).unwrap()
+        };
+        let (beat_tx, beats) = std::sync::mpsc::channel();
+        let stalled = async move {
+            loop {
+                if beat_tx.send(()).is_err() {
+                    break;
+                }
+                tokio::time::sleep(ALLOWANCE).await;
+            }
+        };
+        assert!(runtime
+            .block_on(ends_within(stalled, ALLOWANCE, notice("stalled")))
+            .is_none());
+        assert!(matches!(
+            runtime.block_on(ends_within(async {}, ALLOWANCE, notice("finished"))),
+            Some(Ok(()))
+        ));
+        // Past its allowance the stalled work still runs: it beats again.
+        beats.recv_timeout(STEP).expect("the stalled work runs");
+        beats
+            .recv_timeout(STEP)
+            .expect("the stalled work keeps running after the wait returned");
+        assert!(noticed.try_recv().is_err(), "nothing ended yet");
+
+        drop(runtime);
+        drop(noticed_tx);
+        assert_eq!(
+            noticed.recv_timeout(STEP),
+            Ok("stalled"),
+            "dropping the runtime ends the stalled work and runs its notice"
+        );
+        assert!(
+            noticed.recv_timeout(STEP).is_err(),
+            "finished work never runs its notice"
+        );
     }
 
     #[test]
