@@ -586,6 +586,33 @@ fn a_stray_frame_on_a_channel_that_kept_its_hash_refuses_the_migration() {
     );
 }
 
+/// A 32-byte header recording with a stray frame on a channel that kept its
+/// hash is refused by `cerulion bag migrate`, writing nothing.
+#[test]
+fn a_32_byte_header_stray_frame_on_a_channel_that_kept_its_hash_refuses_the_migration() {
+    let dir = tempfile::tempdir().unwrap();
+    let stray: u64 = 0xfeed_face_cafe_beef;
+    let input = earlier_bag_editing(dir.path(), &[&KEPT], None, &[], true, |topic, f| {
+        if topic == KEPT.topic && WireHeader::read_from_buf(f).map(|h| h.sequence) == Some(8) {
+            f[..8].copy_from_slice(&stray.to_le_bytes());
+        }
+    });
+    let r = BagReader::open(&input).unwrap();
+    assert_eq!(
+        r.legacy_wire_header_topics().unwrap(),
+        vec!["/kept".to_string()],
+        "PRECONDITION: 32-byte header on the kept-hash channel"
+    );
+    drop(r);
+
+    let err = refusal(&input, dir.path());
+    assert!(
+        err.contains("1 frame(s) on a channel recorded with hash recipe 3")
+            && err.contains("do not carry the hash their channel recorded"),
+        "{err}"
+    );
+}
+
 /// `acme/Goal { geometry_msgs/PoseStamped target }` as the workspace defines
 /// it, hashed from literals: the earlier recipe names the nested type only, the
 /// current one folds its hash (a wire capture). Every nested type is a built-in,

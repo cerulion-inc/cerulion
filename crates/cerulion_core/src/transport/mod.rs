@@ -1264,9 +1264,9 @@ pub struct TopicServiceConfig {
 fn below_create_floor_hint(kind: &str, slots: usize, floor: Option<usize>) -> String {
     match floor {
         Some(floor) if floor > slots => format!(
-            "; an earlier opener created this topic's service with {slots} {kind} \
-             slots, fewer than this opener's create floor of {floor}; stop that \
-             opener and start this one first to get {floor}"
+            "; this topic was created with {slots} {kind} slots, but this process \
+             asks for {floor}; stop every process using the topic, then start this \
+             one first to get {floor}"
         ),
         _ => String::new(),
     }

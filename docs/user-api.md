@@ -1172,6 +1172,10 @@ The JSON object carries `report_version` (1; it changes only when a field is rem
 
 ### Other
 
+For a single-worker Flashback capture, `bag play --resim all --verify` reports
+an unverified final step when the bag carries only its boundary and no evidence
+of completion. See [Flashback coverage](flashback.md#what-a-capture-says-about-itself).
+
 | Command | Effect |
 |---|---|
 | `cerulion bag play <BAG> [-r\|--rate N] [--loop] [--topics TOPIC]... [-s\|--start-offset S] [-u\|--duration D]` | **Playback.** Republish a bag's recorded frames onto local shared memory, wall-paced from the bag's own log times. Every frame goes back out BYTE-VERBATIM, its wire header's `sequence` and `timestamp_ns` intact, under its recorded topic name, in the order the recorder saw them. Nothing is re-executed and no node is loaded: to anything attached to local shared memory this is indistinguishable from a robot publishing, which is what makes it the way to develop a consumer against yesterday's data. Its frames reach every consumer of those topics on this machine. While `cerulion-netd` exports one of those topics for another run, every machine netd serves receives that topic's frames too, and under `CERULION_LAN_ACCESS=open` netd also serves any live topic a peer demands by name; `cerulion-remoted` streams any topic a paired desk with observe access demands; a `cerulion graph run` with an enabled `network:` block runs its own gateway, which serves the topics its `egress:` marks `external: true`, and a `cerulion graph run`, `cerulion node run` or `cerulion ros2 attach` that cannot use `cerulion-netd` runs its own permissive gateway, which serves any live topic a peer demands by name. `--rate` scales the pacing (default 1.0), `--loop` restarts at the end, `--topics` (repeatable) plays a subset, and `--start-offset` / `--duration` bound the span: skip the first S seconds of BAG TIME, and stop after D seconds of it (fractional accepted for both). A topic whose publisher slot is already held by a live producer is refused BY NAME and skipped; the rest still play. Add `--resim` to re-execute instead of republish; see `cerulion bag play <BAG> --resim all` below. |
@@ -4946,6 +4950,12 @@ You generally don't set these; the CLI generates the right feature wiring per no
 
 ## Python client
 
+For a Python release listed on PyPI, run `pip install cerulion` with Python
+3.10 or later. Every wheel includes `cerulion.rcp.RcpClient`. See
+[Python installation](python.md#install) for wheel selection and source builds.
+
+Building Python nodes with `cerulion_pynode` requires a Cerulion source checkout.
+
 Python-authored nodes must declare exactly one scheduling policy: `period_ms`,
 one input marked `trigger=True`, `sync_window_ms` or `unbounded_sync=True` for
 synchronized trigger inputs, or `external=True` for driver nodes (which must
@@ -4957,16 +4967,26 @@ input. Consequently, `node new --lang python` requires `-T` or `--policy`, and
 `NodeError` subclasses, Flashback state (`cerulion.state`), `Accumulated`
 inputs, and `ctx.raw_ingress()` for external nodes.
 
-`cerulion_py` is a standalone PyO3 wheel (its own cargo workspace, not a
-member of the root one) giving Python processes raw and schema-aware access to
-the same transport: 40-byte wire headers plus payload bytes, over iceoryx2
-shared memory. One process-wide transport lives behind `connect()`:
+The native PyO3 wheels give Python processes raw and schema-aware access to
+the local transport. Frames carry 40-byte wire headers plus payload bytes over
+iceoryx2 shared memory. One process-wide transport lives behind `connect()`:
 a Python process that loads it must not also load another module
 embedding `cerulion_core`.
 
+To build from a source checkout instead (Python 3.11 through 3.14 use the
+default `abi3` feature; Python 3.10 builds a non-`abi3` extension with
+`--no-default-features`):
+
 ```bash
 pip install maturin
-cd crates/cerulion_py && maturin develop --release
+cd crates/cerulion_py && RUSTUP_TOOLCHAIN=1.95.0 maturin develop --release
+```
+
+On Python 3.10:
+
+```bash
+pip install maturin
+cd crates/cerulion_py && RUSTUP_TOOLCHAIN=1.95.0 maturin develop --release --no-default-features
 ```
 
 ```python
