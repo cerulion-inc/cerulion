@@ -437,6 +437,37 @@ def test_areceive_cancellation_coinciding_with_a_wake_propagates(session):
     asyncio.run(scenario())
 
 
+def test_areceive_cancellation_during_timeout_cleanup_propagates(session, monkeypatch):
+    sub, pub = make_pair(session, "async-cancel-timeout-cleanup")
+    monkeypatch.delattr(asyncio, "timeout", raising=False)
+
+    async def scenario():
+        loop = asyncio.get_running_loop()
+        orig_wait = asyncio.wait
+        task_holder = []
+
+        async def cancel_on_timeout(fs, *, timeout=None, **kwargs):
+            done, pending = await orig_wait(fs, timeout=timeout, **kwargs)
+            if not done and pending:
+                pub.publish(b"must-not-be-lost")
+                task_holder[0].cancel()
+            return done, pending
+
+        monkeypatch.setattr(asyncio, "wait", cancel_on_timeout)
+        task = asyncio.ensure_future(sub.areceive(30))
+        task_holder.append(task)
+        with pytest.raises(asyncio.CancelledError):
+            await task
+        assert task.cancelled()
+        assert loop.remove_reader(sub.fileno()) is False
+        assert sub._areceiving is False
+        frame = sub.try_receive()
+        assert frame is not None and frame.to_bytes() == b"must-not-be-lost"
+        frame.release()
+
+    asyncio.run(scenario())
+
+
 def test_areceive_refuses_a_second_waiter_even_when_a_frame_is_queued(session):
     sub, pub = make_pair(session, "async-twice-queued")
 
