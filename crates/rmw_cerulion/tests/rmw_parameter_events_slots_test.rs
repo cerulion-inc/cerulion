@@ -1452,19 +1452,13 @@ fn over_limit_text(frame: usize, topic: &str) -> String {
 }
 
 /// Level token of a tracing line written to stderr, if any.
+const LEVELS: [&str; 5] = ["ERROR", "WARN", "INFO", "DEBUG", "TRACE"];
+
 fn log_level(line: &str) -> Option<&'static str> {
-    line.split(": ")
-        .next()
-        .unwrap_or(line)
+    let header = line.split(": ").next().unwrap_or(line);
+    header
         .split_whitespace()
-        .find(|t| ["ERROR", "WARN", "INFO", "DEBUG", "TRACE"].contains(t))
-        .map(|t| match t {
-            "ERROR" => "ERROR",
-            "DEBUG" => "DEBUG",
-            "INFO" => "INFO",
-            "WARN" => "WARN",
-            _ => "TRACE",
-        })
+        .find_map(|token| LEVELS.into_iter().find(|level| *level == token))
 }
 
 fn has_field(line: &str, key: &str, value: &str) -> bool {
@@ -1798,11 +1792,22 @@ fn thousand_over_limit_refusals_log_four_error_lines_and_small_logs_arrive() {
         "1,000 refusals must log exactly 4 error lines (1st, 10th, 100th, 1,000th): {loud:#?}\n{stderr}"
     );
     let debug = over_limit_lines(&stderr, "DEBUG");
+    // Release-safe: debug! is compiled out where the static max level is
+    // info, so the expectation is 996 where DEBUG is compiled in and 0 where
+    // it is not. The WARN/INFO sweep below is the level-free twin.
+    let want_debug = cerulion_core::testing::debug_lines_expected(996);
     assert_eq!(
         debug.len(),
-        996,
+        want_debug,
         "the other 996 refusals must be logged at debug level\n{stderr}"
     );
+    for level in ["WARN", "INFO"] {
+        let quiet = over_limit_lines(&stderr, level);
+        assert!(
+            quiet.is_empty(),
+            "no over-limit refusal may be logged at {level}: {quiet:#?}\n{stderr}"
+        );
+    }
     assert!(
         !loud[0].contains("total_failures="),
         "the first line stays as before, without counts: {}",
@@ -1827,8 +1832,14 @@ fn thousand_over_limit_refusals_log_four_error_lines_and_small_logs_arrive() {
         })
         .count();
     assert_eq!(recovery, 0, "no recovery line may be logged\n{stderr}");
-    for (n, line) in [(1, loud[0]), (2, debug[0]), (10, loud[1])] {
-        eprintln!("OVER_LIMIT_LOG refusal {n}: {line}");
+    for (n, line) in [
+        (1, Some(loud[0])),
+        (2, debug.first().copied()),
+        (10, Some(loud[1])),
+    ] {
+        if let Some(line) = line {
+            eprintln!("OVER_LIMIT_LOG refusal {n}: {line}");
+        }
     }
 }
 
