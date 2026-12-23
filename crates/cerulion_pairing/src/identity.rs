@@ -276,10 +276,16 @@ impl IdentityLayout {
         Ok(self.load_existing()?.map(|(k, _)| k))
     }
 
-    /// The shared read path: recover any interrupted key rotation, then
+    /// The shared read path: when an in-flight machine-key rotation is present,
+    /// compute the key read-only without mutating any file on disk; otherwise
     /// reconcile canonical and legacy, returning `None` when neither exists.
     fn load_existing(&self) -> Result<Option<(MachineKey, KeyOrigin)>, PairingError> {
-        self.recover_pending_rotation()?;
+        match self.resolve_pending_rotation_read_only()? {
+            PendingRotationRead::Resolved(opt) => {
+                return Ok(opt.map(|key| (key, KeyOrigin::Existing)));
+            }
+            PendingRotationRead::NoPendingRotation => {}
+        }
         let canonical = self.device_key_path();
         let legacy = self.legacy_desk_key_path();
         let canonical_key = read_key_file_if_present(&canonical)?;
@@ -1013,72 +1019,31 @@ pub(crate) fn write_private_atomic(path: &Path, bytes: &[u8]) -> Result<(), Pair
     sync_parent(path)
 }
 
-/// Replace `path` with `bytes` atomically, tagging any I/O error with `step`.
-fn write_private_atomic_step(
-    path: &Path,
-    bytes: &[u8],
-    step: &'static str,
-) -> Result<(), PairingError> {
-    write_private_atomic(path, bytes).map_err(|err| match err {
-        PairingError::IdentityIo {
-            path: err_path,
-            source,
-            ..
-        } => PairingError::IdentityIo {
-            op: step,
-            path: err_path,
-            source,
-        },
-        other => other,
-    })
-}
-
-/// Remove `path` if it exists, tagging any non-NotFound I/O error with `step`.
-fn remove_if_present(path: &Path, step: &'static str) -> Result<bool, PairingError> {
-    match std::fs::remove_file(path) {
-        Ok(()) => Ok(true),
-        Err(e) if e.kind() == ErrorKind::NotFound => Ok(false),
-        Err(e) => Err(io_err(step, path, e)),
-    }
-}
-
-/// Remove `path` if it exists, syncing the parent directory when removed.
-fn remove_if_present_and_sync(path: &Path, step: &'static str) -> Result<bool, PairingError> {
-    if remove_if_present(path, step)? {
-        sync_parent(path).map_err(|err| match err {
-            PairingError::IdentityIo {
-                path: err_path,
-                source,
-                ..
-            } => PairingError::IdentityIo {
-                op: step,
-                path: err_path,
-                source,
-            },
-            other => other,
-        })?;
-        Ok(true)
-    } else {
-        Ok(false)
-    }
-}
-
 /// Phase recorded in `identity/device.key.rotation` during an in-flight
 /// machine-key rotation.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 enum RotationPhase {
-    /// Backup written, keys not yet committed to registration. Recover by
-    /// restoring the old key onto both names and removing the backup + marker.
+    /// Backup written, keys not yet committed to registration. Readers see the
+    /// old key from `device.key.bak` without mutating disk; locked repair
+    /// restores the old key onto both names and removes the backup and marker.
     Prepared,
     /// Both names replaced with the new key; registration may or may not have
-    /// completed upstream. Recover by ensuring both names hold the new key and
-    /// leaving the backup + marker so the next login registers the new key and
-    /// finishes the commit.
+    /// completed upstream. Readers see the new key without mutating disk;
+    /// locked repair keeps the new key on both names and leaves the backup and
+    /// marker so the next login registers the new key and finishes the commit.
     Replaced,
-    /// Upstream registration succeeded; commit is pending. Recover by ensuring
-    /// both names hold the new key, clearing team credentials (`leaf.der`,
-    /// `bundle`, `high_water`), and removing the backup then the marker.
+    /// Upstream registration succeeded; commit is pending. Readers see the new
+    /// key without mutating disk; locked repair ensures both names hold the new
+    /// key, clears team credentials (`leaf.der`, `bundle`, `high_water`), and
+    /// removes the backup then the marker.
     Registered,
+}
+
+enum PendingRotationRead {
+    /// Neither `device.key.bak` nor `device.key.rotation` exists.
+    NoPendingRotation,
+    /// A pending rotation exists and was resolved strictly read-only.
+    Resolved(Option<MachineKey>),
 }
 
 impl IdentityLayout {
@@ -1090,9 +1055,11 @@ impl IdentityLayout {
         self.identity_dir().join(DEVICE_KEY_ROTATION_STATE_FILENAME)
     }
 
-    /// Reconcile an interrupted machine-key rotation from `device.key.bak` and
-    /// `device.key.rotation`. A fast no-op when neither file exists.
-    fn recover_pending_rotation(&self) -> Result<(), PairingError> {
+    /// Reconcile an in-flight or interrupted machine-key rotation strictly
+    /// read-only from `device.key.bak` and `device.key.rotation`. Never writes,
+    /// links, or removes any file on disk; on-disk repair runs only under the
+    /// credential store lock during login.
+    fn resolve_pending_rotation_read_only(&self) -> Result<PendingRotationRead, PairingError> {
         let backup_path = self.device_key_backup_path();
         let state_path = self.device_key_rotation_state_path();
 
@@ -1107,7 +1074,7 @@ impl IdentityLayout {
             Err(e) => return Err(io_err("inspecting machine key backup", &backup_path, e)),
         };
         if state_text.is_none() && !backup_exists {
-            return Ok(());
+            return Ok(PendingRotationRead::NoPendingRotation);
         }
 
         let phase = match state_text.as_deref().map(str::trim) {
@@ -1126,122 +1093,81 @@ impl IdentityLayout {
             }
         };
 
-        let canonical = self.device_key_path();
-        let legacy = self.legacy_desk_key_path();
-
-        match phase {
+        let resolved = match phase {
             RotationPhase::Prepared => {
                 if backup_exists {
-                    let old_key = read_key_file(&backup_path)?;
-                    write_private_atomic_step(
-                        &canonical,
-                        old_key.seed(),
-                        "restoring old machine key",
-                    )?;
-                    write_private_atomic_step(
-                        &legacy,
-                        old_key.seed(),
-                        "restoring legacy desk.key",
-                    )?;
-                    remove_if_present_and_sync(&backup_path, "removing machine key backup")?;
-                }
-                remove_if_present_and_sync(&state_path, "removing machine key rotation state")?;
-            }
-            RotationPhase::Replaced => {
-                if backup_exists {
-                    let old_key = read_key_file(&backup_path)?;
-                    self.reconcile_rotated_key_names(&old_key)?;
+                    Some(read_key_file(&backup_path)?)
                 } else {
-                    remove_if_present_and_sync(&state_path, "removing machine key rotation state")?;
+                    self.read_key_names_read_only()?
                 }
             }
-            RotationPhase::Registered => {
+            RotationPhase::Replaced | RotationPhase::Registered => {
                 if backup_exists {
                     let old_key = read_key_file(&backup_path)?;
-                    self.reconcile_rotated_key_names(&old_key)?;
+                    self.resolve_rotated_key_names_read_only(&old_key)?
+                } else {
+                    self.read_key_names_read_only()?
                 }
-                clear_all_team_credentials(&self.identity_dir())?;
-                remove_if_present_and_sync(&backup_path, "removing machine key backup")?;
-                remove_if_present_and_sync(&state_path, "removing machine key rotation state")?;
             }
-        }
-        Ok(())
+        };
+        Ok(PendingRotationRead::Resolved(resolved))
     }
 
-    /// When a rotation has moved past `prepared`, ensure neither `device.key`
-    /// nor `desk.key` still holds `old_key` (or is missing) if the other holds
-    /// the rotated key.
-    fn reconcile_rotated_key_names(&self, old_key: &MachineKey) -> Result<(), PairingError> {
+    fn read_key_names_read_only(&self) -> Result<Option<MachineKey>, PairingError> {
         let canonical = self.device_key_path();
         let legacy = self.legacy_desk_key_path();
         let canonical_key = read_key_file_if_present(&canonical)?;
         let legacy_key = read_key_file_if_present(&legacy)?;
         match (canonical_key, legacy_key) {
-            (Some(c), Some(l)) if crypto::ct_eq(c.seed(), l.seed()) => Ok(()),
+            (Some(c), Some(l)) if crypto::ct_eq(c.seed(), l.seed()) => Ok(Some(c)),
+            (Some(_), Some(_)) => Err(PairingError::MachineKeyConflict { canonical, legacy }),
+            (Some(k), None) | (None, Some(k)) => Ok(Some(k)),
+            (None, None) => Ok(None),
+        }
+    }
+
+    /// When a rotation has moved past `prepared`, return the rotated key from
+    /// whichever name holds it without writing to disk.
+    fn resolve_rotated_key_names_read_only(
+        &self,
+        old_key: &MachineKey,
+    ) -> Result<Option<MachineKey>, PairingError> {
+        let canonical = self.device_key_path();
+        let legacy = self.legacy_desk_key_path();
+        let canonical_key = read_key_file_if_present(&canonical)?;
+        let legacy_key = read_key_file_if_present(&legacy)?;
+        match (canonical_key, legacy_key) {
+            (Some(c), Some(l)) if crypto::ct_eq(c.seed(), l.seed()) => Ok(Some(c)),
             (Some(c), legacy_opt) if !crypto::ct_eq(c.seed(), old_key.seed()) => {
                 if legacy_opt
                     .as_ref()
                     .is_none_or(|l| crypto::ct_eq(l.seed(), old_key.seed()))
                 {
-                    write_private_atomic_step(&legacy, c.seed(), "updating legacy desk.key")?;
+                    Ok(Some(c))
+                } else {
+                    Err(PairingError::MachineKeyConflict { canonical, legacy })
                 }
-                Ok(())
             }
             (canonical_opt, Some(l)) if !crypto::ct_eq(l.seed(), old_key.seed()) => {
                 if canonical_opt
                     .as_ref()
                     .is_none_or(|c| crypto::ct_eq(c.seed(), old_key.seed()))
                 {
-                    write_private_atomic_step(&canonical, l.seed(), "writing new machine key")?;
+                    Ok(Some(l))
+                } else {
+                    Err(PairingError::MachineKeyConflict { canonical, legacy })
                 }
-                Ok(())
             }
-            _ => Ok(()),
+            (Some(k), _) | (None, Some(k)) => Ok(Some(k)),
+            (None, None) => Ok(None),
         }
     }
-}
-
-/// Remove `leaf.der`, `bundle`, and `high_water` from every team directory
-/// under `identity_dir`. Never unlinks `high_water.lock` because another
-/// process may hold an exclusive lock on its inode.
-fn clear_all_team_credentials(identity_dir: &Path) -> Result<(), PairingError> {
-    let entries = match std::fs::read_dir(identity_dir) {
-        Ok(entries) => entries,
-        Err(e) if e.kind() == ErrorKind::NotFound => return Ok(()),
-        Err(e) => return Err(io_err("clearing team credentials", identity_dir, e)),
-    };
-    for entry in entries {
-        let entry = entry.map_err(|e| io_err("clearing team credentials", identity_dir, e))?;
-        let file_type = entry
-            .file_type()
-            .map_err(|e| io_err("clearing team credentials", &entry.path(), e))?;
-        if !file_type.is_dir() {
-            continue;
-        }
-        let team_dir = entry.path();
-        let mut removed_any = false;
-        for name in [LEAF_FILENAME, BUNDLE_FILENAME, HIGH_WATER_FILENAME] {
-            let target = team_dir.join(name);
-            if remove_if_present(&target, "clearing team credentials")? {
-                removed_any = true;
-            }
-        }
-        if removed_any {
-            sync_parent(&team_dir.join(LEAF_FILENAME)).map_err(|err| match err {
-                PairingError::IdentityIo { path, source, .. } => PairingError::IdentityIo {
-                    op: "clearing team credentials",
-                    path,
-                    source,
-                },
-                other => other,
-            })?;
-        }
-    }
-    Ok(())
 }
 
 #[cfg(test)]
 mod rotation_recovery_tests {
+    use std::collections::BTreeMap;
+
     use super::*;
 
     const OLD_SEED: [u8; 32] = [0x11; 32];
@@ -1278,135 +1204,146 @@ mod rotation_recovery_tests {
         (dir, layout, acme, beta)
     }
 
-    #[test]
-    fn crash_after_backup_restores_old_key_and_drops_backup() {
-        let (_dir, layout, acme, _beta) = setup_base();
-        write_private_atomic(&layout.device_key_backup_path(), &OLD_SEED).unwrap();
-
-        let loaded = layout.load_machine_key().unwrap().unwrap();
-        assert_eq!(loaded.seed(), &OLD_SEED);
-        assert_eq!(std::fs::read(layout.device_key_path()).unwrap(), OLD_SEED);
-        assert_eq!(
-            std::fs::read(layout.legacy_desk_key_path()).unwrap(),
-            OLD_SEED
-        );
-        assert!(!layout.device_key_backup_path().exists());
-        assert!(!layout.device_key_rotation_state_path().exists());
-        assert!(layout.leaf_path(&acme).exists());
-        assert!(layout.bundle_path(&acme).exists());
-        assert!(layout.high_water_path(&acme).exists());
+    fn snapshot_tree(root: &Path) -> BTreeMap<PathBuf, Vec<u8>> {
+        fn walk(root: &Path, dir: &Path, out: &mut BTreeMap<PathBuf, Vec<u8>>) {
+            for entry in std::fs::read_dir(dir).unwrap() {
+                let entry = entry.unwrap();
+                let path = entry.path();
+                let ft = entry.file_type().unwrap();
+                if ft.is_dir() {
+                    walk(root, &path, out);
+                } else {
+                    let rel = path.strip_prefix(root).unwrap().to_path_buf();
+                    out.insert(rel, std::fs::read(&path).unwrap());
+                }
+            }
+        }
+        let mut out = BTreeMap::new();
+        walk(root, root, &mut out);
+        out
     }
 
     #[test]
-    fn crash_after_device_key_write_restores_old_key_without_conflict() {
-        let (_dir, layout, acme, _beta) = setup_base();
+    fn prepared_before_device_key_write_reads_old_key_without_mutating() {
+        let (dir, layout, _acme, _beta) = setup_base();
+        write_private_atomic(&layout.device_key_backup_path(), &OLD_SEED).unwrap();
+        write_private_atomic(&layout.device_key_rotation_state_path(), b"prepared\n").unwrap();
+
+        let before = snapshot_tree(dir.path());
+        let loaded = layout.load_machine_key().unwrap().unwrap();
+        let (loaded_or_created, _) = layout.load_or_create_machine_key().unwrap();
+        let after = snapshot_tree(dir.path());
+
+        assert_eq!(loaded.seed(), &OLD_SEED);
+        assert_eq!(loaded_or_created.seed(), &OLD_SEED);
+        assert_eq!(after, before, "lockless reader must not modify any file");
+    }
+
+    #[test]
+    fn backup_without_marker_reads_old_key_without_mutating() {
+        let (dir, layout, _acme, _beta) = setup_base();
+        write_private_atomic(&layout.device_key_backup_path(), &OLD_SEED).unwrap();
+
+        let before = snapshot_tree(dir.path());
+        let loaded = layout.load_machine_key().unwrap().unwrap();
+        let after = snapshot_tree(dir.path());
+
+        assert_eq!(loaded.seed(), &OLD_SEED);
+        assert_eq!(after, before, "lockless reader must not modify any file");
+    }
+
+    #[test]
+    fn prepared_after_device_key_write_split_state_reads_old_key_without_conflict_or_mutation() {
+        let (dir, layout, _acme, _beta) = setup_base();
         write_private_atomic(&layout.device_key_backup_path(), &OLD_SEED).unwrap();
         write_private_atomic(&layout.device_key_rotation_state_path(), b"prepared\n").unwrap();
         write_private_atomic(&layout.device_key_path(), &NEW_SEED).unwrap();
-        // desk.key still holds OLD_SEED (split-brain crash window).
+        // desk.key still holds OLD_SEED (split-brain window).
 
+        let before = snapshot_tree(dir.path());
         let loaded = layout.load_machine_key().unwrap().unwrap();
+        let after = snapshot_tree(dir.path());
+
         assert_eq!(loaded.seed(), &OLD_SEED);
-        assert_eq!(std::fs::read(layout.device_key_path()).unwrap(), OLD_SEED);
-        assert_eq!(
-            std::fs::read(layout.legacy_desk_key_path()).unwrap(),
-            OLD_SEED
-        );
-        assert!(!layout.device_key_backup_path().exists());
-        assert!(!layout.device_key_rotation_state_path().exists());
-        assert!(layout.leaf_path(&acme).exists());
-        assert!(layout.high_water_path(&acme).exists());
+        assert_eq!(after, before, "lockless reader must not modify any file");
     }
 
     #[test]
-    fn crash_after_desk_key_write_before_replaced_marker_restores_old_key() {
-        let (_dir, layout, acme, _beta) = setup_base();
+    fn prepared_after_both_writes_reads_old_key_without_mutating() {
+        let (dir, layout, _acme, _beta) = setup_base();
         write_private_atomic(&layout.device_key_backup_path(), &OLD_SEED).unwrap();
         write_private_atomic(&layout.device_key_rotation_state_path(), b"prepared\n").unwrap();
         write_private_atomic(&layout.device_key_path(), &NEW_SEED).unwrap();
         write_private_atomic(&layout.legacy_desk_key_path(), &NEW_SEED).unwrap();
 
+        let before = snapshot_tree(dir.path());
         let loaded = layout.load_machine_key().unwrap().unwrap();
+        let after = snapshot_tree(dir.path());
+
         assert_eq!(loaded.seed(), &OLD_SEED);
-        assert_eq!(std::fs::read(layout.device_key_path()).unwrap(), OLD_SEED);
-        assert_eq!(
-            std::fs::read(layout.legacy_desk_key_path()).unwrap(),
-            OLD_SEED
-        );
-        assert!(!layout.device_key_backup_path().exists());
-        assert!(!layout.device_key_rotation_state_path().exists());
-        assert!(layout.leaf_path(&acme).exists());
+        assert_eq!(after, before, "lockless reader must not modify any file");
     }
 
     #[test]
-    fn crash_in_replaced_phase_keeps_new_key_and_preserves_backup_for_next_login() {
-        let (_dir, layout, acme, _beta) = setup_base();
+    fn replaced_phase_reads_new_key_without_mutating() {
+        let (dir, layout, _acme, _beta) = setup_base();
         write_private_atomic(&layout.device_key_backup_path(), &OLD_SEED).unwrap();
         write_private_atomic(&layout.device_key_rotation_state_path(), b"replaced\n").unwrap();
         write_private_atomic(&layout.device_key_path(), &NEW_SEED).unwrap();
         write_private_atomic(&layout.legacy_desk_key_path(), &NEW_SEED).unwrap();
 
+        let before = snapshot_tree(dir.path());
         let loaded = layout.load_machine_key().unwrap().unwrap();
+        let after = snapshot_tree(dir.path());
+
         assert_eq!(loaded.seed(), &NEW_SEED);
-        assert_eq!(std::fs::read(layout.device_key_path()).unwrap(), NEW_SEED);
-        assert_eq!(
-            std::fs::read(layout.legacy_desk_key_path()).unwrap(),
-            NEW_SEED
-        );
-        assert!(layout.device_key_backup_path().exists());
-        assert!(layout.device_key_rotation_state_path().exists());
-        assert!(layout.leaf_path(&acme).exists());
+        assert_ne!(loaded.seed(), &OLD_SEED);
+        assert_eq!(after, before, "lockless reader must not modify any file");
     }
 
     #[test]
-    fn crash_after_registration_before_commit_clears_team_state_keeps_lock_and_drops_backup() {
-        let (_dir, layout, acme, beta) = setup_base();
+    fn replaced_phase_with_split_names_reads_new_key_without_mutating() {
+        let (dir, layout, _acme, _beta) = setup_base();
+        write_private_atomic(&layout.device_key_backup_path(), &OLD_SEED).unwrap();
+        write_private_atomic(&layout.device_key_rotation_state_path(), b"replaced\n").unwrap();
+        write_private_atomic(&layout.device_key_path(), &NEW_SEED).unwrap();
+        // desk.key still holds OLD_SEED.
+
+        let before = snapshot_tree(dir.path());
+        let loaded = layout.load_machine_key().unwrap().unwrap();
+        let after = snapshot_tree(dir.path());
+
+        assert_eq!(loaded.seed(), &NEW_SEED);
+        assert_ne!(loaded.seed(), &OLD_SEED);
+        assert_eq!(after, before, "lockless reader must not modify any file");
+    }
+
+    #[test]
+    fn registered_and_mid_clearing_phases_read_new_key_without_mutating() {
+        let (dir, layout, acme, _beta) = setup_base();
         write_private_atomic(&layout.device_key_backup_path(), &OLD_SEED).unwrap();
         write_private_atomic(&layout.device_key_rotation_state_path(), b"registered\n").unwrap();
         write_private_atomic(&layout.device_key_path(), &NEW_SEED).unwrap();
         write_private_atomic(&layout.legacy_desk_key_path(), &NEW_SEED).unwrap();
 
+        let before_registered = snapshot_tree(dir.path());
         let loaded = layout.load_machine_key().unwrap().unwrap();
         assert_eq!(loaded.seed(), &NEW_SEED);
-        assert!(!layout.device_key_backup_path().exists());
-        assert!(!layout.device_key_rotation_state_path().exists());
-        for t in [&acme, &beta] {
-            assert!(!layout.leaf_path(t).exists());
-            assert!(!layout.bundle_path(t).exists());
-            assert!(!layout.high_water_path(t).exists());
-            assert!(
-                layout.team_dir(t).join("high_water.lock").exists(),
-                "high_water.lock must never be unlinked"
-            );
-        }
-    }
+        assert_ne!(loaded.seed(), &OLD_SEED);
+        assert_eq!(snapshot_tree(dir.path()), before_registered);
 
-    #[test]
-    fn crash_during_team_state_clearing_finishes_clearing_and_drops_backup() {
-        let (_dir, layout, acme, beta) = setup_base();
-        write_private_atomic(&layout.device_key_backup_path(), &OLD_SEED).unwrap();
-        write_private_atomic(&layout.device_key_rotation_state_path(), b"registered\n").unwrap();
-        write_private_atomic(&layout.device_key_path(), &NEW_SEED).unwrap();
-        write_private_atomic(&layout.legacy_desk_key_path(), &NEW_SEED).unwrap();
-        // Simulate partial clearing before crash.
+        // Simulate partial team-state clearing before crash.
         std::fs::remove_file(layout.leaf_path(&acme)).unwrap();
-
-        let loaded = layout.load_machine_key().unwrap().unwrap();
-        assert_eq!(loaded.seed(), &NEW_SEED);
-        assert!(!layout.device_key_backup_path().exists());
-        assert!(!layout.device_key_rotation_state_path().exists());
-        for t in [&acme, &beta] {
-            assert!(!layout.leaf_path(t).exists());
-            assert!(!layout.bundle_path(t).exists());
-            assert!(!layout.high_water_path(t).exists());
-            assert!(layout.team_dir(t).join("high_water.lock").exists());
-        }
+        let before_mid_clear = snapshot_tree(dir.path());
+        let loaded_mid = layout.load_machine_key().unwrap().unwrap();
+        assert_eq!(loaded_mid.seed(), &NEW_SEED);
+        assert_ne!(loaded_mid.seed(), &OLD_SEED);
+        assert_eq!(snapshot_tree(dir.path()), before_mid_clear);
     }
 
     #[test]
-    fn crash_after_clearing_before_backup_removal_drops_backup_and_marker() {
-        let (_dir, layout, acme, beta) = setup_base();
-        write_private_atomic(&layout.device_key_backup_path(), &OLD_SEED).unwrap();
+    fn registered_after_backup_removal_reads_new_key_without_mutating() {
+        let (dir, layout, acme, beta) = setup_base();
         write_private_atomic(&layout.device_key_rotation_state_path(), b"registered\n").unwrap();
         write_private_atomic(&layout.device_key_path(), &NEW_SEED).unwrap();
         write_private_atomic(&layout.legacy_desk_key_path(), &NEW_SEED).unwrap();
@@ -1416,12 +1353,12 @@ mod rotation_recovery_tests {
             std::fs::remove_file(layout.high_water_path(t)).unwrap();
         }
 
+        let before = snapshot_tree(dir.path());
         let loaded = layout.load_machine_key().unwrap().unwrap();
+        let after = snapshot_tree(dir.path());
+
         assert_eq!(loaded.seed(), &NEW_SEED);
-        assert!(!layout.device_key_backup_path().exists());
-        assert!(!layout.device_key_rotation_state_path().exists());
-        for t in [&acme, &beta] {
-            assert!(layout.team_dir(t).join("high_water.lock").exists());
-        }
+        assert_ne!(loaded.seed(), &OLD_SEED);
+        assert_eq!(after, before, "lockless reader must not modify any file");
     }
 }

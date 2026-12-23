@@ -383,11 +383,15 @@ the robot must be paired again.
 
 Key rotation writes a 0600 backup (`identity/device.key.bak`) and a phase marker
 (`identity/device.key.rotation`) through `prepared`, `replaced`, and `registered`
-phases. If the process crashes mid-rotation, the next machine-key load reconciles both
-key names deterministically: `prepared` restores the old key on both names and removes
-the backup; `replaced` keeps the new key on both names and leaves the backup until the
-next login registers the new key and clears team state; `registered` finishes clearing
-team `leaf.der`, `bundle`, and `high_water` before removing the backup and marker.
+phases. Lockless machine-key readers never mutate on-disk files during a pending
+rotation; instead they resolve the effective key read-only (`prepared` returns the old
+key from `device.key.bak`; `replaced` and `registered` return the new key). On-disk
+repair runs only under the credential store lock on the next `cerulion login`:
+`prepared` restores the old key on both names and removes the backup and marker;
+`replaced` keeps the new key on both names and leaves the backup until login registers
+the new key and clears team state; `registered` finishes clearing team `leaf.der`,
+`bundle`, and `high_water` (never `high_water.lock`) before removing the backup and
+marker.
 
 ## The Team & access page
 

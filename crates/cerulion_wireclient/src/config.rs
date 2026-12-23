@@ -225,8 +225,54 @@ pub fn resolve_or_create_desk_seed(path: &Path) -> ConnectResult<[u8; 32]> {
     Ok(*key.seed())
 }
 
+/// Infer the machine [`cerulion_pairing::identity::IdentityLayout`] when `path`
+/// spells `<config>/desk.key` or `<config>/identity/device.key`.
+fn layout_for_machine_key_path(
+    path: &Path,
+) -> Option<cerulion_pairing::identity::IdentityLayout> {
+    use std::ffi::OsStr;
+
+    use cerulion_pairing::identity::{
+        IdentityLayout, DEVICE_KEY_FILENAME, IDENTITY_SUBDIR, LEGACY_DESK_KEY_FILENAME,
+    };
+    let file_name = path.file_name()?;
+    if file_name == OsStr::new(LEGACY_DESK_KEY_FILENAME) {
+        let parent = path.parent().filter(|p| !p.as_os_str().is_empty())?;
+        return Some(IdentityLayout::at(parent));
+    }
+    if file_name == OsStr::new(DEVICE_KEY_FILENAME) {
+        let identity_dir = path.parent()?;
+        if identity_dir.file_name()? == OsStr::new(IDENTITY_SUBDIR) {
+            let config_dir = identity_dir
+                .parent()
+                .filter(|p| !p.as_os_str().is_empty())?;
+            return Some(IdentityLayout::at(config_dir));
+        }
+    }
+    None
+}
+
 /// Load a 32-byte raw device seed from `path` (exactly 32 bytes).
+///
+/// When `path` names a machine key inside a config directory with a pending key
+/// rotation (`identity/device.key.bak` or `identity/device.key.rotation`),
+/// reconciles the key read-only through
+/// [`cerulion_pairing::identity::IdentityLayout::load_machine_key`] so lockless
+/// readers never observe a split state or mutate rotation files.
 fn load_desk_seed(path: &Path) -> ConnectResult<[u8; 32]> {
+    if let Some(layout) = layout_for_machine_key_path(path) {
+        let identity_dir = layout.identity_dir();
+        let pending_rotation =
+            std::fs::symlink_metadata(identity_dir.join("device.key.bak")).is_ok()
+                || std::fs::symlink_metadata(identity_dir.join("device.key.rotation")).is_ok();
+        if pending_rotation {
+            match layout.load_machine_key() {
+                Ok(Some(key)) => return Ok(*key.seed()),
+                Ok(None) => {}
+                Err(e) => return Err(ConnectError::DeskKey(e.to_string())),
+            }
+        }
+    }
     cerulion_pairing::identity::read_key_file(path)
         .map(|key| *key.seed())
         .map_err(|e| ConnectError::DeskKey(e.to_string()))
@@ -860,6 +906,39 @@ mod tests {
             resolve_desk_seed(Some(&missing)),
             Err(ConnectError::DeskKey(_))
         ));
+    }
+
+    #[test]
+    fn resolve_desk_seed_reconciles_pending_rotation_read_only() {
+        let dir = tempfile::tempdir().unwrap();
+        let identity_dir = dir.path().join("identity");
+        std::fs::create_dir_all(&identity_dir).unwrap();
+        let old_seed = [0x11u8; 32];
+        let new_seed = [0x22u8; 32];
+        let device_key = identity_dir.join("device.key");
+        let desk_key = dir.path().join("desk.key");
+        let backup = identity_dir.join("device.key.bak");
+        let marker = identity_dir.join("device.key.rotation");
+
+        // Prepared split state: device.key already has new_seed while desk.key holds old_seed.
+        std::fs::write(&backup, old_seed).unwrap();
+        std::fs::write(&marker, b"prepared\n").unwrap();
+        std::fs::write(&device_key, new_seed).unwrap();
+        std::fs::write(&desk_key, old_seed).unwrap();
+
+        assert_eq!(resolve_desk_seed(Some(&device_key)).unwrap(), old_seed);
+        assert_eq!(resolve_desk_seed(Some(&desk_key)).unwrap(), old_seed);
+        assert_eq!(std::fs::read(&device_key).unwrap(), new_seed);
+        assert!(backup.exists());
+        assert!(marker.exists());
+
+        // Replaced phase: both readers observe new_seed without mutating disk.
+        std::fs::write(&desk_key, new_seed).unwrap();
+        std::fs::write(&marker, b"replaced\n").unwrap();
+        assert_eq!(resolve_desk_seed(Some(&device_key)).unwrap(), new_seed);
+        assert_eq!(resolve_desk_seed(Some(&desk_key)).unwrap(), new_seed);
+        assert!(backup.exists());
+        assert!(marker.exists());
     }
 
     /// `--account`: omitted → `None` (self-account derived later); a 64-hex value

@@ -168,6 +168,15 @@ fn read() -> CertReading {
 fn device_key(
     layout: &cerulion_pairing::identity::IdentityLayout,
 ) -> Result<Option<[u8; 32]>, String> {
+    let identity_dir = layout.identity_dir();
+    if std::fs::symlink_metadata(identity_dir.join("device.key.bak")).is_ok()
+        || std::fs::symlink_metadata(identity_dir.join("device.key.rotation")).is_ok()
+    {
+        return layout
+            .load_machine_key()
+            .map(|opt| opt.map(|k| k.public_key()))
+            .map_err(|e| e.to_string());
+    }
     let read = |path: std::path::PathBuf| -> Result<Option<[u8; 32]>, String> {
         match std::fs::symlink_metadata(&path) {
             Err(e) if e.kind() == std::io::ErrorKind::NotFound => Ok(None),
@@ -324,5 +333,24 @@ mod tests {
             "/h/.cerulion/device.cert is unusable: not base64url"
         );
         assert_eq!(decide(&CertReading::NoConfigDir, NOW).status, Status::Skip);
+    }
+
+    #[test]
+    fn device_key_reconciles_pending_rotation_read_only_without_conflict() {
+        let dir = tempfile::tempdir().unwrap();
+        let layout = cerulion_pairing::identity::IdentityLayout::at(dir.path());
+        std::fs::create_dir_all(layout.identity_dir()).unwrap();
+        let old_seed = [0x11u8; 32];
+        let new_seed = [0x22u8; 32];
+        std::fs::write(layout.identity_dir().join("device.key.bak"), old_seed).unwrap();
+        std::fs::write(layout.identity_dir().join("device.key.rotation"), b"prepared\n").unwrap();
+        std::fs::write(layout.device_key_path(), new_seed).unwrap();
+        std::fs::write(layout.legacy_desk_key_path(), old_seed).unwrap();
+
+        let expected_old = cerulion_pairing::identity::MachineKey::from_seed(old_seed).public_key();
+        assert_eq!(device_key(&layout), Ok(Some(expected_old)));
+        assert_eq!(std::fs::read(layout.device_key_path()).unwrap(), new_seed);
+        assert!(layout.identity_dir().join("device.key.bak").exists());
+        assert!(layout.identity_dir().join("device.key.rotation").exists());
     }
 }
