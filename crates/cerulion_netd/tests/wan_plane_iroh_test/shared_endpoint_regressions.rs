@@ -283,3 +283,82 @@ fn shared_endpoint_serving_discovery_lists_two_online_and_one_offline_without_lo
     assert_eq!(runs[1], expected);
     assert_eq!(runs[0], runs[1]);
 }
+
+/// A release whose undemand waits on a robot that died without closing ends
+/// soon after the outbound server drops. The robot's runtime and endpoint drop
+/// without a close, so its undemand gets no reply; without the stop allowance
+/// the drop's join waits out the 15 s round-trip bound.
+#[test]
+fn dropping_the_server_bounds_a_release_waiting_on_a_dead_robot() {
+    const DROP_BOUND: Duration = Duration::from_secs(5);
+    // The release reaches the server's worker over a local socket long before
+    // this; the drop below must find it waiting on the dead robot.
+    const SETTLE: Duration = Duration::from_millis(500);
+    let seed = unique_secret();
+    let rt = tokio::runtime::Runtime::new().unwrap();
+    let endpoint = rt.block_on(disabled_endpoint(seed));
+    let remote = RobotFixture::start("release_dead", Arc::new(claimed_paired(public_of(&seed))));
+    let manager = test_manager("release_dead_host");
+    let directory = tempfile::tempdir().unwrap();
+    let socket = directory.path().join("outbound.sock");
+    let service = OutboundServer::start(
+        socket.clone(),
+        endpoint.clone(),
+        rt.handle().clone(),
+        seed,
+        manager.clone(),
+    )
+    .unwrap();
+    let plane = IrohMirrorPlane::new_shared(
+        manager.clone(),
+        Arc::new(WanRegistry::new(
+            HashMap::from([(
+                "producer".into(),
+                WanRobot {
+                    eid: remote.eid,
+                    direct_addrs: remote.addrs.clone(),
+                },
+            )]),
+            seed,
+            RelayConfig::Disabled,
+        )),
+        socket,
+    )
+    .unwrap();
+    let topic = format!("/shared/release_dead/{}", unique_id());
+    let stop = Arc::new(AtomicBool::new(false));
+    let producer = spawn_producer(remote.manager.clone(), topic.clone(), stop.clone());
+    let key = TopicKey::new("producer", &topic);
+    plane.ensure_mirror(&key, ORACLE_SCHEMA_HASH).unwrap();
+    assert_oracle_and_gap_free(&collect_frames(&manager, &key.local_topic(), 3));
+    stop.store(true, Ordering::Relaxed);
+    producer.join().unwrap();
+
+    // The robot dies without closing its connection.
+    drop(remote);
+    let release = std::thread::spawn(move || {
+        let released = plane.release_mirror(&key);
+        drop(plane);
+        released
+    });
+    std::thread::sleep(SETTLE);
+    assert!(
+        !release.is_finished(),
+        "the release waits on the dead robot"
+    );
+
+    let started = Instant::now();
+    drop(service);
+    let stopped = started.elapsed();
+    let released = release.join().unwrap();
+    eprintln!(
+        "release_dead_robot: drop_service_ms={} released={released:?}",
+        stopped.as_millis()
+    );
+    assert!(
+        stopped < DROP_BOUND,
+        "dropping the server took {stopped:?}, over the {DROP_BOUND:?} bound"
+    );
+    let _closed = rt
+        .block_on(async { tokio::time::timeout(Duration::from_secs(20), endpoint.close()).await });
+}

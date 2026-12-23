@@ -830,7 +830,8 @@ impl SharedMirrorPlane {
 /// Its transport manager is shared with serving; other namespaces are refused.
 /// Dropping it closes its clients' sockets, cancels the mirror demands, probes
 /// and catalog and schema queries they have in flight and joins its threads. A
-/// release in flight is not cancelled: its undemand runs to its own timeout.
+/// release in flight finishes its local retirement; its undemand gets at most
+/// 1 s more, then the robot drops its tap when the connection closes.
 pub struct OutboundServer {
     running: Arc<AtomicBool>,
     /// Set on drop; every client's plane abandons its in-flight WAN call.

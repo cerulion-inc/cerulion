@@ -119,6 +119,13 @@ use crate::wan::{WanRegistry, WanRobot};
 /// [`IrohMirrorPlane::with_dial_timeout`] (tests shorten it).
 pub const DEFAULT_WAN_DIAL_TIMEOUT: Duration = Duration::from_secs(15);
 
+/// How long a release's undemand may still run once its outbound server stops.
+/// The undemand is one control round trip on an established connection, so a
+/// live robot answers within a round-trip time, well under this; a robot that
+/// died without closing never does, and the server's drop then waits at most
+/// this long for each release in flight instead of the 15 s dial timeout.
+const RELEASE_STOP_ALLOWANCE: Duration = Duration::from_secs(1);
+
 enum PlaneRuntime {
     Owned(Runtime),
     Shared(Handle),
@@ -1701,6 +1708,31 @@ impl IrohMirrorPlane {
         }
     }
 
+    /// [`Self::undemand_topic`], held to [`RELEASE_STOP_ALLOWANCE`] once the
+    /// owning outbound server stops: an undemand that can still finish gets that
+    /// long, and `None` means it was dropped mid round trip. A plane with no
+    /// owner waits for the undemand's own bound.
+    async fn undemand_until_owner_stops(
+        &self,
+        robot_conn: &mut RobotConn,
+        topic: &str,
+    ) -> Option<Result<(), String>> {
+        let Some(mut stop) = self.owner_stop.clone() else {
+            return Some(self.undemand_topic(robot_conn, topic).await);
+        };
+        let undemand = self.undemand_topic(robot_conn, topic);
+        tokio::pin!(undemand);
+        tokio::select! {
+            biased;
+            result = &mut undemand => return Some(result),
+            // A dropped sender also starts the allowance: the server is gone.
+            _ = stop.wait_for(|stopping| *stopping) => {}
+        }
+        tokio::time::timeout(RELEASE_STOP_ALLOWANCE, undemand)
+            .await
+            .ok()
+    }
+
     /// Check a pinned demand without waiting behind another WAN operation.
     /// A busy state is an error, never evidence that its reader is absent.
     pub fn has_reader(&self, key: &TopicKey) -> Result<bool, String> {
@@ -1853,12 +1885,27 @@ impl IrohMirrorPlane {
             .robots
             .get_mut(&(key.robot.clone(), key.observer))
             .expect("connection present (checked above)");
-        if let Err(e) = self.undemand_topic(robot_conn, &key.topic).await {
-            tracing::warn!(
+        match self
+            .undemand_until_owner_stops(robot_conn, &key.topic)
+            .await
+        {
+            Some(Ok(())) => {}
+            Some(Err(e)) => tracing::warn!(
                 robot = %key.robot, topic = %key.topic, error = %e,
                 "cerulion-netd: iroh undemand failed (the robot may drop its tap on connection \
                  close) — continuing teardown"
-            );
+            ),
+            None => {
+                // The abandoned round trip leaves the control framing desynced.
+                robot_conn.control_poisoned = true;
+                tracing::info!(
+                    robot = %key.robot,
+                    topic = %key.topic,
+                    allowance_ms = RELEASE_STOP_ALLOWANCE.as_millis() as u64,
+                    "cerulion-netd: outbound undemand abandoned by shutdown; \
+                     the robot drops its tap when the connection closes"
+                );
+            }
         }
         if robot_conn.readers.is_empty() {
             let _ = robot_conn.control_send.finish();

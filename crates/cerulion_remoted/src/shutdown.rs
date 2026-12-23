@@ -185,10 +185,11 @@ const STAGE_ALLOWANCE: Duration = Duration::from_secs(18);
 /// The share for the endpoint close, and its bound: iroh waits for each peer
 /// to acknowledge the close, about 3 s with the default transport parameters
 /// and longer on a path with a long round-trip time, and a peer that died
-/// without closing its connection never does. The entry stops waiting at this
-/// allowance, logs a warning and returns. The close continues on a task of its
-/// own while the host's runtime runs. The daemon's runtime ends it at exit, and
-/// a second warning then says the close did not finish.
+/// without closing its connection never does. The entry drives the close
+/// itself up to this allowance, so the close is sent before it returns, then
+/// logs a warning and hands the same close to a task of its own, which runs
+/// while the host's runtime does. The daemon's runtime ends it at exit, and a
+/// second warning then says the close did not finish.
 pub(crate) const ENDPOINT_CLOSE_ALLOWANCE: Duration = Duration::from_secs(3);
 
 /// The nominal share for thread scheduling and the runtime teardown of the

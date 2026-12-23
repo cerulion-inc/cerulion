@@ -473,6 +473,10 @@ async fn shared_endpoint_outbound_saturation_does_not_delay_estop_delivery() {
     )
     .await
     .expect("inbound e-stop delivered during outbound saturation");
+    eprintln!(
+        "estop_outbound_saturation: estop_delay_us={}",
+        started.elapsed().as_micros()
+    );
     assert!(started.elapsed() < ESTOP_CEILING);
     assert_eq!(engaged["engaged"], true);
     assert_eq!(

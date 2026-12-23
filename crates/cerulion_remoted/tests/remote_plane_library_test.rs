@@ -1114,3 +1114,83 @@ async fn an_estop_reply_in_flight_at_the_outbound_cancel_reaches_the_open_connec
     drop(peer);
     bounded("desk close", desk.close()).await;
 }
+
+/// A daemon that drops its runtime the moment the serve returns, as the binary
+/// does, still closes its open connections: the desk's served connection,
+/// open through the stop, ends with the daemon's CONNECTION_CLOSE, not a
+/// timeout. The daemon and the desk run on runtimes of their own, so dropping
+/// the daemon's leaves the desk to observe the close.
+#[test]
+fn a_daemon_that_drops_its_runtime_after_the_serve_still_closes_its_connections() {
+    const STEP: Duration = Duration::from_secs(20);
+    let root = tempfile::tempdir().unwrap();
+    provision(root.path(), public(ROBOT_SEED));
+    let daemon = tokio::runtime::Builder::new_multi_thread()
+        .worker_threads(2)
+        .enable_all()
+        .build()
+        .unwrap();
+    let desk_runtime = tokio::runtime::Builder::new_multi_thread()
+        .worker_threads(2)
+        .enable_all()
+        .build()
+        .unwrap();
+    let manager = isolated_manager();
+    let bound = daemon.block_on(async {
+        RemotedConfig::from_state_root(root.path(), RelayConfig::Disabled, false)
+            .daemon_plane()
+            .with_transport(manager.clone())
+            .bind_bounded(&MemoryKeys::new(ROBOT_SEED))
+            .await
+            .unwrap()
+    });
+    let address = loopback_addr(bound.endpoint_id(), &bound.bound_sockets());
+    let (stop, stopped) = oneshot::channel::<()>();
+    let serving = daemon.spawn(bound.serve(async move {
+        let _ = stopped.await;
+    }));
+
+    // A served wire connection the desk keeps open through the stop.
+    let desk = desk_runtime.block_on(disabled_endpoint([DESK_SEED; 32]));
+    let (closed_tx, closed) = std::sync::mpsc::channel();
+    desk_runtime.block_on(async {
+        let connection = bounded("dial wire", dial(&desk, address, alpn::WIRE))
+            .await
+            .expect("wire dial");
+        let (mut send, mut recv) = bounded("open control", open_frame_stream(&connection))
+            .await
+            .expect("control stream");
+        let bytes = serde_json::to_vec(&WireRequest::Catalog).unwrap();
+        bounded("send request", write_frame(&mut send, &bytes))
+            .await
+            .unwrap();
+        bounded("read reply", read_frame(&mut recv, DEFAULT_MAX_FRAME_LEN))
+            .await
+            .expect("the daemon served the connection");
+        tokio::spawn(async move {
+            let _streams = (send, recv);
+            let _ = closed_tx.send(connection.closed().await);
+        });
+    });
+
+    let started = Instant::now();
+    let _ = stop.send(());
+    daemon
+        .block_on(serving)
+        .expect("serve task joins")
+        .expect("serve returns Ok");
+    let served_ms = started.elapsed().as_millis();
+    drop(daemon);
+    let reason = closed
+        .recv_timeout(STEP)
+        .expect("the desk observes the end of its connection");
+    let finished_in_time = served_ms < 3_000;
+    eprintln!(
+        "daemon_runtime_drop_close: served_ms={served_ms} close_finished_in_time={finished_in_time} reason={reason:?}"
+    );
+    assert!(
+        matches!(reason, cerulion_link::ConnectionError::ApplicationClosed(_)),
+        "the desk saw {reason:?}, not the daemon's CONNECTION_CLOSE"
+    );
+    desk_runtime.block_on(async { bounded("desk close", desk.close()).await });
+}
