@@ -201,14 +201,26 @@ fn read_identity_locked(
         login::read_login_state(&home.join("auth.json"), open).map_err(SnapshotError::Auth)?;
     let account =
         identity_cache::pairing_account_id(&auth_account_id).map_err(|_| SnapshotError::Account)?;
-    let seed: [u8; 32] = read_regular_bounded(
-        &cerulion_pairing::identity::IdentityLayout::at(home).machine_key_read_path(),
-        32,
-        open,
-    )
-    .map_err(SnapshotError::Key)?
-    .try_into()
-    .map_err(|_| SnapshotError::KeySize)?;
+    let layout = cerulion_pairing::identity::IdentityLayout::at(home);
+    let identity_dir = layout.identity_dir();
+    let pending_rotation =
+        std::fs::symlink_metadata(identity_dir.join("device.key.bak")).is_ok()
+            || std::fs::symlink_metadata(identity_dir.join("device.key.rotation")).is_ok();
+    let seed: [u8; 32] = if pending_rotation {
+        match layout.load_machine_key() {
+            Ok(Some(key)) => *key.seed(),
+            Ok(None) => return Err(SnapshotError::Key(LoginProblem::Missing)),
+            Err(cerulion_pairing::PairingError::MachineKeyMalformed { .. }) => {
+                return Err(SnapshotError::KeySize);
+            }
+            Err(_) => return Err(SnapshotError::Key(LoginProblem::Unreadable)),
+        }
+    } else {
+        read_regular_bounded(&layout.machine_key_read_path(), 32, open)
+            .map_err(SnapshotError::Key)?
+            .try_into()
+            .map_err(|_| SnapshotError::KeySize)?
+    };
     let device_key = DeviceIdentity::from_seed(&seed).public_key();
     Ok(LocalIdentity {
         auth_account_id,

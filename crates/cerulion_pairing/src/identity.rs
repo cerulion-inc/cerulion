@@ -253,7 +253,23 @@ impl IdentityLayout {
     /// [`PairingError::MachineKeyConflict`], [`PairingError::MachineKeyMalformed`]
     /// or [`PairingError::IdentityIo`].
     pub fn load_or_create_machine_key(&self) -> Result<(MachineKey, KeyOrigin), PairingError> {
-        if let Some(found) = self.load_existing()? {
+        match self.resolve_pending_rotation_read_only()? {
+            PendingRotationRead::Resolved(Some(key)) => {
+                return Ok((key, KeyOrigin::Existing));
+            }
+            PendingRotationRead::Resolved(None) => {
+                return Err(io_err(
+                    "creating machine key during pending rotation",
+                    &self.device_key_rotation_state_path(),
+                    std::io::Error::new(
+                        ErrorKind::NotFound,
+                        "pending machine key rotation has no readable key file",
+                    ),
+                ));
+            }
+            PendingRotationRead::NoPendingRotation => {}
+        }
+        if let Some(found) = self.load_existing_without_rotation()? {
             return Ok(found);
         }
         create_secret_dir(&self.identity_dir())?;
@@ -273,19 +289,17 @@ impl IdentityLayout {
     ///
     /// As [`IdentityLayout::load_or_create_machine_key`].
     pub fn load_machine_key(&self) -> Result<Option<MachineKey>, PairingError> {
-        Ok(self.load_existing()?.map(|(k, _)| k))
+        match self.resolve_pending_rotation_read_only()? {
+            PendingRotationRead::Resolved(opt) => Ok(opt),
+            PendingRotationRead::NoPendingRotation => {
+                Ok(self.load_existing_without_rotation()?.map(|(k, _)| k))
+            }
+        }
     }
 
-    /// The shared read path: when an in-flight machine-key rotation is present,
-    /// compute the key read-only without mutating any file on disk; otherwise
-    /// reconcile canonical and legacy, returning `None` when neither exists.
-    fn load_existing(&self) -> Result<Option<(MachineKey, KeyOrigin)>, PairingError> {
-        match self.resolve_pending_rotation_read_only()? {
-            PendingRotationRead::Resolved(opt) => {
-                return Ok(opt.map(|key| (key, KeyOrigin::Existing)));
-            }
-            PendingRotationRead::NoPendingRotation => {}
-        }
+    /// The shared read path when no machine-key rotation is pending: reconcile
+    /// canonical and legacy, returning `None` when neither exists.
+    fn load_existing_without_rotation(&self) -> Result<Option<(MachineKey, KeyOrigin)>, PairingError> {
         let canonical = self.device_key_path();
         let legacy = self.legacy_desk_key_path();
         let canonical_key = read_key_file_if_present(&canonical)?;
@@ -1360,5 +1374,29 @@ mod rotation_recovery_tests {
         assert_eq!(loaded.seed(), &NEW_SEED);
         assert_ne!(loaded.seed(), &OLD_SEED);
         assert_eq!(after, before, "lockless reader must not modify any file");
+    }
+
+    #[test]
+    fn load_or_create_machine_key_refuses_creation_when_pending_rotation_has_no_keys() {
+        let dir = tempfile::tempdir().unwrap();
+        let layout = IdentityLayout::at(dir.path());
+        create_secret_dir(&layout.identity_dir()).unwrap();
+        write_private_atomic(&layout.device_key_rotation_state_path(), b"replaced\n").unwrap();
+
+        let before = snapshot_tree(dir.path());
+        assert_eq!(layout.load_machine_key().unwrap(), None);
+        let err = layout
+            .load_or_create_machine_key()
+            .expect_err("must not create a fresh key during pending rotation");
+        assert!(
+            err.to_string()
+                .contains("creating machine key during pending rotation"),
+            "unexpected error: {err}"
+        );
+        let after = snapshot_tree(dir.path());
+        assert_eq!(
+            after, before,
+            "refused creation during pending rotation must not mutate disk"
+        );
     }
 }

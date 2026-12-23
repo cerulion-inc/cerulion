@@ -389,6 +389,16 @@ pub fn machine_key_read_path() -> Option<PathBuf> {
     identity_layout().map(|layout| layout.machine_key_read_path())
 }
 
+/// Whether `layout` has an in-flight or interrupted machine-key rotation
+/// (`identity/device.key.bak` or `identity/device.key.rotation`).
+pub(crate) fn has_pending_key_rotation(
+    layout: &cerulion_pairing::identity::IdentityLayout,
+) -> bool {
+    let identity_dir = layout.identity_dir();
+    std::fs::symlink_metadata(identity_dir.join("device.key.bak")).is_ok()
+        || std::fs::symlink_metadata(identity_dir.join("device.key.rotation")).is_ok()
+}
+
 /// The current Unix time in nanoseconds (saturating; monotone-enough for TTL
 /// comparisons).
 pub fn now_unix_ns() -> u64 {

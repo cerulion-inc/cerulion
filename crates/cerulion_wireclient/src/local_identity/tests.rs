@@ -120,3 +120,36 @@ fn session_presence_distinguishes_empty_logout_from_expired_credentials() {
         Some(SnapshotError::Auth(LoginProblem::Malformed))
     );
 }
+
+#[test]
+fn locked_identity_reader_reconciles_pending_rotation_read_only() {
+    let dir = fixture();
+    let lock = dir.path().join("auth.lock");
+    let open = |path: &Path| File::open(path);
+    let identity_dir = dir.path().join("identity");
+    std::fs::create_dir_all(&identity_dir).unwrap();
+    let new_seed = [0x99u8; 32];
+
+    // Crash mid-prepared: device.key already holds the uncommitted new key while
+    // desk.key and device.key.bak hold the old SEED.
+    std::fs::write(identity_dir.join("device.key.bak"), SEED).unwrap();
+    std::fs::write(identity_dir.join("device.key.rotation"), b"prepared\n").unwrap();
+    std::fs::write(identity_dir.join("device.key"), new_seed).unwrap();
+
+    let during_prepared = load_identity(dir.path(), &lock, &open).unwrap();
+    assert_eq!(during_prepared.seed(), &SEED);
+    assert_eq!(
+        std::fs::read(identity_dir.join("device.key")).unwrap(),
+        new_seed
+    );
+    assert!(identity_dir.join("device.key.bak").exists());
+    assert!(identity_dir.join("device.key.rotation").exists());
+
+    // Once replaced, the reader observes new_seed without mutating disk.
+    std::fs::write(dir.path().join("desk.key"), new_seed).unwrap();
+    std::fs::write(identity_dir.join("device.key.rotation"), b"replaced\n").unwrap();
+    let during_replaced = load_identity(dir.path(), &lock, &open).unwrap();
+    assert_eq!(during_replaced.seed(), &new_seed);
+    assert!(identity_dir.join("device.key.bak").exists());
+    assert!(identity_dir.join("device.key.rotation").exists());
+}

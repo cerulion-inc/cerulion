@@ -75,13 +75,22 @@ fn load_locked(dir: &Path, auth_path: &Path) -> CliResult<OwnerCertificatePresen
         .state()
         .filter(|state| state.logged_in_ever)
         .ok_or_else(|| invalid("no current login is stored"))?;
-    let seed: [u8; 32] = read_bounded(
-        &cerulion_pairing::identity::IdentityLayout::at(dir).machine_key_read_path(),
-        32,
-    )
-    .map_err(|_| invalid("the login device key could not be read"))?
-    .try_into()
-    .map_err(|_| invalid("the login device key is not exactly 32 bytes"))?;
+    let layout = cerulion_pairing::identity::IdentityLayout::at(dir);
+    let seed: [u8; 32] = if auth::has_pending_key_rotation(&layout) {
+        match layout.load_machine_key() {
+            Ok(Some(key)) => *key.seed(),
+            Ok(None) => return Err(invalid("the login device key could not be read")),
+            Err(cerulion_pairing::PairingError::MachineKeyMalformed { .. }) => {
+                return Err(invalid("the login device key is not exactly 32 bytes"));
+            }
+            Err(_) => return Err(invalid("the login device key could not be read")),
+        }
+    } else {
+        read_bounded(&layout.machine_key_read_path(), 32)
+            .map_err(|_| invalid("the login device key could not be read"))?
+            .try_into()
+            .map_err(|_| invalid("the login device key is not exactly 32 bytes"))?
+    };
     let key = PublicKey(
         ed25519_dalek::SigningKey::from_bytes(&seed)
             .verifying_key()

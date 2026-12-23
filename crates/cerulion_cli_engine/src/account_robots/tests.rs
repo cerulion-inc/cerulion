@@ -435,3 +435,36 @@ fn daemon_snapshot_refuses_changed_login_key_expiry_and_partial_proof() {
     let completed = auth::with_store_lock(&auth_path, || Ok(directory.daemon_snapshot())).unwrap();
     assert!(completed.is_ok());
 }
+
+#[test]
+#[serial]
+fn snapshot_reconciles_mid_prepared_rotation_without_mutating_disk() {
+    let temp = tempfile::tempdir().unwrap();
+    let _home = EnvGuard::home(temp.path());
+    let auth_path = temp.path().join("auth.json");
+    let state = login_state(URL_SAFE_NO_PAD.encode(OWNER.0));
+    auth::write_to(&auth_path, &state).unwrap();
+
+    let old_seed = [0x31u8; 32];
+    let new_seed = [0x99u8; 32];
+    let identity_dir = temp.path().join("identity");
+    std::fs::create_dir_all(&identity_dir).unwrap();
+    std::fs::write(temp.path().join("desk.key"), old_seed).unwrap();
+    std::fs::write(identity_dir.join("device.key.bak"), old_seed).unwrap();
+    std::fs::write(identity_dir.join("device.key.rotation"), b"prepared\n").unwrap();
+    std::fs::write(identity_dir.join("device.key"), new_seed).unwrap();
+
+    let snap = snapshot(&auth_path).unwrap();
+    let expected_old = PublicKey(
+        ed25519_dalek::SigningKey::from_bytes(&old_seed)
+            .verifying_key()
+            .to_bytes(),
+    );
+    assert_eq!(snap.key, expected_old);
+    assert_eq!(
+        std::fs::read(identity_dir.join("device.key")).unwrap(),
+        new_seed
+    );
+    assert!(identity_dir.join("device.key.bak").exists());
+    assert!(identity_dir.join("device.key.rotation").exists());
+}

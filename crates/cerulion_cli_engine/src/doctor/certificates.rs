@@ -168,10 +168,7 @@ fn read() -> CertReading {
 fn device_key(
     layout: &cerulion_pairing::identity::IdentityLayout,
 ) -> Result<Option<[u8; 32]>, String> {
-    let identity_dir = layout.identity_dir();
-    if std::fs::symlink_metadata(identity_dir.join("device.key.bak")).is_ok()
-        || std::fs::symlink_metadata(identity_dir.join("device.key.rotation")).is_ok()
-    {
+    if crate::auth::has_pending_key_rotation(layout) {
         return layout
             .load_machine_key()
             .map(|opt| opt.map(|k| k.public_key()))
