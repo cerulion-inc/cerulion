@@ -1975,9 +1975,13 @@ jobs:
           if-no-files-found: ignore
 
   period-park-x86-tests:
-    name: Period park (x86_64 Linux, tests)
+    name: Period park (x86_64 Linux, tests ${{ matrix.shard }}/2)
     runs-on: ubuntu-latest
     needs: [changes]
+    strategy:
+      fail-fast: false
+      matrix:
+        shard: [0, 1]
     if: ${{ !cancelled() }}
     timeout-minutes: 35
     env:
@@ -2006,7 +2010,74 @@ jobs:
         if: contains(fromJSON(needs.changes.outputs.pkgs), 'rmw_cerulion')
         env:
           CERULION_RMW_EXPECT_BINDINGS: vendored
-        run: cargo test --timings -p rmw_cerulion --features period-park -- --test-threads=1
+        run: |
+          set -euo pipefail
+          # Two legs split the serial suites. Each leg keeps --test-threads=1.
+          # Shard 0: lib, bins, doctests, and the three slowest cross-process suites.
+          # Shard 1: every other integration test.
+          if [ "${{ matrix.shard }}" = 0 ]; then
+            cargo test --timings -p rmw_cerulion --features period-park --lib --bins -- --test-threads=1
+            cargo test --timings -p rmw_cerulion --features period-park --doc -- --test-threads=1
+            cargo test --timings -p rmw_cerulion --features period-park \
+              --test rmw_matched_count_test \
+              --test rmw_replay_mt_xproc_test \
+              --test rmw_flashback_xproc_test \
+              -- --test-threads=1
+          else
+            cargo test --timings -p rmw_cerulion --features period-park \
+              --test borrow_seal_bridge_test \
+              --test bridge_test \
+              --test canonical_element_body_test \
+              --test cpp_bridge_test \
+              --test forged_take_bridge_test \
+              --test rclpy_xproc_test \
+              --test rmw_absent_export_table_test \
+              --test rmw_adopt_take_linux_test \
+              --test rmw_adopt_take_test \
+              --test rmw_adopt_zero_alloc_test \
+              --test rmw_borrow_publish_test \
+              --test rmw_borrow_window_linux_test \
+              --test rmw_borrow_zero_alloc_test \
+              --test rmw_canonical_names_test \
+              --test rmw_count_publishers_alloc_test \
+              --test rmw_cpp_bridge_refusal_test \
+              --test rmw_cpp_bypass_warn_test \
+              --test rmw_e2e_test \
+              --test rmw_endpoint_info_test \
+              --test rmw_era_guard_test \
+              --test rmw_graph_xproc_test \
+              --test rmw_heaphook_counter_log_test \
+              --test rmw_leak_at_destroy_registry_test \
+              --test rmw_loan_refusal_latch_test \
+              --test rmw_loaned_take_safety_test \
+              --test rmw_open_file_limit_test \
+              --test rmw_parameter_events_slots_test \
+              --test rmw_period_park_switch_alloc_test \
+              --test rmw_period_park_switch_warn_test \
+              --test rmw_publish_reject_test \
+              --test rmw_publisher_gid_test \
+              --test rmw_replay_edges_test \
+              --test rmw_replay_edit_xproc_test \
+              --test rmw_replay_rclcpp_mixer_test \
+              --test rmw_replay_rclcpp_probe_test \
+              --test rmw_replay_rclpy_probe_test \
+              --test rmw_replay_refusal_test \
+              --test rmw_replay_token_test \
+              --test rmw_schema_mismatch_test \
+              --test rmw_service_endpoint_info_test \
+              --test rmw_shadow_take_test \
+              --test rmw_slice_ceiling_e2e_test \
+              --test rmw_topic_open_order_test \
+              --test rmw_transient_local_ceiling_test \
+              --test rmw_vendored_gate_named_runtime_test \
+              --test rmw_vendored_gate_unnamed_runtime_test \
+              --test rmw_wait_event_test \
+              --test rmw_wait_pingpong_discriminator_test \
+              --test rmw_wait_spin_test \
+              --test rosidl_buffer_downgrade_test \
+              --test rosidl_buffer_warn_test \
+              -- --test-threads=1
+          fi
       - name: selection marker, rmw_cerulion
         if: ${{ !contains(fromJSON(needs.changes.outputs.pkgs), 'rmw_cerulion') }}
         env:
