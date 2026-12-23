@@ -1371,7 +1371,17 @@ jobs:
           echo "ANDROID_NDK_ROOT=$ANDROID_HOME/ndk/27.2.12479018" >> "$GITHUB_ENV"
 
       - name: Install cargo-ndk
-        run: cargo install cargo-ndk --locked --version 4.1.2
+        run: |
+          case "$(uname -m)" in
+            x86_64) triple=x86_64-unknown-linux-gnu; sha=9451622c4567e8abb2c8005001855e32901c0b716ccdd3a173a4375fd03426e1 ;;
+            aarch64|arm64) triple=aarch64-unknown-linux-gnu; sha=87ff3bf1fa9dfe630b4037f3ce90b3ab9af90477b8dfc772208e466cbcaa4e57 ;;
+            *) echo "::error::no prebuilt cargo-ndk for $(uname -m)"; exit 1 ;;
+          esac
+          curl -fsSL --retry 3 -o "$RUNNER_TEMP/cargo-ndk.tgz" "https://github.com/bbqsrc/cargo-ndk/releases/download/v4.1.2/cargo-ndk-$triple-v4.1.2.tgz"
+          echo "$sha  $RUNNER_TEMP/cargo-ndk.tgz" | sha256sum -c -
+          mkdir -p "$HOME/.cargo/bin"
+          tar -xzf "$RUNNER_TEMP/cargo-ndk.tgz" -C "$HOME/.cargo/bin" --strip-components=1
+          cargo ndk --version
 
       - name: Cache cargo (restore)
         id: cache-restore-1
@@ -5172,12 +5182,29 @@ jobs:
           key: cargo-crates-Linux-${{ github.ref == 'refs/heads/main' && 'main' || 'pr' }}-${{ hashFiles('Cargo.lock') }}
           restore-keys: |
             cargo-Linux-main-
+      # The fixture build writes its own target dir in the background while the
+      # lib tests run; the join step moves the four cdylibs into target/debug,
+      # where the integration tests load them, and fails if the build failed.
+      - name: Build the Android runtime test fixture (background)
+        if: contains(fromJSON(needs.changes.outputs.pkgs), 'cerulion_android')
+        run: |
+          mkdir -p "$RUNNER_TEMP/android-fixture"
+          (CARGO_TARGET_DIR="$RUNNER_TEMP/android-fixture" cargo build --timings -p test_node_macro_period_cdylib -p test_node_macro_external_cdylib -p test_node_hang_cdylib -p test_node_failing_cdylib > "$RUNNER_TEMP/android-fixture.log" 2>&1; echo "$?" > "$RUNNER_TEMP/android-fixture.status") & disown
+          echo "fixture build started in background"
       - name: cerulion_android host tests
         if: contains(fromJSON(needs.changes.outputs.pkgs), 'cerulion_android')
         run: cargo test --timings -p cerulion_android --lib -- --test-threads=1
-      - name: Build the Android runtime test fixture
+      - name: Build the Android runtime test fixture (join)
         if: contains(fromJSON(needs.changes.outputs.pkgs), 'cerulion_android')
-        run: cargo build --timings -p test_node_macro_period_cdylib -p test_node_macro_external_cdylib -p test_node_hang_cdylib -p test_node_failing_cdylib
+        run: |
+          while [ ! -f "$RUNNER_TEMP/android-fixture.status" ]; do sleep 2; done
+          cat "$RUNNER_TEMP/android-fixture.log"
+          status=$(cat "$RUNNER_TEMP/android-fixture.status")
+          [ "$status" = 0 ] || { echo "::error::fixture build failed with status $status"; exit "$status"; }
+          mkdir -p target/debug
+          for lib in libtest_node_macro_period_cdylib libtest_node_macro_external_cdylib libtest_node_hang_cdylib libtest_node_failing_cdylib; do
+            cp -v "$RUNNER_TEMP/android-fixture/debug/$lib.so" target/debug/
+          done
       - name: cerulion_android embedded runtime integration tests (serial)
         if: contains(fromJSON(needs.changes.outputs.pkgs), 'cerulion_android')
         run: cargo test --timings -p cerulion_android --test embedded_runtime_test -- --test-threads=1
@@ -5274,7 +5301,7 @@ jobs:
         if: always()
         timeout-minutes: 2
         run: |
-          for dir in target; do
+          for dir in target "$RUNNER_TEMP/android-fixture"; do
             if [ -d "$dir/cargo-timings" ]; then rm -f "$dir/cargo-timings/cargo-timing.html" || true; if ! { mkdir -p "$RUNNER_TEMP/cargo-timings/$dir" && mv "$dir/cargo-timings" "$RUNNER_TEMP/cargo-timings/$dir/"; }; then echo "::warning::$dir/cargo-timings could not be moved, so it is deleted"; rm -rf "$dir/cargo-timings"; fi; fi
           done
       - name: Upload the cargo timing reports
