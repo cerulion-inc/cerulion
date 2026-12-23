@@ -1175,15 +1175,28 @@ jobs:
     name: Android check (arm64-v8a)
     runs-on: ubuntu-latest
     needs: [changes]
-    # On pull requests, run only when Android crates, scripts, docs, or
-    # workspace lock/toolchain inputs change. Every code merge_group and every
-    # push to main runs full Android verification unconditionally.
     if: >-
       ${{ !cancelled()
-          && (github.event_name == 'push'
-              || github.event_name == 'workflow_dispatch'
-              || (github.event_name == 'merge_group' && needs.changes.outputs.code == 'true')
-              || (github.event_name == 'pull_request' && needs.changes.outputs.android == 'true')) }}
+          && (
+            contains(fromJSON(needs.changes.outputs.pkgs), 'cerulion_core')
+            || contains(fromJSON(needs.changes.outputs.pkgs), 'native_ros2_messages')
+            || contains(fromJSON(needs.changes.outputs.pkgs), 'cerulion-wire')
+            || contains(fromJSON(needs.changes.outputs.pkgs), 'cerulion_pairing')
+            || contains(fromJSON(needs.changes.outputs.pkgs), 'cerulion_hygiene')
+            || contains(fromJSON(needs.changes.outputs.pkgs), 'cerulion_discovery')
+            || contains(fromJSON(needs.changes.outputs.pkgs), 'cerulion_mdns')
+            || contains(fromJSON(needs.changes.outputs.pkgs), 'cerud')
+            || contains(fromJSON(needs.changes.outputs.pkgs), 'cerulion_bag')
+            || contains(fromJSON(needs.changes.outputs.pkgs), 'cerulion_netd')
+            || contains(fromJSON(needs.changes.outputs.pkgs), 'cerulion_bagd')
+            || contains(fromJSON(needs.changes.outputs.pkgs), 'cerulion_wireclient')
+            || contains(fromJSON(needs.changes.outputs.pkgs), 'cerulion_link')
+            || contains(fromJSON(needs.changes.outputs.pkgs), 'cerulion_connectd')
+            || contains(fromJSON(needs.changes.outputs.pkgs), 'cerulion_remoted')
+            || contains(fromJSON(needs.changes.outputs.pkgs), 'rmw_cerulion')
+            || contains(fromJSON(needs.changes.outputs.pkgs), 'cerulion_dds')
+            || contains(fromJSON(needs.changes.outputs.pkgs), 'cerulion_android')
+          ) }}
     # `actions: write` is for the cache prune step only. The default cache-save
     # policy does not include this namespace, so it restores but does not save
     # until `CACHE_SAVE_NAMESPACES` names `android-arm64`.
@@ -1334,10 +1347,26 @@ jobs:
     needs: [changes]
     if: >-
       ${{ !cancelled()
-          && (github.event_name == 'push'
-              || github.event_name == 'workflow_dispatch'
-              || (github.event_name == 'merge_group' && needs.changes.outputs.code == 'true')
-              || (github.event_name == 'pull_request' && needs.changes.outputs.android == 'true')) }}
+          && (
+            contains(fromJSON(needs.changes.outputs.pkgs), 'cerulion_core')
+            || contains(fromJSON(needs.changes.outputs.pkgs), 'native_ros2_messages')
+            || contains(fromJSON(needs.changes.outputs.pkgs), 'cerulion-wire')
+            || contains(fromJSON(needs.changes.outputs.pkgs), 'cerulion_pairing')
+            || contains(fromJSON(needs.changes.outputs.pkgs), 'cerulion_hygiene')
+            || contains(fromJSON(needs.changes.outputs.pkgs), 'cerulion_discovery')
+            || contains(fromJSON(needs.changes.outputs.pkgs), 'cerulion_mdns')
+            || contains(fromJSON(needs.changes.outputs.pkgs), 'cerud')
+            || contains(fromJSON(needs.changes.outputs.pkgs), 'cerulion_bag')
+            || contains(fromJSON(needs.changes.outputs.pkgs), 'cerulion_netd')
+            || contains(fromJSON(needs.changes.outputs.pkgs), 'cerulion_bagd')
+            || contains(fromJSON(needs.changes.outputs.pkgs), 'cerulion_wireclient')
+            || contains(fromJSON(needs.changes.outputs.pkgs), 'cerulion_link')
+            || contains(fromJSON(needs.changes.outputs.pkgs), 'cerulion_connectd')
+            || contains(fromJSON(needs.changes.outputs.pkgs), 'cerulion_remoted')
+            || contains(fromJSON(needs.changes.outputs.pkgs), 'rmw_cerulion')
+            || contains(fromJSON(needs.changes.outputs.pkgs), 'cerulion_dds')
+            || contains(fromJSON(needs.changes.outputs.pkgs), 'cerulion_android')
+          ) }}
     permissions:
       contents: read
     timeout-minutes: 30

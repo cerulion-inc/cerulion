@@ -526,19 +526,6 @@ classify_python_macos() {
         printf 'python_macos=true\nreason=switch:%s\n' "$switch"
         return 0
     fi
-    if [ "$event" = "pull_request" ]; then
-        while IFS= read -r path; do
-            [ -n "$path" ] || continue
-            case "$path" in
-                crates/cerulion_py|crates/cerulion_py/*|docs/python.md)
-                    printf 'python_macos=true\nreason=pr-direct:%s\n' "$path"
-                    return 0
-                    ;;
-            esac
-        done <<< "$input"
-        printf 'python_macos=false\nreason=pr-deferred-to-merge-group\n'
-        return 0
-    fi
     if [ "$event" = "merge_group" ] && [ -z "${input//[[:space:]]/}" ]; then
         printf 'python_macos=true\nreason=event:merge_group-empty\n'
         return 0
@@ -937,8 +924,8 @@ workflow_dispatch;;crates/cerulion_viz/bin/cerulion_vizd/src/main.rs|true
 pull_request;off;crates/cerulion_viz/bin/cerulion_vizd/src/main.rs|true
 pull_request;on;crates/cerulion_py/src/lib.rs|true
 pull_request;on;docs/python.md|true
-pull_request;on;crates/cerulion_core/src/wire.rs|false
-pull_request;on;.github/workflows/ci.yml|false
+pull_request;on;crates/cerulion_core/src/wire.rs|true
+pull_request;on;.github/workflows/ci.yml|true
 pull_request;on;crates/cerulion_viz/bin/cerulion_vizd/src/main.rs|false
 pull_request;on;docs/user-api.md|false
 pull_request;on;harness/install.sh|false
