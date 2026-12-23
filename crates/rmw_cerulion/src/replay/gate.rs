@@ -185,8 +185,8 @@ fn match_shared_lane_takes<'a>(
     let mut last_wait_of_thread: HashMap<u32, usize> = HashMap::new();
     let mut wp = 0usize;
 
-    // (thread, entity) pairs taken since the thread's latest wait on this lane.
-    let mut took_since_wait: HashSet<(u32, EntityId)> = HashSet::new();
+    // Per thread, the entities it took since its latest wait on this lane.
+    let mut took_since_wait: HashMap<u32, HashSet<EntityId>> = HashMap::new();
     // owner_delivery[(p, entity)]: lane_takes index of the first successful
     // take of entity by the thread that owns lane wait p, after wait p and
     // before that thread's next wait.
@@ -210,8 +210,7 @@ fn match_shared_lane_takes<'a>(
     for (idx, &t) in lane_takes.iter().enumerate() {
         while wp < lane_waits.len() && lane_waits[wp].k <= t.k {
             last_wait_of_thread.insert(lane_waits[wp].thread, wp);
-            let waited = lane_waits[wp].thread;
-            took_since_wait.retain(|&(thread, _)| thread != waited);
+            took_since_wait.remove(&lane_waits[wp].thread);
             for &entity in &ready_sets[wp] {
                 ready_waits_by_entity
                     .entry(entity)
@@ -255,7 +254,9 @@ fn match_shared_lane_takes<'a>(
                     let owner = lane_waits[p].thread;
                     let owner_delivers_later = !t.taken
                         && owner != t.thread
-                        && !took_since_wait.contains(&(owner, t.entity))
+                        && !took_since_wait
+                            .get(&owner)
+                            .is_some_and(|entities| entities.contains(&t.entity))
                         && owner_delivery.get(&(p, t.entity)).is_some_and(|&j| j > idx);
                     if owner_delivers_later {
                         reserved.push(p);
@@ -280,7 +281,10 @@ fn match_shared_lane_takes<'a>(
             last_matched_by_thread_entity.insert((t.thread, t.entity), p);
             matched_takes[p].push(t);
         }
-        took_since_wait.insert((t.thread, t.entity));
+        took_since_wait
+            .entry(t.thread)
+            .or_default()
+            .insert(t.entity);
     }
     matched_takes
 }
