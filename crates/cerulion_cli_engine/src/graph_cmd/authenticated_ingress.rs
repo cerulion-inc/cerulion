@@ -1225,6 +1225,42 @@ mod tests {
     }
 
     #[test]
+    fn discovery_stops_on_the_catalog_that_refuses_an_input_after_an_unanswered_read() {
+        let inputs = [input(), arm_input()];
+        // The first read reaches no robot, so discovery waits; the next one
+        // answers with a best effort writer for the second input.
+        let mut sequence = vec![
+            snapshot(vec![with_best_effort_arm(with_schema(
+                "paired-camera",
+                None,
+            ))]),
+            snapshot(vec![unreachable_robot()]),
+        ];
+        let mut reads = 0;
+        let catalogs = discover_until_settled(
+            &inputs,
+            "ingress",
+            Instant::now() + Duration::from_secs(60),
+            &|| false,
+            || {
+                reads += 1;
+                Ok(sequence
+                    .pop()
+                    .expect("discovery read again after the refused catalog"))
+            },
+        )
+        .unwrap();
+        assert_eq!(reads, 2);
+        assert_eq!(
+            select_producers(&inputs, &catalogs.robots)
+                .unwrap_err()
+                .to_string(),
+            "graph ingress '/arm/state': authenticated wire ingress requires a declared \
+             reliable producer policy"
+        );
+    }
+
+    #[test]
     fn discovery_past_its_deadline_keeps_the_snapshot_and_refuses_the_unknown_schema() {
         let mut reads = 0;
         let catalogs =
