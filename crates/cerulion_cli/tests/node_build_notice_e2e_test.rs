@@ -255,10 +255,10 @@ fn node_build_without_cargo_on_path_uses_cargo_home_bin_and_succeeds() {
     );
 }
 
-/// Run from `<ws>/graphs` with `PATH=tools/bin:<dir with no cargo>`, a `cargo`
-/// in `<ws>/tools/bin` is on `PATH` for the build, which runs in the workspace
+/// Run from `<ws>/graphs` with `PATH=local/bin:<dir with no cargo>`, a `cargo`
+/// in `<ws>/local/bin` is on `PATH` for the build, which runs in the workspace
 /// root. So that `cargo` builds the node, and the notice does not say the
-/// Cargo home bin was used. With `<ws>/tools/bin/cargo` removed, the Cargo
+/// Cargo home bin was used. With `<ws>/local/bin/cargo` removed, the Cargo
 /// home bin is the fallback and the notice is shown.
 #[cfg(unix)]
 #[test]
@@ -266,25 +266,25 @@ fn node_build_from_graphs_with_a_relative_path_entry_uses_that_cargo_without_the
     let tmp = tempfile::tempdir().expect("tempdir");
     let ws = scaffold(tmp.path());
     let graphs = ws.join("graphs");
-    let tools_bin = ws.join("tools").join("bin");
+    let local_bin = ws.join("local").join("bin");
     let no_cargo = tmp.path().join("no-cargo");
     let fake_home = tmp.path().join("home");
     let home_bin = fake_home.join(".cargo").join("bin");
-    for dir in [&tools_bin, &no_cargo, &home_bin] {
+    for dir in [&local_bin, &no_cargo, &home_bin] {
         std::fs::create_dir_all(dir).expect("create dir");
     }
-    let tools_record = tmp.path().join("tools-record");
+    let local_record = tmp.path().join("local-record");
     let home_record = tmp.path().join("home-record");
-    let tools_cargo = tools_bin.join("cargo");
+    let local_cargo = local_bin.join("cargo");
     stub(
-        &tools_cargo,
-        &format!("printf 'tools\\n' > '{}'\nexit 0", tools_record.display()),
+        &local_cargo,
+        &format!("printf 'local\\n' > '{}'\nexit 0", local_record.display()),
     );
     stub(
         &home_bin.join("cargo"),
         &format!("printf 'home\\n' > '{}'\nexit 0", home_record.display()),
     );
-    let path = std::env::join_paths([Path::new("tools/bin"), no_cargo.as_path()]).expect("PATH");
+    let path = std::env::join_paths([Path::new("local/bin"), no_cargo.as_path()]).expect("PATH");
     let run = || {
         Command::new(env!("CARGO_BIN_EXE_cerulion"))
             .args(["node", "build", "probe_node"])
@@ -301,12 +301,12 @@ fn node_build_from_graphs_with_a_relative_path_entry_uses_that_cargo_without_the
     let stderr = String::from_utf8_lossy(&out.stderr);
     assert!(
         out.status.success(),
-        "expected the tools/bin cargo to build:\nstdout: {stdout}\nstderr: {stderr}"
+        "expected the local/bin cargo to build:\nstdout: {stdout}\nstderr: {stderr}"
     );
     assert_eq!(
-        std::fs::read_to_string(&tools_record).unwrap_or_default(),
-        "tools\n",
-        "the cargo in <ws>/tools/bin must run:\nstderr: {stderr}"
+        std::fs::read_to_string(&local_record).unwrap_or_default(),
+        "local\n",
+        "the cargo in <ws>/local/bin must run:\nstderr: {stderr}"
     );
     assert!(
         !home_record.exists(),
@@ -317,9 +317,9 @@ fn node_build_from_graphs_with_a_relative_path_entry_uses_that_cargo_without_the
         "no off-PATH notice when cargo is on PATH from the workspace root:\n{stderr}"
     );
 
-    // Control: without <ws>/tools/bin/cargo, the Cargo home bin is used and
+    // Control: without <ws>/local/bin/cargo, the Cargo home bin is used and
     // the notice says so.
-    std::fs::remove_file(&tools_cargo).expect("remove tools/bin/cargo");
+    std::fs::remove_file(&local_cargo).expect("remove local/bin/cargo");
     let out = run();
     let stderr = String::from_utf8_lossy(&out.stderr);
     assert!(
