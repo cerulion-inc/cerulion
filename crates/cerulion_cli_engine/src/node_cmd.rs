@@ -1518,10 +1518,14 @@ fn build_node(
             // root, because the lookup by name uses this process's current
             // directory, which can be a subdirectory such as `graphs/`.
             let mut cmd = std::process::Command::new("cargo");
-            cmd.env(
-                "PATH",
-                crate::rust_setup::path_absolute_from(&path, workspace_root),
-            );
+            // An unset PATH means the system default search path; leave it
+            // unset so cargo installed there is still found.
+            if let Some(path) = std::env::var_os("PATH") {
+                cmd.env(
+                    "PATH",
+                    crate::rust_setup::path_absolute_from(&path, workspace_root),
+                );
+            }
             cmd
         }
     };

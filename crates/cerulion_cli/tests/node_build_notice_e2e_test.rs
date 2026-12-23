@@ -337,6 +337,55 @@ fn node_build_from_graphs_with_a_relative_path_entry_uses_that_cargo_without_the
     );
 }
 
+/// With `PATH` unset, the cargo spawn uses the system default search path,
+/// so a `cargo` installed there (for example `/usr/bin/cargo`) must still
+/// be found when Cargo's home `bin` has none. Where the default search path
+/// has no `cargo`, there is nothing to find either way and nothing is checked.
+#[cfg(unix)]
+#[test]
+fn node_build_with_path_unset_finds_cargo_on_the_default_search_path() {
+    use std::os::unix::fs::PermissionsExt as _;
+    let default_path = Command::new("getconf")
+        .arg("PATH")
+        .output()
+        .ok()
+        .filter(|out| out.status.success())
+        .map(|out| String::from_utf8_lossy(&out.stdout).trim().to_string())
+        .unwrap_or_default();
+    let on_default_path = std::env::split_paths(&default_path).any(|dir| {
+        std::fs::metadata(dir.join("cargo"))
+            .is_ok_and(|meta| meta.is_file() && meta.permissions().mode() & 0o111 != 0)
+    });
+    if !on_default_path {
+        eprintln!("no cargo on the default search path {default_path:?}; nothing to check");
+        return;
+    }
+
+    let tmp = tempfile::tempdir().expect("tempdir");
+    let ws = scaffold(tmp.path());
+    let empty_home = tmp.path().join("empty-home");
+    let empty_cargo_home = tmp.path().join("empty-cargo-home");
+    for dir in [&empty_home, &empty_cargo_home] {
+        std::fs::create_dir_all(dir).expect("create an empty dir");
+    }
+
+    let out = Command::new(env!("CARGO_BIN_EXE_cerulion"))
+        .args(["node", "build", "probe_node"])
+        .current_dir(&ws)
+        .env_remove("PATH")
+        .env("HOME", &empty_home)
+        .env("CARGO_HOME", &empty_cargo_home)
+        .output()
+        .expect("run the cerulion binary");
+
+    let stdout = String::from_utf8_lossy(&out.stdout);
+    let stderr = String::from_utf8_lossy(&out.stderr);
+    assert!(
+        !stderr.contains("`cargo` was not found on PATH"),
+        "PATH is unset, so cargo on the default search path must be found:\nstdout: {stdout}\nstderr: {stderr}"
+    );
+}
+
 /// Off a terminal, a machine with no Rust at all is told the one command that
 /// installs it, is never asked, and gets the same error and exit code as a
 /// build without the check. `Command::output` gives the child a null stdin, which is not a
