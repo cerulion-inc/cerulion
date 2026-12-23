@@ -1804,6 +1804,7 @@ fn an_idle_wait_set_climbs_the_ladder_and_stops_burning_wakeups() {
 
         let start = Instant::now();
         let (ret, ready) = wait_on_sub((*subscription).data, ws, Duration::from_millis(250));
+        let waited = start.elapsed();
         assert_eq!(ret, ffi::RMW_RET_TIMEOUT);
         assert!(!ready);
         assert!(start.elapsed() >= Duration::from_millis(200));
@@ -1811,10 +1812,15 @@ fn an_idle_wait_set_climbs_the_ladder_and_stops_burning_wakeups() {
         let data = &*((*ws).data as *const WaitSetData);
         let backoffs = data.block_backoffs.load(Ordering::Relaxed);
         let blocks = blocks_entered(ws);
+        // Diagnostic: mean wall time per kernel block over this one call.
+        // A stretched macOS poll shows up as a larger mean with fewer blocks.
+        let mean_block_us = waited.as_micros() as u64 / blocks.max(1);
         eprintln!(
             "ladder(ii) idle 250ms: blocks={blocks} block_backoffs={backoffs} \
-             timeout_wakes={} (flat 100µs would be ~2500)",
-            data.timeout_wakes.load(Ordering::Relaxed)
+             timeout_wakes={} waited_us={} mean_block_us={mean_block_us} \
+             (flat 100µs would be ~2500)",
+            data.timeout_wakes.load(Ordering::Relaxed),
+            waited.as_micros()
         );
         assert!(
             backoffs > 0,
