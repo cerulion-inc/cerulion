@@ -1639,6 +1639,76 @@ jobs:
         if: contains(fromJSON(needs.changes.outputs.pkgs), 'cerulion_core')
         run: cargo test --timings -p cerulion_core --features local-transport --test gateway_iox2_test -- --test-threads=1
 
+      - name: selection marker, cerulion_core
+        if: ${{ !contains(fromJSON(needs.changes.outputs.pkgs), 'cerulion_core') }}
+        env:
+          SELECTED: ${{ needs.changes.outputs.pkgs }}
+        run: |
+          echo "selection: skipped cerulion_core (selected: $SELECTED)"
+
+      - name: Collect the cargo timing reports
+        if: always()
+        timeout-minutes: 2
+        run: |
+          for dir in target; do
+            if [ -d "$dir/cargo-timings" ]; then rm -f "$dir/cargo-timings/cargo-timing.html" || true; if ! { mkdir -p "$RUNNER_TEMP/cargo-timings/$dir" && mv "$dir/cargo-timings" "$RUNNER_TEMP/cargo-timings/$dir/"; }; then echo "::warning::$dir/cargo-timings could not be moved, so it is deleted"; rm -rf "$dir/cargo-timings"; fi; fi
+          done
+
+      - name: Upload the cargo timing reports
+        if: always()
+        continue-on-error: true
+        timeout-minutes: 5
+        uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
+        with:
+          name: cargo-timings-local-transport-attempt-${{ github.run_attempt }}
+          path: ${{ runner.temp }}/cargo-timings
+          retention-days: 7
+          if-no-files-found: ignore
+
+  local-transport-cdylib:
+    name: Local transport (cdylib delivery)
+    needs: [changes]
+    if: ${{ !cancelled() }}
+    runs-on: ubuntu-latest
+    permissions:
+      contents: read
+    timeout-minutes: 50
+    env:
+      CARGO_PROFILE_DEV_DEBUG: line-tables-only
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          fetch-depth: 200
+          filter: blob:none
+
+      - name: Log the runner's CPU and memory
+        run: |
+          mkdir -p "$RUNNER_TEMP/cargo-timings"
+          { uname -m; if [ "$RUNNER_OS" = macOS ]; then sysctl -n machdep.cpu.brand_string hw.ncpu hw.memsize; else nproc; lscpu | grep -m1 'Model name' || true; grep MemTotal /proc/meminfo; fi; } | tee "$RUNNER_TEMP/cargo-timings/runner.txt"
+
+      - name: Install Rust toolchain
+        uses: dtolnay/rust-toolchain@02cb101ec7c40f2c49e1d9714d64511d8e1b74de # master
+        with:
+          toolchain: stable
+
+      - name: Cache cargo (restore)
+        id: cache-restore-1
+        uses: actions/cache/restore@55cc8345863c7cc4c66a329aec7e433d2d1c52a9 # v6.1.0
+        with:
+          path: |
+            ~/.cargo/registry
+            ~/.cargo/git
+            target
+          key: cargo-crates-${{ runner.os }}-${{ github.ref == 'refs/heads/main' && 'main' || 'pr' }}-${{ hashFiles('Cargo.lock') }}
+          restore-keys: |
+            cargo-crates-${{ runner.os }}-${{ github.ref == 'refs/heads/main' && 'main' || 'pr' }}-
+            cargo-crates-${{ runner.os }}-main-
+            cargo-crates-${{ runner.os }}-
+            cargo-${{ runner.os }}-main-
+
+      - name: Restore git mtimes
+        run: python3 -B tools/scripts/ci_restore_git_mtime.py target
+
       - name: local-transport cdylib delivery tests
         if: contains(fromJSON(needs.changes.outputs.pkgs), 'cerulion_core')
         run: |
@@ -1694,12 +1764,13 @@ jobs:
         timeout-minutes: 5
         uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
         with:
-          name: cargo-timings-local-transport-attempt-${{ github.run_attempt }}
+          name: cargo-timings-local-transport-cdylib-attempt-${{ github.run_attempt }}
           path: ${{ runner.temp }}/cargo-timings
           retention-days: 7
           if-no-files-found: ignore
 
   # The in-process transport is the one an Android app runs on: this graph runs
+
   local-transport-android:
     name: Local transport (android)
     needs: [changes]
@@ -4459,7 +4530,6 @@ jobs:
             target
           key: cargo-crates-Linux-${{ github.ref == 'refs/heads/main' && 'main' || 'pr' }}-${{ hashFiles('Cargo.lock') }}
           restore-keys: |
-            cargo-Linux-shard1-main-
             cargo-Linux-main-
       # doc-pin: cerulion_cli::packaged_harness_install_test reads tools
       - name: CLI packaged harness install test (unified build and run)
@@ -5355,7 +5425,6 @@ jobs:
             target
           key: cargo-crates-Linux-${{ github.ref == 'refs/heads/main' && 'main' || 'pr' }}-${{ hashFiles('Cargo.lock') }}
           restore-keys: |
-            cargo-Linux-shard1-main-
             cargo-Linux-main-
       - name: CLI engine robot registration e2e test (unified build and run)
         run: python3 -B tools/scripts/ci_pkg_shard.py --only robot_registration_e2e_test --build-and-run --anchor cerulion_cli,cerulion_remoted,cerulion_netd:wan -- cargo test --timings -p cerulion_cli_engine
@@ -7941,13 +8010,14 @@ jobs:
           key: cargo-py-${{ runner.os }}-${{ github.ref == 'refs/heads/main' && 'main' || 'pr' }}-${{ hashFiles('crates/cerulion_py/Cargo.lock', 'Cargo.lock') }}
 
   python-client-cli-e2e:
-    name: Python client CLI e2e (${{ matrix.os }})
+    name: Python client CLI e2e (${{ matrix.os }}, ${{ matrix.shard }}/2)
     needs: [changes]
     if: ${{ !cancelled() }}
     strategy:
       fail-fast: false
       matrix:
         os: ${{ fromJSON(github.event_name != 'pull_request' && '["ubuntu-latest", "macos-latest"]' || '["ubuntu-latest"]') }}
+        shard: [0, 1]
     runs-on: ${{ matrix.os }}
     permissions:
       contents: read
@@ -8021,9 +8091,22 @@ jobs:
           export CERULION_PY_PATH
           tests="$PWD/tests"
           cd "$RUNNER_TEMP"
+          # Two legs split the six tests; every test runs on exactly one leg.
+          if [ "${{ matrix.shard }}" = 0 ]; then
+            shard_tests=(
+              "$tests/test_cli_pynode.py::test_cli_python_node_build_info_and_graph_run"
+              "$tests/test_cli_pynode.py::test_cli_python_sync_node_takes_repeated_inputs_and_rejects_one"
+              "$tests/test_node_decl.py::test_rust_period_node_metadata_matches_python_declaration"
+            )
+          else
+            shard_tests=(
+              "$tests/test_cli_pynode.py::test_cli_python_node_builds_builtin_schema_without_workspace_schema"
+              "$tests/test_cli_pynode.py::test_cli_one_msg_file_types_a_rust_and_a_python_port"
+              "$tests/test_cli_pynode.py::test_cli_python_node_modify_lint_policies_and_state"
+            )
+          fi
           "$RUNNER_TEMP/pyvenv/bin/python" -m pytest -p no:cacheprovider \
-            "$tests/test_cli_pynode.py" \
-            "$tests/test_node_decl.py::test_rust_period_node_metadata_matches_python_declaration" \
+            "${shard_tests[@]}" \
             -q --durations=0
 
       - name: selection marker, cerulion_core
@@ -8048,7 +8131,7 @@ jobs:
         timeout-minutes: 5
         uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
         with:
-          name: cargo-timings-python-client-cli-e2e-${{ matrix.os }}-attempt-${{ github.run_attempt }}
+          name: cargo-timings-python-client-cli-e2e-${{ matrix.os }}-${{ matrix.shard }}-attempt-${{ github.run_attempt }}
           path: ${{ runner.temp }}/cargo-timings
           retention-days: 7
           if-no-files-found: ignore
