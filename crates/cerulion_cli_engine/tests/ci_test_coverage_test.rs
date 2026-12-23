@@ -5377,9 +5377,11 @@ fn is_pr_deferral_marker_condition(cond: &str) -> bool {
 
 /// Is this step condition safe on the Linux leg of a PR-deferred routed job?
 ///
-/// True when the condition skips `pull_request` (`github.event_name != 'pull_request'`,
-/// `github.ref == 'refs/heads/main'`, or the main-or-PR-cache-save clause), or when
-/// it is an OS-neutral `always()` step (cargo timing report collection/upload).
+/// True when the condition skips `pull_request` (`github.event_name != 'pull_request'`
+/// or `github.ref == 'refs/heads/main'`), or when it is an OS-neutral `always()` step
+/// (cargo timing report collection/upload). A main-or-PR cache-save disjunction does
+/// NOT qualify, because setting `CACHE_SAVE_ON_PULL_REQUEST` would run the step on a
+/// pull request whose checkout was skipped.
 fn condition_skips_pr_work_leg(cond: &str) -> bool {
     let expr = condition_expression(cond);
     if split_top_level(&expr, "||").len() != 1 {
@@ -5387,10 +5389,7 @@ fn condition_skips_pr_work_leg(cond: &str) -> bool {
     }
     split_top_level(&expr, "&&").iter().any(|term| {
         let term = strip_outer_parens(term);
-        term == NON_PR_IF
-            || term == "github.ref == 'refs/heads/main'"
-            || term == "always()"
-            || term.contains("env.CACHE_SAVE_ON_PULL_REQUEST != ''")
+        term == NON_PR_IF || term == "github.ref == 'refs/heads/main'" || term == "always()"
     })
 }
 
@@ -5780,6 +5779,24 @@ fn a_routed_job_is_named_for_an_ungated_step_a_missing_marker_or_another_route()
         "a PR-deferred step missing NON_PR_IF is named: {found:?}"
     );
     assert!(found[0].contains("`leak`"), "{found:?}");
+
+    // A cache-prune step with the PR-cache-save disjunction and no NON_PR_IF
+    // would run on same-repo PRs when CACHE_SAVE_ON_PULL_REQUEST is set, so it
+    // is rejected too.
+    let pr_cache_leak = "      - name: prune-leak\n        \
+                         if: github.event_name != 'merge_group' && (github.ref == 'refs/heads/main' || (env.CACHE_SAVE_ON_PULL_REQUEST != '' && github.event.pull_request.head.repo.full_name == github.repository)) && needs.changes.outputs.code == 'true'\n        \
+                         run: bash tools/scripts/ci_cache_prune.sh key\n";
+    let (_, found) = routed_job_complaints(&workflow(
+        needs,
+        &pr_route,
+        &format!("{pr_steps}{pr_cache_leak}{marker}"),
+    ));
+    assert_eq!(
+        found.len(),
+        1,
+        "a PR-deferred cache step relying on CACHE_SAVE_ON_PULL_REQUEST without NON_PR_IF is named: {found:?}"
+    );
+    assert!(found[0].contains("`prune-leak`"), "{found:?}");
 
     // A `runs-on:` the scalar reader cannot read is named, never skipped as a
     // job that does not route.

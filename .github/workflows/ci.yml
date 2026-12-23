@@ -3100,6 +3100,7 @@ jobs:
         id: cache-prune
         if: >-
           github.event_name != 'merge_group'
+          && github.event_name != 'pull_request'
           && (github.ref == 'refs/heads/main' || (env.CACHE_SAVE_ON_PULL_REQUEST != '' && github.event.pull_request.head.repo.full_name == github.repository))
           && needs.changes.outputs.code == 'true'
         env:
@@ -3109,6 +3110,7 @@ jobs:
         if: >-
           steps.cache-restore-1.outputs.cache-hit != 'true'
           && github.event_name != 'merge_group'
+          && github.event_name != 'pull_request'
           && (github.ref == 'refs/heads/main' || (env.CACHE_SAVE_ON_PULL_REQUEST != '' && github.event.pull_request.head.repo.full_name == github.repository))
           && needs.changes.outputs.code == 'true'
           && steps.cache-prune.outputs.proceed == 'true'
@@ -6232,6 +6234,7 @@ jobs:
         id: cache-prune
         if: >-
           github.event_name != 'merge_group'
+          && github.event_name != 'pull_request'
           && (github.ref == 'refs/heads/main' || (env.CACHE_SAVE_ON_PULL_REQUEST != '' && github.event.pull_request.head.repo.full_name == github.repository))
           && matrix.shard == 0
         env:
@@ -6241,6 +6244,7 @@ jobs:
         if: >-
           steps.cache-restore-1.outputs.cache-hit != 'true'
           && github.event_name != 'merge_group'
+          && github.event_name != 'pull_request'
           && (github.ref == 'refs/heads/main' || (env.CACHE_SAVE_ON_PULL_REQUEST != '' && github.event.pull_request.head.repo.full_name == github.repository))
           && matrix.shard == 0
           && steps.cache-prune.outputs.proceed == 'true'
@@ -6827,6 +6831,7 @@ jobs:
         id: cache-prune
         if: >-
           github.event_name != 'merge_group'
+          && github.event_name != 'pull_request'
           && (github.ref == 'refs/heads/main' || (env.CACHE_SAVE_ON_PULL_REQUEST != '' && github.event.pull_request.head.repo.full_name == github.repository))
           && matrix.shard == 0
         env:
@@ -6836,6 +6841,7 @@ jobs:
         if: >-
           steps.cache-restore-1.outputs.cache-hit != 'true'
           && github.event_name != 'merge_group'
+          && github.event_name != 'pull_request'
           && (github.ref == 'refs/heads/main' || (env.CACHE_SAVE_ON_PULL_REQUEST != '' && github.event.pull_request.head.repo.full_name == github.repository))
           && matrix.shard == 0
           && steps.cache-prune.outputs.proceed == 'true'
