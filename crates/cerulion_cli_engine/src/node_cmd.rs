@@ -1512,7 +1512,18 @@ fn build_node(
             cmd.env("PATH", path);
             cmd
         }
-        None => std::process::Command::new("cargo"),
+        None => {
+            // `cargo` is on `PATH` as seen from the workspace root. Spawn it
+            // with each relative `PATH` entry made absolute against that
+            // root, because the lookup by name uses this process's current
+            // directory, which can be a subdirectory such as `graphs/`.
+            let mut cmd = std::process::Command::new("cargo");
+            cmd.env(
+                "PATH",
+                crate::rust_setup::path_absolute_from(&path, workspace_root),
+            );
+            cmd
+        }
     };
     cmd.args(cargo_build_args(node_type, release, &features));
     cmd.current_dir(workspace_root);

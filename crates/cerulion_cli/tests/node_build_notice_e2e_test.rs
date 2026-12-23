@@ -255,6 +255,88 @@ fn node_build_without_cargo_on_path_uses_cargo_home_bin_and_succeeds() {
     );
 }
 
+/// Run from `<ws>/graphs` with `PATH=tools/bin:<dir with no cargo>`, a `cargo`
+/// in `<ws>/tools/bin` is on `PATH` for the build, which runs in the workspace
+/// root. So that `cargo` builds the node, and the notice does not say the
+/// Cargo home bin was used. With `<ws>/tools/bin/cargo` removed, the Cargo
+/// home bin is the fallback and the notice is shown.
+#[cfg(unix)]
+#[test]
+fn node_build_from_graphs_with_a_relative_path_entry_uses_that_cargo_without_the_notice() {
+    let tmp = tempfile::tempdir().expect("tempdir");
+    let ws = scaffold(tmp.path());
+    let graphs = ws.join("graphs");
+    let tools_bin = ws.join("tools").join("bin");
+    let no_cargo = tmp.path().join("no-cargo");
+    let fake_home = tmp.path().join("home");
+    let home_bin = fake_home.join(".cargo").join("bin");
+    for dir in [&tools_bin, &no_cargo, &home_bin] {
+        std::fs::create_dir_all(dir).expect("create dir");
+    }
+    let tools_record = tmp.path().join("tools-record");
+    let home_record = tmp.path().join("home-record");
+    let tools_cargo = tools_bin.join("cargo");
+    stub(
+        &tools_cargo,
+        &format!("printf 'tools\\n' > '{}'\nexit 0", tools_record.display()),
+    );
+    stub(
+        &home_bin.join("cargo"),
+        &format!("printf 'home\\n' > '{}'\nexit 0", home_record.display()),
+    );
+    let path = std::env::join_paths([Path::new("tools/bin"), no_cargo.as_path()]).expect("PATH");
+    let run = || {
+        Command::new(env!("CARGO_BIN_EXE_cerulion"))
+            .args(["node", "build", "probe_node"])
+            .current_dir(&graphs)
+            .env("PATH", &path)
+            .env("HOME", &fake_home)
+            .env_remove("CARGO_HOME")
+            .output()
+            .expect("run the cerulion binary")
+    };
+
+    let out = run();
+    let stdout = String::from_utf8_lossy(&out.stdout);
+    let stderr = String::from_utf8_lossy(&out.stderr);
+    assert!(
+        out.status.success(),
+        "expected the tools/bin cargo to build:\nstdout: {stdout}\nstderr: {stderr}"
+    );
+    assert_eq!(
+        std::fs::read_to_string(&tools_record).unwrap_or_default(),
+        "tools\n",
+        "the cargo in <ws>/tools/bin must run:\nstderr: {stderr}"
+    );
+    assert!(
+        !home_record.exists(),
+        "the Cargo home bin cargo must not run:\nstderr: {stderr}"
+    );
+    assert!(
+        !stderr.contains("used it anyway") && !stderr.contains("which is not on your PATH"),
+        "no off-PATH notice when cargo is on PATH from the workspace root:\n{stderr}"
+    );
+
+    // Control: without <ws>/tools/bin/cargo, the Cargo home bin is used and
+    // the notice says so.
+    std::fs::remove_file(&tools_cargo).expect("remove tools/bin/cargo");
+    let out = run();
+    let stderr = String::from_utf8_lossy(&out.stderr);
+    assert!(
+        out.status.success(),
+        "expected the Cargo home bin cargo to build:\nstderr: {stderr}"
+    );
+    assert_eq!(
+        std::fs::read_to_string(&home_record).unwrap_or_default(),
+        "home\n",
+        "the Cargo home bin cargo must run:\nstderr: {stderr}"
+    );
+    assert!(
+        stderr.contains("Cargo was found in") && stderr.contains("This build used it anyway."),
+        "the off-PATH notice is shown when only the Cargo home bin has cargo:\n{stderr}"
+    );
+}
+
 /// Off a terminal, a machine with no Rust at all is told the one command that
 /// installs it, is never asked, and gets the same error and exit code as a
 /// build without the check. `Command::output` gives the child a null stdin, which is not a

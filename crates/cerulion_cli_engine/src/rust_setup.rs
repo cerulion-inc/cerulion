@@ -662,6 +662,23 @@ fn find_on_from(path: &OsStr, name: &str, cwd: &Path) -> Option<PathBuf> {
         .find(|candidate| is_executable_file(candidate))
 }
 
+/// `path` with every relative entry, and every empty entry (which means the
+/// current directory), made absolute against `cwd`. A child spawned by name
+/// looks up a relative `PATH` entry from this process's own current
+/// directory, not from the directory set with `current_dir`, so a child that
+/// runs in `cwd` gets this `PATH` to see relative entries the way
+/// [find_on_from] does.
+pub(crate) fn path_absolute_from(path: &OsStr, cwd: &Path) -> OsString {
+    let dirs = std::env::split_paths(path).map(|dir| {
+        if dir.is_absolute() {
+            dir
+        } else {
+            cwd.join(dir)
+        }
+    });
+    std::env::join_paths(dirs).unwrap_or_else(|_| path.to_owned())
+}
+
 /// Whether `cargo` is on `path`: from `cwd`, the directory the child runs in,
 /// when it is given (relative and empty entries resolved there), else as this
 /// process finds it.
