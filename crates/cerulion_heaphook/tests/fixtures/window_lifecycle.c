@@ -10,23 +10,30 @@
 
 typedef int (*arm_fn)(void *, void *);
 typedef int (*disarm_fn)(void);
+typedef int (*escape_fn)(void);
 typedef int (*range_fn)(const void *, size_t);
 typedef int (*register_fn)(void *, size_t, size_t);
 typedef int (*unregister_fn)(void *);
+typedef int (*retire_fn)(void *);
 
 static arm_fn arm_window;
 static disarm_fn disarm_window;
+static escape_fn window_escape;
 static range_fn range_test;
 static register_fn register_segment;
 static unregister_fn unregister_segment;
+static retire_fn retire_slot;
 
 static int load_api(void) {
     arm_window = (arm_fn)dlsym(RTLD_DEFAULT, "cerulion_heaphook_arm_window");
     disarm_window = (disarm_fn)dlsym(RTLD_DEFAULT, "cerulion_heaphook_disarm_window");
+    window_escape = (escape_fn)dlsym(RTLD_DEFAULT, "cerulion_heaphook_window_escape");
     range_test = (range_fn)dlsym(RTLD_DEFAULT, "cerulion_heaphook_window_range_test");
     register_segment = (register_fn)dlsym(RTLD_DEFAULT, "cerulion_heaphook_register_segment");
     unregister_segment = (unregister_fn)dlsym(RTLD_DEFAULT, "cerulion_heaphook_unregister_segment");
-    return arm_window && disarm_window && range_test && register_segment && unregister_segment;
+    retire_slot = (retire_fn)dlsym(RTLD_DEFAULT, "cerulion_heaphook_retire_slot");
+    return arm_window && disarm_window && window_escape && range_test && register_segment
+        && unregister_segment && retire_slot;
 }
 
 static void *never_armed(void *arg) {
@@ -262,6 +269,183 @@ static int mode_late_register(void) {
     return (g_late_reg_ran && g_late_reg_rearm_blocked && g_late_reg_ok) ? 0 : 4;
 }
 
+static int mode_zero_capacity_escape(void) {
+    void *slot = malloc(64);
+    if (!slot) return 3;
+    int arm_rc = arm_window(slot, slot);
+    if (arm_rc != 0) {
+        free(slot);
+        printf("zero_cap_arm_rc=%d\n", arm_rc);
+        return 4;
+    }
+    void *p_zero = malloc(0);
+    int zero_adopted = (p_zero != NULL) ? range_test(p_zero, 1) : -1;
+    int esc_after_zero = window_escape();
+    void *p_fill = malloc(64);
+    int fill_adopted = (p_fill != NULL) ? range_test(p_fill, 64) : -1;
+    int esc_after_fill = window_escape();
+    int disarm_rc = disarm_window();
+    int retire_rc = retire_slot(slot);
+    free(p_zero);
+    free(p_fill);
+    free(slot);
+    printf("zero_cap_arm_rc=%d\n", arm_rc);
+    printf("zero_cap_p_zero_nonnull=%d\n", p_zero != NULL);
+    printf("zero_cap_zero_adopted=%d\n", zero_adopted);
+    printf("zero_cap_esc_after_zero=%d\n", esc_after_zero);
+    printf("zero_cap_p_fill_nonnull=%d\n", p_fill != NULL);
+    printf("zero_cap_fill_adopted=%d\n", fill_adopted);
+    printf("zero_cap_esc_after_fill=%d\n", esc_after_fill);
+    printf("zero_cap_disarm_rc=%d\n", disarm_rc);
+    printf("zero_cap_retire_rc=%d\nPROBE_DONE\n", retire_rc);
+    return 0;
+}
+
+static pthread_key_t late_fork_key;
+static int g_late_fork_ran = 0;
+static int g_late_fork_rearm_blocked = 0;
+static int g_late_fork_child_ok = 0;
+static char g_late_fork_scratch[4096];
+static void *g_late_fork_seg = NULL;
+
+static void *child_fresh_thread(void *arg) {
+    (void)arg;
+    void *slot = malloc(4096);
+    if (!slot) return (void *)1;
+    if (arm_window(slot, (char *)slot + 4096) != 0) {
+        free(slot);
+        return (void *)2;
+    }
+    void *p = malloc(64);
+    if (!p || range_test(p, 64) != 1) {
+        (void)disarm_window();
+        (void)retire_slot(slot);
+        free(slot);
+        return (void *)3;
+    }
+    if (disarm_window() != 0) {
+        (void)retire_slot(slot);
+        free(slot);
+        return (void *)4;
+    }
+    if (retire_slot(slot) != 0) {
+        free(slot);
+        return (void *)5;
+    }
+    free(slot);
+    return NULL;
+}
+
+static void late_fork_dtor(void *val) {
+    (void)val;
+    g_late_fork_rearm_blocked =
+        (arm_window(g_late_fork_scratch, g_late_fork_scratch + sizeof(g_late_fork_scratch)) != 0);
+    pid_t pid = fork();
+    if (pid < 0) {
+        g_late_fork_ran = 1;
+        return;
+    }
+    if (pid == 0) {
+        /* Bound any deadlock so a wedged child never holds stdout/stderr open. */
+        alarm(15);
+        if (arm_window(g_late_fork_scratch, g_late_fork_scratch + sizeof(g_late_fork_scratch)) == 0) {
+            _exit(10);
+        }
+        /* Registry was cleared in the child and folded into quarantine. */
+        if (register_segment(g_late_fork_seg, 32, 2) != 0) {
+            _exit(11);
+        }
+        /* Interior pointer outside [seg, seg+32) but inside folded [seg, seg+64). */
+        volatile uintptr_t interior = (uintptr_t)g_late_fork_seg + 48;
+        free((void *)interior);
+        if (unregister_segment(g_late_fork_seg) != 0) {
+            _exit(12);
+        }
+        /* Force table growth and frees under with_control_guard on the exiting thread. */
+        const size_t count = 256;
+        for (size_t i = 0; i < count; i++) {
+            void *addr = (void *)((uintptr_t)0x510000000000ULL + (uintptr_t)i * 0x2000U);
+            if (register_segment(addr, 4096, i + 1) != 0) {
+                _exit(13);
+            }
+        }
+        for (size_t i = 0; i < count; i++) {
+            void *addr = (void *)((uintptr_t)0x510000000000ULL + (uintptr_t)i * 0x2000U);
+            if (unregister_segment(addr) != 0) {
+                _exit(14);
+            }
+        }
+        void *heap = malloc(128);
+        if (!heap) {
+            _exit(15);
+        }
+        memset(heap, 0x3c, 128);
+        free(heap);
+        /* A fresh thread in the child has clean TLS and can arm/disarm normally. */
+        pthread_t th;
+        void *ret = NULL;
+        if (pthread_create(&th, NULL, child_fresh_thread, NULL) != 0) {
+            _exit(16);
+        }
+        if (pthread_join(th, &ret) != 0 || ret != NULL) {
+            _exit(17);
+        }
+        _exit(0);
+    }
+    int status = 0;
+    if (waitpid(pid, &status, 0) == pid && WIFEXITED(status) && WEXITSTATUS(status) == 0) {
+        g_late_fork_child_ok = 1;
+    }
+    g_late_fork_ran = 1;
+}
+
+static void *late_fork_worker(void *arg) {
+    void *slot = arg;
+    /* Arm and disarm a window so heaphook's exit destructor runs on this thread. */
+    if (arm_window(slot, (char *)slot + 4096) != 0) return (void *)1;
+    if (disarm_window() != 0) return (void *)2;
+    if (pthread_setspecific(late_fork_key, (void *)1) != 0) return (void *)3;
+    return NULL;
+}
+
+static int mode_late_fork(void) {
+    if (pthread_key_create(&late_fork_key, late_fork_dtor) != 0) return 3;
+    void *slot = malloc(4096);
+    void *seg = malloc(64);
+    if (!slot || !seg) {
+        free(slot);
+        free(seg);
+        return 3;
+    }
+    if (register_segment(seg, 64, 1) != 0) {
+        free(slot);
+        free(seg);
+        return 3;
+    }
+    g_late_fork_seg = seg;
+    pthread_t th;
+    void *ret = NULL;
+    if (pthread_create(&th, NULL, late_fork_worker, slot) != 0) {
+        (void)unregister_segment(seg);
+        free(slot);
+        free(seg);
+        return 3;
+    }
+    pthread_join(th, &ret);
+    (void)unregister_segment(seg);
+    (void)retire_slot(slot);
+    free(slot);
+    free(seg);
+    if (ret != NULL) {
+        fprintf(stderr, "late_fork_worker failed step=%ld\n", (long)ret);
+        return 4;
+    }
+    printf("late_fork_ran=%d\n", g_late_fork_ran);
+    printf("late_fork_rearm_blocked=%d\n", g_late_fork_rearm_blocked);
+    printf("late_fork_child_ok=%d\nPROBE_DONE\n", g_late_fork_child_ok);
+    return (g_late_fork_ran && g_late_fork_rearm_blocked && g_late_fork_child_ok) ? 0 : 4;
+}
+
 int main(int argc, char **argv) {
     if (argc != 2) return 2;
     if (!load_api()) {
@@ -274,5 +458,7 @@ int main(int argc, char **argv) {
     if (strcmp(argv[1], "fork") == 0) return mode_fork();
     if (strcmp(argv[1], "dtor_order") == 0) return mode_dtor_order();
     if (strcmp(argv[1], "late_register") == 0) return mode_late_register();
+    if (strcmp(argv[1], "zero_capacity_escape") == 0) return mode_zero_capacity_escape();
+    if (strcmp(argv[1], "late_fork") == 0) return mode_late_fork();
     return 2;
 }
