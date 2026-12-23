@@ -857,6 +857,49 @@ pub fn flashback_tap_buffer_depth(
     by_budget.clamp(FLASHBACK_TAP_BUFFER_DEPTH_FLOOR.min(ceiling), ceiling)
 }
 
+/// Upper bound on the iceoryx2 service buffer ceiling provisioned for a
+/// window-only Flashback topic.
+///
+/// Matches [`INGRESS_ROUTE_BUFFER_DEPTH`] (1024): ~2 s of stall absorption at
+/// 500 Hz and ~1 s at 1 kHz, while keeping virtual SHM pools bounded.
+pub const FLASHBACK_TAP_BUFFER_CEILING_CAP: usize = INGRESS_ROUTE_BUFFER_DEPTH;
+
+/// Create-leg buffer floor for `External` topics in a window-only Flashback
+/// graph when no producer `max_slice_len` is declared in the graph.
+///
+/// Matches [`RECORDING_TAP_BUFFER_DEPTH_FLOOR`] (64): 128 ms at 500 Hz and
+/// safe even if the external producer uses a 1 MiB bridge slice.
+pub const FLASHBACK_EXTERNAL_CREATE_BUFFER_FLOOR: usize = RECORDING_TAP_BUFFER_DEPTH_FLOOR;
+
+const _: () = assert!(
+    FLASHBACK_TAP_BUFFER_CEILING_CAP >= DEFAULT_SUBSCRIBER_BUFFER_SIZE,
+    "the Flashback service buffer ceiling cap must cover the stock subscriber buffer default"
+);
+const _: () = assert!(
+    FLASHBACK_EXTERNAL_CREATE_BUFFER_FLOOR >= DEFAULT_SUBSCRIBER_BUFFER_SIZE
+        && FLASHBACK_EXTERNAL_CREATE_BUFFER_FLOOR <= FLASHBACK_TAP_BUFFER_CEILING_CAP,
+    "the Flashback external create floor must stay within [DEFAULT_SUBSCRIBER_BUFFER_SIZE, FLASHBACK_TAP_BUFFER_CEILING_CAP]"
+);
+
+/// Service-level `subscriber_max_buffer_size` ceiling provisioned for a
+/// window-only Flashback topic whose publisher loans `max_slice_len`-byte
+/// slots under a per-topic tap budget of `budget_bytes`.
+///
+/// Bounded above by [`FLASHBACK_TAP_BUFFER_CEILING_CAP`] and by
+/// `budget_bytes / iceoryx2_slot_bytes(max_slice_len)`, and never below
+/// `DEFAULT_SUBSCRIBER_BUFFER_SIZE`. Huge-slice topics stay at the stock
+/// ceiling (16) so their SHM pools are not inflated, while small/medium kHz
+/// topics (such as 500 Hz telemetry) get up to 1024 slots so
+/// [`flashback_tap_buffer_depth`] is no longer clamped to 16.
+pub fn flashback_service_buffer_ceiling(budget_bytes: u64, max_slice_len: usize) -> usize {
+    flashback_tap_buffer_depth(
+        budget_bytes,
+        max_slice_len,
+        FLASHBACK_TAP_BUFFER_CEILING_CAP,
+    )
+    .max(DEFAULT_SUBSCRIBER_BUFFER_SIZE)
+}
+
 /// How a data-only tap picks its receive-queue depth.
 ///
 /// A THREE-way choice rather than an `Option<usize>`, because the third arm is a
@@ -977,6 +1020,11 @@ pub enum FullQueueSend {
     Discard,
 }
 
+enum SubscriberQueue {
+    ServicePolicy,
+    KeepLast,
+}
+
 /// Per-topic iceoryx2 SERVICE configuration,
 /// computed by the graph runtime from the topology.
 ///
@@ -1092,6 +1140,15 @@ pub struct TopicServiceConfig {
     /// below the floor still attaches and is warned about once. `None` (the
     /// default everywhere) changes nothing.
     pub create_history_floor: Option<usize>,
+    /// A CREATE-leg-only subscriber buffer ceiling floor: a service THIS
+    /// opener creates gets `subscriber_max_buffer_size >= floor` without
+    /// arming an open-time minimum buffer requirement on the open leg.
+    ///
+    /// Used for `External` topics in window-only Flashback graphs so a
+    /// consumer graph that boots before an external publisher creates the
+    /// service deep enough for the Flashback tap, while still attaching to
+    /// an already-existing service created at a smaller depth.
+    pub create_buffer_floor: Option<usize>,
     /// Service-level `max_subscribers`. `Some(n)`
     /// provisions the topic for at most `n` subscribers AND requires ≥ `n`
     /// when opening an existing service; `None` leaves the setter uncalled
@@ -1600,6 +1657,7 @@ impl TopicServiceConfig {
             create_publisher_floor: None,
             create_subscriber_floor: None,
             create_history_floor: None,
+            create_buffer_floor: None,
             max_subscribers,
             max_publishers,
             publisher_provisioning,
@@ -1703,13 +1761,18 @@ impl TopicServiceConfig {
 
     /// The `subscriber_max_buffer_size` for the CREATE leg: the open
     /// requirement raised to `(floor * 4).div_ceil(3)` when a
-    /// [`Self::create_history_floor`] is set.
+    /// [`Self::create_history_floor`] is set, and at least
+    /// [`Self::create_buffer_floor`] when set.
     pub(crate) fn create_subscriber_max_buffer_size(&self) -> usize {
-        match self.create_history_floor {
+        let from_history = match self.create_history_floor {
             Some(floor) if floor > 0 => {
                 self.subscriber_max_buffer_size.max((floor * 4).div_ceil(3))
             }
             _ => self.subscriber_max_buffer_size,
+        };
+        match self.create_buffer_floor {
+            Some(floor) => from_history.max(floor),
+            None => from_history,
         }
     }
 
@@ -1799,6 +1862,7 @@ impl TopicServiceConfig {
             create_publisher_floor: None,
             create_subscriber_floor: None,
             create_history_floor: None,
+            create_buffer_floor: None,
             max_subscribers: Some(MAX_SERVICE_REQUEST_CLIENTS),
             max_publishers: Some(MAX_SERVICE_REQUEST_CLIENTS),
             publisher_provisioning: PublisherProvisioning::Multi,
@@ -1829,6 +1893,7 @@ impl TopicServiceConfig {
             create_publisher_floor: None,
             create_subscriber_floor: None,
             create_history_floor: None,
+            create_buffer_floor: None,
             max_subscribers: None,
             max_publishers: Some(1),
             publisher_provisioning: PublisherProvisioning::SingleWriter,
@@ -5188,6 +5253,26 @@ impl TransportManager {
         rmw_graph_registry::RmwGraphWriter::new(self.arc_self())
     }
 
+    /// Start watching cross-process rmw graph transitions on
+    /// `/__cerulion/rmw_graph/change`. Invokes `on_change` once per drained
+    /// batch of remote graph notifications. The listener opens synchronously
+    /// before this method returns so no transition after return is missed;
+    /// dropping the returned handle stops the watcher cleanly.
+    ///
+    /// # Errors
+    ///
+    /// [`TransportError`] if the change event service, its listener, or the
+    /// watcher thread cannot be created.
+    pub fn watch_rmw_graph_changes<F>(
+        &self,
+        on_change: F,
+    ) -> TransportResult<rmw_graph_registry::RmwGraphChangeWatcher>
+    where
+        F: Fn() + Send + 'static,
+    {
+        rmw_graph_registry::RmwGraphChangeWatcher::start(self.arc_self(), on_change)
+    }
+
     /// Gather the rmw `(topic, type_name)` pairs of every other live writer on
     /// THIS manager's namespace, for at most `window` (its `idle` bound with
     /// no new part, its `limit` in all). Pass this process's
@@ -5348,7 +5433,14 @@ impl TransportManager {
         topic_config: TopicServiceConfig,
         buffer_size: usize,
     ) -> TransportResult<CerulionSubscriber> {
-        self.create_subscriber_with_buffers_inner(topic, topic_config, buffer_size, true, None)
+        self.create_subscriber_with_buffers_inner(
+            topic,
+            topic_config,
+            buffer_size,
+            true,
+            None,
+            SubscriberQueue::ServicePolicy,
+        )
     }
 
     /// [`Self::create_subscriber_with_buffers`] with an explicit late-joiner
@@ -5371,6 +5463,27 @@ impl TransportManager {
             buffer_size,
             true,
             Some(history_request),
+            SubscriberQueue::ServicePolicy,
+        )
+    }
+
+    /// Like [`Self::create_subscriber_with_history_request`], but requires
+    /// the service to replace the oldest pending sample when the queue fills.
+    #[must_use = "subscriber creation result must be checked"]
+    pub fn create_keep_last_subscriber(
+        &self,
+        topic: &str,
+        topic_config: TopicServiceConfig,
+        buffer_size: usize,
+        history_request: usize,
+    ) -> TransportResult<CerulionSubscriber> {
+        self.create_subscriber_with_buffers_inner(
+            topic,
+            topic_config,
+            buffer_size,
+            true,
+            Some(history_request),
+            SubscriberQueue::KeepLast,
         )
     }
 
@@ -5402,7 +5515,14 @@ impl TransportManager {
         topic_config: TopicServiceConfig,
         buffer_size: usize,
     ) -> TransportResult<CerulionSubscriber> {
-        self.create_subscriber_with_buffers_inner(topic, topic_config, buffer_size, false, None)
+        self.create_subscriber_with_buffers_inner(
+            topic,
+            topic_config,
+            buffer_size,
+            false,
+            None,
+            SubscriberQueue::ServicePolicy,
+        )
     }
 
     fn create_subscriber_with_buffers_inner(
@@ -5412,6 +5532,7 @@ impl TransportManager {
         buffer_size: usize,
         with_listener: bool,
         history_request: Option<usize>,
+        queue: SubscriberQueue,
     ) -> TransportResult<CerulionSubscriber> {
         let topic_owned = topic.to_string();
         let map_err = move |reason: String| TransportError::SubscriberCreation {
@@ -5421,6 +5542,16 @@ impl TransportManager {
         self.validate_subscriber_buffer(buffer_size, topic_config, &map_err)?;
         let (data_service, event_service) =
             self.open_topic_services(topic, &map_err, topic_config)?;
+
+        // Only the service owner chose the overflow policy. Check the same
+        // handle we attach to, before a publisher can see this port.
+        if matches!(queue, SubscriberQueue::KeepLast)
+            && !data_service.static_config().has_safe_overflow()
+        {
+            return Err(TransportError::SafeOverflowRequired {
+                topic: topic.to_owned(),
+            });
+        }
 
         self.finish_subscriber(
             topic,
@@ -6773,6 +6904,7 @@ impl TransportManager {
             create_publisher_floor: None,
             create_subscriber_floor: None,
             create_history_floor: None,
+            create_buffer_floor: None,
             max_subscribers: None,
             max_publishers: None,
             // A default opener owns nothing — External is the declared
@@ -6983,6 +7115,13 @@ impl TransportManager {
         if topic_config.subscriber_max_buffer_size == 0 {
             return Err(OpenServicesFailure::from(map_err(
                 "topic_config.subscriber_max_buffer_size must be >= 1 (iceoryx2 \
+                 would silently clamp a zero ceiling to 1)"
+                    .to_string(),
+            )));
+        }
+        if topic_config.create_buffer_floor == Some(0) {
+            return Err(OpenServicesFailure::from(map_err(
+                "topic_config.create_buffer_floor must be >= 1 when set (iceoryx2 \
                  would silently clamp a zero ceiling to 1)"
                     .to_string(),
             )));
@@ -8003,6 +8142,37 @@ mod tap_depth_tests {
         // refused and falls back to the default), but the rule must still answer
         // the floor rather than a depth that can never receive.
         assert_eq!(flashback_tap_buffer_depth(0, 256, 4096), 2);
+    }
+
+    #[test]
+    fn flashback_service_buffer_ceiling_raises_small_topics_and_stays_bounded() {
+        const BUDGET: u64 = 64 * 1024 * 1024;
+
+        // 500 Hz telemetry (e.g. /go2/lowstate ~1 KiB): capped at
+        // FLASHBACK_TAP_BUFFER_CEILING_CAP (1024), not clamped to 16.
+        assert_eq!(
+            flashback_service_buffer_ceiling(BUDGET, 1024),
+            FLASHBACK_TAP_BUFFER_CEILING_CAP
+        );
+        // 64 KiB slice: 64 MiB / (64 KiB + 48) = 1023.
+        assert_eq!(flashback_service_buffer_ceiling(BUDGET, 64 * 1024), 1023);
+        // 1 MiB slice: 64 MiB / (1 MiB + 48) = 63.
+        assert_eq!(flashback_service_buffer_ceiling(BUDGET, 1024 * 1024), 63);
+        // Huge slices (16 MiB, 128 MiB): stay at the stock 16 floor so camera
+        // pools are not inflated beyond the stock default.
+        assert_eq!(
+            flashback_service_buffer_ceiling(BUDGET, 16 * 1024 * 1024),
+            DEFAULT_SUBSCRIBER_BUFFER_SIZE
+        );
+        assert_eq!(
+            flashback_service_buffer_ceiling(BUDGET, 128 * 1024 * 1024),
+            DEFAULT_SUBSCRIBER_BUFFER_SIZE
+        );
+        // Even an extreme budget stays capped at FLASHBACK_TAP_BUFFER_CEILING_CAP.
+        assert_eq!(
+            flashback_service_buffer_ceiling(u64::MAX, 256),
+            FLASHBACK_TAP_BUFFER_CEILING_CAP
+        );
     }
 }
 
@@ -9223,6 +9393,7 @@ mod tests {
             create_publisher_floor: None,
             create_subscriber_floor: None,
             create_history_floor: None,
+            create_buffer_floor: None,
             max_subscribers: Some(99),
             max_publishers: Some(99),
             // Deliberately WRONG intent in the seed: for_topology must
@@ -9440,6 +9611,18 @@ mod tests {
             cfg.create_subscriber_max_buffer_size(),
             DEFAULT_SUBSCRIBER_BUFFER_SIZE
         );
+
+        // create_buffer_floor raises the CREATE leg only and composes via max
+        // with both subscriber_max_buffer_size and create_history_floor.
+        cfg.create_history_floor = None;
+        cfg.create_buffer_floor = Some(64);
+        assert_eq!(
+            cfg.subscriber_max_buffer_size, DEFAULT_SUBSCRIBER_BUFFER_SIZE,
+            "create_buffer_floor must not arm an open requirement"
+        );
+        assert_eq!(cfg.create_subscriber_max_buffer_size(), 64);
+        cfg.subscriber_max_buffer_size = 128;
+        assert_eq!(cfg.create_subscriber_max_buffer_size(), 128);
     }
 
     /// `create_borrow_floor` raises ONLY the create leg — the open
@@ -9598,6 +9781,7 @@ mod tests {
             create_publisher_floor: None,
             create_subscriber_floor: None,
             create_history_floor: None,
+            create_buffer_floor: None,
             max_subscribers: None,
             max_publishers: None,
             publisher_provisioning: PublisherProvisioning::SingleWriter,

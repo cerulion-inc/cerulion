@@ -770,6 +770,8 @@ struct RemotePlan {
     state_root: PathBuf,
     relay: RemoteRelay,
     serving: SchemaServing,
+    lan_access: LanAccess,
+    teleop_allowed_topics: Vec<String>,
 }
 
 /// Why the `ingress` list of a start lets no LAN frame in.
@@ -1353,14 +1355,32 @@ impl EmbeddedRuntime {
             serving.served_topics = announce.clone();
             serving
         });
+        let teleop_allowed_topics: Vec<String> = remote
+            .as_ref()
+            .and_then(|r| r.teleop.as_ref())
+            .filter(|t| t.enabled)
+            .map(|t| t.allowed_topics.clone())
+            .unwrap_or_default();
         let remote = remote
             .zip(serving.clone())
             .map(|(remote, serving)| RemotePlan {
                 state_root: self.files_dir.join(&remote.state_dir),
                 relay: remote.relay.clone(),
                 serving,
+                lan_access,
+                teleop_allowed_topics: teleop_allowed_topics.clone(),
             });
         let gateway = serving.filter(|_| networked).map(|serving| {
+            // Allowlisted remote-teleop command topics are ingress topics written
+            // by paired remote operators, never LAN egress topics. Excluding them
+            // from the LAN gateway's egress announce list prevents the gateway
+            // from registering bridge flags on them (which would collide with
+            // paired remote ingress injectors when a LAN listener is also active).
+            let gateway_announce: Vec<String> = announce
+                .iter()
+                .filter(|topic| !teleop_allowed_topics.contains(topic))
+                .cloned()
+                .collect();
             GatewayStartPlan {
                 plan: GatewayPlan {
                     // The catalog still names every served topic; the list
@@ -1369,7 +1389,7 @@ impl EmbeddedRuntime {
                         GatewayEgressPolicy::AllowAll,
                         GatewayEgressPolicy::AllowList,
                     ),
-                    announce,
+                    announce: gateway_announce,
                     // Under `paired` the gateway opens no ingress bridge at
                     // all: no LAN subscriber, no demand token and no demand
                     // GET exists for a topic, so no frame can reach it.
@@ -1796,6 +1816,8 @@ fn build_into(
             relay: remote.relay.clone(),
             manager: Arc::clone(&manager),
             serving: remote.serving.clone(),
+            lan_access: remote.lan_access,
+            teleop_allowed_topics: remote.teleop_allowed_topics.clone(),
         })? {
             Bound::Hosted(plane) => run.remote = Some(plane),
             Bound::Stuck(mut stuck) => {
@@ -4358,6 +4380,8 @@ nodes:
             relay: RemoteRelay::Disabled,
             manager: local_manager("unwound_bind"),
             serving: SchemaServing::default(),
+            lan_access: LanAccess::Paired,
+            teleop_allowed_topics: Vec::new(),
         });
         let outcome = match bound {
             Ok(Bound::Stuck(plane)) => Ok(Some(plane)),
@@ -4406,6 +4430,8 @@ nodes:
             relay: RemoteRelay::Disabled,
             manager: local_manager("held_bind"),
             serving: SchemaServing::default(),
+            lan_access: LanAccess::Paired,
+            teleop_allowed_topics: Vec::new(),
         });
         let outcome = match bound {
             Ok(Bound::Stuck(plane)) => Ok(Some(plane)),

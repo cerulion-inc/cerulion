@@ -1337,6 +1337,27 @@ fn refresh_remaining(
     deadline.map_or(fallback, |deadline| deadline.saturating_duration_since(now))
 }
 
+/// Retire a rotated session that was never persisted to disk, bounded by the
+/// larger of what remains of the request budget and the settlement window.
+fn revoke_unpublished_session(
+    state: &AuthState,
+    deadline: Option<std::time::Instant>,
+    settlement_deadline: Option<std::time::Instant>,
+    now: std::time::Instant,
+) -> CliResult<()> {
+    let remaining = refresh_remaining(deadline, HTTP_TIMEOUT, now).max(refresh_remaining(
+        settlement_deadline,
+        Duration::ZERO,
+        now,
+    ));
+    if remaining.is_zero() {
+        return Err(CliError::Login(
+            "session refresh exceeded its time budget".into(),
+        ));
+    }
+    revoke_session_with_timeout(state, remaining)
+}
+
 /// The refresh both public wrappers call: [`refresh_session_with_settlement`]
 /// with [`REFRESH_SETTLEMENT_BUDGET`]. The wrappers pass the monotonic clock.
 fn refresh_session_until(
@@ -1433,7 +1454,7 @@ fn refresh_session_with_settlement(
     // So the exchange runs unlocked and the publication is conditional — a peer
     // that signed out or logged in while we were refreshing is NOT overwritten
     // with the session it just retired.
-    let publication = auth::with_store_lock_within(
+    let publication = match auth::with_store_lock_within(
         &auth_path,
         refresh_remaining(settlement_deadline, settlement, now()),
         || {
@@ -1450,8 +1471,41 @@ fn refresh_session_with_settlement(
                 other => Ok(other),
             }
         },
-    )
-    .map_err(|e| CliError::Login(format!("could not persist the refreshed session: {e}")))?;
+    ) {
+        Ok(publication) => publication,
+        Err(e) => {
+            // A peer holding the store lock past the settlement budget may
+            // have already published this same replayed pair (from the account
+            // service's reuse window). `auth.json` is renamed atomically, so a
+            // lock-free read catches that case before revoking a live session.
+            if auth::load_from(&auth_path)
+                .state()
+                .is_some_and(|c| c.refresh_token == new_state.refresh_token)
+            {
+                return Ok(Some(new_state));
+            }
+            // `write_to` is atomic (stage + rename), so any other lock timeout
+            // or write error leaves `new_state` unpersisted while the
+            // single-use refresh token is already spent. Retire the rotated
+            // pair so no orphaned session remains live at the account service.
+            return Err(
+                match revoke_unpublished_session(&new_state, deadline, settlement_deadline, now()) {
+                    Ok(()) => CliError::Login(format!(
+                        "could not persist the refreshed session: {e}; the rotated session was revoked"
+                    )),
+                    Err(revoke_err) => {
+                        tracing::warn!(
+                            error = %revoke_err,
+                            "could not revoke the unpublished refreshed session"
+                        );
+                        CliError::Login(format!(
+                            "could not persist the refreshed session: {e}; revoking the rotated session also failed: {revoke_err}"
+                        ))
+                    }
+                },
+            );
+        }
+    };
     if publication == RefreshPublication::AlreadyStored {
         // A peer writer (Studio's team page) stored this same pair first: the
         // service's reuse window answered both exchanges with the pair one
@@ -1464,15 +1518,8 @@ fn refresh_session_with_settlement(
         // revoked only the pair we exchanged, and a login or a peer's refresh
         // holds a different session. Retire it whatever replaced it, so no
         // session stays live at the service that this machine cannot sign out.
-        let remaining = refresh_remaining(settlement_deadline, HTTP_TIMEOUT, now());
-        let revoked = if remaining.is_zero() {
-            Err(CliError::Login(
-                "session refresh exceeded its time budget".into(),
-            ))
-        } else {
-            revoke_session_with_timeout(&new_state, remaining)
-        };
-        if let Err(e) = revoked {
+        if let Err(e) = revoke_unpublished_session(&new_state, deadline, settlement_deadline, now())
+        {
             tracing::warn!(error = %e, "could not revoke the unpublished refreshed session");
         }
         tracing::warn!(
@@ -2630,6 +2677,10 @@ mod tests {
         /// [`refresh_session_with_settlement`] with this settlement window,
         /// bounded at [`FIXTURE_CEILING`] on the moved clock.
         Settling(Duration),
+        /// [`refresh_session_with_settlement`] with this settlement window,
+        /// bounded at [`FIXTURE_CEILING`] on the real monotonic clock (the
+        /// request budget remains open after `settlement` elapses).
+        BoundedWithinBudget(Duration),
         /// [`refresh_session_until`], the entry both public wrappers call,
         /// bounded at [`FIXTURE_CEILING`] on the moved clock. It picks the
         /// settlement budget itself.
@@ -2637,6 +2688,16 @@ mod tests {
         /// The public [`refresh_session_if_stale`]: no request deadline, on the
         /// monotonic clock.
         Unbounded,
+    }
+
+    /// How the fake account service answers `POST /v1/auth/revoke`.
+    #[cfg(unix)]
+    enum RevokeReply {
+        Ok,
+        Error {
+            status: &'static str,
+            body: &'static str,
+        },
     }
 
     /// The stale pair the busy-store fixture seeds: its refresh token is the
@@ -2676,6 +2737,16 @@ mod tests {
         refresh: BusyRefresh,
         release: StoreRelease,
     ) -> BusyRefreshResult {
+        refresh_after_busy_store_with_revoke(replacement, refresh, release, RevokeReply::Ok)
+    }
+
+    #[cfg(unix)]
+    fn refresh_after_busy_store_with_revoke(
+        replacement: Option<AuthState>,
+        refresh: BusyRefresh,
+        release: StoreRelease,
+        revoke_reply: RevokeReply,
+    ) -> BusyRefreshResult {
         use std::io::{BufRead, BufReader, Read, Write};
         use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
         use std::sync::Arc;
@@ -2695,6 +2766,14 @@ mod tests {
         let (held, holding) = std::sync::mpsc::channel();
         let (rotated, rotation) = std::sync::mpsc::channel();
         let (returned, returning) = std::sync::mpsc::channel();
+        let (published, publication) = std::sync::mpsc::channel();
+        // A peer that keeps the store past the client's return and publishes a
+        // replacement there must have finished that write before the client
+        // sees the refresh reply. Otherwise the client can spend its whole
+        // settlement budget before the peer is scheduled, time out, and read
+        // the store before the replacement lands.
+        let publish_before_reply =
+            replacement.is_some() && matches!(release, StoreRelease::AfterReturn);
         let peer_path = path.clone();
         let peer = std::thread::spawn(move || {
             auth::with_store_lock(&peer_path, || {
@@ -2705,6 +2784,8 @@ mod tests {
                 if let Some(replacement) = replacement {
                     auth::write_to(&peer_path, &replacement)?;
                 }
+                // Dropped unread when the service did not wait for it.
+                let _ = published.send(());
                 if let StoreRelease::AfterReturn = release {
                     returning
                         .recv_timeout(FIXTURE_CEILING)
@@ -2772,7 +2853,15 @@ mod tests {
                 reader.read_exact(&mut body).unwrap();
                 drop(reader);
                 let body: serde_json::Value = serde_json::from_slice(&body).unwrap();
-                let reply = if operation == "refresh" {
+                if operation == "refresh" && publish_before_reply {
+                    rotated
+                        .send(())
+                        .expect("the peer holding the store exited early");
+                    publication
+                        .recv_timeout(FIXTURE_CEILING)
+                        .expect("the peer never published its replacement");
+                }
+                let (status_line, reply) = if operation == "refresh" {
                     assert!(
                         served.is_empty(),
                         "a refresh arrived after {served:?}; the single-use token is exchanged once"
@@ -2783,17 +2872,23 @@ mod tests {
                     );
                     // The client reads its clock again only after this reply.
                     service_clock.fetch_add(CLOCK_JUMP.as_secs(), Ordering::SeqCst);
-                    r#"{"session_token":"rotated-session","refresh_token":"rotated-refresh","expires_in":60}"#
+                    (
+                        "200 OK",
+                        r#"{"session_token":"rotated-session","refresh_token":"rotated-refresh","expires_in":60}"#,
+                    )
                 } else {
                     assert!(authorized_rotation);
                     assert_eq!(
                         body,
                         serde_json::json!({"refresh_token":"rotated-refresh", "token":"rotated-refresh"})
                     );
-                    "{}"
+                    match revoke_reply {
+                        RevokeReply::Ok => ("200 OK", "{}"),
+                        RevokeReply::Error { status, body } => (status, body),
+                    }
                 };
-                write!(stream, "HTTP/1.1 200 OK\r\nContent-Type: application/json\r\nConnection: close\r\nContent-Length: {}\r\n\r\n{reply}", reply.len()).unwrap();
-                if operation == "refresh" {
+                write!(stream, "HTTP/1.1 {status_line}\r\nContent-Type: application/json\r\nConnection: close\r\nContent-Length: {}\r\n\r\n{reply}", reply.len()).unwrap();
+                if operation == "refresh" && !publish_before_reply {
                     rotated.send(()).unwrap();
                 }
                 served.push(operation);
@@ -2808,6 +2903,12 @@ mod tests {
             BusyRefresh::Settling(settlement) => {
                 refresh_session_with_settlement(Some(deadline), &now, settlement, None)
             }
+            BusyRefresh::BoundedWithinBudget(settlement) => refresh_session_with_settlement(
+                Some(std::time::Instant::now() + FIXTURE_CEILING),
+                &std::time::Instant::now,
+                settlement,
+                None,
+            ),
             BusyRefresh::Shipped => refresh_session_until(Some(deadline), &now),
             BusyRefresh::Unbounded => refresh_session_if_stale(),
         };
@@ -2893,7 +2994,9 @@ mod tests {
     /// of the entry both public wrappers call ends at that budget. The wait is
     /// measured from the reply: a zero wait, or one taken from the passed
     /// request deadline, reports 0ms, and one longer than the shipped budget
-    /// reports more than 1000ms. The original pair stays.
+    /// reports more than 1000ms. Because the request deadline already passed,
+    /// no revoke is sent and the error reports the budget exhaustion. The
+    /// original pair stays.
     #[test]
     #[cfg(unix)]
     fn a_bounded_refresh_stops_waiting_for_a_busy_store_at_the_settlement_budget() {
@@ -2907,24 +3010,26 @@ mod tests {
             "could not persist the refreshed session: another Cerulion process is writing {} and did not finish within ",
             result.auth_path.display()
         );
+        let suffix =
+            "ms; revoking the rotated session also failed: session refresh exceeded its time budget";
         let waited_ms: u128 = error
             .strip_prefix(&prefix)
-            .and_then(|text| text.strip_suffix("ms"))
+            .and_then(|text| text.strip_suffix(suffix))
             .unwrap_or_else(|| panic!("the busy store must end the refresh: {error}"))
             .parse()
             .unwrap();
         assert!((1..=1_000).contains(&waited_ms), "{error}");
         assert_eq!(result.stored, busy_store_seeded_pair());
         assert_eq!(
-            result.served.first(),
-            Some(&"refresh"),
-            "the store wait follows the exchange"
+            result.served,
+            ["refresh"],
+            "the passed request budget skips the revoke without hanging"
         );
     }
 
     /// While a peer holds the store, the public unbounded refresh waits for it
-    /// exactly the settlement budget, as its refusal reports: a zero wait
-    /// reports 0ms, and the HTTP timeout 30000ms. The original pair stays.
+    /// exactly the settlement budget, then revokes the unpersisted rotated pair
+    /// at the account service and says so in the error. The original pair stays.
     #[test]
     #[cfg(unix)]
     fn an_unbounded_refresh_stops_waiting_for_a_busy_store_at_the_settlement_budget() {
@@ -2937,15 +3042,118 @@ mod tests {
         assert_eq!(
             error,
             format!(
-                "could not persist the refreshed session: another Cerulion process is writing {} and did not finish within 1000ms",
+                "could not persist the refreshed session: another Cerulion process is writing {} and did not finish within 1000ms; the rotated session was revoked",
                 result.auth_path.display()
             )
         );
         assert_eq!(result.stored, busy_store_seeded_pair());
         assert_eq!(
-            result.served.first(),
-            Some(&"refresh"),
-            "the store wait follows the exchange"
+            result.served,
+            ["refresh", "revoke"],
+            "the unpersisted rotated pair must be revoked at the account service"
+        );
+    }
+
+    /// When a bounded refresh times out waiting for the store lock while time
+    /// remains in the request budget, it revokes the unpersisted rotated pair
+    /// within that remaining budget and says so in the error.
+    #[test]
+    #[cfg(unix)]
+    fn a_bounded_refresh_with_remaining_budget_revokes_the_rotated_session_on_store_lock_timeout() {
+        let result = refresh_after_busy_store(
+            None,
+            BusyRefresh::BoundedWithinBudget(Duration::from_millis(50)),
+            StoreRelease::AfterReturn,
+        );
+        let error = result
+            .refreshed
+            .expect_err("a store held past the settlement budget refuses the publication")
+            .to_string();
+        let prefix = format!(
+            "could not persist the refreshed session: another Cerulion process is writing {} and did not finish within ",
+            result.auth_path.display()
+        );
+        let waited_ms: u128 = error
+            .strip_prefix(&prefix)
+            .and_then(|text| text.strip_suffix("ms; the rotated session was revoked"))
+            .unwrap_or_else(|| panic!("expected revoke confirmation in error: {error}"))
+            .parse()
+            .unwrap();
+        assert!((1..=50).contains(&waited_ms), "{error}");
+        assert_eq!(result.stored, busy_store_seeded_pair());
+        assert_eq!(
+            result.served,
+            ["refresh", "revoke"],
+            "the unpersisted rotated pair must be revoked within the remaining request budget"
+        );
+    }
+
+    /// When the revoke endpoint fails after a store-lock timeout, the error
+    /// reports the revoke failure rather than claiming the session was revoked.
+    #[test]
+    #[cfg(unix)]
+    fn a_failed_revoke_after_store_lock_timeout_reports_the_revoke_failure() {
+        let result = refresh_after_busy_store_with_revoke(
+            None,
+            BusyRefresh::BoundedWithinBudget(Duration::from_millis(50)),
+            StoreRelease::AfterReturn,
+            RevokeReply::Error {
+                status: "500 Internal Server Error",
+                body: r#"{"error":"server_error","error_description":"revoke backend unavailable"}"#,
+            },
+        );
+        let error = result
+            .refreshed
+            .expect_err("a store held past the settlement budget refuses the publication")
+            .to_string();
+        assert!(
+            error.starts_with("could not persist the refreshed session:"),
+            "{error}"
+        );
+        assert!(
+            error.ends_with(
+                "; revoking the rotated session also failed: /v1/auth/revoke refused (500 Internal Server Error): revoke backend unavailable"
+            ),
+            "{error}"
+        );
+        assert!(
+            !error.contains("the rotated session was revoked"),
+            "{error}"
+        );
+        assert_eq!(result.stored, busy_store_seeded_pair());
+        assert_eq!(result.served, ["refresh", "revoke"]);
+    }
+
+    /// When a peer holds the store lock past the settlement budget after
+    /// already publishing the same rotated pair (service reuse window), the
+    /// lock-timeout path must keep that saved pair instead of revoking it.
+    #[test]
+    #[cfg(unix)]
+    fn a_store_lock_timeout_does_not_revoke_a_rotated_pair_already_saved_by_the_lock_holder() {
+        let already_saved = AuthState {
+            account_id: "publication-account".into(),
+            session_token: "rotated-session".into(),
+            refresh_token: "rotated-refresh".into(),
+            expires_at_ns: auth::now_unix_ns().saturating_add(60_000_000_000),
+            logged_in_ever: true,
+            role: None,
+        };
+        let result = refresh_after_busy_store(
+            Some(already_saved.clone()),
+            BusyRefresh::BoundedWithinBudget(Duration::from_millis(50)),
+            StoreRelease::AfterReturn,
+        );
+        let returned = result
+            .refreshed
+            .unwrap()
+            .expect("the rotated pair already saved by the lock holder must be kept");
+        assert_eq!(returned.session_token, "rotated-session");
+        assert_eq!(returned.refresh_token, "rotated-refresh");
+        assert_eq!(result.stored, already_saved);
+        assert_eq!(
+            result.served,
+            ["refresh"],
+            "a rotated pair already saved in auth.json must not be revoked"
         );
     }
 

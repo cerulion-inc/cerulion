@@ -804,6 +804,58 @@ RCP errors derive from `cerulion.rcp.RcpError` (also exported on `cerulion`):
 - `RcpTransportError` - HTTP status, socket, timeout, SSE framing, or JSON
   protocol error.
 
+## SO-101 arm bridge (`cerulion.so101`)
+
+`cerulion.so101` (re-exported at top level on `cerulion`) is a pure-Python
+3.11+ standard-library bridge for 6-DOF SO-101 robotic arms using Feetech
+STS3215 servos (servo IDs 1..6: `shoulder_pan`, `shoulder_lift`, `elbow_flex`,
+`wrist_flex`, `wrist_roll`, `gripper`). Importing `cerulion.so101` works with
+or without the compiled `cerulion._native` extension. Real serial hardware via
+`FeetechSerialBus` imports `pyserial` lazily on `connect()` (`pip install
+pyserial`).
+
+```python-source
+from cerulion.so101 import (
+    FeetechSerialBus,
+    NativeTopicAdapter,
+    So101Bridge,
+    default_so101_calibrations,
+)
+
+bus = FeetechSerialBus("/dev/ttyACM0")
+topics = NativeTopicAdapter(use_typed_schema=True)
+with So101Bridge(
+    bus,
+    topics,
+    calibrations=default_so101_calibrations(),
+    limit_mode="clamp",
+    command_timeout_s=0.5,
+) as bridge:
+    bridge.start_background()
+```
+
+- **Calibration**: `JointCalibration(servo_id, name, zero_tick, direction,
+  min_rad, max_rad, max_step_rad)` maps 12-bit STS3215 ticks (`0..4095`) to
+  radians. `default_so101_calibrations()` returns standard 6-DOF limits and
+  per-step slew bounds.
+- **Verified torque-off**: torque starts OFF and is never held while idle.
+  `disable_torque_verified()` disables every servo with per-servo fault
+  isolation (one silent servo never blocks disabling the others), reads back
+  each servo's torque register, retries unresolved IDs, and raises
+  `So101TorqueOffError` if any servo refuses to release. It runs automatically
+  on `stop()`, `estop()`, context-manager exit, and watchdog expiry.
+- **Watchdog and e-stop**: `step()` (and `start_background()`, which calls
+  `step()` at `rate_hz`) enforces `command_timeout_s` against the last accepted
+  command, including when invalid commands are rejected. Standalone
+  `apply_command()` calls do not run the idle timeout until `step()` is called.
+  `estop()` latches under a shared lock, immediately runs verified torque-off,
+  and blocks goal writes until `clear_estop()` is called.
+- **Thread affinity and teleop**: native `Publisher`/`Subscriber` handles are
+  thread-bound, so `NativeTopicAdapter` binds lazily on first use; pass an
+  unbound adapter to `start_background()`. `So101TeleopBridge` keeps leader
+  torque strictly OFF, publishes teleop commands for Flashback/MCAP recording,
+  and stops the follower first on `estop()` or `stop()`.
+
 ## Errors
 
 Client errors derive from `cerulion.CerulionError`:

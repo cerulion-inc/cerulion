@@ -133,7 +133,7 @@ env:
   # examples-replay.yml carry the same two values, and
   # `tools/scripts/ci_cache_policy_check.py` (Lint job) holds every save step in
   # every workflow to this contract.
-  CACHE_SAVE_NAMESPACES: ${{ vars.CACHE_SAVE_NAMESPACES || 'macOS Linux' }}
+  CACHE_SAVE_NAMESPACES: ${{ vars.CACHE_SAVE_NAMESPACES || 'macOS Linux py-macOS py-Linux' }}
   CACHE_SAVE_ON_PULL_REQUEST: ${{ vars.CACHE_SAVE_ON_PULL_REQUEST }}
   CARGO_TERM_COLOR: always
   # THE SELECTION OFF SWITCH. `ci_changed_paths.sh` narrows a pull request's
@@ -271,6 +271,7 @@ jobs:
       code: ${{ steps.classify.outputs.code }}
       docs: ${{ steps.classify.outputs.docs }}
       pkgs: ${{ steps.classify.outputs.pkgs }}
+      python_macos: ${{ steps.classify.outputs.python_macos }}
     steps:
       # `fetch-depth: 0` because the diff is against the base this job resolves
       # below, which a shallow checkout does not have. It is the whole cost of
@@ -371,13 +372,14 @@ jobs:
           code=$(sed -n 's/^code=//p' "$RUNNER_TEMP/classes.txt")
           docs=$(sed -n 's/^docs=//p' "$RUNNER_TEMP/classes.txt")
           pkgs=$(sed -n 's/^pkgs=//p' "$RUNNER_TEMP/classes.txt")
+          python_macos=$(sed -n 's/^python_macos=//p' "$RUNNER_TEMP/classes.txt")
           # FAIL CLOSED on a class the classifier did not produce. An absent
           # output is the empty string in every job that consults it: `== 'true'`
           # is then false on every event, and `fromJSON('')` is an expression
           # error that fails the step rather than running it.
-          for value in "$packaging" "$code" "$docs" "$pkgs"; do
+          for value in "$packaging" "$code" "$docs" "$pkgs" "$python_macos"; do
             if [ -z "$value" ]; then
-              echo "the classifier produced no value for one of its four classes" >&2
+              echo "the classifier produced no value for one of its five classes" >&2
               exit 1
             fi
           done
@@ -391,6 +393,7 @@ jobs:
             echo "code=$code"
             echo "docs=$docs"
             echo "pkgs=$pkgs"
+            echo "python_macos=$python_macos"
           } >> "$GITHUB_OUTPUT"
 
   # THE PER-BINARY TEST ROUTER, IN SHADOW MODE. It computes which test binaries
@@ -1936,6 +1939,16 @@ jobs:
         run: |
           CERULION_APP_RUNTIME_LIB="$PWD/crates/cerulion_android/android/runtime/target/debug/libcerulion_sample_runtime.so" \
             cargo test --timings -p cerulion_android --test jni_java_test -- --ignored --test-threads=1
+
+      - name: Temi V3 JVM adapter merge-gating tests
+        run: |
+          out="$RUNNER_TEMP/temi-jvm-tests"
+          rm -rf "$out" && mkdir -p "$out"
+          javac -d "$out" \
+            crates/cerulion_android/java/com/cerulion/android/temi/*.java \
+            crates/cerulion_android/java_tests/com/cerulion/android/temi/TemiPhase1BMergeGateTest.java
+          java -cp "$out" com.cerulion.android.temi.TemiPhase1BMergeGateTest
+          rm -rf "$out"
 
       - name: Collect the cargo timing reports
         if: always()
@@ -5958,7 +5971,7 @@ jobs:
           CI_SELECTED_PACKAGES: ${{ needs.changes.outputs.pkgs }}
         run: |
           python3 -B tools/scripts/ci_built_tests.py phase wsd-fixtures -- cargo build --timings --locked -p cerulion_core -p test_node_cdylib -p test_node_params_no_symbol_cdylib --lib --test doc_inventory_discipline_test
-          python3 -B tools/scripts/ci_built_tests.py build --group packages cerulion_rcpd cerulion_dds cerulion-wire cerulion_mdns cerulion_tf cerulion_wsd
+          python3 -B tools/scripts/ci_built_tests.py build --group packages cerulion_rcpd cerulion_dds cerulion-wire cerulion_mdns cerulion_tf temi_safety_gate cerulion_wsd
       - name: cerulion_rcpd tests
         if: contains(fromJSON(needs.changes.outputs.pkgs), 'cerulion_rcpd')
         run: python3 -B tools/scripts/ci_built_tests.py run -- cargo test -p cerulion_rcpd
@@ -6004,6 +6017,15 @@ jobs:
           SELECTED: ${{ needs.changes.outputs.pkgs }}
         run: |
           echo "selection: skipped cerulion_tf (selected: $SELECTED)"
+      - name: temi_safety_gate tests
+        if: contains(fromJSON(needs.changes.outputs.pkgs), 'temi_safety_gate')
+        run: python3 -B tools/scripts/ci_built_tests.py run -- cargo test -p temi_safety_gate
+      - name: selection marker, temi_safety_gate
+        if: ${{ !contains(fromJSON(needs.changes.outputs.pkgs), 'temi_safety_gate') }}
+        env:
+          SELECTED: ${{ needs.changes.outputs.pkgs }}
+        run: |
+          echo "selection: skipped temi_safety_gate (selected: $SELECTED)"
       - name: cerulion_wsd tests
         if: contains(fromJSON(needs.changes.outputs.pkgs), 'cerulion_wsd')
         run: python3 -B tools/scripts/ci_built_tests.py run -- cargo test -p cerulion_wsd
@@ -7766,7 +7788,7 @@ jobs:
       - name: Build misc-b package tests once and run their doctests
         env:
           CI_SELECTED_PACKAGES: ${{ needs.changes.outputs.pkgs }}
-        run: python3 -B tools/scripts/ci_built_tests.py build --group packages cerulion_rcpd cerulion_dds cerulion-wire cerulion_mdns cerulion_tf cerulion_wsd
+        run: python3 -B tools/scripts/ci_built_tests.py build --group packages cerulion_rcpd cerulion_dds cerulion-wire cerulion_mdns cerulion_tf temi_safety_gate cerulion_wsd
       - name: cerulion_rcpd tests
         if: contains(fromJSON(needs.changes.outputs.pkgs), 'cerulion_rcpd')
         run: python3 -B tools/scripts/ci_built_tests.py run -- cargo test -p cerulion_rcpd
@@ -7812,6 +7834,15 @@ jobs:
           SELECTED: ${{ needs.changes.outputs.pkgs }}
         run: |
           echo "selection: skipped cerulion_tf (selected: $SELECTED)"
+      - name: temi_safety_gate tests
+        if: contains(fromJSON(needs.changes.outputs.pkgs), 'temi_safety_gate')
+        run: python3 -B tools/scripts/ci_built_tests.py run -- cargo test -p temi_safety_gate
+      - name: selection marker, temi_safety_gate
+        if: ${{ !contains(fromJSON(needs.changes.outputs.pkgs), 'temi_safety_gate') }}
+        env:
+          SELECTED: ${{ needs.changes.outputs.pkgs }}
+        run: |
+          echo "selection: skipped temi_safety_gate (selected: $SELECTED)"
       - name: Build cerulion_wsd node fixtures (unified)
         if: contains(fromJSON(needs.changes.outputs.pkgs), 'cerulion_wsd')
         run: python3 -B tools/scripts/ci_built_tests.py phase wsd-fixtures -- cargo build --timings --locked -p cerulion_wsd -p cerulion_rcpd -p cerulion_dds -p cerulion-wire -p cerulion_mdns -p cerulion_tf -p test_node_cdylib -p test_node_params_no_symbol_cdylib --lib --test binary_smoke_test
@@ -8027,14 +8058,14 @@ jobs:
   # Toolchain 1.95.0 to match the workspace's `rust-version` and the e2e
   # script's pin.
   #
-  # SELECTED like the test jobs. The wheel re-exports `cerulion_core`, so every
-  # build step is gated on that package being in the classifier's selection: a
-  # `crates/cerulion_py/**` path selects the whole workspace (the package is
-  # not a root-workspace member, so the selector falls back to every member), a
-  # `docs/**` path selects `cerulion_core` through its doc-pin marker, and a
-  # pull request that touches neither skips both wheel builds. `needs:
-  # [changes]` plus `!cancelled()` for the reason the `crate-tests` header
-  # gives: a failed classifier must red this job, never skip it.
+  # SELECTED like the test jobs. The Linux leg runs on every event (gated on
+  # `cerulion_core` in `pkgs`). The macOS leg runs on `push` to `main`,
+  # `workflow_dispatch`, and on `pull_request` / `merge_group` runs whose
+  # changed paths reach the code-derived Python client inputs computed by
+  # `tools/scripts/ci_test_router.py --python-client` (`python_macos`). Neither
+  # leg is a required status context (`tools/ci/required_contexts.txt`).
+  # `needs: [changes]` plus `!cancelled()` ensures a failed classifier reds this
+  # job rather than skipping it.
   python-client:
     name: Python client (${{ matrix.os }})
     needs: [changes]
@@ -8042,23 +8073,28 @@ jobs:
     strategy:
       fail-fast: false
       matrix:
-        os: [ubuntu-latest, macos-latest]
+        os: ${{ fromJSON(((github.event_name != 'pull_request' && github.event_name != 'merge_group') || needs.changes.outputs.python_macos == 'true') && '["ubuntu-latest", "macos-latest"]' || '["ubuntu-latest"]') }}
     runs-on: ${{ matrix.os }}
     # `actions: write` is for the cache prune step only (it deletes stale
     # entries of this job's cache namespace). Every other step needs read.
     permissions:
       contents: read
       actions: write
-    # The cargo cache for this job is restore-only (see the save step), so
-    # every run builds cold: about 30-46 minutes before pytest starts, and
-    # pytest itself takes up to 14 minutes on macOS. 60 minutes cancelled a
-    # run whose every step had passed, so the budget is 90.
     timeout-minutes: 90
     defaults:
       run:
         working-directory: crates/cerulion_py
     env:
       RUSTUP_TOOLCHAIN: 1.95.0
+      CARGO_PROFILE_DEV_DEBUG: line-tables-only
+      # Match the root workspace's release strip setting (`none`) so all
+      # release builds sharing `crates/cerulion_py/target` reuse compiled deps
+      # and macOS arm64 cdylibs (`libcerulion_pynode_*.dylib`) avoid ld64
+      # LINKEDIT string-pool misalignment under `strip = true`.
+      CARGO_PROFILE_RELEASE_STRIP: none
+      # Match maturin's macOS arm64 deployment target so `cargo build --release`
+      # and `maturin build --release` share compiled release dependencies.
+      MACOSX_DEPLOYMENT_TARGET: "11.0"
       # pyo3 must link the Python-node fixtures against the SAME interpreter
       # the pytest venv is made from (`python3 -m venv` below). Unset, pyo3
       # tries `python` first, which on macOS runners can be a different
@@ -8067,6 +8103,9 @@ jobs:
       PYO3_PYTHON: python3
     steps:
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          fetch-depth: 200
+          filter: blob:none
 
       - name: Log the runner's CPU and memory
         run: |
@@ -8079,10 +8118,11 @@ jobs:
           toolchain: 1.95.0
           components: rustfmt, clippy
 
-      # Keyed on the workspace's OWN lockfile: the root lock does not cover
-      # it, and `crates/cerulion_py/target` is the directory the cargo
-      # invocations below fill. Restore-only under the default save policy
-      # (the `py-<os>` namespace is not in `CACHE_SAVE_NAMESPACES`).
+      # Keyed on both the Python workspace lockfile and the root lockfile: all
+      # cargo builds in this job (wheel, interop fixture, batched pynodes, and
+      # cerulion_cli / test_node_macro_period_cdylib) share
+      # `crates/cerulion_py/target`, trimmed via `ci_cache_trim_target.sh`
+      # before saving under `py-<os>`.
       - name: Cache cargo (restore)
         id: cache-restore-1
         uses: actions/cache/restore@55cc8345863c7cc4c66a329aec7e433d2d1c52a9 # v6.1.0
@@ -8091,11 +8131,24 @@ jobs:
             ~/.cargo/registry
             ~/.cargo/git
             crates/cerulion_py/target
-          key: cargo-py-${{ runner.os }}-${{ github.ref == 'refs/heads/main' && 'main' || 'pr' }}-${{ hashFiles('crates/cerulion_py/Cargo.lock') }}
+          key: cargo-py-${{ runner.os }}-${{ github.ref == 'refs/heads/main' && 'main' || 'pr' }}-${{ hashFiles('crates/cerulion_py/Cargo.lock', 'Cargo.lock') }}
           restore-keys: |
             cargo-py-${{ runner.os }}-${{ github.ref == 'refs/heads/main' && 'main' || 'pr' }}-
             cargo-py-${{ runner.os }}-main-
             cargo-py-${{ runner.os }}-
+
+      - name: Restore git mtimes
+        working-directory: ${{ github.workspace }}
+        run: python3 -B tools/scripts/ci_restore_git_mtime.py crates/cerulion_py/target
+
+      - name: Cache cargo (age the restored fingerprints)
+        if: >-
+          steps.cache-restore-1.outputs.cache-hit != 'true'
+          && github.event_name != 'merge_group'
+          && github.ref == 'refs/heads/main'
+          && (env.CACHE_SAVE_NAMESPACES == 'all' || contains(format(' {0} ', env.CACHE_SAVE_NAMESPACES), format(' py-{0} ', runner.os)))
+        working-directory: ${{ github.workspace }}
+        run: bash tools/scripts/ci_cache_trim_target.sh age crates/cerulion_py/target
 
       - name: cargo fmt --check
         if: contains(fromJSON(needs.changes.outputs.pkgs), 'cerulion_core')
@@ -8112,25 +8165,25 @@ jobs:
       - name: PyNode host unit tests
         if: contains(fromJSON(needs.changes.outputs.pkgs), 'cerulion_core')
         run: cargo test --timings --locked -p cerulion_pynode
-      - name: Build the interop fixture
+      # Python-node fixtures, the interop fixture, and the CLI must share one
+      # rustc (the job's RUSTUP_TOOLCHAIN) so the loader's compiler fingerprint
+      # matches. All 20 pynode fixtures and `cerulion_py_fixtures` build in one
+      # parallel workspace invocation sharing `crates/cerulion_py/target/release`
+      # with `cerulion_cli`, `test_node_macro_period_cdylib`, and the maturin
+      # wheel build below.
+      - name: Build Python-node fixtures, interop fixture, and the cerulion CLI
         if: contains(fromJSON(needs.changes.outputs.pkgs), 'cerulion_core')
-        run: cargo build --timings --release --locked -p cerulion_py_fixtures
+        run: |
+          set -eu
+          PY_TARGET="$PWD/target"
+          cargo build --timings --release --locked --workspace --exclude cerulion_py
+          cd ../..
+          CARGO_TARGET_DIR="$PY_TARGET" cargo build --timings --release --locked -p cerulion_cli -p test_node_macro_period_cdylib
       # Builds the wheel, installs it into a fresh venv and diffs the
       # fixture round-trip against its literal expected output.
       - name: Fresh-venv wheel round-trip
         if: contains(fromJSON(needs.changes.outputs.pkgs), 'cerulion_core')
         run: ./scripts/e2e_fresh_venv.sh
-      # Python-node fixtures and the CLI must share one rustc (the job's
-      # RUSTUP_TOOLCHAIN) so the loader's compiler fingerprint matches.
-      - name: Build Python-node fixtures and the cerulion CLI
-        if: contains(fromJSON(needs.changes.outputs.pkgs), 'cerulion_core')
-        run: |
-          set -eu
-          for manifest in fixtures/pynodes/*/Cargo.toml fixtures/pynodes/shared/nodes/*/Cargo.toml fixtures/pynodes/parity/nodes/*/Cargo.toml; do
-            CARGO_TARGET_DIR="$PWD/target/pynodes" cargo build --timings --release --manifest-path "$manifest"
-          done
-          cd ../..
-          cargo build --timings --release -p cerulion_cli -p test_node_macro_period_cdylib
       - name: pytest (installed wheel, run from outside the tree)
         if: contains(fromJSON(needs.changes.outputs.pkgs), 'cerulion_core')
         run: |
@@ -8139,9 +8192,10 @@ jobs:
           "$RUNNER_TEMP/pyvenv/bin/pip" install -q --no-deps dist/cerulion-*.whl
           "$RUNNER_TEMP/pyvenv/bin/pip" install -q 'numpy>=1.26' 'pytest>=8,<9' 'pyright==1.1.414'
           export CERULION_PY_FIXTURE="$PWD/target/release/cerulion_py_fixture"
-          export CERULION_PYNODE_DIR="$PWD/target/pynodes"
-          export CERULION_CLI_BIN="$GITHUB_WORKSPACE/target/release/cerulion"
-          export CERULION_ROOT_TARGET_DIR="$GITHUB_WORKSPACE/target"
+          export CERULION_PYNODE_DIR="$PWD/target"
+          export CERULION_CLI_BIN="$PWD/target/release/cerulion"
+          export CERULION_ROOT_TARGET_DIR="$PWD/target"
+          export CERULION_PY_CLI_BUILD_DIR="$PWD/target"
           export CERULION_PYTHON="$RUNNER_TEMP/pyvenv/bin/python"
           CERULION_PY_PATH="$("$CERULION_PYTHON" -c 'import sysconfig; print(sysconfig.get_paths()["purelib"])')"
           export CERULION_PY_PATH
@@ -8162,7 +8216,7 @@ jobs:
         timeout-minutes: 2
         working-directory: ${{ github.workspace }}
         run: |
-          for dir in target crates/cerulion_py/target crates/cerulion_py/target/pynodes; do
+          for dir in crates/cerulion_py/target; do
             if [ -d "$dir/cargo-timings" ]; then rm -f "$dir/cargo-timings/cargo-timing.html" || true; if ! { mkdir -p "$RUNNER_TEMP/cargo-timings/$dir" && mv "$dir/cargo-timings" "$RUNNER_TEMP/cargo-timings/$dir/"; }; then echo "::warning::$dir/cargo-timings could not be moved, so it is deleted"; rm -rf "$dir/cargo-timings"; fi; fi
           done
 
@@ -8177,6 +8231,17 @@ jobs:
           retention-days: 7
           if-no-files-found: ignore
 
+      - name: Trim the units this run did not use
+        if: >-
+          steps.cache-restore-1.outputs.cache-hit != 'true'
+          && github.event_name != 'merge_group'
+          && github.ref == 'refs/heads/main'
+          && (env.CACHE_SAVE_NAMESPACES == 'all' || contains(format(' {0} ', env.CACHE_SAVE_NAMESPACES), format(' py-{0} ', runner.os)))
+        working-directory: ${{ github.workspace }}
+        run: |
+          bash tools/scripts/ci_cache_trim_target.sh trim crates/cerulion_py/target
+          python3 -B tools/scripts/ci_restore_git_mtime.py --stamp crates/cerulion_py/target
+
       # Cache save policy: see the CACHE_SAVE_* keys in the workflow `env` block.
       # Run from the repository root: the job's default working directory is
       # the Python workspace, and the prune script is root-relative.
@@ -8188,7 +8253,7 @@ jobs:
         env:
           GH_TOKEN: ${{ github.token }}
         working-directory: ${{ github.workspace }}
-        run: bash tools/scripts/ci_cache_prune.sh "cargo-py-${{ runner.os }}-${{ github.ref == 'refs/heads/main' && 'main' || 'pr' }}-${{ hashFiles('crates/cerulion_py/Cargo.lock') }}"
+        run: bash tools/scripts/ci_cache_prune.sh "cargo-py-${{ runner.os }}-${{ github.ref == 'refs/heads/main' && 'main' || 'pr' }}-${{ hashFiles('crates/cerulion_py/Cargo.lock', 'Cargo.lock') }}"
 
       # Saved as the LAST step so a green job stores what it built, and never
       # from a merge-queue build: its branch is deleted after the batch, so
@@ -8207,7 +8272,7 @@ jobs:
             ~/.cargo/registry
             ~/.cargo/git
             crates/cerulion_py/target
-          key: cargo-py-${{ runner.os }}-${{ github.ref == 'refs/heads/main' && 'main' || 'pr' }}-${{ hashFiles('crates/cerulion_py/Cargo.lock') }}
+          key: cargo-py-${{ runner.os }}-${{ github.ref == 'refs/heads/main' && 'main' || 'pr' }}-${{ hashFiles('crates/cerulion_py/Cargo.lock', 'Cargo.lock') }}
 
   # THE HARNESS FOLDER (`harness/`): Python, shell and data that no Rust package
   # builds, checked on Linux alone. Nothing in it compiles; the checks are
@@ -9763,3 +9828,127 @@ jobs:
       # The Python client's own workspace and lockfile, under the same policy.
       - name: Run cargo-deny (crates/cerulion_py)
         run: cargo deny --manifest-path crates/cerulion_py/Cargo.toml --config tools/release/deny.toml check advisories licenses bans sources
+
+  heaphook-tls-matrix:
+    name: Heaphook TLS matrix (${{ matrix.os }})
+    runs-on: ${{ matrix.os }}
+    needs: [changes]
+    if: ${{ !cancelled() && contains(fromJSON(needs.changes.outputs.pkgs), 'cerulion_heaphook') }}
+    timeout-minutes: 20
+    strategy:
+      fail-fast: false
+      matrix:
+        os: [ubuntu-22.04, ubuntu-24.04, ubuntu-24.04-arm]
+    env:
+      CARGO_PROFILE_DEV_DEBUG: line-tables-only
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+      - name: Install Rust toolchain
+        uses: dtolnay/rust-toolchain@02cb101ec7c40f2c49e1d9714d64511d8e1b74de # master
+        with:
+          toolchain: stable
+      - name: Build heaphook shared library and probes
+        run: cargo build --locked -p cerulion_heaphook -p heaphook_probe -p heaphook_shim
+      - name: cerulion_heaphook e2e tests
+        run: cargo test --locked -p cerulion_heaphook --test heaphook_e2e_test
+      - name: Build release heaphook
+        if: ${{ !cancelled() }}
+        run: cargo build --release --locked -p cerulion_heaphook
+      - name: Dynamic TLS reachability on the release library
+        if: ${{ !cancelled() }}
+        run: python3 tools/ci/check_heaphook_dynamic_tls.py target/release/libcerulion_heaphook.so
+      - name: Dynamic TLS reachability fails on the published 2.2.0 library
+        if: ${{ !cancelled() }}
+        run: |
+          set -euo pipefail
+          arch=$(uname -m)
+          case "$arch" in
+            x86_64) triple=x86_64-unknown-linux-gnu ;;
+            aarch64) triple=aarch64-unknown-linux-gnu ;;
+            *) echo "unexpected arch $arch"; exit 1 ;;
+          esac
+          curl -fsSL --retry 5 --retry-delay 5 --connect-timeout 30 --max-time 300 -o /tmp/cerulion-2.2.0.tar.gz "https://github.com/cerulion-inc/cerulion/releases/download/v2.2.0/cerulion-2.2.0-${triple}.tar.gz"
+          mkdir -p /tmp/cerulion-2.2.0
+          tar -xzf /tmp/cerulion-2.2.0.tar.gz -C /tmp/cerulion-2.2.0
+          old=$(find /tmp/cerulion-2.2.0 -name libcerulion_heaphook.so | head -n 1)
+          sha256sum "$old"
+          set +e
+          python3 tools/ci/check_heaphook_dynamic_tls.py "$old"
+          rc=$?
+          set -e
+          # The checker exits 0 when clean, 1 only when a hooked function
+          # reaches dynamic TLS, and 2 when it could not analyze the library.
+          if [ "$rc" -ne 1 ]; then
+            echo "published 2.2.0 library did not fail with the dynamic-TLS exit code 1 (exit $rc)"
+            exit 1
+          fi
+          echo "published 2.2.0 library failed the check as expected (exit $rc)"
+      - name: Allocation cost before and after
+        if: ${{ !cancelled() }}
+        env:
+          BASE_SHA: ${{ github.event.pull_request.base.sha || github.event.before }}
+        run: |
+          set -euo pipefail
+          pub220=$(find /tmp/cerulion-2.2.0 -name libcerulion_heaphook.so | head -n 1)
+          base_ref="${BASE_SHA:-}"
+          if [ -z "$base_ref" ] || [ "$base_ref" = "0000000000000000000000000000000000000000" ]; then
+            git fetch --depth=1 origin main
+            base_ref="origin/main"
+          else
+            git fetch --depth=1 origin "$base_ref"
+          fi
+          rm -rf /tmp/base-heaphook
+          git worktree add --detach /tmp/base-heaphook "$base_ref"
+          (cd /tmp/base-heaphook && cargo build --release --locked -p cerulion_heaphook)
+          base_so=/tmp/base-heaphook/target/release/libcerulion_heaphook.so
+          gcc -O2 -pthread tools/ci/heaphook_alloc_cost.c -o /tmp/heaphook_alloc_cost
+          python3 tools/ci/heaphook_alloc_cost.py /tmp/heaphook_alloc_cost "$base_so" target/release/libcerulion_heaphook.so "$pub220"
+          git worktree remove --force /tmp/base-heaphook || rm -rf /tmp/base-heaphook
+  heaphook-gz-sim:
+    name: Heaphook gz sim (${{ matrix.os }})
+    runs-on: ${{ matrix.os }}
+    needs: [changes]
+    if: ${{ !cancelled() && contains(fromJSON(needs.changes.outputs.pkgs), 'cerulion_heaphook') }}
+    timeout-minutes: 40
+    strategy:
+      fail-fast: false
+      matrix:
+        os: [ubuntu-24.04, ubuntu-24.04-arm]
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+      - name: Install Rust toolchain
+        uses: dtolnay/rust-toolchain@02cb101ec7c40f2c49e1d9714d64511d8e1b74de # master
+        with:
+          toolchain: stable
+      - name: Build release heaphook
+        run: cargo build --release --locked -p cerulion_heaphook
+      - name: gz sim on Jazzy with the runner-built hook
+        run: |
+          set -euo pipefail
+          arch=$(uname -m)
+          case "$arch" in
+            x86_64) triple=x86_64-unknown-linux-gnu ;;
+            aarch64) triple=aarch64-unknown-linux-gnu ;;
+            *) echo "unexpected arch $arch"; exit 1 ;;
+          esac
+          curl -fsSL --retry 5 --retry-delay 5 --connect-timeout 30 --max-time 300 -o /tmp/cerulion-2.2.0.tar.gz "https://github.com/cerulion-inc/cerulion/releases/download/v2.2.0/cerulion-2.2.0-${triple}.tar.gz"
+          mkdir -p /tmp/cerulion-2.2.0
+          tar -xzf /tmp/cerulion-2.2.0.tar.gz -C /tmp/cerulion-2.2.0
+          old=$(find /tmp/cerulion-2.2.0 -name libcerulion_heaphook.so | head -n 1)
+          new="$PWD/target/release/libcerulion_heaphook.so"
+          sha256sum "$old" "$new"
+          mkdir -p "$PWD/gz-sim-evidence"
+          docker run --rm \
+            -e "HOST_ARCH=$arch" \
+            -v "$old:/hooks/old.so:ro" \
+            -v "$new:/hooks/new.so:ro" \
+            -v "$PWD/tools/ci/run_gz_sim_heaphook.sh:/hooks/run_gz_sim.sh:ro" \
+            -v "$PWD/gz-sim-evidence:/evidence" \
+            ros:jazzy bash /hooks/run_gz_sim.sh
+      - name: Upload gz sim evidence
+        if: always()
+        uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
+        with:
+          name: heaphook-gz-sim-evidence-${{ matrix.os }}
+          path: gz-sim-evidence/
+          retention-days: 7
