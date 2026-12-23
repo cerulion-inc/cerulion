@@ -8797,6 +8797,9 @@ jobs:
       CARGO_PROFILE_DEV_DEBUG: line-tables-only
     steps:
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          fetch-depth: 200
+          filter: blob:none
 
       # Reclaim preinstalled SDK bloat (crib netd-wan) so the restored target
       # and the iroh tree fit on the stock runner.
@@ -8827,6 +8830,10 @@ jobs:
             cargo-${{ runner.os }}-${{ github.ref == 'refs/heads/main' && 'main' || 'pr' }}-
             cargo-${{ runner.os }}-main-
             cargo-${{ runner.os }}-
+
+      - name: Restore git mtimes
+        if: contains(fromJSON(needs.changes.outputs.pkgs), 'cerulion_netd')
+        run: python3 -B tools/scripts/ci_restore_git_mtime.py target
 
       - name: cerulion_netd owner pair transition test, 20 runs
         if: contains(fromJSON(needs.changes.outputs.pkgs), 'cerulion_netd')
