@@ -1348,6 +1348,12 @@ jobs:
       actions: write
     timeout-minutes: 45
     steps:
+      # The NDK download and unzip do not need the checkout, so start them first
+      # and join before the build.
+      - name: Install Android NDK (background)
+        run: |
+          ("$ANDROID_HOME/cmdline-tools/latest/bin/sdkmanager" --install "ndk;27.2.12479018" > "$RUNNER_TEMP/ndk-install.log" 2>&1; echo "$?" > "$RUNNER_TEMP/ndk-install.status") & disown
+
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
         with:
           fetch-depth: 200
@@ -1364,9 +1370,13 @@ jobs:
           toolchain: stable
           targets: aarch64-linux-android
 
-      - name: Install Android NDK
+      - name: Install Android NDK (join)
         run: |
-          "$ANDROID_HOME/cmdline-tools/latest/bin/sdkmanager" --install "ndk;27.2.12479018"
+          while [ ! -f "$RUNNER_TEMP/ndk-install.status" ]; do sleep 1; done
+          cat "$RUNNER_TEMP/ndk-install.log"
+          status=$(cat "$RUNNER_TEMP/ndk-install.status")
+          [ "$status" = 0 ] || { echo "::error::NDK install failed with status $status"; exit "$status"; }
+          test -d "$ANDROID_HOME/ndk/27.2.12479018"
           echo "ANDROID_NDK_HOME=$ANDROID_HOME/ndk/27.2.12479018" >> "$GITHUB_ENV"
           echo "ANDROID_NDK_ROOT=$ANDROID_HOME/ndk/27.2.12479018" >> "$GITHUB_ENV"
 
@@ -1377,7 +1387,7 @@ jobs:
             aarch64|arm64) triple=aarch64-unknown-linux-gnu; sha=87ff3bf1fa9dfe630b4037f3ce90b3ab9af90477b8dfc772208e466cbcaa4e57 ;;
             *) echo "::error::no prebuilt cargo-ndk for $(uname -m)"; exit 1 ;;
           esac
-          curl -fsSL --retry 3 -o "$RUNNER_TEMP/cargo-ndk.tgz" "https://github.com/bbqsrc/cargo-ndk/releases/download/v4.1.2/cargo-ndk-$triple-v4.1.2.tgz"
+          curl -fsSL --retry 3 --connect-timeout 20 --max-time 120 -o "$RUNNER_TEMP/cargo-ndk.tgz" "https://github.com/bbqsrc/cargo-ndk/releases/download/v4.1.2/cargo-ndk-$triple-v4.1.2.tgz"
           echo "$sha  $RUNNER_TEMP/cargo-ndk.tgz" | sha256sum -c -
           mkdir -p "$HOME/.cargo/bin"
           tar -xzf "$RUNNER_TEMP/cargo-ndk.tgz" -C "$HOME/.cargo/bin" --strip-components=1
@@ -8100,10 +8110,21 @@ jobs:
           python3 -m venv "$RUNNER_TEMP/pyvenv"
           "$RUNNER_TEMP/pyvenv/bin/pip" install -q 'maturin>=1.15,<2' 'numpy>=1.26' 'pytest>=8,<9' 'pyright==1.1.414' &
           pid_pip=$!
-          (cd ../.. && CARGO_TARGET_DIR="$PY_TARGET" cargo build --timings --locked --no-default-features -p cerulion_cli -p test_node_macro_period_cdylib --features test_node_macro_period_cdylib/default)
+          # The debug CLI build and the release wheel build write different
+          # profiles, so run them side by side in separate target directories.
+          # Hard links seed the wheel directory with the restored cache; cargo
+          # replaces files by rename, so neither build edits the other's files.
+          (cd ../.. && CARGO_TARGET_DIR="$PY_TARGET" cargo build --timings --locked --no-default-features -p cerulion_cli -p test_node_macro_period_cdylib --features test_node_macro_period_cdylib/default > "$RUNNER_TEMP/py-cli-build.log" 2>&1; echo "$?" > "$RUNNER_TEMP/py-cli-build.status") & disown
           wait "$pid_pip"
           mkdir -p dist
-          "$RUNNER_TEMP/pyvenv/bin/maturin" build --release --locked -m Cargo.toml -o dist
+          wheel_target="$PWD/target-wheel"
+          rm -rf "$wheel_target"
+          if [ -d "$PY_TARGET" ]; then cp -al "$PY_TARGET" "$wheel_target"; else mkdir -p "$wheel_target"; fi
+          CARGO_TARGET_DIR="$wheel_target" "$RUNNER_TEMP/pyvenv/bin/maturin" build --release --locked -m Cargo.toml -o dist
+          while [ ! -f "$RUNNER_TEMP/py-cli-build.status" ]; do sleep 2; done
+          cat "$RUNNER_TEMP/py-cli-build.log"
+          status=$(cat "$RUNNER_TEMP/py-cli-build.status")
+          [ "$status" = 0 ] || { echo "::error::debug CLI build failed with status $status"; exit "$status"; }
 
       - name: pytest (CLI Python-node e2e, run from outside the tree)
         if: contains(fromJSON(needs.changes.outputs.pkgs), 'cerulion_core')
