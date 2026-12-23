@@ -1918,7 +1918,9 @@ fn send_goal_client(transport: &Arc<TransportManager>, service: &str, n: u64) ->
 /// without any `list_topics()` scan.
 #[test]
 fn direct_notify_prewarms_in_process_client_without_list_topics() {
-    use cerulion_core::transport::service::prewarm_list_scans_for_test;
+    use cerulion_core::transport::service::{
+        last_direct_prewarm_thread_for_test, prewarm_list_scans_for_test,
+    };
     let transport = test_transport("direct_notify");
     let send_goal = format!("{}/_action/send_goal", unique_service("/direct_nav"));
     let server = send_goal_server(&transport, &send_goal);
@@ -1933,6 +1935,13 @@ fn direct_notify_prewarms_in_process_client_without_list_topics() {
             .known_client_count()
             == 1),
         "direct notify should pre-warm the in-process client"
+    );
+    let (thread_name, _) = last_direct_prewarm_thread_for_test()
+        .expect("direct notify should record its fast-lane worker thread");
+    assert_eq!(
+        thread_name.as_deref(),
+        Some("cer-svc-direct"),
+        "direct notify must run on the dedicated cer-svc-direct fast-lane thread"
     );
     assert_eq!(
         prewarm_list_scans_for_test(),
@@ -1961,7 +1970,10 @@ fn client_created_before_send_goal_server_is_prewarmed_on_registration() {
 /// `list_topics()`; and a server at the 32-slot cap never scans.
 #[test]
 fn list_topics_gate_skips_when_no_new_publishers_and_at_cap() {
-    use cerulion_core::transport::service::prewarm_list_scans_for_test;
+    use cerulion_core::transport::service::{
+        prewarm_dirty_generation_for_test, prewarm_evaluated_generation_for_test,
+        prewarm_list_scans_for_test,
+    };
     let transport = test_transport("gate");
     let send_goal = format!("{}/_action/send_goal", unique_service("/gate_nav"));
     let server = send_goal_server(&transport, &send_goal);
@@ -1970,15 +1982,25 @@ fn list_topics_gate_skips_when_no_new_publishers_and_at_cap() {
         .known_client_count()
         == 1));
 
-    // pub_count <= known: a new server registration wakes the worker, but
-    // this server has nothing new to discover. Stay inside the 5 s tick.
-    let before = settled_list_scans(
-        std::time::Duration::from_millis(400),
-        std::time::Duration::from_secs(3),
+    // pub_count <= known: a new server registration wakes the worker, which
+    // evaluates wants_list_scan() and skips list_topics().
+    let settle_gen = prewarm_dirty_generation_for_test();
+    assert!(
+        wait_until(std::time::Duration::from_secs(3), || {
+            prewarm_evaluated_generation_for_test() >= settle_gen
+        }),
+        "pre-warm worker should finish initial gate evaluation"
     );
+    let before = prewarm_list_scans_for_test();
     let other = format!("{}/_action/send_goal", unique_service("/gate_other_nav"));
     let _other_server = send_goal_server(&transport, &other);
-    std::thread::sleep(std::time::Duration::from_millis(500));
+    let target_gen = prewarm_dirty_generation_for_test();
+    assert!(
+        wait_until(std::time::Duration::from_secs(3), || {
+            prewarm_evaluated_generation_for_test() >= target_gen
+        }),
+        "pre-warm worker should evaluate the gate after _other_server registration"
+    );
     assert_eq!(
         prewarm_list_scans_for_test(),
         before,
@@ -2009,17 +2031,27 @@ fn list_topics_gate_skips_when_no_new_publishers_and_at_cap() {
         "server should pre-warm up to the cap, got {}",
         server.known_client_count()
     );
-    let before = settled_list_scans(
-        std::time::Duration::from_millis(400),
-        std::time::Duration::from_secs(3),
+    let settle_gen = prewarm_dirty_generation_for_test();
+    assert!(
+        wait_until(std::time::Duration::from_secs(3), || {
+            prewarm_evaluated_generation_for_test() >= settle_gen
+        }),
+        "pre-warm worker should settle before cap check"
     );
+    let before = prewarm_list_scans_for_test();
     // Drop one live client and add another: publishers > known live, but the
     // server still holds 32 slots, so the cap must skip the scan.
     clients.pop();
     clients.push(send_goal_client(&transport, &send_goal, 32));
     let third = format!("{}/_action/send_goal", unique_service("/gate_third_nav"));
     let _third_server = send_goal_server(&transport, &third);
-    std::thread::sleep(std::time::Duration::from_millis(500));
+    let target_gen = prewarm_dirty_generation_for_test();
+    assert!(
+        wait_until(std::time::Duration::from_secs(3), || {
+            prewarm_evaluated_generation_for_test() >= target_gen
+        }),
+        "pre-warm worker should evaluate the gate at cap"
+    );
     assert_eq!(server.known_client_count(), 32, "cap holds at 32");
     assert_eq!(
         prewarm_list_scans_for_test(),
