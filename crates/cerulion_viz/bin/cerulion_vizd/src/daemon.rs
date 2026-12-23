@@ -334,6 +334,13 @@ struct TopicStat {
     /// Whether the once-per-topic local recipe-3 custom-type warning has been
     /// emitted for this tap.
     local_recipe3_warned: bool,
+    /// Set by a no-robot local attach whose recipe-3 frames could not be checked
+    /// against the definitions of the robot they may come from: the mirror
+    /// registry could not be read completely, or the origin robot's catalog or
+    /// definitions could not be read. While set, frames that decode only through
+    /// recipe 3 are not rendered, sampled or resolved for this tap. Recipe 4
+    /// frames are unaffected. Dies with the tap's stats on detach.
+    recipe3_unverified: bool,
     /// Walker generation at which [`Self::resolved`] was last verified against a
     /// live frame. When the walker has not been replaced (`resolved_walker_gen ==
     /// current_gen`), already-resolved topics skip per-frame re-resolution.
@@ -4311,23 +4318,101 @@ impl Ctx {
         }
     }
 
-    /// A locally visible topic that is a known netd mirror carries frames from
-    /// its origin robot, so a no-robot attach checks that robot's recipe-3
-    /// definitions exactly as a remote attach does, without demanding anything.
-    /// Returns the refusal when the robot's definitions differ, are missing for a
-    /// custom type, or conflict with definitions this viewer saw earlier.
-    fn check_local_mirror_recipe3_definition(&self, topic: &str) -> Option<String> {
-        self.manager.network()?;
-        let robot = self.gather_mirror_provenance().get(topic).cloned()?;
-        let err = self.resolve_remote_type(topic, &robot, None).err()?;
-        err.recipe3_definition_refusal.then_some(err.message)
+    /// Decide how a no-robot attach to a locally visible `topic` treats recipe-3
+    /// frames. The topic may be a genuine local producer or a live netd mirror of
+    /// a robot, and only a CURRENT provenance answer can tell them apart.
+    ///
+    /// - the registry answered completely and does not list `topic`: local, unchanged;
+    /// - the registry lists `topic` under a robot: check that robot's recipe-3
+    ///   definitions as a remote attach does, without demanding. A definition
+    ///   refusal is returned. When the check cannot be completed (the catalog or
+    ///   the robot cannot be read, or the daemon has no network), the attach goes
+    ///   ahead but recipe-3 frames are withheld;
+    /// - the registry could not be read, or did not answer completely and does
+    ///   not list `topic`: it is unknown whether the topic is a mirror, so the
+    ///   attach goes ahead but recipe-3 frames are withheld.
+    ///
+    /// Reads the registry fresh on every call instead of the cached snapshot, so a
+    /// provenance entry left by an earlier mirror cannot refuse a genuine local
+    /// topic that reuses the name.
+    fn check_local_mirror_recipe3_definition(&self, topic: &str) -> LocalRecipe3Check {
+        let gathered = self.manager.gather_mirror_provenance_checked(
+            cerulion_core::transport::mirror_registry::MIRROR_GATHER_WINDOW,
+        );
+        let robot = match gathered {
+            Ok(gather) => {
+                let robot = gather
+                    .records
+                    .iter()
+                    .find(|r| r.topic == topic)
+                    .map(|r| r.origin_robot.clone());
+                match robot {
+                    Some(robot) => robot,
+                    None
+                        if gather.completeness
+                            == cerulion_core::transport::mirror_registry::GatherCompleteness::Settled =>
+                    {
+                        return LocalRecipe3Check::Decode;
+                    }
+                    None => return LocalRecipe3Check::WithholdRecipe3,
+                }
+            }
+            Err(e) => {
+                tracing::debug!(
+                    topic = %topic, error = %e,
+                    "cerulion-vizd: mirror-provenance gather failed on a local attach; \
+                     recipe-3 frames are withheld until the topic's origin can be checked"
+                );
+                return LocalRecipe3Check::WithholdRecipe3;
+            }
+        };
+        if self.manager.network().is_none() {
+            return LocalRecipe3Check::WithholdRecipe3;
+        }
+        // Learn the robot's catalog hash for this topic. `resolve_remote_type`
+        // selects recipe 4 when the hash is missing, zero or matches neither
+        // recipe, and then does not compare definitions.
+        let catalog_hash = match self.catalog_resolve_type(&robot, topic) {
+            Ok((_, hash)) => hash,
+            Err(_) => return LocalRecipe3Check::WithholdRecipe3,
+        };
+        let (name, _) = match self.resolve_remote_type(topic, &robot, None) {
+            Ok(resolved) => resolved,
+            Err(err) if err.recipe3_definition_refusal => {
+                return LocalRecipe3Check::Refuse(err.message);
+            }
+            Err(_) => return LocalRecipe3Check::WithholdRecipe3,
+        };
+        let walker = self.walker_snapshot();
+        let Some(r4_hash) = walker.schema_hash_for(&name) else {
+            return LocalRecipe3Check::WithholdRecipe3;
+        };
+        let selected = select_remote_demand_hash(
+            r4_hash,
+            walker.recipe3_hash_for(&name),
+            walker.excluded_recipe3_hash_for(&name),
+            catalog_hash,
+        );
+        let fell_back_to_recipe4 = matches!(selected, SelectedDemandHash::Recipe4(_))
+            && catalog_hash != Some(r4_hash);
+        if fell_back_to_recipe4 {
+            // The robot may still be sending recipe-3 frames, so compare its
+            // definitions before any recipe-3 frame is decoded.
+            return match self.verify_remote_recipe3_definition(&walker, &robot, &name, None) {
+                Ok(()) => LocalRecipe3Check::Decode,
+                Err(err) if err.recipe3_definition_refusal => LocalRecipe3Check::Refuse(err.message),
+                Err(_) => LocalRecipe3Check::WithholdRecipe3,
+            };
+        }
+        LocalRecipe3Check::Decode
     }
 
     /// The genuine-LOCAL tap path (the local half of `attach`). Opens a tap on a
     /// locally-visible `topic` and commits its render route.
     fn attach_local(&self, id: u64, topic: String, entity_override: Option<String>) -> Response {
         let route_key = route_key_for_topic(&topic, entity_override.as_deref());
-        if let Some(refusal) = self.check_local_mirror_recipe3_definition(&topic) {
+        let recipe3_check = self.check_local_mirror_recipe3_definition(&topic);
+        if let LocalRecipe3Check::Refuse(refusal) = recipe3_check {
             return Response::error(Some(id), refusal, Some(topic));
         }
 
@@ -4403,6 +4488,8 @@ impl Ctx {
                     return Response::error(Some(id), e.to_string(), Some(topic));
                 }
             };
+            st.stats.entry(topic.clone()).or_default().recipe3_unverified =
+                matches!(recipe3_check, LocalRecipe3Check::WithholdRecipe3);
             let already = matches!(outcome, AttachOutcome::AlreadyAttached { .. });
             // A LOCAL topic asks for a wake too, so `status` can
             // tell a local topic running on the timer (listener refused, or
@@ -8109,6 +8196,30 @@ fn recipe3_remote_definition_missing_error(name: &str, robot: &str) -> String {
     )
 }
 
+/// Outcome of `Ctx::check_local_mirror_recipe3_definition`.
+enum LocalRecipe3Check {
+    /// Recipe-3 frames decode as before.
+    Decode,
+    /// Attach, but do not decode recipe-3 frames on this tap.
+    WithholdRecipe3,
+    /// Refuse the attach with this existing refusal text.
+    Refuse(String),
+}
+
+/// Whether wire hash `hash` is unknown to recipe 4 but names a type through
+/// recipe 3 (current or excluded by a conflict).
+fn hash_decodes_only_via_recipe3(walker: &VizWalker, hash: u64) -> bool {
+    walker.schema_name_for_hash(hash).is_none()
+        && (walker.recipe3_table().name_for_hash(hash).is_some()
+            || walker.excluded_recipe3_name_for_hash(hash).is_some())
+}
+
+/// Whether `frame` can only be decoded through recipe 3.
+fn decodes_only_via_recipe3(walker: &VizWalker, frame: &[u8]) -> bool {
+    WireHeader::read_from_buf(frame)
+        .is_some_and(|header| hash_decodes_only_via_recipe3(walker, header.schema_hash))
+}
+
 /// Warn at most once per local topic when a drained frame from a same-computer
 /// publisher resolves only via recipe 3 and its type closure contains any
 /// non-built-in definition.
@@ -10975,6 +11086,14 @@ fn poll_loop(
                 // Feed this topic's ring, if a controller is sampling it. Before
                 // the frames move into the render batch below; with no ring this
                 // is one lookup.
+                let withhold_recipe3 = st
+                    .stats
+                    .get(&p.topic)
+                    .is_some_and(|stat| stat.recipe3_unverified);
+                let mut p = p;
+                if withhold_recipe3 {
+                    p.frames.retain(|f| !decodes_only_via_recipe3(&walker, f));
+                }
                 st.samples.observe(&p.topic, &p.frames, now);
                 let stat = st.stats.entry(p.topic.clone()).or_default();
                 // Bank the arrival against this tap's own observation.

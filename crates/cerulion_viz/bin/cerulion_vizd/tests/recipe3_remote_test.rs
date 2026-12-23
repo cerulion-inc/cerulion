@@ -1589,15 +1589,6 @@ fn wait_for_seq_row(client: &mut Client, topic: &str, seq: u32) -> Value {
     }
 }
 
-fn publish_seq(
-    publisher: &mut cerulion_core::transport::publisher::CerulionPublisher,
-    frame: &[u8],
-) {
-    for _ in 0..3 {
-        publisher.publish_raw(frame).expect("publish raw");
-        std::thread::sleep(Duration::from_millis(20));
-    }
-}
 
 /// Re-attaching a seeded custom recipe-3 topic after the
 /// robot changed a nested definition is refused, and the tap that is still
@@ -1631,8 +1622,13 @@ fn p1_reattach_after_robot_changes_nested_definition_stops_existing_tap_decoding
         .request(json!({"id": 1, "method": "attach", "topic": "/a/track", "robot": "bot210"}));
     assert_eq!(a1["ok"], json!(true), "initial attach: {a1}");
     let _ = client.request(json!({"id": 2, "method": "sample", "topic": "/a/track", "n": 5}));
-    publish_seq(&mut raw_pub, &track_frame(track_r3, 7, 1.5, 1));
-    let row = wait_for_seq_row(&mut client, "/a/track", 1);
+    let row = publish_and_wait(
+        &mut raw_pub,
+        &mut client,
+        "/a/track",
+        &track_frame(track_r3, 7, 1.5, 1),
+        1,
+    );
     assert_eq!(row["fields"]["id"], json!(7), "baseline decode: {row}");
     assert_eq!(
         row["fields"]["info"]["x"],
@@ -1651,18 +1647,14 @@ fn p1_reattach_after_robot_changes_nested_definition_stops_existing_tap_decoding
     );
 
     // The still-attached tap must not keep decoding recipe-3 Track frames.
-    let deadline = Instant::now() + BOUND;
-    loop {
-        publish_seq(&mut raw_pub, &track_frame(track_r3, 8, 2.5, 100));
-        let row = wait_for_seq_row(&mut client, "/a/track", 100);
-        if row["fields"].is_null() {
-            break;
-        }
-        assert!(
-            Instant::now() < deadline,
-            "existing tap kept decoding recipe-3 Track after the nested-definition conflict: {row}"
-        );
-    }
+    publish_until_undecoded(
+        &mut raw_pub,
+        &mut client,
+        "/a/track",
+        &track_frame(track_r3, 8, 2.5, 100),
+        100,
+        "existing tap kept decoding recipe-3 Track after the nested-definition conflict",
+    );
     let status = client.request(json!({"id": 4, "method": "status"}));
     let srow = status["topics"]
         .as_array()
@@ -1725,6 +1717,259 @@ fn p1_local_attach_of_existing_mirror_checks_robot_recipe3_definitions() {
         plane.demands()
     );
 
+    drop(client);
+    daemon.shutdown();
+}
+
+
+fn publish_seq(
+    publisher: &mut cerulion_core::transport::publisher::CerulionPublisher,
+    frame: &[u8],
+) {
+    publisher.publish_raw(frame).expect("publish raw");
+}
+
+/// Publish `frame` once, then wait until `seq` shows up in `topic`'s sample rows.
+fn publish_and_wait(
+    publisher: &mut cerulion_core::transport::publisher::CerulionPublisher,
+    client: &mut Client,
+    topic: &str,
+    frame: &[u8],
+    seq: u32,
+) -> Value {
+    publish_seq(publisher, frame);
+    wait_for_seq_row(client, topic, seq)
+}
+
+/// Keep publishing `frame` (one frame, then a check, bounded by BOUND) until the
+/// row for `seq` has no decoded fields.
+fn publish_until_undecoded(
+    publisher: &mut cerulion_core::transport::publisher::CerulionPublisher,
+    client: &mut Client,
+    topic: &str,
+    frame: &[u8],
+    seq: u32,
+    why: &str,
+) {
+    let deadline = Instant::now() + BOUND;
+    loop {
+        let row = publish_and_wait(publisher, client, topic, frame, seq);
+        if row["fields"].is_null() {
+            return;
+        }
+        assert!(Instant::now() < deadline, "{why}: {row}");
+    }
+}
+
+fn mirror_plane(catalog_hash: Option<u64>, robot_inner_extra: bool) -> Arc<StrictNetdPlane> {
+    let mut schemas = BTreeMap::new();
+    schemas.insert(
+        "my_msgs/Track".to_string(),
+        vec![track_reply(robot_inner_extra)],
+    );
+    Arc::new(StrictNetdPlane::new(
+        vec![catalog_reply(
+            "bot210",
+            "/m/track",
+            "my_msgs/Track",
+            catalog_hash,
+        )],
+        schemas,
+    ))
+}
+
+/// Attach `/m/track` without a robot, publish a recipe-3 Track frame (seq 1) and a
+/// recipe-4 Track frame (seq 2), and return (attach reply, recipe-3 row or Null,
+/// recipe-4 row).
+fn local_mirror_attach_and_sample(
+    client: &mut Client,
+    publisher: &mut cerulion_core::transport::publisher::CerulionPublisher,
+    track_r3: u64,
+    track_r4: u64,
+) -> (Value, Value, Value) {
+    let a = client.request(json!({"id": 1, "method": "attach", "topic": "/m/track"}));
+    if a["ok"] != json!(true) {
+        return (a, Value::Null, Value::Null);
+    }
+    let _ = client.request(json!({"id": 2, "method": "sample", "topic": "/m/track", "n": 5}));
+    publish_seq(publisher, &track_frame(track_r3, 7, 1.5, 1));
+    let r4_row = publish_and_wait(
+        publisher,
+        client,
+        "/m/track",
+        &track_frame(track_r4, 9, 2.5, 2),
+        2,
+    );
+    let resp = client.request(json!({ "id": 90, "method": "sample", "topic": "/m/track", "n": 30 }));
+    let r3_row = resp["rows"]
+        .as_array()
+        .and_then(|rows| rows.iter().find(|r| r["seq"].as_u64() == Some(1)))
+        .cloned()
+        .unwrap_or(Value::Null);
+    (a, r3_row, r4_row)
+}
+
+/// (a) The mirror registry cannot be read: a no-robot attach still works and
+/// recipe-4 frames decode, but recipe-3 frames are not decoded, because the
+/// topic might be a mirror whose robot was never checked.
+#[test]
+fn local_attach_withholds_recipe3_frames_when_mirror_provenance_gather_fails() {
+    let dir = unique_dir("r3_gather_fail");
+    let viewer = VizWalker::with_store_and_docs(&[], &track_docs(false));
+    let track_r3 = viewer.recipe3_hash_for("my_msgs/Track").unwrap();
+    let track_r4 = viewer.schema_hash_for("my_msgs/Track").unwrap();
+    let plane = mirror_plane(Some(track_r3), true);
+    let manager = network_manager("r3_gather_fail");
+    let slice = MaxSliceLen::try_new(16 * 1024).unwrap();
+    let mut publisher = manager.create_publisher("/m/track", slice, 8).expect("pub");
+    assert!(manager
+        .register_mirror_provenance("/m/track", "bot210")
+        .expect("register mirror provenance"));
+    let (sock, mut daemon) =
+        spawn_daemon(&dir.0, "viz1", Arc::clone(&manager), viewer, plane.clone());
+    daemon.fail_next_provenance_gathers_for_test(1_000_000);
+    let mut client = Client::connect(&sock);
+
+    let (a, r3_row, r4_row) =
+        local_mirror_attach_and_sample(&mut client, &mut publisher, track_r3, track_r4);
+    assert_eq!(a["ok"], json!(true), "attach: {a}");
+    assert_eq!(
+        r4_row["fields"]["id"],
+        json!(9),
+        "recipe-4 frames from a local topic must keep decoding: {r4_row}"
+    );
+    assert!(
+        r3_row["fields"].is_null(),
+        "recipe-3 frame decoded although mirror provenance could not be read: {r3_row}"
+    );
+    drop(client);
+    daemon.shutdown();
+}
+
+/// (b) The mirror's origin robot catalog cannot be read: recipe-3 frames are not
+/// decoded, recipe-4 frames are.
+#[test]
+fn local_mirror_attach_withholds_recipe3_frames_when_robot_catalog_fails() {
+    let dir = unique_dir("r3_catalog_fail");
+    let viewer = VizWalker::with_store_and_docs(&[], &track_docs(false));
+    let track_r3 = viewer.recipe3_hash_for("my_msgs/Track").unwrap();
+    let track_r4 = viewer.schema_hash_for("my_msgs/Track").unwrap();
+    let mut plane = StrictNetdPlane::new(Vec::new(), BTreeMap::new());
+    plane = plane.with_catalog_error("netd catalog unavailable");
+    let plane = Arc::new(plane);
+    let manager = network_manager("r3_catalog_fail");
+    let slice = MaxSliceLen::try_new(16 * 1024).unwrap();
+    let mut publisher = manager.create_publisher("/m/track", slice, 8).expect("pub");
+    assert!(manager
+        .register_mirror_provenance("/m/track", "bot210")
+        .expect("register mirror provenance"));
+    let (sock, mut daemon) =
+        spawn_daemon(&dir.0, "viz1", Arc::clone(&manager), viewer, plane.clone());
+    let mut client = Client::connect(&sock);
+
+    let (a, r3_row, r4_row) =
+        local_mirror_attach_and_sample(&mut client, &mut publisher, track_r3, track_r4);
+    assert_eq!(a["ok"], json!(true), "attach: {a}");
+    assert_eq!(
+        r4_row["fields"]["id"],
+        json!(9),
+        "recipe-4 frames from a local topic must keep decoding: {r4_row}"
+    );
+    assert!(
+        r3_row["fields"].is_null(),
+        "recipe-3 frame decoded although the robot's catalog could not be read: {r3_row}"
+    );
+    drop(client);
+    daemon.shutdown();
+}
+
+/// (c) The catalog hash is missing, zero or matches neither recipe, so the
+/// remote resolution falls back to recipe 4 without comparing definitions. A
+/// no-robot attach of the mirror must still compare them and refuse a mismatch.
+#[test]
+fn local_mirror_attach_checks_definitions_when_catalog_hash_falls_back_to_recipe4() {
+    let viewer = VizWalker::with_store_and_docs(&[], &track_docs(false));
+    let track_r3 = viewer.recipe3_hash_for("my_msgs/Track").unwrap();
+    let track_r4 = viewer.schema_hash_for("my_msgs/Track").unwrap();
+    for (tag, catalog_hash) in [
+        ("missing", None),
+        ("zero", Some(0)),
+        ("foreign", Some(0xDEAD_BEEF_1234_5678)),
+    ] {
+        let dir = unique_dir(tag);
+        let plane = mirror_plane(catalog_hash, true);
+        let manager = network_manager(&format!("r3_mirror_{tag}"));
+        let slice = MaxSliceLen::try_new(16 * 1024).unwrap();
+        let mut publisher = manager.create_publisher("/m/track", slice, 8).expect("pub");
+        assert!(manager
+            .register_mirror_provenance("/m/track", "bot210")
+            .expect("register mirror provenance"));
+        let (sock, mut daemon) =
+            spawn_daemon(&dir.0, "viz1", Arc::clone(&manager), viewer.clone(), plane.clone());
+        let mut client = Client::connect(&sock);
+        let (a, r3_row, _) =
+            local_mirror_attach_and_sample(&mut client, &mut publisher, track_r3, track_r4);
+        assert!(
+            a["ok"] != json!(true) || r3_row["fields"].is_null(),
+            "case {tag}: mirror whose robot defines a nested type differently was attached and decoded: {a} {r3_row}"
+        );
+        assert!(
+            plane.demands().is_empty(),
+            "case {tag}: a local attach of an existing mirror must not demand: {:?}",
+            plane.demands()
+        );
+        drop(client);
+        daemon.shutdown();
+    }
+}
+
+/// A provenance entry left by an earlier mirror must not refuse a genuine local
+/// topic that reuses the name once the mirror is gone.
+#[test]
+fn stale_mirror_provenance_does_not_refuse_a_local_topic_reusing_the_name() {
+    let dir = unique_dir("r3_stale_prov");
+    let viewer = VizWalker::with_store_and_docs(&[], &track_docs(false));
+    let track_r3 = viewer.recipe3_hash_for("my_msgs/Track").unwrap();
+    let plane = mirror_plane(Some(track_r3), true);
+    let manager = network_manager("r3_stale_prov");
+    let slice = MaxSliceLen::try_new(16 * 1024).unwrap();
+    // An earlier mirror of /m/track, attached without a robot, fills the cache.
+    let mirror = manager.create_publisher("/m/track", slice, 8).expect("mirror");
+    assert!(manager
+        .register_mirror_provenance("/m/track", "bot210")
+        .expect("register mirror provenance"));
+    let (sock, mut daemon) =
+        spawn_daemon(&dir.0, "viz1", Arc::clone(&manager), viewer, plane.clone());
+    let mut client = Client::connect(&sock);
+    let first = client.request(json!({"id": 1, "method": "list"}));
+    assert_eq!(first["ok"], json!(true), "list: {first}");
+
+    // The mirror goes away and a genuine local publisher takes the name.
+    assert!(manager
+        .unregister_mirror_provenance("/m/track")
+        .expect("unregister mirror provenance"));
+    drop(mirror);
+    let mut publisher = manager.create_publisher("/m/track", slice, 8).expect("local pub");
+
+    let a = client.request(json!({"id": 2, "method": "attach", "topic": "/m/track"}));
+    assert_eq!(
+        a["ok"],
+        json!(true),
+        "a genuine local topic reusing a former mirror's name must attach: {a}"
+    );
+    let _ = client.request(json!({"id": 3, "method": "sample", "topic": "/m/track", "n": 5}));
+    let row = publish_and_wait(
+        &mut publisher,
+        &mut client,
+        "/m/track",
+        &track_frame(track_r3, 7, 1.5, 1),
+        1,
+    );
+    assert_eq!(
+        row["fields"]["id"],
+        json!(7),
+        "a genuine local recipe-3 topic must decode: {row}"
+    );
     drop(client);
     daemon.shutdown();
 }
