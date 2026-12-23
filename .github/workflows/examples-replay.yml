@@ -70,7 +70,7 @@ env:
   # gate and no prune, so it wrote into the same rationed store on every pull
   # request, push and nightly. It now restores and saves in separate steps, the
   # save behind the policy and a prune before it.
-  CACHE_SAVE_NAMESPACES: ${{ vars.CACHE_SAVE_NAMESPACES || 'macOS Linux' }}
+  CACHE_SAVE_NAMESPACES: ${{ vars.CACHE_SAVE_NAMESPACES || 'macOS Linux py-macOS py-Linux' }}
   CACHE_SAVE_ON_PULL_REQUEST: ${{ vars.CACHE_SAVE_ON_PULL_REQUEST }}
   # The demo runs the `cerulion` binary directly, not through cargo, so it does
   # not pick up the workspace cargo configuration. The login gate is on in every
