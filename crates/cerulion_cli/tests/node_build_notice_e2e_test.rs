@@ -157,25 +157,32 @@ fn a_node_with_no_declaration_prints_no_system_dep_notice() {
 }
 
 /// THE wiring pin for the missing-toolchain message: with no `cargo` on the
-/// child's PATH the user must be told to install Rust, not handed "No such
-/// file or directory (os error 2)". The engine's unit tests pin the pure
-/// mapping; a refactor routing the spawn error through `CliError::Io` keeps
-/// every one of them green while the user is back to the raw text. Hermetic:
-/// the child's PATH is an EMPTY DIRECTORY (not unset — libc replaces an
-/// absent PATH with a default search list), so the spawn fails at exec time
-/// in milliseconds on any machine; a child-only `env` avoids any `set_var` race
-/// with the parallel tests in this binary.
+/// child's PATH or in Cargo's home `bin` directory, the user must be told to
+/// install Rust, not handed "No such file or directory (os error 2)". The
+/// engine's unit tests pin the pure mapping; a refactor routing the spawn
+/// error through `CliError::Io` keeps every one of them green while the user
+/// is back to the raw text. Hermetic: the child's PATH, HOME, and CARGO_HOME
+/// are EMPTY DIRECTORIES (not unset — libc replaces an absent PATH with a
+/// default search list), so the spawn fails at exec time in milliseconds on
+/// any machine; a child-only `env` avoids any `set_var` race with the parallel
+/// tests in this binary.
 #[test]
 fn node_build_without_cargo_on_path_names_the_rust_toolchain() {
     let tmp = tempfile::tempdir().expect("tempdir");
     let ws = scaffold(tmp.path());
     let empty = tmp.path().join("empty-path");
-    std::fs::create_dir_all(&empty).expect("create the empty PATH dir");
+    let empty_home = tmp.path().join("empty-home");
+    let empty_cargo_home = tmp.path().join("empty-cargo-home");
+    for dir in [&empty, &empty_home, &empty_cargo_home] {
+        std::fs::create_dir_all(dir).expect("create an empty dir");
+    }
 
     let out = Command::new(env!("CARGO_BIN_EXE_cerulion"))
         .args(["node", "build", "probe_node"])
         .current_dir(&ws)
         .env("PATH", &empty)
+        .env("HOME", &empty_home)
+        .env("CARGO_HOME", &empty_cargo_home)
         .output()
         .expect("run the cerulion binary");
 
@@ -192,6 +199,59 @@ fn node_build_without_cargo_on_path_names_the_rust_toolchain() {
     assert!(
         !stderr.contains("os error 2"),
         "the raw io::Error text must not leak through: {stderr}"
+    );
+}
+
+/// E2E counterpart to [`node_build_without_cargo_on_path_names_the_rust_toolchain`]:
+/// when `PATH` has no `cargo` but `$HOME/.cargo/bin/cargo` exists, `cerulion
+/// node build` falls back to Cargo's home `bin` directory and succeeds.
+#[cfg(unix)]
+#[test]
+fn node_build_without_cargo_on_path_uses_cargo_home_bin_and_succeeds() {
+    let tmp = tempfile::tempdir().expect("tempdir");
+    let ws = scaffold(tmp.path());
+    let empty = tmp.path().join("empty-path");
+    let fake_home = tmp.path().join("home");
+    let cargo_bin = fake_home.join(".cargo").join("bin");
+    for dir in [&empty, &cargo_bin] {
+        std::fs::create_dir_all(dir).expect("create dir");
+    }
+    let record = tmp.path().join("record");
+    let cargo = cargo_bin.join("cargo");
+    stub(
+        &cargo,
+        &format!(
+            "printf '%s\\n%s\\n%s\\n' \"$0\" \"${{PATH%%:*}}\" \"$*\" > '{}'\nexit 0",
+            record.display()
+        ),
+    );
+
+    let out = Command::new(env!("CARGO_BIN_EXE_cerulion"))
+        .args(["node", "build", "probe_node"])
+        .current_dir(&ws)
+        .env("PATH", &empty)
+        .env("HOME", &fake_home)
+        .env_remove("CARGO_HOME")
+        .output()
+        .expect("run the cerulion binary");
+
+    let stdout = String::from_utf8_lossy(&out.stdout);
+    let stderr = String::from_utf8_lossy(&out.stderr);
+    assert!(
+        out.status.success(),
+        "expected build to succeed via Cargo home bin:\nstdout: {stdout}\nstderr: {stderr}"
+    );
+    assert!(
+        stdout.contains("Built 'probe_node'"),
+        "expected Built line on stdout: {stdout}"
+    );
+    assert_eq!(
+        std::fs::read_to_string(&record).expect("read recorded cargo invocation"),
+        format!(
+            "{}\n{}\nbuild -p probe_node\n",
+            cargo.display(),
+            cargo_bin.display()
+        )
     );
 }
 
