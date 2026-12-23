@@ -271,7 +271,7 @@ fn cerulion_login_rotates_revoked_key_and_exits_zero() {
     ]);
 
     let output = run_login_process(home.path(), cwd.path(), &base, None);
-    let _ = handle.join();
+    shutdown_mock(&base, handle);
 
     let stderr = String::from_utf8_lossy(&output.stderr);
     assert_eq!(

@@ -77,14 +77,12 @@ fn load_locked(dir: &Path, auth_path: &Path) -> CliResult<OwnerCertificatePresen
         .ok_or_else(|| invalid("no current login is stored"))?;
     let layout = cerulion_pairing::identity::IdentityLayout::at(dir);
     let seed: [u8; 32] = if auth::has_pending_key_rotation(&layout) {
-        match layout.load_machine_key() {
-            Ok(Some(key)) => *key.seed(),
-            Ok(None) => return Err(invalid("the login device key could not be read")),
-            Err(cerulion_pairing::PairingError::MachineKeyMalformed { .. }) => {
-                return Err(invalid("the login device key is not exactly 32 bytes"));
+        auth::read_pending_rotation_machine_key_seed(&layout).map_err(|err| match err {
+            auth::PendingKeyReadError::NotRegularOrSize => {
+                invalid("the login device key is not exactly 32 bytes")
             }
-            Err(_) => return Err(invalid("the login device key could not be read")),
-        }
+            auth::PendingKeyReadError::Io => invalid("the login device key could not be read"),
+        })?
     } else {
         read_bounded(&layout.machine_key_read_path(), 32)
             .map_err(|_| invalid("the login device key could not be read"))?

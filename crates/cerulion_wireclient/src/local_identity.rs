@@ -203,23 +203,50 @@ fn read_identity_locked(
         identity_cache::pairing_account_id(&auth_account_id).map_err(|_| SnapshotError::Account)?;
     let layout = cerulion_pairing::identity::IdentityLayout::at(home);
     let identity_dir = layout.identity_dir();
-    let pending_rotation = std::fs::symlink_metadata(identity_dir.join("device.key.bak")).is_ok()
-        || std::fs::symlink_metadata(identity_dir.join("device.key.rotation")).is_ok();
-    let seed: [u8; 32] = if pending_rotation {
-        match layout.load_machine_key() {
-            Ok(Some(key)) => *key.seed(),
-            Ok(None) => return Err(SnapshotError::Key(LoginProblem::Missing)),
-            Err(cerulion_pairing::PairingError::MachineKeyMalformed { .. }) => {
-                return Err(SnapshotError::KeySize);
+    let backup_path = identity_dir.join("device.key.bak");
+    let state_path = identity_dir.join("device.key.rotation");
+    let backup_present = match std::fs::symlink_metadata(&backup_path) {
+        Ok(_) => true,
+        Err(error) if error.kind() == io::ErrorKind::NotFound => false,
+        Err(_) => return Err(SnapshotError::Key(LoginProblem::Unreadable)),
+    };
+    let state_present = match std::fs::symlink_metadata(&state_path) {
+        Ok(_) => true,
+        Err(error) if error.kind() == io::ErrorKind::NotFound => false,
+        Err(_) => return Err(SnapshotError::Key(LoginProblem::Unreadable)),
+    };
+    let chosen_key_path = if backup_present || state_present {
+        let use_backup = if state_present {
+            let marker = read_regular_bounded(&state_path, 64, open).map_err(SnapshotError::Key)?;
+            let text = std::str::from_utf8(&marker)
+                .map_err(|_| SnapshotError::Key(LoginProblem::Malformed))?;
+            match text.trim() {
+                "prepared" => true,
+                "replaced" | "registered" => false,
+                _ => return Err(SnapshotError::Key(LoginProblem::Malformed)),
             }
-            Err(_) => return Err(SnapshotError::Key(LoginProblem::Unreadable)),
+        } else {
+            true
+        };
+        if use_backup && backup_present {
+            backup_path
+        } else {
+            let canonical = layout.device_key_path();
+            match std::fs::symlink_metadata(&canonical) {
+                Ok(_) => canonical,
+                Err(error) if error.kind() == io::ErrorKind::NotFound => {
+                    layout.legacy_desk_key_path()
+                }
+                Err(_) => return Err(SnapshotError::Key(LoginProblem::Unreadable)),
+            }
         }
     } else {
-        read_regular_bounded(&layout.machine_key_read_path(), 32, open)
-            .map_err(SnapshotError::Key)?
-            .try_into()
-            .map_err(|_| SnapshotError::KeySize)?
+        layout.machine_key_read_path()
     };
+    let seed: [u8; 32] = read_regular_bounded(&chosen_key_path, 32, open)
+        .map_err(SnapshotError::Key)?
+        .try_into()
+        .map_err(|_| SnapshotError::KeySize)?;
     let device_key = DeviceIdentity::from_seed(&seed).public_key();
     Ok(LocalIdentity {
         auth_account_id,

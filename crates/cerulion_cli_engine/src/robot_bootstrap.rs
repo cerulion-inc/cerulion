@@ -86,11 +86,11 @@ fn login_snapshot_at(
                 .clone();
             let key_file = layout.machine_key_read_path();
             let key = if auth::has_pending_key_rotation(layout) {
-                layout
-                    .load_machine_key()
-                    .map_err(|_| refused("the login key could not be read"))?
-                    .ok_or_else(|| refused("the login key could not be read"))?
-                    .public_key()
+                let seed = auth::read_pending_rotation_machine_key_seed(layout)
+                    .map_err(|_| refused("the login key could not be read"))?;
+                ed25519_dalek::SigningKey::from_bytes(&seed)
+                    .verifying_key()
+                    .to_bytes()
             } else {
                 public_key_at(&key_file)?
             };

@@ -269,8 +269,31 @@ impl IdentityLayout {
             }
             PendingRotationRead::NoPendingRotation => {}
         }
-        if let Some(found) = self.load_existing_without_rotation()? {
-            return Ok(found);
+        match self.load_existing_without_rotation() {
+            Ok(Some(found)) => return Ok(found),
+            Ok(None) => {}
+            Err(conflict @ PairingError::MachineKeyConflict { .. }) => {
+                // A concurrent rotation may have started after our initial
+                // check and written `device.key` before `desk.key`; re-check
+                // the rotation journal read-only before reporting a conflict.
+                match self.resolve_pending_rotation_read_only()? {
+                    PendingRotationRead::Resolved(Some(key)) => {
+                        return Ok((key, KeyOrigin::Existing));
+                    }
+                    PendingRotationRead::Resolved(None) => {
+                        return Err(io_err(
+                            "creating machine key during pending rotation",
+                            &self.device_key_rotation_state_path(),
+                            std::io::Error::new(
+                                ErrorKind::NotFound,
+                                "pending machine key rotation has no readable key file",
+                            ),
+                        ));
+                    }
+                    PendingRotationRead::NoPendingRotation => return Err(conflict),
+                }
+            }
+            Err(e) => return Err(e),
         }
         create_secret_dir(&self.identity_dir())?;
         let canonical = self.device_key_path();
@@ -291,9 +314,16 @@ impl IdentityLayout {
     pub fn load_machine_key(&self) -> Result<Option<MachineKey>, PairingError> {
         match self.resolve_pending_rotation_read_only()? {
             PendingRotationRead::Resolved(opt) => Ok(opt),
-            PendingRotationRead::NoPendingRotation => {
-                Ok(self.load_existing_without_rotation()?.map(|(k, _)| k))
-            }
+            PendingRotationRead::NoPendingRotation => match self.load_existing_without_rotation() {
+                Ok(found) => Ok(found.map(|(k, _)| k)),
+                Err(conflict @ PairingError::MachineKeyConflict { .. }) => {
+                    match self.resolve_pending_rotation_read_only()? {
+                        PendingRotationRead::Resolved(opt) => Ok(opt),
+                        PendingRotationRead::NoPendingRotation => Err(conflict),
+                    }
+                }
+                Err(e) => Err(e),
+            },
         }
     }
 
@@ -1084,12 +1114,8 @@ impl IdentityLayout {
             Err(e) if e.kind() == ErrorKind::NotFound => None,
             Err(e) => return Err(io_err("reading machine key rotation state", &state_path, e)),
         };
-        let backup_exists = match std::fs::symlink_metadata(&backup_path) {
-            Ok(_) => true,
-            Err(e) if e.kind() == ErrorKind::NotFound => false,
-            Err(e) => return Err(io_err("inspecting machine key backup", &backup_path, e)),
-        };
-        if state_text.is_none() && !backup_exists {
+        let backup_key = read_key_file_if_present(&backup_path)?;
+        if state_text.is_none() && backup_key.is_none() {
             return Ok(PendingRotationRead::NoPendingRotation);
         }
 
@@ -1110,21 +1136,14 @@ impl IdentityLayout {
         };
 
         let resolved = match phase {
-            RotationPhase::Prepared => {
-                if backup_exists {
-                    Some(read_key_file(&backup_path)?)
-                } else {
-                    self.read_key_names_read_only()?
-                }
-            }
-            RotationPhase::Replaced | RotationPhase::Registered => {
-                if backup_exists {
-                    let old_key = read_key_file(&backup_path)?;
-                    self.resolve_rotated_key_names_read_only(&old_key)?
-                } else {
-                    self.read_key_names_read_only()?
-                }
-            }
+            RotationPhase::Prepared => match backup_key {
+                Some(old_key) => Some(old_key),
+                None => self.read_key_names_read_only()?,
+            },
+            RotationPhase::Replaced | RotationPhase::Registered => match backup_key {
+                Some(old_key) => self.resolve_rotated_key_names_read_only(&old_key)?,
+                None => self.read_key_names_read_only()?,
+            },
         };
         Ok(PendingRotationRead::Resolved(resolved))
     }

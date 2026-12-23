@@ -655,16 +655,12 @@ fn snapshot_locked(auth_path: &Path) -> CliResult<LoginSnapshot> {
     let layout =
         auth::identity_layout().ok_or_else(|| invalid("the login key path is unavailable"))?;
     let seed: [u8; 32] = if auth::has_pending_key_rotation(&layout) {
-        match layout.load_machine_key() {
-            Ok(Some(key)) => *key.seed(),
-            Ok(None) => return Err(invalid("the login device key could not be read")),
-            Err(cerulion_pairing::PairingError::MachineKeyMalformed { .. }) => {
-                return Err(invalid(
-                    "the login device key must be a regular file containing exactly 32 bytes",
-                ));
+        auth::read_pending_rotation_machine_key_seed(&layout).map_err(|err| match err {
+            auth::PendingKeyReadError::NotRegularOrSize => {
+                invalid("the login device key must be a regular file containing exactly 32 bytes")
             }
-            Err(_) => return Err(invalid("the login device key could not be read")),
-        }
+            auth::PendingKeyReadError::Io => invalid("the login device key could not be read"),
+        })?
     } else {
         let key_path = layout.machine_key_read_path();
         let mut options = OpenOptions::new();

@@ -468,3 +468,53 @@ fn snapshot_reconciles_mid_prepared_rotation_without_mutating_disk() {
     assert!(identity_dir.join("device.key.bak").exists());
     assert!(identity_dir.join("device.key.rotation").exists());
 }
+
+#[test]
+#[serial]
+fn snapshot_rejects_oversized_or_non_regular_pending_rotation_files_without_hanging() {
+    let temp = tempfile::tempdir().unwrap();
+    let _home = EnvGuard::home(temp.path());
+    let auth_path = temp.path().join("auth.json");
+    let state = login_state(URL_SAFE_NO_PAD.encode(OWNER.0));
+    auth::write_to(&auth_path, &state).unwrap();
+
+    let old_seed = [0x31u8; 32];
+    let identity_dir = temp.path().join("identity");
+    std::fs::create_dir_all(&identity_dir).unwrap();
+    std::fs::write(temp.path().join("desk.key"), old_seed).unwrap();
+
+    // Oversized rotation marker (> 64 bytes) is rejected.
+    std::fs::write(identity_dir.join("device.key.bak"), old_seed).unwrap();
+    std::fs::write(identity_dir.join("device.key.rotation"), vec![b'x'; 65]).unwrap();
+    assert!(snapshot(&auth_path).is_err());
+
+    // Oversized backup key (> 32 bytes) is rejected.
+    std::fs::write(identity_dir.join("device.key.rotation"), b"prepared\n").unwrap();
+    std::fs::write(identity_dir.join("device.key.bak"), vec![0x22u8; 33]).unwrap();
+    assert!(snapshot(&auth_path).is_err());
+
+    // Non-regular FIFO at device.key.bak must fail cleanly without blocking.
+    #[cfg(unix)]
+    {
+        let backup_path = identity_dir.join("device.key.bak");
+        std::fs::remove_file(&backup_path).unwrap();
+        let status = std::process::Command::new("mkfifo")
+            .arg(&backup_path)
+            .status()
+            .expect("spawn mkfifo");
+        assert!(status.success());
+        assert!(snapshot(&auth_path).is_err());
+
+        // Non-regular FIFO at device.key.rotation must also fail cleanly without blocking.
+        std::fs::remove_file(&backup_path).unwrap();
+        std::fs::write(&backup_path, old_seed).unwrap();
+        let marker_path = identity_dir.join("device.key.rotation");
+        std::fs::remove_file(&marker_path).unwrap();
+        let status = std::process::Command::new("mkfifo")
+            .arg(&marker_path)
+            .status()
+            .expect("spawn mkfifo");
+        assert!(status.success());
+        assert!(snapshot(&auth_path).is_err());
+    }
+}
