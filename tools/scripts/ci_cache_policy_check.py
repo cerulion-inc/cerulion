@@ -820,8 +820,6 @@ def classify_conjunct(part, ns_clauses):
         return "shard"
     if part == MERGE_GROUP_CLAUSE:
         return "merge-group"
-    if part == EVENT_NE_PULL_REQUEST:
-        return "non-pull-request"
     if part == MAIN_ONLY_CLAUSE:
         return "main-only"
     if part in ns_clauses:
@@ -895,14 +893,7 @@ def _check_closed_conjunction(add, line, what, cond, allowed, ns_clauses):
 # time, so GitHub's idle eviction never fires on one). Now every default-branch
 # run of a job that has a prune step prunes, keeping exactly that job's current
 # key -- which empties a restore-only namespace, and that is the intent.
-PRUNE_ALLOWED = (
-    "shard",
-    "step-output guard",
-    "merge-group",
-    "non-pull-request",
-    "main-only",
-    "selection-code",
-)
+PRUNE_ALLOWED = ("shard", "step-output guard", "merge-group", "main-only", "selection-code")
 SAVE_ALLOWED = ("cache-hit",) + PRUNE_ALLOWED + ("prune-proceed", "namespace")
 TOOL_CACHE_ALLOWED = ("cache-hit", "merge-group")
 
@@ -2310,17 +2301,6 @@ def _mutants():
     inverted = _mut(clean, CROSS_PRUNE_IF, CROSS_PRUNE_IF + "          && " + flipped + "\n")
     inverted = _mut(inverted, CROSS_SAVE_IF, CROSS_SAVE_IF + "          && " + flipped + "\n")
     out.append(("R8 the code routing conjunct inverted", inverted, {"R8_CLOSED_CONJUNCTION"}))
-    # R8: the non-PR conjunct on both gates is a member of the set (for jobs
-    # that defer checkout/build off pull_request), and its inversion is not.
-    non_pr = _mut(clean, CROSS_PRUNE_IF,
-                  CROSS_PRUNE_IF + "          && " + EVENT_NE_PULL_REQUEST + "\n")
-    non_pr = _mut(non_pr, CROSS_SAVE_IF,
-                  CROSS_SAVE_IF + "          && " + EVENT_NE_PULL_REQUEST + "\n")
-    out.append(("R8 the non-PR conjunct on both gates passes", non_pr, set()))
-    pr_only = EVENT_NE_PULL_REQUEST.replace("!=", "==")
-    pr_inv = _mut(clean, CROSS_PRUNE_IF, CROSS_PRUNE_IF + "          && " + pr_only + "\n")
-    pr_inv = _mut(pr_inv, CROSS_SAVE_IF, CROSS_SAVE_IF + "          && " + pr_only + "\n")
-    out.append(("R8 the non-PR conjunct inverted", pr_inv, {"R8_CLOSED_CONJUNCTION"}))
     # R9: the container lane without the install step. `gh` and `jq` are on
     # every hosted image and on none of the ros: images.
     install_step = (

@@ -2519,7 +2519,7 @@ fn shell_args(tail: &str) -> Vec<String> {
 /// because the workflow is the thing that decides.
 #[test]
 fn the_ci_shard_matrix_agrees_with_the_shard_count_argument() {
-    let texts = workflow_texts();
+    let texts = pr_blocking_workflow_texts();
 
     let mut sharded_jobs: BTreeSet<String> = BTreeSet::new();
     let mut explicit_shards: BTreeMap<(String, String, usize), Vec<usize>> = BTreeMap::new();
@@ -5338,14 +5338,8 @@ fn a_gating_job_without_the_guard_is_named_and_an_ungated_one_is_not() {
     );
 }
 
-/// The non-PR event gate used by macOS jobs deferred to `merge_group` and `main`.
-const NON_PR_IF: &str = "github.event_name != 'pull_request'";
-
-/// The PR-only event gate paired with `SELECTION_CODE_IF` on a PR deferral marker.
-const PR_ONLY_IF: &str = "github.event_name == 'pull_request'";
-
-/// The classifier-routed `runs-on:` value: macOS where `code` is `true`, Linux
-/// on every other value.
+/// The one `runs-on:` value that may read the classifier: macOS where `code` is
+/// `true`, Linux on every other value.
 ///
 /// Spelled from [`SELECTION_CODE_IF`], so the runner choice and the step gate
 /// compare the same output the same way. The empty string a FAILED classifier
@@ -5353,44 +5347,6 @@ const PR_ONLY_IF: &str = "github.event_name == 'pull_request'";
 /// `code` gate is false and a marker's `fromJSON('')` reds the leg.
 fn routed_runs_on() -> String {
     format!("${{{{ {SELECTION_CODE_IF} && 'macos-latest' || 'ubuntu-latest' }}}}")
-}
-
-/// The PR-deferred classifier-routed `runs-on:` value: Linux on `pull_request`
-/// and on code-free changes, macOS on `merge_group`, `push`, and dispatch when
-/// `code` is `true`.
-fn routed_non_pr_runs_on() -> String {
-    format!("${{{{ {NON_PR_IF} && {SELECTION_CODE_IF} && 'macos-latest' || 'ubuntu-latest' }}}}")
-}
-
-/// Is this step condition a PR deferral marker (`pull_request` + `code == 'true'`)?
-fn is_pr_deferral_marker_condition(cond: &str) -> bool {
-    let expr = condition_expression(cond);
-    if split_top_level(&expr, "||").len() != 1 {
-        return false;
-    }
-    let terms: Vec<&str> = split_top_level(&expr, "&&")
-        .into_iter()
-        .map(strip_outer_parens)
-        .collect();
-    terms.len() == 2 && terms.contains(&PR_ONLY_IF) && terms.contains(&SELECTION_CODE_IF)
-}
-
-/// Is this step condition safe on the Linux leg of a PR-deferred routed job?
-///
-/// True when the condition skips `pull_request` (`github.event_name != 'pull_request'`
-/// or `github.ref == 'refs/heads/main'`), or when it is an OS-neutral `always()` step
-/// (cargo timing report collection/upload). A main-or-PR cache-save disjunction does
-/// NOT qualify, because setting `CACHE_SAVE_ON_PULL_REQUEST` would run the step on a
-/// pull request whose checkout was skipped.
-fn condition_skips_pr_work_leg(cond: &str) -> bool {
-    let expr = condition_expression(cond);
-    if split_top_level(&expr, "||").len() != 1 {
-        return false;
-    }
-    split_top_level(&expr, "&&").iter().any(|term| {
-        let term = strip_outer_parens(term);
-        term == NON_PR_IF || term == "github.ref == 'refs/heads/main'" || term == "always()"
-    })
 }
 
 /// The `runs-on:` value of one job block, read in every scalar form.
@@ -5485,13 +5441,11 @@ fn routed_job_complaints(text: &str) -> (usize, Vec<String>) {
             continue;
         }
         routed += 1;
-        let is_pr_deferred = runs_on.trim() == routed_non_pr_runs_on();
-        if runs_on.trim() != routed_runs_on() && !is_pr_deferred {
+        if runs_on.trim() != routed_runs_on() {
             out.push(format!(
                 "{job}: `runs-on: {runs_on}` reads another job's output, and the \
-                 one form this walk reads is `{}` (or PR-deferred `{}`)",
-                routed_runs_on(),
-                routed_non_pr_runs_on()
+                 one form this walk reads is `{}`",
+                routed_runs_on()
             ));
         }
         let needs_classifier = job_needs_of(block).iter().any(|n| n == SELECTION_JOB);
@@ -5521,24 +5475,7 @@ fn routed_job_complaints(text: &str) -> (usize, Vec<String>) {
                         ));
                     }
                 }
-                Ok(Some(cond)) if is_pr_deferred && is_pr_deferral_marker_condition(&cond) => {
-                    if !marker_step_only_prints(&step) {
-                        out.push(format!(
-                            "{job} / `{name}`: a PR deferral marker runs on the Linux \
-                             leg of a pull request, so it may do nothing but print \
-                             its one `echo` line"
-                        ));
-                    }
-                }
-                Ok(Some(cond)) if condition_skips_an_empty_selection(&cond) => {
-                    if is_pr_deferred && !condition_skips_pr_work_leg(&cond) {
-                        out.push(format!(
-                            "{job} / `{name}`: `if: {cond}` can run a macOS work step \
-                             on the Linux leg of a pull request; carry `{NON_PR_IF}` \
-                             as a top-level `&&` term"
-                        ));
-                    }
-                }
+                Ok(Some(cond)) if condition_skips_an_empty_selection(&cond) => {}
                 Ok(Some(cond)) => out.push(format!(
                     "{job} / `{name}`: `if: {cond}` can run the step on the Linux \
                      leg of a change that reaches no package; carry \
@@ -5743,60 +5680,6 @@ fn a_routed_job_is_named_for_an_ungated_step_a_missing_marker_or_another_route()
         "both unreadable outputs are named: {found:?}"
     );
     assert!(found.iter().all(|c| c.contains("cannot read")), "{found:?}");
-
-    // PR-deferred routed job: passes when work steps carry NON_PR_IF and the PR
-    // deferral marker only prints; rejects a work step that leaks onto PRs.
-    let pr_route = routed_non_pr_runs_on();
-    let pr_steps = "      - uses: actions/checkout@v4\n        \
-                    if: github.event_name != 'pull_request' && needs.changes.outputs.code == 'true'\n      \
-                    - name: alpha tests\n        \
-                    if: github.event_name != 'pull_request' && needs.changes.outputs.code == 'true'\n        \
-                    run: cargo test -p alpha\n      \
-                    - name: PR deferral marker\n        \
-                    if: github.event_name == 'pull_request' && needs.changes.outputs.code == 'true'\n        \
-                    run: echo \"pr-deferral: alpha deferred\"\n      \
-                    - name: upload\n        \
-                    if: always() && needs.changes.outputs.code == 'true'\n        run: true\n";
-    let (routed, found) =
-        routed_job_complaints(&workflow(needs, &pr_route, &format!("{pr_steps}{marker}")));
-    assert_eq!(routed, 1, "the PR-deferred routed job is judged");
-    assert_eq!(
-        found,
-        Vec::<String>::new(),
-        "a properly PR-deferred routed job passes: {found:?}"
-    );
-    let pr_leak = "      - name: leak\n        \
-                   if: needs.changes.outputs.code == 'true'\n        \
-                   run: cargo test -p beta\n";
-    let (_, found) = routed_job_complaints(&workflow(
-        needs,
-        &pr_route,
-        &format!("{pr_steps}{pr_leak}{marker}"),
-    ));
-    assert_eq!(
-        found.len(),
-        1,
-        "a PR-deferred step missing NON_PR_IF is named: {found:?}"
-    );
-    assert!(found[0].contains("`leak`"), "{found:?}");
-
-    // A cache-prune step with the PR-cache-save disjunction and no NON_PR_IF
-    // would run on same-repo PRs when CACHE_SAVE_ON_PULL_REQUEST is set, so it
-    // is rejected too.
-    let pr_cache_leak = "      - name: prune-leak\n        \
-                         if: github.event_name != 'merge_group' && (github.ref == 'refs/heads/main' || (env.CACHE_SAVE_ON_PULL_REQUEST != '' && github.event.pull_request.head.repo.full_name == github.repository)) && needs.changes.outputs.code == 'true'\n        \
-                         run: bash tools/scripts/ci_cache_prune.sh key\n";
-    let (_, found) = routed_job_complaints(&workflow(
-        needs,
-        &pr_route,
-        &format!("{pr_steps}{pr_cache_leak}{marker}"),
-    ));
-    assert_eq!(
-        found.len(),
-        1,
-        "a PR-deferred cache step relying on CACHE_SAVE_ON_PULL_REQUEST without NON_PR_IF is named: {found:?}"
-    );
-    assert!(found[0].contains("`prune-leak`"), "{found:?}");
 
     // A `runs-on:` the scalar reader cannot read is named, never skipped as a
     // job that does not route.

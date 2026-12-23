@@ -497,12 +497,13 @@ naming gate (pull requests only);
 `tools/scripts/**` recursively and over the extensionless hooks in `tools/hooks` (`-type f`
 deduplicates a symlink into a scanned subdirectory); and `actionlint` over every workflow.
 
-EVERY job runs on a GitHub-hosted runner. On `pull_request`, all 11 `test-macos-core-*`
-jobs and all 26 `crate-macos-*` parts of `Crate tests (macos-latest)` defer their macOS
-builds and tests to `merge_group`, `push` (`main`), and `workflow_dispatch` (running a
-deferral marker on `ubuntu-latest` during `pull_request` so the required aggregators stay
-green without queuing on the org macOS runner pool, while every workspace package is
-tested on Linux on every PR and on macOS before landing on `main`).
+EVERY job runs on a GitHub-hosted runner. On `pull_request`, all `test-macos-core-*`
+jobs run on macOS (routed to Linux via `needs.changes.outputs.code == 'true'` when no
+package is touched), while the 26 `crate-macos-*` parts of `Crate tests (macos-latest)`
+defer their builds and tests to `merge_group`, `push` (`main`), and `workflow_dispatch`
+(running a deferral marker on `ubuntu-latest` during `pull_request` so the required
+aggregator stays green while all workspace packages are tested on Linux on every PR and
+on macOS before landing on `main`).
 
 `lint` gates the four push-only jobs that depend on it (`fuzz`, `miri`, `test-latency` and
 `cli-e2e-latency`), which no pull request and no queued batch runs: their `if:` carries no
