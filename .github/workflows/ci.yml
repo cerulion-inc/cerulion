@@ -1465,8 +1465,7 @@ jobs:
       - name: Build local-transport core test binaries
         if: contains(fromJSON(needs.changes.outputs.pkgs), 'cerulion_core')
         run: >-
-          cargo test --timings --no-run -p cerulion_core --features local-transport
-          --lib
+          cargo build --timings -p cerulion_core --features local-transport
           --test local_transport_test
           --test zero_alloc_test
           --test zero_copy_hot_path_test
@@ -1594,7 +1593,7 @@ jobs:
       - name: Build local-transport android test binaries
         if: contains(fromJSON(needs.changes.outputs.pkgs), 'cerulion_android')
         run: >-
-          cargo test --timings --no-run -p cerulion_android --features local-transport
+          cargo build --timings -p cerulion_android --features local-transport
           --test embedded_linked_nodes_test
           --test embedded_app_topic_feeds_linked_node_test
           --test embedded_node_tick_panic_status_test
