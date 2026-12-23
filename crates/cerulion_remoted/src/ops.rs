@@ -317,6 +317,7 @@ impl OpsServing {
             OpsHost::Daemon {
                 lease: lease.into(),
                 rcpd: None,
+                shutdown: None,
             },
             shared,
             sessions,
@@ -649,7 +650,11 @@ fn verb_registry(
             shared.clone(),
         )));
     match host {
-        OpsHost::Daemon { lease, rcpd } => {
+        OpsHost::Daemon {
+            lease,
+            rcpd,
+            shutdown,
+        } => {
             // One `EstopLease` for the plane: the e-stop verbs engage and clear
             // through it, the control-lease verbs manage exclusive actuation
             // ownership on it, and the act verbs read both its e-stop count and
@@ -680,7 +685,7 @@ fn verb_registry(
                     clock.clone(),
                 )))
                 .register(Box::new(LeaseStatusVerb::new(lease.clone(), clock.clone())));
-            crate::act_verbs::register(&mut verbs, lease);
+            crate::act_verbs::register_with_shutdown(&mut verbs, lease, shutdown);
         }
         OpsHost::Embedded => {
             verbs
