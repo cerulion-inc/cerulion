@@ -1807,6 +1807,9 @@ jobs:
       CARGO_PROFILE_DEV_DEBUG: line-tables-only
     steps:
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          fetch-depth: 200
+          filter: blob:none
 
       - name: Log the runner's CPU and memory
         run: |
@@ -1833,6 +1836,21 @@ jobs:
             cargo-crates-${{ runner.os }}-
             cargo-${{ runner.os }}-main-
 
+      - name: Restore git mtimes
+        run: python3 -B tools/scripts/ci_restore_git_mtime.py target
+
+      - name: Build local-transport core test binaries
+        if: contains(fromJSON(needs.changes.outputs.pkgs), 'cerulion_core')
+        run: >-
+          cargo test --timings --no-run -p cerulion_core --features local-transport
+          --lib
+          --test local_transport_test
+          --test zero_alloc_test
+          --test zero_copy_hot_path_test
+          --test gateway_iox2_test
+          --test macro_cdylib_test
+          --test node_raw_ffi_template_test
+
       - name: local-transport kind tests
         if: contains(fromJSON(needs.changes.outputs.pkgs), 'cerulion_core')
         run: cargo test --timings -p cerulion_core --features local-transport --lib transport::kind -- --test-threads=1
@@ -1858,7 +1876,7 @@ jobs:
       - name: local-transport cdylib delivery tests
         if: contains(fromJSON(needs.changes.outputs.pkgs), 'cerulion_core')
         run: |
-          cargo build --timings -p test_node_macro_cdylib --features cerulion_core/local-transport
+          cargo build --timings -p test_node_macro_cdylib -p test_node_raw_ffi_template_cdylib --features cerulion_core/local-transport
           # DylibNodeEntry::load refuses every cdylib under local-transport,
           # so load-and-run tests live in the regular lanes; the refusal arm
           # covers the path here. The ABI-tag test only reads metadata.
@@ -1867,7 +1885,6 @@ jobs:
             cargo test --timings -p cerulion_core --features local-transport --test macro_cdylib_test -- --test-threads=1 \
               --exact "$test_filter"
           done
-          cargo build --timings -p test_node_raw_ffi_template_cdylib --features cerulion_core/local-transport
           # loads_via_dylib_node_entry is refused under local-transport;
           # init_tick_shutdown dlopens the fixture directly and runs it.
           for test_filter in \
@@ -1880,10 +1897,95 @@ jobs:
           cargo test --timings -p cerulion_core --features local-transport --test local_transport_test -- --test-threads=1 \
             --ignored --exact loader_refuses_a_matching_local_transport_cdylib
 
-      # The in-process transport is the one an Android app runs on: this
-      # graph runs nodes linked into the test binary from the node registry.
-      # cerulion_android depends on cerulion_core, so a cerulion_core change
-      # selects it too.
+      - name: selection marker, cerulion_core
+        if: ${{ !contains(fromJSON(needs.changes.outputs.pkgs), 'cerulion_core') }}
+        env:
+          SELECTED: ${{ needs.changes.outputs.pkgs }}
+        run: |
+          echo "selection: skipped cerulion_core (selected: $SELECTED)"
+
+      - name: Collect the cargo timing reports
+        if: always()
+        timeout-minutes: 2
+        run: |
+          for dir in target; do
+            if [ -d "$dir/cargo-timings" ]; then rm -f "$dir/cargo-timings/cargo-timing.html" || true; if ! { mkdir -p "$RUNNER_TEMP/cargo-timings/$dir" && mv "$dir/cargo-timings" "$RUNNER_TEMP/cargo-timings/$dir/"; }; then echo "::warning::$dir/cargo-timings could not be moved, so it is deleted"; rm -rf "$dir/cargo-timings"; fi; fi
+          done
+
+      - name: Upload the cargo timing reports
+        if: always()
+        continue-on-error: true
+        timeout-minutes: 5
+        uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
+        with:
+          name: cargo-timings-local-transport-attempt-${{ github.run_attempt }}
+          path: ${{ runner.temp }}/cargo-timings
+          retention-days: 7
+          if-no-files-found: ignore
+
+  # The in-process transport is the one an Android app runs on: this graph runs
+  # nodes linked into the test binary from the node registry. Split into its
+  # own parallel job so `cerulion_android` and `cerulion_core` local-transport
+  # suites do not serialize on one runner.
+  local-transport-android:
+    name: Local transport (android)
+    needs: [changes]
+    if: ${{ !cancelled() }}
+    runs-on: ubuntu-latest
+    permissions:
+      contents: read
+    timeout-minutes: 30
+    env:
+      CARGO_PROFILE_DEV_DEBUG: line-tables-only
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          fetch-depth: 200
+          filter: blob:none
+
+      - name: Log the runner's CPU and memory
+        run: |
+          mkdir -p "$RUNNER_TEMP/cargo-timings"
+          { uname -m; if [ "$RUNNER_OS" = macOS ]; then sysctl -n machdep.cpu.brand_string hw.ncpu hw.memsize; else nproc; lscpu | grep -m1 'Model name' || true; grep MemTotal /proc/meminfo; fi; } | tee "$RUNNER_TEMP/cargo-timings/runner.txt"
+
+      - name: Install Rust toolchain
+        uses: dtolnay/rust-toolchain@02cb101ec7c40f2c49e1d9714d64511d8e1b74de # master
+        with:
+          toolchain: stable
+
+      - name: Cache cargo (restore)
+        id: cache-restore-1
+        uses: actions/cache/restore@55cc8345863c7cc4c66a329aec7e433d2d1c52a9 # v6.1.0
+        with:
+          path: |
+            ~/.cargo/registry
+            ~/.cargo/git
+            target
+          key: cargo-crates-${{ runner.os }}-${{ github.ref == 'refs/heads/main' && 'main' || 'pr' }}-${{ hashFiles('Cargo.lock') }}
+          restore-keys: |
+            cargo-crates-${{ runner.os }}-${{ github.ref == 'refs/heads/main' && 'main' || 'pr' }}-
+            cargo-crates-${{ runner.os }}-main-
+            cargo-crates-${{ runner.os }}-
+            cargo-${{ runner.os }}-main-
+
+      - name: Restore git mtimes
+        run: python3 -B tools/scripts/ci_restore_git_mtime.py target
+
+      - name: Build local-transport android test binaries
+        if: contains(fromJSON(needs.changes.outputs.pkgs), 'cerulion_android')
+        run: >-
+          cargo test --timings --no-run -p cerulion_android --features local-transport
+          --test embedded_linked_nodes_test
+          --test embedded_app_topic_feeds_linked_node_test
+          --test embedded_node_tick_panic_status_test
+          --test embedded_subscribe_poll_test
+          --test embedded_trace_cap_test
+          --test embedded_publish_stamp_test
+          --test embedded_nested_publish_test
+          --test lan_ingress_test
+          --test embedded_remote_plane_test
+          --test embedded_hosted_run_test
+
       - name: local-transport linked node tests
         if: contains(fromJSON(needs.changes.outputs.pkgs), 'cerulion_android')
         run: cargo test --timings -p cerulion_android --features local-transport --test embedded_linked_nodes_test -- --test-threads=1
@@ -1915,13 +2017,6 @@ jobs:
         if: contains(fromJSON(needs.changes.outputs.pkgs), 'cerulion_android')
         run: cargo test --timings -p cerulion_android --features local-transport --test embedded_hosted_run_test -- --test-threads=1
 
-      - name: selection marker, cerulion_core
-        if: ${{ !contains(fromJSON(needs.changes.outputs.pkgs), 'cerulion_core') }}
-        env:
-          SELECTED: ${{ needs.changes.outputs.pkgs }}
-        run: |
-          echo "selection: skipped cerulion_core (selected: $SELECTED)"
-
       - name: selection marker, cerulion_android
         if: ${{ !contains(fromJSON(needs.changes.outputs.pkgs), 'cerulion_android') }}
         env:
@@ -1943,7 +2038,7 @@ jobs:
         timeout-minutes: 5
         uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
         with:
-          name: cargo-timings-local-transport-attempt-${{ github.run_attempt }}
+          name: cargo-timings-local-transport-android-attempt-${{ github.run_attempt }}
           path: ${{ runner.temp }}/cargo-timings
           retention-days: 7
           if-no-files-found: ignore
