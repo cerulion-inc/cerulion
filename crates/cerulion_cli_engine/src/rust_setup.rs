@@ -409,6 +409,13 @@ fn check_rust_with_wording(dir: &Path, hint: OffPathHint) -> Option<PathBuf> {
     let has_rustup = rustup.is_some();
     let probe_dir = cargo_dir.clone();
     let rustup_path = rustup.as_ref().map(|rustup| rustup.path.clone());
+    // `node build` runs cargo in the workspace root, so its notice looks for
+    // cargo on `PATH` from there too, as the fallback does. Workspace setup
+    // builds nothing and keeps looking from the CLI's own directory.
+    let path_cwd = match hint {
+        OffPathHint::Build => Some(dir),
+        OffPathHint::Setup => None,
+    };
     let mut probe = |front: Option<&Path>| {
         probe_cargo(
             dir,
@@ -416,6 +423,7 @@ fn check_rust_with_wording(dir: &Path, hint: OffPathHint) -> Option<PathBuf> {
             front,
             probe_dir.as_deref(),
             rustup_path.as_deref(),
+            path_cwd,
         )
     };
     let mut install = |route: &InstallRoute| run_install(route);
@@ -654,6 +662,16 @@ fn find_on_from(path: &OsStr, name: &str, cwd: &Path) -> Option<PathBuf> {
         .find(|candidate| is_executable_file(candidate))
 }
 
+/// Whether `cargo` is on `path`: from `cwd`, the directory the child runs in,
+/// when it is given (relative and empty entries resolved there), else as this
+/// process finds it.
+fn cargo_on_path(path: &OsStr, cwd: Option<&Path>) -> bool {
+    match cwd {
+        Some(cwd) => find_on_from(path, "cargo", cwd).is_some(),
+        None => find_on(path, "cargo").is_some(),
+    }
+}
+
 fn find_on(path: &OsStr, name: &str) -> Option<PathBuf> {
     std::env::split_paths(path)
         .filter(|dir| !dir.as_os_str().is_empty())
@@ -719,6 +737,7 @@ fn probe_cargo(
     front: Option<&Path>,
     cargo_dir: Option<&Path>,
     rustup: Option<&Path>,
+    path_cwd: Option<&Path>,
 ) -> RustFound {
     let search = match front {
         Some(front) => match path_with_front(front, path) {
@@ -727,7 +746,7 @@ fn probe_cargo(
         },
         None => path.to_owned(),
     };
-    if find_on(&search, "cargo").is_none() {
+    if !cargo_on_path(&search, path_cwd) {
         return match cargo_dir {
             Some(cargo_dir) if front.is_none() && is_executable_file(&cargo_dir.join("cargo")) => {
                 RustFound::OffPath(cargo_dir.to_path_buf())
@@ -2147,5 +2166,37 @@ mod tests {
             ),
             Some(cargo_home.join("bin"))
         );
+    }
+
+    /// The `node build` notice looks for `cargo` on `PATH` from the workspace
+    /// root, where the build runs cargo, so it agrees with the build. Run from
+    /// `<ws>/graphs` with `PATH=tools/bin:...` and `cargo` in `<ws>/tools/bin`,
+    /// cargo counts as on `PATH` and the notice does not say the Cargo home
+    /// bin was used. Pure: `PATH` and the workspace root are passed in.
+    #[cfg(unix)]
+    #[test]
+    fn the_build_notice_checks_a_relative_path_entry_from_the_workspace_root() {
+        use std::os::unix::fs::PermissionsExt;
+        let tmp = tempfile::tempdir().unwrap();
+        let root = tmp.path().join("ws");
+        let graphs = root.join("graphs");
+        let tools_bin = root.join("tools").join("bin");
+        std::fs::create_dir_all(&graphs).unwrap();
+        std::fs::create_dir_all(&tools_bin).unwrap();
+        let cargo = tools_bin.join("cargo");
+        std::fs::write(&cargo, "#!/bin/sh\\n").unwrap();
+        std::fs::set_permissions(&cargo, std::fs::Permissions::from_mode(0o755)).unwrap();
+        let other_bin = tmp.path().join("other_bin");
+        std::fs::create_dir_all(&other_bin).unwrap();
+        let path = std::env::join_paths([Path::new("tools/bin"), other_bin.as_path()]).unwrap();
+
+        // The build's view, used by the notice before `node build`.
+        assert!(cargo_on_path(&path, Some(&root)));
+        // Looked up from `<ws>/graphs`, where the CLI was started, the same
+        // entry finds nothing.
+        assert!(!cargo_on_path(&path, Some(&graphs)));
+        // With no cargo under `<ws>/tools/bin`, cargo is not on `PATH`.
+        std::fs::remove_file(&cargo).unwrap();
+        assert!(!cargo_on_path(&path, Some(&root)));
     }
 }
