@@ -418,8 +418,9 @@ def test_workspace_stubs_hold_every_package(tmp_path):
     # sensor_msgs) as the workspace renders them.
     builtins = cerulion.SchemaSet.builtins()
     expected = {f"msgs/{module}.pyi" for module in _stubs._modules(builtins)}
-    expected |= {"msgs/__init__.pyi", "msgs/demo_pkg.pyi", "py.typed"}
+    expected |= {"__init__.pyi", "msgs/__init__.pyi", "msgs/demo_pkg.pyi", "py.typed"}
     assert names == expected
+    assert (base / "__init__.pyi").read_text() == (MSGS_DIR.parent / "__init__.pyi").read_text()
     std = (base / "msgs" / "std_msgs.pyi").read_text()
     assert std == (MSGS_DIR / "std_msgs.pyi").read_text()
     for module in ("geometry_msgs", "sensor_msgs"):
@@ -447,16 +448,26 @@ def test_pyright_types_builtin_and_workspace_imports_through_the_stubs(tmp_path)
     assert made.returncode == 0, made.stderr
     (root / "pyrightconfig.json").write_text('{"extraPaths": [".cerulion/python"]}\n')
     (root / "check.py").write_text(
+        "import cerulion\n"
         "from cerulion.msgs.std_msgs import Int32\n"
         "from cerulion.msgs.demo_pkg import Thing\n"
         "from cerulion.msgs.geometry_msgs import PoseArray\n"
         "from cerulion.msgs.sensor_msgs import JointState, NavSatStatus\n"
         "from cerulion.msgs.std_msgs import Header\n"
         "\n"
+        "@cerulion.node(period_ms=10)\n"
+        "class Demo:\n"
+        "    inp = cerulion.input(Int32, depth=1)\n"
+        "    out = cerulion.output(Thing)\n"
+        "    def tick(self) -> None:\n"
+        "        pass\n"
+        "\n"
         "def f(i: Int32, t: Thing) -> None:\n"
+        "    _connect = cerulion.connect\n"
         "    reveal_type(i.data)\n"
         "    reveal_type(t.x)\n"
         "    reveal_type(t.label)\n"
+        "    reveal_type(i.copy())\n"
         "    reveal_type(NavSatStatus.STATUS_FIX)\n"
         "\n"
         "def write(p: PoseArray, joints: JointState, header: Header) -> None:\n"
@@ -484,6 +495,7 @@ def test_pyright_types_builtin_and_workspace_imports_through_the_stubs(tmp_path)
         'Type of "i.data" is "int"',
         'Type of "t.x" is "float"',
         'Type of "t.label" is "str"',
+        'Type of "i.copy()" is "dict[Unknown, Unknown]"',
         'Type of "NavSatStatus.STATUS_FIX" is "int"',
     ], revealed
 
