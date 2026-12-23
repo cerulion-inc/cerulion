@@ -286,14 +286,16 @@ static int mode_zero_capacity_escape(void) {
     int esc_after_fill = window_escape();
     int disarm_rc = disarm_window();
     int retire_rc = retire_slot(slot);
+    int zero_nonnull = p_zero != NULL;
+    int fill_nonnull = p_fill != NULL;
     free(p_zero);
     free(p_fill);
     free(slot);
     printf("zero_cap_arm_rc=%d\n", arm_rc);
-    printf("zero_cap_p_zero_nonnull=%d\n", p_zero != NULL);
+    printf("zero_cap_p_zero_nonnull=%d\n", zero_nonnull);
     printf("zero_cap_zero_adopted=%d\n", zero_adopted);
     printf("zero_cap_esc_after_zero=%d\n", esc_after_zero);
-    printf("zero_cap_p_fill_nonnull=%d\n", p_fill != NULL);
+    printf("zero_cap_p_fill_nonnull=%d\n", fill_nonnull);
     printf("zero_cap_fill_adopted=%d\n", fill_adopted);
     printf("zero_cap_esc_after_fill=%d\n", esc_after_fill);
     printf("zero_cap_disarm_rc=%d\n", disarm_rc);
