@@ -41,7 +41,7 @@ fn pk(k: &SigningKey) -> PublicKey {
 fn wide() -> Validity {
     Validity {
         not_before_ns: 0,
-        not_after_ns: 100_000_000_000_000,
+        not_after_ns: u64::MAX,
     }
 }
 
@@ -242,6 +242,9 @@ fn claimed_authorizer_viewer_device_revoked() -> (PairingAuthorizer, Fixtures) {
         version: FORMAT_VERSION,
         robot,
         epoch: 2,
+        min_robot_epoch: 0,
+        pruned_before_ns: 0,
+        device_pruned_before_ns: 0,
         revoked_accounts: vec![],
         revoked_devices: vec![f.viewer_device_key],
         issued_at_ns: ISSUED,
@@ -370,6 +373,97 @@ fn paired_with_cap_is_allowed() {
         authz.authorize_verb(&viewer, verbs::LOG_TAIL),
         "viewer log-tail",
     );
+}
+
+#[test]
+fn shell_and_exec_require_owner_and_a_live_enabled_policy() {
+    let (authz, fixtures) = claimed_authorizer();
+    let dir = tempfile::tempdir().unwrap();
+    let policy =
+        cerulion_remoted::shell_policy::ShellPolicy::load(dir.path().join("policy.json"), false);
+    let authz = authz.with_shell_policy(policy.clone());
+    for verb in [verbs::SHELL, verbs::EXEC] {
+        assert_allow(
+            authz.authorize_verb(&caller_for(&fixtures.owner_device_key), verb),
+            "owner session",
+        );
+        for key in [
+            fixtures.viewer_device_key,
+            fixtures.operator_device_key,
+            fixtures.unpaired_device_key,
+        ] {
+            assert!(matches!(
+                authz.authorize_verb(&caller_for(&key), verb),
+                AuthzDecision::Deny { .. }
+            ));
+        }
+    }
+    policy.set_enabled(false).unwrap();
+    for verb in [verbs::SHELL, verbs::EXEC] {
+        assert_deny(
+            authz.authorize_verb(&caller_for(&fixtures.owner_device_key), verb),
+            "disabled",
+            "owner switch off",
+        );
+    }
+    assert_allow(
+        authz.authorize_verb(
+            &caller_for(&fixtures.owner_device_key),
+            verbs::REMOTE_SHELL_POLICY,
+        ),
+        "owner can restore policy",
+    );
+    policy.set_enabled(true).unwrap();
+    assert_allow(
+        authz.authorize_verb(&caller_for(&fixtures.owner_device_key), verbs::EXEC),
+        "owner switch restored",
+    );
+}
+
+#[test]
+fn shell_policy_is_owner_only_and_hard_off_denies_execution() {
+    let (authz, fixtures) = claimed_authorizer();
+    let dir = tempfile::tempdir().unwrap();
+    let policy =
+        cerulion_remoted::shell_policy::ShellPolicy::load(dir.path().join("policy.json"), true);
+    let authz = authz.with_shell_policy(policy.clone());
+    for key in [fixtures.viewer_device_key, fixtures.operator_device_key] {
+        assert!(matches!(
+            authz.authorize_verb(&caller_for(&key), verbs::REMOTE_SHELL_POLICY),
+            AuthzDecision::Deny { .. }
+        ));
+    }
+    assert!(policy.set_enabled(true).is_err());
+    for verb in [verbs::SHELL, verbs::EXEC] {
+        assert_deny(
+            authz.authorize_verb(&caller_for(&fixtures.owner_device_key), verb),
+            "disabled",
+            "local hard off",
+        );
+    }
+}
+
+#[test]
+fn missing_policy_handle_refuses_sessions_without_blocking_ordinary_ops() {
+    let (authz, fixtures) = claimed_authorizer();
+    let owner = caller_for(&fixtures.owner_device_key);
+    for verb in [verbs::SHELL, verbs::EXEC] {
+        assert_deny(
+            authz.authorize_verb(&owner, verb),
+            "disabled",
+            "no policy handle",
+        );
+    }
+    for verb in [
+        verbs::INVENTORY,
+        verbs::ENGAGE_ESTOP,
+        verbs::REMOTE_SHELL_POLICY,
+    ] {
+        assert_allow(
+            authz.authorize_verb(&owner, verb),
+            "ordinary owner operation",
+        );
+    }
 }
 
 #[test]
@@ -979,6 +1073,96 @@ fn unknown_alpn_is_classified_as_unknown() {
     match authz.classify_accept(b"cerulion/bogus/9", &f.owner_device_key.0) {
         AcceptDecision::UnknownAlpn { alpn } => assert_eq!(alpn, b"cerulion/bogus/9"),
         other => panic!("expected UnknownAlpn, got {other:?}"),
+    }
+}
+
+#[test]
+fn control_lease_verbs_follow_the_teleop_and_observe_rows() {
+    let (authz, f) = claimed_authorizer();
+    let owner = caller_for(&f.owner_device_key);
+    let viewer = caller_for(&f.viewer_device_key);
+    let operator = caller_for(&f.operator_device_key);
+    let unpaired = caller_for(&f.unpaired_device_key);
+
+    for verb in [
+        verbs::ACQUIRE_LEASE,
+        verbs::RENEW_LEASE,
+        verbs::RELEASE_LEASE,
+    ] {
+        assert_allow(authz.authorize_verb(&owner, verb), verb);
+        assert_deny(
+            authz.authorize_verb(&viewer, verb),
+            "lacks the requirement",
+            verb,
+        );
+        assert_deny(
+            authz.authorize_verb(&operator, verb),
+            "lacks the requirement",
+            verb,
+        );
+        assert_deny(authz.authorize_verb(&unpaired, verb), "unpaired", verb);
+    }
+
+    assert_allow(
+        authz.authorize_verb(&owner, verbs::LEASE_STATUS),
+        "owner lease-status",
+    );
+    assert_allow(
+        authz.authorize_verb(&viewer, verbs::LEASE_STATUS),
+        "viewer lease-status",
+    );
+    assert_deny(
+        authz.authorize_verb(&operator, verbs::LEASE_STATUS),
+        "lacks the requirement",
+        "operator-no-caps lease-status (CAP_OBSERVE missing)",
+    );
+    assert_deny(
+        authz.authorize_verb(&unpaired, verbs::LEASE_STATUS),
+        "unpaired",
+        "unpaired lease-status",
+    );
+
+    // Role isolated from capability: OPERATOR with CAP_TELEOP passes lease
+    // mutation verbs; VIEWER with CAP_TELEOP is denied on role.
+    let (mut store, mut index, _) = build_claimed();
+    let teleop_operator = establish_via_chain(
+        &mut store,
+        &sk(1),
+        &sk(2),
+        RobotId([5; 32]),
+        AccountId([61; 32]),
+        &sk(61),
+        Scope {
+            role: Role::OPERATOR,
+            caps: Scope::CAP_TELEOP,
+        },
+        "operator-lease",
+    );
+    let teleop_viewer = establish_via_chain(
+        &mut store,
+        &sk(1),
+        &sk(2),
+        RobotId([5; 32]),
+        AccountId([62; 32]),
+        &sk(62),
+        Scope {
+            role: Role::VIEWER,
+            caps: Scope::CAP_TELEOP | Scope::CAP_OBSERVE,
+        },
+        "viewer-lease",
+    );
+    index.bind(teleop_operator, AccountId([61; 32]));
+    index.bind(teleop_viewer, AccountId([62; 32]));
+    let authz = PairingAuthorizer::new(store, index);
+    let teleop_operator = caller_for(&teleop_operator);
+    let teleop_viewer = caller_for(&teleop_viewer);
+    for verb in [
+        verbs::ACQUIRE_LEASE,
+        verbs::RENEW_LEASE,
+        verbs::RELEASE_LEASE,
+    ] {
+        assert_allow(authz.authorize_verb(&teleop_operator, verb), verb);
+        assert_deny(authz.authorize_verb(&teleop_viewer, verb), "role", verb);
     }
 }
 

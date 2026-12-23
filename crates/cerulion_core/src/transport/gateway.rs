@@ -244,7 +244,7 @@ pub enum GatewayEgressPolicy {
 pub struct GatewayIngressEntry {
     /// Canonical absolute topic the gateway re-injects inbound frames into.
     pub topic: String,
-    /// Expected wire `schema_hash` (recipe-3) — a mismatch is a counted drop.
+    /// Expected wire `schema_hash`: a mismatch is a counted drop.
     pub schema_hash: u64,
 }
 
@@ -279,14 +279,14 @@ pub struct TopicSchema {
 /// One hash→qualified-name binding — a reverse-map entry
 /// the gateway uses to NAME a RUNTIME-registered topic (a `ros2 attach` raw route
 /// that arrives over the reg-channel carrying only a `(topic, schema_hash)` — no
-/// name). The CLI computes each served type's recipe-3 `schema_hash` (it holds
+/// name). The CLI computes each served type's `schema_hash` (it holds
 /// the parsed IR for BOTH `.msg` and YAML encodings, and resolves nested targets
 /// against the built-in corpus so the hash matches the wire) and hands the
 /// bindings across; the gateway materializes them into a hash→name map read at
 /// catalog-build time. Serde-clean.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 pub struct SchemaHashName {
-    /// The served type's recipe-3 wire `schema_hash`.
+    /// The served type's wire `schema_hash`.
     pub schema_hash: u64,
     /// Its qualified `pkg/Type` (or package-less bare) name.
     pub qualified: String,
@@ -354,7 +354,7 @@ pub struct SchemaServing {
 pub struct SchemaServingHandles {
     /// Canonical topic → qualified schema name (the catalog's first resolution).
     topic_schemas: Arc<Mutex<HashMap<String, String>>>,
-    /// Recipe-3 `schema_hash` → qualified name (names runtime-registered topics).
+    /// `schema_hash` → qualified name (names runtime-registered topics).
     hash_names: Arc<Mutex<HashMap<u64, String>>>,
     /// Qualified name → served doc (the `schema` verb's source).
     docs: Arc<Mutex<std::collections::BTreeMap<String, super::cerulion_q::SchemaDoc>>>,
@@ -468,7 +468,7 @@ impl SchemaServingHandles {
     /// merge IDEMPOTENT and keeps the boot seed authoritative (the boot serving's
     /// customs-first order is preserved: an already-bound topic, hash, or doc is
     /// never overwritten — and a duplicate hash implies a duplicate name anyway,
-    /// since the qualified name folds into the recipe-3 digest). Topics are
+    /// since the qualified name folds into the digest). Topics are
     /// canonicalized exactly as the boot materialization canonicalizes them, so a
     /// merged binding and a boot binding for one topic land on ONE key.
     ///
@@ -2887,6 +2887,27 @@ impl GatewayRuntime {
             .unwrap_or_default()
     }
 
+    /// Observable state (Principle #3): harvested producer identities the DEMANDER
+    /// refused because its identity set was full (`0` on a pure-egress gateway).
+    /// Not 0 means [`Self::harvested_identities`] is incomplete.
+    pub fn harvested_identity_overflow_count(&self) -> u64 {
+        self.demand_get_state
+            .as_ref()
+            .map(|s| s.harvested_identity_overflow_count())
+            .unwrap_or(0)
+    }
+
+    /// Observable state (Principle #3): harvested producer identities the DEMANDER
+    /// refused because the identity was longer than 256 bytes (`0` on a
+    /// pure-egress gateway). Not 0 means [`Self::harvested_identities`] is
+    /// incomplete.
+    pub fn harvested_identity_overlong_count(&self) -> u64 {
+        self.demand_get_state
+            .as_ref()
+            .map(|s| s.harvested_identity_overlong_count())
+            .unwrap_or(0)
+    }
+
     /// SYNC SEAM (DEMANDER): run exactly ONE demand-GET pass inline (no
     /// thread) — the deterministic driver for the inversion e2e. Harvests
     /// identities + GETs every ingress topic once. No-op `Ok(())` on a
@@ -3181,13 +3202,18 @@ mod schema_serving_handles_tests {
 
 #[cfg(test)]
 mod hosted_runs_tests {
-    use std::sync::atomic::AtomicBool;
+    use std::sync::atomic::{AtomicBool, AtomicU64};
     use std::sync::Arc;
     use std::time::{Duration, Instant};
 
+    use zenoh::Wait;
+
     use super::{GatewayEgressPolicy, GatewayPlan, GatewayRuntime};
+    use crate::clock::VirtualClock;
+    use crate::fire_tap::{FireBody, FireCause, FireFlags, FireRecord, FireTap, FireTapConfig};
     use crate::transport::cerulion_q::{
-        RunEntry, RunEntryState, RunsCompleteness, RunsGatherOutcome, RunsReply,
+        decode_fires_reply, fires_selector, FiresOutcome, FiresReply, RunEntry, RunEntryState,
+        RunsCompleteness, RunsGatherOutcome, RunsReply,
     };
     use crate::transport::demand_authorizer::LanAccess;
     use crate::transport::discovery::query_robot_runs;
@@ -3286,6 +3312,7 @@ mod hosted_runs_tests {
             HostedRun {
                 entry,
                 live: Arc::new(AtomicBool::new(true)),
+                fires: None,
             },
         );
         let served = gateway.runs_serve_for_test(ROBOT);
@@ -3325,6 +3352,7 @@ mod hosted_runs_tests {
             HostedRun {
                 entry,
                 live: Arc::new(AtomicBool::new(true)),
+                fires: None,
             },
         );
         let desk = NetworkManager::new(NetworkConfig {
@@ -3367,5 +3395,146 @@ mod hosted_runs_tests {
             },
             "a withdrawn run leaves the settled empty answer of an idle machine"
         );
+    }
+
+    /// GET `fires` over the wire until a decoded reply satisfies `done`. Every
+    /// reply must arrive on the key the GET asked on.
+    fn fires_until(
+        session: &zenoh::Session,
+        run_id: &str,
+        after: Option<u64>,
+        done: impl Fn(&FiresReply) -> bool,
+    ) -> FiresReply {
+        let selector = fires_selector(ROBOT, run_id, after);
+        let deadline = Instant::now() + WIRE_CEILING;
+        let mut last = String::from("no GET issued");
+        while Instant::now() < deadline {
+            match session
+                .get(&selector)
+                .timeout(Duration::from_millis(500))
+                .wait()
+            {
+                Ok(replies) => {
+                    last = String::from("a GET with no reply");
+                    while let Ok(reply) = replies.recv() {
+                        match reply.into_result() {
+                            Ok(sample) => {
+                                assert_eq!(sample.key_expr().as_str(), selector);
+                                match decode_fires_reply(&sample.payload().to_bytes()) {
+                                    Ok(reply) if done(&reply) => return reply,
+                                    other => last = format!("{other:?}"),
+                                }
+                            }
+                            Err(error) => last = format!("an error reply: {error:?}"),
+                        }
+                    }
+                }
+                Err(error) => last = format!("the GET failed: {error}"),
+            }
+            std::thread::sleep(Duration::from_millis(50));
+        }
+        panic!("no matching fires reply over the wire within {WIRE_CEILING:?}; last {last}");
+    }
+
+    #[test]
+    fn a_desk_get_over_loopback_reads_the_fires_of_the_run_hosted_on_the_gateways_network() {
+        let (manager, _gateway, port) = listening_gateway();
+        let network = manager.network().expect("a configured network");
+        network.set_lan_access(LanAccess::Open);
+        let clock = Arc::new(VirtualClock::new());
+        clock.set(1_000);
+        let tap = Arc::new(FireTap::new(
+            FireTapConfig {
+                capacity: 64,
+                lease: Duration::from_secs(5),
+            },
+            2,
+            vec![Arc::new(AtomicU64::new(0)), Arc::new(AtomicU64::new(0))],
+            clock,
+        ));
+        let entry = RunEntry::new(
+            0x7e43,
+            "temi",
+            42,
+            RunState::Live,
+            "name: temi\n",
+            "{\"version\":1}\n",
+        )
+        .expect("a well-formed entry");
+        let guard = network.hosted_runs().host(
+            0x7e43,
+            HostedRun {
+                entry,
+                live: Arc::new(AtomicBool::new(true)),
+                fires: Some(Arc::clone(&tap)),
+            },
+        );
+        let desk = NetworkManager::new(NetworkConfig {
+            connect_endpoints: vec![format!("tcp/127.0.0.1:{port}")],
+            ..NetworkConfig::default()
+        });
+        let session = desk.session().expect("desk session connects");
+        let run_id = "0x00000000000000000000000000007e43";
+        let served = |next, fires| FiresReply {
+            version: 1,
+            robot: ROBOT.to_string(),
+            run_id: run_id.to_string(),
+            outcome: FiresOutcome::Served {
+                now_ns: 1_000,
+                armed_since_ns: 1_000,
+                next,
+                lost: 0,
+                in_tick: Vec::new(),
+                fires,
+            },
+        };
+
+        assert_eq!(
+            fires_until(session, run_id, None, |_| true),
+            served(0, Vec::new())
+        );
+        assert!(tap.stats().armed, "the GET armed the tap");
+
+        tap.push(FireBody {
+            at_ns: 1_100,
+            dur_ns: 500,
+            node: 1,
+            cause: FireCause::Data,
+            flags: FireFlags(0),
+            wrote: 0b1,
+        });
+        assert_eq!(
+            fires_until(session, run_id, Some(0), |_| true),
+            served(
+                1,
+                vec![FireRecord {
+                    seq: 1,
+                    at_ns: 1_100,
+                    dur_ns: 500,
+                    node: 1,
+                    cause: FireCause::Data,
+                    flags: FireFlags(0),
+                    wrote: 0b1,
+                }]
+            )
+        );
+
+        drop(guard);
+        let gone = fires_until(session, run_id, Some(1), |reply| {
+            reply.outcome == FiresOutcome::UnknownRun
+        });
+        assert_eq!(
+            gone.run_id, run_id,
+            "a withdrawn run is unknown to the next GET"
+        );
+    }
+
+    #[test]
+    fn pure_egress_gateway_reports_zero_for_harvested_identity_bound_counters() {
+        let (_manager, gateway, _port) = listening_gateway();
+        assert_eq!(gateway.harvested_identity_count(), 0);
+        assert!(gateway.harvested_identities().is_empty());
+        assert_eq!(gateway.harvested_identity_overflow_count(), 0);
+        assert_eq!(gateway.harvested_identity_overlong_count(), 0);
     }
 }

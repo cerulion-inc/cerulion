@@ -10,17 +10,48 @@ Related user-facing docs: `docs/cli_completions.md`, `docs/schema_resolution.md`
 `docs/multi_process.md`, `docs/auto_partitioning.md`, `docs/networking.md`,
 `docs/replay_determinism_footguns.md`, `docs/user-api.md`.
 
+The `remote_shell::session_plan` library function prepares paired session helper
+arguments without spawning a process. It accepts a `connect_cmd::plan` result, retains its
+identity and route options, and puts exec arguments literally after `--`. Shell and
+exec witness paths must be nonempty UTF-8 without NUL; policy requests use no witness
+path. Callers must check `require_network` before identity lookup or helper resolution.
+Its typed refusal and the pure `network_refusal` diagnostic share the query-side
+network rules: `CERULION_NETWORK` uses the fail-closed parse, and
+`CERULION_NETD_NETWORK` disables access only for the exact value `off`.
+`CliError::RemoteShellNetworkRefused(String)` carries that diagnostic. Rust callers
+with exhaustive matches on `CliError` must handle the new variant or a fallback arm.
+
+`remote_shell::run` resolves explicit pins and endpoint IDs locally. Other selectors
+use the owned account catalog, with canonical `account:<robot-id>` routes; duplicate
+names and collisions with cached LAN names require an explicit selector. Account
+login/key identity is checked before and after the bounded revocation-refresh
+wait, and cancellation prevents helper startup. A failed refresh is reported;
+timeout does not cancel its request worker, which may later replace the epoch
+cache atomically. A changed login or key refuses the operation.
+Only public account/key context and locked-store paths enter the helper arguments.
+The helper owns proof handling and returns its actual exit status to the caller.
+Account-session tests forward real loopback account responses, observe requests
+before mutating identity or cancellation, and assert helper refusal and unchanged
+cache bytes after a real HTTP refusal. Both network switches are tested before
+lookup, with a successful request through the same observer after re-enabling.
+
 ---
 
 ## 1. `cerulion bag play --resim`: exit-code contract
 
 The surface is `cerulion bag play <bag> --resim all [--verify] [-u|--duration D]
 [--strict-state] [--allow-param-change] [--record-out FILE] [--report FILE] [--tolerance YAML]
-[--feed-index-budget BYTES]`. `resim_cmd.rs` owns flag legality and
+[--feed-index-budget BYTES] [--verifier-record-budget COUNT]`. `resim_cmd.rs` owns flag legality and
 the neutral renderer, `replay_cmd.rs` the entry gates and the stable exit-code surface, and
 `replay_engine.rs` the deterministic re-execution itself. The bag is the golden: it carries
 the graph, env snapshot, recorded frames, and scheduler trace, and the run re-executes the
 workspace's CURRENT cdylibs against it.
+
+For single-worker Flashback verification, a final boundary with no other work
+and no evidence of a successor is outside the comparison. Use a step index to
+stop the replay and keep the original trace endpoint for validating frame
+timestamps. Frames whose timestamps tie the last proven step stay in the
+comparison, since the shared timestamp cannot place them in the omitted step.
 
 There is no replay verb under `cerulion` and nothing hidden behind it: no behaviour and
 no stub variant that diagnoses the spelling. Typing `replay` after `cerulion` gets clap's plain
@@ -35,11 +66,17 @@ modes. `--duration D` bounds the run in SECONDS OF BAG TIME and is legal in both
 per-rank resim has k step axes and no shared step number, which is why there is no tick
 bound); `--record-out` shapes what the run PRODUCES and is legal in both modes
 (`resim_record_out.rs` owns the file: `create_new`, one channel per produced topic labelled
-with the schema the re-executed graph publishes, a partial file removed on any run that does not finish, and the
+with the schema the re-executed graph publishes, opened only after the whole-run checks so a refused
+bag creates none, a partial file removed on any run that does not finish, its writer abandoned first
+when the run stops before finalize (`BagWriter::abandon`, so no unfinalized-writer warning; a removal
+that fails warns), and the
 engine's `ReplayOutcome.record_out` names it in the report); `--report` and `--tolerance`
 REQUIRE `--verify`, and so does `--feed-index-budget`, the bytes a fed replay's frame
 index and the producer labels it reads are charged (`replay_feed::FeedNeed::check_budget`;
-default 1 GiB). Every misuse exits 2, never 1:
+default 1 GiB). `--verifier-record-budget` needs only `--resim`, is legal in both modes and refuses `0`
+(`replay_engine::DEFAULT_VERIFIER_RECORD_BUDGET`, 3000000, bounds each rank's read log, frame index
+and per-pass schedule; the separate 200000 reads inside one step is a fixed guard it never raises).
+Every misuse exits 2, never 1:
 under `--verify` 1 means "your code diverged", so a malformed invocation reported as 1
 would make CI announce a regression that does not exist.
 
@@ -71,10 +108,13 @@ Rules that must not drift:
   a publisher-opaque field; all refused before any cdylib loads. When both an exit-4 and
   an exit-2 problem exist, exit 4 wins.
 - **Schema-drift preflight (exit 2)**: each produced topic's recorded first-frame schema
-  hash (only when the bag channel's recorded hash recipe matches the current one) is
-  compared against the current workspace's BEFORE any cdylib loads; drift refuses with
-  per-topic recorded/current hashes plus both remediations (re-record, or check out
-  recording-era schemas). Legacy-recipe channels deliberately skip the check.
+  hash (only when the bag channel's recorded hash recipe matches the current one, or is
+  the previous one and `bag_hash_remap::EarlierHashes` maps its hash, in which case the
+  reader serves the mapped hash) is compared against the current workspace's BEFORE any
+  cdylib loads; drift refuses with per-topic recorded/current hashes plus both
+  remediations (re-record, or check out recording-era schemas). Other legacy-recipe
+  channels, and previous-recipe channels no definition reproduces, deliberately skip the
+  check.
 - **Discovered-topic carve-out**: a recorded topic outside the bag's embedded graph that
   is marked `source: discovered` lands in the unmodelled class and is SKIPPED with one
   warn, never a bag↔graph mismatch. A malformed `record_coverage.json` is treated as
@@ -258,10 +298,11 @@ Rules that must not drift:
   `driver_frames_uncompared` (`DriverInputsReport::leaves_driver_frames_out`). The driver set
   comes from the recording: `recorder.json`'s `node_external` (each native node's flag, from
   the LOADED `info()` through `replay_engine::is_external_policy`, the predicate the
-  candidate set `external_node_ids` uses too) is read at gate 6b as contract key 3
-  (`RecordedDriverStamp`; unreadable refuses `BagInvalidAttachment` after the version gate)
-  and admitted against the embedded graph's native nodes (`DriverStamp::admit`, the type's
-  only constructor; a node too many or too few refuses `RecordingInconsistent`).
+  candidate set `external_node_ids` uses too) is read at gate 2b, right after the
+  completeness check, as contract key 3 (`RecordedDriverStamp`), and admitted at 6b, once
+  the graph is parsed, against the embedded graph's native nodes (`DriverStamp::admit`,
+  the type's only constructor; an unreadable stamp refuses `BagInvalidAttachment` there,
+  and a node too many or too few refuses `RecordingInconsistent`).
   `resolve_driver_set` (pure) then classifies from the stamp and refuses
   `ReplayError::DriverSetDrift` (exit 2, every node in id order, both directions) when the
   candidate set differs, after `NodeLoad` and the resume refusals, under `--verify` and the
@@ -452,7 +493,10 @@ with a validation pin in `crates/cerulion_core/tests/graph_test.rs`:
   helper is gone). The resim preflight lifts them back
   out (one warn + `ReplayOutcome::ros2_entries_skipped`; never a BagGraphMismatch, never
   a respawn; pinned structurally by `ros2_resim_no_respawn_test.rs` and behaviorally by
-  the record→resim e2e arm), and `bag info` renders them as their own section.
+  the record→resim e2e arm), and `bag info` renders them as their own section. A
+  `--verify` replay feeds the native reads of such a bag by identity like any other
+  (`replay_engine_test`'s `a_verify_replay_beside_a_skipped_ros2_entry_feeds_every_take_by_identity`);
+  no refusal names the skipped entries.
   `GraphRuntime::build` refuses a config that still carries one, by name.
 - **Core derivations are native-only** (`GraphTopology::build`, `build_trigger_edges`,
   `validate_process_groups`, the partition derivations): `graph levels` and
@@ -682,6 +726,13 @@ opt-in `--scan` subnet sweep is a separate rung that must stay opt-in). The remo
 is best-effort: a session/query failure is a loud note plus exit 0, never silently
 empty, never a hang.
 
+The LOCAL half needs an iceoryx2 node. When one cannot be created, for example on
+macOS when a stopped process left a stale `.shm_state` file on the namespace's global
+management segment, node creation gives up after `creation_timeout` (1 s by default,
+once for the mirror-attribution reader and once for the transport singleton) and the
+verb exits 1 with the `NodeCreation` message, which names `cerulion clean`. It never
+spins and never panics (`topic_list_dangling_shm_test`).
+
 - **The ladder produces candidates, not sessions.** Rungs: mDNS browse (primary), the
   peer cache `~/.cerulion/peers.json` (TTL-bounded), the hostname convention
   (`CERULION_PEERS` / config `peers` / `<name>.local`), and opt-in `--scan`. No rung
@@ -897,9 +948,11 @@ empty, never a hang.
 ### Pinned schema-hash constants
 
 `topic_cmd.rs` pins `STD_MSGS_STRING_SCHEMA_HASH` and `SENSOR_MSGS_IMAGE_SCHEMA_HASH`
-(the TUI reuses them). After an INTENTIONAL hash-recipe change: run
-`cargo test -p cerulion_cli_engine --test integration_test pinned_hashes` and copy the
-actual values from the assertion failure into the constants. Never hand-compute them.
+(the TUI reuses them). `integration_test.rs` checks them twice: against the
+hand-assembled hash streams of the vendored `.msg` definitions
+(`pinned_hashes_are_the_hand_assembled_streams`) and against the generated constants
+(`pinned_hashes_match_generated_constants`). After an INTENTIONAL hash-recipe change,
+the new values come from the hand-assembled streams, never from the generated side.
 
 ---
 
@@ -1094,12 +1147,16 @@ All paths under `crates/cerulion_cli_engine/tests/`. "Serial" means run that bin
 individually with `-- --test-threads=1`; everything else is parallel-safe within its
 own binary.
 
+Unit tests in `src/remote_shell.rs` use literal argv and diagnostic oracles for
+session planning, identity and path refusals, and network-disable precedence.
+They perform no helper execution or network access.
+
 | Test file | What it pins | Serial? | Prereq fixtures |
 |---|---|---|---|
-| `replay_engine_test.rs` | Replay engine e2e: every test crafts a bag from a reference run, replays with injected node factories, asserts against hand oracles (byte-identity via recorded-clock re-advance; violation taxonomy; the byte-mismatch line naming the field and both values, per writer and under a tolerance; the `--duration` bag-time bound; `--report` JSON; an rmw borrow-window gap-frame recording byte-diffs clean) | whole binary `#[serial]` (env mutation + empirically racy transport) | none |
+| `replay_engine_test.rs` | Replay engine e2e: every test crafts a bag from a reference run, replays with injected node factories, asserts against hand oracles (byte-identity via recorded-clock re-advance; violation taxonomy; the byte-mismatch line naming the field and both values, per writer and under a tolerance; the `--duration` bag-time bound; `--report` JSON; an rmw borrow-window gap-frame recording byte-diffs clean; a resim in a re-executed child whose environment holds a value that is not valid UTF-8 matches its recorded hash, and a two-pass resim beside such variables prints the node-environment line once). Checkpoint window heads: the reference recorder takes the steps a checkpoint is due at and reopens every stage after each through the production reopen, and can arm hand-chosen rims that the bag states and the replay adopts; `an_ungated_stage_at_its_rim_reads_the_same_log_across_a_mid_pass_window_head` and `a_lockstep_bag_reopens_each_ranks_stages_on_its_own_flag` are the replay reopen mirror's pins (each fails with the mirror off, the second also with a mirror that reopens every rank), and in `replay_engine.rs`'s lib tests `the_reopen_mirror_reaches_exactly_the_flagged_ranks_nodes` is its pure predicate's hand table, while `a_free_run_pass_hands_the_reopen_mirror_its_own_boundarys_flag_and_no_rank_map` and `a_lockstep_pass_hands_the_reopen_mirror_each_ranks_own_flag_and_the_rank_map` pin the flags each pass hands it (no engine fixture makes the free-run arm observable: the one shape it can move, a batch read that another read of its stage precedes in a reopened window, is pinned in `cerulion_core` only) | whole binary `#[serial]` (env mutation + empirically racy transport) | none |
 | `replay_gates_test.rs` | Exit-4 pre-flight loudness (opaque-field tolerance refusal) | no | none |
 | `replay_driver_stamp_cdylib_test.rs` | A crafted bag's `node_external` stamp reaches the engine through `run_replay`: a workspace build that runs a recorded driver as an ordinary node is refused with `DriverSetDrift` (exit 2) | one test (moves the working directory, mints the resim transport) | `test_node_macro_period_cdylib` |
-| `integration_test.rs` | Engine integration incl. `pinned_hashes_match_generated_constants` (the hash-regen seam) | no | none |
+| `integration_test.rs` | Engine integration incl. `pinned_hashes_are_the_hand_assembled_streams` and `pinned_hashes_match_generated_constants` (the pinned-hash seam) | no | none |
 | `graph_profile_iox2_test.rs` | `graph profile` e2e: artifact writes on happy/cap-hit/Ctrl-C paths, auto-derived targets, starved-node isolation, load-degrade classifier | yes (global iceoryx2 namespace) | `test_node_macro_period_cdylib`, `test_node_macro_data_trigger_cdylib` |
 | `graph_params_e2e_test.rs` | `params:` e2e over the real binary: one type staged twice publishes per-instance values (hand oracles off the bag), the recorded graph carries the resolved values (defaults included), `bag play --resim all --verify` passes before and after the workspace file changes, each refusal class exits non-zero from `graph validate` and `graph run --no-validate` naming node and param, `node info` lists the params table | yes (default iceoryx2 namespace) | `test_node_macro_param_cdylib`, `test_node_macro_period_cdylib` |
 | `partition_emit_test.rs` | Surgical `process_groups:` splice, block scanner, `process_group_order` removal, atomic write + `.bak`; `node stage` over a file byte-identical to the CLI's own `graph create` + `node stage` writes (default or `-n` prefix) takes no `.bak` and no warn, any byte the re-render does not reproduce keeps both | no | none |
@@ -1110,9 +1167,9 @@ own binary.
 | `discovery_ladder_test.rs` | Hermetic injected-rung ladder pins | no | none |
 | `topic_network_live_test.rs` | Live loopback remote-topic e2e (real zenoh sessions, no shared memory) | no | none |
 | `mdns_live_test.rs` | Real-multicast mDNS loopback | `#[ignore]` (hardware only) | none |
-| `topic_type_iox2_test.rs` | `topic type` error arms (silent topic, unnamed hash), the retry past a sample-less event, the typed listing's mirror recheck, its batches (more topics than one batch holds) and a topic that sends nothing, and `topic bw` on a publisher slower than one report a second (stamped apart from its send delay) and on two publishers whose clocks disagree | yes (process-global transport singleton) | none |
+| `topic_type_iox2_test.rs` | `topic type` error arms (silent topic, unnamed hash), the retry past a sample-less event, the typed listing's mirror recheck, its batches (more topics than one batch holds) and a topic that sends nothing, and `topic bw` on a publisher slower than one report a second (stamped apart from its send delay) and on two publishers whose clocks disagree, plus the wait every single send in the binary relies on: a send right after a publisher's connected-subscriber count turns nonzero reaches the reader it counted, in 3000 rounds with the reader on its own thread beside two busy threads (the topic-wide count loses frames there, and a run that outlasts its load fails), the count follows readers coming and going, and the wait ends at its deadline and on abort | yes (process-global transport singleton) | none |
 | `topic_types_network_live_test.rs` | `topic list -t` / `find` remote typing from a loopback robot's catalog, and the `topic type` remote-walker ladder | no | none |
-| `topic_observer_iox2_test.rs` | `topic echo`/`hz` observer loops: multiplicity oracle, timeout drain, rate-line math, notify-flood pacing counter | yes (process-global transport singleton) | none |
+| `topic_observer_iox2_test.rs` | `topic echo`/`hz` observer loops: multiplicity oracle, timeout drain, rate-line math, notify-flood pacing counter; the unknown-schema echo and source-replacement cases wait on the writer's connected-subscriber count before their single send, while the `topic info`, echo, `hz` and flood cases still pause for a fixed time before they send | yes (process-global transport singleton) | none |
 | `topic_pub_iox2_test.rs` | `topic pub` frames reach a live subscriber with the encoded body, consecutive sequences and the type's hash; a bad value opens no publisher | no (distinct topics per test) | none |
 | `service_call_iox2_test.rs` | `service call` against `cerulion_core`'s `ServiceServer` (the server `rmw_cerulion` wraps) built from the same ros2_control `.srv` files: request decoded by the server, response JSON, two calls from one process, a late answer to a stopped call not taken by the next call on its client id, no-server timeout exit class | no (distinct services per test) | none |
 | `viz_attach_convergence_test.rs` | Viz attach convergence against a scripted fake daemon (served-request count is the oracle; deadline arm asserts the error KIND, never a wall band) | no | none |
@@ -1134,19 +1191,24 @@ hand-oracle unit tests in `replay_value_diff/tests.rs`.
 
 | Test file | What it pins | Serial? | Prereq fixtures |
 |---|---|---|---|
-| `tests/replay_cli_test.rs` | Exit-code contract over the real binary (exit-6 mapping; the exit-3 execution arm via a panicking twin cdylib); a resim on its private namespace delivers nothing to a live input or an egress tap on the shared one, two resims, the second on slot 1 while the test holds slot 0's lock, write byte-identical reports, and two resims in a row reuse slot 0, remove a leftover segment name planted on it and leave one namespace's files | yes | `test_node_macro_period_cdylib`, `test_node_macro_period_perturbed_cdylib`, `test_node_macro_period_panic_cdylib`, `test_node_nondeterministic_cdylib` |
+| `tests/replay_cli_test.rs` | Exit-code contract over the real binary (exit-6 mapping; the exit-3 execution arm via a panicking twin cdylib); a resim on its private namespace delivers nothing to a live input or an egress tap on the shared one (including external-input data-trigger isolation in both `--verify` and neutral modes) and opens no node on the shared namespace; two resims on two different slots write identical reports and `--record-out` bags carrying no slot data; and two resims in a row reuse the slot the first resim claimed, remove a leftover segment planted on it and leave one namespace's files (lockable resim slots are also swept by `ipc_cleanup::sweep_resim_slots` from `clean`, `doctor`, and exit hygiene) | yes | `test_node_macro_period_cdylib`, `test_node_macro_period_perturbed_cdylib`, `test_node_macro_period_panic_cdylib`, `test_node_nondeterministic_cdylib`, `test_node_macro_data_trigger_cdylib` |
+| `tests/replay_newer_recording_cli_test.rs` | `bag play --resim all --verify` over the real binary on a bag whose `recorder.json` stamps a `trace_format` one past the highest this build reads: exit 2 and one `Error:` line, written out by hand, that says a newer Cerulion recorded the bag, names its `cerulion_version` stamp (a release above this build's), both formats and this build's version, and says to upgrade, with no corrupt-bag or re-record text. The bag is refused before any node library loads, so the file also runs on macOS | no | none |
 | `tests/node_fatal_e2e_test.rs` | A node returning `NodeError::Fatal` on a temp workspace, `--single-process`: exact delivered frames, ONE fatal log line, `graph run` exit 3 (record and plain arms), `bag play --resim all --verify` exit 0 on the recording; a recorded `Logic` error keeps the node firing (a second failure is logged), exit 0 and the same two frames | yes | `test_node_macro_period_cdylib`, `test_node_error_kind_cdylib` |
 | `tests/node_fatal_mp_e2e_test.rs` | The same workspace on the multi-process default (Linux only, iceoryx2 2034 waiver on macOS): two workers, ONE fatal line, the worker's and the supervisor's `Error:` lines, exit 3, not degraded, no orphan; a `Logic` error keeps the node firing (a second failure is logged) and exits 0 | yes | `test_node_macro_period_cdylib`, `test_node_error_kind_cdylib` |
+| `tests/verifier_budget_cli_e2e_test.rs` | `--verifier-record-budget` over the real binary: a free-run bag with 200016 reads verifies under the default, is refused at `--verifier-record-budget 200000`, and is admitted with `--duration 1.0`; the usage errors (`0`, no `--resim`) and `--help` | yes | `test_node_macro_period_cdylib`, `test_node_macro_data_trigger_cdylib` |
 | `tests/mp_record_e2e_test.rs` | Multi-process `--record` bag contracts (one bag, one rank per executor unit with its manifest, departure sentinel, ring sweep) | yes | `test_node_macro_period_cdylib`, `test_node_macro_data_trigger_cdylib` |
-| `tests/mp_auto_partition_e2e_test.rs` | Unix nonrecording and refusal arms; Linux recording and orphan cleanup (macOS runs none of this binary under the iceoryx2 2034 waiver). Ephemeral multi-process default over PTY and non-TTY stdin, real two-node output and clean worker shutdown; explicit persist, opt-out (one level loop, or one worker hosting every executor unit), refusal never mutates the file | yes | `test_node_macro_period_cdylib`, `test_node_macro_data_trigger_cdylib`, `test_node_macro_trigger_block_cdylib` |
+| `tests/mp_auto_partition_e2e_test.rs` | Unix nonrecording and refusal arms; Linux recording and orphan cleanup (macOS runs none of this binary under the iceoryx2 2034 waiver). Ephemeral multi-process default over PTY and non-TTY stdin, real two-node output and clean worker shutdown; explicit persist, opt-out (one level loop, or one worker hosting every executor unit), refusal never mutates the file; a 3-worker run beside variables that are not valid UTF-8 prints each environment warning once | yes | `test_node_macro_period_cdylib`, `test_node_macro_data_trigger_cdylib`, `test_node_macro_trigger_block_cdylib` |
 | `tests/mp_split_pair_e2e_test.rs` | The mid-level barrier's PLUMBING over the real binary: classify -> stamp -> serialise -> install, read off each worker's own build line. Pins the `CERULION_EXECUTION_MODE=lockstep` opt-out on purpose: a free-run deployment has no barrier to plumb, so the property under test only exists there. Deliberately NOT the ordering discriminator (that is deterministic only in-process); what it buys is that the extra generation neither desynchronises a real deployment nor loses frames, and that two live runs record byte-identical frames. | yes | `test_node_macro_period_cdylib`, `test_node_macro_period_input_cdylib` |
 | `tests/mp_execution_mode_e2e_test.rs` | The execution-mode default over the real binary: a `process_groups:` run FREE-RUNS by default (`run.json` `gating: recorded_wall`, every executor unit `build_path=FreeRunTraced`, the units named by hand, no shared barrier), `CERULION_EXECUTION_MODE=lockstep` opts out (`gating: quantum`, both workers `build_path=Lockstep`, both leave the cohort), `--single-process` on a graph that is one unit is the untouched negative control (`process_groups: false`, no worker line, no barrier breadcrumb), and `--single-process` on a graph of several units free-runs them in one worker process, or runs the monolith under the opt-out. Positive `run.json` + per-unit witnesses first; breadcrumb absences second. | yes | same two |
+| `tests/flashback_split_units_e2e_test.rs` | A free run whose `p0` process hosts two executor units (`relay` declares `isolate: true`) takes a Flashback checkpoint in every unit: the supervisor's `capture plane ARMED` line and no line saying a process takes no checkpoints, two `state arm attached without fork` lines (the two units of `p0`) and three state rings, and a `cerulion flashback` capture whose `anchor.per_rank` is exactly ranks 0, 1 and 2 with `nodes == complete == 1` and no `missing_ranks`. | yes | `test_node_macro_period_cdylib`, `test_node_macro_data_trigger_cdylib` |
 | `tests/mp_live_determinism_box_test.rs` | The live determinism oracle (Linux only, `#[ignore]`, iceoryx2 2034 waiver on macOS): the 3-node chain split into two ranks and into three ranks, each under `CERULION_EXECUTION_MODE=lockstep` and under the shipped free-run default (the variable REMOVED), `CER_DET_RUNS` live runs per arm (default 5) with busy-loop threads loading every CPU. Every run's merged worker trace is compared on `(node_id, step, global_level)` over `[0, k]` against an in-process monolith and a hand oracle, and prints one `DET_ORACLE mode= ranks= run= verdict= first_diff= k=` line, after the run proves its mode (one `build_path=` line per rank of the expected family) and, under lockstep, a per-rank drift of at most 2 steps; the arm prints a `DET_ORACLE_SUMMARY` line and asserts every run equal. Every harness failure panics with a `DET_HARNESS:` prefix, so a red arm made only of `DET_ORACLE` lines is a divergence, not a broken run. The free-run arms are expected to fail on a current build: free-run ranks do not agree on the step a cross-process input lands on. One pure arm pins the verdict function against hand vectors | yes | none (it scaffolds and builds its own node workspace) |
 | `tests/network_gateway_e2e_test.rs` | Permissive gateway lifecycle: notice exactly once, child reaped on SIGINT/SIGTERM, graceful-forward discriminator (the gateway's own shutdown line, not just exit 0 + reap) | yes | same two |
 | `tests/network_gateway_mp_e2e_test.rs` | Strict networked multi-process acceptance (worker → SHM → gateway → zenoh → external) | yes | same two |
 | `tests/signal_matrix_e2e_test.rs` | SIGINT/SIGTERM/SIGHUP each exit EXACTLY 0 (`code()==None` would mean a default-disposition kill) + repeat-SIGINT idempotency, the behavioral floor for the §7 signal contract | yes | `test_node_macro_period_cdylib` |
 | `tests/viz_interrupt_e2e_test.rs` | A SIGINT'd viz attach exits 0 with no absence-claim vocabulary; under `CERULION_NETWORK=off`, a `cerulion viz` that reuses a running daemon prints on stderr the note that the switch does not reach it | no | none |
-| `tests/ros2_run_e2e_test.rs` | Both `cerulion ros2` verbs over the real binary with a fixture `ros2` first on PATH: exit-code INHERITANCE through `exec()` (42 → 42) on EACH verb, LEADING-hyphen verbatim forwarding (the raw-argv intercept pin), the heap-hook auto-inject + kill switch + explicit preload, the staged env + ament symlink, and the 69 / 127 / 2 contract; plus the `--adopt-take` refusal over the real binary (both verbs, exit 69, `ros2` never exec'd, the cause and the direct-launch recipe on stderr, with a flagless control that still execs; and that the refusal is decided BEFORE any staging, so it creates nothing) and the pin that `cerulion ros2 --help` says the flag is REFUSED rather than that it arms the child; no ROS 2 needed | no (per-child env only) | none |
+| `tests/topic_list_dangling_shm_test.rs` | `topic list --no-network` on an isolated prefix (project-local `config/iceoryx2.toml`) whose global management `.shm_state` file names absent shared memory, or is empty: exit 1 within 10 s, no listing, no segment created, and stderr naming `UnableToGenerateUniqueNodeId` and `cerulion clean`; a clean prefix prints `No active local topics.` and exits 0. A 30 s watchdog kills a run that spins (macOS and FreeBSD only) | no | none |
+| `tests/ros2_run_e2e_test.rs` | Both `cerulion ros2` verbs over the real binary with a fixture `ros2` first on PATH: exit-code INHERITANCE through `exec()` (42 → 42) on EACH verb, LEADING-hyphen verbatim forwarding (the raw-argv intercept pin), the heap-hook auto-inject + kill switch + explicit preload, the staged env + ament symlink, and the 69 / 127 / 2 contract; plus the `--adopt-take` refusal over the real binary (both verbs, exit 69, `ros2` never exec'd, the cause and the direct-launch recipe on stderr, with a flagless control that still execs; and that the refusal is decided BEFORE any staging, so it creates nothing) the pin that `cerulion ros2 --help` says the flag is REFUSED rather than that it arms the child; and bytes that are not valid UTF-8 reaching `ros2` as given, a forwarded argument and a `--record-deliveries` directory alike; no ROS 2 needed | no (per-child env only) | none |
+| `tests/argv_not_utf8_cli_test.rs` | A command-line argument that is not valid UTF-8 over the real binary: in a text field and in the place of a verb (top level, under a verb, the `ros2` action) or a long or short flag name, exit 2 with one `Error:` line per such argument (its position and bytes) and the remedy line, every such argument named even when one is a path; in a path field, the verb runs on that path; a usage error about another argument beside such a path keeps clap's text, and `--help` beside it prints the verb's help, exit 0; never a panic | no | none |
 | `tests/graph_launch_args_e2e_test.rs` | Launch arguments over the real binary: a graph with `args:` referenced in `prefix`, an output `topic`, an input `source` and `params:` runs once with defaults and once with `name:=value` overrides; the delivered topic names and the recorded frames match hand oracles from the two fixture bodies, `graph validate` lists the resolved param values, the recorded `graph.yaml` is the resolved graph (overrides applied, no `args:`, no reference) and `bag play --resim all --verify` passes for both bags; a `$$` escape in the file and a `$$` in an override value reach the node once and resim byte for byte from the recorded graph read as written; `--yes` under an override that moves a topic is refused and nothing is written (the graph file byte-identical, no backup); each load error (unknown override, undeclared reference, unterminated reference, wrong type from an override and from a default naming the argument behind the param, a word that is not `name:=value`) exits non-zero naming the argument, and a mistake in the file names its location | yes (default iceoryx2 namespace) | `test_node_macro_param_cdylib`, `test_node_macro_data_trigger_cdylib` |
 | `tests/graph_launch_args_mp_e2e_test.rs` | The other side of the `--yes` guard over a real multi-process run (Linux only, the iceoryx2 2034 waiver): with the declared partition saved by `graph partition --yes`, `graph run side:=right --auto-partition --yes` finds the file already carries the derived partition, reaches the supervisor GO, exits 0 on Ctrl-C with its workers reaped, and leaves the file byte-identical with no backup | yes (default iceoryx2 namespace) | `test_node_macro_param_cdylib`, `test_node_macro_data_trigger_cdylib` |
 | `tests/ros2_graph_e2e_test.rs` | `ros2:` graph entries over the real binary: spawn on `rmw_cerulion` with the declared argv, graceful SIGINT fan-out recorded by the child + no orphan, `--peer-loss fail` stops the run / `continue` runs degraded, missing rmw refuses before spawning, `validate` + `levels` accept the mixed graph, the multi-process default arm; the record→resim round trip (a mixed bag resims exit-0, the skip warn + report JSON name the entry, no respawn); plus an `#[ignore]`d real-`demo_nodes_cpp` machine arm with its recipe | yes | `test_node_macro_period_cdylib` |
@@ -1156,7 +1218,9 @@ hand-oracle unit tests in `replay_value_diff/tests.rs`.
 | `tests/network_switch_sweep_test.rs` | Every row of `src/network_switch/cases.rs` it can spawn (the `ros2` pass-throughs and the internal processes are not spawned, and their rows name why), over the real binary on a never-signed-in home, with the account service, the telemetry host and the relay at a listener that records each connection: a refused row on a pseudo-terminal exits with its own refusal, prints no sign-in text and connects to none of the three (and without the switch meets the gate); a gated row shows that the gate runs and that no usage event is sent, and does not run the verb; an ungated row runs; the listener sees only those three, not mDNS, DDS or zenoh traffic; the local forms of `topic pub`, `topic snapshot` and `service call` run on a signed-in home; each sign-in row (the gate's sign-in at a terminal, `login`, `logout`, `account devices list` and `revoke`) still reaches the account service under the switch and sends no usage event | yes (the iceoryx2 rows, `#[serial]`) | none |
 | `src/network_switch/tests.rs` | The table names every verb of the command tree (hidden ones too) and every `--robot` form; each row's in-process decision under every spelling of `CERULION_NETWORK` (and the daemon switches for `viz --robot`); a refusal is given before the gate; telemetry's view of the switch, where `--local` counts on `graph run` and `node run` only and every other verb with `--local` is named; the sign-in rows are allowed under the switch; the CLI's run and query parse and `cerulion_telemetry::kill_switch` agree on every sample; the `--help` of each of the six switch flags says what the switch covers; run via `cargo test -p cerulion_cli --bin cerulion` | no | none |
 | `src/main.rs` (`viz_reused_daemon_switch_note_tests`) | `cerulion viz` prints its note only when it reuses a running `cerulion-vizd` under the switch, and the note names telemetry and `cerulion telemetry off`; run via `cargo test -p cerulion_cli --bin cerulion viz_reused` | no | none |
+| `src/not_utf8_args.rs` (unit tests) | The refusal for an argument that is not valid UTF-8 (one line per such argument by position, the value escaped as `{:?}` prints it, then the remedy) and which clap parse errors it replaces, built from the real command tree: a text field, a verb name (`help` included), a flag name, an argument past a verb's last one or a value given to a flag that takes none that is not valid UTF-8 get it; a flag name refused beside such a path names both; a text field beside a typed U+FFFD still gets it; another usage error and `--help` beside such a path, help text that holds U+FFFD (a test-only command), and a U+FFFD typed as valid UTF-8 (alone or beside such a path) keep clap's text; run via `cargo test -p cerulion_cli --bin cerulion not_utf8` | no | none |
 | `tests/completions_cli_test.rs` | Zero-stderr completion protocol under a hostile env (trace-level logging, dead daemon socket); bare separator-delimited candidates only | no | none |
+| `tests/packaged_harness_install_test.rs` | The harness a release package installs is the one `cerulion rcp` runs: an archive of this build's `cerulion` and a stand-in harness whose tree any user could write, installed by `tools/scripts/install.sh` under umask 000, leaves the tree and the install directory without group or other write, and `cerulion rcp bench --verify`, run through a link the way a PATH entry runs it (no `CERULION_HARNESS_DIR`, no checkout around the install), starts `harness/rcp.sh` from beside the canonicalized binary with `--home <config>/harness/<version> --packaged verify`; the control then opens the same install directory to every user and the CLI refuses it with `no Cerulion harness found`, the launcher never started. Unix only; skipped on a host with no release target | no | none |
 | `src/completion_wiring_tests.rs` | Wired-completer inventory (set equality + spelled-out create-verb guard), free-form inventory walk, `.mcap` path filter; run via `cargo test -p cerulion_cli --bin cerulion` | file-local mutex | none |
 | `src/clean_diagnostic_tests.rs` | `cerulion clean`'s wiring as a source walk (the real thing deletes from the developer's `/tmp`): the state-file diagnostic is called, sweep-before-diagnostic order, the convergence gate as a whole expression, the refusal listing between breakdown and unclassified arm, the single dead-node sweep with the verb's mode threaded into it and that sweep's convergence handed to the gate, the report-only fork placed after the registry block and returning before the summary, plus hand-oracle pins of the three pure renderers and a call-count seam over `sweep_one_node` proving a report never calls the removal. Run via `cargo test -p cerulion_cli --bin cerulion` | no | none |
 
@@ -1319,28 +1383,56 @@ scans; CI runs both canonical node crates serially.
 
 ## 12. The login gate
 
-Every command runs under a logged-in-ever identity. `command_needs_identity` in
-`crates/cerulion_cli/src/main.rs` exempts `login`, `logout`, `completions`, `clean` and the
-two internal `graph run-worker` / `run-gateway` subprocess verbs; clap's `--help`
-and `--version` and the usage refusals `main` performs before the gate call answer
-above it and need no exemption. The `clean` exemption is scoped to what the verb
-is: a sweep of this machine's own iceoryx2 bookkeeping that reads no account and
-opens no socket, and the remedy a machine that has never signed in needs most.
-It exempts the VERB, both flag forms, and it is not a precedent for a verb that
-reaches an account or a robot. The `doctor` verb family returns `false`
-from `needs_identity` on the same ground: it reads this machine's own state,
-the local sign-in file included, refreshes nothing and is the diagnosis a
-machine that never signed in needs; a check marked as a network check is
-skipped under `--local` and under any non-empty
-`CERULION_NETWORK` (`off`, or another value, which fails closed). `ensure_login_gate` in
-`crates/cerulion_cli_engine/src/login_cmd.rs` reads local state only: a machine
-that signed in once proceeds with zero network, offline and on an expired
-session. A machine that never signed in runs the device-code flow inline when
-stderr and stdin are both terminals, and otherwise refuses at once with exit 7
-rather than starting a ten minute poll nobody is watching. A signed-out
-store (`cerulion logout` or Studio's "Sign out": `logged_in_ever` kept, no
-tokens) loads as `LoadedAuth::SignedOut` and the gate treats it like a machine
-that never signed in, with its own refusal text.
+Only commands that call the Cerulion account service or authenticate to remote
+robots enter the login gate. `command_needs_identity` in
+`crates/cerulion_cli/src/main.rs` is an exhaustive match over `Commands`,
+`GraphAction`, and `TopicAction` (no wildcard arm, so every new verb requires a
+compile-time decision), and each verb family and nested verb declares
+`needs_identity(&ArgMatches) -> bool`. The gated set is:
+
+- `account *` (`account devices list`, `account devices revoke`)
+- `connect`
+- `rcp <robot>` (`!matches.get_flag("sim")`; `rcp --sim` and `rcp bench` are local)
+- `viz --robot` (local `viz` is ungated)
+- `graph live` and `graph fires`
+- `topic echo`, `topic hz`, `topic info`, `topic pub`, and `topic snapshot` with `--robot`
+- `service call --robot`
+
+Every other verb (`workspace`, `node`, local `graph` verbs including `validate`
+and `run`, local `topic` / `service`, `schema`, `bag`, `trace`, `flashback`,
+`tui`, local `viz`, `rcp --sim`, `rcp bench`, `ros2`, `doctor`, `clean`,
+`completions`, `telemetry`, `login`, `logout`, and internal subprocess verbs)
+returns `false` and runs offline with no sign-in.
+
+`ensure_login_gate` in `crates/cerulion_cli_engine/src/login_cmd.rs` reads local
+state only: a machine that signed in once (or a validated claimed/paired robot)
+proceeds with zero network, offline and on an expired session. On a machine that
+never signed in, a gated command runs the device-code flow inline when stderr
+and stdin are both terminals, and otherwise refuses at once with exit 7 naming
+the resolved Cerulion account service (`CERULION_ACCOUNT_SERVICE`, default
+`https://app.cerulion.com`, with URL userinfo, query parameters, and fragments
+stripped by `redact_service_url`). A signed-out store (`cerulion logout` or Studio's
+"Sign out": `logged_in_ever` kept, no tokens) loads as `LoadedAuth::SignedOut`
+and receives its own refusal naming the redacted Cerulion account service. In
+`cerulion doctor`, `account.login` reports `Status::Info` when never signed in
+or signed out (so offline hosts exit 0) and `Status::Fail` only for a corrupt
+file or missing config directory.
+
+For network serving and declared ingress during `graph run` / `node run`,
+`apply_serving_authority_with` in `crates/cerulion_cli_engine/src/graph_cmd.rs`
+splits `RunNetwork::Strict` from `RunNetwork::Permissive`: an explicit
+`network: egress:` block still refuses without `require_serving_authority()`;
+an explicit `network: ingress:` block under `LanAccess::Open` (`CERULION_LAN_ACCESS=open`) also requires
+`require_serving_authority()` before startup (so the gateway child does not exit
+leaving declared inputs absent), and under `LanAccess::Paired` checks saved
+explicit robot pairings (`robots.toml` plus the machine key) first and otherwise
+runs `ensure_login_gate` (interactive sign-in at a terminal, or
+`CliError::AuthRequired` / exit 7 non-interactively); while a permissive-default
+(blockless) run without a prior login or robot pairing degrades to
+`RunNetwork::Off` with one loud `tracing::warn!` naming the graph and
+`cerulion login`, never opening a network listener without a sign-in. Explicit
+`ros2 attach` (non-dry-run), `graph run-gateway`, and `cerulion-netd` listening
+still enforce `require_serving_authority()`.
 
 The network kill switch answers BEFORE the gate. A verb that would reach a robot
 or a daemon over the network refuses while `CERULION_NETWORK` (or its own
@@ -1351,83 +1443,77 @@ the one function the gate is called from: `families::route` hands it the family'
 or nested verb's `network_refusal` and `dispatch` hands it
 `command_network_refusal`, an exhaustive match over `Commands`. Each refusal is built
 from the engine function the verb's own path refuses with, so its text and exit code
-are the ones a signed-in machine gets: `--robot` on `topic pub`, `topic snapshot` and
-`service call`, and `rcp` (exit 2), and `viz --robot` (exit 1). The `rcp`
-family refuses with `rcp_cmd::network_refusal` and needs an identity, as `connect`
-does. The hidden `pair` stub never reaches this check: `dispatch` answers it
-beside the removed `ros` family, above the switch and the gate, with
-`PAIR_UNAVAILABLE_MSG` and exit 2 for every spelling, because no robot-side verb
-arms a pairing code (`SharedCodePairSessions::arm` has no caller outside tests);
-its table row is `Expect::Runs`. `connect` prints a
-`warning:` line of its own and exits 0, as its helper does, on the exact value `off`
-the helper reads, without resolving the robot or spawning the helper. A refusal now
-comes before the verb's other argument checks; `viz --robot` with no TOPIC is the one
-usage refusal hoisted above it (`viz_refusal`, beside the Android refusal). The
-engine's own checks stay where they are.
-A verb the switch does not refuse returns `None` and meets the gate as
-before; the gate itself is unchanged, so a local verb on a never-signed-in machine
-at a terminal still starts the sign-in. That is the rule, not a gap: the switch
-covers Cerulion service traffic (robots, relays, hosted Cerulion services and
-telemetry) and not account sign-in, which the user asks for. The table pins it:
-`Expect::SignIn` rows hold the gate's sign-in, `login`, `logout` and `account` as
-allowed, and the sweep checks that each one still reaches the account service. The
-LOCAL-ONLY notices of a run and the fail-closed warns of a run or a query end with `graph_cmd::KILL_SWITCH_SCOPE`, which says so; the refusals, `connect`'s warning and the replay-class notice do not. `telemetry::CommandRun::start` sends
-nothing while `network_switch::engaged`: `CERULION_NETWORK`, or the invocation's
-own `--network` value, under the run and query parse, or `--local` on `graph run`
-and `node run`, read from the verb path, so the answer is the same in every build
-profile. A first login in such a run carries no id and leaves the join to the next
-run that sends, as the notice run does.
+are the ones a signed-in machine gets: `--robot` on `topic pub`, `topic snapshot`,
+`topic echo`, `topic hz`, `topic info`, and `service call`, and `rcp` (exit 2),
+and `viz --robot`, `graph live`, and `graph fires` (exit 1). `rcp --sim` and
+`rcp bench` (`families/nested/rcp_bench.rs`) are neither refused by the switch
+nor gated by login; both run the harness launcher through
+`connect_cmd::spawn_child_and_wait`. The hidden `pair` stub never reaches this
+check: `dispatch` answers it beside the removed `ros` family, above the switch
+and the gate, with `PAIR_UNAVAILABLE_MSG` and exit 2; its table row is
+`Expect::Runs`. `connect` prints a `warning:` line of its own and exits 0 on the
+exact value `off`, without resolving the robot or spawning the helper. `viz --robot`
+with no TOPIC is answered with its usage refusal above the switch and gate
+(`viz_refusal`, beside the Android refusal).
+
+A verb the switch does not refuse returns `None`: account verbs still meet the
+login gate (and at a terminal on a fresh home start the sign-in against the
+account service, which the switch does not cover), while local verbs run without
+signing in. The table pins this: `Expect::SignIn` rows hold the gate's sign-in
+(`account devices list` on `Home::Fresh` with `terminal: true`), `login`,
+`logout` and `account` as allowed, and the sweep checks that each one still
+reaches the account service. The LOCAL-ONLY notices of a run and the fail-closed
+warns of a run or a query end with `graph_cmd::KILL_SWITCH_SCOPE`; the refusals,
+`connect`'s warning and the replay-class notice do not.
+`telemetry::CommandRun::start` sends nothing while `network_switch::engaged`:
+`CERULION_NETWORK`, or the invocation's own `--network` value, under the run and
+query parse, or `--local` on `graph run` and `node run`.
 
 The gate is on in every build, released or built from source. One escape exists
 for this repository's own runs: `CERULION_LOGIN_GATE` set to exactly `off`. The
 match is byte for byte, so `0`, `false` and `OFF` leave the gate on. It is set
-in two places and nowhere else: the workspace `.cargo/config.toml`, which covers
-everything cargo starts including the binaries tests spawn, and a workflow `env:`
-in the few jobs that run the binary outside cargo. The handful of shell and
-python harnesses that launch the binary themselves export it at the top. No user
-documentation names it.
+in `.cargo/config.toml` and in workflow/harness `env:` blocks for jobs that run
+the binary outside cargo. No user documentation names it.
 
 A test whose subject is the gate removes the variable on the command it spawns
 and points `CERULION_ACCOUNT_SERVICE` at a closed loopback port, so it meets the
 gate the way a user's machine does and reaches no network:
-`crates/cerulion_cli/tests/login_gate_e2e_test.rs` is the whole contract over the
-real binary, and `a_malformed_resim_is_refused_before_the_login_gate` in
-`replay_cli_test.rs` pins the one ordering property. The `clean` exemption is
-pinned there in both directions: `cerulion clean --report-only` under an empty
-home exits 0 and prints its report, and `cerulion topic list` under the same home
-prints the whole refusal and exits 7. The family dispatch is pinned the same way:
-`cerulion schema list` (a verb family) under an empty home prints the whole refusal,
-exits 7 and writes nothing to stdout, and under a seeded home it runs. The kill-switch
-order is pinned for every verb of the command tree: `src/network_switch/cases.rs`
-holds one invocation per verb and per `--robot` form, `network_switch::tests` fails
-when the command tree has a verb or a `--robot` flag the table does not name and
-checks the in-process decision for every row under each spelling of the switch, and
-`tests/network_switch_sweep_test.rs` runs each row it can spawn over the real binary
-(the `ros2` pass-throughs and the internal processes are not spawned, and their
-rows name why) with the account service, the telemetry host and the relay
-pointed at a listener that records each connection. A refused row (on a
-pseudo-terminal, where the gate would sign in) exits with its own refusal, prints no
-sign-in text and connects to none of the three. A gated row shows that the gate
-runs and that no usage event is sent; it does not run the verb. A sign-in row
-reaches the account service under the switch and sends no usage event. The
-listener sees only those three, not mDNS, DDS or zenoh traffic. A test that needs
-an identity rather than an absent one provisions it:
-`cerulion_cli_engine::auth::seed_logged_in_at` from Rust, or
-`tools/ci/seed_test_login.sh <dir>` from a shell, both writing the `auth.json`
-a real sign-in writes, with `CERULION_HOME` pointed at the directory.
+`crates/cerulion_cli/tests/login_gate_e2e_test.rs` and
+`crates/cerulion_cli/tests/offline_graph_run_e2e_test.rs` pin the contract over
+the real binary (local/offline verbs including `graph validate`, permissive
+`graph run`, `topic`, `bag`, `schema`, `rcp --sim`/`bench` succeed without sign-in;
+account and `--robot` verbs exit 7 naming the account service).
+`src/network_switch/cases.rs` holds one invocation per verb and per `--robot`
+form, `network_switch::tests` asserts exhaustiveness, switch decisions, and the
+exact `needs_identity` partition (`Expect::Refused`/`Expect::Gated` require
+identity; `Expect::Runs`/`Expect::LocalNoGate` do not), and
+`tests/network_switch_sweep_test.rs` runs every spawnable row over the real
+binary with the account service, telemetry host, and relay pointed at a loopback
+recorder. A test that needs an identity provisions it with
+`cerulion_cli_engine::auth::seed_logged_in_at` or `tools/ci/seed_test_login.sh <dir>`.
 
 ## 13. Python node scaffolding
 
 `node create --lang python` (alias `node new`) emits an embedded-CPython `cdylib`
 and a `node.py` declaration. Python nodes never receive invented ports, reject
-`--raw-ffi`, validate port names as Python identifiers, and refuse every
-`node modify` operation; the author edits `node.py` and rebuilds. `node build`
+`--raw-ffi`, validate port names as Python identifiers, support all five trigger
+policies (`period_ms`, `data_trigger`, `sync_window_ms`, `unbounded_sync`, and
+`external`), and resolve the Cerulion checkout via `CERULION_SOURCE_ROOT` when
+set (validating that the directory contains both `crates/cerulion_core/Cargo.toml`
+with `name = "cerulion_core"` and `crates/cerulion_py/crates/cerulion_pynode/Cargo.toml`
+with `name = "cerulion_pynode"`)
+before falling back to walking up from the CLI binary. `node modify` edits
+`node.py` atomically via `py_modify` (`py_modify.py` invoked under `-I -S -B`),
+preserving comments, encoding, BOM, line endings, and custom code, and leaves
+`node.py` untouched when a combined edit fails or produces a no-op. `node build`
 resolves Python via `CERULION_PYTHON`, `<workspace>/.venv/bin/python`, then
-`python3`, imports `node.py`, and regenerates the baked INFO block before Cargo
-runs. Schema names do not enter `INFO_BYTES` (the runtime parser binds only
-hashes and sizes): they ride a `// CERULION:PORT_SCHEMAS {...}` line inside the
-INFO markers, which `node_metadata::parse_node_metadata` reads and checks against
-the declared ports.
+`python3`, runs the static AST determinism check (`py_lint`, invoking `py_lint.py`
+under `-I -S -B` across `node.py` and local sibling modules before importing user
+code), imports `node.py`, regenerates the baked INFO block (and `HOST_SPEC` when
+declared), and writes workspace message stubs before Cargo runs. Schema names do
+not enter `INFO_BYTES` (the runtime parser binds only hashes and sizes): they
+ride a `// CERULION:PORT_SCHEMAS {...}` line inside the INFO markers, which
+`node_metadata::parse_node_metadata` reads and checks against the declared ports.
 
 ## 14. Verb families: adding a top-level verb
 
@@ -1454,8 +1540,8 @@ at a time, each against a byte capture like `tests/verb_family_golden_test.rs`.
      has no default, so a new family decides it; add the family's verbs to
      `src/network_switch/cases.rs`, which `network_switch::tests` holds against the
      command tree.
-   - `needs_identity`: `true` unless the verb must work on a machine that never signed
-     in (the `Completions`/`Clean` rule in `crates/cerulion_cli/AGENTS.md`).
+   - `needs_identity`: `true` only when the verb calls the Cerulion account service or
+     authenticates to a remote robot; `false` for local/offline verbs (section 12).
    - `run`: parse the action with `FromArgMatches`, run it, return the exit code;
      `exit_code_of` gives the generic `Error: ...` mapping: exit 3 for a run that
      stopped a node on a fatal error, exit 1 for every other error.

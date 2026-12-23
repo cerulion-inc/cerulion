@@ -7,13 +7,13 @@
 //! Everything here is `cfg`-gated to Linux/GNU (its only `use` site is the
 //! interposer); the LOGIC it wraps lives in the pure `#[cfg]`-free modules.
 
+#[cfg(test)]
 use core::cell::RefCell;
 use core::ffi::{c_char, c_int, c_void};
 use core::sync::atomic::{AtomicBool, AtomicU32, AtomicUsize, Ordering};
 
 use crate::abi::ReleaseCallback;
 use crate::classify::{classify_ptr, PtrClass};
-use crate::recursion::ReentryFlag;
 use crate::registry::SegmentRegistry;
 use crate::window::{align_up, BorrowWindow};
 
@@ -225,53 +225,10 @@ pub fn bootstrap_alloc(size: usize, align: usize, zero: bool) -> *mut c_void {
 
 // ── Thread-local guard + borrow window ──────────────────────────────────────
 
-thread_local! {
-    static GUARD: ReentryFlag = const { ReentryFlag::new() };
-    static WINDOW: RefCell<Option<BorrowWindow>> = const { RefCell::new(None) };
-    /// See [`window_poisoned`].
-    static WINDOW_POISONED: core::cell::Cell<bool> = const { core::cell::Cell::new(false) };
-    /// Whether OUR `atfork` prepare handler set the re-entrancy guard on this
-    /// thread — the parent handler must clear only a
-    /// guard it owns, never one an enclosing interposer frame holds.
-    static ATFORK_GUARD_HELD: core::cell::Cell<bool> = const { core::cell::Cell::new(false) };
-    /// Whether the `atfork` prepare-lock INTERVAL GATE is armed on this thread.
-    /// Published by `atfork_lock` FIRST — before
-    /// the re-entrancy guard is set, and hence before the locks — and cleared
-    /// LAST on both exits (`atfork_unlock` and the child reset: after the
-    /// releases AND after the guard clears) — deliberately WIDER than both
-    /// the locks-held span and the guard's atfork span, so a signal landing
-    /// between ANY two of those steps can never observe "not in the interval"
-    /// while the guard is held or a lock is (or is about to be) held. The
-    /// guard containment is load-bearing: the guard is what routes a free to
-    /// the REENTRANT arm, whose only defense is this gate — see the INVARIANT
-    /// on `atfork_lock`. Widening is the SAFE direction: a managed pointer
-    /// freed in the widened boundary is leaked-and-counted (kind 5,
-    /// `IntervalPtrAction::LeakUnclassified`) instead of falling through to
-    /// glibc `free` of an SHM address (heap corruption). See
-    /// `atfork_interval_classify`.
-    static ATFORK_INTERVAL_ARMED: core::cell::Cell<bool> = const { core::cell::Cell::new(false) };
-    /// Whether THIS thread actually holds BOTH global spin locks (set by
-    /// `atfork_lock` AFTER acquiring, cleared by `atfork_unlock` BEFORE
-    /// releasing — and by the child reset FIRST, before its own table
-    /// mutations: the fold mutates the tables with the locks force-open, so
-    /// the child must never classify under this flag).
-    /// While set, the reentrant arm may
-    /// CLASSIFY hook-managed addresses by reading the guarded tables directly
-    /// — sound precisely because no other thread can be mutating them (they
-    /// spin on the locks we hold) and this thread cannot re-enter `with_*`
-    /// (the guard routes everything to the reentrant arm). NOT the interval
-    /// gate (that is `ATFORK_INTERVAL_ARMED` above): this flag only answers
-    /// "are the tables readable", and keeps its acquire-side ordering because
-    /// mis-reading it FALSE while the locks are held merely degrades to the
-    /// conservative leak arm — the safe direction — while setting it before
-    /// the locks would re-open the lock-free-read race the SAFETY comment in
-    /// `atfork_interval_classify` depends on. See `atfork_interval_classify`
-    /// (SHM_FREE_BYPASS fix).
-    static ATFORK_LOCKS_HELD: core::cell::Cell<bool> = const { core::cell::Cell::new(false) };
-    /// Depth of ACTIVE release-callback frames on this thread — see
-    /// [`with_window_suspended`].
-    static WINDOW_SUSPENDED: core::cell::Cell<u32> = const { core::cell::Cell::new(0) };
-}
+use crate::tls_ie::{
+    ATFORK_GUARD_HELD, ATFORK_INTERVAL_ARMED, ATFORK_LOCKS_HELD, GUARD, WINDOW, WINDOW_POISONED,
+    WINDOW_SUSPENDED,
+};
 
 /// Run `f` with this thread's window SUSPENDED. The
 /// release callback runs OUTSIDE the re-entrancy guard by design — its frees
@@ -369,34 +326,27 @@ pub fn mid_bump_poison_hook_for_test() {
     });
 }
 
-/// Run `f` with the re-entrancy guard held (our logic active). If the guard was
-/// already held on this thread (a re-entrant allocator call), OR the guard
-/// thread-local has been destroyed (late thread teardown), runs `reentrant`
-/// instead — which must go straight to the real allocator. `try_with` is
-/// load-bearing: allocator calls arrive during thread teardown (glibc/libstdc++
-/// pthread-key destructors free memory after Rust's thread-locals are gone), and
-/// a `with` there would PANIC and abort the process out of `extern "C" free`.
-#[inline]
-pub fn with_guard<R>(f: impl FnOnce() -> R, reentrant: impl FnOnce() -> R) -> R {
-    // Set the flag (if clear) inside try_with; run f OUTSIDE so the flag stays
-    // set for the duration — a re-entrant allocator call during f() re-enters
-    // here, sees the flag set, and takes the real-allocator branch.
-    match GUARD.try_with(|g| g.try_set()) {
-        Ok(true) => {
-            let out = f();
-            let _ = GUARD.try_with(|g| g.clear());
-            out
+/// Fast-path guard for hooked allocator entries: fetches this thread's
+/// initial-exec TLS block once and hands it to `f` so downstream window/poison
+/// checks read directly from the block with zero extra FFI calls.
+#[inline(always)]
+pub fn with_guard_tls<R>(
+    f: impl FnOnce(Option<crate::tls_ie::TlsBlock>) -> R,
+    reentrant: impl FnOnce() -> R,
+) -> R {
+    match crate::tls_ie::current_block() {
+        Some(blk) => {
+            if blk.guard_try_set() {
+                let out = f(Some(blk));
+                blk.guard_clear();
+                out
+            } else {
+                reentrant()
+            }
         }
-        Ok(false) => reentrant(), // re-entrant → real allocator (the caller is us)
-        // TLS DESTROYED (late thread teardown): still run `f`, i.e. still
-        // CLASSIFY. The re-entrancy guard is a thread-local, but the segment
-        // registry and quarantine are GLOBAL — a destructor freeing a
-        // quarantined/registered SHM pointer must NOT bypass classification and
-        // reach glibc `free`. Running `f` unguarded is safe: the window
-        // thread-local reads absent (`try_with` → `absent`), and any allocation
-        // `f` triggers re-enters here, hits this same Err arm, and its window
-        // bump falls through to the real allocator — no recursion, no bump.
-        Err(_) => f(),
+        // TLS destroyed (late thread teardown): still run `f` unguarded so
+        // global registry/quarantine classification stays active.
+        None => f(None),
     }
 }
 
@@ -448,10 +398,17 @@ pub fn arm_window(base: usize, tail_limit: usize) -> ArmOutcome {
         return ArmOutcome::Unavailable;
     }
     // Decide armability WITHOUT publishing the window yet.
-    match WINDOW.try_with(|w| w.borrow().is_none()) {
-        Ok(false) => ArmOutcome::AlreadyArmed,
-        Err(_) => ArmOutcome::Unavailable,
-        Ok(true) => {
+    match WINDOW.try_with(|w| w.try_borrow().map(|slot| slot.is_none())) {
+        Ok(Ok(false)) => ArmOutcome::AlreadyArmed,
+        Ok(Err(_)) | Err(_) => ArmOutcome::Unavailable,
+        Ok(Ok(true)) => {
+            // Register this thread's exit cleanup BEFORE any coverage or
+            // window is published. Without it, a thread that exits with the
+            // window still armed leaks its ledger, so refuse the arm through
+            // the existing unavailable result instead.
+            if !with_control_guard(crate::tls_ie::arm_destructor_for_this_thread) {
+                return ArmOutcome::Unavailable;
+            }
             // COVERAGE BEFORE EXPOSURE: put the slot into the GLOBAL quarantine
             // BEFORE the thread-local window becomes visible, so there is no gap
             // in which another thread could free an in-slot pointer and miss both
@@ -488,10 +445,18 @@ pub fn arm_window(base: usize, tail_limit: usize) -> ArmOutcome {
             }
             // Now publish the window. Same-thread, so no TOCTOU with the check
             // above; a window cannot appear between the check and here.
-            WINDOW
-                .try_with(|w| *w.borrow_mut() = Some(BorrowWindow::new(base, tail_limit)))
-                .map(|()| ArmOutcome::Armed)
-                .unwrap_or(ArmOutcome::Unavailable)
+            let armed = match WINDOW.try_with(|w| {
+                w.try_borrow_mut().map(|mut slot| {
+                    *slot = Some(BorrowWindow::new(base, tail_limit));
+                })
+            }) {
+                Ok(Ok(())) => ArmOutcome::Armed,
+                _ => ArmOutcome::Unavailable,
+            };
+            if armed == ArmOutcome::Armed {
+                crate::tls_ie::set_window_armed(true);
+            }
+            armed
         }
     }
 }
@@ -506,23 +471,14 @@ pub fn disarm_window() -> Option<Option<crate::window::EscapeKind>> {
     if window_poisoned() {
         return None; // The stuck cell must never be touched.
     }
-    let taken = WINDOW.try_with(|w| w.borrow_mut().take()).ok().flatten();
+    let taken = WINDOW
+        .try_with(|w| w.try_borrow_mut().ok().and_then(|mut slot| slot.take()))
+        .ok()
+        .flatten();
+    if taken.is_some() {
+        crate::tls_ie::set_window_armed(false);
+    }
     taken.map(|w| w.escape())
-}
-
-/// Run `f` against this thread's armed window (mutable), or `absent` if none (or
-/// the TLS is destroyed — see [`with_guard`] for why `try_with` is required).
-pub fn with_window_mut<R>(f: impl FnOnce(&mut BorrowWindow) -> R, absent: impl FnOnce() -> R) -> R {
-    // A poisoned cell may be stuck mid-borrow — never touch it.
-    // A release callback's allocations must not bump
-    // the caller's window — suspended reads as absent.
-    if window_poisoned() || window_suspended() {
-        return absent();
-    }
-    match WINDOW.try_with(|w| w.borrow_mut().as_mut().map(f)) {
-        Ok(Some(r)) => r,
-        _ => absent(),
-    }
 }
 
 /// Run `f` against this thread's armed window (shared), or `absent` if none (or
@@ -533,7 +489,7 @@ pub fn with_window<R>(f: impl FnOnce(&BorrowWindow) -> R, absent: impl FnOnce() 
     if window_poisoned() || window_suspended() {
         return absent();
     }
-    match WINDOW.try_with(|w| w.borrow().as_ref().map(f)) {
+    match WINDOW.try_with(|w| w.try_borrow().ok().and_then(|slot| slot.as_ref().map(f))) {
         Ok(Some(r)) => r,
         _ => absent(),
     }
@@ -573,6 +529,7 @@ fn clear_window_forget_ledger() {
     let _ = WINDOW.try_with(|w| match w.try_borrow_mut() {
         Ok(mut slot) => {
             if let Some(win) = slot.take() {
+                crate::tls_ie::set_window_armed(false);
                 core::mem::forget(win);
             }
         }
@@ -770,11 +727,23 @@ pub enum FreeClass {
 
 /// Classify `addr` for `free`, removing a matched segment atomically. `addr`
 /// must already be known non-bootstrap (the interposer checks that first).
+#[cfg(test)]
 pub fn classify_and_remove_for_free(addr: usize) -> FreeClass {
-    with_window(
-        |w| classify_free_locked(addr, Some(w)),
-        || classify_free_locked(addr, None),
-    )
+    classify_and_remove_for_free_tls(crate::tls_ie::current_block(), addr)
+}
+
+#[inline(always)]
+pub fn classify_and_remove_for_free_tls(
+    tls: Option<crate::tls_ie::TlsBlock>,
+    addr: usize,
+) -> FreeClass {
+    match tls {
+        Some(blk) => blk.with_window(
+            |w| classify_free_locked(addr, Some(w)),
+            || classify_free_locked(addr, None),
+        ),
+        None => classify_free_locked(addr, None),
+    }
 }
 
 fn classify_free_locked(addr: usize, window: Option<&BorrowWindow>) -> FreeClass {
@@ -848,11 +817,13 @@ pub fn end_release_handoff(start: usize) {
     });
 }
 
-/// If `addr` is in this thread's armed window, latch the reallocation escape and
-/// return the pointer's ledger size (the exact bytes to move to the real heap);
-/// otherwise `None`. Thread-local, so no cross-thread race.
-pub fn window_realloc_escape(addr: usize) -> Option<usize> {
-    with_window_mut(
+#[inline(always)]
+pub fn window_realloc_escape_tls(
+    tls: Option<crate::tls_ie::TlsBlock>,
+    addr: usize,
+) -> Option<usize> {
+    let blk = tls?;
+    blk.with_window_mut(
         |w| {
             if w.owns(addr) {
                 w.note_window_realloc();
@@ -997,18 +968,26 @@ pub enum UsableOutcome {
 /// Classify `addr` for `malloc_usable_size`. `addr` must already be known
 /// non-null and non-bootstrap (the interposer reports 0 for a bootstrap
 /// pointer).
+#[cfg(test)]
 pub fn classify_usable(addr: usize) -> UsableOutcome {
-    if let Some(sz) = with_window(
-        |w| {
-            if w.owns(addr) {
-                Some(w.ledger_size(addr).unwrap_or(0))
-            } else {
-                None
-            }
-        },
-        || None,
-    ) {
-        return UsableOutcome::Exact(sz);
+    classify_usable_tls(crate::tls_ie::current_block(), addr)
+}
+
+#[inline(always)]
+pub fn classify_usable_tls(tls: Option<crate::tls_ie::TlsBlock>, addr: usize) -> UsableOutcome {
+    if let Some(blk) = tls {
+        if let Some(sz) = blk.with_window(
+            |w| {
+                if w.owns(addr) {
+                    Some(w.ledger_size(addr).unwrap_or(0))
+                } else {
+                    None
+                }
+            },
+            || None,
+        ) {
+            return UsableOutcome::Exact(sz);
+        }
     }
     with_both(|reg, quar| {
         // A registered segment is a whole SHM sample (or a per-field sub-range);
@@ -2203,6 +2182,7 @@ mod tests {
     fn the_child_window_disarm_tolerates_an_inherited_mid_borrow_cell() {
         WINDOW.with(|w| {
             *w.borrow_mut() = Some(BorrowWindow::new(0x7100_0000_0000, 0x7100_0000_1000));
+            crate::tls_ie::set_window_armed(true);
             let held = w.borrow(); // the inherited mid-borrow state
             clear_window_forget_ledger(); // must NOT panic
             assert!(held.is_some(), "the interrupted frame's view stays valid");
@@ -2242,6 +2222,7 @@ mod tests {
         let tail = base + 0x1000;
         WINDOW.with(|w| {
             *w.borrow_mut() = Some(BorrowWindow::new(base, tail));
+            crate::tls_ie::set_window_armed(true);
             let held = w.borrow(); // the inherited mid-borrow state
             clear_window_forget_ledger(); // Err arm → poisons this thread
                                           // The child's next malloc WHILE the interrupted frame is live:
@@ -2398,5 +2379,74 @@ mod tests {
 
         // Cleanup: fully purge the (now-revived-then-disarmed) entry.
         assert!(with_quarantine(|q| q.unregister(base)));
+    }
+
+    /// Forces one cleanup-registration failure, then checks `arm_window` refuses
+    /// with `Unavailable`, leaves no window and no quarantine coverage behind,
+    /// and that the allocator entry points still serve the real heap. Clears
+    /// the seam and checks a later arm on the same thread succeeds.
+    fn assert_refused_arm_when_cleanup_registration_fails(mode: u8) {
+        // Exclusive: the seam is process-global, so no other arm may run while
+        // a failure is forced.
+        let _t = GLOBAL_TABLES_TEST_LOCK
+            .write()
+            .unwrap_or_else(|e| e.into_inner());
+        // A real heap buffer from the global allocator, kept alive to the end.
+        let mut slot_buf = vec![0u8; 4096];
+        let (base, tail) = (
+            slot_buf.as_mut_ptr() as usize,
+            slot_buf.as_mut_ptr() as usize + 4096,
+        );
+
+        crate::tls_ie::set_test_cleanup_failure(mode);
+        let outcome = arm_window(base, tail);
+        let armed_after = disarm_window();
+        let covered = with_quarantine(|q| q.classify(base + 8).is_some());
+
+        // With no window these land on the heap, outside the slot.
+        let m = vec![1u8; 64];
+        let c = vec![0u8; 128];
+        let mut grown = vec![2u8; 32];
+        grown.reserve_exact(512);
+        let served_outside_slot = [&m[..], &c[..], &grown[..]]
+            .iter()
+            .all(|v| !v.is_empty() && !(base..tail).contains(&(v.as_ptr() as usize)));
+        drop((m, c, grown));
+
+        crate::tls_ie::set_test_cleanup_failure(crate::tls_ie::TEST_FAIL_NONE);
+        let rearmed = arm_window(base, tail);
+        let _ = disarm_window();
+        // The retry arm quarantines the slot, so always drop that entry,
+        // whether or not the refused arm left one behind.
+        with_quarantine(|q| q.unregister(base));
+        let covered_after_cleanup = with_quarantine(|q| q.classify(base + 8).is_some());
+        drop(slot_buf);
+
+        assert_eq!(outcome, ArmOutcome::Unavailable, "arm must be refused");
+        assert!(armed_after.is_none(), "no window may be left armed");
+        assert!(!covered, "a refused arm must not quarantine the slot");
+        assert!(
+            served_outside_slot,
+            "heap allocation, growth and free still work"
+        );
+        assert_eq!(
+            rearmed,
+            ArmOutcome::Armed,
+            "arming works again once registration succeeds"
+        );
+        assert!(
+            !covered_after_cleanup,
+            "cleanup must leave no quarantine entry for the slot"
+        );
+    }
+
+    #[test]
+    fn arm_window_is_refused_when_the_destructor_key_was_not_created() {
+        assert_refused_arm_when_cleanup_registration_fails(crate::tls_ie::TEST_FAIL_KEY_MISSING);
+    }
+
+    #[test]
+    fn arm_window_is_refused_when_thread_cleanup_cannot_be_set() {
+        assert_refused_arm_when_cleanup_registration_fails(crate::tls_ie::TEST_FAIL_SETSPECIFIC);
     }
 }

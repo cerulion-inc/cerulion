@@ -8,8 +8,14 @@ rank's own boundary stream is what a recording carries and what
 `cerulion bag play --resim` re-executes (RANK BY RANK).
 `CERULION_EXECUTION_MODE=lockstep` opts a run out into **barrier lockstep**,
 and only there does the deployment hold the SAME deterministic execution
-contract as the single-process monolith: the merged cross-process fire trace
-is byte-identical to the monolith's (the determinism firewall: the barrier changes only when a process advances, never what fires).
+contract as the single-process monolith (a `--single-process` run of a graph
+that is one executor unit): the merged cross-process fire trace is
+byte-identical to a replay of the monolith, and to a live `--single-process`
+run, when timing did not perturb either one (the determinism firewall: the
+barrier changes only when a process advances, never what fires). A live `--single-process` run
+follows the wall clock, so timing can change its own trace from run to run, and
+a replay re-executes the boundary times its recording saved, so it keeps that
+difference.
 Most of this page describes that lockstep machinery, because the barrier is
 the mechanism the split has to explain; each section that does is marked at
 its head, and the free-run default is described under
@@ -115,7 +121,8 @@ recording's per-edge read log offline).
   `CERULION_BARRIER_OS_SYNC=0`; never a busy-spin). On non-Unix hosts the SAME
   graph runs single-process (monolith fallback) with a loud notice: you lose
   process isolation. Under the `lockstep` opt-out the fallback's results match
-  the split's. Under the free-run default they need not: a split's cross-rank
+  the split's only when timing does not perturb the single-process run, which
+  follows the wall clock. Under the free-run default they need not: a split's cross-rank
   pairings are decided by OS scheduling, and what reproduces such a run is its
   recorded bag, not a second live run.
 
@@ -258,7 +265,11 @@ node declaration order elsewhere in the graph file.
    (`MappedBarrier`) gates every global DAG-level
    boundary, and each worker's gating clock advances by the same handed
    quantum per step; the merged trace (by `(step, global_level, rank,
-   seq)`) is then byte-identical to a single-process run of the same graph.
+   seq)`) is then byte-identical to a replay of the same graph, and to a live
+   `--single-process` run, when timing did not perturb either one. A live
+   `--single-process` run follows the wall clock, so timing can change its own
+   step lengths and trace, and a replay re-executes the boundary times its
+   recording saved, so it keeps that difference.
 6. **Join**: the supervisor monitors workers until shutdown (Ctrl-C, a
    clean worker exit, or the peer-loss machinery below). On a clean
    shutdown every worker exits 0; under the
@@ -284,7 +295,13 @@ cross-rank properties stated here are exactly what the opt-out buys.
 The barrier gates **level boundaries**, so what it orders is edges that CROSS
 one. Read the guarantee in two halves, because they have different scopes:
 
-- **The fire TRACE is byte-identical to the monolith's, always.** Which nodes
+- **The fire TRACE is byte-identical to a replay of the monolith, and to a live
+  `--single-process` run, when timing did not perturb either one.** This holds
+  for a `--single-process` run that is the monolith, which it is for a graph
+  that is one executor unit. A live `--single-process`
+  run follows the wall clock, so its own trace can differ from run to run, and
+  a replay re-executes the boundary times its recording saved, so it keeps
+  that difference, while the lockstep deployment's trace does not. Which nodes
   fire, in what order, at what logical time: that is what the lockstep
   quantum plus the level-boundary barrier pin, for any graph and any
   partition.
@@ -631,8 +648,8 @@ when it takes its entry baseline.
 
 It rides `MAPPED` edges only. On a co-located edge both ends are nodes of the same runtime,
 so a loop that blocked waiting for that word would be waiting for a drain only it can
-perform; the watch list simply never contains a local word, which is also what keeps every
-single-process run byte-identical.
+perform; the watch list simply never contains a local word, which is also why the credit word
+changes nothing in a single-process run.
 
 Attribution is a counter, not a wall: `wakes_credit` on the `run_live` park-telemetry line
 (and `park_wakes_credit_count_for_test`) says the peer's drain ended the park. A fire that
@@ -774,7 +791,7 @@ stamped rather than assumed: `__cerulion/recorder.json` carries a
 |---|---|---|
 | absent | Any bag recorded before the stamp existed | **Lockstep, INFERRED**: the verdict says so out loud (`coordination: lockstep (inferred: no coordination stamp)`), because an absence is not a claim |
 | `lockstep` | The barrier path (the `CERULION_EXECUTION_MODE=lockstep` opt-out), and every MONOLITH recording (a monolith is the degenerate one-rank lockstep timeline) | Lockstep: one authoritative clock, cross-rank boundary equality, one first boundary to anchor a mid-run resume |
-| `free_run` | The free-run path: per-rank wall-faithful boundary streams sharing only the GO epoch. The DEFAULT for a multi-process `graph run --record` (`CERULION_EXECUTION_MODE=lockstep` opts a run out) | **Per-rank re-execution** (below). The bag also stamps a `trace_format` past 3, so an older binary refuses it instead of mis-applying the lockstep contract (a bag this binary writes stamps 9, see [`docs/bag.md`](bag.md)) |
+| `free_run` | The free-run path: per-rank wall-faithful boundary streams sharing only the GO epoch. The DEFAULT for a multi-process `graph run --record` (`CERULION_EXECUTION_MODE=lockstep` opts a run out) | **Per-rank re-execution** (below). The bag also stamps a `trace_format` past 3, so an older binary refuses it instead of mis-applying the lockstep contract (a bag this binary writes stamps 13, see [`docs/bag.md`](bag.md)) |
 | anything else | Nothing this binary knows: a newer recorder, or a hand-edited bag | **Refused, exit 2**, naming the value. Never inferred to lockstep: an unknown coordination is exactly the case where guessing is a silent mis-replay |
 
 **Why an unknown value is refused rather than tolerated.** A format-3 reader
@@ -789,7 +806,7 @@ Two properties invert with the mode, and they are the reason the stamp exists:
 | | `lockstep` | `free_run` |
 |---|---|---|
 | Per-step boundary times | EQUAL across ranks (the handed quantum) | Per-rank and wall-faithful, sharing only the GO epoch |
-| Mid-run resume | Anchors on the ONE first recorded boundary | Anchors on the recording's first recorded boundary (the same resume, from the same anchor the capture carries) when the recording holds ONE worker rank, and the resumed pass is then re-executed like any free-run bag; a recording with several worker ranks is refused by name, since per-rank anchors are not supported |
+| Mid-run resume | Anchors on the ONE first recorded boundary of a run with ONE worker; a mid-run capture of a run with more than one worker (more than one state ring) is refused by name, and no launch mode fixes that today: re-execute it from its first step by recording the run with `cerulion graph run --record` | Anchors on the recording's first recorded boundary (the same resume, from the same anchor the capture carries) when the recording holds ONE worker rank, and the resumed pass is then re-executed like any free-run bag; a recording with several worker ranks is refused by name, since per-rank anchors are not supported |
 
 **Recording a `free_run` bag is the default.** The reader and the per-rank
 executor handle such a bag with no switch, and so does the recording arm: a
@@ -838,15 +855,16 @@ each driven to its own recorded boundary targets:
   and report a fire-schedule divergence on a candidate that changed nothing.
   (Such a bag CAN exist: plan time admits a creditable split whose `block`
   input sets no `block_timeout_ms`, so `graph run --record` of one produces
-  a bag carrying a cross-process
-  `block` edge. Replay does not accept it: `replay_engine` builds no
-  credited-edge set, so the consumer's rank sees a producer-less `block` topic
-  and refuses at exit 5.) In replay that
-  gate is demoted to a verifier ASSERT on the partial order the read log does
-  record.
+  a bag carrying a cross-process `block` edge, and replay re-executes it; see
+  [`docs/replay_determinism_footguns.md`](replay_determinism_footguns.md).) In
+  replay that gate is demoted to a verifier ASSERT on the partial order the
+  read log does record.
 - **Cross-rank edges are served from the RECORDED frames**, injected through the
   real accounting drain (never a bypass; a bypass would silently lose
   `BackpressureEvent` dispatch) and steered by the consumer's own read log.
+  A split `block` input is the exception: the replay delivers it no block
+  event (`block_event_not_reproduced`, see
+  [`docs/replay_determinism_footguns.md`](replay_determinism_footguns.md)).
 - **So a divergence LOCALIZES to the producing rank.** The verdict reads "rank A
   produced different bytes" rather than a cascade of consumer-side symptoms in
   every rank downstream of it. A cross-rank edge-read divergence is impossible
@@ -888,7 +906,7 @@ process model in each row applies to it.
 |---|---|
 | Linux | Multi-process (supervisor + workers); under the `lockstep` opt-out, futex-woken barrier + CPU-park primitives |
 | macOS | Multi-process (supervisor + workers). Under the `lockstep` opt-out, the same POSIX `shm_open` `MAP_SHARED` barrier; the wait is a bounded boundary spin then an `os_sync_wait_on_address` kernel wake on macOS 14.4 and later, or chunked ~100 µs sleep-rechecks below that and under `CERULION_BARRIER_OS_SYNC=0` (no futex/UMWAIT/WFE on this OS, and never a busy-spin). Linux-only tunings (C-state cap, CPU pinning) degrade gracefully. |
-| other (non-Unix) | **Monolith fallback**: the graph runs single-process with a loud notice; you lose process isolation. Under the `lockstep` opt-out its results match the split's (determinism firewall). Under the free-run default a split's cross-rank pairings are decided by OS scheduling, so what reproduces such a run is its recorded bag, not a second live run. |
+| other (non-Unix) | **Monolith fallback**: the graph runs single-process with a loud notice; you lose process isolation. Under the `lockstep` opt-out its results match the split's only when timing does not perturb the single-process run, which follows the wall clock (determinism firewall). Under the free-run default a split's cross-rank pairings are decided by OS scheduling, so what reproduces such a run is its recorded bag, not a second live run. |
 
 `--single-process` keeps every node in one process on ANY host (useful for
 debugging a multi-process graph in one process, or for an
@@ -937,7 +955,7 @@ cerulion graph run perception_stack --trace-limit 500000
 |---|---|
 | `--peer-loss <continue\|fail>` | Applies to every multi-process run, including one whose groups were derived automatically. A single-process run warns once that the option does not apply. Default `continue`. |
 | `--single-process` | Keeps every node in one process even with `process_groups:` (an `info` line, shown with `RUST_LOG=info`, names the override). On a graph WITHOUT `process_groups:` it opts out of the multi-process auto-partition default entirely: no derivation, no confirm (an `info` line, shown with `RUST_LOG=info`, says so). On the real clock a graph whose nodes split into executor units (from the graph's profile or a node's `isolate: true`; without either a graph is one unit) runs every unit in one worker process beside `graph run`; a graph that is one unit, and any run on the lockstep execution mode or a virtual or external time source, is the plain monolith. |
-| `--trace-limit <N>` | Caps the in-memory fire-trace ring (default 100 000 entries, stamped into every worker). The trace is a bounded observability window, NOT the replay record (recording is the bag's job). Unbounded growth costs ~2 GB/h at 1 kHz × 10 nodes, so `0` is rejected at parse; there is no unbounded escape hatch. |
+| `--trace-limit <N>` | Caps the in-memory fire-trace ring (default 100 000 entries, stamped into every worker). Each executor unit reserves its own ring's storage when it starts, 56 bytes per entry on a 64-bit target (5.6 MB per unit at the default), so appending a fire never grows the ring; if that storage cannot be reserved, the run logs a warning and the ring grows as it fills. The trace is a bounded observability window, NOT the replay record (recording is the bag's job). Unbounded growth costs ~2 GB/h at 1 kHz × 10 nodes, so `0` is rejected at parse; there is no unbounded escape hatch. |
 | `--record[=DIR]` | Records the MULTI-PROCESS run into ONE bag: the run's per-rank trace rings + the supervisor's departure ring, which exist on every multi-process run, recording or not (see `--no-rings`), all drained by one `bagd`; rank-stamped provenance in every record's `reserved`. By default (free-run) each rank records its OWN wall-faithful timeline from a shared epoch; under the `CERULION_EXECUTION_MODE=lockstep` opt-out the recording is quantum-timed (see "Recording a multi-process run" above); the bag's `coordination` stamp and the run directory's `gating` label say which. `--single-process --record` of a graph that is one executor unit (or under the opt-out) takes the single-process wall-faithful path instead; of a graph whose nodes split into several units it records from its one worker process, one rank per unit. Unix-only; requires the live clock. |
 | `--no-rings` | Declines this run's per-rank SCHEDULER-TRACE rings. They are provisioned by DEFAULT on every multi-process run so that a Flashback capture of ANY serving graph can be RE-EXECUTED (`cerulion bag play --resim`) rather than only a run somebody decided in advance to record; this is the opt-out for a memory-tight robot. Cost declined: ~40.06 MiB APPARENT per rank (`65_600 + 2^20 × 40` = 42,008,640 B) plus one 106,560 B departure ring; the segment is `ftruncate`d rather than written, so it costs a page at first and converges on the full figure only as the ring fills. It ALSO stops the Flashback window recorder being started for this run: with no trace rings nothing captured could be re-executed, so the run takes NO captures rather than frames-only ones (`CERULION_FLASHBACK=off` is the SEPARATE, orthogonal switch for the state plane + anchors). **Conflicts with `--record`** at parse time: `--record` requires the scheduler trace, because that is what a deterministic re-execution reads. On shapes that mint no ring anyway it is NOT a no-op: a `--single-process` run of a graph that is one executor unit, or a `--time-source external` run, still has its window recorder stopped by it, so the run takes no captures. Each logs at `info` at launch which it was. (`cerulion ros2 attach` and `node run` define no such flag at all.) NOT `--trace-limit`, which caps the IN-MEMORY fire-trace ring above; these are the SHARED-MEMORY rings a recorder drains. |
 | `--time-source external` | **Rejected** for multi-process: every worker runs on the real clock (free-run by default, each rank on its own wall-faithful clock, or barrier-gated lockstep under `CERULION_EXECUTION_MODE=lockstep`) and an external time master driving N separate processes is unspecified either way. Drop the flag, or use `--single-process`. |

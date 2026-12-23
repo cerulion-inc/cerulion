@@ -35,7 +35,7 @@ use std::io::{ErrorKind, Read, Write};
 use std::net::{TcpListener, TcpStream};
 use std::num::NonZeroUsize;
 use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
-use std::sync::{Arc, Mutex};
+use std::sync::{Arc, Mutex, OnceLock};
 use std::thread::JoinHandle;
 use std::time::{Duration, Instant, SystemTime};
 
@@ -45,8 +45,95 @@ use cerulion_core::transport::network::{NetworkConfig, NetworkManager};
 use cerulion_core::transport::{TransportConfig, TransportManager};
 use cerulion_core::wire::{MaxSliceLen, StepTag, WireHeader};
 use cerulion_core::{EgressQos, EgressReliability, EgressStats, EgressTopicStats};
-use tracing_test::traced_test;
+use tracing_subscriber::fmt::MakeWriter;
+use tracing_subscriber::EnvFilter;
 use zenoh::Wait;
+
+/// Scoped `cerulion_core`-only log capture (`INFO` and above).
+///
+/// Using `#[traced_test]` here installs a process-global `TRACE` subscriber
+/// with no target filter for the rest of the binary, causing `zenoh_transport`
+/// to hex-format every 256 KiB payload in later tests and stall them by
+/// hundreds of milliseconds per frame. Filtering to `off,cerulion_core=info`
+/// keeps zenoh's trace callsites disabled while still capturing `cerulion_core`
+/// logs from both the test thread and background gateway/sender threads.
+type LogBuffer = Arc<Mutex<Vec<u8>>>;
+type CaptureSlot = Arc<Mutex<Option<LogBuffer>>>;
+
+struct CaptureWriter {
+    slot: CaptureSlot,
+}
+
+struct CaptureWriterGuard {
+    buf: Option<LogBuffer>,
+}
+
+impl Write for CaptureWriterGuard {
+    fn write(&mut self, data: &[u8]) -> std::io::Result<usize> {
+        if let Some(buf) = &self.buf {
+            buf.lock().unwrap().extend_from_slice(data);
+        }
+        Ok(data.len())
+    }
+
+    fn flush(&mut self) -> std::io::Result<()> {
+        Ok(())
+    }
+}
+
+impl<'a> MakeWriter<'a> for CaptureWriter {
+    type Writer = CaptureWriterGuard;
+
+    fn make_writer(&'a self) -> Self::Writer {
+        let buf = self.slot.lock().unwrap().clone();
+        CaptureWriterGuard { buf }
+    }
+}
+
+struct CerulionLogCapture {
+    slot: CaptureSlot,
+    buf: LogBuffer,
+}
+
+impl CerulionLogCapture {
+    fn start() -> Self {
+        static SLOT: OnceLock<CaptureSlot> = OnceLock::new();
+        let slot = Arc::clone(SLOT.get_or_init(|| {
+            let slot = Arc::new(Mutex::new(None));
+            let subscriber = tracing_subscriber::fmt()
+                .with_env_filter(EnvFilter::new("off,cerulion_core=info"))
+                .with_ansi(false)
+                .with_writer(CaptureWriter {
+                    slot: Arc::clone(&slot),
+                })
+                .finish();
+            tracing::subscriber::set_global_default(subscriber)
+                .expect("install cerulion_core-only log capture subscriber");
+            slot
+        }));
+        let buf = Arc::new(Mutex::new(Vec::new()));
+        *slot.lock().unwrap() = Some(Arc::clone(&buf));
+        Self { slot, buf }
+    }
+
+    fn assert_logs<F>(&self, check: F)
+    where
+        F: FnOnce(&[&str]) -> Result<(), String>,
+    {
+        let raw = self.buf.lock().unwrap().clone();
+        let text = String::from_utf8_lossy(&raw);
+        let lines: Vec<&str> = text.lines().collect();
+        if let Err(err) = check(&lines) {
+            panic!("log assertion failed: {err}\ncaptured lines:\n{text}");
+        }
+    }
+}
+
+impl Drop for CerulionLogCapture {
+    fn drop(&mut self) {
+        *self.slot.lock().unwrap() = None;
+    }
+}
 
 static COUNTER: AtomicU64 = AtomicU64::new(0);
 
@@ -411,13 +498,22 @@ fn stats_of(stats: &EgressStats, topic: &str) -> EgressTopicStats {
 
 /// Poll `cond` every 20 ms until it holds or `secs` pass; returns whether it
 /// held.
-fn wait_until(secs: u64, mut cond: impl FnMut() -> bool) -> bool {
-    let deadline = Instant::now() + Duration::from_secs(secs);
+fn wait_until(secs: u64, cond: impl FnMut() -> bool) -> bool {
+    poll_until(
+        Instant::now() + Duration::from_secs(secs),
+        Duration::from_millis(20),
+        cond,
+    )
+}
+
+/// Poll `cond` every `every` until it holds or `deadline` passes; returns
+/// whether it held.
+fn poll_until(deadline: Instant, every: Duration, mut cond: impl FnMut() -> bool) -> bool {
     while Instant::now() < deadline {
         if cond() {
             return true;
         }
-        std::thread::sleep(Duration::from_millis(20));
+        std::thread::sleep(every);
     }
     cond()
 }
@@ -704,9 +800,9 @@ fn a_reliable_topic_loses_no_frame_when_its_link_stalls() {
 /// is inside the blocked put, and every other frame is in a counter. When
 /// the link moves every accepted frame arrives in order, and the first frame
 /// queued after the drain ends the refusal run with a recovery line.
-#[traced_test]
 #[test]
 fn a_full_reliable_send_queue_refuses_loudly_and_counts_every_frame() {
+    let logs = CerulionLogCapture::start();
     let mut r = StallRig::new("refuse", EgressReliability::Reliable, Some(2));
     r.pause();
     let offered = r.offer_until_stalled(2);
@@ -754,7 +850,7 @@ fn a_full_reliable_send_queue_refuses_loudly_and_counts_every_frame() {
         "the frame after the stall did not arrive"
     );
     let topic = r.topic.clone();
-    logs_assert(move |lines: &[&str]| {
+    logs.assert_logs(move |lines: &[&str]| {
         let loud = count_at_exclusively(
             lines,
             "WARN",
@@ -1063,8 +1159,10 @@ fn a_lan_close_discards_frames_queued_for_a_peer() {
 
 /// A stalled link does not hold up a topic sent over another link: while the
 /// slow topic's sender waits on its stalled link and its send queue refuses
-/// frames, every frame of the fast topic reaches its receiver. (Topics sent
-/// to the same peer share zenoh's transmit queue for that peer, so this
+/// frames, every frame of the fast topic reaches its receiver. The fast
+/// frames go one at a time, each after the one before it arrived, so the
+/// fast topic's own queue bound never decides the outcome. (Topics sent to
+/// the same peer share zenoh's transmit queue for that peer, so this
 /// isolation is per link.)
 #[test]
 fn a_stalled_link_does_not_stall_a_topic_on_another_link() {
@@ -1104,10 +1202,17 @@ fn a_stalled_link_does_not_stall_a_topic_on_another_link() {
 
     proxy.paused.store(true, Ordering::Relaxed);
     let paused_at = Instant::now();
-    // Publish slow frames until its queue refuses one (the drive thread
-    // queues them), so the stall stays short on a loaded host.
+    // Publish slow frames until the link is genuinely TCP-stalled: the 4-deep
+    // send queue is full, one frame is blocked in-flight, at least one frame
+    // has been refused, and `forwarded` does not advance across a 200 ms
+    // quiescence window. Stopping at the first refusal alone can exit on a
+    // transient queue fill while the loopback TCP buffers still have room,
+    // letting the slow lane drain while the fast frames run.
+    let want_queued = slow.send_queue.expect("slow send_queue") as u64;
+    let fill_deadline = paused_at + STALL_CEILING / 2;
     let mut seq = 0;
-    while seq < STALL_FRAMES && stats_of(&stats, &slow.topic).refused == 0 {
+    let mut stalled = false;
+    while seq < STALL_FRAMES && Instant::now() < fill_deadline {
         publish_burst(
             &mut slow_pub,
             seq,
@@ -1116,40 +1221,108 @@ fn a_stalled_link_does_not_stall_a_topic_on_another_link() {
             Duration::from_millis(1),
         );
         seq += 1;
+        let s = stats_of(&stats, &slow.topic);
+        if s.queued >= want_queued && s.in_flight == 1 && s.refused >= 1 {
+            let before = s.forwarded;
+            let quiet_until = Instant::now() + Duration::from_millis(200);
+            if quiet_until >= fill_deadline {
+                break;
+            }
+            let moved = poll_until(quiet_until, Duration::from_millis(5), || {
+                let t = stats_of(&stats, &slow.topic);
+                t.forwarded != before || t.queued < want_queued || t.in_flight != 1
+            });
+            if !moved {
+                let t = stats_of(&stats, &slow.topic);
+                if t.forwarded == before
+                    && t.queued >= want_queued
+                    && t.in_flight == 1
+                    && t.refused >= 1
+                {
+                    stalled = true;
+                    break;
+                }
+            }
+        }
     }
+    let filled_after = paused_at.elapsed();
     assert!(
-        wait_until(3, || stats_of(&stats, &slow.topic).refused >= 1),
-        "PRECONDITION: the slow topic's send queue must fill: {:?}",
+        stalled,
+        "PRECONDITION: the slow link never stalled within {STALL_FRAMES} frames / \
+         {filled_after:?} (budget {:?}): {:?}",
+        STALL_CEILING / 2,
         stats_of(&stats, &slow.topic)
     );
-    publish_burst(
-        &mut fast_pub,
-        0,
-        FAST_FRAMES,
-        fast.frame_len,
-        Duration::from_millis(1),
+    // The fast frames share the stall bound with the fill above, so a fill
+    // that used most of it would leave a missing fast frame unexplained. With
+    // at least half the bound left, a frame that does not arrive was held
+    // behind the stalled link.
+    assert!(
+        filled_after < STALL_CEILING / 2,
+        "PRECONDITION: the slow topic's send queue took {filled_after:?} of the \
+         {STALL_CEILING:?} stall bound to fill, too little is left to tell a held fast frame \
+         from a slow host"
     );
-    let fast_done = wait_until(3, || {
-        fast_rx.sequences(&fast.topic).len() >= FAST_FRAMES as usize
+    // One fast frame at a time: each is published once the one before it has
+    // reached the receiver, so the fast topic's egress tap and its 4-deep send
+    // queue hold at most one frame and neither can overflow however the host
+    // schedules the drive and sender threads. A frame that does not arrive is
+    // then waiting behind the stalled link. Every wait ends at the stall
+    // bound, past which zenoh would close the stalled link.
+    let fast_deadline = paused_at + STALL_CEILING;
+    let fast_started = paused_at.elapsed();
+    let mut fast_missing = None;
+    for seq in 0..FAST_FRAMES {
+        publish_burst(&mut fast_pub, seq, 1, fast.frame_len, Duration::ZERO);
+        let arrived = poll_until(fast_deadline, Duration::from_millis(1), || {
+            fast_rx.sequences(&fast.topic).len() > seq as usize
+        });
+        if !arrived {
+            fast_missing = Some(seq);
+            break;
+        }
+    }
+    // A frame can reach the receiver before its put has returned to the
+    // sender thread; the counters settle once the last put is counted.
+    let fast_settled = poll_until(fast_deadline, Duration::from_millis(1), || {
+        let s = stats_of(&stats, &fast.topic);
+        s.queued == 0 && s.in_flight == 0
     });
+    let fast_lane = stats_of(&stats, &fast.topic);
     let slow_during = stats_of(&stats, &slow.topic);
     let stalled_for = paused_at.elapsed();
     proxy.paused.store(false, Ordering::Relaxed);
     let _gateway = drive.stop();
 
+    if let Some(seq) = fast_missing {
+        panic!(
+            "the fast topic stalled behind the slow one: frame {seq} of {FAST_FRAMES} did not \
+             arrive while the slow link was stalled for {stalled_for:?} (the fast frames \
+             started {fast_started:?} into the stall); fast send queue: {fast_lane:?}; slow \
+             send queue: {slow_during:?}"
+        );
+    }
     assert!(
         stalled_for < STALL_CEILING,
         "PRECONDITION: the stall lasted {stalled_for:?}, past the bound under zenoh's \
          wait_before_close"
     );
-    assert!(
-        fast_done,
-        "the fast topic stalled behind the slow one: {} of {FAST_FRAMES} arrived",
-        fast_rx.sequences(&fast.topic).len()
-    );
     assert_eq!(
         fast_rx.sequences(&fast.topic),
         (0..FAST_FRAMES).collect::<Vec<_>>()
+    );
+    assert!(
+        fast_settled,
+        "the fast topic's last put did not return: {fast_lane:?}"
+    );
+    assert_eq!(
+        (
+            fast_lane.forwarded,
+            fast_lane.refused,
+            accounted(&fast_lane)
+        ),
+        (u64::from(FAST_FRAMES), 0, u64::from(FAST_FRAMES)),
+        "every fast frame is put once and none is refused: {fast_lane:?}"
     );
     assert_eq!(
         slow_during.in_flight, 1,

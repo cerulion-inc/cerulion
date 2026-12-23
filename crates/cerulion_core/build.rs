@@ -74,4 +74,37 @@ fn main() {
     // file changes, since none of them govern this fact.
     println!("cargo:rerun-if-env-changed=RUSTC");
     println!("cargo:rerun-if-changed=build.rs");
+
+    // The workspace's iceoryx2 fork sets `DEP_ICEORYX2_PUBLISHER_HISTORY`
+    // (its `links = "iceoryx2"` build script): its publisher builder takes a
+    // history size of its own. The released iceoryx2 sets nothing, and there
+    // every publisher retains the service's whole history. See
+    // `TransportManager::finish_publisher`.
+    println!("cargo:rustc-check-cfg=cfg(iceoryx2_publisher_history)");
+    println!("cargo:rerun-if-env-changed=DEP_ICEORYX2_PUBLISHER_HISTORY");
+    if env::var_os("DEP_ICEORYX2_PUBLISHER_HISTORY").is_some() {
+        println!("cargo:rustc-cfg=iceoryx2_publisher_history");
+    }
+
+    // The fork also sets `DEP_ICEORYX2_CONNECTED_SUBSCRIBERS`: a publisher can
+    // count the subscribers it is connected to
+    // (`Publisher::number_of_connected_subscribers`), the count a send goes by.
+    // The released iceoryx2 sets nothing, and there a wait on a subscriber
+    // count reads the topic-wide count and can precede the connection. See
+    // `CerulionPublisher::connected_subscribers`.
+    println!("cargo:rustc-check-cfg=cfg(iceoryx2_connected_subscribers)");
+    println!("cargo:rerun-if-env-changed=DEP_ICEORYX2_CONNECTED_SUBSCRIBERS");
+    if env::var_os("DEP_ICEORYX2_CONNECTED_SUBSCRIBERS").is_some() {
+        println!("cargo:rustc-cfg=iceoryx2_connected_subscribers");
+    }
+
+    // The fork also sets `DEP_ICEORYX2_LIST_PUBLISH_SUBSCRIBE_PUBLISHERS`:
+    // `Service::list_publish_subscribe_publishers` inspects a topic's live
+    // publisher ports without registering a node slot. See
+    // `RmwGraphWriter::visit_remote_publishers`.
+    println!("cargo:rustc-check-cfg=cfg(iceoryx2_list_publish_subscribe_publishers)");
+    println!("cargo:rerun-if-env-changed=DEP_ICEORYX2_LIST_PUBLISH_SUBSCRIBE_PUBLISHERS");
+    if env::var_os("DEP_ICEORYX2_LIST_PUBLISH_SUBSCRIBE_PUBLISHERS").is_some() {
+        println!("cargo:rustc-cfg=iceoryx2_list_publish_subscribe_publishers");
+    }
 }

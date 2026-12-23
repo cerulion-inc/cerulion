@@ -1,51 +1,31 @@
 # cerulion_remoted
 
-One robot endpoint: public key = EndpointId, 32-byte secret seeds pairing; wire/2 + ops/1. Family: pairing/link/wireclient/connectd/accountd/cerud/cerulion-wire.
+One endpoint: pubkey=EndpointId, 32B pairing seed; wire/2+ops/1.
 
 ## Invariants
-- Catalog/schema/demand/acts gate producer scope/origin before ports (acts: e-stop, args, then scope); taps/mirrors retain leases. Capabilities never override privacy; safety ops independent.
-- Daemon `OpsServing::serving_holds` is required: acquire before shell/exec through
-  final drain/witness. Ops/RCP/latch/owed work hold the shared fence; parent exclusive
-  fences idle. Never unlink; explicit SIGTERM still runs shutdown participants.
-- `PairingAuthorizer` classifies every accept; extend authorizer.rs for each new
-  verb/capability. Unknown verbs are DENIED; `authorizer_matrix_test.rs` pins cells.
-- Bootstrap verifies its proof (chassis secret/cert chain/owner grant/CPace witness). Pairing subject is TLS device key, never client arg; validity/TTL/rollback use RemotedClock.
-- `pair` takes ONE proof (`owner_certificate_postcard` or
-  `presentation_postcard`); the versioned envelope rejects trailing bytes. Verify TLS
-  key, owner, chain, scope, clocks and revocation, preserve the owner row, persist
-  before binding, and refuse a narrower cert: permissions are per-account.
-- `code-pair-finish` binds the SELF-account derived from the authenticated transport
-  key and refuses any other value; a cloud account needs the roots-verified chain
-  whose device key equals the peer key. The owner row is never preserved for a guest.
-- E-stop is the permission floor: any paired account, never lease-gated, served
-  concurrently so no session starves it (`estop_starvation_test.rs`).
-  TLS: docs/remote_plane.md; paired keys Retry first.
-  Trust persistence is fail-closed: store-BEFORE-index, the live binding published
-  only after the durable write succeeds. Never reorder (`trust.rs`).
-- Pairing signing bytes use independent hand-serializer vectors (`format_vectors_test.rs`): change encoder AND oracle. Store bumps migrate or refuse loudly (v3 -> v4 migrates); epoch apply is monotonic wholesale-replace.
-- Rows keyed (account, device); one cloud predicate `TrustStore::cloud_allowed` ->
-  `KeyAccess::CloudRefused` -> `authorizer::cloud_refusal` on every plane and verb.
-- `cerulion_link` framing is NOT cancel-safe: never `select!` on it, one dedicated
-  task per stream. connectd mirrors the robot protocol (no production remoted dep);
-  `protocol_parity_test.rs` gates parity: change both.
-- Sanitize/bound peer text at entry (`sanitize_peer_text`).
-- Desk key files are 32 raw bytes, created 0600 with `create_new`, NEVER
-  overwritten; `~/.cerulion` secret writes go through `auth::atomic_write_secret`.
-  Epoch-cache resolution is homed in `cerulion_pairing::verify`: ONE resolver for the
-  writer and both desk readers, never hand-rolled (divergence stops revocations).
-- The revocation sweep runs on its OWN task and timer: assert the revocation stands
-  and the peer ends evicted, never response ordering (`epoch_push_e2e_test.rs`).
-- Metadata: namespace-checked netd snapshots or `SchemaSource`; no startup.
-  Recheck CAP_OBSERVE/privacy after awaits; schema-only reads hold no leases.
-- Declared imports need Reliable/send_queue, native capacity one and one live writer; observers keep best-effort/all writers; proxies carry the flag. Never re-export mirrors.
-- Same-user outbound shares endpoint/runtime/node; pre-dial key/namespace gate. Metadata per-call; validation refusals keep readers/idle fence; cleanup errors fence control. Retire only outbound.
+- SessionWork: tickets outlive dropped waits; drain after join; settled includes failures.
+- Linux: unreaped leader pins SID; capture id before SID; pidfds; fallback rechecks SID/birth nonatomically; no containment; probe waits/readiness/signals before spawn.
+- Catalog/schema/demand/acts gate scope/origin before ports; acts order: e-stop, args, scope. Taps/mirrors keep leases; privacy beats caps; safety ops independent.
+- `OpsServing::serving_holds`: acquire before shell/exec through drain/witness; ops/RCP/latch/owed hold shared fence; parent exclusive fences idle; never unlink; SIGTERM runs shutdown.
+- `PairingAuthorizer` gates accepts/verbs; unknown denies (`authorizer_matrix_test.rs`). Shell/exec: owner+policy; no file ON/invalid OFF; no handle deny; hard-off wins; validate settings first.
+- Bootstrap checks chassis secret/cert chain/owner grant/CPace witness; subject=TLS key (never client arg); validity/TTL/rollback via RemotedClock.
+- `pair`: ONE proof (`owner_certificate_postcard`|`presentation_postcard`); envelope rejects trailing bytes; verify TLS key/owner/chain/scope/clocks/revocation; keep owner row; persist before bind; refuse narrower cert.
+- `code-pair-finish`: binds SELF-account from auth key; refuses others; cloud needs roots-verified chain matching peer key; never keep owner row for guest.
+- E-stop floor: any paired account, unleased, concurrent; unpaired cap 64 (paired exempt), 5s first frame (`estop_starvation_test.rs`). TLS: docs/remote_plane.md; paired Retry first. Trust: fail closed; durable store before bind (`trust.rs`).
+- Pairing bytes: hand vectors (`format_vectors_test.rs`); change encoder+oracle. Store bumps migrate/refuse loudly (v3->v4); epochs monotonic wholesale-replace.
+- Rows `(account, device)`; cloud predicate `TrustStore::cloud_allowed`->`CloudRefused`->`cloud_refusal` on all planes/verbs.
+- `cerulion_link` not cancel-safe: never `select!`; one task/stream. connectd mirrors protocol (no remoted dep); `protocol_parity_test.rs`: update both.
+- Sanitize/bound peer text (`sanitize_peer_text`). Audit: private files; append then forward; Exit reserve; shared line cap; external witness.
+- Desk keys: 32B raw, `create_new`, 0600; never overwrite. `~/.cerulion` secrets: `atomic_write_secret`. Epoch resolver: `cerulion_pairing::verify` (one for writer+desk).
+- Revocation sweep: own task/timer; assert standing revocation/eviction, not order (`epoch_push_e2e_test.rs`).
+- Metadata: ns-checked netd snapshots/`SchemaSource`; no startup; recheck CAP_OBSERVE/privacy after awaits; schema reads hold no leases.
+- Declared imports: Reliable/send_queue, native cap 1, one writer; observers best-effort/all writers; proxies keep flag; never re-export mirrors.
+- Same-user outbound shares endpoint/runtime/node; pre-dial key/ns gate; per-call metadata; refusals keep readers/idle fence; cleanup errors fence control; retire outbound only.
+- `OpsHost::EmbeddedTeleop` (`remote.teleop`): paired-only (`lan_access: "paired"`, never `"open"`); when present `enabled` required, `allowed_topics` defaults to `["/teleop/cmd_requested"]`; allows only `engage-estop`, `clear-estop`, `topic-publish` on `allowed_topics`; needs `TeleopHost` stop-hook synced on engage/clear; `shutdown` wired to `watched_with_shutdown`; single-shot publishes always go through `publish_on_manager` (process transport if none injected, never `publish_message_gated`), stamped at admission, refused unsent past `SINGLE_SHOT_MAX_AGE` (300 ms gate deadman).
 
 ## Tests
-- `wire_plane_test` uses `-- --test-threads=1`: parallel tests at the macOS
-  256-file soft limit hit iceoryx service/port errors.
-- Family: parallel (`cargo test -p <crate>`, no `#[ignore]`); direct
-  `TransportManager::get_or_init()` callers are `#[serial]`;
-  e2e: loopback iroh and relays only, bounded awaits.
+- `wire_plane_test`: `-- --test-threads=1` (macOS 256-fd/iceoryx).
+- Family: parallel (`cargo test -p <crate>`, no `#[ignore]`); `TransportManager::get_or_init()` `#[serial]`; e2e loopback iroh/relays, bounded awaits.
 - remoted/link cold-compile iroh; remoted/connectd/wireclient/link/accountd need `-p`.
 
-Read docs/internals/remote-access.md before verb, trust, wire, pairing and epoch edits.
+Before verb/trust/wire/pairing/epoch edits: docs/internals/remote-access.md.

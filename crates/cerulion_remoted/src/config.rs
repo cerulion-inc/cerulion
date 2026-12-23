@@ -31,6 +31,15 @@ pub const LOGS_SUBDIR: &str = "logs";
 /// `remoted` can know, published for the gateway's mDNS TXT enrichment. NO
 /// secrets, so (unlike the trust store + device index) it carries no MAC.
 pub const BEACON_FACTS_FILENAME: &str = "beacon_facts.json";
+/// The persisted e-stop latch file written atomically with mode 0600 whenever
+/// the robot's e-stop is engaged, and removed atomically on an authorized
+/// `clear-estop`. Any present file at startup initializes e-stop engaged.
+pub const ESTOP_LATCH_FILENAME: &str = "estop.latch";
+/// The persisted monotonic control-lease fencing counter file written
+/// atomically with mode 0600 before every new lease grant or preemption so
+/// restarting `cerulion-remoted` never regresses below tokens already accepted
+/// by `cerulion-rcpd`.
+pub const LEASE_FENCING_FILENAME: &str = "lease.fencing";
 
 /// The resolved daemon configuration: where each artifact lives, the relay
 /// posture, and whether the network kill-switch is engaged.
@@ -56,6 +65,8 @@ pub struct RemotedConfig {
     /// The PUBLIC beacon-facts file the daemon writes at startup, read by the
     /// gateway for mDNS TXT enrichment.
     pub beacon_facts_file: PathBuf,
+    /// The persisted e-stop latch file (`<root>/remoted/estop.latch`).
+    pub estop_latch_file: PathBuf,
     /// Where the rcp plane reaches the local `cerulion-rcpd` ([`crate::rcp`]).
     pub rcp: crate::rcp::RcpLink,
     /// The relay posture (default: n0 public relays, by design).
@@ -63,6 +74,14 @@ pub struct RemotedConfig {
     /// Whether `--network off` / `CERULION_NETWORK=off` is engaged (R8): the
     /// daemon refuses to serve, logs loudly, and exits cleanly.
     pub network_disabled: bool,
+    /// Robot-local shell prohibition; no remote policy can clear this.
+    pub remote_shell_off: bool,
+    /// Per-session execution, recording, and stream resource bounds.
+    pub remote_shell_limits: crate::remote_session::SessionLimits,
+    /// Maximum simultaneous shell/exec sessions across all devices.
+    pub remote_shell_max_sessions: usize,
+    /// Maximum simultaneous shell/exec sessions from a single device.
+    pub remote_shell_max_per_device: usize,
 }
 
 impl RemotedConfig {
@@ -81,9 +100,14 @@ impl RemotedConfig {
             receipt_file: dir.join(RECEIPT_FILENAME),
             log_root: dir.join(LOGS_SUBDIR),
             beacon_facts_file: dir.join(BEACON_FACTS_FILENAME),
+            estop_latch_file: dir.join(ESTOP_LATCH_FILENAME),
             rcp: crate::rcp::RcpLink::under(&dir),
             relay,
             network_disabled,
+            remote_shell_off: false,
+            remote_shell_limits: crate::remote_session::SessionLimits::default(),
+            remote_shell_max_sessions: 4,
+            remote_shell_max_per_device: 2,
         }
     }
 }
@@ -277,6 +301,7 @@ mod tests {
         assert!(cfg.receipt_file.ends_with("remoted/receipts.log"));
         assert!(cfg.log_root.ends_with("remoted/logs"));
         assert!(cfg.beacon_facts_file.ends_with("remoted/beacon_facts.json"));
+        assert!(cfg.estop_latch_file.ends_with("remoted/estop.latch"));
         assert!(matches!(cfg.relay, RelayConfig::Disabled));
         assert!(!cfg.network_disabled);
     }

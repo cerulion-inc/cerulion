@@ -1339,7 +1339,10 @@ fn bag_info_reports_contents_and_classifies_damage() {
     assert!(text.contains(&topic), "{text}");
     assert!(text.contains("frames: 4 across 1 topic(s)"), "{text}");
     // 4 frames 25ms apart = a 75ms span.
-    assert!(text.contains("span 0.075s"), "{text}");
+    assert!(
+        text.contains("span 0.075s by frame timestamps"),
+        "the header span names the clock it is read from: {text}"
+    );
     assert!(
         !text.contains("was never finalized"),
         "a healthy bag must not be flagged as damaged: {text}"

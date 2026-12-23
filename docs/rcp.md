@@ -1,6 +1,8 @@
 # Robot Context Protocol (`cerulion-rcpd`)
 
-Experimental: not in any release; build from source.
+Experimental: `cerulion-rcpd` ships in the GitHub Release archives, the Debian/APT package and the Homebrew formula beside `cerulion`, so it needs no source build when installed from a release package (earlier releases predate it). The simulated robot of
+[Try it in simulation](#try-it-in-simulation) also needs no source build when `cerulion` comes from a release package,
+which installs the harness beside it; the release's `cerulion` runs it from there.
 
 `cerulion-rcpd` is an MCP server that lets an agent read the live state of a
 robot running Cerulion and call the tools its manifest declares. It identifies
@@ -15,6 +17,35 @@ script expects an [ASPIRE](https://github.com/NVlabs/ASPIRE) embodiment that is
 not yet published; the plant and the replay run from this repository alone.
 
 Runs started with `--local`, `--network off` or `CERULION_NETWORK=off` keep their graph, state and tool journal local. Remote requests are refused before reaching those topics; configured external eye requests also respect this scope. Cached private state stays local after its producer exits. Remote graph topic diagnostics require an eligible live producer; local observations retain history. Local tool calls remain available. Emergency-stop operations remain available independently of network scope.
+
+## Try it in simulation
+
+The README's [harness trial](../README.md#try-the-harness) runs this simulated robot by commands, and its [quickstart](../README.md#quickstart) runs it from one coding-agent prompt.
+
+`cerulion rcp --sim` serves the tools of the [Cerulion harness](harness.md) with a simulated robot on your
+machine, to any MCP client. It needs no robot, and with a release package no source build: every release package
+installs the harness folder beside `cerulion`, which finds it there with no clone and no setting. A `cerulion` installed with `cargo install` has no harness beside it: clone this repository at the tag of its version (`git clone --depth 1 --branch v<version> https://github.com/cerulion-inc/cerulion`, with the version `cerulion --version` prints) and set `CERULION_HARNESS_DIR` to the clone's `harness/` folder, or, for one installed from a checkout (`cargo install --path`), to that checkout's `harness/`. Sign in once, start it,
+and add it to your client:
+
+```bash
+cerulion login                                   # once, on this machine
+cerulion rcp --sim --http 127.0.0.1:8765         # leave it running
+claude mcp add --transport http cerulion-sim http://127.0.0.1:8765/mcp
+```
+
+Then ask your model for a task, for example "With cerulion-sim, put the bowl on the plate." Each MCP connection gets its own
+episode of the simulated robot. Without `--http` the server speaks MCP over stdio, the way `cerulion rcp <robot>`
+does. `--task NAME` sets the robot up for another task: `bowl-on-plate` (the default), `open-drawer` or
+`soup-in-basket`. The first run installs the simulator and the benchmark scenes once, which takes minutes, with
+its progress on stderr.
+
+`cerulion rcp bench --model YOUR_MODEL` reruns a start state twice against your own model endpoint, once with
+the harness and once without, and prints the benchmark's verdict for each: one of the published benchmark with
+`--cell`, otherwise one the harness was developed on. `cerulion rcp bench --verify` checks every file of the
+harness's measured code against the provenance ledger that ties it to the code the benchmark measured. See
+[the harness guide](harness.md) for both, and `docs/user-api.md` for every flag.
+
+Experimental: in this release the harness's tools drive a simulated robot only.
 
 ## Run it
 
@@ -44,6 +75,26 @@ address is loopback; binding any other address logs a warning, and only
 request may carry `x-cerulion-caller: <caller>` (1 to 200 characters from
 `[A-Za-z0-9:._@/-]`); a tool call it carries is receipted under that caller
 instead of `rcp-agent`, and a repeated or malformed value fails the call.
+
+### From Python
+
+For a Python release listed on PyPI, run `pip install cerulion` with Python
+3.10 or later. Set `CERULION_RCP_TOKEN` in the client environment to the same
+value as on the server:
+
+```python
+import os
+from cerulion.rcp import RcpClient
+
+with RcpClient(
+    "http://127.0.0.1:7801/mcp",
+    token=os.environ["CERULION_RCP_TOKEN"],
+) as robot:
+    tools = robot.list_tools()
+```
+
+See the [Python RCP client reference](python.md#remote-control-over-rcp-cerulionrcp)
+for session and tool methods.
 
 ## The manifest
 
@@ -113,15 +164,24 @@ declares.
 
 ## Tools
 
-`tools/list` returns the manifest's tools, the built-in `estop`, and, under
-`limits.estop_clear: agent`, the built-in `estop_clear`. Nothing else can be
-called. A call runs these steps in order:
+`tools/list` returns the manifest's tools in the order the manifest declares
+them, then the built-in `estop`, then, under `limits.estop_clear: agent`, the
+built-in `estop_clear`. Nothing else can be called. A call runs these steps in
+order:
 
-1. A name the manifest does not declare is refused (`not_in_manifest`).
-2. The arguments are checked against `input_schema` (`invalid_args`).
+1. A name the manifest does not declare is refused (`not_in_manifest`) and
+   receipted `denied`. A name outside the tool name rule (1 to 128
+   characters from `[A-Za-z0-9_.-]`) is receipted under the verb
+   `<invalid-tool-name>`.
+2. The arguments are checked against `input_schema` (`invalid_args`,
+   receipted `error:invalid_args`); the error message names the argument
+   that failed, in double quotes.
 3. A call whose frame would exceed 63 KiB is refused (`args_too_large`).
 4. While the e-stop is engaged a `reversible` or `irreversible` tool is
-   refused (`estopped`). `read` tools skip this step.
+   refused (`estopped`) and receipted `denied`; the message says how the
+   latch clears: with `estop_clear` under `limits.estop_clear: agent`, by an
+   operator under `operator`, where it does not name `estop_clear`. `read`
+   tools skip this step.
 5. A `reversible` or `irreversible` tool appends an `intent` receipt and
    syncs it to disk.
 6. The call is published on `journal.calls_topic` as one `std_msgs/String`
@@ -135,6 +195,7 @@ called. A call runs these steps in order:
 
 A successful call returns one text block,
 `{"call_id": N, "receipt": {"seq", "hash", "prev"}, "result": <the graph's answer>, "safety_class": "..."}`.
+`N` is an integer below 2^53, so a JSON number holds it exactly.
 A refused call returns `isError: true` with
 `{"error": {"code", "message"}, "receipt": ...}`. Calls other than `estop`
 are handled one at a time, in the order they arrive.
@@ -143,22 +204,31 @@ are handled one at a time, in the order they arrive.
 
 `estop` takes an optional `reason` (cut to 200 characters). It closes the
 latch before anything else, without waiting for a call in flight; publishes
-its own frame ahead of anything queued; and returns `estopped: true` with
-`graph_acknowledged` saying whether the graph answered. While the latch is
+its own frame, `{"call_id": N, "tool": "estop", "args": {"reason": ...}}`,
+ahead of anything queued; and returns `estopped: true`, `graph_acknowledged`
+saying whether the graph answered, `call_id` (its frame's), `receipt` (its
+`intent` receipt, `{"seq", "hash", "prev"}`, `null` when it could not be
+written) and `result` (the graph's answer, `null` when none came). Its
+`intent` receipt is closed by `ok` when the graph answered, otherwise by
+`error:graph_unacknowledged`. Its description in `tools/list` names
+`estop_clear` under `limits.estop_clear: agent`; under `operator` it says an
+operator clears the latch and does not name `estop_clear`. While the latch is
 closed, `reversible` and `irreversible` calls are refused, including one
 already accepted but not yet published. A `reversible` or `irreversible`
 call whose MCP request is cancelled before it is published is never
-published. The latch is also written to `<receipts>.estop`, and a daemon
-that starts and finds that file starts with the latch closed (so does one
-that cannot tell whether the file exists).
+published. The latch is also written to `<receipts>.estop`, a file holding
+the `reason` of the `estop` that wrote it (cut to 200 characters), then a
+newline, and a daemon that starts and finds that file starts with the latch
+closed (so does one that cannot tell whether the file exists).
 
 `estop_clear` takes the same optional `reason` (at most 200 characters; any
-other argument is refused as `invalid_args`). It waits behind a call in
-flight, then:
+other argument is refused as `invalid_args`, receipted
+`error:invalid_args`). It waits behind a call in flight, then:
 
 1. refuses with `estop_overtaken`, receipted `error:estop_overtaken` with
    nothing changed, when an `estop` was called after the clear was
-   requested; otherwise appends an `intent` receipt and syncs it to disk;
+   requested (the refusal carries `estopped`, the state of the latch);
+   otherwise appends an `intent` receipt and syncs it to disk;
 2. deletes `<receipts>.estop` and opens the latch (a file that cannot be
    deleted leaves the latch closed and returns `clear_failed`, receipted
    `error:clear_failed`);
@@ -168,12 +238,16 @@ flight, then:
    graph's answer; when it was open, publishes nothing;
 4. appends `ok`; `error:graph_unacknowledged` when no answer came; or
    `error:estop_overtaken` when an `estop` closed the latch after step 2 and
-   before the frame was published, which returns the `estop_overtaken` error and leaves the
-   `estop` frame as the graph's last.
+   before the frame was published, which returns the `estop_overtaken` error
+   (carrying `estopped`, the state of the latch) and leaves the `estop` frame
+   as the graph's last.
 
-It returns `estopped` (the latch after the clear), `was_estopped`, and
-`graph_acknowledged`; the latch stays open whether or not the graph
-answered. A later `estop` closes the latch and writes the file again.
+It returns `estopped` (the latch after the clear), `was_estopped`,
+`graph_acknowledged`, `receipt` (its `intent` receipt) and, when it
+published its frame, that frame's `call_id` and the graph's answer as
+`result` (both `null` when it published nothing); the latch stays open
+whether or not the graph answered. A later `estop` closes the latch and writes
+the file again.
 `estop` closes the latch, then, inside a lock, closes it again, writes the
 file and its `intent` receipt, and queues its frame ahead of everything else,
 so a clear that follows it publishes after that frame; `estop_clear` writes
@@ -442,7 +516,7 @@ rcpd until rcpd answers, so rcpd engages its own latch too. While the ops latch 
   reaches rcpd, with error `-32001` and the message `refused: the robot's
   e-stop is engaged`;
 - `estop_clear` is refused too, with `refused: the robot's ops e-stop is
-  engaged; it clears when cerulion-remoted restarts`;
+  engaged; clear it with the clear-estop ops verb`;
 - the ops act verbs `topic-publish` and `service-call` are refused;
 - the ops verb `restart` is refused (`unavailable: the robot's e-stop is
   engaged, so restart is refused`) before it stops anything. It reads the
@@ -462,11 +536,26 @@ over the remote plane and, under `CERULION_LAN_ACCESS=open`, LAN peers. Stop
 those producers where they run.
 
 The ops latch is read when a desk's message arrives and again on the open
-connection to rcpd just before the plane sends it. A tool call already sent
-to rcpd is stopped by rcpd's own latch, which closes on an `estop` (see
-[E-stop](#e-stop)): rcpd refuses each mutating call it holds when the `estop`
-reaches it and has not yet published, and the call it is running has already
-reached the graph, which receives the e-stop frame next.
+connection to rcpd just before the plane sends it. Immediately before sending
+each Act `tools/call` to rcpd, `cerulion-remoted` evaluates the robot's active
+control lease against its monotonic clock and attaches send-time lease headers:
+when the calling desk holds the active lease, it attaches
+`x-cerulion-lease-id`, `x-cerulion-fencing-token`, and
+`x-cerulion-lease-remaining-ms`; when no lease is held in default mode, it
+attaches `x-cerulion-lease-clear-gen`; when another desk holds an active lease
+(or strict `require_lease` mode has no active holder), it attaches
+`x-cerulion-lease-blocked`. `cerulion-rcpd` enforces these headers using the
+manifest's authoritative safety class: read-only manifest tools (`SafetyClass::Read`)
+and Observe calls (`tools/list`, resources) remain permitted, while mutating
+tools check e-stop first and then refuse blocked callers (`lease_held` or
+`lease_required`), stale fencing tokens or stale clear generations
+(`stale_fencing_token`), and calls queued behind `call_lock` past
+`x-cerulion-lease-remaining-ms` (`lease_expired`) before writing an `intent`
+receipt, recording active fencing tokens in the hash-chained audit log. A tool
+call already sent to rcpd is stopped by rcpd's own latch, which closes on an
+`estop` (see [E-stop](#e-stop)): rcpd refuses each mutating call it holds when
+the `estop` reaches it and has not yet published, and the call it is running
+has already reached the graph, which receives the e-stop frame next.
 
 The `estop` that an ops `engage-estop` sends goes over the same loopback link
 and token file, on an MCP session of its own, with the `reason` `the robot's
@@ -503,27 +592,24 @@ with no line and no `DELETE`. A `cerulion-netd` stop sends SIGTERM, and sends
 SIGKILL only if `cerulion-remoted` has not exited within
 `CERULION_REMOTED_HARD_EXIT_MS` plus 500 ms.
 
-The ops latch holds while `cerulion-remoted` runs, and any exit of the daemon
-clears it: a crash, a stop or restart of `cerulion-netd` (which stops
-`cerulion-remoted` too) or a restart of the machine. After a crash,
-`cerulion-netd` starts `cerulion-remoted` again, after a wait of at least
-5 s, only while this machine still serves (a live export or
-`CERULION_NETD_LISTEN`); when it no longer serves, `cerulion rcp` cannot reach
-rcpd, so clear rcpd's latch locally (delete `<receipts>.estop` and restart
-rcpd, or call `estop_clear` from a local client under
-`limits.estop_clear: agent`). No verb reads the latch back, so
-while you need the e-stop engaged, engage it again after any reconnect or any
-restart you did not make to clear it. To clear both latches, restart
-`cerulion-remoted` on the robot, then clear rcpd's latch: `estop_clear` under
-`limits.estop_clear: agent` (after restarting the MCP server in your MCP
-client, since `cerulion rcp` exits when `cerulion-remoted` restarts), or
-deleting `<receipts>.estop` and restarting rcpd. rcpd's latch holds across
-rcpd restarts through that file. If rcpd cannot write the file, it logs an
-error and its e-stop may not survive an rcpd restart: after one, engage the
-e-stop again. While the ops
-latch is clear, `estop_clear` reaches rcpd like any other tool call. Clients
-that talk to rcpd directly, over stdio or its own HTTP listener, see only
-rcpd's latch.
+The ops latch persists to `<state_root>/remoted/estop.latch` (mode `0600`,
+written atomically with file and parent directory sync), so it holds across
+`cerulion-remoted` restarts, crashes, `cerulion-netd` restarts and machine
+reboots. If `estop.latch` is present at startup but corrupt, truncated,
+unreadable, oversized or not a regular file, `cerulion-remoted` logs a warning
+and starts with the e-stop engaged (fail closed), and syncs that engaged state
+to rcpd. To clear the ops latch, an operator or owner from a non-cloud device
+calls the `clear-estop` ops verb: `cerulion-remoted` writes an intent receipt,
+removes `estop.latch` and syncs its parent directory before clearing memory,
+cancels any pre-clear `estop` retries, and sends `estop_clear` to rcpd. If
+removing or syncing `estop.latch` fails, the e-stop stays engaged. If rcpd runs
+under `limits.estop_clear: operator`, rcpd refuses `estop_clear` and its own
+latch must still be cleared locally by deleting `<receipts>.estop` and
+restarting rcpd. rcpd's latch holds across rcpd restarts through that file. If
+rcpd cannot write the file, it logs an error and its e-stop may not survive an
+rcpd restart: after one, engage the e-stop again. While the ops latch is clear,
+`estop_clear` reaches rcpd like any other tool call. Clients that talk to rcpd
+directly, over stdio or its own HTTP listener, see only rcpd's latch.
 
 When rcpd restarts, it forgets every MCP session. The next request on a desk's
 session is answered with error `-32603` (`rcpd lost this MCP session (it

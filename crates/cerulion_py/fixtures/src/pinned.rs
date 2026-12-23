@@ -1,6 +1,6 @@
 // SPDX-License-Identifier: AGPL-3.0-only
 //! Fresh-process oracle for a Python buffer that survives node destruction.
-use super::{load_pynode, ExitCode, TransportManager};
+use super::{load_pynode, ExitCode, HarnessClock, TransportManager};
 use cerulion_core::graph::node_host_abi::{
     register_context, with_context, HostContext, HostPortSpec, HOST_API,
 };
@@ -9,7 +9,7 @@ use cerulion_core::transport::plugin_lease::{LeaseDirection, PluginWireLayout};
 use std::sync::Arc;
 
 pub(super) fn run(manager: &TransportManager, path: &str) -> Result<ExitCode, String> {
-    let mut loaded = load_pynode(manager, path, None)?;
+    let mut loaded = load_pynode(manager, path, None, HarnessClock::Real.build())?;
     // SAFETY (U01): this is the built Python fixture's checked stable export;
     // its immutable descriptors and native constructors obey the loader contract.
     let library =
@@ -47,7 +47,10 @@ pub(super) fn run(manager: &TransportManager, path: &str) -> Result<ExitCode, St
         }
     }
     let native = loaded.context.take().ok_or("missing context")?;
-    let mut environment: std::collections::HashMap<String, String> = std::env::vars().collect();
+    // Each variable whose name and value are valid UTF-8, as the runtime keeps.
+    let mut environment: std::collections::HashMap<String, String> = std::env::vars_os()
+        .filter_map(|(name, value)| Some((name.into_string().ok()?, value.into_string().ok()?)))
+        .collect();
     environment.insert(
         "CERULION_WORKSPACE".into(),
         native

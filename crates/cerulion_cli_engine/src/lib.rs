@@ -33,6 +33,11 @@ pub mod account_robots;
 // like `replay_cmd`.
 #[cfg(unix)]
 pub mod bag_cmd;
+// Which current schema hash a recording made with the earlier hash recipe maps
+// to: the table `bag play` and `bag play --resim` apply on read. Reads bags via
+// `cerulion_bag`, so `cfg(unix)` like `bag_cmd`.
+#[cfg(unix)]
+pub mod bag_hash_remap;
 // `cerulion bag migrate` — rewrite a bag whose embedded `graph.yaml`
 // carries keys the graph format no longer defines (an older bag embeds the
 // ON-DISK graph file, which could still carry a legacy `policy:` block, and
@@ -40,6 +45,10 @@ pub mod bag_cmd;
 // writer — never in place — so the module is `cfg(unix)` like `bag_cmd`.
 #[cfg(unix)]
 pub mod bag_migrate;
+// `cerulion bag slice`: extract a time- and topic-filtered slice of a bag into
+// a new finalized `.mcap` file without modifying the input.
+#[cfg(unix)]
+pub mod bag_slice;
 // Making a signal Cerulion SENDS a child actually REACH it. An ignored
 // disposition AND the blocked set both survive `execve`, so a launcher that
 // ignores or blocks SIGINT (a shell script's `cmd &`, `nohup`) would otherwise
@@ -50,9 +59,14 @@ pub(crate) mod child_signals;
 // argv + the `cerulion-connectd` sibling-binary path). The CLI stays iroh-free —
 // it spawns the resolved binary.
 pub mod connect_cmd;
+pub mod remote_shell;
 // The `cerulion rcp` verb's PURE resolution: the same robot resolution as
 // `connect`, spawning `cerulion-connectd rcp` with inherited stdio.
 pub mod rcp_cmd;
+// `cerulion rcp --sim` and `cerulion rcp bench`: where the harness folder is
+// and the launcher command line both run. The launcher is spawned with
+// inherited stdio; nothing of the harness runs in this process.
+pub mod harness_cmd;
 // The value sources behind shell tab-completion — live topic / node /
 // graph / schema / robot names for a TAB press. Every source is an INSTANT
 // LOCAL read under a hard wall-clock budget: no process is ever spawned (netd
@@ -74,13 +88,19 @@ pub mod error;
 // one surface a capture refusal's loud, numbered report has to reach.
 #[cfg(unix)]
 pub mod flashback_cmd;
+pub mod fleet;
 pub mod graph_cmd;
 pub mod graph_edit;
 pub mod graph_launch_args;
+// `cerulion graph live` / `graph fires`: a remote robot's runs and node fires.
+pub mod graph_live;
 pub mod graph_params_check;
 // The hostname-convention discovery rung (well-known robot names).
 pub mod hostname_peers;
 pub mod ipc_cleanup;
+// Resim private namespace slot allocation, locking, and cleanup sweep.
+// Shared between `replay_engine`, `ipc_cleanup`, `doctor`, and `cerulion clean`.
+pub(crate) mod resim_slots;
 // The mDNS discovery rung (pure-Rust `mdns-sd` browse — the primary rung).
 pub mod mdns_discovery;
 /// Messages as JSON or YAML text for `topic pub` and `service call`.
@@ -94,6 +114,8 @@ pub mod node_metadata;
 mod node_metadata_accumulate;
 mod node_metadata_consume;
 pub mod node_params_info;
+mod py_lint;
+mod py_modify;
 // The `cerulion pair` verb's engine: PURE eid/name resolution ladder + the
 // `cerulion-connectd pair` argv builder + robots.toml pinning (the CLI stays
 // iroh-free; the CPace ceremony lives in the spawned sibling). No `cerulion`
@@ -113,6 +135,9 @@ pub mod robot_cmd;
 // cloud AccountId (asserting the cert attests THIS machine's device key). The
 // desk half of the binding the robot side enforces via `device_index`.
 pub mod device_binding;
+// Re-registers this machine's device key before its cached certificate expires.
+#[cfg(unix)]
+pub mod device_cert_renewal;
 /// Consistent local certificate chains for automatic owner access.
 pub mod owner_certificate;
 // The peer-cache discovery rung + best-effort persist to
@@ -256,6 +281,7 @@ pub mod ros_attach_root;
 // rmw_cerulion`). Platform-independent plan building; the exec() half is
 // `#[cfg(unix)]` with a loud non-Unix stub (mirrors `bagd`'s stub).
 pub mod ros2_cmd;
+pub mod ros2_loan_check;
 // `ros2:` graph entries — spawn + supervise stock ROS 2 processes beside a
 // native graph under `cerulion graph run` (v1: spawn/supervise only, no
 // scheduling). Reuses the multi-process supervisor's `ChildGuard`.

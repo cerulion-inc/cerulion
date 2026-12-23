@@ -8,7 +8,7 @@
 # argument (a `--target`, `--offline`) is passed to `cargo tree`, which walks
 # normal and build dependencies with the features the resolver turns on.
 set -euo pipefail
-RELEASE_PACKAGES=(-p cerulion_cli -p cerulion_netd -p cerulion_connectd -p cerulion_remoted)
+RELEASE_PACKAGES=(-p cerulion_cli -p cerulion_netd -p cerulion_connectd -p cerulion_remoted -p cerulion_rcpd)
 if [ "${1:-}" = --print-packages ]; then
     echo "${RELEASE_PACKAGES[*]}"
     exit 0

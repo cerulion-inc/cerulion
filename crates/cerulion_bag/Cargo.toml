@@ -37,9 +37,13 @@ tracing = { version = "0.1.44", features = ["release_max_level_info"] }
 libc = "0.2"
 # MCAP chunk / DataEnd / Footer / attachment CRCs are CRC-32/ISO-HDLC.
 crc32fast = "1.5"
-# Reader + independent test oracle only. Uncompressed bags only, so drop the
-# heavy zstd/lz4 C toolchains from the default feature set.
-mcap = { version = "0.25", default-features = false }
+# Reader + independent test oracle. Enable `zstd` so `LinearReader` and
+# `MessageStream` decode Zstd-compressed chunks alongside uncompressed bags.
+mcap = { version = "0.25", default-features = false, features = ["zstd"] }
+# Deterministic single-threaded Zstd chunk compression and bounded chunk
+# decompression. Matches the exact 0.13 line `mcap` 0.25 depends on so
+# Cargo resolves a single `zstd`/`zstd-safe`/`zstd-sys` version.
+zstd = "0.13"
 # Memory fix: memory-map the bag on read so recorded payloads are served
 # as borrowed page-cache slices (kernel-evictable) instead of a full `fs::read`
 # heap copy — replay peak RSS becomes O(frame count) not O(bag size). memmap2 is

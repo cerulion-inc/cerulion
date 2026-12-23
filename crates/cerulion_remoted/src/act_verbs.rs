@@ -53,26 +53,32 @@
 //! [`cerulion_msgio::text::VerbError::to_classed`]), from which a desk
 //! recovers the CLI exit code.
 
+use std::collections::BTreeSet;
 use std::path::PathBuf;
 use std::sync::atomic::AtomicBool;
 use std::sync::Arc;
 use std::time::{Duration, Instant};
 
 use cerud::lease::EstopState;
+use cerud::transport::CallerIdentity;
 use cerud::verbs::VerbHandler;
 use cerud::{CerudError, CerudResult};
-use cerulion_msgio::text::{frame_to_json, qualified_type_name, InterfaceKind, VerbError};
+use cerulion_core::wire::{MaxSliceLen, WireHeader};
+use cerulion_core::{Clock, FullQueueSend, RealClock, ReinjectOutcome, TransportManager};
+use cerulion_msgio::text::{
+    frame_to_json, message_frame, qualified_type_name, InterfaceKind, VerbError,
+};
 use cerulion_msgio::{publish, service, snapshot};
 use serde_json::{json, Value};
 
 use crate::estop_lease::EstopLease;
 
 /// Register the four act verbs in `verbs`; `topic-publish` and
-/// `service-call` check the e-stop on `lease`, the robot's one shared control
-/// lease and the count of the engages that wait for its lock. Every daemon ops
-/// constructor registers them through this function, with a clone of the
-/// `EstopLease` its `engage-estop` verb engages through; a library host
-/// registers refusals under the same names instead.
+/// `service-call` check the e-stop and control lease on `lease`, the robot's
+/// one shared control lease and the count of the engages that wait for its
+/// lock. Every daemon ops constructor registers them through this function,
+/// with a clone of the `EstopLease` its `engage-estop` verb engages through; a
+/// library host registers refusals under the same names instead.
 pub fn register(verbs: &mut cerud::verbs::VerbRegistry, lease: EstopLease) {
     verbs
         .register(Box::new(TopicPublishVerb::new(lease.clone())))
@@ -189,6 +195,28 @@ fn str_arg<'a>(args: &'a Value, key: &str) -> CerudResult<&'a str> {
         .ok_or_else(|| usage(format!("missing string argument `{key}`")))
 }
 
+fn optional_fencing_token(args: &Value) -> CerudResult<Option<u64>> {
+    match args.get("fencing_token") {
+        None | Some(Value::Null) => Ok(None),
+        Some(v) => v
+            .as_u64()
+            .filter(|t| *t >= 1)
+            .map(Some)
+            .ok_or_else(|| usage("`fencing_token` must be an integer >= 1".to_string())),
+    }
+}
+
+fn optional_lease_id(args: &Value) -> CerudResult<Option<&str>> {
+    match args.get("lease_id") {
+        None | Some(Value::Null) => Ok(None),
+        Some(v) => v
+            .as_str()
+            .filter(|s| !s.is_empty())
+            .map(Some)
+            .ok_or_else(|| usage("`lease_id` must be a non-empty string".to_string())),
+    }
+}
+
 /// A message argument: a JSON object (used as JSON text) or a string of
 /// JSON or YAML, at most [`MAX_MESSAGE_TEXT_BYTES`] long; absent is `{}`.
 fn text_arg(args: &Value, key: &str) -> CerudResult<String> {
@@ -253,39 +281,60 @@ impl Drop for SetOnDrop<'_> {
     }
 }
 
-/// Why [`watched`] cleared the running flag.
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+/// Why [`watched`] or [`send_unless_blocked`] stopped an act verb.
+#[derive(Debug, Clone, PartialEq, Eq)]
 enum Stop {
     /// The e-stop latch engaged.
     Estop,
+    /// The caller's control lease was preempted or expired mid-operation.
+    LeaseLost,
+    /// Another operator acquired an exclusive control lease mid-operation.
+    LeaseHeld {
+        held_by: String,
+        role: &'static str,
+        fencing_token: u64,
+    },
+    /// Strict `require_lease` mode became active with no lease held.
+    LeaseRequired,
+    /// The embedded host runtime is shutting down.
+    Shutdown,
     /// The deadline passed.
     Deadline,
 }
 
 /// Run `op` with a running flag that a watcher thread clears when, given
-/// one, `deadline` passes or the e-stop on `lease` engages, checked every
-/// [`ESTOP_POLL`] in that order. The watcher reads the clock first and the
-/// e-stop through [`estop_reads_engaged`], which does not wait for the
-/// lease's lock, so a deadline stop never waits on the lease. The watcher
-/// ends with `op`. Returns what `op` returned and why the flag was cleared,
-/// if it was. With the e-stop engaged or an engage counted when this is
-/// called, `op` runs with the flag already cleared and no watcher.
-fn watched<R>(
+/// one, `deadline` passes, `shutdown` is set, or the e-stop on `lease` engages,
+/// checked every [`ESTOP_POLL`] in that order.
+fn watched_with_shutdown<R>(
     lease: &EstopLease,
     verb: &'static str,
     deadline: Option<Instant>,
+    shutdown: Option<&Arc<AtomicBool>>,
     op: impl FnOnce(&AtomicBool) -> R,
 ) -> (R, Option<Stop>) {
+    if shutdown.is_some_and(|flag| flag.load(std::sync::atomic::Ordering::Relaxed)) {
+        return (op(&AtomicBool::new(false)), Some(Stop::Shutdown));
+    }
     if refuse_under_estop(lease, verb).is_err() {
         return (op(&AtomicBool::new(false)), Some(Stop::Estop));
     }
     let running = Arc::new(AtomicBool::new(true));
     let done = Arc::new(AtomicBool::new(false));
     let watcher = {
-        let (running, done, lease) = (running.clone(), done.clone(), lease.clone());
+        let (running, done, lease, shutdown) = (
+            running.clone(),
+            done.clone(),
+            lease.clone(),
+            shutdown.cloned(),
+        );
         std::thread::spawn(move || {
             while !done.load(std::sync::atomic::Ordering::Relaxed) {
-                let stop = if deadline.is_some_and(|at| Instant::now() >= at) {
+                let stop = if shutdown
+                    .as_ref()
+                    .is_some_and(|flag| flag.load(std::sync::atomic::Ordering::Relaxed))
+                {
+                    Some(Stop::Shutdown)
+                } else if deadline.is_some_and(|at| Instant::now() >= at) {
                     Some(Stop::Deadline)
                 } else if estop_reads_engaged(&lease) {
                     Some(Stop::Estop)
@@ -296,7 +345,7 @@ fn watched<R>(
                     running.store(false, std::sync::atomic::Ordering::Relaxed);
                     return stop;
                 }
-                std::thread::sleep(ESTOP_POLL); // ALLOW: e-stop watch for one act verb, ends with it
+                std::thread::sleep(ESTOP_POLL); // ALLOW: e-stop/shutdown watch for one act verb, ends with it
             }
             None
         })
@@ -307,6 +356,15 @@ fn watched<R>(
     };
     let stop = watcher.join().unwrap_or(Some(Stop::Estop));
     (out, stop)
+}
+
+fn watched<R>(
+    lease: &EstopLease,
+    verb: &'static str,
+    deadline: Option<Instant>,
+    op: impl FnOnce(&AtomicBool) -> R,
+) -> (R, Option<Stop>) {
+    watched_with_shutdown(lease, verb, deadline, None, op)
 }
 
 /// The e-stop on `lease` read without waiting for its lock: true when an
@@ -343,62 +401,241 @@ pub(crate) fn estop_refusal(verb: &str) -> CerudError {
     )))
 }
 
+/// Outcome of [`send_unless_blocked`]: either `send` ran, or e-stop / control
+/// lease blocked it under the shared lease lock.
+#[derive(Debug, Clone, PartialEq, Eq)]
+enum SendGateOutcome {
+    Sent,
+    Estop,
+    LeaseLost,
+    LeaseHeld {
+        held_by: String,
+        role: &'static str,
+        fencing_token: u64,
+    },
+    LeaseRequired,
+}
+
 /// Run `send` while holding `lease`'s lock, if under that lock its e-stop
-/// latch reads clear and no engage is counted; true when `send` ran. The
-/// latch read and `send` share the one lock, so an e-stop engaged before the
-/// lock is taken keeps `send` from running. An engage counts itself in
-/// before it waits for the lock ([`EstopLease::engage`]), so once it waits,
-/// every later call here sends nothing and the engage waits for at most the
-/// `send` that holds the lock. Each `send` is one frame or request publish
-/// through a publisher built with [`cerulion_core::FullQueueSend::Discard`],
-/// which skips a subscriber whose queue is full instead of waiting on it.
-fn send_unless_estop(lease: &EstopLease, send: &mut dyn FnMut()) -> bool {
+/// latch reads clear, no engage is counted, and the caller is permitted under
+/// the live control lease at `lease.mono_now_ns()` (re-checking active holder
+/// even when admission started unleased so a newly granted exclusive lease
+/// stops competing multi-frame or waiting sends immediately).
+fn send_unless_blocked(
+    lease: &EstopLease,
+    caller_id: Option<&str>,
+    admitted_token: Option<u64>,
+    send: &mut dyn FnMut(),
+) -> SendGateOutcome {
     match lease.lock() {
-        Ok(latch) if matches!(latch.estop(), EstopState::Clear) && !lease.engage_pending() => {
+        Ok(mut latch) => {
+            if !matches!(latch.estop(), EstopState::Clear) || lease.engage_pending() {
+                return SendGateOutcome::Estop;
+            }
+            let mono_now = lease.mono_now_ns();
+            let _ = latch.poll_deadman(mono_now);
+            match admitted_token {
+                Some(token) => {
+                    let Some(session) = caller_id else {
+                        return SendGateOutcome::LeaseLost;
+                    };
+                    if latch
+                        .validate_fencing_token(session, token, mono_now)
+                        .is_err()
+                    {
+                        return SendGateOutcome::LeaseLost;
+                    }
+                }
+                None => match latch.active_holder(mono_now) {
+                    Some(holder) => {
+                        if caller_id != Some(holder.session.as_str()) {
+                            return SendGateOutcome::LeaseHeld {
+                                held_by: holder.session.clone(),
+                                role: holder.role.as_str(),
+                                fencing_token: holder.fencing_token,
+                            };
+                        }
+                    }
+                    None if lease.require_lease() => {
+                        return SendGateOutcome::LeaseRequired;
+                    }
+                    None => {}
+                },
+            }
             send();
-            true
+            SendGateOutcome::Sent
         }
-        _ => false,
+        Err(_) => SendGateOutcome::Estop,
     }
 }
 
+#[cfg(test)]
+fn send_unless_estop(lease: &EstopLease, send: &mut dyn FnMut()) -> bool {
+    send_unless_blocked(lease, None, None, send) == SendGateOutcome::Sent
+}
+
+/// How old a single-shot `topic-publish` request may be when its frame is
+/// sent: the 300 ms deadman of the robot's teleop safety gate
+/// (`temi_safety_gate::DEADMAN_TIMEOUT`), which judges a command's age from
+/// its wire stamp. A single-shot frame is stamped with its request's
+/// [`Admission`], so the gate counts the time the request spent here, and a
+/// request older than this at its send is refused instead of sent. The gate
+/// applies its own check when it reads the frame.
+const SINGLE_SHOT_MAX_AGE: Duration = Duration::from_millis(300);
+
+/// A single-shot request's admission: the transport clock's reading when the
+/// verb took the request, which becomes its frame's wire stamp, and how old
+/// the request may get before that frame is sent ([`SINGLE_SHOT_MAX_AGE`]
+/// outside tests). The production transport clock ([`RealClock`]) is a
+/// monotonic uptime clock, so the stamp is never the 0 the gate drops as
+/// unstamped, and it is never ahead of a later reading of the same clock.
+#[derive(Debug, Clone, Copy)]
+struct Admission {
+    stamp_ns: u64,
+    max_age: Duration,
+}
+
+impl Admission {
+    /// The request's age when the same clock reads `now_ns`, if it is older
+    /// than `max_age`. Exactly `max_age` is still in time, as it is for the
+    /// safety gate; a reading behind the stamp is age zero.
+    fn expired(self, now_ns: u64) -> Option<Duration> {
+        let age = Duration::from_nanos(now_ns.saturating_sub(self.stamp_ns));
+        (age > self.max_age).then_some(age)
+    }
+}
+
+/// The process transport's clock: its own once it runs, and before then the
+/// [`RealClock`] that [`TransportManager::get_or_init`] starts it with, so a
+/// reading taken before it starts is on the clock that stamps its frames.
+fn process_transport_now_ns() -> u64 {
+    match TransportManager::get() {
+        Ok(manager) => manager.clock().now_ns(),
+        Err(_) => RealClock.now_ns(),
+    }
+}
+
+/// Minimum slice capacity for cached embedded injectors so routine teleop
+/// payloads share one publisher slot without churn.
+const CACHED_INJECTOR_MIN_SLICE_LEN: u32 = 4096;
+
+/// Cached shared [`cerulion_core::transport::network::IngressInjector`] for one
+/// canonical topic on an injected [`TransportManager`].
+struct CachedInjector {
+    schema_hash: u64,
+    max_slice_len: u32,
+    injector: cerulion_core::transport::network::IngressInjector,
+    sequence: std::sync::atomic::AtomicU32,
+}
+
+type SharedInjectorSlot = Arc<std::sync::Mutex<Option<CachedInjector>>>;
+type SharedInjectorCache = std::sync::Mutex<std::collections::HashMap<String, SharedInjectorSlot>>;
+
 /// `topic-publish`: publish frames of one message on a local topic. Refused
-/// while the e-stop is engaged; each frame goes out only with the latch read
-/// clear and no engage counted under the lease's lock at its send, so an
-/// e-stop engaged mid-publish stops it before the next frame. The frame's
-/// send holds that lock and cannot wait on a full queue: its publisher is
-/// built with [`cerulion_core::FullQueueSend::Discard`] and skips a
-/// subscriber whose queue is full. An engage counted before it waits for
-/// the lock stops the publish at its next frame, so the engage waits for at
-/// most the one send in flight. The result's `skipped` counts the skipped
-/// deliveries and its `line` says so, as does the error of a publish the
-/// e-stop stopped.
+/// while the e-stop is engaged or while another operator holds the active
+/// control lease; each frame goes out only with the latch read clear, no
+/// engage counted, and the live control lease re-checked under the lease's
+/// lock at its send.
 pub struct TopicPublishVerb {
     lease: EstopLease,
+    allowed_topics: Option<BTreeSet<String>>,
+    single_shot_only: bool,
+    single_shot_max_age: Duration,
+    transport: Option<Arc<TransportManager>>,
+    injectors: SharedInjectorCache,
+    shutdown: Option<Arc<AtomicBool>>,
 }
 
 impl TopicPublishVerb {
-    /// The verb, checking the e-stop on `lease`. An `Arc<Mutex<ControlLease>>`
-    /// becomes an [`EstopLease`] with a count of its own.
+    /// The verb, checking the e-stop and control lease on `lease`. An
+    /// `Arc<Mutex<ControlLease>>` becomes an [`EstopLease`] with a count of
+    /// its own.
     pub fn new(lease: impl Into<EstopLease>) -> Self {
         Self {
             lease: lease.into(),
+            allowed_topics: None,
+            single_shot_only: false,
+            single_shot_max_age: SINGLE_SHOT_MAX_AGE,
+            transport: None,
+            injectors: std::sync::Mutex::new(std::collections::HashMap::new()),
+            shutdown: None,
         }
     }
-}
 
-impl VerbHandler for TopicPublishVerb {
-    fn name(&self) -> &'static str {
-        TOPIC_PUBLISH
+    /// Restrict `topic-publish` to canonical topics in `allowed_topics`.
+    pub(crate) fn with_allowed_topics(mut self, allowed_topics: BTreeSet<String>) -> Self {
+        self.allowed_topics = Some(allowed_topics);
+        self
     }
 
-    fn is_mutating(&self) -> bool {
-        true
+    /// Reject server-side repeat loops (`times > 1`) so every teleop heartbeat
+    /// requires a fresh request from a connected desk. Each frame is stamped
+    /// with its request's admission time on the transport clock, and a request
+    /// still unsent after the verb's single-shot window ([`SINGLE_SHOT_MAX_AGE`]
+    /// outside tests) is refused with nothing published. Without an injected transport the verb publishes on
+    /// the process transport the same way.
+    pub(crate) fn with_single_shot_only(mut self) -> Self {
+        self.single_shot_only = true;
+        self
     }
 
-    fn execute(&self, args: &Value) -> CerudResult<Value> {
+    /// Give single-shot requests `max_age` instead of [`SINGLE_SHOT_MAX_AGE`],
+    /// for tests whose subject is not the window, so a loaded run cannot
+    /// expire their requests.
+    #[cfg(test)]
+    fn with_single_shot_max_age(mut self, max_age: Duration) -> Self {
+        self.single_shot_max_age = max_age;
+        self
+    }
+
+    /// Publish through an injected [`TransportManager`] instead of the process
+    /// singleton (used by embedded hosts running `local-transport`).
+    pub(crate) fn with_transport(mut self, transport: Arc<TransportManager>) -> Self {
+        self.transport = Some(transport);
+        self
+    }
+
+    /// Abort in-flight waits and repeated publishes when `shutdown` is set.
+    pub(crate) fn with_shutdown_flag(mut self, shutdown: Arc<AtomicBool>) -> Self {
+        self.shutdown = Some(shutdown);
+        self
+    }
+
+    fn execute_inner(&self, caller_id: Option<&str>, args: &Value) -> CerudResult<Value> {
+        // A single-shot request's admission, read on the clock that stamps its
+        // frame before anything else runs: its age counts from here.
+        let admission = self.single_shot_only.then(|| Admission {
+            stamp_ns: match &self.transport {
+                Some(manager) => manager.clock().now_ns(),
+                None => process_transport_now_ns(),
+            },
+            max_age: self.single_shot_max_age,
+        });
         refuse_under_estop(&self.lease, TOPIC_PUBLISH)?;
+        let provided_token = optional_fencing_token(args)?;
+        let provided_lease_id = optional_lease_id(args)?;
+        let admitted_lease = self
+            .lease
+            .check_control_lease(
+                caller_id,
+                provided_token,
+                provided_lease_id,
+                self.lease.mono_now_ns(),
+            )
+            .map_err(CerudError::Lease)?;
         let topic = str_arg(args, "topic")?;
+        if let Some(allowed) = &self.allowed_topics {
+            let canonical = if topic.starts_with('/') {
+                topic.to_string()
+            } else {
+                format!("/{topic}")
+            };
+            if !allowed.contains(&canonical) {
+                return Err(verb_error(VerbError::Unavailable(format!(
+                    "topic '{topic}' is not in the embedded teleop publish allowlist"
+                ))));
+            }
+        }
         let type_arg = str_arg(args, "type")?;
         let message = text_arg(args, "message")?;
         let times = match args.get("times") {
@@ -408,6 +645,13 @@ impl VerbHandler for TopicPublishVerb {
                 .filter(|n| *n >= 1)
                 .ok_or_else(|| usage("`times` must be an integer of at least 1".to_string()))?,
         };
+        if self.single_shot_only && times > 1 {
+            return Err(usage(
+                "embedded teleop requires single-shot publishes (`times` must be 1); send a fresh \
+                 request for each heartbeat"
+                    .to_string(),
+            ));
+        }
         let rate_hz = match args.get("rate_hz") {
             None | Some(Value::Null) => None,
             Some(v) => Some(
@@ -438,35 +682,162 @@ impl VerbHandler for TopicPublishVerb {
                  in the {SCHEMAS_DIR_ENV} store"
             )));
         }
-        servable(topic)?;
-        let _remote_lease = remote_lease(topic)?;
-        let req = publish::PubRequest {
-            topic,
-            message: &message,
-            times,
-            rate_hz,
-            wait_subscribers: wait,
-        };
-        // The publish loop polls the running flag in the subscriber wait,
-        // between frames and in the linger, and sends each frame through
-        // send_unless_estop.
-        let deadline = Instant::now() + PUBLISH_DEADLINE;
-        let mut estop_at_send = false;
-        let (report, stop) = watched(&self.lease, TOPIC_PUBLISH, Some(deadline), |running| {
-            publish::publish_message_gated(
-                &req,
-                &walker,
-                &name,
-                running,
-                |_| (),
-                |send| estop_at_send = !send_unless_estop(&self.lease, send),
-            )
-        });
-        let stop = if estop_at_send {
-            Some(Stop::Estop)
+        let canonical_topic = if topic.starts_with('/') {
+            topic.to_string()
         } else {
-            stop
+            format!("/{topic}")
         };
+        let admitted_token = admitted_lease.as_ref().map(|(_, token)| *token);
+        // A single-shot request always publishes through `publish_on_manager`,
+        // on the process transport when none is injected, so its frame keeps
+        // its admission age and expires from it.
+        let process_transport;
+        let manager = match &self.transport {
+            Some(manager) => Some(manager),
+            None if self.single_shot_only => {
+                process_transport = cerulion_core::TransportManager::get_or_init()
+                    .map_err(|error| verb_error(VerbError::Unavailable(error.to_string())))?;
+                Some(&process_transport)
+            }
+            None => None,
+        };
+        let deadline = Instant::now() + PUBLISH_DEADLINE;
+        let mut send_stop: Option<Stop> = None;
+        let (report, stop) = if let Some(manager) = manager {
+            crate::wire::wire_servable(
+                manager,
+                &canonical_topic,
+                cerulion_core::transport::TeardownWait::Bounded,
+            )
+            .map_err(|refusal| {
+                let message = refusal.message(topic);
+                match refusal {
+                    crate::wire::SourceRefusal::Reserved => verb_error(VerbError::Usage(message)),
+                    crate::wire::SourceRefusal::Mirror
+                    | crate::wire::SourceRefusal::MarkerUnavailable(_)
+                    | crate::wire::SourceRefusal::Excluded(_) => {
+                        verb_error(VerbError::Unavailable(message))
+                    }
+                }
+            })?;
+            let _remote_lease = manager
+                .acquire_remote_topic_lease(&canonical_topic)
+                .map_err(|error| verb_error(VerbError::Unavailable(error.to_string())))?;
+            watched_with_shutdown(
+                &self.lease,
+                TOPIC_PUBLISH,
+                Some(deadline),
+                self.shutdown.as_ref(),
+                |running| {
+                    publish_on_manager(
+                        manager,
+                        &self.injectors,
+                        &canonical_topic,
+                        &message,
+                        times,
+                        period,
+                        wait,
+                        &walker,
+                        &name,
+                        admission,
+                        running,
+                        |send| match send_unless_blocked(
+                            &self.lease,
+                            caller_id,
+                            admitted_token,
+                            send,
+                        ) {
+                            SendGateOutcome::Sent => {}
+                            SendGateOutcome::Estop => {
+                                running.store(false, std::sync::atomic::Ordering::Relaxed);
+                                send_stop = Some(Stop::Estop);
+                            }
+                            SendGateOutcome::LeaseLost => {
+                                running.store(false, std::sync::atomic::Ordering::Relaxed);
+                                send_stop = Some(Stop::LeaseLost);
+                            }
+                            SendGateOutcome::LeaseHeld {
+                                held_by,
+                                role,
+                                fencing_token,
+                            } => {
+                                running.store(false, std::sync::atomic::Ordering::Relaxed);
+                                send_stop = Some(Stop::LeaseHeld {
+                                    held_by,
+                                    role,
+                                    fencing_token,
+                                });
+                            }
+                            SendGateOutcome::LeaseRequired => {
+                                running.store(false, std::sync::atomic::Ordering::Relaxed);
+                                send_stop = Some(Stop::LeaseRequired);
+                            }
+                        },
+                    )
+                },
+            )
+        } else {
+            servable(topic)?;
+            let _remote_lease = remote_lease(topic)?;
+            let req = publish::PubRequest {
+                topic,
+                message: &message,
+                times,
+                rate_hz,
+                wait_subscribers: wait,
+            };
+            // The publish loop polls the running flag in the subscriber wait,
+            // between frames and in the linger, and sends each frame through
+            // send_unless_blocked.
+            watched_with_shutdown(
+                &self.lease,
+                TOPIC_PUBLISH,
+                Some(deadline),
+                self.shutdown.as_ref(),
+                |running| {
+                    publish::publish_message_gated(
+                        &req,
+                        &walker,
+                        &name,
+                        running,
+                        |_| (),
+                        |send| match send_unless_blocked(
+                            &self.lease,
+                            caller_id,
+                            admitted_token,
+                            send,
+                        ) {
+                            SendGateOutcome::Sent => {}
+                            SendGateOutcome::Estop => {
+                                running.store(false, std::sync::atomic::Ordering::Relaxed);
+                                send_stop = Some(Stop::Estop);
+                            }
+                            SendGateOutcome::LeaseLost => {
+                                running.store(false, std::sync::atomic::Ordering::Relaxed);
+                                send_stop = Some(Stop::LeaseLost);
+                            }
+                            SendGateOutcome::LeaseHeld {
+                                held_by,
+                                role,
+                                fencing_token,
+                            } => {
+                                running.store(false, std::sync::atomic::Ordering::Relaxed);
+                                send_stop = Some(Stop::LeaseHeld {
+                                    held_by,
+                                    role,
+                                    fencing_token,
+                                });
+                            }
+                            SendGateOutcome::LeaseRequired => {
+                                running.store(false, std::sync::atomic::Ordering::Relaxed);
+                                send_stop = Some(Stop::LeaseRequired);
+                            }
+                        },
+                    )
+                },
+            )
+        };
+        let stop = send_stop.or(stop);
         let sent = report.as_ref().map_or(0, |r| r.frames);
         let skipped = report
             .as_ref()
@@ -478,6 +849,32 @@ impl VerbHandler for TopicPublishVerb {
             Some(Stop::Estop) => {
                 return Err(verb_error(VerbError::Unavailable(format!(
                     "the robot's e-stop engaged after {sent} of {times} frames{skipped}"
+                ))))
+            }
+            Some(Stop::LeaseLost) => {
+                return Err(CerudError::Lease(format!(
+                    "stale_fencing_token: control lease was preempted or expired after {sent} of \
+                     {times} frames{skipped}"
+                )))
+            }
+            Some(Stop::LeaseHeld {
+                held_by,
+                role,
+                fencing_token,
+            }) => {
+                return Err(CerudError::Lease(format!(
+                    "lease_held: control lease acquired by '{held_by}' (role {role}, \
+                     fencing_token {fencing_token}) after {sent} of {times} frames{skipped}"
+                )))
+            }
+            Some(Stop::LeaseRequired) => {
+                return Err(CerudError::Lease(format!(
+                    "lease_required: control lease required after {sent} of {times} frames{skipped}"
+                )))
+            }
+            Some(Stop::Shutdown) => {
+                return Err(verb_error(VerbError::Unavailable(format!(
+                    "the embedded host is shutting down after {sent} of {times} frames{skipped}"
                 ))))
             }
             Some(Stop::Deadline) => {
@@ -501,32 +898,283 @@ impl VerbHandler for TopicPublishVerb {
     }
 }
 
-/// `service-call`: call a service on this robot once. Refused while the
-/// e-stop is engaged; the request goes out only with the latch read clear
-/// and no engage counted under the lease's lock at the send, and an e-stop
-/// engaged during the server or response wait ends the call as unavailable.
-/// The send holds that lock and cannot wait on a full queue: the client's
-/// request publisher is built with [`cerulion_core::FullQueueSend::Discard`]
-/// and skips a server whose request queue is full, so engaging the e-stop
-/// waits for at most the one send. A request that no server's queue took
-/// fails as unavailable naming the full request queue.
-pub struct ServiceCallVerb {
-    lease: EstopLease,
+fn injector_slot_for(cache: &SharedInjectorCache, topic: &str) -> SharedInjectorSlot {
+    let mut map = cache.lock().unwrap_or_else(|e| e.into_inner());
+    Arc::clone(
+        map.entry(topic.to_string())
+            .or_insert_with(|| Arc::new(std::sync::Mutex::new(None))),
+    )
 }
 
-impl ServiceCallVerb {
-    /// The verb, checking the e-stop on `lease`. An `Arc<Mutex<ControlLease>>`
-    /// becomes an [`EstopLease`] with a count of its own.
-    pub fn new(lease: impl Into<EstopLease>) -> Self {
-        Self {
-            lease: lease.into(),
+/// Maximum number of times `publish_on_manager` retries a single frame when
+/// `slot_lock` is contended or replaced by an overlapping publish of another
+/// type or larger size between pre-send preparation and the non-blocking send
+/// check. Guards against livelock under continuous mixed-type contention.
+const MAX_SLOT_RETRY_ATTEMPTS: usize = 128;
+
+fn ensure_cached_injector(
+    slot_lock: &SharedInjectorSlot,
+    manager: &TransportManager,
+    topic: &str,
+    schema_hash: u64,
+    required_len: u32,
+) -> Result<(), VerbError> {
+    let mut guard = slot_lock.lock().unwrap_or_else(|e| e.into_inner());
+    let matches = guard.as_ref().is_some_and(|cached| {
+        cached.schema_hash == schema_hash && cached.max_slice_len >= required_len
+    });
+    if !matches {
+        // Drop any incompatible or smaller cached injector BEFORE opening the
+        // replacement so at most one cached publisher slot is ever held per topic.
+        let prior_seq = guard.take().map_or(0, |old| {
+            if old.schema_hash == schema_hash {
+                old.sequence.load(std::sync::atomic::Ordering::Relaxed)
+            } else {
+                0
+            }
+        });
+        let target_len = required_len.max(CACHED_INJECTOR_MIN_SLICE_LEN);
+        let slot = MaxSliceLen::try_new(target_len).ok_or_else(|| {
+            VerbError::Encode(format!(
+                "a {target_len}-byte frame passes the u32 size field"
+            ))
+        })?;
+        let injector = manager
+            .create_ingress_injector_with(topic, schema_hash, slot, FullQueueSend::Discard)
+            .map_err(VerbError::from)?;
+        *guard = Some(CachedInjector {
+            schema_hash,
+            max_slice_len: target_len,
+            injector,
+            sequence: std::sync::atomic::AtomicU32::new(prior_seq),
+        });
+    }
+    Ok(())
+}
+
+/// Publish frames on an injected [`TransportManager`] (for embedded hosts
+/// running `local-transport` without a process-wide singleton), reusing one
+/// cached [`cerulion_core::transport::network::IngressInjector`] per topic
+/// and applying the same e-stop / lease `send_gate` per frame.
+///
+/// `admission` is a single-shot request's [`Admission`], on `manager`'s
+/// clock. With it, the subscriber wait ends once the request is older than
+/// its `max_age`, the frame is stamped with the admission stamp instead of
+/// its send time, and a request older than `max_age` when its frame is about
+/// to go out (checked under `send_gate`, so slot retries count) is refused
+/// unsent.
+#[allow(clippy::too_many_arguments)]
+fn publish_on_manager(
+    manager: &TransportManager,
+    injectors: &SharedInjectorCache,
+    topic: &str,
+    message: &str,
+    times: u64,
+    period: Duration,
+    wait_subscribers: Duration,
+    walker: &cerulion_core::codegen::FrameWalker,
+    name: &str,
+    admission: Option<Admission>,
+    running: &AtomicBool,
+    mut send_gate: impl FnMut(&mut dyn FnMut()),
+) -> Result<publish::PubReport, VerbError> {
+    let mut frame = message_frame(walker, name, message, 0)?;
+    let mut header = WireHeader::read_from_buf(&frame)
+        .ok_or_else(|| VerbError::Encode("the encoded frame has no header".to_string()))?;
+    let required_len = u32::try_from(frame.len()).map_err(|_| {
+        VerbError::Encode(format!(
+            "a {}-byte frame passes the u32 size field",
+            frame.len()
+        ))
+    })?;
+    if MaxSliceLen::try_new(required_len).is_none() {
+        return Err(VerbError::Encode(format!(
+            "a {}-byte frame passes the u32 size field",
+            frame.len()
+        )));
+    }
+
+    let slot_lock = injector_slot_for(injectors, topic);
+    ensure_cached_injector(&slot_lock, manager, topic, header.schema_hash, required_len)?;
+
+    // Honor `wait_subscribers_s` with the same bounded, cancellable wait as
+    // `cerulion_msgio::publish::publish_message_gated`, without holding the
+    // injector lock across sleeps.
+    if !wait_subscribers.is_zero() {
+        let wait_until = Instant::now() + wait_subscribers;
+        while running.load(std::sync::atomic::Ordering::Relaxed) && Instant::now() < wait_until {
+            if admission
+                .is_some_and(|admitted| admitted.expired(manager.clock().now_ns()).is_some())
+            {
+                break;
+            }
+            let count = {
+                let guard = slot_lock.lock().unwrap_or_else(|e| e.into_inner());
+                guard
+                    .as_ref()
+                    .and_then(|cached| cached.injector.subscriber_count())
+                    .unwrap_or(0)
+            };
+            if count > 0 {
+                break;
+            }
+            let remaining = wait_until.saturating_duration_since(Instant::now());
+            std::thread::sleep(remaining.min(ESTOP_POLL)); // ALLOW: bounded subscriber wait in embedded act verb
         }
     }
+
+    let mut frames = 0u64;
+    let mut subscribers = 0usize;
+    let mut skipped = 0u64;
+    let mut next = Instant::now();
+    while frames < times && running.load(std::sync::atomic::Ordering::Relaxed) {
+        if frames > 0 {
+            next += period;
+            while Instant::now() < next {
+                if !running.load(std::sync::atomic::Ordering::Relaxed) {
+                    break;
+                }
+                let remaining = next.saturating_duration_since(Instant::now());
+                std::thread::sleep(remaining.min(ESTOP_POLL)); // ALLOW: bounded inter-frame wait in act verb
+            }
+            if !running.load(std::sync::atomic::Ordering::Relaxed) {
+                break;
+            }
+        }
+        enum GateSendOutcome {
+            Sent(ReinjectOutcome, usize),
+            Retry,
+            Expired {
+                age: Duration,
+                max_age: Duration,
+                attached: usize,
+            },
+        }
+
+        let mut slot_retries = 0usize;
+        let sent = loop {
+            if !running.load(std::sync::atomic::Ordering::Relaxed) {
+                break None;
+            }
+            // Prepare any missing/incompatible/undersized injector OUTSIDE
+            // `send_gate` so `self.lease` (the e-stop lock) is never held while
+            // waiting on `slot_lock` or opening/creating shared-memory services.
+            ensure_cached_injector(&slot_lock, manager, topic, header.schema_hash, required_len)?;
+
+            let mut outcome = None;
+            send_gate(&mut || {
+                // Lock order is strictly `self.lease` (held by `send_gate`) -> `slot_lock`.
+                // Use non-blocking `try_lock` ONLY and never create/open services
+                // here so `engage-estop` is never delayed by injector contention
+                // or setup.
+                let guard = match slot_lock.try_lock() {
+                    Ok(guard) => guard,
+                    Err(std::sync::TryLockError::Poisoned(poisoned)) => poisoned.into_inner(),
+                    Err(std::sync::TryLockError::WouldBlock) => {
+                        outcome = Some(GateSendOutcome::Retry);
+                        return;
+                    }
+                };
+                match guard.as_ref() {
+                    Some(cached)
+                        if cached.schema_hash == header.schema_hash
+                            && cached.max_slice_len >= required_len =>
+                    {
+                        let now_ns = manager.clock().now_ns();
+                        if let Some(admitted) = admission {
+                            if let Some(age) = admitted.expired(now_ns) {
+                                outcome = Some(GateSendOutcome::Expired {
+                                    age,
+                                    max_age: admitted.max_age,
+                                    attached: cached.injector.subscriber_count().unwrap_or(0),
+                                });
+                                return;
+                            }
+                        }
+                        header.sequence = cached
+                            .sequence
+                            .fetch_add(1, std::sync::atomic::Ordering::Relaxed)
+                            .wrapping_add(1);
+                        header.timestamp_ns =
+                            admission.map_or(now_ns, |admitted| admitted.stamp_ns);
+                        header.write_to_buf(&mut frame[..WireHeader::SIZE]);
+                        let before = cached.injector.subscriber_count().unwrap_or(0);
+                        let reinject = cached.injector.reinject_raw(&frame);
+                        let after = cached.injector.subscriber_count().unwrap_or(0);
+                        outcome = Some(GateSendOutcome::Sent(reinject, before.min(after)));
+                    }
+                    _ => {
+                        outcome = Some(GateSendOutcome::Retry);
+                    }
+                }
+            });
+
+            match outcome {
+                None => break None,
+                Some(GateSendOutcome::Sent(reinject, attached)) => {
+                    break Some((reinject, attached));
+                }
+                Some(GateSendOutcome::Expired {
+                    age,
+                    max_age,
+                    attached,
+                }) => {
+                    return Err(VerbError::Unavailable(format!(
+                        "the request was {} ms old when its frame was about to be sent on '{topic}' \
+                         with {attached} subscriber(s) attached, past the {} ms single-shot \
+                         window, so nothing was published; send a fresh request",
+                        age.as_millis(),
+                        max_age.as_millis()
+                    )));
+                }
+                Some(GateSendOutcome::Retry) => {
+                    slot_retries += 1;
+                    if slot_retries >= MAX_SLOT_RETRY_ATTEMPTS {
+                        return Err(VerbError::Internal(format!(
+                            "publishing frame {} on '{topic}' could not acquire a matching \
+                             injector after {MAX_SLOT_RETRY_ATTEMPTS} retries",
+                            frames + 1
+                        )));
+                    }
+                    std::thread::yield_now();
+                }
+            }
+        };
+        match sent {
+            None => break,
+            Some((ReinjectOutcome::Injected { recipients }, attached)) => {
+                frames += 1;
+                subscribers = recipients;
+                skipped += attached.saturating_sub(recipients) as u64;
+            }
+            Some((other, _)) => {
+                return Err(VerbError::Internal(format!(
+                    "publishing frame {} on '{topic}' failed: {other:?}",
+                    frames + 1
+                )));
+            }
+        }
+    }
+    if frames == 0 {
+        return Err(VerbError::Internal(format!(
+            "interrupted before any frame was published on '{topic}'"
+        )));
+    }
+    // The cached injector remains alive on `TopicPublishVerb` across calls, so
+    // its loan pool is not dropped immediately after send and no per-call
+    // linger sleep is needed.
+    Ok(publish::PubReport {
+        topic: topic.to_string(),
+        type_name: name.to_string(),
+        frames,
+        subscribers,
+        skipped,
+    })
 }
 
-impl VerbHandler for ServiceCallVerb {
+impl VerbHandler for TopicPublishVerb {
     fn name(&self) -> &'static str {
-        SERVICE_CALL
+        TOPIC_PUBLISH
     }
 
     fn is_mutating(&self) -> bool {
@@ -534,7 +1182,45 @@ impl VerbHandler for ServiceCallVerb {
     }
 
     fn execute(&self, args: &Value) -> CerudResult<Value> {
+        self.execute_inner(None, args)
+    }
+
+    fn execute_with_caller(&self, caller: &CallerIdentity, args: &Value) -> CerudResult<Value> {
+        self.execute_inner(Some(&caller.id), args)
+    }
+}
+
+/// `service-call`: call a service on this robot once. Refused while the
+/// e-stop is engaged or while another operator holds the active control lease;
+/// the request goes out only with the latch read clear, no engage counted, and
+/// the live control lease re-checked under the lease's lock at the send.
+pub struct ServiceCallVerb {
+    lease: EstopLease,
+}
+
+impl ServiceCallVerb {
+    /// The verb, checking the e-stop and control lease on `lease`. An
+    /// `Arc<Mutex<ControlLease>>` becomes an [`EstopLease`] with a count of
+    /// its own.
+    pub fn new(lease: impl Into<EstopLease>) -> Self {
+        Self {
+            lease: lease.into(),
+        }
+    }
+
+    fn execute_inner(&self, caller_id: Option<&str>, args: &Value) -> CerudResult<Value> {
         refuse_under_estop(&self.lease, SERVICE_CALL)?;
+        let provided_token = optional_fencing_token(args)?;
+        let provided_lease_id = optional_lease_id(args)?;
+        let admitted_lease = self
+            .lease
+            .check_control_lease(
+                caller_id,
+                provided_token,
+                provided_lease_id,
+                self.lease.mono_now_ns(),
+            )
+            .map_err(CerudError::Lease)?;
         let service_name = str_arg(args, "service")?;
         let type_arg = str_arg(args, "type")?;
         let request = text_arg(args, "request")?;
@@ -552,28 +1238,93 @@ impl VerbHandler for ServiceCallVerb {
             request: &request,
             timeout,
         };
-        let mut estop_at_send = false;
+        let admitted_token = admitted_lease.as_ref().map(|(_, token)| *token);
+        let mut send_stop: Option<Stop> = None;
         let (call, stop) = watched(&self.lease, SERVICE_CALL, None, |running| {
             service::service_call_gated(&req, &types, running, |send| {
-                estop_at_send = !send_unless_estop(&self.lease, send);
+                match send_unless_blocked(&self.lease, caller_id, admitted_token, send) {
+                    SendGateOutcome::Sent => {}
+                    SendGateOutcome::Estop => {
+                        running.store(false, std::sync::atomic::Ordering::Relaxed);
+                        send_stop = Some(Stop::Estop);
+                    }
+                    SendGateOutcome::LeaseLost => {
+                        running.store(false, std::sync::atomic::Ordering::Relaxed);
+                        send_stop = Some(Stop::LeaseLost);
+                    }
+                    SendGateOutcome::LeaseHeld {
+                        held_by,
+                        role,
+                        fencing_token,
+                    } => {
+                        running.store(false, std::sync::atomic::Ordering::Relaxed);
+                        send_stop = Some(Stop::LeaseHeld {
+                            held_by,
+                            role,
+                            fencing_token,
+                        });
+                    }
+                    SendGateOutcome::LeaseRequired => {
+                        running.store(false, std::sync::atomic::Ordering::Relaxed);
+                        send_stop = Some(Stop::LeaseRequired);
+                    }
+                }
             })
         });
-        let stop = if estop_at_send {
-            Some(Stop::Estop)
-        } else {
-            stop
-        };
+        let stop = send_stop.or(stop);
         let text = match (call, stop) {
             (Err(e), Some(Stop::Estop)) => {
                 return Err(verb_error(VerbError::Unavailable(format!(
                     "the robot's e-stop engaged, so {SERVICE_CALL} stopped without a response: {e}"
                 ))))
             }
+            (_, Some(Stop::LeaseLost)) => {
+                return Err(CerudError::Lease(format!(
+                    "stale_fencing_token: control lease was preempted or expired before \
+                     {SERVICE_CALL} was sent"
+                )))
+            }
+            (
+                _,
+                Some(Stop::LeaseHeld {
+                    held_by,
+                    role,
+                    fencing_token,
+                }),
+            ) => {
+                return Err(CerudError::Lease(format!(
+                    "lease_held: control lease acquired by '{held_by}' (role {role}, \
+                     fencing_token {fencing_token}) before {SERVICE_CALL} was sent"
+                )))
+            }
+            (_, Some(Stop::LeaseRequired)) => {
+                return Err(CerudError::Lease(format!(
+                    "lease_required: control lease required before {SERVICE_CALL} was sent"
+                )))
+            }
             (call, _) => call.map_err(verb_error)?,
         };
         let response: Value = serde_json::from_str(&text)
             .map_err(|e| verb_error(VerbError::Encode(format!("the response is not JSON: {e}"))))?;
         bounded(json!({ "response": response, "response_text": text }))
+    }
+}
+
+impl VerbHandler for ServiceCallVerb {
+    fn name(&self) -> &'static str {
+        SERVICE_CALL
+    }
+
+    fn is_mutating(&self) -> bool {
+        true
+    }
+
+    fn execute(&self, args: &Value) -> CerudResult<Value> {
+        self.execute_inner(None, args)
+    }
+
+    fn execute_with_caller(&self, caller: &CallerIdentity, args: &Value) -> CerudResult<Value> {
+        self.execute_inner(Some(&caller.id), args)
     }
 }
 
@@ -930,6 +1681,52 @@ mod tests {
         assert!(!sent);
     }
 
+    #[test]
+    fn unleased_send_is_blocked_immediately_when_another_desk_acquires_lease() {
+        let mono = crate::clock::MonotonicClock::fixed(1_000_000_000);
+        let l = lease().with_monotonic_clock(mono.clone());
+
+        // Desk A starts unleased (admitted_token = None): first send succeeds.
+        let mut count = 0u32;
+        assert_eq!(
+            send_unless_blocked(&l, Some("desk-a"), None, &mut || count += 1),
+            SendGateOutcome::Sent
+        );
+        assert_eq!(count, 1);
+
+        // Desk B acquires exclusive control lease mid-stream.
+        l.lock()
+            .unwrap()
+            .acquire("desk-b", cerud::lease::LeaseRole::Operator, mono.now_ns());
+
+        // Desk A's next send is immediately blocked with LeaseHeld naming desk-b.
+        assert_eq!(
+            send_unless_blocked(&l, Some("desk-a"), None, &mut || count += 1),
+            SendGateOutcome::LeaseHeld {
+                held_by: "desk-b".to_string(),
+                role: "operator",
+                fencing_token: 1,
+            }
+        );
+        assert_eq!(count, 1, "blocked send must not execute");
+
+        // Desk B itself may still send.
+        assert_eq!(
+            send_unless_blocked(&l, Some("desk-b"), None, &mut || count += 1),
+            SendGateOutcome::Sent
+        );
+        assert_eq!(count, 2);
+
+        // Release and enable strict require_lease: unleased send gets LeaseRequired.
+        l.lock().unwrap().release("desk-b").unwrap();
+        let strict = l.with_require_lease(true);
+        assert_eq!(
+            send_unless_blocked(&strict, Some("desk-a"), None, &mut || count += 1),
+            SendGateOutcome::LeaseRequired
+        );
+        assert_eq!(count, 2);
+    }
+
     /// Sends back to back through [`send_unless_estop`] on another thread,
     /// each send busy for 20 us under the lease's lock, runs `engage` once
     /// the sends have started, and returns how many sends started while an
@@ -1122,6 +1919,981 @@ mod tests {
             echo_result(&walker, &frame).unwrap(),
             json!({"type": "std_msgs/String", "stamp_ns": 9, "sequence": 4,
                    "message": {"data": "hi"}})
+        );
+    }
+
+    #[test]
+    fn watched_with_shutdown_aborts_immediately_when_shutdown_flag_fires() {
+        let l = lease();
+        let shutdown = Arc::new(AtomicBool::new(false));
+        let trigger = Arc::clone(&shutdown);
+        let (_, stop) = watched_with_shutdown(
+            &l,
+            TOPIC_PUBLISH,
+            Some(Instant::now() + Duration::from_secs(5)),
+            Some(&shutdown),
+            |running| {
+                trigger.store(true, std::sync::atomic::Ordering::SeqCst);
+                let until = Instant::now() + Duration::from_secs(2);
+                while running.load(std::sync::atomic::Ordering::Relaxed) && Instant::now() < until {
+                    std::thread::sleep(Duration::from_millis(5));
+                }
+            },
+        );
+        assert_eq!(stop, Some(Stop::Shutdown));
+    }
+
+    #[test]
+    fn embedded_teleop_single_shot_rejects_server_side_repeats() {
+        let allowed = BTreeSet::from(["/teleop/cmd_requested".to_string()]);
+        let verb = TopicPublishVerb::new(lease())
+            .with_allowed_topics(allowed)
+            .with_single_shot_only();
+
+        for (times, rate_hz) in [(2u64, 5.0f64), (450, 5.0)] {
+            let err = verb
+                .execute(&json!({
+                    "topic": "/teleop/cmd_requested",
+                    "type": "std_msgs/msg/String",
+                    "message": {"data": "{\"x\":0.2,\"y\":0.0,\"seq\":1}"},
+                    "times": times,
+                    "rate_hz": rate_hz,
+                    "wait_subscribers_s": 0.0
+                }))
+                .expect_err("embedded teleop must refuse server-side repeats (times > 1)");
+            let msg = err.to_string();
+            assert_eq!(class_of(err), "usage");
+            assert!(
+                msg.contains("single-shot"),
+                "expected single-shot refusal message, got: {msg}"
+            );
+        }
+    }
+
+    #[test]
+    fn default_topic_publish_path_aborts_immediately_on_shutdown() {
+        let l = lease();
+        let shutdown = Arc::new(AtomicBool::new(false));
+        let trigger = Arc::clone(&shutdown);
+        let verb = TopicPublishVerb::new(l).with_shutdown_flag(shutdown);
+        let topic = format!("/c1_act/default_shutdown_{}", std::process::id());
+        let trigger_thread = std::thread::spawn(move || {
+            std::thread::sleep(Duration::from_millis(50));
+            trigger.store(true, std::sync::atomic::Ordering::SeqCst);
+        });
+        let started = Instant::now();
+        let err = verb
+            .execute(&json!({
+                "topic": topic,
+                "type": "std_msgs/msg/String",
+                "message": {"data": "hello"},
+                "wait_subscribers_s": 5.0
+            }))
+            .expect_err("default publish path must abort when shutdown flag fires");
+        let elapsed = started.elapsed();
+        trigger_thread.join().unwrap();
+        assert!(
+            elapsed < Duration::from_secs(2),
+            "default publish path waited {elapsed:?} instead of aborting on shutdown"
+        );
+        let msg = err.to_string();
+        assert!(
+            msg.contains("shutting down"),
+            "expected shutdown error, got: {msg}"
+        );
+    }
+
+    #[test]
+    fn publish_on_manager_honors_wait_subscribers_for_late_subscriber() {
+        let manager =
+            cerulion_core::TransportManager::init(cerulion_core::TransportConfig::default())
+                .expect("init transport manager");
+        let topic = format!("/embedded_wait_sub_{}", std::process::id());
+        let walker = cerulion_msgio::checked_walker(cerulion_msgio::builtin_schemas()).unwrap();
+        let running = AtomicBool::new(true);
+
+        let sub_mgr = Arc::clone(&manager);
+        let sub_topic = topic.clone();
+        let join = std::thread::spawn(move || {
+            std::thread::sleep(Duration::from_millis(80));
+            let _sub = sub_mgr
+                .create_subscriber(&sub_topic)
+                .expect("late subscriber attaches");
+            std::thread::sleep(Duration::from_millis(300));
+        });
+
+        let injectors = SharedInjectorCache::default();
+        let report = publish_on_manager(
+            &manager,
+            &injectors,
+            &topic,
+            r#"{"data":"hello"}"#,
+            1,
+            Duration::ZERO,
+            Duration::from_secs(2),
+            &walker,
+            "std_msgs/String",
+            None,
+            &running,
+            |send| send(),
+        )
+        .expect("publish_on_manager succeeds");
+        join.join().unwrap();
+        assert_eq!(report.frames, 1);
+        assert_eq!(report.subscribers, 1);
+    }
+
+    #[test]
+    fn overlapping_embedded_publishes_share_one_publisher_slot() {
+        let manager =
+            cerulion_core::TransportManager::init(cerulion_core::TransportConfig::default())
+                .expect("init transport manager");
+        let topic = format!("/embedded_overlap_slot_{}", std::process::id());
+        let walker = cerulion_msgio::checked_walker(cerulion_msgio::builtin_schemas()).unwrap();
+        let probe = message_frame(&walker, "std_msgs/String", r#"{"data":"probe"}"#, 0).unwrap();
+        let schema_hash = WireHeader::read_from_buf(&probe).unwrap().schema_hash;
+
+        // Occupy 1 of the 2 default publisher slots with an external publisher
+        // (mirroring an Android app that holds a publisher on /teleop/cmd_requested).
+        let _external_pub = manager
+            .create_ingress_injector_with(
+                &topic,
+                schema_hash,
+                MaxSliceLen::try_new(4096).unwrap(),
+                FullQueueSend::Discard,
+            )
+            .expect("external publisher occupies slot 1");
+        let sub = manager
+            .create_subscriber(&topic)
+            .expect("subscriber attaches");
+
+        let allowed = BTreeSet::from([topic.clone()]);
+        let verb = Arc::new(
+            TopicPublishVerb::new(lease())
+                .with_allowed_topics(allowed)
+                .with_single_shot_only()
+                .with_single_shot_max_age(UNHURRIED_WINDOW)
+                .with_transport(Arc::clone(&manager)),
+        );
+
+        let barrier = Arc::new(std::sync::Barrier::new(8));
+        let mut handles = Vec::with_capacity(8);
+        for i in 0..8usize {
+            let verb = Arc::clone(&verb);
+            let topic = topic.clone();
+            let barrier = Arc::clone(&barrier);
+            handles.push(std::thread::spawn(move || {
+                barrier.wait();
+                let payload = if i == 7 {
+                    r#"{"x":0.0,"y":0.0,"seq":8}"#
+                } else {
+                    r#"{"x":0.2,"y":0.0,"seq":1}"#
+                };
+                verb.execute(&json!({
+                    "topic": topic,
+                    "type": "std_msgs/msg/String",
+                    "message": {"data": payload},
+                    "wait_subscribers_s": 0.0
+                }))
+            }));
+        }
+
+        for (i, handle) in handles.into_iter().enumerate() {
+            let res = handle
+                .join()
+                .expect("worker thread did not panic")
+                .unwrap_or_else(|e| panic!("overlapping publish {i} failed: {e}"));
+            assert_eq!(res["frames"], 1);
+        }
+
+        let mut received = 0usize;
+        sub.try_receive(|_| received += 1).unwrap();
+        assert_eq!(
+            received, 8,
+            "subscriber must receive all 8 overlapping publishes"
+        );
+    }
+
+    #[test]
+    fn wrong_type_publish_does_not_block_later_teleop_commands_on_same_topic() {
+        let manager =
+            cerulion_core::TransportManager::init(cerulion_core::TransportConfig::default())
+                .expect("init transport manager");
+        let topic = format!("/embedded_wrong_type_slot_{}", std::process::id());
+        let walker = cerulion_msgio::checked_walker(cerulion_msgio::builtin_schemas()).unwrap();
+        let probe = message_frame(&walker, "std_msgs/String", r#"{"data":"probe"}"#, 0).unwrap();
+        let string_schema_hash = WireHeader::read_from_buf(&probe).unwrap().schema_hash;
+
+        // Occupy 1 of the 2 default publisher slots with an external publisher.
+        let _external_pub = manager
+            .create_ingress_injector_with(
+                &topic,
+                string_schema_hash,
+                MaxSliceLen::try_new(4096).unwrap(),
+                FullQueueSend::Discard,
+            )
+            .expect("external publisher occupies slot 1");
+        let sub = manager
+            .create_subscriber(&topic)
+            .expect("subscriber attaches");
+
+        let allowed = BTreeSet::from([topic.clone()]);
+        let verb = TopicPublishVerb::new(lease())
+            .with_allowed_topics(allowed)
+            .with_single_shot_only()
+            .with_single_shot_max_age(UNHURRIED_WINDOW)
+            .with_transport(Arc::clone(&manager));
+
+        // Publish a wrong message type (std_msgs/Bool) first and prove it
+        // populates the topic cache before the valid std_msgs/String publish
+        // replaces it.
+        let wrong = verb.execute(&json!({
+            "topic": topic,
+            "type": "std_msgs/msg/Bool",
+            "message": {"data": true},
+            "wait_subscribers_s": 0.0
+        }));
+        assert!(
+            wrong.is_ok(),
+            "initial std_msgs/Bool publish should populate the topic cache: {wrong:?}"
+        );
+
+        // A valid std_msgs/String stop command immediately afterward must drop
+        // any incompatible cached injector and succeed without slot exhaustion.
+        let ok = verb
+            .execute(&json!({
+                "topic": topic,
+                "type": "std_msgs/msg/String",
+                "message": {"data": "{\"x\":0.0,\"y\":0.0,\"seq\":1}"},
+                "wait_subscribers_s": 0.0
+            }))
+            .expect("valid std_msgs/String command must succeed after wrong-type publish");
+        assert_eq!(ok["frames"], 1);
+
+        let mut string_frames = 0usize;
+        sub.try_receive(|msg| {
+            if msg.header().schema_hash == string_schema_hash {
+                string_frames += 1;
+            }
+        })
+        .unwrap();
+        assert_eq!(
+            string_frames, 1,
+            "subscriber must receive the valid std_msgs/String command"
+        );
+    }
+
+    #[test]
+    fn deterministic_slot_replacement_during_subscriber_wait_rechecks_schema_under_send_lock() {
+        let manager =
+            cerulion_core::TransportManager::init(cerulion_core::TransportConfig::default())
+                .expect("init transport manager");
+        let topic = format!("/embedded_wait_swap_{}", std::process::id());
+        let cache = Arc::new(SharedInjectorCache::default());
+        let running = Arc::new(AtomicBool::new(true));
+
+        let mgr_a = Arc::clone(&manager);
+        let cache_a = Arc::clone(&cache);
+        let topic_a = topic.clone();
+        let running_a = Arc::clone(&running);
+        let string_thread = std::thread::spawn(move || {
+            let walker = cerulion_msgio::checked_walker(cerulion_msgio::builtin_schemas()).unwrap();
+            publish_on_manager(
+                &mgr_a,
+                &cache_a,
+                &topic_a,
+                r#"{"data":"{\"x\":0.0,\"y\":0.0,\"seq\":99}"}"#,
+                1,
+                Duration::ZERO,
+                Duration::from_secs(3),
+                &walker,
+                "std_msgs/String",
+                None,
+                &running_a,
+                |send| send(),
+            )
+        });
+
+        // Wait until the String publish has populated the topic slot and
+        // entered the subscriber wait.
+        let wait_populated = Instant::now() + Duration::from_secs(2);
+        while Instant::now() < wait_populated {
+            let populated = {
+                let map = cache.lock().unwrap();
+                map.get(&topic)
+                    .is_some_and(|slot| slot.lock().unwrap().is_some())
+            };
+            if populated {
+                break;
+            }
+            std::thread::sleep(Duration::from_millis(5));
+        }
+
+        // Replace the cached slot with a std_msgs/Bool injector while the
+        // String publish is still waiting for a subscriber.
+        let walker = cerulion_msgio::checked_walker(cerulion_msgio::builtin_schemas()).unwrap();
+        let bool_report = publish_on_manager(
+            &manager,
+            &cache,
+            &topic,
+            r#"{"data":true}"#,
+            1,
+            Duration::ZERO,
+            Duration::ZERO,
+            &walker,
+            "std_msgs/Bool",
+            None,
+            &running,
+            |send| send(),
+        )
+        .expect("std_msgs/Bool publish replaces the cached slot");
+        assert_eq!(bool_report.frames, 1);
+
+        // Attach a subscriber so the String publish exits its subscriber wait
+        // and proceeds into the send critical section.
+        let _sub = manager
+            .create_subscriber(&topic)
+            .expect("subscriber attaches");
+
+        let string_report = string_thread
+            .join()
+            .expect("String publish thread did not panic")
+            .expect("String publish must recheck schema under send lock and succeed");
+        assert_eq!(string_report.frames, 1);
+    }
+
+    #[test]
+    fn overlapping_mixed_type_publishes_do_not_reject_valid_stop_requests() {
+        let manager =
+            cerulion_core::TransportManager::init(cerulion_core::TransportConfig::default())
+                .expect("init transport manager");
+        let topic = format!("/embedded_mixed_race_{}", std::process::id());
+        let walker = cerulion_msgio::checked_walker(cerulion_msgio::builtin_schemas()).unwrap();
+        let probe = message_frame(&walker, "std_msgs/String", r#"{"data":"probe"}"#, 0).unwrap();
+        let string_schema_hash = WireHeader::read_from_buf(&probe).unwrap().schema_hash;
+
+        // Occupy 1 of the 2 default publisher slots with an external publisher.
+        let _external_pub = manager
+            .create_ingress_injector_with(
+                &topic,
+                string_schema_hash,
+                MaxSliceLen::try_new(4096).unwrap(),
+                FullQueueSend::Discard,
+            )
+            .expect("external publisher occupies slot 1");
+        let _sub = manager
+            .create_subscriber(&topic)
+            .expect("subscriber attaches");
+
+        let allowed = BTreeSet::from([topic.clone()]);
+        let verb = Arc::new(
+            TopicPublishVerb::new(lease())
+                .with_allowed_topics(allowed)
+                .with_single_shot_only()
+                .with_single_shot_max_age(UNHURRIED_WINDOW)
+                .with_transport(Arc::clone(&manager)),
+        );
+
+        const THREADS: usize = 8;
+        const ROUNDS: usize = 5;
+        for round in 0..ROUNDS {
+            let barrier = Arc::new(std::sync::Barrier::new(THREADS));
+            let mut handles = Vec::with_capacity(THREADS);
+            for i in 0..THREADS {
+                let verb = Arc::clone(&verb);
+                let topic = topic.clone();
+                let barrier = Arc::clone(&barrier);
+                let is_stop = i % 2 == 0;
+                handles.push(std::thread::spawn(move || {
+                    barrier.wait();
+                    let args = if is_stop {
+                        json!({
+                            "topic": topic,
+                            "type": "std_msgs/msg/String",
+                            "message": {"data": "{\"x\":0.0,\"y\":0.0,\"seq\":1}"},
+                            "wait_subscribers_s": 0.0
+                        })
+                    } else {
+                        json!({
+                            "topic": topic,
+                            "type": "std_msgs/msg/Bool",
+                            "message": {"data": true},
+                            "wait_subscribers_s": 0.0
+                        })
+                    };
+                    (is_stop, verb.execute(&args))
+                }));
+            }
+            for (i, handle) in handles.into_iter().enumerate() {
+                let (is_stop, res) = handle.join().expect("worker thread did not panic");
+                if is_stop {
+                    let ok = res.unwrap_or_else(|e| {
+                        panic!("round {round} worker {i} valid std_msgs/String stop failed: {e}")
+                    });
+                    assert_eq!(ok["frames"], 1);
+                }
+            }
+        }
+    }
+
+    #[test]
+    fn engage_estop_is_not_delayed_by_a_busy_injector_slot() {
+        let manager =
+            cerulion_core::TransportManager::init(cerulion_core::TransportConfig::default())
+                .expect("init transport manager");
+        let topic = format!("/embedded_estop_busy_slot_{}", std::process::id());
+        let cache = Arc::new(SharedInjectorCache::default());
+        let l = lease();
+        let running = Arc::new(AtomicBool::new(true));
+        let walker = cerulion_msgio::checked_walker(cerulion_msgio::builtin_schemas()).unwrap();
+
+        // Pre-populate the topic slot with a matching std_msgs/String injector.
+        let init_report = publish_on_manager(
+            &manager,
+            &cache,
+            &topic,
+            r#"{"data":"init"}"#,
+            1,
+            Duration::ZERO,
+            Duration::ZERO,
+            &walker,
+            "std_msgs/String",
+            None,
+            &running,
+            |send| send(),
+        )
+        .expect("pre-populate topic slot");
+        assert_eq!(init_report.frames, 1);
+
+        let (entered_tx, entered_rx) = mpsc::channel();
+        let (ready_tx, ready_rx) = mpsc::channel();
+        let mgr_pub = Arc::clone(&manager);
+        let cache_pub = Arc::clone(&cache);
+        let topic_pub = topic.clone();
+        let lease_pub = l.clone();
+        let running_pub = Arc::clone(&running);
+        let pub_thread = std::thread::spawn(move || {
+            let walker = cerulion_msgio::checked_walker(cerulion_msgio::builtin_schemas()).unwrap();
+            let mut synced = false;
+            publish_on_manager(
+                &mgr_pub,
+                &cache_pub,
+                &topic_pub,
+                r#"{"data":"{\"x\":0.2,\"y\":0.0,\"seq\":2}"}"#,
+                1,
+                Duration::ZERO,
+                Duration::ZERO,
+                &walker,
+                "std_msgs/String",
+                None,
+                &running_pub,
+                |send| {
+                    if !synced {
+                        synced = true;
+                        let _ = entered_tx.send(());
+                        let _ = ready_rx.recv();
+                    }
+                    let _ = send_unless_blocked(&lease_pub, None, None, send);
+                },
+            )
+        });
+
+        // Wait until the publisher passed pre-send preparation and is about to
+        // enter `send_gate`, then hold `slot_lock` from the test thread.
+        entered_rx
+            .recv_timeout(Duration::from_secs(2))
+            .expect("publisher reached send_gate");
+        let slot = injector_slot_for(&cache, &topic);
+        let slot_guard = slot.lock().unwrap();
+        ready_tx.send(()).unwrap();
+        std::thread::sleep(Duration::from_millis(80));
+
+        // Measure `l.engage("test")` on a helper thread with a bounded timeout
+        // so a blocking regression fails quickly rather than deadlocking the test.
+        let lease_estop = l.clone();
+        let (estop_tx, estop_rx) = mpsc::channel();
+        let estop_thread = std::thread::spawn(move || {
+            let started = Instant::now();
+            let _ = lease_estop.engage("test");
+            let _ = estop_tx.send(started.elapsed());
+        });
+
+        let estop_outcome = estop_rx.recv_timeout(Duration::from_millis(300));
+
+        // Always release `slot_lock` and stop the publisher so threads exit cleanly
+        // even if the assertion below fails.
+        running.store(false, std::sync::atomic::Ordering::SeqCst);
+        drop(slot_guard);
+        let _ = estop_thread.join();
+        let _ = pub_thread.join();
+
+        let elapsed = estop_outcome.expect(
+            "engage-estop blocked for >300 ms while injector slot_lock was busy (stop lock held across slot wait)",
+        );
+        assert!(
+            elapsed < Duration::from_millis(300),
+            "engage-estop took {elapsed:?}, expected <300 ms"
+        );
+        assert!(
+            !matches!(l.lock().unwrap().estop(), EstopState::Clear),
+            "e-stop latch must be engaged"
+        );
+    }
+
+    /// A single-shot window no loaded run outlasts, for tests whose subject is
+    /// not the window itself.
+    const UNHURRIED_WINDOW: Duration = Duration::from_secs(60);
+
+    /// A subscriber wait no loaded run outlasts, inside [`MAX_PUBLISH_SPAN`].
+    const UNHURRIED_WAIT_S: f64 = 30.0;
+
+    #[test]
+    fn a_single_shot_request_is_in_time_up_to_its_window_like_the_safety_gate() {
+        // Hand-written vectors: the gate keeps a command whose age is at most
+        // 300 ms and drops one older than that.
+        for (stamp_ns, now_ns, max_age, expected) in [
+            (
+                5_000_000_000u64,
+                5_000_000_000u64,
+                SINGLE_SHOT_MAX_AGE,
+                None,
+            ),
+            (5_000_000_000, 5_299_999_999, SINGLE_SHOT_MAX_AGE, None),
+            (5_000_000_000, 5_300_000_000, SINGLE_SHOT_MAX_AGE, None),
+            (
+                5_000_000_000,
+                5_300_000_001,
+                SINGLE_SHOT_MAX_AGE,
+                Some(Duration::from_nanos(300_000_001)),
+            ),
+            (
+                5_000_000_000,
+                7_000_000_000,
+                SINGLE_SHOT_MAX_AGE,
+                Some(Duration::from_secs(2)),
+            ),
+            // A reading behind the stamp is age zero, never an underflowed
+            // huge age.
+            (5_000_000_000, 4_999_999_999, SINGLE_SHOT_MAX_AGE, None),
+            (
+                0,
+                u64::MAX,
+                SINGLE_SHOT_MAX_AGE,
+                Some(Duration::from_nanos(u64::MAX)),
+            ),
+            // The window a test may set is the one judged.
+            (5_000_000_000, 7_000_000_000, Duration::from_secs(2), None),
+            (
+                5_000_000_000,
+                7_000_000_001,
+                Duration::from_secs(2),
+                Some(Duration::from_nanos(2_000_000_001)),
+            ),
+        ] {
+            assert_eq!(
+                Admission { stamp_ns, max_age }.expired(now_ns),
+                expected,
+                "stamp {stamp_ns} now {now_ns} window {max_age:?}"
+            );
+        }
+    }
+
+    /// Wait until the publish path has cached its injector for `topic`, which
+    /// it does after the request's admission and before its subscriber wait.
+    fn wait_for_cached_injector(cache: &SharedInjectorCache, topic: &str) {
+        let until = Instant::now() + Duration::from_secs(30);
+        loop {
+            let cached = cache
+                .lock()
+                .unwrap_or_else(|e| e.into_inner())
+                .get(topic)
+                .is_some_and(|slot| slot.lock().unwrap_or_else(|e| e.into_inner()).is_some());
+            if cached {
+                return;
+            }
+            assert!(
+                Instant::now() < until,
+                "the publish never cached an injector for {topic}"
+            );
+            std::thread::sleep(Duration::from_millis(1));
+        }
+    }
+
+    /// A subscriber on `topic` that attaches once `attach_when` returns, then
+    /// reads its queue once `published` says the publish call has returned (a
+    /// frame sent is in the queue by then). Returns the manager clock read
+    /// just before it began to attach (no frame can reach it, and no
+    /// publisher can count it, before then) and every frame's wire stamp.
+    fn late_subscriber(
+        manager: Arc<TransportManager>,
+        topic: String,
+        attach_when: impl FnOnce() + Send + 'static,
+        published: mpsc::Receiver<()>,
+    ) -> std::thread::JoinHandle<(u64, Vec<u64>)> {
+        std::thread::spawn(move || {
+            attach_when();
+            let attaching_ns = manager.clock().now_ns();
+            let sub = manager
+                .create_subscriber(&topic)
+                .expect("late subscriber attaches");
+            published
+                .recv_timeout(Duration::from_secs(60))
+                .expect("the publish call returns");
+            let mut stamps = Vec::new();
+            sub.try_receive(|msg| stamps.push(msg.header().timestamp_ns))
+                .unwrap();
+            (attaching_ns, stamps)
+        })
+    }
+
+    fn single_shot_verb(topic: &str) -> TopicPublishVerb {
+        TopicPublishVerb::new(lease())
+            .with_allowed_topics(BTreeSet::from([topic.to_string()]))
+            .with_single_shot_only()
+    }
+
+    fn movement_request(topic: &str, wait_subscribers_s: f64) -> Value {
+        json!({
+            "topic": topic,
+            "type": "std_msgs/msg/String",
+            "message": {"data": "{\"x\":0.2,\"y\":0.0,\"seq\":1}"},
+            "wait_subscribers_s": wait_subscribers_s
+        })
+    }
+
+    /// Assert `err` is the expired single-shot refusal, naming `attached`
+    /// subscribers when given.
+    fn assert_expired_refusal(err: CerudError, attached: Option<usize>) {
+        let message = err.to_string();
+        let tail = "past the 300 ms single-shot window, so nothing was published; send a fresh \
+                    request";
+        let expected = match attached {
+            Some(attached) => format!("with {attached} subscriber(s) attached, {tail}"),
+            None => tail.to_string(),
+        };
+        assert!(
+            matches!(&err, CerudError::Verb(text) if text.starts_with("unavailable: ")
+                && text.contains(&expected)),
+            "expected the expired single-shot refusal, got: {message}"
+        );
+    }
+
+    /// The safety node of the two late-attach tests. It waits until `verb`
+    /// has cached its injector for `topic`, which the verb does after it
+    /// admitted the request, then until the manager clock is past the
+    /// single-shot window from that point, and attaches only then: certainly
+    /// later than the window, and while a request that kept waiting for a
+    /// subscriber would still be waiting. It reads its queue once told, on the
+    /// returned channel, that the call returned.
+    fn safety_node_past_the_window(
+        manager: &Arc<TransportManager>,
+        verb: &Arc<TopicPublishVerb>,
+        topic: &str,
+    ) -> (mpsc::Sender<()>, std::thread::JoinHandle<(u64, Vec<u64>)>) {
+        let (published_tx, published_rx) = mpsc::channel::<()>();
+        let node = {
+            let manager = Arc::clone(manager);
+            let verb = Arc::clone(verb);
+            let topic = topic.to_string();
+            late_subscriber(
+                Arc::clone(&manager),
+                topic.clone(),
+                move || {
+                    wait_for_cached_injector(&verb.injectors, &topic);
+                    let admitted_by_ns = manager.clock().now_ns();
+                    let window_ns = u64::try_from(SINGLE_SHOT_MAX_AGE.as_nanos()).unwrap();
+                    while manager.clock().now_ns() <= admitted_by_ns + window_ns {
+                        std::thread::sleep(Duration::from_millis(5));
+                    }
+                },
+                published_rx,
+            )
+        };
+        (published_tx, node)
+    }
+
+    #[test]
+    fn a_movement_request_expires_before_a_safety_node_that_attaches_late() {
+        let manager =
+            cerulion_core::TransportManager::init(cerulion_core::TransportConfig::default())
+                .expect("init transport manager");
+        let topic = format!("/embedded_late_gate_{}", std::process::id());
+        let verb = Arc::new(single_shot_verb(&topic).with_transport(Arc::clone(&manager)));
+        let (published, node) = safety_node_past_the_window(&manager, &verb, &topic);
+
+        // Without the window the request would still be waiting out its 30 s
+        // for a subscriber when the safety node attaches, and would reach it
+        // stamped fresh. With the window it is refused; whether the node had
+        // begun to attach by the last check decides the subscriber count.
+        let result = verb.execute(&movement_request(&topic, UNHURRIED_WAIT_S));
+        published.send(()).unwrap();
+        let (_, delivered) = node.join().unwrap();
+
+        assert_expired_refusal(
+            result.expect_err("a request older than the deadman must not be published"),
+            None,
+        );
+        assert_eq!(
+            delivered,
+            Vec::<u64>::new(),
+            "the safety node that attached past the window received the request"
+        );
+    }
+
+    #[test]
+    #[serial_test::serial]
+    fn a_movement_request_expires_on_the_process_transport_when_none_is_injected() {
+        let manager = cerulion_core::TransportManager::get_or_init().expect("process transport");
+        let topic = format!("/embedded_late_gate_process_{}", std::process::id());
+        let verb = Arc::new(single_shot_verb(&topic));
+        let (published, node) = safety_node_past_the_window(&manager, &verb, &topic);
+
+        let result = verb.execute(&movement_request(&topic, UNHURRIED_WAIT_S));
+        published.send(()).unwrap();
+        let (_, delivered) = node.join().unwrap();
+
+        assert_expired_refusal(
+            result.expect_err("a request older than the deadman must not be published"),
+            None,
+        );
+        assert_eq!(
+            delivered,
+            Vec::<u64>::new(),
+            "the safety node that attached past the window received the request"
+        );
+    }
+
+    #[test]
+    fn a_movement_request_with_no_subscriber_expires_at_its_window_not_its_wait() {
+        let manager =
+            cerulion_core::TransportManager::init(cerulion_core::TransportConfig::default())
+                .expect("init transport manager");
+        let topic = format!("/embedded_no_gate_{}", std::process::id());
+        let verb = single_shot_verb(&topic).with_transport(Arc::clone(&manager));
+
+        let started = Instant::now();
+        let err = verb
+            .execute(&movement_request(&topic, UNHURRIED_WAIT_S))
+            .expect_err("a request older than the deadman must not be published");
+        let elapsed = started.elapsed();
+
+        assert_expired_refusal(err, Some(0));
+        assert!(
+            elapsed < Duration::from_secs(10),
+            "the expired request kept waiting for {elapsed:?} of its {UNHURRIED_WAIT_S} s \
+             subscriber wait"
+        );
+    }
+
+    #[test]
+    fn a_request_that_ages_out_inside_the_send_gate_is_refused_unsent() {
+        let manager =
+            cerulion_core::TransportManager::init(cerulion_core::TransportConfig::default())
+                .expect("init transport manager");
+        let topic = format!("/embedded_slow_gate_{}", std::process::id());
+        let walker = cerulion_msgio::checked_walker(cerulion_msgio::builtin_schemas()).unwrap();
+        let sub = manager
+            .create_subscriber(&topic)
+            .expect("subscriber attaches");
+        let injectors = SharedInjectorCache::default();
+        let running = AtomicBool::new(true);
+
+        let err = publish_on_manager(
+            &manager,
+            &injectors,
+            &topic,
+            r#"{"data":"{\"x\":0.2,\"y\":0.0,\"seq\":1}"}"#,
+            1,
+            Duration::ZERO,
+            Duration::ZERO,
+            &walker,
+            "std_msgs/String",
+            Some(Admission {
+                stamp_ns: manager.clock().now_ns(),
+                max_age: SINGLE_SHOT_MAX_AGE,
+            }),
+            &running,
+            |send| {
+                // The send gate is held past the window (a contended lease
+                // lock or slot retries) after the pre-send checks passed.
+                std::thread::sleep(Duration::from_millis(350));
+                send();
+            },
+        )
+        .expect_err("a request that aged out in the send gate must not be published");
+
+        match err {
+            VerbError::Unavailable(message) => assert!(
+                message
+                    .contains("with 1 subscriber(s) attached, past the 300 ms single-shot window"),
+                "{message}"
+            ),
+            other => panic!("expected an unavailable refusal, got {other:?}"),
+        }
+        let mut received = 0usize;
+        sub.try_receive(|_| received += 1).unwrap();
+        assert_eq!(received, 0, "the aged-out request reached the subscriber");
+        let slot = injector_slot_for(&injectors, &topic);
+        let sequence = slot
+            .lock()
+            .unwrap()
+            .as_ref()
+            .expect("the injector was cached")
+            .sequence
+            .load(Ordering::Relaxed);
+        assert_eq!(
+            sequence, 0,
+            "the refused frame consumed a wire sequence number"
+        );
+    }
+
+    #[test]
+    fn a_prompt_request_is_delivered_stamped_with_its_admission_time() {
+        let manager =
+            cerulion_core::TransportManager::init(cerulion_core::TransportConfig::default())
+                .expect("init transport manager");
+        let topic = format!("/embedded_prompt_gate_{}", std::process::id());
+        let walker = cerulion_msgio::checked_walker(cerulion_msgio::builtin_schemas()).unwrap();
+        let injectors = Arc::new(SharedInjectorCache::default());
+        let running = AtomicBool::new(true);
+        let admission = Admission {
+            stamp_ns: manager.clock().now_ns(),
+            max_age: UNHURRIED_WINDOW,
+        };
+        let (published, published_rx) = mpsc::channel();
+        let node = {
+            let injectors = Arc::clone(&injectors);
+            let topic = topic.clone();
+            late_subscriber(
+                Arc::clone(&manager),
+                topic.clone(),
+                move || wait_for_cached_injector(&injectors, &topic),
+                published_rx,
+            )
+        };
+
+        let report = publish_on_manager(
+            &manager,
+            &injectors,
+            &topic,
+            r#"{"data":"{\"x\":0.2,\"y\":0.0,\"seq\":1}"}"#,
+            1,
+            Duration::ZERO,
+            Duration::from_secs_f64(UNHURRIED_WAIT_S),
+            &walker,
+            "std_msgs/String",
+            Some(admission),
+            &running,
+            |send| send(),
+        )
+        .expect("a request inside its window is published");
+        published.send(()).unwrap();
+        let (attaching_ns, delivered) = node.join().unwrap();
+
+        assert_eq!(report.frames, 1);
+        assert_eq!(report.subscribers, 1);
+        assert_eq!(
+            delivered,
+            vec![admission.stamp_ns],
+            "the safety node must receive the request once, stamped at admission"
+        );
+        assert_ne!(
+            delivered[0], 0,
+            "a zero stamp is dropped by the safety gate"
+        );
+        assert!(
+            delivered[0] < attaching_ns,
+            "stamp {} is not before the safety node began to attach at {attaching_ns}",
+            delivered[0]
+        );
+    }
+
+    #[test]
+    fn a_prompt_movement_request_through_the_verb_is_stamped_before_its_wait() {
+        let manager =
+            cerulion_core::TransportManager::init(cerulion_core::TransportConfig::default())
+                .expect("init transport manager");
+        let topic = format!("/embedded_prompt_verb_{}", std::process::id());
+        let verb = Arc::new(
+            single_shot_verb(&topic)
+                .with_single_shot_max_age(UNHURRIED_WINDOW)
+                .with_transport(Arc::clone(&manager)),
+        );
+        let called_ns = manager.clock().now_ns();
+        let (published, published_rx) = mpsc::channel();
+        let node = {
+            let verb = Arc::clone(&verb);
+            let topic = topic.clone();
+            late_subscriber(
+                Arc::clone(&manager),
+                topic.clone(),
+                move || wait_for_cached_injector(&verb.injectors, &topic),
+                published_rx,
+            )
+        };
+
+        let result = verb
+            .execute(&movement_request(&topic, UNHURRIED_WAIT_S))
+            .expect("a request inside its window is published");
+        published.send(()).unwrap();
+        let (attaching_ns, delivered) = node.join().unwrap();
+
+        assert_eq!(result["frames"], 1);
+        assert_eq!(result["subscribers"], 1);
+        assert_eq!(delivered.len(), 1, "{delivered:?}");
+        let stamp_ns = delivered[0];
+        // The verb admits the request after `called_ns` and caches its
+        // injector after that; the safety node begins to attach only then,
+        // and the frame goes out only once it has. So the admission stamp
+        // falls between the two, and a send-time stamp could not.
+        assert!(
+            stamp_ns >= called_ns,
+            "stamp {stamp_ns} is before the request was made at {called_ns}"
+        );
+        assert!(
+            stamp_ns < attaching_ns,
+            "stamp {stamp_ns} is not before the safety node began to attach at {attaching_ns}"
+        );
+    }
+
+    #[test]
+    fn a_repeatable_publish_still_waits_for_a_late_subscriber_and_stamps_its_send() {
+        // The daemon form of the verb (no single-shot limit) keeps its
+        // send-time stamp and its full subscriber wait.
+        let manager =
+            cerulion_core::TransportManager::init(cerulion_core::TransportConfig::default())
+                .expect("init transport manager");
+        let topic = format!("/embedded_repeatable_{}", std::process::id());
+        let verb = Arc::new(TopicPublishVerb::new(lease()).with_transport(Arc::clone(&manager)));
+        let (published, published_rx) = mpsc::channel();
+        let node = {
+            let verb = Arc::clone(&verb);
+            let topic = topic.clone();
+            late_subscriber(
+                Arc::clone(&manager),
+                topic.clone(),
+                move || {
+                    wait_for_cached_injector(&verb.injectors, &topic);
+                    // Past any single-shot window, so a frame that still
+                    // arrives was never judged by one.
+                    std::thread::sleep(SINGLE_SHOT_MAX_AGE + Duration::from_millis(100));
+                },
+                published_rx,
+            )
+        };
+
+        let result = verb
+            .execute(&movement_request(&topic, UNHURRIED_WAIT_S))
+            .expect("a repeatable publish waits out a late subscriber");
+        published.send(()).unwrap();
+        let (attaching_ns, delivered) = node.join().unwrap();
+
+        assert_eq!(result["frames"], 1);
+        assert_eq!(result["subscribers"], 1);
+        assert_eq!(delivered.len(), 1, "{delivered:?}");
+        assert!(
+            delivered[0] >= attaching_ns,
+            "a repeatable publish must stamp its send time, after the subscriber began to attach"
         );
     }
 }

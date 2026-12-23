@@ -46,9 +46,12 @@ the same entry instead of running the daemon.
   once for both hosts. A library host
   (`RemotePlane::new`) refuses the daemon-only verbs by name with
   `unsupported_host`: `restart` (it restarts a systemd unit), `engage-estop`
-  (it engages the daemon's control lease, sends an `estop` to rcpd and asks for
-  an incident capture; a library host has neither that lease nor an rcpd
-  link), and the act verbs
+  (it engages the daemon's control lease, persists `estop.latch`, sends an
+  `estop` to rcpd and asks for an incident capture; a library host has neither
+  that lease nor an rcpd link), `clear-estop` (it clears the daemon's persisted
+  e-stop latch and syncs `estop_clear` to rcpd), the control-lease verbs
+  `acquire-lease`, `renew-lease`, `release-lease` and `lease-status` (they
+  manage the daemon's exclusive actuation control lease), and the act verbs
   `topic-publish`, `service-call`, `topic-snapshot` and `topic-echo-once` (they
   run on the process's transport singleton and the daemon's schema directory, and
   the two that send are gated by the daemon's e-stop, which a library host does
@@ -183,7 +186,7 @@ the same entry instead of running the daemon.
 | `cerulion_pairing` | both | MIT OR Apache-2.0 | yes | formats + crypto + state machines, plus the machine identity files (`identity`: config directory, machine key, high-water file); no network I/O, no iroh dep (embeds in firmware and in the closed Studio client) |
 | `cerulion_link` | both | MIT OR Apache-2.0 | **no** (pulls iroh, ~390 crates) | thin iroh wrapper: endpoints, dial, framing, relay seam, ops-stream adapter; never depends on `cerulion_core` |
 | `cerulion-wire` | desk | MIT OR Apache-2.0 | yes | standalone wire-format decoder so CLOSED apps decode frames without linking the AGPL `cerulion_core` |
-| `cerulion_ops_proto` | both | MIT OR Apache-2.0 | yes | the `cerulion/ops/1` wire types: BE-`u32`-length JSON framing, `Hello`/`HandshakeReply` version handshake, `Request`/`Response` envelopes, the `Inventory` result, the protocol-only `OpsClient`, and bounded session codecs; depends on serde, serde_json, thiserror and base64 only |
+| `cerulion_ops_proto` | both | MIT OR Apache-2.0 | yes | the `cerulion/ops/1` wire types: BE-`u32`-length JSON framing, `Hello`/`HandshakeReply` version handshake, `Request`/`Response` envelopes, the `Inventory` result, the protocol-only `OpsClient`, bounded session codecs and audit commitments; depends on serde, serde_json, thiserror, base64 and sha2 only |
 | `cerud` | robot | AGPL-3.0-only | yes | deliberately-dumb ops verbs + authz seam + hash-chained receipts + the lease/deadman; transport-agnostic |
 | `cerulion_remoted` | robot | AGPL-3.0-only | **no** (links link + core) | THE robot daemon: endpoint, accept gate, wire plane, pairing verbs, live trust; links `cerulion_wireclient` for `sanitize_peer_text` only |
 | `cerulion_wireclient` | desk | AGPL-3.0-only | **no** (links link + core) | shared `cerulion/wire/2` client substrate (protocol mirror, dial-config parsers, reader loop, epoch push) |
@@ -191,6 +194,92 @@ the same entry instead of running the daemon.
 | `cerulion_accountd` | cloud | AGPL-3.0-only | **no** (web stack) | issuer/CA + accounts + OAuth/device-code login + revocation endpoints + the Team page |
 
 Load-bearing boundary contracts:
+
+- **Recording file writes**: Unix `session_recording::RecordingFile` creates a
+  private audit file without overwriting existing paths. Session IDs are single
+  filename components and the Started event must name that ID. Appends preview
+  the hash chain before the byte-cap decision, reserving room for Exit. Serialized
+  lines, including their newline, must fit the same event limit as both readers.
+  A refused event leaves the file and commitment unchanged; a write or sync error poisons
+  the writer and may leave uncommitted bytes. Started and Exit are synced before
+  success. Ordinary events need a separate durable flush before their witness
+  is advertised. Callers run blocking file work away from async executor threads
+  and forward bytes only after append succeeds. Session audit JSONL is not a bag.
+
+- **Session work ownership**: `session_work::SessionWork` registers work before
+  starting it and retains the first failure. A `CriticalTicket` stays outstanding
+  until dropped; marking it complete records its result, while an unfinished
+  drop records failure. Dropping a blocking task's join handle does not detach it
+  from the registry. After the session driver has joined, `drain` waits for every
+  ticket and seals admission. Nested producers retain their parent ticket until
+  registering their children. `settled` reports sealing, including failed work;
+  it is not a success result. Callers own cancellation and any shutdown deadline.
+
+- **Session audit inspection**: `remote_session::list_recordings_with_incomplete`
+  returns sorted complete heads and unfinished paths. A locally computed head
+  checks structure, not authenticity; `verify_recording_file` and
+  `verify_recording_prefix_file` require a separately retained witness.
+  Complete verification requires an Exit and newline-terminated events.
+  Prefix verification commits only the witnessed events and reports all
+  following bytes as unverified, including malformed or interrupted tails.
+  Inspections open only regular files, bound each event to twice the session
+  frame cap and make no writes. Unix opens refuse final-component symlinks,
+  use nonblocking mode for raced special files and compare descriptor identity.
+
+- **Session settings**: `remote_session::SessionLimits` supplies resource
+  defaults, and `shell_config::ShellFlags` validates parsed options before
+  changing `RemotedConfig`. The caller supplies environment text explicitly;
+  either local off wins, invalid text refuses, and parsing opens no state.
+  Concurrency and recording limits must be positive; zero disables optional
+  wall/idle timeouts, while zero exec stream budgets permit no bytes on that
+  stream. The I/O timeout stays positive. These types configure a session
+  service; the option resolver does not start or install that service.
+  Rust callers constructing `RemotedConfig` with a literal must supply the
+  shell prohibition, resource limits and concurrency fields, or use
+  `RemotedConfig::from_state_root` to obtain their defaults.
+
+- **Shell policy**: `cerulion_remoted::shell_policy::ShellPolicy` and
+  `PairingAuthorizer::with_shell_policy` share a live owner setting. Shell and
+  exec require the owner tier and the effective policy; a missing policy handle
+  refuses execution. An absent persisted file defaults on, while unreadable,
+  malformed, oversized, symlinked or wrongly permissioned files disable access.
+  On Unix, the opened file must match the inspected file. The immutable robot-local
+  prohibition wins over the owner setting. Settings are synced before becoming
+  effective, and a failed persistence attempt disables live access. Ordinary
+  ops and the owner policy handler remain available while shell access is off.
+  These library components authorize and persist settings; they do not launch
+  a process or register a daemon command themselves.
+
+- **Local identity**: `cerulion_wireclient::local_identity` holds the existing
+  never-renamed auth-store lock while reading the account and actual machine key.
+  A busy writer refuses immediately. Identity-only reads never open certificate
+  files; full snapshots also bind the leaf and chain, refusing malformed present
+  proof. Netd delegates its full-snapshot reader to this module and keeps its
+  existing expiry-independent stamp and authorization rules. Callers supply a
+  read-only nonblocking opener; opened descriptors must be regular and bounded.
+  These reads neither create state nor contact the account service.
+  The WAN serving-login adapter also uses the shared bounded reader and parser.
+  The build without WAN retains its local implementation, with literal parsing,
+  FIFO, regular-symlink and size-bound tests pinning parity. An empty saved
+  session token is metadata for account actions, not a new prior-login or
+  durable-pairing prerequisite; the public identity stamp excludes token bytes.
+
+- **Owner presentation**: the wireclient owner-pair exchange offers ordinary ops
+  versions 1 through 2. Its checked entry point runs the caller's identity check
+  once after a supported acknowledgement and before writing the certificate.
+  A failed check sends no pairing request. The caller owns the account/key/epoch
+  comparison and the transport deadline, and must discard a failed stream.
+  The original entry point remains available to callers with a fixed identity.
+
+- **Linux session cleanup**: `remote_session::processes` checks non-reaping waits,
+  process enumeration, readiness and signal syscalls before spawn. Native pidfds
+  bind each signal to its captured process. Only an unavailable pidfd syscall permits the
+  ordinary fallback; its last SID/birth-time check cannot be atomic with the
+  numeric-PID signal. The caller retains the unreaped session leader until cleanup
+  returns, pinning its SID. Repeated scans include ordinary job-control groups;
+  unreadable session state is an error, not an empty-session success. The blocking
+  scan has a 250 ms deadline and requires two empty scans. It is lifecycle cleanup,
+  not containment of a process that escapes the session or continually forks.
 
 - **The AGPL/closed boundary for the connect worker is a PROCESS boundary**: the closed Studio spawns
   the AGPL `cerulion-connectd` binary exactly as it spawns the gateway/vizd
@@ -222,6 +311,40 @@ Load-bearing boundary contracts:
   session id, recording chain head and event count; validating its shape does
   not verify the recording. `session_test.rs` pins the frame bytes and refusal
   boundaries. `OpsClient` continues to issue ordinary verb calls.
+- **Ops session negotiation** keeps the `cerulion/ops/1` ALPN and negotiates the
+  message version inside Hello. Ordinary ops accept versions 1 and 2; an absent
+  session field means ordinary ops, and that mode is omitted when encoding.
+  Shell and exec require version 2 plus a service that supports their execution.
+  `cerud::server::OpsServer` rejects either command mode before acknowledgement or
+  verb dispatch. `OpsClient` rejects a chosen version outside its offered range
+  or the build's supported range. Rust clients constructing Hello literals must
+  add `session: SessionKind::Ops` or use `Hello::current()`; the re-export from
+  `cerud::protocol` has the same field. A version-1 ordinary client still
+  negotiates version 1 and receives the same request/response envelopes.
+- **Exec transport stays with the caller**: `ExecClient` builds an argv-only
+  Hello, validates the handshake and session order, and collects stdout/stderr
+  within explicit byte limits. It sends no network traffic and opens no files.
+  The caller authenticates the transport, sends the returned `StdinEof`, applies
+  its deadline, and persists checkpoint events outside the robot. Reaching a
+  capture limit discards further captured bytes while continuing to consume
+  frames; the result combines local and robot truncation flags. Only a valid
+  final Exit produces a complete result. Timeout or connection loss leaves a
+  partial result and must never trigger automatic command replay. OPS uses
+  big-endian framing; the link crate's wire-plane framing is little-endian.
+  `exec_client_test.rs` also pins direct typed-frame refusals, duplicate
+  checkpoints, final status/truncation combinations and independent partial
+  snapshots.
+- **Session audit commitments** use a domain-separated SHA-256 chain over the
+  canonical event JSON documented in `cerulion_ops_proto::recording`. The builder
+  requires exactly one initial Started event, monotonic timestamps and no event
+  after Exit; a refused append preserves its state. Verification requires a
+  session id, event count and chain head retained by the client outside the
+  recording's storage. A locally rewritten, self-consistent chain does not prove
+  authenticity. `verify_recording` requires Exit; `verify_recording_prefix`
+  verifies only the exact prefix covered by its witness. The JSON audit events
+  describe process I/O; graph recording bags remain MCAP. Independent shell and
+  exec vectors are in `crates/cerulion_ops_proto/tests/fixtures/recording_shell_golden.jsonl`
+  and `crates/cerulion_ops_proto/tests/fixtures/recording_exec_golden.jsonl`.
 - **`cerulion-wire` deliberately duplicates the wire structs** (40-byte header,
   8-byte offset entry) so the permissive decode seam stands alone. Byte
   compatibility is pinned by `crates/cerulion_core/tests/wire_lockstep_test.rs` (the
@@ -413,9 +536,12 @@ ops protocol still runs the verbs the robot registers (for example `restart` and
 `engage-estop`), the act verbs among them (§5.1): with `CAP_TELEOP` and
 role ≥ OPERATOR a desk publishes a message on a robot topic (`topic-publish`) or
 calls a robot service (`service-call`), both refused while the e-stop latch is
-engaged and neither taking the control lease, and with `CAP_OBSERVE` and
-role ≥ VIEWER it reads one message of a topic (`topic-echo-once`) or a camera
-snapshot (`topic-snapshot`).
+engaged or while another operator holds an active control lease (e-stop checked
+first), and with `CAP_OBSERVE` and role ≥ VIEWER it reads one message of a topic
+(`topic-echo-once`), a camera snapshot (`topic-snapshot`), or the control lease
+state (`lease-status`). With `CAP_TELEOP` and role ≥ OPERATOR a desk manages the
+exclusive control lease (`acquire-lease`, `renew-lease`, `release-lease`);
+preempting an active operator lease additionally requires role `OWNER`.
 
 - **The verb → capability table is the sacred security surface** (module docs of
   `authorizer.rs`): bootstrap verbs (`claim`/`pair`/`present-grant`/
@@ -429,10 +555,11 @@ snapshot (`topic-snapshot`).
   role ≥ OPERATOR; `clear-estop` needs the OPERATOR role or higher and is
   refused to a row whose principal is cloud whether the allow-from-cloud switch
   is on or off (class `NonCloud`: the authorizer refuses it before dispatch, so
-  the refusal is receipted `Denied`); `estop-status` needs `CAP_OBSERVE` AND the
-  VIEWER role or higher; no host registers either e-stop verb, so a caller
-  the authorizer admits gets `unknown_verb`; an UNCLASSIFIED verb is DENIED,
-  never fail-open. Lower `Role` value = higher privilege.
+  the refusal is receipted `Denied`), and is registered on the daemon (refused
+  with `unsupported_host` on an embedded host); `estop-status` needs
+  `CAP_OBSERVE` AND the VIEWER role or higher (no host registers `estop-status`
+  yet, so a caller the authorizer admits gets `unknown_verb`); an UNCLASSIFIED
+  verb is DENIED, never fail-open. Lower `Role` value = higher privilege.
 - **The pairing subject is always the authenticated device key**, never read
   from client args (`pairing_verbs.rs` module docs; `ops_loopback_test.rs`).
   Validity, anti-rollback and the CPace TTL are evaluated against the robot's
@@ -449,12 +576,24 @@ snapshot (`topic-snapshot`).
 - **E-stop is not serialized behind other sessions at the transport layer**: ops sessions are served
   CONCURRENTLY over one `Arc<cerud::OpsServer>` whose receipt sink is a
   brief-append mutex; a stalled/hostile session parks on a blocking read holding
-  no lock; a paired `engage-estop` reaches the lease immediately, its safety
-  EFFECT running BEFORE its audit receipt (e-stop is non-mutating, so no intent
-  receipt precedes it; see `crates/cerud/src/server.rs`). Each session is bounded by
+  no lock. Unpaired `OpsBootstrapOnly`, refused, unknown-ALPN, and no-plane
+  skeleton connections share a 64-permit concurrency cap
+  (`MAX_UNPAIRED_SESSIONS` / `needs_unpaired_session_permit` in `daemon.rs`),
+  closing excess arrivals immediately with `unpaired session cap` (flood-suppressed
+  via `FailureRegimeLatch`), and unpaired bootstrap sessions must deliver their
+  opening `cerud` frame asynchronously within
+  `OPS_BOOTSTRAP_FIRST_FRAME_DEADLINE` (5 s, `ops.rs`) before entering
+  `spawn_blocking`. Paired `OpsAdmit`, `WireAdmit`, and `RcpAdmit` sessions on
+  their wired planes are exempt from the 64-permit cap so throwaway peers cannot
+  saturate the runtime's 512-thread blocking pool ahead of a paired
+  `engage-estop`; paired sessions still share that 512-thread blocking pool with
+  one another. Once admitted to the ops
+  server, a paired `engage-estop` runs its safety EFFECT BEFORE its audit
+  receipt (e-stop is non-mutating, so no intent receipt precedes it; see
+  `crates/cerud/src/server.rs`). Each session is bounded by
   `OPS_SESSION_DEADLINE` (120 s, `ops.rs`; a resource guard, not a
   serialization point). Pinned by `estop_starvation_test.rs`, which also
-  doc-pins the 120 s value. Engaging the e-stop additionally publishes ONE
+  doc-pins the 120 s and 5 s values. Engaging the e-stop additionally publishes ONE
   incident capture request onto the machine-local flashback channel
   (`remoted/src/flashback.rs`), best-effort by design: a failed ask never
   fails the e-stop, and the verb type cannot be built without a real ask in a
@@ -1012,6 +1151,15 @@ The full lifecycle is `docs/revocation.md`; the contributor invariants:
   a stolen desk. Session refreshes are serialized across processes by an
   exclusive lock beside `auth.json` (`.auth-refresh.lock`): a refresh token is
   single-use, and the loser of a race uses the session the winner wrote.
+  netd's shutdown, and the teardown before a robot server restart, send the
+  worker SIGTERM as they begin (`EpochSync::signal_stop`, before the robot
+  server stops), and the stop grace runs from that signal. The worker's handler only sets the `stopping` flag
+  `robot_bootstrap::sync_epoch` takes, after which it starts no session
+  fallback, refresh (`login_cmd::refresh_session_if_stale_unless_stopping`
+  reads the flag before the refresh lock and again before the exchange) or
+  certificate renewal, so the grace only has to cover one exchange in flight.
+  Requests that spend no token (the robot-proof fetch, an access read) may
+  still run and end at the grace.
 - **Desks also push.** Both desk dial paths carry the cached epoch
   unconditionally; there is deliberately NO knob to withhold it (by
   design: a withholding knob would be a footgun). The shared substrate is
@@ -1157,7 +1305,7 @@ platforms: most in the crate-tests job; `cerulion_connectd` and
 | `crates/cerulion_remoted/tests/loopback_test.rs` | Accept-gate routing over real endpoints (wire refuses unpaired; ops bootstraps) |
 | `crates/cerulion_remoted/tests/ops_loopback_test.rs` | The real ops plane over iroh: verbs, receipts, pair-then-allowed |
 | `crates/cerulion_remoted/tests/wire_plane_test.rs` | Wire plane e2e: catalog/demand/schema/status, byte-exact frames, demand gate |
-| `crates/cerulion_remoted/tests/estop_starvation_test.rs` | E-stop bounded latency under hostile concurrent sessions; the 120 s doc pin |
+| `crates/cerulion_remoted/tests/estop_starvation_test.rs` | E-stop bounded latency under 600 stalled bootstrap sessions and shared 64-permit unpaired/refused/skeleton cap; 5 s bootstrap first-frame deadline and error arms; 120 s and 5 s doc pins |
 | `crates/cerulion_remoted/tests/offline_connect_test.rs` | Established pairing connects with issuer down + relay unreachable |
 | `crates/cerulion_remoted/tests/epoch_push_e2e_test.rs` | Desk-push epoch through production plane/sink/gate/sweep |
 | `crates/cerulion_remoted/tests/daemon_epoch_sink_test.rs` / `daemon_demand_gate_test.rs` | Inert-wiring pins: the sink/authorizer wired by `serve_endpoint` itself |

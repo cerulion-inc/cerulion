@@ -70,8 +70,10 @@
 //!
 //! * [`ListenerCountTiming::BeforeNotify`] (the caller already had the count —
 //!   the elision gate, the boundary resweep). A listener that
-//!   ATTACHES in the window can only raise `triggered`, never fabricate a
-//!   shortfall. A listener that DEREGISTERS in the window shows up once as
+//!   ATTACHES after the count was read can only raise `triggered`. One that
+//!   attached just BEFORE it can fabricate a shortfall: the service counts a
+//!   listener when it claims its slot, a moment before this notifier can reach
+//!   it. That listener, and one that DEREGISTERS in the window, each show up once as
 //!   `undelivered` — one `warn!`, one counter bump — and then the latch re-arms
 //!   SILENTLY on the next healthy notify: a lone-warn regime leaves
 //!   `suppressed == 0`, which is exactly the case [`NotifyDeliveryLatch::on_notify`]

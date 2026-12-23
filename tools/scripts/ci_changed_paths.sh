@@ -20,15 +20,18 @@
 # `$BASE` above is the tip the pull request was merged onto whenever the event's
 # `base.sha` is an ancestor of the checked-out merge commit's first parent, and
 # ci.yml takes the base from that first parent. Otherwise `$BASE` is `base.sha`
-# itself.
+# itself. On a `merge_group` run `$BASE` is the commit where the group leaves its
+# target branch, so the diff holds the group and every group queued ahead of it
+# that has not merged yet.
 #
 # FOUR CLASSES, and two directions. `packaging` only ever ADDS work: it runs a
 # push-only job on a pull request that touches its inputs. `code`, `docs` and
 # `pkgs` do the opposite: ci.yml gates test steps on them, so a rule that is too
 # NARROW skips a test the change could have broken, and skips it silently. Every
 # rule below is therefore fail-closed: an unclassifiable path, an event that is
-# not a pull request, a switch this script cannot read, or a selector that
-# refuses, all select EVERYTHING.
+# not a pull request (a harness-only merge group aside), a harness path beside
+# any other path, a switch this script cannot read, or a selector that refuses,
+# all select EVERYTHING.
 #
 # `packaging` is the inputs of the `deb-smoke` job (Debian and APT package
 # smoke). That job is push-only because it is 22 minutes of compression-bound
@@ -54,11 +57,15 @@
 #
 # `code`, `docs`, `pkgs`: the test-impact selection. THE RULES, IN THIS ORDER.
 #
-#   1. Not a `pull_request` event. Selection gates pull-request runs ONLY.
-#      `merge_group` and `push` runs on `main` stay full: the queue run is the
-#      last gate before `main` and the one place a miss has no later catch.
+#   1. Not a `pull_request` event, with ONE exception: a `merge_group` run
+#      whose every changed path is under `harness/` (rule 6). Every other
+#      `merge_group` run, an empty one included, and every `push` run on `main`
+#      stays full: the queue run is the last gate before `main` and the one place
+#      a miss has no later catch.
 #   2. `CI_SELECTION` is `off`, or carries any value this script does not know.
 #      One repository variable stops an outward misfire with no pull request.
+#      Then, read over the WHOLE change before any path is judged: a path under
+#      `harness/` beside any path outside it selects everything.
 #   3. A WORKSPACE-LEVEL INPUT. Any `Cargo.toml` (root or member: feature
 #      unification and `default-members` change another package's build without
 #      touching it), `Cargo.lock`, `.cargo/**`, `.config/**`, `rust-toolchain*`,
@@ -81,7 +88,14 @@
 #      carry crates (one of them a workspace member reached through a path
 #      dev-dependency), and a path alone cannot say which workspace they belong
 #      to.
-#   6. Anything else selects everything.
+#   6. A path under `harness/`, in a change whose every path is under it: every
+#      package the doc-pin markers in ci.yml name as reading `harness` is
+#      touched, and nothing else. The folder is Python, shell and data that no
+#      Rust package builds, so a harness-only change selects no package a
+#      marker does not name and every per-package test step skips, on every
+#      runner. The folder's own checks are the `harness` job, which runs on
+#      every event whatever this script answers.
+#   7. Anything else selects everything.
 #
 # `pkgs` is the selector's answer over the touched set: the reverse cargo
 # dependency closure UNIONED with the observation edges
@@ -107,12 +121,14 @@ set -euo pipefail
 
 ROOT=$(cd "$(dirname "$0")/../.." && pwd)
 
-# The workflow whose doc-pin markers rule 5 reads.
+# The workflow whose doc-pin markers rules 5 and 6 read.
 CI_WORKFLOW_REL=".github/workflows/ci.yml"
 # The derived observation-edge table the selector unions into the closure.
 OBSERVATION_EDGES_REL="tools/ci/observation_edges.tsv"
 # The selector.
 SELECTOR_REL="tools/scripts/ci_selected_packages.py"
+# The code-derived test router (also classifies crates/cerulion_py inputs).
+ROUTER_REL="tools/scripts/ci_test_router.py"
 
 # The sentinel that means "every package", in the touched set and in `pkgs`.
 EVERY=all
@@ -121,6 +137,7 @@ EVERY=all
 PACKAGING_PATHS='
 tools/scripts/build_deb.sh
 tools/scripts/test_build_deb.sh
+tools/scripts/stage_harness.sh
 tools/scripts/build_release_linux_container.sh
 tools/scripts/check_release_glibc.py
 tools/scripts/check_no_dev_issuer.sh
@@ -161,6 +178,20 @@ matches_packaging() {
             *)  [ "$path" = "$entry" ] && return 0 ;;
         esac
     done <<< "$PACKAGING_PATHS"
+    return 1
+}
+
+# The harness tree, one prefix, read by rule 6 and by the mixed-change rule, so
+# the two cannot disagree on what is inside it. Its doc-pin root is the prefix
+# without the separator.
+HARNESS_PREFIX='harness/'
+HARNESS_ROOT=${HARNESS_PREFIX%/}
+
+matches_harness() {
+    # $1 is one changed path.
+    case "$1" in
+        "$HARNESS_PREFIX"*) return 0 ;;
+    esac
     return 1
 }
 
@@ -259,8 +290,9 @@ marker_packages_for_root() {
 # Kept separate so the self-test can drive the RULES without a cargo resolve.
 classify_touched() {
     local docs=false everything=false path owner name root entry rule
-    local touched=" " reasons=""
+    local touched=" " reasons="" input
     local switch=${CI_SELECTION:-on}
+    local harness_seen=false other_seen=false harness_only=false
 
     # One token per RULE that fired, so the log line and every self-test row
     # name the rule rather than the answer. Two rules that agree on the answer
@@ -286,7 +318,24 @@ $1
         esac
     }
 
-    if [ "${GITHUB_EVENT_NAME:-}" != "pull_request" ]; then
+    # The whole change, read once before any path is judged: rule 1's exception
+    # and the mixed-change rule both ask whether EVERY path is under the harness
+    # tree, which no single path can answer. An empty change is not harness-only.
+    input=$(cat)
+    while IFS= read -r path; do
+        [ -n "$path" ] || continue
+        if matches_harness "$path"; then
+            harness_seen=true
+        else
+            other_seen=true
+        fi
+    done <<< "$input"
+    if $harness_seen && ! $other_seen; then
+        harness_only=true
+    fi
+
+    if [ "${GITHUB_EVENT_NAME:-}" != "pull_request" ] \
+        && ! { [ "${GITHUB_EVENT_NAME:-}" = "merge_group" ] && $harness_only; }; then
         everything=true
         note "event:${GITHUB_EVENT_NAME:-none}"
     elif [ "$switch" != "on" ]; then
@@ -294,6 +343,11 @@ $1
         # cannot read, and an unreadable switch selects everything.
         everything=true
         note "switch:$switch"
+    elif $harness_seen && $other_seen; then
+        # A harness path beside any other path: the narrow answer is for a
+        # change that is ALL harness, never for one that only includes some.
+        everything=true
+        note "harness-mixed"
     fi
 
     while IFS= read -r path; do
@@ -358,11 +412,23 @@ $1
         case "$path" in
             crates/*) everything=true; note "unowned-crate"; continue ;;
             docs/*|benches/*|examples/*) continue ;;
+        esac
+        if matches_harness "$path"; then
+            # Rule 6. Reached only in a harness-only change: a mixed one
+            # selected everything above and skips this loop.
+            note "harness"
+            while IFS= read -r name; do
+                [ -n "$name" ] || continue
+                touch_package "$name"
+            done < <(marker_packages_for_root "$HARNESS_ROOT")
+            continue
+        fi
+        case "$path" in
             *.md) continue ;;
         esac
         everything=true
         note "unknown-path"
-    done
+    done <<< "$input"
 
     # QUOTED, so a reason naming a path with a space stays ONE token. The
     # accumulator is newline separated, so the sort and the join need no word
@@ -426,8 +492,45 @@ select_packages() {
     return 1
 }
 
+# Code-derived routing for `Python client (macos-latest)`.
+#
+# Runs unconditionally on `push` to `main`, `workflow_dispatch`, when
+# `CI_SELECTION` is not `on`, or when `merge_group` has no changed paths (e.g.
+# unresolved merge base). On `pull_request` (and `merge_group` with changed
+# paths), delegates to `tools/scripts/ci_test_router.py --python-client`, which
+# derives the inputs from `crates/cerulion_py` metadata, ci.yml's `python-client`
+# root builds, and pytest source references. Fails closed (`true`) on any error.
+classify_python_macos() {
+    local input=$1 switch=${CI_SELECTION:-on} event=${GITHUB_EVENT_NAME:-}
+    local out val why
+    if [ "$event" != "pull_request" ] && [ "$event" != "merge_group" ]; then
+        printf 'python_macos=true\nreason=event:%s\n' "${event:-none}"
+        return 0
+    fi
+    if [ "$switch" != "on" ]; then
+        printf 'python_macos=true\nreason=switch:%s\n' "$switch"
+        return 0
+    fi
+    if [ "$event" = "merge_group" ] && [ -z "${input//[[:space:]]/}" ]; then
+        printf 'python_macos=true\nreason=event:merge_group-empty\n'
+        return 0
+    fi
+    if out=$(printf '%s\n' "$input" \
+            | python3 -B "$ROOT/$ROUTER_REL" --python-client 2>&1); then
+        val=$(printf '%s\n' "$out" | sed -n 's/^python_macos=//p')
+        why=$(printf '%s\n' "$out" | sed -n 's/^reason=//p')
+        if [ "$val" = "true" ] || [ "$val" = "false" ]; then
+            printf 'python_macos=%s\nreason=%s\n' "$val" "${why:-none}"
+            return 0
+        fi
+    fi
+    printf 'ci_changed_paths: python-client router refused, failing closed: %s\n' "${out:-empty}" >&2
+    printf 'python_macos=true\nreason=router-fallback\n'
+}
+
 classify() {
     local packaging=false path lines code docs touched reason pkgs
+    local py_lines python_macos py_reason
     local input
     input=$(cat)
     while IFS= read -r path; do
@@ -444,14 +547,20 @@ classify() {
     reason=$(printf '%s\n' "$lines" | sed -n 's/^reason=//p')
     pkgs=$(select_packages "$touched")
 
+    py_lines=$(classify_python_macos "$input")
+    python_macos=$(printf '%s\n' "$py_lines" | sed -n 's/^python_macos=//p')
+    py_reason=$(printf '%s\n' "$py_lines" | sed -n 's/^reason=//p')
+
     # THE REASON, on its own line with the fixed `selection:` prefix, and NOT as
     # a `<name>=<value>` output: it is for the reader of the log, and the step
-    # that consumes this writes only the four named classes to `$GITHUB_OUTPUT`.
+    # that consumes this writes only the named classes to `$GITHUB_OUTPUT`.
     printf 'selection: reason=%s\n' "$reason"
+    printf 'selection: python-macos %s (%s)\n' "$python_macos" "${py_reason:-none}"
     printf 'packaging=%s\n' "$packaging"
     printf 'code=%s\n' "$code"
     printf 'docs=%s\n' "$docs"
     printf 'pkgs=%s\n' "$pkgs"
+    printf 'python_macos=%s\n' "$python_macos"
 }
 
 self_test() {
@@ -467,6 +576,7 @@ self_test() {
     # `<input paths>|<expected packaging>`; `;` separates paths.
     local packaging_cases='
 tools/scripts/build_deb.sh|true
+tools/scripts/stage_harness.sh|true
 tools/scripts/build_release_linux_container.sh|true
 tools/scripts/check_no_dev_issuer.sh|true
 docs/packaging/apt.md|true
@@ -487,7 +597,7 @@ crates/cerulion_core/src/wire.rs;tools/scripts/build_apt_repo.sh|true
 crates/cerulion_core/src/wire.rs;README.md|false
 |false
 '
-    local line paths want got
+    local line paths want got event switch head
     while IFS= read -r line; do
         [ -n "$line" ] || continue
         cases=$((cases + 1))
@@ -567,10 +677,27 @@ pull_request;;LICENSE|true|true|all|unknown-path
 pull_request;;.github/CODEOWNERS|true|true|all|unknown-path
 pull_request;;CITATION.cff|true|true|all|unknown-path
 pull_request;;README.md|true|true|cerulion_cli_engine|docs:README.md
+pull_request;;harness/install.sh|false|false||harness
+pull_request;;harness/install.sh,harness/tests/test_pins.py|false|false||harness
+pull_request;;harness/README.md|false|true||docs:md,harness
+pull_request;;harness/install.sh,crates/cerulion_core/src/wire.rs|true|true|all|harness-mixed
+pull_request;;harness/install.sh,README.md|true|true|all|harness-mixed
+pull_request;;harness/install.sh,docs/harness.md|true|true|all|harness-mixed
+pull_request;;harness/Cargo.toml|true|true|all|workspace-input:Cargo.toml
+pull_request;;harness/build.rs|true|true|all|workspace-input:build.rs
+pull_request;;harnessx/install.sh|true|true|all|unknown-path
+pull_request;off;harness/install.sh|true|true|all|switch:off
+merge_group;;harness/install.sh|false|false||harness
+merge_group;;harness/install.sh,harness/README.md|false|true||docs:md,harness
+merge_group;;harness/install.sh,crates/cerulion_core/src/wire.rs|true|true|all|event:merge_group
+merge_group;;harness/install.sh,README.md|true|true|all|event:merge_group
+merge_group;;|true|true|all|event:merge_group
+merge_group;off;harness/install.sh|true|true|all|switch:off
+push;;harness/install.sh|true|true|all|event:push
+workflow_dispatch;;harness/install.sh|true|true|all|event:workflow_dispatch
 pull_request;;My Notes.md|false|true||docs:My Notes.md
 pull_request;;|false|false||none
 '
-    local event switch head
     while IFS= read -r line; do
         [ -n "$line" ] || continue
         cases=$((cases + 1))
@@ -690,8 +817,46 @@ $name
             ;;
     esac
 
+    # ---- code-derived python_macos routing ---------------------------------
+    # `<event>;<switch>;<paths>|<expected python_macos>`
+    local py_cases='
+push;;crates/cerulion_viz/bin/cerulion_vizd/src/main.rs|true
+workflow_dispatch;;crates/cerulion_viz/bin/cerulion_vizd/src/main.rs|true
+pull_request;off;crates/cerulion_viz/bin/cerulion_vizd/src/main.rs|true
+pull_request;on;crates/cerulion_py/src/lib.rs|true
+pull_request;on;docs/python.md|true
+pull_request;on;crates/cerulion_cli_engine/src/starters/obstacle_avoidance/README.md|true
+pull_request;on;crates/cerulion_cli_engine/AGENTS.md|false
+pull_request;on;crates/cerulion_core/src/wire.rs|true
+pull_request;on;crates/cerulion_core/tests/replay_test.rs|false
+pull_request;on;crates/cerulion_viz/bin/cerulion_vizd/src/main.rs|false
+pull_request;on;docs/user-api.md|false
+pull_request;on;harness/install.sh|false
+pull_request;on;.github/workflows/ci.yml|true
+merge_group;on;crates/cerulion_viz/bin/cerulion_vizd/src/main.rs|false
+merge_group;on;crates/cerulion_py/src/lib.rs|true
+merge_group;on;|true
+'
+    while IFS= read -r line; do
+        [ -n "$line" ] || continue
+        cases=$((cases + 1))
+        head=${line%%|*}
+        event=${head%%;*}
+        head=${head#*;}
+        switch=${head%%;*}
+        paths=${head#*;}
+        want=${line#*|}
+        got=$(GITHUB_EVENT_NAME=$event CI_SELECTION=$switch classify_python_macos "${paths//,/$'\n'}" \
+              | sed -n 's/^python_macos=//p')
+        if [ "$got" != "$want" ]; then
+            printf 'ci_changed_paths self-test: python_macos [%s %s] %s -> %s, wanted %s\n' \
+                "$event" "${switch:-<unset>}" "${paths:-<empty>}" "$got" "$want" >&2
+            fails=$((fails + 1))
+        fi
+    done <<< "$py_cases"
+
     # ---- THE EMERGENCY STOP DOES NOT BREAK THIS GATE ---------------------
-    # `lint` runs this self-test with the workflow-level environment, so the
+    # `lint-gates` runs this self-test with the workflow-level environment, so the
     # repository variable `CI_SELECTION=off` reaches it. Every arm above pins
     # the switch, and this arm proves it by running the WHOLE suite again with
     # the variable set: turning the selection off must red nothing.

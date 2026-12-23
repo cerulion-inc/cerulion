@@ -380,12 +380,11 @@ const DECLARED_SITES: &[Declared] = &[
     },
     Declared {
         path: "cerulion_cli_engine/src/state_arm_attach.rs",
-        interpolation: 4,
+        interpolation: 3,
         pass_through: 0,
         messages: &[
             "Flashback STATE capture is OFF for this process — forking a #49542ebf",
             "Flashback STATE capture is OFF for this process — its {} MiB#a191a3af",
-            "Flashback capture plane ARMED for this deployment — every ra#14008da8",
             "Flashback capture plane ARMED — this run anchors node state #fa2c82bd",
         ],
         reason: "DEBT (CLI operator surface): lines splicing a runtime \
@@ -564,6 +563,25 @@ const DECLARED_SITES: &[Declared] = &[
                  is the whole message at one level per arm; `refuse` forwards \
                  the refusal paragraph `refusal_message` built, the same \
                  string set as the rcl error state",
+    },
+    Declared {
+        path: "rmw_cerulion/src/api/pubsub.rs",
+        interpolation: 0,
+        pass_through: 4,
+        messages: &[
+            "{fallback}#1fbb968f",
+            "{text}#bf0d7d04",
+            "{text}#bf0d7d04",
+            "{text}#bf0d7d04",
+        ],
+        reason: "PASS-THROUGH: `report_publish_failure` logs `fallback`, one of \
+                 the constant texts `publish failed`, `SHM loan failed` or \
+                 `serialized publish failed` the \
+                 publish paths logged before, when a publish fails for any \
+                 reason other than the slice ceiling; on a ceiling refusal it \
+                 logs `text`, the whole over-ceiling paragraph that names the \
+                 topic, type, size and limit, the same string set as the rcl \
+                 error state",
     },
 ];
 
