@@ -299,7 +299,9 @@ impl IdentityLayout {
 
     /// The shared read path when no machine-key rotation is pending: reconcile
     /// canonical and legacy, returning `None` when neither exists.
-    fn load_existing_without_rotation(&self) -> Result<Option<(MachineKey, KeyOrigin)>, PairingError> {
+    fn load_existing_without_rotation(
+        &self,
+    ) -> Result<Option<(MachineKey, KeyOrigin)>, PairingError> {
         let canonical = self.device_key_path();
         let legacy = self.legacy_desk_key_path();
         let canonical_key = read_key_file_if_present(&canonical)?;
@@ -1384,7 +1386,7 @@ mod rotation_recovery_tests {
         write_private_atomic(&layout.device_key_rotation_state_path(), b"replaced\n").unwrap();
 
         let before = snapshot_tree(dir.path());
-        assert_eq!(layout.load_machine_key().unwrap(), None);
+        assert!(layout.load_machine_key().unwrap().is_none());
         let err = layout
             .load_or_create_machine_key()
             .expect_err("must not create a fresh key during pending rotation");

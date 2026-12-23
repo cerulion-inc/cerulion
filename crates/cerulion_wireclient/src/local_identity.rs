@@ -203,9 +203,8 @@ fn read_identity_locked(
         identity_cache::pairing_account_id(&auth_account_id).map_err(|_| SnapshotError::Account)?;
     let layout = cerulion_pairing::identity::IdentityLayout::at(home);
     let identity_dir = layout.identity_dir();
-    let pending_rotation =
-        std::fs::symlink_metadata(identity_dir.join("device.key.bak")).is_ok()
-            || std::fs::symlink_metadata(identity_dir.join("device.key.rotation")).is_ok();
+    let pending_rotation = std::fs::symlink_metadata(identity_dir.join("device.key.bak")).is_ok()
+        || std::fs::symlink_metadata(identity_dir.join("device.key.rotation")).is_ok();
     let seed: [u8; 32] = if pending_rotation {
         match layout.load_machine_key() {
             Ok(Some(key)) => *key.seed(),

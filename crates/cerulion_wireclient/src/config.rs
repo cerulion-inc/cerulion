@@ -227,9 +227,7 @@ pub fn resolve_or_create_desk_seed(path: &Path) -> ConnectResult<[u8; 32]> {
 
 /// Infer the machine [`cerulion_pairing::identity::IdentityLayout`] when `path`
 /// spells `<config>/desk.key` or `<config>/identity/device.key`.
-fn layout_for_machine_key_path(
-    path: &Path,
-) -> Option<cerulion_pairing::identity::IdentityLayout> {
+fn layout_for_machine_key_path(path: &Path) -> Option<cerulion_pairing::identity::IdentityLayout> {
     use std::ffi::OsStr;
 
     use cerulion_pairing::identity::{
@@ -262,9 +260,9 @@ fn layout_for_machine_key_path(
 fn load_desk_seed(path: &Path) -> ConnectResult<[u8; 32]> {
     if let Some(layout) = layout_for_machine_key_path(path) {
         let identity_dir = layout.identity_dir();
-        let pending_rotation =
-            std::fs::symlink_metadata(identity_dir.join("device.key.bak")).is_ok()
-                || std::fs::symlink_metadata(identity_dir.join("device.key.rotation")).is_ok();
+        let pending_rotation = std::fs::symlink_metadata(identity_dir.join("device.key.bak"))
+            .is_ok()
+            || std::fs::symlink_metadata(identity_dir.join("device.key.rotation")).is_ok();
         if pending_rotation {
             match layout.load_machine_key() {
                 Ok(Some(key)) => return Ok(*key.seed()),

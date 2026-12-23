@@ -1306,7 +1306,11 @@ mod tests {
         fs::create_dir_all(layout.identity_dir()).unwrap();
         fs::write(layout.legacy_desk_key_path(), old_seed).unwrap();
         fs::write(layout.identity_dir().join("device.key.bak"), old_seed).unwrap();
-        fs::write(layout.identity_dir().join("device.key.rotation"), b"prepared\n").unwrap();
+        fs::write(
+            layout.identity_dir().join("device.key.rotation"),
+            b"prepared\n",
+        )
+        .unwrap();
         fs::write(layout.device_key_path(), new_seed).unwrap();
 
         let snap = login_snapshot_at(&layout, &auth_path).unwrap();

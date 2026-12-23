@@ -340,7 +340,11 @@ mod tests {
         let old_seed = [0x11u8; 32];
         let new_seed = [0x22u8; 32];
         std::fs::write(layout.identity_dir().join("device.key.bak"), old_seed).unwrap();
-        std::fs::write(layout.identity_dir().join("device.key.rotation"), b"prepared\n").unwrap();
+        std::fs::write(
+            layout.identity_dir().join("device.key.rotation"),
+            b"prepared\n",
+        )
+        .unwrap();
         std::fs::write(layout.device_key_path(), new_seed).unwrap();
         std::fs::write(layout.legacy_desk_key_path(), old_seed).unwrap();
 

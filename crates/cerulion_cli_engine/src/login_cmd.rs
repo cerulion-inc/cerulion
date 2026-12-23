@@ -1909,14 +1909,13 @@ fn repair_pending_rotation_locked(
     match phase {
         RotationPhase::Prepared => {
             if backup_exists {
-                let old_key = cerulion_pairing::identity::read_key_file(&backup_path).map_err(
-                    |e| {
+                let old_key =
+                    cerulion_pairing::identity::read_key_file(&backup_path).map_err(|e| {
                         CliError::Login(format!(
                             "reading machine key backup ({}): {e}",
                             backup_path.display()
                         ))
-                    },
-                )?;
+                    })?;
                 write_private_atomic(&canonical, old_key.seed(), "restoring old machine key")?;
                 write_private_atomic(&legacy, old_key.seed(), "restoring legacy desk.key")?;
                 remove_if_present_and_sync(&backup_path, "removing machine key backup")?;
@@ -1925,14 +1924,13 @@ fn repair_pending_rotation_locked(
         }
         RotationPhase::Replaced => {
             if backup_exists {
-                let old_key = cerulion_pairing::identity::read_key_file(&backup_path).map_err(
-                    |e| {
+                let old_key =
+                    cerulion_pairing::identity::read_key_file(&backup_path).map_err(|e| {
                         CliError::Login(format!(
                             "reading machine key backup ({}): {e}",
                             backup_path.display()
                         ))
-                    },
-                )?;
+                    })?;
                 reconcile_rotated_key_names_locked(layout, &old_key)?;
             } else {
                 remove_if_present_and_sync(&state_path, "removing machine key rotation state")?;
@@ -1940,14 +1938,13 @@ fn repair_pending_rotation_locked(
         }
         RotationPhase::Registered => {
             if backup_exists {
-                let old_key = cerulion_pairing::identity::read_key_file(&backup_path).map_err(
-                    |e| {
+                let old_key =
+                    cerulion_pairing::identity::read_key_file(&backup_path).map_err(|e| {
                         CliError::Login(format!(
                             "reading machine key backup ({}): {e}",
                             backup_path.display()
                         ))
-                    },
-                )?;
+                    })?;
                 reconcile_rotated_key_names_locked(layout, &old_key)?;
             }
             clear_all_team_credentials(&layout.identity_dir())?;
@@ -2247,9 +2244,7 @@ fn register_device_for_login(
             ensure_device_key_seed_in(&layout)
         })())
     })
-    .map_err(|e| {
-        CliError::Login(format!("locking credential store for device key load: {e}"))
-    })??;
+    .map_err(|e| CliError::Login(format!("locking credential store for device key load: {e}")))??;
     match register_device_key_attempt(client, base, session_token, &seed, "human")? {
         DeviceRegistrationAttempt::Issued(issued) => {
             auth::with_store_lock(&auth_path, || Ok(finish_pending_replaced_rotation(&layout)))
