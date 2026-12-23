@@ -666,6 +666,8 @@ jobs:
             python3 -B tools/scripts/ci_built_tests.py check-workflow .github/workflows/ci.yml
             python3 -B tools/scripts/ci_pkg_shard.py --self-test
             python3 -B tools/scripts/ci_pkg_shard.py --check-workflow .github/workflows/ci.yml
+            python3 -B tools/scripts/ci_e2e_shard_check.py --self-test
+            python3 -B tools/scripts/ci_e2e_shard_check.py .github/workflows/ci.yml
             python3 -B tools/scripts/ci_restore_git_mtime.py --self-test
             ./tools/scripts/ci_test_shard.sh --check cerulion_core 8
             ./tools/scripts/ci_test_shard.sh --check cerulion_core 9
@@ -1352,7 +1354,7 @@ jobs:
       # and join before the build.
       - name: Install Android NDK (background)
         run: |
-          ("$ANDROID_HOME/cmdline-tools/latest/bin/sdkmanager" --install "ndk;27.2.12479018" > "$RUNNER_TEMP/ndk-install.log" 2>&1; echo "$?" > "$RUNNER_TEMP/ndk-install.status") & disown
+          ( set +e; "$ANDROID_HOME/cmdline-tools/latest/bin/sdkmanager" --install "ndk;27.2.12479018" > "$RUNNER_TEMP/ndk-install.log" 2>&1; rc=$?; printf "%s\n" "$rc" > "$RUNNER_TEMP/ndk-install.status.tmp"; mv "$RUNNER_TEMP/ndk-install.status.tmp" "$RUNNER_TEMP/ndk-install.status" ) & disown
 
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
         with:
@@ -1372,8 +1374,17 @@ jobs:
 
       - name: Install Android NDK (join)
         run: |
-          while [ ! -f "$RUNNER_TEMP/ndk-install.status" ]; do sleep 1; done
-          cat "$RUNNER_TEMP/ndk-install.log"
+          waited=0
+          while [ ! -f "$RUNNER_TEMP/ndk-install.status" ]; do
+            if [ "$waited" -ge 1500 ]; then
+              echo "::error::NDK install wrote no status file"
+              cat "$RUNNER_TEMP/ndk-install.log" || true
+              exit 1
+            fi
+            sleep 1
+            waited=$((waited + 1))
+          done
+          cat "$RUNNER_TEMP/ndk-install.log" || true
           status=$(cat "$RUNNER_TEMP/ndk-install.status")
           [ "$status" = 0 ] || { echo "::error::NDK install failed with status $status"; exit "$status"; }
           test -d "$ANDROID_HOME/ndk/27.2.12479018"
@@ -5276,7 +5287,7 @@ jobs:
         if: contains(fromJSON(needs.changes.outputs.pkgs), 'cerulion_android')
         run: |
           mkdir -p "$RUNNER_TEMP/android-fixture"
-          (CARGO_TARGET_DIR="$RUNNER_TEMP/android-fixture" cargo build --timings -p test_node_macro_period_cdylib -p test_node_macro_external_cdylib -p test_node_hang_cdylib -p test_node_failing_cdylib > "$RUNNER_TEMP/android-fixture.log" 2>&1; echo "$?" > "$RUNNER_TEMP/android-fixture.status") & disown
+          ( set +e; CARGO_TARGET_DIR="$RUNNER_TEMP/android-fixture" cargo build --timings -p test_node_macro_period_cdylib -p test_node_macro_external_cdylib -p test_node_hang_cdylib -p test_node_failing_cdylib > "$RUNNER_TEMP/android-fixture.log" 2>&1; rc=$?; printf "%s\n" "$rc" > "$RUNNER_TEMP/android-fixture.status.tmp"; mv "$RUNNER_TEMP/android-fixture.status.tmp" "$RUNNER_TEMP/android-fixture.status" ) & disown
           echo "fixture build started in background"
       - name: cerulion_android host tests
         if: contains(fromJSON(needs.changes.outputs.pkgs), 'cerulion_android')
@@ -5284,8 +5295,17 @@ jobs:
       - name: Build the Android runtime test fixture (join)
         if: contains(fromJSON(needs.changes.outputs.pkgs), 'cerulion_android')
         run: |
-          while [ ! -f "$RUNNER_TEMP/android-fixture.status" ]; do sleep 2; done
-          cat "$RUNNER_TEMP/android-fixture.log"
+          waited=0
+          while [ ! -f "$RUNNER_TEMP/android-fixture.status" ]; do
+            if [ "$waited" -ge 1500 ]; then
+              echo "::error::fixture build wrote no status file"
+              cat "$RUNNER_TEMP/android-fixture.log" || true
+              exit 1
+            fi
+            sleep 2
+            waited=$((waited + 2))
+          done
+          cat "$RUNNER_TEMP/android-fixture.log" || true
           status=$(cat "$RUNNER_TEMP/android-fixture.status")
           [ "$status" = 0 ] || { echo "::error::fixture build failed with status $status"; exit "$status"; }
           mkdir -p target/debug
@@ -8124,14 +8144,14 @@ jobs:
           key: cargo-py-${{ runner.os }}-${{ github.ref == 'refs/heads/main' && 'main' || 'pr' }}-${{ hashFiles('crates/cerulion_py/Cargo.lock', 'Cargo.lock') }}
 
   python-client-cli-e2e:
-    name: Python client CLI e2e (${{ matrix.os }}, ${{ matrix.shard }}/3)
+    name: Python client CLI e2e (${{ matrix.os }}, ${{ matrix.shard }}/4)
     needs: [changes]
     if: ${{ !cancelled() }}
     strategy:
       fail-fast: false
       matrix:
         os: ${{ fromJSON(github.event_name != 'pull_request' && '["ubuntu-latest", "macos-latest"]' || '["ubuntu-latest"]') }}
-        shard: [0, 1, 2]
+        shard: [0, 1, 2, 3]
     runs-on: ${{ matrix.os }}
     permissions:
       contents: read
@@ -8197,12 +8217,21 @@ jobs:
           wheel_target="$PWD/target-wheel"
           rm -rf "$wheel_target"
           if [ -d "$PY_TARGET" ]; then cp -al "$PY_TARGET" "$wheel_target"; else mkdir -p "$wheel_target"; fi
-          (cd ../.. && CARGO_TARGET_DIR="$PY_TARGET" cargo build --timings --locked --no-default-features -p cerulion_cli -p test_node_macro_period_cdylib --features test_node_macro_period_cdylib/default > "$RUNNER_TEMP/py-cli-build.log" 2>&1; echo "$?" > "$RUNNER_TEMP/py-cli-build.status") & disown
+          ( set +e; cd ../.. && CARGO_TARGET_DIR="$PY_TARGET" cargo build --timings --locked --no-default-features -p cerulion_cli -p test_node_macro_period_cdylib --features test_node_macro_period_cdylib/default > "$RUNNER_TEMP/py-cli-build.log" 2>&1; rc=$?; printf "%s\n" "$rc" > "$RUNNER_TEMP/py-cli-build.status.tmp"; mv "$RUNNER_TEMP/py-cli-build.status.tmp" "$RUNNER_TEMP/py-cli-build.status" ) & disown
           wait "$pid_pip"
           mkdir -p dist
           CARGO_TARGET_DIR="$wheel_target" "$RUNNER_TEMP/pyvenv/bin/maturin" build --release --locked -m Cargo.toml -o dist
-          while [ ! -f "$RUNNER_TEMP/py-cli-build.status" ]; do sleep 2; done
-          cat "$RUNNER_TEMP/py-cli-build.log"
+          waited=0
+          while [ ! -f "$RUNNER_TEMP/py-cli-build.status" ]; do
+            if [ "$waited" -ge 1500 ]; then
+              echo "::error::debug CLI build wrote no status file"
+              cat "$RUNNER_TEMP/py-cli-build.log" || true
+              exit 1
+            fi
+            sleep 2
+            waited=$((waited + 2))
+          done
+          cat "$RUNNER_TEMP/py-cli-build.log" || true
           status=$(cat "$RUNNER_TEMP/py-cli-build.status")
           [ "$status" = 0 ] || { echo "::error::debug CLI build failed with status $status"; exit "$status"; }
 
@@ -8219,22 +8248,25 @@ jobs:
           export CERULION_PY_PATH
           tests="$PWD/tests"
           cd "$RUNNER_TEMP"
-          # Three legs split the six tests; every test runs on exactly one leg.
-          # The slow tests are separated so no leg runs two of them.
+          # Four legs split the six tests; every test runs on exactly one leg.
+          # Each slow test has its own leg.
           if [ "${{ matrix.shard }}" = 0 ]; then
             shard_tests=(
               "$tests/test_cli_pynode.py::test_cli_python_node_build_info_and_graph_run"
-              "$tests/test_cli_pynode.py::test_cli_python_sync_node_takes_repeated_inputs_and_rejects_one"
-              "$tests/test_node_decl.py::test_rust_period_node_metadata_matches_python_declaration"
             )
           elif [ "${{ matrix.shard }}" = 1 ]; then
             shard_tests=(
               "$tests/test_cli_pynode.py::test_cli_python_node_builds_builtin_schema_without_workspace_schema"
             )
-          else
+          elif [ "${{ matrix.shard }}" = 2 ]; then
             shard_tests=(
               "$tests/test_cli_pynode.py::test_cli_one_msg_file_types_a_rust_and_a_python_port"
+            )
+          else
+            shard_tests=(
               "$tests/test_cli_pynode.py::test_cli_python_node_modify_lint_policies_and_state"
+              "$tests/test_cli_pynode.py::test_cli_python_sync_node_takes_repeated_inputs_and_rejects_one"
+              "$tests/test_node_decl.py::test_rust_period_node_metadata_matches_python_declaration"
             )
           fi
           "$RUNNER_TEMP/pyvenv/bin/python" -m pytest -p no:cacheprovider \
