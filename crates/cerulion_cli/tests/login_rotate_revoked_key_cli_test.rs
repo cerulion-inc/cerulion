@@ -196,7 +196,7 @@ fn seed_home(home: &Path) -> (SeededPaths, [u8; 32]) {
     write_secret(&device_key, &old_seed);
     write_secret(&legacy_desk_key, &old_seed);
 
-    let team_dir = home.join("teams").join("acme");
+    let team_dir = identity_dir.join("acme");
     std::fs::create_dir_all(&team_dir).unwrap();
     let leaf = team_dir.join("leaf.der");
     let bundle = team_dir.join("bundle");
