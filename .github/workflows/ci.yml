@@ -4110,7 +4110,7 @@ jobs:
           P3: ${{ needs.test-macos-core-lib.result }}
         run: |
           set -euo pipefail; bad=""
-          for p in "test-macos-core-lib=$P3"; do echo "$p"; [ "${p#*=}" = success ] || bad="$bad $p"; done
+          echo "test-macos-core-lib=$P3"; [ "$P3" = success ] || bad="$bad test-macos-core-lib=$P3"
           for p in "test-macos-core-0=$P0" "test-macos-core-3=$P1" "test-macos-core-6=$P2"; do echo "$p"; [ "${p#*=}" = success ] || { [ "${{ github.event_name }}" = pull_request ] && [ "${p#*=}" = skipped ]; } || bad="$bad $p"; done
           [ -z "$bad" ] || { echo "::error::test-macos-0 parts failed:$bad"; exit 1; }
 
@@ -4129,7 +4129,7 @@ jobs:
           P3: ${{ needs.test-macos-core-waivers.result }}
         run: |
           set -euo pipefail; bad=""
-          for p in "test-macos-core-waivers=$P3"; do echo "$p"; [ "${p#*=}" = success ] || bad="$bad $p"; done
+          echo "test-macos-core-waivers=$P3"; [ "$P3" = success ] || bad="$bad test-macos-core-waivers=$P3"
           for p in "test-macos-core-1=$P0" "test-macos-core-4=$P1" "test-macos-core-7=$P2"; do echo "$p"; [ "${p#*=}" = success ] || { [ "${{ github.event_name }}" = pull_request ] && [ "${p#*=}" = skipped ]; } || bad="$bad $p"; done
           [ -z "$bad" ] || { echo "::error::test-macos-1 parts failed:$bad"; exit 1; }
 
@@ -4147,7 +4147,7 @@ jobs:
           P2: ${{ needs.test-macos-core-8.result }}
         run: |
           set -euo pipefail; bad=""
-          for p in "test-macos-core-2=$P0"; do echo "$p"; [ "${p#*=}" = success ] || bad="$bad $p"; done
+          echo "test-macos-core-2=$P0"; [ "$P0" = success ] || bad="$bad test-macos-core-2=$P0"
           for p in "test-macos-core-5=$P1" "test-macos-core-8=$P2"; do echo "$p"; [ "${p#*=}" = success ] || { [ "${{ github.event_name }}" = pull_request ] && [ "${p#*=}" = skipped ]; } || bad="$bad $p"; done
           [ -z "$bad" ] || { echo "::error::test-macos-2 parts failed:$bad"; exit 1; }
 
