@@ -1413,12 +1413,12 @@ jobs:
       # An app ships one native library: its runtime crate links
       - name: Build the sample app runtime library on Android
         working-directory: crates/cerulion_android/android/runtime
-        # Same release build at opt-level 1. The gate checks the library count,
+        # Same release build at opt-level 0. The gate checks the library count,
         # ELF machine, 16 KB LOAD alignment and exported/forbidden symbols,
         # none of which depend on the optimization level. The cold build is
-        # mostly LLVM codegen, which opt-level 1 shortens.
+        # mostly LLVM codegen, which opt-level 0 shortens.
         env:
-          CARGO_PROFILE_RELEASE_OPT_LEVEL: "1"
+          CARGO_PROFILE_RELEASE_OPT_LEVEL: "0"
         run: cargo ndk -t arm64-v8a --platform 30 build --timings --release -p cerulion_sample_runtime
 
       - name: Gate the sample app's jniLibs
@@ -8980,7 +8980,23 @@ jobs:
         if: contains(fromJSON(needs.changes.outputs.pkgs), 'cerulion_netd')
         run: |
           set -euo pipefail
-          cargo build -p cerulion_cli -p cerulion_remoted
+          # Build the CLI and remoted binaries beside the test build, in a
+          # separate target dir seeded with hard links to the restored cache,
+          # then copy them into target/debug where the test looks for remoted.
+          bins_target="$PWD/target-owner-bins"
+          rm -rf "$bins_target"
+          if [ -d target ]; then cp -al target "$bins_target"; else mkdir -p "$bins_target"; fi
+          (CARGO_TARGET_DIR="$bins_target" cargo build -p cerulion_cli -p cerulion_remoted > "$RUNNER_TEMP/owner-bins.log" 2>&1; echo "$?" > "$RUNNER_TEMP/owner-bins.status") & disown
+          cargo test --no-run -p cerulion_netd --features wan --test wan_plane_iroh_test
+          while [ ! -f "$RUNNER_TEMP/owner-bins.status" ]; do sleep 2; done
+          cat "$RUNNER_TEMP/owner-bins.log"
+          status=$(cat "$RUNNER_TEMP/owner-bins.status")
+          [ "$status" = 0 ] || { echo "::error::CLI and remoted build failed with status $status"; exit "$status"; }
+          mkdir -p target/debug
+          for bin in cerulion cerulion-remoted; do
+            if [ -f "$bins_target/debug/$bin" ]; then cp -v "$bins_target/debug/$bin" target/debug/; fi
+          done
+          test -f target/debug/cerulion-remoted
           for run in $(seq 1 20); do
             echo "owner pair transition test: run $run of 20"
             cargo test -p cerulion_netd --features wan --test wan_plane_iroh_test -- \
