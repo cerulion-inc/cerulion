@@ -1533,19 +1533,29 @@ jobs:
           # covers the path here. The ABI-tag test only reads metadata.
           for test_filter in \
             macro_cdylib_abi_version_carries_the_transport_kind; do
-            cargo test --timings -p cerulion_core --features local-transport --test macro_cdylib_test -- --test-threads=1 \
+            ./tools/scripts/run_exact_cargo_test.sh \
+              cargo test --timings -p cerulion_core --features local-transport --test macro_cdylib_test -- --test-threads=1 \
               --exact "$test_filter"
           done
-          # loads_via_dylib_node_entry is refused under local-transport;
-          # init_tick_shutdown dlopens the fixture directly and runs it.
+          cargo build --timings -p test_node_raw_ffi_template_cdylib --features cerulion_core/local-transport
+          # DylibNodeEntry::load refuses every cdylib under local-transport;
+          # the first arm asserts that refusal, and the rest dlopen the raw
+          # fixture directly through CheckedNodeLibrary.
           for test_filter in \
-            test_raw_ffi_template_cdylib_init_tick_shutdown_happy_path; do
-            cargo test --timings -p cerulion_core --features local-transport --test node_raw_ffi_template_test -- --test-threads=1 \
+            raw_template_loads_through_the_production_loader_or_names_local_refusal \
+            raw_template_returns_the_host_context_to_its_allocator_after_node_destroy \
+            raw_template_instances_have_distinct_handles_and_isolated_teardown \
+            invalid_create_arguments_reset_output_and_refuse_before_instance_creation \
+            unknown_and_destroyed_handles_are_never_executed_or_reused \
+            short_error_buffers_retain_real_diagnostics_until_a_complete_copy; do
+            ./tools/scripts/run_exact_cargo_test.sh \
+              cargo test --timings -p cerulion_core --features local-transport --test node_raw_ffi_template_test -- --test-threads=1 \
               --exact "$test_filter"
           done
           # The matching-tag refusal arm is #[ignore]d because it needs the
           # fixture built WITH the feature - which this step just did.
-          cargo test --timings -p cerulion_core --features local-transport --test local_transport_test -- --test-threads=1 \
+          ./tools/scripts/run_exact_cargo_test.sh \
+            cargo test --timings -p cerulion_core --features local-transport --test local_transport_test -- --test-threads=1 \
             --ignored --exact loader_refuses_a_matching_local_transport_cdylib
 
       - name: selection marker, cerulion_core

@@ -1170,6 +1170,40 @@ fn late_destructor_registering_segments_does_not_deadlock() {
     run.assert_fact("late_reg_ok", "1");
 }
 
+/// A zero-capacity window (`base == tail_limit`) arms cleanly, spills every
+/// fill (including a zero-size malloc) to the real heap with `GrowthPastTail`
+/// latched, and skips inserting an empty extent into the quarantine.
+#[test]
+fn a_zero_capacity_window_escapes_every_fill_and_skips_quarantine() {
+    let run = run_window_lifecycle("zero_capacity_escape");
+    assert_completed(&run, "zero_capacity_escape");
+    run.assert_fact("zero_cap_arm_rc", "0");
+    run.assert_fact("zero_cap_p_zero_nonnull", "1");
+    run.assert_fact("zero_cap_zero_adopted", "0");
+    run.assert_fact("zero_cap_esc_after_zero", "1");
+    run.assert_fact("zero_cap_p_fill_nonnull", "1");
+    run.assert_fact("zero_cap_fill_adopted", "0");
+    run.assert_fact("zero_cap_esc_after_fill", "1");
+    run.assert_fact("zero_cap_disarm_rc", "1");
+    run.assert_fact(
+        "zero_cap_retire_rc",
+        &cerulion_heaphook::abi::RC_ERR_UNKNOWN.to_string(),
+    );
+}
+
+/// A pthread key destructor running after heaphook's own destructor can call
+/// `fork`: `atfork_child_reset` folds the registry into the quarantine and
+/// releases the guard, and the child continues allocating, registering
+/// segments, and arming windows on new threads.
+#[test]
+fn fork_from_a_late_thread_destructor_keeps_the_child_working() {
+    let run = run_window_lifecycle("late_fork");
+    assert_completed(&run, "late_fork");
+    run.assert_fact("late_fork_ran", "1");
+    run.assert_fact("late_fork_rearm_blocked", "1");
+    run.assert_fact("late_fork_child_ok", "1");
+}
+
 /// Editing a C source under `src/` (such as `src/tls_ie.c`) must make
 /// the freshness check reject a binary built before that edit.
 #[test]
