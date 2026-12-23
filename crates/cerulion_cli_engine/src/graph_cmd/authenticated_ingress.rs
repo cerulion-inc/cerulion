@@ -185,7 +185,7 @@ fn discover_until_settled(
         if discovery_settled(inputs, &catalogs.robots) {
             return Ok(catalogs);
         }
-        if Instant::now() >= deadline {
+        if discovery_now() >= deadline {
             let reached = catalogs.robots.iter().any(|robot| robot.catalog.is_some());
             return Ok(match answered_before {
                 Some(earlier) if !reached => earlier,
@@ -203,8 +203,28 @@ fn discover_until_settled(
         if any_answered(&catalogs.robots) {
             answered_before = Some(catalogs);
         }
-        std::thread::sleep(Duration::from_millis(100));
+        discovery_pause(Duration::from_millis(100));
     }
+}
+
+/// The monotonic clock discovery reads its deadline from. Tests can replace it
+/// with a clock they advance themselves.
+fn discovery_now() -> Instant {
+    #[cfg(test)]
+    if let Some(now) = tests::scripted_discovery_now() {
+        return now;
+    }
+    Instant::now()
+}
+
+/// Waits between discovery reads. Under a scripted test clock this advances
+/// that clock by the delay instead of sleeping.
+fn discovery_pause(delay: Duration) {
+    #[cfg(test)]
+    if tests::scripted_discovery_pause(delay) {
+        return;
+    }
+    std::thread::sleep(delay);
 }
 
 #[derive(Clone)]
@@ -1220,9 +1240,53 @@ mod tests {
             .contains("producer schema is unknown"));
     }
 
+    thread_local! {
+        /// The scripted discovery clock of this test thread, if it installed one.
+        static SCRIPTED_DISCOVERY_CLOCK: std::cell::Cell<Option<Instant>> =
+            const { std::cell::Cell::new(None) };
+    }
+
+    pub(super) fn scripted_discovery_now() -> Option<Instant> {
+        SCRIPTED_DISCOVERY_CLOCK.get()
+    }
+
+    /// Advances an installed scripted clock by the delay and reports whether
+    /// one was installed.
+    pub(super) fn scripted_discovery_pause(delay: Duration) -> bool {
+        SCRIPTED_DISCOVERY_CLOCK.with(|clock| match clock.get() {
+            Some(now) => {
+                clock.set(Some(now + delay));
+                true
+            }
+            None => false,
+        })
+    }
+
+    /// Installs a scripted discovery clock on this thread until dropped.
+    struct ScriptedDiscoveryClock;
+
+    impl ScriptedDiscoveryClock {
+        fn start() -> Self {
+            SCRIPTED_DISCOVERY_CLOCK.set(Some(Instant::now()));
+            Self
+        }
+    }
+
+    impl Drop for ScriptedDiscoveryClock {
+        fn drop(&mut self) {
+            SCRIPTED_DISCOVERY_CLOCK.set(None);
+        }
+    }
+
+    /// Moves the scripted discovery clock forward to the given instant.
+    fn advance_discovery_clock_to(instant: Instant) {
+        SCRIPTED_DISCOVERY_CLOCK.set(Some(instant));
+    }
+
     #[test]
     fn discovery_at_its_deadline_keeps_the_latest_answer_over_an_unreached_robot() {
-        let deadline = Instant::now() + Duration::from_secs(2);
+        let _clock = ScriptedDiscoveryClock::start();
+        let deadline = discovery_now() + Duration::from_secs(2);
         let mut reads = 0;
         let catalogs = discover_until_settled(&[input()], "ingress", deadline, &|| false, || {
             reads += 1;
@@ -1230,9 +1294,7 @@ mod tests {
                 1 => Ok(snapshot(vec![with_schema("paired-camera", None)])),
                 2 => Ok(snapshot(vec![unreachable_robot()])),
                 3 => {
-                    while Instant::now() < deadline {
-                        std::thread::sleep(Duration::from_millis(5));
-                    }
+                    advance_discovery_clock_to(deadline);
                     Ok(snapshot(vec![unreachable_robot()]))
                 }
                 _ => panic!("discovery read again past its deadline"),
@@ -1247,15 +1309,13 @@ mod tests {
         // A robot that refuses in the last read is reported, not hidden by an
         // earlier answer.
         let mut reads = 0;
-        let deadline = Instant::now() + Duration::from_secs(2);
+        let deadline = discovery_now() + Duration::from_secs(2);
         let catalogs = discover_until_settled(&[input()], "ingress", deadline, &|| false, || {
             reads += 1;
             match reads {
                 1 => Ok(snapshot(vec![with_schema("paired-camera", None)])),
                 2 => {
-                    while Instant::now() < deadline {
-                        std::thread::sleep(Duration::from_millis(5));
-                    }
+                    advance_discovery_clock_to(deadline);
                     let mut refused = robot("paired-camera");
                     refused.catalog.as_mut().unwrap().error = Some("not paired".into());
                     Ok(snapshot(vec![refused]))

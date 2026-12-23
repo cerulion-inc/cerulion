@@ -569,7 +569,7 @@ fn supervisor_refuses_a_producer_that_never_reports_a_schema_at_the_discovery_li
 
 #[test]
 fn supervisor_refuses_a_wrong_input_without_waiting_for_another_inputs_schema() {
-    let (log, _) = refused_startup(&[
+    let (log, elapsed) = refused_startup(&[
         RefusedInput {
             topic: "/robot/source/vector",
             hash: None,
@@ -585,8 +585,13 @@ fn supervisor_refuses_a_wrong_input_without_waiting_for_another_inputs_schema() 
         log.contains("graph ingress '/robot/source/other': authenticated wire ingress requires a declared reliable producer policy"),
         "{log}"
     );
-    // The first catalog already refuses the best effort input.
-    assert!(!log.contains(WAITS_FOR_SCHEMA), "{log}");
+    // An earlier read that no robot answered may log one wait; once a catalog
+    // refuses the best effort input, discovery stops before its limit.
+    assert!(log.matches(WAITS_FOR_SCHEMA).count() <= 1, "{log}");
+    assert!(
+        elapsed < Duration::from_secs(10),
+        "refused after {elapsed:?}: {log}"
+    );
 }
 
 #[test]
