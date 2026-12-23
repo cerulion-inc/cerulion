@@ -10,8 +10,10 @@
 //! then runs the
 //! [`ShutdownStage`] of its [`OpsServing`](crate::OpsServing) before it
 //! returns. The daemon's serving core then ends the rcpd e-stop delivery in
-//! flight and stops the epoch poller, the entry closes the endpoint, and the
-//! binary's runtime teardown waits for the work left on its blocking pool.
+//! flight and stops the epoch poller. The entry stops its outbound control,
+//! which cancels the outbound demands still in flight, and closes the
+//! endpoint, waiting at most 3 s for the close to finish. The
+//! binary's runtime teardown then waits for the work left on its blocking pool.
 //!
 //! While the stage runs, the ops server and its receipt sink are alive. After
 //! a stop request the endpoint and its open connections are alive too, and
@@ -180,10 +182,13 @@ pub const HARD_EXIT_ENV: &str = "CERULION_REMOTED_HARD_EXIT_MS";
 /// participant.
 const STAGE_ALLOWANCE: Duration = Duration::from_secs(18);
 
-/// The nominal share for the endpoint close: iroh's bound on waiting for its
-/// close notifications to be acknowledged, about 3 s with the default
-/// transport parameters.
-const ENDPOINT_CLOSE_ALLOWANCE: Duration = Duration::from_secs(3);
+/// The share for the endpoint close, and its bound: iroh waits for each peer
+/// to acknowledge the close, about 3 s with the default transport parameters
+/// and longer on a path with a long round-trip time, and a peer that died
+/// without closing its connection never does. The entry stops waiting at this
+/// allowance, logs a warning and returns. The close continues on a task of its
+/// own while the host's runtime runs; the daemon's runtime ends it at exit.
+pub(crate) const ENDPOINT_CLOSE_ALLOWANCE: Duration = Duration::from_secs(3);
 
 /// The nominal share for thread scheduling and the runtime teardown of the
 /// tasks left when serving stops.
@@ -192,8 +197,9 @@ const SCHEDULING_ALLOWANCE: Duration = Duration::from_secs(4);
 /// The default hard-exit deadline, 30 s, chosen as the sum of nominal shares
 /// one after another: the stage's participants (18 s), the wait for the task
 /// of an rcpd e-stop delivery that the stop has already ended, which gives the
-/// delivery no more time (5 s), the endpoint close (about 3 s) and
-/// scheduling (4 s). The shares bound no real work and their sum proves no
+/// delivery no more time (5 s), the endpoint close (at most 3 s) and
+/// scheduling (4 s). The rcpd delivery wait and the endpoint close are held to
+/// their shares. The other shares bound no real work and the sum proves no
 /// cleanup completed: a participant may keep awaiting work past any of them,
 /// and that work stays pending until the process exits. Past the deadline, or
 /// on a second stop signal, the binary ends the process with exit status 4,

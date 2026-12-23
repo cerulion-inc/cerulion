@@ -597,8 +597,10 @@ impl BoundPlane {
 
     /// Serve the wire and ops planes (and the rcp plane, on the daemon) until
     /// `shutdown` resolves or the endpoint closes, then close the endpoint, on
-    /// an error too. Access checks read the wall clock. `shutdown` is dropped
-    /// as soon as the accept loop stops, before the shutdown stage runs.
+    /// an error too. The daemon first cancels its outbound demands still in
+    /// flight. The serve waits at most 3 s for the close to finish. Access
+    /// checks read the wall clock. `shutdown` is dropped as soon as the accept
+    /// loop stops, before the shutdown stage runs.
     pub async fn serve(
         self,
         shutdown: impl std::future::Future<Output = ()>,
@@ -732,9 +734,37 @@ impl BoundPlane {
         tokio::task::spawn_blocking(move || drop(outbound))
             .await
             .map_err(|_| RemotedError::Config("outbound control shutdown failed".into()))?;
-        endpoint.close().await;
+        // A peer that died without closing never acknowledges the close. The
+        // close runs on its own task and keeps running past the allowance for
+        // as long as this runtime does, so a host whose runtime outlives the
+        // serve does not leave the endpoint half closed.
+        let allowance = crate::shutdown::ENDPOINT_CLOSE_ALLOWANCE;
+        match ends_within(async move { endpoint.close().await }, allowance).await {
+            Some(Ok(())) => {}
+            Some(Err(error)) => tracing::warn!(
+                error = %error,
+                "cerulion_remoted: endpoint close task failed"
+            ),
+            None => tracing::warn!(
+                allowance_ms = allowance.as_millis() as u64,
+                "cerulion_remoted: endpoint close did not finish within its allowance; \
+                 returning while it continues on its own task"
+            ),
+        }
         result
     }
+}
+
+/// Run `work` on a task of its own and wait at most `allowance` for it to end.
+/// `None` past the allowance, while the work keeps running; otherwise how its
+/// task ended, a panic included.
+async fn ends_within(
+    work: impl std::future::Future<Output = ()> + Send + 'static,
+    allowance: std::time::Duration,
+) -> Option<Result<(), tokio::task::JoinError>> {
+    tokio::time::timeout(allowance, tokio::spawn(work))
+        .await
+        .ok()
 }
 
 impl RemotedConfig {
@@ -796,6 +826,36 @@ mod tests {
             lease.lock().unwrap().estop(),
             cerud::lease::EstopState::Clear
         ));
+    }
+
+    /// The bound on the endpoint close: work that ends in time reports how it
+    /// ended, a panic included; work past the allowance reports `None` at the
+    /// allowance and still runs to its end.
+    #[tokio::test]
+    async fn work_past_its_allowance_returns_and_keeps_running() {
+        const ALLOWANCE: Duration = Duration::from_millis(50);
+        const STEP: Duration = Duration::from_secs(10);
+        assert!(matches!(
+            ends_within(async {}, ALLOWANCE).await,
+            Some(Ok(()))
+        ));
+        let panicked = ends_within(async { panic!("close task panics") }, ALLOWANCE).await;
+        assert!(matches!(panicked, Some(Err(error)) if error.is_panic()));
+        let (release, released) = tokio::sync::oneshot::channel::<()>();
+        let (ended_tx, ended) = tokio::sync::oneshot::channel();
+        let pending = async move {
+            let _ = released.await;
+            let _ = ended_tx.send(());
+        };
+        let bounded = tokio::time::timeout(STEP, ends_within(pending, ALLOWANCE))
+            .await
+            .expect("the wait returns at its allowance");
+        assert!(bounded.is_none(), "unfinished work reports no outcome");
+        release.send(()).unwrap();
+        tokio::time::timeout(STEP, ended)
+            .await
+            .expect("the work kept running past its allowance")
+            .expect("the work ran to its end");
     }
 
     #[test]

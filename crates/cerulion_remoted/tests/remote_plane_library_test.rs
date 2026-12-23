@@ -15,23 +15,32 @@ mod common;
 #[path = "local_schema_provider/fixture.rs"]
 mod fixture;
 
+use std::collections::HashMap;
+use std::net::{Ipv4Addr, Ipv6Addr, SocketAddr};
 use std::path::Path;
 use std::sync::atomic::{AtomicUsize, Ordering};
 use std::sync::{Arc, Mutex};
+use std::time::{Duration, Instant};
 
 use cerud::client::OpsClient;
 use cerud::error::CerudError;
-use cerud::receipt::{read_all, ReceiptOutcome};
+use cerud::receipt::{read_all, verify_chain, ReceiptOutcome};
 use cerulion_core::wire::MaxSliceLen;
 use cerulion_core::{
     GatewayEgressPolicy, GatewayPlan, SchemaDoc, SchemaEncoding, SchemaServing, TopicSchema,
+    TransportConfig, TransportManager,
 };
 use cerulion_link::{
     alpn, dial, open_frame_stream, read_frame, write_frame, Endpoint, EndpointAddr, QuicOpsStream,
     RelayConfig, DEFAULT_MAX_FRAME_LEN,
 };
+use cerulion_netd::iroh_plane::IrohMirrorPlane;
+use cerulion_netd::mirror::{MirrorError, MirrorPlane};
+use cerulion_netd::registry::TopicKey;
+use cerulion_netd::wan::{WanRegistry, WanRobot};
 use cerulion_pairing::format::{PrincipalKind, PublicKey, RootSet};
 use cerulion_pairing::verify::TrustStore;
+use cerulion_remoted::estop_lease::EstopLatchRecord;
 use cerulion_remoted::{
     BoundPlane, DeviceAccountIndex, KeyFiles, KeyProvider, RemotePlane, RemotedConfig,
     RemotedError, SchemaSource, WireRequest, WireResponse,
@@ -766,4 +775,216 @@ async fn an_empty_mac_key_file_for_existing_trust_state_names_the_file() {
         }
         other => panic!("expected a MAC key error, got {other:?}"),
     }
+}
+
+// ── shutdown with an outbound demand on a dead peer ─────────────────────────
+
+/// The seed of the peer that dies without closing (see [`FrozenPeer`]).
+const DEAD_PEER_SEED: u8 = 75;
+/// The robot name the outbound demand dials.
+const DEAD_PEER: &str = "dead-peer";
+
+/// A daemon plane over `root` whose outbound control shares `manager`'s
+/// isolated namespace with the test's outbound client.
+async fn daemon_on(root: &Path, manager: &Arc<TransportManager>) -> Hosted {
+    let config = RemotedConfig::from_state_root(root, RelayConfig::Disabled, false);
+    let bound = config
+        .daemon_plane()
+        .with_transport(manager.clone())
+        .bind_bounded(&MemoryKeys::new(ROBOT_SEED))
+        .await
+        .unwrap();
+    Hosted::start(bound)
+}
+
+/// The test's own isolated shared-memory namespace.
+fn isolated_manager() -> Arc<TransportManager> {
+    TransportManager::init_for_test(
+        TransportConfig::default(),
+        cerulion_core::testing::iceoryx_test_config(),
+    )
+    .unwrap()
+}
+
+/// Once `desk` completes a wire handshake the accept loop runs, so the
+/// outbound control socket, bound before it, is listening.
+async fn wait_until_serving(desk: &Endpoint, plane: &Hosted) {
+    wire_requests(desk, plane, &[]).await;
+}
+
+/// A peer on a runtime of its own that accepts one wire connection and then
+/// blocks that runtime, so it never answers, acknowledges or closes: a peer
+/// that died without closing. Dropping it unblocks the runtime, which ends.
+struct FrozenPeer {
+    _thaw: std::sync::mpsc::Sender<()>,
+}
+
+/// Start a [`FrozenPeer`]: its registry entry, the signal that it accepted
+/// a connection and froze, and the guard that keeps it frozen.
+async fn frozen_peer() -> (WanRobot, oneshot::Receiver<()>, FrozenPeer) {
+    let (bound_tx, bound) = oneshot::channel();
+    let (accepted_tx, accepted) = oneshot::channel();
+    let (thaw, frozen) = std::sync::mpsc::channel::<()>();
+    std::thread::spawn(move || {
+        let runtime = tokio::runtime::Builder::new_current_thread()
+            .enable_all()
+            .build()
+            .unwrap();
+        runtime.block_on(async move {
+            let endpoint = disabled_endpoint([DEAD_PEER_SEED; 32]).await;
+            let robot = WanRobot {
+                eid: endpoint.id(),
+                direct_addrs: endpoint
+                    .bound_sockets()
+                    .into_iter()
+                    .map(|address| match address {
+                        SocketAddr::V4(v4) if v4.ip().is_unspecified() => {
+                            SocketAddr::from((Ipv4Addr::LOCALHOST, v4.port()))
+                        }
+                        SocketAddr::V6(v6) if v6.ip().is_unspecified() => {
+                            SocketAddr::from((Ipv6Addr::LOCALHOST, v6.port()))
+                        }
+                        address => address,
+                    })
+                    .collect(),
+            };
+            let _ = bound_tx.send(robot);
+            let accepted = cerulion_link::accept_one(&endpoint).await;
+            let _ = accepted_tx.send(());
+            let _thawed = frozen.recv();
+            drop(accepted);
+        });
+    });
+    let robot = bounded("the frozen peer binds", bound)
+        .await
+        .expect("the frozen peer binds");
+    (robot, accepted, FrozenPeer { _thaw: thaw })
+}
+
+/// Demand a topic of a [`FrozenPeer`] through the daemon's outbound control
+/// socket, on a thread as the network daemon does, and return once the
+/// demand has dialed the peer and the peer froze.
+async fn demand_on_a_dead_peer(
+    root: &Path,
+    manager: Arc<TransportManager>,
+) -> (std::thread::JoinHandle<Result<(), MirrorError>>, FrozenPeer) {
+    let (robot, accepted, peer) = frozen_peer().await;
+    let plane = IrohMirrorPlane::new_shared(
+        manager,
+        Arc::new(WanRegistry::new(
+            HashMap::from([(DEAD_PEER.to_owned(), robot)]),
+            [ROBOT_SEED; 32],
+            RelayConfig::Disabled,
+        )),
+        root.join("remoted").join("outbound.sock"),
+    )
+    .unwrap();
+    let demand = std::thread::spawn(move || {
+        plane.ensure_mirror(&TopicKey::new(DEAD_PEER, "/dead/reading"), 7)
+    });
+    bounded("the outbound demand dials the peer", accepted)
+        .await
+        .expect("the peer accepted the demand's connection");
+    assert!(!demand.is_finished(), "the demand waits on the dead peer");
+    (demand, peer)
+}
+
+/// The result of a demand thread, joined off the runtime's workers.
+async fn joined(
+    demand: std::thread::JoinHandle<Result<(), MirrorError>>,
+) -> Result<(), MirrorError> {
+    bounded(
+        "the outbound demand returns",
+        tokio::task::spawn_blocking(move || demand.join()),
+    )
+    .await
+    .expect("join task completes")
+    .expect("demand thread did not panic")
+}
+
+/// Within this bound the daemon stops while an outbound demand waits on a
+/// peer that died without closing: the cancel, then at most the endpoint
+/// close's 3 s allowance (whose own bound `host.rs` pins). Without the cancel
+/// the stop waits out the 15 s dial timeout before it starts to close.
+const STOP_BOUND: Duration = Duration::from_secs(6);
+
+/// The daemon stops promptly while an outbound demand waits on a peer that
+/// died without closing: the stop cancels the demand.
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn the_daemon_stops_promptly_while_an_outbound_demand_waits_on_a_dead_peer() {
+    let root = tempfile::tempdir().unwrap();
+    provision(root.path(), public(ROBOT_SEED));
+    let manager = isolated_manager();
+    let plane = daemon_on(root.path(), &manager).await;
+    let desk = disabled_endpoint([DESK_SEED; 32]).await;
+    wait_until_serving(&desk, &plane).await;
+    let (demand, peer) = demand_on_a_dead_peer(root.path(), manager).await;
+
+    let started = Instant::now();
+    plane.stop().await;
+    let stopped = started.elapsed();
+    assert!(
+        joined(demand).await.is_err(),
+        "a cancelled demand reports no mirror"
+    );
+    assert!(
+        stopped < STOP_BOUND,
+        "the daemon took {stopped:?} to stop, over the {STOP_BOUND:?} bound"
+    );
+    drop(peer);
+    bounded("desk close", desk.close()).await;
+}
+
+/// An e-stop the daemon answered before it stops stays answered, receipted
+/// and latched when the stop then cancels an outbound demand waiting on a
+/// dead peer, and the stop is as prompt: the cancel ends the demand, never the
+/// safety state.
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn an_estop_answered_before_the_stop_survives_the_outbound_cancel() {
+    const REASON: &str = "stop while an outbound demand waits";
+    let root = tempfile::tempdir().unwrap();
+    provision(root.path(), public(ROBOT_SEED));
+    let manager = isolated_manager();
+    let plane = daemon_on(root.path(), &manager).await;
+    let desk = disabled_endpoint([DESK_SEED; 32]).await;
+    wait_until_serving(&desk, &plane).await;
+    let (demand, peer) = demand_on_a_dead_peer(root.path(), manager).await;
+
+    let (server, results) = ops_calls(
+        &desk,
+        &plane,
+        vec![("engage-estop", serde_json::json!({ "reason": REASON }))],
+    )
+    .await;
+    assert_eq!(server, "cerulion-remoted");
+    let engaged = results[0].as_ref().expect("engage-estop is answered");
+    assert_eq!(engaged["engaged"], true);
+    let started = Instant::now();
+    plane.stop().await;
+    let stopped = started.elapsed();
+    assert!(
+        joined(demand).await.is_err(),
+        "a cancelled demand reports no mirror"
+    );
+    assert!(
+        stopped < STOP_BOUND,
+        "the daemon took {stopped:?} to stop, over the {STOP_BOUND:?} bound"
+    );
+
+    // Read after the stop: the cancel rolled none of it back.
+    assert_eq!(
+        receipt_rows(root.path()),
+        vec![("engage-estop".into(), ReceiptOutcome::Ok)]
+    );
+    let receipts = read_all(&root.path().join("remoted").join("receipts.log")).unwrap();
+    assert_eq!(receipts[0].caller, hex::encode(public(DESK_SEED).0));
+    verify_chain(&receipts).expect("the receipt chain is intact");
+    let latch = EstopLatchRecord::parse_strict(
+        &std::fs::read(root.path().join("remoted").join("estop.latch")).unwrap(),
+    )
+    .expect("the e-stop latch persists across the stop");
+    assert_eq!(latch.reason, REASON);
+    assert_eq!(latch.actor, hex::encode(public(DESK_SEED).0));
+    drop(peer);
+    bounded("desk close", desk.close()).await;
 }

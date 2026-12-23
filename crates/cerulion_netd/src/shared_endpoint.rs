@@ -18,6 +18,7 @@ use cerulion_pairing::client::DeviceIdentity;
 use cerulion_pairing::verify::OwnerCertificatePresentationWire;
 use rustix::event::{poll, PollFd, PollFlags, Timespec};
 use serde::{Deserialize, Serialize};
+use tokio::sync::watch;
 
 use crate::iroh_plane::{IrohMirrorPlane, RobotProbeOutcome};
 use crate::mirror::{MirrorPlane, MirrorRelease};
@@ -30,6 +31,9 @@ pub(crate) const MAX_CLIENTS: usize = 32;
 const MAX_REQUEST_PEERS: usize = 256;
 const MAX_ADDRESSES: usize = 16;
 pub(crate) const CONTROL_TIMEOUT: Duration = Duration::from_secs(20);
+/// The refusal of a demand while its owner stops: the serving holds refuse a
+/// new session, or the [`OutboundServer`] is dropping.
+pub(crate) const OWNER_STOPPING: &str = "owned remote endpoint is stopping; retry outbound demand";
 
 pub(crate) fn bounded_direct_addresses(
     addresses: impl IntoIterator<Item = SocketAddr>,
@@ -824,8 +828,13 @@ impl SharedMirrorPlane {
 
 /// Local control service hosted beside the machine's one serving endpoint.
 /// Its transport manager is shared with serving; other namespaces are refused.
+/// Dropping it closes its clients' sockets, cancels the mirror demands they
+/// have in flight and joins its threads. A metadata query or release in flight
+/// is not cancelled: it runs to its own timeout.
 pub struct OutboundServer {
     running: Arc<AtomicBool>,
+    /// Set on drop; every client's plane abandons its in-flight mirror demand.
+    stopping: watch::Sender<bool>,
     clients: Arc<Mutex<HashMap<u64, UnixStream>>>,
     accept: Option<JoinHandle<()>>,
 }
@@ -879,6 +888,7 @@ impl OutboundServer {
             .set_nonblocking(true)
             .map_err(|_| "outbound control listener setup failed")?;
         let running = Arc::new(AtomicBool::new(true));
+        let (stopping, stopped) = watch::channel(false);
         let clients = Arc::new(Mutex::new(HashMap::new()));
         let live = running.clone();
         let active = clients.clone();
@@ -920,8 +930,11 @@ impl OutboundServer {
                             let runtime = runtime.clone();
                             let manager = manager.clone();
                             let holds = holds.clone();
+                            let stopped = stopped.clone();
                             workers.push(std::thread::spawn(move || {
-                                serve_connection(stream, endpoint, runtime, seed, manager, holds);
+                                serve_connection(
+                                    stream, endpoint, runtime, seed, manager, holds, stopped,
+                                );
                                 if let Ok(mut sockets) = active.lock() {
                                     sockets.remove(&id);
                                 }
@@ -947,6 +960,7 @@ impl OutboundServer {
             .map_err(|_| "outbound control thread could not start")?;
         Ok(Self {
             running,
+            stopping,
             clients,
             accept: Some(accept),
         })
@@ -961,6 +975,10 @@ impl Drop for OutboundServer {
                 let _closed = stream.shutdown(Shutdown::Both);
             }
         }
+        // A demand on a peer that died without closing would otherwise hold its
+        // worker, and the join below, for the whole dial timeout. Set after the
+        // sockets close, so its client sees a lost connection, as on any stop.
+        self.stopping.send_replace(true);
         if let Some(accept) = self.accept.take() {
             let _joined = accept.join();
         }
@@ -974,10 +992,21 @@ fn serve_connection(
     seed: [u8; 32],
     manager: Arc<TransportManager>,
     holds: Option<ServingHolds>,
+    stopped: watch::Receiver<bool>,
 ) {
-    serve_connection_with_plane_hook(stream, endpoint, runtime, seed, manager, holds, |_| {});
+    serve_connection_with_plane_hook(
+        stream,
+        endpoint,
+        runtime,
+        seed,
+        manager,
+        holds,
+        stopped,
+        |_| {},
+    );
 }
 
+#[allow(clippy::too_many_arguments)] // one per owned resource of a connection
 fn serve_connection_with_plane_hook(
     mut stream: UnixStream,
     endpoint: Endpoint,
@@ -985,6 +1014,7 @@ fn serve_connection_with_plane_hook(
     seed: [u8; 32],
     manager: Arc<TransportManager>,
     holds: Option<ServingHolds>,
+    stopped: watch::Receiver<bool>,
     on_plane: impl FnOnce(&IrohMirrorPlane),
 ) {
     let mut on_plane = Some(on_plane);
@@ -1030,12 +1060,15 @@ fn serve_connection_with_plane_hook(
                         .with_epoch_dir(configuration.epoch_dir),
                 );
                 registry.replace_owner_certificate(owner)?;
-                plane = Some(IrohMirrorPlane::on_owned_endpoint(
-                    manager.clone(),
-                    registry,
-                    endpoint.clone(),
-                    runtime.clone(),
-                )?);
+                plane = Some(
+                    IrohMirrorPlane::on_owned_endpoint(
+                        manager.clone(),
+                        registry,
+                        endpoint.clone(),
+                        runtime.clone(),
+                    )?
+                    .with_owner_stop(stopped.clone()),
+                );
                 identity = Some(configured_identity);
                 Vec::new()
             };
@@ -1060,10 +1093,9 @@ fn serve_connection_with_plane_hook(
                         holds
                             .as_ref()
                             .map(|holds| {
-                                holds.acquire(HoldReason::Session).map_err(|_| {
-                                    "owned remote endpoint is stopping; retry outbound demand"
-                                        .to_owned()
-                                })
+                                holds
+                                    .acquire(HoldReason::Session)
+                                    .map_err(|_| OWNER_STOPPING.to_owned())
                             })
                             .transpose()?
                     } else {
@@ -1202,6 +1234,7 @@ mod tests {
             .unwrap();
         let serving_endpoint = endpoint.clone();
         let handle = runtime.handle().clone();
+        let (_running, stopped) = watch::channel(false);
         let worker = std::thread::spawn(move || {
             serve_connection_with_plane_hook(
                 server,
@@ -1210,6 +1243,7 @@ mod tests {
                 seed,
                 manager,
                 None,
+                stopped,
                 IrohMirrorPlane::poison_membership_cleanup_for_test,
             );
         });
@@ -1322,6 +1356,113 @@ mod tests {
             "stalled Ensure took {elapsed:?}"
         );
         assert!(control.take_transport_loss());
+    }
+
+    /// A demand waiting on a peer that died without closing its connection ends
+    /// when the server drops. Without the cancel, the drop joins the worker only
+    /// after the 15 s dial timeout runs out on the dead peer.
+    #[test]
+    fn dropping_the_server_cancels_a_demand_waiting_on_a_dead_peer() {
+        const DROP_BOUND: Duration = Duration::from_secs(5);
+        const STEP: Duration = Duration::from_secs(20);
+        let disabled = |seed| {
+            cerulion_link::build_endpoint(
+                cerulion_link::EndpointConfig::new(seed).with_relay(RelayConfig::Disabled),
+            )
+        };
+        // The peer runs on a runtime of its own. Once it has accepted the
+        // demand's connection it blocks that runtime, so it never answers,
+        // acknowledges or closes: a peer that died without closing.
+        let (bound_tx, bound_rx) = std::sync::mpsc::channel();
+        let (accepted_tx, accepted_rx) = std::sync::mpsc::channel();
+        let (thaw, frozen) = std::sync::mpsc::channel::<()>();
+        let peer = std::thread::spawn(move || {
+            let runtime = tokio::runtime::Builder::new_current_thread()
+                .enable_all()
+                .build()
+                .unwrap();
+            runtime.block_on(async move {
+                let endpoint = disabled([0x48; 32]).await.unwrap();
+                let addresses: Vec<SocketAddr> = endpoint
+                    .bound_sockets()
+                    .into_iter()
+                    .map(|address| match address {
+                        SocketAddr::V4(v4) if v4.ip().is_unspecified() => {
+                            SocketAddr::from((std::net::Ipv4Addr::LOCALHOST, v4.port()))
+                        }
+                        SocketAddr::V6(v6) if v6.ip().is_unspecified() => {
+                            SocketAddr::from((std::net::Ipv6Addr::LOCALHOST, v6.port()))
+                        }
+                        address => address,
+                    })
+                    .collect();
+                bound_tx.send((endpoint.id(), addresses)).unwrap();
+                let accepted = cerulion_link::accept_one(&endpoint).await;
+                accepted_tx.send(()).unwrap();
+                let _thawed = frozen.recv();
+                drop(accepted);
+            });
+        });
+        let (peer_id, peer_addresses) = bound_rx.recv_timeout(STEP).expect("the peer binds");
+
+        let runtime = tokio::runtime::Runtime::new().unwrap();
+        let seed = [0x47; 32];
+        let endpoint = runtime.block_on(disabled(seed)).unwrap();
+        let manager = TransportManager::init_for_test(
+            Default::default(),
+            cerulion_core::testing::iceoryx_test_config(),
+        )
+        .unwrap();
+        let directory = tempfile::tempdir().unwrap();
+        let socket = directory.path().join("outbound.sock");
+        let server = OutboundServer::start(
+            socket.clone(),
+            endpoint.clone(),
+            runtime.handle().clone(),
+            seed,
+            manager.clone(),
+        )
+        .unwrap();
+        let plane = IrohMirrorPlane::new_shared(
+            manager,
+            Arc::new(WanRegistry::new(
+                HashMap::from([(
+                    "dead".to_owned(),
+                    WanRobot {
+                        eid: peer_id,
+                        direct_addrs: peer_addresses,
+                    },
+                )]),
+                seed,
+                RelayConfig::Disabled,
+            )),
+            socket,
+        )
+        .unwrap();
+        let demand =
+            std::thread::spawn(move || plane.ensure_mirror(&TopicKey::new("dead", "/dead"), 7));
+        accepted_rx
+            .recv_timeout(STEP)
+            .expect("the demand dialed the peer");
+        assert_eq!(server.active_clients().unwrap(), 1);
+        assert!(!demand.is_finished(), "the demand waits on the dead peer");
+
+        let started = Instant::now();
+        drop(server);
+        let stopped = started.elapsed();
+        assert!(
+            demand.join().unwrap().is_err(),
+            "a cancelled demand reports no mirror"
+        );
+        assert!(
+            stopped < DROP_BOUND,
+            "dropping the server took {stopped:?}, over the {DROP_BOUND:?} bound"
+        );
+        // Teardown only, bounded so it cannot hang the suite.
+        let _closed =
+            runtime.block_on(async { tokio::time::timeout(STEP, endpoint.close()).await });
+        drop(thaw);
+        peer.join().unwrap();
     }
 
     #[test]

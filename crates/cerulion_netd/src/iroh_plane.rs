@@ -104,6 +104,7 @@ use cerulion_wireclient::protocol::{
     decode_first_reply, is_unpaired_refusal, StreamPreamble, WireRequest, WireResponse,
 };
 use tokio::runtime::{Handle, Runtime};
+use tokio::sync::watch;
 use tokio::sync::Mutex as AsyncMutex;
 use tokio::task::JoinHandle;
 
@@ -291,6 +292,9 @@ pub struct IrohMirrorPlane {
     /// shared push substrate can consult it as a synchronous gate.
     missing_cache_noted: Arc<std::sync::Mutex<HashSet<String>>>,
     shared_control: Option<crate::shared_endpoint::SharedMirrorPlane>,
+    /// On a plane serving an outbound control client: turns true, or loses its
+    /// sender, when that server stops. An in-flight demand is then abandoned.
+    owner_stop: Option<watch::Receiver<bool>>,
 }
 
 impl IrohMirrorPlane {
@@ -354,6 +358,7 @@ impl IrohMirrorPlane {
             epoch_pushes: Arc::new(AsyncMutex::new(HashMap::new())),
             missing_cache_noted: Arc::new(std::sync::Mutex::new(HashSet::new())),
             shared_control: None,
+            owner_stop: None,
         }
     }
 
@@ -377,6 +382,13 @@ impl IrohMirrorPlane {
         state.shared_endpoint = true;
         drop(state);
         Ok(plane)
+    }
+
+    /// Abandon an in-flight demand as soon as `stop` turns true or its sender
+    /// drops: the outbound server that owns this plane is shutting down.
+    pub(crate) fn with_owner_stop(mut self, stop: watch::Receiver<bool>) -> Self {
+        self.owner_stop = Some(stop);
+        self
     }
 
     /// Consume through the serving host's endpoint without binding another one.
@@ -1647,6 +1659,33 @@ impl IrohMirrorPlane {
         result
     }
 
+    /// [`Self::ensure_async`], abandoned the moment the owning outbound server
+    /// stops. Dropping the demand drops its dial or closes the connection it
+    /// holds (`CloseOnDrop`, `DemandGuard`) at once instead of after the dial
+    /// timeout, so a peer that died without closing cannot hold the shutdown.
+    async fn ensure_until_owner_stops(
+        &self,
+        key: &TopicKey,
+        schema_hash: u64,
+    ) -> Result<(), String> {
+        let Some(mut stop) = self.owner_stop.clone() else {
+            return self.ensure_async(key, schema_hash).await;
+        };
+        tokio::select! {
+            biased;
+            // A dropped sender also ends the wait: the server is gone.
+            _ = stop.wait_for(|stopping| *stopping) => {
+                tracing::info!(
+                    robot = %key.robot,
+                    topic = %key.topic,
+                    "cerulion-netd: outbound demand cancelled by shutdown"
+                );
+                Err(crate::shared_endpoint::OWNER_STOPPING.to_owned())
+            }
+            result = self.ensure_async(key, schema_hash) => result,
+        }
+    }
+
     /// Check a pinned demand without waiting behind another WAN operation.
     /// A busy state is an error, never evidence that its reader is absent.
     pub fn has_reader(&self, key: &TopicKey) -> Result<bool, String> {
@@ -1971,7 +2010,7 @@ impl MirrorPlane for IrohMirrorPlane {
                 });
         }
         self.rt
-            .block_on(self.ensure_async(key, schema_hash))
+            .block_on(self.ensure_until_owner_stops(key, schema_hash))
             .map_err(|reason| MirrorError::Iroh {
                 key: key.clone(),
                 reason,
