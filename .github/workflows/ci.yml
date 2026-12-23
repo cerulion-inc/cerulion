@@ -6385,7 +6385,7 @@ jobs:
         run: python3 -B tools/scripts/ci_restore_git_mtime.py target
       - name: cerulion_netd wan_plane_iroh_test (split ${{ matrix.shard }} of 2, unified build and run)
         if: contains(fromJSON(needs.changes.outputs.pkgs), 'cerulion_netd')
-        run: python3 -B tools/scripts/ci_pkg_shard.py --split-test wan_plane_iroh_test ${{ matrix.shard }}/2 --build-and-run --no-core-helper -- cargo test --timings -p cerulion_netd --features wan -- --test-threads=1
+        run: python3 -B tools/scripts/ci_pkg_shard.py --split-test wan_plane_iroh_test ${{ matrix.shard }}/2 --build-and-run --no-core-helper ${{ matrix.shard == 0 && '--anchor cerulion_cli_engine' || '' }} -- cargo test --timings -p cerulion_netd --features wan -- --test-threads=1
       - name: selection marker, cerulion_netd
         if: ${{ !contains(fromJSON(needs.changes.outputs.pkgs), 'cerulion_netd') }}
         env:
