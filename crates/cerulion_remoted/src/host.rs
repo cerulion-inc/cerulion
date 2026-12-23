@@ -22,14 +22,16 @@
 //!
 //! ## Daemon-only verbs
 //!
-//! Six ops verbs act on things only the daemon has, so a host built with
+//! Seven ops verbs act on things only the daemon has, so a host built with
 //! [`RemotePlane::new`] refuses them by name with a clear `unsupported_host`
 //! error, after the authorizer has classified the caller as usual:
 //!
 //! - `restart` restarts a graph's systemd unit;
-//! - `engage-estop` engages the daemon's control lease, sends an `estop` to the
-//!   robot's `cerulion-rcpd` and asks for an incident capture. A host that
-//!   served it would report an e-stop that stops nothing;
+//! - `engage-estop` engages the daemon's control lease, persists `estop.latch`,
+//!   sends an `estop` to the robot's `cerulion-rcpd` and asks for an incident
+//!   capture. A host that served it would report an e-stop that stops nothing;
+//! - `clear-estop` clears the daemon's persisted e-stop latch and syncs the
+//!   clear to `cerulion-rcpd`;
 //! - `topic-publish` and `service-call` send through the process's transport
 //!   singleton only while the daemon's e-stop is clear, and a host serves no
 //!   e-stop that could stop them;
@@ -55,12 +57,14 @@
 //!   not seen recently connects. `CERULION_REMOTED_EPOCH_RECHECK_S` sets how long
 //!   a key counts as recently seen, as on the daemon.
 
+use std::collections::BTreeSet;
 use std::net::SocketAddr;
 use std::path::{Path, PathBuf};
+use std::sync::atomic::AtomicBool;
 use std::sync::{Arc, Mutex};
 
 use cerud::lease::ControlLease;
-use cerulion_core::TransportManager;
+use cerulion_core::{LanAccess, TransportManager};
 use cerulion_link::{build_endpoint, Endpoint, EndpointConfig, EndpointId, RelayConfig};
 use cerulion_pairing::verify::TrustStore;
 
@@ -119,6 +123,139 @@ impl KeyProvider for KeyFiles {
     }
 }
 
+/// Callback invoked when the embedded teleop profile's OpsHost engages (`true`)
+/// or clears (`false`) the e-stop latch.
+pub type EmbeddedEstopHook = Arc<dyn Fn(bool) + Send + Sync>;
+
+/// Serializes embedded e-stop hook deliveries against the live [`EstopLease`]
+/// state so a delayed `clear-estop` thread can never overwrite a newer
+/// `engage-estop` transition with `false`.
+pub(crate) struct EmbeddedEstopNotifier {
+    lease: EstopLease,
+    hook: EmbeddedEstopHook,
+    delivery_lock: Mutex<()>,
+}
+
+impl EmbeddedEstopNotifier {
+    pub(crate) fn new(lease: EstopLease, hook: EmbeddedEstopHook) -> Self {
+        Self {
+            lease,
+            hook,
+            delivery_lock: Mutex::new(()),
+        }
+    }
+
+    /// Synchronize the host hook to the current live e-stop latch state.
+    pub(crate) fn sync(&self) {
+        let _guard = self.delivery_lock.lock().unwrap_or_else(|e| e.into_inner());
+        let engaged = self.lease.holds();
+        (self.hook)(engaged);
+    }
+}
+
+/// Explicit opt-in embedded teleop + e-stop OpsHost profile for a library-hosted
+/// [`RemotePlane`].
+///
+/// Allowlists ONLY `engage-estop`, `clear-estop`, and `topic-publish`
+/// restricted to `allowed_publish_topics`. Refuses `restart`, `service-call`,
+/// control-lease verbs, and read act verbs, and explicitly forbids
+/// `lan_access: open`.
+#[derive(Clone)]
+pub struct EmbeddedTeleopProfile {
+    allowed_publish_topics: BTreeSet<String>,
+    estop_hook: Option<EmbeddedEstopHook>,
+    shutdown: Option<Arc<AtomicBool>>,
+}
+
+impl std::fmt::Debug for EmbeddedTeleopProfile {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.debug_struct("EmbeddedTeleopProfile")
+            .field("allowed_publish_topics", &self.allowed_publish_topics)
+            .field("has_estop_hook", &self.estop_hook.is_some())
+            .field("has_shutdown_flag", &self.shutdown.is_some())
+            .finish()
+    }
+}
+
+impl EmbeddedTeleopProfile {
+    /// Construct an embedded teleop profile allowlisting `allowed_publish_topics`.
+    ///
+    /// Rejects an empty list, non-canonical topics, or topics under `/__cerulion`.
+    pub fn new(
+        allowed_publish_topics: impl IntoIterator<Item = impl Into<String>>,
+    ) -> Result<Self, RemotedError> {
+        let mut set = BTreeSet::new();
+        for raw in allowed_publish_topics {
+            let topic = raw.into();
+            if !topic.starts_with('/')
+                || cerulion_core::graph::malformed_absolute_name(&topic).is_some()
+            {
+                return Err(RemotedError::Config(format!(
+                    "embedded teleop allowlist topic '{topic}' must be canonical and start with '/'"
+                )));
+            }
+            if topic == "/__cerulion" || topic.starts_with("/__cerulion/") {
+                return Err(RemotedError::Config(format!(
+                    "embedded teleop allowlist topic '{topic}' is under the reserved /__cerulion prefix"
+                )));
+            }
+            set.insert(topic);
+        }
+        if set.is_empty() {
+            return Err(RemotedError::Config(
+                "embedded teleop profile requires at least one allowlisted publish topic".into(),
+            ));
+        }
+        Ok(Self {
+            allowed_publish_topics: set,
+            estop_hook: None,
+            shutdown: None,
+        })
+    }
+
+    /// Attach a callback notified immediately on `engage-estop` (`true`) and
+    /// `clear-estop` (`false`), as well as on startup if a persisted latch is
+    /// already engaged.
+    pub fn with_estop_hook(mut self, hook: EmbeddedEstopHook) -> Self {
+        self.estop_hook = Some(hook);
+        self
+    }
+
+    /// Attach a host shutdown flag; when set to `true`, any in-flight embedded
+    /// `topic-publish` waits and repeated sends abort immediately.
+    pub fn with_shutdown_flag(mut self, shutdown: Arc<AtomicBool>) -> Self {
+        self.shutdown = Some(shutdown);
+        self
+    }
+
+    /// The canonical topics permitted for `topic-publish`.
+    pub fn allowed_publish_topics(&self) -> &BTreeSet<String> {
+        &self.allowed_publish_topics
+    }
+
+    /// The configured e-stop callback, if any.
+    pub fn estop_hook(&self) -> Option<EmbeddedEstopHook> {
+        self.estop_hook.clone()
+    }
+
+    /// The configured host shutdown flag, if any.
+    pub fn shutdown_flag(&self) -> Option<Arc<AtomicBool>> {
+        self.shutdown.clone()
+    }
+
+    /// Reject `lan_access: open`: the embedded teleop profile requires
+    /// authenticated paired transport only.
+    pub fn validate_lan_access(lan_access: LanAccess) -> Result<(), RemotedError> {
+        match lan_access {
+            LanAccess::Paired => Ok(()),
+            LanAccess::Open => Err(RemotedError::Config(
+                "embedded teleop profile forbids lan_access: open; use authenticated paired transport only"
+                    .into(),
+            )),
+        }
+    }
+}
+
 /// Which ops verb set a plane serves, with what each set needs.
 pub(crate) enum OpsHost {
     /// The `cerulion-remoted` daemon: every verb. `engage-estop` engages
@@ -134,11 +271,24 @@ pub(crate) enum OpsHost {
     /// A library host: `restart`, `engage-estop` and the act verbs are refused
     /// by name, so it has no lease to engage and no rcpd to send to.
     Embedded,
+    /// Opt-in embedded teleop + e-stop host: allowlists ONLY `engage-estop`,
+    /// `clear-estop`, and `topic-publish` restricted to `allowed_publish_topics`.
+    /// Continues to refuse `restart`, `service-call`, control-lease verbs, and
+    /// read act verbs.
+    EmbeddedTeleop {
+        lease: EstopLease,
+        allowed_publish_topics: BTreeSet<String>,
+        transport: Option<Arc<TransportManager>>,
+        estop_notifier: Option<Arc<EmbeddedEstopNotifier>>,
+        shutdown: Option<Arc<AtomicBool>>,
+    },
 }
 
 impl OpsHost {
-    /// The daemon's verb set over a fresh control lease, sending nothing to
-    /// rcpd until [`OpsHost::with_rcpd_estop`] gives it a link.
+    /// The daemon's verb set over a fresh in-memory control lease (no latch
+    /// file), sending nothing to rcpd until [`OpsHost::with_rcpd_estop`] gives
+    /// it a link.
+    #[cfg(test)]
     pub(crate) fn daemon() -> Self {
         OpsHost::Daemon {
             lease: EstopLease::new(Arc::new(Mutex::new(ControlLease::with_default_window()))),
@@ -146,11 +296,27 @@ impl OpsHost {
         }
     }
 
-    /// A clone of the daemon's e-stop lease, sharing its latch and its engage
-    /// count; `None` on a library host, which has none.
+    /// The daemon's verb set backed by the persisted e-stop latch at
+    /// `latch_file`, failing closed if the file exists on startup.
+    pub(crate) fn daemon_with_latch(latch_file: PathBuf, clock: RemotedClock) -> Self {
+        OpsHost::Daemon {
+            lease: EstopLease::open(
+                Arc::new(Mutex::new(ControlLease::with_default_window())),
+                latch_file,
+                clock,
+            ),
+            rcpd: None,
+        }
+    }
+
+    /// A clone of the daemon's or embedded teleop host's e-stop lease, sharing
+    /// its latch and its engage count; `None` on a default library host, which
+    /// has none.
     pub(crate) fn estop_lease(&self) -> Option<EstopLease> {
         match self {
-            OpsHost::Daemon { lease, .. } => Some(lease.clone()),
+            OpsHost::Daemon { lease, .. } | OpsHost::EmbeddedTeleop { lease, .. } => {
+                Some(lease.clone())
+            }
             OpsHost::Embedded => None,
         }
     }
@@ -165,14 +331,18 @@ impl OpsHost {
     /// When the daemon is given a `link` outside a tokio runtime.
     pub(crate) fn with_rcpd_estop(self, link: Option<&RcpLink>, shared: &SharedTrust) -> Self {
         match (self, link) {
-            (OpsHost::Daemon { lease, .. }, Some(link)) => OpsHost::Daemon {
-                lease,
-                rcpd: Some(Arc::new(RcpdEstop::new(
-                    link,
-                    shared.clone(),
-                    tokio::runtime::Handle::current(),
-                ))),
-            },
+            (OpsHost::Daemon { lease, .. }, Some(link)) => {
+                let epoch = lease.epoch();
+                OpsHost::Daemon {
+                    lease,
+                    rcpd: Some(Arc::new(RcpdEstop::new_with_epoch(
+                        link,
+                        shared.clone(),
+                        tokio::runtime::Handle::current(),
+                        epoch,
+                    ))),
+                }
+            }
             (host, _) => host,
         }
     }
@@ -183,7 +353,7 @@ impl OpsHost {
     pub(crate) fn rcpd_estop(&self) -> Option<Arc<RcpdEstop>> {
         match self {
             OpsHost::Daemon { rcpd, .. } => rcpd.clone(),
-            OpsHost::Embedded => None,
+            OpsHost::Embedded | OpsHost::EmbeddedTeleop { .. } => None,
         }
     }
 }
@@ -196,6 +366,7 @@ enum HostKind {
         rcp: RcpLink,
     },
     Embedded,
+    EmbeddedTeleop(EmbeddedTeleopProfile),
 }
 
 /// The state files a plane reads and writes.
@@ -206,6 +377,7 @@ pub(crate) struct PlaneFiles {
     pub(crate) receipt_file: PathBuf,
     pub(crate) log_root: PathBuf,
     pub(crate) beacon_facts_file: PathBuf,
+    pub(crate) estop_latch_file: PathBuf,
 }
 
 impl PlaneFiles {
@@ -216,6 +388,7 @@ impl PlaneFiles {
             receipt_file: config.receipt_file.clone(),
             log_root: config.log_root.clone(),
             beacon_facts_file: config.beacon_facts_file.clone(),
+            estop_latch_file: config.estop_latch_file.clone(),
         }
     }
 }
@@ -313,6 +486,19 @@ impl RemotePlane {
     /// metadata reply refuses.
     pub fn with_transport(mut self, manager: Arc<TransportManager>) -> Self {
         self.transport = Some(manager);
+        self
+    }
+
+    /// Opt this library-hosted plane into the allowlisted embedded teleop +
+    /// e-stop profile (`engage-estop`, `clear-estop`, and `topic-publish`
+    /// restricted to `profile.allowed_publish_topics()`).
+    ///
+    /// Default [`RemotePlane::new`] / [`RemotePlane::in_process`] callers that
+    /// do not invoke this method keep the read-only embedded verb set unchanged.
+    pub fn with_embedded_teleop_profile(mut self, profile: EmbeddedTeleopProfile) -> Self {
+        if !matches!(self.host, HostKind::Daemon { .. }) {
+            self.host = HostKind::EmbeddedTeleop(profile);
+        }
         self
     }
 
@@ -467,6 +653,7 @@ impl BoundPlane {
         } else {
             None
         };
+        let transport_for_ops = plane.transport.clone();
         let base = match plane.transport {
             Some(manager) => WirePlane::with_manager(plane.robot, manager),
             None => WirePlane::lazy(plane.robot),
@@ -476,13 +663,53 @@ impl BoundPlane {
             LocalSchemaSource::InProcess(source) => base.with_in_process_schema_provider(source),
         };
         let (ops_host, server_name, rcp) = match plane.host {
-            HostKind::Daemon { rcp } => (OpsHost::daemon(), DAEMON_SERVER_NAME, Some(rcp)),
+            HostKind::Daemon { rcp } => (
+                OpsHost::daemon_with_latch(
+                    plane.files.estop_latch_file.clone(),
+                    RemotedClock::wall(),
+                ),
+                DAEMON_SERVER_NAME,
+                Some(rcp),
+            ),
             HostKind::Embedded => {
                 tracing::info!(
-                    "cerulion_remoted: serving as a library host; restart, engage-estop \
-                     and the act verbs are refused and no rcp plane is served (daemon only)"
+                    "cerulion_remoted: serving as a library host; restart, engage-estop, \
+                     clear-estop and the act verbs are refused and no rcp plane is served \
+                     (daemon only)"
                 );
                 (OpsHost::Embedded, EMBEDDED_SERVER_NAME, None)
+            }
+            HostKind::EmbeddedTeleop(profile) => {
+                let lease = EstopLease::open(
+                    Arc::new(Mutex::new(ControlLease::with_default_window())),
+                    plane.files.estop_latch_file.clone(),
+                    RemotedClock::wall(),
+                );
+                let estop_notifier = profile
+                    .estop_hook()
+                    .map(|hook| Arc::new(EmbeddedEstopNotifier::new(lease.clone(), hook)));
+                if lease.holds() {
+                    if let Some(ref notifier) = estop_notifier {
+                        notifier.sync();
+                    }
+                }
+                tracing::info!(
+                    allowed_topics = profile.allowed_publish_topics().len(),
+                    "cerulion_remoted: serving as an embedded teleop library host; \
+                     engage-estop, clear-estop and allowlisted topic-publish are enabled; \
+                     restart and service-call remain refused"
+                );
+                (
+                    OpsHost::EmbeddedTeleop {
+                        lease,
+                        allowed_publish_topics: profile.allowed_publish_topics().clone(),
+                        transport: transport_for_ops,
+                        estop_notifier,
+                        shutdown: profile.shutdown_flag(),
+                    },
+                    EMBEDDED_SERVER_NAME,
+                    None,
+                )
             }
         };
         let result = crate::daemon::serve_core(
@@ -569,5 +796,44 @@ mod tests {
             lease.lock().unwrap().estop(),
             cerud::lease::EstopState::Clear
         ));
+    }
+
+    #[test]
+    fn embedded_teleop_profile_validates_topics_and_forbids_open_lan_access() {
+        assert!(EmbeddedTeleopProfile::new(Vec::<String>::new()).is_err());
+        assert!(EmbeddedTeleopProfile::new(["relative/topic"]).is_err());
+        assert!(EmbeddedTeleopProfile::new(["/__cerulion/internal"]).is_err());
+
+        let profile = EmbeddedTeleopProfile::new(["/teleop/cmd_requested"]).unwrap();
+        assert!(profile
+            .allowed_publish_topics()
+            .contains("/teleop/cmd_requested"));
+        assert!(EmbeddedTeleopProfile::validate_lan_access(LanAccess::Paired).is_ok());
+        assert!(EmbeddedTeleopProfile::validate_lan_access(LanAccess::Open).is_err());
+    }
+
+    #[test]
+    fn stale_clear_estop_notification_cannot_overwrite_newer_engage() {
+        let lease = EstopLease::new(Arc::new(Mutex::new(ControlLease::with_default_window())));
+        let observed = Arc::new(Mutex::new(Vec::<bool>::new()));
+        let seen = Arc::clone(&observed);
+        let notifier = Arc::new(EmbeddedEstopNotifier::new(
+            lease.clone(),
+            Arc::new(move |engaged| seen.lock().unwrap().push(engaged)),
+        ));
+
+        // 1. Engage, then clear (simulate Thread A clearing and stalling before sync).
+        let _ = lease.engage_in_memory("desk-a");
+        notifier.sync();
+        let _ = lease.clear().unwrap();
+        // Before Thread A calls notifier.sync(), Thread B engages again and syncs.
+        let _ = lease.engage_in_memory("desk-b");
+        notifier.sync();
+        // Now stale Thread A resumes and calls notifier.sync().
+        notifier.sync();
+
+        let history = observed.lock().unwrap().clone();
+        assert_eq!(history, vec![true, true, true]);
+        assert!(lease.holds());
     }
 }

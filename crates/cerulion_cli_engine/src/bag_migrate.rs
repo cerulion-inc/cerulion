@@ -1,7 +1,8 @@
 // SPDX-License-Identifier: AGPL-3.0-only
 //! `cerulion bag migrate` — rewrite a bag whose embedded `graph.yaml` carries
-//! keys the graph format no longer defines, or whose frames were recorded with
-//! the 32-byte wire header of an older release.
+//! keys the graph format no longer defines, whose frames were recorded with
+//! the 32-byte wire header of an older release, or whose channels were recorded
+//! with the schema hash of hash recipe 3.
 //!
 //! # The problem this exists for
 //!
@@ -31,6 +32,13 @@
 //!   bag holding a 32-byte-header frame it cannot upgrade rather than copy it
 //!   under a descriptor stating the current header. A bag with no `graph.yaml`
 //!   (a `cerulion bag record` bag) migrates for the header upgrade alone.
+//! * A channel recorded with hash recipe 3 is written with the current hash:
+//!   the first 8 bytes of each of its frames, its descriptor and its binding in
+//!   `__cerulion/schemas.json`. The current hash is the one `bag play` serves
+//!   the channel with ([`crate::bag_hash_remap::EarlierHashes`], one mapping
+//!   for both verbs), so a channel `bag play` serves as recorded because no
+//!   definition reproduces its hash is never rewritten here: the migration
+//!   refuses the bag and names the channel.
 //! * Every attachment other than `graph.yaml` is copied byte-for-byte,
 //!   including its media type and both timestamps.
 //! * `graph.yaml` is replaced by the re-rendered config, and one new
@@ -84,9 +92,11 @@ use cerulion_bag::{
 // copy here is exactly how they would come to disagree about whether one bag
 // is repairable (the two-copies class).
 use cerulion_core::graph::{parse_graph_raw, unknown_field_key, GraphConfig};
+use cerulion_core::trace::bag::{HASH_RECIPE, PREVIOUS_HASH_RECIPE};
 use serde::{Deserialize, Serialize};
 use sha2::Digest as _;
 
+use crate::bag_hash_remap::EarlierHashes;
 use crate::error::{CliError, CliResult};
 
 /// The bag's embedded graph document. Spelled here rather than imported
@@ -189,6 +199,10 @@ pub struct MigrateOptions {
     pub dry_run: bool,
     /// `--yes` — the non-interactive consent.
     pub assume_yes: bool,
+    /// The workspace `schemas/` folder, when the command runs inside a
+    /// workspace: where a recording made with hash recipe 3 that carries no
+    /// definition of a custom type finds it, as `bag play` does.
+    pub schemas_dir: Option<PathBuf>,
 }
 
 /// What the consent ladder decided.
@@ -261,6 +275,12 @@ pub struct MigrationRecord {
     /// absent from the record) when there were none.
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
     pub wire_header_upgraded_topics: Vec<String>,
+    /// The topics recorded with the schema hash of hash recipe 3 that this
+    /// migration wrote with the current hash and recipe, sorted. A type that
+    /// kept its hash is listed too: its descriptor changed recipe. Empty (and
+    /// absent from the record) when there were none.
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub hash_recipe_upgraded_topics: Vec<String>,
 }
 
 // ===========================================================================
@@ -275,11 +295,17 @@ pub struct MigrationRecord {
 /// Each of these exits non-zero naming what happened; none of them writes
 /// anything:
 ///
-/// * the bag's graph ALREADY parses and its frames carry the current wire
-///   header: there is nothing to migrate, and minting a copy anyway would
-///   hand the user a second file that is identical in every way that matters;
-/// * the bag carries no `graph.yaml` attachment and its frames carry the
-///   current wire header;
+/// * the bag's graph ALREADY parses, its frames carry the current wire
+///   header and its channels the current hash recipe: there is nothing to
+///   migrate, and minting a copy anyway would hand the user a second file that
+///   is identical in every way that matters;
+/// * the bag carries no `graph.yaml` attachment and its frames and channels
+///   are current;
+/// * a channel was recorded with hash recipe 3 and no single definition in the
+///   recording or on this machine reproduces its hash. `bag play` serves such
+///   a channel as recorded, so this verb does not rewrite it either;
+/// * a frame of a recipe 3 channel does not carry the hash its channel
+///   recorded: the copy would state a hash the frame does not carry;
 /// * a frame recorded with the 32-byte wire header cannot be upgraded
 ///   (shorter than the header, or declaring a size past its end): the copy
 ///   would carry it in the old layout under a descriptor stating the new one;
@@ -344,22 +370,22 @@ pub fn bag_migrate(
     // the current header even when its graph parses or it has none: the
     // message stream this verb copies upgrades every such frame, and the
     // output's descriptors state the current version.
-    let legacy_topics = reader.legacy_wire_header_topics().map_err(|e| {
-        CliError::Validation(format!("bag migrate: cannot read the channel table: {e}"))
-    })?;
+    let upgrades = Upgrades::read(&reader, input, opts.schemas_dir.as_deref())?;
 
     let Some(graph_att) = attachments.iter().find(|a| a.name == GRAPH_ATTACHMENT) else {
-        if legacy_topics.is_empty() {
+        if upgrades.is_empty() {
             return Err(CliError::Validation(format!(
-                "bag migrate: bag '{}' carries no `{GRAPH_ATTACHMENT}` attachment and its frames \
-                 carry the current wire header, so there is nothing to migrate. This verb \
-                 rewrites the graph a `cerulion graph run --record` bag embeds, and upgrades \
-                 frames recorded with the 32-byte wire header; a current `cerulion bag record` \
-                 bag needs neither.",
+                "bag migrate: bag '{}' carries no `{GRAPH_ATTACHMENT}` attachment, its frames \
+                 carry the current wire header and its channels the current schema hash \
+                 recipe, so there is nothing to migrate. This verb rewrites the graph a \
+                 `cerulion graph run --record` bag embeds, upgrades frames recorded with the \
+                 32-byte wire header, and writes a recording made with hash recipe \
+                 {PREVIOUS_HASH_RECIPE} with the current schema hash; a current `cerulion bag \
+                 record` bag needs none of them.",
                 input.display()
             )));
         }
-        return migrate_wire_header_only(
+        return migrate_without_graph(
             &reader,
             input,
             opts,
@@ -367,7 +393,7 @@ pub fn bag_migrate(
             is_tty,
             confirm,
             &attachments,
-            &legacy_topics,
+            &upgrades,
         );
     };
     let yaml = std::str::from_utf8(&graph_att.data).map_err(|e| {
@@ -378,13 +404,17 @@ pub fn bag_migrate(
     })?;
 
     // THE nothing-to-do gate, decided by literally running the strict parser.
-    if legacy_topics.is_empty() && parse_graph_raw(yaml).is_ok() {
+    let graph_unparsed = parse_graph_raw(yaml).is_err();
+    if upgrades.is_empty() && !graph_unparsed {
         return Err(CliError::Validation(format!(
-            "bag migrate: the `{GRAPH_ATTACHMENT}` embedded in '{}' already parses — there is \
-             nothing to migrate, and this verb will not mint a copy that differs from the \
-             original in no way a reader can see. If `bag play --resim` still refuses this bag, \
-             the reason is something else (its own message names it); migration only removes \
-             keys the graph format no longer defines.",
+            "bag migrate: the `{GRAPH_ATTACHMENT}` embedded in '{}' already parses, its frames \
+             carry the current wire header and its channels the current schema hash recipe, so \
+             there is nothing to migrate, and this verb will not mint a copy that differs from \
+             the original in no way a reader can see. If `bag play --resim` still refuses this \
+             bag, the reason is something else (its own message names it); migration only \
+             removes keys the graph format no longer defines, upgrades the 32-byte wire header \
+             and writes a recording made with hash recipe {PREVIOUS_HASH_RECIPE} with the \
+             current schema hash.",
             input.display()
         )));
     }
@@ -411,24 +441,14 @@ pub fn bag_migrate(
     // link only, and a chain is what a reader needs. Migrating the ORIGINAL
     // again produces a bag with one accurate record.
     if let Some(existing) = attachments.iter().find(|a| a.name == MIGRATION_ATTACHMENT) {
-        return Err(CliError::Validation(format!(
-            "bag migrate: bag '{}' already carries a `{MIGRATION_ATTACHMENT}` attachment{} — it \
-             is itself the product of a migration, and this verb will not append a second \
-             provenance record beside the first (a reader asking for the record gets whichever \
-             comes first, so the bag would describe itself with the wrong one). Its graph still \
-             does not parse, which means the earlier migration did not finish the job: migrate \
-             the ORIGINAL recording again with this build, and you get one bag with one accurate \
-             record. Nothing was written.",
-            input.display(),
-            describe_existing_migration(&existing.data),
-        )));
+        return Err(already_migrated(input, existing, graph_unparsed, &upgrades));
     }
 
     let strip = strip_unknown_graph_keys(yaml)?;
     let migrated_yaml = crate::graph_cmd::render_effective_graph_yaml(&strip.config)?;
 
     let output = resolve_output_path(input, opts.out.as_deref())?;
-    let preview = render_preview(input, &output, Some(&strip.stripped), &legacy_topics);
+    let preview = render_preview(input, &output, Some(&strip.stripped), &upgrades);
 
     let mut preview_shown = false;
     let outcome = if opts.dry_run {
@@ -440,6 +460,7 @@ pub fn bag_migrate(
             &output,
             &attachments,
             Some((&migrated_yaml, &strip)),
+            &upgrades,
             stamp,
         )?;
         MigrateOutcome::Written
@@ -459,6 +480,7 @@ pub fn bag_migrate(
                 &output,
                 &attachments,
                 Some((&migrated_yaml, &strip)),
+                &upgrades,
                 stamp,
             )?;
             MigrateOutcome::Written
@@ -478,10 +500,11 @@ pub fn bag_migrate(
 }
 
 /// The migration of a bag with no `graph.yaml` whose frames were recorded
-/// with the 32-byte wire header: the frames are upgraded and everything else
-/// is copied, under the same consent ladder as [`bag_migrate`].
+/// with the 32-byte wire header or whose channels were recorded with hash
+/// recipe 3: the frames are upgraded and everything else is copied, under the
+/// same consent ladder as [`bag_migrate`].
 #[allow(clippy::too_many_arguments)]
-fn migrate_wire_header_only(
+fn migrate_without_graph(
     reader: &BagReader,
     input: &Path,
     opts: &MigrateOptions,
@@ -489,24 +512,18 @@ fn migrate_wire_header_only(
     is_tty: bool,
     confirm: &mut dyn FnMut(&str) -> CliResult<bool>,
     attachments: &[BagAttachment],
-    legacy_topics: &[String],
+    upgrades: &Upgrades,
 ) -> CliResult<MigrateReport> {
     if let Some(existing) = attachments.iter().find(|a| a.name == MIGRATION_ATTACHMENT) {
-        return Err(CliError::Validation(format!(
-            "bag migrate: bag '{}' already carries a `{MIGRATION_ATTACHMENT}` attachment{} and \
-             still has frames recorded with the 32-byte wire header; migrate the ORIGINAL \
-             recording again with this build. Nothing was written.",
-            input.display(),
-            describe_existing_migration(&existing.data),
-        )));
+        return Err(already_migrated(input, existing, false, upgrades));
     }
     let output = resolve_output_path(input, opts.out.as_deref())?;
-    let preview = render_preview(input, &output, None, legacy_topics);
+    let preview = render_preview(input, &output, None, upgrades);
     let mut preview_shown = false;
     let outcome = if opts.dry_run {
         MigrateOutcome::DryRun
     } else if opts.assume_yes {
-        write_migrated_bag(reader, input, &output, attachments, None, stamp)?;
+        write_migrated_bag(reader, input, &output, attachments, None, upgrades, stamp)?;
         MigrateOutcome::Written
     } else if !is_tty {
         return Err(CliError::Validation(format!(
@@ -518,7 +535,7 @@ fn migrate_wire_header_only(
     } else {
         preview_shown = true;
         if confirm(&preview)? {
-            write_migrated_bag(reader, input, &output, attachments, None, stamp)?;
+            write_migrated_bag(reader, input, &output, attachments, None, upgrades, stamp)?;
             MigrateOutcome::Written
         } else {
             MigrateOutcome::Declined
@@ -532,6 +549,118 @@ fn migrate_wire_header_only(
         outcome,
         preview_shown,
     })
+}
+
+/// What the migration upgrades beyond the graph, read once from the input.
+struct Upgrades {
+    /// Topics recorded with the 32-byte wire header, sorted.
+    header_topics: Vec<String>,
+    /// Topics recorded with hash recipe [`PREVIOUS_HASH_RECIPE`] whose hash
+    /// `bag play` serves as another current hash (or as the same one), sorted.
+    hash_topics: Vec<String>,
+    /// The mapping `bag play` serves those topics with, the one source of the
+    /// hashes this verb writes.
+    earlier: EarlierHashes,
+}
+
+impl Upgrades {
+    /// Read what `reader` needs upgraded. Refuses a channel recorded with hash
+    /// recipe [`PREVIOUS_HASH_RECIPE`] that `bag play` serves as recorded
+    /// because no definition reproduces its hash: a copy would state a hash
+    /// nothing computed, so the verb names the channel and writes nothing.
+    fn read(reader: &BagReader, input: &Path, schemas_dir: Option<&Path>) -> CliResult<Self> {
+        let header_topics = reader.legacy_wire_header_topics().map_err(|e| {
+            CliError::Validation(format!("bag migrate: cannot read the channel table: {e}"))
+        })?;
+        let channels = reader.channels().map_err(|e| {
+            CliError::Validation(format!("bag migrate: cannot read the channel table: {e}"))
+        })?;
+        let earlier =
+            EarlierHashes::for_channels(&channels, reader.schema_catalog().as_ref(), schemas_dir);
+        let mut hash_topics = Vec::new();
+        let mut unreproduced = Vec::new();
+        for ch in channels
+            .iter()
+            .filter(|c| !c.topic.starts_with(RESERVED_PREFIX))
+        {
+            let Some(d) = ch.descriptor else { continue };
+            if d.hash_recipe != PREVIOUS_HASH_RECIPE {
+                continue;
+            }
+            if earlier
+                .effective_hash(d.hash_recipe, d.schema_hash)
+                .is_some()
+            {
+                hash_topics.push(ch.topic.clone());
+            } else {
+                unreproduced.push(format!("'{}' (0x{:016x})", ch.topic, d.schema_hash));
+            }
+        }
+        if !unreproduced.is_empty() {
+            return Err(CliError::Validation(format!(
+                "bag migrate: '{}' holds {} channel(s) recorded with hash recipe \
+                 {PREVIOUS_HASH_RECIPE} whose hash no single definition in the recording or on \
+                 this machine reproduces: {}. `cerulion bag play` publishes such a channel as \
+                 recorded, so this verb does not rewrite it either: a copy would state a current \
+                 hash that no definition computed. Add the type to the workspace `schemas/` \
+                 folder and migrate again, or play the recording with the release that made it. \
+                 Nothing was written.",
+                input.display(),
+                unreproduced.len(),
+                unreproduced.join(", ")
+            )));
+        }
+        hash_topics.sort();
+        hash_topics.dedup();
+        Ok(Self {
+            header_topics,
+            hash_topics,
+            earlier,
+        })
+    }
+
+    /// True when no channel needs an upgrade.
+    fn is_empty(&self) -> bool {
+        self.header_topics.is_empty() && self.hash_topics.is_empty()
+    }
+}
+
+/// The refusal for a bag that already carries a migration record and still
+/// needs migrating: it names what is still wrong with the bag, not only the
+/// graph.
+fn already_migrated(
+    input: &Path,
+    existing: &BagAttachment,
+    graph_unparsed: bool,
+    upgrades: &Upgrades,
+) -> CliError {
+    let mut still = Vec::new();
+    if graph_unparsed {
+        still.push("its graph does not parse");
+    }
+    if !upgrades.header_topics.is_empty() {
+        still.push("it holds frames recorded with the 32-byte wire header");
+    }
+    if !upgrades.hash_topics.is_empty() {
+        still.push("it holds channels recorded with the schema hash of an earlier hash recipe");
+    }
+    let play = if upgrades.hash_topics.is_empty() {
+        ""
+    } else {
+        " `cerulion bag play` still plays this bag with the current hashes."
+    };
+    CliError::Validation(format!(
+        "bag migrate: bag '{}' already carries a `{MIGRATION_ATTACHMENT}` attachment{}. It is \
+         itself the product of a migration, and this verb will not append a second provenance \
+         record beside the first (a reader asking for the record gets whichever comes first, so \
+         the bag would describe itself with the wrong one). It still needs migrating because {}, \
+         which means the earlier migration did not finish the job: migrate the ORIGINAL \
+         recording again with this build, and you get one bag with one accurate record.{play} \
+         Nothing was written.",
+        input.display(),
+        describe_existing_migration(&existing.data),
+        still.join(" and "),
+    ))
 }
 
 /// `<stem>.migrated.mcap` beside the input, unless `-o` names somewhere else.
@@ -594,7 +723,7 @@ fn render_preview(
     input: &Path,
     output: &Path,
     stripped: Option<&[StrippedKey]>,
-    legacy_topics: &[String],
+    upgrades: &Upgrades,
 ) -> String {
     let mut out = String::new();
     out.push_str("cerulion bag migrate\n");
@@ -610,13 +739,24 @@ fn render_preview(
             out.push_str(&format!("  line {:<5} {}\n", s.line, s.path));
         }
     }
-    if !legacy_topics.is_empty() {
+    if !upgrades.header_topics.is_empty() {
         out.push_str(&format!(
             "\n{} topic(s) were recorded with the 32-byte wire header; their frames are \
              UPGRADED to the\ncurrent 40-byte header in the migrated copy:\n\n",
-            legacy_topics.len()
+            upgrades.header_topics.len()
         ));
-        for t in legacy_topics {
+        for t in &upgrades.header_topics {
+            out.push_str(&format!("  {t}\n"));
+        }
+    }
+    if !upgrades.hash_topics.is_empty() {
+        out.push_str(&format!(
+            "\n{} topic(s) were recorded with the schema hash of hash recipe \
+             {PREVIOUS_HASH_RECIPE}; their frames, channel and\nschema binding are written with \
+             the current hash (recipe {HASH_RECIPE}) in the migrated copy:\n\n",
+            upgrades.hash_topics.len()
+        ));
+        for t in &upgrades.hash_topics {
             out.push_str(&format!("  {t}\n"));
         }
     }
@@ -1353,7 +1493,9 @@ fn blank_span(lines: &mut [String], start: Pos, end: Pos) {
 ///   `SchemaDescriptor::new` stamps the current values, so copying such a
 ///   channel would silently RE-LABEL its hash as current-recipe, and replay's
 ///   schema-drift preflight, which deliberately skips legacy-recipe channels,
-///   would then compare hashes that do not mean the same thing;
+///   would then compare hashes that do not mean the same thing. The one
+///   exception is a channel of the previous recipe whose current hash `earlier`
+///   holds ([`user_topic_schemas_with`]);
 /// * a channel whose schema or message ENCODING is not `cerulion` — the writer
 ///   hardcodes both.
 ///
@@ -1362,6 +1504,17 @@ fn blank_span(lines: &mut [String], start: Pos, end: Pos) {
 /// which is exactly why they refuse instead of degrading: if one ever fires, the
 /// correct answer is that this migration would have lost something.
 pub fn user_topic_schemas(channels: &[BagChannel]) -> CliResult<Vec<TopicSchema>> {
+    user_topic_schemas_with(channels, &EarlierHashes::none())
+}
+
+/// [`user_topic_schemas`], writing a channel recorded with the previous hash
+/// recipe under the current hash `earlier` holds for it, which is the hash
+/// `bag play` serves it with. A previous-recipe channel `earlier` holds nothing
+/// for is refused.
+pub fn user_topic_schemas_with(
+    channels: &[BagChannel],
+    earlier: &EarlierHashes,
+) -> CliResult<Vec<TopicSchema>> {
     let mut out = Vec::new();
     for ch in channels {
         if ch.topic.starts_with(RESERVED_PREFIX) {
@@ -1380,18 +1533,17 @@ pub fn user_topic_schemas(channels: &[BagChannel]) -> CliResult<Vec<TopicSchema>
         // header version it implies, which the decoder fills in; the hash
         // fields mean the same thing in both, so it migrates. (The decoder
         // reads no other descriptor version, so only the recipe can differ.)
-        if d.hash_recipe != cerulion_core::trace::bag::HASH_RECIPE {
+        let Some(schema_hash) = earlier.effective_hash(d.hash_recipe, d.schema_hash) else {
             return Err(CliError::Validation(format!(
                 "bag migrate: channel '{}' was recorded with schema descriptor version {} / hash \
-                 recipe {}, and this build writes version {DESCRIPTOR_VERSION} / recipe {}. A \
-                 migrated copy would re-stamp them, silently claiming its hashes were computed \
-                 by a recipe that did not compute them. Refusing.",
+                 recipe {}, and this build writes version {DESCRIPTOR_VERSION} / recipe \
+                 {HASH_RECIPE}. A migrated copy would re-stamp them, silently claiming its \
+                 hashes were computed by a recipe that did not compute them. Refusing.",
                 ch.topic,
                 d.descriptor_version(),
                 d.hash_recipe,
-                cerulion_core::trace::bag::HASH_RECIPE
             )));
-        }
+        };
         if ch.schema_encoding != SCHEMA_ENCODING || ch.message_encoding != SCHEMA_ENCODING {
             return Err(CliError::Validation(format!(
                 "bag migrate: channel '{}' uses schema encoding '{}' / message encoding '{}', and \
@@ -1403,7 +1555,7 @@ pub fn user_topic_schemas(channels: &[BagChannel]) -> CliResult<Vec<TopicSchema>
         out.push(TopicSchema {
             topic: ch.topic.clone(),
             schema_name: ch.schema_name.clone(),
-            schema_hash: d.schema_hash,
+            schema_hash,
             wire_fixed_size: d.wire_fixed_size,
         });
     }
@@ -1417,6 +1569,7 @@ fn write_migrated_bag(
     output: &Path,
     attachments: &[BagAttachment],
     graph: Option<(&str, &GraphStrip)>,
+    upgrades: &Upgrades,
     stamp: MigrationStamp,
 ) -> CliResult<()> {
     let channels = reader.channels().map_err(|e| {
@@ -1425,7 +1578,16 @@ fn write_migrated_bag(
             input.display()
         ))
     })?;
-    let topics = user_topic_schemas(&channels)?;
+    let topics = user_topic_schemas_with(&channels, &upgrades.earlier)?;
+    // Before the first frame is read: the message stream below then serves
+    // each recipe 3 channel's frames with the current hash.
+    if !upgrades.earlier.remap().is_empty() {
+        reader
+            .install_hash_remap(upgrades.earlier.remap().clone())
+            .map_err(|e| {
+                CliError::Validation(format!("bag migrate: cannot map the earlier hashes: {e}"))
+            })?;
+    }
     let provisioning = channels
         .iter()
         .filter(|c| !c.provisioning.is_empty())
@@ -1467,9 +1629,8 @@ fn write_migrated_bag(
         stripped: graph
             .map(|(_, strip)| strip.stripped.clone())
             .unwrap_or_default(),
-        wire_header_upgraded_topics: reader.legacy_wire_header_topics().map_err(|e| {
-            CliError::Validation(format!("bag migrate: cannot read the channel table: {e}"))
-        })?,
+        wire_header_upgraded_topics: upgrades.header_topics.clone(),
+        hash_recipe_upgraded_topics: upgrades.hash_topics.clone(),
     };
     let record_bytes = serde_json::to_vec_pretty(&record).map_err(|e| {
         CliError::Validation(format!(
@@ -1492,6 +1653,7 @@ fn write_migrated_bag(
         provisioning,
         attachments,
         graph.map(|(yaml, _)| yaml),
+        &upgrades.earlier,
         &record_bytes,
     );
     match result {
@@ -2034,6 +2196,7 @@ fn write_bag_contents(
     provisioning: std::collections::BTreeMap<String, cerulion_bag::ChannelProvisioning>,
     attachments: &[BagAttachment],
     migrated_yaml: Option<&str>,
+    earlier: &EarlierHashes,
     record_bytes: &[u8],
 ) -> CliResult<()> {
     let temp = scratch.path();
@@ -2082,6 +2245,7 @@ fn write_bag_contents(
     // A 32-byte-header frame the stream cannot upgrade comes out unchanged
     // and is counted; the copy refuses it (below) rather than carry it.
     let passthrough_before = reader.legacy_passthrough_count();
+    let misses_before = reader.hash_remap_miss_count();
     let messages = reader.messages().map_err(|e| {
         CliError::Validation(format!(
             "bag migrate: cannot walk the frames of '{}': {e}",
@@ -2117,11 +2281,30 @@ fn write_bag_contents(
         )));
     }
 
-    // Attachments, in the input's own order, with `graph.yaml` replaced.
+    let misses = reader.hash_remap_miss_count() - misses_before;
+    if misses > 0 {
+        return Err(CliError::Validation(format!(
+            "bag migrate: '{}' holds {misses} frame(s) on a channel recorded with hash recipe \
+             {PREVIOUS_HASH_RECIPE} that do not carry the hash their channel recorded. The copy \
+             would carry them under a descriptor stating the current hash, so a reader would \
+             take a frame for a type it is not. Nothing was written.",
+            input.display()
+        )));
+    }
+
+    // Attachments, in the input's own order, with `graph.yaml` replaced and the
+    // schema bindings of a recipe 3 channel naming the current hash.
     for a in attachments {
+        let bindings;
         let data: &[u8] = match migrated_yaml {
             Some(yaml) if a.name == GRAPH_ATTACHMENT => yaml.as_bytes(),
-            _ => &a.data,
+            _ => match catalog_as_served(a, earlier) {
+                Some(bytes) => {
+                    bindings = bytes;
+                    &bindings
+                }
+                None => &a.data,
+            },
         };
         writer
             .write_attachment(&a.name, &a.media_type, a.log_time, a.create_time, data)
@@ -2151,6 +2334,23 @@ fn write_bag_contents(
             temp.display()
         ))
     })
+}
+
+/// The bytes of the schema catalog attachment `a` with each hash binding of a
+/// recipe 3 channel naming the current hash, so the migrated bag names an
+/// attach-mode channel's type under the hash its descriptor states. `None`
+/// when `a` is not the catalog, cannot be read as one, or has no binding to
+/// change: the attachment is then copied byte for byte.
+fn catalog_as_served(a: &BagAttachment, earlier: &EarlierHashes) -> Option<Vec<u8>> {
+    if a.name != cerulion_bag::SCHEMA_DOCS_ATTACHMENT || earlier.remap().is_empty() {
+        return None;
+    }
+    let catalog = cerulion_bag::BagSchemaCatalog::decode(&a.data).ok()?;
+    let served = earlier.catalog_as_served(Some(catalog.clone()))?;
+    if served == catalog {
+        return None;
+    }
+    served.encode().ok()
 }
 
 fn sha256_hex(bytes: &[u8]) -> String {
@@ -3355,6 +3555,7 @@ mod tests {
                 out: Some(out.clone()),
                 dry_run: false,
                 assume_yes: true,
+                ..Default::default()
             },
             MigrationStamp::at_epoch_ns(1),
             false,
@@ -3393,6 +3594,7 @@ mod tests {
                 out: Some(clean.clone()),
                 dry_run: false,
                 assume_yes: true,
+                ..Default::default()
             },
             MigrationStamp::at_epoch_ns(1),
             false,
@@ -3544,6 +3746,7 @@ mod tests {
                 out: Some(out.clone()),
                 dry_run: false,
                 assume_yes: true,
+                ..Default::default()
             },
             MigrationStamp::at_epoch_ns(1),
             false,
@@ -3587,6 +3790,7 @@ mod tests {
                 out: Some(clean.clone()),
                 dry_run: false,
                 assume_yes: true,
+                ..Default::default()
             },
             MigrationStamp::at_epoch_ns(1),
             false,
@@ -3646,6 +3850,7 @@ mod tests {
                 out: Some(out.clone()),
                 dry_run: false,
                 assume_yes: true,
+                ..Default::default()
             },
             MigrationStamp::at_epoch_ns(1),
             false,
@@ -3697,6 +3902,7 @@ mod tests {
                 out: Some(out.clone()),
                 dry_run: false,
                 assume_yes: true,
+                ..Default::default()
             },
             MigrationStamp::at_epoch_ns(1),
             false,
@@ -3729,6 +3935,7 @@ mod tests {
                 out: Some(out2),
                 dry_run: false,
                 assume_yes: true,
+                ..Default::default()
             },
             MigrationStamp::at_epoch_ns(1),
             false,
@@ -3797,6 +4004,7 @@ mod tests {
                 out: Some(out.clone()),
                 dry_run: false,
                 assume_yes: true,
+                ..Default::default()
             },
             MigrationStamp::at_epoch_ns(1),
             false,
@@ -3855,6 +4063,7 @@ mod tests {
                     out: Some(out.clone()),
                     dry_run: false,
                     assume_yes: true,
+                    ..Default::default()
                 },
                 MigrationStamp::at_epoch_ns(1),
                 false,
@@ -3897,6 +4106,7 @@ mod tests {
                 line: 5,
             }],
             wire_header_upgraded_topics: Vec::new(),
+            hash_recipe_upgraded_topics: Vec::new(),
         })
         .unwrap();
         write_legacy_bag_with_attachment(&input, MIGRATION_ATTACHMENT, &record);
@@ -3909,6 +4119,7 @@ mod tests {
                 out: Some(out.clone()),
                 dry_run: false,
                 assume_yes: true,
+                ..Default::default()
             },
             MigrationStamp::at_epoch_ns(2),
             false,
@@ -3954,6 +4165,7 @@ mod tests {
                 out: Some(dir.path().join("again.mcap")),
                 dry_run: false,
                 assume_yes: true,
+                ..Default::default()
             },
             MigrationStamp::at_epoch_ns(2),
             false,
@@ -3983,6 +4195,7 @@ mod tests {
                 out: Some(out.clone()),
                 dry_run: false,
                 assume_yes: true,
+                ..Default::default()
             },
             MigrationStamp::at_epoch_ns(2),
             false,
@@ -4018,6 +4231,14 @@ mod tests {
 
     // ── the preview ────────────────────────────────────────────────────────
 
+    fn no_upgrades() -> Upgrades {
+        Upgrades {
+            header_topics: Vec::new(),
+            hash_topics: Vec::new(),
+            earlier: EarlierHashes::none(),
+        }
+    }
+
     #[test]
     fn the_preview_names_both_paths_every_stripped_key_and_the_never_modified_rule() {
         let preview = render_preview(
@@ -4035,7 +4256,7 @@ mod tests {
                     line: 11,
                 },
             ]),
-            &[],
+            &no_upgrades(),
         );
         assert!(preview.contains("/bags/in.mcap"));
         assert!(preview.contains("/bags/in.migrated.mcap"));
@@ -4055,7 +4276,10 @@ mod tests {
             Path::new("/bags/in.mcap"),
             Path::new("/bags/in.migrated.mcap"),
             None,
-            &["/imu".to_string(), "/scan".to_string()],
+            &Upgrades {
+                header_topics: vec!["/imu".to_string(), "/scan".to_string()],
+                ..no_upgrades()
+            },
         );
         assert!(preview.contains("2 topic(s) were recorded with the 32-byte wire header"));
         assert!(preview.contains("  /imu\n  /scan\n"));
@@ -4109,12 +4333,13 @@ mod tests {
 
     #[test]
     fn a_legacy_hash_recipe_channel_is_refused_rather_than_re_stamped() {
+        // Recipe 2, two before the current one: nothing maps it.
         let mut d = cerulion_bag::SchemaDescriptor::new(0xAB, 12);
-        d.hash_recipe = cerulion_core::trace::bag::HASH_RECIPE - 1;
+        d.hash_recipe = PREVIOUS_HASH_RECIPE - 1;
         let err = user_topic_schemas(&[chan("/old", Some(d))])
             .unwrap_err()
             .to_string();
-        assert!(err.contains("hash recipe"), "got: {err}");
+        assert!(err.contains("hash recipe 2"), "got: {err}");
         assert!(
             err.contains("did not compute them"),
             "must say what re-stamping would claim: {err}"
@@ -4122,11 +4347,30 @@ mod tests {
     }
 
     #[test]
+    fn a_previous_recipe_channel_is_written_with_the_hash_the_mapping_holds() {
+        // `geometry_msgs/PoseStamped`: the 2026-07-27 wire capture under the
+        // earlier recipe, and the value a stock ROS 2 publisher puts on the
+        // wire now.
+        let mut d = cerulion_bag::SchemaDescriptor::new(0x7bae_8da2_598b_0993, 0);
+        d.hash_recipe = PREVIOUS_HASH_RECIPE;
+        let chans = [chan("/pose", Some(d))];
+        let earlier = EarlierHashes::for_channels(&chans, None, None);
+
+        let got = user_topic_schemas_with(&chans, &earlier).expect("a mapped channel migrates");
+        assert_eq!(got[0].schema_hash, 0x3fc2_d60f_d831_0b34);
+        let err = user_topic_schemas(&chans).unwrap_err().to_string();
+        assert!(
+            err.contains("hash recipe 3"),
+            "without a mapping it is refused: {err}"
+        );
+    }
+
+    #[test]
     fn a_version_1_descriptor_channel_is_carried_and_an_unknown_version_cannot_decode() {
-        // A version 1 blob: 18 bytes, recipe 3, hash 0xAB, fixed size 12.
+        // A version 1 blob: 18 bytes, the current recipe, hash 0xAB, fixed size 12.
         let mut v1 = [0u8; cerulion_bag::DESCRIPTOR_V1_LEN];
         v1[0] = 1;
-        v1[2] = 3;
+        v1[2] = cerulion_core::trace::bag::HASH_RECIPE as u8;
         v1[6] = 0xAB;
         v1[14] = 12;
         let d = cerulion_bag::SchemaDescriptor::decode(&v1).expect("v1 decodes");

@@ -10,10 +10,16 @@ use sha2::{Digest, Sha256};
 /// Lowercase-hex SHA-256 of an opaque token string. Deterministic, so a presented
 /// token is looked up by hashing it and matching the stored hash.
 pub fn hash_token(token: &str) -> String {
-    let digest = Sha256::digest(token.as_bytes());
+    let digest = hash_token_bytes(token);
     let mut s = String::with_capacity(64);
     for b in digest {
         s.push_str(&format!("{b:02x}"));
     }
     s
+}
+
+/// Raw 32-byte SHA-256 digest of an opaque token string. Used for BLOB token-hash
+/// columns such as `service_accounts.token_hash`.
+pub fn hash_token_bytes(token: &str) -> [u8; 32] {
+    Sha256::digest(token.as_bytes()).into()
 }

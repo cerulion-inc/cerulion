@@ -9,23 +9,32 @@
 //! answer, and a 64-bit FNV-1a hash of every output.
 //!
 //! `CERULION_RMW_REPLAY=<file>` REPLAYS one recorded process against its log:
-//! each `rmw_wait` reports the recorded readiness (see [`gate`]) without
-//! probing the transport or waiting for wall time, each take is served from
-//! the log and decoded by the same bridge, and each output's hash is compared
-//! segment by segment with the recording (see [`oracle`]). The result is
-//! written to `<file>.verdict.json`.
+//! `runtime::runtime()` initializes the transport on a private
+//! `cer_resim_<slot:08x>_` shared-memory namespace (via
+//! `cerulion_core::resim_slots::init_process_resim_transport`), each `rmw_wait`
+//! reports the recorded readiness (see [`gate`]) without probing the transport
+//! or waiting for wall time, each take is served from the log and decoded by
+//! the same bridge, and each output's hash is compared segment by segment with
+//! the recording (see [`oracle`]). The result is written to
+//! `<file>.verdict.json`.
 //!
-//! Setting both variables is refused. A multi-threaded executor is refused by
-//! name ([`detect`]). With neither variable set every hook costs one
-//! `OnceLock` load: [`mode`] is initialized at the first rmw call and every
-//! hook site branches on [`Mode::Off`] before doing anything else.
+//! Setting both variables is refused. Processes that serialize `rmw_wait` on a
+//! shared wait set (`rclcpp::MultiThreadedExecutor`) are recorded and replayed
+//! by lane; thread-pool workers that take without waiting (`rclpy`'s
+//! `MultiThreadedExecutor`) are refused by name ([`detect`]). With neither
+//! variable set every hook costs one `OnceLock` load: [`mode`] is initialized
+//! at the first rmw call and every hook site branches on [`Mode::Off`] before
+//! doing anything else.
 //!
 //! The user page is `docs/ros2_replay.md`; the internals are the "Delivery
 //! log and replay gate" section of `docs/internals/rmw.md`.
 
 pub(crate) mod detect;
+mod edit;
+pub(crate) mod flashback;
 pub(crate) mod gate;
 pub(crate) mod log;
+pub(crate) mod node_name;
 pub(crate) mod oracle;
 
 use std::cell::{Cell, RefCell};
@@ -39,19 +48,26 @@ use std::time::{Duration, Instant};
 use crate::ffi::{self, rmw_ret_t, RMW_RET_ERROR, RMW_RET_TIMEOUT};
 use crate::runtime::GuardConditionState;
 
-use detect::Detector;
+use crate::api::{services, state_hooks};
+use detect::{Detector, WaitSetRole};
+use edit::{EditRequest, EditSession, GuardRole, RpcFrame, StagedFrame};
+use flashback::{ResumePlan, ResumeRefusal, ResumeRequest, WarmupGrade};
 use gate::{Gate, GraphAnswers, Schedule, TakeQueues, Turn};
 use log::{
-    EntityId, EntityKind, EntityRec, GraphQuery, GraphRec, LoadedLog, LogEnding, LogWriter,
-    OutputKind, OutputRec, ProcessHeader, Record, TakeKind, TakeRec, WaitRec, LOG_SUFFIX,
-    RECORD_VERSION,
+    EntityId, EntityKind, EntityRec, GraphQuery, GraphRec, LaneMap, LoadedLog, LogEnding,
+    LogWriter, OutputKind, OutputRec, ProcessHeader, Record, TakeKind, TakeRec, WaitRec,
+    LOG_SUFFIX, RECORD_VERSION,
 };
+use node_name::{is_tf2_listener_fqn, is_tf2_listener_leaf, join_node, NodeNormalizer};
 use oracle::{EntityNames, Oracle, Out, Verdict, WatchdogReport, UNKNOWN_ENTITY};
 
 /// Record this process's deliveries into a log in this directory.
 pub const DELIVERY_LOG_ENV: &str = "CERULION_RMW_DELIVERY_LOG";
 /// Replay this process against this delivery log.
 pub const REPLAY_ENV: &str = "CERULION_RMW_REPLAY";
+const REPLAY_MODE_ENV: &str = "CERULION_RMW_REPLAY_MODE";
+const REPLAY_INPUT_BAG_ENV: &str = "CERULION_RMW_REPLAY_INPUT_BAG";
+const REPLAY_RECORD_OUT_ENV: &str = "CERULION_RMW_REPLAY_RECORD_OUT";
 /// The verdict file's suffix, appended to the log path.
 pub const VERDICT_SUFFIX: &str = ".verdict.json";
 
@@ -71,10 +87,37 @@ pub(crate) enum Mode {
     /// Neither variable set: every hook is one branch.
     Off,
     Record(Box<Recorder>),
-    Replay(Box<Player>),
+    Replay(Box<ReplayMode>),
     /// A requested record or replay that cannot run: `rmw_init` refuses with
     /// this message.
     Refused(String),
+}
+
+pub(crate) enum ReplayMode {
+    Verify(Box<Player>),
+    Edit(Box<EditSession>),
+}
+
+impl ReplayMode {
+    /// # Safety
+    /// Follows the `rmw_wait` ABI contract for `arrays`, `events`, and `timeout`.
+    unsafe fn wait(
+        &self,
+        arrays: WaitArrays,
+        events: *mut ffi::rmw_events_t,
+        owner: &AtomicU32,
+        timeout: *const ffi::rmw_time_t,
+    ) -> rmw_ret_t {
+        match self {
+            Self::Verify(p) => p.wait(
+                arrays,
+                events,
+                owner,
+                timeout.as_ref().is_some_and(|t| t.sec == 0 && t.nsec == 0),
+            ),
+            Self::Edit(edit) => edit.wait(arrays, events, owner, timeout),
+        }
+    }
 }
 
 static MODE: OnceLock<Mode> = OnceLock::new();
@@ -97,12 +140,18 @@ pub(crate) fn active() -> bool {
     !matches!(mode(), Mode::Off)
 }
 
+#[inline]
+pub(crate) fn is_replay() -> bool {
+    matches!(mode(), Mode::Replay(_))
+}
+
 /// What the two variables ask for. Pure, so the refusal is testable.
 #[derive(Debug, PartialEq, Eq)]
 pub(crate) enum Requested {
     Off,
     Record(PathBuf),
     Replay(PathBuf),
+    Edit(EditRequest),
 }
 
 /// Resolve the two variables (an empty value counts as unset).
@@ -123,12 +172,64 @@ pub(crate) fn requested(
     }
 }
 
+fn requested_mode(
+    request: Requested,
+    replay_mode: Option<OsString>,
+    input_bag: Option<OsString>,
+    record_out: Option<OsString>,
+) -> Result<Requested, String> {
+    let input_bag = input_bag.filter(|v| !v.is_empty()).map(PathBuf::from);
+    let record_out = record_out.filter(|v| !v.is_empty()).map(PathBuf::from);
+    let replay_mode = replay_mode.filter(|v| !v.is_empty());
+    if replay_mode
+        .as_deref()
+        .is_some_and(|v| v != "verify" && v != "edit")
+    {
+        return Err(format!("{REPLAY_MODE_ENV} must be edit or verify"));
+    }
+    if replay_mode.as_deref().is_some_and(|v| v == "edit") {
+        let resume_at = std::env::var_os("CERULION_RMW_RESUME_AT").filter(|v| !v.is_empty());
+        let resume_preroll =
+            std::env::var_os("CERULION_RMW_RESUME_PREROLL").filter(|v| !v.is_empty());
+        if resume_at.is_some() || resume_preroll.is_some() {
+            return Err(format!(
+                "{REPLAY_MODE_ENV}=edit cannot be combined with CERULION_RMW_RESUME_AT or CERULION_RMW_RESUME_PREROLL"
+            ));
+        }
+        return match request {
+            Requested::Replay(log) => Ok(Requested::Edit(EditRequest {
+                log,
+                input_bag,
+                record_out,
+            })),
+            _ => Err(format!("{REPLAY_MODE_ENV} requires {REPLAY_ENV}")),
+        };
+    }
+    if input_bag.is_some() || record_out.is_some() {
+        return Err(format!(
+            "{REPLAY_INPUT_BAG_ENV} and {REPLAY_RECORD_OUT_ENV} require {REPLAY_MODE_ENV}=edit"
+        ));
+    }
+    if replay_mode.is_some() && !matches!(request, Requested::Replay(_)) {
+        return Err(format!("{REPLAY_MODE_ENV} requires {REPLAY_ENV}"));
+    }
+    Ok(request)
+}
+
 impl Mode {
     fn from_env() -> Mode {
         let req = requested(
             std::env::var_os(DELIVERY_LOG_ENV),
             std::env::var_os(REPLAY_ENV),
-        );
+        )
+        .and_then(|request| {
+            requested_mode(
+                request,
+                std::env::var_os(REPLAY_MODE_ENV),
+                std::env::var_os(REPLAY_INPUT_BAG_ENV),
+                std::env::var_os(REPLAY_RECORD_OUT_ENV),
+            )
+        });
         let req = match req {
             Ok(Requested::Off) => return Mode::Off,
             Ok(r) => r,
@@ -147,11 +248,15 @@ impl Mode {
                 Err(e) => Mode::Refused(e),
             },
             Requested::Replay(file) => match Player::load(&file) {
-                Ok(p) => Mode::Replay(Box::new(p)),
+                Ok(p) => Mode::Replay(Box::new(ReplayMode::Verify(Box::new(p)))),
                 Err(e) => {
                     let _ = write_verdict_file(&file, &refused_verdict(&file, &e));
                     Mode::Refused(e)
                 }
+            },
+            Requested::Edit(request) => match EditSession::start(request) {
+                Ok(edit) => Mode::Replay(Box::new(ReplayMode::Edit(Box::new(edit)))),
+                Err(e) => Mode::Refused(e),
             },
         }
     }
@@ -172,6 +277,8 @@ thread_local! {
     };
     static OUTPUT_ARMED: Cell<bool> = const { Cell::new(false) };
     static OUTPUT_CAPTURE: Cell<Option<(u64, u32)>> = const { Cell::new(None) };
+    static FRAME_ARMED: Cell<bool> = const { Cell::new(false) };
+    static FRAME_CAPTURE: RefCell<Option<StagedFrame>> = const { RefCell::new(None) };
     /// Recording: this thread took `/clock` and has not re-entered `rmw_wait`.
     static CLOCK_HELD: Cell<bool> = const { Cell::new(false) };
     /// Recording: this thread's `rmw_wait` returned and it has made no rmw
@@ -275,6 +382,41 @@ pub(crate) fn capture_output_body(body: &[u8]) {
     OUTPUT_CAPTURE.with(|c| c.set(Some((log::fnv1a(body), body.len() as u32))));
 }
 
+#[inline]
+pub(crate) fn capture_output_frame(frame: &[u8]) {
+    if FRAME_ARMED.with(Cell::get) {
+        FRAME_CAPTURE.with(|slot| {
+            slot.replace(Some(StagedFrame::Publish(frame.to_vec())));
+        });
+    }
+}
+
+#[inline]
+pub(crate) fn capture_service_output(
+    bridge: &crate::bridge::AnyBridge,
+    envelope: cerulion_core::transport::service::ServiceEnvelope,
+    payload: &[u8],
+) {
+    if !output_capture_armed() {
+        return;
+    }
+    OUTPUT_CAPTURE.with(|slot| slot.set(Some((log::fnv1a(payload), payload.len() as u32))));
+    capture_service_frame(bridge, envelope, payload);
+}
+
+#[inline]
+pub(crate) fn capture_service_frame(
+    bridge: &crate::bridge::AnyBridge,
+    envelope: cerulion_core::transport::service::ServiceEnvelope,
+    payload: &[u8],
+) {
+    if FRAME_ARMED.with(Cell::get) {
+        FRAME_CAPTURE.with(|slot| {
+            slot.replace(RpcFrame::stage(bridge, envelope, payload).map(StagedFrame::Rpc))
+        });
+    }
+}
+
 /// Test seam: run `f` with this thread's output capture armed, as an output
 /// under recording or replay is, and return the hash and length of the body
 /// the output path captured (`None` when it captured none).
@@ -301,6 +443,7 @@ pub(crate) fn capture_output_for_test<R>(f: impl FnOnce() -> R) -> (R, Option<(u
 
 #[derive(Clone, Debug)]
 struct Ent {
+    kind: EntityKind,
     id: EntityId,
     /// Replay: the recorded entity of the same stable name.
     rec: Option<EntityId>,
@@ -316,7 +459,11 @@ struct Registry {
     per_name: HashMap<(String, String), u32>,
     next_id: EntityId,
     guards: u32,
+    normalizer: NodeNormalizer,
     nodes: Vec<String>,
+    /// Fully qualified names of currently live nodes (with duplicates if two live
+    /// nodes share a name), maintained by create/destroy hooks for anchor rosters.
+    live_nodes: Vec<String>,
     /// Replay: every recorded entity a live entity has been bound to (kept
     /// after the live entity is destroyed).
     bound: HashSet<EntityId>,
@@ -342,6 +489,7 @@ impl Registry {
             full
         };
         let ent = Ent {
+            kind,
             id: self.next_id,
             rec: None,
             name,
@@ -485,6 +633,13 @@ fn live_header() -> ProcessHeader {
         ros_distro: std::env::var("ROS_DISTRO").unwrap_or_default(),
         built_for: crate::era::built_for().to_string(),
         library_digest: library_digest(),
+        executable_digest: std::env::current_exe()
+            .ok()
+            .and_then(|p| std::fs::read(p).ok())
+            .map(|b| format!("{:016x}", log::fnv1a(&b)))
+            .unwrap_or_default(),
+        era: crate::era::CAPABILITY_FINGERPRINT.to_owned(),
+        codec: "packed-le-v1".to_owned(),
         pid: std::process::id(),
     }
 }
@@ -525,6 +680,36 @@ pub(crate) fn check_identity(recorded: &ProcessHeader, live: &ProcessHeader) -> 
             diffs.join("; ")
         ))
     }
+}
+
+fn check_resume_identity(recorded: &ProcessHeader, live: &ProcessHeader) -> Result<(), String> {
+    fn logical(cmd: &[String]) -> Vec<&str> {
+        let mut args: Vec<_> = cmd.iter().map(String::as_str).collect();
+        if let Some(exe) = args.first_mut() {
+            *exe = exe.rsplit('/').next().unwrap_or(exe);
+            if exe.starts_with("python") {
+                if let Some(script) = args.get_mut(1).filter(|s| !s.starts_with('-')) {
+                    *script = script.rsplit('/').next().unwrap_or(script);
+                }
+            }
+        }
+        args
+    }
+    for (field, matches) in [
+        (
+            "logical process",
+            !recorded.cmdline.is_empty() && logical(&recorded.cmdline) == logical(&live.cmdline),
+        ),
+        ("ROS_DISTRO", recorded.ros_distro == live.ros_distro),
+        ("build distro", recorded.built_for == live.built_for),
+        ("bindings era", recorded.era == live.era),
+        ("payload codec", recorded.codec == live.codec),
+    ] {
+        if !matches {
+            return Err(format!("rmw_cerulion resume refused: {field} differs"));
+        }
+    }
+    Ok(())
 }
 
 /// A short label for a process in messages: its command line.
@@ -654,7 +839,10 @@ extern "C" fn at_exit() {
         if let Some(m) = MODE.get() {
             match m {
                 Mode::Record(r) => r.finish(),
-                Mode::Replay(p) => p.finish(),
+                Mode::Replay(p) => match p.as_ref() {
+                    ReplayMode::Verify(p) => p.finish(),
+                    ReplayMode::Edit(edit) => edit.finish(),
+                },
                 _ => {}
             }
         }
@@ -692,11 +880,26 @@ pub(crate) fn on_init() -> Result<(), String> {
     }
 }
 
+pub(crate) fn refuse_at_start(why: &str) {
+    if let Mode::Replay(p) = mode() {
+        match p.as_ref() {
+            ReplayMode::Verify(p) => {
+                let mut st = p.lock();
+                p.refuse(&mut st, why.to_string(), "start");
+            }
+            ReplayMode::Edit(edit) => edit.fail(why),
+        }
+    }
+}
+
 /// `rmw_shutdown`: flush what is recorded; write the replay verdict so far.
 pub(crate) fn on_shutdown() {
     match mode() {
         Mode::Record(r) => r.flush(),
-        Mode::Replay(p) => p.write_verdict_if_unwritten(),
+        Mode::Replay(p) => match p.as_ref() {
+            ReplayMode::Verify(p) => p.write_verdict_if_unwritten(),
+            ReplayMode::Edit(edit) => edit.finish(),
+        },
         _ => {}
     }
 }
@@ -709,18 +912,141 @@ pub(crate) fn on_node(name: &str, namespace: &str) -> Result<(), String> {
             r.node(name, namespace);
             Ok(())
         }
-        Mode::Replay(p) => p.node(name, namespace),
+        Mode::Replay(p) => match p.as_ref() {
+            ReplayMode::Verify(p) => p.node(name, namespace),
+            ReplayMode::Edit(edit) => edit.node(name, namespace),
+        },
         _ => Ok(()),
     }
 }
 
-/// An entity was created. `key` is its `data` pointer (what `rmw_wait`'s
-/// arrays carry).
-pub(crate) fn on_entity(kind: EntityKind, key: usize, topic: &str, node: &str) {
+pub(crate) fn on_node_registered(name: &str, namespace: &str) {
+    if let Mode::Record(r) = mode() {
+        let mut reg = r.registry.lock().unwrap_or_else(|e| e.into_inner());
+        let fqn = reg.normalizer.resolve_fqn(&join_node(namespace, name));
+        reg.live_nodes.push(fqn);
+    }
+}
+
+pub(crate) fn on_node_destroyed(name: &str, namespace: &str) {
+    if let Mode::Record(r) = mode() {
+        let mut reg = r.registry.lock().unwrap_or_else(|e| e.into_inner());
+        let fqn = reg.normalizer.resolve_fqn(&join_node(namespace, name));
+        if let Some(pos) = reg.live_nodes.iter().position(|n| n == &fqn) {
+            reg.live_nodes.remove(pos);
+        }
+    }
+}
+
+pub(crate) fn on_guard(key: usize, owner: Option<(&str, &str)>) {
     match mode() {
-        Mode::Record(r) => r.entity(kind, key, topic, node),
-        Mode::Replay(p) => p.entity(kind, key, topic, node),
+        Mode::Record(r) => {
+            let topic = owner.map(|(name, ns)| {
+                let raw = join_node(ns, name);
+                r.registry
+                    .lock()
+                    .unwrap_or_else(|e| e.into_inner())
+                    .normalizer
+                    .resolve_fqn(&raw)
+            });
+            r.entity(EntityKind::Guard, key, topic.as_deref().unwrap_or(""), "");
+        }
+        Mode::Replay(p) => match p.as_ref() {
+            ReplayMode::Verify(p) => p.entity(EntityKind::Guard, key, "", "", ""),
+            ReplayMode::Edit(edit) => {
+                let role = match owner {
+                    Some((name, ns)) => GuardRole::NodeGraph(join_node(ns, name)),
+                    None => GuardRole::OpaqueLive,
+                };
+                edit.guard(key, role);
+            }
+        },
         _ => {}
+    }
+}
+
+pub(crate) fn on_endpoint(
+    kind: EntityKind,
+    key: usize,
+    topic: &str,
+    node: &crate::runtime::NodeData,
+) -> bool {
+    on_endpoint_schema(kind, key, topic, node, None)
+}
+
+pub(crate) fn on_endpoint_schema(
+    kind: EntityKind,
+    key: usize,
+    topic: &str,
+    node: &crate::runtime::NodeData,
+    schema: Option<(&crate::bridge::AnyBridge, bool)>,
+) -> bool {
+    let owner = join_node(&node.namespace, &node.name);
+    match mode() {
+        Mode::Record(r) => r.entity(kind, key, topic, &owner),
+        Mode::Replay(p) => match p.as_ref() {
+            ReplayMode::Verify(p) => p.entity(kind, key, topic, &node.name, &owner),
+            ReplayMode::Edit(edit) => return edit.endpoint(kind, key, topic, owner, schema),
+        },
+        _ => {}
+    }
+    true
+}
+
+fn edit_session() -> Option<&'static EditSession> {
+    let Mode::Replay(mode) = MODE.get()? else {
+        return None;
+    };
+    match mode.as_ref() {
+        ReplayMode::Verify(_) => None,
+        ReplayMode::Edit(edit) => Some(edit),
+    }
+}
+
+#[inline]
+pub(crate) fn on_guard_trigger() {
+    if HOOKS_ON.load(Ordering::Relaxed) {
+        if let Some(edit) = edit_session() {
+            edit.wake();
+        }
+    }
+}
+
+pub(crate) fn on_entity_meta(
+    key: usize,
+    durability: u32,
+    depth: usize,
+    schema_hash: u64,
+    aux_schema_hash: u64,
+) {
+    match mode() {
+        Mode::Record(r) => {
+            r.append(Record::EntityMeta {
+                k: 0,
+                id: r.entity_id(key),
+                thread: thread_ix(),
+                durability,
+                depth: depth as u64,
+                schema_hash,
+                aux_schema_hash,
+            });
+        }
+        Mode::Replay(p) => {
+            if let ReplayMode::Verify(p) = p.as_ref() {
+                p.check_entity_schema(key, schema_hash, aux_schema_hash);
+            }
+        }
+        _ => {}
+    }
+}
+
+pub(crate) fn on_client_guid(key: usize, guid: [u8; 16]) {
+    if let Mode::Record(r) = mode() {
+        r.append(Record::ClientGuid {
+            k: 0,
+            id: r.entity_id(key),
+            guid,
+        });
     }
 }
 
@@ -728,7 +1054,10 @@ pub(crate) fn on_entity(kind: EntityKind, key: usize, topic: &str, node: &str) {
 pub(crate) fn on_entity_destroyed(key: usize) {
     let reg = match mode() {
         Mode::Record(r) => &r.registry,
-        Mode::Replay(p) => &p.registry,
+        Mode::Replay(p) => match p.as_ref() {
+            ReplayMode::Verify(p) => &p.registry,
+            ReplayMode::Edit(edit) => return edit.destroyed(key),
+        },
         _ => return,
     };
     reg.lock()
@@ -750,7 +1079,7 @@ pub(crate) unsafe fn wait(
 ) -> rmw_ret_t {
     match mode() {
         Mode::Record(r) => r.wait(arrays, owner, timeout, live),
-        Mode::Replay(p) => p.wait(arrays, events, owner),
+        Mode::Replay(p) => p.wait(arrays, events, owner, timeout),
         _ => live(),
     }
 }
@@ -771,7 +1100,10 @@ pub(crate) enum TakeAction<'a> {
 pub(crate) fn take_action(key: usize, kind: TakeKind) -> TakeAction<'static> {
     match mode() {
         Mode::Record(r) => TakeAction::Record(r),
-        Mode::Replay(p) => match p.serve_take(key, kind) {
+        Mode::Replay(p) => match match p.as_ref() {
+            ReplayMode::Verify(p) => p.serve_take(key, kind),
+            ReplayMode::Edit(edit) => edit.take(key, kind),
+        } {
             Ok(rec) => TakeAction::Serve(rec),
             Err(()) => TakeAction::Refuse,
         },
@@ -797,9 +1129,12 @@ impl Recorder {
         meta: impl FnOnce(rmw_ret_t) -> TakeMeta,
     ) -> rmw_ret_t {
         TAKE_CAPTURE.with(|c| c.borrow_mut().have = false);
-        self.clock_leave(false);
-        if !CLOCK_HELD.with(Cell::get) && self.is_clock_sub(key) {
-            self.clock_section(true);
+        let is_clock = self.is_clock_sub(key);
+        if is_clock {
+            self.clock_leave(false);
+            if !CLOCK_HELD.with(Cell::get) {
+                self.clock_section(true);
+            }
         }
         let ret = {
             let _armed = Armed::new(&TAKE_ARMED);
@@ -808,7 +1143,16 @@ impl Recorder {
         let m = meta(ret);
         let thread = thread_ix();
         if let Some(d) = self.detector.on_take(thread, WAITED.with(Cell::get)) {
-            self.mark_not_replayable(NotReplayable::MultiThreaded, &d);
+            if holds_python_gil() {
+                self.mark_not_replayable(NotReplayable::MultiThreaded, &d);
+            } else {
+                *self
+                    .unwaited_takers
+                    .lock()
+                    .unwrap_or_else(|e| e.into_inner())
+                    .entry(thread)
+                    .or_default() += 1;
+            }
         }
         let entity = self.entity_id(key);
         let (seq, source_ts, body) = TAKE_CAPTURE.with(|c| {
@@ -836,7 +1180,19 @@ impl Recorder {
             guid,
             body,
         };
+        if m.taken && is_clock {
+            self.barrier
+                .lock()
+                .unwrap_or_else(|e| e.into_inner())
+                .ros_ns = flashback::clock_ns(&rec.body).ok();
+        }
         self.append(Record::Take(rec));
+        if !is_clock {
+            // Release POST_WAIT after appending Record::Take so a waiting
+            // /clock take cannot slip between this thread's Wait and Take
+            // keys and force take_turn_for to advance ROS time mid-callback.
+            self.clock_leave(false);
+        }
         ret
     }
 }
@@ -844,15 +1200,44 @@ impl Recorder {
 /// An output under recording or replay: `live` runs the real send with the
 /// body hash captured.
 pub(crate) fn output(key: usize, kind: OutputKind, live: impl FnOnce() -> rmw_ret_t) -> rmw_ret_t {
+    output_impl(key, kind, live, || None)
+}
+
+pub(crate) fn output_request(
+    key: usize,
+    live: impl FnOnce() -> rmw_ret_t,
+    sequence: impl FnOnce() -> i64,
+) -> rmw_ret_t {
+    output_impl(key, OutputKind::Request, live, || Some(sequence()))
+}
+
+fn output_impl(
+    key: usize,
+    kind: OutputKind,
+    live: impl FnOnce() -> rmw_ret_t,
+    sequence: impl FnOnce() -> Option<i64>,
+) -> rmw_ret_t {
     let m = mode();
+    if let Mode::Replay(p) = m {
+        if let ReplayMode::Verify(p) = p.as_ref() {
+            if p.refuse_if_resume_output_blocked() {
+                return RMW_RET_ERROR;
+            }
+        }
+    }
     if matches!(m, Mode::Off | Mode::Refused(_)) {
         return live();
+    }
+    let capture_frame = matches!(m, Mode::Replay(p) if matches!(p.as_ref(), ReplayMode::Edit(edit) if edit.capture_enabled()));
+    if capture_frame {
+        FRAME_CAPTURE.with(|slot| slot.replace(None));
     }
     OUTPUT_CAPTURE.with(|c| c.set(None));
     if let Mode::Record(r) = m {
         r.clock_leave(false);
     }
     let ret = {
+        let _frame = capture_frame.then(|| Armed::new(&FRAME_ARMED));
         let _armed = Armed::new(&OUTPUT_ARMED);
         live()
     };
@@ -863,10 +1248,11 @@ pub(crate) fn output(key: usize, kind: OutputKind, live: impl FnOnce() -> rmw_re
     };
     match m {
         Mode::Record(r) => {
+            let entity = r.entity_id(key);
             let rec = OutputRec {
                 k: 0,
                 thread: thread_ix(),
-                entity: r.entity_id(key),
+                entity,
                 kind,
                 ret,
                 has_payload,
@@ -874,17 +1260,44 @@ pub(crate) fn output(key: usize, kind: OutputKind, live: impl FnOnce() -> rmw_re
                 hash,
             };
             r.append(Record::Output(rec));
+            if kind == OutputKind::Request && ret == ffi::RMW_RET_OK {
+                if let Some(seq) = sequence() {
+                    r.append(Record::RequestSeq {
+                        k: 0,
+                        entity,
+                        seq,
+                        has_payload,
+                        len,
+                        hash,
+                    });
+                }
+            }
         }
-        Mode::Replay(p) => p.output(
-            key,
-            Out {
+        Mode::Replay(p) => {
+            let out = Out {
                 entity: UNKNOWN_ENTITY,
                 hash,
                 len,
                 has_payload,
                 ret,
-            },
-        ),
+            };
+            match p.as_ref() {
+                ReplayMode::Verify(p) => p.output(key, out),
+                ReplayMode::Edit(edit) => {
+                    let staged = if capture_frame {
+                        FRAME_CAPTURE.with(|slot| slot.take())
+                    } else {
+                        None
+                    };
+                    let sequence = if ret == ffi::RMW_RET_OK {
+                        sequence()
+                    } else {
+                        None
+                    };
+                    edit.output(key, kind, out, sequence, staged);
+                }
+            }
+        }
         _ => {}
     }
     ret
@@ -909,7 +1322,10 @@ pub(crate) fn graph(
             }));
             (ret, answer)
         }
-        Mode::Replay(p) => p.graph(query, name, live),
+        Mode::Replay(p) => match p.as_ref() {
+            ReplayMode::Verify(p) => p.graph(query, name, live),
+            ReplayMode::Edit(edit) => edit.graph(query, name, live),
+        },
         _ => live(),
     }
 }
@@ -919,6 +1335,28 @@ pub(crate) fn graph(
 /// copying take, with the same message delivered).
 pub(crate) fn subscription_loans_allowed() -> bool {
     !matches!(mode(), Mode::Replay(_))
+}
+
+/// Whether this process lists its endpoints on the host-wide rmw topic graph
+/// registry and reads the other processes' endpoints back from it. A replay
+/// does neither: its topic list comes from its own endpoints, as in the
+/// recorded run's process, so unrelated processes on the host never enter it.
+/// Recording keeps the live cross-process answer.
+pub(crate) fn cross_process_graph_allowed() -> bool {
+    cross_process_graph_allowed_in(mode())
+}
+
+fn cross_process_graph_allowed_in(mode: &Mode) -> bool {
+    !matches!(mode, Mode::Replay(_))
+}
+
+pub(crate) fn refuse_edit_serialized_take() -> bool {
+    if let Some(edit) = edit_session() {
+        edit.fail("serialized takes are not supported in edit replay");
+        true
+    } else {
+        false
+    }
 }
 
 /// A serialized take bypasses the bridge, so the delivery log cannot record
@@ -936,12 +1374,35 @@ pub(crate) fn report_serialized_take(topic: &str) {
 // Recorder
 // ===========================================================================
 
+#[derive(Default)]
+struct CaptureBarrier {
+    in_wait: usize,
+    completed_wait: HashMap<u32, bool>,
+    capturing: bool,
+    ros_ns: Option<i64>,
+    last: Option<(Option<i64>, Instant)>,
+}
+
 /// The record side.
 pub(crate) struct Recorder {
     header: ProcessHeader,
     writer: Mutex<LogWriter>,
+    barrier: Mutex<CaptureBarrier>,
+    barrier_cv: std::sync::Condvar,
+    anchor_interval: Duration,
+    anchor_capture_failures:
+        Mutex<cerulion_core::transport::failure_regime_latch::FailureRegimeLatch>,
     registry: Mutex<Registry>,
     detector: Detector,
+    /// `(lane, thread)` pairs already emitted as `Record::SharedWaitSet`.
+    shared_wait_sets: Mutex<HashSet<(u32, u32)>>,
+    /// Set once any wait set has been shared across two threads.
+    has_shared_wait_set: AtomicBool,
+    /// Ensures the shared wait-set anchor-capture skip warning is logged once.
+    shared_anchor_warned: AtomicBool,
+    /// Threads that took without holding the Python GIL and before calling
+    /// `rmw_wait` (cleared if the thread later calls `rmw_wait`).
+    unwaited_takers: Mutex<HashMap<u32, usize>>,
     not_replayable: AtomicBool,
     /// The clock section: (threads holding a `/clock` take, threads inside a
     /// post-wait span). See [`Recorder::clock_section`].
@@ -956,6 +1417,13 @@ pub(crate) struct Recorder {
 
 impl Recorder {
     fn start(dir: &Path) -> Result<Recorder, String> {
+        let interval = std::env::var_os("CERULION_RMW_ANCHOR_EVERY")
+            .filter(|s| !s.is_empty())
+            .map_or(Some(10_000_000_000), |s| {
+                s.to_str().and_then(flashback::seconds_ns)
+            })
+            .filter(|n| *n > 0)
+            .ok_or("CERULION_RMW_ANCHOR_EVERY requires positive seconds")?;
         std::fs::create_dir_all(dir).map_err(|e| {
             format!(
                 "rmw_cerulion: {DELIVERY_LOG_ENV}={}: cannot create the directory: {e}",
@@ -973,11 +1441,14 @@ impl Recorder {
             } else {
                 dir.join(format!("{stem}.{n}{LOG_SUFFIX}"))
             };
-            match std::fs::OpenOptions::new()
-                .write(true)
-                .create_new(true)
-                .open(&path)
+            let mut open = std::fs::OpenOptions::new();
+            open.write(true).create_new(true);
+            #[cfg(unix)]
             {
+                use std::os::unix::fs::OpenOptionsExt;
+                open.mode(0o600);
+            }
+            match open.open(&path) {
                 Ok(file) => {
                     claimed = Some((path, file));
                     break;
@@ -1004,8 +1475,18 @@ impl Recorder {
         Ok(Recorder {
             header,
             writer: Mutex::new(writer),
+            barrier: Mutex::default(),
+            barrier_cv: std::sync::Condvar::new(),
+            anchor_interval: Duration::from_nanos(interval as u64),
+            anchor_capture_failures: Mutex::new(
+                cerulion_core::transport::failure_regime_latch::FailureRegimeLatch::new(),
+            ),
             registry: Mutex::new(Registry::default()),
             detector: Detector::default(),
+            shared_wait_sets: Mutex::new(HashSet::new()),
+            has_shared_wait_set: AtomicBool::new(false),
+            shared_anchor_warned: AtomicBool::new(false),
+            unwaited_takers: Mutex::new(HashMap::new()),
             not_replayable: AtomicBool::new(false),
             clock: Mutex::new((0, 0)),
             clock_cv: std::sync::Condvar::new(),
@@ -1095,7 +1576,39 @@ impl Recorder {
             .append(rec)
     }
 
+    fn check_unwaited_takers(&self) {
+        let has_shared = !self
+            .shared_wait_sets
+            .lock()
+            .unwrap_or_else(|e| e.into_inner())
+            .is_empty();
+        // On a process with a shared wait set, a newly spawned rclcpp worker
+        // can legitimately take one leftover ready entity before its first
+        // `rmw_wait` (at which point `on_wait` removes it from this map). Any
+        // thread taking >= 2 times without ever waiting, or taking even once
+        // without a shared wait set, is an unwaited thread-pool worker.
+        let offending = {
+            let takers = self
+                .unwaited_takers
+                .lock()
+                .unwrap_or_else(|e| e.into_inner());
+            takers
+                .iter()
+                .filter(|&(_, &count)| !has_shared || count >= 2)
+                .map(|(&thread, _)| thread)
+                .min()
+        };
+        if let Some(thread) = offending {
+            let detail = format!(
+                "thread {thread} takes deliveries but never waits, while another thread waits \
+                 (an rclpy MultiThreadedExecutor runs its callbacks on a thread pool)"
+            );
+            self.mark_not_replayable(NotReplayable::MultiThreaded, &detail);
+        }
+    }
+
     fn flush(&self) {
+        self.check_unwaited_takers();
         self.writer
             .lock()
             .unwrap_or_else(|e| e.into_inner())
@@ -1103,6 +1616,7 @@ impl Recorder {
     }
 
     fn finish(&self) {
+        self.check_unwaited_takers();
         let mut w = self.writer.lock().unwrap_or_else(|e| e.into_inner());
         let trailer = w.finish();
         let timed_out = self.clock_waits_timed_out.load(Ordering::Relaxed);
@@ -1144,24 +1658,29 @@ impl Recorder {
     }
 
     fn node(&self, name: &str, namespace: &str) {
-        self.registry
-            .lock()
-            .unwrap_or_else(|e| e.into_inner())
-            .nodes
-            .push(name.to_string());
+        let canon_name = {
+            let mut reg = self.registry.lock().unwrap_or_else(|e| e.into_inner());
+            let (canon_name, _) = reg.normalizer.register_node(name, namespace);
+            reg.nodes.push(canon_name.clone());
+            canon_name
+        };
         self.append(Record::Node {
             k: 0,
-            name: name.to_string(),
+            name: canon_name,
             namespace: namespace.to_string(),
         });
     }
 
     fn entity(&self, kind: EntityKind, key: usize, topic: &str, node: &str) {
-        let ent = self
-            .registry
-            .lock()
-            .unwrap_or_else(|e| e.into_inner())
-            .add(kind, key, topic, node);
+        let ent = {
+            let mut reg = self.registry.lock().unwrap_or_else(|e| e.into_inner());
+            let owner = if kind == EntityKind::Guard {
+                String::new()
+            } else {
+                reg.normalizer.resolve_fqn(node)
+            };
+            reg.add(kind, key, topic, &owner)
+        };
         self.append(Record::Entity(EntityRec {
             k: 0,
             id: ent.id,
@@ -1170,6 +1689,17 @@ impl Recorder {
             topic: ent.topic,
             node: ent.node,
         }));
+        if kind == EntityKind::Guard {
+            self.append(Record::EntityMeta {
+                k: 0,
+                id: ent.id,
+                thread: thread_ix(),
+                durability: 0,
+                depth: 0,
+                schema_hash: 0,
+                aux_schema_hash: 0,
+            });
+        }
     }
 
     fn entity_id(&self, key: usize) -> EntityId {
@@ -1206,6 +1736,159 @@ impl Recorder {
         );
     }
 
+    fn enter_wait(&self, thread: u32, timeout_ns: i64) {
+        THREAD_EXIT_CLEANUP.with(|slot| {
+            let mut slot = slot.borrow_mut();
+            if slot.is_none() {
+                *slot = Some(ThreadExitCleanup(thread));
+            }
+        });
+        let mut b = self.barrier.lock().unwrap_or_else(|e| e.into_inner());
+        b = self
+            .barrier_cv
+            .wait_while(b, |b| b.capturing)
+            .unwrap_or_else(|e| e.into_inner());
+        b.completed_wait.entry(thread).or_default();
+        b.in_wait += 1;
+        if !state_hooks::registered() {
+            return;
+        }
+        // rclcpp::MultiThreadedExecutor serializes `rmw_wait` behind its private
+        // `wait_mutex_`, so at most one worker of a shared wait set can be inside
+        // `rmw_wait` while sibling workers may still be mutating state inside
+        // callbacks. Skip state-hook anchor capture explicitly rather than
+        // capturing a racy state; Flashback resumes shared-lane logs via preroll.
+        if self.has_shared_wait_set.load(Ordering::Acquire) {
+            if !self.shared_anchor_warned.swap(true, Ordering::AcqRel) {
+                tracing::warn!(
+                    "state hook anchor capture skipped on shared wait-set executor: sibling \
+                     workers serialize rmw_wait behind wait_mutex_, so callback quiescence \
+                     cannot be observed at the rmw boundary (Flashback resume will use preroll)"
+                );
+            }
+            return;
+        }
+        if timeout_ns == 0
+            || b.in_wait != b.completed_wait.len()
+            || !self
+                .unwaited_takers
+                .lock()
+                .unwrap_or_else(|e| e.into_inner())
+                .is_empty()
+        {
+            return;
+        }
+        let clock = b.ros_ns;
+        let now = Instant::now();
+        let due = b
+            .last
+            .is_none_or(|(previous, instant)| match (previous, clock) {
+                (Some(prev), Some(ns)) => {
+                    ns.saturating_sub(prev) >= self.anchor_interval.as_nanos() as i64 || ns < prev
+                }
+                (None, Some(_)) => true,
+                _ => now.duration_since(instant) >= self.anchor_interval,
+            });
+        if !due {
+            return;
+        }
+        b.last = Some((clock, now));
+        b.capturing = true;
+        let mut waiters: Vec<u32> = b.completed_wait.keys().copied().collect();
+        waiters.sort_unstable();
+        drop(b);
+        let capture = CaptureRelease(self);
+        let mut live_nodes = self
+            .registry
+            .lock()
+            .unwrap_or_else(|e| e.into_inner())
+            .live_nodes
+            .clone();
+        live_nodes.sort();
+        if let Some(mut states) = state_hooks::capture() {
+            {
+                let reg = self.registry.lock().unwrap_or_else(|e| e.into_inner());
+                for state in &mut states {
+                    state.node = reg.normalizer.resolve_fqn(&state.node);
+                }
+            }
+            states.sort_by(|a, b| a.node.cmp(&b.node));
+            let mut latch = cerulion_core::transport::failure_regime_latch::lock_regime_latch(
+                &self.anchor_capture_failures,
+            );
+            if let Some(suppressed) = latch.on_success() {
+                tracing::info!(
+                    suppressed_count = suppressed,
+                    total_failures = latch.total_failures(),
+                    "state hook anchor capture recovered"
+                );
+            }
+            drop(latch);
+            self.append(Record::Anchor(log::AnchorRec {
+                k: 0,
+                thread,
+                waiters,
+                live_nodes,
+                ros_clock_ns: clock,
+                in_flight_requests: services::in_flight_requests(),
+                states,
+            }));
+        } else {
+            let mut latch = cerulion_core::transport::failure_regime_latch::lock_regime_latch(
+                &self.anchor_capture_failures,
+            );
+            let decision = latch.on_failure();
+            let total_failures = latch.total_failures();
+            match decision {
+                cerulion_core::transport::failure_regime_latch::RegimeDecision::Loud => {
+                    tracing::warn!(
+                        total_failures,
+                        "state hook could not capture an anchor; further failures are flood-suppressed"
+                    );
+                }
+                cerulion_core::transport::failure_regime_latch::RegimeDecision::StillFailing {
+                    total,
+                    suppressed,
+                } => {
+                    tracing::warn!(
+                        suppressed,
+                        total_failures = total,
+                        "state hook anchor capture is still failing"
+                    );
+                }
+                cerulion_core::transport::failure_regime_latch::RegimeDecision::Suppressed {
+                    suppressed,
+                } => {
+                    tracing::debug!(
+                        suppressed,
+                        total_failures,
+                        "state hook anchor capture failure suppressed"
+                    );
+                }
+            }
+        }
+        drop(capture);
+    }
+
+    fn leave_wait(&self, thread: u32) {
+        let b = self.barrier.lock().unwrap_or_else(|e| e.into_inner());
+        let mut b = self
+            .barrier_cv
+            .wait_while(b, |b| b.capturing)
+            .unwrap_or_else(|e| e.into_inner());
+        b.in_wait = b.in_wait.saturating_sub(1);
+        b.completed_wait.insert(thread, true);
+    }
+
+    fn forget_thread(&self, thread: u32) {
+        let b = self.barrier.lock().unwrap_or_else(|e| e.into_inner());
+        let mut b = self
+            .barrier_cv
+            .wait_while(b, |b| b.capturing)
+            .unwrap_or_else(|e| e.into_inner());
+        b.completed_wait.remove(&thread);
+    }
+
     unsafe fn wait(
         &self,
         arrays: WaitArrays,
@@ -1215,9 +1898,21 @@ impl Recorder {
     ) -> rmw_ret_t {
         let thread = thread_ix();
         WAITED.with(|w| w.set(true));
+        self.unwaited_takers
+            .lock()
+            .unwrap_or_else(|e| e.into_inner())
+            .remove(&thread);
         self.clock_leave(true);
-        if let Some(d) = self.detector.on_wait(owner, thread) {
-            self.mark_not_replayable(NotReplayable::MultiThreaded, &d);
+        if let WaitSetRole::Shared { lane } = self.detector.on_wait(owner, thread) {
+            self.has_shared_wait_set.store(true, Ordering::Release);
+            let first = self
+                .shared_wait_sets
+                .lock()
+                .unwrap_or_else(|e| e.into_inner())
+                .insert((lane, thread));
+            if first {
+                self.append(Record::SharedWaitSet { k: 0, lane, thread });
+            }
         }
         let attached: Vec<EntityId> = {
             let reg = self.registry.lock().unwrap_or_else(|e| e.into_inner());
@@ -1229,7 +1924,17 @@ impl Recorder {
             let t = &*timeout;
             (t.sec as i128 * 1_000_000_000 + t.nsec as i128).min(i64::MAX as i128) as i64
         };
-        let ret = live();
+        self.enter_wait(thread, timeout_ns);
+        struct WaitLeave<'a>(&'a Recorder, u32);
+        impl Drop for WaitLeave<'_> {
+            fn drop(&mut self) {
+                self.0.leave_wait(self.1);
+            }
+        }
+        let ret = {
+            let _leave = WaitLeave(self, thread);
+            live()
+        };
         let ready: Vec<EntityId> = {
             let reg = self.registry.lock().unwrap_or_else(|e| e.into_inner());
             arrays.entities(&reg).iter().map(|e| e.id).collect()
@@ -1248,12 +1953,46 @@ impl Recorder {
     }
 }
 
+struct CaptureRelease<'a>(&'a Recorder);
+impl Drop for CaptureRelease<'_> {
+    fn drop(&mut self) {
+        self.0
+            .barrier
+            .lock()
+            .unwrap_or_else(|e| e.into_inner())
+            .capturing = false;
+        self.0.barrier_cv.notify_all();
+    }
+}
+
+struct ThreadExitCleanup(u32);
+impl Drop for ThreadExitCleanup {
+    fn drop(&mut self) {
+        if let Some(Mode::Record(r)) = MODE.get() {
+            r.forget_thread(self.0);
+        }
+    }
+}
+
+thread_local! {
+    static THREAD_EXIT_CLEANUP: std::cell::RefCell<Option<ThreadExitCleanup>> =
+        const { std::cell::RefCell::new(None) };
+}
+
 // ===========================================================================
 // Player
 // ===========================================================================
 
 struct PlayState {
+    current_k: u64,
+    restored: bool,
+    restoring: bool,
+    clients_seeded: bool,
+    parked: HashSet<u32>,
+    drain_polls: HashMap<u32, u8>,
     takes: TakeQueues,
+    construction_graph: GraphAnswers,
+    pre_open_graph_cursor: HashMap<(GraphQuery, String), usize>,
     graph: GraphAnswers,
     oracle: Oracle,
     /// Live thread → recorded thread.
@@ -1285,15 +2024,26 @@ pub(crate) struct Player {
     path: PathBuf,
     header: ProcessHeader,
     ending: LogEnding,
+    resume: Option<ResumePlan>,
+    live_build: oracle::BuildIdentity,
+    original_windows: HashMap<u64, usize>,
     schedule: Schedule,
+    lanes: LaneMap,
     gate: Gate,
+    prefix: Option<flashback::PrefixGate>,
+    restore_cv: std::sync::Condvar,
     registry: Mutex<Registry>,
     detector: Detector,
-    /// The recorded entities by (stable name, owning node).
+    /// The recorded entities by (stable name, canonical owning node).
     rec_by_name: HashMap<(String, String), EntityRec>,
-    rec_nodes: Vec<(String, String)>,
-    /// Each recorded thread's first attached set (maps a replaying thread to
-    /// the recorded one at its first wait).
+    /// Whether non-tf2 recorded entities carry fully qualified owner names (`/ns/name`).
+    fqn_owners: bool,
+    /// Recorded bridge schema hashes from format-2 `EntityMeta`, keyed by entity id.
+    rec_schemas: HashMap<EntityId, (u64, u64)>,
+    /// Recorded nodes as `(canonical_name, namespace, raw_name)`.
+    rec_nodes: Vec<(String, String, String)>,
+    /// Each recorded lane's first attached set (maps a replaying wait set to
+    /// its recorded lane at its first wait).
     first_attached: HashMap<u32, Vec<EntityId>>,
     /// Every recorded entity as (creation order key, id), by key.
     created: Vec<(u64, EntityId)>,
@@ -1307,6 +2057,7 @@ pub(crate) struct Player {
 fn refused_verdict(log: &Path, why: &str) -> Verdict {
     Verdict {
         verdict: "refused".to_string(),
+        resume: None,
         process: process_label(&live_cmdline()),
         log: log.display().to_string(),
         log_complete: false,
@@ -1383,27 +2134,103 @@ impl Player {
     fn load(path: &Path) -> Result<Player, String> {
         let log = LoadedLog::read(path).map_err(|e| format!("rmw_cerulion replay refused: {e}"))?;
         let live = live_header();
-        check_identity(&log.header, &live)?;
+        let resume_at = std::env::var_os("CERULION_RMW_RESUME_AT").filter(|s| !s.is_empty());
+        let resume_preroll =
+            std::env::var_os("CERULION_RMW_RESUME_PREROLL").filter(|s| !s.is_empty());
+        if resume_at.is_none() && resume_preroll.is_some() {
+            return Err(
+                "rmw_cerulion resume refused: CERULION_RMW_RESUME_PREROLL requires CERULION_RMW_RESUME_AT"
+                    .into(),
+            );
+        }
+        let mut resume = if let Some(at) = resume_at {
+            let preroll = resume_preroll.unwrap_or_else(|| "15".into());
+            let req =
+                ResumeRequest::parse(at.to_str().unwrap_or(""), preroll.to_str().unwrap_or(""))
+                    .map_err(|r| r.to_string())?;
+            let plan = flashback::plan(&log, req)
+                .map_err(|r| format!("rmw_cerulion resume refused: {r}"))?;
+            check_resume_identity(&log.header, &live)?;
+            Some(plan)
+        } else {
+            check_identity(&log.header, &live)?;
+            None
+        };
+        let lanes = LaneMap::from_records(&log.records);
+        let mut rec_normalizer = NodeNormalizer::default();
         let mut waits = Vec::new();
         let mut takes = Vec::new();
         let mut graphs = Vec::new();
         let mut rec_by_name = HashMap::new();
+        let mut rec_schemas = HashMap::new();
         let mut rec_nodes = Vec::new();
+        let mut first_attached = HashMap::new();
+        let mut original_windows = HashMap::new();
         let mut names = EntityNames::default();
+        // Track which recorded WaitRec.k values had at least one output before
+        // that thread's next Wait or Take, along with the latest output order
+        // key `o.k` on that wait (so Schedule::build_with_lanes never elides or
+        // reorders a wait whose timer callback emitted outputs, and knows which
+        // sibling omissions occurred strictly during the timer callback).
+        let mut current_wait_k: HashMap<u32, Option<u64>> = HashMap::new();
+        let mut wait_outputs: HashMap<u64, u64> = HashMap::new();
         for r in &log.records {
             match r {
-                Record::Wait(w) => waits.push(w.clone()),
-                Record::Take(t) => takes.push(t.clone()),
-                Record::Graph(g) => graphs.push(g.clone()),
+                Record::Wait(w) => {
+                    original_windows.insert(w.k, original_windows.len());
+                    current_wait_k.insert(w.thread, Some(w.k));
+                    let lane = lanes.lane_of(w.thread);
+                    first_attached
+                        .entry(lane)
+                        .or_insert_with(|| w.attached.clone());
+                    if resume.is_none() {
+                        waits.push(w.clone());
+                    }
+                }
+                Record::Take(t) => {
+                    current_wait_k.insert(t.thread, None);
+                    if resume.is_none() {
+                        takes.push(t.clone());
+                    }
+                }
+                Record::Output(o) => {
+                    if let Some(Some(wk)) = current_wait_k.get(&o.thread) {
+                        wait_outputs
+                            .entry(*wk)
+                            .and_modify(|max_k| *max_k = (*max_k).max(o.k))
+                            .or_insert(o.k);
+                    }
+                }
+                Record::Graph(g) if resume.as_ref().is_none_or(|p| g.k >= p.open_k) => {
+                    graphs.push(g.clone())
+                }
                 Record::Entity(e) => {
-                    names.name.insert(e.id, e.name.clone());
-                    names.topic.insert(e.id, e.topic.clone());
-                    names.node.insert(e.id, e.node.clone());
-                    rec_by_name.insert((e.name.clone(), e.node.clone()), e.clone());
+                    let mut normalized = e.clone();
+                    if normalized.kind != EntityKind::Guard {
+                        normalized.node = rec_normalizer.resolve_recorded_owner(&normalized.node);
+                    }
+                    names.name.insert(normalized.id, normalized.name.clone());
+                    names.topic.insert(normalized.id, normalized.topic.clone());
+                    names.node.insert(normalized.id, normalized.node.clone());
+                    rec_by_name.insert(
+                        (normalized.name.clone(), normalized.node.clone()),
+                        normalized,
+                    );
+                }
+                Record::EntityMeta {
+                    id,
+                    schema_hash,
+                    aux_schema_hash,
+                    ..
+                } => {
+                    rec_schemas.insert(*id, (*schema_hash, *aux_schema_hash));
                 }
                 Record::Node {
                     name, namespace, ..
-                } => rec_nodes.push((name.clone(), namespace.clone())),
+                } => {
+                    let (canon_name, _) = rec_normalizer.register_node(name, namespace);
+                    rec_nodes.push((canon_name, namespace.clone(), name.clone()));
+                }
                 Record::NotReplayable { reason, .. } => {
                     return Err(format!(
                         "rmw_cerulion replay refused: {reason} (the log {} is marked not \
@@ -1419,39 +2246,76 @@ impl Player {
             .filter(|e| e.kind == EntityKind::Subscription && e.topic == "/clock")
             .map(|e| e.id)
             .collect();
-        let schedule = Schedule::build(&waits, &takes, &clock_subs);
-        let mut first_attached = HashMap::new();
-        for w in &schedule.windows {
-            first_attached
-                .entry(w.thread)
-                .or_insert_with(|| w.attached.clone());
+        let guards: HashSet<EntityId> = rec_by_name
+            .values()
+            .filter(|e| e.kind == EntityKind::Guard)
+            .map(|e| e.id)
+            .collect();
+        if let Some(plan) = &mut resume {
+            waits = std::mem::take(&mut plan.waits);
+            takes = std::mem::take(&mut plan.takes);
         }
-        let gate = Gate::new(&schedule);
+        let mut schedule =
+            Schedule::build_with_lanes(&waits, &takes, &clock_subs, &guards, &lanes, &wait_outputs);
+        let (prefix, gate) = if let Some(anchor) = resume.as_ref().and_then(|p| p.anchor.as_ref()) {
+            let (prefix, suffix) = flashback::PrefixGate::split(&mut schedule, anchor.k);
+            (Some(prefix), suffix)
+        } else {
+            (None, Gate::new(&schedule))
+        };
         let torn = log.ending != LogEnding::Complete;
         let mut created: Vec<(u64, EntityId)> = rec_by_name.values().map(|e| (e.k, e.id)).collect();
         created.sort_unstable();
-        let oracle = Oracle::new(&log.records, names, torn);
+        let mut oracle = Oracle::new_with_lanes(&log.records, names, torn, &lanes);
+        if let Some(plan) = &resume {
+            oracle.resume_open_k = Some(plan.open_k);
+            oracle.verify_from_k = plan.verify_from_k;
+        }
         tracing::info!(
             log = %path.display(),
             windows = schedule.windows.len(),
             units = schedule.units.len(),
             "rmw_cerulion: replaying deliveries"
         );
+        let fqn_owners = rec_by_name.values().any(|e| {
+            e.kind != EntityKind::Guard && !is_tf2_listener_fqn(&e.node) && e.node.starts_with('/')
+        });
+        let construction_graph = resume
+            .as_ref()
+            .map(ResumePlan::construction_graph)
+            .unwrap_or_default();
+        let takes_queue = TakeQueues::new_with_lanes(&takes, torn, &lanes);
         let player = Player {
             path: path.to_path_buf(),
             header: log.header,
+            resume,
+            live_build: (&live).into(),
+            original_windows,
             ending: log.ending,
+            lanes,
             gate,
+            prefix,
+            restore_cv: std::sync::Condvar::new(),
             registry: Mutex::new(Registry::default()),
             detector: Detector::default(),
             rec_by_name,
+            fqn_owners,
+            rec_schemas,
             rec_nodes,
             first_attached,
             created,
             fence_cursor: Mutex::new(0),
             stale_since: Mutex::new(None),
             state: Mutex::new(PlayState {
-                takes: TakeQueues::new(&takes, torn),
+                current_k: 0,
+                restored: false,
+                restoring: false,
+                clients_seeded: false,
+                parked: HashSet::new(),
+                drain_polls: HashMap::new(),
+                takes: takes_queue,
+                construction_graph,
+                pre_open_graph_cursor: HashMap::new(),
                 graph: GraphAnswers::new(&graphs),
                 oracle,
                 thread_map: HashMap::new(),
@@ -1490,27 +2354,28 @@ impl Player {
     }
 
     fn node(&self, name: &str, namespace: &str) -> Result<(), String> {
-        self.registry
-            .lock()
-            .unwrap_or_else(|e| e.into_inner())
-            .nodes
-            .push(name.to_string());
+        let canon_name = {
+            let mut reg = self.registry.lock().unwrap_or_else(|e| e.into_inner());
+            let (canon_name, _) = reg.normalizer.register_node(name, namespace);
+            reg.nodes.push(canon_name.clone());
+            canon_name
+        };
         let mut st = self.lock();
         let i = st.node_cursor;
         st.node_cursor += 1;
         let ok = self
             .rec_nodes
             .get(i)
-            .is_some_and(|(n, ns)| n == name && ns == namespace);
+            .is_some_and(|(rec_canon, ns, _)| rec_canon == &canon_name && ns == namespace);
         if ok {
             return Ok(());
         }
         let why = match self.rec_nodes.get(i) {
-            Some((n, ns)) => format!(
+            Some((_, ns, raw)) => format!(
                 "rmw_cerulion replay refused: node {} is node {i} of this process, the recording's \
                  node {i} is {}",
                 join_node(namespace, name),
-                join_node(ns, n)
+                join_node(ns, raw)
             ),
             None => format!(
                 "rmw_cerulion replay refused: node {} is node {i} of this process; the recording \
@@ -1523,9 +2388,16 @@ impl Player {
         Err(why)
     }
 
-    fn entity(&self, kind: EntityKind, key: usize, topic: &str, node: &str) {
+    fn entity(&self, kind: EntityKind, key: usize, topic: &str, short_node: &str, fqn_node: &str) {
         let mut reg = self.registry.lock().unwrap_or_else(|e| e.into_inner());
-        let ent = reg.add(kind, key, topic, node);
+        let owner = if kind == EntityKind::Guard {
+            String::new()
+        } else if self.fqn_owners || is_tf2_listener_leaf(short_node) {
+            reg.normalizer.resolve_fqn(fqn_node)
+        } else {
+            short_node.to_string()
+        };
+        let ent = reg.add(kind, key, topic, &owner);
         let rec = self
             .rec_by_name
             .get(&(ent.name.clone(), ent.node.clone()))
@@ -1535,6 +2407,28 @@ impl Player {
         }
         if let Some(r) = rec {
             reg.bound.insert(r);
+        }
+    }
+
+    fn check_entity_schema(&self, key: usize, schema_hash: u64, aux_schema_hash: u64) {
+        if self.resume.is_none() {
+            return;
+        }
+        let Some((rec_id, name)) = self.rec_of(key) else {
+            return;
+        };
+        let Some(&(rec_schema, rec_aux)) = self.rec_schemas.get(&rec_id) else {
+            return;
+        };
+        let mismatch = (rec_schema != 0 && rec_schema != schema_hash)
+            || (rec_aux != 0 && rec_aux != aux_schema_hash);
+        if mismatch {
+            let mut st = self.lock();
+            self.refuse(
+                &mut st,
+                ResumeRefusal::ShapeDrift(name).to_string(),
+                "start",
+            );
         }
     }
 
@@ -1596,7 +2490,13 @@ impl Player {
     /// that reports `/clock` ready came after a collection that held it.
     /// Answered `true` for at most [`CREATION_FENCE`] per unit; after that
     /// the unit is served and the missing entity is an input mismatch.
-    unsafe fn stale_wait(&self, arrays: WaitArrays, unit: &gate::Unit, i: usize) -> bool {
+    unsafe fn stale_wait(
+        &self,
+        arrays: WaitArrays,
+        unit: &gate::Unit,
+        i: usize,
+        retired: Option<EntityId>,
+    ) -> bool {
         let reg = self.registry.lock().unwrap_or_else(|e| e.into_inner());
         let mut attached: HashSet<EntityId> = HashSet::new();
         arrays.for_each_slot(|_, slot| {
@@ -1611,7 +2511,7 @@ impl Player {
         let stale = unit
             .ready
             .iter()
-            .any(|r| !attached.contains(r) && reg.bound.contains(r));
+            .any(|r| retired != Some(*r) && !attached.contains(r) && reg.bound.contains(r));
         drop(reg);
         let mut since = self.stale_since.lock().unwrap_or_else(|e| e.into_inner());
         if !stale {
@@ -1644,6 +2544,7 @@ impl Player {
         tracing::error!("{why}");
         let _ = ffi::rcutils_set_error_state_best_effort(&why);
         st.refused = Some(why);
+        self.restore_cv.notify_all();
         st.refused_at = Some(at);
         self.write_verdict(st);
     }
@@ -1696,40 +2597,46 @@ impl Player {
         arrays: WaitArrays,
         events: *mut ffi::rmw_events_t,
         owner: &AtomicU32,
+        zero_timeout: bool,
     ) -> rmw_ret_t {
         null_events(events);
         let live = thread_ix();
         WAITED.with(|w| w.set(true));
-        self.gate.note_progress();
-        let detected = self.detector.on_wait(owner, live);
+        self.detector.note_waiter();
         let ents = {
             let reg = self.registry.lock().unwrap_or_else(|e| e.into_inner());
             arrays.entities(&reg)
         };
+        let attached_non_guards: Vec<EntityId> = ents
+            .iter()
+            .filter(|e| e.kind != EntityKind::Guard)
+            .filter_map(|e| e.rec)
+            .collect();
         let rec_thread = {
             let mut st = self.lock();
-            if let Some(d) = detected {
-                let nodes = self.live_nodes();
-                let why = refusal_message(
-                    NotReplayable::MultiThreaded,
-                    &self.header.cmdline,
-                    &nodes,
-                    &d,
-                );
-                self.refuse(
-                    &mut st,
-                    format!("rmw_cerulion replay refused: {why}"),
-                    "run",
-                );
-            }
             if st.refused.is_some() {
                 drop(st);
                 arrays.null_all();
                 return RMW_RET_ERROR;
             }
             st.oracle.waited(live);
-            let attached: Vec<EntityId> = ents.iter().filter_map(|e| e.rec).collect();
-            let mapped = self.map_thread(&mut st, live, Some(&attached));
+            // Map by live wait set first: multiple rclcpp MultiThreadedExecutor
+            // workers sharing one `rmw_wait_set_t` resolve to the same recorded
+            // wait-set lane.
+            let ws_lane = owner.load(Ordering::Acquire);
+            let mapped = if ws_lane != 0 {
+                let lane = ws_lane - 1;
+                st.thread_map.insert(live, lane);
+                st.oracle.map_thread(live, lane);
+                Some(lane)
+            } else {
+                let attached: Vec<EntityId> = ents.iter().filter_map(|e| e.rec).collect();
+                let picked = self.map_thread(&mut st, live, Some(&attached));
+                if let Some(lane) = picked {
+                    owner.store(lane.saturating_add(1), Ordering::Release);
+                }
+                picked
+            };
             if mapped.is_none() {
                 st.oracle.input_mismatch(
                     format!("thread {live} waits, and the recording has no thread that waits on its entities"),
@@ -1743,27 +2650,48 @@ impl Player {
             std::thread::sleep(IDLE_AFTER_LOG);
             return RMW_RET_TIMEOUT;
         };
-        let turn = self
-            .gate
-            .wait_turn(rec_thread, |stall| self.on_stall(stall));
+        let (gate, offset, turn) =
+            match self.next_wait(live, rec_thread, &attached_non_guards, zero_timeout) {
+                Ok(v) => v,
+                Err(ret) => {
+                    arrays.null_all();
+                    return ret;
+                }
+            };
         match turn {
-            Turn::Serve(i) => {
+            Turn::Serve(local) => {
+                let i = offset + local;
                 let unit = &self.schedule.units[i];
+                let retired = gate.retired_entity(local);
                 let window = &self.schedule.windows[unit.window];
                 if unit.first {
                     self.creation_fence(window.k, rec_thread);
                 }
-                if self.stale_wait(arrays, unit, i) {
+                if self.stale_wait(arrays, unit, i, retired) {
                     // This wait's arrays were collected before an entity the
                     // unit reports ready was created (the creation fence ran
                     // inside it): give the unit back and return nothing
                     // ready, so the executor collects again and waits with it.
-                    self.gate.give_back(rec_thread, i);
+                    gate.give_back_for(live, rec_thread, local);
                     arrays.null_all();
                     std::thread::sleep(IDLE_AFTER_LOG);
                     return RMW_RET_TIMEOUT;
                 }
                 let mut st = self.lock();
+                if let Some(plan) = &self.resume {
+                    if plan.anchor.is_none() && !st.clients_seeded && window.k >= plan.pre_k {
+                        st.clients_seeded = true;
+                        drop(st);
+                        let seeded = self.seed_clients(plan);
+                        st = self.lock();
+                        if let Err(e) = seeded {
+                            self.refuse(&mut st, e.to_string(), "run");
+                            arrays.null_all();
+                            return RMW_RET_ERROR;
+                        }
+                    }
+                }
+                st.current_k = st.current_k.max(unit.key);
                 if unit.first {
                     st.oracle.event(live, window.k);
                 }
@@ -1777,7 +2705,7 @@ impl Player {
                         return;
                     }
                     let rec = reg.by_key.get(&(h as usize)).and_then(|e| e.rec);
-                    let keep = rec.is_some_and(|r| unit.ready.contains(&r));
+                    let keep = rec.is_some_and(|r| retired != Some(r) && unit.ready.contains(&r));
                     if let Some(r) = rec {
                         attached_rec.insert(r);
                     }
@@ -1795,17 +2723,31 @@ impl Player {
                 });
                 drop(reg);
                 st.guards_not_triggered += not_triggered;
-                if let Some(missing) = unit.ready.iter().find(|r| !attached_rec.contains(r)) {
+                if let Some(missing) = unit
+                    .ready
+                    .iter()
+                    .find(|&&r| retired != Some(r) && !attached_rec.contains(&r))
+                {
                     let (name, _) = st.oracle.describe(*missing);
                     st.oracle.input_mismatch(
                         format!(
                             "window {} reports {name} ready, and this wait does not attach it",
-                            unit.window
+                            self.original_windows[&window.k]
                         ),
                         Some(rec_thread),
                     );
                 }
                 unit.ret
+            }
+            Turn::YieldSibling => {
+                // Another worker thread on this same shared wait set currently
+                // holds the replay token or awaits a take turn. Return
+                // RMW_RET_TIMEOUT immediately (never sleeping while rclcpp
+                // holds `wait_mutex_`, which would starve the token holder)
+                // without bumping progress so the 5 s watchdog still trips if
+                // the sibling genuinely stalls.
+                arrays.null_all();
+                RMW_RET_TIMEOUT
             }
             Turn::NoMore | Turn::Exhausted => {
                 if turn == Turn::Exhausted {
@@ -1824,6 +2766,171 @@ impl Player {
         }
     }
 
+    fn served_count(&self) -> usize {
+        self.gate.served() + self.prefix.as_ref().map_or(0, |p| p.gate.served())
+    }
+
+    fn note_work(&self) {
+        self.gate.note_work();
+        if let Some(p) = &self.prefix {
+            p.gate.note_work();
+        }
+    }
+
+    fn refuse_if_resume_output_blocked(&self) -> bool {
+        if self.resume.is_none() {
+            return false;
+        }
+        let mut st = self.lock();
+        if st.refused.is_some() {
+            return true;
+        }
+        if !st.restored && (!st.parked.is_empty() || !st.drain_polls.is_empty()) {
+            self.refuse(
+                &mut st,
+                "rmw_cerulion resume refused: output attempted during the pre-restore drain barrier"
+                    .to_string(),
+                "run",
+            );
+            return true;
+        }
+        false
+    }
+
+    fn next_wait(
+        &self,
+        live: u32,
+        thread: u32,
+        attached: &[EntityId],
+        zero: bool,
+    ) -> Result<(&Gate, usize, Turn), rmw_ret_t> {
+        let mut offset = 0;
+        if let (Some(p), Some(plan)) = (&self.prefix, &self.resume) {
+            offset = p.units;
+            if !self.lock().restored {
+                let turn = p
+                    .gate
+                    .wait_turn_for_attached(live, thread, attached, |s| self.on_stall(s, 0));
+                if turn != Turn::Exhausted {
+                    return Ok((&p.gate, 0, turn));
+                }
+                self.restore_at_barrier(plan, thread, zero)?;
+            }
+        }
+        let turn = self
+            .gate
+            .wait_turn_for_attached(live, thread, attached, |s| self.on_stall(s, offset));
+        Ok((&self.gate, offset, turn))
+    }
+
+    fn restore_at_barrier(
+        &self,
+        plan: &ResumePlan,
+        thread: u32,
+        zero: bool,
+    ) -> Result<(), rmw_ret_t> {
+        let Some(anchor) = &plan.anchor else {
+            return Ok(());
+        };
+        let mut st = self.lock();
+        if st.refused.is_some() {
+            return Err(RMW_RET_ERROR);
+        }
+        if st.restored {
+            return Ok(());
+        }
+        if zero && !st.restoring && plan.waiters.contains(&thread) {
+            let n = st.drain_polls.entry(thread).or_default();
+            if *n < 8 {
+                *n += 1;
+                return Err(RMW_RET_TIMEOUT);
+            }
+            self.refuse(&mut st, ResumeRefusal::DrainDidNotSettle.to_string(), "run");
+            return Err(RMW_RET_ERROR);
+        }
+        st.parked.insert(thread);
+        self.restore_cv.notify_all();
+        let deadline = Instant::now() + gate::WATCHDOG;
+        loop {
+            if st.refused.is_some() {
+                return Err(RMW_RET_ERROR);
+            }
+            if st.restored {
+                return Ok(());
+            }
+            if !st.restoring
+                && thread == self.lanes.lane_of(anchor.thread)
+                && plan.waiters.iter().all(|t| st.parked.contains(t))
+            {
+                st.restoring = true;
+                drop(st);
+                struct RestoreReset<'a>(&'a Player);
+                impl Drop for RestoreReset<'_> {
+                    fn drop(&mut self) {
+                        let mut st = self.0.lock();
+                        st.restoring = false;
+                        self.0.restore_cv.notify_all();
+                    }
+                }
+                let result = {
+                    let _reset = RestoreReset(self);
+                    state_hooks::restore_with(&anchor.states, |raw| {
+                        self.registry
+                            .lock()
+                            .unwrap_or_else(|e| e.into_inner())
+                            .normalizer
+                            .resolve_fqn(raw)
+                    })
+                    .and_then(|()| self.seed_clients(plan))
+                };
+                st = self.lock();
+                if let Err(e) = result {
+                    self.refuse(&mut st, e.to_string(), "run");
+                    return Err(RMW_RET_ERROR);
+                }
+                st.restored = true;
+                st.clients_seeded = true;
+                self.restore_cv.notify_all();
+                return Ok(());
+            }
+            if st.restoring {
+                st = self.restore_cv.wait(st).unwrap_or_else(|e| e.into_inner());
+            } else {
+                let left = deadline.saturating_duration_since(Instant::now());
+                if left.is_zero() {
+                    self.refuse(&mut st, ResumeRefusal::DrainDidNotSettle.to_string(), "run");
+                    return Err(RMW_RET_ERROR);
+                }
+                st = self
+                    .restore_cv
+                    .wait_timeout(st, left)
+                    .unwrap_or_else(|e| e.into_inner())
+                    .0;
+            }
+        }
+    }
+
+    fn seed_clients(&self, plan: &ResumePlan) -> Result<(), ResumeRefusal> {
+        let reg = self.registry.lock().unwrap_or_else(|e| e.into_inner());
+        for (key, ent) in reg
+            .by_key
+            .iter()
+            .filter(|(_, e)| e.kind == EntityKind::Client)
+        {
+            let id = ent
+                .rec
+                .ok_or_else(|| ResumeRefusal::RestoreFailed(ent.name.clone()))?;
+            let first = plan.client_next.get(&id).copied().unwrap_or(1);
+            // SAFETY: holding `self.registry` guarantees `*key` has not yet
+            // passed `rmw_destroy_client`'s `on_entity_destroyed` removal, so
+            // it points to a live, aligned `ClientData` allocation.
+            if !unsafe { services::start_sequence_at(*key, first) } {
+                return Err(ResumeRefusal::RestoreFailed(ent.name.clone()));
+            }
+        }
+        Ok(())
+    }
+
     fn live_nodes(&self) -> Vec<String> {
         self.registry
             .lock()
@@ -1832,8 +2939,8 @@ impl Player {
             .clone()
     }
 
-    fn on_stall(&self, stall: gate::Stall) {
-        let unit = &self.schedule.units[stall.unit];
+    fn on_stall(&self, stall: gate::Stall, offset: usize) {
+        let unit = &self.schedule.units[offset + stall.unit];
         let mut st = self.lock();
         // The holder is inside the callback of its last served take; with no
         // take yet, inside whatever its unit released.
@@ -1843,17 +2950,18 @@ impl Player {
             .or(unit.ready.first())
             .map(|e| st.oracle.describe(*e))
             .unwrap_or_else(|| ("<no entity>".to_string(), String::new()));
+        let window = self.original_windows[&self.schedule.windows[unit.window].k];
         let report = WatchdogReport {
             holder_thread: stall.holder_thread,
             entity: entity.clone(),
             node: node.clone(),
-            window: unit.window,
+            window,
             waiting_thread: stall.waiting_thread,
         };
         tracing::error!(
             holder_thread = stall.holder_thread,
             waiting_thread = stall.waiting_thread,
-            window = unit.window,
+            window,
             entity = %entity,
             node = %node,
             stalled_s = gate::WATCHDOG.as_secs(),
@@ -1870,30 +2978,41 @@ impl Player {
 
     fn serve_take(&self, key: usize, kind: TakeKind) -> Result<Option<TakeRec>, ()> {
         let live = thread_ix();
-        self.gate.note_work();
+        self.note_work();
         let mut st = self.lock();
         if let Some(d) = self.detector.on_take(live, WAITED.with(Cell::get)) {
-            let nodes = self.live_nodes();
-            let why = refusal_message(
-                NotReplayable::MultiThreaded,
-                &self.header.cmdline,
-                &nodes,
-                &d,
-            );
-            self.refuse(
-                &mut st,
-                format!("rmw_cerulion replay refused: {why}"),
-                "run",
-            );
+            if holds_python_gil() || !self.lanes.has_shared() {
+                let nodes = self.live_nodes();
+                let why = refusal_message(
+                    NotReplayable::MultiThreaded,
+                    &self.header.cmdline,
+                    &nodes,
+                    &d,
+                );
+                self.refuse(
+                    &mut st,
+                    format!("rmw_cerulion replay refused: {why}"),
+                    "run",
+                );
+            }
         }
         if st.refused.is_some() {
             return Err(());
         }
-        let rec_thread = self.map_thread(&mut st, live, None);
         let Some((entity, name)) = self.rec_of(key) else {
+            let rec_thread = self.map_thread(&mut st, live, None);
             st.oracle
                 .input_mismatch("a take from an unregistered entity".to_string(), rec_thread);
             return Ok(None);
+        };
+        let rec_thread = if let Some(&mapped) = st.thread_map.get(&live) {
+            Some(mapped)
+        } else if let Some(lane) = st.takes.shared_lane_for_entity(entity, kind) {
+            st.thread_map.insert(live, lane);
+            st.oracle.map_thread(live, lane);
+            Some(lane)
+        } else {
+            self.map_thread(&mut st, live, None)
         };
         if entity == UNKNOWN_ENTITY {
             st.oracle.input_mismatch(
@@ -1919,6 +3038,16 @@ impl Player {
             st.oracle.input_mismatch(m, rec_thread);
         }
         if let (Some(r), Some(t)) = (&served.rec, rec_thread) {
+            if !st.restored
+                && self
+                    .resume
+                    .as_ref()
+                    .and_then(|p| p.anchor.as_ref())
+                    .is_some_and(|a| r.k >= a.k)
+            {
+                self.refuse(&mut st, ResumeRefusal::DrainDidNotSettle.to_string(), "run");
+                return Err(());
+            }
             // The take's turn across threads (gate.rs, "Takes in order across
             // threads"), with the state unlocked: other threads' waits and
             // takes run meanwhile. Not while this thread holds the Python GIL
@@ -1931,7 +3060,12 @@ impl Player {
                 return self.finish_take(st, live, rec_thread, entity, served.rec);
             }
             drop(st);
-            self.gate.take_turn(t, r.k, |stall| self.on_stall(stall));
+            let (gate, offset) = match (&self.prefix, &self.resume) {
+                (Some(p), Some(plan)) if r.k < plan.pre_k => (&p.gate, 0),
+                (Some(p), _) => (&self.gate, p.units),
+                _ => (&self.gate, 0),
+            };
+            gate.take_turn_for(live, t, r.k, entity, |stall| self.on_stall(stall, offset));
             st = self.lock();
         }
         self.finish_take(st, live, rec_thread, entity, served.rec)
@@ -1946,6 +3080,7 @@ impl Player {
         rec: Option<TakeRec>,
     ) -> Result<Option<TakeRec>, ()> {
         if let Some(r) = &rec {
+            st.current_k = st.current_k.max(r.k);
             st.oracle.event(live, r.k);
             if let Some(t) = rec_thread {
                 st.last_take.insert(t, entity);
@@ -1963,7 +3098,7 @@ impl Player {
 
     fn output(&self, key: usize, mut out: Out) {
         let live = thread_ix();
-        self.gate.note_work();
+        self.note_work();
         if let Some((rec, _)) = self.rec_of(key) {
             out.entity = rec;
         }
@@ -1985,8 +3120,36 @@ impl Player {
         name: &str,
         live: impl FnOnce() -> (rmw_ret_t, u64),
     ) -> (rmw_ret_t, u64) {
-        self.gate.note_work();
+        self.note_work();
         let mut st = self.lock();
+        if let Some(plan) = &self.resume {
+            if st.current_k < plan.open_k {
+                if st.current_k < plan.ctor_k {
+                    if let Some(r) = st.construction_graph.next(query, name) {
+                        st.current_k = st.current_k.max(r.k);
+                        let cursor = st
+                            .pre_open_graph_cursor
+                            .entry((query, name.to_string()))
+                            .or_default();
+                        *cursor = (*cursor).max(plan.graph_cursor_after(r.k));
+                        return (r.ret, r.answer);
+                    }
+                }
+                let current_k = st.current_k;
+                let cursor = st
+                    .pre_open_graph_cursor
+                    .entry((query, name.to_string()))
+                    .or_default();
+                if let Some(answer) = plan.next_graph_before_open(current_k, query, name, cursor) {
+                    return answer;
+                }
+                st.oracle.input_mismatch(
+                    format!("no earlier recorded {query:?} answer for {name}"),
+                    None,
+                );
+                return (RMW_RET_ERROR, 0);
+            }
+        }
         match st.graph.next(query, name) {
             Some(r) => (r.ret, r.answer),
             None if self.ending != LogEnding::Complete => {
@@ -2013,7 +3176,7 @@ impl Player {
             return;
         }
         st.final_checked = true;
-        if self.gate.served() < self.schedule.units.len() {
+        if self.served_count() < self.schedule.units.len() {
             return;
         }
         // A torn log's last take on a thread may be one the recording made
@@ -2053,7 +3216,7 @@ impl Player {
 
     fn verdict(&self, st: &PlayState) -> Verdict {
         let o = &st.oracle;
-        let served = self.gate.served();
+        let served = self.served_count();
         let total = self.schedule.units.len();
         let complete = self.ending == LogEnding::Complete;
         let (refused, refused_at) = match &st.refused {
@@ -2063,10 +3226,15 @@ impl Player {
                 None => (None, None),
             },
         };
+        let warmup = o.warmup();
         let verdict = if refused.is_some() {
             "refused"
         } else if st.watchdog.is_some() {
             "watchdog"
+        } else if served == total && matches!(warmup, Some(WarmupGrade::Unconverged { .. })) {
+            "warmup_unconverged"
+        } else if served == total && matches!(warmup, Some(WarmupGrade::Unobserved)) {
+            "warmup_unobserved"
         } else if o.culprit.is_some() {
             "diverged"
         } else if o.input_mismatch.is_some() {
@@ -2080,10 +3248,20 @@ impl Player {
         };
         Verdict {
             verdict: verdict.to_string(),
+            resume: self.resume.as_ref().map(|plan| oracle::ResumeVerdict {
+                mode: plan.mode,
+                open_k: plan.open_k,
+                pre_k: plan.pre_k,
+                verify_from_k: plan.verify_from_k,
+                anchor_k: plan.anchor.as_ref().map(|a| a.k),
+                recorded_build: (&self.header).into(),
+                replay_build: self.live_build.clone(),
+                warmup,
+            }),
             process: process_label(&self.header.cmdline),
             log: self.path.display().to_string(),
             log_complete: complete,
-            windows_recorded: self.schedule.windows.len(),
+            windows_recorded: self.original_windows.len(),
             units_recorded: total,
             units_served: served,
             windows_served_as_sets: self.schedule.set_served_windows,
@@ -2180,19 +3358,14 @@ impl Player {
     }
 }
 
-fn join_node(namespace: &str, name: &str) -> String {
-    if namespace.ends_with('/') {
-        format!("{namespace}{name}")
-    } else {
-        format!("{namespace}/{name}")
-    }
-}
-
 /// A take served from the log could not be decoded into the caller's
 /// message: an input mismatch (the caller then returns `RMW_RET_ERROR`).
 pub(crate) fn served_decode_failed(what: &str) {
     if let Mode::Replay(p) = mode() {
-        p.decode_failed(what);
+        match p.as_ref() {
+            ReplayMode::Verify(p) => p.decode_failed(what),
+            ReplayMode::Edit(edit) => edit.decode_failed(what),
+        }
     }
 }
 
@@ -2230,8 +3403,40 @@ mod tests {
             ros_distro: "humble".into(),
             built_for: "humble".into(),
             library_digest: "abc".into(),
+            executable_digest: "01".into(),
+            era: "humble".into(),
+            codec: "packed-le-v1".into(),
             pid: 1,
         }
+    }
+
+    #[test]
+    fn only_a_replay_turns_the_cross_process_graph_off() {
+        let dir = std::env::temp_dir().join(format!("rdl-graph-test-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&dir);
+        let recorder = Recorder::start(&dir).expect("a recorder starts in a fresh directory");
+        recorder.finish();
+        let log = std::fs::read_dir(&dir)
+            .expect("the recorder wrote its directory")
+            .map(|e| e.expect("a directory entry").path())
+            .find(|p| p.to_string_lossy().ends_with(LOG_SUFFIX))
+            .expect("the recorder wrote one log");
+        let player = Player::load(&log).expect("the log of this process replays");
+        let rows = [
+            ("off", Mode::Off, true),
+            ("record", Mode::Record(Box::new(recorder)), true),
+            (
+                "replay",
+                Mode::Replay(Box::new(ReplayMode::Verify(Box::new(player)))),
+                false,
+            ),
+            ("refused", Mode::Refused("refused".into()), true),
+        ];
+        for (name, mode, allowed) in &rows {
+            assert_eq!(cross_process_graph_allowed_in(mode), *allowed, "{name}");
+        }
+        drop(rows);
+        let _ = std::fs::remove_dir_all(&dir);
     }
 
     #[test]
@@ -2239,6 +3444,37 @@ mod tests {
         let mut live = header();
         live.pid = 999;
         assert_eq!(check_identity(&header(), &live), Ok(()));
+    }
+
+    #[test]
+    fn explicit_resume_accepts_rebuilt_binaries_but_requires_the_same_logical_process_and_abi() {
+        let rec = header();
+        let mut rebuilt = rec.clone();
+        rebuilt.cmdline = vec!["/opt/bin/python3".into(), "/prefix/lib/mixer.py".into()];
+        rebuilt.executable_digest = "02".into();
+        rebuilt.library_digest = "def".into();
+        assert_eq!(check_resume_identity(&rec, &rebuilt), Ok(()));
+        assert!(check_identity(&rec, &rebuilt).is_err());
+        for field in [
+            "logical process",
+            "ROS_DISTRO",
+            "build distro",
+            "bindings era",
+            "payload codec",
+        ] {
+            let mut changed = rebuilt.clone();
+            match field {
+                "logical process" => changed.cmdline.push("--changed".into()),
+                "ROS_DISTRO" => changed.ros_distro = "jazzy".into(),
+                "build distro" => changed.built_for = "jazzy".into(),
+                "bindings era" => changed.era.clear(),
+                "payload codec" => changed.codec.clear(),
+                _ => unreachable!(),
+            }
+            assert!(check_resume_identity(&rec, &changed)
+                .unwrap_err()
+                .contains(field));
+        }
     }
 
     #[test]
@@ -2390,5 +3626,240 @@ mod tests {
             OUTPUT_CAPTURE.with(Cell::take),
             Some((log::fnv1a(b"abc"), 3))
         );
+    }
+
+    #[test]
+    fn legacy_recordings_with_raw_tf2_listener_hex_names_replay_and_disambiguate() {
+        let dir = std::env::temp_dir().join(format!(
+            "rdl-legacy-tf2-test-{}-{}",
+            std::process::id(),
+            std::time::SystemTime::now()
+                .duration_since(std::time::UNIX_EPOCH)
+                .unwrap()
+                .as_nanos()
+        ));
+        std::fs::create_dir_all(&dir).unwrap();
+        let path = dir.join(format!("nav2{LOG_SUFFIX}"));
+        let hdr = live_header();
+        let mut w = LogWriter::create(&path, &hdr).unwrap();
+        // Simulate a legacy format-2 log recorded with raw hex pointers:
+        // - /planner_server
+        // - two root-namespace listeners
+        // - one namespaced listener
+        // - one custom non-hex node
+        w.append(Record::Node {
+            k: 0,
+            name: "planner_server".into(),
+            namespace: "/".into(),
+        });
+        w.append(Record::Node {
+            k: 0,
+            name: "transform_listener_impl_555556a4a180".into(),
+            namespace: "/".into(),
+        });
+        w.append(Record::Entity(EntityRec {
+            k: 0,
+            id: 0,
+            kind: EntityKind::Subscription,
+            name: "sub:/tf#0".into(),
+            topic: "/tf".into(),
+            node: "/transform_listener_impl_555556a4a180".into(),
+        }));
+        w.append(Record::Node {
+            k: 0,
+            name: "transform_listener_impl_555556a4b290".into(),
+            namespace: "/".into(),
+        });
+        w.append(Record::Entity(EntityRec {
+            k: 0,
+            id: 1,
+            kind: EntityKind::Subscription,
+            name: "sub:/tf#0".into(),
+            topic: "/tf".into(),
+            node: "/transform_listener_impl_555556a4b290".into(),
+        }));
+        w.append(Record::Node {
+            k: 0,
+            name: "transform_listener_impl_555556a4c3a0".into(),
+            namespace: "/global_costmap".into(),
+        });
+        w.append(Record::Entity(EntityRec {
+            k: 0,
+            id: 2,
+            kind: EntityKind::Subscription,
+            name: "sub:/tf#0".into(),
+            topic: "/tf".into(),
+            node: "/global_costmap/transform_listener_impl_555556a4c3a0".into(),
+        }));
+        w.append(Record::Node {
+            k: 0,
+            name: "transform_listener_impl_custom".into(),
+            namespace: "/".into(),
+        });
+        w.finish();
+
+        // Replay with completely different ASLR hex pointers.
+        let player = Player::load(&path).expect("legacy log loads");
+        assert_eq!(player.node("planner_server", "/"), Ok(()));
+        assert_eq!(
+            player.node("transform_listener_impl_5555559e19e0", "/"),
+            Ok(())
+        );
+        player.entity(
+            EntityKind::Subscription,
+            100,
+            "/tf",
+            "transform_listener_impl_5555559e19e0",
+            "/transform_listener_impl_5555559e19e0",
+        );
+        assert_eq!(
+            player.node("transform_listener_impl_5555559e20f0", "/"),
+            Ok(())
+        );
+        player.entity(
+            EntityKind::Subscription,
+            101,
+            "/tf",
+            "transform_listener_impl_5555559e20f0",
+            "/transform_listener_impl_5555559e20f0",
+        );
+        assert_eq!(
+            player.node("transform_listener_impl_7f00deadbeef", "/global_costmap"),
+            Ok(())
+        );
+        player.entity(
+            EntityKind::Subscription,
+            102,
+            "/tf",
+            "transform_listener_impl_7f00deadbeef",
+            "/global_costmap/transform_listener_impl_7f00deadbeef",
+        );
+        // Each live listener bound to its own distinct recorded entity id.
+        assert_eq!(player.rec_of(100).map(|(id, _)| id), Some(0));
+        assert_eq!(player.rec_of(101).map(|(id, _)| id), Some(1));
+        assert_eq!(player.rec_of(102).map(|(id, _)| id), Some(2));
+        // Non-hex suffix node does NOT match a hex listener name.
+        let err = player
+            .node("transform_listener_impl_5555559e3000", "/")
+            .unwrap_err();
+        assert!(
+            err.contains("/transform_listener_impl_5555559e3000"),
+            "{err}"
+        );
+        assert!(err.contains("/transform_listener_impl_custom"), "{err}");
+
+        // Edit replay Timeline::from_log also loads the same legacy raw log
+        // with zero ambiguity across multiple listeners.
+        let loaded = LoadedLog::read(&path).unwrap();
+        let tl_nodes =
+            edit::timeline_nodes_for_test(loaded).expect("legacy log loads in edit timeline");
+        assert!(tl_nodes.contains("/transform_listener_impl.0"));
+        assert!(tl_nodes.contains("/transform_listener_impl.1"));
+        assert!(tl_nodes.contains("/global_costmap/transform_listener_impl.0"));
+        assert!(tl_nodes.contains("/transform_listener_impl_custom"));
+
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn shared_wait_set_recorder_skips_state_hook_anchors_loudly_and_normalizes_listener_hooks() {
+        use std::ffi::{c_void, CString};
+
+        unsafe extern "C" fn capture_one(_: *mut c_void, out: *mut u8, cap: usize) -> isize {
+            if !out.is_null() && cap >= 1 {
+                *out = 42;
+            }
+            1
+        }
+        unsafe extern "C" fn restore_ok(
+            ctx: *mut c_void,
+            data: *const u8,
+            len: usize,
+            _: *const log::TimerPhase,
+            _: usize,
+        ) -> bool {
+            if !ctx.is_null() && !data.is_null() && len == 1 {
+                *(ctx as *mut u8) = *data;
+            }
+            true
+        }
+
+        let dir = std::env::temp_dir().join(format!(
+            "rmw-anchor-tf2-{}-{}",
+            std::process::id(),
+            std::time::SystemTime::now()
+                .duration_since(std::time::UNIX_EPOCH)
+                .unwrap()
+                .as_nanos()
+        ));
+        std::fs::create_dir_all(&dir).unwrap();
+        let rec_name = CString::new("/transform_listener_impl_55550000aaaa").unwrap();
+        let mut restored_val = 0u8;
+        let hooks = state_hooks::StateHooks {
+            version: 1,
+            shape: 0x1234,
+            context: (&mut restored_val as *mut u8).cast(),
+            capture: Some(capture_one),
+            restore: Some(restore_ok),
+            timers: None,
+        };
+        // SAFETY: valid C string and live hooks table, unregistered before return.
+        assert!(unsafe {
+            state_hooks::cerulion_rmw_register_state_hooks(rec_name.as_ptr(), &hooks)
+        });
+        let recorder = Recorder::start(&dir).expect("start recorder");
+        recorder.node("transform_listener_impl_55550000aaaa", "/");
+        recorder
+            .registry
+            .lock()
+            .unwrap()
+            .live_nodes
+            .push("/transform_listener_impl.0".into());
+
+        // Single-threaded phase: captures an anchor with canonical node name.
+        recorder.enter_wait(0, 1_000_000);
+        recorder.leave_wait(0);
+        assert!(!recorder.shared_anchor_warned.load(Ordering::Acquire));
+
+        // Once a wait set is shared, anchor capture is explicitly skipped and warned once.
+        recorder.has_shared_wait_set.store(true, Ordering::Release);
+        recorder.enter_wait(0, 1_000_000);
+        recorder.leave_wait(0);
+        assert!(
+            recorder.shared_anchor_warned.load(Ordering::Acquire),
+            "shared wait-set anchor skip must log its warning once"
+        );
+        let log_path = recorder.writer.lock().unwrap().path().to_path_buf();
+        recorder.finish();
+        // SAFETY: matches registration above.
+        assert!(unsafe { state_hooks::cerulion_rmw_unregister_state_hooks(rec_name.as_ptr()) });
+
+        let loaded = LoadedLog::read(&log_path).expect("read log");
+        let anchors: Vec<&log::AnchorRec> = loaded
+            .records
+            .iter()
+            .filter_map(|r| match r {
+                Record::Anchor(a) => Some(a),
+                _ => None,
+            })
+            .collect();
+        assert_eq!(anchors.len(), 1, "only the pre-shared anchor is captured");
+        assert_eq!(anchors[0].states[0].node, "/transform_listener_impl.0");
+
+        // Restore against a live process with a DIFFERENT ASLR hex pointer!
+        let live_name = CString::new("/transform_listener_impl_7fff9999bbbb").unwrap();
+        let mut live_norm = NodeNormalizer::default();
+        live_norm.register_node("transform_listener_impl_7fff9999bbbb", "/");
+        // SAFETY: valid C string and hooks table, unregistered immediately after.
+        assert!(unsafe {
+            state_hooks::cerulion_rmw_register_state_hooks(live_name.as_ptr(), &hooks)
+        });
+        state_hooks::restore_with(&anchors[0].states, |raw| live_norm.resolve_fqn(raw))
+            .expect("restore matches canonical anchor against different live hex pointer");
+        assert_eq!(restored_val, 42);
+        // SAFETY: matches registration above.
+        assert!(unsafe { state_hooks::cerulion_rmw_unregister_state_hooks(live_name.as_ptr()) });
+
+        let _ = std::fs::remove_dir_all(&dir);
     }
 }

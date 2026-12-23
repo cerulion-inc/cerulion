@@ -25,6 +25,8 @@ use clap::{ArgMatches, Command};
 use crate::cli::VerbLogClass;
 use crate::network_switch::{NetworkRefusal, SwitchEnv};
 
+mod fleet_test;
+mod rcp_bench;
 mod topic_introspect;
 pub(crate) mod topic_message;
 
@@ -58,8 +60,10 @@ pub(crate) trait NestedVerbs: Sync {
 
 /// Every registered nested-verb set. Adding a set is one line here.
 pub(crate) static NESTED: &[&dyn NestedVerbs] = &[
+    &fleet_test::FleetTest,
     &topic_introspect::TopicIntrospect,
     &topic_message::TopicMessage,
+    &rcp_bench::RcpBench,
 ];
 
 /// Every verb a derived `Subcommand` enum `S` defines, for

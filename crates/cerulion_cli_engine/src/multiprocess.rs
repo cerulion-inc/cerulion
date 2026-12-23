@@ -444,12 +444,12 @@ pub(crate) fn split_edge_timeout_refusal_in_groups(
 /// `consumer_node.consumer_input` of `topic`, or `None` when `topo` gives
 /// that input no `block_timeout_ms`.
 ///
-/// The one check behind [`refuse_split_edge_timeouts`] and
-/// [`split_edge_timeout_refusal_in_groups`]: both read the key off `topo`'s
-/// consumer edge and render [`cerulion_core::graph::topology::split_edge_timeout_refusal`]
-/// with the topic's in-graph producers. `places` returns where the consumer
-/// and then the producer run, and is called only for an edge that sets the
-/// key.
+/// [`refuse_split_edge_timeouts`] and [`split_edge_timeout_refusal_in_groups`]
+/// both render [`cerulion_core::graph::topology::split_edge_timeout_refusal`]
+/// with the topic's in-graph producers here, for an edge
+/// [`split_edge_timeout_producers`] finds the key on. `places` returns where
+/// the consumer and then the producer run, and is called only for an edge
+/// that sets the key.
 fn split_edge_timeout_verdict(
     topo: &cerulion_core::graph::GraphTopology,
     topic: &str,
@@ -457,6 +457,38 @@ fn split_edge_timeout_verdict(
     consumer_input: &str,
     places: impl FnOnce() -> (String, String),
 ) -> Option<String> {
+    let producers = split_edge_timeout_producers(topo, topic, consumer_node, consumer_input)?;
+    let (consumer_place, producer_place) = places();
+    Some(cerulion_core::graph::topology::split_edge_timeout_refusal(
+        topic,
+        consumer_node,
+        consumer_input,
+        producers,
+        &consumer_place,
+        &producer_place,
+    ))
+}
+
+/// The in-graph producers of `topic` when `topo` gives its consumer input
+/// `consumer_node.consumer_input` a `block_timeout_ms`, or `None` when the
+/// input sets none (or `topo` has no such edge).
+///
+/// The key check the supervisor's refusal ([`split_edge_timeout_verdict`]) and
+/// a several-rank replay's split check
+/// ([`crate::replay_rank::classify_split_block_edges`]) share, each wording the
+/// refusal for its own surface. A worker's own build refuses the key on the
+/// edges its credit bindings name instead
+/// (`GraphTopology::validate_with_credit_edges`). The
+/// `block_split_timeout_refusal_off` oracle mutant turns this check off, and
+/// with it the supervisor's, `graph levels`', `graph partition`'s and the
+/// replay's refusal of the key; it also turns off the worker's
+/// (`GraphTopology::validate_with_credit_edges`).
+pub(crate) fn split_edge_timeout_producers<'t>(
+    topo: &'t cerulion_core::graph::GraphTopology,
+    topic: &str,
+    consumer_node: &str,
+    consumer_input: &str,
+) -> Option<&'t [String]> {
     if cerulion_core::oracle_mutant::active("block_split_timeout_refusal_off") {
         return None;
     }
@@ -465,15 +497,7 @@ fn split_edge_timeout_verdict(
         .iter()
         .find(|c| c.node_id == consumer_node && c.input == consumer_input)?
         .block_timeout_ms?;
-    let (consumer_place, producer_place) = places();
-    Some(cerulion_core::graph::topology::split_edge_timeout_refusal(
-        topic,
-        consumer_node,
-        consumer_input,
-        &flow.producers,
-        &consumer_place,
-        &producer_place,
-    ))
+    Some(&flow.producers)
 }
 
 /// The slot `dead_rank` occupies on `edge`, or `None` if it is not
@@ -1088,6 +1112,15 @@ pub struct WorkerPlan {
     /// view. `#[serde(default)]`: a plan file without the key carries none.
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
     pub paced_topic_warnings: Vec<cerulion_core::graph::PacedTopicWarning>,
+    /// The sync-window period warnings this worker logs at its build: one per
+    /// Sync node in this worker's subgraph whose window is at or above its
+    /// slowest resolved trigger-input period (or that uses `unbounded_sync` on
+    /// periodic inputs) in the WHOLE graph. The supervisor derives them from
+    /// its loaded full-graph topology, so producers in other process groups are
+    /// resolved. The worker logs exactly this list, not its own subgraph's
+    /// view. `#[serde(default)]`: a plan file without the key carries none.
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub sync_window_period_warnings: Vec<cerulion_core::graph::SyncWindowPeriodWarning>,
     /// Multi-process recording: the trace-ring tag this worker
     /// creates its scheduler-trace ring under
     /// (`cerulion_core::trace_ring::TraceRingOwner::create`), set by the
@@ -1158,6 +1191,17 @@ pub struct WorkerPlan {
     /// which drives a key-less plan through a real deserialize.
     #[serde(default)]
     pub state_arm_tag: Option<String>,
+    /// Resolved window-only Flashback per-topic tap budget (bytes), stamped by
+    /// the SUPERVISOR post-plan from its single resolution of
+    /// `record.is_none() && !no_rings && !flashback_switched_off()`.
+    ///
+    /// Kept separate from [`state_arm_tag`](Self::state_arm_tag) because
+    /// `--no-rings` disables the rolling-window recorder while checkpoints can
+    /// still be armed; workers must not infer window-recorder tap provisioning
+    /// from checkpoint arming. `#[serde(default)]` (= `None`) so plans written
+    /// by older builds deserialize cleanly without raising tap floors.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub flashback_tap_budget_bytes: Option<u64>,
     /// This run's DIRECTORY, so the worker can flock its own
     /// `worker-<rank>.lock` inside it before signalling READY.
     ///
@@ -2400,6 +2444,10 @@ pub fn plan_deployment(
             // (`graph_cmd::stamp_paced_topic_warnings`); the pure planner
             // cannot see a `block` policy, so it derives none.
             paced_topic_warnings: Vec::new(),
+            // Derived by the supervisor from the loaded full-graph topology
+            // (`graph_cmd::stamp_sync_window_period_warnings`); the pure
+            // planner holds no `NodeInfo`s, so it derives none.
+            sync_window_period_warnings: Vec::new(),
             // The supervisor stamps the recording-ring tag
             // post-plan when `--record` is active; the pure planner
             // leaves it None (not recording).
@@ -2408,6 +2456,7 @@ pub fn plan_deployment(
             // Stamped post-plan by the supervisor, like
             // `recording_ring` — the pure planner reads no environment.
             state_arm_tag: None,
+            flashback_tap_budget_bytes: None,
             run_dir: None,
             // The pure planner mints no wedge page; the SUPERVISOR
             // creates it and stamps the binding post-plan (the `state_arm_tag` /

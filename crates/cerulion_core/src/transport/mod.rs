@@ -60,6 +60,7 @@ pub mod output_proxy;
 pub mod plugin_lease;
 pub mod publisher;
 pub mod reg_channel;
+pub mod rmw_graph_registry;
 pub mod run_artifacts;
 pub mod run_registry;
 pub mod service;
@@ -817,10 +818,14 @@ const _: () = assert!(
 /// # WHAT THIS BOUNDS — resident pinning, NOT the apparent reservation
 ///
 /// Said once, here, because the number an operator sees first is the wrong one.
-/// A publisher's pool is sized from the SERVICE's static config —
+/// A publisher's pool is sized from the SERVICE's static config and its own
+/// retained history:
 /// `max_subscribers * (subscriber_max_buffer_size + subscriber_max_borrowed_samples)
-/// + history_size + max_loaned` slots
-/// (`iceoryx2-0.9.1/src/service/static_config/publish_subscribe.rs:79`) — and a
+/// + retained history + max_loaned` slots, where the retained history is the
+/// service's `history_size`, or the publisher's own on a floored service when
+/// the iceoryx2 build has a per-publisher history size
+/// (`iceoryx2/src/service/static_config/publish_subscribe.rs:82-91` in the
+/// workspace's fork), and a
 /// SUBSCRIBER's own depth is not a term in it. So shallowing a tap does not move
 /// the pool by one byte: **VIRT stays at the topic's provisioned slot count
 /// (~112 slots for a `--record`-raised topic) whatever this rule returns.**
@@ -852,6 +857,49 @@ pub fn flashback_tap_buffer_depth(
     by_budget.clamp(FLASHBACK_TAP_BUFFER_DEPTH_FLOOR.min(ceiling), ceiling)
 }
 
+/// Upper bound on the iceoryx2 service buffer ceiling provisioned for a
+/// window-only Flashback topic.
+///
+/// Matches [`INGRESS_ROUTE_BUFFER_DEPTH`] (1024): ~2 s of stall absorption at
+/// 500 Hz and ~1 s at 1 kHz, while keeping virtual SHM pools bounded.
+pub const FLASHBACK_TAP_BUFFER_CEILING_CAP: usize = INGRESS_ROUTE_BUFFER_DEPTH;
+
+/// Create-leg buffer floor for `External` topics in a window-only Flashback
+/// graph when no producer `max_slice_len` is declared in the graph.
+///
+/// Matches [`RECORDING_TAP_BUFFER_DEPTH_FLOOR`] (64): 128 ms at 500 Hz and
+/// safe even if the external producer uses a 1 MiB bridge slice.
+pub const FLASHBACK_EXTERNAL_CREATE_BUFFER_FLOOR: usize = RECORDING_TAP_BUFFER_DEPTH_FLOOR;
+
+const _: () = assert!(
+    FLASHBACK_TAP_BUFFER_CEILING_CAP >= DEFAULT_SUBSCRIBER_BUFFER_SIZE,
+    "the Flashback service buffer ceiling cap must cover the stock subscriber buffer default"
+);
+const _: () = assert!(
+    FLASHBACK_EXTERNAL_CREATE_BUFFER_FLOOR >= DEFAULT_SUBSCRIBER_BUFFER_SIZE
+        && FLASHBACK_EXTERNAL_CREATE_BUFFER_FLOOR <= FLASHBACK_TAP_BUFFER_CEILING_CAP,
+    "the Flashback external create floor must stay within [DEFAULT_SUBSCRIBER_BUFFER_SIZE, FLASHBACK_TAP_BUFFER_CEILING_CAP]"
+);
+
+/// Service-level `subscriber_max_buffer_size` ceiling provisioned for a
+/// window-only Flashback topic whose publisher loans `max_slice_len`-byte
+/// slots under a per-topic tap budget of `budget_bytes`.
+///
+/// Bounded above by [`FLASHBACK_TAP_BUFFER_CEILING_CAP`] and by
+/// `budget_bytes / iceoryx2_slot_bytes(max_slice_len)`, and never below
+/// `DEFAULT_SUBSCRIBER_BUFFER_SIZE`. Huge-slice topics stay at the stock
+/// ceiling (16) so their SHM pools are not inflated, while small/medium kHz
+/// topics (such as 500 Hz telemetry) get up to 1024 slots so
+/// [`flashback_tap_buffer_depth`] is no longer clamped to 16.
+pub fn flashback_service_buffer_ceiling(budget_bytes: u64, max_slice_len: usize) -> usize {
+    flashback_tap_buffer_depth(
+        budget_bytes,
+        max_slice_len,
+        FLASHBACK_TAP_BUFFER_CEILING_CAP,
+    )
+    .max(DEFAULT_SUBSCRIBER_BUFFER_SIZE)
+}
+
 /// How a data-only tap picks its receive-queue depth.
 ///
 /// A THREE-way choice rather than an `Option<usize>`, because the third arm is a
@@ -874,6 +922,11 @@ enum TapDepth {
 }
 
 static INSTANCE: OnceLock<Arc<TransportManager>> = OnceLock::new();
+/// Serializes the first construction of [`INSTANCE`]. `OnceLock` has no stable
+/// fallible initializer, and node creation can fail, so the builder takes this
+/// lock, checks [`INSTANCE`] again and installs only a manager it finished
+/// building. Reads go to [`INSTANCE`] alone and never take it.
+static INSTANCE_INIT: std::sync::Mutex<()> = std::sync::Mutex::new(());
 
 /// The network EGRESS posture a `graph run` resolves — the
 /// default-visibility policy for a graph with no `network:` block.
@@ -965,6 +1018,11 @@ pub enum FullQueueSend {
     /// the send skips a subscriber whose queue is full, and the recipient
     /// count it returns leaves that subscriber out.
     Discard,
+}
+
+enum SubscriberQueue {
+    ServicePolicy,
+    KeepLast,
 }
 
 /// Per-topic iceoryx2 SERVICE configuration,
@@ -1074,10 +1132,23 @@ pub struct TopicServiceConfig {
     /// [`Self::subscriber_max_buffer_size`]. Set by `rmw_cerulion`'s publisher
     /// and subscription create paths, so every rmw endpoint creates a ROS
     /// topic with the same history and buffer and a later opener is never
-    /// refused for asking more than the first opener did. A pre-existing
-    /// service below the floor still attaches and is warned about once.
-    /// `None` (the default everywhere) changes nothing.
+    /// refused for asking more than the first opener did. A service created
+    /// with a floor carries `cerulion.history_floor`, and a publisher on it
+    /// retains only its own `history_size` of sent frames where the iceoryx2
+    /// build supports it (see `retain_own_history`), so a publisher that asks
+    /// for none keeps no sent frame out of its pool. A pre-existing service
+    /// below the floor still attaches and is warned about once. `None` (the
+    /// default everywhere) changes nothing.
     pub create_history_floor: Option<usize>,
+    /// A CREATE-leg-only subscriber buffer ceiling floor: a service THIS
+    /// opener creates gets `subscriber_max_buffer_size >= floor` without
+    /// arming an open-time minimum buffer requirement on the open leg.
+    ///
+    /// Used for `External` topics in window-only Flashback graphs so a
+    /// consumer graph that boots before an external publisher creates the
+    /// service deep enough for the Flashback tap, while still attaching to
+    /// an already-existing service created at a smaller depth.
+    pub create_buffer_floor: Option<usize>,
     /// Service-level `max_subscribers`. `Some(n)`
     /// provisions the topic for at most `n` subscribers AND requires ≥ `n`
     /// when opening an existing service; `None` leaves the setter uncalled
@@ -1193,9 +1264,9 @@ pub struct TopicServiceConfig {
 fn below_create_floor_hint(kind: &str, slots: usize, floor: Option<usize>) -> String {
     match floor {
         Some(floor) if floor > slots => format!(
-            "; an earlier opener created this topic's service with {slots} {kind} \
-             slots, fewer than this opener's create floor of {floor}; stop that \
-             opener and start this one first to get {floor}"
+            "; this topic was created with {slots} {kind} slots, but this process \
+             asks for {floor}; stop every process using the topic, then start this \
+             one first to get {floor}"
         ),
         _ => String::new(),
     }
@@ -1586,6 +1657,7 @@ impl TopicServiceConfig {
             create_publisher_floor: None,
             create_subscriber_floor: None,
             create_history_floor: None,
+            create_buffer_floor: None,
             max_subscribers,
             max_publishers,
             publisher_provisioning,
@@ -1689,13 +1761,18 @@ impl TopicServiceConfig {
 
     /// The `subscriber_max_buffer_size` for the CREATE leg: the open
     /// requirement raised to `(floor * 4).div_ceil(3)` when a
-    /// [`Self::create_history_floor`] is set.
+    /// [`Self::create_history_floor`] is set, and at least
+    /// [`Self::create_buffer_floor`] when set.
     pub(crate) fn create_subscriber_max_buffer_size(&self) -> usize {
-        match self.create_history_floor {
+        let from_history = match self.create_history_floor {
             Some(floor) if floor > 0 => {
                 self.subscriber_max_buffer_size.max((floor * 4).div_ceil(3))
             }
             _ => self.subscriber_max_buffer_size,
+        };
+        match self.create_buffer_floor {
+            Some(floor) => from_history.max(floor),
+            None => from_history,
         }
     }
 
@@ -1785,6 +1862,7 @@ impl TopicServiceConfig {
             create_publisher_floor: None,
             create_subscriber_floor: None,
             create_history_floor: None,
+            create_buffer_floor: None,
             max_subscribers: Some(MAX_SERVICE_REQUEST_CLIENTS),
             max_publishers: Some(MAX_SERVICE_REQUEST_CLIENTS),
             publisher_provisioning: PublisherProvisioning::Multi,
@@ -1815,6 +1893,7 @@ impl TopicServiceConfig {
             create_publisher_floor: None,
             create_subscriber_floor: None,
             create_history_floor: None,
+            create_buffer_floor: None,
             max_subscribers: None,
             max_publishers: Some(1),
             publisher_provisioning: PublisherProvisioning::SingleWriter,
@@ -2213,6 +2292,78 @@ impl From<OpenServicesFailure> for TransportError {
     fn from(f: OpenServicesFailure) -> Self {
         f.error
     }
+}
+
+/// The publisher-port builder for a service whose history is a create-leg
+/// floor (`history_is_floor`): the port retains its own `history_size` of sent
+/// frames for late subscribers, so a publisher that asks for none keeps no
+/// sent frame out of its pool and its next loan takes the slot its subscribers
+/// just released. On any other service the port retains the service history.
+#[cfg(iceoryx2_publisher_history)]
+fn retain_own_history<'a>(
+    builder: iceoryx2::service::port_factory::publisher::PortFactoryPublisher<
+        'a,
+        CerService,
+        [u8],
+        (),
+    >,
+    history_is_floor: bool,
+    history_size: usize,
+) -> iceoryx2::service::port_factory::publisher::PortFactoryPublisher<'a, CerService, [u8], ()> {
+    if history_is_floor {
+        builder.history_size(history_size)
+    } else {
+        builder
+    }
+}
+
+/// An iceoryx2 without a per-publisher history size (the released 0.10.0, or a
+/// fork revision before it) sizes every publisher's retained ring from the
+/// service, so the builder is returned unchanged and a publisher on a floored
+/// service retains the whole floor.
+#[cfg(not(iceoryx2_publisher_history))]
+fn retain_own_history<'a>(
+    builder: iceoryx2::service::port_factory::publisher::PortFactoryPublisher<
+        'a,
+        CerService,
+        [u8],
+        (),
+    >,
+    _history_is_floor: bool,
+    _history_size: usize,
+) -> iceoryx2::service::port_factory::publisher::PortFactoryPublisher<'a, CerService, [u8], ()> {
+    builder
+}
+
+/// How many sent frames `publisher` retains for late subscribers, as its port
+/// reports it.
+#[cfg(iceoryx2_publisher_history)]
+fn retained_history(
+    publisher: &iceoryx2::port::publisher::Publisher<CerService, [u8], ()>,
+    _data_service: &iceoryx2::service::port_factory::publish_subscribe::PortFactory<
+        CerService,
+        [u8],
+        (),
+    >,
+) -> usize {
+    publisher.history_size()
+}
+
+/// How many sent frames `publisher` retains for late subscribers: under an
+/// iceoryx2 without a per-publisher history size (the released 0.10.0, or a
+/// fork revision before it) every port retains the service history.
+/// iceoryx2's `.history_size(N)` open check is at-least, so that can exceed
+/// the publisher's own request when someone created the service deeper.
+#[cfg(not(iceoryx2_publisher_history))]
+fn retained_history(
+    _publisher: &iceoryx2::port::publisher::Publisher<CerService, [u8], ()>,
+    data_service: &iceoryx2::service::port_factory::publish_subscribe::PortFactory<
+        CerService,
+        [u8],
+        (),
+    >,
+) -> usize {
+    data_service.static_config().history_size()
 }
 
 /// Is this open failure the BUFFER-CEILING refusal — i.e. does it
@@ -2838,6 +2989,10 @@ impl TransportManager {
     ///   too long for, or outside the charset of, an iceoryx2 node name. An
     ///   `.expect()` here would abort the process with no exit code and no
     ///   diagnostic on a path every `graph run` and every resim shares.
+    /// - [`TransportError::NodeCreation`] if iceoryx2 cannot create the node,
+    ///   for example within its `creation_timeout` when a stopped process left
+    ///   stale shared memory state behind. Nothing is installed, so a later call
+    ///   tries again.
     #[must_use = "transport initialization result must be checked"]
     pub fn init(config: TransportConfig) -> TransportResult<Arc<Self>> {
         Self::init_singleton(config, None)
@@ -2885,17 +3040,13 @@ impl TransportManager {
         #[cfg(unix)]
         crate::fd_limit::raise_open_file_limit();
         validate_subscriber_buffer_size(config.subscriber_buffer_size)?;
-        // The node name is converted HERE, before `get_or_init`, and
-        // not inside the closure. Two reasons:
-        //
-        // * `get_or_init`'s closure cannot return an `Err` — a fallible
-        //   conversion inside it can only panic.
-        // * The closure runs only on the FIRST init, so an unrepresentable name
-        //   handed to a LATER call would be silently ignored rather than refused.
-        //   Validating up front makes the verdict order-independent: the same
-        //   config gets the same answer whether or not this process has already
-        //   initialised. A name that cannot identify a node is a broken config
-        //   even when this call would have reused an existing manager.
+        // The node name is converted HERE, before the singleton is consulted:
+        // the node is built only on the FIRST init, so an unrepresentable name
+        // handed to a LATER call would be silently ignored rather than refused.
+        // Validating up front makes the verdict order-independent: the same
+        // config gets the same answer whether or not this process has already
+        // initialised. A name that cannot identify a node is a broken config
+        // even when this call would have reused an existing manager.
         //
         // Nothing has been created at this point, so a refusal leaves no
         // transport state behind: `INSTANCE` stays unset.
@@ -2914,7 +3065,7 @@ impl TransportManager {
         }
         // Defensive: a supervisor-minted shared config is honored ONLY on
         // the singleton's FIRST init. If the process already initialized the
-        // transport (e.g. a stray default-config `init()`), `get_or_init` below
+        // transport (e.g. a stray default-config `init()`), the code below
         // silently returns THAT manager and IGNORES `ix_config` — the worker would
         // then be on the WRONG iceoryx2 namespace and its cross-group pub/sub would
         // silently never connect. The worker entry is the first init today (so this
@@ -2927,66 +3078,83 @@ impl TransportManager {
                  to connect to co-resident workers"
             );
         }
-        let manager = INSTANCE.get_or_init(|| {
-            // Suppress iceoryx2 "No config file was loaded" warning. Cerulion uses
-            // iceoryx2's defaults intentionally — no custom config file is needed.
-            crate::iceoryx_logger::init_iceoryx_log_level_from_env();
+        if let Some(existing) = INSTANCE.get() {
+            return Ok(Arc::clone(existing));
+        }
+        // A poisoned lock guards no data: it only means an earlier first init
+        // panicked, and `INSTANCE` is still unset, so this call builds anew.
+        let _init = INSTANCE_INIT
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner);
+        if let Some(existing) = INSTANCE.get() {
+            return Ok(Arc::clone(existing));
+        }
+        // Suppress iceoryx2 "No config file was loaded" warning. Cerulion uses
+        // iceoryx2's defaults intentionally; no custom config file is needed.
+        crate::iceoryx_logger::init_iceoryx_log_level_from_env();
 
-            // Every node this manager builds runs on a config with
-            // iceoryx2's automatic dead-node cleanup DISABLED (the same-PID cdylib
-            // reap defeat — see disable_auto_dead_node_cleanup). The shared-config
-            // arm pins the supervisor-minted config (multi-process workers); the
-            // default arm is byte-identical to NodeBuilder's own no-config path
-            // (Config::global_config()) — resolve_singleton_node_config disables
-            // the flags on either.
-            let shared_config = ix_config.is_some();
-            let ix_config = resolve_singleton_node_config(ix_config);
-            let node = NodeBuilder::new()
-                .name(&node_name)
-                .config(&ix_config)
-                .create::<CerService>()
-                .expect("failed to create iceoryx2 node");
+        // Every node this manager builds runs on a config with
+        // iceoryx2's automatic dead-node cleanup DISABLED (the same-PID cdylib
+        // reap defeat, see disable_auto_dead_node_cleanup). The shared-config
+        // arm pins the supervisor-minted config (multi-process workers); the
+        // default arm is byte-identical to NodeBuilder's own no-config path
+        // (Config::global_config()); resolve_singleton_node_config disables
+        // the flags on either.
+        let shared_config = ix_config.is_some();
+        let ix_config = resolve_singleton_node_config(ix_config);
+        // A failed creation returns before anything is installed, so the
+        // singleton stays unset and a later call, for example after
+        // `cerulion clean`, tries again.
+        let node = NodeBuilder::new()
+            .name(&node_name)
+            .config(&ix_config)
+            .create::<CerService>()
+            .map_err(|e| TransportError::NodeCreation {
+                node_name: config.node_name.clone(),
+                reason: format!("{e:?}"),
+            })?;
 
-            // Restore iceoryx2's crash-recovery reaping at the ONE moment
-            // it is safe — host init, before any cdylib is loaded, where the host
-            // linkage unit sees its own just-created node Alive via the
-            // same-UniqueProcessId fast path (runtime auto-reap stays off).
-            startup_dead_node_sweep(&ix_config);
+        // Restore iceoryx2's crash-recovery reaping at the ONE moment
+        // it is safe: host init, before any cdylib is loaded, where the host
+        // linkage unit sees its own just-created node Alive via the
+        // same-UniqueProcessId fast path (runtime auto-reap stays off).
+        startup_dead_node_sweep(&ix_config);
 
-            // Detect operator-set Linux configs (shmem THP, bounded
-            // RLIMIT_AS, near-exhausted vm.max_map_count) that break our
-            // oversize-freely SHM assumption and warn loudly. Linux-only,
-            // detect-and-warn only (never mutates a machine setting, never aborts);
-            // no-op off Linux. Cold path — runs once per process at init.
-            shm_guard::check_and_warn_shm_safety();
+        // Detect operator-set Linux configs (shmem THP, bounded
+        // RLIMIT_AS, near-exhausted vm.max_map_count) that break our
+        // oversize-freely SHM assumption and warn loudly. Linux-only,
+        // detect-and-warn only (never mutates a machine setting, never aborts);
+        // no-op off Linux. Cold path: runs once per process at init.
+        shm_guard::check_and_warn_shm_safety();
 
-            // Lifecycle bookkeeping (every process that builds a manager would
-            // otherwise print it): `debug!`.
-            tracing::debug!(
-                node_name = %config.node_name,
-                shared_config,
-                "transport manager initialized"
-            );
+        // Lifecycle bookkeeping (every process that builds a manager would
+        // otherwise print it): `debug!`.
+        tracing::debug!(
+            node_name = %config.node_name,
+            shared_config,
+            "transport manager initialized"
+        );
 
-            let network = config.network.map(|c| Arc::new(NetworkManager::new(c)));
+        let network = config.network.map(|c| Arc::new(NetworkManager::new(c)));
 
-            Arc::new_cyclic(|self_weak| Self {
-                node,
-                clock: config.clock,
-                subscriber_buffer_size: config.subscriber_buffer_size,
-                network,
-                bridge_mgr: Arc::new(TopicBridgeManager::new()),
-                degraded_warned: std::sync::Mutex::new(std::collections::HashSet::new()),
-                network_watch_started: std::sync::atomic::AtomicBool::new(false),
-                dynamic_egress: std::sync::Mutex::new(None),
-                dynamic_egress_create: std::sync::Mutex::new(()),
-                replay_sequence_seeds: std::sync::Mutex::new(std::collections::BTreeMap::new()),
-                mirror_registry: std::sync::Mutex::new(None),
-                ingress_build: std::sync::Mutex::new(None),
-                self_weak: self_weak.clone(),
-            })
+        let manager = Arc::new_cyclic(|self_weak| Self {
+            node,
+            clock: config.clock,
+            subscriber_buffer_size: config.subscriber_buffer_size,
+            network,
+            bridge_mgr: Arc::new(TopicBridgeManager::new()),
+            degraded_warned: std::sync::Mutex::new(std::collections::HashSet::new()),
+            network_watch_started: std::sync::atomic::AtomicBool::new(false),
+            dynamic_egress: std::sync::Mutex::new(None),
+            dynamic_egress_create: std::sync::Mutex::new(()),
+            replay_sequence_seeds: std::sync::Mutex::new(std::collections::BTreeMap::new()),
+            mirror_registry: std::sync::Mutex::new(None),
+            ingress_build: std::sync::Mutex::new(None),
+            self_weak: self_weak.clone(),
         });
-        Ok(Arc::clone(manager))
+        // `INSTANCE` is still unset: this call holds `INSTANCE_INIT`, and
+        // only a holder of it installs a manager.
+        Ok(Arc::clone(INSTANCE.get_or_init(|| manager)))
     }
 
     /// Initialize with default configuration.
@@ -3069,7 +3237,10 @@ impl TransportManager {
             .name(&node_name)
             .config(&ix_config)
             .create::<CerService>()
-            .expect("failed to create iceoryx2 node for test");
+            .map_err(|e| TransportError::NodeCreation {
+                node_name: config.node_name.clone(),
+                reason: format!("{e:?}"),
+            })?;
 
         // Mirror `init()`: surface SHM-safety warnings once per
         // per-test manager (Linux-only; no-op off Linux).
@@ -3454,12 +3625,18 @@ impl TransportManager {
         // A publisher that asks for history of its own states it in its port
         // name, which other processes read from the service's dynamic config
         // (`topic_publisher_retain_marks`). The service history alone cannot
-        // say it: every publisher's retained ring is sized from the service.
+        // say it: it is the most any publisher on the topic may retain.
         if history_size > 0 {
             let name = PortName::new(RETAINING_PUBLISHER_NAME)
                 .map_err(|e| map_err(format!("retaining publisher port name: {e:?}")))?;
             publisher_builder = publisher_builder.name(&name);
         }
+        // On a service whose history is a create-leg floor (the
+        // `cerulion.history_floor` attribute) that history is room for a
+        // deeper publisher that may open later, not a request of this one, so
+        // the port retains only its own `history_size`.
+        let history_is_floor = wire_header_attribute::history_is_floor(data_service.attributes());
+        publisher_builder = retain_own_history(publisher_builder, history_is_floor, history_size);
         if let Some(max_loaned) = topic_config.publisher_max_loaned_samples {
             // Raise the simultaneous-loan budget above the iceoryx2
             // default (2) — the rmw borrow window holds ~4 outstanding loans per
@@ -3567,6 +3744,25 @@ impl TransportManager {
             &self.shm_segment_prefix(),
         );
 
+        let provisioned_history_size = retained_history(&publisher, data_service);
+        // A floored service where the port still retains more than it asked
+        // for: this build's iceoryx2 has no per-publisher history size (see
+        // `retain_own_history`), so every send keeps that many frames' slots.
+        if history_is_floor
+            && provisioned_history_size > history_size
+            && self.mark_degraded_once(topic, "history_floor_retention")
+        {
+            tracing::warn!(
+                topic = %topic,
+                history_size,
+                retained = provisioned_history_size,
+                "this publisher retains the topic's whole history floor, more than it \
+                 asked for, because the iceoryx2 it was built against has no \
+                 per-publisher history size; each send then keeps that many slots \
+                 out of its pool. Build against the iceoryx2 revision the workspace \
+                 pins to retain only the requested history"
+            );
+        }
         Ok(CerulionPublisher::new(CerulionPublisherConfig {
             // Topic as `Arc<str>`. Single alloc per
             // publisher; every `loan_proxy` does just an atomic refcount
@@ -3578,14 +3774,9 @@ impl TransportManager {
             clock: Arc::clone(&self.clock),
             max_slice_len,
             history_size,
-            // The history the service
-            // really provides, read back rather than assumed equal to the
-            // request. iceoryx2's `.history_size(N)` open verification is
-            // AT-LEAST, so this open may have attached to a service someone
-            // created DEEPER — and the port it just handed us is sized from
-            // this static config, so that publisher really retains the
-            // deeper value.
-            provisioned_history_size: data_service.static_config().history_size(),
+            // The history the port really retains, read back rather than
+            // assumed equal to the request (see `retained_history`).
+            provisioned_history_size,
             // Hand the topic's event-service factory to the
             // publisher (last use of the owned local) so the notify-elision gate
             // can read its live `number_of_listeners()`.
@@ -4091,8 +4282,8 @@ impl TransportManager {
     /// [`Self::create_ingress_injector`] with the injection publisher built
     /// by [`Self::create_ingress_publisher_with`] for `full_queue`. The
     /// injector also holds the topic's data service, so
-    /// [`IngressInjector::subscriber_count`] reads how many subscribers the
-    /// topic has attached.
+    /// [`IngressInjector::subscriber_count`] answers: it reads how many
+    /// subscribers the injection publisher is connected to.
     ///
     /// # Errors
     ///
@@ -5052,6 +5243,57 @@ impl TransportManager {
         run_registry::gather_from_node_checked(&self.node, window)
     }
 
+    /// A writer that publishes this process's rmw `(topic, type_name)` pairs
+    /// on the `/__cerulion/rmw_graph` registry (see [`rmw_graph_registry`]).
+    /// No port opens until the first
+    /// [`add`](rmw_graph_registry::RmwGraphWriter::add) or
+    /// [`remove`](rmw_graph_registry::RmwGraphWriter::remove). The writer keeps
+    /// this manager alive and releases its ports before it.
+    pub fn open_rmw_graph_writer(&self) -> rmw_graph_registry::RmwGraphWriter {
+        rmw_graph_registry::RmwGraphWriter::new(self.arc_self())
+    }
+
+    /// Start watching cross-process rmw graph transitions on
+    /// `/__cerulion/rmw_graph/change`. Invokes `on_change` once per drained
+    /// batch of remote graph notifications. The listener opens synchronously
+    /// before this method returns so no transition after return is missed;
+    /// dropping the returned handle stops the watcher cleanly.
+    ///
+    /// # Errors
+    ///
+    /// [`TransportError`] if the change event service, its listener, or the
+    /// watcher thread cannot be created.
+    pub fn watch_rmw_graph_changes<F>(
+        &self,
+        on_change: F,
+    ) -> TransportResult<rmw_graph_registry::RmwGraphChangeWatcher>
+    where
+        F: Fn() + Send + 'static,
+    {
+        rmw_graph_registry::RmwGraphChangeWatcher::start(self.arc_self(), on_change)
+    }
+
+    /// Gather the rmw `(topic, type_name)` pairs of every other live writer on
+    /// THIS manager's namespace, for at most `window` (its `idle` bound with
+    /// no new part, its `limit` in all). Pass this process's
+    /// own [`writer_id`](rmw_graph_registry::RmwGraphWriter::writer_id) as
+    /// `own_writer` so the gather does not wait for itself; its pairs are not
+    /// in the answer.
+    ///
+    /// # Errors
+    ///
+    /// [`TransportError`] if the registry service or the gather subscriber
+    /// cannot be opened (for example, every reader slot is taken). An
+    /// `Incomplete` answer is not an error: read
+    /// [`RmwGraphGather::completeness`](rmw_graph_registry::RmwGraphGather::completeness).
+    pub fn gather_rmw_graph(
+        &self,
+        own_writer: Option<u128>,
+        window: rmw_graph_registry::RmwGraphGatherWindow,
+    ) -> TransportResult<rmw_graph_registry::RmwGraphGather> {
+        rmw_graph_registry::gather_from_node(&self.node, own_writer, window)
+    }
+
     /// Create a publisher whose iceoryx2 slot size is derived from the
     /// schema `T: ShmMessage`.
     ///
@@ -5191,7 +5433,14 @@ impl TransportManager {
         topic_config: TopicServiceConfig,
         buffer_size: usize,
     ) -> TransportResult<CerulionSubscriber> {
-        self.create_subscriber_with_buffers_inner(topic, topic_config, buffer_size, true, None)
+        self.create_subscriber_with_buffers_inner(
+            topic,
+            topic_config,
+            buffer_size,
+            true,
+            None,
+            SubscriberQueue::ServicePolicy,
+        )
     }
 
     /// [`Self::create_subscriber_with_buffers`] with an explicit late-joiner
@@ -5214,6 +5463,27 @@ impl TransportManager {
             buffer_size,
             true,
             Some(history_request),
+            SubscriberQueue::ServicePolicy,
+        )
+    }
+
+    /// Like [`Self::create_subscriber_with_history_request`], but requires
+    /// the service to replace the oldest pending sample when the queue fills.
+    #[must_use = "subscriber creation result must be checked"]
+    pub fn create_keep_last_subscriber(
+        &self,
+        topic: &str,
+        topic_config: TopicServiceConfig,
+        buffer_size: usize,
+        history_request: usize,
+    ) -> TransportResult<CerulionSubscriber> {
+        self.create_subscriber_with_buffers_inner(
+            topic,
+            topic_config,
+            buffer_size,
+            true,
+            Some(history_request),
+            SubscriberQueue::KeepLast,
         )
     }
 
@@ -5245,7 +5515,14 @@ impl TransportManager {
         topic_config: TopicServiceConfig,
         buffer_size: usize,
     ) -> TransportResult<CerulionSubscriber> {
-        self.create_subscriber_with_buffers_inner(topic, topic_config, buffer_size, false, None)
+        self.create_subscriber_with_buffers_inner(
+            topic,
+            topic_config,
+            buffer_size,
+            false,
+            None,
+            SubscriberQueue::ServicePolicy,
+        )
     }
 
     fn create_subscriber_with_buffers_inner(
@@ -5255,6 +5532,7 @@ impl TransportManager {
         buffer_size: usize,
         with_listener: bool,
         history_request: Option<usize>,
+        queue: SubscriberQueue,
     ) -> TransportResult<CerulionSubscriber> {
         let topic_owned = topic.to_string();
         let map_err = move |reason: String| TransportError::SubscriberCreation {
@@ -5264,6 +5542,16 @@ impl TransportManager {
         self.validate_subscriber_buffer(buffer_size, topic_config, &map_err)?;
         let (data_service, event_service) =
             self.open_topic_services(topic, &map_err, topic_config)?;
+
+        // Only the service owner chose the overflow policy. Check the same
+        // handle we attach to, before a publisher can see this port.
+        if matches!(queue, SubscriberQueue::KeepLast)
+            && !data_service.static_config().has_safe_overflow()
+        {
+            return Err(TransportError::SafeOverflowRequired {
+                topic: topic.to_owned(),
+            });
+        }
 
         self.finish_subscriber(
             topic,
@@ -6069,8 +6357,9 @@ impl TransportManager {
         }
         // A caller that asks for no particular history takes iceoryx2's default
         // (the service history, capped at the port buffer), except on a service
-        // whose history is a create-leg floor: every publisher there retains
-        // frames, VOLATILE ones included, so such a caller takes none.
+        // whose history is a create-leg floor: that history is room for a later
+        // publisher, not a retention anyone asked this caller to replay, so
+        // such a caller takes none.
         let history_request = history_request.or_else(|| {
             wire_header_attribute::history_is_floor(data_service.attributes()).then_some(0)
         });
@@ -6293,8 +6582,14 @@ impl TransportManager {
     /// processes on this host (iceoryx2's service registry is global).
     /// Returns 0 when the topic's service does not exist yet.
     ///
-    /// Backs `rmw_service_server_is_available` (a service
-    /// server is a subscriber on the request topic).
+    /// The service counts a subscriber the moment it claims its slot, a moment
+    /// before a publisher that already exists can send to it. A sender that
+    /// waits on this count and then sends once can reach nobody; wait on the
+    /// publisher's own count instead
+    /// ([`CerulionPublisher::connected_subscribers`],
+    /// [`ServiceClient::server_count`](service::ServiceClient::server_count),
+    /// [`IngressInjector::subscriber_count`]). This count is the right one for
+    /// "is anything subscribed on this host", which needs no publisher.
     pub fn topic_subscriber_count(&self, topic: &str) -> usize {
         self.topic_port_count(topic, false)
     }
@@ -6609,6 +6904,7 @@ impl TransportManager {
             create_publisher_floor: None,
             create_subscriber_floor: None,
             create_history_floor: None,
+            create_buffer_floor: None,
             max_subscribers: None,
             max_publishers: None,
             // A default opener owns nothing — External is the declared
@@ -6823,6 +7119,13 @@ impl TransportManager {
                     .to_string(),
             )));
         }
+        if topic_config.create_buffer_floor == Some(0) {
+            return Err(OpenServicesFailure::from(map_err(
+                "topic_config.create_buffer_floor must be >= 1 when set (iceoryx2 \
+                 would silently clamp a zero ceiling to 1)"
+                    .to_string(),
+            )));
+        }
         // Same suppressed-clamp class — iceoryx2 clamps a zero
         // max_subscribers to 1 at create under a warn Cerulion suppresses.
         if topic_config.max_subscribers == Some(0) {
@@ -6961,7 +7264,9 @@ impl TransportManager {
             if history_size > 0 {
                 // Arm iceoryx2 NATIVE publisher history at the
                 // CREATOR/precreate site. The publisher port iceoryx2 hands back
-                // on this service automatically gets a history queue of this size
+                // on this service gets a history queue of this size (on a
+                // floored service, its own `history_size`; see
+                // `retain_own_history`)
                 // — it retains the last N sent frames by SHM offset (zero-copy)
                 // and auto-delivers them to a late subscriber on
                 // `update_connections()`. Setting the value ALSO arms iceoryx2's
@@ -6970,8 +7275,8 @@ impl TransportManager {
                 // so graph body/trigger subscribers and CLI introspection (which
                 // go through `open_existing_topic_services` / the open-only path,
                 // never setting it) impose no requirement and open fine. The
-                // pool grows by `history_size` SHM slots
-                // (max_subscribers*(buffer+borrow) + history_size +
+                // pool grows by the retained history's SHM slots
+                // (max_subscribers*(buffer+borrow) + retained history +
                 // publisher_max_loaned). `enable_safe_overflow` stays at its
                 // default (true), so `history_size > subscriber buffer` is a soft
                 // per-consumer truncation, not a hard open failure.
@@ -7837,6 +8142,37 @@ mod tap_depth_tests {
         // refused and falls back to the default), but the rule must still answer
         // the floor rather than a depth that can never receive.
         assert_eq!(flashback_tap_buffer_depth(0, 256, 4096), 2);
+    }
+
+    #[test]
+    fn flashback_service_buffer_ceiling_raises_small_topics_and_stays_bounded() {
+        const BUDGET: u64 = 64 * 1024 * 1024;
+
+        // 500 Hz telemetry (e.g. /go2/lowstate ~1 KiB): capped at
+        // FLASHBACK_TAP_BUFFER_CEILING_CAP (1024), not clamped to 16.
+        assert_eq!(
+            flashback_service_buffer_ceiling(BUDGET, 1024),
+            FLASHBACK_TAP_BUFFER_CEILING_CAP
+        );
+        // 64 KiB slice: 64 MiB / (64 KiB + 48) = 1023.
+        assert_eq!(flashback_service_buffer_ceiling(BUDGET, 64 * 1024), 1023);
+        // 1 MiB slice: 64 MiB / (1 MiB + 48) = 63.
+        assert_eq!(flashback_service_buffer_ceiling(BUDGET, 1024 * 1024), 63);
+        // Huge slices (16 MiB, 128 MiB): stay at the stock 16 floor so camera
+        // pools are not inflated beyond the stock default.
+        assert_eq!(
+            flashback_service_buffer_ceiling(BUDGET, 16 * 1024 * 1024),
+            DEFAULT_SUBSCRIBER_BUFFER_SIZE
+        );
+        assert_eq!(
+            flashback_service_buffer_ceiling(BUDGET, 128 * 1024 * 1024),
+            DEFAULT_SUBSCRIBER_BUFFER_SIZE
+        );
+        // Even an extreme budget stays capped at FLASHBACK_TAP_BUFFER_CEILING_CAP.
+        assert_eq!(
+            flashback_service_buffer_ceiling(u64::MAX, 256),
+            FLASHBACK_TAP_BUFFER_CEILING_CAP
+        );
     }
 }
 
@@ -9057,6 +9393,7 @@ mod tests {
             create_publisher_floor: None,
             create_subscriber_floor: None,
             create_history_floor: None,
+            create_buffer_floor: None,
             max_subscribers: Some(99),
             max_publishers: Some(99),
             // Deliberately WRONG intent in the seed: for_topology must
@@ -9212,6 +9549,17 @@ mod tests {
         );
     }
 
+    // The workspace builds against its iceoryx2 fork, whose build script
+    // reports the per-publisher history size. If that report were lost, every
+    // publisher on a floored service would go back to retaining the whole
+    // floor with no other test or build step noticing, so a test build without
+    // it does not compile.
+    #[cfg(not(iceoryx2_publisher_history))]
+    compile_error!(
+        "cerulion_core's build script did not see DEP_ICEORYX2_PUBLISHER_HISTORY: the \
+         iceoryx2 in this test build is not the workspace's fork revision"
+    );
+
     /// `create_history_floor` raises the CREATE leg's history and buffer
     /// ceiling only; the open requirement (the pub fields) is untouched, so a
     /// later opener with a deeper ask finds a service it can open and a
@@ -9263,6 +9611,18 @@ mod tests {
             cfg.create_subscriber_max_buffer_size(),
             DEFAULT_SUBSCRIBER_BUFFER_SIZE
         );
+
+        // create_buffer_floor raises the CREATE leg only and composes via max
+        // with both subscriber_max_buffer_size and create_history_floor.
+        cfg.create_history_floor = None;
+        cfg.create_buffer_floor = Some(64);
+        assert_eq!(
+            cfg.subscriber_max_buffer_size, DEFAULT_SUBSCRIBER_BUFFER_SIZE,
+            "create_buffer_floor must not arm an open requirement"
+        );
+        assert_eq!(cfg.create_subscriber_max_buffer_size(), 64);
+        cfg.subscriber_max_buffer_size = 128;
+        assert_eq!(cfg.create_subscriber_max_buffer_size(), 128);
     }
 
     /// `create_borrow_floor` raises ONLY the create leg — the open
@@ -9421,6 +9781,7 @@ mod tests {
             create_publisher_floor: None,
             create_subscriber_floor: None,
             create_history_floor: None,
+            create_buffer_floor: None,
             max_subscribers: None,
             max_publishers: None,
             publisher_provisioning: PublisherProvisioning::SingleWriter,

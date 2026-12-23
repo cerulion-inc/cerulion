@@ -281,6 +281,13 @@ pub struct EpochSyncWire {
 /// literal duplicated on both sides that could silently drift apart.
 pub const NO_EPOCH_SINK_NEEDLE: &str = "does not accept access-list epoch sync";
 
+/// The largest epoch file a robot's remote-plane daemon reads: the hex text of
+/// one postcard-encoded [`EpochSyncWire`], two bytes of text per byte, which the
+/// robot's revocation sync writes and the daemon applies. A larger file is
+/// discarded unread. `cerulion_remoted`'s epoch pull reads up to it, and the
+/// CLI's revocation sync refuses an epoch above it before writing.
+pub const MAX_EPOCH_PENDING_BYTES: usize = 1024 * 1024;
+
 /// The desk's on-disk epoch-cache file name for `robot` (inside the epochs
 /// directory): `<robot>.epoch`, mirroring A5's `<robot>.grant`.
 ///
@@ -473,6 +480,8 @@ pub struct VerifiedPairing {
     principal_kind: PrincipalKind,
     device_key: PublicKey,
     cert_not_after_ns: u64,
+    grant_issued_at_ns: Option<u64>,
+    device_cert_issued_at_ns: u64,
 }
 
 impl VerifiedPairing {
@@ -484,6 +493,8 @@ impl VerifiedPairing {
         principal_kind: PrincipalKind,
         device_key: PublicKey,
         cert_not_after_ns: u64,
+        grant_issued_at_ns: Option<u64>,
+        device_cert_issued_at_ns: u64,
     ) -> Self {
         VerifiedPairing {
             account,
@@ -491,6 +502,8 @@ impl VerifiedPairing {
             principal_kind,
             device_key,
             cert_not_after_ns,
+            grant_issued_at_ns,
+            device_cert_issued_at_ns,
         }
     }
 
@@ -514,5 +527,13 @@ impl VerifiedPairing {
     /// cloud row's expiry.
     pub fn cert_not_after_ns(&self) -> u64 {
         self.cert_not_after_ns
+    }
+    /// Issuance timestamp (Unix ns) of the verified grant, if any.
+    pub fn grant_issued_at_ns(&self) -> Option<u64> {
+        self.grant_issued_at_ns
+    }
+    /// Issuance timestamp (Unix ns) of the verified device certificate.
+    pub fn device_cert_issued_at_ns(&self) -> u64 {
+        self.device_cert_issued_at_ns
     }
 }

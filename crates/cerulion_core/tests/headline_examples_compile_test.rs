@@ -291,7 +291,7 @@ fn tutorial_drive_base_example_compiles_and_reports_ports() {
 // watchdog; `DeadlineWatcherNode` below pins that decomposition.
 // ----------------------------------------------------------------------
 
-#[cerulion_node(sync_window_ms = 50)]
+#[cerulion_node(sync_window_ms = 15)]
 #[derive(Default)]
 struct SyncFusionNode {
     #[input(trigger)]
@@ -328,8 +328,8 @@ fn macro_sync_window_ms_compiles_and_reports_ports() {
     // would otherwise pass silently).
     assert_eq!(
         info.policy(),
-        Some(MacroPolicy::Sync { window_ms: 50 }),
-        "macro must encode `sync_window_ms = 50` as `MacroPolicy::Sync {{ window_ms: 50 }}`"
+        Some(MacroPolicy::Sync { window_ms: 15 }),
+        "macro must encode `sync_window_ms = 15` as `MacroPolicy::Sync {{ window_ms: 15 }}`"
     );
 }
 
@@ -558,7 +558,7 @@ fn macro_tick_within_ms_compiles_and_propagates_to_node_info() {
 // Compile-coverage for the four `#[on_event]`
 // handler shapes documented in `docs/user-api.md` ("Backpressure → #[on_event]
 // callbacks", Event types 1–4). The UI compile-FAIL tests
-// (`tests/ui/on_event_*`) pin the rejection cases; this pins the POSITIVE
+// (`node_macro_ui/tests/ui/on_event_*`) pin the rejection cases; this pins the POSITIVE
 // surface so a future macro change that breaks a documented handler
 // signature — including `LivelinessEvent`, the fourth event
 // type added to the input-scoped filter — surfaces here instead of

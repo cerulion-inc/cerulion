@@ -58,7 +58,7 @@ pub use handle::{
 // Crate-internal: the shared per-node QoS-event store
 // between `ScheduledNode` (writer) and `NodeContext` (drainer).
 pub(crate) use handle::QosEventStore;
-pub use node_death::{NodeDeath, NodeDeathCause, NodeDeathLedger};
+pub use node_death::{NodeDeath, NodeDeathCause, NodeDeathLedger, NodeStopCause};
 // Cross-process deterministic trace merge.
 pub use trace_merge::{merge_partition_traces, ProcessTrace};
 pub use trigger::TriggerPolicy;
@@ -689,6 +689,12 @@ struct ScheduledNode {
     /// trailing refill (see [`Scheduler::set_replay_trailing_refills`])? Set
     /// by `take_planned_fire` from the plan, read by `tick_replay_burst`.
     replay_trailing_refill: bool,
+    /// Should [`Scheduler::tick_replay_burst`] drive per-set `Sync` refill
+    /// alignment between and after fires (with `mark_sync_heads_emitted` after
+    /// each fire)? Armed by `GraphRuntime` only when a per-set `Sync` node's
+    /// trigger stage is armed under a replay read plan, and cleared on disarm
+    /// so unfed replays keep their existing burst path untouched.
+    sync_replay_refill: bool,
     /// Refills whose empty answer the REPLAY READ GATE caused, a queued frame
     /// the recording had not read yet. Split out from
     /// [`Self::replay_refill_shortfalls`] rather than folded into it because
@@ -890,6 +896,12 @@ struct ScheduledNode {
     /// the rest of the step. The `block` predicate ignores the argument
     /// (it reads its outstanding-counter atomics).
     pre_fire_check: Option<Arc<dyn Fn(u64) -> bool + Send + Sync>>,
+    /// A replay build's mark: this node produces a `block` edge the replay
+    /// feeds from its recording, whose consumer runs in another pass (see
+    /// [`Scheduler::mark_held_by_bag_fed_block_edge`]). Read only by
+    /// [`Scheduler::set_replay_trailing_refills`]; `false` on every live
+    /// build.
+    held_by_bag_fed_block_edge: bool,
 
     // Circuit breaker state
     consecutive_panics: u32,
@@ -989,14 +1001,21 @@ struct ScheduledNode {
     /// reads a comment block above a line, and a doc block quoting the marker
     /// verbatim registers as an annotation on the field declaration.)
     node_death: Arc<crate::scheduler::node_death::NodeDeathLedger>,
-    /// Set by the node's tick callback when the node returned
-    /// `NodeError::Fatal`. Read once after every fire that returns: the first
-    /// fire that sees it set disables the node, so the scheduler never fires it
-    /// again. A fresh unshared flag on a bare scheduler (nothing sets it); the
-    /// runtime installs the one its callback writes
-    /// (`set_node_fatal_stop`). Deterministic: it is set by the tick's own
-    /// return value, which a resim reproduces at the same step.
-    fatal_stop: Arc<std::sync::atomic::AtomicBool>,
+    /// The node's stop signal, set by its tick callback: `0` while the node
+    /// runs, else the [`NodeStopCause::code`] of the stop the callback saw
+    /// (`NodeError::Fatal`, or a poisoned entry). Read once after every fire
+    /// that returns, and after a fire that panicked: the first fire that sees
+    /// a fatal code disables the node, so the scheduler never fires it again,
+    /// and the first fire that sees the poisoned code marks its trace entry
+    /// stopped while the node keeps firing with its tick skipped. A fresh
+    /// unshared signal on a bare scheduler (nothing sets it); the runtime
+    /// installs the one its callback writes (`set_node_stop_signal`).
+    /// Deterministic: it is set by the tick's own outcome, which a resim
+    /// reproduces at the same fire.
+    stop_signal: Arc<std::sync::atomic::AtomicU8>,
+    /// A fire has already carried this node's poisoned-entry stop, so a later
+    /// fire that reads the same signal carries none.
+    poison_recorded: bool,
 }
 
 impl ScheduledNode {
@@ -1405,22 +1424,37 @@ impl TraceRingHook {
                 0
             },
         });
+        // The fire that stopped its node is followed, on the same ring, by
+        // its NODE-STOP record, so the stop sits directly after the fire that
+        // made it. Pushed only at a stop.
+        if let Some(cause) = entry.stop {
+            self.producer
+                .push(&crate::trace_ring::TraceRingRecord::node_stop(
+                    entry.step,
+                    entry.fire_time_ns,
+                    idx,
+                    entry.global_level as u32,
+                    cause,
+                ));
+        }
     }
 
     /// Push the per-step
     /// [`crate::trace_ring::RECORD_TYPE_STEP_BOUNDARY`] record — `step` is
     /// the 0-based step index, `advanced_ns` the step's post-advance clock
-    /// (what `begin_step` returns). `node_idx`/`global_level`/`duration_ns`
-    /// are 0 by contract. WAIT-FREE + zero-alloc (a 40-byte stack encode +
-    /// the wait-free ring push) — one extra push per step on the recording
-    /// path, nothing on the recording-OFF path (the hook is `None`).
-    fn push_step_boundary(&mut self, step: u64, advanced_ns: u64) {
+    /// (what `begin_step` returns), `flags` the boundary's flags word
+    /// ([`crate::trace_ring::step_boundary_flags`] decodes it), written to
+    /// `global_level`. `node_idx`/`duration_ns` are 0 by contract. WAIT-FREE +
+    /// zero-alloc (a 40-byte stack encode + the wait-free ring push): one
+    /// extra push per step on the recording path, nothing on the recording-OFF
+    /// path (the hook is `None`).
+    fn push_step_boundary(&mut self, step: u64, advanced_ns: u64, flags: u32) {
         self.producer.push(&crate::trace_ring::TraceRingRecord {
             step,
             fire_time_ns: advanced_ns,
             duration_ns: 0,
             node_idx: 0,
-            global_level: 0,
+            global_level: flags,
             record_type: crate::trace_ring::RECORD_TYPE_STEP_BOUNDARY,
             reserved: 0,
         });
@@ -1537,7 +1571,7 @@ struct TraceRingHook;
 #[cfg(not(unix))]
 impl TraceRingHook {
     fn push_fire(&mut self, _entry: &TraceEntry) {}
-    fn push_step_boundary(&mut self, _step: u64, _advanced_ns: u64) {}
+    fn push_step_boundary(&mut self, _step: u64, _advanced_ns: u64, _flags: u32) {}
     fn push_read_outcome(
         &mut self,
         _step: u64,
@@ -1814,6 +1848,30 @@ struct ReplayFirePlan {
     mismatches: u64,
 }
 
+/// The live loop's next wake, split by whether it may wait for it exactly
+/// ([`Scheduler::next_fire_split`]). Both are nanoseconds from the `now` they
+/// were read at.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
+pub(crate) struct NextFire {
+    /// The soonest Period deadline still ahead, unmoved by a throttle window or
+    /// a `block` hold. Never 0.
+    pub(crate) deadline_ns: Option<u64>,
+    /// The soonest of every other pending fire: 0 for a node due now (a Period
+    /// node past its deadline included), or a throttle window or `block`
+    /// release still to run.
+    pub(crate) poll_ns: Option<u64>,
+}
+
+impl NextFire {
+    /// The soonest of the two: what [`Scheduler::ns_until_next_fire`] reports.
+    pub(crate) fn soonest(self) -> Option<u64> {
+        match (self.deadline_ns, self.poll_ns) {
+            (Some(d), Some(p)) => Some(d.min(p)),
+            (d, p) => d.or(p),
+        }
+    }
+}
+
 /// Deterministic scheduler for node execution.
 ///
 /// Nodes are evaluated in insertion order (`IndexMap`) at each `step()` call.
@@ -1900,6 +1958,14 @@ pub struct Scheduler {
     /// never-taken branch — zero hot-path change. Installed once by
     /// `set_trace_ring_producer` before step 0 of a recording run.
     trace_ring: Option<TraceRingHook>,
+    /// The flags word the NEXT step's boundary record carries in its
+    /// `global_level` slot (bit 0 is `trace_ring::STEP_BOUNDARY_FLAG_RUNS_REOPENED`,
+    /// named rather than linked: this module is portable and that one is
+    /// `#[cfg(unix)]`). Set between two steps by
+    /// `mark_next_boundary_runs_reopened`, and read and cleared by EVERY
+    /// [`Self::begin_step`], hook or no hook, so a flag describes the one
+    /// boundary after it was set and never a later one. 0 by default.
+    boundary_flags: u32,
     /// The attached checkpoint arm, read ONCE per step by
     /// [`Self::begin_step`] to derive [`Self::catchup_cap_override`]. `None`
     /// (the default) = no recorder is attached to this run, and the whole clamp
@@ -2097,6 +2163,7 @@ impl Scheduler {
             #[cfg(feature = "oracle-mutants")]
             chain_call_inline_trace_mutant: false,
             trace_ring: None,
+            boundary_flags: 0,
             catchup_arm: None,
             catchup_cap_override: None,
             read_outcome_sink: None,
@@ -2127,6 +2194,7 @@ impl Scheduler {
             #[cfg(feature = "oracle-mutants")]
             chain_call_inline_trace_mutant: false,
             trace_ring: None,
+            boundary_flags: 0,
             catchup_arm: None,
             catchup_cap_override: None,
             read_outcome_sink: None,
@@ -2168,6 +2236,7 @@ impl Scheduler {
             #[cfg(feature = "oracle-mutants")]
             chain_call_inline_trace_mutant: false,
             trace_ring: None,
+            boundary_flags: 0,
             catchup_arm: None,
             catchup_cap_override: None,
             read_outcome_sink: None,
@@ -2203,6 +2272,7 @@ impl Scheduler {
             #[cfg(feature = "oracle-mutants")]
             chain_call_inline_trace_mutant: false,
             trace_ring: None,
+            boundary_flags: 0,
             catchup_arm: None,
             catchup_cap_override: None,
             read_outcome_sink: None,
@@ -2242,69 +2312,100 @@ impl Scheduler {
     /// `pending_data_count` deliberately cannot describe — see that field).
     /// Either way the node is due NOW, and `Some(0)` clamps to the loop's 1 ms
     /// floor: the remainder drains at the poll cadence, never a busy-spin.
+    ///
+    /// The live loop reads the same value in two halves (`next_fire_split`):
+    /// this is the sooner of them.
     pub fn ns_until_next_fire(&self, now_ns: u64) -> Option<u64> {
-        self.nodes
-            .values()
-            .filter(|n| !n.disabled)
-            .filter_map(|n| {
-                let due = match &n.policy {
-                    TriggerPolicy::Period { .. } => {
-                        n.next_fire_ns.map(|nf| nf.saturating_sub(now_ns))
-                    }
-                    TriggerPolicy::Data if n.pending_data_count > 0 || n.data_backlog_hint => {
-                        Some(0)
-                    }
-                    // A Sync node holding a COMPLETE aligned set it has
-                    // not fired is due NOW, exactly as a Data node holding a
-                    // popped-but-unfired frame is. Without this arm a carried set
-                    // waits for an unrelated publish to wake the loop, or for the
-                    // 250 ms liveliness cap, where Data recovers at the 1 ms floor.
-                    TriggerPolicy::Sync { .. } if n.sync_backlog_hint => Some(0),
-                    // An External node whose mark the last step left set owes
-                    // a fire that a pre-fire check (a full `block` slot or
-                    // `throttle_ms`) deferred. For a doorbell or pipe source
-                    // nothing rings for it again: the sweep drained the source
-                    // when it set the mark. A device fd source stays ready
-                    // until the node reads it. Either way the node is due NOW,
-                    // so the throttle window and the `block` hold below bound
-                    // the wait at the instant it can fire. An unmarked
-                    // External node owes nothing and adds no deadline.
-                    TriggerPolicy::External if n.external_triggered => Some(0),
-                    _ => None,
-                }?;
-                // A node that is DUE but THROTTLE-DEFERRED
-                // cannot run until its rate cap expires, so its real deadline is
-                // the LATER of the two. Without this the arms above report
-                // `Some(0)` for the whole throttle window — the node is due by
-                // every signal the scheduler can see — and the loop polls at its
-                // 1 ms floor, deciding to defer again each time.
-                //
-                // `max`, not "replace": the throttle bounds when the node MAY
-                // fire, it never brings a later deadline forward. A Period node
-                // cannot reach this arm anyway (`throttle_ms` and `period_ms`
-                // are mutually exclusive at the macro), so in practice this
-                // lifts a `Some(0)` to the remaining window.
-                let due = match n.throttle_remaining_ns(now_ns) {
-                    Some(remaining) => due.max(remaining),
-                    None => due,
-                };
-                // A node held by a full `block` slot is due by the same
-                // signals and cannot run either. It runs at the earliest
-                // `block_timeout_ms` release of its full slots, or after a
-                // drain or a release, each of which wakes the loop itself (the
-                // consumer drains on this level loop, or the peer's drain
-                // rings the credit park). A slot the loop may not wait on, or
-                // whose stall clock the next evaluation must start, keeps the
-                // node due.
-                match n.block_hold.as_ref().map(|hold| hold()) {
-                    None | Some(crate::scheduler::block::BlockHold::Clear) => Some(due),
-                    Some(crate::scheduler::block::BlockHold::Until(at_ns)) => {
-                        Some(due.max(at_ns.saturating_sub(now_ns)))
-                    }
-                    Some(crate::scheduler::block::BlockHold::UntilWake) => None,
+        self.next_fire_split(now_ns).soonest()
+    }
+
+    /// [`Self::ns_until_next_fire`] split by what the live loop may wait for
+    /// exactly. [`NextFire::deadline_ns`] is the soonest Period deadline that
+    /// lies ahead of `now_ns` and that no throttle window or `block` hold
+    /// moved: the loop waits to it exactly. [`NextFire::poll_ns`] is the
+    /// soonest of every other pending fire (a node due now, a Period node past
+    /// its deadline, a throttle window, a `block_timeout_ms` release): the loop
+    /// keeps its 1 ms poll floor for those. PURE READ, same reads as
+    /// [`Self::ns_until_next_fire`].
+    pub(crate) fn next_fire_split(&self, now_ns: u64) -> NextFire {
+        let mut next = NextFire::default();
+        let soonest = |slot: &mut Option<u64>, ns: u64| {
+            *slot = Some(slot.map_or(ns, |cur| cur.min(ns)));
+        };
+        for (ns, exact) in self.nodes.values().filter(|n| !n.disabled).filter_map(|n| {
+            // `ahead`: a Period node whose own deadline is still in the future.
+            let mut ahead = false;
+            let due = match &n.policy {
+                TriggerPolicy::Period { .. } => n.next_fire_ns.map(|nf| {
+                    ahead = nf > now_ns;
+                    nf.saturating_sub(now_ns)
+                }),
+                TriggerPolicy::Data if n.pending_data_count > 0 || n.data_backlog_hint => Some(0),
+                // A Sync node holding a COMPLETE aligned set it has
+                // not fired is due NOW, exactly as a Data node holding a
+                // popped-but-unfired frame is. Without this arm a carried set
+                // waits for an unrelated publish to wake the loop, or for the
+                // 250 ms liveliness cap, where Data recovers at the 1 ms floor.
+                TriggerPolicy::Sync { .. } if n.sync_backlog_hint => Some(0),
+                // An External node whose mark the last step left set owes
+                // a fire that a pre-fire check (a full `block` slot or
+                // `throttle_ms`) deferred. For a doorbell or pipe source
+                // nothing rings for it again: the sweep drained the source
+                // when it set the mark. A device fd source stays ready
+                // until the node reads it. Either way the node is due NOW,
+                // so the throttle window and the `block` hold below bound
+                // the wait at the instant it can fire. An unmarked
+                // External node owes nothing and adds no deadline.
+                TriggerPolicy::External if n.external_triggered => Some(0),
+                _ => None,
+            }?;
+            // A node that is DUE but THROTTLE-DEFERRED
+            // cannot run until its rate cap expires, so its real deadline is
+            // the LATER of the two. Without this the arms above report
+            // `Some(0)` for the whole throttle window (the node is due by
+            // every signal the scheduler can see), and the loop polls at its
+            // 1 ms floor, deciding to defer again each time.
+            //
+            // `max`, not "replace": the throttle bounds when the node MAY
+            // fire, it never brings a later deadline forward. A Period node
+            // cannot reach this arm anyway (`throttle_ms` and `period_ms`
+            // are mutually exclusive at the macro), so in practice this
+            // lifts a `Some(0)` to the remaining window.
+            let due = match n.throttle_remaining_ns(now_ns) {
+                Some(remaining) if remaining > due => {
+                    ahead = false;
+                    remaining
                 }
-            })
-            .min()
+                _ => due,
+            };
+            // A node held by a full `block` slot is due by the same
+            // signals and cannot run either. It runs at the earliest
+            // `block_timeout_ms` release of its full slots, or after a
+            // drain or a release, each of which wakes the loop itself (the
+            // consumer drains on this level loop, or the peer's drain
+            // rings the credit park). A slot the loop may not wait on, or
+            // whose stall clock the next evaluation must start, keeps the
+            // node due.
+            match n.block_hold.as_ref().map(|hold| hold()) {
+                None | Some(crate::scheduler::block::BlockHold::Clear) => Some((due, ahead)),
+                Some(crate::scheduler::block::BlockHold::Until(at_ns)) => {
+                    let release = at_ns.saturating_sub(now_ns);
+                    Some(if release > due {
+                        (release, false)
+                    } else {
+                        (due, ahead)
+                    })
+                }
+                Some(crate::scheduler::block::BlockHold::UntilWake) => None,
+            }
+        }) {
+            if exact {
+                soonest(&mut next.deadline_ns, ns);
+            } else {
+                soonest(&mut next.poll_ns, ns);
+            }
+        }
+        next
     }
 
     /// The gating clock's current time (ns) — the domain every `next_fire_ns`
@@ -2370,21 +2471,47 @@ impl Scheduler {
     /// Set maximum trace entries (ring buffer). Default: unbounded.
     ///
     /// When set, the trace operates as a ring buffer that drops the oldest
-    /// entries when full. When `None` (default), trace grows unbounded.
-    /// Use this for long-running sessions to prevent OOM.
+    /// entries when full, and its storage for `limit` entries is reserved
+    /// here (see [`Self::set_trace_limit`]). When `None` (default), trace
+    /// grows unbounded. Use this for long-running sessions to prevent OOM.
     pub fn with_trace_limit(mut self, limit: usize) -> Self {
-        self.max_trace_entries = Some(limit);
+        self.set_trace_limit(limit);
         self
     }
 
     /// Set the trace ring-buffer cap AFTER construction — the post-build twin
-    /// of [`Self::with_trace_limit`] (sets `max_trace_entries = Some(limit)`;
-    /// behaviorally identical, pinned by `set_trace_limit_matches_builder`).
-    /// The capped ring keeps the NEWEST entries. Production CLI paths apply a
-    /// default cap so long-running graphs don't grow their trace unbounded;
-    /// test builds never cap (replay / trace-compare tests need full traces).
+    /// of [`Self::with_trace_limit`] (behaviorally identical, pinned by
+    /// `set_trace_limit_matches_builder`). The capped ring keeps the NEWEST
+    /// entries. Production CLI paths apply a default cap so long-running
+    /// graphs don't grow their trace unbounded; a build that never calls
+    /// this keeps the whole trace (replay and trace-compare tests rely on
+    /// that).
+    ///
+    /// Reserves the ring's whole storage HERE, on this cold path: `limit`
+    /// times `size_of::<TraceEntry>()` bytes (56 on a 64-bit target), so
+    /// the per-fire append (`RingTraceSink::push_entry`) never grows the
+    /// deque on the step path. A cap of 0 still holds the newest entry
+    /// (`push_entry` pops before it pushes), so at least one slot is
+    /// reserved. Raising the cap grows the storage to the new cap on that
+    /// call (one reallocation that moves the held entries); lowering it
+    /// releases nothing, and a ring already longer than the new cap stays
+    /// that long, because each append drops only one oldest entry. A
+    /// reservation that cannot be made (a `limit` whose size overflows, e.g.
+    /// a saturated `usize::MAX`, or one the allocator refuses) logs one
+    /// warning per call and leaves the deque growing on demand; the cap
+    /// itself still applies.
     pub fn set_trace_limit(&mut self, limit: usize) {
         self.max_trace_entries = Some(limit);
+        let additional = limit.max(1).saturating_sub(self.trace.len());
+        if let Err(error) = self.trace.try_reserve_exact(additional) {
+            tracing::warn!(
+                trace_limit = limit,
+                entry_bytes = std::mem::size_of::<TraceEntry>(),
+                error = %error,
+                "fire trace cap could not be reserved up front; the trace grows as it fills \
+                 and reallocates while the graph runs; a smaller trace limit avoids this"
+            );
+        }
     }
 
     /// Add a node to the scheduler. Returns a handle for observing state.
@@ -2559,6 +2686,7 @@ impl Scheduler {
             // Only a trace-driven replay burst ever bumps this.
             replay_refill_shortfalls: 0,
             replay_trailing_refill: false,
+            sync_replay_refill: false,
             replay_enforced_empty_refills: 0,
             // No pauses until a replay engine installs some.
             replay_pauses: NodeReplayPauses::default(),
@@ -2588,6 +2716,7 @@ impl Scheduler {
             output_discards,
             notify_undelivered,
             pre_fire_check: None,
+            held_by_bag_fed_block_edge: false,
             consecutive_panics: 0,
             disabled: false,
             external_triggered: false,
@@ -2609,7 +2738,8 @@ impl Scheduler {
             // edge below records nothing at all until a runtime installs the
             // shared one AND a live loop arms it.
             node_death: Arc::new(crate::scheduler::node_death::NodeDeathLedger::new()),
-            fatal_stop: Arc::new(std::sync::atomic::AtomicBool::new(false)),
+            stop_signal: Arc::new(std::sync::atomic::AtomicU8::new(0)),
+            poison_recorded: false,
         };
 
         self.nodes.insert(config.id, node);
@@ -2688,9 +2818,9 @@ impl Scheduler {
             })?;
         node.disabled = false;
         node.consecutive_panics = 0;
-        // Without this the flag stays latched: the next fire would disable the
-        // node again even when that tick succeeds.
-        node.fatal_stop.store(false, Ordering::Release);
+        // Without this the signal stays latched: the next fire would disable
+        // the node again even when that tick succeeds.
+        node.stop_signal.store(0, Ordering::Release);
 
         // For Period nodes, skip ahead to avoid catch-up burst.
         //
@@ -2856,19 +2986,23 @@ impl Scheduler {
 
     /// Mark the nodes of the installed plan whose recorded burst at `step`
     /// ended on a TRAILING REFILL: after the live burst's last fire its refill
-    /// hook popped one more frame, and the [`DATA_PENDING_CARRY_CLAMP`] cap or
-    /// the node's pre-fire check stopped the burst with that frame frozen
-    /// unfired (`tick_data_burst`'s `refilled_unfired` arm). The trace-driven
-    /// burst then drives the refill hook once after its last fire, as the live
-    /// burst did, so the next step's first fire serves the same frame.
+    /// hook (for a unified `Data` node) or refill align pass (for a per-set
+    /// `Sync` node) popped one more frame, and the [`DATA_PENDING_CARRY_CLAMP`]
+    /// cap or the node's pre-fire check stopped the burst with that frame
+    /// frozen unfired (`tick_data_burst`'s `refilled_unfired` arm, or
+    /// `tick_sync_burst`'s post-fire `SyncAlignSite::Refill`). The trace-driven
+    /// burst then drives the refill once after its last fire, as the live burst
+    /// did, so the next step's first fire serves the same frame.
     ///
     /// # Errors
     ///
     /// [`TransportError::GraphError`] when no plan is installed for `step`, or
-    /// a named node has no planned fire there, is not a `Data` node with a
-    /// refill hook, or neither fires the cap at that step nor carries a
-    /// pre-fire check: a recording cannot hold a trailing refill on such a
-    /// node.
+    /// a named node has no planned fire there, is neither a `Data` node with a
+    /// refill hook nor a per-set `Sync` node, or neither fires the cap at that
+    /// step nor carries a pre-fire check or the mark a replay build sets on the
+    /// producer of a `block` edge it feeds from its recording
+    /// (`mark_held_by_bag_fed_block_edge`): a recording cannot hold a
+    /// trailing refill on such a node.
     pub fn set_replay_trailing_refills(
         &mut self,
         step: u64,
@@ -2888,10 +3022,18 @@ impl Scheduler {
                     node_id: (*node_id).to_string(),
                 });
             };
-            if !matches!(node.policy, TriggerPolicy::Data) || node.trigger_refill.is_none() {
-                return Err(refuse(node_id, "it is not a Data node with a refill hook"));
+            let has_refill = match &node.policy {
+                TriggerPolicy::Data => node.trigger_refill.is_some(),
+                TriggerPolicy::Sync { .. } => node.sync_ops.is_some(),
+                _ => false,
+            };
+            if !has_refill {
+                return Err(refuse(
+                    node_id,
+                    "it is not a Data node with a refill hook or a per-set Sync node",
+                ));
             }
-            let deferrable = node.pre_fire_check.is_some();
+            let deferrable = node.pre_fire_check.is_some() || node.held_by_bag_fed_block_edge;
             let Some(plan) = self.replay_plan.as_mut().filter(|p| p.step == step) else {
                 return Err(refuse(node_id, "no fire plan is installed for this step"));
             };
@@ -2913,6 +3055,29 @@ impl Scheduler {
         Ok(())
     }
 
+    /// Mark `node_id` as a producer of a `block` edge a replay feeds from its
+    /// recording, whose consumer runs in another pass. Live, a credit word in
+    /// another process could defer the node between the fires of a burst, so
+    /// [`Self::set_replay_trailing_refills`] accepts a trailing refill on it
+    /// below the cap, as it does on a node with a pre-fire check. The mark
+    /// stands in for the pre-fire check there and nowhere else: it gives the
+    /// node no refill hook and defers no fire.
+    ///
+    /// # Errors
+    ///
+    /// [`TransportError::NodeNotFound`] for an unknown node.
+    pub(crate) fn mark_held_by_bag_fed_block_edge(&mut self, node_id: &str) -> TransportResult<()> {
+        let node = self
+            .nodes
+            .get_mut(node_id)
+            .ok_or_else(|| TransportError::NodeNotFound {
+                // hot-path-alloc-ok: cold: graph-build ERROR arm.
+                node_id: node_id.to_string(),
+            })?;
+        node.held_by_bag_fed_block_edge = true;
+        Ok(())
+    }
+
     /// Does `node_id` carry a trigger refill hook (a unified `Data` binding)?
     /// `false` for an unknown node.
     #[must_use]
@@ -2920,6 +3085,15 @@ impl Scheduler {
         self.nodes
             .get(node_id)
             .is_some_and(|n| n.trigger_refill.is_some())
+    }
+
+    /// Does `node_id` carry per-set `Sync` head ops? `false` for an unknown
+    /// node or a legacy `Sync` binding.
+    #[must_use]
+    pub fn has_sync_ops(&self, node_id: &str) -> bool {
+        self.nodes
+            .get(node_id)
+            .is_some_and(|n| n.sync_ops.is_some())
     }
 
     /// Drop the trace-driven fire plan — the scheduler decides
@@ -3485,7 +3659,13 @@ impl Scheduler {
             // by being empty. Same consumption, and it goes through the one
             // helper every other fire path uses so the latch recovery it
             // carries cannot drift away from it.
-            TriggerPolicy::Sync { .. } => Self::mark_sync_heads_emitted(node),
+            TriggerPolicy::Sync { .. } => {
+                node.sync_backlog_hint = false;
+                node.sync_counters
+                    .backlog_pending
+                    .store(false, Ordering::Release);
+                Self::mark_sync_heads_emitted(node);
+            }
             TriggerPolicy::External => node.external_triggered = false,
             TriggerPolicy::Period { .. } => {}
         }
@@ -4821,14 +5001,14 @@ impl Scheduler {
         self.nodes.get(node_id).is_some_and(|n| n.disabled)
     }
 
-    /// Install the fatal-stop flag `node_id`'s tick callback sets when the node
-    /// returns `NodeError::Fatal` (see the field doc). Unknown node id = a
-    /// wiring desync: loud `Err`.
-    // hot-path-alloc-ok-fn: cold: installs a node's fatal-stop flag ONCE at graph BUILD
-    pub(crate) fn set_node_fatal_stop(
+    /// Install the stop signal `node_id`'s tick callback sets when the node
+    /// returns `NodeError::Fatal` or its entry is poisoned (see the field doc).
+    /// Unknown node id = a wiring desync: loud `Err`.
+    // hot-path-alloc-ok-fn: cold: installs a node's stop signal ONCE at graph BUILD
+    pub(crate) fn set_node_stop_signal(
         &mut self,
         node_id: &str,
-        flag: Arc<std::sync::atomic::AtomicBool>,
+        signal: Arc<std::sync::atomic::AtomicU8>,
     ) -> TransportResult<()> {
         let node = self
             .nodes
@@ -4836,7 +5016,7 @@ impl Scheduler {
             .ok_or_else(|| TransportError::NodeNotFound {
                 node_id: node_id.to_string(),
             })?;
-        node.fatal_stop = flag;
+        node.stop_signal = signal;
         Ok(())
     }
 
@@ -5048,8 +5228,14 @@ impl Scheduler {
         // and the `max_trace_entries` cap semantics are untouched by
         // construction. SPSC holds: `begin_step` runs on the step-calling
         // thread only.
+        //
+        // The boundary's FLAGS word is taken on EVERY step, hook or no hook:
+        // a flag marked after step S describes the boundary of step S+1 only,
+        // so it must never survive into a later one. A field read and a store
+        // of 0, no allocation.
+        let flags = std::mem::take(&mut self.boundary_flags);
         if let Some(hook) = self.trace_ring.as_mut() {
-            hook.push_step_boundary(self.steps_begun.saturating_sub(1), new_time);
+            hook.push_step_boundary(self.steps_begun.saturating_sub(1), new_time, flags);
         }
         new_time
     }
@@ -6369,6 +6555,14 @@ impl Scheduler {
         Ok(())
     }
 
+    /// Enable or disable per-set `Sync` refill alignment inside
+    /// [`Self::tick_replay_burst`] for `node_id`.
+    pub(crate) fn set_sync_replay_refill(&mut self, node_id: &str, enabled: bool) {
+        if let Some(node) = self.nodes.get_mut(node_id) {
+            node.sync_replay_refill = enabled;
+        }
+    }
+
     /// Run ONE alignment pass over a Sync node's heads, driving the
     /// matcher's verdicts against transport.
     ///
@@ -7103,9 +7297,12 @@ impl Scheduler {
                 set_max_ns = hi,
                 window_ns,
                 "sync discarded an UNMATCHABLE frame: a partner ran past it by more than \
-                 the window. Widen `sync_window_ms`, fix a stalled or skewed producer, or \
-                 raise the fast input's `depth` above the fast:slow rate ratio (below it, \
-                 `drop_oldest` evicts the frames the matcher needed before it sees them)"
+                 the window. Fix a stalled or skewed producer, or raise the fast input's \
+                 `depth` above the fast:slow rate ratio (below it, `drop_oldest` evicts \
+                 the frames the matcher needed before it sees them). If you raise \
+                 `sync_window_ms`, keep it strictly below `input_period - skew`: a window \
+                 at or above that bound can silently pair every subsequent sample with \
+                 the previous period after one drop"
             ),
             RegimeDecision::StillFailing { total, suppressed } => tracing::warn!(
                 node_id = %id,
@@ -7264,6 +7461,20 @@ impl Scheduler {
     #[cfg(unix)]
     pub(crate) fn trace_ring_installed(&self) -> bool {
         self.trace_ring.is_some()
+    }
+
+    /// Mark the NEXT step's boundary record with
+    /// [`crate::trace_ring::STEP_BOUNDARY_FLAG_RUNS_REOPENED`]. The runtime calls
+    /// it at the end of a step a checkpoint is due at, right after it reopened
+    /// every read-outcome stage's writer runs, and the next
+    /// [`Self::begin_step`] writes the flag into that step's boundary and clears
+    /// it. Idempotent within one step; one OR on a field, no allocation.
+    ///
+    /// `#[cfg(unix)]` like its only caller, the runtime's due branch: the flag
+    /// reaches a record only through the trace ring, which is POSIX SHM.
+    #[cfg(unix)]
+    pub(crate) fn mark_next_boundary_runs_reopened(&mut self) {
+        self.boundary_flags |= crate::trace_ring::STEP_BOUNDARY_FLAG_RUNS_REOPENED;
     }
 
     /// The LEVEL-END read-outcome merge — drain the level's
@@ -8056,8 +8267,9 @@ impl Scheduler {
     /// refill calls (never a bypass — a bypass injection would silently lose the
     /// drain's accounting and its `BackpressureEvent` dispatch).
     ///
-    /// A node with no refill hook (`Period`, `Sync`, `External`, or a `Separate`
-    /// data binding) has nothing to pop and the loop is a plain k-fire walk.
+    /// A node with no refill hook (`Period`, `External`, a `Separate` data
+    /// binding, or an unarmed `Sync` node on an unmarked step) has nothing to
+    /// pop and the loop is a plain k-fire walk.
     ///
     /// # A refill that pops NOTHING still fires
     ///
@@ -8094,10 +8306,17 @@ impl Scheduler {
         // clones two `Arc`s (`Arc<str>` + `Arc<dyn Fn>`) — two refcount bumps, mirroring
         // `tick_data_burst`'s live twin — and this fn runs only under a REPLAY plan.
         let refill = node.trigger_refill.clone();
+        let trailing = std::mem::take(&mut node.replay_trailing_refill);
+        #[cfg(feature = "oracle-mutants")]
+        let trailing = trailing && !crate::replay_feed::mutants::trailing_refills_dropped();
+        let sync_refill = node.sync_replay_refill && node.sync_ops.is_some();
+        let sync_trailing = !sync_refill && trailing && node.sync_ops.is_some();
         let mut fire_time = first_fire_ns;
         for i in 0..fire_count {
             if i > 0 {
-                if let Some(r) = refill.as_ref() {
+                if sync_refill || sync_trailing {
+                    let _ = Self::align_node_sync_heads(id, node, SyncAlignSite::Refill);
+                } else if let Some(r) = refill.as_ref() {
                     let outcome = (r.drain)();
                     // The POP COUNT first, exactly as the live burst reads it,
                     // and the cause only where a zero pop leaves something to
@@ -8139,6 +8358,9 @@ impl Scheduler {
                 }
             }
             Self::fire_node_into(id, node, fire_time, global_level, step, sink);
+            if sync_refill || sync_trailing {
+                Self::mark_sync_heads_emitted(node);
+            }
             // The INTRA-STEP seam. Placed after the fire and its
             // bookkeeping, and BEFORE the `disabled` break, so a slot the
             // recording holds after the burst's LAST fire is still delivered —
@@ -8153,15 +8375,36 @@ impl Scheduler {
                 break;
             }
         }
+        if sync_refill && !node.disabled {
+            // Drain any trailing post-fire head fill recorded in this step
+            // (e.g. a faster partner filling a head after a tied fire, or a
+            // held/capped Sync set). Empty partner queues withhold silently
+            // under `empty_recorded = false`.
+            if Self::align_node_sync_heads(id, node, SyncAlignSite::Refill)
+                == AlignOutcome::Complete
+            {
+                node.sync_backlog_hint = true;
+                node.sync_counters
+                    .backlog_pending
+                    .store(true, Ordering::Release);
+            }
+        }
         // The recorded burst ended on a TRAILING REFILL: the live burst's
-        // refill popped one more frame after its last fire and the cap froze it
-        // unfired. Drive the hook once more so the same frame sits in the
-        // frozen slot, and set the backlog hint as the live burst does.
-        let trailing = std::mem::take(&mut node.replay_trailing_refill);
-        #[cfg(feature = "oracle-mutants")]
-        let trailing = trailing && !crate::replay_feed::mutants::trailing_refills_dropped();
+        // refill popped one more frame after its last fire and the cap or a
+        // pre-fire check froze it unfired. Drive the hook (or Sync refill
+        // align) once more so the same frame sits in the frozen slot, and set
+        // the backlog hint as the live burst does.
         if trailing && !node.disabled {
-            if let Some(r) = refill.as_ref() {
+            if sync_trailing {
+                if Self::align_node_sync_heads(id, node, SyncAlignSite::Refill)
+                    == AlignOutcome::Complete
+                {
+                    node.sync_backlog_hint = true;
+                    node.sync_counters
+                        .backlog_pending
+                        .store(true, Ordering::Release);
+                }
+            } else if let Some(r) = refill.as_ref() {
                 let outcome = (r.drain)();
                 // A trailing refill that finds nothing precedes no fire, so it
                 // is no input shortfall: the frame it would have frozen is the
@@ -9239,14 +9482,23 @@ impl Scheduler {
             }
         }
 
+        // The stop this fire made, if any: carried on its trace entry, which a
+        // recording ring follows with a NODE-STOP record. Set only on the arms
+        // below that see a stop, so a running node's fire leaves it `None`.
+        let mut stop = None;
         match result {
             Ok(()) => {
                 node.consecutive_panics = 0;
                 // A node that returned `NodeError::Fatal` this fire is stopped:
                 // this fire stays in the trace (it ran), and no later fire
-                // happens. One atomic load per fire; no allocation.
-                if !node.disabled && node.fatal_stop.load(Ordering::Acquire) {
-                    node.disabled = true;
+                // happens. A poisoned entry's first fire carries its stop and
+                // the node keeps firing. One atomic load per fire; no
+                // allocation.
+                if !node.disabled {
+                    let signal = node.stop_signal.load(Ordering::Acquire);
+                    if signal != 0 {
+                        stop = Self::observe_stop_signal(node, signal);
+                    }
                 }
             }
             Err(panic_info) => {
@@ -9278,6 +9530,7 @@ impl Scheduler {
                 // doc gets wrong when it says "at most once per node per run").
                 if node.consecutive_panics >= Self::MAX_CONSECUTIVE_PANICS && !node.disabled {
                     node.disabled = true;
+                    stop = Some(NodeStopCause::DisabledAfterPanics);
                     tracing::error!(
                         node_id = %id,
                         consecutive_panics = node.consecutive_panics,
@@ -9289,6 +9542,14 @@ impl Scheduler {
                     // replay firewall.
                     node.node_death
                         .record(id, node_death::NodeDeathCause::DisabledAfterPanics);
+                } else if !node.disabled {
+                    // A tick that panicked inside the runtime's tick callback
+                    // poisoned the node's entry, and the callback signalled it
+                    // before resuming the unwind.
+                    let signal = node.stop_signal.load(Ordering::Acquire);
+                    if signal != 0 {
+                        stop = Self::observe_stop_signal(node, signal);
+                    }
                 }
             }
         }
@@ -9333,7 +9594,27 @@ impl Scheduler {
             // EXCLUDED from `TraceEntry::PartialEq` (a data-frame annotation),
             // folded into the ring record by `push_fire` as the discard bit.
             discarded,
+            stop,
         });
+    }
+
+    /// The stop a fire carries when it reads a non-zero stop `signal` on a
+    /// node the scheduler has not disabled: a fatal code disables the node
+    /// and is this fire's stop; the poisoned code is this fire's stop the
+    /// first time a fire reads it, and the node keeps firing. `None` for a
+    /// poisoned entry a fire already carried, and for a code no stop has.
+    fn observe_stop_signal(node: &mut ScheduledNode, signal: u8) -> Option<NodeStopCause> {
+        match NodeStopCause::from_code(u64::from(signal)) {
+            Some(NodeStopCause::FatalError) => {
+                node.disabled = true;
+                Some(NodeStopCause::FatalError)
+            }
+            Some(NodeStopCause::EntryPoisoned) if !node.poison_recorded => {
+                node.poison_recorded = true;
+                Some(NodeStopCause::EntryPoisoned)
+            }
+            Some(NodeStopCause::EntryPoisoned | NodeStopCause::DisabledAfterPanics) | None => None,
+        }
     }
 
     // `check_sync` is GONE. It answered ONE question — "are all
@@ -10644,6 +10925,7 @@ mod tests {
                 global_level: GLOBAL_LEVEL,
                 duration_ns: 0,
                 discarded: false,
+                stop: None,
             },
             TraceEntry {
                 node_id: Arc::from("id1"),
@@ -10652,6 +10934,7 @@ mod tests {
                 global_level: GLOBAL_LEVEL,
                 duration_ns: 0,
                 discarded: false,
+                stop: None,
             },
         ];
         assert_eq!(
@@ -10874,6 +11157,229 @@ mod tests {
             "post-build set_trace_limit must equal the with_trace_limit builder"
         );
     }
+
+    /// The `graph run --trace-limit` default (`PRODUCTION_TRACE_LIMIT` in the
+    /// CLI engine, which this crate cannot name).
+    const GRAPH_RUN_DEFAULT_TRACE_LIMIT: usize = 100_000;
+
+    /// Adds Period(1ms) node `n` to a scheduler on a fresh virtual clock: it
+    /// fires once per `step(1ms)`, and its n-th fire (0-based) carries step n.
+    fn one_period_node(scheduler: &mut Scheduler) -> NodeHandle {
+        scheduler
+            .add_node(NodeConfig {
+                id: "n".to_string(),
+                policy: TriggerPolicy::Period {
+                    interval: Duration::from_millis(1),
+                    max_catchup: None,
+                },
+                callback: noop_callback(),
+            })
+            .unwrap()
+    }
+
+    /// With the `graph run` default cap set, the step path allocates nothing
+    /// once warm: not on the fires where an unreserved deque reallocates and
+    /// copies itself (the 65th, 129th, 257th, 513th, ..., 65,537th, growing
+    /// from 64 to 131,072 slots) and not when the ring wraps at the cap. The
+    /// same loop with no cap set is the positive control: it allocates, so
+    /// the thread-scoped counter does see this path.
+    #[test]
+    fn default_trace_cap_step_path_never_allocates_past_warmup() {
+        use crate::fire_tap::tests::ALLOCATIONS;
+        const WARM_FIRES: u64 = 64;
+        const MEASURED_FIRES: u64 = GRAPH_RUN_DEFAULT_TRACE_LIMIT as u64 + 5_000;
+        let measure = |cap: Option<usize>| {
+            let mut scheduler = Scheduler::with_virtual_clock(Arc::new(VirtualClock::new()));
+            if let Some(cap) = cap {
+                scheduler.set_trace_limit(cap);
+            }
+            let handle = one_period_node(&mut scheduler);
+            for _ in 0..WARM_FIRES {
+                scheduler.step(Duration::from_millis(1));
+            }
+            ALLOCATIONS.set(Some(0));
+            for _ in 0..MEASURED_FIRES {
+                scheduler.step(Duration::from_millis(1));
+            }
+            let allocations = ALLOCATIONS.replace(None).unwrap();
+            (allocations, scheduler, handle)
+        };
+
+        let (uncapped_allocations, ..) = measure(None);
+        assert!(
+            uncapped_allocations > 0,
+            "positive control: an unreserved trace must allocate as it grows"
+        );
+
+        let (allocations, mut scheduler, handle) = measure(Some(GRAPH_RUN_DEFAULT_TRACE_LIMIT));
+        assert_eq!(
+            allocations, 0,
+            "the step path allocated {allocations} times over {MEASURED_FIRES} fires with the \
+             default trace cap set"
+        );
+        let total = WARM_FIRES + MEASURED_FIRES;
+        assert_eq!(handle.fire_count(), total);
+        assert_eq!(scheduler.entries_appended(), total);
+        let trace = scheduler.trace();
+        assert_eq!(trace.len(), GRAPH_RUN_DEFAULT_TRACE_LIMIT);
+        assert_eq!(trace.first().map(|e| e.step), Some(5_064));
+        assert_eq!(trace.last().map(|e| e.step), Some(105_063));
+    }
+
+    /// The capped ring keeps the NEWEST entries and drops the oldest at the
+    /// cap, inside the storage reserved when the cap was set: the capacity
+    /// never moves while 20 fires pass through 8 slots. Lowering the cap
+    /// releases nothing; raising it on the wrapped ring reserves the new cap
+    /// on that call and keeps the entries in order. A cap of 0 reserves the
+    /// one slot its ring holds.
+    #[test]
+    fn capped_ring_keeps_newest_in_the_storage_reserved_at_the_cap() {
+        let steps_of = |s: &mut Scheduler| s.trace().iter().map(|e| e.step).collect::<Vec<u64>>();
+        let mut scheduler = Scheduler::with_virtual_clock(Arc::new(VirtualClock::new()));
+        scheduler.set_trace_limit(8);
+        let reserved = scheduler.trace.capacity();
+        assert!(
+            reserved >= 8,
+            "set_trace_limit(8) reserved {reserved} slots"
+        );
+        one_period_node(&mut scheduler);
+        for _ in 0..20 {
+            scheduler.step(Duration::from_millis(1));
+            assert_eq!(scheduler.trace.capacity(), reserved, "the ring grew");
+        }
+        assert_eq!(
+            steps_of(&mut scheduler),
+            vec![12, 13, 14, 15, 16, 17, 18, 19]
+        );
+        assert_eq!(scheduler.entries_appended(), 20);
+
+        scheduler.set_trace_limit(4);
+        assert_eq!(scheduler.trace.capacity(), reserved, "lowering the cap");
+
+        scheduler.set_trace_limit(32);
+        let raised = scheduler.trace.capacity();
+        assert!(raised >= 32, "set_trace_limit(32) reserved {raised} slots");
+        assert_eq!(
+            steps_of(&mut scheduler),
+            vec![12, 13, 14, 15, 16, 17, 18, 19]
+        );
+        for _ in 0..4 {
+            scheduler.step(Duration::from_millis(1));
+            assert_eq!(scheduler.trace.capacity(), raised, "the raised ring grew");
+        }
+        assert_eq!(
+            steps_of(&mut scheduler),
+            vec![12, 13, 14, 15, 16, 17, 18, 19, 20, 21, 22, 23]
+        );
+
+        let mut built =
+            Scheduler::with_virtual_clock(Arc::new(VirtualClock::new())).with_trace_limit(8);
+        assert!(built.trace.capacity() >= 8, "with_trace_limit reserves too");
+
+        built = Scheduler::with_virtual_clock(Arc::new(VirtualClock::new()));
+        built.set_trace_limit(0);
+        let zero = built.trace.capacity();
+        assert!(zero >= 1, "set_trace_limit(0) reserved {zero} slots");
+        one_period_node(&mut built);
+        for _ in 0..3 {
+            built.step(Duration::from_millis(1));
+            assert_eq!(built.trace.capacity(), zero, "the zero-cap ring grew");
+        }
+        assert_eq!(steps_of(&mut built), vec![2]);
+    }
+
+    /// Two capped runs of the same graph give identical traces, holding the
+    /// newest `cap` fires in fire order (hand-derived below: on step n the
+    /// virtual clock reads n+1 ms, so `fast` fires every step and `slow` on
+    /// steps 2, 5, ..., 29), and both equal the tail of an uncapped run.
+    #[test]
+    fn capped_trace_is_identical_across_runs_and_equals_the_uncapped_tail() {
+        const CAP: usize = 8;
+        let run = |cap: Option<usize>| {
+            let mut s = Scheduler::with_virtual_clock(Arc::new(VirtualClock::new()));
+            if let Some(cap) = cap {
+                s.set_trace_limit(cap);
+            }
+            add_period(&mut s, "fast", Duration::from_millis(1));
+            add_period(&mut s, "slow", Duration::from_millis(3));
+            for _ in 0..30 {
+                s.step(Duration::from_millis(1));
+            }
+            s.trace().to_vec()
+        };
+        let first = run(Some(CAP));
+        let second = run(Some(CAP));
+        let uncapped = run(None);
+        let fires: Vec<(&str, u64)> = first.iter().map(|e| (&*e.node_id, e.step)).collect();
+        assert_eq!(
+            fires,
+            vec![
+                ("fast", 24),
+                ("fast", 25),
+                ("fast", 26),
+                ("slow", 26),
+                ("fast", 27),
+                ("fast", 28),
+                ("fast", 29),
+                ("slow", 29),
+            ]
+        );
+        assert_eq!(first, second, "two capped runs must be identical");
+        assert_eq!(uncapped.len(), 40, "30 fast fires + 10 slow fires");
+        assert_eq!(first.as_slice(), &uncapped[uncapped.len() - CAP..]);
+    }
+
+    /// A cap whose storage cannot be reserved (the saturated `usize::MAX` a
+    /// caller can compute) logs exactly one warning with the cap and the
+    /// entry size, does not panic, and still applies the cap; the trace
+    /// keeps recording. A later, reservable cap reserves the difference
+    /// even while the deque has spare capacity.
+    #[test]
+    #[tracing_test::traced_test]
+    fn unreservable_trace_cap_warns_and_still_records() {
+        let steps_of = |s: &mut Scheduler| s.trace().iter().map(|e| e.step).collect::<Vec<u64>>();
+        let mut scheduler = Scheduler::with_virtual_clock(Arc::new(VirtualClock::new()));
+        scheduler.set_trace_limit(usize::MAX);
+        let limit_field = format!("trace_limit={}", usize::MAX);
+        let entry_field = format!("entry_bytes={}", std::mem::size_of::<TraceEntry>());
+        logs_assert(|lines: &[&str]| {
+            let warned: Vec<&&str> = lines
+                .iter()
+                .filter(|l| l.contains("fire trace cap could not be reserved up front"))
+                .collect();
+            match warned.as_slice() {
+                [line]
+                    if crate::testing::line_level(line) == Some("WARN")
+                        && line.contains(&limit_field)
+                        && line.contains(&entry_field) =>
+                {
+                    Ok(())
+                }
+                other => Err(format!(
+                    "expected one warning with both fields, got {other:?}"
+                )),
+            }
+        });
+        assert_eq!(scheduler.max_trace_entries, Some(usize::MAX));
+        one_period_node(&mut scheduler);
+        for _ in 0..5 {
+            scheduler.step(Duration::from_millis(1));
+        }
+        assert_eq!(steps_of(&mut scheduler), vec![0, 1, 2, 3, 4]);
+
+        scheduler.set_trace_limit(16);
+        let reserved = scheduler.trace.capacity();
+        assert!(
+            reserved >= 16,
+            "set_trace_limit(16) reserved {reserved} slots"
+        );
+        for _ in 0..15 {
+            scheduler.step(Duration::from_millis(1));
+            assert_eq!(scheduler.trace.capacity(), reserved, "the ring grew");
+        }
+        assert_eq!(steps_of(&mut scheduler), (4..20).collect::<Vec<u64>>());
+    }
+
     /// The COLLECT mirror's Period catch-up
     /// burst must stop at the panic circuit breaker too.
     ///
@@ -10966,17 +11472,27 @@ mod tests {
         );
     }
 
-    /// A Period node with the fatal-stop flag installed, whose callback counts
-    /// its calls and sets the flag on every call (the runtime's callback sets it
-    /// when the tick returned `NodeError::Fatal`).
+    /// A Period node with the stop signal installed, whose callback counts its
+    /// calls and stores the fatal code on every call (the runtime's callback
+    /// stores it when the tick returned `NodeError::Fatal`).
     fn add_fatal_period(
         scheduler: &mut Scheduler,
         id: &str,
         sets_flag: Arc<std::sync::atomic::AtomicBool>,
-    ) -> (Arc<AtomicU64>, Arc<std::sync::atomic::AtomicBool>) {
+    ) -> (Arc<AtomicU64>, Arc<std::sync::atomic::AtomicU8>) {
+        add_signalling_period(scheduler, id, sets_flag, NodeStopCause::FatalError)
+    }
+
+    /// [`add_fatal_period`] storing `cause`'s code instead.
+    fn add_signalling_period(
+        scheduler: &mut Scheduler,
+        id: &str,
+        sets_flag: Arc<std::sync::atomic::AtomicBool>,
+        cause: NodeStopCause,
+    ) -> (Arc<AtomicU64>, Arc<std::sync::atomic::AtomicU8>) {
         let calls = Arc::new(AtomicU64::new(0));
         let calls_cb = Arc::clone(&calls);
-        let flag = Arc::new(std::sync::atomic::AtomicBool::new(false));
+        let flag = Arc::new(std::sync::atomic::AtomicU8::new(0));
         let flag_cb = Arc::clone(&flag);
         scheduler
             .add_node(NodeConfig {
@@ -10988,13 +11504,13 @@ mod tests {
                 callback: Box::new(move || {
                     calls_cb.fetch_add(1, Ordering::Relaxed);
                     if sets_flag.load(Ordering::Relaxed) {
-                        flag_cb.store(true, Ordering::Release);
+                        flag_cb.store(cause.code(), Ordering::Release);
                     }
                 }),
             })
             .unwrap();
         scheduler
-            .set_node_fatal_stop(id, Arc::clone(&flag))
+            .set_node_stop_signal(id, Arc::clone(&flag))
             .expect("known node");
         (calls, flag)
     }
@@ -11110,10 +11626,150 @@ mod tests {
         }
     }
 
-    /// `reset_node` lifts a fatal stop: the flag is cleared, so a later fire
+    /// One Period burst of `fires` hand-built fires of `id` into a fresh
+    /// collect sink, every fire at a 10 ms interval.
+    fn burst_into_sink(scheduler: &mut Scheduler, id: &str, fires: u32) -> Vec<TraceEntry> {
+        const INTERVAL_NS: u64 = 10_000_000;
+        let mut sink: Vec<TraceEntry> = Vec::new();
+        let node = scheduler.nodes.get_mut(id).expect("node present");
+        Scheduler::tick_node_into(
+            id,
+            node,
+            FireKind::Period {
+                first_fire_ns: INTERVAL_NS,
+                fire_count: fires,
+                interval_ns: INTERVAL_NS,
+                current_time_ns: INTERVAL_NS * u64::from(fires),
+            },
+            0,
+            0,
+            &mut sink,
+        );
+        sink
+    }
+
+    /// Each entry's stop, in fire order.
+    fn stops(sink: &[TraceEntry]) -> Vec<Option<NodeStopCause>> {
+        sink.iter().map(|e| e.stop).collect()
+    }
+
+    /// The stop a trace entry carries fits the padding after `discarded`:
+    /// the entry every fire builds and the in-memory trace holds stays 56
+    /// bytes on a 64-bit target.
+    #[cfg(target_pointer_width = "64")]
+    #[test]
+    fn the_stop_fits_the_trace_entry_padding() {
+        assert_eq!(std::mem::size_of::<Option<NodeStopCause>>(), 1);
+        assert_eq!(std::mem::size_of::<TraceEntry>(), 56);
+    }
+
+    /// The fire whose tick stored the fatal code carries the fatal stop, and
+    /// it is the burst's only fire.
+    #[test]
+    fn the_fatal_fire_carries_the_fatal_stop() {
+        let mut scheduler = Scheduler::with_virtual_clock(Arc::new(VirtualClock::new()));
+        let always = Arc::new(std::sync::atomic::AtomicBool::new(true));
+        add_fatal_period(&mut scheduler, "fatal", always);
+        let sink = burst_into_sink(&mut scheduler, "fatal", 4);
+        assert_eq!(stops(&sink), vec![Some(NodeStopCause::FatalError)]);
+    }
+
+    /// A poisoned entry's signal stops the node at the first fire that reads
+    /// it, and only that fire carries the stop: the node keeps firing, so a
+    /// burst of three runs three times and stays enabled.
+    #[test]
+    fn a_poisoned_signal_marks_only_the_first_fire_that_reads_it() {
+        let mut scheduler = Scheduler::with_virtual_clock(Arc::new(VirtualClock::new()));
+        let always = Arc::new(std::sync::atomic::AtomicBool::new(true));
+        let (calls, _signal) = add_signalling_period(
+            &mut scheduler,
+            "poisoned",
+            always,
+            NodeStopCause::EntryPoisoned,
+        );
+        let sink = burst_into_sink(&mut scheduler, "poisoned", 3);
+        assert_eq!(calls.load(Ordering::Relaxed), 3, "the node keeps firing");
+        assert_eq!(
+            stops(&sink),
+            vec![Some(NodeStopCause::EntryPoisoned), None, None]
+        );
+        assert!(!scheduler.nodes["poisoned"].disabled);
+        // A later burst reads the same signal and carries nothing.
+        let later = burst_into_sink(&mut scheduler, "poisoned", 2);
+        assert_eq!(stops(&later), vec![None, None]);
+    }
+
+    /// A tick that panicked after its callback signalled the poisoned entry
+    /// (the runtime's panic arm) carries the stop on that panicking fire; the
+    /// panic counts once and the node stays enabled.
+    #[test]
+    fn a_panicking_fire_that_signalled_its_poisoned_entry_carries_the_stop() {
+        let mut scheduler = Scheduler::with_virtual_clock(Arc::new(VirtualClock::new()));
+        let signal = Arc::new(std::sync::atomic::AtomicU8::new(0));
+        let signal_cb = Arc::clone(&signal);
+        scheduler
+            .add_node(NodeConfig {
+                id: "panicker".to_string(),
+                policy: TriggerPolicy::Period {
+                    interval: Duration::from_millis(10),
+                    max_catchup: None,
+                },
+                callback: Box::new(move || {
+                    signal_cb.store(NodeStopCause::EntryPoisoned.code(), Ordering::Release);
+                    panic!("intentional test panic");
+                }),
+            })
+            .unwrap();
+        scheduler
+            .set_node_stop_signal("panicker", Arc::clone(&signal))
+            .expect("known node");
+        let sink = burst_into_sink(&mut scheduler, "panicker", 1);
+        assert_eq!(stops(&sink), vec![Some(NodeStopCause::EntryPoisoned)]);
+        let node = &scheduler.nodes["panicker"];
+        assert_eq!(node.consecutive_panics, 1);
+        assert!(!node.disabled);
+    }
+
+    /// The fire that opens the consecutive-panic breaker carries the
+    /// breaker's stop; the two panics before it carry none.
+    #[test]
+    fn the_fire_that_opens_the_panic_breaker_carries_its_stop() {
+        let mut scheduler = Scheduler::with_virtual_clock(Arc::new(VirtualClock::new()));
+        scheduler
+            .add_node(NodeConfig {
+                id: "panicker".to_string(),
+                policy: TriggerPolicy::Period {
+                    interval: Duration::from_millis(10),
+                    max_catchup: None,
+                },
+                callback: Box::new(|| panic!("intentional test panic")),
+            })
+            .unwrap();
+        let sink = burst_into_sink(&mut scheduler, "panicker", 10);
+        assert_eq!(
+            stops(&sink),
+            vec![None, None, Some(NodeStopCause::DisabledAfterPanics)]
+        );
+        assert!(scheduler.nodes["panicker"].disabled);
+    }
+
+    /// A stop signal that holds no cause's code stops nothing: a node whose
+    /// signal holds an unknown value fires on and carries no stop.
+    #[test]
+    fn a_signal_with_no_causes_code_stops_nothing() {
+        let mut scheduler = Scheduler::with_virtual_clock(Arc::new(VirtualClock::new()));
+        let never = Arc::new(std::sync::atomic::AtomicBool::new(false));
+        let (_calls, signal) = add_fatal_period(&mut scheduler, "odd", never);
+        signal.store(9, Ordering::Release);
+        let sink = burst_into_sink(&mut scheduler, "odd", 2);
+        assert_eq!(stops(&sink), vec![None, None]);
+        assert!(!scheduler.nodes["odd"].disabled);
+    }
+
+    /// `reset_node` lifts a fatal stop: the signal is cleared, so a later fire
     /// whose tick does not set it again leaves the node enabled.
     #[test]
-    fn reset_node_clears_the_fatal_stop_flag() {
+    fn reset_node_clears_the_fatal_stop_signal() {
         let mut scheduler = Scheduler::with_virtual_clock(Arc::new(VirtualClock::new()));
         let sets = Arc::new(std::sync::atomic::AtomicBool::new(true));
         let (calls, flag) = add_fatal_period(&mut scheduler, "fatal", Arc::clone(&sets));
@@ -11143,7 +11799,7 @@ mod tests {
         // The tick is healthy from now on; the reset must not leave the flag latched.
         sets.store(false, Ordering::Relaxed);
         scheduler.reset_node("fatal").expect("known node");
-        assert!(!flag.load(Ordering::Acquire), "reset cleared the flag");
+        assert_eq!(flag.load(Ordering::Acquire), 0, "reset cleared the signal");
         assert!(!scheduler.nodes["fatal"].disabled);
         fire(&mut scheduler);
         assert_eq!(calls.load(Ordering::Relaxed), 2);
@@ -11153,12 +11809,26 @@ mod tests {
         );
     }
 
+    /// A reset re-arms the stop: a fatal return after `reset_node` carries a
+    /// second fatal stop.
+    #[test]
+    fn a_fatal_return_after_a_reset_carries_a_second_stop() {
+        let mut scheduler = Scheduler::with_virtual_clock(Arc::new(VirtualClock::new()));
+        let always = Arc::new(std::sync::atomic::AtomicBool::new(true));
+        add_fatal_period(&mut scheduler, "fatal", always);
+        let first = burst_into_sink(&mut scheduler, "fatal", 1);
+        assert_eq!(stops(&first), vec![Some(NodeStopCause::FatalError)]);
+        scheduler.reset_node("fatal").expect("known node");
+        let second = burst_into_sink(&mut scheduler, "fatal", 1);
+        assert_eq!(stops(&second), vec![Some(NodeStopCause::FatalError)]);
+    }
+
     /// An unknown node id is a wiring desync: `NodeNotFound` naming the id.
     #[test]
-    fn set_node_fatal_stop_on_an_unknown_node_is_node_not_found() {
+    fn set_node_stop_signal_on_an_unknown_node_is_node_not_found() {
         let mut scheduler = Scheduler::new();
         let err = scheduler
-            .set_node_fatal_stop("nope", Arc::new(std::sync::atomic::AtomicBool::new(false)))
+            .set_node_stop_signal("nope", Arc::new(std::sync::atomic::AtomicU8::new(0)))
             .expect_err("no such node");
         assert!(
             matches!(&err, TransportError::NodeNotFound { node_id } if node_id == "nope"),
@@ -11376,12 +12046,21 @@ mod tests {
         add_data(&mut s, "sink");
         add_data(&mut s, "bare");
         add_period(&mut s, "tick", Duration::from_millis(1));
+        add_data(&mut s, "held");
         s.set_trigger_refill("sink", "inp", RefillOutcome::empty_queue)
+            .unwrap();
+        s.set_trigger_refill("held", "inp", RefillOutcome::empty_queue)
             .unwrap();
         let plan = |fires: u32| {
             [
                 ReplayFire {
                     node_id: "sink",
+                    first_fire_ns: 1_000_000,
+                    fire_count: fires,
+                    interval_ns: 0,
+                },
+                ReplayFire {
+                    node_id: "held",
                     first_fire_ns: 1_000_000,
                     fire_count: fires,
                     interval_ns: 0,
@@ -11420,6 +12099,86 @@ mod tests {
         // At the cap it is accepted.
         s.set_replay_fire_plan(0, &plan(cap)).unwrap();
         s.set_replay_trailing_refills(0, &["sink"]).unwrap();
+        // Below the cap, a node a fed `block` edge holds is refused until it
+        // is marked and accepted after; the unmarked `sink` stays refused.
+        s.set_replay_fire_plan(0, &plan(3)).unwrap();
+        let err = s.set_replay_trailing_refills(0, &["held"]).unwrap_err();
+        assert_eq!(
+            err.to_string(),
+            "Graph validation error: replay fire plan (step 0): node 'held' cannot carry a \
+             trailing refill: it fires 3 times, not the cap of 64, and has no pre-fire check"
+        );
+        s.mark_held_by_bag_fed_block_edge("held").unwrap();
+        s.set_replay_trailing_refills(0, &["held"]).unwrap();
+        let err = s.set_replay_trailing_refills(0, &["sink"]).unwrap_err();
+        assert!(err.to_string().contains("not the cap"), "{err}");
+        // The mark gives no refill hook: a marked Period node and a marked
+        // Data node with no hook are still refused.
+        for id in ["tick", "bare"] {
+            s.mark_held_by_bag_fed_block_edge(id).unwrap();
+            let err = s.set_replay_trailing_refills(0, &[id]).unwrap_err();
+            assert!(err.to_string().contains("refill hook"), "{id}: {err}");
+        }
+        // An unknown node cannot be marked.
+        assert!(matches!(
+            s.mark_held_by_bag_fed_block_edge("ghost"),
+            Err(TransportError::NodeNotFound { .. })
+        ));
+    }
+
+    /// A marked node below the cap DRIVES its trailing refill: three planned
+    /// fires ask the hook twice between fires, and a step planned with a
+    /// trailing refill once more after the last, the frame the next step's
+    /// first fire serves. The mark alone, with no trailing refill planned,
+    /// adds no call and defers no fire.
+    #[test]
+    fn a_marked_node_below_the_cap_drives_its_trailing_refill() {
+        for (marked, trailing, want) in [(false, false, 2), (true, false, 2), (true, true, 3)] {
+            let mut replay =
+                Scheduler::with_virtual_clock(Arc::new(crate::clock::VirtualClock::new()));
+            add_data(&mut replay, "relay");
+            let calls = Arc::new(AtomicU64::new(0));
+            let calls_hook = Arc::clone(&calls);
+            replay
+                .set_trigger_refill("relay", "inp", move || {
+                    calls_hook.fetch_add(1, Ordering::Relaxed);
+                    RefillOutcome::drained(1, Some(7), false)
+                })
+                .unwrap();
+            replay
+                .set_replay_fire_plan(
+                    0,
+                    &[ReplayFire {
+                        node_id: "relay",
+                        first_fire_ns: 1_000_000,
+                        fire_count: 3,
+                        interval_ns: 0,
+                    }],
+                )
+                .unwrap();
+            if marked {
+                replay.mark_held_by_bag_fed_block_edge("relay").unwrap();
+            }
+            if trailing {
+                replay.set_replay_trailing_refills(0, &["relay"]).unwrap();
+            }
+            replay.step(Duration::from_millis(10));
+            assert_eq!(
+                calls.load(Ordering::Relaxed),
+                want,
+                "marked={marked} trailing={trailing}: the hook is asked between fires, and \
+                 once more after the last on a step planned with a trailing refill"
+            );
+            assert_eq!(replay.replay_refill_shortfalls("relay"), Some(0));
+            assert_eq!(
+                replay
+                    .nodes
+                    .get("relay")
+                    .map(|n| n.fire_count.load(Ordering::Relaxed)),
+                Some(3),
+                "marked={marked} trailing={trailing}: every planned fire ran"
+            );
+        }
     }
 
     fn add_external(scheduler: &mut Scheduler, id: &str, fires: &Arc<AtomicU64>) {
@@ -11969,6 +12728,551 @@ mod align_driver_tests {
         );
     }
 
+    /// A planned per-set `Sync` burst with `sync_replay_refill` enabled marks
+    /// each fire's heads emitted, aligns between Fire 0 and Fire 1, and runs
+    /// one trailing refill align after the last fire; a disabled/panicked node
+    /// skips the trailing refill, and an unarmed node (`sync_replay_refill ==
+    /// false`) runs no refill passes at all.
+    #[test]
+    fn replay_burst_with_sync_replay_refill_aligns_between_and_after_fires() {
+        // Happy path: 2-fire planned burst with a trailing partner frame (a has
+        // 3 frames, b has 2). Boundary fills (a0, b0), Fire 0 fires and emits
+        // heads, Refill fills (a1, b1), Fire 1 fires and emits heads, trailing
+        // Refill fills a2 while b is empty.
+        let events: Arc<Mutex<Vec<String>>> = Arc::new(Mutex::new(Vec::new()));
+        let mut inputs = IndexMap::new();
+        inputs.insert(
+            "a".to_string(),
+            FakeInput::with(&[1_000_000, 2_000_000, 3_000_000]),
+        );
+        inputs.insert("b".to_string(), FakeInput::with(&[1_000_000, 2_000_000]));
+        let transport = Arc::new(Mutex::new(FakeTransport {
+            inputs,
+            fail_head_ops_for: None,
+            fail_all_head_ops: false,
+            fail_only_kinds: Vec::new(),
+            ops_run: 0,
+            descent_ops: 0,
+        }));
+
+        let mut scheduler = Scheduler::with_virtual_clock(Arc::new(VirtualClock::new()));
+        let ev_cb = Arc::clone(&events);
+        scheduler
+            .add_node(NodeConfig {
+                id: "fuse".to_string(),
+                policy: TriggerPolicy::Sync {
+                    inputs: vec!["a".to_string(), "b".to_string()],
+                    window: Some(Duration::from_millis(50)),
+                },
+                callback: Box::new(move || {
+                    ev_cb.lock().expect("events").push("fire".to_string());
+                }),
+            })
+            .expect("add sync node");
+        let ops_t = Arc::clone(&transport);
+        let ev_ops = Arc::clone(&events);
+        scheduler
+            .set_sync_ops(
+                "fuse",
+                &["a".to_string(), "b".to_string()],
+                move |input, op| {
+                    if matches!(op, SyncHeadOp::FillRefill) {
+                        ev_ops
+                            .lock()
+                            .expect("events")
+                            .push(format!("refill:{input}"));
+                    }
+                    ops_t.lock().expect("transport").run(input, op)
+                },
+            )
+            .expect("install sync ops");
+
+        scheduler.set_sync_replay_refill("fuse", true);
+        scheduler
+            .set_replay_fire_plan(
+                0,
+                &[ReplayFire {
+                    node_id: "fuse",
+                    first_fire_ns: 1_000_000,
+                    fire_count: 2,
+                    interval_ns: 0,
+                }],
+            )
+            .expect("install plan");
+        let _ = scheduler.align_sync_heads("fuse", SyncAlignSite::Boundary);
+        scheduler.step_ms(1);
+
+        assert_eq!(
+            *events.lock().expect("events"),
+            vec!["fire", "refill:a", "refill:b", "fire", "refill:a", "refill:b",],
+            "sync_replay_refill must align between Fire 0 and Fire 1 and once after Fire 1"
+        );
+        // Trailing refill popped a2 while b had nothing left (incomplete set).
+        assert!(
+            !scheduler.nodes["fuse"]
+                .sync_counters
+                .backlog_pending
+                .load(Ordering::Acquire),
+            "incomplete armed trailing refill leaves backlog_pending false"
+        );
+        let t = transport.lock().expect("transport");
+        assert!(
+            t.inputs["a"].queue.is_empty(),
+            "a2 consumed by trailing refill"
+        );
+        assert!(t.inputs["b"].queue.is_empty(), "b drained cleanly");
+        drop(t);
+
+        // Armed sync_replay_refill with a complete trailing set raises
+        // backlog_pending, and clears it on the next step when the final
+        // refill comes back incomplete.
+        let mut bl_inputs = IndexMap::new();
+        bl_inputs.insert(
+            "a".to_string(),
+            FakeInput::with(&[1_000_000, 2_000_000, 3_000_000]),
+        );
+        bl_inputs.insert(
+            "b".to_string(),
+            FakeInput::with(&[1_000_000, 2_000_000, 3_000_000]),
+        );
+        let bl_transport = Arc::new(Mutex::new(FakeTransport {
+            inputs: bl_inputs,
+            fail_head_ops_for: None,
+            fail_all_head_ops: false,
+            fail_only_kinds: Vec::new(),
+            ops_run: 0,
+            descent_ops: 0,
+        }));
+        let mut bl_sched = Scheduler::with_virtual_clock(Arc::new(VirtualClock::new()));
+        bl_sched
+            .add_node(NodeConfig {
+                id: "fuse".to_string(),
+                policy: TriggerPolicy::Sync {
+                    inputs: vec!["a".to_string(), "b".to_string()],
+                    window: Some(Duration::from_millis(50)),
+                },
+                callback: Box::new(|| {}),
+            })
+            .expect("add sync node");
+        let bl_ops_t = Arc::clone(&bl_transport);
+        bl_sched
+            .set_sync_ops(
+                "fuse",
+                &["a".to_string(), "b".to_string()],
+                move |inp, op| bl_ops_t.lock().expect("transport").run(inp, op),
+            )
+            .expect("install sync ops");
+        bl_sched.set_sync_replay_refill("fuse", true);
+        bl_sched
+            .set_replay_fire_plan(
+                0,
+                &[ReplayFire {
+                    node_id: "fuse",
+                    first_fire_ns: 1_000_000,
+                    fire_count: 2,
+                    interval_ns: 0,
+                }],
+            )
+            .expect("install step 0 plan");
+        let _ = bl_sched.align_sync_heads("fuse", SyncAlignSite::Boundary);
+        bl_sched.step_ms(1);
+        assert!(
+            bl_sched.nodes["fuse"]
+                .sync_counters
+                .backlog_pending
+                .load(Ordering::Acquire),
+            "complete armed trailing refill must raise backlog_pending"
+        );
+        bl_sched
+            .set_replay_fire_plan(
+                1,
+                &[ReplayFire {
+                    node_id: "fuse",
+                    first_fire_ns: 2_000_000,
+                    fire_count: 1,
+                    interval_ns: 0,
+                }],
+            )
+            .expect("install step 1 plan");
+        let _ = bl_sched.align_sync_heads("fuse", SyncAlignSite::Boundary);
+        bl_sched.step_ms(1);
+        assert!(
+            !bl_sched.nodes["fuse"]
+                .sync_counters
+                .backlog_pending
+                .load(Ordering::Acquire),
+            "incomplete armed trailing refill after firing waiting set clears backlog_pending"
+        );
+
+        // Edge: disabled node (fatal stop on Fire 0) breaks out and skips both
+        // Fire 1 and the trailing refill.
+        let stop_events: Arc<Mutex<Vec<String>>> = Arc::new(Mutex::new(Vec::new()));
+        let mut p_inputs = IndexMap::new();
+        p_inputs.insert("a".to_string(), FakeInput::with(&[1_000_000, 2_000_000]));
+        p_inputs.insert("b".to_string(), FakeInput::with(&[1_000_000, 2_000_000]));
+        let p_transport = Arc::new(Mutex::new(FakeTransport {
+            inputs: p_inputs,
+            fail_head_ops_for: None,
+            fail_all_head_ops: false,
+            fail_only_kinds: Vec::new(),
+            ops_run: 0,
+            descent_ops: 0,
+        }));
+        let mut p_sched = Scheduler::with_virtual_clock(Arc::new(VirtualClock::new()));
+        let stop_flag = Arc::new(std::sync::atomic::AtomicU8::new(0));
+        let stop_flag_cb = Arc::clone(&stop_flag);
+        let pev_cb = Arc::clone(&stop_events);
+        p_sched
+            .add_node(NodeConfig {
+                id: "fuse".to_string(),
+                policy: TriggerPolicy::Sync {
+                    inputs: vec!["a".to_string(), "b".to_string()],
+                    window: Some(Duration::from_millis(50)),
+                },
+                callback: Box::new(move || {
+                    pev_cb
+                        .lock()
+                        .expect("events")
+                        .push("fatal_fire".to_string());
+                    stop_flag_cb.store(NodeStopCause::FatalError.code(), Ordering::Release);
+                }),
+            })
+            .expect("add sync node");
+        p_sched
+            .set_node_stop_signal("fuse", stop_flag)
+            .expect("set stop signal");
+        let pops_t = Arc::clone(&p_transport);
+        let pev_ops = Arc::clone(&stop_events);
+        p_sched
+            .set_sync_ops(
+                "fuse",
+                &["a".to_string(), "b".to_string()],
+                move |input, op| {
+                    if matches!(op, SyncHeadOp::FillRefill) {
+                        pev_ops
+                            .lock()
+                            .expect("events")
+                            .push(format!("refill:{input}"));
+                    }
+                    pops_t.lock().expect("transport").run(input, op)
+                },
+            )
+            .expect("install sync ops");
+        p_sched.set_sync_replay_refill("fuse", true);
+        p_sched
+            .set_replay_fire_plan(
+                0,
+                &[ReplayFire {
+                    node_id: "fuse",
+                    first_fire_ns: 1_000_000,
+                    fire_count: 2,
+                    interval_ns: 0,
+                }],
+            )
+            .expect("install plan");
+        let _ = p_sched.align_sync_heads("fuse", SyncAlignSite::Boundary);
+        p_sched.step_ms(1);
+
+        assert_eq!(
+            *stop_events.lock().expect("events"),
+            vec!["fatal_fire"],
+            "a disabled node must skip both subsequent fires and the trailing refill"
+        );
+        // Control: unarmed node (sync_replay_refill = false) performs zero refills.
+        let mut c_sched = Scheduler::with_virtual_clock(Arc::new(VirtualClock::new()));
+        let c_refills = Arc::new(AtomicU64::new(0));
+        c_sched
+            .add_node(NodeConfig {
+                id: "fuse".to_string(),
+                policy: TriggerPolicy::Sync {
+                    inputs: vec!["a".to_string(), "b".to_string()],
+                    window: Some(Duration::from_millis(50)),
+                },
+                callback: Box::new(|| {}),
+            })
+            .expect("add sync node");
+        let c_refills_ops = Arc::clone(&c_refills);
+        c_sched
+            .set_sync_ops("fuse", &["a".to_string(), "b".to_string()], move |_, op| {
+                if matches!(op, SyncHeadOp::FillRefill) {
+                    c_refills_ops.fetch_add(1, Ordering::Relaxed);
+                }
+                SyncOpAnswer::Nothing
+            })
+            .expect("install sync ops");
+        c_sched
+            .set_replay_fire_plan(
+                0,
+                &[ReplayFire {
+                    node_id: "fuse",
+                    first_fire_ns: 1_000_000,
+                    fire_count: 2,
+                    interval_ns: 0,
+                }],
+            )
+            .expect("install plan");
+        c_sched.step_ms(1);
+        assert_eq!(c_refills.load(Ordering::Relaxed), 0);
+    }
+
+    /// `set_replay_trailing_refills` and `has_sync_ops` on `Sync` nodes:
+    /// refused without `sync_ops` or below the cap without a pre-fire check or
+    /// bag-fed mark; accepted at the cap, with a pre-fire check, or after
+    /// `mark_held_by_bag_fed_block_edge`.
+    #[test]
+    fn sync_trailing_refill_refusal_and_acceptance_rules() {
+        let cap = DATA_PENDING_CARRY_CLAMP as u32;
+        let mut s = Scheduler::with_virtual_clock(Arc::new(VirtualClock::new()));
+        let add_sync = |s: &mut Scheduler, id: &str, with_ops: bool| {
+            s.add_node(NodeConfig {
+                id: id.to_string(),
+                policy: TriggerPolicy::Sync {
+                    inputs: vec!["a".to_string(), "b".to_string()],
+                    window: Some(Duration::from_millis(50)),
+                },
+                callback: Box::new(|| {}),
+            })
+            .expect("add sync node");
+            if with_ops {
+                s.set_sync_ops(id, &["a".to_string(), "b".to_string()], |_, _| {
+                    SyncOpAnswer::Nothing
+                })
+                .expect("install sync ops");
+            }
+        };
+        add_sync(&mut s, "legacy", false);
+        add_sync(&mut s, "fuse", true);
+        add_sync(&mut s, "held_check", true);
+        add_sync(&mut s, "held_mark", true);
+        s.set_pre_fire_check("held_check", |_| false)
+            .expect("install pre-fire check");
+
+        assert!(!s.has_sync_ops("ghost"));
+        assert!(!s.has_sync_ops("legacy"));
+        assert!(s.has_sync_ops("fuse"));
+
+        let plan = |fires: u32| {
+            [
+                ReplayFire {
+                    node_id: "legacy",
+                    first_fire_ns: 1_000_000,
+                    fire_count: cap,
+                    interval_ns: 0,
+                },
+                ReplayFire {
+                    node_id: "fuse",
+                    first_fire_ns: 1_000_000,
+                    fire_count: fires,
+                    interval_ns: 0,
+                },
+                ReplayFire {
+                    node_id: "held_check",
+                    first_fire_ns: 1_000_000,
+                    fire_count: fires,
+                    interval_ns: 0,
+                },
+                ReplayFire {
+                    node_id: "held_mark",
+                    first_fire_ns: 1_000_000,
+                    fire_count: fires,
+                    interval_ns: 0,
+                },
+            ]
+        };
+        // Legacy Sync node without sync_ops is refused even at cap.
+        s.set_replay_fire_plan(0, &plan(1)).unwrap();
+        let err = s.set_replay_trailing_refills(0, &["legacy"]).unwrap_err();
+        assert!(err.to_string().contains("refill hook"), "{err}");
+        // Below cap without pre-fire check or bag-fed mark is refused.
+        let err = s.set_replay_trailing_refills(0, &["fuse"]).unwrap_err();
+        assert!(err.to_string().contains("not the cap"), "{err}");
+        let err = s
+            .set_replay_trailing_refills(0, &["held_mark"])
+            .unwrap_err();
+        assert!(err.to_string().contains("not the cap"), "{err}");
+        // Below cap with pre-fire check is accepted.
+        s.set_replay_trailing_refills(0, &["held_check"]).unwrap();
+        // Below cap after mark_held_by_bag_fed_block_edge is accepted; unmarked stays refused.
+        s.mark_held_by_bag_fed_block_edge("held_mark").unwrap();
+        s.set_replay_trailing_refills(0, &["held_mark"]).unwrap();
+        let err = s.set_replay_trailing_refills(0, &["fuse"]).unwrap_err();
+        assert!(err.to_string().contains("not the cap"), "{err}");
+        // At cap is accepted without pre-fire check or mark.
+        s.set_replay_fire_plan(0, &plan(cap)).unwrap();
+        s.set_replay_trailing_refills(0, &["fuse"]).unwrap();
+    }
+
+    /// A planned per-set `Sync` burst marked with `set_replay_trailing_refills`
+    /// drives `SyncAlignSite::Refill` between fires and once after the last
+    /// fire, sets the backlog hint when a complete set refills, skips the
+    /// refill when disabled, and never double-refills when `sync_replay_refill`
+    /// is already armed.
+    #[test]
+    fn sync_trailing_refill_drives_refill_between_and_after_fires_and_respects_guards() {
+        let make_sched = |a_ts: &[u64], b_ts: &[u64], stop_on_fire: bool| {
+            let events: Arc<Mutex<Vec<String>>> = Arc::new(Mutex::new(Vec::new()));
+            let mut inputs = IndexMap::new();
+            inputs.insert("a".to_string(), FakeInput::with(a_ts));
+            inputs.insert("b".to_string(), FakeInput::with(b_ts));
+            let transport = Arc::new(Mutex::new(FakeTransport {
+                inputs,
+                fail_head_ops_for: None,
+                fail_all_head_ops: false,
+                fail_only_kinds: Vec::new(),
+                ops_run: 0,
+                descent_ops: 0,
+            }));
+            let mut s = Scheduler::with_virtual_clock(Arc::new(VirtualClock::new()));
+            let stop_flag = Arc::new(std::sync::atomic::AtomicU8::new(0));
+            let stop_flag_cb = Arc::clone(&stop_flag);
+            let ev_cb = Arc::clone(&events);
+            s.add_node(NodeConfig {
+                id: "fuse".to_string(),
+                policy: TriggerPolicy::Sync {
+                    inputs: vec!["a".to_string(), "b".to_string()],
+                    window: Some(Duration::from_millis(50)),
+                },
+                callback: Box::new(move || {
+                    ev_cb.lock().expect("events").push("fire".to_string());
+                    if stop_on_fire {
+                        stop_flag_cb.store(NodeStopCause::FatalError.code(), Ordering::Release);
+                    }
+                }),
+            })
+            .expect("add sync node");
+            if stop_on_fire {
+                s.set_node_stop_signal("fuse", stop_flag)
+                    .expect("set stop signal");
+            }
+            let ops_t = Arc::clone(&transport);
+            let ev_ops = Arc::clone(&events);
+            s.set_sync_ops(
+                "fuse",
+                &["a".to_string(), "b".to_string()],
+                move |input, op| {
+                    if matches!(op, SyncHeadOp::FillRefill) {
+                        ev_ops
+                            .lock()
+                            .expect("events")
+                            .push(format!("refill:{input}"));
+                    }
+                    ops_t.lock().expect("transport").run(input, op)
+                },
+            )
+            .expect("install sync ops");
+            s.mark_held_by_bag_fed_block_edge("fuse").unwrap();
+            (s, events, transport)
+        };
+
+        // 1. Multi-fire burst (2 fires) with trailing refill: aligns between
+        // Fire 0 and Fire 1 and once after Fire 1, refilling set 2 into the
+        // heads and setting the backlog hint.
+        let (mut s, events, transport) = make_sched(
+            &[1_000_000, 2_000_000, 3_000_000],
+            &[1_000_000, 2_000_000, 3_000_000],
+            false,
+        );
+        s.set_replay_fire_plan(
+            0,
+            &[ReplayFire {
+                node_id: "fuse",
+                first_fire_ns: 1_000_000,
+                fire_count: 2,
+                interval_ns: 0,
+            }],
+        )
+        .unwrap();
+        s.set_replay_trailing_refills(0, &["fuse"]).unwrap();
+        let _ = s.align_sync_heads("fuse", SyncAlignSite::Boundary);
+        s.step_ms(1);
+        assert_eq!(
+            *events.lock().expect("events"),
+            vec!["fire", "refill:a", "refill:b", "fire", "refill:a", "refill:b"]
+        );
+        assert!(
+            s.nodes["fuse"]
+                .sync_counters
+                .backlog_pending
+                .load(Ordering::Acquire),
+            "complete trailing refill sets sync_backlog_pending"
+        );
+        {
+            let t = transport.lock().expect("transport");
+            assert!(t.inputs["a"].queue.is_empty());
+            assert!(t.inputs["b"].queue.is_empty());
+        }
+        // Step 1 fires the held set without a trailing refill: backlog clears
+        // and no extra refill runs.
+        events.lock().expect("events").clear();
+        s.set_replay_fire_plan(
+            1,
+            &[ReplayFire {
+                node_id: "fuse",
+                first_fire_ns: 2_000_000,
+                fire_count: 1,
+                interval_ns: 0,
+            }],
+        )
+        .unwrap();
+        let _ = s.align_sync_heads("fuse", SyncAlignSite::Boundary);
+        s.step_ms(1);
+        assert_eq!(*events.lock().expect("events"), vec!["fire"]);
+        assert!(
+            !s.nodes["fuse"]
+                .sync_counters
+                .backlog_pending
+                .load(Ordering::Acquire),
+            "firing without a trailing refill clears sync_backlog_pending"
+        );
+
+        // 2. Disabled node skips remaining fires and the trailing refill.
+        let (mut d_sched, d_events, _) =
+            make_sched(&[1_000_000, 2_000_000], &[1_000_000, 2_000_000], true);
+        d_sched
+            .set_replay_fire_plan(
+                0,
+                &[ReplayFire {
+                    node_id: "fuse",
+                    first_fire_ns: 1_000_000,
+                    fire_count: 2,
+                    interval_ns: 0,
+                }],
+            )
+            .unwrap();
+        d_sched.set_replay_trailing_refills(0, &["fuse"]).unwrap();
+        let _ = d_sched.align_sync_heads("fuse", SyncAlignSite::Boundary);
+        d_sched.step_ms(1);
+        assert_eq!(*d_events.lock().expect("events"), vec!["fire"]);
+
+        // 3. When sync_replay_refill is already true, trailing refill must not
+        // double-refill.
+        let (mut b_sched, b_events, _) = make_sched(
+            &[1_000_000, 2_000_000, 3_000_000, 4_000_000],
+            &[1_000_000, 2_000_000, 3_000_000, 4_000_000],
+            false,
+        );
+        b_sched.set_sync_replay_refill("fuse", true);
+        b_sched
+            .set_replay_fire_plan(
+                0,
+                &[ReplayFire {
+                    node_id: "fuse",
+                    first_fire_ns: 1_000_000,
+                    fire_count: 2,
+                    interval_ns: 0,
+                }],
+            )
+            .unwrap();
+        b_sched.set_replay_trailing_refills(0, &["fuse"]).unwrap();
+        let _ = b_sched.align_sync_heads("fuse", SyncAlignSite::Boundary);
+        b_sched.step_ms(1);
+        assert_eq!(
+            *b_events.lock().expect("events"),
+            vec!["fire", "refill:a", "refill:b", "fire", "refill:a", "refill:b"],
+            "sync_replay_refill + trailing refill must not double-refill"
+        );
+    }
+
     /// A failure regime where every descent operation is refused.
     ///
     /// The double keeps fills live, so the heads fill and a complete
@@ -12357,5 +13661,218 @@ mod align_driver_tests {
             "a@0 is provably in no set: UNMATCHABLE, not PASSED-OVER. A \
              descent-first matcher reaches the same set counting (0, 1)"
         );
+    }
+}
+
+#[cfg(test)]
+mod next_fire_split_tests {
+    use super::*;
+    use crate::scheduler::block::BlockHold;
+    use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
+
+    const PERIOD_NS: u64 = 1_000_000;
+
+    fn scheduler() -> Scheduler {
+        Scheduler::with_virtual_clock(Arc::new(crate::clock::VirtualClock::new()))
+    }
+
+    fn add(s: &mut Scheduler, id: &str, policy: TriggerPolicy) {
+        s.add_node(NodeConfig {
+            id: id.to_string(),
+            policy,
+            callback: Box::new(|| {}),
+        })
+        .unwrap();
+    }
+
+    fn period() -> TriggerPolicy {
+        TriggerPolicy::Period {
+            interval: Duration::from_nanos(PERIOD_NS),
+            max_catchup: None,
+        }
+    }
+
+    #[test]
+    fn a_period_deadline_still_ahead_is_the_exact_half() {
+        let mut s = scheduler();
+        add(&mut s, "tick", period());
+        let next = s.next_fire_split(0);
+        assert_eq!(next.deadline_ns, Some(PERIOD_NS));
+        assert_eq!(next.poll_ns, None);
+        let next = s.next_fire_split(400_000);
+        assert_eq!(
+            next.deadline_ns,
+            Some(600_000),
+            "the time left, not a floor"
+        );
+        assert_eq!(s.ns_until_next_fire(400_000), Some(600_000));
+    }
+
+    #[test]
+    fn a_period_node_past_its_deadline_is_the_poll_half() {
+        let mut s = scheduler();
+        add(&mut s, "tick", period());
+        let next = s.next_fire_split(PERIOD_NS);
+        assert_eq!(
+            next.deadline_ns, None,
+            "a deadline reached is not still ahead"
+        );
+        assert_eq!(next.poll_ns, Some(0));
+        let next = s.next_fire_split(PERIOD_NS + 1);
+        assert_eq!((next.deadline_ns, next.poll_ns), (None, Some(0)));
+    }
+
+    #[test]
+    fn a_hold_that_moves_a_period_deadline_makes_it_a_poll() {
+        let mut s = scheduler();
+        add(&mut s, "tick", period());
+        let release_at = Arc::new(AtomicU64::new(5_000_000));
+        let wake_only = Arc::new(AtomicBool::new(false));
+        let (at, wake) = (Arc::clone(&release_at), Arc::clone(&wake_only));
+        s.set_block_hold("tick", move || {
+            if wake.load(Ordering::Relaxed) {
+                BlockHold::UntilWake
+            } else {
+                BlockHold::Until(at.load(Ordering::Relaxed))
+            }
+        })
+        .unwrap();
+        // The release (5 ms) is later than the deadline (1 ms): it is what the
+        // node waits for, and it is a poll.
+        let next = s.next_fire_split(0);
+        assert_eq!((next.deadline_ns, next.poll_ns), (None, Some(5_000_000)));
+        // A release earlier than the deadline moves nothing: still exact.
+        release_at.store(500_000, Ordering::Relaxed);
+        let next = s.next_fire_split(0);
+        assert_eq!((next.deadline_ns, next.poll_ns), (Some(PERIOD_NS), None));
+        // Held until a wake: no deadline at all.
+        wake_only.store(true, Ordering::Relaxed);
+        assert_eq!(s.next_fire_split(0), NextFire::default());
+        assert_eq!(s.ns_until_next_fire(0), None);
+    }
+
+    /// `throttle_ms` and `period_ms` are exclusive at the macro, but the
+    /// scheduler API takes a throttle on any node: a throttle window that ends
+    /// after a Period deadline is what the node waits for, and it is a poll.
+    #[test]
+    fn a_throttle_that_moves_a_period_deadline_makes_it_a_poll() {
+        let mut s = scheduler();
+        add(&mut s, "tick", period());
+        s.set_throttle_ns("tick", 5_000_000).unwrap();
+        s.step(Duration::from_nanos(PERIOD_NS));
+        assert_eq!(s.node_handle("tick").unwrap().fire_count(), 1);
+        // Fired at 1 ms; its next deadline is 2 ms, the throttle ends at 6 ms.
+        let next = s.next_fire_split(1_200_000);
+        assert_eq!((next.deadline_ns, next.poll_ns), (None, Some(4_800_000)));
+    }
+
+    /// A throttle window that ends before the Period deadline, or exactly at
+    /// it, moves nothing: the deadline stays the exact half.
+    #[test]
+    fn a_throttle_that_ends_by_the_deadline_leaves_it_exact() {
+        for (throttle_ns, now_ns, left_ns) in [
+            (300_000, 1_100_000, 900_000),
+            (PERIOD_NS, 1_200_000, 800_000),
+        ] {
+            let mut s = scheduler();
+            add(&mut s, "tick", period());
+            s.set_throttle_ns("tick", throttle_ns).unwrap();
+            s.step(Duration::from_nanos(PERIOD_NS));
+            let next = s.next_fire_split(now_ns);
+            assert_eq!(
+                (next.deadline_ns, next.poll_ns),
+                (Some(left_ns), None),
+                "throttle {throttle_ns} ns at {now_ns} ns"
+            );
+        }
+    }
+
+    /// A `block` release at exactly the Period deadline moves nothing either.
+    #[test]
+    fn a_hold_released_at_the_deadline_leaves_it_exact() {
+        let mut s = scheduler();
+        add(&mut s, "tick", period());
+        s.set_block_hold("tick", || BlockHold::Until(PERIOD_NS))
+            .unwrap();
+        let next = s.next_fire_split(250_000);
+        assert_eq!((next.deadline_ns, next.poll_ns), (Some(750_000), None));
+    }
+
+    #[test]
+    fn a_due_data_node_beside_a_period_deadline_reports_both_halves() {
+        let mut s = scheduler();
+        add(&mut s, "tick", period());
+        add(&mut s, "sink", TriggerPolicy::Data);
+        s.signal_data("sink").unwrap();
+        let next = s.next_fire_split(250_000);
+        assert_eq!(next.deadline_ns, Some(750_000));
+        assert_eq!(next.poll_ns, Some(0), "a due node is a poll");
+        assert_eq!(next.soonest(), Some(0));
+        assert_eq!(s.ns_until_next_fire(250_000), Some(0));
+    }
+
+    /// A Data or Sync node owes a fire only while it holds a backlog: idle, it
+    /// adds nothing to either half; with its backlog flag set it is due now.
+    #[test]
+    fn a_data_or_sync_node_is_due_only_while_it_holds_a_backlog() {
+        let mut s = scheduler();
+        add(&mut s, "sink", TriggerPolicy::Data);
+        add(
+            &mut s,
+            "join",
+            TriggerPolicy::Sync {
+                inputs: vec!["/a".to_string(), "/b".to_string()],
+                window: None,
+            },
+        );
+        assert_eq!(
+            s.next_fire_split(0),
+            NextFire::default(),
+            "idle: nothing owed"
+        );
+        s.nodes.get_mut("join").expect("join").sync_backlog_hint = true;
+        assert_eq!(
+            s.next_fire_split(0),
+            NextFire {
+                deadline_ns: None,
+                poll_ns: Some(0)
+            },
+            "a carried complete set is due now"
+        );
+        s.nodes.get_mut("join").expect("join").sync_backlog_hint = false;
+        s.nodes.get_mut("sink").expect("sink").data_backlog_hint = true;
+        assert_eq!(
+            s.next_fire_split(0),
+            NextFire {
+                deadline_ns: None,
+                poll_ns: Some(0)
+            },
+            "a frame held at the carry cap is due now"
+        );
+    }
+
+    #[test]
+    fn soonest_is_the_smaller_half_or_either_alone() {
+        let both = NextFire {
+            deadline_ns: Some(7),
+            poll_ns: Some(3),
+        };
+        assert_eq!(both.soonest(), Some(3));
+        let both = NextFire {
+            deadline_ns: Some(2),
+            poll_ns: Some(3),
+        };
+        assert_eq!(both.soonest(), Some(2));
+        let only = NextFire {
+            deadline_ns: Some(9),
+            poll_ns: None,
+        };
+        assert_eq!(only.soonest(), Some(9));
+        let only = NextFire {
+            deadline_ns: None,
+            poll_ns: Some(4),
+        };
+        assert_eq!(only.soonest(), Some(4));
+        assert_eq!(NextFire::default().soonest(), None);
     }
 }

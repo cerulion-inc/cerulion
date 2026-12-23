@@ -1,6 +1,7 @@
 // SPDX-License-Identifier: AGPL-3.0-only
 //! Clap CLI definitions.
 
+use std::ffi::OsString;
 use std::path::PathBuf;
 
 use cerulion_cli_engine::graph_cmd::PeerLossPolicy as EnginePeerLossPolicy;
@@ -64,8 +65,9 @@ pub enum RecordEnv {
     /// re-execution can detect that it changed without the bag carrying your
     /// secrets. The default.
     Allowlist,
-    /// Record values verbatim. Full fidelity, but the bag embeds whatever
-    /// secrets were in your environment (warned loudly at record time).
+    /// Record values verbatim, except a value that is not valid UTF-8, which
+    /// is stored as its hash. The bag embeds whatever secrets were in your
+    /// environment (warned loudly at record time).
     All,
     /// Record names only. A re-execution cannot compare environment values.
     None,
@@ -676,7 +678,9 @@ impl Commands {
                 | GraphAction::Plan { .. }
                 | GraphAction::Partition { .. }
                 | GraphAction::Pause { .. }
-                | GraphAction::Resume { .. } => OneShot,
+                | GraphAction::Resume { .. }
+                | GraphAction::Live { .. }
+                | GraphAction::Fires { .. } => OneShot,
             },
             // `node run` is a runtime loop; every other node verb runs-and-exits.
             Commands::Node { action } => match action {
@@ -723,7 +727,9 @@ impl Commands {
             Commands::Bag { action } => match action {
                 BagAction::Play { .. } => QuietRuntime,
                 BagAction::Record { .. } => LongRunning,
-                BagAction::Info { .. } | BagAction::Migrate { .. } => OneShot,
+                BagAction::Info { .. }
+                | BagAction::Migrate { .. }
+                | BagAction::Slice { .. } => OneShot,
             },
             // ── One-shot verbs: QUIET (`warn`) default ──
             // `account devices list/revoke` and `logout` run-and-exit.
@@ -845,8 +851,8 @@ pub enum Ros2Action {
     /// `AMENT_PREFIX_PATH` prepend of a minimal ament prefix so ROS 2 can load
     /// `librmw_cerulion.so`, and, when it ships beside the binary, an
     /// `LD_PRELOAD` of the Cerulion heap hook), then exec()s
-    /// `ros2 run <ARGS...>`, replacing this process so stdio, signals and the
-    /// exit code pass through untouched.
+    /// `ros2 run <ARGS...>`. Edit replay supervises `ros2` and its children
+    /// in a separate process group.
     ///
     /// ALL arguments are forwarded to `ros2 run` verbatim, a `--help` after
     /// the verb included: read THIS page with `cerulion help ros2 run`, and
@@ -862,14 +868,23 @@ pub enum Ros2Action {
     /// malloc/free).
     ///
     /// `--record-deliveries <DIR>` records what the process consumed, in the
-    /// order it consumed it, into `<DIR>/<exe>-<pid>.rdl.mcap`.
-    /// `--replay-deliveries <LOG>` replays that one process against its log
-    /// and writes `<LOG>.verdict.json` (identical, or the first node, topic
-    /// and window whose outputs diverged). The two exclude each other. See
-    /// docs/ros2_replay.md for what replays exactly and what is refused.
+    /// order it consumed it, into `<DIR>/<exe>-<pid>.rdl.mcap`. With recording,
+    /// `--anchor-every <SEC>` sets the state hook capture interval.
+    /// `--replay-deliveries <LOG>` verifies that one process and writes
+    /// `<LOG>.verdict.json` (identical, or the first node, topic and window
+    /// whose outputs diverged). Use `--verify` to select that default
+    /// explicitly, or `--resume-at <ROS_SEC|anchor:N>` (with optional
+    /// `--preroll <SEC>`, default 15 seconds) to compare a suffix after a code
+    /// edit. `--edit` lets you change parameters and topology, then writes
+    /// `<LOG>.edit.json`; with `--edit`, `--input-bag <BAG>` can feed added
+    /// subscriptions and `--record-out <OUT.mcap>` saves outputs to a new bag.
+    /// Put these flags before the package and executable. Recording and
+    /// replay exclude each other. See docs/ros2_replay.md.
     ///
-    /// Exit codes (pre-exec failures only; a successful exec inherits ros2's
-    /// own): 69 = `librmw_cerulion.so` missing or `--adopt-take` given,
+    /// Exit codes (pre-exec failures for pass-through runs; edit replay returns
+    /// 0 on a complete report, 1 if the report records `refused` or
+    /// `capture_failed` on a zero child exit, and otherwise the child's status
+    /// or 128 + signal): 69 = `librmw_cerulion.so` missing or `--adopt-take` given,
     /// 2 = a refused delivery-log flag, 127 = `ros2` not on PATH, 1 = other.
     /// Unix-only.
     Run {
@@ -881,7 +896,7 @@ pub enum Ros2Action {
             allow_hyphen_values = true,
             value_name = "ARGS"
         )]
-        args: Vec<String>,
+        args: Vec<OsString>,
     },
     /// Launch a ROS 2 launch file on Cerulion transport. Arguments go to
     /// `ros2 launch` verbatim, except a leading `--adopt-take`, refused here for
@@ -915,7 +930,7 @@ pub enum Ros2Action {
             allow_hyphen_values = true,
             value_name = "ARGS"
         )]
-        args: Vec<String>,
+        args: Vec<OsString>,
     },
     /// Migrate a colcon workspace's C++ publish sites to the loaned-message API.
     ///
@@ -1156,7 +1171,7 @@ pub enum NodeAction {
         #[arg(short = 'T', long = "trigger-input", num_args = 2, value_names = ["SCHEMA", "NAME"])]
         trigger_input: Vec<String>,
         /// Trigger policy. SPEC is one of `period_ms=N`, `sync_window_ms=N`,
-        /// `external`, `data_trigger=NAME` (or `trigger=NAME`). N must be
+        /// `unbounded_sync`, `external`, `data_trigger=NAME` (or `trigger=NAME`). N must be
         /// greater than 0, and a bare `period_ms` (no `=N`) is rejected.
         ///
         /// `period_ms=N` fires the node every N milliseconds.
@@ -1172,12 +1187,12 @@ pub enum NodeAction {
         /// `cerulion graph run` refuses to run: replace it with a device `Fd`
         /// or a `Blocking` source first.
         ///
-        /// `sync_window_ms=N` fires the node when every `#[input(trigger)]`
-        /// input has received a message within an N ms window. It needs two or
-        /// more trigger inputs, which one `node create` call cannot write:
-        /// after creating the node, add the inputs with
-        /// `cerulion node modify <TYPE> -i SCHEMA NAME` and mark each input to
-        /// align as `#[input(trigger)]` in `nodes/<TYPE>/src/lib.rs`.
+        /// `sync_window_ms=N` aligns inputs within N milliseconds.
+        /// `unbounded_sync` aligns a complete set with no time bound. Both
+        /// need at least two trigger inputs. For Python, repeat
+        /// `-i SCHEMA NAME` to declare them at creation. For Rust, add the
+        /// inputs with `cerulion node modify <TYPE> -i SCHEMA NAME` and
+        /// mark them as `#[input(trigger)]` in `nodes/<TYPE>/src/lib.rs`.
         ///
         /// When `--policy` is omitted: with `-T`, the node is data-triggered on
         /// that input. With no `-T` and no `-i`, the command is refused, because
@@ -1217,7 +1232,7 @@ pub enum NodeAction {
         #[arg(short = 'o', long = "output", num_args = 2, value_names = ["SCHEMA", "NAME"])]
         output: Vec<String>,
         /// Set the trigger policy. SPEC is one of `period_ms=N`,
-        /// `sync_window_ms=N`, `external`, `data_trigger=NAME` (or
+        /// `sync_window_ms=N`, `unbounded_sync`, `external`, `data_trigger=NAME` (or
         /// `trigger=NAME`). N must be greater than 0, and a bare `period_ms`
         /// (no `=N`) is rejected.
         ///
@@ -1232,6 +1247,10 @@ pub enum NodeAction {
         /// or `-T`.
         #[arg(long, value_name = "SPEC")]
         policy: Option<String>,
+        /// Clear input triggers on a Python node. Data and sync nodes switch
+        /// to a 100 ms period.
+        #[arg(long, conflicts_with_all = ["policy", "trigger_input"])]
+        no_trigger: bool,
     },
     /// Build a node crate
     Build {
@@ -1302,8 +1321,8 @@ pub enum NodeAction {
         /// Hard opt-out from the live-loop monitor-wait park, on every target;
         /// no environment variable can re-enable it. Without this flag the park
         /// is on by default everywhere.
-        /// Where the CPU has a monitor-wait primitive (Linux x86_64 WAITPKG,
-        /// Linux aarch64 WFE) it replaces the blocking wait with a shallow
+        /// Where the CPU has a monitor-wait primitive (Linux x86_64 WAITPKG or
+        /// AMD MWAITX, Linux aarch64 WFE) it replaces the blocking wait with a shallow
         /// per-core park (no deep idle state), cutting the wake latency after an
         /// idle period at a small per-core power cost; elsewhere it is a bounded
         /// park that never busy-spins. This flag restores the blocking wait on
@@ -1441,8 +1460,8 @@ pub enum GraphAction {
         /// Hard opt-out from the live-loop monitor-wait park, on every target;
         /// no environment variable can re-enable it. Without this flag, on the
         /// live (real or external) clock the park is on by default everywhere.
-        /// Where the CPU has a monitor-wait primitive (Linux x86_64 WAITPKG,
-        /// Linux aarch64 WFE) it replaces the blocking wait with a shallow
+        /// Where the CPU has a monitor-wait primitive (Linux x86_64 WAITPKG or
+        /// AMD MWAITX, Linux aarch64 WFE) it replaces the blocking wait with a shallow
         /// per-core park (no deep idle state), cutting the wake latency after an
         /// idle period at a small per-core power cost; elsewhere it is a bounded
         /// park that never busy-spins. This flag restores the blocking wait on
@@ -1812,6 +1831,70 @@ pub enum GraphAction {
         /// that matches exactly one live run
         run_id: String,
     },
+    /// Show what a remote robot is running: each run's nodes, their triggers
+    /// and topics, and the run's endpoints.
+    ///
+    /// Asks each robot's runs query once. A node row reads `<id>  <type>
+    /// <trigger>  → <output topics>`; an endpoint row names the topics the code
+    /// around an embedded graph publishes and subscribes. The last line of a
+    /// run says whether it serves fire telemetry, which `graph fires` reads.
+    /// Without `--connect`, the question goes through this machine's
+    /// `cerulion-netd`; with it, through a session of this command's own that
+    /// reaches only the locators given.
+    Live {
+        /// Zenoh locator of a robot's gateway to ask directly (repeatable),
+        /// for example `tcp/127.0.0.1:7683`. No discovery runs beside it.
+        #[arg(long, value_name = "LOCATOR")]
+        connect: Vec<String>,
+        /// The robot to ask, by its network name. Without it, every robot that
+        /// announces itself answers.
+        #[arg(long, value_name = "NAME", add = ArgValueCandidates::new(completion::robot_names))]
+        robot: Option<String>,
+        /// Print one JSON object per line: one per run (ids, names, topics
+        /// and numbers), and one per robot that gave no readable run.
+        #[arg(long)]
+        json: bool,
+    },
+    /// Show each node fire of a remote run as it happens.
+    ///
+    /// Reads the run's nodes from one runs query, then asks the run for its
+    /// fires every 250 ms. Each row is one node tick: how long ago it started,
+    /// the node, what triggered it, how long it ran, and which output topics it
+    /// wrote. No message content is read. The robot records fires only while a
+    /// desk asks and stops 5 s after the last ask. The reading ends with the
+    /// number of fires read and the number the robot lost before this desk
+    /// read them. Without `--follow` or `--for`, it reads for 5 s. Without
+    /// `--connect`, it reads through this machine's `cerulion-netd`, which
+    /// needs protocol 12 or newer; with it, through a session of this
+    /// command's own that reaches only the locators given.
+    Fires {
+        /// Zenoh locator of a robot's gateway to ask directly (repeatable),
+        /// for example `tcp/127.0.0.1:7683`. No discovery runs beside it.
+        #[arg(long, value_name = "LOCATOR")]
+        connect: Vec<String>,
+        /// The robot to ask, by its network name. Without it, every robot that
+        /// announces itself is asked for its runs.
+        #[arg(long, value_name = "NAME", add = ArgValueCandidates::new(completion::robot_names))]
+        robot: Option<String>,
+        /// The run to read: its run id or its graph name. Without it, the one
+        /// run that serves fire telemetry. Only a run id chooses while a robot
+        /// asked may host a run its answer does not name.
+        #[arg(long, value_name = "RUN")]
+        run: Option<String>,
+        /// Read until Ctrl+C.
+        #[arg(long, conflicts_with = "for_secs")]
+        follow: bool,
+        /// Read for SECS seconds. The last ask is made when they end, and full
+        /// pages are read on for up to 3 s more, so the totals cover at least
+        /// the whole window. A robot that is not answering when they end gets
+        /// up to 3 s more to answer.
+        #[arg(long = "for", value_name = "SECS", value_parser = clap::value_parser!(u64).range(1..))]
+        for_secs: Option<u64>,
+        /// Print one JSON object per fire (ids, names, topics and numbers),
+        /// then one summary object.
+        #[arg(long)]
+        json: bool,
+    },
     /// HIDDEN: run ONE worker process of a multi-process deployment.
     ///
     /// NOT a user-facing verb. The multi-process supervisor behind
@@ -1858,8 +1941,9 @@ pub enum TopicAction {
     /// LOCAL section by default; a count line says when any were, and `--all`
     /// lists them with an `internal` marker. REMOTE rows are not filtered.
     /// Pass `--connect` or `--listen` locators for explicit open LAN compatibility;
-    /// account and paired discovery needs neither. Pass `--local` to skip the remote
-    /// network query (scripts, CI).
+    /// account and paired discovery needs neither. Pass `--local` (or set
+    /// `CERULION_NETWORK=off`, which fails closed on any unrecognized value, or
+    /// `CERULION_NETD_NETWORK=off`) to skip the remote network query (scripts, CI).
     List {
         /// Also list the framework's own internal topics (the recorder's
         /// `/bagd/status`, anything under `/__cerulion/`) in the LOCAL
@@ -1869,11 +1953,12 @@ pub enum TopicAction {
         #[arg(long)]
         all: bool,
         /// Skip the REMOTE network discovery query (scripts, CI, offline).
-        /// Without a CLI or environment kill-switch, remote discovery runs
-        /// automatically. Locally mirrored
-        /// remote topics are still listed as REMOTE streaming rows: that
-        /// information is read from local shared memory, not the network, so
-        /// this flag skips only the network query.
+        /// Without `--local`, `CERULION_NETWORK=off` (unrecognized values fail
+        /// closed to local-only), or `CERULION_NETD_NETWORK=off`, remote
+        /// discovery runs automatically. Locally mirrored remote topics are
+        /// still listed as REMOTE streaming rows: that information is read from
+        /// local shared memory, not the network, so this flag skips only the
+        /// network query.
         #[arg(long = "local", visible_alias = "no-network")]
         no_network: bool,
         /// Additional zenoh locator to connect to for discovery (repeatable),
@@ -1972,6 +2057,16 @@ pub enum TopicAction {
         #[arg(add = ArgValueCandidates::new(completion::topics))]
         topic: String,
     },
+}
+
+/// CLI value for `--compression` on `cerulion bag record` and `cerulion bag slice`.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Default, clap::ValueEnum)]
+pub enum BagCompressionArg {
+    /// Uncompressed MCAP chunks.
+    #[default]
+    None,
+    /// Single-threaded deterministic Zstd chunk compression.
+    Zstd,
 }
 
 /// The `cerulion bag` verb family: bag as a data source.
@@ -2146,6 +2241,17 @@ pub enum BagAction {
         /// more is refused with exit 2 naming the size it needs.
         #[arg(long, value_name = "BYTES")]
         feed_index_budget: Option<u64>,
+        /// With `--resim`: how many records the verifier may hold in memory for
+        /// each process of a free-run recording: its reads, the recorded frames
+        /// it consumes, and its recorded schedule (default 3000000; 3000000
+        /// reads take about 1 GiB). With `--duration`, only the reads inside
+        /// that window count. Reads or frames past it are refused with exit 2,
+        /// naming the count and this flag, when the replay feeds or gates them;
+        /// otherwise, and for the schedule, the check stands down with a note.
+        /// Lockstep recordings are never refused or stood down by it. Valid in
+        /// BOTH resim modes.
+        #[arg(long, value_name = "COUNT")]
+        verifier_record_budget: Option<u64>,
     },
     /// Show what a bag holds (topics, frame counts, schemas, time span) without
     /// publishing anything.
@@ -2314,6 +2420,50 @@ pub enum BagAction {
             default_missing_value = ""
         )]
         run: Option<String>,
+        /// MCAP chunk compression mode (`none` or `zstd`).
+        #[arg(long, value_enum, default_value_t = BagCompressionArg::None)]
+        compression: BagCompressionArg,
+    },
+    /// Extract a time- and topic-filtered slice of a bag into a new `.mcap` file.
+    ///
+    /// Preserves schemas, filtered user channels, attachments (including schema
+    /// provenance and embedded graph config), and metadata records. The input
+    /// bag is never modified.
+    Slice {
+        /// Path to the input `.mcap` bag (read-only).
+        #[arg(add = ArgValueCompleter::new(
+            PathCompleter::any().filter(|p| {
+                p.is_dir() || p.extension().is_some_and(|e| e.eq_ignore_ascii_case("mcap"))
+            })
+        ))]
+        input: PathBuf,
+        /// Where to write the sliced `.mcap` bag. Must not be the input path
+        /// and must not already exist.
+        #[arg(
+            short = 'o',
+            long = "output",
+            value_name = "PATH",
+            add = ArgValueCompleter::new(
+                PathCompleter::any().filter(|p| {
+                    p.is_dir() || p.extension().is_some_and(|e| e.eq_ignore_ascii_case("mcap"))
+                })
+            )
+        )]
+        output: PathBuf,
+        /// Inclusive lower bound on message `log_time` in nanoseconds.
+        #[arg(long = "t0", value_name = "NS")]
+        t0: Option<u64>,
+        /// Inclusive upper bound on message `log_time` in nanoseconds.
+        #[arg(long = "t1", value_name = "NS")]
+        t1: Option<u64>,
+        /// User topics to include (repeatable or comma-separated). Omit to keep
+        /// all user topics in the input bag.
+        #[arg(long = "topics", value_name = "TOPIC", value_delimiter = ',')]
+        topics: Vec<String>,
+        /// Output chunk compression (`none` or `zstd`). Omit to preserve the
+        /// input bag's compression.
+        #[arg(long = "compression", value_enum)]
+        compression: Option<BagCompressionArg>,
     },
 }
 
@@ -2366,6 +2516,148 @@ mod graph_pause_dispatch_tests {
     fn graph_pause_and_resume_are_one_shot_verbs() {
         for verb in ["pause", "resume"] {
             let cli = Cli::try_parse_from(["cerulion", "graph", verb, "x"]).expect("parse");
+            assert_eq!(
+                cli.command.log_verb_class(),
+                VerbLogClass::OneShot,
+                "{verb}"
+            );
+        }
+    }
+}
+
+#[cfg(test)]
+mod graph_live_dispatch_tests {
+    use super::*;
+
+    /// `graph live` takes repeatable locators, a robot and `--json`, all optional.
+    #[test]
+    fn graph_live_parses_its_flags() {
+        let cli = Cli::try_parse_from([
+            "cerulion",
+            "graph",
+            "live",
+            "--connect",
+            "tcp/127.0.0.1:17683",
+            "--connect",
+            "tcp/192.0.2.10:7683",
+            "--robot",
+            "temi",
+            "--json",
+        ])
+        .expect("all `graph live` flags must parse");
+        match cli.command {
+            Commands::Graph {
+                action:
+                    GraphAction::Live {
+                        connect,
+                        robot,
+                        json,
+                    },
+            } => {
+                assert_eq!(connect, ["tcp/127.0.0.1:17683", "tcp/192.0.2.10:7683"]);
+                assert_eq!(robot.as_deref(), Some("temi"));
+                assert!(json);
+            }
+            _ => panic!("expected Graph::Live"),
+        }
+        let cli = Cli::try_parse_from(["cerulion", "graph", "live"]).expect("bare parse");
+        match cli.command {
+            Commands::Graph {
+                action:
+                    GraphAction::Live {
+                        connect,
+                        robot,
+                        json,
+                    },
+            } => assert!(connect.is_empty() && robot.is_none() && !json),
+            _ => panic!("expected Graph::Live"),
+        }
+    }
+
+    /// `graph fires` takes `--run`, and either `--follow` or `--for SECS`.
+    #[test]
+    fn graph_fires_parses_its_flags() {
+        let cli = Cli::try_parse_from([
+            "cerulion",
+            "graph",
+            "fires",
+            "--connect",
+            "tcp/127.0.0.1:17683",
+            "--robot",
+            "temi",
+            "--run",
+            "0x5d1c",
+            "--for",
+            "3",
+            "--json",
+        ])
+        .expect("all `graph fires` flags must parse");
+        match cli.command {
+            Commands::Graph {
+                action:
+                    GraphAction::Fires {
+                        connect,
+                        robot,
+                        run,
+                        follow,
+                        for_secs,
+                        json,
+                    },
+            } => {
+                assert_eq!(connect, ["tcp/127.0.0.1:17683"]);
+                assert_eq!(robot.as_deref(), Some("temi"));
+                assert_eq!(run.as_deref(), Some("0x5d1c"));
+                assert!(!follow);
+                assert_eq!(for_secs, Some(3));
+                assert!(json);
+            }
+            _ => panic!("expected Graph::Fires"),
+        }
+        let cli = Cli::try_parse_from(["cerulion", "graph", "fires", "--follow"]).expect("parse");
+        match cli.command {
+            Commands::Graph {
+                action:
+                    GraphAction::Fires {
+                        follow, for_secs, ..
+                    },
+            } => assert!(follow && for_secs.is_none()),
+            _ => panic!("expected Graph::Fires"),
+        }
+    }
+
+    /// `--follow` with `--for`, a zero or negative window and a word are usage
+    /// errors before anything runs.
+    #[test]
+    fn graph_fires_refuses_contradictory_or_empty_windows() {
+        for (args, kind) in [
+            (
+                &["--follow", "--for", "3"][..],
+                clap::error::ErrorKind::ArgumentConflict,
+            ),
+            (&["--for", "0"][..], clap::error::ErrorKind::ValueValidation),
+            (
+                &["--for", "-1"][..],
+                clap::error::ErrorKind::UnknownArgument,
+            ),
+            (
+                &["--for", "soon"][..],
+                clap::error::ErrorKind::ValueValidation,
+            ),
+        ] {
+            let mut argv = vec!["cerulion", "graph", "fires"];
+            argv.extend_from_slice(args);
+            let err = Cli::try_parse_from(&argv)
+                .err()
+                .unwrap_or_else(|| panic!("{args:?} must be a parse error"));
+            assert_eq!(err.kind(), kind, "{args:?}");
+        }
+    }
+
+    /// Both print their answer and exit or stream rows: quiet by default.
+    #[test]
+    fn graph_live_and_fires_are_one_shot_verbs() {
+        for verb in ["live", "fires"] {
+            let cli = Cli::try_parse_from(["cerulion", "graph", verb]).expect("parse");
             assert_eq!(
                 cli.command.log_verb_class(),
                 VerbLogClass::OneShot,
@@ -4828,6 +5120,48 @@ mod verb_log_class_tests {
         }
     }
 
+    /// `--verifier-record-budget` parses onto `bag play` in both resim modes
+    /// and stays `None` when omitted.
+    #[test]
+    fn bag_play_parses_verifier_record_budget_in_both_resim_modes() {
+        for (extra, want) in [
+            (vec!["--verifier-record-budget", "500000"], Some(500_000)),
+            (
+                vec!["--verify", "--verifier-record-budget", "500000"],
+                Some(500_000),
+            ),
+            (vec![], None),
+        ] {
+            let mut argv = vec!["cerulion", "bag", "play", "b.mcap", "--resim", "all"];
+            argv.extend(extra);
+            let cli = Cli::try_parse_from(&argv).expect("must parse");
+            let Commands::Bag {
+                action:
+                    BagAction::Play {
+                        verifier_record_budget,
+                        ..
+                    },
+            } = cli.command
+            else {
+                panic!("expected `bag play`");
+            };
+            assert_eq!(verifier_record_budget, want, "{argv:?}");
+        }
+
+        let mut cmd = crate::families::cli_command();
+        let bag = cmd
+            .find_subcommand_mut("bag")
+            .expect("bag subcommand exists");
+        let play = bag
+            .find_subcommand_mut("play")
+            .expect("bag play subcommand exists");
+        let help = play.render_long_help().to_string();
+        assert!(
+            help.contains("--verifier-record-budget <COUNT>") && help.contains("3000000"),
+            "bag play --help must document --verifier-record-budget <COUNT> and default 3000000:\n{help}"
+        );
+    }
+
     /// `graph run` and `bag play` print their own result, so they default
     /// QUIET (`QuietRuntime`) while staying distinct from the run-and-exit
     /// verbs.
@@ -5073,7 +5407,11 @@ mod ros2_run_dispatch_tests {
     /// This pins the clap FALLBACK path only — the primary dispatch is
     /// `main`'s raw-argv intercept, which never parses at all (that is what
     /// makes a LEADING hyphenated token forwardable; the e2e pins it).
-    fn parse_ros2(argv: &[&str]) -> (bool, Vec<String>) {
+    fn parse_ros2(argv: &[&str]) -> (bool, Vec<OsString>) {
+        parse_ros2_os(&argv.iter().map(OsString::from).collect::<Vec<_>>())
+    }
+
+    fn parse_ros2_os(argv: &[OsString]) -> (bool, Vec<OsString>) {
         let cli = Cli::try_parse_from(argv).expect("argv must parse");
         match cli.command {
             Commands::Ros2 {
@@ -5143,6 +5481,31 @@ mod ros2_run_dispatch_tests {
             "--show-args",
         ]);
         assert_eq!(args, ["demo.launch.py", "--show-args"]);
+    }
+
+    /// The clap path (a global `-v` after `ros2` skips `main`'s raw-argv
+    /// intercept) forwards an argument that is not valid UTF-8 with its bytes
+    /// as given, as the intercept does.
+    #[cfg(unix)]
+    #[test]
+    fn ros2_run_collects_an_argument_that_is_not_utf8_byte_for_byte() {
+        use std::os::unix::ffi::OsStrExt as _;
+        let raw = std::ffi::OsStr::from_bytes(b"caf\xE9.yaml");
+        let argv: Vec<OsString> = ["cerulion", "ros2", "-v", "run", "pkg", "exe"]
+            .into_iter()
+            .map(OsString::from)
+            .chain([raw.to_os_string()])
+            .collect();
+        let (is_launch, args) = parse_ros2_os(&argv);
+        assert!(!is_launch);
+        assert_eq!(
+            args,
+            [
+                OsString::from("pkg"),
+                OsString::from("exe"),
+                raw.to_os_string()
+            ]
+        );
     }
 
     /// Bare `cerulion ros2` requires a subcommand (clap's exit-2 usage error
@@ -5276,5 +5639,246 @@ mod local_scope_flag_tests {
             help.contains("--no-network"),
             "the compatibility spelling must remain discoverable: {help}"
         );
+    }
+
+    fn collapse_ws(text: &str) -> String {
+        text.split_whitespace().collect::<Vec<_>>().join(" ")
+    }
+
+    fn topic_list_help_outputs() -> (String, String) {
+        let mut command = Cli::command();
+        let list = command
+            .find_subcommand_mut("topic")
+            .unwrap()
+            .find_subcommand_mut("list")
+            .unwrap();
+        (
+            list.render_help().to_string(),
+            list.render_long_help().to_string(),
+        )
+    }
+
+    #[test]
+    fn topic_list_help_names_cerulion_network_in_short_and_long_help() {
+        let (short_help, long_help) = topic_list_help_outputs();
+        let short_norm = collapse_ws(&short_help);
+        let long_norm = collapse_ws(&long_help);
+
+        for (label, norm) in [("short (-h)", &short_norm), ("long (--help)", &long_norm)] {
+            assert!(
+                norm.contains("CERULION_NETWORK=off"),
+                "{label} help must name CERULION_NETWORK=off:\n{norm}"
+            );
+            assert!(
+                norm.contains("CERULION_NETD_NETWORK=off"),
+                "{label} help must name CERULION_NETD_NETWORK=off:\n{norm}"
+            );
+            assert!(
+                norm.contains("unrecognized") && norm.contains("closed"),
+                "{label} help must document fail-closed handling for unrecognized values:\n{norm}"
+            );
+            assert!(norm.contains("--local"), "{label} help missing --local");
+            assert!(
+                norm.contains("--no-network"),
+                "{label} help missing --no-network"
+            );
+        }
+
+        assert!(
+            long_norm.contains("fails closed on any unrecognized value"),
+            "long help about must document fail-closed CERULION_NETWORK parsing:\n{long_norm}"
+        );
+        assert!(long_norm.contains("paired"), "{long_help}");
+        assert!(!long_norm.contains("without pairing"), "{long_help}");
+        assert!(!long_norm.contains("no pairing"), "{long_help}");
+
+        let command = Cli::command();
+        let list = command
+            .find_subcommand("topic")
+            .unwrap()
+            .find_subcommand("list")
+            .unwrap();
+        let long_about = collapse_ws(
+            &list
+                .get_long_about()
+                .expect("topic list has long_about")
+                .to_string(),
+        );
+        assert!(
+            long_about.contains("CERULION_NETWORK=off"),
+            "topic list long_about must name CERULION_NETWORK=off: {long_about}"
+        );
+        assert!(
+            long_about.contains("fails closed on any unrecognized value"),
+            "topic list long_about must state fail-closed parsing: {long_about}"
+        );
+        assert!(
+            long_about.contains("CERULION_NETD_NETWORK=off"),
+            "topic list long_about must name CERULION_NETD_NETWORK=off: {long_about}"
+        );
+    }
+
+    #[test]
+    fn topic_list_local_arg_help_names_env_switches_and_mirror_caveat() {
+        let command = Cli::command();
+        let list = command
+            .find_subcommand("topic")
+            .unwrap()
+            .find_subcommand("list")
+            .unwrap();
+        let arg = list
+            .get_arguments()
+            .find(|arg| arg.get_id() == "no_network")
+            .expect("topic list must define no_network arg");
+
+        let short_arg_help = collapse_ws(&arg.get_help().expect("no_network help").to_string());
+        let long_arg_help = collapse_ws(
+            &arg.get_long_help()
+                .or_else(|| arg.get_help())
+                .expect("no_network long help")
+                .to_string(),
+        );
+
+        for (label, text) in [
+            ("get_help", &short_arg_help),
+            ("get_long_help", &long_arg_help),
+        ] {
+            assert!(
+                text.contains("CERULION_NETWORK=off"),
+                "{label} must name CERULION_NETWORK=off: {text}"
+            );
+            assert!(
+                text.contains("unrecognized values fail closed"),
+                "{label} must state unrecognized values fail closed: {text}"
+            );
+            assert!(
+                text.contains("CERULION_NETD_NETWORK=off"),
+                "{label} must name CERULION_NETD_NETWORK=off: {text}"
+            );
+            assert!(
+                text.contains("REMOTE streaming"),
+                "{label} must preserve the REMOTE streaming mirror note: {text}"
+            );
+        }
+    }
+
+    #[test]
+    fn topic_list_help_rejects_removed_network_flag_and_has_no_typographic_dashes() {
+        let (short_help, long_help) = topic_list_help_outputs();
+        for (label, text) in [("short (-h)", &short_help), ("long (--help)", &long_help)] {
+            assert!(
+                !text.contains('\u{2013}') && !text.contains('\u{2014}'),
+                "{label} help must not contain typographic dashes:\n{text}"
+            );
+            assert!(
+                !text.contains("--network"),
+                "{label} help must not advertise the removed --network flag:\n{text}"
+            );
+        }
+    }
+
+    #[test]
+    fn topic_list_help_rendering_is_deterministic() {
+        let (first_short, first_long) = topic_list_help_outputs();
+        let (second_short, second_long) = topic_list_help_outputs();
+        assert_eq!(
+            first_short, second_short,
+            "short help must be deterministic"
+        );
+        assert_eq!(first_long, second_long, "long help must be deterministic");
+    }
+
+    #[test]
+    fn topic_list_help_and_unknown_network_flag_error_arms() {
+        for flag in ["-h", "--help"] {
+            let err = Cli::try_parse_from(["cerulion", "topic", "list", flag])
+                .err()
+                .expect("help flag exits before dispatch");
+            assert_eq!(err.kind(), clap::error::ErrorKind::DisplayHelp, "{flag}");
+            let rendered = collapse_ws(&err.to_string());
+            assert!(
+                rendered.contains("CERULION_NETWORK=off"),
+                "{flag} help output must name CERULION_NETWORK=off:\n{rendered}"
+            );
+            assert!(
+                rendered.contains("CERULION_NETD_NETWORK=off"),
+                "{flag} help output must name CERULION_NETD_NETWORK=off:\n{rendered}"
+            );
+        }
+
+        for argv in [
+            vec!["cerulion", "topic", "list", "--network"],
+            vec!["cerulion", "topic", "list", "--network", "off"],
+        ] {
+            let err = Cli::try_parse_from(argv.clone())
+                .err()
+                .expect("removed --network flag must be rejected");
+            assert_eq!(
+                err.kind(),
+                clap::error::ErrorKind::UnknownArgument,
+                "{argv:?}"
+            );
+        }
+    }
+
+    #[test]
+    fn bag_slice_and_record_compression_parse_cleanly() {
+        let cli = Cli::try_parse_from([
+            "cerulion",
+            "bag",
+            "slice",
+            "in.mcap",
+            "-o",
+            "out.mcap",
+            "--t0",
+            "100",
+            "--t1",
+            "500",
+            "--topics",
+            "/imu,/cmd_vel",
+            "--compression",
+            "zstd",
+        ])
+        .expect("`bag slice` must parse");
+        assert_eq!(cli.command.log_verb_class(), VerbLogClass::OneShot);
+        match cli.command {
+            Commands::Bag {
+                action:
+                    BagAction::Slice {
+                        input,
+                        output,
+                        t0,
+                        t1,
+                        topics,
+                        compression,
+                    },
+            } => {
+                assert_eq!(input, PathBuf::from("in.mcap"));
+                assert_eq!(output, PathBuf::from("out.mcap"));
+                assert_eq!(t0, Some(100));
+                assert_eq!(t1, Some(500));
+                assert_eq!(topics, vec!["/imu", "/cmd_vel"]);
+                assert_eq!(compression, Some(BagCompressionArg::Zstd));
+            }
+            _ => panic!("expected BagAction::Slice"),
+        }
+
+        let rec = Cli::try_parse_from([
+            "cerulion",
+            "bag",
+            "record",
+            "/imu",
+            "-o",
+            "rec.mcap",
+            "--compression",
+            "zstd",
+        ])
+        .expect("`bag record --compression zstd` must parse");
+        match rec.command {
+            Commands::Bag {
+                action: BagAction::Record { compression, .. },
+            } => assert_eq!(compression, BagCompressionArg::Zstd),
+            _ => panic!("expected BagAction::Record"),
+        }
     }
 }

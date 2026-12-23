@@ -98,12 +98,12 @@ use cerulion_core::flashback::retention::RetentionCaps;
 use cerulion_core::flashback::switch::TriggerPosture;
 use cerulion_core::flashback::trigger::{CaptureRequest, TriggerPolicy};
 use cerulion_core::state_ring::{
-    encode_record, StateRecordHeader, StateRingOwner, RECORD_KIND_FINAL_V2,
-    STATE_RECORD_FORMAT_VERSION, STATE_RECORD_PAYLOAD, STATE_RECORD_SIZE,
+    encode_record, StateRecordHeader, StateRingOwner, StateRingProducer, RECORD_KIND_FINAL_V2,
+    STATE_RECORD_FORMAT_VERSION, STATE_RECORD_HEADER_SIZE, STATE_RECORD_PAYLOAD, STATE_RECORD_SIZE,
 };
 use cerulion_core::trace_ring::{
     TraceRingProducer, TraceRingRecord, RECORD_TYPE_DEPARTURE, RECORD_TYPE_FIRE,
-    RECORD_TYPE_STEP_BOUNDARY, TRACE_RECORD_SIZE,
+    RECORD_TYPE_STEP_BOUNDARY, STEP_BOUNDARY_FLAG_RUNS_REOPENED, TRACE_RECORD_SIZE,
 };
 
 use common::{
@@ -131,8 +131,9 @@ const RUN: u64 = 0x0000_C1E5_0000_1260;
 const RING_RECORDS: u32 = 256;
 /// The step the embedded checkpoint is taken at.
 const ANCHOR_STEP: u64 = 40;
-/// The nodes both rings declare, in manifest order.
+/// Each worker declares its own nodes in manifest order.
 const NODES: [&str; 2] = ["ticker", "relay"];
+const PEER_NODES: [&str; 2] = ["peer", "sink"];
 /// The armed plane's cadence, for the arms that stand one up.
 const ARM_CADENCE_STEPS: u64 = 100;
 /// Its onset — deliberately NOT 0, so a reader that fabricated a default could
@@ -473,6 +474,7 @@ fn capture_with_extra_state_rings(
         extra_state_rings,
         false,
         &[],
+        &[],
     )
 }
 
@@ -496,6 +498,7 @@ fn capture_inner(
         0,
         false,
         &[],
+        &[],
     )
 }
 
@@ -513,6 +516,7 @@ fn capture_with_departure_ring(tag: &str, trace: &[TraceRingRecord], state: &[Ve
         false,
         0,
         true,
+        &[],
         &[],
     )
 }
@@ -536,6 +540,10 @@ fn capture_inner_full(
     // from `ring_rank_bytes[i]` at the trailing drain), so a second RANK in a
     // bag's trace needs a second RING and nothing else will do.
     peer_rank_trace: &[TraceRingRecord],
+    // Attachments the recorder is handed beside the graph, as `--recorder-json`
+    // hands it `__cerulion/recorder.json`. Empty for every arm but the
+    // coordination ones.
+    extra_attachments: &[(String, Vec<u8>)],
 ) -> Harness {
     let mgr = make_manager(64);
     let topic = unique_topic("/fbt/probe");
@@ -557,6 +565,7 @@ fn capture_inner_full(
     if let Some(graph) = graph_attachment {
         cfg.attachments = vec![("graph.yaml".to_string(), graph.to_vec())];
     }
+    cfg.attachments.extend(extra_attachments.iter().cloned());
     // A REAL armed capture plane, when the arm asks for one. The recorder ARMS
     // NOTHING (the graph owns the word); it only OBSERVES it, so
     // this stands in for the graph. Held to the end of this function, which
@@ -591,11 +600,11 @@ fn capture_inner_full(
     // ring per rank is what `process_groups` provisions. A hand stamped
     // manifest can assert the ring COUNT, and only real rings at real ranks can
     // assert what a recorder does with them.
-    let _extra_state_owners: Vec<StateRingOwner> = (0..extra_state_rings)
+    let mut _extra_state_owners: Vec<StateRingOwner> = (0..extra_state_rings)
         .map(|i| {
             let extra_tag = unique_ring_tag(&format!("st{tag}x{i}"));
             let rank = i as u32 + 1;
-            let owner = StateRingOwner::create(&extra_tag, RING_RECORDS, rank, RUN, &NODES)
+            let owner = StateRingOwner::create(&extra_tag, RING_RECORDS, rank, RUN, &PEER_NODES)
                 .expect("create an extra state ring");
             cfg.state_rings.push(owner.name().to_string());
             owner
@@ -614,6 +623,13 @@ fn capture_inner_full(
     // in this process that can see the consumer's cursor without becoming a
     // second consumer.
     let mut state_producer = state_owner.producer().expect("the single state producer");
+    // One producer per extra ring, minted once for the same reason. A state
+    // record goes to the ring of the rank its own header names, so an arm can
+    // anchor every rank of a multi-rank run.
+    let mut extra_state_producers: Vec<StateRingProducer> = _extra_state_owners
+        .iter_mut()
+        .map(|o| o.producer().expect("the single extra state producer"))
+        .collect();
 
     // The TRACE ring — optional, because ring ABSENCE is one of the arms.
     let mut trace_owner = if with_trace_ring {
@@ -644,13 +660,17 @@ fn capture_inner_full(
         cfg.rings.push(owner.name().to_string());
         owner
     });
-    // The PEER worker ring: header rank 1, the same node manifest as rank 0's.
+    // The PEER worker ring: header rank 1, its own node manifest.
     // Held to the end of this function exactly as the others are.
     let mut peer_owner = (!peer_rank_trace.is_empty()).then(|| {
         let peer_tag = unique_ring_tag(&format!("pr{tag}"));
-        let owner =
-            cerulion_core::trace_ring::TraceRingOwner::create(&peer_tag, RING_RECORDS, 1, &NODES)
-                .expect("create the peer trace ring");
+        let owner = cerulion_core::trace_ring::TraceRingOwner::create(
+            &peer_tag,
+            RING_RECORDS,
+            1,
+            &PEER_NODES,
+        )
+        .expect("create the peer trace ring");
         cfg.rings.push(owner.name().to_string());
         owner
     });
@@ -686,7 +706,18 @@ fn capture_inner_full(
         // then silently push nothing.
         let mut buf = [0u8; STATE_RECORD_SIZE as usize];
         buf.copy_from_slice(record);
-        state_producer.push_record(&buf);
+        let header = StateRecordHeader::from_bytes(
+            buf[..STATE_RECORD_HEADER_SIZE]
+                .try_into()
+                .expect("a record starts with its header"),
+        );
+        match header.rank {
+            0 => state_producer.push_record(&buf),
+            rank => extra_state_producers
+                .get_mut(rank as usize - 1)
+                .unwrap_or_else(|| panic!("no state ring at rank {rank}"))
+                .push_record(&buf),
+        }
     }
     for seq in 0..PRE_WINDOW_FRAMES {
         pub_.publish_raw(&build_frame(HASH, seq, 1_000 + u64::from(seq), b"pre"))
@@ -703,7 +734,9 @@ fn capture_inner_full(
     if !state.is_empty() {
         assert!(
             await_condition(DEADLINE, || {
-                state_producer.free_records() == Some(u64::from(RING_RECORDS))
+                std::iter::once(&state_producer)
+                    .chain(&extra_state_producers)
+                    .all(|p| p.free_records() == Some(u64::from(RING_RECORDS)))
             }),
             "the recorder must drain the state ring — nothing else in this process consumes it"
         );
@@ -867,6 +900,7 @@ fn a_capture_carries_its_trace_trimmed_to_its_anchor_and_reads_resimmable() {
     );
     // The end cut, stated: the one rank's final step (the trailing boundary
     // alone) was removed, and the sentence says why.
+    assert_eq!(m["handoff"]["trace_end_cut_steps"].as_u64(), Some(1));
     let end_cut = m["handoff"]["trace_end_cut"]
         .as_str()
         .expect("the handoff states the capture's end cut");
@@ -1141,7 +1175,7 @@ fn a_capture_whose_graph_parses_but_fails_validation_reads_not_resimmable() {
 /// records were ones the replay gate ACCEPTS. `run_replay` walks every trace
 /// record and refuses a reserved/unknown `record_type` outright
 /// (`replay_cmd.rs` 628-722, `TraceRecordUnsupported` -> exit 2), so a trace
-/// written by a NEWER Cerulion — the shape this arm models, `record_type` 7 —
+/// written by a NEWER Cerulion, the shape this arm models (`record_type` 8),
 /// was stamped `resimmable: true` and then refused. That is the confident-false
 /// class, and it is the likeliest of the four to be met in the field: it is what
 /// a forward-compatible writer produces.
@@ -1153,7 +1187,7 @@ fn a_capture_whose_graph_parses_but_fails_validation_reads_not_resimmable() {
 fn a_capture_carrying_an_unsupported_trace_record_type_reads_not_resimmable() {
     let mut trace = trace_across_the_anchor();
     let mut alien = fire(ANCHOR_STEP + 2, 0);
-    alien.record_type = 7;
+    alien.record_type = 8;
     trace.push(alien);
 
     let h = capture("aliankind", &trace, &full_anchor(), 64 * 1024 * 1024, true);
@@ -1168,7 +1202,7 @@ fn a_capture_carrying_an_unsupported_trace_record_type_reads_not_resimmable() {
         .unwrap_or_default()
         .to_string();
     assert!(
-        reason.contains("record_type 7"),
+        reason.contains("record_type 8"),
         "the reason must name the KIND, so an operator knows to upgrade rather than \
          re-record: {reason}"
     );
@@ -1352,7 +1386,7 @@ fn the_gap_a_capture_names_is_the_first_refusing_records_in_file_order() {
     // trim carries them, and they are pushed in file order.
     let mut fault_first = trace_across_the_anchor();
     let mut alien = fire(ANCHOR_STEP + 2, 0);
-    alien.record_type = 7;
+    alien.record_type = 8;
     fault_first.push(alien);
     fault_first.push(departure(ANCHOR_STEP + 3));
 
@@ -1374,7 +1408,7 @@ fn the_gap_a_capture_names_is_the_first_refusing_records_in_file_order() {
         .expect("a refusal states its reason")
         .to_string();
     assert!(
-        reason.contains("record_type 7"),
+        reason.contains("record_type 8"),
         "the gate refuses at the ALIEN record, which comes first — so that is the gap: {reason}"
     );
     assert!(
@@ -1389,7 +1423,7 @@ fn the_gap_a_capture_names_is_the_first_refusing_records_in_file_order() {
     let mut departure_first = trace_across_the_anchor();
     departure_first.push(departure(ANCHOR_STEP + 2));
     let mut later_alien = fire(ANCHOR_STEP + 3, 0);
-    later_alien.record_type = 7;
+    later_alien.record_type = 8;
     departure_first.push(later_alien);
 
     let h2 = capture(
@@ -1414,7 +1448,7 @@ fn the_gap_a_capture_names_is_the_first_refusing_records_in_file_order() {
         "the departure comes first, so fault replay is the gap: {reason2}"
     );
     assert!(
-        !reason2.contains("record_type 7"),
+        !reason2.contains("record_type 8"),
         "…and NOT the later alien record: {reason2}"
     );
     h2.cleanup();
@@ -1718,6 +1752,7 @@ fn a_peer_ending_shorter_renders_the_folds_instant_and_names_it_as_the_fold() {
         0,
         false,
         &peer,
+        &[],
     );
 
     // PRECONDITION, and the one this arm turns on: the BAG's own trace records
@@ -1816,6 +1851,7 @@ fn a_final_step_tied_to_its_predecessors_target_ends_the_range_below_the_tie() {
         0,
         false,
         &[],
+        &[],
     );
 
     let m = flashback_manifest(&h.bag);
@@ -1839,6 +1875,7 @@ fn a_final_step_tied_to_its_predecessors_target_ends_the_range_below_the_tie() {
         "steps 0 and 1 are carried (a boundary and a fire each); steps 2 and 3 are \
          removed together: {m}"
     );
+    assert_eq!(m["handoff"]["trace_end_cut_steps"].as_u64(), Some(2));
     let end_cut = m["handoff"]["trace_end_cut"]
         .as_str()
         .expect("the handoff states the capture's end cut");
@@ -1881,6 +1918,7 @@ fn a_rank_with_no_complete_step_declines_the_resume_claim() {
         0,
         false,
         &peer,
+        &[],
     );
 
     let m = flashback_manifest(&h.bag);
@@ -1912,6 +1950,7 @@ fn a_run_with_no_trace_ring_still_captures_and_says_it_is_not_resimmable() {
 
     let m = flashback_manifest(&h.bag);
     assert_eq!(carried_records(&m), 0, "no ring, no trace: {m}");
+    assert_eq!(m["handoff"]["trace_end_cut_steps"].as_u64(), Some(0));
     // …and the manifest says WHICH absence it is. The two causes must never be
     // spelled as each other, so this arm pins the NO-RINGS one by the fact that
     // separates them.
@@ -2121,6 +2160,67 @@ fn two_captures_of_one_stimulus_carry_byte_identical_traces() {
     b.cleanup();
 }
 
+/// The first kept boundary of a capture is the one the recorder flags when the
+/// checkpoint at the anchor reopened every writer run: its `global_level` sets
+/// `STEP_BOUNDARY_FLAG_RUNS_REOPENED`. The capture keeps that record as the
+/// ring was handed it, flag bit included, byte for byte.
+#[test]
+fn a_capture_keeps_its_first_boundarys_reopen_flag() {
+    let flagged = TraceRingRecord {
+        global_level: STEP_BOUNDARY_FLAG_RUNS_REOPENED,
+        ..boundary(ANCHOR_STEP + 1)
+    };
+    let trace: Vec<TraceRingRecord> = trace_across_the_anchor()
+        .into_iter()
+        .map(|r| {
+            if r.record_type == RECORD_TYPE_STEP_BOUNDARY && r.step == ANCHOR_STEP + 1 {
+                flagged
+            } else {
+                r
+            }
+        })
+        .collect();
+    assert_eq!(
+        trace.iter().filter(|r| **r == flagged).count(),
+        1,
+        "premise: the trace holds the flagged boundary exactly once"
+    );
+    let h = capture(
+        "reopen_flag",
+        &trace,
+        &full_anchor(),
+        64 * 1024 * 1024,
+        true,
+    );
+
+    let payloads = trace_payloads(&h.bag);
+    let oracle: Vec<Vec<u8>> = expected_kept()
+        .iter()
+        .map(|r| {
+            if r.record_type == RECORD_TYPE_STEP_BOUNDARY && r.step == ANCHOR_STEP + 1 {
+                flagged.as_bytes().to_vec()
+            } else {
+                r.as_bytes().to_vec()
+            }
+        })
+        .collect();
+    assert_eq!(
+        payloads.first().map(Vec::as_slice),
+        Some(flagged.as_bytes().as_slice()),
+        "the capture's first record is the flagged boundary as pushed"
+    );
+    assert_eq!(payloads, oracle, "every kept record is the pushed bytes");
+    let first = TraceRingRecord::from_bytes(payloads[0].as_slice().try_into().expect("40 bytes"));
+    assert_eq!(
+        cerulion_core::trace_ring::step_boundary_flags(first.global_level)
+            .map(|f| f.runs_reopened()),
+        Ok(true),
+        "the kept boundary decodes as reopened"
+    );
+
+    h.cleanup();
+}
+
 /// **A ONE-WORKER-GROUP capture resolves its node map, departure ring and all,
 /// and the RESOLUTION is real, not a relaxed count.**
 ///
@@ -2176,4 +2276,402 @@ fn a_one_group_capture_resolves_its_node_map_despite_the_departure_ring() {
         "…and it is refused for the ANCHOR, not for an ambiguity the departure ring never \
          created: {reason}"
     );
+}
+
+// ===========================================================================
+// The coordination stamp: a free-run capture whose ranks begin apart
+// ===========================================================================
+
+/// A `recorder.json` as `graph run --record` hands it to its recorder, stamping
+/// `coordination` with the JSON value `coordination`.
+fn recorder_json(coordination: &str) -> (String, Vec<u8>) {
+    (
+        cerulion_bagd::RECORDER_JSON_ATTACHMENT.to_string(),
+        format!(
+            r#"{{"arch":"aarch64","os":"linux","cerulion_version":"2.0.0","recorded_at_ns":7,"trace_format":10,"coordination":{coordination},"node_external":{{"probe":false}}}}"#
+        )
+        .into_bytes(),
+    )
+}
+
+/// Rank 0's trace from the run's own step 0, and a PEER's on its own ring
+/// beginning at step 5: the shape of a capture whose peer kept a checkpoint
+/// and resumed from it while rank 0 kept none. No state is pushed, so no anchor
+/// is embedded and every record is kept but each rank's last, unproven step.
+///
+/// HAND ORACLE. Rank 0 keeps steps 0 to 2, the peer keeps 5 to 7.
+fn ranks_that_begin_apart() -> (Vec<TraceRingRecord>, Vec<TraceRingRecord>) {
+    let rank0 = (0..=3u64)
+        .flat_map(|step| [boundary(step), fire(step, 0)])
+        .collect();
+    let peer = (5..=8u64)
+        .flat_map(|step| [boundary(step), fire(step, 0)])
+        .collect();
+    (rank0, peer)
+}
+
+/// One capture of [`ranks_that_begin_apart`] handed `recorder` beside the graph.
+fn capture_ranks_that_begin_apart(tag: &str, recorder: (String, Vec<u8>)) -> Harness {
+    let (rank0, peer) = ranks_that_begin_apart();
+    capture_inner_full(
+        tag,
+        &rank0,
+        &[],
+        64 * 1024 * 1024,
+        true,
+        Some(GRAPH_YAML),
+        false,
+        0,
+        false,
+        &peer,
+        &[recorder],
+    )
+}
+
+/// The ranks the bag's own trace records carry, and each one's first kept step.
+fn first_steps_by_rank(bag: &Path) -> std::collections::BTreeMap<u32, u64> {
+    let mut firsts = std::collections::BTreeMap::new();
+    for payload in trace_payloads(bag) {
+        for raw in payload.as_chunks::<{ TRACE_RECORD_SIZE as usize }>().0 {
+            let record = TraceRingRecord::from_bytes(raw);
+            if record.record_type == RECORD_TYPE_STEP_BOUNDARY {
+                firsts.entry(record.rank()).or_insert(record.step);
+            }
+        }
+    }
+    firsts
+}
+
+/// A free-run capture whose peer begins past step 0 while rank 0 begins at
+/// step 0 is stamped not resimmable, with the sentence naming each rank,
+/// through the whole close path: the recorder reads the coordination off the
+/// `recorder.json` it was handed and each rank's first step off the trace it
+/// carries. Two captures of one stimulus write one `anchor` object.
+#[test]
+fn a_free_run_capture_whose_ranks_begin_apart_reads_not_resimmable_naming_each_rank() {
+    let a = capture_ranks_that_begin_apart("apartfree_a", recorder_json(r#""free_run""#));
+    let b = capture_ranks_that_begin_apart("apartfree_b", recorder_json(r#""free_run""#));
+    assert_eq!(
+        first_steps_by_rank(&a.bag),
+        std::collections::BTreeMap::from([(0, 0), (1, 5)]),
+        "PRECONDITION: the bag's own trace has rank 0 from step 0 and the peer from \
+         step 5"
+    );
+    let m = flashback_manifest(&a.bag);
+    assert_eq!(
+        m["anchor"]["embedded"],
+        serde_json::json!(false),
+        "PRECONDITION: no checkpoint is embedded, so the verdict is about where the \
+         ranks begin: {m}"
+    );
+    assert_eq!(m["anchor"]["resimmable"], serde_json::json!(false), "{m}");
+    let reason = m["anchor"]["resimmable_reason"].as_str().unwrap();
+    assert!(reason.starts_with("PARTIAL UNVERIFIED"), "{reason}");
+    assert!(
+        reason.contains("rank 1 starts at step 5 but cannot resume from checkpoint 4"),
+        "{reason}"
+    );
+    assert!(reason.contains("peer (no anchor recorded)"), "{reason}");
+    let n = flashback_manifest(&b.bag);
+    assert_eq!(
+        m["anchor"].to_string(),
+        n["anchor"].to_string(),
+        "two captures of one stimulus write one anchor object"
+    );
+    a.cleanup();
+    b.cleanup();
+}
+
+/// A capture handed a `recorder.json` that is not JSON is stamped not
+/// resimmable, as `bag play --resim` refuses it, on the same traces.
+#[test]
+fn a_capture_whose_recorder_json_is_not_json_reads_not_resimmable() {
+    let h = capture_ranks_that_begin_apart(
+        "apartnotjson",
+        (
+            cerulion_bagd::RECORDER_JSON_ATTACHMENT.to_string(),
+            b"{\"arch\":".to_vec(),
+        ),
+    );
+    let m = flashback_manifest(&h.bag);
+    assert_eq!(m["anchor"]["resimmable"], serde_json::json!(false), "{m}");
+    assert_eq!(
+        m["anchor"]["resimmable_reason"],
+        serde_json::json!(
+            "this capture's `__cerulion/recorder.json` is not JSON, so it states no \
+             coordination contract, and `cerulion bag play --resim` refuses a recording whose \
+             contract it cannot read before it re-executes anything"
+        ),
+        "{m}"
+    );
+    h.cleanup();
+}
+
+// ===========================================================================
+// A multi-rank capture that holds every rank's step 0 and its checkpoints
+// ===========================================================================
+
+/// A COMPLETE checkpoint of both nodes on `rank` at `step`, one final record
+/// each.
+fn checkpoint_on(rank: u32, step: u64) -> Vec<Vec<u8>> {
+    (0..NODES.len() as u32)
+        .map(|node_idx| {
+            let payload = vec![0xC0 + node_idx as u8; 24];
+            encode_record(
+                &StateRecordHeader {
+                    run_id: RUN,
+                    step,
+                    node_idx,
+                    part: 0,
+                    kind: RECORD_KIND_FINAL_V2,
+                    len: payload.len() as u32,
+                    rank,
+                    format_version: STATE_RECORD_FORMAT_VERSION,
+                },
+                &payload,
+            )
+            .to_vec()
+        })
+        .collect()
+}
+
+#[test]
+fn inspect_mixed_worker_checkpoints() {
+    let (startup, later) = ranks_that_begin_apart();
+    let graph = b"nodes:
+  - id: ticker
+    type: source
+  - id: relay
+    type: sink
+  - id: peer
+    type: source
+    outputs:
+      - name: out
+        schema: geometry_msgs/Vector3
+  - id: sink
+    type: sink
+";
+    let checkpoint = checkpoint_on(1, 4);
+    let capture = |tag, state: &[Vec<u8>]| {
+        capture_inner_full(
+            tag,
+            &startup,
+            state,
+            64 * 1024 * 1024,
+            true,
+            Some(graph),
+            false,
+            1,
+            false,
+            &later,
+            &[recorder_json(r#""free_run""#)],
+        )
+    };
+    let complete = capture("peer_ready", &checkpoint);
+    let missing = capture("peer_missing", &[]);
+    assert_eq!(trace_payloads(&complete.bag), trace_payloads(&missing.bag));
+    for (h, expected) in [
+        (&complete, "checkpoint 4 complete"),
+        (&missing, "PARTIAL UNVERIFIED"),
+    ] {
+        let m = flashback_manifest(&h.bag);
+        let steps = first_steps_by_rank(&h.bag);
+        let reason = m["anchor"]["resimmable_reason"].as_str().unwrap();
+        eprintln!("capture {} first steps {steps:?}: {reason}", m["seq"]);
+        assert_eq!(steps, std::collections::BTreeMap::from([(0, 0), (1, 5)]));
+        assert_eq!(m["anchor"]["resimmable"], false);
+        assert!(reason.contains("rank 0 starts at step 0"), "{reason}");
+        assert!(reason.contains("rank 1 starts at step 5"), "{reason}");
+        assert!(reason.contains(expected), "{reason}");
+    }
+    complete.cleanup();
+    missing.cleanup();
+}
+
+/// A free-run capture of two worker ranks, each with its own trace ring and its
+/// own state ring, each anchored at `anchor_step` for both nodes.
+fn two_rank_free_run_capture(tag: &str, trace: &[TraceRingRecord], anchor_step: u64) -> Harness {
+    let state: Vec<Vec<u8>> = checkpoint_on(0, anchor_step)
+        .into_iter()
+        .chain(checkpoint_on(1, anchor_step))
+        .collect();
+    capture_inner_full(
+        tag,
+        trace,
+        &state,
+        64 * 1024 * 1024,
+        true,
+        Some(GRAPH_YAML),
+        false,
+        1,
+        false,
+        trace,
+        &[recorder_json(r#""free_run""#)],
+    )
+}
+
+/// The steps each rank's checkpoint was embedded at, off the manifest.
+fn embedded_steps_by_rank(m: &serde_json::Value) -> std::collections::BTreeMap<String, u64> {
+    m["anchor"]["per_rank"]
+        .as_object()
+        .unwrap_or_else(|| panic!("an embedded checkpoint names its ranks: {m}"))
+        .iter()
+        .map(|(rank, entry)| {
+            let step = entry["step"]
+                .as_u64()
+                .unwrap_or_else(|| panic!("rank {rank} names its step: {entry}"));
+            (rank.clone(), step)
+        })
+        .collect()
+}
+
+/// A free-run capture of two worker ranks that still holds both ranks' step 0
+/// carries the WHOLE trace beside its checkpoints, and reads resimmable.
+///
+/// Both ranks anchored at step 0, the first anchor a run takes. Trimmed through
+/// those checkpoints, each rank's trace would begin at step 1, and a replay
+/// that begins mid run with several state rings is refused, since per-rank
+/// resume is not supported. The whole trace begins at step 0 on every rank, and
+/// a replay from step 0 reads no checkpoint at all, so the capture carries it.
+/// The checkpoints stay in the bag.
+///
+/// HAND ORACLE. Each ring is handed steps 0 to 3, three records a step. The end
+/// cut removes step 3 (no later boundary proves it complete), so each rank keeps
+/// steps 0 to 2: 9 records a rank, 18 in the bag.
+#[test]
+fn a_two_rank_free_run_capture_holding_step_zero_carries_its_whole_trace_and_reads_resimmable() {
+    let a = two_rank_free_run_capture("zeroanchored_a", &trace_from_step_zero(), 0);
+    let b = two_rank_free_run_capture("zeroanchored_b", &trace_from_step_zero(), 0);
+    assert_eq!(
+        a.state_ring_ranks,
+        vec![0, 1],
+        "PRECONDITION: two state rings on two real ranks"
+    );
+    let m = flashback_manifest(&a.bag);
+    assert_eq!(
+        m["anchor"]["embedded"],
+        serde_json::json!(true),
+        "the checkpoints stay in the bag: {m}"
+    );
+    assert_eq!(
+        embedded_steps_by_rank(&m),
+        std::collections::BTreeMap::from([("0".to_string(), 0), ("1".to_string(), 0)]),
+        "PRECONDITION: both ranks anchored at step 0: {m}"
+    );
+    assert_eq!(
+        first_steps_by_rank(&a.bag),
+        std::collections::BTreeMap::from([(0, 0), (1, 0)]),
+        "every rank's trace still begins at step 0"
+    );
+    assert_eq!(carried_records(&m), 18, "{m}");
+    assert_eq!(m["anchor"]["resimmable"], serde_json::json!(true), "{m}");
+    let reason = m["anchor"]["resimmable_reason"]
+        .as_str()
+        .expect("a verdict states its reason");
+    assert!(
+        reason.contains("step 0"),
+        "the verdict names the window: {reason}"
+    );
+    assert_eq!(
+        trace_payloads(&a.bag),
+        trace_payloads(&b.bag),
+        "two captures of one stimulus carry one trace"
+    );
+    a.cleanup();
+    b.cleanup();
+}
+
+/// The same two-rank free-run shape whose window begins MID RUN keeps its trim
+/// and its refusal: with no step 0 to replay from, only a resume could use the
+/// checkpoints, and a resume of several state rings is refused.
+///
+/// HAND ORACLE. Both ranks anchored at `ANCHOR_STEP`, so each rank's trace
+/// begins at `ANCHOR_STEP + 1`.
+#[test]
+fn a_two_rank_free_run_capture_that_begins_mid_run_keeps_its_trim_and_reads_not_resimmable() {
+    let h = two_rank_free_run_capture("midanchored", &trace_across_the_anchor(), ANCHOR_STEP);
+    let m = flashback_manifest(&h.bag);
+    assert_eq!(
+        embedded_steps_by_rank(&m),
+        std::collections::BTreeMap::from([
+            ("0".to_string(), ANCHOR_STEP),
+            ("1".to_string(), ANCHOR_STEP)
+        ]),
+        "PRECONDITION: both ranks anchored at the anchor step: {m}"
+    );
+    assert_eq!(
+        first_steps_by_rank(&h.bag),
+        std::collections::BTreeMap::from([(0, ANCHOR_STEP + 1), (1, ANCHOR_STEP + 1)]),
+        "the trace is trimmed through each rank's checkpoint"
+    );
+    assert_eq!(m["anchor"]["resimmable"], serde_json::json!(false), "{m}");
+    let reason = m["anchor"]["resimmable_reason"]
+        .as_str()
+        .expect("a refusal states its reason");
+    assert!(
+        reason.contains("rank 0 starts at step 41 with checkpoint 40 complete"),
+        "{reason}"
+    );
+    assert!(
+        reason.contains("rank 1 starts at step 41 with checkpoint 40 complete"),
+        "{reason}"
+    );
+    h.cleanup();
+}
+
+/// A whole retention that begins at step 0 on rank 0 but whose peer begins at
+/// step 5 is refused too (the ranks begin apart), so the capture keeps its trim
+/// and the trim's own refusal, rather than the whole trace or its sentence.
+///
+/// HAND ORACLE. Rank 0 is handed steps 0 to 3 and anchored at step 0; the peer
+/// is handed steps 5 to 8 and anchored at step 5. Trimmed, rank 0 begins at
+/// step 1 and the peer at step 6, and a resume of several state rings is
+/// refused.
+#[test]
+fn a_two_rank_capture_whose_whole_trace_begins_apart_keeps_its_trim_and_its_refusal() {
+    let rank0 = trace_from_step_zero();
+    let peer: Vec<TraceRingRecord> = (5..=8u64)
+        .flat_map(|step| [boundary(step), fire(step, 0), fire(step, 1)])
+        .collect();
+    let state: Vec<Vec<u8>> = checkpoint_on(0, 0)
+        .into_iter()
+        .chain(checkpoint_on(1, 5))
+        .collect();
+    let h = capture_inner_full(
+        "apartanchored",
+        &rank0,
+        &state,
+        64 * 1024 * 1024,
+        true,
+        Some(GRAPH_YAML),
+        false,
+        1,
+        false,
+        &peer,
+        &[recorder_json(r#""free_run""#)],
+    );
+    let m = flashback_manifest(&h.bag);
+    assert_eq!(
+        embedded_steps_by_rank(&m),
+        std::collections::BTreeMap::from([("0".to_string(), 0), ("1".to_string(), 5)]),
+        "PRECONDITION: each rank anchored at its own first step: {m}"
+    );
+    assert_eq!(
+        first_steps_by_rank(&h.bag),
+        std::collections::BTreeMap::from([(0, 1), (1, 6)]),
+        "the trace stays trimmed through each rank's checkpoint"
+    );
+    assert_eq!(m["anchor"]["resimmable"], serde_json::json!(false), "{m}");
+    let reason = m["anchor"]["resimmable_reason"]
+        .as_str()
+        .expect("a refusal states its reason");
+    assert!(
+        reason.contains("rank 0 starts at step 1 with checkpoint 0 complete"),
+        "{reason}"
+    );
+    assert!(
+        reason.contains("rank 1 starts at step 6 with checkpoint 5 complete"),
+        "{reason}"
+    );
+    h.cleanup();
 }

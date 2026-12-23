@@ -360,12 +360,20 @@ pub enum ProducerAnnotation {
     Annotated,
     /// A single-publisher, graph-owned edge whose reads carry their writer by
     /// RUN: the annotation is staged only when the writer differs from the one
-    /// the stage last annotated, so one writer costs one annotation per
-    /// recording. The bound takes two records over [`Self::Plain`]: the
-    /// annotation that opens the writer's run at each of the two read sites
-    /// ([`writer_run_site`]). A read costs at most one slot in the plain bound
-    /// (a read equal to the pair's read folds into it, as an equal read folds
-    /// into a bare one), so the annotation is the only record a run adds.
+    /// the stage last annotated at the read's site, and again at the first
+    /// read of each site after a checkpoint window opens (the stage's
+    /// `reopen_writer_runs`), so one writer costs one annotation per read site
+    /// per checkpoint window, the recording's first window included. The bound
+    /// takes two records over [`Self::Plain`]: the annotation that opens the
+    /// writer's run at each of the two read sites ([`writer_run_site`]), which
+    /// is the most one writer opens in one merge window, in the recording's
+    /// first checkpoint window and in every reopened one alike. A writer switch
+    /// in a merge window that already holds both openings has no reserve left:
+    /// its pair fits only in the plain bound's slack, and a pair that does not
+    /// fit is refused as one pair, counted and marked like any drop at the rim.
+    /// A read costs at most one slot in the plain bound (a read equal to the
+    /// pair's read folds into it, as an equal read folds into a bare one), so
+    /// the annotation is the only record a run adds.
     WriterRuns,
     /// An edge whose reads carry no annotation: one record per read.
     Plain,
@@ -1223,6 +1231,15 @@ pub enum ReadOutcomeKind {
     /// (`ReadOutcomeStage::room`); otherwise none is, and the read names only
     /// its newest frame.
     BatchFrame = 8,
+    /// A single-frame take (`CerulionSubscriber::try_receive_one` and its
+    /// owned twin, `trace_format` 13) delivered one frame: `served_seq` is
+    /// that frame's wire sequence, `popped` is 1, the role is `Body`. It is
+    /// not [`Self::Served`] because a take removes only the frame it names:
+    /// on a latest-value input the queue can still hold frames after it,
+    /// where a `Served` read drained the queue to its newest frame. A take
+    /// that finds the queue empty stages [`Self::NoFrame`], as every other
+    /// empty read does.
+    Taken = 9,
 }
 
 impl ReadOutcomeKind {
@@ -1369,8 +1386,10 @@ struct StageInner {
     /// the read log attributes it to that annotation. Set only when an
     /// annotation is admitted, so a pair dropped at the rim leaves the old
     /// writer in place and the next read of the new writer is annotated again.
-    /// Cleared by `arm`, and by a drain whose consumer refused an annotation,
-    /// so a run never continues past an annotation the read log does not hold.
+    /// Cleared by `arm`, by `reopen_writer_runs` at the head of every checkpoint
+    /// window after the first, and by a drain whose consumer refused an
+    /// annotation, so a run never continues past an annotation the read log
+    /// does not hold.
     run_writer: [Option<u64>; 2],
     /// The last sequence this input SERVED (`Served` / `DrainedBatch`) — the
     /// "last accepted" a `Decimated` record reports (on a sample-gated input
@@ -1430,11 +1449,12 @@ fn resolve_seq_slot(inner: &mut StageInner, kind: ReadOutcomeKind, served_seq: O
         ReadOutcomeKind::Served
         | ReadOutcomeKind::Held
         | ReadOutcomeKind::DrainedBatch
-        | ReadOutcomeKind::BatchFrame => served_seq.map(u64::from).unwrap_or(STAGE_NO_FRAME),
+        | ReadOutcomeKind::BatchFrame
+        | ReadOutcomeKind::Taken => served_seq.map(u64::from).unwrap_or(STAGE_NO_FRAME),
     };
     if matches!(
         kind,
-        ReadOutcomeKind::Served | ReadOutcomeKind::DrainedBatch
+        ReadOutcomeKind::Served | ReadOutcomeKind::DrainedBatch | ReadOutcomeKind::Taken
     ) {
         if let Some(seq) = served_seq {
             inner.last_served_seq = Some(seq);
@@ -1522,6 +1542,17 @@ pub struct ReadOutcomeStage {
     /// recorded partner and fill rim slots the recording left free. Read by
     /// the subscriber before each multi-frame read, one `Acquire` load.
     records_batch_frames: AtomicBool,
+    /// Is a single-frame take (`CerulionSubscriber::try_receive_one` and its
+    /// owned twin) a recorded read? `true` at creation, the shape every trace
+    /// format 13 recorder writes: the take consults the replay read gate,
+    /// stages a `Served` record (popped 1) or a `NoFrame` record at an empty
+    /// queue under the `Body` role, and pays the `block` credit word for what it
+    /// popped. A REPLAY adopts the recording's own rule through
+    /// [`Self::adopt_single_take_records`]: below format 13 a take recorded
+    /// nothing and paid no credit, so a replay of such a bag takes the same
+    /// unrecorded path, and a fed replay reports it as an unrecorded take. Read
+    /// by the subscriber at the top of each take, one `Acquire` load.
+    records_single_takes: AtomicBool,
     /// Does `record_with_producer` stage the annotation before EVERY read,
     /// rather than only when the writer differs from the one the read's site
     /// last annotated? `false` at creation, the writer-run rule. The runtime
@@ -1554,6 +1585,7 @@ impl ReadOutcomeStage {
             armed: AtomicBool::new(false),
             records_every_consult: AtomicBool::new(true),
             records_batch_frames: AtomicBool::new(true),
+            records_single_takes: AtomicBool::new(true),
             annotates_every_read: false,
             pending: AtomicU32::new(0),
             inner: Mutex::new(StageInner::default()),
@@ -1638,6 +1670,30 @@ impl ReadOutcomeStage {
         self.armed.store(true, Ordering::Release);
     }
 
+    /// Open both writer runs again, as [`Self::arm`] leaves them: the next
+    /// annotated read of each read site ([`writer_run_site`]) stages its
+    /// writer's annotation whatever the site last annotated.
+    ///
+    /// The live loop calls it, through `GraphRuntime::reopen_writer_runs_where`,
+    /// at the end of every step a checkpoint is due at, so the read log of
+    /// every checkpoint window names the writer of the first read at each site
+    /// that served a frame in it; a replay calls it at the same boundaries to
+    /// stage what the recording staged. It opens at most both sites again,
+    /// two annotations in any one merge window, which is the run-opening
+    /// reserve [`derive_stage_capacity`] already holds for the recording's
+    /// first window, so no rim moves.
+    ///
+    /// A disarmed stage holds no run and records nothing, so it is left as it
+    /// is, and a reopen never arms one. Right after `arm` it changes nothing.
+    /// It rewrites the two run slots under the uncontended stage lock: no
+    /// allocation, no clock read.
+    pub(crate) fn reopen_writer_runs(&self) {
+        if !self.is_armed() {
+            return;
+        }
+        self.lock_inner().run_writer = [None, None];
+    }
+
     /// TEST SEAM: drive the last staged record's fold count
     /// directly, so the `u32::MAX` saturation boundary is reachable without
     /// four billion real `record` calls.
@@ -1720,8 +1776,30 @@ impl ReadOutcomeStage {
         self.records_batch_frames.load(Ordering::Acquire)
     }
 
+    /// Adopt the RECORDING's single-take rule: is a take through
+    /// `CerulionSubscriber::try_receive_one` or its owned twin a recorded read?
+    /// Called once per stage, before step 0, from
+    /// `GraphRuntime::set_read_log_records_single_takes` with the answer the
+    /// bag's `trace_format` gives; a recording run never calls it and keeps the
+    /// creation value `true`.
+    pub(crate) fn adopt_single_take_records(&self, recorded: bool) {
+        self.records_single_takes.store(recorded, Ordering::Release);
+    }
+
+    /// Whether a take through `CerulionSubscriber::try_receive_one` or its
+    /// owned twin is a recorded read on this stage.
+    ///
+    /// `true` at creation, the shape every trace format 13 recorder writes. A
+    /// replay adopts the recording's own answer before step 0, through
+    /// `GraphRuntime::set_read_log_records_single_takes` over every wired
+    /// stage; a recording run never moves it.
+    #[inline]
+    pub fn records_single_takes(&self) -> bool {
+        self.records_single_takes.load(Ordering::Acquire)
+    }
+
     /// Stage one read outcome. `served_seq` is the served frame's wire
-    /// sequence where the kind carries one (`Served` / `Held` /
+    /// sequence where the kind carries one (`Served` / `Held` / `Taken` /
     /// `DrainedBatch`); for `Decimated` it is IGNORED and the stage's
     /// remembered last-served sequence is reported instead; for `NoFrame` it
     /// is ignored (sentinel). `popped` saturates to `u32` for the packed aux
@@ -1839,8 +1917,10 @@ impl ReadOutcomeStage {
     /// pair that opened the run when it equals it), and the read log
     /// attributes it to the last annotation of its site before it. A
     /// single-writer edge therefore stages one annotation per read site per
-    /// recording. A stage built [`Self::annotating_every_read`] (a multi-writer
-    /// edge) annotates every read instead.
+    /// checkpoint window: [`Self::arm`] opens the recording's first window and
+    /// [`Self::reopen_writer_runs`] each later one. A stage built
+    /// [`Self::annotating_every_read`] (a multi-writer edge) annotates every
+    /// read instead.
     ///
     /// # Atomic-pair admission at the rim
     ///
@@ -2169,6 +2249,9 @@ pub enum DueShape {
         /// served sequence names the last ACCEPTED sequence and not what this
         /// read popped, so the COUNT is enforced and the identity is not.
         identity_unstated: bool,
+        /// True only for a recorded [`ReadSiteRole::Peek`] read, a per-set
+        /// `Sync` matcher peek that parks a frame in `next_head`.
+        peek: bool,
     },
     /// The recorded read served NOTHING and consumed nothing: a recorded none,
     /// or a held read that took no new frame. It is a POSITION a gated consult
@@ -2211,14 +2294,23 @@ impl DueRead {
     /// a caller folding a record cannot mint a pop of nothing.
     #[must_use]
     pub fn pops(pops: u32, served_seq: Option<u32>) -> Self {
-        Self::pops_with_identity(pops, served_seq, false)
+        Self::pops_with_flags(pops, served_seq, false, false)
+    }
+
+    /// [`Self::pops`] for a recorded [`ReadSiteRole::Peek`] read: a per-set
+    /// `Sync` matcher peek that parks a frame into `next_head`. A `pops` of 0
+    /// normalises to [`Self::nothing`] or [`Self::served_without_pop`] with
+    /// `is_peek() == false`.
+    #[must_use]
+    pub fn peek(pops: u32, served_seq: Option<u32>) -> Self {
+        Self::pops_with_flags(pops, served_seq, false, true)
     }
 
     /// [`Self::pops`] for a recorded [`ReadOutcomeKind::Decimated`] read: the
     /// count is enforced and the identity is not.
     #[must_use]
     pub fn decimated(pops: u32, last_accepted: Option<u32>) -> Self {
-        Self::pops_with_identity(pops, last_accepted, true)
+        Self::pops_with_flags(pops, last_accepted, true, false)
     }
 
     /// A read that served nothing and consumed nothing.
@@ -2251,6 +2343,12 @@ impl DueRead {
         self.served_seq
     }
 
+    /// Is this read a recorded per-set `Sync` matcher peek?
+    #[must_use]
+    pub fn is_peek(&self) -> bool {
+        matches!(self.shape, DueShape::Pops { peek: true, .. })
+    }
+
     /// Frames this read must consume: 0 on both pop-less shapes.
     #[must_use]
     pub fn pop_count(&self) -> u32 {
@@ -2260,7 +2358,12 @@ impl DueRead {
         }
     }
 
-    fn pops_with_identity(pops: u32, served_seq: Option<u32>, identity_unstated: bool) -> Self {
+    fn pops_with_flags(
+        pops: u32,
+        served_seq: Option<u32>,
+        identity_unstated: bool,
+        peek: bool,
+    ) -> Self {
         if pops == 0 {
             // A pop of nothing is one of the two pop-less shapes, decided by
             // what the record SERVED. Normalising here is what keeps
@@ -2274,6 +2377,7 @@ impl DueRead {
             shape: DueShape::Pops {
                 pops,
                 identity_unstated,
+                peek,
             },
             served_seq,
         }
@@ -2302,10 +2406,10 @@ pub struct ReadPlanEdge<'a> {
 /// fourth state (both set) nothing would choose between.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum GateBlocker {
-    /// A per-set `Sync` trigger input. Its pops leave the two gated drain
-    /// bodies: `sync_peek_next_stamp` and `sync_discard_head` remove frames
-    /// from the queue through the matcher's ops, so a gate installed here
-    /// would be bypassed rather than enforced.
+    /// An unfed per-set `Sync` trigger input. A fed stage gates the matcher's
+    /// ops (`sync_next_arrived`, `sync_peek_next_stamp`, `sync_discard_head`)
+    /// through its private feed and clears this blocker; an unfed replay keeps
+    /// the blocker so its best-effort path is unchanged.
     PerSetSyncEdge,
     /// A `multi_publisher_topics` edge. The wire sequence is a PER-PUBLISHER
     /// counter, so the due frame is not necessarily the head and a served seq
@@ -2451,10 +2555,11 @@ pub enum ReplayReadViolationKind {
         /// The admission's position in the step's installed plan, from 0.
         ordinal: u32,
     },
-    /// A read on a FED stage took a frame through a path the read log does not
-    /// record (`CerulionSubscriber::try_receive_one` and its owned twin, the
-    /// rmw `take` path). Such a read has no recorded identity, so its frames
-    /// cannot be fed and the replay cannot reproduce it.
+    /// A read on a FED stage took a frame through a path the recording did not
+    /// record: `CerulionSubscriber::try_receive_one` or its owned twin in a bag
+    /// below trace format 13, whose recorder staged no record for a take. Such
+    /// a read has no recorded identity, so its frames cannot be fed and the
+    /// replay cannot reproduce it.
     UnrecordedTake,
 }
 
@@ -2814,8 +2919,112 @@ impl ReadPlanStage {
     /// Beside an `Exact` answer it returns the ordinal of the plan entry it
     /// grants, the position [`crate::replay_feed::ReadFeed::fill`] was called
     /// with; beside any other answer, 0.
+    #[cfg(test)]
     #[inline(never)]
     pub(crate) fn admit_at(&self) -> (GateAnswer, u32) {
+        self.admit_at_site(true)
+    }
+
+    /// Pure read of whether the next spendable entry in this step's plan is a
+    /// recorded per-set `Sync` matcher peek.
+    ///
+    /// Walks past transparent [`DueShape::ServedWithoutPop`] entries from the
+    /// current cursor without advancing it, calling the feed, or allocating.
+    /// Returns `Ok(false)` when unarmed, uninstalled for the current step,
+    /// exhausted, or when the next entry is not a peek. Returns
+    /// `Err(GatePoisoned)` if the gate mutex was poisoned so the caller fails
+    /// closed.
+    #[inline(never)]
+    pub(crate) fn next_is_peek(&self) -> Result<bool, GatePoisoned> {
+        if !self.is_armed() {
+            return Ok(false);
+        }
+        let now = self.now_step.load(Ordering::Acquire);
+        let inner = self.lock_plan()?;
+        if inner.unusable {
+            return Err(GatePoisoned);
+        }
+        if !inner.installed || inner.step != now {
+            return Ok(false);
+        }
+        for due in inner.due.get(inner.cursor..).unwrap_or(&[]) {
+            if matches!(due.shape(), DueShape::ServedWithoutPop) {
+                continue;
+            }
+            return Ok(due.is_peek());
+        }
+        Ok(false)
+    }
+
+    /// Pure read of whether the entry immediately at the current cursor in this
+    /// step's plan is a recorded `HandOff` ([`DueShape::ServedWithoutPop`])
+    /// naming `expected_seq`.
+    ///
+    /// Used by `CerulionSubscriber::sync_next_arrived` when a per-set `Sync`
+    /// trigger input already holds a parked `next_head` (for example after a
+    /// partial tick stopped at an empty context input): live advances that
+    /// parked frame in the current alignment pass only if `sync_discard_head`
+    /// recorded a `HandOff` for its exact sequence before any subsequent pop on
+    /// this stage. Pure read: does not advance `cursor`, call the feed, or
+    /// allocate. Returns `Err(GatePoisoned)` if the gate mutex was poisoned so
+    /// the caller fails closed.
+    #[inline(never)]
+    pub(crate) fn next_is_handoff(&self, expected_seq: Option<u32>) -> Result<bool, GatePoisoned> {
+        if !self.is_armed() {
+            return Ok(false);
+        }
+        let now = self.now_step.load(Ordering::Acquire);
+        let inner = self.lock_plan()?;
+        if inner.unusable {
+            return Err(GatePoisoned);
+        }
+        if !inner.installed || inner.step != now {
+            return Ok(false);
+        }
+        let Some(due) = inner.due.get(inner.cursor) else {
+            return Ok(false);
+        };
+        Ok(matches!(due.shape(), DueShape::ServedWithoutPop) && due.served_seq() == expected_seq)
+    }
+
+    /// Advance the cursor past one recorded `HandOff`
+    /// ([`DueShape::ServedWithoutPop`]) matching `expected_seq` when
+    /// `sync_discard_head` promotes `next_head` during replay.
+    ///
+    /// Keeping the cursor in lockstep with promoted handoffs prevents a stale
+    /// `HandOff` from remaining at `cursor` across subsequent matcher steps in
+    /// the same alignment pass. Does not call the feed or allocate.
+    #[inline(never)]
+    pub(crate) fn consume_handoff(&self, expected_seq: Option<u32>) {
+        if !self.is_armed() {
+            return;
+        }
+        let now = self.now_step.load(Ordering::Acquire);
+        let Ok(mut inner) = self.lock_plan() else {
+            return;
+        };
+        if !inner.installed || inner.step != now {
+            return;
+        }
+        if let Some(due) = inner.due.get(inner.cursor) {
+            if matches!(due.shape(), DueShape::ServedWithoutPop) && due.served_seq() == expected_seq
+            {
+                inner.cursor += 1;
+            }
+        }
+    }
+
+    /// Site-aware twin of [`Self::admit_at`].
+    ///
+    /// `empty_recorded` states whether the recording stages a `NoFrame` record
+    /// when this call site finds an empty queue (`true` at a boundary drain or
+    /// boundary align pass; `false` at a post-fire per-set `Sync` refill pass,
+    /// where an empty queue stages nothing). When `empty_recorded` is `false`,
+    /// hitting an uninstalled step or the end of `due` increments
+    /// `refused_consults` and returns `(GateAnswer::Withhold, 0)` without
+    /// incrementing `unplanned_consults` or minting `UnplannedConsult`.
+    #[inline(never)]
+    pub(crate) fn admit_at_site(&self, empty_recorded: bool) -> (GateAnswer, u32) {
         // An unarmed stage is UNGATED, which is a different fact from a zero
         // quota: the drain takes today's path byte for byte. Answered here so
         // the arm is produced by the one function that can know it, rather than
@@ -2836,36 +3045,39 @@ impl ReadPlanStage {
         // only meaningful while one IS installed.
         if !inner.installed {
             inner.refused_consults = inner.refused_consults.saturating_add(1);
-            match inner.rule {
-                ConsultRule::Counted => {
-                    inner.unplanned_consults = inner.unplanned_consults.saturating_add(1);
-                }
-                // The omission declares that this stage reads nothing this
-                // step, and under a recording that holds a record for every
-                // consult, a consult against that declaration is one the
-                // recording did not make: the same divergence an empty step
-                // plan mints below, minted the same way so the two arms the
-                // plan rules identical really are. `cursor` is the ordinal
-                // because `sweep` resets it to zero at the end of every step
-                // for every armed stage, so the first consult of an omitted
-                // step reads 0 and each one past it reads one more; a constant
-                // 1 would report the second and the tenth consult alike and
-                // spend the stage's violation rim on duplicates. Nothing else
-                // reads a cursor with no plan under it: `sweep` walks
-                // `due[cursor..]`, empty here, and `install_step` resets it.
-                ConsultRule::Recorded => {
-                    let consult = u32::try_from(inner.cursor.saturating_add(1)).unwrap_or(u32::MAX);
-                    inner.cursor = inner.cursor.saturating_add(1);
-                    Self::retain_violation(
-                        &mut inner,
-                        &self.key,
-                        self.rim,
-                        now,
-                        ReplayReadViolationKind::UnplannedConsult {
-                            consult,
-                            planned: 0,
-                        },
-                    );
+            if empty_recorded {
+                match inner.rule {
+                    ConsultRule::Counted => {
+                        inner.unplanned_consults = inner.unplanned_consults.saturating_add(1);
+                    }
+                    // The omission declares that this stage reads nothing this
+                    // step, and under a recording that holds a record for every
+                    // consult, a consult against that declaration is one the
+                    // recording did not make: the same divergence an empty step
+                    // plan mints below, minted the same way so the two arms the
+                    // plan rules identical really are. `cursor` is the ordinal
+                    // because `sweep` resets it to zero at the end of every step
+                    // for every armed stage, so the first consult of an omitted
+                    // step reads 0 and each one past it reads one more; a constant
+                    // 1 would report the second and the tenth consult alike and
+                    // spend the stage's violation rim on duplicates. Nothing else
+                    // reads a cursor with no plan under it: `sweep` walks
+                    // `due[cursor..]`, empty here, and `install_step` resets it.
+                    ConsultRule::Recorded => {
+                        let consult =
+                            u32::try_from(inner.cursor.saturating_add(1)).unwrap_or(u32::MAX);
+                        inner.cursor = inner.cursor.saturating_add(1);
+                        Self::retain_violation(
+                            &mut inner,
+                            &self.key,
+                            self.rim,
+                            now,
+                            ReplayReadViolationKind::UnplannedConsult {
+                                consult,
+                                planned: 0,
+                            },
+                        );
+                    }
                 }
             }
             return (GateAnswer::Withhold, 0);
@@ -2884,46 +3096,49 @@ impl ReadPlanStage {
         loop {
             let Some(due) = inner.due.get(inner.cursor).copied() else {
                 inner.refused_consults = inner.refused_consults.saturating_add(1);
-                match inner.rule {
-                    // Under a recording whose empty drains wrote nothing, an
-                    // EMPTY step plan is the ORDINARY shape (most steps of a
-                    // gated stage name no read) and a consult against it is the
-                    // enforcement working; a consult past a plan that DID hold
-                    // positions is the plan and the drain disagreeing about how
-                    // many reads the step holds, counted and reported.
-                    ConsultRule::Counted => {
-                        if !inner.due.is_empty() {
-                            inner.unplanned_consults = inner.unplanned_consults.saturating_add(1);
+                if empty_recorded {
+                    match inner.rule {
+                        // Under a recording whose empty drains wrote nothing, an
+                        // EMPTY step plan is the ORDINARY shape (most steps of a
+                        // gated stage name no read) and a consult against it is the
+                        // enforcement working; a consult past a plan that DID hold
+                        // positions is the plan and the drain disagreeing about how
+                        // many reads the step holds, counted and reported.
+                        ConsultRule::Counted => {
+                            if !inner.due.is_empty() {
+                                inner.unplanned_consults =
+                                    inner.unplanned_consults.saturating_add(1);
+                            }
                         }
-                    }
-                    // Under a recording that holds a record for every consult,
-                    // the plan has one position per consult the recording made,
-                    // an empty plan included (it consulted zero times here), so
-                    // a consult with no position left is a schedule the
-                    // recording did not take. One position per consult stays
-                    // the invariant: the divergence is minted and the consult
-                    // withholds.
-                    ConsultRule::Recorded => {
-                        let consult =
-                            u32::try_from(inner.cursor.saturating_add(1)).unwrap_or(u32::MAX);
-                        let planned = u32::try_from(inner.due.len()).unwrap_or(u32::MAX);
-                        // The cursor keeps COUNTING past the plan under this
-                        // rule, which is what makes `consult` the ordinal of
-                        // this consult within the step rather than the same
-                        // number on every over-run: the recording holds one
-                        // position per consult it made, so a cursor that
-                        // stopped at the end would name the second and the
-                        // tenth over-run alike. Nothing else reads a cursor
-                        // past the plan: `sweep` walks `due[cursor..]`, which
-                        // is already empty here, and `install_step` resets it.
-                        inner.cursor = inner.cursor.saturating_add(1);
-                        Self::retain_violation(
-                            &mut inner,
-                            &self.key,
-                            self.rim,
-                            now,
-                            ReplayReadViolationKind::UnplannedConsult { consult, planned },
-                        );
+                        // Under a recording that holds a record for every consult,
+                        // the plan has one position per consult the recording made,
+                        // an empty plan included (it consulted zero times here), so
+                        // a consult with no position left is a schedule the
+                        // recording did not take. One position per consult stays
+                        // the invariant: the divergence is minted and the consult
+                        // withholds.
+                        ConsultRule::Recorded => {
+                            let consult =
+                                u32::try_from(inner.cursor.saturating_add(1)).unwrap_or(u32::MAX);
+                            let planned = u32::try_from(inner.due.len()).unwrap_or(u32::MAX);
+                            // The cursor keeps COUNTING past the plan under this
+                            // rule, which is what makes `consult` the ordinal of
+                            // this consult within the step rather than the same
+                            // number on every over-run: the recording holds one
+                            // position per consult it made, so a cursor that
+                            // stopped at the end would name the second and the
+                            // tenth over-run alike. Nothing else reads a cursor
+                            // past the plan: `sweep` walks `due[cursor..]`, which
+                            // is already empty here, and `install_step` resets it.
+                            inner.cursor = inner.cursor.saturating_add(1);
+                            Self::retain_violation(
+                                &mut inner,
+                                &self.key,
+                                self.rim,
+                                now,
+                                ReplayReadViolationKind::UnplannedConsult { consult, planned },
+                            );
+                        }
                     }
                 }
                 return (GateAnswer::Withhold, 0);
@@ -3293,6 +3508,20 @@ impl ReadOutcomeStage {
 }
 
 #[cfg(test)]
+impl ReadPlanStage {
+    /// Poison this gate's mutex for fail-closed unit tests in sibling modules.
+    pub(crate) fn poison_for_test(&self) {
+        let hook = std::panic::take_hook();
+        std::panic::set_hook(Box::new(|_| {}));
+        let _ = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
+            let _guard = self.inner.lock().expect("gate not poisoned yet");
+            panic!("poison ReadPlanStage for test");
+        }));
+        std::panic::set_hook(hook);
+    }
+}
+
+#[cfg(test)]
 pub(crate) fn abi_layout_pins() -> Vec<crate::abi_layout::MeasuredStruct> {
     use crate::abi_layout::{abi_pin_enum, abi_pin_struct};
     vec![
@@ -3303,6 +3532,7 @@ pub(crate) fn abi_layout_pins() -> Vec<crate::abi_layout::MeasuredStruct> {
             armed,
             records_every_consult,
             records_batch_frames,
+            records_single_takes,
             annotates_every_read,
             pending,
             inner
@@ -3329,7 +3559,7 @@ pub(crate) fn abi_layout_pins() -> Vec<crate::abi_layout::MeasuredStruct> {
             // not be added silently.
             run_count
         }),
-        abi_pin_enum!(ReadOutcomeKind { ReadOutcomeKind::Served, ReadOutcomeKind::Held, ReadOutcomeKind::NoFrame, ReadOutcomeKind::DrainedBatch, ReadOutcomeKind::Decimated, ReadOutcomeKind::Truncated, ReadOutcomeKind::Producer, ReadOutcomeKind::BatchFrame }),
+        abi_pin_enum!(ReadOutcomeKind { ReadOutcomeKind::Served, ReadOutcomeKind::Held, ReadOutcomeKind::NoFrame, ReadOutcomeKind::DrainedBatch, ReadOutcomeKind::Decimated, ReadOutcomeKind::Truncated, ReadOutcomeKind::Producer, ReadOutcomeKind::BatchFrame, ReadOutcomeKind::Taken }),
         abi_pin_enum!(ReadSiteRole { ReadSiteRole::Unstamped, ReadSiteRole::Drain, ReadSiteRole::Body, ReadSiteRole::Peek }),
         abi_pin_enum!(ReadStageRole { ReadStageRole::Body, ReadStageRole::Drain }),
         // ABI v27: the ENFORCEMENT side. The subscriber owns a
@@ -3888,6 +4118,265 @@ mod tests {
         assert_eq!(
             kst(&drain_all(&stage)),
             vec![(Producer, 2, Some(0xA)), (Served, 2, None)]
+        );
+    }
+
+    /// The (kind, served sequence, token, role) projection the window-head arms
+    /// read: a reopen is kept per read site, so the role is part of the oracle.
+    fn kstr(
+        drained: &[StagedReadOutcome],
+    ) -> Vec<(ReadOutcomeKind, u64, Option<u64>, ReadSiteRole)> {
+        drained
+            .iter()
+            .map(|r| (r.kind, r.served_seq, r.token, r.role))
+            .collect()
+    }
+
+    /// One read of writer 0xA at each read site, body first: the reads every
+    /// window-head arm below opens a window with.
+    fn read_both_sites(stage: &ReadOutcomeStage, body_seq: u32, drain_seq: u32) {
+        stage.record_with_producer(
+            ReadOutcomeKind::Served,
+            Some(body_seq),
+            1,
+            0xA,
+            ReadSiteRole::Body,
+        );
+        stage.record_with_producer(
+            ReadOutcomeKind::DrainedBatch,
+            Some(drain_seq),
+            1,
+            0xA,
+            ReadSiteRole::Drain,
+        );
+    }
+
+    /// A reopen opens BOTH sites' runs again: in the window after it, each
+    /// site's first read of the writer whose run was open stages its
+    /// annotation, exactly as in the recording's first window, while the window
+    /// between the two continues both runs bare.
+    #[test]
+    fn a_reopen_opens_both_sites_again() {
+        use ReadOutcomeKind::{DrainedBatch, Producer, Served};
+        use ReadSiteRole::{Body, Drain};
+        let stage = rim_stage(0, ReadStageRole::Body);
+        stage.arm();
+        read_both_sites(&stage, 1, 2);
+        assert_eq!(
+            kstr(&drain_all(&stage)),
+            vec![
+                (Producer, 1, Some(0xA), Body),
+                (Served, 1, None, Body),
+                (Producer, 2, Some(0xA), Drain),
+                (DrainedBatch, 2, None, Drain),
+            ],
+            "the arm opens the first window: one annotation per site"
+        );
+        read_both_sites(&stage, 3, 4);
+        assert_eq!(
+            kstr(&drain_all(&stage)),
+            vec![(Served, 3, None, Body), (DrainedBatch, 4, None, Drain)],
+            "inside the window both runs continue bare"
+        );
+        stage.reopen_writer_runs();
+        read_both_sites(&stage, 5, 6);
+        assert_eq!(
+            kstr(&drain_all(&stage)),
+            vec![
+                (Producer, 5, Some(0xA), Body),
+                (Served, 5, None, Body),
+                (Producer, 6, Some(0xA), Drain),
+                (DrainedBatch, 6, None, Drain),
+            ],
+            "the reopened window names the same writer again at both sites"
+        );
+        read_both_sites(&stage, 7, 8);
+        assert_eq!(
+            kstr(&drain_all(&stage)),
+            vec![(Served, 7, None, Body), (DrainedBatch, 8, None, Drain)],
+            "and continues bare after its openings, as the first window did"
+        );
+    }
+
+    /// A reopen on a DISARMED stage stages nothing and arms nothing: the stage
+    /// still records nothing and has no room.
+    #[test]
+    fn a_disarmed_reopen_stages_nothing() {
+        let stage = rim_stage(0, ReadStageRole::Body);
+        stage.reopen_writer_runs();
+        assert!(!stage.is_armed(), "a reopen never arms a stage");
+        read_both_sites(&stage, 1, 2);
+        assert!(
+            drain_all(&stage).is_empty(),
+            "a disarmed stage records nothing, reopened or not"
+        );
+        assert_eq!(stage.room(), 0, "a disarmed stage has no room");
+        assert_eq!(stage.dropped(), 0, "and drops nothing");
+    }
+
+    /// A reopen right after `arm` changes nothing: `arm` already opened both
+    /// runs, so the reopened stage stages the hand sequence the merely armed
+    /// one does.
+    #[test]
+    fn a_reopen_right_after_arm_changes_nothing() {
+        use ReadOutcomeKind::{DrainedBatch, Producer, Served};
+        use ReadSiteRole::{Body, Drain};
+        let expected = vec![
+            (Producer, 1, Some(0xA), Body),
+            (Served, 1, None, Body),
+            (Producer, 2, Some(0xA), Drain),
+            (DrainedBatch, 2, None, Drain),
+            (Served, 3, None, Body),
+            (DrainedBatch, 4, None, Drain),
+        ];
+        let armed = rim_stage(0, ReadStageRole::Body);
+        armed.arm();
+        let reopened = rim_stage(0, ReadStageRole::Body);
+        reopened.arm();
+        reopened.reopen_writer_runs();
+        for stage in [&armed, &reopened] {
+            read_both_sites(stage, 1, 2);
+            read_both_sites(stage, 3, 4);
+        }
+        assert_eq!(kstr(&drain_all(&armed)), expected, "the armed stage");
+        assert_eq!(
+            kstr(&drain_all(&reopened)),
+            expected,
+            "the stage reopened right after its arm"
+        );
+    }
+
+    /// The writer-run stage the capacity arms below drive: depth 16, burst 64,
+    /// which derives 83 (`max(16 + 64, 2 * 16 + 1) + 1 = 81`, plus the two
+    /// run-opening records), pinned by
+    /// `writer_runs_add_one_annotation_per_read_site_to_the_plain_bound`.
+    fn writer_runs_stage_83() -> ReadOutcomeStage {
+        let stage = ReadOutcomeStage::new(
+            0,
+            ReadStageRole::Body,
+            shape(
+                16,
+                ProducerAnnotation::WriterRuns,
+                SyncTriggerShape::Ordinary,
+                FireBurstBound::Fires(64),
+            ),
+        );
+        assert_eq!(stage.capacity(), 83, "PREMISE: the derived rim");
+        stage
+    }
+
+    /// A reopened window holds both of its openings inside the run-opening
+    /// reserve: 81 distinct reads of one writer, 41 at the body site and 40 at
+    /// the drain site, stage 83 records, the rim exactly, and drop none. One
+    /// read more is the first record the window drops.
+    #[test]
+    fn a_reopen_window_holds_both_openings_inside_the_writer_run_reserve() {
+        use ReadOutcomeKind::{DrainedBatch, Producer, Served, Truncated};
+        let stage = writer_runs_stage_83();
+        stage.arm();
+        read_both_sites(&stage, 0, 100);
+        drain_all(&stage);
+        stage.reopen_writer_runs();
+        for seq in 1..=41 {
+            stage.record_with_producer(Served, Some(seq), 1, 0xA, ReadSiteRole::Body);
+        }
+        for seq in 101..=140 {
+            stage.record_with_producer(DrainedBatch, Some(seq), 1, 0xA, ReadSiteRole::Drain);
+        }
+        assert_eq!(stage.room(), 0, "81 reads and 2 openings fill the 83 slots");
+        assert_eq!(stage.dropped(), 0, "and drop nothing");
+        let window = drain_all(&stage);
+        assert_eq!(window.len(), 83, "{window:?}");
+        let annotations: Vec<(usize, u64, ReadSiteRole)> = window
+            .iter()
+            .enumerate()
+            .filter(|(_, r)| r.kind == Producer)
+            .map(|(i, r)| (i, r.served_seq, r.role))
+            .collect();
+        assert_eq!(
+            annotations,
+            vec![(0, 1, ReadSiteRole::Body), (42, 101, ReadSiteRole::Drain)],
+            "one opening per site, each before that site's first read"
+        );
+        assert!(
+            window.iter().all(|r| r.kind != Truncated),
+            "a full window that dropped nothing carries no marker"
+        );
+        stage.reopen_writer_runs();
+        for seq in 1..=41 {
+            stage.record_with_producer(Served, Some(seq), 1, 0xA, ReadSiteRole::Body);
+        }
+        for seq in 101..=141 {
+            stage.record_with_producer(DrainedBatch, Some(seq), 1, 0xA, ReadSiteRole::Drain);
+        }
+        assert_eq!(stage.dropped(), 1, "the 82nd read is the first drop");
+        assert_eq!(
+            drain_all(&stage).last().map(|r| (r.kind, r.popped)),
+            Some((Truncated, 1))
+        );
+    }
+
+    /// A writer switch in a reopened window is a THIRD opening, and the
+    /// reserve holds two. On the 83 rim, 80 reads with both openings leave
+    /// one slot, so the new writer's pair is refused as one pair, counted 2,
+    /// and the old writer's run stays open. CONTROL: the same reads in a window
+    /// that continues both runs leave three slots, and the switch is admitted.
+    #[test]
+    fn a_writer_switch_in_a_reopen_window_is_refused_as_one_pair() {
+        use ReadOutcomeKind::{DrainedBatch, Producer, Served, Truncated};
+        let fill = |stage: &ReadOutcomeStage| {
+            for seq in 1..=40 {
+                stage.record_with_producer(Served, Some(seq), 1, 0xA, ReadSiteRole::Body);
+            }
+            for seq in 101..=140 {
+                stage.record_with_producer(DrainedBatch, Some(seq), 1, 0xA, ReadSiteRole::Drain);
+            }
+        };
+
+        let reopened = writer_runs_stage_83();
+        reopened.arm();
+        read_both_sites(&reopened, 0, 100);
+        drain_all(&reopened);
+        reopened.reopen_writer_runs();
+        fill(&reopened);
+        assert_eq!(reopened.room(), 1, "PREMISE: 80 reads and 2 openings");
+        reopened.record_with_producer(Served, Some(200), 1, 0xB, ReadSiteRole::Body);
+        assert_eq!(reopened.dropped(), 2, "the refused pair counts as two");
+        let window = drain_all(&reopened);
+        assert_eq!(window.len(), 83, "82 admitted records and the marker");
+        assert_eq!(
+            window.last().map(|r| (r.kind, r.popped)),
+            Some((Truncated, 2))
+        );
+        assert!(
+            window.iter().all(|r| r.token != Some(0xB)),
+            "no record names the refused writer"
+        );
+        reopened.record_with_producer(Served, Some(41), 1, 0xA, ReadSiteRole::Body);
+        reopened.record_with_producer(Served, Some(201), 1, 0xB, ReadSiteRole::Body);
+        assert_eq!(
+            kst(&drain_all(&reopened)),
+            vec![
+                (Served, 41, None),
+                (Producer, 201, Some(0xB)),
+                (Served, 201, None),
+            ],
+            "the old writer's run stayed open, and the new writer opens its own \
+             at its first admitted read"
+        );
+
+        let continued = writer_runs_stage_83();
+        continued.arm();
+        read_both_sites(&continued, 0, 100);
+        drain_all(&continued);
+        fill(&continued);
+        assert_eq!(continued.room(), 3, "CONTROL: 80 bare reads");
+        continued.record_with_producer(Served, Some(200), 1, 0xB, ReadSiteRole::Body);
+        assert_eq!(continued.dropped(), 0, "CONTROL: the switch fits");
+        assert_eq!(
+            kst(&drain_all(&continued)[80..]),
+            vec![(Producer, 200, Some(0xB)), (Served, 200, None)],
+            "CONTROL: the new writer's pair follows the 80 bare reads"
         );
     }
 
@@ -6634,9 +7123,229 @@ mod tests {
             DueShape::Pops {
                 pops: 2,
                 identity_unstated: false,
+                peek: false,
             }
         );
         assert_eq!(DueRead::decimated(2, Some(9)).pop_count(), 2);
+    }
+
+    #[test]
+    fn due_read_peek_constructor_normalises_zero_and_sets_is_peek() {
+        let zero_none = DueRead::peek(0, None);
+        assert_eq!(zero_none.shape(), DueShape::Nothing);
+        assert!(!zero_none.is_peek());
+        assert_eq!(zero_none.pop_count(), 0);
+
+        let zero_served = DueRead::peek(0, Some(7));
+        assert_eq!(zero_served.shape(), DueShape::ServedWithoutPop);
+        assert_eq!(zero_served.served_seq(), Some(7));
+        assert!(!zero_served.is_peek());
+        assert_eq!(zero_served.pop_count(), 0);
+
+        let one = DueRead::peek(1, Some(12));
+        assert_eq!(
+            one.shape(),
+            DueShape::Pops {
+                pops: 1,
+                identity_unstated: false,
+                peek: true,
+            }
+        );
+        assert!(one.is_peek());
+        assert_eq!(one.pop_count(), 1);
+        assert_eq!(one.served_seq(), Some(12));
+        assert!(!DueRead::pops(1, Some(12)).is_peek());
+        assert!(!DueRead::decimated(1, Some(12)).is_peek());
+        assert!(!DueRead::nothing().is_peek());
+        assert!(!DueRead::served_without_pop(Some(12)).is_peek());
+    }
+
+    #[test]
+    fn next_is_peek_skips_handoffs_and_respects_step_and_poison() {
+        let now = Arc::new(AtomicU64::new(5));
+        let plan = ReadPlanStage::new(
+            plan_key("sync_node", 0, ReadStageRole::Body),
+            ORDINARY_RIM,
+            None,
+            Arc::clone(&now),
+        );
+        // Unarmed returns Ok(false).
+        assert_eq!(plan.next_is_peek(), Ok(false));
+
+        plan.arm(ConsultRule::Recorded).unwrap();
+        // Uninstalled returns Ok(false).
+        assert_eq!(plan.next_is_peek(), Ok(false));
+
+        // Installed for step 5: Drain -> HandOff -> Peek -> Nothing.
+        plan.install_step(
+            5,
+            &[
+                served(1, 10),
+                hand_off(10),
+                DueRead::peek(1, Some(11)),
+                DueRead::nothing(),
+            ],
+        )
+        .unwrap();
+
+        // Wrong step returns Ok(false) without mutating cursor or mismatches.
+        at_step(&now, 6);
+        assert_eq!(plan.next_is_peek(), Ok(false));
+        assert_eq!(plan.mismatches(), 0);
+
+        // Back to step 5: first entry is Drain, not Peek.
+        at_step(&now, 5);
+        assert_eq!(plan.next_is_peek(), Ok(false));
+        // Consuming Drain leaves HandOff then Peek; next_is_peek skips HandOff
+        // without advancing cursor.
+        assert_eq!(plan.admit(), GateAnswer::Exact(served(1, 10)));
+        assert_eq!(plan.next_is_peek(), Ok(true));
+        // Calling twice is pure (cursor did not advance).
+        assert_eq!(plan.next_is_peek(), Ok(true));
+        // Now admit consumes HandOff transparently and grants the Peek.
+        assert_eq!(plan.admit(), GateAnswer::Exact(DueRead::peek(1, Some(11))));
+        // Next entry is Nothing -> Ok(false).
+        assert_eq!(plan.next_is_peek(), Ok(false));
+        assert_eq!(plan.admit(), GateAnswer::Withhold);
+        // Exhausted -> Ok(false).
+        assert_eq!(plan.next_is_peek(), Ok(false));
+
+        // Poisoned mutex returns Err(GatePoisoned) so R-Fail fails closed.
+        let hook = std::panic::take_hook();
+        std::panic::set_hook(Box::new(|_| {}));
+        let caught = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
+            let _guard = plan.inner.lock().expect("not poisoned yet");
+            panic!("poison next_is_peek");
+        }));
+        std::panic::set_hook(hook);
+        assert!(caught.is_err());
+        assert_eq!(plan.next_is_peek(), Err(GatePoisoned));
+    }
+
+    #[test]
+    fn next_is_handoff_and_consume_handoff_respect_cursor_seq_step_and_poison() {
+        let now = Arc::new(AtomicU64::new(5));
+        let plan = ReadPlanStage::new(
+            plan_key("sync_node", 0, ReadStageRole::Body),
+            ORDINARY_RIM,
+            None,
+            Arc::clone(&now),
+        );
+        // Unarmed returns Ok(false) and consume_handoff is a no-op.
+        assert_eq!(plan.next_is_handoff(Some(10)), Ok(false));
+        plan.consume_handoff(Some(10));
+
+        plan.arm(ConsultRule::Recorded).unwrap();
+        // Uninstalled returns Ok(false).
+        assert_eq!(plan.next_is_handoff(Some(10)), Ok(false));
+
+        // Installed for step 5: HandOff(10) -> Peek(11) -> HandOff(11).
+        plan.install_step(5, &[hand_off(10), DueRead::peek(1, Some(11)), hand_off(11)])
+            .unwrap();
+
+        // Wrong step returns Ok(false) without mutating cursor or mismatches.
+        at_step(&now, 6);
+        assert_eq!(plan.next_is_handoff(Some(10)), Ok(false));
+        plan.consume_handoff(Some(10));
+        assert_eq!(plan.mismatches(), 0);
+
+        // Back to step 5: matching HandOff at cursor returns Ok(true); wrong
+        // sequence returns Ok(false); neither moves cursor.
+        at_step(&now, 5);
+        assert_eq!(plan.next_is_handoff(Some(99)), Ok(false));
+        assert_eq!(plan.next_is_handoff(None), Ok(false));
+        assert_eq!(plan.next_is_handoff(Some(10)), Ok(true));
+        assert_eq!(plan.next_is_handoff(Some(10)), Ok(true));
+
+        // Non-matching consume_handoff does not advance cursor.
+        plan.consume_handoff(Some(99));
+        assert_eq!(plan.next_is_handoff(Some(10)), Ok(true));
+
+        // Matching consume_handoff advances cursor onto Peek(11).
+        plan.consume_handoff(Some(10));
+        // Peek(11) is not a HandOff, and next_is_handoff does NOT scan past
+        // Peek(11) to HandOff(11).
+        assert_eq!(plan.next_is_handoff(Some(11)), Ok(false));
+        assert_eq!(plan.next_is_peek(), Ok(true));
+
+        // Consuming Peek(11) exposes HandOff(11).
+        assert_eq!(plan.admit(), GateAnswer::Exact(DueRead::peek(1, Some(11))));
+        assert_eq!(plan.next_is_handoff(Some(11)), Ok(true));
+        plan.consume_handoff(Some(11));
+        assert_eq!(plan.next_is_handoff(Some(11)), Ok(false));
+
+        // Poisoned mutex returns Err(GatePoisoned) so R-Fail fails closed.
+        let hook = std::panic::take_hook();
+        std::panic::set_hook(Box::new(|_| {}));
+        let caught = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
+            let _guard = plan.inner.lock().expect("not poisoned yet");
+            panic!("poison next_is_handoff");
+        }));
+        std::panic::set_hook(hook);
+        assert!(caught.is_err());
+        assert_eq!(plan.next_is_handoff(Some(11)), Err(GatePoisoned));
+    }
+
+    #[test]
+    fn admit_at_site_refill_withholds_past_plan_without_unplanned_consult() {
+        let now = Arc::new(AtomicU64::new(3));
+        let plan = ReadPlanStage::new(
+            plan_key("sync_node", 0, ReadStageRole::Body),
+            ORDINARY_RIM,
+            None,
+            Arc::clone(&now),
+        );
+        plan.arm(ConsultRule::Recorded).unwrap();
+
+        // Uninstalled step with empty_recorded = false: withholds and increments
+        // refused_consults without minting UnplannedConsult.
+        assert_eq!(plan.admit_at_site(false), (GateAnswer::Withhold, 0));
+        assert_eq!(plan.refused_consults(), 1);
+        assert_eq!(plan.unplanned_consults(), 0);
+        assert!(plan.take_violations().is_empty());
+
+        // Installed step with one pop: spending it then probing with
+        // empty_recorded = false withholds silently, while empty_recorded = true
+        // still mints UnplannedConsult.
+        plan.install_step(3, &[served(1, 42)]).unwrap();
+        assert_eq!(
+            plan.admit_at_site(true),
+            (GateAnswer::Exact(served(1, 42)), 0)
+        );
+        assert_eq!(plan.admit_at_site(false), (GateAnswer::Withhold, 0));
+        assert_eq!(plan.refused_consults(), 2);
+        assert_eq!(plan.unplanned_consults(), 0);
+        assert!(plan.take_violations().is_empty());
+
+        // Boundary consult past the plan still mints UnplannedConsult.
+        assert_eq!(plan.admit_at_site(true), (GateAnswer::Withhold, 0));
+        assert_eq!(plan.refused_consults(), 3);
+        let violations = plan.take_violations();
+        assert_eq!(violations.len(), 1);
+        assert_eq!(
+            violations[0].kind,
+            ReplayReadViolationKind::UnplannedConsult {
+                consult: 2,
+                planned: 1,
+            }
+        );
+
+        // Under ConsultRule::Counted, empty_recorded = false also keeps
+        // unplanned_consults at 0 when past a non-empty plan or uninstalled.
+        plan.disarm();
+        plan.arm(ConsultRule::Counted).unwrap();
+        at_step(&now, 4);
+        assert_eq!(plan.admit_at_site(false), (GateAnswer::Withhold, 0));
+        assert_eq!(plan.unplanned_consults(), 0);
+        plan.install_step(4, &[served(1, 43)]).unwrap();
+        assert_eq!(
+            plan.admit_at_site(true),
+            (GateAnswer::Exact(served(1, 43)), 0)
+        );
+        assert_eq!(plan.admit_at_site(false), (GateAnswer::Withhold, 0));
+        assert_eq!(plan.unplanned_consults(), 0);
+        assert_eq!(plan.admit_at_site(true), (GateAnswer::Withhold, 0));
+        assert_eq!(plan.unplanned_consults(), 1);
     }
 
     #[test]

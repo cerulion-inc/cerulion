@@ -51,10 +51,8 @@
 //! attachment. So `bag info` and the `bag play` banner report each channel as
 //! one of:
 //!
-//! - resolvable LOCALLY (this machine compiled the type) — renders;
-//! - resolvable FROM THE BAG (this machine did not, and the bag brought the
-//!   definition) — renders, because `bag play` hands those definitions to a
-//!   running `cerulion-vizd`;
+//! - resolvable locally by hash;
+//! - defined by the bag. The viewer needs a matching layout, including nested types;
 //! - NAMED but undecodable (the bag says what the type is and carries no text,
 //!   and this build's copy hashes differently) — a corpus skew, reported as one;
 //! - unresolvable anywhere — reported as "nothing will render", with the remedy.
@@ -145,7 +143,7 @@ pub struct PlayOptions {
     /// Per channel for the same reason as the offset above.
     pub duration_bound_ns: Option<u64>,
     /// Workspace `schemas/` directory, used to resolve each channel's wire hash
-    /// so the banner can say truthfully whether a viewer will render it.
+    /// before looking for a definition in the bag.
     pub schemas_dir: Option<std::path::PathBuf>,
 }
 
@@ -176,12 +174,21 @@ pub struct ChannelScan {
     /// (a foreign MCAP), which makes the channel unplayable — there is nothing
     /// to validate frames against.
     pub schema_hash: Option<u64>,
+    /// The hash recipe the channel's descriptor states; `None` without a
+    /// descriptor.
+    pub hash_recipe: Option<u32>,
+    /// The hash `bag play` publishes this channel's frames with, when the
+    /// channel was recorded with the earlier hash recipe and a definition
+    /// reproduces its hash (see [`apply_earlier_hashes`]); `None` otherwise,
+    /// and the recorded [`schema_hash`](Self::schema_hash) is published. It
+    /// can equal the recorded hash, for a type that kept its hash.
+    pub current_hash: Option<u64>,
     /// Frames counted on this channel.
     pub frames: u64,
     /// The largest frame (full wire frame: 40-byte header + payload) in bytes.
     pub max_frame_len: usize,
-    /// The first and last MCAP `log_time` seen, in ns. `None` for an empty
-    /// channel.
+    /// The first and last wire timestamps seen, in ns. `None` if no frame
+    /// supplies one.
     pub first_log_time: Option<u64>,
     /// See [`ChannelScan::first_log_time`].
     pub last_log_time: Option<u64>,
@@ -212,6 +219,14 @@ pub struct BagScan {
     /// version 1 user frames, each 8 bytes longer); 0 for a current bag.
     /// Above [`cerulion_bag::LEGACY_UPGRADE_CAP_BYTES`] the walk refuses.
     pub legacy_upgrade_bytes: u64,
+    /// User topics recorded with the earlier hash recipe whose hash a definition
+    /// reproduces and whose current hash is another one: `bag play` publishes
+    /// their frames with the current hash. Filled by [`apply_earlier_hashes`].
+    pub earlier_hash_topics: Vec<String>,
+    /// User topics recorded with the earlier hash recipe whose hash no
+    /// definition reproduces: published as recorded. Filled by
+    /// [`apply_earlier_hashes`].
+    pub earlier_hash_unmatched: Vec<String>,
     /// The longest span WITHIN any single channel, in ns — never a subtraction
     /// across channels, whose stamps share no number line.
     pub span_ns: Option<u64>,
@@ -695,19 +710,12 @@ pub fn select_channels<'a>(
     Ok(selected)
 }
 
-/// How a channel's schema resolves — what a viewer can actually do with its
-/// frames, given this machine's corpus AND the provenance the bag itself carries.
+/// Where the CLI found a channel's schema, if anywhere.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub enum SchemaReading {
-    /// The wire hash resolves against THIS machine's own corpus. Viewers decode
-    /// and render it with nothing further needed. `name` is the resolved
-    /// qualified name, which may be RICHER than what the bag recorded (an
-    /// earlier attach-mode recorder wrote "unknown", since the wire carries no
-    /// name — while the HASH it recorded is exact).
+    /// The wire hash resolves locally, even if the recorder wrote "unknown".
     Local { name: String },
-    /// The hash resolves ONLY because the BAG carries the type's text.
-    /// This machine never compiled it, and the bag is what makes it decodable —
-    /// which is exactly what `bag play` hands to the viewer.
+    /// The bag binds the hash to a name and carries a definition under that name.
     FromBag { name: String },
     /// The bag NAMES the type but carries no text for it, and this machine
     /// cannot resolve the hash either. Almost always a corpus SKEW: the bag was
@@ -738,11 +746,8 @@ impl SchemaReading {
     /// Whether the type RESOLVES at all — locally, or from the definition the
     /// bag carries.
     ///
-    /// Deliberately NOT named for what a VIEWER will render. A `FromBag` reading
-    /// whose definition is workspace-YAML resolves here (this crate has a YAML
-    /// schema parser) and still renders NOTHING in Studio (the daemon does not).
-    /// Conflating those two is precisely the over-claim schema provenance exists to
-    /// remove; renderability is `bag_doc_is_viewable`'s question.
+    /// This identifies the source of the definition, not whether the viewer
+    /// can reproduce the recorded layout.
     pub fn is_resolvable(&self) -> bool {
         matches!(
             self,
@@ -799,7 +804,10 @@ pub fn resolve_schema(
     let Some(hash) = channel.schema_hash else {
         return SchemaReading::NoDescriptor;
     };
-    if let Some(name) = walker.schema_name_for_hash(hash) {
+    // The walker knows the current hash of each type, the bag's own bindings
+    // the hash it recorded: a channel recorded with the earlier hash recipe is
+    // looked up by each in its own terms.
+    if let Some(name) = walker.schema_name_for_hash(channel.current_hash.unwrap_or(hash)) {
         return SchemaReading::Local {
             name: name.to_string(),
         };
@@ -821,41 +829,13 @@ pub fn resolve_schema(
     }
 }
 
-/// Whether the bag's definition of `qualified` is in a form the VIEWER can
-/// actually seed.
-///
-/// This models BOTH of `cerulion-vizd`'s structural refusals, because the banner
-/// built on it promises that a `FromBag` topic "will decode and render here"
-/// — and a promise the daemon refuses before the walker ever sees the doc is the
-/// exact success-shaped failure schema provenance exists to remove.
-///
-/// 1. **ENCODING.** The daemon parses only ROS `.msg` definitions: the
-///    workspace-YAML schema parser lives in this crate, which the daemon must
-///    not depend on (it pulls the whole rerun SDK the other way). So a
-///    YAML-encoded definition is genuinely decodable HERE — `topic echo` and
-///    `bag info` read it — and still renders nothing in Studio.
-/// 2. **NAME.** The daemon REFUSES a side-loaded definition whose
-///    qualified name is a BUILT-IN (`Ctx::schemas` partitions on
-///    `cerulion_viz::schema_registry::is_builtin_schema_name`): docs are folded
-///    into its walker LAST and the layout resolver is last-insert-wins, so
-///    accepting one would redefine that type DAEMON-WIDE, including for live
-///    robot taps unrelated to the bag. A recording made inside a workspace that
-///    SHADOWS a built-in (`schemas/sensor_msgs/msg/Image.msg` — a first-class,
-///    documented configuration; see [`crate::schema_store::SchemaStore::builtin_shadows`])
-///    ships exactly such a doc, so this is reachable with no corpus skew at all.
-///
-/// The predicate is [`crate::schema_store::builtin_has_qualified`], the
-/// same-crate twin of the daemon's: `cerulion_cli_engine` deliberately does NOT
-/// depend on `cerulion_viz` (that edge would pull rerun into every `cerulion`
-/// build), so the two are separate functions over the ONE embedded registry,
-/// `native_ros2_messages::BUILTIN_MSGS`. Each has its own oracle test against
-/// that registry.
-///
-/// A name with no doc at all is not viewable either: only
-/// [`SchemaReading::FromBag`] reaches this, and that arm exists precisely
-/// because a doc was found, so the `false` is the correct answer for any caller
-/// that asks about a name the bag only NAMES.
-fn bag_doc_is_viewable(catalog: Option<&cerulion_bag::BagSchemaCatalog>, qualified: &str) -> bool {
+/// A custom `.msg` can pass the viewer's name and encoding checks even when
+/// a nested type resolves differently there. Only the viewer can check the
+/// resulting layout against the frame's schema hash.
+fn bag_doc_is_custom_msg(
+    catalog: Option<&cerulion_bag::BagSchemaCatalog>,
+    qualified: &str,
+) -> bool {
     if crate::schema_store::builtin_has_qualified(qualified) {
         return false;
     }
@@ -1086,6 +1066,8 @@ pub fn scan_bag(reader: &BagReader, path: &Path) -> CliResult<BagScan> {
         legacy_wire_header_topics,
         legacy_passthrough_frames,
         legacy_upgrade_bytes,
+        earlier_hash_topics: Vec::new(),
+        earlier_hash_unmatched: Vec::new(),
         span_ns,
         completeness: completeness_text,
         finalized,
@@ -1116,10 +1098,48 @@ fn new_channel_scan(topic: &str, meta: Option<&BagChannel>) -> ChannelScan {
             .filter(|s| !s.is_empty())
             .unwrap_or_else(|| ATTACH_SCHEMA_NAME.to_string()),
         schema_hash: meta.and_then(|m| m.descriptor).map(|d| d.schema_hash),
+        hash_recipe: meta.and_then(|m| m.descriptor).map(|d| d.hash_recipe),
+        current_hash: None,
         frames: 0,
         max_frame_len: 0,
         first_log_time: None,
         last_log_time: None,
+    }
+}
+
+/// Settle the hash each channel of `scan` is published with. A channel recorded
+/// with the earlier hash recipe takes the current hash of the definition that
+/// reproduces its recorded hash ([`crate::bag_hash_remap::EarlierHashes`]); a
+/// hash no definition reproduces stays as recorded and is listed in
+/// [`BagScan::earlier_hash_unmatched`]. `bag play` then rewrites each frame of
+/// a channel whose [`ChannelScan::current_hash`] is not its recorded hash. A
+/// bag whose channel table cannot be read (it is not finalized) has nothing to
+/// settle.
+pub fn apply_earlier_hashes(
+    scan: &mut BagScan,
+    reader: &BagReader,
+    catalog: Option<&cerulion_bag::BagSchemaCatalog>,
+    schemas_dir: Option<&Path>,
+) {
+    let channels = reader.channels().unwrap_or_default();
+    let earlier =
+        crate::bag_hash_remap::EarlierHashes::for_channels(&channels, catalog, schemas_dir);
+    for c in &mut scan.channels {
+        let (Some(recipe), Some(recorded)) = (c.hash_recipe, c.schema_hash) else {
+            continue;
+        };
+        if recipe != cerulion_core::trace::bag::PREVIOUS_HASH_RECIPE || recorded == 0 {
+            continue;
+        }
+        match earlier.effective_hash(recipe, recorded) {
+            Some(current) => {
+                c.current_hash = Some(current);
+                if current != recorded {
+                    scan.earlier_hash_topics.push(c.topic.clone());
+                }
+            }
+            None => scan.earlier_hash_unmatched.push(c.topic.clone()),
+        }
     }
 }
 
@@ -1151,6 +1171,7 @@ pub fn bag_info(path: &Path, schemas_dir: Option<&Path>) -> CliResult<String> {
     // The bag's own schema provenance, so a vendor type this machine
     // never compiled still reports its real name and its decodability.
     let catalog = reader.schema_catalog();
+    apply_earlier_hashes(&mut scan, &reader, catalog.as_ref(), schemas_dir);
     // The coverage manifest. `bag info` is where it is READ — the
     // manifest is written into every finalized bag, and a durable artifact that
     // no shipped command ever surfaces is a claim nobody can check.
@@ -1160,18 +1181,15 @@ pub fn bag_info(path: &Path, schemas_dir: Option<&Path>) -> CliResult<String> {
     // second terminal line: the two answer different questions (what was on the
     // wire vs what state was captured) and escalate on different conditions.
     let state = read_state_coverage(&reader, scan.finalized);
-    // The FLASHBACK section. A capture's manifest states what it
-    // CLAIMS to cover and what it actually holds, and until this it was written
-    // into the bag and surfaced by nothing — so the one number that says a
-    // capture covers two seconds of the thirty it advertises was readable only by
-    // opening the JSON by hand.
-    let flashback = read_flashback_manifest(&reader, scan.finalized);
+    let capture_scope = CaptureMetadataScope::read(&reader);
+    let flashback = read_flashback_manifest_with_scope(&reader, capture_scope);
+    let capture_coverage = matches!(&coverage, CoverageReading::Present(c) if c.window_capture);
     // The record-time PRODUCER ATTRIBUTION. Its own block for the same
     // reason the state one has its own: a `__cerulion/frame_producers` channel
     // written into a bag that no shipped command surfaces is a claim nobody can
     // check (the `prefix_lost` / `mirrors_established` precedent — the PR that
     // adds a durable field renders it).
-    let labels = read_producer_labels(&reader, scan.finalized);
+    let (labels, labels_origin) = read_producer_labels_with_origin(&reader, scan.finalized);
     // The per-topic ABSORBANCE VERDICT. The
     // always-on Flashback plane trades absorbance for a bounded standing
     // footprint. We accept that trade on one condition: the
@@ -1190,11 +1208,48 @@ pub fn bag_info(path: &Path, schemas_dir: Option<&Path>) -> CliResult<String> {
     let state_rings = read_state_rings(&reader, scan.finalized);
     let ros2 = read_ros2_entries(&reader, scan.finalized);
     let mut out = render_scan(&scan, path, &walker, catalog.as_ref());
+    let late_taps = match &coverage {
+        CoverageReading::Present(c) => render_capture_late_taps(c, &scan.channels, capture_scope),
+        _ => String::new(),
+    };
+    if capture_scope != CaptureMetadataScope::ThisFile {
+        out.push_str(&late_taps);
+    }
+    let source_metadata = capture_scope == CaptureMetadataScope::SourceCapture
+        && (capture_coverage
+            || !matches!(
+                flashback,
+                FlashbackReading::Absent | FlashbackReading::IndexUnreadable
+            ));
+    let labels_in_this_file = source_metadata && labels_origin == ProducerLabelOrigin::FileRecords;
+    if labels_in_this_file {
+        out.push_str(&render_producer_labels_in_this_file(&labels));
+    }
+    if source_metadata {
+        out.push_str("\nRecording metadata below describes the source capture.\n");
+    }
     out.push_str(&render_coverage_section(&coverage));
+    if capture_scope == CaptureMetadataScope::ThisFile {
+        out.push_str(&late_taps);
+    }
     out.push_str(&render_state_coverage_section(&state));
     out.push_str(&render_state_rings_section(&state_rings));
-    out.push_str(&render_flashback_section(&flashback));
-    out.push_str(&render_producer_labels_section(&labels));
+    if matches!(flashback, FlashbackReading::Absent) && capture_coverage {
+        out.push_str(if source_metadata {
+            "\nflashback source capture:\n"
+        } else {
+            "\nflashback capture:\n"
+        });
+        out.push_str(
+            "  capture triggers: unknown (capture manifest missing)\n  \
+             recorded replay eligibility: unknown (capture manifest missing)\n",
+        );
+    } else {
+        out.push_str(&render_flashback_section(&flashback));
+    }
+    if !labels_in_this_file {
+        out.push_str(&render_producer_labels_section(&labels));
+    }
     out.push_str(&render_absorbance_section(&absorbance));
     out.push_str(&render_ros2_entries_section(&ros2));
     Ok(out)
@@ -1407,27 +1462,50 @@ pub enum ProducerLabelReading {
 /// An older bag has no such channel and no such records, so the fallback
 /// finds nothing and renders nothing — exactly what [`ProducerLabelReading::Absent`]
 /// rendered for it before.
+#[derive(Clone, Copy, PartialEq, Eq)]
+enum ProducerLabelOrigin {
+    HealthManifest,
+    FileRecords,
+}
+
+#[cfg(test)]
 fn read_producer_labels(reader: &BagReader, finalized: bool) -> ProducerLabelReading {
+    read_producer_labels_with_origin(reader, finalized).0
+}
+
+fn read_producer_labels_with_origin(
+    reader: &BagReader,
+    finalized: bool,
+) -> (ProducerLabelReading, ProducerLabelOrigin) {
     match reader.attachment(cerulion_bagd::RECORD_HEALTH_ATTACHMENT) {
-        Ok(Some(att)) => match serde_json::from_slice::<cerulion_bagd::RecordHealth>(&att.data) {
-            Ok(h) => ProducerLabelReading::Present {
-                rows: h
-                    .topics
-                    .into_iter()
-                    .filter(|(_, t)| t.producer_labels > 0 || t.label_catch_up)
-                    .map(|(topic, t)| (topic, t.producer_labels, t.label_catch_up))
-                    .collect(),
-                // The manifest states its own totals; nothing was skipped
-                // reading it.
-                unreportable: 0,
+        Ok(Some(att)) => (
+            match serde_json::from_slice::<cerulion_bagd::RecordHealth>(&att.data) {
+                Ok(h) => ProducerLabelReading::Present {
+                    rows: h
+                        .topics
+                        .into_iter()
+                        .filter(|(_, t)| t.producer_labels > 0 || t.label_catch_up)
+                        .map(|(topic, t)| (topic, t.producer_labels, t.label_catch_up))
+                        .collect(),
+                    // The manifest states its own totals; nothing was skipped
+                    // reading it.
+                    unreportable: 0,
+                },
+                Err(e) => ProducerLabelReading::Malformed {
+                    artifact: cerulion_bagd::RECORD_HEALTH_ATTACHMENT.to_string(),
+                    detail: e.to_string(),
+                },
             },
-            Err(e) => ProducerLabelReading::Malformed {
-                artifact: cerulion_bagd::RECORD_HEALTH_ATTACHMENT.to_string(),
-                detail: e.to_string(),
-            },
-        },
-        Ok(None) if finalized => count_producer_labels_in_place(reader),
-        Ok(None) => ProducerLabelReading::IndexUnreadable,
+            ProducerLabelOrigin::HealthManifest,
+        ),
+        Ok(None) if finalized => (
+            count_producer_labels_in_place(reader),
+            ProducerLabelOrigin::FileRecords,
+        ),
+        Ok(None) => (
+            ProducerLabelReading::IndexUnreadable,
+            ProducerLabelOrigin::HealthManifest,
+        ),
         Err(e) => {
             tracing::debug!(
                 attachment = cerulion_bagd::RECORD_HEALTH_ATTACHMENT,
@@ -1435,7 +1513,10 @@ fn read_producer_labels(reader: &BagReader, finalized: bool) -> ProducerLabelRea
                 "bag info: could not read the attachment index while looking for the producer \
                  labels"
             );
-            ProducerLabelReading::IndexUnreadable
+            (
+                ProducerLabelReading::IndexUnreadable,
+                ProducerLabelOrigin::HealthManifest,
+            )
         }
     }
 }
@@ -1672,6 +1753,15 @@ pub fn render_producer_labels_section(reading: &ProducerLabelReading) -> String 
             }
             out
         }
+    }
+}
+
+fn render_producer_labels_in_this_file(reading: &ProducerLabelReading) -> String {
+    let rendered = render_producer_labels_section(reading);
+    if let Some(rest) = rendered.strip_prefix("\nproducers:") {
+        format!("\nproducers in this file:{rest}")
+    } else {
+        rendered
     }
 }
 
@@ -2376,45 +2466,67 @@ pub fn render_state_rings_section(reading: &StateRingsReading) -> String {
 // The capture manifest, as `bag info` reports it
 // ---------------------------------------------------------------------------
 
-/// What `bag info` found when it went looking for a bag's
-/// [`cerulion_bagd::FLASHBACK_ATTACHMENT`].
-///
-/// The same four arms, and the same reasons, as [`StateCoverageReading`]:
-/// "this is not a capture", "the manifest could not be LOOKED AT", "it is there
-/// and unreadable" and "here is what it says" are four situations with four
-/// remedies.
-///
-/// ABSENT claims nothing about the RECORDER, on the state-manifest precedent: an
-/// ordinary recording carries no capture manifest, and neither does a capture
-/// written before these fields existed.
+/// The result of inspecting the bag's embedded Flashback manifest.
 #[derive(Debug, Clone, PartialEq)]
 pub enum FlashbackReading {
-    /// The bag is FINALIZED and carries no capture manifest — an ordinary
-    /// recording, not a flashback.
+    /// The finalized bag has no capture manifest. This alone does not identify its origin.
     Absent,
     /// The attachment index could not be read, so the manifest could not be
     /// looked at. NOT evidence that none exists.
     IndexUnreadable,
     /// The manifest is present but its JSON did not decode.
     Malformed(String),
-    /// The manifest decoded.
+    /// Recorded claims about this capture. Inspection does not validate them.
     Present(Box<cerulion_bagd::FlashbackManifest>),
+    /// A derived bag copied the manifest. Its claims apply only to the source capture.
+    SourceOnly(Box<cerulion_bagd::FlashbackManifest>),
+    /// The manifest decoded, but the writer header could not be read to establish its scope.
+    HeaderUnreadable,
 }
 
-/// Read the OPTIONAL capture manifest out of a bag.
-///
-/// WARN-NEVER-REFUSE, the `record_coverage.json` precedent exactly: this is
-/// ADDITIVE reporting, so no failure here may turn a readable bag into an
-/// unreadable one.
-fn read_flashback_manifest(reader: &BagReader, finalized: bool) -> FlashbackReading {
+#[derive(Clone, Copy, PartialEq, Eq)]
+enum CaptureMetadataScope {
+    ThisFile,
+    SourceCapture,
+    Unknown,
+}
+
+impl CaptureMetadataScope {
+    fn read(reader: &BagReader) -> Self {
+        match reader.header_library().as_deref() {
+            Some(crate::bag_slice::SLICE_LIBRARY | crate::bag_migrate::MIGRATE_LIBRARY) => {
+                Self::SourceCapture
+            }
+            Some(_) => Self::ThisFile,
+            None => Self::Unknown,
+        }
+    }
+}
+
+/// Read the capture manifest, if present, directly from the MCAP.
+/// This reports what the recorder wrote without running or validating replay.
+pub fn read_flashback_manifest(reader: &BagReader) -> FlashbackReading {
+    read_flashback_manifest_with_scope(reader, CaptureMetadataScope::read(reader))
+}
+
+fn read_flashback_manifest_with_scope(
+    reader: &BagReader,
+    scope: CaptureMetadataScope,
+) -> FlashbackReading {
     match reader.attachment(cerulion_bagd::FLASHBACK_ATTACHMENT) {
         Ok(Some(att)) => {
             match serde_json::from_slice::<cerulion_bagd::FlashbackManifest>(&att.data) {
-                Ok(m) => FlashbackReading::Present(Box::new(m)),
+                Ok(m) => match scope {
+                    CaptureMetadataScope::ThisFile => FlashbackReading::Present(Box::new(m)),
+                    CaptureMetadataScope::SourceCapture => {
+                        FlashbackReading::SourceOnly(Box::new(m))
+                    }
+                    CaptureMetadataScope::Unknown => FlashbackReading::HeaderUnreadable,
+                },
                 Err(e) => FlashbackReading::Malformed(e.to_string()),
             }
         }
-        Ok(None) if finalized => FlashbackReading::Absent,
+        Ok(None) if reader.has_readable_footer() => FlashbackReading::Absent,
         Ok(None) => FlashbackReading::IndexUnreadable,
         Err(e) => {
             tracing::debug!(
@@ -2439,26 +2551,30 @@ pub fn render_flashback_section(reading: &FlashbackReading) -> String {
         FlashbackReading::Absent | FlashbackReading::IndexUnreadable => String::new(),
         FlashbackReading::Malformed(e) => format!(
             "\nflashback: the bag's `{}` is present but MALFORMED ({}), so what this capture \
-             claims to cover cannot be read. The frames themselves are unaffected — only the \
-             report is unavailable for this bag.\n",
+             claims to cover cannot be read. The frames themselves are unaffected.\n  \
+             capture triggers: unknown\n  omitted distinct triggers: unknown\n  \
+             recorded replay eligibility: unknown\n",
             cerulion_bagd::FLASHBACK_ATTACHMENT,
             crate::topic_cmd::sanitize_display(e)
         ),
-        FlashbackReading::Present(m) => render_flashback_manifest(m),
+        FlashbackReading::Present(m) => render_flashback_manifest(m, false),
+        FlashbackReading::SourceOnly(m) => render_flashback_manifest(m, true),
+        FlashbackReading::HeaderUnreadable => String::from(
+            "\nflashback: cannot tell whether the manifest describes this file (MCAP header unreadable).\n  \
+             capture triggers: unknown\n  omitted distinct triggers: unknown\n  \
+             recorded replay eligibility: unknown\n",
+        ),
     }
 }
 
-/// Render a decoded capture manifest. PURE.
-///
-/// # Why the shortfall gets its own sentence
-///
-/// The CLAIM and the ACHIEVEMENT are two numbers an operator has to subtract,
-/// and a report that offers only the claim hides the shortfall. So the
-/// shortfall is stated in words when there is one, and the block stays a single
-/// quiet line when there is not — a capture that covered everything it promised
-/// should not read like a report about coverage.
-fn render_flashback_manifest(m: &cerulion_bagd::FlashbackManifest) -> String {
-    let mut out = String::from("\nflashback capture");
+fn render_flashback_manifest(m: &cerulion_bagd::FlashbackManifest, source_only: bool) -> String {
+    use crate::topic_cmd::sanitize_display;
+
+    let mut out = String::from(if source_only {
+        "\nflashback source capture"
+    } else {
+        "\nflashback capture"
+    });
     if let Some(seq) = m.seq {
         out.push_str(&format!(" #{seq}"));
     }
@@ -2466,6 +2582,62 @@ fn render_flashback_manifest(m: &cerulion_bagd::FlashbackManifest) -> String {
         out.push_str(" (PINNED — excluded from retention eviction)");
     }
     out.push_str(":\n");
+
+    match m.causes.as_deref() {
+        None => out.push_str("  capture triggers: unknown (not recorded)\n"),
+        Some([]) => out.push_str("  capture triggers: none recorded\n"),
+        Some(causes) => {
+            out.push_str("  capture triggers:\n");
+            for cause in causes {
+                out.push_str("    ");
+                out.push_str(&sanitize_display(&cause.kind));
+                if !cause.subject.is_empty() {
+                    out.push_str(" [");
+                    out.push_str(&sanitize_display(&cause.subject));
+                    out.push(']');
+                }
+                out.push_str(": ");
+                out.push_str(&sanitize_display(&cause.detail));
+                out.push('\n');
+            }
+        }
+    }
+    let omissions = match (m.causes_dropped, m.causes_dropped_exact) {
+        (Some(0), Some(true)) => None,
+        (None, _) => Some("unknown (not recorded)".to_string()),
+        (Some(0), _) => Some("unknown (recorded count: 0; exactness unknown)".to_string()),
+        (Some(n), Some(true)) => Some(format!("{n} (exact)")),
+        (Some(n), Some(false)) => Some(format!("at least 1, at most {n}")),
+        (Some(n), None) => Some(format!(
+            "at least 1 (recorded count: {n}; exactness unknown)"
+        )),
+    };
+    if let Some(omissions) = omissions {
+        out.push_str(&format!("  omitted distinct triggers: {omissions}\n"));
+    }
+    if source_only {
+        out.push_str("  replay eligibility: unknown (manifest describes the source capture)\n");
+    } else {
+        let anchor = m.anchor.as_ref();
+        let recorded = anchor.and_then(|anchor| anchor.resimmable);
+        let verdict = match recorded {
+            Some(true) => "yes (replay not run)",
+            Some(false) => "no",
+            None => "unknown (not recorded)",
+        };
+        out.push_str(&format!("  recorded replay eligibility: {verdict}\n"));
+        if let Some(reason) = anchor
+            .and_then(|anchor| anchor.resimmable_reason.as_deref())
+            .filter(|reason| !reason.trim().is_empty())
+        {
+            out.push_str(&format!(
+                "  recorded reason: {}\n",
+                sanitize_display(reason)
+            ));
+        } else if recorded.is_some() {
+            out.push_str("  recorded reason: unknown (not recorded)\n");
+        }
+    }
 
     // The two spans, and the difference. `None` on either side means the bag
     // predates the field, so nothing is asserted about it rather than a zero
@@ -2475,8 +2647,9 @@ fn render_flashback_manifest(m: &cerulion_bagd::FlashbackManifest) -> String {
             let shortfall = m
                 .coverage_shortfall_ms
                 .unwrap_or_else(|| claimed.saturating_sub(achieved));
+            let precision = if (1..1000).contains(&shortfall) { 3 } else { 1 };
             out.push_str(&format!(
-                "  covers {:.1}s of the {:.1}s it claims\n",
+                "  covers {:.precision$}s of the {:.precision$}s it claims (recorder clock)\n",
                 achieved as f64 / 1000.0,
                 claimed as f64 / 1000.0
             ));
@@ -2488,7 +2661,10 @@ fn render_flashback_manifest(m: &cerulion_bagd::FlashbackManifest) -> String {
                 // nobody published in each produce one with NOTHING evicted —
                 // and the byte-ceiling remediation is then wrong twice over,
                 // sending an operator to raise a cap that never bound.
-                out.push_str(&format!("  SHORT BY {:.1}s\n", shortfall as f64 / 1000.0));
+                out.push_str(&format!(
+                    "  SHORT BY {:.precision$}s (recorder clock)\n",
+                    shortfall as f64 / 1000.0
+                ));
                 // …and the CAUSE, only on the manifest's own evidence. `None`
                 // here is an older bag, which makes no claim either way,
                 // so it gets no causal sentence rather than a guessed one.
@@ -2738,9 +2914,13 @@ pub fn render_state_coverage(state: &cerulion_bagd::StateCoverage) -> String {
         ));
     }
     for (node, n) in &state.nodes {
-        let last = match n.last_complete_step {
-            Some(s) => format!("last complete anchor at step {s}"),
-            None => "NO complete anchor".to_string(),
+        // `None` with complete anchors counted is a bag written before the step
+        // was recorded: the anchors are there, only their step is not known, so
+        // the line says that rather than claiming there is none.
+        let last = match (n.last_complete_step, n.anchors_complete) {
+            (Some(s), _) => format!("last complete anchor at step {s}"),
+            (None, 0) => "NO complete anchor".to_string(),
+            (None, _) => "step of its last complete anchor is unknown".to_string(),
         };
         out.push_str(&format!(
             "  {}: {} complete{} — {last}.\n",
@@ -2902,6 +3082,71 @@ pub fn render_coverage_section(reading: &CoverageReading) -> String {
     }
 }
 
+fn render_capture_late_taps(
+    coverage: &cerulion_bagd::RecordCoverage,
+    channels: &[ChannelScan],
+    scope: CaptureMetadataScope,
+) -> String {
+    use std::fmt::Write as _;
+
+    if !coverage.window_capture {
+        return String::new();
+    }
+    let mut late = coverage
+        .tapped
+        .iter()
+        .filter(|(_, tap)| tap.attached_late)
+        .peekable();
+    if late.peek().is_none() {
+        return String::new();
+    }
+    let mut out = String::from(match scope {
+        CaptureMetadataScope::ThisFile => {
+            "late source coverage (taps attached after recording started):\n"
+        }
+        CaptureMetadataScope::SourceCapture => {
+            "\nlate source observations in this file (taps attached late in the source recording):\n"
+        }
+        CaptureMetadataScope::Unknown => {
+            "\nlate source observations in this file (taps marked late in coverage metadata):\n"
+        }
+    });
+    for (topic, _) in late {
+        let channel = channels
+            .binary_search_by(|channel| channel.topic.cmp(topic))
+            .ok()
+            .map(|i| &channels[i]);
+        write!(
+            out,
+            "  {}: start of stream unknown; ",
+            crate::topic_cmd::sanitize_display(topic)
+        )
+        .expect("write to String");
+        match channel {
+            Some(channel) if channel.frames > 0 => {
+                if let Some(ns) = channel.first_log_time {
+                    writeln!(out, "first observed wire timestamp: {ns} ns.")
+                        .expect("write to String");
+                } else {
+                    out.push_str("frames observed, but no readable wire timestamp.\n");
+                }
+            }
+            _ => out.push_str(if scope == CaptureMetadataScope::ThisFile {
+                "no frame observed in this capture.\n"
+            } else {
+                "no frame observed in this file.\n"
+            }),
+        }
+    }
+    if scope == CaptureMetadataScope::ThisFile {
+        out.push_str(
+            "  If you can repeat the operation, confirm a test frame appears in a capture \
+             before retrying.\n",
+        );
+    }
+    out
+}
+
 /// The environment variable that widens bagd's discovery SETTLE window —
 /// re-exported from the crate that OWNS it (and that reads it), never respelled
 /// here, so the remedy this renderer prints cannot name a variable bagd stopped
@@ -3059,8 +3304,8 @@ pub fn render_coverage(coverage: &cerulion_bagd::RecordCoverage) -> String {
             "  this is a FLASHBACK CAPTURE, not a continuous recording: the FRAMES column below \
              is what this WINDOW holds (its recorder kept draining before and after it), and the \
              bag begins no earlier than the window's floor on any topic — so it makes no claim \
-             about the START of any stream. What the capture was ABOUT — its span, its causes \
-             and whether it can be resumed — is in its own `{}`.\n",
+             about the START of any stream. The capture's span, triggers and recorded replay \
+             verdict come from its `{}` attachment.\n",
             cerulion_bagd::FLASHBACK_ATTACHMENT
         ));
     }
@@ -3219,15 +3464,8 @@ pub fn render_coverage(coverage: &cerulion_bagd::RecordCoverage) -> String {
         // data-only tap requests no late-joiner history, so whatever that
         // producer emitted earlier is simply not in the bag.
         //
-        // NOT on a capture. `attached_late` means "the tap attached
-        // after this RECORDER armed", and the always-on window recorder is
-        // spawned before the graph it watches — so on a capture essentially
-        // EVERY row carries it, while saying nothing about whether the WINDOW
-        // begins at that topic's first frame (it never does, on any row). A
-        // marker that is universally true teaches an operator to skim rows,
-        // which is the same argument `is_incomplete`'s own docs make for not
-        // escalating on a condition every real recording meets. The general fact
-        // is stated ONCE, in the capture sentence above.
+        // For a capture, bag info reports the first observation from the
+        // saved frames alongside the manifest's late tap marker.
         let late = if tap.attached_late && !coverage.window_capture {
             "  [attached after the recording started — no back-fill]"
         } else {
@@ -3492,6 +3730,13 @@ pub fn render_coverage(coverage: &cerulion_bagd::RecordCoverage) -> String {
                 "coverage: COMPLETE — every live producer the recorder enumerated is in this \
                  bag.\n",
             );
+        } else if coverage.enumerated && coverage.window_capture {
+            out.push_str(&format!(
+                "coverage: NO GAPS (channel coverage only). Every live producer the recorder \
+                 enumerated has a channel in this bag. The verdict is {}. This verdict does not \
+                 verify frame delivery.\n",
+                held_back_by(coverage),
+            ));
         } else if coverage.enumerated {
             // The qualified verdict, which exists so
             // that an ABSENT `coverage:` line keeps exactly ONE meaning.
@@ -3524,11 +3769,7 @@ pub fn render_coverage(coverage: &cerulion_bagd::RecordCoverage) -> String {
             // ones BELOW it, and a capture can carry either.
             out.push_str(&format!(
                 "coverage: NO GAPS — {} and the verdict is {}.\n",
-                if coverage.window_capture {
-                    "every live producer the recorder enumerated has a channel in this bag,"
-                } else {
-                    "every live producer the recorder enumerated is in this bag,"
-                },
+                "every live producer the recorder enumerated is in this bag,",
                 held_back_by(coverage),
             ));
         }
@@ -3770,7 +4011,10 @@ pub fn render_scan(
         scan.channels.len()
     ));
     match scan.span_ns {
-        Some(ns) => out.push_str(&format!("; span {:.3}s\n", ns as f64 / 1e9)),
+        Some(ns) => out.push_str(&format!(
+            "; span {:.3}s by frame timestamps\n",
+            ns as f64 / 1e9
+        )),
         None => out.push('\n'),
     }
     if !scan.finalized {
@@ -3805,19 +4049,42 @@ pub fn render_scan(
             scan.legacy_wire_header_topics.join(", ")
         ));
         let cap = cerulion_bag::LEGACY_UPGRADE_CAP_BYTES as u64;
-        if scan.legacy_upgrade_bytes > cap {
-            out.push_str(&format!(
+        // `bag migrate` refuses a channel recorded with another hash recipe
+        // than this build's unless it is the previous one and a definition
+        // reproduces its hash, so it is named only where it would take the bag.
+        let migrate_takes_it = scan
+            .channels
+            .iter()
+            .filter(|c| scan.legacy_wire_header_topics.contains(&c.topic))
+            .all(|c| {
+                c.hash_recipe.is_none_or(|r| {
+                    r == cerulion_core::trace::bag::HASH_RECIPE
+                        || (r == cerulion_core::trace::bag::PREVIOUS_HASH_RECIPE
+                            && c.current_hash.is_some())
+                })
+            });
+        match (scan.legacy_upgrade_bytes > cap, migrate_takes_it) {
+            (true, true) => out.push_str(&format!(
                 "note: playing it would hold {} bytes of upgraded frames in memory, past the \
                  {cap}-byte limit, so `bag play` refuses it; write a current copy with \
                  `cerulion bag migrate <BAG>` and play that.\n",
                 scan.legacy_upgrade_bytes
-            ));
-        } else {
-            out.push_str(&format!(
+            )),
+            (true, false) => out.push_str(&format!(
+                "note: playing it would hold {} bytes of upgraded frames in memory, past the \
+                 {cap}-byte limit, so `bag play` refuses it; play it with the release that \
+                 recorded it.\n",
+                scan.legacy_upgrade_bytes
+            )),
+            (false, true) => out.push_str(&format!(
                 "note: playing it holds {} bytes of upgraded frames in memory; `cerulion bag \
                  migrate <BAG>` writes a current copy that needs none.\n",
                 scan.legacy_upgrade_bytes
-            ));
+            )),
+            (false, false) => out.push_str(&format!(
+                "note: playing it holds {} bytes of upgraded frames in memory.\n",
+                scan.legacy_upgrade_bytes
+            )),
         }
     }
     if scan.legacy_passthrough_frames > 0 {
@@ -3825,6 +4092,27 @@ pub fn render_scan(
             "note: {} frame(s) recorded with the 32-byte header cannot be upgraded (shorter than \
              the header, or declaring a size past their end), so they are served unchanged.\n",
             scan.legacy_passthrough_frames
+        ));
+    }
+    if !scan.earlier_hash_topics.is_empty() {
+        out.push_str(&format!(
+            "note: {} topic(s) were recorded with the schema hash of a release before hash \
+             recipe 4, which a node built with this release computes differently ({}). `bag \
+             play` publishes their frames with the current hash of each type, so such a node \
+             receives them; the recording is not changed.\n",
+            scan.earlier_hash_topics.len(),
+            scan.earlier_hash_topics.join(", ")
+        ));
+    }
+    if !scan.earlier_hash_unmatched.is_empty() {
+        out.push_str(&format!(
+            "note: {} topic(s) were recorded with the schema hash of a release before hash \
+             recipe 4, and no single definition in the recording or on this machine reproduces it \
+             ({}). `bag play` publishes their frames as recorded, and a node built with this \
+             release refuses them. Add the type to this workspace's `schemas/` folder, or play \
+             the recording with the release that made it.\n",
+            scan.earlier_hash_unmatched.len(),
+            scan.earlier_hash_unmatched.join(", ")
         ));
     }
     out.push('\n');
@@ -3844,12 +4132,7 @@ pub fn render_scan(
         let mut marker = match &reading {
             SchemaReading::Local { .. } => String::new(),
             SchemaReading::FromBag { name } => {
-                // The viewer refuses a bag definition on TWO structural grounds,
-                // and they carry OPPOSITE remedies, so they get separate rows and
-                // separate notes (see `bag_doc_is_viewable`). Claiming either one
-                // renders would re-create the exact success-shaped failure this
-                // work exists to remove.
-                if bag_doc_is_viewable(catalog, name) {
+                if bag_doc_is_custom_msg(catalog, name) {
                     from_bag.push(c.topic.clone());
                     "  [from the bag's own schema records]".to_string()
                 } else if crate::schema_store::builtin_has_qualified(name) {
@@ -3901,8 +4184,9 @@ pub fn render_scan(
         out.push_str(&format!(
             "\nnote: {} topic(s) carry a type this machine never compiled, and the BAG carries \
              its definition: {}.\n  \
-             `cerulion bag play` hands those definitions to a running `cerulion-vizd`, so they \
-             decode and render here without anyone installing a schema.\n",
+             `cerulion bag play` offers .msg definitions for selected topics and their dependencies \
+             to `cerulion-vizd`. Rendering requires a matching schema hash. Missing nested types \
+             or overrides of built-in types can prevent a match.\n",
             from_bag.len(),
             from_bag.join(", ")
         ));
@@ -4006,6 +4290,19 @@ fn open_bag(path: &Path) -> CliResult<BagReader> {
 struct PlayRoute {
     topic: String,
     injector: IngressInjector,
+    /// `(recorded, current)` when the channel was recorded with the earlier
+    /// hash recipe and its frames are published with another hash.
+    rewrite: Option<(u64, u64)>,
+    /// The copy of a frame the hash is rewritten in, reserved before the
+    /// first frame at the channel's largest. Empty without `rewrite`.
+    scratch: Vec<u8>,
+    /// Frames of a rewritten channel that did not carry the recorded hash.
+    /// They are refused here and never published, so a stray frame that
+    /// already carries the current hash cannot pass for a rewritten one.
+    unrewritten: u64,
+    /// Flood suppression for those frames: a loud first, counted repeats and
+    /// one recovery line.
+    unrewritten_latch: cerulion_core::transport::failure_regime_latch::FailureRegimeLatch,
 }
 
 /// Play `path` onto local iceoryx2 SHM, wall-paced.
@@ -4073,8 +4370,7 @@ pub fn bag_play_with_manager(
 ) -> CliResult<PlaySummary> {
     let rate = validate_rate(opts.rate)?;
     let reader = open_bag(path)?;
-    let scan = scan_bag(&reader, path)?;
-    let selected = select_channels(&scan, &opts.topics)?;
+    let mut scan = scan_bag(&reader, path)?;
 
     let walker = crate::topic_cmd::local_walker_from_workspace(opts.schemas_dir.as_deref());
     // The bag's own schema provenance. It changes what the banner can
@@ -4082,6 +4378,15 @@ pub fn bag_play_with_manager(
     // though this machine never compiled it) and, below, it is what `bag play`
     // hands to a running viewer.
     let catalog = reader.schema_catalog();
+    // A recording made with the earlier hash recipe is published with the
+    // current hash of each type: settle which, before the banner says so.
+    apply_earlier_hashes(
+        &mut scan,
+        &reader,
+        catalog.as_ref(),
+        opts.schemas_dir.as_deref(),
+    );
+    let selected = select_channels(&scan, &opts.topics)?;
     write!(
         banner,
         "{}",
@@ -4479,7 +4784,66 @@ pub fn bag_play_with_manager(
             // into the loaned SHM slot. Outcomes are counted by the injector
             // (and its own flood latch keeps a failure regime from flooding).
             played_channels.insert(channel_id);
-            let _ = routes[route_idx].injector.reinject_raw(frame);
+            let route = &mut routes[route_idx];
+            match route.rewrite {
+                // A channel recorded with the earlier hash recipe: the hash
+                // is rewritten in a copy that was reserved before the loop.
+                // A frame that does not carry the recorded hash is refused and
+                // counted as rejected: published as it is, a frame that
+                // already carries the current hash would pass.
+                Some((recorded, current)) => {
+                    route.scratch.clear();
+                    route.scratch.extend_from_slice(frame);
+                    match cerulion_bag::remap_frame_schema_hash(
+                        &mut route.scratch,
+                        recorded,
+                        current,
+                    ) {
+                        Ok(()) => {
+                            if let Some(refused) = route.unrewritten_latch.on_success() {
+                                tracing::info!(
+                                    topic = %route.topic,
+                                    suppressed = refused,
+                                    "frames on this topic carry the recorded schema hash again"
+                                );
+                            }
+                            let _ = route.injector.reinject_raw(&route.scratch);
+                        }
+                        Err(miss) => {
+                            route.unrewritten += 1;
+                            use cerulion_core::transport::failure_regime_latch::RegimeDecision;
+                            match route.unrewritten_latch.on_failure() {
+                                RegimeDecision::Suppressed { suppressed } => tracing::debug!(
+                                    topic = %route.topic,
+                                    error = %miss,
+                                    suppressed,
+                                    "a frame does not carry its channel's recorded schema hash"
+                                ),
+                                RegimeDecision::Loud => tracing::warn!(
+                                    topic = %route.topic,
+                                    error = %miss,
+                                    "a frame does not carry its channel's recorded schema hash, \
+                                     so it is not published; later ones on this topic are \
+                                     counted only"
+                                ),
+                                RegimeDecision::StillFailing { total, suppressed } => {
+                                    tracing::warn!(
+                                        topic = %route.topic,
+                                        error = %miss,
+                                        total_failures = total,
+                                        suppressed,
+                                        "frames on this topic still do not carry their \
+                                         channel's recorded schema hash and are not published"
+                                    )
+                                }
+                            }
+                        }
+                    }
+                }
+                None => {
+                    let _ = route.injector.reinject_raw(frame);
+                }
+            }
         }
         passes += 1;
         if !opts.repeat {
@@ -4494,7 +4858,7 @@ pub fn bag_play_with_manager(
             TopicPlayback {
                 topic: r.topic.clone(),
                 injected: s.frames,
-                rejected: s.schema_mismatch_drops + s.decode_errors,
+                rejected: s.schema_mismatch_drops + s.decode_errors + r.unrewritten,
                 failed: s.reinject_failure_drops,
             }
         })
@@ -4721,7 +5085,7 @@ fn spawn_schema_offer(
                                         accepted,
                                         offered = docs.len(),
                                         "bag play: handed the bag's schema definitions to \
-                                     cerulion-vizd — its topics decode and render here"
+                                         cerulion-vizd. Rendering still requires matching schema hashes."
                                     );
                                 }
                                 if !rejected.is_empty() && !rejection_announced {
@@ -4784,7 +5148,7 @@ fn open_route(
     if c.frames == 0 {
         return Ok(None);
     }
-    let Some(schema_hash) = c.schema_hash else {
+    let Some(recorded_hash) = c.schema_hash else {
         return Err(
             "the channel carries no Cerulion schema descriptor, so its frames cannot be \
              validated against a schema hash (is this a bag Cerulion wrote?)"
@@ -4816,12 +5180,21 @@ fn open_route(
         .and_then(MaxSliceLen::try_new)
         .ok_or_else(|| format!("the largest recorded frame ({slot} bytes) exceeds u32"))?;
 
+    // The injector admits the hash a node built with this release computes;
+    // for a channel recorded with the earlier hash recipe that is not the
+    // recorded one, and each frame is rewritten to it.
+    let schema_hash = c.current_hash.unwrap_or(recorded_hash);
+    let rewrite = (schema_hash != recorded_hash).then_some((recorded_hash, schema_hash));
     manager
         .create_ingress_injector(&c.topic, schema_hash, max_slice_len)
         .map(|injector| {
             Some(PlayRoute {
                 topic: c.topic.clone(),
                 injector,
+                rewrite,
+                scratch: Vec::with_capacity(if rewrite.is_some() { slot } else { 0 }),
+                unrewritten: 0,
+                unrewritten_latch: Default::default(),
             })
         })
         .map_err(|e| e.to_string())
@@ -5098,6 +5471,8 @@ pub struct RecordOptions {
     ///
     /// `None` is the verb as it was before `--run` existed, byte-for-byte.
     pub run: Option<RunTarget>,
+    /// MCAP chunk compression mode (`ChunkCompression::None` by default).
+    pub compression: cerulion_bag::ChunkCompression,
 }
 
 impl Default for RecordOptions {
@@ -5113,6 +5488,7 @@ impl Default for RecordOptions {
             schema_wait: Duration::from_millis(2_000),
             schemas_dir: None,
             run: None,
+            compression: cerulion_bag::ChunkCompression::None,
         }
     }
 }
@@ -5168,10 +5544,7 @@ impl Default for RecordOptions {
 /// publishes frames under the SHADOW's hash, and the shadow's text is the only
 /// definition that explains that hash, so dropping it turns a channel `topic echo`
 /// and `bag info` can decode from the bag's own records into one they cannot
-/// (`NamedButUndecodable`). A bag is a record of what this machine knew; the
-/// place to state what a VIEWER will do with it is the reader-side
-/// report, which is `bag_doc_is_viewable`'s job and covers bags this recorder
-/// never wrote.
+/// (`NamedButUndecodable`). The reader reports viewer limits separately.
 ///
 /// Never fails — an unreadable schema file is skipped with a `warn!` inside the
 /// builder and the rest still resolve. What lands in the BAG is the pruned
@@ -5933,6 +6306,7 @@ pub fn bag_record_with_manager(
     );
     config.size_cap_bytes = opts.max_bag_size;
     config.schema_wait = opts.schema_wait;
+    config.compression = opts.compression;
     // Hand the recorder this machine's schema knowledge. bagd resolves
     // each learned wire hash through it to NAME the channel (the wire carries no
     // name, so an attach tap can only write "unknown") and prunes it to the
@@ -9078,6 +9452,8 @@ mod tests {
                     topic: (*t).to_string(),
                     schema_name: "geometry_msgs/Vector3".to_string(),
                     schema_hash: Some(builtin_hash()),
+                    hash_recipe: Some(cerulion_core::trace::bag::HASH_RECIPE),
+                    current_hash: None,
                     frames: *n,
                     max_frame_len: 64,
                     first_log_time: Some(0),
@@ -9090,6 +9466,8 @@ mod tests {
             legacy_wire_header_topics: Vec::new(),
             legacy_passthrough_frames: 0,
             legacy_upgrade_bytes: 0,
+            earlier_hash_topics: Vec::new(),
+            earlier_hash_unmatched: Vec::new(),
             span_ns: Some(1),
             completeness: "finalized".to_string(),
             finalized: true,
@@ -9747,6 +10125,63 @@ mod tests {
         assert!(!skew.contains("the BAG carries its definition"), "{skew}");
     }
 
+    #[test]
+    fn a_saved_msg_with_a_nested_builtin_override_does_not_promise_rendering() {
+        let schemas = tempfile::tempdir().unwrap();
+        for (path, text) in [
+            ("acme/msg/Velocity.msg", "geometry_msgs/Vector3 linear\n"),
+            (
+                "geometry_msgs/msg/Vector3.msg",
+                "float64 x\nfloat64 y\nfloat64 z\nfloat64 w\n",
+            ),
+        ] {
+            let file = schemas.path().join(path);
+            std::fs::create_dir_all(file.parent().unwrap()).unwrap();
+            std::fs::write(file, text).unwrap();
+        }
+        let (docs, hashes) = crate::schema_serve::build_schema_docs(schemas.path(), None);
+        let catalog = cerulion_bag::BagSchemaCatalog::new(docs, hashes);
+        let hash = catalog
+            .hashes
+            .iter()
+            .find(|h| h.qualified == "acme/Velocity")
+            .unwrap()
+            .schema_hash;
+        let catalog = catalog.closure_for_hashes([hash]);
+        assert!(catalog
+            .docs
+            .iter()
+            .any(|d| d.qualified == "geometry_msgs/Vector3"));
+
+        let mut scan = scan_of(&[("/velocity", 1), ("/local", 1)]);
+        scan.channels[0].schema_name = ATTACH_SCHEMA_NAME.into();
+        scan.channels[0].schema_hash = Some(hash);
+        scan.channels[0].max_frame_len = WireHeader::SIZE + 4 * size_of::<f64>();
+        let report = render_scan(
+            &scan,
+            Path::new("drive.mcap"),
+            &test_walker(),
+            Some(&catalog),
+        );
+        assert!(
+            report
+                .contains("acme/Velocity (resolved by hash)  [from the bag's own schema records]"),
+            "{report}"
+        );
+        assert!(
+            report
+                .lines()
+                .any(|line| line.starts_with("/local ") && line.ends_with("geometry_msgs/Vector3")),
+            "{report}"
+        );
+        assert!(!report.contains("decode and render here"), "{report}");
+        assert!(
+            report.contains("offers .msg definitions for selected topics and their dependencies"),
+            "{report}"
+        );
+        assert!(report.contains("nested types"), "{report}");
+    }
+
     /// A definition the bag carries in a form the VIEWER cannot seed must not be
     /// reported as renderable.
     ///
@@ -9790,7 +10225,7 @@ mod tests {
         );
         assert!(
             !text.contains("the BAG carries its definition"),
-            "it must NOT be reported alongside the definitions that DO render: {text}"
+            "YAML must not be listed with the .msg definitions offered to the viewer: {text}"
         );
         // The type is still NAMED and still decodable by `topic echo` — the
         // reading itself is unchanged, only the renderability claim differs.
@@ -9802,8 +10237,6 @@ mod tests {
         );
         assert!(text.contains("ws/YamlType"), "{text}");
 
-        // ANTI-TAUTOLOGY: the SAME shape with a `.msg` encoding IS claimed
-        // renderable, so the split above is about the encoding and nothing else.
         let msg_catalog = cerulion_bag::BagSchemaCatalog::new(
             vec![cerulion_core::SchemaDoc {
                 qualified: "ws/YamlType".into(),
@@ -9864,7 +10297,7 @@ mod tests {
             "the fixture must reach FromBag, or this test proves nothing"
         );
         assert!(
-            !bag_doc_is_viewable(Some(&shadow_catalog), "sensor_msgs/Image"),
+            !bag_doc_is_custom_msg(Some(&shadow_catalog), "sensor_msgs/Image"),
             "a doc named after a built-in is refused by the daemon, so it is not viewable"
         );
 
@@ -9903,8 +10336,6 @@ mod tests {
             "a built-in-named .msg is not a wrong-FORM problem: {text}"
         );
 
-        // ANTI-TAUTOLOGY: the SAME doc under a CUSTOM name IS claimed renderable,
-        // so the split is about the name and nothing else.
         let custom = cerulion_bag::BagSchemaCatalog::new(
             vec![cerulion_core::SchemaDoc {
                 qualified: "go/Image".into(),
@@ -9921,8 +10352,8 @@ mod tests {
         assert!(ok.contains("the BAG carries its definition"), "{ok}");
         assert!(!ok.contains("under a BUILT-IN name"), "{ok}");
         assert!(
-            bag_doc_is_viewable(Some(&custom), "go/Image"),
-            "a custom-named .msg doc IS viewable — the predicate is not stuck at false"
+            bag_doc_is_custom_msg(Some(&custom), "go/Image"),
+            "a custom .msg name should pass the viewer's name check"
         );
     }
 
@@ -13399,6 +13830,35 @@ mod state_section {
         assert!(!out.contains("INCOMPLETE"), "{out}");
     }
 
+    /// A node whose complete anchors are counted but whose step the bag did not
+    /// record is said to have an UNKNOWN step, never "NO complete anchor": that
+    /// phrase is for a node that truly has none, and printing it for a node with
+    /// a saved checkpoint tells an operator the incident is uncovered.
+    #[test]
+    fn a_node_with_complete_anchors_and_no_step_is_not_called_anchorless() {
+        let s = state_of(&[
+            ("scanner", node(1, 0, 0, None)),
+            ("controller", node(1, 0, 0, Some(4500))),
+            ("starved", node(0, 0, 0, None)),
+        ]);
+        let out = render_state_coverage_section(&StateCoverageReading::Present(Box::new(s)));
+        assert!(
+            out.contains(
+                "scanner: 1 complete \u{2014} step of its last complete anchor is unknown."
+            ),
+            "{out}"
+        );
+        assert!(
+            out.contains("controller: 1 complete \u{2014} last complete anchor at step 4500."),
+            "{out}"
+        );
+        assert!(
+            out.contains("starved: 0 complete \u{2014} NO complete anchor."),
+            "{out}"
+        );
+        assert_eq!(out.matches("NO complete anchor").count(), 1, "{out}");
+    }
+
     /// A node with NO anchor is named as such, and the incomplete verdict fires
     /// only once an armed plane was seen.
     ///
@@ -14547,11 +15007,18 @@ mod state_section {
             window_cap_bytes: Some(335_544_320),
             truncated_frames: Some(63_451),
             topics_with_no_frames: Some(4),
+            ..Default::default()
         };
         let out = render_flashback_section(&FlashbackReading::Present(Box::new(short.clone())));
         assert!(out.contains("flashback capture #7"), "{out}");
-        assert!(out.contains("covers 2.0s of the 45.0s it claims"), "{out}");
-        assert!(out.contains("SHORT BY 43.0s"), "{out}");
+        assert!(
+            out.contains("covers 2.0s of the 45.0s it claims (recorder clock)"),
+            "{out}"
+        );
+        assert!(
+            out.contains("SHORT BY 43.0s (recorder clock)"),
+            "the shortfall names the clock it is measured on: {out}"
+        );
         // …with the ceiling that caused it and the lever that moves it — this
         // manifest carries the EVIDENCE (`truncated_frames: 63451`), which is
         // what earns the causal sentence.
@@ -14582,6 +15049,54 @@ mod state_section {
             !out.contains("contribute NO frame"),
             "no topic was missing, so nothing is said about one: {out}"
         );
+    }
+
+    #[test]
+    fn the_flashback_block_keeps_subsecond_shortfalls_visible() {
+        for (achieved, saved_shortfall, coverage, shortfall) in [
+            (
+                3_999,
+                Some(1),
+                "3.999s of the 4.000s",
+                Some("0.001s (recorder clock)"),
+            ),
+            (
+                3_985,
+                Some(15),
+                "3.985s of the 4.000s",
+                Some("0.015s (recorder clock)"),
+            ),
+            (
+                3_001,
+                None,
+                "3.001s of the 4.000s",
+                Some("0.999s (recorder clock)"),
+            ),
+            (
+                3_000,
+                Some(1_000),
+                "3.0s of the 4.0s",
+                Some("1.0s (recorder clock)"),
+            ),
+            (4_000, Some(0), "4.0s of the 4.0s", None),
+        ] {
+            let out = render_flashback_section(&FlashbackReading::Present(Box::new(
+                cerulion_bagd::FlashbackManifest {
+                    span_ms: Some(4_000),
+                    achieved_span_ms: Some(achieved),
+                    coverage_shortfall_ms: saved_shortfall,
+                    ..Default::default()
+                },
+            )));
+            assert_eq!(
+                out.lines()
+                    .find_map(|line| line.strip_prefix("  SHORT BY ")),
+                shortfall,
+                "{out}"
+            );
+            let coverage_line = format!("  covers {coverage} it claims (recorder clock)");
+            assert!(out.lines().any(|line| line == coverage_line), "{out}");
+        }
     }
 
     /// The CAUSE is claimed only on evidence.

@@ -733,7 +733,10 @@ fn engine_error(error: String) -> OperationError {
 
 fn file_version(path: &Path) -> Result<String, OperationError> {
     let bytes = std::fs::read(path).map_err(|error| engine_failure(error.into()))?;
-    Ok(format!("{:x}", Sha256::digest(bytes)))
+    Ok(Sha256::digest(bytes)
+        .iter()
+        .map(|byte| format!("{byte:02x}"))
+        .collect())
 }
 
 fn check_expected_version(path: &Path, expected: Option<&str>) -> Result<(), OperationError> {
@@ -1030,6 +1033,16 @@ fn node_modify(
     operation: ModifyOperation,
     expect_version: Option<&str>,
 ) -> Result<Value, OperationError> {
+    if workspace
+        .nodes_dir
+        .join(node_type)
+        .join("node.py")
+        .is_file()
+    {
+        return Err(engine_failure(CliError::Validation(format!(
+            "node '{node_type}' is a Python node; edit it with `cerulion node modify` in the CLI until the workspace daemon supports versioning node.py"
+        ))));
+    }
     let path = workspace
         .nodes_dir
         .join(node_type)
@@ -1878,5 +1891,57 @@ mod tests {
         let error = response.error.expect("error");
         assert_eq!(error.code, "bad_request");
         assert_eq!(error.message, "invalid node type");
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn a_file_version_is_the_lowercase_sha256_hex_of_the_file_bytes() {
+        let scratch = Scratch::new("file-version");
+        let empty = scratch.path().join("empty");
+        let abc = scratch.path().join("abc");
+        std::fs::write(&empty, b"").expect("write the empty file");
+        std::fs::write(&abc, b"abc").expect("write the abc file");
+        // The NIST SHA-256 vectors for the empty message and for "abc".
+        assert_eq!(
+            file_version(&empty).expect("version of the empty file"),
+            "e3b0c44298fc1c149afbf4c8996fb92427ae41e4649b934ca495991b7852b855"
+        );
+        assert_eq!(
+            file_version(&abc).expect("version of the abc file"),
+            "ba7816bf8f01cfea414140de5dae2223b00361a396177a9cb410ff61f20015ad"
+        );
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn node_modify_refuses_python_nodes_without_writing() {
+        let scratch = Scratch::new("python-node-modify-refusal");
+        let root = cerulion_cli_engine::workspace::workspace_create(scratch.path(), "test")
+            .expect("workspace")
+            .root;
+        node_cmd::node_create_with_options(
+            &root.join("nodes"),
+            &root.join("Cargo.toml"),
+            "py_sensor",
+            Some(cerulion_core::MacroPolicy::Period { period_ms: 100 }),
+            &node_cmd::NodeCreateOptions {
+                language: node_cmd::NodeLanguage::Python,
+                ..Default::default()
+            },
+        )
+        .expect("python node create");
+        let py_path = root.join("nodes").join("py_sensor").join("node.py");
+        let before = std::fs::read_to_string(&py_path).expect("read node.py");
+        let root_json = serde_json::to_string(root.to_str().expect("utf8")).unwrap();
+        let response = handle_line(
+            &format!(
+                r#"{{"id":9,"verb":"node.modify","root":{root_json},"node_type":"py_sensor","op":{{"op":"add_port","port_name":"out","schema":"std_msgs/Int32","is_output":true,"is_trigger":false}}}}"#
+            ),
+            &InProcessInspector,
+        );
+        let error = response.error.expect("python node modify must be refused");
+        assert_eq!(error.code, "invalid_request");
+        assert!(error.message.contains("Python node"), "{}", error.message);
+        assert_eq!(std::fs::read_to_string(&py_path).unwrap(), before);
     }
 }

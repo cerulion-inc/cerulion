@@ -46,6 +46,7 @@ pub mod config;
 pub mod epoch;
 pub mod error;
 pub mod identity_cache;
+pub mod local_identity;
 pub mod owner_pair;
 pub mod protocol;
 pub mod reader;
@@ -58,8 +59,8 @@ pub use epoch::{
 pub use config::{
     decode_epoch_cache, encode_epoch_cache, epoch_cache_file_name, parse_account, parse_addrs,
     parse_desk_subject_cert, parse_device_cert, parse_eid, resolve_desk_account, resolve_desk_seed,
-    resolve_epoch_sync, resolve_or_create_desk_seed, resolve_owner_grant, ConnectConfig, DemandSet,
-    OwnerGrantBundle, DEFAULT_ROBOT_TIMEOUT,
+    resolve_epoch_sync, resolve_or_create_desk_seed, resolve_owner_grant, resolve_share_grant,
+    ConnectConfig, DemandSet, OwnerGrantBundle, DEFAULT_ROBOT_TIMEOUT,
 };
 pub use error::{ConnectError, ConnectResult};
 pub use protocol::{

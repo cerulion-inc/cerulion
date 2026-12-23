@@ -121,8 +121,9 @@ const DETAILS_URL: &str = "https://cerulion.com/telemetry";
 
 /// Verbs that record no `cli_command_run`: the consent verb itself (an
 /// opt-out must not be counted), the completion hook a shell runs on every
-/// start, and the recorder daemon, which runs as its own long-lived process.
-const UNRECORDED_VERBS: &[&str] = &["telemetry", "completions", "bagd"];
+/// start, the recorder daemon, the fleet commands, and the hidden `__welcome`
+/// preview, which prints only the welcome card and never the first-run notice.
+const UNRECORDED_VERBS: &[&str] = &["telemetry", "completions", "bagd", "fleet", "__welcome"];
 
 /// Subprocesses a recorded parent spawns; the parent's event covers them.
 const UNRECORDED_SUBVERBS: &[&str] = &["run-worker", "run-gateway"];
@@ -209,6 +210,12 @@ impl CommandRun {
         let (verb, sub) = matches.subcommand()?;
         let subverb = sub.subcommand_name();
         if !is_recorded(verb, subverb) {
+            return None;
+        }
+        // Non-interactive runs authenticated via CERULION_TOKEN follow a strict
+        // no-write policy under HOME / CERULION_HOME, so telemetry does not
+        // acquire consent locks or touch disk.
+        if auth::env_token().is_some() {
             return None;
         }
         if crate::network_switch::engaged(matches, switch) {
@@ -794,10 +801,20 @@ mod tests {
     }
 
     #[test]
-    fn consent_completion_daemon_and_subprocess_verbs_are_unrecorded() {
+    fn consent_completion_daemon_fleet_and_subprocess_verbs_are_unrecorded() {
         assert!(!is_recorded("telemetry", Some("off")));
         assert!(!is_recorded("completions", None));
         assert!(!is_recorded("bagd", None));
+        assert!(!is_recorded("fleet", Some("check")));
+        assert!(!is_recorded("fleet", Some("prepare")));
+        assert!(!is_recorded("fleet", Some("seal")));
+        assert!(!is_recorded("fleet", Some("receive")));
+        assert!(!is_recorded("fleet", Some("verify")));
+        assert!(!is_recorded("fleet", Some("diff")));
+        assert!(!is_recorded("fleet", Some("collector-id")));
+        assert!(!is_recorded("fleet", Some("fingerprint")));
+        assert!(!is_recorded("fleet", Some("test")));
+        assert!(!is_recorded("__welcome", None));
         assert!(!is_recorded("graph", Some("run-worker")));
         assert!(!is_recorded("graph", Some("run-gateway")));
         assert!(is_recorded("graph", Some("run")));

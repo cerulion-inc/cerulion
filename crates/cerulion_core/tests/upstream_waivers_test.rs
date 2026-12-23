@@ -267,6 +267,12 @@ const REACHED_BUT_NOT_WAIVED_2034: &[(&str, &str)] = &[
         "spawns `graph run --record --single-process`; its one arm passed at 4166b190",
     ),
     (
+        "crates/cerulion_cli/tests/flashback_split_units_e2e_test.rs",
+        "spawns a multi-process `graph run` whose `p0` worker hosts two executor units, \
+         and `cerulion flashback`; its one arm passed 4 of 4 runs on Darwin 27 under \
+         `-- --test-threads=1`",
+    ),
+    (
         "crates/cerulion_cli/tests/graph_launch_args_e2e_test.rs",
         "spawns `graph run --single-process` (and one multi-process run its `--yes` guard \
          refuses before any node plugin loads); its 4 macOS arms passed on Darwin 27 \
@@ -280,6 +286,11 @@ const REACHED_BUT_NOT_WAIVED_2034: &[(&str, &str)] = &[
     (
         "crates/cerulion_cli/tests/node_fatal_e2e_test.rs",
         "spawns `graph run --single-process` (plain and `--record`); its 3 macOS arms passed",
+    ),
+    (
+        "crates/cerulion_cli/tests/offline_graph_run_e2e_test.rs",
+        "spawns `graph run --single-process` (plus an offline account refusal); its 2 macOS \
+         arms passed under `-- --test-threads=1`",
     ),
     (
         "crates/cerulion_cli/tests/graph_open_file_limit_e2e_test.rs",
@@ -299,6 +310,12 @@ const REACHED_BUT_NOT_WAIVED_2034: &[(&str, &str)] = &[
         "spawns `graph run no_such_graph` in a workspace with no graphs: the run is \
          rejected before any node plugin loads, so no process asks for a second \
          resource; its 17 arms passed on macOS at 623c500b",
+    ),
+    (
+        "crates/cerulion_cli/tests/verifier_budget_cli_e2e_test.rs",
+        "spawns one `bag play --resim all` child per run, and each child loads its node \
+         plugins once and exits, so no process asks for a second resource after a load; \
+         its one arm passed on Darwin 27 under `-- --test-threads=1`",
     ),
 ];
 
@@ -448,8 +465,8 @@ const WAIVED_2034_BINARIES: &[(&str, &str)] = &[
 ];
 
 /// Binaries whose zero-allocation arms subtract the 2035 publish allocation,
-/// with the number of SUBTRACTION SITES each carries: thirteen sites across
-/// twelve arms in six binaries, because the wide level arm subtracts once per width.
+/// with the number of SUBTRACTION SITES each carries: fourteen sites across
+/// thirteen arms in six binaries, because the wide level arm subtracts once per width.
 ///
 /// Paths are relative to the WORKSPACE root, not to this crate: the CLI engine arm
 /// lives in `cerulion_cli_engine`, and CI found it after a core-only inventory
@@ -461,7 +478,7 @@ const WAIVED_2035: &[(&str, usize)] = &[
         1,
     ),
     ("crates/cerulion_core/tests/node_host_abi_test.rs", 2),
-    ("crates/cerulion_core/tests/step_zero_alloc_test.rs", 6),
+    ("crates/cerulion_core/tests/step_zero_alloc_test.rs", 7),
     ("crates/cerulion_core/tests/zero_copy_hot_path_test.rs", 2),
     (
         "crates/cerulion_core/tests/trace_ring_hook_zero_alloc_test.rs",
@@ -1726,8 +1743,8 @@ fn every_declared_2035_arm_subtracts_the_known_loans_and_keeps_its_bound() {
         total += uses;
     }
     assert_eq!(
-        total, 13,
-        "the 2035 waiver covers thirteen subtraction sites across twelve arms (the wide level arm \
+        total, 14,
+        "the 2035 waiver covers fourteen subtraction sites across thirteen arms (the wide level arm \
          subtracts twice, once per width). A change in that count needs a change here and a \
          reason in the commit."
     );

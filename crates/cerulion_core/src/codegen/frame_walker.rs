@@ -113,12 +113,11 @@
 //!   to that reader's `READ_ALIGN`), and a fixed-only `<Name>Shm::read_unaligned` copies one
 //!   element of a fixed-element array out of the blob.
 //! - **Element-schema skew is not hash-covered.** The wire `schema_hash`
-//!   folds a *fixed*-resolved nested target's hash into the parent but NOT a
-//!   variable one (it is self-describing on the wire), so a producer/consumer
-//!   schema skew *inside* a variable element type is not detectable from the
-//!   header. This is a pre-existing property of single variable-nested fields
-//!   (the walker resolves the element layout from its OWN schema set); arrays
-//!   inherit it rather than introducing it.
+//!   folds each resolved nested target's hash into the parent, but a
+//!   reference with no stamp (unresolved, in a reference cycle, or an
+//!   unsizable target) contributes only its name, so a producer/consumer
+//!   schema skew *inside* such an element type is not detectable from the
+//!   header (the walker resolves the element layout from its OWN schema set).
 //!
 //! # What it does NOT decode
 //!
@@ -1924,6 +1923,7 @@ mod tests {
                 schema_name: "Vec3".into(),
                 package: Some("geometry_msgs".into()),
                 fixed: None,
+                target_hash: None,
             },
         ));
         let (walker, warns) = FrameWalker::new(vec![vec3_schema(), pose]);
@@ -1963,6 +1963,7 @@ mod tests {
                 schema_name: "InnerVar".into(),
                 package: Some("test_msgs".into()),
                 fixed: None,
+                target_hash: None,
             },
         ));
         let (walker, _) = FrameWalker::new(vec![inner, outer]);
@@ -2015,6 +2016,7 @@ mod tests {
                     schema_name: "SomeMsg".into(),
                     package: Some("test_msgs".into()),
                     fixed: None,
+                    target_hash: None,
                 }),
             },
         ));
@@ -2321,6 +2323,7 @@ mod tests {
                     schema_name: "Nothing".into(),
                     package: Some("test_msgs".into()),
                     fixed: None,
+                    target_hash: None,
                 }),
             },
         ));
@@ -2374,6 +2377,7 @@ mod tests {
                     schema_name: "Pt".into(),
                     package: Some("test_msgs".into()),
                     fixed: None,
+                    target_hash: None,
                 }),
                 length: 4,
             },
@@ -3202,6 +3206,7 @@ mod tests {
                     schema_name: "Header".into(),
                     package: Some("std_msgs".into()),
                     fixed: None,
+                    target_hash: None,
                 }),
             },
         ));
@@ -3376,6 +3381,7 @@ mod tests {
                     schema_name: "NotInTheSet".into(),
                     package: Some("test_msgs".into()),
                     fixed: None,
+                    target_hash: None,
                 }),
             },
         ));
@@ -3484,6 +3490,7 @@ mod tests {
                     schema_name: "Header".into(),
                     package: Some("std_msgs".into()),
                     fixed: None,
+                    target_hash: None,
                 }),
                 length: 2,
             },
@@ -3551,6 +3558,7 @@ mod tests {
                     schema_name: "Node".into(),
                     package: Some("test_msgs".into()),
                     fixed: None,
+                    target_hash: None,
                 }),
             },
         ));
@@ -3718,7 +3726,7 @@ mod tests {
     }
 
     /// The built-in schemas AFTER `resolve_fixed_nested` — so `schema_hash()`
-    /// is the RESOLVED (recipe-3, nested-folded) hash the walker actually
+    /// is the RESOLVED (nested-folded) hash the walker actually
     /// stores, not the raw parse-time hash.
     fn resolved_builtin_schemas() -> Vec<MessageSchema> {
         use crate::codegen::{parse_rosmsg, resolve_fixed_nested};
@@ -3929,6 +3937,7 @@ mod tests {
                 schema_name: "InnerVar".into(),
                 package: Some("test_msgs".into()),
                 fixed: None,
+                target_hash: None,
             },
         ));
         let (walker, _) = FrameWalker::new(vec![inner, holder]);
