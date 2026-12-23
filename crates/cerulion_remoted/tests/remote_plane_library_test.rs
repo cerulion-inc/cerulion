@@ -1194,3 +1194,132 @@ fn a_daemon_that_drops_its_runtime_after_the_serve_still_closes_its_connections(
     );
     desk_runtime.block_on(async { bounded("desk close", desk.close()).await });
 }
+
+/// A second desk of the owner, which stops answering (see [`frozen_dialer`]).
+const FROZEN_DESK_SEED: u8 = 74;
+
+/// A peer on a runtime of its own that dials the daemon's wire plane, is
+/// served one request, then blocks that runtime: it never acknowledges the
+/// daemon's close. Dropping the guard unblocks the runtime, which ends.
+fn frozen_dialer(address: EndpointAddr, seed: u8) -> std::sync::mpsc::Sender<()> {
+    let (served_tx, served) = std::sync::mpsc::channel();
+    let (thaw, frozen) = std::sync::mpsc::channel::<()>();
+    std::thread::spawn(move || {
+        let runtime = tokio::runtime::Builder::new_current_thread()
+            .enable_all()
+            .build()
+            .unwrap();
+        runtime.block_on(async move {
+            let endpoint = disabled_endpoint([seed; 32]).await;
+            let connection = bounded("frozen dial", dial(&endpoint, address, alpn::WIRE))
+                .await
+                .expect("frozen dial");
+            let (mut send, mut recv) = bounded("frozen stream", open_frame_stream(&connection))
+                .await
+                .expect("frozen stream");
+            let bytes = serde_json::to_vec(&WireRequest::Catalog).unwrap();
+            bounded("frozen request", write_frame(&mut send, &bytes))
+                .await
+                .unwrap();
+            bounded("frozen reply", read_frame(&mut recv, DEFAULT_MAX_FRAME_LEN))
+                .await
+                .expect("the daemon served the frozen peer");
+            let _ = served_tx.send(());
+            let _thawed = frozen.recv();
+            drop((send, recv, connection, endpoint));
+        });
+    });
+    served
+        .recv_timeout(Duration::from_secs(20))
+        .expect("the frozen peer was served");
+    thaw
+}
+
+/// With peers that stop answering, so the daemon's close cannot complete
+/// within its allowance, a daemon that drops its runtime as soon as the serve
+/// returns still delivers CONNECTION_CLOSE to a live desk on a served
+/// connection.
+#[test]
+fn a_daemon_whose_close_outlives_its_allowance_still_closes_a_live_connection() {
+    const STEP: Duration = Duration::from_secs(20);
+    let root = tempfile::tempdir().unwrap();
+    provision(root.path(), public(ROBOT_SEED));
+    // The frozen peer is a second desk of the same owner.
+    let mut index =
+        DeviceAccountIndex::new().with_path(root.path().join("remoted").join("device_index.json"));
+    index.bind(public(DESK_SEED), OWNER);
+    index.bind(public(FROZEN_DESK_SEED), OWNER);
+    index.save(MAC_KEY).unwrap();
+    let daemon = tokio::runtime::Builder::new_multi_thread()
+        .worker_threads(2)
+        .enable_all()
+        .build()
+        .unwrap();
+    let desk_runtime = tokio::runtime::Builder::new_multi_thread()
+        .worker_threads(2)
+        .enable_all()
+        .build()
+        .unwrap();
+    let manager = isolated_manager();
+    let bound = daemon.block_on(async {
+        RemotedConfig::from_state_root(root.path(), RelayConfig::Disabled, false)
+            .daemon_plane()
+            .with_transport(manager.clone())
+            .bind_bounded(&MemoryKeys::new(ROBOT_SEED))
+            .await
+            .unwrap()
+    });
+    let address = loopback_addr(bound.endpoint_id(), &bound.bound_sockets());
+    let (stop, stopped) = oneshot::channel::<()>();
+    let serving = daemon.spawn(bound.serve(async move {
+        let _ = stopped.await;
+    }));
+
+    let desk = desk_runtime.block_on(disabled_endpoint([DESK_SEED; 32]));
+    let (closed_tx, closed) = std::sync::mpsc::channel();
+    desk_runtime.block_on(async {
+        let connection = bounded("dial wire", dial(&desk, address.clone(), alpn::WIRE))
+            .await
+            .expect("wire dial");
+        let (mut send, mut recv) = bounded("open control", open_frame_stream(&connection))
+            .await
+            .expect("control stream");
+        let bytes = serde_json::to_vec(&WireRequest::Catalog).unwrap();
+        bounded("send request", write_frame(&mut send, &bytes))
+            .await
+            .unwrap();
+        bounded("read reply", read_frame(&mut recv, DEFAULT_MAX_FRAME_LEN))
+            .await
+            .expect("the daemon served the connection");
+        tokio::spawn(async move {
+            let _streams = (send, recv);
+            let _ = closed_tx.send(connection.closed().await);
+        });
+    });
+    // Peers that stop answering: one served inbound, and an outbound demand.
+    let frozen = frozen_dialer(address, FROZEN_DESK_SEED);
+    let (demand, peer) = daemon.block_on(demand_on_a_dead_peer(root.path(), manager));
+
+    let started = Instant::now();
+    let _ = stop.send(());
+    daemon
+        .block_on(serving)
+        .expect("serve task joins")
+        .expect("serve returns Ok");
+    let served_ms = started.elapsed().as_millis();
+    drop(daemon);
+    let reason = closed
+        .recv_timeout(STEP)
+        .expect("the desk observes the end of its connection");
+    eprintln!(
+        "daemon_close_outlives_allowance: served_ms={served_ms} close_finished_in_time={} reason={reason:?}",
+        served_ms < 3_000
+    );
+    assert!(
+        matches!(reason, cerulion_link::ConnectionError::ApplicationClosed(_)),
+        "the desk saw {reason:?}, not the daemon's CONNECTION_CLOSE"
+    );
+    let _demand = demand.join();
+    drop((frozen, peer));
+    desk_runtime.block_on(async { bounded("desk close", desk.close()).await });
+}
