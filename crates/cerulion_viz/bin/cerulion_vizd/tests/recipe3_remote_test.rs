@@ -1599,7 +1599,7 @@ fn publish_seq(
     }
 }
 
-/// Greptile P1 (daemon.rs): re-attaching a seeded custom recipe-3 topic after the
+/// Re-attaching a seeded custom recipe-3 topic after the
 /// robot changed a nested definition is refused, and the tap that is still
 /// attached must stop decoding that topic with the old definition.
 #[test]
@@ -1679,7 +1679,7 @@ fn p1_reattach_after_robot_changes_nested_definition_stops_existing_tap_decoding
     daemon.shutdown();
 }
 
-/// Greptile P1 (sink.rs): a recipe-3 custom topic whose netd mirror is already
+/// A recipe-3 custom topic whose netd mirror is already
 /// live locally, attached WITHOUT a robot, must still be checked against the
 /// robot's definitions.
 #[test]
