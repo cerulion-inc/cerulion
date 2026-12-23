@@ -560,6 +560,17 @@ fn cargo_home_bin() -> Option<PathBuf> {
     Some(home.join("bin"))
 }
 
+/// Cargo's home `bin` directory when `cargo` is not on `path` and an
+/// executable `cargo` is installed there. `None` when `cargo` is already on
+/// `path`, or when Cargo's home has no executable `cargo`.
+pub(crate) fn fallback_cargo_dir(path: &OsStr) -> Option<PathBuf> {
+    if find_on(path, "cargo").is_some() {
+        return None;
+    }
+    let dir = cargo_home_bin()?;
+    is_executable_file(&dir.join("cargo")).then_some(dir)
+}
+
 fn find_on(path: &OsStr, name: &str) -> Option<PathBuf> {
     std::env::split_paths(path)
         .filter(|dir| !dir.as_os_str().is_empty())

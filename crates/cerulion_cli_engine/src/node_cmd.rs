@@ -1261,7 +1261,8 @@ pub fn node_build_with_progress(
 /// [`check_rust`](crate::rust_setup::check_rust) returns after it installed
 /// Rust there and `PATH` does not find it yet. That directory also goes first
 /// on cargo's `PATH`, so Cargo runs the `rustc` installed beside it. `None`
-/// runs the `cargo` on `PATH`.
+/// runs the `cargo` on `PATH`, or Cargo's home `bin` directory when `PATH`
+/// does not have `cargo`.
 pub fn node_build_with_cargo_dir(
     workspace_root: &Path,
     node_type: &str,
@@ -1491,11 +1492,19 @@ fn build_node(
         warn_unsatisfied_deps(node_type, &tool);
     }
 
-    // `check_rust` returns only a directory it already placed on a PATH, so
-    // the join cannot fail for it; a directory that cannot be joined runs the
-    // `cargo` on PATH, which fails with the not-found error below.
+    // Use an explicit `cargo_dir` when given (for example after `check_rust`
+    // installed Rust there); otherwise, when `PATH` has no `cargo`, fall back
+    // to Cargo's home `bin` directory if `cargo` is installed there. Putting
+    // that directory first on `PATH` lets Cargo find the `rustc` installed
+    // beside it. If `PATH` cannot include the directory, fall back to plain
+    // `cargo`, which fails with the not-found error below.
     let path = std::env::var_os("PATH").unwrap_or_default();
-    let mut cmd = match cargo_dir
+    let fallback_dir = cargo_dir
+        .is_none()
+        .then(|| crate::rust_setup::fallback_cargo_dir(&path))
+        .flatten();
+    let effective_cargo_dir = cargo_dir.or(fallback_dir.as_deref());
+    let mut cmd = match effective_cargo_dir
         .and_then(|dir| Some((dir, crate::rust_setup::path_with_front(dir, &path)?)))
     {
         Some((dir, path)) => {
@@ -5186,6 +5195,252 @@ mod tests {
                 cargo.display(),
                 dir.display()
             )
+        );
+    }
+
+    #[cfg(unix)]
+    fn run_cargo_fallback_child(
+        test_name: &str,
+        mode: &str,
+        root: &Path,
+        path: &Path,
+        home: &Path,
+        cargo_home: Option<&Path>,
+    ) {
+        let mut cmd = std::process::Command::new(std::env::current_exe().unwrap());
+        cmd.args(["--exact", test_name, "--nocapture"])
+            .env("CERULION_CARGO_FALLBACK_TEST_MODE", mode)
+            .env("CERULION_CARGO_FALLBACK_TEST_ROOT", root)
+            .env("PATH", path)
+            .env("HOME", home);
+        match cargo_home {
+            Some(dir) => {
+                cmd.env("CARGO_HOME", dir);
+            }
+            None => {
+                cmd.env_remove("CARGO_HOME");
+            }
+        }
+        let output = cmd.output().unwrap();
+        assert!(
+            output.status.success(),
+            "{test_name} child failed:\nstdout: {}\nstderr: {}",
+            String::from_utf8_lossy(&output.stdout),
+            String::from_utf8_lossy(&output.stderr)
+        );
+    }
+
+    #[cfg(unix)]
+    fn maybe_run_cargo_fallback_child() -> bool {
+        let Ok(mode) = std::env::var("CERULION_CARGO_FALLBACK_TEST_MODE") else {
+            return false;
+        };
+        let root = std::path::PathBuf::from(
+            std::env::var_os("CERULION_CARGO_FALLBACK_TEST_ROOT").unwrap(),
+        );
+        let result =
+            node_build_with_cargo_dir(&root, "probe_node", false, &mut |_| {}, &mut |_| {}, None);
+        match mode.as_str() {
+            "ok" => {
+                result.unwrap();
+            }
+            "missing" => match result.unwrap_err() {
+                CliError::BuildFailed { target, reason } => {
+                    assert_eq!(target, "probe_node");
+                    assert!(
+                        reason.contains("`cargo` was not found on PATH"),
+                        "unexpected reason: {reason}"
+                    );
+                }
+                other => panic!("expected BuildFailed, got {other:?}"),
+            },
+            other => panic!("unknown child mode {other}"),
+        }
+        true
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn a_build_without_cargo_on_path_uses_cargo_home_bin() {
+        if maybe_run_cargo_fallback_child() {
+            return;
+        }
+        let tmp = tempfile::tempdir().unwrap();
+        let root = tmp.path().join("ws");
+        let node = root.join("nodes").join("probe_node");
+        std::fs::create_dir_all(&node).unwrap();
+        std::fs::write(
+            node.join("Cargo.toml"),
+            "[package]\nname = \"probe_node\"\nversion = \"0.1.0\"\n",
+        )
+        .unwrap();
+        let empty_path_dir = tmp.path().join("empty_bin");
+        std::fs::create_dir_all(&empty_path_dir).unwrap();
+        let fake_home = tmp.path().join("home");
+        let cargo_bin = fake_home.join(".cargo").join("bin");
+        std::fs::create_dir_all(&cargo_bin).unwrap();
+        let record = tmp.path().join("record");
+        let cargo = cargo_bin.join("cargo");
+        crate::fresh_executable::install_script(
+            &cargo,
+            &format!(
+                "#!/bin/sh\nprintf '%s\\n%s\\n%s\\n' \"$0\" \"${{PATH%%:*}}\" \"$*\" > '{}'\n",
+                record.display()
+            ),
+        );
+
+        run_cargo_fallback_child(
+            "node_cmd::tests::a_build_without_cargo_on_path_uses_cargo_home_bin",
+            "ok",
+            &root,
+            &empty_path_dir,
+            &fake_home,
+            None,
+        );
+        assert_eq!(
+            std::fs::read_to_string(&record).unwrap(),
+            format!(
+                "{}\n{}\nbuild -p probe_node\n",
+                cargo.display(),
+                cargo_bin.display()
+            )
+        );
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn a_build_with_cargo_on_path_prefers_path_over_cargo_home_bin() {
+        if maybe_run_cargo_fallback_child() {
+            return;
+        }
+        let tmp = tempfile::tempdir().unwrap();
+        let root = tmp.path().join("ws");
+        let node = root.join("nodes").join("probe_node");
+        std::fs::create_dir_all(&node).unwrap();
+        std::fs::write(
+            node.join("Cargo.toml"),
+            "[package]\nname = \"probe_node\"\nversion = \"0.1.0\"\n",
+        )
+        .unwrap();
+
+        let path_bin = tmp.path().join("path_bin");
+        std::fs::create_dir_all(&path_bin).unwrap();
+        let record = tmp.path().join("record");
+        let path_cargo = path_bin.join("cargo");
+        crate::fresh_executable::install_script(
+            &path_cargo,
+            &format!(
+                "#!/bin/sh\nprintf '%s\\n%s\\n%s\\n' \"$0\" \"${{PATH%%:*}}\" \"$*\" > '{}'\n",
+                record.display()
+            ),
+        );
+
+        let fake_home = tmp.path().join("home");
+        let cargo_bin = fake_home.join(".cargo").join("bin");
+        std::fs::create_dir_all(&cargo_bin).unwrap();
+        crate::fresh_executable::install_script(
+            &cargo_bin.join("cargo"),
+            &format!("#!/bin/sh\nprintf 'wrong\\n' > '{}'\n", record.display()),
+        );
+
+        run_cargo_fallback_child(
+            "node_cmd::tests::a_build_with_cargo_on_path_prefers_path_over_cargo_home_bin",
+            "ok",
+            &root,
+            &path_bin,
+            &fake_home,
+            None,
+        );
+        assert_eq!(
+            std::fs::read_to_string(&record).unwrap(),
+            format!(
+                "{}\n{}\nbuild -p probe_node\n",
+                path_cargo.display(),
+                path_bin.display()
+            )
+        );
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn a_build_without_cargo_on_path_uses_cargo_home_override() {
+        if maybe_run_cargo_fallback_child() {
+            return;
+        }
+        let tmp = tempfile::tempdir().unwrap();
+        let root = tmp.path().join("ws");
+        let node = root.join("nodes").join("probe_node");
+        std::fs::create_dir_all(&node).unwrap();
+        std::fs::write(
+            node.join("Cargo.toml"),
+            "[package]\nname = \"probe_node\"\nversion = \"0.1.0\"\n",
+        )
+        .unwrap();
+
+        let empty_path_dir = tmp.path().join("empty_bin");
+        std::fs::create_dir_all(&empty_path_dir).unwrap();
+        let custom_cargo_home = tmp.path().join("custom_cargo");
+        let custom_bin = custom_cargo_home.join("bin");
+        std::fs::create_dir_all(&custom_bin).unwrap();
+        let record = tmp.path().join("record");
+        let cargo = custom_bin.join("cargo");
+        crate::fresh_executable::install_script(
+            &cargo,
+            &format!(
+                "#!/bin/sh\nprintf '%s\\n%s\\n%s\\n' \"$0\" \"${{PATH%%:*}}\" \"$*\" > '{}'\n",
+                record.display()
+            ),
+        );
+
+        let fake_home = tmp.path().join("home");
+        std::fs::create_dir_all(&fake_home).unwrap();
+
+        run_cargo_fallback_child(
+            "node_cmd::tests::a_build_without_cargo_on_path_uses_cargo_home_override",
+            "ok",
+            &root,
+            &empty_path_dir,
+            &fake_home,
+            Some(&custom_cargo_home),
+        );
+        assert_eq!(
+            std::fs::read_to_string(&record).unwrap(),
+            format!(
+                "{}\n{}\nbuild -p probe_node\n",
+                cargo.display(),
+                custom_bin.display()
+            )
+        );
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn a_build_without_cargo_anywhere_keeps_the_missing_toolchain_error() {
+        if maybe_run_cargo_fallback_child() {
+            return;
+        }
+        let tmp = tempfile::tempdir().unwrap();
+        let root = tmp.path().join("ws");
+        let node = root.join("nodes").join("probe_node");
+        std::fs::create_dir_all(&node).unwrap();
+        std::fs::write(
+            node.join("Cargo.toml"),
+            "[package]\nname = \"probe_node\"\nversion = \"0.1.0\"\n",
+        )
+        .unwrap();
+
+        let empty_path_dir = tmp.path().join("empty_bin");
+        let fake_home = tmp.path().join("home");
+        std::fs::create_dir_all(&empty_path_dir).unwrap();
+        std::fs::create_dir_all(&fake_home).unwrap();
+
+        run_cargo_fallback_child(
+            "node_cmd::tests::a_build_without_cargo_anywhere_keeps_the_missing_toolchain_error",
+            "missing",
+            &root,
+            &empty_path_dir,
+            &fake_home,
+            None,
         );
     }
 
