@@ -37,18 +37,11 @@ SLACK_NS = 200_000_000
 KEPT_FILE = re.compile(r'\.(so|dylib|dll)(\.\d+)*$|\.(rlib|rmeta|d|a|lib)$')
 # libtest arguments that still run every test of a binary
 WHOLE_RUN_ARGS = {'--nocapture', '--show-output', '--include-ignored', '-q', '--quiet'}
-# The two conditions an audit step may carry:
-# 1. `CODE_GATE`: the classifier's `code` output, in a job whose runner follows
-#    that output and whose every build step carries `CODE_GATE`, so a skipped
-#    audit audits a leg that built and ran nothing.
-# 2. `NON_PR_GATE`: a job deferred on pull requests (to `merge_group` and
-#    `push` on `main`), whose runner switches off on `pull_request` and whose
-#    every build step carries `NON_PR_GATE` too.
+# The one condition an audit step may carry: the classifier's `code` output, in
+# a job whose runner follows that output and whose every step is skipped when
+# no package is reached, so a skipped audit audits a leg that built and ran
+# nothing.
 CODE_GATE = "needs.changes.outputs.code == 'true'"
-NON_PR_GATE = (
-    "github.event_name == 'merge_group' || github.event_name == 'push' "
-    "|| github.event_name == 'workflow_dispatch'"
-)
 
 
 def step_condition(step):
@@ -105,39 +98,6 @@ def holds_code_gate(cond):
     if '||' in cond:
         return False
     return CODE_GATE in top_level_terms(cond)
-
-
-def _has_top_level_or(cond):
-    depth, quote, i = 0, None, 0
-    while i < len(cond):
-        c = cond[i]
-        if quote:
-            quote = None if c == quote else quote
-        elif c in "'\"":
-            quote = c
-        elif c == '(':
-            depth += 1
-        elif c == ')':
-            depth -= 1
-        elif depth == 0 and cond.startswith('||', i):
-            return True
-        i += 1
-    return False
-
-
-def holds_non_pr_gate(cond):
-    """Whether `cond` is either exactly NON_PR_GATE or an `&&` chain carrying
-    `(NON_PR_GATE)` as a top-level term with no top-level `||` outside parens."""
-    if cond is None:
-        return False
-    cond = cond.strip()
-    if cond.startswith('${{') and cond.endswith('}}'):
-        cond = cond[3:-2].strip()
-    if cond == NON_PR_GATE:
-        return True
-    if _has_top_level_or(cond):
-        return False
-    return f'({NON_PR_GATE})' in top_level_terms(cond)
 
 
 def die(msg):
@@ -393,10 +353,9 @@ def workflow_complaints(text):
         runs = [i for i, st in enumerate(steps) if 'ci_built_tests.py run --' in st]
         audit_if = step_condition(steps[audits[-1]]) if audits else None
         code_gated = audit_if == CODE_GATE
-        non_pr_gated = audit_if == NON_PR_GATE
-        if not audits or (audit_if is not None and not code_gated and not non_pr_gated) or (runs and audits[-1] < runs[-1]):
+        if not audits or (audit_if is not None and not code_gated) or (runs and audits[-1] < runs[-1]):
             out.append(f'{job}: needs an audit step after its last run step with no condition, or with '
-                       f'exactly `{CODE_GATE}` or `{NON_PR_GATE}`')
+                       f'exactly `{CODE_GATE}`')
         if code_gated:
             head = re.search(rf'^  {re.escape(job)}:[ \t]*\r?$(.*?)^    steps:', text, re.M | re.S)
             runner = head and re.search(r'^    runs-on:[ ]*(.*?)\r?$', head.group(1), re.M)
@@ -406,15 +365,6 @@ def workflow_complaints(text):
                 if 'ci_built_tests.py build' in st and not holds_code_gate(step_condition(st)):
                     out.append(f'{job}: the audit is gated on `code`, so the build step must carry that gate '
                                f'as a whole `&&` term, with no `||`')
-        if non_pr_gated:
-            head = re.search(rf'^  {re.escape(job)}:[ \t]*\r?$(.*?)^    steps:', text, re.M | re.S)
-            runner = head and re.search(r'^    runs-on:[ ]*(.*?)\r?$', head.group(1), re.M)
-            if not (runner and "github.event_name == 'pull_request'" in runner.group(1)):
-                out.append(f'{job}: the audit is deferred off pull_request, but the runner does not switch on pull_request')
-            for st in steps:
-                if 'ci_built_tests.py build' in st and not holds_non_pr_gate(step_condition(st)):
-                    out.append(f'{job}: the audit is deferred off pull_request, so the build step must carry '
-                               f'`{NON_PR_GATE}` as a whole `&&` term')
         for st in steps:
             if 'ci_built_tests.py build' in st:
                 seen_build = True
@@ -893,24 +843,6 @@ def self_test():
              .replace('      - name: Build\n', build_on('!(matrix.shard != 3 && %s && matrix.shard != 4)' % CODE_GATE)), 1),
             ('an audit whose condition is its first key', good.replace(
                 '      - name: Audit\n', '      - if: always()\n        name: Audit\n'), 1)):
-        check(f'wiring: {name}', len(workflow_complaints(bad)), want)
-    # A job deferred on pull_request (runs on merge_group / push / dispatch).
-    pr_deferred = good.replace(
-        '  t:\n',
-        "  t:\n    runs-on: ${{ github.event_name == 'pull_request' && 'ubuntu-latest' || 'macos-latest' }}\n",
-    )
-    audit_non_pr = '      - name: Audit\n        if: %s\n' % NON_PR_GATE
-    check('wiring: an audit and a build both deferred off pull_request', workflow_complaints(
-        pr_deferred.replace('      - name: Audit\n', audit_non_pr)
-        .replace('      - name: Build\n', build_on(NON_PR_GATE))), [])
-    check('wiring: a build deferred off pull_request with a pkg gate', workflow_complaints(
-        pr_deferred.replace('      - name: Audit\n', audit_non_pr)
-        .replace('      - name: Build\n', build_on(f'({NON_PR_GATE}) && matrix.shard == 0'))), [])
-    for name, bad, want in (
-            ('a non-PR audit after an ungated build', pr_deferred.replace('      - name: Audit\n', audit_non_pr), 1),
-            ('a non-PR audit on a fixed runner', good.replace('  t:\n', '  t:\n    runs-on: macos-latest\n')
-             .replace('      - name: Audit\n', audit_non_pr)
-             .replace('      - name: Build\n', build_on(NON_PR_GATE)), 1)):
         check(f'wiring: {name}', len(workflow_complaints(bad)), want)
     end_to_end(check, refused)
     for f in fails:
