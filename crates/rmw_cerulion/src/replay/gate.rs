@@ -185,9 +185,32 @@ fn match_shared_lane_takes<'a>(
     let mut last_wait_of_thread: HashMap<u32, usize> = HashMap::new();
     let mut wp = 0usize;
 
-    for &t in lane_takes {
+    // Threads that took since their latest wait on this lane.
+    let mut took_since_wait: HashSet<u32> = HashSet::new();
+    // owner_delivery[(p, entity)]: lane_takes index of the first successful
+    // take of entity by the thread that owns lane wait p, after wait p and
+    // before that thread's next wait.
+    let mut owner_delivery: HashMap<(usize, EntityId), usize> = HashMap::new();
+    {
+        let mut latest_wait_of: HashMap<u32, usize> = HashMap::new();
+        let mut wi = 0usize;
+        for (i, &t) in lane_takes.iter().enumerate() {
+            while wi < lane_waits.len() && lane_waits[wi].k <= t.k {
+                latest_wait_of.insert(lane_waits[wi].thread, wi);
+                wi += 1;
+            }
+            if t.taken {
+                if let Some(&p) = latest_wait_of.get(&t.thread) {
+                    owner_delivery.entry((p, t.entity)).or_insert(i);
+                }
+            }
+        }
+    }
+
+    for (idx, &t) in lane_takes.iter().enumerate() {
         while wp < lane_waits.len() && lane_waits[wp].k <= t.k {
             last_wait_of_thread.insert(lane_waits[wp].thread, wp);
+            took_since_wait.remove(&lane_waits[wp].thread);
             for &entity in &ready_sets[wp] {
                 ready_waits_by_entity
                     .entry(entity)
@@ -214,13 +237,34 @@ fn match_shared_lane_takes<'a>(
         let chosen = own_unmatched
             .or_else(|| {
                 let q = ready_waits_by_entity.get_mut(&t.entity)?;
-                while let Some(&p) = q.front() {
-                    if unmatched_ready[p].contains(&t.entity) {
-                        return Some(p);
+                // An empty take does not claim a sibling wait whose owner has
+                // not taken since that wait and takes t.entity successfully
+                // before its next wait: that later take is the sibling's own
+                // delivery, and binding the empty take here would put both in
+                // one window, where push_window_units keeps only the empty
+                // take. Reserved waits stay queued, in order, for their owner.
+                let mut reserved: Vec<usize> = Vec::new();
+                let mut found = None;
+                while let Some(p) = q.pop_front() {
+                    if !unmatched_ready[p].contains(&t.entity) {
+                        continue;
                     }
-                    q.pop_front();
+                    let owner = lane_waits[p].thread;
+                    let owner_delivers_later = !t.taken
+                        && owner != t.thread
+                        && !took_since_wait.contains(&owner)
+                        && owner_delivery.get(&(p, t.entity)).is_some_and(|&j| j > idx);
+                    if owner_delivers_later {
+                        reserved.push(p);
+                        continue;
+                    }
+                    found = Some(p);
+                    break;
                 }
-                None
+                for p in reserved.into_iter().rev() {
+                    q.push_front(p);
+                }
+                found
             })
             .or_else(|| {
                 last_matched_by_thread_entity
@@ -233,6 +277,7 @@ fn match_shared_lane_takes<'a>(
             last_matched_by_thread_entity.insert((t.thread, t.entity), p);
             matched_takes[p].push(t);
         }
+        took_since_wait.insert(t.thread);
     }
     matched_takes
 }
@@ -4583,5 +4628,109 @@ mod tests {
             Turn::Exhausted
         );
         assert_eq!(tq_d.unserved(), 0);
+    }
+
+    #[test]
+    fn shared_lane_empty_drain_take_does_not_drop_sibling_delivery() {
+        // Thread 0 takes A at k=11 and later drains an empty A take at k=15.
+        // Thread 1 returns from wait(12) with A ready and pauses before its
+        // take. Thread 2 returns from wait(13) with A ready and takes the
+        // queued message at k=14. Thread 0 finds nothing at k=15. A new
+        // message arrives and thread 1 takes it at k=16 without waiting again.
+        // The empty k=15 must not claim wait(12), or wait(12) holds both 15
+        // and 16, keeps only the empty take, and thread 1's delivery is lost.
+        let lanes = LaneMap::from_pairs(&[(0, 1), (0, 2)]);
+        let guards: HashSet<EntityId> = [GUARD].into_iter().collect();
+        let waits = [
+            wait(10, 0, RMW_RET_OK, &[A]),
+            wait(12, 1, RMW_RET_OK, &[A]),
+            wait(13, 2, RMW_RET_OK, &[A]),
+        ];
+        let mut empty_a = take(15, 0, A);
+        empty_a.taken = false;
+        let takes = [take(11, 0, A), take(14, 2, A), empty_a, take(16, 1, A)];
+
+        let matched = match_takes_to_waits(&waits, &takes, &lanes);
+        assert_eq!(
+            matched.get(&16),
+            Some(&12),
+            "thread 1's successful take k=16 must bind to its own wait(12): {matched:?}"
+        );
+        assert_eq!(
+            matched.get(&15),
+            Some(&10),
+            "empty drain take k=15 must stay on thread 0's wait(10): {matched:?}"
+        );
+
+        let s = Schedule::build_with_lanes(
+            &waits,
+            &takes,
+            &clock_set(),
+            &guards,
+            &lanes,
+            &HashMap::new(),
+        );
+        let summary: Vec<(u64, Vec<EntityId>)> =
+            s.units.iter().map(|u| (u.key, u.ready.clone())).collect();
+        assert!(
+            s.units
+                .iter()
+                .any(|u| u.retire_on_take == Some((16, A)) || (u.key == 16 && u.ready == vec![A])),
+            "schedule must keep a delivery unit for take k=16: {summary:?}"
+        );
+        assert!(
+            !s.units.iter().any(|u| u.retire_on_take == Some((15, A))),
+            "empty drain take k=15 must not own a delivery unit: {summary:?}"
+        );
+
+        // Drain path: thread 0 takes k=11, thread 2 takes k=14, then thread 0
+        // drains empty k=15 directly without returning to rmw_wait.
+        let gate = Gate::new(&s);
+        let mut tq = TakeQueues::new_with_lanes(&takes, false, &lanes);
+        assert_eq!(
+            gate.wait_turn_for(0, 0, |_| panic!("no stall")),
+            Turn::Serve(0)
+        );
+        for want_k in [11u64, 14] {
+            let served = tq.serve(Some(0), A, TakeKind::Message, "sub:/a#0");
+            assert!(served.mismatch.is_none(), "{served:?}");
+            let rec = served.rec.expect("take");
+            assert_eq!((rec.k, rec.taken), (want_k, true));
+            gate.take_turn_for(0, 0, rec.k, rec.entity, |_| panic!("no stall"));
+            if want_k == 11 {
+                assert_eq!(
+                    gate.wait_turn_for(0, 0, |_| panic!("no stall")),
+                    Turn::Serve(1)
+                );
+            }
+        }
+        let served = tq.serve(Some(0), A, TakeKind::Message, "sub:/a#0");
+        let rec = served.rec.expect("empty take");
+        assert_eq!((rec.k, rec.taken), (15, false));
+        gate.take_turn_for(0, 0, rec.k, rec.entity, |_| {
+            panic!("empty drain must not stall")
+        });
+
+        // Thread 1's later successful take k=16 must still be delivered.
+        let mut delivered = None;
+        loop {
+            match gate.wait_turn_for(0, 0, |_| panic!("no stall")) {
+                Turn::Serve(_) => {
+                    let served = tq.serve(Some(0), A, TakeKind::Message, "sub:/a#0");
+                    assert!(served.mismatch.is_none(), "{served:?}");
+                    let rec = served.rec.expect("take");
+                    gate.take_turn_for(0, 0, rec.k, rec.entity, |_| panic!("no stall"));
+                    delivered = Some((rec.k, rec.taken));
+                }
+                Turn::Exhausted => break,
+                other => panic!("unexpected turn {other:?}"),
+            }
+        }
+        assert_eq!(
+            delivered,
+            Some((16, true)),
+            "sibling thread 1's delivery k=16 was lost"
+        );
+        assert_eq!(tq.unserved(), 0);
     }
 }
