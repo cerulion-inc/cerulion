@@ -343,12 +343,12 @@ class RecordedSteps:
         for topic, record in self._records:
             position = self._position
             self._position += 1
-            self._note_record(record.log_time_ns - self._delay)
             if topic == self.action_topic:
                 observation = self._pair_with_delay(record, position)
                 if observation is None:
                     self.skipped += 1
                     continue
+                self._note_record(record.log_time_ns - self._delay)
                 step = Step(self._index, observation, record)
                 self._index += 1
                 return step
@@ -359,6 +359,7 @@ class RecordedSteps:
                 else:
                     history.append(record)
                 cutoff = record.log_time_ns - self._delay
+                self._note_record(cutoff)
                 floor = (
                     self._retention_floor(cutoff)
                     if self._lookback or self._hold_cutoff is not None

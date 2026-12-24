@@ -1125,3 +1125,24 @@ def test_observation_delay_ns_reads_a_bag_again_once_per_doubling_of_the_look_ba
     assert all(p[3] == 2000 for p in far)
     assert skipped == 0
     assert counting.calls <= 14
+
+
+def test_observation_delay_ns_skipped_startup_action_does_not_inflate_lookback(tmp_path):
+    # A skipped startup action stamped far in the future before a clock reset
+    # must not anchor _drop_ref and inflate _lookback on later short backdates.
+    rows = [("/a", 0, 10**12)]
+    for i in range(200):
+        rows.append(("/o", i, (i + 1) * 1000))
+        rows.append(("/a", i + 1, (i + 1) * 1000))
+        if i in (20, 40):
+            rows.append(("/a", 1000 + i, (i - 4) * 1000))
+    path = tmp_path / "skipped_future_action.mcap"
+    write_timed_bag(path, rows)
+    kept_after_recovery = 0
+    with cerulion.open_bag(path) as bag:
+        steps_iter = recorded_steps(bag, ["/o"], "/a", observation_delay_ns=0)
+        for step in steps_iter:
+            if 50 <= step.action.sequence < 1000:
+                kept_after_recovery = max(kept_after_recovery, len(steps_iter._history["/o"]))
+    assert steps_iter.skipped == 1
+    assert kept_after_recovery <= 10
