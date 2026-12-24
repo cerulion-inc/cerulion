@@ -293,3 +293,160 @@ fn bag_info_hash_zero_note_does_not_claim_matching_hash_zero_frames_are_rejected
         "bag info must say hash-0 frames play:\n{info_out}"
     );
 }
+
+#[test]
+fn bag_play_names_the_decode_cause_for_malformed_frames_and_the_hash_cause_for_schema_mismatches() {
+    let dir = tempfile::tempdir().unwrap();
+    let malformed = format!("/cli_malformed_{}", std::process::id());
+    let mismatch = format!("/cli_mismatch_{}", std::process::id());
+    // Hand oracle: 12 bytes cannot hold the 40-byte wire header, so these
+    // frames are structurally undecodable. The mismatch frames are well
+    // formed and carry a nonzero hash on a channel that records hash 0.
+    let malformed_bytes = vec![0xA5u8; 12];
+    let frames: Vec<(&str, u32, u64, Vec<u8>)> = vec![
+        (
+            malformed.as_str(),
+            0,
+            1_000_000_000,
+            malformed_bytes.clone(),
+        ),
+        (
+            mismatch.as_str(),
+            0,
+            1_005_000_000,
+            wire_frame(NONZERO_HASH, 0, 1_005_000_000, &[0u8; 16]),
+        ),
+        (
+            malformed.as_str(),
+            1,
+            1_010_000_000,
+            malformed_bytes.clone(),
+        ),
+        (
+            mismatch.as_str(),
+            1,
+            1_015_000_000,
+            wire_frame(NONZERO_HASH, 1, 1_015_000_000, &[1u8; 16]),
+        ),
+    ];
+    let bag = write_bag(
+        dir.path(),
+        "malformed_and_mismatch.mcap",
+        &[
+            (malformed.as_str(), "unknown", 0),
+            (mismatch.as_str(), "unknown", 0),
+        ],
+        &frames,
+    );
+    let bag_str = bag.to_str().unwrap();
+
+    let play = run_cerulion(
+        dir.path(),
+        "playm",
+        &["bag", "play", bag_str, "--rate", "100"],
+    );
+    let stdout = String::from_utf8_lossy(&play.stdout);
+    let stderr = String::from_utf8_lossy(&play.stderr);
+    assert_eq!(
+        play.status.code(),
+        Some(1),
+        "all-rejected bag play must exit 1\nstdout:\n{stdout}\nstderr:\n{stderr}"
+    );
+    assert!(
+        stdout.contains("total published: 0"),
+        "summary must report 0 published\nstdout:\n{stdout}"
+    );
+    let malformed_line = stderr
+        .lines()
+        .find(|l| l.contains(&format!("{malformed}: ")))
+        .unwrap_or_else(|| panic!("stderr must name {malformed}:\n{stderr}"));
+    let mismatch_line = stderr
+        .lines()
+        .find(|l| l.contains(&format!("{mismatch}: ")))
+        .unwrap_or_else(|| panic!("stderr must name {mismatch}:\n{stderr}"));
+    assert!(
+        malformed_line.contains("2 frame(s) rejected")
+            && malformed_line.contains("could not be decoded as Cerulion wire frames"),
+        "malformed frames must be reported as a decode failure:\n{malformed_line}"
+    );
+    assert!(
+        !malformed_line.contains("failed wire validation against hash 0"),
+        "malformed frames must not be blamed on the recorded hash:\n{malformed_line}"
+    );
+    assert!(
+        mismatch_line.contains("2 frame(s) rejected")
+            && mismatch_line.contains(
+                "the channel records schema hash 0, so no type was recorded for it, and the frames failed wire validation against hash 0"
+            ),
+        "schema mismatches must be reported against the recorded hash:\n{mismatch_line}"
+    );
+    assert!(
+        !mismatch_line.contains("could not be decoded"),
+        "schema mismatches must not be reported as decode failures:\n{mismatch_line}"
+    );
+}
+
+#[test]
+fn bag_play_lists_both_causes_when_one_hash_zero_topic_mixes_malformed_and_mismatched_frames() {
+    let dir = tempfile::tempdir().unwrap();
+    let topic = format!("/cli_mixed_{}", std::process::id());
+    let ok = format!("/cli_mixed_ok_{}", std::process::id());
+    // Hand oracle: on the hash-0 topic, one 12-byte frame is undecodable and
+    // one well-formed nonzero-hash frame is a schema mismatch. The second
+    // topic plays normally, so this run is a partial rejection (exit 0).
+    let mut size_mismatch = wire_frame(0, 2, 1_020_000_000, &[2u8; 16]);
+    size_mismatch[8..12].copy_from_slice(&999u32.to_le_bytes());
+    let frames: Vec<(&str, u32, u64, Vec<u8>)> = vec![
+        (topic.as_str(), 0, 1_000_000_000, vec![0xA5u8; 12]),
+        (
+            ok.as_str(),
+            0,
+            1_002_000_000,
+            wire_frame(NONZERO_HASH, 0, 1_002_000_000, &[0u8; 16]),
+        ),
+        (
+            topic.as_str(),
+            1,
+            1_010_000_000,
+            wire_frame(NONZERO_HASH, 1, 1_010_000_000, &[1u8; 16]),
+        ),
+        (topic.as_str(), 2, 1_020_000_000, size_mismatch),
+    ];
+    let bag = write_bag(
+        dir.path(),
+        "mixed.mcap",
+        &[
+            (topic.as_str(), "unknown", 0),
+            (ok.as_str(), "unknown", NONZERO_HASH),
+        ],
+        &frames,
+    );
+    let bag_str = bag.to_str().unwrap();
+
+    let play = run_cerulion(
+        dir.path(),
+        "playx",
+        &["bag", "play", bag_str, "--rate", "100"],
+    );
+    let stdout = String::from_utf8_lossy(&play.stdout);
+    let stderr = String::from_utf8_lossy(&play.stderr);
+    assert_eq!(
+        play.status.code(),
+        Some(0),
+        "partial rejection must exit 0\nstdout:\n{stdout}\nstderr:\n{stderr}"
+    );
+    let warning = stdout
+        .lines()
+        .find(|l| l.starts_with(&format!("warning: {topic}: ")))
+        .unwrap_or_else(|| panic!("summary must warn about {topic}:\n{stdout}"));
+    assert!(
+        warning.contains("0 frames played and 3 rejected"),
+        "{warning}"
+    );
+    assert!(
+        warning.contains("1 schema hash mismatch(es)")
+            && warning.contains("failed wire validation against hash 0")
+            && warning.contains("2 could not be decoded as Cerulion wire frames"),
+        "mixed rejections must list each cause with its count:\n{warning}"
+    );
+}

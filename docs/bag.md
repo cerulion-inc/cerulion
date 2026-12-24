@@ -681,7 +681,12 @@ says the channel records schema hash 0, so no type was recorded for it, and the
 frames failed wire validation against hash 0. Hash 0 does not say how it arose:
 the bag may have been opened before the topic sent anything, or the publisher
 may stamp hash 0 itself; for other rejections, it says the frames failed wire validation against
-the channel's recorded schema hash. A mix of a fully rejected topic and empty
+the channel's recorded schema hash. Frames that cannot be decoded as Cerulion wire
+frames (too short for the header, an unparseable header, or `total_size`
+different from the frame length) are reported as decode failures instead,
+because their schema hash was never compared. A topic with both schema hash
+mismatches and undecodable frames lists each cause with its own frame count.
+A mix of a fully rejected topic and empty
 (0-frame) topics with nothing published still exits 1.
 
 When at least one frame is published (partial rejection), `cerulion bag play`

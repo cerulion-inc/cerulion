@@ -254,6 +254,23 @@ pub struct TopicPlayback {
     /// Channel descriptor schema hash from the bag (`Some(0)` for a quiet-start
     /// placeholder channel whose type was never observed before opening).
     pub recorded_hash: Option<u64>,
+    /// How many of [`Self::rejected`] failed for each validation category, so
+    /// the rejection reason names the cause that actually refused the frames.
+    rejected_by_cause: RejectedByCause,
+}
+
+/// Rejected frames of one topic, split by the validation category that
+/// refused them. The two counts sum to [`TopicPlayback::rejected`].
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq)]
+struct RejectedByCause {
+    /// Frames whose wire `schema_hash` did not match the channel's recorded
+    /// hash, including frames of a rewritten channel that did not carry its
+    /// recorded hash.
+    schema_mismatch: u64,
+    /// Frames structurally undecodable as a Cerulion wire frame: too short
+    /// for the header, an unparseable header, or `total_size` different from
+    /// the frame length.
+    decode_error: u64,
 }
 
 /// The outcome of a [`bag_play`] run.
@@ -4362,6 +4379,10 @@ struct PlayRoute {
     /// They are refused here and never published, so a stray frame that
     /// already carries the current hash cannot pass for a rewritten one.
     unrewritten: u64,
+    /// Frames of a rewritten channel shorter than the 8 bytes that hold the
+    /// schema hash. Counted in [`Self::unrewritten`] and again here, so the
+    /// summary can report them as undecodable rather than as hash mismatches.
+    unrewritten_too_short: u64,
     /// Flood suppression for those frames: a loud first, counted repeats and
     /// one recovery line.
     unrewritten_latch: cerulion_core::transport::failure_regime_latch::FailureRegimeLatch,
@@ -4873,6 +4894,9 @@ pub fn bag_play_with_manager(
                         }
                         Err(miss) => {
                             route.unrewritten += 1;
+                            if matches!(miss, cerulion_bag::HashRemapMiss::TooShort { .. }) {
+                                route.unrewritten_too_short += 1;
+                            }
                             use cerulion_core::transport::failure_regime_latch::RegimeDecision;
                             match route.unrewritten_latch.on_failure() {
                                 RegimeDecision::Suppressed { suppressed } => tracing::debug!(
@@ -4923,6 +4947,11 @@ pub fn bag_play_with_manager(
                 rejected: s.schema_mismatch_drops + s.decode_errors + r.unrewritten,
                 failed: s.reinject_failure_drops,
                 recorded_hash: Some(r.recorded_hash),
+                rejected_by_cause: RejectedByCause {
+                    schema_mismatch: s.schema_mismatch_drops + r.unrewritten
+                        - r.unrewritten_too_short,
+                    decode_error: s.decode_errors + r.unrewritten_too_short,
+                },
             }
         })
         .collect();
@@ -5258,6 +5287,7 @@ fn open_route(
                 rewrite,
                 scratch: Vec::with_capacity(if rewrite.is_some() { slot } else { 0 }),
                 unrewritten: 0,
+                unrewritten_too_short: 0,
                 unrewritten_latch: Default::default(),
             })
         })
@@ -5283,11 +5313,33 @@ fn sleep_interruptible(ns: u64, running: &AtomicBool) -> bool {
 }
 
 /// Human-readable reason why frames on `topic` were rejected during playback.
-fn rejection_reason(topic: &TopicPlayback) -> &'static str {
-    if topic.recorded_hash == Some(0) {
+///
+/// Schema-hash mismatches name the recorded hash. Frames that could not be
+/// decoded as Cerulion wire frames name the structural failure instead, since
+/// their hash was never compared. A topic with both reports each cause with
+/// its own frame count.
+fn rejection_reason(topic: &TopicPlayback) -> String {
+    let hash_zero = topic.recorded_hash == Some(0);
+    let cause = topic.rejected_by_cause;
+    let schema = if hash_zero {
         "the channel records schema hash 0, so no type was recorded for it, and the frames failed wire validation against hash 0"
     } else {
         "frames failed wire validation against the channel's recorded schema hash"
+    };
+    let decode = "frames could not be decoded as Cerulion wire frames: too short for the header, an unparseable header, or total_size different from the frame length";
+    match (cause.schema_mismatch, cause.decode_error) {
+        (_, 0) => schema.to_string(),
+        (0, _) => decode.to_string(),
+        (schema_count, decode_count) => {
+            let against = if hash_zero {
+                "the channel records schema hash 0, so no type was recorded for it, and they failed wire validation against hash 0"
+            } else {
+                "they failed wire validation against the channel's recorded schema hash"
+            };
+            format!(
+                "{schema_count} schema hash mismatch(es): {against}; {decode_count} could not be decoded as Cerulion wire frames: too short for the header, an unparseable header, or total_size different from the frame length"
+            )
+        }
     }
 }
 
@@ -10605,6 +10657,10 @@ mod tests {
             injected: 0,
             rejected: 11,
             failed: 0,
+            rejected_by_cause: RejectedByCause {
+                schema_mismatch: 11,
+                decode_error: 0,
+            },
             recorded_hash: Some(0),
         }];
         let err = all_placeholder
@@ -10620,6 +10676,10 @@ mod tests {
             injected: 0,
             rejected: 4,
             failed: 0,
+            rejected_by_cause: RejectedByCause {
+                schema_mismatch: 4,
+                decode_error: 0,
+            },
             recorded_hash: Some(0x1234_5678),
         }];
         let err = all_wire
@@ -10639,6 +10699,10 @@ mod tests {
                 injected: 10,
                 rejected: 0,
                 failed: 0,
+                rejected_by_cause: RejectedByCause {
+                    schema_mismatch: 0,
+                    decode_error: 0,
+                },
                 recorded_hash: Some(0xabcd),
             },
             TopicPlayback {
@@ -10646,6 +10710,10 @@ mod tests {
                 injected: 0,
                 rejected: 7,
                 failed: 0,
+                rejected_by_cause: RejectedByCause {
+                    schema_mismatch: 7,
+                    decode_error: 0,
+                },
                 recorded_hash: Some(0),
             },
         ];
@@ -10664,6 +10732,10 @@ mod tests {
             injected: 10,
             rejected: 0,
             failed: 0,
+            rejected_by_cause: RejectedByCause {
+                schema_mismatch: 0,
+                decode_error: 0,
+            },
             recorded_hash: Some(0xabcd),
         }];
         assert_eq!(clean.all_rejected_error(), None);
