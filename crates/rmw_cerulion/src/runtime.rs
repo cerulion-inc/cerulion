@@ -778,7 +778,10 @@ pub struct OrphanedLoan {
 pub struct PublisherData {
     pub topic: String,
     pub type_name: String,
-    pub best_effort: bool,
+    /// Resolved concrete reliability policy (`RELIABLE` or `BEST_EFFORT`),
+    /// shared by `rmw_publisher_get_actual_qos`, endpoint introspection, and
+    /// `rmw_publisher_wait_for_all_acked`.
+    pub reliability: u32,
     pub bridge: Arc<crate::bridge::AnyBridge>,
     pub inner: Mutex<PublisherInner>,
     /// Publisher gid: the iceoryx2 port id, which every sample the port
@@ -822,6 +825,12 @@ pub struct PublisherData {
     /// [`Self::borrow_degrade_count`]. Recovered by the owner thread's
     /// self-heal sweep.
     pub wrong_thread_returns:
+        Mutex<cerulion_core::transport::failure_regime_latch::FailureRegimeLatch>,
+    /// Publishes refused because the frame is larger than this publisher's
+    /// slice ceiling, plain and serialized alike: flood-suppressed loudness
+    /// plus an unconditional counter. Never closed by a success, because
+    /// the limit is fixed for the publisher's life.
+    pub over_ceiling_refusals:
         Mutex<cerulion_core::transport::failure_regime_latch::FailureRegimeLatch>,
     /// Windowed publishes whose every forgeable member
     /// adopted (fully zero-copy). Principle #3 — with

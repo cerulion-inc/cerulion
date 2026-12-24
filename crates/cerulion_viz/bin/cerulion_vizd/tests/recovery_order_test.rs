@@ -201,6 +201,9 @@ impl Spy {
                                 let rows: Vec<_> = h.lock().unwrap().values().map(|(robot, _)| json!({"robot":robot,"topic":format!("/{}",robot.to_lowercase()),"refcount":1,"schema_hash":hash,"local_topic":format!("/{}",robot.to_lowercase())})).collect();
                                 json!({"id":request_id,"demands":rows,"active_connections":3,"idle":false})
                             }
+                            "query_catalog" => {
+                                json!({"id":request_id,"catalogs":[]})
+                            }
                             "unobserve" => {
                                 let robot = request["robot"].as_str().unwrap();
                                 h.lock().unwrap().remove(&id);
