@@ -254,9 +254,24 @@ pub(crate) fn restore_with(
 
 #[cfg(test)]
 mod tests {
+    //! Every lib test that registers a hook is `#[serial(state_hooks)]`: the
+    //! registry is process-global, so a parallel capture would call another
+    //! test's hook.
     use super::*;
+    use serial_test::serial;
     use std::ffi::CString;
     use std::sync::{Arc, Barrier};
+
+    /// Unregisters on unwind, so a failed assertion cannot leave the registry
+    /// pointing at a context on a dead stack frame.
+    struct UnregisterOnDrop<'a>(&'a CStr);
+
+    impl Drop for UnregisterOnDrop<'_> {
+        fn drop(&mut self) {
+            // SAFETY: the name is a live C string.
+            unsafe { cerulion_rmw_unregister_state_hooks(self.0.as_ptr()) };
+        }
+    }
 
     unsafe extern "C" fn ok_capture(_: *mut c_void, out: *mut u8, cap: usize) -> isize {
         if !out.is_null() && cap >= 1 {
@@ -286,6 +301,7 @@ mod tests {
     }
 
     #[test]
+    #[serial(state_hooks)]
     fn registration_rejects_invalid_inputs_and_duplicates() {
         let valid_name = CString::new("/state_hooks_unit_valid").unwrap();
         let bad_name = CString::new("relative_name").unwrap();
@@ -348,6 +364,7 @@ mod tests {
     }
 
     #[test]
+    #[serial(state_hooks)]
     fn restore_failure_returns_restore_failed_and_concurrent_unregister_waits_for_capture() {
         struct BlockCtx {
             entered: Arc<Barrier>,
@@ -385,6 +402,7 @@ mod tests {
             restore: Some(fail_restore),
             timers: None,
         };
+        let _unregister = UnregisterOnDrop(&name);
         // SAFETY: `ctx` outlives the registration until unregister returns true below.
         unsafe {
             assert!(cerulion_rmw_register_state_hooks(name.as_ptr(), &table));
