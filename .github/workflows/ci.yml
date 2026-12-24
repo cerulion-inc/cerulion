@@ -1044,6 +1044,7 @@ jobs:
     timeout-minutes: 60
     env:
       CERULION_ABI_TARGET_ROOT: ${{ github.workspace }}/target/stable-node-compiler-skew
+      CERULION_ABI_HOST_TOOLCHAIN: 1.100.1
       CARGO_BUILD_JOBS: 4
       CARGO_INCREMENTAL: 0
       CARGO_PROFILE_DEV_DEBUG: line-tables-only
