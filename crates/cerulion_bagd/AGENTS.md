@@ -12,15 +12,10 @@ Only ignored firehose benches measure high-rate loss.
   `subscriber_max_borrowed_samples >= 1`.
 - `bagd` closes chunks at the size cap or `CHUNK_TIME_FLOOR_MS`, whichever
   comes first. `cerulion_bag` stays clock-free.
-- Per-tap staging is bounded (`RECORDING_TAP_STAGING_MAX_BYTES`); hitting it
-  STOPS that tap's drain for the pass (counted in
-  `TopicHealth::staging_full_passes`) - never blocks other taps, never evicts.
-  One exception: a deferred attach tap that has not yet learned a schema and
-  whose staging is full of headerless frames keeps draining, and drops each
-  further headerless frame it receives (counted in `frames_lost`), so a valid
-  frame queued behind them can still be read and the channel gets its real
-  schema. Bounded memory plus the correct schema for valid frames beats
-  recording bytes that carry no schema.
+- Per-tap staging is bounded (`RECORDING_TAP_STAGING_MAX_BYTES`); hitting it STOPS
+  that tap's drain for the pass (`TopicHealth::staging_full_passes`) -
+  never blocks other taps, never evicts. Except: a schema-less deferred tap at cap
+  drops headerless frames (`frames_lost`) to reach a valid one.
 - `dropped_unwritten` has exactly ONE producer: the dead-writer hand-off.
   Keep the loss vocabulary disjoint (see the dossier).
 - Count gaps once.
