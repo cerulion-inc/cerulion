@@ -71,9 +71,9 @@
 //! network transport — so a `CERULION_NETD_NETWORK=off` daemon fails the gateway
 //! boot long before the beacon is consulted. `info!` is therefore free (the line
 //! cannot print, let alone flood) and buys the one thing that matters: if a
-//! future caller (or a hand-built [`GatewayBeacon`]) ever
-//! does reach it, an
-//! operator on a release build gets evidence instead of silence. `debug!` there
+//! future caller (or a [hand-built beacon](crate::beacon::GatewayBeacon))
+//! ever does reach it, an operator on a release build gets evidence instead of
+//! silence. `debug!` there
 //! was the only arm whose outcome the "every non-advertising outcome is a log
 //! line" sentence above did not actually cover in a shipping binary.
 //!

@@ -3,9 +3,10 @@
 //!
 //! A start with `"remote": {"enabled": true}` hosts the plane a paired desk
 //! reads the app's catalog and topics through. This crate only drives it:
-//! the plane itself is served by a [`RemoteHost`] the app library links and
-//! registers, `cerulion_android_remote::Host` for the iroh plane. An app
-//! that hosts no plane links no host and none of its dependencies.
+//! the plane itself is served by a [host implementation](crate::remote::RemoteHost)
+//! that the app library links and registers. The iroh implementation is
+//! `cerulion_android_remote::Host`. An app that hosts no plane links no host
+//! and none of its dependencies.
 //!
 //! A start asks the host to [`bind`](crate::remote::RemoteHost::bind) before any other
 //! component is built: the host loads its keys and trust state and binds its
