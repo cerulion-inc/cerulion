@@ -2647,8 +2647,9 @@ fn render_flashback_manifest(m: &cerulion_bagd::FlashbackManifest, source_only: 
             let shortfall = m
                 .coverage_shortfall_ms
                 .unwrap_or_else(|| claimed.saturating_sub(achieved));
+            let precision = if (1..1000).contains(&shortfall) { 3 } else { 1 };
             out.push_str(&format!(
-                "  covers {:.1}s of the {:.1}s it claims (recorder clock)\n",
+                "  covers {:.precision$}s of the {:.precision$}s it claims (recorder clock)\n",
                 achieved as f64 / 1000.0,
                 claimed as f64 / 1000.0
             ));
@@ -2661,7 +2662,7 @@ fn render_flashback_manifest(m: &cerulion_bagd::FlashbackManifest, source_only: 
                 // and the byte-ceiling remediation is then wrong twice over,
                 // sending an operator to raise a cap that never bound.
                 out.push_str(&format!(
-                    "  SHORT BY {:.1}s (recorder clock)\n",
+                    "  SHORT BY {:.precision$}s (recorder clock)\n",
                     shortfall as f64 / 1000.0
                 ));
                 // …and the CAUSE, only on the manifest's own evidence. `None`
@@ -15048,6 +15049,54 @@ mod state_section {
             !out.contains("contribute NO frame"),
             "no topic was missing, so nothing is said about one: {out}"
         );
+    }
+
+    #[test]
+    fn the_flashback_block_keeps_subsecond_shortfalls_visible() {
+        for (achieved, saved_shortfall, coverage, shortfall) in [
+            (
+                3_999,
+                Some(1),
+                "3.999s of the 4.000s",
+                Some("0.001s (recorder clock)"),
+            ),
+            (
+                3_985,
+                Some(15),
+                "3.985s of the 4.000s",
+                Some("0.015s (recorder clock)"),
+            ),
+            (
+                3_001,
+                None,
+                "3.001s of the 4.000s",
+                Some("0.999s (recorder clock)"),
+            ),
+            (
+                3_000,
+                Some(1_000),
+                "3.0s of the 4.0s",
+                Some("1.0s (recorder clock)"),
+            ),
+            (4_000, Some(0), "4.0s of the 4.0s", None),
+        ] {
+            let out = render_flashback_section(&FlashbackReading::Present(Box::new(
+                cerulion_bagd::FlashbackManifest {
+                    span_ms: Some(4_000),
+                    achieved_span_ms: Some(achieved),
+                    coverage_shortfall_ms: saved_shortfall,
+                    ..Default::default()
+                },
+            )));
+            assert_eq!(
+                out.lines()
+                    .find_map(|line| line.strip_prefix("  SHORT BY ")),
+                shortfall,
+                "{out}"
+            );
+            let coverage_line = format!("  covers {coverage} it claims (recorder clock)");
+            assert!(out.lines().any(|line| line == coverage_line), "{out}");
+        }
     }
 
     /// The CAUSE is claimed only on evidence.

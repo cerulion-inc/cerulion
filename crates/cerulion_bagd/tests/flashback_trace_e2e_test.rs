@@ -900,6 +900,7 @@ fn a_capture_carries_its_trace_trimmed_to_its_anchor_and_reads_resimmable() {
     );
     // The end cut, stated: the one rank's final step (the trailing boundary
     // alone) was removed, and the sentence says why.
+    assert_eq!(m["handoff"]["trace_end_cut_steps"].as_u64(), Some(1));
     let end_cut = m["handoff"]["trace_end_cut"]
         .as_str()
         .expect("the handoff states the capture's end cut");
@@ -1874,6 +1875,7 @@ fn a_final_step_tied_to_its_predecessors_target_ends_the_range_below_the_tie() {
         "steps 0 and 1 are carried (a boundary and a fire each); steps 2 and 3 are \
          removed together: {m}"
     );
+    assert_eq!(m["handoff"]["trace_end_cut_steps"].as_u64(), Some(2));
     let end_cut = m["handoff"]["trace_end_cut"]
         .as_str()
         .expect("the handoff states the capture's end cut");
@@ -1948,6 +1950,7 @@ fn a_run_with_no_trace_ring_still_captures_and_says_it_is_not_resimmable() {
 
     let m = flashback_manifest(&h.bag);
     assert_eq!(carried_records(&m), 0, "no ring, no trace: {m}");
+    assert_eq!(m["handoff"]["trace_end_cut_steps"].as_u64(), Some(0));
     // …and the manifest says WHICH absence it is. The two causes must never be
     // spelled as each other, so this arm pins the NO-RINGS one by the fact that
     // separates them.

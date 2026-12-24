@@ -678,6 +678,15 @@ pub enum ReplayError {
     )]
     BagNoStepBoundaries,
 
+    /// A Flashback capture has one boundary and no evidence that step completed.
+    #[error(
+        "cannot verify this capture: it records the boundary of step {step} but no completed step"
+    )]
+    CaptureNoProvenSteps {
+        /// The only step boundary in the trace.
+        step: u64,
+    },
+
     /// The bag failed an internal cross-consistency check between its
     /// STEP_BOUNDARY records, FIRE records, and recorded frames — the recording
     /// is corrupt or hand-edited. Exit 2. (Fires before the replay
@@ -918,6 +927,7 @@ impl ReplayError {
             | ReplayError::TraceStopCauseUnknown { .. }
             | ReplayError::BagGraphMismatch { .. }
             | ReplayError::BagNoStepBoundaries
+            | ReplayError::CaptureNoProvenSteps { .. }
             | ReplayError::RecordingInconsistent { .. }
             | ReplayError::TraceFormatTooNew { .. }
             | ReplayError::CoordinationUnknown { .. }
@@ -3151,6 +3161,7 @@ mod tests {
                 2,
             ),
             (ReplayError::BagNoStepBoundaries, 2),
+            (ReplayError::CaptureNoProvenSteps { step: 0 }, 2),
             (
                 ReplayError::RecordingInconsistent {
                     detail: "frame 0 timestamp not in boundary set".to_string(),

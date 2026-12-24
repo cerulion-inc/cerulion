@@ -550,7 +550,8 @@ mod dispatch_tests {
             );
             let disp = dispatcher("rosidl_typesupport_cpp", std::ptr::null(), cpp_leaf);
 
-            let bridge = super::pubsub::bridge_for(disp).expect("bridge_for must resolve cpp");
+            let bridge =
+                super::pubsub::bridge_for(disp, None).expect("bridge_for must resolve cpp");
             assert!(
                 matches!(&*bridge, AnyBridge::Cpp(_)),
                 "cpp dispatcher must yield the AnyBridge::Cpp arm"
