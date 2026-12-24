@@ -423,17 +423,39 @@ fn canonical_key_path(path: &Path) -> Option<PathBuf> {
     if let Ok(c) = std::fs::canonicalize(path) {
         return Some(c);
     }
-    let name = path.file_name()?;
-    let parent = match path.parent() {
-        Some(p) if !p.as_os_str().is_empty() => p,
-        _ => Path::new("."),
-    };
-    std::fs::canonicalize(parent).ok().map(|p| p.join(name))
+    // The file or its parent may not exist yet (for example
+    // <config>/identity/device.key on a machine that only has desk.key).
+    // Canonicalize the nearest existing ancestor and append the rest.
+    let mut rest: Vec<std::ffi::OsString> = Vec::new();
+    let mut cursor = path;
+    loop {
+        if let Ok(mut base) = std::fs::canonicalize(cursor) {
+            for part in rest.iter().rev() {
+                base.push(part);
+            }
+            return Some(base);
+        }
+        let name = cursor.file_name()?;
+        if name == std::ffi::OsStr::new("..") {
+            return None;
+        }
+        rest.push(name.to_os_string());
+        cursor = match cursor.parent() {
+            Some(p) if !p.as_os_str().is_empty() => p,
+            _ => Path::new("."),
+        };
+        if rest.len() > 64 {
+            return None;
+        }
+    }
 }
 
 /// Whether `path` names `layout`'s `<config>/desk.key` or
 /// `<config>/identity/device.key`, comparing canonical paths.
 fn names_machine_key_of(path: &Path, layout: &cerulion_pairing::identity::IdentityLayout) -> bool {
+    if path == layout.legacy_desk_key_path() || path == layout.device_key_path() {
+        return true;
+    }
     let Some(canon) = canonical_key_path(path) else {
         return false;
     };
@@ -490,113 +512,146 @@ fn load_desk_seed(path: &Path) -> ConnectResult<[u8; 32]> {
     load_desk_seed_inner(path, || {}, || {}, || {})
 }
 
-/// Hold `layout`'s credential store lock shared while reading its machine key,
-/// so a login that rotates the key (exclusive lock) cannot commit between the
-/// marker checks and the key reads. The wait is bounded like enrollment's. A
-/// missing config directory has no rotation to guard and is not created here.
-fn lock_store_shared_for_read(
-    layout: &cerulion_pairing::identity::IdentityLayout,
-) -> ConnectResult<Option<std::fs::File>> {
-    if !layout.config_dir().is_dir() {
-        return Ok(None);
-    }
-    let lock_path = layout.config_dir().join(".studio-auth.lock");
-    let mut options = std::fs::OpenOptions::new();
-    options.read(true).write(true).create(true).truncate(false);
-    #[cfg(unix)]
-    {
-        use std::os::unix::fs::OpenOptionsExt as _;
-        options
-            .mode(0o600)
-            .custom_flags(nonblocking_nofollow_flags());
-    }
-    let file = options.open(&lock_path).map_err(|e| {
-        ConnectError::DeskKey(format!(
-            "opening credential store lock ({}): {e}",
-            lock_path.display()
-        ))
-    })?;
-    let deadline = std::time::Instant::now() + std::time::Duration::from_secs(5);
-    loop {
-        match file.try_lock_shared() {
-            Ok(()) => return Ok(Some(file)),
-            Err(std::fs::TryLockError::WouldBlock) => {
-                if std::time::Instant::now() >= deadline {
-                    return Err(ConnectError::DeskKey(format!(
-                        "locking credential store for reading the desk key ({}): another Cerulion process is writing the login state; retry",
-                        lock_path.display()
-                    )));
-                }
-                std::thread::sleep(std::time::Duration::from_millis(10));
-            }
-            Err(std::fs::TryLockError::Error(e)) => {
-                return Err(ConnectError::DeskKey(format!(
-                    "locking credential store for reading the desk key ({}): {e}",
-                    lock_path.display()
-                )));
-            }
-        }
-    }
-}
-
 fn load_desk_seed_inner(
     path: &Path,
     before_read: impl FnOnce(),
     after_read: impl FnOnce(),
     after_reread: impl FnOnce(),
 ) -> ConnectResult<[u8; 32]> {
-    let _store_lock = match layout_for_machine_key_path(path).as_ref() {
-        Some(layout) => lock_store_shared_for_read(layout)?,
-        None => None,
+    let Some(layout) = layout_for_machine_key_path(path) else {
+        return read_desk_seed_file(path);
     };
-    load_desk_seed_locked(path, before_read, after_read, after_reread)
+    // Lock-free stable snapshot. A rotation writes its markers before it
+    // changes either key name and removes them only after the final key is in
+    // place, so a key read bracketed by two identical "no rotation" marker
+    // snapshots saw the committed key. Any marker change retries, and a
+    // pending rotation reconciles read-only. Readers take no lock and write
+    // nothing, so they work on a read-only config dir and never wait behind a
+    // login.
+    let mut before_read = Some(before_read);
+    let mut after_read = Some(after_read);
+    let mut after_reread = Some(after_reread);
+    for _ in 0..MAX_DESK_SEED_SNAPSHOT_ATTEMPTS {
+        let start = rotation_marker_snapshot(&layout)?;
+        if start.pending() {
+            match layout.load_machine_key() {
+                Ok(Some(key)) => return Ok(*key.seed()),
+                Ok(None) => continue,
+                Err(e) => return Err(ConnectError::DeskKey(e.to_string())),
+            }
+        }
+        if let Some(hook) = before_read.take() {
+            hook();
+        }
+        let seed = read_desk_seed_file(path)?;
+        if let Some(hook) = after_read.take() {
+            hook();
+        }
+        if rotation_marker_snapshot(&layout)? != start {
+            continue;
+        }
+        let again = read_desk_seed_file(path)?;
+        if let Some(hook) = after_reread.take() {
+            hook();
+        }
+        if rotation_marker_snapshot(&layout)? != start {
+            continue;
+        }
+        // Final key read after the last marker snapshot: a rotation that
+        // committed after `again` was read changed the markers in between, so
+        // an unchanged snapshot means this read sees the committed key.
+        let latest = read_desk_seed_file(path)?;
+        if rotation_marker_snapshot(&layout)? != start {
+            continue;
+        }
+        if latest == again && again == seed {
+            return Ok(latest);
+        }
+    }
+    // Rotations kept overlapping the reads. Reconcile if a rotation is
+    // pending now, otherwise return the current key.
+    if has_pending_rotation_markers(&layout) {
+        if let Some(key) = layout
+            .load_machine_key()
+            .map_err(|e| ConnectError::DeskKey(e.to_string()))?
+        {
+            return Ok(*key.seed());
+        }
+    }
+    read_desk_seed_file(path)
 }
 
-fn load_desk_seed_locked(
-    path: &Path,
-    before_read: impl FnOnce(),
-    after_read: impl FnOnce(),
-    after_reread: impl FnOnce(),
-) -> ConnectResult<[u8; 32]> {
-    let layout = layout_for_machine_key_path(path);
-    if let Some(layout) = layout.as_ref() {
-        if has_pending_rotation_markers(layout) {
-            match layout.load_machine_key() {
-                Ok(Some(key)) => return Ok(*key.seed()),
-                Ok(None) => {}
-                Err(e) => return Err(ConnectError::DeskKey(e.to_string())),
-            }
-        }
+const MAX_DESK_SEED_SNAPSHOT_ATTEMPTS: usize = 16;
+
+/// Presence and contents of the rotation markers, so a phase change between
+/// two snapshots is detected even when both snapshots are pending.
+#[derive(Debug, PartialEq, Eq)]
+struct RotationMarkerSnapshot {
+    backup: Option<Vec<u8>>,
+    state: Option<Vec<u8>>,
+}
+
+impl RotationMarkerSnapshot {
+    fn pending(&self) -> bool {
+        self.backup.is_some() || self.state.is_some()
     }
-    before_read();
-    let mut seed = read_desk_seed_file(path)?;
-    after_read();
-    // Re-check after reading: if a rotation started between the initial check
-    // and reading `path`, reconcile read-only so a `prepared` rotation never
-    // exposes an uncommitted replacement seed. If a rotation started and
-    // committed between the read and this check, its markers are gone again;
-    // read once more, which sees the committed key, and reconcile if another
-    // rotation is pending by then.
-    if let Some(layout) = layout.as_ref() {
-        if has_pending_rotation_markers(layout) {
-            match layout.load_machine_key() {
-                Ok(Some(key)) => return Ok(*key.seed()),
-                Ok(None) => {}
-                Err(e) => return Err(ConnectError::DeskKey(e.to_string())),
-            }
-        } else {
-            seed = read_desk_seed_file(path)?;
-            after_reread();
-            if has_pending_rotation_markers(layout) {
-                match layout.load_machine_key() {
-                    Ok(Some(key)) => return Ok(*key.seed()),
-                    Ok(None) => {}
-                    Err(e) => return Err(ConnectError::DeskKey(e.to_string())),
-                }
-            }
+}
+
+fn rotation_marker_snapshot(
+    layout: &cerulion_pairing::identity::IdentityLayout,
+) -> ConnectResult<RotationMarkerSnapshot> {
+    let identity_dir = layout.identity_dir();
+    Ok(RotationMarkerSnapshot {
+        backup: read_rotation_marker_bytes(&identity_dir.join("device.key.bak"))?,
+        state: read_rotation_marker_bytes(&identity_dir.join("device.key.rotation"))?,
+    })
+}
+
+/// Marker bytes, or None when absent. Opens nonblocking and refuses
+/// non-regular files, like the key reader, and reads at most 65 bytes.
+fn read_rotation_marker_bytes(path: &Path) -> ConnectResult<Option<Vec<u8>>> {
+    use std::io::Read as _;
+    match std::fs::symlink_metadata(path) {
+        Err(e) if e.kind() == std::io::ErrorKind::NotFound => return Ok(None),
+        Err(e) => {
+            return Err(ConnectError::DeskKey(format!(
+                "inspecting machine key rotation state ({}): {e}",
+                path.display()
+            )))
         }
+        Ok(_) => {}
     }
-    Ok(seed)
+    let mut options = std::fs::OpenOptions::new();
+    options.read(true);
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::OpenOptionsExt as _;
+        options.custom_flags(nonblocking_nofollow_flags());
+    }
+    let file = match options.open(path) {
+        Ok(f) => f,
+        Err(e) if e.kind() == std::io::ErrorKind::NotFound => return Ok(None),
+        Err(e) => {
+            return Err(ConnectError::DeskKey(format!(
+                "reading machine key rotation state ({}): {e}",
+                path.display()
+            )))
+        }
+    };
+    if !file.metadata().map(|m| m.is_file()).unwrap_or(false) {
+        return Err(ConnectError::DeskKey(format!(
+            "reading machine key rotation state ({}): expected a regular file",
+            path.display()
+        )));
+    }
+    let mut bytes = Vec::new();
+    file.take(65).read_to_end(&mut bytes).map_err(|e| {
+        ConnectError::DeskKey(format!(
+            "reading machine key rotation state ({}): {e}",
+            path.display()
+        ))
+    })?;
+    Ok(Some(bytes))
 }
 
 fn read_desk_seed_file(path: &Path) -> ConnectResult<[u8; 32]> {
@@ -2331,6 +2386,74 @@ mod tests {
         assert_eq!(
             resolve_or_create_desk_seed(Path::new("identity/device.key")).unwrap(),
             [0x11u8; 32]
+        );
+    }
+
+    #[test]
+    fn r6_enroll_identity_path_adopts_legacy_desk_key_when_identity_dir_is_absent() {
+        let _cwd = CWD_LOCK.lock().unwrap_or_else(|e| e.into_inner());
+        let home = tempfile::tempdir().unwrap();
+        let _home = R5HomeGuard::unset_pending().set(home.path());
+        let legacy = [0x77u8; 32];
+        std::fs::write(home.path().join("desk.key"), legacy).unwrap();
+        assert!(!home.path().join("identity").exists());
+        let seed =
+            resolve_or_create_desk_seed(&home.path().join("identity").join("device.key")).unwrap();
+        assert_eq!(
+            seed, legacy,
+            "identity/device.key must adopt the legacy desk.key"
+        );
+        assert_eq!(std::fs::read(home.path().join("desk.key")).unwrap(), legacy);
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn r6_explicit_desk_key_reads_without_writing_beside_it() {
+        use std::os::unix::fs::PermissionsExt as _;
+        let foreign = tempfile::tempdir().unwrap();
+        let desk = foreign.path().join("desk.key");
+        std::fs::write(&desk, [0x45u8; 32]).unwrap();
+        std::fs::set_permissions(foreign.path(), std::fs::Permissions::from_mode(0o555)).unwrap();
+        let d = desk.clone();
+        let res = r3_within(std::time::Duration::from_secs(5), move || {
+            resolve_desk_seed(Some(&d)).map_err(|e| e.to_string())
+        });
+        std::fs::set_permissions(foreign.path(), std::fs::Permissions::from_mode(0o755)).unwrap();
+        assert_eq!(
+            res.unwrap(),
+            [0x45u8; 32],
+            "a readable key in a read-only directory must load"
+        );
+        assert!(!foreign.path().join(".studio-auth.lock").exists());
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn r6_reader_does_not_wait_for_a_login_holding_the_store_lock() {
+        let dir = tempfile::tempdir().unwrap();
+        let identity_dir = dir.path().join("identity");
+        std::fs::create_dir_all(&identity_dir).unwrap();
+        let key = identity_dir.join("device.key");
+        std::fs::write(&key, [0x36u8; 32]).unwrap();
+        let lock = std::fs::OpenOptions::new()
+            .read(true)
+            .write(true)
+            .create(true)
+            .truncate(false)
+            .open(dir.path().join(".studio-auth.lock"))
+            .unwrap();
+        lock.lock().unwrap();
+        let k2 = key.clone();
+        let started = std::time::Instant::now();
+        let res = r3_within(std::time::Duration::from_secs(2), move || {
+            resolve_desk_seed(Some(&k2)).map_err(|e| e.to_string())
+        });
+        let elapsed = started.elapsed();
+        lock.unlock().unwrap();
+        assert_eq!(res.unwrap(), [0x36u8; 32]);
+        assert!(
+            elapsed < std::time::Duration::from_secs(1),
+            "reader waited {elapsed:?} behind the store lock"
         );
     }
 }
