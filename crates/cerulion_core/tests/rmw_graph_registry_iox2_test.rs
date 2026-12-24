@@ -114,6 +114,389 @@ fn gather(reader: &TransportManager, own: Option<u128>, window: Duration) -> Rmw
 
 #[test]
 #[serial]
+fn a_missing_or_malformed_marker_does_not_hide_another_publisher() {
+    use cerulion_core::transport::rmw_graph_registry::{EndpointRecord, QosSnapshot};
+    use cerulion_core::wire::MaxSliceLen;
+
+    let root = IsolatedRoot::mint("rg_pub");
+    let tm = manager("publisher", &root.config());
+    let reader = manager("reader", &root.config()).open_rmw_graph_writer();
+    let writer = tm.open_rmw_graph_writer();
+    let mut config = tm.default_topic_config();
+    config.max_publishers = Some(2);
+    let port = tm
+        .create_publisher_with_topic_config("/points", MaxSliceLen::const_new(256), 0, config)
+        .unwrap();
+    let record = EndpointRecord {
+        node_name: "source".into(),
+        node_namespace: "/arm".into(),
+        type_name: "geometry_msgs/msg/Point".into(),
+        endpoint_gid: port.publisher_id().to_le_bytes(),
+        qos: QosSnapshot {
+            reliability: 1,
+            durability: 2,
+            history: 1,
+            requested_depth: 8,
+            provisioned_depth: 0,
+        },
+    };
+    let read = || {
+        let mut records = Vec::new();
+        reader
+            .append_remote_publishers("/points", &mut records)
+            .expect("publisher lookup");
+        let count = reader
+            .count_remote_publishers("/points")
+            .expect("publisher count");
+        assert_eq!(count, records.len(), "count and info must agree");
+        records
+            .into_iter()
+            .map(|r| r.endpoint_gid)
+            .collect::<Vec<_>>()
+    };
+    writer.add("/points", &record.type_name).unwrap();
+    assert!(read().is_empty(), "a topic pair alone carries no identity");
+    writer.advertise_publisher("/points", &record).unwrap();
+    let node = raw_node(&root.config());
+    let data = node
+        .service_builder(&"/points/data".try_into().unwrap())
+        .publish_subscribe::<[u8]>()
+        .open()
+        .unwrap();
+    let other = data
+        .publisher_builder()
+        .initial_max_slice_len(256)
+        .create()
+        .unwrap();
+    let name = format!("/__cerulion/rmw_publisher/v1/{:032x}", other.id().value());
+    let _malformed = node
+        .service_builder(&name.as_str().try_into().unwrap())
+        .event()
+        .create()
+        .unwrap();
+    assert_eq!(read(), [record.endpoint_gid]);
+    writer.withdraw_publisher(record.endpoint_gid);
+    assert!(
+        read().is_empty(),
+        "a data port alone is not a ROS publisher"
+    );
+    let stranger = manager("stranger", &root.config()).open_rmw_graph_writer();
+    stranger.advertise_publisher("/points", &record).unwrap();
+    assert!(
+        read().is_empty(),
+        "the marker must belong to the data port owner"
+    );
+    stranger.withdraw_publisher(record.endpoint_gid);
+    writer.advertise_publisher("/other", &record).unwrap();
+    assert!(read().is_empty(), "the topic must match the data service");
+}
+
+#[test]
+#[serial]
+fn subscriber_only_node_cannot_spoof_publisher_markers_even_on_full_topic() {
+    use cerulion_core::transport::rmw_graph_registry::{EndpointRecord, QosSnapshot};
+    use cerulion_core::wire::MaxSliceLen;
+    use iceoryx2::service::builder::publish_subscribe::PublishSubscribeOpenError;
+
+    let root = IsolatedRoot::mint("rg_spoof");
+    let pub_a = manager("spoof_pub_a", &root.config());
+    let pub_b = manager("spoof_pub_b", &root.config());
+    let sub_only = manager("spoof_sub", &root.config());
+    let reader = manager("spoof_reader", &root.config()).open_rmw_graph_writer();
+    let writer_a = pub_a.open_rmw_graph_writer();
+    let writer_b = pub_b.open_rmw_graph_writer();
+    let sub_writer = sub_only.open_rmw_graph_writer();
+
+    let qos = QosSnapshot {
+        reliability: 1,
+        durability: 2,
+        history: 1,
+        requested_depth: 8,
+        provisioned_depth: 0,
+    };
+
+    // Pre-create `/spoof/data` with max_nodes = 3 so pub_a, pub_b, and
+    // sub_only fill every node slot on the data service.
+    let seed_node = raw_node(&root.config());
+    let data_name: ServiceName = "/spoof/data".try_into().unwrap();
+    let attrs = cerulion_core::transport::wire_header_attribute::data_service_specifier().unwrap();
+    let seed = seed_node
+        .service_builder(&data_name)
+        .publish_subscribe::<[u8]>()
+        .max_nodes(3)
+        .max_publishers(2)
+        .max_subscribers(2)
+        .subscriber_max_buffer_size(16)
+        .subscriber_max_borrowed_samples(4)
+        .history_size(16)
+        .enable_safe_overflow(true)
+        .create_with_attributes(&attrs)
+        .unwrap();
+
+    let mut cfg = pub_a.default_topic_config();
+    cfg.max_publishers = Some(2);
+    let port_a = pub_a
+        .create_publisher_with_topic_config("/spoof", MaxSliceLen::const_new(256), 0, cfg)
+        .unwrap();
+    drop(seed);
+    drop(seed_node);
+
+    let port_b = pub_b
+        .create_publisher_with_topic_config("/spoof", MaxSliceLen::const_new(256), 0, cfg)
+        .unwrap();
+    // Attach sub_only to `/spoof/data` as a subscriber-only node (no publisher
+    // port on `/spoof`).
+    let _sub = sub_only.create_subscriber("/spoof").unwrap();
+
+    // Anti-vacuity: `/spoof/data` is genuinely full at max_nodes = 3.
+    let probe = raw_node(&root.config());
+    assert!(matches!(
+        probe
+            .service_builder(&data_name)
+            .publish_subscribe::<[u8]>()
+            .open(),
+        Err(PublishSubscribeOpenError::ExceedsMaxNumberOfNodes)
+    ));
+
+    let gid_a = port_a.publisher_id().to_le_bytes();
+    let gid_b = port_b.publisher_id().to_le_bytes();
+    let gid_fake = 0x1122_3344_5566_7788_99aa_bbcc_ddee_ff01u128.to_le_bytes();
+
+    let rec_a = EndpointRecord {
+        node_name: "real_pub_a".into(),
+        node_namespace: "/".into(),
+        type_name: "geometry_msgs/msg/Point".into(),
+        endpoint_gid: gid_a,
+        qos,
+    };
+    writer_a.advertise_publisher("/spoof", &rec_a).unwrap();
+
+    // sub_only is alive on `/spoof/data`, so it attempts to spoof:
+    // 1) pub_b's real publisher GID (owned by pub_b, not sub_only), and
+    // 2) an arbitrary fake GID with no publisher port on `/spoof/data`.
+    let spoof_real_gid = EndpointRecord {
+        node_name: "spoof_real".into(),
+        node_namespace: "/".into(),
+        type_name: "geometry_msgs/msg/Point".into(),
+        endpoint_gid: gid_b,
+        qos,
+    };
+    let spoof_fake_gid = EndpointRecord {
+        node_name: "spoof_fake".into(),
+        node_namespace: "/".into(),
+        type_name: "geometry_msgs/msg/Point".into(),
+        endpoint_gid: gid_fake,
+        qos,
+    };
+    sub_writer
+        .advertise_publisher("/spoof", &spoof_real_gid)
+        .unwrap();
+    sub_writer
+        .advertise_publisher("/spoof", &spoof_fake_gid)
+        .unwrap();
+
+    let mut records = Vec::new();
+    reader
+        .append_remote_publishers("/spoof", &mut records)
+        .expect("publisher lookup must succeed on a full topic");
+    let count = reader
+        .count_remote_publishers("/spoof")
+        .expect("publisher count must succeed on a full topic");
+    assert_eq!(
+        count, 1,
+        "only real_pub_a may be counted; subscriber-only spoofed markers must be ignored"
+    );
+    assert_eq!(
+        records.iter().map(|r| r.endpoint_gid).collect::<Vec<_>>(),
+        vec![gid_a],
+        "only real_pub_a may be listed; subscriber-only spoofed markers must be rejected"
+    );
+
+    // Once sub_only withdraws its spoof and pub_b advertises its own marker,
+    // both real publishers are discovered even while `/spoof/data` stays full.
+    sub_writer.withdraw_publisher(gid_b);
+    let rec_b = EndpointRecord {
+        node_name: "real_pub_b".into(),
+        node_namespace: "/".into(),
+        type_name: "geometry_msgs/msg/Point".into(),
+        endpoint_gid: gid_b,
+        qos,
+    };
+    writer_b.advertise_publisher("/spoof", &rec_b).unwrap();
+
+    records.clear();
+    reader
+        .append_remote_publishers("/spoof", &mut records)
+        .expect("publisher lookup after real advertise");
+    let count = reader
+        .count_remote_publishers("/spoof")
+        .expect("publisher count after real advertise");
+    assert_eq!(count, 2);
+    let mut expected = [gid_a, gid_b];
+    expected.sort();
+    assert_eq!(
+        records.iter().map(|r| r.endpoint_gid).collect::<Vec<_>>(),
+        expected
+    );
+
+    drop(_sub);
+    drop(port_b);
+    drop(port_a);
+}
+
+#[test]
+#[serial]
+fn publisher_lookup_reads_remote_publishers_when_data_service_node_slots_are_full() {
+    use cerulion_core::transport::rmw_graph_registry::{EndpointRecord, QosSnapshot};
+    use cerulion_core::wire::MaxSliceLen;
+    use iceoryx2::service::builder::publish_subscribe::PublishSubscribeOpenError;
+
+    let root = IsolatedRoot::mint("rg_full");
+    let pub_a = manager("full_a", &root.config());
+    let pub_b = manager("full_b", &root.config());
+    let reader_tm = manager("full_r", &root.config());
+    let writer_a = pub_a.open_rmw_graph_writer();
+    let writer_b = pub_b.open_rmw_graph_writer();
+    let reader = reader_tm.open_rmw_graph_writer();
+
+    // Pre-create `/full/data` with max_nodes = 2 so pub_a and pub_b fill every
+    // node slot on the data service.
+    {
+        let seed_node = raw_node(&root.config());
+        let data_name: ServiceName = "/full/data".try_into().unwrap();
+        let attrs =
+            cerulion_core::transport::wire_header_attribute::data_service_specifier().unwrap();
+        let _seed = seed_node
+            .service_builder(&data_name)
+            .publish_subscribe::<[u8]>()
+            .max_nodes(2)
+            .max_publishers(2)
+            .max_subscribers(2)
+            .subscriber_max_buffer_size(16)
+            .subscriber_max_borrowed_samples(4)
+            .history_size(16)
+            .enable_safe_overflow(true)
+            .create_with_attributes(&attrs)
+            .unwrap();
+        let mut cfg = pub_a.default_topic_config();
+        cfg.max_publishers = Some(2);
+        let port_a = pub_a
+            .create_publisher_with_topic_config("/full", MaxSliceLen::const_new(256), 0, cfg)
+            .unwrap();
+        // Hold port_a by returning it out of the block after dropping seed_node.
+        let gid_a = port_a.publisher_id().to_le_bytes();
+        let rec_a = EndpointRecord {
+            node_name: "node_a".into(),
+            node_namespace: "/".into(),
+            type_name: "geometry_msgs/msg/Point".into(),
+            endpoint_gid: gid_a,
+            qos: QosSnapshot {
+                reliability: 1,
+                durability: 2,
+                history: 1,
+                requested_depth: 8,
+                provisioned_depth: 0,
+            },
+        };
+        writer_a.advertise_publisher("/full", &rec_a).unwrap();
+        drop(_seed);
+        drop(seed_node);
+
+        let mut cfg_b = pub_b.default_topic_config();
+        cfg_b.max_publishers = Some(2);
+        let port_b = pub_b
+            .create_publisher_with_topic_config("/full", MaxSliceLen::const_new(256), 0, cfg_b)
+            .unwrap();
+        let gid_b = port_b.publisher_id().to_le_bytes();
+        let rec_b = EndpointRecord {
+            node_name: "node_b".into(),
+            node_namespace: "/".into(),
+            type_name: "geometry_msgs/msg/Point".into(),
+            endpoint_gid: gid_b,
+            qos: QosSnapshot {
+                reliability: 1,
+                durability: 2,
+                history: 1,
+                requested_depth: 8,
+                provisioned_depth: 0,
+            },
+        };
+        writer_b.advertise_publisher("/full", &rec_b).unwrap();
+
+        // Anti-vacuity: opening `/full/data` from a third node really fails
+        // with ExceedsMaxNumberOfNodes.
+        let probe = raw_node(&root.config());
+        let data_name: ServiceName = "/full/data".try_into().unwrap();
+        assert!(matches!(
+            probe
+                .service_builder(&data_name)
+                .publish_subscribe::<[u8]>()
+                .open(),
+            Err(PublishSubscribeOpenError::ExceedsMaxNumberOfNodes)
+        ));
+
+        let mut records = Vec::new();
+        reader
+            .append_remote_publishers("/full", &mut records)
+            .expect("marker discovery must succeed on a full topic");
+        let count = reader
+            .count_remote_publishers("/full")
+            .expect("marker count must succeed on a full topic");
+        assert_eq!(count, 2);
+        let mut expected = [gid_a, gid_b];
+        expected.sort();
+        let got: Vec<[u8; 16]> = records.iter().map(|r| r.endpoint_gid).collect();
+        assert_eq!(got, expected);
+
+        // Own node is excluded when pub_a queries: only pub_b is remote.
+        assert_eq!(writer_a.count_remote_publishers("/full").unwrap(), 1);
+        let mut from_a = Vec::new();
+        writer_a
+            .append_remote_publishers("/full", &mut from_a)
+            .unwrap();
+        assert_eq!(from_a.len(), 1);
+        assert_eq!(from_a[0].endpoint_gid, gid_b);
+
+        // Withdrawing the marker hides the publisher even while the data port
+        // remains alive (e.g. pinned by an outstanding loan).
+        writer_a.withdraw_publisher(gid_a);
+        assert_eq!(reader.count_remote_publishers("/full").unwrap(), 1);
+        let mut after_withdraw = Vec::new();
+        reader
+            .append_remote_publishers("/full", &mut after_withdraw)
+            .unwrap();
+        assert_eq!(after_withdraw.len(), 1);
+        assert_eq!(after_withdraw[0].endpoint_gid, gid_b);
+
+        drop(port_b);
+        drop(port_a);
+    }
+}
+
+#[test]
+#[serial]
+fn publisher_lookup_surfaces_errors_and_treats_absence_as_empty() {
+    let root = IsolatedRoot::mint("rg_err");
+    let reader = manager("err_r", &root.config()).open_rmw_graph_writer();
+
+    // Non-existent topic is a legitimate empty result.
+    let mut records = Vec::new();
+    assert!(reader
+        .append_remote_publishers("/absent", &mut records)
+        .is_ok());
+    assert!(records.is_empty());
+    assert_eq!(reader.count_remote_publishers("/absent").unwrap(), 0);
+
+    // Invalid/overlong topic name surfaces an error rather than Ok(0).
+    let overlong = format!("/{}", "a".repeat(300));
+    assert!(reader
+        .append_remote_publishers(&overlong, &mut records)
+        .is_err());
+    assert!(reader.count_remote_publishers(&overlong).is_err());
+}
+
+#[test]
+#[serial]
 fn registry_services_never_list_as_topics_while_a_writer_is_live() {
     let root = IsolatedRoot::mint("rg_a");
     let tm = manager("names_w", &root.config());
@@ -806,25 +1189,38 @@ fn hostile_frames_are_skipped_and_the_frames_after_them_still_count() {
     ];
     let valid = encode_snapshot(raw_id, 1, [("/raw/ok", "pkg/msg/Ok")]).expect("encode");
 
-    // The gather's subscriber exists only while it runs, so the raw peer
-    // must keep sending through the gather. The thread is joined before any
-    // assertion.
-    let stop = Arc::new(AtomicBool::new(false));
-    let sender = {
-        let stop = Arc::clone(&stop);
-        std::thread::spawn(move || {
-            while !stop.load(Ordering::Relaxed) {
-                for frame in hostile.iter().chain(valid.iter()) {
-                    let sample = raw.loan_slice_uninit(frame.len()).expect("loan");
-                    sample.write_from_slice(frame).send().expect("send");
-                }
-                std::thread::sleep(Duration::from_millis(5));
+    // The gather rings only after it creates its subscriber. Sending before
+    // the ring can split the batch across attachment: the valid tail settles
+    // the gather without any of the preceding malformed frames reaching it.
+    let doorbell_name: ServiceName = RMW_GRAPH_DOORBELL_SERVICE_NAME
+        .try_into()
+        .expect("service name");
+    let doorbell = node
+        .service_builder(&doorbell_name)
+        .event()
+        .open()
+        .expect("the writer created the doorbell");
+    let rings = doorbell.listener_builder().create().expect("raw listener");
+    let got = std::thread::scope(|scope| {
+        let raw = &raw;
+        let sender = scope.spawn(move || {
+            assert!(
+                rings
+                    .timed_wait(|_| {}, SETTLE_WINDOW)
+                    .expect("read the doorbell")
+                    > 0,
+                "the gather rang after creating its subscriber"
+            );
+            for frame in hostile.iter().chain(valid.iter()) {
+                let sample = raw.loan_slice_uninit(frame.len()).expect("loan");
+                let readers = sample.write_from_slice(frame).send().expect("send");
+                assert_eq!(readers, 1, "every frame reached the gather");
             }
-        })
-    };
-    let got = reader.gather_rmw_graph(None, RmwGraphGatherWindow::fixed(SETTLE_WINDOW));
-    stop.store(true, Ordering::Relaxed);
-    sender.join().expect("sender thread");
+        });
+        let result = reader.gather_rmw_graph(None, RmwGraphGatherWindow::fixed(SETTLE_WINDOW));
+        sender.join().expect("sender thread");
+        result
+    });
 
     assert_eq!(
         got.expect("gather"),
@@ -1024,4 +1420,667 @@ fn a_killed_writer_is_not_waited_for_and_its_pairs_are_gone() {
         gather(&reader, None, SETTLE_WINDOW),
         settled(&[("/parent/odom", &["nav_msgs/msg/Odometry"])])
     );
+}
+
+#[test]
+#[serial]
+fn change_watcher_wakes_on_remote_transitions_and_ignores_steady_state_and_self() {
+    use cerulion_core::transport::rmw_graph_registry::RMW_GRAPH_CHANGE_SERVICE_NAME;
+    use std::sync::atomic::AtomicUsize;
+
+    let root = IsolatedRoot::mint("rg_chg");
+    let writer_tm = manager("chg_w", &root.config());
+    let watcher_tm = manager("chg_r", &root.config());
+
+    let (tx, rx) = std::sync::mpsc::channel::<()>();
+    let cb_count = Arc::new(AtomicUsize::new(0));
+    let cb_count_t = Arc::clone(&cb_count);
+    let watcher = watcher_tm
+        .watch_rmw_graph_changes(move || {
+            cb_count_t.fetch_add(1, Ordering::Relaxed);
+            let _ = tx.send(());
+        })
+        .expect("start change watcher");
+
+    // No writer yet -> no false wake.
+    assert!(
+        rx.recv_timeout(Duration::from_millis(120)).is_err(),
+        "watcher must not falsely wake with no writer"
+    );
+    assert_eq!(watcher.wakes(), 0);
+
+    // Remote add wakes the watcher.
+    let writer = writer_tm.open_rmw_graph_writer();
+    writer
+        .add("/chatter", "std_msgs/msg/String")
+        .expect("add /chatter");
+    rx.recv_timeout(Duration::from_secs(2))
+        .expect("remote add must wake watcher");
+    assert_eq!(
+        gather(&watcher_tm, None, SETTLE_WINDOW),
+        settled(&[("/chatter", &["std_msgs/msg/String"])])
+    );
+
+    // Steady-state republish (>500ms) and gather doorbell rings must NOT wake watcher.
+    while rx.try_recv().is_ok() {}
+    let wakes_before_idle = watcher.wakes();
+    for _ in 0..3 {
+        assert_eq!(
+            gather(&watcher_tm, None, SETTLE_WINDOW),
+            settled(&[("/chatter", &["std_msgs/msg/String"])])
+        );
+    }
+    assert!(
+        rx.recv_timeout(Duration::from_millis(650)).is_err(),
+        "steady-state republish and gathers must not wake change watcher"
+    );
+    assert_eq!(watcher.wakes(), wakes_before_idle);
+
+    // Remote remove wakes the watcher.
+    writer.remove("/chatter", "std_msgs/msg/String");
+    rx.recv_timeout(Duration::from_secs(2))
+        .expect("remote remove must wake watcher");
+    assert_eq!(gather(&watcher_tm, None, SETTLE_WINDOW), settled(&[]));
+
+    // Burst of 40 rapid transitions coalesces cleanly with no lingering storm.
+    while rx.try_recv().is_ok() {}
+    let wakes_before_burst = watcher.wakes();
+    for i in 0..20 {
+        let t = format!("/burst/{i}");
+        writer.add(&t, "std_msgs/msg/String").expect("burst add");
+        writer.remove(&t, "std_msgs/msg/String");
+    }
+    rx.recv_timeout(Duration::from_secs(2))
+        .expect("burst must wake watcher at least once");
+    std::thread::sleep(Duration::from_millis(50));
+    while rx.try_recv().is_ok() {}
+    let wakes_after_burst = watcher.wakes() - wakes_before_burst;
+    assert!(
+        (1..=40).contains(&wakes_after_burst),
+        "burst wakes must be bounded (got {wakes_after_burst})"
+    );
+    assert!(
+        rx.recv_timeout(Duration::from_millis(150)).is_err(),
+        "no lingering wakes after burst settles"
+    );
+
+    // Dropping a writer with live pairs wakes the watcher.
+    writer.add("/drop_me", "std_msgs/msg/String").expect("add");
+    rx.recv_timeout(Duration::from_secs(2))
+        .expect("add before drop");
+    while rx.try_recv().is_ok() {}
+    drop(writer);
+    rx.recv_timeout(Duration::from_secs(2))
+        .expect("dropping a writer with live pairs must wake watcher");
+    assert_eq!(gather(&watcher_tm, None, SETTLE_WINDOW), settled(&[]));
+
+    // The change service never surfaces as a user topic.
+    let topics = watcher_tm.list_topics().expect("list topics");
+    assert!(
+        topics
+            .iter()
+            .all(|t| t != RMW_GRAPH_CHANGE_SERVICE_NAME && !t.starts_with("/__cerulion/rmw_graph")),
+        "change service must never list as a topic: {topics:?}"
+    );
+
+    // Drop watcher before testing solo self-notify elision on writer_tm.
+    drop(watcher);
+    let solo_wakes = Arc::new(AtomicUsize::new(0));
+    let solo_wakes_t = Arc::clone(&solo_wakes);
+    let solo_watcher = writer_tm
+        .watch_rmw_graph_changes(move || {
+            solo_wakes_t.fetch_add(1, Ordering::Relaxed);
+        })
+        .expect("solo watcher");
+    let solo_writer = writer_tm.open_rmw_graph_writer();
+    solo_writer
+        .add("/solo", "std_msgs/msg/String")
+        .expect("solo add");
+    solo_writer.remove("/solo", "std_msgs/msg/String");
+    std::thread::sleep(Duration::from_millis(80));
+    assert_eq!(
+        solo_writer.change_notifies_sent(),
+        0,
+        "solo process with no remote watcher skips change notifications"
+    );
+    assert_eq!(solo_watcher.wakes(), 0);
+    assert_eq!(solo_wakes.load(Ordering::Relaxed), 0);
+}
+
+#[test]
+#[serial]
+fn change_service_and_port_error_arms_degrade_cleanly_and_recover() {
+    use cerulion_core::transport::rmw_graph_registry::{
+        RMW_GRAPH_CHANGE_MAX_LISTENERS, RMW_GRAPH_CHANGE_MAX_NOTIFIERS,
+        RMW_GRAPH_CHANGE_SERVICE_NAME,
+    };
+
+    // 1. Incompatible pre-existing change service: watcher start returns Err
+    //    and writer degrades cleanly while still publishing snapshots.
+    {
+        let root = IsolatedRoot::mint("rg_ce1");
+        let holder = raw_node(&root.config());
+        let name: ServiceName = RMW_GRAPH_CHANGE_SERVICE_NAME
+            .try_into()
+            .expect("service name");
+        let _incompatible = holder
+            .service_builder(&name)
+            .event()
+            .max_listeners(1)
+            .max_notifiers(1)
+            .open_or_create()
+            .expect("incompatible change service");
+
+        let watcher_tm = manager("ce1_r", &root.config());
+        let err = watcher_tm
+            .watch_rmw_graph_changes(|| {})
+            .expect_err("watcher must refuse incompatible change service");
+        assert!(
+            matches!(err, TransportError::Internal { .. }),
+            "unexpected error: {err:?}"
+        );
+
+        let writer_tm = manager("ce1_w", &root.config());
+        let writer = writer_tm.open_rmw_graph_writer();
+        writer
+            .add("/degraded", "std_msgs/msg/String")
+            .expect("add must still succeed when change service is incompatible");
+        assert_eq!(writer.change_notifies_sent(), 0);
+        assert_eq!(
+            gather(&watcher_tm, None, SETTLE_WINDOW),
+            settled(&[("/degraded", &["std_msgs/msg/String"])])
+        );
+        // Retiring with an incompatible change service degrades cleanly and
+        // still withdraws the writer's snapshot.
+        writer.retire();
+        assert_eq!(writer.change_notifies_sent(), 0);
+        assert_eq!(gather(&watcher_tm, None, SETTLE_WINDOW), settled(&[]));
+        // Retiring an already-empty writer is a no-op.
+        writer.retire();
+        assert_eq!(writer.change_notifies_sent(), 0);
+    }
+
+    // 2. Listener slot exhaustion: watch_rmw_graph_changes fails cleanly and
+    //    recovers once a slot frees.
+    {
+        let root = IsolatedRoot::mint("rg_ce2");
+        let holder = raw_node(&root.config());
+        let name: ServiceName = RMW_GRAPH_CHANGE_SERVICE_NAME
+            .try_into()
+            .expect("service name");
+        let service = holder
+            .service_builder(&name)
+            .event()
+            .max_listeners(RMW_GRAPH_CHANGE_MAX_LISTENERS)
+            .max_notifiers(RMW_GRAPH_CHANGE_MAX_NOTIFIERS)
+            .max_nodes(RMW_GRAPH_MAX_NODES)
+            .open_or_create()
+            .expect("change service");
+        let mut held_listeners: Vec<_> = (0..RMW_GRAPH_CHANGE_MAX_LISTENERS)
+            .map(|_| service.listener_builder().create().expect("hold listener"))
+            .collect();
+
+        let watcher_tm = manager("ce2_r", &root.config());
+        let err = watcher_tm
+            .watch_rmw_graph_changes(|| {})
+            .expect_err("exhausted listener slots must fail");
+        assert!(matches!(err, TransportError::Internal { .. }));
+
+        held_listeners.pop();
+        let watcher = watcher_tm
+            .watch_rmw_graph_changes(|| {})
+            .expect("watcher recovers once a listener slot is free");
+        assert_eq!(watcher.wakes(), 0);
+    }
+
+    // 3. Notifier slot exhaustion: writer degrades on first add and recovers
+    //    on the next add once a notifier slot frees.
+    {
+        let root = IsolatedRoot::mint("rg_ce3");
+        let holder = raw_node(&root.config());
+        let name: ServiceName = RMW_GRAPH_CHANGE_SERVICE_NAME
+            .try_into()
+            .expect("service name");
+        let service = holder
+            .service_builder(&name)
+            .event()
+            .max_listeners(RMW_GRAPH_CHANGE_MAX_LISTENERS)
+            .max_notifiers(RMW_GRAPH_CHANGE_MAX_NOTIFIERS)
+            .max_nodes(RMW_GRAPH_MAX_NODES)
+            .open_or_create()
+            .expect("change service");
+        let mut held_notifiers: Vec<_> = (0..RMW_GRAPH_CHANGE_MAX_NOTIFIERS)
+            .map(|_| service.notifier_builder().create().expect("hold notifier"))
+            .collect();
+
+        let watcher_tm = manager("ce3_r", &root.config());
+        let (tx, rx) = std::sync::mpsc::channel::<()>();
+        let _watcher = watcher_tm
+            .watch_rmw_graph_changes(move || {
+                let _ = tx.send(());
+            })
+            .expect("watcher");
+
+        let writer_tm = manager("ce3_w", &root.config());
+        let writer = writer_tm.open_rmw_graph_writer();
+        writer
+            .add("/first", "std_msgs/msg/String")
+            .expect("add degrades cleanly when notifier slots are full");
+        assert_eq!(writer.change_notifies_sent(), 0);
+
+        held_notifiers.pop();
+        writer
+            .add("/second", "std_msgs/msg/String")
+            .expect("second add retries change notifier open");
+        rx.recv_timeout(Duration::from_secs(2))
+            .expect("watcher wakes once notifier recovers");
+        assert!(writer.change_notifies_sent() >= 1);
+    }
+}
+
+#[test]
+#[serial]
+fn stale_epoch_remove_after_retire_does_not_delete_new_epoch_registration() {
+    let root = IsolatedRoot::mint("rg_ep");
+    let writer_tm = manager("ep_w", &root.config());
+    let watcher_tm = manager("ep_r", &root.config());
+
+    let (tx, rx) = std::sync::mpsc::channel::<()>();
+    let _watcher = watcher_tm
+        .watch_rmw_graph_changes(move || {
+            let _ = tx.send(());
+        })
+        .expect("watcher");
+
+    let writer = writer_tm.open_rmw_graph_writer();
+    let epoch1 = writer
+        .add_in_epoch("/reinit", "std_msgs/msg/String")
+        .expect("epoch1 add");
+    rx.recv_timeout(Duration::from_secs(2))
+        .expect("epoch1 add wakes watcher");
+    assert_eq!(
+        gather(&watcher_tm, None, SETTLE_WINDOW),
+        settled(&[("/reinit", &["std_msgs/msg/String"])])
+    );
+
+    // Orderly retire bumps the writer epoch and withdraws epoch1's entry.
+    while rx.try_recv().is_ok() {}
+    writer.retire();
+    rx.recv_timeout(Duration::from_secs(2))
+        .expect("retire wakes watcher");
+    assert_eq!(gather(&watcher_tm, None, SETTLE_WINDOW), settled(&[]));
+
+    // New context registers the same (topic, type) in epoch2.
+    while rx.try_recv().is_ok() {}
+    let epoch2 = writer
+        .add_in_epoch("/reinit", "std_msgs/msg/String")
+        .expect("epoch2 add");
+    assert_ne!(epoch1, epoch2, "retire must advance the writer epoch");
+    rx.recv_timeout(Duration::from_secs(2))
+        .expect("epoch2 add wakes watcher");
+    assert_eq!(
+        gather(&watcher_tm, None, SETTLE_WINDOW),
+        settled(&[("/reinit", &["std_msgs/msg/String"])])
+    );
+
+    // Destroying the stale epoch1 handle must be a no-op and preserve epoch2.
+    while rx.try_recv().is_ok() {}
+    writer.remove_in_epoch("/reinit", "std_msgs/msg/String", epoch1);
+    assert!(
+        rx.recv_timeout(Duration::from_millis(120)).is_err(),
+        "stale epoch1 remove must not spuriously wake watcher"
+    );
+    assert_eq!(
+        gather(&watcher_tm, None, SETTLE_WINDOW),
+        settled(&[("/reinit", &["std_msgs/msg/String"])])
+    );
+
+    // Destroying the live epoch2 handle removes the entry and wakes watcher.
+    writer.remove_in_epoch("/reinit", "std_msgs/msg/String", epoch2);
+    rx.recv_timeout(Duration::from_secs(2))
+        .expect("epoch2 remove wakes watcher");
+    assert_eq!(gather(&watcher_tm, None, SETTLE_WINDOW), settled(&[]));
+}
+
+#[cfg(any(target_os = "linux", target_os = "macos"))]
+#[test]
+#[serial]
+fn watcher_wakes_when_remote_publisher_exits_during_appearance_on_change() {
+    use cerulion_core::testing::{CHILD_IOX2_PREFIX_ENV, CHILD_IOX2_ROOT_ENV};
+    use std::io::{BufRead, BufReader};
+    use std::sync::atomic::AtomicUsize;
+
+    let root = IsolatedRoot::mint("rg_rc");
+    let watcher_tm = manager("race_r", &root.config());
+
+    let (first_wake_tx, first_wake_rx) = std::sync::mpsc::channel::<()>();
+    let (kill_done_tx, kill_done_rx) = std::sync::mpsc::channel::<()>();
+    let (second_wake_tx, second_wake_rx) = std::sync::mpsc::channel::<()>();
+    let kill_done_rx = Arc::new(std::sync::Mutex::new(kill_done_rx));
+    let wake_count = Arc::new(AtomicUsize::new(0));
+    let wake_count_cb = Arc::clone(&wake_count);
+
+    // Order the child's abrupt exit INSIDE the first `on_change` callback:
+    // if `watch_loop` refreshed `ProcessExitMonitor` only after `on_change`,
+    // the child would already be dead before its PID was watched and the
+    // second (removal) wake would never arrive.
+    let watcher = watcher_tm
+        .watch_rmw_graph_changes(move || {
+            let prev = wake_count_cb.fetch_add(1, Ordering::SeqCst);
+            if prev == 0 {
+                let _ = first_wake_tx.send(());
+                let _ = kill_done_rx
+                    .lock()
+                    .expect("kill_done_rx lock")
+                    .recv_timeout(Duration::from_secs(10));
+            } else {
+                let _ = second_wake_tx.send(());
+            }
+        })
+        .expect("start change watcher");
+
+    let exe = std::env::current_exe().expect("running test binary");
+    let mut child = std::process::Command::new(exe)
+        .args([
+            "--exact",
+            "subprocess_child_holds_a_graph_writer",
+            "--ignored",
+            "--nocapture",
+            "--test-threads=1",
+        ])
+        .env(CHILD_IOX2_ROOT_ENV, &root.root)
+        .env(CHILD_IOX2_PREFIX_ENV, &root.prefix)
+        .stdout(std::process::Stdio::piped())
+        .stderr(std::process::Stdio::null())
+        .spawn()
+        .expect("spawn child writer");
+
+    let stdout = child.stdout.take().expect("child stdout");
+    let (ready_tx, ready_rx) = std::sync::mpsc::channel::<()>();
+    std::thread::spawn(move || {
+        let mut reader = BufReader::new(stdout);
+        let mut line = String::new();
+        while reader.read_line(&mut line).unwrap_or(0) > 0 {
+            if line.contains(CHILD_READY) {
+                let _ = ready_tx.send(());
+                break;
+            }
+            line.clear();
+        }
+    });
+
+    // Wait for both the child's ready line and the first `on_change` callback.
+    ready_rx
+        .recv_timeout(Duration::from_secs(30))
+        .expect("child writer must report ready");
+    first_wake_rx
+        .recv_timeout(Duration::from_secs(5))
+        .expect("appearance must invoke first on_change");
+
+    // Listener queries the graph while the child is still alive and sees its topic.
+    assert_eq!(
+        gather(&watcher_tm, None, SETTLE_WINDOW),
+        settled(&[(CHILD_TOPIC, &[CHILD_TYPE])])
+    );
+
+    // Child exits abruptly with SIGKILL (no change-service notification) while
+    // `on_change` #1 is still in flight.
+    child.kill().expect("SIGKILL child writer");
+    let _ = child.wait();
+
+    // Release `on_change` #1 and assert the blocked listener still gets a removal wake.
+    kill_done_tx.send(()).expect("release first on_change");
+    second_wake_rx
+        .recv_timeout(Duration::from_secs(5))
+        .expect("abrupt exit during appearance on_change must still wake blocked listener");
+    assert!(watcher.wakes() >= 2);
+    assert_eq!(gather(&watcher_tm, None, SETTLE_WINDOW), settled(&[]));
+}
+
+#[test]
+#[serial]
+fn concurrent_watcher_start_and_writer_add_after_registry_removal_never_races() {
+    let root = IsolatedRoot::mint("rg_sr");
+    let tm = manager("sr_w", &root.config());
+    let reader = manager("sr_r", &root.config());
+
+    for i in 0..25 {
+        let topic = format!("/stress_race/{i}");
+        let barrier = Arc::new(std::sync::Barrier::new(2));
+        let barrier_t = Arc::clone(&barrier);
+        let tm_t = Arc::clone(&tm);
+        let topic_t = topic.clone();
+
+        let writer_thread = std::thread::spawn(move || {
+            barrier_t.wait();
+            let writer = tm_t.open_rmw_graph_writer();
+            writer
+                .add(&topic_t, "std_msgs/msg/String")
+                .expect("concurrent writer add must not race with watcher service open");
+            writer
+        });
+
+        barrier.wait();
+        let watcher = tm
+            .watch_rmw_graph_changes(|| {})
+            .expect("concurrent watcher start must not race with writer service open");
+        let writer = writer_thread.join().expect("writer thread");
+
+        assert_eq!(
+            gather(&reader, None, SETTLE_WINDOW),
+            settled(&[(topic.as_str(), &["std_msgs/msg/String"])])
+        );
+
+        // Drop both so the registry and change services are removed before the
+        // next iteration re-enters the cold creation race window.
+        drop(writer);
+        drop(watcher);
+    }
+}
+
+#[test]
+#[serial]
+fn deferred_notify_keeps_remote_watcher_quiet_until_publisher_marker_exists() {
+    use cerulion_core::transport::rmw_graph_registry::{EndpointRecord, QosSnapshot};
+    use cerulion_core::wire::MaxSliceLen;
+
+    let root = IsolatedRoot::mint("rg_def");
+    let pub_tm = manager("def_pub", &root.config());
+    let watcher_tm = manager("def_watch", &root.config());
+    let reader = Arc::new(watcher_tm.open_rmw_graph_writer());
+    let reader_cb = Arc::clone(&reader);
+
+    let (wake_tx, wake_rx) = std::sync::mpsc::channel::<usize>();
+    let _watcher = watcher_tm
+        .watch_rmw_graph_changes(move || {
+            let count = reader_cb
+                .count_remote_publishers("/marker_order")
+                .expect("remote publisher count on wake");
+            let _ = wake_tx.send(count);
+        })
+        .expect("start watcher");
+
+    let writer = pub_tm.open_rmw_graph_writer();
+    let cfg = pub_tm.default_topic_config();
+    let port = pub_tm
+        .create_publisher_with_topic_config("/marker_order", MaxSliceLen::const_new(256), 0, cfg)
+        .expect("data port");
+    let record = EndpointRecord {
+        node_name: "talker".into(),
+        node_namespace: "/".into(),
+        type_name: "geometry_msgs/msg/Point".into(),
+        endpoint_gid: port.publisher_id().to_le_bytes(),
+        qos: QosSnapshot {
+            reliability: 1,
+            durability: 2,
+            history: 1,
+            requested_depth: 10,
+            provisioned_depth: 0,
+        },
+    };
+
+    // Defer remote notification until after the publisher marker is advertised:
+    // the topic pair and epoch are recorded immediately, but no watcher wakes
+    // while the marker is still absent.
+    let mut recorded_epoch = 0u64;
+    let epoch = writer
+        .add_in_epoch_recording(
+            "/marker_order",
+            &record.type_name,
+            &mut recorded_epoch,
+            false,
+        )
+        .expect("deferred add");
+    assert_ne!(epoch, 0);
+    assert_eq!(recorded_epoch, epoch);
+    assert_eq!(writer.change_notifies_sent(), 0);
+    assert!(
+        wake_rx.recv_timeout(Duration::from_millis(120)).is_err(),
+        "deferred add must not wake remote watcher before publisher marker exists"
+    );
+    assert_eq!(
+        reader
+            .count_remote_publishers("/marker_order")
+            .expect("count before advertise"),
+        0
+    );
+
+    // Advertise the marker, then ring: the watcher must observe count == 1 on
+    // its very first callback without a second notification.
+    writer
+        .advertise_publisher("/marker_order", &record)
+        .expect("advertise publisher");
+    writer.notify_remote_change();
+    let seen_on_wake = wake_rx
+        .recv_timeout(Duration::from_secs(2))
+        .expect("watcher must wake after notify_remote_change");
+    assert_eq!(
+        seen_on_wake, 1,
+        "publisher marker must already be visible when remote watcher wakes"
+    );
+    assert_eq!(writer.change_notifies_sent(), 1);
+}
+
+#[test]
+#[serial]
+fn retire_clears_publisher_markers_before_notifying_and_reinit_republishes() {
+    use cerulion_core::transport::rmw_graph_registry::{EndpointRecord, QosSnapshot};
+    use cerulion_core::wire::MaxSliceLen;
+
+    let root = IsolatedRoot::mint("rg_retpub");
+    let pub_tm = manager("retpub_w", &root.config());
+    let watcher_tm = manager("retpub_r", &root.config());
+    let reader = Arc::new(watcher_tm.open_rmw_graph_writer());
+    let reader_cb = Arc::clone(&reader);
+
+    let (wake_tx, wake_rx) = std::sync::mpsc::channel::<usize>();
+    let _watcher = watcher_tm
+        .watch_rmw_graph_changes(move || {
+            let count = reader_cb
+                .count_remote_publishers("/retire_pub")
+                .expect("remote publisher count on wake");
+            let _ = wake_tx.send(count);
+        })
+        .expect("start watcher");
+
+    let writer = pub_tm.open_rmw_graph_writer();
+    let cfg = pub_tm.default_topic_config();
+    let _port1 = pub_tm
+        .create_publisher_with_topic_config("/retire_pub", MaxSliceLen::const_new(256), 0, cfg)
+        .expect("data port 1");
+    let record1 = EndpointRecord {
+        node_name: "talker".into(),
+        node_namespace: "/".into(),
+        type_name: "geometry_msgs/msg/Point".into(),
+        endpoint_gid: _port1.publisher_id().to_le_bytes(),
+        qos: QosSnapshot {
+            reliability: 1,
+            durability: 2,
+            history: 1,
+            requested_depth: 10,
+            provisioned_depth: 0,
+        },
+    };
+
+    let mut epoch1 = 0u64;
+    writer
+        .add_in_epoch_recording("/retire_pub", &record1.type_name, &mut epoch1, false)
+        .expect("add 1");
+    writer
+        .advertise_publisher("/retire_pub", &record1)
+        .expect("advertise 1");
+    writer.notify_remote_change();
+    assert_eq!(
+        wake_rx
+            .recv_timeout(Duration::from_secs(2))
+            .expect("wake on add 1"),
+        1
+    );
+    let mut infos = Vec::new();
+    reader
+        .append_remote_publishers("/retire_pub", &mut infos)
+        .expect("append before retire");
+    assert_eq!(infos.len(), 1);
+    assert_eq!(infos[0].endpoint_gid, record1.endpoint_gid);
+
+    // Orderly retire while `_port1` is still alive and `withdraw_publisher` was
+    // never called: markers must be cleared BEFORE the removal wake fires.
+    writer.retire();
+    assert_eq!(
+        wake_rx
+            .recv_timeout(Duration::from_secs(2))
+            .expect("wake on retire"),
+        0,
+        "retire must clear publisher markers before notifying remote watchers"
+    );
+    assert_eq!(
+        reader
+            .count_remote_publishers("/retire_pub")
+            .expect("count after retire"),
+        0
+    );
+    infos.clear();
+    reader
+        .append_remote_publishers("/retire_pub", &mut infos)
+        .expect("append after retire");
+    assert!(
+        infos.is_empty(),
+        "retired publisher must not appear in append_remote_publishers"
+    );
+
+    // Re-init + new publisher becomes visible again, and stale withdraw is a no-op.
+    let _port2 = pub_tm
+        .create_publisher_with_topic_config("/retire_pub", MaxSliceLen::const_new(256), 0, cfg)
+        .expect("data port 2");
+    let record2 = EndpointRecord {
+        endpoint_gid: _port2.publisher_id().to_le_bytes(),
+        ..record1.clone()
+    };
+    let mut epoch2 = 0u64;
+    writer
+        .add_in_epoch_recording("/retire_pub", &record2.type_name, &mut epoch2, false)
+        .expect("add 2");
+    writer
+        .advertise_publisher("/retire_pub", &record2)
+        .expect("advertise 2");
+    writer.notify_remote_change();
+    assert_eq!(
+        wake_rx
+            .recv_timeout(Duration::from_secs(2))
+            .expect("wake on add 2"),
+        1
+    );
+    writer.withdraw_publisher(record1.endpoint_gid);
+    assert_eq!(
+        reader
+            .count_remote_publishers("/retire_pub")
+            .expect("count after stale withdraw"),
+        1
+    );
+    infos.clear();
+    reader
+        .append_remote_publishers("/retire_pub", &mut infos)
+        .expect("append after reinit");
+    assert_eq!(infos.len(), 1);
+    assert_eq!(infos[0].endpoint_gid, record2.endpoint_gid);
 }

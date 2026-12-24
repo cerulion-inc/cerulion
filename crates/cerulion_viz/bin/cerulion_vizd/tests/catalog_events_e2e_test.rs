@@ -246,6 +246,10 @@ fn start_configured(tag: &str, unsupported: bool, snapshot: Option<CatalogSnapsh
 /// loaded runner must never turn it into a failure.
 const BANNER_TIMEOUT: Duration = Duration::from_secs(10);
 
+/// Budget for the first `list` reply (which can hit a cold provenance cache),
+/// matching the account suites' 15 s control-socket bound.
+const FIRST_LIST_REPLY_BOUND: Duration = Duration::from_secs(15);
+
 struct Controller {
     stream: UnixStream,
     reader: BufReader<UnixStream>,
@@ -297,6 +301,37 @@ impl Controller {
             ));
         }
         Ok(line)
+    }
+
+    /// Read one complete reply line under `bound`, panicking with the request
+    /// and elapsed time if the daemon does not answer in time.
+    fn read_reply_line(&mut self, request: &str, bound: Duration) -> String {
+        let previous = self.stream.read_timeout().ok().flatten();
+        self.stream.set_read_timeout(Some(bound)).unwrap();
+        let started = Instant::now();
+        let mut reply = String::new();
+        let result = self.reader.read_line(&mut reply);
+        let _ = self.stream.set_read_timeout(previous);
+        match result {
+            Ok(read) => assert_ne!(
+                read, 0,
+                "the daemon closed the connection before it answered {request}"
+            ),
+            Err(error)
+                if matches!(
+                    error.kind(),
+                    io::ErrorKind::WouldBlock | io::ErrorKind::TimedOut
+                ) =>
+            {
+                panic!(
+                    "no complete reply to {request} within {bound:?} ({:?} elapsed, \
+                     received {reply:?}): {error}",
+                    started.elapsed()
+                )
+            }
+            Err(error) => panic!("reading the reply to {request}: {error}"),
+        }
+        reply
     }
 
     fn send(&mut self, req: &Request) {
@@ -965,9 +1000,11 @@ fn an_idle_controllers_read_loop_is_paced_by_the_read_timeout_not_spinning() {
     );
 
     // Serve one request so the handler is provably INSIDE its read loop (not still
-    // in accept) before the measured window opens.
-    c.send(&Request::List { id: 1 });
-    let first = c.read_line().expect("list response");
+    // in accept) before the measured window opens. The first `list` may hit a cold
+    // provenance cache, so give it the 15 s control-socket bound with diagnostics.
+    let first_list = Request::List { id: 1 };
+    c.send(&first_list);
+    let first = c.read_reply_line(&first_list.to_json_line(), FIRST_LIST_REPLY_BOUND);
     let first: serde_json::Value = serde_json::from_str(first.trim()).expect("json");
     assert_eq!(first["id"], serde_json::json!(1));
 
@@ -996,12 +1033,37 @@ fn an_idle_controllers_read_loop_is_paced_by_the_read_timeout_not_spinning() {
     );
 
     // And the connection is still SERVING after the idle window (not merely alive).
-    c.send(&Request::List { id: 2 });
-    let after = c.read_line().expect("list response after idle");
+    let second_list = Request::List { id: 2 };
+    c.send(&second_list);
+    let after = c.read_reply_line(&second_list.to_json_line(), FIRST_LIST_REPLY_BOUND);
     let after: serde_json::Value = serde_json::from_str(after.trim()).expect("json");
     assert_eq!(
         after["id"],
         serde_json::json!(2),
         "the connection must still serve requests after an idle window"
+    );
+}
+
+#[test]
+fn read_reply_line_timeout_names_request_and_elapsed_time() {
+    let (client, _peer) = UnixStream::pair().expect("unix stream pair");
+    let reader = BufReader::new(client.try_clone().expect("clone"));
+    let mut controller = Controller {
+        stream: client,
+        reader,
+    };
+    let req = Request::List { id: 1 }.to_json_line();
+    let payload = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
+        controller.read_reply_line(&req, Duration::from_millis(50));
+    }))
+    .expect_err("silent peer must time out");
+    let message = payload
+        .downcast_ref::<String>()
+        .map(String::as_str)
+        .or_else(|| payload.downcast_ref::<&str>().copied())
+        .unwrap_or("");
+    assert!(
+        message.contains(&req) && message.contains("elapsed"),
+        "timeout panic must name the request and elapsed time, got: {message}"
     );
 }

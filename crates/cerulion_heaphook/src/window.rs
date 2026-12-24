@@ -193,11 +193,17 @@ impl BorrowWindow {
             self.set_escape(EscapeKind::GrowthPastTail);
             return BumpOutcome::Overflow;
         }
+        if !push_ledger_fallible(
+            &mut self.ledger,
+            LedgerEntry {
+                addr: aligned,
+                size,
+            },
+        ) {
+            self.set_escape(EscapeKind::GrowthPastTail);
+            return BumpOutcome::Overflow;
+        }
         self.cursor = end;
-        self.ledger.push(LedgerEntry {
-            addr: aligned,
-            size,
-        });
         BumpOutcome::InSlot(aligned)
     }
 
@@ -232,6 +238,23 @@ impl BorrowWindow {
     /// the data leaves the slot and the rmw copies at publish.
     pub fn note_window_realloc(&mut self) {
         self.set_escape(EscapeKind::Reallocated);
+    }
+}
+
+/// Append `entry` to `ledger` without reaching `Vec::push`'s out-of-memory
+/// panic path. Returns `false`, leaving `ledger` unchanged, if growing it
+/// fails; the caller then treats the bump as an overflow.
+fn push_ledger_fallible(ledger: &mut Vec<LedgerEntry>, entry: LedgerEntry) -> bool {
+    if ledger.len() == ledger.capacity() && ledger.try_reserve(1).is_err() {
+        return false;
+    }
+    if let Some(slot) = ledger.spare_capacity_mut().first_mut() {
+        slot.write(entry);
+        // SAFETY: `spare_capacity_mut()` has length >= 1 and element 0 was just initialized.
+        unsafe { ledger.set_len(ledger.len() + 1) };
+        true
+    } else {
+        false
     }
 }
 
@@ -521,5 +544,23 @@ mod tests {
             size: 32,
         });
         assert_eq!(w.ledger_size(100), Some(32), "the most recent entry wins");
+    }
+
+    #[test]
+    fn bump_align_up_overflow_latches_growth_past_tail() {
+        let mut w = BorrowWindow::new(usize::MAX, usize::MAX);
+        assert_eq!(w.bump(1, 8), BumpOutcome::Overflow);
+        assert_eq!(w.escape(), Some(EscapeKind::GrowthPastTail));
+        assert!(w.ledger().is_empty());
+        assert_eq!(w.cursor(), usize::MAX);
+    }
+
+    #[test]
+    fn bump_cursor_add_overflow_latches_growth_past_tail() {
+        let mut w = BorrowWindow::new(usize::MAX - 4, usize::MAX);
+        assert_eq!(w.bump(16, 1), BumpOutcome::Overflow);
+        assert_eq!(w.escape(), Some(EscapeKind::GrowthPastTail));
+        assert!(w.ledger().is_empty());
+        assert_eq!(w.cursor(), usize::MAX - 4);
     }
 }
