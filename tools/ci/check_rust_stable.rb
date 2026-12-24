@@ -15,10 +15,9 @@ SETUP_INPUTS = %w[
 STABLE_LITERAL = /\A(?:stable(?:-[\w-]+)?|\d+\.\d+(?:\.\d+)?(?:-[\w-]+)?)\z/i
 TOOLCHAIN_KEY = /(?:^|[_-])toolchain\z/i
 # Check shell blocks as text so selectors in compound commands are visible.
-# Illustrative commands should be in comments, which the scanner skips.
-# Match quoted and escaped text before comment markers so a literal hash
-# stays visible. Comment text is removed without removing its newline.
-SHELL_QUOTE_OR_COMMENT = /'[^']*'|"(?:[^"\\]|\\[\s\S])*"|\\[^\r\n]|(?<![^ \t\r\n;|&(<>])\#[^\r\n]*/
+# Illustrative commands belong on a comment line of their own, which the scan
+# skips. A trailing comment is scanned: finding where one starts needs a shell
+# parser, and a wrong guess would hide a real selector.
 SHELL_LITERAL = /
   (?:--default-toolchain[=\s]+|\brustup\s+(?:default|override\s+set|toolchain\s+install)\s+|
      \b(?:cargo|rustc)\s+\+|\b[A-Z0-9_]*TOOLCHAIN=)
@@ -28,6 +27,21 @@ SHELL_LITERAL = /
 def stable_literal?(value)
   value = value.to_s
   value != MSRV && STABLE_LITERAL.match?(value)
+end
+
+# Group each physical line with the lines that a trailing backslash continues
+# it onto. A comment line stands alone: a backslash does not continue a comment.
+def shell_commands(source)
+  commands = []
+  continued = false
+  source.each_line(chomp: true) do |line|
+    next if !continued && line.lstrip.start_with?('#')
+
+    commands << [] unless continued
+    continued = line[/\\*\z/].length.odd?
+    commands.last << (continued ? line.chop : line)
+  end
+  commands
 end
 
 def scan(node, context, failures)
@@ -42,11 +56,11 @@ def scan(node, context, failures)
         action, ref = value.to_s.downcase.split('@', 2)
         failures << location if action == 'dtolnay/rust-toolchain' && stable_literal?(ref)
       when 'run'
-        shell_source = value.to_s.gsub(SHELL_QUOTE_OR_COMMENT) do |part|
-          part.start_with?('#') ? '' : part
-        end
-        shell_source.gsub(/\\\r?\n/, '').each_line do |line|
-          failures << location if line.scan(SHELL_LITERAL).flatten.any? { |pin| stable_literal?(pin) }
+        shell_commands(value.to_s).each do |parts|
+          # Join as the shell does, and start at each line in turn, so a
+          # trailing comment that ends in a backslash cannot hide the next line.
+          found = parts.each_index.flat_map { |i| parts.drop(i).join.scan(SHELL_LITERAL).flatten }
+          failures << location if found.any? { |pin| stable_literal?(pin) }
         end
       end
       scan(value, location, failures)
@@ -85,23 +99,25 @@ def check_path_filters(workflow, file, failures)
 end
 
 def check_shell_scan
-  continuation = "\\\n"
-  cases = [
-    ['hash attached to command substitution', 'echo $(printf setup)#note; cargo +1.100.1 check', true],
-    ['comment after a closing parenthesis', "echo $(printf setup) # note#{continuation}rustup toolchain install 1.100.1", true],
-    ['continued argument', "rustup toolchain install #{continuation}  1.100.1", true],
-    ['continued token', "cargo +1.#{continuation}100.1 check", true],
-    ['inline comment before continued pin',
-     "echo setup # note#{continuation}rustup toolchain install #{continuation}  1.100.1", true],
-    ['quoted hash', "echo 'note # text'; rustup toolchain install #{continuation}  1.100.1", true],
-    ['continued nightly', "rustup toolchain install #{continuation}  nightly-2026-07-16", false],
-    ['comment examples', "# rustup toolchain install 1.100.1\necho setup # cargo +1.100.1 check", false]
-  ]
-  cases.each do |label, source, raises_finding|
+  pin = 'rustup toolchain install'
+  {
+    'plain pin' => ["#{pin} 1.100.1", true],
+    'continued argument' => ["#{pin} \\\n  1.100.1", true],
+    'continued argument with CRLF' => ["#{pin} \\\r\n  1.100.1", true],
+    'continued token' => ["cargo +1.\\\n100.1 check", true],
+    'hash that continues a word' => ["echo foo\\\n#note; cargo +1.100.1 check", true],
+    'hash after a substitution' => ["echo $(printf setup)#note; cargo +1.100.1 check", true],
+    'trailing comment that ends in a backslash' => ["echo setup # note\\\n#{pin} \\\n 1.100.1", true],
+    'continued token after such a comment' => ["echo # n\\\ncargo +1.\\\n100.1 check", true],
+    'comment line that ends in a backslash' => ["# note\\\n#{pin} 1.100.1", true],
+    'quoted hash' => ["echo 'note # text'; #{pin} 1.100.1", true],
+    'escaped backslash at the end' => ["echo note\\\\\n1.100.1", false],
+    'continued nightly' => ["#{pin} \\\n  nightly-2026-07-16", false],
+    'comment line' => ["  # #{pin} 1.100.1\necho setup", false]
+  }.each do |label, (source, expected)|
     findings = []
     scan({ 'run' => source }, 'self-test', findings)
-    expected = raises_finding ? ['self-test.run'] : []
-    abort "Stable Rust shell scan self-test failed: #{label} (#{findings.inspect})" unless findings == expected
+    abort "Stable Rust shell scan self-test failed: #{label}" unless findings.any? == expected
   end
 end
 
