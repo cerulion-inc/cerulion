@@ -371,6 +371,18 @@ impl AccountWanController {
 
     fn sync_identity(&self, state: &mut State) -> Result<(), String> {
         if !state.account_mode {
+            if let Some(key_file) = state
+                .registry
+                .desk_paths()
+                .and_then(|inputs| inputs.key_file.as_deref())
+            {
+                let seed = cerulion_wireclient::config::resolve_desk_seed(Some(key_file))
+                    .map_err(|error| format!("desk identity unavailable: {error}"))?;
+                if state.registry.desk_seed() != seed {
+                    Self::invalidate(state)?;
+                    state.registry = Arc::new(state.registry.with_reloaded_seed(seed)?);
+                }
+            }
             return Ok(());
         }
         let current = self.read_identity();

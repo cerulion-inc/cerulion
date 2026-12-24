@@ -1894,6 +1894,76 @@ fn rotation_publishing_path(layout: &cerulion_pairing::identity::IdentityLayout)
         .join(DEVICE_KEY_ROTATION_PUBLISHING_FILENAME)
 }
 
+const MAX_ROTATION_STATE_BYTES: usize = 64;
+const MAX_ROBOT_REGISTRATION_BYTES: usize = 64 * 1024;
+
+/// Read a regular file nonblocking (on Unix, `O_NONBLOCK | O_NOFOLLOW`) with a
+/// hard size bound so a substituted FIFO, symlink, or oversized file cannot
+/// hang or exhaust memory while the caller holds the credential store lock.
+fn read_bounded_regular_file(
+    path: &Path,
+    max_bytes: usize,
+    step: &str,
+) -> std::io::Result<Vec<u8>> {
+    use std::io::Read as _;
+    let mut options = std::fs::OpenOptions::new();
+    options.read(true);
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::OpenOptionsExt as _;
+        options.custom_flags(libc::O_NONBLOCK | libc::O_NOFOLLOW);
+    }
+    let file = options.open(path)?;
+    let metadata = file.metadata()?;
+    if !metadata.file_type().is_file() {
+        return Err(std::io::Error::new(
+            std::io::ErrorKind::InvalidData,
+            format!("{step}: expected a regular file"),
+        ));
+    }
+    let mut bytes = Vec::new();
+    file.take(max_bytes as u64 + 1).read_to_end(&mut bytes)?;
+    if bytes.len() > max_bytes {
+        return Err(std::io::Error::new(
+            std::io::ErrorKind::InvalidData,
+            format!("{step}: file exceeds {max_bytes}-byte limit"),
+        ));
+    }
+    Ok(bytes)
+}
+
+fn read_bounded_regular_string_if_present(
+    path: &Path,
+    max_bytes: usize,
+    step: &str,
+) -> std::io::Result<Option<String>> {
+    match read_bounded_regular_file(path, max_bytes, step) {
+        Ok(bytes) => String::from_utf8(bytes)
+            .map(Some)
+            .map_err(|e| std::io::Error::new(std::io::ErrorKind::InvalidData, e)),
+        Err(e) if e.kind() == std::io::ErrorKind::NotFound => Ok(None),
+        Err(e) => Err(e),
+    }
+}
+
+fn read_bounded_key_file(
+    path: &Path,
+    step: &str,
+) -> CliResult<cerulion_pairing::identity::MachineKey> {
+    let mut bytes = read_bounded_regular_file(path, 32, step)
+        .map_err(|e| CliError::Login(format!("{step} ({}): {e}", path.display())))?;
+    let seed: Result<[u8; 32], _> = bytes.as_slice().try_into();
+    let len = bytes.len();
+    bytes.fill(0);
+    match seed {
+        Ok(seed) => Ok(cerulion_pairing::identity::MachineKey::from_seed(seed)),
+        Err(_) => Err(CliError::Login(format!(
+            "{step} ({}): expected 32 bytes, found {len}",
+            path.display()
+        ))),
+    }
+}
+
 fn rotation_is_publishing(layout: &cerulion_pairing::identity::IdentityLayout) -> CliResult<bool> {
     let path = rotation_publishing_path(layout);
     match std::fs::symlink_metadata(&path) {
@@ -2129,9 +2199,12 @@ fn repair_pending_rotation_locked(
     let backup_path = rotation_backup_path(layout);
     let state_path = rotation_state_path(layout);
 
-    let state_text = match std::fs::read_to_string(&state_path) {
-        Ok(text) => Some(text),
-        Err(e) if e.kind() == std::io::ErrorKind::NotFound => None,
+    let state_text = match read_bounded_regular_string_if_present(
+        &state_path,
+        MAX_ROTATION_STATE_BYTES,
+        "reading machine key rotation state",
+    ) {
+        Ok(text) => text,
         Err(e) => {
             return Err(CliError::Login(format!(
                 "reading machine key rotation state ({}): {e}",
@@ -2178,13 +2251,7 @@ fn repair_pending_rotation_locked(
     match phase {
         RotationPhase::Prepared => {
             if backup_exists {
-                let old_key =
-                    cerulion_pairing::identity::read_key_file(&backup_path).map_err(|e| {
-                        CliError::Login(format!(
-                            "reading machine key backup ({}): {e}",
-                            backup_path.display()
-                        ))
-                    })?;
+                let old_key = read_bounded_key_file(&backup_path, "reading machine key backup")?;
                 write_private_atomic(&canonical, old_key.seed(), "restoring old machine key")?;
                 write_private_atomic(&legacy, old_key.seed(), "restoring legacy desk.key")?;
                 remove_if_present_and_sync(&backup_path, "removing machine key backup")?;
@@ -2197,13 +2264,7 @@ fn repair_pending_rotation_locked(
         }
         RotationPhase::Replaced => {
             if backup_exists {
-                let old_key =
-                    cerulion_pairing::identity::read_key_file(&backup_path).map_err(|e| {
-                        CliError::Login(format!(
-                            "reading machine key backup ({}): {e}",
-                            backup_path.display()
-                        ))
-                    })?;
+                let old_key = read_bounded_key_file(&backup_path, "reading machine key backup")?;
                 reconcile_rotated_key_names_locked(layout, &old_key)?;
             } else {
                 remove_if_present_and_sync(&state_path, "removing machine key rotation state")?;
@@ -2215,13 +2276,7 @@ fn repair_pending_rotation_locked(
         }
         RotationPhase::Registered => {
             if backup_exists {
-                let old_key =
-                    cerulion_pairing::identity::read_key_file(&backup_path).map_err(|e| {
-                        CliError::Login(format!(
-                            "reading machine key backup ({}): {e}",
-                            backup_path.display()
-                        ))
-                    })?;
+                let old_key = read_bounded_key_file(&backup_path, "reading machine key backup")?;
                 reconcile_rotated_key_names_locked(layout, &old_key)?;
             }
             clear_all_team_credentials(&layout.identity_dir())?;
@@ -2363,10 +2418,13 @@ impl MachineKeyRotation {
         if rotation_is_publishing(&self.layout)? {
             return Ok(false);
         }
-        match std::fs::read_to_string(rotation_state_path(&self.layout)) {
-            Ok(text) if text.trim() == "registered" => return Ok(false),
+        match read_bounded_regular_string_if_present(
+            &rotation_state_path(&self.layout),
+            MAX_ROTATION_STATE_BYTES,
+            "reading machine key rotation state before rollback",
+        ) {
+            Ok(Some(text)) if text.trim() == "registered" => return Ok(false),
             Ok(_) => {}
-            Err(e) if e.kind() == std::io::ErrorKind::NotFound => {}
             Err(e) => {
                 return Err(CliError::Login(format!(
                     "reading machine key rotation state before rollback: {e}"
@@ -2470,7 +2528,15 @@ fn ensure_not_shared_with_robot(
             )));
         }
         Ok(_) => {
-            let text = std::fs::read_to_string(&reg_path).map_err(|e| {
+            let bytes = read_bounded_regular_file(
+                &reg_path,
+                MAX_ROBOT_REGISTRATION_BYTES,
+                "reading robot registration",
+            )
+            .map_err(|e| {
+                robot_shared_key_refusal(&format!("reading {} failed: {e}", reg_path.display()))
+            })?;
+            let text = String::from_utf8(bytes).map_err(|e| {
                 robot_shared_key_refusal(&format!("reading {} failed: {e}", reg_path.display()))
             })?;
             let parsed: RobotRegistrationKeyRef = serde_json::from_str(&text).map_err(|e| {
@@ -5596,12 +5662,43 @@ mod tests {
         );
     }
 
+    #[cfg(unix)]
+    #[test]
+    fn repair_and_robot_guard_reject_fifo_files_without_blocking() {
+        let dir = tempfile::tempdir().unwrap();
+        let (layout, old_seed, _old_fp, _team) = seed_home_with_key_and_team(dir.path());
+        let state_path = rotation_state_path(&layout);
+        let c_state = std::ffi::CString::new(state_path.to_str().unwrap()).unwrap();
+        assert_eq!(unsafe { libc::mkfifo(c_state.as_ptr(), 0o600) }, 0);
+
+        let err = repair_pending_rotation_locked(&layout)
+            .expect_err("repair must reject a FIFO rotation state without blocking");
+        assert!(
+            err.to_string().contains("regular file"),
+            "unexpected repair FIFO error: {err}"
+        );
+        std::fs::remove_file(&state_path).unwrap();
+
+        let state_root = tempfile::tempdir().unwrap();
+        let reg_path = state_root.path().join("robot-registration.json");
+        let c_reg = std::ffi::CString::new(reg_path.to_str().unwrap()).unwrap();
+        assert_eq!(unsafe { libc::mkfifo(c_reg.as_ptr(), 0o600) }, 0);
+        let _g = env_lock();
+        let _root = EnvGuard::set("CERULION_STATE_ROOT", state_root.path().to_str().unwrap());
+        let err = ensure_not_shared_with_robot(&layout, &old_seed)
+            .expect_err("robot guard must reject a FIFO robot-registration.json without blocking");
+        assert!(
+            err.to_string().contains("regular file"),
+            "unexpected robot guard FIFO error: {err}"
+        );
+    }
+
     #[test]
     fn repair_removes_publishing_marker_left_without_rotation_files() {
         let dir = tempfile::tempdir().unwrap();
         let (layout, old_seed, _old_fp, _team) = seed_home_with_key_and_team(dir.path());
-        // A crash after commit removed the backup and journal but before it
-        // removed the publishing marker.
+        // A publishing marker left behind with no backup or journal (for
+        // example from an older build or manual cleanup).
         write_private_atomic(
             &rotation_publishing_path(&layout),
             b"publishing\n",

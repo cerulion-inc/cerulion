@@ -86,11 +86,22 @@ fn login_snapshot_at(
                 .clone();
             let key_file = layout.machine_key_read_path();
             let key = if auth::has_pending_key_rotation(layout) {
+                auth::ensure_machine_key_not_rollbackable(layout).map_err(|_| {
+                    refused(
+                        "a machine key rotation is still in progress; run `cerulion login` first",
+                    )
+                })?;
                 let seed = auth::read_pending_rotation_machine_key_seed(layout)
                     .map_err(|_| refused("the login key could not be read"))?;
-                ed25519_dalek::SigningKey::from_bytes(&seed)
+                let resolved = ed25519_dalek::SigningKey::from_bytes(&seed)
                     .verifying_key()
-                    .to_bytes()
+                    .to_bytes();
+                if public_key_at(&key_file).ok() != Some(resolved) {
+                    return Err(refused(
+                        "a machine key rotation is incomplete; run `cerulion login` first",
+                    ));
+                }
+                resolved
             } else {
                 public_key_at(&key_file)?
             };
@@ -1312,7 +1323,32 @@ mod tests {
         )
         .unwrap();
         fs::write(layout.device_key_path(), new_seed).unwrap();
+        // Production key files are private (mode 0600); match that here.
+        #[cfg(unix)]
+        {
+            use std::os::unix::fs::PermissionsExt as _;
+            for path in [
+                layout.legacy_desk_key_path(),
+                layout.device_key_path(),
+                layout.identity_dir().join("device.key.bak"),
+            ] {
+                fs::set_permissions(&path, fs::Permissions::from_mode(0o600)).unwrap();
+            }
+        }
 
+        let err = login_snapshot_at(&layout, &auth_path)
+            .err()
+            .expect("split prepared rotation must be refused rather than handing off a mismatched device.key");
+        assert!(
+            err.to_string().contains("incomplete") && err.to_string().contains("cerulion login"),
+            "unexpected error: {err}"
+        );
+        assert_eq!(fs::read(layout.device_key_path()).unwrap(), new_seed);
+        assert!(layout.identity_dir().join("device.key.bak").exists());
+        assert!(layout.identity_dir().join("device.key.rotation").exists());
+
+        // When device.key still matches .bak (unsplit prepared), snapshot succeeds with the real key path.
+        fs::write(layout.device_key_path(), old_seed).unwrap();
         let snap = login_snapshot_at(&layout, &auth_path).unwrap();
         let expected_old = cerulion_pairing::identity::MachineKey::from_seed(old_seed).public_key();
         assert_eq!(snap.key, expected_old);
@@ -1321,8 +1357,5 @@ mod tests {
             layout.device_key_path(),
             "robot-registration.json device_key_file must point at the real key path, never .bak"
         );
-        assert_eq!(fs::read(layout.device_key_path()).unwrap(), new_seed);
-        assert!(layout.identity_dir().join("device.key.bak").exists());
-        assert!(layout.identity_dir().join("device.key.rotation").exists());
     }
 }

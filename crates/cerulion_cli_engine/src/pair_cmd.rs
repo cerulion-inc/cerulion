@@ -236,6 +236,8 @@ fn resolve_desk_key_path(explicit: Option<PathBuf>) -> CliResult<PathBuf> {
                 .to_string(),
         )
     })?;
+    crate::auth::ensure_machine_key_not_rollbackable(&layout)
+        .map_err(|e| CliError::Validation(format!("cerulion pair: {e}")))?;
     let (key, origin) = layout
         .load_or_create_machine_key()
         .map_err(|e| CliError::Validation(format!("cerulion pair: {e}")))?;
@@ -1114,5 +1116,46 @@ mod debug_redaction_tests {
         let pretty = format!("{plan:#?}");
         assert!(pretty.contains("[REDACTED]"));
         assert!(!pretty.contains("PAIR-SENSITIVE-61"));
+    }
+
+    #[test]
+    fn resolve_desk_key_path_refuses_replaced_without_publishing_marker_and_allows_after() {
+        let dir = tempfile::tempdir().unwrap();
+        let identity_dir = dir.path().join("identity");
+        std::fs::create_dir_all(&identity_dir).unwrap();
+        let old_seed = [0x15u8; 32];
+        let new_seed = [0x26u8; 32];
+        std::fs::write(identity_dir.join("device.key.bak"), old_seed).unwrap();
+        std::fs::write(identity_dir.join("device.key.rotation"), b"replaced\n").unwrap();
+        std::fs::write(identity_dir.join("device.key"), new_seed).unwrap();
+        std::fs::write(dir.path().join("desk.key"), new_seed).unwrap();
+
+        let prev = std::env::var_os("CERULION_HOME");
+        std::env::set_var("CERULION_HOME", dir.path());
+        let refused = resolve_desk_key_path(None);
+        std::fs::write(
+            identity_dir.join("device.key.rotation.publishing"),
+            b"publishing\n",
+        )
+        .unwrap();
+        let allowed_publishing = resolve_desk_key_path(None);
+        std::fs::remove_file(identity_dir.join("device.key.rotation.publishing")).unwrap();
+        std::fs::remove_file(identity_dir.join("device.key.bak")).unwrap();
+        std::fs::remove_file(identity_dir.join("device.key.rotation")).unwrap();
+        let allowed_committed = resolve_desk_key_path(None);
+        match prev {
+            Some(v) => std::env::set_var("CERULION_HOME", v),
+            None => std::env::remove_var("CERULION_HOME"),
+        }
+
+        let err =
+            refused.expect_err("pair_cmd must refuse replaced rotation without publishing marker");
+        assert!(
+            err.to_string().contains("still in progress")
+                && err.to_string().contains("cerulion login"),
+            "unexpected error: {err}"
+        );
+        assert_eq!(allowed_publishing.unwrap(), dir.path().join("desk.key"));
+        assert_eq!(allowed_committed.unwrap(), dir.path().join("desk.key"));
     }
 }

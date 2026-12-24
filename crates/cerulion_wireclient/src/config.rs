@@ -200,11 +200,90 @@ pub fn resolve_desk_seed(key_file: Option<&Path>) -> ConnectResult<[u8; 32]> {
 /// key is loaded
 /// or created through [`cerulion_pairing::identity::IdentityLayout`], so both
 /// names stay one key.
+/// Refuse durable key enrollment (such as pairing or robot registration) while
+/// a machine-key rotation is in the `replaced` phase without the publishing
+/// marker. In that window `cerulion login` has not yet published `auth.json` and
+/// may still roll back to the previous key.
+pub fn ensure_machine_key_not_rollbackable(
+    layout: &cerulion_pairing::identity::IdentityLayout,
+) -> ConnectResult<()> {
+    use std::io::Read as _;
+    let identity_dir = layout.identity_dir();
+    let state_path = identity_dir.join("device.key.rotation");
+    let md = match std::fs::symlink_metadata(&state_path) {
+        Ok(md) => md,
+        Err(e) if e.kind() == std::io::ErrorKind::NotFound => return Ok(()),
+        Err(e) => {
+            return Err(ConnectError::DeskKey(format!(
+                "inspecting machine key rotation state ({}): {e}",
+                state_path.display()
+            )));
+        }
+    };
+    if !md.file_type().is_file() {
+        return Err(ConnectError::DeskKey(format!(
+            "machine key rotation state ({}) must be a regular file",
+            state_path.display()
+        )));
+    }
+    let file = std::fs::File::open(&state_path).map_err(|e| {
+        ConnectError::DeskKey(format!(
+            "reading machine key rotation state ({}): {e}",
+            state_path.display()
+        ))
+    })?;
+    let mut bytes = Vec::new();
+    file.take(65).read_to_end(&mut bytes).map_err(|e| {
+        ConnectError::DeskKey(format!(
+            "reading machine key rotation state ({}): {e}",
+            state_path.display()
+        ))
+    })?;
+    if bytes.len() > 64 {
+        return Err(ConnectError::DeskKey(format!(
+            "machine key rotation state ({}) exceeds size limit",
+            state_path.display()
+        )));
+    }
+    let text = String::from_utf8(bytes).map_err(|e| {
+        ConnectError::DeskKey(format!(
+            "reading machine key rotation state ({}): {e}",
+            state_path.display()
+        ))
+    })?;
+    if text.trim() == "replaced" {
+        let publishing_path = identity_dir.join("device.key.rotation.publishing");
+        match std::fs::symlink_metadata(&publishing_path) {
+            Ok(_) => {}
+            Err(e) if e.kind() == std::io::ErrorKind::NotFound => {
+                return Err(ConnectError::DeskKey(
+                    "a machine key rotation is still in progress; finish `cerulion login` and retry pairing"
+                        .to_string(),
+                ));
+            }
+            Err(e) => {
+                return Err(ConnectError::DeskKey(format!(
+                    "inspecting machine key rotation state ({}): {e}",
+                    publishing_path.display()
+                )));
+            }
+        }
+    }
+    Ok(())
+}
+
 pub fn resolve_or_create_desk_seed(path: &Path) -> ConnectResult<[u8; 32]> {
     use cerulion_pairing::identity::{load_or_create_key_file, IdentityLayout, KeyOrigin};
     let machine = IdentityLayout::resolve()
         .ok()
         .filter(|l| path == l.legacy_desk_key_path() || path == l.device_key_path());
+    if let Some(layout) = machine
+        .as_ref()
+        .cloned()
+        .or_else(|| layout_for_machine_key_path(path))
+    {
+        ensure_machine_key_not_rollbackable(&layout)?;
+    }
     let (key, origin) = match machine {
         Some(layout) => layout.load_or_create_machine_key(),
         None => load_or_create_key_file(path),
@@ -233,17 +312,23 @@ fn layout_for_machine_key_path(path: &Path) -> Option<cerulion_pairing::identity
     use cerulion_pairing::identity::{
         IdentityLayout, DEVICE_KEY_FILENAME, IDENTITY_SUBDIR, LEGACY_DESK_KEY_FILENAME,
     };
+    fn normalize_parent(parent: &Path) -> &Path {
+        if parent.as_os_str().is_empty() {
+            Path::new(".")
+        } else {
+            parent
+        }
+    }
+
     let file_name = path.file_name()?;
     if file_name == OsStr::new(LEGACY_DESK_KEY_FILENAME) {
-        let parent = path.parent().filter(|p| !p.as_os_str().is_empty())?;
+        let parent = normalize_parent(path.parent()?);
         return Some(IdentityLayout::at(parent));
     }
     if file_name == OsStr::new(DEVICE_KEY_FILENAME) {
         let identity_dir = path.parent()?;
         if identity_dir.file_name()? == OsStr::new(IDENTITY_SUBDIR) {
-            let config_dir = identity_dir
-                .parent()
-                .filter(|p| !p.as_os_str().is_empty())?;
+            let config_dir = normalize_parent(identity_dir.parent()?);
             return Some(IdentityLayout::at(config_dir));
         }
     }
@@ -257,13 +342,20 @@ fn layout_for_machine_key_path(path: &Path) -> Option<cerulion_pairing::identity
 /// reconciles the key read-only through
 /// [`cerulion_pairing::identity::IdentityLayout::load_machine_key`] so lockless
 /// readers never observe a split state or mutate rotation files.
+fn has_pending_rotation_markers(layout: &cerulion_pairing::identity::IdentityLayout) -> bool {
+    let identity_dir = layout.identity_dir();
+    std::fs::symlink_metadata(identity_dir.join("device.key.bak")).is_ok()
+        || std::fs::symlink_metadata(identity_dir.join("device.key.rotation")).is_ok()
+}
+
 fn load_desk_seed(path: &Path) -> ConnectResult<[u8; 32]> {
-    if let Some(layout) = layout_for_machine_key_path(path) {
-        let identity_dir = layout.identity_dir();
-        let pending_rotation = std::fs::symlink_metadata(identity_dir.join("device.key.bak"))
-            .is_ok()
-            || std::fs::symlink_metadata(identity_dir.join("device.key.rotation")).is_ok();
-        if pending_rotation {
+    load_desk_seed_inner(path, || {})
+}
+
+fn load_desk_seed_inner(path: &Path, before_read: impl FnOnce()) -> ConnectResult<[u8; 32]> {
+    let layout = layout_for_machine_key_path(path);
+    if let Some(layout) = layout.as_ref() {
+        if has_pending_rotation_markers(layout) {
             match layout.load_machine_key() {
                 Ok(Some(key)) => return Ok(*key.seed()),
                 Ok(None) => {}
@@ -271,9 +363,23 @@ fn load_desk_seed(path: &Path) -> ConnectResult<[u8; 32]> {
             }
         }
     }
-    cerulion_pairing::identity::read_key_file(path)
+    before_read();
+    let seed = cerulion_pairing::identity::read_key_file(path)
         .map(|key| *key.seed())
-        .map_err(|e| ConnectError::DeskKey(e.to_string()))
+        .map_err(|e| ConnectError::DeskKey(e.to_string()))?;
+    // Re-check after reading: if a rotation started between the initial check
+    // and reading `path`, reconcile read-only so a `prepared` rotation never
+    // exposes an uncommitted replacement seed.
+    if let Some(layout) = layout.as_ref() {
+        if has_pending_rotation_markers(layout) {
+            match layout.load_machine_key() {
+                Ok(Some(key)) => return Ok(*key.seed()),
+                Ok(None) => {}
+                Err(e) => return Err(ConnectError::DeskKey(e.to_string())),
+            }
+        }
+    }
+    Ok(seed)
 }
 
 /// Generate a fresh ephemeral 32-byte seed from OS entropy.
@@ -1557,5 +1663,105 @@ mod tests {
         assert_eq!(decoded.device_cert, device_cert);
         assert_eq!(decoded.grant, grant);
         assert!(decoded.delegation.is_none());
+    }
+
+    #[test]
+    fn resolve_desk_seed_reconciles_relative_key_paths_from_config_dir() {
+        static CWD_LOCK: std::sync::Mutex<()> = std::sync::Mutex::new(());
+        let _guard = CWD_LOCK.lock().unwrap_or_else(|e| e.into_inner());
+        struct RestoreCwd(PathBuf);
+        impl Drop for RestoreCwd {
+            fn drop(&mut self) {
+                let _ = std::env::set_current_dir(&self.0);
+            }
+        }
+        let orig = std::env::current_dir().unwrap();
+        let _restore = RestoreCwd(orig);
+
+        let dir = tempfile::tempdir().unwrap();
+        let identity_dir = dir.path().join("identity");
+        std::fs::create_dir_all(&identity_dir).unwrap();
+        let old_seed = [0x11u8; 32];
+        let new_seed = [0x22u8; 32];
+        std::fs::write(identity_dir.join("device.key.bak"), old_seed).unwrap();
+        std::fs::write(identity_dir.join("device.key.rotation"), b"prepared\n").unwrap();
+        std::fs::write(identity_dir.join("device.key"), new_seed).unwrap();
+        std::fs::write(dir.path().join("desk.key"), new_seed).unwrap();
+
+        std::env::set_current_dir(dir.path()).unwrap();
+        assert_eq!(
+            resolve_desk_seed(Some(Path::new("desk.key"))).unwrap(),
+            old_seed,
+            "relative desk.key must resolve the backed-up seed during prepared rotation"
+        );
+        assert_eq!(
+            resolve_desk_seed(Some(Path::new("identity/device.key"))).unwrap(),
+            old_seed,
+            "relative identity/device.key must resolve the backed-up seed during prepared rotation"
+        );
+    }
+
+    #[test]
+    fn resolve_or_create_desk_seed_refuses_replaced_without_publishing_marker_and_allows_after() {
+        let dir = tempfile::tempdir().unwrap();
+        let identity_dir = dir.path().join("identity");
+        std::fs::create_dir_all(&identity_dir).unwrap();
+        let old_seed = [0x31u8; 32];
+        let new_seed = [0x42u8; 32];
+        std::fs::write(identity_dir.join("device.key.bak"), old_seed).unwrap();
+        std::fs::write(identity_dir.join("device.key.rotation"), b"replaced\n").unwrap();
+        std::fs::write(identity_dir.join("device.key"), new_seed).unwrap();
+        std::fs::write(dir.path().join("desk.key"), new_seed).unwrap();
+
+        let err = resolve_or_create_desk_seed(&identity_dir.join("device.key"))
+            .expect_err("pairing must refuse a rollback-able replaced rotation");
+        assert!(
+            err.to_string().contains("still in progress")
+                && err.to_string().contains("cerulion login"),
+            "unexpected error: {err}"
+        );
+
+        std::fs::write(
+            identity_dir.join("device.key.rotation.publishing"),
+            b"publishing\n",
+        )
+        .unwrap();
+        assert_eq!(
+            resolve_or_create_desk_seed(&identity_dir.join("device.key")).unwrap(),
+            new_seed,
+            "pairing must allow the new key once publishing marker is present"
+        );
+
+        std::fs::remove_file(identity_dir.join("device.key.rotation.publishing")).unwrap();
+        std::fs::remove_file(identity_dir.join("device.key.bak")).unwrap();
+        std::fs::remove_file(identity_dir.join("device.key.rotation")).unwrap();
+        assert_eq!(
+            resolve_or_create_desk_seed(&identity_dir.join("device.key")).unwrap(),
+            new_seed,
+            "pairing must allow the new key after commit removes rotation files"
+        );
+    }
+
+    #[test]
+    fn load_desk_seed_reconciles_when_prepared_rotation_starts_during_read() {
+        let dir = tempfile::tempdir().unwrap();
+        let identity_dir = dir.path().join("identity");
+        std::fs::create_dir_all(&identity_dir).unwrap();
+        let old_seed = [0x51u8; 32];
+        let new_seed = [0x62u8; 32];
+        let key_path = identity_dir.join("device.key");
+        std::fs::write(&key_path, old_seed).unwrap();
+        std::fs::write(dir.path().join("desk.key"), old_seed).unwrap();
+
+        let seed = load_desk_seed_inner(&key_path, || {
+            std::fs::write(identity_dir.join("device.key.bak"), old_seed).unwrap();
+            std::fs::write(identity_dir.join("device.key.rotation"), b"prepared\n").unwrap();
+            std::fs::write(&key_path, new_seed).unwrap();
+        })
+        .unwrap();
+        assert_eq!(
+            seed, old_seed,
+            "load_desk_seed must reconcile read-only when prepared rotation starts mid-read"
+        );
     }
 }

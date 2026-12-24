@@ -399,6 +399,58 @@ pub(crate) fn has_pending_key_rotation(
         || std::fs::symlink_metadata(identity_dir.join("device.key.rotation")).is_ok()
 }
 
+/// Refuse durable key enrollment (such as pairing or robot registration) while
+/// a machine-key rotation is in the `replaced` phase without the publishing
+/// marker. In that window `cerulion login` has not yet published `auth.json`
+/// and may still roll back to the previous key.
+pub(crate) fn ensure_machine_key_not_rollbackable(
+    layout: &cerulion_pairing::identity::IdentityLayout,
+) -> Result<(), String> {
+    let identity_dir = layout.identity_dir();
+    let state_path = identity_dir.join("device.key.rotation");
+    match std::fs::symlink_metadata(&state_path) {
+        Ok(_) => {}
+        Err(e) if e.kind() == std::io::ErrorKind::NotFound => return Ok(()),
+        Err(e) => {
+            return Err(format!(
+                "inspecting machine key rotation state ({}): {e}",
+                state_path.display()
+            ));
+        }
+    }
+    let marker = read_regular_bounded_nonblock(&state_path, 64).map_err(|_| {
+        format!(
+            "reading machine key rotation state ({}): expected a regular file of at most 64 bytes",
+            state_path.display()
+        )
+    })?;
+    let text = std::str::from_utf8(&marker).map_err(|_| {
+        format!(
+            "reading machine key rotation state ({}): not valid UTF-8",
+            state_path.display()
+        )
+    })?;
+    if text.trim() == "replaced" {
+        let publishing_path = identity_dir.join("device.key.rotation.publishing");
+        match std::fs::symlink_metadata(&publishing_path) {
+            Ok(_) => {}
+            Err(e) if e.kind() == std::io::ErrorKind::NotFound => {
+                return Err(
+                    "a machine key rotation is still in progress; finish `cerulion login` and retry pairing"
+                        .to_string(),
+                );
+            }
+            Err(e) => {
+                return Err(format!(
+                    "inspecting machine key rotation state ({}): {e}",
+                    publishing_path.display()
+                ));
+            }
+        }
+    }
+    Ok(())
+}
+
 /// Typed failure for checked read-only machine-key reads during a pending
 /// rotation.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]

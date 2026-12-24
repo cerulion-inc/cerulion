@@ -290,8 +290,29 @@ fn cerulion_login_rotates_revoked_key_and_exits_zero() {
     let new_seed = std::fs::read(&paths.device_key).unwrap();
     assert_ne!(new_seed.as_slice(), &old_seed);
     assert_eq!(std::fs::read(&paths.legacy_desk_key).unwrap(), new_seed);
+    let new_seed_arr: [u8; 32] = new_seed
+        .as_slice()
+        .try_into()
+        .expect("persisted device key must be 32 bytes");
+    let expected_old_pk =
+        base64url_no_pad(&cerulion_pairing::identity::MachineKey::from_seed(old_seed).public_key());
+    let expected_new_pk = base64url_no_pad(
+        &cerulion_pairing::identity::MachineKey::from_seed(new_seed_arr).public_key(),
+    );
+    assert_eq!(
+        seen[0], expected_old_pk,
+        "first registration must present the revoked key"
+    );
+    assert_eq!(
+        seen[1], expected_new_pk,
+        "retry registration must present the persisted rotated key"
+    );
     assert!(!paths.identity_dir.join("device.key.bak").exists());
     assert!(!paths.identity_dir.join("device.key.rotation").exists());
+    assert!(!paths
+        .identity_dir
+        .join("device.key.rotation.publishing")
+        .exists());
     assert!(!paths.leaf.exists());
     assert!(!paths.bundle.exists());
     assert!(!paths.high_water.exists());
@@ -389,5 +410,32 @@ fn cerulion_login_rolls_back_on_retry_failure_and_exits_nonzero() {
     assert_eq!(std::fs::read(&paths.legacy_desk_key).unwrap(), old_seed);
     assert!(!paths.identity_dir.join("device.key.bak").exists());
     assert!(!paths.identity_dir.join("device.key.rotation").exists());
-    assert!(paths.leaf.exists());
+    assert!(!paths
+        .identity_dir
+        .join("device.key.rotation.publishing")
+        .exists());
+    assert_eq!(std::fs::read(&paths.leaf).unwrap(), b"old-leaf");
+    assert_eq!(std::fs::read(&paths.bundle).unwrap(), b"old-bundle");
+    assert_eq!(std::fs::read(&paths.high_water).unwrap(), b"old-high-water");
+    assert!(paths.high_water_lock.exists());
+}
+
+fn base64url_no_pad(input: &[u8]) -> String {
+    const TABLE: &[u8; 64] = b"ABCDEFGHIJKLMNOPQRSTUVWXYZabcdefghijklmnopqrstuvwxyz0123456789-_";
+    let mut out = String::with_capacity((input.len() * 4).div_ceil(3));
+    for chunk in input.chunks(3) {
+        let b0 = chunk[0] as u32;
+        let b1 = chunk.get(1).copied().unwrap_or(0) as u32;
+        let b2 = chunk.get(2).copied().unwrap_or(0) as u32;
+        let triple = (b0 << 16) | (b1 << 8) | b2;
+        out.push(TABLE[((triple >> 18) & 0x3f) as usize] as char);
+        out.push(TABLE[((triple >> 12) & 0x3f) as usize] as char);
+        if chunk.len() > 1 {
+            out.push(TABLE[((triple >> 6) & 0x3f) as usize] as char);
+        }
+        if chunk.len() > 2 {
+            out.push(TABLE[(triple & 0x3f) as usize] as char);
+        }
+    }
+    out
 }
