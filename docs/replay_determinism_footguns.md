@@ -427,9 +427,9 @@ and on the sets it fired. At any other step either node owes every fire. A
 `hold_allowed_for` note is not a `stand_down`: the rule judged the node. Both
 a neutral `--resim all` and a `--verify` replay of a free-run bag from trace
 format 8 reach the `Sync` rule for a per-set `Sync` node: `--verify` feeds its
-trigger inputs by recorded read identity and judges the node, while a neutral
-`--resim all` over a held `Sync` node reports a read-log divergence at the
-node's first fire after the hold and exits 0.
+trigger inputs by recorded read identity and judges the node, and a neutral
+`--resim all` replays a held `Sync` node's post-fire refill pops so both its
+read log and its output frames match the recording.
 
 A `consume = latest` input read through a second subscriber is also held to the
 frames its trigger drain counted: a step that counted more frames since the
@@ -525,6 +525,9 @@ replay mode and the bag's `trace_format`:
   are never popped, the consumer's popped count no longer lands on the served
   sequence after an eviction, so steered injection stands down for that topic
   with `join_mismatch` and falls back to the recorded-clock injection window.
+  On a supported single-worker free-run resume, steering of external inputs
+  starts after the frames the replay skips at the checkpoint. If a logged
+  read still names a different frame, the same stand-down and fallback apply.
 
 So:
 

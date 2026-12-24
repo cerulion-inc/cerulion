@@ -1,0 +1,37 @@
+# Unitree G1 DDS ingress bridge graph.
+#
+# Runs the generic `dds_bridge` node with `graphs/g1.bridge.yaml` (hardware)
+# or `graphs/g1.mujoco.bridge.yaml` (local MuJoCo loopback simulation) as
+# `DDS_BRIDGE_CONFIG`. Mirrors `graphs/bridge.yaml`'s fixed four-port
+# contract (all four compile-time outputs must stay declared so the macro
+# tick wrapper resolves every output proxy; unmapped ports stay silent).
+#
+# RUN (hardware):
+#   export GO2_IFACE=<robot-lan-ip>
+#   export DDS_BRIDGE_CONFIG=graphs/g1.bridge.yaml
+#   ulimit -n 65536
+#   cerulion graph run g1_bridge --release --single-process
+#
+# RUN (local MuJoCo simulation, no GO2_IFACE needed):
+#   export DDS_BRIDGE_CONFIG=graphs/g1.mujoco.bridge.yaml
+#   cerulion graph run g1_bridge --release --single-process
+
+prefix: g1
+
+nodes:
+  - id: bridge
+    type: dds_bridge
+    outputs:
+      - name: cloud
+        schema: sensor_msgs/PointCloud2
+        topic: /g1/utlidar/cloud
+        max_slice_len: 1048576
+      - name: odom
+        schema: nav_msgs/Odometry
+        topic: /g1/odom
+      - name: twist
+        schema: geometry_msgs/TwistStamped
+        topic: /g1/twist_in
+      - name: request_json
+        schema: std_msgs/String
+        topic: /g1/request_json

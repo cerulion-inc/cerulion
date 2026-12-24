@@ -101,7 +101,8 @@ use iceoryx2::port::listener::Listener;
 use iceoryx2::port::notifier::Notifier;
 use iceoryx2::port::publisher::Publisher;
 use iceoryx2::port::subscriber::Subscriber;
-use iceoryx2::prelude::{CallbackProgression, ServiceName};
+use iceoryx2::prelude::{CallbackProgression, SemanticString, ServiceName};
+use iceoryx2::service::attribute::AttributeSpecifier;
 use iceoryx2::service::port_factory::publish_subscribe::PortFactory;
 use iceoryx2::service::port_factory::PortFactory as _;
 
@@ -121,6 +122,12 @@ pub const RMW_GRAPH_REGISTRY_SERVICE_NAME: &str = "/__cerulion/rmw_graph";
 /// [`RMW_GRAPH_REGISTRY_SERVICE_NAME`].
 pub const RMW_GRAPH_DOORBELL_SERVICE_NAME: &str = "/__cerulion/rmw_graph/event";
 
+/// Fixed iceoryx2 event service name for cross-process rmw graph change
+/// notifications (writer -> watcher). Distinct from
+/// [`RMW_GRAPH_DOORBELL_SERVICE_NAME`] (reader -> writer) so gather rings
+/// never wake graph watchers, and carries no `/data` suffix.
+pub const RMW_GRAPH_CHANGE_SERVICE_NAME: &str = "/__cerulion/rmw_graph/change";
+
 /// Maximum concurrent rmw writer processes on one host (fixed for service v1).
 pub const RMW_GRAPH_MAX_WRITERS: usize = 64;
 
@@ -135,6 +142,24 @@ pub const RMW_GRAPH_QUEUE_DEPTH: usize = 128;
 /// once: every writer process plus every reader process (fixed for service
 /// v1). A reader in a writer's own process shares that writer's node.
 pub const RMW_GRAPH_MAX_NODES: usize = RMW_GRAPH_MAX_WRITERS + RMW_GRAPH_MAX_READERS;
+
+/// Maximum change-service listeners (one per watching process).
+pub const RMW_GRAPH_CHANGE_MAX_LISTENERS: usize = RMW_GRAPH_MAX_NODES;
+
+/// Maximum change-service notifiers (one per writer process).
+pub const RMW_GRAPH_CHANGE_MAX_NOTIFIERS: usize = RMW_GRAPH_MAX_WRITERS;
+
+/// Idle kernel poll cap for [`RmwGraphChangeWatcher`]; a local shutdown
+/// doorbell interrupts it immediately on drop.
+#[cfg(unix)]
+const WATCHER_POLL_CAP: Duration = Duration::from_secs(60);
+
+/// Backoff after a listener drain error so a permanently readable fd cannot
+/// spin a core.
+const WATCHER_ERROR_BACKOFF: Duration = Duration::from_millis(20);
+
+/// Fallback timed-wait cadence when no local shutdown doorbell is available.
+const WATCHER_FALLBACK_POLL: Duration = Duration::from_millis(50);
 
 /// How long a writer's pump waits for a doorbell ring before it sends its
 /// snapshot again anyway. The doorbell answers a gather within a few drain
@@ -719,11 +744,19 @@ fn service_name(name: &str) -> TransportResult<ServiceName> {
     })
 }
 
+/// Serializes iceoryx2 service `open` / `open_or_create` calls for the RMW
+/// graph registry services within this process. In iceoryx2 0.10, two threads
+/// calling `open_or_create()` concurrently on the same `Node` for a
+/// not-yet-existing service can both enter `create()` and panic inside
+/// `RegisteredServices::insert()`. Cold setup/discovery path only.
+static SERVICE_OPEN_LOCK: Mutex<()> = Mutex::new(());
+
 /// Open the registry pub/sub service. Writers and readers both call this, so
 /// every side states the same static config and `open_or_create` agrees.
 fn open_registry_service(
     node: &Node<CerService>,
 ) -> TransportResult<PortFactory<CerService, [u8], ()>> {
+    let _guard = SERVICE_OPEN_LOCK.lock().unwrap_or_else(|e| e.into_inner());
     node.service_builder(&service_name(RMW_GRAPH_REGISTRY_SERVICE_NAME)?)
         .publish_subscribe::<[u8]>()
         .subscriber_max_buffer_size(RMW_GRAPH_QUEUE_DEPTH)
@@ -741,10 +774,32 @@ fn open_registry_service(
         })
 }
 
+/// Open an already-existing registry pub/sub service read-only (never creating
+/// it). Used by background watcher sync: if the service does not exist yet,
+/// there are no remote writers to monitor.
+#[cfg(any(target_os = "linux", target_os = "macos"))]
+fn open_existing_registry_service(
+    node: &Node<CerService>,
+) -> Option<PortFactory<CerService, [u8], ()>> {
+    let _guard = SERVICE_OPEN_LOCK.lock().unwrap_or_else(|e| e.into_inner());
+    let name = service_name(RMW_GRAPH_REGISTRY_SERVICE_NAME).ok()?;
+    node.service_builder(&name)
+        .publish_subscribe::<[u8]>()
+        .subscriber_max_buffer_size(RMW_GRAPH_QUEUE_DEPTH)
+        .max_subscribers(RMW_GRAPH_MAX_READERS)
+        .max_publishers(RMW_GRAPH_MAX_WRITERS)
+        .max_nodes(RMW_GRAPH_MAX_NODES)
+        .history_size(0)
+        .enable_safe_overflow(true)
+        .open()
+        .ok()
+}
+
 /// Open the doorbell event service, with the same static config on every side.
 fn open_doorbell_service(
     node: &Node<CerService>,
 ) -> TransportResult<iceoryx2::service::port_factory::event::PortFactory<CerService>> {
+    let _guard = SERVICE_OPEN_LOCK.lock().unwrap_or_else(|e| e.into_inner());
     node.service_builder(&service_name(RMW_GRAPH_DOORBELL_SERVICE_NAME)?)
         .event()
         .event_id_max_value(super::CERULION_MAX_EVENT_ID)
@@ -758,6 +813,69 @@ fn open_doorbell_service(
                  '{RMW_GRAPH_DOORBELL_SERVICE_NAME}': {e:?}"
             ),
         })
+}
+
+/// Open the cross-process change-notification event service, with the same
+/// static config on every side.
+fn open_change_service(
+    node: &Node<CerService>,
+) -> TransportResult<iceoryx2::service::port_factory::event::PortFactory<CerService>> {
+    let _guard = SERVICE_OPEN_LOCK.lock().unwrap_or_else(|e| e.into_inner());
+    node.service_builder(&service_name(RMW_GRAPH_CHANGE_SERVICE_NAME)?)
+        .event()
+        .event_id_max_value(super::CERULION_MAX_EVENT_ID)
+        .max_listeners(RMW_GRAPH_CHANGE_MAX_LISTENERS)
+        .max_notifiers(RMW_GRAPH_CHANGE_MAX_NOTIFIERS)
+        .max_nodes(RMW_GRAPH_MAX_NODES)
+        .open_or_create()
+        .map_err(|e| TransportError::Internal {
+            reason: format!(
+                "rmw graph registry: could not open the change service \
+                 '{RMW_GRAPH_CHANGE_SERVICE_NAME}': {e:?}"
+            ),
+        })
+}
+
+/// Per-node count of live [`RmwGraphChangeWatcher`] listeners in THIS process,
+/// keyed by `node.id().value()`. Stored out-of-line so `TransportManager`'s
+/// ABI-pinned struct layout is untouched.
+static LOCAL_WATCHERS: Mutex<BTreeMap<u128, usize>> = Mutex::new(BTreeMap::new());
+
+fn local_watcher_count(node_id: u128) -> usize {
+    LOCAL_WATCHERS
+        .lock()
+        .unwrap_or_else(|e| e.into_inner())
+        .get(&node_id)
+        .copied()
+        .unwrap_or(0)
+}
+
+fn add_local_watcher(node_id: u128) {
+    let mut map = LOCAL_WATCHERS.lock().unwrap_or_else(|e| e.into_inner());
+    *map.entry(node_id).or_insert(0) += 1;
+}
+
+fn remove_local_watcher(node_id: u128) {
+    let mut map = LOCAL_WATCHERS.lock().unwrap_or_else(|e| e.into_inner());
+    if let Some(count) = map.get_mut(&node_id) {
+        if *count > 1 {
+            *count -= 1;
+        } else {
+            map.remove(&node_id);
+        }
+    }
+}
+
+/// PURE: whether a writer should ring [`RMW_GRAPH_CHANGE_SERVICE_NAME`].
+///
+/// `total_listeners` is the change service's current listener count and
+/// `local_watchers` is the number of listeners opened by THIS
+/// `TransportManager`. Ringing only when `total_listeners > local_watchers`
+/// avoids a self-wake when no remote watcher is present, while waking every
+/// remote watcher as soon as one is listening.
+#[must_use]
+pub(crate) fn should_notify_remote_watchers(total_listeners: usize, local_watchers: usize) -> bool {
+    total_listeners > local_watchers
 }
 
 /// The listener a writer's pump waits on and the notifier its teardown rings.
@@ -788,7 +906,7 @@ fn report_failure(latch: &mut FailureRegimeLatch, what: &'static str, error: &st
             service = RMW_GRAPH_REGISTRY_SERVICE_NAME,
             what,
             error = %error,
-            "rmw graph registry degraded; a topic list across processes may miss topics \
+            "rmw graph registry degraded; cross-process queries may miss topics or publishers \
              until it recovers"
         ),
         RegimeDecision::Suppressed { suppressed } => tracing::debug!(
@@ -796,7 +914,7 @@ fn report_failure(latch: &mut FailureRegimeLatch, what: &'static str, error: &st
             what,
             error = %error,
             suppressed,
-            "rmw graph registry degraded; a topic list across processes may miss topics \
+            "rmw graph registry degraded; cross-process queries may miss topics or publishers \
              until it recovers"
         ),
         RegimeDecision::StillFailing { total, suppressed } => tracing::warn!(
@@ -805,7 +923,7 @@ fn report_failure(latch: &mut FailureRegimeLatch, what: &'static str, error: &st
             error = %error,
             total_failures = total,
             suppressed,
-            "rmw graph registry degraded; a topic list across processes may miss topics \
+            "rmw graph registry degraded; cross-process queries may miss topics or publishers \
              until it recovers"
         ),
     }
@@ -862,9 +980,19 @@ struct WriterPorts {
     writer_id: u128,
 }
 
+struct ChangeNotifyPorts {
+    factory: iceoryx2::service::port_factory::event::PortFactory<CerService>,
+    notifier: Notifier<CerService>,
+}
+
 struct WriterState {
     /// `(topic, type_name)` to the number of local endpoints that use it.
     pairs: BTreeMap<(String, String), usize>,
+    /// Monotonic retirement epoch (starts at 1, incremented on every
+    /// [`RmwGraphWriter::retire`]). Endpoint registrations carry the epoch they
+    /// were added in so destroying a stale handle from a retired context cannot
+    /// decrement or delete a newer context's registration.
+    retire_epoch: u64,
     /// Bumped each time the set of pairs changes. Every frame of one
     /// generation carries the same snapshot, so a reader may complete a
     /// generation from parts of different sends.
@@ -874,6 +1002,9 @@ struct WriterState {
     /// The part the next send starts at; see [`send_window`].
     cursor: usize,
     ports: Option<WriterPorts>,
+    /// Notifier on [`RMW_GRAPH_CHANGE_SERVICE_NAME`], opened lazily on the
+    /// first graph transition.
+    change_ports: Option<ChangeNotifyPorts>,
     /// Frames sent so far, raised once per send when the send ends.
     frames_sent: u64,
     /// When set, the pump sends only after a ring. The pump reads it under
@@ -882,6 +1013,7 @@ struct WriterState {
     timed_sends_held: bool,
     open_failures: FailureRegimeLatch,
     send_failures: FailureRegimeLatch,
+    change_failures: FailureRegimeLatch,
 }
 
 impl WriterState {
@@ -970,11 +1102,101 @@ impl WriterState {
         self.frames_sent += count;
         report_recovery(&mut self.send_failures, "send");
     }
+
+    /// Ring [`RMW_GRAPH_CHANGE_SERVICE_NAME`] if any remote watcher is
+    /// listening. Opens the change notifier lazily and retries on failure.
+    fn notify_change(&mut self, transport: &TransportManager, notifies_sent: &AtomicU64) {
+        if self.change_ports.is_none() {
+            let opened =
+                open_change_service(&transport.node).and_then(|factory| {
+                    let notifier = factory.notifier_builder().create().map_err(|e| {
+                        TransportError::Internal {
+                            reason: format!(
+                                "rmw graph registry: could not create the change notifier: {e:?}"
+                            ),
+                        }
+                    })?;
+                    Ok((factory, notifier))
+                });
+            match opened {
+                Ok((factory, notifier)) => {
+                    self.change_ports = Some(ChangeNotifyPorts { factory, notifier });
+                    report_recovery(&mut self.change_failures, "change_open");
+                }
+                Err(e) => {
+                    report_failure(&mut self.change_failures, "change_open", &e.to_string());
+                    return;
+                }
+            }
+        }
+        let Some(ports) = &self.change_ports else {
+            return;
+        };
+        let total_listeners = ports.factory.dynamic_config().number_of_listeners();
+        let local_watchers = local_watcher_count(transport.node.id().value());
+        if !should_notify_remote_watchers(total_listeners, local_watchers) {
+            return;
+        }
+        apply_change_notify_result(
+            ports
+                .notifier
+                .notify()
+                .map(|_| ())
+                .map_err(|e| format!("{e:?}")),
+            &mut self.change_failures,
+            notifies_sent,
+        );
+    }
+}
+
+/// Apply the outcome of one change-service notification to its failure latch
+/// and counter. Split out so unit tests can exercise both the failure and
+/// recovery arms deterministically.
+fn apply_change_notify_result(
+    result: Result<(), String>,
+    latch: &mut FailureRegimeLatch,
+    notifies_sent: &AtomicU64,
+) {
+    match result {
+        Ok(()) => {
+            notifies_sent.fetch_add(1, Ordering::Relaxed);
+            report_recovery(latch, "change_notify");
+        }
+        Err(e) => {
+            report_failure(latch, "change_notify", &e);
+        }
+    }
+}
+
+/// Apply the outcome of one watcher listener drain to its failure latch, wake
+/// counter, and callback. Returns `true` when the caller should back off
+/// (drain error) so a permanently readable fd cannot spin a core.
+fn apply_watch_drain_result(
+    result: Result<u64, String>,
+    latch: &mut FailureRegimeLatch,
+    wakes: &AtomicU64,
+    mut on_change: impl FnMut(),
+) -> bool {
+    match result {
+        Ok(count) => {
+            report_recovery(latch, "change_watch_drain");
+            if count > 0 {
+                wakes.fetch_add(1, Ordering::Relaxed);
+                on_change();
+            }
+            false
+        }
+        Err(e) => {
+            report_failure(latch, "change_watch_drain", &e);
+            true
+        }
+    }
 }
 
 struct WriterShared {
     state: Mutex<WriterState>,
     rings_answered: AtomicU64,
+    change_notifies_sent: AtomicU64,
 }
 
 impl WriterShared {
@@ -1024,6 +1246,7 @@ pub struct RmwGraphWriter {
     // `shared` drop, then the transport that owns their node.
     pump: Mutex<PumpSlot>,
     shared: Arc<WriterShared>,
+    publisher_markers: Mutex<BTreeMap<u128, PublisherMarker>>,
     transport: Arc<TransportManager>,
 }
 
@@ -1039,19 +1262,24 @@ impl RmwGraphWriter {
     pub(crate) fn new(transport: Arc<TransportManager>) -> Self {
         Self {
             pump: Mutex::new(PumpSlot::default()),
+            publisher_markers: Mutex::new(BTreeMap::new()),
             shared: Arc::new(WriterShared {
                 state: Mutex::new(WriterState {
                     pairs: BTreeMap::new(),
+                    retire_epoch: 1,
                     generation: 0,
                     frames: None,
                     cursor: 0,
                     ports: None,
+                    change_ports: None,
                     frames_sent: 0,
                     timed_sends_held: false,
                     open_failures: FailureRegimeLatch::new(),
                     send_failures: FailureRegimeLatch::new(),
+                    change_failures: FailureRegimeLatch::new(),
                 }),
                 rings_answered: AtomicU64::new(0),
+                change_notifies_sent: AtomicU64::new(0),
             }),
             transport,
         }
@@ -1066,36 +1294,95 @@ impl RmwGraphWriter {
     /// limit. Nothing is recorded then. A shared-memory failure is not an
     /// error here: it is logged, and the pair is kept for the next attempt.
     pub fn add(&self, topic: &str, type_name: &str) -> Result<(), RmwGraphFrameError> {
+        self.add_in_epoch(topic, type_name).map(|_| ())
+    }
+
+    /// Same as [`Self::add`], returning the writer's current retirement epoch
+    /// so the caller can pass it to [`Self::remove_in_epoch`] and prevent
+    /// cleanup of a stale handle after [`Self::retire`] from removing a newer
+    /// context's registration.
+    ///
+    /// # Errors
+    ///
+    /// Same as [`Self::add`].
+    pub fn add_in_epoch(&self, topic: &str, type_name: &str) -> Result<u64, RmwGraphFrameError> {
+        let mut recorded_epoch = 0u64;
+        self.add_in_epoch_recording(topic, type_name, &mut recorded_epoch, true)
+    }
+
+    /// Same as [`Self::add_in_epoch`], also writing the registration epoch into
+    /// `recorded_epoch` immediately after counting `(topic, type_name)` and
+    /// BEFORE publishing or notifying. If a host tracing subscriber panics
+    /// during publish or change notification, the caller still holds the exact
+    /// epoch needed to remove the counted entry on destroy.
+    ///
+    /// Pass `notify_change = false` when accompanying endpoint metadata (such
+    /// as a publisher marker via [`Self::advertise_publisher`]) must exist
+    /// before remote watchers wake, then call [`Self::notify_remote_change`].
+    ///
+    /// # Errors
+    ///
+    /// Same as [`Self::add`]. `recorded_epoch` is untouched on validation error.
+    pub fn add_in_epoch_recording(
+        &self,
+        topic: &str,
+        type_name: &str,
+        recorded_epoch: &mut u64,
+        notify_change: bool,
+    ) -> Result<u64, RmwGraphFrameError> {
         validate_entry(topic, type_name)?;
         let mut state = self.shared.lock();
+        let epoch = state.retire_epoch;
         let count = state
             .pairs
             .entry((topic.to_string(), type_name.to_string()))
             .or_insert(0);
         *count += 1;
+        *recorded_epoch = epoch;
         let changed = *count == 1;
-        self.sync(state, changed);
-        Ok(())
+        self.sync(state, changed, notify_change);
+        Ok(epoch)
+    }
+
+    /// Ring the cross-process graph change service once when a remote listener
+    /// is present. Used after [`Self::add_in_epoch_recording`] with
+    /// `notify_change = false` once accompanying endpoint metadata has been
+    /// published.
+    pub fn notify_remote_change(&self) {
+        let mut state = self.shared.lock();
+        state.notify_change(&self.transport, &self.shared.change_notifies_sent);
     }
 
     /// Count one less local endpoint on `(topic, type_name)`. The pair leaves
     /// the snapshot when its count reaches zero. A pair that was never added
     /// changes nothing.
     pub fn remove(&self, topic: &str, type_name: &str) {
+        let epoch = self.shared.lock().retire_epoch;
+        self.remove_in_epoch(topic, type_name, epoch);
+    }
+
+    /// Count one less local endpoint on `(topic, type_name)` only if this
+    /// writer is still in `epoch` (the epoch returned by [`Self::add_in_epoch`]).
+    /// A remove carrying an older retired epoch is a no-op so stale handle
+    /// cleanup after [`Self::retire`] cannot delete a new context's entry.
+    pub fn remove_in_epoch(&self, topic: &str, type_name: &str, epoch: u64) {
         let mut state = self.shared.lock();
+        if state.retire_epoch != epoch {
+            return;
+        }
         let key = (topic.to_string(), type_name.to_string());
-        let changed = match state.pairs.get_mut(&key) {
+        let (changed, removed) = match state.pairs.get_mut(&key) {
             Some(count) if *count > 1 => {
                 *count -= 1;
-                false
+                (false, true)
             }
             Some(_) => {
                 state.pairs.remove(&key);
-                true
+                (true, true)
             }
-            None => false,
+            None => (false, false),
         };
-        self.sync(state, changed);
+        self.sync(state, changed, removed);
     }
 
     /// The writer identity other processes see in this writer's frames (its
@@ -1120,6 +1407,13 @@ impl RmwGraphWriter {
         self.shared.lock().frames_sent
     }
 
+    /// How many cross-process change notifications this writer has sent on
+    /// [`RMW_GRAPH_CHANGE_SERVICE_NAME`].
+    #[must_use]
+    pub fn change_notifies_sent(&self) -> u64 {
+        self.shared.change_notifies_sent.load(Ordering::Relaxed)
+    }
+
     /// Hold or release the sends the pump makes with no ring, so that each
     /// ring a test sends causes exactly one send and nothing else moves
     /// [`frames_sent`](Self::frames_sent). A send that is running when this is
@@ -1130,7 +1424,12 @@ impl RmwGraphWriter {
         self.shared.lock().timed_sends_held = held;
     }
 
-    fn sync(&self, mut state: std::sync::MutexGuard<'_, WriterState>, changed: bool) {
+    fn sync(
+        &self,
+        mut state: std::sync::MutexGuard<'_, WriterState>,
+        changed: bool,
+        notify_change: bool,
+    ) {
         if changed {
             state.snapshot_changed();
         }
@@ -1146,6 +1445,10 @@ impl RmwGraphWriter {
         }
         drop(state);
         self.ensure_pump();
+        if notify_change {
+            let mut state = self.shared.lock();
+            state.notify_change(&self.transport, &self.shared.change_notifies_sent);
+        }
     }
 
     fn ensure_pump(&self) {
@@ -1178,6 +1481,667 @@ impl RmwGraphWriter {
                 });
             }
             Err(e) => report_failure(&mut slot.failures, "pump", &e.to_string()),
+        }
+    }
+
+    /// Retire this writer on orderly shutdown: stop its pump, clear its
+    /// recorded pairs and publisher markers, release its registry publisher
+    /// port, and notify remote watchers if any pairs or markers were live.
+    /// Safe to call before a later `add`, which lazily re-opens the ports and
+    /// pump.
+    pub fn retire(&self) {
+        // Stop the pump first so no background send races teardown.
+        if let Some(handle) = self
+            .pump
+            .lock()
+            .unwrap_or_else(|e| e.into_inner())
+            .handle
+            .take()
+        {
+            drop(handle);
+        }
+        let mut state = self.shared.lock();
+        let had_pairs = !state.pairs.is_empty();
+        let retired_markers = {
+            let mut markers = self
+                .publisher_markers
+                .lock()
+                .unwrap_or_else(|e| e.into_inner());
+            std::mem::take(&mut *markers)
+        };
+        let had_markers = !retired_markers.is_empty();
+        state.retire_epoch = state.retire_epoch.wrapping_add(1).max(1);
+        state.pairs.clear();
+        state.snapshot_changed();
+        // Drop the publisher markers and registry publisher BEFORE notifying
+        // watchers so a watcher that immediately gathers or queries publishers
+        // no longer sees this writer's retired endpoints.
+        drop(retired_markers);
+        state.ports = None;
+        if had_pairs || had_markers {
+            state.notify_change(&self.transport, &self.shared.change_notifies_sent);
+        }
+        state.change_ports = None;
+    }
+}
+
+impl Drop for RmwGraphWriter {
+    fn drop(&mut self) {
+        self.retire();
+    }
+}
+
+// ---------------------------------------------------------------------------
+// Change watcher (writer -> watcher cross-process graph guard wake)
+// ---------------------------------------------------------------------------
+
+/// Background watcher on [`RMW_GRAPH_CHANGE_SERVICE_NAME`] that invokes a
+/// callback whenever a remote [`RmwGraphWriter`] transitions its graph or
+/// exits abruptly.
+///
+/// Blocks in `poll(2)` on Unix with a local shutdown doorbell (zero CPU in
+/// steady state, immediate teardown on drop without waking other processes).
+/// Drains every queued notification per wake so bursts coalesce into a single
+/// callback invocation rather than a wake storm. On Linux (`pidfd_open`) and
+/// macOS (`kqueue` `EVFILT_PROC` `NOTE_EXIT`), also monitors live remote writer
+/// PIDs in the same kernel wait so abrupt publisher exits wake blocked
+/// listeners immediately.
+pub struct RmwGraphChangeWatcher {
+    exit: Arc<AtomicBool>,
+    #[cfg(unix)]
+    shutdown: Option<Arc<crate::wake::Doorbell>>,
+    wakes: Arc<AtomicU64>,
+    join: Option<JoinHandle<()>>,
+}
+
+impl std::fmt::Debug for RmwGraphChangeWatcher {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.debug_struct("RmwGraphChangeWatcher")
+            .field("wakes", &self.wakes())
+            .finish_non_exhaustive()
+    }
+}
+
+/// Owns a change-service [`Listener`] and keeps [`LOCAL_WATCHERS`] accurate
+/// across normal exit, thread-spawn failure, and unwind: decrements the
+/// counter BEFORE dropping `listener` so
+/// `number_of_listeners() >= local_watchers` always holds.
+struct LocalWatcherGuard {
+    transport: Arc<TransportManager>,
+    node_id: u128,
+    listener: Option<Listener<CerService>>,
+}
+
+impl LocalWatcherGuard {
+    fn new(transport: Arc<TransportManager>, listener: Listener<CerService>) -> Self {
+        let node_id = transport.node.id().value();
+        add_local_watcher(node_id);
+        Self {
+            transport,
+            node_id,
+            listener: Some(listener),
+        }
+    }
+
+    fn listener(&self) -> &Listener<CerService> {
+        self.listener.as_ref().expect("listener live until drop")
+    }
+}
+
+impl Drop for LocalWatcherGuard {
+    fn drop(&mut self) {
+        remove_local_watcher(self.node_id);
+        self.listener = None;
+    }
+}
+
+impl RmwGraphChangeWatcher {
+    pub(crate) fn start<F>(transport: Arc<TransportManager>, on_change: F) -> TransportResult<Self>
+    where
+        F: Fn() + Send + 'static,
+    {
+        let service = open_change_service(&transport.node)?;
+        let listener =
+            service
+                .listener_builder()
+                .create()
+                .map_err(|e| TransportError::Internal {
+                    reason: format!(
+                        "rmw graph registry: could not create the change listener: {e:?}"
+                    ),
+                })?;
+        let guard = LocalWatcherGuard::new(transport, listener);
+
+        let exit = Arc::new(AtomicBool::new(false));
+        let wakes = Arc::new(AtomicU64::new(0));
+        #[cfg(unix)]
+        let shutdown = crate::wake::Doorbell::new().ok().map(Arc::new);
+
+        let exit_t = Arc::clone(&exit);
+        let wakes_t = Arc::clone(&wakes);
+        #[cfg(unix)]
+        let shutdown_t = shutdown.clone();
+
+        let spawned = std::thread::Builder::new()
+            .name("cer-rmw-gwatch".to_string())
+            .spawn(move || {
+                #[cfg(unix)]
+                watch_loop(
+                    &exit_t,
+                    &guard.transport,
+                    guard.listener(),
+                    shutdown_t.as_deref(),
+                    &wakes_t,
+                    &on_change,
+                );
+                #[cfg(not(unix))]
+                watch_loop_timed(&exit_t, guard.listener(), &wakes_t, &on_change);
+                drop(guard);
+            });
+
+        match spawned {
+            Ok(join) => Ok(Self {
+                exit,
+                #[cfg(unix)]
+                shutdown,
+                wakes,
+                join: Some(join),
+            }),
+            Err(e) => Err(TransportError::Internal {
+                reason: format!(
+                    "rmw graph registry: could not spawn the change watcher thread: {e}"
+                ),
+            }),
+        }
+    }
+
+    /// How many coalesced remote graph-change batches this watcher has
+    /// observed and forwarded to its callback.
+    #[must_use]
+    pub fn wakes(&self) -> u64 {
+        self.wakes.load(Ordering::Relaxed)
+    }
+}
+
+impl Drop for RmwGraphChangeWatcher {
+    fn drop(&mut self) {
+        self.exit.store(true, Ordering::Release);
+        #[cfg(unix)]
+        if let Some(shutdown) = &self.shutdown {
+            shutdown.ring();
+        }
+        if let Some(join) = self.join.take() {
+            let _ = join.join();
+        }
+    }
+}
+
+/// Live remote writer processes currently listed on
+/// [`RMW_GRAPH_REGISTRY_SERVICE_NAME`], as `node_id -> pid`. Excludes this
+/// process's own node/pid and nodes already reported `NodeState::Dead`.
+#[cfg(any(target_os = "linux", target_os = "macos"))]
+fn remote_writer_pids(node: &Node<CerService>, own_node_id: u128) -> BTreeMap<u128, libc::pid_t> {
+    let Some(factory) = open_existing_registry_service(node) else {
+        return BTreeMap::new();
+    };
+    let dead = dead_nodes(node.config());
+    let own_pid = std::process::id();
+    let mut live = BTreeMap::new();
+    factory.dynamic_config().list_publishers(|details| {
+        let node_id = details.node_id.value();
+        if node_id == own_node_id || dead.contains(&node_id) {
+            return CallbackProgression::Continue;
+        }
+        if let Ok(pid) = details.node_id.pid::<CerService>() {
+            let raw = pid.value();
+            if raw > 0 && raw as u32 != own_pid {
+                live.insert(node_id, raw as libc::pid_t);
+            }
+        }
+        CallbackProgression::Continue
+    });
+    live
+}
+
+/// macOS kernel process-exit monitor backed by a single `kqueue` fd
+/// (`EVFILT_PROC` + `NOTE_EXIT` + `EV_ONESHOT`), directly pollable in
+/// `FdWakeSet` with zero idle CPU.
+#[cfg(target_os = "macos")]
+struct ProcessExitMonitor {
+    kq: std::os::unix::io::RawFd,
+    watched: BTreeMap<u128, libc::pid_t>,
+    dead_fired: BTreeSet<u128>,
+}
+
+#[cfg(target_os = "macos")]
+impl ProcessExitMonitor {
+    fn new() -> Option<Self> {
+        // SAFETY: `kqueue` takes no pointers and returns a fresh fd or -1.
+        let kq = unsafe { libc::kqueue() };
+        if kq < 0 {
+            return None;
+        }
+        // SAFETY: `kq` is a valid owned fd.
+        unsafe {
+            let flags = libc::fcntl(kq, libc::F_GETFD);
+            if flags >= 0 {
+                libc::fcntl(kq, libc::F_SETFD, flags | libc::FD_CLOEXEC);
+            }
+        }
+        Some(Self {
+            kq,
+            watched: BTreeMap::new(),
+            dead_fired: BTreeSet::new(),
+        })
+    }
+
+    fn poll_fds(&self) -> [std::os::unix::io::RawFd; 1] {
+        [self.kq]
+    }
+
+    /// Synchronize watched PIDs against `live_writers`. Returns `true` if any
+    /// previously-watched writer is no longer listed or any newly-observed
+    /// writer had already exited (`ESRCH`) before registration.
+    fn sync(&mut self, live_writers: &BTreeMap<u128, libc::pid_t>) -> bool {
+        let mut exited = false;
+        self.dead_fired.retain(|id| live_writers.contains_key(id));
+        let stale: Vec<(u128, libc::pid_t)> = self
+            .watched
+            .iter()
+            .filter(|(id, _)| !live_writers.contains_key(id))
+            .map(|(&id, &pid)| (id, pid))
+            .collect();
+        for (id, pid) in stale {
+            self.watched.remove(&id);
+            let ev = libc::kevent {
+                ident: pid as libc::uintptr_t,
+                filter: libc::EVFILT_PROC,
+                flags: libc::EV_DELETE,
+                fflags: 0,
+                data: 0,
+                udata: std::ptr::null_mut(),
+            };
+            // SAFETY: single stack `kevent` passed by pointer with count 1.
+            unsafe {
+                libc::kevent(self.kq, &ev, 1, std::ptr::null_mut(), 0, std::ptr::null());
+            }
+            exited = true;
+        }
+        for (&node_id, &pid) in live_writers {
+            if pid <= 0 || self.watched.contains_key(&node_id) || self.dead_fired.contains(&node_id)
+            {
+                continue;
+            }
+            let ev = libc::kevent {
+                ident: pid as libc::uintptr_t,
+                filter: libc::EVFILT_PROC,
+                flags: libc::EV_ADD | libc::EV_ONESHOT,
+                fflags: libc::NOTE_EXIT,
+                data: 0,
+                udata: std::ptr::null_mut(),
+            };
+            // SAFETY: single stack `kevent` passed by pointer with count 1.
+            let rc =
+                unsafe { libc::kevent(self.kq, &ev, 1, std::ptr::null_mut(), 0, std::ptr::null()) };
+            if rc == 0 {
+                self.watched.insert(node_id, pid);
+            } else if std::io::Error::last_os_error().raw_os_error() == Some(libc::ESRCH) {
+                self.dead_fired.insert(node_id);
+                exited = true;
+            }
+        }
+        exited
+    }
+
+    /// Drain all queued `NOTE_EXIT` events without blocking. Returns the count
+    /// of exited remote writer processes observed.
+    fn drain_exits(&mut self) -> usize {
+        let mut events: [libc::kevent; 16] = unsafe { std::mem::zeroed() };
+        let zero = libc::timespec {
+            tv_sec: 0,
+            tv_nsec: 0,
+        };
+        let mut total = 0usize;
+        loop {
+            // SAFETY: `events` is valid for `events.len()` entries; `zero` is non-blocking.
+            let n = unsafe {
+                libc::kevent(
+                    self.kq,
+                    std::ptr::null(),
+                    0,
+                    events.as_mut_ptr(),
+                    events.len() as libc::c_int,
+                    &zero,
+                )
+            };
+            if n <= 0 {
+                break;
+            }
+            for ev in &events[..n as usize] {
+                let pid = ev.ident as libc::pid_t;
+                let exited_ids: Vec<u128> = self
+                    .watched
+                    .iter()
+                    .filter(|(_, &p)| p == pid)
+                    .map(|(&id, _)| id)
+                    .collect();
+                for id in exited_ids {
+                    self.watched.remove(&id);
+                    self.dead_fired.insert(id);
+                }
+                total += 1;
+            }
+            if (n as usize) < events.len() {
+                break;
+            }
+        }
+        total
+    }
+}
+
+#[cfg(target_os = "macos")]
+impl Drop for ProcessExitMonitor {
+    fn drop(&mut self) {
+        // SAFETY: `kq` is owned exclusively by this monitor.
+        unsafe {
+            libc::close(self.kq);
+        }
+    }
+}
+
+/// Linux kernel process-exit monitor backed by `pidfd_open(2)` fds watched
+/// directly in `FdWakeSet` (`poll(2)`), zero idle CPU.
+#[cfg(target_os = "linux")]
+struct ProcessExitMonitor {
+    /// Ordered list of `(node_id, pidfd)` matching indices `2..` in `FdWakeSet`.
+    watched: Vec<(u128, std::os::unix::io::RawFd)>,
+    dead_fired: BTreeSet<u128>,
+}
+
+#[cfg(target_os = "linux")]
+impl ProcessExitMonitor {
+    fn new() -> Option<Self> {
+        Some(Self {
+            watched: Vec::new(),
+            dead_fired: BTreeSet::new(),
+        })
+    }
+
+    /// Synchronize watched `pidfd`s against `live_writers`. Returns
+    /// `(fd_set_changed, exited)` where `exited` is `true` if any
+    /// previously-watched writer is no longer listed or any newly-observed
+    /// writer had already exited (`ESRCH`) before registration.
+    fn sync(&mut self, live_writers: &BTreeMap<u128, libc::pid_t>) -> (bool, bool) {
+        let mut changed = false;
+        let mut exited = false;
+        self.dead_fired.retain(|id| live_writers.contains_key(id));
+        let mut idx = 0;
+        while idx < self.watched.len() {
+            let (node_id, fd) = self.watched[idx];
+            if !live_writers.contains_key(&node_id) {
+                self.watched.swap_remove(idx);
+                // SAFETY: `fd` is owned exclusively by this monitor.
+                unsafe {
+                    libc::close(fd);
+                }
+                changed = true;
+                exited = true;
+            } else {
+                idx += 1;
+            }
+        }
+        for (&node_id, &pid) in live_writers {
+            if pid <= 0
+                || self.dead_fired.contains(&node_id)
+                || self.watched.iter().any(|&(id, _)| id == node_id)
+            {
+                continue;
+            }
+            // SAFETY: `pidfd_open(pid, PIDFD_NONBLOCK)` takes scalar arguments
+            // and returns a fresh fd or -1.
+            let fd = unsafe {
+                libc::syscall(
+                    libc::SYS_pidfd_open,
+                    pid as libc::c_long,
+                    libc::PIDFD_NONBLOCK as libc::c_long,
+                ) as std::os::unix::io::RawFd
+            };
+            if fd >= 0 {
+                self.watched.push((node_id, fd));
+                changed = true;
+            } else if std::io::Error::last_os_error().raw_os_error() == Some(libc::ESRCH) {
+                self.dead_fired.insert(node_id);
+                exited = true;
+            }
+        }
+        (changed, exited)
+    }
+
+    /// Consume fired indices `>= 2` from `FdWakeSet::fired()`, closing each
+    /// exited `pidfd` so it cannot re-fire. Returns the number of exits.
+    fn consume_fired(&mut self, fired: &[usize]) -> usize {
+        let mut to_remove: Vec<usize> = fired
+            .iter()
+            .filter_map(|&fi| fi.checked_sub(2))
+            .filter(|&i| i < self.watched.len())
+            .collect();
+        to_remove.sort_unstable();
+        to_remove.dedup();
+        let count = to_remove.len();
+        for i in to_remove.into_iter().rev() {
+            let (node_id, fd) = self.watched.remove(i);
+            self.dead_fired.insert(node_id);
+            // SAFETY: `fd` is owned exclusively by this monitor.
+            unsafe {
+                libc::close(fd);
+            }
+        }
+        count
+    }
+
+    fn fds(&self) -> impl Iterator<Item = std::os::unix::io::RawFd> + '_ {
+        self.watched.iter().map(|&(_, fd)| fd)
+    }
+}
+
+#[cfg(target_os = "linux")]
+impl Drop for ProcessExitMonitor {
+    fn drop(&mut self) {
+        for (_, fd) in self.watched.drain(..) {
+            // SAFETY: each `fd` is owned exclusively by this monitor.
+            unsafe {
+                libc::close(fd);
+            }
+        }
+    }
+}
+
+#[cfg(any(target_os = "linux", target_os = "macos"))]
+fn startup_sync_exit_monitor(
+    mon: &mut ProcessExitMonitor,
+    wake_set: &mut crate::wake::FdWakeSet,
+    live: &BTreeMap<u128, libc::pid_t>,
+    exit: &AtomicBool,
+    wakes: &AtomicU64,
+    on_change: &(impl Fn() + Send),
+) {
+    #[cfg(target_os = "macos")]
+    let startup_exited = {
+        for fd in mon.poll_fds() {
+            wake_set.watch(fd);
+        }
+        mon.sync(live)
+    };
+    #[cfg(target_os = "linux")]
+    let startup_exited = {
+        let (_, exited) = mon.sync(live);
+        for fd in mon.fds() {
+            wake_set.watch(fd);
+        }
+        exited
+    };
+    if startup_exited && !exit.load(Ordering::Acquire) {
+        wakes.fetch_add(1, Ordering::Relaxed);
+        on_change();
+    }
+}
+
+#[cfg(unix)]
+fn watch_loop(
+    exit: &AtomicBool,
+    transport: &TransportManager,
+    listener: &Listener<CerService>,
+    shutdown: Option<&crate::wake::Doorbell>,
+    wakes: &AtomicU64,
+    on_change: &(impl Fn() + Send),
+) {
+    let Some(shutdown) = shutdown else {
+        watch_loop_timed(exit, listener, wakes, on_change);
+        return;
+    };
+    use iceoryx2_bb_posix::file_descriptor::FileDescriptorBased;
+    // SAFETY: `listener` stays live for the entire duration of `watch_loop` and
+    // is never closed while watched by `wake_set`.
+    let listener_fd = unsafe { listener.file_descriptor().native_handle() };
+    let shutdown_fd = shutdown.poll_fd();
+    #[cfg(any(target_os = "linux", target_os = "macos"))]
+    let own_node_id = transport.node.id().value();
+    #[cfg(not(any(target_os = "linux", target_os = "macos")))]
+    let _ = transport;
+
+    #[cfg(any(target_os = "linux", target_os = "macos"))]
+    let mut exit_monitor = ProcessExitMonitor::new();
+
+    let mut wake_set = crate::wake::FdWakeSet::new();
+    wake_set.watch(listener_fd);
+    wake_set.watch(shutdown_fd);
+
+    #[cfg(any(target_os = "linux", target_os = "macos"))]
+    if let Some(mon) = &mut exit_monitor {
+        let live = remote_writer_pids(&transport.node, own_node_id);
+        startup_sync_exit_monitor(mon, &mut wake_set, &live, exit, wakes, on_change);
+    }
+
+    let mut drain_failures = FailureRegimeLatch::new();
+
+    while !exit.load(Ordering::Acquire) {
+        let outcome = wake_set.wait(WATCHER_POLL_CAP);
+        if exit.load(Ordering::Acquire) {
+            break;
+        }
+        if outcome == crate::wake::FdWake::Fired {
+            if wake_set.fired().contains(&1) {
+                shutdown.drain();
+                if exit.load(Ordering::Acquire) {
+                    break;
+                }
+            }
+            let listener_fired = wake_set.fired().contains(&0);
+            let mut should_fire = false;
+
+            // Consume pending exit notifications BEFORE refreshing `exit_monitor`
+            // or rebuilding `wake_set`, so fired indices and queued `NOTE_EXIT`
+            // events are never discarded.
+            #[cfg(target_os = "macos")]
+            if wake_set.fired().contains(&2) {
+                if let Some(mon) = &mut exit_monitor {
+                    if mon.drain_exits() > 0 {
+                        should_fire = true;
+                    }
+                }
+            }
+            #[cfg(target_os = "linux")]
+            if let Some(mon) = &mut exit_monitor {
+                if mon.consume_fired(wake_set.fired()) > 0 {
+                    wake_set.clear();
+                    wake_set.watch(listener_fd);
+                    wake_set.watch(shutdown_fd);
+                    for fd in mon.fds() {
+                        wake_set.watch(fd);
+                    }
+                    should_fire = true;
+                }
+            }
+
+            if listener_fired {
+                let mut change_drained = false;
+                let backoff = apply_watch_drain_result(
+                    listener.try_wait(|_| {}).map_err(|e| e.to_string()),
+                    &mut drain_failures,
+                    wakes,
+                    || {
+                        change_drained = true;
+                    },
+                );
+                if backoff {
+                    std::thread::sleep(WATCHER_ERROR_BACKOFF);
+                    if exit.load(Ordering::Acquire) {
+                        break;
+                    }
+                }
+                // Refresh watched processes BEFORE calling `on_change()` so any
+                // writer still alive when `on_change()` wakes the listener is
+                // already armed in `exit_monitor` / `wake_set`, and any writer
+                // that disappeared before `remote_writer_pids()` is reported.
+                #[cfg(target_os = "macos")]
+                if let Some(mon) = &mut exit_monitor {
+                    if mon.drain_exits() > 0 {
+                        should_fire = true;
+                    }
+                    let live = remote_writer_pids(&transport.node, own_node_id);
+                    if mon.sync(&live) {
+                        should_fire = true;
+                    }
+                }
+                #[cfg(target_os = "linux")]
+                if let Some(mon) = &mut exit_monitor {
+                    let live = remote_writer_pids(&transport.node, own_node_id);
+                    let (changed, exited) = mon.sync(&live);
+                    if changed {
+                        wake_set.clear();
+                        wake_set.watch(listener_fd);
+                        wake_set.watch(shutdown_fd);
+                        for fd in mon.fds() {
+                            wake_set.watch(fd);
+                        }
+                    }
+                    if exited {
+                        should_fire = true;
+                    }
+                }
+                if change_drained {
+                    // `apply_watch_drain_result` already incremented `wakes` for
+                    // this batch; coalesce any exit observed in the same pass
+                    // into this single `on_change()` invocation.
+                    should_fire = false;
+                    on_change();
+                }
+            }
+            if should_fire {
+                wakes.fetch_add(1, Ordering::Relaxed);
+                on_change();
+            }
+        }
+    }
+}
+
+fn watch_loop_timed(
+    exit: &AtomicBool,
+    listener: &Listener<CerService>,
+    wakes: &AtomicU64,
+    on_change: &(impl Fn() + Send),
+) {
+    let mut wait_failures = FailureRegimeLatch::new();
+    while !exit.load(Ordering::Acquire) {
+        let result = listener
+            .timed_wait(|_| {}, WATCHER_FALLBACK_POLL)
+            .map_err(|e| e.to_string());
+        if exit.load(Ordering::Acquire) {
+            break;
+        }
+        let backoff = apply_watch_drain_result(result, &mut wait_failures, wakes, on_change);
+        if backoff {
+            std::thread::sleep(WATCHER_ERROR_BACKOFF);
         }
     }
 }
@@ -1229,8 +2193,9 @@ static GATHER_DOORBELL_FAILURES: Mutex<FailureRegimeLatch> = Mutex::new(FailureR
 static MALFORMED_FAILURES: Mutex<FailureRegimeLatch> = Mutex::new(FailureRegimeLatch::new());
 static RECEIVE_FAILURES: Mutex<FailureRegimeLatch> = Mutex::new(FailureRegimeLatch::new());
 static NODE_LIST_FAILURES: Mutex<FailureRegimeLatch> = Mutex::new(FailureRegimeLatch::new());
+static PUBLISHER_LOOKUP_FAILURES: Mutex<FailureRegimeLatch> = Mutex::new(FailureRegimeLatch::new());
 
-/// `(publisher_id, owner_node_id)` of every publisher on the registry service.
+/// `(publisher_id, owner_node_id)` of every publisher on the supplied service.
 fn listed_writers(factory: &PortFactory<CerService, [u8], ()>) -> Vec<(u128, u128)> {
     let mut listed = Vec::new();
     factory.dynamic_config().list_publishers(|details| {
@@ -1238,6 +2203,459 @@ fn listed_writers(factory: &PortFactory<CerService, [u8], ()>) -> Vec<(u128, u12
         CallbackProgression::Continue
     });
     listed
+}
+
+/// Requested QoS plus the queue depth Cerulion actually provisioned for an
+/// endpoint.
+///
+/// A `TRANSIENT_LOCAL` publisher's depth is clamped and its subscriber queue
+/// ceiling raised. Each subscription has its own bounded port. Endpoint info
+/// queries serve [`Self::provisioned_depth`] rather than echoing
+/// [`Self::requested_depth`].
+///
+/// Only depth carries a provisioned value. The other three axes describe the
+/// request.
+///
+/// The JSON field names are part of the publisher marker's versioned attribute
+/// format.
+#[derive(Clone, Copy, Debug, PartialEq, Eq, serde::Serialize, serde::Deserialize)]
+pub struct QosSnapshot {
+    /// `rmw_qos_reliability_policy_t` value, as REQUESTED.
+    pub reliability: u32,
+    /// `rmw_qos_durability_policy_t` value, as REQUESTED.
+    pub durability: u32,
+    /// `rmw_qos_history_policy_t` value, as REQUESTED.
+    pub history: u32,
+    /// Requested depth. Never substitute this for [`Self::provisioned_depth`].
+    pub requested_depth: usize,
+    /// The queue depth Cerulion actually provisioned for this endpoint:
+    ///
+    /// - PUBLISHER: the clamped retained history (`TRANSIENT_LOCAL` /
+    ///   `BEST_AVAILABLE` clamped to the transport cap; `VOLATILE` is 0), not
+    ///   the topic's `subscriber_max_buffer_size` ceiling.
+    /// - SUBSCRIPTION: the live port buffer, independent of retained history.
+    ///
+    /// This is what `rmw_get_{publishers,subscriptions}_info_by_topic`
+    /// reports. `rmw_subscription_get_actual_qos` reports the same port depth.
+    pub provisioned_depth: usize,
+}
+
+/// One publisher or subscription endpoint on a topic, backing
+/// `rmw_get_{publishers,subscriptions}_info_by_topic`.
+#[derive(Clone)]
+pub struct EndpointRecord {
+    /// Owning node's name.
+    pub node_name: String,
+    /// Owning node's namespace.
+    pub node_namespace: String,
+    /// The topic's ROS graph type name ("pkg/msg/Name").
+    pub type_name: String,
+    /// Entity gid (== `rmw_get_gid_for_publisher` for a publisher).
+    pub endpoint_gid: [u8; 16],
+    /// QoS the endpoint was created with.
+    pub qos: QosSnapshot,
+}
+
+type PublisherMarker = iceoryx2::service::port_factory::event::PortFactory<CerService>;
+
+const PUBLISHER_MARKER_PREFIX: &str = "/__cerulion/rmw_publisher/v1/";
+
+fn publisher_marker_name(id: u128) -> TransportResult<ServiceName> {
+    service_name(&format!("{PUBLISHER_MARKER_PREFIX}{id:032x}"))
+}
+
+fn data_service_name(topic: &str) -> TransportResult<ServiceName> {
+    const SUFFIX: &[u8] = b"/data";
+    let total = topic.len().saturating_add(SUFFIX.len());
+    let mut buf = [0u8; 512];
+    if total <= buf.len() {
+        buf[..topic.len()].copy_from_slice(topic.as_bytes());
+        buf[topic.len()..total].copy_from_slice(SUFFIX);
+        if let Ok(name) = std::str::from_utf8(&buf[..total]) {
+            return service_name(name);
+        }
+    }
+    Err(TransportError::Internal {
+        reason: format!("rmw publisher discovery: invalid topic service name '{topic}/data'"),
+    })
+}
+
+fn parse_publisher_marker_id(service_name: &str) -> Option<u128> {
+    let hex = service_name.strip_prefix(PUBLISHER_MARKER_PREFIX)?;
+    if hex.len() != 32
+        || !hex
+            .bytes()
+            .all(|b| b.is_ascii_digit() || matches!(b, b'a'..=b'f'))
+    {
+        return None;
+    }
+    u128::from_str_radix(hex, 16).ok()
+}
+
+fn publisher_error(reason: impl std::fmt::Debug) -> TransportError {
+    TransportError::Internal {
+        reason: format!("rmw publisher discovery: {reason:?}"),
+    }
+}
+
+/// Stack capacity for live remote `(publisher_id, owner_node_id)` pairs
+/// collected during a publisher lookup. Topics with more simultaneous remote
+/// publishers than this fall back to a non-allocating re-scan via
+/// `Service::list_publish_subscribe_publishers`.
+#[cfg(iceoryx2_list_publish_subscribe_publishers)]
+const STACK_PUBLISHER_PORT_CAP: usize = 64;
+
+fn is_alive_data_node(data_nodes: &[NodeState<CerService>], node_id: u128) -> bool {
+    data_nodes
+        .iter()
+        .any(|state| matches!(state, NodeState::Alive(node) if node.id().value() == node_id))
+}
+
+struct PublisherMarkerRef<'a> {
+    endpoint_gid: [u8; 16],
+    node_name: &'a str,
+    node_namespace: &'a str,
+    type_name: &'a str,
+    qos: QosSnapshot,
+}
+
+fn parse_publisher_marker<'a, F>(
+    details: &'a iceoryx2::service::ServiceDetails<CerService>,
+    topic: &str,
+    own_node_id: u128,
+    data_nodes: &[NodeState<CerService>],
+    mut owns_publisher_port: F,
+) -> TransportResult<Option<PublisherMarkerRef<'a>>>
+where
+    F: FnMut(u128, u128) -> TransportResult<bool>,
+{
+    use iceoryx2::service::static_config::messaging_pattern::MessagingPattern;
+    if !matches!(
+        details.static_details.messaging_pattern(),
+        MessagingPattern::Event(_)
+    ) {
+        return Ok(None);
+    }
+    let Some(id) = parse_publisher_marker_id(details.static_details.name().as_str()) else {
+        return Ok(None);
+    };
+    let Some(dynamic) = details.dynamic_details.as_ref() else {
+        return Ok(None);
+    };
+    let [NodeState::Alive(view)] = dynamic.nodes.as_slice() else {
+        return Ok(None);
+    };
+    let owner = view.id().value();
+    if owner == own_node_id {
+        return Ok(None);
+    }
+    if !is_alive_data_node(data_nodes, owner) {
+        return Ok(None);
+    }
+    let attributes = details.static_details.attributes();
+    let field = |key: &str| -> Option<&'a str> {
+        let key = key.try_into().ok()?;
+        if attributes.number_of_key_values(&key) != 1 {
+            return None;
+        }
+        let value = attributes.key_value(&key, 0)?;
+        let text = std::str::from_utf8(value.as_bytes()).ok()?;
+        if text.contains('\0') {
+            return None;
+        }
+        Some(text)
+    };
+    if field("topic") != Some(topic) {
+        return Ok(None);
+    }
+    if !owns_publisher_port(id, owner)? {
+        return Ok(None);
+    }
+    let Some(node_name) = field("name") else {
+        return Ok(None);
+    };
+    let Some(node_namespace) = field("namespace") else {
+        return Ok(None);
+    };
+    let Some(type_name) = field("type") else {
+        return Ok(None);
+    };
+    let Some(qos_raw) = field("qos") else {
+        return Ok(None);
+    };
+    let Ok(qos) = serde_json::from_str::<QosSnapshot>(qos_raw) else {
+        return Ok(None);
+    };
+    Ok(Some(PublisherMarkerRef {
+        endpoint_gid: id.to_le_bytes(),
+        node_name,
+        node_namespace,
+        type_name,
+        qos,
+    }))
+}
+
+/// Test seam for proving the marker inclusion predicate allocates no heap
+/// memory on real iceoryx2 service details.
+#[cfg(any(test, feature = "test-helpers"))]
+#[must_use]
+pub fn matches_publisher_marker_for_test(
+    details: &iceoryx2::service::ServiceDetails<CerService>,
+    topic: &str,
+    own_node_id: u128,
+    data_nodes: &[NodeState<CerService>],
+    data_publishers: &[(u128, u128)],
+) -> bool {
+    parse_publisher_marker(details, topic, own_node_id, data_nodes, |id, owner| {
+        Ok(data_publishers.contains(&(id, owner)))
+    })
+    .ok()
+    .flatten()
+    .is_some()
+}
+
+impl RmwGraphWriter {
+    /// Keep the ROS identity beside the publisher's data port. A versioned
+    /// marker leaves the topic registry wire format unchanged. Readers never
+    /// open the marker, so they cannot keep it alive past publisher destroy.
+    pub fn advertise_publisher(&self, topic: &str, record: &EndpointRecord) -> TransportResult<()> {
+        let id = u128::from_le_bytes(record.endpoint_gid);
+        let qos = serde_json::to_string(&record.qos).map_err(publisher_error)?;
+        let mut attributes = AttributeSpecifier::new();
+        for (key, text) in [
+            ("topic", topic),
+            ("type", record.type_name.as_str()),
+            ("name", record.node_name.as_str()),
+            ("namespace", record.node_namespace.as_str()),
+            ("qos", &qos),
+        ] {
+            attributes = attributes
+                .define(
+                    &key.try_into().map_err(publisher_error)?,
+                    &text.try_into().map_err(publisher_error)?,
+                )
+                .map_err(publisher_error)?;
+        }
+        let marker = self
+            .transport
+            .node
+            .service_builder(&publisher_marker_name(id)?)
+            .event()
+            .event_id_max_value(super::CERULION_MAX_EVENT_ID)
+            .max_nodes(1)
+            .create_with_attributes(&attributes)
+            .map_err(publisher_error)?;
+        self.publisher_markers
+            .lock()
+            .unwrap_or_else(|e| e.into_inner())
+            .insert(id, marker);
+        Ok(())
+    }
+
+    /// Withdraw even when a loan keeps the data port alive after destroy.
+    pub fn withdraw_publisher(&self, gid: [u8; 16]) {
+        self.publisher_markers
+            .lock()
+            .unwrap_or_else(|e| e.into_inner())
+            .remove(&u128::from_le_bytes(gid));
+    }
+
+    /// Append live remote publishers on `topic`, sorted by `endpoint_gid`,
+    /// without opening `{topic}/data` or joining its node slots.
+    ///
+    /// # Errors
+    ///
+    /// Returns an error if service inspection or listing fails. Absence of
+    /// `{topic}/data` is a legitimate empty result (`Ok(())`).
+    pub fn append_remote_publishers(
+        &self,
+        topic: &str,
+        records: &mut Vec<EndpointRecord>,
+    ) -> TransportResult<()> {
+        let start = records.len();
+        let outcome = self.visit_remote_publishers(topic, |marker| {
+            records.push(EndpointRecord {
+                node_name: marker.node_name.to_owned(),
+                node_namespace: marker.node_namespace.to_owned(),
+                type_name: marker.type_name.to_owned(),
+                endpoint_gid: marker.endpoint_gid,
+                qos: marker.qos,
+            });
+        });
+        match outcome {
+            Ok(()) => {
+                records[start..].sort_unstable_by_key(|record| record.endpoint_gid);
+                report_recovery(
+                    &mut lock_regime_latch(&PUBLISHER_LOOKUP_FAILURES),
+                    "publisher lookup",
+                );
+                Ok(())
+            }
+            Err(error) => {
+                records.truncate(start);
+                report_failure(
+                    &mut lock_regime_latch(&PUBLISHER_LOOKUP_FAILURES),
+                    "publisher lookup",
+                    &error.to_string(),
+                );
+                Err(error)
+            }
+        }
+    }
+
+    /// Count live remote publishers on `topic` using the exact same inclusion
+    /// rules as [`Self::append_remote_publishers`], without constructing owned
+    /// [`EndpointRecord`]s or strings.
+    ///
+    /// # Errors
+    ///
+    /// Returns an error if service inspection or listing fails. Absence of
+    /// `{topic}/data` is a legitimate empty result (`Ok(0)`).
+    pub fn count_remote_publishers(&self, topic: &str) -> TransportResult<usize> {
+        let mut count = 0usize;
+        let outcome = self.visit_remote_publishers(topic, |_| {
+            count += 1;
+        });
+        match outcome {
+            Ok(()) => {
+                report_recovery(
+                    &mut lock_regime_latch(&PUBLISHER_LOOKUP_FAILURES),
+                    "publisher lookup",
+                );
+                Ok(count)
+            }
+            Err(error) => {
+                report_failure(
+                    &mut lock_regime_latch(&PUBLISHER_LOOKUP_FAILURES),
+                    "publisher lookup",
+                    &error.to_string(),
+                );
+                Err(error)
+            }
+        }
+    }
+
+    fn visit_remote_publishers<F>(&self, topic: &str, mut on_match: F) -> TransportResult<()>
+    where
+        F: FnMut(PublisherMarkerRef<'_>),
+    {
+        use iceoryx2::service::{messaging_pattern::MessagingPattern, Service};
+        let node = &self.transport.node;
+        let own_node_id = node.id().value();
+        let data_name = data_service_name(topic)?;
+        let Some(data_details) = CerService::details(
+            &data_name,
+            node.config(),
+            MessagingPattern::PublishSubscribe,
+        )
+        .map_err(publisher_error)?
+        else {
+            return Ok(());
+        };
+        let Some(dynamic) = data_details.dynamic_details else {
+            return Ok(());
+        };
+        let has_remote_alive = dynamic.nodes.iter().any(
+            |state| matches!(state, NodeState::Alive(view) if view.id().value() != own_node_id),
+        );
+        if !has_remote_alive {
+            return Ok(());
+        }
+
+        #[cfg(iceoryx2_list_publish_subscribe_publishers)]
+        let (stack_pubs, stack_len, overflowed) = {
+            let mut stack_pubs = [(0u128, 0u128); STACK_PUBLISHER_PORT_CAP];
+            let mut stack_len = 0usize;
+            let mut overflowed = false;
+            let exists = CerService::list_publish_subscribe_publishers(
+                &data_name,
+                node.config(),
+                |pub_details| {
+                    let owner_id = pub_details.node_id.value();
+                    if owner_id == own_node_id || !is_alive_data_node(&dynamic.nodes, owner_id) {
+                        return CallbackProgression::Continue;
+                    }
+                    let pair = (pub_details.publisher_id.value(), owner_id);
+                    if stack_len < STACK_PUBLISHER_PORT_CAP {
+                        stack_pubs[stack_len] = pair;
+                        stack_len += 1;
+                    } else {
+                        overflowed = true;
+                    }
+                    CallbackProgression::Continue
+                },
+            )
+            .map_err(publisher_error)?;
+            if !exists || stack_len == 0 {
+                return Ok(());
+            }
+            (stack_pubs, stack_len, overflowed)
+        };
+
+        let mut lookup_error: Option<TransportError> = None;
+        CerService::list(node.config(), |details| {
+            let parsed = parse_publisher_marker(
+                &details,
+                topic,
+                own_node_id,
+                &dynamic.nodes,
+                |pub_id, owner_id| {
+                    #[cfg(iceoryx2_list_publish_subscribe_publishers)]
+                    {
+                        if stack_pubs[..stack_len].contains(&(pub_id, owner_id)) {
+                            return Ok(true);
+                        }
+                        if !overflowed {
+                            return Ok(false);
+                        }
+                        let mut found = false;
+                        let exists = CerService::list_publish_subscribe_publishers(
+                            &data_name,
+                            node.config(),
+                            |pub_details| {
+                                if pub_details.publisher_id.value() == pub_id
+                                    && pub_details.node_id.value() == owner_id
+                                {
+                                    found = true;
+                                    CallbackProgression::Stop
+                                } else {
+                                    CallbackProgression::Continue
+                                }
+                            },
+                        )
+                        .map_err(publisher_error)?;
+                        Ok(exists && found)
+                    }
+                    #[cfg(not(iceoryx2_list_publish_subscribe_publishers))]
+                    {
+                        // Without `Service::list_publish_subscribe_publishers`,
+                        // we cannot prove that `owner_id` owns publisher port
+                        // `pub_id` on `{topic}/data` without joining the
+                        // service; fail closed rather than trust an unverified
+                        // marker.
+                        let _ = (pub_id, owner_id);
+                        Ok(false)
+                    }
+                },
+            );
+            match parsed {
+                Ok(Some(marker)) => {
+                    on_match(marker);
+                    CallbackProgression::Continue
+                }
+                Ok(None) => CallbackProgression::Continue,
+                Err(err) => {
+                    lookup_error = Some(err);
+                    CallbackProgression::Stop
+                }
+            }
+        })
+        .map_err(publisher_error)?;
+        if let Some(err) = lookup_error {
+            return Err(err);
+        }
+        Ok(())
+    }
 }
 
 /// The ids of the nodes iceoryx2 reports `Dead`. Reads only; never reaps.
@@ -1517,10 +2935,199 @@ mod tests {
     fn service_names_carry_no_data_suffix() {
         assert!(!RMW_GRAPH_REGISTRY_SERVICE_NAME.ends_with("/data"));
         assert!(!RMW_GRAPH_DOORBELL_SERVICE_NAME.ends_with("/data"));
+        assert!(!RMW_GRAPH_CHANGE_SERVICE_NAME.ends_with("/data"));
         assert_ne!(
             RMW_GRAPH_REGISTRY_SERVICE_NAME,
             RMW_GRAPH_DOORBELL_SERVICE_NAME
         );
+        assert_ne!(
+            RMW_GRAPH_REGISTRY_SERVICE_NAME,
+            RMW_GRAPH_CHANGE_SERVICE_NAME
+        );
+        assert_ne!(
+            RMW_GRAPH_DOORBELL_SERVICE_NAME,
+            RMW_GRAPH_CHANGE_SERVICE_NAME
+        );
+    }
+
+    #[test]
+    fn should_notify_remote_watchers_skips_when_no_foreign_listener_exists() {
+        // (total_listeners, local_watchers) -> should_notify
+        let rows = [
+            ((0, 0), false),
+            ((1, 1), false),
+            ((0, 1), false),
+            ((1, 0), true),
+            ((2, 1), true),
+            ((5, 1), true),
+        ];
+        for ((total, local), expected) in rows {
+            assert_eq!(
+                should_notify_remote_watchers(total, local),
+                expected,
+                "total={total} local={local}"
+            );
+        }
+    }
+
+    #[test]
+    fn parse_publisher_marker_id_accepts_canonical_hex_and_rejects_malformed() {
+        let id = 0x0123_4567_89ab_cdef_fedc_ba98_7654_3210u128;
+        assert_eq!(
+            parse_publisher_marker_id(&format!("{PUBLISHER_MARKER_PREFIX}{id:032x}")),
+            Some(id)
+        );
+        assert_eq!(
+            parse_publisher_marker_id(&format!("{PUBLISHER_MARKER_PREFIX}{id:032X}")),
+            None,
+            "uppercase hex is not canonical"
+        );
+        assert_eq!(
+            parse_publisher_marker_id(&format!("{PUBLISHER_MARKER_PREFIX}0123")),
+            None,
+            "short hex rejected"
+        );
+        assert_eq!(
+            parse_publisher_marker_id("/other/0123456789abcdeffedcba9876543210"),
+            None,
+            "wrong prefix rejected"
+        );
+        assert_eq!(
+            parse_publisher_marker_id(&format!(
+                "{PUBLISHER_MARKER_PREFIX}zzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzz"
+            )),
+            None,
+            "non-hex rejected"
+        );
+    }
+
+    #[test]
+    fn change_notify_and_watch_drain_error_arms_latch_and_recover() {
+        let mut notify_latch = FailureRegimeLatch::new();
+        let sent = AtomicU64::new(0);
+        apply_change_notify_result(
+            Err("injected notify error".into()),
+            &mut notify_latch,
+            &sent,
+        );
+        apply_change_notify_result(
+            Err("injected notify error".into()),
+            &mut notify_latch,
+            &sent,
+        );
+        assert_eq!(sent.load(Ordering::Relaxed), 0);
+        assert_eq!(notify_latch.total_failures(), 2);
+        assert!(notify_latch.is_failing());
+
+        apply_change_notify_result(Ok(()), &mut notify_latch, &sent);
+        assert_eq!(sent.load(Ordering::Relaxed), 1);
+        assert!(!notify_latch.is_failing());
+        assert_eq!(notify_latch.total_failures(), 2);
+
+        let mut drain_latch = FailureRegimeLatch::new();
+        let wakes = AtomicU64::new(0);
+        let callbacks = AtomicU64::new(0);
+        let cb = || {
+            callbacks.fetch_add(1, Ordering::Relaxed);
+        };
+        assert!(
+            apply_watch_drain_result(
+                Err("injected drain error".into()),
+                &mut drain_latch,
+                &wakes,
+                &cb
+            ),
+            "drain error must request backoff"
+        );
+        assert_eq!(wakes.load(Ordering::Relaxed), 0);
+        assert_eq!(callbacks.load(Ordering::Relaxed), 0);
+        assert!(drain_latch.is_failing());
+        assert_eq!(drain_latch.total_failures(), 1);
+
+        assert!(
+            !apply_watch_drain_result(Ok(0), &mut drain_latch, &wakes, &cb),
+            "zero-event drain recovers without invoking callback"
+        );
+        assert!(!drain_latch.is_failing());
+        assert_eq!(wakes.load(Ordering::Relaxed), 0);
+        assert_eq!(callbacks.load(Ordering::Relaxed), 0);
+
+        assert!(
+            !apply_watch_drain_result(Ok(5), &mut drain_latch, &wakes, &cb),
+            "batched events coalesce to one wake and one callback"
+        );
+        assert_eq!(wakes.load(Ordering::Relaxed), 1);
+        assert_eq!(callbacks.load(Ordering::Relaxed), 1);
+    }
+
+    #[cfg(any(target_os = "linux", target_os = "macos"))]
+    #[test]
+    fn process_exit_monitor_handles_esrch_invalid_pid_and_pruning() {
+        let mut mon = ProcessExitMonitor::new().expect("create ProcessExitMonitor");
+
+        // 1. Spawn and reap a short-lived child so its PID is guaranteed dead (ESRCH).
+        let mut child = std::process::Command::new("true")
+            .spawn()
+            .expect("spawn true");
+        let dead_pid = child.id() as libc::pid_t;
+        assert!(child.wait().expect("reap true").success());
+
+        let dead_map = BTreeMap::from([(1001u128, dead_pid)]);
+        #[cfg(target_os = "macos")]
+        let already_exited = mon.sync(&dead_map);
+        #[cfg(target_os = "linux")]
+        let (_, already_exited) = mon.sync(&dead_map);
+        assert!(
+            already_exited,
+            "sync must report already_exited on ESRCH for a dead PID"
+        );
+        assert!(mon.dead_fired.contains(&1001));
+
+        // Second sync for the same dead node_id must NOT re-fire.
+        #[cfg(target_os = "macos")]
+        let second_exited = mon.sync(&dead_map);
+        #[cfg(target_os = "linux")]
+        let (_, second_exited) = mon.sync(&dead_map);
+        assert!(
+            !second_exited,
+            "dead_fired must suppress duplicate ESRCH wakes for the same node_id"
+        );
+
+        // 2. Invalid PID (-1 -> EINVAL / non-ESRCH): degrades cleanly without
+        //    reporting an exit or polluting watched/dead_fired.
+        let invalid_map = BTreeMap::from([(2002u128, -1 as libc::pid_t)]);
+        #[cfg(target_os = "macos")]
+        let invalid_exited = mon.sync(&invalid_map);
+        #[cfg(target_os = "linux")]
+        let (_, invalid_exited) = mon.sync(&invalid_map);
+        assert!(!invalid_exited);
+        assert!(!mon.dead_fired.contains(&2002));
+
+        // 3. Live PID registration and pruning when the writer leaves:
+        //    removing a previously-watched writer reports an exit once and
+        //    does not re-fire on subsequent empty syncs.
+        let live_pid = std::process::id() as libc::pid_t;
+        let live_map = BTreeMap::from([(3003u128, live_pid)]);
+        #[cfg(target_os = "macos")]
+        {
+            assert!(!mon.sync(&live_map));
+            assert_eq!(mon.watched.len(), 1);
+            assert_eq!(mon.drain_exits(), 0);
+            assert!(mon.sync(&BTreeMap::new()));
+            assert!(mon.watched.is_empty());
+            assert!(!mon.sync(&BTreeMap::new()));
+        }
+        #[cfg(target_os = "linux")]
+        {
+            let (changed, exited) = mon.sync(&live_map);
+            assert!(changed && !exited);
+            assert_eq!(mon.watched.len(), 1);
+            let (pruned, exited_after_prune) = mon.sync(&BTreeMap::new());
+            assert!(pruned && exited_after_prune);
+            assert!(mon.watched.is_empty());
+            let (changed_again, exited_again) = mon.sync(&BTreeMap::new());
+            assert!(!changed_again && !exited_again);
+        }
     }
 
     #[test]
@@ -2232,5 +3839,184 @@ mod tests {
         };
         assert_eq!(forward.finish(&required), expected);
         assert_eq!(reverse.finish(&required), expected);
+    }
+
+    #[cfg(any(target_os = "linux", target_os = "macos"))]
+    fn sync_already_exited(
+        mon: &mut ProcessExitMonitor,
+        live: &BTreeMap<u128, libc::pid_t>,
+    ) -> bool {
+        #[cfg(target_os = "macos")]
+        {
+            mon.sync(live)
+        }
+        #[cfg(target_os = "linux")]
+        {
+            mon.sync(live).1
+        }
+    }
+
+    #[cfg(any(target_os = "linux", target_os = "macos"))]
+    fn spawn_exited_pid() -> libc::pid_t {
+        let mut child = std::process::Command::new("/bin/sh")
+            .args(["-c", "exit 0"])
+            .spawn()
+            .expect("spawn short-lived child");
+        let pid = child.id() as libc::pid_t;
+        let _ = child.wait();
+        pid
+    }
+
+    #[cfg(any(target_os = "linux", target_os = "macos"))]
+    #[test]
+    fn process_exit_monitor_prunes_dead_fired_when_writers_leave_registry() {
+        let dead_pid_a = spawn_exited_pid();
+        let dead_pid_b = spawn_exited_pid();
+        let mut mon = ProcessExitMonitor::new().expect("create ProcessExitMonitor");
+
+        let both = BTreeMap::from([(1u128, dead_pid_a), (2u128, dead_pid_b)]);
+        assert!(sync_already_exited(&mut mon, &both));
+        assert_eq!(mon.dead_fired, BTreeSet::from([1u128, 2u128]));
+
+        // While both dead writers remain listed, neither wakes again and both stay tracked.
+        assert!(!sync_already_exited(&mut mon, &both));
+        assert_eq!(mon.dead_fired, BTreeSet::from([1u128, 2u128]));
+
+        // Once writer 1 leaves the registry, only writer 2 remains in dead_fired and still
+        // suppresses duplicate wakes.
+        let only_b = BTreeMap::from([(2u128, dead_pid_b)]);
+        assert!(!sync_already_exited(&mut mon, &only_b));
+        assert_eq!(mon.dead_fired, BTreeSet::from([2u128]));
+
+        // Once writer 2 leaves as well, dead_fired is completely empty.
+        assert!(!sync_already_exited(&mut mon, &BTreeMap::new()));
+        assert!(mon.dead_fired.is_empty());
+    }
+
+    #[cfg(any(target_os = "linux", target_os = "macos"))]
+    #[test]
+    fn process_exit_monitor_prunes_dead_fired_after_watched_exit() {
+        let mut child = std::process::Command::new("/bin/sh")
+            .args(["-c", "read line"])
+            .stdin(std::process::Stdio::piped())
+            .spawn()
+            .expect("spawn blocked child");
+        let child_pid = child.id() as libc::pid_t;
+        let mut mon = ProcessExitMonitor::new().expect("create ProcessExitMonitor");
+
+        let listed = BTreeMap::from([(42u128, child_pid)]);
+        assert!(!sync_already_exited(&mut mon, &listed));
+        assert_eq!(mon.watched.len(), 1);
+        assert!(mon.dead_fired.is_empty());
+
+        let _ = child.kill();
+        let _ = child.wait();
+
+        #[cfg(target_os = "macos")]
+        {
+            let mut wake_set = crate::wake::FdWakeSet::new();
+            for fd in mon.poll_fds() {
+                wake_set.watch(fd);
+            }
+            assert_eq!(
+                wake_set.wait(Duration::from_secs(2)),
+                crate::wake::FdWake::Fired
+            );
+            assert_eq!(mon.drain_exits(), 1);
+        }
+
+        #[cfg(target_os = "linux")]
+        {
+            let mut wake_set = crate::wake::FdWakeSet::new();
+            // Reserve indices 0 and 1 (listener + shutdown) to match watch_loop's layout.
+            let fd = mon.fds().next().expect("watched pidfd");
+            wake_set.watch(fd);
+            assert_eq!(
+                wake_set.wait(Duration::from_secs(2)),
+                crate::wake::FdWake::Fired
+            );
+            assert_eq!(mon.consume_fired(&[2]), 1);
+        }
+
+        assert!(mon.watched.is_empty());
+        assert_eq!(mon.dead_fired, BTreeSet::from([42u128]));
+
+        // Still listed in registry: kept in dead_fired, no duplicate wake.
+        assert!(!sync_already_exited(&mut mon, &listed));
+        assert_eq!(mon.dead_fired, BTreeSet::from([42u128]));
+
+        // Removed from registry: pruned from dead_fired.
+        assert!(!sync_already_exited(&mut mon, &BTreeMap::new()));
+        assert!(mon.dead_fired.is_empty());
+    }
+
+    #[cfg(any(target_os = "linux", target_os = "macos"))]
+    #[test]
+    fn startup_sync_forwards_already_exited_writer_without_double_firing() {
+        let dead_pid = spawn_exited_pid();
+        let mut mon = ProcessExitMonitor::new().expect("create ProcessExitMonitor");
+        let mut wake_set = crate::wake::FdWakeSet::new();
+        let exit = AtomicBool::new(false);
+        let wakes = AtomicU64::new(0);
+        let callbacks = AtomicU64::new(0);
+        let cb = || {
+            callbacks.fetch_add(1, Ordering::Relaxed);
+        };
+
+        // Writer listed in the initial snapshot has already exited (ESRCH):
+        // startup sync must forward one wake before entering the wait loop.
+        let dead_live = BTreeMap::from([(77u128, dead_pid)]);
+        startup_sync_exit_monitor(&mut mon, &mut wake_set, &dead_live, &exit, &wakes, &cb);
+        assert_eq!(wakes.load(Ordering::Relaxed), 1);
+        assert_eq!(callbacks.load(Ordering::Relaxed), 1);
+        assert_eq!(mon.dead_fired, BTreeSet::from([77u128]));
+
+        // Subsequent sync while still listed does not double-fire, and once the
+        // writer leaves the registry it is pruned cleanly without firing again.
+        assert!(!sync_already_exited(&mut mon, &dead_live));
+        assert_eq!(mon.dead_fired, BTreeSet::from([77u128]));
+        assert!(!sync_already_exited(&mut mon, &BTreeMap::new()));
+        assert!(mon.dead_fired.is_empty());
+
+        // A live writer on startup does not fire a spurious wake.
+        let mut live_mon = ProcessExitMonitor::new().expect("create ProcessExitMonitor");
+        let mut live_wake_set = crate::wake::FdWakeSet::new();
+        let live_wakes = AtomicU64::new(0);
+        let live_callbacks = AtomicU64::new(0);
+        let live_cb = || {
+            live_callbacks.fetch_add(1, Ordering::Relaxed);
+        };
+        let live_map = BTreeMap::from([(88u128, std::process::id() as libc::pid_t)]);
+        startup_sync_exit_monitor(
+            &mut live_mon,
+            &mut live_wake_set,
+            &live_map,
+            &exit,
+            &live_wakes,
+            &live_cb,
+        );
+        assert_eq!(live_wakes.load(Ordering::Relaxed), 0);
+        assert_eq!(live_callbacks.load(Ordering::Relaxed), 0);
+        assert_eq!(live_mon.watched.len(), 1);
+
+        // If shutdown was already signaled, startup sync suppresses on_change.
+        let exited = AtomicBool::new(true);
+        let mut stop_mon = ProcessExitMonitor::new().expect("create ProcessExitMonitor");
+        let mut stop_wake_set = crate::wake::FdWakeSet::new();
+        let stop_wakes = AtomicU64::new(0);
+        let stop_callbacks = AtomicU64::new(0);
+        let stop_cb = || {
+            stop_callbacks.fetch_add(1, Ordering::Relaxed);
+        };
+        startup_sync_exit_monitor(
+            &mut stop_mon,
+            &mut stop_wake_set,
+            &dead_live,
+            &exited,
+            &stop_wakes,
+            &stop_cb,
+        );
+        assert_eq!(stop_wakes.load(Ordering::Relaxed), 0);
+        assert_eq!(stop_callbacks.load(Ordering::Relaxed), 0);
     }
 }

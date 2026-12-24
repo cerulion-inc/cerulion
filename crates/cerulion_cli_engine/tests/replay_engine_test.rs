@@ -15418,6 +15418,51 @@ fn write_stamped_checkpoint_bag(
 
 #[test]
 #[serial]
+fn discovered_state_rings_are_inspectable_but_only_one_can_resume() {
+    let dir = tempfile::tempdir().unwrap();
+    let mid = make_mid_run(&checkpoint_reference(), CP_FIRST_STEP);
+    let mut coverage: StateCoverage =
+        serde_json::from_slice(&checkpoint_coverage(0, Some(CHECKPOINT_NODE_IDX))).unwrap();
+    for rank in [0, 1] {
+        coverage.ring_ranks.insert(format!("r{rank}"), rank);
+        coverage.ranks_discovered.push(rank);
+        let bag = dir.path().join(format!("discovered-{rank}.mcap"));
+        let state = state_records(
+            CHECKPOINT_RUN,
+            CP_FIRST_STEP - 1,
+            CHECKPOINT_NODE_IDX,
+            &anchor_blob(CHECKPOINT_SHAPE, CP_FIRST_STEP),
+        );
+        coverage.records = state.len() as u64;
+        write_checkpoint_bag(
+            &mid,
+            &bag,
+            &state,
+            Some(&serde_json::to_vec(&coverage).unwrap()),
+            None,
+        );
+        let reader = cerulion_bag::BagReader::open(&bag).unwrap();
+        let anchors = cerulion_cli_engine::replay_state::read_bag_anchors(&reader).unwrap();
+        assert_eq!(anchors.node_ranks[CP_NODE], 0);
+        assert_eq!(
+            anchors.blobs_at(CHECKPOINT_RUN, CP_FIRST_STEP - 1)[CP_NODE],
+            anchor_blob(CHECKPOINT_SHAPE, CP_FIRST_STEP)
+        );
+        let result = replay(&bag, checkpoint_factories, None, None);
+        if rank == 0 {
+            let outcome = result.unwrap();
+            assert!(outcome.passed);
+            assert_eq!(outcome.resume.unwrap().first_replay_step, CP_FIRST_STEP);
+        } else {
+            let err = result.unwrap_err();
+            assert_eq!(err.exit_code(), 2);
+            assert!(err.to_string().contains("2 state rings"), "{err}");
+        }
+    }
+}
+
+#[test]
+#[serial]
 fn a_mid_run_bag_resumes_from_its_anchor_and_replays_byte_exact() {
     // THE headline. The recording begins at step 3, so the replay executes
     // steps 3..5 only, and everything it must get right is observable in one
@@ -21073,6 +21118,10 @@ const DECLARED_LITERAL_SHAPE_SITES: &[(&str, &str)] = &[
     ),
     // --- arms that stamp inline, all on `checkpoint_factories` ------------
     (
+        "discovered_state_rings_are_inspectable_but_only_one_can_resume",
+        "the `cp` counter with discovered state rings",
+    ),
+    (
         "a_from_start_bag_that_also_carries_anchors_is_unaffected_by_them",
         "the `cp` counter",
     ),
@@ -26473,6 +26522,53 @@ fn a_free_run_bag_with_ragged_heads_is_not_refused_by_the_head_gate() {
 
 #[test]
 #[serial]
+fn a_flashback_capture_cannot_start_a_late_rank_fresh() {
+    let mut rec = record_uniform(mp_three_source_yaml(), mp_three_source_factories, &[], 3);
+    rec.messages.get_mut("/mp/src_b/out").unwrap().remove(0);
+    let dir = tempfile::tempdir().unwrap();
+    let coverage = cerulion_bagd::RecordCoverage {
+        version: cerulion_bagd::RECORD_COVERAGE_VERSION,
+        window_capture: true,
+        ..Default::default()
+    };
+    for (name, data) in [
+        (
+            "__cerulion/flashback.json",
+            br#"{"seq":7,"anchor":{"embedded":false}}"#.to_vec(),
+        ),
+        (
+            cerulion_bagd::RECORD_COVERAGE_ATTACHMENT,
+            serde_json::to_vec(&coverage).unwrap(),
+        ),
+    ] {
+        let bag = dir.path().join("late-worker.mcap");
+        write_multi_rank_bag_impl(
+            &rec,
+            mp_rank_of,
+            2,
+            MpLayout::PerStepBatches,
+            &bag,
+            |ranks| ranks[1].retain(|r| r.step >= 1),
+            None,
+            Some(ri_free_run_recorder_json()),
+            None,
+            &[],
+            ProducerAttributionFixture::default(),
+            None,
+            &[(name, &data)],
+        );
+        let err = replay(&bag, mp_three_source_factories, None, None).expect_err(name);
+        assert_eq!(err.exit_code(), 2);
+        assert!(
+            err.to_string()
+                .contains("rank 1 of this free-run capture begins at step 1"),
+            "{name}: {err}"
+        );
+    }
+}
+
+#[test]
+#[serial]
 fn a_lockstep_bag_with_ragged_heads_is_still_refused_by_the_head_gate() {
     // The control for the free-run ragged-heads arm above — same bytes, one stamp apart.
     let steps = 3usize;
@@ -31381,9 +31477,7 @@ fn a_one_rank_free_run_resume_without_restored_sync_heads_is_convicted() {
 
 /// [`backlog_reference`]'s relay run WITH the read log captured.
 ///
-/// The kind-6 records are what the planner steers from, so a FREE-RUN pass of
-/// this fixture drives its external topic off the read log rather than off the
-/// recorded-clock window — which is the half a mid-run resume has never met.
+/// The free-run planner uses these read records to steer the external topic.
 fn backlog_reference_with_read_log() -> Recording {
     let per_step: Vec<f64> = (0..CP_STEPS).map(|k| (k * 10 + 1) as f64).collect();
     record_uniform_with_read_log(
@@ -31393,6 +31487,9 @@ fn backlog_reference_with_read_log() -> Recording {
         CP_STEPS,
     )
 }
+
+// Format 7 runs verification through the shared injection queue.
+const BACKLOG_TRACE_FORMAT: u32 = 7;
 
 /// [`write_backlog_bag`] stamped FREE-RUN by the production writer, with no
 /// claimed backlog: the ONE contract under which a mid-run resume and read-log
@@ -31433,179 +31530,147 @@ fn write_free_run_backlog_bag(
         )),
         None,
         None,
-        Some(pre_stamp_recorder_json(
+        Some(recorder_json_at_trace_format(
             replay_engine::CoordinationMode::FreeRun,
+            BACKLOG_TRACE_FORMAT,
         )),
     );
     bag
 }
 
+/// Replay through the real injector and recover the input identities from the
+/// relay's recorded output. Each external payload is `sequence * 10 + 1`.
+fn replay_backlog_reads(bag: &std::path::Path) -> (ReplayOutcome, Vec<u32>) {
+    let out = bag.with_extension("out.mcap");
+    let (outcome, _) = ri_replay_stamped(
+        bag,
+        ext_relay_factories,
+        replay_engine::ReplayPurpose::Verify,
+        None,
+        None,
+        None,
+        RecordHealthReport::Absent,
+        Some(out.clone()),
+    );
+    let outcome = outcome.expect("the replay completes");
+    assert_eq!(outcome.record_out.as_deref(), out.to_str());
+    assert_eq!(
+        outcome.coordination.mode,
+        replay_engine::CoordinationMode::FreeRun
+    );
+    assert!(!outcome.coordination.inferred);
+
+    let frames = drv_record_out_frames(&out);
+    let reads = frames["/xr/relay/out"]
+        .iter()
+        .map(|&(x, _, _)| {
+            let sequence = ((x - 101.0) / 10.0) as u32;
+            assert_eq!(x, f64::from(sequence) * 10.0 + 101.0);
+            sequence
+        })
+        .collect();
+    (outcome, reads)
+}
+
+fn assert_backlog_steered(outcome: &ReplayOutcome) {
+    assert!(
+        outcome.injection_stand_downs.is_empty(),
+        "{:?}",
+        outcome.injection_stand_downs
+    );
+    assert_eq!(outcome.injection_coverage.len(), 1);
+    let coverage = &outcome.injection_coverage[0];
+    assert_eq!((coverage.rank, coverage.topic.as_str()), (0, CP4_EXT_TOPIC));
+    assert!(coverage.uncovered_edges.is_empty(), "{coverage:?}");
+    assert_eq!(coverage.unconsumed_frames, 0, "{coverage:?}");
+    assert!(
+        outcome.injection_anomalies.is_empty(),
+        "{:?}",
+        outcome.injection_anomalies
+    );
+    assert!(outcome.passed, "{:?}", outcome.divergence_classes);
+    assert_eq!((outcome.topics_checked, outcome.topics_passed), (1, 1));
+}
+
 #[test]
 #[serial]
-fn a_resumed_one_rank_free_run_pass_injects_from_the_skipped_prefix() {
-    // SKIP and STEER on ONE pass. A one-worker-rank free-run bag resumes
-    // mid-run, so its external topic carries a service-cursor skip while the
-    // same bag's read log is what drives injection — the two halves
-    // `open_injectors`' `skipped_prefix` doc says cannot meet.
-    //
-    // They DO meet here, and the arm states what each half then does, because
-    // the two answers are different and only one of them is a product claim:
-    //
-    //  * the SKIP is applied, and the first frame this pass serves is the one
-    //    after it (the hand oracle below, byte-exact through the relay);
-    //  * the STEER stands the topic DOWN, MEASURED, with `join_mismatch`. The
-    //    schedule's positional cursor counts this topic's frames from ordinal
-    //    0 while the read log's first record names the frame at the skipped
-    //    prefix, so the planner reads the two as disagreeing about the stream
-    //    and refuses to steer it. `Injector::feed_position`'s seed is therefore
-    //    DEFENSIVE at this head: the arms that read it (`inject_planned`,
-    //    `stage_slot_frames`) are the steered ones, and on this shape they are
-    //    not reached. The seed is still right — both numbers are ordinals of
-    //    the same stream — and the day the planner's own origin moves, the
-    //    stand-down assertion below is the line that says which claim changed.
+fn single_worker_read_cursor_steers_from_start() {
     let dir = tempfile::tempdir().unwrap();
     let rec = backlog_reference_with_read_log();
-    assert!(
-        rec.input_names.is_some(),
-        "precondition: the fixture carries the read log the steering plans from"
+    let bag = dir.path().join("from_start.mcap");
+    write_bag_with_recorder_json(
+        &rec,
+        &bag,
+        recorder_json_at_trace_format(
+            replay_engine::CoordinationMode::FreeRun,
+            BACKLOG_TRACE_FORMAT,
+        ),
     );
+
+    let (outcome, delivered) = replay_backlog_reads(&bag);
+    assert!(outcome.resume.is_none());
+    assert_eq!(delivered, [0, 1, 2, 3, 4, 5]);
+    assert_backlog_steered(&outcome);
+}
+
+#[test]
+#[serial]
+fn single_worker_read_cursor_steers_from_the_skipped_prefix() {
+    let dir = tempfile::tempdir().unwrap();
+    let rec = backlog_reference_with_read_log();
     let anchor_clock = cp_anchor_clock(&rec);
-    let band = pre_anchor_sequences(&rec, CP4_EXT_TOPIC, anchor_clock);
     let cursor = relay_service_cursor(&rec, CP4_EXT_TOPIC, "/xr/relay/out", anchor_clock);
-    let already_read = band.iter().take_while(|s| **s <= cursor).count();
-
-    // THE HAND ORACLE, derived from the crafted bag and never from the engine.
-    //
-    // The read log says the recorded relay had READ through wire sequence
-    // `cursor` on this topic by the anchor; `already_read` frames of the
-    // topic's whole-recording stream sit at or below it, and the resumed pass
-    // must not serve any of them again. So the FIRST frame it may inject is
-    // this topic's whole-recording frame index `already_read` — ONE number
-    // reached two ways, which is the invariant the seed rests on: the read
-    // log's own schedule names that same index as its first due frame (the
-    // relay reads external frame k at step k, and the resumed slice opens at
-    // `CP_FIRST_STEP`), and the skip counts the same stream from the same end.
-    let first_injected_index = already_read;
-    assert!(
-        first_injected_index > 0 && first_injected_index < band.len(),
-        "this arm needs a PARTIALLY read band, or the skip it pins is empty — read \
-         {already_read} of {} (sequences {band:?}, cursor {cursor})",
-        band.len()
-    );
-    assert_eq!(
-        first_injected_index, CP_FIRST_STEP as usize,
-        "the read log and the service cursor must name the SAME first frame, or the \
-         oracle below is two claims rather than one"
-    );
-    // What the relay does with that frame, by hand: it publishes `inp.x + 100`
-    // and the drive's frame k carries `k * 10 + 1`, so the first output frame
-    // of the resumed slice is the relay's read of external frame
-    // `first_injected_index`. Serving the prefix again, or serving a later
-    // frame in its place, moves this value.
-    let first_replayed_out = rec.messages["/xr/relay/out"]
-        .iter()
-        .find(|f| WireHeader::read_from_buf(f).expect("header").timestamp_ns >= anchor_clock)
-        .map(|f| frame_x(f))
-        .expect("the reference run fires after the anchor");
-    assert_eq!(
-        first_replayed_out,
-        (first_injected_index * 10 + 1) as f64 + 100.0,
-        "hand oracle: the resumed slice opens on the relay's read of external frame \
-         {first_injected_index}"
-    );
-
+    assert_eq!(cursor, 2);
+    assert!(pre_anchor_sequences(&rec, CP4_EXT_TOPIC, anchor_clock).starts_with(&[0, 1, 2, 3]));
     let bag = write_free_run_backlog_bag(
         &dir,
-        "free_run_steered_resume.mcap",
+        "resumed.mcap",
         &rec,
         service_table("inp", Some(cursor)),
     );
-    let outcome = replay(&bag, ext_relay_factories, None, None).expect("mid-run replay runs");
 
-    // The contract this pass ran under, so the arm cannot be satisfied by a bag
-    // that quietly took the lockstep path — where no steering is planned at all
-    // and the seam this arm is about does not exist.
-    assert_eq!(
-        outcome.coordination,
-        replay_engine::CoordinationReport {
-            mode: replay_engine::CoordinationMode::FreeRun,
-            inferred: false,
-        }
-    );
-    // …and the rank was JUDGED, not declined wholesale: a rank-level decline
-    // stands every topic down for a reason that has nothing to do with the
-    // skip, which would make the measurement below say nothing.
-    assert_eq!(
-        rederivation_kinds(&outcome),
-        Vec::<(u32, String, String)>::new(),
-        "the rank's tables must be readable, or the stand-down below is the census's"
-    );
-
-    // The SKIP the pass applied is the oracle's, stated on the map so a run
-    // that merely happened to pass cannot satisfy it.
-    let resume = outcome
-        .resume
-        .as_ref()
-        .expect("a mid-run bag reports its resume");
+    let (outcome, delivered) = replay_backlog_reads(&bag);
+    let resume = outcome.resume.as_ref().expect("resumed from a checkpoint");
     assert_eq!(
         resume.pre_anchor_frames_already_read,
-        [(CP4_EXT_TOPIC.to_string(), first_injected_index)]
-            .into_iter()
-            .collect::<BTreeMap<_, _>>(),
-        "the resumed pass must skip exactly the frames the read log says were served"
+        BTreeMap::from([(CP4_EXT_TOPIC.to_string(), 3)])
     );
+    assert_eq!(delivered, [3, 4, 5]);
+    assert_backlog_steered(&outcome);
+}
 
-    // THE MEASUREMENT. Stated on the code and the edge, not merely as "nothing
-    // was steered": the planner refuses THIS topic because its positional
-    // cursor and the read log disagree about where the stream starts, which is
-    // the resume's prefix seen from the one place that was not told about it.
-    let stood_down: Vec<(&str, &str)> = outcome
-        .injection_stand_downs
-        .iter()
-        .map(|sd| (sd.topic.as_str(), sd.code.as_str()))
-        .collect();
-    assert_eq!(
-        stood_down,
-        vec![(CP4_EXT_TOPIC, "join_mismatch")],
-        "a resumed pass's steered plan counts from ordinal 0 while its read log names \
-         frames from the skipped prefix on, so the topic falls back to the \
-         recorded-clock window"
-    );
-    assert!(
-        outcome.injection_coverage.is_empty(),
-        "a stood-down topic is planned for by nothing: {:?}",
-        outcome.injection_coverage
-    );
+#[test]
+#[serial]
+fn single_worker_read_cursor_reports_a_mismatching_logged_identity() {
+    let dir = tempfile::tempdir().unwrap();
+    let rec = backlog_reference_with_read_log();
+    let bag =
+        write_free_run_backlog_bag(&dir, "mismatch.mcap", &rec, service_table("inp", Some(3)));
 
-    // And the SKIP half is right whichever arm drives the injection: the feed
-    // itself starts past the prefix, so the first frame served is the oracle's
-    // and the relay reproduces its recorded output byte-for-byte.
-    assert!(
-        outcome.injection_anomalies.is_empty(),
-        "the frames served must be the ones the recording holds from the prefix on: {:?}",
-        outcome.injection_anomalies
-    );
-    assert!(
-        outcome.passed,
-        "a resumed free-run pass that serves from the skipped prefix replays byte-exact: \
-         {:?} / {:?}",
-        outcome.violations, outcome.trace_divergence
-    );
-    assert!(
-        outcome.trace_divergence.is_none(),
-        "…and mints no fire the recording does not hold: {:?}",
-        outcome.trace_divergence
-    );
-    // ANTI-VACUITY: `passed` is also true of a run that compared nothing.
+    let (outcome, delivered) = replay_backlog_reads(&bag);
+    let resume = outcome.resume.as_ref().expect("resumed from a checkpoint");
     assert_eq!(
-        (outcome.topics_checked, outcome.topics_passed),
-        (1, 1),
-        "the relay's output is the one produced topic, and it must be compared"
+        resume.pre_anchor_frames_already_read,
+        BTreeMap::from([(CP4_EXT_TOPIC.to_string(), 4)])
     );
+    assert_eq!(delivered, [4, 5]);
+    assert!(outcome.injection_coverage.is_empty());
+    assert_eq!(outcome.injection_stand_downs.len(), 1);
+    let refusal = &outcome.injection_stand_downs[0];
     assert_eq!(
-        outcome.ticks_replayed,
-        CP_STEPS - CP_FIRST_STEP as usize,
-        "the resumed slice is the suffix from the anchor on"
+        (refusal.rank, refusal.topic.as_str(), refusal.code.as_str()),
+        (0, CP4_EXT_TOPIC, "join_mismatch")
+    );
+    assert!(refusal.detail.contains("served sequence 3"), "{refusal:?}");
+    assert!(refusal.detail.contains("lands on 4"), "{refusal:?}");
+    assert!(
+        !outcome.passed,
+        "skipping a frame the log reads must fail verification"
+    );
+    let verdict = cerulion_cli_engine::resim_cmd::ResimReport::from_outcome(&outcome);
+    assert_eq!(
+        cerulion_cli_engine::resim_cmd::resim_exit_code(&verdict, true),
+        1
     );
 }
 
@@ -50105,6 +50170,22 @@ fn write_capture_shaped_bag(
     path: &std::path::Path,
     covered_through_ns: u64,
 ) {
+    write_capture_shaped_bag_with(
+        rec,
+        trace,
+        path,
+        replay_engine::CoordinationMode::FreeRun,
+        serde_json::json!({ "anchor": { "resim_covered_through_ns": covered_through_ns } }),
+    );
+}
+
+fn write_capture_shaped_bag_with(
+    rec: &Recording,
+    trace: &[TraceRingRecord],
+    path: &std::path::Path,
+    mode: replay_engine::CoordinationMode,
+    flashback: serde_json::Value,
+) {
     let topics: Vec<TopicSchema> = rec
         .messages
         .keys()
@@ -50161,7 +50242,7 @@ fn write_capture_shaped_bag(
         "application/json",
         0,
         0,
-        &pre_stamp_recorder_json(replay_engine::CoordinationMode::FreeRun),
+        &pre_stamp_recorder_json(mode),
     )
     .unwrap();
     w.write_attachment(
@@ -50169,10 +50250,7 @@ fn write_capture_shaped_bag(
         "application/json",
         0,
         0,
-        &serde_json::to_vec(&serde_json::json!({
-            "anchor": { "resim_covered_through_ns": covered_through_ns }
-        }))
-        .unwrap(),
+        &serde_json::to_vec(&flashback).unwrap(),
     )
     .unwrap();
     w.finalize().unwrap();
@@ -50186,6 +50264,200 @@ fn capture_last_boundary_target(trace: &[TraceRingRecord]) -> u64 {
         .map(|r| r.fire_time_ns)
         .next_back()
         .expect("the trace carries a boundary")
+}
+
+#[test]
+#[serial]
+fn single_worker_capture_verifies_only_through_its_last_proven_step() {
+    use replay_engine::CoordinationMode::{FreeRun, Lockstep};
+
+    const TOPIC: &str = "/partial/source/out";
+    const LEGACY_CUT: &str = "1 step(s) removed from the end of the trace (2 scheduler-trace record(s)): at the close the trace held no next step boundary";
+    let yaml = "name: partial
+prefix: partial
+nodes:
+  - id: source
+    type: quiet_source_node
+    outputs:
+      - name: out
+        schema: geometry_msgs/Vector3
+";
+    let factories = || factories(vec![("source", Box::new(QuietSourceNodeEntry::new()))]);
+    let live = record_uniform_with_read_log(yaml, factories, &[], 6);
+    let tied = record_reference_impl(yaml, factories, &[], &[5, 5, 5, 5, 0], 16, true);
+    let dir = tempfile::tempdir().unwrap();
+    for mode in [Lockstep, FreeRun] {
+        for (case, kept_x, trace_last, verify_last, trailing, expected_exit) in [
+            ("complete", &[1.0, 2.0, 3.0][..], 5, 5, 0, 0),
+            ("boundary", &[1.0, 2.0], 5, 4, 0, 0),
+            ("missing_earlier", &[2.0, 3.0], 5, 4, 1, 1),
+            ("tail_frame", &[1.0, 2.0, 3.0], 5, 4, 1, 0),
+            ("idle_numeric", &[1.0, 2.0, 3.0], 4, 4, 1, 0),
+            ("idle_legacy", &[1.0, 2.0, 3.0], 4, 4, 1, 0),
+            ("idle_zero", &[1.0, 2.0, 3.0], 4, 3, 1, 0),
+            ("idle_null", &[1.0, 2.0, 3.0], 4, 3, 1, 0),
+            ("idle_string", &[1.0, 2.0, 3.0], 4, 3, 1, 0),
+            ("idle_negative", &[1.0, 2.0, 3.0], 4, 3, 1, 0),
+            ("idle_fractional", &[1.0, 2.0, 3.0], 4, 3, 1, 0),
+            ("idle_missing_earlier", &[2.0, 3.0], 4, 4, 1, 1),
+            ("tied", &[1.0, 2.0], 4, 3, 0, 0),
+            ("tied_missing_earlier", &[1.0], 4, 3, 0, 1),
+        ] {
+            let mut rec = if case.starts_with("tied") {
+                tied.clone()
+            } else {
+                live.clone()
+            };
+            let declared_ns = if case.starts_with("tied") {
+                20_000_000
+            } else {
+                (trace_last + 1) * 5_000_000
+            };
+            let mut manifest = serde_json::json!({
+                "anchor": { "resim_covered_through_ns": declared_ns }
+            });
+            match case {
+                "boundary" | "missing_earlier" | "tail_frame" => {
+                    rec.trace
+                        .retain(|r| r.step < 5 || r.record_type == RECORD_TYPE_STEP_BOUNDARY);
+                    let saved = rec.messages.get_mut(TOPIC).unwrap();
+                    if case == "boundary" {
+                        saved.pop().unwrap();
+                    } else if case == "missing_earlier" {
+                        saved.remove(0);
+                    }
+                }
+                case if case.starts_with("idle_") => {
+                    let cut = cerulion_bagd::end_at_last_complete_step(rec.trace);
+                    assert_eq!((cut.steps_cut, cut.cut), (1, 2));
+                    rec.trace = cut.records;
+                    let mut handoff = serde_json::json!({ "trace_end_cut": LEGACY_CUT });
+                    if case != "idle_legacy" {
+                        handoff["trace_end_cut_steps"] = match case {
+                            "idle_numeric" | "idle_missing_earlier" => {
+                                handoff["trace_end_cut"] = serde_json::json!("One step removed.");
+                                serde_json::json!(1)
+                            }
+                            "idle_zero" => serde_json::json!(0),
+                            "idle_null" => serde_json::Value::Null,
+                            "idle_string" => serde_json::json!("1"),
+                            "idle_negative" => serde_json::json!(-1),
+                            "idle_fractional" => serde_json::json!(1.5),
+                            _ => unreachable!(),
+                        };
+                    }
+                    if case == "idle_missing_earlier" {
+                        rec.messages.get_mut(TOPIC).unwrap().remove(0);
+                    }
+                    manifest["handoff"] = handoff;
+                }
+                "tied_missing_earlier" => {
+                    rec.messages.get_mut(TOPIC).unwrap().pop().unwrap();
+                }
+                _ => {}
+            }
+
+            let bag = dir.path().join(format!("{mode:?}-{case}.mcap"));
+            write_capture_shaped_bag_with(&rec, &rec.trace, &bag, mode, manifest);
+            let report = bag.with_extension("json");
+            let (outcome, _) = ri_replay_stamped(
+                &bag,
+                factories,
+                replay_engine::ReplayPurpose::Verify,
+                None,
+                None,
+                Some(report.clone()),
+                RecordHealthReport::Absent,
+                None,
+            );
+            let outcome = outcome.unwrap();
+            let exit = bh_verify_exit(&outcome);
+            let saved_trace = BagReader::open(&bag).unwrap().scheduler_trace().unwrap();
+            let boundaries = saved_trace
+                .iter()
+                .filter(|r| r.record_type == RECORD_TYPE_STEP_BOUNDARY)
+                .map(|r| r.step)
+                .collect::<Vec<_>>();
+            assert_eq!(boundaries, (0..=trace_last).collect::<Vec<_>>());
+            assert_eq!(saved_trace, rec.trace);
+            let saved = ro_frames(&bag, TOPIC);
+            assert_eq!(saved.iter().map(|f| frame_x(f)).collect::<Vec<_>>(), kept_x);
+            assert_eq!(saved, rec.messages[TOPIC]);
+            let covered = outcome.covered_range.as_ref().unwrap();
+            let unverified = (trace_last > verify_last).then_some(trace_last);
+            let report: serde_json::Value =
+                serde_json::from_slice(&std::fs::read(report).unwrap()).unwrap();
+            assert_eq!(
+                report.pointer("/covered_range/unverified_final_step"),
+                unverified.map(serde_json::Value::from).as_ref(),
+            );
+            assert_eq!(
+                (
+                    covered.through_ns,
+                    outcome.rank_execution[0].last_step,
+                    covered.trailing_frames.get(TOPIC).copied().unwrap_or(0),
+                    covered.unverified_final_step,
+                    exit,
+                ),
+                (
+                    (verify_last + 1) * 5_000_000,
+                    Some(verify_last),
+                    trailing,
+                    unverified,
+                    expected_exit
+                ),
+                "{mode:?} {case}"
+            );
+            let verdict = replay_engine::render_verdict(&outcome, &bag);
+            assert_eq!(verdict.contains("was not verified"), unverified.is_some());
+            assert!(outcome.trace_divergence.is_none(), "{mode:?} {case}");
+            if case.ends_with("missing_earlier") && case != "tied_missing_earlier" {
+                assert!(outcome.violations.iter().any(|v| v.topic == TOPIC
+                    && matches!(v.class, ViolationClass::ByteMismatch { index: 0, .. })));
+            }
+        }
+    }
+
+    // The comparison can stop early, but frames inside the original trace
+    // window must still have a real boundary timestamp.
+    let mut invalid_stamp = live.clone();
+    invalid_stamp
+        .trace
+        .retain(|r| r.step < 5 || r.record_type == RECORD_TYPE_STEP_BOUNDARY);
+    let tail = invalid_stamp
+        .messages
+        .get_mut(TOPIC)
+        .unwrap()
+        .last_mut()
+        .unwrap();
+    let mut header = WireHeader::read_from_buf(tail).unwrap();
+    header.timestamp_ns = 27_000_000;
+    header.write_to_buf(tail);
+    let bag = dir.path().join("invalid-stamp.mcap");
+    write_capture_shaped_bag(&invalid_stamp, &invalid_stamp.trace, &bag, 30_000_000);
+    let result = ri_replay(&bag, factories, replay_engine::ReplayPurpose::Verify).0;
+    assert!(
+        matches!(result, Err(ReplayError::RecordingInconsistent { detail })
+        if detail.contains("27000000") && detail.contains("matches NO"))
+    );
+
+    let mut before_first_fire = live;
+    before_first_fire.trace.truncate(1);
+    before_first_fire.messages.get_mut(TOPIC).unwrap().clear();
+    let bag = dir.path().join("boundary-only.mcap");
+    write_capture_shaped_bag(
+        &before_first_fire,
+        &before_first_fire.trace,
+        &bag,
+        5_000_000,
+    );
+    let result = ri_replay(&bag, factories, replay_engine::ReplayPurpose::Verify).0;
+    let error = result.expect_err("there is no proven step to verify");
+    assert!(matches!(
+        error,
+        ReplayError::CaptureNoProvenSteps { step: 0 }
+    ));
+    assert_eq!(error.exit_code(), 2);
 }
 
 /// A CAPTURE CUT BETWEEN AN OUTPUT AND ITS READ RECORD, replayed both ways.
@@ -65473,14 +65745,11 @@ fn a_period_source_the_middle_of_a_block_chain_holds_replays_clean() {
 /// (11, 21, 31, 41) `fusion` fires one set and the re-check holds the rest, so
 /// it publishes `x` 1 to 7 (its fire count) and the sink drains 1 to 5.
 ///
-/// Under a neutral `--resim all` the re-derivation judges the node with the
-/// hold allowed for: no fire-schedule divergence, and the one
-/// `hold_allowed_for` note of code `sync_block_held`. The replay delivers every
-/// topic's frames as recorded, and two replays are byte-identical. The test
-/// asserts neither the read log nor the run's pass: after each live fire that
-/// a hold follows, the burst's align pass pops the next frame into each head
-/// before the re-check holds the next set, and the replay of that fire makes no
-/// such pop, so the replayed read log differs from step 11.
+/// Under both a neutral `--resim all` and `--verify` the re-derivation judges
+/// the node with the hold allowed for: no fire-schedule divergence, no read-log
+/// divergence, `passed == true`, and the one `hold_allowed_for` note of code
+/// `sync_block_held`. The replay reproduces the post-fire refill pops and every
+/// topic's frames as recorded, and two replays are byte-identical.
 #[test]
 #[serial]
 fn a_held_sync_node_is_judged_with_the_hold_allowed_for_under_a_neutral_resim() {
@@ -65511,62 +65780,382 @@ fn a_held_sync_node_is_judged_with_the_hold_allowed_for_under_a_neutral_resim() 
     let dir = tempfile::tempdir().unwrap();
     let bag = dir.path().join("bh_sync.mcap");
     ri_bag_labelled(&rec, &bag, ri_free_run_recorder_json(), false);
-    let resim = || {
-        ri_replay_stamped(
-            &bag,
-            make,
-            replay_engine::ReplayPurpose::Resim,
-            None,
-            None,
-            None,
-            bh_clean_stamp(&rec),
-            None,
-        )
-        .0
-        .expect("the neutral resim runs")
+    for (purpose, label) in [
+        (replay_engine::ReplayPurpose::Resim, "neutral resim"),
+        (replay_engine::ReplayPurpose::Verify, "verify"),
+    ] {
+        let run = || {
+            ri_replay_stamped(
+                &bag,
+                make,
+                purpose,
+                None,
+                None,
+                None,
+                bh_clean_stamp(&rec),
+                None,
+            )
+            .0
+            .expect("the held sync replay runs")
+        };
+        let outcome = run();
+        assert_eq!(bh_violations(&outcome), Vec::<String>::new(), "{label}");
+        assert!(
+            outcome.read_log_divergence.is_none(),
+            "{label}: {:?}",
+            outcome.read_log_divergence
+        );
+        assert_clean_verdict(&outcome, label);
+        assert_eq!(
+            (outcome.topics_checked, outcome.topics_passed),
+            (4, 4),
+            "{label}: every topic's frames, the sink's delivered ones included, are compared and reproduced"
+        );
+        assert_eq!(
+            rederivation_note_rows(&outcome),
+            vec![(
+                "hold_allowed_for".to_string(),
+                "fusion".to_string(),
+                Some("sync_block_held".to_string())
+            )],
+            "{label}"
+        );
+        assert_eq!(
+            outcome.rederivation_notes[0].detail,
+            "node 'fusion' sync alignment: judged with a hold allowed for, since a block input in its \
+             own rank reads a topic the node produces and its pre-fire check can hold an aligned \
+             set's fire with no record in the bag; at a step where the bag shows the slot full an \
+             aligned set left unfired is not convicted, unless every slot that held it there shows a \
+             release with no record before its consumer next reads it, and every other step and every \
+             set the node fired is still judged (report-only; the allowance can only drop a finding, \
+             never invent one)",
+            "{label}"
+        );
+        assert_eq!(
+            serde_json::to_string(&outcome).unwrap(),
+            serde_json::to_string(&run()).unwrap(),
+            "{label}: two replays of one bag are byte-identical"
+        );
+    }
+}
+
+/// A held per-set `Sync` node whose output reads its heads (`SumFusionNode`:
+/// `out.x = a.x + b.x`). Hand-counted oracle over 45 steps (5 ms, default
+/// `drop_oldest` depth 10 on `fusion.a` / `fusion.b`, `block` depth 2 +
+/// `throttle_ms = 50` on `sink.inp`):
+/// - steps 0, 1, 2 fire on seqs 0, 1, 2 (`x` = 1, 2, 3) -> `out.x` = 2, 4, 6;
+/// - step 3 pops seq 3 (`x` = 4) into heads and is held;
+/// - step 11 fires on seq 3 (`out.x` = 8), post-fire refill pops seq 4 (`x` = 5);
+/// - step 21 pushes seq 21 (`x` = 22) leaving seqs 12..21 in the depth-10 queue,
+///   fires on seq 4 (`out.x` = 10), post-fire refill pops seq 12 (`x` = 13);
+/// - step 31 fires on seq 12 (`out.x` = 26), post-fire refill pops seq 22 (`x` = 23);
+/// - step 41 fires on seq 22 (`out.x` = 46), post-fire refill pops seq 32 (`x` = 33).
+/// Without the post-fire refill at step 21, step 22 would evict seq 12 and
+/// diverge from step 31 onward (`28.0`, `48.0`). Both neutral `--resim all`
+/// and `--verify` reproduce every frame and read cleanly, byte-identical twice.
+#[test]
+#[serial]
+fn a_held_sum_fusion_node_replays_its_heads_frame_for_frame() {
+    let yaml = "name: bhsumsync\nprefix: bhss\nnodes:\n\
+         \x20 - id: a_src\n    type: source_node\n    outputs:\n      - name: out\n        schema: geometry_msgs/Vector3\n\
+         \x20 - id: b_src\n    type: source_node\n    outputs:\n      - name: out\n        schema: geometry_msgs/Vector3\n\
+         \x20 - id: fusion\n    type: sum_fusion\n    inputs:\n      - name: a\n        source: a_src/out\n      - name: b\n        source: b_src/out\n    outputs:\n      - name: out\n        schema: geometry_msgs/Vector3\n\
+         \x20 - id: sink\n    type: slow_block_sink_node\n    inputs:\n      - name: inp\n        source: fusion/out\n    outputs:\n      - name: out\n        schema: geometry_msgs/Vector3\n";
+    let make = || {
+        factories(vec![
+            ("a_src", Box::new(SourceNodeEntry::new())),
+            ("b_src", Box::new(SourceNodeEntry::new())),
+            ("fusion", Box::new(SumFusionNodeEntry::new())),
+            ("sink", Box::new(SlowBlockSinkNodeEntry::new())),
+        ])
     };
-    let outcome = resim();
-    assert!(
-        outcome.trace_divergence.is_none(),
-        "{:?}",
-        outcome.trace_divergence
-    );
-    assert!(
-        !outcome
-            .divergence_classes
-            .contains(&replay_engine::DivergenceClass::FireSchedule),
-        "{:?}",
-        outcome.divergence_classes
-    );
-    assert_eq!(bh_violations(&outcome), Vec::<String>::new());
+    let rec = record_uniform_with_read_log(yaml, make, &[], BH_STEPS);
+    let every_step: Vec<f64> = (1..=BH_STEPS as u32).map(f64::from).collect();
+    assert_eq!(bh_xs(&rec, "/bhss/a_src/out"), every_step);
+    assert_eq!(bh_xs(&rec, "/bhss/b_src/out"), every_step);
     assert_eq!(
-        (outcome.topics_checked, outcome.topics_passed),
-        (4, 4),
-        "every topic's frames, the sink's delivered ones included, are compared and reproduced"
+        bh_xs(&rec, "/bhss/fusion/out"),
+        vec![2.0, 4.0, 6.0, 8.0, 10.0, 26.0, 46.0]
     );
     assert_eq!(
-        rederivation_note_rows(&outcome),
-        vec![(
-            "hold_allowed_for".to_string(),
-            "fusion".to_string(),
-            Some("sync_block_held".to_string())
-        )]
+        bh_xs(&rec, "/bhss/sink/out"),
+        vec![2.0, 4.0, 6.0, 8.0, 10.0]
     );
+    assert_eq!(bh_fire_steps(&rec, "fusion"), vec![0, 1, 2, 11, 21, 31, 41]);
+    assert_eq!(bh_fire_steps(&rec, "sink"), vec![0, 10, 20, 30, 40]);
+
+    let dir = tempfile::tempdir().unwrap();
+    let bag = dir.path().join("bh_sum_sync.mcap");
+    ri_bag_labelled(&rec, &bag, ri_free_run_recorder_json(), false);
+    for (purpose, label) in [
+        (replay_engine::ReplayPurpose::Resim, "neutral resim"),
+        (replay_engine::ReplayPurpose::Verify, "verify"),
+    ] {
+        let run = || {
+            ri_replay_stamped(
+                &bag,
+                make,
+                purpose,
+                None,
+                None,
+                None,
+                bh_clean_stamp(&rec),
+                None,
+            )
+            .0
+            .expect("the held sum_fusion replay runs")
+        };
+        let outcome = run();
+        assert_eq!(bh_violations(&outcome), Vec::<String>::new(), "{label}");
+        assert!(
+            outcome.read_log_divergence.is_none(),
+            "{label}: {:?}",
+            outcome.read_log_divergence
+        );
+        assert_clean_verdict(&outcome, label);
+        assert_eq!(
+            (outcome.topics_checked, outcome.topics_passed),
+            (4, 4),
+            "{label}"
+        );
+        assert_eq!(
+            rederivation_note_rows(&outcome),
+            vec![(
+                "hold_allowed_for".to_string(),
+                "fusion".to_string(),
+                Some("sync_block_held".to_string())
+            )],
+            "{label}"
+        );
+        assert_eq!(
+            serde_json::to_string(&outcome).unwrap(),
+            serde_json::to_string(&run()).unwrap(),
+            "{label}: two replays of one bag are byte-identical"
+        );
+    }
+}
+
+/// Control: an unheld per-set `Sync` node (`SumFusionNode` with no `block`
+/// consumer) replays cleanly under both neutral `--resim all` and `--verify`
+/// with no `sync_block_held` note, a clean read log, and byte-identical runs.
+#[test]
+#[serial]
+fn an_unheld_sync_node_replays_clean_without_a_hold_note() {
+    let yaml = "name: bhunheldsync\nprefix: bhsu\nnodes:\n\
+         \x20 - id: a_src\n    type: source_node\n    outputs:\n      - name: out\n        schema: geometry_msgs/Vector3\n\
+         \x20 - id: b_src\n    type: source_node\n    outputs:\n      - name: out\n        schema: geometry_msgs/Vector3\n\
+         \x20 - id: fusion\n    type: sum_fusion\n    inputs:\n      - name: a\n        source: a_src/out\n      - name: b\n        source: b_src/out\n    outputs:\n      - name: out\n        schema: geometry_msgs/Vector3\n";
+    let make = || {
+        factories(vec![
+            ("a_src", Box::new(SourceNodeEntry::new())),
+            ("b_src", Box::new(SourceNodeEntry::new())),
+            ("fusion", Box::new(SumFusionNodeEntry::new())),
+        ])
+    };
+    let rec = record_uniform_with_read_log(yaml, make, &[], BH_STEPS);
+    let every_step: Vec<f64> = (1..=BH_STEPS as u32).map(f64::from).collect();
+    let doubled: Vec<f64> = (1..=BH_STEPS as u32).map(|k| f64::from(k * 2)).collect();
+    assert_eq!(bh_xs(&rec, "/bhsu/a_src/out"), every_step);
+    assert_eq!(bh_xs(&rec, "/bhsu/b_src/out"), every_step);
+    assert_eq!(bh_xs(&rec, "/bhsu/fusion/out"), doubled);
     assert_eq!(
-        outcome.rederivation_notes[0].detail,
-        "node 'fusion' sync alignment: judged with a hold allowed for, since a block input in its \
-         own rank reads a topic the node produces and its pre-fire check can hold an aligned \
-         set's fire with no record in the bag; at a step where the bag shows the slot full an \
-         aligned set left unfired is not convicted, unless every slot that held it there shows a \
-         release with no record before its consumer next reads it, and every other step and every \
-         set the node fired is still judged (report-only; the allowance can only drop a finding, \
-         never invent one)"
+        bh_fire_steps(&rec, "fusion"),
+        (0..BH_STEPS as u64).collect::<Vec<_>>()
     );
+
+    let dir = tempfile::tempdir().unwrap();
+    let bag = dir.path().join("bh_unheld_sync.mcap");
+    ri_bag_labelled(&rec, &bag, ri_free_run_recorder_json(), false);
+    for (purpose, label) in [
+        (replay_engine::ReplayPurpose::Resim, "neutral resim"),
+        (replay_engine::ReplayPurpose::Verify, "verify"),
+    ] {
+        let run = || {
+            ri_replay_stamped(
+                &bag,
+                make,
+                purpose,
+                None,
+                None,
+                None,
+                bh_clean_stamp(&rec),
+                None,
+            )
+            .0
+            .expect("the unheld sync replay runs")
+        };
+        let outcome = run();
+        assert_eq!(bh_violations(&outcome), Vec::<String>::new(), "{label}");
+        assert!(
+            outcome.read_log_divergence.is_none(),
+            "{label}: {:?}",
+            outcome.read_log_divergence
+        );
+        assert_clean_verdict(&outcome, label);
+        assert_eq!(
+            (outcome.topics_checked, outcome.topics_passed),
+            (3, 3),
+            "{label}"
+        );
+        assert_eq!(
+            rederivation_note_rows(&outcome),
+            Vec::<(String, String, Option<String>)>::new(),
+            "{label}: unheld Sync node must carry no hold note"
+        );
+        assert_eq!(
+            serde_json::to_string(&outcome).unwrap(),
+            serde_json::to_string(&run()).unwrap(),
+            "{label}: two replays of one bag are byte-identical"
+        );
+    }
+}
+
+/// Per-set `Sync` node whose non-trigger context input is declared before its
+/// depth-1 trigger inputs (`ctx`, `a`, `b`): while `ctx` is empty, a scheduled
+/// tick stops at `ctx` before reading `a` or `b`, leaving both heads unread in
+/// their frozen slots.
+#[cerulion_node(sync_window_ms = 50)]
+#[derive(Default)]
+struct LateContextSumFusionNode {
+    #[input]
+    ctx: Vector3,
+    #[input(trigger, depth = 1)]
+    a: Vector3,
+    #[input(trigger, depth = 1)]
+    b: Vector3,
+    #[output]
+    out: Vector3,
+}
+
+#[cerulion_node_impl]
+impl LateContextSumFusionNode {
+    fn tick(&mut self) -> Result<(), NodeError> {
+        self.out.x = self.ctx.x * 1000.0 + self.a.x + self.b.x;
+        Ok(())
+    }
+}
+
+/// Depth-1 `block` consumer throttled to 50 ms (one drain per 10 steps at 5 ms).
+#[cerulion_node(throttle_ms = 50)]
+#[derive(Default)]
+struct SlowBlockDepth1SinkNode {
+    #[input(trigger, backpressure = block, depth = 1)]
+    inp: Vector3,
+    #[output]
+    out: Vector3,
+}
+
+#[cerulion_node_impl]
+impl SlowBlockDepth1SinkNode {
+    fn tick(&mut self) -> Result<(), NodeError> {
+        self.out.x = self.inp.x;
+        Ok(())
+    }
+}
+
+/// Regression: a held per-set `Sync` node whose non-trigger context input
+/// arrives one step late (`ctx` absent at step 0, arrives at step 1) with
+/// depth-1 `drop_oldest` trigger queues and a depth-1 `block` sink.
+/// Hand-counted oracle over 25 steps (5 ms):
+/// - step 0: sources publish `1.0`; `fusion` freezes pair `(1.0, 1.0)` and
+///   returns early on empty `ctx` (publishes nothing; heads stay unread);
+/// - step 1: sources publish `2.0`, `ctx` publishes `9.0`; `fusion` serves the
+///   re-offered `(1.0, 1.0)` -> `9002.0`, fills depth-1 `sink`, and live
+///   refills `(2.0, 2.0)` before the `block` check holds the burst; then `sink`
+///   drains `9002.0` at level 2 and starts its 50 ms throttle window;
+/// - step 2: sources publish `3.0` into the depth-1 queues; `fusion` serves the
+///   frozen `(2.0, 2.0)` -> `9004.0`, fills `sink`, and live refills
+///   `(3.0, 3.0)` (without step 1's trailing refill, step 2 would evict
+///   `(2.0, 2.0)` and emit `9006.0` instead of `9004.0`);
+/// - step 11: `sink` drains `9004.0`;
+/// - step 12: sources publish `13.0`; `fusion` serves `(3.0, 3.0)` -> `9006.0`,
+///   refills `(13.0, 13.0)`;
+/// - step 21: `sink` drains `9006.0`;
+/// - step 22: sources publish `23.0`; `fusion` serves `(13.0, 13.0)` ->
+///   `9026.0`, refills `(23.0, 23.0)`.
+/// Both neutral `--resim all` and `--verify` reproduce every frame and read
+/// cleanly, byte-identical over two runs.
+#[test]
+#[serial]
+fn a_held_sync_node_with_late_context_replays_its_refilled_heads_clean() {
+    const STEPS: usize = 25;
+    const CTX_TOPIC: &str = "/bhsc/ctx";
+    let yaml = "name: bhsynclatectx\nprefix: bhsc\nnodes:\n\
+         \x20 - id: a_src\n    type: source_node\n    outputs:\n      - name: out\n        schema: geometry_msgs/Vector3\n\
+         \x20 - id: b_src\n    type: source_node\n    outputs:\n      - name: out\n        schema: geometry_msgs/Vector3\n\
+         \x20 - id: fusion\n    type: late_context_sum_fusion_node\n    inputs:\n      - name: ctx\n        source: /bhsc/ctx\n      - name: a\n        source: a_src/out\n      - name: b\n        source: b_src/out\n    outputs:\n      - name: out\n        schema: geometry_msgs/Vector3\n\
+         \x20 - id: sink\n    type: slow_block_depth1_sink_node\n    inputs:\n      - name: inp\n        source: fusion/out\n    outputs:\n      - name: out\n        schema: geometry_msgs/Vector3\n";
+    let make = || {
+        factories(vec![
+            ("a_src", Box::new(SourceNodeEntry::new())),
+            ("b_src", Box::new(SourceNodeEntry::new())),
+            ("fusion", Box::new(LateContextSumFusionNodeEntry::new())),
+            ("sink", Box::new(SlowBlockDepth1SinkNodeEntry::new())),
+        ])
+    };
+    let ctx_drive = ExternalDrive {
+        topic: CTX_TOPIC.to_string(),
+        per_step: (0..STEPS)
+            .map(|k| if k == 1 { vec![9.0] } else { vec![] })
+            .collect(),
+    };
+    let rec = record_uniform_with_read_log(yaml, make, &[ctx_drive], STEPS);
+    let every_step: Vec<f64> = (1..=STEPS as u32).map(f64::from).collect();
+    assert_eq!(bh_xs(&rec, "/bhsc/a_src/out"), every_step);
+    assert_eq!(bh_xs(&rec, "/bhsc/b_src/out"), every_step);
     assert_eq!(
-        serde_json::to_string(&outcome).unwrap(),
-        serde_json::to_string(&resim()).unwrap(),
-        "two replays of one bag are byte-identical"
+        bh_xs(&rec, "/bhsc/fusion/out"),
+        vec![9002.0, 9004.0, 9006.0, 9026.0]
     );
+    assert_eq!(bh_xs(&rec, "/bhsc/sink/out"), vec![9002.0, 9004.0, 9006.0]);
+    assert_eq!(bh_fire_steps(&rec, "fusion"), vec![0, 1, 2, 12, 22]);
+    assert_eq!(bh_fire_steps(&rec, "sink"), vec![1, 11, 21]);
+
+    let dir = tempfile::tempdir().unwrap();
+    let bag = dir.path().join("bh_sync_late_ctx.mcap");
+    ri_bag_labelled(&rec, &bag, ri_free_run_recorder_json(), false);
+    for (purpose, label) in [
+        (replay_engine::ReplayPurpose::Resim, "neutral resim"),
+        (replay_engine::ReplayPurpose::Verify, "verify"),
+    ] {
+        let run = || {
+            ri_replay_stamped(
+                &bag,
+                make,
+                purpose,
+                None,
+                None,
+                None,
+                bh_clean_stamp(&rec),
+                None,
+            )
+            .0
+            .expect("the late-context held sync replay runs")
+        };
+        let outcome = run();
+        assert_eq!(bh_violations(&outcome), Vec::<String>::new(), "{label}");
+        assert!(
+            outcome.read_log_divergence.is_none(),
+            "{label}: {:?}",
+            outcome.read_log_divergence
+        );
+        assert_clean_verdict(&outcome, label);
+        assert_eq!(
+            (outcome.topics_checked, outcome.topics_passed),
+            (4, 4),
+            "{label}"
+        );
+        assert_eq!(
+            rederivation_note_rows(&outcome),
+            vec![("carried_heads".to_string(), "fusion".to_string(), None)],
+            "{label}"
+        );
+        assert_eq!(
+            serde_json::to_string(&outcome).unwrap(),
+            serde_json::to_string(&run()).unwrap(),
+            "{label}: two replays of one bag are byte-identical"
+        );
+    }
 }
 
 /// Assert a held `period_ms` source replays clean: no data violation, no

@@ -42,7 +42,7 @@ path = "src/main.rs"
 # `[workspace.dependencies]` (see lib/cerulion_viz/Cargo.toml on cross-workspace
 # path-dep inheritance).
 cerulion_core = { path = "../../../cerulion_core" }
-cerulion_hygiene = { path = "../../../cerulion_hygiene", version = "=2.1.0" }
+cerulion_hygiene = { path = "../../../cerulion_hygiene", version = "=2.2.0" }
 cerulion_viz = { path = "../../lib/cerulion_viz" }
 # `attach_remote` DEMANDS a remote topic's shared mirror from the
 # one-per-computer `cerulion-netd` daemon (over its UDS control seam) instead of
@@ -103,6 +103,9 @@ test-helpers = []
 # One of them busy-spins the daemon's frame-drain thread for a caller-supplied
 # span, which must not be reachable from a crate that merely links this lib.
 cerulion_vizd = { path = ".", features = ["test-helpers"] }
+# The viz worker's park seam (`VizControl::park_worker_for_test`), so a test can
+# fill the worker queue deterministically.
+cerulion_viz = { path = "../../lib/cerulion_viz", features = ["test-helpers"] }
 # A log-level pin for the incumbent-fallback warn on the remote-attach
 # path (`seed_and_resolve_schema`). `no-env-filter` so the capture sees this
 # crate's own target. Already resolved at 0.2.6 in the workspace lockfile

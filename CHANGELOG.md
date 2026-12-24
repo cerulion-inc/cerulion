@@ -7,6 +7,33 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ## [Unreleased]
 
+### Added
+- `cerulion` Python package (`0.1.0`, unreleased; versioned separately from the CLI): packaging and wheel builds for Python 3.10 through 3.14 on Linux `x86_64`, Linux `aarch64`, and macOS `arm64` (`cp311-abi3` for Python 3.11 through 3.14, a separate non-`abi3` `cp310` wheel for Python 3.10, and a pure-Python `py3-none-any` wheel with `cerulion.rcp` and `cerulion.so101`). Not yet published to PyPI.
+
+### Fixed
+
+- ROS 2 system topics such as `/parameter_events`, `/rosout` and `/bond` now allow 32 subscribers instead of 8. This covers 18 message types, each with a message size limit:
+  - 4 MiB: `rcl_interfaces/ParameterEvent`, `Parameter`, `ParameterValue`, `ParameterEventDescriptors`; `nav_msgs/Goals`, `Trajectory`
+  - 1 MiB: `rcl_interfaces/Log`
+  - 256 KiB: `rcl_interfaces/ParameterDescriptor`, `ListParametersResult`
+  - 16 KiB: `rcl_interfaces/LoggerLevel`, `SetLoggerLevelsResult`, `SetParametersResult`; `lifecycle_msgs/TransitionEvent`, `TransitionDescription`, `State`, `Transition`; `bond/Status`; `geometry_msgs/VelocityWithCovarianceStamped`
+- When a publisher or subscription can't be created, ROS now gets the real reason. Most of these messages name the topic, and when slots run out they include the slot limit. On Humble and Jazzy, the C++ exception for a subscription that finds no free slot still says `invalid allocator`; the reason is printed on stderr.
+- A message over its topic's size limit now returns an error that names the topic, type, size and limit, and says how to raise the limit. Before, this was only logged, without the limit.
+- Studio's live viewer shows messages from programs built with Cerulion 2.1.0 as well as 2.2.0. Before, topics from 2.1.0 programs such as sensor_msgs/Imu stayed empty.
+
+### Changed
+
+- The 18 types above used to accept messages up to 128 MiB. Larger messages than the new limits are now refused until you set `CERULION_RMW_SLICE_CEILING` for that type in the publishing process. Messages that fit still go through.
+- With `CERULION_RMW_SLICE_CEILING` set to 16 MiB or less for one of these types, a late-joining transient-local subscriber gets up to 12 past messages, where 2.2.0 gave up to 16. Without it, that number stays at 12.
+- **Upgrading from 2.2.0:** if a 2.2.0 process creates one of these topics first, it stays at 8 subscribers until every process using it has stopped, so start an updated process first. If you set `CERULION_RMW_SLICE_CEILING` for one of these types, stop every 2.2.0 process before you start updated ones, because a 2.2.0 process with that setting may not be able to join.
+
+### Known limits
+
+- A service still takes at most 16 clients.
+- All the nodes in one process share its address space. Where that is limited to 512 GiB, as on 64-bit Raspberry Pi OS on a Pi 3 or Pi 4, a simulated test worked up to 14 nodes in one process. Past that, nodes start, but some don't receive every message and no error names the affected topics. Running nodes in separate processes avoids this.
+
+## [2.2.0] - 2026-12-21
+
 ### Migration
 
 The schema hash now covers every nested type (hash recipe 4, see Changed). Every process that exchanges a changed type must run this release together.
@@ -45,6 +72,7 @@ The schema hash now covers every nested type (hash recipe 4, see Changed). Every
 - A `--report` `rederivation_notes` entry can carry a new kind, `block_event_not_reproduced`, with the consumer node as its subject and no code, and a `stand_down` entry whose subject is a topic can carry the code `outside_writer_counted`, `frames_lost_at_record`, `credit_unknown_at_anchor` or `consumer_stopped`. In `cerulion_cli_engine`, `replay_engine::RederivationNoteKind` gains `BlockEventNotReproduced`, so a `match` over it without a wildcard arm needs an edit; `replay_rederive::NodeDecl` gains `held_across_ranks: bool`, so a struct literal names it (`held_across_ranks: false` for a node whose topics no `block` input in another rank reads); and `replay_rederive::BlockEdgeObservation` drops `producer_node`, so a struct literal drops that field.
 
 ### Fixed
+- `tools/scripts/install.sh` now removes existing `/usr/local/bin` links directly belonging to the install when the shared-bin safety check fails on an upgrade or reinstall (even when `~/.local/bin` is on `PATH`, while leaving unrelated files, indirect selector links, and links inside an unsafe shared bin directory untouched with a warning) and reports the removal in the warning; ignores inherited `CERULION_SELF_TEST_REACH_ROOT` values outside `--self-test` so an environment variable cannot shorten the safety walk; checks the parent directories of a symlinked program's resolved target in `system_link_safe`; and recovers and normalizes the physical target path during `--uninstall` through a symlinked install path even when the resolved install directory has already been deleted.
 - A `--raw-ffi` node that commits a second frame on one output in a single fire on a `block` topic is refused at the host commit site (`HostContext::commit_output` and `HostContext::submit_spill`) with an error naming the producer node, output, topic and `block` consumer, and the frame is not sent. Before, the second frame was sent past the consumer's `depth`, silently evicting an unread frame and inflating the `block` credit word. Outputs with no `block` consumer are unaffected, and so are commits a node makes outside a fire, in its init or shutdown call. Re-executing a recording in which such a node sent two frames in one fire refuses the second one too, so `cerulion bag play --resim all --verify` reports a divergence on that topic; record the run again with the current build.
 - `cerulion bag play --resim` refuses by name before step 1 (exit 2) any mid-run recording (lockstep or free-run, with or without `--verify`, including 2.0.0 captures stamped `anchor.resimmable: true`) whose recorded frames on a re-executed single-writer topic begin after an earlier frame that the resumed trace reads, instead of seeding the publisher's wire sequence from a later frame and reporting spurious read and frame divergences; sparse publishers leaving resumed ticks unwritten and unread external (driver) topics are not falsely refused. Under `--verify`, a `read_identity_frame_missing` refusal whose missing sequence precedes the writer's earliest held sequence in recorded order (wrap-aware across `u32::MAX`) now reports that the bag's frames begin at that later sequence rather than blaming recorder loss (the `--report` code stays `read_identity_frame_missing`, and mid-window loss keeps the recorder-lost wording). In `cerulion_core::state_restore`, `RestoreRefusal` gains `FramesBeginAfterResume` (so an exhaustive `match` without a wildcard arm needs an edit) and `check_first_frame_covers_resume` and `wire_sequence_precedes` are new; in `cerulion_cli_engine::replay_feed`, `FeedRefusalReason::FrameMissing` changes from a unit variant to `FrameMissing { first_held: Option<u32> }`.
 - `cerulion bag play --resim all --verify` now feeds and verifies per-set `Sync` trigger inputs by recorded read identity instead of refusing before step 0 with `read_identity_ungateable_stage`. The matcher's probe, peek, discard, and post-fire refill passes consult the read gate and its private feed so each peek and refill pops its recorded frame and settles its wire sequence.

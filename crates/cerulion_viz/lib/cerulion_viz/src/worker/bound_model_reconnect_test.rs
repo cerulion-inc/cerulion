@@ -1,5 +1,6 @@
 // SPDX-License-Identifier: AGPL-3.0-only
 use super::*;
+use crate::sink::dispatch_frame;
 use crate::skeleton::{Skeleton, UrdfConfig};
 use std::path::PathBuf;
 
@@ -41,10 +42,11 @@ fn verify_idle_reconnect(seed_joint_frame: bool) {
         .install_bound_model(&rec, "exact", Skeleton::try_load(&path, &config()).unwrap())
         .unwrap();
     let (walker, hash) = lowstate_walker();
+    let viz_walker = VizWalker::with_recipe3_table(walker.clone(), Recipe3Table::default());
     if seed_joint_frame {
         process_batch(
             &rec,
-            &walker,
+            &viz_walker,
             &mut state,
             vec![InputFrames {
                 name: "exact".into(),
@@ -87,7 +89,7 @@ fn verify_idle_reconnect(seed_joint_frame: bool) {
     for expected_rows in [1, 0] {
         super::handle_message(
             &rec,
-            &walker,
+            &viz_walker,
             &mut state,
             &hooks,
             &counters,
@@ -197,7 +199,7 @@ fn one_worker_batch_submits_latest_valid_pose_and_preserves_unrelated_plots() {
     frames.push(lowstate_frame(hash, 100, f32::NAN));
     process_batch(
         &rec,
-        &walker,
+        &VizWalker::with_recipe3_table(walker.clone(), Recipe3Table::default()),
         &mut state,
         vec![
             InputFrames {
@@ -459,7 +461,7 @@ fn worker_panic_discards_pending_pose_and_recovers_on_fresh_input() {
     let counters = Arc::new(VizWorkerCounters::default());
     run(
         rec.clone(),
-        walker,
+        VizWalker::with_recipe3_table(walker, Recipe3Table::default()),
         state,
         rx,
         counters.clone(),
@@ -510,7 +512,7 @@ fn clean_shutdown_delivers_a_pose_retained_after_the_last_batch() {
     drop(tx);
     run(
         rec.clone(),
-        walker,
+        VizWalker::with_recipe3_table(walker, Recipe3Table::default()),
         state,
         rx,
         Arc::new(VizWorkerCounters::default()),

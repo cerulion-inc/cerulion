@@ -473,6 +473,10 @@ async fn shared_endpoint_outbound_saturation_does_not_delay_estop_delivery() {
     )
     .await
     .expect("inbound e-stop delivered during outbound saturation");
+    eprintln!(
+        "estop_outbound_saturation: estop_delay_us={}",
+        started.elapsed().as_micros()
+    );
     assert!(started.elapsed() < ESTOP_CEILING);
     assert_eq!(engaged["engaged"], true);
     assert_eq!(
@@ -488,6 +492,9 @@ async fn shared_endpoint_outbound_saturation_does_not_delay_estop_delivery() {
     verify_chain(&receipts).unwrap();
     staller.abort();
     let _ = staller.await;
+    // Each close duration goes to this test's own output, so any run, a CI run
+    // included, shows where its teardown spent its time.
+    let closing = Instant::now();
     tokio::task::spawn_blocking(move || {
         drop(service);
         for worker in workers {
@@ -496,8 +503,17 @@ async fn shared_endpoint_outbound_saturation_does_not_delay_estop_delivery() {
     })
     .await
     .unwrap();
+    let drop_service_us = closing.elapsed().as_micros();
+    eprintln!("estop_outbound_saturation: drop_service_us={drop_service_us}");
+    let close_robot = Instant::now();
     common::bounded("shared endpoint close", robot.close()).await;
+    let close_robot_us = close_robot.elapsed().as_micros();
+    eprintln!("estop_outbound_saturation: close_robot_us={close_robot_us}");
+    let close_client = Instant::now();
     common::bounded("e-stop client close", estop_client.close()).await;
+    let close_client_us = close_client.elapsed().as_micros();
+    let close_ms = closing.elapsed().as_millis();
+    eprintln!("estop_outbound_saturation: close_client_us={close_client_us} close_ms={close_ms}");
 }
 
 /// Run an ops client closure on an OS thread (not tokio's blocking pool) so the
@@ -540,9 +556,35 @@ async fn wait_app_close_reason(
     conn: &cerulion_link::Connection,
     budget: Duration,
 ) -> Option<Vec<u8>> {
+    wait_app_close_reason_in_wave(conn, budget, None).await
+}
+
+/// Inner helper for `wait_app_close_reason` that reports the wave index (or
+/// `none`) and elapsed time to stderr when the wait returns `None`.
+async fn wait_app_close_reason_in_wave(
+    conn: &cerulion_link::Connection,
+    budget: Duration,
+    wave: Option<usize>,
+) -> Option<Vec<u8>> {
+    let start = Instant::now();
     match tokio::time::timeout(budget, conn.closed()).await {
         Ok(cerulion_link::ConnectionError::ApplicationClosed(close)) => Some(close.reason.to_vec()),
-        Ok(_) | Err(_) => None,
+        Ok(err) => {
+            let elapsed = start.elapsed();
+            let wave = wave.map_or_else(|| "none".to_string(), |idx| idx.to_string());
+            eprintln!(
+                "wait_app_close_reason: non-application close {err:?} after {elapsed:?} (budget {budget:?}, wave {wave})"
+            );
+            None
+        }
+        Err(_) => {
+            let elapsed = start.elapsed();
+            let wave = wave.map_or_else(|| "none".to_string(), |idx| idx.to_string());
+            eprintln!(
+                "wait_app_close_reason: timeout after {elapsed:?} waiting {budget:?} for close (wave {wave})"
+            );
+            None
+        }
     }
 }
 
@@ -1016,12 +1058,14 @@ async fn bootstrap_first_frame_deadline_closes_one_byte_staller_and_frees_permit
             while let Some(res) = tasks.join_next().await {
                 wave.push(res.expect("wave task"));
             }
-            for (conn, _) in &wave {
-                let reason = wait_app_close_reason(conn, Duration::from_secs(3)).await;
+            for (wave_idx, (conn, _)) in wave.iter().enumerate() {
+                let reason =
+                    wait_app_close_reason_in_wave(conn, Duration::from_secs(3), Some(wave_idx))
+                        .await;
                 assert_eq!(
                     reason.as_deref(),
                     Some(b"ops bootstrap first-frame deadline".as_slice()),
-                    "every 1-byte staller must close on the short first-frame deadline"
+                    "every 1-byte staller must close on the short first-frame deadline (wave {wave_idx}, reason {reason:?})"
                 );
             }
             drop(wave);
