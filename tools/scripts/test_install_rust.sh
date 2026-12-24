@@ -24,7 +24,7 @@ fi
 
 tools=$work/tools
 mkdir -p "$tools"
-for utility in awk grep sed mktemp rm chmod cp cat cmp dirname mkdir ln readlink sleep; do
+for utility in awk grep sed mktemp rm chmod cp cat cmp dirname mkdir mv ln readlink sleep; do
     ln -s "$(command -v "$utility")" "$tools/$utility"
 done
 # A hand-written rustup. Toolchains are files under RUSTUP_HOME holding the
@@ -103,6 +103,8 @@ case "$1" in
         else
             [ "$*" = 'default stable' ] || unexpected "$@"
             [ -f "$toolchains/stable" ] || exit 1
+            # Runs the hook, then fails as a rustup that cannot save does.
+            if [ -n "${FIXTURE_DEFAULT_HOOK:-}" ]; then sh "$FIXTURE_DEFAULT_HOOK"; exit 1; fi
             fixture_settings=$( { grep -v '^default_toolchain = ' "$settings" 2>/dev/null || :; } )
             {
                 [ -z "$fixture_settings" ] || printf '%s\n' "$fixture_settings"
@@ -688,6 +690,210 @@ for proxy in rustup rustc; do
 done
 rm -rf "$CARGO_HOME" "$RUSTUP_HOME"
 mkdir -p "$CARGO_HOME" "$RUSTUP_HOME"
+
+# Another program can create a proxy path after the helper saw it absent, or
+# replace a link the helper made. The helper removes only its own links, so
+# whatever that program put there stays. The cases below count their failures,
+# so that one run reports all of them.
+race_failures=0
+race_fail() {
+    printf 'error: %s: %s\n' "$race_label" "$1" >&2
+    race_failures=$((race_failures + 1))
+}
+race_tools=$work/race-tools
+race_rustup_bin=$work/race-rustup-bin
+mkdir -p "$race_tools" "$race_rustup_bin"
+cp "$work/rustup-fixture" "$race_rustup_bin/rustup"
+# Puts a foreign file, link or directory at RACE_PATH, once, in place of
+# whatever is there. A twin is a link with the same target as the one it
+# replaces; both exist until the rename, so their inodes differ.
+cat > "$work/race-foreign" <<'EOF'
+#!/bin/sh
+set -eu
+PATH=$RACE_REAL_BIN
+[ ! -e "$RACE_CASE/fired" ] || exit 0
+: > "$RACE_CASE/fired"
+case "$RACE_KIND" in
+    file) printf '%s\n' 'foreign file' > "$RACE_CASE/foreign" ;;
+    link) ln -s "$RACE_CASE/foreign-target" "$RACE_CASE/foreign" ;;
+    twin)
+        readlink "$RACE_PATH" > "$RACE_CASE/twin-target"
+        ln -s "$(cat "$RACE_CASE/twin-target")" "$RACE_CASE/foreign"
+        ;;
+    directory) mkdir "$RACE_PATH"; exit 0 ;;
+    directory-link)
+        mkdir "$RACE_CASE/foreign-target"
+        ln -s "$RACE_CASE/foreign-target" "$RACE_CASE/foreign"
+        ;;
+esac
+mv -f "$RACE_CASE/foreign" "$RACE_PATH"
+EOF
+# Stands in for both ln and rm, and acts only on a command whose last argument
+# is RACE_PATH: `before` runs race-foreign ahead of the real tool, `signal`
+# sends TERM to the helper, whose PID its lock holds, after a real ln. The
+# real tool runs without the stand-ins on its PATH, since an rm that is itself
+# a wrapper would find them there and loop.
+cat > "$race_tools/ln" <<'EOF'
+#!/bin/sh
+set -eu
+tool=${0##*/}
+PATH=$RACE_REAL_BIN
+for last do :; done
+if [ "$last" != "$RACE_PATH" ]; then exec "$tool" "$@"; fi
+case "$RACE_MODE:$tool" in
+    before:*) sh "$RACE_FOREIGN" ;;
+    signal:ln)
+        ln "$@"
+        : > "$RACE_CASE/fired"
+        kill -TERM "$(cat "$CARGO_HOME/.cerulion-cargo-setup.lock")"
+        exit 0
+        ;;
+esac
+exec "$tool" "$@"
+EOF
+chmod +x "$race_tools/ln"
+cp "$race_tools/ln" "$race_tools/rm"
+RACE_REAL_BIN=$tools RACE_FOREIGN=$work/race-foreign
+RACE_CASE='' RACE_PATH='' RACE_KIND='' RACE_MODE=''
+export RACE_REAL_BIN RACE_FOREIGN RACE_CASE RACE_PATH RACE_KIND RACE_MODE
+# Starts case $1, which acts on proxy $2, with empty Rust homes.
+race_case() {
+    race_label=$1
+    RACE_CASE="$work/race/$1"
+    race_cargo=$RACE_CASE/cargo race_rustup=$RACE_CASE/rustup
+    mkdir -p "$race_cargo" "$race_rustup"
+    RACE_PATH=$race_cargo/bin/$2 RACE_KIND='' RACE_MODE=''
+}
+# Runs the helper with the directories $1 ahead of the plain utilities.
+race_run() {
+    if PATH="$1:$tools" CARGO_HOME="$race_cargo" RUSTUP_HOME="$race_rustup" \
+        sh "$script_dir/install_rust.sh" > "$RACE_CASE/log" 2>&1; then
+        race_status=0
+    else
+        race_status=$?
+    fi
+}
+race_expect_status() {
+    [ "$race_status" -eq "$1" ] || race_fail "the helper exited $race_status, not $1"
+}
+race_expect_fired() {
+    [ -e "$RACE_CASE/fired" ] || race_fail 'the case never reached its race'
+}
+race_expect_foreign() {
+    case "$RACE_KIND" in
+        file)
+            [ ! -L "$RACE_PATH" ] && [ -f "$RACE_PATH" ] && [ "$(cat "$RACE_PATH")" = 'foreign file' ] ||
+                race_fail "the foreign file at bin/${RACE_PATH##*/} was removed or changed"
+            ;;
+        link | directory-link)
+            [ -L "$RACE_PATH" ] && [ "$(readlink "$RACE_PATH")" = "$RACE_CASE/foreign-target" ] ||
+                race_fail "the foreign link at bin/${RACE_PATH##*/} was removed or changed"
+            ;;
+        twin)
+            [ -L "$RACE_PATH" ] && [ "$(readlink "$RACE_PATH")" = "$(cat "$RACE_CASE/twin-target")" ] ||
+                race_fail "the foreign link at bin/${RACE_PATH##*/} was removed or changed"
+            ;;
+        directory)
+            [ ! -L "$RACE_PATH" ] && [ -d "$RACE_PATH" ] ||
+                race_fail "the foreign directory at bin/${RACE_PATH##*/} was removed"
+            ;;
+    esac
+    case "$RACE_KIND" in
+        directory*)
+            for race_entry in "$RACE_PATH"/*; do
+                [ ! -e "$race_entry" ] && [ ! -L "$race_entry" ] ||
+                    race_fail "the helper left ${race_entry##*/} in the foreign directory"
+            done
+            ;;
+    esac
+}
+# No proxy but the named ones, which are not the helper's, and no lock is left.
+race_expect_rolled_back() {
+    for race_proxy in rustup rustc cargo; do
+        case " $* " in *" $race_proxy "*) continue ;; esac
+        [ ! -e "$race_cargo/bin/$race_proxy" ] && [ ! -L "$race_cargo/bin/$race_proxy" ] ||
+            race_fail "the failed run left its bin/$race_proxy"
+    done
+}
+race_expect_unlocked() {
+    for race_leftover in "$race_cargo"/.cerulion-* "$race_rustup"/.cerulion-*; do
+        [ ! -e "$race_leftover" ] || race_fail "the run left ${race_leftover##*/}"
+    done
+}
+
+# The path fills between the absence check and the helper's own link.
+for race_name in rustup rustc cargo; do
+    for race_kind in file link directory directory-link; do
+        race_case "appears-$race_name-$race_kind" "$race_name"
+        RACE_KIND=$race_kind RACE_MODE=before
+        race_run "$race_tools:$race_rustup_bin"
+        race_expect_fired
+        race_expect_foreign
+        race_expect_status 1
+        grep -Fxq "error: could not create Rust proxy: $RACE_PATH" "$RACE_CASE/log" ||
+            race_fail 'the helper did not name the proxy it could not create'
+        race_expect_rolled_back "$race_name"
+        race_expect_unlocked
+    done
+done
+# The helper's own link is replaced, and then setup fails at its last step.
+for race_name in rustup rustc cargo; do
+    for race_kind in file link twin; do
+        race_case "rollback-$race_name-$race_kind" "$race_name"
+        RACE_KIND=$race_kind
+        FIXTURE_DEFAULT_HOOK=$RACE_FOREIGN
+        export FIXTURE_DEFAULT_HOOK
+        race_run "$race_rustup_bin"
+        unset FIXTURE_DEFAULT_HOOK
+        race_expect_fired
+        race_expect_foreign
+        race_expect_status 1
+        grep -Fxq 'error: could not make stable Rust the default toolchain' "$RACE_CASE/log" ||
+            race_fail 'setup did not fail at the default toolchain'
+        race_expect_rolled_back "$race_name"
+        race_expect_unlocked
+    done
+done
+# The helper's link to the first candidate is replaced while the helper checks
+# it. This rustup is a wrapper that ignores its name, so that check fails and
+# the helper goes on to the wrapper's siblings.
+race_wrapper=$work/race-wrapper
+mkdir -p "$race_wrapper/bin" "$race_wrapper/libexec"
+cp "$work/rustup-fixture" "$race_wrapper/libexec/rustup"
+for race_name in rustc cargo; do
+    ln -s rustup "$race_wrapper/libexec/$race_name"
+    printf '#!/bin/sh\nexec "%s" "$@"\n' "$race_wrapper/libexec/$race_name" > "$race_wrapper/bin/$race_name"
+done
+cat > "$race_wrapper/bin/rustup" <<EOF
+#!/bin/sh
+[ "\$0" != "\$RACE_PATH" ] || sh "\$RACE_FOREIGN"
+exec "$race_wrapper/libexec/rustup" "\$@"
+EOF
+chmod +x "$race_wrapper/bin/rustup" "$race_wrapper/bin/rustc" "$race_wrapper/bin/cargo"
+for race_name in rustc cargo; do
+    for race_kind in file link twin; do
+        race_case "candidate-$race_name-$race_kind" "$race_name"
+        RACE_KIND=$race_kind
+        race_run "$race_wrapper/bin"
+        race_expect_fired
+        race_expect_foreign
+        race_expect_status 1
+        race_expect_rolled_back "$race_name"
+        race_expect_unlocked
+    done
+done
+# A signal that arrives as a link is made still removes that link.
+for race_name in rustup rustc cargo; do
+    race_case "signal-$race_name" "$race_name"
+    RACE_MODE=signal
+    race_run "$race_tools:$race_rustup_bin"
+    race_expect_fired
+    race_expect_status 143
+    race_expect_rolled_back
+    race_expect_unlocked
+done
+[ "$race_failures" -eq 0 ] ||
+    { printf 'error: %s proxy ownership checks failed\n' "$race_failures" >&2; exit 1; }
 
 # Exercise the real installer transaction: a failed toolchain install cannot
 # replace any of the existing sibling binaries, and success activates all three.

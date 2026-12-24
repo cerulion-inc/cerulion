@@ -157,24 +157,44 @@ rustup_lock=$rustup_home/.cerulion-rustup-setup.lock
 cargo_lock=$cargo_home/.cerulion-cargo-setup.lock
 rustup_lock_held=0 cargo_lock_held=0
 fresh_rustup=0
-created_rustup_proxy=0 created_cargo_proxy=0 created_rustc_proxy=0
+# The identity of each proxy link this run created, empty when it created none.
+created_rustup_proxy='' created_cargo_proxy='' created_rustc_proxy=''
+# Prints what tells the symlink $1 from any other: its own device and inode,
+# then its target, left empty where there is no readlink. Fails when $1 is not
+# a symlink.
+proxy_link_identity() {
+    [ -L "$1" ] || return 1
+    proxy_link_id=$(setup_file_identity "$1") || return 1
+    proxy_link_target=$(readlink "$1" 2>/dev/null) || proxy_link_target=''
+    printf '%s %s\n' "$proxy_link_id" "$proxy_link_target"
+}
+# Removes $1 only while it is still the link with identity $2. Anything
+# another program put there since stays.
+remove_created_proxy() {
+    [ -n "$2" ] || return 0
+    [ "$(proxy_link_identity "$1")" = "$2" ] || return 0
+    rm -f "$1"
+}
 cleanup_setup() {
     setup_status=$?
     trap '' HUP INT TERM
     if [ "$setup_status" -ne 0 ]; then
-        [ "$created_rustup_proxy" -eq 0 ] || rm -f "$cargo_home/bin/rustup" || setup_status=1
-        [ "$created_cargo_proxy" -eq 0 ] || rm -f "$cargo_home/bin/cargo" || setup_status=1
-        [ "$created_rustc_proxy" -eq 0 ] || rm -f "$cargo_home/bin/rustc" || setup_status=1
+        remove_created_proxy "$cargo_home/bin/rustup" "$created_rustup_proxy" || setup_status=1
+        remove_created_proxy "$cargo_home/bin/cargo" "$created_cargo_proxy" || setup_status=1
+        remove_created_proxy "$cargo_home/bin/rustc" "$created_rustc_proxy" || setup_status=1
     fi
     [ -z "$temp" ] || rm -rf "$temp" || setup_status=1
     release_setup_lock "$cargo_claim" "$cargo_lock" "$cargo_lock_held" || setup_status=1
     release_setup_lock "$rustup_claim" "$rustup_lock" "$rustup_lock_held" || setup_status=1
     exit "$setup_status"
 }
+exit_on_signals() {
+    trap 'exit 129' HUP
+    trap 'exit 130' INT
+    trap 'exit 143' TERM
+}
 trap cleanup_setup EXIT
-trap 'exit 129' HUP
-trap 'exit 130' INT
-trap 'exit 143' TERM
+exit_on_signals
 mkdir -p "$rustup_home" "$cargo_home"
 rustup_claim=$(mktemp "$rustup_home/.cerulion-setup-owner.XXXXXX") ||
     die "could not prepare Rustup setup lock"
@@ -300,6 +320,47 @@ proxy_cargo_ok() {
     [ "$proxy_cargo" = "$stable_cargo" ]
 }
 
+# Records $2 as the identity of the $1 proxy link this run created.
+record_created_proxy() {
+    case $1 in
+        rustup) created_rustup_proxy=$2 ;;
+        rustc) created_rustc_proxy=$2 ;;
+        cargo) created_cargo_proxy=$2 ;;
+    esac
+}
+
+# Links the absent path $2 to the program $1 and prints the new link's
+# identity. Fails, leaving $2 as it is, when something else has filled it.
+place_proxy_link() {
+    ln -s "$1" "$2" || return 1
+    # $1 is a program, so a directory here is not the new link: it was raced
+    # into the path, and ln placed the link inside it.
+    if [ -d "$2" ]; then
+        [ "$(readlink "$2/${1##*/}" 2>/dev/null)" != "$1" ] || rm -f "$2/${1##*/}"
+        return 1
+    fi
+    place_identity=$(proxy_link_identity "$2") || return 1
+    case ${place_identity#* } in
+        "$1" | '') printf '%s\n' "$place_identity" ;;
+        *) return 1 ;;
+    esac
+}
+
+# Links the absent $cargo_home/bin/$1 to $2 and records the link as this
+# run's. A signal waits until the link is recorded, so cleanup can remove it.
+create_proxy_link() {
+    link_path=$cargo_home/bin/$1
+    link_signal=0
+    trap 'link_signal=129' HUP
+    trap 'link_signal=130' INT
+    trap 'link_signal=143' TERM
+    link_identity=$(trap '' HUP INT TERM; place_proxy_link "$2" "$link_path") || link_identity=''
+    record_created_proxy "$1" "$link_identity"
+    exit_on_signals
+    [ "$link_signal" -eq 0 ] || exit "$link_signal"
+    [ -n "$link_identity" ] || die "could not create Rust proxy: $link_path"
+}
+
 # Links an absent $cargo_home/bin/$1 proxy to the first candidate that selects
 # the installed stable toolchain: $rustup itself (multicall binary), then a
 # sibling in Homebrew's version-stable opt/<formula>/bin, then a sibling beside
@@ -314,13 +375,15 @@ create_tool_proxy() {
         "$rustup_dir/$proxy_name"; do
         [ -n "$proxy_target" ] || continue
         if [ ! -x "$proxy_target" ] || [ -d "$proxy_target" ]; then continue; fi
-        rm -f "$proxy_path"
-        ln -s "$proxy_target" "$proxy_path" || die "could not create Rust proxy: $proxy_path"
+        create_proxy_link "$proxy_name" "$proxy_target"
         if "$proxy_check" "$proxy_path"; then
             return 0
         fi
+        # A link that cannot be removed stays recorded, for cleanup to retry.
+        if remove_created_proxy "$proxy_path" "$link_identity"; then
+            record_created_proxy "$proxy_name" ''
+        fi
     done
-    rm -f "$proxy_path"
     return 1
 }
 
@@ -336,11 +399,9 @@ if resolved_rustup=$(resolve_symlink "$rustup"); then
 fi
 mkdir -p "$cargo_home/bin"
 if [ ! -e "$cargo_home/bin/rustup" ] && [ ! -L "$cargo_home/bin/rustup" ]; then
-    ln -s "$rustup" "$cargo_home/bin/rustup" || die "could not create Rust proxy: $cargo_home/bin/rustup"
-    created_rustup_proxy=1
+    create_proxy_link rustup "$rustup"
 fi
 if [ ! -e "$cargo_home/bin/rustc" ] && [ ! -L "$cargo_home/bin/rustc" ]; then
-    created_rustc_proxy=1
     create_tool_proxy rustc proxy_rustc_ok ||
         die "Cargo home's rustc proxy does not select stable Rust; existing files were preserved"
 else
@@ -351,7 +412,6 @@ else
         die "Cargo home's rustc proxy does not select stable Rust; existing files were preserved"
 fi
 if [ ! -e "$cargo_home/bin/cargo" ] && [ ! -L "$cargo_home/bin/cargo" ]; then
-    created_cargo_proxy=1
     create_tool_proxy cargo proxy_cargo_ok ||
         die "Cargo home's cargo proxy does not match stable Rust's Cargo; existing files were preserved"
 else
