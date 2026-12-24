@@ -841,6 +841,68 @@ fn manual_mode_sync_identity_reloads_rotated_desk_key() {
 }
 
 #[test]
+fn r7_manual_mode_sync_keeps_old_key_while_replaced_rotation_can_roll_back() {
+    let dir = tempfile::tempdir().unwrap();
+    let key_path = dir.path().join("desk.key");
+    let identity_dir = dir.path().join("identity");
+    std::fs::create_dir_all(&identity_dir).unwrap();
+    let old_seed = [0x17u8; 32];
+    let new_seed = [0x28u8; 32];
+    std::fs::write(&key_path, old_seed).unwrap();
+    let registry = WanRegistry::new(HashMap::new(), old_seed, RelayConfig::Disabled)
+        .with_desk_paths(crate::wan::DeskPathInputs {
+            key_file: Some(key_path.clone()),
+            device_cert_env: None,
+            epoch_dir_env: None,
+        });
+    let manager = TransportManager::init_for_test(
+        TransportConfig::default(),
+        cerulion_core::testing::iceoryx_test_config(),
+    )
+    .unwrap();
+    let controller = AccountWanController::new(
+        manager,
+        registry,
+        Arc::new(AllowAllAuthorizer),
+        AccountControllerConfig {
+            config_home: None,
+            network_enabled: true,
+            serving_gateway: false,
+            epoch_dir: None,
+            trusted_direct: HashMap::new(),
+        },
+    )
+    .unwrap();
+    // Login replaced the key but has not started publishing, so it can still roll back.
+    std::fs::write(identity_dir.join("device.key.bak"), old_seed).unwrap();
+    std::fs::write(identity_dir.join("device.key.rotation"), b"replaced\n").unwrap();
+    std::fs::write(identity_dir.join("device.key"), new_seed).unwrap();
+    std::fs::write(&key_path, new_seed).unwrap();
+    let mut state = controller.state().unwrap();
+    assert!(!state.account_mode);
+    controller.sync_identity(&mut state).unwrap();
+    assert_eq!(
+        state.registry.desk_seed(),
+        old_seed,
+        "manual-mode sync must not activate a replaced key that login can still roll back"
+    );
+    drop(state);
+    // Once login records that it is publishing, the new key is final.
+    std::fs::write(
+        identity_dir.join("device.key.rotation.publishing"),
+        b"publishing\n",
+    )
+    .unwrap();
+    let mut state = controller.state().unwrap();
+    controller.sync_identity(&mut state).unwrap();
+    assert_eq!(
+        state.registry.desk_seed(),
+        new_seed,
+        "manual-mode sync must reload the new key once login is publishing"
+    );
+}
+
+#[test]
 fn r4_manual_mode_discovery_after_reload_with_wan_pin_succeeds() {
     let dir = tempfile::tempdir().unwrap();
     let key_path = dir.path().join("desk.key");
@@ -897,12 +959,22 @@ fn r4_manual_mode_discovery_after_reload_with_wan_pin_succeeds() {
         discover.is_ok(),
         "discovery after a manual desk key reload must not fail on pending retirement: {discover:?}"
     );
+    assert!(
+        discover
+            .as_ref()
+            .is_ok_and(|rows| rows.iter().any(|row| row.name == "paired-robot")),
+        "discovery after a manual desk key reload must return the seeded paired-robot: {discover:?}"
+    );
     println!(
         "discover with pin: {discover:?}; pending_all: {}; pins: {}",
         controller.state().unwrap().pending_all,
         controller.pins().unwrap().len()
     );
     let paired = controller.paired_metadata("paired-robot", None);
+    assert!(
+        paired.is_some(),
+        "paired metadata must recognize the seeded paired-robot"
+    );
     let paired_err = format!("{paired:?}");
     assert!(
         !paired_err.contains("awaiting registry retirement"),
@@ -916,8 +988,19 @@ fn r4_manual_mode_discovery_after_reload_with_wan_pin_succeeds() {
         controller.state().unwrap().pending_all,
         controller.pins().unwrap().len()
     );
+    assert!(
+        !controller.state().unwrap().pending_all
+            && controller.state().unwrap().pending_robots.is_empty(),
+        "the demand must retire the pending pin"
+    );
     let discover_after = controller.discover(Duration::from_millis(200));
     println!("discover after demand: {discover_after:?}");
+    assert!(
+        discover_after
+            .as_ref()
+            .is_ok_and(|rows| rows.iter().any(|row| row.name == "paired-robot")),
+        "discovery after the demand must return the seeded paired-robot: {discover_after:?}"
+    );
 }
 
 #[test]

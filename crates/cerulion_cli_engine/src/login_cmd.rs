@@ -2387,6 +2387,22 @@ impl MachineKeyRotation {
     fn commit(self) -> CliResult<()> {
         let backup_path = rotation_backup_path(&self.layout);
         let state_path = rotation_state_path(&self.layout);
+        // Caller holds the store lock. If another login already committed this
+        // rotation, its journal and backup are gone. Committing again would
+        // recreate the journal and delete team credentials issued since then.
+        let present = |path: &Path| -> CliResult<bool> {
+            match std::fs::symlink_metadata(path) {
+                Ok(_) => Ok(true),
+                Err(e) if e.kind() == std::io::ErrorKind::NotFound => Ok(false),
+                Err(e) => Err(CliError::Login(format!(
+                    "inspecting machine key rotation state ({}): {e}",
+                    path.display()
+                ))),
+            }
+        };
+        if !present(&state_path)? && !present(&backup_path)? {
+            return Ok(());
+        }
         write_private_atomic(
             &state_path,
             ROTATION_PHASE_REGISTERED,
@@ -5691,6 +5707,34 @@ mod tests {
             err.to_string().contains("regular file"),
             "unexpected robot guard FIFO error: {err}"
         );
+    }
+
+    #[test]
+    fn r7_delayed_commit_keeps_team_credentials_after_peer_committed() {
+        let dir = tempfile::tempdir().unwrap();
+        let (layout, _old_seed, _old_fp, team) = seed_home_with_key_and_team(dir.path());
+        // Login A rotated the key and registered it, then paused.
+        let rotation_a = MachineKeyRotation::begin(&layout).unwrap();
+        // Login B finishes the same rotation and commits it.
+        rotation_a_commit_by_peer(&layout);
+        assert!(!rotation_state_path(&layout).exists());
+        // The user joins a team with the new key.
+        std::fs::write(layout.leaf_path(&team), b"new-leaf").unwrap();
+        std::fs::write(layout.bundle_path(&team), b"new-bundle").unwrap();
+        // Login A resumes and commits.
+        rotation_a.commit().unwrap();
+        assert_eq!(
+            std::fs::read(layout.leaf_path(&team)).ok().as_deref(),
+            Some(&b"new-leaf"[..]),
+            "a delayed commit must not delete team credentials issued after the rotation committed"
+        );
+        assert!(!rotation_state_path(&layout).exists());
+    }
+
+    fn rotation_a_commit_by_peer(layout: &cerulion_pairing::identity::IdentityLayout) {
+        for p in [rotation_backup_path(layout), rotation_state_path(layout)] {
+            let _ = std::fs::remove_file(p);
+        }
     }
 
     #[cfg(unix)]

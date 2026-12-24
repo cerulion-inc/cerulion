@@ -773,18 +773,21 @@ fn open_regular_nonblocking(path: &Path, op: &'static str) -> Result<std::fs::Fi
 
 /// Read at most `max_bytes + 1` bytes, so the caller can tell an oversized file
 /// apart and report it in its own error type.
-fn read_bounded_prefix(
+/// Bounded prefix plus the opened file's length, so an oversized file can be
+/// reported with its real size.
+fn read_bounded_prefix_with_len(
     path: &Path,
     max_bytes: usize,
     op: &'static str,
-) -> Result<Vec<u8>, PairingError> {
+) -> Result<(Vec<u8>, u64), PairingError> {
     use std::io::Read as _;
     let file = open_regular_nonblocking(path, op)?;
+    let file_len = file.metadata().map_err(|e| io_err(op, path, e))?.len();
     let mut bytes = Vec::new();
     file.take(max_bytes as u64 + 1)
         .read_to_end(&mut bytes)
         .map_err(|e| io_err(op, path, e))?;
-    Ok(bytes)
+    Ok((bytes, file_len))
 }
 
 fn read_bounded_regular(
@@ -816,9 +819,11 @@ fn read_bounded_regular(
 const MAX_KEY_FILE_BYTES: usize = 4096;
 
 pub fn read_key_file(path: &Path) -> Result<MachineKey, PairingError> {
-    let mut bytes = read_bounded_prefix(path, MAX_KEY_FILE_BYTES, "reading")?;
+    let (mut bytes, file_len) = read_bounded_prefix_with_len(path, MAX_KEY_FILE_BYTES, "reading")?;
     let len = bytes.len();
     if len > MAX_KEY_FILE_BYTES {
+        // Report the file's real size, not the bounded read length.
+        let len = usize::try_from(file_len).map_or(len, |n| n.max(len));
         bytes.zeroize();
         return Err(PairingError::MachineKeyMalformed {
             path: path.to_path_buf(),
@@ -1594,5 +1599,16 @@ mod rotation_recovery_tests {
             read_key_file(&path),
             Err(PairingError::MachineKeyMalformed { len: 33, .. })
         ));
+    }
+
+    #[test]
+    fn r7_oversized_key_error_reports_actual_file_size() {
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("device.key");
+        std::fs::write(&path, vec![7u8; 10000]).unwrap();
+        match read_key_file(&path) {
+            Err(PairingError::MachineKeyMalformed { len, .. }) => assert_eq!(len, 10000),
+            other => panic!("oversized key must be MachineKeyMalformed, got {other:?}"),
+        }
     }
 }

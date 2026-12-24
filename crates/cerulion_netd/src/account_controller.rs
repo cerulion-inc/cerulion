@@ -398,6 +398,28 @@ impl AccountWanController {
         Ok(())
     }
 
+    /// Whether the config dir holding the machine key at KEY_FILE has a rotation
+    /// journal in the replaced phase and no publishing marker, so login can still
+    /// roll the rotation back to the old key.
+    fn replaced_rotation_can_roll_back(key_file: &std::path::Path) -> bool {
+        let Some(parent) = key_file.parent() else {
+            return false;
+        };
+        let identity_dir = if parent.file_name().is_some_and(|n| n == "identity") {
+            parent.to_path_buf()
+        } else {
+            parent.join("identity")
+        };
+        let state = match std::fs::read(identity_dir.join("device.key.rotation")) {
+            Ok(bytes) => bytes,
+            Err(_) => return false,
+        };
+        if state.trim_ascii() != b"replaced" {
+            return false;
+        }
+        std::fs::symlink_metadata(identity_dir.join("device.key.rotation.publishing")).is_err()
+    }
+
     fn sync_identity(&self, state: &mut State) -> Result<(), String> {
         if !state.account_mode {
             if let Some(key_file) = state
@@ -407,6 +429,13 @@ impl AccountWanController {
             {
                 let seed = cerulion_wireclient::config::resolve_desk_seed(Some(key_file))
                     .map_err(|error| format!("desk identity unavailable: {error}"))?;
+                // A replaced rotation can still roll back until login records
+                // that it is publishing. Keep the installed key until then.
+                if state.registry.desk_seed() != seed
+                    && Self::replaced_rotation_can_roll_back(key_file)
+                {
+                    return Ok(());
+                }
                 if state.registry.desk_seed() != seed {
                     Self::invalidate(state)?;
                     state.registry = Arc::new(state.registry.with_reloaded_seed(seed)?);
