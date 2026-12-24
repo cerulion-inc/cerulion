@@ -1027,3 +1027,17 @@ def test_observation_delay_ns_rebuilds_history_once_for_actions_that_keep_going_
     assert len(pairs) == 1400
     assert skipped == 0
     assert counting.calls == 3
+
+
+def test_observation_delay_ns_handles_u64_timestamps_at_or_above_2_to_63():
+    # log_time_ns is unsigned 64-bit; releasing observations at or above 2**63
+    # must not overflow _dropped_ns.
+    base = 1 << 63
+    log = [
+        ("/o", timed_record(0, [0.0], base)),
+        ("/o", timed_record(1, [1.0], base + 100)),
+        ("/o", timed_record(2, [2.0], base + 200)),
+        ("/a", timed_record(0, [2.0], base + 250)),
+    ]
+    paired = list(RecordedSteps(log, "/o", "/a", observation_delay_ns=50))
+    assert [(s.action.sequence, s.observation["/o"].sequence) for s in paired] == [(0, 2)]

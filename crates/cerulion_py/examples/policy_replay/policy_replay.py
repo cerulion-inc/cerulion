@@ -143,7 +143,7 @@ class RecordedSteps:
         # tell whether a dropped observation could pair an action, without
         # keeping the observation itself. Stored as 8-byte integers.
         self._dropped_ns: dict[str, array[int]] = {
-            topic: array("q") for topic in self.observation_topics
+            topic: array("Q") for topic in self.observation_topics
         }
         self._position = 0
         self._delay = self.observation_delay_ns or 0
@@ -277,7 +277,7 @@ class RecordedSteps:
             else:
                 kept.append(record)
         self._history = history
-        self._dropped_ns = {topic: array("q") for topic in self.observation_topics}
+        self._dropped_ns = {topic: array("Q") for topic in self.observation_topics}
         self._hold_cutoff = cutoff
 
     def __next__(self) -> Step:
