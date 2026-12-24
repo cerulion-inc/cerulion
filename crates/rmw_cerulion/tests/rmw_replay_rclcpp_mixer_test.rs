@@ -1,7 +1,7 @@
 // SPDX-License-Identifier: AGPL-3.0-only
 //! Exact replay of rclcpp processes on ROS time (T2), the rclcpp wall-clock
-//! control (T3) and the rclcpp `MultiThreadedExecutor` refusal (T4), on the
-//! ament_cmake fixture `tests/fixtures/replay_probe_cpp/`.
+//! control (T3) and the rclcpp `MultiThreadedExecutor` shared wait-set replay
+//! (T4), on the ament_cmake fixture `tests/fixtures/replay_probe_cpp/`.
 //!
 //! The graph is `clockpub` (rclpy, deterministic `/clock`), `talker_cpp` (a
 //! 10 Hz ROS-time timer on `/a`), `mixer_cpp` (node `mixer`: subscribes `/a`;
@@ -20,14 +20,12 @@
 //! - `an_rclcpp_wall_clock_read_is_named_as_the_divergence`: the mixer
 //!   recording replayed with `MIXER_WALLCLOCK=1` is named `diverged` at node
 //!   `mixer`, topic `/out`, inputs matched, 2 of 2.
-//! - `an_rclcpp_multithreaded_executor_is_refused_and_a_single_thread_is_not`:
-//!   `PROBE_MT=1` (a 2-thread `MultiThreadedExecutor`) records a log marked not
-//!   replayable naming the node; its replay exits nonzero naming
-//!   `MultiThreadedExecutor` and `mixer`, verdict `refused`. A single-threaded
-//!   control is not refused. The /a callback does 5 ms of work in this test:
-//!   with near-instant callbacks one executor thread re-takes the wait mutex
-//!   every time, the second never reaches the rmw, and the recording carries
-//!   no mark (the executor ran as a single thread; see `docs/ros2_replay.md`).
+//! - `an_rclcpp_multithreaded_executor_replays_identically`:
+//!   `PROBE_MT=1` (a 2-thread `MultiThreadedExecutor` with 5 ms callbacks so
+//!   both worker threads reach `rmw_wait` on the shared wait set) records a
+//!   replayable log with >= 3 waiting threads (2 workers + clock thread),
+//!   replays `identical` twice with matching callback logs, and still catches
+//!   `MIXER_WALLCLOCK=1` as `diverged`.
 //!
 //! The fixture is built once per test binary with colcon into
 //! `CARGO_TARGET_TMPDIR`, or taken from `CERULION_REPLAY_CPP_PREFIX` (a colcon
@@ -302,64 +300,78 @@ fn an_rclcpp_wall_clock_read_is_named_as_the_divergence() {
 
 #[test]
 #[ignore = "needs ROS 2, colcon and librmw_cerulion.so staged; see replay_harness"]
-fn an_rclcpp_multithreaded_executor_is_refused_and_a_single_thread_is_not() {
+fn an_rclcpp_multithreaded_executor_replays_identically() {
     preconditions();
-    // The /a callback sleeps 5 ms: with near-instant callbacks the thread that
-    // just ran one re-takes the executor's wait mutex first, the second
-    // thread never reaches the rmw, and no mark is left (measured on Humble).
+    // The /a callback sleeps 5 ms so both MultiThreadedExecutor worker threads
+    // take turns entering rmw_wait on the shared wait set.
     let mt = [
         ("PROBE_MT", "1".to_string()),
         ("PROBE_CB_SLEEP_US", "5000".to_string()),
     ];
-    let mut run = Run::new("rclcpp-refuse-mt");
-    let (_, logs) = record_cpp(&mut run, &mt, 1000);
+    let mut run = Run::new("rclcpp-mt-replay");
+    let (out, logs) = record_cpp(&mut run, &mt, 1000);
     let log = &logs[1];
     assert!(
-        process_channel_contains(log, "MultiThreadedExecutor, not replayable"),
-        "the PROBE_MT recording is marked not replayable"
+        !process_channel_contains(log, "not replayable"),
+        "the PROBE_MT recording is replayable"
     );
+    let threads = waiting_threads(log);
     assert!(
-        process_channel_contains(log, "(nodes mixer)"),
-        "and names the node"
+        threads >= 3,
+        "expected >= 3 waiting threads (2 MT workers + clock thread), saw {threads}"
     );
-    let out = run.path("rep-mt");
-    let mut env: Vec<(&str, String)> = vec![("CERULION_RMW_REPLAY", log.display().to_string())];
-    env.extend(mt.iter().cloned());
-    run.spawn("mixer", &exe("mixer_cpp"), &env, &out);
-    let st = run
-        .wait_exit("mixer", Duration::from_secs(60))
-        .expect("a refused replay exits by itself");
-    assert!(!st.success(), "a refused replay exits nonzero: {st:?}");
-    let err = stderr_of(&out, "mixer");
+    let recorded = callbacks(&out.join("mixer.jsonl"));
     assert!(
-        err.contains("MultiThreadedExecutor"),
-        "stderr names the executor: {err}"
+        recorded.len() >= 50,
+        "expected >= 50 recorded callbacks, saw {}",
+        recorded.len()
     );
-    assert!(err.contains("mixer"), "stderr names the node: {err}");
+    for i in 1..=2 {
+        let (rout, st) = replay(
+            &mut run,
+            "mixer",
+            exe("mixer_cpp"),
+            &mt,
+            log,
+            &format!("rep-mt-{i}"),
+        );
+        assert!(
+            st.success(),
+            "MT replay {i} exited {st:?}: {}",
+            stderr_of(&rout, "mixer")
+        );
+        let v = verdict(log);
+        assert_eq!(v["verdict"], "identical", "MT replay {i}: {v:#}");
+        assert_eq!(v["segments_divergent"], 0, "MT replay {i}: {v:#}");
+        assert_eq!(v["takes_not_replayed"], 0, "MT replay {i}: {v:#}");
+        assert_eq!(
+            v["units_served"], v["units_recorded"],
+            "MT replay {i}: {v:#}"
+        );
+        assert_eq!(
+            callbacks(&rout.join("mixer.jsonl")),
+            recorded,
+            "MT replay {i}: callback log matches recording"
+        );
+    }
+    // Negative control: wall-clock drift under PROBE_MT still diverges by name.
+    let mut mt_wall = mt.to_vec();
+    mt_wall.push(("MIXER_WALLCLOCK", "1".to_string()));
+    let (rout, _) = replay(
+        &mut run,
+        "mixer",
+        exe("mixer_cpp"),
+        &mt_wall,
+        log,
+        "rep-mt-wall",
+    );
     let v = verdict(log);
-    assert_eq!(v["verdict"], "refused", "{v:#}");
-    let first_err = err
-        .lines()
-        .find(|l| l.contains("MultiThreadedExecutor"))
-        .unwrap_or_default()
-        .to_string();
-
-    let mut run = Run::new("rclcpp-refuse-st-control");
-    let (_, logs) = record_cpp(&mut run, &[], 1000);
-    assert!(
-        !process_channel_contains(&logs[1], "not replayable"),
-        "the single-threaded recording is not marked"
+    assert_eq!(v["verdict"], "diverged", "wall-clock MT control: {v:#}");
+    assert_eq!(v["culprit"]["node"], "/mixer", "{v:#}");
+    assert_eq!(v["culprit"]["topic"], "/out", "{v:#}");
+    assert!(stderr_of(&rout, "mixer").contains("DIVERGED"));
+    println!(
+        "REPLAY T4 rclcpp MT: {} callbacks identical 2/2 ({threads} waiting threads), wall-clock control diverged",
+        recorded.len()
     );
-    let (rout, st) = replay(&mut run, "mixer", exe("mixer_cpp"), &[], &logs[1], "rep-st");
-    assert!(
-        st.success(),
-        "control exited {st:?}: {}",
-        stderr_of(&rout, "mixer")
-    );
-    assert_eq!(
-        verdict(&logs[1])["verdict"],
-        "identical",
-        "the control is not refused"
-    );
-    println!("REPLAY T4 rclcpp: PROBE_MT refused by name ({first_err}); single-threaded control identical");
 }

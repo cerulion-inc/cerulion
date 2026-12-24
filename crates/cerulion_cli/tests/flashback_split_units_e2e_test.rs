@@ -26,7 +26,9 @@
 //!   the capture also holds the run's first step on every rank (checked from the
 //!   capture itself), it reads `resimmable: true` and `cerulion bag play --resim
 //!   all` re-executes it from the start with exit 0; when a slow start cost it the
-//!   first frame, it reads `resimmable: false` and the replay is refused with exit 2.
+//!   first frame, it reads `resimmable: false` and the replay (`--resim all` for a
+//!   trimmed trace, `--resim all --verify` for a step-0 trace with a missing
+//!   consumed frame) is refused with exit 2.
 //!
 //! The positive control on the log is the supervisor's "capture plane ARMED for
 //! this deployment" line, so an empty capture of stderr cannot pass the negative
@@ -484,6 +486,19 @@ fn window_reaches_step_zero(capture: &Path, prefix: &str) -> Result<(), WindowMi
     judge_window(&read_window_facts(capture, prefix), &[0, 1, 2])
 }
 
+/// The `cerulion bag play` flags that match `judge_resimmable`'s verdict.
+///
+/// `FrameNotHeld` models a fed `--verify` replay's `read_identity_frame_missing`
+/// refusal (bare `--resim all` is not fed and re-executes a step-0 trace from the
+/// start). `Ok(())` keeps bare `--resim all` because an unconsumed output topic
+/// (`sink/cmd`) is not checked by `judge_resimmable` and may still miss frame 0.
+fn resim_args_for_window(from_start: &Result<(), WindowMiss>) -> &'static [&'static str] {
+    match from_start {
+        Err(WindowMiss::Frames(_)) => &["--resim", "all", "--verify"],
+        Ok(()) | Err(WindowMiss::Steps(_)) => &["--resim", "all"],
+    }
+}
+
 #[test]
 #[serial]
 fn a_process_that_hosts_several_units_takes_a_checkpoint_in_every_unit() {
@@ -599,12 +614,13 @@ fn a_process_that_hosts_several_units_takes_a_checkpoint_in_every_unit() {
 
     // ------------------------------------------------- the verdict, replayed
     // The replay the verdict predicts: from the start, reading no checkpoint, or a refusal.
+    let resim_args = resim_args_for_window(&from_start);
     let resim_stderr = root.join("resim.stderr");
     let mut resim = ChildGuard::single_process(
         Command::new(env!("CARGO_BIN_EXE_cerulion"))
             .args(["bag", "play"])
             .arg(&captures[0])
-            .args(["--resim", "all"])
+            .args(resim_args)
             .current_dir(root)
             .env_remove("CARGO_TARGET_DIR")
             .env("CERULION_NETWORK", "off")
@@ -630,8 +646,9 @@ fn a_process_that_hosts_several_units_takes_a_checkpoint_in_every_unit() {
         Err(missed) => assert_eq!(
             resim_status.code(),
             Some(2),
-            "`cerulion bag play --resim all` refuses (exit 2) a capture whose window missed what \
+            "`cerulion bag play {}` refuses (exit 2) a capture whose window missed what \
              the replay needs ({missed:?})\nstderr:\n{}",
+            resim_args.join(" "),
             read_file(&resim_stderr)
         ),
     }
@@ -760,5 +777,19 @@ fn the_window_judgement_is_deterministic() {
     assert_eq!(
         judge_window(&facts, &[0, 1, 2]),
         judge_window(&facts, &[0, 1, 2])
+    );
+}
+
+#[test]
+#[serial]
+fn frame_gap_uses_verified_resim_while_start_and_step_miss_use_bare_resim() {
+    assert_eq!(resim_args_for_window(&Ok(())), &["--resim", "all"]);
+    assert_eq!(
+        resim_args_for_window(&Err(WindowMiss::Steps("rank 1".to_string()))),
+        &["--resim", "all"]
+    );
+    assert_eq!(
+        resim_args_for_window(&Err(WindowMiss::Frames("gap".to_string()))),
+        &["--resim", "all", "--verify"]
     );
 }
