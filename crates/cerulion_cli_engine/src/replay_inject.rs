@@ -558,10 +558,9 @@ pub struct TopicReplay {
     pub multi_publisher: bool,
     /// The topic's recorded frames, in FILE order.
     ///
-    /// EVERY recorded frame, not a subset: the schedule addresses frames by
-    /// their INDEX in this vector and the caller drives the plan by POPPING that
-    /// many off a feed serving the same file order, so a gap here silently
-    /// re-keys every later index onto a different frame.
+    /// Every recorded frame. The schedule uses indices into this vector, and
+    /// the feed uses the same file order. Omitting a frame would shift every
+    /// later index, even when the feed skips a prefix.
     ///
     /// A HEADERLESS recorded frame therefore cannot appear: [`RecordedFrame`]
     /// carries a `sequence`, and there is none to carry. That is a CALLER
@@ -1268,7 +1267,7 @@ impl StepGroup {
 /// See the module docs for the rules. Pure and total: every input shape yields
 /// either a schedule or a typed stand-down, and nothing is logged.
 pub fn plan_topic_injection(topic: &TopicReplay, local: &LocalProducers) -> TopicPlan {
-    plan_topic_injection_inner(topic, local, false)
+    plan_topic_injection_inner(topic, local, 0, false)
 }
 
 /// [`plan_topic_injection`] when a `--duration` bound truncated the read-log
@@ -1283,19 +1282,21 @@ pub fn plan_topic_injection(topic: &TopicReplay, local: &LocalProducers) -> Topi
 /// account for them lie past the bound.
 #[must_use]
 pub fn plan_topic_injection_covered(topic: &TopicReplay, local: &LocalProducers) -> TopicPlan {
-    plan_topic_injection_inner(topic, local, true)
+    plan_topic_injection_inner(topic, local, 0, true)
 }
 
-fn plan_topic_injection_inner(
+/// Plan from the first frame the pass's feed can serve, in whole-recording ordinals.
+pub(crate) fn plan_topic_injection_inner(
     topic: &TopicReplay,
     local: &LocalProducers,
+    skipped_prefix: usize,
     covered_outside_window: bool,
 ) -> TopicPlan {
     let mut covered: Vec<EdgePlan> = Vec::new();
     let mut uncovered: Vec<EdgeId> = Vec::new();
 
     for edge in &topic.edges {
-        match fold_edge(edge, topic) {
+        match fold_edge(edge, topic, skipped_prefix) {
             Err(reason) => {
                 return TopicPlan::StandDown(StandDown {
                     topic: topic.topic.clone(),
@@ -1316,6 +1317,7 @@ fn plan_topic_injection_inner(
             .frames
             .iter()
             .enumerate()
+            .skip(skipped_prefix)
             .filter(|(_, frame)| local.node_for(frame.producer.as_ref()).is_some())
             .map(|(frame_index, frame)| DueFrame {
                 frame_index,
@@ -1339,10 +1341,8 @@ fn plan_topic_injection_inner(
     }
 
     // Earliest-wins: a frame goes on the wire at the earliest step ANY covered
-    // consumer accounted for it. Each edge covers a PREFIX of the frame stream
-    // (its cursor starts at 0 and only advances) with non-decreasing steps, so
-    // the pointwise minimum is itself non-decreasing in the frame index — the
-    // property the feasibility pass's `partition_point` relies on.
+    // consumer accounted for it. Each edge advances from the same skipped
+    // prefix, so earliest is ordered by step within the replayed suffix.
     let mut earliest: Vec<Option<u64>> = vec![None; topic.frames.len()];
     for plan in &covered {
         for read in &plan.reads {
@@ -1355,7 +1355,7 @@ fn plan_topic_injection_inner(
         }
     }
 
-    let depth_raises = match verify_fan_out(&covered, &earliest, topic, local) {
+    let depth_raises = match verify_fan_out(&covered, &earliest, topic, local, skipped_prefix) {
         Ok(raises) => raises,
         Err(reason) => {
             return TopicPlan::StandDown(StandDown {
@@ -1388,7 +1388,7 @@ fn plan_topic_injection_inner(
     let mut by_step: BTreeMap<u64, StepGroup> = BTreeMap::new();
     let mut unconsumed: Vec<DueFrame> = Vec::new();
     let mut local_frames: Vec<DueFrame> = Vec::new();
-    for (idx, slot) in earliest.iter().enumerate() {
+    for (idx, slot) in earliest.iter().enumerate().skip(skipped_prefix) {
         let frame = &topic.frames[idx];
         let due = DueFrame {
             frame_index: idx,
@@ -1458,9 +1458,13 @@ enum EdgeFold {
 /// read against the frame its own `popped` sum lands on.
 ///
 /// The three answers are [`EdgeFold`]'s arms.
-fn fold_edge(edge: &ConsumerEdge, topic: &TopicReplay) -> Result<EdgeFold, StandDownReason> {
+fn fold_edge(
+    edge: &ConsumerEdge,
+    topic: &TopicReplay,
+    skipped_prefix: usize,
+) -> Result<EdgeFold, StandDownReason> {
     let mut run_token: Option<&ResolvedProducer> = None;
-    let mut cursor = 0usize;
+    let mut cursor = skipped_prefix;
     let mut reads: Vec<PlannedRead> = Vec::new();
     // Set at the hand off skip below. A `Truncated` body returns and a
     // `Producer` body continues before that skip, so `HandOff` is the only body
@@ -1639,19 +1643,18 @@ fn verify_fan_out(
     earliest: &[Option<u64>],
     topic: &TopicReplay,
     local: &LocalProducers,
+    skipped_prefix: usize,
 ) -> Result<Vec<DepthRaise>, StandDownReason> {
+    let pending_steps = &earliest[skipped_prefix..];
     let mut raises = Vec::new();
     for plan in covered {
         // The deepest injected occupancy this edge reaches, and the first step
         // it is reached at.
         let mut peak: Option<(usize, u64)> = None;
-        let mut cursor = 0usize;
+        let mut cursor = skipped_prefix;
         for read in &plan.reads {
-            // `earliest` is non-decreasing over its `Some` prefix (see
-            // `plan_topic_injection`), so the frames on the wire by this step
-            // are exactly a prefix and `partition_point` finds its end.
-            let admitted =
-                earliest.partition_point(|slot| slot.is_some_and(|step| step <= read.step));
+            let admitted = skipped_prefix
+                + pending_steps.partition_point(|slot| slot.is_some_and(|step| step <= read.step));
             // The injected frames and
             // a LOCAL producer's live publishes ride the SAME edge but NOT
             // the same iceoryx2 CONNECTION — capacity is enforced per
@@ -3211,6 +3214,41 @@ mod tests {
                 panic!("expected a stand-down, got the schedule {:?}", shape(&s))
             }
         }
+    }
+
+    #[test]
+    fn a_resumed_injection_plan_selects_whole_recording_frame_indices() {
+        let t = topic(
+            false,
+            frames(&[10, 14, 21, 25]),
+            vec![edge(
+                edge_id("relay", "inp"),
+                ConsumeMode::Latest,
+                vec![no_frame(3), served(4, 21, 1), served(5, 25, 1)],
+            )],
+        );
+        let schedule = expect_steered(plan_topic_injection_inner(
+            &t,
+            &LocalProducers::none(),
+            2,
+            false,
+        ));
+        assert_eq!(shape(&schedule), vec![(4, vec![21]), (5, vec![25])]);
+        assert_eq!(
+            schedule.per_step[0].frames[0],
+            DueFrame {
+                frame_index: 2,
+                sequence: 21
+            }
+        );
+        assert_eq!(
+            schedule.per_step[1].frames[0],
+            DueFrame {
+                frame_index: 3,
+                sequence: 25
+            }
+        );
+        assert!(schedule.unconsumed.is_empty());
     }
 
     /// THE happy path: one `EachFifo` consumer popping one frame per step. The
