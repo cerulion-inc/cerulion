@@ -401,23 +401,33 @@ impl AccountWanController {
     /// Whether the config dir holding the machine key at KEY_FILE has a rotation
     /// journal in the replaced phase and no publishing marker, so login can still
     /// roll the rotation back to the old key.
-    fn replaced_rotation_can_roll_back(key_file: &std::path::Path) -> bool {
+    fn replaced_rotation_can_roll_back(key_file: &std::path::Path) -> Result<bool, String> {
         let Some(parent) = key_file.parent() else {
-            return false;
+            return Ok(false);
         };
         let identity_dir = if parent.file_name().is_some_and(|n| n == "identity") {
             parent.to_path_buf()
         } else {
             parent.join("identity")
         };
-        let state = match std::fs::read(identity_dir.join("device.key.rotation")) {
-            Ok(bytes) => bytes,
-            Err(_) => return false,
+        // Same bounded, nonblocking, no-follow read the desk seed reader uses
+        // for rotation markers, so a FIFO journal cannot block the daemon.
+        let state = match cerulion_wireclient::config::read_rotation_marker_bytes(
+            &identity_dir.join("device.key.rotation"),
+        ) {
+            Ok(Some(bytes)) => bytes,
+            Ok(None) => return Ok(false),
+            Err(error) => {
+                return Err(format!(
+                    "checking machine key rotation state ({}): {error}",
+                    identity_dir.join("device.key.rotation").display()
+                ))
+            }
         };
         if state.trim_ascii() != b"replaced" {
-            return false;
+            return Ok(false);
         }
-        std::fs::symlink_metadata(identity_dir.join("device.key.rotation.publishing")).is_err()
+        Ok(std::fs::symlink_metadata(identity_dir.join("device.key.rotation.publishing")).is_err())
     }
 
     fn sync_identity(&self, state: &mut State) -> Result<(), String> {
@@ -432,7 +442,7 @@ impl AccountWanController {
                 // A replaced rotation can still roll back until login records
                 // that it is publishing. Keep the installed key until then.
                 if state.registry.desk_seed() != seed
-                    && Self::replaced_rotation_can_roll_back(key_file)
+                    && Self::replaced_rotation_can_roll_back(key_file)?
                 {
                     return Ok(());
                 }

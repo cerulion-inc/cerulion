@@ -508,14 +508,35 @@ fn has_pending_rotation_markers(layout: &cerulion_pairing::identity::IdentityLay
         || std::fs::symlink_metadata(identity_dir.join("device.key.rotation")).is_ok()
 }
 
-/// Whether the path names this process's own machine key, by the same canonical
-/// comparison pairing enrollment uses. When the process config dir cannot be
-/// resolved, fall back to the inferred layout.
+/// Location of `path`: its parent directory canonicalized (so symlinked
+/// ancestors resolve) plus its own file name. The final component is not
+/// followed, because rotation markers live beside the named path, not beside
+/// whatever a symlink there points at.
+fn key_location(path: &Path) -> Option<PathBuf> {
+    let name = path.file_name()?;
+    let parent = match path.parent() {
+        Some(p) if !p.as_os_str().is_empty() => p,
+        _ => Path::new("."),
+    };
+    let mut base = canonical_key_path(parent)?;
+    base.push(name);
+    Some(base)
+}
+
+/// Whether the path names this process's own `<config>/desk.key` or
+/// `<config>/identity/device.key`, comparing locations with symlinked
+/// ancestors resolved. When the process config dir cannot be resolved, no
+/// path is known to be this process's key, so the answer is false.
 fn is_process_machine_key(path: &Path) -> bool {
-    match cerulion_pairing::identity::IdentityLayout::resolve() {
-        Ok(process) => names_machine_key_of(path, &process),
-        Err(_) => true,
-    }
+    let Ok(process) = cerulion_pairing::identity::IdentityLayout::resolve() else {
+        return false;
+    };
+    let Some(location) = key_location(path) else {
+        return false;
+    };
+    [process.legacy_desk_key_path(), process.device_key_path()]
+        .iter()
+        .any(|machine| key_location(machine).as_ref() == Some(&location))
 }
 
 fn load_desk_seed(path: &Path) -> ConnectResult<[u8; 32]> {
@@ -669,7 +690,7 @@ fn rotation_marker_snapshot(
 
 /// Marker bytes, or None when absent. Opens nonblocking and refuses
 /// non-regular files, like the key reader, and reads at most 65 bytes.
-fn read_rotation_marker_bytes(path: &Path) -> ConnectResult<Option<Vec<u8>>> {
+pub fn read_rotation_marker_bytes(path: &Path) -> ConnectResult<Option<Vec<u8>>> {
     use std::io::Read as _;
     match std::fs::symlink_metadata(path) {
         Err(e) if e.kind() == std::io::ErrorKind::NotFound => return Ok(None),
@@ -2612,5 +2633,71 @@ mod tests {
             resolve_desk_seed(Some(&id.join("device.key"))).unwrap(),
             [0x44u8; 32]
         );
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn r8_read_foreign_symlink_named_desk_key_pointing_at_process_key_skips_rotation() {
+        let _cwd = CWD_LOCK.lock().unwrap_or_else(|e| e.into_inner());
+        let (home, foreign, _g) = r5_foreign_setup();
+        std::fs::write(home.path().join("desk.key"), [0x44u8; 32]).unwrap();
+        let id = foreign.path().join("identity");
+        std::fs::create_dir_all(&id).unwrap();
+        std::fs::write(id.join("device.key.bak"), [0x11u8; 32]).unwrap();
+        std::fs::write(id.join("device.key.rotation"), b"prepared\n").unwrap();
+        let link = foreign.path().join("desk.key");
+        std::os::unix::fs::symlink(home.path().join("desk.key"), &link).unwrap();
+        assert_eq!(resolve_desk_seed(Some(&link)).unwrap(), [0x44u8; 32]);
+    }
+
+    #[test]
+    fn r8_read_foreign_relative_desk_key_returns_its_own_contents_during_prepared_rotation() {
+        let _cwd = CWD_LOCK.lock().unwrap_or_else(|e| e.into_inner());
+        struct Restore(PathBuf);
+        impl Drop for Restore {
+            fn drop(&mut self) {
+                let _ = std::env::set_current_dir(&self.0);
+            }
+        }
+        let (_home, foreign, _g) = r5_foreign_setup();
+        let _restore = Restore(std::env::current_dir().unwrap());
+        let id = foreign.path().join("identity");
+        std::fs::create_dir_all(&id).unwrap();
+        std::fs::write(id.join("device.key.bak"), [0x11u8; 32]).unwrap();
+        std::fs::write(id.join("device.key.rotation"), b"prepared\n").unwrap();
+        std::fs::write(id.join("device.key"), [0x44u8; 32]).unwrap();
+        std::fs::write(foreign.path().join("desk.key"), [0x44u8; 32]).unwrap();
+        std::env::set_current_dir(foreign.path()).unwrap();
+        assert_eq!(
+            resolve_desk_seed(Some(Path::new("desk.key"))).unwrap(),
+            [0x44u8; 32]
+        );
+    }
+
+    #[test]
+    fn r8_read_without_resolvable_config_dir_skips_rotation_handling() {
+        let _cwd = CWD_LOCK.lock().unwrap_or_else(|e| e.into_inner());
+        let foreign = tempfile::tempdir().unwrap();
+        let previous_home = std::env::var_os("HOME");
+        let guard = R5HomeGuard::unset_pending();
+        std::env::remove_var("CERULION_HOME");
+        std::env::remove_var("HOME");
+        let unresolved = cerulion_pairing::identity::IdentityLayout::resolve().is_err();
+        let id = foreign.path().join("identity");
+        std::fs::create_dir_all(&id).unwrap();
+        std::fs::write(id.join("device.key.bak"), [0x11u8; 32]).unwrap();
+        std::fs::write(id.join("device.key.rotation"), b"prepared\n").unwrap();
+        std::fs::write(id.join("device.key"), [0x44u8; 32]).unwrap();
+        std::fs::write(foreign.path().join("desk.key"), [0x44u8; 32]).unwrap();
+        let got = resolve_desk_seed(Some(&foreign.path().join("desk.key")));
+        drop(guard);
+        if let Some(v) = previous_home {
+            std::env::set_var("HOME", v);
+        }
+        if !unresolved {
+            eprintln!("config dir still resolvable without CERULION_HOME and HOME");
+            return;
+        }
+        assert_eq!(got.unwrap(), [0x44u8; 32]);
     }
 }

@@ -902,6 +902,72 @@ fn r7_manual_mode_sync_keeps_old_key_while_replaced_rotation_can_roll_back() {
     );
 }
 
+#[cfg(unix)]
+#[test]
+fn r8_manual_mode_sync_does_not_block_on_a_fifo_rotation_journal() {
+    let home = tempfile::tempdir().unwrap();
+    let foreign = tempfile::tempdir().unwrap();
+    let key_path = foreign.path().join("desk.key");
+    let identity_dir = foreign.path().join("identity");
+    std::fs::create_dir_all(&identity_dir).unwrap();
+    let old_seed = [0x17u8; 32];
+    let new_seed = [0x28u8; 32];
+    std::fs::write(&key_path, old_seed).unwrap();
+    let registry = WanRegistry::new(HashMap::new(), old_seed, RelayConfig::Disabled)
+        .with_desk_paths(crate::wan::DeskPathInputs {
+            key_file: Some(key_path.clone()),
+            device_cert_env: None,
+            epoch_dir_env: None,
+        });
+    let manager = TransportManager::init_for_test(
+        TransportConfig::default(),
+        cerulion_core::testing::iceoryx_test_config(),
+    )
+    .unwrap();
+    let controller = AccountWanController::new(
+        manager,
+        registry,
+        Arc::new(AllowAllAuthorizer),
+        AccountControllerConfig {
+            config_home: None,
+            network_enabled: true,
+            serving_gateway: false,
+            epoch_dir: None,
+            trusted_direct: HashMap::new(),
+        },
+    )
+    .unwrap();
+    // A foreign explicit key changed, and the journal beside it is a FIFO
+    // with no writer.
+    std::fs::write(&key_path, new_seed).unwrap();
+    let fifo = identity_dir.join("device.key.rotation");
+    assert!(std::process::Command::new("mkfifo")
+        .arg(&fifo)
+        .status()
+        .unwrap()
+        .success());
+    let (tx, rx) = std::sync::mpsc::channel();
+    let home_path = home.path().to_path_buf();
+    std::thread::spawn(move || {
+        let previous = std::env::var_os("CERULION_HOME");
+        std::env::set_var("CERULION_HOME", &home_path);
+        let mut state = controller.state().unwrap();
+        let result = controller.sync_identity(&mut state);
+        match previous {
+            Some(v) => std::env::set_var("CERULION_HOME", v),
+            None => std::env::remove_var("CERULION_HOME"),
+        }
+        let _ = tx.send(result);
+    });
+    let result = rx
+        .recv_timeout(std::time::Duration::from_secs(10))
+        .expect("manual-mode sync blocked on a FIFO rotation journal");
+    assert!(
+        result.is_err(),
+        "an unreadable rotation journal must be reported, got {result:?}"
+    );
+}
+
 #[test]
 fn r4_manual_mode_discovery_after_reload_with_wan_pin_succeeds() {
     let dir = tempfile::tempdir().unwrap();
