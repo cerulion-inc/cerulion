@@ -1786,6 +1786,9 @@ fn publish_and_wait(
     frame: &[u8],
     seq: u32,
 ) -> Value {
+    // Open the topic's sample ring before publishing so the poll thread cannot
+    // drain and discard the frame before the first `sample` request arrives.
+    let _ = client.request(json!({"id": 70, "method": "sample", "topic": topic, "n": 1}));
     publish_seq(publisher, frame);
     wait_for_seq_row(client, topic, seq)
 }

@@ -11251,15 +11251,20 @@ fn poll_loop(
             // stale frames animate a new model bound to the reused route. The
             // detached keys ride the same message, in front of this pass's frames;
             // the ones a full queue refused are kept for the next pass.
-            let swap_pending =
-                swap_deferred || ctx.seed.lock().unwrap().pending_worker_swap.is_some();
-            if swap_pending {
+            // Hold `ctx.seed` across the pending-swap check and the nonblocking
+            // `try_enqueue_tick` handoff (`ctx.seed` is a leaf lock, never held while
+            // acquiring `ctx.state` or `ctx.walker`). A concurrent seed therefore
+            // cannot queue `pending_worker_swap` between the check and the FIFO
+            // channel send.
+            let seed_guard = ctx.seed.lock().unwrap();
+            if swap_deferred || seed_guard.pending_worker_swap.is_some() {
                 worker.count_dropped_tick(&input_frames);
             } else {
                 let offered: Vec<String> =
                     std::mem::take(&mut pending_detached).into_iter().collect();
                 pending_detached.extend(worker.try_enqueue_tick(input_frames, offered));
             }
+            drop(seed_guard);
             drained_any
         };
         // OUTSIDE the state lock (maybe_apply_default_layout re-locks `state` under
