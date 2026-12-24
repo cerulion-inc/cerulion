@@ -741,7 +741,15 @@ frame logged while the policy was still computing pairs a newer observation
 with that action, and the replayed action can then differ from the recorded one
 (for a policy that keeps state, so can the steps after it). Action records
 logged before every observation topic has an eligible record are counted in
-`skipped`, not replayed. `assert_replay_matches(steps, policy,
+`skipped`, not replayed. The pairing follows `log_time_ns`, not the order of
+records in the file, so it stays correct when log times go back or jump, for
+example after a clock reset. To keep memory bounded, delay mode releases
+observations that later records superseded. An action with an earlier cutoff
+can still need one of them. A bag or a sequence of records is then read once
+more up to that action, and the observations are kept from then on.
+`RecordedSteps` over a one-shot iterator cannot read records again, so such an
+action raises `ValueError`. It raises only when a released observation would
+pair the action; an action that no observation can pair is skipped. `assert_replay_matches(steps, policy,
 recorded_action, *, atol=0.0, rtol=0.0, max_report=5, min_steps=1)` calls
 `policy(step)` on every step in order and compares the result with
 `recorded_action(step.action)`. With both tolerances zero the arrays must

@@ -80,6 +80,15 @@ class RecordedSteps:
     ``skipped`` counts the action records that yielded no step because some
     observation topic had no eligible record before them (the start of a
     recording). It is final once the iterator is exhausted.
+
+    In delay mode, superseded observations are released so that memory stays
+    bounded when log times increase. An action whose cutoff is earlier, for
+    example after the clock went back, can need a released observation. When
+    the records can be read again, as with a bag or a sequence, the records
+    before that action are read once more and kept from then on. A one-shot
+    iterator cannot be read again, so that action raises ``ValueError``. The
+    error is raised only when a released observation would pair the action;
+    an action that no observation can pair is skipped.
     """
 
     def __init__(
@@ -111,63 +120,42 @@ class RecordedSteps:
         self._records = iter(records)
         self._latest: dict[str, cerulion.Record] = {}
         # Delay mode keeps, per topic, the observations seen so far sorted by
-        # ``(log_time_ns, file position)``, minus those that only an action with
-        # an earlier log time than every action so far could still pair. Those
-        # are dropped, which keeps memory bounded on ordered replays, and are
-        # found again by reading the records before the action a second time
-        # when such an action arrives and the records can be read again.
-        # Records from a one-shot iterator cannot be read again, so an action
-        # that needs a dropped observation then raises ``ValueError``.
+        # ``(log_time_ns, file position)``, minus those that an action whose
+        # cutoff is at or after the current cutoff could not pair. The current
+        # cutoff follows the newest record read, so a record logged after a
+        # clock reset moves it back. Dropped observations keep memory bounded
+        # on ordered replays. When an action with an earlier cutoff needs a
+        # dropped observation, the records before it are read again and every
+        # observation is kept from then on. Records from a one-shot iterator
+        # cannot be read again, so that action then raises ``ValueError``.
         self._history: dict[str, deque[cerulion.Record]] = {
             topic: deque() for topic in self.observation_topics
         }
-        self._dropped_max_ns: dict[str, int | None] = {
-            topic: None for topic in self.observation_topics
-        }
+        # Log times of the observations dropped on each topic, ascending. They
+        # tell whether a dropped observation could pair an action, without
+        # keeping the observation itself.
+        self._dropped_ns: dict[str, list[int]] = {topic: [] for topic in self.observation_topics}
         self._position = 0
         self._delay = self.observation_delay_ns or 0
-        self._horizon = -1
+        self._keep_all = False
         self._index = 0
 
     def __iter__(self) -> Iterator[Step]:
         return self
 
-    def _observe(self, topic: str, record: cerulion.Record) -> None:
-        history = self._history[topic]
-        # Equal log times keep file order: a later record goes after earlier ones.
-        if history and record.log_time_ns < history[-1].log_time_ns:
-            history.insert(bisect_right(history, record.log_time_ns, key=_log_time), record)
-        else:
-            history.append(record)
-        if record.log_time_ns > self._horizon:
-            self._horizon = record.log_time_ns
-            self._drop_unneeded(record.log_time_ns - self._delay)
-        elif self._horizon >= 0:
-            self._drop_topic(topic, self._horizon - self._delay)
-
     def _drop_topic(self, topic: str, cutoff: int) -> None:
         history = self._history[topic]
         # The second oldest is superseded once its log time is at or before the cutoff.
         if len(history) > 1 and history[1].log_time_ns <= cutoff:
-            prev = self._dropped_max_ns[topic]
+            dropped = self._dropped_ns[topic]
             while len(history) > 1 and history[1].log_time_ns <= cutoff:
-                old = history.popleft()
-                if prev is None or old.log_time_ns > prev:
-                    prev = old.log_time_ns
-            self._dropped_max_ns[topic] = prev
-
-    def _drop_unneeded(self, cutoff: int) -> None:
-        """Drop observations that only an action logged before every action so
-        far, and before the newest observation, could still pair.
-
-        An action logged at or after the newest observation and action so far
-        has a cutoff at or after that time minus the delay. It pairs the newest
-        observation at or before its cutoff, or a later one, never one before
-        the newest observation at or before that cutoff. ``cutoff`` is that
-        time minus the delay, and it never decreases.
-        """
-        for topic in self._history:
-            self._drop_topic(topic, cutoff)
+                key = history.popleft().log_time_ns
+                # Dropped log times leave in ascending order, except that an
+                # observation inserted out of order can leave after a later one.
+                if not dropped or key >= dropped[-1]:
+                    dropped.append(key)
+                else:
+                    dropped.insert(bisect_right(dropped, key), key)
 
     def _pair_with_delay(
         self, action: cerulion.Record, position: int
@@ -179,33 +167,42 @@ class RecordedSteps:
         paired: dict[str, cerulion.Record] = {}
         for topic in self.observation_topics:
             history = self._history[topic]
-            dropped_max = self._dropped_max_ns[topic]
             if history and history[-1].log_time_ns <= cutoff:
-                candidate = history[-1]
+                index = len(history) - 1
             elif not history or cutoff < history[0].log_time_ns:
-                if dropped_max is None:
-                    return None
-                needs_earlier = True
-                continue
+                index = -1
             else:
-                candidate = history[bisect_right(history, cutoff, key=_log_time) - 1]
-            # Every dropped record on ``topic`` has ``log_time_ns <= dropped_max``
-            # and an earlier file position than any record still kept with
-            # ``log_time_ns >= dropped_max``, so a dropped record can only beat
-            # ``candidate`` when ``candidate.log_time_ns < dropped_max``.
-            if dropped_max is not None and candidate.log_time_ns < dropped_max:
-                needs_earlier = True
+                index = bisect_right(history, cutoff, key=_log_time) - 1
+            # A dropped observation is eligible when its log time is at or
+            # before the cutoff. It beats the kept candidate only when its log
+            # time is later: a dropped observation with the same log time has
+            # an earlier file position, because equal log times leave the
+            # sorted history from the front first.
+            dropped = self._dropped_ns[topic]
+            if not dropped:
+                lost = False
+            elif index < 0:
+                lost = dropped[0] <= cutoff
             else:
-                paired[topic] = candidate
+                floor = history[index].log_time_ns
+                lost = dropped[-1] > floor and bisect_right(dropped, cutoff) > bisect_right(
+                    dropped, floor
+                )
+            if lost:
+                needs_earlier = True
+            elif index < 0:
+                return None
+            else:
+                paired[topic] = history[index]
         if needs_earlier:
             earlier = self._earlier(cutoff, position)
             for topic in self.observation_topics:
                 if topic not in earlier:
                     return None
             paired = earlier
-        if log_time > self._horizon:
-            self._horizon = log_time
-            self._drop_unneeded(cutoff)
+        if not self._keep_all:
+            for topic in self._history:
+                self._drop_topic(topic, cutoff)
         return paired
 
     def _earlier(self, cutoff: int, position: int) -> dict[str, cerulion.Record]:
@@ -213,21 +210,41 @@ class RecordedSteps:
         the records before ``position``, for topics whose candidates were dropped."""
         if self._reread is None:
             raise ValueError(
-                "an action logged before an earlier action needs an observation that "
-                "recorded_steps() already released; pass a bag or a sequence of records "
-                "so earlier observations can be read again"
+                "pairing this action needs an observation that was released because a "
+                "later record had a later log time, and these records cannot be read "
+                "again; pass a bag or a sequence of records so earlier observations "
+                "can be read again"
             )
-        best: dict[str, tuple[tuple[int, int], cerulion.Record]] = {}
-        counts = dict.fromkeys(self.observation_topics, 0)
+        # Read the prefix once and keep every observation from now on, so later
+        # actions with earlier cutoffs are answered from memory.
+        self._restore(position)
+        best: dict[str, cerulion.Record] = {}
+        for topic in self.observation_topics:
+            history = self._history[topic]
+            index = bisect_right(history, cutoff, key=_log_time)
+            if index:
+                best[topic] = history[index - 1]
+        return best
+
+    def _restore(self, position: int) -> None:
+        """Rebuild the observation history from every record before the action."""
+        history: dict[str, deque[cerulion.Record]] = {
+            topic: deque() for topic in self.observation_topics
+        }
+        assert self._reread is not None
         for i, (topic, record) in enumerate(self._reread()):
             if i >= position:
                 break
-            if topic in counts:
-                key = (record.log_time_ns, counts[topic])
-                counts[topic] += 1
-                if record.log_time_ns <= cutoff and (topic not in best or key > best[topic][0]):
-                    best[topic] = (key, record)
-        return {topic: entry[1] for topic, entry in best.items()}
+            kept = history.get(topic)
+            if kept is None:
+                continue
+            if kept and record.log_time_ns < kept[-1].log_time_ns:
+                kept.insert(bisect_right(kept, record.log_time_ns, key=_log_time), record)
+            else:
+                kept.append(record)
+        self._history = history
+        self._dropped_ns = {topic: [] for topic in self.observation_topics}
+        self._keep_all = True
 
     def __next__(self) -> Step:
         if self.observation_delay_ns is None:
@@ -255,7 +272,14 @@ class RecordedSteps:
                 self._index += 1
                 return step
             if topic in self.observation_topics:
-                self._observe(topic, record)
+                history = self._history[topic]
+                if history and record.log_time_ns < history[-1].log_time_ns:
+                    history.insert(bisect_right(history, record.log_time_ns, key=_log_time), record)
+                else:
+                    history.append(record)
+                cutoff = record.log_time_ns - self._delay
+                if not self._keep_all and len(history) > 1 and history[1].log_time_ns <= cutoff:
+                    self._drop_topic(topic, cutoff)
         self._history.clear()
         self._latest.clear()
         raise StopIteration

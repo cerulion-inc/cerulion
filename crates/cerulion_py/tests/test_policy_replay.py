@@ -843,3 +843,135 @@ def test_observation_delay_ns_zero_drops_superseded_frames_on_frozen_timestamp()
     paired = list(RecordedSteps(frozen_stream(), "/o", "/a", observation_delay_ns=0))
     assert [(s.action.sequence, s.observation["/o"].sequence) for s in paired] == [(0, 19)]
     assert peak_alive == 1
+
+
+GREPTILE_CLOCK_RESET = [
+    ("/o", 0, 10000),
+    ("/o", 1, 100),
+    ("/o", 2, 200),
+    ("/a", 0, 230),
+    ("/o", 3, 300),
+    ("/a", 1, 330),
+]
+
+
+def test_observation_delay_ns_pairs_after_a_clock_reset_from_a_bag(tmp_path):
+    # Observations at 10000, 100, 200, action at 230, observation at 300,
+    # action at 330; delay 100. The actions pair the observations at 100 and 200.
+    path = tmp_path / "clock_reset.mcap"
+    write_timed_bag(path, GREPTILE_CLOCK_RESET)
+    assert bag_pairs(path, 100) == ([(0, 230, 1, 100), (1, 330, 2, 200)], 0)
+
+
+def test_observation_delay_ns_pairs_after_a_clock_reset_from_a_generator():
+    # The same records from a one-shot iterator, which cannot be read again.
+    def one_shot():
+        for topic, sequence, log_time_ns in GREPTILE_CLOCK_RESET:
+            yield topic, timed_record(sequence, [float(sequence)], log_time_ns)
+
+    steps_iter = RecordedSteps(one_shot(), "/o", "/a", observation_delay_ns=100)
+    paired = [
+        (s.action.sequence, s.action.log_time_ns, s.observation["/o"].sequence, s.observation["/o"].log_time_ns)
+        for s in steps_iter
+    ]
+    assert paired == [(0, 230, 1, 100), (1, 330, 2, 200)]
+    assert steps_iter.skipped == 0
+
+
+class CountingBag:
+    """Wraps an open bag and counts the calls to messages."""
+
+    def __init__(self, bag):
+        self.bag = bag
+        self.calls = 0
+
+    def messages(self, topics):
+        self.calls += 1
+        return self.bag.messages(topics)
+
+
+def test_observation_delay_ns_reads_a_bag_once_after_a_future_dated_first_observation(tmp_path):
+    # One observation dated far in the future, then 1500 ordered pairs with
+    # delay 0. Each action pairs the observation with the same log time. The
+    # bag is read once: no action reads earlier records again.
+    rows = [("/o", 0, 10**12)]
+    for i in range(1500):
+        t = (i + 1) * 1000
+        rows.append(("/o", i + 1, t))
+        rows.append(("/a", i, t))
+    path = tmp_path / "future_first.mcap"
+    write_timed_bag(path, rows)
+    expected = [(i, (i + 1) * 1000, i + 1, (i + 1) * 1000) for i in range(1500)]
+    most_kept = 0
+    with cerulion.open_bag(path) as bag:
+        counting = CountingBag(bag)
+        steps_iter = recorded_steps(counting, ["/o"], "/a", observation_delay_ns=0)
+        pairs = []
+        for s in steps_iter:
+            pairs.append(
+                (s.action.sequence, s.action.log_time_ns, s.observation["/o"].sequence, s.observation["/o"].log_time_ns)
+            )
+            most_kept = max(most_kept, len(steps_iter._history["/o"]))
+    assert pairs == expected
+    assert steps_iter.skipped == 0
+    assert counting.calls == 1
+    assert most_kept <= 2
+
+
+def bag_pairs_counting(bag, delay):
+    steps_iter = recorded_steps(bag, ["/o"], "/a", observation_delay_ns=delay)
+    pairs = [
+        (s.action.sequence, s.action.log_time_ns, s.observation["/o"].sequence, s.observation["/o"].log_time_ns)
+        for s in steps_iter
+    ]
+    return pairs, steps_iter.skipped
+
+
+def test_observation_delay_ns_reads_a_bag_again_once_for_actions_whose_log_time_goes_back(tmp_path):
+    # 1500 ordered pairs, then 750 actions whose log time walks back through
+    # the stream; delay 0. Earlier observations are read again once, and every
+    # action pairs the observation with the same log time.
+    rows = []
+    for i in range(1500):
+        rows.append(("/o", i, i * 1000))
+        rows.append(("/a", i, i * 1000))
+    back = [(1500 - 2 * j) * 1000 for j in range(750)]
+    for j, t in enumerate(back):
+        rows.append(("/a", 1500 + j, t))
+    path = tmp_path / "going_back_many.mcap"
+    write_timed_bag(path, rows)
+    expected = [(i, i * 1000, i, i * 1000) for i in range(1500)]
+    expected += [(1500 + j, t, min(t // 1000, 1499), min(t, 1499000)) for j, t in enumerate(back)]
+    with cerulion.open_bag(path) as bag:
+        counting = CountingBag(bag)
+        pairs, skipped = bag_pairs_counting(counting, 0)
+    assert pairs == expected
+    assert skipped == 0
+    assert counting.calls == 2
+
+
+def test_observation_delay_ns_one_shot_iterator_raises_only_for_a_released_observation():
+    # Observations at 10..200 every 10, action at 200, then action at 50; delay 0.
+    # The action at 200 releases the observations before 200, so the action at
+    # 50 needs a released observation and raises ValueError.
+    def released():
+        for i in range(20):
+            yield "/o", timed_record(i, [float(i)], (i + 1) * 10)
+        yield "/a", timed_record(0, [0.0], 200)
+        yield "/a", timed_record(1, [1.0], 50)
+
+    with pytest.raises(ValueError, match="needs an observation that was released"):
+        list(RecordedSteps(released(), "/o", "/a", observation_delay_ns=0))
+
+    # The same stream, but the last action at 5 is before every observation.
+    # No observation can pair it, so it is skipped instead of raising.
+    def skipped_action():
+        for i in range(20):
+            yield "/o", timed_record(i, [float(i)], (i + 1) * 10)
+        yield "/a", timed_record(0, [0.0], 200)
+        yield "/a", timed_record(1, [1.0], 5)
+
+    steps_iter = RecordedSteps(skipped_action(), "/o", "/a", observation_delay_ns=0)
+    paired = [(s.action.sequence, s.observation["/o"].sequence) for s in steps_iter]
+    assert paired == [(0, 19)]
+    assert steps_iter.skipped == 1
