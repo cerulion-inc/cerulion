@@ -557,7 +557,7 @@ const INGRESS_ROUTE_APPARENT_BUDGET_BYTES: usize = 64 * 1024 * 1024;
 
 /// The receive-queue depth an INGRESS route's iceoryx2 service is
 /// created with — the ceiling every consumer of that route inherits, including
-/// the recorder's `create_data_only_subscriber` tap, which passes
+/// the continuous recorder's data-only tap, which passes
 /// `buffer_size: None`.
 ///
 /// # Why ingress routes need their own rule
@@ -900,20 +900,12 @@ pub fn flashback_service_buffer_ceiling(budget_bytes: u64, max_slice_len: usize)
     .max(DEFAULT_SUBSCRIBER_BUFFER_SIZE)
 }
 
-/// How a data-only tap picks its receive-queue depth.
-///
-/// A THREE-way choice rather than an `Option<usize>`, because the third arm is a
-/// different KIND of request: `Fixed` names a depth the caller already decided,
-/// while `Budget` names a byte ceiling the transport prices against the topic's
-/// real slot layout — a decision only the transport can take, since the slice
-/// lives on the publisher's dynamic config.
-///
-/// It is private: the choice is expressed by WHICH constructor a caller reaches
-/// for, which is what makes the `--record` / window-only mode gate structural.
-enum TapDepth {
-    /// The service ceiling — the deepest view the topic provisioned. The
-    /// explicit `--record` recorder's tap, lossless-by-provisioning.
+/// Queue depth and history policy selected by the data-only tap constructor.
+enum TapConfig {
+    /// The service ceiling with the service's default history.
     Ceiling,
+    /// The same queue depth, but only frames sent after attachment.
+    ContinuousRecording,
     /// An explicit depth, clamped into `1 ..= ceiling` (the liveness observer).
     Fixed(usize),
     /// A BYTE budget priced over [`iceoryx2_slot_bytes`]:
@@ -5667,15 +5659,14 @@ impl TransportManager {
     /// zero-copy SHM reader that opens ONLY the topic's data pub/sub service and
     /// registers NO event `Listener` or `Notifier`.
     ///
-    /// This is the record/replay tap's constructor and the STRUCTURAL
-    /// fix: a subscriber that never opens the event service registers no listener
+    /// This keeps the service's default history. A subscriber that never
+    /// opens the event service registers no listener
     /// connection there, so the publisher's notifier send loop finds zero tap
     /// connections → zero `SentSample` sends → zero failed sends, at default
     /// sysctls, under any drain stall or publish rate (see [`DataOnlySubscriber`]
-    /// for the full mechanism + safety argument). It replaces the listener-full
-    /// [`Self::create_subscriber_open_only`] at the `bagd` recorder and replay
-    /// capture tap sites; introspection (`topic echo`/`hz`/`info`), which genuinely
-    /// consumes its listener, keeps the open-only path.
+    /// for the full mechanism + safety argument). Introspection
+    /// (`topic echo`/`hz`/`info`) consumes its listener and keeps the
+    /// [`Self::create_subscriber_open_only`] path.
     ///
     /// Like [`Self::create_subscriber_open_only`] the data service is opened
     /// open-only (`.open()`, never `open_or_create`) — a missing topic dies
@@ -5685,7 +5676,17 @@ impl TransportManager {
     /// static config, removing any doubt about a phantom connection).
     #[must_use = "subscriber creation result must be checked"]
     pub fn create_data_only_subscriber(&self, topic: &str) -> TransportResult<DataOnlySubscriber> {
-        self.create_data_only_subscriber_inner(topic, TapDepth::Ceiling)
+        self.create_data_only_subscriber_inner(topic, TapConfig::Ceiling)
+    }
+
+    /// Open a continuous recording tap at full queue depth without retained frames.
+    #[doc(hidden)]
+    #[must_use = "subscriber creation result must be checked"]
+    pub fn create_continuous_recording_tap(
+        &self,
+        topic: &str,
+    ) -> TransportResult<DataOnlySubscriber> {
+        self.create_data_only_subscriber_inner(topic, TapConfig::ContinuousRecording)
     }
 
     /// [`Self::create_data_only_subscriber`] with an explicit
@@ -5729,7 +5730,7 @@ impl TransportManager {
         topic: &str,
         buffer_size: usize,
     ) -> TransportResult<DataOnlySubscriber> {
-        self.create_data_only_subscriber_inner(topic, TapDepth::Fixed(buffer_size))
+        self.create_data_only_subscriber_inner(topic, TapConfig::Fixed(buffer_size))
     }
 
     /// A data-only tap whose depth is
@@ -5737,7 +5738,7 @@ impl TransportManager {
     /// the service ceiling.
     ///
     /// This is the **window-only** Flashback recorder's constructor, and it is a
-    /// SEPARATE entry point on purpose. `create_data_only_subscriber` serves an
+    /// SEPARATE entry point on purpose. `create_continuous_recording_tap` serves an
     /// explicit `--record` recorder, whose ceiling-deep tap is the replay-grade
     /// loss boundary sized from a measured drain stall; switching THAT
     /// constructor would be an ungated flag-day on it. The mode gate is
@@ -5774,13 +5775,13 @@ impl TransportManager {
         topic: &str,
         budget_bytes: u64,
     ) -> TransportResult<DataOnlySubscriber> {
-        self.create_data_only_subscriber_inner(topic, TapDepth::Budget(budget_bytes))
+        self.create_data_only_subscriber_inner(topic, TapConfig::Budget(budget_bytes))
     }
 
     fn create_data_only_subscriber_inner(
         &self,
         topic: &str,
-        depth: TapDepth,
+        config: TapConfig,
     ) -> TransportResult<DataOnlySubscriber> {
         let topic_owned = topic.to_string();
         let map_err = move |reason: String| TransportError::SubscriberCreation {
@@ -5815,21 +5816,21 @@ impl TransportManager {
             })?;
         wire_header_attribute::check_opened(topic, data_service.attributes()).map_err(&map_err)?;
 
-        // Subscriber port only (`TapDepth::Ceiling` → the service ceiling, the
-        // deepest view the recording tap provisioned; the liveness sampling
-        // observer asks for a shallow one and the window-only Flashback recorder
-        // asks for a budgeted one). NO listener, NO notifier.
         let ceiling = data_service.static_config().subscriber_max_buffer_size();
         let mut subscriber_builder = data_service.subscriber_builder();
-        match depth {
-            TapDepth::Ceiling => {}
-            TapDepth::Fixed(requested) => {
+        match config {
+            TapConfig::Ceiling => {}
+            TapConfig::ContinuousRecording => {
+                // iceoryx2 can deliver history on the next send even without a notifier.
+                subscriber_builder = subscriber_builder.history_request(0);
+            }
+            TapConfig::Fixed(requested) => {
                 // Clamp into the service's legal range — see the
                 // `create_data_only_subscriber_with_buffer` docs.
                 subscriber_builder =
                     subscriber_builder.buffer_size(requested.clamp(1, ceiling.max(1)));
             }
-            TapDepth::Budget(budget_bytes) => {
+            TapConfig::Budget(budget_bytes) => {
                 // The slice is a PUBLISHER property; read it live off the handle
                 // this tap already holds. MAX across publishers — the tap can be
                 // handed a chunk from any of them. The SAME read the tap's own

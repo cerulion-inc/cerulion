@@ -829,11 +829,13 @@ impl ScriptedNetd {
                             };
                             let replies = served
                                 .iter()
-                                .filter(|t| t.qualified == requested)
+                                .filter(|t| t.qualified == requested && v["robot"] == t.robot)
                                 .map(|t| {
                                     let mut docs = vec![doc_for(t)];
                                     for dep in &t.deps {
-                                        if let Some(d) = served.iter().find(|o| &o.qualified == dep)
+                                        if let Some(d) = served
+                                            .iter()
+                                            .find(|o| o.robot == t.robot && &o.qualified == dep)
                                         {
                                             docs.push(doc_for(d));
                                         }
@@ -1391,28 +1393,13 @@ fn a_peers_definition_of_a_vendored_type_never_reaches_the_bag() {
     );
 }
 
-/// A workspace schema the recorder cannot RE-PARSE is still describable.
-///
-/// `schemas/<name>.yaml` is the documented first-class workspace format — what
-/// `cerulion schema create` writes — and `build_schema_docs` ships those docs
-/// with a TRUTHFUL recomputed hash. The recorder's own re-parse cannot read
-/// them: the YAML parser lives in `cerulion_cli_engine`, which depends on this
-/// crate. So the recomputation returns NOTHING for such a name, and reading that
-/// absence as a NEGATIVE verdict made a correctly-named channel whose text is
-/// right there in the attachment grade `Observability` — escalating
-/// `is_incomplete()` and printing "every channel records a bare wire hash, so
-/// the bag renders nothing on any machine", false on both halves.
-///
-/// A/B with ONLY the encoding tag flipped, both arms in one body, because the
-/// claim is that the two are indistinguishable to the grade: the recorder
-/// checked nothing about the YAML doc, and a grade must not assert what it did
-/// not check. The MSG arm is the anti-tautology half — without it, "YAML grades
-/// Full" is satisfied by a predicate that grades everything Full.
+/// Preserve an unambiguous original binding for opaque workspace YAML.
+/// A parseable document that disagrees with the wire is a different case.
 #[test]
 fn a_workspace_schema_the_recorder_cannot_reparse_is_still_describable() {
     const NAME: &str = "yaml_msgs/Thing";
     const MSG_TEXT: &str = "float64 a\nfloat64 b\n";
-    // What `cerulion schema create` writes — the recorder has no parser for it.
+    // Opaque to the workspace parser, which requires a top-level schemas map.
     const YAML_TEXT: &str =
         "name: Thing\npackage: yaml_msgs\nfields:\n  - a: float64\n  - b: float64\n";
 
@@ -1426,15 +1413,18 @@ fn a_workspace_schema_the_recorder_cannot_reparse_is_still_describable() {
     // them is the encoding tag on the doc.
     let hash = parsed[0].schema_hash();
 
-    // A `.msg` the recorder CAN parse and which FAILS — the third arm, and the
-    // one that keeps the YAML fallback SCOPED. "Not checked" earns the benefit
-    // of the doubt; "checked, and the check failed" does not. Without this arm a
-    // fallback widened to any-doc-at-all passes every other test in this file.
+    const STALE_YAML: &str = "schemas:\n  yaml_msgs/Thing:\n    fields:\n      uint32 x:\n";
     const BROKEN_MSG_TEXT: &str = "float64[[ x\n";
 
     for (label, encoding, text, expect_full) in [
         ("msg", cerulion_core::SchemaEncoding::Msg, MSG_TEXT, true),
         ("yaml", cerulion_core::SchemaEncoding::Yaml, YAML_TEXT, true),
+        (
+            "stale-yaml",
+            cerulion_core::SchemaEncoding::Yaml,
+            STALE_YAML,
+            false,
+        ),
         (
             "broken-msg",
             cerulion_core::SchemaEncoding::Msg,
@@ -1478,6 +1468,8 @@ fn a_workspace_schema_the_recorder_cannot_reparse_is_still_describable() {
 
         let (name, _, _) = descriptor_of(&out, &topic);
         assert_eq!(name, NAME, "[{label}] precondition: the channel was named");
+        let written = BagReader::open(&out).unwrap().schema_catalog().unwrap();
+        assert_eq!(written.name_for_hash(hash), expect_full.then_some(NAME));
         let docs = bag_schema_docs(&out);
         assert!(
             docs.iter().any(|d| d.qualified == NAME),
@@ -1493,11 +1485,7 @@ fn a_workspace_schema_the_recorder_cannot_reparse_is_still_describable() {
         assert_eq!(
             coverage.replay_grade,
             Some(expected),
-            "[{label}] a channel named from a doc the bag CARRIES is describable when the \
-             recorder could not CHECK it (the YAML arm — 'not checked' is not a negative \
-             verdict), and NOT describable when the recorder checked and the check failed \
-             (the broken-msg arm — that is evidence, and it is what keeps the fallback \
-             scoped to the encodings this crate has no parser for)"
+            "[{label}] the grade must agree with the binding"
         );
         assert_eq!(
             coverage.is_incomplete(),
@@ -1575,6 +1563,8 @@ fn a_closure_that_does_not_recompute_the_channels_hash_is_not_replay_grade() {
     let (name, _, hash) = descriptor_of(&out, &topic);
     assert_eq!(name, NAME, "the catalog's binding named it");
     assert_eq!(hash, stale_hash, "the wire hash is recorded verbatim");
+    let written = BagReader::open(&out).unwrap().schema_catalog().unwrap();
+    assert_eq!(written.name_for_hash(stale_hash), None);
     let docs = bag_schema_docs(&out);
     assert!(
         docs.iter().any(|d| d.qualified == NAME),
@@ -1680,4 +1670,517 @@ fn a_peer_whose_doc_disagrees_with_the_wire_cannot_rename_the_channel() {
         Some(ReplayGrade::Observability),
         "nothing in this bag is describable"
     );
+}
+
+#[test]
+fn a_declared_workspace_override_keeps_its_own_binding() {
+    use cerulion_core::SchemaEncoding;
+
+    check_override(SchemaEncoding::Msg);
+    check_override(SchemaEncoding::Yaml);
+}
+
+fn check_override(encoding: cerulion_core::SchemaEncoding) {
+    use native_ros2_messages::geometry_msgs::Vector3;
+
+    let name = VECTOR;
+    let (workspace, hash) = vector_catalog(encoding);
+    let text = workspace.docs[0].text.clone();
+    assert_ne!(hash, Vector3::SCHEMA_HASH);
+    let mgr = make_manager(16);
+    let topic = unique_topic("shadow");
+    let builtin = unique_topic("native");
+    let out = unique_out("shadow");
+    let ready = unique_out("shadow_ready");
+    let mut publisher = producer(&mgr, &topic);
+    let mut native = producer(&mgr, &builtin);
+    let shutdown = Arc::new(AtomicBool::new(false));
+    let declared = cerulion_bag::TopicSchema {
+        topic: topic.clone(),
+        schema_name: name.into(),
+        schema_hash: hash,
+        wire_fixed_size: 32,
+    };
+    let mut cfg = cfg_for(
+        out.clone(),
+        vec![TapSpec::exact(&topic, declared), TapSpec::attach(&builtin)],
+        ready.clone(),
+    );
+    cfg.discover_live = false;
+    cfg.schema_catalog = Some(workspace);
+    let handle = spawn_bagd(mgr.clone(), cfg, shutdown.clone());
+    await_bagd_ready(&ready, "workspace override");
+    assert_eq!(
+        native
+            .publish_raw(&build_frame(Vector3::SCHEMA_HASH, 0, 1000, &[0; 24]))
+            .unwrap(),
+        1
+    );
+    assert_eq!(
+        publisher
+            .publish_raw(&build_frame(hash, 0, 1000, &[0; 32]))
+            .unwrap(),
+        1
+    );
+    finish(handle, &shutdown);
+    assert_eq!(descriptor_of(&out, &topic), (name.into(), 32, hash));
+    let catalog = BagReader::open(&out).unwrap().schema_catalog().unwrap();
+    assert_eq!(catalog.docs[0].text, text);
+    assert_eq!(catalog.name_for_hash(hash), Some(name));
+    assert_eq!(catalog.name_for_hash(Vector3::SCHEMA_HASH), None);
+    assert_eq!(read_coverage(&out).replay_grade, Some(ReplayGrade::Partial));
+}
+
+#[test]
+#[serial_test::serial]
+fn a_late_conflicting_type_cannot_claim_full_replay() {
+    check_late_schema(false, None, "uint64 x\n");
+}
+
+#[test]
+#[serial_test::serial]
+fn a_late_conflicting_dependency_cannot_claim_full_replay() {
+    check_late_schema(true, None, "uint64 x\n");
+    check_late_schema(true, None, "uint32 x\n");
+}
+
+const YAML_LEAF: &str = "schemas:\n  probe/Leaf:\n    fields:\n      uint32 x:\n";
+
+#[test]
+#[serial_test::serial]
+fn late_schema_must_match_the_workspace_yaml() {
+    check_late_schema(false, Some(YAML_LEAF), "uint64 x\n");
+    check_late_schema(false, Some(YAML_LEAF), "uint32 x\n");
+}
+
+#[test]
+#[serial_test::serial]
+fn late_schema_must_match_the_nested_workspace_yaml() {
+    check_late_schema(true, Some(YAML_LEAF), "uint64 x\n");
+    check_late_schema(true, Some(YAML_LEAF), "uint32 x\n");
+}
+
+fn check_late_schema(nested: bool, yaml: Option<&str>, new: &str) {
+    use cerulion_core::codegen::{parse_rosmsg, resolve_fixed_nested};
+
+    const WAIT: Duration = Duration::from_secs(15);
+    let initial = unique_topic("first");
+    let late = unique_topic("second");
+    let local = unique_topic("local");
+    let old = "uint32 x\n";
+    let matching = new == old;
+    let root = "probe/Leaf leaf\n";
+    let old_hash = parse_rosmsg(old, "Leaf", Some("probe"))
+        .unwrap()
+        .schema_hash();
+    let mut types = vec![
+        parse_rosmsg(new, "Leaf", Some("probe")).unwrap(),
+        parse_rosmsg(root, "Root", Some("probe")).unwrap(),
+    ];
+    assert!(resolve_fixed_nested(&mut types).is_empty());
+    let late_type = &types[usize::from(nested)];
+    let late_hash = late_type.schema_hash();
+    assert_eq!(old_hash == late_hash, matching && !nested);
+    let leaf = |robot: &str, topic, text: &str| ServedType {
+        robot: robot.into(),
+        topic,
+        qualified: "probe/Leaf".into(),
+        text: text.into(),
+        deps: vec![],
+    };
+    let mut served = vec![
+        leaf("first", initial.clone(), old),
+        leaf(
+            "second",
+            if nested {
+                unique_topic("dep")
+            } else {
+                late.clone()
+            },
+            new,
+        ),
+    ];
+    if nested {
+        served.push(ServedType {
+            robot: "second".into(),
+            topic: late.clone(),
+            qualified: "probe/Root".into(),
+            text: root.into(),
+            deps: vec!["probe/Leaf".into()],
+        });
+    }
+    let (netd, sock) = ScriptedNetd::spawn("drift", served);
+    let _env = EnvGuard::set(cerulion_netd::SOCKET_ENV, &sock);
+    let mgr = make_manager(16);
+    let out = unique_out("drift");
+    let ready = unique_out("drift_ready");
+    let mut first = producer(&mgr, &initial);
+    let mut builtin = producer(&mgr, &local);
+    let shutdown = Arc::new(AtomicBool::new(false));
+    let mut cfg = cfg_for(
+        out.clone(),
+        vec![TapSpec::attach(&initial), TapSpec::attach(&local)],
+        ready.clone(),
+    );
+    cfg.schema_demand = WAIT * 3;
+    cfg.schema_wait = WAIT;
+    if let Some(text) = yaml {
+        let schema = cerulion_core::dynamic::parse_yaml_schemas(text)
+            .unwrap()
+            .remove(0);
+        assert_eq!(schema.schema_hash(), old_hash);
+        cfg.schema_catalog = Some(cerulion_bag::BagSchemaCatalog::new(
+            vec![cerulion_core::SchemaDoc {
+                qualified: schema.qualified_name(),
+                encoding: cerulion_core::SchemaEncoding::Yaml,
+                text: text.into(),
+                deps: vec![],
+            }],
+            vec![cerulion_core::SchemaHashName {
+                schema_hash: old_hash,
+                qualified: schema.qualified_name(),
+            }],
+        ));
+    }
+    let handle = spawn_bagd(mgr.clone(), cfg, shutdown.clone());
+    await_bagd_ready(&ready, "schema conflict");
+
+    // The local topic has no peer answer. Its next catalog query proves the
+    // resolver published the previous round before we send the first frame.
+    let wait_for_round = |n| {
+        assert!(await_condition(WAIT, || netd.schema_calls() >= n));
+        let calls = netd.catalog_calls();
+        assert!(await_condition(WAIT, || netd.catalog_calls() > calls));
+    };
+    wait_for_round(1);
+    let twist = build_frame(Twist::SCHEMA_HASH, 0, 1000, &[0; Twist::WIRE_FIXED_SIZE]);
+    assert_eq!(builtin.publish_raw(&twist).unwrap(), 1);
+    assert_eq!(
+        first
+            .publish_raw(&build_frame(old_hash, 0, 1000, &42u32.to_le_bytes()))
+            .unwrap(),
+        1
+    );
+    assert!(wait_for_file(&out, WAIT));
+    let mut second = producer(&mgr, &late);
+    wait_for_round(2);
+    let size = if matching { 4 } else { 8 };
+    assert_eq!(
+        second
+            .publish_raw(&build_frame(
+                late_hash,
+                0,
+                1001,
+                &43u64.to_le_bytes()[..size]
+            ))
+            .unwrap(),
+        1
+    );
+    finish(handle, &shutdown);
+
+    let coverage = read_coverage(&out);
+    assert_eq!(
+        descriptor_of(&out, &initial),
+        ("probe/Leaf".into(), 4, old_hash)
+    );
+    assert_eq!(
+        descriptor_of(&out, &late),
+        (late_type.qualified_name(), size as u32, late_hash)
+    );
+    let docs = bag_schema_docs(&out);
+    assert_eq!(
+        docs.iter()
+            .find(|d| d.qualified == "probe/Leaf")
+            .unwrap()
+            .text,
+        yaml.unwrap_or(old)
+    );
+    assert_eq!(coverage.tapped[&late].frames_recorded, 1);
+    // Workspace YAML names are package-less. Even the same leaf layout
+    // cannot resolve a package-qualified reference in a ROS message.
+    let reachable = matching && !(nested && yaml.is_some());
+    let expected = if reachable {
+        ReplayGrade::Full
+    } else {
+        ReplayGrade::Partial
+    };
+    assert_eq!(coverage.replay_grade, Some(expected));
+    let catalog = BagReader::open(&out).unwrap().schema_catalog().unwrap();
+    assert_eq!(catalog.name_for_hash(old_hash), Some("probe/Leaf"));
+    assert_eq!(
+        catalog.name_for_hash(late_hash),
+        reachable.then_some(late_type.qualified_name().as_str())
+    );
+}
+
+const VECTOR: &str = "geometry_msgs/Vector3";
+const VECTOR_OVERRIDE: &str = "float64 x\nfloat64 y\nfloat64 z\nfloat64 w\n";
+const WRAPPER: &str = "probe/Root";
+const WRAPPER_MSG: &str = "geometry_msgs/Vector3 v\n";
+const NATIVE_ROOT: u64 = 12187136687385866381;
+const CUSTOM_ROOT: u64 = 7719401114814025278;
+
+fn vector_catalog(
+    encoding: cerulion_core::SchemaEncoding,
+) -> (cerulion_bag::BagSchemaCatalog, u64) {
+    use native_ros2_messages::geometry_msgs::Vector3;
+    let (text, schema) = match encoding {
+        cerulion_core::SchemaEncoding::Msg => (
+            VECTOR_OVERRIDE,
+            cerulion_core::codegen::parse_rosmsg(VECTOR_OVERRIDE, "Vector3", Some("geometry_msgs"))
+                .unwrap(),
+        ),
+        cerulion_core::SchemaEncoding::Yaml => {
+            let yaml = "schemas:\n  geometry_msgs/Vector3:\n    fields:\n      float64 x:\n      float64 y:\n      float64 z:\n      float64 w:\n";
+            (
+                yaml,
+                cerulion_core::dynamic::parse_yaml_schemas(yaml)
+                    .unwrap()
+                    .remove(0),
+            )
+        }
+    };
+    let custom = schema.schema_hash();
+    let catalog = cerulion_bag::BagSchemaCatalog::new(
+        vec![cerulion_core::SchemaDoc {
+            qualified: VECTOR.into(),
+            encoding,
+            text: text.into(),
+            deps: vec![],
+        }],
+        [custom, Vector3::SCHEMA_HASH]
+            .map(|schema_hash| cerulion_core::SchemaHashName {
+                qualified: VECTOR.into(),
+                schema_hash,
+            })
+            .into(),
+    );
+    (catalog, custom)
+}
+
+#[test]
+#[serial_test::serial]
+fn native_dependency_survives_late_registration() {
+    record_wrapper("root_only", Arrival::RootOnly);
+    record_wrapper("root_first", Arrival::NativeLast);
+}
+
+#[test]
+#[serial_test::serial]
+fn native_dependency_survives_earlier_registration() {
+    record_wrapper("vector_first", Arrival::NativeFirst);
+}
+
+#[test]
+#[serial_test::serial]
+fn native_dependency_is_regraded_when_an_override_is_required() {
+    record_wrapper("required_shadow", Arrival::OverrideLast);
+}
+
+enum Arrival {
+    RootOnly,
+    NativeFirst,
+    NativeLast,
+    OverrideLast,
+}
+
+fn record_wrapper(label: &str, order: Arrival) {
+    let vector_first = matches!(order, Arrival::NativeFirst);
+    let custom = matches!(order, Arrival::OverrideLast);
+    use native_ros2_messages::geometry_msgs::Vector3;
+    const WAIT: Duration = Duration::from_secs(15);
+    let root = unique_topic("wrapper");
+    let vector = unique_topic("vector");
+    let local = unique_topic("local");
+    let (netd, sock) = ScriptedNetd::spawn(
+        "wrapper",
+        vec![ServedType {
+            robot: "source".into(),
+            topic: root.clone(),
+            qualified: WRAPPER.into(),
+            text: WRAPPER_MSG.into(),
+            deps: vec![],
+        }],
+    );
+    let _env = EnvGuard::set(cerulion_netd::SOCKET_ENV, &sock);
+    let mgr = make_manager(16);
+    let out = unique_out(label);
+    let ready = unique_out("wrapper_ready");
+    let mut builtin = producer(&mgr, &local);
+    let (first, second) = if vector_first {
+        (&vector, &root)
+    } else {
+        (&root, &vector)
+    };
+    let mut initial = producer(&mgr, first);
+    let shutdown = Arc::new(AtomicBool::new(false));
+    let mut cfg = cfg_for(
+        out.clone(),
+        vec![TapSpec::attach(first), TapSpec::attach(&local)],
+        ready.clone(),
+    );
+    cfg.schema_demand = WAIT * 3;
+    cfg.schema_wait = WAIT;
+    let (mut catalog, custom_hash) = vector_catalog(cerulion_core::SchemaEncoding::Msg);
+    if custom {
+        // Only the override makes the catalog large enough to rotate.
+        cfg.size_cap_bytes = Some(32 * 1024);
+        catalog.docs[0]
+            .text
+            .push_str(&format!("# {}\n", "vector ".repeat(5000)));
+        cfg.schema_wait = Duration::from_secs(4);
+    }
+    cfg.schema_catalog = Some(catalog);
+    let handle = spawn_bagd(mgr.clone(), cfg, shutdown.clone());
+    await_bagd_ready(&ready, "wrapper");
+    let wait_for_root = || {
+        assert!(await_condition(WAIT, || netd.schema_calls() >= 1));
+        let calls = netd.catalog_calls();
+        assert!(await_condition(WAIT, || netd.catalog_calls() > calls));
+    };
+    let root_frame = build_frame(NATIVE_ROOT, 0, 1000, &[1; 24]);
+    let vector_frame = if custom {
+        build_frame(custom_hash, 0, 1001, &[2; 32])
+    } else {
+        build_frame(Vector3::SCHEMA_HASH, 0, 1001, &[2; 24])
+    };
+    if !vector_first {
+        wait_for_root();
+    }
+    if !custom {
+        assert_eq!(
+            builtin
+                .publish_raw(&build_frame(Twist::SCHEMA_HASH, 0, 999, &[0; 48]))
+                .unwrap(),
+            1
+        );
+    }
+    assert_eq!(
+        initial
+            .publish_raw(if vector_first {
+                &vector_frame
+            } else {
+                &root_frame
+            })
+            .unwrap(),
+        1
+    );
+    assert!(wait_for_file(&out, WAIT));
+    let mut late = (!matches!(order, Arrival::RootOnly)).then(|| producer(&mgr, second));
+    if let Some(publisher) = &mut late {
+        assert!(await_condition(WAIT, || mgr.topic_subscriber_count(second) == 1));
+        if vector_first {
+            wait_for_root();
+        }
+        assert_eq!(
+            publisher
+                .publish_raw(if vector_first {
+                    &root_frame
+                } else {
+                    &vector_frame
+                })
+                .unwrap(),
+            1
+        );
+    }
+    if custom {
+        assert!(wait_for_file(&out.with_extension("1.mcap"), WAIT));
+        let again = unique_topic("again");
+        let mut p = producer(&mgr, &again);
+        assert!(await_condition(WAIT, || mgr.topic_subscriber_count(&again) == 1));
+        assert_eq!(p.publish_raw(&vector_frame).unwrap(), 1);
+        let last = out.with_extension("2.mcap");
+        assert!(wait_for_file(&last, WAIT));
+        let silent = unique_topic("quiet");
+        let _silent = producer(&mgr, &silent);
+        assert!(await_condition(WAIT, || mgr
+            .topic_subscriber_count(&silent)
+            == 1));
+        let summary = finish(handle, &shutdown);
+        for file in &summary.bag_paths {
+            let catalog = BagReader::open(file).unwrap().schema_catalog().unwrap();
+            assert_eq!(catalog.name_for_hash(NATIVE_ROOT), None);
+            assert_eq!(catalog.name_for_hash(custom_hash), Some(VECTOR));
+        }
+        let coverage = read_coverage(summary.bag_paths.last().unwrap());
+        assert_eq!(coverage.tapped[&silent].frames_recorded, 0);
+        assert_eq!(coverage.tapped[&again].frames_recorded, 1);
+        assert_eq!(coverage.replay_grade, Some(ReplayGrade::Observability));
+        return;
+    }
+    finish(handle, &shutdown);
+    assert_eq!(
+        descriptor_of(&out, &root),
+        (WRAPPER.into(), 24, NATIVE_ROOT)
+    );
+    let coverage = read_coverage(&out);
+    assert_eq!(coverage.replay_grade, Some(ReplayGrade::Full));
+    let catalog = BagReader::open(&out).unwrap().schema_catalog().unwrap();
+    assert_eq!(catalog.name_for_hash(NATIVE_ROOT), Some(WRAPPER));
+    assert!(!catalog.docs.iter().any(|d| d.qualified == VECTOR));
+}
+
+#[test]
+fn a_wrapper_of_a_workspace_override_keeps_its_binding_but_cannot_claim_full_replay() {
+    local_wrapper(
+        "wrapper_msg",
+        false,
+        CUSTOM_ROOT,
+        32,
+        ReplayGrade::Observability,
+    );
+}
+
+#[test]
+fn a_packaged_dependency_is_not_replaced_by_a_package_less_yaml_name() {
+    local_wrapper("wrapper_yaml", true, NATIVE_ROOT, 24, ReplayGrade::Full);
+}
+
+fn local_wrapper(label: &str, yaml: bool, hash: u64, size: u32, grade: ReplayGrade) {
+    let (mut catalog, _) = vector_catalog(if yaml {
+        cerulion_core::SchemaEncoding::Yaml
+    } else {
+        cerulion_core::SchemaEncoding::Msg
+    });
+    catalog.docs.push(cerulion_core::SchemaDoc {
+        qualified: WRAPPER.into(),
+        encoding: cerulion_core::SchemaEncoding::Msg,
+        text: WRAPPER_MSG.into(),
+        deps: vec![VECTOR.into()],
+    });
+    catalog.hashes.push(cerulion_core::SchemaHashName {
+        schema_hash: hash,
+        qualified: WRAPPER.into(),
+    });
+    let mgr = make_manager(16);
+    let topic = unique_topic("wrapper");
+    let out = unique_out(label);
+    let ready = unique_out("local_wrapper_ready");
+    let mut publisher = producer(&mgr, &topic);
+    let shutdown = Arc::new(AtomicBool::new(false));
+    let declared = cerulion_bag::TopicSchema {
+        topic: topic.clone(),
+        schema_name: WRAPPER.into(),
+        schema_hash: hash,
+        wire_fixed_size: size,
+    };
+    let mut cfg = cfg_for(
+        out.clone(),
+        vec![TapSpec::exact(&topic, declared)],
+        ready.clone(),
+    );
+    cfg.discover_live = false;
+    cfg.schema_catalog = Some(catalog);
+    let handle = spawn_bagd(mgr.clone(), cfg, shutdown.clone());
+    await_bagd_ready(&ready, "local wrapper");
+    assert_eq!(
+        publisher
+            .publish_raw(&build_frame(hash, 0, 1000, &vec![3; size as usize]))
+            .unwrap(),
+        1
+    );
+    finish(handle, &shutdown);
+    let catalog = BagReader::open(&out).unwrap().schema_catalog().unwrap();
+    assert_eq!(catalog.name_for_hash(hash), Some(WRAPPER));
+    assert_eq!(read_coverage(&out).replay_grade, Some(grade));
 }

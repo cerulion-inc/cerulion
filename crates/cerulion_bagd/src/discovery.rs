@@ -150,7 +150,7 @@ pub enum UntappedReason {
     /// which `cerulion bag record --all` already honours by
     /// folding mirrors out of auto-selection).
     RemoteMirror {
-        /// The origin robot the mirror is attributed to.
+        /// The origin robot, or "origin unavailable" for a marker without attribution.
         robot: String,
     },
     /// The discovered-tap ceiling ([`DISCOVERY_MAX_TAPS`]) was already full.
@@ -158,34 +158,8 @@ pub enum UntappedReason {
         /// The ceiling that was hit.
         budget: usize,
     },
-    /// The topic's producer appeared AFTER the bag was created.
-    ///
-    /// MCAP channels are registered when the bag is created and are immutable
-    /// afterwards (`BagWriter::create` takes the complete topic list up front,
-    /// and rotation reuses that set verbatim), so a topic discovered later can
-    /// be given no channel to write into.
-    ///
-    /// The commonest cause of this verdict (a `ros2 attach` bridge opening its
-    /// raw routes on a COLD DDS bus) is largely self-correcting: the recorder
-    /// also holds bag creation open while a process on the machine is
-    /// demonstrably still CREATING runtime ingress routes, so a burst-and-gap
-    /// build is carried across its gaps with no operator intervention. This
-    /// verdict survives for what that hold cannot see: a producer appearing long
-    /// after its plane settled, a build that outran the hold's ceiling, and any
-    /// late producer that is not an ingress route at all.
-    ///
-    /// The manual remedy is the discovery SETTLE window, which holds bag creation open:
-    /// `CERULION_RECORD_DISCOVERY_SETTLE_MS`, which reaches EVERY path —
-    /// neither verb that reaches this verdict by default accepts a settle flag
-    /// of its own, `cerulion graph run --record` because it builds the
-    /// recorder's command line itself and `cerulion bag record --run`
-    /// because it assembles the config IN-PROCESS and spawns no
-    /// recorder at all — or `--discovery-settle-ms` when running
-    /// `cerulion bagd` by hand. It is
-    /// NOT `--schema-wait-timeout-ms`: that grace is a force-create DEADLINE
-    /// governing schema learning on already-tapped topics, and on the
-    /// `graph run --record` path every declared tap is exact-mode, so the bag
-    /// would be created on the first drive-loop pass however large it is set.
+    /// Older recorders could not add a channel to an open bag. Kept so their
+    /// manifests still report the missing topic as a coverage gap.
     AppearedAfterBagCreation,
     /// The data-only tap could not be opened (slot exhaustion, a borrow budget
     /// below the recorder's floor, a service that vanished between the scan and
@@ -281,7 +255,6 @@ impl UntappedReason {
         match self {
             // Nothing about a name changes mid-run.
             Self::ExcludedInternal => true,
-            // Channels are immutable once the bag exists; this cannot heal.
             Self::AppearedAfterBagCreation => true,
             // The budget is measured against the count of SUCCESSFULLY-ATTACHED
             // discovered taps, and a tap is never removed for the life of the
@@ -523,38 +496,35 @@ pub struct DiscoveryDecision {
 ///   already emptied of them.
 /// - `discovered_taps` — how many DISCOVERED taps are already open (declared
 ///   taps do not count against the budget).
-/// - `bag_created` — whether the bag's channels have been registered. Once true,
-///   no further topic can be recorded (channel immutability), so every unknown
-///   live topic is reported rather than tapped.
+/// - `_bag_created` is retained for existing callers. Opening the file
+///   no longer changes which topics are eligible.
 ///
 /// The walk is SORTED, so which topics win a contended budget is deterministic
 /// and reproducible rather than an artifact of service-directory iteration
 /// order.
 ///
-/// VERDICT PRECEDENCE is deliberate: a name that is excluded by rule, or that
-/// belongs to another robot, is reported as such EVEN AFTER the bag exists.
-/// Reporting `/bagd/status` or a remote mirror as "appeared after bag creation"
-/// would send the reader looking for a producer to blame and a remedy that
-/// cannot apply.
-///
-/// The `--exclude` check sits BELOW the internal-prefix and mirror folds and
-/// ABOVE the bag-created and budget verdicts, and both halves of that placement
-/// follow the rule above. The first two describe what the topic IS — the
-/// recorder's own channel, or another robot's stream — which is true whatever
-/// the operator asked and carries a remedy the operator's flag cannot change;
-/// so a `/bagd/status` matched by a broad pattern still reads
-/// `excluded_internal`, and a mirror still names its robot. The last two
-/// describe a MECHANISM (channel immutability) and a CAPACITY (the tap ceiling),
-/// and both of their remedies — widen the settle window, free up taps — are
-/// meaningless for a topic nobody wanted, which is the same reason the two folds
-/// already outrank them.
+/// Internal topics and mirrors keep their specific reasons. Operator
+/// exclusions come before the tap limit so they never count as gaps.
 pub fn plan_discovery(
     live: &[String],
     known: &BTreeSet<String>,
     mirrors: &BTreeMap<String, String>,
     excludes: &ExcludePatterns,
     discovered_taps: usize,
-    bag_created: bool,
+    _bag_created: bool,
+) -> DiscoveryDecision {
+    plan_with_mirror_check(live, known, mirrors, excludes, discovered_taps, |_| {
+        Ok(false)
+    })
+}
+
+pub(crate) fn plan_with_mirror_check(
+    live: &[String],
+    known: &BTreeSet<String>,
+    mirrors: &BTreeMap<String, String>,
+    excludes: &ExcludePatterns,
+    discovered_taps: usize,
+    is_mirror: impl Fn(&str) -> Result<bool, String>,
 ) -> DiscoveryDecision {
     let mut decision = DiscoveryDecision::default();
     // Sort + dedup: the enumerator's order is an SHM-directory artifact, and a
@@ -597,11 +567,25 @@ pub fn plan_discovery(
             ));
             continue;
         }
-        if bag_created {
-            decision
-                .skipped
-                .push((topic.clone(), UntappedReason::AppearedAfterBagCreation));
-            continue;
+        // A network injector creates its marker before its data publisher.
+        // Check before allocating a tap slot, even without registry attribution.
+        match is_mirror(topic) {
+            Ok(false) => {}
+            Ok(true) => {
+                decision.skipped.push((
+                    topic.clone(),
+                    UntappedReason::RemoteMirror {
+                        robot: "origin unavailable".into(),
+                    },
+                ));
+                continue;
+            }
+            Err(error) => {
+                decision
+                    .skipped
+                    .push((topic.clone(), UntappedReason::AttachFailed { error }));
+                continue;
+            }
         }
         if discovered_taps + decision.attach.len() >= DISCOVERY_MAX_TAPS {
             decision.skipped.push((
@@ -640,10 +624,8 @@ pub fn plan_discovery(
 /// records across attempts); with the presence frame its writer is heard on the
 /// first republish and the snapshot closes in ~200 ms MEASURED. So the window
 /// in which a CONCURRENTLY-registering netd mirror happens to be caught is ~9x
-/// narrower. That MOVES the boundary of the long-documented "a mirror netd
-/// creates AFTER the snapshot is not folded out" residual; it does not create a
-/// new class, and the same early exit has always applied to any writer holding
-/// at least one record.
+/// narrower. The recorder also checks the transport marker before admitting a
+/// tap, so a missed attribution costs the robot name, not the mirror exclusion.
 ///
 /// (b) The completeness signal is DIRECTIONAL: a recorder against a writer
 /// (an already-running netd that has not been restarted) still gets
@@ -839,6 +821,40 @@ mod tests {
     }
 
     #[test]
+    fn a_mirror_and_an_unreadable_marker_leave_the_last_slot_for_local_data() {
+        let plan = plan_with_mirror_check(
+            &live(&["/a", "/b", "/c"]),
+            &known(&[]),
+            &no_mirrors(),
+            &no_excludes(),
+            DISCOVERY_MAX_TAPS - 1,
+            |topic| match topic {
+                "/a" => Ok(true),
+                "/b" => Err("incompatible marker".into()),
+                _ => Ok(false),
+            },
+        );
+        assert_eq!(plan.attach, ["/c"]);
+        assert_eq!(
+            plan.skipped,
+            [
+                (
+                    "/a".into(),
+                    UntappedReason::RemoteMirror {
+                        robot: "origin unavailable".into()
+                    }
+                ),
+                (
+                    "/b".into(),
+                    UntappedReason::AttachFailed {
+                        error: "incompatible marker".into()
+                    }
+                ),
+            ]
+        );
+    }
+
+    #[test]
     fn an_unknown_live_topic_is_attached() {
         let d = plan_discovery(
             &live(["/a", "/b"].as_ref()),
@@ -901,9 +917,7 @@ mod tests {
     }
 
     #[test]
-    fn a_topic_appearing_after_bag_creation_is_reported_not_tapped() {
-        // The headline residual: MCAP channels are immutable once written, so
-        // this topic CANNOT be recorded — but it must never be silent.
+    fn a_topic_appearing_after_bag_creation_is_tapped() {
         let d = plan_discovery(
             &live(&["/late"]),
             &known(&[]),
@@ -912,22 +926,12 @@ mod tests {
             0,
             true,
         );
-        assert!(d.attach.is_empty());
-        assert_eq!(
-            d.skipped,
-            vec![(
-                "/late".to_string(),
-                UntappedReason::AppearedAfterBagCreation
-            )]
-        );
+        assert_eq!(d.attach, ["/late"]);
+        assert!(d.skipped.is_empty());
     }
 
     #[test]
-    fn an_excluded_name_outranks_the_after_creation_verdict() {
-        // Ordering matters for the operator: `/bagd/status` appearing late is
-        // not a coverage gap, it is bagd's own channel. Reporting it as
-        // "appeared after bag creation" would send the reader looking for a
-        // producer to blame.
+    fn internal_names_stay_excluded_after_creation() {
         let d = plan_discovery(
             &live(&["/bagd/status"]),
             &known(&[]),
@@ -1047,10 +1051,7 @@ mod tests {
     }
 
     #[test]
-    fn a_mirror_outranks_the_after_creation_verdict() {
-        // Same argument as the excluded-name precedence: reporting another
-        // robot's mirror as "appeared after bag creation" points the reader at
-        // a local producer to blame and a remedy that cannot apply.
+    fn mirrors_stay_excluded_after_creation() {
         let d = plan_discovery(
             &live(&["/remote/x"]),
             &known(&[]),
@@ -1179,9 +1180,7 @@ mod tests {
     /// Discovery finds producers over TIME — the rescan is the load-bearing half
     /// of this feature precisely because a dynamically-registered producer does not
     /// exist when the recorder arms — so a topic can first appear long after any
-    /// arm-time set was computed. `bag_created: true` is that world: the topic
-    /// is new to this scan, and the verdict must still be the operator's
-    /// exclusion rather than the channel-immutability boundary.
+    /// arm-time set was computed.
     #[test]
     fn a_topic_first_seen_mid_recording_is_still_excluded_by_the_operators_pattern() {
         let d = plan_discovery(
@@ -1207,15 +1206,8 @@ mod tests {
         );
     }
 
-    /// PRECEDENCE, both directions, in one body.
-    ///
-    /// BELOW the two folds that describe what a topic IS (the recorder's own
-    /// channel, another robot's stream) — those are true whatever the operator
-    /// asked, and carry remedies `--exclude` cannot change. ABOVE the two that
-    /// describe a MECHANISM and a CAPACITY, whose remedies (widen the settle
-    /// window, free up taps) are meaningless for a topic nobody wanted.
     #[test]
-    fn the_operators_exclusion_sits_below_the_two_folds_and_above_the_two_limits() {
+    fn exclusions_follow_the_two_folds_but_precede_the_tap_limit() {
         // Below: an internal name and a mirror keep their own verdicts even
         // when a broad pattern also matches them.
         let d = plan_discovery(

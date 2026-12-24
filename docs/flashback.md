@@ -125,8 +125,11 @@ name, an `_N` suffix is appended.
 
 ### What a capture covers
 
-A fresh recorder can start before any sources are live. A source is recorded
-once its tap connects. Frames sent before the tap connects cannot be recovered.
+A fresh recorder can start before any sources are live. With continuous
+recording enabled, Flashback uses the same taps as the continuous bag.
+They request zero history and exclude frames sent before each tap connects.
+A window-only recorder may receive retained frames, but it cannot guarantee
+that the window includes the start of the stream.
 If the discovery worker stops responding, the capture's `record_coverage.json`
 reports incomplete coverage, even if no missing source could be named.
 
@@ -564,11 +567,10 @@ starts even when the stored verdict says otherwise. The Flashback manifest
 or `window_capture: true` in `record_coverage.json` identifies a capture.
 A continuous free-run recording can still include a worker that joined late.
 
-**A topic that first publishes mid-recording gets no channel.** A
-bag's channel set is fixed when the bag is created, so a producer that appears
-later is named in `record_coverage.json` as `appeared_after_bag_creation` and is
-not recorded. This bites hardest on a cold ROS bridge, whose routes appear
-seconds into the run.
+**Check when each tap connected.** With live discovery on, a new topic can
+join a continuous recording even after the file opens. Check `attached_late`
+in `record_coverage.json`. If you need one-time state such as `/tf_static`,
+start recording before publication or republish it after the tap connects.
 
 ---
 

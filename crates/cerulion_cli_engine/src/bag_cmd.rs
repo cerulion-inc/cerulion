@@ -3460,14 +3460,11 @@ pub fn render_coverage(coverage: &cerulion_bagd::RecordCoverage) -> String {
             cerulion_bagd::TapSource::Declared => "declared",
             cerulion_bagd::TapSource::Discovered => "discovered",
         };
-        // A late tap covers its topic only from the moment it attached: a
-        // data-only tap requests no late-joiner history, so whatever that
-        // producer emitted earlier is simply not in the bag.
-        //
-        // For a capture, bag info reports the first observation from the
-        // saved frames alongside the manifest's late tap marker.
+        // The marker records timing, not what a publisher retained. Continuous
+        // taps request zero history. For a capture report the first observation
+        // from the saved frames, since window-only taps can receive history.
         let late = if tap.attached_late && !coverage.window_capture {
-            "  [attached after the recording started — no back-fill]"
+            "  [attached after the recording started; no back-fill guaranteed]"
         } else {
             ""
         };
@@ -9170,12 +9167,9 @@ pub fn classify_loss(health: Option<&cerulion_bagd::TopicHealth>) -> LossReading
 /// per-tap accounting so nothing is re-derived (and nothing can disagree with
 /// the `__cerulion/record_health.json` attachment in the bag).
 ///
-/// The row source is `record_health.topics`, NOT `per_topic`. `per_topic` is
-/// built per FRAME on bagd's inline path, so a tapped topic that published
-/// nothing contributes no key and its row VANISHED — leaving an operator unable
-/// to tell "never selected" from "selected but silent", which on a `-a` capture
-/// is the difference between a working robot and a dead sensor. `build_record_health`
-/// maps over the taps themselves, so every tap has a row including the silent ones.
+/// `record_health.topics` has one row per tap, including those on which the
+/// recorder observed no frames. A frame count cannot establish publisher activity
+/// before attachment.
 pub fn render_record_summary(summary: &cerulion_bagd::BagdSummary) -> String {
     let mut out = String::new();
     out.push_str("\nbag record finalized:\n");
@@ -9227,9 +9221,7 @@ pub fn render_record_summary(summary: &cerulion_bagd::BagdSummary) -> String {
     }
     if !silent.is_empty() {
         out.push_str(&format!(
-            "silent: {} topic(s) were tapped but never published to during the window — {}. A tap \
-             has no listener, so it is never sent late-joiner history: it records only what is \
-             published after it attaches.\n",
+            "silent: {} topic(s). The recorder observed no frames on {}.\n",
             silent.len(),
             silent.join(", ")
         ));
@@ -11173,10 +11165,7 @@ mod tests {
 
     #[test]
     fn a_selected_but_silent_topic_still_gets_a_row() {
-        // A renderer that iterates `per_topic`, which bagd's
-        // INLINE path builds PER FRAME, drops a tapped topic that published
-        // nothing: it contributes no key and its row VANISHES, leaving the operator
-        // unable to tell "never selected" from "selected but silent".
+        // A per-frame tally alone would omit the selected but silent topic.
         let text = render_record_summary(&summary_with(vec![
             ("/loud", health(100, 0, 0, false, false)),
             ("/silent", health(0, 0, 0, false, false)),
@@ -11187,7 +11176,8 @@ mod tests {
             "a tapped-but-silent topic must still have a row: {text}"
         );
         assert!(text.contains("silent: 1 topic(s)"), "{text}");
-        assert!(text.contains("never sent late-joiner history"), "{text}");
+        assert!(text.contains("observed no frames on /silent"), "{text}");
+        assert!(!text.contains("never published"), "{text}");
         // Anti-tautology: an all-publishing capture carries no silent note.
         let text = render_record_summary(&summary_with(vec![(
             "/loud",
@@ -11392,7 +11382,7 @@ mod tests {
         let discovered = coverage_row(&text, "/lowstate");
         assert!(discovered.contains("discovered"), "{discovered}");
         assert!(
-            discovered.contains("no back-fill"),
+            discovered.contains("no back-fill guaranteed"),
             "a tap that attached mid-run must SAY its topic is not covered from the start: \
              {discovered}"
         );

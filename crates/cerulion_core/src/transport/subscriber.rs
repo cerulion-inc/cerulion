@@ -880,17 +880,11 @@ const _: fn() = || {
 /// what remains is the ordinary per-publish cost, which is the reason this type
 /// still exists rather than a historical one.
 ///
-/// # No late-joiner history
+/// # Late-joiner history
 ///
-/// A `DataOnlySubscriber` has NO notifier, so it never sends the
-/// `SubscriberConnected` event a publisher uses to replay its iceoryx2 history
-/// ring to a late joiner. A tap therefore sees ONLY frames published from the
-/// moment it attaches onward — any frame emitted BEFORE it attached (including
-/// whatever is in a publisher's history ring at attach time) is invisible to it.
-/// For a recorder (`cerulion_bagd`) that means pre-attach frames are absent from
-/// the bag; `bagd_cli_run` warns about this once per run for ATTACH-mode taps
-/// only (exact-mode taps — the `graph run --record` subprocess shape — attach
-/// before any node publishes, so they stay silent).
+/// A data-only subscriber sends no `SubscriberConnected` event. A publisher
+/// can still deliver retained frames when it updates connections on a send.
+/// Continuous recording taps explicitly request zero history at creation.
 ///
 /// # Bonus: notify elision stays armed
 ///
@@ -969,11 +963,7 @@ pub struct DataOnlySubscriber {
 }
 
 impl DataOnlySubscriber {
-    /// Assemble a data-only subscriber. Called by
-    /// [`TransportManager::create_data_only_subscriber`](super::TransportManager::create_data_only_subscriber);
-    /// not intended for direct use. Unlike [`CerulionSubscriber::new`] it sends NO
-    /// `SubscriberConnected` event (it has no notifier) — the tap reads live
-    /// frames forward and never requests late-joiner history.
+    /// Assemble a data-only subscriber from a port with its history policy already set.
     pub(crate) fn new(
         topic: String,
         subscriber: Subscriber<CerService, [u8], ()>,
