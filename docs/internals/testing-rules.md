@@ -70,8 +70,8 @@ patch behind fails rather than passing on the error text alone.
 
 ## 6. Review threads close on evidence
 
-Every reply names the commit that fixes the thread, the mechanism that was wrong and the
-regression test that now pins it. A thread whose severe defect is still open stays open. A
+A reply to a fixed thread names the commit that fixes it, the mechanism that was wrong and
+the regression test that now pins it. A thread whose severe defect is still open stays open. A
 lesser defect, or a correct remark that is out of scope, is filed as an issue with the exact
 oracle to add, and its thread closes once the reply links that issue.
 Resolving a thread is a claim that the tree is fixed or the defect is filed, and agreement
