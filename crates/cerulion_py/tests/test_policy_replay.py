@@ -1211,3 +1211,50 @@ def test_observation_delay_ns_older_observation_after_pruned_drops_pairs_from_a_
         [(0, 200, 19, 200), (1, 58, 20, 55), (2, 50, 4, 50)],
         0,
     )
+
+
+def test_observation_delay_ns_repeated_late_observations_do_not_reread_when_actions_pair_from_memory(
+    tmp_path,
+):
+    # Repeated timestamp inversions on observations after dropped timestamps
+    # have been pruned must not trigger prefix rereads when every action pairs
+    # from memory.
+    rows = [("/o", 0, 10), ("/o", 1, 20), ("/o", 2, 30), ("/o", 3, 40)]
+    seq = 4
+    for i in range(1, 201):
+        t_high = i * 1000 + 500
+        t_late = i * 1000 + 100
+        rows.append(("/o", seq, t_high))
+        seq += 1
+        rows.append(("/o", seq, t_late))
+        seq += 1
+        rows.append(("/a", i, t_high))
+    path = tmp_path / "repeated_late_obs.mcap"
+    write_timed_bag(path, rows)
+    reads = 0
+    with cerulion.open_bag(path) as bag:
+        class CountingBag:
+            def messages(self, topics):
+                nonlocal reads
+                reads += 1
+                return bag.messages(topics)
+
+        steps = list(recorded_steps(CountingBag(), ["/o"], "/a", observation_delay_ns=0))
+    assert len(steps) == 200
+    assert reads == 1
+    assert all(step.observation["/o"].log_time_ns == step.action.log_time_ns for step in steps)
+
+
+def test_observation_delay_ns_pruned_dropped_observation_beats_late_older_observation(tmp_path):
+    # Observations at 10..200 every 10, action at 200 (drops and prunes 10..190),
+    # then a late observation at 55 followed by an action at 65; delay 0.
+    # The dropped observation at 60 is newer than 55 and <= 65, so the action
+    # at 65 must pair with 60, not 55.
+    rows = [("/o", i, (i + 1) * 10) for i in range(20)]
+    rows += [("/a", 0, 200), ("/o", 20, 55), ("/a", 1, 65)]
+    path = tmp_path / "pruned_beats_late.mcap"
+    write_timed_bag(path, rows)
+    assert bag_pairs(path, 0) == (
+        [(0, 200, 19, 200), (1, 65, 5, 60)],
+        0,
+    )
