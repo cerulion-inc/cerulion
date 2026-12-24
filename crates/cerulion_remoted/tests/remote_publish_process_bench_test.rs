@@ -352,10 +352,10 @@ fn verify_subscriber_control() {
     let counter = ShmCounter::start(&topic);
     publish_local_frames(&topic, 5);
     let deadline = Instant::now() + Duration::from_secs(3);
-    while counter.count() < 5 && Instant::now() < deadline {
+    while counter.sentinel_count() < 5 && Instant::now() < deadline {
         std::thread::sleep(Duration::from_millis(5));
     }
-    let got = counter.finish().len();
+    let got = counter.finish_split().0;
     eprintln!("[bench] control_subscriber expected=5 counted={got}");
     assert_eq!(got, 5, "subscriber control must count all 5 local frames");
 }
