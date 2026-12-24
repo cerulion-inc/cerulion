@@ -16,6 +16,9 @@ STABLE_LITERAL = /\A(?:stable(?:-[\w-]+)?|\d+\.\d+(?:\.\d+)?(?:-[\w-]+)?)\z/i
 TOOLCHAIN_KEY = /(?:^|[_-])toolchain\z/i
 # Check shell blocks as text so selectors in compound commands are visible.
 # Illustrative commands should be in comments, which the scanner skips.
+# Match quoted and escaped text before comment markers so a literal hash
+# stays visible. Comment text is removed without removing its newline.
+SHELL_QUOTE_OR_COMMENT = /'[^']*'|"(?:[^"\\]|\\[\s\S])*"|\\[^\r\n]|(?<![^ \t\r\n;|&()<>])\#[^\r\n]*/
 SHELL_LITERAL = /
   (?:--default-toolchain[=\s]+|\brustup\s+(?:default|override\s+set|toolchain\s+install)\s+|
      \b(?:cargo|rustc)\s+\+|\b[A-Z0-9_]*TOOLCHAIN=)
@@ -39,8 +42,9 @@ def scan(node, context, failures)
         action, ref = value.to_s.downcase.split('@', 2)
         failures << location if action == 'dtolnay/rust-toolchain' && stable_literal?(ref)
       when 'run'
-        # Preserve line boundaries for comments, then remove shell line continuations.
-        shell_source = value.to_s.gsub(/^[ \t]*#[^\n]*/, '')
+        shell_source = value.to_s.gsub(SHELL_QUOTE_OR_COMMENT) do |part|
+          part.start_with?('#') ? '' : part
+        end
         shell_source.gsub(/\\\r?\n/, '').each_line do |line|
           failures << location if line.scan(SHELL_LITERAL).flatten.any? { |pin| stable_literal?(pin) }
         end
@@ -80,6 +84,26 @@ def check_path_filters(workflow, file, failures)
   end
 end
 
+def check_shell_scan
+  continuation = "\\\n"
+  cases = [
+    ['continued argument', "rustup toolchain install #{continuation}  1.100.1", true],
+    ['continued token', "cargo +1.#{continuation}100.1 check", true],
+    ['inline comment before continued pin',
+     "echo setup # note#{continuation}rustup toolchain install #{continuation}  1.100.1", true],
+    ['quoted hash', "echo 'note # text'; rustup toolchain install #{continuation}  1.100.1", true],
+    ['continued nightly', "rustup toolchain install #{continuation}  nightly-2026-07-16", false],
+    ['comment examples', "# rustup toolchain install 1.100.1\necho setup # cargo +1.100.1 check", false]
+  ]
+  cases.each do |label, source, raises_finding|
+    findings = []
+    scan({ 'run' => source }, 'self-test', findings)
+    expected = raises_finding ? ['self-test.run'] : []
+    abort "Stable Rust shell scan self-test failed: #{label} (#{findings.inspect})" unless findings == expected
+  end
+end
+
+check_shell_scan
 abort 'Invalid stable Rust pin' unless system('bash', "#{ROOT}/tools/ci/read_rust_stable.sh", out: File::NULL)
 paths = ARGV
 if paths.empty?
