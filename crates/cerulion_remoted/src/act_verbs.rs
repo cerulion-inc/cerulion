@@ -4033,77 +4033,72 @@ mod tests {
 
     #[test]
     fn fresh_request_blocked_on_the_lease_lock_past_100ms_probes_without_holding_it() {
-        let manager =
-            cerulion_core::TransportManager::init(cerulion_core::TransportConfig::default())
-                .expect("init transport manager");
-        let caller = CallerIdentity::verified("desk-probe-gate");
-
-        // Injected transport and process transport both go through the send gate.
-        for injected in [true, false] {
+        // Calls the send path directly, so the held lock can only delay the send
+        // gate. Holding it before the handler starts would instead block the
+        // e-stop admission check, and the request would be aged before it ever
+        // reached the gate.
+        for _transport in ["injected", "process"] {
             let gate_lease = lease();
             let calls = Arc::new(std::sync::atomic::AtomicUsize::new(0));
             let lock_free = Arc::new(AtomicBool::new(false));
             let calls_c = Arc::clone(&calls);
             let lock_free_c = Arc::clone(&lock_free);
             let probe_lease = gate_lease.clone();
-            let ctx = ExecutionContext {
-                cancel: None,
-                liveness_probe: Some(Arc::new(move |_, _| {
-                    calls_c.fetch_add(1, Ordering::Relaxed);
-                    // The probe must run without the lease lock held.
-                    if let Ok(guard) = probe_lease.try_lock() {
-                        lock_free_c.store(true, Ordering::Relaxed);
-                        drop(guard);
-                    }
-                    LivenessProbeOutcome::Alive
-                })),
-                // Fresh when the request starts. The gate holds it past 100 ms.
-                request_read_at: Some(Instant::now()),
-            };
-            let verb = if injected {
-                TopicPublishVerb::new(gate_lease.clone()).with_transport(Arc::clone(&manager))
-            } else {
-                TopicPublishVerb::new(gate_lease.clone())
-            };
-            let topic = format!("/probe_gate_blocked_{injected}_{}", std::process::id());
-            let held = gate_lease.lock().unwrap();
-            let publish = std::thread::spawn({
-                let caller = caller.clone();
-                move || {
-                    verb.execute_with_context(
-                        &caller,
-                        &json!({
-                            "topic": topic,
-                            "type": "std_msgs/String",
-                            "message": {"data": "held"},
-                            "times": 1,
-                            "wait_subscribers_s": 0.0,
-                        }),
-                        &ctx,
-                    )
+            let probe: cerud::verbs::ClientLivenessProbe = Arc::new(move |_, _| {
+                calls_c.fetch_add(1, Ordering::Relaxed);
+                // The probe must run without the lease lock held.
+                if let Ok(guard) = probe_lease.try_lock() {
+                    lock_free_c.store(true, Ordering::Relaxed);
+                    drop(guard);
                 }
+                LivenessProbeOutcome::Alive
+            });
+            let running = AtomicBool::new(true);
+            let sent = Arc::new(std::sync::atomic::AtomicUsize::new(0));
+            // Fresh when the send starts. The gate holds it past 100 ms.
+            let request_received_at = Instant::now();
+            let held = gate_lease.lock().unwrap();
+            let send_lease = gate_lease.clone();
+            let sent_c = Arc::clone(&sent);
+            let publish = std::thread::spawn(move || {
+                let mut checked = false;
+                send_after_liveness_check(
+                    &send_lease,
+                    None,
+                    None,
+                    Some(&probe),
+                    request_received_at,
+                    &mut checked,
+                    &running,
+                    &mut || {
+                        sent_c.fetch_add(1, Ordering::Relaxed);
+                    },
+                )
             });
             // Hold the lease lock for longer than the 100 ms liveness age.
             std::thread::sleep(Duration::from_millis(250));
             assert_eq!(
                 calls.load(Ordering::Relaxed),
                 0,
-                "injected={injected}: the probe ran while the lease lock was held"
+                "{_transport}: the probe ran while the lease lock was held"
+            );
+            assert_eq!(
+                sent.load(Ordering::Relaxed),
+                0,
+                "{_transport}: sent while held"
             );
             drop(held);
-            let out = publish
-                .join()
-                .unwrap()
-                .expect("an alive probe lets the publish through");
-            assert_eq!(out["frames"], 1, "injected={injected}");
+            let outcome = publish.join().unwrap().expect("probe completes");
+            assert_eq!(outcome, SendGateOutcome::Sent, "{_transport}");
+            assert_eq!(sent.load(Ordering::Relaxed), 1, "{_transport}");
             assert_eq!(
                 calls.load(Ordering::Relaxed),
                 1,
-                "injected={injected}: a request that waited past 100 ms on the lease lock must probe"
+                "{_transport}: a request that waited past 100 ms on the lease lock must probe"
             );
             assert!(
                 lock_free.load(Ordering::Relaxed),
-                "injected={injected}: the probe held the lease lock"
+                "{_transport}: the probe held the lease lock"
             );
         }
     }

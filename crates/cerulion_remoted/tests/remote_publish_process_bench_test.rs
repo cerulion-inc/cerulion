@@ -232,6 +232,7 @@ fn desk_home() -> tempfile::TempDir {
 /// the same host as `cerulion-remoted`.
 struct ShmCounter {
     arrivals: Arc<Mutex<Vec<Instant>>>,
+    sentinels: Arc<AtomicUsize>,
     done: Arc<AtomicBool>,
     handle: Option<std::thread::JoinHandle<()>>,
 }
@@ -244,9 +245,11 @@ impl ShmCounter {
     fn start_after(topic: &str, delay: Duration) -> Self {
         let topic = topic.to_string();
         let arrivals = Arc::new(Mutex::new(Vec::new()));
+        let sentinels = Arc::new(AtomicUsize::new(0));
         let done = Arc::new(AtomicBool::new(false));
         let ready = Arc::new(AtomicBool::new(false));
         let a = Arc::clone(&arrivals);
+        let st = Arc::clone(&sentinels);
         let d = Arc::clone(&done);
         let r = Arc::clone(&ready);
         let handle = std::thread::spawn(move || {
@@ -259,7 +262,13 @@ impl ShmCounter {
                 .expect("create subscriber");
             r.store(true, Ordering::Release);
             while !d.load(Ordering::Relaxed) {
-                let _ = sub.try_receive(|_| a.lock().unwrap().push(Instant::now()));
+                let _ = sub.try_receive(|m| {
+                    if m.payload().windows(7).any(|w| w == b"control") {
+                        st.fetch_add(1, Ordering::Relaxed);
+                    } else {
+                        a.lock().unwrap().push(Instant::now());
+                    }
+                });
                 std::thread::sleep(Duration::from_millis(1));
             }
         });
@@ -272,9 +281,23 @@ impl ShmCounter {
         }
         Self {
             arrivals,
+            sentinels,
             done,
             handle: Some(handle),
         }
+    }
+
+    fn non_sentinel_count(&self) -> usize {
+        self.arrivals.lock().unwrap().len()
+    }
+
+    fn sentinel_count(&self) -> usize {
+        self.sentinels.load(Ordering::Relaxed)
+    }
+
+    fn finish_split(self) -> (usize, usize) {
+        let sentinels = self.sentinel_count();
+        (sentinels, self.finish().len())
     }
 
     fn count(&self) -> usize {
@@ -338,32 +361,26 @@ fn verify_subscriber_control() {
 }
 
 fn verify_zero_frames_with_sentinel(topic: &str, counter: ShmCounter) -> usize {
-    let before = counter.count();
-    // The sentinel goes on its own topic, so a late remote frame on the measured
-    // topic cannot stand in for it.
-    static SENTINEL_SEQ: AtomicUsize = AtomicUsize::new(0);
-    let sentinel_topic = format!(
-        "{topic}/sentinel_{}",
-        SENTINEL_SEQ.fetch_add(1, Ordering::Relaxed)
-    );
-    let sentinel = ShmCounter::start(&sentinel_topic);
-    publish_local_frames(&sentinel_topic, 1);
+    let before = counter.non_sentinel_count();
+    // The sentinel goes through the measured topic and the measured reader, so it
+    // proves that reader can receive. Its payload differs from the remote
+    // "bench" payload, so a late remote frame cannot stand in for it.
+    publish_local_frames(topic, 1);
     let deadline = Instant::now() + Duration::from_secs(3);
-    while sentinel.count() < 1 && Instant::now() < deadline {
+    while counter.sentinel_count() < 1 && Instant::now() < deadline {
         std::thread::sleep(Duration::from_millis(5));
     }
-    let sentinel_total = sentinel.finish().len();
-    assert!(
-        sentinel_total >= 1,
-        "post-case sentinel on {sentinel_topic} was not received"
-    );
     // Give a frame that was still on its way a moment to arrive before counting.
     std::thread::sleep(Duration::from_millis(50));
-    let total = counter.finish().len();
+    let (sentinels, total) = counter.finish_split();
+    assert!(
+        sentinels >= 1,
+        "post-case sentinel on {topic} was not received by the measured reader"
+    );
     assert_eq!(
         total,
         before,
-        "{topic} received {} frame(s) after the case ended",
+        "{topic} received {} non-sentinel frame(s) after the case ended",
         total.saturating_sub(before)
     );
     before
