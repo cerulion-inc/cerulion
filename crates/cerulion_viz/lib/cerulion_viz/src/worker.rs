@@ -937,6 +937,40 @@ impl VizLogWorker {
         }
     }
 
+    /// Count one batch of viz frames that the poll loop dropped on purpose,
+    /// without offering it to the worker, through the same counters and
+    /// loud-once warning as a batch the full queue refused. An empty batch
+    /// counts nothing.
+    pub fn count_dropped_tick(&mut self, batch: &[InputFrames]) {
+        let dropped: u64 = batch.iter().map(InputFrames::frame_count).sum();
+        if dropped == 0 {
+            return;
+        }
+        self.counters
+            .dropped_batches
+            .fetch_add(1, Ordering::Relaxed);
+        let total = self
+            .counters
+            .dropped_frames
+            .fetch_add(dropped, Ordering::Relaxed)
+            + dropped;
+        match self.drop_latch.on_inferred() {
+            FieldsLogAction::WarnFirst => tracing::warn!(
+                dropped_frames = dropped,
+                total_dropped_frames = total,
+                "cerulion_viz: viz consumer/viewer not draining - DROPPING viz frames to keep \
+                 the sink ticking (the viz plane never blocks the sink; repeats log at \
+                 debug until the queue drains)"
+            ),
+            FieldsLogAction::DebugSuppressed { suppressed } => tracing::debug!(
+                suppressed,
+                dropped_frames = dropped,
+                total_dropped_frames = total,
+                "cerulion_viz: viz frames still dropping (viewer wedged; warn suppressed)"
+            ),
+        }
+    }
+
     /// The running total of viz frames dropped because the viewer wedged
     /// (Principle #3 queryability; surfaced at the owner's teardown).
     pub fn dropped_frames(&self) -> u64 {

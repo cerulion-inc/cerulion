@@ -2297,7 +2297,7 @@ fn spin_poll_passes(daemon: &RunningDaemon, passes: u64) {
 /// batch: a freed queue slot could otherwise take this pass's frames ahead of
 /// the swap, and they would render against the old schema set.
 #[test]
-fn frames_are_not_drained_while_a_walker_swap_is_deferred() {
+fn arrivals_keep_counting_and_render_drops_are_counted_while_a_walker_swap_is_deferred() {
     let dir = unique_dir("r3_swap_deferred");
     let viewer = VizWalker::with_store_and_docs(&[], &track_docs(false));
     let track_r4 = viewer.schema_hash_for("my_msgs/Track").unwrap();
@@ -2354,7 +2354,23 @@ fn frames_are_not_drained_while_a_walker_swap_is_deferred() {
         "status stopped counting arrivals while a walker swap was deferred: {row}"
     );
 
-    // Once the worker drains, the swap lands first and the held frames follow.
+    // The batches drained while the swap was deferred were dropped, not held,
+    // and the drop is counted where status reports the worker's drops.
+    let status = client.request(json!({"id": 81, "method": "status"}));
+    assert!(
+        status["worker"]["dropped_frames"]
+            .as_u64()
+            .is_some_and(|n| n >= 3),
+        "render frames dropped while a walker swap was deferred are not counted: {status}"
+    );
+    assert!(
+        status["worker"]["dropped_batches"]
+            .as_u64()
+            .is_some_and(|n| n >= 1),
+        "render batches dropped while a walker swap was deferred are not counted: {status}"
+    );
+
+    // Once the worker drains, the swap lands first and later frames follow.
     drop(park);
     let row = publish_and_wait(
         &mut publisher,

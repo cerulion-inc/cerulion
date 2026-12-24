@@ -11204,7 +11204,9 @@ fn poll_loop(
             // stale frames animate a new model bound to the reused route. The
             // detached keys ride the same message, in front of this pass's frames;
             // the ones a full queue refused are kept for the next pass.
-            if !swap_deferred {
+            if swap_deferred {
+                worker.count_dropped_tick(&input_frames);
+            } else {
                 let offered: Vec<String> =
                     std::mem::take(&mut pending_detached).into_iter().collect();
                 pending_detached.extend(worker.try_enqueue_tick(input_frames, offered));
