@@ -707,8 +707,25 @@ pub fn transforms_from_frame(
     walker: &FrameWalker,
     frame: &[u8],
 ) -> Result<(u64, Vec<TfTransform>), TfFrameError> {
+    transforms_from_frame_inner(walker, None, frame)
+}
+
+/// [`transforms_from_frame`] with viewer-local recipe-3 fallback via
+/// [`crate::schema_registry::VizWalker`].
+pub fn transforms_from_frame_with_viz_walker(
+    walker: &crate::schema_registry::VizWalker,
+    frame: &[u8],
+) -> Result<(u64, Vec<TfTransform>), TfFrameError> {
+    transforms_from_frame_inner(walker.frame_walker(), Some(walker.recipe3_table()), frame)
+}
+
+fn transforms_from_frame_inner(
+    walker: &FrameWalker,
+    recipe3: Option<&crate::schema_registry::Recipe3Table>,
+    frame: &[u8],
+) -> Result<(u64, Vec<TfTransform>), TfFrameError> {
     let header = WireHeader::read_from_buf(frame).ok_or(TfFrameError::ShortFrame(frame.len()))?;
-    let fv = walker.walk_by_hash(frame)?;
+    let fv = crate::schema_registry::walk_with_recipe3(walker, recipe3, frame)?;
     // The walker surfaces `TFMessage.transforms` (a DynamicArray<Nested>) as
     // the field's raw bytes — exactly what our element codec decodes. Any
     // OTHER kind is unexpected (a walker/schema drift signal): decode as zero
