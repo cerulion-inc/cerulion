@@ -1006,6 +1006,8 @@ pub fn resolve_epoch_sync(epoch_cache_path: &Path) -> ConnectResult<Option<Strin
 
 #[cfg(test)]
 mod tests {
+    /// Serializes every test that changes the process current directory.
+    static CWD_LOCK: std::sync::Mutex<()> = std::sync::Mutex::new(());
     use super::*;
 
     #[test]
@@ -1799,7 +1801,6 @@ mod tests {
 
     #[test]
     fn resolve_desk_seed_reconciles_relative_key_paths_from_config_dir() {
-        static CWD_LOCK: std::sync::Mutex<()> = std::sync::Mutex::new(());
         let _guard = CWD_LOCK.lock().unwrap_or_else(|e| e.into_inner());
         struct RestoreCwd(PathBuf);
         impl Drop for RestoreCwd {
@@ -1986,7 +1987,6 @@ mod tests {
 
     #[test]
     fn r4_enroll_relative_key_path_returns_backup_during_prepared_rotation() {
-        static CWD_LOCK: std::sync::Mutex<()> = std::sync::Mutex::new(());
         let _guard = CWD_LOCK.lock().unwrap_or_else(|e| e.into_inner());
         struct RestoreCwd(PathBuf);
         impl Drop for RestoreCwd {
