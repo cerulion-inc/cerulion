@@ -963,4 +963,110 @@ mod tests {
              existing spare under-reserves)"
         );
     }
+
+    // Drives `open_handoff` into its failed-insert branch in a child process
+    // with a bounded virtual address space (`ulimit -v`) and verifies the
+    // process terminates with `SIGABRT` rather than returning `false` or
+    // silently dropping quarantine coverage.
+    #[cfg(all(target_os = "linux", target_env = "gnu"))]
+    #[test]
+    fn open_handoff_aborts_when_push_fails_without_spare_capacity() {
+        use std::os::unix::process::ExitStatusExt;
+
+        const CHILD_ENV: &str = "CERULION_HEAPHOOK_OPEN_HANDOFF_ABORT_CHILD";
+
+        if std::env::var_os(CHILD_ENV).is_some() {
+            let mut r = SegmentRegistry::new();
+            assert_eq!(r.spare_capacity(), 0);
+
+            // Pre-allocate holder vectors before exhausting the address space
+            // so pushing into them never allocates or aborts outside
+            // `open_handoff`.
+            let mut hold: Vec<Vec<u8>> = Vec::with_capacity(65_536);
+            let mut hold_segs: Vec<Vec<Segment>> = Vec::with_capacity(4_096);
+
+            let mut chunk = 32 * 1024 * 1024usize;
+            while chunk >= core::mem::size_of::<Segment>() {
+                loop {
+                    let mut buf = Vec::<u8>::new();
+                    if buf.try_reserve_exact(chunk).is_ok() {
+                        if hold.len() == hold.capacity() {
+                            break;
+                        }
+                        hold.push(buf);
+                    } else {
+                        break;
+                    }
+                }
+                chunk /= 2;
+            }
+            loop {
+                let mut probe = Vec::<Segment>::new();
+                if probe.try_reserve(1).is_ok() {
+                    if hold_segs.len() == hold_segs.capacity() {
+                        break;
+                    }
+                    hold_segs.push(probe);
+                } else {
+                    break;
+                }
+            }
+
+            let mut verify_oom = Vec::<Segment>::new();
+            if verify_oom.try_reserve(1).is_ok() {
+                drop(verify_oom);
+                drop(hold_segs);
+                drop(hold);
+                panic!("address space was not exhausted before open_handoff");
+            }
+
+            let _ = r.open_handoff(0x1000, 64);
+
+            // Only reached if `open_handoff` did not abort. Release memory so
+            // the test harness exits cleanly with code 0 and fails the parent
+            // assertion.
+            drop(hold_segs);
+            drop(hold);
+            return;
+        }
+
+        let vm_size_kib = std::fs::read_to_string("/proc/self/status")
+            .ok()
+            .and_then(|status| {
+                status.lines().find_map(|line| {
+                    let rest = line.strip_prefix("VmSize:")?;
+                    rest.split_whitespace().next()?.parse::<u64>().ok()
+                })
+            })
+            .unwrap_or(256 * 1024);
+        let limit_kib = vm_size_kib.saturating_add(256 * 1024).max(256 * 1024);
+
+        let exe = std::env::current_exe().expect("current test binary path");
+        let output = std::process::Command::new("/bin/sh")
+            .args([
+                "-c",
+                "ulimit -c 0 && ulimit -v \"$1\" && shift && exec \"$@\"",
+                "_",
+                &limit_kib.to_string(),
+            ])
+            .arg(&exe)
+            .args([
+                "--exact",
+                "registry::tests::open_handoff_aborts_when_push_fails_without_spare_capacity",
+                "--test-threads=1",
+                "--nocapture",
+            ])
+            .env(CHILD_ENV, "1")
+            .output()
+            .expect("spawn child test process");
+
+        assert_eq!(
+            output.status.signal(),
+            Some(libc::SIGABRT),
+            "open_handoff must abort when fallible push fails (status={:?}, stdout={}, stderr={})",
+            output.status,
+            String::from_utf8_lossy(&output.stdout),
+            String::from_utf8_lossy(&output.stderr),
+        );
+    }
 }
