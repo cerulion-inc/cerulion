@@ -108,14 +108,27 @@ impl DdsDiscovery for LiveDiscovery {
         let dds_status_listener = dp.status_listener();
         let deadline = Instant::now() + params.window;
 
-        let (nodes, participants, decode_failures, closed_early) = smol::block_on(async {
-            let dds_stream = dds_status_listener.as_async_status_stream();
-            let pei_stream = pei_reader.as_async_stream().map(|res| match res {
-                Ok(sample) => Ok(sample.into_value()),
-                Err(e) => Err(format!("{e:?}")),
+        let (nodes, participants, decode_failures, decoded_samples, closed_early) =
+            smol::block_on(async {
+                let dds_stream = dds_status_listener.as_async_status_stream();
+                // Only a deserialization failure means a malformed sample arrived.
+                // Other reader errors (poisoned lock, internal error, unknown key)
+                // are not decode failures and are not counted as such.
+                let pei_stream = pei_reader.as_async_stream().filter_map(|res| async move {
+                match res {
+                    Ok(sample) => Some(Ok(sample.into_value())),
+                    Err(e) if pei_read_error_is_decode_failure(&e) => Some(Err(format!("{e:?}"))),
+                    Err(e) => {
+                        tracing::warn!(
+                            error = %e,
+                            "cerulion_dds: ros_discovery_info reader error (not a decode failure)"
+                        );
+                        None
+                    }
+                }
             });
-            collect_live_streams(dds_stream, pei_stream, deadline).await
-        });
+                collect_live_streams(dds_stream, pei_stream, deadline).await
+            });
         if closed_early {
             tracing::warn!(
                 "cerulion_dds: the discovery status channel closed BEFORE the collection \
@@ -156,8 +169,16 @@ impl DdsDiscovery for LiveDiscovery {
             nodes,
             participants,
             ros_discovery_info_decode_failures: decode_failures,
+            ros_discovery_info_decoded_samples: decoded_samples,
         })
     }
+}
+
+/// Which ready source the collector serves this round.
+enum Picked {
+    Pei(Option<Result<DecodedPei, String>>),
+    Dds(Option<Box<DomainParticipantStatusEvent>>),
+    Deadline,
 }
 
 /// Drive the DDS participant-status stream and the dual-width
@@ -170,7 +191,13 @@ pub(crate) async fn collect_live_streams<D, P>(
     dds_stream: D,
     pei_stream: P,
     deadline: Instant,
-) -> (Vec<DiscoveredNode>, Vec<DiscoveredParticipant>, usize, bool)
+) -> (
+    Vec<DiscoveredNode>,
+    Vec<DiscoveredParticipant>,
+    usize,
+    usize,
+    bool,
+)
 where
     D: Stream<Item = DomainParticipantStatusEvent>,
     P: Stream<Item = Result<DecodedPei, String>>,
@@ -180,6 +207,8 @@ where
     let mut decode_latch = FailureRegimeLatch::new();
     let mut closed_early = false;
     let mut pei_open = true;
+    let mut prefer_dds_next = false;
+    let mut decoded_samples = 0usize;
 
     let timer = smol::Timer::at(deadline);
     futures::pin_mut!(dds_stream, pei_stream, timer);
@@ -191,12 +220,47 @@ where
         let dds_next = dds_stream.next();
         if pei_open {
             let pei_next = pei_stream.next();
-            let event_fut = futures::future::select(pei_next, dds_next);
-            match futures::future::select(event_fut, timer.as_mut()).await {
-                futures::future::Either::Left((
-                    futures::future::Either::Left((Some(Ok(pei)), _)),
-                    _,
-                )) => {
+            // select is biased toward its first argument, so a
+            // ros_discovery_info stream that is always ready would win every
+            // round and starve the DDS status stream. Alternate which stream
+            // is polled first so each ready stream is served every other round.
+            let prefer_dds = prefer_dds_next;
+            prefer_dds_next = !prefer_dds_next;
+            let picked = if prefer_dds {
+                match futures::future::select(
+                    futures::future::select(dds_next, pei_next),
+                    timer.as_mut(),
+                )
+                .await
+                {
+                    futures::future::Either::Left((futures::future::Either::Left((dds, _)), _)) => {
+                        Picked::Dds(dds.map(Box::new))
+                    }
+                    futures::future::Either::Left((
+                        futures::future::Either::Right((pei, _)),
+                        _,
+                    )) => Picked::Pei(pei),
+                    futures::future::Either::Right((_, _)) => Picked::Deadline,
+                }
+            } else {
+                match futures::future::select(
+                    futures::future::select(pei_next, dds_next),
+                    timer.as_mut(),
+                )
+                .await
+                {
+                    futures::future::Either::Left((futures::future::Either::Left((pei, _)), _)) => {
+                        Picked::Pei(pei)
+                    }
+                    futures::future::Either::Left((
+                        futures::future::Either::Right((dds, _)),
+                        _,
+                    )) => Picked::Dds(dds.map(Box::new)),
+                    futures::future::Either::Right((_, _)) => Picked::Deadline,
+                }
+            };
+            match picked {
+                Picked::Pei(Some(Ok(pei))) => {
                     if let Some(suppressed) = decode_latch.on_success() {
                         tracing::info!(
                             suppressed,
@@ -204,12 +268,10 @@ where
                             "cerulion_dds: ros_discovery_info decoding recovered"
                         );
                     }
+                    decoded_samples += 1;
                     merge_decoded_pei(&mut nodes, &pei);
                 }
-                futures::future::Either::Left((
-                    futures::future::Either::Left((Some(Err(err)), _)),
-                    _,
-                )) => match decode_latch.on_failure() {
+                Picked::Pei(Some(Err(err))) => match decode_latch.on_failure() {
                     RegimeDecision::Loud => {
                         tracing::warn!(
                             error = %err,
@@ -232,22 +294,65 @@ where
                         );
                     }
                 },
-                futures::future::Either::Left((futures::future::Either::Left((None, _)), _)) => {
+                Picked::Pei(None) => {
                     pei_open = false;
                 }
-                futures::future::Either::Left((
-                    futures::future::Either::Right((Some(event), _)),
-                    _,
-                )) => {
+                Picked::Dds(Some(event)) => {
+                    let event = *event;
                     if let Some(p) = event_participant(&event) {
                         upsert_participant(&mut participants, p);
                     }
                 }
-                futures::future::Either::Left((futures::future::Either::Right((None, _)), _)) => {
+                Picked::Dds(None) => {
                     closed_early = true;
+                    // The status stream closing ends collection, but samples
+                    // already queued on ros_discovery_info are still consumed
+                    // first, as they were when that stream was polled first.
+                    if pei_open {
+                        while let Some(Some(item)) =
+                            futures::FutureExt::now_or_never(pei_stream.next())
+                        {
+                            match item {
+                                Ok(pei) => {
+                                    if let Some(suppressed) = decode_latch.on_success() {
+                                        tracing::info!(
+                                            suppressed,
+                                            total_failures = decode_latch.total_failures(),
+                                            "cerulion_dds: ros_discovery_info decoding recovered"
+                                        );
+                                    }
+                                    decoded_samples += 1;
+                                    merge_decoded_pei(&mut nodes, &pei);
+                                }
+                                Err(err) => match decode_latch.on_failure() {
+                                    RegimeDecision::Loud => {
+                                        tracing::warn!(
+                                            error = %err,
+                                            "cerulion_dds: rejected ros_discovery_info sample"
+                                        );
+                                    }
+                                    RegimeDecision::StillFailing { total, suppressed } => {
+                                        tracing::warn!(
+                                            error = %err,
+                                            total_failures = total,
+                                            suppressed,
+                                            "cerulion_dds: ros_discovery_info decode failures continuing"
+                                        );
+                                    }
+                                    RegimeDecision::Suppressed { suppressed } => {
+                                        tracing::debug!(
+                                            error = %err,
+                                            suppressed,
+                                            "cerulion_dds: rejected ros_discovery_info sample (suppressed)"
+                                        );
+                                    }
+                                },
+                            }
+                        }
+                    }
                     break;
                 }
-                futures::future::Either::Right((_, _)) => break,
+                Picked::Deadline => break,
             }
         } else {
             match futures::future::select(dds_next, timer.as_mut()).await {
@@ -269,8 +374,16 @@ where
         nodes,
         participants,
         decode_latch.total_failures() as usize,
+        decoded_samples,
         closed_early,
     )
+}
+
+/// True only when a ros_discovery_info reader error is a deserialization
+/// failure, i.e. a sample arrived but could not be decoded. Poisoned,
+/// Internal and UnknownKey reader errors are not decode failures.
+pub(crate) fn pei_read_error_is_decode_failure(e: &ros2_client::ros2::ReadError) -> bool {
+    matches!(e, ros2_client::ros2::ReadError::Deserialization { .. })
 }
 
 /// Fold one width-agnostic DecodedPei into the node table with snapshot
@@ -563,7 +676,7 @@ mod tests {
                 });
                 let started = Instant::now();
                 let pei_stream = futures::stream::pending::<Result<DecodedPei, String>>();
-                let (nodes, parts, fails, closed) =
+                let (nodes, parts, fails, _decoded, closed) =
                     ex.run(collect_live_streams(rx, pei_stream, deadline)).await;
                 let elapsed = started.elapsed();
                 drop(flood);
@@ -583,6 +696,54 @@ mod tests {
         );
     }
 
+    /// Counts the status events a stream hands out, so a test can tell whether
+    /// the collector consumed any DDS status event at all.
+    struct CountingStatusStream {
+        taken: std::rc::Rc<std::cell::Cell<usize>>,
+    }
+
+    impl Stream for CountingStatusStream {
+        type Item = DomainParticipantStatusEvent;
+
+        fn poll_next(
+            self: std::pin::Pin<&mut Self>,
+            _cx: &mut std::task::Context<'_>,
+        ) -> std::task::Poll<Option<Self::Item>> {
+            self.taken.set(self.taken.get() + 1);
+            std::task::Poll::Ready(Some(flood_event()))
+        }
+    }
+
+    /// A ros_discovery_info stream that is always ready with a rejected sample,
+    /// the "continuously-ready PEI stream" case.
+    fn always_ready_rejected_peis() -> impl Stream<Item = Result<DecodedPei, String>> {
+        futures::stream::poll_fn(|_| {
+            std::task::Poll::Ready(Some(Err("malformed ros_discovery_info".to_string())))
+        })
+    }
+
+    /// A continuously-ready ros_discovery_info stream must not starve the DDS
+    /// status stream: status events queued during the window are still consumed.
+    #[test]
+    fn continuously_ready_pei_stream_does_not_starve_dds_status_events() {
+        let taken = std::rc::Rc::new(std::cell::Cell::new(0usize));
+        let dds_stream = CountingStatusStream {
+            taken: taken.clone(),
+        };
+        let deadline = Instant::now() + Duration::from_millis(200);
+        let (_nodes, _parts, decode_failures, _decoded, _closed) = smol::block_on(
+            collect_live_streams(dds_stream, always_ready_rejected_peis(), deadline),
+        );
+        assert!(
+            decode_failures > 0,
+            "the PEI stream must have been consumed"
+        );
+        assert!(
+            taken.get() > 0,
+            "DDS status events must be consumed while ros_discovery_info stays ready"
+        );
+    }
+
     /// A DDS status stream that closes BEFORE the deadline returns the partial
     /// node set collected so far and flags closed_early.
     #[test]
@@ -596,7 +757,7 @@ mod tests {
 
         let pei_stream = futures::stream::iter([Ok(pei)]);
         let deadline = Instant::now() + Duration::from_secs(30);
-        let (nodes, participants, decode_failures, closed_early) =
+        let (nodes, participants, decode_failures, _decoded, closed_early) =
             smol::block_on(collect_live_streams(dds_rx, pei_stream, deadline));
 
         assert!(closed_early, "a pre-deadline close must be flagged");
@@ -821,7 +982,7 @@ mod tests {
         let dds_stream = futures::stream::empty::<DomainParticipantStatusEvent>();
         let pei_stream = futures::stream::iter([Ok(pei)]);
         let deadline = Instant::now() + Duration::from_secs(30);
-        let (nodes, _parts, decode_failures, _closed) =
+        let (nodes, _parts, decode_failures, _decoded, _closed) =
             smol::block_on(collect_live_streams(dds_stream, pei_stream, deadline));
 
         assert_eq!(decode_failures, 0);
@@ -1093,7 +1254,7 @@ mod tests {
         drop(dds_tx);
 
         let deadline = Instant::now() + Duration::from_secs(10);
-        let (nodes, _participants, decode_failures, closed_early) =
+        let (nodes, _participants, decode_failures, _decoded, closed_early) =
             smol::block_on(collect_live_streams(dds_rx, pei_rx, deadline));
 
         assert!(closed_early, "dds_rx closed before deadline");
@@ -1111,5 +1272,63 @@ mod tests {
         );
         let fqns: Vec<String> = nodes.iter().map(|n| n.fully_qualified_name()).collect();
         assert_eq!(fqns, vec!["/humble_talker", "/robot/jazzy_listener"]);
+    }
+
+    /// Only a deserialization error is a ros_discovery_info decode failure;
+    /// poisoned, internal and unknown-key reader errors are not.
+    #[test]
+    fn only_deserialization_read_errors_count_as_decode_failures() {
+        use ros2_client::ros2::ReadError;
+        assert!(super::pei_read_error_is_decode_failure(
+            &ReadError::Deserialization {
+                reason: "bad cdr".to_string()
+            }
+        ));
+        assert!(!super::pei_read_error_is_decode_failure(
+            &ReadError::Poisoned {
+                reason: "thread panicked".to_string()
+            }
+        ));
+        assert!(!super::pei_read_error_is_decode_failure(
+            &ReadError::Internal {
+                reason: "bug".to_string()
+            }
+        ));
+        assert!(!super::pei_read_error_is_decode_failure(
+            &ReadError::UnknownKey {
+                details: "dispose".to_string()
+            }
+        ));
+    }
+
+    /// A valid ros_discovery_info sample with an empty node list still counts
+    /// as a decoded sample, so callers can tell it apart from no sample.
+    #[test]
+    fn valid_empty_node_pei_counts_as_decoded_sample() {
+        use crate::pei_cdr::GidWidth;
+        let empty_pei = DecodedPei {
+            participant_prefix: [0x33; 12],
+            nodes: Vec::new(),
+            gid_width: GidWidth::Bytes24,
+        };
+        let dds_stream = futures::stream::empty::<DomainParticipantStatusEvent>();
+        let pei_stream = futures::stream::iter([Ok(empty_pei)]);
+        let deadline = Instant::now() + Duration::from_secs(30);
+        let (nodes, _parts, decode_failures, decoded_samples, _closed) =
+            smol::block_on(collect_live_streams(dds_stream, pei_stream, deadline));
+        assert!(nodes.is_empty());
+        assert_eq!(decode_failures, 0);
+        assert_eq!(
+            decoded_samples, 1,
+            "an empty-node PEI is still a decoded sample"
+        );
+
+        let none = futures::stream::iter(Vec::<Result<DecodedPei, String>>::new());
+        let (_n, _p, _f, decoded_none, _c) = smol::block_on(collect_live_streams(
+            futures::stream::empty::<DomainParticipantStatusEvent>(),
+            none,
+            deadline,
+        ));
+        assert_eq!(decoded_none, 0, "no sample means no decoded sample");
     }
 }

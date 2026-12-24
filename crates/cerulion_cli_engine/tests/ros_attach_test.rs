@@ -89,6 +89,7 @@ impl DdsDiscovery for FakeDiscovery {
                 nodes: self.nodes.clone(),
                 participants: Vec::new(),
                 ros_discovery_info_decode_failures: 0,
+                ros_discovery_info_decoded_samples: 0,
             }),
         }
     }
@@ -5829,6 +5830,7 @@ fn migration_report_all_groups_exact_text_oracle() {
         locally_resolvable: &locally,
         resolvable: &resolvable,
         ros_discovery_info_decode_failures: 0,
+        ros_discovery_info_decoded_samples: 0,
     });
     let expected = concat!(
         "\nMIGRATION — what could run natively on rmw_cerulion:\n",
@@ -5906,6 +5908,7 @@ fn migration_report_no_node_table_prints_honest_everything_bridged() {
         locally_resolvable: &locally,
         resolvable: &locally,
         ros_discovery_info_decode_failures: 0,
+        ros_discovery_info_decoded_samples: 0,
     });
     let expected = concat!(
         "\nMIGRATION — what could run natively on rmw_cerulion:\n",
@@ -5951,6 +5954,7 @@ fn migration_report_all_blocked_with_node_table_says_yet() {
         locally_resolvable: &empty,
         resolvable: &empty,
         ros_discovery_info_decode_failures: 0,
+        ros_discovery_info_decoded_samples: 0,
     });
     assert!(
         out.contains(
@@ -5997,6 +6001,7 @@ fn migration_report_sanitizes_remote_supplied_names() {
         locally_resolvable: &empty,
         resolvable: &empty,
         ros_discovery_info_decode_failures: 0,
+        ros_discovery_info_decoded_samples: 0,
     });
     assert!(
         !out.chars().any(|c| matches!(
@@ -6064,6 +6069,7 @@ fn migration_report_excludes_ros_infra_endpoints_from_the_judgment() {
         locally_resolvable: &empty,
         resolvable: &empty,
         ros_discovery_info_decode_failures: 0,
+        ros_discovery_info_decoded_samples: 0,
     });
     assert!(
         out.contains("NO MESSAGE ENDPOINTS SEEN (1 process(es))"),
@@ -6096,6 +6102,7 @@ fn migration_report_empty_discovery_renders_the_honest_empty_section() {
         locally_resolvable: &empty,
         resolvable: &empty,
         ros_discovery_info_decode_failures: 0,
+        ros_discovery_info_decoded_samples: 0,
     });
     let expected = concat!(
         "\nMIGRATION — what could run natively on rmw_cerulion:\n",
@@ -6146,6 +6153,7 @@ fn migration_report_renders_all_three_orphan_shapes() {
         locally_resolvable: &locally,
         resolvable: &resolvable,
         ros_discovery_info_decode_failures: 0,
+        ros_discovery_info_decoded_samples: 0,
     });
     let expected = concat!(
         "\nMIGRATION — what could run natively on rmw_cerulion:\n",
@@ -6197,6 +6205,7 @@ fn migration_report_locally_resolvable_type_keeps_today_even_when_bridge_exclude
         locally_resolvable: &locally,
         resolvable: &resolvable,
         ros_discovery_info_decode_failures: 0,
+        ros_discovery_info_decoded_samples: 0,
     });
     assert!(
         out.contains("RESTARTABLE TODAY (1 process(es))")
@@ -6252,6 +6261,7 @@ fn ids_for(nodes_spec: &[(&str, &str, [u8; 12])]) -> Vec<String> {
         locally_resolvable: &locally,
         resolvable: &locally,
         ros_discovery_info_decode_failures: 0,
+        ros_discovery_info_decoded_samples: 0,
     });
     yaml_ids(&out)
 }
@@ -6325,6 +6335,7 @@ fn migration_yaml_block_is_injection_proof_against_hostile_node_names() {
         locally_resolvable: &locally,
         resolvable: &locally,
         ros_discovery_info_decode_failures: 0,
+        ros_discovery_info_decoded_samples: 0,
     });
     assert!(
         out.contains("  - id: \"pwn_____owned\"\n"),
@@ -6591,6 +6602,7 @@ fn migration_report_distinguishes_decode_failure_and_silent_publisher_from_missi
         locally_resolvable: &locally,
         resolvable: &locally,
         ros_discovery_info_decode_failures: 2,
+        ros_discovery_info_decoded_samples: 0,
     });
     assert!(
         decode_fail_out.contains("ros_discovery_info data arrived during the window, but 2 sample(s) could not be decoded"),
@@ -6607,9 +6619,117 @@ fn migration_report_distinguishes_decode_failure_and_silent_publisher_from_missi
         locally_resolvable: &locally,
         resolvable: &locally,
         ros_discovery_info_decode_failures: 0,
+        ros_discovery_info_decoded_samples: 0,
     });
     assert!(
         writer_only_out.contains("a ros_discovery_info publisher was discovered, but no node table sample arrived during the window"),
         "expected publisher-discovered message, got:\n{writer_only_out}"
+    );
+}
+
+#[test]
+fn migration_report_publisher_case_excludes_missing_discovery_diagnosis() {
+    let endpoints = vec![
+        ep(
+            "ros_discovery_info",
+            "rmw_dds_common::msg::dds_::ParticipantEntitiesInfo_",
+            EndpointKind::Writer,
+            BE_VOL,
+        ),
+        ep(
+            "rt/chatter",
+            "std_msgs::msg::dds_::String_",
+            EndpointKind::Writer,
+            BE_VOL,
+        ),
+    ];
+    let locally = set(&["std_msgs/String"]);
+    let out = render_migration_report(&MigrationReportInputs {
+        nodes: &[],
+        endpoints: &endpoints,
+        locally_resolvable: &locally,
+        resolvable: &locally,
+        ros_discovery_info_decode_failures: 0,
+        ros_discovery_info_decoded_samples: 0,
+    });
+    assert!(
+        out.contains("a ros_discovery_info publisher was discovered, but no node table sample arrived during the window"),
+        "expected publisher-discovered message, got:\n{out}"
+    );
+    assert!(
+        !out.contains("nothing published ros_discovery_info"),
+        "a discovered publisher must not also be reported as nothing published:\n{out}"
+    );
+}
+
+#[test]
+fn migration_report_keeps_decode_failures_when_result_is_otherwise_empty() {
+    let locally = set(&["std_msgs/String"]);
+    let out = render_migration_report(&MigrationReportInputs {
+        nodes: &[],
+        endpoints: &[],
+        locally_resolvable: &locally,
+        resolvable: &locally,
+        ros_discovery_info_decode_failures: 2,
+        ros_discovery_info_decoded_samples: 0,
+    });
+    assert!(
+        out.contains("ros_discovery_info data arrived during the window, but 2 sample(s) could not be decoded"),
+        "decode failures must survive an otherwise empty discovery result, got:\n{out}"
+    );
+    assert!(
+        !out.contains("Nothing was discovered this window"),
+        "decode failures mean something arrived, got:\n{out}"
+    );
+}
+
+#[test]
+fn migration_report_valid_empty_node_sample_is_not_reported_as_missing_sample() {
+    let endpoints = vec![ep(
+        "ros_discovery_info",
+        "rmw_dds_common::msg::dds_::ParticipantEntitiesInfo_",
+        EndpointKind::Writer,
+        BE_VOL,
+    )];
+    let locally = set(&["std_msgs/String"]);
+    let out = render_migration_report(&MigrationReportInputs {
+        nodes: &[],
+        endpoints: &endpoints,
+        locally_resolvable: &locally,
+        resolvable: &locally,
+        ros_discovery_info_decode_failures: 0,
+        ros_discovery_info_decoded_samples: 1,
+    });
+    assert!(
+        !out.contains("no node table sample arrived"),
+        "a decoded empty-node sample did arrive, got:\n{out}"
+    );
+    assert!(
+        !out.contains("nothing published ros_discovery_info"),
+        "a decoded sample was published, got:\n{out}"
+    );
+}
+
+#[test]
+fn migration_report_surfaces_decode_failures_when_other_nodes_decoded() {
+    let nodes = vec![node("/", "talker", [0x44; 12])];
+    let endpoints = vec![ep(
+        "rt/chatter",
+        "std_msgs::msg::dds_::String_",
+        EndpointKind::Writer,
+        BE_VOL,
+    )];
+    let locally = set(&["std_msgs/String"]);
+    let out = render_migration_report(&MigrationReportInputs {
+        nodes: &nodes,
+        endpoints: &endpoints,
+        locally_resolvable: &locally,
+        resolvable: &locally,
+        ros_discovery_info_decode_failures: 3,
+        ros_discovery_info_decoded_samples: 1,
+    });
+    assert!(
+        out.contains("ros_discovery_info data arrived during the window, but 3 sample(s) could not be decoded"),
+        "decode failures from other peers must be surfaced, got:\n{out}"
     );
 }

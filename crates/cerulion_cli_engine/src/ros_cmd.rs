@@ -2266,6 +2266,10 @@ pub struct MigrationReportInputs<'a> {
     /// Number of `ros_discovery_info` samples that arrived during the discovery
     /// window but failed decoding (truncated, malformed, or ambiguous).
     pub ros_discovery_info_decode_failures: usize,
+    /// Number of ros_discovery_info samples that arrived and decoded
+    /// successfully during the window, including valid samples with an empty
+    /// node list.
+    pub ros_discovery_info_decoded_samples: usize,
 }
 
 /// ROS plumbing endpoints EXCLUDED from the migration judgment: service
@@ -2451,7 +2455,13 @@ pub fn render_migration_report(inp: &MigrationReportInputs) -> String {
     // Nothing discovered at all ⇒ the EMPTY form. Still a section —
     // "every attach report ends with MIGRATION" is a contract, and a silent
     // absence is indistinguishable from the feature not running.
-    if inp.endpoints.is_empty() && inp.nodes.is_empty() {
+    // Decode failures or decoded samples are observations too: an otherwise
+    // empty result that carries them is not "nothing discovered".
+    if inp.endpoints.is_empty()
+        && inp.nodes.is_empty()
+        && inp.ros_discovery_info_decode_failures == 0
+        && inp.ros_discovery_info_decoded_samples == 0
+    {
         return concat!(
             "\nMIGRATION — what could run natively on rmw_cerulion:\n",
             "\nNothing was discovered this window, so there is nothing to judge — see the \
@@ -2566,6 +2576,10 @@ pub fn render_migration_report(inp: &MigrationReportInputs) -> String {
                  line below says what a restart would buy.\n",
                 inp.ros_discovery_info_decode_failures
             ));
+        } else if inp.nodes.is_empty() && inp.ros_discovery_info_decoded_samples > 0 {
+            // A valid sample arrived and listed no nodes, so neither "no
+            // sample arrived" nor "nothing published" holds. No new sentence:
+            // fall through to the plain nothing-restartable line below.
         } else if inp.nodes.is_empty()
             && inp
                 .endpoints
@@ -2732,6 +2746,14 @@ pub fn render_migration_report(inp: &MigrationReportInputs) -> String {
              dds_bridge; a native topic is published once on the Cerulion wire — no decode \
              hop, zero-copy eligible. The cost of native is one process restart.\n",
         );
+    }
+
+    // Decode failures are reported even when other peers' node tables decoded.
+    if !inp.nodes.is_empty() && inp.ros_discovery_info_decode_failures > 0 {
+        out.push_str(&format!(
+            "\nros_discovery_info data arrived during the window, but {} sample(s) could not be decoded.\n",
+            inp.ros_discovery_info_decode_failures
+        ));
     }
 
     // Part 4: the publish-side sibling.
@@ -3458,6 +3480,7 @@ pub fn ros_attach_with_acquirer(
         locally_resolvable: &locally_resolvable_types,
         resolvable: &resolvable_types,
         ros_discovery_info_decode_failures: discovered.ros_discovery_info_decode_failures,
+        ros_discovery_info_decoded_samples: discovered.ros_discovery_info_decoded_samples,
     }));
 
     // --dry-run: the "what would I get" view; write nothing, run nothing.

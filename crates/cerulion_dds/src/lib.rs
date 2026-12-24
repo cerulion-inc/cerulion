@@ -271,6 +271,11 @@ pub struct DiscoveryResult {
     /// malformed, or ambiguous). Lets callers distinguish "nothing published
     /// ros_discovery_info" from "data arrived but could not be decoded".
     pub ros_discovery_info_decode_failures: usize,
+    /// Number of ros_discovery_info samples that arrived during the discovery
+    /// window and decoded successfully, including valid samples whose node list
+    /// is empty. Lets callers tell "no sample arrived" apart from "a sample
+    /// arrived that listed no nodes".
+    pub ros_discovery_info_decoded_samples: usize,
 }
 
 impl DiscoveryResult {
@@ -284,6 +289,7 @@ impl DiscoveryResult {
             nodes: Vec::new(),
             participants: Vec::new(),
             ros_discovery_info_decode_failures: 0,
+            ros_discovery_info_decoded_samples: 0,
         }
     }
 }

@@ -57,6 +57,18 @@ fn env_listener_log() -> PathBuf {
     }))
 }
 
+/// True when the listener log content appended after byte offset start
+/// contains needle. Content written by an earlier run before start is
+/// ignored, so a reused log file cannot satisfy the check on its own.
+fn appended_log_contains(contents: &[u8], start: u64, needle: &str) -> bool {
+    let start = usize::try_from(start).unwrap_or(usize::MAX);
+    if contents.len() < start {
+        // The log was truncated since the offset was taken; judge what is there.
+        return String::from_utf8_lossy(contents).contains(needle);
+    }
+    String::from_utf8_lossy(&contents[start..]).contains(needle)
+}
+
 #[test]
 #[ignore = "live-peer: needs demo_nodes_cpp talker and listener on DDS_IFACE/DDS_DOMAIN"]
 fn live_discovers_nodes_and_exchanges_chatter_both_directions() {
@@ -163,14 +175,17 @@ fn live_discovers_nodes_and_exchanges_chatter_both_directions() {
     );
 
     // Direction 2: Cerulion writer -> ROS 2 listener.
+    let log_start = std::fs::metadata(&listener_log)
+        .map(|m| m.len())
+        .unwrap_or(0);
     let probe = "cerulion-dds-interop-probe";
     let expected_log = format!("I heard: [{probe}]");
     let delivered = smol::block_on(async {
         let deadline = Instant::now() + Duration::from_secs(15);
         while Instant::now() < deadline {
             let _ = writer.write(probe.to_string(), None);
-            if let Ok(contents) = std::fs::read_to_string(&listener_log) {
-                if contents.contains(&expected_log) {
+            if let Ok(contents) = std::fs::read(&listener_log) {
+                if appended_log_contains(&contents, log_start, &expected_log) {
                     return true;
                 }
             }
@@ -183,4 +198,21 @@ fn live_discovers_nodes_and_exchanges_chatter_both_directions() {
         "demo_nodes_cpp listener did not log {expected_log:?} within 15s; log:\n{}",
         std::fs::read_to_string(&listener_log).unwrap_or_default()
     );
+}
+
+#[test]
+fn listener_check_ignores_probe_line_from_an_earlier_run() {
+    let earlier = b"[INFO] I heard: [cerulion-dds-interop-probe]\n";
+    let start = earlier.len() as u64;
+    assert!(
+        !appended_log_contains(earlier, start, "I heard: [cerulion-dds-interop-probe]"),
+        "a probe line written before this run must not count"
+    );
+    let mut current = earlier.to_vec();
+    current.extend_from_slice(b"[INFO] I heard: [cerulion-dds-interop-probe]\n");
+    assert!(appended_log_contains(
+        &current,
+        start,
+        "I heard: [cerulion-dds-interop-probe]"
+    ));
 }
