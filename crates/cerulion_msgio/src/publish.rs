@@ -206,13 +206,15 @@ pub fn publish_message_gated<G>(
             }
         }
         header.sequence = header.sequence.wrapping_add(1);
-        header.timestamp_ns = transport.clock().now_ns();
-        header.write_to_buf(&mut frame[..WireHeader::SIZE]);
         let mut sent = None;
         send_gate(&mut || {
             if frames == 0 {
                 first_send_entered = Some(Instant::now());
             }
+            // Stamp after the gate's checks, so a gate that waits (a client
+            // liveness probe) does not make the frame arrive already old.
+            header.timestamp_ns = transport.clock().now_ns();
+            header.write_to_buf(&mut frame[..WireHeader::SIZE]);
             sent = Some(reinject_counted(&injector, &frame));
         });
         match sent {

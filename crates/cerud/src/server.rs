@@ -102,7 +102,7 @@ impl OpsServer {
     pub fn serve_connection_with_context(
         &self,
         mut conn: OpsConnection,
-        ctx: ExecutionContext,
+        mut ctx: ExecutionContext,
     ) -> CerudResult<()> {
         self.handshake(&mut conn)?;
         loop {
@@ -112,6 +112,7 @@ impl OpsServer {
                 Err(e) => return Err(e),
             };
             let request: Request = protocol::decode(&frame)?;
+            ctx.request_read_at = Some(std::time::Instant::now());
             let response = self.handle_request(&conn.caller, &request, &ctx);
             let payload = protocol::encode(&response)?;
             protocol::write_frame(&mut conn.stream, &payload)?;

@@ -52,6 +52,9 @@ pub struct ExecutionContext {
     /// Optional transport-level client reachability probe run before the first
     /// frame goes out when a request has aged past the freshness threshold.
     pub liveness_probe: Option<ClientLivenessProbe>,
+    /// When the server finished reading this request. `None` when the verb is
+    /// run outside an ops connection, and the verb then times from its start.
+    pub request_read_at: Option<std::time::Instant>,
 }
 
 /// A mechanical ops verb.

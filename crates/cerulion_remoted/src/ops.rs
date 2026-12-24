@@ -635,6 +635,7 @@ impl OpsServing {
         let session_ctx = ExecutionContext {
             cancel: Some(Arc::clone(&cancel)),
             liveness_probe: Some(liveness_probe),
+            request_read_at: None,
         };
 
         let server = self.server.clone();

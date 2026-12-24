@@ -858,7 +858,11 @@ impl TopicPublishVerb {
         args: &Value,
         ctx: Option<&ExecutionContext>,
     ) -> CerudResult<Value> {
-        let request_received_at = Instant::now();
+        // Age counts from when the server read the request, so time spent on
+        // authorization and the intent receipt before this handler still counts.
+        let request_received_at = ctx
+            .and_then(|ctx| ctx.request_read_at)
+            .unwrap_or_else(Instant::now);
         // A single-shot request's admission, read on the clock that stamps its
         // frame before anything else runs: its age counts from here.
         let admission = self.single_shot_only.then(|| Admission {
@@ -1078,10 +1082,21 @@ impl TopicPublishVerb {
                                 send_stop = Some(Stop::SlowRun);
                                 return;
                             }
-                            match send_unless_blocked(&self.lease, caller_id, admitted_token, send)
-                            {
-                                SendGateOutcome::Sent => {
+                            // Start the slow-run window when the first send begins, not when it
+                            // returns, so a slow first send does not give later frames a new window.
+                            let mut send_marked = || {
+                                if first_send_at.get().is_none() {
                                     let _ = first_send_at.set(self.cutoff_clock.now());
+                                }
+                                send();
+                            };
+                            match send_unless_blocked(
+                                &self.lease,
+                                caller_id,
+                                admitted_token,
+                                &mut send_marked,
+                            ) {
+                                SendGateOutcome::Sent => {
                                     sent_count += 1;
                                     if sent_count >= times {
                                         frames_done
@@ -1202,10 +1217,21 @@ impl TopicPublishVerb {
                                 send_stop = Some(Stop::SlowRun);
                                 return;
                             }
-                            match send_unless_blocked(&self.lease, caller_id, admitted_token, send)
-                            {
-                                SendGateOutcome::Sent => {
+                            // Start the slow-run window when the first send begins, not when it
+                            // returns, so a slow first send does not give later frames a new window.
+                            let mut send_marked = || {
+                                if first_send_at.get().is_none() {
                                     let _ = first_send_at.set(self.cutoff_clock.now());
+                                }
+                                send();
+                            };
+                            match send_unless_blocked(
+                                &self.lease,
+                                caller_id,
+                                admitted_token,
+                                &mut send_marked,
+                            ) {
+                                SendGateOutcome::Sent => {
                                     sent_count += 1;
                                     if sent_count >= times {
                                         frames_done
@@ -3557,6 +3583,7 @@ mod tests {
         let ctx = ExecutionContext {
             cancel: Some(cancel),
             liveness_probe: None,
+            request_read_at: None,
         };
         let t = std::thread::spawn(move || {
             std::thread::sleep(Duration::from_millis(60));
@@ -3606,6 +3633,7 @@ mod tests {
         let ctx = ExecutionContext {
             cancel: Some(Arc::new(AtomicBool::new(true))),
             liveness_probe: None,
+            request_read_at: None,
         };
         let out = verb
             .execute_with_context(
@@ -3777,6 +3805,7 @@ mod tests {
                 calls_c.fetch_add(1, Ordering::Relaxed);
                 LivenessProbeOutcome::Alive
             })),
+            request_read_at: None,
         };
         let verb = TopicPublishVerb::new(lease()).with_transport(Arc::clone(&manager));
         let out = verb
@@ -3805,6 +3834,7 @@ mod tests {
                 calls_c.fetch_add(1, Ordering::Relaxed);
                 LivenessProbeOutcome::Alive
             })),
+            request_read_at: None,
         };
         let out = verb
             .execute_with_context(
@@ -3827,6 +3857,7 @@ mod tests {
         let ctx = ExecutionContext {
             cancel: None,
             liveness_probe: Some(Arc::new(|_, _| LivenessProbeOutcome::Unconfirmed)),
+            request_read_at: None,
         };
         let verb_delay = TopicPublishVerb::new(lease()).with_transport(Arc::clone(&manager));
         let err = verb_delay
@@ -3864,6 +3895,7 @@ mod tests {
                 }
                 LivenessProbeOutcome::Interrupted
             })),
+            request_read_at: None,
         };
         let verb_estop = TopicPublishVerb::new(estop_lease).with_transport(Arc::clone(&manager));
         let err = verb_estop
@@ -3896,6 +3928,7 @@ mod tests {
                 calls_c.fetch_add(1, Ordering::Relaxed);
                 LivenessProbeOutcome::Unconfirmed
             })),
+            request_read_at: None,
         };
         let ss_verb = TopicPublishVerb::new(lease())
             .with_allowed_topics(BTreeSet::from([ss_topic.clone()]))
@@ -3976,6 +4009,7 @@ mod tests {
         let closed = ExecutionContext {
             cancel: Some(Arc::new(AtomicBool::new(true))),
             liveness_probe: None,
+            request_read_at: None,
         };
         texts.push(
             verb.execute_with_context(
@@ -3998,6 +4032,7 @@ mod tests {
         let mid = ExecutionContext {
             cancel: Some(cancel),
             liveness_probe: None,
+            request_read_at: None,
         };
         let t = std::thread::spawn(move || {
             std::thread::sleep(Duration::from_millis(150));
@@ -4025,6 +4060,7 @@ mod tests {
         let unconfirmed = ExecutionContext {
             cancel: None,
             liveness_probe: Some(Arc::new(|_, _| LivenessProbeOutcome::Unconfirmed)),
+            request_read_at: None,
         };
         texts.push(
             verb.execute_with_context(
@@ -4099,6 +4135,7 @@ mod tests {
                     std::thread::sleep(Duration::from_millis(400));
                     LivenessProbeOutcome::Alive
                 })),
+                request_read_at: None,
             };
             let mut verb = TopicPublishVerb::new(lease());
             if injected {
