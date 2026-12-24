@@ -662,3 +662,61 @@ def test_observation_delay_ns_prunes_frames_during_idle_gaps_between_actions():
     # action at t=200 with delay=20 -> cutoff=180 -> obs seq 17 (t=180)
     assert paired[0].observation["/o"].sequence == 17
     assert peak_alive <= 3
+
+
+def write_timed_bag(path, rows):
+    """Write ``(topic, sequence, log_time_ns)`` rows to an MCAP bag in the given file order."""
+    with cerulion.create_bag(path) as writer:
+        writer.register_topic("/o", "synthetic/Obs", 1)
+        writer.register_topic("/a", "synthetic/Action", 1)
+        for topic, sequence, log_time_ns in rows:
+            writer.write_message(topic, timed_record(sequence, [float(sequence)], log_time_ns), log_time_ns=log_time_ns)
+
+
+def bag_pairs(path, delay):
+    with cerulion.open_bag(path) as bag:
+        steps_iter = recorded_steps(bag, ["/o"], "/a", observation_delay_ns=delay)
+        pairs = [
+            (s.action.sequence, s.action.log_time_ns, s.observation["/o"].sequence, s.observation["/o"].log_time_ns)
+            for s in steps_iter
+        ]
+    return pairs, steps_iter.skipped
+
+
+def test_observation_delay_ns_pairs_decreasing_observation_log_times_from_a_bag(tmp_path):
+    # File order /o at 200, 300, 100, then /a at 200; delay 50, cutoff 150.
+    # Only seq 2 at 100 is eligible, so the action pairs it.
+    path = tmp_path / "decreasing.mcap"
+    write_timed_bag(path, [("/o", 0, 200), ("/o", 1, 300), ("/o", 2, 100), ("/a", 0, 200)])
+    assert bag_pairs(path, 50) == ([(0, 200, 2, 100)], 0)
+
+
+def test_observation_delay_ns_keeps_observations_for_an_action_logged_before_a_newer_observation(tmp_path):
+    # File order /o at 100, /a at 100, /o at 150, /a at 140; delay 0.
+    # Action at 140 pairs /o at 100, because /o at 150 is after its cutoff 140.
+    path = tmp_path / "late_observation.mcap"
+    write_timed_bag(path, [("/o", 0, 100), ("/a", 0, 100), ("/o", 1, 150), ("/a", 1, 140)])
+    assert bag_pairs(path, 0) == ([(0, 100, 0, 100), (1, 140, 0, 100)], 0)
+
+
+def test_observation_delay_ns_reads_back_observations_for_an_action_whose_log_time_goes_back(tmp_path):
+    # Observations at 10..200 every 10, action at 200, then action at 50; delay 0.
+    # The action at 200 moves the observations before 200 out of memory; the
+    # action at 50 still pairs the observation at 50.
+    rows = [("/o", i, (i + 1) * 10) for i in range(20)]
+    rows += [("/a", 0, 200), ("/a", 1, 50)]
+    path = tmp_path / "going_back.mcap"
+    write_timed_bag(path, rows)
+    assert bag_pairs(path, 0) == ([(0, 200, 19, 200), (1, 50, 4, 50)], 0)
+
+
+def test_bool_max_report_and_min_steps_count_as_integers():
+    with pytest.raises(AssertionError) as failure:
+        assert_replay_matches(steps(), lambda s: np.float32([0.0]), decode, max_report=True)
+    lines = str(failure.value).splitlines()
+    assert lines[0].startswith("2 of 2 replayed actions differ")
+    assert [line.split(" (")[0].strip() for line in lines[1:]] == ["step 0"]
+    with pytest.raises(AssertionError) as failure:
+        assert_replay_matches(steps(), lambda s: np.float32([0.0]), decode, max_report=False)
+    assert len(str(failure.value).splitlines()) == 1
+    assert assert_replay_matches(steps(), summed, decode, min_steps=True).steps == 2
