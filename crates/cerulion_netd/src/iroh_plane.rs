@@ -1557,7 +1557,18 @@ impl IrohMirrorPlane {
         // `is_allowed` predicate on the ROBOT serving plane). A robot ABSENT from the WAN
         // registry falls through to `dial_robot`'s "not configured" error unchanged (it
         // never dials anyway), so the gate is scoped to registered robots.
-        let mut st = self.inner.lock().await;
+        //
+        // Once the owning outbound server stops, only the waits that change nothing
+        // yet are abandoned: the lock, the endpoint bind, the dial and the demand. A
+        // retirement always runs to its end, also one that starts after the stop, so
+        // a removed connection never leaves its readers' provenance behind.
+        let stopping = || crate::shared_endpoint::OWNER_STOPPING.to_owned();
+        let Some(mut st) = self
+            .until_owner_stops("demand", &key.robot, Some(&key.topic), self.inner.lock())
+            .await
+        else {
+            return Err(stopping());
+        };
         if st.account_invalidated {
             return Err("WAN account changed; recreate the account plane before dialing".into());
         }
@@ -1605,7 +1616,15 @@ impl IrohMirrorPlane {
         let endpoint = match &st.endpoint {
             Some(e) => e.clone(),
             None => {
-                let e = self.build_desk_endpoint().await?;
+                let e = self
+                    .until_owner_stops(
+                        "demand",
+                        &key.robot,
+                        Some(&key.topic),
+                        self.build_desk_endpoint(),
+                    )
+                    .await
+                    .unwrap_or_else(|| Err(stopping()))?;
                 st.endpoint = Some(e.clone());
                 e
             }
@@ -1613,7 +1632,15 @@ impl IrohMirrorPlane {
         if let std::collections::hash_map::Entry::Vacant(entry) =
             st.robots.entry((key.robot.clone(), key.observer))
         {
-            let robot_conn = self.dial_robot(&endpoint, &key.robot).await?;
+            let robot_conn = self
+                .until_owner_stops(
+                    "demand",
+                    &key.robot,
+                    Some(&key.topic),
+                    self.dial_robot(&endpoint, &key.robot),
+                )
+                .await
+                .unwrap_or_else(|| Err(stopping()))?;
             entry.insert(robot_conn);
         }
 
@@ -1626,9 +1653,23 @@ impl IrohMirrorPlane {
                 connection: robot_conn,
                 completed: false,
             };
-            let result = self.demand_topic(guard.connection, key, schema_hash).await;
-            guard.completed = true;
-            result
+            // An abandoned demand leaves the guard incomplete: it poisons and closes
+            // the connection, which the failure arm below then retires in full.
+            let demanded = self
+                .until_owner_stops(
+                    "demand",
+                    &key.robot,
+                    Some(&key.topic),
+                    self.demand_topic(guard.connection, key, schema_hash),
+                )
+                .await;
+            match demanded {
+                Some(result) => {
+                    guard.completed = true;
+                    result
+                }
+                None => Err(stopping()),
+            }
         };
         if result.is_err() {
             // A failed demand must leave NO orphaned connection: drop it when it is
@@ -1681,7 +1722,9 @@ impl IrohMirrorPlane {
     /// then, logged at info. Dropping `work` drops its dial or closes the
     /// connection it holds (`CloseOnDrop`, `DemandGuard`) at once instead of
     /// after its timeout, so a peer that died without closing cannot hold the
-    /// shutdown. A plane with no owner runs `work` to its end.
+    /// shutdown. A plane with no owner runs `work` to its end. Never wrap a
+    /// retirement in it: a retirement dropped between removing a connection and
+    /// unregistering its readers' provenance leaves that provenance behind.
     async fn until_owner_stops<T>(
         &self,
         operation: &'static str,
@@ -2071,14 +2114,10 @@ impl MirrorPlane for IrohMirrorPlane {
                     reason,
                 });
         }
+        // `ensure_async` abandons its own waits once the owner stops and always
+        // finishes a retirement it started.
         self.rt
-            .block_on(self.until_owner_stops(
-                "demand",
-                &key.robot,
-                Some(&key.topic),
-                self.ensure_async(key, schema_hash),
-            ))
-            .unwrap_or_else(|| Err(crate::shared_endpoint::OWNER_STOPPING.to_owned()))
+            .block_on(self.ensure_async(key, schema_hash))
             .map_err(|reason| MirrorError::Iroh {
                 key: key.clone(),
                 reason,

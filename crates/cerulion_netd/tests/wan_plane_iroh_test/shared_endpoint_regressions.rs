@@ -359,9 +359,7 @@ impl FrozenRobot {
 #[test]
 fn dropping_the_server_bounds_a_release_waiting_on_a_dead_robot() {
     const DROP_BOUND: Duration = Duration::from_secs(5);
-    // The release reaches the server's worker over a local socket long before
-    // this; the drop below must find it waiting on the frozen robot.
-    const SETTLE: Duration = Duration::from_millis(500);
+    const STEP: Duration = Duration::from_secs(20);
     let seed = unique_secret();
     let rt = tokio::runtime::Runtime::new().unwrap();
     let endpoint = rt.block_on(disabled_endpoint(seed));
@@ -399,17 +397,35 @@ fn dropping_the_server_bounds_a_release_waiting_on_a_dead_robot() {
     let key = TopicKey::new("producer", &topic);
     plane.ensure_mirror(&key, ORACLE_SCHEMA_HASH).unwrap();
     assert_oracle_and_gap_free(&collect_frames(&manager, &key.local_topic(), 3));
+    // The robot stops answering without closing its connection. Frozen before
+    // its producer stops, it cannot end the tap, so the mirror stays live.
+    remote.freeze();
     stop.store(true, Ordering::Relaxed);
     producer.join().unwrap();
 
-    // The robot stops answering without closing its connection.
-    remote.freeze();
+    // The mirror's reader publishes the topic locally through its injector.
+    let local = key.local_topic();
+    assert!(
+        manager.topic_publisher_count(&local) >= 1,
+        "the live mirror publishes locally"
+    );
+
     let release = std::thread::spawn(move || {
         let released = plane.release_mirror(&key);
         drop(plane);
         released
     });
-    std::thread::sleep(SETTLE);
+    // A release aborts and joins its reader, which drops its local publisher,
+    // before it sends the undemand: once the topic has no publisher, the
+    // server's worker is in the release and its undemand is the only step left.
+    let waited = Instant::now();
+    while manager.topic_publisher_count(&local) != 0 {
+        assert!(
+            waited.elapsed() < STEP,
+            "the release never dropped its reader"
+        );
+        std::thread::yield_now();
+    }
     assert!(
         !release.is_finished(),
         "the release waits on the frozen robot"
@@ -428,6 +444,5 @@ fn dropping_the_server_bounds_a_release_waiting_on_a_dead_robot() {
         "dropping the server took {stopped:?}, over the {DROP_BOUND:?} bound"
     );
     drop(remote);
-    let _closed = rt
-        .block_on(async { tokio::time::timeout(Duration::from_secs(20), endpoint.close()).await });
+    let _closed = rt.block_on(async { tokio::time::timeout(STEP, endpoint.close()).await });
 }
