@@ -71,6 +71,9 @@ struct Pin {
 }
 
 const RESTORATION_BUDGET: Duration = Duration::from_secs(5);
+/// Sync is local and precedes every restored reader. Bound one unanswered
+/// exchange so the next connection can still restore readers before the deadline.
+const RESTORATION_SYNC_ATTEMPT: Duration = Duration::from_secs(1);
 /// How long a serving start waits for a controller state held by another
 /// operation before it cancels its live WAN pins. It covers the short holders
 /// (demand admission, a release, an identity refresh apply) and stops well short

@@ -418,7 +418,7 @@ fn many_stalled_restorations_finish_within_one_budget_and_notify_every_holder() 
 }
 
 #[test]
-fn failed_initial_sync_does_not_retire_readers_restored_on_a_fresh_connection() {
+fn failed_or_stalled_initial_sync_preserves_readers_on_a_fresh_connection() {
     use std::io::Read;
     use std::os::unix::net::UnixListener;
     let robot = OwnerRobot::start_with_robot_id("sync_retry", ROBOT, None, None);
@@ -443,7 +443,7 @@ fn failed_initial_sync_does_not_retire_readers_restored_on_a_fresh_connection() 
     let mut a = read_after(&mut canonical_tap, None).0;
     let mut b = read_after(&mut observer_tap, None).0;
     let runtime = tokio::runtime::Runtime::new().unwrap();
-    for _ in 0..2 {
+    for stall in [false, true] {
         desk.controller.begin_serving().unwrap();
         let endpoint = runtime.block_on(disabled_endpoint(login.seed));
         let socket = cerulion_netd::shared_endpoint::socket_path(login.directory.path());
@@ -454,8 +454,9 @@ fn failed_initial_sync_does_not_retire_readers_restored_on_a_fresh_connection() 
         let seed = login.seed;
         let manager = desk.manager.clone();
         let server = std::thread::spawn(move || {
-            // Close the first real framed Sync without a reply, then serve the
-            // same socket with the authentic owner-aware outbound endpoint.
+            // Leave the first real Sync unanswered. In the stall arm only the
+            // client's own deadline can end the exchange and let the real
+            // owner take over this socket.
             let (mut stream, _) = listener.accept().unwrap();
             stream
                 .set_read_timeout(Some(Duration::from_secs(6)))
@@ -469,6 +470,10 @@ fn failed_initial_sync_does_not_retire_readers_restored_on_a_fresh_connection() 
             let request: serde_json::Value = serde_json::from_slice(&bytes).unwrap();
             assert_eq!(request["operation"]["op"], "sync");
             assert!(request["configuration"]["owner"].is_array());
+            if stall {
+                let mut byte = [0];
+                assert_eq!(stream.read(&mut byte).unwrap(), 0);
+            }
             drop(stream);
             drop(listener);
             std::fs::remove_file(&socket).unwrap();
@@ -485,7 +490,7 @@ fn failed_initial_sync_does_not_retire_readers_restored_on_a_fresh_connection() 
         let server = server.join().unwrap();
         assert!(
             ready.is_ok(),
-            "fresh Sync and restored readers reported loss: {ready:?}"
+            "fresh Sync and restored readers reported loss (stalled: {stall}): {ready:?}"
         );
         assert_eq!(desk.daemon.active_demand_count(), 2);
         a = read_after(&mut canonical_tap, Some(a)).0;

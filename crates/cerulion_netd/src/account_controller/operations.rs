@@ -186,9 +186,10 @@ impl AccountWanController {
         let ready = match self.sync_identity(state) {
             Err(error) => Err(error),
             Ok(()) if state.serving_gateway => loop {
+                let attempt_deadline = deadline.min(Instant::now() + RESTORATION_SYNC_ATTEMPT);
                 let result = self.ensure_plane(state).and_then(|plane| {
                     plane
-                        .synchronize_shared_endpoint_until(deadline)
+                        .synchronize_shared_endpoint_until(attempt_deadline)
                         .map(|_| ())
                 });
                 match result {
@@ -202,7 +203,10 @@ impl AccountWanController {
                             tracing::debug!(error = %error, total_failures = sync_failures.total_failures(),
                                 "outbound shared endpoint synchronization is waiting");
                         }
-                        std::thread::sleep(Duration::from_millis(20));
+                        std::thread::sleep(
+                            Duration::from_millis(20)
+                                .min(deadline.saturating_duration_since(Instant::now())),
+                        );
                     }
                 }
             },
