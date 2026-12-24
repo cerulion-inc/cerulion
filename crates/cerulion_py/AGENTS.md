@@ -13,7 +13,7 @@ export RUSTUP_TOOLCHAIN=1.95.0          # everything in this workspace
 cargo fmt --all -- --check
 cargo clippy --workspace --all-targets --locked -- -D warnings
 cargo deny --config ../../tools/release/deny.toml check advisories licenses bans sources
-maturin develop --release               # in a venv
+maturin develop --release # py3.10: --no-default-features
 cargo test -p cerulion_py_fixtures
 cargo build --release -p cerulion_py_fixtures
 cd /tmp && CERULION_PY_FIXTURE=<abs>/crates/cerulion_py/target/release/cerulion_py_fixture \

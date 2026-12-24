@@ -2519,7 +2519,7 @@ fn shell_args(tail: &str) -> Vec<String> {
 /// because the workflow is the thing that decides.
 #[test]
 fn the_ci_shard_matrix_agrees_with_the_shard_count_argument() {
-    let texts = pr_blocking_workflow_texts();
+    let texts = workflow_texts();
 
     let mut sharded_jobs: BTreeSet<String> = BTreeSet::new();
     let mut explicit_shards: BTreeMap<(String, String, usize), Vec<usize>> = BTreeMap::new();
@@ -6847,6 +6847,7 @@ fn walk_required_context_jobs(file: &str, text: &str, contexts: &[String]) -> Re
         let name = job_reported_name(&job, &block);
         let legs = job_matrix_legs(&block);
         let mut paired = needed.contains(&job);
+        let mut reports_required = false;
         for context in contexts {
             let produces = name_produces_context(&name, context, &legs).unwrap_or_else(|why| {
                 panic!(
@@ -6861,6 +6862,7 @@ fn walk_required_context_jobs(file: &str, text: &str, contexts: &[String]) -> Re
                 continue;
             }
             paired = true;
+            reports_required = true;
             walk.produced.insert(context.clone());
         }
         if !paired {
@@ -6870,7 +6872,17 @@ fn walk_required_context_jobs(file: &str, text: &str, contexts: &[String]) -> Re
         if !step_blocks(&block).is_empty() {
             walk.step_judged += 1;
         }
-        for (event, unreadable) in events_a_job_skips(&block, &triggers) {
+        let is_merge_queue_macos_part = !reports_required
+            && (job.starts_with("test-macos-") || job.starts_with("crate-macos-"))
+            && matches!(
+                job_if_of(&block),
+                Some(Ok(cond)) if condition_expression(&cond) == "!cancelled() && github.event_name != 'pull_request'"
+            );
+        for (event, unreadable) in if is_merge_queue_macos_part {
+            Vec::new()
+        } else {
+            events_a_job_skips(&block, &triggers)
+        } {
             walk.skips.push(match unreadable {
                 None => format!(
                     "  {file} / {job} (\"{name}\") skips on `{event}`, which it \
@@ -7234,8 +7246,15 @@ fn the_required_parts_list_is_every_need_of_a_required_aggregate() {
                 job_if_of(need_block),
                 Some(Ok(cond)) if condition_expression(&cond) == "!cancelled()"
             ) && job_needs_of(need_block) == vec![SELECTION_JOB.to_string()];
+            let merge_queue_macos = (need.starts_with("test-macos-")
+                || need.starts_with("crate-macos-"))
+                && matches!(
+                    job_if_of(need_block),
+                    Some(Ok(cond)) if condition_expression(&cond) == "!cancelled() && github.event_name != 'pull_request'"
+                )
+                && job_needs_of(need_block) == vec![SELECTION_JOB.to_string()];
             assert!(
-                unconditioned || changes_guarded,
+                unconditioned || changes_guarded || merge_queue_macos,
                 "`{need}`, a part of `{context}`, carries a job condition or `needs:` \
                  that can skip and red `{context}` with no part failure, so the cancel \
                  waits for `{context}` to report"

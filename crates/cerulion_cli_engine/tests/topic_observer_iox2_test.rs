@@ -1219,10 +1219,17 @@ fn topic_info_reports_unknown_hash_with_hint() {
         let topic = topic.clone();
         ObserverThread::spawn(move |_| topic_info(&topic, None))
     };
-    std::thread::sleep(Duration::from_millis(500));
+    // Send only once topic_info's subscriber and listener are connected. The
+    // service keeps no history, so a single frame sent before the subscriber
+    // attaches reaches nobody and topic_info reports "no messages yet".
+    let deadline = std::time::Instant::now() + Duration::from_secs(10);
+    assert!(
+        writer.await_connected(1, deadline, || handle.is_finished()),
+        "topic_info subscriber and listener must connect before send"
+    );
     // A frame carrying a bogus schema hash no walker knows.
     let bogus = 0x0123_4567_89AB_CDEFu64;
-    writer.publish(&build_frame_with_hash(bogus, 0, 2_000));
+    writer.publish_to_reader(&build_frame_with_hash(bogus, 0, 2_000));
 
     let info = handle
         .finish()

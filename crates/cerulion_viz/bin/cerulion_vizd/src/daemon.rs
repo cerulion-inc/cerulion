@@ -1236,31 +1236,32 @@ enum ProvenanceRead {
     Held,
 }
 
-/// The gate every mirror-provenance gather passes between its registry read and
-/// the store of its answer, in builds with the test seams only.
-///
-/// Unheld, [`Self::pass`] returns at once. A test holds it through
-/// [`RunningDaemon::hold_provenance_gather_for_test`]; a gather that reaches it
-/// then parks until the hold is released, and the request that started that
-/// gather waits with it.
+/// A test latch that parks gathers until the hold is dropped.
 #[cfg(any(test, feature = "test-helpers"))]
 #[derive(Debug, Default)]
-struct ProvenanceGate {
-    state: Mutex<ProvenanceGateState>,
+struct GatherGate {
+    state: Mutex<GatherGateState>,
     changed: std::sync::Condvar,
 }
 
 #[cfg(any(test, feature = "test-helpers"))]
 #[derive(Debug, Default)]
-struct ProvenanceGateState {
-    /// A gather reaching [`ProvenanceGate::pass`] waits while this is set.
+struct GatherGateState {
+    /// A gather reaching [`GatherGate::pass`] waits while this is set.
     held: bool,
-    /// Gathers waiting in [`ProvenanceGate::pass`] right now.
+    /// Gathers waiting in [`GatherGate::pass`] right now.
     parked: u64,
 }
 
 #[cfg(any(test, feature = "test-helpers"))]
-impl ProvenanceGate {
+impl GatherGate {
+    fn hold(self: &Arc<Self>) -> GatherHold {
+        assert!(!self.set_held(true), "only one hold per gather gate");
+        GatherHold {
+            gate: Arc::clone(self),
+        }
+    }
+
     /// Return at once when the gate is not held; otherwise wait until it is
     /// released.
     fn pass(&self) {
@@ -1319,19 +1320,16 @@ fn take_one_fault(counter: &AtomicU64) -> bool {
     false
 }
 
-/// A test's hold on the mirror-provenance gate (see
-/// [`RunningDaemon::hold_provenance_gather_for_test`]). While it lives, every
-/// gather that has read the registry waits before storing its answer. Dropping it
-/// releases them all.
+/// A test's hold on a gather gate. Dropping it releases all parked gathers.
 #[cfg(any(test, feature = "test-helpers"))]
 #[derive(Debug)]
 #[must_use = "dropping the hold releases the gate at once"]
-pub struct ProvenanceGatherHold {
-    gate: Arc<ProvenanceGate>,
+pub struct GatherHold {
+    gate: Arc<GatherGate>,
 }
 
 #[cfg(any(test, feature = "test-helpers"))]
-impl ProvenanceGatherHold {
+impl GatherHold {
     /// Wait at most `bound` until at least `n` gathers are parked at the gate.
     /// Returns whether they are.
     pub fn wait_parked(&self, n: u64, bound: Duration) -> bool {
@@ -1340,7 +1338,7 @@ impl ProvenanceGatherHold {
 }
 
 #[cfg(any(test, feature = "test-helpers"))]
-impl Drop for ProvenanceGatherHold {
+impl Drop for GatherHold {
     fn drop(&mut self) {
         self.gate.set_held(false);
     }
@@ -1670,10 +1668,8 @@ struct Ctx {
     /// nanoseconds (`0` = off, the production value — nothing in the daemon ever
     /// writes it). See [`RunningDaemon::inject_poll_work_for_test`].
     poll_injected_work_ns: Arc<AtomicU64>,
-    /// TEST-ONLY delay injected into the `runs` verb's LOCAL arm, in
-    /// nanoseconds (`0` = off, the production value — nothing in the daemon ever
-    /// writes it). See [`RunningDaemon::inject_runs_local_delay_for_test`].
-    runs_local_delay_ns: Arc<AtomicU64>,
+    #[cfg(any(test, feature = "test-helpers"))]
+    local_runs_gate: Arc<GatherGate>,
     /// Principle #3 observable: see [`RunningDaemon::provenance_gathers_started`].
     provenance_gathers_started: Arc<AtomicU64>,
     /// Principle #3 observable: see [`RunningDaemon::provenance_gathers_discarded`].
@@ -1683,7 +1679,7 @@ struct Ctx {
     /// TEST-ONLY gate between a provenance gather and the store of its answer.
     /// See [`RunningDaemon::hold_provenance_gather_for_test`].
     #[cfg(any(test, feature = "test-helpers"))]
-    provenance_gate: Arc<ProvenanceGate>,
+    provenance_gate: Arc<GatherGate>,
     /// TEST-ONLY count of provenance gathers still to fail (`0` = off). See
     /// [`RunningDaemon::fail_next_provenance_gathers_for_test`].
     #[cfg(any(test, feature = "test-helpers"))]
@@ -2164,13 +2160,9 @@ impl Ctx {
             // select one, so running the gather could only ever produce rows the
             // request asked not to see.
             let local_arm = s.spawn(|| {
-        // TEST-ONLY (`0` in production — nothing in the daemon writes it). The
-        // local arm is the one that cannot be made slow on demand, and a slow
-        // REMOTE arm alone cannot tell a sum from a max.
-        let injected = self.runs_local_delay_ns.load(Ordering::Relaxed);
-        if injected > 0 {
-            std::thread::sleep(Duration::from_nanos(injected));
-        }
+        #[cfg(any(test, feature = "test-helpers"))]
+        self.local_runs_gate.pass();
+
         match &robot {
             Some(_) => LocalArm::NotAsked,
             None => match self.manager.gather_live_runs(RUN_GATHER_WINDOW) {
@@ -9237,10 +9229,8 @@ pub struct RunningDaemon {
     /// per pass, which is production code.
     #[cfg(any(test, feature = "test-helpers"))]
     poll_injected_work_ns: Arc<AtomicU64>,
-    /// See [`Self::inject_runs_local_delay_for_test`]. Gated for the
-    /// same `dead_code = "deny"` reason as the field above.
     #[cfg(any(test, feature = "test-helpers"))]
-    runs_local_delay_ns: Arc<AtomicU64>,
+    local_runs_gate: Arc<GatherGate>,
     /// Mirror-provenance gathers started; see
     /// [`Self::provenance_gathers_started`].
     provenance_gathers_started: Arc<AtomicU64>,
@@ -9254,7 +9244,7 @@ pub struct RunningDaemon {
     /// [`Self::shutdown`]. Gated for the same `dead_code = "deny"` reason as
     /// `poll_injected_work_ns` above.
     #[cfg(any(test, feature = "test-helpers"))]
-    provenance_gate: Arc<ProvenanceGate>,
+    provenance_gate: Arc<GatherGate>,
     /// See [`Self::fail_next_provenance_gathers_for_test`].
     #[cfg(any(test, feature = "test-helpers"))]
     provenance_gather_faults: Arc<AtomicU64>,
@@ -9533,23 +9523,10 @@ impl RunningDaemon {
         self.poll_injected_work_ns.store(nanos, Ordering::Relaxed);
     }
 
-    /// Make the `runs` verb's LOCAL arm take `nanos`, the only way
-    /// to observe that the two arms run CONCURRENTLY.
-    ///
-    /// Both real arms resist being made slow on demand: the local registry gather
-    /// takes iceoryx2's zero-publisher fast path on a desk running nothing (and
-    /// exits early the moment it has heard from every live writer), so it is
-    /// naturally near-instant, and a slow REMOTE arm alone cannot discriminate —
-    /// `max(0, D)` and `0 + D` are the same number. Only a slow LOCAL arm makes
-    /// the sum and the max differ, which is exactly the shape that crosses
-    /// `viz_client`'s 5 s reply deadline.
-    ///
-    /// CFG-GATED for the same reason as [`Self::inject_poll_work_for_test`]: it
-    /// sleeps a handler thread for a caller-supplied span, so it must not be
-    /// reachable from a crate that merely links this lib.
+    /// Park the local arm of a `runs` request before it reads the registry.
     #[cfg(any(test, feature = "test-helpers"))]
-    pub fn inject_runs_local_delay_for_test(&self, nanos: u64) {
-        self.runs_local_delay_ns.store(nanos, Ordering::Relaxed);
+    pub fn hold_local_runs_gather_for_test(&self) -> GatherHold {
+        self.local_runs_gate.hold()
     }
 
     /// Principle #3 observable: mirror-provenance gathers STARTED since this
@@ -9592,15 +9569,8 @@ impl RunningDaemon {
     /// CFG-GATED for the same reason as [`Self::inject_poll_work_for_test`]: it
     /// parks a handler thread for as long as the caller likes.
     #[cfg(any(test, feature = "test-helpers"))]
-    pub fn hold_provenance_gather_for_test(&self) -> ProvenanceGatherHold {
-        let already = self.provenance_gate.set_held(true);
-        assert!(
-            !already,
-            "one provenance hold at a time: dropping either of two would release both"
-        );
-        ProvenanceGatherHold {
-            gate: Arc::clone(&self.provenance_gate),
-        }
+    pub fn hold_provenance_gather_for_test(&self) -> GatherHold {
+        self.provenance_gate.hold()
     }
 
     /// Move the stored mirror-provenance snapshot's gather stamp `by` into the
@@ -9724,11 +9694,11 @@ impl RunningDaemon {
         // worker-drop join would spin to its 6 s detach on every shutdown.
         self.worker_control.close();
         self.shutdown.store(true, Ordering::SeqCst);
-        // A test's provenance hold can outlive the requests it parked. Releasing it
-        // here, before the connection join below, means a hold still in scope
-        // cannot keep that join waiting.
         #[cfg(any(test, feature = "test-helpers"))]
-        self.provenance_gate.set_held(false);
+        {
+            self.provenance_gate.set_held(false);
+            self.local_runs_gate.set_held(false);
+        }
         if let Some(h) = self.accept_handle.take() {
             let _ = h.join();
         }
@@ -9906,12 +9876,13 @@ pub fn start_on_socket(
         poll_sleepless_passes: Arc::new(AtomicU64::new(0)),
         poll_late_passes: Arc::new(AtomicU64::new(0)),
         poll_injected_work_ns: Arc::new(AtomicU64::new(0)),
-        runs_local_delay_ns: Arc::new(AtomicU64::new(0)),
+        #[cfg(any(test, feature = "test-helpers"))]
+        local_runs_gate: Arc::new(GatherGate::default()),
         provenance_gathers_started: Arc::new(AtomicU64::new(0)),
         provenance_gathers_discarded: Arc::new(AtomicU64::new(0)),
         provenance_gathers_failed: Arc::new(AtomicU64::new(0)),
         #[cfg(any(test, feature = "test-helpers"))]
-        provenance_gate: Arc::new(ProvenanceGate::default()),
+        provenance_gate: Arc::new(GatherGate::default()),
         #[cfg(any(test, feature = "test-helpers"))]
         provenance_gather_faults: Arc::new(AtomicU64::new(0)),
         poll_wake_waits: Arc::new(AtomicU64::new(0)),
@@ -10058,7 +10029,7 @@ pub fn start_on_socket(
         #[cfg(any(test, feature = "test-helpers"))]
         poll_injected_work_ns: Arc::clone(&ctx.poll_injected_work_ns),
         #[cfg(any(test, feature = "test-helpers"))]
-        runs_local_delay_ns: Arc::clone(&ctx.runs_local_delay_ns),
+        local_runs_gate: Arc::clone(&ctx.local_runs_gate),
         provenance_gathers_started: Arc::clone(&ctx.provenance_gathers_started),
         provenance_gathers_discarded: Arc::clone(&ctx.provenance_gathers_discarded),
         provenance_gathers_failed: Arc::clone(&ctx.provenance_gathers_failed),
