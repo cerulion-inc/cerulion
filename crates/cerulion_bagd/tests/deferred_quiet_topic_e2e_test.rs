@@ -1596,3 +1596,103 @@ fn deferred_tap_waits_for_valid_header_after_headerless_frame() {
     cleanup(&out);
     let _ = std::fs::remove_file(&ready);
 }
+
+#[test]
+fn headerless_only_deferred_tap_does_not_block_shutdown() {
+    let mgr = make_manager(16);
+    let topic_busy = unique_topic("hdronly_busy");
+    let topic_quiet = unique_topic("hdronly_late");
+    let out = unique_out("hdronly");
+    let ready = unique_out("hdronly_ready");
+
+    let mut pub_busy = publisher(&mgr, &topic_busy, 256);
+    let mut pub_quiet = publisher(&mgr, &topic_quiet, 256);
+
+    let shutdown = Arc::new(AtomicBool::new(false));
+    let mut cfg = test_cfg(
+        out.clone(),
+        vec![TapSpec::attach(&topic_busy), TapSpec::attach(&topic_quiet)],
+        ready.clone(),
+    );
+    cfg.schema_wait = Duration::from_millis(150);
+    cfg.chunk_max_bytes = 1;
+
+    let handle = spawn_bagd(mgr.clone(), cfg, shutdown.clone());
+    let _stop = ShutdownOnDrop(shutdown.clone());
+    assert!(
+        wait_for_file(&ready, LIVENESS_CEILING),
+        "ready-file never appeared"
+    );
+    settle();
+
+    let busy0 = build_frame(UInt32::SCHEMA_HASH, 0, 1_000, &1u32.to_le_bytes());
+    pub_busy.publish_raw(&busy0).expect("publish busy0");
+    assert!(
+        wait_for_topic_frames(&out, &topic_busy, 1, LIVENESS_CEILING),
+        "busy0 never reached disk"
+    );
+
+    pub_quiet.publish_raw(b"short").expect("publish headerless");
+    let busy1 = build_frame(UInt32::SCHEMA_HASH, 1, 1_500, &2u32.to_le_bytes());
+    pub_busy.publish_raw(&busy1).expect("publish busy1");
+    assert!(
+        wait_for_topic_frames(&out, &topic_busy, 2, LIVENESS_CEILING),
+        "busy1 never reached disk"
+    );
+
+    shutdown.store(true, Ordering::Relaxed);
+    let deadline = std::time::Instant::now() + LIVENESS_CEILING;
+    while !handle.is_finished() && std::time::Instant::now() < deadline {
+        std::thread::sleep(Duration::from_millis(20));
+    }
+    let finished = handle.is_finished();
+    assert!(
+        finished,
+        "recorder did not finish shutdown after a headerless-only deferred tap"
+    );
+    let summary = handle.join().expect("join").expect("clean exit");
+    assert_eq!(summary.messages, 3, "2 busy + 1 headerless frame recorded");
+    cleanup(&out);
+    let _ = std::fs::remove_file(&ready);
+}
+
+#[test]
+fn reserved_silent_topic_rejected_without_touching_existing_file() {
+    let mgr = make_manager(16);
+    let out = unique_out("reserved_silent");
+    let ready = unique_out("reserved_silent_ready");
+    let reserved = "__cerulion/probe".to_string();
+    let _pub_reserved = publisher(&mgr, &reserved, 256);
+
+    let sentinel = b"existing-bag-sentinel-bytes";
+    std::fs::write(&out, sentinel).expect("write sentinel");
+
+    let shutdown = Arc::new(AtomicBool::new(false));
+    let mut cfg = test_cfg(out.clone(), vec![TapSpec::attach(&reserved)], ready.clone());
+    cfg.schema_wait = Duration::from_millis(150);
+
+    let handle = spawn_bagd(mgr.clone(), cfg, shutdown.clone());
+    let deadline = std::time::Instant::now() + Duration::from_secs(3);
+    while !handle.is_finished() && std::time::Instant::now() < deadline {
+        std::thread::sleep(Duration::from_millis(20));
+    }
+    let finished_early = handle.is_finished();
+    shutdown.store(true, Ordering::Relaxed);
+    let deadline = std::time::Instant::now() + LIVENESS_CEILING;
+    while !handle.is_finished() && std::time::Instant::now() < deadline {
+        std::thread::sleep(Duration::from_millis(20));
+    }
+    let result = handle.join().expect("join");
+    let after = std::fs::read(&out).expect("read destination");
+    println!(
+        "finished_early={finished_early} result={result:?} unchanged={}",
+        after == sentinel
+    );
+    assert!(
+        matches!(result, Err(BagdError::Bag(cerulion_bag::BagError::ReservedTopicPrefix { ref topic })) if topic == &reserved),
+        "expected ReservedTopicPrefix({reserved}), got {result:?}"
+    );
+    assert_eq!(after, sentinel, "destination untouched");
+    cleanup(&out);
+    let _ = std::fs::remove_file(&ready);
+}

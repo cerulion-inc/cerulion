@@ -14569,6 +14569,19 @@ impl Recorder {
         // between drain and write, so the writer thread costs a topic nothing
         // and there is one write path for every producer whatever budget it
         // was created with.
+        // Reject reserved-namespace topic names across ALL taps (including
+        // still-silent deferred ones) before opening or truncating the
+        // destination file. A deferred tap is not handed to the writer at
+        // creation, so the writer's own check would otherwise run only when
+        // that tap speaks or the recording finalizes.
+        for tap in &self.taps {
+            if tap.topic.starts_with(cerulion_bag::RESERVED_PREFIX) {
+                return Err(cerulion_bag::BagError::ReservedTopicPrefix {
+                    topic: tap.topic.clone(),
+                }
+                .into());
+            }
+        }
         // Validate topic uniqueness across ALL taps (including still-silent
         // deferred ones) before opening or truncating the destination file.
         let mut seen_topics: BTreeSet<&str> = BTreeSet::new();
@@ -15011,7 +15024,10 @@ impl Recorder {
         {
             return Ok(());
         }
-        self.prepare_deferred_channels(false);
+        // A blocking flush is the shutdown or salvage tail: register a deferred
+        // tap that holds only headerless frames as a placeholder there, so its
+        // frames are written and the drive loop can reach finalize.
+        self.prepare_deferred_channels(blocking);
         let any_flushable = self.taps.iter().any(|t| t.registered && !t.held.is_empty())
             || !self.pending_channels.is_empty()
             || self.pending_catalog.is_some();
