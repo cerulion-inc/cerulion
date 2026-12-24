@@ -71,6 +71,44 @@ impl RefusingPlane {
     }
 }
 
+fn read_line_with_diagnostic(
+    reader: &mut BufReader<UnixStream>,
+    request: &str,
+    bound: Duration,
+) -> String {
+    let started = Instant::now();
+    let mut reply = String::new();
+    match reader.read_line(&mut reply) {
+        Ok(read) => assert_ne!(
+            read, 0,
+            "the daemon closed the connection before it answered {request}"
+        ),
+        Err(error) if matches!(error.kind(), ErrorKind::WouldBlock | ErrorKind::TimedOut) => {
+            panic!(
+                "no complete reply to {request} within {bound:?} ({:?} elapsed, \
+                 received {reply:?}): {error}",
+                started.elapsed()
+            )
+        }
+        Err(error) => panic!("reading the reply to {request}: {error}"),
+    }
+    reply
+}
+
+fn write_line_with_diagnostic(writer: &mut UnixStream, request: &Value, bound: Duration) {
+    let started = Instant::now();
+    match writeln!(writer, "{request}") {
+        Ok(()) => {}
+        Err(error) if matches!(error.kind(), ErrorKind::WouldBlock | ErrorKind::TimedOut) => {
+            panic!(
+                "writing {request} did not finish within {bound:?} ({:?} elapsed): {error}",
+                started.elapsed()
+            )
+        }
+        Err(error) => panic!("writing {request}: {error}"),
+    }
+}
+
 struct Client {
     writer: UnixStream,
     reader: BufReader<UnixStream>,
@@ -82,30 +120,14 @@ impl Client {
         writer.set_read_timeout(Some(BOUND)).unwrap();
         writer.set_write_timeout(Some(BOUND)).unwrap();
         let mut reader = BufReader::new(writer.try_clone().unwrap());
-        let mut hello = String::new();
-        reader.read_line(&mut hello).expect("read hello");
+        let hello = read_line_with_diagnostic(&mut reader, "hello", BOUND);
         let _: Value = serde_json::from_str(&hello).expect("hello JSON");
         Self { writer, reader }
     }
 
     fn request(&mut self, request: Value) -> Value {
-        let started = Instant::now();
-        writeln!(self.writer, "{request}").expect("write request");
-        let mut reply = String::new();
-        match self.reader.read_line(&mut reply) {
-            Ok(read) => assert_ne!(
-                read, 0,
-                "the daemon closed the connection before it answered {request}"
-            ),
-            Err(error) if matches!(error.kind(), ErrorKind::WouldBlock | ErrorKind::TimedOut) => {
-                panic!(
-                    "no complete reply to {request} within {BOUND:?} ({:?} elapsed, \
-                     received {reply:?}): {error}",
-                    started.elapsed()
-                )
-            }
-            Err(error) => panic!("reading the reply to {request}: {error}"),
-        }
+        write_line_with_diagnostic(&mut self.writer, &request, BOUND);
+        let reply = read_line_with_diagnostic(&mut self.reader, &request.to_string(), BOUND);
         serde_json::from_str(&reply).expect("reply JSON")
     }
 
@@ -125,6 +147,30 @@ struct TestDirectory(PathBuf);
 impl Drop for TestDirectory {
     fn drop(&mut self) {
         let _ = std::fs::remove_dir_all(&self.0);
+    }
+}
+
+/// Run `body`, then tear down `shutdown`. On a normal return `shutdown` runs
+/// synchronously so every daemon thread is joined before the test exits. On a
+/// panic (such as a client timeout while a daemon connection thread is stuck),
+/// `shutdown` runs on a helper thread with a bounded wait so a wedged join
+/// cannot hang unwinding and swallow the timeout panic text.
+fn run_with_bounded_shutdown_on_panic(
+    body: impl FnOnce(),
+    shutdown: impl FnOnce() + Send + 'static,
+    panic_shutdown_bound: Duration,
+) {
+    match std::panic::catch_unwind(std::panic::AssertUnwindSafe(body)) {
+        Ok(()) => shutdown(),
+        Err(payload) => {
+            let (tx, rx) = std::sync::mpsc::channel();
+            std::thread::spawn(move || {
+                shutdown();
+                let _ = tx.send(());
+            });
+            let _ = rx.recv_timeout(panic_shutdown_bound);
+            std::panic::resume_unwind(payload);
+        }
     }
 }
 
@@ -164,10 +210,14 @@ fn with_daemon(test: impl FnOnce(&mut Client, &RefusingPlane)) {
         plane.clone(),
     )
     .expect("start isolated daemon");
-    let mut client = Client::connect(&socket);
-    test(&mut client, &plane);
-    drop(client);
-    daemon.shutdown();
+    run_with_bounded_shutdown_on_panic(
+        || {
+            let mut client = Client::connect(&socket);
+            test(&mut client, &plane);
+        },
+        move || daemon.shutdown(),
+        Duration::from_secs(2),
+    );
 }
 
 fn assert_refusal(reply: &Value, error: &str) {
@@ -192,7 +242,10 @@ fn account_catalog_and_schema_refusals_survive_the_real_control_socket() {
                 SCHEMA_REFUSAL,
             );
         }
-        plane.assert_calls(2, 2);
+        // Both schema-less and pinned attaches consult the catalog (pinned
+        // attaches read the optional wire hash for recipe-3 robots, falling
+        // back to recipe 4 when the catalog refuses or is unavailable).
+        plane.assert_calls(4, 2);
         let listed = client.request(json!({ "id": 18, "method": "list" }));
         assert_eq!(listed["ok"], true);
         assert_eq!(listed["attached"], json!([]));
@@ -235,6 +288,73 @@ fn ordinary_lan_names_keep_the_existing_transient_fallback() {
                 .unwrap()
                 .contains("not network-configured"));
         }
-        plane.assert_calls(1, 1);
+        plane.assert_calls(2, 1);
     });
+}
+
+#[test]
+fn timeout_diagnostics_and_stuck_shutdown_preserve_panic_text() {
+    let panic_text = |payload: Box<dyn std::any::Any + Send>| -> String {
+        payload
+            .downcast_ref::<String>()
+            .cloned()
+            .or_else(|| payload.downcast_ref::<&str>().map(|s| (*s).to_owned()))
+            .unwrap_or_default()
+    };
+
+    // Hello read timeout names "hello" and elapsed time.
+    let (client, _peer) = UnixStream::pair().expect("unix stream pair");
+    let short = Duration::from_millis(50);
+    client.set_read_timeout(Some(short)).unwrap();
+    let mut reader = BufReader::new(client);
+    let hello_err = panic_text(
+        std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
+            read_line_with_diagnostic(&mut reader, "hello", short);
+        }))
+        .expect_err("silent peer must time out hello"),
+    );
+    assert!(
+        hello_err.contains("hello") && hello_err.contains("elapsed"),
+        "hello timeout must name hello and elapsed time, got: {hello_err}"
+    );
+
+    // Request write failure names the request instead of a bare errno.
+    let (mut writer, peer) = UnixStream::pair().expect("unix stream pair");
+    drop(peer);
+    let req = json!({ "id": 19, "method": "list" });
+    let write_err = panic_text(
+        std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
+            write_line_with_diagnostic(&mut writer, &req, short);
+        }))
+        .expect_err("closed peer must fail write"),
+    );
+    assert!(
+        write_err.contains("\"method\":\"list\""),
+        "write failure must name the request, got: {write_err}"
+    );
+
+    // A stuck shutdown during unwinding must not swallow the original timeout panic.
+    let (release_tx, release_rx) = std::sync::mpsc::channel::<()>();
+    let started = Instant::now();
+    let unwound = panic_text(
+        std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
+            run_with_bounded_shutdown_on_panic(
+                || panic!("no complete reply to list within 15s (15.0s elapsed)"),
+                move || {
+                    let _ = release_rx.recv();
+                },
+                Duration::from_millis(50),
+            );
+        }))
+        .expect_err("original timeout panic must propagate"),
+    );
+    let _ = release_tx.send(());
+    assert!(
+        started.elapsed() < Duration::from_secs(2),
+        "bounded panic shutdown must not block on a stuck thread"
+    );
+    assert!(
+        unwound.contains("no complete reply to list within 15s"),
+        "original timeout panic text must survive stuck shutdown, got: {unwound}"
+    );
 }

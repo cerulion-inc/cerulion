@@ -3285,6 +3285,7 @@ fn run_stall_scenario(label: &str, queue_depth: usize, burst: u32) -> (BagdSumma
     cfg.fault_inject_writer_stall_gate = Some(gate.clone());
 
     let shutdown = Arc::new(AtomicBool::new(false));
+    let _guard = StallAndShutdownGuard::new(gate.clone(), shutdown.clone());
     let handle = spawn_bagd(mgr.clone(), cfg, shutdown.clone());
     assert!(
         wait_for_file(&ready, LIVENESS_CEILING),
@@ -3408,6 +3409,7 @@ fn run_channel_full_scenario(label: &str, force_drop: bool) -> (BagdSummary, usi
     cfg.fault_inject_force_drop_on_channel_full = force_drop;
 
     let shutdown = Arc::new(AtomicBool::new(false));
+    let _guard = StallAndShutdownGuard::new(gate.clone(), shutdown.clone());
     let handle = spawn_bagd(mgr.clone(), cfg, shutdown.clone());
     assert!(
         wait_for_file(&ready, LIVENESS_CEILING),
@@ -3602,10 +3604,9 @@ fn channel_full_defers_and_breadcrumbs_not_drops() {
     let gate_c = gate.clone();
     let shutdown_c = shutdown.clone();
     let control = std::thread::spawn(move || {
-        // This closure's shutdown store is its LAST statement, so any
-        // assertion below would panic BEFORE it and leave `run_bagd` looping on the
-        // test thread forever — a wedge, not a red. See [`ShutdownOnDrop`].
-        let _stop = ShutdownOnDrop(shutdown_c.clone());
+        // Release the stall gate before signalling shutdown on both normal exit
+        // and panic unwind so a failure never leaves the writer parked.
+        let _guard = StallAndShutdownGuard::new(gate_c.clone(), shutdown_c.clone());
         assert!(
             wait_for_file(&ready_c, LIVENESS_CEILING),
             "ready-file never appeared"
@@ -3762,6 +3763,7 @@ fn shutdown_mid_stall_finalizes_cleanly_with_absorbed_frames() {
     cfg.fault_inject_writer_stall_gate = Some(gate.clone());
 
     let shutdown = Arc::new(AtomicBool::new(false));
+    let _guard = StallAndShutdownGuard::new(gate.clone(), shutdown.clone());
     let handle = spawn_bagd(mgr.clone(), cfg, shutdown.clone());
     assert!(wait_for_file(&ready, LIVENESS_CEILING), "ready-file");
     settle();
@@ -3968,6 +3970,7 @@ fn wrapped_ring_span_lands_in_order_via_two_iovec_spans() {
     cfg.status_period = Some(Duration::from_millis(20));
 
     let shutdown = Arc::new(AtomicBool::new(false));
+    let _guard = StallAndShutdownGuard::new(gate.clone(), shutdown.clone());
     let handle = spawn_bagd(mgr.clone(), cfg, shutdown.clone());
     assert!(wait_for_file(&ready, LIVENESS_CEILING), "ready-file");
     settle();
@@ -4086,6 +4089,7 @@ fn producer_lap_during_inflight_hold_fails_loud_with_exact_records_lost() {
     cfg.fault_inject_writer_stall_gate = Some(gate.clone());
 
     let shutdown = Arc::new(AtomicBool::new(false));
+    let _guard = StallAndShutdownGuard::new(gate.clone(), shutdown.clone());
     let handle = spawn_bagd(mgr.clone(), cfg, shutdown.clone());
     assert!(wait_for_file(&ready, LIVENESS_CEILING), "ready-file");
     settle();
@@ -4201,10 +4205,11 @@ fn run_writer_death_scenario(
     // batch. It is what turns this scenario from a race into a sequence — see
     // the phase block below.
     let stall = Arc::new(WriterStallGate::default());
+    let shutdown = Arc::new(AtomicBool::new(false));
+    let _guard = StallAndShutdownGuard::new(stall.clone(), shutdown.clone());
     stall.engaged.store(true, Ordering::Relaxed);
     cfg.fault_inject_writer_stall_gate = Some(stall.clone());
 
-    let shutdown = Arc::new(AtomicBool::new(false));
     let handle = spawn_bagd(mgr.clone(), cfg, shutdown.clone());
     assert!(wait_for_file(&ready, LIVENESS_CEILING), "ready-file");
     // Connect the status subscriber BEFORE the failure so the terminal frame
@@ -5336,6 +5341,7 @@ fn a_ring_lap_still_lets_the_held_frames_land() {
 
     let gate = Arc::new(WriterStallGate::default());
     let shutdown = Arc::new(AtomicBool::new(false));
+    let _guard = StallAndShutdownGuard::new(gate.clone(), shutdown.clone());
     let mut cfg = test_cfg(out.clone(), vec![TapSpec::attach(&topic)], ready.clone());
     cfg.rings = vec![owner.name().to_string()];
     cfg.schema_wait = Duration::from_millis(200);
@@ -5718,6 +5724,7 @@ fn run_failed_close_scenario(label: &str, shape: FailingBatchShape) -> FailedClo
     let drain_gate = Arc::new(AtomicBool::new(true));
     cfg.fault_inject_tap_drain_gate = Some(drain_gate.clone());
     let stall = Arc::new(WriterStallGate::default());
+    let _guard = StallAndShutdownGuard::new(stall.clone(), shutdown.clone());
     cfg.fault_inject_writer_stall_gate = Some(stall.clone());
     let handle = spawn_bagd(mgr.clone(), cfg, shutdown.clone());
     // This run is expected to SELF-TERMINATE on its injected fault, so
@@ -6131,10 +6138,9 @@ fn a_stalled_writer_stops_the_drain_at_the_staging_budget_and_counts_it() {
     let shutdown_c = shutdown.clone();
     let gate_c = gate.clone();
     let stimulus = std::thread::spawn(move || {
-        // This closure's shutdown store is its LAST statement, so any
-        // assertion below would panic BEFORE it and leave `run_bagd` looping on the
-        // test thread forever — a wedge, not a red. See [`ShutdownOnDrop`].
-        let _stop = ShutdownOnDrop(shutdown_c.clone());
+        // Release the stall gate before signalling shutdown on both normal exit
+        // and panic unwind so a failure never leaves the writer parked.
+        let _guard = StallAndShutdownGuard::new(gate_c.clone(), shutdown_c.clone());
         assert!(
             wait_for_file(&ready_c, LIVENESS_CEILING),
             "ready-file never appeared"

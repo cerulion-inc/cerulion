@@ -17,6 +17,9 @@ use crate::format::{PublicKey, RootSet, Signature, SignedIntermediateCert, Signe
 use crate::verify::chain::{check_issued_at, verify_intermediate};
 use crate::{CertKind, PairingError};
 
+/// Format version of team statements ([`TeamTrustBundle`], [`TeamStatusList`]
+/// and [`StatusFreshness`]).
+pub const TEAM_STATEMENT_VERSION: u16 = 1;
 /// Domain tag of [`TeamTrustBundle`] signing bytes.
 pub const TEAM_TRUST_DOMAIN: &[u8] = b"cerulion-pairing:team-trust:v1";
 /// Domain tag shared by [`TeamStatusList`] and [`StatusFreshness`].
@@ -56,13 +59,14 @@ fn verify_sig(
     }
 }
 
-/// The intermediate chain, the issuer key match, the signature and the
+/// The format version, intermediate chain, issuer key match, signature and
 /// issuance time: the checks every team statement shares.
 #[allow(clippy::too_many_arguments)]
 fn verify_chain<T: SignedPayload>(
     root_set: &RootSet,
     intermediate: &SignedIntermediateCert,
     issuer_key: &PublicKey,
+    version: u16,
     body: &T,
     signature: &Signature,
     issued_at_ns: u64,
@@ -73,6 +77,13 @@ fn verify_chain<T: SignedPayload>(
     // threshold 0, which `verify_intermediate` would satisfy with no root
     // signature at all.
     root_set.validate()?;
+    if version != TEAM_STATEMENT_VERSION {
+        return Err(PairingError::UnsupportedTeamStatementVersion {
+            kind,
+            version,
+            expected: TEAM_STATEMENT_VERSION,
+        });
+    }
     verify_intermediate(root_set, intermediate, now_ns)?;
     if *issuer_key != intermediate.cert.intermediate_key {
         return Err(PairingError::IssuerMismatch(kind));
@@ -191,6 +202,7 @@ pub fn verify_team_trust_bundle(
         root_set,
         &signed.intermediate,
         &b.issuer_key,
+        b.version,
         b,
         &signed.signature,
         b.issued_at_ns,
@@ -345,6 +357,7 @@ pub fn verify_status_list(
         root_set,
         &signed.intermediate,
         &l.issuer_key,
+        l.version,
         l,
         &signed.signature,
         l.issued_at_ns,
@@ -447,6 +460,7 @@ pub fn verify_status_freshness(
         root_set,
         &signed.intermediate,
         &f.issuer_key,
+        f.version,
         f,
         &signed.signature,
         f.service_time_ns,

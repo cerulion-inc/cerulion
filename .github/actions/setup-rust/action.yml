@@ -1,0 +1,22 @@
+name: Set up stable Rust
+description: Install the stable toolchain selected by tools/ci/rust_stable.txt
+inputs:
+  components:
+    description: Additional Rust components to install
+    required: false
+  targets:
+    description: Additional Rust targets to install
+    required: false
+runs:
+  using: composite
+  steps:
+    - id: pin
+      shell: bash
+      run: |
+        toolchain=$(bash "$GITHUB_ACTION_PATH/../../../tools/ci/read_rust_stable.sh")
+        printf 'toolchain=%s\n' "$toolchain" >> "$GITHUB_OUTPUT"
+    - uses: dtolnay/rust-toolchain@02cb101ec7c40f2c49e1d9714d64511d8e1b74de # master
+      with:
+        toolchain: ${{ steps.pin.outputs.toolchain }}
+        components: ${{ inputs.components }}
+        targets: ${{ inputs.targets }}

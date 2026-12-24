@@ -157,25 +157,32 @@ fn a_node_with_no_declaration_prints_no_system_dep_notice() {
 }
 
 /// THE wiring pin for the missing-toolchain message: with no `cargo` on the
-/// child's PATH the user must be told to install Rust, not handed "No such
-/// file or directory (os error 2)". The engine's unit tests pin the pure
-/// mapping; a refactor routing the spawn error through `CliError::Io` keeps
-/// every one of them green while the user is back to the raw text. Hermetic:
-/// the child's PATH is an EMPTY DIRECTORY (not unset — libc replaces an
-/// absent PATH with a default search list), so the spawn fails at exec time
-/// in milliseconds on any machine; a child-only `env` avoids any `set_var` race
-/// with the parallel tests in this binary.
+/// child's PATH or in Cargo's home `bin` directory, the user must be told to
+/// install Rust, not handed "No such file or directory (os error 2)". The
+/// engine's unit tests pin the pure mapping; a refactor routing the spawn
+/// error through `CliError::Io` keeps every one of them green while the user
+/// is back to the raw text. Hermetic: the child's PATH, HOME, and CARGO_HOME
+/// are EMPTY DIRECTORIES (not unset; libc replaces an absent PATH with a
+/// default search list), so the spawn fails at exec time in milliseconds on
+/// any machine; a child-only `env` avoids any `set_var` race with the parallel
+/// tests in this binary.
 #[test]
 fn node_build_without_cargo_on_path_names_the_rust_toolchain() {
     let tmp = tempfile::tempdir().expect("tempdir");
     let ws = scaffold(tmp.path());
     let empty = tmp.path().join("empty-path");
-    std::fs::create_dir_all(&empty).expect("create the empty PATH dir");
+    let empty_home = tmp.path().join("empty-home");
+    let empty_cargo_home = tmp.path().join("empty-cargo-home");
+    for dir in [&empty, &empty_home, &empty_cargo_home] {
+        std::fs::create_dir_all(dir).expect("create an empty dir");
+    }
 
     let out = Command::new(env!("CARGO_BIN_EXE_cerulion"))
         .args(["node", "build", "probe_node"])
         .current_dir(&ws)
         .env("PATH", &empty)
+        .env("HOME", &empty_home)
+        .env("CARGO_HOME", &empty_cargo_home)
         .output()
         .expect("run the cerulion binary");
 
@@ -192,6 +199,190 @@ fn node_build_without_cargo_on_path_names_the_rust_toolchain() {
     assert!(
         !stderr.contains("os error 2"),
         "the raw io::Error text must not leak through: {stderr}"
+    );
+}
+
+/// E2E counterpart to [`node_build_without_cargo_on_path_names_the_rust_toolchain`]:
+/// when `PATH` has no `cargo` but `$HOME/.cargo/bin/cargo` exists, `cerulion
+/// node build` falls back to Cargo's home `bin` directory and succeeds.
+#[cfg(unix)]
+#[test]
+fn node_build_without_cargo_on_path_uses_cargo_home_bin_and_succeeds() {
+    let tmp = tempfile::tempdir().expect("tempdir");
+    let ws = scaffold(tmp.path());
+    let empty = tmp.path().join("empty-path");
+    let fake_home = tmp.path().join("home");
+    let cargo_bin = fake_home.join(".cargo").join("bin");
+    for dir in [&empty, &cargo_bin] {
+        std::fs::create_dir_all(dir).expect("create dir");
+    }
+    let record = tmp.path().join("record");
+    let cargo = cargo_bin.join("cargo");
+    stub(
+        &cargo,
+        &format!(
+            "printf '%s\\n%s\\n%s\\n' \"$0\" \"${{PATH%%:*}}\" \"$*\" > '{}'\nexit 0",
+            record.display()
+        ),
+    );
+
+    let out = Command::new(env!("CARGO_BIN_EXE_cerulion"))
+        .args(["node", "build", "probe_node"])
+        .current_dir(&ws)
+        .env("PATH", &empty)
+        .env("HOME", &fake_home)
+        .env_remove("CARGO_HOME")
+        .output()
+        .expect("run the cerulion binary");
+
+    let stdout = String::from_utf8_lossy(&out.stdout);
+    let stderr = String::from_utf8_lossy(&out.stderr);
+    assert!(
+        out.status.success(),
+        "expected build to succeed via Cargo home bin:\nstdout: {stdout}\nstderr: {stderr}"
+    );
+    assert!(
+        stdout.contains("Built 'probe_node'"),
+        "expected Built line on stdout: {stdout}"
+    );
+    assert_eq!(
+        std::fs::read_to_string(&record).expect("read recorded cargo invocation"),
+        format!(
+            "{}\n{}\nbuild -p probe_node\n",
+            cargo.display(),
+            cargo_bin.display()
+        )
+    );
+}
+
+/// Run from `<ws>/graphs` with `PATH=local/bin:<dir with no cargo>`, a `cargo`
+/// in `<ws>/local/bin` is on `PATH` for the build, which runs in the workspace
+/// root. So that `cargo` builds the node, and the notice does not say the
+/// Cargo home bin was used. With `<ws>/local/bin/cargo` removed, the Cargo
+/// home bin is the fallback and the notice is shown.
+#[cfg(unix)]
+#[test]
+fn node_build_from_graphs_with_a_relative_path_entry_uses_that_cargo_without_the_notice() {
+    let tmp = tempfile::tempdir().expect("tempdir");
+    let ws = scaffold(tmp.path());
+    let graphs = ws.join("graphs");
+    let local_bin = ws.join("local").join("bin");
+    let no_cargo = tmp.path().join("no-cargo");
+    let fake_home = tmp.path().join("home");
+    let home_bin = fake_home.join(".cargo").join("bin");
+    for dir in [&local_bin, &no_cargo, &home_bin] {
+        std::fs::create_dir_all(dir).expect("create dir");
+    }
+    let local_record = tmp.path().join("local-record");
+    let home_record = tmp.path().join("home-record");
+    let local_cargo = local_bin.join("cargo");
+    stub(
+        &local_cargo,
+        &format!("printf 'local\\n' > '{}'\nexit 0", local_record.display()),
+    );
+    stub(
+        &home_bin.join("cargo"),
+        &format!("printf 'home\\n' > '{}'\nexit 0", home_record.display()),
+    );
+    let path = std::env::join_paths([Path::new("local/bin"), no_cargo.as_path()]).expect("PATH");
+    let run = || {
+        Command::new(env!("CARGO_BIN_EXE_cerulion"))
+            .args(["node", "build", "probe_node"])
+            .current_dir(&graphs)
+            .env("PATH", &path)
+            .env("HOME", &fake_home)
+            .env_remove("CARGO_HOME")
+            .output()
+            .expect("run the cerulion binary")
+    };
+
+    let out = run();
+    let stdout = String::from_utf8_lossy(&out.stdout);
+    let stderr = String::from_utf8_lossy(&out.stderr);
+    assert!(
+        out.status.success(),
+        "expected the local/bin cargo to build:\nstdout: {stdout}\nstderr: {stderr}"
+    );
+    assert_eq!(
+        std::fs::read_to_string(&local_record).unwrap_or_default(),
+        "local\n",
+        "the cargo in <ws>/local/bin must run:\nstderr: {stderr}"
+    );
+    assert!(
+        !home_record.exists(),
+        "the Cargo home bin cargo must not run:\nstderr: {stderr}"
+    );
+    assert!(
+        !stderr.contains("used it anyway") && !stderr.contains("which is not on your PATH"),
+        "no off-PATH notice when cargo is on PATH from the workspace root:\n{stderr}"
+    );
+
+    // Control: without <ws>/local/bin/cargo, the Cargo home bin is used and
+    // the notice says so.
+    std::fs::remove_file(&local_cargo).expect("remove local/bin/cargo");
+    let out = run();
+    let stderr = String::from_utf8_lossy(&out.stderr);
+    assert!(
+        out.status.success(),
+        "expected the Cargo home bin cargo to build:\nstderr: {stderr}"
+    );
+    assert_eq!(
+        std::fs::read_to_string(&home_record).unwrap_or_default(),
+        "home\n",
+        "the Cargo home bin cargo must run:\nstderr: {stderr}"
+    );
+    assert!(
+        stderr.contains("Cargo was found in") && stderr.contains("This build used it anyway."),
+        "the off-PATH notice is shown when only the Cargo home bin has cargo:\n{stderr}"
+    );
+}
+
+/// With `PATH` unset, the cargo spawn uses the system default search path,
+/// so a `cargo` installed there (for example `/usr/bin/cargo`) must still
+/// be found when Cargo's home `bin` has none. Where the default search path
+/// has no `cargo`, there is nothing to find either way and nothing is checked.
+#[cfg(unix)]
+#[test]
+fn node_build_with_path_unset_finds_cargo_on_the_default_search_path() {
+    use std::os::unix::fs::PermissionsExt as _;
+    let default_path = Command::new("getconf")
+        .arg("PATH")
+        .output()
+        .ok()
+        .filter(|out| out.status.success())
+        .map(|out| String::from_utf8_lossy(&out.stdout).trim().to_string())
+        .unwrap_or_default();
+    let on_default_path = std::env::split_paths(&default_path).any(|dir| {
+        std::fs::metadata(dir.join("cargo"))
+            .is_ok_and(|meta| meta.is_file() && meta.permissions().mode() & 0o111 != 0)
+    });
+    if !on_default_path {
+        eprintln!("no cargo on the default search path {default_path:?}; nothing to check");
+        return;
+    }
+
+    let tmp = tempfile::tempdir().expect("tempdir");
+    let ws = scaffold(tmp.path());
+    let empty_home = tmp.path().join("empty-home");
+    let empty_cargo_home = tmp.path().join("empty-cargo-home");
+    for dir in [&empty_home, &empty_cargo_home] {
+        std::fs::create_dir_all(dir).expect("create an empty dir");
+    }
+
+    let out = Command::new(env!("CARGO_BIN_EXE_cerulion"))
+        .args(["node", "build", "probe_node"])
+        .current_dir(&ws)
+        .env_remove("PATH")
+        .env("HOME", &empty_home)
+        .env("CARGO_HOME", &empty_cargo_home)
+        .output()
+        .expect("run the cerulion binary");
+
+    let stdout = String::from_utf8_lossy(&out.stdout);
+    let stderr = String::from_utf8_lossy(&out.stderr);
+    assert!(
+        !stderr.contains("`cargo` was not found on PATH"),
+        "PATH is unset, so cargo on the default search path must be found:\nstdout: {stdout}\nstderr: {stderr}"
     );
 }
 
@@ -314,8 +505,8 @@ fn node_build_off_a_terminal_names_what_each_machine_needs() {
             toolchain_file: false,
             expected: Some(|home_bin, _| {
                 format!(
-                    "{RUST_NEEDED} Cargo is installed in {}, which is not on your PATH.\n\
-                     Add it to your PATH, for example in your shell startup file: {}\n",
+                    "Cargo was found in {}, which is not on your PATH. This build used it anyway.\n\
+                     To add it to your PATH, for example in your shell startup file: {}\n",
                     home_bin.display(),
                     export_path_line(home_bin)
                 )

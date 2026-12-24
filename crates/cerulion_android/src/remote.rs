@@ -20,7 +20,7 @@ use std::path::PathBuf;
 use std::sync::atomic::{AtomicU8, Ordering};
 use std::sync::{Arc, Mutex, MutexGuard, PoisonError};
 
-use cerulion_core::{SchemaServing, TransportManager};
+use cerulion_core::{LanAccess, SchemaServing, TransportManager};
 
 use crate::config::RemoteRelay;
 use crate::error::EmbedError;
@@ -41,6 +41,11 @@ pub struct RemoteStart {
     /// The topics this start serves and their schemas: graph outputs, then
     /// publish topics.
     pub serving: SchemaServing,
+    /// Configured LAN access posture for this start.
+    pub lan_access: LanAccess,
+    /// Allowlisted canonical topics for the opt-in embedded teleop + e-stop
+    /// OpsHost profile. Empty when the default read-only embedded plane is used.
+    pub teleop_allowed_topics: Vec<String>,
 }
 
 /// Why a host could not bind its plane.

@@ -587,7 +587,7 @@ and the first condition that reaches `fromJSON('')` is an expression error that 
 The cache prune and save carry the `code` term too, because `runner.os` in their key would
 name the Linux namespace on a Linux leg, and `tools/scripts/ci_cache_policy_check.py` admits
 it as a conjunct of those two gates. On `main`, `test-linux-core-0` saves `Linux` and `test-macos-core-0` saves `macOS` under
-the workflow's default `CACHE_SAVE_NAMESPACES` (`macOS Linux`); when `vars.CACHE_SAVE_NAMESPACES`
+the workflow's default `CACHE_SAVE_NAMESPACES` (`macOS Linux py-macOS py-Linux`); when `vars.CACHE_SAVE_NAMESPACES`
 also names `macOS-shard1` and `macOS-shard2` (as in the live repository configuration),
 `crate-macos-cli-engine` shard 0 saves `macOS-shard1` and `crate-macos-vizd` shard 0 saves
 `macOS-shard2`. The parallel `crate-linux-*` and `crate-macos-*` parts restore from those
@@ -774,8 +774,14 @@ so a red reports a flake and blocks no merge. Its cache is restore-only (the mac
 archive).
 
 The `changes` job classifies a pull request's changed paths (rules and a
-`--self-test` table in `tools/scripts/ci_changed_paths.sh`, executed by `lint-gates`) into four
-outputs. `packaging` only ever makes a job RUN that would otherwise skip: a pull request
+`--self-test` table in `tools/scripts/ci_changed_paths.sh`, executed by `lint-gates`) into five
+outputs (`packaging`, `code`, `docs`, `pkgs`, and `python_macos`). `python_macos` is derived from
+`tools/scripts/ci_test_router.py --python-client` (from `crates/cerulion_py` metadata, the
+root-workspace `-p` builds in `ci.yml`'s `python-client` job, repo-root files read by
+`crates/cerulion_py/tests/*.py`, and `include_str!`/`include_bytes!`/`include!` targets in
+non-test closure Rust sources): `Python client (macos-latest)` runs on `push` to `main`,
+`workflow_dispatch`, and on `pull_request` / `merge_group` runs where `python_macos` is `true`,
+while `Python client (ubuntu-latest)` runs on every event as before. `packaging` only ever makes a job RUN that would otherwise skip: a pull request
 that touches the packaging inputs themselves runs the 22-minute Debian and APT smoke,
 because those are the only pull requests that can break it and "caught on the merge to
 main" means a revert rather than a red check. EVERY job that `needs:` the classifier opens
@@ -934,6 +940,16 @@ nightly. Two open issues carrying the title hold both modes at exit 2 until one 
 script's oracle is `tools/scripts/test_nightly_full_run.sh`, cases over a `gh` shim with answer
 files per call, run as a step of `lint-gates`.
 
+In the Ubuntu Focal Foxy and Galactic lanes, APT installs the bindgen and cache prune tools
+without the ROS snapshot source. This also applies to the Foxy aarch64 bindgen setup.
+The C++ and Python demo exchanges first require a fresh authenticated index from the
+original snapshot; when `snapshots.ros.org` is unavailable, `apt_install.sh` downloads the
+Open Robotics archive key, verifies it contains only primary key fingerprint
+`C1CF6E31E6BADE8868B172B4F42ED6FBAB17C654` in an isolated `GNUPGHOME`, dearmors it into the
+transaction scratch directory, and falls back to a fresh signed `packages.ros.org/ros2/ubuntu`
+index while still verifying both demo package URIs against the active repository. The gate
+leaves APT errors in the job log.
+
 `advisories.yml` runs `cargo deny --format json --config tools/release/deny.toml
 check advisories` and nothing else. Licences, bans and sources are decided by
 `Cargo.lock` and `tools/release/deny.toml` together, and an edit to either is a push
@@ -957,20 +973,17 @@ crates, and `tools/release/deny.toml` is what fixes which:
   `error[<class>]` on a nonzero exit.
 * `unmaintained`, a scope key the file leaves at the default `all`, so over every
   crate, as `error[unmaintained]` on a nonzero exit.
-* `unsound`, the same kind of scope key, which the file leaves at the default
-  `workspace`: a crate is checked only when at least one of its DIRECT dependents is
-  a workspace member. An unsound advisory on a crate reached only through
-  third-party edges emits no diagnostic and the check exits 0, so it reaches neither
-  this run nor the per-change job. Measured 2026-10-02 against the committed
-  lockfile: the same run with `unsound = "all"` exits 1 on seven such advisories, on
-  `anyhow` 1.0.102, `event-listener` 5.4.1, `lru` 0.12.5, `lru` 0.18.1, `rand` 0.8.5
-  and `scc` 2.4.0, every one of them silent at `workspace` scope.
+* `unsound`, the same kind of scope key, which the file sets to `all` (cargo-deny
+  0.20.2's default is `workspace`, which checks only crates with a direct
+  workspace-member dependent), so over every crate in the resolved graph, as
+  `error[unsound]` on a nonzero exit.
 * `yanked`, which `yanked = "warn"` renders as `warning[yanked]` on exit 0.
 
-`unmaintained` and `unsound` are the two live keys there, each taking `all`,
-`workspace`, `transitive` or `none`. `version = 2` drives none of the above:
-cargo-deny 0.20.2 parses that key and discards the value, as it does the lint level
-on the removed `vulnerability` and `notice` keys.
+`unmaintained` and `unsound` are the two live scope keys among the four advisory
+classes, each taking `all`, `workspace`, `transitive` or `none` (other `[advisories]`
+keys such as `yanked`, `ignore` and `db-urls` are live as well). `version = 2` drives
+none of the above: cargo-deny 0.20.2 parses that key and discards the value, as it
+does the lint level on the removed `vulnerability` and `notice` keys.
 
 An advisory accepted in that file's `ignore` table drops to `note`, which the default
 `--log-level warn` keeps out of the log. So the exit status alone would overlook a
@@ -979,19 +992,22 @@ accepted advisory from being reported. The body names the crate and version behi
 every diagnostic beside any `RUSTSEC-` id on it: the yanked class carries no advisory
 id, so the crate name is the only handle on it.
 
-Two shapes route to exit 3, each writing nothing, each leaving an open issue exactly
+Three shapes route to exit 3, each writing nothing, each leaving an open issue exactly
 as it stands, each naming the run URL so the Actions run goes red rather than a
 verdict on the lockfile resting on a check that did not fully run. One is
 `warning[index-failure]`
 in the log at any exit status: cargo-deny emits it per crate whose registry index
 query failed, while `yanked` is not `allow`, at warning severity and exit 0, so the
 registry query failed and the yanked half of the check did not run for the crates it
-names. The other is a nonzero exit carrying no advisory diagnostic: `cargo metadata`
+names (if the same log also holds advisory diagnostics, the refusal line reports that
+count). The second is a nonzero exit carrying no advisory diagnostic: `cargo metadata`
 failed, the advisory database would not fetch, the index cache would not load. The
+third is an exit 0 carrying no advisory diagnostic and no trailing `summary` object,
+so a truncated log cannot close an open issue. The
 script refuses with exit 2 and writes nothing when `jq` is absent or cannot read the
 log, when `gh` is unauthenticated, when the repository carries no `security` label,
 when `gh` refuses a listing, and when two open issues carry the title. Its oracle is
-`tools/scripts/test_advisory_issue.sh`: thirteen cases over JSON log fixtures against
+`tools/scripts/test_advisory_issue.sh`: fifteen cases over JSON log fixtures against
 a `gh` shim that records every call, run as a step of `lint-gates`.
 
 A `schedule` trigger fires only from the default branch, so a pull request branch's
@@ -1086,7 +1102,7 @@ restore-only.
 
 The policy is two workflow-level `env` values, each defaulting from a repository variable:
 
-* `CACHE_SAVE_NAMESPACES` (`${{ vars.CACHE_SAVE_NAMESPACES || 'macOS Linux' }}`): the
+* `CACHE_SAVE_NAMESPACES` (`${{ vars.CACHE_SAVE_NAMESPACES || 'macOS Linux py-macOS py-Linux' }}`): the
   space-separated namespace tokens that may save, or `all`. A token is the key text between
   `cargo-` and the scope segment, with any `${{ steps.*.outputs.* }}` segment removed: `macOS`,
   `Linux` (shard 0 of each test job), `macOS-shard1`, `macOS-shard2` and `Linux-shard1` to
@@ -1235,8 +1251,7 @@ and the target trim's self-test, before the checker reads the real files.
 | `tools/scripts/ci_pkg_shard.py --self-test` | deterministic total-and-disjoint LPT package test sharding, single-binary `--split-test` sharding, `--anchor`/`--lib-anchor` feature unification with `--exec-only` filtering, per-shard prereq binary/fixture detection, and workflow shard-coverage checks (`--check-workflow`) | n/a |
 | `tools/scripts/ci_restore_git_mtime.py --self-test` | strict exact-mode git mtime restoration across 4 scenarios over a synthetic checkout and target cache: fail-closed skip when `.ci-cache-base-sha` is absent even on a PR merge commit, `--stamp` recording HEAD SHA on a clean tree and skipping on a dirty tree, exact mode over distinct `diff_paths` (including non-ASCII paths), dirty files, both sides of staged renames, and tracked symlinks, and fail-closed handling of non-UTF-8, embedded NUL, invalid hex, and unknown-commit stamps | n/a |
 | `tools/scripts/ci_selected_packages.py --self-test` | the reverse CARGO-DEPENDENCY closure of a set of touched packages, over hand-built metadata documents and over this workspace, with normal, build and dev edges followed, a renamed dependency keyed by its package name, and an unknown name refused. A document that is not an object carrying `packages` (a list), `workspace_members` (a list) and `version` is refused with exit 2 and one line naming the field, in every mode including `--all`, so no caller reads an empty selection as the answer. It does NOT prove that the selected set is everything a change can break: see below | n/a |
-| `tools/scripts/ci_test_router.py --self-test` | a hand-built workspace with every selection written out beside it: own sources through `mod`, inline and `cfg(test)` modules and `include_str!`; a dev-dependency source selecting only the binaries that name it, and its manifest selecting every binary of the package that dev-depends on it; a daemon spawned from library code through a `const` reaching every linker transitively, and a thread named like a daemon reaching none; a proc-macro consumer's manifest; a cdylib found by its table row and by a literal; a one-file crate-path read; build-script inputs and a file the script does not name; an unresolvable `mod` widening its target; the doc-pin markers; `Cargo.lock` narrowed through a normal and through a dev-dependency; the root manifest's tables and its comments; every global input; the empty change; and every row run twice, in reverse order and under two hash seeds, byte-identical. It reads no file of this checkout; `--live-check`, run in `router-shadow`, pins shapes the real tree keeps. The run ends on a case-count floor | n/a |
-| `tools/scripts/ci_router_escapes.py --self-test` | hand-written nextest and libtest logs and TSV extracts: a failure in a skipped binary is an escape and in a selected one is caught, a failure that passed on a rerun at the same head or that a flake issue names (by binary, target or failing test) is a flake and nothing else is, a retry that passed is no failure, a library that failed to compile is an escape only when no selected binary builds it, a failure no binary owns is unplaced, a skipped binary with no verdict is unverified, and two runs give the same document | n/a |
+| `tools/scripts/ci_test_router.py --self-test` | a hand-built workspace with every selection written out beside it: own sources through `mod`, inline and `cfg(test)` modules and `include_str!`; a dev-dependency source selecting only the binaries that name it, and its manifest selecting every binary of the package that dev-depends on it; a daemon spawned from library code through a `const` reaching every linker transitively, and a thread named like a daemon reaching none; a proc-macro consumer's manifest; a cdylib found by its table row and by a literal; a one-file crate-path read; build-script inputs and a file the script does not name; an unresolvable `mod` widening its target; the doc-pin markers; `Cargo.lock` narrowed through a normal and through a dev-dependency; the root manifest's tables and its comments; every global input; the empty change; and every row run twice, in reverse order and under two hash seeds, byte-identical. It reads no file of this checkout; The run ends on a case-count floor | n/a |
 | `tools/scripts/leak_scan.py --self-test` | every generic class on every surface, the redacted private output contract, exit codes, allowlist and pragma rules, the self-scan | n/a |
 | `tools/scripts/install_hooks.sh --self-test` | the hooks refuse a planted leak and a planted message, pass a clean commit, cover a worktree without `tools/hooks`, and uninstall cleanly | n/a |
 | `tools/scripts/test_nightly_full_run.sh` | the oracle table for `tools/scripts/nightly_full_run.sh`: every issue write of both modes (none, open, comment, comment and close) with its exact text; the run id taken from the dispatch's answer, and found by listing when the answer has none, late, by either actor field, and never a person's dispatch; a dispatch that errors after starting a run is not sent again, one that starts nothing is, and three that start nothing are refused; attempt 1 read by number when someone reran the run by hand, and the nightly's own rerun read at the attempt it started after a rerun by hand; a rerun's attempt answering 404 until it exists; a rerun that reads `completed` on the old attempt for a moment, a refused rerun, a rerun unfinished at the 330-minute deadline and none requested past it; a neutral job and a jobs page cut at 100; the alarm's findings, its silence while a nightly is in progress or in the workflow's first 26 hours, and its once-a-day limit; every refusal; and the same fixtures giving the same calls and text twice. The run ends on a case-count floor | n/a |
@@ -1274,16 +1289,19 @@ shared documentation and tool trees (`docs`, `tools`, `.github`, `benches`,
 `ci.yml`. Cross-crate source literals and dlopen fixtures are an open class. They
 have to be pinned before any CI test step is gated on the selection.
 
-## The per-binary test router (shadow mode)
+## Stable Rust in CI
 
-`router-shadow` (`Test router (shadow)`) runs on every pull request and merge-queue run.
-It computes, with `tools/scripts/ci_test_router.py`, which test binaries of the root
-workspace a change can affect, prints one line per binary, and uploads the answer as the
-`router-shadow-<run id>-<attempt>` artifact. It ROUTES NOTHING: no job `needs:` it, no step
-reads its output, it is not a required context, and every job runs exactly the tests it
-runs without it. On a pull request it diffs against the base the `changes` job resolves; in
-the merge queue against `merge_group.base_sha`, so an entry is scored on everything its run
-built on top of `main`.
+Jobs that use stable Rust call `./.github/actions/setup-rust` after checkout.
+The action reads `tools/ci/rust_stable.txt`, which also supplies the compiler
+version for the emulated Foxy installer and the host side of the compiler skew
+check. Edit the file to change the version. The MSRV, release-compatibility and
+nightly lanes keep their separate compiler selections.
+
+## The per-binary test router
+
+Run `tools/scripts/ci_test_router.py --base BASE --head HEAD` to inspect which
+test binaries a change can affect. The result does not route CI tests.
+The Python client path classifier still runs in CI through `--python-client`.
 
 A binary is named the way nextest names it (`pkg`, `pkg::test`, `pkg::bin/name`,
 `pkg::example/name`, and `pkg::doctest/<lib>` for the doctests). It is selected when a
@@ -1338,33 +1356,3 @@ target file the head lacks, or a file cargo would make a target that the metadat
 list), and any path no rule claims. The separate cargo workspaces (`examples/*`, `benches/*`,
 `crates/cerulion_py`, the fuzz and Android runtime workspaces) are one unit each, selected
 by a path inside them, a changed workspace library or binary, or a changed shared tree.
-
-THE ESCAPE CRITERION. Run by hand on the artifact and the run's job logs,
-`tools/scripts/ci_router_escapes.py --selection <artifact> <job logs>` reads the same run's
-verdicts (nextest status lines, libtest blocks, cargo's rerun
-and compile-failure lines, or the `per_test.tsv` and `per_binary.tsv` extracts) and lists
-every binary that failed while the selection skipped it, as one of two kinds. It is a
-FLAKE when it passed on a later attempt at the same head (`--reruns`, a JSON object of the
-selection's `head` commit, the merge commit on a pull request, to binary ids) or when a
-flake issue, open or closed, names it (`--issues`, a JSON object of key to issue numbers;
-a key is a binary id, a target name only one binary carries, or a binary id and a full
-failing test path separated by a space, and an ambiguous key is refused); the two maps are
-files, so a score is offline and repeatable. Every other one is an ESCAPE. A libtest binary whose
-`Running` line has no `test result:` line before its step ends died, hung or was cancelled,
-and counts as failed, and so does a nextest test whose last status is a word the scorer
-does not know (a `SLOW` in the list after `Summary` is a slow pass). A nextest run with no
-`Summary`, a test list nextest could not build, and a step that failed with no binary named
-are unplaced. A failure it cannot place on a binary is UNPLACED and fails the score
-like an escape (exit 1). A skipped binary with no verdict in the logs it was given is
-UNVERIFIED (exit 3 when nothing else is wrong), because only a job's own log shows its
-tests ran: read every job's log by its name, never the aggregate result of a matrix job,
-which cannot show a leg that never ran. Shadow escapes must be 0 over the shadow period
-before any job is routed, and a maintainer reviews the shadow data, flakes included,
-before any routing lands. A run that left no `router-shadow` artifact counts against the
-period: its selection cannot be scored.
-
-The router's self-test in `lint-gates` reads only its fixture. `router-shadow` first runs
-`ci_test_router.py --live-check`, which pins shapes the real tree keeps (the vizd binary
-reached through `viz_client.rs`, the empty change selecting nothing, a head other than the
-checkout refused), so a change to the tree reds that unrequired job and never `Lint`. The
-selection is computed and uploaded even when the live check fails.

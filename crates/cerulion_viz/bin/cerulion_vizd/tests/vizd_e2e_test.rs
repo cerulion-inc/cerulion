@@ -14325,9 +14325,7 @@ fn detaching_a_topic_releases_its_monitor_row_e2e() {
 struct RunsScriptPlane {
     answer: std::sync::Mutex<Result<cerulion_netd::RunsGather, String>>,
     asked: std::sync::Mutex<Vec<Option<String>>>,
-    /// How long `query_runs` takes before answering — the REMOTE arm's span in
-    /// the concurrency arm, and zero everywhere else.
-    delay: Duration,
+    arrival: Option<std::sync::mpsc::SyncSender<()>>,
 }
 
 impl RunsScriptPlane {
@@ -14335,14 +14333,8 @@ impl RunsScriptPlane {
         Self {
             answer: std::sync::Mutex::new(answer),
             asked: std::sync::Mutex::new(Vec::new()),
-            delay: Duration::ZERO,
+            arrival: None,
         }
-    }
-
-    /// Make the remote arm take `delay` before answering.
-    fn with_delay(mut self, delay: Duration) -> Self {
-        self.delay = delay;
-        self
     }
 
     /// The scopes this plane was asked for, in order.
@@ -14354,8 +14346,10 @@ impl RunsScriptPlane {
 impl cerulion_vizd::DemandPlane for RunsScriptPlane {
     fn query_runs(&self, robot: Option<&str>) -> Result<cerulion_netd::RunsGather, String> {
         self.asked.lock().unwrap().push(robot.map(str::to_string));
-        if self.delay > Duration::ZERO {
-            std::thread::sleep(self.delay);
+        if let Some(arrival) = &self.arrival {
+            arrival
+                .send(())
+                .map_err(|_| "runs overlap test stopped waiting for the remote arm".to_string())?;
         }
         self.answer.lock().unwrap().clone()
     }
@@ -14852,100 +14846,82 @@ fn a_silent_robot_reaches_the_wire_and_forbids_the_absence_claim_e2e() {
     let _ = std::fs::remove_dir_all(dir);
 }
 
-/// The two arms run CONCURRENTLY: the request's wall is their MAX, not their SUM.
-///
-/// This is a DEADLINE property, not a speed one. `viz_client` arms a 5 s
-/// `SO_RCVTIMEO` on every reply read, so past it the caller does not get a slow
-/// answer — it gets an errno and `cerulion viz` dies. Run sequentially, a LOCAL
-/// gather that spends its full window plus a remote arm at netd's measured worst
-/// case is enough to cross that, and the local half is exactly what a robot-scoped
-/// request already skips — so the desk asking the ordinary UNSCOPED question was
-/// the one shape that could time out.
-///
-/// # Why the local arm needs an injected delay
-///
-/// Both real arms resist being made slow: the registry gather takes iceoryx2's
-/// zero-publisher fast path on a desk running nothing, so it is near-instant, and
-/// a slow REMOTE arm alone proves nothing — `max(0, D)` and `0 + D` are the same
-/// number. Only a slow LOCAL arm separates the sum from the max.
-///
-/// # Bounds
-///
-/// Both arms are given the SAME span, so a sequential handler takes ~2x it and a
-/// concurrent one ~1x. The assertion is a CEILING at 1.5x — halfway between, with
-/// 0.5x of margin on each side — which contention can only push a passing run
-/// toward, never a failing one away from (load lengthens a wall, so a sequential
-/// handler cannot dip under the ceiling by being slow). The FLOOR at 1x is the
-/// anti-vacuity half: it proves the delay was really injected, so the ceiling is
-/// not satisfied by a handler that skipped the work.
 #[test]
-fn the_two_runs_arms_gather_concurrently_so_the_wall_is_their_max_e2e() {
-    /// Each arm's span. Generous in absolute terms (a whole second is orders of
-    /// magnitude above the ~µs of real work either arm does in this fixture), so
-    /// the discriminator is the DESIGN rather than a timing race.
-    const ARM: Duration = Duration::from_millis(1_000);
+fn the_local_and_remote_runs_gathers_overlap_e2e() {
+    use cerulion_core::transport::run_registry::{RunHandle, RunRecord, RunState};
 
     let mgr = isolated_transport("runs_conc");
+    let _run = RunHandle::publish_on_config(
+        &mgr.iox_config(),
+        RunRecord {
+            remote_visible: true,
+            run_id: 0xe1,
+            supervisor_pid: std::process::id(),
+            run_started_at_ns: 1_700_000_000_000_000_000,
+            state: RunState::Live,
+            graph_name: "perception".to_string(),
+            run_dir: "/nonexistent/runs/overlap".to_string(),
+        },
+    )
+    .expect("publish local run");
     let (worker, _flush, _storage) = memory_worker("runs_conc");
     let (socket, dir) = temp_socket("runs_conc");
-    // The REMOTE arm sleeps for `ARM` before answering.
-    let plane = Arc::new(
-        RunsScriptPlane::new(Ok(runs_gather(vec![runs_reply_with("go2", 0xe2, "nav")])))
-            .with_delay(ARM),
-    );
+
+    let (arrival, remote_entered) = std::sync::mpsc::sync_channel(0);
+    let mut plane =
+        RunsScriptPlane::new(Ok(runs_gather(vec![runs_reply_with("go2", 0xe2, "nav")])));
+    plane.arrival = Some(arrival);
     let mut daemon = start_with_demand_plane(
         socket.clone(),
         DEFAULT_POLL_INTERVAL,
-        Arc::clone(&mgr),
+        mgr,
         worker,
         builtin_walker(),
         None,
-        Arc::clone(&plane) as Arc<dyn cerulion_vizd::DemandPlane>,
+        Arc::new(plane),
     )
     .expect("daemon starts");
-    // …and the LOCAL arm for the same span.
-    daemon.inject_runs_local_delay_for_test(ARM.as_nanos() as u64);
+    let mut client = VizdConn::connect(&socket).expect("connect with the shipped client");
+    let local = daemon.hold_local_runs_gather_for_test();
 
-    let mut client = Client::connect(&socket);
-    let started = Instant::now();
-    let resp = client.request(r#"{"id":1,"method":"runs"}"#);
-    let wall = started.elapsed();
+    let (overlapped, reply) = std::thread::scope(|scope| {
+        let deadline = Instant::now() + Duration::from_secs(3);
+        let request = scope.spawn(|| client.request(r#"{"id":1,"method":"runs"}"#));
+        // The remote arm cannot answer until it hands off its signal. Receive
+        // it only after the local arm parks, so neither arm can finish first.
+        let overlapped = local.wait_parked(1, deadline.saturating_duration_since(Instant::now()))
+            && remote_entered
+                .recv_timeout(deadline.saturating_duration_since(Instant::now()))
+                .is_ok();
+        drop(remote_entered);
+        drop(local);
+        (overlapped, request.join().expect("join client"))
+    });
 
-    // The answer is CORRECT as well as prompt — a handler that raced its arms and
-    // dropped one would be fast for the wrong reason.
-    assert_eq!(resp["ok"].as_bool(), Some(true));
-    assert!(
-        runs_row(&resp, "0x000000000000000000000000000000e2").is_some(),
-        "the remote arm's run is served: {resp:#}"
-    );
-    assert!(
-        resp["sources"]
-            .as_array()
-            .expect("sources")
-            .iter()
-            .any(|s| s.get("robot").is_none()),
-        "…and the local arm ran too: {resp:#}"
-    );
-
-    // ANTI-VACUITY: the injected work really happened, so the ceiling below is not
-    // satisfied by a handler that did neither arm.
-    assert!(
-        wall >= ARM,
-        "both arms were given {ARM:?} each, so the request cannot beat one of \
-         them — measured {wall:?}; the delay was not injected"
-    );
-    // THE PIN: concurrent ⇒ ~1x, sequential ⇒ ~2x. Load can only lengthen a wall,
-    // so a sequential handler cannot pass this by being slow.
-    assert!(
-        wall < ARM.mul_f64(1.5),
-        "the two runs arms must gather CONCURRENTLY — measured {wall:?} against \
-         two {ARM:?} arms, i.e. their SUM. Run sequentially this crosses \
-         viz_client's 5 s reply deadline on an ordinary unscoped request, and the \
-         caller dies on an errno rather than waiting."
-    );
-
+    drop(client);
     daemon.shutdown();
     let _ = std::fs::remove_dir_all(dir);
+
+    assert!(
+        overlapped,
+        "the remote arm must enter while the local arm is parked"
+    );
+    let resp = reply.expect("runs replied before the shipped client's read deadline");
+    assert_eq!(resp["ok"].as_bool(), Some(true));
+    let remote = runs_row(&resp, "0x000000000000000000000000000000e2")
+        .unwrap_or_else(|| panic!("missing remote run: {resp:#}"));
+    assert_eq!(remote["robot"].as_str(), Some("go2"));
+    let local = resp["sources"]
+        .as_array()
+        .expect("sources")
+        .iter()
+        .find(|s| s.get("robot").is_none())
+        .unwrap_or_else(|| panic!("missing local source: {resp:#}"));
+    assert_eq!(
+        local["undescribable"][0]["run_id"].as_str(),
+        Some("0x000000000000000000000000000000e1"),
+        "the registry's local run is reported even without its artifacts: {resp:#}"
+    );
 }
 
 /// A daemon whose demand plane predates the verb DEGRADES rather than claiming an
