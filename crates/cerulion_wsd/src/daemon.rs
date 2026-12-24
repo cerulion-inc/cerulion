@@ -697,6 +697,7 @@ mod tests {
         })
         .await
         .unwrap();
+        let singleton = Arc::downgrade(running.guard.as_ref().unwrap());
 
         let workspace_lock = WorkspaceLock::acquire(&root).unwrap();
         let (started_tx, started_rx) = mpsc::channel();
@@ -732,12 +733,26 @@ mod tests {
             .unwrap();
 
         drop(running);
-        assert!(hygiene::acquire_socket(socket.clone()).is_err());
+        assert_eq!(
+            hygiene::acquire_socket(socket.clone()).unwrap_err().kind(),
+            io::ErrorKind::AddrInUse
+        );
 
         drop(workspace_lock);
         tokio::task::spawn_blocking(move || finished_rx.recv().unwrap())
             .await
             .unwrap();
+        // The blocking worker has released its guard. The accept and connection
+        // tasks also hold guards until Tokio finishes cancelling them.
+        tokio::time::timeout(Duration::from_secs(5), async {
+            while singleton.strong_count() != 0 {
+                tokio::task::yield_now().await;
+            }
+        })
+        .await
+        .expect("aborted daemon tasks did not release the singleton");
+        let node = node_cmd::node_info(&root.join("nodes"), "camera").unwrap();
+        assert!(node.outputs.iter().any(|port| port.name == "image"));
         let (_listener, _replacement_guard) = hygiene::acquire_socket(socket).unwrap();
     }
 }
