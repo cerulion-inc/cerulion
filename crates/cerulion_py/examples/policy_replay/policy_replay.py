@@ -89,10 +89,20 @@ class RecordedSteps:
     before that action are scanned once more, and only the observation that
     pairs the action is kept. If a later action again needs a released
     observation, the records before it are read again and rebuilt into the
-    history, which then holds the observations from that cutoff on until log
-    times move past it again. Memory therefore stays bounded by the delay
-    window while log times advance, and while log times keep going back it is
-    bounded by the observations from the lowest cutoff of those actions on. A
+    history. The rebuilt history is kept whole while later cutoffs stay at or
+    below the cutoff of the action that needed the rebuild, as when actions
+    keep going back. Once a later cutoff passes it, observations stay in
+    memory only within a look-back: from the highest cutoff seen so far back
+    to the cutoff of the action that needed the rebuild. The look-back never
+    shrinks, and it at least doubles whenever an action needs an observation
+    older than it, which reads the records again. So the records are read
+    again at most once, plus once per doubling of the look-back, however the
+    backdated actions are spread out. Memory is bounded by the delay window
+    until the second action that needs a released observation. After that it
+    is bounded by the observations from the cutoff of the rebuilding action on
+    while later cutoffs stay at or below it, and otherwise by the observations
+    within the look-back. When backdated actions reach further back, the
+    look-back, and with it the memory kept, grows to cover them. A
     one-shot
     iterator cannot be read again, so that action raises ``ValueError``. The
     error is raised only when a released observation would pair the action;
@@ -148,20 +158,48 @@ class RecordedSteps:
         self._position = 0
         self._delay = self.observation_delay_ns or 0
         # Whether an earlier action already needed a released observation and
-        # was answered by scanning the prefix. A second such action rebuilds
-        # the history instead, so a run of actions after a clock reset (whether
-        # rising or falling) scans the prefix once.
+        # was answered by scanning the prefix. The next such action rebuilds
+        # the history.
         self._scanned_prefix = False
-        # After the history is rebuilt, observations are not dropped while the
-        # cutoff of the newest record stays at or below the cutoff of the
-        # action that needed the rebuild.
+        # How far back, in log time before the cutoff of the newest record,
+        # observations stay in memory. It is 0 until two actions have needed
+        # released observations. Then it covers the distance from the newest
+        # cutoff back to the cutoff of the action that rebuilt the history, and
+        # it doubles whenever a later action needs an observation older than
+        # that. A larger look-back is never reduced, so the bag is read again
+        # only when the look-back grows, which happens at most once per
+        # doubling.
+        self._lookback = 0
+        # The highest cutoff of any record read so far. The look-back is
+        # measured back from it.
+        self._drop_ref: int | None = None
+        # Set by a rebuild to the cutoff of the action that needed it. While
+        # the cutoff of the newest record stays at or below it, as when actions
+        # keep going back, nothing is dropped, so the rebuilt history answers
+        # them. Once a cutoff passes it, the look-back bounds what is kept.
         self._hold_cutoff: int | None = None
         self._index = 0
 
     def __iter__(self) -> Iterator[Step]:
         return self
 
+    def _note_record(self, cutoff: int) -> None:
+        if self._drop_ref is None or cutoff > self._drop_ref:
+            self._drop_ref = cutoff
+
+    def _retention_floor(self, cutoff: int) -> int:
+        if self._hold_cutoff is not None:
+            if cutoff <= self._hold_cutoff:
+                return -(1 << 64)
+            self._hold_cutoff = None
+        if not self._lookback:
+            return cutoff
+        ref = cutoff if self._drop_ref is None else max(cutoff, self._drop_ref)
+        return min(cutoff, ref - self._lookback)
+
     def _drop_topic(self, topic: str, cutoff: int) -> None:
+        if self._lookback or self._hold_cutoff is not None:
+            cutoff = self._retention_floor(cutoff)
         history = self._history[topic]
         # The second oldest is superseded once its log time is at or before the cutoff.
         if len(history) > 1 and history[1].log_time_ns <= cutoff:
@@ -220,10 +258,8 @@ class RecordedSteps:
                 if topic not in earlier:
                     return None
             paired = earlier
-        if self._hold_cutoff is None or cutoff > self._hold_cutoff:
-            self._hold_cutoff = None
-            for topic in self._history:
-                self._drop_topic(topic, cutoff)
+        for topic in self._history:
+            self._drop_topic(topic, cutoff)
         return paired
 
     def _earlier(self, cutoff: int, position: int) -> dict[str, cerulion.Record]:
@@ -236,8 +272,12 @@ class RecordedSteps:
                 "again; pass a bag or a sequence of records so earlier observations "
                 "can be read again"
             )
-        if self._scanned_prefix:
-            self._restore(position, cutoff)
+        if self._scanned_prefix or self._lookback:
+            ref = cutoff if self._drop_ref is None else max(cutoff, self._drop_ref)
+            reach = ref - cutoff
+            self._lookback = max(reach, 2 * self._lookback, 1)
+            self._restore_cutoff = cutoff
+            self._restore(position)
             best: dict[str, cerulion.Record] = {}
             for topic in self.observation_topics:
                 history = self._history[topic]
@@ -260,8 +300,13 @@ class RecordedSteps:
                     best_scan[topic] = (key, record)
         return {topic: entry[1] for topic, entry in best_scan.items()}
 
-    def _restore(self, position: int, cutoff: int = 0) -> None:
-        """Rebuild the observation history from every record before the action."""
+    def _restore(self, position: int) -> None:
+        """Rebuild the observation history from the records before the action.
+
+        The whole prefix is kept until a later record's cutoff passes the
+        cutoff of the action that needed the rebuild. After that, only the
+        observations within the look-back stay in memory.
+        """
         history: dict[str, deque[cerulion.Record]] = {
             topic: deque() for topic in self.observation_topics
         }
@@ -279,7 +324,7 @@ class RecordedSteps:
         self._history = history
         self._dropped_ns = {topic: array("Q") for topic in self.observation_topics}
         self._scanned_prefix = False
-        self._hold_cutoff = cutoff
+        self._hold_cutoff = self._restore_cutoff
 
     def __next__(self) -> Step:
         if self.observation_delay_ns is None:
@@ -298,6 +343,7 @@ class RecordedSteps:
         for topic, record in self._records:
             position = self._position
             self._position += 1
+            self._note_record(record.log_time_ns - self._delay)
             if topic == self.action_topic:
                 observation = self._pair_with_delay(record, position)
                 if observation is None:
@@ -313,9 +359,12 @@ class RecordedSteps:
                 else:
                     history.append(record)
                 cutoff = record.log_time_ns - self._delay
-                if self._hold_cutoff is not None and cutoff > self._hold_cutoff:
-                    self._hold_cutoff = None
-                if self._hold_cutoff is None and len(history) > 1 and history[1].log_time_ns <= cutoff:
+                floor = (
+                    self._retention_floor(cutoff)
+                    if self._lookback or self._hold_cutoff is not None
+                    else cutoff
+                )
+                if len(history) > 1 and history[1].log_time_ns <= floor:
                     self._drop_topic(topic, cutoff)
         self._history.clear()
         self._dropped_ns.clear()

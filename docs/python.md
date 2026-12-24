@@ -748,10 +748,21 @@ observations that later records superseded. An action with an earlier cutoff
 can still need one of them. A bag or a sequence of records is then scanned
 once more up to that action, and only the observation that pairs the action
 is kept. If a later action again needs a released observation, the records
-before it are read again and rebuilt into memory, which then holds the
-observations from that cutoff on until log times move past it again. Memory therefore stays bounded by the
-delay window while log times advance, and while log times keep going back it
-is bounded by the observations from the lowest cutoff of those actions on.
+before it are read again and rebuilt into memory. The rebuilt history is kept
+whole while later cutoffs stay at or below the cutoff of the action that
+needed the rebuild, as when actions keep going back. Once a later cutoff
+passes it, observations stay in memory only within a look-back: from the
+highest cutoff seen so far back to the cutoff of the action that needed the
+rebuild. The look-back never shrinks, and it at least doubles whenever an
+action needs an observation older than it, which reads the records again. So
+the records are read again at most once, plus once per doubling of the
+look-back, however the backdated actions are spread out. Memory is bounded by
+the delay window until the second action that needs a released observation.
+After that it is bounded by the observations from the cutoff of the
+rebuilding action on while later cutoffs stay at or below it, and otherwise
+by the observations within the look-back. When backdated actions reach
+further back, the look-back, and with it the memory kept, grows to cover
+them.
 `RecordedSteps` over a one-shot iterator cannot read records again, so such an
 action raises `ValueError`. It raises only when a released observation would
 pair the action; an action that no observation can pair is skipped. `assert_replay_matches(steps, policy,

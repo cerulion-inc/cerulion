@@ -1064,3 +1064,64 @@ def test_observation_delay_ns_rebuilds_history_once_for_rising_actions_after_clo
     assert len(pairs) == 1400
     assert skipped == 0
     assert counting.calls == 3
+
+
+def test_observation_delay_ns_reads_a_bag_again_a_bounded_number_of_times_for_alternating_backdated_actions(
+    tmp_path,
+):
+    # 8000 ordered pairs with delay 0, and after every 10 pairs one more action
+    # whose log time goes back 5 observations. The first such action scans the
+    # earlier records once and the second rebuilds the history once. After the
+    # rebuild, observations within that look-back stay in memory, so every later
+    # backdated action is paired from memory and the bag is not read again.
+    rows = []
+    expected = []
+    for i in range(8000):
+        rows.append(("/o", i, i * 1000))
+        rows.append(("/a", i, i * 1000))
+        expected.append((i, i * 1000, i, i * 1000))
+        if i % 10 == 9:
+            t = max(0, (i - 5) * 1000)
+            rows.append(("/a", 8000 + i, t))
+            expected.append((8000 + i, t, t // 1000, t))
+    path = tmp_path / "alternating_backdated.mcap"
+    write_timed_bag(path, rows)
+    most_kept = 0
+    with cerulion.open_bag(path) as bag:
+        counting = CountingBag(bag)
+        steps_iter = recorded_steps(counting, ["/o"], "/a", observation_delay_ns=0)
+        pairs = []
+        for s in steps_iter:
+            pairs.append(
+                (s.action.sequence, s.action.log_time_ns, s.observation["/o"].sequence, s.observation["/o"].log_time_ns)
+            )
+            most_kept = max(most_kept, len(steps_iter._history["/o"]))
+    assert pairs == expected
+    assert steps_iter.skipped == 0
+    assert counting.calls == 3
+    # The look-back covers the 5 observations each backdated action reaches, so
+    # memory stays bounded while log times advance between them.
+    assert most_kept <= 20
+
+
+def test_observation_delay_ns_reads_a_bag_again_once_per_doubling_of_the_look_back(tmp_path):
+    # 8000 ordered pairs with delay 0, and after every 10 pairs one more action
+    # backdated to near the start. Each rebuild at least doubles the look-back,
+    # so the number of reads grows with the logarithm of the recording, not
+    # with the number of backdated actions.
+    rows = []
+    for i in range(8000):
+        rows.append(("/o", i, i * 1000))
+        rows.append(("/a", i, i * 1000))
+        if i % 10 == 9:
+            rows.append(("/a", 8000 + i, 2000))
+    path = tmp_path / "repeated_far_backdated.mcap"
+    write_timed_bag(path, rows)
+    with cerulion.open_bag(path) as bag:
+        counting = CountingBag(bag)
+        pairs, skipped = bag_pairs_counting(counting, 0)
+    far = [p for p in pairs if p[0] >= 8000]
+    assert len(far) == 800
+    assert all(p[3] == 2000 for p in far)
+    assert skipped == 0
+    assert counting.calls <= 14
