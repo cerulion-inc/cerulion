@@ -39,8 +39,9 @@ def scan(node, context, failures)
         action, ref = value.to_s.downcase.split('@', 2)
         failures << location if action == 'dtolnay/rust-toolchain' && stable_literal?(ref)
       when 'run'
-        value.to_s.each_line do |line|
-          next if line.lstrip.start_with?('#')
+        # Preserve line boundaries for comments, then remove shell line continuations.
+        shell_source = value.to_s.gsub(/^[ \t]*#[^\n]*/, '')
+        shell_source.gsub(/\\\r?\n/, '').each_line do |line|
           failures << location if line.scan(SHELL_LITERAL).flatten.any? { |pin| stable_literal?(pin) }
         end
       end
