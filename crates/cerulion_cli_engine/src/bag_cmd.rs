@@ -5285,7 +5285,7 @@ fn sleep_interruptible(ns: u64, running: &AtomicBool) -> bool {
 /// Human-readable reason why frames on `topic` were rejected during playback.
 fn rejection_reason(topic: &TopicPlayback) -> &'static str {
     if topic.recorded_hash == Some(0) {
-        "the bag was opened before the topic sent anything, so no type was recorded for it"
+        "the channel records schema hash 0, so no type was recorded for it, and the frames failed wire validation against hash 0"
     } else {
         "frames failed wire validation against the channel's recorded schema hash"
     }
@@ -10611,10 +10611,7 @@ mod tests {
             .all_rejected_error()
             .expect("0 injected and >0 rejected must fail");
         assert!(err.contains("/quiet"), "{err}");
-        assert!(
-            err.contains("opened before the topic sent anything"),
-            "{err}"
-        );
+        assert!(err.contains("records schema hash 0"), "{err}");
 
         // All rejected (non-zero hash): wire validation reason.
         let mut all_wire = base.clone();
@@ -10658,10 +10655,7 @@ mod tests {
             rendered.contains("warning: /quiet: 0 frames played and 7 rejected"),
             "{rendered}"
         );
-        assert!(
-            rendered.contains("opened before the topic sent anything"),
-            "{rendered}"
-        );
+        assert!(rendered.contains("records schema hash 0"), "{rendered}");
 
         // No rejections: exit 0 (None) and no warning.
         let mut clean = base;

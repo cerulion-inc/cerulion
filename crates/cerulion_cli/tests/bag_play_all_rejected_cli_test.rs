@@ -147,7 +147,7 @@ fn bag_play_exits_nonzero_when_all_frames_are_rejected_for_hash_zero() {
         "summary must be printed before exiting:\nstdout:\n{stdout}\nstderr:\n{stderr}"
     );
     assert!(
-        stderr.contains(&topic) && stderr.contains("opened before the topic sent anything"),
+        stderr.contains(&topic) && stderr.contains("records schema hash 0"),
         "stderr must name topic and hash-0 reason:\n{stderr}"
     );
 }
@@ -208,12 +208,22 @@ fn bag_play_partial_rejection_exits_zero_with_warning_and_honors_topics_filter()
         "partq",
         &["bag", "play", bag_str, "--rate", "100", "--topics", &quiet],
     );
+    let quiet_out = String::from_utf8_lossy(&quiet_only.stdout);
+    let quiet_err = String::from_utf8_lossy(&quiet_only.stderr);
     assert_eq!(
         quiet_only.status.code(),
         Some(1),
-        "--topics {quiet} must exit 1\nstdout:\n{}\nstderr:\n{}",
-        String::from_utf8_lossy(&quiet_only.stdout),
-        String::from_utf8_lossy(&quiet_only.stderr)
+        "--topics {quiet} must exit 1\nstdout:\n{quiet_out}\nstderr:\n{quiet_err}"
+    );
+    assert!(
+        quiet_out.contains("total published: 0"),
+        "filtered all-rejected summary must report 0 published:\n{quiet_out}"
+    );
+    assert!(
+        quiet_err.contains(&format!(
+            "{quiet}: 3 frame(s) rejected (the channel records schema hash 0"
+        )),
+        "filtered all-rejected error must name {quiet} and its rejection:\n{quiet_err}"
     );
 
     // Selecting only `normal`: clean -> exit 0 and no warning.

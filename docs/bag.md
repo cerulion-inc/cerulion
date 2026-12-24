@@ -676,10 +676,11 @@ what is published *after* it attaches; `--loop` gives it the next pass.
 When `cerulion bag play` finishes with 0 frames published across all selected
 topics and at least one frame rejected, it prints the summary table, prints an
 error naming each topic with rejected frames and why, and exits **1**. For a
-channel whose recorded schema hash is 0 (a quiet-start placeholder written when
-the topic had not sent a frame before `--schema-wait-ms` elapsed), the error
-says the bag was opened before the topic sent anything, so no type was recorded
-for it; for other rejections, it says the frames failed wire validation against
+channel whose recorded schema hash is 0, the error
+says the channel records schema hash 0, so no type was recorded for it, and the
+frames failed wire validation against hash 0. Hash 0 does not say how it arose:
+the bag may have been opened before the topic sent anything, or the publisher
+may stamp hash 0 itself; for other rejections, it says the frames failed wire validation against
 the channel's recorded schema hash. A mix of a fully rejected topic and empty
 (0-frame) topics with nothing published still exits 1.
 

@@ -3083,10 +3083,7 @@ fn a_quiet_start_placeholder_hash_zero_bag_rejects_all_frames_and_reports_error(
         .all_rejected_error()
         .expect("all-rejected run must produce a non-zero exit error");
     assert!(err.contains(&quiet), "{err}");
-    assert!(
-        err.contains("opened before the topic sent anything"),
-        "{err}"
-    );
+    assert!(err.contains("records schema hash 0"), "{err}");
 }
 
 #[test]
