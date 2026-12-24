@@ -839,3 +839,129 @@ fn manual_mode_sync_identity_reloads_rotated_desk_key() {
         "manual-mode sync_identity must reload the rotated desk key"
     );
 }
+
+#[test]
+fn r4_manual_mode_discovery_after_reload_with_wan_pin_succeeds() {
+    let dir = tempfile::tempdir().unwrap();
+    let key_path = dir.path().join("desk.key");
+    let old_seed = [0x17u8; 32];
+    let new_seed = [0x28u8; 32];
+    std::fs::write(&key_path, old_seed).unwrap();
+    let registry = WanRegistry::new(HashMap::new(), old_seed, RelayConfig::Disabled)
+        .with_desk_paths(crate::wan::DeskPathInputs {
+            key_file: Some(key_path.clone()),
+            device_cert_env: None,
+            epoch_dir_env: None,
+        });
+    let manager = TransportManager::init_for_test(
+        TransportConfig::default(),
+        cerulion_core::testing::iceoryx_test_config(),
+    )
+    .unwrap();
+    let controller = AccountWanController::new(
+        manager,
+        registry,
+        Arc::new(AllowAllAuthorizer),
+        AccountControllerConfig {
+            config_home: None,
+            network_enabled: true,
+            serving_gateway: false,
+            epoch_dir: None,
+            trusted_direct: HashMap::new(),
+        },
+    )
+    .unwrap();
+    controller.paired.lock().unwrap().insert(
+        "paired-robot".to_string(),
+        WanRobot {
+            eid: EndpointId::from_bytes(&DeviceIdentity::from_seed(&[0x33; 32]).public_key().0)
+                .unwrap(),
+            direct_addrs: Vec::new(),
+        },
+    );
+    let key = TopicKey::new(account_access::robot_route(&[1; 32]), "/state");
+    controller.pins().unwrap().insert(
+        key.clone(),
+        Pin {
+            route: Route::Wan,
+            schema_hash: 7,
+            live: true,
+        },
+    );
+    let mut demands = DemandRegistry::new(Instant::now());
+
+    // Rotate the desk key while a WAN pin exists, then discover before any demand.
+    std::fs::write(&key_path, new_seed).unwrap();
+    let discover = controller.discover(Duration::from_millis(200));
+    assert!(
+        discover.is_ok(),
+        "discovery after a manual desk key reload must not fail on pending retirement: {discover:?}"
+    );
+    println!(
+        "discover with pin: {discover:?}; pending_all: {}; pins: {}",
+        controller.state().unwrap().pending_all,
+        controller.pins().unwrap().len()
+    );
+    let paired = controller.paired_metadata("paired-robot", None);
+    let paired_err = format!("{paired:?}");
+    assert!(
+        !paired_err.contains("awaiting registry retirement"),
+        "paired metadata after a manual desk key reload must not fail on pending retirement: {paired_err}"
+    );
+    println!("paired_metadata with pin: {paired:?}");
+    // The demand path holds the registry and retires before it syncs.
+    let demand = controller.prepare_demand(&key, &mut demands);
+    println!(
+        "prepare_demand: {demand:?}; pending_all: {}; pins: {}",
+        controller.state().unwrap().pending_all,
+        controller.pins().unwrap().len()
+    );
+    let discover_after = controller.discover(Duration::from_millis(200));
+    println!("discover after demand: {discover_after:?}");
+}
+
+#[test]
+fn r4_manual_mode_demand_reloads_rotated_desk_key() {
+    let dir = tempfile::tempdir().unwrap();
+    let key_path = dir.path().join("desk.key");
+    let old_seed = [0x17u8; 32];
+    let new_seed = [0x28u8; 32];
+    std::fs::write(&key_path, old_seed).unwrap();
+    let registry = WanRegistry::new(HashMap::new(), old_seed, RelayConfig::Disabled)
+        .with_desk_paths(crate::wan::DeskPathInputs {
+            key_file: Some(key_path.clone()),
+            device_cert_env: None,
+            epoch_dir_env: None,
+        });
+    let manager = TransportManager::init_for_test(
+        TransportConfig::default(),
+        cerulion_core::testing::iceoryx_test_config(),
+    )
+    .unwrap();
+    let controller = AccountWanController::new(
+        manager,
+        registry,
+        Arc::new(AllowAllAuthorizer),
+        AccountControllerConfig {
+            config_home: None,
+            network_enabled: true,
+            serving_gateway: false,
+            epoch_dir: None,
+            trusted_direct: HashMap::new(),
+        },
+    )
+    .unwrap();
+    let mut demands = DemandRegistry::new(Instant::now());
+    let key = TopicKey::new(account_access::robot_route(&[1; 32]), "/state");
+    assert!(!controller.state().unwrap().account_mode);
+    assert_eq!(controller.state().unwrap().registry.desk_seed(), old_seed);
+
+    // Login rotates the desk key while the manual-WAN daemon keeps running.
+    std::fs::write(&key_path, new_seed).unwrap();
+    let _ = controller.prepare_demand(&key, &mut demands);
+    assert_eq!(
+        controller.state().unwrap().registry.desk_seed(),
+        new_seed,
+        "a WAN demand in manual mode must reload the rotated desk key"
+    );
+}

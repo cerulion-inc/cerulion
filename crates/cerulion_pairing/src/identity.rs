@@ -771,6 +771,22 @@ fn open_regular_nonblocking(path: &Path, op: &'static str) -> Result<std::fs::Fi
     Ok(file)
 }
 
+/// Read at most `max_bytes + 1` bytes, so the caller can tell an oversized file
+/// apart and report it in its own error type.
+fn read_bounded_prefix(
+    path: &Path,
+    max_bytes: usize,
+    op: &'static str,
+) -> Result<Vec<u8>, PairingError> {
+    use std::io::Read as _;
+    let file = open_regular_nonblocking(path, op)?;
+    let mut bytes = Vec::new();
+    file.take(max_bytes as u64 + 1)
+        .read_to_end(&mut bytes)
+        .map_err(|e| io_err(op, path, e))?;
+    Ok(bytes)
+}
+
 fn read_bounded_regular(
     path: &Path,
     max_bytes: usize,
@@ -800,8 +816,15 @@ fn read_bounded_regular(
 const MAX_KEY_FILE_BYTES: usize = 4096;
 
 pub fn read_key_file(path: &Path) -> Result<MachineKey, PairingError> {
-    let mut bytes = read_bounded_regular(path, MAX_KEY_FILE_BYTES, "reading")?;
+    let mut bytes = read_bounded_prefix(path, MAX_KEY_FILE_BYTES, "reading")?;
     let len = bytes.len();
+    if len > MAX_KEY_FILE_BYTES {
+        bytes.zeroize();
+        return Err(PairingError::MachineKeyMalformed {
+            path: path.to_path_buf(),
+            len,
+        });
+    }
     let seed: Result<[u8; SEED_LEN], _> = bytes.as_slice().try_into();
     bytes.zeroize();
     match seed {
@@ -1553,5 +1576,23 @@ mod rotation_recovery_tests {
         });
         let err = res.expect_err("a FIFO journal must be refused");
         assert!(err.contains("regular file"), "unexpected error: {err}");
+    }
+
+    #[test]
+    fn r4_oversized_key_file_is_machine_key_malformed() {
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("device.key");
+        std::fs::write(&path, vec![7u8; MAX_KEY_FILE_BYTES + 1]).unwrap();
+        match read_key_file(&path) {
+            Err(PairingError::MachineKeyMalformed { len, .. }) => {
+                assert_eq!(len, MAX_KEY_FILE_BYTES + 1);
+            }
+            other => panic!("oversized key must be MachineKeyMalformed, got {other:?}"),
+        }
+        std::fs::write(&path, vec![7u8; 33]).unwrap();
+        assert!(matches!(
+            read_key_file(&path),
+            Err(PairingError::MachineKeyMalformed { len: 33, .. })
+        ));
     }
 }

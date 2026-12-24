@@ -127,7 +127,7 @@ impl AccountWanController {
                 .identity
                 .as_ref()
                 .map(|identity| identity.stamp().clone());
-            let plane = self.ensure_plane(&mut state)?;
+            let plane = self.ensure_query_plane(&mut state)?;
             let mut catalog = plane.query_catalog(robot, remaining(deadline)?)?;
             catalog.robot = robot.into();
             let schema = if let Some(requested) = requested {
@@ -272,7 +272,7 @@ impl AccountWanController {
         }
         // Address candidates do not change endpoint identity or retire live readers.
         state.registry.replace_membership(membership)?;
-        let plane = self.ensure_plane(&mut state)?;
+        let plane = self.ensure_query_plane(&mut state)?;
         for batch in rows.chunks_mut(DISCOVERY_BATCH_WIDTH) {
             if Instant::now() >= deadline {
                 break;

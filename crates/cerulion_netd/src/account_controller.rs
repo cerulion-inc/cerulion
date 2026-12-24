@@ -242,12 +242,41 @@ impl AccountWanController {
     }
 
     fn ensure_plane<'a>(&self, state: &'a mut State) -> Result<&'a IrohMirrorPlane, String> {
+        self.ensure_plane_inner(state, false)
+    }
+
+    /// Like [`Self::ensure_plane`], for read-only queries (discovery, paired
+    /// metadata) that never register a demand mirror. They may open the plane
+    /// while pinned WAN mirrors still await daemon registry retirement: the
+    /// pending keys and `pending_all` stay set, so the next demand or refresh,
+    /// which holds the registry, still retires them before any mirror is reused.
+    fn ensure_query_plane<'a>(&self, state: &'a mut State) -> Result<&'a IrohMirrorPlane, String> {
+        self.ensure_plane_inner(state, true)
+    }
+
+    fn ensure_plane_inner<'a>(
+        &self,
+        state: &'a mut State,
+        query_only: bool,
+    ) -> Result<&'a IrohMirrorPlane, String> {
         self.network_allowed()?;
         if state.pending_all
             || !state.pending_robots.is_empty()
             || !state.pending_restores.is_empty()
         {
-            return Err("previous WAN mirrors are awaiting registry retirement".into());
+            // Retirement only touches the daemon registry for keys that have a
+            // WAN pin. With no such pin there is nothing to retire, so a path
+            // that has no registry (discovery, metadata, mirror ensure) can
+            // finish it here instead of failing until the next demand.
+            if !self.pending_keys(state)?.is_empty() {
+                if !query_only {
+                    return Err("previous WAN mirrors are awaiting registry retirement".into());
+                }
+            } else {
+                state.pending_all = false;
+                state.pending_robots.clear();
+                state.pending_restores.clear();
+            }
         }
         if state.account_mode && state.identity.is_none() {
             return Err(NEED_INSTALL.into());

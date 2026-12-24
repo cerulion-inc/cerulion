@@ -1182,6 +1182,7 @@ mod debug_redaction_tests {
         assert_eq!(allowed_committed.unwrap(), dir.path().join("desk.key"));
     }
 
+    #[cfg(unix)]
     #[test]
     fn r3_pair_desk_key_waits_for_a_login_holding_the_store_lock() {
         let dir = tempfile::tempdir().unwrap();
