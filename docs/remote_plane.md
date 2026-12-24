@@ -239,8 +239,10 @@ the other checks goes through, and a caller with no lease can send again
 after another operator's lease lapses.
 
 **A repeated `topic-publish` keeps publishing on the robot.** With `times`
-and `rate_hz`, the robot publishes the message again and again, for a
-subscriber wait plus frames of up to 90 s. A repeat that started while its
+and `rate_hz`, the robot publishes the message again and again. The
+request is refused if its subscriber wait plus its frames would take longer
+than 90 s. Slow sends can stretch a run past that span, and a publish still
+running 100 s after it started is stopped. A repeat that started while its
 caller held no lease is not stopped when a lease lapses. It stops at its
 next frame, with `lease_held`, if another desk acquires the lease while it
 runs, and it does not resume when that lease lapses or is released. It is
