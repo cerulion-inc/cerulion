@@ -1699,7 +1699,13 @@ fn reserved_silent_topic_rejected_without_touching_existing_file() {
 
 #[test]
 fn deferred_tap_learns_real_schema_after_headerless_flood_past_staging_cap() {
-    let mgr = make_manager(2048);
+    // The quiet tap's receive queue is deeper than the whole flood, so no
+    // published frame can be lost in the queue whatever the scheduling. Every
+    // headerless frame is then either staged (at most the 4 MiB staging cap)
+    // or dropped past the cap and counted in frames_lost, so the accounting
+    // identity below holds on any schedule.
+    const HEADERLESS_SENT: usize = 560_000;
+    let mgr = make_manager(HEADERLESS_SENT + 4096);
     let topic_busy = unique_topic("hdrflood_busy");
     let topic_quiet = unique_topic("hdrflood_quiet");
     let out = unique_out("hdrflood");
@@ -1735,13 +1741,10 @@ fn deferred_tap_learns_real_schema_after_headerless_flood_past_staging_cap() {
     // Flood 560,000 8-byte headerless frames (> 4 MiB staging cap of 524,288 frames),
     // then 3 valid std_msgs/UInt32 frames, then normal stop.
     let bad_frame = [0xAAu8; 8];
-    for i in 0..560_000usize {
+    for _ in 0..HEADERLESS_SENT {
         pub_quiet
             .publish_raw(&bad_frame)
             .expect("publish headerless");
-        if i % 1024 == 1023 {
-            std::thread::yield_now();
-        }
     }
     let valid_frames: Vec<Vec<u8>> = (0u32..3)
         .map(|i| {
@@ -1777,6 +1780,10 @@ fn deferred_tap_learns_real_schema_after_headerless_flood_past_staging_cap() {
         .filter(|m| WireHeader::read_from_buf(&m.data).is_some())
         .map(|m| m.data.as_slice())
         .collect();
+    let headerless_recorded = msgs
+        .iter()
+        .filter(|m| WireHeader::read_from_buf(&m.data).is_none())
+        .count();
     let topic_health = summary
         .record_health
         .topics
@@ -1784,10 +1791,11 @@ fn deferred_tap_learns_real_schema_after_headerless_flood_past_staging_cap() {
         .expect("quiet topic health row");
 
     eprintln!(
-        "PROBE_RESULT schema_name={} desc_hash=0x{:016X} quiet_msgs={} valid_recorded={} summary_frames_lost={} topic_frames_lost={} dropped_unwritten={}",
+        "PROBE_RESULT schema_name={} desc_hash=0x{:016X} quiet_msgs={} headerless_recorded={} valid_recorded={} summary_frames_lost={} topic_frames_lost={} dropped_unwritten={}",
         quiet_chan.schema_name,
         desc.schema_hash,
         msgs.len(),
+        headerless_recorded,
         valid_recorded.len(),
         summary.frames_lost,
         topic_health.frames_lost,
@@ -1818,10 +1826,24 @@ fn deferred_tap_learns_real_schema_after_headerless_flood_past_staging_cap() {
             "valid frame payload must match byte-for-byte"
         );
     }
+    // Staging holds at most 4 MiB, which is 524,288 headerless 8-byte frames,
+    // so the flood must have pushed the tap past the cap.
     assert!(
-        summary.frames_lost > 0 && topic_health.frames_lost == summary.frames_lost,
-        "dropped headerless frames past staging cap must be counted in frames_lost (summary={}, topic={})",
-        summary.frames_lost,
+        headerless_recorded <= 524_288,
+        "staged headerless frames must fit the 4 MiB cap, got {headerless_recorded}"
+    );
+    assert_eq!(
+        headerless_recorded as u64 + topic_health.frames_lost,
+        HEADERLESS_SENT as u64,
+        "every sent headerless frame is either recorded or counted in frames_lost (recorded={headerless_recorded}, frames_lost={})",
         topic_health.frames_lost,
+    );
+    assert_eq!(
+        summary.frames_lost, topic_health.frames_lost,
+        "summary frames_lost must equal the quiet topic row"
+    );
+    assert!(
+        topic_health.frames_lost > 0,
+        "the flood exceeds the staging cap, so some headerless frames are dropped and counted"
     );
 }

@@ -1086,6 +1086,12 @@ better answer; migration is for a recording of something you cannot do again.
 cannot answer **"what existed, and did I tap it?"**. A bag can finalize with
 `frames_lost = 0`, truthfully, while live producers stream outside the tapped
 set entirely and contribute no loss to count.
+`frames_lost` also counts
+headerless frames (frames with no valid wire header) that a deferred topic
+received after its 4 MiB staging buffer filled with headerless frames and
+before its first valid frame arrived. Those frames are dropped so the recorder
+can reach the valid frame and register the topic with its real schema, and the
+count makes that loss visible.
 
 So every finalized bag carries a second, separate attachment:
 `__cerulion/record_coverage.json`.
