@@ -184,6 +184,16 @@ class RecordedSteps:
         # them. Once a cutoff passes it, the look-back bounds what is kept.
         self._hold_cutoff: int | None = None
         self._index = 0
+        # True when _dropped_ns holds only part of the dropped log times.
+        # Records that can be read again keep, per topic, the smallest dropped
+        # log time and the dropped log times above the oldest kept observation.
+        # A dropped log time at or below the oldest kept observation cannot lie
+        # above a kept candidate, so only the smallest one can matter, and only
+        # when no kept observation is eligible. An observation older than the
+        # oldest kept one can make those log times matter again, so they are
+        # read back from the records before it. Records that cannot be read
+        # again keep every dropped log time.
+        self._dropped_pruned = False
 
     def __iter__(self) -> Iterator[Step]:
         return self
@@ -226,6 +236,40 @@ class RecordedSteps:
                     pos = bisect_right(dropped, key)
                     if pos == 0 or dropped[pos - 1] != key:
                         dropped.insert(pos, key)
+            self._prune_dropped(topic)
+
+    def _prune_dropped(self, topic: str) -> None:
+        if self._reread is None:
+            return
+        history = self._history[topic]
+        dropped = self._dropped_ns[topic]
+        if not history or len(dropped) <= 2:
+            return
+        # dropped[0] stays. Entries after it that are at or below the oldest
+        # kept observation are removed.
+        k = bisect_right(dropped, history[0].log_time_ns)
+        if k > 1:
+            del dropped[1:k]
+            self._dropped_pruned = True
+
+    def _rebuild_dropped(self, end: int) -> None:
+        """Read the dropped log times back from the records before ``end``."""
+        assert self._reread is not None
+        seen: dict[str, set[int]] = {topic: set() for topic in self.observation_topics}
+        for i, (topic, record) in enumerate(self._reread()):
+            if i >= end:
+                break
+            times = seen.get(topic)
+            if times is not None:
+                times.add(record.log_time_ns)
+        # A seen log time answers the lost check like a dropped one: a seen
+        # log time that is still kept and eligible is itself the candidate.
+        for topic in self.observation_topics:
+            kept = {record.log_time_ns for record in self._history[topic]}
+            self._dropped_ns[topic] = array("Q", sorted(seen[topic] - kept))
+        self._dropped_pruned = False
+        for topic in self.observation_topics:
+            self._prune_dropped(topic)
 
     def _pair_with_delay(
         self, action: cerulion.Record, position: int
@@ -335,6 +379,7 @@ class RecordedSteps:
                 kept.append(record)
         self._history = history
         self._dropped_ns = {topic: array("Q") for topic in self.observation_topics}
+        self._dropped_pruned = False
         self._scanned_prefix = False
         self._hold_cutoff = self._restore_cutoff
 
@@ -366,6 +411,11 @@ class RecordedSteps:
                 return step
             if topic in self.observation_topics:
                 history = self._history[topic]
+                older_than_kept = (
+                    self._dropped_pruned
+                    and bool(history)
+                    and record.log_time_ns < history[0].log_time_ns
+                )
                 if history and record.log_time_ns < history[-1].log_time_ns:
                     history.insert(bisect_right(history, record.log_time_ns, key=_log_time), record)
                 else:
@@ -379,6 +429,10 @@ class RecordedSteps:
                 )
                 if len(history) > 1 and history[1].log_time_ns <= floor:
                     self._drop_topic(topic, cutoff)
+                if older_than_kept:
+                    # After the insert, so the prune that follows the read-back
+                    # uses the new oldest kept observation.
+                    self._rebuild_dropped(self._position)
         self._history.clear()
         self._dropped_ns.clear()
         self._latest.clear()

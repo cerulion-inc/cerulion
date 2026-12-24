@@ -1173,3 +1173,41 @@ def test_observation_delay_ns_future_dated_observation_does_not_pin_the_look_bac
     assert steps == 4002
     assert steps_iter.skipped == 0
     assert most_kept <= 4
+
+
+def test_observation_delay_ns_ordered_replay_bounds_dropped_timestamps(tmp_path):
+    # 6000 ordered pairs, delay 0. Each action pairs the observation with the
+    # same sequence. Dropped log times kept for backdated detection must stay
+    # bounded too, not only the observations in memory.
+    rows = []
+    for i in range(6000):
+        rows.append(("/o", i, i * 1000))
+        rows.append(("/a", i, i * 1000))
+    path = tmp_path / "ordered_dropped.mcap"
+    write_timed_bag(path, rows)
+    most_retained = 0
+    pairs = []
+    with cerulion.open_bag(path) as bag:
+        it = recorded_steps(bag, ["/o"], "/a", observation_delay_ns=0)
+        for step in it:
+            pairs.append((step.action.sequence, step.observation["/o"].sequence))
+            retained = len(it._history["/o"]) + len(it._dropped_ns["/o"])
+            most_retained = max(most_retained, retained)
+    assert pairs == [(i, i) for i in range(6000)]
+    assert most_retained <= 8
+
+
+def test_observation_delay_ns_older_observation_after_pruned_drops_pairs_from_a_bag(tmp_path):
+    # Ordered observations at 10..200 every 10, action at 200, then an
+    # observation at 55 logged late, then actions at 58 and 50; delay 0.
+    # The action at 58 pairs the late observation at 55, which is newer than
+    # the observation at 50 and older than the observation at 60. The action
+    # at 50 pairs the observation at 50.
+    rows = [("/o", i, (i + 1) * 10) for i in range(20)]
+    rows += [("/a", 0, 200), ("/o", 20, 55), ("/a", 1, 58), ("/a", 2, 50)]
+    path = tmp_path / "late_older_observation.mcap"
+    write_timed_bag(path, rows)
+    assert bag_pairs(path, 0) == (
+        [(0, 200, 19, 200), (1, 58, 20, 55), (2, 50, 4, 50)],
+        0,
+    )
