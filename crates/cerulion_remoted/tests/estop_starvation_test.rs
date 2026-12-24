@@ -540,9 +540,35 @@ async fn wait_app_close_reason(
     conn: &cerulion_link::Connection,
     budget: Duration,
 ) -> Option<Vec<u8>> {
+    wait_app_close_reason_in_wave(conn, budget, None).await
+}
+
+/// Inner helper for `wait_app_close_reason` that reports the wave index (or
+/// `none`) and elapsed time to stderr when the wait returns `None`.
+async fn wait_app_close_reason_in_wave(
+    conn: &cerulion_link::Connection,
+    budget: Duration,
+    wave: Option<usize>,
+) -> Option<Vec<u8>> {
+    let start = Instant::now();
     match tokio::time::timeout(budget, conn.closed()).await {
         Ok(cerulion_link::ConnectionError::ApplicationClosed(close)) => Some(close.reason.to_vec()),
-        Ok(_) | Err(_) => None,
+        Ok(err) => {
+            let elapsed = start.elapsed();
+            let wave = wave.map_or_else(|| "none".to_string(), |idx| idx.to_string());
+            eprintln!(
+                "wait_app_close_reason: non-application close {err:?} after {elapsed:?} (budget {budget:?}, wave {wave})"
+            );
+            None
+        }
+        Err(_) => {
+            let elapsed = start.elapsed();
+            let wave = wave.map_or_else(|| "none".to_string(), |idx| idx.to_string());
+            eprintln!(
+                "wait_app_close_reason: timeout after {elapsed:?} waiting {budget:?} for close (wave {wave})"
+            );
+            None
+        }
     }
 }
 
@@ -1016,12 +1042,14 @@ async fn bootstrap_first_frame_deadline_closes_one_byte_staller_and_frees_permit
             while let Some(res) = tasks.join_next().await {
                 wave.push(res.expect("wave task"));
             }
-            for (conn, _) in &wave {
-                let reason = wait_app_close_reason(conn, Duration::from_secs(3)).await;
+            for (wave_idx, (conn, _)) in wave.iter().enumerate() {
+                let reason =
+                    wait_app_close_reason_in_wave(conn, Duration::from_secs(3), Some(wave_idx))
+                        .await;
                 assert_eq!(
                     reason.as_deref(),
                     Some(b"ops bootstrap first-frame deadline".as_slice()),
-                    "every 1-byte staller must close on the short first-frame deadline"
+                    "every 1-byte staller must close on the short first-frame deadline (wave {wave_idx}, reason {reason:?})"
                 );
             }
             drop(wave);
