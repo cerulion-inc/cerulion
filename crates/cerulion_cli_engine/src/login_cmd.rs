@@ -819,6 +819,21 @@ pub fn run_login_carrying(
                 }
             }
         }
+        // A login finishing a rotation another login started records
+        // the registered phase before it publishes auth.json. From here on the
+        // rotation counts as finished for rollback, so the login that started
+        // it cannot restore the revoked key if this login stops between
+        // publishing auth.json and committing, or its commit fails.
+        if let Some(PendingLoginRotation::PendingReplaced { layout }) = pending_rotation.as_ref() {
+            if has_pending_rotation_files(layout) {
+                write_private_atomic(
+                    &rotation_state_path(layout),
+                    ROTATION_PHASE_REGISTERED,
+                    "recording registered machine key rotation state before publishing login",
+                )
+                .map_err(|e| std::io::Error::other(e.to_string()))?;
+            }
+        }
         if let Err(e) = auth::write_to(&auth_path, &state) {
             // The switch did not happen, so the certs it discarded belong back
             // where they were. Ones that cannot be put back are a LOST binding
@@ -876,6 +891,8 @@ pub fn run_login_carrying(
                 .map(|p| p.display().to_string())
                 .collect::<Vec<_>>();
         }
+        #[cfg(test)]
+        tests::publish_commit_barrier::pause_if_armed(&auth_path);
         // Commit any pending machine-key rotation only now that auth.json has
         // been written durably, so a failed login never deletes team credentials.
         match pending_rotation.take() {
@@ -4955,6 +4972,117 @@ mod tests {
         assert!(!layout.bundle_path(&team).exists());
         assert!(!layout.high_water_path(&team).exists());
         assert!(layout.team_dir(&team).join("high_water.lock").exists());
+    }
+
+    /// Test hook between the durable auth.json write and the rotation commit,
+    /// so a test can run another login's failed rollback exactly there.
+    #[cfg(test)]
+    pub(super) mod publish_commit_barrier {
+        use std::path::{Path, PathBuf};
+        use std::sync::Mutex;
+
+        struct Armed {
+            auth_path: PathBuf,
+            action: Box<dyn FnOnce() + Send>,
+        }
+
+        static ARMED: Mutex<Option<Armed>> = Mutex::new(None);
+
+        pub(in crate::login_cmd) fn pause_if_armed(auth_path: &Path) {
+            let armed = {
+                let mut slot = ARMED.lock().unwrap();
+                match slot.as_ref() {
+                    Some(a) if a.auth_path == auth_path => slot.take(),
+                    _ => None,
+                }
+            };
+            if let Some(armed) = armed {
+                (armed.action)();
+            }
+        }
+
+        pub(super) fn arm(auth_path: &Path, action: Box<dyn FnOnce() + Send>) {
+            *ARMED.lock().unwrap() = Some(Armed {
+                auth_path: auth_path.to_path_buf(),
+                action,
+            });
+        }
+    }
+
+    #[test]
+    fn failed_login_rollback_between_peer_publish_and_commit_keeps_peer_key() {
+        let _g = env_lock();
+        let dir = tempfile::tempdir().unwrap();
+        let (layout, old_seed, _old_fp, _team) = seed_home_with_key_and_team(dir.path());
+        // Login A rotated the revoked key and registered the new key, then
+        // released the store lock before its own later steps.
+        let rotation_a = MachineKeyRotation::begin(&layout).unwrap();
+        let new_seed = *rotation_a.new_key().seed();
+        assert_ne!(new_seed, old_seed);
+        let auth_path = dir.path().join("auth.json");
+
+        let (base, _seen, handle) = spawn_login_mock_server(vec![MockDeviceReply {
+            status: "200 OK",
+            body: serde_json::json!({
+                "device_id": "dev-new",
+                "device_cert": "cert-new",
+                "intermediate": "inter-new",
+                "account_id": "acct-1"
+            })
+            .to_string(),
+        }]);
+        let _home = EnvGuard::set("CERULION_HOME", dir.path().to_str().unwrap());
+        let _svc = EnvGuard::set(ACCOUNT_SERVICE_ENV, &base);
+
+        // Login B loads the rotated key and registers it. Right after B writes
+        // auth.json and before B commits the pending rotation, login A fails
+        // (for example its /v1/me request) and rolls back. This is the state
+        // left when B stops between those two steps and releases the lock.
+        let fired = std::sync::Arc::new(std::sync::atomic::AtomicBool::new(false));
+        let fired_hook = std::sync::Arc::clone(&fired);
+        let observed = std::sync::Arc::new(std::sync::Mutex::new(None));
+        let observed_hook = std::sync::Arc::clone(&observed);
+        let layout_hook = layout.clone();
+        let auth_hook = auth_path.clone();
+        publish_commit_barrier::arm(
+            &auth_path,
+            Box::new(move || {
+                assert!(auth_hook.exists(), "login B must have published auth.json");
+                let err = rollback_pending_rotation_on_error(
+                    Some(&auth_hook),
+                    PendingLoginRotation::Rotated(rotation_a),
+                    CliError::Login("login A failed after registering".into()),
+                );
+                assert!(err.to_string().contains("login A failed"));
+                *observed_hook.lock().unwrap() = Some((
+                    std::fs::read(layout_hook.device_key_path()).unwrap(),
+                    std::fs::read(layout_hook.legacy_desk_key_path()).unwrap(),
+                ));
+                fired_hook.store(true, std::sync::atomic::Ordering::SeqCst);
+            }),
+        );
+
+        let mut out = Vec::new();
+        let waits = PollWaitLog::default();
+        let result = waits.shorten_during(|| run_login(&mut out));
+        shutdown_mock_server(&base, handle);
+        result.expect("login B must succeed");
+        assert!(
+            fired.load(std::sync::atomic::Ordering::SeqCst),
+            "the publish/commit hook must have run"
+        );
+        let (key_after_a, legacy_after_a) = observed.lock().unwrap().clone().unwrap();
+
+        assert_eq!(
+            key_after_a, new_seed,
+            "login A's failed rollback must not restore the revoked key under login B's published login"
+        );
+        assert_eq!(legacy_after_a, new_seed);
+        assert_eq!(std::fs::read(layout.device_key_path()).unwrap(), new_seed);
+        assert_eq!(
+            std::fs::read(layout.legacy_desk_key_path()).unwrap(),
+            new_seed
+        );
     }
 
     #[test]
