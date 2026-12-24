@@ -241,9 +241,11 @@ after another operator's lease lapses.
 **A repeated `topic-publish` keeps publishing on the robot.** With `times`
 and `rate_hz`, the robot publishes the message again and again, for a
 subscriber wait plus frames of up to 90 s. A repeat that started while its
-caller held no lease is not stopped when a lease expires. It is not stopped
-when the desk disconnects either: the robot runs the request to its end and
-only then reads the closed connection. While those frames keep arriving, the
+caller held no lease is not stopped when a lease lapses. It stops at its
+next frame, with `lease_held`, if another desk acquires the lease while it
+runs, and it does not resume when that lease lapses or is released. It is
+not stopped when the desk disconnects: the robot runs the request to its
+end and only then reads the closed connection. While those frames keep arriving, the
 actuator node's command timeout does not trip. Do not use repeats on motion
 topics.
 
