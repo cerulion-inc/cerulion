@@ -175,19 +175,21 @@ remove_created_proxy() {
     [ "$(proxy_link_identity "$1")" = "$2" ] || return 0
     rm -f "$1"
 }
+roll_back_proxies() {
+    remove_created_proxy "$cargo_home/bin/rustup" "$created_rustup_proxy" || setup_status=1
+    remove_created_proxy "$cargo_home/bin/cargo" "$created_cargo_proxy" || setup_status=1
+    remove_created_proxy "$cargo_home/bin/rustc" "$created_rustc_proxy" || setup_status=1
+}
 cleanup_setup() {
     setup_status=$?
     trap '' HUP INT TERM
     [ -z "$temp" ] || rm -rf "$temp" || setup_status=1
+    # Under the locks, so that a waiting run never sees links about to go.
+    [ "$setup_status" -eq 0 ] || roll_back_proxies
     release_setup_lock "$cargo_claim" "$cargo_lock" "$cargo_lock_held" || setup_status=1
     release_setup_lock "$rustup_claim" "$rustup_lock" "$rustup_lock_held" || setup_status=1
-    # Last, so that a cleanup failure above rolls back too. The locks are free
-    # by now: only links that are still this run's own are removed.
-    if [ "$setup_status" -ne 0 ]; then
-        remove_created_proxy "$cargo_home/bin/rustup" "$created_rustup_proxy" || setup_status=1
-        remove_created_proxy "$cargo_home/bin/cargo" "$created_cargo_proxy" || setup_status=1
-        remove_created_proxy "$cargo_home/bin/rustc" "$created_rustc_proxy" || setup_status=1
-    fi
+    # Again, for a lock release that failed after a setup that succeeded.
+    [ "$setup_status" -eq 0 ] || roll_back_proxies
     exit "$setup_status"
 }
 exit_on_signals() {
