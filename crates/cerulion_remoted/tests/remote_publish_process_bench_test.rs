@@ -32,7 +32,7 @@ use std::os::unix::fs::PermissionsExt;
 use std::os::unix::process::CommandExt;
 use std::path::{Path, PathBuf};
 use std::process::{Child, Command, Stdio};
-use std::sync::atomic::{AtomicBool, Ordering};
+use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
 use std::sync::{Arc, Mutex};
 use std::time::{Duration, Instant};
 
@@ -339,15 +339,32 @@ fn verify_subscriber_control() {
 
 fn verify_zero_frames_with_sentinel(topic: &str, counter: ShmCounter) -> usize {
     let before = counter.count();
-    publish_local_frames(topic, 1);
+    // The sentinel goes on its own topic, so a late remote frame on the measured
+    // topic cannot stand in for it.
+    static SENTINEL_SEQ: AtomicUsize = AtomicUsize::new(0);
+    let sentinel_topic = format!(
+        "{topic}/sentinel_{}",
+        SENTINEL_SEQ.fetch_add(1, Ordering::Relaxed)
+    );
+    let sentinel = ShmCounter::start(&sentinel_topic);
+    publish_local_frames(&sentinel_topic, 1);
     let deadline = Instant::now() + Duration::from_secs(3);
-    while counter.count() < before + 1 && Instant::now() < deadline {
+    while sentinel.count() < 1 && Instant::now() < deadline {
         std::thread::sleep(Duration::from_millis(5));
     }
-    let total = counter.finish().len();
+    let sentinel_total = sentinel.finish().len();
     assert!(
-        total > before,
-        "post-case sentinel on {topic} was not received (before={before}, total={total})"
+        sentinel_total >= 1,
+        "post-case sentinel on {sentinel_topic} was not received"
+    );
+    // Give a frame that was still on its way a moment to arrive before counting.
+    std::thread::sleep(Duration::from_millis(50));
+    let total = counter.finish().len();
+    assert_eq!(
+        total,
+        before,
+        "{topic} received {} frame(s) after the case ended",
+        total.saturating_sub(before)
     );
     before
 }
@@ -728,7 +745,8 @@ fn healthy_and_over_limit(bins: &Bins, failures: &mut Vec<String>) {
                 let ok = reached_robot
                     && frame_count == expect_frames
                     && if expect_frames == 0 {
-                        outcome.code != Some(0)
+                        // A refusal exits nonzero. A timeout is killed and has no exit code.
+                        matches!(outcome.code, Some(code) if code != 0)
                     } else {
                         outcome.code == Some(0)
                     };

@@ -189,6 +189,29 @@ mod tests {
         assert_eq!(v.execute(&args).unwrap(), expected);
     }
 
+    /// A caller-aware verb whose [`VerbHandler::execute`] fails, as `claim` and
+    /// `pair` do without an authenticated caller. It answers only through
+    /// [`VerbHandler::execute_with_caller`].
+    struct CallerOnlyVerb;
+    impl VerbHandler for CallerOnlyVerb {
+        fn name(&self) -> &'static str {
+            "caller-only"
+        }
+        fn is_mutating(&self) -> bool {
+            false
+        }
+        fn execute(&self, _args: &serde_json::Value) -> CerudResult<serde_json::Value> {
+            panic!("caller-only verb reached execute without the caller")
+        }
+        fn execute_with_caller(
+            &self,
+            caller: &CallerIdentity,
+            _args: &serde_json::Value,
+        ) -> CerudResult<serde_json::Value> {
+            Ok(serde_json::json!({ "via": "execute_with_caller", "caller": format!("{caller:?}") }))
+        }
+    }
+
     #[test]
     fn execute_with_context_defaults_to_execute_with_caller() {
         let v = EchoCallerVerb;
@@ -198,6 +221,20 @@ mod tests {
         assert_eq!(
             v.execute_with_context(&verified, &args, &ctx).unwrap(),
             v.execute_with_caller(&verified, &args).unwrap()
+        );
+        // A verb that overrides `execute_with_caller` must be reached through it.
+        let caller_only = CallerOnlyVerb;
+        assert_eq!(
+            caller_only
+                .execute_with_context(&verified, &args, &ctx)
+                .unwrap(),
+            caller_only.execute_with_caller(&verified, &args).unwrap()
+        );
+        assert_eq!(
+            caller_only
+                .execute_with_context(&verified, &args, &ctx)
+                .unwrap()["via"],
+            "execute_with_caller"
         );
     }
 }

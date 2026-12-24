@@ -1203,8 +1203,11 @@ async fn repro_case_a_relayed_link_client_cut() {
                 "wait_subscribers_s": 5.0,
             }),
         );
-        if res.is_err() {
-            refused_flag.store(true, Ordering::Release);
+        // Only the 500 ms cap refusal counts. Any other error is not a refusal.
+        if let Err(err) = &res {
+            if err.to_string().contains("remote publish refused") {
+                refused_flag.store(true, Ordering::Release);
+            }
         }
     });
 
@@ -1436,5 +1439,10 @@ async fn repro_case_a_relayed_link_within_cap_cut_bounded() {
     assert!(
         span_ms <= 650,
         "case_a_relayed_within_cap: span {span_ms} ms exceeded 650 ms bound"
+    );
+    assert!(
+        metrics.messages_after_cut <= 1,
+        "case_a_relayed_within_cap: {} frames arrived after the client cut, expected at most 1",
+        metrics.messages_after_cut
     );
 }

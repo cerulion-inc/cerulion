@@ -182,7 +182,20 @@ async fn remote_publish_connection_close_during_wait_publishes_zero_frames() {
         );
     });
 
-    // Give the request time to enter the subscriber wait, then close the client connection.
+    // Wait until remoted logs the intent receipt for this topic-publish, which it
+    // writes just before dispatch, then give the request time to enter the
+    // subscriber wait before closing the client connection.
+    let intent_deadline = Instant::now() + Duration::from_secs(5);
+    while !publish_receipts(dir.path())
+        .iter()
+        .any(|(_, outcome)| *outcome == ReceiptOutcome::Intent)
+    {
+        assert!(
+            Instant::now() < intent_deadline,
+            "topic-publish never reached the robot before the close"
+        );
+        tokio::time::sleep(Duration::from_millis(5)).await;
+    }
     tokio::time::sleep(Duration::from_millis(200)).await;
     conn.close(0u32.into(), b"client closed during wait");
     drop(conn);
@@ -395,8 +408,9 @@ async fn remote_publish_liveness_probe_succeeds_over_loopback_quic_after_wait() 
         .await
         .expect("open bi ok");
 
-    // Client never calls accept_uni(): tests that the peer's QUIC stack still
-    // acknowledges the robot's 1-byte uni liveness probe after the 200 ms wait.
+    // Accept uni streams on the client and count them. The robot opens one uni
+    // stream for its 1-byte liveness probe, so a request that skipped the probe
+    // leaves this count at 0. The QUIC stack acknowledges the stream either way.
     let req_topic = topic.clone();
     let client_task = tokio::task::spawn_blocking(move || {
         let mut client = OpsClient::connect_current(QuicOpsStream::new(send, recv)).unwrap();
@@ -412,6 +426,16 @@ async fn remote_publish_liveness_probe_succeeds_over_loopback_quic_after_wait() 
         )
     });
 
+    let probe_conn = conn.clone();
+    let probes = Arc::new(AtomicUsize::new(0));
+    let probes_c = Arc::clone(&probes);
+    let probe_accept = tokio::spawn(async move {
+        while let Ok(mut uni) = probe_conn.accept_uni().await {
+            probes_c.fetch_add(1, Ordering::Relaxed);
+            let _ = uni.read_to_end(16).await;
+        }
+    });
+
     let reply = bounded("client call", client_task)
         .await
         .expect("client task joined")
@@ -424,7 +448,13 @@ async fn remote_publish_liveness_probe_succeeds_over_loopback_quic_after_wait() 
     let _ = bounded("server stop", server).await;
     robot_ep.close().await;
 
+    probe_accept.abort();
     assert_eq!(reply["frames"], 1);
+    assert_eq!(
+        probes.load(Ordering::Relaxed),
+        1,
+        "the robot must send exactly one liveness probe for a request aged by the 200 ms wait"
+    );
 }
 
 /// A separate subscriber that records when each frame on a topic arrived, on

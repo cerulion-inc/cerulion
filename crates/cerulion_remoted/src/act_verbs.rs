@@ -436,7 +436,17 @@ fn format_rate_clause(rate_hz: Option<f64>) -> String {
             let formatted = if rate.fract() == 0.0 && rate.abs() < 1e15 {
                 format!("{rate:.0}")
             } else {
-                trim_decimal(format!("{rate:.6}"))
+                let fixed = trim_decimal(format!("{rate:.6}"));
+                // A small valid rate such as 0.0000001 rounds to 0 at six decimals.
+                if fixed
+                    .trim_start_matches('-')
+                    .chars()
+                    .all(|c| c == '0' || c == '.')
+                {
+                    format!("{rate}")
+                } else {
+                    fixed
+                }
             };
             format!("at {formatted} Hz")
         }
@@ -621,6 +631,13 @@ enum SendGateOutcome {
     LeaseRequired,
 }
 
+/// Result of [`send_unless_blocked_or_defer`].
+enum GateStep {
+    Done(SendGateOutcome),
+    /// The gate checks passed, but `proceed` asked not to send yet.
+    Deferred,
+}
+
 /// Run `send` while holding `lease`'s lock, if under that lock its e-stop
 /// latch reads clear, no engage is counted, and the caller is permitted under
 /// the live control lease at `lease.mono_now_ns()` (re-checking active holder
@@ -632,44 +649,109 @@ fn send_unless_blocked(
     admitted_token: Option<u64>,
     send: &mut dyn FnMut(),
 ) -> SendGateOutcome {
+    match send_unless_blocked_or_defer(lease, caller_id, admitted_token, &mut || true, send) {
+        GateStep::Done(outcome) => outcome,
+        GateStep::Deferred => unreachable!("proceed always returns true here"),
+    }
+}
+
+/// [`send_unless_blocked`], except that once the checks pass, `proceed` runs
+/// while the lease lock is still held. When `proceed` returns false, `send`
+/// does not run, and the result is [`GateStep::Deferred`].
+fn send_unless_blocked_or_defer(
+    lease: &EstopLease,
+    caller_id: Option<&str>,
+    admitted_token: Option<u64>,
+    proceed: &mut dyn FnMut() -> bool,
+    send: &mut dyn FnMut(),
+) -> GateStep {
     match lease.lock() {
         Ok(mut latch) => {
             if !matches!(latch.estop(), EstopState::Clear) || lease.engage_pending() {
-                return SendGateOutcome::Estop;
+                return GateStep::Done(SendGateOutcome::Estop);
             }
             let mono_now = lease.mono_now_ns();
             let _ = latch.poll_deadman(mono_now);
             match admitted_token {
                 Some(token) => {
                     let Some(session) = caller_id else {
-                        return SendGateOutcome::LeaseLost;
+                        return GateStep::Done(SendGateOutcome::LeaseLost);
                     };
                     if latch
                         .validate_fencing_token(session, token, mono_now)
                         .is_err()
                     {
-                        return SendGateOutcome::LeaseLost;
+                        return GateStep::Done(SendGateOutcome::LeaseLost);
                     }
                 }
                 None => match latch.active_holder(mono_now) {
                     Some(holder) if caller_id != Some(holder.session.as_str()) => {
-                        return SendGateOutcome::LeaseHeld {
+                        return GateStep::Done(SendGateOutcome::LeaseHeld {
                             held_by: holder.session.clone(),
                             role: holder.role.as_str(),
                             fencing_token: holder.fencing_token,
-                        };
+                        });
                     }
                     None if lease.require_lease() => {
-                        return SendGateOutcome::LeaseRequired;
+                        return GateStep::Done(SendGateOutcome::LeaseRequired);
                     }
                     Some(_) | None => {}
                 },
             }
+            if !proceed() {
+                return GateStep::Deferred;
+            }
             send();
-            SendGateOutcome::Sent
+            GateStep::Done(SendGateOutcome::Sent)
         }
-        Err(_) => SendGateOutcome::Estop,
+        Err(_) => GateStep::Done(SendGateOutcome::Estop),
     }
+}
+
+/// Runs the client liveness probe for an aged request, then sends through the
+/// send gate. The age is read under the lease lock, after the gate has waited
+/// for it, so time spent blocked on the lock counts. When the request is aged,
+/// nothing is sent yet and the lock is released before the probe runs. The gate
+/// is then taken again, and its e-stop and lease checks run again before the
+/// send. The probe runs at most once per request.
+#[allow(clippy::too_many_arguments)]
+fn send_after_liveness_check(
+    lease: &EstopLease,
+    caller_id: Option<&str>,
+    admitted_token: Option<u64>,
+    probe: Option<&cerud::verbs::ClientLivenessProbe>,
+    request_received_at: Instant,
+    checked: &mut bool,
+    running: &AtomicBool,
+    send: &mut dyn FnMut(),
+) -> Result<SendGateOutcome, LivenessProbeOutcome> {
+    let Some(probe) = probe else {
+        return Ok(send_unless_blocked(lease, caller_id, admitted_token, send));
+    };
+    if !*checked {
+        let mut aged = false;
+        let step = send_unless_blocked_or_defer(
+            lease,
+            caller_id,
+            admitted_token,
+            &mut || {
+                aged = Instant::now().saturating_duration_since(request_received_at)
+                    > CLIENT_LIVENESS_AGE_THRESHOLD;
+                !aged
+            },
+            send,
+        );
+        *checked = true;
+        match step {
+            GateStep::Done(outcome) => return Ok(outcome),
+            GateStep::Deferred => {}
+        }
+        match probe(running, CLIENT_LIVENESS_PROBE_TIMEOUT) {
+            LivenessProbeOutcome::Alive => {}
+            other => return Err(other),
+        }
+    }
+    Ok(send_unless_blocked(lease, caller_id, admitted_token, send))
 }
 
 #[cfg(test)]
@@ -1042,32 +1124,6 @@ impl TopicPublishVerb {
                                 send_stop = Some(Stop::ConnectionClosed);
                                 return;
                             }
-                            if !liveness_checked {
-                                liveness_checked = true;
-                                if let Some(probe) = liveness_probe {
-                                    if request_received_at.elapsed() > CLIENT_LIVENESS_AGE_THRESHOLD
-                                    {
-                                        match probe(running, CLIENT_LIVENESS_PROBE_TIMEOUT) {
-                                            LivenessProbeOutcome::Alive => {}
-                                            LivenessProbeOutcome::Interrupted => {
-                                                running.store(
-                                                    false,
-                                                    std::sync::atomic::Ordering::Relaxed,
-                                                );
-                                                return;
-                                            }
-                                            LivenessProbeOutcome::Unconfirmed => {
-                                                running.store(
-                                                    false,
-                                                    std::sync::atomic::Ordering::Relaxed,
-                                                );
-                                                send_stop = Some(Stop::ClientUnconfirmed);
-                                                return;
-                                            }
-                                        }
-                                    }
-                                }
-                            }
                             #[cfg(test)]
                             if first_send_at.get().is_none() {
                                 self.cutoff_clock.advance(self.cutoff_before_first);
@@ -1090,12 +1146,33 @@ impl TopicPublishVerb {
                                 }
                                 send();
                             };
-                            match send_unless_blocked(
+                            let gate = match send_after_liveness_check(
                                 &self.lease,
                                 caller_id,
                                 admitted_token,
+                                liveness_probe,
+                                request_received_at,
+                                &mut liveness_checked,
+                                running,
                                 &mut send_marked,
                             ) {
+                                Ok(gate) => gate,
+                                Err(LivenessProbeOutcome::Interrupted) => {
+                                    running.store(false, std::sync::atomic::Ordering::Relaxed);
+                                    return;
+                                }
+                                Err(LivenessProbeOutcome::Alive) => {
+                                    unreachable!(
+                                        "an alive probe returns Ok from the liveness check"
+                                    )
+                                }
+                                Err(LivenessProbeOutcome::Unconfirmed) => {
+                                    running.store(false, std::sync::atomic::Ordering::Relaxed);
+                                    send_stop = Some(Stop::ClientUnconfirmed);
+                                    return;
+                                }
+                            };
+                            match gate {
                                 SendGateOutcome::Sent => {
                                     sent_count += 1;
                                     if sent_count >= times {
@@ -1179,32 +1256,6 @@ impl TopicPublishVerb {
                                 send_stop = Some(Stop::ConnectionClosed);
                                 return;
                             }
-                            if !liveness_checked {
-                                liveness_checked = true;
-                                if let Some(probe) = liveness_probe {
-                                    if request_received_at.elapsed() > CLIENT_LIVENESS_AGE_THRESHOLD
-                                    {
-                                        match probe(running, CLIENT_LIVENESS_PROBE_TIMEOUT) {
-                                            LivenessProbeOutcome::Alive => {}
-                                            LivenessProbeOutcome::Interrupted => {
-                                                running.store(
-                                                    false,
-                                                    std::sync::atomic::Ordering::Relaxed,
-                                                );
-                                                return;
-                                            }
-                                            LivenessProbeOutcome::Unconfirmed => {
-                                                running.store(
-                                                    false,
-                                                    std::sync::atomic::Ordering::Relaxed,
-                                                );
-                                                send_stop = Some(Stop::ClientUnconfirmed);
-                                                return;
-                                            }
-                                        }
-                                    }
-                                }
-                            }
                             #[cfg(test)]
                             if first_send_at.get().is_none() {
                                 self.cutoff_clock.advance(self.cutoff_before_first);
@@ -1225,12 +1276,33 @@ impl TopicPublishVerb {
                                 }
                                 send();
                             };
-                            match send_unless_blocked(
+                            let gate = match send_after_liveness_check(
                                 &self.lease,
                                 caller_id,
                                 admitted_token,
+                                liveness_probe,
+                                request_received_at,
+                                &mut liveness_checked,
+                                running,
                                 &mut send_marked,
                             ) {
+                                Ok(gate) => gate,
+                                Err(LivenessProbeOutcome::Interrupted) => {
+                                    running.store(false, std::sync::atomic::Ordering::Relaxed);
+                                    return;
+                                }
+                                Err(LivenessProbeOutcome::Alive) => {
+                                    unreachable!(
+                                        "an alive probe returns Ok from the liveness check"
+                                    )
+                                }
+                                Err(LivenessProbeOutcome::Unconfirmed) => {
+                                    running.store(false, std::sync::atomic::Ordering::Relaxed);
+                                    send_stop = Some(Stop::ClientUnconfirmed);
+                                    return;
+                                }
+                            };
+                            match gate {
                                 SendGateOutcome::Sent => {
                                     sent_count += 1;
                                     if sent_count >= times {
@@ -3805,7 +3877,10 @@ mod tests {
                 calls_c.fetch_add(1, Ordering::Relaxed);
                 LivenessProbeOutcome::Alive
             })),
-            request_read_at: Some(Instant::now()),
+            // Stamped 1 hour ahead, so the request stays fresh however long the
+            // runner takes to reach the first send. The age uses a saturating
+            // subtraction, so a read time in the future counts as 0.
+            request_read_at: Some(Instant::now() + Duration::from_secs(3600)),
         };
         let verb = TopicPublishVerb::new(lease()).with_transport(Arc::clone(&manager));
         let out = verb
@@ -3954,6 +4029,83 @@ mod tests {
             .expect("embedded single-shot must never run liveness probe");
         assert_eq!(out["frames"], 1);
         assert_eq!(calls.load(Ordering::Relaxed), 0);
+    }
+
+    #[test]
+    fn fresh_request_blocked_on_the_lease_lock_past_100ms_probes_without_holding_it() {
+        let manager =
+            cerulion_core::TransportManager::init(cerulion_core::TransportConfig::default())
+                .expect("init transport manager");
+        let caller = CallerIdentity::verified("desk-probe-gate");
+
+        // Injected transport and process transport both go through the send gate.
+        for injected in [true, false] {
+            let gate_lease = lease();
+            let calls = Arc::new(std::sync::atomic::AtomicUsize::new(0));
+            let lock_free = Arc::new(AtomicBool::new(false));
+            let calls_c = Arc::clone(&calls);
+            let lock_free_c = Arc::clone(&lock_free);
+            let probe_lease = gate_lease.clone();
+            let ctx = ExecutionContext {
+                cancel: None,
+                liveness_probe: Some(Arc::new(move |_, _| {
+                    calls_c.fetch_add(1, Ordering::Relaxed);
+                    // The probe must run without the lease lock held.
+                    if let Ok(guard) = probe_lease.try_lock() {
+                        lock_free_c.store(true, Ordering::Relaxed);
+                        drop(guard);
+                    }
+                    LivenessProbeOutcome::Alive
+                })),
+                // Fresh when the request starts. The gate holds it past 100 ms.
+                request_read_at: Some(Instant::now()),
+            };
+            let verb = if injected {
+                TopicPublishVerb::new(gate_lease.clone()).with_transport(Arc::clone(&manager))
+            } else {
+                TopicPublishVerb::new(gate_lease.clone())
+            };
+            let topic = format!("/probe_gate_blocked_{injected}_{}", std::process::id());
+            let held = gate_lease.lock().unwrap();
+            let publish = std::thread::spawn({
+                let caller = caller.clone();
+                move || {
+                    verb.execute_with_context(
+                        &caller,
+                        &json!({
+                            "topic": topic,
+                            "type": "std_msgs/String",
+                            "message": {"data": "held"},
+                            "times": 1,
+                            "wait_subscribers_s": 0.0,
+                        }),
+                        &ctx,
+                    )
+                }
+            });
+            // Hold the lease lock for longer than the 100 ms liveness age.
+            std::thread::sleep(Duration::from_millis(250));
+            assert_eq!(
+                calls.load(Ordering::Relaxed),
+                0,
+                "injected={injected}: the probe ran while the lease lock was held"
+            );
+            drop(held);
+            let out = publish
+                .join()
+                .unwrap()
+                .expect("an alive probe lets the publish through");
+            assert_eq!(out["frames"], 1, "injected={injected}");
+            assert_eq!(
+                calls.load(Ordering::Relaxed),
+                1,
+                "injected={injected}: a request that waited past 100 ms on the lease lock must probe"
+            );
+            assert!(
+                lock_free.load(Ordering::Relaxed),
+                "injected={injected}: the probe held the lease lock"
+            );
+        }
     }
 
     #[test]
