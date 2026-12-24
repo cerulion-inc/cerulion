@@ -11,7 +11,7 @@
 
 #![cfg(unix)]
 
-use std::collections::BTreeMap;
+use std::collections::{BTreeMap, VecDeque};
 use std::io::{BufRead, BufReader, Write};
 use std::os::unix::net::UnixStream;
 use std::path::{Path, PathBuf};
@@ -44,6 +44,7 @@ const BOUND: Duration = Duration::from_secs(15);
 /// `(robot, topic)` with a different hash.
 struct StrictNetdPlane {
     catalogs: Vec<CatalogReply>,
+    catalog_sequence: Mutex<VecDeque<Vec<CatalogReply>>>,
     schemas: Mutex<BTreeMap<String, Vec<SchemaReply>>>,
     catalog_error: Option<String>,
     active: Mutex<BTreeMap<(String, String), (u64, usize)>>,
@@ -54,11 +55,17 @@ impl StrictNetdPlane {
     fn new(catalogs: Vec<CatalogReply>, schemas: BTreeMap<String, Vec<SchemaReply>>) -> Self {
         Self {
             catalogs,
+            catalog_sequence: Mutex::new(VecDeque::new()),
             schemas: Mutex::new(schemas),
             catalog_error: None,
             active: Mutex::new(BTreeMap::new()),
             demand_log: Mutex::new(Vec::new()),
         }
+    }
+
+    fn with_catalog_sequence(mut self, seq: Vec<Vec<CatalogReply>>) -> Self {
+        self.catalog_sequence = Mutex::new(seq.into());
+        self
     }
 
     fn with_catalog_error(mut self, err: impl Into<String>) -> Self {
@@ -114,8 +121,9 @@ impl DemandPlane for StrictNetdPlane {
         if let Some(err) = &self.catalog_error {
             return Err(err.clone());
         }
-        Ok(self
-            .catalogs
+        let next = self.catalog_sequence.lock().unwrap().pop_front();
+        let source = next.as_deref().unwrap_or(&self.catalogs);
+        Ok(source
             .iter()
             .filter(|c| c.robot == robot)
             .cloned()
@@ -946,20 +954,55 @@ fn finding1_daemon_invalidates_recipe3_after_nested_or_builtin_conflict_and_keep
     }
     wait_for_imu_sample(&mut client, &local_channel, 9.81);
 
-    // 2. Seed Info v1 + Track, then re-offer comment-only variant: Track and Imu stay decodable.
+    // 2. Seed Info v1 + Track, attach Track and verify it decodes before and after
+    // the comment-only Info re-offer (as well as Imu).
+    let track_r3 = w_v1.recipe3_hash_for("my_msgs/Track").unwrap();
+    let mut track_pub = manager
+        .create_publisher("/local/track_comment_reoffer", slice, 8)
+        .expect("track pub");
     let s1 = client.request(json!({
         "id": 3,
         "method": "schemas",
         "docs": [info_v1, track],
     }));
     assert_eq!(s1["ok"], json!(true), "s1: {s1}");
+    let att_track = client.request(json!({
+        "id": 31,
+        "method": "attach",
+        "topic": "/local/track_comment_reoffer",
+    }));
+    assert_eq!(att_track["ok"], json!(true), "attach track: {att_track}");
+    let before_track = publish_and_wait(
+        &mut track_pub,
+        &mut client,
+        "/local/track_comment_reoffer",
+        &track_frame(track_r3, 11, 2.5, 1),
+        1,
+    );
+    assert_eq!(
+        before_track["fields"]["id"],
+        json!(11),
+        "Track before comment-only re-offer must decode: {before_track}"
+    );
     let s2 = client.request(json!({
         "id": 4,
         "method": "schemas",
         "docs": [info_v1_comment],
     }));
     assert_eq!(s2["ok"], json!(true), "s2: {s2}");
-    // Verify a value STILL decodes after the comment-only re-offer.
+    let after_track = publish_and_wait(
+        &mut track_pub,
+        &mut client,
+        "/local/track_comment_reoffer",
+        &track_frame(track_r3, 22, 3.5, 2),
+        2,
+    );
+    assert_eq!(
+        after_track["fields"]["id"],
+        json!(22),
+        "Track after comment-only re-offer must still decode: {after_track}"
+    );
+    // Verify Imu STILL decodes after the comment-only re-offer.
     for seq in 50u32..53 {
         raw_pub
             .publish_raw(&imu_frame_seq(imu_r3, 8.88, seq))
@@ -1445,7 +1488,9 @@ fn item1_recipe4_replaced_definition_marks_old_stream_undecodable_and_recovers()
     let rep = client.request(json!({ "id": 3, "method": "schemas", "docs": [v2] }));
     assert_eq!(rep["ok"], json!(true), "replace: {rep}");
 
-    // Publish more v1 frames: they must now be marked undecodable and clear schema.
+    // Publish more v1 frames: they must now be marked undecodable, clear schema,
+    // and sample with null fields (never decoding under the old v1 layout).
+    let _ = client.request(json!({ "id": 39, "method": "sample", "topic": topic, "n": 10 }));
     for seq in 50u32..54 {
         pub_m.publish_raw(&make_v1_frame(2.5, seq)).expect("pub");
         std::thread::sleep(Duration::from_millis(20));
@@ -1467,6 +1512,12 @@ fn item1_recipe4_replaced_definition_marks_old_stream_undecodable_and_recovers()
         );
         std::thread::sleep(Duration::from_millis(20));
     }
+    let post_replace_row =
+        publish_and_wait(&mut pub_m, &mut client, topic, &make_v1_frame(2.5, 55), 55);
+    assert!(
+        post_replace_row["fields"].is_null(),
+        "post-replace v1 frame must not decode with old v1 fields: {post_replace_row}"
+    );
 
     // Re-seed v1: a later walker that resolves it again must clear `undecodable`.
     let restore = client.request(json!({ "id": 5, "method": "schemas", "docs": [v1] }));
@@ -2323,14 +2374,19 @@ fn arrivals_keep_counting_and_render_drops_are_counted_while_a_walker_swap_is_de
     }
     assert!(filled > 0, "worker queue took no filler");
 
-    // A new definition queues a walker swap for the worker; the full queue
-    // makes the poll loop retain it.
+    // A new definition of my_msgs/Info changes my_msgs/Track's recipe-4 hash and
+    // queues a walker swap for the worker; the full queue makes the poll loop retain it.
+    let viewer_v2 = VizWalker::with_store_and_docs(&[], &track_docs(true));
+    let track_v2_r4 = viewer_v2.schema_hash_for("my_msgs/Track").unwrap();
+    assert_ne!(
+        track_v2_r4, track_r4,
+        "queued schema change must alter Track's recipe-4 hash"
+    );
     let s = client.request(json!({
         "id": 2,
         "method": "schemas",
         "docs": [
-            {"qualified": "other_msgs/Note", "encoding": "msg", "text": "int32 n\n", "deps": []},
-            {"qualified": "my_msgs/Info", "encoding": "msg", "text": "string tag\nfloat64 x\n", "deps": []},
+            {"qualified": "my_msgs/Info", "encoding": "msg", "text": "string tag\nfloat64 x\nfloat64 extra\n", "deps": []},
             {"qualified": "my_msgs/Track", "encoding": "msg", "text": "my_msgs/Info info\nint32 id\n", "deps": ["my_msgs/Info"]},
         ],
     }));
@@ -2370,16 +2426,36 @@ fn arrivals_keep_counting_and_render_drops_are_counted_while_a_walker_swap_is_de
         "render batches dropped while a walker swap was deferred are not counted: {status}"
     );
 
-    // Once the worker drains, the swap lands first and later frames follow.
+    // Once the worker drains, the swap lands first and a post-release frame using
+    // the new Track v2 layout decodes with the added field.
     drop(park);
-    let row = publish_and_wait(
-        &mut publisher,
-        &mut client,
-        "/s/track",
-        &track_frame(track_r4, 8, 1.5, 4),
-        4,
-    );
+    let mut v2_payload = vec![0u8; 36];
+    v2_payload[0..4].copy_from_slice(&8i32.to_le_bytes());
+    v2_payload[4..8].copy_from_slice(&12u32.to_le_bytes());
+    v2_payload[8..12].copy_from_slice(&24u32.to_le_bytes());
+    v2_payload[12..20].copy_from_slice(&1.5f64.to_le_bytes());
+    v2_payload[20..28].copy_from_slice(&9.25f64.to_le_bytes());
+    v2_payload[28..32].copy_from_slice(&24u32.to_le_bytes());
+    v2_payload[32..36].copy_from_slice(&0u32.to_le_bytes());
+    let mut v2_frame = vec![0u8; WireHeader::SIZE];
+    WireHeader {
+        schema_hash: track_v2_r4,
+        total_size: (WireHeader::SIZE + v2_payload.len()) as u32,
+        offset_table_offset: (WireHeader::SIZE + 4) as u32,
+        offset_table_count: 1,
+        sequence: 4,
+        timestamp_ns: 10_000,
+        step_tag: StepTag::UNTAGGED,
+    }
+    .write_to_buf(&mut v2_frame);
+    v2_frame.extend_from_slice(&v2_payload);
+    let row = publish_and_wait(&mut publisher, &mut client, "/s/track", &v2_frame, 4);
     assert_eq!(row["fields"]["id"], json!(8), "row after release: {row}");
+    assert_eq!(
+        row["fields"]["info"]["extra"],
+        json!(9.25),
+        "post-release frame must decode under swapped Track v2 walker: {row}"
+    );
     drop(client);
     daemon.shutdown();
 }
@@ -2460,6 +2536,179 @@ fn withheld_tap_keeps_large_recipe4_sample_rows_and_withholds_large_recipe3_fram
             .as_array()
             .is_some_and(|rows| rows.iter().any(|r| r["seq"].as_u64() == Some(1))),
         "a large withheld recipe-3 frame was sampled: {resp}"
+    );
+    drop(client);
+    daemon.shutdown();
+}
+
+/// Finding 1: a local mirror attach must reuse a single catalog lookup for both
+/// recipe selection and definition verification. If the robot's catalog changes
+/// from recipe 3 to recipe 4 between two lookups while its served definition
+/// mismatches, a second lookup would skip verification and still return Decode.
+#[test]
+fn local_mirror_attach_reuses_single_catalog_lookup_when_recipe_changes() {
+    let dir = unique_dir("r3_mirror_single_cat");
+    let viewer = VizWalker::with_store_and_docs(&[], &track_docs(false));
+    let track_r3 = viewer.recipe3_hash_for("my_msgs/Track").unwrap();
+    let track_r4 = viewer.schema_hash_for("my_msgs/Track").unwrap();
+    let mut schemas = BTreeMap::new();
+    schemas.insert(
+        "my_msgs/Track".to_string(),
+        vec![SchemaReply::found(
+            "bot210",
+            "my_msgs/Track",
+            track_docs(true),
+        )],
+    );
+    let plane = Arc::new(
+        StrictNetdPlane::new(
+            vec![catalog_reply(
+                "bot210",
+                "/m/track",
+                "my_msgs/Track",
+                Some(track_r4),
+            )],
+            schemas,
+        )
+        .with_catalog_sequence(vec![
+            vec![catalog_reply(
+                "bot210",
+                "/m/track",
+                "my_msgs/Track",
+                Some(track_r3),
+            )],
+            vec![catalog_reply(
+                "bot210",
+                "/m/track",
+                "my_msgs/Track",
+                Some(track_r4),
+            )],
+        ]),
+    );
+    let manager = network_manager("r3_mirror_single_cat");
+    let slice = MaxSliceLen::try_new(16 * 1024).unwrap();
+    let _publisher = manager.create_publisher("/m/track", slice, 8).expect("pub");
+    assert!(manager
+        .register_mirror_provenance("/m/track", "bot210")
+        .expect("register mirror provenance"));
+    let (sock, mut daemon) =
+        spawn_daemon(&dir.0, "viz1", Arc::clone(&manager), viewer, plane.clone());
+    let mut client = Client::connect(&sock);
+    let att = client.request(json!({"id": 1, "method": "attach", "topic": "/m/track"}));
+    assert_eq!(
+        att["ok"],
+        json!(false),
+        "mirror attach must refuse mismatched recipe-3 definition from the single catalog lookup, not skip verification on a second lookup: {att}"
+    );
+    drop(client);
+    daemon.shutdown();
+}
+
+/// Finding 2: if a concurrent seed queues a conflict walker after the poll loop
+/// has already taken `pending_worker_swap` (so `swap_deferred` was false), the
+/// poll loop must still defer sending render batches until that queued swap has
+/// been delivered to the worker.
+#[test]
+fn concurrent_seed_after_swap_take_defers_render_batch_until_swap_lands() {
+    let dir = unique_dir("r3_concurrent_seed_race");
+    let viewer = VizWalker::with_store_and_docs(&[], &track_docs(false));
+    let track_r3 = viewer.recipe3_hash_for("my_msgs/Track").unwrap();
+    let mut schemas = BTreeMap::new();
+    schemas.insert(
+        "my_msgs/Track".to_string(),
+        vec![SchemaReply::found(
+            "bot210",
+            "my_msgs/Track",
+            track_docs(false),
+        )],
+    );
+    let plane = Arc::new(StrictNetdPlane::new(
+        vec![catalog_reply(
+            "bot210",
+            "/robot/track",
+            "my_msgs/Track",
+            Some(track_r3),
+        )],
+        schemas,
+    ));
+    let manager = network_manager("r3_concurrent_seed_race");
+    let local_channel = plane.local_channel("bot210", "/robot/track").unwrap();
+    let slice = MaxSliceLen::try_new(16 * 1024).unwrap();
+    let mut publisher = manager
+        .create_publisher(&local_channel, slice, 8)
+        .expect("pub");
+    let (sock, mut daemon) =
+        spawn_daemon(&dir.0, "viz1", Arc::clone(&manager), viewer, plane.clone());
+    let mut client = Client::connect(&sock);
+    let att = client.request(json!({
+        "id": 1,
+        "method": "attach",
+        "topic": "/robot/track",
+        "robot": "bot210",
+    }));
+    assert_eq!(att["ok"], json!(true), "initial attach: {att}");
+    let r0 = publish_and_wait(
+        &mut publisher,
+        &mut client,
+        &local_channel,
+        &track_frame(track_r3, 1, 1.5, 1),
+        1,
+    );
+    assert_eq!(r0["fields"]["id"], json!(1), "initial frame: {r0}");
+
+    // Pause the poll loop right after it takes `pending_worker_swap` (which is None).
+    let hold = daemon.hold_poll_after_swap_take_for_test();
+    assert!(
+        hold.wait_parked(1, BOUND),
+        "poll loop did not reach post-swap-take gate"
+    );
+
+    // While paused, flip the robot's definition of my_msgs/Info and re-attach so
+    // the daemon records the conflict and queues a conflict walker swap.
+    plane.schemas.lock().unwrap().insert(
+        "my_msgs/Track".to_string(),
+        vec![SchemaReply::found(
+            "bot210",
+            "my_msgs/Track",
+            track_docs(true),
+        )],
+    );
+    let reatt = client.request(json!({
+        "id": 2,
+        "method": "attach",
+        "topic": "/robot/track",
+        "robot": "bot210",
+    }));
+    assert_eq!(
+        reatt["ok"],
+        json!(false),
+        "conflict re-attach must refuse: {reatt}"
+    );
+
+    let status_before = client.request(json!({"id": 3, "method": "status"}));
+    let dropped_before = status_before["worker"]["dropped_frames"].as_u64().unwrap();
+    let absorbed_before = status_before["worker"]["absorbed_batches"]
+        .as_u64()
+        .unwrap();
+
+    // Publish a conflicting recipe-3 frame while the poll loop is still on the
+    // pre-swap pass (where `swap_deferred` was false).
+    publish_seq(&mut publisher, &track_frame(track_r3, 2, 1.5, 2));
+
+    // Release the poll loop and let that pass finish + the next pass apply the swap.
+    drop(hold);
+    spin_poll_passes(&daemon, 3);
+
+    let status_after = client.request(json!({"id": 4, "method": "status"}));
+    let dropped_after = status_after["worker"]["dropped_frames"].as_u64().unwrap();
+    let absorbed_after = status_after["worker"]["absorbed_batches"].as_u64().unwrap();
+    assert!(
+        dropped_after > dropped_before,
+        "batch drained after a concurrent seed queued a conflict swap must be dropped, not sent to the worker's old walker: before={status_before} after={status_after}"
+    );
+    assert_eq!(
+        absorbed_after, absorbed_before,
+        "worker must not absorb a batch ahead of the concurrently queued conflict swap: before={status_before} after={status_after}"
     );
     drop(client);
     daemon.shutdown();

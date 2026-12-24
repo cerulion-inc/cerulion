@@ -34,9 +34,18 @@ use native_ros2_messages::std_msgs::{
 };
 use native_ros2_messages::tf2_msgs::{TFMessage, TFMessageSnapshot};
 
-/// `sensor_msgs/Imu` hash recorded from a real Cerulion 2.1.0 (recipe 3)
-/// publisher, written as a literal rather than computed by the code under test.
+/// Built-in schema hashes recorded from a real Cerulion 2.1.0 (recipe 3)
+/// release binary (`cerulion-netd` `serving_schema_snapshot`), written as
+/// literals rather than computed by the code under test.
 const RECORDED_IMU_RECIPE_3: u64 = 0xA993_49E4_F040_BA93;
+const RECORDED_POINT_CLOUD2_RECIPE_3: u64 = 0x997E_4749_A226_4DA9;
+const RECORDED_IMAGE_RECIPE_3: u64 = 0xBD08_DAFC_ECCF_A89E;
+const RECORDED_LASER_SCAN_RECIPE_3: u64 = 0x64CC_8631_DC24_946B;
+const RECORDED_ODOMETRY_RECIPE_3: u64 = 0x697E_F87E_3EAD_41A1;
+const RECORDED_TF_MESSAGE_RECIPE_3: u64 = 0x71C1_904E_C5CC_AA37;
+const RECORDED_INT32_RECIPE_3: u64 = 0x6606_77E3_DCCA_3337;
+const RECORDED_STRING_RECIPE_3: u64 = 0xC3D3_C3AB_405F_5F49;
+const RECORDED_POSE_RECIPE_3: u64 = 0x8DB0_61F3_F9BA_FF7D;
 
 fn frame_with_hash<M: ShmMessage>(hash: u64, fill: impl FnOnce(&mut M::Writer<'_>)) -> Vec<u8> {
     let cap = MaxPayloadCapacity::try_new(64 * 1024).expect("cap");
@@ -144,7 +153,8 @@ fn decodes_all_nine_builtin_types_from_both_recipe3_and_recipe4_with_exact_field
     // 1. sensor_msgs/Imu (recipe 3 != recipe 4)
     {
         let r4 = walker.schema_hash_for("sensor_msgs/Imu").unwrap();
-        let r3 = walker.recipe3_hash_for("sensor_msgs/Imu").unwrap();
+        let r3 = RECORDED_IMU_RECIPE_3;
+        assert_eq!(walker.recipe3_hash_for("sensor_msgs/Imu"), Some(r3));
         assert_ne!(r3, r4, "Imu must differ between recipe 3 and recipe 4");
         let snap = ImuSnapshot {
             header: header_bytes(12, "imu_link"),
@@ -185,7 +195,8 @@ fn decodes_all_nine_builtin_types_from_both_recipe3_and_recipe4_with_exact_field
     // 2. sensor_msgs/PointCloud2 (recipe 3 != recipe 4)
     {
         let r4 = walker.schema_hash_for("sensor_msgs/PointCloud2").unwrap();
-        let r3 = walker.recipe3_hash_for("sensor_msgs/PointCloud2").unwrap();
+        let r3 = RECORDED_POINT_CLOUD2_RECIPE_3;
+        assert_eq!(walker.recipe3_hash_for("sensor_msgs/PointCloud2"), Some(r3));
         assert_ne!(r3, r4);
         let snap = PointCloud2Snapshot {
             header: header_bytes(3, "lidar"),
@@ -213,7 +224,8 @@ fn decodes_all_nine_builtin_types_from_both_recipe3_and_recipe4_with_exact_field
     // 3. sensor_msgs/Image (recipe 3 != recipe 4)
     {
         let r4 = walker.schema_hash_for("sensor_msgs/Image").unwrap();
-        let r3 = walker.recipe3_hash_for("sensor_msgs/Image").unwrap();
+        let r3 = RECORDED_IMAGE_RECIPE_3;
+        assert_eq!(walker.recipe3_hash_for("sensor_msgs/Image"), Some(r3));
         assert_ne!(r3, r4);
         let snap = ImageSnapshot {
             header: header_bytes(7, "cam0"),
@@ -242,7 +254,8 @@ fn decodes_all_nine_builtin_types_from_both_recipe3_and_recipe4_with_exact_field
     // 4. sensor_msgs/LaserScan (recipe 3 != recipe 4)
     {
         let r4 = walker.schema_hash_for("sensor_msgs/LaserScan").unwrap();
-        let r3 = walker.recipe3_hash_for("sensor_msgs/LaserScan").unwrap();
+        let r3 = RECORDED_LASER_SCAN_RECIPE_3;
+        assert_eq!(walker.recipe3_hash_for("sensor_msgs/LaserScan"), Some(r3));
         assert_ne!(r3, r4);
         let snap = LaserScanSnapshot {
             header: header_bytes(9, "laser"),
@@ -268,7 +281,8 @@ fn decodes_all_nine_builtin_types_from_both_recipe3_and_recipe4_with_exact_field
     // 5. nav_msgs/Odometry (recipe 3 != recipe 4)
     {
         let r4 = walker.schema_hash_for("nav_msgs/Odometry").unwrap();
-        let r3 = walker.recipe3_hash_for("nav_msgs/Odometry").unwrap();
+        let r3 = RECORDED_ODOMETRY_RECIPE_3;
+        assert_eq!(walker.recipe3_hash_for("nav_msgs/Odometry"), Some(r3));
         assert_ne!(r3, r4);
         let snap = OdometrySnapshot {
             header: header_bytes(15, "odom"),
@@ -307,7 +321,8 @@ fn decodes_all_nine_builtin_types_from_both_recipe3_and_recipe4_with_exact_field
     // 6. tf2_msgs/TFMessage (recipe 3 != recipe 4): both walker and TF extractor
     {
         let r4 = walker.schema_hash_for("tf2_msgs/TFMessage").unwrap();
-        let r3 = walker.recipe3_hash_for("tf2_msgs/TFMessage").unwrap();
+        let r3 = RECORDED_TF_MESSAGE_RECIPE_3;
+        assert_eq!(walker.recipe3_hash_for("tf2_msgs/TFMessage"), Some(r3));
         assert_ne!(r3, r4);
         let tf_blob = go2_tf::encode_tf_transforms(&[go2_tf::TfTransform {
             stamp_sec: 20,
@@ -336,7 +351,8 @@ fn decodes_all_nine_builtin_types_from_both_recipe3_and_recipe4_with_exact_field
     // 7. std_msgs/Int32 (recipe 3 == recipe 4)
     {
         let r4 = walker.schema_hash_for("std_msgs/Int32").unwrap();
-        let r3 = walker.recipe3_hash_for("std_msgs/Int32").unwrap();
+        let r3 = RECORDED_INT32_RECIPE_3;
+        assert_eq!(walker.recipe3_hash_for("std_msgs/Int32"), Some(r3));
         assert_eq!(r3, r4);
         let snap = Int32Snapshot { data: 42 };
         let frame = frame_with_hash::<Int32>(r4, |w| w.write_from_snapshot(&snap));
@@ -347,7 +363,8 @@ fn decodes_all_nine_builtin_types_from_both_recipe3_and_recipe4_with_exact_field
     // 8. std_msgs/String (recipe 3 == recipe 4)
     {
         let r4 = walker.schema_hash_for("std_msgs/String").unwrap();
-        let r3 = walker.recipe3_hash_for("std_msgs/String").unwrap();
+        let r3 = RECORDED_STRING_RECIPE_3;
+        assert_eq!(walker.recipe3_hash_for("std_msgs/String"), Some(r3));
         assert_eq!(r3, r4);
         let snap = StringSnapshot {
             data: "hello".to_string(),
@@ -360,7 +377,8 @@ fn decodes_all_nine_builtin_types_from_both_recipe3_and_recipe4_with_exact_field
     // 9. geometry_msgs/Pose (recipe 3 == recipe 4)
     {
         let r4 = walker.schema_hash_for("geometry_msgs/Pose").unwrap();
-        let r3 = walker.recipe3_hash_for("geometry_msgs/Pose").unwrap();
+        let r3 = RECORDED_POSE_RECIPE_3;
+        assert_eq!(walker.recipe3_hash_for("geometry_msgs/Pose"), Some(r3));
         assert_eq!(r3, r4);
         let snap = PoseSnapshot {
             position: PointSnapshot {

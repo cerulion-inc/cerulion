@@ -1745,6 +1745,8 @@ struct Ctx {
     /// See [`RunningDaemon::hold_provenance_gather_for_test`].
     #[cfg(any(test, feature = "test-helpers"))]
     provenance_gate: Arc<GatherGate>,
+    #[cfg(any(test, feature = "test-helpers"))]
+    poll_after_swap_gate: Arc<GatherGate>,
     /// TEST-ONLY count of provenance gathers still to fail (`0` = off). See
     /// [`RunningDaemon::fail_next_provenance_gathers_for_test`].
     #[cfg(any(test, feature = "test-helpers"))]
@@ -2805,6 +2807,19 @@ impl Ctx {
             // (3): schema-less, so learn the type (and optional wire hash) from the robot's catalog.
             None => self.catalog_resolve_type(robot, topic)?,
         };
+        let resolved = self.resolve_remote_type_with_catalog(robot, name, catalog_hash)?;
+        Ok((resolved.name, resolved.hash))
+    }
+
+    /// Finish resolving a remote type using an already-fetched `(name, catalog_hash)`
+    /// from one catalog lookup, so callers never re-read the catalog and split
+    /// recipe selection from definition verification.
+    fn resolve_remote_type_with_catalog(
+        &self,
+        robot: &str,
+        name: String,
+        catalog_hash: Option<u64>,
+    ) -> Result<ResolvedRemoteType, AttachError> {
         // The type name is known (pinned-but-unknown, or catalog-resolved) but the
         // walker may not have it yet. If a CONCURRENT attach already seeded it since
         // the snapshot above, resolve locally; else fetch + seed.
@@ -2846,14 +2861,25 @@ impl Ctx {
         };
         let r3_hash = walker.recipe3_hash_for(&name);
         let excluded_r3_hash = walker.excluded_recipe3_hash_for(&name);
-        match select_remote_demand_hash(r4_hash, r3_hash, excluded_r3_hash, catalog_hash) {
-            SelectedDemandHash::Recipe4(hash) => Ok((name, hash)),
+        let selected = select_remote_demand_hash(r4_hash, r3_hash, excluded_r3_hash, catalog_hash);
+        match selected {
+            SelectedDemandHash::Recipe4(hash) => Ok(ResolvedRemoteType {
+                name,
+                hash,
+                r4_hash,
+                selected,
+            }),
             SelectedDemandHash::Recipe3(hash) => {
                 // Recipe 3 folds only fixed-size direct/fixed-array nested types.
                 // Compare the robot's definition closure against ours (including all
                 // nested types) before demanding or decoding a recipe-3 topic.
                 self.verify_remote_recipe3_definition(&walker, robot, &name, fetched_docs)?;
-                Ok((name, hash))
+                Ok(ResolvedRemoteType {
+                    name,
+                    hash,
+                    r4_hash,
+                    selected,
+                })
             }
             SelectedDemandHash::ConflictedRecipe3 => {
                 Err(AttachError::recipe3_definition_refusal(format!(
@@ -4395,36 +4421,32 @@ impl Ctx {
         if self.manager.network().is_none() {
             return LocalRecipe3Check::WithholdRecipe3;
         }
-        // Learn the robot's catalog hash for this topic. `resolve_remote_type`
-        // selects recipe 4 when the hash is missing, zero or matches neither
-        // recipe, and then does not compare definitions.
-        let catalog_hash = match self.catalog_resolve_type(&robot, topic) {
-            Ok((_, hash)) => hash,
+        // Read the robot's catalog ONCE and pass `(name, catalog_hash)` through,
+        // so recipe selection and definition verification always judge the same
+        // catalog entry.
+        let (name, catalog_hash) = match self.catalog_resolve_type(&robot, topic) {
+            Ok(entry) => entry,
             Err(_) => return LocalRecipe3Check::WithholdRecipe3,
         };
-        let (name, _) = match self.resolve_remote_type(topic, &robot, None) {
+        let resolved = match self.resolve_remote_type_with_catalog(&robot, name, catalog_hash) {
             Ok(resolved) => resolved,
             Err(err) if err.recipe3_definition_refusal => {
                 return LocalRecipe3Check::Refuse(err.message);
             }
             Err(_) => return LocalRecipe3Check::WithholdRecipe3,
         };
-        let walker = self.walker_snapshot();
-        let Some(r4_hash) = walker.schema_hash_for(&name) else {
-            return LocalRecipe3Check::WithholdRecipe3;
-        };
-        let selected = select_remote_demand_hash(
-            r4_hash,
-            walker.recipe3_hash_for(&name),
-            walker.excluded_recipe3_hash_for(&name),
-            catalog_hash,
-        );
-        let fell_back_to_recipe4 =
-            matches!(selected, SelectedDemandHash::Recipe4(_)) && catalog_hash != Some(r4_hash);
+        let fell_back_to_recipe4 = matches!(resolved.selected, SelectedDemandHash::Recipe4(_))
+            && catalog_hash != Some(resolved.r4_hash);
         if fell_back_to_recipe4 {
             // The robot may still be sending recipe-3 frames, so compare its
             // definitions before any recipe-3 frame is decoded.
-            return match self.verify_remote_recipe3_definition(&walker, &robot, &name, None) {
+            let walker = self.walker_snapshot();
+            return match self.verify_remote_recipe3_definition(
+                &walker,
+                &robot,
+                &resolved.name,
+                None,
+            ) {
                 Ok(()) => LocalRecipe3Check::Decode,
                 Err(err) if err.recipe3_definition_refusal => {
                     LocalRecipe3Check::Refuse(err.message)
@@ -8296,6 +8318,13 @@ fn maybe_warn_local_recipe3(
     );
 }
 
+struct ResolvedRemoteType {
+    name: String,
+    hash: u64,
+    r4_hash: u64,
+    selected: SelectedDemandHash,
+}
+
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 enum SelectedDemandHash {
     Recipe4(u64),
@@ -9743,6 +9772,8 @@ pub struct RunningDaemon {
     /// `poll_injected_work_ns` above.
     #[cfg(any(test, feature = "test-helpers"))]
     provenance_gate: Arc<GatherGate>,
+    #[cfg(any(test, feature = "test-helpers"))]
+    poll_after_swap_gate: Arc<GatherGate>,
     /// See [`Self::fail_next_provenance_gathers_for_test`].
     #[cfg(any(test, feature = "test-helpers"))]
     provenance_gather_faults: Arc<AtomicU64>,
@@ -10071,6 +10102,14 @@ impl RunningDaemon {
         self.provenance_gate.hold()
     }
 
+    /// Test seam: hold the poll loop right after it takes `pending_worker_swap`
+    /// and before it snapshots the walker, so a test can interleave a concurrent
+    /// seed deterministically.
+    #[cfg(any(test, feature = "test-helpers"))]
+    pub fn hold_poll_after_swap_take_for_test(&self) -> GatherHold {
+        self.poll_after_swap_gate.hold()
+    }
+
     /// Move the stored mirror-provenance snapshot's gather stamp `by` into the
     /// past, so it reads as older than [`PROVENANCE_CACHE_TTL`] without a sleep.
     ///
@@ -10209,6 +10248,8 @@ impl RunningDaemon {
         #[cfg(any(test, feature = "test-helpers"))]
         {
             self.provenance_gate.set_held(false);
+            #[cfg(any(test, feature = "test-helpers"))]
+            self.poll_after_swap_gate.set_held(false);
             self.local_runs_gate.set_held(false);
         }
         if let Some(h) = self.accept_handle.take() {
@@ -10421,6 +10462,8 @@ pub fn start_on_socket_with_viz_walker(
         #[cfg(any(test, feature = "test-helpers"))]
         provenance_gate: Arc::new(GatherGate::default()),
         #[cfg(any(test, feature = "test-helpers"))]
+        poll_after_swap_gate: Arc::new(GatherGate::default()),
+        #[cfg(any(test, feature = "test-helpers"))]
         provenance_gather_faults: Arc::new(AtomicU64::new(0)),
         poll_wake_waits: Arc::new(AtomicU64::new(0)),
         poll_wake_fires: Arc::new(AtomicU64::new(0)),
@@ -10572,6 +10615,8 @@ pub fn start_on_socket_with_viz_walker(
         provenance_gathers_failed: Arc::clone(&ctx.provenance_gathers_failed),
         #[cfg(any(test, feature = "test-helpers"))]
         provenance_gate: Arc::clone(&ctx.provenance_gate),
+        #[cfg(any(test, feature = "test-helpers"))]
+        poll_after_swap_gate: Arc::clone(&ctx.poll_after_swap_gate),
         #[cfg(any(test, feature = "test-helpers"))]
         provenance_gather_faults: Arc::clone(&ctx.provenance_gather_faults),
         #[cfg(any(test, feature = "test-helpers"))]
@@ -11059,6 +11104,8 @@ fn poll_loop(
                 swap_retry_latch.on_decoded();
             }
         }
+        #[cfg(any(test, feature = "test-helpers"))]
+        ctx.poll_after_swap_gate.pass();
         // Snapshot the resolution walker ONCE per poll (a read lock + Arc clone) so
         // the drain loop below sees a consistent schema set even if a seed swaps it
         // mid-poll.
@@ -11204,7 +11251,9 @@ fn poll_loop(
             // stale frames animate a new model bound to the reused route. The
             // detached keys ride the same message, in front of this pass's frames;
             // the ones a full queue refused are kept for the next pass.
-            if swap_deferred {
+            let swap_pending =
+                swap_deferred || ctx.seed.lock().unwrap().pending_worker_swap.is_some();
+            if swap_pending {
                 worker.count_dropped_tick(&input_frames);
             } else {
                 let offered: Vec<String> =
