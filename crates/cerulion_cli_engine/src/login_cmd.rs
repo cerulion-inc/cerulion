@@ -686,7 +686,12 @@ pub fn run_login_carrying(
                 Err(e) => {
                     cert_failure = Some(e);
                     if let Some(PendingLoginRotation::Rotated(rotation)) = pending_rotation.take() {
-                        if let Err(rollback_err) = rotation.rollback() {
+                        let rollback = match rotation.still_owns_pending_rotation() {
+                            Ok(true) => rotation.rollback(),
+                            Ok(false) => Ok(()),
+                            Err(e) => Err(e),
+                        };
+                        if let Err(rollback_err) = rollback {
                             rotation_rollback_failure = Some(rollback_err.to_string());
                         }
                     }
@@ -767,7 +772,12 @@ pub fn run_login_carrying(
                         if let Some(PendingLoginRotation::Rotated(rotation)) =
                             pending_rotation.take()
                         {
-                            if let Err(rollback_err) = rotation.rollback() {
+                            let rollback = match rotation.still_owns_pending_rotation() {
+                                Ok(true) => rotation.rollback(),
+                                Ok(false) => Ok(()),
+                                Err(e) => Err(e),
+                            };
+                            if let Err(rollback_err) = rollback {
                                 rotation_rollback_failure = Some(rollback_err.to_string());
                             }
                         }
@@ -796,7 +806,12 @@ pub fn run_login_carrying(
                         }
                     }
                     if let Some(PendingLoginRotation::Rotated(rotation)) = pending_rotation.take() {
-                        if let Err(rollback_err) = rotation.rollback() {
+                        let rollback = match rotation.still_owns_pending_rotation() {
+                            Ok(true) => rotation.rollback(),
+                            Ok(false) => Ok(()),
+                            Err(e) => Err(e),
+                        };
+                        if let Err(rollback_err) = rollback {
                             rotation_rollback_failure = Some(rollback_err.to_string());
                         }
                     }
@@ -814,7 +829,12 @@ pub fn run_login_carrying(
                 }
             }
             if let Some(PendingLoginRotation::Rotated(rotation)) = pending_rotation.take() {
-                if let Err(rollback_err) = rotation.rollback() {
+                let rollback = match rotation.still_owns_pending_rotation() {
+                    Ok(true) => rotation.rollback(),
+                    Ok(false) => Ok(()),
+                    Err(e) => Err(e),
+                };
+                if let Err(rollback_err) = rollback {
                     rotation_rollback_failure = Some(rollback_err.to_string());
                 }
             }
