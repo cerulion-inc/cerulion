@@ -708,21 +708,63 @@ fn send_unless_blocked_or_defer(
     }
 }
 
+/// Slow-run cutoff parameters re-checked under the lease lock before sending.
+#[derive(Clone, Copy)]
+struct SendCutoff<'a> {
+    first_send_at: &'a OnceLock<Instant>,
+    limit: Duration,
+    clock: &'a CutoffClock,
+}
+
+impl SendCutoff<'_> {
+    fn expired(self) -> bool {
+        self.first_send_at
+            .get()
+            .is_some_and(|at| self.clock.now().saturating_duration_since(*at) > self.limit)
+    }
+}
+
+fn gate_interrupted(
+    running: &AtomicBool,
+    cancel: Option<&AtomicBool>,
+    cutoff: Option<SendCutoff<'_>>,
+) -> bool {
+    !running.load(std::sync::atomic::Ordering::Acquire)
+        || cancel.is_some_and(|flag| flag.load(std::sync::atomic::Ordering::Acquire))
+        || cutoff.is_some_and(SendCutoff::expired)
+}
+
+fn interrupted_send_stop(
+    cancel: Option<&AtomicBool>,
+    cutoff: Option<SendCutoff<'_>>,
+) -> Option<Stop> {
+    if cancel.is_some_and(|flag| flag.load(std::sync::atomic::Ordering::Acquire)) {
+        Some(Stop::ConnectionClosed)
+    } else if cutoff.is_some_and(SendCutoff::expired) {
+        Some(Stop::SlowRun)
+    } else {
+        None
+    }
+}
+
 /// Run `send` under `lease`'s lock via [`send_unless_blocked_or_defer`] only if
-/// `running` still reads true under the lock; otherwise return
+/// `running` still reads true, the live `cancel` flag is clear, and any
+/// slow-run `cutoff` has not expired under the lock; otherwise return
 /// `Err(LivenessProbeOutcome::Interrupted)` without invoking `send`.
 fn send_unless_blocked_if_running(
     lease: &EstopLease,
     caller_id: Option<&str>,
     admitted_token: Option<u64>,
     running: &AtomicBool,
+    cancel: Option<&AtomicBool>,
+    cutoff: Option<SendCutoff<'_>>,
     send: &mut dyn FnMut(),
 ) -> Result<SendGateOutcome, LivenessProbeOutcome> {
     match send_unless_blocked_or_defer(
         lease,
         caller_id,
         admitted_token,
-        &mut || running.load(std::sync::atomic::Ordering::Acquire),
+        &mut || !gate_interrupted(running, cancel, cutoff),
         send,
     ) {
         GateStep::Done(outcome) => Ok(outcome),
@@ -731,13 +773,14 @@ fn send_unless_blocked_if_running(
 }
 
 /// Runs the client liveness probe for an aged request, then sends through the
-/// send gate. The age and `running` flag are read under the lease lock, after
-/// the gate has waited for it, so time spent blocked on the lock counts and a
-/// stop arriving while waiting on the lock aborts before sending or probing.
+/// send gate. The age, `running` flag, live `cancel` flag, and slow-run
+/// `cutoff` are read under the lease lock, after the gate has waited for it,
+/// so time spent blocked on the lock counts and a stop, disconnect, or cutoff
+/// expiry arriving while waiting on the lock aborts before sending or probing.
 /// When the request is aged, nothing is sent yet and the lock is released
 /// before the probe runs. The gate is then taken again, and its e-stop, lease,
-/// and `running` checks run again before the send. The probe runs at most once
-/// per request.
+/// `running`, live `cancel`, and `cutoff` checks run again before the send.
+/// The probe runs at most once per request.
 #[allow(clippy::too_many_arguments)]
 fn send_after_liveness_check(
     lease: &EstopLease,
@@ -747,10 +790,20 @@ fn send_after_liveness_check(
     request_received_at: Instant,
     checked: &mut bool,
     running: &AtomicBool,
+    cancel: Option<&AtomicBool>,
+    cutoff: Option<SendCutoff<'_>>,
     send: &mut dyn FnMut(),
 ) -> Result<SendGateOutcome, LivenessProbeOutcome> {
     let Some(probe) = probe else {
-        return send_unless_blocked_if_running(lease, caller_id, admitted_token, running, send);
+        return send_unless_blocked_if_running(
+            lease,
+            caller_id,
+            admitted_token,
+            running,
+            cancel,
+            cutoff,
+            send,
+        );
     };
     if !*checked {
         let mut interrupted = false;
@@ -759,7 +812,7 @@ fn send_after_liveness_check(
             caller_id,
             admitted_token,
             &mut || {
-                if !running.load(std::sync::atomic::Ordering::Acquire) {
+                if gate_interrupted(running, cancel, cutoff) {
                     interrupted = true;
                     return false;
                 }
@@ -781,7 +834,15 @@ fn send_after_liveness_check(
             other => return Err(other),
         }
     }
-    send_unless_blocked_if_running(lease, caller_id, admitted_token, running, send)
+    send_unless_blocked_if_running(
+        lease,
+        caller_id,
+        admitted_token,
+        running,
+        cancel,
+        cutoff,
+        send,
+    )
 }
 
 #[cfg(test)]
@@ -1103,6 +1164,11 @@ impl TopicPublishVerb {
             limit: slow_run_limit,
             clock: self.cutoff_clock.clone(),
         });
+        let send_cutoff = (!self.single_shot_only).then(|| SendCutoff {
+            first_send_at: &first_send_at,
+            limit: slow_run_limit,
+            clock: &self.cutoff_clock,
+        });
         let mut sent_count: u64 = 0;
         let mut liveness_checked = false;
         let mut send_stop: Option<Stop> = None;
@@ -1158,12 +1224,7 @@ impl TopicPublishVerb {
                             if first_send_at.get().is_none() {
                                 self.cutoff_clock.advance(self.cutoff_before_first);
                             }
-                            if !self.single_shot_only
-                                && first_send_at.get().is_some_and(|at| {
-                                    self.cutoff_clock.now().saturating_duration_since(*at)
-                                        > slow_run_limit
-                                })
-                            {
+                            if send_cutoff.is_some_and(SendCutoff::expired) {
                                 running.store(false, std::sync::atomic::Ordering::Relaxed);
                                 send_stop = Some(Stop::SlowRun);
                                 return;
@@ -1184,11 +1245,18 @@ impl TopicPublishVerb {
                                 request_received_at,
                                 &mut liveness_checked,
                                 running,
+                                cancel.map(Arc::as_ref),
+                                send_cutoff,
                                 &mut send_marked,
                             ) {
                                 Ok(gate) => gate,
                                 Err(LivenessProbeOutcome::Interrupted) => {
                                     running.store(false, std::sync::atomic::Ordering::Relaxed);
+                                    if let Some(reason) =
+                                        interrupted_send_stop(cancel.map(Arc::as_ref), send_cutoff)
+                                    {
+                                        send_stop = Some(reason);
+                                    }
                                     return;
                                 }
                                 Err(LivenessProbeOutcome::Alive) => {
@@ -1290,10 +1358,7 @@ impl TopicPublishVerb {
                             if first_send_at.get().is_none() {
                                 self.cutoff_clock.advance(self.cutoff_before_first);
                             }
-                            if first_send_at.get().is_some_and(|at| {
-                                self.cutoff_clock.now().saturating_duration_since(*at)
-                                    > slow_run_limit
-                            }) {
+                            if send_cutoff.is_some_and(SendCutoff::expired) {
                                 running.store(false, std::sync::atomic::Ordering::Relaxed);
                                 send_stop = Some(Stop::SlowRun);
                                 return;
@@ -1314,11 +1379,18 @@ impl TopicPublishVerb {
                                 request_received_at,
                                 &mut liveness_checked,
                                 running,
+                                cancel.map(Arc::as_ref),
+                                send_cutoff,
                                 &mut send_marked,
                             ) {
                                 Ok(gate) => gate,
                                 Err(LivenessProbeOutcome::Interrupted) => {
                                     running.store(false, std::sync::atomic::Ordering::Relaxed);
+                                    if let Some(reason) =
+                                        interrupted_send_stop(cancel.map(Arc::as_ref), send_cutoff)
+                                    {
+                                        send_stop = Some(reason);
+                                    }
                                     return;
                                 }
                                 Err(LivenessProbeOutcome::Alive) => {
@@ -4103,6 +4175,8 @@ mod tests {
                     request_received_at,
                     &mut checked,
                     &running,
+                    None,
+                    None,
                     &mut || {
                         sent_c.fetch_add(1, Ordering::Relaxed);
                     },
@@ -4166,6 +4240,8 @@ mod tests {
                 request_received_at,
                 &mut checked,
                 &running_c,
+                None,
+                None,
                 &mut || {
                     sent_c.fetch_add(1, Ordering::Relaxed);
                 },
@@ -4232,6 +4308,8 @@ mod tests {
                 request_received_at,
                 &mut checked,
                 &running_c,
+                None,
+                None,
                 &mut || {
                     sent_c.fetch_add(1, Ordering::Relaxed);
                 },
@@ -4279,6 +4357,8 @@ mod tests {
                 Instant::now(),
                 &mut checked,
                 &running_c,
+                None,
+                None,
                 &mut || {
                     sent_c.fetch_add(1, Ordering::Relaxed);
                 },
@@ -4296,6 +4376,393 @@ mod tests {
             0,
             "probe-free gate must not send after running became false"
         );
+    }
+
+    #[test]
+    fn send_after_liveness_check_under_lock_live_cancel_aborts_without_sending_or_probing() {
+        // 1. No-probe gate: live cancel set while blocked on the lock, running stays true.
+        {
+            let gate_lease = lease();
+            let running = Arc::new(AtomicBool::new(true));
+            let cancel = Arc::new(AtomicBool::new(false));
+            let sent = Arc::new(std::sync::atomic::AtomicUsize::new(0));
+            let (entered_tx, entered_rx) = std::sync::mpsc::channel();
+
+            let held = gate_lease.lock().unwrap();
+            let send_lease = gate_lease.clone();
+            let running_c = Arc::clone(&running);
+            let cancel_c = Arc::clone(&cancel);
+            let sent_c = Arc::clone(&sent);
+            let publish = std::thread::spawn(move || {
+                let mut checked = false;
+                entered_tx.send(()).unwrap();
+                send_after_liveness_check(
+                    &send_lease,
+                    None,
+                    None,
+                    None,
+                    Instant::now(),
+                    &mut checked,
+                    &running_c,
+                    Some(&cancel_c),
+                    None,
+                    &mut || {
+                        sent_c.fetch_add(1, Ordering::Relaxed);
+                    },
+                )
+            });
+
+            entered_rx.recv().unwrap();
+            cancel.store(true, Ordering::Release);
+            drop(held);
+
+            let outcome = publish.join().unwrap();
+            assert_eq!(outcome, Err(LivenessProbeOutcome::Interrupted));
+            assert_eq!(
+                sent.load(Ordering::Relaxed),
+                0,
+                "no-probe gate must not send when live cancel sets under lock"
+            );
+        }
+
+        // 2. Fresh and aged first-gate requests: live cancel set while blocked on the lock,
+        // running stays true. Neither send nor liveness probe may run.
+        for (label, request_received_at) in [
+            ("fresh", Instant::now() + Duration::from_secs(3600)),
+            (
+                "aged",
+                Instant::now()
+                    .checked_sub(Duration::from_secs(1))
+                    .unwrap_or_else(Instant::now),
+            ),
+        ] {
+            let gate_lease = lease();
+            let probe_calls = Arc::new(std::sync::atomic::AtomicUsize::new(0));
+            let probe_calls_c = Arc::clone(&probe_calls);
+            let probe: cerud::verbs::ClientLivenessProbe = Arc::new(move |_, _| {
+                probe_calls_c.fetch_add(1, Ordering::Relaxed);
+                LivenessProbeOutcome::Alive
+            });
+            let running = Arc::new(AtomicBool::new(true));
+            let cancel = Arc::new(AtomicBool::new(false));
+            let sent = Arc::new(std::sync::atomic::AtomicUsize::new(0));
+            let (entered_tx, entered_rx) = std::sync::mpsc::channel();
+
+            let held = gate_lease.lock().unwrap();
+            let send_lease = gate_lease.clone();
+            let running_c = Arc::clone(&running);
+            let cancel_c = Arc::clone(&cancel);
+            let sent_c = Arc::clone(&sent);
+            let publish = std::thread::spawn(move || {
+                let mut checked = false;
+                entered_tx.send(()).unwrap();
+                send_after_liveness_check(
+                    &send_lease,
+                    None,
+                    None,
+                    Some(&probe),
+                    request_received_at,
+                    &mut checked,
+                    &running_c,
+                    Some(&cancel_c),
+                    None,
+                    &mut || {
+                        sent_c.fetch_add(1, Ordering::Relaxed);
+                    },
+                )
+            });
+
+            entered_rx.recv().unwrap();
+            cancel.store(true, Ordering::Release);
+            drop(held);
+
+            let outcome = publish.join().unwrap();
+            assert_eq!(outcome, Err(LivenessProbeOutcome::Interrupted), "{label}");
+            assert_eq!(
+                sent.load(Ordering::Relaxed),
+                0,
+                "{label}: first gate must not send when live cancel sets under lock"
+            );
+            assert_eq!(
+                probe_calls.load(Ordering::Relaxed),
+                0,
+                "{label}: first gate must not probe when live cancel sets under lock"
+            );
+        }
+    }
+
+    #[test]
+    fn send_after_liveness_check_under_lock_live_cancel_post_probe_aborts() {
+        let gate_lease = lease();
+        let probe_calls = Arc::new(std::sync::atomic::AtomicUsize::new(0));
+        let probe_calls_c = Arc::clone(&probe_calls);
+        let probe_entered = Arc::new(std::sync::Barrier::new(2));
+        let probe_release = Arc::new(std::sync::Barrier::new(2));
+        let probe_returning = Arc::new(std::sync::Barrier::new(2));
+        let probe_entered_c = Arc::clone(&probe_entered);
+        let probe_release_c = Arc::clone(&probe_release);
+        let probe_returning_c = Arc::clone(&probe_returning);
+        let probe: cerud::verbs::ClientLivenessProbe = Arc::new(move |running, _| {
+            probe_calls_c.fetch_add(1, Ordering::Relaxed);
+            probe_entered_c.wait();
+            probe_release_c.wait();
+            assert!(
+                running.load(Ordering::Acquire),
+                "running should stay true while probe completes"
+            );
+            probe_returning_c.wait();
+            LivenessProbeOutcome::Alive
+        });
+        let running = Arc::new(AtomicBool::new(true));
+        let cancel = Arc::new(AtomicBool::new(false));
+        let sent = Arc::new(std::sync::atomic::AtomicUsize::new(0));
+        let request_received_at = Instant::now()
+            .checked_sub(Duration::from_secs(1))
+            .unwrap_or_else(Instant::now);
+
+        let send_lease = gate_lease.clone();
+        let running_c = Arc::clone(&running);
+        let cancel_c = Arc::clone(&cancel);
+        let sent_c = Arc::clone(&sent);
+        let publish = std::thread::spawn(move || {
+            let mut checked = false;
+            send_after_liveness_check(
+                &send_lease,
+                None,
+                None,
+                Some(&probe),
+                request_received_at,
+                &mut checked,
+                &running_c,
+                Some(&cancel_c),
+                None,
+                &mut || {
+                    sent_c.fetch_add(1, Ordering::Relaxed);
+                },
+            )
+        });
+
+        probe_entered.wait();
+        let held = gate_lease.lock().unwrap();
+        probe_release.wait();
+        probe_returning.wait();
+        cancel.store(true, Ordering::Release);
+        drop(held);
+
+        let outcome = publish.join().unwrap();
+        assert_eq!(outcome, Err(LivenessProbeOutcome::Interrupted));
+        assert_eq!(
+            sent.load(Ordering::Relaxed),
+            0,
+            "post-probe gate must not send when live cancel sets under lock"
+        );
+        assert_eq!(probe_calls.load(Ordering::Relaxed), 1);
+    }
+
+    #[test]
+    fn send_after_liveness_check_under_lock_live_cutoff_aborts_without_sending() {
+        let slow_run_limit = MAX_REMOTE_PUBLISH_SPAN + REMOTE_PUBLISH_OVERRUN_MARGIN;
+
+        for with_probe in [false, true] {
+            let gate_lease = lease();
+            let running = Arc::new(AtomicBool::new(true));
+            let sent = Arc::new(std::sync::atomic::AtomicUsize::new(0));
+            let test_clock = CutoffTestClock::new();
+            let cutoff_clock = CutoffClock::follow(test_clock.clone());
+            let first_send_at = Arc::new(OnceLock::new());
+            let _ = first_send_at.set(cutoff_clock.now());
+            let (entered_tx, entered_rx) = std::sync::mpsc::channel();
+
+            let held = gate_lease.lock().unwrap();
+            let send_lease = gate_lease.clone();
+            let running_c = Arc::clone(&running);
+            let sent_c = Arc::clone(&sent);
+            let first_send_at_c = Arc::clone(&first_send_at);
+            let cutoff_clock_c = cutoff_clock.clone();
+            let publish = std::thread::spawn(move || {
+                let probe: cerud::verbs::ClientLivenessProbe =
+                    Arc::new(|_, _| LivenessProbeOutcome::Alive);
+                // On a subsequent frame, liveness has already been checked.
+                let mut checked = with_probe;
+                let cutoff = SendCutoff {
+                    first_send_at: &first_send_at_c,
+                    limit: slow_run_limit,
+                    clock: &cutoff_clock_c,
+                };
+                entered_tx.send(()).unwrap();
+                send_after_liveness_check(
+                    &send_lease,
+                    None,
+                    None,
+                    with_probe.then_some(&probe),
+                    Instant::now(),
+                    &mut checked,
+                    &running_c,
+                    None,
+                    Some(cutoff),
+                    &mut || {
+                        sent_c.fetch_add(1, Ordering::Relaxed);
+                    },
+                )
+            });
+
+            entered_rx.recv().unwrap();
+            test_clock.advance(slow_run_limit + Duration::from_millis(1));
+            drop(held);
+
+            let outcome = publish.join().unwrap();
+            assert_eq!(
+                outcome,
+                Err(LivenessProbeOutcome::Interrupted),
+                "with_probe={with_probe}"
+            );
+            assert_eq!(
+                sent.load(Ordering::Relaxed),
+                0,
+                "with_probe={with_probe}: gate must not send after cutoff expires under lock"
+            );
+        }
+
+        // Control: not cancelled and at/within slow_run_limit still sends normally.
+        let gate_lease = lease();
+        let running = AtomicBool::new(true);
+        let cancel = AtomicBool::new(false);
+        let test_clock = CutoffTestClock::new();
+        let cutoff_clock = CutoffClock::follow(test_clock.clone());
+        let first_send_at = OnceLock::new();
+        let _ = first_send_at.set(cutoff_clock.now());
+        test_clock.advance(slow_run_limit);
+        let mut checked = true;
+        let mut sent = 0usize;
+        let cutoff = SendCutoff {
+            first_send_at: &first_send_at,
+            limit: slow_run_limit,
+            clock: &cutoff_clock,
+        };
+        let outcome = send_after_liveness_check(
+            &gate_lease,
+            None,
+            None,
+            None,
+            Instant::now(),
+            &mut checked,
+            &running,
+            Some(&cancel),
+            Some(cutoff),
+            &mut || sent += 1,
+        );
+        assert_eq!(outcome, Ok(SendGateOutcome::Sent));
+        assert_eq!(sent, 1);
+    }
+
+    #[test]
+    fn interrupted_send_stop_under_lock_live_cancel_and_cutoff_preserve_reason() {
+        let slow_run_limit = MAX_REMOTE_PUBLISH_SPAN + REMOTE_PUBLISH_OVERRUN_MARGIN;
+        let test_clock = CutoffTestClock::new();
+        let cutoff_clock = CutoffClock::follow(test_clock.clone());
+        let first_send_at = OnceLock::new();
+        let _ = first_send_at.set(cutoff_clock.now());
+        let cutoff = SendCutoff {
+            first_send_at: &first_send_at,
+            limit: slow_run_limit,
+            clock: &cutoff_clock,
+        };
+        let cancel = AtomicBool::new(false);
+
+        // Neither cancel nor cutoff tripped: returns None so watcher stop reason is preserved.
+        assert_eq!(interrupted_send_stop(Some(&cancel), Some(cutoff)), None);
+
+        // Live cancel set: ConnectionClosed.
+        cancel.store(true, Ordering::Release);
+        assert_eq!(
+            interrupted_send_stop(Some(&cancel), Some(cutoff)),
+            Some(Stop::ConnectionClosed)
+        );
+
+        // Cutoff expired without cancel: SlowRun.
+        cancel.store(false, Ordering::Release);
+        test_clock.advance(slow_run_limit + Duration::from_millis(1));
+        assert_eq!(
+            interrupted_send_stop(Some(&cancel), Some(cutoff)),
+            Some(Stop::SlowRun)
+        );
+
+        // Both cancel and cutoff tripped: ConnectionClosed takes precedence (matches watcher order).
+        cancel.store(true, Ordering::Release);
+        assert_eq!(
+            interrupted_send_stop(Some(&cancel), Some(cutoff)),
+            Some(Stop::ConnectionClosed)
+        );
+    }
+
+    #[test]
+    fn topic_publish_under_lock_live_cancel_post_probe_reports_connection_closed() {
+        let manager =
+            cerulion_core::TransportManager::init(cerulion_core::TransportConfig::default())
+                .expect("init transport manager");
+        let gate_lease = lease();
+        let cancel = Arc::new(AtomicBool::new(false));
+        let probe_entered = Arc::new(std::sync::Barrier::new(2));
+        let probe_release = Arc::new(std::sync::Barrier::new(2));
+        let probe_returning = Arc::new(std::sync::Barrier::new(2));
+        let probe_entered_c = Arc::clone(&probe_entered);
+        let probe_release_c = Arc::clone(&probe_release);
+        let probe_returning_c = Arc::clone(&probe_returning);
+        let probe: cerud::verbs::ClientLivenessProbe = Arc::new(move |running, _| {
+            probe_entered_c.wait();
+            probe_release_c.wait();
+            assert!(
+                running.load(Ordering::Acquire),
+                "running should stay true while probe completes"
+            );
+            probe_returning_c.wait();
+            LivenessProbeOutcome::Alive
+        });
+        let ctx = ExecutionContext {
+            cancel: Some(Arc::clone(&cancel)),
+            liveness_probe: Some(probe),
+            request_read_at: Instant::now().checked_sub(Duration::from_secs(1)),
+        };
+        let topic = format!("/live_cancel_post_probe_{}", std::process::id());
+        let sub = manager
+            .create_subscriber(&topic)
+            .expect("subscriber attaches");
+        let verb = TopicPublishVerb::new(gate_lease.clone()).with_transport(Arc::clone(&manager));
+        let caller = CallerIdentity::verified("desk-live-cancel");
+        let worker = std::thread::spawn(move || {
+            verb.execute_with_context(
+                &caller,
+                &json!({
+                    "topic": topic,
+                    "type": "std_msgs/String",
+                    "message": {"data": "never"},
+                    "times": 1,
+                    "wait_subscribers_s": 0.0,
+                }),
+                &ctx,
+            )
+        });
+
+        probe_entered.wait();
+        let held = gate_lease.lock().unwrap();
+        probe_release.wait();
+        probe_returning.wait();
+        cancel.store(true, Ordering::Release);
+        drop(held);
+
+        let err = worker
+            .join()
+            .unwrap()
+            .expect_err("live cancel under post-probe lock must refuse publish");
+        let text = err.to_string();
+        assert_eq!(class_of(err), "unavailable");
+        assert!(
+            text.contains("Nothing was published because the client connection closed."),
+            "expected connection-closed error, got: {text}"
+        );
+        let mut received = 0usize;
+        while sub.try_receive(|_| received += 1).expect("try_receive") > 0 {}
+        assert_eq!(received, 0, "no frame may be delivered after live cancel");
     }
 
     #[test]
