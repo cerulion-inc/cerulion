@@ -2267,6 +2267,12 @@ impl MachineKeyRotation {
     }
 
     fn rollback(self) -> CliResult<()> {
+        // Every rollback goes through this check, so no caller can restore the
+        // revoked key once another login has published or finished this
+        // rotation. Caller holds the store lock.
+        if !self.still_owns_pending_rotation()? {
+            return Ok(());
+        }
         let canonical = self.layout.device_key_path();
         let legacy = self.layout.legacy_desk_key_path();
         let backup_path = rotation_backup_path(&self.layout);
