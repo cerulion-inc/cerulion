@@ -113,6 +113,22 @@ setup_claim_matches() {
     setup_lock_id=$(setup_file_identity "$2") || return 1
     [ "$setup_claim_id" = "$setup_lock_id" ]
 }
+# Releases the Cargo lock, removing this run's owner file first, so that a
+# failure there leaves the lock held. Nothing follows the release that could
+# undo what a waiting installer then does with the proxies.
+release_cargo_setup_lock() {
+    [ -n "$cargo_claim" ] || return 0
+    cargo_claim_id=$(setup_file_identity "$cargo_claim") || cargo_claim_id=''
+    rm -f "$cargo_claim" || return 1
+    cargo_lock_id=$(setup_file_identity "$cargo_lock") || cargo_lock_id=''
+    if [ -f "$cargo_lock" ] && [ ! -L "$cargo_lock" ] && [ -n "$cargo_claim_id" ] &&
+        [ "$cargo_lock_id" = "$cargo_claim_id" ]; then
+        rm -f "$cargo_lock" || return 1
+    elif [ "$cargo_lock_held" -eq 1 ] && { [ -e "$cargo_lock" ] || [ -L "$cargo_lock" ]; }; then
+        printf 'error: Rust setup lock changed before release: %s\n' "$cargo_lock" >&2
+        return 1
+    fi
+}
 release_setup_lock() {
     [ -n "$1" ] || return 0
     if setup_claim_matches "$1" "$2"; then
@@ -168,12 +184,44 @@ proxy_link_identity() {
     proxy_link_target=$(readlink "$1" 2>/dev/null) || proxy_link_target=''
     printf '%s %s\n' "$proxy_link_id" "$proxy_link_target"
 }
+# Hard links the staged symlink $1 to the absent path $2 without following
+# it, so both names are the same link. macOS ln needs -P for that; GNU ln
+# does it by default and takes -P as well.
+link_staged_proxy() {
+    ln -P "$1" "$2" 2>/dev/null && return 0
+    # Only a ln without -P gets a second try, and only while $2 is free.
+    [ ! -e "$2" ] && [ ! -L "$2" ] || return 1
+    ln "$1" "$2" 2>/dev/null || return 1
+    # macOS ln follows a symlink source, which hard links the program instead.
+    if [ ! -L "$2" ]; then
+        rm -f "$2"
+        return 1
+    fi
+}
 # Removes $1 only while it is still the link with identity $2. Anything
-# another program put there since stays.
+# another program put there since stays. The check and the removal are one step:
+# whatever is at $1 moves to a private name beside it first, and only that
+# name is inspected and removed, so a replacement at $1 is never removed. A
+# moved entry that is not this run's link goes back while $1 is still free.
 remove_created_proxy() {
     [ -n "$2" ] || return 0
-    [ "$(proxy_link_identity "$1")" = "$2" ] || return 0
-    rm -f "$1"
+    { [ -e "$1" ] || [ -L "$1" ]; } || return 0
+    remove_aside=$1.cerulion-removing
+    [ ! -e "$remove_aside" ] && [ ! -L "$remove_aside" ] || return 1
+    mv "$1" "$remove_aside" 2>/dev/null || return 0
+    if [ "$(proxy_link_identity "$remove_aside")" = "$2" ]; then
+        # A removal that fails puts the link back, still recorded, so that
+        # cleanup can retry it.
+        rm -f "$remove_aside" && return 0
+        if [ ! -e "$1" ] && [ ! -L "$1" ]; then
+            mv "$remove_aside" "$1" || :
+        fi
+        return 1
+    fi
+    if [ ! -e "$1" ] && [ ! -L "$1" ]; then
+        mv "$remove_aside" "$1" || return 1
+    fi
+    return 0
 }
 roll_back_proxies() {
     remove_created_proxy "$cargo_home/bin/rustup" "$created_rustup_proxy" || setup_status=1
@@ -186,10 +234,18 @@ cleanup_setup() {
     [ -z "$temp" ] || rm -rf "$temp" || setup_status=1
     # Under the locks, so that a waiting run never sees links about to go.
     [ "$setup_status" -eq 0 ] || roll_back_proxies
-    release_setup_lock "$cargo_claim" "$cargo_lock" "$cargo_lock_held" || setup_status=1
     release_setup_lock "$rustup_claim" "$rustup_lock" "$rustup_lock_held" || setup_status=1
-    # Again, for a lock release that failed after a setup that succeeded.
+    # Again, for a Rustup lock release that failed after a setup that
+    # succeeded. The Cargo lock, which guards the proxies, is still held.
     [ "$setup_status" -eq 0 ] || roll_back_proxies
+    if ! release_cargo_setup_lock; then
+        setup_status=1
+        # Its owner file goes first, so a failure here leaves the lock in
+        # place and the rollback is still protected.
+        if [ -e "$cargo_lock" ] || [ -L "$cargo_lock" ]; then
+            roll_back_proxies
+        fi
+    fi
     exit "$setup_status"
 }
 exit_on_signals() {
@@ -335,19 +391,25 @@ record_created_proxy() {
 
 # Links the absent path $2 to the program $1 and prints the new link's
 # identity. Fails, leaving $2 as it is, when something else has filled it.
+# The link is made and recorded under a private name first, then hard linked
+# to $2, which fails when $2 is taken. Its identity is therefore known before
+# any other program can reach it, and a replacement at $2 never matches it.
 place_proxy_link() {
-    ln -s "$1" "$2" || return 1
-    # $1 is a program, so a directory here is not the new link: it was raced
-    # into the path, and ln placed the link inside it.
+    place_stage=$cargo_home/bin/.cerulion-proxy-link
+    rm -f "$place_stage" || return 1
+    ln -s "$1" "$place_stage" || return 1
+    place_identity=$(proxy_link_identity "$place_stage") || place_identity=''
+    place_status=0
+    link_staged_proxy "$place_stage" "$2" || place_status=1
+    # A directory at $2 is not the new link: it was raced into the path, and
+    # ln placed the link inside it.
     if [ -d "$2" ]; then
-        [ "$(readlink "$2/${1##*/}" 2>/dev/null)" != "$1" ] || rm -f "$2/${1##*/}"
-        return 1
+        remove_created_proxy "$2/${place_stage##*/}" "$place_identity"
+        place_status=1
     fi
-    place_identity=$(proxy_link_identity "$2") || return 1
-    case ${place_identity#* } in
-        "$1" | '') printf '%s\n' "$place_identity" ;;
-        *) return 1 ;;
-    esac
+    rm -f "$place_stage"
+    [ "$place_status" -eq 0 ] && [ -n "$place_identity" ] || return 1
+    printf '%s\n' "$place_identity"
 }
 
 # Links the absent $cargo_home/bin/$1 to $2 and records the link as this

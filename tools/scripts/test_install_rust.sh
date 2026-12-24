@@ -956,7 +956,9 @@ cat > "$race_stuck_once/rm" <<'EOF'
 #!/bin/sh
 set -eu
 for last do :; done
-if [ "$last" = "$RACE_PATH" ] && [ ! -e "$RACE_CASE/rm-refused" ]; then
+# Removal moves the link to a private name beside it before removing it.
+if { [ "$last" = "$RACE_PATH" ] || [ "$last" = "$RACE_PATH.cerulion-removing" ]; } &&
+    [ ! -e "$RACE_CASE/rm-refused" ]; then
     : > "$RACE_CASE/rm-refused"
     : > "$RACE_CASE/fired"
     printf 'rm: %s: Operation not permitted\n' "$last" >&2
@@ -977,6 +979,142 @@ for race_name in rustc cargo; do
     done
     race_expect_unlocked
 done
+# Another program can replace a link between the helper's identity check and
+# its removal. The rm stand-in puts a foreign file or a same-target twin link
+# at the proxy path just before the removal that names it, and the mv
+# stand-in does the same just before the proxy path is moved aside. Whatever
+# replaced the link must survive cleanup.
+race_swap_tools=$work/race-swap-tools
+mkdir -p "$race_swap_tools"
+cat > "$race_swap_tools/rm" <<'EOF'
+#!/bin/sh
+set -eu
+tool=${0##*/}
+for last do :; done
+for swap_arg do
+    if [ "$swap_arg" = "$RACE_PATH" ]; then
+        PATH=$RACE_REAL_BIN
+        sh "$RACE_FOREIGN"
+    fi
+done
+PATH=$RACE_REAL_BIN
+exec "$tool" "$@"
+EOF
+chmod +x "$race_swap_tools/rm"
+cp "$race_swap_tools/rm" "$race_swap_tools/mv"
+printf '#!/bin/sh\nexit 1\n' > "$work/race-fail-default"
+for race_name in rustc cargo; do
+    for race_kind in file twin; do
+        race_case "swap-before-removal-$race_name-$race_kind" "$race_name"
+        RACE_KIND=$race_kind
+        FIXTURE_DEFAULT_HOOK=$work/race-fail-default
+        export FIXTURE_DEFAULT_HOOK
+        race_run "$race_swap_tools:$race_rustup_bin"
+        unset FIXTURE_DEFAULT_HOOK
+        race_expect_fired
+        race_expect_foreign
+        race_expect_status 1
+        race_expect_rolled_back "$race_name"
+        race_expect_unlocked
+    done
+done
+# Another program can replace a new link with a same-target twin right after
+# it is published and before the helper records it. The ln stand-in swaps in
+# the twin just after the ln that publishes the proxy path. Cleanup must not
+# take the twin for the helper's link.
+race_publish_tools=$work/race-publish-tools
+mkdir -p "$race_publish_tools"
+cat > "$race_publish_tools/ln" <<'EOF'
+#!/bin/sh
+set -eu
+PATH=$RACE_REAL_BIN
+for last do :; done
+ln "$@" || exit $?
+if [ "$last" = "$RACE_PATH" ]; then
+    RACE_KIND=twin sh "$RACE_FOREIGN"
+fi
+EOF
+chmod +x "$race_publish_tools/ln"
+for race_name in rustup rustc cargo; do
+    race_case "swap-before-record-$race_name" "$race_name"
+    RACE_KIND=twin
+    FIXTURE_DEFAULT_HOOK=$work/race-fail-default
+    export FIXTURE_DEFAULT_HOOK
+    race_run "$race_publish_tools:$race_rustup_bin"
+    unset FIXTURE_DEFAULT_HOOK
+    race_expect_fired
+    race_expect_foreign
+    race_expect_status 1
+    race_expect_rolled_back "$race_name"
+    race_expect_unlocked
+done
+# Setup succeeds, but the helper cannot release its Rustup lock. A waiting
+# installer that shares only the Cargo home must not get the Cargo lock until
+# the helper has taken back its links, and the links it makes afterwards must
+# stay. The rm stand-in refuses to remove the Rustup lock. When the Cargo lock
+# goes, it starts the waiting installer and, once that installer holds the
+# Cargo lock or finishes, lets a refused Rustup lock removal go ahead, so the
+# helper finishes either way.
+race_late_tools=$work/race-late-tools
+mkdir -p "$race_late_tools"
+cat > "$race_late_tools/rm" <<'EOF'
+#!/bin/sh
+set -eu
+PATH=$RACE_REAL_BIN
+for last do :; done
+if [ "$last" = "$LATE_RUSTUP_LOCK" ]; then
+    : > "$RACE_CASE/fired"
+    printf 'rm: %s: Operation not permitted\n' "$last" >&2
+    exit 1
+fi
+if [ "$last" = "$LATE_CARGO_LOCK" ]; then
+    rm "$@" || exit $?
+    : > "$RACE_CASE/cargo-released"
+    (
+        PATH="$race_rustup_bin:$RACE_REAL_BIN" CARGO_HOME="$race_cargo" RUSTUP_HOME="$LATE_RUSTUP_B"
+        if sh "$LATE_HELPER" > "$RACE_CASE/waiter.log" 2>&1; then late_status=0; else late_status=$?; fi
+        echo $late_status > "$RACE_CASE/waiter.status"
+    ) &
+    late_attempt=0
+    while [ ! -e "$RACE_CASE/waiter.status" ] && [ "$late_attempt" -lt 100 ]; do
+        # The helper removed the Cargo lock just above, so a lock here is the waiter's.
+        [ ! -f "$race_cargo/.cerulion-cargo-setup.lock" ] || break
+        late_attempt=$((late_attempt + 1))
+        sleep 0.05
+    done
+    exit 0
+fi
+exec rm "$@"
+EOF
+chmod +x "$race_late_tools/rm"
+race_case late-rustup-release-waiter cargo
+LATE_RUSTUP_LOCK=$race_rustup/.cerulion-rustup-setup.lock
+LATE_CARGO_LOCK=$race_cargo/.cerulion-cargo-setup.lock
+LATE_RUSTUP_B=$RACE_CASE/rustup-b
+LATE_HELPER=$script_dir/install_rust.sh
+mkdir -p "$LATE_RUSTUP_B"
+export LATE_RUSTUP_LOCK LATE_CARGO_LOCK LATE_RUSTUP_B LATE_HELPER race_late_tools race_rustup_bin race_cargo
+race_run "$race_late_tools:$race_rustup_bin"
+late_attempt=0
+while [ ! -e "$RACE_CASE/waiter.status" ] && [ "$late_attempt" -lt 600 ]; do
+    late_attempt=$((late_attempt + 1))
+    sleep 0.05
+done
+race_expect_fired
+race_expect_status 1
+grep -Fxq 'Rust/Cargo 1.98.0 is ready.' "$RACE_CASE/log" ||
+    race_fail 'setup did not succeed before its Rustup lock release failed'
+[ -e "$RACE_CASE/waiter.status" ] || race_fail 'the waiting installer did not finish'
+[ "$(cat "$RACE_CASE/waiter.status" 2>/dev/null)" = 0 ] ||
+    race_fail "the waiting installer exited $(cat "$RACE_CASE/waiter.status" 2>/dev/null)"
+for race_proxy in rustup rustc cargo; do
+    [ -e "$race_cargo/bin/$race_proxy" ] ||
+        race_fail "the waiting installer lost bin/$race_proxy"
+done
+for late_left in "$race_cargo"/.cerulion-*; do
+    [ ! -e "$late_left" ] || race_fail "the runs left ${late_left##*/} in the Cargo home"
+done
+unset LATE_RUSTUP_LOCK LATE_CARGO_LOCK LATE_RUSTUP_B LATE_HELPER
 [ "$race_failures" -eq 0 ] ||
     { printf 'error: %s proxy ownership checks failed\n' "$race_failures" >&2; exit 1; }
 
