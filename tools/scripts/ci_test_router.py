@@ -123,6 +123,7 @@ read.
 """
 
 import argparse
+import ast
 import bisect
 import contextlib
 import io
@@ -132,6 +133,7 @@ import posixpath
 import re
 import subprocess
 import sys
+import tempfile
 
 SCHEMA_VERSION = 1
 
@@ -3371,6 +3373,86 @@ def self_test():
         check('hash seed %s' % seed, proc.returncode == 0 and out == here,
               'exit %d, %d bytes against %d' % (proc.returncode, len(out), len(here)))
 
+    # Code-derived Python client routing (`classify_python_client_paths`):
+    # synthetic metadata + ci.yml, zero hand-kept path lists.
+    py_ci = (
+        'jobs:\n'
+        '  python-client:\n'
+        '    steps:\n'
+        '      - run: cargo build --release -p fx_user\n'
+    )
+    py_meta = {
+        'version': 1,
+        'workspace_root': '/r/crates/cerulion_py',
+        'workspace_members': ['path+file:///r/crates/cerulion_py#cerulion_py@0.1.0'],
+        'packages': [{
+            'id': 'path+file:///r/crates/cerulion_py#cerulion_py@0.1.0',
+            'name': 'cerulion_py',
+            'manifest_path': '/r/crates/cerulion_py/Cargo.toml',
+            'targets': [],
+            'dependencies': [{'name': 'fx_core', 'kind': None}],
+        }],
+    }
+    fx_meta_py = fx_metadata()
+    for label, paths, want_sel, want_prefix in (
+            ('py-own-tree', ['crates/cerulion_py/src/lib.rs'], True, 'workspace:crates/cerulion_py'),
+            ('py-direct-dep-src', ['crates/fx_core/src/lib.rs'], True, 'crate:fx_core'),
+            ('py-direct-dep-test-only', ['crates/fx_core/tests/plain_test.rs'], False, None),
+            ('py-ci-built-bin', ['crates/fx_user/src/lib.rs'], True, 'crate:fx_user'),
+            ('py-unrelated-crate', ['crates/fx_beta/src/lib.rs'], False, None),
+            ('py-test-doc-input', ['docs/python.md'], True, 'test-input:docs/python.md'),
+            ('py-other-doc', ['docs/guide.md'], False, None),
+            ('py-harness', ['harness/install.sh'], False, None),
+            ('py-global-ci', ['.github/workflows/ci.yml'], True, 'global:ci.yml'),
+            ('py-other-workflow', ['.github/workflows/stale.yml'], False, None),
+            ('py-unknown-fail-closed', ['some_unknown_file.txt'], True, 'unknown-path:'),
+            ('py-empty', [], False, None)):
+        cases += 1
+        got_sel, got_reasons = classify_python_client_paths(
+            paths, '/r', root_metadata=fx_meta_py, py_metadata=py_meta,
+            ci_text=py_ci, extra_test_files={'docs/python.md'})
+        check(label, got_sel == want_sel,
+              'got (%s, %s), wanted %s' % (got_sel, got_reasons, want_sel))
+        if want_prefix is not None:
+            check(label, any(r.startswith(want_prefix) for r in got_reasons),
+                  'reasons %s missing %r' % (got_reasons, want_prefix))
+
+    # Code-derived embedded file discovery (`include_str!` / `include_bytes!` / `include!`)
+    # over a real temp checkout so embedded `.md` / template files inside closure crates
+    # trigger macOS Python CI while unembedded `.md` and `#[cfg(test)]` embeds stay excluded.
+    with tempfile.TemporaryDirectory(prefix='ci-router-py-embed-') as td:
+        for rel, body in (
+                ('crates/fx_user/src/starter.rs',
+                 'const R: &str = include_str!("starters/obstacle_avoidance/README.md");\n'
+                 'const T: &[u8] = include_bytes!(concat!(env!("CARGO_MANIFEST_DIR"), "/../shared/template.md"));\n'
+                 '#[cfg(test)]\nmod tests {\n'
+                 '    const ONLY_TEST: &str = include_str!("test_only.md");\n'
+                 '}\n'),
+                ('crates/fx_user/src/starters/obstacle_avoidance/README.md', '# Starter\n'),
+                ('crates/fx_user/src/test_only.md', '# Test only\n'),
+                ('crates/fx_user/README.md', '# Crate doc\n'),
+                ('crates/shared/template.md', '# Shared template\n')):
+            full = os.path.join(td, rel)
+            os.makedirs(os.path.dirname(full), exist_ok=True)
+            with open(full, 'w', encoding='utf-8') as handle:
+                handle.write(body)
+        for label, paths, want_sel, want_prefix in (
+                ('py-embedded-md', ['crates/fx_user/src/starters/obstacle_avoidance/README.md'],
+                 True, 'embedded-input:crates/fx_user/src/starters/obstacle_avoidance/README.md'),
+                ('py-embedded-manifest-md', ['crates/shared/template.md'],
+                 True, 'embedded-input:crates/shared/template.md'),
+                ('py-unembedded-crate-md', ['crates/fx_user/README.md'], False, None),
+                ('py-test-only-embedded-md', ['crates/fx_user/src/test_only.md'], False, None)):
+            cases += 1
+            got_sel, got_reasons = classify_python_client_paths(
+                paths, td, root_metadata=fx_meta_py, py_metadata=py_meta,
+                ci_text=py_ci, extra_test_files={'docs/python.md'})
+            check(label, got_sel == want_sel,
+                  'got (%s, %s), wanted %s' % (got_sel, got_reasons, want_sel))
+            if want_prefix is not None:
+                check(label, any(r.startswith(want_prefix) for r in got_reasons),
+                      'reasons %s missing %r' % (got_reasons, want_prefix))
+
     if fails:
         for line in fails:
             print('ci_test_router self-test: %s' % line, file=sys.stderr)
@@ -3446,6 +3528,40 @@ def live_self_check():
                          parent.stdout.decode().strip()])
         if code != 2 or 'is not the checkout' not in err.getvalue():
             out.append('a head other than the checkout was not refused (exit %d)' % code)
+    # Live code-derived Python client routing over this checkout.
+    py_meta_live = load_metadata(repo, None, manifest_path=os.path.join(
+        repo, PY_WORKSPACE_DIR, 'Cargo.toml'))
+    with open(os.path.join(repo, CI_WORKFLOW), encoding='utf-8') as handle:
+        ci_text_live = handle.read()
+    py_test_files = python_client_test_files(repo)
+    if 'docs/python.md' not in py_test_files:
+        out.append('python_client_test_files did not discover docs/python.md: %s'
+                   % sorted(py_test_files))
+    live_root_pkgs = build_model(metadata)
+    live_ci_pkgs = python_client_ci_packages(ci_text_live, set(live_root_pkgs))
+    live_closure = python_client_package_closure(live_root_pkgs, py_meta_live, live_ci_pkgs)
+    py_embedded = python_client_embedded_files(repo, live_root_pkgs, py_meta_live, live_closure)
+    starter_readme = 'crates/cerulion_cli_engine/src/starters/obstacle_avoidance/README.md'
+    if starter_readme not in py_embedded:
+        out.append('python_client_embedded_files did not discover %s' % starter_readme)
+    for label, paths, want in (
+            ('py source', ['crates/cerulion_py/src/lib.rs'], True),
+            ('docs/python.md', ['docs/python.md'], True),
+            ('starter README.md', [starter_readme], True),
+            ('cli_engine unembedded AGENTS.md', ['crates/cerulion_cli_engine/AGENTS.md'], False),
+            ('cerulion_core src', ['crates/cerulion_core/src/lib.rs'], True),
+            ('cerulion_core test only', ['crates/cerulion_core/tests/replay_test.rs'], False),
+            ('vizd unrelated', sources, False),
+            ('unrelated doc', ['docs/user-api.md'], False),
+            ('harness', ['harness/install.sh'], False),
+            ('ci.yml', ['.github/workflows/ci.yml'], True)):
+        got, reasons = classify_python_client_paths(
+            paths, repo, root_metadata=metadata, py_metadata=py_meta_live,
+            ci_text=ci_text_live, extra_test_files=py_test_files,
+            extra_embedded_files=py_embedded)
+        if got != want:
+            out.append('python-client live route %s -> %s (%s), wanted %s'
+                       % (label, got, reasons, want))
     return out
 
 
@@ -3471,17 +3587,284 @@ def changed_paths(repo, base, head):
     return sorted(path for path in out.split('\0') if path)
 
 
-def load_metadata(repo, path):
+def load_metadata(repo, path, manifest_path=None):
     if path:
         with open(path, encoding='utf-8') as handle:
             return json.load(handle)
+    cmd = ['cargo', 'metadata', '--format-version', '1', '--no-deps']
+    if manifest_path:
+        cmd.extend(['--manifest-path', manifest_path])
     try:
-        out = subprocess.run(['cargo', 'metadata', '--format-version', '1', '--no-deps'],
-                             cwd=repo, check=True, stdout=subprocess.PIPE,
+        out = subprocess.run(cmd, cwd=repo, check=True, stdout=subprocess.PIPE,
                              stderr=subprocess.PIPE).stdout
     except (OSError, subprocess.CalledProcessError) as err:
         raise RouterError('cargo metadata failed: %s' % err)
     return json.loads(out)
+
+
+# ---------------------------------------------------------------------------
+# Code-derived routing for the Python client workspace (`crates/cerulion_py`)
+# ---------------------------------------------------------------------------
+
+PY_WORKSPACE_DIR = 'crates/cerulion_py'
+PY_JOB_ID = 'python-client'
+PY_JOB_IDS = (PY_JOB_ID, 'python-client-cli-e2e')
+
+
+def python_client_ci_packages(ci_text, members):
+    """Root-workspace packages named by `-p`/`--package` in ci.yml's python-client jobs."""
+    found = set()
+    jobs = dict(ci_jobs(ci_text))
+    for job_id in PY_JOB_IDS:
+        body = jobs.get(job_id, '')
+        for line in _code_lines(body):
+            for match in re.finditer(r'(?:^|\s)(?:-p|--package)(?:\s+|=)([A-Za-z0-9_-]+)', line):
+                pkg = match.group(1)
+                if pkg in members:
+                    found.add(pkg)
+    return sorted(found)
+
+
+def _extract_repo_root_path(node):
+    """Return a repo-relative path for `Path(__file__)[.resolve()].parents[3] / ...`."""
+    parts = []
+    cur = node
+    while isinstance(cur, ast.BinOp) and isinstance(cur.op, ast.Div):
+        if not (isinstance(cur.right, ast.Constant) and isinstance(cur.right.value, str)):
+            return None
+        parts.append(cur.right.value)
+        cur = cur.left
+    if not parts:
+        return None
+    if not isinstance(cur, ast.Subscript):
+        return None
+    idx = cur.slice
+    if not (isinstance(idx, ast.Constant) and idx.value == 3):
+        return None
+    if not (isinstance(cur.value, ast.Attribute) and cur.value.attr == 'parents'):
+        return None
+    parts.reverse()
+    joined = posixpath.normpath('/'.join(p.strip('/') for p in parts if p.strip('/')))
+    if not joined or joined == '.' or joined.startswith('..'):
+        return None
+    return joined
+
+
+def python_client_test_files(repo):
+    """Repo-relative files outside `crates/cerulion_py` read by its pytest suite."""
+    tests_dir = os.path.join(repo, PY_WORKSPACE_DIR, 'tests')
+    found = set()
+    if not os.path.isdir(tests_dir):
+        return found
+    for name in sorted(os.listdir(tests_dir)):
+        if not name.endswith('.py'):
+            continue
+        full = os.path.join(tests_dir, name)
+        if not os.path.isfile(full):
+            continue
+        try:
+            with open(full, encoding='utf-8') as handle:
+                tree = ast.parse(handle.read(), filename=full)
+        except (OSError, SyntaxError):
+            continue
+        for node in ast.walk(tree):
+            if isinstance(node, ast.BinOp) and isinstance(node.op, ast.Div):
+                rel = _extract_repo_root_path(node)
+                if rel and not (rel == PY_WORKSPACE_DIR or rel.startswith(PY_WORKSPACE_DIR + '/')):
+                    found.add(rel)
+    return {p for p in found if not any(other.startswith(p + '/') for other in found)}
+
+
+def python_client_package_closure(root_packages, py_metadata, ci_packages):
+    """Transitive normal+build root-workspace closure required by the Python client."""
+    seeds = set(ci_packages) & set(root_packages)
+    if not isinstance(py_metadata, dict) or not isinstance(py_metadata.get('packages'), list):
+        raise RouterError('the Python client metadata document is not a cargo metadata object')
+    for pkg in py_metadata['packages']:
+        for dep in pkg.get('dependencies', ()):
+            name = dep.get('name')
+            if name in root_packages:
+                seeds.add(name)
+    closure = set()
+    stack = sorted(seeds)
+    while stack:
+        name = stack.pop()
+        if name in closure or name not in root_packages:
+            continue
+        closure.add(name)
+        for dep, kinds in sorted(root_packages[name].member_deps.items()):
+            if kinds & {'normal', 'build'} and dep not in closure:
+                stack.append(dep)
+    return closure
+
+
+def _owner_of_path(path, packages):
+    best = None
+    best_len = -1
+    for name, pkg in packages.items():
+        if pkg.dir and (path == pkg.dir or path.startswith(pkg.dir + '/')):
+            if len(pkg.dir) > best_len:
+                best = name
+                best_len = len(pkg.dir)
+    return best
+
+
+def python_client_embedded_files(repo, root_packages, py_metadata, closure):
+    """Repo-relative files embedded via `include_str!`/`include_bytes!`/`include!`
+    from non-test Rust sources in the Python client closure and workspace."""
+    found = set()
+    roots = [root_packages[name].dir for name in sorted(closure) if name in root_packages]
+    py_members = set(py_metadata.get('workspace_members', ())) if isinstance(py_metadata, dict) else set()
+    repo_real = os.path.realpath(repo)
+    py_dirs = []
+    for pkg in py_metadata.get('packages', ()) if isinstance(py_metadata, dict) else ():
+        if py_members and pkg.get('id') not in py_members:
+            continue
+        manifest = pkg.get('manifest_path')
+        if not manifest:
+            continue
+        manifest_dir = os.path.dirname(manifest)
+        rel_dir = os.path.relpath(os.path.realpath(manifest_dir), repo_real).replace(os.sep, '/')
+        if not rel_dir.startswith('..'):
+            py_dirs.append(rel_dir)
+    if not py_dirs:
+        py_dirs.append(PY_WORKSPACE_DIR)
+    roots.extend(sorted(set(py_dirs)))
+
+    seen_files = set()
+    for base_dir in roots:
+        abs_base = os.path.join(repo, base_dir)
+        if not os.path.isdir(abs_base):
+            continue
+        for cur, dirs, files in os.walk(abs_base):
+            rel_dir = os.path.relpath(cur, abs_base).replace(os.sep, '/')
+            if rel_dir == '.':
+                dirs[:] = [d for d in sorted(dirs) if d not in ('tests', 'benches', 'examples', 'target')]
+            else:
+                dirs[:] = [d for d in sorted(dirs) if d != 'target']
+            for fn in sorted(files):
+                if not fn.endswith('.rs'):
+                    continue
+                full = os.path.join(cur, fn)
+                rel_rs = os.path.relpath(full, repo).replace(os.sep, '/')
+                if rel_rs in seen_files:
+                    continue
+                seen_files.add(rel_rs)
+                try:
+                    with open(full, encoding='utf-8') as handle:
+                        text = handle.read()
+                except OSError:
+                    continue
+                scan = scan_rust(text)
+                here = posixpath.dirname(rel_rs)
+                for _, shape, value, in_test in scan.includes:
+                    if in_test:
+                        continue
+                    if shape == 'file':
+                        target = posixpath.normpath(posixpath.join(here, value))
+                    elif shape == 'manifest':
+                        target = posixpath.normpath(posixpath.join(base_dir, value.lstrip('/')))
+                    else:
+                        continue
+                    if target and not target.startswith('..'):
+                        found.add(target)
+    return found
+
+
+def classify_python_client_paths(changed, repo, root_metadata=None, py_metadata=None,
+                                 ci_text=None, extra_test_files=None,
+                                 extra_embedded_files=None):
+    """Code-derived routing for `crates/cerulion_py` over a list of changed paths.
+
+    Returns `(selected: bool, reasons: list[str])`. Every input is derived from:
+      * `crates/cerulion_py/Cargo.toml` metadata (path deps into the root workspace);
+      * `.github/workflows/ci.yml`'s `python-client` job (`-p` root builds);
+      * `crates/cerulion_py/tests/*.py` repo-root file references (e.g. `docs/python.md`);
+      * `include_str!`/`include_bytes!`/`include!` targets in non-test closure Rust sources;
+      * global workspace/CI inputs (fail-closed on unknown paths).
+    """
+    paths = [p.strip() for p in changed if p and p.strip()]
+    if not paths:
+        return False, []
+    if root_metadata is None:
+        root_metadata = load_metadata(repo, None)
+    if py_metadata is None:
+        py_metadata = load_metadata(repo, None, manifest_path=os.path.join(
+            repo, PY_WORKSPACE_DIR, 'Cargo.toml'))
+    if ci_text is None:
+        ci_path = os.path.join(repo, CI_WORKFLOW)
+        try:
+            with open(ci_path, encoding='utf-8') as handle:
+                ci_text = handle.read()
+        except OSError as err:
+            raise RouterError('cannot read %s: %s' % (ci_path, err))
+    root_packages = build_model(root_metadata)
+    ci_pkgs = python_client_ci_packages(ci_text, set(root_packages))
+    closure = python_client_package_closure(root_packages, py_metadata, ci_pkgs)
+    machinery = sorted(set(ci_tools_paths(ci_text)))
+    test_files = set(python_client_test_files(repo)) if extra_test_files is None else set(extra_test_files)
+    embedded_files = (
+        python_client_embedded_files(repo, root_packages, py_metadata, closure)
+        if extra_embedded_files is None else set(extra_embedded_files)
+    )
+
+    reasons = []
+
+    def note(reason):
+        if reason not in reasons:
+            reasons.append(reason)
+
+    for path in sorted(set(paths)):
+        hit_global = False
+        for prefix, reason in GLOBAL_PATHS:
+            if path == prefix or (prefix.endswith('/') and path.startswith(prefix)):
+                note('global:%s' % reason)
+                hit_global = True
+                break
+        if hit_global:
+            continue
+        if path in ('Cargo.toml', 'Cargo.lock', 'clippy.toml', 'deny.toml') \
+                or path.startswith('rust-toolchain'):
+            note('global:%s' % path)
+            continue
+        for token in machinery:
+            if path == token or path.startswith(token.rstrip('/') + '/') or \
+                    (not token.endswith('/') and path.startswith(token)):
+                note('global:ci-machinery:%s' % token)
+                hit_global = True
+                break
+        if hit_global:
+            continue
+        if path == PY_WORKSPACE_DIR or path.startswith(PY_WORKSPACE_DIR + '/'):
+            note('workspace:%s' % PY_WORKSPACE_DIR)
+            continue
+        if path in test_files or any(path.startswith(t + '/') for t in test_files):
+            note('test-input:%s' % path)
+            continue
+        if path in embedded_files:
+            note('embedded-input:%s' % path)
+            continue
+        owner = _owner_of_path(path, root_packages)
+        if owner is not None:
+            if owner in closure:
+                pkg_dir = root_packages[owner].dir
+                rel = path[len(pkg_dir) + 1:] if path.startswith(pkg_dir + '/') else ''
+                if rel.startswith(('tests/', 'benches/', 'examples/')) or rel.endswith('.md'):
+                    continue
+                note('crate:%s' % owner)
+            continue
+        first = path.split('/', 1)[0]
+        if first in ('docs', 'benches', 'examples', 'harness') and '/' in path:
+            continue
+        if path in ROOT_MARKDOWN:
+            continue
+        if path.startswith('.github/workflows/') and path != CI_WORKFLOW:
+            continue
+        if path.startswith('crates/cerulion_android/android/'):
+            continue
+        note('unknown-path:%s' % path)
+
+    return bool(reasons), reasons
 
 
 def route(repo, base, head, metadata, scan_cache=None, reader=None):
@@ -3526,6 +3909,58 @@ def dump(doc):
     return json.dumps(doc, indent=1, sort_keys=True) + '\n'
 
 
+def _load_or_build_python_client_inputs(repo, cache_path):
+    """Load or populate cached static inputs for `--python-client` self-tests."""
+    if cache_path and os.path.isfile(cache_path) and os.path.getsize(cache_path) > 0:
+        try:
+            with open(cache_path, encoding='utf-8') as handle:
+                cached = json.load(handle)
+            return (
+                cached['root_metadata'],
+                cached['py_metadata'],
+                cached['ci_text'],
+                cached['test_files'],
+                cached['embedded_files'],
+            )
+        except (OSError, ValueError, KeyError):
+            pass
+
+    root_metadata = load_metadata(repo, None)
+    py_metadata = load_metadata(repo, None, manifest_path=os.path.join(
+        repo, PY_WORKSPACE_DIR, 'Cargo.toml'))
+    ci_path = os.path.join(repo, CI_WORKFLOW)
+    try:
+        with open(ci_path, encoding='utf-8') as handle:
+            ci_text = handle.read()
+    except OSError as err:
+        raise RouterError('cannot read %s: %s' % (ci_path, err))
+    root_packages = build_model(root_metadata)
+    ci_pkgs = python_client_ci_packages(ci_text, set(root_packages))
+    closure = python_client_package_closure(root_packages, py_metadata, ci_pkgs)
+    test_files = sorted(python_client_test_files(repo))
+    embedded_files = sorted(python_client_embedded_files(
+        repo, root_packages, py_metadata, closure))
+
+    if cache_path:
+        tmp_path = '%s.tmp.%d' % (cache_path, os.getpid())
+        try:
+            with open(tmp_path, 'w', encoding='utf-8') as handle:
+                json.dump({
+                    'root_metadata': root_metadata,
+                    'py_metadata': py_metadata,
+                    'ci_text': ci_text,
+                    'test_files': test_files,
+                    'embedded_files': embedded_files,
+                }, handle)
+            os.replace(tmp_path, cache_path)
+        except OSError:
+            try:
+                os.unlink(tmp_path)
+            except OSError:
+                pass
+    return root_metadata, py_metadata, ci_text, test_files, embedded_files
+
+
 def main(argv):
     parser = argparse.ArgumentParser(description='Per-binary test selection, shadow mode.')
     parser.add_argument('--base', help='the base commit')
@@ -3537,10 +3972,34 @@ def main(argv):
     parser.add_argument('--self-test', action='store_true')
     parser.add_argument('--live-check', action='store_true',
                         help='check shapes the real workspace keeps, over this checkout')
+    parser.add_argument('--python-client', action='store_true',
+                        help='classify changed paths from stdin for crates/cerulion_py')
     parser.add_argument('--fixture-dump', action='store_true', help=argparse.SUPPRESS)
     args = parser.parse_args(argv)
     if args.self_test:
         return self_test()
+    if args.python_client:
+        repo = args.repo or os.path.dirname(os.path.dirname(os.path.dirname(
+            os.path.abspath(__file__))))
+        try:
+            paths = [line.strip() for line in sys.stdin.read().splitlines() if line.strip()]
+            cache_path = os.environ.get('CI_TEST_ROUTER_PY_INPUTS_CACHE') or ''
+            if cache_path:
+                root_md, py_md, ci_txt, test_files, embedded_files = (
+                    _load_or_build_python_client_inputs(repo, cache_path)
+                )
+                selected, reasons = classify_python_client_paths(
+                    paths, repo, root_metadata=root_md, py_metadata=py_md,
+                    ci_text=ci_txt, extra_test_files=test_files,
+                    extra_embedded_files=embedded_files)
+            else:
+                selected, reasons = classify_python_client_paths(paths, repo)
+        except RouterError as err:
+            print('ci_test_router: %s' % err, file=sys.stderr)
+            return 2
+        print('python_macos=%s' % ('true' if selected else 'false'))
+        print('reason=%s' % (','.join(reasons) if reasons else 'none'))
+        return 0
     if args.live_check:
         try:
             complaints = live_self_check()

@@ -1,14 +1,19 @@
 # Unitree G1 DDS ingress bridge graph.
 #
-# Runs the generic `dds_bridge` node with `graphs/g1.bridge.yaml` as
+# Runs the generic `dds_bridge` node with `graphs/g1.bridge.yaml` (hardware)
+# or `graphs/g1.mujoco.bridge.yaml` (local MuJoCo loopback simulation) as
 # `DDS_BRIDGE_CONFIG`. Mirrors `graphs/bridge.yaml`'s fixed four-port
 # contract (all four compile-time outputs must stay declared so the macro
 # tick wrapper resolves every output proxy; unmapped ports stay silent).
 #
-# RUN:
-#   export GO2_IFACE=<robot-lan-ip-or-127.0.0.1>
+# RUN (hardware):
+#   export GO2_IFACE=<robot-lan-ip>
 #   export DDS_BRIDGE_CONFIG=graphs/g1.bridge.yaml
 #   ulimit -n 65536
+#   cerulion graph run g1_bridge --release --single-process
+#
+# RUN (local MuJoCo simulation, no GO2_IFACE needed):
+#   export DDS_BRIDGE_CONFIG=graphs/g1.mujoco.bridge.yaml
 #   cerulion graph run g1_bridge --release --single-process
 
 prefix: g1

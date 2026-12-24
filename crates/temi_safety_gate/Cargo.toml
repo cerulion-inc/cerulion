@@ -1,0 +1,29 @@
+# SPDX-License-Identifier: AGPL-3.0-only
+[package]
+name = "temi_safety_gate"
+version.workspace = true
+edition.workspace = true
+license.workspace = true
+repository.workspace = true
+homepage.workspace = true
+rust-version.workspace = true
+description = "Temi V3 teleop safety gate: 300 ms monotonic deadman watchdog, pilot velocity/tilt clamps, and 6-level local-override and E-stop precedence"
+publish = false
+
+[lib]
+crate-type = ["rlib"]
+
+[dependencies]
+cerulion_core = { workspace = true }
+native_ros2_messages = { workspace = true }
+serde = { version = "1", features = ["derive"] }
+serde_json = "1"
+thiserror = "2"
+tracing = "0.1"
+
+[dev-dependencies]
+cerulion_bag = { workspace = true }
+tempfile = "3"
+
+[lints]
+workspace = true
