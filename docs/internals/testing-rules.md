@@ -71,10 +71,11 @@ patch behind fails rather than passing on the error text alone.
 ## 6. Review threads close on evidence
 
 Every reply names the commit that fixes the thread, the mechanism that was wrong and the
-regression test that now pins it; a thread whose defect is still open stays open, and a
-correct remark that is out of scope is recorded with the exact oracle to add.
-Resolving a thread is a claim that the tree is fixed, and agreement costs nothing, so the
-reply carries the proof instead.
+regression test that now pins it. A thread whose severe defect is still open stays open. A
+lesser defect, or a correct remark that is out of scope, is filed as an issue with the exact
+oracle to add, and its thread closes once the reply links that issue.
+Resolving a thread is a claim that the tree is fixed or the defect is filed, and agreement
+costs nothing, so the reply carries the proof instead.
 
 Shape, no file yet: the thread reply and the commit it cites are the artifact here, and
 the regression test named in the reply is the part that outlives the conversation.

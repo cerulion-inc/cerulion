@@ -101,7 +101,7 @@ strictest clippy accepts (`if let` over `is_some()`+`unwrap()`).
   every push and fixes HIGH/MEDIUM there): ONE read per head; SEVERE findings (bug, correctness,
   data loss, security, broken contract) fixed in-PR in ONE swept push, the rest FILED as a
   separate issue (one per PR); no PR absorbs another's work. An agent enqueues unasked once required
-  checks are green, code quality is 5/5 and every thread is resolved.
+  checks pass, code quality is 5/5 and every thread is fixed, refuted or filed.
 - Review discipline: (1) after every major chunk run the two-pass review - pass 1 (correctness,
   silent failures, type design, test coverage) finds; fix HIGH + MEDIUM-actionable; pass 2
   (comment accuracy in place of type design) validates the fixes and catches their
