@@ -167,6 +167,21 @@ fn spawn_bagd(
     std::thread::spawn(move || run_bagd(mgr, cfg, shutdown))
 }
 
+/// [`spawn_bagd`], carrying the test's `tracing` span onto the recorder thread
+/// so `#[tracing_test::traced_test]` still captures recorder logs while the
+/// test thread bounds the recorder join.
+fn spawn_bagd_traced(
+    mgr: Arc<TransportManager>,
+    cfg: BagdConfig,
+    shutdown: Arc<AtomicBool>,
+) -> JoinHandle<Result<BagdSummary, BagdError>> {
+    let span = tracing::Span::current();
+    std::thread::spawn(move || {
+        let _entered = span.enter();
+        run_bagd(mgr, cfg, shutdown)
+    })
+}
+
 fn schema_of(topic: &str) -> TopicSchema {
     TopicSchema {
         topic: topic.to_string(),
@@ -205,24 +220,6 @@ fn finish(
 ) -> BagdSummary {
     shutdown.store(true, Ordering::Relaxed);
     join_bagd(handle, shutdown, what).expect("the recorder must finalize cleanly")
-}
-
-/// Signal the recorder to stop when this drops — INCLUDING on an unwind.
-///
-/// Every arm but ARM 10 runs `run_bagd` on a spawned thread and the TEST thread
-/// signals it, so a panic in the assertions still reaches `finish`. ARM 10 is the
-/// INVERSE (`run_bagd` on the test thread, stimulus on a helper, because
-/// `tracing-test` scopes its capture to the test's span), which puts the shutdown
-/// store INSIDE the helper: a stimulus panic there would leave the test thread
-/// blocked in the recorder's drive loop FOREVER, i.e. a hung test rather than a
-/// failing one — the unbounded cross-thread wait class `shm_ring_test` also
-/// guards against. Held by the stimulus closure so the store happens on both exits.
-struct ShutdownOnDrop(Arc<AtomicBool>);
-
-impl Drop for ShutdownOnDrop {
-    fn drop(&mut self) {
-        self.0.store(true, Ordering::Relaxed);
-    }
 }
 
 // ---------------------------------------------------------------------------
@@ -2057,6 +2054,7 @@ fn a_deferred_arming_batch_keeps_its_catch_up() {
 
     let gate = Arc::new(cerulion_bagd::WriterStallGate::default());
     let shutdown = Arc::new(AtomicBool::new(false));
+    let _guard = StallAndShutdownGuard::new(gate.clone(), shutdown.clone());
     let mut cfg = record_cfg(
         out.clone(),
         vec![tap(&topic_decoy, false), tap(&topic, false)],
@@ -2247,10 +2245,12 @@ fn a_deferred_arming_batch_keeps_its_catch_up() {
 /// is the only place the triple is reachable at all (the production path is
 /// defer-not-drop; the drop is the A/B control seam).
 ///
-/// `run_bagd` runs on the TEST thread with the stimulus on a helper — the
-/// INVERSE of every other arm here — because `tracing-test` scopes its capture
-/// to the test's span and a spawned thread does not inherit it, so with the
-/// usual harness the warn assertion would be vacuous.
+/// `run_bagd` is spawned via [`spawn_bagd_traced`] (carrying the test's
+/// `tracing` span so `#[tracing_test::traced_test]` captures its warn) and
+/// joined under [`join_bagd_within`], while the stimulus runs on a helper
+/// guarded by [`StallAndShutdownGuard`] so a panic releases the stall gate
+/// before signalling shutdown and a wedged recorder fails promptly naming the
+/// stimulus step it reached.
 #[test]
 #[serial_test::serial]
 #[tracing_test::traced_test]
@@ -2284,21 +2284,28 @@ fn a_force_dropped_arming_batch_trips_the_impossible_triple_tripwire() {
     // retaining it, which is what strands the catch-up.
     cfg.fault_inject_force_drop_on_channel_full = true;
 
+    let step = Arc::new(StimulusStep::new("spawned"));
+    let recorder = spawn_bagd_traced(mgr.clone(), cfg, shutdown.clone());
+
     let mgr_c = mgr.clone();
     let topic_c = topic.clone();
     let ready_c = ready.clone();
     let gate_c = gate.clone();
     let shutdown_c = shutdown.clone();
+    let step_c = step.clone();
     let stimulus = std::thread::spawn(move || -> BTreeMap<char, u128> {
-        // The recorder runs on the TEST thread here, so a panic below must still
-        // stop it or this test HANGS instead of failing (see `ShutdownOnDrop`).
-        let _stop = ShutdownOnDrop(shutdown_c);
+        // Release the stall gate BEFORE signalling shutdown on both normal exit
+        // and panic unwind so a stimulus failure never parks the writer thread
+        // in `maybe_stall` while the recorder tries to finalize.
+        let _guard = StallAndShutdownGuard::new(gate_c.clone(), shutdown_c);
+        step_c.set("await_bagd_ready");
         await_bagd_ready(&ready_c, "force-drop");
         let mut status = mgr_c
             .create_data_only_subscriber(cerulion_bagd::STATUS_TOPIC)
             .expect("status subscriber");
         settle();
 
+        step_c.set("publish_prefix");
         let mut seq = 0u32;
         for _ in 0..PRE_STALL {
             writer_a.publish_raw(&frame('A', seq)).expect("publish A");
@@ -2315,6 +2322,7 @@ fn a_force_dropped_arming_batch_trips_the_impossible_triple_tripwire() {
         // rendezvoused on the recorder's own written count. A spaced burst can be
         // COMPRESSED into one batch by a loaded runner, which leaves the channel
         // empty and lets the arming frame through cleanly.
+        step_c.set("fill_channel_while_stalled");
         gate_c.engaged.store(true, Ordering::Relaxed);
         for k in 1..=FILLERS {
             writer_a.publish_raw(&frame('A', seq)).expect("publish A");
@@ -2326,6 +2334,7 @@ fn a_force_dropped_arming_batch_trips_the_impossible_triple_tripwire() {
                 "force-drop channel filler",
             );
         }
+        step_c.set("await_stall_entered");
         assert!(
             await_condition(RECORDER_JOIN_DEADLINE, || gate_c
                 .entered
@@ -2335,6 +2344,7 @@ fn a_force_dropped_arming_batch_trips_the_impossible_triple_tripwire() {
 
         // The arming frame lands on a FULL channel, so its batch — carrying the
         // catch-up it just minted — is dropped outright.
+        step_c.set("publish_arming_frame_and_await_drop");
         let mut writer_b = multi_publisher_with_provisioning(&mgr_c, &topic_c, DEEP, 4096);
         let ids: BTreeMap<char, u128> = [
             ('A', writer_a.publisher_id()),
@@ -2371,6 +2381,7 @@ fn a_force_dropped_arming_batch_trips_the_impossible_triple_tripwire() {
         // it here is safe precisely because the writer is parked in the stall:
         // it cannot be taking a batch, so the next store can only come from the
         // batch that frees the slot. Load can only DELAY this wait.
+        step_c.set("release_stall_and_await_slot_freed");
         gate_c.entered.store(false, Ordering::Relaxed);
         gate_c.engaged.store(false, Ordering::Relaxed);
         assert!(
@@ -2382,6 +2393,7 @@ fn a_force_dropped_arming_batch_trips_the_impossible_triple_tripwire() {
              would have been force-dropped exactly like the arming batch"
         );
 
+        step_c.set("publish_tail_and_await_written");
         for i in 0..TAIL {
             if i % 2 == 0 {
                 writer_a.publish_raw(&frame('A', seq)).expect("publish A");
@@ -2397,12 +2409,19 @@ fn a_force_dropped_arming_batch_trips_the_impossible_triple_tripwire() {
             u64::from(PRE_STALL + FILLERS + 1),
             "force-drop tail",
         );
-        // `_stop` drops HERE and signals the recorder — on this path and on an
-        // unwind alike.
+        step_c.set("shutdown");
+        // `_guard` drops HERE, releasing the gate before signalling shutdown.
         ids
     });
 
-    let summary = run_bagd(mgr.clone(), cfg, shutdown).expect("the recorder must finalize cleanly");
+    let summary = join_bagd_within(
+        recorder,
+        &shutdown,
+        &step,
+        RECORDER_JOIN_DEADLINE + Duration::from_secs(30),
+        "force-drop",
+    )
+    .expect("the recorder must finalize cleanly");
     let ids = stimulus.join().expect("stimulus thread");
 
     // PRECONDITIONS, not the pin: without a real drop this is the ordinary
@@ -3629,4 +3648,94 @@ fn a_headerless_frame_in_a_capture_is_labelled_and_consumes_its_ordinal() {
     cleanup(&out);
     let _ = std::fs::remove_file(&ready);
     let _ = std::fs::remove_dir_all(&dir);
+}
+
+#[test]
+fn stall_and_shutdown_guard_releases_gates_before_shutdown_on_unwind() {
+    let gate = Arc::new(cerulion_bagd::WriterStallGate::default());
+    let shutdown = Arc::new(AtomicBool::new(false));
+    gate.engaged.store(true, Ordering::Release);
+    gate.ring_hold_engaged.store(true, Ordering::Release);
+
+    let obs_gate = gate.clone();
+    let obs_shutdown = shutdown.clone();
+    let observer = std::thread::spawn(move || {
+        let deadline = Instant::now() + Duration::from_secs(5);
+        while !obs_shutdown.load(Ordering::Acquire) {
+            assert!(
+                Instant::now() < deadline,
+                "shutdown was not set within 5s after StallAndShutdownGuard unwound"
+            );
+            std::thread::sleep(Duration::from_millis(1));
+        }
+        (
+            obs_gate.engaged.load(Ordering::Acquire),
+            obs_gate.ring_hold_engaged.load(Ordering::Acquire),
+        )
+    });
+
+    let gate_unwind = gate.clone();
+    let shutdown_unwind = shutdown.clone();
+    let caught = std::panic::catch_unwind(std::panic::AssertUnwindSafe(move || {
+        let _guard = StallAndShutdownGuard::new(gate_unwind, shutdown_unwind);
+        panic!("simulated stimulus failure while stall gate is engaged");
+    }));
+    assert!(caught.is_err(), "simulated panic must unwind");
+
+    let (engaged_at_shutdown, ring_hold_at_shutdown) =
+        observer.join().expect("observer thread must finish");
+    assert!(
+        !engaged_at_shutdown,
+        "engaged must already be false when shutdown becomes true"
+    );
+    assert!(
+        !ring_hold_at_shutdown,
+        "ring_hold_engaged must already be false when shutdown becomes true"
+    );
+    assert!(
+        shutdown.load(Ordering::Acquire),
+        "shutdown must be set on unwind"
+    );
+}
+
+#[test]
+fn join_bagd_within_fails_promptly_naming_the_stimulus_step() {
+    let release = Arc::new(AtomicBool::new(false));
+    let shutdown = Arc::new(AtomicBool::new(false));
+    let step = StimulusStep::new("publish_arming_frame_and_await_drop");
+
+    let release_c = release.clone();
+    let stalled_recorder = std::thread::spawn(move || {
+        while !release_c.load(Ordering::Acquire) {
+            std::thread::sleep(Duration::from_millis(5));
+        }
+    });
+
+    let started = Instant::now();
+    let result = try_join_bagd_within(
+        stalled_recorder,
+        &shutdown,
+        &step,
+        Duration::from_millis(50),
+        "force-drop-bound-check",
+    );
+    let elapsed = started.elapsed();
+
+    let (stalled_recorder, msg) =
+        result.expect_err("a recorder that does not finalize must fail the bounded join");
+    // Unblock and explicitly join the helper thread before asserting on the diagnostic.
+    release.store(true, Ordering::Release);
+    stalled_recorder
+        .join()
+        .expect("dummy recorder thread must exit cleanly");
+
+    assert!(
+        msg.contains("force-drop-bound-check")
+            && msg.contains("publish_arming_frame_and_await_drop"),
+        "bounded join failure must name the test label and last stimulus step; got: {msg}"
+    );
+    assert!(
+        elapsed < Duration::from_secs(5),
+        "bounded join must fail promptly near its 50ms deadline, took {elapsed:?}"
+    );
 }

@@ -48,6 +48,8 @@ scheduler-trace rings without requiring `--record`. Declining those rings with
 it: its retained trace, its checkpoint boundary and every frame its trace reads.
 `cerulion flashback` prints that verdict when the capture lands, and
 `anchor.resimmable_reason` in the bag's `__cerulion/flashback.json` says why.
+`cerulion bag info` shows both fields. It does not run replay or verify its
+outputs.
 
 What makes that possible is that **every multi-process `cerulion graph run`
 provisions the scheduler-trace rings**, whether or not you asked it to record.
@@ -97,6 +99,10 @@ is refused, since per-rank resume is not supported. A capture whose window
 reaches step 0 on every rank carries its whole trace from step 0, beside the
 checkpoints it holds, and `bag play --resim` re-executes it from the start.
 
+When replay is refused because worker rank 0 has no recorded step boundary,
+`anchor.resimmable_reason` names rank 0. Another worker's boundary cannot
+establish rank 0's starting step.
+
 ---
 
 ## Taking a capture by hand
@@ -135,6 +141,14 @@ reports incomplete coverage, even if no missing source could be named.
 
 Retention is a dashcam contract: oldest captures rotate away when either cap is
 reached, and `--pin` exempts one from that.
+
+In `cerulion bag info`, `NO GAPS (channel coverage only)` means the capture
+has channels for the producers the recorder found. It does not verify frame
+delivery. The recorder can be ready before it has attached to a source. For
+each late tap, the report says whether that source has a frame in the capture.
+It shows the first readable wire timestamp if one is available. Coverage
+at the start of the stream remains unknown. If you can repeat the operation,
+confirm a test frame appears in a capture before retrying.
 
 The 30 s back-window is not an arbitrary round number: it is the 15 s forward
 window plus the 15 s anchor cadence, because a capture covering `[T−15s, T+15s]`
@@ -177,6 +191,23 @@ alongside them. The
 [environment-variable reference](user-api.md#environment-variables) lists the
 same switches.
 
+Automatic captures have a **60-second cooldown per cause**. A cause is a
+trigger kind and subject. For example, stalls on two topics are separate
+causes. The cooldown starts when a cause starts or joins a capture. A new
+request can still join an open capture. Recovery does not reset the cooldown.
+On restart, the recorder uses each saved bag's modification time and
+`.mcap.cause` file to restore the cooldown.
+
+A continuous stall triggers only once. If the cooldown prevents a new stall
+from starting a capture, the recorder retries once at expiry unless the
+monitor has cleared that stall. A stall that joins an open capture gets no
+separate retry. The recorder also does not retry a stall request refused
+because the writer is busy or the hourly cap is full.
+
+When a retry starts a capture, the bag records the original verdict time on
+the monitor clock. The capture window covers the retry, so earlier frames
+may already have left the window.
+
 If a topic publishes only on request, set `CERULION_FLASHBACK_STALL_EXCLUDE_TOPICS`
 to its exact name before starting the run. For example, run
 `export CERULION_FLASHBACK_STALL_EXCLUDE_TOPICS=/camera/image` to prevent normal
@@ -191,15 +222,32 @@ disables automatic stall captures for every topic.
 
 ## What a capture says about itself
 
-Open one with `cerulion bag info`. Beyond the frames, a capture carries:
+Open one with `cerulion bag info`. It lists the recorded triggers and replay
+verdict from the MCAP, even if you copy the file on its own. If the command
+identifies a capture but cannot read that evidence, it reports it as unknown.
+It reports how many distinct triggers the recorder omitted when that count
+is available, and labels an inexact count as a bound. If you slice or migrate
+the bag, the copied manifest describes the source capture. It cannot tell
+you whether the derived file is eligible for replay. For a late tap, the
+first observed wire timestamp and any report of missing frames apply to
+the file you opened. In a slice, filtering can move that first observation
+later or remove all frames for the topic.
+
+Beyond the frames, a capture carries:
 
 | Attachment | What it holds |
 |---|---|
 | `__cerulion/flashback.json` | What the capture was ABOUT: `causes[]` (each with the `detail` your `--note` became), the window it claimed (`span_ms`) against the window it achieved (`achieved_span_ms`), a `handoff` object saying what this recorder was given, and `anchor.resimmable`, whether `bag play --resim all --verify` can judge this bag: its trace, its checkpoint and every frame its trace reads are in it. |
+| `__cerulion/capture_recorder_health.json` | Per-topic recorder drain health (`frames_recorded`, `frames_lost`, `gap_events`, `headerless`, and absorbance diagnostics) snapshotted when the capture closes. Counts are **cumulative over the standing recorder's lifetime** up to capture close, not scoped only to frames still retained inside the rolling window. A gap does not identify its cause. |
 | `__cerulion/state_coverage.json` | The node-state side: which nodes have an anchor, and which were skipped and why. Absent when the recorder had nothing to say about the state plane. |
 | `graph.yaml`, `env.json` | The graph as executed and the environment it ran in. Bare names, not `__cerulion/`-prefixed: that namespace is reserved for manifests the recorder mints itself. |
 | `__cerulion/recorder.json` | The host that wrote the bag, so a reader can warn about cross-architecture float skew, and the replay contract its trace is judged under (`trace_format`, `coordination`, `node_external`, `node_inputs`). A run that could not write it into its run directory warns, and a capture of it that carries the trace carries no `graph.yaml` either, so `anchor.resimmable` is false. A capture whose `recorder.json` cannot be read as a JSON object, or stamps a `coordination` this build does not know, is not resimmable either, since `bag play --resim` refuses it. |
 | `__cerulion/trace_manifest_rank<N>.json` | Which node ids the rank's trace records refer to. `bag play --resim` needs it to resolve a FIRE to a node. |
+
+The first sequence a tap sees sets its baseline. Frames before attachment
+and frames that age out of the window do not count as gaps. A zero count
+does not prove a complete capture. Check `gap_detection_disabled_reason`
+for topics with multiple publishers or nonmonotonic sequences.
 
 `anchor.resimmable` is the field to read first: a plain `true`/`false`, always
 present. (The three-valued one is `cerulion flashback`'s own verdict LINE, which
@@ -229,26 +277,54 @@ A capture's trace ends at the last step each rank finished recording: a step
 is kept only when the trace also holds that rank's next step boundary, so a
 capture taken while a step was running never holds an output whose read record
 it lacks. A step that shares the final step's gating-clock target is removed
-with it, because their frames carry one stamp. `handoff.trace_end_cut` says how
-many steps this removed. Their frames stay in the bag at their own step's
+with it, because their frames carry one stamp. `handoff.trace_end_cut_steps`
+stores the number of removed steps, including zero. `handoff.trace_end_cut`
+describes the cut in words. Their frames stay in the bag at their own step's
 target, after the covered range (`anchor.resim_covered_through_ns`), and
 `bag play --resim --verify` reports them as trailing rather than comparing
 them. A capture that leaves some rank with no complete step while another rank
 keeps one is not resimmable, and `anchor.resimmable_reason` names the rank.
 
-Each worker rank's trace begins at that rank's own checkpoint, or, for a rank
-that kept none, where its retained trace begins, so the ranks of one capture can
-begin at different steps. A capture of a free-run graph with several worker
-ranks is resimmable only when every worker rank begins at step 0. When the
-retained trace still begins at step 0 on every rank, the capture carries that
-whole trace beside its checkpoints instead, and is resimmable from the start
-when the frames its trace reads are in the bag. Otherwise, when one
-begins at step 0 and another past it, as when one rank's retained trace begins
-past step 0, `anchor.resimmable_reason` names each rank
-that kept a step boundary and the step it begins at. When every rank that kept a
-step boundary begins at step 0 and a worker rank's trace holds none,
-`anchor.resimmable_reason` names that rank. When rank 0 begins past step 0, the
-capture is not resimmable either, since per-rank resume is not supported.
+For a single-worker bag, a positive cut count shows that the recorder saw a
+later boundary. Verification reads the description only for older bags that
+lack the count. If the bag still carries a final boundary with no other trace
+records for that step and no evidence of a successor, `--verify` stops before
+that step. The verdict names the unverified step, and the JSON report records
+it as `covered_range.unverified_final_step`. A pass covers only the preceding
+steps. The bag keeps its original frames and trace. If the trace proves no
+complete step, verification refuses the bag.
+
+A free-run capture with several workers can replay from startup when every
+worker's retained trace starts at step 0 and the bag holds the frames it
+reads. In that case the capture keeps the whole trace beside its checkpoints.
+Otherwise each worker keeps the steps after its own checkpoint, or its whole
+retained trace if it has no checkpoint.
+
+Read `anchor.resimmable_reason` to inspect the workers. It names a worker
+with no step boundary. For workers that start at different steps or mid-run,
+it reports each first step and checks the preceding checkpoint for every
+node that ran on that worker. A worker starting at step 0 needs no checkpoint.
+
+The checkpoint reader checks worker assignments against available trace
+manifests. When the bag maps state rings to workers, the reader also checks
+local node indices. An older single-ring bag without that map uses its own
+state indices. An extra checkpoint for a node outside the graph can remain
+unused. A conflicting assignment is refused, and the trace cannot supply a
+missing state ring mapping for a multi-worker capture.
+
+- `Checkpoints complete` means every required checkpoint is present.
+- `PARTIAL RECONSTRUCTED` means a worker lacks state but the bag accounts
+  for its inputs and outputs. Inspection can prove this for native nodes
+  with no ports and no reads, or a single native sink with one input, no
+  outputs and one identified frame per fire. The sink requires a supported
+  trace format of 13 or later because earlier formats can omit single takes.
+  Each frame, including a single-frame trigger drain, must be in the bag
+  under the recorded writer and sequence.
+- `PARTIAL UNVERIFIED` means the bag does not prove every input and output
+  for a worker missing state, or a required frame is missing.
+
+None of these inspections runs a worker or enables multi-worker resume.
+For a full replay, record from startup with `cerulion graph run --record`.
 
 ---
 
@@ -381,6 +457,18 @@ The rolling frame window is separate, and sized from the memory this process may
 actually use: that figure divided by 16, floored at 320 MiB and ceilinged at
 8 GiB. `CERULION_FLASHBACK_WINDOW_MAX_MB` overrides it.
 
+On a window-only Flashback run (Flashback enabled, without `--record` or
+`--no-rings`), the runtime also raises the **create-only** iceoryx2 service
+buffer floor so high-rate topics do not clamp to the stock 16-slot ceiling:
+graph-owned single-writer topics scale from `CERULION_FLASHBACK_TAP_BUDGET_MB`
+(default 64 MiB) divided by the topic's slot size, bounded between 16 and 1024
+slots (large-slice topics stay at 16, small high-rate topics scale up to 1024),
+and external or discovered topics use a create-only floor of 64 slots. Neither
+raises the open requirement, so a producer graph still attaches cleanly when a
+consumer graph or CLI tool created the topic first at a shallower buffer, and
+runs with `CERULION_FLASHBACK=off` or `--no-rings` keep the stock 16-slot
+default.
+
 "May actually use" is the tighter of the machine's own total and the cgroup
 ceiling binding the process, so a container sizes its window from its own share
 rather than from the host it happens to run on. That cgroup ceiling is the
@@ -470,7 +558,11 @@ another's begins at step 0, the ranks begin apart. Re-executing ranks that begin
 apart is not supported, so the capture is stamped not resimmable, and
 `anchor.resimmable_reason` names each rank and the step it begins at. Record
 the run with `cerulion graph run --record`. A capture of that shape written by
-2.1.0 or earlier can claim `anchor.resimmable: true`.
+2.1.0 or earlier can claim `anchor.resimmable: true`. Replay checks the recorded
+steps before running any worker. It refuses a Flashback capture with mixed
+starts even when the stored verdict says otherwise. The Flashback manifest
+or `window_capture: true` in `record_coverage.json` identifies a capture.
+A continuous free-run recording can still include a worker that joined late.
 
 **A topic that first publishes mid-recording gets no channel.** A
 bag's channel set is fixed when the bag is created, so a producer that appears

@@ -368,6 +368,26 @@ struct Machine<'a> {
 /// `None` otherwise. It never fails the verb: a terminal it cannot read or
 /// write is logged and treated as a no.
 pub fn check_rust(dir: &Path) -> Option<PathBuf> {
+    check_rust_with_wording(dir, OffPathHint::Setup)
+}
+
+/// [`check_rust`] before `cerulion node build`. Same check and same result,
+/// except that a Cargo found only in Cargo's home `bin` directory gets the
+/// hint that says this build uses it.
+pub fn check_rust_before_build(dir: &Path) -> Option<PathBuf> {
+    check_rust_with_wording(dir, OffPathHint::Build)
+}
+
+/// Which wording a Cargo found only in Cargo's home `bin` directory gets.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+enum OffPathHint {
+    /// `workspace create` and `workspace init`, which build nothing.
+    Setup,
+    /// `node build`, which runs that Cargo.
+    Build,
+}
+
+fn check_rust_with_wording(dir: &Path, hint: OffPathHint) -> Option<PathBuf> {
     use std::io::IsTerminal as _;
     // A device cross-builds its nodes on a host; `node build` says so itself.
     if cfg!(target_os = "android") {
@@ -389,6 +409,13 @@ pub fn check_rust(dir: &Path) -> Option<PathBuf> {
     let has_rustup = rustup.is_some();
     let probe_dir = cargo_dir.clone();
     let rustup_path = rustup.as_ref().map(|rustup| rustup.path.clone());
+    // `node build` runs cargo in the workspace root, so its notice looks for
+    // cargo on `PATH` from there too, as the fallback does. Workspace setup
+    // builds nothing and keeps looking from the CLI's own directory.
+    let path_cwd = match hint {
+        OffPathHint::Build => Some(dir),
+        OffPathHint::Setup => None,
+    };
     let mut probe = |front: Option<&Path>| {
         probe_cargo(
             dir,
@@ -396,10 +423,12 @@ pub fn check_rust(dir: &Path) -> Option<PathBuf> {
             front,
             probe_dir.as_deref(),
             rustup_path.as_deref(),
+            path_cwd,
         )
     };
     let mut install = |route: &InstallRoute| run_install(route);
     let checked = check_rust_with(
+        hint,
         &mut Machine {
             probe: &mut probe,
             install: &mut install,
@@ -419,6 +448,7 @@ pub fn check_rust(dir: &Path) -> Option<PathBuf> {
 }
 
 fn check_rust_with(
+    hint: OffPathHint,
     machine: &mut Machine<'_>,
     interactive: bool,
     input: &mut dyn BufRead,
@@ -430,15 +460,30 @@ fn check_rust_with(
         RustAction::Proceed => return Ok(None),
         RustAction::PrintPath(dir) => {
             let shown = dir.display();
-            writeln!(
-                out,
-                "{RUST_NEEDED} Cargo is installed in {shown}, which is not on your PATH."
-            )?;
-            writeln!(
-                out,
-                "Add it to your PATH, for example in your shell startup file: {}",
-                export_path_line(&dir)
-            )?;
+            match hint {
+                OffPathHint::Setup => {
+                    writeln!(
+                        out,
+                        "{RUST_NEEDED} Cargo is installed in {shown}, which is not on your PATH."
+                    )?;
+                    writeln!(
+                        out,
+                        "Add it to your PATH, for example in your shell startup file: {}",
+                        export_path_line(&dir)
+                    )?;
+                }
+                OffPathHint::Build => {
+                    writeln!(
+                        out,
+                        "Cargo was found in {shown}, which is not on your PATH. This build used it anyway."
+                    )?;
+                    writeln!(
+                        out,
+                        "To add it to your PATH, for example in your shell startup file: {}",
+                        export_path_line(&dir)
+                    )?;
+                }
+            }
             return Ok(None);
         }
         RustAction::PrintUpgrade(release) => {
@@ -554,10 +599,94 @@ pub fn path_with_front(front: &Path, path: &OsStr) -> Option<OsString> {
 /// Cargo's home `bin` directory: `$CARGO_HOME/bin`, else `$HOME/.cargo/bin`.
 fn cargo_home_bin() -> Option<PathBuf> {
     let non_empty = |name: &str| std::env::var_os(name).filter(|value| !value.is_empty());
-    let home = non_empty("CARGO_HOME")
+    cargo_home_bin_from(
+        non_empty("CARGO_HOME").as_deref(),
+        non_empty("HOME").as_deref(),
+    )
+}
+
+/// [`cargo_home_bin`] from the two values it reads.
+fn cargo_home_bin_from(cargo_home: Option<&OsStr>, home: Option<&OsStr>) -> Option<PathBuf> {
+    fn non_empty(value: Option<&OsStr>) -> Option<&OsStr> {
+        value.filter(|value| !value.is_empty())
+    }
+    let dir = non_empty(cargo_home)
         .map(PathBuf::from)
-        .or_else(|| non_empty("HOME").map(|home| PathBuf::from(home).join(".cargo")))?;
-    Some(home.join("bin"))
+        .or_else(|| non_empty(home).map(|home| PathBuf::from(home).join(".cargo")))?;
+    Some(dir.join("bin"))
+}
+
+/// Cargo's home `bin` directory when `cargo` is not on `path` and an
+/// executable `cargo` is installed there. `None` when `cargo` is already on
+/// `path`, or when Cargo's home has no executable `cargo`.
+pub(crate) fn fallback_cargo_dir(path: &OsStr, workspace_root: &Path) -> Option<PathBuf> {
+    let non_empty = |name: &str| std::env::var_os(name).filter(|value| !value.is_empty());
+    fallback_cargo_dir_from(
+        path,
+        workspace_root,
+        non_empty("CARGO_HOME").as_deref(),
+        non_empty("HOME").as_deref(),
+    )
+}
+
+/// [`fallback_cargo_dir`] from explicit values: `path` is `PATH`, `workspace_root`
+/// is the directory the cargo child runs in, and `cargo_home` and `home` are
+/// `CARGO_HOME` and `HOME`.
+pub(crate) fn fallback_cargo_dir_from(
+    path: &OsStr,
+    workspace_root: &Path,
+    cargo_home: Option<&OsStr>,
+    home: Option<&OsStr>,
+) -> Option<PathBuf> {
+    if find_on_from(path, "cargo", workspace_root).is_some() {
+        return None;
+    }
+    let dir = cargo_home_bin_from(cargo_home, home)?;
+    is_executable_file(&dir.join("cargo")).then_some(dir)
+}
+
+/// `name` found on `path` the way a child spawned with `current_dir(cwd)`
+/// finds it: a relative `PATH` entry, and an empty one (which means the
+/// current directory), is resolved against `cwd`, not against this process's
+/// own current directory.
+fn find_on_from(path: &OsStr, name: &str, cwd: &Path) -> Option<PathBuf> {
+    std::env::split_paths(path)
+        .map(|dir| {
+            if dir.is_absolute() {
+                dir
+            } else {
+                cwd.join(dir)
+            }
+        })
+        .map(|dir| dir.join(name))
+        .find(|candidate| is_executable_file(candidate))
+}
+
+/// `path` with every relative entry, and every empty entry (which means the
+/// current directory), made absolute against `cwd`. A child spawned by name
+/// looks up a relative `PATH` entry from this process's own current
+/// directory, not from the directory set with `current_dir`, so a child that
+/// runs in `cwd` gets this `PATH` to see relative entries the way
+/// [find_on_from] does.
+pub(crate) fn path_absolute_from(path: &OsStr, cwd: &Path) -> OsString {
+    let dirs = std::env::split_paths(path).map(|dir| {
+        if dir.is_absolute() {
+            dir
+        } else {
+            cwd.join(dir)
+        }
+    });
+    std::env::join_paths(dirs).unwrap_or_else(|_| path.to_owned())
+}
+
+/// Whether `cargo` is on `path`: from `cwd`, the directory the child runs in,
+/// when it is given (relative and empty entries resolved there), else as this
+/// process finds it.
+fn cargo_on_path(path: &OsStr, cwd: Option<&Path>) -> bool {
+    match cwd {
+        Some(cwd) => find_on_from(path, "cargo", cwd).is_some(),
+        None => find_on(path, "cargo").is_some(),
+    }
 }
 
 fn find_on(path: &OsStr, name: &str) -> Option<PathBuf> {
@@ -625,6 +754,7 @@ fn probe_cargo(
     front: Option<&Path>,
     cargo_dir: Option<&Path>,
     rustup: Option<&Path>,
+    path_cwd: Option<&Path>,
 ) -> RustFound {
     let search = match front {
         Some(front) => match path_with_front(front, path) {
@@ -633,7 +763,7 @@ fn probe_cargo(
         },
         None => path.to_owned(),
     };
-    if find_on(&search, "cargo").is_none() {
+    if !cargo_on_path(&search, path_cwd) {
         return match cargo_dir {
             Some(cargo_dir) if front.is_none() && is_executable_file(&cargo_dir.join("cargo")) => {
                 RustFound::OffPath(cargo_dir.to_path_buf())
@@ -1617,6 +1747,7 @@ mod tests {
                 install_result()
             };
             let result = check_rust_with(
+                OffPathHint::Setup,
                 &mut Machine {
                     probe: &mut probe,
                     install: &mut install,
@@ -1963,6 +2094,7 @@ mod tests {
             panic!("nothing installs when the prompt cannot be shown")
         };
         let result = check_rust_with(
+            OffPathHint::Setup,
             &mut Machine {
                 probe: &mut probe,
                 install: &mut install,
@@ -1984,5 +2116,104 @@ mod tests {
         assert_eq!(result.unwrap_err().kind(), std::io::ErrorKind::InvalidData);
         assert_eq!(out, INSTALL_PROMPT);
         assert!(machine.installs.is_empty());
+    }
+
+    /// A relative `PATH` entry is looked up from the workspace root, the
+    /// directory the cargo child runs in, not from the directory `cerulion`
+    /// was started in. Run from `<ws>/graphs/` with `PATH=tools/bin:...` and
+    /// `cargo` in `<ws>/tools/bin`, the build keeps `<ws>/tools/bin/cargo`
+    /// and does not fall back to `~/.cargo/bin/cargo`. Pure: `PATH`, the
+    /// workspace root, `CARGO_HOME` and `HOME` are passed in, and nothing in
+    /// the environment changes.
+    #[cfg(unix)]
+    #[test]
+    fn a_relative_path_entry_is_checked_from_the_workspace_root() {
+        use std::os::unix::fs::PermissionsExt;
+        fn executable(path: &Path) {
+            std::fs::create_dir_all(path.parent().unwrap()).unwrap();
+            std::fs::write(path, "#!/bin/sh\\n").unwrap();
+            std::fs::set_permissions(path, std::fs::Permissions::from_mode(0o755)).unwrap();
+        }
+        let tmp = tempfile::tempdir().unwrap();
+        let root = tmp.path().join("ws");
+        let graphs = root.join("graphs");
+        std::fs::create_dir_all(&graphs).unwrap();
+        let tools_cargo = root.join("tools").join("bin").join("cargo");
+        executable(&tools_cargo);
+        let home = tmp.path().join("home");
+        let home_bin = home.join(".cargo").join("bin");
+        executable(&home_bin.join("cargo"));
+        // The CLI runs from <ws>/graphs, not from the workspace root.
+        assert_ne!(graphs, root);
+
+        // The second entry is an empty directory of this test, so a cargo
+        // installed on the host (for example /usr/bin/cargo) cannot decide it.
+        let other_bin = tmp.path().join("other_bin");
+        std::fs::create_dir_all(&other_bin).unwrap();
+        let path = std::env::join_paths([Path::new("tools/bin"), other_bin.as_path()]).unwrap();
+        assert_eq!(
+            find_on_from(&path, "cargo", &root),
+            Some(tools_cargo.clone())
+        );
+        assert_eq!(
+            fallback_cargo_dir_from(&path, &root, None, Some(home.as_os_str())),
+            None,
+            "cargo in <ws>/tools/bin is on PATH for the build, so no fallback"
+        );
+
+        // The same relative entry resolved from <ws>/graphs, where the CLI
+        // was started, finds nothing there: that is the lookup this replaces.
+        assert_eq!(find_on_from(&path, "cargo", &graphs), None);
+
+        // With no cargo under <ws>/tools/bin, the home bin is the fallback.
+        std::fs::remove_file(&tools_cargo).unwrap();
+        assert_eq!(
+            fallback_cargo_dir_from(&path, &root, None, Some(home.as_os_str())),
+            Some(home_bin.clone())
+        );
+        // CARGO_HOME wins over HOME, as in cargo_home_bin.
+        let cargo_home = tmp.path().join("custom_cargo");
+        executable(&cargo_home.join("bin").join("cargo"));
+        assert_eq!(
+            fallback_cargo_dir_from(
+                &path,
+                &root,
+                Some(cargo_home.as_os_str()),
+                Some(home.as_os_str())
+            ),
+            Some(cargo_home.join("bin"))
+        );
+    }
+
+    /// The `node build` notice looks for `cargo` on `PATH` from the workspace
+    /// root, where the build runs cargo, so it agrees with the build. Run from
+    /// `<ws>/graphs` with `PATH=tools/bin:...` and `cargo` in `<ws>/tools/bin`,
+    /// cargo counts as on `PATH` and the notice does not say the Cargo home
+    /// bin was used. Pure: `PATH` and the workspace root are passed in.
+    #[cfg(unix)]
+    #[test]
+    fn the_build_notice_checks_a_relative_path_entry_from_the_workspace_root() {
+        use std::os::unix::fs::PermissionsExt;
+        let tmp = tempfile::tempdir().unwrap();
+        let root = tmp.path().join("ws");
+        let graphs = root.join("graphs");
+        let tools_bin = root.join("tools").join("bin");
+        std::fs::create_dir_all(&graphs).unwrap();
+        std::fs::create_dir_all(&tools_bin).unwrap();
+        let cargo = tools_bin.join("cargo");
+        std::fs::write(&cargo, "#!/bin/sh\\n").unwrap();
+        std::fs::set_permissions(&cargo, std::fs::Permissions::from_mode(0o755)).unwrap();
+        let other_bin = tmp.path().join("other_bin");
+        std::fs::create_dir_all(&other_bin).unwrap();
+        let path = std::env::join_paths([Path::new("tools/bin"), other_bin.as_path()]).unwrap();
+
+        // The build's view, used by the notice before `node build`.
+        assert!(cargo_on_path(&path, Some(&root)));
+        // Looked up from `<ws>/graphs`, where the CLI was started, the same
+        // entry finds nothing.
+        assert!(!cargo_on_path(&path, Some(&graphs)));
+        // With no cargo under `<ws>/tools/bin`, cargo is not on `PATH`.
+        std::fs::remove_file(&cargo).unwrap();
+        assert!(!cargo_on_path(&path, Some(&root)));
     }
 }

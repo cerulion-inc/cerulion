@@ -16,8 +16,9 @@ Run the gate after every edit (`--self-test` first, then the tree run). The rule
 - No number on a user-facing page without a shipped package behind it. Print a figure exactly
   as the package under `docs/benchmarks/results/` prints it (a CSV, `HEADLINE.md` or the
   package README): 10.45, never a rounded 10.4. A new figure ships with its package.
-- Plain English: no tracker ids, no typographic dashes in shipped text. A dash you remove
-  lowers that file's line in `tools/scripts/public_surface_dash_ledger.txt`; never raise a line.
+- Plain English: no tracker ids or typographic dashes in shipped text. Removing dashes does
+  not require a ledger edit. Lower ceilings in `tools/scripts/public_surface_dash_ledger.txt`
+  during dedicated cleanups; never raise one.
 - A page describes the product to its user: what works, what is experimental, what is not
   supported, what to do. It never reports how the project was built (who decided, a plan step,
   a review round, one of our machines, a to-do list): gate class `work-state`, patterns in

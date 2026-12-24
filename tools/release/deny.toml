@@ -28,16 +28,11 @@ version = 2
 #   unmaintained    the `unmaintained` key, a SCOPE taking all / workspace /
 #                   transitive / none, default all, which is what this file
 #                   leaves it at: every crate. error[unmaintained], nonzero.
-#   unsound         the `unsound` key, the same scope, default WORKSPACE, which
-#                   is what this file leaves it at: a crate is checked only when
-#                   at least one of its DIRECT dependents is a workspace member.
-#                   An unsound advisory on a crate reached only through
-#                   third-party edges emits NO diagnostic and the check exits 0.
-#                   Measured 2026-10-02 against this lockfile: the same run with
-#                   `unsound = "all"` exits 1 on seven such advisories, on anyhow
-#                   1.0.102, event-listener 5.4.1, lru 0.12.5, lru 0.18.1, rand
-#                   0.8.5 and scc 2.4.0, every one of them silent at workspace
-#                   scope.
+#   unsound         `unsound = "all"` below: every crate in the resolved graph
+#                   (cargo-deny 0.20.2's default is `workspace`, which checks
+#                   only crates with a direct workspace-member dependent and
+#                   leaves purely transitive unsound advisories silent).
+#                   error[unsound], nonzero.
 #   yanked          `yanked = "warn"` below: warning[yanked], exit 0.
 #   index-failure   not an advisory class. A registry index query that failed,
 #                   emitted whenever `yanked` is not "allow":
@@ -52,16 +47,44 @@ version = 2
 # level it also parses and discards, printing a deprecation diagnostic for each
 # one present.
 #
+# Check unsound advisories over every crate in the resolved graph, not just
+# direct workspace dependencies.
+unsound = "all"
+
 # yanked = "warn" (not "deny"): a maintainer yanking a release we already
 # lock would otherwise break every open PR with no action on our side.
 # Warnings stay visible in the job log; bump the lockfile when one appears.
 yanked = "warn"
 
-# Accepted advisories, each with a reason. Vulnerabilities are ignored
-# here only when the lockfile cannot fix them; RUSTSEC-2026-0041 and
-# RUSTSEC-2026-0620 below are the two such entries, and each comment says
-# when it goes.
+# Accepted advisories, each with a reason. Vulnerability and unsound advisories
+# are ignored here only when the lockfile cannot fix them; RUSTSEC-2026-0041 and
+# RUSTSEC-2026-0620 (vulnerability) plus RUSTSEC-2026-0002 and RUSTSEC-2026-0253
+# (unsound) below are the entries, and each comment says when it goes.
 ignore = [
+    # lru 0.12.5, RUSTSEC-2026-0002 (`IterMut` violates Stacked Borrows by
+    # invalidating an internal key pointer). The fix is lru >= 0.16.3, and the
+    # lockfile cannot reach it: ratatui 0.29.0 (pulled only by cerulion_cli_tui)
+    # requires lru ^0.12.0 as a non-optional dependency, and 0.12.5 is the final
+    # 0.12 release (`cargo update -p lru@0.12.5` locks 0 packages). ratatui
+    # 0.29.0 uses LruCache only for its thread-local LAYOUT_CACHE in
+    # src/layout/layout.rs (new, resize, get_or_insert) and never calls
+    # iter_mut(), so the affected iterator is unreachable. DROP this entry when
+    # cerulion_cli_tui upgrades to ratatui >= 0.30.1 (whose ratatui-core >=
+    # 0.1.1 requires lru ^0.18, deduplicating onto the patched 0.18.x release).
+    # Ignores this advisory id only.
+    { id = "RUSTSEC-2026-0002", reason = "lru 0.12.5 via cerulion_cli_tui -> ratatui 0.29.0: final 0.12 release, no lockfile upgrade, ratatui never calls IterMut so affected path is unreachable" },
+    # lru 0.12.5, RUSTSEC-2026-0253 (lack of panic safety in `LruCache::pop()`
+    # can leave dangling list pointers if a key's Drop impl panics and unwinds
+    # across catch_unwind). The fix is lru >= 0.18.2 (iroh-relay's lru 0.18.x
+    # copy is already patched at 0.18.5); ratatui 0.29.0 still pins lru ^0.12.0,
+    # so `cargo update -p lru@0.12.5` cannot move it. ratatui 0.29.0's
+    # LAYOUT_CACHE in src/layout/layout.rs calls only new, resize (which calls
+    # pop_lru -> remove_last, detaching before drop) and get_or_insert, never
+    # LruCache::pop(), and its key type `(Rect, Layout)` holds only plain u16,
+    # enum and Vec<Constraint> fields with no panicking Drop impl. DROP this
+    # entry when cerulion_cli_tui upgrades to ratatui >= 0.30.1. Ignores this
+    # advisory id only.
+    { id = "RUSTSEC-2026-0253", reason = "lru 0.12.5 via cerulion_cli_tui -> ratatui 0.29.0 (lru 0.18.x copy already patched at 0.18.5): final 0.12 release, ratatui never calls LruCache::pop() and its (Rect, Layout) key has no panicking Drop" },
     # lz4_flex 0.10.0, RUSTSEC-2026-0041 (block decompression can expose
     # uninitialised memory). zenoh-transport 1.10.1 requires lz4_flex ^0.10
     # as a NON-optional dependency (zenoh-transport-1.10.1/Cargo.toml.orig:65),
