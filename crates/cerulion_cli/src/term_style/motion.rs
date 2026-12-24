@@ -188,11 +188,66 @@ impl<W: Write> MotionGuard<W> {
 /// Count how many screen rows `line` occupies on a terminal of width `max_cols`,
 /// ignoring ANSI CSI escape sequences.
 fn line_screen_rows(line: &str, max_cols: Option<usize>) -> usize {
-    let Some(cols) = max_cols else {
-        return 1;
-    };
-    let visible = visible_char_count(line);
-    visible.max(1).div_ceil(cols)
+    match max_cols {
+        Some(cols) => line
+            .split('\n')
+            .map(|seg| visible_char_count(seg).max(1).div_ceil(cols))
+            .sum(),
+        None => line.split('\n').count(),
+    }
+}
+
+/// Query the current column width of standard output when it is a TTY.
+///
+/// Returns `None` when stdout is not a terminal or its width cannot be
+/// determined. On Unix, queries the stdout file descriptor directly via
+/// `stty size` so a separate controlling `/dev/tty` cannot mask stdout's PTY
+/// width, falling back to the `COLUMNS` environment variable.
+fn detect_stdout_width() -> Option<usize> {
+    use std::io::IsTerminal;
+
+    if !io::stdout().is_terminal() {
+        return None;
+    }
+    #[cfg(unix)]
+    if let Some(cols) = detect_stdout_width_unix() {
+        return Some(cols);
+    }
+    detect_width_from_env()
+}
+
+#[cfg(unix)]
+fn detect_stdout_width_unix() -> Option<usize> {
+    use std::os::fd::AsFd;
+    use std::process::{Command, Stdio};
+
+    let stdout_fd = io::stdout().as_fd().try_clone_to_owned().ok()?;
+    let out = Command::new("stty")
+        .arg("size")
+        .stdin(Stdio::from(stdout_fd))
+        .stdout(Stdio::piped())
+        .stderr(Stdio::null())
+        .output()
+        .ok()?;
+    if !out.status.success() {
+        return None;
+    }
+    let text = std::str::from_utf8(&out.stdout).ok()?;
+    parse_stty_size_cols(text)
+}
+
+pub(crate) fn parse_stty_size_cols(output: &str) -> Option<usize> {
+    let mut parts = output.split_whitespace();
+    let _rows: usize = parts.next()?.parse().ok()?;
+    let cols: usize = parts.next()?.parse().ok()?;
+    (cols > 0).then_some(cols)
+}
+
+fn detect_width_from_env() -> Option<usize> {
+    std::env::var("COLUMNS")
+        .ok()
+        .and_then(|v| v.trim().parse::<usize>().ok())
+        .filter(|&cols| cols > 0)
 }
 
 fn visible_char_count(input: &str) -> usize {
@@ -285,6 +340,10 @@ pub fn run_motion_demo<W: Write>(
     if !guard.is_animating() {
         let final_frame = build_motion_demo_frame(config, steps, steps);
         return guard.write_plain_final(&final_frame);
+    }
+
+    if let Some(cols) = detect_stdout_width() {
+        guard = guard.with_width(cols);
     }
 
     for step in 0..=steps {

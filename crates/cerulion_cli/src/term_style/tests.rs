@@ -634,3 +634,93 @@ fn non_utf8_no_color_and_ci_values_still_force_plain_output() {
         "non-UTF-8 CI must disable animation"
     );
 }
+
+#[test]
+fn motion_guard_counts_wrapped_demo_rows_at_widths_41_40_and_20() {
+    let cfg = StyleConfig::truecolor(Theme::Dark);
+    let frame0 = build_motion_demo_frame(&cfg, 0, 20);
+    let frame1 = build_motion_demo_frame(&cfg, 1, 20);
+
+    // At 45 cols all 3 lines fit on 1 row each (total 3 -> rewind 2).
+    // At 41 and 40 cols line 2 (45 visible cols) wraps to 2 rows (total 4 -> rewind 3).
+    // At 20 cols lines wrap to 2 + 2 + 3 = 7 rows (total 7 -> rewind 6).
+    for &(cols, expected_rewind) in &[(45usize, 2usize), (41, 3), (40, 3), (20, 6)] {
+        let mut buf = Vec::new();
+        {
+            let mut guard = MotionGuard::new(&mut buf, &cfg).with_width(cols);
+            guard.draw_frame(&frame0).expect("frame 0");
+            guard.draw_frame(&frame1).expect("frame 1");
+            guard.finish().expect("finish");
+        }
+        let out = String::from_utf8(buf).expect("valid utf8");
+        let needle = format!("\x1b[{expected_rewind}A\r\x1b[J");
+        assert!(
+            out.contains(&needle),
+            "cols={cols}: expected rewind sequence {needle:?}, got: {out:?}"
+        );
+    }
+}
+
+#[test]
+fn parse_stty_size_cols_handles_valid_and_invalid_inputs() {
+    assert_eq!(motion::parse_stty_size_cols("24 80\n"), Some(80));
+    assert_eq!(motion::parse_stty_size_cols("120 41\r\n"), Some(41));
+    assert_eq!(motion::parse_stty_size_cols("40 20"), Some(20));
+    assert_eq!(motion::parse_stty_size_cols("24 0\n"), None);
+    assert_eq!(motion::parse_stty_size_cols("0 0"), None);
+    assert_eq!(motion::parse_stty_size_cols("24"), None);
+    assert_eq!(motion::parse_stty_size_cols(""), None);
+    assert_eq!(motion::parse_stty_size_cols("garbage text"), None);
+}
+
+#[test]
+fn parse_welcome_args_reports_bad_flags_and_sanitizes_control_chars() {
+    use std::ffi::OsString;
+
+    let base = StyleConfig::plain_unicode();
+
+    // Happy path
+    let (cfg, demo) = entry::parse_welcome_args(
+        &[
+            OsString::from("--theme"),
+            OsString::from("light"),
+            OsString::from("--ascii"),
+            OsString::from("--demo"),
+        ],
+        base,
+    )
+    .expect("valid flags");
+    assert_eq!(cfg.theme, Theme::Light);
+    assert!(!cfg.unicode);
+    assert!(demo);
+
+    // Unknown flag
+    let err = entry::parse_welcome_args(&[OsString::from("--bogus")], base).unwrap_err();
+    assert_eq!(
+        err,
+        "error: unknown option '--bogus' for __welcome; supported options: --theme dark|light, --dark, --light, --ascii, --demo"
+    );
+
+    // Missing --theme value
+    let err = entry::parse_welcome_args(&[OsString::from("--theme")], base).unwrap_err();
+    assert_eq!(
+        err,
+        "error: missing value for --theme; supported options: --theme dark|light, --dark, --light, --ascii, --demo"
+    );
+
+    // Unknown --theme value
+    let err =
+        entry::parse_welcome_args(&[OsString::from("--theme"), OsString::from("sepia")], base)
+            .unwrap_err();
+    assert_eq!(
+        err,
+        "error: unknown --theme value 'sepia'; supported options: --theme dark|light, --dark, --light, --ascii, --demo"
+    );
+
+    // Adversarial control characters in bad flag stay single-line and ESC-free
+    let err =
+        entry::parse_welcome_args(&[OsString::from("--bad\x1b[31m\nline")], base).unwrap_err();
+    assert!(!err.as_bytes().contains(&0x1b));
+    assert!(!err.contains('\n'));
+    assert!(err.contains("supported options: --theme dark|light, --dark, --light, --ascii, --demo"));
+}
