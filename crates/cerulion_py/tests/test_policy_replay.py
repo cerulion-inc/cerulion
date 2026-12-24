@@ -7,6 +7,7 @@ the fixture's oracle bag.
 import gc
 import struct
 import sys
+import warnings
 import weakref
 from pathlib import Path
 
@@ -90,7 +91,10 @@ def test_exact_replay_fails_on_one_ulp():
     with pytest.raises(AssertionError) as failure:
         assert_replay_matches(steps(), nudged, decode)
     message = str(failure.value)
-    assert message.startswith("1 of 2 replayed actions differ from the recording (byte-exact):")
+    assert message.startswith(
+        "1 of 2 replayed actions differ from the recording "
+        "(byte-exact; pairing: assumed; wrong observation pairing is a possible cause):"
+    )
     assert "step 1 (action sequence 2, timestamp_ns 1002)" in message
 
 
@@ -246,7 +250,8 @@ def test_a_failing_replay_counts_every_mismatch_and_keeps_no_earlier_step():
     kinds = [np.float32([1.0, 1.0]), np.float64([1.0]), np.float32([2.0])]
     expected = "\n".join(
         [
-            "9 of 9 replayed actions differ from the recording (byte-exact):",
+            "9 of 9 replayed actions differ from the recording "
+            "(byte-exact; pairing: assumed; wrong observation pairing is a possible cause):",
             "  step 0 (action sequence 0, timestamp_ns 1000): shape (2,) != recorded (1,)",
             "  step 1 (action sequence 1, timestamp_ns 1001): dtype float64 != recorded float32",
             "  step 2 (action sequence 2, timestamp_ns 1002): max abs error 1",
@@ -272,7 +277,8 @@ def test_exactly_max_report_mismatches_are_all_named():
         assert_replay_matches(RecordedSteps(fresh_frame_log(5, reads), "/o", "/act"), watch, watch.decode, max_report=3)
     assert str(failure.value) == "\n".join(
         [
-            "3 of 5 replayed actions differ from the recording (byte-exact):",
+            "3 of 5 replayed actions differ from the recording "
+            "(byte-exact; pairing: assumed; wrong observation pairing is a possible cause):",
             "  step 1 (action sequence 1, timestamp_ns 1001): max abs error 1",
             "  step 2 (action sequence 2, timestamp_ns 1002): max abs error 1",
             "  step 4 (action sequence 4, timestamp_ns 1004): max abs error 1",
@@ -298,7 +304,10 @@ def test_max_report_zero_counts_the_mismatches_and_names_no_step():
     watch = FrameWatch(lambda step: np.float32([2.0]))
     with pytest.raises(AssertionError) as failure:
         assert_replay_matches(RecordedSteps(fresh_frame_log(4, reads), "/o", "/act"), watch, watch.decode, max_report=0)
-    assert str(failure.value) == "4 of 4 replayed actions differ from the recording (byte-exact):"
+    assert str(failure.value) == (
+        "4 of 4 replayed actions differ from the recording "
+        "(byte-exact; pairing: assumed; wrong observation pairing is a possible cause):"
+    )
     assert watch.alive == [0] * 4
     assert reads == []
 
@@ -334,7 +343,8 @@ def test_numpy_integers_set_max_report_and_min_steps():
         assert_replay_matches(steps(), lambda s: np.float32([0.0]), decode, max_report=np.int64(1))
     assert str(failure.value) == "\n".join(
         [
-            "2 of 2 replayed actions differ from the recording (byte-exact):",
+            "2 of 2 replayed actions differ from the recording "
+            "(byte-exact; pairing: assumed; wrong observation pairing is a possible cause):",
             "  step 0 (action sequence 1, timestamp_ns 1001): max abs error 1",
         ]
     )
@@ -442,3 +452,189 @@ def test_an_exact_mismatch_of_zero_magnitude_says_the_bytes_differ():
     log = [("/o", synthetic_record(0, [0.0])), ("/act", synthetic_record(0, [0.0]))]
     with pytest.raises(AssertionError, match=r"bytes differ \(max abs error 0\)"):
         assert_replay_matches(RecordedSteps(log, "/o", "/act"), lambda s: np.float32([-0.0]), decode)
+
+
+def timed_record(sequence, values, log_time_ns, dtype=np.float32):
+    payload = np.asarray(values, dtype=dtype).tobytes()
+    header = struct.pack(
+        "<QIIIIQQ", 1, cerulion.WIRE_HEADER_SIZE + len(payload), 0, 0, sequence, log_time_ns, 0
+    )
+    return cerulion.Record(header + payload, log_time_ns=log_time_ns)
+
+
+def test_observation_arriving_during_inference_mispairs_without_delay_and_pairs_with_delay():
+    # Policy is identity(obs); inference takes 30 ms.
+    # t=100ms: obs0=1.0 -> policy starts computing action0=1.0
+    # t=120ms: obs1=2.0 arrives while policy is still computing action0
+    # t=130ms: action0=1.0 is logged (computed from obs0)
+    # t=150ms: action1=2.0 is logged (computed from obs1)
+    log = [
+        ("/synthetic/obs", timed_record(0, [1.0], 100_000_000)),
+        ("/synthetic/obs", timed_record(1, [2.0], 120_000_000)),
+        ("/synthetic/action", timed_record(0, [1.0], 130_000_000)),
+        ("/synthetic/action", timed_record(1, [2.0], 150_000_000)),
+    ]
+
+    with warnings.catch_warnings(record=True) as caught:
+        warnings.simplefilter("always")
+        unconfigured_pairs = [
+            (s.action.sequence, s.observation["/synthetic/obs"].sequence)
+            for s in RecordedSteps(log, "/synthetic/obs", "/synthetic/action")
+        ]
+    assert len(caught) == 1
+    assert unconfigured_pairs == [(0, 1), (1, 1)]
+
+    with warnings.catch_warnings(record=True) as caught:
+        warnings.simplefilter("always")
+        unconfigured = RecordedSteps(log, "/synthetic/obs", "/synthetic/action")
+        assert unconfigured.pairing == "assumed"
+        with pytest.raises(AssertionError) as failure:
+            assert_replay_matches(unconfigured, lambda s: decode(s.observation["/synthetic/obs"]), decode)
+    assert len(caught) == 1
+    assert "observation_delay_ns is not set" in str(caught[0].message)
+    assert "pairing: assumed" in str(caught[0].message)
+    assert "wrong observation pairing is a possible cause" in str(failure.value)
+    assert "step 0 (action sequence 0, timestamp_ns 130000000): max abs error 1" in str(failure.value)
+
+    with warnings.catch_warnings(record=True) as caught:
+        warnings.simplefilter("always")
+        delayed_pairs = [
+            (s.action.sequence, s.observation["/synthetic/obs"].sequence)
+            for s in RecordedSteps(log, "/synthetic/obs", "/synthetic/action", observation_delay_ns=30_000_000)
+        ]
+        delayed = RecordedSteps(log, "/synthetic/obs", "/synthetic/action", observation_delay_ns=30_000_000)
+        assert delayed.pairing == "delay"
+        result = assert_replay_matches(delayed, lambda s: decode(s.observation["/synthetic/obs"]), decode)
+    assert caught == []
+    assert delayed_pairs == [(0, 0), (1, 1)]
+    assert result == ReplayResult(steps=2, skipped=0, max_abs_error=0.0, pairing="delay")
+
+
+def test_observation_delay_ns_pairs_a_real_mcap_bag(tmp_path):
+    path = tmp_path / "delayed.mcap"
+    with cerulion.create_bag(path) as writer:
+        writer.register_topic("/synthetic/obs", "synthetic/Obs", 1)
+        writer.register_topic("/synthetic/action", "synthetic/Action", 1)
+        writer.write_message("/synthetic/obs", timed_record(0, [1.0], 100_000_000), log_time_ns=100_000_000)
+        writer.write_message("/synthetic/obs", timed_record(1, [2.0], 120_000_000), log_time_ns=120_000_000)
+        writer.write_message("/synthetic/action", timed_record(0, [1.0], 130_000_000), log_time_ns=130_000_000)
+        writer.write_message("/synthetic/action", timed_record(1, [2.0], 150_000_000), log_time_ns=150_000_000)
+
+    with cerulion.open_bag(path) as bag:
+        with warnings.catch_warnings(record=True) as caught:
+            warnings.simplefilter("always")
+            delayed = recorded_steps(
+                bag,
+                ["/synthetic/obs"],
+                "/synthetic/action",
+                observation_delay_ns=30_000_000,
+            )
+            result = assert_replay_matches(delayed, lambda s: decode(s.observation["/synthetic/obs"]), decode)
+    assert caught == []
+    assert result == ReplayResult(steps=2, skipped=0, max_abs_error=0.0, pairing="delay")
+
+
+def test_omitting_observation_delay_warns_once_and_marks_pairing_assumed():
+    with warnings.catch_warnings(record=True) as caught:
+        warnings.simplefilter("always")
+        it = steps()
+        result = assert_replay_matches(it, summed, decode)
+    assert len(caught) == 1
+    assert result == ReplayResult(steps=2, skipped=1, max_abs_error=0.0, pairing="assumed")
+
+
+def test_observation_delay_ns_boundary_multitopic_and_zero():
+    # Exact boundary (log_time_ns == cutoff) is eligible; cutoff + 1 is not.
+    # Duplicate log_time_ns picks the later record in log order.
+    # When one topic has no record <= cutoff, the action is skipped.
+    log = [
+        ("/cam", timed_record(0, [10.0], 100)),
+        ("/cam", timed_record(1, [20.0], 100)),
+        ("/cam", timed_record(2, [30.0], 101)),
+        ("/state", timed_record(0, [1.0], 105)),
+        ("/act", timed_record(0, [0.0], 130)),  # cutoff 100: /state has none <= 100 -> skipped
+        ("/act", timed_record(1, [31.0], 135)),  # cutoff 105: /cam seq 2 (101), /state seq 0 (105)
+    ]
+    with warnings.catch_warnings(record=True) as caught:
+        warnings.simplefilter("always")
+        it = RecordedSteps(log, ["/cam", "/state"], "/act", observation_delay_ns=np.int64(30))
+        paired = list(it)
+    assert caught == []
+    assert it.skipped == 1
+    assert len(paired) == 1
+    assert paired[0].observation["/cam"].sequence == 2
+    assert paired[0].observation["/state"].sequence == 0
+
+    # Exact boundary with duplicate log_time_ns when both topics are present.
+    log_dup = [
+        ("/cam", timed_record(0, [10.0], 100)),
+        ("/cam", timed_record(1, [20.0], 100)),
+        ("/cam", timed_record(2, [30.0], 101)),
+        ("/act", timed_record(0, [20.0], 130)),  # cutoff 100 -> picks seq 1, not seq 0 or seq 2
+    ]
+    it_dup = RecordedSteps(log_dup, "/cam", "/act", observation_delay_ns=30)
+    paired_dup = list(it_dup)
+    assert [s.observation["/cam"].sequence for s in paired_dup] == [1]
+
+    # observation_delay_ns=0 is explicitly configured: no warning, pairing="delay".
+    with warnings.catch_warnings(record=True) as caught:
+        warnings.simplefilter("always")
+        it_zero = RecordedSteps(log_dup, "/cam", "/act", observation_delay_ns=0)
+        paired_zero = list(it_zero)
+    assert caught == []
+    assert it_zero.pairing == "delay"
+    assert [s.observation["/cam"].sequence for s in paired_zero] == [2]
+
+
+def test_observation_delay_ns_mismatch_message_names_wrong_pairing():
+    log = [
+        ("/o", timed_record(0, [1.0], 100)),
+        ("/act", timed_record(0, [1.0], 130)),
+    ]
+    with pytest.raises(AssertionError) as failure:
+        assert_replay_matches(
+            RecordedSteps(log, "/o", "/act", observation_delay_ns=30),
+            lambda s: np.float32([2.0]),
+            decode,
+        )
+    assert str(failure.value) == "\n".join(
+        [
+            "1 of 1 replayed actions differ from the recording "
+            "(byte-exact; pairing: delay; wrong observation pairing is a possible cause):",
+            "  step 0 (action sequence 0, timestamp_ns 130): max abs error 1",
+        ]
+    )
+
+
+@pytest.mark.parametrize("bad", [2.5, float("nan"), "10", True, False])
+def test_non_integer_observation_delay_ns_is_refused_without_warning(bad):
+    with warnings.catch_warnings(record=True) as caught:
+        warnings.simplefilter("always")
+        with pytest.raises(TypeError, match="observation_delay_ns=.* is not an integer"):
+            RecordedSteps([], "/o", "/act", observation_delay_ns=bad)
+    assert caught == []
+
+
+def test_negative_observation_delay_ns_is_refused_without_warning():
+    with warnings.catch_warnings(record=True) as caught:
+        warnings.simplefilter("always")
+        with pytest.raises(ValueError, match=r"^observation_delay_ns=-1 is negative$"):
+            RecordedSteps([], "/o", "/act", observation_delay_ns=-1)
+    assert caught == []
+
+
+def test_observation_delay_ns_prunes_earlier_frames_outside_window():
+    def delayed_stream(count):
+        for i in range(count):
+            t = (i + 1) * 100
+            yield "/o", timed_record(i, [float(i)], t)
+            yield "/act", timed_record(i, [float(i)], t + 30)
+
+    watch = FrameWatch(lambda step: decode(step.observation["/o"]))
+    result = assert_replay_matches(
+        RecordedSteps(delayed_stream(6), "/o", "/act", observation_delay_ns=30),
+        watch,
+        watch.decode,
+    )
+    assert result == ReplayResult(steps=6, skipped=0, max_abs_error=0.0, pairing="delay")
+    assert watch.alive == [0] * 6

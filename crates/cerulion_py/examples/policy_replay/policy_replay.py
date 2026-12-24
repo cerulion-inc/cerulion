@@ -1,13 +1,18 @@
 """Replay a recorded bag through a policy and compare its actions with the recorded ones.
 
 ``recorded_steps()`` walks a bag written by ``cerulion bag record`` and pairs each
-action record with the newest record on every observation topic logged before it,
-in log order. That is the observation the policy acted on when the robot logs a
-new observation only after publishing the action for the previous one, and the
-recorder logged frames in the order the policy received them. A frame logged
-while the policy was still computing pairs a newer observation with that action,
-and the replayed action can then differ from the recorded one (for a policy that
-keeps state, so can the steps after it).
+action record with an observation on every observation topic. When
+``observation_delay_ns`` is set, each action is paired with the newest observation
+on each topic whose ``log_time_ns`` is at or before
+``action.log_time_ns - observation_delay_ns``. A fixed delay is approximate when
+inference time varies. When ``observation_delay_ns`` is not set, ``recorded_steps()``
+pairs each action with the newest observation logged before it in log order, emits
+one warning, and marks the replay result with ``pairing="assumed"``. That is the
+observation the policy acted on when the robot logs a new observation only after
+publishing the action for the previous one, and the recorder logged frames in the
+order the policy received them. A frame logged while the policy was still computing
+pairs a newer observation with that action, and the replayed action can then differ
+from the recorded one (for a policy that keeps state, so can the steps after it).
 ``assert_replay_matches()`` feeds those observations to a policy in order and
 compares each returned action with the recorded one, exactly (the default) or
 within a tolerance.
@@ -17,13 +22,22 @@ Copy this file next to your tests; it needs only ``cerulion`` and NumPy.
 
 from __future__ import annotations
 
+from collections import deque
 import operator
 from dataclasses import dataclass
 from typing import Callable, Iterable, Iterator, Mapping, Sequence
+import warnings
 
 import numpy as np
 
 import cerulion
+
+_ASSUMED_PAIRING_WARNING = (
+    "observation_delay_ns is not set; pairing each action with the newest observation "
+    "logged before it (pairing: assumed). Observations logged while the policy is "
+    "computing can pair the wrong observation with an action; pass observation_delay_ns "
+    "based on the policy's known inference delay if observations arrive during inference."
+)
 
 
 @dataclass(frozen=True)
@@ -51,9 +65,16 @@ def _checked_topics(observation_topics, action_topic):
 class RecordedSteps:
     """Iterator of ``Step`` over ``(topic, Record)`` pairs in log order.
 
+    When ``observation_delay_ns`` is set, each action is paired with the newest
+    observation on each topic whose ``log_time_ns`` is at or before
+    ``action.log_time_ns - observation_delay_ns`` (``pairing == "delay"``).
+    When ``observation_delay_ns`` is ``None``, each action is paired with the
+    newest observation logged before it, one warning is emitted, and
+    ``pairing == "assumed"``.
+
     ``skipped`` counts the action records that yielded no step because some
-    observation topic had no record before them (the start of a recording).
-    It is final once the iterator is exhausted.
+    observation topic had no eligible record before them (the start of a
+    recording). It is final once the iterator is exhausted.
     """
 
     def __init__(
@@ -61,32 +82,76 @@ class RecordedSteps:
         records: Iterable[tuple[str, cerulion.Record]],
         observation_topics: Sequence[str],
         action_topic: str,
+        *,
+        observation_delay_ns: int | None = None,
     ):
         self.observation_topics = _checked_topics(observation_topics, action_topic)
         self.action_topic = action_topic
+        if observation_delay_ns is None:
+            self.observation_delay_ns: int | None = None
+            self.pairing = "assumed"
+            warnings.warn(_ASSUMED_PAIRING_WARNING, UserWarning, stacklevel=2)
+        else:
+            delay = _integer("observation_delay_ns", observation_delay_ns)
+            if delay < 0:
+                raise ValueError(f"observation_delay_ns={delay} is negative")
+            self.observation_delay_ns = delay
+            self.pairing = "delay"
         self.skipped = 0
         self._records = iter(records)
         self._latest: dict[str, cerulion.Record] = {}
+        self._observations: dict[str, deque[cerulion.Record]] = {
+            topic: deque() for topic in self.observation_topics
+        }
         self._index = 0
 
     def __iter__(self) -> Iterator[Step]:
         return self
 
+    def _pair_with_delay(self, action: cerulion.Record) -> dict[str, cerulion.Record] | None:
+        assert self.observation_delay_ns is not None
+        cutoff = action.log_time_ns - self.observation_delay_ns
+        paired: dict[str, cerulion.Record] = {}
+        for topic in self.observation_topics:
+            queue = self._observations[topic]
+            while len(queue) >= 2 and queue[1].log_time_ns <= cutoff:
+                queue.popleft()
+            if not queue or queue[0].log_time_ns > cutoff:
+                return None
+            paired[topic] = queue[0]
+        return paired
+
     def __next__(self) -> Step:
         for topic, record in self._records:
             if topic == self.action_topic:
-                if len(self._latest) < len(self.observation_topics):
-                    self.skipped += 1
-                    continue
-                step = Step(self._index, dict(self._latest), record)
+                if self.observation_delay_ns is None:
+                    if len(self._latest) < len(self.observation_topics):
+                        self.skipped += 1
+                        continue
+                    observation = dict(self._latest)
+                else:
+                    observation = self._pair_with_delay(record)
+                    if observation is None:
+                        self.skipped += 1
+                        continue
+                step = Step(self._index, observation, record)
                 self._index += 1
                 return step
             if topic in self.observation_topics:
-                self._latest[topic] = record
+                if self.observation_delay_ns is None:
+                    self._latest[topic] = record
+                else:
+                    self._observations[topic].append(record)
         raise StopIteration
 
 
-def recorded_steps(bag, observation_topics: Sequence[str], action_topic: str) -> RecordedSteps:
+def recorded_steps(
+    bag,
+    observation_topics: Sequence[str],
+    action_topic: str,
+    *,
+    observation_delay_ns: int | None = None,
+) -> RecordedSteps:
     """The recorded steps of an open ``cerulion.Bag``.
 
     Reads only the named topics; an unknown topic raises ``ValueError`` from
@@ -94,7 +159,12 @@ def recorded_steps(bag, observation_topics: Sequence[str], action_topic: str) ->
     """
     observation_topics = _checked_topics(observation_topics, action_topic)
     topics = observation_topics + [action_topic]
-    return RecordedSteps(bag.messages(topics), observation_topics, action_topic)
+    return RecordedSteps(
+        bag.messages(topics),
+        observation_topics,
+        action_topic,
+        observation_delay_ns=observation_delay_ns,
+    )
 
 
 @dataclass(frozen=True)
@@ -102,10 +172,13 @@ class ReplayResult:
     steps: int
     skipped: int
     max_abs_error: float
+    pairing: str = "assumed"
 
 
 def _integer(name, value):
     """``value`` as an int (``operator.index``); a ``TypeError`` naming ``name`` otherwise."""
+    if isinstance(value, bool):
+        raise TypeError(f"{name}={value!r} is not an integer")
     try:
         return operator.index(value)
     except TypeError:
@@ -198,11 +271,16 @@ def assert_replay_matches(
             )
     if mismatched:
         rule = "byte-exact" if exact else f"atol={atol:g} rtol={rtol:g}"
-        header = f"{mismatched} of {count} replayed actions differ from the recording ({rule}):"
+        pairing = getattr(steps, "pairing", "assumed")
+        header = (
+            f"{mismatched} of {count} replayed actions differ from the recording "
+            f"({rule}; pairing: {pairing}; wrong observation pairing is a possible cause):"
+        )
         raise AssertionError("\n".join([header, *report]))
     if count < min_steps:
         raise AssertionError(
             f"replayed {count} steps, fewer than min_steps={min_steps} "
             f"({steps.skipped} action records came before every observation topic had a record)"
         )
-    return ReplayResult(count, steps.skipped, worst)
+    pairing = getattr(steps, "pairing", "assumed")
+    return ReplayResult(count, steps.skipped, worst, pairing=pairing)
