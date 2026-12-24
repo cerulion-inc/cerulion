@@ -152,10 +152,12 @@ class RecordedSteps:
                 key = history.popleft().log_time_ns
                 # Dropped log times leave in ascending order, except that an
                 # observation inserted out of order can leave after a later one.
-                if not dropped or key >= dropped[-1]:
+                if not dropped or key > dropped[-1]:
                     dropped.append(key)
-                else:
-                    dropped.insert(bisect_right(dropped, key), key)
+                elif key < dropped[-1]:
+                    pos = bisect_right(dropped, key)
+                    if pos == 0 or dropped[pos - 1] != key:
+                        dropped.insert(pos, key)
 
     def _pair_with_delay(
         self, action: cerulion.Record, position: int
@@ -281,6 +283,7 @@ class RecordedSteps:
                 if not self._keep_all and len(history) > 1 and history[1].log_time_ns <= cutoff:
                     self._drop_topic(topic, cutoff)
         self._history.clear()
+        self._dropped_ns.clear()
         self._latest.clear()
         raise StopIteration
 
