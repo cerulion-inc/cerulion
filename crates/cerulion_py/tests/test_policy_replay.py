@@ -821,3 +821,25 @@ def test_observation_delay_ns_interleaved_backdated_action_uses_kept_window_with
 
     paired = list(RecordedSteps(one_shot(), "/o", "/a", observation_delay_ns=20))
     assert [(s.action.sequence, s.observation["/o"].sequence) for s in paired] == [(0, 2)]
+
+
+def test_observation_delay_ns_zero_drops_superseded_frames_on_frozen_timestamp():
+    # Repeated observations sharing a frozen timestamp with zero delay must
+    # drop superseded frames immediately rather than retaining every payload.
+    refs = []
+    peak_alive = 0
+
+    def frozen_stream():
+        nonlocal peak_alive
+        for i in range(20):
+            rec = timed_record(i, [float(i)], 100)
+            refs.append(weakref.ref(rec))
+            yield "/o", rec
+            del rec
+            gc.collect()
+            peak_alive = max(peak_alive, sum(ref() is not None for ref in refs))
+        yield "/a", timed_record(0, [19.0], 100)
+
+    paired = list(RecordedSteps(frozen_stream(), "/o", "/a", observation_delay_ns=0))
+    assert [(s.action.sequence, s.observation["/o"].sequence) for s in paired] == [(0, 19)]
+    assert peak_alive == 1

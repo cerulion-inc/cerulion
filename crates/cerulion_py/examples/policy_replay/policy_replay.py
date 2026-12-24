@@ -142,6 +142,19 @@ class RecordedSteps:
         if record.log_time_ns > self._horizon:
             self._horizon = record.log_time_ns
             self._drop_unneeded(record.log_time_ns - self._delay)
+        elif self._horizon >= 0:
+            self._drop_topic(topic, self._horizon - self._delay)
+
+    def _drop_topic(self, topic: str, cutoff: int) -> None:
+        history = self._history[topic]
+        # The second oldest is superseded once its log time is at or before the cutoff.
+        if len(history) > 1 and history[1].log_time_ns <= cutoff:
+            prev = self._dropped_max_ns[topic]
+            while len(history) > 1 and history[1].log_time_ns <= cutoff:
+                old = history.popleft()
+                if prev is None or old.log_time_ns > prev:
+                    prev = old.log_time_ns
+            self._dropped_max_ns[topic] = prev
 
     def _drop_unneeded(self, cutoff: int) -> None:
         """Drop observations that only an action logged before every action so
@@ -153,16 +166,8 @@ class RecordedSteps:
         the newest observation at or before that cutoff. ``cutoff`` is that
         time minus the delay, and it never decreases.
         """
-        dropped_max = self._dropped_max_ns
-        for topic, history in self._history.items():
-            # The second oldest is superseded once its log time is at or before the cutoff.
-            if len(history) > 1 and history[1].log_time_ns <= cutoff:
-                prev = dropped_max[topic]
-                while len(history) > 1 and history[1].log_time_ns <= cutoff:
-                    old = history.popleft()
-                    if prev is None or old.log_time_ns > prev:
-                        prev = old.log_time_ns
-                dropped_max[topic] = prev
+        for topic in self._history:
+            self._drop_topic(topic, cutoff)
 
     def _pair_with_delay(
         self, action: cerulion.Record, position: int
