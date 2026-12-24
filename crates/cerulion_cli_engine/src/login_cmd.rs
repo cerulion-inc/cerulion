@@ -819,12 +819,18 @@ pub fn run_login_carrying(
                 }
             }
         }
-        // A login finishing a rotation another login started records
+        // A login publishing a rotated key, whether it rotated the key
+        // itself or is finishing a rotation another login started, records
         // the registered phase before it publishes auth.json. From here on the
-        // rotation counts as finished for rollback, so the login that started
-        // it cannot restore the revoked key if this login stops between
-        // publishing auth.json and committing, or its commit fails.
-        if let Some(PendingLoginRotation::PendingReplaced { layout }) = pending_rotation.as_ref() {
+        // rotation counts as finished for rollback, so a peer login cannot
+        // restore the revoked key if this login stops between publishing
+        // auth.json and committing, or its commit fails.
+        let rotation_layout_to_mark = match pending_rotation.as_ref() {
+            Some(PendingLoginRotation::PendingReplaced { layout }) => Some(layout),
+            Some(PendingLoginRotation::Rotated(rotation)) => Some(&rotation.layout),
+            Some(PendingLoginRotation::None) | None => None,
+        };
+        if let Some(layout) = rotation_layout_to_mark {
             if has_pending_rotation_files(layout) {
                 write_private_atomic(
                     &rotation_state_path(layout),
@@ -5083,6 +5089,102 @@ mod tests {
             std::fs::read(layout.legacy_desk_key_path()).unwrap(),
             new_seed
         );
+    }
+
+    #[test]
+    fn peer_rollback_between_own_rotation_publish_and_commit_keeps_new_key() {
+        let _g = env_lock();
+        let dir = tempfile::tempdir().unwrap();
+        let (layout, old_seed, _old_fp, _team) = seed_home_with_key_and_team(dir.path());
+        let auth_path = dir.path().join("auth.json");
+
+        // Login A finds its key revoked, rotates it, and registers the new key.
+        let (base, seen, handle) = spawn_login_mock_server(vec![
+            MockDeviceReply {
+                status: "409 Conflict",
+                body: serde_json::json!({
+                    "error": "device_revoked",
+                    "error_description": "device key revoked"
+                })
+                .to_string(),
+            },
+            MockDeviceReply {
+                status: "200 OK",
+                body: serde_json::json!({
+                    "device_id": "dev-new",
+                    "device_cert": "cert-new",
+                    "intermediate": "inter-new",
+                    "account_id": "acct-1"
+                })
+                .to_string(),
+            },
+        ]);
+        let _home = EnvGuard::set("CERULION_HOME", dir.path().to_str().unwrap());
+        let _svc = EnvGuard::set(ACCOUNT_SERVICE_ENV, &base);
+
+        // Right after login A writes auth.json and before A commits its own
+        // rotation, a peer login's failed rollback runs. This is the state left
+        // when A stops between those two steps, or its commit fails before
+        // recording the registered phase, and releases the lock.
+        let fired = std::sync::Arc::new(std::sync::atomic::AtomicBool::new(false));
+        let fired_hook = std::sync::Arc::clone(&fired);
+        let observed = std::sync::Arc::new(std::sync::Mutex::new(None));
+        let observed_hook = std::sync::Arc::clone(&observed);
+        let layout_hook = layout.clone();
+        let auth_hook = auth_path.clone();
+        publish_commit_barrier::arm(
+            &auth_path,
+            Box::new(move || {
+                assert!(auth_hook.exists(), "login A must have published auth.json");
+                let rotation_peer = MachineKeyRotation {
+                    layout: layout_hook.clone(),
+                    old_key: cerulion_pairing::identity::read_key_file(&rotation_backup_path(
+                        &layout_hook,
+                    ))
+                    .unwrap(),
+                    new_key: cerulion_pairing::identity::read_key_file(
+                        &layout_hook.device_key_path(),
+                    )
+                    .unwrap(),
+                };
+                let err = rollback_pending_rotation_on_error(
+                    Some(&auth_hook),
+                    PendingLoginRotation::Rotated(rotation_peer),
+                    CliError::Login("peer login failed after registering".into()),
+                );
+                assert!(err.to_string().contains("peer login failed"));
+                *observed_hook.lock().unwrap() = Some((
+                    std::fs::read(layout_hook.device_key_path()).unwrap(),
+                    std::fs::read(layout_hook.legacy_desk_key_path()).unwrap(),
+                ));
+                fired_hook.store(true, std::sync::atomic::Ordering::SeqCst);
+            }),
+        );
+
+        let mut out = Vec::new();
+        let waits = PollWaitLog::default();
+        let result = waits.shorten_during(|| run_login(&mut out));
+        shutdown_mock_server(&base, handle);
+        result.expect("login A must succeed");
+        assert_eq!(
+            seen.lock().unwrap().len(),
+            2,
+            "login A must rotate and retry"
+        );
+        assert!(
+            fired.load(std::sync::atomic::Ordering::SeqCst),
+            "the publish/commit hook must have run"
+        );
+        let (key_after_peer, legacy_after_peer) = observed.lock().unwrap().clone().unwrap();
+        assert_ne!(
+            key_after_peer, old_seed,
+            "a peer rollback must not restore the revoked key under login A's published login"
+        );
+        assert_ne!(legacy_after_peer, old_seed);
+        let final_key = std::fs::read(layout.device_key_path()).unwrap();
+        assert_ne!(final_key, old_seed);
+        assert_eq!(key_after_peer, final_key);
+        assert_eq!(legacy_after_peer, final_key);
     }
 
     #[test]
