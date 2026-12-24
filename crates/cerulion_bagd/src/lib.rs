@@ -5761,8 +5761,10 @@ struct TapState {
     /// deferred attach tap scanned for its first valid WireHeader. Counted in
     /// `frames_lost` so overflow past staging is never silent.
     headerless_dropped: u64,
-    /// Whether the headerless-drop warn has fired for this tap (once per run).
-    headerless_drop_warned: bool,
+    /// Flood suppression for the headerless-drop warning on this tap: loud on
+    /// the first drop of a regime, counted repeats, decade re-announcements,
+    /// and one recovery line when a valid WireHeader is finally learned.
+    headerless_drop_latch: cerulion_core::transport::failure_regime_latch::FailureRegimeLatch,
     /// How this tap's drain ended in the most recent `drain_taps` pass.
     last_pass_exit: DrainExit,
     /// The receive-queue depth this tap was ACTUALLY created
@@ -7679,6 +7681,10 @@ impl WriterCore {
                 self.created_topics.push(topic.clone());
             }
         }
+        // Snapshot BEFORE the catalog write: writing the catalog goes through
+        // `write_attachment`, which flushes an open chunk, and that chunk
+        // belongs to this batch's count.
+        let before_chunks = self.writer.chunks_flushed();
         if let Some(catalog) = &batch.catalog {
             // Write the fuller catalog immediately before the late topic's
             // first message lands, so even an unfinalized (SIGKILL) file
@@ -7710,7 +7716,6 @@ impl WriterCore {
             .write_error_armed
             .as_ref()
             .is_none_or(|g| g.load(Ordering::Relaxed));
-        let before_chunks = self.writer.chunks_flushed();
         // Messages the writer has ACCEPTED so far — durable ones plus
         // the ones sitting in the still-open chunk. A chunk now spans many
         // batches, so `messages_persisted()` alone under-counts by everything
@@ -11511,7 +11516,8 @@ fn open_tap(
         staging_full_passes: 0,
         staging_full_warned: false,
         headerless_dropped: 0,
-        headerless_drop_warned: false,
+        headerless_drop_latch:
+            cerulion_core::transport::failure_regime_latch::FailureRegimeLatch::new(),
         last_pass_exit: DrainExit::NotReached,
         tap_buffer_depth,
         prices_occupancy: matches!(depth_mode, TapDepthMode::Budgeted { .. }),
@@ -13996,6 +14002,12 @@ impl Recorder {
         // holds a borrow across a request. Hoisted out of the tap loop purely
         // so the allocation is made once per recorder, not once per pass.
         let mut scratch: Vec<OwnedInboundSample> = Vec::with_capacity(DRAIN_REQUEST_SAMPLES);
+        // A window-only Flashback tap has no channel registration waiting and
+        // no bag writer: `harvest_window` moves its staging into the rolling
+        // window after every pass. So it never scans past the staging cap and
+        // never drops headerless frames; it stops at the cap like any other
+        // full tap, and the next pass drains on after the harvest.
+        let window_only = self.window_only();
         // Flashback trigger 3: a DISJOINT field borrow, taken before the tap loop
         // so the observer can be fed from inside it. `self.verdict` and
         // `self.taps` are different fields, which the borrow checker allows
@@ -14017,7 +14029,7 @@ impl Recorder {
             // headerless frames must keep draining so a valid WireHeader behind
             // the flood can still be learned (dropping excess headerless frames
             // and counting them in frames_lost).
-            let scanning_deferred = tap.attach_mode && tap.learned.is_none();
+            let scanning_deferred = tap.attach_mode && tap.learned.is_none() && !window_only;
             if tap.held.byte_len() >= RECORDING_TAP_STAGING_MAX_BYTES && !scanning_deferred {
                 tap.staging_full_passes += 1;
                 if !tap.staging_full_warned {
@@ -14149,20 +14161,40 @@ impl Recorder {
                                 "bagd learned attach-mode schema (name \"unknown\", observability-grade)"
                             );
                             tap.learned = Some(schema);
-                        } else if tap.held.byte_len() >= RECORDING_TAP_STAGING_MAX_BYTES {
+                            if let Some(suppressed) = tap.headerless_drop_latch.on_success() {
+                                tracing::info!(
+                                    topic = %tap.topic,
+                                    suppressed,
+                                    dropped = tap.headerless_dropped,
+                                    "bagd headerless drops stopped: a valid WireHeader arrived and the deferred tap learned its schema"
+                                );
+                            }
+                        } else if !window_only
+                            && tap.held.byte_len() >= RECORDING_TAP_STAGING_MAX_BYTES
+                        {
                             tap.headerless_dropped += 1;
                             dropped_this_pass += 1;
-                            if !tap.headerless_drop_warned {
-                                tap.headerless_drop_warned = true;
-                                tracing::warn!(
+                            use cerulion_core::transport::failure_regime_latch::RegimeDecision;
+                            match tap.headerless_drop_latch.on_failure() {
+                                RegimeDecision::Loud => tracing::warn!(
                                     topic = %tap.topic,
                                     staged_bytes = tap.held.byte_len(),
                                     budget_bytes = RECORDING_TAP_STAGING_MAX_BYTES,
-                                    "bagd DROPPING headerless frames on unregistered deferred tap: \
-                                     staging budget is full and no valid WireHeader has arrived \
-                                     yet; continuing to drain so a subsequent valid frame can \
-                                     learn the schema (counted in frames_lost)"
-                                );
+                                    "bagd DROPPING headerless frames on unregistered deferred tap: staging budget is full and no valid WireHeader has arrived yet; continuing to drain so a subsequent valid frame can learn the schema (counted in frames_lost)"
+                                ),
+                                RegimeDecision::Suppressed { .. } => tracing::debug!(
+                                    topic = %tap.topic,
+                                    dropped = tap.headerless_dropped,
+                                    "bagd still dropping headerless frames on unregistered deferred tap (suppressed repeat)"
+                                ),
+                                RegimeDecision::StillFailing { total, suppressed } => {
+                                    tracing::warn!(
+                                        topic = %tap.topic,
+                                        total_failures = total,
+                                        suppressed,
+                                        "bagd still DROPPING headerless frames on unregistered deferred tap: staging budget is full and no valid WireHeader has arrived yet (counted in frames_lost)"
+                                    )
+                                }
                             }
                             continue;
                         }
@@ -14243,7 +14275,7 @@ impl Recorder {
                 }
                 any = true;
                 if tap.held.byte_len() >= RECORDING_TAP_STAGING_MAX_BYTES {
-                    let still_scanning = tap.attach_mode && tap.learned.is_none();
+                    let still_scanning = tap.attach_mode && tap.learned.is_none() && !window_only;
                     if !still_scanning
                         || dropped_this_pass >= MAX_DEFERRED_HEADERLESS_DROPS_PER_PASS
                     {
@@ -31914,5 +31946,339 @@ mod relatch_rule_tests {
                 "the rule must agree with the hand oracle for {d:?}"
             );
         }
+    }
+}
+
+#[cfg(test)]
+mod headerless_window_only_tests {
+    use super::*;
+    use cerulion_core::clock::VirtualClock;
+    use cerulion_core::testing::iceoryx_test_config;
+    use cerulion_core::transport::TransportConfig;
+
+    /// 560,000 8-byte headerless frames exceed the 4 MiB staging cap
+    /// (524,288 frames) and fit the receive queue requested below.
+    const HEADERLESS: usize = 560_000;
+
+    fn manager(buffer: usize) -> Arc<TransportManager> {
+        TransportManager::init_for_test(
+            TransportConfig {
+                node_name: "bagd_hdr_window".into(),
+                clock: Arc::new(VirtualClock::new()),
+                subscriber_buffer_size: buffer,
+                network: None,
+            },
+            iceoryx_test_config(),
+        )
+        .expect("isolated transport manager")
+    }
+
+    fn settings(dir: &Path) -> flashback_plane::FlashbackSettings {
+        flashback_plane::FlashbackSettings {
+            window_span: Duration::from_secs(30),
+            window_max_bytes: 64 * 1024 * 1024,
+            anchor_max_bytes: 8 * 1024 * 1024,
+            anchor_cap_basis: cerulion_core::flashback::CapBasis::Env,
+            trace_max_bytes: 1 << 20,
+            dir: dir.to_path_buf(),
+            label: "hdrwindow".into(),
+            caps: cerulion_core::flashback::retention::RetentionCaps::default(),
+            policy: cerulion_core::flashback::trigger::TriggerPolicy::default(),
+            posture: cerulion_core::flashback::switch::TriggerPosture::default(),
+            window_only: true,
+            exclude_topics: cerulion_core::flashback::ExcludeTopics::default(),
+            tap_budget_bytes: 64 * 1024 * 1024,
+        }
+    }
+
+    /// A window-only Flashback tap has no channel registration waiting, so a
+    /// headerless flood past the 4 MiB staging cap must not drop frames: the
+    /// pass stops at the cap, the harvest moves staging into the window, and
+    /// the next pass drains on. Driven synchronously, with no sleeps.
+    #[test]
+    fn window_only_tap_keeps_every_headerless_frame_past_the_staging_cap() {
+        let mgr = manager(HEADERLESS + 4096);
+        let topic = "/hdrwindow/only";
+        let mut publisher = mgr
+            .create_publisher(topic, MaxSliceLen::const_new(64), 0)
+            .unwrap();
+        let dir = tempfile::tempdir().unwrap();
+        let mut cfg = BagdConfig::new(dir.path().join("unused.mcap"), vec![TapSpec::attach(topic)]);
+        cfg.flashback = Some(settings(dir.path()));
+        let mut rec = Recorder::setup(&mgr, cfg, &AtomicBool::new(false)).unwrap();
+        assert!(rec.window_only());
+        assert!(
+            rec.taps[0].sub.buffer_size() >= HEADERLESS,
+            "receive queue must hold the whole flood"
+        );
+
+        let bad = [0xAAu8; 8];
+        for _ in 0..HEADERLESS {
+            publisher.publish_raw(&bad).unwrap();
+        }
+        let mut passes = 0;
+        let mut idle = 0;
+        while idle < 2 {
+            let before = rec.taps[0].drained_total;
+            rec.drain_taps().unwrap();
+            rec.harvest_window(1_000 + passes);
+            passes += 1;
+            idle = if rec.taps[0].drained_total == before {
+                idle + 1
+            } else {
+                0
+            };
+            assert!(passes < 100, "drain did not finish");
+        }
+        let dropped = rec.taps[0].headerless_dropped;
+        let window_frames = rec
+            .flashback
+            .as_ref()
+            .map(|p| p.window_frames())
+            .unwrap_or(0);
+        eprintln!(
+            "WINDOW_ONLY passes={passes} drained_total={} headerless_dropped={dropped} window_frames={window_frames}",
+            rec.taps[0].drained_total
+        );
+        assert_eq!(
+            dropped, 0,
+            "window-only tap must not drop headerless frames"
+        );
+        assert_eq!(
+            window_frames, HEADERLESS as u64,
+            "every published headerless frame must reach the rolling window"
+        );
+    }
+}
+
+#[cfg(test)]
+mod headerless_drop_warning_cadence_tests {
+    use super::*;
+    use cerulion_core::clock::VirtualClock;
+    use cerulion_core::testing::iceoryx_test_config;
+    use cerulion_core::transport::TransportConfig;
+    use std::sync::Mutex;
+
+    #[derive(Clone, Default)]
+    struct LogBuf(Arc<Mutex<Vec<u8>>>);
+
+    impl std::io::Write for LogBuf {
+        fn write(&mut self, buf: &[u8]) -> std::io::Result<usize> {
+            self.0.lock().unwrap().extend_from_slice(buf);
+            Ok(buf.len())
+        }
+        fn flush(&mut self) -> std::io::Result<()> {
+            Ok(())
+        }
+    }
+
+    impl<'a> tracing_subscriber::fmt::MakeWriter<'a> for LogBuf {
+        type Writer = LogBuf;
+        fn make_writer(&'a self) -> Self::Writer {
+            self.clone()
+        }
+    }
+
+    fn valid_frame(seq: u32) -> Vec<u8> {
+        let total = WireHeader::SIZE + 4;
+        let mut header = WireHeader::new(0x1289_0916, seq, 1_000 + u64::from(seq) * 1_000);
+        header.total_size = total as u32;
+        let mut frame = vec![1u8; total];
+        header.write_to_buf(&mut frame[..WireHeader::SIZE]);
+        frame
+    }
+
+    /// Headerless drops on a deferred recording tap follow the shared
+    /// FailureRegimeLatch cadence: one loud warning when dropping starts,
+    /// loud decade re-announcements while it continues, and one recovery
+    /// line once a valid WireHeader is learned. Driven synchronously.
+    #[test]
+    fn headerless_drop_warnings_follow_the_shared_regime_cadence() {
+        const FLOOD: usize = 524_288 + 250;
+        let mgr = TransportManager::init_for_test(
+            TransportConfig {
+                node_name: "bagd_hdr_cadence".into(),
+                clock: Arc::new(VirtualClock::new()),
+                subscriber_buffer_size: FLOOD + 4096,
+                network: None,
+            },
+            iceoryx_test_config(),
+        )
+        .unwrap();
+        let topic = "/hdrcadence/quiet";
+        let mut publisher = mgr
+            .create_publisher(topic, MaxSliceLen::const_new(64), 0)
+            .unwrap();
+        let dir = tempfile::tempdir().unwrap();
+        let cfg = BagdConfig::new(
+            dir.path().join("cadence.mcap"),
+            vec![TapSpec::attach(topic)],
+        );
+        let mut rec = Recorder::setup(&mgr, cfg, &AtomicBool::new(false)).unwrap();
+        assert!(!rec.window_only());
+
+        let bad = [0xAAu8; 8];
+        for _ in 0..FLOOD {
+            publisher.publish_raw(&bad).unwrap();
+        }
+        let buf = LogBuf::default();
+        let subscriber = tracing_subscriber::fmt()
+            .with_writer(buf.clone())
+            .with_max_level(tracing::Level::TRACE)
+            .with_ansi(false)
+            .finish();
+        tracing::subscriber::with_default(subscriber, || {
+            rec.drain_taps().unwrap();
+            publisher.publish_raw(&valid_frame(1)).unwrap();
+            rec.drain_taps().unwrap();
+        });
+        let dropped = rec.taps[0].headerless_dropped;
+        let log = String::from_utf8(buf.0.lock().unwrap().clone()).unwrap();
+        let loud = log.matches("bagd DROPPING headerless frames").count();
+        let decade = log.matches("bagd still DROPPING headerless frames").count();
+        let recovered = log.matches("bagd headerless drops stopped").count();
+        eprintln!(
+            "CADENCE dropped={dropped} learned={} loud={loud} decade={decade} recovered={recovered}",
+            rec.taps[0].learned.is_some()
+        );
+        assert_eq!(
+            dropped, 250,
+            "frames past the staging cap are dropped and counted"
+        );
+        assert!(
+            rec.taps[0].learned.is_some(),
+            "valid frame learns the schema"
+        );
+        assert_eq!(loud, 1, "first drop of the regime is loud once");
+        assert_eq!(
+            decade, 2,
+            "decade re-announcements at the 10th and 100th drop"
+        );
+        assert_eq!(recovered, 1, "one recovery line when the schema is learned");
+    }
+}
+
+#[cfg(test)]
+mod catalog_chunk_count_tests {
+    use super::*;
+
+    fn core(dir: &Path) -> WriterCore {
+        let path = dir.join("catalog_chunks.mcap");
+        let early = TopicSchema {
+            topic: "/chunks/early".into(),
+            schema_name: "acme/EarlySensor".into(),
+            schema_hash: 0x1111,
+            wire_fixed_size: 0,
+        };
+        WriterCore::create(WriterInit {
+            path: path.clone(),
+            out: path,
+            display_dir: None,
+            size_cap_bytes: None,
+            chunk_max_bytes: 64 * 1024 * 1024,
+            compression: cerulion_bag::ChunkCompression::None,
+            created_topics: vec![early],
+            schema_catalog: Arc::new(cerulion_bag::BagSchemaCatalog::empty()),
+            ring_manifest_attachments: Vec::new(),
+            attachments: Vec::new(),
+            topic_names: vec!["/chunks/early".into(), "/chunks/late".into()],
+            rings: Vec::new(),
+            state_rings: Vec::new(),
+            state_coverage_seed: None,
+            anchors: None,
+            trace_window: None,
+            ring_flush_interval: Duration::from_millis(20),
+            #[cfg(any(test, feature = "test-helpers"))]
+            stall_gate: None,
+            #[cfg(any(test, feature = "test-helpers"))]
+            write_error_after: None,
+            #[cfg(any(test, feature = "test-helpers"))]
+            panic_seam: false,
+            #[cfg(any(test, feature = "test-helpers"))]
+            write_error_armed: None,
+            #[cfg(any(test, feature = "test-helpers"))]
+            flush_chunk_failures: 0,
+            #[cfg(any(test, feature = "test-helpers"))]
+            flush_chunk_skip: 0,
+        })
+        .expect("writer core")
+    }
+
+    fn frames(n: usize) -> StagedFrames {
+        let mut f = StagedFrames::default();
+        for i in 0..n {
+            f.push(
+                Some((i as u32, 1_000 + i as u64)),
+                FrameOrigin::Unlabeled,
+                &[7u8; 32],
+            );
+        }
+        f
+    }
+
+    fn catalog() -> Arc<cerulion_bag::BagSchemaCatalog> {
+        Arc::new(cerulion_bag::BagSchemaCatalog::new(
+            vec![cerulion_core::SchemaDoc {
+                qualified: "acme/LateSensor".into(),
+                encoding: cerulion_core::SchemaEncoding::Msg,
+                text: "int64 stamp".into(),
+                deps: vec![],
+            }],
+            vec![cerulion_core::SchemaHashName {
+                schema_hash: 0x2222,
+                qualified: "acme/LateSensor".into(),
+            }],
+        ))
+    }
+
+    /// A late topic's fuller catalog is written while the previous chunk is
+    /// still open, and that write flushes the open chunk. The summary's chunk
+    /// count must include the chunk the catalog write closed.
+    #[test]
+    fn catalog_write_that_closes_an_open_chunk_is_counted() {
+        let dir = tempfile::tempdir().unwrap();
+        let mut core = core(dir.path());
+        core.write_batch(&WriteBatch {
+            per_tap: vec![frames(3), StagedFrames::default()],
+            registrations: Vec::new(),
+            catalog: None,
+            catch_up: vec![None, None],
+        })
+        .unwrap();
+        assert!(
+            core.writer.open_chunk_messages() > 0,
+            "precondition: the first batch leaves a chunk open"
+        );
+        let flushed_before = core.writer.chunks_flushed();
+
+        core.write_batch(&WriteBatch {
+            per_tap: vec![StagedFrames::default(), frames(2)],
+            registrations: vec![(
+                1,
+                TopicSchema {
+                    topic: "/chunks/late".into(),
+                    schema_name: "acme/LateSensor".into(),
+                    schema_hash: 0x2222,
+                    wire_fixed_size: 0,
+                },
+            )],
+            catalog: Some(catalog()),
+            catch_up: vec![None, None],
+        })
+        .unwrap();
+        assert!(
+            core.writer.chunks_flushed() > flushed_before,
+            "precondition: the catalog write closed the open chunk"
+        );
+        core.close_open_chunk().unwrap();
+        let on_disk = core.writer.chunks_flushed();
+        eprintln!(
+            "CATALOG_CHUNKS summary_chunks={} writer_chunks={}",
+            core.chunks, on_disk
+        );
+        assert_eq!(
+            core.chunks, on_disk,
+            "summary chunk count must equal the chunks the writer flushed"
+        );
     }
 }
