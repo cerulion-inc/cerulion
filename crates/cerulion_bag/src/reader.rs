@@ -426,6 +426,10 @@ pub struct BagReader {
     /// The upgraded copies of a version 1 bag's user frames, built on the
     /// first frame walk (see [`LegacyFrames`]). Empty for a current bag.
     legacy: OnceLock<LegacyFrames>,
+    /// Serializes the first [`Self::legacy_frames`] build so racing threads
+    /// do not build duplicate copies or observe `legacy` before counters are
+    /// published.
+    legacy_init: Mutex<()>,
     /// Version 1 frames served unchanged because they are not one whole
     /// version 1 frame (see [`BagReader::legacy_passthrough_count`]).
     legacy_passthrough: AtomicU64,
@@ -541,6 +545,15 @@ enum LegacySlot {
     Unchanged,
 }
 
+/// Check that `src` carries the schema hash `recorded`, without rewriting it:
+/// the same decision [`remap_frame_schema_hash`] reaches on those bytes.
+fn check_recorded_hash(src: &[u8], recorded: u64) -> Result<(), HashRemapMiss> {
+    let n = src.len().min(8);
+    let mut head = [0u8; 8];
+    head[..n].copy_from_slice(&src[..n]);
+    remap_frame_schema_hash(&mut head[..n], recorded, recorded)
+}
+
 impl LegacyFrames {
     /// How a mapped frame of a version 1 channel is served; `None` only for a
     /// frame the copy was not built from (unreachable for one walk of one bag).
@@ -637,6 +650,7 @@ impl BagReader {
                 file: Some(file),
                 reader_id: READER_IDS.fetch_add(1, Ordering::Relaxed),
                 legacy: OnceLock::new(),
+                legacy_init: Mutex::new(()),
                 legacy_passthrough: AtomicU64::new(0),
                 legacy_passthrough_warned: Mutex::new(Default::default()),
                 legacy_cap: AtomicUsize::new(LEGACY_UPGRADE_CAP_BYTES),
@@ -660,6 +674,7 @@ impl BagReader {
             file: Some(file),
             reader_id: READER_IDS.fetch_add(1, Ordering::Relaxed),
             legacy: OnceLock::new(),
+            legacy_init: Mutex::new(()),
             legacy_passthrough: AtomicU64::new(0),
             legacy_passthrough_warned: Mutex::new(Default::default()),
             legacy_cap: AtomicUsize::new(LEGACY_UPGRADE_CAP_BYTES),
@@ -689,6 +704,7 @@ impl BagReader {
             file: None,
             reader_id: READER_IDS.fetch_add(1, Ordering::Relaxed),
             legacy: OnceLock::new(),
+            legacy_init: Mutex::new(()),
             legacy_passthrough: AtomicU64::new(0),
             legacy_passthrough_warned: Mutex::new(Default::default()),
             legacy_cap: AtomicUsize::new(LEGACY_UPGRADE_CAP_BYTES),
@@ -934,6 +950,18 @@ impl BagReader {
         &self.data
     }
 
+    /// The writer library named in the MCAP header, if readable.
+    pub fn header_library(&self) -> Option<String> {
+        match mcap::read::LinearReader::new(self.bytes())
+            .ok()?
+            .next()?
+            .ok()?
+        {
+            mcap::records::Record::Header(header) => Some(header.library),
+            _ => None,
+        }
+    }
+
     /// Resolve one [`FrameSpan`] (from [`user_message_index`](Self::user_message_index))
     /// to its borrowed frame bytes: a slice into the memory map with no copy for
     /// uncompressed bags, a slice of the lazily decompressed Zstd chunk arena
@@ -1087,6 +1115,13 @@ impl BagReader {
         if let Some(built) = self.legacy.get() {
             return Ok(built);
         }
+        let _guard = self
+            .legacy_init
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner);
+        if let Some(built) = self.legacy.get() {
+            return Ok(built);
+        }
         let mut built = LegacyFrames::default();
         // Whether `cerulion bag migrate` takes every version 1 channel: one of
         // the current recipe, or of the previous one with a hash the installed
@@ -1176,11 +1211,10 @@ impl BagReader {
                             Some(n)
                         }
                         Err(
-                            e @ (FrameUpgradeError::TooShort { .. }
+                            _e @ (FrameUpgradeError::TooShort { .. }
                             | FrameUpgradeError::SizeMismatch { .. }),
                         ) => {
                             built.arena.truncate(at);
-                            self.note_legacy_passthrough(walk.topic(channel_id), &e);
                             None
                         }
                         Err(e) => {
@@ -1198,19 +1232,16 @@ impl BagReader {
                     continue;
                 };
                 if let Some(&(recorded, current)) = built.remaps.get(&channel_id) {
-                    match remap_frame_schema_hash(&mut built.arena[at..at + n], recorded, current) {
-                        Ok(()) => self.note_hash_remap_hit(walk.topic(channel_id)),
-                        Err(miss) => self.note_hash_remap_miss(walk.topic(channel_id), &miss),
-                    }
+                    let _ =
+                        remap_frame_schema_hash(&mut built.arena[at..at + n], recorded, current);
                 }
                 built.index.push((span.offset, LegacySlot::Upgraded(at, n)));
             }
             built.index.sort_unstable_by_key(|&(offset, _)| offset);
         }
         // The channels whose hash the remap keeps: their frames stay in the
-        // map, so each is checked in place, after the copy is built, so a
-        // build that returns an error above has counted none of them and a
-        // retry counts each frame once.
+        // map, so each is checked in place. Counts and warnings stay local
+        // until every walk succeeds and `built` is stored below.
         if !built.kept.is_empty() {
             let mut walk = self.raw_user_frames()?;
             while let Some((channel_id, span)) = walk.next_user_frame()? {
@@ -1223,13 +1254,70 @@ impl BagReader {
                 let n = src.len().min(8);
                 let mut head = [0u8; 8];
                 head[..n].copy_from_slice(&src[..n]);
-                match remap_frame_schema_hash(&mut head[..n], hash, hash) {
+                let _ = remap_frame_schema_hash(&mut head[..n], hash, hash);
+            }
+        }
+        // Every walk succeeded. Replay the checks in the order the build made
+        // them and publish their counts and warnings now, before
+        // `self.legacy.set(built)` makes the frames visible, so any thread
+        // observing `self.legacy.get()` sees the committed counts. Nothing is
+        // kept per frame between the check and the publish.
+        self.publish_legacy_build_checks(&built)?;
+        let _ = self.legacy.set(built);
+        Ok(self.legacy.get().expect("legacy frames just initialized"))
+    }
+
+    /// Replay the version 1 passthrough and hash-remap checks of a finished
+    /// [`LegacyFrames`] build onto this reader's counters and repeat limiters:
+    /// first the copied channels (version 1 and rewritten) in file order, then
+    /// the kept-hash channels in file order, the order the build checked them.
+    /// Reads the same mapped bytes the build read. Stores nothing per frame.
+    // hot-path-alloc-ok-fn: once per reader, a version 1 or earlier-hash recording only.
+    fn publish_legacy_build_checks(&self, built: &LegacyFrames) -> BagResult<()> {
+        if !built.channels.is_empty() {
+            let mut walk = self.raw_user_frames()?;
+            while let Some((channel_id, span)) = walk.next_user_frame()? {
+                if !built.channels.contains(&channel_id) {
+                    continue;
+                }
+                let src = self.frame(&span);
+                if built.v1.contains(&channel_id)
+                    && matches!(built.lookup(span.offset), Some(LegacySlot::Unchanged))
+                {
+                    // Served unchanged by the build, so not checked against
+                    // the remap. Recover why the upgrade refused it.
+                    let error = if src.len() < V1_HEADER_SIZE {
+                        FrameUpgradeError::TooShort { len: src.len() }
+                    } else {
+                        FrameUpgradeError::SizeMismatch {
+                            declared: u32::from_le_bytes([src[8], src[9], src[10], src[11]]),
+                            len: src.len(),
+                        }
+                    };
+                    self.note_legacy_passthrough(walk.topic(channel_id), &error);
+                    continue;
+                }
+                if let Some(&(recorded, _)) = built.remaps.get(&channel_id) {
+                    match check_recorded_hash(src, recorded) {
+                        Ok(()) => self.note_hash_remap_hit(walk.topic(channel_id)),
+                        Err(miss) => self.note_hash_remap_miss(walk.topic(channel_id), &miss),
+                    }
+                }
+            }
+        }
+        if !built.kept.is_empty() {
+            let mut walk = self.raw_user_frames()?;
+            while let Some((channel_id, span)) = walk.next_user_frame()? {
+                let Some(&hash) = built.kept.get(&channel_id) else {
+                    continue;
+                };
+                match check_recorded_hash(self.frame(&span), hash) {
                     Ok(()) => self.note_hash_remap_hit(walk.topic(channel_id)),
                     Err(miss) => self.note_hash_remap_miss(walk.topic(channel_id), &miss),
                 }
             }
         }
-        Ok(self.legacy.get_or_init(|| built))
+        Ok(())
     }
 
     /// Serve the frames of every channel recorded with the earlier schema hash

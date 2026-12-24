@@ -1,0 +1,36 @@
+# Unitree G1 humanoid mapping config for the generic `dds_bridge` node.
+#
+# Works against both real G1 hardware (set GO2_IFACE=<robot-lan-ip>) and the
+# local headless MuJoCo + CycloneDDS simulator
+# (`examples/go2/sim/mujoco_dds_sim.py --robot g1`).
+#
+# `/sportmodestate` rides the typed `unitree_go/SportModeState` -> `nav_msgs/Odometry`
+# projection; `/lowstate` rides the raw-generic CDR codec using
+# `schemas/unitree_hg/msg/LowState.msg` (35 motor slots, int16 IMU/motor temperatures).
+
+domain_id: 0
+
+# Empty falls back to GO2_IFACE in the environment (or set ["127.0.0.1"] for
+# local loopback simulation).
+only_networks: []
+
+# Workspace `.msg` store holding the Unitree ROS 2 schemas (`unitree_hg/*`).
+# Relative paths resolve against this file's directory.
+msg_dirs:
+  - ../schemas
+
+mappings:
+  # High-level body state projected to nav_msgs/Odometry (typed route;
+  # reorders Unitree [w,x,y,z] quaternion to ROS [x,y,z,w]).
+  - dds_topic: /sportmodestate
+    ros_type: unitree_go/SportModeState
+    cerulion_topic: /g1/odom
+    qos: best_effort
+
+  # Low-level 35-motor humanoid state transcoded via the raw-generic CDR
+  # codec using schemas/unitree_hg/msg/LowState.msg.
+  - dds_topic: /lowstate
+    ros_type: unitree_hg/LowState
+    cerulion_topic: /g1/lowstate
+    qos: best_effort
+    max_slice_len: 65536

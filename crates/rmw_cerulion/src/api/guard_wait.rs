@@ -821,10 +821,12 @@ pub struct WaitSetData {
     /// call (buffer reused across calls and iterations). Never contended:
     /// one wait per set at a time is the rcl contract.
     fd_set: Mutex<FdWakeSet>,
-    /// Delivery log / replay only: the index + 1 of the first thread that
-    /// waited on this wait set (0 = none yet). A second thread waiting here
-    /// is the rclcpp MultiThreadedExecutor mark (`replay::detect`). Never
-    /// touched with recording and replay off.
+    /// Delivery log / replay only: wait-set lane owner slot (0 = none yet).
+    /// During recording, stores first waiting thread index + 1 so shared wait
+    /// sets (`rclcpp::MultiThreadedExecutor`) emit `SharedWaitSet` lane links;
+    /// during replay, stores mapped recorded lane + 1 so sibling worker threads
+    /// sharing this wait set resolve to the same lane. Never touched with
+    /// recording and replay off.
     replay_owner: std::sync::atomic::AtomicU32,
     /// PER-CALL: a listener drain failed during this `rmw_wait`, so the fd
     /// path is untrustworthy for the rest of the call (an fd that cannot be
@@ -1435,6 +1437,8 @@ impl WaitSetData {
     /// fired-only drain/probe. Counters attributed here.
     fn fd_block(&self, budget: Duration) -> BlockWake {
         self.fd_blocks.fetch_add(1, Ordering::Relaxed);
+        #[cfg(feature = "test-seams")]
+        crate::test_seams::notify_wait_entering_block();
         let outcome = self
             .fd_set
             .lock()
@@ -3258,9 +3262,7 @@ unsafe fn rmw_wait_live(
 }
 
 // =====================================================================
-// Events — not produced by a SHM transport; the init fns return
-// UNSUPPORTED (rcl treats the event channel as absent, matching
-// rmw_iceoryx2).
+// QoS events are unsupported by this RMW.
 // =====================================================================
 
 /// # Safety
@@ -3280,16 +3282,22 @@ pub unsafe extern "C" fn rmw_publisher_event_init(
 pub unsafe extern "C" fn rmw_subscription_event_init(
     _rmw_event: *mut ffi::rmw_event_t,
     _subscription: *const ffi::rmw_subscription_t,
-    _event_type: ffi::rmw_event_type_t,
+    event_type: ffi::rmw_event_type_t,
 ) -> rmw_ret_t {
-    ffi::RMW_RET_UNSUPPORTED
+    ffi::ffi_guard(ffi::RMW_RET_ERROR, || {
+        #[cfg(cerulion_has_message_lost_event)]
+        if event_type == ffi::RMW_EVENT_MESSAGE_LOST {
+            let _ = ffi::rcutils_set_error_state_cstr(
+                c"rmw_cerulion does not support the MESSAGE_LOST subscription event",
+            );
+        }
+        #[cfg(not(cerulion_has_message_lost_event))]
+        let _ = event_type;
+        ffi::RMW_RET_UNSUPPORTED
+    })
 }
 
-/// Jazzy+ capability probe: which QoS events this rmw can generate.
-/// A SHM transport generates none (matching the UNSUPPORTED event-init
-/// surface above) — rcl logs-and-degrades per event type. Without this
-/// SYMBOL (not just a false return) every node spams rcutils
-/// resolve errors at startup.
+/// Reports that this RMW produces no QoS events.
 #[no_mangle]
 pub extern "C" fn rmw_event_type_is_supported(_event_type: ffi::rmw_event_type_t) -> bool {
     false

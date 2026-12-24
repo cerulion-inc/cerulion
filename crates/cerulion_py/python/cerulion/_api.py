@@ -437,11 +437,7 @@ class Subscriber:
                 if remaining is not None and remaining <= 0:
                     return None
                 try:
-                    # Not `wait_for`: before Python 3.12 it can return a
-                    # finished wait and swallow a cancellation that arrived
-                    # with it.
-                    async with asyncio.timeout(remaining):
-                        await woken.wait()
+                    await _wait_event(asyncio, woken, remaining)
                 except TimeoutError:
                     return self.try_receive()
                 self.drain_events()
@@ -466,6 +462,34 @@ class Subscriber:
         frame the previous ``next(sub)`` returned before blocking."""
         frame, self._next_prev = _advance(self, self._next_prev)
         return frame
+
+
+async def _wait_event(asyncio_mod, event, remaining):
+    """Wait for ``event`` up to ``remaining`` seconds (or forever when None).
+
+    Uses ``asyncio.timeout`` on Python 3.11+ and ``asyncio.wait`` on Python 3.10
+    so a cancellation coinciding with a wake is not swallowed (unlike
+    ``asyncio.wait_for`` before Python 3.12).
+    """
+    if remaining is None:
+        await event.wait()
+        return
+    if hasattr(asyncio_mod, "timeout"):
+        async with asyncio_mod.timeout(remaining):
+            await event.wait()
+        return
+    if event.is_set():
+        return
+    wait_task = asyncio_mod.create_task(event.wait())
+    try:
+        done, _ = await asyncio_mod.wait({wait_task}, timeout=remaining)
+        if not done:
+            raise TimeoutError
+        wait_task.result()
+    finally:
+        if not wait_task.done():
+            wait_task.cancel()
+            await asyncio_mod.gather(wait_task, return_exceptions=True)
 
 
 def _advance(subscriber, prev_ref):
