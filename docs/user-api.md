@@ -471,7 +471,7 @@ marked transport APIs; raw local DDS and bag playback remain local sources.
 
 | Command | Effect |
 |---|---|
-| `schema create <NAME>` | New `schemas/<NAME>.yaml`. PascalCase'd from the name. |
+| `schema create <NAME>` | New `schemas/<NAME>.yaml` (creates `schemas/` if missing). PascalCase'd from the name. |
 | `schema delete <NAME>` | Remove `schemas/<NAME>.yaml`. Workspace schemas only; built-in ROS 2 messages cannot be deleted. |
 | `schema info <NAME>` | Display fields (fixed vs variable), wire fixed size + schema hash, as ONE unified recursive tree: every non-primitive field's schema expands inline, indented directly beneath it (built-in nested types expand exactly like custom ones; arrays expand their element type once; a repeated type reads `(…, expanded above)`). Resolves workspace schemas (`schemas/*.yaml`, by file stem or schema name) AND built-in ROS 2 types (`pkg/Type` or `pkg::Type`, e.g. `sensor_msgs/Image`), and a robot's custom types over the network when unresolved locally. One consistent `source:` provenance line names the origin (built-in / workspace file / `.msg` store file / robot over the network). A workspace schema shadowing a built-in name wins, with a loud stderr warning. |
 | `schema list` | List workspace schemas plus all built-in ROS 2 types grouped by package; shadowed built-ins are marked inline. |

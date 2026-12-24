@@ -74,6 +74,11 @@ pub fn schema_name_makes_a_string_key(name: &str) -> bool {
 pub fn schema_create(schemas_dir: &Path, name: &str) -> CliResult<()> {
     let root = schemas_dir.parent().unwrap_or(schemas_dir);
     let _lock = WorkspaceLock::acquire_and_track_gitignore(root)?;
+    match std::fs::create_dir(schemas_dir) {
+        Ok(()) => {}
+        Err(e) if e.kind() == std::io::ErrorKind::AlreadyExists => {}
+        Err(e) => return Err(e.into()),
+    }
     let schemas_dir = schemas_dir.canonicalize()?;
     let schema_path = schemas_dir.join(format!("{}.yaml", name));
     if schema_path.exists() {
