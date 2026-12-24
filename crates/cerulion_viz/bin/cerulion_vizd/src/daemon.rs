@@ -31,7 +31,9 @@ use cerulion_core::codegen::unknown_hash::{
     DiagnosisVantage, UnknownHashDiagnosis,
 };
 use cerulion_core::codegen::FrameWalker;
-use cerulion_core::transport::cerulion_q::format_run_id;
+use cerulion_core::transport::cerulion_q::{
+    format_run_id, parse_run_id, FiresAnswer, FiresOutcome, MAX_FIRES_PER_REPLY,
+};
 use cerulion_core::transport::discovery::{query_robot_catalog, query_robot_schema};
 use cerulion_core::transport::failure_regime_latch::{FailureRegimeLatch, RegimeDecision};
 use cerulion_core::transport::liveness::LIVENESS_STREAMING_RECENCY_MS;
@@ -44,9 +46,9 @@ use cerulion_core::{
     write_line_bounded, CatalogEntry, CatalogReply, SchemaDoc, SchemaReply, TopicLiveness,
     TopicRateEstimate, UdsWriteOutcome,
 };
-use cerulion_netd::protocol::DiscoveryState;
+use cerulion_netd::protocol::{DiscoveryState, FIRES_MIN_DAEMON_VERSION};
 use cerulion_netd::{CatalogGather, ClientError, NetdClient, RunsGather};
-use cerulion_viz::schema_registry::walker_from_bridge_config_env_with_docs;
+use cerulion_viz::schema_registry::{Recipe3Table, VizWalker};
 
 use cerulion_viz::blueprint::{
     archetype_components, archetype_wire_name, compose_layout as compile_layout,
@@ -68,18 +70,22 @@ use cerulion_viz::worker::{
     InputFrames, ModelLoadPhase, ModelLoadStatus, VizControl, VizLogWorker, VizWorkerCounters,
 };
 
+use crate::activity::ActivityLog;
 use crate::hygiene::{acquire_socket, SocketGuard};
 use crate::monitors::{MonitorPlane, WriteStamp};
 use crate::protocol::{
-    parse_request, AttachResponse, AttachedEntry, ComposeLayoutResponse, ContainerSpec,
-    DetachResponse, DiscoverResponse, DiscoveredEntry, DiscoveredRobot, DiscoveryLabel, Hello,
-    LayoutIntent, LayoutNode, LayoutSpec, ListResponse, ModelBindingStatus, ModelPhase,
-    ModelResponse, ModelStatus, MonitorsResponse, Placement, RepresentationResponse, Request,
-    Response, RetryHint, RunsResponse, SampleResponse, SetBlueprintResponse, SkippedDead,
-    StatusResponse, TopicStatus, UndecodableReport, ViewSpec, WorkerStatus,
+    parse_request, ActivityReply, ActivityResponse, ActivityState, AttachResponse, AttachedEntry,
+    ComposeLayoutResponse, ContainerSpec, DetachResponse, DiscoverResponse, DiscoveredEntry,
+    DiscoveredRobot, DiscoveryLabel, Hello, LayoutIntent, LayoutNode, LayoutSpec, ListResponse,
+    ModelBindingStatus, ModelPhase, ModelResponse, ModelStatus, MonitorsResponse, Placement,
+    RepresentationResponse, Request, Response, RetryHint, RunsResponse, SampleResponse,
+    SetBlueprintResponse, SkippedDead, StatusResponse, TopicStatus, UndecodableReport, ViewSpec,
+    WorkerStatus,
 };
 use crate::runs::{fold_runs, local_reply, LocalArm, RemoteArm};
-use crate::sample::{rows_for, ArmError, SampleRings, SAMPLE_DEFAULT_ROWS, SAMPLE_MAX_ROWS};
+use crate::sample::{
+    rows_for_viz_walker, ArmError, SampleRings, SAMPLE_DEFAULT_ROWS, SAMPLE_MAX_ROWS,
+};
 
 /// The shared retry clause of every UNKNOWN-verdict message vizd renders for a
 /// topic it could not resolve — the two arms of [`resolve_remote_attach_target`] and
@@ -120,6 +126,10 @@ const RETRY_CLAUSE: &str = "Retry in a few seconds — a robot that is still boo
 struct AttachError {
     message: String,
     retry: Option<RetryHint>,
+    /// Set when a recipe-3 definition check refused the topic: the robot's
+    /// definitions differ, are missing for a custom type, or conflict with
+    /// definitions this viewer saw earlier.
+    recipe3_definition_refusal: bool,
 }
 
 impl From<String> for AttachError {
@@ -127,6 +137,7 @@ impl From<String> for AttachError {
         Self {
             message,
             retry: None,
+            recipe3_definition_refusal: false,
         }
     }
 }
@@ -138,6 +149,16 @@ impl AttachError {
         Self {
             message,
             retry: Some(retry_hint_for(gather)),
+            recipe3_definition_refusal: false,
+        }
+    }
+
+    /// A recipe-3 definition refusal (see `recipe3_definition_refusal`).
+    fn recipe3_definition_refusal(message: String) -> Self {
+        Self {
+            message,
+            retry: None,
+            recipe3_definition_refusal: true,
         }
     }
 }
@@ -275,7 +296,7 @@ pub const MAX_REQUEST_LINE_BYTES: usize = 1024 * 1024;
 
 /// A topic's resolved schema + archetype (computed ONCE from the first decodable
 /// frame — a topic's schema is stable).
-#[derive(Debug, Clone)]
+#[derive(Debug, Clone, PartialEq, Eq)]
 struct Resolved {
     /// The qualified schema name (`pkg/Type`).
     schema: String,
@@ -310,6 +331,27 @@ struct TopicStat {
     /// lifetime. Cleared by the frame resolution; `false` for every resolution
     /// that came from a frame.
     archetype_from_name: bool,
+    /// Whether the once-per-topic local recipe-3 custom-type warning has been
+    /// emitted for this tap.
+    local_recipe3_warned: bool,
+    /// Set by a no-robot local attach whose recipe-3 frames could not be checked
+    /// against the definitions of the robot they may come from: the mirror
+    /// registry could not be read completely, or the origin robot's catalog or
+    /// definitions could not be read. While set, frames that decode only through
+    /// recipe 3 are not rendered, sampled or resolved for this tap, but they
+    /// still count as drained frames (frame count, rate, sequence loss and
+    /// liveness).
+    /// Recipe 4 frames are unaffected. Dies with the tap's stats on detach.
+    ///
+    /// Known gap: a remote attach naming the robot does not lift the withhold on
+    /// the same tap. While the tap is attached without a robot, such an attach is
+    /// refused with "already attached from another source". Detach the topic and
+    /// attach it again, with the robot once it is reachable, to check it.
+    recipe3_unverified: bool,
+    /// Walker generation at which [`Self::resolved`] was last verified against a
+    /// live frame. When the walker has not been replaced (`resolved_walker_gen ==
+    /// current_gen`), already-resolved topics skip per-frame re-resolution.
+    resolved_walker_gen: u64,
     /// The ORIGIN ROBOT whose data THIS tap carries.
     ///
     /// Written only through [`DaemonState::set_origin_robot`], which releases the
@@ -523,6 +565,36 @@ impl TopicStat {
             // `None` (window not yet primed, or the stream stopped) serializes absent.
             rate_estimate: self.hz(now).map(desk_rate_estimate),
         })
+    }
+
+    /// Move this observation `by` into the past: when it began, when a frame last
+    /// arrived, and every Hz-window sample. A later [`Self::liveness`] or
+    /// [`Self::hz`] then reads the observation `by` older.
+    ///
+    /// `false`, changing nothing, when the entry is not observing or the monotonic
+    /// clock cannot represent one of the earlier instants.
+    #[cfg(any(test, feature = "test-helpers"))]
+    fn age_by(&mut self, by: Duration) -> bool {
+        let earlier = move |at: Instant| at.checked_sub(by);
+        let Some(since) = self.observed_since.and_then(earlier) else {
+            return false;
+        };
+        let last_frame_at = match self.last_frame_at.map(earlier) {
+            Some(None) => return false,
+            aged => aged.flatten(),
+        };
+        let Some(samples) = self
+            .samples
+            .iter()
+            .map(|&(seq, at)| earlier(at).map(|at| (seq, at)))
+            .collect::<Option<VecDeque<_>>>()
+        else {
+            return false;
+        };
+        self.observed_since = Some(since);
+        self.last_frame_at = last_frame_at;
+        self.samples = samples;
+        true
     }
 
     /// Record the newest frame's wire sequence at `now`, pruning the window to
@@ -1202,31 +1274,32 @@ enum ProvenanceRead {
     Held,
 }
 
-/// The gate every mirror-provenance gather passes between its registry read and
-/// the store of its answer, in builds with the test seams only.
-///
-/// Unheld, [`Self::pass`] returns at once. A test holds it through
-/// [`RunningDaemon::hold_provenance_gather_for_test`]; a gather that reaches it
-/// then parks until the hold is released, and the request that started that
-/// gather waits with it.
+/// A test latch that parks gathers until the hold is dropped.
 #[cfg(any(test, feature = "test-helpers"))]
 #[derive(Debug, Default)]
-struct ProvenanceGate {
-    state: Mutex<ProvenanceGateState>,
+struct GatherGate {
+    state: Mutex<GatherGateState>,
     changed: std::sync::Condvar,
 }
 
 #[cfg(any(test, feature = "test-helpers"))]
 #[derive(Debug, Default)]
-struct ProvenanceGateState {
-    /// A gather reaching [`ProvenanceGate::pass`] waits while this is set.
+struct GatherGateState {
+    /// A gather reaching [`GatherGate::pass`] waits while this is set.
     held: bool,
-    /// Gathers waiting in [`ProvenanceGate::pass`] right now.
+    /// Gathers waiting in [`GatherGate::pass`] right now.
     parked: u64,
 }
 
 #[cfg(any(test, feature = "test-helpers"))]
-impl ProvenanceGate {
+impl GatherGate {
+    fn hold(self: &Arc<Self>) -> GatherHold {
+        assert!(!self.set_held(true), "only one hold per gather gate");
+        GatherHold {
+            gate: Arc::clone(self),
+        }
+    }
+
     /// Return at once when the gate is not held; otherwise wait until it is
     /// released.
     fn pass(&self) {
@@ -1285,19 +1358,16 @@ fn take_one_fault(counter: &AtomicU64) -> bool {
     false
 }
 
-/// A test's hold on the mirror-provenance gate (see
-/// [`RunningDaemon::hold_provenance_gather_for_test`]). While it lives, every
-/// gather that has read the registry waits before storing its answer. Dropping it
-/// releases them all.
+/// A test's hold on a gather gate. Dropping it releases all parked gathers.
 #[cfg(any(test, feature = "test-helpers"))]
 #[derive(Debug)]
 #[must_use = "dropping the hold releases the gate at once"]
-pub struct ProvenanceGatherHold {
-    gate: Arc<ProvenanceGate>,
+pub struct GatherHold {
+    gate: Arc<GatherGate>,
 }
 
 #[cfg(any(test, feature = "test-helpers"))]
-impl ProvenanceGatherHold {
+impl GatherHold {
     /// Wait at most `bound` until at least `n` gathers are parked at the gate.
     /// Returns whether they are.
     pub fn wait_parked(&self, n: u64, bound: Duration) -> bool {
@@ -1306,7 +1376,7 @@ impl ProvenanceGatherHold {
 }
 
 #[cfg(any(test, feature = "test-helpers"))]
-impl Drop for ProvenanceGatherHold {
+impl Drop for GatherHold {
     fn drop(&mut self) {
         self.gate.set_held(false);
     }
@@ -1350,10 +1420,15 @@ struct SeedState {
     /// and is absorbed normally. The doc is MOVED here out of `docs` rather than
     /// cloned, so the memory costs one allocation the daemon already held.
     refused: Vec<SchemaDoc>,
+    /// Definitions displaced by a replacement or refused for shadowing a built-in,
+    /// retained so [`VizWalker`] can detect when the viewer has seen two differing
+    /// parsed definitions of a type and refuse recipe-3 hashes for it and any type
+    /// containing it.
+    historical_docs: Vec<SchemaDoc>,
     /// A freshly-rebuilt walker the poll thread must hand to the render worker
     /// (via `swap_walker`, on the worker's own thread — the FIFO-with-data seam).
     /// `take`n by the poll thread each iteration; `None` = nothing to swap.
-    pending_worker_swap: Option<FrameWalker>,
+    pending_worker_swap: Option<VizWalker>,
 }
 
 /// What one [`SeedState::absorb`] changed.
@@ -1362,10 +1437,11 @@ struct Absorbed {
     /// Names the daemon had never held.
     added: usize,
     /// Names it HELD under a different definition, now replaced. Reported apart
-    /// from `added` because a replacement is destructive: the walker keys layouts
-    /// by qualified name, so the previous definition — and therefore its wire
-    /// hash — stops resolving the instant this lands. Whatever was decoding the
-    /// old version goes dark, and an operator is owed that fact.
+    /// from `added` because a replacement is destructive: for recipe 4 the old
+    /// wire hash stops resolving immediately; for recipe 3 the old hash does NOT
+    /// change with nested definitions, so the viewer invalidates recipe-3 hashes
+    /// for the replaced type and any type containing it rather than decoding old
+    /// frames with the new layout. An operator is owed that fact.
     replaced: Vec<String>,
     /// The definition each REPLACED name held BEFORE this absorb, so
     /// [`SeedState::rollback`] can put it back when the rebuilt walker refuses the
@@ -1395,6 +1471,20 @@ impl Absorbed {
 }
 
 impl SeedState {
+    /// Record incoming schema docs in the session-wide history so any
+    /// later definition conflict invalidates recipe-3 decoding for the
+    /// affected type closure until the viewer restarts.
+    fn record_historical(&mut self, incoming: Vec<SchemaDoc>) -> bool {
+        let mut changed = false;
+        for doc in incoming {
+            if !self.historical_docs.contains(&doc) {
+                self.historical_docs.push(doc);
+                changed = true;
+            }
+        }
+        changed
+    }
+
     /// Fold `incoming` into [`docs`](Self::docs), keeping only what is genuinely
     /// NEW, and report what changed.
     ///
@@ -1457,6 +1547,9 @@ impl SeedState {
                     // served. `rollback` must land on the incumbent the offer
                     // found.
                     let displaced = std::mem::replace(held, doc);
+                    if !self.historical_docs.contains(&displaced) {
+                        self.historical_docs.push(displaced.clone());
+                    }
                     if first_time {
                         out.previous.push(displaced);
                     }
@@ -1533,12 +1626,19 @@ struct Ctx {
     /// A DI seam ([`DemandPlane`]): production is [`NetdDemandPlane`] (one persistent
     /// holding connection per source); tests inject a counting spy.
     demand_plane: Arc<dyn DemandPlane>,
+    /// The `activity` verb's fire followers, each polling one hosted run on
+    /// its own netd connection while a controller keeps asking.
+    fires: Arc<FireFollowers>,
     /// The schema-resolution walker, SWAPPABLE (remote arm): a schema-less
     /// remote attach grows it with a robot-served type's closure. Reads take a
     /// cheap read lock + clone the inner `Arc` (`walker_snapshot`); a seed takes
     /// the write lock to install a rebuilt walker. Distinct from the render
     /// worker's own walker (grown in lockstep via `SeedState::pending_worker_swap`).
-    walker: Arc<RwLock<Arc<FrameWalker>>>,
+    walker: Arc<RwLock<Arc<VizWalker>>>,
+    /// Monotonic generation bumped every time [`Self::walker`] is replaced, so
+    /// the poll loop re-checks already-resolved topics on their next frame
+    /// without adding per-frame work while the walker is unchanged.
+    walker_gen: Arc<AtomicU64>,
     /// The growable schema universe + the poll-thread→worker walker-swap handoff
     /// (remote arm). The poll thread takes this lock BRIEFLY every
     /// iteration (to take a pending swap), so it is held only for the fast
@@ -1633,10 +1733,8 @@ struct Ctx {
     /// nanoseconds (`0` = off, the production value — nothing in the daemon ever
     /// writes it). See [`RunningDaemon::inject_poll_work_for_test`].
     poll_injected_work_ns: Arc<AtomicU64>,
-    /// TEST-ONLY delay injected into the `runs` verb's LOCAL arm, in
-    /// nanoseconds (`0` = off, the production value — nothing in the daemon ever
-    /// writes it). See [`RunningDaemon::inject_runs_local_delay_for_test`].
-    runs_local_delay_ns: Arc<AtomicU64>,
+    #[cfg(any(test, feature = "test-helpers"))]
+    local_runs_gate: Arc<GatherGate>,
     /// Principle #3 observable: see [`RunningDaemon::provenance_gathers_started`].
     provenance_gathers_started: Arc<AtomicU64>,
     /// Principle #3 observable: see [`RunningDaemon::provenance_gathers_discarded`].
@@ -1646,7 +1744,9 @@ struct Ctx {
     /// TEST-ONLY gate between a provenance gather and the store of its answer.
     /// See [`RunningDaemon::hold_provenance_gather_for_test`].
     #[cfg(any(test, feature = "test-helpers"))]
-    provenance_gate: Arc<ProvenanceGate>,
+    provenance_gate: Arc<GatherGate>,
+    #[cfg(any(test, feature = "test-helpers"))]
+    poll_after_swap_gate: Arc<GatherGate>,
     /// TEST-ONLY count of provenance gathers still to fail (`0` = off). See
     /// [`RunningDaemon::fail_next_provenance_gathers_for_test`].
     #[cfg(any(test, feature = "test-helpers"))]
@@ -2009,7 +2109,7 @@ impl Ctx {
                 .min(SAMPLE_MAX_ROWS),
         };
         let now = Instant::now();
-        let samples = {
+        let (mut samples, recipe3_unverified) = {
             let mut st = self.state.lock().unwrap_or_else(|e| e.into_inner());
             if !st.taps.contains(&topic) {
                 return Response::error(
@@ -2033,14 +2133,57 @@ impl Ctx {
                     Some(topic),
                 );
             }
-            st.samples.latest(&topic, n)
+            let unverified = st
+                .stats
+                .get(&topic)
+                .is_some_and(|stat| stat.recipe3_unverified);
+            (st.samples.latest(&topic, n), unverified)
         };
         let walker = self.walker_snapshot();
+        // The withholding rule is applied again when samples are read: a frame
+        // whose type was still unknown when it was drained is kept out of the
+        // rows once a later schema load makes it decode only through recipe 3.
+        if recipe3_unverified {
+            samples.retain(|s| hash_decodes_via_recipe4(&walker, s.schema_hash));
+        }
         Response::Sample(SampleResponse {
             id,
             ok: true,
             topic,
-            rows: rows_for(samples, &walker),
+            rows: rows_for_viz_walker(samples, &walker),
+        })
+    }
+
+    /// `activity`: extend (or start) the follower of `(robot, run_id)` and
+    /// answer from its log. The follower polls on its own thread and netd
+    /// connection, so this handler never waits on the robot.
+    fn activity(&self, id: u64, robot: String, run_id: String, after: Option<u64>) -> Response {
+        if let Some(error) = activity_target_error(&robot, &run_id) {
+            return Response::error(Some(id), error, None);
+        }
+        // netd's network is its own, so a LOCAL-ONLY vizd refuses here, as
+        // remote attach does (its guard 2a).
+        if self.manager.network().is_none() {
+            return Response::error(
+                Some(id),
+                format!(
+                    "activity for run {run_id} on robot '{robot}' needs a network-configured \
+                     daemon, but this cerulion-vizd is LOCAL-ONLY (CERULION_VIZD_NETWORK=off), \
+                     so it follows no robot's fires: restart it with its network default"
+                ),
+                None,
+            );
+        }
+        let activity = self.fires.ask(
+            FollowKey { robot, run_id },
+            after,
+            Instant::now(),
+            self.demand_plane.as_ref(),
+        );
+        Response::Activity(ActivityReply {
+            id,
+            ok: true,
+            activity,
         })
     }
 
@@ -2094,13 +2237,9 @@ impl Ctx {
             // select one, so running the gather could only ever produce rows the
             // request asked not to see.
             let local_arm = s.spawn(|| {
-        // TEST-ONLY (`0` in production — nothing in the daemon writes it). The
-        // local arm is the one that cannot be made slow on demand, and a slow
-        // REMOTE arm alone cannot tell a sum from a max.
-        let injected = self.runs_local_delay_ns.load(Ordering::Relaxed);
-        if injected > 0 {
-            std::thread::sleep(Duration::from_nanos(injected));
-        }
+        #[cfg(any(test, feature = "test-helpers"))]
+        self.local_runs_gate.pass();
+
         match &robot {
             Some(_) => LocalArm::NotAsked,
             None => match self.manager.gather_live_runs(RUN_GATHER_WINDOW) {
@@ -2305,6 +2444,14 @@ impl Ctx {
             // The newest frames of an ATTACHED topic from its ring. Reads what the
             // poll thread already drains: no tap, no subscriber, no wait.
             Request::Sample { id, topic, n } => self.sample(id, topic, n),
+            // The followed run's fires, from the follower's log: no netd round
+            // trip on this thread, no wait (see `Ctx::activity`).
+            Request::Activity {
+                id,
+                robot,
+                run_id,
+                after,
+            } => self.activity(id, robot, run_id, after),
             // A subscription is scoped to the CONNECTION that asked for it, so
             // it is served by `dispatch_for_conn` (which knows the connection id) and
             // can never arrive here. Answering with a structured error rather than
@@ -2321,8 +2468,14 @@ impl Ctx {
     /// A cheap snapshot of the current schema-resolution walker (a read lock + an
     /// `Arc` clone). Every walker READER goes through this so a concurrent seed
     /// (write lock) never tears a read.
-    fn walker_snapshot(&self) -> Arc<FrameWalker> {
+    fn walker_snapshot(&self) -> Arc<VizWalker> {
         Arc::clone(&self.walker.read().unwrap())
+    }
+
+    fn walker_snapshot_with_gen(&self) -> (Arc<VizWalker>, u64) {
+        let guard = self.walker.read().unwrap();
+        let gen = self.walker_gen.load(Ordering::Acquire);
+        (Arc::clone(&guard), gen)
     }
 
     /// `schemas`: fold caller-supplied definitions into the daemon's
@@ -2383,7 +2536,7 @@ impl Ctx {
         // `accepted: 2` beside `known: 1` for ONE type — a count the response's
         // own fields contradict.
         let wanted: BTreeSet<String> = docs.iter().map(|d| d.qualified.clone()).collect();
-        let (walker, absorbed) = self.seed_walker_with_docs(docs);
+        let (walker, absorbed) = self.seed_walker_with_docs_and_history(docs, shadowing);
 
         // Which docs did NOT install? `seed_walker_with_docs` is authoritative
         // here: it VALIDATES each offered name against the rebuilt walker
@@ -2512,7 +2665,15 @@ impl Ctx {
     /// alternative to rebuilding from the committed set is installing something
     /// the daemon has decided to reject. It is also the rare path — an identical
     /// re-offer of a refused doc short-circuits in `absorb` and never gets here.
-    fn seed_walker_with_docs(&self, docs: Vec<SchemaDoc>) -> (Arc<FrameWalker>, Absorbed) {
+    fn seed_walker_with_docs(&self, docs: Vec<SchemaDoc>) -> (Arc<VizWalker>, Absorbed) {
+        self.seed_walker_with_docs_and_history(docs, Vec::new())
+    }
+
+    fn seed_walker_with_docs_and_history(
+        &self,
+        docs: Vec<SchemaDoc>,
+        extra_historical: Vec<SchemaDoc>,
+    ) -> (Arc<VizWalker>, Absorbed) {
         // Serialize seeds (the poll thread never takes this) so the append→rebuild→
         // install sequence is atomic w.r.t. another concurrent seed.
         let _rebuild = self.rebuild_lock.lock().unwrap();
@@ -2530,19 +2691,21 @@ impl Ctx {
         // neither is deduped upstream), and every downstream use here is
         // set-shaped. See `SeedState::rollback` for what a duplicate did.
         let offered: BTreeSet<String> = docs.iter().map(|d| d.qualified.clone()).collect();
-        let (all_docs, mut absorbed) = {
+        let (all_docs, historical_docs, mut absorbed) = {
             let mut seed = self.seed.lock().unwrap();
+            let hist_changed = seed.record_historical(extra_historical);
             let absorbed = seed.absorb(docs);
-            if !absorbed.changed() {
+            if !absorbed.changed() && !hist_changed {
                 // Nothing to rebuild — but `absorbed` may still name docs the
                 // refusal memory short-circuited, and the caller must hear about
                 // those rather than be told the offer was a clean no-op.
                 return (self.walker_snapshot(), absorbed);
             }
-            (seed.docs.clone(), absorbed)
+            (seed.docs.clone(), seed.historical_docs.clone(), absorbed)
         };
         // Heavy CANDIDATE rebuild OFF the poll-contended seed lock.
-        let candidate = walker_from_bridge_config_env_with_docs(&all_docs);
+        let candidate =
+            VizWalker::from_bridge_config_env_with_docs_and_history(&all_docs, &historical_docs);
         // VALIDATE: of the names this offer installed, which can the candidate
         // walker not use? Names the refusal memory already short-circuited are
         // excluded — `absorb` installed nothing for them, so there is nothing to
@@ -2558,13 +2721,16 @@ impl Ctx {
             // ROLL BACK under the FAST seed lock, then rebuild from what was
             // actually COMMITTED — the candidate holds docs the daemon refused,
             // so installing it is exactly the bug this guards.
-            let committed = {
+            let (committed, historical) = {
                 let mut seed = self.seed.lock().unwrap();
                 seed.rollback(&refused, &absorbed.previous);
-                seed.docs.clone()
+                (seed.docs.clone(), seed.historical_docs.clone())
             };
             absorbed.refused.extend(refused);
-            Arc::new(walker_from_bridge_config_env_with_docs(&committed))
+            Arc::new(VizWalker::from_bridge_config_env_with_docs_and_history(
+                &committed,
+                &historical,
+            ))
         };
         // Queue a clone for the render worker (poll thread applies it, FIFO with
         // data batches) under the FAST seed lock.
@@ -2573,7 +2739,11 @@ impl Ctx {
             seed.pending_worker_swap = Some((*arc).clone());
         }
         // Install the resolution walker for status/list/attach + the poll thread.
-        *self.walker.write().unwrap() = Arc::clone(&arc);
+        {
+            let mut guard = self.walker.write().unwrap();
+            *guard = Arc::clone(&arc);
+            self.walker_gen.fetch_add(1, Ordering::Release);
+        }
         (arc, absorbed)
     }
 
@@ -2598,13 +2768,17 @@ impl Ctx {
     /// Resolve a remote `topic`'s ROS type to `(qualified_name, schema_hash)` for
     /// `register_ingress_topic` (remote arm). Three paths, in order:
     ///
-    /// 1. `schema` PINNED + already known to the walker → resolve locally (no
-    ///    network) — the fast path for a built-in / workspace / already-seeded type.
-    /// 2. `schema` PINNED but a custom type the walker lacks → fetch its `.msg`
-    ///    closure from the robot + seed the walker.
-    /// 3. `schema` OMITTED → resolve the type NAME from the robot's served CATALOG
-    ///    (the "no schema pin!" product bar), then resolve locally if the desk
-    ///    already has that type, else fetch + seed as in (2).
+    /// 1. `schema` PINNED + already known to the walker → consult the robot's
+    ///    catalog for `topic`'s wire hash (used only if the catalog is readable
+    ///    and names the same type, so recipe-3 robots work; otherwise falls back
+    ///    to recipe 4, matching main).
+    /// 2. `schema` PINNED but a custom type the walker lacks → consult the robot's
+    ///    catalog hash if available and matching, fetch its `.msg` closure from
+    ///    the robot + seed the walker.
+    /// 3. `schema` OMITTED → resolve the type NAME (and optional wire hash) from
+    ///    the robot's served CATALOG (the "no schema pin!" product bar), then
+    ///    resolve locally if the desk already has that type, else fetch + seed as
+    ///    in (2).
     ///
     /// Resolution errors include account authorization refusals, unavailable
     /// metadata, and a daemon that is not network-configured.
@@ -2614,39 +2788,170 @@ impl Ctx {
         robot: &str,
         schema: Option<&str>,
     ) -> Result<(String, u64), AttachError> {
-        let name = match schema {
-            // (1)+(2): a pinned schema. Resolve locally, or fetch if unknown.
-            Some(name) => match resolve_pinned_schema(&self.walker_snapshot(), name)? {
-                Some(resolved) => return Ok(resolved),
-                None => name.to_string(),
-            },
-            // (3): schema-less — learn the type from the robot's catalog.
+        let (name, catalog_hash) = match schema {
+            // (1)+(2): a pinned schema. Validate the route and qualified name
+            // before touching the network, then check the robot's catalog for a
+            // matching entry so a recipe-3 robot still gets its recipe-3 hash.
+            // If the catalog is unavailable or names another type, fall back to
+            // None (recipe 4), preserving main's behavior.
+            Some(name) => {
+                let _ = cerulion_netd::account_access::parse_robot_route(robot)?;
+                let _ = resolve_pinned_schema(&self.walker_snapshot(), name)?;
+                let cat_hash = self
+                    .gather_catalog(Some(robot))
+                    .ok()
+                    .and_then(|gather| resolve_topic_from_catalogs(&gather.catalogs, topic))
+                    .and_then(|(cat_name, hash)| (cat_name == name).then_some(hash).flatten());
+                (name.to_string(), cat_hash)
+            }
+            // (3): schema-less, so learn the type (and optional wire hash) from the robot's catalog.
             None => self.catalog_resolve_type(robot, topic)?,
         };
-        // The type name is known (pinned-but-unknown, or catalog-resolved) but the
-        // walker does not have it. If a CONCURRENT attach already seeded it since
-        // the snapshot above, resolve locally; else fetch + seed.
-        if let Some(hash) = self.walker_snapshot().schema_hash_for(&name) {
-            return Ok((name, hash));
-        }
-        // NO retry hint on the schema-fetch half — the catalog already named
-        // the producing robot, so the robot IS discovered and a schema miss is not a
-        // discovery-convergence problem (the convergence wait's own decision for the second,
-        // robot-scoped `query_schema` in `netd_resolve_topic_schema`). Re-asking would
-        // burn a client's budget on an answer that cannot change.
-        self.fetch_and_seed_type(robot, &name)
-            .map_err(AttachError::from)
+        let resolved = self.resolve_remote_type_with_catalog(robot, name, catalog_hash)?;
+        Ok((resolved.name, resolved.hash))
     }
 
-    /// Learn a remote `topic`'s qualified ROS type from `robot`'s served CATALOG
-    /// (the catalog verb). The query runs over the shared `cerulion-netd` query
-    /// plane (ONE zenoh session per computer). An ordinary LAN name may fall back
-    /// to vizd's OWN transient session on a netd-unreachable error; an account
-    /// route preserves the netd refusal instead. A precise
-    /// error when the robot does not answer, or answers without a type name.
+    /// Finish resolving a remote type using an already-fetched `(name, catalog_hash)`
+    /// from one catalog lookup, so callers never re-read the catalog and split
+    /// recipe selection from definition verification.
+    fn resolve_remote_type_with_catalog(
+        &self,
+        robot: &str,
+        name: String,
+        catalog_hash: Option<u64>,
+    ) -> Result<ResolvedRemoteType, AttachError> {
+        // The type name is known (pinned-but-unknown, or catalog-resolved) but the
+        // walker may not have it yet. If a CONCURRENT attach already seeded it since
+        // the snapshot above, resolve locally; else fetch + seed.
+        let mut fetched_docs: Option<Vec<SchemaDoc>> = None;
+        let walker = if self.walker_snapshot().schema_hash_for(&name).is_some() {
+            self.walker_snapshot()
+        } else {
+            // NO retry hint on the schema-fetch half: the catalog already named
+            // the producing robot, so the robot IS discovered and a schema miss is not a
+            // discovery-convergence problem (the convergence wait's own decision for the second,
+            // robot-scoped `query_schema` in `netd_resolve_topic_schema`). Re-asking would
+            // burn a client's budget on an answer that cannot change.
+            let outcome = self
+                .fetch_schema_outcome(robot, &name)
+                .map_err(AttachError::from)?;
+            let docs = match outcome {
+                SchemaFetchOutcome::Served(docs) => docs,
+                SchemaFetchOutcome::NotServed(reason) => {
+                    return Err(AttachError::from(schema_not_served_error(
+                        robot, &name, &reason,
+                    )));
+                }
+                SchemaFetchOutcome::NoAnswer => {
+                    return Err(AttachError::from(schema_no_answer_error(robot, &name)));
+                }
+            };
+            let (seeded, _) = self
+                .seed_and_resolve_schema_docs(robot, &name, docs.clone())
+                .map_err(AttachError::from)?;
+            fetched_docs = Some(docs);
+            seeded
+        };
+        let Some(r4_hash) = walker.schema_hash_for(&name) else {
+            return Err(AttachError::from(format!(
+                "fetched schema '{name}' from robot '{robot}' but could not resolve its wire hash \
+                 (the served `.msg` closure failed to parse, or was YAML-encoded: the viz daemon \
+                 seeds only `.msg` types)"
+            )));
+        };
+        let r3_hash = walker.recipe3_hash_for(&name);
+        let excluded_r3_hash = walker.excluded_recipe3_hash_for(&name);
+        let selected = select_remote_demand_hash(r4_hash, r3_hash, excluded_r3_hash, catalog_hash);
+        match selected {
+            SelectedDemandHash::Recipe4(hash) => Ok(ResolvedRemoteType {
+                name,
+                hash,
+                r4_hash,
+                selected,
+            }),
+            SelectedDemandHash::Recipe3(hash) => {
+                // Recipe 3 folds only fixed-size direct/fixed-array nested types.
+                // Compare the robot's definition closure against ours (including all
+                // nested types) before demanding or decoding a recipe-3 topic.
+                self.verify_remote_recipe3_definition(&walker, robot, &name, fetched_docs)?;
+                Ok(ResolvedRemoteType {
+                    name,
+                    hash,
+                    r4_hash,
+                    selected,
+                })
+            }
+            SelectedDemandHash::ConflictedRecipe3 => {
+                Err(AttachError::recipe3_definition_refusal(format!(
+                "'{name}' from robot '{robot}' can't be shown because this viewer has received two \
+                 different definitions of it, or of a type inside it, and Cerulion 2.1.0 messages \
+                 don't say which one they use. Use the same message definitions everywhere, then \
+                 restart the viewer."
+                )))
+            }
+        }
+    }
+
+    /// Compare a recipe-3 robot's served `.msg` definition closure against ours
+    /// before demanding or decoding the topic.
+    ///
+    /// When the robot does not serve definitions: built-in-only types are still
+    /// shown (a robot that altered a built-in without serving it cannot be
+    /// verified), while custom types are refused.
+    fn verify_remote_recipe3_definition(
+        &self,
+        walker: &VizWalker,
+        robot: &str,
+        name: &str,
+        already_fetched: Option<Vec<SchemaDoc>>,
+    ) -> Result<(), AttachError> {
+        let outcome = match already_fetched {
+            Some(docs) => SchemaFetchOutcome::Served(docs),
+            None => self
+                .fetch_schema_outcome(robot, name)
+                .map_err(AttachError::from)?,
+        };
+        match outcome {
+            SchemaFetchOutcome::Served(docs) => {
+                if walker.verify_remote_recipe3_docs(name, &docs) {
+                    Ok(())
+                } else {
+                    // Remember the robot's differing definitions as history and
+                    // rebuild, without replacing the active definitions, so a tap
+                    // that is already attached stops decoding this recipe-3 type
+                    // (and any type containing it) with the old layout.
+                    let fetched: Vec<SchemaDoc> = docs
+                        .into_iter()
+                        .filter(|d| d.encoding == cerulion_core::SchemaEncoding::Msg)
+                        .collect();
+                    self.seed_walker_with_docs_and_history(Vec::new(), fetched);
+                    Err(AttachError::recipe3_definition_refusal(
+                        recipe3_remote_definition_mismatch_error(name, robot),
+                    ))
+                }
+            }
+            SchemaFetchOutcome::NotServed(_) | SchemaFetchOutcome::NoAnswer => {
+                if walker.has_builtin_only_closure(name) {
+                    Ok(())
+                } else {
+                    Err(AttachError::recipe3_definition_refusal(
+                        recipe3_remote_definition_missing_error(name, robot),
+                    ))
+                }
+            }
+        }
+    }
+
+    /// Learn a remote `topic`'s qualified ROS type (and optional wire hash) from
+    /// `robot`'s served CATALOG (the catalog verb). The query runs over the shared
+    /// `cerulion-netd` query plane (ONE zenoh session per computer). An ordinary
+    /// LAN name may fall back to vizd's OWN transient session on a
+    /// netd-unreachable error; an account route preserves the netd refusal instead.
+    /// A precise error when the robot does not answer, or answers without a type
+    /// name.
     ///
     /// The "no type for this topic" answer is an ABSENCE CLAIM, so it rides
-    /// the same gate as `attach_resolving_remote` — one hop over, and the same
+    /// the same gate as `attach_resolving_remote`, one hop over, and the same
     /// defect class. Two things were wrong before: an unconverged gather licensed a
     /// terminal verdict, AND `catalog_resolve_error` asserts the robot "serves a
     /// catalog" even when the gather came back EMPTY (no catalog at all), which is a
@@ -2654,16 +2959,20 @@ impl Ctx {
     ///
     /// It answers in ONE round trip and, when the answer does not name a type
     /// for THIS topic, attaches a [`RetryHint`] so the client can decide whether to keep
-    /// asking. The predicate is the SEAM's question — "did this robot's catalog name a
-    /// type for this topic" — not "was the gather empty": on a two-robot LAN where A has
+    /// asking. The predicate is the SEAM's question ("did this robot's catalog name a
+    /// type for this topic"), not "was the gather empty": on a two-robot LAN where A has
     /// answered, netd reports `Settled` and a NON-empty gather while B's topics are
     /// still undiscovered, and that answer is a snapshot, not a verdict about the future.
-    fn catalog_resolve_type(&self, robot: &str, topic: &str) -> Result<String, AttachError> {
+    fn catalog_resolve_type(
+        &self,
+        robot: &str,
+        topic: &str,
+    ) -> Result<(String, Option<u64>), AttachError> {
         let account_route = cerulion_netd::account_access::parse_robot_route(robot)?.is_some();
         match self.gather_catalog(Some(robot)) {
             Ok(gather) => {
                 let (catalogs, discovery) = (&gather.catalogs, gather.discovery);
-                resolve_type_from_catalogs(catalogs, topic).ok_or_else(|| {
+                resolve_topic_from_catalogs(catalogs, topic).ok_or_else(|| {
                     let message = match catalog_absence_verdict(robot, topic, catalogs, discovery) {
                         Some(msg) => msg,
                         None => catalog_resolve_error(robot, topic),
@@ -2688,35 +2997,35 @@ impl Ctx {
         }
     }
 
-    /// The transient path for [`Self::catalog_resolve_type`] — GET the catalog
+    /// The transient path for [`Self::catalog_resolve_type`]: GET the catalog
     /// over vizd's OWN zenoh session (the fallback when netd is unreachable).
-    fn catalog_resolve_type_transient(&self, robot: &str, topic: &str) -> Result<String, String> {
+    fn catalog_resolve_type_transient(
+        &self,
+        robot: &str,
+        topic: &str,
+    ) -> Result<(String, Option<u64>), String> {
         let net = self.robot_network()?;
         let session = net
             .session()
             .map_err(|e| format!("could not open the daemon's zenoh session: {e}"))?;
         let catalog = query_robot_catalog(session, robot, CATALOG_GATHER_WINDOW)
             .ok_or_else(|| catalog_no_answer_error(robot, topic))?;
-        resolve_type_from_catalogs(std::slice::from_ref(&catalog), topic)
+        resolve_topic_from_catalogs(std::slice::from_ref(&catalog), topic)
             .ok_or_else(|| catalog_resolve_error(robot, topic))
     }
 
-    /// Fetch `name`'s `.msg` closure from `robot` (the `schema` verb), seed the
-    /// walker with it, and return the now-resolvable `(name, hash)`. The
+    /// Fetch `name`'s `.msg` closure from `robot` (the `schema` verb). The
     /// fetch runs over the shared `cerulion-netd` query plane. An ordinary LAN
     /// name may fall back to vizd's OWN transient session; an account route
-    /// preserves the refusal instead. A precise error when the
-    /// robot does not serve the type.
-    fn fetch_and_seed_type(&self, robot: &str, name: &str) -> Result<(String, u64), String> {
+    /// preserves the refusal instead.
+    fn fetch_schema_outcome(&self, robot: &str, name: &str) -> Result<SchemaFetchOutcome, String> {
         let account_route = cerulion_netd::account_access::parse_robot_route(robot)?.is_some();
         match self.demand_plane.query_schema(robot, name) {
             // netd answered authoritatively — classify: the first reply carrying docs
-            // wins (seed + resolve); an all-empty answer surfaces the robot's OWN
-            // refusal/not-found reason (MESSAGE parity with the transient path); no
-            // reply at all is reported as "did not answer".
-            Ok(replies) => {
-                self.seed_and_resolve_schema(robot, name, classify_schema_replies(replies))
-            }
+            // wins; an all-empty answer surfaces the robot's OWN refusal/not-found
+            // reason (MESSAGE parity with the transient path); no reply at all is
+            // reported as "did not answer".
+            Ok(replies) => Ok(classify_schema_replies(replies)),
             Err(e) if account_route => Err(e),
             Err(e) => {
                 tracing::warn!(
@@ -2724,57 +3033,34 @@ impl Ctx {
                     "cerulion-vizd: cerulion-netd unreachable for the schema fetch — falling back to \
                      vizd's own zenoh session (the transient path)"
                 );
-                self.fetch_and_seed_type_transient(robot, name)
+                let net = self.robot_network()?;
+                let session = net
+                    .session()
+                    .map_err(|e| format!("could not open the daemon's zenoh session: {e}"))?;
+                // `query_robot_schema` yields the FIRST decodable reply (which MAY be a
+                // docs-empty not-found/refused answer carrying a reason) or `None` (no
+                // answer). Classify it the SAME way as the netd path so the error MESSAGE is
+                // accurate: a not-found reply surfaces its reason, `None` stays the distinct
+                // "did not answer" arm, never the misleading "served closure failed to
+                // parse" over an empty reply.
+                let replies: Vec<SchemaReply> =
+                    query_robot_schema(session, robot, name, CATALOG_GATHER_WINDOW)
+                        .into_iter()
+                        .collect();
+                Ok(classify_schema_replies(replies))
             }
         }
     }
 
-    /// The transient path for [`Self::fetch_and_seed_type`] — GET the schema
-    /// over vizd's OWN zenoh session (the fallback when netd is unreachable).
-    fn fetch_and_seed_type_transient(
+    /// SHARED (netd + transient): seed the walker with the served `.msg`/YAML
+    /// closure and resolve `name` to its recipe-4 wire hash, OR surface a
+    /// PRECISE error.
+    fn seed_and_resolve_schema_docs(
         &self,
         robot: &str,
         name: &str,
-    ) -> Result<(String, u64), String> {
-        let net = self.robot_network()?;
-        let session = net
-            .session()
-            .map_err(|e| format!("could not open the daemon's zenoh session: {e}"))?;
-        // `query_robot_schema` yields the FIRST decodable reply (which MAY be a
-        // docs-empty not-found/refused answer carrying a reason) or `None` (no
-        // answer). Classify it the SAME way as the netd path so the error MESSAGE is
-        // accurate: a not-found reply surfaces its reason, `None` stays the distinct
-        // "did not answer" arm — never the misleading "served closure failed to
-        // parse" over an empty reply.
-        let replies: Vec<SchemaReply> =
-            query_robot_schema(session, robot, name, CATALOG_GATHER_WINDOW)
-                .into_iter()
-                .collect();
-        self.seed_and_resolve_schema(robot, name, classify_schema_replies(replies))
-    }
-
-    /// SHARED (netd + transient): given the desk-side [`SchemaFetchOutcome`] of a
-    /// schema fetch, seed the walker with the served `.msg`/YAML closure and resolve
-    /// `name` to its wire `(name, hash)`, OR surface a PRECISE error.
-    /// [`SchemaFetchOutcome::NotServed`] carries the robot's OWN refusal/not-found
-    /// reason (never the misleading "served closure failed to parse" claim over an
-    /// EMPTY reply), and
-    /// [`SchemaFetchOutcome::NoAnswer`] keeps the unreachable-vs-answered distinction.
-    /// The parse-failure error fires ONLY when a NON-EMPTY served closure genuinely
-    /// fails to resolve a hash.
-    fn seed_and_resolve_schema(
-        &self,
-        robot: &str,
-        name: &str,
-        outcome: SchemaFetchOutcome,
-    ) -> Result<(String, u64), String> {
-        let docs = match outcome {
-            SchemaFetchOutcome::Served(docs) => docs,
-            SchemaFetchOutcome::NotServed(reason) => {
-                return Err(schema_not_served_error(robot, name, &reason))
-            }
-            SchemaFetchOutcome::NoAnswer => return Err(schema_no_answer_error(robot, name)),
-        };
+        docs: Vec<SchemaDoc>,
+    ) -> Result<(Arc<VizWalker>, u64), String> {
         // What changed is mostly the `schemas` verb's business — but a REFUSAL is
         // this caller's business too, see below.
         let (seeded, absorbed) = self.seed_walker_with_docs(docs);
@@ -2791,16 +3077,14 @@ impl Ctx {
         // real, surfaces downstream as frames that do not decode — so say it here,
         // where the robot and the doc are still in hand.
         report_incumbent_fallback(robot, name, &absorbed.refused);
-        seeded
-            .schema_hash_for(name)
-            .map(|hash| (name.to_string(), hash))
-            .ok_or_else(|| {
-                format!(
+        let hash = seeded.schema_hash_for(name).ok_or_else(|| {
+            format!(
                 "fetched schema '{name}' from robot '{robot}' but could not resolve its wire hash \
                  (the served `.msg` closure failed to parse, or was YAML-encoded — the viz daemon \
                  seeds only `.msg` types)"
             )
-            })
+        })?;
+        Ok((seeded, hash))
     }
 
     /// `set_blueprint`: validate the client's rerun-agnostic layout (or reset to
@@ -4069,10 +4353,118 @@ impl Ctx {
         }
     }
 
+    /// The checked mirror-provenance gather used by a no-robot local attach.
+    /// Honors the injected gather fault in builds with the test seams.
+    fn gather_mirror_provenance_checked_for_attach(
+        &self,
+    ) -> cerulion_core::TransportResult<cerulion_core::transport::mirror_registry::MirrorGather>
+    {
+        #[cfg(any(test, feature = "test-helpers"))]
+        {
+            if take_one_fault(&self.provenance_gather_faults) {
+                return Err(cerulion_core::TransportError::Internal {
+                    reason: "mirror registry: gather refused by an injected fault".to_string(),
+                });
+            }
+        }
+        self.manager.gather_mirror_provenance_checked(
+            cerulion_core::transport::mirror_registry::MIRROR_GATHER_WINDOW,
+        )
+    }
+
+    /// Decide how a no-robot attach to a locally visible `topic` treats recipe-3
+    /// frames. The topic may be a genuine local producer or a live netd mirror of
+    /// a robot, and only a CURRENT provenance answer can tell them apart.
+    ///
+    /// - the registry answered completely and does not list `topic`: local, unchanged;
+    /// - the registry lists `topic` under a robot: check that robot's recipe-3
+    ///   definitions as a remote attach does, without demanding. A definition
+    ///   refusal is returned. When the check cannot be completed (the catalog or
+    ///   the robot cannot be read, or the daemon has no network), the attach goes
+    ///   ahead but recipe-3 frames are withheld;
+    /// - the registry could not be read, or did not answer completely and does
+    ///   not list `topic`: it is unknown whether the topic is a mirror, so the
+    ///   attach goes ahead but recipe-3 frames are withheld.
+    ///
+    /// Reads the registry fresh on every call instead of the cached snapshot, so a
+    /// provenance entry left by an earlier mirror cannot refuse a genuine local
+    /// topic that reuses the name.
+    fn check_local_mirror_recipe3_definition(&self, topic: &str) -> LocalRecipe3Check {
+        let gathered = self.gather_mirror_provenance_checked_for_attach();
+        let robot = match gathered {
+            Ok(gather) => {
+                let robot = gather
+                    .records
+                    .iter()
+                    .find(|r| r.topic == topic)
+                    .map(|r| r.origin_robot.clone());
+                match robot {
+                    Some(robot) => robot,
+                    None
+                        if gather.completeness
+                            == cerulion_core::transport::mirror_registry::GatherCompleteness::Settled =>
+                    {
+                        return LocalRecipe3Check::Decode;
+                    }
+                    None => return LocalRecipe3Check::WithholdRecipe3,
+                }
+            }
+            Err(e) => {
+                tracing::debug!(
+                    topic = %topic, error = %e,
+                    "cerulion-vizd: mirror-provenance gather failed on a local attach; \
+                     recipe-3 frames are withheld until the topic's origin can be checked"
+                );
+                return LocalRecipe3Check::WithholdRecipe3;
+            }
+        };
+        if self.manager.network().is_none() {
+            return LocalRecipe3Check::WithholdRecipe3;
+        }
+        // Read the robot's catalog ONCE and pass `(name, catalog_hash)` through,
+        // so recipe selection and definition verification always judge the same
+        // catalog entry.
+        let (name, catalog_hash) = match self.catalog_resolve_type(&robot, topic) {
+            Ok(entry) => entry,
+            Err(_) => return LocalRecipe3Check::WithholdRecipe3,
+        };
+        let resolved = match self.resolve_remote_type_with_catalog(&robot, name, catalog_hash) {
+            Ok(resolved) => resolved,
+            Err(err) if err.recipe3_definition_refusal => {
+                return LocalRecipe3Check::Refuse(err.message);
+            }
+            Err(_) => return LocalRecipe3Check::WithholdRecipe3,
+        };
+        let fell_back_to_recipe4 = matches!(resolved.selected, SelectedDemandHash::Recipe4(_))
+            && catalog_hash != Some(resolved.r4_hash);
+        if fell_back_to_recipe4 {
+            // The robot may still be sending recipe-3 frames, so compare its
+            // definitions before any recipe-3 frame is decoded.
+            let walker = self.walker_snapshot();
+            return match self.verify_remote_recipe3_definition(
+                &walker,
+                &robot,
+                &resolved.name,
+                None,
+            ) {
+                Ok(()) => LocalRecipe3Check::Decode,
+                Err(err) if err.recipe3_definition_refusal => {
+                    LocalRecipe3Check::Refuse(err.message)
+                }
+                Err(_) => LocalRecipe3Check::WithholdRecipe3,
+            };
+        }
+        LocalRecipe3Check::Decode
+    }
+
     /// The genuine-LOCAL tap path (the local half of `attach`). Opens a tap on a
     /// locally-visible `topic` and commits its render route.
     fn attach_local(&self, id: u64, topic: String, entity_override: Option<String>) -> Response {
         let route_key = route_key_for_topic(&topic, entity_override.as_deref());
+        let recipe3_check = self.check_local_mirror_recipe3_definition(&topic);
+        if let LocalRecipe3Check::Refuse(refusal) = recipe3_check {
+            return Response::error(Some(id), refusal, Some(topic));
+        }
 
         // Open the tap + record the route atomically under the lock (fast — no
         // blocking peek here). Guardrail 5: the entity-override stability
@@ -4146,6 +4538,10 @@ impl Ctx {
                     return Response::error(Some(id), e.to_string(), Some(topic));
                 }
             };
+            st.stats
+                .entry(topic.clone())
+                .or_default()
+                .recipe3_unverified = matches!(recipe3_check, LocalRecipe3Check::WithholdRecipe3);
             let already = matches!(outcome, AttachOutcome::AlreadyAttached { .. });
             // A LOCAL topic asks for a wake too, so `status` can
             // tell a local topic running on the timer (listener refused, or
@@ -4299,10 +4695,11 @@ impl Ctx {
             return Response::error(Some(id), msg, Some(topic));
         }
 
-        // 1. Resolve the topic's ROS type → the wire hash. A pinned schema the
-        //    walker already knows is a network-free fast path; otherwise the type
-        //    is catalog-resolved (schema-less) and/or its closure fetched + seeded
-        //    over netd's query plane. An account route keeps its authorization
+        // 1. Resolve the topic's ROS type → the wire hash. A pinned schema also
+        //    reads the robot's catalog hash (one catalog query), so a recipe-3
+        //    robot gets its recipe-3 hash; otherwise the type is catalog-resolved
+        //    (schema-less) and/or its closure fetched + seeded over netd's query
+        //    plane. An account route keeps its authorization
         //    and metadata errors without opening vizd's transient LAN session.
         let (schema_name, schema_hash) =
             match self.resolve_remote_type(&topic, &robot, schema.as_deref()) {
@@ -4318,8 +4715,8 @@ impl Ctx {
         // 2a. Honor the CERULION_VIZD_NETWORK=off kill-switch: a LOCAL-ONLY vizd does
         //     not do remote viz, so refuse the remote attach here (the schema-less
         //     path already fails earlier in `resolve_remote_type` — its catalog fetch
-        //     needs the session; this guard covers the pinned-schema path, which
-        //     resolves the hash locally without touching the network). The netd demand
+        //     needs the session; this guard also covers the pinned-schema path, whose
+        //     catalog lookup fails quietly when the network is off). The netd demand
         //     plane has its OWN network independent of vizd's, but a user who set vizd
         //     off means "no remote viz from vizd" — keep that contract loud + exact.
         if self.manager.network().is_none() {
@@ -6025,6 +6422,32 @@ pub trait DemandPlane: Send + Sync {
     fn query_runs(&self, _robot: Option<&str>) -> Result<RunsGather, String> {
         Err("this demand plane cannot query runs (it predates the `runs` verb)".to_string())
     }
+
+    /// Read the fires of the run `run_id` hosted on `robot` after the cursor
+    /// `after` (`None` = from now), over netd: one GET that also arms or extends
+    /// the run's fire lease on the robot. Polled by a fire follower.
+    ///
+    /// The DEFAULT is an `Err`, for the reason [`Self::query_runs`]'s is: a plane
+    /// that cannot ask has learned nothing, and the follower reports that as
+    /// `degraded` rather than as a silent robot.
+    fn query_fires(
+        &self,
+        _robot: &str,
+        _run_id: &str,
+        _after: Option<u64>,
+    ) -> Result<FiresAnswer, String> {
+        Err("this demand plane cannot query fires (it predates the `fires` verb)".to_string())
+    }
+
+    /// A NEW plane on its own netd connection, for one fire follower. A 4 Hz
+    /// poll must not queue behind this plane's demands on its one client (the
+    /// rule `crate::events` gives for the catalog subscription).
+    ///
+    /// The DEFAULT is `None`: a plane that cannot open one starts no follower,
+    /// and `activity` answers `degraded`.
+    fn follower_plane(&self) -> Option<Arc<dyn DemandPlane>> {
+        None
+    }
 }
 
 struct SourceClient {
@@ -6129,6 +6552,15 @@ impl NetdDemandPlane {
         f: impl FnOnce(&mut NetdClient) -> Result<R, ClientError>,
     ) -> Result<R, String> {
         let mut guard = self.client.lock().unwrap_or_else(|e| e.into_inner());
+        // A kept connection netd closed is dropped before this call uses it, so
+        // a call that would send nothing (a version refusal) still notices the
+        // close and reconnects to the netd running now.
+        if guard
+            .as_ref()
+            .is_some_and(|client| peer_hung_up(client.control_fd()))
+        {
+            *guard = None;
+        }
         self.run_client(&mut guard, f)
     }
 
@@ -6177,6 +6609,30 @@ impl NetdDemandPlane {
             }
         }
     }
+}
+
+/// Whether the idle control connection on `fd` can no longer carry a request:
+/// the peer closed it, it failed, or it holds bytes no request asked for.
+fn peer_hung_up(fd: std::os::unix::io::RawFd) -> bool {
+    let mut byte = 0u8;
+    // SAFETY: `fd` is the open socket of a live client (borrowed, never closed
+    // here), and the buffer is one valid byte. MSG_PEEK leaves the stream as it
+    // was; MSG_DONTWAIT never blocks.
+    let read = unsafe {
+        libc::recv(
+            fd,
+            std::ptr::addr_of_mut!(byte).cast(),
+            1,
+            libc::MSG_PEEK | libc::MSG_DONTWAIT,
+        )
+    };
+    if read >= 0 {
+        return true;
+    }
+    !matches!(
+        io::Error::last_os_error().kind(),
+        io::ErrorKind::WouldBlock | io::ErrorKind::Interrupted
+    )
 }
 
 impl Default for NetdDemandPlane {
@@ -6559,6 +7015,1206 @@ impl DemandPlane for NetdDemandPlane {
     fn query_runs(&self, robot: Option<&str>) -> Result<RunsGather, String> {
         self.with_client(|c| c.query_runs_with_discovery(robot))
     }
+
+    fn query_fires(
+        &self,
+        robot: &str,
+        run_id: &str,
+        after: Option<u64>,
+    ) -> Result<FiresAnswer, String> {
+        // Checked here because the client reports its own version refusal as a
+        // protocol error, which drops the connection: a follower would then open
+        // a new one on every poll, to a daemon that stays this old while it runs.
+        // The refusal sends nothing, so `with_client` checks the kept connection
+        // first: once the old daemon has exited, this poll reconnects to the one
+        // now running.
+        self.with_client(|c| {
+            let daemon = c.daemon_protocol();
+            if daemon < FIRES_MIN_DAEMON_VERSION {
+                return Ok(Err(format!(
+                    "the connected cerulion-netd speaks protocol v{daemon} but node fires need \
+                     v{FIRES_MIN_DAEMON_VERSION}: restart cerulion-netd (it is spawn-once, so a \
+                     running old daemon stays old for this desk's lifetime)"
+                )));
+            }
+            c.query_fires(robot, run_id, after).map(Ok)
+        })?
+    }
+
+    /// The same socket, a fresh lazy client: the follower's own connection.
+    fn follower_plane(&self) -> Option<Arc<dyn DemandPlane>> {
+        Some(Arc::new(match &self.socket {
+            Some(socket) => NetdDemandPlane::with_socket(socket.clone()),
+            None => NetdDemandPlane::new(),
+        }))
+    }
+}
+
+/// Why `activity` refuses a request before it starts a follower, or `None`.
+/// The robot and the run id are the follower's identity, so only what netd's
+/// `query_fires` accepts names a run: one robot name (no key separator or
+/// wildcard, no account route) and the run id's canonical text (the one a
+/// `runs` row carries). Anything else would hold a follower slot for a run no
+/// robot serves.
+fn activity_target_error(robot: &str, run_id: &str) -> Option<String> {
+    if robot.is_empty() || robot.contains(['/', '*', '$', '?', '#']) {
+        return Some(format!(
+            "activity needs the one robot name that hosts the run, not {robot:?}: it must \
+             be non-empty and hold no '/', '*', '$', '?' or '#'"
+        ));
+    }
+    if !matches!(
+        cerulion_netd::account_access::parse_robot_route(robot),
+        Ok(None)
+    ) {
+        return Some(format!(
+            "activity cannot follow a robot reached over account robot access ({robot:?}): \
+             node fires are read on the local network only"
+        ));
+    }
+    if !parse_run_id(run_id).is_some_and(|parsed| format_run_id(parsed) == run_id) {
+        return Some(format!(
+            "activity needs the run id in its canonical form, `0x` and 32 lowercase hex \
+             digits as the run's `runs` row carries it, not {run_id:?}"
+        ));
+    }
+    None
+}
+
+/// The span `activity`'s per-node counts and durations cover.
+const ACTIVITY_WINDOW: Duration = Duration::from_secs(5);
+
+/// The most runs followed at once. A fifth waits (answered `degraded`) until
+/// one of them goes a lease without an ask, then takes its place once that
+/// follower's thread has ended. So at most this many polls and netd
+/// connections are open.
+const MAX_FIRE_FOLLOWERS: usize = 4;
+
+/// The `reason` of the `degraded` answer a plane with no follower plane gets.
+const NO_FOLLOWER_PLANE: &str =
+    "this demand plane cannot follow fires (it opens no netd connection of its own)";
+
+/// How often a follower polls, for how long after the last `activity`, and
+/// how long it waits after netd could not run a poll.
+#[derive(Debug, Clone, Copy)]
+struct FollowTiming {
+    interval: Duration,
+    lease: Duration,
+    retry: Duration,
+}
+
+impl FollowTiming {
+    /// Four polls a second (a full page is read on at once, see
+    /// [`FireFollowers::follow`]), until three seconds after the last ask. The robot
+    /// then stops recording when its own five-second lease runs out. A failed
+    /// poll waits two seconds after it returns, the catalog forwarder's
+    /// resubscribe backoff.
+    const PRODUCTION: FollowTiming = FollowTiming {
+        interval: Duration::from_millis(250),
+        lease: Duration::from_secs(3),
+        retry: Duration::from_secs(2),
+    };
+}
+
+/// The run a follower follows.
+#[derive(Debug, Clone, PartialEq, Eq, PartialOrd, Ord)]
+struct FollowKey {
+    robot: String,
+    run_id: String,
+}
+
+/// One followed run: its plane (its own netd connection), the lease the asks
+/// extend, the cursor of its next GET and the log its answers fold into.
+struct FireFollower {
+    key: FollowKey,
+    plane: Arc<dyn DemandPlane>,
+    lease_until: Instant,
+    cursor: Option<u64>,
+    log: ActivityLog,
+}
+
+impl FireFollower {
+    fn new(key: FollowKey, plane: Arc<dyn DemandPlane>, lease_until: Instant) -> Self {
+        let log = ActivityLog::new(&key.robot, &key.run_id);
+        Self {
+            key,
+            plane,
+            lease_until,
+            cursor: None,
+            log,
+        }
+    }
+
+    /// Whether a controller asked within the lease.
+    fn leased(&self, now: Instant) -> bool {
+        now < self.lease_until
+    }
+
+    /// Fold one poll's result, which arrived at `fetched_at`.
+    fn fold(&mut self, polled: Result<FiresAnswer, String>, fetched_at: Instant) {
+        match polled {
+            Ok(FiresAnswer::Reply { reply }) => self.cursor = self.log.absorb(&reply, fetched_at),
+            Ok(FiresAnswer::Silent) => self.log.mark(ActivityState::Silent),
+            Ok(FiresAnswer::Unusable { reason }) => {
+                self.log.mark(ActivityState::Unusable { reason })
+            }
+            Err(reason) => self.log.mark(ActivityState::Degraded { reason }),
+        }
+    }
+}
+
+/// The `activity` verb's followers: at most [`MAX_FIRE_FOLLOWERS`], each
+/// polling on its own thread while its lease holds, then removing itself.
+struct FireFollowers {
+    timing: FollowTiming,
+    followers: Mutex<BTreeMap<FollowKey, Arc<Mutex<FireFollower>>>>,
+    threads: Mutex<Vec<JoinHandle<()>>>,
+    closed: AtomicBool,
+}
+
+impl std::fmt::Debug for FireFollowers {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        let followed = self
+            .followers
+            .lock()
+            .unwrap_or_else(|e| e.into_inner())
+            .len();
+        f.debug_struct("FireFollowers")
+            .field("followed", &followed)
+            .finish()
+    }
+}
+
+impl FireFollowers {
+    fn new(timing: FollowTiming) -> Self {
+        Self {
+            timing,
+            followers: Mutex::new(BTreeMap::new()),
+            threads: Mutex::new(Vec::new()),
+            closed: AtomicBool::new(false),
+        }
+    }
+
+    /// Keep the follower of `key` until `now` + the lease, starting it (on a
+    /// plane from `planes.follower_plane()`) if none follows the run and a slot
+    /// is free or lapsed, and answer from its log. Never waits on the robot.
+    fn ask(
+        self: &Arc<Self>,
+        key: FollowKey,
+        after: Option<u64>,
+        now: Instant,
+        planes: &dyn DemandPlane,
+    ) -> ActivityResponse {
+        let degraded = |reason: String| {
+            let mut log = ActivityLog::new(&key.robot, &key.run_id);
+            log.mark(ActivityState::Degraded { reason });
+            log.answer(after, now, ACTIVITY_WINDOW)
+        };
+        let mut followers = self.followers.lock().unwrap_or_else(|e| e.into_inner());
+        if let Some(follower) = followers.get(&key) {
+            let mut follower = follower.lock().unwrap_or_else(|e| e.into_inner());
+            follower.lease_until = follower.lease_until.max(now + self.timing.lease);
+            return follower.log.answer(after, now, ACTIVITY_WINDOW);
+        }
+        if self.closed.load(Ordering::SeqCst) {
+            return degraded("cerulion-vizd is shutting down".to_string());
+        }
+        if followers.len() >= MAX_FIRE_FOLLOWERS {
+            let lapsed = followers
+                .iter()
+                .map(|(key, f)| {
+                    let lease_until = f.lock().unwrap_or_else(|e| e.into_inner()).lease_until;
+                    (lease_until, key)
+                })
+                .filter(|(lease_until, _)| *lease_until <= now)
+                .min()
+                .map(|(_, key)| key.clone());
+            let Some(lapsed) = lapsed else {
+                return degraded(format!(
+                    "cerulion-vizd follows at most {MAX_FIRE_FOLLOWERS} runs at once, and each \
+                     was asked about in the last {} s: this run is followed once one of them is \
+                     not",
+                    self.timing.lease.as_secs()
+                ));
+            };
+            followers.remove(&lapsed);
+        }
+        // A follower left the map only stops at its next check, which can wait
+        // on a stalled netd poll. Its thread and connection count until it ends.
+        let running = {
+            let mut threads = self.threads.lock().unwrap_or_else(|e| e.into_inner());
+            threads.retain(|thread| !thread.is_finished());
+            threads.len()
+        };
+        if running >= MAX_FIRE_FOLLOWERS {
+            return degraded(format!(
+                "cerulion-vizd follows at most {MAX_FIRE_FOLLOWERS} runs at once, and a run no \
+                 longer asked about is still ending its last poll: this run is followed once \
+                 it has"
+            ));
+        }
+        let Some(plane) = planes.follower_plane() else {
+            return degraded(NO_FOLLOWER_PLANE.to_string());
+        };
+        let follower = Arc::new(Mutex::new(FireFollower::new(
+            key.clone(),
+            plane,
+            now + self.timing.lease,
+        )));
+        followers.insert(key.clone(), Arc::clone(&follower));
+        let spawned = {
+            let followers = Arc::clone(self);
+            let follower = Arc::clone(&follower);
+            std::thread::Builder::new()
+                .name("vizd-fires".to_string())
+                .spawn(move || followers.follow(follower))
+        };
+        match spawned {
+            Ok(handle) => {
+                let mut threads = self.threads.lock().unwrap_or_else(|e| e.into_inner());
+                threads.retain(|thread| !thread.is_finished());
+                threads.push(handle);
+                let answer = follower
+                    .lock()
+                    .unwrap_or_else(|e| e.into_inner())
+                    .log
+                    .answer(after, now, ACTIVITY_WINDOW);
+                answer
+            }
+            Err(e) => {
+                followers.remove(&key);
+                degraded(format!("could not start the fire follower thread: {e}"))
+            }
+        }
+    }
+
+    /// The follower thread: poll every interval while the follower is still
+    /// the map's entry for its key and its lease holds, then leave the map.
+    ///
+    /// A full page ([`MAX_FIRES_PER_REPLY`] fires) means the robot holds more,
+    /// so the next GET goes at once with the page's cursor, as `graph fires`
+    /// reads on. One interval of 512-fire pages caps a follower at 2048 fires a
+    /// second, and a busier run would trail until the robot overwrites what it
+    /// has not read. The burst has no count limit: every GET is one netd round
+    /// trip, and the close, replacement and lease checks still run before each
+    /// one. A full page that does not move the cursor waits the interval, so a
+    /// robot that repeats one page cannot spin the thread.
+    ///
+    /// The GET runs with no lock held, so an `activity` for this run answers
+    /// from the log while a poll is in flight.
+    fn follow(&self, follower: Arc<Mutex<FireFollower>>) {
+        let key = follower
+            .lock()
+            .unwrap_or_else(|e| e.into_inner())
+            .key
+            .clone();
+        loop {
+            let (plane, cursor) = {
+                let mut followers = self.followers.lock().unwrap_or_else(|e| e.into_inner());
+                let current = followers
+                    .get(&key)
+                    .is_some_and(|entry| Arc::ptr_eq(entry, &follower));
+                let state = follower.lock().unwrap_or_else(|e| e.into_inner());
+                if self.closed.load(Ordering::SeqCst) || !current || !state.leased(Instant::now()) {
+                    if current {
+                        followers.remove(&key);
+                    }
+                    return;
+                }
+                (Arc::clone(&state.plane), state.cursor)
+            };
+            let started = Instant::now();
+            let polled = plane.query_fires(&key.robot, &key.run_id, cursor);
+            let fetched_at = Instant::now();
+            // A failure can take netd's whole timeout, so the retry delay
+            // counts from its return, not from the poll's start.
+            let next_poll = if polled.is_err() {
+                fetched_at + self.timing.retry
+            } else {
+                started + self.timing.interval
+            };
+            let full = matches!(
+                &polled,
+                Ok(FiresAnswer::Reply { reply }) if matches!(
+                    &reply.outcome,
+                    FiresOutcome::Served { fires, .. } if fires.len() >= MAX_FIRES_PER_REPLY
+                )
+            );
+            let moved = {
+                let mut state = follower.lock().unwrap_or_else(|e| e.into_inner());
+                state.fold(polled, fetched_at);
+                state.cursor > cursor
+            };
+            if full && moved {
+                continue;
+            }
+            self.pause_until(next_poll, &key, &follower);
+        }
+    }
+
+    /// Sleep until `until`, one interval at a time so that neither `close` nor
+    /// a follower's replacement waits out a whole retry.
+    fn pause_until(&self, until: Instant, key: &FollowKey, follower: &Arc<Mutex<FireFollower>>) {
+        loop {
+            let now = Instant::now();
+            let replaced = || {
+                !self
+                    .followers
+                    .lock()
+                    .unwrap_or_else(|e| e.into_inner())
+                    .get(key)
+                    .is_some_and(|entry| Arc::ptr_eq(entry, follower))
+            };
+            if now >= until || self.closed.load(Ordering::SeqCst) || replaced() {
+                return;
+            }
+            std::thread::sleep((until - now).min(self.timing.interval));
+        }
+    }
+
+    /// Stop every follower and join its thread.
+    fn close(&self) {
+        self.closed.store(true, Ordering::SeqCst);
+        self.followers
+            .lock()
+            .unwrap_or_else(|e| e.into_inner())
+            .clear();
+        let threads = std::mem::take(&mut *self.threads.lock().unwrap_or_else(|e| e.into_inner()));
+        for thread in threads {
+            let _ = thread.join();
+        }
+    }
+
+    #[cfg(test)]
+    fn followed(&self) -> Vec<FollowKey> {
+        self.followers
+            .lock()
+            .unwrap_or_else(|e| e.into_inner())
+            .keys()
+            .cloned()
+            .collect()
+    }
+}
+
+#[cfg(test)]
+mod fire_follower_tests {
+    use super::*;
+    use cerulion_core::fire_tap::{FireCause, FireFlags, FireRecord};
+    use cerulion_core::transport::cerulion_q::{FiresOutcome, FiresReply};
+
+    const RUN: u128 = 0x5d1c_0000_0000_0000_0000_0000_000f_9e02;
+    const RUN_TEXT: &str = "0x5d1c00000000000000000000000f9e02";
+    const MS: u64 = 1_000_000;
+
+    fn key(robot: &str) -> FollowKey {
+        FollowKey {
+            robot: robot.to_string(),
+            run_id: RUN_TEXT.to_string(),
+        }
+    }
+
+    /// The five required verbs of a plane that reaches no netd; the fires
+    /// verbs keep their defaults.
+    struct BarePlane;
+    impl DemandPlane for BarePlane {
+        fn demand(&self, _: &str, _: &str, _: u64) -> Result<(), String> {
+            Err("bare".into())
+        }
+        fn release(&self, _: &str, _: &str) -> Result<(), String> {
+            Err("bare".into())
+        }
+        fn query_catalog(&self, _: &str) -> Result<Vec<CatalogReply>, String> {
+            Err("bare".into())
+        }
+        fn query_catalog_all(&self) -> Result<Vec<CatalogReply>, String> {
+            Err("bare".into())
+        }
+        fn query_schema(&self, _: &str, _: &str) -> Result<Vec<SchemaReply>, String> {
+            Err("bare".into())
+        }
+    }
+
+    /// What the planes a [`FiresFake`] opened saw: how many it opened, every
+    /// cursor each poll asked with in order, when each poll started and
+    /// returned, and how many polls are running.
+    #[derive(Default)]
+    struct FakeLedger {
+        opened: AtomicU64,
+        polls: Mutex<Vec<(String, Option<u64>)>>,
+        spans: Mutex<Vec<(Instant, Instant)>>,
+        in_flight: AtomicU64,
+    }
+
+    /// How a [`FiresFake`] answers a poll.
+    #[derive(Clone, Copy)]
+    enum Robot {
+        /// A run that fires once between polls: a cursor-less GET is served
+        /// from the head (5119, no rows); a GET after `c` gets one fire, `c + 1`.
+        Firing,
+        /// Every GET is answered with silence.
+        Silent,
+        /// netd cannot run the query.
+        Failing,
+        /// A run with a backlog: a cursor-less GET and a GET after a cursor
+        /// below `2 * MAX_FIRES_PER_REPLY` each get a full page of the fires
+        /// after it (nodes 0, 1, 2 in turn), then it fires once between polls
+        /// as [`Robot::Firing`] does.
+        Backlog,
+        /// Every GET gets the same full page, `1..=MAX_FIRES_PER_REPLY`.
+        StuckFull,
+    }
+
+    /// The fires `first..=last`, nodes 0, 1, 2 in turn.
+    fn fires_from(first: u64, last: u64) -> Vec<FireRecord> {
+        (first..=last)
+            .map(|seq| FireRecord {
+                seq,
+                at_ns: 88_400 * MS,
+                dur_ns: 38_211,
+                node: (seq % 3) as u16,
+                cause: FireCause::Period,
+                flags: FireFlags(0),
+                wrote: 1,
+            })
+            .collect()
+    }
+
+    #[derive(Clone)]
+    struct FiresFake {
+        ledger: Arc<FakeLedger>,
+        robot: Robot,
+        delay: Duration,
+    }
+    impl FiresFake {
+        fn new(robot: Robot) -> Self {
+            Self {
+                ledger: Arc::new(FakeLedger::default()),
+                robot,
+                delay: Duration::ZERO,
+            }
+        }
+        fn slow(robot: Robot, delay: Duration) -> Self {
+            Self {
+                delay,
+                ..Self::new(robot)
+            }
+        }
+        fn opened(&self) -> u64 {
+            self.ledger.opened.load(Ordering::SeqCst)
+        }
+        fn polls(&self) -> Vec<(String, Option<u64>)> {
+            self.ledger.polls.lock().unwrap().clone()
+        }
+        fn spans(&self) -> Vec<(Instant, Instant)> {
+            self.ledger.spans.lock().unwrap().clone()
+        }
+        fn in_flight(&self) -> u64 {
+            self.ledger.in_flight.load(Ordering::SeqCst)
+        }
+    }
+    impl DemandPlane for FiresFake {
+        fn demand(&self, _: &str, _: &str, _: u64) -> Result<(), String> {
+            Ok(())
+        }
+        fn release(&self, _: &str, _: &str) -> Result<(), String> {
+            Ok(())
+        }
+        fn query_catalog(&self, _: &str) -> Result<Vec<CatalogReply>, String> {
+            Ok(Vec::new())
+        }
+        fn query_catalog_all(&self) -> Result<Vec<CatalogReply>, String> {
+            Ok(Vec::new())
+        }
+        fn query_schema(&self, _: &str, _: &str) -> Result<Vec<SchemaReply>, String> {
+            Ok(Vec::new())
+        }
+        fn query_fires(
+            &self,
+            robot: &str,
+            run_id: &str,
+            after: Option<u64>,
+        ) -> Result<FiresAnswer, String> {
+            assert_eq!(run_id, RUN_TEXT);
+            self.ledger.in_flight.fetch_add(1, Ordering::SeqCst);
+            let started = Instant::now();
+            std::thread::sleep(self.delay);
+            self.ledger
+                .polls
+                .lock()
+                .unwrap()
+                .push((robot.to_string(), after));
+            self.ledger
+                .spans
+                .lock()
+                .unwrap()
+                .push((started, Instant::now()));
+            self.ledger.in_flight.fetch_sub(1, Ordering::SeqCst);
+            let page = MAX_FIRES_PER_REPLY as u64;
+            let (next, fires) = match (self.robot, after) {
+                (Robot::Backlog, None) => (page, fires_from(1, page)),
+                (Robot::Backlog, Some(cursor)) if cursor < 2 * page => {
+                    (cursor + page, fires_from(cursor + 1, cursor + page))
+                }
+                (Robot::Backlog, Some(cursor)) => (cursor + 1, fires_from(cursor + 1, cursor + 1)),
+                (Robot::StuckFull, _) => (page, fires_from(1, page)),
+                (Robot::Silent, _) => return Ok(FiresAnswer::Silent),
+                (Robot::Failing, _) => return Err("netd is down".to_string()),
+                (Robot::Firing, None) => (5119, Vec::new()),
+                (Robot::Firing, Some(cursor)) => (
+                    cursor + 1,
+                    vec![FireRecord {
+                        seq: cursor + 1,
+                        at_ns: 88_400 * MS,
+                        dur_ns: 38_211,
+                        node: 0,
+                        cause: FireCause::Period,
+                        flags: FireFlags(0),
+                        wrote: 1,
+                    }],
+                ),
+            };
+            Ok(FiresAnswer::Reply {
+                reply: served(next, fires),
+            })
+        }
+        fn follower_plane(&self) -> Option<Arc<dyn DemandPlane>> {
+            self.ledger.opened.fetch_add(1, Ordering::SeqCst);
+            Some(Arc::new(self.clone()))
+        }
+    }
+
+    fn served(next: u64, fires: Vec<FireRecord>) -> FiresReply {
+        FiresReply::new(
+            "temi",
+            RUN,
+            FiresOutcome::Served {
+                now_ns: 88_500 * MS,
+                armed_since_ns: 87_900 * MS,
+                next,
+                lost: 0,
+                in_tick: vec![],
+                fires,
+            },
+        )
+    }
+
+    fn lease_until(followers: &FireFollowers, key: &FollowKey) -> Instant {
+        let map = followers.followers.lock().unwrap();
+        let lease_until = map[key].lock().unwrap().lease_until;
+        lease_until
+    }
+
+    #[test]
+    fn a_plane_without_the_fires_verbs_fails_closed() {
+        let err = BarePlane
+            .query_fires("temi", RUN_TEXT, None)
+            .expect_err("the default refuses");
+        assert!(err.contains("predates the `fires` verb"), "{err}");
+        assert!(BarePlane.follower_plane().is_none());
+
+        let followers = Arc::new(FireFollowers::new(FollowTiming::PRODUCTION));
+        let answer = followers.ask(key("temi"), None, Instant::now(), &BarePlane);
+        assert_eq!(
+            answer.state,
+            ActivityState::Degraded {
+                reason: NO_FOLLOWER_PLANE.to_string()
+            }
+        );
+        assert_eq!(
+            (answer.robot.as_str(), answer.run_id.as_str()),
+            ("temi", RUN_TEXT)
+        );
+        assert!(
+            followers.followed().is_empty(),
+            "no follower without a plane"
+        );
+    }
+
+    #[test]
+    fn an_activity_target_needs_one_robot_name_and_the_canonical_run_id() {
+        assert_eq!(activity_target_error("temi", RUN_TEXT), None);
+        assert_eq!(activity_target_error("temi-2.lab_a", RUN_TEXT), None);
+        for robot in [
+            "",
+            "temi/x",
+            "*",
+            "**",
+            "temi$",
+            "te?mi",
+            "temi#1",
+            "account:abc",
+            &format!("account:{}", "ab".repeat(32)),
+        ] {
+            let error = activity_target_error(robot, RUN_TEXT).expect("refused");
+            assert!(error.contains("robot"), "{robot:?}: {error}");
+        }
+        for run_id in [
+            "",
+            "0x2a",
+            "2a",
+            "0X5d1c00000000000000000000000f9e02",
+            "0x5D1C00000000000000000000000F9E02",
+            "0x05d1c00000000000000000000000f9e02",
+        ] {
+            let error = activity_target_error("temi", run_id).expect("refused");
+            assert!(error.contains("canonical"), "{run_id:?}: {error}");
+        }
+    }
+
+    #[test]
+    fn the_follow_lease_ends_three_seconds_after_the_last_ask() {
+        let t0 = Instant::now();
+        let follower = FireFollower::new(
+            key("temi"),
+            Arc::new(BarePlane),
+            t0 + FollowTiming::PRODUCTION.lease,
+        );
+        assert!(follower.leased(t0 + Duration::from_millis(2999)));
+        assert!(!follower.leased(t0 + Duration::from_secs(3)));
+
+        let fake = FiresFake::new(Robot::Silent);
+        let followers = Arc::new(FireFollowers::new(FollowTiming::PRODUCTION));
+        followers.ask(key("temi"), None, t0, &fake);
+        followers.ask(key("temi"), None, t0 + Duration::from_secs(2), &fake);
+        assert_eq!(
+            lease_until(&followers, &key("temi")),
+            t0 + Duration::from_secs(5),
+            "an ask keeps the follower until three seconds after it"
+        );
+        followers.ask(key("temi"), None, t0 + Duration::from_secs(1), &fake);
+        assert_eq!(
+            lease_until(&followers, &key("temi")),
+            t0 + Duration::from_secs(5),
+            "an older ask never shortens it"
+        );
+        assert_eq!(fake.opened(), 1, "one follower for one run");
+        followers.close();
+    }
+
+    #[test]
+    fn the_follower_folds_every_poll_result_into_its_log() {
+        let t0 = Instant::now();
+        let mut follower = FireFollower::new(key("temi"), Arc::new(BarePlane), t0);
+        let state = |f: &FireFollower| f.log.answer(None, t0, ACTIVITY_WINDOW).state;
+        assert_eq!(state(&follower), ActivityState::Starting);
+        follower.fold(
+            Ok(FiresAnswer::Reply {
+                reply: served(5119, Vec::new()),
+            }),
+            t0,
+        );
+        assert_eq!(follower.cursor, Some(5119));
+        assert_eq!(
+            state(&follower),
+            ActivityState::Live {
+                armed_since_ms_ago: 600.0
+            }
+        );
+        follower.fold(Ok(FiresAnswer::Silent), t0);
+        assert_eq!(state(&follower), ActivityState::Silent);
+        follower.fold(
+            Ok(FiresAnswer::Unusable {
+                reason: "skew".into(),
+            }),
+            t0,
+        );
+        assert_eq!(
+            state(&follower),
+            ActivityState::Unusable {
+                reason: "skew".into()
+            }
+        );
+        follower.fold(Err("netd down".into()), t0);
+        assert_eq!(
+            state(&follower),
+            ActivityState::Degraded {
+                reason: "netd down".into()
+            }
+        );
+        assert_eq!(follower.cursor, Some(5119), "only a served page moves it");
+    }
+
+    #[test]
+    fn a_follower_polls_its_own_plane_with_the_inclusive_cursor_until_its_lease_ends() {
+        let timing = FollowTiming {
+            lease: Duration::from_secs(2),
+            ..FollowTiming::PRODUCTION
+        };
+        let fake = FiresFake::new(Robot::Firing);
+        let followers = Arc::new(FireFollowers::new(timing));
+        let first = followers.ask(key("temi"), None, Instant::now(), &fake);
+        assert_eq!(first.state, ActivityState::Starting);
+
+        std::thread::sleep(Duration::from_secs(1));
+        let live = followers.ask(key("temi"), Some(5119), Instant::now(), &fake);
+        assert!(
+            matches!(live.state, ActivityState::Live { .. }),
+            "{:?}",
+            live.state
+        );
+        assert!(!live.fires.is_empty());
+        assert_eq!(live.lost, 0);
+        assert_eq!(live.next, live.fires[0].seq);
+
+        std::thread::sleep(Duration::from_secs(3));
+        assert!(followers.followed().is_empty(), "the follower left the map");
+        let stopped = fake.polls();
+        std::thread::sleep(Duration::from_secs(1));
+        assert_eq!(fake.polls(), stopped, "no poll after the lease ended");
+
+        let ceiling = (1 + 2) * 1000 / 250 + 1;
+        assert!(
+            stopped.len() <= ceiling,
+            "{} polls over a 3 s follow at 4 Hz",
+            stopped.len()
+        );
+        assert_eq!(stopped[0], ("temi".to_string(), None));
+        for (i, (_, after)) in stopped.iter().enumerate().skip(1) {
+            assert_eq!(*after, Some(5119 + i as u64 - 1), "poll {i}");
+        }
+        assert_eq!(fake.opened(), 1);
+
+        let again = followers.ask(key("temi"), None, Instant::now(), &fake);
+        assert_eq!(again.state, ActivityState::Starting, "a fresh follower");
+        assert_eq!(fake.opened(), 2, "on a fresh connection");
+        followers.close();
+    }
+
+    #[test]
+    fn a_follower_reads_on_at_once_after_a_full_page_and_waits_after_a_short_one() {
+        let timing = FollowTiming {
+            interval: Duration::from_secs(2),
+            lease: Duration::from_secs(30),
+            ..FollowTiming::PRODUCTION
+        };
+        let fake = FiresFake::new(Robot::Backlog);
+        let followers = Arc::new(FireFollowers::new(timing));
+        followers.ask(key("temi"), None, Instant::now(), &fake);
+        let page = MAX_FIRES_PER_REPLY as u64;
+        let deadline = Instant::now() + Duration::from_secs(5);
+        while fake.polls().len() < 3 {
+            assert!(Instant::now() < deadline, "the backlog was not drained");
+            std::thread::sleep(Duration::from_millis(5));
+        }
+        std::thread::sleep(Duration::from_millis(300));
+        assert_eq!(
+            fake.polls(),
+            vec![
+                ("temi".to_string(), None),
+                ("temi".to_string(), Some(page)),
+                ("temi".to_string(), Some(2 * page)),
+            ],
+            "two full pages are read on with their cursors; the short third waits"
+        );
+        let spans = fake.spans();
+        for i in 1..3 {
+            let gap = spans[i].0.duration_since(spans[i - 1].1);
+            assert!(
+                gap < timing.interval / 4,
+                "poll {i} waited {gap:?} after a full page"
+            );
+        }
+
+        let answer = followers.ask(key("temi"), None, Instant::now(), &fake);
+        assert!(
+            matches!(answer.state, ActivityState::Live { .. }),
+            "{:?}",
+            answer.state
+        );
+        assert_eq!(answer.next, 2 * page + 1);
+        assert_eq!(answer.lost, 0);
+        assert_eq!(answer.fires.len(), crate::activity::MAX_ACTIVITY_FIRES);
+        assert_eq!(answer.fires[0].seq, 2 * page + 1, "newest first");
+        let counts: Vec<(u16, u32)> = answer.nodes.iter().map(|n| (n.node, n.fires)).collect();
+        assert_eq!(counts, vec![(0, 341), (1, 342), (2, 342)], "all 1025 fires");
+        followers.close();
+    }
+
+    #[test]
+    fn a_full_page_that_does_not_move_the_cursor_waits_the_interval() {
+        let timing = FollowTiming {
+            interval: Duration::from_secs(2),
+            lease: Duration::from_secs(30),
+            ..FollowTiming::PRODUCTION
+        };
+        let fake = FiresFake::new(Robot::StuckFull);
+        let followers = Arc::new(FireFollowers::new(timing));
+        followers.ask(key("temi"), None, Instant::now(), &fake);
+        let deadline = Instant::now() + Duration::from_secs(5);
+        while fake.polls().len() < 2 {
+            assert!(Instant::now() < deadline, "the follower never read on");
+            std::thread::sleep(Duration::from_millis(5));
+        }
+        std::thread::sleep(Duration::from_millis(300));
+        let page = MAX_FIRES_PER_REPLY as u64;
+        assert_eq!(
+            fake.polls(),
+            vec![("temi".to_string(), None), ("temi".to_string(), Some(page))],
+            "the first full page moved the cursor; the repeat of it does not"
+        );
+        followers.close();
+    }
+
+    #[test]
+    fn a_fifth_run_waits_until_a_followed_run_is_no_longer_asked_about() {
+        let fake = FiresFake::new(Robot::Silent);
+        let followers = Arc::new(FireFollowers::new(FollowTiming::PRODUCTION));
+        let t0 = Instant::now();
+        let at = |ms: u64| t0 + Duration::from_millis(ms);
+        for (i, robot) in ["r0", "r1", "r2", "r3"].into_iter().enumerate() {
+            followers.ask(key(robot), None, at(i as u64), &fake);
+        }
+        let four = vec![key("r0"), key("r1"), key("r2"), key("r3")];
+
+        for round in 0..8 {
+            for (i, robot) in ["r0", "r1", "r2", "r3", "r4"].into_iter().enumerate() {
+                let answer = followers.ask(key(robot), None, at(10 + round * 50 + i as u64), &fake);
+                if robot == "r4" {
+                    let ActivityState::Degraded { reason } = answer.state else {
+                        panic!("round {round}: a fifth run is refused, not followed")
+                    };
+                    assert!(reason.contains("at most 4 runs"), "{reason}");
+                }
+            }
+            assert_eq!(followers.followed(), four, "round {round}");
+        }
+        assert_eq!(fake.opened(), 4, "a refused run opens no connection");
+
+        for (i, robot) in ["r1", "r2", "r3"].into_iter().enumerate() {
+            followers.ask(key(robot), None, at(2000 + i as u64), &fake);
+        }
+        let r0_last_asked = at(10 + 7 * 50);
+        let r0_lapsed = r0_last_asked + FollowTiming::PRODUCTION.lease + Duration::from_millis(1);
+        let answer = followers.ask(key("r4"), None, r0_lapsed, &fake);
+        assert!(
+            matches!(answer.state, ActivityState::Degraded { .. }),
+            "r4 waits for r0's thread to end: {:?}",
+            answer.state
+        );
+        assert_eq!(
+            followers.followed(),
+            vec![key("r1"), key("r2"), key("r3")],
+            "r0 was retired"
+        );
+        ask_until_started(&followers, key("r4"), r0_lapsed, &fake);
+        assert_eq!(
+            followers.followed(),
+            vec![key("r1"), key("r2"), key("r3"), key("r4")],
+            "r4 takes the place of r0, the only run not asked about for 3 s"
+        );
+        assert_eq!(fake.opened(), 5);
+
+        followers.close();
+        assert!(followers.followed().is_empty());
+        let after_close = followers.ask(key("r5"), None, Instant::now(), &fake);
+        assert!(matches!(after_close.state, ActivityState::Degraded { .. }));
+        assert_eq!(fake.opened(), 5, "a closed set starts nothing");
+    }
+
+    #[test]
+    fn a_replaced_followers_thread_leaves_the_new_follower_of_its_run_in_place() {
+        let fake = FiresFake::new(Robot::Silent);
+        let followers = Arc::new(FireFollowers::new(FollowTiming::PRODUCTION));
+        let t0 = Instant::now();
+        for (i, robot) in ["a", "b", "c", "d"].into_iter().enumerate() {
+            followers.ask(
+                key(robot),
+                None,
+                t0 + Duration::from_millis(i as u64),
+                &fake,
+            );
+        }
+        let lapsed = t0 + Duration::from_secs(4);
+        ask_until_started(&followers, key("e"), lapsed, &fake);
+        assert!(!followers.followed().contains(&key("a")), "a was replaced");
+        ask_until_started(&followers, key("a"), lapsed, &fake);
+        assert_eq!(
+            followers.followed(),
+            vec![key("a"), key("c"), key("d"), key("e")]
+        );
+
+        std::thread::sleep(Duration::from_secs(1));
+        assert_eq!(
+            followers.followed(),
+            vec![key("a"), key("c"), key("d"), key("e")],
+            "the first follower of a stopped; the second one still follows"
+        );
+        assert_eq!(fake.opened(), 6);
+        followers.close();
+    }
+
+    /// Ask about `key` at `now` until its follower starts.
+    fn ask_until_started(
+        followers: &Arc<FireFollowers>,
+        key: FollowKey,
+        now: Instant,
+        planes: &dyn DemandPlane,
+    ) {
+        let deadline = Instant::now() + Duration::from_secs(5);
+        loop {
+            let answer = followers.ask(key.clone(), None, now, planes);
+            if answer.state == ActivityState::Starting {
+                return;
+            }
+            assert!(
+                Instant::now() < deadline,
+                "{key:?} never started: {:?}",
+                answer.state
+            );
+            std::thread::sleep(Duration::from_millis(10));
+        }
+    }
+
+    #[test]
+    fn a_replacement_waits_for_the_retired_followers_poll_to_end() {
+        let fake = FiresFake::slow(Robot::Silent, Duration::from_millis(800));
+        let followers = Arc::new(FireFollowers::new(FollowTiming::PRODUCTION));
+        let t0 = Instant::now();
+        for robot in ["a", "b", "c", "d"] {
+            followers.ask(key(robot), None, t0, &fake);
+        }
+        let deadline = Instant::now() + Duration::from_secs(5);
+        while fake.in_flight() < 4 {
+            assert!(Instant::now() < deadline, "the four followers never polled");
+            std::thread::sleep(Duration::from_millis(5));
+        }
+        let lapsed = t0 + FollowTiming::PRODUCTION.lease + Duration::from_millis(1);
+        let first = followers.ask(key("e"), None, lapsed, &fake);
+        let ActivityState::Degraded { reason } = first.state else {
+            panic!("e started while a's poll was in flight: {:?}", first.state)
+        };
+        assert!(reason.contains("still ending its last poll"), "{reason}");
+        assert_eq!(fake.opened(), 4, "no fifth connection while a's poll runs");
+
+        let mut most_in_flight = 0;
+        let deadline = Instant::now() + Duration::from_secs(5);
+        while followers.ask(key("e"), None, lapsed, &fake).state != ActivityState::Starting {
+            most_in_flight = most_in_flight.max(fake.in_flight());
+            assert!(Instant::now() < deadline, "e never started");
+            std::thread::sleep(Duration::from_millis(5));
+        }
+        assert!(most_in_flight <= 4, "{most_in_flight} polls in flight");
+        assert_eq!(fake.opened(), 5);
+        assert_eq!(
+            followers.followed(),
+            vec![key("b"), key("c"), key("d"), key("e")]
+        );
+        followers.close();
+    }
+
+    #[test]
+    fn a_retired_follower_ends_without_waiting_out_its_retry() {
+        let fake = FiresFake::new(Robot::Failing);
+        let followers = Arc::new(FireFollowers::new(FollowTiming::PRODUCTION));
+        let t0 = Instant::now();
+        for robot in ["a", "b", "c", "d"] {
+            followers.ask(key(robot), None, t0, &fake);
+        }
+        let deadline = Instant::now() + Duration::from_secs(5);
+        while fake.polls().len() < 4 {
+            assert!(Instant::now() < deadline, "the four followers never polled");
+            std::thread::sleep(Duration::from_millis(5));
+        }
+        let lapsed = t0 + FollowTiming::PRODUCTION.lease + Duration::from_millis(1);
+        let retired = Instant::now();
+        ask_until_started(&followers, key("e"), lapsed, &fake);
+        assert!(
+            retired.elapsed() < FollowTiming::PRODUCTION.retry,
+            "e waited {:?}, the whole retry of the follower it replaced",
+            retired.elapsed()
+        );
+        followers.close();
+    }
+
+    #[test]
+    fn close_returns_only_after_every_follower_thread_has_ended() {
+        let fake = FiresFake::slow(Robot::Silent, Duration::from_secs(1));
+        let followers = Arc::new(FireFollowers::new(FollowTiming::PRODUCTION));
+        followers.ask(key("temi"), None, Instant::now(), &fake);
+        let deadline = Instant::now() + Duration::from_secs(5);
+        while fake.in_flight() == 0 {
+            assert!(Instant::now() < deadline, "the follower never polled");
+            std::thread::sleep(Duration::from_millis(10));
+        }
+        followers.close();
+        assert_eq!(fake.in_flight(), 0, "a poll outlived close");
+        assert_eq!(fake.polls().len(), 1, "and none started after it");
+    }
+
+    #[test]
+    fn a_follower_waits_before_it_asks_netd_again_after_a_failure() {
+        let fake = FiresFake::new(Robot::Failing);
+        let followers = Arc::new(FireFollowers::new(FollowTiming::PRODUCTION));
+        let first = followers.ask(key("temi"), None, Instant::now(), &fake);
+        assert_eq!(first.state, ActivityState::Starting);
+        std::thread::sleep(Duration::from_secs(1));
+        let failed = followers.ask(key("temi"), None, Instant::now(), &fake);
+        assert_eq!(
+            failed.state,
+            ActivityState::Degraded {
+                reason: "netd is down".into()
+            }
+        );
+        assert_eq!(
+            fake.polls().len(),
+            1,
+            "a failed poll waits {:?} before the next, not one interval",
+            FollowTiming::PRODUCTION.retry
+        );
+        let closing = Instant::now();
+        followers.close();
+        assert!(
+            closing.elapsed() < Duration::from_secs(1),
+            "close cut the retry wait short: {:?}",
+            closing.elapsed()
+        );
+    }
+
+    #[test]
+    fn a_failure_slower_than_the_retry_delay_still_waits_it_after_returning() {
+        let timing = FollowTiming {
+            interval: Duration::from_millis(50),
+            lease: Duration::from_secs(30),
+            retry: Duration::from_millis(400),
+        };
+        let fake = FiresFake::slow(Robot::Failing, Duration::from_millis(600));
+        let followers = Arc::new(FireFollowers::new(timing));
+        followers.ask(key("temi"), None, Instant::now(), &fake);
+        let deadline = Instant::now() + Duration::from_secs(10);
+        while fake.spans().len() < 2 {
+            assert!(Instant::now() < deadline, "the follower never polled twice");
+            std::thread::sleep(Duration::from_millis(10));
+        }
+        followers.close();
+        let spans = fake.spans();
+        let ((_, failed), (next, _)) = (spans[0], spans[1]);
+        assert!(
+            next.duration_since(failed) >= timing.retry,
+            "the next poll started {:?} after the 600 ms failure returned, not the {:?} retry",
+            next.duration_since(failed),
+            timing.retry
+        );
+    }
+
+    /// A netd that greets as protocol v11, the last one without `query_fires`,
+    /// and counts the connections it accepts and the request lines it reads.
+    struct OldNetd {
+        dir: PathBuf,
+        socket: PathBuf,
+        accepted: Arc<AtomicU64>,
+        lines: Arc<AtomicU64>,
+        streams: Arc<Mutex<Vec<UnixStream>>>,
+    }
+    impl OldNetd {
+        fn start() -> Self {
+            use std::io::{BufRead, BufReader, Write};
+            static N: AtomicU64 = AtomicU64::new(0);
+            let dir = std::env::temp_dir().join(format!(
+                "f10-old-netd-{}-{}",
+                std::process::id(),
+                N.fetch_add(1, Ordering::SeqCst)
+            ));
+            std::fs::create_dir_all(&dir).unwrap();
+            let socket = dir.join("netd.sock");
+            let listener = UnixListener::bind(&socket).unwrap();
+            let accepted = Arc::new(AtomicU64::new(0));
+            let lines = Arc::new(AtomicU64::new(0));
+            let streams = Arc::new(Mutex::new(Vec::new()));
+            let (counted, read) = (Arc::clone(&accepted), Arc::clone(&lines));
+            let kept = Arc::clone(&streams);
+            std::thread::spawn(move || {
+                for stream in listener.incoming() {
+                    let Ok(mut stream) = stream else { return };
+                    if let Ok(clone) = stream.try_clone() {
+                        kept.lock().unwrap().push(clone);
+                    }
+                    counted.fetch_add(1, Ordering::SeqCst);
+                    let banner = format!(
+                        r#"{{"hello":"cerulion-netd","protocol":11,"wire_header":{}}}"#,
+                        cerulion_core::wire::WIRE_HEADER_VERSION
+                    );
+                    if writeln!(stream, "{banner}").is_err() {
+                        continue;
+                    }
+                    let read = Arc::clone(&read);
+                    std::thread::spawn(move || {
+                        for line in BufReader::new(stream).lines() {
+                            if line.is_err() {
+                                return;
+                            }
+                            read.fetch_add(1, Ordering::SeqCst);
+                        }
+                    });
+                }
+            });
+            Self {
+                dir,
+                socket,
+                accepted,
+                lines,
+                streams,
+            }
+        }
+
+        /// Close every accepted connection, as an exiting daemon does.
+        fn hang_up(&self) {
+            for stream in self.streams.lock().unwrap().drain(..) {
+                let _ = stream.shutdown(std::net::Shutdown::Both);
+            }
+        }
+    }
+    impl Drop for OldNetd {
+        fn drop(&mut self) {
+            let _ = std::fs::remove_dir_all(&self.dir);
+        }
+    }
+
+    #[test]
+    fn a_netd_too_old_for_fires_is_refused_on_the_followers_one_connection() {
+        let netd = OldNetd::start();
+        let plane = NetdDemandPlane::with_socket(netd.socket.clone())
+            .follower_plane()
+            .expect("a netd plane opens follower planes");
+        for poll in 0..4 {
+            let error = plane
+                .query_fires("temi", RUN_TEXT, None)
+                .expect_err("a v11 netd cannot serve fires");
+            assert!(
+                error.contains("v11") && error.contains("v12"),
+                "poll {poll}: {error}"
+            );
+        }
+        assert_eq!(
+            netd.accepted.load(Ordering::SeqCst),
+            1,
+            "the refusal is the daemon's version, so the connection is kept"
+        );
+        assert_eq!(netd.lines.load(Ordering::SeqCst), 0, "nothing was sent");
+    }
+
+    #[test]
+    fn a_refused_follower_reconnects_once_the_old_netd_hangs_up() {
+        let netd = OldNetd::start();
+        let plane = NetdDemandPlane::with_socket(netd.socket.clone())
+            .follower_plane()
+            .expect("a netd plane opens follower planes");
+        plane
+            .query_fires("temi", RUN_TEXT, None)
+            .expect_err("a v11 netd cannot serve fires");
+        assert_eq!(netd.accepted.load(Ordering::SeqCst), 1);
+
+        netd.hang_up();
+        let error = plane
+            .query_fires("temi", RUN_TEXT, None)
+            .expect_err("this netd is still v11");
+        assert!(error.contains("v11"), "{error}");
+        assert_eq!(
+            netd.accepted.load(Ordering::SeqCst),
+            2,
+            "the poll after the old daemon closed its end connects again"
+        );
+        assert_eq!(netd.lines.load(Ordering::SeqCst), 0, "nothing was sent");
+    }
 }
 
 /// Whether a demand/release [`ClientError`] should DROP the persistent
@@ -6572,20 +8228,152 @@ fn should_drop_client_on_error(e: &ClientError) -> bool {
     matches!(e, ClientError::Io(_) | ClientError::Protocol(_))
 }
 
-/// PURE extraction of `topic`'s qualified ROS type from gathered
-/// catalogs — the FIRST catalog entry matching `topic` that carries a schema name
-/// (shared by the netd + transient resolve paths). `None` when no catalog names a
-/// type for `topic`. Oracle-tested.
-fn resolve_type_from_catalogs(catalogs: &[CatalogReply], topic: &str) -> Option<String> {
+/// Error returned when a recipe-3 robot's served definition closure differs from
+/// this viewer's definition (directly or in a nested type).
+fn recipe3_remote_definition_mismatch_error(name: &str, robot: &str) -> String {
+    format!(
+        "'{name}' from robot '{robot}' can't be shown because the robot and this computer define \
+         it, or a type inside it, differently. Use the same message definitions on both, then \
+         attach again."
+    )
+}
+
+/// Error returned when a recipe-3 robot did not serve its definition for a
+/// custom (non-built-in-only) type so nested definitions cannot be verified.
+fn recipe3_remote_definition_missing_error(name: &str, robot: &str) -> String {
+    format!(
+        "'{name}' from robot '{robot}' can't be shown. The robot runs Cerulion 2.1.0 or earlier \
+         and didn't send its message definition, so the values can't be checked. Check that the \
+         robot is reachable and attach again, or update it to Cerulion 2.2.0 or later."
+    )
+}
+
+/// Outcome of `Ctx::check_local_mirror_recipe3_definition`.
+enum LocalRecipe3Check {
+    /// Recipe-3 frames decode as before.
+    Decode,
+    /// Attach, but do not decode recipe-3 frames on this tap.
+    WithholdRecipe3,
+    /// Refuse the attach with this existing refusal text.
+    Refuse(String),
+}
+
+/// Whether `frame` decodes through recipe 4, the hash 2.2.0 and later stamp.
+/// A withheld tap passes only these frames: a frame that decodes only through
+/// recipe 3 is withheld, and so is a frame whose hash no known definition
+/// matches, because a later schema load can make that hash recipe 3.
+fn decodes_via_recipe4(walker: &VizWalker, frame: &[u8]) -> bool {
+    WireHeader::read_from_buf(frame)
+        .is_some_and(|header| hash_decodes_via_recipe4(walker, header.schema_hash))
+}
+
+/// Whether wire hash `hash` is known to recipe 4, the hash 2.2.0 and later stamp.
+fn hash_decodes_via_recipe4(walker: &VizWalker, hash: u64) -> bool {
+    walker.frame_walker().schema_name_for_hash(hash).is_some()
+}
+
+/// Warn at most once per local topic when a drained frame from a same-computer
+/// publisher resolves only via recipe 3 and its type closure contains any
+/// non-built-in definition.
+///
+/// Same-computer SHM frames carry a wire hash with no per-publisher schema
+/// definition service; custom types are still shown with this warning unless
+/// the viewer has seen two differing parsed definitions for a type in the
+/// closure (in which case recipe 3 is refused for that closure).
+fn maybe_warn_local_recipe3(
+    stat: &mut TopicStat,
+    walker: &VizWalker,
+    first: Option<&[u8]>,
+    topic: &str,
+) {
+    if stat.local_recipe3_warned || stat.origin_robot.is_some() {
+        return;
+    }
+    let Some(frame) = first else {
+        return;
+    };
+    let Some(header) = WireHeader::read_from_buf(frame) else {
+        return;
+    };
+    if walker
+        .frame_walker()
+        .schema_name_for_hash(header.schema_hash)
+        .is_some()
+    {
+        return;
+    }
+    let Some(name) = walker.recipe3_table().name_for_hash(header.schema_hash) else {
+        return;
+    };
+    if walker.has_builtin_only_closure(name) {
+        return;
+    }
+    stat.local_recipe3_warned = true;
+    tracing::warn!(
+        topic = %topic,
+        schema = %name,
+        "this topic comes from Cerulion 2.1.0 or earlier. If the publisher and this computer define \
+         a type inside its message type differently, the values shown can be wrong. Update the \
+         publisher to Cerulion 2.2.0 or later."
+    );
+}
+
+struct ResolvedRemoteType {
+    name: String,
+    hash: u64,
+    r4_hash: u64,
+    selected: SelectedDemandHash,
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum SelectedDemandHash {
+    Recipe4(u64),
+    Recipe3(u64),
+    ConflictedRecipe3,
+}
+
+/// Choose the single `schema_hash` to demand from `netd` for a remote topic.
+/// Uses the robot catalog's `schema_hash` only when it is nonzero and equals
+/// our local recipe-4 or recipe-3 hash for that type; refuses if it matches an
+/// excluded (conflicted) recipe-3 hash; otherwise falls back to our recipe-4
+/// hash without ever retrying a second hash.
+fn select_remote_demand_hash(
+    r4_hash: u64,
+    r3_hash: Option<u64>,
+    excluded_r3_hash: Option<u64>,
+    catalog_hash: Option<u64>,
+) -> SelectedDemandHash {
+    match catalog_hash {
+        Some(h) if h != 0 && h == r4_hash => SelectedDemandHash::Recipe4(r4_hash),
+        Some(h) if h != 0 && r3_hash == Some(h) => SelectedDemandHash::Recipe3(h),
+        Some(h) if h != 0 && excluded_r3_hash == Some(h) => SelectedDemandHash::ConflictedRecipe3,
+        _ => SelectedDemandHash::Recipe4(r4_hash),
+    }
+}
+
+/// Extract `(schema_name, schema_hash)` for `topic` from gathered catalogs.
+fn resolve_topic_from_catalogs(
+    catalogs: &[CatalogReply],
+    topic: &str,
+) -> Option<(String, Option<u64>)> {
     catalogs.iter().find_map(|cat| {
         cat.entries.iter().find_map(|e| {
             if e.topic == topic {
-                e.schema_name.clone()
+                e.schema_name.clone().map(|name| (name, e.schema_hash))
             } else {
                 None
             }
         })
     })
+}
+
+/// PURE extraction of `topic`'s qualified ROS type from gathered
+/// catalogs: the FIRST catalog entry matching `topic` that carries a schema name
+/// (shared by the netd + transient resolve paths). `None` when no catalog names a
+/// type for `topic`. Oracle-tested.
+#[cfg(test)]
+fn resolve_type_from_catalogs(catalogs: &[CatalogReply], topic: &str) -> Option<String> {
+    resolve_topic_from_catalogs(catalogs, topic).map(|(name, _)| name)
 }
 
 /// PURE — the SET of robots whose gathered catalog CURRENTLY names `topic`
@@ -7477,10 +9265,7 @@ fn wait_for_mirror_service(manager: &TransportManager, topic: &str) {
 ///   already-seeded) → `Ok(Some((name, hash)))` — the fast path, no fetch needed.
 /// - a QUALIFIED name the walker does NOT know → `Ok(None)`: the caller must fetch
 ///   its `.msg` closure from the robot and seed the walker.
-fn resolve_pinned_schema(
-    walker: &FrameWalker,
-    name: &str,
-) -> Result<Option<(String, u64)>, String> {
+fn resolve_pinned_schema(walker: &VizWalker, name: &str) -> Result<Option<(String, u64)>, String> {
     // A bare, unqualified type name is a fixable typo (name it `pkg/Type`), NOT a
     // custom type — do NOT send it down the remote-fetch path. Types
     // resolve ONLY by their fully-qualified `pkg/Type` name.
@@ -7511,7 +9296,7 @@ fn resolve_pinned_schema(
 /// plot pane, video logged where nothing displayed it, and a hand-written
 /// `spatial2d` view refused as "renders nothing".
 fn resolve_from_frame(
-    walker: &FrameWalker,
+    walker: &VizWalker,
     frame: &[u8],
     candidate_name: Option<&str>,
 ) -> Result<Resolved, ResolveFailure> {
@@ -7525,12 +9310,19 @@ fn resolve_from_frame(
         // attach pin) so the verdict names a REMEDY, not just a number.
         None => {
             return Err(ResolveFailure::UnknownHash(
-                diagnose_unknown_hash_with_walker(walker, header.schema_hash, candidate_name),
+                diagnose_unknown_hash_with_walker(
+                    walker.frame_walker(),
+                    header.schema_hash,
+                    candidate_name,
+                ),
             ))
         }
     };
-    // Decode by HASH, not by `qname`: two identities can share a qualified
-    // name, and only the hash picks the frame's own layout.
+    // Decode by HASH, not by `qname`: for recipe 4 two identities can share a
+    // qualified name and only the hash picks the frame's own layout. Recipe 3
+    // is the exception: `VizWalker::walk_by_hash` tries recipe 4 by hash first
+    // and falls back to `qname` only for unambiguous, non-conflicted recipe-3
+    // hashes.
     let fv = walker
         .walk_by_hash(frame)
         .map_err(|_| ResolveFailure::Decode(qname.clone()))?;
@@ -7586,7 +9378,7 @@ enum ResolveFailure {
 /// not be read.
 fn peek_resolve(
     manager: &TransportManager,
-    walker: &FrameWalker,
+    walker: &VizWalker,
     topic: &str,
     bound: Duration,
     candidate_name: Option<&str>,
@@ -7704,22 +9496,51 @@ fn seed_name_resolution(
     archetype
 }
 
+fn undecodable_report_for_walker(
+    walker: &VizWalker,
+    diagnosis: &UnknownHashDiagnosis,
+) -> UndecodableReport {
+    if let Some(excluded_name) = walker.excluded_recipe3_name_for_hash(diagnosis.wire_hash()) {
+        return UndecodableReport {
+            reason: "schema_version_skew".to_string(),
+            schema_hash: format!("0x{:016X}", diagnosis.wire_hash()),
+            schema: Some(excluded_name.to_string()),
+            local_schema_hash: walker
+                .schema_hash_for(excluded_name)
+                .map(|h| format!("0x{h:016X}")),
+            detail: format!(
+                "'{excluded_name}' stopped showing because this viewer has received two different \
+                 definitions of it, or of a type inside it, and Cerulion 2.1.0 messages don't say \
+                 which one they use. Use the same message definitions everywhere, then restart \
+                 the viewer."
+            ),
+        };
+    }
+    undecodable_report(diagnosis)
+}
+
 fn resolve_from_first_frame(
     stat: &mut TopicStat,
-    walker: &FrameWalker,
+    walker: &VizWalker,
+    walker_gen: u64,
     first: Option<&[u8]>,
     topic: &str,
 ) -> bool {
-    if stat.resolved.is_some() && !stat.archetype_from_name {
+    if stat.resolved.is_some()
+        && !stat.archetype_from_name
+        && stat.resolved_walker_gen == walker_gen
+    {
         return false;
     }
     let Some(first) = first else {
         return false;
     };
+    let was_resolved = stat.resolved.clone();
+    let was_seeded = stat.archetype_from_name;
     let candidate = stat.pinned_schema.clone();
     let outcome = resolve_from_frame(walker, first, candidate.as_deref());
-    record_resolution(stat, topic, &outcome);
-    outcome.is_ok()
+    record_resolution_with_walker(stat, walker, walker_gen, topic, &outcome);
+    was_seeded || stat.resolved != was_resolved
 }
 
 fn record_resolution(
@@ -7735,7 +9556,42 @@ fn record_resolution(
             report_schema_hash_resolved(&mut stat.unknown_hash, DiagnosisVantage::Resolver, topic);
         }
         Err(ResolveFailure::UnknownHash(diagnosis)) => {
+            stat.resolved = None;
+            stat.archetype_from_name = false;
             stat.undecodable = Some(undecodable_report(diagnosis));
+            report_unknown_schema_hash(
+                &mut stat.unknown_hash,
+                DiagnosisVantage::Resolver,
+                topic,
+                diagnosis,
+            );
+        }
+        Err(ResolveFailure::NoFrame)
+        | Err(ResolveFailure::ShortHeader)
+        | Err(ResolveFailure::Decode(_)) => {}
+    }
+}
+
+fn record_resolution_with_walker(
+    stat: &mut TopicStat,
+    walker: &VizWalker,
+    walker_gen: u64,
+    topic: &str,
+    outcome: &Result<Resolved, ResolveFailure>,
+) {
+    match outcome {
+        Ok(r) => {
+            stat.undecodable = None;
+            stat.resolved = Some(r.clone());
+            stat.archetype_from_name = false;
+            stat.resolved_walker_gen = walker_gen;
+            report_schema_hash_resolved(&mut stat.unknown_hash, DiagnosisVantage::Resolver, topic);
+        }
+        Err(ResolveFailure::UnknownHash(diagnosis)) => {
+            stat.resolved = None;
+            stat.archetype_from_name = false;
+            stat.resolved_walker_gen = walker_gen;
+            stat.undecodable = Some(undecodable_report_for_walker(walker, diagnosis));
             report_unknown_schema_hash(
                 &mut stat.unknown_hash,
                 DiagnosisVantage::Resolver,
@@ -7826,6 +9682,8 @@ pub struct RunningDaemon {
     demand_health_handle: Option<JoinHandle<()>>,
     /// The event hub, for observability (Principle #3) and the e2e.
     events: Arc<crate::events::EventHub>,
+    /// The fire followers, closed (threads joined) at shutdown.
+    fires: Arc<FireFollowers>,
     /// The controller read-loop iteration counter (Principle #3) — see
     /// [`Ctx::conn_loop_iterations`].
     conn_loop_iterations: Arc<AtomicU64>,
@@ -7898,10 +9756,8 @@ pub struct RunningDaemon {
     /// per pass, which is production code.
     #[cfg(any(test, feature = "test-helpers"))]
     poll_injected_work_ns: Arc<AtomicU64>,
-    /// See [`Self::inject_runs_local_delay_for_test`]. Gated for the
-    /// same `dead_code = "deny"` reason as the field above.
     #[cfg(any(test, feature = "test-helpers"))]
-    runs_local_delay_ns: Arc<AtomicU64>,
+    local_runs_gate: Arc<GatherGate>,
     /// Mirror-provenance gathers started; see
     /// [`Self::provenance_gathers_started`].
     provenance_gathers_started: Arc<AtomicU64>,
@@ -7915,14 +9771,18 @@ pub struct RunningDaemon {
     /// [`Self::shutdown`]. Gated for the same `dead_code = "deny"` reason as
     /// `poll_injected_work_ns` above.
     #[cfg(any(test, feature = "test-helpers"))]
-    provenance_gate: Arc<ProvenanceGate>,
+    provenance_gate: Arc<GatherGate>,
+    #[cfg(any(test, feature = "test-helpers"))]
+    poll_after_swap_gate: Arc<GatherGate>,
     /// See [`Self::fail_next_provenance_gathers_for_test`].
     #[cfg(any(test, feature = "test-helpers"))]
     provenance_gather_faults: Arc<AtomicU64>,
-    /// See [`Self::age_provenance_snapshot_for_test`]. WEAK, so the seam never keeps
+    /// The daemon state [`Self::age_provenance_snapshot_for_test`],
+    /// [`Self::skew_monitor_clock_for_test`] and
+    /// [`Self::age_tap_observation_for_test`] lock. WEAK, so the seams never keep
     /// the taps and stats alive past [`Self::shutdown`].
     #[cfg(any(test, feature = "test-helpers"))]
-    provenance_state: std::sync::Weak<Mutex<DaemonState>>,
+    state_for_test: std::sync::Weak<Mutex<DaemonState>>,
 }
 
 impl RunningDaemon {
@@ -8192,23 +10052,10 @@ impl RunningDaemon {
         self.poll_injected_work_ns.store(nanos, Ordering::Relaxed);
     }
 
-    /// Make the `runs` verb's LOCAL arm take `nanos`, the only way
-    /// to observe that the two arms run CONCURRENTLY.
-    ///
-    /// Both real arms resist being made slow on demand: the local registry gather
-    /// takes iceoryx2's zero-publisher fast path on a desk running nothing (and
-    /// exits early the moment it has heard from every live writer), so it is
-    /// naturally near-instant, and a slow REMOTE arm alone cannot discriminate —
-    /// `max(0, D)` and `0 + D` are the same number. Only a slow LOCAL arm makes
-    /// the sum and the max differ, which is exactly the shape that crosses
-    /// `viz_client`'s 5 s reply deadline.
-    ///
-    /// CFG-GATED for the same reason as [`Self::inject_poll_work_for_test`]: it
-    /// sleeps a handler thread for a caller-supplied span, so it must not be
-    /// reachable from a crate that merely links this lib.
+    /// Park the local arm of a `runs` request before it reads the registry.
     #[cfg(any(test, feature = "test-helpers"))]
-    pub fn inject_runs_local_delay_for_test(&self, nanos: u64) {
-        self.runs_local_delay_ns.store(nanos, Ordering::Relaxed);
+    pub fn hold_local_runs_gather_for_test(&self) -> GatherHold {
+        self.local_runs_gate.hold()
     }
 
     /// Principle #3 observable: mirror-provenance gathers STARTED since this
@@ -8251,15 +10098,16 @@ impl RunningDaemon {
     /// CFG-GATED for the same reason as [`Self::inject_poll_work_for_test`]: it
     /// parks a handler thread for as long as the caller likes.
     #[cfg(any(test, feature = "test-helpers"))]
-    pub fn hold_provenance_gather_for_test(&self) -> ProvenanceGatherHold {
-        let already = self.provenance_gate.set_held(true);
-        assert!(
-            !already,
-            "one provenance hold at a time: dropping either of two would release both"
-        );
-        ProvenanceGatherHold {
-            gate: Arc::clone(&self.provenance_gate),
-        }
+    pub fn hold_provenance_gather_for_test(&self) -> GatherHold {
+        self.provenance_gate.hold()
+    }
+
+    /// Test seam: hold the poll loop right after it takes `pending_worker_swap`
+    /// and before it snapshots the walker, so a test can interleave a concurrent
+    /// seed deterministically.
+    #[cfg(any(test, feature = "test-helpers"))]
+    pub fn hold_poll_after_swap_take_for_test(&self) -> GatherHold {
+        self.poll_after_swap_gate.hold()
     }
 
     /// Move the stored mirror-provenance snapshot's gather stamp `by` into the
@@ -8270,11 +10118,43 @@ impl RunningDaemon {
     /// the monotonic clock cannot represent the earlier instant.
     #[cfg(any(test, feature = "test-helpers"))]
     pub fn age_provenance_snapshot_for_test(&self, by: Duration) -> bool {
-        let Some(state) = self.provenance_state.upgrade() else {
+        let Some(state) = self.state_for_test.upgrade() else {
             return false;
         };
         let mut st = state.lock().unwrap_or_else(|e| e.into_inner());
         st.mirror_provenance.age_by(by)
+    }
+
+    /// Move the monitor plane's clock origin `by` into the past, so every later
+    /// sample and read is dated `by` further along and each watched row reads as
+    /// first seen `by` earlier, without a sleep. The tap observations the samples
+    /// are built from stay on the real clock.
+    ///
+    /// Returns `false`, and changes nothing, when the daemon state is gone or the
+    /// monotonic clock cannot represent the earlier origin.
+    #[cfg(any(test, feature = "test-helpers"))]
+    pub fn skew_monitor_clock_for_test(&self, by: Duration) -> bool {
+        let Some(state) = self.state_for_test.upgrade() else {
+            return false;
+        };
+        let mut st = state.lock().unwrap_or_else(|e| e.into_inner());
+        st.monitors.skew_by(by)
+    }
+
+    /// Move `topic`'s tap observation `by` into the past (when it began, its last
+    /// frame arrival and its Hz window), so its liveness verdict and its rate read
+    /// `by` older without a sleep.
+    ///
+    /// Returns `false`, and changes nothing, when the daemon state is gone, the
+    /// topic has no observing stats entry, or the monotonic clock cannot represent
+    /// the earlier instants.
+    #[cfg(any(test, feature = "test-helpers"))]
+    pub fn age_tap_observation_for_test(&self, topic: &str, by: Duration) -> bool {
+        let Some(state) = self.state_for_test.upgrade() else {
+            return false;
+        };
+        let mut st = state.lock().unwrap_or_else(|e| e.into_inner());
+        st.stats.get_mut(topic).is_some_and(|stat| stat.age_by(by))
     }
 
     /// Fail the next `n` mirror-provenance gathers with
@@ -8311,6 +10191,20 @@ impl RunningDaemon {
     #[cfg(any(test, feature = "test-helpers"))]
     pub fn close_worker_control_for_test(&self) {
         self.worker_control.close();
+    }
+
+    /// Test seam: park the render worker until the guard drops, so a test can
+    /// fill its bounded queue deterministically.
+    #[cfg(any(test, feature = "test-helpers"))]
+    pub fn park_worker_for_test(&self) -> cerulion_viz::worker::BlockGuard {
+        self.worker_control.park_worker_for_test()
+    }
+
+    /// Test seam: queue one message the render worker discards. False when the
+    /// worker queue is full.
+    #[cfg(any(test, feature = "test-helpers"))]
+    pub fn try_enqueue_worker_noop_for_test(&self) -> bool {
+        self.worker_control.try_enqueue_noop_for_test()
     }
 
     /// How many controllers are subscribed to catalog-change events.
@@ -8351,11 +10245,13 @@ impl RunningDaemon {
         // worker-drop join would spin to its 6 s detach on every shutdown.
         self.worker_control.close();
         self.shutdown.store(true, Ordering::SeqCst);
-        // A test's provenance hold can outlive the requests it parked. Releasing it
-        // here, before the connection join below, means a hold still in scope
-        // cannot keep that join waiting.
         #[cfg(any(test, feature = "test-helpers"))]
-        self.provenance_gate.set_held(false);
+        {
+            self.provenance_gate.set_held(false);
+            #[cfg(any(test, feature = "test-helpers"))]
+            self.poll_after_swap_gate.set_held(false);
+            self.local_runs_gate.set_held(false);
+        }
         if let Some(h) = self.accept_handle.take() {
             let _ = h.join();
         }
@@ -8374,6 +10270,8 @@ impl RunningDaemon {
         for h in handles {
             let _ = h.join();
         }
+        // After the connections: no `activity` can start a follower now.
+        self.fires.close();
         // Drop the guard LAST → removes the socket + pidfile after the listener
         // thread is joined.
         self.guard.take();
@@ -8497,6 +10395,30 @@ pub fn start_on_socket(
     demand_plane: Arc<dyn DemandPlane>,
     event_source: Arc<dyn crate::events::CatalogEventSource>,
 ) -> io::Result<RunningDaemon> {
+    start_on_socket_with_viz_walker(
+        socket,
+        poll_interval,
+        manager,
+        worker,
+        VizWalker::with_recipe3_table(walker, Recipe3Table::default()),
+        rerun_url,
+        demand_plane,
+        event_source,
+    )
+}
+
+/// [`start_on_socket`] with a [`VizWalker`] (recipe 4 + viewer-local recipe 3 table).
+#[allow(clippy::too_many_arguments)]
+pub fn start_on_socket_with_viz_walker(
+    socket: ControlSocket,
+    poll_interval: Duration,
+    manager: Arc<TransportManager>,
+    worker: VizLogWorker,
+    walker: VizWalker,
+    rerun_url: Option<String>,
+    demand_plane: Arc<dyn DemandPlane>,
+    event_source: Arc<dyn crate::events::CatalogEventSource>,
+) -> io::Result<RunningDaemon> {
     let ControlSocket {
         listener,
         guard,
@@ -8515,7 +10437,9 @@ pub fn start_on_socket(
         state: Arc::new(Mutex::new(DaemonState::default())),
         manager,
         demand_plane,
+        fires: Arc::new(FireFollowers::new(FollowTiming::PRODUCTION)),
         walker: Arc::new(RwLock::new(Arc::new(walker))),
+        walker_gen: Arc::new(AtomicU64::new(1)),
         seed: Arc::new(Mutex::new(SeedState::default())),
         rebuild_lock: Arc::new(Mutex::new(())),
         counters,
@@ -8530,12 +10454,15 @@ pub fn start_on_socket(
         poll_sleepless_passes: Arc::new(AtomicU64::new(0)),
         poll_late_passes: Arc::new(AtomicU64::new(0)),
         poll_injected_work_ns: Arc::new(AtomicU64::new(0)),
-        runs_local_delay_ns: Arc::new(AtomicU64::new(0)),
+        #[cfg(any(test, feature = "test-helpers"))]
+        local_runs_gate: Arc::new(GatherGate::default()),
         provenance_gathers_started: Arc::new(AtomicU64::new(0)),
         provenance_gathers_discarded: Arc::new(AtomicU64::new(0)),
         provenance_gathers_failed: Arc::new(AtomicU64::new(0)),
         #[cfg(any(test, feature = "test-helpers"))]
-        provenance_gate: Arc::new(ProvenanceGate::default()),
+        provenance_gate: Arc::new(GatherGate::default()),
+        #[cfg(any(test, feature = "test-helpers"))]
+        poll_after_swap_gate: Arc::new(GatherGate::default()),
         #[cfg(any(test, feature = "test-helpers"))]
         provenance_gather_faults: Arc::new(AtomicU64::new(0)),
         poll_wake_waits: Arc::new(AtomicU64::new(0)),
@@ -8659,6 +10586,7 @@ pub fn start_on_socket(
         events_handle,
         demand_health_handle,
         events: Arc::clone(&ctx.events),
+        fires: Arc::clone(&ctx.fires),
         conn_loop_iterations: Arc::clone(&ctx.conn_loop_iterations),
         poll_period_ns: Arc::clone(&ctx.poll_period_ns),
         poll_iterations: Arc::clone(&ctx.poll_iterations),
@@ -8681,16 +10609,18 @@ pub fn start_on_socket(
         #[cfg(any(test, feature = "test-helpers"))]
         poll_injected_work_ns: Arc::clone(&ctx.poll_injected_work_ns),
         #[cfg(any(test, feature = "test-helpers"))]
-        runs_local_delay_ns: Arc::clone(&ctx.runs_local_delay_ns),
+        local_runs_gate: Arc::clone(&ctx.local_runs_gate),
         provenance_gathers_started: Arc::clone(&ctx.provenance_gathers_started),
         provenance_gathers_discarded: Arc::clone(&ctx.provenance_gathers_discarded),
         provenance_gathers_failed: Arc::clone(&ctx.provenance_gathers_failed),
         #[cfg(any(test, feature = "test-helpers"))]
         provenance_gate: Arc::clone(&ctx.provenance_gate),
         #[cfg(any(test, feature = "test-helpers"))]
+        poll_after_swap_gate: Arc::clone(&ctx.poll_after_swap_gate),
+        #[cfg(any(test, feature = "test-helpers"))]
         provenance_gather_faults: Arc::clone(&ctx.provenance_gather_faults),
         #[cfg(any(test, feature = "test-helpers"))]
-        provenance_state: Arc::downgrade(&ctx.state),
+        state_for_test: Arc::downgrade(&ctx.state),
         conns,
         worker_control,
         guard: Some(guard),
@@ -9151,8 +11081,10 @@ fn poll_loop(
         // retried next poll (loud-once debug on sustained retry), never dropped —
         // so the swap lands the moment the queue drains.
         let pending_swap = ctx.seed.lock().unwrap().pending_worker_swap.take();
+        let mut swap_deferred = false;
         if let Some(new_walker) = pending_swap {
-            if let Some(retained) = worker.try_swap_walker(new_walker) {
+            if let Some(retained) = worker.try_swap_viz_walker(new_walker) {
+                swap_deferred = true;
                 // Queue full (viewer wedged) — retain for the next iteration. Do
                 // NOT clobber a NEWER swap another attach queued meanwhile
                 // (`get_or_insert` keeps the newer, monotone-superset walker).
@@ -9172,10 +11104,12 @@ fn poll_loop(
                 swap_retry_latch.on_decoded();
             }
         }
+        #[cfg(any(test, feature = "test-helpers"))]
+        ctx.poll_after_swap_gate.pass();
         // Snapshot the resolution walker ONCE per poll (a read lock + Arc clone) so
         // the drain loop below sees a consistent schema set even if a seed swaps it
         // mid-poll.
-        let walker = ctx.walker_snapshot();
+        let (walker, walker_gen) = ctx.walker_snapshot_with_gen();
         // Did ANY attached topic transition resolved None→Some THIS poll?
         // A topic attached while momentarily silent resolves NO archetype, so the
         // dynamic default layout (auto_views:false) placed it in NO view. When its
@@ -9190,6 +11124,13 @@ fn poll_loop(
         // The topics this pass drained, for the demoter to
         // settle the PREVIOUS wait's fires against.
         let mut drained_topics: Vec<String> = Vec::new();
+        // A retained swap is still owed to the worker, and the worker may free a
+        // queue slot at any moment. Every tap is still drained, so arrivals,
+        // rate, sequence loss, liveness and sample rings keep counting, but this
+        // pass's render batches are dropped: a freed slot could otherwise take
+        // them ahead of the swap, and they would render against the old schema
+        // set (after a recipe-3 definition conflict, the old layout). The
+        // detached keys stay pending until a pass that sends them after the swap.
         let drained_any = {
             let mut st = ctx.state.lock().unwrap();
             let polled = st.taps.poll_detailed(POLL_MAX);
@@ -9220,12 +11161,11 @@ fn poll_loop(
             // The `sample` verb: drop any ring past its five-second deadline.
             st.samples.sweep(now);
             let mut input_frames = Vec::with_capacity(polled.len());
-            for p in polled {
-                // Feed this topic's ring, if a controller is sampling it. Before
-                // the frames move into the render batch below; with no ring this
-                // is one lookup.
-                st.samples.observe(&p.topic, &p.frames, now);
-                let stat = st.stats.entry(p.topic.clone()).or_default();
+            for mut p in polled {
+                // One reborrow of the guarded state, so this tap's stats entry and
+                // the sample rings can be borrowed side by side below.
+                let state = &mut *st;
+                let stat = state.stats.entry(p.topic.clone()).or_default();
                 // Bank the arrival against this tap's own observation.
                 // A tap that yields frames IS observing, so a stats entry the
                 // attach path somehow did not open (a topic re-entering the poll
@@ -9256,13 +11196,6 @@ fn poll_loop(
                 if let Some(header) = p.frames.last().and_then(|f| WireHeader::read_from_buf(f)) {
                     stat.observe_seq(header.sequence, p.frames.len() as u64, now, &p.topic);
                 }
-                // Resolve the schema ONCE, from the first decodable frame.
-                newly_resolved |= resolve_from_first_frame(
-                    stat,
-                    &walker,
-                    p.frames.first().map(Vec::as_slice),
-                    &p.topic,
-                );
                 // The vizd-drain stage: the frame's SHM residency ends
                 // here. `t_drain_ns` minus netd's `t_shm_ns` for the SAME wire
                 // sequence IS the netd→vizd gap (bounded below by this loop's poll
@@ -9287,6 +11220,23 @@ fn poll_loop(
                         }
                     }
                 }
+                // Everything above counts the frames AS DRAINED, so a tap whose
+                // recipe-3 frames are withheld still reports their arrival, rate,
+                // sequence loss and liveness. Everything below sees only the
+                // frames this tap may decode: withheld frames are never sampled,
+                // resolved or rendered.
+                if stat.recipe3_unverified {
+                    p.frames.retain(|f| decodes_via_recipe4(&walker, f));
+                }
+                // Feed this topic's ring, if a controller is sampling it. Before
+                // the frames move into the render batch below; with no ring this
+                // is one lookup.
+                state.samples.observe(&p.topic, &p.frames, now);
+                // Resolve the schema ONCE, from the first decodable frame.
+                let first_frame = p.frames.first().map(Vec::as_slice);
+                maybe_warn_local_recipe3(stat, &walker, first_frame, &p.topic);
+                newly_resolved |=
+                    resolve_from_first_frame(stat, &walker, walker_gen, first_frame, &p.topic);
                 input_frames.push(InputFrames {
                     name: p.route_key,
                     frames: p.frames,
@@ -9301,8 +11251,20 @@ fn poll_loop(
             // stale frames animate a new model bound to the reused route. The
             // detached keys ride the same message, in front of this pass's frames;
             // the ones a full queue refused are kept for the next pass.
-            let offered: Vec<String> = std::mem::take(&mut pending_detached).into_iter().collect();
-            pending_detached.extend(worker.try_enqueue_tick(input_frames, offered));
+            // Hold `ctx.seed` across the pending-swap check and the nonblocking
+            // `try_enqueue_tick` handoff (`ctx.seed` is a leaf lock, never held while
+            // acquiring `ctx.state` or `ctx.walker`). A concurrent seed therefore
+            // cannot queue `pending_worker_swap` between the check and the FIFO
+            // channel send.
+            let seed_guard = ctx.seed.lock().unwrap();
+            if swap_deferred || seed_guard.pending_worker_swap.is_some() {
+                worker.count_dropped_tick(&input_frames);
+            } else {
+                let offered: Vec<String> =
+                    std::mem::take(&mut pending_detached).into_iter().collect();
+                pending_detached.extend(worker.try_enqueue_tick(input_frames, offered));
+            }
+            drop(seed_guard);
             drained_any
         };
         // OUTSIDE the state lock (maybe_apply_default_layout re-locks `state` under
@@ -10701,10 +12663,9 @@ mod tests {
     /// rendered voxel tiles. A resolution that came FROM a frame is final.
     #[test]
     fn a_name_seeded_resolution_is_replaced_by_the_first_frames_content_verdict() {
-        use cerulion_viz::schema_registry::builtin_walker;
         use cerulion_viz::sink::ArchetypeKind;
 
-        let walker = builtin_walker();
+        let walker = VizWalker::builtin();
         let frame = voxel_delta_frame();
 
         // Exactly the remote attach seeding.
@@ -10725,7 +12686,7 @@ mod tests {
 
         // An empty pass leaves the seed alone (nothing to resolve from).
         assert!(!resolve_from_first_frame(
-            &mut stat, &walker, None, "/go2/map"
+            &mut stat, &walker, 1, None, "/go2/map"
         ));
         assert!(stat.archetype_from_name);
 
@@ -10734,6 +12695,7 @@ mod tests {
         assert!(resolve_from_first_frame(
             &mut stat,
             &walker,
+            1,
             Some(&frame),
             "/go2/map"
         ));
@@ -10747,10 +12709,12 @@ mod tests {
         assert!(!stat.archetype_from_name, "a frame's verdict is not a seed");
 
         // Final: a later frame (even one the build could not decode) is not
-        // consulted again, so the resolution cannot flap.
+        // consulted again while the walker generation is unchanged, so the
+        // resolution cannot flap.
         assert!(!resolve_from_first_frame(
             &mut stat,
             &walker,
+            1,
             Some(&[0u8; 4]),
             "/go2/map"
         ));
@@ -10766,6 +12730,7 @@ mod tests {
         assert!(resolve_from_first_frame(
             &mut fresh,
             &walker,
+            1,
             Some(&frame),
             "/go2/map"
         ));
@@ -10794,6 +12759,7 @@ mod tests {
         let hash = packaged.schema_hash();
         assert_ne!(hash, loose.schema_hash());
         let (walker, _) = FrameWalker::new(vec![packaged, loose]);
+        let walker = VizWalker::with_recipe3_table(walker, Recipe3Table::default());
 
         let mut frame = vec![0u8; WireHeader::SIZE];
         WireHeader {
@@ -10838,7 +12804,6 @@ mod tests {
         use cerulion_core::message::ShmMessage;
         use cerulion_core::shm_runtime::write_offset_entry;
         use cerulion_core::wire::WireHeader;
-        use cerulion_viz::schema_registry::builtin_walker;
 
         /// SPS + PPS + IDR, Annex-B framed — real bytes from the committed Go2
         /// capture (see `cerulion_viz/lib/cerulion_viz/tests/video_h264_test.rs`
@@ -10897,7 +12862,7 @@ mod tests {
             frame
         }
 
-        let walker = builtin_walker();
+        let walker = VizWalker::builtin();
 
         // The name table says Image with certainty; the CONTENT says video.
         let video = compressed_image_frame(b"h264", &go2_access_unit());
@@ -11143,6 +13108,83 @@ mod tests {
             src.contains("if *guard != LayoutMode::Auto {"),
             "the mode gate this guard exists for must still be in `maybe_apply_default_layout`"
         );
+    }
+
+    #[test]
+    fn the_activity_verb_dispatches_to_the_followers_and_refuses_a_stray_run_id() {
+        let _blueprint = WORKER_BLUEPRINT_LOCK.lock().unwrap();
+        use cerulion_core::clock::VirtualClock;
+        use cerulion_core::transport::TransportConfig;
+        use cerulion_viz::schema_registry::builtin_walker;
+        use cerulion_viz::sink::SinkState;
+
+        let manager = TransportManager::init_for_test(
+            TransportConfig {
+                node_name: "activity_dispatch".to_string(),
+                clock: Arc::new(VirtualClock::new()),
+                subscriber_buffer_size: 16,
+                network: Some(cerulion_core::transport::network::NetworkConfig::default()),
+            },
+            cerulion_core::testing::iceoryx_test_config(),
+        )
+        .unwrap();
+        let (rec, _) = rerun::RecordingStreamBuilder::new("activity-dispatch")
+            .memory()
+            .unwrap();
+        let worker = VizLogWorker::spawn(rec, builtin_walker(), SinkState::new()).unwrap();
+        let dir = std::env::temp_dir().join(format!("activity-dispatch-{}", std::process::id()));
+        std::fs::create_dir_all(&dir).unwrap();
+        let mut daemon = start_with_demand_plane(
+            dir.join("control.sock"),
+            Duration::from_millis(16),
+            manager,
+            worker,
+            builtin_walker(),
+            None,
+            Arc::new(SpyDemandPlane::default()),
+        )
+        .unwrap();
+        let ctx = &daemon.test_context;
+        let run = "0x5d1c00000000000000000000000f9e02";
+        let response = dispatch_line(
+            &format!(
+                r#"{{"id":7,"method":"activity","robot":"temi","run_id":"{run}","after":5119}}"#
+            ),
+            ctx,
+            0,
+        );
+        assert_eq!(
+            response.to_json_line(),
+            format!(
+                concat!(
+                    r#"{{"id":7,"ok":true,"activity":{{"robot":"temi","run_id":"{run}","#,
+                    r#""state":{{"kind":"degraded","reason":"{reason}"}},"next":5119,"lost":0,"#,
+                    r#""skipped":0,"window_ms":5000,"in_tick":[],"nodes":[],"fires":[]}}}}"#
+                ),
+                run = run,
+                reason = NO_FOLLOWER_PLANE
+            )
+        );
+        let Response::Error(refused) = dispatch_line(
+            r#"{"id":8,"method":"activity","robot":"temi","run_id":"0x2a"}"#,
+            ctx,
+            0,
+        ) else {
+            panic!("a non-canonical run id is refused")
+        };
+        assert_eq!(refused.id, Some(8));
+        assert!(refused.error.contains("canonical"), "{}", refused.error);
+        let Response::Error(refused) = dispatch_line(
+            &format!(r#"{{"id":9,"method":"activity","robot":"*","run_id":"{run}"}}"#),
+            ctx,
+            0,
+        ) else {
+            panic!("a wildcard robot is refused")
+        };
+        assert_eq!(refused.id, Some(9));
+        assert!(refused.error.contains("robot"), "{}", refused.error);
+        daemon.shutdown();
+        let _ = std::fs::remove_dir_all(&dir);
     }
 
     // Real workers write process-global blueprint state even without sensor frames.
@@ -13838,6 +15880,60 @@ mod tests {
         );
     }
 
+    /// `age_by` moves the start, the last arrival and the Hz window together, so one
+    /// read instant gives the verdict and the rate of an observation that much
+    /// older; an entry that is not observing, or an instant the clock cannot
+    /// represent, changes nothing.
+    #[test]
+    fn an_aged_tap_observation_reads_older_by_exactly_the_age() {
+        let base = Instant::now();
+        let mut stat = TopicStat::default();
+        stat.begin_observation(base);
+        stat.observe_frames(1, base);
+        observe_seq_gap_free(&mut stat, 100, base);
+        let arrival = base + Duration::from_secs(2);
+        stat.observe_frames(2, arrival);
+        observe_seq_gap_free(&mut stat, 200, arrival);
+        let read = arrival + Duration::from_millis(250);
+        let fresh = stat.liveness(read).expect("observing");
+        assert_eq!(
+            (fresh.last_frame_age_ms, fresh.observed_for_ms),
+            (Some(250), 2_250)
+        );
+        assert_eq!(fresh.state(), LivenessState::Streaming);
+        assert_eq!(stat.hz(read), Some(100.0 / 2.25), "100 frames over 2.25 s");
+
+        assert!(stat.age_by(Duration::from_millis(4_800)));
+        let aged = stat.liveness(read).expect("observing");
+        assert_eq!(
+            (aged.last_frame_age_ms, aged.observed_for_ms),
+            (Some(5_050), 7_050)
+        );
+        assert_eq!(aged.state(), LivenessState::Idle);
+        assert_eq!(aged.frames_observed, 3, "the frame count does not move");
+        assert_eq!(
+            stat.hz(read),
+            None,
+            "the newest Hz sample is 5.05 s old, past the streaming window"
+        );
+
+        assert!(
+            !stat.age_by(Duration::MAX),
+            "an instant before the clock's own start is refused"
+        );
+        assert_eq!(
+            stat.liveness(read).expect("observing"),
+            aged,
+            "a refused age moves nothing"
+        );
+        let mut not_observing = TopicStat::default();
+        assert!(
+            !not_observing.age_by(Duration::from_secs(1)),
+            "an entry that is not observing has nothing to age"
+        );
+        assert_eq!(not_observing.liveness(read), None);
+    }
+
     #[test]
     fn hz_resets_window_on_producer_sequence_reset() {
         // A producer RESTART resets its wire sequence to 0. A wrapping_sub in
@@ -14100,7 +16196,7 @@ mod tests {
     fn resolve_pinned_schema_arms_are_honest() {
         // Remote arm: pin the network-FREE half of schema resolution — the
         // decision `resolve_remote_type` makes before any fetch.
-        let walker = cerulion_viz::schema_registry::builtin_walker();
+        let walker = VizWalker::builtin();
 
         // Known builtin → Ok(Some((name, non-zero hash))) — the network-free fast
         // path (no fetch needed).
@@ -15162,9 +17258,97 @@ mod unknown_hash {
     use super::*;
     use cerulion_core::message::ShmMessage;
     use cerulion_core::wire::WireHeader;
-    use cerulion_viz::schema_registry::builtin_walker;
     use native_ros2_messages::geometry_msgs::Vector3;
     use tracing_test::traced_test;
+
+    #[traced_test]
+    #[test]
+    fn local_recipe3_warning_fires_once_for_custom_type_and_never_for_builtin_or_remote() {
+        let custom_doc = SchemaDoc {
+            qualified: "custom_msgs/StampedReading".to_string(),
+            encoding: cerulion_core::SchemaEncoding::Msg,
+            text: "std_msgs/Header header\nfloat64 value\n".to_string(),
+            deps: vec!["std_msgs/Header".to_string()],
+        };
+        let walker = VizWalker::with_store_and_docs(&[], &[custom_doc]);
+        let custom_r3 = walker
+            .recipe3_hash_for("custom_msgs/StampedReading")
+            .expect("custom r3 hash");
+        let custom_r4 = walker
+            .schema_hash_for("custom_msgs/StampedReading")
+            .expect("custom r4 hash");
+        assert_ne!(custom_r3, custom_r4);
+
+        let imu_r3 = walker
+            .recipe3_hash_for("sensor_msgs/Imu")
+            .expect("imu r3 hash");
+
+        // 1. Local built-in-only recipe-3 topic must NOT log the warning.
+        let mut builtin_stat = TopicStat::default();
+        let imu_frame = vector3_frame(imu_r3);
+        maybe_warn_local_recipe3(&mut builtin_stat, &walker, Some(&imu_frame), "/imu");
+        assert!(!builtin_stat.local_recipe3_warned);
+        assert!(!logs_contain("comes from Cerulion 2.1.0 or earlier"));
+
+        // 2. Remote custom recipe-3 topic must NOT log the same-computer warning.
+        let mut remote_stat = TopicStat {
+            origin_robot: Some("bot210".to_string()),
+            ..Default::default()
+        };
+        let custom_r3_frame = vector3_frame(custom_r3);
+        maybe_warn_local_recipe3(
+            &mut remote_stat,
+            &walker,
+            Some(&custom_r3_frame),
+            "/remote_c",
+        );
+        assert!(!remote_stat.local_recipe3_warned);
+        assert!(!logs_contain("comes from Cerulion 2.1.0 or earlier"));
+
+        // 3. Local recipe-4 custom topic must NOT log the warning.
+        let mut r4_stat = TopicStat::default();
+        let custom_r4_frame = vector3_frame(custom_r4);
+        maybe_warn_local_recipe3(&mut r4_stat, &walker, Some(&custom_r4_frame), "/local_r4");
+        assert!(!r4_stat.local_recipe3_warned);
+        assert!(!logs_contain("comes from Cerulion 2.1.0 or earlier"));
+
+        // 4. Local recipe-3 custom topic logs the exact warning ONCE across multiple frames.
+        let mut local_stat = TopicStat::default();
+        maybe_warn_local_recipe3(&mut local_stat, &walker, Some(&custom_r3_frame), "/custom");
+        assert!(local_stat.local_recipe3_warned);
+        let expected = "this topic comes from Cerulion 2.1.0 or earlier. If the publisher and \
+                        this computer define a type inside its message type differently, the \
+                        values shown can be wrong. Update the publisher to Cerulion 2.2.0 or later.";
+        assert!(logs_contain(expected));
+        // The line must still say which topic and which type it is about.
+        logs_assert(|lines: &[&str]| {
+            let line = lines
+                .iter()
+                .find(|l| l.contains(expected))
+                .ok_or("the warning was not logged")?;
+            for field in ["topic=/custom", "schema=custom_msgs/StampedReading"] {
+                if !line.contains(field) {
+                    return Err(format!("expected `{field}` in: {line}"));
+                }
+            }
+            Ok(())
+        });
+        // Second and third frames must not emit a duplicate warning.
+        logs_assert(|lines: &[&str]| {
+            let before = lines.iter().filter(|l| l.contains(expected)).count();
+            assert_eq!(before, 1, "expected exactly 1 warning after first frame");
+            Ok(())
+        });
+        maybe_warn_local_recipe3(&mut local_stat, &walker, Some(&custom_r3_frame), "/custom");
+        maybe_warn_local_recipe3(&mut local_stat, &walker, Some(&custom_r3_frame), "/custom");
+        logs_assert(|lines: &[&str]| {
+            let after = lines.iter().filter(|l| l.contains(expected)).count();
+            if after != 1 {
+                return Err(format!("expected warning once per topic, got {after}"));
+            }
+            Ok(())
+        });
+    }
 
     /// A real `geometry_msgs/Vector3` wire frame stamped with a caller-chosen
     /// `schema_hash`. A FOREIGN hash over real Vector3 bytes is exactly the
@@ -15198,7 +17382,7 @@ mod unknown_hash {
     /// BOTH hashes, and the remedy is to rebuild the stale side.
     #[test]
     fn a_known_name_at_a_foreign_hash_is_reported_as_a_version_skew() {
-        let walker = builtin_walker();
+        let walker = VizWalker::builtin();
         let local = <Vector3 as ShmMessage>::SCHEMA_HASH;
         let foreign = local ^ 0xFFFF_0000;
         let err = resolve_from_frame(
@@ -15233,7 +17417,7 @@ mod unknown_hash {
     /// cannot help.
     #[test]
     fn a_type_this_build_never_compiled_is_reported_as_not_compiled() {
-        let walker = builtin_walker();
+        let walker = VizWalker::builtin();
         let err = resolve_from_frame(&walker, &vector3_frame(0xDEAD_BEEF), Some("robot_msgs/Odd"))
             .expect_err("an unknown type cannot resolve");
         let ResolveFailure::UnknownHash(diagnosis) = err else {
@@ -15258,7 +17442,7 @@ mod unknown_hash {
     /// name for a desk-owned topic).
     #[test]
     fn an_unnamed_topic_reports_the_hash_and_claims_no_schema() {
-        let walker = builtin_walker();
+        let walker = VizWalker::builtin();
         let err = resolve_from_frame(&walker, &vector3_frame(0xDEAD_BEEF), None)
             .expect_err("an unknown hash cannot resolve");
         let ResolveFailure::UnknownHash(diagnosis) = err else {
@@ -15276,7 +17460,7 @@ mod unknown_hash {
     /// "corrupt frame" would reach the client as the same blank row.
     #[test]
     fn the_failure_shapes_are_distinguished_not_collapsed() {
-        let walker = builtin_walker();
+        let walker = VizWalker::builtin();
         // Not a frame at all.
         assert_eq!(
             resolve_from_frame(&walker, &[0u8; 4], None).err(),
@@ -15310,7 +17494,7 @@ mod unknown_hash {
     #[traced_test]
     #[test]
     fn a_regime_sets_the_served_verdict_then_a_resolution_clears_it() {
-        let walker = builtin_walker();
+        let walker = VizWalker::builtin();
         let local = <Vector3 as ShmMessage>::SCHEMA_HASH;
         let skewed = resolve_from_frame(
             &walker,

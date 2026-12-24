@@ -153,6 +153,12 @@ impl cerulion_ops_proto::ErrorKind for CerudError {
     }
 }
 
+impl From<crate::lease::LeaseViolation> for CerudError {
+    fn from(err: crate::lease::LeaseViolation) -> Self {
+        CerudError::Lease(err.to_string())
+    }
+}
+
 /// Variant-for-variant conversion from the protocol crate's error: each
 /// [`cerulion_ops_proto::OpsProtoError`] variant maps onto the `CerudError`
 /// variant of the same name, carrying the same fields.

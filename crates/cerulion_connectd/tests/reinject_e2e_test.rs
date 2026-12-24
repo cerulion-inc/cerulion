@@ -1620,6 +1620,9 @@ fn epoch_cache_artifact(n: u64) -> String {
             version: FORMAT_VERSION,
             robot: RobotId([5; 32]),
             epoch: n,
+            min_robot_epoch: 0,
+            pruned_before_ns: 0,
+            device_pruned_before_ns: 0,
             revoked_accounts: vec![],
             revoked_devices: vec![PublicKey(PROBE_DEVICE_KEY)],
             issued_at_ns: 6,
@@ -1666,6 +1669,9 @@ fn big_epoch_cache_artifact(n: u64, extra_revoked: usize) -> String {
             version: FORMAT_VERSION,
             robot: RobotId([5; 32]),
             epoch: n,
+            min_robot_epoch: 0,
+            pruned_before_ns: 0,
+            device_pruned_before_ns: 0,
             revoked_accounts: (0..extra_revoked)
                 .map(|i| AccountId([(i % 251) as u8; 32]))
                 .collect(),

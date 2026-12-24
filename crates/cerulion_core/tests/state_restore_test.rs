@@ -33,13 +33,14 @@
 
 use cerulion_core::state::{CerulionState, SkipCause, StateCursor, VecSink};
 use cerulion_core::state_restore::{
-    capture_anchor_blob, capture_anchor_blob_with_framework, classify_shape, enforce_strict_state,
-    plan_backlog_admission, plan_restore, refuse_lossy_reexecuted_topics, seed_publisher_sequence,
-    AnchorBlob, AnchorFact, AnchorOutcome, BacklogClaim, InputServiceCursor, NodeAnchorProblem,
+    capture_anchor_blob, capture_anchor_blob_with_framework, check_first_frame_covers_resume,
+    classify_shape, enforce_strict_state, plan_backlog_admission, plan_restore,
+    refuse_lossy_reexecuted_topics, seed_publisher_sequence, wire_sequence_precedes, AnchorBlob,
+    AnchorFact, AnchorOutcome, BacklogClaim, InputServiceCursor, NodeAnchorProblem,
     NodeFrameworkState, RestorePlan, RestoreRefusal, RestoreRequest, SeedEvidence, SeedRung,
-    TopicFrameCount, TopicLoss, TopicWriters, ANCHOR_BLOB_HEADER_SIZE, ANCHOR_BLOB_MAGIC,
-    ANCHOR_BLOB_MAGIC_V2, ANCHOR_BLOB_V2_HEADER_SIZE, FRAMEWORK_SECTION_MIN_READABLE,
-    FRAMEWORK_SECTION_WRITE_VERSION, NODE_FLAG_STOPPED,
+    StoppedAtAnchor, TopicFrameCount, TopicLoss, TopicWriters, ANCHOR_BLOB_HEADER_SIZE,
+    ANCHOR_BLOB_MAGIC, ANCHOR_BLOB_MAGIC_V2, ANCHOR_BLOB_V2_HEADER_SIZE,
+    FRAMEWORK_SECTION_MIN_READABLE, FRAMEWORK_SECTION_WRITE_VERSION, NODE_FLAG_STOPPED,
 };
 
 // ---------------------------------------------------------------------------
@@ -618,6 +619,66 @@ fn a_stopped_section_round_trips_exactly() {
     let mut again = VecSink::new();
     read.encode(&mut again).expect("fits");
     assert_eq!(again.into_inner(), only);
+}
+
+#[test]
+fn a_stopped_section_states_an_unconsumed_arrival_exactly_when_its_pending_count_is_above_zero() {
+    // `(stopped, pending_data_count)` to what a stop restore is handed: no
+    // value for a running node whatever its count, and for a stopped node
+    // `unconsumed_arrival` is the count read as `> 0`.
+    for (stopped, pending, expected) in [
+        (false, 0u64, None),
+        (false, 1, None),
+        (true, 0, Some(false)),
+        (true, 1, Some(true)),
+        (true, 2, Some(true)),
+        (true, 64, Some(true)),
+        (true, u64::MAX, Some(true)),
+    ] {
+        let section = NodeFrameworkState {
+            stopped,
+            pending_data_count: pending,
+            ..Default::default()
+        };
+        assert_eq!(
+            StoppedAtAnchor::from_section(&section).map(|stop| stop.unconsumed_arrival),
+            expected,
+            "stopped {stopped}, pending {pending}"
+        );
+    }
+
+    // Read off a section's bytes: the stopped FIFO consumer's 55 bytes (served
+    // sequence 7 on `inp`) with one pending arrival in bytes 13 to 20, after
+    // the version word, the next-fire flag and the next-fire instant.
+    let mut bytes = Vec::new();
+    bytes.extend_from_slice(&[0x05, 0x00, 0x00, 0x00]); // version 5
+    bytes.push(0x00); // no next fire
+    bytes.extend_from_slice(&[0x00; 8]);
+    bytes.extend_from_slice(&[0x01, 0, 0, 0, 0, 0, 0, 0]); // one pending arrival
+    bytes.extend_from_slice(&[0x00, 0x00, 0x00, 0x00]); // no sync heads
+    bytes.extend_from_slice(&[0x01, 0x00, 0x00, 0x00]); // one service cursor
+    bytes.extend_from_slice(&[0x03, 0x00, 0x00, 0x00]); // name length 3
+    bytes.extend_from_slice(b"inp");
+    bytes.push(0x01); // served
+    bytes.extend_from_slice(&[0x07, 0x00, 0x00, 0x00]); // sequence 7
+    bytes.extend_from_slice(&[0x00, 0x00, 0x00, 0x00]); // empty high-water table
+    bytes.push(0x00); // no epoch floor
+    bytes.extend_from_slice(&[0x00; 8]);
+    bytes.push(0x01); // flags: stopped
+    assert_eq!(bytes.len(), 55);
+    let read = NodeFrameworkState::decode("sink", &bytes).expect("well-formed");
+    assert_eq!(read.pending_data_count, 1);
+    assert_eq!(
+        StoppedAtAnchor::from_section(&read),
+        Some(StoppedAtAnchor {
+            unconsumed_arrival: true
+        })
+    );
+    // The same bytes with the flags byte cleared state a running node.
+    let mut running = bytes.clone();
+    *running.last_mut().expect("the flags byte") = 0x00;
+    let read = NodeFrameworkState::decode("sink", &running).expect("well-formed");
+    assert_eq!(StoppedAtAnchor::from_section(&read), None);
 }
 
 #[test]
@@ -2031,6 +2092,189 @@ fn the_seed_wraps_with_the_wire_counter_rather_than_saturating() {
     )
     .expect("rung iii");
     assert_eq!(wrapped_commit.seed, 0);
+}
+
+#[test]
+fn wire_sequence_precedes_handles_wrap_and_half_range_boundaries() {
+    // Ordinary ordering.
+    assert!(wire_sequence_precedes(1, 3));
+    assert!(!wire_sequence_precedes(3, 3));
+    assert!(!wire_sequence_precedes(4, 3));
+
+    // Across u32::MAX -> 0 wrap.
+    assert!(wire_sequence_precedes(u32::MAX - 2, u32::MAX - 1));
+    assert!(wire_sequence_precedes(u32::MAX, 0));
+    assert!(wire_sequence_precedes(u32::MAX - 1, 1));
+    assert!(!wire_sequence_precedes(0, u32::MAX - 1));
+    assert!(!wire_sequence_precedes(1, u32::MAX - 1));
+
+    // Half-range boundary: distance 2^31 - 1 precedes; distance 2^31 does not.
+    assert!(wire_sequence_precedes(0, i32::MAX as u32));
+    assert!(!wire_sequence_precedes(0, 1u32 << 31));
+}
+
+#[test]
+fn late_first_frame_after_observed_read_is_refused_by_name() {
+    let err = check_first_frame_covers_resume(
+        "/ticker/out",
+        TopicWriters::SingleWriter,
+        1,
+        Some((1, 1)),
+        Some(3),
+        false,
+    )
+    .expect_err("frames starting after an observed read must be refused");
+    assert_eq!(
+        err,
+        RestoreRefusal::FramesBeginAfterResume {
+            topic: "/ticker/out".to_string(),
+            resume_step: 1,
+            observed_step: 1,
+            missing_sequence: 1,
+            first_recorded_sequence: 3,
+        }
+    );
+    let text = err.to_string();
+    for needle in [
+        "/ticker/out",
+        "resume step 1",
+        "sequence 1",
+        "step 1",
+        "sequence 3",
+        "CERULION_FLASHBACK_WINDOW_MS",
+        "cerulion graph run --record",
+    ] {
+        assert!(text.contains(needle), "missing '{needle}' in: {text}");
+    }
+}
+
+#[test]
+fn observed_read_at_or_after_first_held_frame_is_admitted() {
+    check_first_frame_covers_resume(
+        "/slow/out",
+        TopicWriters::SingleWriter,
+        1,
+        Some((5, 1)),
+        Some(1),
+        false,
+    )
+    .expect("first frame matching earliest observed read is sound for rung (ii)");
+    check_first_frame_covers_resume(
+        "/slow/out",
+        TopicWriters::SingleWriter,
+        1,
+        Some((6, 2)),
+        Some(1),
+        false,
+    )
+    .expect("observed read after first held frame is sound for rung (ii)");
+}
+
+#[test]
+fn frame_at_or_before_resume_admits_regardless_of_observed_reads() {
+    check_first_frame_covers_resume(
+        "/ticker/out",
+        TopicWriters::SingleWriter,
+        1,
+        Some((1, 0)),
+        Some(3),
+        true,
+    )
+    .expect("pre-anchor or in-band frame covers resume");
+}
+
+#[test]
+fn multi_publisher_defers_to_seed_ladder_refusal() {
+    check_first_frame_covers_resume(
+        "/tf",
+        TopicWriters::MultiPublisher,
+        1,
+        Some((1, 1)),
+        Some(3),
+        false,
+    )
+    .expect("multi-publisher defers to seed_publisher_sequence");
+}
+
+#[test]
+fn missing_read_evidence_or_missing_frame_defers_to_seed_ladder() {
+    check_first_frame_covers_resume(
+        "/sparse/out",
+        TopicWriters::SingleWriter,
+        1,
+        None,
+        Some(3),
+        false,
+    )
+    .expect("no read evidence proving an earlier commit defers");
+    check_first_frame_covers_resume(
+        "/silent/out",
+        TopicWriters::SingleWriter,
+        1,
+        Some((1, 1)),
+        None,
+        false,
+    )
+    .expect("no recorded frame defers to SequenceSeedUnavailable");
+}
+
+#[test]
+fn late_frame_across_u32_wrap_uses_wrap_aware_comparison() {
+    // Held frames begin at sequence 1 after wrapping past u32::MAX; trace read
+    // sequence u32::MAX at step 2 -> refused.
+    let err = check_first_frame_covers_resume(
+        "/wrapped/out",
+        TopicWriters::SingleWriter,
+        1,
+        Some((2, u32::MAX)),
+        Some(1),
+        false,
+    )
+    .expect_err("u32::MAX precedes 1 across wrap");
+    assert_eq!(
+        err,
+        RestoreRefusal::FramesBeginAfterResume {
+            topic: "/wrapped/out".to_string(),
+            resume_step: 1,
+            observed_step: 2,
+            missing_sequence: u32::MAX,
+            first_recorded_sequence: 1,
+        }
+    );
+
+    // Held frames begin at u32::MAX - 1; trace reads 0 (after the wrap) ->
+    // admitted, not refused.
+    check_first_frame_covers_resume(
+        "/wrapped/out",
+        TopicWriters::SingleWriter,
+        1,
+        Some((3, 0)),
+        Some(u32::MAX - 1),
+        false,
+    )
+    .expect("sequence 0 follows u32::MAX - 1 across wrap");
+}
+
+#[test]
+fn first_frame_check_is_deterministic() {
+    let a = check_first_frame_covers_resume(
+        "/ticker/out",
+        TopicWriters::SingleWriter,
+        1,
+        Some((1, 1)),
+        Some(3),
+        false,
+    );
+    let b = check_first_frame_covers_resume(
+        "/ticker/out",
+        TopicWriters::SingleWriter,
+        1,
+        Some((1, 1)),
+        Some(3),
+        false,
+    );
+    assert_eq!(a, b);
+    assert_eq!(a.unwrap_err().to_string(), b.unwrap_err().to_string());
 }
 
 // ===========================================================================

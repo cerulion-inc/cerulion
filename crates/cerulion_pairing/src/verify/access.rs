@@ -68,19 +68,26 @@ pub struct AccessRow {
     /// The row's finite access expiry (Unix ns), if any; `None` does not lapse.
     /// [`crate::verify::TrustStore::is_allowed`] denies the row once
     /// `now_ns >= expires_at_ns`, offline, without an explicit revoke. An
-    /// owner-signed-grant row ([`PairingSource::OwnerSignedGrant`]) carries the
-    /// grant's finite `not_after_ns`; a [`PairingSource::CertificatePresentation`] row
-    /// carries the owner row's expiry; `Claim`, `OwnerGrant`, `StrongChain` and
-    /// `CodePaired` rows carry `None`. A [`PrincipalKind::Cloud`] row written from
-    /// a certificate (`StrongChain`, `OwnerSignedGrant` or
-    /// `CertificatePresentation`) carries instead the earlier of that value and
-    /// the certificate's `not_after`, and a later accepted presentation from that
-    /// device rewrites it. A `not_after` of `u64::MAX` (unbounded) adds no expiry.
+    /// owner-signed-grant row ([`PairingSource::OwnerSignedGrant`]) and a non-owner
+    /// [`PairingSource::StrongChain`] row carry the grant's finite `not_after_ns`;
+    /// a [`PairingSource::CertificatePresentation`] row carries the owner row's
+    /// expiry; `Claim`, `OwnerGrant`, owner `StrongChain`, and `CodePaired` rows
+    /// carry `None`. A [`PrincipalKind::Cloud`] row written from a certificate
+    /// (`StrongChain`, `OwnerSignedGrant` or `CertificatePresentation`) carries
+    /// instead the earlier of that value and the certificate's `not_after`, and a
+    /// later accepted presentation from that device rewrites it. A `not_after` of
+    /// `u64::MAX` (unbounded) adds no expiry.
     pub expires_at_ns: Option<u64>,
     /// Whether the owner revoked the row's account ([`crate::verify::TrustStore::owner_revoke`]);
     /// only [`crate::verify::TrustStore::owner_readmit`] clears it. Epoch revocation
     /// is held in the store's revocation sets, not here.
     pub revoked: bool,
+    /// Issuance timestamp (Unix ns) of the grant that established this row, if any.
+    /// Checked against the account-revocation prune watermark on epoch apply.
+    pub grant_issued_at_ns: Option<u64>,
+    /// Issuance timestamp (Unix ns) of the device certificate that established this
+    /// row, if any. Checked against the device-revocation prune watermark on epoch apply.
+    pub device_cert_issued_at_ns: Option<u64>,
 }
 
 /// Ownership: robots ship unclaimed; the first physical-possession pairing writes

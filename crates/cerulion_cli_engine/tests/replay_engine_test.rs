@@ -51,7 +51,8 @@ use cerulion_core::trace_ring::{
     pack_read_outcome_meta, read_site_role, unpack_read_outcome_meta, unpack_read_outcome_popped,
     TraceRingRecord, READ_OUTCOME_DRAINED_BATCH, READ_OUTCOME_HELD, READ_OUTCOME_NONE,
     READ_OUTCOME_NO_FRAME, READ_OUTCOME_ROLE_MASK, READ_OUTCOME_ROLE_SHIFT, READ_OUTCOME_SERVED,
-    RECORD_TYPE_FIRE, RECORD_TYPE_READ_OUTCOME, RECORD_TYPE_STEP_BOUNDARY,
+    READ_OUTCOME_TAKEN, RECORD_TYPE_FIRE, RECORD_TYPE_NODE_STOP, RECORD_TYPE_READ_OUTCOME,
+    RECORD_TYPE_STEP_BOUNDARY, STEP_BOUNDARY_FLAG_RUNS_REOPENED,
 };
 use cerulion_core::wire::WireHeader;
 use indexmap::IndexMap;
@@ -783,6 +784,13 @@ struct Recording {
     /// them into a manifest's `read_log_capacities`: `{node: [[input_idx, role
     /// byte, capacity], ...]}`.
     stage_rows: serde_json::Value,
+    /// Each node's inputs with the backpressure and depth the reference run
+    /// read them with, the `node_inputs` key the production recorder writes
+    /// into `recorder.json`. Every bag written from the recording with a
+    /// `recorder.json` carries it unless that document already does; `None`
+    /// writes a document without it, the shape a recording made before the key
+    /// takes.
+    node_inputs: Option<serde_json::Value>,
 }
 
 /// One external-topic driver for the reference run: the absolute topic + the
@@ -891,13 +899,30 @@ fn record_uniform_with_read_log(
     externals: &[ExternalDrive],
     steps: usize,
 ) -> Recording {
-    record_reference_impl(
+    record_uniform_with_read_log_at(graph_yaml, make_factories, externals, steps, &[])
+}
+
+/// [`record_uniform_with_read_log`] whose run reopens every read stage's
+/// writer runs after each step in `window_heads` and flags the boundary after
+/// it, as a recorder with a checkpoint due at each of those steps does.
+fn record_uniform_with_read_log_at(
+    graph_yaml: &str,
+    make_factories: impl Fn() -> IndexMap<String, Box<dyn NodeEntry>>,
+    externals: &[ExternalDrive],
+    steps: usize,
+    window_heads: &[u64],
+) -> Recording {
+    record_reference_impl_fed(
         graph_yaml,
         make_factories,
         externals,
         &vec![DELTA_MS; steps],
         16,
         true,
+        None,
+        &[],
+        window_heads,
+        None,
     )
 }
 
@@ -920,6 +945,8 @@ fn record_uniform_with_read_log_and_feed(
         true,
         Some(feed),
         &[],
+        &[],
+        None,
     )
 }
 
@@ -929,6 +956,48 @@ fn record_uniform_with_read_log_and_feed(
 struct InStepFeed {
     topic: &'static str,
     slot: &'static std::sync::Mutex<Option<cerulion_core::transport::publisher::CerulionPublisher>>,
+}
+
+/// The read-log staging a reference run arms with instead of the derived one,
+/// as a recorder whose binary derived other rims armed it: `rims` names
+/// `(node, input index, stage role, rim)` stages armed through the replay's own
+/// adoption seam, `GraphRuntime::enable_read_outcome_memory_sink_with_recorded_capacities`,
+/// so the run's stage rows, and the bag written from them, state those rims and a
+/// replay adopts them. `reopens` names the nodes a window head reopens: a rank whose
+/// recorder failed to open its arm reopens none of its own.
+struct ReferenceStaging {
+    rims: Vec<(
+        &'static str,
+        u16,
+        cerulion_core::read_outcome::ReadStageRole,
+        u32,
+    )>,
+    reopens: fn(&str) -> bool,
+}
+
+impl ReferenceStaging {
+    /// The rims keyed as the adoption seam reads them.
+    fn rims(
+        &self,
+    ) -> std::collections::HashMap<
+        cerulion_core::read_outcome::StageKey,
+        cerulion_core::read_outcome::AdoptedRim,
+    > {
+        self.rims
+            .iter()
+            .map(|&(node, input_idx, role, rim)| {
+                (
+                    cerulion_core::read_outcome::StageKey {
+                        node: node.to_string(),
+                        input_idx,
+                        role,
+                    },
+                    cerulion_core::read_outcome::AdoptedRim::from_recorded(rim)
+                        .expect("the rim is inside the staging window"),
+                )
+            })
+            .collect()
+    }
 }
 
 /// [`record_reference`] with an explicit reference-transport subscriber
@@ -973,13 +1042,20 @@ fn record_reference_impl(
         read_log,
         None,
         &[],
+        &[],
+        None,
     )
 }
 
 /// [`record_reference_impl`] with `in_step_feed`, which parks one drive's
-/// publisher where a node can reach it ([`InStepFeed`]), and `drivers`, the
+/// publisher where a node can reach it ([`InStepFeed`]), `drivers`, the
 /// `external` nodes the run fires before every step, as their device's wake
-/// does live.
+/// does live, and `window_heads`, the steps a checkpoint is due at: after each
+/// of them the run reopens every read stage's writer runs through the
+/// production `GraphRuntime::reopen_writer_runs_where`, as the live step does,
+/// and the next step's boundary record carries
+/// `STEP_BOUNDARY_FLAG_RUNS_REOPENED`. `staging`, when given, arms the named
+/// stages at its rims and reopens only the nodes it accepts ([`ReferenceStaging`]).
 // Every argument is one independent knob of the reference run.
 #[allow(clippy::too_many_arguments)]
 fn record_reference_impl_fed(
@@ -991,9 +1067,21 @@ fn record_reference_impl_fed(
     read_log: bool,
     in_step_feed: Option<&InStepFeed>,
     drivers: &[&str],
+    window_heads: &[u64],
+    staging: Option<&ReferenceStaging>,
 ) -> Recording {
     let config = cerulion_core::graph::parse_graph(graph_yaml).expect("reference graph parses");
     let node_ids: Vec<String> = config.nodes.iter().map(|n| n.id.clone()).collect();
+    let node_inputs = {
+        let infos: IndexMap<String, cerulion_core::graph::NodeInfo> = make_factories()
+            .iter()
+            .map(|(id, entry)| (id.clone(), entry.info().expect("a fixture's info reads")))
+            .collect();
+        Some(
+            serde_json::to_value(replay_engine::node_input_queues(&config, &infos))
+                .expect("the input queues render"),
+        )
+    };
 
     let clock = Arc::new(VirtualClock::new());
     let mut runtime = GraphRuntime::build_for_test(
@@ -1008,7 +1096,18 @@ fn record_reference_impl_fed(
         // SAME in-memory merge sink the replay engine collects with —
         // record-only, so the frames/fires stay byte-identical to a
         // read-log-less reference run.
-        runtime.enable_read_outcome_memory_sink();
+        match staging {
+            None => runtime.enable_read_outcome_memory_sink(),
+            Some(staging) => {
+                let rims = staging.rims();
+                let keys = runtime.read_outcome_stage_keys();
+                assert!(
+                    rims.keys().all(|k| keys.contains(k)),
+                    "every stage the staging names is wired: {rims:?} against {keys:?}"
+                );
+                runtime.enable_read_outcome_memory_sink_with_recorded_capacities(&rims);
+            }
+        }
     }
     let mgr = runtime
         .test_transport()
@@ -1064,6 +1163,9 @@ fn record_reference_impl_fed(
     // The truthful per-step backlog (see `Recording::pending_after`).
     let mut pending_after: std::collections::BTreeMap<String, Vec<u64>> =
         node_ids.iter().map(|id| (id.clone(), Vec::new())).collect();
+    // Whether the previous step was a window head's due step, so this step's
+    // boundary carries the reopen flag.
+    let mut reopened_before = false;
     for (step, delta_ms) in deltas_ms.iter().enumerate() {
         // Publish this step's external frames BEFORE stepping (stamped at the
         // pre-step gating clock), so the graph drains them at the step start.
@@ -1098,8 +1200,19 @@ fn record_reference_impl_fed(
         }
         runtime.step(Duration::from_millis(*delta_ms));
         // The per-step STEP_BOUNDARY record: the step's ADVANCED clock (what
-        // every same-step publish stamped into its wire timestamp).
-        boundaries.push(boundary_rec(step as u64, clock.now_ns()));
+        // every same-step publish stamped into its wire timestamp), flagged
+        // when the step before it was a due step.
+        let mut boundary = boundary_rec(step as u64, clock.now_ns());
+        if reopened_before {
+            boundary.global_level = STEP_BOUNDARY_FLAG_RUNS_REOPENED;
+        }
+        boundaries.push(boundary);
+        // A due step's end: every stage was drained by its level's merge, so
+        // the reopen lands where the live step's does, before the next step.
+        reopened_before = window_heads.contains(&(step as u64));
+        if reopened_before {
+            runtime.reopen_writer_runs_where(|node| staging.is_none_or(|s| (s.reopens)(node)));
+        }
         // Read the scheduler's own count at the boundary, which is
         // exactly where `capture_framework_state` reads it in production.
         for id in &node_ids {
@@ -1197,6 +1310,22 @@ fn record_reference_impl_fed(
     if let Some(feed) = in_step_feed {
         feed.slot.lock().expect("feed slot").take();
     }
+    // The boundary after each window head's due step, and no other, carries
+    // the reopen flag.
+    let flagged: Vec<u64> = boundaries
+        .iter()
+        .filter(|r| r.global_level == STEP_BOUNDARY_FLAG_RUNS_REOPENED)
+        .map(|r| r.step)
+        .collect();
+    let owed: Vec<u64> = window_heads
+        .iter()
+        .map(|h| h + 1)
+        .filter(|s| *s < deltas_ms.len() as u64)
+        .collect();
+    assert_eq!(
+        flagged, owed,
+        "the boundary after each window head carries the reopen flag"
+    );
     let stage_rows = {
         let mut map = serde_json::Map::new();
         for id in &node_ids {
@@ -1222,6 +1351,7 @@ fn record_reference_impl_fed(
         pending_after,
         publisher_ids,
         stage_rows,
+        node_inputs,
     }
 }
 
@@ -1250,19 +1380,30 @@ fn drain_all(
 
 /// Convert the runtime's [`cerulion_core::scheduler::TraceEntry`]s into the
 /// bag's 40-byte [`TraceRingRecord`] wire form (FIRE records; `node_idx` indexes
-/// the manifest's `node_ids` table).
+/// the manifest's `node_ids` table). A fire that stopped its node is followed
+/// by its NODE-STOP record, built by the production constructor the recording
+/// ring's push calls, so a crafted bag carries the stops the reference run made.
 fn trace_to_records(
     trace: &[cerulion_core::scheduler::TraceEntry],
     node_ids: &[String],
 ) -> Vec<TraceRingRecord> {
     trace
         .iter()
-        .map(|e| {
+        .flat_map(|e| {
             let node_idx = node_ids
                 .iter()
                 .position(|id| id.as_str() == &*e.node_id)
                 .expect("trace node id is in the manifest") as u32;
-            TraceRingRecord {
+            let stop = e.stop.map(|cause| {
+                TraceRingRecord::node_stop(
+                    e.step,
+                    e.fire_time_ns,
+                    node_idx,
+                    e.global_level as u32,
+                    cause,
+                )
+            });
+            let fire = TraceRingRecord {
                 step: e.step,
                 fire_time_ns: e.fire_time_ns,
                 duration_ns: 0,
@@ -1278,7 +1419,8 @@ fn trace_to_records(
                 } else {
                     0
                 },
-            }
+            };
+            std::iter::once(fire).chain(stop)
         })
         .collect()
 }
@@ -1286,6 +1428,32 @@ fn trace_to_records(
 // ===========================================================================
 // Bag writing
 // ===========================================================================
+
+thread_local! {
+    /// Set by a refusal vector that needs NODE-STOP records in a bag stamped
+    /// below the node-stops format, a shape no recorder writes.
+    static KEEP_STOPS_AT_ANY_FORMAT: std::cell::Cell<bool> = const { std::cell::Cell::new(false) };
+}
+
+/// The trace records a recorder that stamps `recorder_json` writes: one
+/// stamped below the node-stops format, or a bag with no `recorder.json`,
+/// writes no NODE-STOP record, so the reference run's stops are left out of
+/// such a bag (unless [`KEEP_STOPS_AT_ANY_FORMAT`] is set).
+fn recorded_at_stamp(
+    trace: &[TraceRingRecord],
+    recorder_json: Option<&[u8]>,
+) -> Vec<TraceRingRecord> {
+    let stamps_stops = recorder_json
+        .and_then(|b| serde_json::from_slice::<serde_json::Value>(b).ok())
+        .and_then(|v| v["trace_format"].as_u64())
+        .is_some_and(|f| f >= u64::from(replay_engine::NODE_STOPS_MIN_TRACE_FORMAT));
+    let keep = stamps_stops || KEEP_STOPS_AT_ANY_FORMAT.with(std::cell::Cell::get);
+    trace
+        .iter()
+        .filter(|r| keep || r.record_type != RECORD_TYPE_NODE_STOP)
+        .copied()
+        .collect()
+}
 
 /// Write `rec` (with optional `env_json`) to an MCAP bag at `path`. Each topic
 /// in `rec.messages` becomes a channel; the frames are written in file order;
@@ -1401,12 +1569,17 @@ fn pre_stamp_recorder_json(coordination: replay_engine::CoordinationMode) -> Vec
             std::time::Duration::from_nanos(1_783_092_278_948_123_456),
             coordination,
             &std::collections::BTreeMap::new(),
+            &std::collections::BTreeMap::new(),
+            0,
         ))
         .expect("the production recorder.json parses");
-    doc.as_object_mut()
-        .expect("an object")
-        .remove("node_external")
+    let obj = doc.as_object_mut().expect("an object");
+    obj.remove("node_external")
         .expect("the production writer stamps the driver flags");
+    // The bag writer adds the recording's own `node_inputs`, as the recorder
+    // that took it writes them (`Recording::node_inputs`).
+    obj.remove("node_inputs")
+        .expect("the production writer stamps the input queues");
     serde_json::to_vec(&doc).expect("re-render")
 }
 
@@ -1417,14 +1590,24 @@ fn stamped_recorder_json(
     coordination: replay_engine::CoordinationMode,
     stamp: &[(&str, bool)],
 ) -> Vec<u8> {
-    cerulion_cli_engine::graph_cmd::render_recorder_json(
+    let rendered = cerulion_cli_engine::graph_cmd::render_recorder_json(
         std::time::Duration::from_nanos(1_783_092_278_948_123_456),
         coordination,
         &stamp
             .iter()
             .map(|(id, external)| ((*id).to_string(), *external))
             .collect(),
-    )
+        &std::collections::BTreeMap::new(),
+        0,
+    );
+    // The bag writer adds the recording's own `node_inputs`.
+    let mut doc: serde_json::Value =
+        serde_json::from_slice(&rendered).expect("the production recorder.json parses");
+    doc.as_object_mut()
+        .expect("an object")
+        .remove("node_inputs")
+        .expect("the production writer stamps the input queues");
+    serde_json::to_vec(&doc).expect("re-render")
 }
 
 /// [`write_bag`] with an explicit manifest
@@ -1865,7 +2048,10 @@ fn write_bag_impl_encoded(
                 c.write_message(topic, seq, ts, ts, &[&frame[..]])?;
             }
         }
-        for (i, r) in rec.trace.iter().enumerate() {
+        for (i, r) in recorded_at_stamp(&rec.trace, recorder_json.as_deref())
+            .iter()
+            .enumerate()
+        {
             c.write_scheduler_trace(i as u32, r.fire_time_ns, r.fire_time_ns, r)?;
         }
         write_producer_labels_encoded(c, labels_channel, &label_channels, labels, encode_label)?;
@@ -1929,16 +2115,33 @@ fn write_bag_impl_encoded(
         .unwrap();
     }
     if let Some(recorder) = &recorder_json {
+        let recorder = with_node_inputs(recorder, rec.node_inputs.as_ref());
         w.write_attachment(
             "__cerulion/recorder.json",
             "application/json",
             0,
             0,
-            recorder,
+            &recorder,
         )
         .unwrap();
     }
     w.finalize().unwrap();
+}
+
+/// `recorder` with the recording's `node_inputs` added, as the production
+/// recorder writes it, where the document is an object that does not carry the
+/// key already; otherwise `recorder` as it is.
+fn with_node_inputs(recorder: &[u8], node_inputs: Option<&serde_json::Value>) -> Vec<u8> {
+    let Some(node_inputs) = node_inputs else {
+        return recorder.to_vec();
+    };
+    match serde_json::from_slice::<serde_json::Value>(recorder) {
+        Ok(serde_json::Value::Object(mut doc)) if !doc.contains_key("node_inputs") => {
+            doc.insert("node_inputs".to_string(), node_inputs.clone());
+            serde_json::to_vec(&doc).expect("re-render")
+        }
+        _ => recorder.to_vec(),
+    }
 }
 
 // ===========================================================================
@@ -2006,6 +2209,7 @@ fn load_inputs(path: &std::path::Path) -> LoadedInputs {
                 &config,
             )
             .expect("a fixture's driver stamp describes its graph");
+            info.input_queues = replay_engine::RecordedInputQueues::read(doc.as_object()?);
             Some(info)
         });
     // Zero-copy recorded index + streamed trace over the SAME mapped bag —
@@ -2202,6 +2406,7 @@ fn replay_inner_with_transport(
         record_health,
         duration_bound_ns,
         feed_index_budget: None,
+        verifier_record_budget: None,
         report_path,
         fire_tap,
         tolerance,
@@ -5351,6 +5556,293 @@ fn env_names_only_null_var_absent_is_missing_divergence() {
     );
 }
 
+/// The bag the non-UTF-8 environment child replays. Set only on that child;
+/// the child test returns at once without it.
+const NON_UTF8_ENV_CHILD_BAG_ENV: &str = "CER_NON_UTF8_ENV_CHILD_BAG";
+
+/// The graph of that bag, as a [`ChildGraph`] spells it. Set only on that
+/// child.
+const NON_UTF8_ENV_CHILD_GRAPH_ENV: &str = "CER_NON_UTF8_ENV_CHILD_GRAPH";
+
+/// The graph a non-UTF-8 environment child replays, which picks its node
+/// factories.
+#[derive(Clone, Copy)]
+enum ChildGraph {
+    /// [`source_relay_yaml`]: one rank, one pass.
+    SourceRelay,
+    /// [`mp_three_source_yaml`] over the two ranks [`mp_rank_of`] assigns: two
+    /// passes, each its own graph build.
+    MpThreeSource,
+}
+
+impl ChildGraph {
+    fn as_str(self) -> &'static str {
+        match self {
+            ChildGraph::SourceRelay => "source_relay",
+            ChildGraph::MpThreeSource => "mp_three_source",
+        }
+    }
+}
+
+/// The node-environment warning, typed out by hand.
+const NODE_ENV_WARNING: &str = "node environment: variables whose name or value is not valid \
+                                UTF-8 are left out, so ctx.env and ctx.env_str return the \
+                                default for them";
+
+/// The start of the line on which that child prints its replay's
+/// `env_divergence`, serialized as the `--report` JSON writes it.
+const ENV_DIVERGENCE_LINE: &str = "ENV_DIVERGENCE_JSON=";
+
+/// The child: install the logging a default `cerulion bag play` installs
+/// (`cerulion=warn`, on stderr), replay the bag [`NON_UTF8_ENV_CHILD_BAG_ENV`]
+/// names with the factories of [`NON_UTF8_ENV_CHILD_GRAPH_ENV`] under this
+/// process's environment, which the parent seeds with variables that are not
+/// valid UTF-8, require a pass, and print every env divergence.
+#[test]
+#[ignore = "subprocess child of the non-UTF-8 environment resim arms"]
+#[serial]
+fn replay_non_utf8_env_child() {
+    let Some(bag) = std::env::var_os(NON_UTF8_ENV_CHILD_BAG_ENV) else {
+        return; // Not the re-executed child: a no-op.
+    };
+    let graph = std::env::var(NON_UTF8_ENV_CHILD_GRAPH_ENV).expect("the parent names the graph");
+    let make_factories = match graph.as_str() {
+        "source_relay" => source_relay_factories,
+        "mp_three_source" => mp_three_source_factories,
+        other => panic!("no child graph {other:?}"),
+    };
+    cerulion_core::init_logging(false, true);
+    let outcome = replay(std::path::Path::new(&bag), make_factories, None, None)
+        .expect("the child's replay runs");
+    assert!(
+        outcome.passed,
+        "env divergence never fails the run: {:?}",
+        outcome.violations
+    );
+    // A leading newline, because libtest's `--nocapture` progress line ends
+    // without one.
+    println!(
+        "\n{ENV_DIVERGENCE_LINE}{}",
+        serde_json::to_string(&outcome.env_divergence).expect("the entries serialize")
+    );
+}
+
+/// How long [`replay_in_child_with_env`] waits for its child before it kills
+/// the child and fails, reporting what the child printed.
+const REPLAY_CHILD_TIMEOUT: std::time::Duration = std::time::Duration::from_secs(120);
+
+/// What one resim child printed.
+struct ReplayChildOutput {
+    /// The env divergence entries, as the `--report` JSON writes them.
+    env_divergence: Vec<serde_json::Value>,
+    /// The child's stderr, where its logging writes.
+    stderr: String,
+}
+
+impl ReplayChildOutput {
+    /// The lines of the child's stderr that carry [`NODE_ENV_WARNING`].
+    fn node_env_warnings(&self) -> Vec<&str> {
+        self.stderr
+            .lines()
+            .filter(|line| line.contains(NODE_ENV_WARNING))
+            .collect()
+    }
+}
+
+/// Replay `bag`, a bag of `graph`, in a re-executed child whose environment
+/// adds `vars` (raw bytes) and return what it printed. The child inherits this
+/// process's environment without `RUST_LOG`, so its logging takes the default
+/// filter, and without any variable whose name or value is not valid UTF-8,
+/// so the only such variables in the child are the ones in `vars`. Fails
+/// unless the child builds its graph, passes and exits 0.
+fn replay_in_child_with_env(
+    bag: &std::path::Path,
+    graph: ChildGraph,
+    vars: &[(&[u8], &[u8])],
+) -> ReplayChildOutput {
+    use std::os::unix::ffi::OsStrExt as _;
+    let mut cmd = std::process::Command::new(std::env::current_exe().expect("current_exe"));
+    cmd.args([
+        "--exact",
+        "replay_non_utf8_env_child",
+        "--ignored",
+        "--nocapture",
+        "--test-threads=1",
+    ])
+    .env(NON_UTF8_ENV_CHILD_BAG_ENV, bag)
+    .env(NON_UTF8_ENV_CHILD_GRAPH_ENV, graph.as_str())
+    .env("NO_COLOR", "1")
+    .env_remove("RUST_LOG");
+    for (name, value) in std::env::vars_os() {
+        if name.to_str().is_none() || value.to_str().is_none() {
+            cmd.env_remove(name);
+        }
+    }
+    for (name, value) in vars {
+        cmd.env(
+            std::ffi::OsStr::from_bytes(name),
+            std::ffi::OsStr::from_bytes(value),
+        );
+    }
+    cmd.stdout(std::process::Stdio::piped())
+        .stderr(std::process::Stdio::piped());
+    let mut child = cmd.spawn().expect("spawn the replay child");
+    // Each pipe drains on its own thread, so neither can fill while the other
+    // is read, and a killed child's output is still reported.
+    let drain = |mut pipe: Box<dyn std::io::Read + Send>| {
+        std::thread::spawn(move || {
+            let mut bytes = Vec::new();
+            pipe.read_to_end(&mut bytes)
+                .expect("read the replay child's pipe to its end");
+            bytes
+        })
+    };
+    let out = drain(Box::new(child.stdout.take().expect("the child's stdout")));
+    let err = drain(Box::new(child.stderr.take().expect("the child's stderr")));
+    let deadline = std::time::Instant::now() + REPLAY_CHILD_TIMEOUT;
+    let status = loop {
+        if let Some(status) = child.try_wait().expect("poll the replay child") {
+            break Some(status);
+        }
+        if std::time::Instant::now() > deadline {
+            let _ = child.kill();
+            let _ = child.wait();
+            break None;
+        }
+        std::thread::sleep(std::time::Duration::from_millis(20));
+    };
+    let stdout_bytes = out.join().expect("the stdout reader");
+    let stderr_bytes = err.join().expect("the stderr reader");
+    let stdout = String::from_utf8_lossy(&stdout_bytes);
+    let stderr = String::from_utf8_lossy(&stderr_bytes);
+    let status = status.unwrap_or_else(|| {
+        panic!(
+            "the replay child did not exit within {REPLAY_CHILD_TIMEOUT:?} and was killed\nstdout:\n{stdout}\nstderr:\n{stderr}"
+        )
+    });
+    assert!(
+        status.success(),
+        "the replay child must build its graph and pass (status {:?})\nstdout:\n{stdout}\nstderr:\n{stderr}",
+        status.code()
+    );
+    let line = stdout
+        .lines()
+        .find_map(|line| line.strip_prefix(ENV_DIVERGENCE_LINE))
+        .unwrap_or_else(|| panic!("the child printed no {ENV_DIVERGENCE_LINE} line:\n{stdout}"));
+    ReplayChildOutput {
+        env_divergence: serde_json::from_str(line).expect("the child's env divergence is JSON"),
+        stderr: stderr.into_owned(),
+    }
+}
+
+/// A recorded hash of a value that is not valid UTF-8 matches the same bytes
+/// at replay: the resim builds its graph under that value, and under a NAME
+/// that is not valid UTF-8 beside it, and reports no divergence for the
+/// variable. The control: other bytes report `HashChanged` with both hashes,
+/// so the silent case is a real match and not a skipped compare. Each replay
+/// runs in a child, so the bytes are set only in the child's environment.
+#[test]
+#[serial]
+fn env_non_utf8_value_matching_its_recorded_hash_is_not_a_divergence() {
+    let rec = record_uniform(source_relay_yaml(), source_relay_factories, &[], 3);
+    let dir = tempfile::tempdir().unwrap();
+    let bag = dir.path().join("env_not_utf8.mcap");
+    // FNV-1a 64 of the bytes `ff fe` is `0a99c807b6f645b0`.
+    let env = serde_json::json!({
+        "CER_REPLAY_NOT_UTF8": {"redacted": true, "fnv64": "0a99c807b6f645b0"},
+    });
+    write_bag(&rec, &bag, Some(&serde_json::to_vec(&env).unwrap()));
+    let ours = |entries: Vec<serde_json::Value>| -> Vec<serde_json::Value> {
+        entries
+            .into_iter()
+            .filter(|entry| entry["name"] == "CER_REPLAY_NOT_UTF8")
+            .collect()
+    };
+
+    let same = replay_in_child_with_env(
+        &bag,
+        ChildGraph::SourceRelay,
+        &[
+            (b"CER_REPLAY_NOT_UTF8", b"\xff\xfe"),
+            (b"CER_REPLAY_NAME_\xff", b"v"),
+        ],
+    );
+    assert_eq!(
+        ours(same.env_divergence.clone()),
+        Vec::<serde_json::Value>::new(),
+        "the same bytes hash to the recorded value"
+    );
+    match same.node_env_warnings().as_slice() {
+        [line] => assert!(
+            line.contains(r#"names=["CER_REPLAY_NAME_\xFF", "CER_REPLAY_NOT_UTF8"]"#),
+            "{line}"
+        ),
+        other => panic!(
+            "one node-environment line: {other:#?}\nstderr:\n{}",
+            same.stderr
+        ),
+    }
+
+    // FNV-1a 64 of the bytes `ff fd` is `0a99cb07b6f64ac9`.
+    let changed = replay_in_child_with_env(
+        &bag,
+        ChildGraph::SourceRelay,
+        &[(b"CER_REPLAY_NOT_UTF8", b"\xff\xfd")],
+    );
+    assert_eq!(
+        ours(changed.env_divergence),
+        [serde_json::json!({
+            "name": "CER_REPLAY_NOT_UTF8",
+            "kind": {"kind": "HashChanged"},
+            "detail": "redacted variable 'CER_REPLAY_NOT_UTF8' hash changed since recording \
+                       (recorded 0a99c807b6f645b0, now 0a99cb07b6f64ac9)",
+            "read_by": null,
+        })]
+    );
+}
+
+/// A resim prints the node-environment line once, however many graphs it
+/// builds. A two-rank free-run bag replays as two passes in one process, one
+/// per rank, each its own graph build; under a name and a value that are not
+/// valid UTF-8 the line prints once, at the level a default `cerulion bag
+/// play` shows, naming both in byte order and carrying no value.
+#[test]
+#[serial]
+fn a_two_pass_resim_beside_non_utf8_variables_prints_the_node_environment_line_once() {
+    let rec = record_uniform(mp_three_source_yaml(), mp_three_source_factories, &[], 5);
+    let dir = tempfile::tempdir().unwrap();
+    let bag = dir.path().join("free_run_env_not_utf8.mcap");
+    write_free_run_skewed_bag(&rec, &bag, replay_engine::CoordinationMode::FreeRun);
+    let out = replay_in_child_with_env(
+        &bag,
+        ChildGraph::MpThreeSource,
+        &[
+            (b"CER_REPLAY_NAME_\xff", b"plainvalue"),
+            (b"CER_REPLAY_NOT_UTF8", b"\xffhunter2"),
+        ],
+    );
+    match out.node_env_warnings().as_slice() {
+        [line] => {
+            assert!(line.contains(" WARN "), "a WARN line: {line}");
+            assert!(
+                line.contains(r#"names=["CER_REPLAY_NAME_\xFF", "CER_REPLAY_NOT_UTF8"]"#),
+                "both names, in byte order: {line}"
+            );
+        }
+        other => panic!(
+            "one node-environment line for two passes: {other:#?}\nstderr:\n{}",
+            out.stderr
+        ),
+    }
+    for value in ["plainvalue", "hunter2"] {
+        assert!(
+            !out.stderr.contains(value),
+            "no value is printed, {value} was:\n{}",
+            out.stderr
+        );
+    }
+}
+
 /// The singular NOTE line, hand-written: one differing variable that no
 /// runtime Cerulion starts reads.
 const ENV_NOTE_ONE: &str = "NOTE: 1 other environment variable differs from the recording. \
@@ -6975,7 +7467,35 @@ fn rederivation_note_serde_spelling_is_pinned() {
         "a before-first-fire note mints no token: {json}"
     );
 
-    // …and the six spellings are DISTINCT, which a per-variant assertion
+    // The SEVENTH kind: a `period_ms` or Sync node judged with a hold by a
+    // `block` input in its rank allowed for. Judged, so never a `stand_down`;
+    // unlike the before-first-fire note it carries the rule's code, a closed
+    // set.
+    let held = replay_engine::RederivationNote {
+        kind: replay_engine::RederivationNoteKind::HoldAllowedFor,
+        code: Some("sync_block_held".to_string()),
+        ..excused
+    };
+    let json = serde_json::to_value(&held).unwrap();
+    assert_eq!(json["kind"], "hold_allowed_for");
+    assert_eq!(json["code"], "sync_block_held");
+
+    // The EIGHTH kind: a split `block` input whose block events the replay
+    // does not deliver. Nothing stood down, so never a `stand_down`; like the
+    // before-first-fire note it carries no code.
+    let block_event = replay_engine::RederivationNote {
+        kind: replay_engine::RederivationNoteKind::BlockEventNotReproduced,
+        code: None,
+        ..held
+    };
+    let json = serde_json::to_value(&block_event).unwrap();
+    assert_eq!(json["kind"], "block_event_not_reproduced");
+    assert!(
+        json.get("code").is_none(),
+        "a block-event note mints no token: {json}"
+    );
+
+    // …and the eight spellings are DISTINCT, which a per-variant assertion
     // above cannot see (two variants renamed to one string would satisfy both).
     let all = [
         replay_engine::RederivationNoteKind::StandDown,
@@ -6984,6 +7504,8 @@ fn rederivation_note_serde_spelling_is_pinned() {
         replay_engine::RederivationNoteKind::ProducerLabels,
         replay_engine::RederivationNoteKind::CarriedHeads,
         replay_engine::RederivationNoteKind::LatestBeforeFirstFire,
+        replay_engine::RederivationNoteKind::HoldAllowedFor,
+        replay_engine::RederivationNoteKind::BlockEventNotReproduced,
     ];
     let kinds: std::collections::BTreeSet<String> = all
         .iter()
@@ -6995,9 +7517,9 @@ fn rederivation_note_serde_spelling_is_pinned() {
                 .to_string()
         })
         .collect();
-    assert_eq!(kinds.len(), 6, "every note kind has its own wire spelling");
+    assert_eq!(kinds.len(), 8, "every note kind has its own wire spelling");
     // The list above is TOTAL — an EXHAUSTIVE match over the
-    // enum, with no wildcard, so adding a seventh kind (or deleting one) fails
+    // enum, with no wildcard, so adding a ninth kind (or deleting one) fails
     // to COMPILE here rather than leaving the spelling walk one short.
     for k in &all {
         let _spelled: &str = match k {
@@ -7008,6 +7530,10 @@ fn rederivation_note_serde_spelling_is_pinned() {
             replay_engine::RederivationNoteKind::CarriedHeads => "carried_heads",
             replay_engine::RederivationNoteKind::LatestBeforeFirstFire => {
                 "latest_before_first_fire"
+            }
+            replay_engine::RederivationNoteKind::HoldAllowedFor => "hold_allowed_for",
+            replay_engine::RederivationNoteKind::BlockEventNotReproduced => {
+                "block_event_not_reproduced"
             }
         };
         assert_eq!(serde_json::to_value(k).unwrap(), _spelled);
@@ -8888,10 +9414,11 @@ fn write_multi_rank_bag_impl(
                     per_rank[rank as usize].push(b);
                 }
             }
-            RECORD_TYPE_FIRE | RECORD_TYPE_READ_OUTCOME => {
+            RECORD_TYPE_FIRE | RECORD_TYPE_READ_OUTCOME | RECORD_TYPE_NODE_STOP => {
                 // A kind-6 READ-OUTCOME record's
                 // `node_idx` is the CONSUMER, manifest-indexed exactly like a
-                // FIRE's — same rank stamp + same per-rank-table remap.
+                // FIRE's: same rank stamp + same per-rank-table remap. A
+                // NODE-STOP record names the node its fire stopped, the same.
                 let id = &rec.node_ids[r.node_idx as usize];
                 if omit_from_manifests.contains(&id.as_str()) {
                     continue;
@@ -8906,7 +9433,7 @@ fn write_multi_rank_bag_impl(
                 per_rank[rank as usize].push(f);
             }
             other => panic!(
-                "reference recordings carry only FIRE/BOUNDARY/READ-OUTCOME records, got {other}"
+                "reference recordings carry only FIRE/BOUNDARY/READ-OUTCOME/NODE-STOP records, got {other}"
             ),
         }
     }
@@ -8950,7 +9477,10 @@ fn write_multi_rank_bag_impl(
                 c.write_message(topic, seq, ts, ts, &[&frame[..]])?;
             }
         }
-        for (i, r) in ordered.iter().enumerate() {
+        for (i, r) in recorded_at_stamp(&ordered, recorder_json.as_deref())
+            .iter()
+            .enumerate()
+        {
             c.write_scheduler_trace(i as u32, r.fire_time_ns, r.fire_time_ns, r)?;
         }
         write_producer_labels(c, labels_channel, &label_channels, producers.labels)?;
@@ -9017,12 +9547,13 @@ fn write_multi_rank_bag_impl(
         .unwrap();
     }
     if let Some(recorder) = &recorder_json {
+        let recorder = with_node_inputs(recorder, rec.node_inputs.as_ref());
         w.write_attachment(
             "__cerulion/recorder.json",
             "application/json",
             0,
             0,
-            recorder,
+            &recorder,
         )
         .unwrap();
     }
@@ -9127,6 +9658,7 @@ fn two_rank_block_layout_replays_clean_and_merges_in_canonical_order() {
                     global_level: r.global_level as usize,
                     duration_ns: 0,
                     discarded: false,
+                    stop: None,
                 })
                 .collect()
         })
@@ -11036,6 +11568,7 @@ fn replay_probing_reader(
         record_health: RecordHealthReport::Absent,
         duration_bound_ns: None,
         feed_index_budget: None,
+        verifier_record_budget: None,
         report_path: None,
         fire_tap: None,
         tolerance: None,
@@ -14615,6 +15148,7 @@ fn coverage_naming(node: &str, version: u32, rings: usize, node_idx: Option<u32>
 fn make_mid_run(rec: &Recording, first_step: u64) -> Recording {
     Recording {
         stage_rows: serde_json::Value::Null,
+        node_inputs: rec.node_inputs.clone(),
         messages: rec.messages.clone(),
         trace: rec
             .trace
@@ -14720,7 +15254,10 @@ fn write_checkpoint_bag_with_manifest_keys(
                 c.write_message(topic, seq, ts, ts, &[&frame[..]])?;
             }
         }
-        for (i, r) in rec.trace.iter().enumerate() {
+        for (i, r) in recorded_at_stamp(&rec.trace, recorder_json.as_deref())
+            .iter()
+            .enumerate()
+        {
             c.write_scheduler_trace(i as u32, r.fire_time_ns, r.fire_time_ns, r)?;
         }
         for (i, record) in state.iter().enumerate() {
@@ -14792,12 +15329,13 @@ fn write_checkpoint_bag_with_manifest_keys(
         .unwrap();
     }
     if let Some(recorder) = &recorder_json {
+        let recorder = with_node_inputs(recorder, rec.node_inputs.as_ref());
         w.write_attachment(
             "__cerulion/recorder.json",
             "application/json",
             0,
             0,
-            recorder,
+            &recorder,
         )
         .unwrap();
     }
@@ -14876,6 +15414,51 @@ fn write_stamped_checkpoint_bag(
         Some(pre_stamp_recorder_json(coordination)),
     );
     bag
+}
+
+#[test]
+#[serial]
+fn discovered_state_rings_are_inspectable_but_only_one_can_resume() {
+    let dir = tempfile::tempdir().unwrap();
+    let mid = make_mid_run(&checkpoint_reference(), CP_FIRST_STEP);
+    let mut coverage: StateCoverage =
+        serde_json::from_slice(&checkpoint_coverage(0, Some(CHECKPOINT_NODE_IDX))).unwrap();
+    for rank in [0, 1] {
+        coverage.ring_ranks.insert(format!("r{rank}"), rank);
+        coverage.ranks_discovered.push(rank);
+        let bag = dir.path().join(format!("discovered-{rank}.mcap"));
+        let state = state_records(
+            CHECKPOINT_RUN,
+            CP_FIRST_STEP - 1,
+            CHECKPOINT_NODE_IDX,
+            &anchor_blob(CHECKPOINT_SHAPE, CP_FIRST_STEP),
+        );
+        coverage.records = state.len() as u64;
+        write_checkpoint_bag(
+            &mid,
+            &bag,
+            &state,
+            Some(&serde_json::to_vec(&coverage).unwrap()),
+            None,
+        );
+        let reader = cerulion_bag::BagReader::open(&bag).unwrap();
+        let anchors = cerulion_cli_engine::replay_state::read_bag_anchors(&reader).unwrap();
+        assert_eq!(anchors.node_ranks[CP_NODE], 0);
+        assert_eq!(
+            anchors.blobs_at(CHECKPOINT_RUN, CP_FIRST_STEP - 1)[CP_NODE],
+            anchor_blob(CHECKPOINT_SHAPE, CP_FIRST_STEP)
+        );
+        let result = replay(&bag, checkpoint_factories, None, None);
+        if rank == 0 {
+            let outcome = result.unwrap();
+            assert!(outcome.passed);
+            assert_eq!(outcome.resume.unwrap().first_replay_step, CP_FIRST_STEP);
+        } else {
+            let err = result.unwrap_err();
+            assert_eq!(err.exit_code(), 2);
+            assert!(err.to_string().contains("2 state rings"), "{err}");
+        }
+    }
 }
 
 #[test]
@@ -15991,6 +16574,7 @@ fn make_mid_run_with_tap_attach(rec: &Recording, first_step: u64, attach_ns: u64
     }
     Recording {
         stage_rows: serde_json::Value::Null,
+        node_inputs: rec.node_inputs.clone(),
         messages,
         trace: rec
             .trace
@@ -17262,6 +17846,817 @@ fn strict_state_judges_the_executed_nodes_and_only_those() {
     .expect_err("--strict-state still refuses an EXECUTED node with no state");
     assert_eq!(err.exit_code(), 2, "{err}");
     assert!(err.to_string().contains(CP2_COUNTER), "{err}");
+}
+
+// --- Late-starting recorded frames at mid-run resume ----------------------
+
+const LATE_CHAIN_TOPIC: &str = "/lt/counter/out";
+
+fn late_chain_yaml() -> &'static str {
+    "name: lt\nprefix: lt\nnodes:\n\
+     \x20 - id: counter\n    type: counter\n    outputs:\n      - name: out\n        schema: geometry_msgs/Vector3\n\
+     \x20 - id: relay\n    type: relay\n    inputs:\n      - name: inp\n        source: counter/out\n    outputs:\n      - name: out\n        schema: geometry_msgs/Vector3\n"
+}
+
+fn late_chain_factories() -> IndexMap<String, Box<dyn NodeEntry>> {
+    factories(vec![
+        (
+            "counter",
+            Box::new(CounterEntry::new()) as Box<dyn NodeEntry>,
+        ),
+        (
+            "relay",
+            Box::new(RelayNodeEntry::with_state(ext_relay_state())) as Box<dyn NodeEntry>,
+        ),
+    ])
+}
+
+/// Build a mid-run bag of `counter -> relay` (recorded with read log) resuming
+/// at step 1 (step-0 anchor), with recorded frames trimmed to start at
+/// `attach_step` (so frames before `attach_step` are absent while `relay`'s
+/// recorded reads at step 1..`attach_step - 1` prove earlier frames existed).
+fn write_late_frames_resume_bag(
+    dir: &tempfile::TempDir,
+    name: &str,
+    attach_step: u64,
+    recorder_json: Option<Vec<u8>>,
+) -> std::path::PathBuf {
+    let rec = record_uniform_with_read_log_at(
+        late_chain_yaml(),
+        late_chain_factories,
+        &[],
+        CP_STEPS,
+        &[0],
+    );
+    let attach_ns = rec
+        .trace
+        .iter()
+        .find(|r| r.record_type == RECORD_TYPE_STEP_BOUNDARY && r.step == attach_step)
+        .expect("the reference run recorded a boundary for the attach step")
+        .fire_time_ns;
+    let mid = make_mid_run_with_tap_attach(&rec, 1, attach_ns);
+    let kept_seqs: Vec<u32> = mid.messages[LATE_CHAIN_TOPIC]
+        .iter()
+        .map(|f| frame_seq(f))
+        .collect();
+    assert_eq!(
+        kept_seqs,
+        (attach_step as u32..CP_STEPS as u32).collect::<Vec<_>>(),
+        "hand oracle: frames begin at sequence {attach_step}"
+    );
+    let mut records = state_records(CHECKPOINT_RUN, 0, 0, &anchor_blob(CHECKPOINT_SHAPE, 1));
+    records.extend(state_records(CHECKPOINT_RUN, 0, 1, &relay_anchor_blob()));
+    let mut manifest_keys = serde_json::Map::new();
+    manifest_keys.insert("read_log_capacity".to_string(), serde_json::json!(0));
+    manifest_keys.insert("read_log_capacities".to_string(), rec.stage_rows.clone());
+    manifest_keys.insert("publishers".to_string(), ri_publishers(&rec));
+    let bag = dir.path().join(name);
+    write_checkpoint_bag_with_manifest_keys(
+        &mid,
+        &bag,
+        &records,
+        Some(&coverage_for_nodes(&[("counter", 0), ("relay", 1)])),
+        None,
+        None,
+        recorder_json,
+        manifest_keys,
+    );
+    bag
+}
+
+#[test]
+#[serial]
+fn a_lockstep_mid_run_bag_whose_frames_begin_after_resume_is_refused_before_step_1() {
+    let dir = tempfile::tempdir().unwrap();
+    let bag = write_late_frames_resume_bag(&dir, "lockstep_late_frames.mcap", 3, None);
+    let report = dir.path().join("no_report.json");
+
+    for purpose in [
+        replay_engine::ReplayPurpose::Verify,
+        replay_engine::ReplayPurpose::Resim,
+    ] {
+        let (res, _) = ri_replay_reporting(
+            &bag,
+            late_chain_factories,
+            purpose,
+            None,
+            None,
+            Some(report.clone()),
+        );
+        let err = res.expect_err("late-starting frames must be refused before step 1");
+        assert_eq!(err.exit_code(), 2, "{purpose:?}: {err}");
+        assert!(
+            matches!(err, ReplayError::StateRestore { .. }),
+            "{purpose:?}: expected StateRestore, got {err:?}"
+        );
+        let text = err.to_string();
+        for needle in [
+            LATE_CHAIN_TOPIC,
+            "resume step 1",
+            "sequence 1",
+            "step 1",
+            "sequence 3",
+            "CERULION_FLASHBACK_WINDOW_MS",
+            "cerulion graph run --record",
+        ] {
+            assert!(
+                text.contains(needle),
+                "{purpose:?}: missing '{needle}' in: {text}"
+            );
+        }
+        assert!(
+            !report.exists(),
+            "{purpose:?}: refusal before step 1 must write no report"
+        );
+    }
+}
+
+#[test]
+#[serial]
+fn a_free_run_mid_run_bag_whose_frames_begin_after_resume_is_refused_without_verify() {
+    let dir = tempfile::tempdir().unwrap();
+    let bag = write_late_frames_resume_bag(
+        &dir,
+        "free_run_late_frames.mcap",
+        3,
+        Some(ri_free_run_recorder_json()),
+    );
+    let report = dir.path().join("no_report.json");
+
+    for purpose in [
+        replay_engine::ReplayPurpose::Resim,
+        replay_engine::ReplayPurpose::Verify,
+    ] {
+        let (res, _) = ri_replay_reporting(
+            &bag,
+            late_chain_factories,
+            purpose,
+            None,
+            None,
+            Some(report.clone()),
+        );
+        let err = res.expect_err("late-starting free-run capture must refuse before step 1");
+        assert_eq!(err.exit_code(), 2, "{purpose:?}: {err}");
+        assert!(
+            matches!(err, ReplayError::StateRestore { .. }),
+            "{purpose:?}: expected StateRestore, got {err:?}"
+        );
+        let text = err.to_string();
+        for needle in [
+            LATE_CHAIN_TOPIC,
+            "resume step 1",
+            "sequence 1",
+            "sequence 3",
+        ] {
+            assert!(
+                text.contains(needle),
+                "{purpose:?}: missing '{needle}' in: {text}"
+            );
+        }
+        assert!(
+            !report.exists(),
+            "{purpose:?}: refusal before step 1 must write no report"
+        );
+    }
+}
+
+#[test]
+#[serial]
+fn a_slow_period_producer_whose_first_resumed_frame_lands_after_anchor_still_replays() {
+    // Two-node graph (`counter` at 5 ms, `slow` at 30 ms). Resume at step 3
+    // (target 20 ms, anchor step 2 at 15 ms). `slow` does not fire at step 3
+    // and first commits at step 5 (target 30 ms). Tap attaches between step 2
+    // and step 3 (16 ms): `slow` has no pre-anchor frame and its first held
+    // frame is at target(5) = 30 ms, so rung (ii) is exact and must replay.
+    let rec = cp2_reference();
+    let target_at = |step: u64| -> u64 {
+        rec.trace
+            .iter()
+            .find(|r| r.record_type == RECORD_TYPE_STEP_BOUNDARY && r.step == step)
+            .unwrap_or_else(|| panic!("boundary for step {step}"))
+            .fire_time_ns
+    };
+    let first_step = 3u64;
+    let attach_ns = target_at(first_step - 1) + 1_000_000;
+    assert!(
+        target_at(first_step - 1) < attach_ns && attach_ns < target_at(first_step),
+        "tap attach sits strictly between anchor step and resumed step"
+    );
+    let mid = make_mid_run_with_tap_attach(&rec, first_step, attach_ns);
+    assert_eq!(
+        mid.messages[CP2_SLOW_TOPIC].len(),
+        1,
+        "hand oracle: slow emits one frame, at step 5 (30 ms)"
+    );
+    let slow_hdr = WireHeader::read_from_buf(&mid.messages[CP2_SLOW_TOPIC][0]).expect("header");
+    assert_eq!(slow_hdr.timestamp_ns, target_at(5));
+    assert!(slow_hdr.timestamp_ns > target_at(first_step));
+
+    let dir = tempfile::tempdir().unwrap();
+    let bag = dir.path().join("cp2_slow_rung_ii.mcap");
+    let mut records = state_records(
+        CHECKPOINT_RUN,
+        first_step - 1,
+        0,
+        &anchor_blob(CHECKPOINT_SHAPE, first_step),
+    );
+    records.extend(state_records(
+        CHECKPOINT_RUN,
+        first_step - 1,
+        1,
+        &anchor_blob(CHECKPOINT_SHAPE, 0),
+    ));
+    write_checkpoint_bag(
+        &mid,
+        &bag,
+        &records,
+        Some(&coverage_for_nodes(&[(CP2_COUNTER, 0), (CP2_SLOW, 1)])),
+        None,
+    );
+
+    let outcome = replay(&bag, cp2_factories, None, None)
+        .expect("a slow producer's genuine first post-anchor frame must replay");
+    assert!(
+        outcome.passed,
+        "{:?} / {:?}",
+        outcome.violations, outcome.trace_divergence
+    );
+    let resume = outcome.resume.expect("mid-run resume report");
+    let seed = resume
+        .sequence_seeds
+        .get(CP2_SLOW_TOPIC)
+        .expect("slow topic is seeded");
+    assert_eq!(seed.rung, "first-frame-after-anchor");
+    assert_eq!(seed.seed, slow_hdr.sequence);
+}
+
+#[test]
+#[serial]
+fn a_discarded_first_fire_does_not_falsely_refuse_a_later_first_frame() {
+    // Source fires at steps 0..4, with step 1 (fire 2) live-discarded so no
+    // frame is committed at step 1; its first committing fire after the step-0
+    // anchor is at step 2 (sequence 1). With tap attach at step 2's target,
+    // step 0's frame is absent and the first held frame matches step 2's
+    // target, so the resume is admitted rather than falsely refused.
+    const STEPS: usize = 5;
+    const DISCARD_FIRE: u64 = 2; // step 1 (0-based)
+    let rec = record_uniform(
+        discard_source_yaml(),
+        || discard_record_factories(DISCARD_FIRE),
+        &[],
+        STEPS,
+    );
+    let target_at = |step: u64| -> u64 {
+        rec.trace
+            .iter()
+            .find(|r| r.record_type == RECORD_TYPE_STEP_BOUNDARY && r.step == step)
+            .unwrap_or_else(|| panic!("boundary for step {step}"))
+            .fire_time_ns
+    };
+    let step1_fire = rec
+        .trace
+        .iter()
+        .find(|r| r.record_type == RECORD_TYPE_FIRE && r.step == 1)
+        .expect("step 1 fire recorded");
+    assert!(step1_fire.is_discarded(), "step 1 fire carries discard bit");
+
+    let mid = make_mid_run_with_tap_attach(&rec, 1, target_at(2));
+    let out_topic = "/dg/source/out";
+    let kept_seqs: Vec<u32> = mid.messages[out_topic]
+        .iter()
+        .map(|f| frame_seq(f))
+        .collect();
+    assert_eq!(
+        kept_seqs,
+        vec![1, 2, 3],
+        "hand oracle: step 2 commits sequence 1, step 3 sequence 2, step 4 sequence 3"
+    );
+
+    let mut anchor_sink = cerulion_core::state::VecSink::new();
+    cerulion_core::state_restore::capture_anchor_blob(
+        &DiscardAtSourceNode {
+            counter: 1.0,
+            err_at: Some(DISCARD_FIRE),
+            ..Default::default()
+        },
+        &mut anchor_sink,
+    )
+    .expect("discard source anchor serializes");
+    let dir = tempfile::tempdir().unwrap();
+    let bag = dir.path().join("discarded_first_fire_resume.mcap");
+    write_checkpoint_bag(
+        &mid,
+        &bag,
+        &state_records(CHECKPOINT_RUN, 0, 0, &anchor_sink.into_inner()),
+        Some(&coverage_for_nodes(&[("source", 0)])),
+        None,
+    );
+
+    let outcome = replay(&bag, discard_replay_factories, None, None)
+        .expect("discarded first fire must not trigger late-frame refusal");
+    assert!(
+        outcome.passed,
+        "{:?} / {:?}",
+        outcome.violations, outcome.trace_divergence
+    );
+    let resume = outcome.resume.expect("mid-run resume report");
+    let seed = resume
+        .sequence_seeds
+        .get(out_topic)
+        .expect("source topic is seeded");
+    assert_eq!(seed.rung, "first-frame-after-anchor");
+    assert_eq!(seed.seed, 1);
+}
+
+#[test]
+#[serial]
+fn late_start_resume_refusal_is_deterministic_across_two_runs() {
+    let dir = tempfile::tempdir().unwrap();
+    let bag = write_late_frames_resume_bag(&dir, "lockstep_late_det.mcap", 3, None);
+    let a = replay(&bag, late_chain_factories, None, None).expect_err("first run refuses");
+    let b = replay(&bag, late_chain_factories, None, None).expect_err("second run refuses");
+    assert_eq!(a.exit_code(), 2);
+    assert_eq!(b.exit_code(), 2);
+    assert_eq!(a.to_string(), b.to_string());
+}
+
+#[test]
+#[serial]
+fn a_free_run_verify_reading_pre_anchor_seq_before_first_held_frame_names_late_start() {
+    // Free-run --verify mid-run capture resuming at step 1 (step-0 anchor).
+    // Step 0 has no external input; before step 1 (target 10 ms), external
+    // frame seq 0 arrives at 5 ms so `relay` reads seq 0 at step 1 and emits
+    // its output at 10 ms. With tap attach at step 1's target (10 ms),
+    // `/xr/relay/out` holds its frame at 10 ms (`at_anchor = [0]`), so resume
+    // passes, while `/xr/ext/cam` begins at sequence 1 (seq 0 absent).
+    // `plan_feeds` then refuses with `read_identity_frame_missing` naming the
+    // late start rather than blaming recorder loss.
+    let ext_topic = "/xr/ext/cam";
+    let externals = vec![ExternalDrive {
+        topic: ext_topic.to_string(),
+        per_step: vec![
+            vec![],
+            vec![10.0],
+            vec![20.0],
+            vec![30.0],
+            vec![40.0],
+            vec![50.0],
+        ],
+    }];
+    let rec =
+        record_uniform_with_read_log_at(ext_graph_yaml(), ext_relay_factories, &externals, 6, &[0]);
+    let target_1 = rec
+        .trace
+        .iter()
+        .find(|r| r.record_type == RECORD_TYPE_STEP_BOUNDARY && r.step == 1)
+        .expect("step 1 boundary")
+        .fire_time_ns;
+    let mid = make_mid_run_with_tap_attach(&rec, 1, target_1);
+    let kept_ext: Vec<u32> = mid.messages[ext_topic]
+        .iter()
+        .map(|f| frame_seq(f))
+        .collect();
+    assert_eq!(
+        kept_ext,
+        vec![1, 2, 3, 4],
+        "hand oracle: external frames begin at sequence 1 (seq 0 absent)"
+    );
+
+    let dir = tempfile::tempdir().unwrap();
+    let bag = dir.path().join("free_run_pre_anchor_read.mcap");
+    let mut manifest_keys = serde_json::Map::new();
+    manifest_keys.insert("read_log_capacity".to_string(), serde_json::json!(0));
+    manifest_keys.insert("read_log_capacities".to_string(), rec.stage_rows.clone());
+    manifest_keys.insert("publishers".to_string(), ri_publishers(&rec));
+    write_checkpoint_bag_with_manifest_keys(
+        &mid,
+        &bag,
+        &state_records(CHECKPOINT_RUN, 0, CHECKPOINT_NODE_IDX, &relay_anchor_blob()),
+        Some(&coverage_naming(
+            "relay",
+            cerulion_bagd::STATE_COVERAGE_VERSION,
+            1,
+            Some(CHECKPOINT_NODE_IDX),
+        )),
+        None,
+        None,
+        Some(ri_free_run_recorder_json()),
+        manifest_keys,
+    );
+
+    let (res, _) = ri_replay(
+        &bag,
+        ext_relay_factories,
+        replay_engine::ReplayPurpose::Verify,
+    );
+    let err = res.expect_err("reading missing pre-anchor seq 0 must refuse under --verify");
+    assert_eq!(err.exit_code(), 2, "{err}");
+    match &err {
+        ReplayError::ReadLogNotEnforceable {
+            edge,
+            cause,
+            detail,
+        } => {
+            assert_eq!(edge.as_deref(), Some("relay.inp"), "{err:?}");
+            assert_eq!(cause, "read_identity_frame_missing", "{err:?}");
+            assert!(
+                detail.contains("begin at sequence 1, after sequence 0"),
+                "expected late-start wording in: {detail}"
+            );
+            assert!(
+                !detail.contains("(the recorder lost it)"),
+                "must not blame recorder loss when frames begin later: {detail}"
+            );
+        }
+        other => panic!("expected ReadLogNotEnforceable, got {other:?}"),
+    }
+}
+
+/// A single-output periodic node that skips writing its lazy output on chosen
+/// ticks (never loaning the output, so `FIRE` carries no discard bit and no
+/// wire sequence is consumed).
+#[cerulion_node(period_ms = 5)]
+#[derive(Default)]
+struct SparseOutNode {
+    #[output]
+    out: Vector3,
+    ticks: u64,
+    /// Skip writing while `ticks <= skip_through` (1-based tick count).
+    skip_through: u64,
+    /// Also skip writing on this exact 1-based tick, if `Some`.
+    skip_tick: Option<u64>,
+}
+
+#[cerulion_node_impl]
+impl SparseOutNode {
+    fn tick(&mut self) -> Result<(), NodeError> {
+        self.ticks += 1;
+        if self.ticks <= self.skip_through || Some(self.ticks) == self.skip_tick {
+            return Ok(());
+        }
+        self.out.x = self.ticks as f64;
+        Ok(())
+    }
+}
+
+fn sparse_out_yaml() -> &'static str {
+    "name: sp\nprefix: sp\nnodes:\n\
+     \x20 - id: sparse\n    type: sparse_out_node\n    outputs:\n      - name: out\n        schema: geometry_msgs/Vector3\n"
+}
+
+#[test]
+#[serial]
+fn a_sparse_publisher_leaving_first_resumed_tick_unwritten_replays() {
+    // Two valid sparse-publishing shapes, both resuming at step 1 (step-0
+    // anchor) with no pre-anchor frame held:
+    //   (A) Node waits until its 3rd tick (step 2) to publish its first frame
+    //       (sequence 0, timestamp target(2)).
+    //   (B) Node publishes seq 0 at step 0 (before tap attach), leaves step 1
+    //       unwritten (discard bit clear), and publishes seq 1 at step 2.
+    // Both recordings are complete from step 1 on; `first-frame-after-anchor`
+    // seeds the exact sequence and replay must pass with exit 0.
+    const STEPS: usize = 5;
+    let out_topic = "/sp/sparse/out";
+    for (label, skip_through, skip_tick, want_seqs, want_seed) in [
+        ("first-write-at-step-2", 2u64, None, vec![0u32, 1, 2], 0u32),
+        (
+            "skip-resumed-tick-1",
+            0u64,
+            Some(2u64),
+            vec![1u32, 2, 3],
+            1u32,
+        ),
+    ] {
+        let make_factories = move || {
+            factories(vec![(
+                "sparse",
+                Box::new(SparseOutNodeEntry::with_state(SparseOutNode {
+                    ticks: 0,
+                    skip_through,
+                    skip_tick,
+                    ..Default::default()
+                })) as Box<dyn NodeEntry>,
+            )])
+        };
+        let rec = record_uniform(sparse_out_yaml(), make_factories, &[], STEPS);
+        let target_at = |step: u64| -> u64 {
+            rec.trace
+                .iter()
+                .find(|r| r.record_type == RECORD_TYPE_STEP_BOUNDARY && r.step == step)
+                .unwrap_or_else(|| panic!("{label}: boundary for step {step}"))
+                .fire_time_ns
+        };
+        let step1_fire = rec
+            .trace
+            .iter()
+            .find(|r| r.record_type == RECORD_TYPE_FIRE && r.step == 1)
+            .expect("step 1 fire recorded");
+        assert!(
+            !step1_fire.is_discarded(),
+            "{label}: an untouched lazy output leaves the discard bit clear"
+        );
+
+        let attach_ns = target_at(0) + 1_000_000;
+        assert!(attach_ns < target_at(1));
+        let mid = make_mid_run_with_tap_attach(&rec, 1, attach_ns);
+        let kept_seqs: Vec<u32> = mid.messages[out_topic]
+            .iter()
+            .map(|f| frame_seq(f))
+            .collect();
+        assert_eq!(kept_seqs, want_seqs, "{label}: hand oracle");
+
+        let mut anchor_sink = cerulion_core::state::VecSink::new();
+        cerulion_core::state_restore::capture_anchor_blob(
+            &SparseOutNode {
+                ticks: 1,
+                skip_through,
+                skip_tick,
+                ..Default::default()
+            },
+            &mut anchor_sink,
+        )
+        .expect("sparse anchor serializes");
+        let dir = tempfile::tempdir().unwrap();
+        let bag = dir.path().join(format!("sparse_{label}.mcap"));
+        write_checkpoint_bag(
+            &mid,
+            &bag,
+            &state_records(CHECKPOINT_RUN, 0, 0, &anchor_sink.into_inner()),
+            Some(&coverage_for_nodes(&[("sparse", 0)])),
+            None,
+        );
+
+        let outcome = replay(&bag, make_factories, None, None)
+            .unwrap_or_else(|e| panic!("{label}: valid sparse recording must replay: {e}"));
+        assert!(
+            outcome.passed,
+            "{label}: {:?} / {:?}",
+            outcome.violations, outcome.trace_divergence
+        );
+        let resume = outcome.resume.expect("mid-run resume report");
+        let seed = resume
+            .sequence_seeds
+            .get(out_topic)
+            .expect("sparse topic is seeded");
+        assert_eq!(seed.rung, "first-frame-after-anchor", "{label}");
+        assert_eq!(seed.seed, want_seed, "{label}");
+    }
+}
+
+#[test]
+#[serial]
+fn a_sparse_publisher_with_consumer_leaving_first_resumed_tick_unwritten_replays() {
+    // Same sparse publisher wired to a data-triggered consumer with read log:
+    // step 0 publishes seq 0 (consumed at step 0), step 1 fires without writing
+    // (discard bit clear, consumer does not fire), steps 2..4 publish seq 1..3
+    // (consumed at steps 2..4). With tap attach between step 0 and step 1, no
+    // pre-anchor frame is held, every resumed read names sequence >= 1, and
+    // replay passes cleanly.
+    const STEPS: usize = 5;
+    let yaml = "name: spc\nprefix: spc\nnodes:\n\
+                \x20 - id: sparse\n    type: sparse_out_node\n    outputs:\n      - name: out\n        schema: geometry_msgs/Vector3\n\
+                \x20 - id: relay\n    type: relay\n    inputs:\n      - name: inp\n        source: sparse/out\n    outputs:\n      - name: out\n        schema: geometry_msgs/Vector3\n";
+    let sparse_topic = "/spc/sparse/out";
+    let make_factories = || {
+        factories(vec![
+            (
+                "sparse",
+                Box::new(SparseOutNodeEntry::with_state(SparseOutNode {
+                    ticks: 0,
+                    skip_through: 0,
+                    skip_tick: Some(2),
+                    ..Default::default()
+                })) as Box<dyn NodeEntry>,
+            ),
+            (
+                "relay",
+                Box::new(RelayNodeEntry::with_state(ext_relay_state())) as Box<dyn NodeEntry>,
+            ),
+        ])
+    };
+    let rec = record_uniform_with_read_log_at(yaml, make_factories, &[], STEPS, &[0]);
+    let target_at = |step: u64| -> u64 {
+        rec.trace
+            .iter()
+            .find(|r| r.record_type == RECORD_TYPE_STEP_BOUNDARY && r.step == step)
+            .unwrap_or_else(|| panic!("boundary for step {step}"))
+            .fire_time_ns
+    };
+    let attach_ns = target_at(0) + 1_000_000;
+    let mid = make_mid_run_with_tap_attach(&rec, 1, attach_ns);
+    let kept_seqs: Vec<u32> = mid.messages[sparse_topic]
+        .iter()
+        .map(|f| frame_seq(f))
+        .collect();
+    assert_eq!(kept_seqs, vec![1, 2, 3], "hand oracle: seq 1..=3 held");
+
+    let mut sparse_sink = cerulion_core::state::VecSink::new();
+    cerulion_core::state_restore::capture_anchor_blob(
+        &SparseOutNode {
+            ticks: 1,
+            skip_through: 0,
+            skip_tick: Some(2),
+            ..Default::default()
+        },
+        &mut sparse_sink,
+    )
+    .expect("sparse anchor serializes");
+    let mut records = state_records(CHECKPOINT_RUN, 0, 0, &sparse_sink.into_inner());
+    records.extend(state_records(CHECKPOINT_RUN, 0, 1, &relay_anchor_blob()));
+    let mut manifest_keys = serde_json::Map::new();
+    manifest_keys.insert("read_log_capacity".to_string(), serde_json::json!(0));
+    manifest_keys.insert("read_log_capacities".to_string(), rec.stage_rows.clone());
+    manifest_keys.insert("publishers".to_string(), ri_publishers(&rec));
+
+    let dir = tempfile::tempdir().unwrap();
+    let bag = dir.path().join("sparse_with_consumer.mcap");
+    write_checkpoint_bag_with_manifest_keys(
+        &mid,
+        &bag,
+        &records,
+        Some(&coverage_for_nodes(&[("sparse", 0), ("relay", 1)])),
+        None,
+        None,
+        None,
+        manifest_keys,
+    );
+
+    let outcome = replay(&bag, make_factories, None, None)
+        .expect("sparse publisher with consumer must replay cleanly");
+    assert!(
+        outcome.passed,
+        "{:?} / {:?}",
+        outcome.violations, outcome.trace_divergence
+    );
+    let resume = outcome.resume.expect("mid-run resume report");
+    let seed = resume
+        .sequence_seeds
+        .get(sparse_topic)
+        .expect("sparse topic is seeded");
+    assert_eq!(seed.rung, "first-frame-after-anchor");
+    assert_eq!(seed.seed, 1);
+}
+
+#[test]
+#[serial]
+fn a_mid_run_capture_with_late_unread_driver_output_replays() {
+    // One-rank free-run graph with an external driver (`cam`) whose output
+    // `/drvu/cam/image` is unread by any graph node, plus an ordinary periodic
+    // node (`counter`) whose output `/drvu/counter/out` is covered from step 1.
+    // The camera fired at step 1, while its frames in the bag begin at step 3
+    // (sequences 3..). Because driver-only topics are recorded inputs and no
+    // consumer reads `/drvu/cam/image`, replay must pass cleanly.
+    const STEPS: usize = 6;
+    let yaml = "name: drvu\nprefix: drvu\nnodes:\n\
+                \x20 - id: cam\n    type: drv_camera_node\n    outputs:\n      - name: image\n        schema: geometry_msgs/Vector3\n\
+                \x20 - id: counter\n    type: counter\n    outputs:\n      - name: out\n        schema: geometry_msgs/Vector3\n";
+    let cam_topic = "/drvu/cam/image";
+    let counter_topic = "/drvu/counter/out";
+    let live_factories = || {
+        factories(vec![
+            (
+                "cam",
+                Box::new(DrvCameraNodeEntry::with_state(DrvCameraNode {
+                    connected: true,
+                    ..Default::default()
+                })) as Box<dyn NodeEntry>,
+            ),
+            (
+                "counter",
+                Box::new(CounterEntry::new()) as Box<dyn NodeEntry>,
+            ),
+        ])
+    };
+    let replay_factories = || {
+        factories(vec![
+            (
+                "cam",
+                Box::new(DrvCameraNodeEntry::with_state(DrvCameraNode {
+                    connected: false,
+                    ..Default::default()
+                })) as Box<dyn NodeEntry>,
+            ),
+            (
+                "counter",
+                Box::new(CounterEntry::new()) as Box<dyn NodeEntry>,
+            ),
+        ])
+    };
+    let rec = record_reference_impl_fed(
+        yaml,
+        live_factories,
+        &[],
+        &[DELTA_MS; STEPS],
+        16,
+        true,
+        None,
+        &["cam"],
+        &[0],
+        None,
+    );
+    let target_at = |step: u64| -> u64 {
+        rec.trace
+            .iter()
+            .find(|r| r.record_type == RECORD_TYPE_STEP_BOUNDARY && r.step == step)
+            .unwrap_or_else(|| panic!("boundary for step {step}"))
+            .fire_time_ns
+    };
+    // Trim trace to resume at step 1; keep counter frames from step 1 onward
+    // (covered), while trimming the unread driver topic's frames to start at
+    // step 3 (late).
+    let mut mid = make_mid_run_with_tap_attach(&rec, 1, target_at(1));
+    let target_3 = target_at(3);
+    mid.messages
+        .get_mut(cam_topic)
+        .expect("cam frames")
+        .retain(|f| WireHeader::read_from_buf(f).is_some_and(|h| h.timestamp_ns >= target_3));
+    let cam_seqs: Vec<u32> = mid.messages[cam_topic]
+        .iter()
+        .map(|f| frame_seq(f))
+        .collect();
+    assert_eq!(
+        cam_seqs,
+        vec![3, 4, 5],
+        "hand oracle: unread driver frames begin at step 3 (seq 3)"
+    );
+    let counter_seqs: Vec<u32> = mid.messages[counter_topic]
+        .iter()
+        .map(|f| frame_seq(f))
+        .collect();
+    assert_eq!(
+        counter_seqs,
+        vec![1, 2, 3, 4, 5],
+        "hand oracle: counter frames cover step 1 onward"
+    );
+
+    let mut cam_sink = cerulion_core::state::VecSink::new();
+    cerulion_core::state_restore::capture_anchor_blob(
+        &DrvCameraNode {
+            connected: false,
+            frames: 1.0,
+            ..Default::default()
+        },
+        &mut cam_sink,
+    )
+    .expect("cam anchor serializes");
+    let mut records = state_records(CHECKPOINT_RUN, 0, 0, &cam_sink.into_inner());
+    records.extend(state_records(
+        CHECKPOINT_RUN,
+        0,
+        1,
+        &anchor_blob(CHECKPOINT_SHAPE, 1),
+    ));
+
+    let stamped = stamped_recorder_json(
+        replay_engine::CoordinationMode::FreeRun,
+        &[("cam", true), ("counter", false)],
+    );
+    let unstamped = ri_free_run_recorder_json();
+
+    let dir = tempfile::tempdir().unwrap();
+    for (stamp_label, recorder_json) in [("stamped", stamped), ("unstamped", unstamped)] {
+        let bag = dir.path().join(format!("unread_driver_{stamp_label}.mcap"));
+        let mut manifest_keys = serde_json::Map::new();
+        manifest_keys.insert("publishers".to_string(), ri_publishers(&rec));
+        write_checkpoint_bag_with_manifest_keys(
+            &mid,
+            &bag,
+            &records,
+            Some(&coverage_for_nodes(&[("cam", 0), ("counter", 1)])),
+            None,
+            None,
+            Some(recorder_json),
+            manifest_keys,
+        );
+        for purpose in [
+            replay_engine::ReplayPurpose::Verify,
+            replay_engine::ReplayPurpose::Resim,
+        ] {
+            let (res, _) = ri_replay(&bag, replay_factories, purpose);
+            let outcome = res.unwrap_or_else(|e| {
+                panic!("{stamp_label}/{purpose:?}: unread driver with late frames must replay: {e}")
+            });
+            assert!(
+                outcome.passed,
+                "{stamp_label}/{purpose:?}: {:?} / {:?}",
+                outcome.violations, outcome.trace_divergence
+            );
+            let resume = outcome.resume.expect("mid-run resume report");
+            assert!(
+                !resume.sequence_seeds.contains_key(cam_topic),
+                "{stamp_label}/{purpose:?}: driver-only topic must not be seeded"
+            );
+            assert_eq!(
+                resume
+                    .sequence_seeds
+                    .get(counter_topic)
+                    .expect("counter topic seeded")
+                    .seed,
+                1,
+                "{stamp_label}/{purpose:?}"
+            );
+        }
+    }
 }
 
 // ===========================================================================
@@ -19723,6 +21118,10 @@ const DECLARED_LITERAL_SHAPE_SITES: &[(&str, &str)] = &[
     ),
     // --- arms that stamp inline, all on `checkpoint_factories` ------------
     (
+        "discovered_state_rings_are_inspectable_but_only_one_can_resume",
+        "the `cp` counter with discovered state rings",
+    ),
+    (
         "a_from_start_bag_that_also_carries_anchors_is_unaffected_by_them",
         "the `cp` counter",
     ),
@@ -19769,6 +21168,18 @@ const DECLARED_LITERAL_SHAPE_SITES: &[(&str, &str)] = &[
     (
         "write_checkpoint_bag_with_params",
         "`GainCounterEntry`, which delegates its shape to `CounterEntry`",
+    ),
+    (
+        "write_late_frames_resume_bag",
+        "the `lt` counter (beside `relay`'s real macro anchor)",
+    ),
+    (
+        "a_mid_run_capture_with_late_unread_driver_output_replays",
+        "the `drvu` counter (beside `cam`'s real macro anchor)",
+    ),
+    (
+        "a_slow_period_producer_whose_first_resumed_frame_lands_after_anchor_still_replays",
+        "`cp2`'s two Period counters (`counter` and `slow`)",
     ),
     // --- not a stamp at all ----------------------------------------------
     (
@@ -21358,7 +22769,7 @@ fn a_believed_role_divergence_is_reported_with_its_suffix_and_gated_by_the_forma
     // ── LEG 1: format 5 ⇒ the role is believed ⇒ two named sites that differ.
     let stamped = dir.path().join("role_divergence_format5.mcap");
     write_bag_with_recorder_json(&rec, &stamped, pre_stamp_recorder_json(lockstep));
-    // This bag is recorded BY THIS BINARY, so it stamps 9
+    // This bag is recorded BY THIS BINARY, so it stamps 13
     // (`SUPPORTED_TRACE_FORMAT`), past 7, the format that says every gated
     // consult wrote a kind-6 record. The reason is
     // stated once here and applies to every `recorded_trace_format` assertion
@@ -23638,13 +25049,17 @@ fn a_hostile_run_count_stands_the_edge_down_rather_than_expanding_it() {
 /// ZERO) and stamped `trace_format` 5 still replays, and reads
 /// occurrence-for-occurrence identically to the same run recorded at 6.
 ///
-/// **Why this arm has to CRAFT its bag.** `stamp_trace_format` stamps 9 on every
+/// **Why this arm has to CRAFT its bag.** `stamp_trace_format` stamps 13 on every
 /// bag this binary writes (every gated consult, and every frame of each batch
-/// that fits its read stage's window, record), so every "corpus" bag elsewhere in this file is a format-**9** bag, a PRECONDITION that roles are
+/// that fits its read stage's window, record, every complete checkpoint part
+/// of a stopped node carries the stopped flag, every read site names its
+/// writer at every checkpoint window head, every stop is a NODE-STOP
+/// record, and every single-frame take is a read record), so every "corpus" bag elsewhere in
+/// this file is a format-**13** bag, a PRECONDITION that roles are
 /// on the wire, never evidence that an older bag is still readable (see
 /// `recorded_trace_format`). No switch makes this binary write a format-5 read
-/// log (`CERULION_READ_LOG_FOLD=off` leaves the stamp at 9, the identity and
-/// consult terms outrank the fold term). Reading an archived bag is a compatibility claim
+/// log (`CERULION_READ_LOG_FOLD=off` leaves the stamp at 12, the node stops,
+/// window heads, stops, identity and consult terms outrank the fold term). Reading an archived bag is a compatibility claim
 /// about bytes this process will not emit, so the bytes are built here by hand,
 /// through the OLD packer itself rather than a transcribed constant, from a
 /// recording stripped of the records those formats never wrote
@@ -23985,7 +25400,7 @@ fn write_capture_bag(rec: &Recording, path: &std::path::Path, covered_through_ns
                 c.write_message(topic, seq, ts, ts, &[&frame[..]])?;
             }
         }
-        for (i, r) in rec.trace.iter().enumerate() {
+        for (i, r) in recorded_at_stamp(&rec.trace, None).iter().enumerate() {
             c.write_scheduler_trace(i as u32, r.fire_time_ns, r.fire_time_ns, r)?;
         }
         Ok(())
@@ -24862,6 +26277,7 @@ fn write_free_run_skewed_bag_on(
 ) {
     let mut rec = Recording {
         stage_rows: serde_json::Value::Null,
+        node_inputs: rec.node_inputs.clone(),
         messages: rec.messages.clone(),
         trace: rec.trace.clone(),
         node_ids: rec.node_ids.clone(),
@@ -25042,6 +26458,7 @@ fn write_free_run_ragged_head_bag(
 ) {
     let mut rec = Recording {
         stage_rows: serde_json::Value::Null,
+        node_inputs: rec.node_inputs.clone(),
         messages: rec.messages.clone(),
         trace: rec.trace.clone(),
         node_ids: rec.node_ids.clone(),
@@ -25101,6 +26518,53 @@ fn a_free_run_bag_with_ragged_heads_is_not_refused_by_the_head_gate() {
         steps + (steps - 1),
         "rank 0's 3 recorded steps + rank 1's 2 (it joined at step 1)"
     );
+}
+
+#[test]
+#[serial]
+fn a_flashback_capture_cannot_start_a_late_rank_fresh() {
+    let mut rec = record_uniform(mp_three_source_yaml(), mp_three_source_factories, &[], 3);
+    rec.messages.get_mut("/mp/src_b/out").unwrap().remove(0);
+    let dir = tempfile::tempdir().unwrap();
+    let coverage = cerulion_bagd::RecordCoverage {
+        version: cerulion_bagd::RECORD_COVERAGE_VERSION,
+        window_capture: true,
+        ..Default::default()
+    };
+    for (name, data) in [
+        (
+            "__cerulion/flashback.json",
+            br#"{"seq":7,"anchor":{"embedded":false}}"#.to_vec(),
+        ),
+        (
+            cerulion_bagd::RECORD_COVERAGE_ATTACHMENT,
+            serde_json::to_vec(&coverage).unwrap(),
+        ),
+    ] {
+        let bag = dir.path().join("late-worker.mcap");
+        write_multi_rank_bag_impl(
+            &rec,
+            mp_rank_of,
+            2,
+            MpLayout::PerStepBatches,
+            &bag,
+            |ranks| ranks[1].retain(|r| r.step >= 1),
+            None,
+            Some(ri_free_run_recorder_json()),
+            None,
+            &[],
+            ProducerAttributionFixture::default(),
+            None,
+            &[(name, &data)],
+        );
+        let err = replay(&bag, mp_three_source_factories, None, None).expect_err(name);
+        assert_eq!(err.exit_code(), 2);
+        assert!(
+            err.to_string()
+                .contains("rank 1 of this free-run capture begins at step 1"),
+            "{name}: {err}"
+        );
+    }
 }
 
 #[test]
@@ -25197,6 +26661,7 @@ fn free_run_per_rank_replay_is_deterministic() {
 fn write_free_run_silent_last_step_bag(rec: &Recording, path: &std::path::Path, silent_step: u64) {
     let mut rec = Recording {
         stage_rows: serde_json::Value::Null,
+        node_inputs: rec.node_inputs.clone(),
         messages: rec.messages.clone(),
         trace: rec.trace.clone(),
         node_ids: rec.node_ids.clone(),
@@ -25314,6 +26779,7 @@ fn write_free_run_ragged_tail_bag(
 ) {
     let mut rec = Recording {
         stage_rows: serde_json::Value::Null,
+        node_inputs: rec.node_inputs.clone(),
         messages: rec.messages.clone(),
         trace: rec.trace.clone(),
         node_ids: rec.node_ids.clone(),
@@ -25477,6 +26943,7 @@ fn the_same_ragged_tail_is_still_tolerated_on_a_lockstep_bag() {
     // same trimming with NO skew.
     let mut trimmed = Recording {
         stage_rows: serde_json::Value::Null,
+        node_inputs: rec.node_inputs.clone(),
         messages: rec.messages.clone(),
         trace: rec.trace.clone(),
         node_ids: rec.node_ids.clone(),
@@ -25570,6 +27037,7 @@ fn write_free_run_unmanifested_producer_bag(
 ) {
     let mut rec = Recording {
         stage_rows: serde_json::Value::Null,
+        node_inputs: rec.node_inputs.clone(),
         messages: rec.messages.clone(),
         trace: rec.trace.clone(),
         node_ids: rec.node_ids.clone(),
@@ -25742,6 +27210,7 @@ fn write_mid_run_bag(
 ) {
     let mut rec = Recording {
         stage_rows: serde_json::Value::Null,
+        node_inputs: rec.node_inputs.clone(),
         messages: rec.messages.clone(),
         trace: rec
             .trace
@@ -26139,13 +27608,42 @@ fn ls_sink_records(
 /// every step, the steps after the stop included. That last fact is what a
 /// stopped node leaves in a bag. Each of the sink's two read sites carries one
 /// producer annotation, at step 0: the counter is the one writer, so its run
-/// never closes.
+/// never closes, and no step is a window head, so no boundary is flagged.
 fn ls_reference(stop_at: u64) -> Recording {
-    let rec = record_uniform_with_read_log(
+    ls_reference_recorded(stop_at, &[], &[0], &[0])
+}
+
+/// [`ls_reference`] recorded as a recorder with a checkpoint due at the
+/// resumed bag's anchor step (`LS_FIRST_STEP - 1`) records it: the boundary of
+/// [`LS_FIRST_STEP`] carries the reopen flag and no other does, and each read
+/// site names the counter again at its first read from that step on. The
+/// drain site reads at every step, so it opens at 0 and at
+/// [`LS_FIRST_STEP`]; the body site reads only at the sink's fires, so it
+/// opens again only when the sink still fires there.
+fn ls_reference_at_window_head(stop_at: u64) -> Recording {
+    let body = if stop_at >= LS_FIRST_STEP {
+        vec![0, LS_FIRST_STEP]
+    } else {
+        vec![0]
+    };
+    ls_reference_recorded(stop_at, &[LS_FIRST_STEP - 1], &body, &[0, LS_FIRST_STEP])
+}
+
+/// The stopping-sink recording under `window_heads`, checked against the
+/// hand oracle above plus the steps each read site's annotations land on
+/// (`body_heads`, `drain_heads`).
+fn ls_reference_recorded(
+    stop_at: u64,
+    window_heads: &[u64],
+    body_heads: &[u64],
+    drain_heads: &[u64],
+) -> Recording {
+    let rec = record_uniform_with_read_log_at(
         ls_yaml(),
         || ls_factories(SinkFailure::Fatal(stop_at as f64)),
         &[],
         LS_STEPS,
+        window_heads,
     );
     let counter: Vec<f64> = rec.messages["/stop/counter/out"]
         .iter()
@@ -26182,16 +27680,18 @@ fn ls_reference(stop_at: u64) -> Recording {
         (0..LS_STEPS as u64).collect::<Vec<_>>(),
         "the boundary drain counts the sink's input at every step, after the stop too"
     );
-    for role in [ReadSiteRole::Body, ReadSiteRole::Drain] {
+    for (role, heads) in [
+        (ReadSiteRole::Body, body_heads),
+        (ReadSiteRole::Drain, drain_heads),
+    ] {
         let (_, annotated) = ls_sink_records(
             &rec,
             cerulion_core::read_outcome::ReadOutcomeKind::Producer,
             role,
         );
         assert_eq!(
-            annotated,
-            vec![0],
-            "the {role:?} site's writer run opens at step 0"
+            annotated, heads,
+            "the {role:?} site's writer run opens at step 0 and at each window head it reads in"
         );
     }
     rec
@@ -26208,6 +27708,17 @@ fn write_ls_resumed_bag(
     name: &str,
     rec: &Recording,
     sink_anchor: bool,
+) -> std::path::PathBuf {
+    write_ls_resumed_bag_stamped(dir, name, rec, sink_anchor, ri_free_run_recorder_json())
+}
+
+/// [`write_ls_resumed_bag`] stamped by `recorder_json`.
+fn write_ls_resumed_bag_stamped(
+    dir: &tempfile::TempDir,
+    name: &str,
+    rec: &Recording,
+    sink_anchor: bool,
+    recorder_json: Vec<u8>,
 ) -> std::path::PathBuf {
     let mid = make_mid_run(rec, LS_FIRST_STEP);
     let bag = dir.path().join(name);
@@ -26245,7 +27756,7 @@ fn write_ls_resumed_bag(
         Some(&coverage_for_nodes(&named)),
         None,
         None,
-        Some(ri_free_run_recorder_json()),
+        Some(recorder_json),
         manifest_keys,
     );
     bag
@@ -26278,12 +27789,12 @@ fn resim_exit(outcome: &ReplayOutcome, verify: bool) -> u8 {
 }
 
 /// A `--verify` replay of a stopping-sink bag that begins at
-/// [`LS_FIRST_STEP`] is refused before its first step: the sink's first read
-/// in the bag continues the counter's writer run, which the recording opened
-/// with a producer annotation at step 0, before the bag's first step, so the
-/// read names no writer and a replay fed by read identity cannot feed it
-/// (`read_identity_absent`, exit 2).
-fn assert_ls_verify_refuses(bag: &std::path::Path, fails: SinkFailure) {
+/// [`LS_FIRST_STEP`], recorded with no window head there, is refused before
+/// its first step: the sink's first read in the bag continues the counter's
+/// writer run, which the recording opened with a producer annotation at step
+/// 0, before the bag's first step, so the read names no writer and a replay
+/// fed by read identity cannot feed it (`read_identity_absent`, exit 2).
+fn assert_ls_verify_refuses(bag: &std::path::Path, fails: SinkFailure) -> ReplayError {
     let (refused, _) = ri_replay(
         bag,
         || ls_factories(fails),
@@ -26306,21 +27817,27 @@ fn assert_ls_verify_refuses(bag: &std::path::Path, fails: SinkFailure) {
         other => panic!("expected ReadLogNotEnforceable, got {other:?}"),
     }
     assert_eq!(err.exit_code(), 2, "not replay-grade for a fed replay");
+    err
 }
 
 /// A sink stopped at its third frame (step 2), the step before a resumed pass's
 /// anchor, fires nothing and reads nothing in the slice while its boundary
-/// drain counts one frame per step. The bag records no stop.
+/// drain counts one frame per step. The bag's checkpoint holds no part for the
+/// sink, so it does not state the stop, even at the trace format this build's
+/// recorder stamps, where a part would.
 ///
-/// `--verify` refuses the bag before its first step ([`assert_ls_verify_refuses`],
-/// exit 2), so it reaches no verdict on the sink and passes nothing. A neutral
+/// The bag is recorded with a checkpoint due at its anchor, so every read site
+/// names the counter again at its first read of the bag: `--verify` feeds the
+/// slice by read identity (the sink's drain reads one frame at each of the
+/// eight steps 4 to 11, and its body reads nothing) and stands the same rule
+/// down by name. A neutral
 /// `--resim all` replays it, and its resumed pass cannot tell the stop from a
 /// node the scheduler never fired: at depth 1 and one writer the fourth count
 /// in the slice (step 7) passes the reads, two frames in delivery and the one
 /// queue excused before a first fire, and the unread-frame rule stands down by
 /// name. The stand-down is not silent: it is a `stand_down` note with its code
-/// beside the judged `latest_before_first_fire` note, and one WARN line on
-/// stderr names the node and the code. It is not a finding either, so the
+/// beside the judged `latest_before_first_fire` note, and each resumed run
+/// logs one WARN line that names the node and the code. It is not a finding either, so the
 /// outcome passes and moves no exit code. The same recording replayed from its
 /// start under `--verify` is fed by read identity, re-executes the stop, stands
 /// nothing down and exits 0.
@@ -26329,9 +27846,26 @@ fn assert_ls_verify_refuses(bag: &std::path::Path, fails: SinkFailure) {
 #[tracing_test::traced_test]
 fn a_latest_node_stopped_before_a_resumed_pass_stands_down_by_name_and_is_not_silent() {
     let dir = tempfile::tempdir().unwrap();
-    let rec = ls_reference(2);
+    let rec = ls_reference_at_window_head(2);
     let bag = write_ls_resumed_bag(&dir, "ls_stopped_before.mcap", &rec, false);
-    assert_ls_verify_refuses(&bag, SinkFailure::Fatal(2.0));
+    let (verified, _) = ri_replay(
+        &bag,
+        || ls_factories(SinkFailure::Fatal(2.0)),
+        replay_engine::ReplayPurpose::Verify,
+    );
+    let verified = verified.expect("the resumed --verify replay runs");
+    assert_eq!(ri_assert_fed(&verified), (8, 8), "{verified:?}");
+    assert!(verified.passed, "{verified:?}");
+    assert_eq!(resim_exit(&verified, true), 0, "{verified:?}");
+    assert!(
+        has_stand_down(
+            &verified,
+            LS_SINK,
+            replay_rederive::StandDownReason::LatestUnfiredSinceAnchor
+        ),
+        "{:?}",
+        stand_down_details(&verified)
+    );
 
     let (outcome, _) = ri_replay(
         &bag,
@@ -26441,10 +27975,12 @@ fn a_latest_node_stopped_before_a_resumed_pass_stands_down_by_name_and_is_not_si
                     && l.contains("code=\"latest_unfired_since_anchor\"")
             })
             .collect();
+        // One per resumed run: the `--verify` replay and the neutral resim.
         match loud.as_slice() {
-            [line] if line.contains("node_id=sink") => Ok(()),
+            [a, b] if a.contains("node_id=sink") && b.contains("node_id=sink") => Ok(()),
             _ => Err(format!(
-                "expected exactly one WARN naming the sink and the code, got {}: {loud:?}",
+                "expected one WARN naming the sink and the code per resumed run, got {}: \
+                 {loud:?}",
                 loud.len()
             )),
         }
@@ -26458,21 +27994,106 @@ fn a_latest_node_stopped_before_a_resumed_pass_stands_down_by_name_and_is_not_si
 /// there, and the recording holds no fire after it while the boundary drain
 /// keeps counting.
 ///
-/// `--verify` refuses the bag before its first step ([`assert_ls_verify_refuses`],
-/// exit 2). A neutral `--resim all` replays it, and the slice shows the node
-/// running, so the unread-frame rule judges it: the fourth count after the fire
+/// The bag is recorded with a checkpoint due at its anchor, so `--verify` feeds
+/// the slice by read identity (the sink's body reads one frame at each of its
+/// fires at steps 4 to 6 and its drain one at each of the eight steps 4 to 11).
+/// The bag holds the stop as a NODE-STOP record, so the schedule check judges
+/// the sink by it and owes it no fire after step 6: under `--verify` (exit 6)
+/// and in a neutral `--resim all` the finding is the recorded stop the
+/// candidate did not make, a fire-schedule finding with nothing stood down,
+/// which the neutral summary reports as a differing fire schedule. The same
+/// recording stamped 11, the window-heads format (`--verify` refuses a bag that
+/// begins mid-run below it), says nothing about stops, and the slice shows the
+/// node running, so the unread-frame rule judges it, under `--verify` (fed the
+/// same way, exit 6) and in the neutral resim: the fourth count after the fire
 /// at step 6 (step 10) passes the frame that fire's read took and two in
-/// delivery, a fire-schedule finding (the class `--verify` exits 6 on) with
-/// nothing stood down, which the neutral summary reports as a differing fire
-/// schedule. The build the recording ran re-executes the stop at step 6 and
+/// delivery. The build the recording ran re-executes the stop at step 6 and
 /// re-derives clean, with nothing stood down either.
 #[test]
 #[serial]
 fn a_latest_node_that_runs_in_a_resumed_pass_and_then_misses_a_fire_is_still_convicted() {
     let dir = tempfile::tempdir().unwrap();
-    let rec = ls_reference(6);
+    let rec = ls_reference_at_window_head(6);
     let bag = write_ls_resumed_bag(&dir, "ls_stops_inside.mcap", &rec, true);
-    assert_ls_verify_refuses(&bag, SinkFailure::Logic(6.0));
+    let (verified, _) = ri_replay(
+        &bag,
+        || ls_factories(SinkFailure::Logic(6.0)),
+        replay_engine::ReplayPurpose::Verify,
+    );
+    let verified = verified.expect("the resumed --verify replay runs");
+    assert_eq!(ri_assert_fed(&verified), (11, 11), "{verified:?}");
+    assert_eq!(
+        verified
+            .trace_divergence
+            .as_ref()
+            .map(|d| d.detail.as_str()),
+        Some(
+            "fire-schedule divergence: rank 0 step 6: the recording stops node 'sink' at its \
+             fire 1 of the step (returned_fatal_error), and this re-execution does not stop it \
+             there"
+        )
+    );
+    assert_eq!(resim_exit(&verified, true), 6, "{verified:?}");
+
+    let (stamped, _) = ri_replay(
+        &bag,
+        || ls_factories(SinkFailure::Logic(6.0)),
+        replay_engine::ReplayPurpose::Resim,
+    );
+    let stamped = stamped.expect("the resumed neutral resim runs");
+    assert_eq!(
+        stamped.trace_divergence.as_ref().map(|d| d.detail.as_str()),
+        Some(
+            "fire-schedule divergence: rank 0 step 6: the recording stops node 'sink' at its \
+             fire 1 of the step (returned_fatal_error), and this re-execution does not stop it \
+             there"
+        )
+    );
+    assert!(!stamped.passed);
+    assert_eq!(resim_exit(&stamped, false), 0, "{stamped:?}");
+    assert_eq!(resim_exit(&stamped, true), 6, "{stamped:?}");
+    assert!(
+        stand_down_details(&stamped).is_empty(),
+        "a recorded stop is judged, never stood down: {:?}",
+        stand_down_details(&stamped)
+    );
+    let (stopping, _) = ri_replay(
+        &bag,
+        || ls_factories(SinkFailure::Fatal(6.0)),
+        replay_engine::ReplayPurpose::Resim,
+    );
+    let stopping = stopping.expect("the resumed neutral resim runs");
+    assert!(
+        stopping.passed && stopping.trace_divergence.is_none(),
+        "the build the recording ran re-executes the recorded stop: {stopping:?}"
+    );
+
+    let bag = write_ls_resumed_bag_stamped(
+        &dir,
+        "ls_stops_inside_below.mcap",
+        &rec,
+        true,
+        ri_recorder_json_at(replay_engine::WINDOW_HEADS_MIN_TRACE_FORMAT),
+    );
+    let (verified, _) = ri_replay(
+        &bag,
+        || ls_factories(SinkFailure::Logic(6.0)),
+        replay_engine::ReplayPurpose::Verify,
+    );
+    let verified = verified.expect("the resumed --verify replay runs");
+    assert_eq!(ri_assert_fed(&verified), (11, 11), "{verified:?}");
+    let missed = verified
+        .trace_divergence
+        .as_ref()
+        .expect("the missed fire is a fire-schedule divergence under --verify too");
+    assert!(
+        missed
+            .detail
+            .contains("node 'sink' step 10 consume = latest fire count"),
+        "{}",
+        missed.detail
+    );
+    assert_eq!(resim_exit(&verified, true), 6, "{verified:?}");
 
     let (candidate, _) = ri_replay(
         &bag,
@@ -26547,6 +28168,2882 @@ fn a_latest_node_that_runs_in_a_resumed_pass_and_then_misses_a_fire_is_still_con
     );
 }
 
+// ===========================================================================
+// Checkpoint window heads
+//
+// A recorder with a checkpoint due at a step reopens every read site's writer
+// run at that step's end, so each site names its writer again at its first
+// read that serves a frame from the next step on, and the next step's
+// boundary carries the reopen flag. A bag that begins at that window head
+// therefore names the writer of every read in it, and `--verify` feeds it by
+// read identity. Each window-head fixture below is recorded by the reference
+// run with that reopen applied through the production
+// `reopen_writer_runs_where`.
+// ===========================================================================
+
+/// The part a format 11 recorder writes for the stopped latest sink at the
+/// anchor: the stopped flag and the recording's pending count there.
+fn ls_stopped_part(rec: &Recording) -> Vec<u8> {
+    let section = NodeFrameworkState {
+        pending_data_count: rec.pending_after[LS_SINK][(LS_FIRST_STEP - 1) as usize],
+        ..stopped_section()
+    };
+    part_with_section(&StoppingLatestSinkNode::default(), &section)
+}
+
+/// The stopped latest sink's resumed bag at its window head, holding the part
+/// a format 11 recorder writes for it ([`ls_stopped_part`]).
+fn ls_window_head_bag(dir: &tempfile::TempDir, name: &str) -> std::path::PathBuf {
+    let rec = ls_reference_at_window_head(2);
+    write_stop_resumed_bag(
+        dir,
+        name,
+        &rec,
+        &ls_stopped_part(&rec),
+        ri_free_run_recorder_json(),
+    )
+}
+
+/// A one-rank free-run bag that begins mid-run, at the window head after its
+/// anchor, is fed by read identity under `--verify`. The sink stopped at step
+/// 2, before the anchor, and the checkpoint states it stopped, so in the slice
+/// it fires nothing and its body reads nothing, while its drain reads one
+/// frame at each of the eight steps 4 to 11, the first of them right after the
+/// annotation naming the counter that the window head restated. Hand count:
+/// eight reads, eight frames; the outcome passes with nothing stood down.
+#[test]
+#[serial]
+fn a_mid_run_one_rank_bag_is_fed_by_read_identity_from_its_window_head() {
+    let dir = tempfile::tempdir().unwrap();
+    let bag = ls_window_head_bag(&dir, "ls_window_head.mcap");
+    let (verified, _) = ri_replay(
+        &bag,
+        || ls_factories(SinkFailure::Fatal(2.0)),
+        replay_engine::ReplayPurpose::Verify,
+    );
+    let verified = verified.expect("the resumed --verify replay runs");
+    assert_eq!(ri_assert_fed(&verified), (8, 8), "{verified:?}");
+    let resume = verified
+        .resume
+        .as_ref()
+        .expect("a mid-run bag reports its resume");
+    assert_eq!(resume.first_replay_step, LS_FIRST_STEP);
+    assert_eq!(resume.stopped_at_anchor, vec![LS_SINK.to_string()]);
+    assert!(verified.passed, "{verified:?}");
+    assert!(
+        verified.trace_divergence.is_none(),
+        "{:?}",
+        verified.trace_divergence
+    );
+    assert!(
+        verified.rederivation_notes.is_empty(),
+        "{:?}",
+        verified.rederivation_notes
+    );
+    assert_eq!(resim_exit(&verified, true), 0);
+}
+
+/// A bag that begins mid-run below trace format 11 holds no annotation at its
+/// first step, so `--verify` refuses it before its first step and says to
+/// record the run again: the stopping-sink recording with no window head,
+/// stamped at trace format 10, in the exact text an operator reads, exit 2.
+/// No step ran: a resumed pass logs its "resuming from a recorded checkpoint"
+/// INFO line before its first step, and the refused replay logs none; CONTROL:
+/// a neutral `--resim all` of the same bag logs that one line.
+#[test]
+#[serial]
+#[tracing_test::traced_test]
+fn a_mid_run_bag_below_format_eleven_says_to_record_again() {
+    let dir = tempfile::tempdir().unwrap();
+    let rec = ls_reference(2);
+    let bag = write_ls_resumed_bag_stamped(
+        &dir,
+        "ls_below_eleven.mcap",
+        &rec,
+        false,
+        ri_recorder_json_at(10),
+    );
+    let err = assert_ls_verify_refuses(&bag, SinkFailure::Fatal(2.0));
+    assert_eq!(
+        err.to_string(),
+        "this recording's read log cannot be enforced on edge sink.inp [read_identity_absent]: \
+         node 'sink', input 'inp' (topic '/stop/counter/out'), step 4, writer none, sequence \
+         4: the read popped frames and the recording names no writer for them. This bag \
+         begins mid-run and was recorded at trace format 10, which names a writer only where \
+         its run starts, so this read continues a writer run the bag does not hold. \
+         Recordings at trace format 11 or later name the writer at every checkpoint window. \
+         Record the run again with this build to verify it, or replay this bag with --resim \
+         all and no --verify."
+    );
+    let resumes = |lines: &[&str]| {
+        lines
+            .iter()
+            .filter(|l| {
+                l.split_whitespace().any(|t| t == "INFO")
+                    && l.contains("replay: resuming from a recorded checkpoint")
+            })
+            .count()
+    };
+    logs_assert(|lines: &[&str]| match resumes(lines) {
+        0 => Ok(()),
+        n => Err(format!(
+            "the refused replay reached its resumed pass: {n} resume INFO line(s)"
+        )),
+    });
+    let (resumed, _) = ri_replay(
+        &bag,
+        || ls_factories(SinkFailure::Fatal(2.0)),
+        replay_engine::ReplayPurpose::Resim,
+    );
+    resumed.expect("the neutral resim of the same bag runs its resumed pass");
+    logs_assert(|lines: &[&str]| match resumes(lines) {
+        1 => Ok(()),
+        n => Err(format!(
+            "the resumed pass logs one resume INFO line, got {n}"
+        )),
+    });
+}
+
+/// A STEP_BOUNDARY record that sets a flag bit trace format 11 does not define
+/// refuses the bag before its first step, naming the rank, the step and the
+/// bits, exit 2. CONTROL: the same records stamped at trace format 10, whose
+/// boundaries' flags word is not read, replay. No step ran in the refused
+/// replay: a resumed pass logs one INFO line saying it keeps the stopped sink
+/// stopped, and across both replays exactly one such line names the sink, the
+/// control's.
+#[test]
+#[serial]
+#[tracing_test::traced_test]
+fn an_unknown_boundary_flag_bit_refuses_before_step_one() {
+    let dir = tempfile::tempdir().unwrap();
+    let mut rec = ls_reference_at_window_head(2);
+    for r in rec.trace.iter_mut() {
+        if r.record_type == RECORD_TYPE_STEP_BOUNDARY && r.step == 6 {
+            r.global_level = 0b11;
+        }
+    }
+    let part = ls_stopped_part(&rec);
+    let make = || ls_factories(SinkFailure::Fatal(2.0));
+    let bag = write_stop_resumed_bag(
+        &dir,
+        "ls_bad_flag.mcap",
+        &rec,
+        &part,
+        ri_free_run_recorder_json(),
+    );
+    let (refused, _) = ri_replay(&bag, make, replay_engine::ReplayPurpose::Resim);
+    let err = refused.expect_err("an undefined flag bit refuses the bag");
+    assert_eq!(err.exit_code(), 2);
+    assert!(
+        matches!(err, ReplayError::RecordingInconsistent { .. }),
+        "{err:?}"
+    );
+    assert_eq!(
+        err.to_string(),
+        format!(
+            "bag internal consistency check failed: rank 0's STEP_BOUNDARY record of step 6 sets \
+             flag bits 0x2, which trace format {} does not define (it defines bit 0 alone, the \
+             reopened writer runs) \u{2014} the recording is corrupt or hand-edited; re-record \
+             with `cerulion graph run --record`",
+            replay_engine::SUPPORTED_TRACE_FORMAT
+        )
+    );
+
+    let at_ten = write_stop_resumed_bag(
+        &dir,
+        "ls_bad_flag_10.mcap",
+        &rec,
+        &part,
+        ri_recorder_json_at(10),
+    );
+    let (replayed, _) = ri_replay(&at_ten, make, replay_engine::ReplayPurpose::Resim);
+    let replayed = replayed.expect("below 11 the flags word is not read");
+    assert!(replayed.passed, "{replayed:?}");
+    logs_assert(|lines: &[&str]| {
+        let kept = lines
+            .iter()
+            .filter(|l| {
+                l.split_whitespace().any(|t| t == "INFO")
+                    && l.contains("node_id=sink")
+                    && l.contains("keeps it stopped")
+            })
+            .count();
+        match kept {
+            1 => Ok(()),
+            n => Err(format!(
+                "one resumed pass, the control's, keeps the sink stopped: {n} line(s)"
+            )),
+        }
+    });
+}
+
+/// Two `--verify` replays of one window-head bag write byte-identical reports.
+#[test]
+#[serial]
+fn two_verify_reports_of_one_window_head_bag_are_byte_identical() {
+    let dir = tempfile::tempdir().unwrap();
+    let bag = ls_window_head_bag(&dir, "ls_window_head_twice.mcap");
+    let reports = ri_two_reports(dir.path(), "ls_window_head", |report| {
+        ri_replay_reporting(
+            &bag,
+            || ls_factories(SinkFailure::Fatal(2.0)),
+            replay_engine::ReplayPurpose::Verify,
+            None,
+            None,
+            Some(report),
+        )
+        .0
+    });
+    assert_eq!(
+        reports[0]["resume"]["stopped_at_anchor"],
+        serde_json::json!([LS_SINK])
+    );
+}
+
+/// The FIFO sink stopped on frame 3 at the anchor step, in a bag recorded with
+/// the checkpoint due there and holding the stopped part a format 11 recorder
+/// writes: the window head restates the counter before the drain's one read of
+/// the slice (frame 4, at step 4, frozen unfired), so `--verify` feeds that
+/// read by identity, one read and one frame, and the stopped node owes no
+/// fire: the outcome passes, exit 0.
+#[test]
+#[serial]
+fn a_stopped_fifo_sink_bag_is_fed_under_verify_from_its_window_head() {
+    let dir = tempfile::tempdir().unwrap();
+    let rec = fifo_stopped_at_anchor_reference_at(&[LS_FIRST_STEP - 1]);
+    let (_, annotated) = ls_sink_records(
+        &rec,
+        cerulion_core::read_outcome::ReadOutcomeKind::Producer,
+        ReadSiteRole::Drain,
+    );
+    assert_eq!(
+        annotated,
+        vec![0, LS_FIRST_STEP],
+        "the drain site names the counter at step 0 and again at the window head"
+    );
+    let bag = write_stop_resumed_bag(
+        &dir,
+        "fifo_window_head.mcap",
+        &rec,
+        &fifo_sink_part(&rec, true),
+        ri_free_run_recorder_json(),
+    );
+    let (verified, _) = ri_replay(
+        &bag,
+        || fifo_sink_factories(3.0),
+        replay_engine::ReplayPurpose::Verify,
+    );
+    let verified = verified.expect("the resumed --verify replay runs");
+    assert_eq!(ri_assert_fed(&verified), (1, 1), "{verified:?}");
+    assert_eq!(
+        verified
+            .resume
+            .as_ref()
+            .map(|r| r.stopped_at_anchor.clone()),
+        Some(vec![LS_SINK.to_string()])
+    );
+    assert!(verified.passed, "{verified:?}");
+    assert_eq!(resim_exit(&verified, true), 0);
+}
+
+/// The co-consumer shape of
+/// `a_stopped_fifo_co_consumer_does_not_cap_a_running_consumers_pre_anchor_band`
+/// at its window head, under `--verify`: two FIFO
+/// relays of one external topic, `running`, and `stopped`, which stopped on
+/// frame 2 at the anchor step, recorded with a checkpoint due there and
+/// stamped free-run so a fed replay reads it. The topic has no writer in the
+/// graph, so each relay's read names its writer before every read, and the
+/// window head adds no annotation on this edge: the test pins a stopped
+/// co-consumer fed under `--verify`. In the slice (steps 3 to 5) `running` reads the one frame each step publishes,
+/// frames 3 to 5, and `stopped`'s drain pops frame 3 at step 3 after its stop,
+/// holds it unfired and pops nothing since. The checkpoint states both relays'
+/// served cursor (frame 2) and `stopped`'s stop. Hand count: four reads, four
+/// frames; the stopped relay owes no fire, and the outcome passes, exit 0.
+#[test]
+#[serial]
+fn a_stopped_fifo_co_consumer_bag_is_fed_under_verify() {
+    use cerulion_core::trace_ring::READ_OUTCOME_PRODUCER;
+    let dir = tempfile::tempdir().unwrap();
+    // Frame k carries `10 * k + 1`, so 21 is frame 2, published at the anchor step.
+    let ids = [("running", None), ("stopped", Some(21.0))];
+    let make = || fifo_relay_factories(&ids);
+    let per_step: Vec<f64> = (0..CP_STEPS).map(|k| (k * 10 + 1) as f64).collect();
+    let anchor_step = CP_FIRST_STEP - 1;
+    let rec = record_uniform_with_read_log_at(
+        &fifo_relays_yaml(&["running", "stopped"]),
+        make,
+        &[ExternalDrive::singles(CP4_EXT_TOPIC, per_step)],
+        CP_STEPS,
+        &[anchor_step],
+    );
+    let anchor_clock = cp_anchor_clock(&rec);
+    let running_cursor = relay_service_cursor(&rec, CP4_EXT_TOPIC, "/xr/running/out", anchor_clock);
+    assert_eq!(
+        running_cursor, 2,
+        "PREMISE: the running relay served frames 0 to 2 by the anchor"
+    );
+    let slice_reads = |node: &str| -> Vec<(u64, u64)> {
+        ri_node_reads(&rec, node)
+            .into_iter()
+            .filter(|r| r.0 >= CP_FIRST_STEP && r.1 != READ_OUTCOME_PRODUCER)
+            .filter(|r| r.2 != READ_OUTCOME_NO_FRAME)
+            .map(|r| (r.0, r.2))
+            .collect()
+    };
+    assert_eq!(slice_reads("running"), vec![(3, 3), (4, 4), (5, 5)]);
+    assert_eq!(slice_reads("stopped"), vec![(3, 3)]);
+    let section = |id: &str, cursor: u32, stopped: bool| NodeFrameworkState {
+        pending_data_count: rec.pending_after[id][anchor_step as usize],
+        input_service: Some([("inp".to_string(), Some(cursor))].into_iter().collect()),
+        stopped,
+        ..Default::default()
+    };
+    let mut records = state_records(
+        CHECKPOINT_RUN,
+        anchor_step,
+        0,
+        &part_with_section(
+            &StoppingFifoRelayNode::default(),
+            &section("running", running_cursor, false),
+        ),
+    );
+    records.extend(state_records(
+        CHECKPOINT_RUN,
+        anchor_step,
+        1,
+        &part_with_section(
+            &StoppingFifoRelayNode::default(),
+            &section("stopped", 2, true),
+        ),
+    ));
+    let mid = make_mid_run(&rec, CP_FIRST_STEP);
+    let bag = dir.path().join("co_consumer_window_head.mcap");
+    let mut manifest_keys = serde_json::Map::new();
+    manifest_keys.insert("read_log_capacity".to_string(), serde_json::json!(0));
+    manifest_keys.insert("read_log_capacities".to_string(), rec.stage_rows.clone());
+    manifest_keys.insert("publishers".to_string(), ri_publishers(&rec));
+    write_checkpoint_bag_with_manifest_keys(
+        &mid,
+        &bag,
+        &records,
+        Some(&coverage_for_nodes(&[("running", 0), ("stopped", 1)])),
+        None,
+        None,
+        Some(ri_free_run_recorder_json()),
+        manifest_keys,
+    );
+    let (verified, _) = ri_replay(&bag, make, replay_engine::ReplayPurpose::Verify);
+    let verified = verified.expect("the resumed --verify replay runs");
+    assert_eq!(ri_assert_fed(&verified), (4, 4), "{verified:?}");
+    assert_eq!(
+        verified
+            .resume
+            .as_ref()
+            .map(|r| r.stopped_at_anchor.clone()),
+        Some(vec!["stopped".to_string()])
+    );
+    assert!(verified.passed, "{verified:?}");
+    assert_eq!(resim_exit(&verified, true), 0);
+}
+
+// ===========================================================================
+// A node the checkpoint states as stopped
+//
+// From trace format 10 a checkpoint states each node the scheduler had
+// stopped: the node's framework section carries the stopped flag. These bags
+// carry that part, built by the encoder `cerulion_core`'s `state_restore_test`
+// pins to its hand vectors, and a resumed replay keeps the node stopped: it
+// stays disabled with its `block` slots released, is expected to fire at no
+// step, and is listed under `resume.stopped_at_anchor`.
+// ===========================================================================
+
+/// The section a recorder writes for a stopped node with nothing else to state.
+fn stopped_section() -> NodeFrameworkState {
+    NodeFrameworkState {
+        stopped: true,
+        ..Default::default()
+    }
+}
+
+/// `state`'s anchor part carrying `section`, through the production encoder.
+fn part_with_section<T: cerulion_core::state::CerulionState>(
+    state: &T,
+    section: &NodeFrameworkState,
+) -> Vec<u8> {
+    let mut sink = VecSink::new();
+    cerulion_core::state_restore::capture_anchor_blob_with_framework(state, section, &mut sink)
+        .expect("the part fits an unbounded sink");
+    sink.into_inner()
+}
+
+/// A bag of `rec` that begins at [`LS_FIRST_STEP`], stamped by
+/// `recorder_json`: the counter's anchor at the step before it, then each
+/// `(node, ring index, records)` in `parts`. Its manifest carries the staging
+/// rows and the publisher table a recorder stamps.
+fn write_stop_bag_with(
+    dir: &tempfile::TempDir,
+    name: &str,
+    rec: &Recording,
+    parts: &[(&str, u32, Vec<Vec<u8>>)],
+    recorder_json: Vec<u8>,
+) -> std::path::PathBuf {
+    write_stop_bag_at(dir, name, rec, LS_FIRST_STEP, parts, recorder_json)
+}
+
+/// [`write_stop_bag_with`] for a bag that begins at `first_step`.
+fn write_stop_bag_at(
+    dir: &tempfile::TempDir,
+    name: &str,
+    rec: &Recording,
+    first_step: u64,
+    parts: &[(&str, u32, Vec<Vec<u8>>)],
+    recorder_json: Vec<u8>,
+) -> std::path::PathBuf {
+    let mid = make_mid_run(rec, first_step);
+    write_stop_bag_of(dir, name, rec, &mid, first_step, parts, recorder_json)
+}
+
+/// [`write_stop_bag_at`] keeping the records of `mid`, `rec` from
+/// `first_step` on.
+fn write_stop_bag_of(
+    dir: &tempfile::TempDir,
+    name: &str,
+    rec: &Recording,
+    mid: &Recording,
+    first_step: u64,
+    parts: &[(&str, u32, Vec<Vec<u8>>)],
+    recorder_json: Vec<u8>,
+) -> std::path::PathBuf {
+    let bag = dir.path().join(name);
+    // The counter published `0..first_step` up to the anchor step.
+    let mut records = state_records(
+        CHECKPOINT_RUN,
+        first_step - 1,
+        0,
+        &anchor_blob(CHECKPOINT_SHAPE, first_step),
+    );
+    let mut named: Vec<(&str, u32)> = vec![(CP_NODE, 0)];
+    for (node, idx, node_records) in parts {
+        records.extend(node_records.iter().cloned());
+        named.push((node, *idx));
+    }
+    let mut manifest_keys = serde_json::Map::new();
+    manifest_keys.insert("read_log_capacity".to_string(), serde_json::json!(0));
+    manifest_keys.insert("read_log_capacities".to_string(), rec.stage_rows.clone());
+    manifest_keys.insert("publishers".to_string(), ri_publishers(rec));
+    write_checkpoint_bag_with_manifest_keys(
+        mid,
+        &bag,
+        &records,
+        Some(&coverage_for_nodes(&named)),
+        None,
+        None,
+        Some(recorder_json),
+        manifest_keys,
+    );
+    bag
+}
+
+/// [`write_stop_bag_with`] holding the sink's `part` at ring index 1.
+fn write_stop_resumed_bag(
+    dir: &tempfile::TempDir,
+    name: &str,
+    rec: &Recording,
+    part: &[u8],
+    recorder_json: Vec<u8>,
+) -> std::path::PathBuf {
+    let records = state_records(CHECKPOINT_RUN, LS_FIRST_STEP - 1, 1, part);
+    write_stop_bag_with(dir, name, rec, &[(LS_SINK, 1, records)], recorder_json)
+}
+
+/// The stopping sink's `consume = latest` twin read through ONE subscriber:
+/// with no `sample(N)` its trigger input shares the boundary drain's, so a
+/// step whose drain popped a frame owes the node one fire.
+#[cerulion_node]
+#[derive(Default)]
+struct StoppingUnifiedSinkNode {
+    #[input(trigger, consume = latest, depth = 1)]
+    inp: Vector3,
+    #[output]
+    out: Vector3,
+    /// How this build fails, if at all; a restore leaves it as built.
+    #[cerulion(reconstruct)]
+    fails: Option<SinkFailure>,
+}
+
+#[cerulion_node_impl]
+impl StoppingUnifiedSinkNode {
+    fn tick(&mut self) -> Result<(), NodeError> {
+        if let Some(SinkFailure::Fatal(at)) = self.fails {
+            if self.inp.x >= at {
+                return Err(NodeError::Fatal("the sink stops at this frame".to_string()));
+            }
+        }
+        self.out.x = self.inp.x + 100.0;
+        Ok(())
+    }
+}
+
+/// A per-message FIFO sink that paces the counter through a `block` input of
+/// depth 2, so each frame it has not read holds one of the counter's slots.
+#[cerulion_node]
+#[derive(Default)]
+struct StoppingBlockSinkNode {
+    #[input(trigger, backpressure = block, depth = 2)]
+    inp: Vector3,
+    #[output]
+    out: Vector3,
+    /// How this build fails, if at all; a restore leaves it as built.
+    #[cerulion(reconstruct)]
+    fails: Option<SinkFailure>,
+}
+
+#[cerulion_node_impl]
+impl StoppingBlockSinkNode {
+    fn tick(&mut self) -> Result<(), NodeError> {
+        if let Some(SinkFailure::Fatal(at)) = self.fails {
+            if self.inp.x >= at {
+                return Err(NodeError::Fatal("the sink stops at this frame".to_string()));
+            }
+        }
+        self.out.x = self.inp.x + 100.0;
+        Ok(())
+    }
+}
+
+/// The counter read by a sink of `sink_type`, under the stopping-sink ids.
+fn stop_yaml(sink_type: &str) -> String {
+    ls_yaml().replace("stopping_latest_sink_node", sink_type)
+}
+
+/// The counter beside a sink built by `sink`.
+fn stop_factories(sink: Box<dyn NodeEntry>) -> IndexMap<String, Box<dyn NodeEntry>> {
+    factories(vec![
+        (CP_NODE, Box::new(CounterEntry::new()) as Box<dyn NodeEntry>),
+        (LS_SINK, sink),
+    ])
+}
+
+fn unified_factories(fails: SinkFailure) -> IndexMap<String, Box<dyn NodeEntry>> {
+    stop_factories(Box::new(StoppingUnifiedSinkNodeEntry::with_state(
+        StoppingUnifiedSinkNode {
+            fails: Some(fails),
+            ..Default::default()
+        },
+    )))
+}
+
+fn block_sink_factories(fails: SinkFailure) -> IndexMap<String, Box<dyn NodeEntry>> {
+    stop_factories(Box::new(StoppingBlockSinkNodeEntry::with_state(
+        StoppingBlockSinkNode {
+            fails: Some(fails),
+            ..Default::default()
+        },
+    )))
+}
+
+/// Record the counter and a sink of `sink_type` with its read log, the sink
+/// stopping at frame 2, and check the recording against the hand oracle: the
+/// counter publishes `0..LS_STEPS`, the sink fires at steps 0 to 2 and
+/// publishes 100 and 101 (the stopping fire publishes nothing).
+fn stopped_at_two_reference(
+    sink_type: &str,
+    make: impl Fn() -> IndexMap<String, Box<dyn NodeEntry>>,
+) -> Recording {
+    let rec = record_uniform_with_read_log(&stop_yaml(sink_type), make, &[], LS_STEPS);
+    let counter: Vec<f64> = rec.messages["/stop/counter/out"]
+        .iter()
+        .map(|f| frame_x(f))
+        .collect();
+    assert_eq!(counter, (0..LS_STEPS).map(|k| k as f64).collect::<Vec<_>>());
+    let sink: Vec<f64> = rec.messages[LS_SINK_TOPIC]
+        .iter()
+        .map(|f| frame_x(f))
+        .collect();
+    assert_eq!(
+        sink,
+        vec![100.0, 101.0],
+        "the stopping fire publishes nothing"
+    );
+    let (fires, _) = ls_sink_records(
+        &rec,
+        cerulion_core::read_outcome::ReadOutcomeKind::Served,
+        ReadSiteRole::Body,
+    );
+    assert_eq!(
+        fires,
+        vec![0, 1, 2],
+        "the sink's fires end at the stopping one"
+    );
+    rec
+}
+
+/// [`assert_ls_verify_refuses`] for any build of the stopping-sink graph.
+fn assert_verify_refuses_unopened_run(
+    bag: &std::path::Path,
+    make: impl Fn() -> IndexMap<String, Box<dyn NodeEntry>>,
+) {
+    let (refused, _) = ri_replay(bag, make, replay_engine::ReplayPurpose::Verify);
+    let err = refused.expect_err("a --verify replay of the resumed bag is refused");
+    let ReplayError::ReadLogNotEnforceable { cause, .. } = &err else {
+        panic!("expected ReadLogNotEnforceable, got {err:?}");
+    };
+    assert_eq!(cause, "read_identity_absent", "{err:?}");
+    assert_eq!(err.exit_code(), 2);
+}
+
+/// `--report` of `bag` twice, as bytes.
+fn two_reports(
+    dir: &tempfile::TempDir,
+    bag: &std::path::Path,
+    make: impl Fn() -> IndexMap<String, Box<dyn NodeEntry>>,
+) -> (Vec<u8>, Vec<u8>) {
+    let mut out = Vec::new();
+    for leg in ["a", "b"] {
+        let path = dir.path().join(format!("report_{leg}.json"));
+        let (outcome, _) = ri_replay_reporting(
+            bag,
+            &make,
+            replay_engine::ReplayPurpose::Resim,
+            None,
+            None,
+            Some(path.clone()),
+        );
+        outcome.expect("the resim runs");
+        out.push(std::fs::read(&path).expect("the report is written"));
+    }
+    let b = out.pop().expect("two");
+    let a = out.pop().expect("two");
+    (a, b)
+}
+
+/// [`two_reports`] through [`replay`], for a lockstep or unstamped bag.
+fn two_replay_reports(
+    dir: &tempfile::TempDir,
+    bag: &std::path::Path,
+    make: impl Fn() -> IndexMap<String, Box<dyn NodeEntry>> + Copy,
+) -> (Vec<u8>, Vec<u8>) {
+    let read = |leg: &str| {
+        let path = dir.path().join(format!("replay_report_{leg}.json"));
+        replay(bag, make, None, Some(path.clone())).expect("the resume runs");
+        std::fs::read(&path).expect("the report is written")
+    };
+    (read("a"), read("b"))
+}
+
+/// The section a recorder writes for the stopped `block` sink at the anchor:
+/// its served cursor (frame 2, which its stopping fire read) and the
+/// recording's own pending count there, one arrival signal it never consumes.
+fn stopped_block_sink_section(rec: &Recording) -> NodeFrameworkState {
+    let pending = rec.pending_after[LS_SINK][(LS_FIRST_STEP - 1) as usize];
+    assert_eq!(
+        pending, 1,
+        "PRECONDITION: the stopped sink holds one arrival signal it never consumes"
+    );
+    NodeFrameworkState {
+        pending_data_count: pending,
+        input_service: Some([("inp".to_string(), Some(2u32))].into_iter().collect()),
+        stopped: true,
+        ..Default::default()
+    }
+}
+
+/// A unified `consume = latest` sink stopped at its third frame (step 2), the
+/// step before a resumed pass's anchor, in a bag whose checkpoint states it
+/// stopped (trace format 10). Its drain pops a frame at every step of the
+/// slice, and the resumed replay keeps it stopped and owes it nothing: a
+/// neutral `--resim all` reports no fire-schedule observation and passes, and
+/// `resume.stopped_at_anchor` names the sink, which is restored from its part
+/// and never reaches `node_failures`. Each resumed run that reaches the
+/// restore logs one INFO line naming the sink and the anchor step. The flag is read at every format, so the same bag stamped 9
+/// replays the same. `--verify` still refuses the bag before its first step:
+/// the stop does not open the counter's writer run the bag begins inside.
+/// Two `--report` runs are byte-identical.
+#[test]
+#[serial]
+#[tracing_test::traced_test]
+fn a_fatal_unified_latest_sink_stopped_before_the_anchor_stays_stopped_in_a_resumed_pass() {
+    let dir = tempfile::tempdir().unwrap();
+    let make = || unified_factories(SinkFailure::Fatal(2.0));
+    let rec = stopped_at_two_reference("stopping_unified_sink_node", make);
+    let (_, drained) = ls_sink_records(
+        &rec,
+        cerulion_core::read_outcome::ReadOutcomeKind::DrainedBatch,
+        ReadSiteRole::Drain,
+    );
+    assert_eq!(
+        drained,
+        (0..LS_STEPS as u64).collect::<Vec<_>>(),
+        "PRECONDITION: the boundary drain pops a frame for the sink at every step"
+    );
+    // The recording's own pending count for the sink at the anchor.
+    let section = NodeFrameworkState {
+        pending_data_count: rec.pending_after[LS_SINK][(LS_FIRST_STEP - 1) as usize],
+        ..stopped_section()
+    };
+    assert_eq!(
+        section.encoded_len(),
+        43,
+        "PRECONDITION: the pinned length of a stopped section with no table"
+    );
+    let part = part_with_section(&StoppingUnifiedSinkNode::default(), &section);
+    for (name, recorder_json) in [
+        ("unified_stopped_10.mcap", ri_recorder_json_at(10)),
+        ("unified_stopped_9.mcap", ri_recorder_json_at(9)),
+    ] {
+        let bag = write_stop_resumed_bag(&dir, name, &rec, &part, recorder_json);
+        let (outcome, _) = ri_replay(&bag, make, replay_engine::ReplayPurpose::Resim);
+        let outcome = outcome.expect("the resumed neutral resim runs");
+        let resume = outcome
+            .resume
+            .as_ref()
+            .expect("a mid-run bag reports its resume");
+        assert_eq!(resume.first_replay_step, LS_FIRST_STEP, "{name}");
+        assert_eq!(
+            resume.stopped_at_anchor,
+            vec![LS_SINK.to_string()],
+            "{name}"
+        );
+        assert_eq!(
+            resume.restored_nodes,
+            vec![CP_NODE.to_string(), LS_SINK.to_string()],
+            "{name}"
+        );
+        assert_eq!(resume.framework_nodes, vec![LS_SINK.to_string()], "{name}");
+        assert_eq!(outcome.ticks_replayed, LS_STEPS - LS_FIRST_STEP as usize);
+        assert!(outcome.passed, "{name}: {outcome:?}");
+        assert!(
+            outcome.trace_divergence.is_none(),
+            "{name}: {:?}",
+            outcome.trace_divergence
+        );
+        assert!(
+            outcome.rederivation_notes.is_empty(),
+            "{name}: {:?}",
+            outcome.rederivation_notes
+        );
+        assert!(
+            outcome.node_failures.is_empty(),
+            "{name}: a restored stop is not a failure: {:?}",
+            outcome.node_failures
+        );
+        assert_eq!(resim_exit(&outcome, false), 0, "{name}");
+        assert_eq!(resim_exit(&outcome, true), 0, "{name}");
+        let summary = cerulion_cli_engine::resim_cmd::render_resim_summary(
+            &cerulion_cli_engine::resim_cmd::ResimReport::from_outcome(&outcome),
+            &bag,
+        );
+        assert!(
+            summary
+                .contains("observation: the re-executed frames match the recording byte-for-byte"),
+            "{name}: {summary}"
+        );
+    }
+    let bag = dir.path().join("unified_stopped_10.mcap");
+    assert_verify_refuses_unopened_run(&bag, make);
+    let (a, b) = two_reports(&dir, &bag, make);
+    assert_eq!(a, b, "two resims of one bag write one report");
+    let report: serde_json::Value = serde_json::from_slice(&a).expect("the report parses");
+    assert_eq!(
+        report["resume"]["stopped_at_anchor"],
+        serde_json::json!([LS_SINK])
+    );
+
+    logs_assert(|lines: &[&str]| {
+        let kept: Vec<&&str> = lines
+            .iter()
+            .filter(|l| l.contains("keeps it stopped and releases its block slots"))
+            .collect();
+        // Two resumed resims and two report runs reach the restore; the
+        // `--verify` replay is refused before it.
+        let named = kept.iter().all(|l| {
+            l.split_whitespace().any(|t| t == "INFO")
+                && l.contains("node_id=sink")
+                && l.contains("anchor_step=3")
+        });
+        match (kept.len(), named) {
+            (4, true) => Ok(()),
+            _ => Err(format!(
+                "expected four INFO keep lines naming the sink and step 3, got {}: {kept:?}",
+                kept.len()
+            )),
+        }
+    });
+}
+
+/// A per-message FIFO sink pacing the counter through a `block` input of depth
+/// 2, stopped at its third frame (step 2), in a bag whose checkpoint states it
+/// stopped with its served cursor (the 55-byte shape `state_restore_test`
+/// pins). The resumed replay keeps it stopped and releases its slot, so nothing
+/// is owed for it and the counter is not held: a neutral `--resim all`
+/// passes with no `rederivation_notes` at all (no finding, no live credit
+/// mirror note), which is exactly what the same recording replayed from its
+/// start reports. Two `--report` runs are byte-identical.
+#[test]
+#[serial]
+fn a_fatal_fifo_block_sink_stopped_before_the_anchor_is_judged_as_from_start() {
+    let dir = tempfile::tempdir().unwrap();
+    let make = || block_sink_factories(SinkFailure::Fatal(2.0));
+    let rec = stopped_at_two_reference("stopping_block_sink_node", make);
+    // The stopping fire served frame 2, the last frame the sink's tick read,
+    // and the stopped sink holds the one arrival signal it never consumes.
+    let section = stopped_block_sink_section(&rec);
+    assert_eq!(
+        section.encoded_len(),
+        55,
+        "PRECONDITION: the pinned shape of a stopped FIFO consumer's section"
+    );
+    let part = part_with_section(&StoppingBlockSinkNode::default(), &section);
+    let bag = write_stop_resumed_bag(
+        &dir,
+        "block_stopped.mcap",
+        &rec,
+        &part,
+        ri_free_run_recorder_json(),
+    );
+    let (outcome, _) = ri_replay(&bag, make, replay_engine::ReplayPurpose::Resim);
+    let outcome = outcome.expect("the resumed neutral resim runs");
+    let resume = outcome
+        .resume
+        .as_ref()
+        .expect("a mid-run bag reports its resume");
+    assert_eq!(resume.stopped_at_anchor, vec![LS_SINK.to_string()]);
+    assert!(outcome.passed, "{outcome:?}");
+    assert!(outcome.violations.is_empty(), "{:?}", outcome.violations);
+    assert!(
+        outcome.trace_divergence.is_none(),
+        "{:?}",
+        outcome.trace_divergence
+    );
+    assert_eq!(
+        rederivation_note_rows(&outcome),
+        Vec::new(),
+        "no finding and no broken credit mirror on the sink's edge"
+    );
+    assert_eq!(resim_exit(&outcome, true), 0);
+
+    let from_start = dir.path().join("block_from_start.mcap");
+    write_bag_impl(
+        &rec,
+        &from_start,
+        None,
+        VECTOR3_SCHEMA,
+        24,
+        None,
+        rec.input_names.as_ref().map(|i| serde_json::json!(i)),
+        Some(serde_json::json!(0)),
+        Some(ri_free_run_recorder_json()),
+        Some(ri_publishers(&rec)),
+        None,
+        Some(rec.stage_rows.clone()),
+    );
+    let (replayed, _) = ri_replay(&from_start, make, replay_engine::ReplayPurpose::Resim);
+    let replayed = replayed.expect("the from-start resim runs");
+    assert!(replayed.passed, "{replayed:?}");
+    assert_eq!(
+        rederivation_note_rows(&replayed),
+        rederivation_note_rows(&outcome),
+        "the resumed pass reports what the from-start pass reports"
+    );
+
+    let (a, b) = two_reports(&dir, &bag, make);
+    assert_eq!(a, b, "two resims of one bag write one report");
+}
+
+/// A checkpoint at step 3 that states the sink stopped, in a recording that
+/// fires the sink at steps 4 to 6: nothing restarts a stopped node in a run,
+/// so the bag contradicts itself and is refused before its first step
+/// (`RecordingInconsistent`, exit 2), naming the node, the checkpoint step and
+/// the first fire. The lockstep stamp proves no step ran (the fire tap is
+/// empty), and the free-run stamp and `--verify` read the same refusal. A
+/// `--duration` that executes no step is not refused.
+#[test]
+#[serial]
+fn a_recording_that_fires_a_stopped_node_after_the_anchor_is_refused_before_step_one() {
+    let dir = tempfile::tempdir().unwrap();
+    let rec = ls_reference(6);
+    let part = part_with_section(&StoppingLatestSinkNode::default(), &stopped_section());
+    let expected = "the checkpoint at step 3 states that node 'sink' had stopped, and the \
+                    recording holds a fire of it at step 4; nothing restarts a stopped node in a run";
+    let lockstep = write_stop_resumed_bag(
+        &dir,
+        "fires_after_stop_lockstep.mcap",
+        &rec,
+        &part,
+        pre_stamp_recorder_json(replay_engine::CoordinationMode::Lockstep),
+    );
+    let (refused, tapped) = replay_with_tap(&lockstep, || ls_factories(SinkFailure::Fatal(6.0)));
+    let err = refused.expect_err("a fire after a stated stop is refused");
+    match &err {
+        ReplayError::RecordingInconsistent { detail } => assert_eq!(detail, expected),
+        other => panic!("expected RecordingInconsistent, got {other:?}"),
+    }
+    assert_eq!(err.exit_code(), 2);
+    assert!(tapped.is_empty(), "no step ran: {tapped:?}");
+
+    let free_run = write_stop_resumed_bag(
+        &dir,
+        "fires_after_stop_free_run.mcap",
+        &rec,
+        &part,
+        ri_free_run_recorder_json(),
+    );
+    for purpose in [
+        replay_engine::ReplayPurpose::Resim,
+        replay_engine::ReplayPurpose::Verify,
+    ] {
+        let (refused, _) = ri_replay(&free_run, || ls_factories(SinkFailure::Fatal(6.0)), purpose);
+        match refused {
+            Err(ReplayError::RecordingInconsistent { detail }) => assert_eq!(detail, expected),
+            other => panic!("expected RecordingInconsistent under {purpose:?}, got {other:?}"),
+        }
+    }
+    // A `--duration` that executes no step holds no fire of the sink, so
+    // nothing in the replayed window contradicts the stop.
+    let (bounded, _) = ri_replay_bounded(
+        &free_run,
+        || ls_factories(SinkFailure::Fatal(6.0)),
+        replay_engine::ReplayPurpose::Resim,
+        Some(0),
+        None,
+    );
+    let bounded = bounded.expect("a window that holds no fire of the stopped sink replays");
+    assert_eq!(bounded.ticks_replayed, 0);
+}
+
+/// A stopped sink's section with an undefined flag bit, and one that ends
+/// before its flags byte, each refuse the resume before its first step with
+/// the section's own sentence (`StateRestore`, exit 2): the fire tap of the
+/// lockstep stamp is empty.
+#[test]
+#[serial]
+fn a_malformed_stopped_section_refuses_the_resume_before_step_one() {
+    let dir = tempfile::tempdir().unwrap();
+    let rec = ls_reference(2);
+    let good = part_with_section(&StoppingLatestSinkNode::default(), &stopped_section());
+    // The part: the 8-byte magic, the 8-byte shape, the section's u32 length,
+    // then the section, whose last byte is the flags byte.
+    let len = u32::from_le_bytes(good[16..20].try_into().unwrap()) as usize;
+    assert_eq!(len, 43, "PRECONDITION: the stopped-only section");
+    let flags_at = 20 + len - 1;
+    assert_eq!(good[flags_at], 0x01, "PRECONDITION: the stopped flag");
+    let mut unknown_bit = good.clone();
+    unknown_bit[flags_at] = 0x02;
+    let mut no_flags = good.clone();
+    no_flags.remove(flags_at);
+    no_flags[16..20].copy_from_slice(&42u32.to_le_bytes());
+    for (name, part, sentence) in [
+        (
+            "unknown_flag_bit.mcap",
+            unknown_bit,
+            "the node flags byte is 0x02, and bit 1 is not defined at section version 5",
+        ),
+        (
+            "missing_flag_byte.mcap",
+            no_flags,
+            "a version-5 section declares a node flags byte after its epoch floor, but the \
+             section ends after 42 byte(s)",
+        ),
+    ] {
+        let bag = write_stop_resumed_bag(
+            &dir,
+            name,
+            &rec,
+            &part,
+            pre_stamp_recorder_json(replay_engine::CoordinationMode::Lockstep),
+        );
+        let (refused, tapped) = replay_with_tap(&bag, || ls_factories(SinkFailure::Fatal(2.0)));
+        let err = refused.expect_err("a malformed section is refused");
+        assert!(
+            matches!(err, ReplayError::StateRestore { .. }),
+            "{name}: {err:?}"
+        );
+        let text = err.to_string();
+        assert!(text.contains(sentence), "{name}: {text}");
+        assert_eq!(err.exit_code(), 2, "{name}");
+        assert!(tapped.is_empty(), "{name}: no step ran: {tapped:?}");
+    }
+}
+
+// ===========================================================================
+// A per-message FIFO node stopped before a resumed pass's anchor, fed by read
+// identity
+//
+// A `#[cerulion_node]` FIFO sink and a running FIFO co-consumer read a topic no
+// node writes, so every read carries its writer and a `--verify` replay of a
+// bag that begins mid-run feeds each read by its recorded identity. After the
+// fire that stops the sink, its trigger drain pops one more frame, holds it,
+// and from then on re-offers it and records nothing. The checkpoint states that
+// held frame as the sink's one unconsumed arrival, and the resumed replay keeps
+// the frame held.
+// ===========================================================================
+
+/// The held-frame fixture's external topic: `frames[k]` before step `k`.
+const HH_EXT: &str = "/hh/ext";
+/// The running co-consumer of [`HH_EXT`], at ring index 2. Its reads in the
+/// replayed steps are what give the topic's read log its coverage there.
+const HH_RUNNING: &str = "running";
+/// The step a held-frame bag begins at; its anchor is step 2.
+const HH_FIRST_STEP: u64 = 3;
+/// The steps every held-frame recording runs.
+const HH_STEPS: usize = 8;
+
+/// A per-message FIFO sink: its trigger input is drained through its own
+/// subscriber, one frame per read in arrival order. Each fire publishes the
+/// served frame plus 100, except a fire whose frame the build's
+/// [`SinkFailure`] fails on.
+#[cerulion_node]
+#[derive(Default)]
+struct StoppingFifoSinkNode {
+    #[input(trigger)]
+    inp: Vector3,
+    #[output]
+    out: Vector3,
+    /// How this build fails, if at all; a restore leaves it as built.
+    #[cerulion(reconstruct)]
+    fails: Option<SinkFailure>,
+}
+
+#[cerulion_node_impl]
+impl StoppingFifoSinkNode {
+    fn tick(&mut self) -> Result<(), NodeError> {
+        if let Some(SinkFailure::Fatal(at)) = self.fails {
+            if self.inp.x >= at {
+                return Err(NodeError::Fatal("the sink stops at this frame".to_string()));
+            }
+        }
+        self.out.x = self.inp.x + 100.0;
+        Ok(())
+    }
+}
+
+/// The counter, a sink of `sink_type` and the running co-consumer, the last two
+/// reading [`HH_EXT`].
+fn hh_yaml(sink_type: &str) -> String {
+    format!(
+        "name: hh\nprefix: hh\nnodes:\n\
+         \x20 - id: counter\n    type: counter\n    outputs:\n      - name: out\n        schema: geometry_msgs/Vector3\n\
+         \x20 - id: sink\n    type: {sink_type}\n    inputs:\n      - name: inp\n        source: {HH_EXT}\n    outputs:\n      - name: out\n        schema: geometry_msgs/Vector3\n\
+         \x20 - id: running\n    type: stopping_fifo_sink_node\n    inputs:\n      - name: inp\n        source: {HH_EXT}\n    outputs:\n      - name: out\n        schema: geometry_msgs/Vector3\n"
+    )
+}
+
+/// The counter, `sink`, and the running co-consumer, which never fails.
+fn hh_factories(sink: Box<dyn NodeEntry>) -> IndexMap<String, Box<dyn NodeEntry>> {
+    factories(vec![
+        (CP_NODE, Box::new(CounterEntry::new()) as Box<dyn NodeEntry>),
+        (LS_SINK, sink),
+        (
+            HH_RUNNING,
+            Box::new(StoppingFifoSinkNodeEntry::new()) as Box<dyn NodeEntry>,
+        ),
+    ])
+}
+
+fn hh_fifo_factories(fails: SinkFailure) -> IndexMap<String, Box<dyn NodeEntry>> {
+    hh_factories(Box::new(StoppingFifoSinkNodeEntry::with_state(
+        StoppingFifoSinkNode {
+            fails: Some(fails),
+            ..Default::default()
+        },
+    )))
+}
+
+/// One frame per step on [`HH_EXT`], `x` = the step.
+fn hh_every_step() -> Vec<Vec<f64>> {
+    (0..HH_STEPS).map(|k| vec![k as f64]).collect()
+}
+
+/// A trigger-drain read of the sink: `(step, outcome kind, served sequence)`.
+type HhRead = (u64, u16, Option<u64>);
+
+/// A drained batch of one frame at `step` that served `seq`.
+fn hh_batch(step: u64, seq: u64) -> HhRead {
+    (step, READ_OUTCOME_DRAINED_BATCH, Some(seq))
+}
+
+/// A drain at `step` that found no frame.
+fn hh_none(step: u64) -> HhRead {
+    (step, READ_OUTCOME_NONE, None)
+}
+
+/// The steps at which `rec` holds a fire of `node`.
+fn hh_fires(rec: &Recording, node: &str) -> Vec<u64> {
+    let idx = rec
+        .node_ids
+        .iter()
+        .position(|id| id == node)
+        .unwrap_or_else(|| panic!("{node} is in the manifest")) as u32;
+    rec.trace
+        .iter()
+        .filter(|r| r.record_type == RECORD_TYPE_FIRE && r.node_idx == idx)
+        .map(|r| r.step)
+        .collect()
+}
+
+/// The sink's trigger-drain reads in `rec`, in record order, producer
+/// annotations left out.
+fn hh_drain_reads(rec: &Recording) -> Vec<HhRead> {
+    let sink = rec
+        .node_ids
+        .iter()
+        .position(|id| id == LS_SINK)
+        .expect("the sink is in the manifest") as u32;
+    rec.trace
+        .iter()
+        .filter(|r| is_read_record(r) && r.node_idx == sink)
+        .filter(|r| read_site_role(r.global_level) == ReadSiteRole::Drain)
+        .map(|r| {
+            let (_, kind) = unpack_read_outcome_meta(r.global_level);
+            let served = (r.fire_time_ns != READ_OUTCOME_NO_FRAME).then_some(r.fire_time_ns);
+            (r.step, kind, served)
+        })
+        .collect()
+}
+
+/// Record the held-frame graph with a sink of `sink_type` and its read log,
+/// and check it against the hand oracle: the sink fires at `fires` and its
+/// trigger drain reads `drain`, and the running co-consumer fires once at every
+/// step that carries a frame.
+fn hh_reference(
+    sink_type: &str,
+    make: impl Fn() -> IndexMap<String, Box<dyn NodeEntry>>,
+    frames: Vec<Vec<f64>>,
+    fires: &[u64],
+    drain: &[HhRead],
+) -> Recording {
+    let running: Vec<u64> = (0..HH_STEPS as u64)
+        .filter(|&k| !frames[k as usize].is_empty())
+        .collect();
+    let rec = record_uniform_with_read_log(
+        &hh_yaml(sink_type),
+        make,
+        &[ExternalDrive {
+            topic: HH_EXT.to_string(),
+            per_step: frames,
+        }],
+        HH_STEPS,
+    );
+    assert_eq!(hh_fires(&rec, LS_SINK), fires, "the sink's fires");
+    assert_eq!(
+        hh_drain_reads(&rec),
+        drain,
+        "the sink's trigger-drain reads"
+    );
+    assert_eq!(
+        hh_fires(&rec, HH_RUNNING),
+        running,
+        "the co-consumer's fires"
+    );
+    rec
+}
+
+/// The section a recorder writes for the stopped sink at the anchor: the
+/// service cursor of a per-message FIFO input (`served`, the frame its
+/// stopping fire read; `None` for a `consume = latest` input, which has none)
+/// and the recording's own pending count there, which must be `pending`.
+fn hh_section(rec: &Recording, served: Option<u32>, pending: u64) -> NodeFrameworkState {
+    let recorded = rec.pending_after[LS_SINK][(HH_FIRST_STEP - 1) as usize];
+    assert_eq!(
+        recorded, pending,
+        "PRECONDITION: the stopped sink's pending count at the anchor"
+    );
+    NodeFrameworkState {
+        pending_data_count: recorded,
+        input_service: served.map(|seq| [("inp".to_string(), Some(seq))].into_iter().collect()),
+        stopped: true,
+        ..Default::default()
+    }
+}
+
+/// A one-rank bag of `rec` that begins at [`HH_FIRST_STEP`], stamped by
+/// `recorder_json`, with the counter's anchor, the sink's `sink_part`, and the
+/// running co-consumer's part stating `running_served`, the last frame its tick
+/// read by the anchor.
+fn hh_bag(
+    dir: &tempfile::TempDir,
+    name: &str,
+    rec: &Recording,
+    sink_part: &[u8],
+    running_served: u32,
+    recorder_json: Vec<u8>,
+) -> std::path::PathBuf {
+    let running = part_with_section(
+        &StoppingFifoSinkNode::default(),
+        &NodeFrameworkState {
+            input_service: Some(
+                [("inp".to_string(), Some(running_served))]
+                    .into_iter()
+                    .collect(),
+            ),
+            ..Default::default()
+        },
+    );
+    write_stop_bag_at(
+        dir,
+        name,
+        rec,
+        HH_FIRST_STEP,
+        &[
+            (
+                LS_SINK,
+                1,
+                state_records(CHECKPOINT_RUN, HH_FIRST_STEP - 1, 1, sink_part),
+            ),
+            (
+                HH_RUNNING,
+                2,
+                state_records(CHECKPOINT_RUN, HH_FIRST_STEP - 1, 2, &running),
+            ),
+        ],
+        recorder_json,
+    )
+}
+
+/// [`hh_bag`] with the FIFO sink's part carrying `section`.
+fn hh_fifo_bag(
+    dir: &tempfile::TempDir,
+    name: &str,
+    rec: &Recording,
+    section: &NodeFrameworkState,
+    running_served: u32,
+    recorder_json: Vec<u8>,
+) -> std::path::PathBuf {
+    let part = part_with_section(&StoppingFifoSinkNode::default(), section);
+    hh_bag(dir, name, rec, &part, running_served, recorder_json)
+}
+
+/// A `--verify` replay of `bag` that passes with every read fed by identity, a
+/// clean read log, no violation, exit 0 and the sink listed as stopped.
+fn hh_assert_verify_passes(
+    tag: &str,
+    bag: &std::path::Path,
+    make: impl Fn() -> IndexMap<String, Box<dyn NodeEntry>>,
+) {
+    let (outcome, _) = ri_replay(bag, make, replay_engine::ReplayPurpose::Verify);
+    let outcome = outcome.unwrap_or_else(|e| panic!("{tag}: the resumed verify runs: {e}"));
+    assert!(
+        matches!(
+            outcome.read_identity,
+            replay_engine::ReadIdentityReport::Fed { .. }
+        ),
+        "{tag}: every read is fed by identity: {:?}",
+        outcome.read_identity
+    );
+    assert!(
+        matches!(
+            outcome.read_log,
+            replay_engine::ReadLogStatus::VerifiedClean { .. }
+        ),
+        "{tag}: {:?}",
+        outcome.read_log
+    );
+    assert!(
+        outcome.read_log_divergence.is_none(),
+        "{tag}: {:?}",
+        outcome.read_log_divergence
+    );
+    assert!(
+        outcome.violations.is_empty(),
+        "{tag}: {:?}",
+        outcome.violations
+    );
+    assert!(outcome.passed, "{tag}: {outcome:?}");
+    assert_eq!(resim_exit(&outcome, true), 0, "{tag}: exit 0");
+    let resume = outcome
+        .resume
+        .as_ref()
+        .unwrap_or_else(|| panic!("{tag}: a mid-run bag reports its resume"));
+    assert_eq!(resume.stopped_at_anchor, vec![LS_SINK.to_string()], "{tag}");
+}
+
+/// A FIFO sink stopped before the anchor at step 2, at step 0 and at step 1,
+/// with one frame per step. Hand oracle: the stopping fire serves frame `s`
+/// (sequence `s`), the next step's drain pops frame `s + 1` and holds it, and
+/// the drain records nothing after that, so the recording holds no read of the
+/// sink in the replayed steps 3 to 7. The held frame is the sink's one
+/// unconsumed arrival at the anchor (pending count 1), the checkpoint states
+/// it, and the resumed replay keeps it held: a `--verify` replay fed by read
+/// identity passes with a clean read log and exit 0, and the resume line names
+/// the sink with `holds_trigger_head=true`. Two `--report` runs of each bag are
+/// byte-identical.
+#[test]
+#[serial]
+#[tracing_test::traced_test]
+fn a_fifo_sink_stopped_before_the_anchor_keeps_its_held_frame_in_a_fed_verify() {
+    let dir = tempfile::tempdir().unwrap();
+    for (stop, drain) in [
+        (0u64, vec![hh_batch(0, 0), hh_batch(1, 1)]),
+        (1, vec![hh_batch(0, 0), hh_batch(1, 1), hh_batch(2, 2)]),
+    ] {
+        let make = move || hh_fifo_factories(SinkFailure::Fatal(stop as f64));
+        let fires: Vec<u64> = (0..=stop).collect();
+        let rec = hh_reference(
+            "stopping_fifo_sink_node",
+            make,
+            hh_every_step(),
+            &fires,
+            &drain,
+        );
+        let section = hh_section(&rec, Some(stop as u32), 1);
+        let bag = hh_fifo_bag(
+            &dir,
+            &format!("held_stop_{stop}.mcap"),
+            &rec,
+            &section,
+            2,
+            ri_free_run_recorder_json(),
+        );
+        hh_assert_verify_passes(&format!("stop {stop}"), &bag, make);
+        let report = |leg: &str| {
+            let path = dir.path().join(format!("held_stop_{stop}_{leg}.json"));
+            let (outcome, _) = ri_replay_reporting(
+                &bag,
+                make,
+                replay_engine::ReplayPurpose::Verify,
+                None,
+                None,
+                Some(path.clone()),
+            );
+            outcome.expect("the verify runs");
+            std::fs::read(&path).expect("the report is written")
+        };
+        assert_eq!(report("a"), report("b"), "stop {stop}: one report");
+    }
+    logs_assert(|lines: &[&str]| {
+        let held = lines
+            .iter()
+            .filter(|l| {
+                l.contains("keeps it stopped and releases its block slots")
+                    && l.contains("node_id=sink")
+                    && l.contains("holds_trigger_head=true")
+            })
+            .count();
+        // Two bags, three resumed runs each.
+        match held {
+            6 => Ok(()),
+            n => Err(format!("expected six held-head resume lines, got {n}")),
+        }
+    });
+}
+
+/// The control: the sink stops AT the anchor step (step 2). Its stopping fire
+/// served frame 2 and consumed its one arrival, so the anchor states none
+/// (pending count 0), and the drain pops and holds frame 3 at step 3, inside
+/// the replayed steps. The resumed replay restores no held frame and its drain
+/// pops frame 3 at step 3 as the recording did: passes, exit 0, and the resume
+/// line says `holds_trigger_head=false`.
+///
+/// The second leg: the sink stops at step 0 and the writer is silent until
+/// step 4. The drain finds no frame at steps 1 to 3, so it holds nothing at the
+/// anchor (pending count 0) and keeps consulting; it pops and holds frame 1
+/// (sequence 1) at step 4 and records nothing after. The replay consults at
+/// step 3 and pops at step 4 as the recording did: passes, exit 0.
+#[test]
+#[serial]
+#[tracing_test::traced_test]
+fn a_fifo_sink_that_holds_no_frame_at_the_anchor_keeps_consulting_in_a_fed_verify() {
+    let dir = tempfile::tempdir().unwrap();
+    let make = || hh_fifo_factories(SinkFailure::Fatal(2.0));
+    let rec = hh_reference(
+        "stopping_fifo_sink_node",
+        make,
+        hh_every_step(),
+        &[0, 1, 2],
+        &[
+            hh_batch(0, 0),
+            hh_batch(1, 1),
+            hh_batch(2, 2),
+            hh_batch(3, 3),
+        ],
+    );
+    let bag = hh_fifo_bag(
+        &dir,
+        "held_stop_at_anchor.mcap",
+        &rec,
+        &hh_section(&rec, Some(2), 0),
+        2,
+        ri_free_run_recorder_json(),
+    );
+    hh_assert_verify_passes("stop at the anchor", &bag, make);
+
+    let make = || hh_fifo_factories(SinkFailure::Fatal(0.0));
+    let mut frames = vec![vec![0.0], vec![], vec![], vec![]];
+    frames.extend((1..=4).map(|x| vec![f64::from(x)]));
+    let rec = hh_reference(
+        "stopping_fifo_sink_node",
+        make,
+        frames,
+        &[0],
+        &[
+            hh_batch(0, 0),
+            hh_none(1),
+            hh_none(2),
+            hh_none(3),
+            hh_batch(4, 1),
+        ],
+    );
+    let bag = hh_fifo_bag(
+        &dir,
+        "held_silent_writer.mcap",
+        &rec,
+        &hh_section(&rec, Some(0), 0),
+        0,
+        ri_free_run_recorder_json(),
+    );
+    hh_assert_verify_passes("silent writer", &bag, make);
+    logs_assert(|lines: &[&str]| {
+        let kept: Vec<&&str> = lines
+            .iter()
+            .filter(|l| l.contains("keeps it stopped and releases its block slots"))
+            .collect();
+        match (
+            kept.len(),
+            kept.iter().all(|l| l.contains("holds_trigger_head=false")),
+        ) {
+            (2, true) => Ok(()),
+            _ => Err(format!(
+                "expected two resume lines holding no frame, got {kept:?}"
+            )),
+        }
+    });
+}
+
+/// A `consume = latest` sink on the same edge, stopped at step 1: its drain
+/// pops the whole queue at every step whether or not it holds a frame, so the
+/// recording holds a drained batch at every step, the steps after the stop
+/// included. Its pending count at the anchor is 1, the arrival the post-stop
+/// drain minted, and on this input that count is not a held frame: the resumed
+/// replay restores none and its drain consults at every step as the
+/// recording's did. Passes, exit 0, `holds_trigger_head=false`.
+#[test]
+#[serial]
+#[tracing_test::traced_test]
+fn a_latest_sink_stopped_before_the_anchor_holds_no_frame_in_a_fed_verify() {
+    let dir = tempfile::tempdir().unwrap();
+    let make = || {
+        hh_factories(Box::new(StoppingUnifiedSinkNodeEntry::with_state(
+            StoppingUnifiedSinkNode {
+                fails: Some(SinkFailure::Fatal(1.0)),
+                ..Default::default()
+            },
+        )))
+    };
+    let drain: Vec<HhRead> = (0..HH_STEPS as u64).map(|k| hh_batch(k, k)).collect();
+    let rec = hh_reference(
+        "stopping_unified_sink_node",
+        make,
+        hh_every_step(),
+        &[0, 1],
+        &drain,
+    );
+    let section = hh_section(&rec, None, 1);
+    let part = part_with_section(&StoppingUnifiedSinkNode::default(), &section);
+    let bag = hh_bag(
+        &dir,
+        "latest_stopped.mcap",
+        &rec,
+        &part,
+        2,
+        ri_free_run_recorder_json(),
+    );
+    hh_assert_verify_passes("latest", &bag, make);
+    logs_assert(|lines: &[&str]| {
+        let kept: Vec<&&str> = lines
+            .iter()
+            .filter(|l| l.contains("keeps it stopped and releases its block slots"))
+            .collect();
+        match (
+            kept.len(),
+            kept.iter().all(|l| l.contains("holds_trigger_head=false")),
+        ) {
+            (1, true) => Ok(()),
+            _ => Err(format!(
+                "expected one resume line holding no frame, got {kept:?}"
+            )),
+        }
+    });
+}
+
+/// The held frame comes from the checkpoint, never from the read log.
+///
+/// The stop-at-the-anchor recording, whose drain pops frame 3 at step 3, in a
+/// bag whose sink section is crafted to state one unconsumed arrival: the
+/// replay holds a frame and its drain reads nothing at step 3, which the read
+/// log reports at that step (recorded a drained batch of sequence 3, replayed
+/// nothing), and the verify fails.
+///
+/// The stop-at-step-1 recording, whose drain holds frame 2 from step 2, in a
+/// bag whose section is crafted to state no unconsumed arrival (the shape of a
+/// fire that stopped without reading its trigger input): the replay holds
+/// nothing and its drain consults at step 3, which the read log reports there.
+#[test]
+#[serial]
+fn a_checkpoint_that_contradicts_the_recordings_drain_is_reported_at_the_first_replayed_step() {
+    let dir = tempfile::tempdir().unwrap();
+    let make = || hh_fifo_factories(SinkFailure::Fatal(2.0));
+    let rec = hh_reference(
+        "stopping_fifo_sink_node",
+        make,
+        hh_every_step(),
+        &[0, 1, 2],
+        &[
+            hh_batch(0, 0),
+            hh_batch(1, 1),
+            hh_batch(2, 2),
+            hh_batch(3, 3),
+        ],
+    );
+    let crafted = NodeFrameworkState {
+        pending_data_count: 1,
+        ..hh_section(&rec, Some(2), 0)
+    };
+    let bag = hh_fifo_bag(
+        &dir,
+        "claims_a_held_frame.mcap",
+        &rec,
+        &crafted,
+        2,
+        ri_free_run_recorder_json(),
+    );
+    let (outcome, _) = ri_replay(&bag, make, replay_engine::ReplayPurpose::Verify);
+    let outcome = outcome.expect("the verify runs");
+    let divergence = outcome
+        .read_log_divergence
+        .as_ref()
+        .expect("the read log diverges");
+    assert_eq!(divergence.edges.len(), 1, "{divergence:?}");
+    let edge = &divergence.edges[0];
+    assert_eq!(
+        (edge.node_id.as_str(), edge.input.as_str(), edge.step),
+        ("sink", "inp", 3),
+        "{edge:?}"
+    );
+    let recorded = edge
+        .recorded
+        .as_ref()
+        .expect("the recording read at step 3");
+    assert!(
+        recorded.kind.starts_with("drained_batch")
+            && recorded.served_seq == Some(3)
+            && recorded.popped == 1,
+        "{edge:?}"
+    );
+    assert!(edge.replayed.is_none(), "{edge:?}");
+    assert!(!outcome.passed);
+
+    let make = || hh_fifo_factories(SinkFailure::Fatal(1.0));
+    let rec = hh_reference(
+        "stopping_fifo_sink_node",
+        make,
+        hh_every_step(),
+        &[0, 1],
+        &[hh_batch(0, 0), hh_batch(1, 1), hh_batch(2, 2)],
+    );
+    let crafted = NodeFrameworkState {
+        pending_data_count: 0,
+        ..hh_section(&rec, Some(1), 1)
+    };
+    let bag = hh_fifo_bag(
+        &dir,
+        "claims_no_held_frame.mcap",
+        &rec,
+        &crafted,
+        2,
+        ri_free_run_recorder_json(),
+    );
+    let (outcome, _) = ri_replay(&bag, make, replay_engine::ReplayPurpose::Verify);
+    let outcome = outcome.expect("the verify runs");
+    let divergence = outcome
+        .read_log_divergence
+        .as_ref()
+        .expect("the read log diverges");
+    let edges: Vec<(&str, &str, u64, &str)> = divergence
+        .edges
+        .iter()
+        .map(|e| {
+            (
+                e.node_id.as_str(),
+                e.input.as_str(),
+                e.step,
+                e.detail.as_str(),
+            )
+        })
+        .collect();
+    assert_eq!(
+        edges,
+        vec![(
+            "sink",
+            "inp",
+            3,
+            "step 3, read 0 on this edge: recorded <none> vs replayed none(drain)(no frame, popped 0)"
+        )]
+    );
+    assert!(!outcome.passed);
+}
+
+/// A `Period` node that publishes its tick count and stops itself
+/// (`NodeError::Fatal`) on the tick `stops_at`.
+#[cerulion_node(period_ms = 5)]
+#[derive(Default)]
+struct StoppingTickerNode {
+    #[output]
+    out: Vector3,
+    ticks: u64,
+    /// The tick this build stops on, if any; a restore leaves it as built.
+    #[cerulion(reconstruct)]
+    stops_at: Option<u64>,
+}
+
+#[cerulion_node_impl]
+impl StoppingTickerNode {
+    fn tick(&mut self) -> Result<(), NodeError> {
+        if self.stops_at == Some(self.ticks) {
+            return Err(NodeError::Fatal(
+                "the ticker stops at this tick".to_string(),
+            ));
+        }
+        self.out.x = self.ticks as f64;
+        self.ticks += 1;
+        Ok(())
+    }
+}
+
+/// The counter beside a ticker that stops on its third tick (step 2).
+fn ticker_yaml() -> &'static str {
+    "name: tick\nprefix: tick\nnodes:\n\
+     \x20 - id: counter\n    type: counter\n    outputs:\n      - name: out\n        schema: geometry_msgs/Vector3\n\
+     \x20 - id: ticker\n    type: stopping_ticker_node\n    outputs:\n      - name: out\n        schema: geometry_msgs/Vector3\n"
+}
+
+fn ticker_factories() -> IndexMap<String, Box<dyn NodeEntry>> {
+    factories(vec![
+        (CP_NODE, Box::new(CounterEntry::new()) as Box<dyn NodeEntry>),
+        (
+            "ticker",
+            Box::new(StoppingTickerNodeEntry::with_state(StoppingTickerNode {
+                stops_at: Some(2),
+                ..Default::default()
+            })),
+        ),
+    ])
+}
+
+/// A LOCKSTEP bag of a `Period` ticker that stopped on its third tick (step 2),
+/// whose checkpoint at step 3 states it stopped with the deadline its last
+/// fire left. The bag holds none of the ticker's frames, as a capture whose
+/// window opened after the stop holds none, so nothing could seed the
+/// ticker's publisher; a topic only stopped nodes produce needs no seed. A
+/// lockstep replay decides fires live, so the ticker restored running would
+/// fire at the first resumed step; kept stopped it fires nowhere, and the
+/// replay matches the recording frame for frame and fire for fire.
+#[test]
+#[serial]
+fn a_lockstep_period_node_stopped_before_the_anchor_fires_nowhere_in_the_resume() {
+    let dir = tempfile::tempdir().unwrap();
+    let rec = record_uniform(ticker_yaml(), ticker_factories, &[], LS_STEPS);
+    let ticker = rec
+        .node_ids
+        .iter()
+        .position(|id| id == "ticker")
+        .expect("the ticker is in the manifest") as u32;
+    let fires: Vec<(u64, u64)> = rec
+        .trace
+        .iter()
+        .filter(|r| r.record_type == RECORD_TYPE_FIRE && r.node_idx == ticker)
+        .map(|r| (r.step, r.fire_time_ns))
+        .collect();
+    assert_eq!(
+        fires,
+        vec![(0, 5_000_000), (1, 10_000_000), (2, 15_000_000)],
+        "PRECONDITION: the ticker fires at 5, 10 and 15 ms and stops on the third"
+    );
+    let ticks: Vec<f64> = rec.messages["/tick/ticker/out"]
+        .iter()
+        .map(|f| frame_x(f))
+        .collect();
+    assert_eq!(ticks, vec![0.0, 1.0], "the stopping tick publishes nothing");
+    // Two ticks completed, and the deadline after the 15 ms fire is 20 ms.
+    let part = part_with_section(
+        &StoppingTickerNode {
+            ticks: 2,
+            ..Default::default()
+        },
+        &NodeFrameworkState {
+            next_fire_ns: Some(20_000_000),
+            stopped: true,
+            ..Default::default()
+        },
+    );
+    let records = state_records(CHECKPOINT_RUN, LS_FIRST_STEP - 1, 1, &part);
+    let mut windowed = make_mid_run(&rec, 0);
+    windowed.stage_rows = rec.stage_rows.clone();
+    windowed
+        .messages
+        .get_mut("/tick/ticker/out")
+        .expect("the ticker's topic")
+        .clear();
+    let bag = write_stop_bag_with(
+        &dir,
+        "ticker_lockstep.mcap",
+        &windowed,
+        &[("ticker", 1, records)],
+        pre_stamp_recorder_json(replay_engine::CoordinationMode::Lockstep),
+    );
+    let outcome = replay(&bag, ticker_factories, None, None).expect("the lockstep resume runs");
+    assert!(outcome.passed, "{outcome:?}");
+    assert!(
+        outcome.rederivation_notes.is_empty(),
+        "{:?}",
+        outcome.rederivation_notes
+    );
+    assert!(
+        outcome.trace_divergence.is_none(),
+        "{:?}",
+        outcome.trace_divergence
+    );
+    assert!(outcome.violations.is_empty(), "{:?}", outcome.violations);
+    let resume = outcome
+        .resume
+        .as_ref()
+        .expect("a mid-run bag reports its resume");
+    assert_eq!(resume.stopped_at_anchor, vec!["ticker".to_string()]);
+    let (a, b) = two_replay_reports(&dir, &bag, ticker_factories);
+    assert_eq!(a, b, "two resims of one bag write one report");
+}
+
+/// The `block` sink bag of the FIFO arm stamped LOCKSTEP, where the pre-fire
+/// gate is live: the sink is kept stopped with its slot released, so the
+/// counter is never held and publishes every recorded frame, and the replay
+/// matches the recording. Two `--report` runs are byte-identical.
+#[test]
+#[serial]
+fn a_lockstep_block_consumer_stopped_before_the_anchor_holds_no_producer() {
+    let dir = tempfile::tempdir().unwrap();
+    let make = || block_sink_factories(SinkFailure::Fatal(2.0));
+    let rec = stopped_at_two_reference("stopping_block_sink_node", make);
+    let part = part_with_section(
+        &StoppingBlockSinkNode::default(),
+        &stopped_block_sink_section(&rec),
+    );
+    let bag = write_stop_resumed_bag(
+        &dir,
+        "block_lockstep.mcap",
+        &rec,
+        &part,
+        pre_stamp_recorder_json(replay_engine::CoordinationMode::Lockstep),
+    );
+    let outcome = replay(&bag, make, None, None).expect("the lockstep resume runs");
+    assert!(outcome.passed, "{outcome:?}");
+    assert!(outcome.violations.is_empty(), "{:?}", outcome.violations);
+    assert!(
+        outcome.trace_divergence.is_none(),
+        "{:?}",
+        outcome.trace_divergence
+    );
+    assert_eq!(
+        outcome.resume.as_ref().map(|r| r.stopped_at_anchor.clone()),
+        Some(vec![LS_SINK.to_string()])
+    );
+    let (a, b) = two_replay_reports(&dir, &bag, make);
+    assert_eq!(a, b, "two resims of one bag write one report");
+}
+
+/// A per-message FIFO relay that stops itself on a frame at or past
+/// `stops_at`, publishing the frame plus 100 before then.
+#[cerulion_node]
+#[derive(Default)]
+struct StoppingFifoRelayNode {
+    #[input(trigger)]
+    inp: Vector3,
+    #[output]
+    out: Vector3,
+    /// The frame value this build stops on, if any.
+    #[cerulion(reconstruct)]
+    stops_at: Option<f64>,
+}
+
+#[cerulion_node_impl]
+impl StoppingFifoRelayNode {
+    fn tick(&mut self) -> Result<(), NodeError> {
+        if self.stops_at.is_some_and(|at| self.inp.x >= at) {
+            return Err(NodeError::Fatal(
+                "the relay stops at this frame".to_string(),
+            ));
+        }
+        self.out.x = self.inp.x + 100.0;
+        Ok(())
+    }
+}
+
+/// A FIFO relay of `stops_at` per node id.
+fn fifo_relay_factories(nodes: &[(&str, Option<f64>)]) -> IndexMap<String, Box<dyn NodeEntry>> {
+    factories(
+        nodes
+            .iter()
+            .map(|(id, stops_at)| {
+                (
+                    *id,
+                    Box::new(StoppingFifoRelayNodeEntry::with_state(
+                        StoppingFifoRelayNode {
+                            stops_at: *stops_at,
+                            ..Default::default()
+                        },
+                    )) as Box<dyn NodeEntry>,
+                )
+            })
+            .collect(),
+    )
+}
+
+/// One relay per id in `ids`, each reading [`CP4_EXT_TOPIC`].
+fn fifo_relays_yaml(ids: &[&str]) -> String {
+    let mut yaml = "name: extg\nprefix: xr\nnodes:\n".to_string();
+    for id in ids {
+        yaml.push_str(&format!(
+            "  - id: {id}\n    type: stopping_fifo_relay_node\n    inputs:\n      - name: inp\n        source: /xr/ext/cam\n    outputs:\n      - name: out\n        schema: geometry_msgs/Vector3\n"
+        ));
+    }
+    yaml
+}
+
+/// A relay that stopped on the first external frame holds an arrival signal
+/// it never consumes: the recording's own `pending_data_count` at the anchor
+/// is 1, a claim of one undrained frame. The bag holds no external frame at
+/// or before the resume clock, as a capture whose window opens just after it
+/// holds none, so the claim outruns the frames the bag holds. A node the
+/// checkpoint states as stopped owes no fire, so its count is neither a
+/// backlog to admit nor a pending fire to report, and the resume admits the
+/// bag.
+#[test]
+#[serial]
+fn a_stopped_data_node_with_pending_arrivals_claims_no_backlog() {
+    let dir = tempfile::tempdir().unwrap();
+    let make = || fifo_relay_factories(&[("relay", Some(1.0))]);
+    let per_step: Vec<f64> = (0..CP_STEPS).map(|k| (k * 10 + 1) as f64).collect();
+    let rec = record_uniform(
+        &fifo_relays_yaml(&["relay"]),
+        make,
+        &[ExternalDrive::singles(CP4_EXT_TOPIC, per_step)],
+        CP_STEPS,
+    );
+    let anchor_step = CP_FIRST_STEP - 1;
+    let pending = rec.pending_after["relay"][anchor_step as usize];
+    assert_eq!(
+        pending, 1,
+        "PRECONDITION: the stopped relay holds one arrival signal it never consumes"
+    );
+    // The bag keeps the external frames after the resume clock, as a capture
+    // window that opens just after it does: none at or before that clock,
+    // fewer than the claim.
+    let mut mid = make_mid_run(&rec, CP_FIRST_STEP);
+    let anchor_clock = cp_anchor_clock(&rec);
+    mid.messages
+        .get_mut(CP4_EXT_TOPIC)
+        .expect("the external topic")
+        .retain(|f| WireHeader::read_from_buf(f).expect("parses").timestamp_ns > anchor_clock);
+    let section = NodeFrameworkState {
+        pending_data_count: pending,
+        input_service: Some([("inp".to_string(), Some(0u32))].into_iter().collect()),
+        stopped: true,
+        ..Default::default()
+    };
+    let bag = dir.path().join("stopped_backlog.mcap");
+    write_checkpoint_bag_with_capture(
+        &mid,
+        &bag,
+        &state_records(
+            CHECKPOINT_RUN,
+            anchor_step,
+            0,
+            &part_with_section(&StoppingFifoRelayNode::default(), &section),
+        ),
+        Some(&coverage_naming(
+            "relay",
+            cerulion_bagd::STATE_COVERAGE_VERSION,
+            1,
+            Some(0),
+        )),
+        None,
+        None,
+        Some(pre_stamp_recorder_json(
+            replay_engine::CoordinationMode::Lockstep,
+        )),
+    );
+    let outcome = replay(&bag, make, None, None).expect("the resume admits the bag");
+    let resume = outcome
+        .resume
+        .as_ref()
+        .expect("a mid-run bag reports its resume");
+    assert_eq!(resume.stopped_at_anchor, vec!["relay".to_string()]);
+    assert!(
+        resume.backlog_admission.is_empty(),
+        "{:?}",
+        resume.backlog_admission
+    );
+    assert!(
+        resume.anchor_pending_fires.is_empty(),
+        "{:?}",
+        resume.anchor_pending_fires
+    );
+    assert!(outcome.passed, "{outcome:?}");
+    let (a, b) = two_replay_reports(&dir, &bag, make);
+    assert_eq!(a, b, "two resims of one bag write one report");
+}
+
+/// Two FIFO relays of one external topic: `running`, and `stopped`, which
+/// stopped on the first frame. The checkpoint states `running`'s served cursor
+/// and `stopped`'s stop. The stopped relay read only the band's first frame,
+/// and a stopped node's cursor caps nothing, so `running`'s cursor alone caps
+/// the band: the resume skips exactly the frames `running` had read, and no
+/// note names `stopped`.
+#[test]
+#[serial]
+fn a_stopped_fifo_co_consumer_does_not_cap_a_running_consumers_pre_anchor_band() {
+    let dir = tempfile::tempdir().unwrap();
+    let ids = [("running", None), ("stopped", Some(1.0))];
+    let make = || fifo_relay_factories(&ids);
+    let per_step: Vec<f64> = (0..CP_STEPS).map(|k| (k * 10 + 1) as f64).collect();
+    let rec = record_uniform(
+        &fifo_relays_yaml(&["running", "stopped"]),
+        make,
+        &[ExternalDrive::singles(CP4_EXT_TOPIC, per_step)],
+        CP_STEPS,
+    );
+    let anchor_clock = cp_anchor_clock(&rec);
+    let running_cursor = relay_service_cursor(&rec, CP4_EXT_TOPIC, "/xr/running/out", anchor_clock);
+    let band = pre_anchor_sequences(&rec, CP4_EXT_TOPIC, anchor_clock);
+    let running_prefix = band
+        .iter()
+        .take_while(|seq| **seq <= running_cursor)
+        .count();
+    assert!(
+        running_prefix >= 2,
+        "PRECONDITION: the running relay had read past the stopped relay's one frame: \
+         {running_prefix} of {band:?}"
+    );
+    assert_eq!(
+        band.first(),
+        Some(&0),
+        "PRECONDITION: the stopped relay's stopping fire read the band's first frame"
+    );
+    let anchor_step = CP_FIRST_STEP - 1;
+    // Each relay's served cursor and the recording's own pending count.
+    let section = |id: &str, cursor: u32, stopped: bool| NodeFrameworkState {
+        pending_data_count: rec.pending_after[id][anchor_step as usize],
+        input_service: Some([("inp".to_string(), Some(cursor))].into_iter().collect()),
+        stopped,
+        ..Default::default()
+    };
+    let mut records = state_records(
+        CHECKPOINT_RUN,
+        anchor_step,
+        0,
+        &part_with_section(
+            &StoppingFifoRelayNode::default(),
+            &section("running", running_cursor, false),
+        ),
+    );
+    records.extend(state_records(
+        CHECKPOINT_RUN,
+        anchor_step,
+        1,
+        &part_with_section(
+            &StoppingFifoRelayNode::default(),
+            &section("stopped", 0, true),
+        ),
+    ));
+    let mid = make_mid_run(&rec, CP_FIRST_STEP);
+    let bag = dir.path().join("co_consumer.mcap");
+    write_checkpoint_bag_with_capture(
+        &mid,
+        &bag,
+        &records,
+        Some(&coverage_for_nodes(&[("running", 0), ("stopped", 1)])),
+        None,
+        None,
+        Some(pre_stamp_recorder_json(
+            replay_engine::CoordinationMode::Lockstep,
+        )),
+    );
+    let outcome = replay(&bag, make, None, None).expect("the resume runs");
+    let resume = outcome
+        .resume
+        .as_ref()
+        .expect("a mid-run bag reports its resume");
+    assert_eq!(resume.stopped_at_anchor, vec!["stopped".to_string()]);
+    assert_eq!(
+        resume.pre_anchor_frames_already_read.get(CP4_EXT_TOPIC),
+        Some(&running_prefix),
+        "the running relay's prefix, not the stopped relay's one frame"
+    );
+    assert!(
+        resume
+            .service_cursor_notes
+            .values()
+            .all(|note| !note.contains("'stopped'")),
+        "{:?}",
+        resume.service_cursor_notes
+    );
+    assert!(outcome.passed, "{outcome:?}");
+    let (a, b) = two_replay_reports(&dir, &bag, make);
+    assert_eq!(a, b, "two resims of one bag write one report");
+}
+
+/// A sink stopped before the anchor whose checkpoint holds a `CaptureFailed`
+/// skip for it rather than a part (what a node that saves no state records),
+/// on a bag this build's recorder stamps, a format that states every stop a
+/// part carries: the checkpoint holds no part, so it does not state the stop,
+/// the resumed pass stands its unread-frame rule down by name, as on a bag
+/// with no part at all, and `stopped_at_anchor` is empty.
+#[test]
+#[serial]
+fn a_stopped_node_with_no_anchor_part_is_unstated() {
+    let dir = tempfile::tempdir().unwrap();
+    let rec = ls_reference(2);
+    let skip = cerulion_core::state_ring::encode_skip_record(
+        CHECKPOINT_RUN,
+        LS_FIRST_STEP - 1,
+        1,
+        0,
+        cerulion_core::state::SkipCause::CaptureFailed,
+        "the node saves no state",
+    );
+    let bag = write_stop_bag_with(
+        &dir,
+        "stopped_skipped.mcap",
+        &rec,
+        &[(LS_SINK, 1, vec![skip.to_vec()])],
+        ri_free_run_recorder_json(),
+    );
+    let (outcome, _) = ri_replay(
+        &bag,
+        || ls_factories(SinkFailure::Fatal(2.0)),
+        replay_engine::ReplayPurpose::Resim,
+    );
+    let outcome = outcome.expect("the resumed neutral resim runs");
+    let resume = outcome
+        .resume
+        .as_ref()
+        .expect("a mid-run bag reports its resume");
+    assert!(resume.stopped_at_anchor.is_empty(), "{resume:?}");
+    assert!(
+        has_stand_down(
+            &outcome,
+            LS_SINK,
+            replay_rederive::StandDownReason::LatestUnfiredSinceAnchor
+        ),
+        "{:?}",
+        stand_down_details(&outcome)
+    );
+    assert!(outcome.passed, "{outcome:?}");
+    assert_eq!(resim_exit(&outcome, true), 0);
+}
+
+/// A stopped part for `ghost`, a node the graph does not run: it is not a stop,
+/// so nothing is refused or kept stopped, and the resume names the part under
+/// `anchors_unused`.
+#[test]
+#[serial]
+fn a_stopped_section_for_a_node_the_graph_lacks_is_reported_not_refused() {
+    let dir = tempfile::tempdir().unwrap();
+    let rec = ls_reference(2);
+    let ghost = state_records(
+        CHECKPOINT_RUN,
+        LS_FIRST_STEP - 1,
+        2,
+        &part_with_section(&StoppingLatestSinkNode::default(), &stopped_section()),
+    );
+    let bag = write_stop_bag_with(
+        &dir,
+        "ghost_stopped.mcap",
+        &rec,
+        &[("ghost", 2, ghost)],
+        ri_free_run_recorder_json(),
+    );
+    let (outcome, _) = ri_replay(
+        &bag,
+        || ls_factories(SinkFailure::Fatal(2.0)),
+        replay_engine::ReplayPurpose::Resim,
+    );
+    let outcome = outcome.expect("the resumed neutral resim runs");
+    let resume = outcome
+        .resume
+        .as_ref()
+        .expect("a mid-run bag reports its resume");
+    assert_eq!(resume.anchors_unused, vec!["ghost".to_string()]);
+    assert!(resume.stopped_at_anchor.is_empty(), "{resume:?}");
+    assert!(outcome.passed, "{outcome:?}");
+}
+
+/// The separate-drain stopping sink with a part that carries no stopped flag.
+/// On a format 9 bag the part states nothing, so the sink's unread-frame rule
+/// stands down by name exactly as it does with no part; on a format 10 bag the
+/// same part states the sink running, and a running node that misses its owed
+/// fire is a finding. (A format 9 part that carries the flag states the stop:
+/// the unified-sink arm replays one.)
+#[test]
+#[serial]
+fn a_part_without_the_stopped_flag_states_a_running_node_only_from_format_ten() {
+    let dir = tempfile::tempdir().unwrap();
+    let rec = ls_reference(2);
+    let make = || ls_factories(SinkFailure::Fatal(2.0));
+    let mut unflagged = VecSink::new();
+    cerulion_core::state_restore::capture_anchor_blob(
+        &StoppingLatestSinkNode::default(),
+        &mut unflagged,
+    )
+    .expect("the sink's state fits an unbounded sink");
+    let unflagged = unflagged.into_inner();
+
+    let at_nine = write_stop_resumed_bag(
+        &dir,
+        "unflagged_9.mcap",
+        &rec,
+        &unflagged,
+        ri_recorder_json_at(9),
+    );
+    let (old, _) = ri_replay(&at_nine, make, replay_engine::ReplayPurpose::Resim);
+    let old = old.expect("the resumed neutral resim runs");
+    assert!(old.passed, "{old:?}");
+    assert!(
+        has_stand_down(
+            &old,
+            LS_SINK,
+            replay_rederive::StandDownReason::LatestUnfiredSinceAnchor
+        ),
+        "{:?}",
+        stand_down_details(&old)
+    );
+    assert!(old
+        .resume
+        .as_ref()
+        .is_some_and(|r| r.stopped_at_anchor.is_empty()));
+
+    let at_ten = write_stop_resumed_bag(
+        &dir,
+        "unflagged_10.mcap",
+        &rec,
+        &unflagged,
+        ri_recorder_json_at(10),
+    );
+    let (running, _) = ri_replay(&at_ten, make, replay_engine::ReplayPurpose::Resim);
+    let running = running.expect("the resumed neutral resim runs");
+    assert!(
+        stand_down_details(&running).is_empty(),
+        "{:?}",
+        stand_down_details(&running)
+    );
+    let d = running
+        .trace_divergence
+        .as_ref()
+        .expect("a node stated running that misses its owed fire is a finding");
+    assert!(
+        d.detail
+            .contains("node 'sink' step 7 consume = latest fire count"),
+        "{}",
+        d.detail
+    );
+    assert_eq!(resim_exit(&running, true), 6);
+}
+
+// ===========================================================================
+// A stopped node whose stop the checkpoint does not state
+//
+// Below trace format 10 a checkpoint part carries no stopped flag, and at any
+// format a checkpoint with no complete part for a node states nothing about
+// it. A sink a `NodeError::Fatal` return stopped at or before such a
+// checkpoint's step fires nothing and reads nothing in its body in the
+// resumed slice, while its boundary drain pops the one FIFO frame it then
+// freezes, counts its `consume = latest` input or holds its aligned Sync
+// heads, which a running node the scheduler never fired records the same
+// way. Each bag carries the part a recorder of its format writes for the
+// sink. The rule that owes the sink a fire stands down by name, the outcome
+// passes, and each run logs one WARN naming the node, the code, the bag's
+// trace format and the anchor step.
+// ===========================================================================
+
+/// The per-message FIFO relay as the stopping sink, stopping on frame `at`.
+fn fifo_sink_factories(at: f64) -> IndexMap<String, Box<dyn NodeEntry>> {
+    stop_factories(Box::new(StoppingFifoRelayNodeEntry::with_state(
+        StoppingFifoRelayNode {
+            stops_at: Some(at),
+            ..Default::default()
+        },
+    )))
+}
+
+/// Record the counter and the FIFO relay as the stopping sink with its read
+/// log, the sink stopping on frame 3, at the step a resumed bag's checkpoint
+/// is taken at, and check the recording against the hand oracle: the counter
+/// publishes `0..LS_STEPS`, the sink fires at steps 0 to 3 and publishes 100
+/// to 102 (the stopping fire publishes nothing), and its boundary drain pops
+/// one frame at every step to step 4. The frame it pops after the stop stays
+/// frozen unfired, so the drain pops nothing after it.
+fn fifo_stopped_at_anchor_reference() -> Recording {
+    fifo_stopped_at_anchor_reference_at(&[])
+}
+
+/// [`fifo_stopped_at_anchor_reference`] recorded with a checkpoint due after
+/// each step in `window_heads`.
+fn fifo_stopped_at_anchor_reference_at(window_heads: &[u64]) -> Recording {
+    let rec = record_uniform_with_read_log_at(
+        &stop_yaml("stopping_fifo_relay_node"),
+        || fifo_sink_factories(3.0),
+        &[],
+        LS_STEPS,
+        window_heads,
+    );
+    let counter: Vec<f64> = rec.messages["/stop/counter/out"]
+        .iter()
+        .map(|f| frame_x(f))
+        .collect();
+    assert_eq!(counter, (0..LS_STEPS).map(|k| k as f64).collect::<Vec<_>>());
+    let sink: Vec<f64> = rec.messages[LS_SINK_TOPIC]
+        .iter()
+        .map(|f| frame_x(f))
+        .collect();
+    assert_eq!(
+        sink,
+        vec![100.0, 101.0, 102.0],
+        "the stopping fire publishes nothing"
+    );
+    let (fires, drained) = ls_sink_records(
+        &rec,
+        cerulion_core::read_outcome::ReadOutcomeKind::DrainedBatch,
+        ReadSiteRole::Drain,
+    );
+    assert_eq!(
+        fires,
+        vec![0, 1, 2, 3],
+        "the sink's fires end at the stopping one"
+    );
+    assert_eq!(
+        drained,
+        vec![0, 1, 2, 3, 4],
+        "the drain pops one frame after the stop, and never after it"
+    );
+    rec
+}
+
+/// The FIFO sink's part at the anchor: the recording's pending count there,
+/// the sink's served cursor (frame 3, which its stopping fire read) and
+/// `stopped`, the flag a recorder at trace format 10 or later sets and one
+/// below it never writes.
+fn fifo_sink_part(rec: &Recording, stopped: bool) -> Vec<u8> {
+    let section = NodeFrameworkState {
+        pending_data_count: rec.pending_after[LS_SINK][(LS_FIRST_STEP - 1) as usize],
+        input_service: Some([("inp".to_string(), Some(3u32))].into_iter().collect()),
+        stopped,
+        ..Default::default()
+    };
+    part_with_section(&StoppingFifoRelayNode::default(), &section)
+}
+
+/// The second counter of the Sync stopping-sink graph.
+const SYNC_STOP_COUNTER_B: &str = "counter_b";
+/// The first counter's output topic, the Sync sink's `inp`.
+const SYNC_STOP_A_TOPIC: &str = "/stop/counter/out";
+/// The second counter's output topic, the Sync sink's `aux`.
+const SYNC_STOP_B_TOPIC: &str = "/stop/counter_b/out";
+
+/// A `Sync` sink of two counters that stops itself on a pair whose `inp`
+/// frame is at or past `fails`, publishing the pair's sum before then.
+#[cerulion_node(sync_window_ms = 50)]
+#[derive(Default)]
+struct StoppingSyncSinkNode {
+    #[input(trigger)]
+    inp: Vector3,
+    #[input(trigger)]
+    aux: Vector3,
+    #[output]
+    out: Vector3,
+    /// How this build fails, if at all; a restore leaves it as built.
+    #[cerulion(reconstruct)]
+    fails: Option<SinkFailure>,
+}
+
+#[cerulion_node_impl]
+impl StoppingSyncSinkNode {
+    fn tick(&mut self) -> Result<(), NodeError> {
+        if let Some(SinkFailure::Fatal(at)) = self.fails {
+            if self.inp.x >= at {
+                return Err(NodeError::Fatal("the sink stops at this pair".to_string()));
+            }
+        }
+        self.out.x = self.inp.x + self.aux.x;
+        Ok(())
+    }
+}
+
+/// Two [`CounterEntry`] counters, each publishing `0, 1, 2, ...` one per
+/// step, read by the [`StoppingSyncSinkNode`] sink.
+fn sync_stop_yaml() -> &'static str {
+    "name: stop\nprefix: stop\nnodes:\n\
+     \x20 - id: counter\n    type: counter\n    outputs:\n      - name: out\n        schema: geometry_msgs/Vector3\n\
+     \x20 - id: counter_b\n    type: counter\n    outputs:\n      - name: out\n        schema: geometry_msgs/Vector3\n\
+     \x20 - id: sink\n    type: stopping_sync_sink_node\n    inputs:\n      - name: inp\n        source: /stop/counter/out\n      - name: aux\n        source: /stop/counter_b/out\n    outputs:\n      - name: out\n        schema: geometry_msgs/Vector3\n"
+}
+
+fn sync_sink_factories(fails: SinkFailure) -> IndexMap<String, Box<dyn NodeEntry>> {
+    factories(vec![
+        (CP_NODE, Box::new(CounterEntry::new()) as Box<dyn NodeEntry>),
+        (
+            SYNC_STOP_COUNTER_B,
+            Box::new(CounterEntry::new()) as Box<dyn NodeEntry>,
+        ),
+        (
+            LS_SINK,
+            Box::new(StoppingSyncSinkNodeEntry::with_state(
+                StoppingSyncSinkNode {
+                    fails: Some(fails),
+                    ..Default::default()
+                },
+            )),
+        ),
+    ])
+}
+
+/// The wire stamp of frame `n` of either counter: one frame per 5 ms step,
+/// the first at 5 ms.
+fn sync_stop_stamp(n: u64) -> u64 {
+    (n + 1) * 5_000_000
+}
+
+/// Record the Sync stopping-sink graph with its read log, the sink stopping
+/// on the pair at frame 2, and check the recording against the hand oracle:
+/// each counter publishes `0..LS_STEPS`, frame `n` stamped
+/// [`sync_stop_stamp`]`(n)`; the sink fires at steps 0 to 2 and publishes 0
+/// and 2 (the stopping fire publishes nothing); and its boundary drain fills
+/// both heads with frame `n` at every step `n` up to step 3, the first step
+/// after the stop, and at no step after it, since a stopped node's filled
+/// heads are never spent.
+fn sync_stopped_at_two_reference() -> Recording {
+    let rec = record_uniform_with_read_log(
+        sync_stop_yaml(),
+        || sync_sink_factories(SinkFailure::Fatal(2.0)),
+        &[],
+        LS_STEPS,
+    );
+    for topic in [SYNC_STOP_A_TOPIC, SYNC_STOP_B_TOPIC] {
+        let frames: Vec<(f64, u64)> = rec.messages[topic]
+            .iter()
+            .map(|f| {
+                let h = WireHeader::read_from_buf(f).expect("frame parses");
+                (frame_x(f), h.timestamp_ns)
+            })
+            .collect();
+        assert_eq!(
+            frames,
+            (0..LS_STEPS as u64)
+                .map(|n| (n as f64, sync_stop_stamp(n)))
+                .collect::<Vec<_>>(),
+            "{topic}"
+        );
+    }
+    let sink: Vec<f64> = rec.messages[LS_SINK_TOPIC]
+        .iter()
+        .map(|f| frame_x(f))
+        .collect();
+    assert_eq!(sink, vec![0.0, 2.0], "the stopping fire publishes nothing");
+    let (fires, drained) = ls_sink_records(
+        &rec,
+        cerulion_core::read_outcome::ReadOutcomeKind::DrainedBatch,
+        ReadSiteRole::Drain,
+    );
+    assert_eq!(
+        fires,
+        vec![0, 1, 2],
+        "the sink's fires end at the stopping one"
+    );
+    assert_eq!(
+        drained,
+        vec![0, 0, 1, 1, 2, 2, 3, 3],
+        "both heads fill at every step up to the one after the stop, and never after it"
+    );
+    rec
+}
+
+/// `rec` from [`LS_FIRST_STEP`] on as a capture of a run younger than its
+/// window holds it: the trim keeps every record from that step and re-states
+/// each read site's last dropped producer annotation directly before that
+/// site's first kept read, so the capture names the writer of the reads that
+/// continue a run begun before it. A copy of the re-stated writer note of
+/// `walk` in `crates/cerulion_bagd/src/trace_window.rs`, which a change to
+/// that rule must follow.
+fn make_mid_run_with_writer_carry(rec: &Recording) -> Recording {
+    use cerulion_core::trace_ring::{
+        unpack_read_outcome_meta_full, READ_OUTCOME_PRODUCER, READ_OUTCOME_TRUNCATED,
+    };
+    let site = |r: &TraceRingRecord| {
+        let (input, kind, role) = unpack_read_outcome_meta_full(r.global_level);
+        let key = (
+            r.node_idx,
+            input,
+            cerulion_core::read_outcome::writer_run_site(role),
+        );
+        (key, kind, input, role)
+    };
+    let mut dropped = std::collections::BTreeMap::new();
+    for r in rec
+        .trace
+        .iter()
+        .filter(|r| r.step < LS_FIRST_STEP && r.record_type == RECORD_TYPE_READ_OUTCOME)
+    {
+        let (key, kind, _, _) = site(r);
+        if kind == READ_OUTCOME_PRODUCER {
+            dropped.insert(key, r.duration_ns);
+        }
+    }
+    let mut mid = make_mid_run(rec, LS_FIRST_STEP);
+    let mut seen = std::collections::BTreeSet::new();
+    let mut trace = Vec::with_capacity(mid.trace.len() + dropped.len());
+    for r in mid.trace.drain(..) {
+        if r.record_type == RECORD_TYPE_READ_OUTCOME {
+            let (key, kind, input, role) = site(&r);
+            if kind != READ_OUTCOME_TRUNCATED && seen.insert(key) && kind != READ_OUTCOME_PRODUCER {
+                if let Some(token) = dropped.remove(&key) {
+                    let mut note = TraceRingRecord::read_outcome_producer(
+                        r.step,
+                        r.node_idx,
+                        input,
+                        u32::try_from(r.fire_time_ns).ok(),
+                        token,
+                        role,
+                    );
+                    note.reserved = r.reserved;
+                    trace.push(note);
+                }
+            }
+        }
+        trace.push(r);
+    }
+    mid.trace = trace;
+    mid
+}
+
+/// `Ok` when `lines` hold one WARN line carrying `code` per run, in run
+/// order, each naming the sink, its run's bag `trace_format` (`formats`) and
+/// anchor step 3, and saying where the note lands rather than calling it
+/// report-only.
+fn unfired_warns(lines: &[&str], code: &str, formats: &[u32]) -> Result<(), String> {
+    let loud: Vec<&&str> = lines
+        .iter()
+        .filter(|l| {
+            l.split_whitespace().any(|t| t == "WARN") && l.contains(&format!("code=\"{code}\""))
+        })
+        .collect();
+    let named = loud.len() == formats.len()
+        && loud.iter().zip(formats).all(|(l, format)| {
+            l.contains("node_id=sink")
+                && l.contains(&format!("trace_format={format}"))
+                && l.contains(&format!("anchor_step={}", LS_FIRST_STEP - 1))
+                && l.contains(
+                    "where a --verify replay reaches this rule, its --report carries a \
+                     stand_down note",
+                )
+                && !l.contains("report-only")
+        });
+    if named {
+        Ok(())
+    } else {
+        Err(format!(
+            "expected one WARN line per run naming the sink, {code}, trace formats \
+             {formats:?} and the anchor step, got {}: {loud:?}",
+            loud.len()
+        ))
+    }
+}
+
+/// A resumed replay of a bag whose checkpoint does not state the stopped
+/// sink's stop: the slice holds no fire of the sink, the rule that owes it a
+/// fire stands down by `code` as the one `rederivation_notes` row, nothing
+/// differs, and the outcome passes and exits 0 under either mode.
+fn assert_sink_stands_down_by(outcome: &ReplayOutcome, code: &str) {
+    let resume = outcome
+        .resume
+        .as_ref()
+        .expect("a mid-run bag reports its resume");
+    assert_eq!(resume.first_replay_step, LS_FIRST_STEP);
+    assert!(resume.stopped_at_anchor.is_empty(), "{resume:?}");
+    assert!(
+        outcome.trace_divergence.is_none(),
+        "{:?}",
+        outcome.trace_divergence
+    );
+    assert!(outcome.passed, "{outcome:?}");
+    assert_eq!(resim_exit(outcome, false), 0, "{outcome:?}");
+    assert_eq!(resim_exit(outcome, true), 0, "{outcome:?}");
+    assert_eq!(
+        rederivation_note_rows(outcome),
+        vec![(
+            "stand_down".to_string(),
+            LS_SINK.to_string(),
+            Some(code.to_string()),
+        )],
+    );
+}
+
+/// Write the trace format 9 bag of `rec` holding `parts` (the sink's part
+/// among them), replay it under a neutral `--resim all`, then replay its
+/// records as a capture of a run younger than its window under `--verify`,
+/// fed by read identity with `fed_reads` reads of one frame each, and check
+/// that both stand the sink down by `code` ([`assert_sink_stands_down_by`]).
+fn assert_format_nine_bag_and_young_capture_stand_the_sink_down(
+    stem: &str,
+    rec: &Recording,
+    parts: &[(&str, u32, Vec<Vec<u8>>)],
+    make: impl Fn() -> IndexMap<String, Box<dyn NodeEntry>> + Copy,
+    code: &str,
+    fed_reads: usize,
+) {
+    let dir = tempfile::tempdir().unwrap();
+    let bag = write_stop_bag_with(
+        &dir,
+        &format!("{stem}_9.mcap"),
+        rec,
+        parts,
+        ri_recorder_json_at(9),
+    );
+    let (outcome, _) = ri_replay(&bag, make, replay_engine::ReplayPurpose::Resim);
+    assert_sink_stands_down_by(&outcome.expect("the resumed neutral resim runs"), code);
+
+    let carried = write_stop_bag_of(
+        &dir,
+        &format!("{stem}_9_carried.mcap"),
+        rec,
+        &make_mid_run_with_writer_carry(rec),
+        LS_FIRST_STEP,
+        parts,
+        ri_recorder_json_at(9),
+    );
+    let (verified, _) = ri_replay(&carried, make, replay_engine::ReplayPurpose::Verify);
+    let verified = verified.expect("the fed --verify replay runs");
+    assert_eq!(
+        verified.read_identity,
+        replay_engine::ReadIdentityReport::Fed {
+            reads: fed_reads,
+            frames: fed_reads,
+        }
+    );
+    assert_sink_stands_down_by(&verified, code);
+}
+
+/// The same records and `parts` stamped at trace format 10, at which the
+/// sink's part without the stopped flag states it running: a neutral
+/// `--resim all` stands nothing down and reports the fire-schedule difference
+/// whose detail holds each of `divergence`, a verdict that maps to exit 6
+/// under `--verify`.
+fn assert_format_ten_states_the_sink_running(
+    stem: &str,
+    rec: &Recording,
+    parts: &[(&str, u32, Vec<Vec<u8>>)],
+    make: impl Fn() -> IndexMap<String, Box<dyn NodeEntry>>,
+    divergence: &[&str],
+) {
+    let dir = tempfile::tempdir().unwrap();
+    let bag = write_stop_bag_with(
+        &dir,
+        &format!("{stem}_10.mcap"),
+        rec,
+        parts,
+        ri_recorder_json_at(10),
+    );
+    let (running, _) = ri_replay(&bag, make, replay_engine::ReplayPurpose::Resim);
+    let running = running.expect("the resumed neutral resim runs");
+    assert!(
+        stand_down_details(&running).is_empty(),
+        "{:?}",
+        stand_down_details(&running)
+    );
+    let d = running
+        .trace_divergence
+        .as_ref()
+        .expect("a node stated running that misses its owed fire is a finding");
+    for part in divergence {
+        assert!(
+            d.detail.contains(part),
+            "{part:?} missing from: {}",
+            d.detail
+        );
+    }
+    assert_eq!(resim_exit(&running, true), 6, "{running:?}");
+}
+
+/// The checkpoint records of the sink's `part`, at ring index 1.
+fn sink_part(part: Vec<u8>) -> (&'static str, u32, Vec<Vec<u8>>) {
+    (
+        LS_SINK,
+        1,
+        state_records(CHECKPOINT_RUN, LS_FIRST_STEP - 1, 1, &part),
+    )
+}
+
+/// A per-message FIFO sink stopped on its fourth frame at step 3, the step a
+/// resumed bag's checkpoint is taken at, in a bag stamped at trace format 9
+/// whose checkpoint carries the part a recorder of that format writes for it
+/// ([`fifo_sink_unflagged_part`]). The slice holds no fire and no body read
+/// of the sink, and its first step holds the one frame the drain popped
+/// after the stop. A neutral `--resim all` stands the FIFO pop rule down by
+/// name (`fifo_unfired_since_anchor`) instead of reporting a fire-schedule
+/// difference there, and a `--verify` replay of the slice as a young capture
+/// holds it, fed by that one drain read, does the same; each logs one WARN.
+/// At trace format 10 the same part states the sink running, so the same
+/// pop is a finding at step 4, whose verdict maps to exit 6 under `--verify`.
+#[test]
+#[serial]
+#[tracing_test::traced_test]
+fn a_format_nine_resumed_bag_stands_a_stopped_fifo_sink_down_by_name_and_warns() {
+    let rec = fifo_stopped_at_anchor_reference();
+    let parts = [sink_part(fifo_sink_part(&rec, false))];
+    let make = || fifo_sink_factories(3.0);
+    assert_format_nine_bag_and_young_capture_stand_the_sink_down(
+        "fifo_unflagged",
+        &rec,
+        &parts,
+        make,
+        "fifo_unfired_since_anchor",
+        1,
+    );
+    assert_format_ten_states_the_sink_running(
+        "fifo_unflagged",
+        &rec,
+        &parts,
+        make,
+        &[
+            "node 'sink' step 4 FIFO pop count",
+            "re-derived 1 fire(s), recorded 0 fire(s)",
+        ],
+    );
+    logs_assert(|lines: &[&str]| unfired_warns(lines, "fifo_unfired_since_anchor", &[9, 9]));
+}
+
+/// The unified `consume = latest` sink stopped on its third frame (step 2),
+/// in a bag stamped at trace format 9 whose checkpoint part for it carries
+/// the recording's pending count at the anchor and no stopped flag. Its drain
+/// pops a frame at every step of the slice, which owes a fire on one
+/// subscriber: a neutral `--resim all` and a fed `--verify` replay of the
+/// slice as a young capture holds it stand that rule down by name
+/// (`latest_unfired_since_anchor`, the code the separate-drain stand-down
+/// carries too), and each logs one WARN. At trace format 10 the same part
+/// states the sink running, so its first pop is a finding at step 4.
+#[test]
+#[serial]
+#[tracing_test::traced_test]
+fn a_format_nine_resumed_bag_stands_a_stopped_unified_latest_sink_down_by_name_and_warns() {
+    let make = || unified_factories(SinkFailure::Fatal(2.0));
+    let rec = stopped_at_two_reference("stopping_unified_sink_node", make);
+    let (_, drained) = ls_sink_records(
+        &rec,
+        cerulion_core::read_outcome::ReadOutcomeKind::DrainedBatch,
+        ReadSiteRole::Drain,
+    );
+    assert_eq!(
+        drained,
+        (0..LS_STEPS as u64).collect::<Vec<_>>(),
+        "PRECONDITION: the boundary drain pops a frame for the sink at every step"
+    );
+    let section = NodeFrameworkState {
+        pending_data_count: rec.pending_after[LS_SINK][(LS_FIRST_STEP - 1) as usize],
+        ..Default::default()
+    };
+    let parts = [sink_part(part_with_section(
+        &StoppingUnifiedSinkNode::default(),
+        &section,
+    ))];
+    assert_format_nine_bag_and_young_capture_stand_the_sink_down(
+        "unified_unflagged",
+        &rec,
+        &parts,
+        make,
+        "latest_unfired_since_anchor",
+        LS_STEPS - LS_FIRST_STEP as usize,
+    );
+    assert_format_ten_states_the_sink_running(
+        "unified_unflagged",
+        &rec,
+        &parts,
+        make,
+        &[
+            "node 'sink' step 4 consume = latest fire count",
+            "re-derived 1 fire(s), recorded 0 fire(s)",
+        ],
+    );
+    logs_assert(|lines: &[&str]| unfired_warns(lines, "latest_unfired_since_anchor", &[9, 9]));
+}
+
+/// The Sync sink of two counters stopped on its third pair (step 2), in a
+/// bag stamped at trace format 9 whose checkpoint part for it carries the
+/// heads its drain filled at step 3, frame 3 of each counter, and no stopped
+/// flag. The heads stay filled, so the slice holds no read of the sink and
+/// the restored pair is aligned at every step: a neutral `--resim all`
+/// stands the Sync owed-fire rule down by name (`sync_unfired_since_anchor`)
+/// instead of reporting a fire-schedule difference at step 4. A `--verify`
+/// of that bag is fed by read identity, which refuses a resumed stopped Sync
+/// sink with zero reads in the slice before its first step
+/// (`read_log_no_coverage`, exit 2), so the `--verify` that reaches the rule
+/// replays its queues: the same bag stamped at trace format 7, which passes
+/// with the same note. Each replay that reaches the rule logs one WARN. At
+/// trace format 10 the same part states the sink running, so the restored
+/// pair is a finding at step 4.
+#[test]
+#[serial]
+#[tracing_test::traced_test]
+fn a_format_nine_resumed_bag_stands_a_stopped_sync_sink_down_by_name_and_warns() {
+    let dir = tempfile::tempdir().unwrap();
+    let make = || sync_sink_factories(SinkFailure::Fatal(2.0));
+    let rec = sync_stopped_at_two_reference();
+    let head = sync_stop_stamp(LS_FIRST_STEP - 1);
+    let section = NodeFrameworkState {
+        sync_input_timestamps: [
+            (SYNC_STOP_A_TOPIC.to_string(), head),
+            (SYNC_STOP_B_TOPIC.to_string(), head),
+        ]
+        .into_iter()
+        .collect(),
+        ..Default::default()
+    };
+    let part = part_with_section(&StoppingSyncSinkNode::default(), &section);
+    // The second counter executes in the slice, so it needs its anchor.
+    let counter_b = (
+        SYNC_STOP_COUNTER_B,
+        2,
+        state_records(
+            CHECKPOINT_RUN,
+            LS_FIRST_STEP - 1,
+            2,
+            &anchor_blob(CHECKPOINT_SHAPE, LS_FIRST_STEP),
+        ),
+    );
+    let parts = [sink_part(part), counter_b];
+    let bag = write_stop_bag_with(
+        &dir,
+        "sync_unflagged_9.mcap",
+        &rec,
+        &parts,
+        ri_recorder_json_at(9),
+    );
+    let (outcome, _) = ri_replay(&bag, make, replay_engine::ReplayPurpose::Resim);
+    assert_sink_stands_down_by(
+        &outcome.expect("the resumed neutral resim runs"),
+        "sync_unfired_since_anchor",
+    );
+    let (refused, _) = ri_replay(&bag, make, replay_engine::ReplayPurpose::Verify);
+    let err = refused.expect_err(
+        "a fed --verify refuses the resumed stopped Sync sink with zero reads in the slice",
+    );
+    let ReplayError::ReadLogNotEnforceable { cause, .. } = &err else {
+        panic!("expected ReadLogNotEnforceable, got {err:?}");
+    };
+    assert_eq!(cause, "read_log_no_coverage", "{err:?}");
+    assert_eq!(err.exit_code(), 2);
+    let unfed = write_stop_bag_with(
+        &dir,
+        "sync_unflagged_7.mcap",
+        &rec,
+        &parts,
+        ri_recorder_json_at(7),
+    );
+    let (verified, _) = ri_replay(&unfed, make, replay_engine::ReplayPurpose::Verify);
+    let verified = verified.expect("the --verify replay of the format 7 bag runs");
+    assert!(
+        matches!(
+            verified.read_identity,
+            replay_engine::ReadIdentityReport::BestEffort { .. }
+        ),
+        "{:?}",
+        verified.read_identity
+    );
+    assert_sink_stands_down_by(&verified, "sync_unfired_since_anchor");
+    assert_format_ten_states_the_sink_running(
+        "sync_unflagged",
+        &rec,
+        &parts,
+        make,
+        &[
+            "node 'sink' step 4 sync alignment",
+            "re-derived 1 fire(s), recorded 0 fire(s)",
+        ],
+    );
+    logs_assert(|lines: &[&str]| unfired_warns(lines, "sync_unfired_since_anchor", &[9, 7]));
+}
+
+/// The FIFO sink stopped at the anchor step, in a bag stamped at trace
+/// format 10 whose checkpoint holds a `CaptureFailed` skip for it rather than
+/// a part (what a node that saves no state records): the format states every
+/// stop a part carries, but there is no part, so a neutral `--resim all`
+/// stands the FIFO pop rule down by name, and the WARN names format 10.
+#[test]
+#[serial]
+#[tracing_test::traced_test]
+fn a_format_ten_bag_with_no_part_for_a_stopped_node_stands_it_down_by_name() {
+    let dir = tempfile::tempdir().unwrap();
+    let make = || fifo_sink_factories(3.0);
+    let rec = fifo_stopped_at_anchor_reference();
+    let skip = cerulion_core::state_ring::encode_skip_record(
+        CHECKPOINT_RUN,
+        LS_FIRST_STEP - 1,
+        1,
+        0,
+        cerulion_core::state::SkipCause::CaptureFailed,
+        "the node saves no state",
+    );
+    let bag = write_stop_bag_with(
+        &dir,
+        "fifo_skipped_10.mcap",
+        &rec,
+        &[(LS_SINK, 1, vec![skip.to_vec()])],
+        ri_recorder_json_at(10),
+    );
+    let (outcome, _) = ri_replay(&bag, make, replay_engine::ReplayPurpose::Resim);
+    let outcome = outcome.expect("the resumed neutral resim runs");
+    assert_sink_stands_down_by(&outcome, "fifo_unfired_since_anchor");
+    assert_eq!(
+        outcome.resume.as_ref().map(|r| r.restored_nodes.clone()),
+        Some(vec![CP_NODE.to_string()]),
+        "the sink executes nothing in the slice, so it needs no anchor"
+    );
+    logs_assert(|lines: &[&str]| unfired_warns(lines, "fifo_unfired_since_anchor", &[10]));
+}
+
+/// Two neutral resims of the format 9 FIFO bag report the same
+/// `rederivation_notes`, its one `fifo_unfired_since_anchor` stand-down, and
+/// two neutral resims that write a report file write the same bytes.
+#[test]
+#[serial]
+fn two_neutral_resims_of_an_unstated_stop_bag_give_equal_notes() {
+    let dir = tempfile::tempdir().unwrap();
+    let make = || fifo_sink_factories(3.0);
+    let rec = fifo_stopped_at_anchor_reference();
+    let bag = write_stop_resumed_bag(
+        &dir,
+        "fifo_unflagged_twice.mcap",
+        &rec,
+        &fifo_sink_part(&rec, false),
+        ri_recorder_json_at(9),
+    );
+    let resim = || {
+        let (outcome, _) = ri_replay(&bag, make, replay_engine::ReplayPurpose::Resim);
+        outcome.expect("the resumed neutral resim runs")
+    };
+    let first = resim();
+    assert_eq!(
+        rederivation_note_rows(&first),
+        vec![(
+            "stand_down".to_string(),
+            LS_SINK.to_string(),
+            Some("fifo_unfired_since_anchor".to_string()),
+        )]
+    );
+    assert_eq!(
+        first.rederivation_notes,
+        resim().rederivation_notes,
+        "two resims of one bag give one set of notes"
+    );
+    let (a, b) = two_reports(&dir, &bag, make);
+    assert_eq!(a, b, "two resims of one bag write one report");
+}
+
 #[test]
 #[serial]
 fn a_multi_rank_free_run_mid_run_bag_is_refused_by_name() {
@@ -26596,15 +31093,20 @@ fn a_multi_rank_free_run_mid_run_bag_is_refused_by_name() {
                 "free_run",
                 "2 worker ranks",
                 "not supported yet",
-                "ONE process group",
-                "from its start",
+                "record the run from its first step with `cerulion graph run --record`",
             ] {
                 assert!(
                     msg.contains(needle),
-                    "the refusal names the stamp, the count, the limitation and both remedies \
+                    "the refusal names the stamp, the count, the limitation and the remedy \
                      (missing {needle:?}): {msg}"
                 );
             }
+            assert_eq!(
+                msg,
+                cerulion_core::flashback::resim::free_run_resume_unsupported_reason(2, 2, false),
+                "the replay prints the sentence about a bag that a capture of this shape carries \
+                 about itself"
+            );
         }
         other => panic!("expected FreeRunResumeUnsupported, got {other:?}"),
     }
@@ -26975,9 +31477,7 @@ fn a_one_rank_free_run_resume_without_restored_sync_heads_is_convicted() {
 
 /// [`backlog_reference`]'s relay run WITH the read log captured.
 ///
-/// The kind-6 records are what the planner steers from, so a FREE-RUN pass of
-/// this fixture drives its external topic off the read log rather than off the
-/// recorded-clock window — which is the half a mid-run resume has never met.
+/// The free-run planner uses these read records to steer the external topic.
 fn backlog_reference_with_read_log() -> Recording {
     let per_step: Vec<f64> = (0..CP_STEPS).map(|k| (k * 10 + 1) as f64).collect();
     record_uniform_with_read_log(
@@ -26987,6 +31487,9 @@ fn backlog_reference_with_read_log() -> Recording {
         CP_STEPS,
     )
 }
+
+// Format 7 runs verification through the shared injection queue.
+const BACKLOG_TRACE_FORMAT: u32 = 7;
 
 /// [`write_backlog_bag`] stamped FREE-RUN by the production writer, with no
 /// claimed backlog: the ONE contract under which a mid-run resume and read-log
@@ -27027,179 +31530,147 @@ fn write_free_run_backlog_bag(
         )),
         None,
         None,
-        Some(pre_stamp_recorder_json(
+        Some(recorder_json_at_trace_format(
             replay_engine::CoordinationMode::FreeRun,
+            BACKLOG_TRACE_FORMAT,
         )),
     );
     bag
 }
 
+/// Replay through the real injector and recover the input identities from the
+/// relay's recorded output. Each external payload is `sequence * 10 + 1`.
+fn replay_backlog_reads(bag: &std::path::Path) -> (ReplayOutcome, Vec<u32>) {
+    let out = bag.with_extension("out.mcap");
+    let (outcome, _) = ri_replay_stamped(
+        bag,
+        ext_relay_factories,
+        replay_engine::ReplayPurpose::Verify,
+        None,
+        None,
+        None,
+        RecordHealthReport::Absent,
+        Some(out.clone()),
+    );
+    let outcome = outcome.expect("the replay completes");
+    assert_eq!(outcome.record_out.as_deref(), out.to_str());
+    assert_eq!(
+        outcome.coordination.mode,
+        replay_engine::CoordinationMode::FreeRun
+    );
+    assert!(!outcome.coordination.inferred);
+
+    let frames = drv_record_out_frames(&out);
+    let reads = frames["/xr/relay/out"]
+        .iter()
+        .map(|&(x, _, _)| {
+            let sequence = ((x - 101.0) / 10.0) as u32;
+            assert_eq!(x, f64::from(sequence) * 10.0 + 101.0);
+            sequence
+        })
+        .collect();
+    (outcome, reads)
+}
+
+fn assert_backlog_steered(outcome: &ReplayOutcome) {
+    assert!(
+        outcome.injection_stand_downs.is_empty(),
+        "{:?}",
+        outcome.injection_stand_downs
+    );
+    assert_eq!(outcome.injection_coverage.len(), 1);
+    let coverage = &outcome.injection_coverage[0];
+    assert_eq!((coverage.rank, coverage.topic.as_str()), (0, CP4_EXT_TOPIC));
+    assert!(coverage.uncovered_edges.is_empty(), "{coverage:?}");
+    assert_eq!(coverage.unconsumed_frames, 0, "{coverage:?}");
+    assert!(
+        outcome.injection_anomalies.is_empty(),
+        "{:?}",
+        outcome.injection_anomalies
+    );
+    assert!(outcome.passed, "{:?}", outcome.divergence_classes);
+    assert_eq!((outcome.topics_checked, outcome.topics_passed), (1, 1));
+}
+
 #[test]
 #[serial]
-fn a_resumed_one_rank_free_run_pass_injects_from_the_skipped_prefix() {
-    // SKIP and STEER on ONE pass. A one-worker-rank free-run bag resumes
-    // mid-run, so its external topic carries a service-cursor skip while the
-    // same bag's read log is what drives injection — the two halves
-    // `open_injectors`' `skipped_prefix` doc says cannot meet.
-    //
-    // They DO meet here, and the arm states what each half then does, because
-    // the two answers are different and only one of them is a product claim:
-    //
-    //  * the SKIP is applied, and the first frame this pass serves is the one
-    //    after it (the hand oracle below, byte-exact through the relay);
-    //  * the STEER stands the topic DOWN, MEASURED, with `join_mismatch`. The
-    //    schedule's positional cursor counts this topic's frames from ordinal
-    //    0 while the read log's first record names the frame at the skipped
-    //    prefix, so the planner reads the two as disagreeing about the stream
-    //    and refuses to steer it. `Injector::feed_position`'s seed is therefore
-    //    DEFENSIVE at this head: the arms that read it (`inject_planned`,
-    //    `stage_slot_frames`) are the steered ones, and on this shape they are
-    //    not reached. The seed is still right — both numbers are ordinals of
-    //    the same stream — and the day the planner's own origin moves, the
-    //    stand-down assertion below is the line that says which claim changed.
+fn single_worker_read_cursor_steers_from_start() {
     let dir = tempfile::tempdir().unwrap();
     let rec = backlog_reference_with_read_log();
-    assert!(
-        rec.input_names.is_some(),
-        "precondition: the fixture carries the read log the steering plans from"
+    let bag = dir.path().join("from_start.mcap");
+    write_bag_with_recorder_json(
+        &rec,
+        &bag,
+        recorder_json_at_trace_format(
+            replay_engine::CoordinationMode::FreeRun,
+            BACKLOG_TRACE_FORMAT,
+        ),
     );
+
+    let (outcome, delivered) = replay_backlog_reads(&bag);
+    assert!(outcome.resume.is_none());
+    assert_eq!(delivered, [0, 1, 2, 3, 4, 5]);
+    assert_backlog_steered(&outcome);
+}
+
+#[test]
+#[serial]
+fn single_worker_read_cursor_steers_from_the_skipped_prefix() {
+    let dir = tempfile::tempdir().unwrap();
+    let rec = backlog_reference_with_read_log();
     let anchor_clock = cp_anchor_clock(&rec);
-    let band = pre_anchor_sequences(&rec, CP4_EXT_TOPIC, anchor_clock);
     let cursor = relay_service_cursor(&rec, CP4_EXT_TOPIC, "/xr/relay/out", anchor_clock);
-    let already_read = band.iter().take_while(|s| **s <= cursor).count();
-
-    // THE HAND ORACLE, derived from the crafted bag and never from the engine.
-    //
-    // The read log says the recorded relay had READ through wire sequence
-    // `cursor` on this topic by the anchor; `already_read` frames of the
-    // topic's whole-recording stream sit at or below it, and the resumed pass
-    // must not serve any of them again. So the FIRST frame it may inject is
-    // this topic's whole-recording frame index `already_read` — ONE number
-    // reached two ways, which is the invariant the seed rests on: the read
-    // log's own schedule names that same index as its first due frame (the
-    // relay reads external frame k at step k, and the resumed slice opens at
-    // `CP_FIRST_STEP`), and the skip counts the same stream from the same end.
-    let first_injected_index = already_read;
-    assert!(
-        first_injected_index > 0 && first_injected_index < band.len(),
-        "this arm needs a PARTIALLY read band, or the skip it pins is empty — read \
-         {already_read} of {} (sequences {band:?}, cursor {cursor})",
-        band.len()
-    );
-    assert_eq!(
-        first_injected_index, CP_FIRST_STEP as usize,
-        "the read log and the service cursor must name the SAME first frame, or the \
-         oracle below is two claims rather than one"
-    );
-    // What the relay does with that frame, by hand: it publishes `inp.x + 100`
-    // and the drive's frame k carries `k * 10 + 1`, so the first output frame
-    // of the resumed slice is the relay's read of external frame
-    // `first_injected_index`. Serving the prefix again, or serving a later
-    // frame in its place, moves this value.
-    let first_replayed_out = rec.messages["/xr/relay/out"]
-        .iter()
-        .find(|f| WireHeader::read_from_buf(f).expect("header").timestamp_ns >= anchor_clock)
-        .map(|f| frame_x(f))
-        .expect("the reference run fires after the anchor");
-    assert_eq!(
-        first_replayed_out,
-        (first_injected_index * 10 + 1) as f64 + 100.0,
-        "hand oracle: the resumed slice opens on the relay's read of external frame \
-         {first_injected_index}"
-    );
-
+    assert_eq!(cursor, 2);
+    assert!(pre_anchor_sequences(&rec, CP4_EXT_TOPIC, anchor_clock).starts_with(&[0, 1, 2, 3]));
     let bag = write_free_run_backlog_bag(
         &dir,
-        "free_run_steered_resume.mcap",
+        "resumed.mcap",
         &rec,
         service_table("inp", Some(cursor)),
     );
-    let outcome = replay(&bag, ext_relay_factories, None, None).expect("mid-run replay runs");
 
-    // The contract this pass ran under, so the arm cannot be satisfied by a bag
-    // that quietly took the lockstep path — where no steering is planned at all
-    // and the seam this arm is about does not exist.
-    assert_eq!(
-        outcome.coordination,
-        replay_engine::CoordinationReport {
-            mode: replay_engine::CoordinationMode::FreeRun,
-            inferred: false,
-        }
-    );
-    // …and the rank was JUDGED, not declined wholesale: a rank-level decline
-    // stands every topic down for a reason that has nothing to do with the
-    // skip, which would make the measurement below say nothing.
-    assert_eq!(
-        rederivation_kinds(&outcome),
-        Vec::<(u32, String, String)>::new(),
-        "the rank's tables must be readable, or the stand-down below is the census's"
-    );
-
-    // The SKIP the pass applied is the oracle's, stated on the map so a run
-    // that merely happened to pass cannot satisfy it.
-    let resume = outcome
-        .resume
-        .as_ref()
-        .expect("a mid-run bag reports its resume");
+    let (outcome, delivered) = replay_backlog_reads(&bag);
+    let resume = outcome.resume.as_ref().expect("resumed from a checkpoint");
     assert_eq!(
         resume.pre_anchor_frames_already_read,
-        [(CP4_EXT_TOPIC.to_string(), first_injected_index)]
-            .into_iter()
-            .collect::<BTreeMap<_, _>>(),
-        "the resumed pass must skip exactly the frames the read log says were served"
+        BTreeMap::from([(CP4_EXT_TOPIC.to_string(), 3)])
     );
+    assert_eq!(delivered, [3, 4, 5]);
+    assert_backlog_steered(&outcome);
+}
 
-    // THE MEASUREMENT. Stated on the code and the edge, not merely as "nothing
-    // was steered": the planner refuses THIS topic because its positional
-    // cursor and the read log disagree about where the stream starts, which is
-    // the resume's prefix seen from the one place that was not told about it.
-    let stood_down: Vec<(&str, &str)> = outcome
-        .injection_stand_downs
-        .iter()
-        .map(|sd| (sd.topic.as_str(), sd.code.as_str()))
-        .collect();
-    assert_eq!(
-        stood_down,
-        vec![(CP4_EXT_TOPIC, "join_mismatch")],
-        "a resumed pass's steered plan counts from ordinal 0 while its read log names \
-         frames from the skipped prefix on, so the topic falls back to the \
-         recorded-clock window"
-    );
-    assert!(
-        outcome.injection_coverage.is_empty(),
-        "a stood-down topic is planned for by nothing: {:?}",
-        outcome.injection_coverage
-    );
+#[test]
+#[serial]
+fn single_worker_read_cursor_reports_a_mismatching_logged_identity() {
+    let dir = tempfile::tempdir().unwrap();
+    let rec = backlog_reference_with_read_log();
+    let bag =
+        write_free_run_backlog_bag(&dir, "mismatch.mcap", &rec, service_table("inp", Some(3)));
 
-    // And the SKIP half is right whichever arm drives the injection: the feed
-    // itself starts past the prefix, so the first frame served is the oracle's
-    // and the relay reproduces its recorded output byte-for-byte.
-    assert!(
-        outcome.injection_anomalies.is_empty(),
-        "the frames served must be the ones the recording holds from the prefix on: {:?}",
-        outcome.injection_anomalies
-    );
-    assert!(
-        outcome.passed,
-        "a resumed free-run pass that serves from the skipped prefix replays byte-exact: \
-         {:?} / {:?}",
-        outcome.violations, outcome.trace_divergence
-    );
-    assert!(
-        outcome.trace_divergence.is_none(),
-        "…and mints no fire the recording does not hold: {:?}",
-        outcome.trace_divergence
-    );
-    // ANTI-VACUITY: `passed` is also true of a run that compared nothing.
+    let (outcome, delivered) = replay_backlog_reads(&bag);
+    let resume = outcome.resume.as_ref().expect("resumed from a checkpoint");
     assert_eq!(
-        (outcome.topics_checked, outcome.topics_passed),
-        (1, 1),
-        "the relay's output is the one produced topic, and it must be compared"
+        resume.pre_anchor_frames_already_read,
+        BTreeMap::from([(CP4_EXT_TOPIC.to_string(), 4)])
     );
+    assert_eq!(delivered, [4, 5]);
+    assert!(outcome.injection_coverage.is_empty());
+    assert_eq!(outcome.injection_stand_downs.len(), 1);
+    let refusal = &outcome.injection_stand_downs[0];
     assert_eq!(
-        outcome.ticks_replayed,
-        CP_STEPS - CP_FIRST_STEP as usize,
-        "the resumed slice is the suffix from the anchor on"
+        (refusal.rank, refusal.topic.as_str(), refusal.code.as_str()),
+        (0, CP4_EXT_TOPIC, "join_mismatch")
+    );
+    assert!(refusal.detail.contains("served sequence 3"), "{refusal:?}");
+    assert!(refusal.detail.contains("lands on 4"), "{refusal:?}");
+    assert!(
+        !outcome.passed,
+        "skipping a frame the log reads must fail verification"
+    );
+    let verdict = cerulion_cli_engine::resim_cmd::ResimReport::from_outcome(&outcome);
+    assert_eq!(
+        cerulion_cli_engine::resim_cmd::resim_exit_code(&verdict, true),
+        1
     );
 }
 
@@ -27274,6 +31745,7 @@ fn write_trailing_rank_frame_bag(
 ) {
     let mut rec = Recording {
         stage_rows: serde_json::Value::Null,
+        node_inputs: rec.node_inputs.clone(),
         messages: rec.messages.clone(),
         trace: rec.trace.clone(),
         node_ids: rec.node_ids.clone(),
@@ -31746,7 +36218,7 @@ fn a_free_run_pass_that_cannot_read_its_input_tables_says_so() {
             note.detail
         );
         assert!(
-            !note.detail.contains("record budget"),
+            !note.detail.contains("record budget") && !note.detail.contains("verifier's budget"),
             "and it does NOT blame the record budget: {}",
             note.detail
         );
@@ -32431,7 +36903,7 @@ fn a_declined_pass_stands_down_every_topic_it_would_have_steered() {
 // ===========================================================================
 // The THREE RECORD-BUDGET declines, made reachable
 //
-// `REPLAY_VERIFIER_RECORD_BUDGET` is 200_000 records. No bag this file can
+// `DEFAULT_VERIFIER_RECORD_BUDGET` is 3_000_000 records. No bag this file can
 // craft comes near it, so without the `test-seams` override the three budget
 // causes — `ReadLogBudget`, `FrameIndexBudget` and `ScheduleBudget` — are
 // reachable by NO test: their variants, their `code()` tokens, the
@@ -32506,24 +36978,113 @@ fn sole_verifier_decline_note(outcome: &ReplayOutcome) -> &replay_engine::Rederi
 /// read log (so the input-tables cause, which is NOT a budget cause, cannot
 /// fire first and mask the one under test).
 fn sy_read_log_bag(dir: &tempfile::TempDir, name: &str) -> std::path::PathBuf {
-    let rec =
+    sy_read_log_bag_counted(dir, name).0
+}
+
+/// What the two prepare-time budgets count on the `sy` read-log bag, read off
+/// the recording by this file's own walk (never the engine's census).
+struct SyBudgetCounts {
+    /// Rank 1's (`fusion`'s) kind-6 records in file order, as `(step,
+    /// occurrences)`: a read counts its run, a producer annotation counts one.
+    rank1_reads: Vec<(u64, u32)>,
+    /// The recorded frames with a wire header on the two topics rank 1 consumes.
+    rank1_frames: usize,
+}
+
+impl SyBudgetCounts {
+    /// Every read rank 1's log holds.
+    fn reads(&self) -> u64 {
+        self.rank1_reads.iter().map(|&(_, n)| u64::from(n)).sum()
+    }
+
+    /// The step of the first record whose reads take the count past `budget`.
+    fn run_out_step(&self, budget: u64) -> u64 {
+        let mut total = 0u64;
+        for &(step, n) in &self.rank1_reads {
+            total += u64::from(n);
+            if total > budget {
+                return step;
+            }
+        }
+        panic!("rank 1's {total} reads fit a budget of {budget}");
+    }
+}
+
+/// [`sy_read_log_bag`], with [`SyBudgetCounts`] taken from the recording it
+/// writes.
+fn sy_read_log_bag_counted(
+    dir: &tempfile::TempDir,
+    name: &str,
+) -> (std::path::PathBuf, SyBudgetCounts) {
+    sy_read_log_bag_counted_as(
+        dir,
+        name,
+        |_| {},
+        pre_stamp_recorder_json(replay_engine::CoordinationMode::FreeRun),
+    )
+}
+
+/// [`sy_read_log_bag_counted`] with `edit` applied to the recording before it
+/// is counted, written under `recorder_json`.
+fn sy_read_log_bag_counted_as(
+    dir: &tempfile::TempDir,
+    name: &str,
+    edit: impl FnOnce(&mut Recording),
+    recorder_json: Vec<u8>,
+) -> (std::path::PathBuf, SyBudgetCounts) {
+    let mut rec =
         record_uniform_with_read_log(&sy_yaml("sum_fusion"), sy_bounded_factories, &[], SY_STEPS);
     assert!(
         rec.input_names.is_some(),
         "the precondition every budget arm rests on: this recording HAS a read log, so a \
          decline it reports is a BUDGET decline and not the input-tables cause"
     );
+    edit(&mut rec);
+    let fusion = rec
+        .node_ids
+        .iter()
+        .position(|id| id == "fusion")
+        .expect("the fusion node is in the manifest") as u32;
+    let rank1_reads = rec
+        .trace
+        .iter()
+        .filter(|r| r.record_type == RECORD_TYPE_READ_OUTCOME && r.node_idx == fusion)
+        .map(|r| {
+            let (_, kind, _) =
+                cerulion_core::trace_ring::unpack_read_outcome_meta_full(r.global_level);
+            let n = if kind == cerulion_core::trace_ring::READ_OUTCOME_PRODUCER {
+                1
+            } else {
+                cerulion_core::trace_ring::unpack_read_outcome_run(r.duration_ns)
+            };
+            (r.step, n)
+        })
+        .collect();
+    let rank1_frames = [SY_A_TOPIC, SY_B_TOPIC]
+        .iter()
+        .flat_map(|t| rec.messages[*t].iter())
+        .filter(|f| WireHeader::read_from_buf(f).is_some())
+        .count();
+    let counts = SyBudgetCounts {
+        rank1_reads,
+        rank1_frames,
+    };
+    assert!(
+        counts.reads() > 1 && counts.rank1_frames > 1,
+        "PREMISE: rank 1 holds more than one read and one frame, so a budget of one is \
+         exceeded on both counts"
+    );
     let bag = dir.path().join(name);
-    write_sy_bag(rec, &bag, |_| {});
-    bag
+    write_sy_bag_stamped(rec, &bag, |_| {}, recorder_json);
+    (bag, counts)
 }
 
 /// **A read log past the budget DECLINES BOTH additive gates, and names the
-/// read-log cause.**
+/// read-log cause, the reads the rank holds and the step it ran out at.**
 ///
-/// `collect_rank_read_log` answers `Ok(None)` when the collection reaches the
-/// budget, and its contract is that the caller then declines the steered
-/// injection AND the re-derivation verdict and SAYS SO. Both halves are
+/// `collect_rank_read_log` answers a budget decline when the collection runs
+/// past the budget, and on a rank that gates nothing the caller then declines
+/// the steered injection AND the re-derivation verdict and SAYS SO. Both halves are
 /// asserted, because each alone is satisfied by a wrong build: an engine that
 /// stood the topics down but silently kept re-deriving over a truncated read
 /// log passes the stand-down assertion, and one that declined the re-derivation
@@ -32534,11 +37095,11 @@ fn sy_read_log_bag(dir: &tempfile::TempDir, name: &str) -> std::path::PathBuf {
 ///
 /// (a) swap this cause's token with `FrameIndexBudget`'s — both stand-downs
 ///     read `verifier_declined_frame_index_budget`;
-/// (b) make `collect_rank_read_log` ignore its budget (never return `Ok(None)`)
-///     — the stand-down list is `[]`, nothing declines at all;
-/// (c) return `Ok(Some(Vec::new()))` on a blown budget instead of `Ok(None)` —
-///     the stand-downs read `no_read_log_coverage`. That is the outcome the
-///     `Ok(None)` contract exists to refuse, and it is the reason this arm
+/// (b) make `collect_rank_read_log` ignore its budget (never decline): the
+///     stand-down list is `[]`, nothing declines at all;
+/// (c) return an empty collected census on a blown budget instead of the
+///     decline: the stand-downs read `no_read_log_coverage`. That is the
+///     outcome the decline exists to refuse, and it is the reason this arm
 ///     asserts the CODE rather than merely "something stood down": an empty
 ///     read log is reported as an edge that HAS no coverage, which is a claim
 ///     about the recording, where the truth is that the verifier stopped
@@ -32548,7 +37109,7 @@ fn sy_read_log_bag(dir: &tempfile::TempDir, name: &str) -> std::path::PathBuf {
 fn a_read_log_past_the_budget_declines_both_additive_gates() {
     const TINY_BUDGET: usize = 1;
     let dir = tempfile::tempdir().unwrap();
-    let bag = sy_read_log_bag(&dir, "read_log_budget.mcap");
+    let (bag, counts) = sy_read_log_bag_counted(&dir, "read_log_budget.mcap");
 
     // ANTI-TAUTOLOGY, on the SAME bag: at the shipped budget this fixture
     // declines NOTHING and steers both cross-rank topics. Without this the arm
@@ -32612,24 +37173,28 @@ fn a_read_log_past_the_budget_declines_both_additive_gates() {
     // The RENDERED text, on both artifacts — the token is what a CI job greps,
     // the sentence is what an operator reads, and three causes used to print one
     // wrong sentence between them.
+    let named = format!(
+        "it holds {} reads, more than the verifier's budget of {TINY_BUDGET} reads per rank, \
+         and reaches the budget at step {}",
+        counts.reads(),
+        counts.run_out_step(TINY_BUDGET as u64)
+    );
     let note = sole_verifier_decline_note(&outcome);
     assert!(
-        note.detail.contains("recorded read log is larger")
-            && note
-                .detail
-                .contains(&format!("{TINY_BUDGET}-record budget")),
-        "the note names the READ-LOG cause and the budget the site actually read: {}",
+        note.detail.contains(&named),
+        "the note names the READ-LOG cause, the reads, the budget the site actually read and \
+         the step it ran out at ({named}): {}",
         note.detail
     );
     assert!(
-        !note.detail.contains("consumes more recorded frames")
+        !note.detail.contains("frames per rank")
             && !note.detail.contains("recorded schedule exceeds"),
         "…and blames neither sibling budget: {}",
         note.detail
     );
     for sd in &outcome.injection_stand_downs {
         assert!(
-            sd.detail.contains("recorded read log is larger")
+            sd.detail.contains(&named)
                 && sd
                     .detail
                     .contains("fell back to the recorded-clock injection window"),
@@ -32649,9 +37214,10 @@ fn a_read_log_past_the_budget_declines_both_additive_gates() {
 }
 
 /// **A consumed-frame count past the budget declines BOTH additive gates, and
-/// names the FRAME-INDEX cause — not the read log's.**
+/// names the FRAME-INDEX cause and the frames the rank consumes, not the read
+/// log's.**
 ///
-/// The second `Ok(None)` producer. It is only reachable at all because the
+/// The second prepare-time budget. It is only reachable at all because the
 /// override is per site: the read log is collected first, so a single global
 /// budget low enough to blow the frame index always declines upstream of it and
 /// this arm could not exist.
@@ -32666,7 +37232,7 @@ fn a_read_log_past_the_budget_declines_both_additive_gates() {
 fn a_consumed_frame_count_past_the_budget_declines_both_additive_gates() {
     const TINY_BUDGET: usize = 1;
     let dir = tempfile::tempdir().unwrap();
-    let bag = sy_read_log_bag(&dir, "frame_index_budget.mcap");
+    let (bag, counts) = sy_read_log_bag_counted(&dir, "frame_index_budget.mcap");
 
     let control = replay(&bag, sy_bounded_factories, None, None).expect("the control bag replays");
     assert_eq!(
@@ -32708,17 +37274,19 @@ fn a_consumed_frame_count_past_the_budget_declines_both_additive_gates() {
         vec![(1, "verifier_declined_frame_index_budget".to_string())],
     );
 
+    let named = format!(
+        "it consumes {} recorded frames, more than the verifier's budget of {TINY_BUDGET} \
+         frames per rank",
+        counts.rank1_frames
+    );
     let note = sole_verifier_decline_note(&outcome);
     assert!(
-        note.detail.contains("consumes more recorded frames")
-            && note
-                .detail
-                .contains(&format!("{TINY_BUDGET}-record budget")),
-        "the note names the FRAME-INDEX cause: {}",
+        note.detail.contains(&named),
+        "the note names the FRAME-INDEX cause, the frames and the budget ({named}): {}",
         note.detail
     );
     assert!(
-        !note.detail.contains("recorded read log is larger"),
+        !note.detail.contains("reads per rank"),
         "…and NOT the read log, whose budget was untouched: {}",
         note.detail
     );
@@ -32834,8 +37402,7 @@ fn the_mid_loop_schedule_budget_declines_the_rederivation_alone() {
             note.detail
         );
         assert!(
-            !note.detail.contains("recorded read log is larger")
-                && !note.detail.contains("consumes more recorded frames"),
+            !note.detail.contains("reads per rank") && !note.detail.contains("frames per rank"),
             "…and neither prepare-time cause: {}",
             note.detail
         );
@@ -32859,6 +37426,1396 @@ fn the_mid_loop_schedule_budget_declines_the_rederivation_alone() {
         outcome.violations.len(),
         control.violations.len(),
         "…nor add a violation"
+    );
+}
+
+/// The stopping-sink graph with a sink that never fails: `SinkFailure::Logic`
+/// at a value no counter frame reaches.
+fn ls_never_failing_factories() -> IndexMap<String, Box<dyn NodeEntry>> {
+    ls_factories(SinkFailure::Logic(f64::MAX))
+}
+
+/// The topic the never-failing sink consumes, the counter's output.
+const LS_COUNTER_TOPIC: &str = "/stop/counter/out";
+
+/// The reads rank 0's read log holds on the never-failing recording, by hand:
+/// the sink's boundary drain records one `DrainedBatch` per step (12), its
+/// body one `Served` per fire (12), and each of its two read sites one
+/// `Producer` annotation at step 0 (2). The counter has no input.
+const LS_READS: u64 = 26;
+
+/// The recorded frames rank 0 consumes: the counter's one frame per step.
+const LS_FRAMES: u64 = 12;
+
+/// Record the never-failing stopping-sink graph with its read log, and check
+/// the recording against the hand oracle the budget arms count on
+/// ([`LS_READS`], [`LS_FRAMES`]): the sink fires and serves a frame at every
+/// step, its boundary drain counts one frame at every step, each read site
+/// opens its writer run at step 0, no record folds a run, and the rank's step
+/// boundaries sit [`DELTA_MS`] apart, so its last read, at step 11, is 55 ms
+/// after its first boundary, which is also its span.
+fn ls_never_failing_reference() -> Recording {
+    use cerulion_core::read_outcome::ReadOutcomeKind;
+    let rec = record_uniform_with_read_log(ls_yaml(), ls_never_failing_factories, &[], LS_STEPS);
+    let every_step: Vec<u64> = (0..LS_STEPS as u64).collect();
+    let (fires, served) = ls_sink_records(&rec, ReadOutcomeKind::Served, ReadSiteRole::Body);
+    assert_eq!(fires, every_step, "the sink fires at every step");
+    assert_eq!(served, every_step, "its body serves a frame at every fire");
+    let (_, drained) = ls_sink_records(&rec, ReadOutcomeKind::DrainedBatch, ReadSiteRole::Drain);
+    assert_eq!(
+        drained, every_step,
+        "its drain counts its input at every step"
+    );
+    for role in [ReadSiteRole::Body, ReadSiteRole::Drain] {
+        let (_, annotated) = ls_sink_records(&rec, ReadOutcomeKind::Producer, role);
+        assert_eq!(
+            annotated,
+            vec![0],
+            "the {role:?} site's run opens at step 0"
+        );
+    }
+    let kind6: Vec<&TraceRingRecord> = rec
+        .trace
+        .iter()
+        .filter(|r| r.record_type == RECORD_TYPE_READ_OUTCOME)
+        .collect();
+    assert_eq!(
+        kind6.len() as u64,
+        LS_READS,
+        "the read log holds exactly the hand-counted records, no other kind"
+    );
+    assert!(
+        kind6
+            .iter()
+            .filter(|r| is_read_record(r))
+            .all(|r| cerulion_core::trace_ring::unpack_read_outcome_run(r.duration_ns) == 1),
+        "no record folds a run, so each record is one read"
+    );
+    let counter = &rec.messages[LS_COUNTER_TOPIC];
+    assert_eq!(
+        counter.len() as u64,
+        LS_FRAMES,
+        "one counter frame per step"
+    );
+    assert!(
+        counter
+            .iter()
+            .all(|f| WireHeader::read_from_buf(f).is_some()),
+        "every counter frame carries a wire header"
+    );
+    let boundaries: Vec<(u64, u64)> = rec
+        .trace
+        .iter()
+        .filter(|r| r.record_type == RECORD_TYPE_STEP_BOUNDARY)
+        .map(|r| (r.step, r.fire_time_ns))
+        .collect();
+    let first = boundaries.first().expect("the rank records boundaries").1;
+    assert_eq!(
+        boundaries,
+        every_step
+            .iter()
+            .map(|&k| (k, first + k * DELTA_MS * 1_000_000))
+            .collect::<Vec<_>>(),
+        "one boundary per step, {DELTA_MS} ms apart"
+    );
+    rec
+}
+
+/// [`ls_never_failing_reference`], written as a one-rank free-run bag.
+fn ls_never_failing_bag(dir: &tempfile::TempDir, name: &str) -> std::path::PathBuf {
+    let bag = dir.path().join(name);
+    write_ls_free_run_bag(&ls_never_failing_reference(), &bag);
+    bag
+}
+
+/// `rec` as a one-rank free-run bag the way a recorder writes it: the stage
+/// rows, the input table and the publisher table, and no producer label (the
+/// counter is the topic's one writer).
+fn write_ls_free_run_bag(rec: &Recording, bag: &std::path::Path) {
+    write_ls_bag(rec, bag, ri_free_run_recorder_json());
+}
+
+/// [`write_ls_free_run_bag`] under `recorder_json`.
+fn write_ls_bag(rec: &Recording, bag: &std::path::Path, recorder_json: Vec<u8>) {
+    write_bag_impl(
+        rec,
+        bag,
+        None,
+        VECTOR3_SCHEMA,
+        24,
+        None,
+        rec.input_names.as_ref().map(|i| serde_json::json!(i)),
+        Some(serde_json::json!(0)),
+        Some(recorder_json),
+        Some(ri_publishers(rec)),
+        None,
+        Some(rec.stage_rows.clone()),
+    );
+}
+
+/// A `--verify` replay of the never-failing bag under a read-log budget of
+/// `read_log` and a frame-index budget of `frames` (`None` = the shipped one).
+fn ls_verify_under(
+    bag: &std::path::Path,
+    read_log: Option<usize>,
+    frames: Option<usize>,
+) -> Result<ReplayOutcome, ReplayError> {
+    let _read_log = read_log.map(replay_engine::override_read_log_record_budget);
+    let _frames = frames.map(replay_engine::override_frame_index_record_budget);
+    ri_replay(
+        bag,
+        ls_never_failing_factories,
+        replay_engine::ReplayPurpose::Verify,
+    )
+    .0
+}
+
+/// The read-log refusal of the never-failing bag one read over its budget,
+/// word for word.
+const LS_READ_LOG_REFUSAL: &str = "this recording's read log cannot be enforced \
+     [read_identity_unplanned]: rank 0's read log was declined \
+     (verifier_declined_read_log_budget): it holds 26 reads, more than the verifier's budget of \
+     25 reads per rank, and reaches the budget at step 11, 0.055 s into the rank's 0.055 s of \
+     recording. This replay holds each rank's read log in memory up to this budget; raise it \
+     with `--verifier-record-budget <COUNT>`, bound the replay with `--duration`, or replay a \
+     shorter recording of this graph.";
+
+/// `--verify` replays of the never-failing bag under each read-log or
+/// frame-index budget in `budgets` verify, each fed the sink's 24 reads (12
+/// body reads and 12 drain reads, one frame each).
+fn assert_ls_verifies_under(bag: &std::path::Path, budgets: &[(Option<usize>, Option<usize>)]) {
+    for &(read_log, frames) in budgets {
+        let outcome = ls_verify_under(bag, read_log, frames);
+        let outcome =
+            outcome.unwrap_or_else(|e| panic!("budgets {read_log:?}/{frames:?} verify: {e}"));
+        assert_eq!(ri_assert_fed(&outcome), (24, 24), "{read_log:?}/{frames:?}");
+        assert!(
+            outcome.passed,
+            "{read_log:?}/{frames:?}: {:?}",
+            outcome.violations
+        );
+        assert_eq!(resim_exit(&outcome, true), 0, "{read_log:?}/{frames:?}");
+    }
+}
+
+/// **A `--verify` one read over the read-log budget is refused before its
+/// first step, naming the reads, the budget, the step and the time.**
+///
+/// The never-failing bag holds 26 reads on rank 0 ([`LS_READS`]), so a budget
+/// of 25 is one short. The 26th read is at step 11, the last step, 55 ms
+/// after the rank's first boundary in a 55 ms recording. The remedy names
+/// `--verifier-record-budget`, `--duration`, and a shorter recording, never a
+/// re-record, which would not help.
+///
+/// CONTROL, on the same bag: at the shipped budget, one read under the budget
+/// (27) and exactly at it (26, the side a `>` / `>=` slip moves) the replay
+/// verifies, so the refusal is the budget's and not the bag's.
+#[test]
+#[serial]
+fn a_verify_one_read_over_the_read_log_budget_is_refused_naming_both_numbers() {
+    let dir = tempfile::tempdir().unwrap();
+    let bag = ls_never_failing_bag(&dir, "ls_read_log_budget.mcap");
+    let at = LS_READS as usize;
+    assert_ls_verifies_under(
+        &bag,
+        &[(None, None), (Some(at + 1), None), (Some(at), None)],
+    );
+
+    let outcome = ls_verify_under(&bag, Some(at - 1), None);
+    let err = outcome.expect_err("one read over the budget is refused");
+    assert_eq!(err.exit_code(), 2, "not replay-grade: {err}");
+    let ReplayError::ReadLogNotEnforceable { edge, cause, .. } = &err else {
+        panic!("a read-log refusal: {err:?}");
+    };
+    assert_eq!((edge, cause.as_str()), (&None, "read_identity_unplanned"));
+    let msg = err.to_string();
+    assert_eq!(msg, LS_READ_LOG_REFUSAL);
+    assert!(
+        msg.contains("--verifier-record-budget")
+            && msg.contains("--duration")
+            && !msg.contains("Re-record"),
+        "names the budget flag and duration bound, never a re-record: {msg}"
+    );
+}
+
+/// **A neutral `--resim all` of a rank that reads a topic it produces is
+/// refused at its pass, naming the reads, the budget and a shorter
+/// recording.**
+///
+/// The never-failing bag's one rank runs the counter and the sink that reads
+/// it, so its pass gates that topic over the read log, and a census over the
+/// budget leaves the gate nothing to be built from. The refusal ends with the
+/// budget's remedy, not the re-record sentence, which would give the same
+/// overrun again, and the decline's WARN line carries the reads and the budget
+/// as fields. CONTROL: at the shipped budget the same resim runs.
+#[test]
+#[serial]
+#[tracing_test::traced_test]
+fn a_neutral_resim_of_a_rank_that_reads_its_own_topic_names_the_budget_and_a_shorter_recording() {
+    let dir = tempfile::tempdir().unwrap();
+    let bag = ls_never_failing_bag(&dir, "ls_resim_over.mcap");
+    let (control, _) = ri_replay(
+        &bag,
+        ls_never_failing_factories,
+        replay_engine::ReplayPurpose::Resim,
+    );
+    assert!(
+        control.expect("the shipped budget resims").passed,
+        "the control passes"
+    );
+
+    let _budget = replay_engine::override_read_log_record_budget(LS_READS as usize - 1);
+    let (outcome, _) = ri_replay(
+        &bag,
+        ls_never_failing_factories,
+        replay_engine::ReplayPurpose::Resim,
+    );
+    let err = outcome.expect_err("the gated rank is refused at its pass");
+    assert_eq!(err.exit_code(), 2, "{err}");
+    let ReplayError::ReadLogNotEnforceable {
+        edge,
+        cause,
+        detail,
+    } = &err
+    else {
+        panic!("a read-log refusal: {err:?}");
+    };
+    assert_eq!((edge, cause.as_str()), (&None, "read_log_budget_declined"));
+    assert_eq!(
+        detail,
+        "this rank consumes 1 topic(s) it also produces (/stop/counter/out), whose recorded \
+         reads the replay must admit at their recorded steps, and the read log they would be \
+         built from was declined before the first step (verifier_declined_read_log_budget): it \
+         holds 26 reads, more than the verifier's budget of 25 reads per rank, and reaches the \
+         budget at step 11, 0.055 s into the rank's 0.055 s of recording. This replay holds \
+         each rank's read log in memory up to this budget; raise it with \
+         `--verifier-record-budget <COUNT>`, bound the replay with `--duration`, or replay a \
+         shorter recording of this graph"
+    );
+    assert!(
+        !detail.contains("Re-record the bag with this binary"),
+        "a re-record gives the same overrun: {detail}"
+    );
+    assert!(
+        logs_contain("cause=\"verifier_declined_read_log_budget\" reads=26 budget=25"),
+        "the census decline's WARN names the reads and the budget as fields"
+    );
+}
+
+/// **A `--verify` one frame over the frame-index budget is refused at its
+/// pass, naming the frames and the budget.** Rank 0 consumes the counter's 12
+/// recorded frames ([`LS_FRAMES`]), so a budget of 11 is one short. The frames
+/// carry their producers' stamps, so the refusal names no time, and the WARN
+/// line carries the frames and the budget as fields. CONTROL: exactly at the
+/// budget (12) the replay verifies.
+#[test]
+#[serial]
+#[tracing_test::traced_test]
+fn a_verify_one_frame_over_the_frame_index_budget_is_refused_naming_both_numbers() {
+    let dir = tempfile::tempdir().unwrap();
+    let bag = ls_never_failing_bag(&dir, "ls_frame_budget.mcap");
+    assert_ls_verifies_under(&bag, &[(None, Some(LS_FRAMES as usize))]);
+
+    let outcome = ls_verify_under(&bag, None, Some(LS_FRAMES as usize - 1));
+    let err = outcome.expect_err("one frame over the budget is refused");
+    assert_eq!(err.exit_code(), 2, "{err}");
+    let ReplayError::ReadLogNotEnforceable {
+        edge,
+        cause,
+        detail,
+    } = &err
+    else {
+        panic!("a read-log refusal: {err:?}");
+    };
+    assert_eq!((edge, cause.as_str()), (&None, "read_log_budget_declined"));
+    assert_eq!(
+        detail,
+        "this rank consumes 1 topic(s) it also produces (/stop/counter/out), whose recorded \
+         reads the replay must admit at their recorded steps, and the read log they would be \
+         built from was declined before the first step (verifier_declined_frame_index_budget): \
+         it consumes 12 recorded frames, more than the verifier's budget of 11 frames per rank. \
+         This replay holds the frames each rank consumes in memory up to this budget; raise it \
+         with `--verifier-record-budget <COUNT>` or replay a shorter recording of this graph"
+    );
+    assert!(
+        logs_contain("rank=0 frames=12 budget=11"),
+        "the frame-index decline's WARN names the frames and the budget as fields"
+    );
+}
+
+/// **Two refusals of one over-budget bag print byte-identical text, and two
+/// verifies under the budget write byte-identical reports.** The refusal's
+/// numbers come from a walk of the bag, not from the run, so nothing about the
+/// run can move them.
+#[test]
+#[serial]
+fn two_refusals_of_one_over_budget_bag_render_byte_identical_messages() {
+    let dir = tempfile::tempdir().unwrap();
+    let bag = ls_never_failing_bag(&dir, "ls_determinism.mcap");
+    let refusals: Vec<String> = (0..2)
+        .map(|run| {
+            let outcome = ls_verify_under(&bag, Some(LS_READS as usize - 1), None);
+            outcome
+                .expect_err(&format!("run {run} is refused"))
+                .to_string()
+        })
+        .collect();
+    assert_eq!(refusals[0], refusals[1], "byte-identical refusals");
+    assert_eq!(refusals[0], LS_READ_LOG_REFUSAL);
+
+    let _budget = replay_engine::override_read_log_record_budget(LS_READS as usize + 1);
+    let reports = ri_two_reports(dir.path(), "ls_under", |report| {
+        ri_replay_reporting(
+            &bag,
+            ls_never_failing_factories,
+            replay_engine::ReplayPurpose::Verify,
+            None,
+            None,
+            Some(report),
+        )
+        .0
+    });
+    assert_eq!(
+        ri_report_classes(&reports[0]),
+        Vec::<String>::new(),
+        "the verify under the budget reports no violation"
+    );
+}
+
+/// **A hostile run count in the census is counted whole.**
+///
+/// The sink's first body read is rewritten to a run of 4,096 identical reads.
+/// The census counts every read the run stands for, so the refusal names the
+/// 4,121 reads the rank's log now holds (the other 25 plus 4,096), against a
+/// budget of 64 that the rewritten record runs past at step 0, its own step.
+/// That the census holds none of a record past the budget is the tally's own
+/// arm, `a_folded_run_that_straddles_the_budget_is_counted_whole`.
+#[test]
+#[serial]
+fn a_hostile_run_count_in_the_census_is_counted_whole() {
+    const HOSTILE_RUN: u32 = 4_096;
+    let mut rec = ls_never_failing_reference();
+    let served = cerulion_core::read_outcome::ReadOutcomeKind::Served.wire();
+    let target = rec
+        .trace
+        .iter_mut()
+        .find(|r| {
+            r.record_type == RECORD_TYPE_READ_OUTCOME
+                && cerulion_core::trace_ring::unpack_read_outcome_meta_full(r.global_level).1
+                    == served
+        })
+        .expect("the sink's first body read");
+    assert_eq!(target.step, 0, "PREMISE: the first body read is at step 0");
+    let popped = unpack_read_outcome_popped(target.duration_ns);
+    target.duration_ns = cerulion_core::trace_ring::pack_read_outcome_aux_run(popped, HOSTILE_RUN);
+    let dir = tempfile::tempdir().unwrap();
+    let bag = dir.path().join("ls_hostile_run.mcap");
+    write_ls_free_run_bag(&rec, &bag);
+
+    let outcome = ls_verify_under(&bag, Some(64), None);
+    let err = outcome.expect_err("the hostile run takes the log past the budget");
+    assert_eq!(err.exit_code(), 2, "{err}");
+    assert_eq!(
+        err.to_string(),
+        "this recording's read log cannot be enforced [read_identity_unplanned]: rank 0's read \
+         log was declined (verifier_declined_read_log_budget): it holds 4121 reads, more than \
+         the verifier's budget of 64 reads per rank, and reaches the budget at step 0, 0.000 s \
+         into the rank's 0.055 s of recording. This replay holds each rank's read log in memory \
+         up to this budget; raise it with `--verifier-record-budget <COUNT>`, bound the replay \
+         with `--duration`, or replay a shorter recording of this graph."
+    );
+}
+
+/// **The configured `verifier_record_budget` option admits recordings at or
+/// under its budget, refuses one read over it without creating `--record-out`,
+/// scopes the read-log census to `--duration`, and handles `u64::MAX`.**
+#[test]
+#[serial]
+fn the_configured_record_budget_admits_at_its_count_and_scopes_to_duration() {
+    let dir = tempfile::tempdir().unwrap();
+    let bag = ls_never_failing_bag(&dir, "ls_cli_budget.mcap");
+
+    // One read under (25 vs 26): refused with exit 2 and no `--record-out`
+    // file created.
+    let refused_out = dir.path().join("refused_out.mcap");
+    let (over, _) = ri_replay_with_verifier_budget(
+        &bag,
+        ls_never_failing_factories,
+        replay_engine::ReplayPurpose::Verify,
+        None,
+        Some(LS_READS - 1),
+        None,
+        Some(refused_out.clone()),
+    );
+    let err = over.expect_err("26 reads exceeds budget 25");
+    assert_eq!(err.exit_code(), 2, "{err}");
+    assert_eq!(err.to_string(), LS_READ_LOG_REFUSAL);
+    assert!(
+        !refused_out.exists(),
+        "pre-step-1 budget refusal must leave no --record-out bag"
+    );
+
+    // Exact budget (26) and `u64::MAX`: admitted, fed all 24 reads, exit 0.
+    for budget in [LS_READS, u64::MAX] {
+        let (ok, _) = ri_replay_with_verifier_budget(
+            &bag,
+            ls_never_failing_factories,
+            replay_engine::ReplayPurpose::Verify,
+            None,
+            Some(budget),
+            None,
+            None,
+        );
+        let outcome = ok.unwrap_or_else(|e| panic!("budget {budget} must verify: {e}"));
+        assert_eq!(ri_assert_fed(&outcome), (24, 24), "budget {budget}");
+        assert!(outcome.passed, "budget {budget}: {:?}", outcome.violations);
+        assert_eq!(outcome.ticks_replayed, LS_STEPS, "budget {budget}");
+        assert_eq!(
+            (outcome.topics_checked, outcome.topics_passed),
+            (2, 2),
+            "budget {budget}"
+        );
+        assert_eq!(resim_exit(&outcome, true), 0, "budget {budget}");
+    }
+
+    // `--duration` cutting before step 11 (`11 * DELTA_MS` = 55 ms, half-open)
+    // leaves 24 reads in steps 0..11, so budget 24 admits the prefix while
+    // budget 23 refuses naming 24 reads and step 10.
+    let prefix_ns = 11 * DELTA_MS * 1_000_000;
+    let (bounded_ok, _) = ri_replay_with_verifier_budget(
+        &bag,
+        ls_never_failing_factories,
+        replay_engine::ReplayPurpose::Verify,
+        Some(prefix_ns),
+        Some(LS_READS - 2),
+        None,
+        None,
+    );
+    let bounded = bounded_ok.expect("24 prefix reads fit budget 24");
+    assert_eq!(ri_assert_fed(&bounded), (22, 22));
+    assert_eq!(bounded.ticks_replayed, 11);
+    assert!(
+        bounded.trace_divergence.is_none() && bounded.read_log_divergence.is_none(),
+        "{:?} {:?}",
+        bounded.trace_divergence,
+        bounded.read_log_divergence
+    );
+
+    let (bounded_neutral, _) = ri_replay_with_verifier_budget(
+        &bag,
+        ls_never_failing_factories,
+        replay_engine::ReplayPurpose::Resim,
+        Some(prefix_ns),
+        Some(LS_READS - 2),
+        None,
+        None,
+    );
+    let bounded_neutral = bounded_neutral.expect("neutral resim fits 24 prefix reads");
+    assert_eq!(resim_exit(&bounded_neutral, false), 0);
+    assert_eq!(bounded_neutral.ticks_replayed, 11);
+
+    let (bounded_over, _) = ri_replay_with_verifier_budget(
+        &bag,
+        ls_never_failing_factories,
+        replay_engine::ReplayPurpose::Verify,
+        Some(prefix_ns),
+        Some(LS_READS - 3),
+        None,
+        None,
+    );
+    let bounded_err = bounded_over.expect_err("24 prefix reads exceed budget 23");
+    assert_eq!(bounded_err.exit_code(), 2, "{bounded_err}");
+    let bounded_msg = bounded_err.to_string();
+    assert!(
+        bounded_msg.contains("it holds 24 reads, more than the verifier's budget of 23 reads")
+            && bounded_msg.contains("at step 10"),
+        "bounded refusal must count only prefix reads and name step 10: {bounded_msg}"
+    );
+}
+
+/// **`--verify --report --record-out` runs produce byte-identical `--report`
+/// JSON and `--record-out` frame streams: twice in a row under the default,
+/// once more under `u64::MAX`, and twice in a row under a budget of exactly the
+/// 26 reads.**
+///
+/// A budget that every structure fits never reaches what the run writes. A
+/// budget of 26 fits the read log but not the recorded schedule (its fires plus
+/// its reads), so its report carries the schedule stand-down note the default's
+/// does not, and only its own twin is compared to it.
+#[test]
+#[serial]
+fn verifier_budget_two_runs_byte_identical() {
+    let dir = tempfile::tempdir().unwrap();
+    let bag = ls_never_failing_bag(&dir, "ls_budget_det.mcap");
+
+    type RecordedFrame = (String, u32, u64, Vec<u8>);
+    let mut report_bytes: Vec<Vec<u8>> = Vec::new();
+    let mut bag_frames: Vec<Vec<RecordedFrame>> = Vec::new();
+    let report_path = dir.path().join("det_report.json");
+    let record_out_path = dir.path().join("det_out.mcap");
+
+    let runs = [None, None, Some(u64::MAX), Some(LS_READS), Some(LS_READS)];
+    for (run, budget) in runs.into_iter().enumerate() {
+        let _ = std::fs::remove_file(&report_path);
+        let _ = std::fs::remove_file(&record_out_path);
+        let (res, _) = ri_replay_with_verifier_budget(
+            &bag,
+            ls_never_failing_factories,
+            replay_engine::ReplayPurpose::Verify,
+            None,
+            budget,
+            Some(report_path.clone()),
+            Some(record_out_path.clone()),
+        );
+        let outcome = res.unwrap_or_else(|e| panic!("run {run} must pass: {e}"));
+        assert!(outcome.passed, "run {run}: {:?}", outcome.violations);
+        report_bytes.push(std::fs::read(&report_path).expect("read report"));
+
+        let reader = BagReader::open(&record_out_path).expect("open record_out");
+        let frames: Vec<(String, u32, u64, Vec<u8>)> = reader
+            .messages()
+            .expect("messages")
+            .map(|m| {
+                let m = m.expect("message");
+                (m.topic, m.sequence, m.log_time, m.data)
+            })
+            .collect();
+        assert!(!frames.is_empty(), "run {run} wrote frames");
+        bag_frames.push(frames);
+    }
+
+    for (first, run) in [(0, 1), (0, 2), (3, 4)] {
+        assert_eq!(
+            report_bytes[first], report_bytes[run],
+            "run {run} ({:?}) must write run {first}'s --report JSON byte for byte",
+            runs[run]
+        );
+        assert_eq!(
+            bag_frames[first], bag_frames[run],
+            "run {run} ({:?}) must write run {first}'s --record-out frames byte for byte",
+            runs[run]
+        );
+    }
+    let tight = String::from_utf8(report_bytes[3].clone()).expect("the report is UTF-8");
+    assert!(
+        tight.contains("verifier_declined_schedule_budget")
+            && !String::from_utf8_lossy(&report_bytes[0]).contains("verifier_declined"),
+        "only the 26-record budget stands the schedule down:\n{tight}"
+    );
+    assert_eq!(
+        bag_frames[0], bag_frames[3],
+        "the schedule stand-down is report-only: the --record-out frames do not change"
+    );
+}
+
+/// **A `--duration` cut before a consumed topic's first recorded read arms the
+/// topic's gate with empty schedules instead of refusing it as uncovered.**
+///
+/// The read-log census counts only the steps inside `--duration`. On the
+/// never-failing bag with every read record before step 6 removed, a cut at
+/// `6 * DELTA_MS` (steps 0 to 5, half-open) leaves the census EMPTY while the
+/// recording still reads the counter's topic from step 6 on. Inside the window
+/// the recording read nothing, so the gate is armed over both of the sink's
+/// stages (body and drain) and admits nothing: `enforced` with 2 stages and 0
+/// frames admitted, over 6 ticks. Without the later-read probe the same run is
+/// refused before its first step as a topic with no read-log coverage, and
+/// without the pending admission it reports `not_enforced`.
+#[test]
+#[serial]
+fn a_duration_cut_before_a_topics_first_read_arms_its_gate_empty() {
+    let dir = tempfile::tempdir().unwrap();
+    let mut rec = ls_never_failing_reference();
+    rec.trace
+        .retain(|r| !(r.record_type == RECORD_TYPE_READ_OUTCOME && r.step < 6));
+    assert!(
+        rec.trace
+            .iter()
+            .any(|r| r.record_type == RECORD_TYPE_READ_OUTCOME && r.step == 6),
+        "the recording still reads from step 6 on"
+    );
+    let bag = dir.path().join("ls_reads_from_step_6.mcap");
+    write_ls_free_run_bag(&rec, &bag);
+
+    let (res, _) = ri_replay_with_verifier_budget(
+        &bag,
+        ls_never_failing_factories,
+        replay_engine::ReplayPurpose::Resim,
+        Some(6 * DELTA_MS * 1_000_000),
+        None,
+        None,
+        None,
+    );
+    let outcome = res.unwrap_or_else(|e| panic!("the cut before the first read must run: {e}"));
+    assert_eq!(outcome.ticks_replayed, 6);
+    assert!(
+        matches!(
+            outcome.read_log_enforcement,
+            replay_engine::ReadLogEnforcement::Enforced {
+                stages: 2,
+                frames_admitted: 0,
+                ..
+            }
+        ),
+        "the gate is armed over both stages and admits nothing: {:?}",
+        outcome.read_log_enforcement
+    );
+}
+
+/// **A `--duration` cut before every read does not hide a frame index over its
+/// budget: the gated rank is still refused before its first step.**
+///
+/// The never-failing bag with every read record before step 6 removed, cut at
+/// `6 * DELTA_MS` (steps 0 to 5), leaves the read-log census empty while the
+/// sink still reads the counter's topic from step 6 on, so the topic keeps its
+/// read gate. Under a frame-index budget of 11 the 12 recorded counter frames
+/// do not fit, and a gate the replay cannot build refuses with exit 2, exactly
+/// as the same replay without `--duration` does. Standing down instead would
+/// run the sink ungated.
+#[test]
+#[serial]
+fn a_duration_cut_before_every_read_still_refuses_a_frame_index_over_budget() {
+    let dir = tempfile::tempdir().unwrap();
+    let mut rec = ls_never_failing_reference();
+    rec.trace
+        .retain(|r| !(r.record_type == RECORD_TYPE_READ_OUTCOME && r.step < 6));
+    let bag = dir.path().join("ls_reads_from_step_6_frames_over.mcap");
+    write_ls_free_run_bag(&rec, &bag);
+
+    let _frames = replay_engine::override_frame_index_record_budget(LS_FRAMES as usize - 1);
+    for duration in [Some(6 * DELTA_MS * 1_000_000), None] {
+        let (res, _) = ri_replay_with_verifier_budget(
+            &bag,
+            ls_never_failing_factories,
+            replay_engine::ReplayPurpose::Resim,
+            duration,
+            None,
+            None,
+            None,
+        );
+        let err = res.expect_err("a gate over a frame index past its budget is refused");
+        assert_eq!(err.exit_code(), 2, "{duration:?}: {err}");
+        let msg = err.to_string();
+        assert!(
+            msg.contains("[read_log_budget_declined]")
+                && msg.contains("(verifier_declined_frame_index_budget)")
+                && msg.contains(
+                    "it consumes 12 recorded frames, more than the verifier's budget of 11 \
+                     frames per rank"
+                ),
+            "{duration:?}: {msg}"
+        );
+    }
+}
+
+/// **A corrupt fold run count is refused at the census, whatever the
+/// whole-recording budget.**
+///
+/// The never-failing bag's first read record at step 5 is rewritten to a run
+/// of 200,001 reads, one past the per-step fold bound of 200,000, and the
+/// replay runs under a whole-recording budget of `u64::MAX`. The census
+/// refuses the record at step 5 before it expands it: a `--verify` replay
+/// refuses with exit 2 under `read_identity_unplanned`, and a gated resim
+/// under `read_log_budget_declined`, each naming the 200,001 reads, the step
+/// and the per-step budget, and a re-record as the remedy.
+#[test]
+#[serial]
+fn a_corrupt_fold_run_count_is_refused_at_the_census_under_any_record_budget() {
+    let mut rec = ls_never_failing_reference();
+    let target = rec
+        .trace
+        .iter_mut()
+        .find(|r| r.record_type == RECORD_TYPE_READ_OUTCOME && r.step == 5)
+        .expect("the sink reads at step 5");
+    assert_ne!(
+        cerulion_core::trace_ring::unpack_read_outcome_meta_full(target.global_level).1,
+        cerulion_core::read_outcome::ReadOutcomeKind::Producer.wire(),
+        "PREMISE: a read, not a producer annotation, so its aux carries a run count"
+    );
+    let popped = unpack_read_outcome_popped(target.duration_ns);
+    target.duration_ns = cerulion_core::trace_ring::pack_read_outcome_aux_run(popped, 200_001);
+    let dir = tempfile::tempdir().unwrap();
+    let bag = dir.path().join("ls_corrupt_fold_run.mcap");
+    write_ls_free_run_bag(&rec, &bag);
+
+    const CAUSE: &str = "(verifier_declined_read_log_fold_run): it declares 200001 reads at \
+                         step 5, more than the verifier's per-step budget of 200000 reads, so a \
+                         folded record's run count is corrupt or hand-edited; re-record the bag \
+                         with this binary";
+    let (fed, _) = ri_replay_with_verifier_budget(
+        &bag,
+        ls_never_failing_factories,
+        replay_engine::ReplayPurpose::Verify,
+        None,
+        Some(u64::MAX),
+        None,
+        None,
+    );
+    let err = fed.expect_err("a corrupt run count is refused");
+    assert_eq!(err.exit_code(), 2, "{err}");
+    assert_eq!(
+        err.to_string(),
+        format!(
+            "this recording's read log cannot be enforced [read_identity_unplanned]: rank 0's \
+             read log was declined {CAUSE}"
+        )
+    );
+
+    let (gated, _) = ri_replay_with_verifier_budget(
+        &bag,
+        ls_never_failing_factories,
+        replay_engine::ReplayPurpose::Resim,
+        None,
+        Some(u64::MAX),
+        None,
+        None,
+    );
+    let err = gated.expect_err("a corrupt run count is refused on the gated resim too");
+    assert_eq!(err.exit_code(), 2, "{err}");
+    let msg = err.to_string();
+    assert!(
+        msg.contains("[read_log_budget_declined]") && msg.contains(CAUSE),
+        "{msg}"
+    );
+}
+
+/// **A `--duration` cut before a cross-rank topic's first recorded read steers
+/// the topic with an empty schedule instead of falling back to the recorded
+/// clock.**
+///
+/// On the two-rank `sy` bag with every read record before step 12 removed, a
+/// cut at rank 1's step 12 leaves the consumer's read-log census empty while
+/// the recording still reads both cross-rank topics from step 12 on. Inside
+/// the window the consumer read nothing, so the replay injects nothing there:
+/// both topics are steered (an `injection_coverage` note each, nothing uncovered or
+/// unconsumed) and neither stands down as `no_read_log_coverage`. The
+/// recorded-clock fallback would publish rank 0's frames against rank 1's
+/// skewed targets, the whole stream at rank 1's first step.
+#[test]
+#[serial]
+fn a_duration_cut_before_a_cross_rank_topics_first_read_steers_it_empty() {
+    const CUT: u64 = 12;
+    let rec =
+        record_uniform_with_read_log(&sy_yaml("sum_fusion"), sy_bounded_factories, &[], SY_STEPS);
+    let dir = tempfile::tempdir().unwrap();
+    let bag = dir.path().join("sync_reads_from_step_12.mcap");
+    write_sy_bag(rec, &bag, |r| {
+        r.trace
+            .retain(|t| !(t.record_type == RECORD_TYPE_READ_OUTCOME && t.step < CUT));
+        for topic in [SY_A_TOPIC, SY_B_TOPIC] {
+            assert!(
+                !r.messages[topic].is_empty(),
+                "PREMISE: {topic} has recorded frames to inject"
+            );
+        }
+        assert!(
+            r.trace
+                .iter()
+                .any(|t| t.record_type == RECORD_TYPE_READ_OUTCOME && t.step >= CUT),
+            "PREMISE: the consumer still reads from step {CUT} on"
+        );
+    });
+
+    // Rank 1's timeline sits `SY_SKEW_NS` after rank 0's, and `--duration`
+    // runs from the earliest rank's first boundary, so this cut ends rank 1's
+    // window at step `CUT` and spans all of rank 0's.
+    let outcome = replay(
+        &bag,
+        sy_bounded_factories,
+        Some(SY_SKEW_NS + duration_for_steps(CUT)),
+        None,
+    )
+    .expect("the bounded replay runs");
+    assert!(
+        outcome
+            .injection_stand_downs
+            .iter()
+            .all(|s| s.code != "no_read_log_coverage"),
+        "no cross-rank topic may fall back to the recorded clock: {:?}",
+        outcome.injection_stand_downs
+    );
+    let steered: std::collections::BTreeSet<&str> = outcome
+        .injection_coverage
+        .iter()
+        .map(|c| c.topic.as_str())
+        .collect();
+    assert_eq!(
+        steered,
+        [SY_A_TOPIC, SY_B_TOPIC].into_iter().collect(),
+        "both cross-rank topics are steered"
+    );
+    for note in &outcome.injection_coverage {
+        assert!(
+            note.uncovered_edges.is_empty() && note.unconsumed_frames == 0,
+            "the empty window schedule claims no coverage hole: {note:?}"
+        );
+    }
+    assert!(
+        outcome.injection_anomalies.is_empty(),
+        "an empty schedule leaves nothing unspent inside the window: {:?}",
+        outcome.injection_anomalies
+    );
+}
+
+/// **Every budget refusal and stand-down arm reads the configured budget and
+/// names it, the count, the step (where applicable), and the
+/// `--verifier-record-budget` remedy.**
+#[test]
+#[serial]
+fn verifier_budget_overrun_names_flag_count_step_and_remedy() {
+    let dir = tempfile::tempdir().unwrap();
+    let bag = ls_never_failing_bag(&dir, "ls_budget_arms.mcap");
+
+    // 1. Fed verify read-log overrun (`read_identity_unplanned`).
+    let (fed_err, _) = ri_replay_with_verifier_budget(
+        &bag,
+        ls_never_failing_factories,
+        replay_engine::ReplayPurpose::Verify,
+        None,
+        Some(LS_READS - 1),
+        None,
+        None,
+    );
+    let fed_err = fed_err.expect_err("fed read-log overrun");
+    assert_eq!(fed_err.exit_code(), 2);
+    assert_eq!(fed_err.to_string(), LS_READ_LOG_REFUSAL);
+
+    // 2. Neutral gated read-log overrun (`read_log_budget_declined`).
+    let (neutral_err, _) = ri_replay_with_verifier_budget(
+        &bag,
+        ls_never_failing_factories,
+        replay_engine::ReplayPurpose::Resim,
+        None,
+        Some(LS_READS - 1),
+        None,
+        None,
+    );
+    let neutral_err = neutral_err.expect_err("neutral gated read-log overrun");
+    assert_eq!(neutral_err.exit_code(), 2);
+    let neutral_msg = neutral_err.to_string();
+    assert!(
+        neutral_msg.contains("read_log_budget_declined")
+            && neutral_msg.contains("verifier_declined_read_log_budget")
+            && neutral_msg.contains("it holds 26 reads, more than the verifier's budget of 25")
+            && neutral_msg.contains("at step 11")
+            && neutral_msg.contains("--verifier-record-budget <COUNT>")
+            && neutral_msg.contains("--duration"),
+        "neutral read-log refusal: {neutral_msg}"
+    );
+
+    // 3. Gated frame-index overrun (`read_log_budget_declined`,
+    //    `verifier_declined_frame_index_budget`) under the CONFIGURED budget:
+    //    the read-log seam alone is raised so the 26 reads pass and the census
+    //    reaches the frame index, which must read the configured 11.
+    let frame_err = {
+        let _reads = replay_engine::override_read_log_record_budget(1000);
+        ri_replay_with_verifier_budget(
+            &bag,
+            ls_never_failing_factories,
+            replay_engine::ReplayPurpose::Verify,
+            None,
+            Some(LS_FRAMES - 1),
+            None,
+            None,
+        )
+        .0
+        .expect_err("frame-index overrun")
+    };
+    assert_eq!(frame_err.exit_code(), 2);
+    let frame_msg = frame_err.to_string();
+    assert!(
+        frame_msg.contains("read_log_budget_declined")
+            && frame_msg.contains("verifier_declined_frame_index_budget")
+            && frame_msg
+                .contains("it consumes 12 recorded frames, more than the verifier's budget of 11")
+            && frame_msg.contains("--verifier-record-budget <COUNT>"),
+        "frame-index refusal: {frame_msg}"
+    );
+
+    // 4. Mid-loop schedule budget stand-down (`verifier_declined_schedule_budget`)
+    //    under the CONFIGURED budget: the read-log and frame-index seams are
+    //    raised so both prepare-time sites pass, and the schedule must read the
+    //    configured 10.
+    let _reads = replay_engine::override_read_log_record_budget(1000);
+    let _frames = replay_engine::override_frame_index_record_budget(1000);
+    let (sched_ok, _) = ri_replay_with_verifier_budget(
+        &bag,
+        ls_never_failing_factories,
+        replay_engine::ReplayPurpose::Verify,
+        None,
+        Some(10),
+        None,
+        None,
+    );
+    let sched_outcome = sched_ok.expect("schedule overrun stands down rather than refusing");
+    assert_eq!(
+        verifier_decline_codes(&sched_outcome),
+        vec![(0, "verifier_declined_schedule_budget".to_string())]
+    );
+    let note = sole_verifier_decline_note(&sched_outcome);
+    assert!(
+        note.detail
+            .contains("its recorded schedule exceeds the verifier's 10-record budget"),
+        "schedule stand-down note must carry the configured budget: {}",
+        note.detail
+    );
+}
+
+/// **A `--verify` of a lockstep recording is not limited by any of the three
+/// whole-recording budgets.**
+///
+/// The never-failing recording written as a lockstep bag holds the 26 reads
+/// and the 12 consumed frames ([`LS_READS`], [`LS_FRAMES`]) the same recording
+/// written as a free-run bag is held to. A lockstep replay plans no read from
+/// the bag: it takes no census, builds no frame index of the frames its ranks
+/// consume and accumulates no schedule, so under each of the three budgets
+/// lowered to one it verifies both produced topics with no rank declined, no
+/// topic stood down and no comparison declined. The read-log budget also
+/// bounds one step's records in the per-edge read-log verifier, which runs in
+/// every mode, so under that budget alone the verifier stands the sink's
+/// edges down by name, and the verdict is unchanged.
+///
+/// CONTROL, on the free-run bag under the same budget: the read-log and the
+/// frame-index budget refuse it with exit 2, and the schedule budget declines
+/// its re-derivation verdict, so each budget is low enough to bite.
+#[test]
+#[serial]
+fn a_verify_of_a_lockstep_recording_is_not_limited_by_the_whole_recording_budgets() {
+    /// What the free-run control does under one budget of one.
+    enum FreeRun {
+        /// Refused before its first step, with this cause.
+        Refused(&'static str),
+        /// Run, with rank 0's verdict declined with this code.
+        Declined(&'static str),
+    }
+    type Lower = fn(usize) -> replay_engine::VerifierBudgetGuard;
+    let dir = tempfile::tempdir().unwrap();
+    let rec = ls_never_failing_reference();
+    let free_run = dir.path().join("ls_budget_free_run.mcap");
+    write_ls_free_run_bag(&rec, &free_run);
+    let lockstep = dir.path().join("ls_budget_lockstep.mcap");
+    write_ls_bag(
+        &rec,
+        &lockstep,
+        pre_stamp_recorder_json(replay_engine::CoordinationMode::Lockstep),
+    );
+    let verify = |bag: &std::path::Path| {
+        ri_replay(
+            bag,
+            ls_never_failing_factories,
+            replay_engine::ReplayPurpose::Verify,
+        )
+        .0
+    };
+    for (site, lower, control) in [
+        (
+            "read log",
+            replay_engine::override_read_log_record_budget as Lower,
+            FreeRun::Refused("read_identity_unplanned"),
+        ),
+        (
+            "frame index",
+            replay_engine::override_frame_index_record_budget as Lower,
+            FreeRun::Refused("read_log_budget_declined"),
+        ),
+        (
+            "schedule",
+            replay_engine::override_schedule_record_budget as Lower,
+            FreeRun::Declined("verifier_declined_schedule_budget"),
+        ),
+    ] {
+        let _guard = lower(1);
+        match control {
+            FreeRun::Refused(want) => {
+                let refused =
+                    verify(&free_run).expect_err(&format!("{site}: the free-run bag is refused"));
+                assert_eq!(refused.exit_code(), 2, "{site}: {refused}");
+                let ReplayError::ReadLogNotEnforceable { cause, .. } = &refused else {
+                    panic!("{site}: a read-log refusal: {refused:?}");
+                };
+                assert_eq!(cause, want, "{site}");
+            }
+            FreeRun::Declined(code) => {
+                let declined = verify(&free_run)
+                    .unwrap_or_else(|e| panic!("{site}: the free-run bag runs: {e}"));
+                assert_eq!(
+                    verifier_decline_codes(&declined),
+                    vec![(0, code.to_string())],
+                    "{site}: the free-run bag's verdict is declined"
+                );
+            }
+        }
+
+        let outcome =
+            verify(&lockstep).unwrap_or_else(|e| panic!("{site}: the lockstep bag verifies: {e}"));
+        match &outcome.read_identity {
+            replay_engine::ReadIdentityReport::BestEffort { reason } => assert_eq!(
+                reason, "a lockstep recording replays on its one gating clock",
+                "{site}"
+            ),
+            other => panic!("{site}: a lockstep replay is not fed: {other:?}"),
+        }
+        assert!(outcome.passed, "{site}: {:?}", outcome.violations);
+        assert_eq!(resim_exit(&outcome, true), 0, "{site}");
+        assert_eq!(
+            (outcome.topics_checked, outcome.topics_passed),
+            (2, 2),
+            "{site}: the counter's and the sink's topics are compared and match"
+        );
+        assert!(
+            outcome.rederivation_notes.is_empty(),
+            "{site}: no rank's verdict stands down: {:?}",
+            outcome.rederivation_notes
+        );
+        assert_eq!(
+            stand_down_codes(&outcome),
+            Vec::<(u32, String, String)>::new(),
+            "{site}: no topic stands down"
+        );
+        assert!(
+            outcome.declined_frame_comparisons.is_empty(),
+            "{site}: no comparison is declined: {:?}",
+            outcome.declined_frame_comparisons
+        );
+        let quarantined: Vec<(&str, &str)> = outcome
+            .read_log_quarantine
+            .iter()
+            .map(|q| (q.node_id.as_str(), q.reason.as_str()))
+            .collect();
+        if site == "read log" {
+            assert!(
+                !quarantined.is_empty()
+                    && quarantined.iter().all(|(node, reason)| *node == "sink"
+                        && reason.contains("exceeds this replay's per-step read-log budget")),
+                "{site}: the per-step bound stands only the sink's edges down: {quarantined:?}"
+            );
+        } else {
+            assert!(
+                quarantined.is_empty(),
+                "{site}: nothing is quarantined: {quarantined:?}"
+            );
+        }
+    }
+}
+
+/// **A `--verify` of a free-run recording below `trace_format` 8 runs a rank
+/// over a budget that gates no read, and declines its verdict.**
+///
+/// Below format 8 a `--verify` is not fed: it keeps each consumer's queue and
+/// gates only a topic one rank both produces and consumes. The `sy` bag's
+/// rank 1 runs `fusion`, which reads the two producers' topics from rank 0 and
+/// produces a topic nothing reads, so it gates nothing. The recording is
+/// stamped at format 7 with its producer annotations removed, the read log a
+/// format 7 recorder writes for edges with one writer each.
+///
+/// One read over the read-log budget, and one frame over the frame-index
+/// budget ([`SyBudgetCounts`]), each with the other at the shipped value: the
+/// replay is not refused and re-executes every step. Rank 1 is declined with
+/// the budget's code, naming its count, on its note and on a warning that
+/// carries the count and the budget as fields; both topics it injects stand
+/// down with that code and fall back to the recorded-clock injection window,
+/// so nothing is steered, and the comparison of the topic it produces is
+/// declined, while rank 0's two topics are compared and match. The read-log
+/// verifier still compares every step of rank 1's reads, with nothing
+/// quarantined: rank 1's clock is skewed past the whole recording
+/// ([`SY_SKEW_NS`]), so the fallback window admits rank 0's whole stream at
+/// rank 1's first step, and each of `fusion`'s drains pops a frame at step 0
+/// where the recording popped none. That edge-read difference fails the run
+/// with exit 6. Two runs write byte-identical reports.
+///
+/// CONTROL: at the shipped budgets nothing is declined, all three topics match
+/// and the read log verifies clean.
+#[test]
+#[serial]
+#[tracing_test::traced_test]
+fn a_verify_below_format_eight_runs_a_rank_over_a_budget_that_gates_nothing() {
+    type Lower = fn(usize) -> replay_engine::VerifierBudgetGuard;
+    let dir = tempfile::tempdir().unwrap();
+    let (bag, counts) = sy_read_log_bag_counted_as(
+        &dir,
+        "sy_format7_budget.mcap",
+        strip_annotations,
+        ri_recorder_json_at(7),
+    );
+    let verify = || {
+        ri_replay(
+            &bag,
+            sy_bounded_factories,
+            replay_engine::ReplayPurpose::Verify,
+        )
+        .0
+    };
+
+    let control = verify().expect("the control verifies");
+    match &control.read_identity {
+        replay_engine::ReadIdentityReport::BestEffort { reason } => assert_eq!(
+            reason, "recorded below trace format 8, before reads named their frames",
+            "the control"
+        ),
+        other => panic!("a format 7 bag is not fed: {other:?}"),
+    }
+    assert!(control.passed, "the control: {:?}", control.violations);
+    assert_eq!(resim_exit(&control, true), 0, "the control");
+    assert_eq!(
+        control.ticks_replayed,
+        2 * SY_STEPS,
+        "both ranks re-execute every recorded step"
+    );
+    assert_eq!(
+        (control.topics_checked, control.topics_passed),
+        (3, 3),
+        "the control compares and passes all three topics"
+    );
+    assert_eq!(
+        verifier_decline_codes(&control),
+        Vec::<(u32, String)>::new(),
+        "at the shipped budgets no rank is declined"
+    );
+    assert!(
+        matches!(
+            control.read_log,
+            replay_engine::ReadLogStatus::VerifiedClean { .. }
+        ) && control.read_log_quarantine.is_empty(),
+        "the control's read log verifies clean: {:?} {:?}",
+        control.read_log,
+        control.read_log_quarantine
+    );
+
+    let reads_budget = counts.reads() as usize - 1;
+    let frames_budget = counts.rank1_frames - 1;
+    let read_log_cause = format!(
+        "it holds {} reads, more than the verifier's budget of {reads_budget} reads per rank, \
+         and reaches the budget at step {}",
+        counts.reads(),
+        counts.run_out_step(reads_budget as u64)
+    );
+    let frame_cause = format!(
+        "it consumes {} recorded frames, more than the verifier's budget of {frames_budget} \
+         frames per rank",
+        counts.rank1_frames
+    );
+    let read_log_warn = format!(
+        "cause=\"verifier_declined_read_log_budget\" reads={} budget={reads_budget}",
+        counts.reads()
+    );
+    let frame_warn = format!(
+        "rank=1 frames={} budget={frames_budget}",
+        counts.rank1_frames
+    );
+    // The edge-read difference the fallback makes on each of `fusion`'s
+    // inputs: (node, input, step, recorded, replayed).
+    let moved: [(&str, &str, u64, &str, &str); 2] = [
+        ("fusion", "a", 0, "none(drain)", "drained_batch(drain)"),
+        ("fusion", "b", 0, "none(drain)", "drained_batch(drain)"),
+    ];
+    for (code, lower, budget, cause, warn) in [
+        (
+            "verifier_declined_read_log_budget",
+            replay_engine::override_read_log_record_budget as Lower,
+            reads_budget,
+            read_log_cause.as_str(),
+            read_log_warn.as_str(),
+        ),
+        (
+            "verifier_declined_frame_index_budget",
+            replay_engine::override_frame_index_record_budget as Lower,
+            frames_budget,
+            frame_cause.as_str(),
+            frame_warn.as_str(),
+        ),
+    ] {
+        assert!(!logs_contain(warn), "PREMISE {code}: no such warning yet");
+        let _guard = lower(budget);
+        let outcome = verify().unwrap_or_else(|e| panic!("{code}: the replay runs: {e}"));
+        assert!(
+            logs_contain(warn),
+            "{code}: the decline's warning names the count and the budget ({warn})"
+        );
+        assert!(
+            outcome.aborted.is_none() && outcome.node_failures.is_empty(),
+            "{code}: {:?} {:?}",
+            outcome.aborted,
+            outcome.node_failures
+        );
+        assert_eq!(
+            outcome.ticks_replayed, control.ticks_replayed,
+            "{code}: every step the control ran is re-executed"
+        );
+        assert_eq!(
+            verifier_decline_codes(&outcome),
+            vec![(1, code.to_string())],
+            "rank 1 alone is declined"
+        );
+        let note = sole_verifier_decline_note(&outcome);
+        assert!(
+            note.detail.contains(cause),
+            "{code}: the note names the count ({cause}): {}",
+            note.detail
+        );
+        assert_eq!(
+            stand_down_codes(&outcome),
+            vec![
+                (1, SY_A_TOPIC.to_string(), code.to_string()),
+                (1, SY_B_TOPIC.to_string(), code.to_string()),
+            ],
+            "{code}: both topics rank 1 injects stand down"
+        );
+        for sd in &outcome.injection_stand_downs {
+            assert!(
+                sd.detail.contains(cause)
+                    && sd
+                        .detail
+                        .contains("fell back to the recorded-clock injection window"),
+                "{code}: the stand-down names the cause and the fallback: {}",
+                sd.detail
+            );
+        }
+        assert!(
+            outcome.injection_coverage.is_empty(),
+            "{code}: a declined pass steers nothing: {:?}",
+            outcome.injection_coverage
+        );
+        let declined: Vec<(&str, &[u32], &str)> = outcome
+            .declined_frame_comparisons
+            .iter()
+            .map(|d| (d.topic.as_str(), d.ranks.as_slice(), d.code.as_str()))
+            .collect();
+        assert_eq!(
+            declined,
+            vec![(SY_OUT_TOPIC, &[1u32][..], code)],
+            "{code}: the comparison of the topic rank 1 produces is declined"
+        );
+        assert_eq!(
+            (outcome.topics_checked, outcome.topics_passed),
+            (3, 2),
+            "{code}: rank 0's two topics are compared and match"
+        );
+        assert!(
+            outcome.violations.is_empty() && outcome.trace_divergence.is_none(),
+            "{code}: no frame or fire-schedule verdict: {:?} {:?}",
+            outcome.violations,
+            outcome.trace_divergence
+        );
+        assert!(
+            outcome.read_log_quarantine.is_empty(),
+            "{code}: the read-log verifier quarantines nothing: {:?}",
+            outcome.read_log_quarantine
+        );
+        assert!(
+            matches!(outcome.read_log, replay_engine::ReadLogStatus::Diverged),
+            "{code}: every step of the read log is compared: {:?}",
+            outcome.read_log
+        );
+        let convicted: Vec<(&str, &str, u64, &str, &str)> = outcome
+            .read_log_verdict
+            .iter()
+            .flat_map(|v| v.edges.iter())
+            .map(|e| {
+                (
+                    e.node_id.as_str(),
+                    e.input.as_str(),
+                    e.step,
+                    e.recorded.as_ref().map_or("", |r| r.kind.as_str()),
+                    e.replayed.as_ref().map_or("", |r| r.kind.as_str()),
+                )
+            })
+            .collect();
+        assert_eq!(
+            convicted, moved,
+            "{code}: the fallback moves each of fusion's step-0 drains"
+        );
+        assert!(!outcome.passed, "{code}: the edge-read difference fails it");
+        assert_eq!(resim_exit(&outcome, true), 6, "{code}");
+        // Determinism: two runs under the same budget write byte-identical
+        // reports.
+        ri_two_reports(dir.path(), code, |report| {
+            ri_replay_reporting(
+                &bag,
+                sy_bounded_factories,
+                replay_engine::ReplayPurpose::Verify,
+                None,
+                None,
+                Some(report),
+            )
+            .0
+        });
+    }
+}
+
+/// **A rank that recorded no read is declined, not refused, over the
+/// frame-index budget.**
+///
+/// A neutral `--resim all` of the never-failing free-run bag gates the
+/// counter's topic, which its one rank both produces and consumes, so one frame
+/// over the frame-index budget ([`LS_FRAMES`]) refuses it at its pass
+/// (`read_log_budget_declined`, exit 2). The same recording with all 26 of the
+/// rank's read-outcome records removed ([`LS_READS`]) holds no read of the
+/// rank, so there is no read log for the gate to lose: under the same budget
+/// the resim runs every step, and the rank's re-derivation verdict is
+/// declined with the frame-index code and the count. The rank injects
+/// nothing, so no topic stands down and no comparison is declined.
+#[test]
+#[serial]
+fn a_rank_that_recorded_no_read_is_declined_not_refused_over_the_frame_index_budget() {
+    let dir = tempfile::tempdir().unwrap();
+    let rec = ls_never_failing_reference();
+    let with_reads = dir.path().join("ls_frames_with_reads.mcap");
+    write_ls_free_run_bag(&rec, &with_reads);
+    let mut stripped = rec.clone();
+    stripped
+        .trace
+        .retain(|r| r.record_type != RECORD_TYPE_READ_OUTCOME);
+    assert_eq!(
+        rec.trace.len() - stripped.trace.len(),
+        LS_READS as usize,
+        "PREMISE: every read-outcome record of the rank is removed"
+    );
+    let without_reads = dir.path().join("ls_frames_without_reads.mcap");
+    write_ls_free_run_bag(&stripped, &without_reads);
+    let resim = |bag: &std::path::Path| {
+        ri_replay(
+            bag,
+            ls_never_failing_factories,
+            replay_engine::ReplayPurpose::Resim,
+        )
+        .0
+    };
+
+    let _budget = replay_engine::override_frame_index_record_budget(LS_FRAMES as usize - 1);
+    let refused = resim(&with_reads).expect_err("the rank that recorded reads is refused");
+    assert_eq!(refused.exit_code(), 2, "{refused}");
+    let ReplayError::ReadLogNotEnforceable { cause, .. } = &refused else {
+        panic!("a read-log refusal: {refused:?}");
+    };
+    assert_eq!(cause, "read_log_budget_declined");
+
+    let outcome = resim(&without_reads).expect("the rank that recorded no read runs");
+    assert_eq!(
+        outcome.ticks_replayed, LS_STEPS,
+        "the resim re-executes every recorded step"
+    );
+    assert_eq!(resim_exit(&outcome, false), 0);
+    assert_eq!(
+        verifier_decline_codes(&outcome),
+        vec![(0, "verifier_declined_frame_index_budget".to_string())],
+        "the rank's verdict is declined"
+    );
+    let note = sole_verifier_decline_note(&outcome);
+    assert!(
+        note.detail.contains(
+            "it consumes 12 recorded frames, more than the verifier's budget of 11 frames per rank"
+        ),
+        "the note names the frames and the budget: {}",
+        note.detail
+    );
+    assert_eq!(
+        stand_down_codes(&outcome),
+        Vec::<(u32, String, String)>::new(),
+        "the rank injects nothing, so nothing stands down"
+    );
+    assert!(
+        outcome.declined_frame_comparisons.is_empty(),
+        "no comparison is declined: {:?}",
+        outcome.declined_frame_comparisons
     );
 }
 
@@ -37566,25 +43523,21 @@ fn c6d_d2_a_partitioned_writers_real_sequence_gap_is_the_exit5_tripwire_naming_i
 // partition under everything a real recording throws at it: catch-up bursts, a
 // SAME-STEP LOCAL PAIR (rank 0 both produces onto the shared bus and consumes
 // it in one step), a cross-rank consumer with a `drop_oldest` TRIGGER port
-// BESIDE a non-trigger `block` port whose producer sits on the other rank
-// (`block` forces `DrainSource::Separate` while refill is Unified-only, so the
-// two behaviours genuinely need two ports), and REAL per-rank clock skew.
+// BESIDE a non-trigger `block` port whose producer sits on the consumer's own
+// rank (`block` forces `DrainSource::Separate` while refill is Unified-only, so
+// the two behaviours genuinely need two ports), and REAL per-rank clock skew.
 //
 // `rank_of` is a PARAMETER so the split arms further down can drive the same
 // fixture SPLIT (the writers on different ranks); the arms directly below stay
 // on the co-located side.
 //
-// # The block edge is INTRA-rank, and that is the product's rule, not a choice
+// # The block edge rides beside its producer
 //
-// A `block` port's producer cannot sit on the OTHER rank.
-// MEASURED: a rank's replay builds that rank's SUBGRAPH, and
-// `validate_graph` refuses a `block` input whose topic has no in-graph producer
-// ("this scheduler can only defer producers in THIS graph"). The partitioner makes the
-// derived partition CO-LOCATE `block` edges for exactly that reason, so a bag
-// whose block edge crossed a rank boundary is not a recording the product can
-// make. The block edge therefore rides `gate_src` on rank 1, beside `far`, and
-// the CROSS-rank edge is the trigger port reading the shared bus — which is the
-// edge the capture partition and the split are actually about.
+// The `block` edge (`gate_src` -> `far.gate`) sits on `far`'s rank, so the
+// CROSS-rank edge is the trigger port reading the shared bus, which is the edge
+// the capture partition and the split are about. A `block` edge whose producer
+// runs on another rank is a shape of its own, which the split `block` edge arms
+// further down replay (`a_crafted_cross_rank_block_edge_verifies`).
 
 const SB_TOPIC: &str = "/sb/shared_bus";
 const SB_LOCAL_TOPIC: &str = "/sb/local/out";
@@ -38470,64 +44423,2395 @@ fn a_fire_that_published_nothing_is_reported_as_an_after_fire_disagreement() {
     );
 }
 
-/// **MEASURED: a cross-rank `block` edge is UNREPRESENTABLE
-/// even on a crafted bag — the per-rank SUBGRAPH build refuses it — so the
-/// engine's block-credit conservation derivation is unreachable by
-/// construction, and this is the pin that says so.**
+// ---------------------------------------------------------------------------
+// A split `block` edge a credit word counts
+// ---------------------------------------------------------------------------
+//
+// `cerulion graph run` mints a cross-process credit word for a `block` edge its
+// process groups split when the edge's topic has one in-graph producer and its
+// input sets no `block_timeout_ms`, and `--record` of that deployment writes a
+// free-run bag of several ranks. The replay feeds such an edge from the bag:
+// the consumer's pass builds the `block` input with no producer in its rank,
+// the producer's pass marks the producer as held by the edge, the producer's
+// fire rule stands down (`block_gated`), and the consumer's credit
+// conservation is judged on its recorded drains, or stood down by name. Each
+// bag below comes from a consistent reference run of its graph in ONE process;
+// the rank split is what is crafted, and where an arm says so, a rank's head
+// or tail.
+
+/// The split fixture's producer: a 5 ms source that writes its frame on every
+/// fire but its third and its sixth, so its frames and its fires differ.
+#[cerulion_node(period_ms = 5)]
+#[derive(Default)]
+struct SkipSourceNode {
+    #[output]
+    out: Vector3,
+    counter: f64,
+}
+
+#[cerulion_node_impl]
+impl SkipSourceNode {
+    fn tick(&mut self) -> Result<(), NodeError> {
+        self.counter += 1.0;
+        if !matches!(self.counter as u64, 3 | 6) {
+            self.out.x = self.counter;
+        }
+        Ok(())
+    }
+}
+
+/// The split fixture's consumer: a `block` FIFO input of depth 3, throttled to
+/// one fire per 10 ms, so at the reference run's 5 ms step it drains one frame
+/// every second step. Each fire publishes the frame it read.
+#[cerulion_node(throttle_ms = 10)]
+#[derive(Default)]
+struct PacedBlockSinkNode {
+    #[input(trigger, backpressure = block, depth = 3)]
+    inp: Vector3,
+    #[output]
+    out: Vector3,
+}
+
+#[cerulion_node_impl]
+impl PacedBlockSinkNode {
+    fn tick(&mut self) -> Result<(), NodeError> {
+        self.out.x = self.inp.x;
+        Ok(())
+    }
+}
+
+/// The steps the split fixture runs.
+const SP_STEPS: usize = 9;
+/// The split edge's topic.
+const SP_SRC_TOPIC: &str = "/sp/src/out";
+/// The consumer's output topic.
+const SP_SINK_TOPIC: &str = "/sp/sink/out";
+
+/// `src` -> `sink.inp`, the embedded graph setting `backpressure: block` and
+/// `depth: 3` on the input.
+fn sp_yaml() -> &'static str {
+    "name: spgraph\nprefix: sp\nnodes:\n\
+     \x20 - id: src\n    type: skip_source_node\n    outputs:\n      - name: out\n        schema: geometry_msgs/Vector3\n\
+     \x20 - id: sink\n    type: paced_block_sink_node\n    inputs:\n      - name: inp\n        source: src/out\n        backpressure: block\n        depth: 3\n    outputs:\n      - name: out\n        schema: geometry_msgs/Vector3\n"
+}
+
+fn sp_factories() -> IndexMap<String, Box<dyn NodeEntry>> {
+    factories(vec![
+        ("src", Box::new(SkipSourceNodeEntry::new())),
+        ("sink", Box::new(PacedBlockSinkNodeEntry::new())),
+    ])
+}
+
+/// `sink` alone on rank 1, `src` on rank 0: the split.
+fn sp_sink_alone(id: &str) -> bool {
+    id == "sink"
+}
+
+/// Record the split fixture in one process and check it against the hand
+/// oracle, at the reference run's 5 ms step (step `k` runs at `(k + 1) * 5`
+/// ms, so the sink's throttle opens at steps 0, 2, 4, 6 and 8):
 ///
-/// The live recorder cannot produce one (`validate_partition` refuses a
-/// partition that splits a block edge). `plan_ranks` carries no such
-/// refusal, and a bag is untrusted input, so the question is whether
-/// a manifest putting `far` (whose `gate` is `backpressure = block`) on rank 2
-/// and its producer `gate_src` on rank 0 reaches the pass's
-/// `BlockEdgeObservation` derivation. It does NOT: `build_pass_runtime` builds
-/// rank 2's SUBGRAPH, and `GraphTopology::validate` refuses a `block` input
-/// whose topic has no in-graph producer — exit 5, naming the input and the
-/// co-location remedy, strictly BEFORE the pass that judges the derived
-/// edges runs. Two refusals, one at the partition and one at the build. The
-/// pass's plan, which derives the edge list, runs before the build, so the
-/// list is derived for this bag and then dropped with the refused pass.
-///
-/// Consequence: the derivation loop in
-/// `prepare_pass_verification` (and the `verify_conservation` plane it feeds)
-/// runs on production bags with an EMPTY edge list, and four regressions —
-/// dropping the depth ceiling, inverting the `Block` filter, substituting fires
-/// for frames, clearing `block_edges` — go uncaught end to end; the pure
-/// `replay_rederive` oracles are the only thing holding the verifier's
-/// arithmetic. This arm pins that the plane is unreachable end to end as a
-/// measured fact, not a reading of the code.
+/// * `src` fires at every step, nine fires, and writes `x = k + 1` at step `k`
+///   but at steps 2 and 5: seven frames, `x` 1, 2, 4, 5, 7, 8 and 9;
+/// * the sink drains one frame at each step its throttle opens, five drains,
+///   `x` 1, 2, 4, 5 and 7;
+/// * the slot holds at most two frames when `src` decides (before step 8), so
+///   nothing holds `src`, and at the end it holds `x` 8 and 9: seven frames
+///   published, five drained, two outstanding against a depth of 3.
+fn sp_reference() -> Recording {
+    let rec = record_uniform_with_read_log(sp_yaml(), sp_factories, &[], SP_STEPS);
+    assert_eq!(bh_fire_steps(&rec, "src"), (0..=8).collect::<Vec<u64>>());
+    assert_eq!(
+        bh_xs(&rec, SP_SRC_TOPIC),
+        vec![1.0, 2.0, 4.0, 5.0, 7.0, 8.0, 9.0],
+        "src writes on seven of its nine fires"
+    );
+    assert_eq!(bh_fire_steps(&rec, "sink"), vec![0, 2, 4, 6, 8]);
+    assert_eq!(
+        bh_xs(&rec, SP_SINK_TOPIC),
+        vec![1.0, 2.0, 4.0, 5.0, 7.0],
+        "the sink drains one frame each time its throttle opens"
+    );
+    rec
+}
+
+/// Every re-derivation note of `outcome`, as `(rank, kind, subject, code)`.
+fn sp_notes(
+    outcome: &ReplayOutcome,
+) -> Vec<(u32, replay_engine::RederivationNoteKind, &str, Option<&str>)> {
+    outcome
+        .rederivation_notes
+        .iter()
+        .map(|n| (n.rank, n.kind, n.subject.as_str(), n.code.as_deref()))
+        .collect()
+}
+
+/// The `detail` of the note of `outcome` whose subject is `subject` and whose
+/// code is `code`.
+fn sp_note_detail<'a>(outcome: &'a ReplayOutcome, subject: &str, code: &str) -> &'a str {
+    outcome
+        .rederivation_notes
+        .iter()
+        .find(|n| n.subject == subject && n.code.as_deref() == Some(code))
+        .map(|n| n.detail.as_str())
+        .unwrap_or_else(|| panic!("a note on {subject} with code {code}: {outcome:?}"))
+}
+
+/// The start of a split edge's conservation stand-down note on `topic` read
+/// by `sink.inp`.
+fn sp_no_claim(topic: &str) -> String {
+    format!(
+        "the rank-local re-derivation verifier makes NO credit-conservation claim about \
+         '{topic}' -> sink.inp: "
+    )
+}
+
+/// Assert that `outcome` compared every frame and read it reproduced: the read
+/// log verified clean on `edges` edges with nothing quarantined, and `topics`
+/// topics checked and passed. A clean verdict alone also passes a read log
+/// that compared nothing or quarantined a node.
+fn sp_assert_compared(outcome: &ReplayOutcome, label: &str, edges: usize, topics: usize) {
+    assert_eq!(
+        outcome.read_log,
+        replay_engine::ReadLogStatus::VerifiedClean {
+            edges_compared: edges,
+            quarantined_nodes: 0,
+            quarantined_edges: 0,
+        },
+        "{label}: the read log"
+    );
+    assert_eq!(
+        (outcome.topics_checked, outcome.topics_passed),
+        (topics, topics),
+        "{label}: the topics checked and passed"
+    );
+}
+
+/// THE ARM: the split fixture's `block` edge, its producer on rank 0 and its
+/// consumer alone on rank 1, as a free-run bag of two ranks. A fed `--verify`
+/// replay under a clean record-health stamp reproduces every frame of both
+/// topics and every recorded read, stands `src` down by name (`block_gated`:
+/// the consumer's credit word in another process can defer it at any step),
+/// and judges the edge's credit conservation on the sink's recorded drains:
+/// seven frames published, five drained, two outstanding within the depth of
+/// 3, so no conservation note. The graph sets `block` on the input, so no
+/// warning says the build's declaration decided it.
 #[test]
 #[serial]
-fn a_crafted_cross_rank_block_edge_is_refused_at_the_rank_build_never_verified() {
-    fn split_block_rank_of(id: &str) -> u32 {
-        match id {
-            "left" | "local" | "gate_src" => 0,
-            "right" => 1,
-            _ => 2, // `far` alone: its `gate` input is CROSS-RANK.
-        }
-    }
+#[tracing_test::traced_test]
+fn a_crafted_cross_rank_block_edge_verifies() {
+    let rec = sp_reference();
     let dir = tempfile::tempdir().unwrap();
-    let bag = dir.path().join("shared_bus_split_block.mcap");
-    write_sb_bag(sb_recording(), &bag, split_block_rank_of, 3);
-    let err = replay(&bag, sb_factories, None, None)
-        .expect_err("a rank whose block input's producer is off-rank cannot be BUILT");
-    let ReplayError::Internal { reason } = &err else {
-        panic!("the refusal is the rank build's, exit 5: {err:?}");
-    };
-    // The remedy is the `process_groups:` co-location the derived partition
-    // performs itself; the diagnostic carries no tracker id (the public
-    // surface never does), so the pin keys on the remedy's own vocabulary.
+    let bag = dir.path().join("sp_split.mcap");
+    ri_two_rank_bag_labelled(&rec, &bag, sp_sink_alone, false);
+    let outcome = bh_replay_stamped(&bag, sp_factories, bh_clean_stamp(&rec));
+    ri_assert_fed(&outcome);
+    assert_clean_verdict(&outcome, "a split block edge");
+    assert_eq!(resim_exit(&outcome, true), 0);
+    // One edge, `src` to `sink.inp`, the graph's only input; two topics.
+    sp_assert_compared(&outcome, "a split block edge", 1, 2);
+    assert_eq!(
+        sp_notes(&outcome),
+        vec![
+            (
+                0,
+                replay_engine::RederivationNoteKind::StandDown,
+                "src",
+                Some("block_gated")
+            ),
+            (
+                1,
+                replay_engine::RederivationNoteKind::BlockEventNotReproduced,
+                "sink",
+                None
+            ),
+        ]
+    );
     assert!(
-        reason.contains("rank 2")
-            && reason.contains("block input 'far.gate'")
-            && reason.contains("process_groups"),
-        "the refusal names the rank, the block input and the co-location remedy: {reason}"
+        !logs_contain("takes its `block` from the consumer's declaration"),
+        "the graph sets `block` on the input"
+    );
+    // The pass path's verdict carries the block-event line once.
+    let verdict = replay_engine::render_verdict(&outcome, &bag);
+    assert_eq!(verdict.matches("NOTE: block input").count(), 1, "{verdict}");
+    assert!(
+        verdict.contains(
+            "NOTE: block input 'sink.inp' reads '/sp/src/out' from rank 0; the bag does not \
+             record when that input's block events fired, so the replay delivers none to node \
+             'sink', and if the node reads `BackpressureEvent`s on this input a difference in its \
+             outputs or state can come from one the live run delivered.\n"
+        ),
+        "{verdict}"
+    );
+}
+
+/// The split fixture with the consumer's rank ending after step 4, as a worker
+/// whose trace stops early leaves it: its records past step 4 and the frames
+/// it published after (the sink's fires at steps 6 and 8) are not in the bag.
+/// The bag still holds all seven frames `src` published, and the sink drained
+/// three of them (steps 0, 2 and 4), so four are outstanding against a depth of
+/// 3. Conservation is report-only: the replay exits 0 with exactly one
+/// conservation note, the over-run, and no other note but `src`'s stand-down.
+#[test]
+#[serial]
+fn a_split_block_edge_whose_consumer_rank_ends_early_reports_one_over_run() {
+    let mut rec = sp_reference();
+    rec.messages
+        .get_mut(SP_SINK_TOPIC)
+        .expect("the sink's topic")
+        .truncate(3);
+    let dir = tempfile::tempdir().unwrap();
+    let bag = dir.path().join("sp_split_short_consumer.mcap");
+    ri_ranked_bag_cut(
+        &rec,
+        &bag,
+        |id: &str| u32::from(sp_sink_alone(id)),
+        2,
+        &[],
+        ri_free_run_recorder_json(),
+        |per_rank| per_rank[1].retain(|r| r.step <= 4),
+        None,
+    );
+    let outcome = bh_replay_stamped(&bag, sp_factories, bh_clean_stamp(&rec));
+    assert_eq!(resim_exit(&outcome, true), 0, "{:?}", outcome.violations);
+    assert_eq!(
+        sp_notes(&outcome),
+        vec![
+            (
+                0,
+                replay_engine::RederivationNoteKind::StandDown,
+                "src",
+                Some("block_gated")
+            ),
+            (
+                1,
+                replay_engine::RederivationNoteKind::BlockEventNotReproduced,
+                "sink",
+                None
+            ),
+            (
+                1,
+                replay_engine::RederivationNoteKind::Conservation,
+                SP_SRC_TOPIC,
+                None
+            ),
+        ]
+    );
+    assert_eq!(
+        outcome.rederivation_notes[2].detail,
+        "block credit conservation broken on '/sp/src/out' -> sink.inp: outstanding 4 exceeds \
+         depth 3 (published 7, drained 3) (report-only \u{2014} never a replay verdict)"
+    );
+}
+
+/// The block-held relay ([`bh_reference`]) with its `block` consumer alone on
+/// rank 1 and `src` and the relay on rank 0. The relay is held across ranks,
+/// so it stands down by name, and the replay still plans the trailing refills
+/// the recording shows it took (steps 11, 21, 31 and 41), so every frame it
+/// served is reproduced, the frames its hold froze included (frame 4: `x` 5).
+/// The sink's `block` is its own declaration (the graph sets no key), which
+/// the replay warns of. Under a clean stamp the edge's conservation is judged
+/// (seven frames published, five drained, two outstanding against a depth of
+/// 2); with no record-health stamp it stands down by name. Two replays are
+/// byte-identical.
+#[test]
+#[serial]
+#[tracing_test::traced_test]
+fn a_held_relay_split_from_its_block_consumer_replays_the_frames_its_hold_froze() {
+    let rec = bh_reference();
+    let dir = tempfile::tempdir().unwrap();
+    let bag = dir.path().join("bh_split.mcap");
+    ri_two_rank_bag_labelled(&rec, &bag, |id| id == "sink", false);
+    let stamped = bh_replay_stamped(&bag, bh_held_factories, bh_clean_stamp(&rec));
+    ri_assert_fed(&stamped);
+    assert_clean_verdict(&stamped, "a held relay split from its consumer");
+    assert_eq!(
+        sp_notes(&stamped),
+        vec![
+            (
+                0,
+                replay_engine::RederivationNoteKind::StandDown,
+                "relay",
+                Some("block_gated")
+            ),
+            (
+                1,
+                replay_engine::RederivationNoteKind::BlockEventNotReproduced,
+                "sink",
+                None
+            ),
+        ]
+    );
+    assert!(logs_contain(
+        "replay: a split `block` edge takes its `block` from the consumer's declaration in the \
+         build you replay, not from the graph the bag embeds; the replay feeds the edge from the \
+         recording and stands its producer down, which matches the recorded run only if the \
+         recorded build of the consumer also declared `block` on this input"
+    ));
+    let again = bh_replay_stamped(&bag, bh_held_factories, bh_clean_stamp(&rec));
+    assert_eq!(
+        serde_json::to_string(&stamped).unwrap(),
+        serde_json::to_string(&again).unwrap(),
+        "two replays of one bag are byte-identical"
+    );
+
+    let (unstamped, _) = ri_replay(
+        &bag,
+        bh_held_factories,
+        replay_engine::ReplayPurpose::Verify,
+    );
+    let unstamped = unstamped.expect("the unstamped fed replay runs");
+    assert_clean_verdict(&unstamped, "no record-health stamp");
+    assert_eq!(
+        sp_notes(&unstamped),
+        vec![
+            (
+                0,
+                replay_engine::RederivationNoteKind::StandDown,
+                "relay",
+                Some("block_gated")
+            ),
+            (
+                1,
+                replay_engine::RederivationNoteKind::BlockEventNotReproduced,
+                "sink",
+                None
+            ),
+            (
+                1,
+                replay_engine::RederivationNoteKind::StandDown,
+                BH_RELAY_TOPIC,
+                Some("frames_lost_at_record")
+            ),
+        ]
+    );
+    assert_eq!(
+        sp_note_detail(&unstamped, BH_RELAY_TOPIC, "frames_lost_at_record"),
+        format!(
+            "{}the bag's record health does not show every frame of '/bh/relay/out' recorded",
+            sp_no_claim(BH_RELAY_TOPIC)
+        )
+    );
+}
+
+/// The same bag replayed with a build whose sink reads its input with
+/// `sample(1)` in place of `block` ([`SlowSampledSinkNode`]): two subscribers
+/// as before, and no `block`, so nothing is split and the relay is judged as
+/// if nothing held it. The hold's onset (step 3: one pop, no fire) is the
+/// finding, exit 6: the stand-down of a held producer is what the real build
+/// rests on.
+#[test]
+#[serial]
+fn a_held_relay_whose_consumer_build_declares_no_block_is_judged_and_convicted() {
+    let rec = bh_reference();
+    let dir = tempfile::tempdir().unwrap();
+    let bag = dir.path().join("bh_split_sampled.mcap");
+    ri_two_rank_bag_labelled(&rec, &bag, |id| id == "sink", false);
+    let sampled = || {
+        factories(vec![
+            ("src", Box::new(SourceNodeEntry::new())),
+            ("relay", Box::new(RelayNodeEntry::new())),
+            ("sink", Box::new(SlowSampledSinkNodeEntry::new())),
+        ])
+    };
+    let outcome = bh_replay_stamped(&bag, sampled, bh_clean_stamp(&rec));
+    assert_eq!(
+        outcome.trace_divergence.as_ref().map(|d| d.detail.as_str()),
+        Some(
+            "fire-schedule divergence: rank 0 \u{2014} fire-schedule divergence: node 'relay' \
+             step 3 FIFO pop count \u{2014} re-derived 1 fire(s), recorded 0 fire(s)"
+        )
+    );
+    assert_eq!(resim_exit(&outcome, true), 6);
+}
+
+/// The block-held relay whose sink stops on its third frame (`x` 3, step 20),
+/// split as above. The stop releases the sink's slot, so the frames the relay
+/// publishes after it are never drained, and the edge's conservation stands
+/// down by name; every frame and read still replays.
+#[test]
+#[serial]
+fn a_split_block_edge_whose_consumer_stops_stands_its_conservation_down() {
+    let rec = record_uniform_with_read_log(
+        &bh_yaml("slow_block_sink_node", ""),
+        || bh_factories(Some(3.0)),
+        &[],
+        BH_STEPS,
+    );
+    assert_eq!(bh_xs(&rec, BH_SINK_TOPIC), vec![1.0, 2.0]);
+    let dir = tempfile::tempdir().unwrap();
+    let bag = dir.path().join("bh_split_consumer_stops.mcap");
+    ri_two_rank_bag_labelled(&rec, &bag, |id| id == "sink", false);
+    let outcome = bh_replay_stamped(&bag, || bh_factories(Some(3.0)), bh_clean_stamp(&rec));
+    assert_clean_verdict(&outcome, "the consumer stops");
+    // Two edges, `src` to `relay.inp` on rank 0 and `relay` to `sink.inp` on
+    // rank 1; three topics, each with frames.
+    sp_assert_compared(&outcome, "the consumer stops", 2, 3);
+    assert_eq!(
+        sp_notes(&outcome),
+        vec![
+            (
+                0,
+                replay_engine::RederivationNoteKind::StandDown,
+                "relay",
+                Some("block_gated")
+            ),
+            (
+                1,
+                replay_engine::RederivationNoteKind::BlockEventNotReproduced,
+                "sink",
+                None
+            ),
+            (
+                1,
+                replay_engine::RederivationNoteKind::StandDown,
+                BH_RELAY_TOPIC,
+                Some("consumer_stopped")
+            ),
+        ]
+    );
+    assert_eq!(
+        sp_note_detail(&outcome, BH_RELAY_TOPIC, "consumer_stopped"),
+        format!(
+            "{}node 'sink' stopped at step 20, which releases its slot, so frames published \
+             after the stop are never drained",
+            sp_no_claim(BH_RELAY_TOPIC)
+        )
+    );
+}
+
+/// A one-writer topic the graph lists in `multi_publisher_topics` ([`fk_listed_yaml`]),
+/// split from its `block` reader: a live run mints the edge a credit word, and
+/// the replay feeds it. A writer outside the graph could add frames the bag
+/// counts as published, so the edge's conservation stands down by name, ahead
+/// of the bag's missing record-health stamp; `p1` stands down as the edge's
+/// held producer.
+#[test]
+#[serial]
+fn a_split_block_edge_on_a_listed_topic_stands_its_conservation_down() {
+    let rec = record_reference_impl(
+        &fk_listed_yaml(""),
+        fk_listed_factories,
+        &[],
+        &sb_deltas(),
+        16,
+        true,
+    );
+    let labels: Vec<ProducerLabel<'static>> = rec.messages[FK_LT_TOPIC]
+        .iter()
+        .enumerate()
+        .map(|(i, _)| {
+            (
+                FK_LT_TOPIC,
+                cerulion_bag::ProducerAttribution::FrameLabel {
+                    frame_index: i as u64,
+                },
+                real_publisher_id(&rec, "p1", "bus"),
+            )
+        })
+        .collect();
+    let publishers = publishers_table(&rec, &[("p1", "bus")]);
+    let dir = tempfile::tempdir().unwrap();
+    let bag = dir.path().join("fk_listed_split.mcap");
+    fk_bag(
+        &rec,
+        &bag,
+        |id| u32::from(id == "sink"),
+        2,
+        Some(publishers),
+        &labels,
+    );
+    let outcome = replay(&bag, fk_listed_factories, None, None).expect("the split bag replays");
+    assert_eq!(resim_exit(&outcome, true), 0, "{:?}", outcome.violations);
+    assert_eq!(
+        sp_notes(&outcome),
+        vec![
+            (
+                0,
+                replay_engine::RederivationNoteKind::StandDown,
+                "p1",
+                Some("block_gated")
+            ),
+            (
+                1,
+                replay_engine::RederivationNoteKind::BlockEventNotReproduced,
+                "sink",
+                None
+            ),
+            (
+                1,
+                replay_engine::RederivationNoteKind::StandDown,
+                FK_LT_TOPIC,
+                Some("outside_writer_counted")
+            ),
+        ]
+    );
+    assert_eq!(
+        sp_note_detail(&outcome, FK_LT_TOPIC, "outside_writer_counted"),
+        format!(
+            "{}the graph lists '/lt/bus' in `multi_publisher_topics`, so a writer outside the \
+             graph adds frames the bag records and the edge's credit word never counted",
+            sp_no_claim(FK_LT_TOPIC)
+        )
+    );
+}
+
+/// The split fixture as a LOCKSTEP bag whose manifests put the sink on rank 1:
+/// a lockstep bag replays as one whole-graph pass, which splits nothing, so no
+/// edge is fed from the bag and nothing is re-derived, as before.
+#[test]
+#[serial]
+fn a_lockstep_bag_whose_manifests_split_a_creditable_block_edge_replays_as_one_pass() {
+    let rec = sp_reference();
+    let dir = tempfile::tempdir().unwrap();
+    let bag = dir.path().join("sp_lockstep.mcap");
+    write_multi_rank_bag_impl(
+        &rec,
+        |id| u32::from(sp_sink_alone(id)),
+        2,
+        MpLayout::PerStepBatches,
+        &bag,
+        |_| {},
+        None,
+        Some(pre_stamp_recorder_json(
+            replay_engine::CoordinationMode::Lockstep,
+        )),
+        None,
+        &[],
+        ProducerAttributionFixture {
+            publishers: None,
+            labels: &[],
+        },
+        None,
+        &[],
+    );
+    let outcome = replay(&bag, sp_factories, None, None).expect("a lockstep bag replays");
+    assert_eq!(resim_exit(&outcome, true), 0, "{:?}", outcome.violations);
+    assert_eq!((outcome.topics_checked, outcome.topics_passed), (2, 2));
+    assert!(
+        sp_notes(&outcome).is_empty(),
+        "nothing is re-derived: {:?}",
+        outcome.rederivation_notes
+    );
+}
+
+/// The non-trigger `block` reader of a FIFO relay ([`nt_yaml`], the reader a
+/// 10 ms `period_ms` node), the reader alone on rank 1. The relay stands down
+/// as the edge's held producer, the reader is judged on its Period rule, and
+/// the edge's conservation is judged counting every pop of the reader's input
+/// (a non-trigger input is read only by the body): ten frames published, nine
+/// drained (one at step 1, two at each of steps 3, 5, 7 and 9), one
+/// outstanding against a depth of 2, so no note.
+#[test]
+#[serial]
+fn a_period_consumer_of_a_split_block_edge_is_judged_with_its_conservation() {
+    let yaml = nt_yaml(
+        "relay",
+        "relay_node",
+        "    inputs:\n      - name: inp\n        source: src/out\n",
+    );
+    let make = || {
+        factories(vec![
+            ("reader", Box::new(PacedBlockReaderNodeEntry::new())),
+            ("src", Box::new(SourceNodeEntry::new())),
+            ("relay", Box::new(RelayNodeEntry::new())),
+        ])
+    };
+    let rec = record_uniform_with_read_log(&yaml, make, &[], NT_STEPS);
+    assert_eq!(bh_fire_steps(&rec, "reader"), vec![1, 3, 5, 7, 9]);
+    assert_eq!(
+        nt_reader_served(&rec),
+        vec![(1, 0), (3, 2), (5, 4), (7, 6), (9, 8)]
+    );
+    assert_eq!(
+        bh_xs(&rec, "/nt/relay/out"),
+        (1..=10).map(f64::from).collect::<Vec<_>>()
+    );
+    let dir = tempfile::tempdir().unwrap();
+    let bag = dir.path().join("nt_split.mcap");
+    ri_two_rank_bag_labelled(&rec, &bag, |id| id == "reader", false);
+    let outcome = bh_replay_stamped(&bag, make, bh_clean_stamp(&rec));
+    assert_clean_verdict(&outcome, "a Period consumer of a split block edge");
+    assert_eq!(
+        sp_notes(&outcome),
+        vec![
+            (
+                0,
+                replay_engine::RederivationNoteKind::StandDown,
+                "relay",
+                Some("block_gated")
+            ),
+            (
+                1,
+                replay_engine::RederivationNoteKind::BlockEventNotReproduced,
+                "reader",
+                None
+            ),
+        ]
+    );
+
+    // RAGGED HEAD: the reader's rank begins at step 1, as a worker that
+    // joined late leaves it (the reader neither fires nor reads at step 0, so
+    // only that rank's step 0 boundary is gone). What was published and
+    // drained before a rank's first step is not in the bag, so the edge's
+    // conservation stands down by name, the producer's rank or the
+    // consumer's alike.
+    let ragged = dir.path().join("nt_split_ragged_head.mcap");
+    ri_ranked_bag_cut(
+        &rec,
+        &ragged,
+        |id: &str| u32::from(id == "reader"),
+        2,
+        &[],
+        ri_free_run_recorder_json(),
+        |per_rank| per_rank[1].retain(|r| r.step >= 1),
+        None,
+    );
+    let late = bh_replay_stamped(&ragged, make, bh_clean_stamp(&rec));
+    assert_clean_verdict(&late, "the reader's rank begins at step 1");
+    assert_eq!(
+        sp_notes(&late),
+        vec![
+            (
+                0,
+                replay_engine::RederivationNoteKind::StandDown,
+                "relay",
+                Some("block_gated")
+            ),
+            (
+                1,
+                replay_engine::RederivationNoteKind::BlockEventNotReproduced,
+                "reader",
+                None
+            ),
+            (
+                1,
+                replay_engine::RederivationNoteKind::StandDown,
+                "/nt/relay/out",
+                Some("credit_unknown_at_anchor")
+            ),
+        ]
+    );
+    assert_eq!(
+        sp_note_detail(&late, "/nt/relay/out", "credit_unknown_at_anchor"),
+        "the rank-local re-derivation verifier makes NO credit-conservation claim about \
+         '/nt/relay/out' -> reader.inp: rank 1, which consumes '/nt/relay/out', begins at step \
+         1, past step 0, and the bag records no edge's outstanding count there"
+    );
+}
+
+/// Two fed `--verify` replays of the split fixture's bag write the same
+/// `--report` bytes and the same `--record-out` messages (topic, sequence,
+/// timestamps and payload, in order), each from a clean verdict. One output
+/// path for both runs, so the report's `record_out` names the same file.
+#[test]
+#[serial]
+fn a_split_block_edge_replays_byte_identically_twice() {
+    let rec = sp_reference();
+    let dir = tempfile::tempdir().unwrap();
+    let bag = dir.path().join("sp_split_det.mcap");
+    ri_two_rank_bag_labelled(&rec, &bag, sp_sink_alone, false);
+    let out = dir.path().join("sp_split_det_out.mcap");
+    let mut runs: Vec<(Vec<u8>, DrvBagMessages)> = Vec::new();
+    for run in 1..=2 {
+        let report = dir.path().join(format!("sp_split_det_report_{run}.json"));
+        let (outcome, _) = ri_replay_stamped(
+            &bag,
+            sp_factories,
+            replay_engine::ReplayPurpose::Verify,
+            None,
+            None,
+            Some(report.clone()),
+            bh_clean_stamp(&rec),
+            Some(out.clone()),
+        );
+        assert_clean_verdict(&outcome.expect("the replay runs"), "determinism");
+        let messages = drv_record_out_messages(&out);
+        std::fs::remove_file(&out).expect("the output bag is removed before the next run");
+        runs.push((
+            std::fs::read(&report).expect("the report is written"),
+            messages,
+        ));
+    }
+    assert!(!runs[0].1.is_empty(), "PREMISE: the output holds frames");
+    assert!(
+        runs[0].0 == runs[1].0,
+        "two replays write the same report bytes"
+    );
+    assert!(runs[0].1 == runs[1].1, "and the same output messages");
+}
+
+/// [`SlowBlockSinkNode`] that counts the block events of its input and
+/// publishes the count beside each frame it read (`y`). Its handler runs
+/// after the tick, so a fire publishes the count before that fire's event.
+#[cerulion_node(throttle_ms = 50)]
+#[derive(Default)]
+struct BlockEventCountSinkNode {
+    #[input(trigger, backpressure = block, depth = 2)]
+    inp: Vector3,
+    #[output]
+    out: Vector3,
+    events: f64,
+}
+
+#[cerulion_node_impl]
+impl BlockEventCountSinkNode {
+    fn tick(&mut self) -> Result<(), NodeError> {
+        self.out.x = self.inp.x;
+        self.out.y = self.events;
+        Ok(())
+    }
+
+    #[on_event(input = "inp")]
+    fn on_backpressure(&mut self, _e: BackpressureEvent) {
+        self.events += 1.0;
+    }
+}
+
+/// The block-held graph with [`BlockEventCountSinkNode`] as its sink.
+fn bh_event_factories() -> IndexMap<String, Box<dyn NodeEntry>> {
+    factories(vec![
+        ("src", Box::new(SourceNodeEntry::new())),
+        ("relay", Box::new(RelayNodeEntry::new())),
+        ("sink", Box::new(BlockEventCountSinkNodeEntry::new())),
+    ])
+}
+
+/// A split `block` consumer that reads its input's block events. Recorded in
+/// one process, the sink's slot reads its depth (2) at its step 10 drain,
+/// which raises the one block event of the run (the slot never reads below
+/// its depth again, so the latch never rearms), and the handler counts it
+/// after that fire: the sink publishes `y` 0, 0, 1, 1 and 1. Split, the replay
+/// delivers no block event, so the sink publishes `y` 0 throughout and the
+/// verdict is a difference at its frame 2 (exit 1), with the block-event note
+/// and its line on the fail path's verdict.
+#[test]
+#[serial]
+#[tracing_test::traced_test]
+fn a_split_block_consumer_that_reads_its_block_events_differs_with_the_note() {
+    let rec = record_uniform_with_read_log(
+        &bh_yaml("block_event_count_sink_node", ""),
+        bh_event_factories,
+        &[],
+        BH_STEPS,
+    );
+    let ys: Vec<f64> = rec.messages[BH_SINK_TOPIC]
+        .iter()
+        .map(|f| frame_y(f))
+        .collect();
+    assert_eq!(ys, vec![0.0, 0.0, 1.0, 1.0, 1.0], "one live block event");
+    let dir = tempfile::tempdir().unwrap();
+    let bag = dir.path().join("bh_split_events.mcap");
+    ri_two_rank_bag_labelled(&rec, &bag, |id| id == "sink", false);
+    let outcome = bh_replay_stamped(&bag, bh_event_factories, bh_clean_stamp(&rec));
+    assert_eq!(
+        bh_violations(&outcome),
+        vec![
+            "/bh/sink/out: frame 2 on '/bh/sink/out' differs at y: recorded 1.0, replayed 0.0 \
+             (recorded 64 B, replayed 64 B)"
+        ]
+    );
+    assert!(
+        outcome.trace_divergence.is_none(),
+        "{:?}",
+        outcome.trace_divergence
+    );
+    assert_eq!(resim_exit(&outcome, true), 1);
+    assert_eq!(
+        sp_notes(&outcome),
+        vec![
+            (
+                0,
+                replay_engine::RederivationNoteKind::StandDown,
+                "relay",
+                Some("block_gated")
+            ),
+            (
+                1,
+                replay_engine::RederivationNoteKind::BlockEventNotReproduced,
+                "sink",
+                None
+            ),
+        ]
+    );
+    assert!(logs_contain(
+        "replay: the bag does not record when this split `block` input's block events fired, so \
+         the replay delivers none to its node; if the node reads `BackpressureEvent`s on this \
+         input, a difference in its outputs or state can come from one the live run delivered"
+    ));
+    let verdict = replay_engine::render_verdict(&outcome, &bag);
+    assert_eq!(verdict.matches("NOTE: block input").count(), 1, "{verdict}");
+    assert!(
+        verdict.contains(
+            "NOTE: block input 'sink.inp' reads '/bh/relay/out' from rank 0; the bag does not \
+             record when that input's block events fired, so the replay delivers none to node \
+             'sink', and if the node reads `BackpressureEvent`s on this input a difference in its \
+             outputs or state can come from one the live run delivered.\n"
+        ),
+        "{verdict}"
+    );
+}
+
+/// The split fixture with the edge reversed across ranks: `src` alone on rank
+/// 1 and `sink` on rank 0, so the consumer's pass runs first. The verdict is
+/// the forward split's: every frame and read reproduced (the read log clean
+/// on the one edge, both topics passed), `src` stood down on its rank, no
+/// conservation note, and the block-event note naming rank 1 as the
+/// producer's. The twin shows the edge is judged on rank 0, not skipped: the
+/// same split with the consumer's rank ending after step 4, as in
+/// [`a_split_block_edge_whose_consumer_rank_ends_early_reports_one_over_run`],
+/// reports that arm's over-run (seven frames published, three drained, four
+/// outstanding against a depth of 3).
+#[test]
+#[serial]
+fn a_split_block_edge_with_its_consumer_on_rank_0_verifies() {
+    let rec = sp_reference();
+    let dir = tempfile::tempdir().unwrap();
+    let bag = dir.path().join("sp_split_reversed.mcap");
+    ri_two_rank_bag_labelled(&rec, &bag, |id| id == "src", false);
+    let outcome = bh_replay_stamped(&bag, sp_factories, bh_clean_stamp(&rec));
+    ri_assert_fed(&outcome);
+    assert_clean_verdict(&outcome, "the reversed split");
+    assert_eq!(resim_exit(&outcome, true), 0);
+    sp_assert_compared(&outcome, "the reversed split", 1, 2);
+    assert_eq!(
+        sp_notes(&outcome),
+        vec![
+            (
+                0,
+                replay_engine::RederivationNoteKind::BlockEventNotReproduced,
+                "sink",
+                None
+            ),
+            (
+                1,
+                replay_engine::RederivationNoteKind::StandDown,
+                "src",
+                Some("block_gated")
+            ),
+        ]
+    );
+    assert!(
+        outcome.rederivation_notes[0]
+            .detail
+            .starts_with("block input 'sink.inp' reads '/sp/src/out' from rank 1; "),
+        "{}",
+        outcome.rederivation_notes[0].detail
+    );
+
+    let mut rec = rec;
+    rec.messages
+        .get_mut(SP_SINK_TOPIC)
+        .expect("the sink's topic")
+        .truncate(3);
+    let short = dir.path().join("sp_split_reversed_short_consumer.mcap");
+    ri_ranked_bag_cut(
+        &rec,
+        &short,
+        |id: &str| u32::from(id == "src"),
+        2,
+        &[],
+        ri_free_run_recorder_json(),
+        |per_rank| per_rank[0].retain(|r| r.step <= 4),
+        None,
+    );
+    let twin = bh_replay_stamped(&short, sp_factories, bh_clean_stamp(&rec));
+    assert_eq!(resim_exit(&twin, true), 0, "{:?}", twin.violations);
+    assert_eq!(
+        sp_notes(&twin),
+        vec![
+            (
+                0,
+                replay_engine::RederivationNoteKind::BlockEventNotReproduced,
+                "sink",
+                None
+            ),
+            (
+                0,
+                replay_engine::RederivationNoteKind::Conservation,
+                SP_SRC_TOPIC,
+                None
+            ),
+            (
+                1,
+                replay_engine::RederivationNoteKind::StandDown,
+                "src",
+                Some("block_gated")
+            ),
+        ]
+    );
+    assert_eq!(
+        twin.rederivation_notes[1].detail,
+        "block credit conservation broken on '/sp/src/out' -> sink.inp: outstanding 4 exceeds \
+         depth 3 (published 7, drained 3) (report-only \u{2014} never a replay verdict)"
+    );
+}
+
+/// A 10 ms source: it first fires at step 1 (10 ms) and then at every second
+/// step, writing its fire count, so its rank records nothing at step 0 but
+/// its boundary.
+#[cerulion_node(period_ms = 10)]
+#[derive(Default)]
+struct PacedSourceNode {
+    #[output]
+    out: Vector3,
+    counter: f64,
+}
+
+#[cerulion_node_impl]
+impl PacedSourceNode {
+    fn tick(&mut self) -> Result<(), NodeError> {
+        self.counter += 1.0;
+        self.out.x = self.counter;
+        Ok(())
+    }
+}
+
+/// The steps the paced fixture runs.
+const PACED_SPLIT_STEPS: usize = 8;
+
+/// [`PacedSourceNode`] -> the split fixture's sink, `block` and `depth: 3` on
+/// its input from the graph.
+fn paced_split_yaml() -> &'static str {
+    "name: pkgraph\nprefix: pk\nnodes:\n\
+     \x20 - id: src\n    type: paced_source_node\n    outputs:\n      - name: out\n        schema: geometry_msgs/Vector3\n\
+     \x20 - id: sink\n    type: paced_block_sink_node\n    inputs:\n      - name: inp\n        source: src/out\n        backpressure: block\n        depth: 3\n    outputs:\n      - name: out\n        schema: geometry_msgs/Vector3\n"
+}
+
+fn paced_split_factories() -> IndexMap<String, Box<dyn NodeEntry>> {
+    factories(vec![
+        ("src", Box::new(PacedSourceNodeEntry::new())),
+        ("sink", Box::new(PacedBlockSinkNodeEntry::new())),
+    ])
+}
+
+/// The producer's rank beginning late, which only a producer past rank 0 can
+/// show: the paced fixture with `src` alone on rank 1 and `sink` on rank 0.
+/// The hand oracle at the reference run's 5 ms step: `src` fires at steps 1,
+/// 3, 5 and 7 (`x` 1 to 4) and nothing at step 0; the sink, its throttle open
+/// at each of those steps, drains each frame the step it arrives (`x` 1 to 4).
+/// So rank 1's step 0 holds only its boundary, and cutting it is a rank that
+/// joined at step 1 with nothing lost. Whole, every frame and read
+/// reproduces (the read log clean on the one edge, both topics passed) with
+/// no conservation note. Cut, the same holds, and the edge stands down
+/// because the producer's rank begins past step 0. The twin shows the whole
+/// edge is judged, not skipped: with the consumer's rank ending after step 0,
+/// before the sink's first drain, all four frames are outstanding against a
+/// depth of 3, an over-run of one.
+#[test]
+#[serial]
+fn a_split_block_edge_whose_producer_rank_begins_late_stands_its_conservation_down() {
+    let rec = record_uniform_with_read_log(
+        paced_split_yaml(),
+        paced_split_factories,
+        &[],
+        PACED_SPLIT_STEPS,
+    );
+    assert_eq!(bh_fire_steps(&rec, "src"), vec![1, 3, 5, 7]);
+    assert_eq!(bh_xs(&rec, "/pk/src/out"), vec![1.0, 2.0, 3.0, 4.0]);
+    assert_eq!(bh_fire_steps(&rec, "sink"), vec![1, 3, 5, 7]);
+    assert_eq!(bh_xs(&rec, "/pk/sink/out"), vec![1.0, 2.0, 3.0, 4.0]);
+    let dir = tempfile::tempdir().unwrap();
+    let block_event = (
+        0,
+        replay_engine::RederivationNoteKind::BlockEventNotReproduced,
+        "sink",
+        None,
+    );
+    let src_gated = (
+        1,
+        replay_engine::RederivationNoteKind::StandDown,
+        "src",
+        Some("block_gated"),
+    );
+
+    let whole = dir.path().join("pk_split_reversed.mcap");
+    ri_two_rank_bag_labelled(&rec, &whole, |id| id == "src", false);
+    let judged = bh_replay_stamped(&whole, paced_split_factories, bh_clean_stamp(&rec));
+    assert_clean_verdict(&judged, "the producer's rank whole");
+    sp_assert_compared(&judged, "the producer's rank whole", 1, 2);
+    assert_eq!(sp_notes(&judged), vec![block_event, src_gated]);
+
+    let late = dir.path().join("pk_split_producer_late.mcap");
+    ri_ranked_bag_cut(
+        &rec,
+        &late,
+        |id: &str| u32::from(id == "src"),
+        2,
+        &[],
+        ri_free_run_recorder_json(),
+        |per_rank| per_rank[1].retain(|r| r.step >= 1),
+        None,
+    );
+    let outcome = bh_replay_stamped(&late, paced_split_factories, bh_clean_stamp(&rec));
+    assert_clean_verdict(&outcome, "the producer's rank begins at step 1");
+    sp_assert_compared(&outcome, "the producer's rank begins at step 1", 1, 2);
+    assert_eq!(
+        sp_notes(&outcome),
+        vec![
+            block_event,
+            (
+                0,
+                replay_engine::RederivationNoteKind::StandDown,
+                "/pk/src/out",
+                Some("credit_unknown_at_anchor")
+            ),
+            src_gated,
+        ]
+    );
+    assert_eq!(
+        sp_note_detail(&outcome, "/pk/src/out", "credit_unknown_at_anchor"),
+        "the rank-local re-derivation verifier makes NO credit-conservation claim about \
+         '/pk/src/out' -> sink.inp: rank 1, which produces '/pk/src/out', begins at step 1, \
+         past step 0, and the bag records no edge's outstanding count there"
+    );
+
+    let mut rec = rec;
+    rec.messages
+        .get_mut("/pk/sink/out")
+        .expect("the sink's topic")
+        .clear();
+    let short = dir.path().join("pk_split_reversed_short_consumer.mcap");
+    ri_ranked_bag_cut(
+        &rec,
+        &short,
+        |id: &str| u32::from(id == "src"),
+        2,
+        &[],
+        ri_free_run_recorder_json(),
+        |per_rank| per_rank[0].retain(|r| r.step == 0),
+        None,
+    );
+    let twin = bh_replay_stamped(&short, paced_split_factories, bh_clean_stamp(&rec));
+    assert_eq!(resim_exit(&twin, true), 0, "{:?}", twin.violations);
+    assert_eq!(
+        sp_notes(&twin),
+        vec![
+            block_event,
+            (
+                0,
+                replay_engine::RederivationNoteKind::Conservation,
+                "/pk/src/out",
+                None
+            ),
+            src_gated,
+        ]
+    );
+    assert_eq!(
+        twin.rederivation_notes[1].detail,
+        "block credit conservation broken on '/pk/src/out' -> sink.inp: outstanding 4 exceeds \
+         depth 3 (published 4, drained 0) (report-only \u{2014} never a replay verdict)"
+    );
+}
+
+/// The split fixture recorded with a checkpoint due at step 4: the recorder
+/// reopens every read stage's writer runs after step 4 and flags the step 5
+/// boundary, so the sink, which names its writer at its first read (step 0),
+/// names it again at its first read after the head, its fire at step 6 (its
+/// throttle shut at step 5). The recording and the consumer's rank of the
+/// split bag carry the flag, and the window head changes no fire and no frame
+/// (the premise is the split fixture's). Split as in
+/// [`a_crafted_cross_rank_block_edge_verifies`], a fed `--verify` replay
+/// reproduces every frame of both topics and every recorded read across the
+/// head: exit 0, and the read log clean on the one edge with nothing
+/// quarantined.
+#[test]
+#[serial]
+fn a_split_block_edge_fed_across_a_reopened_window_head_verifies() {
+    let rec = record_uniform_with_read_log_at(sp_yaml(), sp_factories, &[], SP_STEPS, &[4]);
+    assert_eq!(bh_fire_steps(&rec, "src"), (0..=8).collect::<Vec<u64>>());
+    assert_eq!(
+        bh_xs(&rec, SP_SRC_TOPIC),
+        vec![1.0, 2.0, 4.0, 5.0, 7.0, 8.0, 9.0]
+    );
+    assert_eq!(bh_fire_steps(&rec, "sink"), vec![0, 2, 4, 6, 8]);
+    assert_eq!(bh_xs(&rec, SP_SINK_TOPIC), vec![1.0, 2.0, 4.0, 5.0, 7.0]);
+    let flagged = |records: &[TraceRingRecord]| -> Vec<u64> {
+        records
+            .iter()
+            .filter(|r| {
+                r.record_type == RECORD_TYPE_STEP_BOUNDARY
+                    && r.global_level == STEP_BOUNDARY_FLAG_RUNS_REOPENED
+            })
+            .map(|r| r.step)
+            .collect()
+    };
+    assert_eq!(flagged(&rec.trace), vec![5], "the recording's flag");
+    let mut named: Vec<u64> = ri_node_reads(&rec, "sink")
+        .into_iter()
+        .filter(|r| r.1 == cerulion_core::trace_ring::READ_OUTCOME_PRODUCER)
+        .map(|r| r.0)
+        .collect();
+    named.dedup();
+    assert_eq!(named, vec![0, 6], "the steps the sink names its writer at");
+    let dir = tempfile::tempdir().unwrap();
+    let bag = dir.path().join("sp_split_window_head.mcap");
+    ri_ranked_bag_cut(
+        &rec,
+        &bag,
+        |id: &str| u32::from(sp_sink_alone(id)),
+        2,
+        &[],
+        ri_free_run_recorder_json(),
+        |per_rank| assert_eq!(flagged(&per_rank[1]), vec![5], "the consumer's rank's flag"),
+        None,
+    );
+    let outcome = bh_replay_stamped(&bag, sp_factories, bh_clean_stamp(&rec));
+    ri_assert_fed(&outcome);
+    assert_clean_verdict(&outcome, "a split edge across a reopened window head");
+    assert_eq!(resim_exit(&outcome, true), 0);
+    sp_assert_compared(&outcome, "a split edge across a reopened window head", 1, 2);
+    assert_eq!(
+        sp_notes(&outcome),
+        vec![
+            (
+                0,
+                replay_engine::RederivationNoteKind::StandDown,
+                "src",
+                Some("block_gated")
+            ),
+            (
+                1,
+                replay_engine::RederivationNoteKind::BlockEventNotReproduced,
+                "sink",
+                None
+            ),
+        ]
+    );
+}
+
+/// The block-held graph's relay as a build that fires at most once per 10
+/// ms, so it skips fires the plain relay owes: [`bh_yaml`]'s relay recorded
+/// with this build, replayed with [`RelayNode`].
+#[cerulion_node(throttle_ms = 10)]
+#[derive(Default)]
+struct HalfRateRelayNode {
+    #[input(trigger)]
+    inp: Vector3,
+    #[output]
+    out: Vector3,
+}
+
+#[cerulion_node_impl]
+impl HalfRateRelayNode {
+    fn tick(&mut self) -> Result<(), NodeError> {
+        self.out.x = self.inp.x;
+        Ok(())
+    }
+}
+
+/// The cost of standing a held producer down. The block-held graph recorded
+/// with [`HalfRateRelayNode`] as its relay, replayed with the plain relay,
+/// which owes a fire for every frame. The hand oracle at the reference run's
+/// 5 ms step (step `k` at `(k + 1) * 5` ms): the relay fires at step 0 (`x`
+/// 1, which the sink drains at once); at step 1 it pops `src`'s second frame
+/// and its throttle defers the fire, while the sink's slot holds nothing (its
+/// one frame drained at step 0), so no hold explains it; at steps 2 and 4 it
+/// fires the frame it froze and its refill pops the next, which the throttle
+/// freezes; from step 6 the slot holds two frames and holds it, until the
+/// sink's step 10 drain lets it fire at step 11.
+///
+/// In one rank the plain relay is judged, and the step 1 pop it left unfired
+/// with nothing to defer it is the finding (exit 6). Split from its consumer
+/// the same changed build replays clean (exit 0), for two causes: the relay
+/// stands down (`block_gated`), and the FIFO carry walk takes a node held
+/// across ranks as deferrable at every step, so even a judged relay would
+/// carry the step 1 pop with no finding. The note list below catches a change
+/// that starts judging a held producer on its own rule (its `block_gated`
+/// note goes), and the exit catches one that also judges the step 1 pop
+/// strictly (exit 6).
+#[test]
+#[serial]
+fn a_held_producer_split_from_its_consumer_is_not_judged_on_its_own_rule() {
+    let half_rate = || {
+        factories(vec![
+            ("src", Box::new(SourceNodeEntry::new())),
+            ("relay", Box::new(HalfRateRelayNodeEntry::new())),
+            (
+                "sink",
+                Box::new(SlowBlockSinkNodeEntry::with_state(SlowBlockSinkNode {
+                    stop_at: None,
+                    ..Default::default()
+                })),
+            ),
+        ])
+    };
+    let rec = record_uniform_with_read_log(
+        &bh_yaml("slow_block_sink_node", ""),
+        half_rate,
+        &[],
+        BH_STEPS,
+    );
+    let (fires, pops) = bh_relay_trace(&rec);
+    assert_eq!(fires[..4], [0, 2, 4, 11], "the relay's first fires");
+    assert_eq!(
+        pops[..4],
+        [(0, 0), (1, 1), (2, 2), (4, 3)],
+        "step 1 pops sequence 1 and fires nothing"
+    );
+    assert_eq!(bh_fire_steps(&rec, "sink")[..2], [0, 10]);
+    let dir = tempfile::tempdir().unwrap();
+
+    let one = dir.path().join("bh_half_rate_one_rank.mcap");
+    ri_bag_labelled(&rec, &one, ri_free_run_recorder_json(), false);
+    let judged = bh_replay_stamped(&one, bh_held_factories, bh_clean_stamp(&rec));
+    assert_eq!(
+        judged.trace_divergence.as_ref().map(|d| d.detail.as_str()),
+        Some(
+            "fire-schedule divergence: rank 0 \u{2014} fire-schedule divergence: node 'relay' \
+             step 1 FIFO pop count \u{2014} re-derived 1 fire(s), recorded 0 fire(s)"
+        )
+    );
+    assert_eq!(resim_exit(&judged, true), 6);
+
+    let split = dir.path().join("bh_half_rate_split.mcap");
+    ri_two_rank_bag_labelled(&rec, &split, |id| id == "sink", false);
+    let outcome = bh_replay_stamped(&split, bh_held_factories, bh_clean_stamp(&rec));
+    assert_clean_verdict(&outcome, "the held relay split from its consumer");
+    assert_eq!(resim_exit(&outcome, true), 0);
+    assert_eq!(
+        sp_notes(&outcome),
+        vec![
+            (
+                0,
+                replay_engine::RederivationNoteKind::StandDown,
+                "relay",
+                Some("block_gated")
+            ),
+            (
+                1,
+                replay_engine::RederivationNoteKind::BlockEventNotReproduced,
+                "sink",
+                None
+            ),
+        ]
+    );
+}
+
+/// The split fixture under a `--duration` bound of five steps (0 to 4): the
+/// bound cuts the sink's drains short and leaves the bag's publish count
+/// whole, so the edge's conservation stands down with a note that carries no
+/// code. The truncation itself is a data violation, as every `--duration`
+/// truncation is: four of `src`'s seven frames and three of the sink's five.
+/// With no record-health stamp the edge's own cause stands it down first, and
+/// the bound adds no second note.
+#[test]
+#[serial]
+fn a_split_block_edge_under_a_duration_bound_makes_no_conservation_claim() {
+    let rec = sp_reference();
+    let dir = tempfile::tempdir().unwrap();
+    let bag = dir.path().join("sp_split_bounded.mcap");
+    ri_two_rank_bag_labelled(&rec, &bag, sp_sink_alone, false);
+    let bounded = |stamp| {
+        ri_replay_stamped(
+            &bag,
+            sp_factories,
+            replay_engine::ReplayPurpose::Verify,
+            Some(duration_for_steps(5)),
+            None,
+            None,
+            stamp,
+            None,
+        )
+        .0
+        .expect("the bounded replay runs")
+    };
+    let stamped = bounded(bh_clean_stamp(&rec));
+    // `src` writes at steps 0, 1, 3, 4, 6, 7 and 8, and the sink fires at
+    // steps 0, 2, 4, 6 and 8; the bound admits steps 0 to 4, where `src`
+    // writes four frames and the sink three. A bounded replay reports the
+    // frames it did not reach as missing, as every `--duration` replay does:
+    // 7 recorded against 4 replayed, and 5 against 3.
+    assert_eq!(
+        bh_violations(&stamped),
+        vec![
+            "/sp/src/out: recorded 7 frame(s), replay produced 4 on '/sp/src/out'",
+            "/sp/sink/out: recorded 5 frame(s), replay produced 3 on '/sp/sink/out'",
+        ]
+    );
+    assert!(
+        stamped.trace_divergence.is_none(),
+        "{:?}",
+        stamped.trace_divergence
+    );
+    assert_eq!(resim_exit(&stamped, true), 1, "a data violation");
+    assert_eq!(
+        sp_notes(&stamped),
+        vec![
+            (
+                0,
+                replay_engine::RederivationNoteKind::StandDown,
+                "src",
+                Some("block_gated")
+            ),
+            (
+                1,
+                replay_engine::RederivationNoteKind::BlockEventNotReproduced,
+                "sink",
+                None
+            ),
+            (
+                1,
+                replay_engine::RederivationNoteKind::StandDown,
+                SP_SRC_TOPIC,
+                None
+            ),
+        ]
+    );
+    assert_eq!(
+        stamped
+            .rederivation_notes
+            .iter()
+            .find(|n| n.subject == SP_SRC_TOPIC)
+            .map(|n| n.detail.as_str()),
+        Some(
+            "the rank-local re-derivation verifier makes NO credit-conservation claim about \
+             '/sp/src/out' -> sink.inp: the `--duration` bound stopped this pass short, so the \
+             drains it observed cover part of the recording while the publish count it would \
+             compare them against covers all of it"
+        )
+    );
+    let unstamped = bounded(RecordHealthReport::Absent);
+    assert_eq!(
+        sp_notes(&unstamped),
+        vec![
+            (
+                0,
+                replay_engine::RederivationNoteKind::StandDown,
+                "src",
+                Some("block_gated")
+            ),
+            (
+                1,
+                replay_engine::RederivationNoteKind::BlockEventNotReproduced,
+                "sink",
+                None
+            ),
+            (
+                1,
+                replay_engine::RederivationNoteKind::StandDown,
+                SP_SRC_TOPIC,
+                Some("frames_lost_at_record")
+            ),
+        ]
+    );
+}
+
+// ---------------------------------------------------------------------------
+// Split `block` edges no credit word can count
+// ---------------------------------------------------------------------------
+//
+// A `block` edge split across ranks is counted live by one cross-process
+// credit word, which `cerulion graph run` mints only for a topic with ONE
+// in-graph producer and accepts only on an input with no `block_timeout_ms`.
+// The arms below split a `block` edge that falls outside that rule (the shared
+// bus, which `left` and `right` both write, and `far.gate` with
+// `block_timeout_ms`), replay the two-writer shape from a lockstep bag, or
+// embed a `depth: 65` the whole graph does not validate. Each bag comes from a
+// consistent reference run of the same graph in ONE process, so frames, fires
+// and reads agree; the rank split is what is crafted, plus, for the `depth: 65`
+// arms, one key of the graph the bag embeds.
+
+/// [`sb_yaml`] with its one `from` replaced by `to`.
+fn sb_yaml_edit(from: &str, to: &str) -> String {
+    let base = sb_yaml();
+    assert_eq!(
+        base.matches(from).count(),
+        1,
+        "the fixture graph carries {from:?} exactly once"
+    );
+    base.replacen(from, to, 1)
+}
+
+/// The shared-bus graph with `backpressure: block` on `far.bus`: a `block`
+/// edge on the topic both `left` and `right` write, set by the graph.
+fn sb_bus_block_yaml() -> String {
+    sb_yaml_edit(
+        "        source: /sb/shared_bus\n      - name: gate\n",
+        "        source: /sb/shared_bus\n        backpressure: block\n      - name: gate\n",
+    )
+}
+
+/// The shared-bus graph with `key` added to `far.gate`, the `block` input
+/// `gate_src` alone writes.
+fn sb_gate_key_yaml(key: &str) -> String {
+    sb_yaml_edit(
+        "        source: gate_src/bus\n",
+        &format!("        source: gate_src/bus\n        {key}\n"),
+    )
+}
+
+/// [`SharedBusFarNode`] whose trigger port DECLARES `block`, so the `block`
+/// edge on the shared bus comes from the node and not from a graph key.
+#[cerulion_node]
+#[derive(Default)]
+struct SharedBusBlockFarNode {
+    #[input(trigger, backpressure = block)]
+    bus: Vector3,
+    #[input(backpressure = block)]
+    gate: Vector3,
+    #[output]
+    out: Vector3,
+}
+
+#[cerulion_node_impl]
+impl SharedBusBlockFarNode {
+    fn tick(&mut self) -> Result<(), NodeError> {
+        self.out.x = self.bus.x;
+        self.out.y = self.gate.x;
+        Ok(())
+    }
+}
+
+/// [`sb_factories`] with [`SharedBusBlockFarNode`] in `far`'s place.
+fn sb_block_far_factories() -> IndexMap<String, Box<dyn NodeEntry>> {
+    factories(vec![
+        ("left", Box::new(SharedBusLeftNodeEntry::new())),
+        ("right", Box::new(SharedBusRightNodeEntry::new())),
+        ("local", Box::new(RelayNodeEntry::new())),
+        ("gate_src", Box::new(SharedBusLeftNodeEntry::new())),
+        ("far", Box::new(SharedBusBlockFarNodeEntry::new())),
+    ])
+}
+
+/// `far` alone on rank 1: its `gate` input reads `gate_src` across ranks.
+fn sb_far_alone_rank_of(id: &str) -> u32 {
+    u32::from(id == "far")
+}
+
+/// The partial `--report` an aborted run writes, as `(failed_at_rank, the
+/// ranks it executed)`. The report leaves `rank_execution` out when no rank
+/// ran, which reads as no ranks here.
+fn sb_partial_report(path: &std::path::Path) -> (serde_json::Value, Vec<u64>) {
+    let json: serde_json::Value = serde_json::from_slice(
+        &std::fs::read(path).expect("the aborted run wrote its partial report"),
+    )
+    .expect("the partial report is JSON");
+    let ranks = json["rank_execution"]
+        .as_array()
+        .map(|entries| {
+            entries
+                .iter()
+                .map(|r| r["rank"].as_u64().expect("each entry names its rank"))
+                .collect()
+        })
+        .unwrap_or_default();
+    (json["aborted"]["failed_at_rank"].clone(), ranks)
+}
+
+/// `far.bus` set to `block` by the embedded graph, with BOTH shared-bus
+/// writers on rank 0 and `far` on rank 1: refused by name before any pass
+/// (exit 2), so no rank runs and no report is written. Two replays render the
+/// same text.
+#[test]
+#[serial]
+fn a_split_block_edge_from_two_foreign_writers_is_refused_by_name_before_any_pass() {
+    let rec = record_reference_impl(
+        &sb_bus_block_yaml(),
+        sb_factories,
+        &[],
+        &sb_deltas(),
+        16,
+        true,
+    );
+    let dir = tempfile::tempdir().unwrap();
+    let bag = dir.path().join("sb_bus_block_two_foreign.mcap");
+    let mp = write_sb_bag(rec, &bag, sb_rank_of, 2);
+    assert_eq!(
+        mp.tables[1],
+        ["gate_src".to_string(), "far".to_string()],
+        "rank 1 holds the consumer and no writer of the bus"
+    );
+    let report = dir.path().join("report.json");
+    let mut texts = Vec::new();
+    for run in 1..=2 {
+        let err = replay(&bag, sb_factories, None, Some(report.clone()))
+            .expect_err("the split two-writer `block` edge is refused");
+        assert!(
+            matches!(err, ReplayError::SplitBlockEdgeUncreditable { .. }),
+            "run {run}: the split refusal, exit 2: {err:?}"
+        );
+        assert_eq!(err.exit_code(), 2, "run {run}");
+        assert!(
+            !report.exists(),
+            "run {run}: refused before any pass, so no rank ran and no report was written"
+        );
+        texts.push(err.to_string());
+    }
+    assert_eq!(
+        texts[0],
+        "block input 'far.bus' reads topic '/sb/shared_bus', which has 2 in-graph producers, \
+         and this bag's rank manifests put 'far' in rank 1, 'left' in rank 0 and 'right' in rank \
+         0. A `block` edge can cross ranks only on a topic with exactly one in-graph producer \
+         (its credit word counts one producer's outstanding frames), so this bag cannot be \
+         re-executed with `block` on that input. `block` comes from the graph this bag embeds \
+         (`backpressure: block` on 'far.bus'), so the bag was changed after it was recorded. \
+         Re-execute an unchanged copy of the bag, or record the run again."
+    );
+    assert_eq!(texts[0], texts[1], "two replays render the same refusal");
+}
+
+/// The shared bus with ONE writer in `far`'s rank and one in another,
+/// `block` declared by `far`'s node: refused by name before any pass (exit 2),
+/// naming the declaration. The same bag replayed with a build of `far` that
+/// declares `drop_oldest` on `bus` is not refused: the build's declaration
+/// decides.
+#[test]
+#[serial]
+fn a_split_block_edge_with_one_local_writer_is_refused_by_name_before_any_pass() {
+    let rec = record_reference_impl(
+        sb_yaml(),
+        sb_block_far_factories,
+        &[],
+        &sb_deltas(),
+        16,
+        true,
+    );
+    let dir = tempfile::tempdir().unwrap();
+    let bag = dir.path().join("sb_bus_block_mixed.mcap");
+    let mp = write_sb_bag(rec, &bag, sb_split_rank_of, 2);
+    assert_eq!(
+        mp.tables[1],
+        [
+            "right".to_string(),
+            "gate_src".to_string(),
+            "far".to_string()
+        ],
+        "rank 1 holds the consumer and one writer of the bus"
+    );
+    let report = dir.path().join("report.json");
+    let err = replay(&bag, sb_block_far_factories, None, Some(report.clone()))
+        .expect_err("the split two-writer `block` edge is refused");
+    assert!(
+        matches!(err, ReplayError::SplitBlockEdgeUncreditable { .. }),
+        "the split refusal, exit 2: {err:?}"
+    );
+    assert_eq!(err.exit_code(), 2);
+    assert_eq!(
+        err.to_string(),
+        "block input 'far.bus' reads topic '/sb/shared_bus', which has 2 in-graph producers, \
+         and this bag's rank manifests put 'far' in rank 1, 'left' in rank 0 and 'right' in rank \
+         1. A `block` edge can cross ranks only on a topic with exactly one in-graph producer \
+         (its credit word counts one producer's outstanding frames), so this bag cannot be \
+         re-executed with `block` on that input. `block` comes from the declaration of input \
+         'bus' on node 'far' in the build you replay. If 'far' did not declare `block` on 'bus' \
+         when the run was recorded, check out the recording-era node sources, build them and \
+         replay with that build; otherwise record the run again with every producer of \
+         '/sb/shared_bus' and 'far' in one process group."
+    );
+    assert!(
+        !report.exists(),
+        "refused before any pass, so no report was written"
+    );
+    let candidate = replay(&bag, sb_factories, None, None);
+    assert!(
+        candidate.is_ok(),
+        "a build of `far` that declares `drop_oldest` on `bus` splits no `block` edge: {:?}",
+        candidate.err()
+    );
+}
+
+/// `far.gate`, which `gate_src` alone writes, set `block_timeout_ms` by the
+/// embedded graph and split from `gate_src`: refused by name before any pass
+/// (exit 2), naming both ends' ranks.
+#[test]
+#[serial]
+fn a_split_block_edge_with_a_block_timeout_is_refused_by_name_before_any_pass() {
+    let rec = record_reference_impl(
+        &sb_gate_key_yaml("block_timeout_ms: 100"),
+        sb_factories,
+        &[],
+        &sb_deltas(),
+        16,
+        true,
+    );
+    let dir = tempfile::tempdir().unwrap();
+    let bag = dir.path().join("sb_gate_timeout_split.mcap");
+    let mp = write_sb_bag(rec, &bag, sb_far_alone_rank_of, 2);
+    assert_eq!(mp.tables[1], ["far".to_string()], "far alone on rank 1");
+    let report = dir.path().join("report.json");
+    let err = replay(&bag, sb_factories, None, Some(report.clone()))
+        .expect_err("the split edge with a timeout is refused");
+    let ReplayError::SplitBlockEdgeTimeout { edge } = &err else {
+        panic!("the split-timeout refusal, exit 2: {err:?}");
+    };
+    assert_eq!(
+        edge,
+        &cerulion_cli_engine::replay_rank::SplitEdgeTimeout {
+            topic: SB_GATE_TOPIC.to_string(),
+            consumer_node: "far".to_string(),
+            consumer_input: "gate".to_string(),
+            consumer_rank: 1,
+            producer: "gate_src".to_string(),
+            producer_rank: 0,
+        }
+    );
+    assert_eq!(err.exit_code(), 2);
+    assert_eq!(
+        err.to_string(),
+        "this bag's rank manifests split the `block` edge '/sb/gate_src/bus' -> 'far.gate' \
+         across ranks ('far' in rank 1, its producer 'gate_src' in rank 0), and the input sets \
+         `block_timeout_ms`. Across ranks the edge counts on a shared credit word, and a timeout \
+         release keeps that count exact only when the producer and the consumer fire one at a \
+         time on one thread, so `cerulion graph run` refuses `block_timeout_ms` on a split edge \
+         before any worker starts. `block_timeout_ms` comes from the graph this bag embeds, so \
+         the bag was changed after it was recorded. Re-execute an unchanged copy of the bag, or \
+         record the run again."
+    );
+    assert!(
+        !report.exists(),
+        "refused before any pass, so no report was written"
+    );
+}
+
+/// A two-rank bag whose embedded graph declares `depth: 65`, above the
+/// maximum of 64, on `far.gate`, an edge both of whose ends rank 1 holds. The
+/// whole graph does not validate, so the split check leaves it to the rank
+/// builds: rank 0 runs and rank 1's build refuses the depth, exit 5, after a
+/// partial report for rank 0. The reference run used the valid graph; only
+/// the embedded graph's key is changed.
+#[test]
+#[serial]
+fn a_several_rank_bag_whose_graph_declares_a_depth_above_64_exits_5_at_the_rank_build() {
+    let mut rec = sb_recording();
+    rec.graph_yaml = sb_gate_key_yaml("depth: 65");
+    let dir = tempfile::tempdir().unwrap();
+    let bag = dir.path().join("sb_gate_depth65.mcap");
+    write_sb_bag(rec, &bag, sb_rank_of, 2);
+    let report = dir.path().join("report.json");
+    let err =
+        replay(&bag, sb_factories, None, Some(report.clone())).expect_err("rank 1 cannot be built");
+    assert!(
+        matches!(err, ReplayError::Internal { .. }),
+        "the rank build's refusal, exit 5: {err:?}"
+    );
+    assert!(
+        err.to_string().starts_with(
+            "internal replay error: failed to build the replay graph runtime for rank 1: Graph \
+             validation error: input 'far.gate' on topic '/sb/gate_src/bus' declares depth = 65; \
+             the maximum queue depth is 64 "
+        ),
+        "{err}"
     );
     assert_eq!(err.exit_code(), 5);
-    // Ranks 0 and 1 COMPLETED before rank 2 refused — the partial-report path
-    // (`aborted`) is what an operator would read this from. Not re-asserted
-    // here; `a_rank_that_aborts_mid_sequence_still_writes_the_partial_report`
-    // pins that surface.
+    assert_eq!(
+        sb_partial_report(&report),
+        (serde_json::json!(1), vec![0]),
+        "rank 0 ran before rank 1 refused"
+    );
+}
+
+/// The same `depth: 65` bag under `--verify`: a fed replay refuses it before
+/// any pass, because the bag states no per-stage staging rows (exit 2,
+/// `read_identity_unplanned`, no partial report), as it does when no split
+/// check runs. A whole-graph topology fault never stands in front of a
+/// refusal the replay makes later, before the first pass.
+#[test]
+#[serial]
+fn a_topology_fault_does_not_stand_in_front_of_a_read_identity_refusal() {
+    let mut rec = sb_recording();
+    rec.graph_yaml = sb_gate_key_yaml("depth: 65");
+    let dir = tempfile::tempdir().unwrap();
+    let bag = dir.path().join("sb_gate_depth65_fed.mcap");
+    write_sb_bag(rec, &bag, sb_rank_of, 2);
+    let report = dir.path().join("report.json");
+    let (outcome, _) = ri_replay_reporting(
+        &bag,
+        sb_factories,
+        replay_engine::ReplayPurpose::Verify,
+        None,
+        None,
+        Some(report.clone()),
+    );
+    let err = outcome.expect_err("a fed replay of a bag with no staging rows is refused");
+    match &err {
+        ReplayError::ReadLogNotEnforceable { cause, detail, .. } => {
+            assert_eq!(cause, "read_identity_unplanned", "{err}");
+            assert!(
+                detail.starts_with("the bag states no per-stage staging rows"),
+                "{detail}"
+            );
+        }
+        other => panic!("expected the read-identity refusal, got {other:?}"),
+    }
+    assert_eq!(err.exit_code(), 2);
+    assert!(!report.exists(), "refused before any pass, so no report");
+}
+
+/// The two-foreign-writer bag under a fed `--verify`: the split refusal comes
+/// first, before the read-identity refusal its missing staging rows would
+/// give.
+#[test]
+#[serial]
+fn a_split_two_writer_block_edge_is_refused_before_the_read_identity_check() {
+    let rec = record_reference_impl(
+        &sb_bus_block_yaml(),
+        sb_factories,
+        &[],
+        &sb_deltas(),
+        16,
+        true,
+    );
+    let dir = tempfile::tempdir().unwrap();
+    let bag = dir.path().join("sb_bus_block_two_foreign_fed.mcap");
+    write_sb_bag(rec, &bag, sb_rank_of, 2);
+    let (outcome, _) = ri_replay(&bag, sb_factories, replay_engine::ReplayPurpose::Verify);
+    let err = outcome.expect_err("the split two-writer `block` edge is refused");
+    assert!(
+        matches!(err, ReplayError::SplitBlockEdgeUncreditable { .. }),
+        "the split refusal comes first: {err:?}"
+    );
+    assert_eq!(err.exit_code(), 2);
+}
+
+/// A several-rank LOCKSTEP bag of the two-foreign-writer shape replays as one
+/// whole-graph pass, which splits nothing, so it is not refused and verifies.
+/// Written with no clock skew: a lockstep run shares one boundary stream.
+#[test]
+#[serial]
+fn a_lockstep_bag_whose_manifests_split_a_two_writer_block_edge_replays() {
+    let rec = record_reference_impl(
+        &sb_bus_block_yaml(),
+        sb_factories,
+        &[],
+        &sb_deltas(),
+        16,
+        true,
+    );
+    let dir = tempfile::tempdir().unwrap();
+    let bag = dir.path().join("sb_bus_block_two_foreign_lockstep.mcap");
+    let labels = sb_labels(&rec);
+    let mp = write_multi_rank_bag_impl(
+        &rec,
+        sb_rank_of,
+        2,
+        MpLayout::PerStepBatches,
+        &bag,
+        |_| {},
+        None,
+        Some(pre_stamp_recorder_json(
+            replay_engine::CoordinationMode::Lockstep,
+        )),
+        None,
+        &[],
+        ProducerAttributionFixture {
+            publishers: Some(sb_publishers(&rec)),
+            labels: &labels,
+        },
+        None,
+        &[],
+    );
+    assert_eq!(
+        mp.tables[1],
+        ["gate_src".to_string(), "far".to_string()],
+        "the manifests put the consumer in rank 1 and both writers in rank 0"
+    );
+    let outcome = replay(&bag, sb_factories, None, None)
+        .expect("a lockstep bag replays as one pass, which splits nothing");
+    assert_eq!(resim_exit(&outcome, true), 0, "{:?}", outcome.violations);
+    assert_eq!((outcome.topics_checked, outcome.topics_passed), (4, 4));
+}
+
+/// The same `depth: 65` graph in a ONE-rank free-run bag: one pass builds the
+/// whole graph, and its build refuses the depth, exit 5. A one-rank bag has
+/// no rank split to classify.
+#[test]
+#[serial]
+fn a_one_rank_bag_whose_graph_declares_a_depth_above_64_exits_5_at_its_build() {
+    let mut rec = sb_recording();
+    rec.graph_yaml = sb_gate_key_yaml("depth: 65");
+    let dir = tempfile::tempdir().unwrap();
+    let bag = dir.path().join("sb_gate_depth65_one_rank.mcap");
+    let labels = sb_labels(&rec);
+    write_multi_rank_bag_impl(
+        &rec,
+        |_| 0,
+        1,
+        MpLayout::PerStepBatches,
+        &bag,
+        |_| {},
+        None,
+        Some(pre_stamp_recorder_json(
+            replay_engine::CoordinationMode::FreeRun,
+        )),
+        None,
+        &[],
+        ProducerAttributionFixture {
+            publishers: Some(sb_publishers(&rec)),
+            labels: &labels,
+        },
+        None,
+        &[],
+    );
+    let report = dir.path().join("report.json");
+    let err = replay(&bag, sb_factories, None, Some(report.clone()))
+        .expect_err("the one pass cannot be built");
+    assert!(
+        matches!(err, ReplayError::Internal { .. }),
+        "the build's refusal, exit 5: {err:?}"
+    );
+    assert!(
+        err.to_string().starts_with(
+            "internal replay error: failed to build the replay graph runtime for rank 0: Graph \
+             validation error: input 'far.gate' on topic '/sb/gate_src/bus' declares depth = 65; \
+             the maximum queue depth is 64 "
+        ),
+        "{err}"
+    );
+    assert_eq!(err.exit_code(), 5);
+    assert_eq!(
+        sb_partial_report(&report),
+        (serde_json::json!(0), Vec::<u64>::new()),
+        "the one pass refused at its build, so no rank ran"
+    );
+}
+
+// ---------------------------------------------------------------------------
+// Whole-graph topology faults in a several-rank bag
+// ---------------------------------------------------------------------------
+//
+// Each arm embeds a graph that the whole-graph topology check or the rank
+// planner refuses, and pins the exit, the text and the partial report
+// `run_engine` gives it. Each bag comes from a consistent reference run of a valid
+// graph in ONE process; only the rank split and keys of the embedded graph are
+// crafted.
+
+/// `yaml` with its one `from` replaced by `to`.
+fn fk_edit(yaml: &str, from: &str, to: &str) -> String {
+    assert_eq!(
+        yaml.matches(from).count(),
+        1,
+        "the fixture graph carries {from:?} exactly once"
+    );
+    yaml.replacen(from, to, 1)
+}
+
+/// The partial `--report` an aborted run writes, as `(failed_at_rank, the
+/// ranks it executed)`; the report leaves `rank_execution` out when no rank
+/// ran.
+fn fk_partial_report(path: &std::path::Path) -> (serde_json::Value, Vec<u64>) {
+    let json: serde_json::Value = serde_json::from_slice(
+        &std::fs::read(path).expect("the aborted run wrote its partial report"),
+    )
+    .expect("the partial report is JSON");
+    let ranks = json["rank_execution"]
+        .as_array()
+        .map(|entries| {
+            entries
+                .iter()
+                .map(|r| r["rank"].as_u64().expect("each entry names its rank"))
+                .collect()
+        })
+        .unwrap_or_default();
+    (json["aborted"]["failed_at_rank"].clone(), ranks)
+}
+
+/// The whole-graph topology of `yaml`, built with the declarations of the
+/// nodes `make` builds: the premise check of an arm that embeds a fault.
+fn fk_topology(
+    yaml: &str,
+    make: impl Fn() -> IndexMap<String, Box<dyn NodeEntry>>,
+) -> cerulion_core::TransportResult<cerulion_core::graph::GraphTopology> {
+    let config = cerulion_core::graph::parse_graph(yaml).expect("the embedded graph parses");
+    let infos: IndexMap<String, cerulion_core::graph::NodeInfo> = make()
+        .iter()
+        .map(|(id, entry)| {
+            (
+                id.clone(),
+                entry.info().expect("the node declares its ports"),
+            )
+        })
+        .collect();
+    cerulion_core::graph::GraphTopology::build(&config, &infos)
+}
+
+/// The premise of a ring arm: the embedded graph builds, and its validation
+/// refuses a ring of `block` edges.
+fn fk_assert_is_a_block_ring(yaml: &str, make: impl Fn() -> IndexMap<String, Box<dyn NodeEntry>>) {
+    let refusal = match fk_topology(yaml, make) {
+        Ok(topology) => topology.validate(),
+        Err(e) => panic!("PRECONDITION: the embedded graph builds: {e}"),
+    };
+    let text = refusal
+        .expect_err("PRECONDITION: the embedded graph's validation refuses it")
+        .to_string();
+    assert!(
+        text.contains("a ring of `block` edges"),
+        "PRECONDITION: the embedded graph is a ring of `block` edges: {text}"
+    );
+}
+
+/// Write `rec` as a free-run bag of `rank_count` ranks, with no clock skew.
+fn fk_bag(
+    rec: &Recording,
+    path: &std::path::Path,
+    rank_of: impl Fn(&str) -> u32,
+    rank_count: u32,
+    publishers: Option<serde_json::Value>,
+    labels: &[ProducerLabel<'_>],
+) {
+    write_multi_rank_bag_impl(
+        rec,
+        rank_of,
+        rank_count,
+        MpLayout::PerStepBatches,
+        path,
+        |_| {},
+        None,
+        Some(pre_stamp_recorder_json(
+            replay_engine::CoordinationMode::FreeRun,
+        )),
+        None,
+        &[],
+        ProducerAttributionFixture { publishers, labels },
+        None,
+        &[],
+    );
+}
+
+/// A data-triggered node with a latest-value feedback input `fb`. Its tick
+/// body runs once `fb` holds a message, so in a ring whose topics no node
+/// outside the ring writes (the fk_a ring), it never publishes.
+#[cerulion_node]
+#[derive(Default)]
+struct FkRingMidNode {
+    #[input(trigger)]
+    inp: Vector3,
+    #[input]
+    fb: Vector3,
+    #[output]
+    out: Vector3,
+}
+
+#[cerulion_node_impl]
+impl FkRingMidNode {
+    fn tick(&mut self) -> Result<(), NodeError> {
+        self.out.x = self.inp.x + self.fb.x;
+        Ok(())
+    }
+}
+
+/// `src` feeds `mid`, `mid` feeds `tail`, and `tail` feeds `mid.fb` back:
+/// every edge has one producer.
+fn fk_ring_yaml() -> &'static str {
+    "name: ring\nprefix: rg\nnodes:\n\
+     \x20 - id: src\n    type: shared_bus_left_node\n    outputs:\n      - name: bus\n        \
+     schema: geometry_msgs/Vector3\n\
+     \x20 - id: mid\n    type: fk_ring_mid_node\n    inputs:\n      - name: inp\n        \
+     source: src/bus\n      - name: fb\n        source: tail/out\n    outputs:\n      \
+     - name: out\n        schema: geometry_msgs/Vector3\n\
+     \x20 - id: tail\n    type: relay_node\n    inputs:\n      - name: inp\n        \
+     source: mid/out\n    outputs:\n      - name: out\n        schema: geometry_msgs/Vector3\n"
+}
+
+/// [`fk_ring_yaml`] with `backpressure: block` on `mid.fb` and `tail.inp`: a
+/// ring of two `block` edges.
+fn fk_ring_block_yaml() -> String {
+    let fb = fk_edit(
+        fk_ring_yaml(),
+        "        source: tail/out\n",
+        "        source: tail/out\n        backpressure: block\n",
+    );
+    fk_edit(
+        &fb,
+        "        source: mid/out\n",
+        "        source: mid/out\n        backpressure: block\n",
+    )
+}
+
+fn fk_ring_factories() -> IndexMap<String, Box<dyn NodeEntry>> {
+    factories(vec![
+        ("src", Box::new(SharedBusLeftNodeEntry::new())),
+        ("mid", Box::new(FkRingMidNodeEntry::new())),
+        ("tail", Box::new(RelayNodeEntry::new())),
+    ])
+}
+
+/// (a) A ring of two one-writer `block` edges across ranks (`src` in rank 0,
+/// `mid` in rank 1, `tail` in rank 2). Rank 0 runs, and rank 1's build refuses
+/// `mid.fb` as a `block` input with no in-graph producer: exit 5, after a
+/// partial report for rank 0.
+#[test]
+#[serial]
+fn fk_a_cross_rank_block_ring_of_one_writer_edges_stops_at_a_rank_build() {
+    let mut rec = record_reference_impl(
+        fk_ring_yaml(),
+        fk_ring_factories,
+        &[],
+        &sb_deltas(),
+        16,
+        true,
+    );
+    rec.graph_yaml = fk_ring_block_yaml();
+    fk_assert_is_a_block_ring(&rec.graph_yaml, fk_ring_factories);
+    let dir = tempfile::tempdir().unwrap();
+    let bag = dir.path().join("fk_ring.mcap");
+    fk_bag(
+        &rec,
+        &bag,
+        |id| match id {
+            "src" => 0,
+            "mid" => 1,
+            _ => 2,
+        },
+        3,
+        None,
+        &[],
+    );
+    let report = dir.path().join("report.json");
+    let err = replay(&bag, fk_ring_factories, None, Some(report.clone()))
+        .expect_err("rank 1 cannot be built");
+    assert!(
+        matches!(err, ReplayError::Internal { .. }),
+        "the rank build's refusal, exit 5: {err:?}"
+    );
+    assert!(
+        err.to_string().starts_with(
+            "internal replay error: failed to build the replay graph runtime for rank 1: Graph \
+             validation error: block input 'mid.fb' reads topic '/rg/tail/out', which has no \
+             in-graph producer; "
+        ),
+        "{err}"
+    );
+    assert_eq!(err.exit_code(), 5);
+    assert_eq!(fk_partial_report(&report), (serde_json::json!(1), vec![0]));
+}
+
+const FK_LT_TOPIC: &str = "/lt/bus";
+
+/// `p1` alone writes `/lt/bus`, which `multi_publisher_topics:` lists, and
+/// `sink.inp` reads it with `backpressure: block`, with `extra` keys.
+fn fk_listed_yaml(extra: &str) -> String {
+    format!(
+        "name: listed\nprefix: lt\nmulti_publisher_topics:\n  - /lt/bus\nnodes:\n\
+         \x20 - id: p1\n    type: shared_bus_left_node\n    outputs:\n      - name: bus\n        \
+         schema: geometry_msgs/Vector3\n        topic: /lt/bus\n\
+         \x20 - id: sink\n    type: relay_node\n    inputs:\n      - name: inp\n        \
+         source: /lt/bus\n        backpressure: block\n{extra}    outputs:\n      - name: out\n        \
+         schema: geometry_msgs/Vector3\n"
+    )
+}
+
+fn fk_listed_factories() -> IndexMap<String, Box<dyn NodeEntry>> {
+    factories(vec![
+        ("p1", Box::new(SharedBusLeftNodeEntry::new())),
+        ("sink", Box::new(RelayNodeEntry::new())),
+    ])
+}
+
+/// (b) A one-writer topic `multi_publisher_topics:` lists, split from its
+/// `block` reader, whose input sets `block_timeout_ms: 100`. The whole graph
+/// does not validate (a timeout on a listed topic), so the split check leaves
+/// it to the rank builds: rank 0 runs, and rank 1's build refuses `sink.inp`
+/// as a `block` input with no in-graph producer, exit 5, after a partial
+/// report for rank 0.
+#[test]
+#[serial]
+fn fk_b_a_timeout_on_a_split_listed_one_writer_topic_stops_at_the_rank_build() {
+    let mut rec = record_reference_impl(
+        &fk_listed_yaml(""),
+        fk_listed_factories,
+        &[],
+        &sb_deltas(),
+        16,
+        true,
+    );
+    rec.graph_yaml = fk_listed_yaml("        block_timeout_ms: 100\n");
+    let labels: Vec<ProducerLabel<'static>> = rec.messages[FK_LT_TOPIC]
+        .iter()
+        .enumerate()
+        .map(|(i, _)| {
+            (
+                FK_LT_TOPIC,
+                cerulion_bag::ProducerAttribution::FrameLabel {
+                    frame_index: i as u64,
+                },
+                real_publisher_id(&rec, "p1", "bus"),
+            )
+        })
+        .collect();
+    let publishers = publishers_table(&rec, &[("p1", "bus")]);
+    let dir = tempfile::tempdir().unwrap();
+    let bag = dir.path().join("fk_listed_timeout.mcap");
+    fk_bag(
+        &rec,
+        &bag,
+        |id| u32::from(id == "sink"),
+        2,
+        Some(publishers),
+        &labels,
+    );
+    let report = dir.path().join("report.json");
+    let err = replay(&bag, fk_listed_factories, None, Some(report.clone()))
+        .expect_err("rank 1 cannot be built");
+    assert!(
+        matches!(err, ReplayError::Internal { .. }),
+        "the rank build's refusal, exit 5: {err:?}"
+    );
+    assert!(
+        err.to_string().starts_with(
+            "internal replay error: failed to build the replay graph runtime for rank 1: Graph \
+             validation error: block input 'sink.inp' reads topic '/lt/bus', which has no \
+             in-graph producer; "
+        ),
+        "{err}"
+    );
+    assert_eq!(err.exit_code(), 5);
+    assert_eq!(fk_partial_report(&report), (serde_json::json!(1), vec![0]));
+}
+
+/// (c) The shared bus with `multi_publisher_topics:` removed from the embedded
+/// graph, its two writers in two ranks: the rank planner refuses a
+/// single-writer topic two ranks write (exit 2), before any pass. This pins
+/// `run_engine`: `cerulion bag play --resim` refuses the graph earlier, at
+/// load, where `validate_graph` refuses a duplicate output topic (also exit 2).
+#[test]
+#[serial]
+fn fk_c_an_unlisted_topic_two_ranks_write_is_the_rank_planner_s_refusal() {
+    let mut rec = sb_recording();
+    rec.graph_yaml = fk_edit(
+        sb_yaml(),
+        "multi_publisher_topics:\n  - /sb/shared_bus\n",
+        "",
+    );
+    let dir = tempfile::tempdir().unwrap();
+    let bag = dir.path().join("fk_unlisted_two_ranks.mcap");
+    write_sb_bag(rec, &bag, sb_split_rank_of, 2);
+    let report = dir.path().join("report.json");
+    let err = replay(&bag, sb_factories, None, Some(report.clone()))
+        .expect_err("the rank planner refuses the bag");
+    assert!(
+        matches!(err, ReplayError::RecordingInconsistent { .. }),
+        "the rank planner's refusal: {err:?}"
+    );
+    assert!(
+        err.to_string().starts_with(
+            "bag internal consistency check failed: topic `/sb/shared_bus` is produced by node \
+             `left` on rank 0 AND by node `right` on rank 1, but it is not listed in the graph's \
+             `multi_publisher_topics:` "
+        ),
+        "{err}"
+    );
+    assert_eq!(err.exit_code(), 2);
+    assert!(!report.exists(), "refused before any pass, so no report");
+}
+
+/// `src` feeds `mid`, `mid` and `other` both write the listed `/r2/bus`, which
+/// `tail.inp` reads, and `tail` feeds `mid.fb` back.
+fn fk_ring2_yaml() -> &'static str {
+    "name: ring2\nprefix: r2\nmulti_publisher_topics:\n  - /r2/bus\nnodes:\n\
+     \x20 - id: src\n    type: shared_bus_left_node\n    outputs:\n      - name: bus\n        \
+     schema: geometry_msgs/Vector3\n\
+     \x20 - id: mid\n    type: fk_ring_mid_node\n    inputs:\n      - name: inp\n        \
+     source: src/bus\n      - name: fb\n        source: tail/out\n    outputs:\n      \
+     - name: out\n        schema: geometry_msgs/Vector3\n        topic: /r2/bus\n\
+     \x20 - id: other\n    type: shared_bus_right_node\n    outputs:\n      - name: bus\n        \
+     schema: geometry_msgs/Vector3\n        topic: /r2/bus\n\
+     \x20 - id: tail\n    type: relay_node\n    inputs:\n      - name: inp\n        \
+     source: /r2/bus\n    outputs:\n      - name: out\n        schema: geometry_msgs/Vector3\n"
+}
+
+fn fk_ring2_factories() -> IndexMap<String, Box<dyn NodeEntry>> {
+    factories(vec![
+        ("src", Box::new(SharedBusLeftNodeEntry::new())),
+        ("mid", Box::new(FkRingMidNodeEntry::new())),
+        ("other", Box::new(SharedBusRightNodeEntry::new())),
+        ("tail", Box::new(RelayNodeEntry::new())),
+    ])
+}
+
+const FK_R2_TOPIC: &str = "/r2/bus";
+
+/// (d) A ring whose `block` edges include a split one with two writers
+/// (`mid` and `other` write `/r2/bus` in rank 0, `tail` reads it in rank 1,
+/// and `tail` feeds `mid.fb` back): the split check refuses the two-writer
+/// edge by name before validation meets the ring, exit 2, before any pass.
+#[test]
+#[serial]
+fn fk_d_a_ring_with_a_split_two_writer_edge_is_refused_by_name() {
+    let mut rec = record_reference_impl(
+        fk_ring2_yaml(),
+        fk_ring2_factories,
+        &[],
+        &sb_deltas(),
+        16,
+        true,
+    );
+    let fb = fk_edit(
+        fk_ring2_yaml(),
+        "        source: tail/out\n",
+        "        source: tail/out\n        backpressure: block\n",
+    );
+    rec.graph_yaml = fk_edit(
+        &fb,
+        "        source: /r2/bus\n",
+        "        source: /r2/bus\n        backpressure: block\n",
+    );
+    fk_assert_is_a_block_ring(&rec.graph_yaml, fk_ring2_factories);
+    // Hand count over `sb_deltas()`: `other` and `src` each fire 14 times, one
+    // frame per fire. `mid` fires on every `src` frame and writes the bus once
+    // `fb` holds a message: `tail` first relays `other`'s step 0 frame after
+    // `mid`'s step 0 fire, so `mid` writes on its 13 later fires. Both writers'
+    // frames lie above `CO_SPLIT`, so no frame says which wrote it, and the bag
+    // states no producer labels or publisher table; the refusal reads neither.
+    let other_idx = rec
+        .node_ids
+        .iter()
+        .position(|n| n == "other")
+        .expect("the graph declares `other`") as u32;
+    let other_fires = rec
+        .trace
+        .iter()
+        .filter(|r| r.record_type == RECORD_TYPE_FIRE && r.node_idx == other_idx)
+        .count();
+    assert_eq!(
+        (rec.messages[FK_R2_TOPIC].len(), other_fires),
+        (27, 14),
+        "the bus carries `other`'s 14 frames and `mid`'s 13"
+    );
+    let dir = tempfile::tempdir().unwrap();
+    let bag = dir.path().join("fk_ring_two_writer.mcap");
+    fk_bag(&rec, &bag, |id| u32::from(id == "tail"), 2, None, &[]);
+    let report = dir.path().join("report.json");
+    let err = replay(&bag, fk_ring2_factories, None, Some(report.clone()))
+        .expect_err("the split two-writer edge is refused");
+    assert!(
+        matches!(err, ReplayError::SplitBlockEdgeUncreditable { .. }),
+        "the split refusal, exit 2: {err:?}"
+    );
+    assert_eq!(err.exit_code(), 2);
+    assert_eq!(
+        err.to_string(),
+        "block input 'tail.inp' reads topic '/r2/bus', which has 2 in-graph producers, and this \
+         bag's rank manifests put 'tail' in rank 1, 'mid' in rank 0 and 'other' in rank 0. A \
+         `block` edge can cross ranks only on a topic with exactly one in-graph producer (its \
+         credit word counts one producer's outstanding frames), so this bag cannot be \
+         re-executed with `block` on that input. `block` comes from the graph this bag embeds \
+         (`backpressure: block` on 'tail.inp'), so the bag was changed after it was recorded. \
+         Re-execute an unchanged copy of the bag, or record the run again."
+    );
+    assert!(!report.exists(), "refused before any pass, so no report");
+}
+
+const FK_IG_EXT: &str = "/ig/ext";
+const FK_IG_BUS: &str = "/ig/bus";
+
+/// `sink` reads the external `/ig/ext`; `w1` and `w2` both write the listed
+/// `/ig/bus`, which `far` reads.
+fn fk_ingress_yaml() -> &'static str {
+    "name: ingress\nprefix: ig\nmulti_publisher_topics:\n  - /ig/bus\nnodes:\n\
+     \x20 - id: w1\n    type: shared_bus_left_node\n    outputs:\n      - name: bus\n        \
+     schema: geometry_msgs/Vector3\n        topic: /ig/bus\n\
+     \x20 - id: w2\n    type: shared_bus_right_node\n    outputs:\n      - name: bus\n        \
+     schema: geometry_msgs/Vector3\n        topic: /ig/bus\n\
+     \x20 - id: sink\n    type: relay_node\n    inputs:\n      - name: inp\n        \
+     source: /ig/ext\n    outputs:\n      - name: out\n        schema: geometry_msgs/Vector3\n\
+     \x20 - id: far\n    type: relay_node\n    inputs:\n      - name: inp\n        \
+     source: /ig/bus\n    outputs:\n      - name: out\n        schema: geometry_msgs/Vector3\n"
+}
+
+fn fk_ingress_factories() -> IndexMap<String, Box<dyn NodeEntry>> {
+    factories(vec![
+        ("w1", Box::new(SharedBusLeftNodeEntry::new())),
+        ("w2", Box::new(SharedBusRightNodeEntry::new())),
+        ("sink", Box::new(RelayNodeEntry::new())),
+        ("far", Box::new(RelayNodeEntry::new())),
+    ])
+}
+
+/// (e) A graph that does not build: the embedded graph adds `network:` with
+/// `/ig/ext` as an ingress topic and `backpressure: block` on `sink.inp`,
+/// which reads it, and on `far.inp`, a split `block` edge two writers write.
+/// The graph passes `validate_graph`, the check the CLI makes at load, but
+/// the whole-graph build refuses `block` on an ingress input, so the split
+/// check refuses nothing: rank 0 runs, and rank 1's build, whose subgraph has
+/// no `network:`, refuses `sink.inp` as a `block` input with no in-graph
+/// producer, exit 5, after a partial report for rank 0. The reference run
+/// drove `/ig/ext` from outside the graph and declared no `block`.
+#[test]
+#[serial]
+fn fk_e_a_graph_that_does_not_build_stops_at_the_ingress_consumer_s_rank_build() {
+    let drive = ExternalDrive::singles(FK_IG_EXT, (1..=8).map(f64::from).collect());
+    let mut rec = record_reference_impl(
+        fk_ingress_yaml(),
+        fk_ingress_factories,
+        &[drive],
+        &sb_deltas(),
+        16,
+        true,
+    );
+    let networked = fk_edit(
+        fk_ingress_yaml(),
+        "nodes:\n",
+        "network:\n  mode: peer\n  ingress:\n    - /ig/ext\nnodes:\n",
+    );
+    let sink_block = fk_edit(
+        &networked,
+        "        source: /ig/ext\n",
+        "        source: /ig/ext\n        backpressure: block\n",
+    );
+    rec.graph_yaml = fk_edit(
+        &sink_block,
+        "        source: /ig/bus\n",
+        "        source: /ig/bus\n        backpressure: block\n",
+    );
+    let config =
+        cerulion_core::graph::parse_graph(&rec.graph_yaml).expect("the embedded graph parses");
+    if let Err(e) = cerulion_core::graph::validate_graph(&config) {
+        panic!("PRECONDITION: the embedded graph passes the CLI's load check: {e}");
+    }
+    match fk_topology(&rec.graph_yaml, fk_ingress_factories) {
+        Ok(_) => panic!("PRECONDITION: the whole-graph build refuses `block` on an ingress input"),
+        Err(e) => assert!(
+            e.to_string().starts_with(
+                "Graph validation error: `block` input 'sink.inp' reads topic '/ig/ext', which \
+                 `network.ingress` brings in from another host. "
+            ),
+            "{e}"
+        ),
+    }
+    let labels: Vec<ProducerLabel<'static>> = rec.messages[FK_IG_BUS]
+        .iter()
+        .enumerate()
+        .map(|(i, f)| {
+            let writer = if frame_x(f) < CO_SPLIT { "w1" } else { "w2" };
+            (
+                FK_IG_BUS,
+                cerulion_bag::ProducerAttribution::FrameLabel {
+                    frame_index: i as u64,
+                },
+                real_publisher_id(&rec, writer, "bus"),
+            )
+        })
+        .collect();
+    let publishers = publishers_table(&rec, &[("w1", "bus"), ("w2", "bus")]);
+    let dir = tempfile::tempdir().unwrap();
+    let bag = dir.path().join("fk_ingress_block.mcap");
+    fk_bag(
+        &rec,
+        &bag,
+        |id| u32::from(id == "sink" || id == "far"),
+        2,
+        Some(publishers),
+        &labels,
+    );
+    let report = dir.path().join("report.json");
+    let err = replay(&bag, fk_ingress_factories, None, Some(report.clone()))
+        .expect_err("rank 1 cannot be built");
+    assert!(
+        matches!(err, ReplayError::Internal { .. }),
+        "the rank build's refusal, not the split refusal, exit 5: {err:?}"
+    );
+    assert!(
+        err.to_string().starts_with(
+            "internal replay error: failed to build the replay graph runtime for rank 1: Graph \
+             validation error: block input 'sink.inp' reads topic '/ig/ext', which has no \
+             in-graph producer; "
+        ),
+        "{err}"
+    );
+    assert_eq!(err.exit_code(), 5);
+    assert_eq!(fk_partial_report(&report), (serde_json::json!(1), vec![0]));
 }
 
 /// The fixture's recorded bus interleave, per step, as `(saw a `left` frame,
@@ -41886,6 +50170,22 @@ fn write_capture_shaped_bag(
     path: &std::path::Path,
     covered_through_ns: u64,
 ) {
+    write_capture_shaped_bag_with(
+        rec,
+        trace,
+        path,
+        replay_engine::CoordinationMode::FreeRun,
+        serde_json::json!({ "anchor": { "resim_covered_through_ns": covered_through_ns } }),
+    );
+}
+
+fn write_capture_shaped_bag_with(
+    rec: &Recording,
+    trace: &[TraceRingRecord],
+    path: &std::path::Path,
+    mode: replay_engine::CoordinationMode,
+    flashback: serde_json::Value,
+) {
     let topics: Vec<TopicSchema> = rec
         .messages
         .keys()
@@ -41942,7 +50242,7 @@ fn write_capture_shaped_bag(
         "application/json",
         0,
         0,
-        &pre_stamp_recorder_json(replay_engine::CoordinationMode::FreeRun),
+        &pre_stamp_recorder_json(mode),
     )
     .unwrap();
     w.write_attachment(
@@ -41950,10 +50250,7 @@ fn write_capture_shaped_bag(
         "application/json",
         0,
         0,
-        &serde_json::to_vec(&serde_json::json!({
-            "anchor": { "resim_covered_through_ns": covered_through_ns }
-        }))
-        .unwrap(),
+        &serde_json::to_vec(&flashback).unwrap(),
     )
     .unwrap();
     w.finalize().unwrap();
@@ -41967,6 +50264,200 @@ fn capture_last_boundary_target(trace: &[TraceRingRecord]) -> u64 {
         .map(|r| r.fire_time_ns)
         .next_back()
         .expect("the trace carries a boundary")
+}
+
+#[test]
+#[serial]
+fn single_worker_capture_verifies_only_through_its_last_proven_step() {
+    use replay_engine::CoordinationMode::{FreeRun, Lockstep};
+
+    const TOPIC: &str = "/partial/source/out";
+    const LEGACY_CUT: &str = "1 step(s) removed from the end of the trace (2 scheduler-trace record(s)): at the close the trace held no next step boundary";
+    let yaml = "name: partial
+prefix: partial
+nodes:
+  - id: source
+    type: quiet_source_node
+    outputs:
+      - name: out
+        schema: geometry_msgs/Vector3
+";
+    let factories = || factories(vec![("source", Box::new(QuietSourceNodeEntry::new()))]);
+    let live = record_uniform_with_read_log(yaml, factories, &[], 6);
+    let tied = record_reference_impl(yaml, factories, &[], &[5, 5, 5, 5, 0], 16, true);
+    let dir = tempfile::tempdir().unwrap();
+    for mode in [Lockstep, FreeRun] {
+        for (case, kept_x, trace_last, verify_last, trailing, expected_exit) in [
+            ("complete", &[1.0, 2.0, 3.0][..], 5, 5, 0, 0),
+            ("boundary", &[1.0, 2.0], 5, 4, 0, 0),
+            ("missing_earlier", &[2.0, 3.0], 5, 4, 1, 1),
+            ("tail_frame", &[1.0, 2.0, 3.0], 5, 4, 1, 0),
+            ("idle_numeric", &[1.0, 2.0, 3.0], 4, 4, 1, 0),
+            ("idle_legacy", &[1.0, 2.0, 3.0], 4, 4, 1, 0),
+            ("idle_zero", &[1.0, 2.0, 3.0], 4, 3, 1, 0),
+            ("idle_null", &[1.0, 2.0, 3.0], 4, 3, 1, 0),
+            ("idle_string", &[1.0, 2.0, 3.0], 4, 3, 1, 0),
+            ("idle_negative", &[1.0, 2.0, 3.0], 4, 3, 1, 0),
+            ("idle_fractional", &[1.0, 2.0, 3.0], 4, 3, 1, 0),
+            ("idle_missing_earlier", &[2.0, 3.0], 4, 4, 1, 1),
+            ("tied", &[1.0, 2.0], 4, 3, 0, 0),
+            ("tied_missing_earlier", &[1.0], 4, 3, 0, 1),
+        ] {
+            let mut rec = if case.starts_with("tied") {
+                tied.clone()
+            } else {
+                live.clone()
+            };
+            let declared_ns = if case.starts_with("tied") {
+                20_000_000
+            } else {
+                (trace_last + 1) * 5_000_000
+            };
+            let mut manifest = serde_json::json!({
+                "anchor": { "resim_covered_through_ns": declared_ns }
+            });
+            match case {
+                "boundary" | "missing_earlier" | "tail_frame" => {
+                    rec.trace
+                        .retain(|r| r.step < 5 || r.record_type == RECORD_TYPE_STEP_BOUNDARY);
+                    let saved = rec.messages.get_mut(TOPIC).unwrap();
+                    if case == "boundary" {
+                        saved.pop().unwrap();
+                    } else if case == "missing_earlier" {
+                        saved.remove(0);
+                    }
+                }
+                case if case.starts_with("idle_") => {
+                    let cut = cerulion_bagd::end_at_last_complete_step(rec.trace);
+                    assert_eq!((cut.steps_cut, cut.cut), (1, 2));
+                    rec.trace = cut.records;
+                    let mut handoff = serde_json::json!({ "trace_end_cut": LEGACY_CUT });
+                    if case != "idle_legacy" {
+                        handoff["trace_end_cut_steps"] = match case {
+                            "idle_numeric" | "idle_missing_earlier" => {
+                                handoff["trace_end_cut"] = serde_json::json!("One step removed.");
+                                serde_json::json!(1)
+                            }
+                            "idle_zero" => serde_json::json!(0),
+                            "idle_null" => serde_json::Value::Null,
+                            "idle_string" => serde_json::json!("1"),
+                            "idle_negative" => serde_json::json!(-1),
+                            "idle_fractional" => serde_json::json!(1.5),
+                            _ => unreachable!(),
+                        };
+                    }
+                    if case == "idle_missing_earlier" {
+                        rec.messages.get_mut(TOPIC).unwrap().remove(0);
+                    }
+                    manifest["handoff"] = handoff;
+                }
+                "tied_missing_earlier" => {
+                    rec.messages.get_mut(TOPIC).unwrap().pop().unwrap();
+                }
+                _ => {}
+            }
+
+            let bag = dir.path().join(format!("{mode:?}-{case}.mcap"));
+            write_capture_shaped_bag_with(&rec, &rec.trace, &bag, mode, manifest);
+            let report = bag.with_extension("json");
+            let (outcome, _) = ri_replay_stamped(
+                &bag,
+                factories,
+                replay_engine::ReplayPurpose::Verify,
+                None,
+                None,
+                Some(report.clone()),
+                RecordHealthReport::Absent,
+                None,
+            );
+            let outcome = outcome.unwrap();
+            let exit = bh_verify_exit(&outcome);
+            let saved_trace = BagReader::open(&bag).unwrap().scheduler_trace().unwrap();
+            let boundaries = saved_trace
+                .iter()
+                .filter(|r| r.record_type == RECORD_TYPE_STEP_BOUNDARY)
+                .map(|r| r.step)
+                .collect::<Vec<_>>();
+            assert_eq!(boundaries, (0..=trace_last).collect::<Vec<_>>());
+            assert_eq!(saved_trace, rec.trace);
+            let saved = ro_frames(&bag, TOPIC);
+            assert_eq!(saved.iter().map(|f| frame_x(f)).collect::<Vec<_>>(), kept_x);
+            assert_eq!(saved, rec.messages[TOPIC]);
+            let covered = outcome.covered_range.as_ref().unwrap();
+            let unverified = (trace_last > verify_last).then_some(trace_last);
+            let report: serde_json::Value =
+                serde_json::from_slice(&std::fs::read(report).unwrap()).unwrap();
+            assert_eq!(
+                report.pointer("/covered_range/unverified_final_step"),
+                unverified.map(serde_json::Value::from).as_ref(),
+            );
+            assert_eq!(
+                (
+                    covered.through_ns,
+                    outcome.rank_execution[0].last_step,
+                    covered.trailing_frames.get(TOPIC).copied().unwrap_or(0),
+                    covered.unverified_final_step,
+                    exit,
+                ),
+                (
+                    (verify_last + 1) * 5_000_000,
+                    Some(verify_last),
+                    trailing,
+                    unverified,
+                    expected_exit
+                ),
+                "{mode:?} {case}"
+            );
+            let verdict = replay_engine::render_verdict(&outcome, &bag);
+            assert_eq!(verdict.contains("was not verified"), unverified.is_some());
+            assert!(outcome.trace_divergence.is_none(), "{mode:?} {case}");
+            if case.ends_with("missing_earlier") && case != "tied_missing_earlier" {
+                assert!(outcome.violations.iter().any(|v| v.topic == TOPIC
+                    && matches!(v.class, ViolationClass::ByteMismatch { index: 0, .. })));
+            }
+        }
+    }
+
+    // The comparison can stop early, but frames inside the original trace
+    // window must still have a real boundary timestamp.
+    let mut invalid_stamp = live.clone();
+    invalid_stamp
+        .trace
+        .retain(|r| r.step < 5 || r.record_type == RECORD_TYPE_STEP_BOUNDARY);
+    let tail = invalid_stamp
+        .messages
+        .get_mut(TOPIC)
+        .unwrap()
+        .last_mut()
+        .unwrap();
+    let mut header = WireHeader::read_from_buf(tail).unwrap();
+    header.timestamp_ns = 27_000_000;
+    header.write_to_buf(tail);
+    let bag = dir.path().join("invalid-stamp.mcap");
+    write_capture_shaped_bag(&invalid_stamp, &invalid_stamp.trace, &bag, 30_000_000);
+    let result = ri_replay(&bag, factories, replay_engine::ReplayPurpose::Verify).0;
+    assert!(
+        matches!(result, Err(ReplayError::RecordingInconsistent { detail })
+        if detail.contains("27000000") && detail.contains("matches NO"))
+    );
+
+    let mut before_first_fire = live;
+    before_first_fire.trace.truncate(1);
+    before_first_fire.messages.get_mut(TOPIC).unwrap().clear();
+    let bag = dir.path().join("boundary-only.mcap");
+    write_capture_shaped_bag(
+        &before_first_fire,
+        &before_first_fire.trace,
+        &bag,
+        5_000_000,
+    );
+    let result = ri_replay(&bag, factories, replay_engine::ReplayPurpose::Verify).0;
+    let error = result.expect_err("there is no proven step to verify");
+    assert!(matches!(
+        error,
+        ReplayError::CaptureNoProvenSteps { step: 0 }
+    ));
+    assert_eq!(error.exit_code(), 2);
 }
 
 /// A CAPTURE CUT BETWEEN AN OUTPUT AND ITS READ RECORD, replayed both ways.
@@ -42386,6 +50877,617 @@ fn ri_evict_factories() -> IndexMap<String, Box<dyn NodeEntry>> {
     ])
 }
 
+/// The step a checkpoint is due at in [`ri_evict_live_at_window_head`]: its
+/// window head is the step after.
+const RI_EVICT_DUE: u64 = 8;
+
+/// [`ri_evict_yaml`] recorded by a run with a checkpoint due at
+/// [`RI_EVICT_DUE`]: every read site names the writer again at its first read
+/// that serves a frame from step 9 on, and the boundary of step 9 carries the
+/// reopen flag.
+fn ri_evict_live_at_window_head() -> RiLive {
+    ri_take();
+    let rec = record_reference_impl_fed(
+        ri_evict_yaml(),
+        ri_evict_factories,
+        &[],
+        &vec![DELTA_MS; RI_STEPS],
+        16,
+        true,
+        None,
+        &[],
+        &[RI_EVICT_DUE],
+        None,
+    );
+    RiLive {
+        rec,
+        reads: ri_take(),
+    }
+}
+
+/// `node`'s read-log records in `rec` as `(step, kind, served sequence, role)`,
+/// annotations included.
+fn ri_node_reads(rec: &Recording, node: &str) -> Vec<(u64, u16, u64, ReadSiteRole)> {
+    let idx = rec
+        .node_ids
+        .iter()
+        .position(|id| id == node)
+        .expect("the node is in the manifest") as u32;
+    rec.trace
+        .iter()
+        .filter(|r| r.record_type == RECORD_TYPE_READ_OUTCOME && r.node_idx == idx)
+        .map(|r| {
+            let (_, kind, role) =
+                cerulion_core::trace_ring::unpack_read_outcome_meta_full(r.global_level);
+            (r.step, kind, r.fire_time_ns, role)
+        })
+        .collect()
+}
+
+/// `--verify` of the from-start window-head evict bag: fed, every consumer's
+/// reads equal the live run's, exit 0.
+fn ri_assert_window_head_bag_verifies(live: &RiLive, name: &str) {
+    let dir = tempfile::tempdir().unwrap();
+    let bag = dir.path().join(name);
+    ri_bag(&live.rec, &bag, ri_free_run_recorder_json());
+    let (outcome, replayed) = ri_replay(
+        &bag,
+        ri_evict_factories,
+        replay_engine::ReplayPurpose::Verify,
+    );
+    let outcome = outcome.expect("the --verify replay runs");
+    ri_assert_fed(&outcome);
+    let judged =
+        ri_judge(&live.reads, &replayed, &[RI_SLOW, RI_FAST]).unwrap_or_else(|e| panic!("{e}"));
+    assert!(judged >= RI_MIN_READS, "{judged}");
+    assert!(outcome.passed, "{outcome:?}");
+    assert_eq!(resim_exit(&outcome, true), 0);
+}
+
+/// The slow consumer fires every third step (2, 5, 8, 11, and so on), so after
+/// the window head at step 9 its first read is at step 11, two steps later,
+/// and the annotation naming the writer lands there, before that read, while
+/// steps 9 and 10 hold no record of it and its read at step 8, before the
+/// reopen, stays bare. The fast consumer reads at every step and opens at the
+/// head itself. Hand oracle from the writer's one frame per step (sequence k
+/// at step k), the slow consumer's depth-2 queue (the oldest of three frames
+/// evicted) and its snapshot reading the steps before it. The from-start bag
+/// replays fed and equal under `--verify`.
+#[test]
+#[serial]
+fn a_site_whose_first_read_comes_steps_after_the_window_head_still_names_its_writer() {
+    use cerulion_core::trace_ring::{READ_OUTCOME_BATCH_FRAME, READ_OUTCOME_PRODUCER};
+    let live = ri_evict_live_at_window_head();
+    let slow: Vec<_> = ri_node_reads(&live.rec, "slow")
+        .into_iter()
+        .filter(|r| (RI_EVICT_DUE..=RI_EVICT_DUE + 3).contains(&r.0))
+        .collect();
+    assert_eq!(
+        slow,
+        vec![
+            (8, READ_OUTCOME_BATCH_FRAME, 6, ReadSiteRole::Body),
+            (8, READ_OUTCOME_SERVED, 7, ReadSiteRole::Body),
+            (11, READ_OUTCOME_PRODUCER, 9, ReadSiteRole::Body),
+            (11, READ_OUTCOME_BATCH_FRAME, 9, ReadSiteRole::Body),
+            (11, READ_OUTCOME_SERVED, 10, ReadSiteRole::Body),
+        ],
+        "the slow consumer's first read after the window head names the writer"
+    );
+    let fast_openings: Vec<u64> = ri_node_reads(&live.rec, "fast")
+        .into_iter()
+        .filter(|r| r.1 == READ_OUTCOME_PRODUCER)
+        .map(|r| r.0)
+        .collect();
+    assert_eq!(
+        fast_openings,
+        vec![0, RI_EVICT_DUE + 1],
+        "the fast consumer opens at step 0 and at the window head"
+    );
+    ri_assert_window_head_bag_verifies(&live, "evict_window_head.mcap");
+}
+
+/// A window head's first read that pops a batch names its writer on the first
+/// batch frame: the slow consumer's read at step 11 pops two frames, and its
+/// records there are the annotation, the batch frame of the older frame (9)
+/// and the read naming the newer (10), popped 2. The annotation repeats the
+/// batch frame's sequence. Fed under `--verify`, every frame of that batch is
+/// fed by its identity and the consumers' reads equal the live run's.
+#[test]
+#[serial]
+fn a_window_head_read_that_pops_a_batch_names_its_writer_on_the_first_batch_frame() {
+    use cerulion_core::trace_ring::READ_OUTCOME_PRODUCER;
+    let live = ri_evict_live_at_window_head();
+    let slow_idx = live
+        .rec
+        .node_ids
+        .iter()
+        .position(|id| id == "slow")
+        .expect("the slow consumer is in the manifest") as u32;
+    let at_head: Vec<(u16, u64, u32)> = live
+        .rec
+        .trace
+        .iter()
+        .filter(|r| {
+            r.record_type == RECORD_TYPE_READ_OUTCOME
+                && r.node_idx == slow_idx
+                && r.step == RI_EVICT_DUE + 3
+        })
+        .map(|r| {
+            let kind = unpack_read_outcome_meta(r.global_level).1;
+            let popped = if kind == READ_OUTCOME_PRODUCER {
+                0
+            } else {
+                unpack_read_outcome_popped(r.duration_ns)
+            };
+            (kind, r.fire_time_ns, popped)
+        })
+        .collect();
+    assert_eq!(
+        at_head,
+        vec![
+            (READ_OUTCOME_PRODUCER, 9, 0),
+            (cerulion_core::trace_ring::READ_OUTCOME_BATCH_FRAME, 9, 0),
+            (READ_OUTCOME_SERVED, 10, 2),
+        ],
+        "the annotation opens the run on the batch's first frame"
+    );
+    ri_assert_window_head_bag_verifies(&live, "evict_window_head_batch.mcap");
+}
+
+/// A rewritten window-head annotation that adds a second writer to an
+/// unlabeled topic's reads refuses the feed under `--verify`, before the first
+/// step. The fast
+/// consumer's annotation at the step-9 head is rewritten to a token no port of
+/// the graph hashes to; the head is only where that annotation sits, and the
+/// refusal is the topic's writer count, not a check of the head itself. The
+/// topic has one writer, so its frames carry no producer
+/// labels and the feed keys them by sequence alone; the reads of the topic then
+/// name two writers, the real one and the rewritten one, and no frame can be
+/// attributed (`read_identity_frames_unattributed`, exit 2). The feed walks
+/// stage by stage, so the refusal names the first read of the first stage that
+/// pops: the slow consumer's first fire, at step 2, which serves frame 1 under
+/// the real writer. CONTROL: the same recording with its annotation intact
+/// verifies.
+#[test]
+#[serial]
+fn a_window_head_annotation_naming_a_second_writer_on_an_unlabeled_topic_refuses_the_feed() {
+    let mut live = ri_evict_live_at_window_head();
+    ri_assert_window_head_bag_verifies(&live, "evict_right_head.mcap");
+    let node_idx = |node: &str| {
+        live.rec
+            .node_ids
+            .iter()
+            .position(|id| id == node)
+            .expect("the consumer is in the manifest") as u32
+    };
+    let (fast_idx, slow_idx) = (node_idx("fast"), node_idx("slow"));
+    let is_annotation = |r: &TraceRingRecord| {
+        r.record_type == RECORD_TYPE_READ_OUTCOME
+            && unpack_read_outcome_meta(r.global_level).1
+                == cerulion_core::trace_ring::READ_OUTCOME_PRODUCER
+    };
+    let real_writer = live
+        .rec
+        .trace
+        .iter()
+        .find(|r| is_annotation(r) && r.node_idx == slow_idx)
+        .map(|r| r.duration_ns)
+        .expect("the slow consumer's run opens with an annotation");
+    let mut rewritten = 0;
+    for r in live.rec.trace.iter_mut() {
+        if is_annotation(r) && r.node_idx == fast_idx && r.step == RI_EVICT_DUE + 1 {
+            assert_eq!(r.duration_ns, real_writer, "PREMISE: one writer");
+            r.duration_ns = 0xDEAD_BEEF;
+            rewritten += 1;
+        }
+    }
+    assert_eq!(rewritten, 1, "PREMISE: one annotation at the window head");
+    let dir = tempfile::tempdir().unwrap();
+    let bag = dir.path().join("evict_wrong_head.mcap");
+    ri_bag(&live.rec, &bag, ri_free_run_recorder_json());
+    let (refused, _) = ri_replay(
+        &bag,
+        ri_evict_factories,
+        replay_engine::ReplayPurpose::Verify,
+    );
+    let err = refused.expect_err("a wrong writer at the window head is refused");
+    assert_eq!(err.exit_code(), 2);
+    match &err {
+        ReplayError::ReadLogNotEnforceable {
+            edge,
+            cause,
+            detail,
+        } => {
+            assert_eq!(edge.as_deref(), Some("slow.inp"), "{err:?}");
+            assert_eq!(cause, "read_identity_frames_unattributed", "{err:?}");
+            assert_eq!(
+                err.to_string(),
+                format!(
+                    "this recording's read log cannot be enforced on edge slow.inp \
+                     [read_identity_frames_unattributed]: {detail}"
+                )
+            );
+            assert_eq!(
+                detail,
+                &format!(
+                    "node 'slow', input 'inp' (topic '/riev/src/out'), step 2, writer \
+                     {real_writer:016x}, sequence 1: the topic's frames carry no writer labels \
+                     while its reads name 2 writers, so no frame can be attributed"
+                )
+            );
+        }
+        other => panic!("expected ReadLogNotEnforceable, got {other:?}"),
+    }
+}
+
+/// A wrong writer at the head of a mid-run bag, on a topic with one writer and
+/// no producer labels, is fed by sequence and passes under `--verify`. The
+/// stopped latest sink's bag ([`ls_window_head_bag`]) begins at the window
+/// head, so the one annotation of the sink's reads in it is the drain site's
+/// at step 4, which restates the counter's writer; it is rewritten to a token
+/// no port of the bag's `publishers` table hashes to. The replay looks up a
+/// frame of a topic with no producer label by its wire sequence alone, since
+/// such a topic had one writer, and does not check the token a run's
+/// annotation names against the `publishers` table: that table lists only the
+/// recording's own node outputs, while a token names whichever publisher wrote
+/// the frame, so an external input's genuine token is never in it. Hand
+/// count, as for the intact bag: eight reads, eight frames, a clean read log
+/// over the sink's one edge, and exit 0.
+#[test]
+#[serial]
+fn a_wrong_writer_at_a_mid_run_window_head_on_an_unlabeled_topic_is_fed_by_sequence() {
+    let mut rec = ls_reference_at_window_head(2);
+    let sink_idx = rec
+        .node_ids
+        .iter()
+        .position(|id| id == LS_SINK)
+        .expect("the sink is in the manifest") as u32;
+    let is_annotation = |r: &TraceRingRecord| {
+        r.record_type == RECORD_TYPE_READ_OUTCOME
+            && unpack_read_outcome_meta(r.global_level).1
+                == cerulion_core::trace_ring::READ_OUTCOME_PRODUCER
+    };
+    let counter_token =
+        cerulion_core::wire::fnv1a_hash(&real_publisher_id(&rec, CP_NODE, "out").to_le_bytes());
+    const WRONG: u64 = 0xDEAD_BEEF;
+    let port_tokens: Vec<u64> = rec
+        .publisher_ids
+        .values()
+        .flatten()
+        .map(|(_, id)| cerulion_core::wire::fnv1a_hash(&id.to_le_bytes()))
+        .collect();
+    assert!(
+        !port_tokens.contains(&WRONG),
+        "PREMISE: no port of the publishers table hashes to the rewritten token"
+    );
+    let mut rewritten = Vec::new();
+    for r in rec.trace.iter_mut() {
+        if is_annotation(r) && r.node_idx == sink_idx && r.step >= LS_FIRST_STEP {
+            rewritten.push((r.step, read_site_role(r.global_level), r.duration_ns));
+            r.duration_ns = WRONG;
+        }
+    }
+    assert_eq!(
+        rewritten,
+        vec![(LS_FIRST_STEP, ReadSiteRole::Drain, counter_token)],
+        "PREMISE: the bag's one annotation of the sink is the drain site's restated writer \
+         at the window head"
+    );
+    let dir = tempfile::tempdir().unwrap();
+    let bag = write_stop_resumed_bag(
+        &dir,
+        "ls_wrong_head_writer.mcap",
+        &rec,
+        &ls_stopped_part(&rec),
+        ri_free_run_recorder_json(),
+    );
+    let (verified, _) = ri_replay(
+        &bag,
+        || ls_factories(SinkFailure::Fatal(2.0)),
+        replay_engine::ReplayPurpose::Verify,
+    );
+    let verified = verified.expect("a wrong writer on an unlabeled topic is fed by sequence");
+    assert_eq!(ri_assert_fed(&verified), (8, 8), "{verified:?}");
+    match &verified.read_log {
+        replay_engine::ReadLogStatus::VerifiedClean { edges_compared, .. } => {
+            assert_eq!(*edges_compared, 1, "{:?}", verified.read_log)
+        }
+        other => panic!("expected a clean read log, got {other:?}"),
+    }
+    assert!(verified.passed, "{verified:?}");
+    assert_eq!(resim_exit(&verified, true), 0);
+}
+
+// ===========================================================================
+// A stage at its rim across a window head
+// ===========================================================================
+
+/// A writer that fires every millisecond, so each 5 ms step publishes a burst.
+#[cerulion_node(period_ms = 1)]
+#[derive(Default)]
+struct RimBurstWriter {
+    #[output]
+    out: Vector3,
+    counter: f64,
+}
+
+#[cerulion_node_impl]
+impl RimBurstWriter {
+    fn tick(&mut self) -> Result<(), NodeError> {
+        self.counter += 1.0;
+        self.out.x = self.counter;
+        Ok(())
+    }
+}
+
+/// A per-message consumer whose queue holds a whole step's burst.
+#[cerulion_node]
+#[derive(Default)]
+struct RimFifoSink {
+    #[input(trigger, depth = 8)]
+    inp: Vector3,
+}
+
+#[cerulion_node_impl]
+impl RimFifoSink {
+    fn tick(&mut self) -> Result<(), NodeError> {
+        Ok(())
+    }
+}
+
+/// The burst writer and two FIFO sinks of it.
+fn rim_yaml() -> &'static str {
+    "name: rim\nprefix: rim\nnodes:\n\
+     \x20 - id: src\n    type: rim_burst_writer\n    outputs:\n      - name: out\n        schema: geometry_msgs/Vector3\n\
+     \x20 - id: near\n    type: rim_fifo_sink\n    inputs:\n      - name: inp\n        source: src/out\n\
+     \x20 - id: far\n    type: rim_fifo_sink\n    inputs:\n      - name: inp\n        source: src/out\n"
+}
+
+fn rim_factories() -> IndexMap<String, Box<dyn NodeEntry>> {
+    factories(vec![
+        (
+            "src",
+            Box::new(RimBurstWriterEntry::with_state(RimBurstWriter::default()))
+                as Box<dyn NodeEntry>,
+        ),
+        (
+            "near",
+            Box::new(RimFifoSinkEntry::with_state(RimFifoSink::default())) as Box<dyn NodeEntry>,
+        ),
+        (
+            "far",
+            Box::new(RimFifoSinkEntry::with_state(RimFifoSink::default())) as Box<dyn NodeEntry>,
+        ),
+    ])
+}
+
+/// The rim both FIFO sinks of [`rim_yaml`] arm in [`rim_live`]: one step's
+/// burst of five reads, and no slot for an opening besides. The rim the stage
+/// derives is 75, `max(8 + 64, 2 * 8 + 1) + 1 + 2` (depth 8, a data trigger's
+/// carry clamp of 64, one slot of headroom, two run openings).
+const RIM_STEADY: u32 = 5;
+/// The step a checkpoint is due at in [`rim_live`]: its window head is the
+/// step after.
+const RIM_DUE: u64 = 5;
+const RIM_STEPS: usize = 12;
+
+/// The rim fixture recorded with both sinks armed at [`RIM_STEADY`] and a
+/// checkpoint due at [`RIM_DUE`], its window head reopening the nodes
+/// `reopens` accepts.
+fn rim_live(reopens: fn(&str) -> bool) -> Recording {
+    use cerulion_core::read_outcome::ReadStageRole::Body;
+    let staging = ReferenceStaging {
+        rims: vec![("near", 0, Body, RIM_STEADY), ("far", 0, Body, RIM_STEADY)],
+        reopens,
+    };
+    let rec = record_reference_impl_fed(
+        rim_yaml(),
+        rim_factories,
+        &[],
+        &[DELTA_MS; RIM_STEPS],
+        16,
+        true,
+        None,
+        &[],
+        &[RIM_DUE],
+        Some(&staging),
+    );
+    assert_eq!(
+        rec.stage_rows,
+        serde_json::json!({"far": [[0, 0, RIM_STEADY]], "near": [[0, 0, RIM_STEADY]]}),
+        "the run states the rims it armed"
+    );
+    rec
+}
+
+/// `node`'s read records at `step` as `(kind, served sequence, popped)`, the
+/// `popped` field read off the aux word of every record but an annotation.
+fn rim_reads(rec: &Recording, node: &str, step: u64) -> Vec<(u16, u64, u32)> {
+    use cerulion_core::trace_ring::{unpack_read_outcome_meta_full, unpack_read_outcome_popped};
+    let idx = rec
+        .node_ids
+        .iter()
+        .position(|id| id == node)
+        .expect("the sink is in the manifest") as u32;
+    rec.trace
+        .iter()
+        .filter(|r| {
+            r.record_type == RECORD_TYPE_READ_OUTCOME && r.node_idx == idx && r.step == step
+        })
+        .map(|r| {
+            let kind = unpack_read_outcome_meta_full(r.global_level).1;
+            let popped = if kind == cerulion_core::trace_ring::READ_OUTCOME_PRODUCER {
+                0
+            } else {
+                unpack_read_outcome_popped(r.duration_ns)
+            };
+            (kind, r.fire_time_ns, popped)
+        })
+        .collect()
+}
+
+/// A sink's records at `step` when its writer run opens there. The writer
+/// publishes frames `5 * step` to `5 * step + 4` in the step, and each drain
+/// of the FIFO sink pops one. The opening pair takes two slots, the next three
+/// reads fill the rim of five, and the fifth read is dropped there, so the
+/// window ends in a marker of one dropped record.
+fn rim_opened_window(step: u64) -> Vec<(u16, u64, u32)> {
+    use cerulion_core::trace_ring::{READ_OUTCOME_PRODUCER, READ_OUTCOME_TRUNCATED};
+    let first = 5 * step;
+    let mut out = vec![(READ_OUTCOME_PRODUCER, first, 0)];
+    out.extend((first..first + 4).map(|seq| (READ_OUTCOME_DRAINED_BATCH, seq, 1)));
+    out.push((READ_OUTCOME_TRUNCATED, READ_OUTCOME_NO_FRAME, 1));
+    out
+}
+
+/// A sink's records at `step` when its writer run continues: the five reads
+/// fill the rim exactly.
+fn rim_continued_window(step: u64) -> Vec<(u16, u64, u32)> {
+    (5 * step..5 * step + 5)
+        .map(|seq| (READ_OUTCOME_DRAINED_BATCH, seq, 1))
+        .collect()
+}
+
+/// `node`'s recorded windows against the hand oracle: opened at step 0 and,
+/// when `reopened`, at the window head, and continued everywhere else.
+fn rim_assert_windows(rec: &Recording, node: &str, reopened: bool) {
+    for step in 0..RIM_STEPS as u64 {
+        let opens = step == 0 || (reopened && step == RIM_DUE + 1);
+        let want = if opens {
+            rim_opened_window(step)
+        } else {
+            rim_continued_window(step)
+        };
+        assert_eq!(rim_reads(rec, node, step), want, "{node} at step {step}");
+    }
+}
+
+/// A one-rank lockstep bag whose FIFO sinks sit at their rim, with a
+/// checkpoint due mid-pass. A lockstep replay arms no read gate, so both
+/// stages are ungated and their read logs are compared position by position.
+/// The window head opens each sink's writer run again, so the recording's head
+/// window holds the opening and drops the step's fifth read, as its first
+/// window did. A neutral `--resim all` from step 0 replays both sinks at the
+/// rims the bag states and reopens their runs at the flagged boundary, so its
+/// stages drop the same read and the read log matches the recording's: no
+/// divergence, both edges compared, and the run passes.
+#[test]
+#[serial]
+fn an_ungated_stage_at_its_rim_reads_the_same_log_across_a_mid_pass_window_head() {
+    let rec = rim_live(|_| true);
+    rim_assert_windows(&rec, "near", true);
+    rim_assert_windows(&rec, "far", true);
+    let dir = tempfile::tempdir().unwrap();
+    let bag = dir.path().join("rim_window_head.mcap");
+    // One writer, so the topic's frames carry no producer labels.
+    ri_bag_labelled(
+        &rec,
+        &bag,
+        pre_stamp_recorder_json(replay_engine::CoordinationMode::Lockstep),
+        false,
+    );
+    let (outcome, _) = ri_replay(&bag, rim_factories, replay_engine::ReplayPurpose::Resim);
+    let outcome = outcome.expect("the neutral resim runs");
+    assert!(
+        outcome.read_log_divergence.is_none(),
+        "{:?}",
+        outcome.read_log_divergence
+    );
+    match &outcome.read_log {
+        replay_engine::ReadLogStatus::VerifiedClean { edges_compared, .. } => {
+            assert_eq!(*edges_compared, 2, "{:?}", outcome.read_log)
+        }
+        other => panic!("expected a clean read log, got {other:?}"),
+    }
+    assert!(outcome.passed, "{outcome:?}");
+}
+
+/// The rim fixture's process split: `far` alone on rank 1.
+fn rim_rank_of(id: &str) -> u32 {
+    u32::from(id == "far")
+}
+
+/// Write the rank-0-reopened rim recording as a two-rank lockstep bag: rank
+/// 1's boundaries carry no flag, as a rank whose recorder failed to open its
+/// arm writes them, and each rank states its own sink's rim.
+fn rim_two_rank_bag(rec: &Recording, path: &std::path::Path) {
+    write_multi_rank_bag_impl(
+        rec,
+        rim_rank_of,
+        2,
+        MpLayout::RankBlocks,
+        path,
+        |per_rank| {
+            let flagged = |rank: &[TraceRingRecord]| -> Vec<u64> {
+                rank.iter()
+                    .filter(|r| {
+                        r.record_type == RECORD_TYPE_STEP_BOUNDARY
+                            && r.global_level == STEP_BOUNDARY_FLAG_RUNS_REOPENED
+                    })
+                    .map(|r| r.step)
+                    .collect()
+            };
+            assert_eq!(flagged(&per_rank[0]), vec![RIM_DUE + 1], "rank 0's flag");
+            for r in per_rank[1].iter_mut() {
+                if r.record_type == RECORD_TYPE_STEP_BOUNDARY {
+                    r.global_level = 0;
+                }
+            }
+            assert!(flagged(&per_rank[1]).is_empty(), "rank 1 carries no flag");
+        },
+        None,
+        Some(pre_stamp_recorder_json(
+            replay_engine::CoordinationMode::Lockstep,
+        )),
+        None,
+        &[],
+        ProducerAttributionFixture {
+            publishers: Some(ri_publishers(rec)),
+            labels: &[],
+        },
+        Some(&|rank| {
+            let rows = match rank {
+                0 => serde_json::json!({"near": [[0, 0, RIM_STEADY]]}),
+                _ => serde_json::json!({"far": [[0, 0, RIM_STEADY]]}),
+            };
+            Some(serde_json::json!({"capacities": rows, "scalar": 0}))
+        }),
+        &[],
+    );
+}
+
+/// A two-rank lockstep bag whose rank 1 carries no reopen flag, because its
+/// recorder failed to open its arm: the recording reopened rank 0's stages at
+/// the window head and left rank 1's alone. Both FIFO sinks sit at their rim,
+/// so rank 0's `near` drops the head window's fifth read and rank 1's `far`
+/// reads all five. A neutral `--resim all` reopens each rank's stages on that
+/// rank's own flag, so `near` drops the same read and `far` drops none, and the
+/// read log matches the recording's: no divergence, both edges compared.
+#[test]
+#[serial]
+fn a_lockstep_bag_reopens_each_ranks_stages_on_its_own_flag() {
+    let rec = rim_live(|node| rim_rank_of(node) == 0);
+    rim_assert_windows(&rec, "near", true);
+    rim_assert_windows(&rec, "far", false);
+    let dir = tempfile::tempdir().unwrap();
+    let bag = dir.path().join("rim_lockstep.mcap");
+    rim_two_rank_bag(&rec, &bag);
+    let (outcome, _) = ri_replay(&bag, rim_factories, replay_engine::ReplayPurpose::Resim);
+    let outcome = outcome.expect("the neutral resim runs");
+    assert!(
+        outcome.read_log_divergence.is_none(),
+        "{:?}",
+        outcome.read_log_divergence
+    );
+    match &outcome.read_log {
+        replay_engine::ReadLogStatus::VerifiedClean { edges_compared, .. } => {
+            assert_eq!(*edges_compared, 2, "{:?}", outcome.read_log)
+        }
+        other => panic!("expected a clean read log, got {other:?}"),
+    }
+    assert!(outcome.passed, "{outcome:?}");
+}
+
 /// Three writers on ONE `multi_publisher_topics` topic, read per message.
 fn ri_multi_writer_yaml() -> &'static str {
     "name: rimw\nprefix: rimw\nmulti_publisher_topics:\n  - /rimw/bus\nnodes:\n\
@@ -42414,6 +51516,72 @@ fn ri_multi_writer_factories() -> IndexMap<String, Box<dyn NodeEntry>> {
             })),
         ),
     ])
+}
+
+/// A multi-writer edge at a window head is unchanged: such an edge names the
+/// writer before every read whatever its runs, so the reopen adds no record.
+/// Hand rule over the sink's read log: every read that serves a frame directly
+/// follows the annotation naming its writer, which repeats its sequence, and no
+/// annotation stands anywhere else, at the window head after [`RI_EVICT_DUE`]
+/// as at every other step. The `--verify` of the bag is fed and every replayed
+/// read equals the live one.
+#[test]
+#[serial]
+fn a_multi_writer_edge_at_a_window_head_is_unchanged() {
+    use cerulion_core::trace_ring::READ_OUTCOME_PRODUCER;
+    ri_take();
+    let rec = record_reference_impl_fed(
+        ri_multi_writer_yaml(),
+        ri_multi_writer_factories,
+        &[],
+        &vec![DELTA_MS; RI_STEPS],
+        16,
+        true,
+        None,
+        &[],
+        &[RI_EVICT_DUE],
+        None,
+    );
+    let live = RiLive {
+        rec,
+        reads: ri_take(),
+    };
+    let reads = ri_node_reads(&live.rec, "sink");
+    let mut at_head = 0;
+    for (i, &(step, kind, seq, _)) in reads.iter().enumerate() {
+        if kind == READ_OUTCOME_PRODUCER {
+            let next = reads.get(i + 1).copied();
+            assert!(
+                next.is_some_and(|(s, k, q, _)| s == step
+                    && k != READ_OUTCOME_PRODUCER
+                    && q == seq),
+                "the annotation at step {step} names the read right after it: {next:?}"
+            );
+        } else if seq != READ_OUTCOME_NO_FRAME {
+            assert!(
+                i > 0 && reads[i - 1].1 == READ_OUTCOME_PRODUCER,
+                "the read of frame {seq} at step {step} follows its annotation"
+            );
+            if step == RI_EVICT_DUE + 1 {
+                at_head += 1;
+            }
+        }
+    }
+    assert!(at_head > 0, "PREMISE: the sink reads at the window head");
+    let dir = tempfile::tempdir().unwrap();
+    let bag = dir.path().join("ri_three_writers_window_head.mcap");
+    ri_bag(&live.rec, &bag, ri_free_run_recorder_json());
+    let (outcome, replayed) = ri_replay(
+        &bag,
+        ri_multi_writer_factories,
+        replay_engine::ReplayPurpose::Verify,
+    );
+    let outcome = outcome.expect("the fed replay runs");
+    ri_assert_fed(&outcome);
+    let judged = ri_judge(&live.reads, &replayed, &[RI_SINK]).unwrap_or_else(|e| panic!("{e}"));
+    assert!(judged >= RI_MIN_READS, "{judged}");
+    assert!(outcome.passed, "{outcome:?}");
+    assert_eq!(resim_exit(&outcome, true), 0);
 }
 
 /// A live run, recorded with its read log, and what each consumer observed.
@@ -42587,6 +51755,34 @@ fn ri_ranked_bag_with_labels(
     label_rows: &[(String, cerulion_bag::ProducerAttribution, u128)],
     recorder_json: Vec<u8>,
 ) {
+    ri_ranked_bag_cut(
+        rec,
+        path,
+        rank_of,
+        rank_count,
+        label_rows,
+        recorder_json,
+        |_| {},
+        None,
+    );
+}
+
+/// [`ri_ranked_bag_with_labels`], each rank's trace stream passed through
+/// `tweak` first, with `flashback` as the `__cerulion/flashback.json` manifest
+/// where it is given.
+// Every argument is one independent knob of the bag.
+#[allow(clippy::too_many_arguments)]
+fn ri_ranked_bag_cut(
+    rec: &Recording,
+    path: &std::path::Path,
+    rank_of: impl Fn(&str) -> u32 + Copy,
+    rank_count: u32,
+    label_rows: &[(String, cerulion_bag::ProducerAttribution, u128)],
+    recorder_json: Vec<u8>,
+    tweak: impl FnOnce(&mut Vec<Vec<TraceRingRecord>>),
+    flashback: Option<serde_json::Value>,
+) {
+    let flashback = flashback.map(|manifest| serde_json::to_vec(&manifest).unwrap());
     let stage_rows = rec.stage_rows.clone();
     let staging = move |rank: u32| -> Option<serde_json::Value> {
         let rows: serde_json::Map<String, serde_json::Value> = stage_rows
@@ -42609,7 +51805,7 @@ fn ri_ranked_bag_with_labels(
         rank_count,
         MpLayout::PerStepBatches,
         path,
-        |_| {},
+        tweak,
         None,
         Some(recorder_json),
         None,
@@ -42619,7 +51815,11 @@ fn ri_ranked_bag_with_labels(
             labels: &labels,
         },
         Some(&staging),
-        &[],
+        &flashback
+            .as_deref()
+            .map(|bytes| ("__cerulion/flashback.json", bytes))
+            .into_iter()
+            .collect::<Vec<_>>(),
     );
 }
 
@@ -42697,6 +51897,55 @@ fn ri_replay_stamped(
     record_health: RecordHealthReport,
     record_out: Option<std::path::PathBuf>,
 ) -> (Result<ReplayOutcome, ReplayError>, Vec<RiRead>) {
+    ri_replay_full(
+        bag,
+        make,
+        purpose,
+        duration_bound_ns,
+        feed_index_budget,
+        None,
+        report_path,
+        record_health,
+        record_out,
+    )
+}
+
+/// [`ri_replay_stamped`] with an explicit `--verifier-record-budget`.
+#[allow(clippy::too_many_arguments)]
+fn ri_replay_with_verifier_budget(
+    bag: &std::path::Path,
+    make: impl Fn() -> IndexMap<String, Box<dyn NodeEntry>>,
+    purpose: replay_engine::ReplayPurpose,
+    duration_bound_ns: Option<u64>,
+    verifier_record_budget: Option<u64>,
+    report_path: Option<std::path::PathBuf>,
+    record_out: Option<std::path::PathBuf>,
+) -> (Result<ReplayOutcome, ReplayError>, Vec<RiRead>) {
+    ri_replay_full(
+        bag,
+        make,
+        purpose,
+        duration_bound_ns,
+        None,
+        verifier_record_budget,
+        report_path,
+        RecordHealthReport::Absent,
+        record_out,
+    )
+}
+
+#[allow(clippy::too_many_arguments)]
+fn ri_replay_full(
+    bag: &std::path::Path,
+    make: impl Fn() -> IndexMap<String, Box<dyn NodeEntry>>,
+    purpose: replay_engine::ReplayPurpose,
+    duration_bound_ns: Option<u64>,
+    feed_index_budget: Option<u64>,
+    verifier_record_budget: Option<u64>,
+    report_path: Option<std::path::PathBuf>,
+    record_health: RecordHealthReport,
+    record_out: Option<std::path::PathBuf>,
+) -> (Result<ReplayOutcome, ReplayError>, Vec<RiRead>) {
     ri_take();
     // The plan `run_replay` builds: the input bag's user channels and catalog,
     // and no current-workspace schema, so each channel's hash comes from the
@@ -42739,6 +51988,7 @@ fn ri_replay_stamped(
         record_health,
         duration_bound_ns,
         feed_index_budget,
+        verifier_record_budget,
         report_path,
         fire_tap: None,
         tolerance: None,
@@ -43069,6 +52319,220 @@ fn a_fed_replay_of_a_consumer_whose_bag_states_no_staging_rows_is_refused_by_nam
     assert!(replayed.is_empty(), "no step ran: {replayed:?}");
 }
 
+/// The warning a `BagWriter` dropped without `finalize` logs.
+const RO_UNFINALIZED_WARNING: &str = "BagWriter dropped without finalize()";
+
+/// The eviction graph's one produced topic, which `src` writes.
+const RO_SRC_TOPIC: &str = "/riev/src/out";
+
+/// The payloads `bag` holds on `topic`, in file order.
+fn ro_frames(bag: &std::path::Path, topic: &str) -> Vec<Vec<u8>> {
+    BagReader::open(bag)
+        .expect("the bag opens")
+        .messages()
+        .expect("the bag's messages")
+        .map(|m| m.expect("a readable message"))
+        .filter(|m| m.topic == topic)
+        .map(|m| m.data)
+        .collect()
+}
+
+/// A `--verify` of the eviction graph's `bag` that writes `--record-out` to
+/// `out` and `--report` to `report` when it is given.
+fn ro_verify(
+    bag: &std::path::Path,
+    out: &std::path::Path,
+    report: Option<std::path::PathBuf>,
+) -> Result<ReplayOutcome, ReplayError> {
+    ri_replay_stamped(
+        bag,
+        ri_evict_factories,
+        replay_engine::ReplayPurpose::Verify,
+        None,
+        None,
+        report,
+        RecordHealthReport::Absent,
+        Some(out.to_path_buf()),
+    )
+    .0
+}
+
+/// A finished `--record-out` bag of a passing `--verify` of the eviction
+/// graph holds `src`'s re-executed frames, which equal the frames `bag`
+/// recorded live.
+fn ro_assert_finished(outcome: &ReplayOutcome, out: &std::path::Path, bag: &std::path::Path) {
+    assert!(outcome.passed, "{:?}", outcome.violations);
+    assert_eq!(
+        outcome.record_out.as_deref(),
+        Some(out.display().to_string().as_str()),
+        "{:?}",
+        outcome.record_out_error
+    );
+    assert!(
+        matches!(
+            BagReader::open(out)
+                .expect("the output bag opens")
+                .completeness()
+                .expect("the output bag states its completeness"),
+            cerulion_bag::BagCompleteness::Finalized
+        ),
+        "the output bag is finalized"
+    );
+    let recorded = ro_frames(bag, RO_SRC_TOPIC);
+    assert!(
+        recorded.len() >= RI_MIN_READS,
+        "PREMISE: src recorded frames: {}",
+        recorded.len()
+    );
+    assert_eq!(
+        ro_frames(out, RO_SRC_TOPIC),
+        recorded,
+        "the output holds src's re-executed frames"
+    );
+}
+
+/// No captured line is the writer's warning that a bag was left unfinished.
+fn ro_assert_no_writer_warning(lines: &[&str]) -> Result<(), String> {
+    match lines
+        .iter()
+        .filter(|l| l.contains(RO_UNFINALIZED_WARNING))
+        .collect::<Vec<_>>()
+        .as_slice()
+    {
+        [] => Ok(()),
+        warned => Err(format!("no writer warning after a refusal: {warned:?}")),
+    }
+}
+
+/// **A `--verify` refused before its first step writes no `--record-out`
+/// bag and logs no writer warning.**
+///
+/// The refusal is the read-log budget's: under a budget of one read the rank's
+/// read log is declined and the verify is refused before rank 0 runs a step,
+/// with exit 2. The output path is never created, and a path whose directory
+/// does not exist does not change the verdict, because the output is opened
+/// only after the bag's whole-run checks. CONTROL on the same bag: at the
+/// shipped budget the verify passes and its output bag is finished.
+#[test]
+#[serial]
+#[tracing_test::traced_test]
+fn a_verify_refused_before_its_first_step_writes_no_output_bag() {
+    let dir = tempfile::tempdir().unwrap();
+    let bag = ri_evict_bag(dir.path());
+    let control = dir.path().join("ro_control.mcap");
+    let outcome = ro_verify(&bag, &control, None).expect("the control verifies");
+    ro_assert_finished(&outcome, &control, &bag);
+
+    let _budget = replay_engine::override_read_log_record_budget(1);
+    let refused = |out: &std::path::Path| {
+        let err = ro_verify(&bag, out, None)
+            .expect_err("a read log over its budget is refused before the first step");
+        assert_eq!(err.exit_code(), 2, "{err}");
+        let msg = err.to_string();
+        assert!(
+            msg.contains("read_identity_unplanned")
+                && msg.contains("verifier_declined_read_log_budget"),
+            "the refusal is the read-log budget's: {msg}"
+        );
+    };
+    let out = dir.path().join("ro_refused.mcap");
+    refused(&out);
+    assert!(!out.exists(), "a refused verify writes no output bag");
+    let uncreatable = dir.path().join("no_such_dir").join("ro_refused.mcap");
+    refused(&uncreatable);
+    assert!(
+        !uncreatable.parent().unwrap().exists(),
+        "nothing is created"
+    );
+    logs_assert(ro_assert_no_writer_warning);
+}
+
+/// **A `--verify` refused at its first pass leaves no `--record-out` bag and
+/// logs no writer warning.**
+///
+/// The refusal is the frame budget's: under a budget of one frame, the rank's
+/// pass declines its frame index and the verify is refused with exit 2. The
+/// output bag is created before the pass, so this is the drop path: the bag is
+/// removed and its writer abandoned. PREMISE in the same body: under the same
+/// budget a path in a missing directory fails the run with exit 5 instead,
+/// because the open comes before this refusal.
+#[test]
+#[serial]
+#[tracing_test::traced_test]
+fn a_verify_refused_at_its_first_pass_leaves_no_output_bag() {
+    let dir = tempfile::tempdir().unwrap();
+    let bag = ri_evict_bag(dir.path());
+    let _budget = replay_engine::override_frame_index_record_budget(1);
+    let uncreatable = dir
+        .path()
+        .join("no_such_dir")
+        .join("ro_refused_at_pass.mcap");
+    let err = ro_verify(&bag, &uncreatable, None).expect_err("the output cannot be created");
+    assert_eq!(err.exit_code(), 5, "PREMISE: the open comes first: {err}");
+    assert!(
+        err.to_string().contains("--record-out cannot create"),
+        "{err}"
+    );
+    let out = dir.path().join("ro_refused_at_pass.mcap");
+    let err = ro_verify(&bag, &out, None).expect_err("a frame index over its budget is refused");
+    assert_eq!(err.exit_code(), 2, "{err}");
+    assert!(
+        err.to_string()
+            .contains("verifier_declined_frame_index_budget"),
+        "the refusal is the frame budget's: {err}"
+    );
+    assert!(!out.exists(), "a refused verify leaves no output bag");
+    logs_assert(ro_assert_no_writer_warning);
+}
+
+/// **A `--verify` aborted after a rank wrote frames leaves no `--record-out`
+/// bag and logs no writer warning.**
+///
+/// `src` runs on rank 0 and its two readers on rank 1. Rank 0 reads nothing,
+/// so a frame budget of one frame holds its pass, which writes `src`'s frames
+/// to the output; rank 1 reads `src`'s recorded frames, more than one, so its
+/// pass is refused with exit 2. The partial report names rank 1 as the
+/// failing rank and rank 0 as completed. CONTROL on the same bag: at the
+/// shipped budget the verify passes and its output bag holds `src`'s frames.
+#[test]
+#[serial]
+#[tracing_test::traced_test]
+fn a_resim_aborted_after_a_rank_wrote_frames_leaves_no_output_bag() {
+    let live = ri_record(ri_evict_yaml(), ri_evict_factories);
+    let dir = tempfile::tempdir().unwrap();
+    let bag = dir.path().join("ro_two_rank.mcap");
+    ri_two_rank_bag(&live.rec, &bag, |id| id != "src");
+    let control = dir.path().join("ro_two_rank_control.mcap");
+    let outcome = ro_verify(&bag, &control, None).expect("the control verifies");
+    ro_assert_finished(&outcome, &control, &bag);
+
+    let out = dir.path().join("ro_two_rank_aborted.mcap");
+    let report = dir.path().join("ro_two_rank_aborted.json");
+    let err = {
+        let _budget = replay_engine::override_frame_index_record_budget(1);
+        ro_verify(&bag, &out, Some(report.clone())).expect_err("rank 1 is refused")
+    };
+    assert_eq!(err.exit_code(), 2, "{err}");
+    assert!(
+        err.to_string()
+            .contains("verifier_declined_frame_index_budget"),
+        "the refusal is the frame budget's: {err}"
+    );
+    let json: serde_json::Value =
+        serde_json::from_slice(&std::fs::read(&report).expect("the partial report is written"))
+            .expect("the partial report is JSON");
+    assert_eq!(json["aborted"]["failed_at_rank"], 1, "{json}");
+    assert_eq!(
+        json["rank_execution"]
+            .as_array()
+            .map(|ranks| ranks.iter().map(|r| r["rank"].clone()).collect::<Vec<_>>()),
+        Some(vec![serde_json::json!(0)]),
+        "rank 0 completed its pass: {json}"
+    );
+    assert!(!out.exists(), "an aborted verify leaves no output bag");
+    logs_assert(ro_assert_no_writer_warning);
+}
+
 /// The feed index bytes a fed replay of `bag` needs, read off the refusal a
 /// zero budget answers.
 fn ri_feed_index_need(bag: &std::path::Path, duration_bound_ns: Option<u64>) -> u64 {
@@ -43265,6 +52729,7 @@ fn two_concurrent_fed_replays_sharing_an_iceoryx2_config_do_not_cross_feeds() {
                     record_health: RecordHealthReport::Absent,
                     duration_bound_ns: None,
                     feed_index_budget: None,
+                    verifier_record_budget: None,
                     report_path: None,
                     fire_tap: None,
                     tolerance: None,
@@ -43394,6 +52859,648 @@ fn a_fed_consumer_rank_built_before_its_producer_rank_reproduces_its_reads() {
     assert!(outcome.passed, "{:?}", outcome.violations);
 }
 
+// ---------------------------------------------------------------------------
+// Cross-rank non-trigger latest-value reader mixing live drop_oldest
+// evictions with Held(body) reads (two ranks: fast producer on rank 0,
+// trigger_src + latest-value reader on rank 1).
+// ---------------------------------------------------------------------------
+
+const CLV_STEPS: usize = 20;
+const CLV_READER: f64 = 11.0;
+const CLV_PRODUCER_TOPIC: &str = "/clv/producer/out";
+const CLV_TRIGGER_TOPIC: &str = "/clv/trigger_src/out";
+const CLV_READER_TOPIC: &str = "/clv/reader/out";
+
+/// Fast producer (five ticks per 5 ms step) with deterministic active and quiet
+/// windows. Active steps publish five frames (overflowing a shallow
+/// `drop_oldest` latest-value queue); quiet steps leave `out` untouched so
+/// lazy-loan publishes nothing and the downstream reader records `Held(body)`.
+#[cerulion_node(period_ms = 1)]
+#[derive(Default)]
+struct ClvBurstQuietProducer {
+    #[output]
+    out: Vector3,
+    tick_count: u64,
+    published: u64,
+}
+
+#[cerulion_node_impl]
+impl ClvBurstQuietProducer {
+    fn tick(&mut self) -> Result<(), NodeError> {
+        let step = self.tick_count / 5;
+        self.tick_count += 1;
+        if matches!(step, 0..=2 | 7..=9 | 13..=15) {
+            self.published += 1;
+            let n = self.published as f64;
+            self.out.x = n;
+            self.out.y = n * 10.0;
+            self.out.z = n * 100.0 + step as f64;
+        }
+        Ok(())
+    }
+}
+
+/// Trigger source on rank 1: one frame per 5 ms step, firing the reader every
+/// step across both active and quiet windows of the producer.
+#[cerulion_node(period_ms = 5)]
+#[derive(Default)]
+struct ClvTriggerSource {
+    #[output]
+    out: Vector3,
+    counter: f64,
+}
+
+#[cerulion_node_impl]
+impl ClvTriggerSource {
+    fn tick(&mut self) -> Result<(), NodeError> {
+        self.counter += 1.0;
+        self.out.x = self.counter;
+        Ok(())
+    }
+}
+
+/// Reader triggered on `trig` with a non-trigger `#[input(depth = 2)]`
+/// (`drop_oldest` latest-value) input `state`.
+#[cerulion_node]
+#[derive(Default)]
+struct ClvLatestReaderDepth2 {
+    #[input(trigger)]
+    trig: Vector3,
+    #[input(depth = 2)]
+    state: Vector3,
+    #[output]
+    out: Vector3,
+}
+
+#[cerulion_node_impl]
+impl ClvLatestReaderDepth2 {
+    fn tick(&mut self) -> Result<(), NodeError> {
+        self.out.x = self.trig.x;
+        self.out.y = self.state.x;
+        self.out.z = self.state.z;
+        ri_log(CLV_READER, self.trig.x, self.state.x, self.state.z);
+        Ok(())
+    }
+}
+
+/// Same reader with `#[input(depth = 1)]`: every `Served(body)` pops 1 frame
+/// after four live evictions and stages zero `BatchFrame` records.
+#[cerulion_node]
+#[derive(Default)]
+struct ClvLatestReaderDepth1 {
+    #[input(trigger)]
+    trig: Vector3,
+    #[input(depth = 1)]
+    state: Vector3,
+    #[output]
+    out: Vector3,
+}
+
+#[cerulion_node_impl]
+impl ClvLatestReaderDepth1 {
+    fn tick(&mut self) -> Result<(), NodeError> {
+        self.out.x = self.trig.x;
+        self.out.y = self.state.x;
+        self.out.z = self.state.z;
+        ri_log(CLV_READER, self.trig.x, self.state.x, self.state.z);
+        Ok(())
+    }
+}
+
+fn clv_yaml(reader_type: &str) -> String {
+    format!(
+        "name: clv\nprefix: clv\nnodes:\n\
+         \x20 - id: producer\n    type: clv_burst_quiet_producer\n    outputs:\n      - name: out\n        schema: geometry_msgs/Vector3\n\
+         \x20 - id: trigger_src\n    type: clv_trigger_source\n    outputs:\n      - name: out\n        schema: geometry_msgs/Vector3\n\
+         \x20 - id: reader\n    type: {reader_type}\n    inputs:\n      - name: trig\n        source: trigger_src/out\n      - name: state\n        source: producer/out\n    outputs:\n      - name: out\n        schema: geometry_msgs/Vector3\n"
+    )
+}
+
+fn clv_factories_depth2() -> IndexMap<String, Box<dyn NodeEntry>> {
+    factories(vec![
+        (
+            "producer",
+            Box::new(ClvBurstQuietProducerEntry::new()) as Box<dyn NodeEntry>,
+        ),
+        (
+            "trigger_src",
+            Box::new(ClvTriggerSourceEntry::new()) as Box<dyn NodeEntry>,
+        ),
+        (
+            "reader",
+            Box::new(ClvLatestReaderDepth2Entry::new()) as Box<dyn NodeEntry>,
+        ),
+    ])
+}
+
+fn clv_factories_depth1() -> IndexMap<String, Box<dyn NodeEntry>> {
+    factories(vec![
+        (
+            "producer",
+            Box::new(ClvBurstQuietProducerEntry::new()) as Box<dyn NodeEntry>,
+        ),
+        (
+            "trigger_src",
+            Box::new(ClvTriggerSourceEntry::new()) as Box<dyn NodeEntry>,
+        ),
+        (
+            "reader",
+            Box::new(ClvLatestReaderDepth1Entry::new()) as Box<dyn NodeEntry>,
+        ),
+    ])
+}
+
+fn clv_on_rank1(id: &str) -> bool {
+    id != "producer"
+}
+
+fn clv_record(
+    reader_type: &str,
+    make: impl Fn() -> IndexMap<String, Box<dyn NodeEntry>>,
+) -> RiLive {
+    ri_take();
+    let yaml = clv_yaml(reader_type);
+    let rec = record_reference_impl(&yaml, make, &[], &[DELTA_MS; CLV_STEPS], 16, true);
+    RiLive {
+        rec,
+        reads: ri_take(),
+    }
+}
+
+/// Hand-written oracle of `(trig.x, state.x, state.z)` observed by `reader` on
+/// every step `0..20`. Active steps (`0..=2`, `7..=9`, `13..=15`) publish five
+/// frames each so the reader serves the fifth frame after live evictions; quiet
+/// steps (`3..=6`, `10..=12`, `16..=19`) publish nothing so the reader holds
+/// the last served frame.
+const CLV_EXPECTED_READS: [(f64, f64, f64); CLV_STEPS] = [
+    (1.0, 5.0, 500.0),
+    (2.0, 10.0, 1001.0),
+    (3.0, 15.0, 1502.0),
+    (4.0, 15.0, 1502.0),
+    (5.0, 15.0, 1502.0),
+    (6.0, 15.0, 1502.0),
+    (7.0, 15.0, 1502.0),
+    (8.0, 20.0, 2007.0),
+    (9.0, 25.0, 2508.0),
+    (10.0, 30.0, 3009.0),
+    (11.0, 30.0, 3009.0),
+    (12.0, 30.0, 3009.0),
+    (13.0, 30.0, 3009.0),
+    (14.0, 35.0, 3513.0),
+    (15.0, 40.0, 4014.0),
+    (16.0, 45.0, 4515.0),
+    (17.0, 45.0, 4515.0),
+    (18.0, 45.0, 4515.0),
+    (19.0, 45.0, 4515.0),
+    (20.0, 45.0, 4515.0),
+];
+
+type ClvStateRead = (u64, u16, u64, u32);
+
+/// Hand-written read-log oracle for `reader.state`: `(step, kind, seq, popped)`.
+fn clv_expected_state_reads(served_popped: u32) -> Vec<ClvStateRead> {
+    vec![
+        (0, READ_OUTCOME_SERVED, 4, served_popped),
+        (1, READ_OUTCOME_SERVED, 9, served_popped),
+        (2, READ_OUTCOME_SERVED, 14, served_popped),
+        (3, READ_OUTCOME_HELD, 14, 0),
+        (4, READ_OUTCOME_HELD, 14, 0),
+        (5, READ_OUTCOME_HELD, 14, 0),
+        (6, READ_OUTCOME_HELD, 14, 0),
+        (7, READ_OUTCOME_SERVED, 19, served_popped),
+        (8, READ_OUTCOME_SERVED, 24, served_popped),
+        (9, READ_OUTCOME_SERVED, 29, served_popped),
+        (10, READ_OUTCOME_HELD, 29, 0),
+        (11, READ_OUTCOME_HELD, 29, 0),
+        (12, READ_OUTCOME_HELD, 29, 0),
+        (13, READ_OUTCOME_SERVED, 34, served_popped),
+        (14, READ_OUTCOME_SERVED, 39, served_popped),
+        (15, READ_OUTCOME_SERVED, 44, served_popped),
+        (16, READ_OUTCOME_HELD, 44, 0),
+        (17, READ_OUTCOME_HELD, 44, 0),
+        (18, READ_OUTCOME_HELD, 44, 0),
+        (19, READ_OUTCOME_HELD, 44, 0),
+    ]
+}
+
+fn clv_assert_reader_oracle(side: &str, reads: &[RiRead]) {
+    let by = ri_by_consumer(reads);
+    let actual: Vec<(f64, f64, f64)> = by
+        .get(&CLV_READER.to_bits())
+        .unwrap_or_else(|| panic!("{side}: reader logged no reads"))
+        .iter()
+        .map(|&(x, y, z)| (f64::from_bits(x), f64::from_bits(y), f64::from_bits(z)))
+        .collect();
+    assert_eq!(
+        actual, CLV_EXPECTED_READS,
+        "{side}: reader observations diverged from hand oracle"
+    );
+}
+
+fn clv_state_read_log(rec: &Recording) -> (Vec<ClvStateRead>, Vec<u64>) {
+    let reader_idx = rec
+        .node_ids
+        .iter()
+        .position(|n| n == "reader")
+        .expect("reader in manifest") as u32;
+    let state_idx = rec
+        .input_names
+        .as_ref()
+        .and_then(|m| m.get("reader"))
+        .and_then(|v| v.iter().position(|name| name == "state"))
+        .expect("state input in manifest") as u16;
+    let mut reads = Vec::new();
+    let mut batch_seqs = Vec::new();
+    for r in &rec.trace {
+        if r.record_type != RECORD_TYPE_READ_OUTCOME || r.node_idx != reader_idx {
+            continue;
+        }
+        let (input, kind, role) =
+            cerulion_core::trace_ring::unpack_read_outcome_meta_full(r.global_level);
+        if input != state_idx {
+            continue;
+        }
+        assert_eq!(
+            role,
+            ReadSiteRole::Body,
+            "non-trigger latest-value input records Body reads only"
+        );
+        if kind == cerulion_core::trace_ring::READ_OUTCOME_BATCH_FRAME {
+            batch_seqs.push(r.fire_time_ns);
+        } else if kind != cerulion_core::trace_ring::READ_OUTCOME_PRODUCER {
+            reads.push((
+                r.step,
+                kind,
+                r.fire_time_ns,
+                unpack_read_outcome_popped(r.duration_ns),
+            ));
+        }
+    }
+    (reads, batch_seqs)
+}
+
+/// Cross-rank non-trigger `#[input(depth = 2)]` (`drop_oldest` latest-value)
+/// reader mixing multi-frame live evictions (`Served(body)`, `popped = 2`) and
+/// quiet windows (`Held(body)`, `popped = 0`): under `--resim all --verify` on
+/// a current format recording, private per-input feeds reproduce every read
+/// against the hand-written oracle with exit 0, zero `join_mismatch`, and no
+/// edge-read divergence.
+#[test]
+#[serial]
+fn cross_rank_latest_value_reader_mixing_evictions_and_held_reads_verifies_clean() {
+    let live = clv_record("clv_latest_reader_depth2", clv_factories_depth2);
+    clv_assert_reader_oracle("live", &live.reads);
+    let (state_reads, batch_seqs) = clv_state_read_log(&live.rec);
+    assert_eq!(state_reads, clv_expected_state_reads(2));
+    assert_eq!(batch_seqs, vec![3, 8, 13, 18, 23, 28, 33, 38, 43]);
+    assert_eq!(live.rec.messages[CLV_PRODUCER_TOPIC].len(), 45);
+
+    let dir = tempfile::tempdir().unwrap();
+    let bag = dir.path().join("clv_depth2_two_rank.mcap");
+    ri_two_rank_bag_labelled(&live.rec, &bag, clv_on_rank1, false);
+    let (outcome, replayed) = ri_replay(
+        &bag,
+        clv_factories_depth2,
+        replay_engine::ReplayPurpose::Verify,
+    );
+    let outcome = outcome.expect("two-rank --verify runs");
+    // 20 trigger reads (1 frame each) + 9 Served(body) reads (2 frames each);
+    // the 11 Held(body) reads pop nothing and are not fed.
+    assert_eq!(
+        ri_assert_fed(&outcome),
+        (29, 38),
+        "{:?}",
+        outcome.read_identity
+    );
+    assert!(
+        outcome.injection_stand_downs.is_empty(),
+        "fed verify does not run steered injection or stand down with join_mismatch: {:?}",
+        outcome.injection_stand_downs
+    );
+    assert!(
+        outcome.read_log_divergence.is_none(),
+        "{:?}",
+        outcome.read_log_divergence
+    );
+    assert!(
+        outcome.trace_divergence.is_none(),
+        "{:?}",
+        outcome.trace_divergence
+    );
+    assert!(outcome.violations.is_empty(), "{:?}", outcome.violations);
+    assert!(outcome.passed, "{outcome:?}");
+    assert_eq!(resim_exit(&outcome, true), 0);
+    clv_assert_reader_oracle("replayed", &replayed);
+    ri_judge(&live.reads, &replayed, &[CLV_READER]).expect("replayed reads equal live reads");
+}
+
+/// Both `depth = 1` (popping 1 after four evictions, zero `BatchFrame`s) and
+/// `depth = 2` (popping 2 with one `BatchFrame` after three evictions), each
+/// followed by consecutive `Held(body)` reads across two ranks, verify clean
+/// against hand-computed sequence gaps, popped counts, and held sequences.
+#[test]
+#[serial]
+fn cross_rank_latest_value_eviction_with_depth_one_and_multi_frame_batch_verifies_clean() {
+    let dir = tempfile::tempdir().unwrap();
+
+    // Case 1: depth = 1 -> 4 evictions per active step, popped = 1, 0 BatchFrames.
+    let live_d1 = clv_record("clv_latest_reader_depth1", clv_factories_depth1);
+    clv_assert_reader_oracle("live depth=1", &live_d1.reads);
+    let (state_reads_d1, batch_seqs_d1) = clv_state_read_log(&live_d1.rec);
+    assert_eq!(state_reads_d1, clv_expected_state_reads(1));
+    assert!(
+        batch_seqs_d1.is_empty(),
+        "depth=1 pops one frame per Served read and writes no BatchFrame: {batch_seqs_d1:?}"
+    );
+    let bag_d1 = dir.path().join("clv_depth1_two_rank.mcap");
+    ri_two_rank_bag_labelled(&live_d1.rec, &bag_d1, clv_on_rank1, false);
+    let (outcome_d1, replayed_d1) = ri_replay(
+        &bag_d1,
+        clv_factories_depth1,
+        replay_engine::ReplayPurpose::Verify,
+    );
+    let outcome_d1 = outcome_d1.expect("depth=1 two-rank --verify runs");
+    // 20 trigger reads (1 frame each) + 9 Served(body) reads (1 frame each).
+    assert_eq!(ri_assert_fed(&outcome_d1), (29, 29));
+    assert!(outcome_d1.injection_stand_downs.is_empty());
+    assert!(outcome_d1.read_log_divergence.is_none());
+    assert!(outcome_d1.passed, "{:?}", outcome_d1.violations);
+    assert_eq!(resim_exit(&outcome_d1, true), 0);
+    clv_assert_reader_oracle("replayed depth=1", &replayed_d1);
+
+    // Case 2: depth = 2 -> 3 evictions per active step, popped = 2, 1 BatchFrame each.
+    let live_d2 = clv_record("clv_latest_reader_depth2", clv_factories_depth2);
+    clv_assert_reader_oracle("live depth=2", &live_d2.reads);
+    let (state_reads_d2, batch_seqs_d2) = clv_state_read_log(&live_d2.rec);
+    assert_eq!(state_reads_d2, clv_expected_state_reads(2));
+    assert_eq!(batch_seqs_d2, vec![3, 8, 13, 18, 23, 28, 33, 38, 43]);
+    let bag_d2 = dir.path().join("clv_depth2_two_rank.mcap");
+    ri_two_rank_bag_labelled(&live_d2.rec, &bag_d2, clv_on_rank1, false);
+    let (outcome_d2, replayed_d2) = ri_replay(
+        &bag_d2,
+        clv_factories_depth2,
+        replay_engine::ReplayPurpose::Verify,
+    );
+    let outcome_d2 = outcome_d2.expect("depth=2 two-rank --verify runs");
+    assert_eq!(ri_assert_fed(&outcome_d2), (29, 38));
+    assert!(outcome_d2.injection_stand_downs.is_empty());
+    assert!(outcome_d2.read_log_divergence.is_none());
+    assert!(outcome_d2.passed, "{:?}", outcome_d2.violations);
+    assert_eq!(resim_exit(&outcome_d2, true), 0);
+    clv_assert_reader_oracle("replayed depth=2", &replayed_d2);
+}
+
+fn clv_assert_join_mismatch(outcome: &ReplayOutcome, label: &str) {
+    let stand_downs: Vec<&replay_engine::InjectionStandDown> = outcome
+        .injection_stand_downs
+        .iter()
+        .filter(|s| s.topic == CLV_PRODUCER_TOPIC)
+        .collect();
+    assert_eq!(
+        stand_downs.len(),
+        1,
+        "{label}: eviction must stand the cross-rank topic down: {:?}",
+        outcome.injection_stand_downs
+    );
+    assert_eq!(
+        stand_downs[0].code, "join_mismatch",
+        "{label}: {:?}",
+        stand_downs[0]
+    );
+    let edge = stand_downs[0]
+        .edge
+        .as_ref()
+        .expect("stand-down names the reader edge");
+    assert_eq!(edge.node_id, "reader", "{label}");
+    assert_eq!(edge.input, "state", "{label}");
+    assert!(
+        outcome
+            .injection_coverage
+            .iter()
+            .all(|c| c.topic != CLV_PRODUCER_TOPIC),
+        "{label}: stood-down topic must not be reported as steered: {:?}",
+        outcome.injection_coverage
+    );
+}
+
+/// Adversarial arms on the two-rank cross-rank latest-value eviction bag:
+/// 1. Restamped at `trace_format = 7` (pre-read-identity, with `BatchFrame`s
+///    and single-writer producer annotations stripped): `--verify` reports
+///    `BestEffort` (`below trace format 8`) and stands the producer topic down
+///    with `join_mismatch` on `reader.state` rather than silently mis-steering.
+/// 2. Neutral `--resim all` (without `--verify`) on the intact format-13 bag:
+///    uses read-log-steered shared-queue injection (`BestEffort`) and stands
+///    the producer topic down with `join_mismatch` on `reader.state`.
+/// 3. Format-13 bag with a served frame removed from `producer/out`: `--verify`
+///    refuses before any step runs with exit 2 naming
+///    `read_identity_frame_missing`, node `reader`, input `state`, and the
+///    missing sequence.
+#[test]
+#[serial]
+fn cross_rank_latest_value_evicted_pre_format_eight_bag_stands_down_with_join_mismatch() {
+    let live = clv_record("clv_latest_reader_depth2", clv_factories_depth2);
+    clv_assert_reader_oracle("live", &live.reads);
+    let dir = tempfile::tempdir().unwrap();
+
+    // Arm 1: pre-format-8 bag falls back to steered shared-queue injection and
+    // stands down on eviction with `join_mismatch`.
+    let mut pre_fmt8 = live.rec.clone();
+    pre_fmt8.trace.retain(|r| {
+        !(r.record_type == RECORD_TYPE_READ_OUTCOME
+            && matches!(
+                unpack_read_outcome_meta(r.global_level).1,
+                cerulion_core::trace_ring::READ_OUTCOME_BATCH_FRAME
+                    | cerulion_core::trace_ring::READ_OUTCOME_PRODUCER
+            ))
+    });
+    let bag_fmt7 = dir.path().join("clv_fmt7_two_rank.mcap");
+    ri_two_rank_bag_stamped(
+        &pre_fmt8,
+        &bag_fmt7,
+        clv_on_rank1,
+        false,
+        ri_recorder_json_at(7),
+    );
+    let (outcome_fmt7, _) = ri_replay(
+        &bag_fmt7,
+        clv_factories_depth2,
+        replay_engine::ReplayPurpose::Verify,
+    );
+    let outcome_fmt7 = outcome_fmt7.expect("format-7 --verify runs on best-effort path");
+    match &outcome_fmt7.read_identity {
+        replay_engine::ReadIdentityReport::BestEffort { reason } => {
+            assert!(
+                reason.contains("below trace format 8"),
+                "expected pre-format-8 best-effort reason, got: {reason}"
+            );
+        }
+        other => panic!("expected BestEffort on format-7 bag, got {other:?}"),
+    }
+    clv_assert_join_mismatch(&outcome_fmt7, "format-7 --verify");
+
+    // Arm 2: neutral `--resim all` (no `--verify`) on the intact format-13 bag
+    // also runs steered shared-queue injection and stands down with `join_mismatch`.
+    let bag_fmt12 = dir.path().join("clv_fmt12_two_rank.mcap");
+    ri_two_rank_bag_labelled(&live.rec, &bag_fmt12, clv_on_rank1, false);
+    let (outcome_neutral, _) = ri_replay(
+        &bag_fmt12,
+        clv_factories_depth2,
+        replay_engine::ReplayPurpose::Resim,
+    );
+    let outcome_neutral = outcome_neutral.expect("neutral resim runs on best-effort path");
+    match &outcome_neutral.read_identity {
+        replay_engine::ReadIdentityReport::BestEffort { reason } => {
+            assert!(
+                reason.contains("without --verify"),
+                "expected neutral-resim best-effort reason, got: {reason}"
+            );
+        }
+        other => panic!("expected BestEffort on neutral resim, got {other:?}"),
+    }
+    clv_assert_join_mismatch(&outcome_neutral, "format-13 neutral resim");
+
+    // Arm 3: format-13 bag missing a frame served at step 7 (sequence 19) is
+    // refused before the first step with exit 2 (`read_identity_frame_missing`).
+    let mut missing = live.rec.clone();
+    let lost = missing.messages[CLV_PRODUCER_TOPIC].remove(19);
+    let lost_seq = WireHeader::read_from_buf(&lost).unwrap().sequence;
+    assert_eq!(lost_seq, 19, "PREMISE: removed frame has wire sequence 19");
+    let bag_missing = dir.path().join("clv_missing_frame_two_rank.mcap");
+    ri_two_rank_bag_labelled(&missing, &bag_missing, clv_on_rank1, false);
+    let (outcome_missing, replayed_missing) = ri_replay(
+        &bag_missing,
+        clv_factories_depth2,
+        replay_engine::ReplayPurpose::Verify,
+    );
+    let err = outcome_missing.expect_err("missing served frame must be refused");
+    assert_eq!(err.exit_code(), 2, "{err}");
+    let msg = err.to_string();
+    for part in [
+        "read_identity_frame_missing",
+        "node 'reader'",
+        "input 'state'",
+        "sequence 19",
+    ] {
+        assert!(msg.contains(part), "refusal must name `{part}`: {msg}");
+    }
+    assert!(
+        replayed_missing.is_empty(),
+        "refused verify must execute no step: {replayed_missing:?}"
+    );
+}
+
+/// Running `--verify` twice on the same two-rank cross-rank latest-value
+/// eviction bag yields identical `ReplayOutcome` summaries, identical replayed
+/// `reader` observations, and bit-identical `--record-out` frames across every
+/// produced topic.
+#[test]
+#[serial]
+fn cross_rank_latest_value_eviction_verify_is_bit_identical_across_two_runs() {
+    let live = clv_record("clv_latest_reader_depth2", clv_factories_depth2);
+    clv_assert_reader_oracle("live", &live.reads);
+    let dir = tempfile::tempdir().unwrap();
+    let bag = dir.path().join("clv_det_two_rank.mcap");
+    ri_two_rank_bag_labelled(&live.rec, &bag, clv_on_rank1, false);
+
+    let out_path = dir.path().join("clv_det_out.mcap");
+    let run_once = || {
+        if out_path.exists() {
+            std::fs::remove_file(&out_path).unwrap();
+        }
+        let (outcome, reads) = ri_replay_stamped(
+            &bag,
+            clv_factories_depth2,
+            replay_engine::ReplayPurpose::Verify,
+            None,
+            None,
+            None,
+            RecordHealthReport::Absent,
+            Some(out_path.clone()),
+        );
+        let outcome = outcome.expect("deterministic --verify runs");
+        assert!(outcome.passed, "{:?}", outcome.violations);
+        assert_eq!(resim_exit(&outcome, true), 0);
+        assert_eq!(ri_assert_fed(&outcome), (29, 38));
+        assert!(outcome.injection_stand_downs.is_empty());
+        clv_assert_reader_oracle("replayed", &reads);
+        let frames: Vec<(&str, Vec<Vec<u8>>)> =
+            [CLV_PRODUCER_TOPIC, CLV_TRIGGER_TOPIC, CLV_READER_TOPIC]
+                .into_iter()
+                .map(|t| (t, ro_frames(&out_path, t)))
+                .collect();
+        (outcome, reads, frames)
+    };
+
+    let (outcome_a, reads_a, frames_a) = run_once();
+    let (outcome_b, reads_b, frames_b) = run_once();
+
+    assert_eq!(
+        serde_json::to_string(&outcome_a).unwrap(),
+        serde_json::to_string(&outcome_b).unwrap(),
+        "ReplayOutcome JSON must be identical across two --verify runs"
+    );
+    assert_eq!(
+        reads_a, reads_b,
+        "replayed reader observations must be identical across two runs"
+    );
+    assert_eq!(
+        frames_a, frames_b,
+        "--record-out frames must be bit-identical across two runs"
+    );
+    assert_eq!(frames_a[0].1.len(), 45, "producer produced 45 frames");
+    assert_eq!(
+        frames_a[1].1.len(),
+        CLV_STEPS,
+        "trigger_src produced 20 frames"
+    );
+    assert_eq!(frames_a[2].1.len(), CLV_STEPS, "reader produced 20 frames");
+}
+
+/// Stripping `BatchFrame` records from `popped >= 2` reads on the cross-rank
+/// latest-value edge in a format-13 bag (while keeping the single-writer
+/// run-opening producer annotation) refuses `--verify` before the first step
+/// with exit 2 naming `read_identity_batch_unattributed`, node `reader`, and
+/// input `state`.
+#[test]
+#[serial]
+fn cross_rank_latest_value_batch_missing_batch_frames_refuses_by_name() {
+    let mut live = clv_record("clv_latest_reader_depth2", clv_factories_depth2);
+    let removed = live
+        .rec
+        .trace
+        .iter()
+        .filter(|r| is_batch_frame_record(r))
+        .count();
+    assert_eq!(
+        removed, 9,
+        "PREMISE: nine depth-2 Served(body) reads each staged one BatchFrame"
+    );
+    live.rec.trace.retain(|r| !is_batch_frame_record(r));
+
+    let dir = tempfile::tempdir().unwrap();
+    let bag = dir.path().join("clv_missing_batch_frames_two_rank.mcap");
+    ri_two_rank_bag_labelled(&live.rec, &bag, clv_on_rank1, false);
+    let (outcome, replayed) = ri_replay(
+        &bag,
+        clv_factories_depth2,
+        replay_engine::ReplayPurpose::Verify,
+    );
+    let err = outcome.expect_err("multi-frame read without BatchFrame records must be refused");
+    assert_eq!(err.exit_code(), 2, "{err}");
+    let msg = err.to_string();
+    for part in [
+        "read_identity_batch_unattributed",
+        "node 'reader'",
+        "input 'state'",
+    ] {
+        assert!(msg.contains(part), "refusal must name `{part}`: {msg}");
+    }
+    assert!(
+        replayed.is_empty(),
+        "refused verify must execute no step: {replayed:?}"
+    );
+}
+
 /// Three writers on one topic: every replayed read equals the live read, by
 /// writer and sequence.
 #[test]
@@ -43424,7 +53531,11 @@ fn identity_fed_replay_reproduces_reads_of_three_writers_on_one_topic() {
 /// MUTANT: the recorded identity dropped from the bag. On a single-writer
 /// edge one annotation opens the writer's run, so dropping it leaves every
 /// read of the run unattributed. The replay refuses by name (node, input,
-/// writer, sequence) at the first of them, before its first step.
+/// writer, sequence) at the first of them, before its first step. The same
+/// records stamped at trace format 10, below the format that names a writer at
+/// every window head, are refused with the same text: the bag begins at step
+/// 0, so the read continues no run the bag lacks, and the refusal neither says
+/// the bag begins mid-run nor asks for the run to be recorded again.
 #[test]
 #[serial]
 fn a_dropped_read_identity_is_refused_by_node_input_writer_and_sequence() {
@@ -43474,6 +53585,28 @@ fn a_dropped_read_identity_is_refused_by_node_input_writer_and_sequence() {
     ] {
         assert!(msg.contains(part), "the refusal names `{part}`: {msg}");
     }
+    assert!(
+        msg.ends_with(&format!(
+            "writer none, sequence {named}: the read popped frames and the recording names no \
+             writer for them"
+        )),
+        "a bag that begins at step 0 gets the plain sentence: {msg}"
+    );
+
+    let at_ten = dir.path().join("ri_dropped_identity_10.mcap");
+    ri_bag(&live.rec, &at_ten, ri_recorder_json_at(10));
+    let (outcome, _) = ri_replay(
+        &at_ten,
+        ri_evict_factories,
+        replay_engine::ReplayPurpose::Verify,
+    );
+    let err = outcome.expect_err("a format-10 read with no recorded identity is refused");
+    assert_eq!(err.exit_code(), 2, "{err}");
+    assert_eq!(
+        err.to_string(),
+        msg,
+        "a format-10 bag recorded from step 0 is refused with the same sentence"
+    );
 }
 
 /// MUTANT: one recorded identity dropped on the three-writer topic, where the
@@ -44486,6 +54619,699 @@ fn the_oracle_catches_a_feed_by_timestamp() {
 }
 
 // ---------------------------------------------------------------------------
+// Per-set Sync trigger inputs: fed by recorded identity under `--verify`
+// ---------------------------------------------------------------------------
+
+/// One aligned member observation: `(writer_bits, seq_bits, payload_hash)`.
+type RiSyncMember = (u64, u64, u64);
+/// One aligned two-input Sync set observed in `tick()`.
+type RiSyncSet = (RiSyncMember, RiSyncMember);
+
+static RI_SYNC_SETS: std::sync::Mutex<Vec<RiSyncSet>> = std::sync::Mutex::new(Vec::new());
+
+fn ri_sync_hash_vector3(x: f64, y: f64, z: f64) -> u64 {
+    let mut bytes = [0u8; 24];
+    bytes[0..8].copy_from_slice(&x.to_le_bytes());
+    bytes[8..16].copy_from_slice(&y.to_le_bytes());
+    bytes[16..24].copy_from_slice(&z.to_le_bytes());
+    cerulion_core::wire::fnv1a_hash(&bytes)
+}
+
+fn ri_sync_log(ax: f64, ay: f64, az: f64, bx: f64, by: f64, bz: f64) {
+    let ma = (ax.to_bits(), ay.to_bits(), ri_sync_hash_vector3(ax, ay, az));
+    let mb = (bx.to_bits(), by.to_bits(), ri_sync_hash_vector3(bx, by, bz));
+    RI_SYNC_SETS.lock().unwrap().push((ma, mb));
+}
+
+fn ri_sync_take() -> Vec<RiSyncSet> {
+    std::mem::take(&mut *RI_SYNC_SETS.lock().unwrap())
+}
+
+/// Slow writer at 15 ms (3x slower than `RiWriterNode`'s 5 ms) so a per-set
+/// Sync node reading both runs real `PeekNext` descents and `Advance` handoffs.
+#[cerulion_node(period_ms = 15)]
+#[derive(Default)]
+struct RiSyncSlowWriterNode {
+    #[output]
+    out: Vector3,
+    writer: f64,
+    counter: f64,
+}
+
+#[cerulion_node_impl]
+impl RiSyncSlowWriterNode {
+    fn tick(&mut self) -> Result<(), NodeError> {
+        self.counter += 1.0;
+        self.out.x = self.writer;
+        self.out.y = self.counter;
+        self.out.z = self.writer * 1_000_000.0 + self.counter * 11.0;
+        Ok(())
+    }
+}
+
+/// Per-set `Sync` consumer with mismatched-rate trigger inputs (`a` shallow so
+/// catch-up steps exercise `drop_oldest` evictions and multi-set bursts).
+#[cerulion_node(sync_window_ms = 50)]
+#[derive(Default)]
+struct RiPerSetSyncNode {
+    #[input(trigger, depth = 4)]
+    a: Vector3,
+    #[input(trigger)]
+    b: Vector3,
+    #[output]
+    out: Vector3,
+}
+
+#[cerulion_node_impl]
+impl RiPerSetSyncNode {
+    fn tick(&mut self) -> Result<(), NodeError> {
+        ri_sync_log(self.a.x, self.a.y, self.a.z, self.b.x, self.b.y, self.b.z);
+        self.out.x = 3.0;
+        self.out.y = self.a.y * 1_000.0 + self.b.y;
+        self.out.z = self.a.z + self.b.z;
+        Ok(())
+    }
+}
+
+/// Narrow-window per-set `Sync` consumer (10 ms window) for exercising window
+/// death (`DiscardTie`) and post-fire trailing `FillRefill` with an empty
+/// partner queue.
+#[cerulion_node(sync_window_ms = 10)]
+#[derive(Default)]
+struct RiWindowDeathSyncNode {
+    #[input(trigger)]
+    a: Vector3,
+    #[input(trigger)]
+    b: Vector3,
+    #[output]
+    out: Vector3,
+}
+
+#[cerulion_node_impl]
+impl RiWindowDeathSyncNode {
+    fn tick(&mut self) -> Result<(), NodeError> {
+        ri_sync_log(self.a.x, self.a.y, self.a.z, self.b.x, self.b.y, self.b.z);
+        self.out.x = 3.0;
+        self.out.y = self.a.x * 1_000.0 + self.b.x;
+        self.out.z = self.a.z + self.b.z;
+        Ok(())
+    }
+}
+
+fn ri_sync_yaml() -> &'static str {
+    "name: risync\nprefix: risync\nnodes:\n\
+     \x20 - id: w1\n    type: ri_writer_node\n    outputs:\n      - name: out\n        schema: geometry_msgs/Vector3\n\
+     \x20 - id: w2\n    type: ri_sync_slow_writer_node\n    outputs:\n      - name: out\n        schema: geometry_msgs/Vector3\n\
+     \x20 - id: fuse\n    type: ri_per_set_sync_node\n    inputs:\n      - name: a\n        source: w1/out\n      - name: b\n        source: w2/out\n    outputs:\n      - name: out\n        schema: geometry_msgs/Vector3\n"
+}
+
+fn ri_sync_factories() -> IndexMap<String, Box<dyn NodeEntry>> {
+    factories(vec![
+        (
+            "w1",
+            Box::new(RiWriterNodeEntry::with_state(RiWriterNode {
+                writer: 1.0,
+                ..Default::default()
+            })),
+        ),
+        (
+            "w2",
+            Box::new(RiSyncSlowWriterNodeEntry::with_state(
+                RiSyncSlowWriterNode {
+                    writer: 2.0,
+                    ..Default::default()
+                },
+            )),
+        ),
+        ("fuse", Box::new(RiPerSetSyncNodeEntry::new())),
+    ])
+}
+
+/// Record the per-set Sync descent/burst/eviction fixture and return its
+/// recording alongside the live-observed aligned sets.
+fn ri_sync_record_live() -> (Recording, Vec<RiSyncSet>) {
+    // Mostly 5 ms steps (driving 3:1 mismatched-rate descents, peeks, and
+    // handoffs) with periodic 40 ms catch-up steps (driving depth-4
+    // drop_oldest evictions on `a` and multi-set Sync bursts in one step).
+    let mut deltas = vec![DELTA_MS; 75];
+    for step in [18, 36, 54, 68] {
+        deltas[step] = 40;
+    }
+    ri_sync_take();
+    let rec = record_reference_impl(ri_sync_yaml(), ri_sync_factories, &[], &deltas, 16, true);
+    let sets = ri_sync_take();
+    (rec, sets)
+}
+
+/// Count `(peeks, handoffs, max_fires_in_step)` recorded for `node` in `rec`.
+fn ri_sync_trace_stats(rec: &Recording, node: &str) -> (usize, usize, usize) {
+    let idx = rec
+        .node_ids
+        .iter()
+        .position(|id| id == node)
+        .expect("node in manifest") as u32;
+    let mut peeks = 0usize;
+    let mut handoffs = 0usize;
+    let mut fires_by_step: std::collections::BTreeMap<u64, usize> =
+        std::collections::BTreeMap::new();
+    for r in &rec.trace {
+        if r.node_idx != idx {
+            continue;
+        }
+        if r.record_type == RECORD_TYPE_FIRE {
+            *fires_by_step.entry(r.step).or_default() += 1;
+        } else if r.record_type == RECORD_TYPE_READ_OUTCOME {
+            let (_, kind, role) =
+                cerulion_core::trace_ring::unpack_read_outcome_meta_full(r.global_level);
+            let popped = unpack_read_outcome_popped(r.duration_ns);
+            if role == ReadSiteRole::Peek && kind == READ_OUTCOME_DRAINED_BATCH && popped > 0 {
+                peeks += 1;
+            }
+            if role == ReadSiteRole::Drain
+                && kind == READ_OUTCOME_DRAINED_BATCH
+                && popped == 0
+                && r.fire_time_ns != READ_OUTCOME_NO_FRAME
+            {
+                handoffs += 1;
+            }
+        }
+    }
+    let max_burst = fires_by_step.values().copied().max().unwrap_or(0);
+    (peeks, handoffs, max_burst)
+}
+
+/// A free-run bag of a per-set `Sync` node with two inputs at mismatched rates
+/// (driving real `Peek`, `Advance` handoffs, `drop_oldest` evictions, and
+/// multi-set bursts) replays under `--verify` with `ReadIdentityReport::Fed`,
+/// zero violations, every replayed set matching the live set (member writer,
+/// sequence, and payload hash), and byte-identical repeated replays and
+/// `--report` JSON.
+#[test]
+#[serial]
+fn identity_fed_replay_reproduces_per_set_sync_sets_with_descents_and_bursts() {
+    let (rec, live_sets) = ri_sync_record_live();
+    let (peeks, handoffs, max_burst) = ri_sync_trace_stats(&rec, "fuse");
+    assert!(
+        peeks >= 3,
+        "PREMISE: mismatched rates drive >= 3 Peek records, got {peeks}"
+    );
+    assert!(
+        handoffs >= 1,
+        "PREMISE: improving peeks drive >= 1 Advance handoff, got {handoffs}"
+    );
+    assert!(
+        max_burst >= 2,
+        "PREMISE: catch-up step drives a multi-set Sync burst (>= 2 fires), got {max_burst}"
+    );
+    assert!(
+        live_sets.len() >= RI_MIN_READS,
+        "PREMISE: live run produced {} sets, below floor {RI_MIN_READS}",
+        live_sets.len()
+    );
+
+    let dir = tempfile::tempdir().unwrap();
+    let bag = dir.path().join("ri_per_set_sync.mcap");
+    ri_bag(&rec, &bag, ri_free_run_recorder_json());
+
+    let report_1 = dir.path().join("report_1.json");
+    ri_sync_take();
+    let (outcome_1, _) = ri_replay_reporting(
+        &bag,
+        ri_sync_factories,
+        replay_engine::ReplayPurpose::Verify,
+        None,
+        None,
+        Some(report_1.clone()),
+    );
+    let sets_1 = ri_sync_take();
+    let outcome_1 = outcome_1.expect("first --verify replay of per-set Sync bag runs");
+    ri_assert_fed(&outcome_1);
+    assert!(
+        outcome_1.passed,
+        "first replay must pass: {:?}",
+        outcome_1.violations
+    );
+    assert!(
+        outcome_1.violations.is_empty(),
+        "first replay has zero violations: {:?}",
+        outcome_1.violations
+    );
+    assert_eq!(
+        sets_1, live_sets,
+        "every replayed Sync set must equal the live set (writer, seq, payload hash)"
+    );
+
+    // Determinism: a second replay produces byte-identical sets and --report JSON.
+    let report_2 = dir.path().join("report_2.json");
+    ri_sync_take();
+    let (outcome_2, _) = ri_replay_reporting(
+        &bag,
+        ri_sync_factories,
+        replay_engine::ReplayPurpose::Verify,
+        None,
+        None,
+        Some(report_2.clone()),
+    );
+    let sets_2 = ri_sync_take();
+    let outcome_2 = outcome_2.expect("second --verify replay runs");
+    ri_assert_fed(&outcome_2);
+    assert!(outcome_2.passed, "{:?}", outcome_2.violations);
+    assert_eq!(sets_2, live_sets);
+    assert_eq!(
+        std::fs::read(&report_1).unwrap(),
+        std::fs::read(&report_2).unwrap(),
+        "repeated --verify replays must produce byte-identical --report JSON"
+    );
+}
+
+/// Edge: a per-set `Sync` node experiencing window death (`DiscardTie` queue
+/// refill) and post-fire trailing `FillRefill` (one partner fills a head after
+/// a tied fire while the other partner's queue is empty) passes `--verify`
+/// cleanly with zero `UnplannedConsult` violations and identical sets.
+#[test]
+#[serial]
+fn identity_fed_replay_handles_per_set_sync_window_death_and_trailing_refill() {
+    const WD_A_TOPIC: &str = "/risync_wd/a";
+    const WD_B_TOPIC: &str = "/risync_wd/b";
+    let yaml = "name: risync_wd\nprefix: risync_wd\nnodes:\n\
+         \x20 - id: fuse\n    type: ri_window_death_sync_node\n    inputs:\n      - name: a\n        source: /risync_wd/a\n      - name: b\n        source: /risync_wd/b\n    outputs:\n      - name: out\n        schema: geometry_msgs/Vector3\n";
+    let make = || factories(vec![("fuse", Box::new(RiWindowDeathSyncNodeEntry::new()))]);
+
+    // 10 cycles of 4 steps (5 ms each, 10 ms window):
+    //   step 4c:   a publishes 1 frame (head at t), b publishes nothing.
+    //   step 4c+1..4c+2: quiet (head ages 15 ms > 10 ms window).
+    //   step 4c+3: a publishes 2 frames (first replaces dead head via DiscardTie
+    //              and matches b; second is popped by trailing FillRefill while
+    //              b's queue is empty), b publishes 1 frame.
+    let cycles = 10usize;
+    let total_steps = cycles * 4;
+    let mut a_steps = vec![Vec::new(); total_steps];
+    let mut b_steps = vec![Vec::new(); total_steps];
+    for c in 0..cycles {
+        let base = (c * 10) as f64;
+        a_steps[c * 4] = vec![base + 1.0];
+        a_steps[c * 4 + 3] = vec![base + 2.0, base + 3.0];
+        b_steps[c * 4 + 3] = vec![base + 1.0];
+    }
+    let drives = [
+        ExternalDrive {
+            topic: WD_A_TOPIC.to_string(),
+            per_step: a_steps,
+        },
+        ExternalDrive {
+            topic: WD_B_TOPIC.to_string(),
+            per_step: b_steps,
+        },
+    ];
+    ri_sync_take();
+    let rec = record_uniform_with_read_log(yaml, make, &drives, total_steps);
+    let live_sets = ri_sync_take();
+    assert!(
+        live_sets.len() >= 8,
+        "PREMISE: window-death fixture fired >= 8 aligned sets, got {}",
+        live_sets.len()
+    );
+    // Verify at least one firing step had more `a` pops than `b` pops
+    // (proving DiscardTie + trailing FillRefill occurred while `b` was empty).
+    let fuse_idx = rec
+        .node_ids
+        .iter()
+        .position(|id| id == "fuse")
+        .expect("fuse in manifest") as u32;
+    let mut a_pops_on_fire_step = 0usize;
+    let mut b_pops_on_fire_step = 0usize;
+    for r in &rec.trace {
+        if r.record_type == RECORD_TYPE_READ_OUTCOME && r.node_idx == fuse_idx && r.step == 3 {
+            let (input_idx, kind, _) =
+                cerulion_core::trace_ring::unpack_read_outcome_meta_full(r.global_level);
+            if kind == READ_OUTCOME_DRAINED_BATCH {
+                let popped = unpack_read_outcome_popped(r.duration_ns) as usize;
+                if input_idx == 0 {
+                    a_pops_on_fire_step += popped;
+                } else if input_idx == 1 {
+                    b_pops_on_fire_step += popped;
+                }
+            }
+        }
+    }
+    assert!(
+        a_pops_on_fire_step >= 2 && b_pops_on_fire_step == 1,
+        "PREMISE: step 3 pops a (DiscardTie + trailing FillRefill) while b pops 1 and goes empty (a={a_pops_on_fire_step}, b={b_pops_on_fire_step})"
+    );
+
+    let dir = tempfile::tempdir().unwrap();
+    let bag = dir.path().join("ri_sync_window_death.mcap");
+    ri_bag_labelled(&rec, &bag, ri_free_run_recorder_json(), false);
+
+    ri_sync_take();
+    let (outcome, _) = ri_replay(&bag, make, replay_engine::ReplayPurpose::Verify);
+    let replayed_sets = ri_sync_take();
+    let outcome = outcome.expect("window-death per-set Sync bag replays under --verify");
+    ri_assert_fed(&outcome);
+    assert!(
+        outcome.passed,
+        "window-death + trailing refill must pass with zero UnplannedConsult: {:?}",
+        outcome.violations
+    );
+    assert!(outcome.violations.is_empty(), "{:?}", outcome.violations);
+    assert_eq!(replayed_sets, live_sets);
+}
+
+/// MUTANT (`oracle-mutants`): feeding a recorded `Peek` its next frame in file
+/// order instead of its recorded frame is caught by both the Sync set oracle
+/// and `--verify`'s `SequenceMismatch` check.
+#[cfg(feature = "oracle-mutants")]
+#[test]
+#[serial]
+fn the_oracle_catches_a_peek_fed_its_next_frame() {
+    let (rec, live_sets) = ri_sync_record_live();
+    let (peeks, _, _) = ri_sync_trace_stats(&rec, "fuse");
+    assert!(peeks >= 3, "PREMISE: fixture has >= 3 peeks, got {peeks}");
+
+    let dir = tempfile::tempdir().unwrap();
+    let bag = dir.path().join("ri_sync_peek_mutant.mcap");
+    ri_bag(&rec, &bag, ri_free_run_recorder_json());
+
+    let guard = cerulion_cli_engine::replay_feed::mutants::peek_feeds_next_frame();
+    ri_sync_take();
+    let (outcome, _) = ri_replay(
+        &bag,
+        ri_sync_factories,
+        replay_engine::ReplayPurpose::Verify,
+    );
+    let replayed_sets = ri_sync_take();
+    drop(guard);
+
+    let outcome = outcome.expect("mutant replay runs to verdict");
+    assert_ne!(
+        live_sets, replayed_sets,
+        "the set oracle must catch a peek fed its next frame"
+    );
+    assert!(
+        !outcome.passed,
+        "--verify must fail when a peek is fed its next frame"
+    );
+    let read_verdict = outcome
+        .read_log_verdict
+        .as_ref()
+        .expect("peek mutant must produce a read_log_verdict");
+    assert!(
+        read_verdict
+            .unmet
+            .iter()
+            .any(|u| u.cause == "sequence_mismatch" && u.node_id == "fuse"),
+        "expected sequence_mismatch on fuse in read_log_verdict.unmet; got {:?}",
+        read_verdict.unmet
+    );
+}
+
+/// 25 ms periodic writer for the partial-tick parked-peek Sync regression.
+#[cerulion_node(period_ms = 25)]
+#[derive(Default)]
+struct RiSync25msWriterNode {
+    #[output]
+    out: Vector3,
+    writer: f64,
+    counter: f64,
+}
+
+#[cerulion_node_impl]
+impl RiSync25msWriterNode {
+    fn tick(&mut self) -> Result<(), NodeError> {
+        self.counter += 1.0;
+        self.out.x = self.writer;
+        self.out.y = self.counter;
+        self.out.z = self.writer * 1_000_000.0 + self.counter * 11.0;
+        Ok(())
+    }
+}
+
+/// Per-set `Sync` node declaring inputs in order `a` (trigger), `ctx`
+/// (non-trigger context), `b` (trigger). While `ctx` has no frame yet, a tick
+/// consumes `a` and stops at empty `ctx` before reading `b`, leaving `b`'s head
+/// and parked peek intact across the step boundary.
+#[cerulion_node(sync_window_ms = 50)]
+#[derive(Default)]
+struct RiPartialTickSyncNode {
+    #[input(trigger)]
+    a: Vector3,
+    #[input]
+    ctx: Vector3,
+    #[input(trigger)]
+    b: Vector3,
+    #[output]
+    out: Vector3,
+}
+
+#[cerulion_node_impl]
+impl RiPartialTickSyncNode {
+    fn tick(&mut self) -> Result<(), NodeError> {
+        ri_sync_log(self.a.x, self.a.y, self.a.z, self.b.x, self.b.y, self.b.z);
+        self.out.x = self.ctx.x;
+        self.out.y = self.a.x * 1_000.0 + self.b.y;
+        self.out.z = self.a.z + self.b.z;
+        Ok(())
+    }
+}
+
+/// Regression: after a partial Sync tick stops at an empty context input and
+/// leaves a parked peek on `b`, the next boundary has two frames queued on `a`
+/// (so `a`'s successor is recorded as a post-fire refill, not a `Peek`). Live
+/// keeps the parked pair `(a=2@50ms, b=1@25ms)` and then aligns `(a=3@50ms,
+/// b=2@50ms)` on refill. Fed `--verify` replay must deliver the exact same
+/// hand-written pairs rather than mistaking `a`'s refill for partner absence
+/// and advancing `b` past `b=1`.
+#[test]
+#[serial]
+fn identity_fed_replay_preserves_parked_peek_after_partial_sync_tick() {
+    const A_TOPIC: &str = "/risync_partial/a";
+    const CTX_TOPIC: &str = "/risync_partial/ctx";
+    let yaml = "name: risync_partial\nprefix: risync_partial\nnodes:\n\
+         \x20 - id: wb\n    type: ri_sync_25ms_writer_node\n    outputs:\n      - name: out\n        schema: geometry_msgs/Vector3\n\
+         \x20 - id: fuse\n    type: ri_partial_tick_sync_node\n    inputs:\n      - name: a\n        source: /risync_partial/a\n      - name: ctx\n        source: /risync_partial/ctx\n      - name: b\n        source: wb/out\n    outputs:\n      - name: out\n        schema: geometry_msgs/Vector3\n";
+    let make = || {
+        factories(vec![
+            (
+                "wb",
+                Box::new(RiSync25msWriterNodeEntry::with_state(
+                    RiSync25msWriterNode {
+                        writer: 2.0,
+                        ..Default::default()
+                    },
+                )),
+            ),
+            ("fuse", Box::new(RiPartialTickSyncNodeEntry::new())),
+        ])
+    };
+
+    // Step schedule (virtual clock starts at 0 ms; ExternalDrive stamps at
+    // t_pre before step_ms, while Period node wb stamps at t_post inside
+    // step_ms):
+    //   step 0 (delta 25 ms, 0->25): wb fires at 25 ms (b=1@25ms). a is empty,
+    //          so fuse fills b=1 into B.frozen and waits.
+    //   step 1 (delta 10 ms, 25->35): quiet; advances clock to 35 ms.
+    //   step 2 (delta 15 ms, 35->50): ExternalDrive publishes a=1 at t_pre=35ms,
+    //          wb fires at t_post=50ms (b=2@50ms). Boundary aligns a=1@35ms
+    //          with b=1@25ms (span 10 ms), probes a (empty -> gate passes),
+    //          peeks b=2@50ms (span 15 ms > 10 ms -> parks b=2 in next_head).
+    //          ctx is empty -> partial tick consumes a=1, stops before b,
+    //          leaving B.frozen=b=1 and B.next_head=b=2.
+    //   step 3 (delta 5 ms, 50->55): ExternalDrive publishes ctx=1.0 and two
+    //          frames a=2, a=3 at t_pre=50ms; wb does not fire (next fire at
+    //          75 ms). Boundary pops a=2 (a=3 queued) and re-offers b=1 (b=2
+    //          parked). Both inputs have a successor, so live refuses descent
+    //          and fires (a=2, b=1), then refill pops a=3 (Drain) and promotes
+    //          b=2 to fire (a=3, b=2).
+    let deltas = [25u64, 10, 15, 5];
+    let drives = [
+        ExternalDrive {
+            topic: A_TOPIC.to_string(),
+            per_step: vec![vec![], vec![], vec![1.0], vec![2.0, 3.0]],
+        },
+        ExternalDrive {
+            topic: CTX_TOPIC.to_string(),
+            per_step: vec![vec![], vec![], vec![], vec![1.0]],
+        },
+    ];
+
+    let expected_pair = |a_val: f64, b_cnt: f64| -> RiSyncSet {
+        let bx = 2.0_f64;
+        let bz = bx * 1_000_000.0 + b_cnt * 11.0;
+        (
+            (
+                a_val.to_bits(),
+                0.0_f64.to_bits(),
+                ri_sync_hash_vector3(a_val, 0.0, 0.0),
+            ),
+            (
+                bx.to_bits(),
+                b_cnt.to_bits(),
+                ri_sync_hash_vector3(bx, b_cnt, bz),
+            ),
+        )
+    };
+    let expected_sets = vec![expected_pair(2.0, 1.0), expected_pair(3.0, 2.0)];
+
+    ri_sync_take();
+    let rec = record_reference_impl(yaml, make, &drives, &deltas, 16, true);
+    let live_sets = ri_sync_take();
+    assert_eq!(
+        live_sets, expected_sets,
+        "PREMISE: live run must deliver hand-written pairs (a=2,b=1) and (a=3,b=2)"
+    );
+
+    // Pin the exact recorded read-log shape: step 2 recorded a Peek on `b`
+    // with zero HandOffs (peek stayed parked), and step 3 recorded 2 Drains on
+    // `a` (boundary + refill, zero Peeks) and 0 records on `b`.
+    let fuse_idx = rec
+        .node_ids
+        .iter()
+        .position(|id| id == "fuse")
+        .expect("fuse in manifest") as u32;
+    let mut step2_b_peeks = 0usize;
+    let mut step2_b_handoffs = 0usize;
+    let mut step3_a_drains = 0usize;
+    let mut step3_a_peeks = 0usize;
+    let mut step3_b_records = 0usize;
+    for r in &rec.trace {
+        if r.record_type != RECORD_TYPE_READ_OUTCOME || r.node_idx != fuse_idx {
+            continue;
+        }
+        let (input_idx, kind, role) =
+            cerulion_core::trace_ring::unpack_read_outcome_meta_full(r.global_level);
+        let popped = unpack_read_outcome_popped(r.duration_ns);
+        if r.step == 2 && input_idx == 2 {
+            if role == ReadSiteRole::Peek && kind == READ_OUTCOME_DRAINED_BATCH && popped > 0 {
+                step2_b_peeks += 1;
+            }
+            if role == ReadSiteRole::Drain
+                && kind == READ_OUTCOME_DRAINED_BATCH
+                && popped == 0
+                && r.fire_time_ns != READ_OUTCOME_NO_FRAME
+            {
+                step2_b_handoffs += 1;
+            }
+        } else if r.step == 3 {
+            if input_idx == 0 && kind == READ_OUTCOME_DRAINED_BATCH && popped > 0 {
+                if role == ReadSiteRole::Peek {
+                    step3_a_peeks += 1;
+                } else {
+                    step3_a_drains += 1;
+                }
+            } else if input_idx == 2 {
+                step3_b_records += 1;
+            }
+        }
+    }
+    assert_eq!(
+        (step2_b_peeks, step2_b_handoffs),
+        (1, 0),
+        "PREMISE: step 2 must park one Peek on b without advancing it"
+    );
+    assert_eq!(
+        (step3_a_drains, step3_a_peeks, step3_b_records),
+        (2, 0, 0),
+        "PREMISE: step 3 must record 2 Drains (0 Peeks) on a and 0 records on b"
+    );
+
+    let dir = tempfile::tempdir().unwrap();
+    let bag = dir.path().join("ri_sync_partial_tick_parked_peek.mcap");
+    ri_bag_labelled(&rec, &bag, ri_free_run_recorder_json(), false);
+
+    let report_1 = dir.path().join("report_1.json");
+    ri_sync_take();
+    let (outcome, _) = ri_replay_reporting(
+        &bag,
+        make,
+        replay_engine::ReplayPurpose::Verify,
+        None,
+        None,
+        Some(report_1.clone()),
+    );
+    let replayed_sets = ri_sync_take();
+    let outcome = outcome.expect("partial-tick parked-peek Sync bag replays under --verify");
+    ri_assert_fed(&outcome);
+    assert_eq!(
+        replayed_sets, expected_sets,
+        "replayed Sync sets must keep parked peek pair (a=2,b=1) instead of advancing b to b=2"
+    );
+    assert!(
+        outcome.passed,
+        "partial-tick parked-peek Sync replay must pass --verify cleanly: {:?}",
+        outcome.violations
+    );
+    assert!(outcome.violations.is_empty(), "{:?}", outcome.violations);
+
+    // Determinism: a second --verify replay produces byte-identical sets and
+    // --report JSON.
+    let report_2 = dir.path().join("report_2.json");
+    ri_sync_take();
+    let (outcome_2, _) = ri_replay_reporting(
+        &bag,
+        make,
+        replay_engine::ReplayPurpose::Verify,
+        None,
+        None,
+        Some(report_2.clone()),
+    );
+    let replayed_sets_2 = ri_sync_take();
+    let outcome_2 = outcome_2.expect("second partial-tick replay runs");
+    ri_assert_fed(&outcome_2);
+    assert!(outcome_2.passed, "{:?}", outcome_2.violations);
+    assert_eq!(replayed_sets_2, expected_sets);
+    assert_eq!(
+        std::fs::read(&report_1).unwrap(),
+        std::fs::read(&report_2).unwrap(),
+        "repeated --verify replays must produce byte-identical --report JSON"
+    );
+
+    // Companion arm: same partial-tick parked peek on step 2, but step 3 has
+    // only one frame on `a` (no queued successor), so live advances the parked
+    // peek `b=2` (recording a HandOff on `b`) and delivers `(a=2, b=2)`.
+    // Replay must still allow that recorded HandOff to advance.
+    let advance_drives = [
+        ExternalDrive {
+            topic: A_TOPIC.to_string(),
+            per_step: vec![vec![], vec![], vec![1.0], vec![2.0]],
+        },
+        ExternalDrive {
+            topic: CTX_TOPIC.to_string(),
+            per_step: vec![vec![], vec![], vec![], vec![1.0]],
+        },
+    ];
+    let expected_advance_sets = vec![expected_pair(2.0, 2.0)];
+    ri_sync_take();
+    let rec_adv = record_reference_impl(yaml, make, &advance_drives, &deltas, 16, true);
+    let live_adv_sets = ri_sync_take();
+    assert_eq!(
+        live_adv_sets, expected_advance_sets,
+        "PREMISE: live run with no successor on a advances parked b=2 and delivers (a=2,b=2)"
+    );
+    let bag_adv = dir.path().join("ri_sync_partial_tick_parked_advance.mcap");
+    ri_bag_labelled(&rec_adv, &bag_adv, ri_free_run_recorder_json(), false);
+
+    ri_sync_take();
+    let (outcome_adv, _) = ri_replay(&bag_adv, make, replay_engine::ReplayPurpose::Verify);
+    let replayed_adv_sets = ri_sync_take();
+    let outcome_adv = outcome_adv.expect("advancing parked-peek Sync bag replays under --verify");
+    ri_assert_fed(&outcome_adv);
+    assert_eq!(
+        replayed_adv_sets, expected_advance_sets,
+        "replayed Sync sets must advance parked b=2 when its HandOff is recorded"
+    );
+    assert!(
+        outcome_adv.passed,
+        "advancing parked-peek Sync replay must pass --verify cleanly: {:?}",
+        outcome_adv.violations
+    );
+    assert!(
+        outcome_adv.violations.is_empty(),
+        "{:?}",
+        outcome_adv.violations
+    );
+}
+
+// ---------------------------------------------------------------------------
 // Multi-writer edges keep an annotation before every read, under every trace
 // format: a replay stages the recording's records on such an edge, so both
 // sides truncate at the same rim whatever the writers' token sequence.
@@ -44864,6 +55690,11 @@ fn drv_xyz(frame: &[u8]) -> (f64, f64, f64) {
 /// anchored to the hand oracle: the camera published reading k = 1..=N with
 /// `z = 3k + 2`, the meter read each in order and published `z = 30k + 21`.
 fn drv_record() -> RiLive {
+    drv_record_at(&[])
+}
+
+/// [`drv_record`] with a checkpoint due at each step in `window_heads`.
+fn drv_record_at(window_heads: &[u64]) -> RiLive {
     ri_take();
     let rec = record_reference_impl_fed(
         drv_yaml(),
@@ -44874,6 +55705,8 @@ fn drv_record() -> RiLive {
         true,
         None,
         &["cam"],
+        window_heads,
+        None,
     );
     let live = RiLive {
         rec,
@@ -45025,6 +55858,59 @@ fn drv_stamp() -> Vec<u8> {
         replay_engine::CoordinationMode::FreeRun,
         &[("cam", true), ("meter", false)],
     )
+}
+
+/// The step a checkpoint is due at in the driver window-head arm.
+const DRV_DUE: u64 = 8;
+
+/// A driver edge at a window head is fed. The camera is the meter's one
+/// writer, so the meter's read site names it once per writer run: at step 0
+/// and, with a checkpoint due at [`DRV_DUE`], again at the window head after
+/// it. A `--verify` of the bag stamped with the driver flags feeds every meter
+/// read the one camera frame it read live, credits the meter's topic 1/1 and
+/// exits 0.
+#[test]
+#[serial]
+fn a_driver_edge_at_a_window_head_is_fed() {
+    use cerulion_core::trace_ring::READ_OUTCOME_PRODUCER;
+    let live = drv_record_at(&[DRV_DUE]);
+    let openings: Vec<u64> = ri_node_reads(&live.rec, "meter")
+        .into_iter()
+        .filter(|r| r.1 == READ_OUTCOME_PRODUCER)
+        .map(|r| r.0)
+        .collect();
+    assert_eq!(
+        openings,
+        vec![0, DRV_DUE + 1],
+        "the meter names the camera at step 0 and at the window head"
+    );
+    let meter_reads = ri_by_consumer(&live.reads)[&DRV_METER.to_bits()].len();
+    let dir = tempfile::tempdir().unwrap();
+    let bag = dir.path().join("drv_window_head.mcap");
+    ri_bag(&live.rec, &bag, drv_stamp());
+    let (outcome, replayed) = ri_replay(
+        &bag,
+        drv_replay_factories,
+        replay_engine::ReplayPurpose::Verify,
+    );
+    let outcome = outcome.expect("the fed replay runs");
+    assert_eq!(
+        outcome.read_identity,
+        replay_engine::ReadIdentityReport::Fed {
+            reads: meter_reads,
+            frames: meter_reads
+        },
+        "each meter read was fed the one camera frame it read live"
+    );
+    assert_eq!(
+        (outcome.topics_checked, outcome.topics_passed),
+        (1, 1),
+        "the meter's topic is the one checked and credited"
+    );
+    let compared = ri_judge(&live.reads, &replayed, &[DRV_METER]).unwrap_or_else(|e| panic!("{e}"));
+    assert_eq!(compared, meter_reads);
+    assert!(outcome.passed, "{outcome:?}");
+    assert_eq!(resim_exit(&outcome, true), 0);
 }
 
 /// A recording whose stamp names its drivers, replayed by the build that
@@ -45897,6 +56783,8 @@ fn a_verify_of_a_driver_only_graph_passes_comparing_nothing_and_warns() {
         true,
         None,
         &["cam"],
+        &[],
+        None,
     );
     ri_take();
     let image = &rec.messages[DRV_CAM_ONLY_IMAGE];
@@ -46180,6 +57068,8 @@ fn drv_bus_record() -> RiLive {
         true,
         None,
         &["w1"],
+        &[],
+        None,
     );
     let live = RiLive {
         rec,
@@ -46541,6 +57431,8 @@ fn drv_silent_record_bag(dir: &std::path::Path) -> (std::path::PathBuf, Vec<RiRe
         true,
         None,
         &["w1"],
+        &[],
+        None,
     );
     let live_reads = ri_take();
     let bus = &rec.messages[DRV_SILENT_BUS];
@@ -46716,6 +57608,8 @@ fn drv_teleop_record() -> RiLive {
         true,
         None,
         &["teleop"],
+        &[],
+        None,
     );
     let live = RiLive {
         rec,
@@ -47097,6 +57991,8 @@ fn drv_teleop_bus_record() -> (RiLive, usize, usize) {
         true,
         None,
         &["w1"],
+        &[],
+        None,
     );
     let live = RiLive {
         rec,
@@ -47382,6 +58278,8 @@ fn an_unattributed_topic_a_driver_shares_is_compared_over_every_recorded_frame()
         true,
         None,
         &["w1"],
+        &[],
+        None,
     );
     ri_take();
     let recorded: Vec<(f64, f64, f64)> = rec.messages[DRV_UNREAD_BUS]
@@ -47703,6 +58601,8 @@ fn drv_trio_record(w3_publishes: bool) -> RiLive {
         true,
         None,
         &["w1"],
+        &[],
+        None,
     );
     let live = RiLive {
         rec,
@@ -47922,6 +58822,8 @@ fn a_foreign_drivers_injected_frames_on_a_shared_topic_are_left_out_of_the_compa
         true,
         None,
         &["w1"],
+        &[],
+        None,
     );
     ri_take();
     let recorded: Vec<(f64, f64, f64)> = rec.messages[DRV_SLOW_BUS]
@@ -48177,6 +59079,8 @@ fn an_unattributed_shared_topic_fails_though_its_driver_publishes_its_recorded_f
         true,
         None,
         &["w1"],
+        &[],
+        None,
     );
     ri_take();
     let recorded: Vec<(f64, f64, f64)> = rec.messages[DRV_UNREAD_BUS]
@@ -48315,6 +59219,8 @@ fn drv_unread_trio_bag(dir: &std::path::Path) -> (Recording, std::path::PathBuf)
         true,
         None,
         &["w1"],
+        &[],
+        None,
     );
     ri_take();
     let bag = dir.join("drv_unread_trio_unlabelled_two_rank.mcap");
@@ -49842,6 +60748,8 @@ fn ri_drv3_bag_stamped(dir: &std::path::Path, name: &str, recorder: Vec<u8>) -> 
         true,
         None,
         &["w1"],
+        &[],
+        None,
     );
     ri_take();
     let n = RI_STEPS;
@@ -50048,6 +60956,8 @@ fn ri_drv4_bag(dir: &std::path::Path, name: &str, recorder: Vec<u8>) -> std::pat
         true,
         None,
         &["w1"],
+        &[],
+        None,
     );
     ri_take();
     let n = RI_STEPS;
@@ -50857,4 +61767,5025 @@ fn synthetic_difference() -> ByteDifference {
         reason: None,
         more: 0,
     }
+}
+
+// ===========================================================================
+// A recorded node stop, held to the re-execution
+//
+// A `period_ms = 1` source fires five times per 5 ms step and returns
+// `NodeError::Fatal` on its third tick: the third fire of step 0. From the
+// node-stops trace format the recording holds that stop as a NODE-STOP record
+// directly after the fire, and a replay holds its own re-executed stop to it.
+// ===========================================================================
+
+/// A `period_ms = 1` source that returns `NodeError::Fatal` on its build's
+/// `stop_tick` (none on a build without one); every other tick publishes the
+/// tick count.
+#[cerulion_node(period_ms = 1)]
+#[derive(Default)]
+struct BurstStopSrc {
+    #[output]
+    out: Vector3,
+    ticks: u32,
+    /// The tick this build stops at, if any; a restore leaves it as built.
+    #[cerulion(reconstruct)]
+    stop_tick: Option<u32>,
+}
+
+#[cerulion_node_impl]
+impl BurstStopSrc {
+    fn tick(&mut self) -> Result<(), NodeError> {
+        self.ticks += 1;
+        if self.stop_tick == Some(self.ticks) {
+            return Err(NodeError::Fatal(
+                "the source stops at this tick".to_string(),
+            ));
+        }
+        self.out.x = f64::from(self.ticks);
+        Ok(())
+    }
+}
+
+/// The burst source's node id, at manifest index 2, after the stopping-sink
+/// graph's counter and sink, whose reads give the bag a read log.
+const BS_SRC: &str = "src";
+/// [`BS_SRC`]'s manifest index.
+const BS_SRC_IDX: u32 = 2;
+/// The steps every burst-stop recording runs.
+const BS_STEPS: usize = 4;
+
+/// The stopping-sink graph ([`ls_yaml`]) with the burst source beside it.
+fn bs_yaml() -> String {
+    format!(
+        "{}\x20 - id: src\n    type: burst_stop_src\n    outputs:\n      - name: out\n        schema: geometry_msgs/Vector3\n",
+        ls_yaml()
+    )
+}
+
+/// The counter, a sink that never fails (its `Logic` threshold is no frame
+/// the counter reaches), and the burst source stopping at `stop_tick`.
+fn bs_factories(stop_tick: Option<u32>) -> IndexMap<String, Box<dyn NodeEntry>> {
+    let mut f = ls_factories(SinkFailure::Logic(1.0e9));
+    f.insert(
+        BS_SRC.to_string(),
+        Box::new(BurstStopSrcEntry::with_state(BurstStopSrc {
+            stop_tick,
+            ..Default::default()
+        })),
+    );
+    f
+}
+
+/// Record the burst source stopping at its third tick and check the
+/// recording against the hand oracle: three fires at step 0 (1, 2 and 3 ms),
+/// none after, and one NODE-STOP record directly after the third, carrying
+/// the fatal cause (code 1).
+fn bs_reference() -> Recording {
+    let rec = record_uniform_with_read_log(&bs_yaml(), || bs_factories(Some(3)), &[], BS_STEPS);
+    assert_eq!(rec.node_ids[BS_SRC_IDX as usize], BS_SRC);
+    let fires: Vec<(u64, u64)> = rec
+        .trace
+        .iter()
+        .filter(|r| r.record_type == RECORD_TYPE_FIRE && r.node_idx == BS_SRC_IDX)
+        .map(|r| (r.step, r.fire_time_ns))
+        .collect();
+    assert_eq!(
+        fires,
+        vec![(0, 1_000_000), (0, 2_000_000), (0, 3_000_000)],
+        "three fires at step 0, the third the stopping one"
+    );
+    let at = rec
+        .trace
+        .iter()
+        .position(|r| r.record_type == 7)
+        .expect("the recording holds a stop record");
+    assert_eq!(
+        rec.trace[at],
+        TraceRingRecord {
+            step: 0,
+            fire_time_ns: 3_000_000,
+            duration_ns: 1,
+            node_idx: BS_SRC_IDX,
+            global_level: 0,
+            record_type: 7,
+            reserved: 0,
+        }
+    );
+    let before = rec.trace[at - 1];
+    assert_eq!(
+        (before.record_type, before.node_idx, before.fire_time_ns),
+        (RECORD_TYPE_FIRE, BS_SRC_IDX, 3_000_000),
+        "the stop record sits directly after the stopping fire"
+    );
+    assert_eq!(
+        rec.trace.iter().filter(|r| r.record_type == 7).count(),
+        1,
+        "one stop record"
+    );
+    rec
+}
+
+/// A from-start one-rank free-run bag of `rec` whose `recorder.json` is
+/// `recorder_json`, with the read log keys a recorder stamps.
+fn write_bs_bag(
+    dir: &tempfile::TempDir,
+    name: &str,
+    rec: &Recording,
+    recorder_json: Vec<u8>,
+) -> std::path::PathBuf {
+    let bag = dir.path().join(name);
+    write_bag_impl(
+        rec,
+        &bag,
+        None,
+        VECTOR3_SCHEMA,
+        24,
+        None,
+        rec.input_names.as_ref().map(|i| serde_json::json!(i)),
+        Some(serde_json::json!(0)),
+        Some(recorder_json),
+        Some(ri_publishers(rec)),
+        None,
+        Some(rec.stage_rows.clone()),
+    );
+    bag
+}
+
+/// The same build re-executes the recorded stop at the same fire: the replay
+/// holds it to the recorded one, finds them equal and passes (exit 0).
+#[test]
+#[serial]
+fn a_replay_that_stops_where_the_recording_did_passes() {
+    let dir = tempfile::tempdir().unwrap();
+    let rec = bs_reference();
+    let bag = write_bs_bag(&dir, "bs_same.mcap", &rec, ri_free_run_recorder_json());
+    let (outcome, _) = ri_replay(
+        &bag,
+        || bs_factories(Some(3)),
+        replay_engine::ReplayPurpose::Verify,
+    );
+    let outcome = outcome.expect("the --verify replay runs");
+    assert!(
+        outcome.trace_divergence.is_none(),
+        "{:?}",
+        outcome.trace_divergence
+    );
+    assert!(outcome.passed, "{outcome:?}");
+    assert_eq!(resim_exit(&outcome, true), 0);
+}
+
+/// A build that does not stop leaves the recorded stop unmade: the schedule
+/// check judges by the recorded stop, so it owes no fire after it, and the
+/// one finding is the stop itself, at its recorded fire (the third of step 0)
+/// and cause (exit 6 under `--verify`).
+#[test]
+#[serial]
+fn a_replay_that_does_not_re_execute_the_recorded_stop_is_a_fire_schedule_divergence() {
+    let dir = tempfile::tempdir().unwrap();
+    let rec = bs_reference();
+    let bag = write_bs_bag(&dir, "bs_unmade.mcap", &rec, ri_free_run_recorder_json());
+    let (outcome, _) = ri_replay(
+        &bag,
+        || bs_factories(None),
+        replay_engine::ReplayPurpose::Verify,
+    );
+    let outcome = outcome.expect("the --verify replay runs");
+    let divergence = outcome
+        .trace_divergence
+        .as_ref()
+        .expect("the unmade stop is a divergence");
+    assert_eq!(
+        divergence.detail,
+        "fire-schedule divergence: rank 0 step 0: the recording stops node 'src' at its fire 3 \
+         of the step (returned_fatal_error), and this re-execution does not stop it there"
+    );
+    assert!(!outcome.passed);
+    assert_eq!(resim_exit(&outcome, true), 6);
+}
+
+/// A build that stops at an EARLIER fire of the same burst: the schedule check
+/// judges by the recorded stop, the burst up to it is the recorded one, and the
+/// finding is the stop at another fire (exit 6). Without the stop held to the
+/// recorded one, nothing else in the replay reports it.
+#[test]
+#[serial]
+fn a_replay_that_stops_at_an_earlier_fire_of_the_burst_diverges() {
+    let dir = tempfile::tempdir().unwrap();
+    let rec = bs_reference();
+    let bag = write_bs_bag(&dir, "bs_early.mcap", &rec, ri_free_run_recorder_json());
+    let (outcome, _) = ri_replay(
+        &bag,
+        || bs_factories(Some(2)),
+        replay_engine::ReplayPurpose::Verify,
+    );
+    let outcome = outcome.expect("the --verify replay runs");
+    let divergence = outcome
+        .trace_divergence
+        .as_ref()
+        .expect("the early stop is a divergence");
+    assert_eq!(
+        divergence.detail,
+        "fire-schedule divergence: rank 0 step 0: the recording stops node 'src' at its fire 3 \
+         of the step (returned_fatal_error), and this re-execution stops it at its fire 2 \
+         (returned_fatal_error)"
+    );
+    assert_eq!(resim_exit(&outcome, true), 6);
+}
+
+/// Below the node-stops trace format the trace holds no stop record (its
+/// recorder wrote none), so the stops the replay makes are not held to it: the
+/// same build re-executes the stop at the burst's third fire, which a bag at
+/// the node-stops format would hold, and the replay passes (exit 0).
+#[test]
+#[serial]
+fn below_the_node_stops_format_a_recorded_stop_is_not_read() {
+    let dir = tempfile::tempdir().unwrap();
+    let rec = bs_reference();
+    let bag = write_bs_bag(
+        &dir,
+        "bs_format_below.mcap",
+        &rec,
+        ri_recorder_json_at(replay_engine::ANCHOR_STOPS_MIN_TRACE_FORMAT),
+    );
+    let (outcome, _) = ri_replay(
+        &bag,
+        || bs_factories(Some(3)),
+        replay_engine::ReplayPurpose::Verify,
+    );
+    let outcome = outcome.expect("the --verify replay runs");
+    assert!(
+        outcome.trace_divergence.is_none(),
+        "{:?}",
+        outcome.trace_divergence
+    );
+    assert!(outcome.passed, "{outcome:?}");
+    assert_eq!(resim_exit(&outcome, true), 0);
+}
+
+// ===========================================================================
+// A node stop in a ragged tail, on another rank, and of a driver
+// ===========================================================================
+
+/// [`HalfRateSourceNode`] that returns `NodeError::Fatal` on its build's
+/// `stop_tick` (none on a build without one).
+#[cerulion_node(period_ms = 10)]
+#[derive(Default)]
+struct HalfRateStopSourceNode {
+    #[output]
+    out: Vector3,
+    counter: f64,
+    /// The tick this build stops at, if any; a restore leaves it as built.
+    #[cerulion(reconstruct)]
+    stop_tick: Option<u32>,
+    ticks: u32,
+}
+
+#[cerulion_node_impl]
+impl HalfRateStopSourceNode {
+    fn tick(&mut self) -> Result<(), NodeError> {
+        self.ticks += 1;
+        if self.stop_tick == Some(self.ticks) {
+            return Err(NodeError::Fatal(
+                "the source stops at this tick".to_string(),
+            ));
+        }
+        self.counter += 1.0;
+        self.out.x = self.counter;
+        Ok(())
+    }
+}
+
+/// [`mp_slow_b_yaml`] whose rank-1 `src_b` can stop.
+fn mp_stop_b_yaml() -> &'static str {
+    "name: mpstop\nprefix: mp3\nnodes:\n\
+     \x20 - id: src_a1\n    type: source_node\n    outputs:\n      - name: out\n        schema: geometry_msgs/Vector3\n\
+     \x20 - id: src_a2\n    type: source_node\n    outputs:\n      - name: out\n        schema: geometry_msgs/Vector3\n\
+     \x20 - id: src_b\n    type: half_rate_stop_source_node\n    outputs:\n      - name: out\n        schema: geometry_msgs/Vector3\n"
+}
+
+fn mp_stop_b_factories(stop_tick: Option<u32>) -> IndexMap<String, Box<dyn NodeEntry>> {
+    factories(vec![
+        ("src_a1", Box::new(SourceNodeEntry::new())),
+        ("src_a2", Box::new(SourceNodeEntry::new())),
+        (
+            "src_b",
+            Box::new(HalfRateStopSourceNodeEntry::with_state(
+                HalfRateStopSourceNode {
+                    stop_tick,
+                    ..Default::default()
+                },
+            )),
+        ),
+    ])
+}
+
+/// A two-rank lockstep bag at the node-stops format of the four-step
+/// recording `rec`, rank 1 (`src_b`) ending after step 2: its step-3
+/// boundary, fire and any stop record are dropped, a worker that exited
+/// between quanta.
+fn mp_stop_b_ragged_bag(rec: &Recording, path: &std::path::Path) {
+    write_multi_rank_bag_impl(
+        rec,
+        mp_rank_of,
+        2,
+        MpLayout::PerStepBatches,
+        path,
+        |per_rank| per_rank[1].retain(|r| r.step <= 2),
+        None,
+        Some(pre_stamp_recorder_json(
+            replay_engine::CoordinationMode::Lockstep,
+        )),
+        None,
+        &[],
+        ProducerAttributionFixture::default(),
+        None,
+        &[],
+    );
+}
+
+/// A stop the replay makes in a short rank's tolerated tail is tolerated
+/// with the re-fire that made it. `src_b` (rank 1, firing at steps 1 and 3)
+/// stops on its second tick, step 3, which rank 1's recording does not reach;
+/// the monolith re-execution re-fires it there and it stops again. The stop
+/// compare skips it as the other gates skip the re-fire, the replay passes
+/// and the one tolerated-tail note names `src_b`.
+#[test]
+#[serial]
+fn a_stop_in_a_ragged_tail_is_tolerated_with_its_re_fire() {
+    let rec = record_uniform(mp_stop_b_yaml(), || mp_stop_b_factories(Some(2)), &[], 4);
+    let stops: Vec<u64> = rec
+        .trace
+        .iter()
+        .filter(|r| r.record_type == RECORD_TYPE_NODE_STOP)
+        .map(|r| r.step)
+        .collect();
+    assert_eq!(stops, vec![3], "PREMISE: src_b stops live at step 3");
+    let dir = tempfile::tempdir().unwrap();
+    let bag = dir.path().join("mp_stop_ragged_tail.mcap");
+    mp_stop_b_ragged_bag(&rec, &bag);
+    let outcome = replay(&bag, || mp_stop_b_factories(Some(2)), None, None).expect("replay runs");
+    assert!(
+        outcome.passed,
+        "a stop in the tolerated tail is tolerated: trace={:?} violations={:?}",
+        outcome.trace_divergence, outcome.violations
+    );
+    assert!(
+        outcome.trace_divergence.is_none(),
+        "{:?}",
+        outcome.trace_divergence
+    );
+    assert_eq!(
+        outcome.tolerated_ragged_tails.len(),
+        1,
+        "{:?}",
+        outcome.tolerated_ragged_tails
+    );
+    assert!(
+        outcome.tolerated_ragged_tails[0].contains("rank 1")
+            && outcome.tolerated_ragged_tails[0].contains("'src_b'"),
+        "{}",
+        outcome.tolerated_ragged_tails[0]
+    );
+}
+
+/// The converse, on the same ragged bag: a stop the replay makes at a step
+/// before the tail, which the recording does not hold, is still a
+/// fire-schedule divergence (exit 6), and it names the rank `src_b` was
+/// recorded on (rank 1), not the lockstep pass's rank 0.
+#[test]
+#[serial]
+fn a_stop_before_the_tail_the_recording_lacks_diverges_and_names_its_rank() {
+    let rec = record_uniform(mp_stop_b_yaml(), || mp_stop_b_factories(None), &[], 4);
+    let dir = tempfile::tempdir().unwrap();
+    let bag = dir.path().join("mp_stop_before_tail.mcap");
+    mp_stop_b_ragged_bag(&rec, &bag);
+    let outcome = replay(&bag, || mp_stop_b_factories(Some(1)), None, None).expect("replay runs");
+    assert_eq!(
+        outcome.trace_divergence.as_ref().map(|d| d.detail.as_str()),
+        Some(
+            "fire-schedule divergence: rank 1 step 1: this re-execution stops node 'src_b' at \
+             its fire 1 of the step (returned_fatal_error), and the recording holds no stop of \
+             it there"
+        )
+    );
+    assert!(!outcome.passed);
+    assert_eq!(resim_exit(&outcome, true), 6);
+}
+
+/// A camera driver that can stop: [`DrvCameraNode`] with a `stop_tick` on
+/// which its tick returns `NodeError::Fatal`, connected or not.
+#[cerulion_node(external)]
+#[derive(Default)]
+struct StopDrvCameraNode {
+    #[output]
+    image: Vector3,
+    /// The device is attached: true in the live run only.
+    #[cerulion(reconstruct)]
+    connected: bool,
+    /// The tick this build stops at, if any.
+    #[cerulion(reconstruct)]
+    stop_tick: Option<u32>,
+    ticks: u32,
+    frames: f64,
+}
+
+#[cerulion_node_impl]
+impl StopDrvCameraNode {
+    fn external_source(&mut self) -> ExternalSource {
+        panic!("a replay never queries a driver's external_source()")
+    }
+
+    fn tick(&mut self) -> Result<(), NodeError> {
+        self.ticks += 1;
+        if self.stop_tick == Some(self.ticks) {
+            return Err(NodeError::Fatal("the camera lost its device".to_string()));
+        }
+        if !self.connected {
+            return Ok(());
+        }
+        self.frames += 1.0;
+        let k = self.frames;
+        self.image.x = DRV_DEVICE;
+        self.image.y = k;
+        self.image.z = 3.0 * k + 2.0;
+        Ok(())
+    }
+}
+
+/// [`drv_yaml`] with the camera that can stop.
+fn stop_drv_yaml() -> &'static str {
+    "name: sdrv\nprefix: sdrv\nnodes:\n\
+     \x20 - id: cam\n    type: stop_drv_camera_node\n    outputs:\n      - name: image\n        schema: geometry_msgs/Vector3\n\
+     \x20 - id: meter\n    type: drv_meter_node\n    inputs:\n      - name: image\n        source: cam/image\n    outputs:\n      - name: brightness\n        schema: geometry_msgs/Vector3\n"
+}
+
+fn stop_drv_factories(
+    connected: bool,
+    stop_tick: Option<u32>,
+) -> IndexMap<String, Box<dyn NodeEntry>> {
+    factories(vec![
+        (
+            "cam",
+            Box::new(StopDrvCameraNodeEntry::with_state(StopDrvCameraNode {
+                connected,
+                stop_tick,
+                ..Default::default()
+            })),
+        ),
+        (
+            "meter",
+            Box::new(DrvMeterNodeEntry::with_state(DrvMeterNode {
+                gain: DRV_GAIN,
+                ..Default::default()
+            })),
+        ),
+    ])
+}
+
+/// The driver's live run, fired before every step as its device wakes it,
+/// stopping on `stop_tick`, as a single-rank bag at the node-stops format.
+/// Returns the bag and how many times the camera fired.
+fn stop_drv_bag(
+    dir: &std::path::Path,
+    name: &str,
+    stop_tick: Option<u32>,
+) -> (std::path::PathBuf, usize) {
+    ri_take();
+    let rec = record_reference_impl_fed(
+        stop_drv_yaml(),
+        || stop_drv_factories(true, stop_tick),
+        &[],
+        &vec![DELTA_MS; RI_STEPS],
+        16,
+        true,
+        None,
+        &["cam"],
+        &[],
+        None,
+    );
+    ri_take();
+    let cam = rec
+        .node_ids
+        .iter()
+        .position(|id| id == "cam")
+        .expect("the camera is in the manifest") as u32;
+    let fires = rec
+        .trace
+        .iter()
+        .filter(|r| r.record_type == RECORD_TYPE_FIRE && r.node_idx == cam)
+        .count();
+    let stops = rec
+        .trace
+        .iter()
+        .filter(|r| r.record_type == RECORD_TYPE_NODE_STOP && r.node_idx == cam)
+        .count();
+    assert_eq!(
+        stops,
+        usize::from(stop_tick.is_some()),
+        "PREMISE: the camera stops live exactly when the build says"
+    );
+    let bag = dir.join(name);
+    ri_bag(&rec, &bag, ri_free_run_recorder_json());
+    (bag, fires)
+}
+
+/// A driver that stopped live (its device was lost at its fifth tick) is
+/// replayed with no device, so the replay does not stop it. A driver's stop
+/// is not compared, so the replay passes (exit 0).
+#[test]
+#[serial]
+fn a_recorded_stop_of_a_driver_is_not_held_to_the_replay() {
+    let dir = tempfile::tempdir().unwrap();
+    let (bag, fires) = stop_drv_bag(dir.path(), "sdrv_recorded.mcap", Some(5));
+    assert_eq!(fires, 5, "PREMISE: the camera fired until it stopped");
+    let (outcome, _) = ri_replay(
+        &bag,
+        || stop_drv_factories(false, None),
+        replay_engine::ReplayPurpose::Verify,
+    );
+    let outcome = outcome.expect("the replay runs");
+    assert!(
+        outcome.trace_divergence.is_none(),
+        "{:?}",
+        outcome.trace_divergence
+    );
+    assert!(outcome.passed, "{outcome:?}");
+    assert_eq!(resim_exit(&outcome, true), 0);
+}
+
+/// The other side: a driver the recording never stopped, replayed by a build
+/// whose driver stops at its last recorded fire. A driver's stop is not
+/// compared, so the replay passes (exit 0).
+#[test]
+#[serial]
+fn a_re_executed_stop_of_a_driver_is_not_held_to_the_recording() {
+    let dir = tempfile::tempdir().unwrap();
+    let (bag, fires) = stop_drv_bag(dir.path(), "sdrv_replayed.mcap", None);
+    let last = u32::try_from(fires).expect("a count that fits");
+    let (outcome, _) = ri_replay(
+        &bag,
+        || stop_drv_factories(false, Some(last)),
+        replay_engine::ReplayPurpose::Verify,
+    );
+    let outcome = outcome.expect("the replay runs");
+    assert!(
+        outcome.trace_divergence.is_none(),
+        "{:?}",
+        outcome.trace_divergence
+    );
+    assert!(outcome.passed, "{outcome:?}");
+    assert_eq!(resim_exit(&outcome, true), 0);
+}
+
+/// The burst-stop recording with `edit` applied to its trace, written at
+/// `recorder_json` with its stop records kept whatever the stamp, and the
+/// file index of the first NODE-STOP record in it.
+fn bs_bag_with(
+    dir: &tempfile::TempDir,
+    name: &str,
+    recorder_json: Option<Vec<u8>>,
+    edit: impl FnOnce(&mut Vec<TraceRingRecord>),
+) -> (std::path::PathBuf, usize) {
+    let mut rec = bs_reference();
+    edit(&mut rec.trace);
+    let index = rec
+        .trace
+        .iter()
+        .position(|r| r.record_type == RECORD_TYPE_NODE_STOP)
+        .expect("the edited trace holds a stop record");
+    let bag = dir.path().join(name);
+    KEEP_STOPS_AT_ANY_FORMAT.with(|k| k.set(true));
+    write_bag_impl(
+        &rec,
+        &bag,
+        None,
+        VECTOR3_SCHEMA,
+        24,
+        None,
+        rec.input_names.as_ref().map(|i| serde_json::json!(i)),
+        Some(serde_json::json!(0)),
+        recorder_json,
+        Some(ri_publishers(&rec)),
+        None,
+        Some(rec.stage_rows.clone()),
+    );
+    KEEP_STOPS_AT_ANY_FORMAT.with(|k| k.set(false));
+    (bag, index)
+}
+
+/// The refusal a replay of `bag` must raise before its first step.
+fn bs_refusal(bag: &std::path::Path) -> ReplayError {
+    let (refused, _) = ri_replay(
+        bag,
+        || bs_factories(Some(3)),
+        replay_engine::ReplayPurpose::Resim,
+    );
+    refused.expect_err("the bag is refused")
+}
+
+/// A stop record that does not directly follow, on its own rank, the FIRE
+/// record of the fire that stopped its node is a trace no recorder writes:
+/// here it follows another FIRE of its node at its step, at another instant.
+/// Refused as corrupt (exit 2), naming the record, the node, the step and the
+/// rank.
+#[test]
+#[serial]
+fn a_stop_record_that_does_not_follow_its_stopping_fire_is_refused_exit_2() {
+    let dir = tempfile::tempdir().unwrap();
+    let (bag, index) = bs_bag_with(
+        &dir,
+        "bs_orphan.mcap",
+        Some(ri_free_run_recorder_json()),
+        |t| {
+            let at = t
+                .iter()
+                .position(|r| r.record_type == RECORD_TYPE_NODE_STOP)
+                .expect("a stop record");
+            // The vector's shape: the record before the stopping fire's FIRE
+            // is the source's second FIRE of step 0 (at 2 ms), so with the
+            // stopping fire's FIRE removed the stop follows a FIRE of its node
+            // at its step, at another instant.
+            assert_eq!(
+                (
+                    t[at - 2].record_type,
+                    t[at - 2].node_idx,
+                    t[at - 2].step,
+                    t[at - 2].fire_time_ns
+                ),
+                (RECORD_TYPE_FIRE, BS_SRC_IDX, 0, 2_000_000)
+            );
+            t.remove(at - 1);
+        },
+    );
+    let err = bs_refusal(&bag);
+    match &err {
+        ReplayError::RecordingInconsistent { detail } => assert_eq!(
+            detail,
+            &format!(
+                "trace record {index} is a NODE-STOP record of node 'src' at step 0 on rank 0, \
+                 and the record before it on that rank is not the FIRE record of the fire that \
+                 stopped the node (the same node, step, instant and level)"
+            )
+        ),
+        other => panic!("expected RecordingInconsistent, got {other:?}"),
+    }
+    assert_eq!(err.exit_code(), 2);
+}
+
+/// A second stop record of a node that already stopped is a trace no
+/// recorder writes (a node stops once in a run): refused as corrupt (exit 2).
+/// The second stop follows a FIRE of its node, so only the repeat is wrong.
+#[test]
+#[serial]
+fn a_second_stop_record_of_one_node_is_refused_exit_2() {
+    let dir = tempfile::tempdir().unwrap();
+    let mut second = 0usize;
+    let (bag, _) = bs_bag_with(
+        &dir,
+        "bs_second.mcap",
+        Some(ri_free_run_recorder_json()),
+        |t| {
+            let at = t
+                .iter()
+                .position(|r| r.record_type == RECORD_TYPE_NODE_STOP)
+                .expect("a stop record");
+            let (fire, stop) = (t[at - 1], t[at]);
+            // Step 1's boundary is the first record past step 0; the copies go
+            // directly after it.
+            let after = t
+                .iter()
+                .position(|r| r.record_type == RECORD_TYPE_STEP_BOUNDARY && r.step == 1)
+                .expect("step 1's boundary");
+            // A fire of the source inside step 1's window (5 ms, 10 ms].
+            let (mut fire1, mut stop1) = (fire, stop);
+            fire1.step = 1;
+            fire1.fire_time_ns = 6_000_000;
+            stop1.step = 1;
+            stop1.fire_time_ns = 6_000_000;
+            t.insert(after + 1, fire1);
+            t.insert(after + 2, stop1);
+            second = after + 2;
+        },
+    );
+    let err = bs_refusal(&bag);
+    match &err {
+        ReplayError::RecordingInconsistent { detail } => assert_eq!(
+            detail,
+            &format!(
+                "trace record {second} is a second NODE-STOP record of node 'src' on rank 0; a \
+                 node stops once in a run"
+            )
+        ),
+        other => panic!("expected RecordingInconsistent, got {other:?}"),
+    }
+    assert_eq!(err.exit_code(), 2);
+}
+
+/// A stop record in a bag stamped below the node-stops format, or with no
+/// stamp, is a trace no recorder writes: refused as corrupt (exit 2).
+#[test]
+#[serial]
+fn a_stop_record_below_the_node_stops_format_is_refused_exit_2() {
+    let dir = tempfile::tempdir().unwrap();
+    for (label, recorder) in [
+        (
+            "below",
+            Some(ri_recorder_json_at(
+                replay_engine::ANCHOR_STOPS_MIN_TRACE_FORMAT,
+            )),
+        ),
+        ("unstamped", None),
+    ] {
+        let (bag, index) = bs_bag_with(&dir, &format!("bs_{label}.mcap"), recorder, |_| {});
+        let err = bs_refusal(&bag);
+        match &err {
+            ReplayError::RecordingInconsistent { detail } => assert_eq!(
+                detail,
+                &format!(
+                    "trace record {index} is a NODE-STOP record, and a bag stamped below trace \
+                     format {}, or with no trace format stamp, holds no NODE-STOP record",
+                    replay_engine::NODE_STOPS_MIN_TRACE_FORMAT
+                ),
+                "{label}"
+            ),
+            other => panic!("{label}: expected RecordingInconsistent, got {other:?}"),
+        }
+        assert_eq!(err.exit_code(), 2, "{label}");
+    }
+}
+
+/// A stop record whose cause names no cause, replayed without the record
+/// gate (the engine's own check), is refused with the gate's text: one fault,
+/// one text. At the node-stops format, which this build reads up to, every
+/// cause is defined, so the bag is corrupt (exit 2).
+#[test]
+#[serial]
+fn a_stop_record_with_an_unknown_cause_is_refused_by_the_engine_with_the_gate_text() {
+    let dir = tempfile::tempdir().unwrap();
+    let (bag, index) = bs_bag_with(
+        &dir,
+        "bs_cause.mcap",
+        Some(ri_free_run_recorder_json()),
+        |t| {
+            let at = t
+                .iter()
+                .position(|r| r.record_type == RECORD_TYPE_NODE_STOP)
+                .expect("a stop record");
+            t[at].duration_ns = 9;
+        },
+    );
+    let err = bs_refusal(&bag);
+    assert_eq!(
+        err.to_string(),
+        format!(
+            "bag internal consistency check failed: trace record {index} is a NODE-STOP record \
+             of rank 0 that carries stop cause 9, which trace format {} does not define \u{2014} the \
+             recording is corrupt or hand-edited; re-record with `cerulion graph run --record`",
+            replay_engine::SUPPORTED_TRACE_FORMAT
+        )
+    );
+    assert_eq!(err.exit_code(), 2);
+}
+
+/// A stop record stamped with a rank the bag has no trace manifest for,
+/// replayed without the record gate, is refused as the FIRE walk refuses
+/// one: a corrupt bag (exit 2) naming the record, the rank and the ranks the
+/// bag holds.
+#[test]
+#[serial]
+fn a_stop_record_of_a_rank_with_no_manifest_is_refused_exit_2() {
+    let dir = tempfile::tempdir().unwrap();
+    let (bag, index) = bs_bag_with(
+        &dir,
+        "bs_foreign_rank.mcap",
+        Some(ri_free_run_recorder_json()),
+        |t| {
+            let at = t
+                .iter()
+                .position(|r| r.record_type == RECORD_TYPE_NODE_STOP)
+                .expect("a stop record");
+            t[at].reserved = 5;
+        },
+    );
+    let err = bs_refusal(&bag);
+    match &err {
+        ReplayError::RecordingInconsistent { detail } => assert_eq!(
+            detail,
+            &format!(
+                "trace record {index} is a NODE-STOP record stamped with rank 5 (reserved) but \
+                 the bag carries worker trace manifests only for ranks 0..=0"
+            )
+        ),
+        other => panic!("expected RecordingInconsistent, got {other:?}"),
+    }
+    assert_eq!(err.exit_code(), 2);
+}
+
+// ===========================================================================
+// A FIFO relay that a `block` input in its own rank holds: `src` (5 ms) ->
+// `relay` (FIFO, depth 11) -> `sink` (`block`, depth 2, `throttle_ms = 50`),
+// all in one rank. The sink drains one frame per ten steps, so its slot fills
+// and holds the relay; the relay's trigger drain pops a frame the hold
+// freezes, and the next step the relay fires, it serves that frame while the
+// refill after the fire pops the next one, which the hold freezes again.
+// ===========================================================================
+
+/// The steps every block-held recording runs.
+const BH_STEPS: usize = 45;
+/// The relay's output topic.
+const BH_RELAY_TOPIC: &str = "/bh/relay/out";
+/// The sink's output topic.
+const BH_SINK_TOPIC: &str = "/bh/sink/out";
+
+/// A `block` consumer (depth 2) throttled to one fire per 50 ms: at the
+/// reference run's 5 ms step it drains one frame per ten steps. Each fire
+/// publishes the frame it read. A build with `stop_at` returns
+/// `NodeError::Fatal` on the frame of that value and publishes nothing then.
+#[cerulion_node(throttle_ms = 50)]
+#[derive(Default)]
+struct SlowBlockSinkNode {
+    #[input(trigger, backpressure = block, depth = 2)]
+    inp: Vector3,
+    #[output]
+    out: Vector3,
+    /// The frame this build stops at, if any. Set by the factory; a restore
+    /// leaves it as built.
+    #[cerulion(reconstruct)]
+    stop_at: Option<f64>,
+}
+
+#[cerulion_node_impl]
+impl SlowBlockSinkNode {
+    fn tick(&mut self) -> Result<(), NodeError> {
+        if self.stop_at == Some(self.inp.x) {
+            return Err(NodeError::Fatal("the sink stops at this frame".to_string()));
+        }
+        self.out.x = self.inp.x;
+        Ok(())
+    }
+}
+
+/// A FIFO consumer throttled to one fire per 50 ms whose trigger input is
+/// read through two subscribers: `sample(1)` never shares the boundary
+/// drain's subscriber, and at the reference run's 5 ms step it decimates
+/// nothing.
+#[cerulion_node(throttle_ms = 50)]
+#[derive(Default)]
+struct SlowSampledSinkNode {
+    #[input(trigger, backpressure = sample(1), depth = 4)]
+    inp: Vector3,
+    #[output]
+    out: Vector3,
+}
+
+#[cerulion_node_impl]
+impl SlowSampledSinkNode {
+    fn tick(&mut self) -> Result<(), NodeError> {
+        self.out.x = self.inp.x;
+        Ok(())
+    }
+}
+
+/// The block-held graph, `sink_keys` added to the sink input's entry.
+fn bh_yaml(sink_type: &str, sink_keys: &str) -> String {
+    format!(
+        "name: bhgraph\nprefix: bh\nnodes:\n\
+         \x20 - id: src\n    type: source_node\n    outputs:\n      - name: out\n        schema: geometry_msgs/Vector3\n\
+         \x20 - id: relay\n    type: relay_node\n    inputs:\n      - name: inp\n        source: src/out\n        depth: 11\n    outputs:\n      - name: out\n        schema: geometry_msgs/Vector3\n\
+         \x20 - id: sink\n    type: {sink_type}\n    inputs:\n      - name: inp\n        source: relay/out\n{sink_keys}    outputs:\n      - name: out\n        schema: geometry_msgs/Vector3\n"
+    )
+}
+
+fn bh_factories(stop_at: Option<f64>) -> IndexMap<String, Box<dyn NodeEntry>> {
+    factories(vec![
+        ("src", Box::new(SourceNodeEntry::new())),
+        ("relay", Box::new(RelayNodeEntry::new())),
+        (
+            "sink",
+            Box::new(SlowBlockSinkNodeEntry::with_state(SlowBlockSinkNode {
+                stop_at,
+                ..Default::default()
+            })),
+        ),
+    ])
+}
+
+fn bh_held_factories() -> IndexMap<String, Box<dyn NodeEntry>> {
+    bh_factories(None)
+}
+
+/// The `x` of every frame `rec` holds on `topic`.
+fn bh_xs(rec: &Recording, topic: &str) -> Vec<f64> {
+    rec.messages[topic].iter().map(|f| frame_x(f)).collect()
+}
+
+/// The relay's recorded fires, as the steps that hold one (a step once per
+/// fire), and its trigger drain's pops, as `(step, served sequence)`.
+fn bh_relay_trace(rec: &Recording) -> (Vec<u64>, Vec<(u64, u64)>) {
+    let relay = rec.node_ids.iter().position(|n| n == "relay").unwrap() as u32;
+    let fires = rec
+        .trace
+        .iter()
+        .filter(|r| r.record_type == RECORD_TYPE_FIRE && r.node_idx == relay)
+        .map(|r| r.step)
+        .collect();
+    let pops = rec
+        .trace
+        .iter()
+        .filter(|r| {
+            r.node_idx == relay
+                && is_read_record(r)
+                && unpack_read_outcome_meta(r.global_level).1 == READ_OUTCOME_DRAINED_BATCH
+                && read_site_role(r.global_level) == ReadSiteRole::Drain
+        })
+        .flat_map(|r| {
+            let popped = unpack_read_outcome_popped(r.duration_ns) as u64;
+            (0..popped).map(move |k| (r.step, r.fire_time_ns + k))
+        })
+        .collect();
+    (fires, pops)
+}
+
+/// Record the block-held graph and check it against the hand oracle, step
+/// by step at the reference run's 5 ms step (`src` publishes the frame
+/// `x = k + 1`, sequence `k`, at step `k`):
+///
+/// * steps 0 to 2: the relay fires each frame (`x` 1 to 3); the sink fires
+///   the first (its throttle is open) and drains it;
+/// * step 3: the sink's queue holds two frames, so the relay pops sequence 3
+///   and is held;
+/// * step 10 (55 ms): the sink fires again and drains one frame;
+/// * step 11: the relay fires sequence 3 (`x` 4) and its refill pops
+///   sequence 4, which the hold freezes;
+/// * step 20, 30, 40: the sink drains one frame; steps 21, 31, 41: the relay
+///   fires the frozen frame and its refill pops the oldest frame its depth-11
+///   queue kept (sequences 11, 21 and 31: ten frames arrive between two relay
+///   fires on top of those still queued, and the queue keeps the newest
+///   eleven).
+fn bh_reference() -> Recording {
+    let rec = record_uniform_with_read_log(
+        &bh_yaml("slow_block_sink_node", ""),
+        bh_held_factories,
+        &[],
+        BH_STEPS,
+    );
+    assert_eq!(
+        bh_xs(&rec, BH_RELAY_TOPIC),
+        vec![1.0, 2.0, 3.0, 4.0, 5.0, 12.0, 22.0],
+        "the relay serves each frame its hold froze"
+    );
+    assert_eq!(
+        bh_xs(&rec, BH_SINK_TOPIC),
+        vec![1.0, 2.0, 3.0, 4.0, 5.0],
+        "the sink drains one frame per ten steps"
+    );
+    let (fires, pops) = bh_relay_trace(&rec);
+    assert_eq!(fires, vec![0, 1, 2, 11, 21, 31, 41], "the relay's fires");
+    assert_eq!(
+        pops,
+        vec![
+            (0, 0),
+            (1, 1),
+            (2, 2),
+            (3, 3),
+            (11, 4),
+            (21, 11),
+            (31, 21),
+            (41, 31)
+        ],
+        "the relay pops sequence 3 at step 3 and fires nothing: the hold engaged"
+    );
+    rec
+}
+
+/// Assert the fire re-derivation stood no node down on `outcome`: every rule
+/// judged every node.
+fn bh_assert_judged(outcome: &ReplayOutcome, label: &str) {
+    let stood_down: Vec<_> = outcome
+        .rederivation_notes
+        .iter()
+        .filter(|n| n.kind == replay_engine::RederivationNoteKind::StandDown)
+        .collect();
+    assert!(
+        stood_down.is_empty(),
+        "{label}: the verifier judged every node: {stood_down:?}"
+    );
+}
+
+/// Assert the verdict on a bag whose slot is unaccounted (no record-health
+/// stamp states that the bag holds every frame of the slot's topic, or the
+/// slot's input sets `block_timeout_ms`): no slot explains a step, and the held
+/// node is judged as if nothing held it. `detail` is the first held step's finding; the replay
+/// plans no refill after a held fire, so the relay's frames diverge where the
+/// hold froze one (`violations`).
+fn bh_assert_unaccounted(outcome: &ReplayOutcome, detail: &str, violations: &[&str]) {
+    assert_eq!(
+        outcome.trace_divergence.as_ref().map(|d| d.detail.as_str()),
+        Some(detail)
+    );
+    assert_eq!(bh_violations(outcome), violations);
+    assert!(!outcome.passed);
+    bh_assert_judged(outcome, "an unaccounted slot");
+}
+
+/// The record-health stamp of a bag this file writes from `rec`: every topic
+/// clean, nothing drained and never written. The in-process writer records
+/// every frame the run published, so the stamp states what is true of the bag;
+/// a test that drops a frame on purpose must not use it.
+fn bh_clean_stamp(rec: &Recording) -> RecordHealthReport {
+    let rows: Vec<(&str, u64, u64, bool, bool)> = rec
+        .messages
+        .keys()
+        .map(|topic| (topic.as_str(), 0, 0, false, false))
+        .collect();
+    health_stamp(&rows, 0)
+}
+
+/// A fed `--verify` replay of `bag` under `stamp`.
+fn bh_replay_stamped(
+    bag: &std::path::Path,
+    make: impl Fn() -> IndexMap<String, Box<dyn NodeEntry>>,
+    stamp: RecordHealthReport,
+) -> ReplayOutcome {
+    ri_replay_stamped(
+        bag,
+        make,
+        replay_engine::ReplayPurpose::Verify,
+        None,
+        None,
+        None,
+        stamp,
+        None,
+    )
+    .0
+    .expect("the stamped fed replay runs")
+}
+
+/// Assert a stamped replay reproduced its recording: every frame, every
+/// recorded read, a clean verdict, and every node judged.
+fn bh_assert_replays(outcome: &ReplayOutcome, label: &str) {
+    assert_eq!(bh_violations(outcome), Vec::<String>::new(), "{label}");
+    assert!(
+        outcome.read_log_divergence.is_none(),
+        "{label}: {:?}",
+        outcome.read_log_divergence
+    );
+    assert_clean_verdict(outcome, label);
+    bh_assert_judged(outcome, label);
+}
+
+/// Every `--verify` data violation of `outcome`, as its detail line.
+fn bh_violations(outcome: &ReplayOutcome) -> Vec<String> {
+    outcome
+        .violations
+        .iter()
+        .map(|v| format!("{}: {}", v.topic, v.detail))
+        .collect()
+}
+
+/// A FIFO relay that a `block` input in its own rank holds, on a bag that
+/// states how each input was read but carries no record-health stamp:
+/// nothing states that the bag holds every frame of the slot's topic, so no
+/// step is excused by the hold. The other held arms replay the same shapes
+/// under a clean stamp ([`bh_clean_stamp`]). The hold's onset
+/// (step 3: one pop, no fire) is the finding, and the replay plans no refill
+/// after a held fire, so frame 4 serves the oldest frame the relay's queue
+/// kept (`x` 12) where the recording served the frame the hold froze (`x` 5).
+/// Nothing stands down, and two replays are byte-identical.
+#[test]
+#[serial]
+fn a_held_relay_on_a_bag_with_no_health_stamp_is_judged_without_the_hold() {
+    let rec = bh_reference();
+    let dir = tempfile::tempdir().unwrap();
+    let fed = dir.path().join("bh_fed.mcap");
+    ri_bag_labelled(&rec, &fed, ri_free_run_recorder_json(), false);
+    let (a, _) = ri_replay(
+        &fed,
+        bh_held_factories,
+        replay_engine::ReplayPurpose::Verify,
+    );
+    let a = a.expect("the fed replay runs");
+    ri_assert_fed(&a);
+    bh_assert_unaccounted(
+        &a,
+        "fire-schedule divergence: rank 0 \u{2014} fire-schedule divergence: node 'relay' step 3 \
+         FIFO pop count \u{2014} re-derived 1 fire(s), recorded 0 fire(s)",
+        &[
+            "/bh/relay/out: frame 4 on '/bh/relay/out' differs at x: recorded 5.0, replayed 12.0 \
+             (recorded 64 B, replayed 64 B)",
+        ],
+    );
+    let (b, _) = ri_replay(
+        &fed,
+        bh_held_factories,
+        replay_engine::ReplayPurpose::Verify,
+    );
+    assert_eq!(
+        serde_json::to_string(&a).unwrap(),
+        serde_json::to_string(&b.expect("the second fed replay runs")).unwrap(),
+        "two replays of one bag are byte-identical"
+    );
+}
+
+/// The same recording on a bag that states no per-input stage set: nothing
+/// records whether the relay's `drop_oldest` trigger input was read through
+/// one subscriber or two, so the relay is judged without the hold. The hold's
+/// onset (step 3: one pop, no fire) is the finding, and since its slot was
+/// full there by the clean stamp's record (three frames sent, one taken), the
+/// finding says why the hold was not allowed for. The
+/// replay plans no refill after a held fire either, so from frame 4 on the
+/// replayed relay serves the oldest frame its queue kept where the recording
+/// served the frame its hold froze (frame 4: `x` 5 recorded, 12 replayed), and
+/// the sink publishes what it was served. Nothing stands down: the sink's
+/// `block` input settles its own drain, and its count over the same recording
+/// reads clean (the re-derivation's oracle of this bag). Two replays are
+/// byte-identical.
+#[test]
+#[serial]
+fn a_held_relay_on_a_bag_that_does_not_record_its_drain_is_judged_without_the_hold() {
+    let rec = bh_reference();
+    let dir = tempfile::tempdir().unwrap();
+    let free = dir.path().join("bh_unrecorded.mcap");
+    write_bag_with_coordination(&rec, &free, replay_engine::CoordinationMode::FreeRun);
+    let outcome = replay_with_health(&free, bh_held_factories, None, bh_clean_stamp(&rec))
+        .expect("the free-run replay runs");
+    let divergence = outcome
+        .trace_divergence
+        .as_ref()
+        .expect("the onset is a finding");
+    assert_eq!(
+        divergence.detail,
+        "fire-schedule divergence: rank 0 \u{2014} fire-schedule divergence: node 'relay' step 3 \
+         FIFO pop count \u{2014} re-derived 1 fire(s), recorded 0 fire(s); the bag does not \
+         record whether this node's trigger input was read through one subscriber or two, so a \
+         hold by a `block` input in its rank is not allowed for and can read as this divergence; \
+         a bag that records how a FIFO input was read is judged with the hold"
+    );
+    assert_eq!(
+        bh_violations(&outcome),
+        vec![
+            "/bh/relay/out: frame 4 on '/bh/relay/out' differs at x: recorded 5.0, replayed 12.0 \
+             (recorded 64 B, replayed 64 B)",
+            "/bh/sink/out: frame 4 on '/bh/sink/out' differs at x: recorded 5.0, replayed 12.0 \
+             (recorded 64 B, replayed 64 B)",
+        ]
+    );
+    assert!(
+        outcome.rederivation_notes.is_empty(),
+        "nothing stands down: {:?}",
+        outcome.rederivation_notes
+    );
+    assert!(!outcome.passed);
+    let again = replay_with_health(&free, bh_held_factories, None, bh_clean_stamp(&rec))
+        .expect("the second replay runs");
+    assert_eq!(
+        serde_json::to_string(&outcome).unwrap(),
+        serde_json::to_string(&again).unwrap(),
+        "two replays of one bag are byte-identical"
+    );
+}
+
+/// A FIFO consumer read through two subscribers (`sample(1)`, which at the
+/// reference run's 5 ms step decimates nothing) and throttled to one fire per
+/// 50 ms counts one frame per step and fires one per ten steps, so its trigger
+/// subscriber's unspent signals pile up: two by step 2, and nine more every
+/// ten steps after that. The hand oracle: it fires at steps 0, 10, 20, 30 and 40, and
+/// each fire reads the oldest frame its depth-4 queue kept (`x` 1, then 8, 18,
+/// 28 and 38: ten frames arrive between two fires and the queue keeps the
+/// newest four). The counted carry reads it clean and the replay reproduces
+/// it.
+#[test]
+#[serial]
+fn a_throttled_fifo_consumer_read_through_two_subscribers_carries_its_count() {
+    let yaml = "name: bhcount\nprefix: bhc\nnodes:\n\
+         \x20 - id: src\n    type: source_node\n    outputs:\n      - name: out\n        schema: geometry_msgs/Vector3\n\
+         \x20 - id: sink\n    type: slow_sampled_sink_node\n    inputs:\n      - name: inp\n        source: src/out\n    outputs:\n      - name: out\n        schema: geometry_msgs/Vector3\n";
+    let make = || {
+        factories(vec![
+            ("src", Box::new(SourceNodeEntry::new())),
+            ("sink", Box::new(SlowSampledSinkNodeEntry::new())),
+        ])
+    };
+    let rec = record_uniform_with_read_log(yaml, make, &[], BH_STEPS);
+    assert_eq!(
+        bh_xs(&rec, "/bhc/sink/out"),
+        vec![1.0, 8.0, 18.0, 28.0, 38.0]
+    );
+    let dir = tempfile::tempdir().unwrap();
+    let fed = dir.path().join("bh_counted.mcap");
+    ri_bag_labelled(&rec, &fed, ri_free_run_recorder_json(), false);
+    let (outcome, _) = ri_replay(&fed, make, replay_engine::ReplayPurpose::Verify);
+    let outcome = outcome.expect("the fed replay runs");
+    assert!(
+        outcome.trace_divergence.is_none(),
+        "the counted carry reads the consumer clean: {:?}",
+        outcome.trace_divergence
+    );
+    assert_eq!(bh_violations(&outcome), Vec::<String>::new());
+    assert_clean_verdict(&outcome, "throttled two-subscriber consumer");
+    bh_assert_judged(&outcome, "throttled two-subscriber consumer");
+    let (again, _) = ri_replay(&fed, make, replay_engine::ReplayPurpose::Verify);
+    assert_eq!(
+        serde_json::to_string(&outcome).unwrap(),
+        serde_json::to_string(&again.expect("the second fed replay runs")).unwrap(),
+        "two replays of one bag are byte-identical"
+    );
+}
+
+/// A `block` input of depth 1 holds the relay after every frame until the
+/// sink drains it. The hand oracle: the relay fires at steps 0 and 1, pops
+/// sequence 2 at step 2 and is held; each step after a sink fire (11, 21,
+/// 31, 41) fires the frozen frame and its refill pops the next (sequences
+/// 3, 11, 21 and 31). Stamped clean, the replay reproduces it.
+#[test]
+#[serial]
+fn a_depth_one_block_input_holds_the_relay_after_every_frame() {
+    let rec = record_uniform_with_read_log(
+        &bh_yaml("slow_block_sink_node", "        depth: 1\n"),
+        bh_held_factories,
+        &[],
+        BH_STEPS,
+    );
+    assert_eq!(
+        bh_xs(&rec, BH_RELAY_TOPIC),
+        vec![1.0, 2.0, 3.0, 4.0, 12.0, 22.0]
+    );
+    assert_eq!(bh_xs(&rec, BH_SINK_TOPIC), vec![1.0, 2.0, 3.0, 4.0, 12.0]);
+    let (fires, pops) = bh_relay_trace(&rec);
+    assert_eq!(fires, vec![0, 1, 11, 21, 31, 41]);
+    assert_eq!(
+        pops,
+        vec![
+            (0, 0),
+            (1, 1),
+            (2, 2),
+            (11, 3),
+            (21, 11),
+            (31, 21),
+            (41, 31)
+        ]
+    );
+    let dir = tempfile::tempdir().unwrap();
+    let fed = dir.path().join("bh_depth1.mcap");
+    ri_bag_labelled(&rec, &fed, ri_free_run_recorder_json(), false);
+    let outcome = bh_replay_stamped(&fed, bh_held_factories, bh_clean_stamp(&rec));
+    bh_assert_replays(&outcome, "depth-1 block-held relay");
+    let again = bh_replay_stamped(&fed, bh_held_factories, bh_clean_stamp(&rec));
+    assert_eq!(
+        serde_json::to_string(&outcome).unwrap(),
+        serde_json::to_string(&again).unwrap(),
+        "two replays of one bag are byte-identical"
+    );
+}
+
+/// The sink stops on its third frame (`x` 3, step 20), so its `block` slot
+/// is released for the rest of the run. The hand oracle: at step 21 the relay
+/// fires its frozen frame (`x` 5) and then every frame its queue kept
+/// (sequences 11 to 21, `x` 12 to 22) in one burst, and from step 22 on it
+/// fires each frame as it arrives (`x` 23 to 45). The held frame and the
+/// burst are one carry the verifier reads clean, and the stamped replay
+/// reproduces both.
+#[test]
+#[serial]
+fn a_held_relay_whose_consumer_stops_fires_its_held_frame_and_its_backlog() {
+    let rec = record_uniform_with_read_log(
+        &bh_yaml("slow_block_sink_node", ""),
+        || bh_factories(Some(3.0)),
+        &[],
+        BH_STEPS,
+    );
+    let mut relay_oracle = vec![1.0, 2.0, 3.0, 4.0, 5.0];
+    relay_oracle.extend((12..=45).map(f64::from));
+    assert_eq!(bh_xs(&rec, BH_RELAY_TOPIC), relay_oracle);
+    assert_eq!(bh_xs(&rec, BH_SINK_TOPIC), vec![1.0, 2.0]);
+    let (fires, _) = bh_relay_trace(&rec);
+    assert_eq!(
+        fires.iter().filter(|&&s| s == 21).count(),
+        12,
+        "step 21 fires the held frame and the eleven frames behind it"
+    );
+    let dir = tempfile::tempdir().unwrap();
+    let fed = dir.path().join("bh_consumer_stops.mcap");
+    ri_bag_labelled(&rec, &fed, ri_free_run_recorder_json(), false);
+    let outcome = bh_replay_stamped(&fed, || bh_factories(Some(3.0)), bh_clean_stamp(&rec));
+    bh_assert_replays(&outcome, "held relay, consumer stopped");
+    let again = bh_replay_stamped(&fed, || bh_factories(Some(3.0)), bh_clean_stamp(&rec));
+    assert_eq!(
+        serde_json::to_string(&outcome).unwrap(),
+        serde_json::to_string(&again).unwrap(),
+        "two replays of one bag are byte-identical"
+    );
+}
+
+/// A FIFO relay whose own trigger input is `block`: read through two
+/// subscribers, and itself a `block` consumer of the node before it.
+#[cerulion_node]
+#[derive(Default)]
+struct BlockRelayNode {
+    #[input(trigger, backpressure = block, depth = 4)]
+    inp: Vector3,
+    #[output]
+    out: Vector3,
+}
+
+#[cerulion_node_impl]
+impl BlockRelayNode {
+    fn tick(&mut self) -> Result<(), NodeError> {
+        self.out.x = self.inp.x;
+        Ok(())
+    }
+}
+
+/// The steps at which `rec` holds a fire of `node`, once per fire.
+fn bh_fire_steps(rec: &Recording, node: &str) -> Vec<u64> {
+    let idx = rec.node_ids.iter().position(|n| n == node).unwrap() as u32;
+    rec.trace
+        .iter()
+        .filter(|r| r.record_type == RECORD_TYPE_FIRE && r.node_idx == idx)
+        .map(|r| r.step)
+        .collect()
+}
+
+/// The block-held recording split across two worker ranks the way the auto
+/// partition places it, `src` on rank 0 and the held pair on rank 1. Rank 1's
+/// relay is judged on its own rank's records, the stamped replay plans the
+/// same refills and reproduces every frame, and two replays are
+/// byte-identical.
+#[test]
+#[serial]
+fn a_held_relay_on_its_own_worker_rank_is_judged_on_that_ranks_records() {
+    let rec = bh_reference();
+    let dir = tempfile::tempdir().unwrap();
+    let bag = dir.path().join("bh_two_rank.mcap");
+    ri_two_rank_bag_labelled(&rec, &bag, |id| id != "src", false);
+    let a = bh_replay_stamped(&bag, bh_held_factories, bh_clean_stamp(&rec));
+    bh_assert_replays(&a, "two-rank block-held relay");
+    let b = bh_replay_stamped(&bag, bh_held_factories, bh_clean_stamp(&rec));
+    assert_eq!(
+        serde_json::to_string(&a).unwrap(),
+        serde_json::to_string(&b).unwrap(),
+        "two replays of one bag are byte-identical"
+    );
+}
+
+/// A chain of two holds: `src` (5 ms) -> `relay` (FIFO, `drop_oldest`) ->
+/// `mid` (its trigger input `block`, depth 2) -> `sink` (`block`, depth 2,
+/// `throttle_ms = 50`). The sink holds `mid`, read through two subscribers,
+/// and `mid`'s full slot holds the relay. The hand oracle:
+///
+/// * steps 0 to 2: one frame passes down the chain each step; the sink fires
+///   the first and drains it;
+/// * step 3: the sink's slot is full, so `mid` is held and counts the relay's
+///   frame (`x` 4); step 4: the relay fires `x` 5 into `mid`'s last place;
+/// * step 5: `mid`'s slot is full, so the relay pops `x` 6 and is held;
+/// * each sink fire (10, 20, 30, 40) frees one place; the step after (11, 21,
+///   31, 41) `mid` fires the next frame it counted and frees one place in its
+///   own slot, and the step after that (12, 22, 32, 42) the relay fires its
+///   held frame while its refill pops the next, the oldest its depth-10 queue
+///   kept (`x` 7, then 14 and 24).
+///
+/// Stamped clean, the replay reproduces all three topics, and every node is
+/// judged and reads clean, `mid`'s count on two subscribers included: the
+/// verdict holds no finding for any node, not only none first.
+#[test]
+#[serial]
+fn the_middle_of_two_block_holds_carries_its_count() {
+    let yaml = "name: bhchain\nprefix: bhm\nnodes:\n\
+         \x20 - id: src\n    type: source_node\n    outputs:\n      - name: out\n        schema: geometry_msgs/Vector3\n\
+         \x20 - id: relay\n    type: relay_node\n    inputs:\n      - name: inp\n        source: src/out\n    outputs:\n      - name: out\n        schema: geometry_msgs/Vector3\n\
+         \x20 - id: mid\n    type: block_relay_node\n    inputs:\n      - name: inp\n        source: relay/out\n        depth: 2\n    outputs:\n      - name: out\n        schema: geometry_msgs/Vector3\n\
+         \x20 - id: sink\n    type: slow_block_sink_node\n    inputs:\n      - name: inp\n        source: mid/out\n    outputs:\n      - name: out\n        schema: geometry_msgs/Vector3\n";
+    let make = || {
+        factories(vec![
+            ("src", Box::new(SourceNodeEntry::new())),
+            ("relay", Box::new(RelayNodeEntry::new())),
+            ("mid", Box::new(BlockRelayNodeEntry::new())),
+            ("sink", Box::new(SlowBlockSinkNodeEntry::new())),
+        ])
+    };
+    let rec = record_uniform_with_read_log(yaml, make, &[], BH_STEPS);
+    assert_eq!(
+        bh_xs(&rec, "/bhm/relay/out"),
+        vec![1.0, 2.0, 3.0, 4.0, 5.0, 6.0, 7.0, 14.0, 24.0]
+    );
+    assert_eq!(
+        bh_fire_steps(&rec, "relay"),
+        vec![0, 1, 2, 3, 4, 12, 22, 32, 42]
+    );
+    assert_eq!(
+        bh_xs(&rec, "/bhm/mid/out"),
+        (1..=7).map(f64::from).collect::<Vec<_>>()
+    );
+    assert_eq!(bh_fire_steps(&rec, "mid"), vec![0, 1, 2, 11, 21, 31, 41]);
+    assert_eq!(bh_xs(&rec, "/bhm/sink/out"), vec![1.0, 2.0, 3.0, 4.0, 5.0]);
+    assert_eq!(bh_fire_steps(&rec, "sink"), vec![0, 10, 20, 30, 40]);
+    let dir = tempfile::tempdir().unwrap();
+    let fed = dir.path().join("bh_chain.mcap");
+    ri_bag_labelled(&rec, &fed, ri_free_run_recorder_json(), false);
+    let outcome = bh_replay_stamped(&fed, make, bh_clean_stamp(&rec));
+    bh_assert_replays(&outcome, "two block holds");
+    let again = bh_replay_stamped(&fed, make, bh_clean_stamp(&rec));
+    assert_eq!(
+        serde_json::to_string(&outcome).unwrap(),
+        serde_json::to_string(&again).unwrap(),
+        "two replays of one bag are byte-identical"
+    );
+}
+
+/// The sink's `block` input declares `block_timeout_ms: 20`, so a hold that
+/// lasts four steps releases the relay. The hand oracle, at the reference
+/// run's 5 ms step:
+///
+/// * steps 0 to 2: the relay fires `x` 1 to 3 and the sink drains the first;
+///   step 3: the slot is full, the relay pops sequence 3 and is held;
+/// * step 7 (20 ms on): the hold times out, so the relay fires its held frame
+///   (`x` 4), its refill pops sequence 4 and it fires that too into the place
+///   the release freed, and the next refill (sequence 5) is held;
+/// * each sink fire (10, 20, 30, 40) drains one frame, so the step after it
+///   (11, 21, 31, 41) the relay fires its held frame and holds its refill;
+///   every hold the sink does not drain into times out four steps later
+///   (15, 19, 25, 29, 35, 39) and fires two frames as at step 7;
+/// * the relay's depth-11 queue keeps the newest eleven frames, so from step
+///   25 a refill pops the oldest it kept: sequences 15, 19, 25 and 29 (`x`
+///   16, 20, 26 and 30).
+///
+/// A release forgives the slot's frames and leaves no record, so a bag cannot
+/// account for a slot whose input sets `block_timeout_ms`, even under a clean
+/// record-health stamp: the replay is judged without the hold. The onset at
+/// step 3 is the finding; the replay plans no refill after the relay's held
+/// fire, so its frame 5 carries `x` 7 where the recording's carries 6; and two
+/// replays are byte-identical.
+#[test]
+#[serial]
+fn a_held_relay_its_consumer_releases_on_a_timeout() {
+    let rec = record_uniform_with_read_log(
+        &bh_yaml("slow_block_sink_node", "        block_timeout_ms: 20\n"),
+        bh_held_factories,
+        &[],
+        BH_STEPS,
+    );
+    assert_eq!(
+        bh_xs(&rec, BH_RELAY_TOPIC),
+        vec![
+            1.0, 2.0, 3.0, 4.0, 5.0, 6.0, 7.0, 8.0, 9.0, 10.0, 11.0, 12.0, 16.0, 17.0, 20.0, 21.0,
+            22.0, 26.0, 27.0, 30.0, 31.0
+        ]
+    );
+    assert_eq!(bh_xs(&rec, BH_SINK_TOPIC), vec![1.0, 4.0, 9.0, 17.0, 27.0]);
+    let (fires, _) = bh_relay_trace(&rec);
+    assert_eq!(
+        fires,
+        vec![0, 1, 2, 7, 7, 11, 15, 15, 19, 19, 21, 25, 25, 29, 29, 31, 35, 35, 39, 39, 41]
+    );
+    let dir = tempfile::tempdir().unwrap();
+    let fed = dir.path().join("bh_timeout.mcap");
+    ri_bag_labelled(&rec, &fed, ri_free_run_recorder_json(), false);
+    let outcome = bh_replay_stamped(&fed, bh_held_factories, bh_clean_stamp(&rec));
+    bh_assert_unaccounted(
+        &outcome,
+        "fire-schedule divergence: rank 0 \u{2014} fire-schedule divergence: node 'relay' step 3 \
+         FIFO pop count \u{2014} re-derived 1 fire(s), recorded 0 fire(s)",
+        &[
+            "/bh/relay/out: frame 5 on '/bh/relay/out' differs at x: recorded 6.0, replayed 7.0 \
+             (recorded 64 B, replayed 64 B)",
+        ],
+    );
+    let again = bh_replay_stamped(&fed, bh_held_factories, bh_clean_stamp(&rec));
+    assert_eq!(
+        serde_json::to_string(&outcome).unwrap(),
+        serde_json::to_string(&again).unwrap(),
+        "two replays of one bag are byte-identical"
+    );
+}
+
+/// The fed block-held bag with the relay's step 1 fire record taken out, its
+/// frame still recorded, so the clean stamp still states the bag's frames:
+/// two frames sent by step 1 and one taken leave the sink's slot below its
+/// depth of 2, so no hold explains the step's pop left unfired, and it is the
+/// finding, with no caveat, since the bag states the relay's drain.
+#[test]
+#[serial]
+fn a_held_relay_step_with_a_dropped_fire_is_the_finding() {
+    let mut rec = bh_reference();
+    let relay = rec.node_ids.iter().position(|n| n == "relay").unwrap() as u32;
+    let at = rec
+        .trace
+        .iter()
+        .position(|r| r.record_type == RECORD_TYPE_FIRE && r.node_idx == relay && r.step == 1)
+        .expect("the relay fires at step 1");
+    rec.trace.remove(at);
+    let dir = tempfile::tempdir().unwrap();
+    let fed = dir.path().join("bh_dropped_fire.mcap");
+    ri_bag_labelled(&rec, &fed, ri_free_run_recorder_json(), false);
+    let outcome = bh_replay_stamped(&fed, bh_held_factories, bh_clean_stamp(&rec));
+    let divergence = outcome
+        .trace_divergence
+        .as_ref()
+        .expect("the dropped fire is a finding");
+    assert_eq!(
+        divergence.detail,
+        "fire-schedule divergence: rank 0 \u{2014} fire-schedule divergence: node 'relay' step 1 \
+         FIFO pop count \u{2014} re-derived 1 fire(s), recorded 0 fire(s)"
+    );
+    assert!(!outcome.passed);
+}
+
+/// A `block` reader of the relay's topic through a NON-trigger input (depth
+/// 2), on a 10 ms period: nothing triggers it, so it sits at level 0, and
+/// each fire reads the input's newest frame, draining its queue. Each fire
+/// publishes the frame it read.
+#[cerulion_node(period_ms = 10)]
+#[derive(Default)]
+struct PacedBlockReaderNode {
+    #[input(backpressure = block, depth = 2)]
+    inp: Vector3,
+    #[output]
+    out: Vector3,
+}
+
+#[cerulion_node_impl]
+impl PacedBlockReaderNode {
+    fn tick(&mut self) -> Result<(), NodeError> {
+        self.out.x = self.inp.x;
+        Ok(())
+    }
+}
+
+/// The steps every non-trigger reader recording runs: 0 to 9, so the last
+/// step is one the reader fires at.
+const NT_STEPS: usize = 10;
+
+/// `reader` reads `/nt/<producer>/out` through its non-trigger `block`
+/// input; `producer_type`, with `producer_keys` (its `inputs:` and every key
+/// before `outputs:`), produces it.
+fn nt_yaml(producer: &str, producer_type: &str, producer_keys: &str) -> String {
+    format!(
+        "name: ntgraph\nprefix: nt\nnodes:\n\
+         \x20 - id: reader\n    type: paced_block_reader_node\n    inputs:\n      - name: inp\n        source: {producer}/out\n    outputs:\n      - name: out\n        schema: geometry_msgs/Vector3\n\
+         \x20 - id: src\n    type: source_node\n    outputs:\n      - name: out\n        schema: geometry_msgs/Vector3\n\
+         \x20 - id: {producer}\n    type: {producer_type}\n{producer_keys}    outputs:\n      - name: out\n        schema: geometry_msgs/Vector3\n"
+    )
+}
+
+/// The levels each node's recorded fires carry, per node.
+fn nt_fire_levels(rec: &Recording) -> BTreeMap<String, std::collections::BTreeSet<u32>> {
+    let mut levels: BTreeMap<String, std::collections::BTreeSet<u32>> = BTreeMap::new();
+    for r in rec
+        .trace
+        .iter()
+        .filter(|r| r.record_type == RECORD_TYPE_FIRE)
+    {
+        levels
+            .entry(rec.node_ids[r.node_idx as usize].clone())
+            .or_default()
+            .insert(r.global_level);
+    }
+    levels
+}
+
+/// The reader's served reads, as `(step, served sequence)`.
+fn nt_reader_served(rec: &Recording) -> Vec<(u64, u64)> {
+    let reader = rec.node_ids.iter().position(|n| n == "reader").unwrap() as u32;
+    rec.trace
+        .iter()
+        .filter(|r| {
+            r.node_idx == reader
+                && is_read_record(r)
+                && unpack_read_outcome_meta(r.global_level).1 == READ_OUTCOME_SERVED
+        })
+        .map(|r| (r.step, r.fire_time_ns))
+        .collect()
+}
+
+/// A FIFO relay whose topic a NON-trigger `block` input reads: `src` (5 ms)
+/// -> `relay` (FIFO) -> `reader` (10 ms period, non-trigger `block` input,
+/// depth 2). A non-trigger input adds no DAG edge, so the reader sits at
+/// level 0 and drains the relay's topic before the relay (level 1) decides in
+/// the same step. The hand oracle, from the declared schedule at the
+/// reference run's 5 ms step (step `k` runs at `(k + 1) * 5` ms):
+///
+/// * `src` fires at every step, `x = k + 1` at step `k`, and the relay fires
+///   each frame at its step (`x` 1 to 10), its frame at step `k` carrying
+///   sequence `k`: the reader empties the queue before the relay decides, so
+///   the slot holds at most one frame at a decide and nothing holds the relay;
+/// * the reader fires at the 10 ms steps 1, 3, 5, 7 and 9, first in its step:
+///   at step `2j + 1` it reads the relay's frames up to the step `2j` one
+///   (`x = 2j + 1`), not the step `2j + 1` one, which the relay publishes
+///   after it.
+///
+/// Then the relay's step 9 fire record is taken out, its frame still
+/// recorded, so the clean stamp still states the bag's frames. The relay had
+/// room at step 9, since the reader drained the queue before it decided, so
+/// the pop it left unfired is the finding: re-derived 1 fire, recorded 0. The
+/// bag records the reader at level 0 and the relay at level 1, so the slot is
+/// unaccounted, the relay is judged as if nothing held it, and the recording
+/// as it ran still replays clean.
+#[test]
+#[serial]
+fn a_relay_fire_dropped_at_a_step_its_non_trigger_block_reader_drained_first_is_the_finding() {
+    let yaml = nt_yaml(
+        "relay",
+        "relay_node",
+        "    inputs:\n      - name: inp\n        source: src/out\n",
+    );
+    let make = || {
+        factories(vec![
+            ("reader", Box::new(PacedBlockReaderNodeEntry::new())),
+            ("src", Box::new(SourceNodeEntry::new())),
+            ("relay", Box::new(RelayNodeEntry::new())),
+        ])
+    };
+    let mut rec = record_uniform_with_read_log(&yaml, make, &[], NT_STEPS);
+    assert_eq!(
+        nt_fire_levels(&rec),
+        BTreeMap::from([
+            ("reader".to_string(), std::collections::BTreeSet::from([0])),
+            ("relay".to_string(), std::collections::BTreeSet::from([1])),
+            ("src".to_string(), std::collections::BTreeSet::from([0])),
+        ]),
+        "the reader and src fire at level 0, the relay src triggers at level 1"
+    );
+    assert_eq!(
+        bh_xs(&rec, "/nt/relay/out"),
+        (1..=10).map(f64::from).collect::<Vec<_>>(),
+        "the relay fires every frame: nothing holds it"
+    );
+    assert_eq!(bh_fire_steps(&rec, "relay"), (0..=9).collect::<Vec<_>>());
+    assert_eq!(bh_fire_steps(&rec, "reader"), vec![1, 3, 5, 7, 9]);
+    assert_eq!(
+        bh_xs(&rec, "/nt/reader/out"),
+        vec![1.0, 3.0, 5.0, 7.0, 9.0],
+        "the reader reads before the relay fires in its step"
+    );
+    assert_eq!(
+        nt_reader_served(&rec),
+        vec![(1, 0), (3, 2), (5, 4), (7, 6), (9, 8)],
+        "at step 2j + 1 the reader serves the relay's step 2j frame"
+    );
+    let dir = tempfile::tempdir().unwrap();
+    let whole = dir.path().join("nt_whole.mcap");
+    ri_bag_labelled(&rec, &whole, ri_free_run_recorder_json(), false);
+    let clean = bh_replay_stamped(&whole, make, bh_clean_stamp(&rec));
+    bh_assert_replays(&clean, "the recording as it ran");
+
+    let relay = rec.node_ids.iter().position(|n| n == "relay").unwrap() as u32;
+    let at = rec
+        .trace
+        .iter()
+        .position(|r| r.record_type == RECORD_TYPE_FIRE && r.node_idx == relay && r.step == 9)
+        .expect("the relay fires at step 9");
+    rec.trace.remove(at);
+    let fed = dir.path().join("nt_dropped_fire.mcap");
+    ri_bag_labelled(&rec, &fed, ri_free_run_recorder_json(), false);
+    let outcome = bh_replay_stamped(&fed, make, bh_clean_stamp(&rec));
+    assert_eq!(
+        outcome.trace_divergence.as_ref().map(|d| d.detail.as_str()),
+        Some(
+            "fire-schedule divergence: rank 0 \u{2014} fire-schedule divergence: node 'relay' \
+             step 9 FIFO pop count \u{2014} re-derived 1 fire(s), recorded 0 fire(s)"
+        )
+    );
+    assert!(!outcome.passed);
+}
+
+/// The reader of the non-trigger vectors redeclared as a throttled
+/// latest-value data trigger on the same input: what a replayed build can
+/// declare for `reader` when the bag pins no trigger set.
+#[cerulion_node(throttle_ms = 10)]
+#[derive(Default)]
+struct ThrottledLatestReaderNode {
+    #[input(trigger, consume = latest, backpressure = block, depth = 2)]
+    inp: Vector3,
+    #[output]
+    out: Vector3,
+}
+
+#[cerulion_node_impl]
+impl ThrottledLatestReaderNode {
+    fn tick(&mut self) -> Result<(), NodeError> {
+        self.out.x = self.inp.x;
+        Ok(())
+    }
+}
+
+/// The recording of the non-trigger FIFO vector, its relay's step 9 fire
+/// record taken out, replayed by a build that declares `reader` a data
+/// trigger on the relay's topic. A `block` trigger input is read through a
+/// drain subscriber and a body one, where the recording staged the reader's
+/// input on its body alone, so the replay refuses the bag before it judges a
+/// fire (`read_log_stage_set_skew`, exit 2) and excuses no hold.
+#[test]
+#[serial]
+fn a_replayed_build_that_makes_the_reader_a_trigger_is_refused_before_any_hold_is_excused() {
+    let yaml = nt_yaml(
+        "relay",
+        "relay_node",
+        "    inputs:\n      - name: inp\n        source: src/out\n",
+    );
+    let recorded = || {
+        factories(vec![
+            ("reader", Box::new(PacedBlockReaderNodeEntry::new())),
+            ("src", Box::new(SourceNodeEntry::new())),
+            ("relay", Box::new(RelayNodeEntry::new())),
+        ])
+    };
+    let replayed = || {
+        factories(vec![
+            ("reader", Box::new(ThrottledLatestReaderNodeEntry::new())),
+            ("src", Box::new(SourceNodeEntry::new())),
+            ("relay", Box::new(RelayNodeEntry::new())),
+        ])
+    };
+    let mut rec = record_uniform_with_read_log(&yaml, recorded, &[], NT_STEPS);
+    assert_eq!(bh_fire_steps(&rec, "relay"), (0..=9).collect::<Vec<_>>());
+    assert_eq!(bh_fire_steps(&rec, "reader"), vec![1, 3, 5, 7, 9]);
+    let relay = rec.node_ids.iter().position(|n| n == "relay").unwrap() as u32;
+    let at = rec
+        .trace
+        .iter()
+        .position(|r| r.record_type == RECORD_TYPE_FIRE && r.node_idx == relay && r.step == 9)
+        .expect("the relay fires at step 9");
+    rec.trace.remove(at);
+    let dir = tempfile::tempdir().unwrap();
+    let fed = dir.path().join("nt_drift_dropped_fire.mcap");
+    ri_bag_labelled(&rec, &fed, ri_free_run_recorder_json(), false);
+    let refused = ri_replay_stamped(
+        &fed,
+        replayed,
+        replay_engine::ReplayPurpose::Verify,
+        None,
+        None,
+        None,
+        bh_clean_stamp(&rec),
+        None,
+    )
+    .0;
+    match refused {
+        Err(ReplayError::ReadLogNotEnforceable { edge, cause, .. }) => {
+            assert_eq!(edge.as_deref(), Some("reader.inp"));
+            assert_eq!(cause, "read_log_stage_set_skew");
+        }
+        other => panic!("the replay refuses the redeclared reader's stage set: {other:?}"),
+    }
+}
+
+/// A FIFO relay that publishes each frame on two outputs.
+#[cerulion_node]
+#[derive(Default)]
+struct TwinRelayNode {
+    #[input(trigger)]
+    inp: Vector3,
+    #[output]
+    out: Vector3,
+    #[output]
+    out2: Vector3,
+}
+
+#[cerulion_node_impl]
+impl TwinRelayNode {
+    fn tick(&mut self) -> Result<(), NodeError> {
+        self.out.x = self.inp.x;
+        self.out2.x = self.inp.x;
+        Ok(())
+    }
+}
+
+/// A sink triggered on one topic that reads another through a NON-trigger
+/// `block` input (depth 1), throttled to one fire per 50 ms. Each fire
+/// publishes the frame its `block` input read.
+#[cerulion_node(throttle_ms = 50)]
+#[derive(Default)]
+struct LaterBlockSinkNode {
+    #[input(trigger)]
+    t: Vector3,
+    #[input(backpressure = block, depth = 1)]
+    x: Vector3,
+    #[output]
+    out: Vector3,
+}
+
+#[cerulion_node_impl]
+impl LaterBlockSinkNode {
+    fn tick(&mut self) -> Result<(), NodeError> {
+        self.out.x = self.x.x;
+        Ok(())
+    }
+}
+
+/// A non-trigger `block` reader that fires a level after its producer holds
+/// it as a trigger reader does: `src` (5 ms) -> `relay` (FIFO, depth 11,
+/// outputs `out` and `out2`) -> `sink`, triggered on `relay/out2` and reading
+/// `relay/out` through a non-trigger `block` input of depth 1, throttled to
+/// 50 ms. The sink's trigger puts it at level 2, after the relay. The hand
+/// oracle, at the reference run's 5 ms step (step `k` runs at `(k + 1) * 5`
+/// ms):
+///
+/// * step 0: the relay fires sequence 0 (`x` 1) on both outputs and the sink
+///   fires, taking it; step 1: the relay fires sequence 1 (`x` 2), which the
+///   slot keeps, and the sink's throttle holds it;
+/// * step 2: the slot is full, so the relay pops sequence 2 and is held;
+/// * step 10 (55 ms): the sink fires and takes the step 1 frame; step 11: the
+///   relay fires sequence 2 (`x` 3) and its refill pops sequence 3, which the
+///   hold freezes;
+/// * steps 20, 30, 40: the sink takes one frame; steps 21, 31, 41: the relay
+///   fires the frozen frame and its refill pops the oldest frame its depth-11
+///   queue kept (sequences 11, 21 and 31).
+///
+/// The bag records the sink a level after the relay, so the slot is counted,
+/// the holds are allowed for, and the stamped replay reproduces every frame.
+#[test]
+#[serial]
+fn a_non_trigger_block_reader_a_level_after_its_producer_holds_it_and_replays_clean() {
+    let yaml = "name: lcgraph\nprefix: lc\nnodes:\n\
+         \x20 - id: src\n    type: source_node\n    outputs:\n      - name: out\n        schema: geometry_msgs/Vector3\n\
+         \x20 - id: relay\n    type: twin_relay_node\n    inputs:\n      - name: inp\n        source: src/out\n        depth: 11\n    outputs:\n      - name: out\n        schema: geometry_msgs/Vector3\n      - name: out2\n        schema: geometry_msgs/Vector3\n\
+         \x20 - id: sink\n    type: later_block_sink_node\n    inputs:\n      - name: t\n        source: relay/out2\n      - name: x\n        source: relay/out\n    outputs:\n      - name: out\n        schema: geometry_msgs/Vector3\n";
+    let make = || {
+        factories(vec![
+            ("src", Box::new(SourceNodeEntry::new())),
+            ("relay", Box::new(TwinRelayNodeEntry::new())),
+            ("sink", Box::new(LaterBlockSinkNodeEntry::new())),
+        ])
+    };
+    let rec = record_uniform_with_read_log(yaml, make, &[], BH_STEPS);
+    assert_eq!(
+        nt_fire_levels(&rec),
+        BTreeMap::from([
+            ("relay".to_string(), std::collections::BTreeSet::from([1])),
+            ("sink".to_string(), std::collections::BTreeSet::from([2])),
+            ("src".to_string(), std::collections::BTreeSet::from([0])),
+        ])
+    );
+    assert_eq!(bh_fire_steps(&rec, "relay"), vec![0, 1, 11, 21, 31, 41]);
+    assert_eq!(bh_fire_steps(&rec, "sink"), vec![0, 10, 20, 30, 40]);
+    assert_eq!(
+        bh_xs(&rec, "/lc/relay/out"),
+        vec![1.0, 2.0, 3.0, 4.0, 12.0, 22.0]
+    );
+    assert_eq!(bh_xs(&rec, "/lc/sink/out"), vec![1.0, 2.0, 3.0, 4.0, 12.0]);
+    let dir = tempfile::tempdir().unwrap();
+    let fed = dir.path().join("lc_held.mcap");
+    ri_bag_labelled(&rec, &fed, ri_free_run_recorder_json(), false);
+    let outcome = bh_replay_stamped(&fed, make, bh_clean_stamp(&rec));
+    bh_assert_replays(&outcome, "a non-trigger reader a level after the relay");
+}
+
+/// A sink triggered on one topic that reads another through a NON-trigger
+/// `block` input (depth 2) at every fire. Each fire publishes the frame its
+/// `block` input read.
+#[cerulion_node]
+#[derive(Default)]
+struct EagerBlockSinkNode {
+    #[input(trigger)]
+    t: Vector3,
+    #[input(backpressure = block, depth = 2)]
+    x: Vector3,
+    #[output]
+    out: Vector3,
+}
+
+#[cerulion_node_impl]
+impl EagerBlockSinkNode {
+    fn tick(&mut self) -> Result<(), NodeError> {
+        self.out.x = self.x.x;
+        Ok(())
+    }
+}
+
+/// A latest-value read the bag lost leaves the slot unknown from the next
+/// step. `src` (5 ms) -> `relay` (FIFO, outputs `out` and `out2`) -> `sink`,
+/// triggered on `relay/out2` and reading `relay/out` through a non-trigger
+/// `block` input of depth 2 at every fire. The hand oracle at the reference
+/// run's 5 ms step: the relay fires each step's frame (`x` 1 to 10), and the
+/// sink, a level after it, fires each step and takes that frame, so nothing
+/// holds the relay. Taking out the sink's read of `relay/out` at step 4 and
+/// the relay's fire record at step 5, the bag counts the relay's step 4 and
+/// step 5 frames with no drain between them, so the slot reads full at step 5
+/// and the relay's pop left unfired there would pass as the hold. The sink
+/// fired at step 4 with no read of `x` recorded and no empty read of `t`, the
+/// one input its tick reads before `x`, so the slot is unknown from step 5,
+/// and the step 5 pop left unfired is the finding. The replay fires each node
+/// as the bag records and serves each read the frame the bag records it
+/// taking. So the relay, which the bag shows firing nothing at step 5,
+/// publishes the frame it popped there (`x` 6) at step 6, stamped 35 ms where
+/// the recording stamped it 30 ms, and holds nine frames on each of its topics
+/// where the recording holds ten. The sink's step 4 read of `x` is out of the
+/// bag, so its step 4 tick is served no frame and publishes nothing: its
+/// frame 4 is its step 5 one, `x` 6 stamped 30 ms, where the recording's is
+/// `x` 5 stamped 25 ms. Two replays are byte-identical.
+#[test]
+#[serial]
+fn a_latest_value_read_the_bag_lost_excuses_no_hold_after_it() {
+    let yaml = "name: lrgraph\nprefix: lr\nnodes:\n\
+         \x20 - id: src\n    type: source_node\n    outputs:\n      - name: out\n        schema: geometry_msgs/Vector3\n\
+         \x20 - id: relay\n    type: twin_relay_node\n    inputs:\n      - name: inp\n        source: src/out\n    outputs:\n      - name: out\n        schema: geometry_msgs/Vector3\n      - name: out2\n        schema: geometry_msgs/Vector3\n\
+         \x20 - id: sink\n    type: eager_block_sink_node\n    inputs:\n      - name: t\n        source: relay/out2\n      - name: x\n        source: relay/out\n    outputs:\n      - name: out\n        schema: geometry_msgs/Vector3\n";
+    let make = || {
+        factories(vec![
+            ("src", Box::new(SourceNodeEntry::new())),
+            ("relay", Box::new(TwinRelayNodeEntry::new())),
+            ("sink", Box::new(EagerBlockSinkNodeEntry::new())),
+        ])
+    };
+    let mut rec = record_uniform_with_read_log(yaml, make, &[], NT_STEPS);
+    let one = |l: u32| std::collections::BTreeSet::from([l]);
+    assert_eq!(
+        nt_fire_levels(&rec),
+        BTreeMap::from([
+            ("relay".to_string(), one(1)),
+            ("sink".to_string(), one(2)),
+            ("src".to_string(), one(0)),
+        ])
+    );
+    assert_eq!(bh_fire_steps(&rec, "relay"), (0..=9).collect::<Vec<_>>());
+    assert_eq!(bh_fire_steps(&rec, "sink"), (0..=9).collect::<Vec<_>>());
+    assert_eq!(
+        bh_xs(&rec, "/lr/sink/out"),
+        (1..=10).map(f64::from).collect::<Vec<_>>(),
+        "the sink takes each step's frame"
+    );
+    let dir = tempfile::tempdir().unwrap();
+    let whole = dir.path().join("lr_whole.mcap");
+    ri_bag_labelled(&rec, &whole, ri_free_run_recorder_json(), false);
+    let clean = bh_replay_stamped(&whole, make, bh_clean_stamp(&rec));
+    bh_assert_replays(&clean, "the recording as it ran");
+
+    let sink = rec.node_ids.iter().position(|n| n == "sink").unwrap() as u32;
+    let relay = rec.node_ids.iter().position(|n| n == "relay").unwrap() as u32;
+    let x = rec
+        .input_names
+        .as_ref()
+        .expect("a read-log recording names inputs")["sink"]
+        .iter()
+        .position(|i| i == "x")
+        .expect("the sink's block input") as u16;
+    let before = rec.trace.len();
+    rec.trace.retain(|r| {
+        let lost_read = r.node_idx == sink
+            && r.step == 4
+            && is_read_record(r)
+            && unpack_read_outcome_meta(r.global_level).0 == x;
+        let dropped_fire = r.record_type == RECORD_TYPE_FIRE && r.node_idx == relay && r.step == 5;
+        !(lost_read || dropped_fire)
+    });
+    assert_eq!(
+        before - rec.trace.len(),
+        2,
+        "one read and one fire taken out"
+    );
+    let fed = dir.path().join("lr_lost_read.mcap");
+    ri_bag_labelled(&rec, &fed, ri_free_run_recorder_json(), false);
+    let outcome = bh_replay_stamped(&fed, make, bh_clean_stamp(&rec));
+    assert_eq!(
+        outcome.trace_divergence.as_ref().map(|d| d.detail.as_str()),
+        Some(
+            "fire-schedule divergence: rank 0 \u{2014} fire-schedule divergence: node 'relay' \
+             step 5 FIFO pop count \u{2014} re-derived 1 fire(s), recorded 0 fire(s)"
+        )
+    );
+    assert_eq!(
+        bh_violations(&outcome),
+        vec![
+            "/lr/relay/out: recorded 10 frame(s), replay produced 9 on '/lr/relay/out'",
+            "/lr/relay/out: frame 5 on '/lr/relay/out' differs in the wire header at \
+             timestamp_ns: recorded 30000000 ns, replayed 35000000 ns (recorded 64 B, replayed \
+             64 B)",
+            "/lr/relay/out2: recorded 10 frame(s), replay produced 9 on '/lr/relay/out2'",
+            "/lr/relay/out2: frame 5 on '/lr/relay/out2' differs in the wire header at \
+             timestamp_ns: recorded 30000000 ns, replayed 35000000 ns (recorded 64 B, replayed \
+             64 B)",
+            "/lr/sink/out: recorded 10 frame(s), replay produced 9 on '/lr/sink/out'",
+            "/lr/sink/out: frame 4 on '/lr/sink/out' differs in the wire header at \
+             timestamp_ns: recorded 25000000 ns, replayed 30000000 ns; 1 more value(s) differ \
+             (recorded 64 B, replayed 64 B)",
+        ]
+    );
+    assert!(!outcome.passed);
+    let again = bh_replay_stamped(&fed, make, bh_clean_stamp(&rec));
+    assert_eq!(
+        serde_json::to_string(&outcome).unwrap(),
+        serde_json::to_string(&again).unwrap(),
+        "two replays of one bag are byte-identical"
+    );
+}
+
+/// [`RelayNode`] throttled to one fire per 10 ms: at the reference run's 5 ms
+/// step it fires on the even steps, each fire publishing the oldest frame its
+/// queue kept.
+#[cerulion_node(throttle_ms = 10)]
+#[derive(Default)]
+struct SparseRelayNode {
+    #[input(trigger)]
+    inp: Vector3,
+    #[output]
+    out: Vector3,
+}
+
+#[cerulion_node_impl]
+impl SparseRelayNode {
+    fn tick(&mut self) -> Result<(), NodeError> {
+        self.out.x = self.inp.x;
+        Ok(())
+    }
+}
+
+/// A sink triggered on one topic that reads two others through NON-trigger
+/// `block` inputs of depth 1, `a` declared before `x`. A fire whose `a` has
+/// no new frame ends its tick before `x` is read; one that reads `x`
+/// publishes the frame it read.
+#[cerulion_node]
+#[derive(Default)]
+struct TwoBlockSinkNode {
+    #[input(trigger)]
+    t: Vector3,
+    #[input(backpressure = block, depth = 1)]
+    a: Vector3,
+    #[input(backpressure = block, depth = 1)]
+    x: Vector3,
+    #[output]
+    out: Vector3,
+}
+
+#[cerulion_node_impl]
+impl TwoBlockSinkNode {
+    fn tick(&mut self) -> Result<(), NodeError> {
+        self.out.x = self.x.x;
+        Ok(())
+    }
+}
+
+/// `node`'s recorded reads of `input`, as `(step, kind, role)`.
+fn hc_reads(rec: &Recording, node: &str, input: &str) -> Vec<(u64, u16, ReadSiteRole)> {
+    let idx = rec.node_ids.iter().position(|n| n == node).unwrap() as u32;
+    let input_idx = rec
+        .input_names
+        .as_ref()
+        .expect("a read-log recording names inputs")[node]
+        .iter()
+        .position(|i| i == input)
+        .expect("the node's input") as u16;
+    rec.trace
+        .iter()
+        .filter(|r| {
+            r.node_idx == idx
+                && is_read_record(r)
+                && unpack_read_outcome_meta(r.global_level).0 == input_idx
+        })
+        .map(|r| {
+            (
+                r.step,
+                unpack_read_outcome_meta(r.global_level).1,
+                read_site_role(r.global_level),
+            )
+        })
+        .collect()
+}
+
+/// A tick that ends at an earlier input drains nothing from a later `block`
+/// input, so the slot keeps its count and the hold that follows is allowed
+/// for. `src` (5 ms) feeds three relays a level after it: `pace` fires every
+/// step, `sparse` (throttled to 10 ms) fires on the even steps, and `relay`
+/// (depth 11). `sink`, triggered on `pace/out`, reads `sparse/out` through
+/// `block` input `a` and then `relay/out` through `block` input `x`, both of
+/// depth 1, so it fires a level after the relays. The hand oracle at the
+/// reference run's 5 ms step:
+///
+/// * the sink fires at every step; on the even steps `a` serves the frame
+///   `sparse` published and the tick reads `x`, and on the odd steps `a` has
+///   no new frame, so its read records `NoFrame` and the tick ends there with
+///   `x` not read;
+/// * step 0: the relay fires sequence 0 (`x` 1) and the sink takes it; step
+///   1: the relay fires sequence 1 (`x` 2), which the slot keeps;
+/// * step 2: the slot is full, so the relay pops sequence 2 and is held, and
+///   the sink takes the step 1 frame;
+/// * each odd step from 3 on: the relay fires the frame its hold froze (`x` 3
+///   to 6) and its refill pops the next (sequences 3 to 6), which the hold
+///   freezes, since the sink's tick ends at `a` and leaves the slot full; at
+///   each even step from 4 on the relay stays held and the sink takes the
+///   frame.
+///
+/// The bag records the sink a level after the relays, so the slot is counted,
+/// each odd step's fire that ended at `a` keeps the slot's count, and the
+/// stamped replay reproduces every frame. Two replays are byte-identical.
+#[test]
+#[serial]
+fn a_tick_that_ends_before_a_block_input_leaves_its_hold_allowed_for() {
+    let yaml = "name: hcgraph\nprefix: hc\nnodes:\n\
+         \x20 - id: src\n    type: source_node\n    outputs:\n      - name: out\n        schema: geometry_msgs/Vector3\n\
+         \x20 - id: pace\n    type: relay_node\n    inputs:\n      - name: inp\n        source: src/out\n    outputs:\n      - name: out\n        schema: geometry_msgs/Vector3\n\
+         \x20 - id: sparse\n    type: sparse_relay_node\n    inputs:\n      - name: inp\n        source: src/out\n        depth: 11\n    outputs:\n      - name: out\n        schema: geometry_msgs/Vector3\n\
+         \x20 - id: relay\n    type: relay_node\n    inputs:\n      - name: inp\n        source: src/out\n        depth: 11\n    outputs:\n      - name: out\n        schema: geometry_msgs/Vector3\n\
+         \x20 - id: sink\n    type: two_block_sink_node\n    inputs:\n      - name: t\n        source: pace/out\n      - name: a\n        source: sparse/out\n      - name: x\n        source: relay/out\n    outputs:\n      - name: out\n        schema: geometry_msgs/Vector3\n";
+    let make = || {
+        factories(vec![
+            ("src", Box::new(SourceNodeEntry::new())),
+            ("pace", Box::new(RelayNodeEntry::new())),
+            ("sparse", Box::new(SparseRelayNodeEntry::new())),
+            ("relay", Box::new(RelayNodeEntry::new())),
+            ("sink", Box::new(TwoBlockSinkNodeEntry::new())),
+        ])
+    };
+    let rec = record_uniform_with_read_log(yaml, make, &[], NT_STEPS);
+    let one = |l: u32| std::collections::BTreeSet::from([l]);
+    assert_eq!(
+        nt_fire_levels(&rec),
+        BTreeMap::from([
+            ("pace".to_string(), one(1)),
+            ("relay".to_string(), one(1)),
+            ("sink".to_string(), one(2)),
+            ("sparse".to_string(), one(1)),
+            ("src".to_string(), one(0)),
+        ])
+    );
+    assert_eq!(bh_fire_steps(&rec, "sparse"), vec![0, 2, 4, 6, 8]);
+    assert_eq!(bh_fire_steps(&rec, "sink"), (0..=9).collect::<Vec<_>>());
+    let (fires, pops) = bh_relay_trace(&rec);
+    assert_eq!(fires, vec![0, 1, 3, 5, 7, 9], "the relay's fires");
+    assert_eq!(
+        pops,
+        vec![(0, 0), (1, 1), (2, 2), (3, 3), (5, 4), (7, 5), (9, 6)],
+        "the relay pops sequence 2 at step 2 and fires nothing: the hold engaged"
+    );
+    let even = |k: u64| k.is_multiple_of(2);
+    assert_eq!(
+        hc_reads(&rec, "sink", "a"),
+        (0..10)
+            .map(|k| {
+                let kind = if even(k) {
+                    READ_OUTCOME_SERVED
+                } else {
+                    READ_OUTCOME_NONE
+                };
+                (k, kind, ReadSiteRole::Body)
+            })
+            .collect::<Vec<_>>(),
+        "`a` serves on the even steps and is empty on the odd ones"
+    );
+    assert_eq!(
+        hc_reads(&rec, "sink", "x"),
+        (0..10)
+            .filter(|&k| even(k))
+            .map(|k| (k, READ_OUTCOME_SERVED, ReadSiteRole::Body))
+            .collect::<Vec<_>>(),
+        "the tick reads `x` only when `a` serves"
+    );
+    assert_eq!(
+        bh_xs(&rec, "/hc/relay/out"),
+        vec![1.0, 2.0, 3.0, 4.0, 5.0, 6.0]
+    );
+    assert_eq!(bh_xs(&rec, "/hc/sink/out"), vec![1.0, 2.0, 3.0, 4.0, 5.0]);
+    let dir = tempfile::tempdir().unwrap();
+    let fed = dir.path().join("hc_held.mcap");
+    ri_bag_labelled(&rec, &fed, ri_free_run_recorder_json(), false);
+    let outcome = bh_replay_stamped(&fed, make, bh_clean_stamp(&rec));
+    assert_eq!(
+        outcome.trace_divergence.as_ref().map(|d| d.detail.as_str()),
+        None,
+        "the hold after a tick that ended at `a` is allowed for"
+    );
+    bh_assert_replays(&outcome, "a tick that ends before a block input");
+    let again = bh_replay_stamped(&fed, make, bh_clean_stamp(&rec));
+    assert_eq!(
+        serde_json::to_string(&outcome).unwrap(),
+        serde_json::to_string(&again).unwrap(),
+        "two replays of one bag are byte-identical"
+    );
+}
+
+/// A sink triggered on one topic that reads a context input, `cfg`, and then
+/// another topic through a NON-trigger `block` input of depth 1, `x`. A fire
+/// whose `cfg` has had no delivery yet ends its tick before `x` is read; one
+/// that reads `x` publishes the frame it read.
+#[cerulion_node]
+#[derive(Default)]
+struct CfgBlockSinkNode {
+    #[input(trigger)]
+    s: Vector3,
+    #[input]
+    cfg: Vector3,
+    #[input(backpressure = block, depth = 1)]
+    x: Vector3,
+    #[output]
+    out: Vector3,
+}
+
+#[cerulion_node_impl]
+impl CfgBlockSinkNode {
+    fn tick(&mut self) -> Result<(), NodeError> {
+        self.out.x = self.x.x;
+        Ok(())
+    }
+}
+
+/// A first fire that ends at a context input before its first delivery
+/// leaves the slot counted for the pass. `src` (5 ms) feeds `pace` and
+/// `relay` (depth 11), a level after it; `quiet` (10 ms) publishes on the odd
+/// steps only. `sink`, triggered on `pace/out`, reads `quiet/out` as its
+/// context `cfg` and then `relay/out` through `block` input `x` of depth 1,
+/// so it fires a level after the relays. The hand oracle at the reference
+/// run's 5 ms step:
+///
+/// * step 0: `quiet` has not published, so the step-boundary snapshot of
+///   `cfg` records `NoFrame` and the sink's tick ends there; the relay fires
+///   sequence 0 (`x` 1), which the slot keeps;
+/// * step 1: the slot is full, so the relay pops sequence 1 and is held;
+///   `cfg` serves its first frame and the sink takes the step 0 frame;
+/// * each step from 2 on: the relay fires the frame its hold froze (`x` 2 to
+///   9) and its refill pops the next (sequences 2 to 9), which the hold
+///   freezes; `cfg` serves its held or new frame and the sink takes the frame
+///   the relay just published.
+///
+/// The bag records the sink a level after the relays, so the slot is counted,
+/// the first fire that ended at `cfg` keeps its count, and the stamped replay
+/// reproduces every frame. Two replays are byte-identical. With the relay's
+/// last fire record taken out, its frame still in the bag, the bag shows the
+/// relay sending a frame at step 9 that no recorded fire sent, so no slot of
+/// its topic is counted, and the relay's first held step, step 1, is the
+/// finding. The replay, which fires each node as the bag records, holds eight
+/// relay frames where the recording holds nine, and with no slot counted it
+/// plans no refill after the relay's held fire, so from the third frame on
+/// the relay serves the frame after the one the live hold froze.
+#[test]
+#[serial]
+fn a_first_fire_that_ends_at_a_context_input_before_its_first_delivery_keeps_the_slot() {
+    let yaml = "name: fcgraph\nprefix: fc\nnodes:\n\
+         \x20 - id: src\n    type: source_node\n    outputs:\n      - name: out\n        schema: geometry_msgs/Vector3\n\
+         \x20 - id: quiet\n    type: quiet_source_node\n    outputs:\n      - name: out\n        schema: geometry_msgs/Vector3\n\
+         \x20 - id: pace\n    type: relay_node\n    inputs:\n      - name: inp\n        source: src/out\n    outputs:\n      - name: out\n        schema: geometry_msgs/Vector3\n\
+         \x20 - id: relay\n    type: relay_node\n    inputs:\n      - name: inp\n        source: src/out\n        depth: 11\n    outputs:\n      - name: out\n        schema: geometry_msgs/Vector3\n\
+         \x20 - id: sink\n    type: cfg_block_sink_node\n    inputs:\n      - name: s\n        source: pace/out\n      - name: cfg\n        source: quiet/out\n      - name: x\n        source: relay/out\n    outputs:\n      - name: out\n        schema: geometry_msgs/Vector3\n";
+    let make = || {
+        factories(vec![
+            ("src", Box::new(SourceNodeEntry::new())),
+            ("quiet", Box::new(QuietSourceNodeEntry::new())),
+            ("pace", Box::new(RelayNodeEntry::new())),
+            ("relay", Box::new(RelayNodeEntry::new())),
+            ("sink", Box::new(CfgBlockSinkNodeEntry::new())),
+        ])
+    };
+    let mut rec = record_uniform_with_read_log(yaml, make, &[], NT_STEPS);
+    let one = |l: u32| std::collections::BTreeSet::from([l]);
+    assert_eq!(
+        nt_fire_levels(&rec),
+        BTreeMap::from([
+            ("pace".to_string(), one(1)),
+            ("quiet".to_string(), one(0)),
+            ("relay".to_string(), one(1)),
+            ("sink".to_string(), one(2)),
+            ("src".to_string(), one(0)),
+        ])
+    );
+    assert_eq!(bh_fire_steps(&rec, "quiet"), vec![1, 3, 5, 7, 9]);
+    assert_eq!(bh_fire_steps(&rec, "sink"), (0..=9).collect::<Vec<_>>());
+    let (fires, pops) = bh_relay_trace(&rec);
+    assert_eq!(fires, vec![0, 2, 3, 4, 5, 6, 7, 8, 9], "the relay's fires");
+    assert_eq!(
+        pops,
+        (0..10).map(|k| (k, k)).collect::<Vec<_>>(),
+        "the relay pops sequence 1 at step 1 and fires nothing: the hold engaged"
+    );
+    assert_eq!(
+        hc_reads(&rec, "sink", "cfg"),
+        (0..10)
+            .map(|k| {
+                let kind = match k {
+                    0 => READ_OUTCOME_NONE,
+                    k if k % 2 == 1 => READ_OUTCOME_SERVED,
+                    _ => READ_OUTCOME_HELD,
+                };
+                (k, kind, ReadSiteRole::Body)
+            })
+            .collect::<Vec<_>>(),
+        "`cfg` is empty at step 0 and serves from step 1"
+    );
+    assert_eq!(
+        hc_reads(&rec, "sink", "x"),
+        (1..10)
+            .map(|k| (k, READ_OUTCOME_SERVED, ReadSiteRole::Body))
+            .collect::<Vec<_>>(),
+        "the tick reads `x` from step 1"
+    );
+    assert_eq!(
+        bh_xs(&rec, "/fc/relay/out"),
+        (1..=9).map(f64::from).collect::<Vec<_>>()
+    );
+    assert_eq!(
+        bh_xs(&rec, "/fc/sink/out"),
+        (1..=9).map(f64::from).collect::<Vec<_>>()
+    );
+    let dir = tempfile::tempdir().unwrap();
+    let fed = dir.path().join("fc_held.mcap");
+    ri_bag_labelled(&rec, &fed, ri_free_run_recorder_json(), false);
+    let outcome = bh_replay_stamped(&fed, make, bh_clean_stamp(&rec));
+    assert_eq!(
+        outcome.trace_divergence.as_ref().map(|d| d.detail.as_str()),
+        None,
+        "the hold after a first fire that ended at `cfg` is allowed for"
+    );
+    bh_assert_replays(&outcome, "a first fire that ends at a context input");
+    let again = bh_replay_stamped(&fed, make, bh_clean_stamp(&rec));
+    assert_eq!(
+        serde_json::to_string(&outcome).unwrap(),
+        serde_json::to_string(&again).unwrap(),
+        "two replays of one bag are byte-identical"
+    );
+
+    let relay = rec.node_ids.iter().position(|n| n == "relay").unwrap() as u32;
+    let at = rec
+        .trace
+        .iter()
+        .position(|r| r.record_type == RECORD_TYPE_FIRE && r.node_idx == relay && r.step == 9)
+        .expect("the relay fires at step 9");
+    rec.trace.remove(at);
+    let dropped = dir.path().join("fc_dropped_fire.mcap");
+    ri_bag_labelled(&rec, &dropped, ri_free_run_recorder_json(), false);
+    let outcome = bh_replay_stamped(&dropped, make, bh_clean_stamp(&rec));
+    assert_eq!(
+        outcome.trace_divergence.as_ref().map(|d| d.detail.as_str()),
+        Some(
+            "fire-schedule divergence: rank 0 \u{2014} fire-schedule divergence: node 'relay' \
+             step 1 FIFO pop count \u{2014} re-derived 1 fire(s), recorded 0 fire(s)"
+        )
+    );
+    assert_eq!(
+        bh_violations(&outcome),
+        vec![
+            "/fc/relay/out: recorded 9 frame(s), replay produced 8 on '/fc/relay/out'",
+            "/fc/relay/out: frame 2 on '/fc/relay/out' differs at x: recorded 3.0, replayed \
+             4.0 (recorded 64 B, replayed 64 B)"
+        ]
+    );
+    assert!(!outcome.passed);
+}
+
+/// An earlier `block` input whose producer starts late ends the sink's first
+/// fire, and the slot of the later `block` input stays counted. The two-input
+/// sink with `a` fed by `quiet` (10 ms, odd steps): the hand oracle at the
+/// reference run's 5 ms step:
+///
+/// * the sink fires at every step; `a` is empty at the even steps, step 0
+///   included, so its live read records `NoFrame` and the tick ends there,
+///   and at the odd steps `a` serves and the tick reads `x`;
+/// * step 0: the relay fires sequence 0 (`x` 1), which the slot keeps; step
+///   1: the slot is full, so the relay pops sequence 1 and is held, and the
+///   sink takes the frame;
+/// * each even step from 2 on: the relay fires the frame its hold froze (`x`
+///   2 to 5) and its refill pops the next (sequences 2 to 5), which the hold
+///   freezes; at the odd step after, the relay stays held and the sink takes
+///   the frame.
+///
+/// The stamped replay reproduces every frame. Two replays are byte-identical.
+#[test]
+#[serial]
+fn a_first_fire_that_ends_at_a_block_input_whose_producer_starts_late_keeps_the_slot() {
+    let yaml = "name: lbgraph\nprefix: lb\nnodes:\n\
+         \x20 - id: src\n    type: source_node\n    outputs:\n      - name: out\n        schema: geometry_msgs/Vector3\n\
+         \x20 - id: quiet\n    type: quiet_source_node\n    outputs:\n      - name: out\n        schema: geometry_msgs/Vector3\n\
+         \x20 - id: pace\n    type: relay_node\n    inputs:\n      - name: inp\n        source: src/out\n    outputs:\n      - name: out\n        schema: geometry_msgs/Vector3\n\
+         \x20 - id: relay\n    type: relay_node\n    inputs:\n      - name: inp\n        source: src/out\n        depth: 11\n    outputs:\n      - name: out\n        schema: geometry_msgs/Vector3\n\
+         \x20 - id: sink\n    type: two_block_sink_node\n    inputs:\n      - name: t\n        source: pace/out\n      - name: a\n        source: quiet/out\n      - name: x\n        source: relay/out\n    outputs:\n      - name: out\n        schema: geometry_msgs/Vector3\n";
+    let make = || {
+        factories(vec![
+            ("src", Box::new(SourceNodeEntry::new())),
+            ("quiet", Box::new(QuietSourceNodeEntry::new())),
+            ("pace", Box::new(RelayNodeEntry::new())),
+            ("relay", Box::new(RelayNodeEntry::new())),
+            ("sink", Box::new(TwoBlockSinkNodeEntry::new())),
+        ])
+    };
+    let rec = record_uniform_with_read_log(yaml, make, &[], NT_STEPS);
+    let (fires, pops) = bh_relay_trace(&rec);
+    assert_eq!(fires, vec![0, 2, 4, 6, 8], "the relay's fires");
+    assert_eq!(
+        pops,
+        vec![(0, 0), (1, 1), (2, 2), (4, 3), (6, 4), (8, 5)],
+        "the relay pops sequence 1 at step 1 and fires nothing: the hold engaged"
+    );
+    let odd = |k: u64| k % 2 == 1;
+    assert_eq!(
+        hc_reads(&rec, "sink", "a"),
+        (0..10)
+            .map(|k| {
+                let kind = if odd(k) {
+                    READ_OUTCOME_SERVED
+                } else {
+                    READ_OUTCOME_NONE
+                };
+                (k, kind, ReadSiteRole::Body)
+            })
+            .collect::<Vec<_>>(),
+        "`a` is empty on the even steps and serves on the odd ones"
+    );
+    assert_eq!(
+        hc_reads(&rec, "sink", "x"),
+        (0..10)
+            .filter(|&k| odd(k))
+            .map(|k| (k, READ_OUTCOME_SERVED, ReadSiteRole::Body))
+            .collect::<Vec<_>>(),
+        "the tick reads `x` only when `a` serves"
+    );
+    assert_eq!(bh_xs(&rec, "/lb/relay/out"), vec![1.0, 2.0, 3.0, 4.0, 5.0]);
+    assert_eq!(bh_xs(&rec, "/lb/sink/out"), vec![1.0, 2.0, 3.0, 4.0, 5.0]);
+    let dir = tempfile::tempdir().unwrap();
+    let fed = dir.path().join("lb_held.mcap");
+    ri_bag_labelled(&rec, &fed, ri_free_run_recorder_json(), false);
+    let outcome = bh_replay_stamped(&fed, make, bh_clean_stamp(&rec));
+    assert_eq!(
+        outcome.trace_divergence.as_ref().map(|d| d.detail.as_str()),
+        None,
+        "the hold after a first fire that ended at `a` is allowed for"
+    );
+    bh_assert_replays(&outcome, "a first fire that ends at a late block input");
+    let again = bh_replay_stamped(&fed, make, bh_clean_stamp(&rec));
+    assert_eq!(
+        serde_json::to_string(&outcome).unwrap(),
+        serde_json::to_string(&again).unwrap(),
+        "two replays of one bag are byte-identical"
+    );
+}
+
+/// [`EagerBlockSinkNode`] reading `x` as a plain context input.
+#[cerulion_node]
+#[derive(Default)]
+struct EagerPlainSinkNode {
+    #[input(trigger)]
+    t: Vector3,
+    #[input]
+    x: Vector3,
+    #[output]
+    out: Vector3,
+}
+
+#[cerulion_node_impl]
+impl EagerPlainSinkNode {
+    fn tick(&mut self) -> Result<(), NodeError> {
+        self.out.x = self.x.x;
+        Ok(())
+    }
+}
+
+/// [`EagerBlockSinkNode`] with its `block` input at depth 1.
+#[cerulion_node]
+#[derive(Default)]
+struct EagerShallowBlockSinkNode {
+    #[input(trigger)]
+    t: Vector3,
+    #[input(backpressure = block, depth = 1)]
+    x: Vector3,
+    #[output]
+    out: Vector3,
+}
+
+#[cerulion_node_impl]
+impl EagerShallowBlockSinkNode {
+    fn tick(&mut self) -> Result<(), NodeError> {
+        self.out.x = self.x.x;
+        Ok(())
+    }
+}
+
+/// [`EagerBlockSinkNode`] with its `block` input at depth 4.
+#[cerulion_node]
+#[derive(Default)]
+struct EagerDeepBlockSinkNode {
+    #[input(trigger)]
+    t: Vector3,
+    #[input(backpressure = block, depth = 4)]
+    x: Vector3,
+    #[output]
+    out: Vector3,
+}
+
+#[cerulion_node_impl]
+impl EagerDeepBlockSinkNode {
+    fn tick(&mut self) -> Result<(), NodeError> {
+        self.out.x = self.x.x;
+        Ok(())
+    }
+}
+
+/// The relay -> eager sink graph of the lost-read vector, with the sink's node
+/// type `sink_type`.
+fn eager_yaml(sink_type: &str) -> String {
+    format!(
+        "name: ergraph\nprefix: er\nnodes:\n\
+         \x20 - id: src\n    type: source_node\n    outputs:\n      - name: out\n        schema: geometry_msgs/Vector3\n\
+         \x20 - id: relay\n    type: twin_relay_node\n    inputs:\n      - name: inp\n        source: src/out\n    outputs:\n      - name: out\n        schema: geometry_msgs/Vector3\n      - name: out2\n        schema: geometry_msgs/Vector3\n\
+         \x20 - id: sink\n    type: {sink_type}\n    inputs:\n      - name: t\n        source: relay/out2\n      - name: x\n        source: relay/out\n    outputs:\n      - name: out\n        schema: geometry_msgs/Vector3\n"
+    )
+}
+
+/// The eager graph's factories with `sink` as the sink.
+fn eager_factories(sink: fn() -> Box<dyn NodeEntry>) -> IndexMap<String, Box<dyn NodeEntry>> {
+    factories(vec![
+        ("src", Box::new(SourceNodeEntry::new())),
+        ("relay", Box::new(TwinRelayNodeEntry::new())),
+        ("sink", sink()),
+    ])
+}
+
+/// Record the eager graph with the sink `sink` builds, check the hand oracle
+/// (the relay and the sink fire each step, the sink takes each step's frame,
+/// so nothing holds the relay), and take out the relay's fire record at step
+/// 5, its frame still in the bag.
+fn eager_recording_with_a_dropped_fire(
+    sink_type: &str,
+    sink: fn() -> IndexMap<String, Box<dyn NodeEntry>>,
+) -> Recording {
+    let mut rec = record_uniform_with_read_log(&eager_yaml(sink_type), sink, &[], NT_STEPS);
+    let one = |l: u32| std::collections::BTreeSet::from([l]);
+    assert_eq!(
+        nt_fire_levels(&rec),
+        BTreeMap::from([
+            ("relay".to_string(), one(1)),
+            ("sink".to_string(), one(2)),
+            ("src".to_string(), one(0)),
+        ])
+    );
+    assert_eq!(bh_fire_steps(&rec, "relay"), (0..=9).collect::<Vec<_>>());
+    assert_eq!(bh_fire_steps(&rec, "sink"), (0..=9).collect::<Vec<_>>());
+    assert_eq!(
+        bh_xs(&rec, "/er/sink/out"),
+        (1..=10).map(f64::from).collect::<Vec<_>>(),
+        "the sink takes each step's frame"
+    );
+    let relay = rec.node_ids.iter().position(|n| n == "relay").unwrap() as u32;
+    let at = rec
+        .trace
+        .iter()
+        .position(|r| r.record_type == RECORD_TYPE_FIRE && r.node_idx == relay && r.step == 5)
+        .expect("the relay fires at step 5");
+    rec.trace.remove(at);
+    rec
+}
+
+/// The verdict on the relay's step 5 when it pops a frame and records no fire.
+const ER_STEP_5: &str = "fire-schedule divergence: rank 0 \u{2014} fire-schedule divergence: node \
+                         'relay' step 5 FIFO pop count \u{2014} re-derived 1 fire(s), recorded 0 \
+                         fire(s)";
+
+/// A replayed build that declares `block` on an input the recording read
+/// `drop_oldest` excuses no hold. The eager graph recorded with the sink's `x`
+/// a plain context input: nothing holds the relay, so the relay's step 5 pop
+/// left unfired, its fire record taken out, has nothing to explain it. A
+/// replayed sink that declares `x` `block` at depth 1 would count the slot
+/// full with the step's own frame, but the bag states that the recording read
+/// `x` `drop_oldest`, so the edge is not counted and the step is the finding.
+#[test]
+#[serial]
+fn a_replayed_build_that_redeclares_a_recorded_drop_oldest_input_block_excuses_no_hold() {
+    let rec = eager_recording_with_a_dropped_fire("eager_plain_sink_node", || {
+        eager_factories(|| -> Box<dyn NodeEntry> { Box::new(EagerPlainSinkNodeEntry::new()) })
+    });
+    let dir = tempfile::tempdir().unwrap();
+    let bag = dir.path().join("er_plain.mcap");
+    ri_bag_labelled(&rec, &bag, ri_free_run_recorder_json(), false);
+    let outcome = bh_replay_stamped(
+        &bag,
+        || {
+            eager_factories(|| -> Box<dyn NodeEntry> {
+                Box::new(EagerShallowBlockSinkNodeEntry::new())
+            })
+        },
+        bh_clean_stamp(&rec),
+    );
+    assert_eq!(
+        outcome.trace_divergence.as_ref().map(|d| d.detail.as_str()),
+        Some(ER_STEP_5)
+    );
+    assert!(!outcome.passed);
+}
+
+/// A replayed build that lowers the depth of a recorded `block` input excuses
+/// no hold. The eager graph recorded with `x` `block` at depth 4: the sink
+/// drains each frame the step it arrives, so the relay's step 5 pop left
+/// unfired, its fire record taken out, is the finding at the recorded depth. A
+/// replayed sink that declares depth 1 would count the slot full with the
+/// step's own frame, but the bag states depth 4, so the edge is not counted
+/// and the step is still the finding.
+#[test]
+#[serial]
+fn a_replayed_build_that_lowers_a_recorded_block_depth_excuses_no_hold() {
+    let deep = || {
+        eager_factories(|| -> Box<dyn NodeEntry> { Box::new(EagerDeepBlockSinkNodeEntry::new()) })
+    };
+    let rec = eager_recording_with_a_dropped_fire("eager_deep_block_sink_node", deep);
+    let dir = tempfile::tempdir().unwrap();
+    let bag = dir.path().join("er_deep.mcap");
+    ri_bag_labelled(&rec, &bag, ri_free_run_recorder_json(), false);
+    let shallow = bh_replay_stamped(
+        &bag,
+        || {
+            eager_factories(|| -> Box<dyn NodeEntry> {
+                Box::new(EagerShallowBlockSinkNodeEntry::new())
+            })
+        },
+        bh_clean_stamp(&rec),
+    );
+    assert_eq!(
+        shallow.trace_divergence.as_ref().map(|d| d.detail.as_str()),
+        Some(ER_STEP_5)
+    );
+    assert!(!shallow.passed);
+    let recorded_depth = bh_replay_stamped(&bag, deep, bh_clean_stamp(&rec));
+    assert_eq!(
+        recorded_depth
+            .trace_divergence
+            .as_ref()
+            .map(|d| d.detail.as_str()),
+        Some(ER_STEP_5),
+        "at the recorded depth the slot holds one frame of four"
+    );
+}
+
+/// The level-after graph of the non-trigger reader vector, with the sink's `x`
+/// keys `x_keys` in the graph.
+fn lc_yaml(x_keys: &str) -> String {
+    format!(
+        "name: lcgraph\nprefix: lc\nnodes:\n\
+         \x20 - id: src\n    type: source_node\n    outputs:\n      - name: out\n        schema: geometry_msgs/Vector3\n\
+         \x20 - id: relay\n    type: twin_relay_node\n    inputs:\n      - name: inp\n        source: src/out\n        depth: 11\n    outputs:\n      - name: out\n        schema: geometry_msgs/Vector3\n      - name: out2\n        schema: geometry_msgs/Vector3\n\
+         \x20 - id: sink\n    type: later_block_sink_node\n    inputs:\n      - name: t\n        source: relay/out2\n      - name: x\n        source: relay/out\n{x_keys}    outputs:\n      - name: out\n        schema: geometry_msgs/Vector3\n"
+    )
+}
+
+fn lc_factories() -> IndexMap<String, Box<dyn NodeEntry>> {
+    factories(vec![
+        ("src", Box::new(SourceNodeEntry::new())),
+        ("relay", Box::new(TwinRelayNodeEntry::new())),
+        ("sink", Box::new(LaterBlockSinkNodeEntry::new())),
+    ])
+}
+
+/// The `node_inputs` key of the `recorder.json` a bag carries.
+fn bag_node_inputs(bag: &std::path::Path) -> Option<serde_json::Value> {
+    let reader = BagReader::open(bag).expect("the bag opens");
+    let att = reader
+        .attachment("__cerulion/recorder.json")
+        .expect("the bag reads")
+        .expect("the bag carries recorder.json");
+    let doc: serde_json::Value = serde_json::from_slice(&att.data).expect("recorder.json parses");
+    doc.get("node_inputs").cloned()
+}
+
+/// A recording states the backpressure and depth it read each input with, and
+/// a replay whose build gives a `block` input the same depth counts its slot.
+/// The level-after graph, whose `x` declares `block` at depth 1 in the node
+/// alone: the bag's `node_inputs` names every input of every node with the
+/// policy and depth the run read it with, and the stamped replay allows for
+/// the holds and reproduces every frame.
+#[test]
+#[serial]
+fn a_recording_that_states_its_block_queue_keeps_the_hold_allowed_for() {
+    let rec = record_uniform_with_read_log(&lc_yaml(""), lc_factories, &[], BH_STEPS);
+    let dir = tempfile::tempdir().unwrap();
+    let bag = dir.path().join("lc_stated.mcap");
+    ri_bag_labelled(&rec, &bag, ri_free_run_recorder_json(), false);
+    let queue = |backpressure: &str, depth: u64| serde_json::json!({"backpressure": backpressure, "depth": depth});
+    assert_eq!(
+        bag_node_inputs(&bag),
+        Some(serde_json::json!({
+            "relay": {"inp": queue("drop_oldest", 11)},
+            "sink": {"t": queue("drop_oldest", 10), "x": queue("block", 1)},
+            "src": {},
+        }))
+    );
+    let outcome = bh_replay_stamped(&bag, lc_factories, bh_clean_stamp(&rec));
+    bh_assert_replays(&outcome, "a recording that states its block queue");
+}
+
+/// A bag that does not state its input queues, recorded before the key, has
+/// a `block` slot counted only where its graph sets both `backpressure: block`
+/// and `depth:` for the input. The level-after graph with `x` declared `block`
+/// in the node alone: its slot is not counted, so the relay's step 2 pop left
+/// unfired, the hold's onset, is the finding. The same graph with both keys
+/// set on `x` replays clean.
+#[test]
+#[serial]
+fn a_bag_that_does_not_state_its_queues_counts_only_a_graph_declared_block_edge() {
+    let dir = tempfile::tempdir().unwrap();
+    let mut rec = record_uniform_with_read_log(&lc_yaml(""), lc_factories, &[], BH_STEPS);
+    rec.node_inputs = None;
+    let bag = dir.path().join("lc_unstated.mcap");
+    ri_bag_labelled(&rec, &bag, ri_free_run_recorder_json(), false);
+    assert_eq!(bag_node_inputs(&bag), None);
+    let outcome = bh_replay_stamped(&bag, lc_factories, bh_clean_stamp(&rec));
+    assert_eq!(
+        outcome.trace_divergence.as_ref().map(|d| d.detail.as_str()),
+        Some(
+            "fire-schedule divergence: rank 0 \u{2014} fire-schedule divergence: node 'relay' \
+             step 2 FIFO pop count \u{2014} re-derived 1 fire(s), recorded 0 fire(s)"
+        )
+    );
+    assert!(!outcome.passed);
+
+    let keyed = lc_yaml("        backpressure: block\n        depth: 1\n");
+    let mut rec = record_uniform_with_read_log(&keyed, lc_factories, &[], BH_STEPS);
+    rec.node_inputs = None;
+    let bag = dir.path().join("lc_keyed.mcap");
+    ri_bag_labelled(&rec, &bag, ri_free_run_recorder_json(), false);
+    let outcome = bh_replay_stamped(&bag, lc_factories, bh_clean_stamp(&rec));
+    bh_assert_replays(&outcome, "a graph that declares the block queue");
+}
+
+/// A sink triggered on its one input, `consume = latest` and `block` at depth
+/// 4, read through two subscribers and throttled to one fire per 5 ms, which
+/// at the reference run's 5 ms step is every step. It publishes nothing, and
+/// it returns `NodeError::Fatal` on the frame `die_at` names.
+#[cerulion_node(throttle_ms = 5)]
+#[derive(Default)]
+struct DyingLatestSinkNode {
+    #[input(trigger, consume = latest, backpressure = block, depth = 4)]
+    x: Vector3,
+    /// The frame this build stops at, if any. Set by the factory.
+    #[cerulion(reconstruct)]
+    die_at: Option<f64>,
+}
+
+#[cerulion_node_impl]
+impl DyingLatestSinkNode {
+    fn tick(&mut self) -> Result<(), NodeError> {
+        if self.die_at == Some(self.x.x) {
+            return Err(NodeError::Fatal("the sink stops at this frame".to_string()));
+        }
+        Ok(())
+    }
+}
+
+/// `src` (5 ms) -> `relay` (FIFO) -> `sink`, a [`DyingLatestSinkNode`] built to
+/// stop at `die_at`.
+fn fp3_factories(die_at: Option<f64>) -> IndexMap<String, Box<dyn NodeEntry>> {
+    factories(vec![
+        ("src", Box::new(SourceNodeEntry::new())),
+        ("relay", Box::new(RelayNodeEntry::new())),
+        (
+            "sink",
+            Box::new(DyingLatestSinkNodeEntry::with_state(DyingLatestSinkNode {
+                die_at,
+                ..Default::default()
+            })),
+        ),
+    ])
+}
+
+const FP3_YAML: &str = "name: fpgraph\nprefix: fp\nnodes:\n\
+     \x20 - id: src\n    type: source_node\n    outputs:\n      - name: out\n        schema: geometry_msgs/Vector3\n\
+     \x20 - id: relay\n    type: relay_node\n    inputs:\n      - name: inp\n        source: src/out\n    outputs:\n      - name: out\n        schema: geometry_msgs/Vector3\n\
+     \x20 - id: sink\n    type: dying_latest_sink_node\n    inputs:\n      - name: x\n        source: relay/out\n";
+
+/// Record the graph over `steps` steps with the sink stopping on its sixth
+/// frame and check the hand oracle at the reference run's 5 ms step: the sink
+/// fires and takes each step's frame at steps 0 to 5, and its step 5 fire
+/// (`x` 6) stops it, which releases its slot, so nothing ever holds the relay,
+/// which fires each step's frame. Then take out the relay's fire record at
+/// `drop_at`, its frame still in the bag, the shape of a relay that popped a
+/// frame there and fired nothing. At a step before the recording's last, the
+/// frame with no fire also makes the bag show the relay sending more frames at
+/// that step than it fired, which counts no slot of its topic on its own; at
+/// the last step, where the trace keeps no fire of a level after the relay's,
+/// that frame is not compared. These vectors pin the verdict on such a bag,
+/// and the pure vectors and the stopping-sink vectors pin the release itself.
+fn fp3_recording(steps: usize, drop_at: u64) -> Recording {
+    let mut rec = record_uniform_with_read_log(FP3_YAML, || fp3_factories(Some(6.0)), &[], steps);
+    let last = steps as u64 - 1;
+    assert_eq!(bh_fire_steps(&rec, "relay"), (0..=last).collect::<Vec<_>>());
+    assert_eq!(bh_fire_steps(&rec, "sink"), (0..=5).collect::<Vec<_>>());
+    assert_eq!(
+        hc_reads(&rec, "sink", "x")
+            .into_iter()
+            .filter(|(_, _, role)| *role == ReadSiteRole::Body)
+            .collect::<Vec<_>>(),
+        (0..=5)
+            .map(|k| (k, READ_OUTCOME_SERVED, ReadSiteRole::Body))
+            .collect::<Vec<_>>(),
+        "the sink takes each frame until it stops"
+    );
+    let relay = rec.node_ids.iter().position(|n| n == "relay").unwrap() as u32;
+    let at = rec
+        .trace
+        .iter()
+        .position(|r| r.record_type == RECORD_TYPE_FIRE && r.node_idx == relay && r.step == drop_at)
+        .expect("the relay fires at the step");
+    rec.trace.remove(at);
+    rec
+}
+
+/// The finding a replay of a [`fp3_recording`] with the relay's fire at
+/// `drop_at` taken out reports: that step left the relay's pop unfired.
+fn fp3_finding(drop_at: u64) -> String {
+    format!(
+        "fire-schedule divergence: rank 0 \u{2014} fire-schedule divergence: node 'relay' step \
+         {drop_at} FIFO pop count \u{2014} re-derived 1 fire(s), recorded 0 fire(s)"
+    )
+}
+
+/// `rec`, with the relay's fire at `drop_at` taken out after a live sink stop,
+/// replayed with a build in which the sink does not stop and with the build
+/// that recorded the bag. The frame the taken-out fire sent stays in the bag.
+/// At a step before the last, the bag then shows the relay sending more frames
+/// at `drop_at` than it fired there, and no slot of its topic is counted on any
+/// stamp; at the last step, where the trace keeps no fire of a level after the
+/// relay's, that frame is not compared. Either way nothing holds the relay and
+/// the step is the finding whichever build replays. At the node-stops trace
+/// format the bag also holds the sink's stop, which releases its slot from the
+/// next step; below it the trace holds no stop, so no slot is counted there
+/// either. The relay's frames differ either way, since the replay fires it as
+/// the bag records.
+fn fp3_assert(rec: &Recording, drop_at: u64, name: &str) {
+    for format in [
+        replay_engine::NODE_STOPS_MIN_TRACE_FORMAT,
+        replay_engine::ANCHOR_STOPS_MIN_TRACE_FORMAT,
+    ] {
+        let dir = tempfile::tempdir().unwrap();
+        let bag = dir.path().join(name);
+        ri_bag_labelled(rec, &bag, ri_recorder_json_at(format), false);
+        for die_at in [None, Some(6.0)] {
+            let outcome = bh_replay_stamped(&bag, || fp3_factories(die_at), bh_clean_stamp(rec));
+            assert_eq!(
+                outcome.trace_divergence.as_ref().map(|d| d.detail.clone()),
+                Some(fp3_finding(drop_at)),
+                "trace format {format}, the sink built to stop at {die_at:?}"
+            );
+            assert!(!outcome.passed);
+        }
+    }
+}
+
+/// One relay short step after a live sink stop, the relay producing after it,
+/// so the slot would count past the depth after the short step: the step is
+/// the finding, from the bag's own stop or, below the node-stops format, with
+/// no slot counted.
+#[test]
+#[serial]
+fn a_short_step_after_a_live_consumer_stop_is_the_finding() {
+    fp3_assert(&fp3_recording(15, 9), 9, "fp3_short.mcap");
+}
+
+/// The same live stop with the short step after the slot would count past
+/// the depth: the step is the finding.
+#[test]
+#[serial]
+fn a_short_step_past_the_depth_after_a_live_consumer_stop_is_the_finding() {
+    fp3_assert(&fp3_recording(15, 12), 12, "fp3_past_depth.mcap");
+}
+
+/// The same live stop with the short step the last of the recording, where
+/// the slot would count exactly the depth and no step after it counts past
+/// it: the step is the finding.
+#[test]
+#[serial]
+fn a_short_last_step_after_a_live_consumer_stop_is_the_finding() {
+    fp3_assert(&fp3_recording(10, 9), 9, "fp3_tail.mcap");
+}
+
+/// `rec` with the relay's FIRE record at `step` and the frame it sent taken
+/// out: the shape of a relay that popped a frame there and fired nothing.
+fn rs_drop_relay_fire(rec: &mut Recording, topic: &str, step: u64) {
+    let relay = rec.node_ids.iter().position(|n| n == "relay").unwrap() as u32;
+    let at = rec
+        .trace
+        .iter()
+        .position(|r| r.record_type == RECORD_TYPE_FIRE && r.node_idx == relay && r.step == step)
+        .expect("the relay fires at the step");
+    let fired_at = rec.trace.remove(at).fire_time_ns;
+    let frames = rec.messages.get_mut(topic).expect("the relay's frames");
+    let sent = frames
+        .iter()
+        .position(|f| WireHeader::read_from_buf(f).map(|h| h.timestamp_ns) == Some(fired_at))
+        .expect("the relay's frame of the step");
+    frames.remove(sent);
+}
+
+/// The stop records of `rec` as `(node, step, cause code)`.
+fn rs_stops(rec: &Recording) -> Vec<(String, u64, u64)> {
+    rec.trace
+        .iter()
+        .filter(|r| r.record_type == RECORD_TYPE_NODE_STOP)
+        .map(|r| {
+            (
+                rec.node_ids[r.node_idx as usize].clone(),
+                r.step,
+                r.duration_ns,
+            )
+        })
+        .collect()
+}
+
+/// The relay's FIFO pop finding at `step` of a [`rs_drop_relay_fire`] bag.
+fn rs_finding(step: u64) -> String {
+    format!(
+        "fire-schedule divergence: rank 0 \u{2014} fire-schedule divergence: node 'relay' step \
+         {step} FIFO pop count \u{2014} re-derived 1 fire(s), recorded 0 fire(s)"
+    )
+}
+
+/// A 5 ms source that publishes its tick count and returns
+/// `NodeError::Fatal` on its fifth tick, so it publishes nothing from there.
+#[cerulion_node(period_ms = 5)]
+#[derive(Default)]
+struct StoppingPacerNode {
+    #[output]
+    out: Vector3,
+    ticks: u32,
+}
+
+#[cerulion_node_impl]
+impl StoppingPacerNode {
+    fn tick(&mut self) -> Result<(), NodeError> {
+        self.ticks += 1;
+        if self.ticks == 5 {
+            return Err(NodeError::Fatal("the pacer stops".to_string()));
+        }
+        self.out.x = f64::from(self.ticks);
+        Ok(())
+    }
+}
+
+/// A sink triggered on `s` that reads the relay's frames through the context
+/// `block` input `x` (depth 2), publishes what it read, and whose tick panics
+/// on its fire `panic_on_fire`, after it read `x`.
+#[cerulion_node]
+#[derive(Default)]
+struct CtxPanickingSinkNode {
+    #[input(trigger)]
+    s: Vector3,
+    #[input(backpressure = block, depth = 2)]
+    x: Vector3,
+    #[output]
+    out: Vector3,
+    /// The fire this build's tick panics on, if any. Set by the factory.
+    #[cerulion(reconstruct)]
+    panic_on_fire: Option<u32>,
+    fires: u32,
+}
+
+#[cerulion_node_impl]
+impl CtxPanickingSinkNode {
+    fn tick(&mut self) -> Result<(), NodeError> {
+        self.fires += 1;
+        let x = self.x.x;
+        assert!(
+            self.panic_on_fire != Some(self.fires),
+            "the sink's tick panics on this fire"
+        );
+        self.out.x = x;
+        Ok(())
+    }
+}
+
+const PS_YAML: &str = "name: psgraph\nprefix: ps\nnodes:\n\
+     \x20 - id: src\n    type: source_node\n    outputs:\n      - name: out\n        schema: geometry_msgs/Vector3\n\
+     \x20 - id: pacer\n    type: stopping_pacer_node\n    outputs:\n      - name: out\n        schema: geometry_msgs/Vector3\n\
+     \x20 - id: relay\n    type: relay_node\n    inputs:\n      - name: inp\n        source: src/out\n    outputs:\n      - name: out\n        schema: geometry_msgs/Vector3\n\
+     \x20 - id: pace\n    type: relay_node\n    inputs:\n      - name: inp\n        source: pacer/out\n    outputs:\n      - name: out\n        schema: geometry_msgs/Vector3\n\
+     \x20 - id: sink\n    type: ctx_panicking_sink_node\n    inputs:\n      - name: s\n        source: pace/out\n      - name: x\n        source: relay/out\n    outputs:\n      - name: out\n        schema: geometry_msgs/Vector3\n";
+
+fn ps_factories() -> IndexMap<String, Box<dyn NodeEntry>> {
+    factories(vec![
+        ("src", Box::new(SourceNodeEntry::new())),
+        ("pacer", Box::new(StoppingPacerNodeEntry::new())),
+        ("pace", Box::new(RelayNodeEntry::new())),
+        ("relay", Box::new(RelayNodeEntry::new())),
+        (
+            "sink",
+            Box::new(CtxPanickingSinkNodeEntry::with_state(
+                CtxPanickingSinkNode {
+                    panic_on_fire: Some(4),
+                    ..Default::default()
+                },
+            )),
+        ),
+    ])
+}
+
+/// A poisoned consumer's recorded stop alone releases its slot. The sink,
+/// triggered through `pace` by a pacer that stops after step 3, fires a level
+/// after the relay and reads the relay's frames through its context `block`
+/// input until its tick panics on its fourth fire, after the read (step 3):
+/// the bag holds an `EntryPoisoned` stop there, and with no trigger the sink
+/// fires no more. Then the relay's step 6
+/// fire and its frame are taken out. The slot is counted (one frame per fire,
+/// a pinned queue, no timeout, no read after the stop), and only the stop
+/// releases it: step 6 is the finding, where a slot left armed would count
+/// two frames there and excuse the step as the hold. The untampered bag
+/// replays with no divergence and every frame equal.
+#[test]
+#[serial]
+fn a_poisoned_consumers_recorded_stop_alone_releases_its_slot() {
+    let mut rec = record_uniform_with_read_log(PS_YAML, ps_factories, &[], 7);
+    assert_eq!(bh_fire_steps(&rec, "relay"), (0..7).collect::<Vec<_>>());
+    assert_eq!(bh_fire_steps(&rec, "sink"), (0..4).collect::<Vec<_>>());
+    assert_eq!(
+        rs_stops(&rec),
+        vec![
+            (
+                "sink".to_string(),
+                3,
+                u64::from(cerulion_core::scheduler::NodeStopCause::EntryPoisoned.code())
+            ),
+            (
+                "pacer".to_string(),
+                4,
+                u64::from(cerulion_core::scheduler::NodeStopCause::FatalError.code())
+            ),
+        ]
+    );
+    let one = |l: u32| std::collections::BTreeSet::from([l]);
+    let levels = nt_fire_levels(&rec);
+    assert_eq!(
+        (levels["relay"].clone(), levels["sink"].clone()),
+        (one(1), one(2))
+    );
+    let dir = tempfile::tempdir().unwrap();
+    let healthy = dir.path().join("ps_healthy.mcap");
+    ri_bag_labelled(&rec, &healthy, ri_free_run_recorder_json(), false);
+    let outcome = bh_replay_stamped(&healthy, ps_factories, bh_clean_stamp(&rec));
+    assert_eq!(
+        outcome.trace_divergence.as_ref().map(|d| d.detail.as_str()),
+        None
+    );
+    assert!(outcome.violations.is_empty(), "{:?}", outcome.violations);
+
+    rs_drop_relay_fire(&mut rec, "/ps/relay/out", 6);
+    let short = dir.path().join("ps_short.mcap");
+    ri_bag_labelled(&rec, &short, ri_free_run_recorder_json(), false);
+    let outcome = bh_replay_stamped(&short, ps_factories, bh_clean_stamp(&rec));
+    assert_eq!(
+        outcome.trace_divergence.as_ref().map(|d| d.detail.clone()),
+        Some(rs_finding(6))
+    );
+    assert!(!outcome.passed);
+    let again = bh_replay_stamped(&short, ps_factories, bh_clean_stamp(&rec));
+    assert_eq!(
+        serde_json::to_string(&outcome).unwrap(),
+        serde_json::to_string(&again).unwrap(),
+        "two replays of one bag are byte-identical"
+    );
+}
+
+/// A driver that reads the relay's frames through the context `block` input
+/// `x` (depth 2) at every fire its device wakes, publishes what it read, and
+/// returns `NodeError::Fatal` on its build's `stop_tick`, after the read.
+#[cerulion_node(external)]
+#[derive(Default)]
+struct BlockDrvNode {
+    #[input(backpressure = block, depth = 2)]
+    x: Vector3,
+    #[output]
+    out: Vector3,
+    /// The tick this build stops at, if any.
+    #[cerulion(reconstruct)]
+    stop_tick: Option<u32>,
+    ticks: u32,
+}
+
+#[cerulion_node_impl]
+impl BlockDrvNode {
+    fn external_source(&mut self) -> ExternalSource {
+        panic!("a replay never queries a driver's external_source()")
+    }
+
+    fn tick(&mut self) -> Result<(), NodeError> {
+        self.ticks += 1;
+        let x = self.x.x;
+        if self.stop_tick == Some(self.ticks) {
+            return Err(NodeError::Fatal("the driver lost its device".to_string()));
+        }
+        self.out.x = x;
+        Ok(())
+    }
+}
+
+const BD_YAML: &str = "name: bdgraph\nprefix: bd\nlevel_assignments:\n  src: 0\n  relay: 1\n  drv: 2\nnodes:\n\
+     \x20 - id: src\n    type: source_node\n    outputs:\n      - name: out\n        schema: geometry_msgs/Vector3\n\
+     \x20 - id: relay\n    type: relay_node\n    inputs:\n      - name: inp\n        source: src/out\n    outputs:\n      - name: out\n        schema: geometry_msgs/Vector3\n\
+     \x20 - id: drv\n    type: block_drv_node\n    inputs:\n      - name: x\n        source: relay/out\n    outputs:\n      - name: out\n        schema: geometry_msgs/Vector3\n";
+
+fn bd_factories(stop_tick: Option<u32>) -> IndexMap<String, Box<dyn NodeEntry>> {
+    factories(vec![
+        ("src", Box::new(SourceNodeEntry::new())),
+        ("relay", Box::new(RelayNodeEntry::new())),
+        (
+            "drv",
+            Box::new(BlockDrvNodeEntry::with_state(BlockDrvNode {
+                stop_tick,
+                ..Default::default()
+            })),
+        ),
+    ])
+}
+
+/// A driver consumer's recorded stop releases its slot, though a driver's
+/// stop is not compared. A driver wakes on no input, so only a graph's
+/// `level_assignments:` puts it a level after its producer, which a `block`
+/// edge needs to be counted. Woken before every step, the driver takes the
+/// relay's frames through its context `block` input until it stops on its
+/// fourth tick (step 3), after the read: its device was lost. Then the
+/// relay's last fire (step 6), and its frame, are taken out. Replayed with a build whose driver does not stop, only the
+/// recorded stop releases the slot: step 6 is the finding, where a slot left
+/// armed would count two frames there and excuse the step as the hold.
+#[test]
+#[serial]
+fn a_driver_consumers_recorded_stop_releases_its_slot() {
+    ri_take();
+    let mut rec = record_reference_impl_fed(
+        BD_YAML,
+        || bd_factories(Some(4)),
+        &[],
+        &[DELTA_MS; 7],
+        16,
+        true,
+        None,
+        &["drv"],
+        &[],
+        None,
+    );
+    ri_take();
+    let stops = rs_stops(&rec);
+    assert_eq!(stops.len(), 1, "{stops:?}");
+    let (node, stop, cause) = stops[0].clone();
+    assert_eq!(
+        (node.as_str(), cause),
+        (
+            "drv",
+            u64::from(cerulion_core::scheduler::NodeStopCause::FatalError.code())
+        )
+    );
+    assert_eq!(
+        stop, 3,
+        "the driver stops on its fourth tick, three steps before the last"
+    );
+    assert_eq!(bh_fire_steps(&rec, "relay"), (0..7).collect::<Vec<_>>());
+    assert_eq!(bh_fire_steps(&rec, "drv"), (0..=stop).collect::<Vec<_>>());
+    let one = |l: u32| std::collections::BTreeSet::from([l]);
+    let levels = nt_fire_levels(&rec);
+    assert_eq!(
+        (levels["relay"].clone(), levels["drv"].clone()),
+        (one(1), one(2))
+    );
+    let dir = tempfile::tempdir().unwrap();
+    let healthy = dir.path().join("bd_healthy.mcap");
+    ri_bag_labelled(&rec, &healthy, ri_free_run_recorder_json(), false);
+    let outcome = bh_replay_stamped(&healthy, || bd_factories(None), bh_clean_stamp(&rec));
+    assert_eq!(
+        outcome.trace_divergence.as_ref().map(|d| d.detail.as_str()),
+        None
+    );
+    assert!(outcome.violations.is_empty(), "{:?}", outcome.violations);
+    assert!(outcome.passed);
+
+    rs_drop_relay_fire(&mut rec, "/bd/relay/out", stop + 3);
+    let short = dir.path().join("bd_short.mcap");
+    ri_bag_labelled(&rec, &short, ri_free_run_recorder_json(), false);
+    let outcome = bh_replay_stamped(&short, || bd_factories(None), bh_clean_stamp(&rec));
+    assert_eq!(
+        outcome.trace_divergence.as_ref().map(|d| d.detail.clone()),
+        Some(rs_finding(stop + 3))
+    );
+    assert!(!outcome.passed);
+    let again = bh_replay_stamped(&short, || bd_factories(None), bh_clean_stamp(&rec));
+    assert_eq!(
+        serde_json::to_string(&outcome).unwrap(),
+        serde_json::to_string(&again).unwrap(),
+        "two replays of one bag are byte-identical"
+    );
+}
+
+/// A FIFO relay written by hand whose info does not say it needs a publisher
+/// for every output: each fire reads one frame of `inp` and sends two frames
+/// on `out`, carrying `x` and `x + 0.5`.
+struct TwoFrameRelayEntry {
+    context: Option<cerulion_core::NodeContext>,
+}
+
+impl NodeEntry for TwoFrameRelayEntry {
+    fn info(&self) -> cerulion_core::TransportResult<cerulion_core::NodeInfo> {
+        use cerulion_core::graph::node::{
+            BackpressurePolicy, InputConsume, InputMeta, MacroPolicy, OutputMeta,
+        };
+        let hash = <Vector3 as cerulion_core::ShmMessage>::SCHEMA_HASH;
+        Ok(cerulion_core::NodeInfo::with_meta(
+            vec![InputMeta {
+                name: "inp".to_string(),
+                schema_hash: hash,
+                trigger: true,
+                depth: 11,
+                backpressure: BackpressurePolicy::DropOldest,
+                expect_within_ms: None,
+                accumulate: false,
+                consume: InputConsume::Fifo,
+            }],
+            vec![OutputMeta::new("out".to_string(), hash, None)],
+        )
+        .with_policy(MacroPolicy::DataTrigger {
+            input_name: "inp".to_string(),
+        }))
+    }
+
+    fn init(&mut self, context: cerulion_core::NodeContext) -> cerulion_core::TransportResult<()> {
+        self.context = Some(context);
+        Ok(())
+    }
+
+    fn tick(&mut self) -> cerulion_core::TransportResult<()> {
+        let ctx = self.context.as_mut().expect("init ran");
+        let x = ctx
+            .subscriber_mut("inp")
+            .expect("input 'inp' is wired")
+            .try_view::<Vector3, _>(|v| v.x)?
+            .unwrap_or(0.0);
+        for dx in [0.0, 0.5] {
+            let publisher = ctx.publisher_mut("out").expect("output 'out' is wired");
+            let mut proxy = publisher.loan_proxy::<Vector3>()?;
+            proxy.x = x + dx;
+            drop(proxy);
+        }
+        Ok(())
+    }
+}
+
+const TF_YAML: &str = "name: tfgraph\nprefix: tf\nnodes:\n\
+     \x20 - id: src\n    type: source_node\n    outputs:\n      - name: out\n        schema: geometry_msgs/Vector3\n\
+     \x20 - id: relay\n    type: two_frame_relay\n    inputs:\n      - name: inp\n        source: src/out\n        depth: 11\n    outputs:\n      - name: out\n        schema: geometry_msgs/Vector3\n\
+     \x20 - id: sink\n    type: slow_block_sink_node\n    inputs:\n      - name: inp\n        source: relay/out\n    outputs:\n      - name: out\n        schema: geometry_msgs/Vector3\n";
+
+/// The steps the two-frame relay graph records.
+const TF_STEPS: usize = 30;
+
+fn tf_factories() -> IndexMap<String, Box<dyn NodeEntry>> {
+    factories(vec![
+        ("src", Box::new(SourceNodeEntry::new())),
+        ("relay", Box::new(TwoFrameRelayEntry { context: None })),
+        ("sink", Box::new(SlowBlockSinkNodeEntry::new())),
+    ])
+}
+
+/// A `block` edge is read by its PRODUCER's info. The relay's info does not
+/// say it needs a publisher for every output, and it sends two frames at every
+/// fire into the sink's `block` slot of depth 2; the sink, a
+/// `#[cerulion_node]` node whose info says so, takes one frame per 50 ms. So
+/// the relay is held between its fires and its slot counts past the depth at
+/// them, which from a producer that can send several frames in one fire is no
+/// release, and the bag shows more frames than fires at every stamp the relay
+/// fired at, which from such a producer refuses no count. Every hold stands,
+/// and the replay reproduces every recorded frame and read with every node
+/// judged, the same twice. Read by the sink's info, or as a producer that
+/// sends at most one frame per fire, the edge would hold nothing past the
+/// relay's first two fires.
+#[test]
+#[serial]
+fn a_producer_that_can_send_several_frames_per_fire_is_judged_by_its_own_info() {
+    let rec = record_uniform_with_read_log(TF_YAML, tf_factories, &[], TF_STEPS);
+    let fires = bh_fire_steps(&rec, "relay");
+    assert!(
+        fires.len() >= 2 && fires.len() < TF_STEPS,
+        "the relay fires, and its slot holds it at some steps: {fires:?}"
+    );
+    assert_eq!(
+        rec.messages["/tf/relay/out"].len(),
+        2 * fires.len(),
+        "two frames at every fire"
+    );
+    let one = |l: u32| std::collections::BTreeSet::from([l]);
+    let levels = nt_fire_levels(&rec);
+    assert_eq!(
+        (levels["relay"].clone(), levels["sink"].clone()),
+        (one(1), one(2))
+    );
+    let dir = tempfile::tempdir().unwrap();
+    let bag = dir.path().join("tf.mcap");
+    ri_bag_labelled(&rec, &bag, ri_free_run_recorder_json(), false);
+    let outcome = bh_replay_stamped(&bag, tf_factories, bh_clean_stamp(&rec));
+    bh_assert_replays(&outcome, "a producer that can send several frames per fire");
+    let again = bh_replay_stamped(&bag, tf_factories, bh_clean_stamp(&rec));
+    assert_eq!(
+        serde_json::to_string(&outcome).unwrap(),
+        serde_json::to_string(&again).unwrap(),
+        "two replays of one bag are byte-identical"
+    );
+}
+
+/// A `block` edge is read by its PRODUCER's info, the other way round: the
+/// relay is a `#[cerulion_node]` node, whose info says it needs a publisher
+/// for every output, and the sink's slot has depth 2. The test's bag builder
+/// writes a copy of the relay's step 2 frame at that fire's own stamp, under
+/// a sequence no relay frame carries, so the bag shows the relay sending a
+/// frame at step 2 that no recorded fire sent. For a producer that sends at
+/// most one frame per fire, such a frame leaves the topic's slot uncounted, so
+/// nothing holds the relay and the hold's onset, step 3, is the finding. Read
+/// as a producer that can send several frames in one fire, the slot would stay
+/// counted: the copy would keep it one past its depth through the holds up to
+/// the sink's step 10 read, which leaves it at its depth, so the relay's step
+/// 11 fire at a slot that already counts its depth would be the first finding.
+#[test]
+#[serial]
+fn a_one_frame_producer_with_a_frame_no_fire_sent_is_judged_by_its_own_info() {
+    let mut rec = bh_reference();
+    let frames = rec.messages.get_mut(BH_RELAY_TOPIC).unwrap();
+    let mut copy = frames[2].clone();
+    let mut header = WireHeader::read_from_buf(&copy).expect("the step 2 frame's header");
+    // A sequence no relay frame carries, so every recorded read still names
+    // one frame.
+    header.sequence = 1000;
+    header.write_to_buf(&mut copy);
+    frames.insert(3, copy);
+    let dir = tempfile::tempdir().unwrap();
+    let bag = dir.path().join("bh_frame_no_fire_sent.mcap");
+    ri_bag_labelled(&rec, &bag, ri_free_run_recorder_json(), false);
+    let outcome = bh_replay_stamped(&bag, bh_held_factories, bh_clean_stamp(&rec));
+    assert_eq!(
+        outcome.trace_divergence.as_ref().map(|d| d.detail.as_str()),
+        Some(
+            "fire-schedule divergence: rank 0 \u{2014} fire-schedule divergence: node 'relay' \
+             step 3 FIFO pop count \u{2014} re-derived 1 fire(s), recorded 0 fire(s)"
+        )
+    );
+    assert!(!outcome.passed);
+    bh_assert_judged(&outcome, "a one-frame producer with a frame no fire sent");
+}
+
+/// The steps the cut-tail recordings run: through step 41, at which the relay
+/// fires the frame its hold froze at step 31 (`x` 22), its last fire.
+const BH_CUT_STEPS: usize = 42;
+
+/// The block-held recording through step 41: [`bh_reference`]'s hand oracle up
+/// to that step. Step `k`'s gating clock is `(k + 1) * 5` ms, so the relay's
+/// last frame is stamped 210 ms.
+fn bh_through_last_relay_fire() -> Recording {
+    let rec = record_uniform_with_read_log(
+        &bh_yaml("slow_block_sink_node", ""),
+        bh_held_factories,
+        &[],
+        BH_CUT_STEPS,
+    );
+    assert_eq!(
+        bh_xs(&rec, BH_RELAY_TOPIC),
+        vec![1.0, 2.0, 3.0, 4.0, 5.0, 12.0, 22.0]
+    );
+    assert_eq!(bh_fire_steps(&rec, "relay"), vec![0, 1, 2, 11, 21, 31, 41]);
+    assert_eq!(
+        WireHeader::read_from_buf(rec.messages[BH_RELAY_TOPIC].last().unwrap())
+            .map(|h| h.timestamp_ns),
+        Some(210_000_000)
+    );
+    rec
+}
+
+/// `rec` as a single-rank Flashback capture: the trace through the recorder's
+/// end cut (`cerulion_bagd::end_at_last_complete_step`), which removes step
+/// 41's records and keeps every frame, and a manifest that states the cut
+/// (`handoff.trace_end_cut`, opening with the count the recorder writes) and
+/// the covered range the cut trace backs, the step 40 target (205 ms). Like a
+/// capture the recorder writes, the bag carries no record-health stamp, so on
+/// its own its slots allow for no hold. The capture vectors give the replay
+/// the recording's clean stamp (`bh_clean_stamp`, what a recording carries as
+/// `__cerulion/record_health.json`) so they reach the frame comparison on a
+/// cut trace.
+fn bh_capture_bag(rec: &Recording, path: &std::path::Path) {
+    let complete = cerulion_bagd::end_at_last_complete_step(rec.trace.iter().copied());
+    assert_eq!(complete.steps_cut, 1, "one rank, one final step");
+    assert!(complete.records.iter().all(|r| r.step <= 40));
+    assert_eq!(capture_last_boundary_target(&complete.records), 205_000_000);
+    let manifest = serde_json::json!({
+        "anchor": { "resim_covered_through_ns": 205_000_000 },
+        "handoff": {
+            "trace_end_cut": format!(
+                "{} step(s) removed from the end of the trace ({} scheduler-trace record(s))",
+                complete.steps_cut, complete.cut
+            )
+        }
+    });
+    ri_ranked_bag_cut(
+        rec,
+        path,
+        |_| 0,
+        1,
+        &[],
+        ri_free_run_recorder_json(),
+        |per_rank| {
+            per_rank[0] =
+                cerulion_bagd::end_at_last_complete_step(per_rank[0].iter().copied()).records
+        },
+        Some(manifest),
+    );
+}
+
+/// The exit code `cerulion bag play --resim all --verify` gives `outcome`.
+fn bh_verify_exit(outcome: &ReplayOutcome) -> u8 {
+    cerulion_cli_engine::resim_cmd::resim_exit_code(
+        &cerulion_cli_engine::resim_cmd::ResimReport::from_outcome(outcome),
+        true,
+    )
+}
+
+/// A CAPTURE WHOSE END CUT KEEPS A HELD PRODUCER'S FRAME after its covered
+/// range. The capture of the block-held run through step 41 ([`bh_capture_bag`])
+/// ends its trace at step 40 and keeps the relay's step 41 frame (`x` 22,
+/// 210 ms), which no fire in the trace sent. The relay sends at most one frame
+/// per fire, and a frame stamped after the rank's last kept step is not
+/// compared with its fires, so the slot stays counted. The replay is given
+/// the recording's clean record-health stamp ([`bh_capture_bag`]) so it
+/// reaches that comparison; a capture the recorder writes carries no such
+/// stamp, so its slots allow for no hold. The hold's onset at step 3, at
+/// which the bag shows the slot full (three frames sent, the sink's step 0 read
+/// took one), is excused, and the replay plans the refill of every held fire:
+/// frame 4 serves the frame the hold froze (`x` 5), where a replay without
+/// that refill serves `x` 12. The replay passes, exit 0, with the relay's and
+/// the source's step 41 frames trailing the range, the same twice.
+#[test]
+#[serial]
+fn a_capture_whose_end_cut_keeps_a_held_producers_frame_replays_its_holds() {
+    let rec = bh_through_last_relay_fire();
+    let dir = tempfile::tempdir().unwrap();
+    let bag = dir.path().join("bh_capture_cut_tail.mcap");
+    bh_capture_bag(&rec, &bag);
+    let outcome = bh_replay_stamped(&bag, bh_held_factories, bh_clean_stamp(&rec));
+    assert_eq!(
+        (
+            outcome.trace_divergence.as_ref().map(|d| d.detail.as_str()),
+            bh_verify_exit(&outcome)
+        ),
+        (None, 0),
+        "no hold is a finding, and the verify passes"
+    );
+    bh_assert_replays(
+        &outcome,
+        "a capture whose end cut keeps a held relay's frame",
+    );
+    let covered = outcome
+        .covered_range
+        .as_ref()
+        .expect("a capture reports its covered range");
+    assert_eq!(covered.through_ns, 205_000_000);
+    assert_eq!(
+        covered.trailing_frames,
+        BTreeMap::from([
+            ("/bh/relay/out".to_string(), 1),
+            ("/bh/src/out".to_string(), 1),
+        ]),
+        "the step 41 frames trail the range: {covered:?}"
+    );
+    let again = bh_replay_stamped(&bag, bh_held_factories, bh_clean_stamp(&rec));
+    assert_eq!(
+        serde_json::to_string(&outcome).unwrap(),
+        serde_json::to_string(&again).unwrap(),
+        "two replays of one bag are byte-identical"
+    );
+}
+
+/// The same capture with a copy of the relay's step 31 frame stamped at step
+/// 40's clock (205 ms), under a sequence no relay frame carries: a frame no
+/// fire sent, at the last step the capture's trace keeps, which is inside its
+/// covered range. The relay fires nothing at step 40, and the sink's fire at
+/// the level after the relay's proves that step. For a producer that sends at
+/// most one frame per fire, that leaves the slot uncounted however the capture
+/// ends, so nothing holds the relay and the hold's onset, step 3, is the
+/// finding (exit 6). The replay is given the recording's clean record-health
+/// stamp ([`bh_capture_bag`]) so it reaches the comparison; a capture the
+/// recorder writes carries no such stamp, so its slots allow for no hold
+/// either way. Left out of the comparison, the copy would push the slot past
+/// its depth at step 40, a release with no record, and the first finding would
+/// be the step 31 hold that release voids.
+#[test]
+#[serial]
+fn a_capture_with_a_frame_no_fire_sent_at_its_last_covered_step_counts_no_slot() {
+    let mut rec = bh_through_last_relay_fire();
+    let frames = rec.messages.get_mut(BH_RELAY_TOPIC).unwrap();
+    let mut copy = frames[5].clone();
+    let mut header = WireHeader::read_from_buf(&copy).expect("the step 31 frame's header");
+    assert_eq!(header.timestamp_ns, 160_000_000, "step 31's clock");
+    header.sequence = 1000;
+    header.timestamp_ns = 205_000_000;
+    header.write_to_buf(&mut copy);
+    frames.insert(6, copy);
+    let dir = tempfile::tempdir().unwrap();
+    let bag = dir.path().join("bh_capture_frame_no_fire_sent.mcap");
+    bh_capture_bag(&rec, &bag);
+    let outcome = bh_replay_stamped(&bag, bh_held_factories, bh_clean_stamp(&rec));
+    assert_eq!(
+        (
+            outcome.trace_divergence.as_ref().map(|d| d.detail.as_str()),
+            bh_verify_exit(&outcome)
+        ),
+        (
+            Some(
+                "fire-schedule divergence: rank 0 \u{2014} fire-schedule divergence: node \
+                 'relay' step 3 FIFO pop count \u{2014} re-derived 1 fire(s), recorded 0 fire(s)"
+            ),
+            6
+        )
+    );
+    assert!(!outcome.passed);
+    bh_assert_judged(&outcome, "a capture with a frame no fire sent");
+}
+
+/// A RECORDING OF TWO WORKER PROCESSES WHOSE HELD RANK ENDS ON A STEP WITH NO
+/// RECORDED FIRE. The block-held run through step 41, `src` on rank 0 and the
+/// held pair on rank 1, whose rank 1 trace keeps step 41's boundary and none of
+/// that step's fires or reads: a worker that stopped after its relay published
+/// and before the step's records reached the trace. The bag keeps the relay's
+/// step 41 frame (`x` 22, 210 ms). Rank 1's recording proves its schedule only
+/// through step 40, so only the relay's frames through step 40 are compared
+/// with its fires: the slot stays counted, every hold through step 40 is
+/// excused, nothing in the schedule is a finding, and the replay plans each
+/// held fire's refill and reproduces every relay frame through step 40. The
+/// replay fires nothing at a step whose trace holds no fire, so the one data
+/// violation is the relay's step 41 frame: recorded 7, replayed 6. Read with
+/// step 41's frame compared, the slot would be uncounted, the hold's onset at
+/// step 3 would be the finding, and frame 4 would serve `x` 12 for the
+/// recorded 5.
+#[test]
+#[serial]
+fn a_held_rank_ending_on_a_step_with_no_recorded_fire_is_judged_through_its_proven_steps() {
+    let rec = bh_through_last_relay_fire();
+    let dir = tempfile::tempdir().unwrap();
+    let bag = dir.path().join("bh_fireless_final_step.mcap");
+    ri_ranked_bag_cut(
+        &rec,
+        &bag,
+        |id| u32::from(id != "src"),
+        2,
+        &[],
+        ri_free_run_recorder_json(),
+        |per_rank| {
+            per_rank[1].retain(|r| r.step != 41 || r.record_type == RECORD_TYPE_STEP_BOUNDARY);
+            assert_eq!(
+                per_rank[1]
+                    .iter()
+                    .filter(|r| r.step == 41)
+                    .map(|r| r.record_type)
+                    .collect::<Vec<_>>(),
+                vec![RECORD_TYPE_STEP_BOUNDARY],
+                "rank 1 keeps step 41's boundary alone"
+            );
+        },
+        None,
+    );
+    let outcome = bh_replay_stamped(&bag, bh_held_factories, bh_clean_stamp(&rec));
+    assert_eq!(
+        (
+            outcome.trace_divergence.as_ref().map(|d| d.detail.as_str()),
+            bh_violations(&outcome)
+        ),
+        (
+            None,
+            vec![
+                "/bh/relay/out: recorded 7 frame(s), replay produced 6 on '/bh/relay/out'"
+                    .to_string()
+            ]
+        ),
+        "no hold through step 40 is a finding, and only the step 41 frame is missing"
+    );
+    assert!(!outcome.passed);
+    bh_assert_judged(
+        &outcome,
+        "a held rank ending on a step with no recorded fire",
+    );
+    let again = bh_replay_stamped(&bag, bh_held_factories, bh_clean_stamp(&rec));
+    assert_eq!(
+        serde_json::to_string(&outcome).unwrap(),
+        serde_json::to_string(&again).unwrap(),
+        "two replays of one bag are byte-identical"
+    );
+}
+
+/// A ONE-PROCESS RECORDING WHOSE LAST STEP THE TRACE KEPT ONLY IN PART. The
+/// block-held run through step 41 on one rank, whose trace keeps step 41's
+/// boundary and the source's fire at level 0, and none of the relay's fire at
+/// level 1 or the step's reads: a worker that stopped after the relay
+/// published and before its fire's record reached the trace. The bag keeps
+/// the relay's step 41 frame (`x` 22, 210 ms). No boundary after step 41
+/// proves that step, and the one fire kept there is of a level before the
+/// relay's, so only the relay's frames stamped below 210 ms are compared with
+/// its fires: the slot stays counted, every hold through step 40
+/// is excused, nothing in the schedule is a finding, and the replay plans each
+/// held fire's refill and reproduces every relay frame through step 40. The
+/// replay fires the relay nowhere at step 41, so the one data violation is that
+/// frame: recorded 7, replayed 6. Read with step 41's frame compared, the slot
+/// would be uncounted, the hold's onset at step 3 would be the finding, and
+/// frame 4 would serve `x` 12 for the recorded 5.
+#[test]
+#[serial]
+fn a_last_step_whose_trace_kept_an_earlier_fire_alone_is_judged_below_its_clock() {
+    let mut rec = bh_through_last_relay_fire();
+    let relay = rec.node_ids.iter().position(|n| n == "relay").unwrap() as u32;
+    let src = rec.node_ids.iter().position(|n| n == "src").unwrap() as u32;
+    rec.trace.retain(|r| {
+        r.step != 41
+            || r.record_type == RECORD_TYPE_STEP_BOUNDARY
+            || (r.record_type == RECORD_TYPE_FIRE && r.node_idx != relay)
+    });
+    assert_eq!(
+        rec.trace
+            .iter()
+            .filter(|r| r.step == 41)
+            .map(|r| (r.record_type, r.node_idx))
+            .collect::<Vec<_>>(),
+        vec![(RECORD_TYPE_STEP_BOUNDARY, 0), (RECORD_TYPE_FIRE, src)],
+        "step 41 keeps its boundary and the source's fire alone"
+    );
+    let dir = tempfile::tempdir().unwrap();
+    let bag = dir.path().join("bh_partly_kept_last_step.mcap");
+    ri_bag_labelled(&rec, &bag, ri_free_run_recorder_json(), false);
+    let outcome = bh_replay_stamped(&bag, bh_held_factories, bh_clean_stamp(&rec));
+    assert_eq!(
+        (
+            outcome.trace_divergence.as_ref().map(|d| d.detail.as_str()),
+            bh_violations(&outcome)
+        ),
+        (
+            None,
+            vec![
+                "/bh/relay/out: recorded 7 frame(s), replay produced 6 on '/bh/relay/out'"
+                    .to_string()
+            ]
+        ),
+        "no hold through step 40 is a finding, and only the step 41 frame is missing"
+    );
+    assert!(!outcome.passed);
+    bh_assert_judged(
+        &outcome,
+        "a last step whose trace kept an earlier fire alone",
+    );
+    let again = bh_replay_stamped(&bag, bh_held_factories, bh_clean_stamp(&rec));
+    assert_eq!(
+        serde_json::to_string(&outcome).unwrap(),
+        serde_json::to_string(&again).unwrap(),
+        "two replays of one bag are byte-identical"
+    );
+}
+
+/// A ONE-PROCESS RECORDING THAT LOST THE LATER FIRES OF ITS LAST STEP'S BURST.
+/// The block-held run with the sink stopping on its third frame, through step
+/// 21, at which the relay fires the frame its hold froze (`x` 5) and then the
+/// eleven frames its queue kept (`x` 12 to 22) in one burst. The trace keeps
+/// step 21's boundary, the source's fire and the relay's first fire, and
+/// none of the relay's later fires or the step's reads: the trace ends inside
+/// the burst while every frame of it was recorded. The bag keeps all twelve
+/// frames, stamped 110 ms. A fire
+/// at the relay's own level proves nothing of the burst's later fires, so only
+/// the relay's frames stamped below 110 ms are compared with its fires: the
+/// slot stays counted, the holds before the sink's recorded stop at step 20
+/// are excused, the stop releases it, nothing in the schedule is a finding,
+/// and the replay reproduces every relay frame through step 11 and the first
+/// of the burst. The replay fires the relay once at step 21, as the trace
+/// records, so the one data violation is the burst's rest: recorded 16,
+/// replayed 5. Read with step 21's frames compared, twelve frames against one
+/// fire would leave the slot uncounted, and the hold's onset at step 3 would be
+/// the finding.
+#[test]
+#[serial]
+fn a_last_step_whose_trace_lost_the_rest_of_a_burst_is_judged_below_its_clock() {
+    let mut rec = record_uniform_with_read_log(
+        &bh_yaml("slow_block_sink_node", ""),
+        || bh_factories(Some(3.0)),
+        &[],
+        22,
+    );
+    let mut relay_oracle = vec![1.0, 2.0, 3.0, 4.0, 5.0];
+    relay_oracle.extend((12..=22).map(f64::from));
+    assert_eq!(bh_xs(&rec, BH_RELAY_TOPIC), relay_oracle);
+    let mut fire_steps = vec![0, 1, 2, 11];
+    fire_steps.extend([21; 12]);
+    assert_eq!(bh_fire_steps(&rec, "relay"), fire_steps);
+    assert_eq!(
+        WireHeader::read_from_buf(rec.messages[BH_RELAY_TOPIC].last().unwrap())
+            .map(|h| h.timestamp_ns),
+        Some(110_000_000)
+    );
+    let relay = rec.node_ids.iter().position(|n| n == "relay").unwrap() as u32;
+    let src = rec.node_ids.iter().position(|n| n == "src").unwrap() as u32;
+    let mut relay_fires_kept = 0;
+    rec.trace.retain(|r| {
+        if r.step != 21 || r.record_type == RECORD_TYPE_STEP_BOUNDARY {
+            return true;
+        }
+        if r.record_type != RECORD_TYPE_FIRE {
+            return false;
+        }
+        if r.node_idx != relay {
+            return true;
+        }
+        relay_fires_kept += 1;
+        relay_fires_kept == 1
+    });
+    assert_eq!(
+        rec.trace
+            .iter()
+            .filter(|r| r.step == 21)
+            .map(|r| (r.record_type, r.node_idx))
+            .collect::<Vec<_>>(),
+        vec![
+            (RECORD_TYPE_STEP_BOUNDARY, 0),
+            (RECORD_TYPE_FIRE, src),
+            (RECORD_TYPE_FIRE, relay)
+        ],
+        "step 21 keeps its boundary, the source's fire and the relay's first fire"
+    );
+    let dir = tempfile::tempdir().unwrap();
+    let bag = dir.path().join("bh_lost_burst_last_step.mcap");
+    ri_bag_labelled(&rec, &bag, ri_free_run_recorder_json(), false);
+    let make = || bh_factories(Some(3.0));
+    let outcome = bh_replay_stamped(&bag, make, bh_clean_stamp(&rec));
+    assert_eq!(
+        (
+            outcome.trace_divergence.as_ref().map(|d| d.detail.as_str()),
+            bh_violations(&outcome)
+        ),
+        (
+            None,
+            vec![
+                "/bh/relay/out: recorded 16 frame(s), replay produced 5 on '/bh/relay/out'"
+                    .to_string()
+            ]
+        ),
+        "no hold is a finding, and only the burst's rest is missing"
+    );
+    assert!(!outcome.passed);
+    bh_assert_judged(&outcome, "a last step whose trace lost the rest of a burst");
+    let again = bh_replay_stamped(&bag, make, bh_clean_stamp(&rec));
+    assert_eq!(
+        serde_json::to_string(&outcome).unwrap(),
+        serde_json::to_string(&again).unwrap(),
+        "two replays of one bag are byte-identical"
+    );
+}
+
+/// A `period_ms` source whose topic a NON-trigger `block` input reads:
+/// `reader` (10 ms period, non-trigger `block` input, depth 2) is declared
+/// before `pulse` (5 ms period). Both sit at level 0, and nodes on a `block`
+/// edge tick one at a time in graph order within a level, so the reader
+/// drains the pulse's topic before the pulse decides in the same step. The
+/// hand oracle, from the declared schedules at the reference run's 5 ms step
+/// (step `k` runs at `(k + 1) * 5` ms):
+///
+/// * the pulse fires at every step, `x = k + 1` at step `k`, its frame
+///   carrying sequence `k`: the reader empties the queue before the pulse
+///   decides, so the slot holds at most one frame at a decide and nothing
+///   holds the pulse;
+/// * the reader fires at the 10 ms steps 1, 3, 5, 7 and 9: at step `2j + 1`
+///   it serves the pulse's step `2j` frame (`x = 2j + 1`), not the step
+///   `2j + 1` one, which the pulse publishes after it.
+///
+/// Then the pulse's step 9 fire record is taken out, its frame still
+/// recorded, so the clean stamp still states the bag's frames. The pulse had
+/// room at step 9, since the reader drained the queue before it decided, so
+/// the fire its schedule owed there (at 50 ms) is the finding. The bag records
+/// the reader at the pulse's level, so the slot is unaccounted, the pulse is
+/// judged as if nothing held it, and the recording as it ran still replays
+/// clean.
+#[test]
+#[serial]
+fn a_period_fire_dropped_at_a_step_its_non_trigger_block_reader_drained_first_is_the_finding() {
+    let yaml = "name: ntpgraph\nprefix: nt\nnodes:\n\
+         \x20 - id: reader\n    type: paced_block_reader_node\n    inputs:\n      - name: inp\n        source: pulse/out\n    outputs:\n      - name: out\n        schema: geometry_msgs/Vector3\n\
+         \x20 - id: pulse\n    type: source_node\n    outputs:\n      - name: out\n        schema: geometry_msgs/Vector3\n";
+    let make = || {
+        factories(vec![
+            ("reader", Box::new(PacedBlockReaderNodeEntry::new())),
+            ("pulse", Box::new(SourceNodeEntry::new())),
+        ])
+    };
+    let mut rec = record_uniform_with_read_log(yaml, make, &[], NT_STEPS);
+    assert_eq!(
+        nt_fire_levels(&rec),
+        BTreeMap::from([
+            ("pulse".to_string(), std::collections::BTreeSet::from([0])),
+            ("reader".to_string(), std::collections::BTreeSet::from([0])),
+        ]),
+        "the reader and the pulse both fire at level 0"
+    );
+    assert_eq!(
+        bh_xs(&rec, "/nt/pulse/out"),
+        (1..=10).map(f64::from).collect::<Vec<_>>(),
+        "the pulse fires at every step: nothing holds it"
+    );
+    assert_eq!(bh_fire_steps(&rec, "pulse"), (0..=9).collect::<Vec<_>>());
+    assert_eq!(bh_fire_steps(&rec, "reader"), vec![1, 3, 5, 7, 9]);
+    assert_eq!(
+        bh_xs(&rec, "/nt/reader/out"),
+        vec![1.0, 3.0, 5.0, 7.0, 9.0],
+        "the reader reads before the pulse fires in its step"
+    );
+    assert_eq!(
+        nt_reader_served(&rec),
+        vec![(1, 0), (3, 2), (5, 4), (7, 6), (9, 8)],
+        "at step 2j + 1 the reader serves the pulse's step 2j frame"
+    );
+    let dir = tempfile::tempdir().unwrap();
+    let whole = dir.path().join("ntp_whole.mcap");
+    ri_bag_labelled(&rec, &whole, ri_free_run_recorder_json(), false);
+    let clean = bh_replay_stamped(&whole, make, bh_clean_stamp(&rec));
+    bh_assert_replays(&clean, "the recording as it ran");
+
+    let pulse = rec.node_ids.iter().position(|n| n == "pulse").unwrap() as u32;
+    let at = rec
+        .trace
+        .iter()
+        .position(|r| r.record_type == RECORD_TYPE_FIRE && r.node_idx == pulse && r.step == 9)
+        .expect("the pulse fires at step 9");
+    rec.trace.remove(at);
+    let fed = dir.path().join("ntp_dropped_fire.mcap");
+    ri_bag_labelled(&rec, &fed, ri_free_run_recorder_json(), false);
+    let outcome = bh_replay_stamped(&fed, make, bh_clean_stamp(&rec));
+    assert_eq!(
+        outcome.trace_divergence.as_ref().map(|d| d.detail.as_str()),
+        Some(
+            "fire-schedule divergence: rank 0 \u{2014} fire-schedule divergence: node 'pulse' \
+             step 9 period_ms schedule \u{2014} re-derived 1 fire(s) at [50000000], recorded 0 \
+             fire(s)"
+        )
+    );
+    assert!(!outcome.passed);
+}
+
+/// A relay nothing holds, on a bag that states its drain: its last fire is
+/// taken out, so its last step pops a frame and fires nothing. The finding is
+/// that step, and it carries no caveat.
+#[test]
+#[serial]
+fn an_unheld_relay_on_a_bag_that_states_its_drain_carries_no_caveat() {
+    let steps = 6;
+    let mut rec =
+        record_uniform_with_read_log(source_relay_yaml(), source_relay_factories, &[], steps);
+    let relay = rec.node_ids.iter().position(|n| n == "relay").unwrap() as u32;
+    let last = steps as u64 - 1;
+    let at = rec
+        .trace
+        .iter()
+        .position(|r| r.record_type == RECORD_TYPE_FIRE && r.node_idx == relay && r.step == last)
+        .expect("the relay fires at the last step");
+    rec.trace.remove(at);
+    let dir = tempfile::tempdir().unwrap();
+    let bag = dir.path().join("bh_unheld_dropped_fire.mcap");
+    ri_bag_labelled(&rec, &bag, ri_free_run_recorder_json(), false);
+    let (outcome, _) = ri_replay(
+        &bag,
+        source_relay_factories,
+        replay_engine::ReplayPurpose::Verify,
+    );
+    let outcome = outcome.expect("the replay runs");
+    let divergence = outcome
+        .trace_divergence
+        .as_ref()
+        .expect("the step is a finding");
+    assert_eq!(
+        divergence.detail,
+        "fire-schedule divergence: rank 0 \u{2014} fire-schedule divergence: node 'relay' step 5 \
+         FIFO pop count \u{2014} re-derived 1 fire(s), recorded 0 fire(s)"
+    );
+    assert!(!outcome.passed);
+}
+
+/// A `period_ms` source that the sink's `block` input holds. The hand
+/// oracle: `src` fires at steps 0 to 2 and the sink drains the first frame;
+/// from step 3 the sink's queue holds two frames and `src` is held at its
+/// deadline (20 ms). Each step after a sink fire (11, 21, 31, 41) `src` fires
+/// the first catch-up instant it owes and the re-check holds the rest, so its
+/// counter publishes `x` 1 to 7 and the sink drains 1 to 5. The bag carries
+/// a clean record-health stamp, so the Period rule allows for the hold where
+/// the bag shows the slot full: the step 3 fire the hold deferred is judged
+/// with it, noted once, and the replay reproduces both topics frame for frame.
+/// Two replays are byte-identical.
+#[test]
+#[serial]
+fn a_period_source_a_block_input_in_its_rank_holds_replays_clean() {
+    let yaml = "name: bhperiod\nprefix: bhp\nnodes:\n\
+         \x20 - id: src\n    type: source_node\n    outputs:\n      - name: out\n        schema: geometry_msgs/Vector3\n\
+         \x20 - id: sink\n    type: slow_block_sink_node\n    inputs:\n      - name: inp\n        source: src/out\n    outputs:\n      - name: out\n        schema: geometry_msgs/Vector3\n";
+    let make = || {
+        factories(vec![
+            ("src", Box::new(SourceNodeEntry::new())),
+            ("sink", Box::new(SlowBlockSinkNodeEntry::new())),
+        ])
+    };
+    let rec = record_uniform_with_read_log(yaml, make, &[], BH_STEPS);
+    assert_eq!(
+        bh_xs(&rec, "/bhp/src/out"),
+        vec![1.0, 2.0, 3.0, 4.0, 5.0, 6.0, 7.0]
+    );
+    assert_eq!(bh_xs(&rec, "/bhp/sink/out"), vec![1.0, 2.0, 3.0, 4.0, 5.0]);
+    assert_eq!(bh_fire_steps(&rec, "src"), vec![0, 1, 2, 11, 21, 31, 41]);
+    let dir = tempfile::tempdir().unwrap();
+    let fed = dir.path().join("bh_period.mcap");
+    ri_bag_labelled(&rec, &fed, ri_free_run_recorder_json(), false);
+    let outcome = bh_replay_stamped(&fed, make, bh_clean_stamp(&rec));
+    bh_assert_period_held_replays(&outcome, "a held period source");
+    let again = bh_replay_stamped(&fed, make, bh_clean_stamp(&rec));
+    assert_eq!(
+        serde_json::to_string(&outcome).unwrap(),
+        serde_json::to_string(&again).unwrap(),
+        "two replays of one bag are byte-identical"
+    );
+}
+
+/// A `period_ms` source held by the middle node of a `block` chain: `src` (5
+/// ms) -> `relay` (its trigger input `block`, depth 4) -> `sink` (`block`,
+/// depth 2, `throttle_ms = 50`). The sink holds the relay, and the relay's
+/// full queue holds `src`. The hand oracle: steps 0 to 2 pass one frame down
+/// the chain; `src` fills the
+/// relay's queue at steps 3 to 6 and is held from step 7; each step after a
+/// sink fire (11, 21, 31, 41) the relay fires the next frame it counted, and
+/// the step after that `src` fires one owed instant into the room it freed.
+/// No frame is lost: `src` publishes `x` 1 to 11, the relay 1 to 7, the sink
+/// 1 to 5. The bag carries a clean record-health stamp, so both rules allow
+/// for the holds where the bag shows a slot full: the step 7 fire the relay's
+/// full queue deferred is judged with the hold, noted once, and the replay
+/// reproduces the three topics frame for frame. Two replays are
+/// byte-identical.
+#[test]
+#[serial]
+fn a_period_source_the_middle_of_a_block_chain_holds_replays_clean() {
+    let yaml = "name: bhpchain\nprefix: bhq\nnodes:\n\
+         \x20 - id: src\n    type: source_node\n    outputs:\n      - name: out\n        schema: geometry_msgs/Vector3\n\
+         \x20 - id: relay\n    type: block_relay_node\n    inputs:\n      - name: inp\n        source: src/out\n    outputs:\n      - name: out\n        schema: geometry_msgs/Vector3\n\
+         \x20 - id: sink\n    type: slow_block_sink_node\n    inputs:\n      - name: inp\n        source: relay/out\n    outputs:\n      - name: out\n        schema: geometry_msgs/Vector3\n";
+    let make = || {
+        factories(vec![
+            ("src", Box::new(SourceNodeEntry::new())),
+            ("relay", Box::new(BlockRelayNodeEntry::new())),
+            ("sink", Box::new(SlowBlockSinkNodeEntry::new())),
+        ])
+    };
+    let rec = record_uniform_with_read_log(yaml, make, &[], BH_STEPS);
+    assert_eq!(
+        bh_xs(&rec, "/bhq/src/out"),
+        (1..=11).map(f64::from).collect::<Vec<_>>()
+    );
+    assert_eq!(
+        bh_xs(&rec, "/bhq/relay/out"),
+        (1..=7).map(f64::from).collect::<Vec<_>>()
+    );
+    assert_eq!(bh_xs(&rec, "/bhq/sink/out"), vec![1.0, 2.0, 3.0, 4.0, 5.0]);
+    assert_eq!(
+        bh_fire_steps(&rec, "src"),
+        vec![0, 1, 2, 3, 4, 5, 6, 12, 22, 32, 42]
+    );
+    assert_eq!(bh_fire_steps(&rec, "relay"), vec![0, 1, 2, 11, 21, 31, 41]);
+    let dir = tempfile::tempdir().unwrap();
+    let fed = dir.path().join("bh_period_chain.mcap");
+    ri_bag_labelled(&rec, &fed, ri_free_run_recorder_json(), false);
+    let outcome = bh_replay_stamped(&fed, make, bh_clean_stamp(&rec));
+    bh_assert_period_held_replays(&outcome, "a period source held by a block chain");
+    let again = bh_replay_stamped(&fed, make, bh_clean_stamp(&rec));
+    assert_eq!(
+        serde_json::to_string(&outcome).unwrap(),
+        serde_json::to_string(&again).unwrap(),
+        "two replays of one bag are byte-identical"
+    );
+}
+
+/// A per-set Sync node that a `block` input in its own rank holds: `a_src`
+/// and `b_src` (5 ms) feed `fusion` (`sync_window_ms = 50`), whose output the
+/// sink reads (`block`, depth 2, `throttle_ms = 50`). The hand oracle: both
+/// sources fire at every step and stamp their frames with the step's clock,
+/// so `fusion` has an aligned set at every step. Steps 0 to 2 fire it and the
+/// sink drains the first frame; from step 3 the sink's queue holds two frames,
+/// so `fusion` is held with its set left unfired. Each step after a sink fire
+/// (11, 21, 31, 41) `fusion` fires one set and the re-check holds the rest, so
+/// it publishes `x` 1 to 7 (its fire count) and the sink drains 1 to 5.
+///
+/// Under both a neutral `--resim all` and `--verify` the re-derivation judges
+/// the node with the hold allowed for: no fire-schedule divergence, no read-log
+/// divergence, `passed == true`, and the one `hold_allowed_for` note of code
+/// `sync_block_held`. The replay reproduces the post-fire refill pops and every
+/// topic's frames as recorded, and two replays are byte-identical.
+#[test]
+#[serial]
+fn a_held_sync_node_is_judged_with_the_hold_allowed_for_under_a_neutral_resim() {
+    let yaml = "name: bhsync\nprefix: bhs\nnodes:\n\
+         \x20 - id: a_src\n    type: source_node\n    outputs:\n      - name: out\n        schema: geometry_msgs/Vector3\n\
+         \x20 - id: b_src\n    type: source_node\n    outputs:\n      - name: out\n        schema: geometry_msgs/Vector3\n\
+         \x20 - id: fusion\n    type: fusion\n    inputs:\n      - name: a\n        source: a_src/out\n      - name: b\n        source: b_src/out\n    outputs:\n      - name: out\n        schema: geometry_msgs/Vector3\n\
+         \x20 - id: sink\n    type: slow_block_sink_node\n    inputs:\n      - name: inp\n        source: fusion/out\n    outputs:\n      - name: out\n        schema: geometry_msgs/Vector3\n";
+    let make = || {
+        factories(vec![
+            ("a_src", Box::new(SourceNodeEntry::new())),
+            ("b_src", Box::new(SourceNodeEntry::new())),
+            ("fusion", Box::new(FusionNodeEntry::new())),
+            ("sink", Box::new(SlowBlockSinkNodeEntry::new())),
+        ])
+    };
+    let rec = record_uniform_with_read_log(yaml, make, &[], BH_STEPS);
+    let every_step: Vec<f64> = (1..=BH_STEPS as u32).map(f64::from).collect();
+    assert_eq!(bh_xs(&rec, "/bhs/a_src/out"), every_step);
+    assert_eq!(bh_xs(&rec, "/bhs/b_src/out"), every_step);
+    assert_eq!(
+        bh_xs(&rec, "/bhs/fusion/out"),
+        (1..=7).map(f64::from).collect::<Vec<_>>()
+    );
+    assert_eq!(bh_xs(&rec, "/bhs/sink/out"), vec![1.0, 2.0, 3.0, 4.0, 5.0]);
+    assert_eq!(bh_fire_steps(&rec, "fusion"), vec![0, 1, 2, 11, 21, 31, 41]);
+    assert_eq!(bh_fire_steps(&rec, "sink"), vec![0, 10, 20, 30, 40]);
+    let dir = tempfile::tempdir().unwrap();
+    let bag = dir.path().join("bh_sync.mcap");
+    ri_bag_labelled(&rec, &bag, ri_free_run_recorder_json(), false);
+    for (purpose, label) in [
+        (replay_engine::ReplayPurpose::Resim, "neutral resim"),
+        (replay_engine::ReplayPurpose::Verify, "verify"),
+    ] {
+        let run = || {
+            ri_replay_stamped(
+                &bag,
+                make,
+                purpose,
+                None,
+                None,
+                None,
+                bh_clean_stamp(&rec),
+                None,
+            )
+            .0
+            .expect("the held sync replay runs")
+        };
+        let outcome = run();
+        assert_eq!(bh_violations(&outcome), Vec::<String>::new(), "{label}");
+        assert!(
+            outcome.read_log_divergence.is_none(),
+            "{label}: {:?}",
+            outcome.read_log_divergence
+        );
+        assert_clean_verdict(&outcome, label);
+        assert_eq!(
+            (outcome.topics_checked, outcome.topics_passed),
+            (4, 4),
+            "{label}: every topic's frames, the sink's delivered ones included, are compared and reproduced"
+        );
+        assert_eq!(
+            rederivation_note_rows(&outcome),
+            vec![(
+                "hold_allowed_for".to_string(),
+                "fusion".to_string(),
+                Some("sync_block_held".to_string())
+            )],
+            "{label}"
+        );
+        assert_eq!(
+            outcome.rederivation_notes[0].detail,
+            "node 'fusion' sync alignment: judged with a hold allowed for, since a block input in its \
+             own rank reads a topic the node produces and its pre-fire check can hold an aligned \
+             set's fire with no record in the bag; at a step where the bag shows the slot full an \
+             aligned set left unfired is not convicted, unless every slot that held it there shows a \
+             release with no record before its consumer next reads it, and every other step and every \
+             set the node fired is still judged (report-only; the allowance can only drop a finding, \
+             never invent one)",
+            "{label}"
+        );
+        assert_eq!(
+            serde_json::to_string(&outcome).unwrap(),
+            serde_json::to_string(&run()).unwrap(),
+            "{label}: two replays of one bag are byte-identical"
+        );
+    }
+}
+
+/// A held per-set `Sync` node whose output reads its heads (`SumFusionNode`:
+/// `out.x = a.x + b.x`). Hand-counted oracle over 45 steps (5 ms, default
+/// `drop_oldest` depth 10 on `fusion.a` / `fusion.b`, `block` depth 2 +
+/// `throttle_ms = 50` on `sink.inp`):
+/// - steps 0, 1, 2 fire on seqs 0, 1, 2 (`x` = 1, 2, 3) -> `out.x` = 2, 4, 6;
+/// - step 3 pops seq 3 (`x` = 4) into heads and is held;
+/// - step 11 fires on seq 3 (`out.x` = 8), post-fire refill pops seq 4 (`x` = 5);
+/// - step 21 pushes seq 21 (`x` = 22) leaving seqs 12..21 in the depth-10 queue,
+///   fires on seq 4 (`out.x` = 10), post-fire refill pops seq 12 (`x` = 13);
+/// - step 31 fires on seq 12 (`out.x` = 26), post-fire refill pops seq 22 (`x` = 23);
+/// - step 41 fires on seq 22 (`out.x` = 46), post-fire refill pops seq 32 (`x` = 33).
+/// Without the post-fire refill at step 21, step 22 would evict seq 12 and
+/// diverge from step 31 onward (`28.0`, `48.0`). Both neutral `--resim all`
+/// and `--verify` reproduce every frame and read cleanly, byte-identical twice.
+#[test]
+#[serial]
+fn a_held_sum_fusion_node_replays_its_heads_frame_for_frame() {
+    let yaml = "name: bhsumsync\nprefix: bhss\nnodes:\n\
+         \x20 - id: a_src\n    type: source_node\n    outputs:\n      - name: out\n        schema: geometry_msgs/Vector3\n\
+         \x20 - id: b_src\n    type: source_node\n    outputs:\n      - name: out\n        schema: geometry_msgs/Vector3\n\
+         \x20 - id: fusion\n    type: sum_fusion\n    inputs:\n      - name: a\n        source: a_src/out\n      - name: b\n        source: b_src/out\n    outputs:\n      - name: out\n        schema: geometry_msgs/Vector3\n\
+         \x20 - id: sink\n    type: slow_block_sink_node\n    inputs:\n      - name: inp\n        source: fusion/out\n    outputs:\n      - name: out\n        schema: geometry_msgs/Vector3\n";
+    let make = || {
+        factories(vec![
+            ("a_src", Box::new(SourceNodeEntry::new())),
+            ("b_src", Box::new(SourceNodeEntry::new())),
+            ("fusion", Box::new(SumFusionNodeEntry::new())),
+            ("sink", Box::new(SlowBlockSinkNodeEntry::new())),
+        ])
+    };
+    let rec = record_uniform_with_read_log(yaml, make, &[], BH_STEPS);
+    let every_step: Vec<f64> = (1..=BH_STEPS as u32).map(f64::from).collect();
+    assert_eq!(bh_xs(&rec, "/bhss/a_src/out"), every_step);
+    assert_eq!(bh_xs(&rec, "/bhss/b_src/out"), every_step);
+    assert_eq!(
+        bh_xs(&rec, "/bhss/fusion/out"),
+        vec![2.0, 4.0, 6.0, 8.0, 10.0, 26.0, 46.0]
+    );
+    assert_eq!(
+        bh_xs(&rec, "/bhss/sink/out"),
+        vec![2.0, 4.0, 6.0, 8.0, 10.0]
+    );
+    assert_eq!(bh_fire_steps(&rec, "fusion"), vec![0, 1, 2, 11, 21, 31, 41]);
+    assert_eq!(bh_fire_steps(&rec, "sink"), vec![0, 10, 20, 30, 40]);
+
+    let dir = tempfile::tempdir().unwrap();
+    let bag = dir.path().join("bh_sum_sync.mcap");
+    ri_bag_labelled(&rec, &bag, ri_free_run_recorder_json(), false);
+    for (purpose, label) in [
+        (replay_engine::ReplayPurpose::Resim, "neutral resim"),
+        (replay_engine::ReplayPurpose::Verify, "verify"),
+    ] {
+        let run = || {
+            ri_replay_stamped(
+                &bag,
+                make,
+                purpose,
+                None,
+                None,
+                None,
+                bh_clean_stamp(&rec),
+                None,
+            )
+            .0
+            .expect("the held sum_fusion replay runs")
+        };
+        let outcome = run();
+        assert_eq!(bh_violations(&outcome), Vec::<String>::new(), "{label}");
+        assert!(
+            outcome.read_log_divergence.is_none(),
+            "{label}: {:?}",
+            outcome.read_log_divergence
+        );
+        assert_clean_verdict(&outcome, label);
+        assert_eq!(
+            (outcome.topics_checked, outcome.topics_passed),
+            (4, 4),
+            "{label}"
+        );
+        assert_eq!(
+            rederivation_note_rows(&outcome),
+            vec![(
+                "hold_allowed_for".to_string(),
+                "fusion".to_string(),
+                Some("sync_block_held".to_string())
+            )],
+            "{label}"
+        );
+        assert_eq!(
+            serde_json::to_string(&outcome).unwrap(),
+            serde_json::to_string(&run()).unwrap(),
+            "{label}: two replays of one bag are byte-identical"
+        );
+    }
+}
+
+/// Control: an unheld per-set `Sync` node (`SumFusionNode` with no `block`
+/// consumer) replays cleanly under both neutral `--resim all` and `--verify`
+/// with no `sync_block_held` note, a clean read log, and byte-identical runs.
+#[test]
+#[serial]
+fn an_unheld_sync_node_replays_clean_without_a_hold_note() {
+    let yaml = "name: bhunheldsync\nprefix: bhsu\nnodes:\n\
+         \x20 - id: a_src\n    type: source_node\n    outputs:\n      - name: out\n        schema: geometry_msgs/Vector3\n\
+         \x20 - id: b_src\n    type: source_node\n    outputs:\n      - name: out\n        schema: geometry_msgs/Vector3\n\
+         \x20 - id: fusion\n    type: sum_fusion\n    inputs:\n      - name: a\n        source: a_src/out\n      - name: b\n        source: b_src/out\n    outputs:\n      - name: out\n        schema: geometry_msgs/Vector3\n";
+    let make = || {
+        factories(vec![
+            ("a_src", Box::new(SourceNodeEntry::new())),
+            ("b_src", Box::new(SourceNodeEntry::new())),
+            ("fusion", Box::new(SumFusionNodeEntry::new())),
+        ])
+    };
+    let rec = record_uniform_with_read_log(yaml, make, &[], BH_STEPS);
+    let every_step: Vec<f64> = (1..=BH_STEPS as u32).map(f64::from).collect();
+    let doubled: Vec<f64> = (1..=BH_STEPS as u32).map(|k| f64::from(k * 2)).collect();
+    assert_eq!(bh_xs(&rec, "/bhsu/a_src/out"), every_step);
+    assert_eq!(bh_xs(&rec, "/bhsu/b_src/out"), every_step);
+    assert_eq!(bh_xs(&rec, "/bhsu/fusion/out"), doubled);
+    assert_eq!(
+        bh_fire_steps(&rec, "fusion"),
+        (0..BH_STEPS as u64).collect::<Vec<_>>()
+    );
+
+    let dir = tempfile::tempdir().unwrap();
+    let bag = dir.path().join("bh_unheld_sync.mcap");
+    ri_bag_labelled(&rec, &bag, ri_free_run_recorder_json(), false);
+    for (purpose, label) in [
+        (replay_engine::ReplayPurpose::Resim, "neutral resim"),
+        (replay_engine::ReplayPurpose::Verify, "verify"),
+    ] {
+        let run = || {
+            ri_replay_stamped(
+                &bag,
+                make,
+                purpose,
+                None,
+                None,
+                None,
+                bh_clean_stamp(&rec),
+                None,
+            )
+            .0
+            .expect("the unheld sync replay runs")
+        };
+        let outcome = run();
+        assert_eq!(bh_violations(&outcome), Vec::<String>::new(), "{label}");
+        assert!(
+            outcome.read_log_divergence.is_none(),
+            "{label}: {:?}",
+            outcome.read_log_divergence
+        );
+        assert_clean_verdict(&outcome, label);
+        assert_eq!(
+            (outcome.topics_checked, outcome.topics_passed),
+            (3, 3),
+            "{label}"
+        );
+        assert_eq!(
+            rederivation_note_rows(&outcome),
+            Vec::<(String, String, Option<String>)>::new(),
+            "{label}: unheld Sync node must carry no hold note"
+        );
+        assert_eq!(
+            serde_json::to_string(&outcome).unwrap(),
+            serde_json::to_string(&run()).unwrap(),
+            "{label}: two replays of one bag are byte-identical"
+        );
+    }
+}
+
+/// Per-set `Sync` node whose non-trigger context input is declared before its
+/// depth-1 trigger inputs (`ctx`, `a`, `b`): while `ctx` is empty, a scheduled
+/// tick stops at `ctx` before reading `a` or `b`, leaving both heads unread in
+/// their frozen slots.
+#[cerulion_node(sync_window_ms = 50)]
+#[derive(Default)]
+struct LateContextSumFusionNode {
+    #[input]
+    ctx: Vector3,
+    #[input(trigger, depth = 1)]
+    a: Vector3,
+    #[input(trigger, depth = 1)]
+    b: Vector3,
+    #[output]
+    out: Vector3,
+}
+
+#[cerulion_node_impl]
+impl LateContextSumFusionNode {
+    fn tick(&mut self) -> Result<(), NodeError> {
+        self.out.x = self.ctx.x * 1000.0 + self.a.x + self.b.x;
+        Ok(())
+    }
+}
+
+/// Depth-1 `block` consumer throttled to 50 ms (one drain per 10 steps at 5 ms).
+#[cerulion_node(throttle_ms = 50)]
+#[derive(Default)]
+struct SlowBlockDepth1SinkNode {
+    #[input(trigger, backpressure = block, depth = 1)]
+    inp: Vector3,
+    #[output]
+    out: Vector3,
+}
+
+#[cerulion_node_impl]
+impl SlowBlockDepth1SinkNode {
+    fn tick(&mut self) -> Result<(), NodeError> {
+        self.out.x = self.inp.x;
+        Ok(())
+    }
+}
+
+/// Regression: a held per-set `Sync` node whose non-trigger context input
+/// arrives one step late (`ctx` absent at step 0, arrives at step 1) with
+/// depth-1 `drop_oldest` trigger queues and a depth-1 `block` sink.
+/// Hand-counted oracle over 25 steps (5 ms):
+/// - step 0: sources publish `1.0`; `fusion` freezes pair `(1.0, 1.0)` and
+///   returns early on empty `ctx` (publishes nothing; heads stay unread);
+/// - step 1: sources publish `2.0`, `ctx` publishes `9.0`; `fusion` serves the
+///   re-offered `(1.0, 1.0)` -> `9002.0`, fills depth-1 `sink`, and live
+///   refills `(2.0, 2.0)` before the `block` check holds the burst; then `sink`
+///   drains `9002.0` at level 2 and starts its 50 ms throttle window;
+/// - step 2: sources publish `3.0` into the depth-1 queues; `fusion` serves the
+///   frozen `(2.0, 2.0)` -> `9004.0`, fills `sink`, and live refills
+///   `(3.0, 3.0)` (without step 1's trailing refill, step 2 would evict
+///   `(2.0, 2.0)` and emit `9006.0` instead of `9004.0`);
+/// - step 11: `sink` drains `9004.0`;
+/// - step 12: sources publish `13.0`; `fusion` serves `(3.0, 3.0)` -> `9006.0`,
+///   refills `(13.0, 13.0)`;
+/// - step 21: `sink` drains `9006.0`;
+/// - step 22: sources publish `23.0`; `fusion` serves `(13.0, 13.0)` ->
+///   `9026.0`, refills `(23.0, 23.0)`.
+/// Both neutral `--resim all` and `--verify` reproduce every frame and read
+/// cleanly, byte-identical over two runs.
+#[test]
+#[serial]
+fn a_held_sync_node_with_late_context_replays_its_refilled_heads_clean() {
+    const STEPS: usize = 25;
+    const CTX_TOPIC: &str = "/bhsc/ctx";
+    let yaml = "name: bhsynclatectx\nprefix: bhsc\nnodes:\n\
+         \x20 - id: a_src\n    type: source_node\n    outputs:\n      - name: out\n        schema: geometry_msgs/Vector3\n\
+         \x20 - id: b_src\n    type: source_node\n    outputs:\n      - name: out\n        schema: geometry_msgs/Vector3\n\
+         \x20 - id: fusion\n    type: late_context_sum_fusion_node\n    inputs:\n      - name: ctx\n        source: /bhsc/ctx\n      - name: a\n        source: a_src/out\n      - name: b\n        source: b_src/out\n    outputs:\n      - name: out\n        schema: geometry_msgs/Vector3\n\
+         \x20 - id: sink\n    type: slow_block_depth1_sink_node\n    inputs:\n      - name: inp\n        source: fusion/out\n    outputs:\n      - name: out\n        schema: geometry_msgs/Vector3\n";
+    let make = || {
+        factories(vec![
+            ("a_src", Box::new(SourceNodeEntry::new())),
+            ("b_src", Box::new(SourceNodeEntry::new())),
+            ("fusion", Box::new(LateContextSumFusionNodeEntry::new())),
+            ("sink", Box::new(SlowBlockDepth1SinkNodeEntry::new())),
+        ])
+    };
+    let ctx_drive = ExternalDrive {
+        topic: CTX_TOPIC.to_string(),
+        per_step: (0..STEPS)
+            .map(|k| if k == 1 { vec![9.0] } else { vec![] })
+            .collect(),
+    };
+    let rec = record_uniform_with_read_log(yaml, make, &[ctx_drive], STEPS);
+    let every_step: Vec<f64> = (1..=STEPS as u32).map(f64::from).collect();
+    assert_eq!(bh_xs(&rec, "/bhsc/a_src/out"), every_step);
+    assert_eq!(bh_xs(&rec, "/bhsc/b_src/out"), every_step);
+    assert_eq!(
+        bh_xs(&rec, "/bhsc/fusion/out"),
+        vec![9002.0, 9004.0, 9006.0, 9026.0]
+    );
+    assert_eq!(bh_xs(&rec, "/bhsc/sink/out"), vec![9002.0, 9004.0, 9006.0]);
+    assert_eq!(bh_fire_steps(&rec, "fusion"), vec![0, 1, 2, 12, 22]);
+    assert_eq!(bh_fire_steps(&rec, "sink"), vec![1, 11, 21]);
+
+    let dir = tempfile::tempdir().unwrap();
+    let bag = dir.path().join("bh_sync_late_ctx.mcap");
+    ri_bag_labelled(&rec, &bag, ri_free_run_recorder_json(), false);
+    for (purpose, label) in [
+        (replay_engine::ReplayPurpose::Resim, "neutral resim"),
+        (replay_engine::ReplayPurpose::Verify, "verify"),
+    ] {
+        let run = || {
+            ri_replay_stamped(
+                &bag,
+                make,
+                purpose,
+                None,
+                None,
+                None,
+                bh_clean_stamp(&rec),
+                None,
+            )
+            .0
+            .expect("the late-context held sync replay runs")
+        };
+        let outcome = run();
+        assert_eq!(bh_violations(&outcome), Vec::<String>::new(), "{label}");
+        assert!(
+            outcome.read_log_divergence.is_none(),
+            "{label}: {:?}",
+            outcome.read_log_divergence
+        );
+        assert_clean_verdict(&outcome, label);
+        assert_eq!(
+            (outcome.topics_checked, outcome.topics_passed),
+            (4, 4),
+            "{label}"
+        );
+        assert_eq!(
+            rederivation_note_rows(&outcome),
+            vec![("carried_heads".to_string(), "fusion".to_string(), None)],
+            "{label}"
+        );
+        assert_eq!(
+            serde_json::to_string(&outcome).unwrap(),
+            serde_json::to_string(&run()).unwrap(),
+            "{label}: two replays of one bag are byte-identical"
+        );
+    }
+}
+
+/// Assert a held `period_ms` source replays clean: no data violation, no
+/// read-log divergence, a clean verdict, and one note, the `hold_allowed_for`
+/// of `src` with code `period_block_held`, and no stand-down.
+fn bh_assert_period_held_replays(outcome: &ReplayOutcome, label: &str) {
+    assert_eq!(bh_violations(outcome), Vec::<String>::new(), "{label}");
+    assert!(
+        outcome.read_log_divergence.is_none(),
+        "{label}: {:?}",
+        outcome.read_log_divergence
+    );
+    assert_clean_verdict(outcome, label);
+    assert_eq!(
+        rederivation_note_rows(outcome),
+        vec![(
+            "hold_allowed_for".to_string(),
+            "src".to_string(),
+            Some("period_block_held".to_string())
+        )],
+        "{label}"
+    );
+    assert_eq!(
+        outcome.rederivation_notes[0].detail,
+        "node 'src' period_ms schedule: judged with a hold allowed for, since a block input in \
+         its own rank reads a topic the node produces and its pre-fire check can hold the period \
+         fires a step owed with no record in the bag; at a step where the bag shows the slot full \
+         the node is judged on the first fires it owed, unless every slot that held it there \
+         shows a release with no record before its consumer next reads it, and the rest of its \
+         schedule is still judged (report-only; the allowance can only drop a finding, never \
+         invent one)",
+        "{label}"
+    );
+}
+
+// ===========================================================================
+// Single-frame takes: a native node that reads only through
+// `CerulionSubscriber::try_receive_one` and its owned twin, the read path of
+// an rmw `take`, recorded at trace format 13 and fed by recorded identity.
+// ===========================================================================
+//
+// The writer of the topic is an EXTERNAL publisher, the shape a `ros2:` talker
+// of a mixed graph has: a resim never re-executes it (`ros2_entries_skipped`)
+// and its frames reach the native taker from the bag. The ORACLE is the
+// stimulus itself, stated by hand: frame `n` of the talker carries
+// `x = 7000 + n` and wire sequence `n`, and each fire of the taker takes once
+// through the callback path and once through the owned path, so it takes
+// every frame in the step it was published. Each take logs `(tag, x, wire
+// sequence, payload hash)` through `ri_log`.
+
+const TK_TOPIC: &str = "/rt/chatter";
+const TK_TAG: f64 = 7.0;
+const TK_STEPS: usize = 30;
+
+/// The talker's frames at step `step`: 1, 2 and 0 by `step` mod 3, so a step
+/// holds one take that finds a frame and one that finds none, two that find
+/// frames, or two that find none.
+fn tk_frames_at(step: usize) -> usize {
+    [1, 2, 0][step % 3]
+}
+
+/// The talker: frame `n`, in publish order, carries `x = 7000 + n`.
+fn tk_drive() -> ExternalDrive {
+    let mut n = 0.0;
+    ExternalDrive {
+        topic: TK_TOPIC.to_string(),
+        per_step: (0..TK_STEPS)
+            .map(|k| {
+                (0..tk_frames_at(k))
+                    .map(|_| {
+                        let x = 7000.0 + n;
+                        n += 1.0;
+                        x
+                    })
+                    .collect()
+            })
+            .collect(),
+    }
+}
+
+/// The payload hash a take logs: FNV-1a over the frame's payload, shifted to
+/// 52 bits so the `f64` holds it exactly.
+fn tk_hash(payload: &[u8]) -> f64 {
+    (cerulion_core::wire::fnv1a_hash(payload) >> 12) as f64
+}
+
+/// The reads the taker makes, by hand: every frame the talker publishes, in
+/// order, frame `n` as `(7000 + n, n, hash of the 24 payload bytes of
+/// Vector3 { x: 7000 + n, y: 0, z: 0 })`.
+fn tk_oracle() -> Vec<RiRead> {
+    let frames: usize = (0..TK_STEPS).map(tk_frames_at).sum();
+    (0..frames)
+        .map(|n| {
+            let x = 7000.0 + n as f64;
+            let mut payload = x.to_le_bytes().to_vec();
+            payload.extend_from_slice(&[0u8; 16]);
+            (
+                TK_TAG.to_bits(),
+                x.to_bits(),
+                (n as f64).to_bits(),
+                tk_hash(&payload).to_bits(),
+            )
+        })
+        .collect()
+}
+
+/// A native `period_ms = 5` node written by hand that reads `inp` only through
+/// takes: one callback take, then one owned take, at each fire. `skip_fire`
+/// names a fire, from 0, that makes neither take: the dropped-take mutant.
+struct TakeSinkEntry {
+    context: Option<cerulion_core::NodeContext>,
+    fires: u64,
+    skip_fire: Option<u64>,
+}
+
+impl TakeSinkEntry {
+    fn new(skip_fire: Option<u64>) -> Self {
+        Self {
+            context: None,
+            fires: 0,
+            skip_fire,
+        }
+    }
+}
+
+impl NodeEntry for TakeSinkEntry {
+    fn info(&self) -> cerulion_core::TransportResult<cerulion_core::NodeInfo> {
+        use cerulion_core::graph::node::{BackpressurePolicy, InputConsume, InputMeta};
+        Ok(cerulion_core::NodeInfo::with_meta(
+            vec![InputMeta {
+                name: "inp".to_string(),
+                schema_hash: <Vector3 as cerulion_core::ShmMessage>::SCHEMA_HASH,
+                trigger: false,
+                depth: 4,
+                backpressure: BackpressurePolicy::DropOldest,
+                expect_within_ms: None,
+                accumulate: false,
+                consume: InputConsume::Latest,
+            }],
+            vec![],
+        )
+        .with_policy(cerulion_core::MacroPolicy::Period { period_ms: 5 }))
+    }
+
+    fn init(&mut self, context: cerulion_core::NodeContext) -> cerulion_core::TransportResult<()> {
+        self.context = Some(context);
+        Ok(())
+    }
+
+    fn tick(&mut self) -> cerulion_core::TransportResult<()> {
+        let fire = self.fires;
+        self.fires += 1;
+        if self.skip_fire == Some(fire) {
+            return Ok(());
+        }
+        let ctx = self.context.as_ref().expect("init ran");
+        let cerulion_core::AnySubscriber::Ipc(sub) = ctx.subscriber("inp").expect("inp is wired");
+        let log = |seq: u32, payload: &[u8]| {
+            let x = f64::from_le_bytes(payload[0..8].try_into().unwrap());
+            ri_log(TK_TAG, x, f64::from(seq), tk_hash(payload));
+        };
+        sub.try_receive_one(|m| log(m.header().sequence, m.payload()))?;
+        if let Some(owned) = sub.try_receive_one_owned()? {
+            let header = owned.wire_header().expect("a taken frame has a header");
+            log(header.sequence, &owned.payload()[WireHeader::SIZE..]);
+        }
+        Ok(())
+    }
+}
+
+fn tk_yaml() -> &'static str {
+    "name: tk\nprefix: tk\nnodes:\n\
+     \x20 - id: taker\n    type: take_sink\n    inputs:\n      - name: inp\n        source: /rt/chatter\n"
+}
+
+fn tk_factories(skip_fire: Option<u64>) -> IndexMap<String, Box<dyn NodeEntry>> {
+    factories(vec![("taker", Box::new(TakeSinkEntry::new(skip_fire)))])
+}
+
+/// The taker's live run, recorded with its read log.
+fn tk_live() -> RiLive {
+    ri_take();
+    let rec = record_reference_impl(
+        tk_yaml(),
+        || tk_factories(None),
+        &[tk_drive()],
+        &[DELTA_MS; TK_STEPS],
+        16,
+        true,
+    );
+    RiLive {
+        rec,
+        reads: ri_take(),
+    }
+}
+
+/// The taker's reads in `rec` as `(step, kind, served sequence, popped,
+/// role)`, one per read (a folded record expanded by its run count),
+/// producer annotations left out.
+fn tk_take_records(rec: &Recording) -> Vec<(u64, u16, u64, u32, ReadSiteRole)> {
+    let taker = rec.node_ids.iter().position(|n| n == "taker").unwrap() as u32;
+    rec.trace
+        .iter()
+        .filter(|r| r.record_type == RECORD_TYPE_READ_OUTCOME && r.node_idx == taker)
+        .filter(|r| is_read_record(r))
+        .flat_map(|r| {
+            let (_, kind) = unpack_read_outcome_meta(r.global_level);
+            let read = (
+                r.step,
+                kind,
+                r.fire_time_ns,
+                unpack_read_outcome_popped(r.duration_ns),
+                read_site_role(r.global_level),
+            );
+            let runs = cerulion_core::trace_ring::unpack_read_outcome_run(r.duration_ns).max(1);
+            std::iter::repeat_n(read, runs as usize)
+        })
+        .collect()
+}
+
+/// Write `rec` as a single-rank free-run bag under `recorder_json`. The
+/// talker is the topic's one writer, so the bag labels no frame, as a recorder
+/// writes a single-writer topic; `x` is the frame's own stamp, not a writer.
+fn tk_bag(rec: &Recording, path: &std::path::Path, recorder_json: Vec<u8>) {
+    ri_bag_labelled(rec, path, recorder_json, false);
+}
+
+/// Replay `bag` under `purpose`, the recorded graph's `ros2:` entries
+/// `ros2_entries_skipped` lifted out of it as the preflight lifts them.
+fn tk_replay(
+    bag: &std::path::Path,
+    skip_fire: Option<u64>,
+    purpose: replay_engine::ReplayPurpose,
+    ros2_entries_skipped: &[&str],
+) -> (Result<ReplayOutcome, ReplayError>, Vec<RiRead>) {
+    ri_take();
+    let (config, trace, node_ids, recorded_messages, env_json, recorder) = load_inputs(bag);
+    let clock = Arc::new(VirtualClock::new());
+    let transport = cerulion_core::transport::TransportManager::init_for_test(
+        cerulion_core::transport::TransportConfig {
+            node_name: "cerulion_tk_replay".into(),
+            clock: clock.clone(),
+            subscriber_buffer_size: 16,
+            network: None,
+        },
+        cerulion_core::testing::iceoryx_test_config(),
+    )
+    .expect("isolated replay transport");
+    let inputs = ReplayInputs {
+        ros2_entries_skipped: ros2_entries_skipped.iter().map(|s| s.to_string()).collect(),
+        config,
+        trace,
+        node_ids,
+        recorded_messages,
+        env_json,
+        recorder,
+        record_health: RecordHealthReport::Absent,
+        duration_bound_ns: None,
+        feed_index_budget: None,
+        verifier_record_budget: None,
+        report_path: None,
+        fire_tap: None,
+        tolerance: None,
+        strict_state: false,
+        allow_param_change: false,
+        record_out: None,
+        purpose,
+    };
+    let outcome = replay_engine::run_engine(
+        inputs,
+        ReplayNodes::Injected {
+            transport,
+            clock,
+            factories: tk_factories(skip_fire),
+        },
+    );
+    (outcome, ri_take())
+}
+
+/// The live run takes every frame the talker published, in order, and its
+/// format 13 read log records every take: `Taken` (popped 1) for each frame
+/// and `NoFrame` (popped 0) for each take that found the queue empty, all
+/// under the `Body` role.
+///
+/// Hand oracle, per three steps: step 0 mod 3 takes one frame and finds one
+/// empty queue, step 1 takes two frames, step 2 finds two empty queues, so 30
+/// steps hold 30 `Taken` and 30 `NoFrame` records.
+#[test]
+#[serial]
+fn a_take_is_a_recorded_read_in_a_format_13_recording() {
+    let live = tk_live();
+    assert_eq!(live.reads, tk_oracle(), "the live takes are the stimulus");
+    let records = tk_take_records(&live.rec);
+    let served: Vec<_> = records
+        .iter()
+        .filter(|r| r.1 == READ_OUTCOME_TAKEN)
+        .collect();
+    let empty: Vec<_> = records
+        .iter()
+        .filter(|r| r.1 == READ_OUTCOME_NONE)
+        .collect();
+    assert_eq!(served.len(), 30);
+    assert_eq!(empty.len(), 30);
+    assert_eq!(served.len() + empty.len(), records.len(), "{records:?}");
+    assert!(served
+        .iter()
+        .enumerate()
+        .all(|(n, r)| r.2 == n as u64 && r.3 == 1 && r.4 == ReadSiteRole::Body));
+    assert!(empty
+        .iter()
+        .all(|r| r.2 == READ_OUTCOME_NO_FRAME && r.3 == 0 && r.4 == ReadSiteRole::Body));
+    let at_step = |step: u64| {
+        records
+            .iter()
+            .filter(|r| r.0 == step)
+            .map(|r| r.1)
+            .collect::<Vec<_>>()
+    };
+    assert_eq!(at_step(0), vec![READ_OUTCOME_TAKEN, READ_OUTCOME_NONE]);
+    assert_eq!(at_step(1), vec![READ_OUTCOME_TAKEN, READ_OUTCOME_TAKEN]);
+    assert_eq!(at_step(2), vec![READ_OUTCOME_NONE, READ_OUTCOME_NONE]);
+}
+
+/// A `--verify` replay of a format 13 free-run bag whose graph carried a
+/// `ros2:` entry feeds every take its recorded frame by identity: it is not
+/// refused, it reports `reads: fed by recorded identity`, names the skipped
+/// entry, and every replayed take equals the live take, writer stamp,
+/// sequence and payload hash, over a count floor. Two replays are
+/// byte-identical.
+#[test]
+#[serial]
+fn a_verify_replay_beside_a_skipped_ros2_entry_feeds_every_take_by_identity() {
+    let live = tk_live();
+    assert_eq!(live.reads, tk_oracle());
+    let dir = tempfile::tempdir().unwrap();
+    let bag = dir.path().join("tk_fed.mcap");
+    tk_bag(&live.rec, &bag, ri_free_run_recorder_json());
+    let (outcome, replayed) = tk_replay(
+        &bag,
+        None,
+        replay_engine::ReplayPurpose::Verify,
+        &["talker"],
+    );
+    let outcome = outcome.expect("a mixed graph's native takes are fed, not refused");
+    let (reads, frames) = ri_assert_fed(&outcome);
+    assert!(
+        reads >= 30 && frames >= 30,
+        "{reads} reads, {frames} frames"
+    );
+    assert_eq!(outcome.ros2_entries_skipped, vec!["talker".to_string()]);
+    let compared = ri_judge(&live.reads, &replayed, &[TK_TAG]).expect("takes equal");
+    assert_eq!(compared, 30);
+    assert_eq!(replayed, tk_oracle(), "every replayed take is the stimulus");
+    assert!(
+        outcome.read_log_verdict.is_none(),
+        "{:?}",
+        outcome.read_log_verdict
+    );
+    assert!(
+        outcome.read_log_divergence.is_none(),
+        "{:?}",
+        outcome.read_log_divergence
+    );
+    assert!(outcome.passed, "{:?}", outcome.violations);
+
+    let (again, replayed_again) = tk_replay(
+        &bag,
+        None,
+        replay_engine::ReplayPurpose::Verify,
+        &["talker"],
+    );
+    assert_eq!(replayed_again, replayed);
+    assert_eq!(
+        serde_json::to_string(&again.expect("the second replay runs")).unwrap(),
+        serde_json::to_string(&outcome).unwrap(),
+        "two replays of one bag are byte-identical"
+    );
+}
+
+/// A candidate that drops the two takes of one fire is caught: the fed
+/// replay reports both recorded reads at that step as never arrived (exit 6),
+/// and every other take still equals the live one.
+///
+/// Hand oracle: fire 10 is step 10, where the talker published frames 10 and
+/// 11 (`tk_frames_at(10) == 2`, after 10 frames at steps 0 to 9).
+#[test]
+#[serial]
+fn a_candidate_that_drops_a_recorded_take_is_caught() {
+    let live = tk_live();
+    let dir = tempfile::tempdir().unwrap();
+    let bag = dir.path().join("tk_mutant.mcap");
+    tk_bag(&live.rec, &bag, ri_free_run_recorder_json());
+    let (outcome, replayed) = tk_replay(
+        &bag,
+        Some(10),
+        replay_engine::ReplayPurpose::Verify,
+        &["talker"],
+    );
+    let outcome = outcome.expect("the mutant runs to a verdict");
+    assert!(!outcome.passed, "a dropped take must fail the replay");
+    let v = outcome
+        .read_log_verdict
+        .as_ref()
+        .expect("a recorded take the candidate never made is a read-log verdict");
+    let u = &v.unmet[0];
+    assert_eq!(
+        (
+            u.node_id.as_str(),
+            u.input.as_str(),
+            u.step,
+            u.cause.as_str()
+        ),
+        ("taker", "inp", 10, "never_arrived"),
+        "{v:?}"
+    );
+    assert_eq!(v.unmet_total, 2, "both takes of the fire: {v:?}");
+    let mut expected = tk_oracle();
+    expected.drain(10..12);
+    assert_eq!(replayed, expected, "every other take is fed its own frame");
+}
+
+/// A bag recorded below trace format 13 holds no record for a take, and the
+/// replay of it under this build stages none: a neutral resim's read log
+/// matches the recording's and its takes pop the re-created queue, and a
+/// `--verify` replay, which has nothing to feed a stage with no record, is
+/// refused before the first step (`read_log_no_coverage`, exit 2).
+///
+/// The format 12 bag is the live run with the taker's read records removed
+/// (no take of that recorder staged one) and its `recorder.json` stamped 12.
+#[test]
+#[serial]
+fn a_format_12_bag_replays_its_takes_unrecorded() {
+    let mut live = tk_live();
+    let taker = live.rec.node_ids.iter().position(|n| n == "taker").unwrap() as u32;
+    live.rec
+        .trace
+        .retain(|r| !(r.record_type == RECORD_TYPE_READ_OUTCOME && r.node_idx == taker));
+    let dir = tempfile::tempdir().unwrap();
+    let bag = dir.path().join("tk_format12.mcap");
+    tk_bag(&live.rec, &bag, ri_recorder_json_at(12));
+
+    let (outcome, replayed) = tk_replay(&bag, None, replay_engine::ReplayPurpose::Resim, &[]);
+    let outcome = outcome.expect("the neutral resim runs");
+    assert!(
+        outcome.read_log_divergence.is_none(),
+        "the replay staged a take record the format 12 recording does not hold: {:?}",
+        outcome.read_log_divergence
+    );
+    assert!(
+        outcome.read_log_verdict.is_none(),
+        "{:?}",
+        outcome.read_log_verdict
+    );
+    assert_eq!(replayed, tk_oracle(), "the takes pop the re-created queue");
+
+    // A fed replay has nothing to feed a stage that holds no record, so it is
+    // refused before the first step, as it was before takes were recorded.
+    match tk_replay(&bag, None, replay_engine::ReplayPurpose::Verify, &[]).0 {
+        Err(ReplayError::ReadLogNotEnforceable { cause, .. }) => {
+            assert_eq!(cause, "read_log_no_coverage");
+        }
+        other => panic!("a format 12 take-only stage is refused under --verify: {other:?}"),
+    }
+}
+
+// ===========================================================================
+// Takes on a `block` input: `src` (5 ms) -> `taker`, whose `block` input of
+// depth 2 it reads only through one `CerulionSubscriber::try_receive_one` per
+// fire, one fire per 10 ms. A take removes one frame and leaves the frames
+// behind it queued, so the slot fills and holds `src`; a replay must count the
+// slot as the credit word did, one frame per take.
+// ===========================================================================
+
+/// The tag a block taker logs each take under.
+const TB_TAG: f64 = 8.0;
+/// The steps every block-take recording runs.
+const TB_STEPS: usize = 12;
+
+/// A hand-written consumer of one `block` input of depth 2 that takes one
+/// frame per fire and logs `(tag, x, wire sequence, 0)` through `ri_log`.
+/// `inp` is its data trigger, throttled to one fire per 10 ms; `fifo` makes it
+/// a FIFO input, otherwise it is a latest-value one (`consume: latest`).
+struct BlockTakerEntry {
+    context: Option<cerulion_core::NodeContext>,
+    fifo: bool,
+}
+
+impl NodeEntry for BlockTakerEntry {
+    fn info(&self) -> cerulion_core::TransportResult<cerulion_core::NodeInfo> {
+        use cerulion_core::graph::node::{BackpressurePolicy, InputConsume, InputMeta};
+        let info = cerulion_core::NodeInfo::with_meta(
+            vec![InputMeta {
+                name: "inp".to_string(),
+                schema_hash: <Vector3 as cerulion_core::ShmMessage>::SCHEMA_HASH,
+                trigger: true,
+                depth: 2,
+                backpressure: BackpressurePolicy::Block,
+                expect_within_ms: None,
+                accumulate: false,
+                consume: if self.fifo {
+                    InputConsume::Fifo
+                } else {
+                    InputConsume::Latest
+                },
+            }],
+            vec![],
+        );
+        Ok(info
+            .with_policy(cerulion_core::MacroPolicy::DataTrigger {
+                input_name: "inp".to_string(),
+            })
+            .with_throttle_ms(10))
+    }
+
+    fn init(&mut self, context: cerulion_core::NodeContext) -> cerulion_core::TransportResult<()> {
+        self.context = Some(context);
+        Ok(())
+    }
+
+    fn tick(&mut self) -> cerulion_core::TransportResult<()> {
+        let ctx = self.context.as_ref().expect("init ran");
+        let cerulion_core::AnySubscriber::Ipc(sub) = ctx.subscriber("inp").expect("inp is wired");
+        sub.try_receive_one(|m| {
+            let x = f64::from_le_bytes(m.payload()[0..8].try_into().unwrap());
+            ri_log(TB_TAG, x, f64::from(m.header().sequence), 0.0);
+        })?;
+        Ok(())
+    }
+}
+
+const TB_YAML: &str = "name: tbgraph\nprefix: tb\nnodes:\n\
+     \x20 - id: src\n    type: source_node\n    outputs:\n      - name: out\n        schema: geometry_msgs/Vector3\n\
+     \x20 - id: taker\n    type: block_taker\n    inputs:\n      - name: inp\n        source: src/out\n";
+
+fn tb_factories(fifo: bool) -> IndexMap<String, Box<dyn NodeEntry>> {
+    factories(vec![
+        ("src", Box::new(SourceNodeEntry::new())),
+        (
+            "taker",
+            Box::new(BlockTakerEntry {
+                context: None,
+                fifo,
+            }),
+        ),
+    ])
+}
+
+/// The takes, by hand: the frame `x = n + 1`, wire sequence `n`, at step
+/// `2n`, for `n` 0 to 5.
+fn tb_oracle() -> Vec<RiRead> {
+    (0..6u32)
+        .map(|n| {
+            (
+                TB_TAG.to_bits(),
+                f64::from(n + 1).to_bits(),
+                f64::from(n).to_bits(),
+                0f64.to_bits(),
+            )
+        })
+        .collect()
+}
+
+/// Record the block-take graph and replay it under `--verify`, twice, and
+/// check both against the hand oracle at the reference run's 5 ms step:
+///
+/// * step 0: `src` sends `x` 1 (the slot counts 1) and the taker takes it (0);
+/// * steps 1 to 3: `src` sends 2, 3, 4, and the taker takes 2 at step 2, so
+///   the slot counts 1, then 1, then 2;
+/// * step 4: the slot is full, so `src` is held at its 20 ms deadline; the
+///   taker takes 3 (1);
+/// * from step 5 `src` fires one owed instant at each odd step, which fills
+///   the slot, and the taker takes one frame at each even step.
+///
+/// So `src` fires at steps 0, 1, 2, 3, 5, 7, 9, 11 (`x` 1 to 8) and the taker
+/// takes `x` 1 to 6. A slot that read each take as a drain to the newest
+/// frame would count 1 at step 4, and convict the held `src` there.
+fn tb_assert_replays(fifo: bool, label: &str) {
+    ri_take();
+    let rec = record_uniform_with_read_log(TB_YAML, || tb_factories(fifo), &[], TB_STEPS);
+    assert_eq!(ri_take(), tb_oracle(), "{label}: the live takes");
+    assert_eq!(
+        bh_xs(&rec, "/tb/src/out"),
+        (1..=8).map(f64::from).collect::<Vec<_>>(),
+        "{label}"
+    );
+    assert_eq!(
+        bh_fire_steps(&rec, "src"),
+        vec![0, 1, 2, 3, 5, 7, 9, 11],
+        "{label}: the slot holds src at every even step from 4"
+    );
+    let dir = tempfile::tempdir().unwrap();
+    let bag = dir.path().join("tb.mcap");
+    ri_bag_labelled(&rec, &bag, ri_free_run_recorder_json(), false);
+    let replay = || {
+        let (outcome, reads) = ri_replay_stamped(
+            &bag,
+            || tb_factories(fifo),
+            replay_engine::ReplayPurpose::Verify,
+            None,
+            None,
+            None,
+            bh_clean_stamp(&rec),
+            None,
+        );
+        (outcome.expect("the stamped fed replay runs"), reads)
+    };
+    let (outcome, reads) = replay();
+    ri_assert_fed(&outcome);
+    assert_eq!(reads, tb_oracle(), "{label}: every replayed take");
+    bh_assert_period_held_replays(&outcome, label);
+    let (again, reads_again) = replay();
+    assert_eq!(reads_again, reads, "{label}");
+    assert_eq!(
+        serde_json::to_string(&outcome).unwrap(),
+        serde_json::to_string(&again).unwrap(),
+        "{label}: two replays of one bag are byte-identical"
+    );
+}
+
+/// A taker of a latest-value `block` input replays clean: each take is a
+/// `Taken` read that leaves the frames behind it counted on the slot.
+#[test]
+#[serial]
+fn takes_on_a_latest_value_block_input_replay_with_no_false_finding() {
+    tb_assert_replays(false, "a latest-value block input");
+}
+
+/// A taker of a FIFO `block` trigger input replays clean the same way.
+#[test]
+#[serial]
+fn takes_on_a_fifo_block_input_replay_with_no_false_finding() {
+    tb_assert_replays(true, "a FIFO block input");
 }

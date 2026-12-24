@@ -16,12 +16,16 @@
 // extension module; its unit tests run here (see `align.rs`).
 #[path = "../../src/align.rs"]
 mod align;
+mod external;
+mod graph;
 mod pinned;
+mod state;
 
 use cerulion_core::clock::real_ns;
-use cerulion_core::clock::RealClock;
+use cerulion_core::clock::{Clock, ExternalClock, RealClock, VirtualClock};
 use cerulion_core::codegen::{parse_rosmsg, FrameValueKind, MessageSchema};
 use cerulion_core::dynamic::{FrameEncoder, FrameView, SchemaSet};
+use cerulion_core::error::TransportError;
 use cerulion_core::graph::node::{
     AnyPublisher, AnySubscriber, DylibNodeEntry, NodeContext, NodeEntry, ShutdownSignal,
 };
@@ -127,14 +131,45 @@ fn parse_cli(argv: &[String]) -> Result<(&str, Args), String> {
         .map(|(m, r)| (m.as_str(), r))
         .unwrap_or(("", &[]));
     match mode {
-        "publish" | "subscribe" | "publish-typed" | "subscribe-typed" | "host-pynode"
-        | "write-bag" | "publish-hold" | "host-pynode-pinned" => {}
+        "publish"
+        | "subscribe"
+        | "publish-typed"
+        | "subscribe-typed"
+        | "host-pynode"
+        | "write-bag"
+        | "publish-hold"
+        | "host-pynode-pinned"
+        | "host-pynode-graph"
+        | "host-pynode-state"
+        | "host-pynode-external" => {}
         _ => return Err(format!("unknown mode '{mode}'\n{USAGE}")),
     }
     if mode == "host-pynode-pinned" {
         if rest.len() != 1 {
             return Err("host-pynode-pinned needs exactly one library path".into());
         }
+        return Ok((
+            mode,
+            Args {
+                flags: std::collections::HashMap::new(),
+            },
+        ));
+    }
+    if mode == "host-pynode-graph" || mode == "host-pynode-external" {
+        if mode == "host-pynode-graph" {
+            graph::parse(rest)?;
+        } else {
+            external::parse(rest)?;
+        }
+        return Ok((
+            mode,
+            Args {
+                flags: std::collections::HashMap::new(),
+            },
+        ));
+    }
+    if mode == "host-pynode-state" {
+        state::parse(rest)?;
         return Ok((
             mode,
             Args {
@@ -207,7 +242,16 @@ fn parse_cli(argv: &[String]) -> Result<(&str, Args), String> {
 }
 
 fn run() -> Result<ExitCode, String> {
-    let argv: Vec<String> = std::env::args().skip(1).collect();
+    let argv: Vec<String> = std::env::args_os()
+        .skip(1)
+        .enumerate()
+        .map(|(index, arg)| {
+            arg.into_string().map_err(|arg| {
+                let position = index + 1;
+                format!("argument {position} is not valid UTF-8: {arg:?}")
+            })
+        })
+        .collect::<Result<_, _>>()?;
     let (mode, args) = parse_cli(&argv)?;
     let _ = tracing_subscriber::fmt()
         .with_max_level(tracing_subscriber::filter::LevelFilter::WARN)
@@ -216,6 +260,9 @@ fn run() -> Result<ExitCode, String> {
 
     if mode == "write-bag" {
         return cmd_write_bag(&args);
+    }
+    if mode == "host-pynode-graph" {
+        return graph::run(&argv[1..]);
     }
 
     TransportManager::init(TransportConfig {
@@ -233,12 +280,15 @@ fn run() -> Result<ExitCode, String> {
         "subscribe-typed" => cmd_subscribe_typed(&mgr, &args),
         "host-pynode" => cmd_host_pynode(&mgr, &argv[1..]),
         "host-pynode-pinned" => pinned::run(&mgr, &argv[1]),
+        "host-pynode-state" => state::run(&mgr, &argv[1..]),
+        "host-pynode-external" => external::run(&mgr, &argv[1..]),
         _ => unreachable!("mode already validated"),
     }
 }
 
 /// `host-pynode <path> <ticks> [--also <path>] [--bench] [--seed <n>]
-/// [--snapshot] [--input-ticks <n>] [--sync-probe] [--interleave]`.
+/// [--snapshot] [--input-ticks <n>] [--sync-probe] [--interleave]
+/// [--params <json>] [--virt-ns <n> | --ext-ns <n>] [--input-stamp <seq>,<ts>]`.
 struct HostPynodeArgs<'a> {
     path: &'a str,
     ticks: usize,
@@ -258,6 +308,45 @@ struct HostPynodeArgs<'a> {
     /// as a single-process graph schedules them, instead of one node at a time.
     interleave: bool,
     unwired_outputs: bool,
+    /// The graph's `params:` values for every loaded node, as the JSON object
+    /// the runtime hands a node library at create.
+    params: Option<cerulion_core::graph::params::ParamValues>,
+    clock: HarnessClock,
+    /// Stamp the input frame of tick `t` with sequence `seq + t` and
+    /// timestamp `ts + t` (otherwise sequence 0 and timestamp `t`).
+    input_stamp: Option<(u32, u64)>,
+}
+
+#[derive(Clone, Copy)]
+enum HarnessClock {
+    Real,
+    Virtual(u64),
+    External(u64),
+}
+
+impl HarnessClock {
+    fn build(self) -> Arc<dyn Clock> {
+        match self {
+            Self::Real => Arc::new(RealClock),
+            Self::Virtual(ns) => {
+                let clock = VirtualClock::new();
+                clock.set(ns);
+                Arc::new(clock)
+            }
+            Self::External(ns) => {
+                let clock = ExternalClock::new();
+                clock.set_external(ns);
+                Arc::new(clock)
+            }
+        }
+    }
+}
+
+fn kind_label(error: &TransportError) -> String {
+    error
+        .node_error_kind()
+        .map(|kind| format!("kind={} ", kind.code()))
+        .unwrap_or_default()
 }
 
 fn parse_host_pynode(argv: &[String]) -> Result<HostPynodeArgs<'_>, String> {
@@ -277,6 +366,9 @@ fn parse_host_pynode(argv: &[String]) -> Result<HostPynodeArgs<'_>, String> {
         sync_probe: false,
         interleave: false,
         unwired_outputs: false,
+        params: None,
+        clock: HarnessClock::Real,
+        input_stamp: None,
     };
     let mut options = options.iter();
     while let Some(option) = options.next() {
@@ -306,6 +398,44 @@ fn parse_host_pynode(argv: &[String]) -> Result<HostPynodeArgs<'_>, String> {
                     seed.parse::<u32>()
                         .map_err(|error| format!("--seed: {error}"))?,
                 );
+            }
+            "--params" => {
+                let json = options.next().ok_or("--params requires a JSON object")?;
+                args.params = Some(
+                    cerulion_core::graph::params::params_from_json(json)
+                        .map_err(|error| format!("--params: {error}"))?,
+                );
+            }
+            option @ ("--virt-ns" | "--ext-ns") => {
+                if !matches!(args.clock, HarnessClock::Real) {
+                    return Err("--virt-ns and --ext-ns each name the one active clock".into());
+                }
+                let ns = options
+                    .next()
+                    .ok_or_else(|| format!("{option} requires a time in ns"))?
+                    .parse::<u64>()
+                    .map_err(|error| format!("{option}: {error}"))?;
+                args.clock = if option == "--virt-ns" {
+                    HarnessClock::Virtual(ns)
+                } else {
+                    HarnessClock::External(ns)
+                };
+            }
+            "--input-stamp" => {
+                let stamp = options
+                    .next()
+                    .ok_or("--input-stamp requires <sequence>,<timestamp_ns>")?;
+                let (sequence, timestamp) = stamp
+                    .split_once(',')
+                    .ok_or("--input-stamp requires <sequence>,<timestamp_ns>")?;
+                args.input_stamp = Some((
+                    sequence
+                        .parse::<u32>()
+                        .map_err(|error| format!("--input-stamp: {error}"))?,
+                    timestamp
+                        .parse::<u64>()
+                        .map_err(|error| format!("--input-stamp: {error}"))?,
+                ));
             }
             other => return Err(format!("unknown host-pynode option '{other}'\n{USAGE}")),
         }
@@ -447,6 +577,9 @@ fn cmd_host_pynode(mgr: &TransportManager, argv: &[String]) -> Result<ExitCode, 
         sync_probe,
         interleave,
         unwired_outputs,
+        params,
+        clock,
+        input_stamp,
     } = parse_host_pynode(argv)?;
     // Every node's ports are created before any node runs `init`, every node
     // is initialised before any node ticks, and every node is shut down after
@@ -456,7 +589,13 @@ fn cmd_host_pynode(mgr: &TransportManager, argv: &[String]) -> Result<ExitCode, 
     // AFTER a failed one observes; the exit code still reports the failure.
     let mut nodes = Vec::new();
     for node_path in [Some(path), also].into_iter().flatten() {
-        nodes.push(load_pynode(mgr, node_path, seed)?);
+        let mut node = load_pynode(mgr, node_path, seed, clock.build())?;
+        if let Some(params) = &params {
+            node.entry
+                .set_params(params)
+                .map_err(|error| format!("set_params: {error}"))?;
+        }
+        nodes.push(node);
     }
     let mut init_failed = false;
     let mut initialised = Vec::with_capacity(nodes.len());
@@ -473,7 +612,7 @@ fn cmd_host_pynode(mgr: &TransportManager, argv: &[String]) -> Result<ExitCode, 
         match node.entry.init(context) {
             Ok(()) => initialised.push(node),
             Err(error) => {
-                eprintln!("init failed: {error}");
+                eprintln!("init failed: {}{error}", kind_label(&error));
                 init_failed = true;
             }
         }
@@ -485,6 +624,7 @@ fn cmd_host_pynode(mgr: &TransportManager, argv: &[String]) -> Result<ExitCode, 
         snapshot,
         input_ticks,
         sync_probe,
+        input_stamp,
     };
     for node in &mut nodes {
         node.print_capabilities(sync_probe);
@@ -509,7 +649,7 @@ fn cmd_host_pynode(mgr: &TransportManager, argv: &[String]) -> Result<ExitCode, 
     // `shutdown` ran and what it returned.
     for node in &mut nodes {
         if let Err(error) = node.entry.shutdown() {
-            println!("shutdown code=1 err={error}");
+            println!("shutdown code=1 {}err={error}", kind_label(&error));
             return Ok(ExitCode::FAILURE);
         }
         println!("shutdown code=0");
@@ -526,6 +666,20 @@ fn load_pynode(
     mgr: &TransportManager,
     node_path: &str,
     seed: Option<u32>,
+    clock: Arc<dyn Clock>,
+) -> Result<LoadedNode, String> {
+    load_pynode_with(mgr, node_path, seed, clock, None)
+}
+
+/// [`load_pynode`] with an optional queue depth for the node-side subscriber of
+/// every `accumulate` input, so a state harness can publish many frames between
+/// two ticks without the transport queue dropping them before the accumulator.
+fn load_pynode_with(
+    mgr: &TransportManager,
+    node_path: &str,
+    seed: Option<u32>,
+    clock: Arc<dyn Clock>,
+    accumulate_buffer: Option<usize>,
 ) -> Result<LoadedNode, String> {
     let entry =
         DylibNodeEntry::load(std::path::Path::new(node_path)).map_err(|error| error.to_string())?;
@@ -573,12 +727,27 @@ fn load_pynode(
         let hash = layout.schema_hash;
         let total = minimum_frame_len(layout)?;
         let max_len = MaxSliceLen::try_new(total as u32).ok_or("input frame is too large")?;
-        let harness = mgr
-            .create_publisher(&topic, max_len, 1)
-            .map_err(|error| error.to_string())?;
-        let node_sub = mgr
-            .create_subscriber(&topic)
-            .map_err(|error| error.to_string())?;
+        let accumulate_depth = accumulate_buffer.filter(|_| input["accumulate"] == true);
+        let (harness, node_sub) = if let Some(depth) = accumulate_depth {
+            let mut config = mgr.default_topic_config();
+            config.history_size = 1;
+            config.subscriber_max_buffer_size = config.subscriber_max_buffer_size.max(depth);
+            let harness = mgr
+                .create_publisher_with_topic_config(&topic, max_len, 1, config)
+                .map_err(|error| error.to_string())?;
+            let node_sub = mgr
+                .create_subscriber_with_buffers(&topic, config, depth)
+                .map_err(|error| error.to_string())?;
+            (harness, node_sub)
+        } else {
+            let harness = mgr
+                .create_publisher(&topic, max_len, 1)
+                .map_err(|error| error.to_string())?;
+            let node_sub = mgr
+                .create_subscriber(&topic)
+                .map_err(|error| error.to_string())?;
+            (harness, node_sub)
+        };
         input_publishers.push((name.to_string(), harness, hash));
         subscribers.insert(name.to_string(), AnySubscriber::Ipc(node_sub));
     }
@@ -632,7 +801,10 @@ fn load_pynode(
         output_subscribers.push((name.to_string(), harness));
     }
     println!("node_info={info}");
-    let mut runtime_env: std::collections::HashMap<String, String> = std::env::vars().collect();
+    // Each variable whose name and value are valid UTF-8, as the runtime keeps.
+    let mut runtime_env: std::collections::HashMap<String, String> = std::env::vars_os()
+        .filter_map(|(name, value)| Some((name.into_string().ok()?, value.into_string().ok()?)))
+        .collect();
     runtime_env.insert(
         "CERULION_WORKSPACE".to_string(),
         workspace.to_string_lossy().into_owned(),
@@ -640,7 +812,7 @@ fn load_pynode(
     let context = NodeContext::with_runtime_env(
         publishers,
         subscribers,
-        Arc::new(RealClock),
+        clock,
         ShutdownSignal::new(),
         Arc::new(runtime_env),
     );
@@ -661,6 +833,7 @@ struct TickOptions {
     snapshot: bool,
     input_ticks: Option<usize>,
     sync_probe: bool,
+    input_stamp: Option<(u32, u64)>,
 }
 
 impl LoadedNode {
@@ -706,9 +879,17 @@ impl LoadedNode {
                 // SAFETY: every byte in the exact-size loan was initialized above.
                 loan.assume_init()
             };
+            let (sequence, timestamp) = match options.input_stamp {
+                Some((sequence, timestamp)) => (
+                    sequence.wrapping_add(tick as u32),
+                    timestamp.wrapping_add(tick as u64),
+                ),
+                None => (0, tick as u64),
+            };
             let mut cursor = encoder
-                .begin(loan.bytes_mut(), &zero_lengths, tick as u64)
+                .begin(loan.bytes_mut(), &zero_lengths, timestamp)
                 .map_err(|error| error.to_string())?;
+            cursor.set_sequence(sequence);
             let value = cursor
                 .fixed_field_mut("value")
                 .map_err(|error| error.to_string())?;
@@ -790,10 +971,11 @@ impl LoadedNode {
                         output_frames += 1;
                     }
                 }
+                let kind = kind_label(&error);
                 if options.bench {
-                    eprintln!("tick={tick} code=1 err={text} out_frames={output_frames}");
+                    eprintln!("tick={tick} code=1 {kind}err={text} out_frames={output_frames}");
                 } else {
-                    println!("tick={tick} code=1 err={text} out_frames={output_frames}");
+                    println!("tick={tick} code=1 {kind}err={text} out_frames={output_frames}");
                 }
             }
         }
@@ -1302,7 +1484,7 @@ fn cmd_subscribe(mgr: &TransportManager, args: &Args) -> Result<ExitCode, String
     Ok(ExitCode::SUCCESS)
 }
 
-const USAGE: &str = "usage:\n  cerulion_py_fixture publish --topic T --schema-hash H --count N --size S [--timestamp-ns TS] [--linger-ms L]\n  cerulion_py_fixture publish-hold --topic T --schema-hash H --count N --size S [--borrow-floor F] [--linger-ms L]\n  cerulion_py_fixture subscribe --topic T --count N --timeout-ms M\n  cerulion_py_fixture publish-typed --topic T --schema geometry_msgs/Vector3|sensor_msgs/LaserScan --count N [--wait-ms W] [--linger-ms L]\n  cerulion_py_fixture subscribe-typed --topic T --schema geometry_msgs/Vector3|sensor_msgs/LaserScan --count N --timeout-ms M\n  cerulion_py_fixture host-pynode <path> <ticks> [--also <path>] [--bench] [--seed <n>] [--snapshot] [--input-ticks <n>] [--sync-probe] [--interleave] [--unwired-outputs]\n  cerulion_py_fixture write-bag --path FILE";
+const USAGE: &str = "usage:\n  cerulion_py_fixture publish --topic T --schema-hash H --count N --size S [--timestamp-ns TS] [--linger-ms L]\n  cerulion_py_fixture publish-hold --topic T --schema-hash H --count N --size S [--borrow-floor F] [--linger-ms L]\n  cerulion_py_fixture subscribe --topic T --count N --timeout-ms M\n  cerulion_py_fixture publish-typed --topic T --schema geometry_msgs/Vector3|sensor_msgs/LaserScan --count N [--wait-ms W] [--linger-ms L]\n  cerulion_py_fixture subscribe-typed --topic T --schema geometry_msgs/Vector3|sensor_msgs/LaserScan --count N --timeout-ms M\n  cerulion_py_fixture host-pynode <path> <ticks> [--also <path>] [--bench] [--seed <n>] [--snapshot] [--input-ticks <n>] [--sync-probe] [--interleave] [--unwired-outputs] [--params <json>] [--virt-ns <n> | --ext-ns <n>] [--input-stamp <seq>,<ts>]\n  cerulion_py_fixture host-pynode-graph <graph.yaml> <steps> <step_ms> --node <id>=<path> [--node ...] [--watch <topic> ...] [--attach <topic>@<step> ...] [--detach <topic>@<step> ...]\n  cerulion_py_fixture host-pynode-state <library> <script> [--frames-per-tick N] [--params <json>]   (script steps: tick:N frames:N rewind:T capture bounded:CAP restore:anchor restore:hex:HEX probe publish)\n  cerulion_py_fixture write-bag --path FILE";
 
 fn main() -> ExitCode {
     match run() {

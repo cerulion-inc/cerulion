@@ -259,8 +259,8 @@ checkout uses `path` dependencies, which no patch moves; take
 `cerulion_android` from that same checkout with `path =` in place of `git`
 and `rev`. Once crates.io lists `cerulion_android`, a version requirement
 equal to the node workspace's pins replaces the git source and the two
-entries, for example `cerulion_android = "=2.0.0"` beside nodes made by
-`cerulion` 2.0.0. An app that hosts the remote plane keeps the git or `path`
+entries, for example `cerulion_android = "=2.2.0"` beside nodes made by
+`cerulion` 2.2.0. An app that hosts the remote plane keeps the git or `path`
 source: `cerulion_android_remote` is not on crates.io, so it and
 `cerulion_android` come from the same `rev` or checkout (see
 [Host the paired remote plane](#host-the-paired-remote-plane)).
@@ -613,7 +613,7 @@ The configuration keys are:
 | `ingress` | Optional array of canonical topics a LAN peer may publish into under `"lan_access": "open"`. Defaults to `[]`. Each topic must be read by a graph input and must be neither a graph output nor a publish topic; each frame must carry the schema hash of the inputs that read it. A non-canonical, duplicate or unread topic, a topic with another writer, or a value that is not an array of strings (`null` included), is rejected with error code 3. Under `"paired"`, or without listen or connect, a nonempty ingress list fails the start with error code 3. See [Let a LAN peer publish into the graph](#let-a-lan-peer-publish-into-the-graph). |
 | `mdns` | Raise the `_cerulion._tcp` mDNS beacon while the gateway has a LAN-dialable nonzero fixed TCP listen port. Port-zero and loopback endpoints do not raise a beacon, and neither do `connect` locators. Defaults to `true`. Android passes multicast to the app only while it holds a `WifiManager.MulticastLock`, which needs the `android.permission.CHANGE_WIFI_MULTICAST_STATE` permission; see [Discovery and access](#discovery-and-access). |
 | `log_level` | Lowest level of the runtime's and the nodes' `tracing` lines written to logcat: `"error"`, `"warn"`, `"info"` (the default), `"debug"` or `"trace"`. Any other value is rejected with error code 3. See [Logs in logcat](#logs-in-logcat). |
-| `remote` | Optional object `{ "enabled", "relay", "state_dir" }` that hosts the paired remote plane. `enabled` is required. `relay` is `"public"` (the default, for development only), `"disabled"`, or an array of relay URLs. `state_dir` defaults to `"remote"` and is a relative path inside the app files directory, without `.` or `..`. A missing `enabled`, an unknown key, another `relay` value, an empty relay list or a `state_dir` outside the files directory is rejected with error code 3. See [Host the paired remote plane](#host-the-paired-remote-plane). |
+| `remote` | Optional object `{ "enabled", "relay", "state_dir", "teleop" }` that hosts the paired remote plane. `enabled` is required. `relay` is `"public"` (the default, for development only), `"disabled"`, or an array of relay URLs. `state_dir` defaults to `"remote"` and is a relative path inside the app files directory, without `.` or `..`. `teleop` is an optional object `{ "enabled", "allowed_topics" }` that opts into paired-only bidirectional teleoperation and remote e-stop (omitting `teleop` keeps the default read-only plane). When `teleop` is present, `enabled` is required and `allowed_topics` defaults to `["/teleop/cmd_requested"]`. Enabling `teleop` forbids `"lan_access": "open"` and requires registering `cerulion_android_remote::TeleopHost::with_estop_hook(...)`. A missing `enabled`, an unknown key, another `relay` value, an empty relay list, `teleop.enabled` with `"lan_access": "open"` or an empty/non-canonical `allowed_topics` list, or a `state_dir` outside the files directory is rejected with error code 3. See [Host the paired remote plane](#host-the-paired-remote-plane) and [Embedded teleop and e-stop profile](#embedded-teleop-and-e-stop-profile). |
 
 Omitting `record.topics` records all graph output and app-published topics.
 Topics use canonical names with a leading `/`. Publish schemas must be known
@@ -661,7 +661,7 @@ plane; see [Host the paired remote plane](#host-the-paired-remote-plane).
 
 `status` returns JSON with `state`, `robot`, `graph`, `nodes`, `listen`,
 `lan_access`, `mdns_advertised`, `record_path`, `published`, `subscribed`,
-`recorder`, `last_error`, `node_failures`, and `remote`. State is `idle`, `starting`, `running`,
+`recorder`, `last_error`, `node_failures`, `remote`, and `fire_telemetry`. State is `idle`, `starting`, `running`,
 `stopping`, `finished`, `stopped`, or `failed`; `last_error` is null or an object with a stable code and
 message. `finished` means a graph ended on its own after a node requested
 shutdown. Call `stop` to finalize its recording, then start again. Before
@@ -683,7 +683,8 @@ snapshot can look like this:
   "recorder": null,
   "last_error": null,
   "node_failures": [],
-  "remote": null
+  "remote": null,
+  "fire_telemetry": null
 }
 ```
 
@@ -695,6 +696,21 @@ The list stays readable after `stop`. The next `start` whose config parses
 and passes its path checks clears it, also when that start then fails, for
 example on a node type that is not linked. A node that returns an error
 from its tick is not listed.
+
+`fire_telemetry` reports the node tick recording of the run the app
+describes to desks (see
+[What a desk reads about the app's graph](#what-a-desk-reads-about-the-apps-graph)).
+It is `null` when no run serves its ticks: before a start, after `stop`, for
+a start with no graph or with an empty `listen` and `connect`, and for a run
+the runtime describes to no desk or names undescribable, and for a run
+whose `run.json` left out the nodes, which each log a warning. Otherwise it is an
+object: `armed` is true while a desk's `fires` requests keep the recording
+on, `recorded` counts the ticks recorded while armed, lost ones included,
+and `capacity` is the number of ticks the runtime keeps:
+
+```json
+"fire_telemetry": {"armed": false, "recorded": 0, "capacity": 4096}
+```
 
 The `recorder` summary is available after stop and includes message, channel,
 byte, per-topic, and output-path totals. App files are private to the app:
@@ -847,6 +863,45 @@ builds no gateway, so the list has no effect and the start logs a warning.
 `egress` limits LAN peers only. With `remote` on, the plane the app hosts
 serves every topic to a paired desk with observe access (see
 [Host the paired remote plane](#host-the-paired-remote-plane)).
+
+### What a desk reads about the app's graph
+
+A start with a graph and a non-empty `listen` or `connect` describes the
+graph to desks. The gateway answers two read-only requests about it, under
+the same `lan_access` posture as the catalog. A gateway with no topic to
+serve and an `egress` list (no graph output, no `publish` topic) answers no
+request at all, unless an earlier start in the app process already did, so
+such a start describes no run and logs a warning.
+
+- `runs` lists the graph as one run: a run id, which each start mints anew;
+  the graph's `name:`, or `unnamed` when the YAML has none; the graph YAML
+  the runtime built from; and a `run.json` with the app's process id, the
+  app's `publish` and `subscribe` topics as the endpoint `app`, each node's
+  trigger, inputs and outputs, and the size and lease of the tick recording.
+  When the graph ends on its own (state `finished`), the run is listed as
+  `ending` until `stop`. A `run.json` above 256 KiB leaves out the nodes
+  and the tick recording, then the endpoint, and names what it left out
+  under `omitted`. A run whose graph YAML is above 256 KiB, or whose
+  `run.json` is above it with all of those left out, is not listed: `runs`
+  names it under `undescribable` with the reason.
+- `fires` returns the node ticks of a listed run after the point the desk
+  names: for each tick, the node, what triggered it, when it started, how
+  long it ran and which outputs it wrote. The runtime records ticks only
+  while a desk asks. A request turns the recording on, it stops 5 s after
+  the last request, and the newest 4096 ticks are kept. For a run named
+  `undescribable`, or one whose `run.json` left out the nodes, it answers
+  `not_served`: a tick names its node by the nodes in the `run.json`.
+
+Under `open`, any host that reaches the gateway can read the graph YAML, the
+`run.json` and the node ticks, and can turn the recording on. Like the
+catalog, the description names topics that `egress` keeps on the device.
+Under `paired` the LAN gateway refuses both requests and the recording
+stays off. The paired remote plane, when the app hosts it, serves the
+catalog, schemas and topics but not `runs` or `fires`.
+`stop` withdraws the run and closes LAN access, so a desk's `runs` and
+`fires` requests are then refused. After another `open` start, the old run
+is no longer listed and a `fires` request for its id is answered
+`unknown_run`.
 
 ### Let a LAN peer publish into the graph
 
@@ -1108,7 +1163,7 @@ Enable the feature on the dependency used by the app:
 
 ```toml
 [dependencies]
-cerulion_core = { version = "=2.0.0", features = ["local-transport"] }
+cerulion_core = { version = "=2.2.0", features = ["local-transport"] }
 ```
 
 ## Emulator end-to-end test
@@ -1244,6 +1299,35 @@ received, first, last, gaps, `wakes`, `queued_reads`, `timeout_drains` (which
 must be 0), and `final_read`. `final_read` must be `Woken`, which proves that a
 publisher event woke an idle subscriber across processes.
 
+### Embedded teleop and e-stop profile
+
+By default, an app hosting the paired remote plane with `cerulion_android_remote::Host` is read-only for desks: `restart`, `engage-estop`, `clear-estop`, and the act verbs are refused.
+
+To enable bidirectional teleoperation and remote emergency stop in an Android fleet app, opt in explicitly with `remote.teleop` (`enabled` is required when `remote.teleop` is present; `allowed_topics` defaults to `["/teleop/cmd_requested"]`) and register `cerulion_android_remote::TeleopHost::with_estop_hook(...)` in `embed_nodes!`:
+
+```json
+{
+  "lan_access": "paired",
+  "remote": {
+    "enabled": true,
+    "relay": "disabled",
+    "state_dir": "remote",
+    "teleop": {
+      "enabled": true,
+      "allowed_topics": ["/teleop/cmd_requested"]
+    }
+  }
+}
+```
+
+Requirements and enforcement:
+
+- **Paired-only posture**: `remote.teleop.enabled` forbids `"lan_access": "open"`. Config validation and `EmbeddedTeleopProfile::validate_lan_access` reject open LAN access at startup so enterprise Wi-Fi deployments stay on authenticated paired transport only.
+- **Required safety-gate stop hook**: `cerulion_android_remote::Host` refuses startup when `remote.teleop.enabled` is true. Register `cerulion_android_remote::TeleopHost::with_estop_hook(...)` so `engage-estop` and `clear-estop` transitions are forwarded immediately to your safety gate (for example, publishing onto `/temi/remote_estop` for `temi_safety_gate::TemiSafetyGateNode`).
+- **Allowlisted OpsHost verbs**: Only `engage-estop`, `clear-estop`, and `topic-publish` restricted to `remote.teleop.allowed_topics` are enabled. `restart`, `service-call`, control-lease verbs, read act verbs, and publishes to non-allowlisted topics continue to be refused.
+- **Fresh single-shot heartbeats**: Each `topic-publish` sends one frame (`times` must be 1), stamped with the time the plane admitted the request, so a safety gate that judges command age from the wire stamp counts the time the request waited before it was sent. A request still unsent 300 ms after admission, for example while it waits for a subscriber, is refused as unavailable, the error names how many subscribers were attached, and nothing is published. A frame sent inside that window can still reach the gate too late for its own check. Send a fresh request for every heartbeat.
+- **MCAP recording and replay**: Record `/teleop/cmd_requested`, `/teleop/cmd_applied`, `/temi/state`, `/temi/safety_inputs`, and `/temi/remote_estop` so local overrides, safety interlocks, and remote e-stop transitions replay identically from the bag.
+
 ## Limits
 
 Android does not provide robust mutex recovery. Shared-memory objects and
@@ -1251,9 +1335,12 @@ abstract socket access depend on process ownership and SELinux policy. Native
 node libraries are built on a host and retain their target-triple directory
 when copied to a device. An Android app runs only the graph nodes linked into
 its native library, cannot run a graph with `process_groups` (error code 5),
-and cannot run `cerulion viz`. A desk cannot publish into an app through the
-paired remote plane, and the plane an app hosts refuses `restart`,
-`engage-estop` and the act verbs. A line
+and cannot run `cerulion viz`. Under the default `cerulion_android_remote::Host`,
+a desk cannot publish into an app through the paired remote plane, and the plane
+an app hosts refuses `restart`, `engage-estop`, `clear-estop`, and the act verbs;
+enabling `remote.teleop` with `cerulion_android_remote::TeleopHost` allowlists
+only `engage-estop`, `clear-estop`, and configured `topic-publish` topics under
+`lan_access: "paired"`. A line
 logged through the `log` crate instead of `tracing` does not reach logcat. A
 `cerulion topic list` run on the device cannot see an app's topics; read them
 from a host through the app's gateway. Emulator networking does not pass

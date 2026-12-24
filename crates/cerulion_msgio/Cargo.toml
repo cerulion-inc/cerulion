@@ -30,3 +30,11 @@ image = { version = "0.25", default-features = false, features = ["jpeg"] }
 base64 = "0.22"
 # A default snapshot file goes in a new randomly named private directory.
 tempfile = "3"
+
+[dev-dependencies]
+# The publish and service-call tests drive the process-wide `TransportManager`
+# on iceoryx2 shared memory, so each is `#[serial]`. Tracks `cerulion_core`'s
+# `serial_test = "3"`.
+serial_test = "3"
+# The load test lowers the priority of the thread that creates the subscriber.
+libc = "0.2"

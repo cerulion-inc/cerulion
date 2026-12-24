@@ -65,7 +65,7 @@ jobs:
           - target: aarch64-unknown-linux-gnu
             runs_on: ubuntu-22.04-arm
     steps:
-      - uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262 # v4.4.0
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
 
       - name: Build librmw_cerulion.so inside ros:jazzy
         env:
@@ -74,7 +74,7 @@ jobs:
         run: tools/scripts/build_rmw.sh jazzy . "$RUNNER_TEMP/rmw"
 
       - name: Upload rmw library and evidence
-        uses: actions/upload-artifact@ea165f8d65b6e75b540449e92b4886f43607fa02 # v4.6.2
+        uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
         with:
           name: rmw-${{ matrix.target }}
           path: |
@@ -104,7 +104,7 @@ jobs:
           - target: aarch64-unknown-linux-gnu
             runs_on: ubuntu-22.04-arm
     steps:
-      - uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262 # v4.4.0
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
 
       - name: Build librmw_cerulion.so inside ros:lyrical
         env:
@@ -112,9 +112,52 @@ jobs:
         run: tools/scripts/build_rmw.sh lyrical . "$RUNNER_TEMP/rmw"
 
       - name: Upload rmw library and evidence
-        uses: actions/upload-artifact@ea165f8d65b6e75b540449e92b4886f43607fa02 # v4.6.2
+        uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
         with:
           name: rmw-lyrical-${{ matrix.target }}
+          path: |
+            ${{ runner.temp }}/rmw/librmw_cerulion.so
+            ${{ runner.temp }}/rmw/librmw_cerulion.so.evidence.txt
+            ${{ runner.temp }}/rmw/build-env.txt
+          if-no-files-found: error
+
+  # The ROS 2 Humble rmw, built the same way inside `ros:humble` (Ubuntu
+  # 22.04) on a runner of each architecture. It ships as a separate
+  # `cerulion-rmw-humble-VERSION-TARGET` tarball, like the Lyrical one. The
+  # `package-rmw-humble` job packs it, and `verify-rmw-humble` checks the
+  # packed tarball before `release` uploads it.
+  rmw-humble:
+    name: Build rmw_cerulion for Humble ${{ matrix.target }}
+    if: github.event_name != 'workflow_dispatch' || inputs.smoke_tag == ''
+    runs-on: ${{ matrix.runs_on }}
+    timeout-minutes: 45
+    strategy:
+      fail-fast: false
+      matrix:
+        include:
+          - target: x86_64-unknown-linux-gnu
+            runs_on: ubuntu-22.04
+          - target: aarch64-unknown-linux-gnu
+            runs_on: ubuntu-22.04-arm
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+
+      - name: Build librmw_cerulion.so inside ros:humble
+        env:
+          CERULION_RMW_TOOLCHAIN: 1.95.0
+        run: tools/scripts/build_rmw.sh humble . "$RUNNER_TEMP/rmw"
+
+      # The build-output check from the Humble release build workflow: the
+      # three outputs exist, build-env.txt records ROS_DISTRO=humble, the
+      # library matches the runner's architecture, its glibc requirements fit
+      # Ubuntu 22.04, and stock rclpy loads it in ros:humble-ros-base.
+      - name: Check the Humble build outputs, architecture, glibc floor and load
+        run: tools/scripts/verify_rmw_release_build.sh humble "$RUNNER_TEMP/rmw"
+
+      - name: Upload rmw library and evidence
+        uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
+        with:
+          name: rmw-humble-${{ matrix.target }}
           path: |
             ${{ runner.temp }}/rmw/librmw_cerulion.so
             ${{ runner.temp }}/rmw/librmw_cerulion.so.evidence.txt
@@ -156,7 +199,7 @@ jobs:
           - target: aarch64-apple-darwin
             runs_on: macos-15
     steps:
-      - uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262 # v4.4.0
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
 
       # Tags and the workspace version must match so archives, binaries, crates,
       # and binstall metadata all identify the same release. A prerelease tag
@@ -257,7 +300,7 @@ jobs:
 
       - name: Download the rmw library for this target
         if: startsWith(matrix.target, 'x86_64-unknown-linux') || startsWith(matrix.target, 'aarch64-unknown-linux')
-        uses: actions/download-artifact@d3f86a106a0bac45b974a628896c90dbdf5c8093 # v4.3.0
+        uses: actions/download-artifact@9000827ccba6bdab643e8b6fd33ac0654aef8333 # v8.0.2
         with:
           name: rmw-${{ matrix.target }}
           path: ${{ runner.temp }}/rmw
@@ -286,6 +329,7 @@ jobs:
             "target/$TARGET/release/cerulion-netd" \
             "target/$TARGET/release/cerulion-connectd" \
             "target/$TARGET/release/cerulion-remoted" \
+            "target/$TARGET/release/cerulion-rcpd" \
             "target/$TARGET/release/libcerulion_heaphook.so"
 
       - name: Package archive
@@ -301,11 +345,30 @@ jobs:
           cp "target/$TARGET/release/cerulion-netd" "$stage/cerulion-netd"
           cp "target/$TARGET/release/cerulion-connectd" "$stage/cerulion-connectd"
           cp "target/$TARGET/release/cerulion-remoted" "$stage/cerulion-remoted"
+          cp "target/$TARGET/release/cerulion-rcpd" "$stage/cerulion-rcpd"
           cp tools/scripts/install_rust.sh "$stage/install_rust.sh"
           cp LICENSE README.md "$stage/"
           cp docs/legal/NOTICE docs/legal/LICENSE-BSD-3-CLAUSE "$stage/"
           cp THIRD-PARTY-LICENSES.md "$stage/"
-          chmod +x "$stage"/cerulion "$stage"/cerulion-netd "$stage"/cerulion-connectd "$stage"/cerulion-remoted
+          chmod +x "$stage"/cerulion "$stage"/cerulion-netd "$stage"/cerulion-connectd "$stage"/cerulion-remoted "$stage"/cerulion-rcpd
+          # The agent harness ships beside the binaries on every target: the
+          # CLI resolves `harness/` in its own directory, the sibling rule the
+          # rmw library and cerulion-connectd follow. The source is the tagged
+          # commit's tree exactly (no untracked, ignored or changed file), and
+          # stage_harness.sh copies it without its development files, refuses
+          # any entry that is not a regular file or directory, and removes
+          # group and other write.
+          if [ ! -d harness ] || [ -L harness ]; then
+            echo "::error::the tagged tree has no harness/ directory to ship beside the CLI"
+            exit 1
+          fi
+          stray=$(git status --porcelain --ignored -- harness)
+          if [ -n "$stray" ]; then
+            echo "::error::harness/ differs from the tagged commit:"
+            printf '%s\n' "$stray"
+            exit 1
+          fi
+          tools/scripts/stage_harness.sh harness "$stage/harness"
           case "$TARGET" in
             *-unknown-linux-gnu)
               rmw="$RUNNER_TEMP/rmw/librmw_cerulion.so"
@@ -319,7 +382,10 @@ jobs:
               chmod +x "$stage/libcerulion_heaphook.so"
               ;;
           esac
-          tar czf "$archive" -C "$RUNNER_TEMP" "$stem"
+          # COPYFILE_DISABLE keeps macOS tar from adding `._` metadata files
+          # for any extended attribute, so every archive holds the staged
+          # files and nothing else.
+          COPYFILE_DISABLE=1 tar czf "$archive" -C "$RUNNER_TEMP" "$stem"
           if command -v sha256sum >/dev/null 2>&1; then
             (cd "$RUNNER_TEMP" && sha256sum "$stem.tar.gz" > "$stem.tar.gz.sha256")
           else
@@ -340,7 +406,7 @@ jobs:
           stage="$RUNNER_TEMP/cerulion-${VERSION}-${TARGET}"
           docker run --rm -v "$stage":/s:ro "$FOCAL_IMAGE" sh -euxc '
             ldd --version | head -n 1
-            for program in cerulion cerulion-netd cerulion-connectd cerulion-remoted; do
+            for program in cerulion cerulion-netd cerulion-connectd cerulion-remoted cerulion-rcpd; do
               "/s/$program" --version
             done
             CERULION_HEAPHOOK_DEBUG=1 LD_PRELOAD=/s/libcerulion_heaphook.so \
@@ -383,7 +449,7 @@ jobs:
           (cd "$RUNNER_TEMP/debs" && sha256sum "$(basename "$deb")" > "$(basename "$deb").sha256")
 
       - name: Upload release artifact
-        uses: actions/upload-artifact@ea165f8d65b6e75b540449e92b4886f43607fa02 # v4.6.2
+        uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
         with:
           name: cerulion-${{ steps.version.outputs.version }}-${{ matrix.target }}
           path: |
@@ -393,7 +459,7 @@ jobs:
 
       - name: Upload Debian artifact
         if: (startsWith(matrix.target, 'x86_64-unknown-linux') || startsWith(matrix.target, 'aarch64-unknown-linux')) && steps.debian.outputs.eligible == 'true'
-        uses: actions/upload-artifact@ea165f8d65b6e75b540449e92b4886f43607fa02 # v4.6.2
+        uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
         with:
           name: cerulion-${{ steps.version.outputs.version }}-${{ matrix.target }}-deb
           path: |
@@ -413,7 +479,7 @@ jobs:
     if: github.event_name != 'workflow_dispatch' || inputs.smoke_tag == ''
     runs-on: ubuntu-22.04
     steps:
-      - uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262 # v4.4.0
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
 
       - name: Package the facade
         id: package
@@ -423,7 +489,7 @@ jobs:
           echo "version=$version" >> "$GITHUB_OUTPUT"
 
       - name: Upload the facade artifact
-        uses: actions/upload-artifact@ea165f8d65b6e75b540449e92b4886f43607fa02 # v4.6.2
+        uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
         with:
           name: cerulion-android-java-${{ steps.package.outputs.version }}
           path: |
@@ -450,7 +516,7 @@ jobs:
           - target: aarch64-unknown-linux-gnu
             runs_on: ubuntu-22.04-arm
     steps:
-      - uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262 # v4.4.0
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
 
       # Computed here rather than read off the `build` job: a matrix job's
       # outputs come from whichever leg finishes last, and the macOS legs
@@ -468,7 +534,7 @@ jobs:
 
       - name: Download the Debian package for this target
         if: steps.debian.outputs.eligible == 'true'
-        uses: actions/download-artifact@d3f86a106a0bac45b974a628896c90dbdf5c8093 # v4.3.0
+        uses: actions/download-artifact@9000827ccba6bdab643e8b6fd33ac0654aef8333 # v8.0.2
         with:
           pattern: cerulion-*-${{ matrix.target }}-deb
           path: ${{ runner.temp }}/debs
@@ -486,7 +552,7 @@ jobs:
 
       - name: Upload verification logs
         if: always()
-        uses: actions/upload-artifact@ea165f8d65b6e75b540449e92b4886f43607fa02 # v4.6.2
+        uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
         with:
           name: rmw-verify-${{ matrix.target }}
           path: |
@@ -494,10 +560,133 @@ jobs:
             ${{ runner.temp }}/rmw-verify/*.log
           if-no-files-found: ignore
 
+  # Packs the Humble rmw archives once, the way the release job packs the
+  # Lyrical ones: the Humble library, plus the heap hook and the license
+  # files from the Linux archive of the same target, so CERULION_LIB_DIR can
+  # name the versioned folder that holds the library. `verify-rmw-humble` checks these
+  # tarballs and `release` uploads the same files, so the check covers the
+  # archive that ships. Runs on a plain dispatch too, so it can be proven
+  # without pushing a tag.
+  package-rmw-humble:
+    name: Package the Humble rmw archives
+    if: github.event_name != 'workflow_dispatch' || inputs.smoke_tag == ''
+    needs: [build, rmw-humble]
+    runs-on: ubuntu-22.04
+    timeout-minutes: 15
+    steps:
+      - name: Read the workspace version
+        uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+
+      - name: Download the Linux archives
+        uses: actions/download-artifact@9000827ccba6bdab643e8b6fd33ac0654aef8333 # v8.0.2
+        with:
+          pattern: cerulion-*
+          path: release-assets
+          merge-multiple: true
+
+      - name: Download the Humble rmw library for x86_64
+        uses: actions/download-artifact@9000827ccba6bdab643e8b6fd33ac0654aef8333 # v8.0.2
+        with:
+          name: rmw-humble-x86_64-unknown-linux-gnu
+          path: rmw-humble/rmw-humble-x86_64-unknown-linux-gnu
+
+      - name: Download the Humble rmw library for aarch64
+        uses: actions/download-artifact@9000827ccba6bdab643e8b6fd33ac0654aef8333 # v8.0.2
+        with:
+          name: rmw-humble-aarch64-unknown-linux-gnu
+          path: rmw-humble/rmw-humble-aarch64-unknown-linux-gnu
+
+      - name: Package the Humble rmw archives
+        run: |
+          set -eu
+          version=$(tools/scripts/workspace_version.sh)
+          mkdir -p humble-assets
+          for target in x86_64-unknown-linux-gnu aarch64-unknown-linux-gnu; do
+            main="release-assets/cerulion-${version}-${target}.tar.gz"
+            lib="rmw-humble/rmw-humble-${target}/librmw_cerulion.so"
+            [ -f "$main" ] || { echo "::error::no $main to take the heap hook from"; exit 1; }
+            [ -f "$lib" ] || { echo "::error::the rmw-humble job left no librmw_cerulion.so for $target"; exit 1; }
+            stem="cerulion-rmw-humble-${version}-${target}"
+            src="extract/cerulion-${version}-${target}"
+            mkdir -p "$stem" extract
+            tar xzf "$main" -C extract
+            cp "$lib" "$stem/librmw_cerulion.so"
+            cp "$src/libcerulion_heaphook.so" "$src/LICENSE" "$src/NOTICE" "$src/LICENSE-BSD-3-CLAUSE" "$src/THIRD-PARTY-LICENSES.md" "$stem/"
+            tools/scripts/render_humble_rmw_readme.sh "$version" "$stem/README.md"
+            chmod 0644 "$stem/README.md"
+            chmod +x "$stem/librmw_cerulion.so" "$stem/libcerulion_heaphook.so"
+            tar czf "humble-assets/$stem.tar.gz" "$stem"
+            (cd humble-assets && sha256sum "$stem.tar.gz" > "$stem.tar.gz.sha256")
+            rm -rf "$stem" extract
+          done
+          ls -l humble-assets
+
+      - name: Upload the Humble rmw archives
+        uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
+        with:
+          name: cerulion-rmw-humble
+          path: humble-assets/*
+          if-no-files-found: error
+
+  # Checks the packed Humble rmw archives in ros:humble-ros-base (Ubuntu
+  # 22.04), natively on each architecture, through the shipped CLI: the
+  # bundled Jazzy library must be refused on Humble by the distro guard, and
+  # the Humble archive must carry a talker to a listener. A Humble archive
+  # that fails this must never be published. Runs on a plain dispatch too.
+  verify-rmw-humble:
+    name: Verify the Humble rmw archive ${{ matrix.target }}
+    if: github.event_name != 'workflow_dispatch' || inputs.smoke_tag == ''
+    needs: [build, package-rmw-humble]
+    runs-on: ${{ matrix.runs_on }}
+    timeout-minutes: 30
+    strategy:
+      fail-fast: false
+      matrix:
+        include:
+          - target: x86_64-unknown-linux-gnu
+            runs_on: ubuntu-22.04
+          - target: aarch64-unknown-linux-gnu
+            runs_on: ubuntu-22.04-arm
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+
+      - name: Download the Linux archive for this target
+        uses: actions/download-artifact@9000827ccba6bdab643e8b6fd33ac0654aef8333 # v8.0.2
+        with:
+          pattern: cerulion-*
+          path: release-assets
+          merge-multiple: true
+
+      - name: Download the Humble rmw archives
+        uses: actions/download-artifact@9000827ccba6bdab643e8b6fd33ac0654aef8333 # v8.0.2
+        with:
+          name: cerulion-rmw-humble
+          path: humble-assets
+
+      - name: Check the Humble rmw archive in ros:humble-ros-base
+        env:
+          TARGET: ${{ matrix.target }}
+        run: |
+          set -eu
+          version=$(tools/scripts/workspace_version.sh)
+          main="release-assets/cerulion-${version}-${TARGET}.tar.gz"
+          humble="humble-assets/cerulion-rmw-humble-${version}-${TARGET}.tar.gz"
+          # The Linux archive's own checksum must hold too.
+          (cd release-assets && sha256sum -c "cerulion-${version}-${TARGET}.tar.gz.sha256")
+          tools/scripts/verify_rmw_humble_archive.sh "$main" "$humble" "$TARGET" "$RUNNER_TEMP/rmw-humble-verify"
+
+      - name: Upload verification logs
+        if: always()
+        uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
+        with:
+          name: rmw-humble-verify-${{ matrix.target }}
+          path: ${{ runner.temp }}/rmw-humble-verify/
+          if-no-files-found: ignore
+
   release:
     name: Publish GitHub Release assets
     if: startsWith(github.ref, 'refs/tags/v') && github.event_name == 'push'
-    needs: [build, android-java, verify-rmw, rmw-lyrical]
+    needs: [build, android-java, verify-rmw, rmw-lyrical, verify-rmw-humble]
     runs-on: ubuntu-22.04
     permissions:
       contents: write
@@ -510,17 +699,37 @@ jobs:
       # `cerulion-*` artifact too, so it is a release asset with its line in
       # SHA256SUMS.
       - name: Download build artifacts
-        uses: actions/download-artifact@d3f86a106a0bac45b974a628896c90dbdf5c8093 # v4.3.0
+        uses: actions/download-artifact@9000827ccba6bdab643e8b6fd33ac0654aef8333 # v8.0.2
         with:
           pattern: cerulion-*
           path: release-assets
           merge-multiple: true
 
-      - name: Download the Lyrical rmw libraries
-        uses: actions/download-artifact@d3f86a106a0bac45b974a628896c90dbdf5c8093 # v4.3.0
+      # The Humble rmw archives, packed once by package-rmw-humble and checked
+      # by verify-rmw-humble, land beside the other assets, so SHA256SUMS
+      # covers them.
+      - name: Download the Humble rmw archives
+        uses: actions/download-artifact@9000827ccba6bdab643e8b6fd33ac0654aef8333 # v8.0.2
         with:
-          pattern: rmw-lyrical-*
-          path: rmw-lyrical
+          name: cerulion-rmw-humble
+          path: release-assets
+
+      # One download per target, by name, into a folder named for its
+      # artifact, which is where the packaging step below reads each library.
+      # A pattern download does not pin that folder: download-artifact v5 and
+      # later extract a pattern that matches one artifact straight into
+      # `path`, without the artifact-name folder.
+      - name: Download the Lyrical rmw library for x86_64
+        uses: actions/download-artifact@9000827ccba6bdab643e8b6fd33ac0654aef8333 # v8.0.2
+        with:
+          name: rmw-lyrical-x86_64-unknown-linux-gnu
+          path: rmw-lyrical/rmw-lyrical-x86_64-unknown-linux-gnu
+
+      - name: Download the Lyrical rmw library for aarch64
+        uses: actions/download-artifact@9000827ccba6bdab643e8b6fd33ac0654aef8333 # v8.0.2
+        with:
+          name: rmw-lyrical-aarch64-unknown-linux-gnu
+          path: rmw-lyrical/rmw-lyrical-aarch64-unknown-linux-gnu
 
       # The Lyrical rmw is a separate asset: the library bakes in the distro it
       # was built for and refuses a mismatched ROS_DISTRO, and the CLI looks for
@@ -623,7 +832,7 @@ jobs:
             runs_on: macos-15
     steps:
       - name: Checkout release source
-        uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262 # v4.4.0
+        uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
         with:
           # The release under test, not the dispatched branch: the installer
           # and the crates-io wait script must be the tag's own. Qualified, so
@@ -712,10 +921,17 @@ jobs:
           printf '%s\n' "$actual" | grep -F "$expected" >/dev/null ||
             { echo "::error::cerulion --version did not contain $expected"; exit 1; }
           # The installer places every program beside the CLI. v1.0.0
-          # predates cerulion-remoted; every later release carries it.
+          # predates cerulion-remoted; every later release carries it. Releases
+          # whose check_no_dev_issuer.sh lists cerulion_rcpd carry cerulion-rcpd.
           programs="cerulion-netd cerulion-connectd"
           if [ "$TAG" != v1.0.0 ]; then
             programs="$programs cerulion-remoted"
+          fi
+          has_rcpd=0
+          if [ -f source-checkout/tools/scripts/check_no_dev_issuer.sh ] &&
+             grep -qw cerulion_rcpd source-checkout/tools/scripts/check_no_dev_issuer.sh; then
+            programs="$programs cerulion-rcpd"
+            has_rcpd=1
           fi
           for program in $programs; do
             [ -x "$RUNNER_TEMP/cerulion-bin/$program" ] ||
@@ -724,6 +940,10 @@ jobs:
           if [ "$TAG" != v1.0.0 ]; then
             "$RUNNER_TEMP/cerulion-bin/cerulion-remoted" --version | grep -F "$expected" >/dev/null ||
               { echo "::error::cerulion-remoted --version did not contain $expected"; exit 1; }
+          fi
+          if [ "$has_rcpd" -eq 1 ]; then
+            "$RUNNER_TEMP/cerulion-bin/cerulion-rcpd" --version | grep -F "$expected" >/dev/null ||
+              { echo "::error::cerulion-rcpd --version did not contain $expected"; exit 1; }
           fi
           # The Linux archive carries the ROS 2 Jazzy rmw and the heap hook,
           # and the installer places both beside the CLI; macOS archives
@@ -734,6 +954,39 @@ jobs:
                 { echo "::error::the installer did not place $library beside the CLI"; exit 1; }
             done
           fi
+          # Every archive of a tag whose tree holds harness/ carries it, and
+          # the installer places it beside the CLI byte for byte: the tree the
+          # tag's stage_harness.sh stages from it. A tag cut before harness/
+          # existed carries none.
+          if [ -d source-checkout/harness ]; then
+            if [ ! -d "$RUNNER_TEMP/cerulion-bin/harness" ] || [ -L "$RUNNER_TEMP/cerulion-bin/harness" ]; then
+              echo "::error::the installer did not place harness/ beside the CLI"
+              exit 1
+            fi
+            want="$RUNNER_TEMP/harness-want"
+            source-checkout/tools/scripts/stage_harness.sh source-checkout/harness "$want"
+            diff -r "$want" "$RUNNER_TEMP/cerulion-bin/harness" ||
+              { echo "::error::the installed harness/ differs from the tag's staged harness"; exit 1; }
+            # diff compares bytes only; the executable files must match too.
+            (cd "$want" && find . -type f -perm -0100 | LC_ALL=C sort) > "$RUNNER_TEMP/harness-exec.want"
+            (cd "$RUNNER_TEMP/cerulion-bin/harness" && find . -type f -perm -0100 | LC_ALL=C sort) > "$RUNNER_TEMP/harness-exec.got"
+            diff "$RUNNER_TEMP/harness-exec.want" "$RUNNER_TEMP/harness-exec.got" ||
+              { echo "::error::the installed harness/ marks other files executable than the tag's staged harness"; exit 1; }
+          fi
+
+      # The installed harness is the one the benchmark measured. With no
+      # CERULION_HARNESS_DIR and no source checkout around the install
+      # directory, `cerulion rcp bench --verify` can only find the harness
+      # beside the installed CLI; it hashes the measured code there against
+      # the harness's provenance manifests, installs nothing and needs only
+      # python3. A tag cut before harness/ existed has nothing to verify.
+      - name: Verify the installed harness
+        run: |
+          if [ ! -d source-checkout/harness ]; then
+            echo "$TAG predates the harness; nothing to verify"
+            exit 0
+          fi
+          env -u CERULION_HARNESS_DIR "$RUNNER_TEMP/cerulion-bin/cerulion" rcp bench --verify
 
       # release.yml publishes on the SAME tag push and verifies all 20 crates
       # before uploading — measured 30 min on a cold hosted runner — so the
@@ -845,7 +1098,7 @@ jobs:
 
       # The formula is rendered by a script that ships in the tree, so the
       # shape that reaches users can be checked without cutting a release.
-      - uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262 # v4.4.0
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
         if: steps.gate.outputs.update == 'true'
 
       - name: Propose the formula for this release

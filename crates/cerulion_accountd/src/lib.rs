@@ -73,20 +73,25 @@ pub use config::{
     ServiceConfig, DEFAULT_BIND, DEFAULT_REFRESH_REUSE_WINDOW_NS, MAX_REFRESH_REUSE_WINDOW_NS,
     REFRESH_REUSE_WINDOW_ENV, SEC_NS,
 };
-pub use db::{Db, EpochRow, PreviousRotation, RevocationTarget, RobotChallengeIssue, RobotRow};
+pub use db::{
+    Db, EpochRow, PreviousRotation, RevocationTarget, RobotChallengeIssue, RobotRow,
+    ServiceAccountRow, DEFAULT_ACCOUNT_PRUNE_WINDOW_NS, DEFAULT_DEVICE_PRUNE_WINDOW_NS,
+    EPOCH_PRUNE_SKEW_NS,
+};
 pub use device_code::{
     insert_with_collision_retry, poll_outcome, should_record_poll, AttemptOutcome,
     DeviceCodeSnapshot, DeviceCodeState, PollOutcome, RetryGiveUp,
 };
 pub use error::{AccountdError, Result};
-pub use hash::hash_token;
+pub use hash::{hash_token, hash_token_bytes};
 pub use oauth::{
     pkce_challenge, pkce_pair, CapturingEmailSender, EmailSender, GitHubProvider, GoogleProvider,
     Identity, IdentityResolver, LoggingEmailSender, Provider, Providers, UnconfiguredResolver,
 };
+pub use rng::SERVICE_ACCOUNT_TOKEN_PREFIX;
 pub use session::{
-    authenticate_session, derive_rotated_pair, evaluate_refresh, reuse_window_open,
-    RefreshDecision, SessionAuth, SessionSnapshot,
+    authenticate_service_account, authenticate_session, derive_rotated_pair, evaluate_refresh,
+    reuse_window_open, RefreshDecision, ServiceAccountSnapshot, SessionAuth, SessionSnapshot,
 };
 pub use supabase::{
     JwksSource, ReqwestJwksSource, StaticJwksSource, SupabaseClaims, SupabaseConfig,

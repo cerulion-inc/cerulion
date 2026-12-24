@@ -15,18 +15,11 @@ name: Advisory audit (cargo-deny, scheduled)
 # and `tools/scripts/advisory_issue.sh` records the result on ONE issue carrying
 # the `security` label that `.github/labels.yml` declares. That script reads the
 # log as well as the exit status, because the classes do not all land the same way
-# under `tools/release/deny.toml`: a vulnerability or notice advisory on any crate
-# in the resolved graph, and an unmaintained advisory, which that file leaves at
-# scope `all`, each render as `error[<class>]` and exit nonzero; the yanked class
-# that file holds at warn level renders as `warning[yanked]` and exits 0, so the
-# exit status alone would overlook a yanked crate.
-#
-# WHAT STAYS SILENT. `unsound` is a scope key, and that file leaves it at the
-# cargo-deny 0.20.2 default `workspace`: an unsound advisory is reported only when
-# at least one DIRECT dependent of the crate is a workspace member. An unsound
-# advisory on a crate reached only through third-party edges emits no diagnostic
-# and the check exits 0, so neither this run nor the per-change `Dependency Audit
-# (cargo-deny)` job reading the same file sees it.
+# under `tools/release/deny.toml`: a vulnerability, notice, unmaintained
+# (default scope `all`) or unsound (`unsound = "all"`) advisory on any crate in
+# the resolved graph renders as `error[<class>]` and exits nonzero; the yanked
+# class that file holds at warn level renders as `warning[yanked]` and exits 0,
+# so the exit status alone would overlook a yanked crate.
 #
 # A `warning[index-failure]` is cargo-deny's own, one per crate whose registry
 # index query failed, at warn level and exit 0: the registry query failed, so the
@@ -66,7 +59,7 @@ jobs:
     runs-on: ubuntu-latest
     timeout-minutes: 15
     steps:
-      - uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262 # v4.4.0
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
 
       # The installer, version and checksum `ci.yml`'s Dependency Audit job
       # uses, behind a restore of the pinned tool tarballs `ci.yml`'s
@@ -78,7 +71,7 @@ jobs:
         run: ./tools/scripts/tool_tarball_cache.sh key >> "$GITHUB_OUTPUT"
 
       - name: Restore the pinned tool tarballs
-        uses: actions/cache/restore@0057852bfaa89a56745cba8c7296529d2fc39830 # v4.3.0
+        uses: actions/cache/restore@55cc8345863c7cc4c66a329aec7e433d2d1c52a9 # v6.1.0
         with:
           path: ~/.cache/cerulion-tool-tarballs
           key: ${{ steps.tool-tarballs-key.outputs.key }}
@@ -116,8 +109,11 @@ jobs:
       # permission above. The status reaches the script through `env`, not
       # through an expression expanded into the shell. The script reads the JSON
       # log with `jq`, which the ubuntu runner image carries; it refuses with a
-      # message of its own if `jq` is ever absent.
+      # message of its own if `jq` is ever absent. Gated to the default branch
+      # so a manual `workflow_dispatch` on another ref still prints the audit
+      # log without writing that ref's reading onto the shared issue.
       - name: Record the result on one issue
+        if: github.ref == format('refs/heads/{0}', github.event.repository.default_branch)
         shell: bash
         env:
           GH_TOKEN: ${{ github.token }}
