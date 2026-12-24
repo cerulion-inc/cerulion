@@ -50,10 +50,16 @@ on:
     branches: [main]
     paths:
       - 'examples/perception/**'
+      - 'tools/ci/rust_stable.txt'
+      - 'tools/ci/read_rust_stable.sh'
+      - '.github/actions/setup-rust/action.yml'
       - '.github/workflows/examples-replay.yml'
   pull_request:
     paths:
       - 'examples/perception/**'
+      - 'tools/ci/rust_stable.txt'
+      - 'tools/ci/read_rust_stable.sh'
+      - '.github/actions/setup-rust/action.yml'
       - '.github/workflows/examples-replay.yml'
   schedule:
     # 07:30 UTC daily: off the hour, where scheduled-run contention peaks.

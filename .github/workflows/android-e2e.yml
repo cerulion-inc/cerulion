@@ -41,6 +41,9 @@ on:
       - 'Cargo.lock'
       - 'tools/scripts/android_e2e_probe_verdict.sh'
       - 'tools/scripts/android_emulator_e2e.sh'
+      - 'tools/ci/rust_stable.txt'
+      - 'tools/ci/read_rust_stable.sh'
+      - '.github/actions/setup-rust/action.yml'
       - '.github/workflows/android-e2e.yml'
   pull_request:
     paths:
@@ -76,6 +79,9 @@ on:
       - 'Cargo.lock'
       - 'tools/scripts/android_e2e_probe_verdict.sh'
       - 'tools/scripts/android_emulator_e2e.sh'
+      - 'tools/ci/rust_stable.txt'
+      - 'tools/ci/read_rust_stable.sh'
+      - '.github/actions/setup-rust/action.yml'
       - '.github/workflows/android-e2e.yml'
   # A `merge_group` run is treated like a `pull_request` run. The queue's
   # required contexts must appear with the same names, so this trigger is

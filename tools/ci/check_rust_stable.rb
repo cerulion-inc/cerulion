@@ -6,6 +6,12 @@ require 'yaml'
 
 ROOT = File.expand_path('../..', __dir__)
 MSRV = '1.95.0'
+SETUP_ACTION = './.github/actions/setup-rust'
+SETUP_INPUTS = %w[
+  tools/ci/rust_stable.txt
+  tools/ci/read_rust_stable.sh
+  .github/actions/setup-rust/action.yml
+].freeze
 STABLE_LITERAL = /\A(?:stable(?:-[\w-]+)?|\d+\.\d+(?:\.\d+)?(?:-[\w-]+)?)\z/i
 TOOLCHAIN_KEY = /(?:^|[_-])toolchain\z/i
 SHELL_LITERAL = /
@@ -43,16 +49,49 @@ def scan(node, context, failures)
   end
 end
 
+def check_path_filters(workflow, file, failures)
+  jobs = workflow.fetch('jobs', {})
+  return unless jobs.values.any? do |job|
+    Array(job['steps']).any? { |step| step['uses'].to_s.delete_suffix('/') == SETUP_ACTION }
+  end
+
+  # Psych uses YAML 1.1, so an unquoted "on" key is parsed as true.
+  triggers = workflow.fetch('on', workflow[true])
+  return unless triggers.is_a?(Hash)
+
+  triggers.each do |event, filters|
+    next unless filters.is_a?(Hash)
+    if filters.key?('paths-ignore')
+      failures << "#{file}.on.#{event}: use paths to include the shared Rust setup inputs"
+    end
+    next unless filters.key?('paths')
+
+    includes = Array(filters['paths'])
+    # A later negated glob can override an earlier include. Keep explicit
+    # shared inputs after all exclusions rather than guessing the glob match.
+    last_exclusion = includes.rindex { |path| path.to_s.start_with?('!') } || -1
+    missing = SETUP_INPUTS - includes.drop(last_exclusion + 1)
+    next if missing.empty?
+
+    failures << "#{file}.on.#{event}.paths: include #{missing.join(', ')}"
+  end
+end
+
 abort 'Invalid stable Rust pin' unless system('bash', "#{ROOT}/tools/ci/read_rust_stable.sh", out: File::NULL)
 paths = ARGV.empty? ? Dir.glob("#{ROOT}/.github/workflows/*.{yml,yaml}") : ARGV
 failures = []
 paths.sort.each do |file|
-  scan(YAML.safe_load(File.read(file), aliases: true), File.basename(file), failures)
+  workflow = YAML.safe_load(File.read(file), aliases: true)
+  name = File.basename(file)
+  literals = []
+  scan(workflow, name, literals)
+  literals.uniq.each do |location|
+    failures << "#{location}: read stable Rust from tools/ci/rust_stable.txt via #{SETUP_ACTION}"
+  end
+  check_path_filters(workflow, name, failures)
 end
 unless failures.empty?
-  failures.uniq.each do |location|
-    warn "#{location}: read stable Rust from tools/ci/rust_stable.txt via ./.github/actions/setup-rust"
-  end
+  failures.each { |message| warn message }
   exit 1
 end
 puts "Stable Rust policy: checked #{paths.size} workflow(s)"

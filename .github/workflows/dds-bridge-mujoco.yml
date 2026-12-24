@@ -12,10 +12,16 @@ on:
     branches: [main]
     paths:
       - 'examples/go2/**'
+      - 'tools/ci/rust_stable.txt'
+      - 'tools/ci/read_rust_stable.sh'
+      - '.github/actions/setup-rust/action.yml'
       - '.github/workflows/dds-bridge-mujoco.yml'
   pull_request:
     paths:
       - 'examples/go2/**'
+      - 'tools/ci/rust_stable.txt'
+      - 'tools/ci/read_rust_stable.sh'
+      - '.github/actions/setup-rust/action.yml'
       - '.github/workflows/dds-bridge-mujoco.yml'
   schedule:
     # 07:45 UTC daily: off the hour to avoid scheduled-run contention.
