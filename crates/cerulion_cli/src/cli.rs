@@ -2376,7 +2376,9 @@ pub enum BagAction {
         duration: Option<u64>,
         /// Milliseconds to wait for each topic's first valid frame before
         /// creating the bag, so its channel can carry the real wire schema
-        /// hash. Frames seen during the wait are recorded, not dropped. A topic
+        /// hash. Frames seen during the wait are recorded, not dropped, except
+        /// that once a topic has staged 4 MiB of headerless data, further
+        /// headerless frames are dropped and counted as lost. A topic
         /// without a valid wire header when the window ends has its channel
         /// registration deferred until its first valid frame arrives, and is
         /// then registered with its real wire schema hash and resolved name. If

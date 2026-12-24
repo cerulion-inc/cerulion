@@ -638,6 +638,30 @@ fn slice_preserves_early_and_late_schema_catalog_copies() {
         2,
         "sliced bag must retain both __cerulion/schemas.json catalog attachments"
     );
+    let (source_attachments, _) = BagReader::open(&input)
+        .unwrap()
+        .data_section_attachments_and_metadata()
+        .unwrap();
+    let source_catalogs: Vec<Vec<u8>> = source_attachments
+        .into_iter()
+        .filter(|a| a.name == cerulion_bag::SCHEMA_DOCS_ATTACHMENT)
+        .map(|a| a.data)
+        .collect();
+    let (output_attachments, _) = reader.data_section_attachments_and_metadata().unwrap();
+    let output_catalogs: Vec<Vec<u8>> = output_attachments
+        .into_iter()
+        .filter(|a| a.name == cerulion_bag::SCHEMA_DOCS_ATTACHMENT)
+        .map(|a| a.data)
+        .collect();
+    assert_eq!(source_catalogs.len(), 2, "precondition: two source copies");
+    assert_ne!(
+        source_catalogs[0], source_catalogs[1],
+        "precondition: the early and late copies differ"
+    );
+    assert_eq!(
+        output_catalogs, source_catalogs,
+        "sliced bag must keep both catalog copies byte for byte, in file order"
+    );
     let cat = reader
         .schema_catalog()
         .expect("sliced bag must preserve merged schema catalog");
