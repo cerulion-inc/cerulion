@@ -946,6 +946,37 @@ for race_stuck in cargo-lock rustup-lock download; do
         fi
     done
 done
+# Removing a rejected candidate link can fail. The helper must then stop
+# trying further candidates and keep the link recorded, so that cleanup still
+# removes it. The rm stand-in refuses only the first removal of the proxy path,
+# so cleanup's own attempt can succeed.
+race_stuck_once=$work/race-stuck-once
+mkdir -p "$race_stuck_once"
+cat > "$race_stuck_once/rm" <<'EOF'
+#!/bin/sh
+set -eu
+for last do :; done
+if [ "$last" = "$RACE_PATH" ] && [ ! -e "$RACE_CASE/rm-refused" ]; then
+    : > "$RACE_CASE/rm-refused"
+    : > "$RACE_CASE/fired"
+    printf 'rm: %s: Operation not permitted\n' "$last" >&2
+    exit 1
+fi
+PATH=$RACE_REAL_BIN
+exec rm "$@"
+EOF
+chmod +x "$race_stuck_once/rm"
+for race_name in rustc cargo; do
+    race_case "stuck-removal-$race_name" "$race_name"
+    race_run "$race_stuck_once:$race_wrapper/bin"
+    race_expect_fired
+    race_expect_status 1
+    for race_proxy in rustup rustc cargo; do
+        [ ! -e "$race_cargo/bin/$race_proxy" ] && [ ! -L "$race_cargo/bin/$race_proxy" ] ||
+            race_fail "cleanup left the helper's bin/$race_proxy"
+    done
+    race_expect_unlocked
+done
 [ "$race_failures" -eq 0 ] ||
     { printf 'error: %s proxy ownership checks failed\n' "$race_failures" >&2; exit 1; }
 

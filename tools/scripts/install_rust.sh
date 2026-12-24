@@ -384,9 +384,9 @@ create_tool_proxy() {
             return 0
         fi
         # A link that cannot be removed stays recorded, for cleanup to retry.
-        if remove_created_proxy "$proxy_path" "$link_identity"; then
-            record_created_proxy "$proxy_name" ''
-        fi
+        # Trying another candidate would fail on the occupied path and forget it.
+        remove_created_proxy "$proxy_path" "$link_identity" || return 1
+        record_created_proxy "$proxy_name" ''
     done
     return 1
 }
