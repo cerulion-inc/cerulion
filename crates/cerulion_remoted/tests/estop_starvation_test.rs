@@ -473,6 +473,10 @@ async fn shared_endpoint_outbound_saturation_does_not_delay_estop_delivery() {
     )
     .await
     .expect("inbound e-stop delivered during outbound saturation");
+    eprintln!(
+        "estop_outbound_saturation: estop_delay_us={}",
+        started.elapsed().as_micros()
+    );
     assert!(started.elapsed() < ESTOP_CEILING);
     assert_eq!(engaged["engaged"], true);
     assert_eq!(
@@ -488,6 +492,9 @@ async fn shared_endpoint_outbound_saturation_does_not_delay_estop_delivery() {
     verify_chain(&receipts).unwrap();
     staller.abort();
     let _ = staller.await;
+    // Each close duration goes to this test's own output, so any run, a CI run
+    // included, shows where its teardown spent its time.
+    let closing = Instant::now();
     tokio::task::spawn_blocking(move || {
         drop(service);
         for worker in workers {
@@ -496,8 +503,17 @@ async fn shared_endpoint_outbound_saturation_does_not_delay_estop_delivery() {
     })
     .await
     .unwrap();
+    let drop_service_us = closing.elapsed().as_micros();
+    eprintln!("estop_outbound_saturation: drop_service_us={drop_service_us}");
+    let close_robot = Instant::now();
     common::bounded("shared endpoint close", robot.close()).await;
+    let close_robot_us = close_robot.elapsed().as_micros();
+    eprintln!("estop_outbound_saturation: close_robot_us={close_robot_us}");
+    let close_client = Instant::now();
     common::bounded("e-stop client close", estop_client.close()).await;
+    let close_client_us = close_client.elapsed().as_micros();
+    let close_ms = closing.elapsed().as_millis();
+    eprintln!("estop_outbound_saturation: close_client_us={close_client_us} close_ms={close_ms}");
 }
 
 /// Run an ops client closure on an OS thread (not tokio's blocking pool) so the
