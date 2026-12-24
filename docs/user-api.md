@@ -312,8 +312,8 @@ a service need an access row with the teleoperate capability; a snapshot
 needs observe. The output and exit codes are the local ones; a snapshot's
 JPEG is written on this machine. A robot that cannot be reached exits 3, and
 one that refuses the call exits 1 with its reason. A remote
-`topic pub --robot` request is capped at 500 ms of publishing from first
-frame to last (`(times - 1) / rate <= 0.5 s`, default 1 Hz when `--rate`
+`topic pub --robot` request is capped at a 500 ms first-to-last
+span (`(times - 1) / rate <= 0.5 s`, default 1 Hz when `--rate`
 is omitted, so `--times 2` without `--rate` is refused; a single frame
 with `--times 1` is always allowed). Requests over 500 ms are refused with
 exit 2 before anything is published, and a running remote publish stops after
@@ -325,8 +325,8 @@ would go out more than 100 ms after the robot read the request (including
 after a subscriber wait that matches or times out), the robot sends one 1 s
 transport probe before publishing and publishes nothing if it is not
 acknowledged. Worst case is about 1.5 s of publishing after the client's
-last sign of life (up to 1 s for the probe acknowledgement plus up to
-500 ms of publishing). That probe only proves the client's network process
+last sign of life (up to 1 s for the probe acknowledgement plus up to a
+500 ms first-to-last span). That probe only proves the client's network process
 is reachable: `cerulion topic pub --robot` spawns `cerulion-connectd act`
 as a child, so killing only the parent `cerulion` process can leave the
 child alive and still acknowledging probes. Ctrl+C during that wait publishes nothing only when the signal reaches the whole process group, as a terminal Ctrl+C does. A SIGINT sent to only the parent `cerulion` process leaves `cerulion-connectd act` running, and it still publishes, the same as in 2.2.0. A request delayed in transit

@@ -666,7 +666,7 @@ one-way QUIC stream with a 1 s total budget (outside the e-stop lease lock,
 watching e-stop, shutdown, and connection close) and publishes nothing if it
 is not acknowledged. Worst case is about 1.5 s of publishing after the
 client's last sign of life (up to 1 s for the probe acknowledgement plus up
-to 500 ms of publishing). The probe only proves the client's network process
+to a 500 ms first-to-last span). The probe only proves the client's network process
 is alive (killing only the parent `cerulion` CLI process can leave its
 `cerulion-connectd act` child alive and still acknowledging probes); Ctrl+C during the subscriber wait publishes nothing only when the signal reaches the whole process group, and a SIGINT sent to only the parent `cerulion` process leaves `cerulion-connectd act` running and it still publishes, the same as in 2.2.0; a request
 delayed in transit that finds a subscriber immediately skips the probe; if the

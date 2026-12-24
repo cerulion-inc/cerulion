@@ -472,7 +472,7 @@ fn format_publish_span(span: Duration) -> String {
 fn remote_publish_span_refusal(times: u64, rate_hz: Option<f64>, span: Duration) -> CerudError {
     let limit_ms = MAX_REMOTE_PUBLISH_SPAN.as_millis();
     usage(format!(
-        "this robot accepts at most {limit_ms} ms of publishing per remote request; {times} messages {} would take {}. Nothing was published. Send fewer messages, or use a higher rate that fits in {limit_ms} ms.",
+        "remote publish refused: {times} frames {} would span {} from first to last, over the {limit_ms} ms limit. Nothing was published. Send fewer frames, or raise --rate so the first-to-last span is {limit_ms} ms or less.",
         format_rate_clause(rate_hz),
         format_publish_span(span),
     ))
@@ -1333,19 +1333,19 @@ impl TopicPublishVerb {
                     )));
                 }
                 return Err(verb_error(VerbError::Unavailable(format!(
-                    "the publish was stopped after {sent} of {times} messages because the client connection closed{skipped}."
+                    "the publish was stopped after {sent} of {times} frames because the client connection closed{skipped}."
                 ))));
             }
             // Never report a slow-run error if every requested message already went out.
             Some(Stop::SlowRun) if sent < times => {
                 if sent == 0 {
                     return Err(verb_error(VerbError::Unavailable(format!(
-                        "the publish was stopped before any message went out because it ran longer than {} ms.",
+                        "the publish was stopped before any frame went out because it ran longer than {} ms.",
                         MAX_REMOTE_PUBLISH_SPAN.as_millis()
                     ))));
                 }
                 return Err(verb_error(VerbError::Unavailable(format!(
-                    "the publish was stopped after {sent} of {times} messages because it ran longer than {} ms{skipped}.",
+                    "the publish was stopped after {sent} of {times} frames because it ran longer than {} ms{skipped}.",
                     MAX_REMOTE_PUBLISH_SPAN.as_millis()
                 ))));
             }
@@ -3396,7 +3396,7 @@ mod tests {
     fn remote_publish_refuses_spans_over_500ms_with_actionable_text() {
         let verb = TopicPublishVerb::new(lease());
 
-        // Exact draft text for 200 messages at 10 Hz (19.9 s).
+        // Exact refusal text for 200 frames at 10 Hz (19.9 s span).
         let err = verb
             .execute(&json!({
                 "topic": "/x",
@@ -3409,12 +3409,12 @@ mod tests {
         assert_eq!(class_of(err), "usage");
         assert!(
             text.contains(
-                "this robot accepts at most 500 ms of publishing per remote request; 200 messages at 10 Hz would take 19.9 s. Nothing was published. Send fewer messages, or use a higher rate that fits in 500 ms."
+                "remote publish refused: 200 frames at 10 Hz would span 19.9 s from first to last, over the 500 ms limit. Nothing was published. Send fewer frames, or raise --rate so the first-to-last span is 500 ms or less."
             ),
             "unexpected refusal text: {text}"
         );
 
-        // Just over 500 ms at 10 Hz: 7 messages = 600 ms.
+        // Just over 500 ms at 10 Hz: 7 frames = 600 ms span.
         let err = verb
             .execute(&json!({
                 "topic": "/x",
@@ -3426,11 +3426,11 @@ mod tests {
         let text = err.to_string();
         assert_eq!(class_of(err), "usage");
         assert!(
-            text.contains("7 messages at 10 Hz would take 600 ms"),
+            text.contains("7 frames at 10 Hz would span 600 ms from first to last"),
             "unexpected refusal text: {text}"
         );
 
-        // Default rate (rate_hz omitted): 2 messages at default 1 Hz = 1 s.
+        // Default rate (rate_hz omitted): 2 frames at default 1 Hz = 1 s span.
         let err = verb
             .execute(&json!({
                 "topic": "/x",
@@ -3441,7 +3441,7 @@ mod tests {
         let text = err.to_string();
         assert_eq!(class_of(err), "usage");
         assert!(
-            text.contains("2 messages at the default 1 Hz would take 1 s"),
+            text.contains("2 frames at the default 1 Hz would span 1 s from first to last"),
             "unexpected refusal text: {text}"
         );
 
@@ -3457,7 +3457,7 @@ mod tests {
         let text = err.to_string();
         assert_eq!(class_of(err), "usage");
         assert!(
-            !text.contains("would take 0.5 s") && !text.contains("would take 500 ms"),
+            !text.contains("would span 0.5 s") && !text.contains("would span 500 ms"),
             "refusal rounded over-limit span down to 500 ms: {text}"
         );
 
@@ -3543,7 +3543,7 @@ mod tests {
         assert_eq!(class_of(err), "unavailable");
         assert!(
             text.contains("the publish was stopped after ")
-                && text.contains(" of 6 messages because it ran longer than 500 ms."),
+                && text.contains(" of 6 frames because it ran longer than 500 ms."),
             "unexpected slow-run error (injected): {text}"
         );
 
@@ -3565,7 +3565,7 @@ mod tests {
         assert_eq!(class_of(err), "unavailable");
         assert!(
             text.contains("the publish was stopped after ")
-                && text.contains(" of 6 messages because it ran longer than 500 ms."),
+                && text.contains(" of 6 frames because it ran longer than 500 ms."),
             "unexpected slow-run error (process): {text}"
         );
     }
@@ -3805,7 +3805,7 @@ mod tests {
                 calls_c.fetch_add(1, Ordering::Relaxed);
                 LivenessProbeOutcome::Alive
             })),
-            request_read_at: None,
+            request_read_at: Some(Instant::now()),
         };
         let verb = TopicPublishVerb::new(lease()).with_transport(Arc::clone(&manager));
         let out = verb
@@ -3834,7 +3834,8 @@ mod tests {
                 calls_c.fetch_add(1, Ordering::Relaxed);
                 LivenessProbeOutcome::Alive
             })),
-            request_read_at: None,
+            // Read 200 ms ago, so the request is aged even if the subscriber wait ends early.
+            request_read_at: Instant::now().checked_sub(Duration::from_millis(200)),
         };
         let out = verb
             .execute_with_context(
@@ -3857,7 +3858,8 @@ mod tests {
         let ctx = ExecutionContext {
             cancel: None,
             liveness_probe: Some(Arc::new(|_, _| LivenessProbeOutcome::Unconfirmed)),
-            request_read_at: None,
+            // Read 200 ms ago, so the request is aged even if the subscriber wait ends early.
+            request_read_at: Instant::now().checked_sub(Duration::from_millis(200)),
         };
         let verb_delay = TopicPublishVerb::new(lease()).with_transport(Arc::clone(&manager));
         let err = verb_delay
@@ -3895,7 +3897,8 @@ mod tests {
                 }
                 LivenessProbeOutcome::Interrupted
             })),
-            request_read_at: None,
+            // Read 200 ms ago, so the request is aged even if the subscriber wait ends early.
+            request_read_at: Instant::now().checked_sub(Duration::from_millis(200)),
         };
         let verb_estop = TopicPublishVerb::new(estop_lease).with_transport(Arc::clone(&manager));
         let err = verb_estop
@@ -3928,7 +3931,8 @@ mod tests {
                 calls_c.fetch_add(1, Ordering::Relaxed);
                 LivenessProbeOutcome::Unconfirmed
             })),
-            request_read_at: None,
+            // Read 200 ms ago, so the request is aged even if the subscriber wait ends early.
+            request_read_at: Instant::now().checked_sub(Duration::from_millis(200)),
         };
         let ss_verb = TopicPublishVerb::new(lease())
             .with_allowed_topics(BTreeSet::from([ss_topic.clone()]))
@@ -4304,7 +4308,7 @@ mod tests {
             // Frame 1 at 0, frame 2 at 111, frame 3 at 222, frame 4 at 333,
             // frame 5 at 444, then 555 ms before frame 6: stopped after 5.
             let expected =
-                "the publish was stopped after 5 of 6 messages because it ran longer than 500 ms.";
+                "the publish was stopped after 5 of 6 frames because it ran longer than 500 ms.";
             assert!(
                 text.contains(expected),
                 "injected={injected}: expected {expected:?}, got {text:?}"
