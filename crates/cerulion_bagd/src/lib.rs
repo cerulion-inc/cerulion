@@ -1188,8 +1188,9 @@ pub struct BagdArgs {
     #[arg(long, default_value_t = DEFAULT_STATUS_PERIOD_MS)]
     pub status_period_ms: u64,
 
-    /// Grace period (ms) to wait for every attach-mode tap to see its first
-    /// message before creating the bag with placeholders for still-silent taps.
+    /// Grace period (ms) to wait for attach-mode taps to see their first
+    /// message before creating the bag; still-silent taps stay unregistered
+    /// until their first valid frame or finalize.
     #[arg(long, default_value_t = DEFAULT_SCHEMA_WAIT_MS)]
     pub schema_wait_timeout_ms: u64,
 
@@ -2785,8 +2786,8 @@ pub struct BagdConfig {
     pub ready_file: Option<PathBuf>,
     /// Status-publish cadence; `None` disables `/bagd/status`.
     pub status_period: Option<Duration>,
-    /// Schema-learning grace before creating the bag with placeholders for
-    /// still-silent attach-mode taps.
+    /// Schema-learning grace before creating the bag; still-silent attach-mode
+    /// taps stay unregistered until their first valid frame or finalize.
     pub schema_wait: Duration,
     /// The bag writer's per-chunk flush ceiling (bytes).
     pub chunk_max_bytes: usize,
@@ -14347,19 +14348,24 @@ impl Recorder {
             // channel can be registered with this real schema_hash on the very
             // same batch that flushes its first frame.
             if tap.attach_mode && tap.learned.is_none() && tap.held.len() > before {
-                // The sample is already released, so the header is re-read
-                // from the staged COPY; `bytes_before` is exactly where
-                // this pass's first frame landed.
-                let first_len = tap.held.frames[before].len;
-                let first = &tap.held.bytes[bytes_before..bytes_before + first_len];
-                if let Some(header) = WireHeader::read_from_buf(first) {
-                    let schema = attach_schema_from_header(&tap.topic, &header);
-                    tracing::info!(
-                        topic = %tap.topic,
-                        schema_hash = format!("0x{:016X}", schema.schema_hash),
-                        "bagd learned attach-mode schema (name \"unknown\", observability-grade)"
-                    );
-                    tap.learned = Some(schema);
+                // The samples are already released, so headers are re-read
+                // from the staged COPY; `bytes_before` is where this pass's
+                // first frame landed. Scan every frame staged this pass so a
+                // headerless prefix does not mask a valid frame behind it.
+                let mut off = bytes_before;
+                for f in &tap.held.frames[before..] {
+                    let slice = &tap.held.bytes[off..off + f.len];
+                    off += f.len;
+                    if let Some(header) = WireHeader::read_from_buf(slice) {
+                        let schema = attach_schema_from_header(&tap.topic, &header);
+                        tracing::info!(
+                            topic = %tap.topic,
+                            schema_hash = format!("0x{:016X}", schema.schema_hash),
+                            "bagd learned attach-mode schema (name \"unknown\", observability-grade)"
+                        );
+                        tap.learned = Some(schema);
+                        break;
+                    }
                 }
             }
         }
@@ -14420,8 +14426,7 @@ impl Recorder {
                 if let Some(header) = tap
                     .held
                     .iter()
-                    .next()
-                    .and_then(|(_, _, payload)| WireHeader::read_from_buf(payload))
+                    .find_map(|(_, _, payload)| WireHeader::read_from_buf(payload))
                 {
                     tap.learned = Some(attach_schema_from_header(&tap.topic, &header));
                 }
@@ -14453,8 +14458,10 @@ impl Recorder {
             return;
         }
         // Hand the frames to the writer thread `ensure_writer` above just
-        // spawned; `flush_threaded(true)` blocks so the batch is never dropped
-        // on a full channel.
+        // spawned; register any still-unregistered tap with held frames before
+        // `flush_threaded(true)` blocks so the batch is never dropped on a full
+        // channel.
+        self.prepare_deferred_channels(true);
         match self.flush_threaded(true) {
             Ok(()) => tracing::error!(
                 salvaged_frames = held_total,
@@ -14930,7 +14937,7 @@ impl Recorder {
             if tap.registered {
                 continue;
             }
-            if !finalizing && tap.learned.is_none() && tap.held.is_empty() {
+            if !finalizing && tap.learned.is_none() {
                 continue;
             }
             tap.registered = true;
@@ -15005,6 +15012,12 @@ impl Recorder {
             return Ok(());
         }
         self.prepare_deferred_channels(false);
+        let any_flushable = self.taps.iter().any(|t| t.registered && !t.held.is_empty())
+            || !self.pending_channels.is_empty()
+            || self.pending_catalog.is_some();
+        if !any_flushable {
+            return Ok(());
+        }
         // Pass 1: take each tap's held batch and gather (n, bytes, headerless)
         // plus the committed wire-sequences. Gap detection is NOT committed here:
         // it commits below ONLY when the frames actually leave the drain side, so
@@ -15022,6 +15035,13 @@ impl Recorder {
         // WITH the frames it precedes. Restored on the defer path below.
         let mut catch_up: Vec<Option<u128>> = Vec::with_capacity(self.taps.len());
         for tap in &mut self.taps {
+            if !tap.registered {
+                meta.push((0, 0, 0, 0, false));
+                seqs.push(Vec::new());
+                catch_up.push(None);
+                per_tap.push(StagedFrames::default());
+                continue;
+            }
             let samples = std::mem::take(&mut tap.held);
             // The buffer is empty, so nothing in it is harvested.
             tap.window_harvested = 0;
@@ -15102,6 +15122,9 @@ impl Recorder {
                     self.pending_channels = returned.registrations;
                     self.pending_catalog = returned.catalog;
                     for (i, samples) in returned.per_tap.into_iter().enumerate() {
+                        if !self.taps[i].registered {
+                            continue;
+                        }
                         // Every restored frame was HARVESTED
                         // before the flush attempted it (the window harvests each
                         // pass, ahead of the flush), so the mark comes back with
@@ -15116,6 +15139,9 @@ impl Recorder {
                     // the whole recording, on nothing worse than a transiently
                     // full channel.
                     for (i, owed) in returned.catch_up.into_iter().enumerate() {
+                        if !self.taps[i].registered {
+                            continue;
+                        }
                         self.taps[i].producers.restore_catch_up(owed);
                     }
                     // Count every per-tap defer into the

@@ -2348,8 +2348,9 @@ fn late_speaker_defers_and_registers_real_schema_on_first_frame() {
         .find(|(t, _, _, _)| t == &topic_b)
         .expect("B channel present");
     assert_eq!(
-        b_chan.2, 0xB0B0,
-        "a late speaker's deferred channel must carry its real wire schema_hash"
+        (b_chan.1.as_str(), b_chan.2, b_chan.3),
+        ("unknown", 0xB0B0, 0),
+        "a late speaker's deferred channel must carry its real wire schema_hash and attach-mode metadata"
     );
     // A's channel carries its learned hash (control arm).
     let a_chan = channels

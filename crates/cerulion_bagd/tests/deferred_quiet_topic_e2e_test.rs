@@ -1502,3 +1502,97 @@ fn duplicate_publishing_topic_rejected_without_touching_existing_file() {
     cleanup(&out);
     let _ = std::fs::remove_file(&ready);
 }
+
+#[test]
+fn deferred_tap_waits_for_valid_header_after_headerless_frame() {
+    let mgr = make_manager(16);
+    let topic_busy = unique_topic("hdrless_busy");
+    let topic_quiet = unique_topic("hdrless_late");
+    let out = unique_out("hdrless_late");
+    let ready = unique_out("hdrless_late_ready");
+
+    let mut pub_busy = publisher(&mgr, &topic_busy, 256);
+    let mut pub_quiet = publisher(&mgr, &topic_quiet, 256);
+
+    let shutdown = Arc::new(AtomicBool::new(false));
+    let mut cfg = test_cfg(
+        out.clone(),
+        vec![TapSpec::attach(&topic_busy), TapSpec::attach(&topic_quiet)],
+        ready.clone(),
+    );
+    cfg.schema_wait = Duration::from_millis(150);
+    cfg.chunk_max_bytes = 1;
+
+    let handle = spawn_bagd(mgr.clone(), cfg, shutdown.clone());
+    let _stop = ShutdownOnDrop(shutdown.clone());
+
+    assert!(
+        wait_for_file(&ready, LIVENESS_CEILING),
+        "ready-file never appeared"
+    );
+    settle();
+
+    let busy0 = build_frame(UInt32::SCHEMA_HASH, 0, 1_000, &1u32.to_le_bytes());
+    pub_busy.publish_raw(&busy0).expect("publish busy0");
+    assert!(
+        wait_for_file(&out, LIVENESS_CEILING),
+        "bag file should be created after schema_wait while quiet tap is silent"
+    );
+    assert!(
+        wait_for_topic_frames(&out, &topic_busy, 1, LIVENESS_CEILING),
+        "busy0 never reached disk"
+    );
+
+    // First frame on the deferred tap has no valid WireHeader.
+    let bad_frame = b"short";
+    pub_quiet
+        .publish_raw(bad_frame)
+        .expect("publish headerless");
+    // Force a full drain + flush cycle via the busy topic.
+    let busy1 = build_frame(UInt32::SCHEMA_HASH, 1, 1_500, &2u32.to_le_bytes());
+    pub_busy.publish_raw(&busy1).expect("publish busy1");
+    assert!(
+        wait_for_topic_frames(&out, &topic_busy, 2, LIVENESS_CEILING),
+        "busy1 never reached disk"
+    );
+
+    // Now publish a valid frame; deferred registration must use its real schema.
+    let valid_frame = build_frame(UInt32::SCHEMA_HASH, 0, 2_000, &42u32.to_le_bytes());
+    pub_quiet.publish_raw(&valid_frame).expect("publish valid");
+    assert!(
+        wait_for_topic_frames(&out, &topic_quiet, 2, LIVENESS_CEILING),
+        "quiet tap frames never reached disk"
+    );
+
+    shutdown.store(true, Ordering::Relaxed);
+    let summary = handle
+        .join()
+        .expect("bagd thread join")
+        .expect("bagd clean exit");
+    assert_eq!(summary.messages, 4, "2 busy + 2 quiet frames recorded");
+
+    let reader = BagReader::open(&out).expect("open bag");
+    let quiet_chan = reader
+        .channels()
+        .expect("channels")
+        .into_iter()
+        .find(|c| c.topic == topic_quiet)
+        .expect("quiet channel present");
+    let desc = quiet_chan.descriptor.expect("cerulion descriptor");
+    assert_eq!(
+        desc.schema_hash,
+        UInt32::SCHEMA_HASH,
+        "deferred channel must use the real schema_hash after a headerless first frame"
+    );
+    assert_ne!(
+        quiet_chan.schema_name, "unknown",
+        "deferred channel must resolve the real schema name"
+    );
+    let msgs = data_msgs_for(&reader, &topic_quiet);
+    assert_eq!(msgs.len(), 2, "both headerless and valid frames preserved");
+    assert_eq!(msgs[0].data.as_slice(), bad_frame);
+    assert_eq!(msgs[1].data.as_slice(), valid_frame.as_slice());
+
+    cleanup(&out);
+    let _ = std::fs::remove_file(&ready);
+}
