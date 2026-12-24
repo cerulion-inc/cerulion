@@ -1696,3 +1696,132 @@ fn reserved_silent_topic_rejected_without_touching_existing_file() {
     cleanup(&out);
     let _ = std::fs::remove_file(&ready);
 }
+
+#[test]
+fn deferred_tap_learns_real_schema_after_headerless_flood_past_staging_cap() {
+    let mgr = make_manager(2048);
+    let topic_busy = unique_topic("hdrflood_busy");
+    let topic_quiet = unique_topic("hdrflood_quiet");
+    let out = unique_out("hdrflood");
+    let ready = unique_out("hdrflood_ready");
+
+    let mut pub_busy = publisher(&mgr, &topic_busy, 256);
+    let mut pub_quiet = publisher(&mgr, &topic_quiet, 256);
+
+    let shutdown = Arc::new(AtomicBool::new(false));
+    let mut cfg = test_cfg(
+        out.clone(),
+        vec![TapSpec::attach(&topic_busy), TapSpec::attach(&topic_quiet)],
+        ready.clone(),
+    );
+    cfg.schema_wait = Duration::from_millis(150);
+
+    let handle = spawn_bagd(mgr.clone(), cfg, shutdown.clone());
+    let _stop = ShutdownOnDrop(shutdown.clone());
+
+    assert!(
+        wait_for_file(&ready, LIVENESS_CEILING),
+        "ready-file never appeared"
+    );
+    settle();
+
+    let busy0 = build_frame(UInt32::SCHEMA_HASH, 0, 1_000, &1u32.to_le_bytes());
+    pub_busy.publish_raw(&busy0).expect("publish busy0");
+    assert!(
+        wait_for_file(&out, LIVENESS_CEILING),
+        "bag file should be created after schema_wait while quiet tap is silent"
+    );
+
+    // Flood 560,000 8-byte headerless frames (> 4 MiB staging cap of 524,288 frames),
+    // then 3 valid std_msgs/UInt32 frames, then normal stop.
+    let bad_frame = [0xAAu8; 8];
+    for i in 0..560_000usize {
+        pub_quiet
+            .publish_raw(&bad_frame)
+            .expect("publish headerless");
+        if i % 1024 == 1023 {
+            std::thread::yield_now();
+        }
+    }
+    let valid_frames: Vec<Vec<u8>> = (0u32..3)
+        .map(|i| {
+            build_frame(
+                UInt32::SCHEMA_HASH,
+                i,
+                2_000 + u64::from(i),
+                &(100 + i).to_le_bytes(),
+            )
+        })
+        .collect();
+    for vf in &valid_frames {
+        pub_quiet.publish_raw(vf).expect("publish valid");
+    }
+
+    shutdown.store(true, Ordering::Relaxed);
+    let summary = handle
+        .join()
+        .expect("bagd thread join")
+        .expect("bagd clean exit");
+
+    let reader = BagReader::open(&out).expect("open bag");
+    let quiet_chan = reader
+        .channels()
+        .expect("channels")
+        .into_iter()
+        .find(|c| c.topic == topic_quiet)
+        .expect("quiet channel present");
+    let desc = quiet_chan.descriptor.expect("cerulion descriptor");
+    let msgs = data_msgs_for(&reader, &topic_quiet);
+    let valid_recorded: Vec<&[u8]> = msgs
+        .iter()
+        .filter(|m| WireHeader::read_from_buf(&m.data).is_some())
+        .map(|m| m.data.as_slice())
+        .collect();
+    let topic_health = summary
+        .record_health
+        .topics
+        .get(&topic_quiet)
+        .expect("quiet topic health row");
+
+    eprintln!(
+        "PROBE_RESULT schema_name={} desc_hash=0x{:016X} quiet_msgs={} valid_recorded={} summary_frames_lost={} topic_frames_lost={} dropped_unwritten={}",
+        quiet_chan.schema_name,
+        desc.schema_hash,
+        msgs.len(),
+        valid_recorded.len(),
+        summary.frames_lost,
+        topic_health.frames_lost,
+        summary.dropped_unwritten,
+    );
+
+    cleanup(&out);
+    let _ = std::fs::remove_file(&ready);
+
+    assert_eq!(
+        desc.schema_hash,
+        UInt32::SCHEMA_HASH,
+        "deferred channel must carry the real UInt32 schema_hash after headerless flood"
+    );
+    assert_eq!(
+        quiet_chan.schema_name, "std_msgs/UInt32",
+        "deferred channel must resolve std_msgs/UInt32"
+    );
+    assert_eq!(
+        valid_recorded.len(),
+        3,
+        "all 3 valid UInt32 frames must be recorded under the real channel"
+    );
+    for (got, want) in valid_recorded.iter().zip(valid_frames.iter()) {
+        assert_eq!(
+            *got,
+            want.as_slice(),
+            "valid frame payload must match byte-for-byte"
+        );
+    }
+    assert!(
+        summary.frames_lost > 0 && topic_health.frames_lost == summary.frames_lost,
+        "dropped headerless frames past staging cap must be counted in frames_lost (summary={}, topic={})",
+        summary.frames_lost,
+        topic_health.frames_lost,
+    );
+}

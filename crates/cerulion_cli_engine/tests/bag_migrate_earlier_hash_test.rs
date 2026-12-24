@@ -889,6 +889,8 @@ fn migrate_preserves_and_remaps_early_and_late_schema_catalog_copies() {
         .expect("migrated bag must preserve merged schema catalog");
     assert_eq!(cat.name_for_hash(IMU.current), Some(IMU.name));
     assert_eq!(cat.name_for_hash(outer.current), Some("acme/Outer"));
+    assert_eq!(cat.name_for_hash(IMU.recorded), None);
+    assert_eq!(cat.name_for_hash(outer.recorded), None);
     assert!(cat.docs.iter().any(|d| d.qualified == "acme/Outer"));
     assert!(cat.docs.iter().any(|d| d.qualified == "acme/Inner"));
 }

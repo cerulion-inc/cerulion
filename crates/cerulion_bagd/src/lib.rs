@@ -303,6 +303,11 @@ pub const DEFAULT_FLUSH_INTERVAL_MS: u64 = 100;
 /// counts it per topic as `frames_lost`.
 pub const RECORDING_TAP_STAGING_MAX_BYTES: usize = 4 * 1024 * 1024;
 
+/// Maximum headerless frames dropped per drain pass when scanning past a full
+/// staging buffer on an unregistered deferred attach tap, so a headerless flood
+/// cannot starve sibling taps or shutdown polling.
+const MAX_DEFERRED_HEADERLESS_DROPS_PER_PASS: usize = 16_384;
+
 /// How many samples to ask for per `drain_owned` call.
 ///
 /// Copy-at-drain releases every borrow inside the call, so this is a
@@ -5752,6 +5757,12 @@ struct TapState {
     staging_full_passes: u64,
     /// Whether the staging-full warn has fired for this tap (once per run).
     staging_full_warned: bool,
+    /// Headerless frames dropped past the staging cap while an unregistered
+    /// deferred attach tap scanned for its first valid WireHeader. Counted in
+    /// `frames_lost` so overflow past staging is never silent.
+    headerless_dropped: u64,
+    /// Whether the headerless-drop warn has fired for this tap (once per run).
+    headerless_drop_warned: bool,
     /// How this tap's drain ended in the most recent `drain_taps` pass.
     last_pass_exit: DrainExit,
     /// The receive-queue depth this tap was ACTUALLY created
@@ -6267,6 +6278,12 @@ impl GapObserver {
 }
 
 impl TapState {
+    /// Total frames lost on this tap: wire-sequence gaps plus any headerless
+    /// frames dropped past the staging cap while scanning for a valid header.
+    fn total_frames_lost(&self) -> u64 {
+        self.gap.frames_lost + self.headerless_dropped
+    }
+
     /// The placeholder schema for a still-silent attach-mode tap (channel
     /// exists so late messages have somewhere to land; hash/size 0, name
     /// `"unknown"`).
@@ -11493,6 +11510,8 @@ fn open_tap(
         window_harvested: 0,
         staging_full_passes: 0,
         staging_full_warned: false,
+        headerless_dropped: 0,
+        headerless_drop_warned: false,
         last_pass_exit: DrainExit::NotReached,
         tap_buffer_depth,
         prices_occupancy: matches!(depth_mode, TapDepthMode::Budgeted { .. }),
@@ -13994,7 +14013,12 @@ impl Recorder {
             // nothing is pinned in the topic's SHM pool while they wait, and
             // the ceiling is one the recorder chose rather than one a foreign
             // producer baked into its service.
-            if tap.held.byte_len() >= RECORDING_TAP_STAGING_MAX_BYTES {
+            // An unregistered deferred attach tap that filled staging with
+            // headerless frames must keep draining so a valid WireHeader behind
+            // the flood can still be learned (dropping excess headerless frames
+            // and counting them in frames_lost).
+            let scanning_deferred = tap.attach_mode && tap.learned.is_none();
+            if tap.held.byte_len() >= RECORDING_TAP_STAGING_MAX_BYTES && !scanning_deferred {
                 tap.staging_full_passes += 1;
                 if !tap.staging_full_warned {
                     tap.staging_full_warned = true;
@@ -14078,8 +14102,7 @@ impl Recorder {
                     tap.sub.live_slot_bytes().map(|s| s as u64),
                 );
             }
-            let before = tap.held.len();
-            let bytes_before = tap.held.byte_len();
+            let mut dropped_this_pass: usize = 0;
             // COPY-AT-DRAIN, and the loop is the fix.
             //
             // Each iteration asks for `DRAIN_REQUEST_SAMPLES` samples — a
@@ -14115,7 +14138,35 @@ impl Recorder {
             loop {
                 let n = tap.sub.drain_owned(DRAIN_REQUEST_SAMPLES, &mut scratch)?;
                 for sample in scratch.drain(..) {
-                    let header = sample.wire_header().map(|h| (h.sequence, h.timestamp_ns));
+                    let wire_hdr = sample.wire_header();
+                    let header = wire_hdr.map(|h| (h.sequence, h.timestamp_ns));
+                    if tap.attach_mode && tap.learned.is_none() {
+                        if let Some(wh) = wire_hdr {
+                            let schema = attach_schema_from_header(&tap.topic, &wh);
+                            tracing::info!(
+                                topic = %tap.topic,
+                                schema_hash = format!("0x{:016X}", schema.schema_hash),
+                                "bagd learned attach-mode schema (name \"unknown\", observability-grade)"
+                            );
+                            tap.learned = Some(schema);
+                        } else if tap.held.byte_len() >= RECORDING_TAP_STAGING_MAX_BYTES {
+                            tap.headerless_dropped += 1;
+                            dropped_this_pass += 1;
+                            if !tap.headerless_drop_warned {
+                                tap.headerless_drop_warned = true;
+                                tracing::warn!(
+                                    topic = %tap.topic,
+                                    staged_bytes = tap.held.byte_len(),
+                                    budget_bytes = RECORDING_TAP_STAGING_MAX_BYTES,
+                                    "bagd DROPPING headerless frames on unregistered deferred tap: \
+                                     staging budget is full and no valid WireHeader has arrived \
+                                     yet; continuing to drain so a subsequent valid frame can \
+                                     learn the schema (counted in frames_lost)"
+                                );
+                            }
+                            continue;
+                        }
+                    }
                     if let Some((seq, stamp)) = header {
                         // The batch MAX, which is what `DrainObservation`
                         // documents and what the advancement rule compares
@@ -14192,11 +14243,16 @@ impl Recorder {
                 }
                 any = true;
                 if tap.held.byte_len() >= RECORDING_TAP_STAGING_MAX_BYTES {
-                    // Budget spent mid-pass; the gate at the top of the next
-                    // pass owns the warn + the accounting. The exit is recorded
-                    // for a capture close: the queue may still hold frames.
-                    tap.last_pass_exit = DrainExit::StagingBound;
-                    break;
+                    let still_scanning = tap.attach_mode && tap.learned.is_none();
+                    if !still_scanning
+                        || dropped_this_pass >= MAX_DEFERRED_HEADERLESS_DROPS_PER_PASS
+                    {
+                        // Budget spent mid-pass (or per-pass headerless scan cap
+                        // reached so sibling taps and shutdown polling are not
+                        // starved).
+                        tap.last_pass_exit = DrainExit::StagingBound;
+                        break;
+                    }
                 }
             }
             // Fold the live slot price AGAIN, now
@@ -14341,32 +14397,6 @@ impl Recorder {
                     queue_emptied: obs_emptied,
                 };
                 v.note_drain(&tap.topic, obs);
-            }
-            // Learn the attach-mode schema from the first frame ever staged,
-            // even after the bag already exists: a tap that was still silent
-            // when `ensure_writer(true)` fired was left unregistered so its
-            // channel can be registered with this real schema_hash on the very
-            // same batch that flushes its first frame.
-            if tap.attach_mode && tap.learned.is_none() && tap.held.len() > before {
-                // The samples are already released, so headers are re-read
-                // from the staged COPY; `bytes_before` is where this pass's
-                // first frame landed. Scan every frame staged this pass so a
-                // headerless prefix does not mask a valid frame behind it.
-                let mut off = bytes_before;
-                for f in &tap.held.frames[before..] {
-                    let slice = &tap.held.bytes[off..off + f.len];
-                    off += f.len;
-                    if let Some(header) = WireHeader::read_from_buf(slice) {
-                        let schema = attach_schema_from_header(&tap.topic, &header);
-                        tracing::info!(
-                            topic = %tap.topic,
-                            schema_hash = format!("0x{:016X}", schema.schema_hash),
-                            "bagd learned attach-mode schema (name \"unknown\", observability-grade)"
-                        );
-                        tap.learned = Some(schema);
-                        break;
-                    }
-                }
             }
         }
         Ok(any)
@@ -15020,14 +15050,23 @@ impl Recorder {
     /// quiet (no-stall) run produces byte-identical bag content to the original
     /// inline path.
     fn flush_threaded(&mut self, blocking: bool) -> Result<(), BagdError> {
+        self.flush_threaded_with_placeholders(blocking, blocking)
+    }
+
+    fn flush_threaded_with_placeholders(
+        &mut self,
+        blocking: bool,
+        finalize_placeholders: bool,
+    ) -> Result<(), BagdError> {
         if !self.has_pending() && self.pending_channels.is_empty() && self.pending_catalog.is_none()
         {
             return Ok(());
         }
-        // A blocking flush is the shutdown or salvage tail: register a deferred
-        // tap that holds only headerless frames as a placeholder there, so its
-        // frames are written and the drive loop can reach finalize.
-        self.prepare_deferred_channels(blocking);
+        // Register placeholders only once draining has emptied all taps (or on
+        // salvage/finalize), so a shutdown pass that is still draining queued
+        // headerless frames ahead of a valid frame never locks the tap into a
+        // hash-0 placeholder prematurely.
+        self.prepare_deferred_channels(finalize_placeholders);
         let any_flushable = self.taps.iter().any(|t| t.registered && !t.held.is_empty())
             || !self.pending_channels.is_empty()
             || self.pending_catalog.is_some();
@@ -15445,7 +15484,7 @@ impl Recorder {
             dropped_unwritten: self.taps.iter().map(|t| t.dropped_unwritten).sum(),
             headerless: self.taps.iter().map(|t| t.headerless).sum(),
             status_unavailable: self.status_unavailable,
-            frames_lost: self.taps.iter().map(|t| t.gap.frames_lost).sum(),
+            frames_lost: self.taps.iter().map(TapState::total_frames_lost).sum(),
             record_health: health,
             record_coverage: coverage,
             channel_set_closed_after: self.channel_set_closed_after,
@@ -15739,7 +15778,7 @@ impl Recorder {
             "headerless": self.taps.iter().map(|t| t.headerless).sum::<u64>(),
             // Surface tap-queue loss on the live status feed too (a
             // dashboard sees the silent-loss the moment it is counted).
-            "frames_lost": self.taps.iter().map(|t| t.gap.frames_lost).sum::<u64>(),
+            "frames_lost": self.taps.iter().map(TapState::total_frames_lost).sum::<u64>(),
             // The loop's own cadence, LIVE. A dashboard watching a
             // firehose needs to see the drain interval widening while it is
             // happening, not only in the finalized bag. Three scalars, not the
@@ -16011,7 +16050,7 @@ impl Recorder {
             dropped_unwritten: self.taps.iter().map(|t| t.dropped_unwritten).sum(),
             headerless: self.taps.iter().map(|t| t.headerless).sum(),
             status_unavailable: self.status_unavailable,
-            frames_lost: self.taps.iter().map(|t| t.gap.frames_lost).sum(),
+            frames_lost: self.taps.iter().map(TapState::total_frames_lost).sum(),
             record_health,
             record_coverage,
             // The channel set never closed, because there was never a channel
@@ -18962,7 +19001,7 @@ impl Recorder {
                     t.topic.clone(),
                     TopicHealth {
                         frames_recorded: t.count,
-                        frames_lost: t.gap.frames_lost,
+                        frames_lost: t.total_frames_lost(),
                         gap_events: t.gap.gap_events,
                         // Report the DECLARED flag and the RUNTIME anomaly
                         // distinctly (both imply detection was off + counts 0).
@@ -20098,10 +20137,10 @@ fn drive_loop(
         let had_pending = rec.has_pending();
         // The budget is BYTES of recorder-owned staging now, not a
         // count of borrowed samples.
-        let at_budget = rec
-            .taps
-            .iter()
-            .any(|t| t.held.byte_len() >= RECORDING_TAP_STAGING_MAX_BYTES);
+        let at_budget = rec.taps.iter().any(|t| {
+            (t.registered || t.learned.is_some())
+                && t.held.byte_len() >= RECORDING_TAP_STAGING_MAX_BYTES
+        });
         let interval_due = last_flush.elapsed() >= rec.cfg.flush_interval;
         let size_due = rec.held_bytes() >= rec.cfg.chunk_max_bytes;
         // Whether a flush actually RAN this pass (writer exists + a trigger
@@ -20115,7 +20154,7 @@ fn drive_loop(
             // blocks on `writev`. `shutting` forces a blocking hand-off so
             // the shutdown tail is never dropped. Rotation is writer-thread-
             // local (inside `write_batch`). This is now the only arm.
-            rec.flush_threaded(shutting)?;
+            rec.flush_threaded_with_placeholders(shutting, shutting && !drained_taps)?;
             last_flush = Instant::now();
         }
 

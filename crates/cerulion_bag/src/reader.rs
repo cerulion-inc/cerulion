@@ -2401,11 +2401,34 @@ impl BagReader {
     ///   that copy so it never loses definitions held by a valid copy.
     /// - Returns `None` only if no valid non-empty copy exists.
     pub fn schema_catalog(&self) -> Option<crate::BagSchemaCatalog> {
-        let copies: Vec<BagAttachment> = match self.attachments() {
-            Ok(all) => all
-                .into_iter()
-                .filter(|a| a.name == crate::SCHEMA_DOCS_ATTACHMENT)
-                .collect(),
+        let indexed: BagResult<Vec<BagAttachment>> = (|| {
+            let summary = match mcap::Summary::read(&self.data)? {
+                Some(s) => s,
+                None => return Ok(Vec::new()),
+            };
+            let mut indexes: Vec<&mcap::records::AttachmentIndex> = summary
+                .attachment_indexes
+                .iter()
+                .filter(|idx| idx.name == crate::SCHEMA_DOCS_ATTACHMENT)
+                .collect();
+            // Preserve later-copy-wins merge order even if Summary AttachmentIndex
+            // records are not stored in ascending data-section offset order.
+            indexes.sort_by_key(|idx| idx.offset);
+            let mut out = Vec::with_capacity(indexes.len());
+            for idx in indexes {
+                let a = mcap::read::attachment(&self.data, idx)?;
+                out.push(BagAttachment {
+                    name: a.name,
+                    media_type: a.media_type,
+                    log_time: a.log_time,
+                    create_time: a.create_time,
+                    data: a.data.into_owned(),
+                });
+            }
+            Ok(out)
+        })();
+        let copies: Vec<BagAttachment> = match indexed {
+            Ok(all) => all,
             Err(e) => {
                 tracing::debug!(
                     error = %e,

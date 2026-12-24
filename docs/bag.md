@@ -956,13 +956,13 @@ Consequences, stated plainly:
   graph, its env and the scheduler trace. Use `cerulion graph run --record` for
   a replay-grade bag.
 
-A topic that is silent through the whole `--schema-wait-ms` window has its
-channel registration deferred until its first frame arrives, at which point it
-is registered with its real wire schema hash and resolved name. A normally
-stopped recording lists still-silent topics with 0 messages (as empty hash-0
-placeholder channels registered at finalize), whereas a recording whose
-recorder was killed (`SIGKILL`) does not list topics that had not sent anything
-yet.
+A topic without a valid wire header through the whole `--schema-wait-ms` window
+has its channel registration deferred until its first valid frame arrives, at
+which point it is registered with its real wire schema hash and resolved name.
+If no valid wire header arrives before a normal stop, finalize registers a
+hash-0 placeholder channel (with 0 messages if silent, or any headerless frames
+it received), whereas a recording whose recorder was killed (`SIGKILL`) does
+not list topics that never received a valid frame.
 
 ### What sequence gaps tell you
 

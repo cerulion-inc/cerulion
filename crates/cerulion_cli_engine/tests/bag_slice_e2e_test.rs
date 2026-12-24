@@ -627,6 +627,17 @@ fn slice_preserves_early_and_late_schema_catalog_copies() {
     .expect("slice succeeds");
 
     let reader = BagReader::open(&output).unwrap();
+    let catalog_attachments: Vec<_> = reader
+        .attachments()
+        .unwrap()
+        .into_iter()
+        .filter(|a| a.name == cerulion_bag::SCHEMA_DOCS_ATTACHMENT)
+        .collect();
+    assert_eq!(
+        catalog_attachments.len(),
+        2,
+        "sliced bag must retain both __cerulion/schemas.json catalog attachments"
+    );
     let cat = reader
         .schema_catalog()
         .expect("sliced bag must preserve merged schema catalog");
