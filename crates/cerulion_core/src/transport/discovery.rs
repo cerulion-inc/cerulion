@@ -462,22 +462,16 @@ pub fn query_announce_entries(
 /// Parsed `(robot, topic)` announce entries.
 pub type AnnounceEntries = Vec<(String, Option<String>)>;
 
-/// [`query_announce_entries`] variant that reports whether the liveliness GET
-/// saw its window elapse CLEANLY: `Ok(Some(entries))` only when the reply
-/// channel closed inside the wait deadline (the GET finalized - `Ok(None)` or
-/// disconnected) and no reply was an error. `Ok(None)` when the deadline
-/// expired before the channel closed, or a reply carried an error.
-///
-/// A `Some` snapshot is exactly THE REPLIES RECEIVED WITHIN THE WINDOW - the
-/// zenoh GET timeout ends the query inside the window, so a slower peer's
-/// announce can still be missing. It is a CLEAN view of the window, not a
-/// proof of every live token. A caller asserting absence therefore withdraws
-/// only after the token stays missing across THREE CONSECUTIVE clean
-/// windows, not on one.
-pub fn query_announce_entries_clean_window(
+/// [`query_announce_entries`] variant that returns both the collected entries
+/// and whether the liveliness GET completed cleanly (`true` only when the
+/// reply channel closed inside the wait deadline and no reply carried a
+/// non-timeout error). On an incomplete window (`false`), any entries received
+/// before the deadline or error are still returned so callers can learn new
+/// peers without aging or evicting absent ones.
+pub fn query_announce_entries_with_completeness(
     session: &zenoh::Session,
     gather_window: Duration,
-) -> TransportResult<Option<AnnounceEntries>> {
+) -> TransportResult<(AnnounceEntries, bool)> {
     let key = format!("{ANNOUNCE_PREFIX}/**");
     // The GET carries its own zenoh timeout equal to the gather window: an
     // unbounded liveliness GET stays open for the session default (far past
@@ -496,7 +490,7 @@ pub fn query_announce_entries_clean_window(
         })?;
 
     let mut entries: Vec<(String, Option<String>)> = Vec::new();
-    let mut saw_error_reply = false;
+    let mut complete = true;
     // Wait up to the gather window plus slack for the finalized channel to
     // drain: the zenoh timeout ends the query inside the window, but the
     // close notification can arrive a little after.
@@ -504,7 +498,8 @@ pub fn query_announce_entries_clean_window(
     loop {
         let remaining = deadline.saturating_duration_since(Instant::now());
         if remaining.is_zero() {
-            return Ok(None);
+            complete = false;
+            break;
         }
         match replies.recv_timeout(remaining) {
             Ok(Some(reply)) => match reply.into_result() {
@@ -518,7 +513,7 @@ pub fn query_announce_entries_clean_window(
                 // ending normally. Any other error reply spoils the snapshot.
                 Err(error) => {
                     if !is_query_timeout_payload(&error.payload().to_bytes()) {
-                        saw_error_reply = true;
+                        complete = false;
                     }
                 }
             },
@@ -529,16 +524,36 @@ pub fn query_announce_entries_clean_window(
             // `Ok(None)`: the deadline elapsed before the channel closed
             // (zenoh maps a recv timeout to None) - a partial view, not a
             // snapshot.
-            Ok(None) => return Ok(None),
+            Ok(None) => {
+                complete = false;
+                break;
+            }
         }
     }
 
-    if saw_error_reply {
-        return Ok(None);
-    }
     entries.sort();
     entries.dedup();
-    Ok(Some(entries))
+    Ok((entries, complete))
+}
+
+/// [`query_announce_entries`] variant that reports whether the liveliness GET
+/// saw its window elapse CLEANLY: `Ok(Some(entries))` only when the reply
+/// channel closed inside the wait deadline (the GET finalized - `Ok(None)` or
+/// disconnected) and no reply was an error. `Ok(None)` when the deadline
+/// expired before the channel closed, or a reply carried an error.
+///
+/// A `Some` snapshot is exactly THE REPLIES RECEIVED WITHIN THE WINDOW - the
+/// zenoh GET timeout ends the query inside the window, so a slower peer's
+/// announce can still be missing. It is a CLEAN view of the window, not a
+/// proof of every live token. A caller asserting absence therefore withdraws
+/// only after the token stays missing across THREE CONSECUTIVE clean
+/// windows, not on one.
+pub fn query_announce_entries_clean_window(
+    session: &zenoh::Session,
+    gather_window: Duration,
+) -> TransportResult<Option<AnnounceEntries>> {
+    let (entries, complete) = query_announce_entries_with_completeness(session, gather_window)?;
+    Ok(complete.then_some(entries))
 }
 
 /// Whether a GET error reply's payload is zenoh's own query-timeout notice
@@ -1216,6 +1231,43 @@ fn gather_runs_over(
         harvest.absorb(&robot, outcome);
     }
     harvest
+}
+
+/// GET the node fires of the run `run_id` hosted on ONE robot, through the
+/// explicit `cerulion_q/{robot}/fires/{run_id}/{after}` selector
+/// ([`cerulion_q::fires_selector`]), and return every reply payload that
+/// arrived within `gather_window`, undecoded. The caller decodes each with
+/// [`cerulion_q::decode_fires_reply`].
+///
+/// Each GET arms or extends the run's fire tap lease on the robot, so a caller
+/// asks only while it shows the fires. An empty list means nothing came back:
+/// the robot is unreachable, predates the verb, or declares no query surface.
+pub fn query_robot_fires(
+    session: &zenoh::Session,
+    robot: &str,
+    run_id: &str,
+    after: Option<u64>,
+    gather_window: Duration,
+) -> Vec<Vec<u8>> {
+    let selector = cerulion_q::fires_selector(robot, run_id, after);
+    let replies = match session.get(&selector).timeout(gather_window).wait() {
+        Ok(replies) => replies,
+        Err(e) => {
+            tracing::debug!(
+                robot = %robot,
+                error = %e,
+                "fires GET could not be issued; this run's fires stay unknown"
+            );
+            return Vec::new();
+        }
+    };
+    let mut payloads: Vec<Vec<u8>> = Vec::new();
+    while let Ok(reply) = replies.recv() {
+        if let Ok(sample) = reply.into_result() {
+            payloads.push(sample.payload().to_bytes().to_vec());
+        }
+    }
+    payloads
 }
 
 /// Returns the DEMAND (ingress-interest) liveliness key expression prefix used

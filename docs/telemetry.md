@@ -10,6 +10,7 @@ off.
 Events are sent only by a build that has a telemetry key. The key is baked
 into the release artifacts (the install script, the Debian package and the
 Homebrew formula) when they are built, if the release pipeline provides one.
+The 2.1.0 release artifacts carry one; the 2.0.0 artifacts carried none.
 A build from source (`cargo install`, `cargo build`) has no baked key unless
 `CERULION_POSTHOG_KEY` is set in its environment while it compiles. A build
 with neither a baked key nor `POSTHOG_API_KEY` sends nothing whatever the
@@ -48,7 +49,7 @@ The events:
 | Event | Sent by | Properties |
 |---|---|---|
 | `cli_command_run` | every CLI command | `verb` and `subverb` (the command's name, such as `graph` and `run`), `exit_code`, and `duration_bucket` (`lt_1s`, `1s_10s`, `10s_1m`, `1m_10m`, `gte_10m`), and `install_method` (`install.sh`, `deb` or `brew`, read from the marker file the installer left beside the binary, where the marker the last install wrote wins when both a package's and the script's are present, and the package's when both were written at the same instant; absent when no marker is beside the binary, as for a build from source, since the method is read from the directory the binary runs from, not from the binary) |
-| `cli_login_completed` | `cerulion login`, and the login a command starts on a machine that never signed in | `is_account_switch` (whether a different account was signed in before) |
+| `cli_login_completed` | `cerulion login`, and the login an account or remote-robot command starts on a machine that never signed in | `is_account_switch` (whether a different account was signed in before) |
 | `graph_run_started` | `cerulion graph run`, `cerulion node run` (which runs a one-node graph) and `cerulion ros2 attach`, when a run is requested inside a workspace (before the graph or node is loaded and checked, so a run rejected there records one too; `graph_run_completed` then has `is_success` false) | `is_single_process` (false for `node run`) |
 | `graph_run_completed` | `cerulion graph run`, `cerulion node run` and `cerulion ros2 attach`, when the run ends | `duration_bucket`, `is_success` |
 | `node_build_completed` | `cerulion node build`, when a build runs inside a workspace (a build requested outside one is refused before cargo starts and records only its `cli_command_run`) | `duration_bucket`, `is_success`, `is_release` |
@@ -107,7 +108,11 @@ random id is replaced, so later anonymous events are never joined to the
 previous account.
 
 These commands record no event at all: `cerulion telemetry`, `cerulion
-completions`, `cerulion bagd` (the recorder daemon), and the internal
+completions`, `cerulion fleet check`, `cerulion fleet diff`, `cerulion fleet test`,
+`cerulion fleet fingerprint`, `cerulion fleet prepare`, `cerulion fleet seal`,
+`cerulion fleet receive`,
+`cerulion fleet verify`, `cerulion fleet collector-id`,
+`cerulion bagd` (the recorder daemon), and the internal
 subprocesses a command starts for itself.
 
 No CLI command sends a usage event, or shows the notice below, while the
@@ -208,10 +213,11 @@ sends `graph_run_started` while it runs. Sending never delays a command's
 exit by more than 300 ms: if the network is slow or down, the events are
 dropped, never written to disk and retried.
 
-PostHog records the IP address each request comes from (`$ip`) and, from
-it, an approximate location stored with the event as `$geoip_*` properties:
+PostHog receives the IP address each request comes from and derives from it
+an approximate location, stored with the event as `$geoip_*` properties:
 continent, country, region, city, postal code, time zone, and a latitude and
-longitude near the city. Events
+longitude near the city. The IP address itself is discarded before the event
+is stored. Events
 are kept for PostHog's event retention period, from one to seven years
 depending on the project's plan
 (<https://posthog.com/docs/data/events-retention>).

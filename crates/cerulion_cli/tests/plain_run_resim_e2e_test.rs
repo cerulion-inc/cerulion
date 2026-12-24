@@ -58,6 +58,22 @@
 //!    mid-run resume is the ordinary lockstep one. Arms 7 and 8 are each
 //!    other's positive control: both read the stamp and the label, and the two
 //!    answers differ.
+//! 9. **THE WINDOW HEAD** (`a_one_rank_capture_whose_window_starts_after_the_first_reads_verifies_by_read_identity`):
+//!    arm 6's loop with the rolling window shortened below the run's age and
+//!    checkpoints inside it, so the capture holds none of the run's first
+//!    reads and their writer annotations. It begins at a checkpoint window
+//!    head, whose first boundary carries bit 0, and `--verify` feeds it by
+//!    read identity: exit 0 twice with one report, the perturbed ticker exit 1.
+//! 10. **THE WINDOW-HEAD COUNT** (`the_window_heads_of_the_plain_run_graph_stay_clear_of_its_stage_rims`):
+//!     a capture taken as arm 9's is, and captures at a short cadence taken off
+//!     one run until their window heads reach a floor (a capture holds few,
+//!     since it resumes from one of the last checkpoints the recorder holds at
+//!     its close), measured per read stage: the records each window staged
+//!     where its reopened runs open, against the stage's rim, with no window
+//!     at its rim or with an overflow marker there, and a `--verify` of every
+//!     capture that refuses neither `read_log_record_dropped` nor
+//!     `read_identity_batch_unattributed`. Each stage of each capture prints
+//!     one `WINDOW_HEADS` line.
 //!
 //! Arms 1, 3 and 5 drive the DEFAULT execution mode and SAY SO
 //! (`DEFAULT_MODE_ENV`) rather than leaving it to whatever a plain run happens
@@ -190,13 +206,18 @@ use cerulion_bagd::{
     RecordCoverage, TapSource, TappedTopic, CAPTURE_RECORDER_HEALTH_ATTACHMENT,
     RECORD_COVERAGE_ATTACHMENT,
 };
-use cerulion_core::trace_ring::{TraceRingRecord, RECORD_TYPE_STEP_BOUNDARY};
+use cerulion_core::trace_ring::{
+    TraceRingRecord, RECORD_TYPE_STEP_BOUNDARY, STEP_BOUNDARY_FLAG_RUNS_REOPENED,
+};
 use cerulion_core::wire::{MaxSliceLen, WireHeader};
 use cerulion_core::TransportManager;
 use serial_test::serial;
 
 mod mp_support;
-use mp_support::{dylib_file, fixture_cdylib, read_file, send_signal, ChildGuard};
+mod saved_checkpoint;
+use mp_support::{
+    dylib_file, fixture_cdylib, read_file, send_signal, window_head_occupancy, ChildGuard,
+};
 
 const PERIOD_FIXTURE: &str = "test_node_macro_period_cdylib";
 const RELAY_FIXTURE: &str = "test_node_macro_data_trigger_cdylib";
@@ -224,10 +245,6 @@ const ATTACH_COMPLETES: Duration = Duration::from_secs(180);
 const CO_TENANT_TAP_DEADLINE: Duration = Duration::from_secs(30);
 /// How often that wait asks.
 const CO_TENANT_TAP_POLL: Duration = Duration::from_millis(20);
-/// How long the co-tenant then publishes INTO its attached tap, so the rolling
-/// window has frames of it to hold. Pacing, not a rendezvous: the tap provably
-/// exists by then, so load can only make this span WIDER.
-const CO_TENANT_FILL: Duration = Duration::from_secs(2);
 
 /// A LIVENESS ceiling for the wait until the run's worker has provably executed
 /// steps (arm 3's mid-run precondition).
@@ -1620,13 +1637,19 @@ fn await_the_worker_has_published(topic: &str, wanted: usize) {
 /// The departure ring cannot be mistaken for rank 0 — its records carry the
 /// `u32::MAX` sentinel, which `rank()` masks to `0x7FFF_FFFF`.
 fn first_rank0_boundary_step(bag: &Path) -> Option<u64> {
+    first_rank0_boundary(bag).map(|r| r.step)
+}
+
+/// The bag's FIRST rank-0 `STEP_BOUNDARY` record itself (see
+/// [`first_rank0_boundary_step`]): its `global_level` carries the boundary's
+/// flags.
+fn first_rank0_boundary(bag: &Path) -> Option<TraceRingRecord> {
     let reader = cerulion_bag::BagReader::open(bag).expect("open the bag");
     let (msgs, _) = reader.recover_messages().expect("recover the bag");
     msgs.into_iter()
         .filter(|m| m.topic == cerulion_bag::SCHEDULER_TRACE_TOPIC)
         .map(|m| TraceRingRecord::from_bytes(m.data[..40].try_into().expect("a 40-byte record")))
         .find(|r| r.record_type == RECORD_TYPE_STEP_BOUNDARY && r.rank() == 0)
-        .map(|r| r.step)
 }
 
 /// The bag's own `__cerulion/run.json` — what the attaching recorder recorded
@@ -2009,77 +2032,119 @@ fn unmodelled_lines(stderr: &str) -> Vec<&str> {
 #[test]
 #[serial]
 fn a_capture_holding_a_co_tenants_topic_is_still_a_bag_resim_accepts() {
-    let tmp = tempfile::tempdir().expect("tempdir");
+    let window = WINDOW_HEAD_WINDOW_MS.to_string();
+    let cadence = WINDOW_HEAD_CADENCE_MS.to_string();
+    let mut env = DEFAULT_MODE_ENV.to_vec();
+    env.push(("CERULION_FLASHBACK_WINDOW_MS", window.as_str()));
+    env.push(("CERULION_FLASHBACK_CADENCE_MS", cadence.as_str()));
+
+    let mut frames_not_held = 0usize;
+    let mut accepted = None;
+    for attempt in 1..=CLEAN_CAPTURE_ATTEMPTS {
+        let tmp = tempfile::tempdir().expect("tempdir");
+        let root = tmp.path();
+        let prefix = unique_prefix("plainco");
+        build_workspace(root, &prefix);
+        let home = root.join("home");
+        let flashbacks = root.join("flashbacks");
+        std::fs::create_dir_all(&home).unwrap();
+        std::fs::create_dir_all(&flashbacks).unwrap();
+
+        // The stranger. Started BEFORE the run so the window recorder's arm-time
+        // scan (and every rescan after it) can see a live producer; its topic is
+        // process-unique for the reason `unique_prefix` exists - a fixed name
+        // collides with a service left behind by a SIGKILLed earlier run.
+        let stranger_topic = format!("/{}/stranger", unique_prefix("cotenant"));
+        let stranger = CoTenant::spawn(&stranger_topic);
+
+        // The DEFAULT execution mode, stated (see `DEFAULT_MODE_ENV`), with the
+        // rolling window and checkpoint cadence shortened to `WINDOW_HEAD_*` so
+        // pre-tap startup steps age out before capture.
+        let (mut run, stderr_path) = spawn_run(root, &home, &flashbacks, &[], &env);
+        wait_for_log_line(&mut run.0, &stderr_path, WINDOW_HELD);
+
+        // RENDEZVOUS on the tap, then wait until the worker has published past
+        // one rolling window plus two checkpoint cadences. The co-tenant
+        // publishes continuously into its attached tap throughout that wait and
+        // the post-window, so the capture holds stranger frames while pre-tap
+        // ticker startup steps age out before `cerulion flashback` captures.
+        stranger.await_tapped(&stranger_topic);
+        await_the_worker_has_published(&format!("/{prefix}/ticker/cmd"), WINDOW_HEAD_RUN_FRAMES);
+
+        let mut flash = ChildGuard::single_process(
+            Command::new(env!("CARGO_BIN_EXE_cerulion"))
+                .args(["flashback", "--note", "co-tenant probe"])
+                .current_dir(root)
+                .env_remove("CARGO_TARGET_DIR")
+                .env("CERULION_NETWORK", "off")
+                .env("CERULION_HOME", &home)
+                .env("CERULION_FLASHBACK_DIR", &flashbacks)
+                .stdout(Stdio::from(
+                    std::fs::File::create(root.join("flash.stdout")).unwrap(),
+                ))
+                .stderr(Stdio::from(
+                    std::fs::File::create(root.join("flash.stderr")).unwrap(),
+                ))
+                .spawn()
+                .expect("spawn cerulion flashback"),
+        );
+        let flash_status = flash
+            .wait_bounded(CAPTURE_COMPLETES)
+            .unwrap_or_else(|| panic!("`cerulion flashback` never returned"));
+        let flash_stdout = read_file(&root.join("flash.stdout"));
+        assert!(
+            flash_status.success(),
+            "a PLAIN `graph run` holds a rolling window, so `cerulion flashback` must capture: \
+             {flash_status:?}\nstdout:\n{flash_stdout}\nstderr:\n{}\nrun log:\n{}",
+            read_file(&root.join("flash.stderr")),
+            read_file(&stderr_path)
+        );
+
+        let captures = mcaps(&flashbacks);
+        assert_eq!(
+            captures.len(),
+            1,
+            "exactly one capture in this run's own directory, got {captures:?}\n{flash_stdout}"
+        );
+        let capture = captures[0].clone();
+
+        stop_run(&mut run, &stderr_path);
+        // The stranger has served its purpose; stop it before the resim so the
+        // replay's transport does not share a namespace with a live publisher.
+        drop(stranger);
+
+        let reader = cerulion_bag::BagReader::open(&capture).expect("open the capture");
+        let manifest: serde_json::Value = serde_json::from_slice(
+            &reader
+                .attachment("__cerulion/flashback.json")
+                .expect("read the capture manifest")
+                .expect("a capture carries its own manifest")
+                .data,
+        )
+        .expect("the capture manifest is valid JSON");
+        drop(reader);
+        if let Some(reason) = frames_begin_late(&manifest, &prefix) {
+            frames_not_held += 1;
+            eprintln!(
+                "attempt {attempt}: the capture judge refused the co-tenant capture with the \
+                 frames-begin-late reason, the window recorder's startup race: {reason}"
+            );
+            continue;
+        }
+        accepted = Some((tmp, prefix, stranger_topic, capture));
+        break;
+    }
+    eprintln!(
+        "co-tenant capture: {frames_not_held} capture(s) discarded as frames-not-held before an \
+         accepted one"
+    );
+    let Some((tmp, prefix, stranger_topic, capture)) = accepted else {
+        panic!(
+            "every one of {CLEAN_CAPTURE_ATTEMPTS} captures was refused with the frames-begin-late \
+             reason, so the window recorder never caught the ticker's first resumed frames"
+        );
+    };
     let root = tmp.path();
-    let prefix = unique_prefix("plainco");
-    build_workspace(root, &prefix);
-    let home = root.join("home");
-    let flashbacks = root.join("flashbacks");
-    std::fs::create_dir_all(&home).unwrap();
-    std::fs::create_dir_all(&flashbacks).unwrap();
-
-    // The stranger. Started BEFORE the run so the window recorder's arm-time
-    // scan (and every rescan after it) can see a live producer; its topic is
-    // process-unique for the reason `unique_prefix` exists — a fixed name
-    // collides with a service left behind by a SIGKILLed earlier run.
-    let stranger_topic = format!("/{}/stranger", unique_prefix("cotenant"));
-    let stranger = CoTenant::spawn(&stranger_topic);
-
-    // The DEFAULT execution mode, stated (see `DEFAULT_MODE_ENV`): this arm's
-    // subject is a co-tenant's topic inside the window, not the coordination
-    // contract, so it runs the mode a plain run resolves to and names it.
-    let (mut run, stderr_path) = spawn_run(root, &home, &flashbacks, &[], DEFAULT_MODE_ENV);
-    wait_for_log_line(&mut run.0, &stderr_path, WINDOW_HELD);
-
-    // RENDEZVOUS on the tap, then fill. The arm's verdict needs the stranger's
-    // FRAMES in the window (`classify_topics` walks recorded MESSAGES, not
-    // channels), and a tap has no back-fill — so waiting for the tap to exist
-    // before counting on the frames is what keeps a starved runner from
-    // inverting the verdict instead of failing the precondition.
-    stranger.await_tapped(&stranger_topic);
-    std::thread::sleep(CO_TENANT_FILL);
-
-    let mut flash = ChildGuard::single_process(
-        Command::new(env!("CARGO_BIN_EXE_cerulion"))
-            .args(["flashback", "--note", "co-tenant probe"])
-            .current_dir(root)
-            .env_remove("CARGO_TARGET_DIR")
-            .env("CERULION_NETWORK", "off")
-            .env("CERULION_HOME", &home)
-            .env("CERULION_FLASHBACK_DIR", &flashbacks)
-            .stdout(Stdio::from(
-                std::fs::File::create(root.join("flash.stdout")).unwrap(),
-            ))
-            .stderr(Stdio::from(
-                std::fs::File::create(root.join("flash.stderr")).unwrap(),
-            ))
-            .spawn()
-            .expect("spawn cerulion flashback"),
-    );
-    let flash_status = flash
-        .wait_bounded(CAPTURE_COMPLETES)
-        .unwrap_or_else(|| panic!("`cerulion flashback` never returned"));
-    let flash_stdout = read_file(&root.join("flash.stdout"));
-    assert!(
-        flash_status.success(),
-        "a PLAIN `graph run` holds a rolling window, so `cerulion flashback` must capture: \
-         {flash_status:?}\nstdout:\n{flash_stdout}\nstderr:\n{}\nrun log:\n{}",
-        read_file(&root.join("flash.stderr")),
-        read_file(&stderr_path)
-    );
-
-    let captures = mcaps(&flashbacks);
-    assert_eq!(
-        captures.len(),
-        1,
-        "exactly one capture in this run's own directory, got {captures:?}\n{flash_stdout}"
-    );
-    let capture = captures[0].clone();
-
-    stop_run(&mut run, &stderr_path);
-    // The stranger has served its purpose; stop it before the resim so the
-    // replay's transport does not share a namespace with a live publisher.
-    drop(stranger);
 
     // THE PRECONDITION, asserted rather than assumed: without the stranger IN
     // the capture this arm reduces to arm 1 and proves nothing about co-tenancy.
@@ -2101,9 +2166,9 @@ fn a_capture_holding_a_co_tenants_topic_is_still_a_bag_resim_accepts() {
         "PRECONDITION: the capture's window must hold FRAMES of `{stranger_topic}`, not just a \
          channel. The co-tenant publishes from before the run starts, and frames committed \
          BEFORE the recorder's tap attached are gone by construction (a data-only tap requests \
-         no late-joiner history) — so what must have landed is the \
-         {CO_TENANT_FILL:?} of publishing AFTER the rendezvous. Zero here means the window \
-         evicted even those, or the publisher thread died"
+         no late-joiner history), so what must have landed is the publishing AFTER the \
+         rendezvous (while the worker published {WINDOW_HEAD_RUN_FRAMES} ticker frames). Zero \
+         here means the window evicted even those, or the publisher thread died"
     );
 
     // The run's OWN frames still match the fixtures' hand oracle, so exit 0
@@ -2646,6 +2711,24 @@ fn live_run_manifest(home: &Path) -> serde_json::Value {
     serde_json::from_slice(&bytes).unwrap_or_else(|e| panic!("{} is JSON: {e}", path.display()))
 }
 
+/// [`live_run_manifest`], once it carries `key`.
+///
+/// A run logs its window-recorder decision and then amends `run.json` with it,
+/// so a read right after the log line can land before the amendment. Each
+/// amendment is an atomic rename, so this re-reads the manifest until `key` is
+/// there or [`READY_DEADLINE`] passes, and returns the last read either way:
+/// the caller's assertion names a manifest that never gained the key.
+fn live_run_manifest_with(home: &Path, key: &str) -> serde_json::Value {
+    let start = Instant::now();
+    loop {
+        let manifest = live_run_manifest(home);
+        if manifest.get(key).is_some() || start.elapsed() >= READY_DEADLINE {
+            return manifest;
+        }
+        std::thread::sleep(Duration::from_millis(50));
+    }
+}
+
 /// **The declined-plane refusal, arm 5 — the RUN's half:** a real `graph run` writes its
 /// window-recorder decision into `run.json`, so a later attach can read it.
 ///
@@ -2686,7 +2769,7 @@ fn a_run_writes_its_window_recorder_decision_into_run_json() {
         log.contains(r#"window="own_recorder""#),
         "this arm needs a run that really started its window recorder:\n{log}"
     );
-    let manifest = live_run_manifest(&home);
+    let manifest = live_run_manifest_with(&home, "state_ring_consumer");
     let standing = manifest["state_ring_consumer"].as_str().unwrap_or_else(|| {
         panic!(
             "a run must record its window-recorder decision where a later attach can read it \
@@ -2725,7 +2808,7 @@ fn a_run_writes_its_window_recorder_decision_into_run_json() {
         log_off.contains(r#"window="switched_off""#),
         "this half needs the kill switch to have really taken the recorder off:\n{log_off}"
     );
-    let manifest_off = live_run_manifest(&home_off);
+    let manifest_off = live_run_manifest_with(&home_off, "state_ring_consumer");
     let none = manifest_off["state_ring_consumer"]
         .as_str()
         .unwrap_or_else(|| panic!("the switched-off run states its decision too: {manifest_off}"));
@@ -3243,12 +3326,10 @@ fn capture_loss_indicators(bag: &Path, prefix: &str) -> Option<Vec<String>> {
 /// (`want_coordination`) AND is genuinely mid-run (a
 /// from-start capture would pass the rest of this arm without exercising the
 /// resume) AND claims `resimmable: true`; then `bag play --resim all --verify`
-/// exits 0 TWICE with byte-identical `--report` JSON whose `resume` block names
-/// the anchor step the capture's own first boundary implies (the restore, the
-/// seed, the clock placement and the prefix skip are functions of the
-/// recording); and (the anti-tautology) the SAME capture re-executed against
-/// the PERTURBED ticker exits 1 with a `FRAME-CONTENT DIVERGENCE` naming the
-/// ticker's topic.
+/// exits 0 TWICE with byte-identical `--report` JSON whose `resume` block matches
+/// the saved checkpoint and the first recorded boundary. The same capture
+/// re-executed against the perturbed ticker exits 1 with a
+/// `FRAME-CONTENT DIVERGENCE` naming the ticker's topic.
 ///
 /// The gate is the claim leg 3 adds. The fixture's relay consumes the ticker's
 /// topic and both nodes sit in ONE process group, so a free-run capture carries a
@@ -3476,6 +3557,11 @@ fn one_rank_capture_resims_and_verifies_under(
             serde_json::json!(true),
             "the capture judge's claim, which the resim below must honour: {manifest}"
         );
+        let mut checkpoints = saved_checkpoint::read(&reader, &manifest);
+        assert_eq!(checkpoints.len(), 1, "the capture has one saved worker");
+        let saved = checkpoints
+            .remove(&0)
+            .expect("rank 0 has a saved checkpoint");
         eprintln!(
             "one-rank capture: {frames_not_held} capture(s) discarded as frames-not-held before \
              an accepted one"
@@ -3584,11 +3670,11 @@ fn one_rank_capture_resims_and_verifies_under(
             serde_json::json!(first),
             "the resume begins at the capture's first recorded boundary: {report}"
         );
-        assert_eq!(
-            report["resume"]["anchor_step"],
-            serde_json::json!(first - 1),
-            "…from the anchor taken at the step before it: {report}"
-        );
+        let mut reported: saved_checkpoint::Checkpoint =
+            serde_json::from_value(report["resume"].clone())
+                .expect("the resume reports a checkpoint");
+        reported.nodes.sort_unstable();
+        assert_eq!(reported, saved, "rank 0 must restore its saved checkpoint");
 
         // ------------------------------------------------------------ leg 4
         // The ANTI-TAUTOLOGY: the same capture against a candidate whose ONE
@@ -3671,4 +3757,491 @@ fn a_lockstep_opt_out_one_rank_capture_stamps_lockstep_and_resims_and_verifies_b
         "quantum",
         "lockstep",
     );
+}
+
+// ===========================================================================
+// Checkpoint window heads (arms 9 and 10)
+// ===========================================================================
+
+/// How far back the window-head runs hold their rolling window, in ms. Each
+/// run is older than this when its first capture is taken, so no capture holds
+/// the run's first reads or their writer annotations.
+const WINDOW_HEAD_WINDOW_MS: u64 = 3_000;
+/// Arm 9's anchor cadence, in ms.
+const WINDOW_HEAD_CADENCE_MS: u64 = 1_000;
+/// Arm 10's short anchor cadence, in ms: five ticker periods, so a capture's
+/// trace holds a window head every five steps.
+const WINDOW_HEAD_SHORT_CADENCE_MS: u64 = 250;
+/// Arm 9's cadence in ticker steps, one step per period.
+const WINDOW_HEAD_CADENCE_STEPS: u64 = WINDOW_HEAD_CADENCE_MS * NS_PER_MS / FIXTURE_PERIOD_NS;
+/// Ticker frames each run publishes before its first capture, one per period:
+/// the run is then the window plus two of arm 9's cadences old.
+const WINDOW_HEAD_RUN_FRAMES: usize =
+    ((WINDOW_HEAD_WINDOW_MS + 2 * WINDOW_HEAD_CADENCE_MS) * NS_PER_MS / FIXTURE_PERIOD_NS) as usize;
+/// The fewest window heads arm 10 measures at [`WINDOW_HEAD_SHORT_CADENCE_MS`],
+/// summed over the captures it takes off one run and over their stages.
+const WINDOW_HEAD_FLOOR: usize = 10;
+/// The most captures arm 10 takes off one run to reach its floor.
+///
+/// One capture holds few window heads whatever its window and cadence. It
+/// closes the post window (`DEFAULT_FLASHBACK_POST_WINDOW_MS`, 15 s) after its
+/// trigger and resumes from the oldest checkpoint the recorder's anchor
+/// retention still holds then. Once a checkpoint has been measured that
+/// retention's byte ceiling is `FLASHBACK_ANCHOR_GENERATIONS_TARGET` (3) times
+/// the largest one, and it evicts the oldest whole checkpoint even while a
+/// capture wants it, so a capture whose window and post window span more than
+/// three cadences resumes from one of its last three. Its trace begins at the
+/// window head after that checkpoint and holds one head per later checkpoint,
+/// the newest one's possibly past the trace's end. So each capture holds at
+/// least one head and at most three, and the floor is reached within as many
+/// captures as the floor.
+const WINDOW_HEAD_MAX_CAPTURES: usize = WINDOW_HEAD_FLOOR;
+
+/// A capture of a one-rank free-run `graph run` whose rolling window is shorter
+/// than the run's age, and the workspace it was taken in.
+struct WindowHeadCapture {
+    /// The workspace's tempdir, removed with the capture.
+    _tmp: tempfile::TempDir,
+    root: PathBuf,
+    capture: PathBuf,
+    prefix: String,
+    /// The capture's first rank-0 STEP_BOUNDARY record.
+    first: TraceRingRecord,
+    /// The capture's `__cerulion/flashback.json`.
+    manifest: serde_json::Value,
+}
+
+/// A one-rank free-run `graph run` whose rolling window is shorter than its
+/// age, held for window-head captures, and the workspace it runs in.
+struct WindowHeadRun {
+    /// The workspace's tempdir, removed with the run's captures.
+    tmp: tempfile::TempDir,
+    root: PathBuf,
+    home: PathBuf,
+    flashbacks: PathBuf,
+    prefix: String,
+    run: RunGuard,
+    stderr_path: PathBuf,
+    /// Every capture in the run's directory, the ones a gate set aside
+    /// included, so each new capture is told apart from them.
+    seen: Vec<PathBuf>,
+}
+
+/// A capture off a [`WindowHeadRun`] that passed the gates arms 6 to 8 retry on.
+struct WindowHeadTaken {
+    capture: PathBuf,
+    /// The capture's first rank-0 STEP_BOUNDARY record.
+    first: TraceRingRecord,
+    /// The capture's `__cerulion/flashback.json`.
+    manifest: serde_json::Value,
+}
+
+/// The capture's `__cerulion/recorder.json`.
+fn capture_recorder_json(bag: &Path) -> serde_json::Value {
+    let reader = cerulion_bag::BagReader::open(bag).expect("open the capture");
+    let att = reader
+        .attachment("__cerulion/recorder.json")
+        .expect("read the recorder identity")
+        .expect("a capture carries the recorder identity");
+    serde_json::from_slice(&att.data).expect("the recorder identity is valid JSON")
+}
+
+/// Run the plain graph under free run with the rolling window shortened to
+/// [`WINDOW_HEAD_WINDOW_MS`] and a checkpoint every `cadence_ms`, and wait until
+/// it has published [`WINDOW_HEAD_RUN_FRAMES`] ticker frames.
+fn start_window_head_run(stem: &str, cadence_ms: u64) -> WindowHeadRun {
+    let window = WINDOW_HEAD_WINDOW_MS.to_string();
+    let cadence = cadence_ms.to_string();
+    let env = [
+        ("CERULION_EXECUTION_MODE", "free_run"),
+        ("CERULION_FLASHBACK_WINDOW_MS", window.as_str()),
+        ("CERULION_FLASHBACK_CADENCE_MS", cadence.as_str()),
+    ];
+    let tmp = tempfile::tempdir().expect("tempdir");
+    let root = tmp.path().to_path_buf();
+    let prefix = unique_prefix(stem);
+    build_workspace(&root, &prefix);
+    let home = root.join("home");
+    let flashbacks = root.join("flashbacks");
+    std::fs::create_dir_all(&home).unwrap();
+    std::fs::create_dir_all(&flashbacks).unwrap();
+    let (mut run, stderr_path) = spawn_run(&root, &home, &flashbacks, &[], &env);
+    wait_for_log_line(&mut run.0, &stderr_path, WINDOW_HELD);
+    await_the_worker_has_published(&format!("/{prefix}/ticker/cmd"), WINDOW_HEAD_RUN_FRAMES);
+    WindowHeadRun {
+        tmp,
+        root,
+        home,
+        flashbacks,
+        prefix,
+        run,
+        stderr_path,
+        seen: Vec::new(),
+    }
+}
+
+/// Capture `wh`'s run through `cerulion flashback`, its output files numbered
+/// `n`, and judge the capture on the gates arms 6 to 8 retry on: `Err` names
+/// the gate that set it aside (a capture the recorder does not report
+/// loss-free, one that begins at step 0, the frames-begin-late refusal).
+fn take_window_head_capture(wh: &mut WindowHeadRun, n: usize) -> Result<WindowHeadTaken, String> {
+    let out = wh.root.join(format!("flash{n}.stdout"));
+    let err = wh.root.join(format!("flash{n}.stderr"));
+    let mut flash = ChildGuard::single_process(
+        Command::new(env!("CARGO_BIN_EXE_cerulion"))
+            .args(["flashback", "--note", "window-head probe"])
+            .current_dir(&wh.root)
+            .env_remove("CARGO_TARGET_DIR")
+            .env("CERULION_NETWORK", "off")
+            .env("CERULION_HOME", &wh.home)
+            .env("CERULION_FLASHBACK_DIR", &wh.flashbacks)
+            .stdout(Stdio::from(std::fs::File::create(&out).unwrap()))
+            .stderr(Stdio::from(std::fs::File::create(&err).unwrap()))
+            .spawn()
+            .expect("spawn cerulion flashback"),
+    );
+    let flash_status = flash
+        .wait_bounded(CAPTURE_COMPLETES)
+        .unwrap_or_else(|| panic!("`cerulion flashback` never returned"));
+    assert!(
+        flash_status.success(),
+        "`cerulion flashback` must capture: {flash_status:?}\nstdout:\n{}\nstderr:\n{}\n\
+         run log:\n{}",
+        read_file(&out),
+        read_file(&err),
+        read_file(&wh.stderr_path)
+    );
+    let fresh: Vec<PathBuf> = mcaps(&wh.flashbacks)
+        .into_iter()
+        .filter(|p| !wh.seen.contains(p))
+        .collect();
+    assert_eq!(
+        fresh.len(),
+        1,
+        "exactly one new capture in this run's own directory, got {fresh:?} beside {:?}",
+        wh.seen
+    );
+    let capture = fresh[0].clone();
+    wh.seen.push(capture.clone());
+
+    let loss = capture_loss_indicators(&capture, &wh.prefix).unwrap_or_else(|| {
+        panic!("a finalized capture carries `{CAPTURE_RECORDER_HEALTH_ATTACHMENT}`")
+    });
+    if !loss.is_empty() {
+        return Err(format!(
+            "the recorder does not report a loss-free capture ({})",
+            loss.join("; ")
+        ));
+    }
+    let first = first_rank0_boundary(&capture)
+        .expect("a capture with a trace carries a rank-0 STEP_BOUNDARY");
+    if first.step == 0 {
+        return Err(
+            "the capture's first rank-0 STEP_BOUNDARY is step 0, so it begins from start \
+             and holds the run's first reads"
+                .to_string(),
+        );
+    }
+    let reader = cerulion_bag::BagReader::open(&capture).expect("open the capture");
+    let manifest: serde_json::Value = serde_json::from_slice(
+        &reader
+            .attachment("__cerulion/flashback.json")
+            .expect("read the capture manifest")
+            .expect("a capture carries its own manifest")
+            .data,
+    )
+    .expect("the capture manifest is valid JSON");
+    drop(reader);
+    if let Some(reason) = frames_begin_late(&manifest, &wh.prefix) {
+        return Err(format!("frames-begin-late refusal: {reason}"));
+    }
+    assert_eq!(
+        manifest["anchor"]["resimmable"],
+        serde_json::json!(true),
+        "the capture judge's claim, which the resim must honour: {manifest}"
+    );
+    Ok(WindowHeadTaken {
+        capture,
+        first,
+        manifest,
+    })
+}
+
+/// [`start_window_head_run`] and one [`take_window_head_capture`], the run
+/// stopped once the capture is written. A capture a gate sets aside is taken
+/// again off a fresh run, and refused after [`CLEAN_CAPTURE_ATTEMPTS`].
+fn window_head_capture(stem: &str, cadence_ms: u64) -> WindowHeadCapture {
+    let mut last_retry = String::new();
+    for attempt in 1..=CLEAN_CAPTURE_ATTEMPTS {
+        let mut wh = start_window_head_run(stem, cadence_ms);
+        let taken = take_window_head_capture(&mut wh, 1);
+        stop_run(&mut wh.run, &wh.stderr_path);
+        match taken {
+            Ok(taken) => {
+                return WindowHeadCapture {
+                    _tmp: wh.tmp,
+                    root: wh.root,
+                    capture: taken.capture,
+                    prefix: wh.prefix,
+                    first: taken.first,
+                    manifest: taken.manifest,
+                };
+            }
+            Err(reason) => {
+                last_retry = format!("attempt {attempt}: {reason}");
+                eprintln!("{last_retry}");
+            }
+        }
+    }
+    panic!(
+        "could not obtain a loss-free mid-run capture in {CLEAN_CAPTURE_ATTEMPTS} attempts; \
+         refusing to weaken the window-head oracle. Last: {last_retry}"
+    );
+}
+
+/// Arm 9: a one-rank free-run capture whose rolling window starts after the
+/// run's first reads. The window is [`WINDOW_HEAD_WINDOW_MS`] and the run is
+/// older than that at the trigger, so the capture holds no read that opened a
+/// writer run at the run's start. The capture resumes from the oldest
+/// checkpoint the recorder still holds when it closes (see
+/// [`WINDOW_HEAD_MAX_CAPTURES`]) and begins at the step after it, the head of
+/// that checkpoint's window, whose rank-0 boundary carries bit 0, and every
+/// read site named its writer again at its first read in that window. So
+/// `--verify` feeds every read by read identity (the
+/// report's `read_identity` is `fed`), passes over both graph topics and exits
+/// 0, twice with one report; the perturbed ticker is a data divergence naming
+/// its topic, exit 1.
+#[test]
+#[serial]
+fn a_one_rank_capture_whose_window_starts_after_the_first_reads_verifies_by_read_identity() {
+    let wh = window_head_capture("plainwh", WINDOW_HEAD_CADENCE_MS);
+    let recorder = capture_recorder_json(&wh.capture);
+    assert_eq!(
+        recorder["coordination"],
+        serde_json::json!("free_run"),
+        "{recorder}"
+    );
+    assert_eq!(
+        recorder["trace_format"],
+        serde_json::json!(13),
+        "the capture stamps trace format 13, whose recorder names the writer at every \
+         checkpoint window (format 11 on): {recorder}"
+    );
+    assert_eq!(
+        wh.first.global_level & STEP_BOUNDARY_FLAG_RUNS_REOPENED,
+        STEP_BOUNDARY_FLAG_RUNS_REOPENED,
+        "the capture begins at a checkpoint window head, so its first rank-0 boundary \
+         carries bit 0: {:?}",
+        wh.first
+    );
+
+    let report_a = wh.root.join("resim_a.json");
+    let report_b = wh.root.join("resim_b.json");
+    let (code, resim_err) = resim(
+        &wh.root,
+        &wh.capture,
+        &["--verify", "--report", report_a.to_str().unwrap()],
+        "resim_a",
+    );
+    assert_eq!(
+        code,
+        Some(0),
+        "a capture that begins at a window head verifies by read identity (first rank-0 \
+         boundary {}). Exit 2 naming `read_identity_absent` is a read that continues a \
+         writer run the capture does not hold.\nstderr:\n{resim_err}",
+        wh.first.step
+    );
+    assert!(
+        executed_steps(&resim_err) > 0,
+        "the resim must re-execute the capture's suffix:\n{resim_err}"
+    );
+    let (code_b, resim_err_b) = resim(
+        &wh.root,
+        &wh.capture,
+        &["--verify", "--report", report_b.to_str().unwrap()],
+        "resim_b",
+    );
+    assert_eq!(code_b, Some(0), "the second resim:\n{resim_err_b}");
+    let report_json = read_file(&report_a);
+    assert_eq!(
+        report_json,
+        read_file(&report_b),
+        "two resims of one capture must produce ONE report"
+    );
+    let report: serde_json::Value =
+        serde_json::from_str(&report_json).expect("the report is valid JSON");
+    assert_eq!(report["passed"], serde_json::json!(true), "{report}");
+    assert_eq!(
+        report["topics_checked"],
+        serde_json::json!(2),
+        "both graph topics compared: {report}"
+    );
+    let identity = &report["read_identity"];
+    assert_eq!(identity["mode"], serde_json::json!("fed"), "{report}");
+    let reads = identity["reads"].as_u64().expect("fed reads are counted");
+    let frames = identity["frames"].as_u64().expect("fed frames are counted");
+    assert!(
+        reads > 0 && frames >= reads,
+        "the relay's reads were fed their recorded frames: {identity}"
+    );
+    assert_eq!(
+        report["resume"]["first_replay_step"],
+        serde_json::json!(wh.first.step),
+        "the resume begins at the capture's first boundary: {report}"
+    );
+    // The shortened window took effect: the capture states the span it held.
+    assert_eq!(
+        wh.manifest["window_span_ms"],
+        serde_json::json!(WINDOW_HEAD_WINDOW_MS),
+        "the capture holds the shortened window: {}",
+        wh.manifest
+    );
+    // The window is shorter than the post window, so the capture's deadline
+    // clamps to its floor, the window's start, and the anchor is the OLDEST
+    // checkpoint at or after that floor that the recorder still holds when the
+    // capture closes: a few cadences before the close, which is the post window
+    // after the trigger (see `WINDOW_HEAD_MAX_CAPTURES`). The bound checked is
+    // one cadence into the run, so the capture resumes mid-run.
+    let anchor = report["resume"]["anchor_step"]
+        .as_u64()
+        .expect("a resumed report names its anchor step");
+    assert!(
+        anchor >= WINDOW_HEAD_CADENCE_STEPS,
+        "the capture anchors at least one cadence ({WINDOW_HEAD_CADENCE_STEPS} steps) into \
+         the run, so its window holds none of the run's first reads: anchor step {anchor}"
+    );
+
+    std::fs::copy(
+        fixture_cdylib(PERTURBED_FIXTURE),
+        wh.root.join("target/debug").join(dylib_file("ticker")),
+    )
+    .expect("overwrite the ticker cdylib with the perturbed twin");
+    let (code_p, resim_err_p) = resim(&wh.root, &wh.capture, &["--verify"], "resim_perturbed");
+    let resim_err_p = strip_ansi(&resim_err_p);
+    assert_eq!(
+        code_p,
+        Some(1),
+        "the perturbed candidate is a data violation:\n{resim_err_p}"
+    );
+    let ticker_topic = format!("/{}/ticker/cmd", wh.prefix);
+    assert!(
+        resim_err_p.contains("FRAME-CONTENT DIVERGENCE") && resim_err_p.contains(&ticker_topic),
+        "the verdict names the data-divergence class and the ticker's topic:\n{resim_err_p}"
+    );
+}
+
+/// Arm 10: the window-head count. Captures off one run at arm 9's cadence and
+/// at [`WINDOW_HEAD_SHORT_CADENCE_MS`], and for each, every read stage's records
+/// at the step each window's reopened runs open at (`window_head_occupancy`)
+/// against the rim its rank manifest states. One capture holds few window
+/// heads (see [`WINDOW_HEAD_MAX_CAPTURES`]), so the short cadence takes
+/// captures off its run until their heads reach [`WINDOW_HEAD_FLOOR`], and arm
+/// 9's cadence takes one. It is a measurement of this graph, not a check of
+/// the two per-window limits: each stage here reads about one frame a step,
+/// far below its rim, so neither a writer switch dropped at the rim nor a
+/// batch pushed past it can happen on it. The `cerulion_core` tests
+/// `a_reopen_window_holds_both_openings_inside_the_writer_run_reserve`,
+/// `a_writer_switch_in_a_reopen_window_is_refused_as_one_pair` and
+/// `a_batch_at_a_reopen_window_stages_no_frames_when_only_the_openings_push_it_past_the_rim`
+/// pin those limits. What the arm asserts: every capture begins at a window
+/// head and measures at least that head's window, the short cadence reaches its
+/// floor within [`WINDOW_HEAD_MAX_CAPTURES`] captures, no stage staged an
+/// overflow marker in a window's opening step or filled its rim there, and a
+/// `--verify` of every capture exits 0 with neither `read_log_record_dropped`
+/// nor `read_identity_batch_unattributed`. Each stage of each capture prints
+/// one `WINDOW_HEADS` line, prefixed with the arm's `cadence_ms`, its floor and
+/// the capture's number, with its rim, its fullest opening step, the windows
+/// measured and the overflow markers in them (`truncated=`).
+#[test]
+#[serial]
+fn the_window_heads_of_the_plain_run_graph_stay_clear_of_its_stage_rims() {
+    for (stem, cadence_ms, floor) in [
+        ("plainwhb", WINDOW_HEAD_CADENCE_MS, 1),
+        ("plainwhs", WINDOW_HEAD_SHORT_CADENCE_MS, WINDOW_HEAD_FLOOR),
+    ] {
+        let mut wh = start_window_head_run(stem, cadence_ms);
+        let mut captures = Vec::new();
+        let mut heads = 0usize;
+        let mut set_aside = 0usize;
+        while heads < floor && captures.len() < WINDOW_HEAD_MAX_CAPTURES {
+            let n = captures.len() + set_aside + 1;
+            let taken = match take_window_head_capture(&mut wh, n) {
+                Ok(taken) => taken,
+                Err(reason) => {
+                    set_aside += 1;
+                    eprintln!("cadence {cadence_ms} ms, capture {n}: {reason}");
+                    assert!(
+                        set_aside < CLEAN_CAPTURE_ATTEMPTS,
+                        "cadence {cadence_ms} ms: {set_aside} captures set aside, the last at \
+                         capture {n}: {reason}; refusing to weaken the window-head oracle"
+                    );
+                    continue;
+                }
+            };
+            assert_eq!(
+                taken.first.global_level & STEP_BOUNDARY_FLAG_RUNS_REOPENED,
+                STEP_BOUNDARY_FLAG_RUNS_REOPENED,
+                "cadence {cadence_ms} ms, capture {n}: a capture begins at a window head, so \
+                 its first rank-0 boundary carries bit 0: {:?}",
+                taken.first
+            );
+            let stages = window_head_occupancy(&taken.capture);
+            for stage in &stages {
+                println!(
+                    "cadence_ms={cadence_ms} floor={floor} capture={n} {}",
+                    stage.line()
+                );
+            }
+            let measured: usize = stages.iter().map(|s| s.windows).sum();
+            assert!(
+                measured >= 1,
+                "cadence {cadence_ms} ms, capture {n}: the capture begins at a window head, so \
+                 it measures at least that head's window: {stages:?}"
+            );
+            heads += measured;
+            captures.push((n, taken.capture, stages));
+        }
+        stop_run(&mut wh.run, &wh.stderr_path);
+        assert!(
+            heads >= floor,
+            "cadence {cadence_ms} ms: {heads} window head(s) over {} capture(s), fewer than \
+             {floor}",
+            captures.len()
+        );
+        for (n, capture, stages) in &captures {
+            for stage in stages {
+                assert_eq!(
+                    stage.truncated, 0,
+                    "cadence {cadence_ms} ms, capture {n}: a window dropped records at its rim \
+                     where it opened: {stage:?}"
+                );
+                assert!(
+                    stage.max_occupancy < stage.rim as usize,
+                    "cadence {cadence_ms} ms, capture {n}: a window filled its stage to the rim \
+                     where it opened: {stage:?}"
+                );
+            }
+            let (code, resim_err) = resim(
+                &wh.root,
+                capture,
+                &["--verify"],
+                &format!("resim_heads_{n}"),
+            );
+            for cause in [
+                "read_log_record_dropped",
+                "read_identity_batch_unattributed",
+            ] {
+                assert!(
+                    !resim_err.contains(cause),
+                    "cadence {cadence_ms} ms, capture {n}: the verify refused with \
+                     {cause}:\n{resim_err}"
+                );
+            }
+            assert_eq!(
+                code,
+                Some(0),
+                "cadence {cadence_ms} ms, capture {n}: the capture verifies:\n{resim_err}"
+            );
+        }
+    }
 }

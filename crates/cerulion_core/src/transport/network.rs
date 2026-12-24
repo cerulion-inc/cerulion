@@ -38,7 +38,8 @@ use super::demand_authorizer::{
     LanAccessAuthorizer,
 };
 use super::discovery::{
-    liveliness_prefix, query_announce_entries, query_live_topics_by_prefix, TopicToken,
+    liveliness_prefix, query_announce_entries_with_completeness, query_live_topics_by_prefix,
+    TopicToken,
 };
 use super::failure_regime_latch::{FailureRegimeLatch, RegimeDecision};
 use super::gateway::is_reserved_topic;
@@ -49,6 +50,7 @@ use super::run_registry;
 use super::team_auth::{NetworkAuth, TeamSession};
 use super::TransportManager;
 use crate::error::{TransportError, TransportResult};
+use crate::fire_tap::Cursor;
 use crate::wire::{WireHeader, WIRE_HEADER_VERSION};
 
 // Re-entrant READ acquire for `announce_gate`: the demand queryable and the
@@ -483,6 +485,13 @@ const CATALOG_QUERY_RESOURCE: &str = "<catalog: all topics>";
 /// per-resource policy must be able to tell them apart, and a refusal log must
 /// name which one was refused.
 const RUNS_QUERY_RESOURCE: &str = "<runs: live runs + graphs>";
+
+/// The synthetic RESOURCE label the `fires` verb passes to the
+/// [`DemandAuthorizer`] gate. Distinct from [`RUNS_QUERY_RESOURCE`], because a
+/// `fires` GET reads when and how each node of a run ticks and arms the run's
+/// recording, which a future per-resource policy must be able to refuse on its
+/// own, and a refusal log must name.
+const FIRES_QUERY_RESOURCE: &str = "<fires: node fire telemetry>";
 
 /// Canonical Cerulion topic names carry a leading `/`
 /// (`/{prefix}/{node}/{output}`). The NETWORK layer normalizes every name
@@ -974,6 +983,44 @@ const ACK_PEER_MAX_LEN: usize = super::mirror_registry::MAX_MIRROR_ROBOT_LEN;
 /// own latch.
 const LATCH_KEY_PART_MAX_LEN: usize = ACK_PEER_MAX_LEN;
 
+/// The most distinct producer identities a demander holds in its harvested
+/// identity set; past it a new identity is counted as an overflow and not
+/// stored, so a hostile or huge network cannot grow the set or the per-pass
+/// GET fan-out.
+const HARVESTED_IDENTITIES_CAP: usize = KEYED_LATCHES_CAP;
+
+/// The longest producer identity (bytes) a demander stores in its harvested
+/// identity set. The identity is the robot segment of an announce key, which
+/// the announcing peer chooses, so a longer one is counted as overlong and
+/// not stored.
+const HARVESTED_IDENTITY_MAX_LEN: usize = ACK_PEER_MAX_LEN;
+
+/// Consecutive successful harvests an identity may be absent before its slot
+/// is reclaimed. Surviving 1-2 missed harvests avoids evicting healthy
+/// producers on a partial or blipped announce query, while reclaiming departed
+/// or withdrawn producers within a few demand passes so replacement producers
+/// are never permanently blocked behind a full set.
+const HARVESTED_IDENTITY_STALE_PASSES: u64 = 3;
+
+/// Bounded harvested producer identity table with pass-based staleness expiry.
+/// Each entry records the `harvest_pass` on which it was last announced.
+#[derive(Default)]
+struct HarvestedIdentities {
+    entries: std::collections::BTreeMap<String, u64>,
+    harvest_pass: u64,
+}
+
+impl HarvestedIdentities {
+    fn clear(&mut self) {
+        self.entries.clear();
+        self.harvest_pass = 0;
+    }
+
+    fn key_set(&self) -> BTreeSet<String> {
+        self.entries.keys().cloned().collect()
+    }
+}
+
 /// Flood-suppression latches keyed per (stated version, topic) on the
 /// producer side and per (replying peer, topic) on the demander side, bounded
 /// at [`KEYED_LATCHES_CAP`] keys of parts at most [`LATCH_KEY_PART_MAX_LEN`]
@@ -1144,14 +1191,26 @@ pub struct DemandGetState {
     /// canonical ingress topics to demand each pass.
     topics: Mutex<Vec<String>>,
     /// producer robot identities harvested from the announce space - targets the
-    /// EXPLICIT GETs. Empty ⇒ the WILDCARD fallback (`cerulion_q/*/demand{topic}`,
-    /// which intersects every producer's `cerulion_q/{robot}/**` queryable).
-    identities: Mutex<BTreeSet<String>>,
+    /// EXPLICIT GETs, at most [`HARVESTED_IDENTITIES_CAP`] identities of at most
+    /// [`HARVESTED_IDENTITY_MAX_LEN`] bytes each, with stale entries reclaimed
+    /// after [`HARVESTED_IDENTITY_STALE_PASSES`] consecutive missed harvests.
+    /// Empty ⇒ the WILDCARD fallback (`cerulion_q/*/demand{topic}`, which
+    /// intersects every producer's `cerulion_q/{robot}/**` queryable).
+    identities: Mutex<HarvestedIdentities>,
     /// Bumped, under the `identities` lock, each time the last topic leaves
     /// and the identities are forgotten. A pass records it before its harvest
     /// query and stores what it harvested only if it is unchanged, so a pass
     /// of an earlier demand lifecycle cannot refill the forgotten set.
     identity_epoch: AtomicU64,
+    /// harvested producer identities refused because the identity set was full.
+    harvested_identity_overflow: AtomicU64,
+    /// harvested producer identities refused because the identity was longer
+    /// than [`HARVESTED_IDENTITY_MAX_LEN`].
+    harvested_identity_overlong: AtomicU64,
+    /// shared flood-suppression latch for harvested identities refused for
+    /// exceeding the count cap or byte-length limit: loud on the first refusal,
+    /// counted repeats at debug, decade re-announcements.
+    harvested_identity_overflow_latch: Mutex<FailureRegimeLatch>,
     /// cumulative demand-GET passes run.
     passes: AtomicU64,
     /// cumulative replies acking "enabled".
@@ -1226,33 +1285,147 @@ impl DemandGetState {
     }
 
     /// Store the producer identities a harvest started at `epoch` learned,
-    /// leaving out `self_identity`. Dropped whole when the identities were
-    /// forgotten since `epoch`: they belong to an earlier demand lifecycle.
+    /// leaving out `self_identity` and refusing any identity over
+    /// [`HARVESTED_IDENTITY_MAX_LEN`] bytes or past [`HARVESTED_IDENTITIES_CAP`].
+    /// When `complete` is `true`, advances the staleness pass counter, refreshes
+    /// currently announced identities, reclaims entries absent for
+    /// [`HARVESTED_IDENTITY_STALE_PASSES`] consecutive complete harvests, and
+    /// admits new identities up to the cap. When `complete` is `false` (an
+    /// unfinished or error-spoiled window), neither advances the pass counter
+    /// nor evicts entries, while still refreshing seen peers and admitting new
+    /// ones up to the cap. Dropped whole when the identities were forgotten
+    /// since `epoch`: they belong to an earlier demand lifecycle.
+    // hot-path-alloc-ok-fn: cold, one announce harvest per demand GET pass on the control plane.
     fn record_harvest(
         &self,
         epoch: u64,
         robots: impl IntoIterator<Item = String>,
         self_identity: Option<&str>,
+        complete: bool,
     ) {
-        let mut identities = self
+        let (overlong, overflow) = {
+            let mut state = self
+                .identities
+                .lock()
+                .unwrap_or_else(std::sync::PoisonError::into_inner);
+            if self.identity_epoch.load(Ordering::Acquire) != epoch {
+                return;
+            }
+            if complete {
+                state.harvest_pass = state.harvest_pass.saturating_add(1);
+            }
+            let pass = state.harvest_pass;
+
+            // Belt and suspenders: NEVER demand from OURSELVES. A Strict gateway
+            // announces its own identity, so the harvest would otherwise learn
+            // self and emit a `cerulion_q/{self}/demand{...}` self-query every
+            // pass - including for its own INGRESS topics, which the grant-side
+            // self-ingress guard already refuses without warning. Dropping self
+            // here avoids the wasted self round-trip entirely (the wildcard-`*`
+            // fallback residual stays covered by that grant-side guard).
+            let mut overlong = 0u64;
+            let mut overflow = 0u64;
+            // Bounded at HARVESTED_IDENTITIES_CAP distinct candidates: even if
+            // every existing slot expires below, at most that many new
+            // identities can ever be admitted in one pass.
+            let mut new_candidates = BTreeSet::new();
+            for robot in robots {
+                if self_identity == Some(robot.as_str()) {
+                    continue;
+                }
+                if robot.len() > HARVESTED_IDENTITY_MAX_LEN {
+                    overlong += 1;
+                } else if let Some(last_seen) = state.entries.get_mut(&robot) {
+                    *last_seen = pass;
+                } else if new_candidates.contains(&robot) {
+                    continue;
+                } else if new_candidates.len() < HARVESTED_IDENTITIES_CAP {
+                    new_candidates.insert(robot);
+                } else {
+                    overflow += 1;
+                }
+            }
+
+            // Only a complete harvest ages and reclaims absent identities; a
+            // partial or timed-out window must never evict a healthy producer.
+            if complete {
+                state.entries.retain(|_, last_seen| {
+                    pass.saturating_sub(*last_seen) < HARVESTED_IDENTITY_STALE_PASSES
+                });
+            }
+
+            for robot in new_candidates {
+                if state.entries.len() < HARVESTED_IDENTITIES_CAP {
+                    state.entries.insert(robot, pass);
+                } else {
+                    overflow += 1;
+                }
+            }
+            (overlong, overflow)
+        };
+        if overlong > 0 {
+            self.harvested_identity_overlong
+                .fetch_add(overlong, Ordering::Relaxed);
+            for _ in 0..overlong {
+                self.record_harvested_identity_refusal("overlong");
+            }
+        }
+        if overflow > 0 {
+            self.harvested_identity_overflow
+                .fetch_add(overflow, Ordering::Relaxed);
+            for _ in 0..overflow {
+                self.record_harvested_identity_refusal("cap");
+            }
+        }
+    }
+
+    /// Refresh an already-harvested producer identity's last-seen pass when a
+    /// demand GET to it succeeds, so a working stream is never evicted solely
+    /// because announce harvests missed it. Never inserts an unknown peer.
+    fn touch_harvested_identity(&self, peer: &str) {
+        let mut state = self
             .identities
             .lock()
             .unwrap_or_else(std::sync::PoisonError::into_inner);
-        if self.identity_epoch.load(Ordering::Acquire) != epoch {
-            return;
+        let pass = state.harvest_pass;
+        if let Some(last_seen) = state.entries.get_mut(peer) {
+            *last_seen = pass;
         }
-        // Belt and suspenders: NEVER demand from OURSELVES. A Strict gateway
-        // announces its own identity, so the harvest would otherwise learn
-        // self and emit a `cerulion_q/{self}/demand{...}` self-query every
-        // pass - including for its own INGRESS topics, which the grant-side
-        // self-ingress guard already refuses without warning. Dropping self
-        // here avoids the wasted self round-trip entirely (the wildcard-`*`
-        // fallback residual stays covered by that grant-side guard).
-        identities.extend(
-            robots
-                .into_iter()
-                .filter(|robot| self_identity != Some(robot.as_str())),
-        );
+    }
+
+    /// Report one refused harvested producer identity through the shared
+    /// overflow latch: loud `warn!` on the first refusal, `debug!` repeats,
+    /// and decade `warn!` re-announcements carrying `total_failures=`.
+    fn record_harvested_identity_refusal(&self, kind: &'static str) {
+        let decision = {
+            let mut latch = self
+                .harvested_identity_overflow_latch
+                .lock()
+                .unwrap_or_else(std::sync::PoisonError::into_inner);
+            latch.on_failure()
+        };
+        match decision {
+            RegimeDecision::Loud => tracing::warn!(
+                kind,
+                cap = HARVESTED_IDENTITIES_CAP,
+                max_len = HARVESTED_IDENTITY_MAX_LEN,
+                "demand GET identity harvest REFUSED a peer identity over the bound; \
+                 ignoring excess identities so per-pass GET fan-out stays bounded"
+            ),
+            RegimeDecision::StillFailing { total, suppressed } => tracing::warn!(
+                kind,
+                cap = HARVESTED_IDENTITIES_CAP,
+                max_len = HARVESTED_IDENTITY_MAX_LEN,
+                total_failures = total,
+                suppressed,
+                "demand GET identity harvest still refusing peer identities over the bound"
+            ),
+            RegimeDecision::Suppressed { suppressed } => tracing::debug!(
+                kind,
+                suppressed,
+                "demand GET identity harvest refused a peer identity over the bound (repeat)"
+            ),
+        }
     }
 
     /// Observable state (Principle #3): the number of canonical topics currently demanded.
@@ -1345,6 +1518,9 @@ impl DemandGetState {
                 }
             }
         }
+        if ack == ACK_ENABLED && !peer.is_empty() {
+            self.touch_harvested_identity(peer);
+        }
         let key_fits =
             peer.len() <= LATCH_KEY_PART_MAX_LEN && topic.len() <= LATCH_KEY_PART_MAX_LEN;
         let mut latches = self
@@ -1400,12 +1576,15 @@ impl DemandGetState {
 
     /// Observable state (Principle #3): the harvested producer identities, SORTED. Empty
     /// until the first announce harvest lands (until then GETs use the wildcard).
+    /// An identity past the cap or over the byte-length limit is not stored: see
+    /// [`Self::harvested_identity_overflow_count`] and
+    /// [`Self::harvested_identity_overlong_count`].
     pub fn harvested_identities(&self) -> Vec<String> {
-        let ids = self
+        let state = self
             .identities
             .lock()
             .unwrap_or_else(std::sync::PoisonError::into_inner);
-        ids.iter().cloned().collect()
+        state.entries.keys().cloned().collect()
     }
 
     /// Observable state (Principle #3): number of harvested producer identities.
@@ -1413,7 +1592,22 @@ impl DemandGetState {
         self.identities
             .lock()
             .unwrap_or_else(std::sync::PoisonError::into_inner)
+            .entries
             .len()
+    }
+
+    /// Observable state (Principle #3): harvested producer identities refused
+    /// because the identity set held its cap of 256 names. Not 0 means
+    /// [`Self::harvested_identities`] is incomplete.
+    pub fn harvested_identity_overflow_count(&self) -> u64 {
+        self.harvested_identity_overflow.load(Ordering::Relaxed)
+    }
+
+    /// Observable state (Principle #3): harvested producer identities refused
+    /// because the identity was longer than 256 bytes. Not 0 means
+    /// [`Self::harvested_identities`] is incomplete.
+    pub fn harvested_identity_overlong_count(&self) -> u64 {
+        self.harvested_identity_overlong.load(Ordering::Relaxed)
     }
 
     /// A per-pass GET failure: latch loud-once (first `warn!`, repeats `debug!`).
@@ -1952,14 +2146,16 @@ impl PermissiveShmProbe {
 /// the zenoh query thread for every GET landing on `cerulion_q/{robot}/**`. Parses
 /// the verb ([`cerulion_q::parse_query_verb`]) and routes it: `demand{topic}` to
 /// the demand path (behavior preserved), `catalog` to the catalog
-/// path, `schema/{pkg}/{Type}` to the schema-serving path, and
-/// `runs` to the live-run path. An unrecognized/malformed key is a
+/// path, `schema/{pkg}/{Type}` to the schema-serving path,
+/// `runs` to the live-run path, and `fires/{run_id}/{after}` to the hosted
+/// run's fire tap. An unrecognized/malformed key is a
 /// `debug!` no-op (a future verb from a newer peer must not error).
 ///
 /// The `authorizer` gate covers the WHOLE query surface - `demand`
-/// (frame-serving), `catalog`, `schema` (the discovery plane) AND `runs`
-/// all consult it before serving, so an unauthorized party can neither
-/// pull frames nor ENUMERATE the robot's topic catalog / schemas / running graphs.
+/// (frame-serving), `catalog`, `schema` (the discovery plane), `runs` AND
+/// `fires` all consult it before serving, so an unauthorized party can neither
+/// pull frames nor ENUMERATE the robot's topic catalog / schemas / running graphs
+/// / node fires.
 /// The default [`AllowAllAuthorizer`]
 /// admits everything (deny-nothing plumbing, byte-identical); an account-grant authorizer
 /// installs the `is_allowed(account)` predicate once and the entire surface is gated.
@@ -1996,6 +2192,9 @@ fn handle_query(
             handle_schema_verb(query, robot, schema, &requested, authorizer, catalog)
         }
         Some(QueryVerb::Runs) => handle_runs_verb(query, robot, runs, authorizer),
+        Some(QueryVerb::Fires { run_id, after }) => {
+            handle_fires_verb(query, robot, runs, authorizer, run_id, after)
+        }
         None => {
             tracing::debug!(
                 key = %query.key_expr().as_str(),
@@ -2501,6 +2700,78 @@ fn assemble_runs_reply(
     cerulion_q::build_runs_reply(robot, entries, undescribable, completeness)
 }
 
+/// The `fires` verb: reply with the fires the hosted run `run_id` recorded
+/// after the GET's cursor (see [`fires_serve_decision`]), on the concrete
+/// [`cerulion_q::fires_selector`] key the GET asked on. A reply failure is a
+/// `debug!` no-op: the desk sees no answer and asks again on its next poll.
+///
+/// A desk polls this verb (a few GETs a second while it shows the run), so a
+/// served reply logs at `trace`.
+fn handle_fires_verb(
+    query: &zenoh::query::Query,
+    robot: &str,
+    runs: &RunSource,
+    authorizer: &dyn DemandAuthorizer,
+    run_id: u128,
+    after: Option<u64>,
+) {
+    let reply = fires_serve_decision(&runs.hosted, authorizer, robot, run_id, after);
+    let (outcome, rows) = match &reply.outcome {
+        cerulion_q::FiresOutcome::Served { fires, .. } => ("served", fires.len()),
+        cerulion_q::FiresOutcome::UnknownRun => ("unknown_run", 0),
+        cerulion_q::FiresOutcome::NotServed => ("not_served", 0),
+        cerulion_q::FiresOutcome::Refused { .. } => ("refused", 0),
+    };
+    let bytes = cerulion_q::encode_fires_reply(&reply);
+    let reply_key = cerulion_q::fires_selector(robot, &reply.run_id, after);
+    match query.reply(reply_key.as_str(), bytes).wait() {
+        Ok(()) => tracing::trace!(
+            robot = %robot, run_id = %reply.run_id, outcome, rows,
+            "fires reply served"
+        ),
+        Err(e) => tracing::debug!(
+            robot = %robot, run_id = %reply.run_id, error = %e,
+            "fires queryable: reply failed"
+        ),
+    }
+}
+
+/// The fires-serve DECISION: the demand-authorization gate FIRST (the access
+/// boundary every verb consults), then the hosted run's tap. Extracted so the
+/// sync test seam runs the EXACT decision the real callback runs, minus the
+/// reply.
+///
+/// - **Refused**: [`cerulion_q::FiresOutcome::Refused`] with the gate's
+///   reason. The hosted slot is never read, so a refused GET neither learns
+///   which runs are hosted nor arms any recording.
+/// - **Unknown run**: no run is hosted under `run_id` (it ended, or the desk
+///   holds a stale id).
+/// - **Not served**: the run is hosted without a fire tap.
+/// - **Served**: the rows after `after` (`None`: from now), and the tap's
+///   lease extended from this GET. A tap records only while a desk keeps
+///   asking.
+fn fires_serve_decision(
+    hosted: &HostedRuns,
+    authorizer: &dyn DemandAuthorizer,
+    robot: &str,
+    run_id: u128,
+    after: Option<u64>,
+) -> cerulion_q::FiresReply {
+    if let DemandDecision::Deny { reason } =
+        authorizer.authorize_demand(&DemandSubject::Lan { locator: None }, FIRES_QUERY_RESOURCE)
+    {
+        log_lan_refusal(authorizer, "fires GET", FIRES_QUERY_RESOURCE, &reason);
+        return cerulion_q::FiresReply::new(
+            robot,
+            run_id,
+            cerulion_q::FiresOutcome::Refused { reason },
+        );
+    }
+    note_lan_authorized(authorizer, "fires GET", FIRES_QUERY_RESOURCE);
+    let cursor = after.map_or(Cursor::Now, Cursor::After);
+    cerulion_q::FiresReply::new(robot, run_id, hosted.serve_fires(run_id, cursor))
+}
+
 /// The shared, thread-safe source the `catalog` verb reads to build a
 /// [`cerulion_q::CatalogReply`]. The GATEWAY owns the writers - it drains the
 /// runtime-registration control channel into `hashes`, and `boot_topics` is set
@@ -2527,7 +2798,7 @@ pub struct CatalogSource {
     /// `Mutex` - the same discipline as [`Self::hashes`] beside it.
     pub topic_schemas: Arc<Mutex<HashMap<String, String>>>,
     /// The hash→qualified-name REVERSE map - the CLI
-    /// computes each served type's recipe-3 `schema_hash` (it holds the parsed IR
+    /// computes each served type's `schema_hash` (it holds the parsed IR
     /// for both `.msg` and YAML encodings) and hands the bindings to the gateway.
     /// A RUNTIME-registered topic (a `ros2 attach` raw route) arrives over the
     /// reg-channel carrying only a `(topic, schema_hash)` - NO name - so it is
@@ -2656,7 +2927,8 @@ pub struct RunSource {
     /// registry record and no run directory). A gateway fills it with its
     /// [`NetworkManager::hosted_runs`], so the query surface serves what the
     /// host put there. Absence stays exact: a hosted run is listed only while
-    /// its [`HostedRunGuard`](super::hosted_runs::HostedRunGuard) lives.
+    /// its [`HostedRunGuard`](super::hosted_runs::HostedRunGuard) lives. The
+    /// `fires` verb reads the same set: it serves only a hosted run's tap.
     pub hosted: HostedRuns,
 }
 
@@ -2998,6 +3270,20 @@ pub(crate) fn runs_serve_decision_for_test(
     runs_serve_decision(runs, authorizer, robot)
 }
 
+/// SYNC SEAM (fires verb): run the EXACT fires-serve DECISION
+/// ([`fires_serve_decision`], authorizer gate, then the hosted run's tap)
+/// inline and return the reply, with no zenoh timing in the way.
+#[cfg(test)]
+pub(crate) fn fires_serve_decision_for_test(
+    hosted: &HostedRuns,
+    authorizer: &dyn DemandAuthorizer,
+    robot: &str,
+    run_id: u128,
+    after: Option<u64>,
+) -> cerulion_q::FiresReply {
+    fires_serve_decision(hosted, authorizer, robot, run_id, after)
+}
+
 /// The producer EXPIRY sweep - disable GET-granted topics whose last GET
 /// aged past `DEMAND_TTL` AND which liveliness is not holding this pass (the
 /// composition rule). Holds the `last_get` lock across the WHOLE sweep
@@ -3080,12 +3366,13 @@ fn run_demand_get_pass_on_session(
     //    identity token, so this learns the producer's robot chunk. A failure is
     //    non-fatal - the wildcard fallback still reaches every producer.
     let epoch = demand_state.identity_epoch();
-    match query_announce_entries(session, DEMAND_IDENTITY_WINDOW) {
-        Ok(entries) => {
+    match query_announce_entries_with_completeness(session, DEMAND_IDENTITY_WINDOW) {
+        Ok((entries, complete)) => {
             demand_state.record_harvest(
                 epoch,
                 entries.into_iter().map(|(robot, _topic)| robot),
                 self_identity,
+                complete,
             );
         }
         Err(e) => tracing::debug!(
@@ -3104,7 +3391,7 @@ fn run_demand_get_pass_on_session(
         .identities
         .lock()
         .unwrap_or_else(std::sync::PoisonError::into_inner)
-        .clone();
+        .key_set();
 
     let mut pass_failure: Option<TransportError> = None;
     for topic in &topics {
@@ -3458,8 +3745,9 @@ pub struct IngressInjector {
     /// First-of-regime warn latch (flood-suppression), shared with the
     /// rate-conscious rejection/re-inject-failure loggers.
     warn: IngressWarnLatch,
-    /// The topic's data service, which [`Self::subscriber_count`] reads;
-    /// held only by an injector from
+    /// The topic's data service. [`Self::subscriber_count`] reads its count
+    /// against an iceoryx2 without the publisher's connected count, and
+    /// otherwise only checks that it is held; held only by an injector from
     /// [`TransportManager::create_ingress_injector_with`].
     data_service: Option<super::DataServiceFactory>,
     // Identity and remote admission both outlive the injection publisher.
@@ -3509,23 +3797,47 @@ impl IngressInjector {
         self
     }
 
-    /// This injector holding `data_service`, the topic's data service, for
-    /// [`Self::subscriber_count`].
+    /// This injector holding `data_service`, the topic's data service, which
+    /// marks it as one [`Self::subscriber_count`] answers for.
     pub(crate) fn with_data_service(mut self, data_service: super::DataServiceFactory) -> Self {
         self.data_service = Some(data_service);
         self
     }
 
-    /// How many subscribers the topic's data service has attached now, from
-    /// every process on this host: the dynamic config's subscriber count, one
-    /// shared-memory read. `None` for an injector that holds no data service
-    /// (every constructor but
+    /// How many subscribers a frame re-injected now reaches, from every process
+    /// on this host: those the topic's data service has attached AND the
+    /// injection publisher is connected to. `None` for an injector that holds
+    /// no data service (every constructor but
     /// [`TransportManager::create_ingress_injector_with`]).
+    ///
+    /// A subscriber is attached a moment before the publisher can send to it,
+    /// so a caller that waits on the data service's own count and re-injects
+    /// once can reach nobody. This reads the count a send goes by
+    /// ([`CerulionPublisher::connected_subscribers`]), so a caller that waits on
+    /// it reaches the subscriber it counted; a subscriber whose queue is full is
+    /// still counted. A subscriber whose connection cannot be established is
+    /// left out of the count (iceoryx2 logs the warning). Against an iceoryx2
+    /// without that count it reads the data service's count, one shared-memory
+    /// read.
     pub fn subscriber_count(&self) -> Option<usize> {
-        use iceoryx2::service::port_factory::PortFactory as _;
-        self.data_service
-            .as_ref()
-            .map(|service| service.dynamic_config().number_of_subscribers())
+        #[cfg(iceoryx2_connected_subscribers)]
+        {
+            self.data_service.as_ref()?;
+            // A poisoned lock is a publisher that panicked in a re-inject, which
+            // reports `ReinjectFailed` itself: it reaches nobody.
+            Some(
+                self.publisher
+                    .lock()
+                    .map_or(0, |p| p.reachable_subscribers()),
+            )
+        }
+        #[cfg(not(iceoryx2_connected_subscribers))]
+        {
+            use iceoryx2::service::port_factory::PortFactory as _;
+            self.data_service
+                .as_ref()
+                .map(|service| service.dynamic_config().number_of_subscribers())
+        }
     }
 
     /// The canonical topic this injector re-injects into.
@@ -5751,9 +6063,11 @@ impl NetworkManager {
     /// `get_state` is shared with the reconciler thread's expiry sweep),
     /// `catalog` replies the robot's full topic catalog built from `catalog` + the
     /// live bridge manager, `schema/{pkg}/{Type}` replies
-    /// the requested type's `.msg`/YAML closure built from `schema`, and `runs`
+    /// the requested type's `.msg`/YAML closure built from `schema`, `runs`
     /// replies the machine's live runs, each carrying its effective
-    /// `graph.yaml` + `run.json`, gathered at serve time through `runs`.
+    /// `graph.yaml` + `run.json`, gathered at serve time through `runs`, and
+    /// `fires/{run_id}/{after}` replies the fires a run hosted in `runs.hosted`
+    /// recorded after the cursor.
     ///
     /// IDEMPOTENT - at most ONE queryable per gateway (a second call once one is
     /// retained is a no-op `Ok(())`). Opens the session lazily. The demand verb's
@@ -7477,11 +7791,12 @@ mod tests {
             .identities
             .lock()
             .unwrap()
-            .insert("departed_desk".to_string());
+            .entries
+            .insert("departed_desk".to_string(), 1);
 
         state.remove_topic("/run_one/a");
         assert_eq!(
-            state.identities.lock().unwrap().len(),
+            state.identities.lock().unwrap().entries.len(),
             1,
             "a topic is still demanded, so its peers stay"
         );
@@ -7489,15 +7804,15 @@ mod tests {
         // A pass that started its harvest before the reset finishes after it.
         let in_flight = state.identity_epoch();
         state.remove_topic("/run_one/b");
-        assert!(state.identities.lock().unwrap().is_empty());
-        state.record_harvest(in_flight, ["departed_desk".to_string()], None);
+        assert!(state.identities.lock().unwrap().entries.is_empty());
+        state.record_harvest(in_flight, ["departed_desk".to_string()], None, true);
         assert!(
-            state.identities.lock().unwrap().is_empty(),
+            state.identities.lock().unwrap().entries.is_empty(),
             "a harvest of the earlier lifecycle does not refill the set"
         );
         state.add_topic("/run_two/c".to_string());
         assert_eq!(
-            demand_get_selectors("/run_two/c", &state.identities.lock().unwrap()),
+            demand_get_selectors("/run_two/c", &state.identities.lock().unwrap().key_set()),
             vec![cerulion_q::demand_selector("*", "/run_two/c")]
         );
         // A harvest of the new lifecycle is stored, without our own name.
@@ -7505,9 +7820,10 @@ mod tests {
             state.identity_epoch(),
             ["new_desk".to_string(), "self".to_string()],
             Some("self"),
+            true,
         );
         assert_eq!(
-            *state.identities.lock().unwrap(),
+            state.identities.lock().unwrap().key_set(),
             BTreeSet::from(["new_desk".to_string()])
         );
     }
@@ -8160,6 +8476,418 @@ mod tests {
         assert_eq!(fresh.ack_peer_overflow_count(), 0);
     }
 
+    /// The harvested identity set is bounded in count (256) and byte length
+    /// (256 bytes): self-identity is filtered first (never consuming cap or
+    /// counting as overflow/overlong), an identity already in the set is
+    /// idempotent at cap, and every refusal is counted and reported through
+    /// the shared overflow latch (loud first, debug repeats, decade loud).
+    #[tracing_test::traced_test]
+    #[test]
+    fn the_demander_harvested_identity_set_bounds_count_and_length_and_warns_through_overflow_latch(
+    ) {
+        let state = DemandGetState::default();
+        let epoch = state.identity_epoch();
+        let self_id = "self-robot";
+
+        // Happy path + self-identity filtering: self is dropped and never
+        // consumes a slot or increments any refusal counter.
+        let at_limit = "p".repeat(256);
+        let over_limit = "p".repeat(257);
+        state.record_harvest(
+            epoch,
+            [
+                "alpha".to_string(),
+                self_id.to_string(),
+                at_limit.clone(),
+                "alpha".to_string(),
+            ],
+            Some(self_id),
+            true,
+        );
+        assert_eq!(state.harvested_identity_count(), 2);
+        assert_eq!(
+            state.harvested_identities(),
+            vec!["alpha".to_string(), at_limit.clone()]
+        );
+        assert_eq!(state.harvested_identity_overflow_count(), 0);
+        assert_eq!(state.harvested_identity_overlong_count(), 0);
+
+        // Fill remaining slots up to the exact cap (256), refreshing the two
+        // already-known identities so all 256 share the same last_seen pass.
+        let mut active: Vec<String> = (0..HARVESTED_IDENTITIES_CAP - 2)
+            .map(|i| format!("peer-{i:04}"))
+            .collect();
+        active.push("alpha".to_string());
+        active.push(at_limit.clone());
+        let mut fill = active.clone();
+        fill.push(self_id.to_string());
+        state.record_harvest(epoch, fill, Some(self_id), true);
+        assert_eq!(state.harvested_identity_count(), 256);
+        assert_eq!(state.harvested_identity_overflow_count(), 0);
+        assert_eq!(state.harvested_identity_overlong_count(), 0);
+
+        // At cap: re-inserting already-known identities or self-identity is
+        // idempotent and causes no overflow. Even an overlong self-identity is
+        // dropped first and never counted.
+        state.record_harvest(
+            epoch,
+            [
+                "alpha".to_string(),
+                "peer-0000".to_string(),
+                self_id.to_string(),
+            ],
+            Some(self_id),
+            true,
+        );
+        state.record_harvest(epoch, [over_limit.clone()], Some(&over_limit), true);
+        assert_eq!(state.harvested_identity_count(), 256);
+        assert_eq!(state.harvested_identity_overflow_count(), 0);
+        assert_eq!(state.harvested_identity_overlong_count(), 0);
+
+        // Past cap while all 256 active peers remain announced: 3 new
+        // identities overflow, and 1 overlong identity is refused as overlong
+        // (total 4 refusals on the shared overflow latch: 1 loud + 3 repeats).
+        let mut past_cap = active.clone();
+        past_cap.extend([
+            over_limit.clone(),
+            "overflow-0".to_string(),
+            "overflow-1".to_string(),
+            "overflow-2".to_string(),
+        ]);
+        state.record_harvest(epoch, past_cap, Some(self_id), true);
+        assert_eq!(state.harvested_identity_count(), 256);
+        assert_eq!(state.harvested_identity_overlong_count(), 1);
+        assert_eq!(state.harvested_identity_overflow_count(), 3);
+        assert!(!state.harvested_identities().contains(&over_limit));
+        assert!(!state
+            .harvested_identities()
+            .contains(&"overflow-0".to_string()));
+
+        // 6 more refusals take the shared latch total to 10 -> decade
+        // re-announcement (5 repeats + 1 loud StillFailing).
+        let mut more_overflow = active;
+        more_overflow.extend((3..9).map(|i| format!("overflow-{i}")));
+        state.record_harvest(epoch, more_overflow, Some(self_id), true);
+        assert_eq!(state.harvested_identity_overflow_count(), 9);
+        assert_eq!(state.harvested_identity_overlong_count(), 1);
+
+        const LOUD: &str = "demand GET identity harvest REFUSED a peer identity over the bound";
+        const STILL_FAILING: &str =
+            "demand GET identity harvest still refusing peer identities over the bound";
+        const REPEAT: &str =
+            "demand GET identity harvest refused a peer identity over the bound (repeat)";
+        logs_assert(|lines: &[&str]| {
+            crate::testing::never_loud(lines, REPEAT)?;
+            let loud = lines
+                .iter()
+                .filter(|l| l.contains("WARN") && l.contains(LOUD))
+                .count();
+            let decade = lines
+                .iter()
+                .filter(|l| {
+                    l.contains("WARN")
+                        && l.contains(STILL_FAILING)
+                        && l.contains("total_failures=10")
+                })
+                .count();
+            let repeats = lines
+                .iter()
+                .filter(|l| l.contains("DEBUG") && l.contains(REPEAT))
+                .count();
+            let expected = (1, 1, crate::testing::debug_lines_expected(8));
+            if (loud, decade, repeats) == expected {
+                Ok(())
+            } else {
+                Err(format!(
+                    "expected (loud, decade, repeats) {expected:?}, got {:?}",
+                    (loud, decade, repeats)
+                ))
+            }
+        });
+    }
+
+    /// The harvested identity byte-length limit counts bytes, not characters:
+    /// 128 two-byte UTF-8 characters (256 bytes) are stored, while 128
+    /// two-byte characters plus one ASCII byte (257 bytes, 129 chars) are
+    /// refused as overlong.
+    #[test]
+    fn the_demander_harvested_identity_length_limit_counts_bytes_not_characters() {
+        let id_at = "\u{e9}".repeat(128);
+        let id_over = format!("{}r", "\u{e9}".repeat(128));
+        assert_eq!((id_at.len(), id_at.chars().count()), (256, 128));
+        assert_eq!((id_over.len(), id_over.chars().count()), (257, 129));
+
+        let state = DemandGetState::default();
+        let epoch = state.identity_epoch();
+        state.record_harvest(epoch, [id_over.clone(), id_at.clone()], None, true);
+        assert_eq!(state.harvested_identity_count(), 1);
+        assert_eq!(state.harvested_identities(), vec![id_at]);
+        assert_eq!(state.harvested_identity_overlong_count(), 1);
+        assert_eq!(state.harvested_identity_overflow_count(), 0);
+    }
+
+    /// An obsolete harvest (from an earlier epoch before the last topic left)
+    /// is dropped whole without bumping overflow or overlong counters, and
+    /// clearing the last topic frees the identity set cap for the next
+    /// lifecycle while preserving cumulative counters.
+    #[test]
+    fn an_obsolete_harvest_drops_excess_identities_without_bumping_counters_and_reset_clears_cap() {
+        let state = DemandGetState::default();
+        state.add_topic("/run_one/a".to_string());
+        let epoch_one = state.identity_epoch();
+
+        // Fill to cap and trigger 1 overflow + 1 overlong.
+        let mut batch: Vec<String> = (0..HARVESTED_IDENTITIES_CAP + 1)
+            .map(|i| format!("peer-{i:04}"))
+            .collect();
+        batch.push("x".repeat(257));
+        state.record_harvest(epoch_one, batch, None, true);
+        assert_eq!(state.harvested_identity_count(), 256);
+        assert_eq!(state.harvested_identity_overflow_count(), 1);
+        assert_eq!(state.harvested_identity_overlong_count(), 1);
+
+        // Remove the last topic -> identities cleared, epoch bumped, cumulative
+        // counters preserved.
+        state.remove_topic("/run_one/a");
+        assert_eq!(state.harvested_identity_count(), 0);
+        assert_eq!(state.harvested_identity_overflow_count(), 1);
+        assert_eq!(state.harvested_identity_overlong_count(), 1);
+
+        // An in-flight harvest from epoch_one containing overlong and excess
+        // identities is dropped whole without touching counters or storing
+        // anything.
+        state.record_harvest(
+            epoch_one,
+            ["x".repeat(257), "stale-peer".to_string()],
+            None,
+            true,
+        );
+        assert_eq!(state.harvested_identity_count(), 0);
+        assert_eq!(state.harvested_identity_overflow_count(), 1);
+        assert_eq!(state.harvested_identity_overlong_count(), 1);
+
+        // New demand lifecycle can store fresh identities up to the cap again.
+        state.add_topic("/run_two/b".to_string());
+        let epoch_two = state.identity_epoch();
+        state.record_harvest(epoch_two, ["fresh-peer".to_string()], None, true);
+        assert_eq!(state.harvested_identities(), vec!["fresh-peer".to_string()]);
+        assert_eq!(state.harvested_identity_overflow_count(), 1);
+        assert_eq!(state.harvested_identity_overlong_count(), 1);
+    }
+
+    /// Two fresh demander states driven by the same sequence of harvests read
+    /// identical counts and sorted identities, equal to the hand-written oracle.
+    #[test]
+    fn the_demander_harvested_identity_bounds_read_the_same_on_two_runs() {
+        let id_at = "r".repeat(256);
+        let id_over = "r".repeat(257);
+        let run = || {
+            let state = DemandGetState::default();
+            let epoch = state.identity_epoch();
+            let mut batch: Vec<String> = (0..HARVESTED_IDENTITIES_CAP - 1)
+                .map(|i| format!("bot-{i:04}"))
+                .collect();
+            batch.push(id_at.clone());
+            batch.push(id_over.clone());
+            batch.push("self".to_string());
+            batch.push("extra-a".to_string());
+            batch.push("extra-b".to_string());
+            batch.push("bot-0000".to_string());
+            state.record_harvest(epoch, batch, Some("self"), true);
+            (
+                state.harvested_identity_count(),
+                state.harvested_identity_overflow_count(),
+                state.harvested_identity_overlong_count(),
+                state.harvested_identities(),
+            )
+        };
+        let first = run();
+        let second = run();
+        assert_eq!(first, second);
+        let mut expected_ids: Vec<String> = (0..255).map(|i| format!("bot-{i:04}")).collect();
+        expected_ids.push(id_at);
+        expected_ids.sort();
+        assert_eq!(first, (256, 2, 1, expected_ids));
+    }
+
+    /// With ingress still active and the identity set at cap, a departed
+    /// producer is kept across the grace period (so partial harvests never
+    /// evict healthy producers), then reclaimed once
+    /// `HARVESTED_IDENTITY_STALE_PASSES` consecutive complete harvests omit it
+    /// so the replacement producer is admitted and receives an explicit demand
+    /// GET.
+    #[test]
+    fn departed_producer_slot_is_reclaimed_after_grace_period_and_replacement_gets_explicit_demand_get(
+    ) {
+        let state = DemandGetState::default();
+        state.add_topic("/imu".to_string());
+        let epoch = state.identity_epoch();
+
+        // Fill all 256 slots.
+        let initial: Vec<String> = (0..HARVESTED_IDENTITIES_CAP)
+            .map(|i| format!("peer-{i:04}"))
+            .collect();
+        state.record_harvest(epoch, initial, None, true);
+        assert_eq!(state.harvested_identity_count(), 256);
+        assert_eq!(state.harvested_identity_overflow_count(), 0);
+
+        // peer-0000 departs; peers 0001..0255 stay healthy and replacement-peer
+        // announces. During the grace period (1..HARVESTED_IDENTITY_STALE_PASSES
+        // missed harvests), peer-0000 is retained so a partial harvest never
+        // drops a healthy producer.
+        let mut with_replacement: Vec<String> = (1..HARVESTED_IDENTITIES_CAP)
+            .map(|i| format!("peer-{i:04}"))
+            .collect();
+        with_replacement.push("replacement-peer".to_string());
+
+        for miss in 1..HARVESTED_IDENTITY_STALE_PASSES {
+            state.record_harvest(epoch, with_replacement.clone(), None, true);
+            assert_eq!(state.harvested_identity_count(), 256);
+            assert_eq!(state.harvested_identity_overflow_count(), miss);
+            assert!(state
+                .harvested_identities()
+                .contains(&"peer-0000".to_string()));
+            assert!(!state
+                .harvested_identities()
+                .contains(&"replacement-peer".to_string()));
+        }
+
+        // On the HARVESTED_IDENTITY_STALE_PASSES-th consecutive miss, peer-0000
+        // is reclaimed before checking the cap and replacement-peer is admitted.
+        state.record_harvest(epoch, with_replacement, None, true);
+        assert_eq!(state.harvested_identity_count(), 256);
+        assert_eq!(
+            state.harvested_identity_overflow_count(),
+            HARVESTED_IDENTITY_STALE_PASSES - 1
+        );
+        let ids = state.identities.lock().unwrap().key_set();
+        assert!(!ids.contains("peer-0000"));
+        assert!(ids.contains("replacement-peer"));
+
+        let selectors = demand_get_selectors("/imu", &ids);
+        assert!(selectors.contains(&"cerulion_q/replacement-peer/demand/imu".to_string()));
+        assert!(!selectors.contains(&"cerulion_q/peer-0000/demand/imu".to_string()));
+    }
+
+    /// If every producer withdraws while ingress remains active, empty
+    /// complete harvests reclaim all slots after the grace period so
+    /// `demand_get_selectors` falls back to the wildcard selector.
+    #[test]
+    fn full_withdrawal_reclaims_all_identities_after_grace_period_and_falls_back_to_wildcard() {
+        let state = DemandGetState::default();
+        state.add_topic("/imu".to_string());
+        let epoch = state.identity_epoch();
+
+        state.record_harvest(epoch, ["alpha".to_string(), "beta".to_string()], None, true);
+        assert_eq!(state.harvested_identity_count(), 2);
+
+        for _ in 1..HARVESTED_IDENTITY_STALE_PASSES {
+            state.record_harvest(epoch, std::iter::empty(), None, true);
+            assert_eq!(state.harvested_identity_count(), 2);
+        }
+
+        state.record_harvest(epoch, std::iter::empty(), None, true);
+        assert_eq!(state.harvested_identity_count(), 0);
+        let selectors = demand_get_selectors("/imu", &state.identities.lock().unwrap().key_set());
+        assert_eq!(selectors, vec!["cerulion_q/*/demand/imu".to_string()]);
+    }
+
+    /// Incomplete harvests (`complete = false`) never advance the staleness
+    /// counter or evict absent producers even when repeated past
+    /// `HARVESTED_IDENTITY_STALE_PASSES`, while still admitting new peers up
+    /// to the cap and counting overlong/overflow refusals.
+    #[test]
+    fn incomplete_harvests_do_not_age_or_evict_identities_while_still_enforcing_bounds() {
+        let state = DemandGetState::default();
+        state.add_topic("/imu".to_string());
+        let epoch = state.identity_epoch();
+
+        state.record_harvest(
+            epoch,
+            ["working-a".to_string(), "working-b".to_string()],
+            None,
+            true,
+        );
+        assert_eq!(state.harvested_identity_count(), 2);
+
+        // Repeat incomplete harvests that miss working-a more times than the
+        // staleness grace period, while also learning a new peer and refusing
+        // an overlong identity.
+        for i in 0..(HARVESTED_IDENTITY_STALE_PASSES + 2) {
+            let mut partial = vec!["working-b".to_string()];
+            if i == 0 {
+                partial.push("new-peer".to_string());
+                partial.push("x".repeat(257));
+            }
+            state.record_harvest(epoch, partial, None, false);
+        }
+
+        assert_eq!(
+            state.harvested_identities(),
+            vec![
+                "new-peer".to_string(),
+                "working-a".to_string(),
+                "working-b".to_string(),
+            ]
+        );
+        assert_eq!(state.harvested_identity_overlong_count(), 1);
+        assert_eq!(state.harvested_identity_overflow_count(), 0);
+    }
+
+    /// A producer missed by `>= HARVESTED_IDENTITY_STALE_PASSES` complete
+    /// announce harvests whose demand GETs still succeed (`ACK_ENABLED`) is
+    /// never evicted, while a truly departed producer (neither announcing nor
+    /// acking) is evicted and replaced. An ack from an unknown peer never
+    /// inserts into the harvested identity set.
+    #[test]
+    fn successful_demand_get_acks_preserve_working_producer_across_missed_complete_harvests() {
+        let state = DemandGetState::default();
+        state.add_topic("/imu".to_string());
+        let epoch = state.identity_epoch();
+
+        // Fill all 256 slots: peer-0000 (working stream missed by announces),
+        // peer-0001 (truly departed), and peer-0002..peer-0255 (announcing).
+        let initial: Vec<String> = (0..HARVESTED_IDENTITIES_CAP)
+            .map(|i| format!("peer-{i:04}"))
+            .collect();
+        state.record_harvest(epoch, initial, None, true);
+        assert_eq!(state.harvested_identity_count(), 256);
+
+        // Unknown peer acking must not insert into harvested identities.
+        state.record_ack("unannounced-peer", "/imu", ACK_ENABLED);
+        assert!(!state
+            .harvested_identities()
+            .contains(&"unannounced-peer".to_string()));
+
+        let mut announcing: Vec<String> = (2..HARVESTED_IDENTITIES_CAP)
+            .map(|i| format!("peer-{i:04}"))
+            .collect();
+        announcing.push("replacement-peer".to_string());
+
+        // Across HARVESTED_IDENTITY_STALE_PASSES + 1 complete harvests that
+        // omit both peer-0000 and peer-0001, peer-0000 keeps acking demand
+        // GETs with ACK_ENABLED while peer-0001 is silent.
+        for _ in 0..=HARVESTED_IDENTITY_STALE_PASSES {
+            state.record_ack("peer-0000", "/imu", ACK_ENABLED);
+            state.record_harvest(epoch, announcing.clone(), None, true);
+        }
+
+        let ids = state.identities.lock().unwrap().key_set();
+        assert_eq!(ids.len(), 256);
+        assert!(
+            ids.contains("peer-0000"),
+            "working producer kept alive by ACK_ENABLED must not be evicted"
+        );
+        assert!(
+            !ids.contains("peer-0001"),
+            "departed producer with neither announce nor ack must be reclaimed"
+        );
+        assert!(
+            ids.contains("replacement-peer"),
+            "replacement producer must claim the departed producer's slot"
+        );
+    }
+
     /// Two producers on one topic each get their own latch: both refusals are
     /// loud, a grant from one re-arms only that one, and the other stays
     /// suppressed.
@@ -8340,6 +9068,7 @@ mod hosted_runs_serve_tests {
             HostedRun {
                 entry,
                 live: Arc::clone(&flag),
+                fires: None,
             },
         );
         (guard, flag)
@@ -8356,6 +9085,7 @@ mod hosted_runs_serve_tests {
                 run_json: RUN_JSON.to_string(),
             },
             live: Arc::new(AtomicBool::new(true)),
+            fires: None,
         }
     }
 
@@ -8877,6 +9607,7 @@ mod hosted_runs_serve_tests {
                 HostedRun {
                     entry: entry_named("hosted", started_at_ns),
                     live: Arc::new(AtomicBool::new(true)),
+                    fires: None,
                 },
             )
         };
@@ -8916,5 +9647,334 @@ mod hosted_runs_serve_tests {
             served_reply(vec![entry_named("hosted", 30)], RunsCompleteness::Settled),
             "the hosted twin started later, so it survives the gathered run"
         );
+    }
+}
+
+#[cfg(test)]
+mod fires_serve_tests {
+    use super::*;
+    use crate::clock::VirtualClock;
+    use crate::fire_tap::{FireBody, FireCause, FireFlags, FireRecord, FireTap, FireTapConfig};
+    use crate::transport::cerulion_q::{
+        decode_fires_reply, encode_fires_reply, format_run_id, FiresOutcome, FiresReply, RunEntry,
+    };
+    use crate::transport::hosted_runs::{HostedRun, HostedRunGuard};
+    use crate::transport::run_registry::RunState;
+
+    const ROBOT: &str = "temi";
+    const RUN: u128 = 0x5d1c_0000_0000_0000_0000_0000_0000_9e02;
+    const RUN_TEXT: &str = "0x5d1c0000000000000000000000009e02";
+    const CAPACITY: usize = 64;
+    const ANSWER_CEILING: Duration = Duration::from_secs(10);
+
+    struct DenyAll;
+    impl DemandAuthorizer for DenyAll {
+        fn authorize_demand(&self, _subject: &DemandSubject, resource: &str) -> DemandDecision {
+            DemandDecision::deny(format!("test: no access to {resource}"))
+        }
+    }
+
+    struct Tapped {
+        hosted: HostedRuns,
+        tap: Arc<FireTap>,
+        clock: Arc<VirtualClock>,
+        in_tick: Vec<Arc<AtomicU64>>,
+        _guard: HostedRunGuard,
+    }
+
+    fn host(hosted: &HostedRuns, fires: Option<Arc<FireTap>>) -> HostedRunGuard {
+        hosted.host(
+            RUN,
+            HostedRun {
+                entry: RunEntry::new(RUN, "temi", 1, RunState::Live, "name: temi\n", "{}\n")
+                    .expect("a well-formed entry"),
+                live: Arc::new(AtomicBool::new(true)),
+                fires,
+            },
+        )
+    }
+
+    fn tapped() -> Tapped {
+        let clock = Arc::new(VirtualClock::new());
+        clock.set(88_100_000_000);
+        let in_tick: Vec<Arc<AtomicU64>> = (0..3).map(|_| Arc::new(AtomicU64::new(0))).collect();
+        let tap = Arc::new(FireTap::new(
+            FireTapConfig {
+                capacity: CAPACITY,
+                lease: Duration::from_secs(5),
+            },
+            3,
+            in_tick.clone(),
+            clock.clone(),
+        ));
+        let hosted = HostedRuns::default();
+        let guard = host(&hosted, Some(Arc::clone(&tap)));
+        Tapped {
+            hosted,
+            tap,
+            clock,
+            in_tick,
+            _guard: guard,
+        }
+    }
+
+    fn body(at_ns: u64, node: u16, cause: FireCause, wrote: u64) -> FireBody {
+        FireBody {
+            at_ns,
+            dur_ns: 38_211,
+            node,
+            cause,
+            flags: FireFlags(0),
+            wrote,
+        }
+    }
+
+    fn decide(hosted: &HostedRuns, after: Option<u64>) -> FiresReply {
+        fires_serve_decision_for_test(hosted, &AllowAllAuthorizer, ROBOT, RUN, after)
+    }
+
+    #[test]
+    fn a_get_for_a_run_this_host_does_not_host_answers_unknown_run() {
+        let hosted = HostedRuns::default();
+        assert_eq!(
+            decide(&hosted, None),
+            FiresReply {
+                version: 1,
+                robot: ROBOT.to_string(),
+                run_id: RUN_TEXT.to_string(),
+                outcome: FiresOutcome::UnknownRun,
+            }
+        );
+        let other =
+            fires_serve_decision_for_test(&hosted, &AllowAllAuthorizer, ROBOT, 0x2a, Some(9));
+        assert_eq!(
+            other.run_id,
+            format_run_id(0x2a),
+            "the reply names the run the GET asked for"
+        );
+        assert_eq!(other.outcome, FiresOutcome::UnknownRun);
+    }
+
+    #[test]
+    fn a_run_hosted_without_a_tap_answers_not_served() {
+        let hosted = HostedRuns::default();
+        let _guard = host(&hosted, None);
+        assert_eq!(
+            decide(&hosted, Some(0)),
+            FiresReply {
+                version: 1,
+                robot: ROBOT.to_string(),
+                run_id: RUN_TEXT.to_string(),
+                outcome: FiresOutcome::NotServed,
+            }
+        );
+    }
+
+    /// A refused GET completes while the hosted slot is locked, so it never
+    /// read it, and the tap stays disarmed: a denied party cannot switch the
+    /// recording on.
+    #[test]
+    fn a_denied_get_is_refused_without_reading_the_slot_or_arming_the_tap() {
+        let run = tapped();
+        let held = run.hosted.hold_lock_for_test();
+        let (tx, rx) = std::sync::mpsc::channel();
+        let serving = run.hosted.clone();
+        let server = std::thread::spawn(move || {
+            let _ = tx.send(fires_serve_decision_for_test(
+                &serving, &DenyAll, ROBOT, RUN, None,
+            ));
+        });
+        let answer = rx.recv_timeout(ANSWER_CEILING);
+        drop(held);
+        server.join().expect("the serve thread");
+
+        assert_eq!(
+            answer.expect("a denied fires GET completed while the hosted slot was locked"),
+            FiresReply {
+                version: 1,
+                robot: ROBOT.to_string(),
+                run_id: RUN_TEXT.to_string(),
+                outcome: FiresOutcome::Refused {
+                    reason: "test: no access to <fires: node fire telemetry>".to_string(),
+                },
+            }
+        );
+        assert!(!run.tap.stats().armed, "a refused GET arms nothing");
+        run.tap.push(body(1, 0, FireCause::Period, 1));
+        assert_eq!(run.tap.stats().recorded, 0);
+    }
+
+    #[test]
+    fn the_first_get_arms_the_tap_from_now_and_the_next_reads_the_rows_after_it() {
+        let run = tapped();
+        run.tap.push(body(1, 0, FireCause::Period, 1));
+        assert_eq!(
+            decide(&run.hosted, None).outcome,
+            FiresOutcome::Served {
+                now_ns: 88_100_000_000,
+                armed_since_ns: 88_100_000_000,
+                next: 0,
+                lost: 0,
+                in_tick: Vec::new(),
+                fires: Vec::new(),
+            },
+            "a fire before the first GET was not recorded"
+        );
+
+        run.tap
+            .push(body(88_111_000_000, 0, FireCause::Period, 0b1));
+        run.tap.push(body(88_112_000_000, 1, FireCause::Data, 0b10));
+        run.clock.set(88_123_456_789);
+        let reply = decide(&run.hosted, Some(0));
+        assert_eq!(
+            reply.outcome,
+            FiresOutcome::Served {
+                now_ns: 88_123_456_789,
+                armed_since_ns: 88_100_000_000,
+                next: 2,
+                lost: 0,
+                in_tick: Vec::new(),
+                fires: vec![
+                    FireRecord {
+                        seq: 1,
+                        at_ns: 88_111_000_000,
+                        dur_ns: 38_211,
+                        node: 0,
+                        cause: FireCause::Period,
+                        flags: FireFlags(0),
+                        wrote: 0b1,
+                    },
+                    FireRecord {
+                        seq: 2,
+                        at_ns: 88_112_000_000,
+                        dur_ns: 38_211,
+                        node: 1,
+                        cause: FireCause::Data,
+                        flags: FireFlags(0),
+                        wrote: 0b10,
+                    },
+                ],
+            }
+        );
+        assert_eq!(
+            decode_fires_reply(&encode_fires_reply(&reply)),
+            Ok(reply),
+            "the bytes a GET carries decode to the reply the decision built"
+        );
+    }
+
+    /// `-` reads from now: rows recorded before a `-` GET belong to an earlier
+    /// lease or another desk, and a GET after 0 would return them.
+    #[test]
+    fn a_from_now_get_skips_the_rows_recorded_before_it() {
+        let run = tapped();
+        decide(&run.hosted, None);
+        run.tap.push(body(1, 0, FireCause::Period, 0));
+        run.tap.push(body(2, 1, FireCause::Data, 0));
+        let FiresOutcome::Served {
+            next, lost, fires, ..
+        } = decide(&run.hosted, None).outcome
+        else {
+            panic!("a hosted tap is served");
+        };
+        assert_eq!((next, lost, fires.len()), (2, 0, 0));
+    }
+
+    #[test]
+    fn records_the_ring_overwrote_before_the_read_are_counted_lost() {
+        let run = tapped();
+        decide(&run.hosted, None);
+        for at_ns in 1..=100 {
+            run.tap.push(body(at_ns, 2, FireCause::Data, 0));
+        }
+        let FiresOutcome::Served {
+            next, lost, fires, ..
+        } = decide(&run.hosted, Some(0)).outcome
+        else {
+            panic!("a hosted tap is served");
+        };
+        assert_eq!((next, lost, fires.len()), (100, 36, CAPACITY));
+        assert_eq!(
+            fires.iter().map(|f| f.seq).collect::<Vec<_>>(),
+            (37..=100).collect::<Vec<_>>()
+        );
+        assert_eq!(fires[0].at_ns, 37);
+
+        let FiresOutcome::Served {
+            next, lost, fires, ..
+        } = decide(&run.hosted, Some(next)).outcome
+        else {
+            panic!("a hosted tap is served");
+        };
+        assert_eq!((next, lost, fires.len()), (100, 0, 0));
+    }
+
+    #[test]
+    fn a_page_holds_at_most_the_reply_cap_and_the_next_get_reads_on() {
+        let clock = Arc::new(VirtualClock::new());
+        let tap = Arc::new(FireTap::new(
+            FireTapConfig {
+                capacity: 1024,
+                lease: Duration::from_secs(5),
+            },
+            1,
+            vec![Arc::new(AtomicU64::new(0))],
+            clock,
+        ));
+        let hosted = HostedRuns::default();
+        let _guard = host(&hosted, Some(Arc::clone(&tap)));
+        decide(&hosted, None);
+        for at_ns in 1..=600 {
+            tap.push(body(at_ns, 0, FireCause::Data, 0));
+        }
+        let first = decide(&hosted, Some(0));
+        let FiresOutcome::Served { next, fires, .. } = &first.outcome else {
+            panic!("a hosted tap is served");
+        };
+        assert_eq!((*next, fires.len()), (512, cerulion_q::MAX_FIRES_PER_REPLY));
+        assert_eq!(
+            decode_fires_reply(&encode_fires_reply(&first)),
+            Ok(first.clone())
+        );
+
+        let FiresOutcome::Served { next, fires, .. } = decide(&hosted, Some(*next)).outcome else {
+            panic!("a hosted tap is served");
+        };
+        assert_eq!((next, fires.len()), (600, 88));
+        assert_eq!(fires[0].seq, 513);
+    }
+
+    #[test]
+    fn in_tick_names_each_node_inside_a_tick_with_its_start() {
+        let run = tapped();
+        run.in_tick[2].store(88_123_100_000, Ordering::Release);
+        let FiresOutcome::Served { in_tick, .. } = decide(&run.hosted, None).outcome else {
+            panic!("a hosted tap is served");
+        };
+        assert_eq!(in_tick, vec![(2, 88_123_100_000)]);
+
+        run.in_tick[2].store(0, Ordering::Release);
+        run.in_tick[0].store(5, Ordering::Release);
+        let FiresOutcome::Served { in_tick, .. } = decide(&run.hosted, Some(0)).outcome else {
+            panic!("a hosted tap is served");
+        };
+        assert_eq!(in_tick, vec![(0, 5)]);
+    }
+
+    #[test]
+    fn each_get_extends_the_lease_and_the_tap_disarms_once_gets_stop() {
+        let run = tapped();
+        decide(&run.hosted, None);
+        run.clock.set(92_100_000_000);
+        decide(&run.hosted, Some(0));
+        run.clock.set(93_100_000_000);
+        assert!(
+            run.tap.stats().armed,
+            "the second GET moved the lease to 5 s after it"
+        );
+        run.clock.set(97_099_999_999);
+        assert!(run.tap.stats().armed);
+        run.clock.set(97_100_000_000);
+        assert!(!run.tap.stats().armed, "no GET for 5 s disarms the tap");
     }
 }

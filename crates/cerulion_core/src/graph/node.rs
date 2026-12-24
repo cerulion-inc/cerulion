@@ -1687,8 +1687,10 @@ pub struct NodeContext {
     /// produce such a state; the only
     /// constructors are `with_runtime_env` (production canonical,
     /// fully-explicit) and `for_tests` (test-only, empty snapshot).
-    /// Code that genuinely needs live env must call
-    /// `with_runtime_env(.., Arc::new(std::env::vars().collect()))`.
+    /// Code that genuinely needs live env must build the map from
+    /// `std::env::vars_os()`, keeping each variable whose name and value
+    /// are valid UTF-8, and pass it to `with_runtime_env`;
+    /// `std::env::vars()` panics on the first variable that is not.
     /// The runtime does this automatically; only hand-rolled
     /// NodeContext callers need to supply it.
     env_snapshot: Arc<std::collections::HashMap<String, String>>,
@@ -1790,6 +1792,11 @@ impl Drop for NodeContext {
 impl NodeContext {
     /// Share the immutable build environment with host-local plugin services.
     pub(crate) fn environment_for_plugin(&self) -> Arc<std::collections::HashMap<String, String>> {
+        Arc::clone(&self.env_snapshot)
+    }
+
+    /// Share the frozen run environment snapshot without holding a borrow on the context.
+    pub fn env_snapshot(&self) -> Arc<std::collections::HashMap<String, String>> {
         Arc::clone(&self.env_snapshot)
     }
 
@@ -2296,6 +2303,19 @@ impl NodeContext {
         self.node_id = Some(node_id);
     }
 
+    /// Graph node id stamped by `GraphRuntime::build_with_scheduler` before
+    /// `init()`, when present. Not part of the user API.
+    pub(crate) fn node_id(&self) -> Option<&str> {
+        self.node_id.as_deref()
+    }
+
+    /// Test-only setter for `node_id` on contexts built outside `GraphRuntime`.
+    // hot-path-alloc-ok-fn: test-only node identity setup
+    #[cfg(any(test, feature = "test-helpers"))]
+    pub fn set_node_id_for_test(&mut self, node_id: impl Into<String>) {
+        self.node_id = Some(node_id.into());
+    }
+
     /// Declare this context's teardown reconciliation line already surfaced,
     /// so a runtime that will never run prints none.
     ///
@@ -2427,7 +2447,9 @@ impl NodeContext {
     /// Reads the snapshot of the environment taken when the graph was built,
     /// never live `std::env`, so every read in a run returns the same value; a
     /// resim takes the snapshot from the shell it runs in. A key that was unset
-    /// at build time returns `default` for the whole run.
+    /// at build time returns `default` for the whole run. A variable whose name
+    /// or value is not valid UTF-8 is not in the snapshot, so `ctx.env` and
+    /// `ctx.env_str` return the default for it.
     ///
     /// # Example
     ///
@@ -2486,7 +2508,9 @@ impl NodeContext {
     ///
     /// Reads from the runtime's frozen env snapshot, so every read in a run
     /// returns the same value. There is no live `std::env::var` fallback;
-    /// keys absent from the snapshot return `default`.
+    /// keys absent from the snapshot return `default`. A variable whose name
+    /// or value is not valid UTF-8 is not in the snapshot, so `ctx.env` and
+    /// `ctx.env_str` return the default for it.
     ///
     /// See [`Self::env`] for an example in a node's `init`.
     pub fn env_str(&self, key: &str, default: &str) -> String {

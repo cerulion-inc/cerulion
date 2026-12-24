@@ -1,7 +1,7 @@
 //! Python nodes behind the same checked stable boundary as generated Rust nodes.
-use crate::{backend::Context, Host};
+use crate::{backend::Context, Host, HostError, HostSpec};
 use cerulion_core::codegen::layout::WireLayout;
-use cerulion_core::error::{TransportError, TransportResult};
+use cerulion_core::error::{NodeErrorKind, TransportError, TransportResult};
 use cerulion_core::graph::node::DylibNodeEntry;
 use cerulion_core::graph::node_plugin_abi::{HostClient, NodeContext, PluginNode};
 use cerulion_core::node_abi::{ExternalSourceV1, LoanRequestV1};
@@ -14,7 +14,18 @@ pub trait Definition: Send {
     fn module() -> &'static str;
     fn paths() -> &'static [&'static str];
     fn info() -> &'static [u8];
+    /// The baked host spec, parsed once per library.
+    fn spec() -> &'static Result<HostSpec, String>;
     fn instances() -> &'static Mutex<usize>;
+}
+
+/// Host capabilities the library's create needs: `ACCUMULATE` when any
+/// input accumulates. The node's own capabilities are always `STATE` only.
+#[doc(hidden)]
+pub fn required_capabilities<D: Definition>() -> u64 {
+    D::spec()
+        .as_ref()
+        .map_or(0, HostSpec::required_capabilities)
 }
 #[doc(hidden)]
 pub struct PythonNode<D: Definition> {
@@ -22,23 +33,39 @@ pub struct PythonNode<D: Definition> {
     client: HostClient,
     _definition: PhantomData<D>,
 }
+const NODE_ID: &str = "Python node";
 fn node_error(reason: String) -> TransportError {
     TransportError::NodeError {
-        node_id: "Python node".into(),
+        node_id: NODE_ID.into(),
         reason,
+    }
+}
+fn host_error(error: HostError) -> TransportError {
+    error.into_transport(NODE_ID)
+}
+
+fn merge_callback_result(
+    callback: Result<(), HostError>,
+    host_failure: Option<TransportError>,
+) -> TransportResult<()> {
+    match (callback, host_failure) {
+        (Err(error), Some(host_err)) if error.kind == Some(NodeErrorKind::Fatal) => {
+            Err(TransportError::NodeFailed {
+                node_id: NODE_ID.into(),
+                kind: NodeErrorKind::Fatal,
+                reason: format!("{}; host service also failed: {host_err}", error.reason),
+            })
+        }
+        (Err(error), Some(host_err)) => Err(TransportError::NodeError {
+            node_id: NODE_ID.into(),
+            reason: format!("{host_err}; callback also failed: {}", error.reason),
+        }),
+        (Ok(()), Some(host_err)) => Err(host_err),
+        (callback, None) => callback.map_err(host_error),
     }
 }
 impl<D: Definition> PluginNode for PythonNode<D> {
     fn create(client: HostClient, params: &[u8]) -> TransportResult<Self> {
-        if !params.is_empty() {
-            let values: serde_json::Value =
-                serde_json::from_slice(params).map_err(|e| node_error(e.to_string()))?;
-            if !values.is_object() {
-                return Err(node_error(
-                    "Python node params must be a JSON object".into(),
-                ));
-            }
-        }
         let text = std::str::from_utf8(D::info().strip_suffix(&[0]).unwrap_or(D::info()))
             .map_err(|e| node_error(e.to_string()))?;
         let info =
@@ -62,14 +89,17 @@ impl<D: Definition> PluginNode for PythonNode<D> {
         let next_count = count
             .checked_add(1)
             .ok_or_else(|| node_error("Python instance count exhausted".into()))?;
+        let spec = D::spec().clone().map_err(node_error)?;
         let host = Host::init_backend(
             Box::new(Context::Plugin(context, HostClient::share(&client))),
             D::module(),
             D::paths(),
             D::info(),
+            params,
             *count == 0,
+            spec,
         )
-        .map_err(node_error)?;
+        .map_err(host_error)?;
         *count = next_count;
         Ok(Self {
             host,
@@ -81,36 +111,42 @@ impl<D: Definition> PluginNode for PythonNode<D> {
         self.client.flush_deferred()
     }
     fn tick(&mut self) -> TransportResult<()> {
-        let result = self.host.tick().map_err(node_error);
-        self.client.take_failure().map_or(result, Err)
+        let result = self.host.tick();
+        merge_callback_result(result, self.client.take_failure())
     }
     fn shutdown(&mut self) -> TransportResult<()> {
-        let result = self.host.shutdown().map_err(node_error);
-        self.client.take_failure().map_or(result, Err)
+        let result = self.host.shutdown();
+        merge_callback_result(result, self.client.take_failure())
     }
     fn state_shape() -> u64 {
-        0
+        D::spec().as_ref().map_or(0, HostSpec::state_shape)
     }
-    fn capture(&self, _: &mut dyn StateSink) -> TransportResult<()> {
-        Err(node_error(
-            "Python nodes restart from init; state capture is unavailable".into(),
-        ))
+    fn prepare_capture(&self) -> TransportResult<()> {
+        match self.host.capture_refusal() {
+            Some(reason) => Err(TransportError::GraphError {
+                reason: reason.to_owned(),
+            }),
+            None => Ok(()),
+        }
     }
-    fn restore(&mut self, _: &[u8]) -> TransportResult<()> {
-        Err(node_error(
-            "Python nodes restart from init; state restore is unavailable".into(),
-        ))
+    fn capture(&self, sink: &mut dyn StateSink) -> TransportResult<()> {
+        self.host.capture(sink)
+    }
+    fn restore(&mut self, bytes: &[u8]) -> TransportResult<()> {
+        let result = self.host.restore(bytes);
+        match self.client.take_failure() {
+            Some(failure) if result.is_ok() => Err(failure),
+            _ => result,
+        }
     }
     fn inline_safe(&self) -> bool {
-        false
+        true
     }
     fn probe(&self) -> bool {
-        false
+        true
     }
     fn external_source(&mut self) -> TransportResult<ExternalSourceV1> {
-        Err(node_error(
-            "Python node does not declare an external source".into(),
-        ))
+        self.host.external_source().map_err(node_error)
     }
 }
 impl<D: Definition> Drop for PythonNode<D> {
@@ -140,7 +176,18 @@ pub(crate) fn loan_request(layout: &WireLayout, hash: u64) -> Result<LoanRequest
     })
 }
 
-/// Cold wire facts are resolved by the same canonical layout hash as init.
+#[doc(hidden)]
+pub fn is_external(info: &[u8]) -> bool {
+    serde_json::from_slice::<serde_json::Value>(info.strip_suffix(&[0]).unwrap_or(info))
+        .ok()
+        .and_then(|info| info["policy"]["external"].as_bool())
+        == Some(true)
+}
+
+/// Cold wire facts are resolved by the same canonical layout hash as init;
+/// the common emitter adds them, each input's accumulate cap and
+/// `inline_safe`. CPython stays initialized for the process, so the library
+/// is retained.
 #[doc(hidden)]
 pub fn metadata<D: Definition>() -> Result<std::ffi::CString, String> {
     let explicit = std::env::var_os("CERULION_WORKSPACE").map(std::path::PathBuf::from);
@@ -152,54 +199,65 @@ pub fn metadata<D: Definition>() -> Result<std::ffi::CString, String> {
     info.as_object_mut()
         .ok_or("metadata is not an object")?
         .insert("retain_process".into(), true.into());
-    info.as_object_mut()
-        .ok_or("metadata is not an object")?
-        .insert("inline_safe".into(), false.into());
-    for section in ["inputs", "outputs"] {
+    let facts = |section: &str| -> Result<Vec<LoanRequestV1>, String> {
         let ports = info
-            .get_mut(section)
-            .and_then(serde_json::Value::as_array_mut)
+            .get(section)
+            .and_then(serde_json::Value::as_array)
             .ok_or_else(|| format!("metadata has no {section}"))?;
-        for port in ports {
-            let hash = port
-                .get("schema_hash")
-                .and_then(serde_json::Value::as_u64)
-                .ok_or("metadata port has no schema hash")?;
-            // A stale hash must reach Python's declaration validation at
-            // create, which owns the shipped stale-metadata diagnostic. These
-            // inert facts provision no lease before that validation succeeds.
-            let facts = schemas
-                .as_ref()
-                .and_then(|schemas| schemas.layout_for_hash(hash))
-                .and_then(|layout| loan_request(layout, hash).ok())
-                .unwrap_or(LoanRequestV1 {
-                    schema_hash: hash,
-                    minimum_capacity: 40,
-                    wire_fixed_size: 0,
-                    variable_count: 0,
-                    alignment: cerulion_core::shm_runtime::FRAME_ALIGN as u32,
-                });
-            let port = port
-                .as_object_mut()
-                .ok_or("metadata port is not an object")?;
-            port.insert("wire_fixed_size".into(), facts.wire_fixed_size.into());
-            port.insert("variable_count".into(), facts.variable_count.into());
-            port.insert("alignment".into(), facts.alignment.into());
-        }
-    }
-    std::ffi::CString::new(serde_json::to_vec(&info).map_err(|e| e.to_string())?)
-        .map_err(|e| e.to_string())
+        ports
+            .iter()
+            .map(|port| {
+                let hash = port
+                    .get("schema_hash")
+                    .and_then(serde_json::Value::as_u64)
+                    .ok_or("metadata port has no schema hash")?;
+                // A stale hash must reach Python's declaration validation at
+                // create, which owns the shipped stale-metadata diagnostic. These
+                // inert facts provision no lease before that validation succeeds.
+                Ok(schemas
+                    .as_ref()
+                    .and_then(|schemas| schemas.layout_for_hash(hash))
+                    .and_then(|layout| loan_request(layout, hash).ok())
+                    .unwrap_or(LoanRequestV1 {
+                        schema_hash: hash,
+                        minimum_capacity: 40,
+                        wire_fixed_size: 0,
+                        variable_count: 0,
+                        alignment: cerulion_core::shm_runtime::FRAME_ALIGN as u32,
+                    }))
+            })
+            .collect()
+    };
+    let inputs = facts("inputs")?;
+    let outputs = facts("outputs")?;
+    // A malformed spec is create's diagnostic; its inputs carry no cap here.
+    let caps = D::spec().as_ref().map_or_else(
+        |_| vec![None; inputs.len()],
+        |spec| spec.accumulate_caps(inputs.len()),
+    );
+    let base = std::ffi::CString::new(serde_json::to_vec(&info).map_err(|e| e.to_string())?)
+        .map_err(|e| e.to_string())?;
+    cerulion_core::graph::node_plugin_abi::metadata(&base, &inputs, &outputs, &caps, true).map_err(
+        |error| cerulion_core::graph::node_plugin_abi::diagnostic_reason(&error).into_owned(),
+    )
 }
 
 #[doc(hidden)]
 #[macro_export]
 macro_rules! export_stable_node {
-    (module: $module:literal, sys_path: [$($path:expr),* $(,)?], info: $info:ident) => {
+    (module: $module:literal, sys_path: [$($path:expr),* $(,)?], info: $info:ident $(,)?) => {
+        $crate::export_stable_node! { module: $module, sys_path: [$($path),*], info: $info, host_spec: b"" }
+    };
+    (module: $module:literal, sys_path: [$($path:expr),* $(,)?], info: $info:ident, host_spec: $spec:expr $(,)?) => {
         struct __CerPythonDefinition;
         impl $crate::stable::Definition for __CerPythonDefinition {
             fn module() -> &'static str { $module }
             fn paths() -> &'static [&'static str] { &[$($path),*] }
             fn info() -> &'static [u8] { $info }
+            fn spec() -> &'static ::std::result::Result<$crate::HostSpec, ::std::string::String> {
+                static SPEC: ::std::sync::OnceLock<::std::result::Result<$crate::HostSpec, ::std::string::String>> = ::std::sync::OnceLock::new();
+                SPEC.get_or_init(|| $crate::HostSpec::parse($spec, $module))
+            }
             fn instances() -> &'static ::std::sync::Mutex<usize> {
                 static COUNT: ::std::sync::Mutex<usize> = ::std::sync::Mutex::new(0); &COUNT
             }
@@ -211,7 +269,7 @@ macro_rules! export_stable_node {
         unsafe extern "C" fn __cer_python_create(host: *const $crate::cerulion_core::node_abi::HostApiV1, context: $crate::cerulion_core::node_abi::ContextHandle, params: $crate::cerulion_core::node_abi::Bytes, output: *mut $crate::cerulion_core::node_abi::NodeHandle) -> $crate::cerulion_core::node_abi::Status {
             // SAFETY (U06/U12): immutable host table and synchronous borrowed
             // caller storage; the shared export adapter checks all descriptors.
-            unsafe { __cer_python_nodes().create(host, context, params, output, 0) }
+            unsafe { __cer_python_nodes().create(host, context, params, output, $crate::stable::required_capabilities::<__CerPythonDefinition>()) }
         }
         unsafe extern "C" fn __cer_python_tick(handle: $crate::cerulion_core::node_abi::NodeHandle) -> $crate::cerulion_core::node_abi::Status { __cer_python_nodes().tick(handle) }
         unsafe extern "C" fn __cer_python_shutdown(handle: $crate::cerulion_core::node_abi::NodeHandle) -> $crate::cerulion_core::node_abi::Status { __cer_python_nodes().shutdown(handle) }
@@ -224,6 +282,38 @@ macro_rules! export_stable_node {
         unsafe extern "C" fn __cer_python_extension(_: u64, _: u32, _: *mut $crate::cerulion_core::node_abi::ExtensionDescriptorV1) -> $crate::cerulion_core::node_abi::Status {
             $crate::cerulion_core::node_abi::Status { code: $crate::cerulion_core::node_abi::status_code::UNSUPPORTED, ..Default::default() }
         }
+        unsafe extern "C" fn __cer_python_shape(output: *mut u64) -> $crate::cerulion_core::node_abi::Status {
+            // SAFETY (U06/U12): the shared adapter checks caller-owned scalar output.
+            unsafe { __cer_python_nodes().shape(output) }
+        }
+        unsafe extern "C" fn __cer_python_capture(handle: $crate::cerulion_core::node_abi::NodeHandle, sink: *const $crate::cerulion_core::node_abi::StateSinkV1, capacity: u64) -> $crate::cerulion_core::node_abi::Status {
+            // SAFETY (U06/U12): the sink/context is borrowed synchronously; the
+            // shared adapter checks its complete pointer/callback before use.
+            unsafe { __cer_python_nodes().capture(handle, sink, capacity) }
+        }
+        unsafe extern "C" fn __cer_python_restore(handle: $crate::cerulion_core::node_abi::NodeHandle, bytes: $crate::cerulion_core::node_abi::Bytes) -> $crate::cerulion_core::node_abi::Status {
+            // SAFETY (U06/U12): the shared adapter validates the borrowed span.
+            unsafe { __cer_python_nodes().restore(handle, bytes) }
+        }
+        unsafe extern "C" fn __cer_python_inline(handle: $crate::cerulion_core::node_abi::NodeHandle, output: *mut u32) -> $crate::cerulion_core::node_abi::Status {
+            // SAFETY (U06/U12): checked caller-owned scalar output.
+            unsafe { __cer_python_nodes().inline_safe(handle, output) }
+        }
+        unsafe extern "C" fn __cer_python_probe(handle: $crate::cerulion_core::node_abi::NodeHandle) -> $crate::cerulion_core::node_abi::Status { __cer_python_nodes().probe(handle) }
+        static __CER_PYTHON_STATE: $crate::cerulion_core::node_abi::StateApiV1 = $crate::cerulion_core::node_abi::StateApiV1 {
+            header: $crate::cerulion_core::node_abi::TableHeaderV1::for_type::<$crate::cerulion_core::node_abi::StateApiV1>(),
+            shape: __cer_python_shape, capture: __cer_python_capture, restore: __cer_python_restore,
+            inline_safe: __cer_python_inline, probe: __cer_python_probe,
+        };
+        unsafe extern "C" fn __cer_python_external(handle: $crate::cerulion_core::node_abi::NodeHandle, output: *mut $crate::cerulion_core::node_abi::ExternalSourceV1) -> $crate::cerulion_core::node_abi::Status {
+            // SAFETY (U12): the ABI caller supplies synchronous output storage;
+            // the shared export adapter checks the pointer before writing.
+            unsafe { __cer_python_nodes().external(handle, output) }
+        }
+        static __CER_PYTHON_EXTERNAL: $crate::cerulion_core::node_abi::ExternalApiV1 = $crate::cerulion_core::node_abi::ExternalApiV1 {
+            header: $crate::cerulion_core::node_abi::TableHeaderV1::for_type::<$crate::cerulion_core::node_abi::ExternalApiV1>(),
+            describe: __cer_python_external,
+        };
         fn __cer_python_api() -> *const $crate::cerulion_core::node_abi::NodeApiV1 {
             static API: ::std::sync::OnceLock<&'static $crate::cerulion_core::node_abi::NodeApiV1> = ::std::sync::OnceLock::new();
             static METADATA: ::std::sync::OnceLock<::std::result::Result<::std::ffi::CString, ::std::string::String>> = ::std::sync::OnceLock::new();
@@ -236,16 +326,28 @@ macro_rules! export_stable_node {
                         // diagnostic. No schema lookup may panic bootstrap.
                         Err(_) => $info.strip_suffix(&[0]).unwrap_or($info),
                     };
+                    let (external_cap, external) = if $crate::stable::is_external($info) {
+                        ($crate::cerulion_core::node_abi::capability::EXTERNAL, &__CER_PYTHON_EXTERNAL as *const _)
+                    } else {
+                        (0, ::std::ptr::null())
+                    };
                     // hot-path-alloc-ok: one immutable table per loaded Python library.
                     ::std::boxed::Box::leak(::std::boxed::Box::new($crate::cerulion_core::node_abi::NodeApiV1 {
                         header: $crate::cerulion_core::node_abi::TableHeaderV1::for_type::<$crate::cerulion_core::node_abi::NodeApiV1>(),
                         metadata: $crate::cerulion_core::node_abi::Bytes { ptr: bytes.as_ptr(), len: bytes.len() as u64 },
-                        required_host_capabilities: 0, capabilities: 0,
+                        required_host_capabilities: $crate::stable::required_capabilities::<__CerPythonDefinition>(),
+                        capabilities: $crate::cerulion_core::node_abi::capability::STATE | external_cap,
                         create: __cer_python_create, tick: __cer_python_tick, shutdown: __cer_python_shutdown, destroy: __cer_python_destroy,
-                        copy_error: __cer_python_error, query_extension: __cer_python_extension, state: ::std::ptr::null(), external: ::std::ptr::null(),
+                        copy_error: __cer_python_error, query_extension: __cer_python_extension, state: &__CER_PYTHON_STATE, external,
                     }))
                 }) as *const _
-            }) { Ok(api) => api, Err(_) => ::std::ptr::null() }
+            }) {
+                Ok(api) => api,
+                Err(payload) => {
+                    ::std::mem::forget(payload);
+                    ::std::ptr::null()
+                }
+            }
         }
         $crate::cerulion_core::node_abi::export_node_api!(__cer_python_api);
     };
@@ -266,6 +368,11 @@ mod diagnostic_tests {
             fn info() -> &'static [u8] {
                 br#"{"inputs":[],"outputs":[{"name":"out","schema_hash":18446744073709551615}]}"#
             }
+            fn spec() -> &'static Result<super::HostSpec, String> {
+                static SPEC: std::sync::OnceLock<Result<super::HostSpec, String>> =
+                    std::sync::OnceLock::new();
+                SPEC.get_or_init(|| super::HostSpec::parse(b"", "stale"))
+            }
             fn instances() -> &'static std::sync::Mutex<usize> {
                 static COUNT: std::sync::Mutex<usize> = std::sync::Mutex::new(0);
                 &COUNT
@@ -281,7 +388,59 @@ mod diagnostic_tests {
             cerulion_core::shm_runtime::FRAME_ALIGN
         );
         assert_eq!(value["retain_process"], true);
-        assert_eq!(value["inline_safe"], false);
+        assert_eq!(value["inline_safe"], true);
+        assert_eq!(value["inputs"], serde_json::json!([]));
+        assert_eq!(super::required_capabilities::<Stale>(), 0);
+    }
+
+    #[test]
+    fn an_accumulate_spec_marks_its_input_and_requires_the_host_capability() {
+        struct Accumulating;
+        impl super::Definition for Accumulating {
+            fn module() -> &'static str {
+                "node"
+            }
+            fn paths() -> &'static [&'static str] {
+                &[]
+            }
+            fn info() -> &'static [u8] {
+                b"{\"inputs\":[{\"name\":\"tf\",\"schema_hash\":7,\"depth\":8},{\"name\":\"cmd\",\"schema_hash\":9}],\"outputs\":[],\"policy\":{\"period_ms\":30}}\0"
+            }
+            fn spec() -> &'static Result<super::HostSpec, String> {
+                static SPEC: std::sync::OnceLock<Result<super::HostSpec, String>> =
+                    std::sync::OnceLock::new();
+                SPEC.get_or_init(|| {
+                    super::HostSpec::parse(
+                        br#"{"class_name":"Gather","state_fields":[],"custom_state":false,"accumulate_caps":[8,null],"external":false}"#,
+                        "node",
+                    )
+                })
+            }
+            fn instances() -> &'static std::sync::Mutex<usize> {
+                static COUNT: std::sync::Mutex<usize> = std::sync::Mutex::new(0);
+                &COUNT
+            }
+        }
+        let metadata = super::metadata::<Accumulating>().unwrap();
+        let value: serde_json::Value = serde_json::from_slice(metadata.as_bytes()).unwrap();
+        assert_eq!(value["inputs"][0]["accumulate_cap"], 8);
+        assert_eq!(value["inputs"][0]["depth"], 8);
+        assert_eq!(
+            value["inputs"][1]["accumulate_cap"],
+            serde_json::Value::Null
+        );
+        assert_eq!(value["policy"]["period_ms"], 30);
+        assert_eq!(
+            (&value["inline_safe"], &value["retain_process"]),
+            (
+                &serde_json::Value::Bool(true),
+                &serde_json::Value::Bool(true)
+            )
+        );
+        assert_eq!(
+            super::required_capabilities::<Accumulating>(),
+            cerulion_core::node_abi::capability::ACCUMULATE
+        );
     }
 
     #[test]
@@ -292,5 +451,19 @@ mod diagnostic_tests {
             cerulion_core::graph::node_plugin_abi::diagnostic_reason(&error),
             expected
         );
+    }
+
+    #[test]
+    fn host_failure_does_not_mask_fatal_python_error() {
+        let fatal = super::HostError {
+            kind: Some(super::NodeErrorKind::Fatal),
+            reason: "fatal callback".into(),
+        };
+        let host_err = super::node_error("host loan busy".into());
+        let merged = super::merge_callback_result(Err(fatal), Some(host_err)).unwrap_err();
+        assert_eq!(merged.node_error_kind(), Some(super::NodeErrorKind::Fatal));
+        let reason = cerulion_core::graph::node_plugin_abi::diagnostic_reason(&merged);
+        assert!(reason.contains("fatal callback"), "{reason}");
+        assert!(reason.contains("host loan busy"), "{reason}");
     }
 }

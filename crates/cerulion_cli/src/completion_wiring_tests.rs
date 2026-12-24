@@ -403,6 +403,8 @@ fn bag_migrate_completes_mcap_bags_on_both_the_input_and_the_output() {
     for argv in [
         vec!["cerulion", "bag", "migrate", ""],
         vec!["cerulion", "bag", "migrate", "run1.mcap", "-o", ""],
+        vec!["cerulion", "bag", "slice", ""],
+        vec!["cerulion", "bag", "slice", "run1.mcap", "-o", ""],
     ] {
         let got = values(&argv);
         assert!(
@@ -502,8 +504,12 @@ fn the_wired_completer_inventory_is_exactly_the_declared_set() {
         // value", and the completer offers the one selection that resolves.
         "cerulion bag play::resim",
         "cerulion bag record::topics",
+        "cerulion bag slice::input",
+        "cerulion bag slice::output",
         "cerulion connect::robot",
+        "cerulion graph fires::robot",
         "cerulion graph levels::name",
+        "cerulion graph live::robot",
         "cerulion graph partition::name",
         "cerulion graph plan::name",
         "cerulion graph profile::name",
@@ -699,8 +705,18 @@ fn every_arg_that_completes_nothing_is_a_declared_free_form_value() {
         "cerulion connect::addrs",
         "cerulion connect::relay_url",
         "cerulion rcp::addrs",
+        "cerulion rcp::http",
         "cerulion rcp::relay_url",
         "cerulion ros2 attach::iface",
+        // ---- The simulated robot's task and the benchmark's model, key
+        // variable and cell: names the harness and the user's own endpoint
+        // define, which nothing local lists.
+        "cerulion rcp::task",
+        "cerulion rcp bench::cell",
+        "cerulion rcp bench::key_env",
+        "cerulion rcp bench::model",
+        "cerulion graph fires::connect",
+        "cerulion graph live::connect",
         "cerulion topic find::connect",
         "cerulion topic find::listen",
         "cerulion topic list::connect",
@@ -732,6 +748,10 @@ fn every_arg_that_completes_nothing_is_a_declared_free_form_value() {
         // swallows the old argv so `main` can print its refusal, and
         // completing anything would suggest the verb works.
         "cerulion pair::args",
+        // ---- The hidden `cerulion __welcome` preview. Its options are
+        // captured verbatim for the preview's own parser, and the command is
+        // `hide = true`, so the shells never offer it.
+        "cerulion __welcome::options",
         // ---- Topics whose set is NOT locally knowable. `connect --topic`
         // names a topic on a robot this desk has not mirrored yet — that is
         // the entire point of the verb — so the local SHM scan would offer
@@ -746,6 +766,7 @@ fn every_arg_that_completes_nothing_is_a_declared_free_form_value() {
         // completer's hard "no I/O beyond an instant local read" budget forbids.
         // `cerulion bag info <bag>` is the way to see a bag's topics.
         "cerulion bag play::topics",
+        "cerulion bag slice::topics",
         // ---- Free-form REGEX patterns (the `ros2 bag record -e/-x`
         // surface). A pattern is not a name: completing the topic set here
         // would offer literals where the user is typing an expression.
@@ -766,6 +787,10 @@ fn every_arg_that_completes_nothing_is_a_declared_free_form_value() {
         // windowed transport listen a TAB press may not open.
         "cerulion graph pause::run_id",
         "cerulion graph resume::run_id",
+        // ---- A REMOTE run id (or graph name). `graph fires --run` names a run
+        // on a robot; listing them means a runs query over the network, which
+        // a TAB press may not make.
+        "cerulion graph fires::run",
         // ---- Numbers.
         // BAG-TIME bounds in seconds, not paths. (They replace
         // `--max-ticks`, which is deleted outright — no alias, no shim.)
@@ -773,8 +798,12 @@ fn every_arg_that_completes_nothing_is_a_declared_free_form_value() {
         "cerulion bag play::feed_index_budget",
         "cerulion bag play::rate",
         "cerulion bag play::start_offset",
+        "cerulion bag play::verifier_record_budget",
         "cerulion bag record::duration",
         "cerulion bag record::schema_wait_ms",
+        "cerulion bag slice::t0",
+        "cerulion bag slice::t1",
+        "cerulion graph fires::for_secs",
         "cerulion graph partition::budget_ns",
         "cerulion graph profile::duration",
         "cerulion graph profile::fires",
@@ -833,6 +862,15 @@ fn every_arg_that_completes_nothing_is_a_declared_free_form_value() {
         "cerulion doctor::timeout_ms",
         // A host:port of the user's own QUIC endpoint; nothing local names it.
         "cerulion doctor::udp_targets",
+        "cerulion fleet check::run_id",
+        "cerulion fleet check::build_id",
+        "cerulion fleet test::run_id",
+        "cerulion fleet test::build_id",
+        "cerulion fleet fingerprint::runtime_id",
+        "cerulion fleet test::runtime_id",
+        "cerulion fleet test::unit",
+        "cerulion fleet test::jobs",
+        "cerulion fleet test::timeout_seconds",
         // The checkpoint half.
         // `--state-ring` is a POSIX SHM object name (the same shape as `--ring`
         // above — not a filesystem path), and `--state-tag` is the mapped-SHM tag

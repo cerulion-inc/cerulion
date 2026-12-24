@@ -1068,6 +1068,14 @@ fn the_default_rcpd_address_matches_rcpd() {
         cerulion_remoted::rcp::ESTOP_CLEAR_TOOL,
         cerulion_rcpd::tools::ESTOP_CLEAR_TOOL
     );
+    assert_eq!(
+        cerulion_remoted::rcp::ESTOP_REASON_MAX_CHARS,
+        cerulion_rcpd::tools::ESTOP_REASON_MAX_CHARS
+    );
+    assert_eq!(
+        cerulion_remoted::rcp::ESTOP_GEN_HEADER,
+        cerulion_rcpd::caller::ESTOP_GEN_HEADER
+    );
 }
 
 #[tokio::test(flavor = "multi_thread")]
@@ -1161,6 +1169,9 @@ fn revoke_operator_device_in(trust: &SharedTrust) {
         version: FORMAT_VERSION,
         robot: ROBOT_ID,
         epoch: 2,
+        min_robot_epoch: 0,
+        pruned_before_ns: 0,
+        device_pruned_before_ns: 0,
         revoked_accounts: vec![],
         revoked_devices: vec![PublicKey(desk_key(OPERATOR.0))],
         issued_at_ns: ISSUED,
@@ -1371,9 +1382,7 @@ async fn an_engaged_ops_estop_refuses_rcp_tool_calls_but_not_the_estop() {
     assert_eq!(r["error"]["code"], json!(-32001), "{r}");
     assert_eq!(
         r["error"]["message"],
-        json!(
-            "refused: the robot's ops e-stop is engaged; it clears when cerulion-remoted restarts"
-        ),
+        json!("refused: the robot's ops e-stop is engaged; clear it with the clear-estop ops verb"),
         "{r}"
     );
     // Reading and the e-stop still pass.

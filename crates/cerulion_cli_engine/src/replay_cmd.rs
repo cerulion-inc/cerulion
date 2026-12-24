@@ -19,7 +19,7 @@
 //! |---|---|---|
 //! | 0 | none | pass ([`EXIT_PASS`]): `outcome.passed` |
 //! | 1 | **frame-content divergence** | data violation ([`EXIT_VIOLATION`]): `!outcome.passed` |
-//! | 2 | none | bag I/O or not-replay-grade (incl. bag/graph mismatch, a build whose external (driver) nodes differ from the recording's, and a read log that cannot be ENFORCED on a graph-produced edge) |
+//! | 2 | none | bag I/O or not-replay-grade (incl. bag/graph mismatch, a build whose external (driver) nodes differ from the recording's, a read log that cannot be ENFORCED on a graph-produced edge, and a `block` edge a free-run bag splits across ranks whose topic has two or more in-graph producers, or whose topic has one in-graph producer and is not listed in `multi_publisher_topics:` and whose input sets `block_timeout_ms`) |
 //! | 3 | none | node failure: cdylib LOAD error, or panic-class EXECUTION failure during the replay (a later widening) |
 //! | 4 | none | tolerance-YAML validation error |
 //! | 5 | none | internal error (panic, transport, scheduler) |
@@ -92,6 +92,8 @@ use cerulion_bag::{BagAttachment, BagCompleteness, BagError, BagReader};
 // whether a bag is repairable, or one sends the user to the other.
 use cerulion_core::graph::unknown_field_key;
 use cerulion_core::trace_ring::RECORD_TYPE_DEPARTURE;
+
+use cerulion_core::flashback::resim::{stated_coordination, RecordedCoordination};
 
 use cerulion_bagd::{RecordHealth, RECORD_HEALTH_ATTACHMENT};
 
@@ -383,7 +385,7 @@ pub struct SchemaDrift {
     pub topic: String,
     /// The `schema_hash` stamped in the recording's frames on `topic`.
     pub recorded_hash: u64,
-    /// The current workspace's recipe-3 `schema_hash` for `topic`'s producing
+    /// The current workspace's wire `schema_hash` for `topic`'s producing
     /// output — what the candidate would stamp today.
     pub current_hash: u64,
 }
@@ -629,6 +631,20 @@ pub enum ReplayError {
         reason: String,
     },
 
+    /// A NODE-STOP record (kind 7, which this build reads) whose stop cause
+    /// this build does not define, in a bag stamped past the formats this
+    /// build reads: a newer or foreign writer added the cause. Exit 2. At or
+    /// below the formats this build reads, which define no other cause, the
+    /// same record is a corrupt bag ([`ReplayError::RecordingInconsistent`]);
+    /// `replay_engine::unknown_stop_cause_refusal` picks between the two.
+    #[error("scheduler-trace record {index}: {reason}")]
+    TraceStopCauseUnknown {
+        /// The offending record's index in the trace channel (write order).
+        index: usize,
+        /// What the record carries and the remedy.
+        reason: String,
+    },
+
     /// A recorded topic is neither produced nor consumed by the bag's embedded
     /// graph — the recording and its graph.yaml disagree (corrupt or
     /// hand-edited). Exit 2. (Fires at classification time.)
@@ -662,6 +678,15 @@ pub enum ReplayError {
     )]
     BagNoStepBoundaries,
 
+    /// A Flashback capture has one boundary and no evidence that step completed.
+    #[error(
+        "cannot verify this capture: it records the boundary of step {step} but no completed step"
+    )]
+    CaptureNoProvenSteps {
+        /// The only step boundary in the trace.
+        step: u64,
+    },
+
     /// The bag failed an internal cross-consistency check between its
     /// STEP_BOUNDARY records, FIRE records, and recorded frames — the recording
     /// is corrupt or hand-edited. Exit 2. (Fires before the replay
@@ -675,10 +700,58 @@ pub enum ReplayError {
         detail: String,
     },
 
+    /// The bag's `recorder.json` stamps a `trace_format` above the highest
+    /// version this build reads ([`replay_engine::SUPPORTED_TRACE_FORMAT`]): a
+    /// newer Cerulion wrote its scheduler trace in a layout this build cannot
+    /// decode. Exit 2. The recording is sound, so the remedy is an upgrade and
+    /// never a re-record; `newer_recording_refusal` picks it.
+    #[error(
+        "this bag was recorded by a newer Cerulion{by}: its scheduler-trace format is version \
+         {recorded}, and this Cerulion ({ours}) reads up to version {supported}. Upgrade \
+         Cerulion to replay it.",
+        by = RecordedBy(recorded_by.as_ref()),
+        ours = CERULION_VERSION
+    )]
+    TraceFormatTooNew {
+        /// The `trace_format` the bag stamps.
+        recorded: u32,
+        /// The highest format this build reads.
+        supported: u32,
+        /// The bag's `cerulion_version` stamp, when it names a release above
+        /// this build's.
+        recorded_by: Option<NewerRecorderVersion>,
+    },
+
+    /// The bag's `recorder.json` stamps a `coordination` value this build has
+    /// no contract for, at a `trace_format` it reads: a newer Cerulion recorded
+    /// the run under a contract this build cannot apply. Exit 2. The value is
+    /// refused rather than read as lockstep, since replaying it under the
+    /// lockstep contract would refuse a sound recording or mis-anchor it
+    /// silently. `newer_recording_refusal` picks it.
+    #[error(
+        "this bag was recorded by a newer Cerulion{by}: its `coordination` stamp is {shown}, \
+         which this Cerulion ({ours}) does not know. Upgrade Cerulion to replay it.",
+        by = RecordedBy(recorded_by.as_ref()),
+        shown = PrintableAscii(value),
+        ours = CERULION_VERSION
+    )]
+    CoordinationUnknown {
+        /// The stamp as JSON text, as the reader carries it out: a string
+        /// keeps its quotes, and the reader escapes a C0 control byte in it.
+        /// The refusal then prints every char outside printable ASCII (0x20
+        /// to 0x7E) as a JSON `\uXXXX` escape, a char above U+FFFF as its
+        /// surrogate pair, so DEL, a C1 control and a bidi control never
+        /// reach the terminal raw.
+        value: String,
+        /// The bag's `cerulion_version` stamp, when it names a release above
+        /// this build's.
+        recorded_by: Option<NewerRecorderVersion>,
+    },
+
     /// One or more recorded graph-produced topics were recorded
     /// under a DIFFERENT schema layout than the current workspace produces — the
     /// recorded frame's `WireHeader.schema_hash` disagrees with the workspace's
-    /// current recipe-3 hash for that topic's producing output. Refused as a
+    /// current wire hash for that topic's producing output. Refused as a
     /// PRE-FLIGHT (exit 2, not replay-grade FOR THIS WORKSPACE) so the operator
     /// sees the actionable drift table up front, instead of an unexplained
     /// per-frame byte mismatch (exit 1) on every affected topic. Fires only for
@@ -748,17 +821,19 @@ pub enum ReplayError {
     /// A one-rank free-run bag takes the ordinary resume; the multi-rank
     /// shape is refused rather than silently mis-anchored, and per-rank
     /// anchors are not implemented.
+    ///
+    /// The sentence is
+    /// [`cerulion_core::flashback::resim::free_run_resume_unsupported_reason`]'s,
+    /// the reason a Flashback capture of this shape carries too, about a
+    /// capture, when no worker rank begins at step 0 and it embeds one rank's
+    /// checkpoint.
     #[error(
-        "this bag is stamped `coordination: free_run`, its recording begins MID-RUN (its \
-         first recorded STEP_BOUNDARY is step {first_step}, not step 0), and it holds \
-         {ranks} worker ranks. A mid-run resume anchors on the ONE first recorded boundary \
-         and places the clock off that single value, which holds for exactly one worker \
-         rank, and a free-run recording with several ranks abolishes it: each rank keeps \
-         its own boundary stream and its own clock, so there is no single first boundary, \
-         {ranks} clocks cannot be placed off one value, and a frame stamp compared against \
-         it crosses clock domains. Per-rank resume anchors are not supported yet; until \
-         they land, re-execute this bag from its start, or capture a deployment whose \
-         graph runs in ONE process group (its mid-run captures resume)"
+        "{}",
+        cerulion_core::flashback::resim::free_run_resume_unsupported_reason(
+            *first_step,
+            *ranks,
+            false
+        )
     )]
     FreeRunResumeUnsupported {
         /// The recording's first recorded (rank-0) STEP_BOUNDARY step.
@@ -801,6 +876,33 @@ pub enum ReplayError {
         detail: String,
     },
 
+    /// A free-run bag with more than one worker rank whose rank manifests split
+    /// a `block` edge from a topic that two or more in-graph producers write, one
+    /// or more of them in another rank than the consumer. A `block` edge
+    /// crosses ranks only on a credit word, which counts one producer's
+    /// frames. Exit 2, the not-replay-grade class: when the whole graph the
+    /// bag embeds builds with the replayed build's own declarations, it is
+    /// refused before the first pass and names where the input's `block`
+    /// comes from.
+    #[error("{edge}")]
+    SplitBlockEdgeUncreditable {
+        /// The refused edge and every producer's rank.
+        edge: crate::replay_rank::UncreditableSplitEdge,
+    },
+
+    /// A free-run bag with more than one worker rank whose rank manifests split
+    /// a one-producer `block` edge whose input sets `block_timeout_ms`: a
+    /// timeout release keeps a credit word's count exact only when the
+    /// producer and the consumer fire one at a time on one thread. Exit 2:
+    /// when the whole graph builds and validates (a `block_timeout_ms` on a
+    /// topic `multi_publisher_topics:` lists does not), it is refused before
+    /// the first pass, as [`Self::SplitBlockEdgeUncreditable`] is.
+    #[error("{edge}")]
+    SplitBlockEdgeTimeout {
+        /// The refused edge and both ends' ranks.
+        edge: crate::replay_rank::SplitEdgeTimeout,
+    },
+
     /// An unexpected internal failure (panic, transport, scheduler). Exit 5.
     #[error("internal replay error: {reason}")]
     Internal {
@@ -822,9 +924,13 @@ impl ReplayError {
             | ReplayError::MultiRankManifestGap { .. }
             | ReplayError::DegradedRecordingDeparture { .. }
             | ReplayError::TraceRecordUnsupported { .. }
+            | ReplayError::TraceStopCauseUnknown { .. }
             | ReplayError::BagGraphMismatch { .. }
             | ReplayError::BagNoStepBoundaries
+            | ReplayError::CaptureNoProvenSteps { .. }
             | ReplayError::RecordingInconsistent { .. }
+            | ReplayError::TraceFormatTooNew { .. }
+            | ReplayError::CoordinationUnknown { .. }
             | ReplayError::SchemaDrift { .. }
             | ReplayError::DriverSetDrift { .. }
             | ReplayError::StateRestore { .. }
@@ -836,12 +942,152 @@ impl ReplayError {
             | ReplayError::FreeRunResumeUnsupported { .. }
             // A read log that cannot be ENFORCED on a graph-produced edge is
             // the same class: this bag is not replay-grade for this binary.
-            | ReplayError::ReadLogNotEnforceable { .. } => EXIT_NOT_REPLAY_GRADE,
+            | ReplayError::ReadLogNotEnforceable { .. }
+            // So is a `block` edge the bag splits across ranks that no credit
+            // word counts exactly: the bag (its graph or its rank split), or the
+            // build's `block` declaration, is the fault.
+            | ReplayError::SplitBlockEdgeUncreditable { .. }
+            | ReplayError::SplitBlockEdgeTimeout { .. } => EXIT_NOT_REPLAY_GRADE,
             ReplayError::NodeLoad { .. } => EXIT_NODE_FAILURE,
             ReplayError::ToleranceInvalid { .. } => EXIT_TOLERANCE_INVALID,
             ReplayError::Internal { .. } => EXIT_INTERNAL,
         }
     }
+}
+
+/// This build's version as a recording stamps it: `graph_cmd::render_recorder_json`
+/// writes the same `CARGO_PKG_VERSION` as `recorder.json`'s `cerulion_version`, so a
+/// refusal names this build the way a bag names its recorder.
+const CERULION_VERSION: &str = env!("CARGO_PKG_VERSION");
+
+/// A recording's `cerulion_version` stamp, held only when it names a release
+/// above this build's: a plain version token (1 to
+/// [`NewerRecorderVersion::MAX_LEN`] bytes, each an ASCII letter or digit, `.`,
+/// `-` or `+`) whose leading `MAJOR.MINOR.PATCH`, read as three integers, is
+/// above this build's. A pre-release or build suffix is not compared.
+///
+/// A refusal prints the stamp after "a newer Cerulion", and the stamp is bag
+/// text, so a refusal prints it only through this type. A stamp that holds any
+/// other byte, whose leading part is not three integers, or whose release is
+/// not above this build's reads as absent, and the refusal names no version.
+///
+/// Only this crate builds one, from this build's own version, so every value
+/// a caller outside it sees names a release above that version. Read it
+/// through its `Display`.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct NewerRecorderVersion(String);
+
+impl NewerRecorderVersion {
+    /// The longest stamp held, in bytes.
+    pub const MAX_LEN: usize = 64;
+
+    /// `stamp` when it is a plain version token whose release is above the
+    /// release of `ours`, this build's version; `None` otherwise, and when
+    /// `ours` has no `MAJOR.MINOR.PATCH` either.
+    pub(crate) fn newer_than(stamp: &str, ours: &str) -> Option<Self> {
+        let plain = (1..=Self::MAX_LEN).contains(&stamp.len())
+            && stamp
+                .bytes()
+                .all(|b| b.is_ascii_alphanumeric() || matches!(b, b'.' | b'-' | b'+'));
+        let newer = match (release_number(stamp), release_number(ours)) {
+            (Some(theirs), Some(ours)) => theirs > ours,
+            _ => false,
+        };
+        (plain && newer).then(|| Self(stamp.to_string()))
+    }
+}
+
+impl std::fmt::Display for NewerRecorderVersion {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.write_str(&self.0)
+    }
+}
+
+/// PURE: the leading `MAJOR.MINOR.PATCH` of `version` as three integers. The
+/// release is the text before the first `-` or `+`, and it must be exactly
+/// three `.`-separated whole numbers, each fitting a `u64`; `None` otherwise.
+fn release_number(version: &str) -> Option<[u64; 3]> {
+    let mut parts = version.split(['-', '+']).next()?.split('.');
+    let mut number = [0u64; 3];
+    for slot in &mut number {
+        *slot = parts.next()?.parse().ok()?;
+    }
+    parts.next().is_none().then_some(number)
+}
+
+/// What follows "a newer Cerulion" in a newer-recording refusal: ` (<version>)`
+/// when the bag names a recorder release above this build's, else nothing.
+struct RecordedBy<'a>(Option<&'a NewerRecorderVersion>);
+
+impl std::fmt::Display for RecordedBy<'_> {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        match self.0 {
+            Some(version) => write!(f, " ({version})"),
+            None => Ok(()),
+        }
+    }
+}
+
+/// Bag text as a refusal prints it: every char outside printable ASCII (0x20
+/// to 0x7E) is written as a JSON `\uXXXX` escape in lowercase hex, and a char
+/// above U+FFFF as its surrogate pair, so DEL, C1 controls and bidi controls in
+/// bag text never reach the terminal raw. Printable ASCII is written as is.
+/// Applied to compact JSON text (serde_json's `to_string`), the output is JSON
+/// text for the same value: in compact JSON such a char can sit only inside a
+/// string, where the escape stands for it.
+pub(crate) struct PrintableAscii<'a>(pub(crate) &'a str);
+
+impl std::fmt::Display for PrintableAscii<'_> {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        for c in self.0.chars() {
+            if (' '..='~').contains(&c) {
+                write!(f, "{c}")?;
+            } else {
+                for unit in c.encode_utf16(&mut [0u16; 2]) {
+                    write!(f, "\\u{unit:04x}")?;
+                }
+            }
+        }
+        Ok(())
+    }
+}
+
+/// PURE: the refusal a bag from a newer Cerulion earns at the `recorder.json`
+/// contract gate, or `None` when this build reads both contract keys.
+///
+/// `trace_format` is the bag's stamp, `supported` the highest format this build
+/// reads, `unknown_coordination` the `coordination` stamp the reader could not
+/// map to a contract (as JSON text), and `cerulion_version` the bag's recorder
+/// stamp, printed only when [`NewerRecorderVersion::newer_than`] holds it
+/// against this build's version.
+///
+/// The format is judged first. A bag stamped past `supported` that also
+/// carries an unknown `coordination` value gets
+/// [`ReplayError::TraceFormatTooNew`]: both facts say a newer Cerulion wrote
+/// the bag, and the format refusal also names the format the bag carries and
+/// the one this build reads up to, which is the evidence. The unknown-value
+/// arm, [`ReplayError::CoordinationUnknown`], is what names the same skew on a
+/// bag whose format this build does read.
+fn newer_recording_refusal(
+    trace_format: u32,
+    supported: u32,
+    unknown_coordination: Option<&str>,
+    cerulion_version: Option<&str>,
+) -> Option<ReplayError> {
+    let recorded_by = || {
+        cerulion_version.and_then(|stamp| NewerRecorderVersion::newer_than(stamp, CERULION_VERSION))
+    };
+    if trace_format > supported {
+        return Some(ReplayError::TraceFormatTooNew {
+            recorded: trace_format,
+            supported,
+            recorded_by: recorded_by(),
+        });
+    }
+    unknown_coordination.map(|value| ReplayError::CoordinationUnknown {
+        value: value.to_string(),
+        recorded_by: recorded_by(),
+    })
 }
 
 /// The `node_ids` table decoded from a trace-manifest attachment. Extra
@@ -1378,6 +1624,10 @@ pub struct ReplayOptions {
     /// `--feed-index-budget BYTES`: bytes a fed replay's frame index may take.
     /// `None` = the engine default.
     pub feed_index_budget: Option<u64>,
+    /// `--verifier-record-budget COUNT`: records each rank's read log,
+    /// consumed-topic frame index and recorded schedule may hold in memory on a
+    /// free-run recording. `None` = the engine default.
+    pub verifier_record_budget: Option<u64>,
     /// Write the [`ReplayOutcome`] JSON to this path (`--report`).
     pub report_path: Option<PathBuf>,
     /// Path to the tolerance YAML (`--tolerance`). Parsed +
@@ -1417,9 +1667,10 @@ pub struct ReplayOptions {
 
 /// Run `cerulion bag play --resim` end-to-end against `bag`.
 ///
-/// First the replay-grade **entry gates** in order (open, completeness,
-/// scheduler-trace presence, graph attachment, trace manifest, env.json) — any
-/// failure is a typed [`ReplayError`] (exit 2–5). Then the gated artifacts are
+/// First the replay-grade **entry gates** in order (open, completeness, the
+/// `recorder.json` contract (format, then coordination), scheduler-trace
+/// presence, graph attachment, trace manifest, env.json); any failure is a
+/// typed [`ReplayError`] (exit 2 to 5). Then the gated artifacts are
 /// handed to [`crate::replay_engine::run_engine`], which loads the CURRENT
 /// workspace's node cdylibs (a missing type → [`ReplayError::NodeLoad`], exit
 /// 3), re-executes the graph on the recorded-clock re-advance, injects recorded
@@ -1478,6 +1729,67 @@ pub fn run_replay(bag: &Path, opts: ReplayOptions) -> Result<ReplayOutcome, Repl
         return Err(ReplayError::BagNotFinalized {
             completeness: describe_completeness(&completeness),
         });
+    }
+
+    // 2b. `__cerulion/recorder.json`: OPTIONAL recorder-host identity
+    //     attachment. Absent = silent (pre-recorder.json bags); arch/os
+    //     mismatch vs THIS host = loud WARN (cross-arch float/libm ULP
+    //     advisory). Its contract keys are gated below. Read right after
+    //     completeness, so an unreadable one is refused before the steps
+    //     below; its `node_external` stamp is admitted at 6b, once the graph
+    //     is parsed.
+    let RecorderRead {
+        info: mut recorder,
+        unknown_coordination,
+        driver_stamp,
+    } = read_recorder_info(&reader, bag)?;
+
+    // 2b'. Trace-format version gate: a bag stamped with a `trace_format`
+    //      GREATER than this binary supports carries a layout this Cerulion
+    //      cannot decode: its graph, its trace records or both may use what
+    //      a newer format defines. It is refused here as
+    //      `ReplayError::TraceFormatTooNew` (exit 2, not replay-grade), naming
+    //      the newer recording and saying to upgrade, rather than mis-replayed.
+    //      ORDER: the gate runs right after completeness (step 2) and BEFORE
+    //      the trace presence check (3), the graph parse (4) and the
+    //      trace-record walk (5), so no step that reads the graph or the
+    //      records judges a newer bag. A graph key this build does not
+    //      define, a record kind it does not define, a `reserved` bit it reads
+    //      as part of the rank, or a node-stop cause it does not define would
+    //      each be refused by that step in its own words, some calling the
+    //      bag corrupt, where the format number is the fact that decides it.
+    //      ABSENT `trace_format` decodes to version 1 (full back-compat:
+    //      every unstamped bag). A recorder.json this binary cannot read AT
+    //      ALL never reaches here: an unparseable CONTRACT CARRIER is a
+    //      refusal inside `read_recorder_info` rather than a silent
+    //      treated-as-absent.
+    //
+    // 2b''. There is no free-run refusal here: `run_engine` replays a free-run
+    //       bag through the SEQUENTIAL PER-RANK executor, so a bag this binary
+    //       can decode is a bag it can re-execute. What this gate refuses is an
+    //       UNKNOWN `coordination` value, a contract this binary has no variant
+    //       for at all (`ReplayError::CoordinationUnknown`).
+    //
+    //       ORDER: the UNKNOWN-value refusal sits BELOW the version gate on
+    //       purpose. Both can be true at once, and a bag from a newer Cerulion
+    //       stamping a format PAST `SUPPORTED_TRACE_FORMAT` and a coordination
+    //       mode this binary has no variant for is ONE fact. The version refusal
+    //       names the format the bag carries and the one this build reads up
+    //       to, the evidence that a newer Cerulion wrote it, while the
+    //       unknown-value refusal names only a value this build does not know.
+    //       The more informative refusal therefore wins whenever both apply; the
+    //       unknown-value arm is what catches the same skew on a bag whose
+    //       format version this binary DOES support. `newer_recording_refusal`
+    //       holds that order.
+    if let Some(info) = &recorder {
+        if let Some(refusal) = newer_recording_refusal(
+            info.trace_format,
+            replay_engine::SUPPORTED_TRACE_FORMAT,
+            unknown_coordination.as_deref(),
+            info.cerulion_version.as_deref(),
+        ) {
+            return Err(refusal);
+        }
     }
 
     // 3. Scheduler-trace presence — strict replay is driven by the recorded
@@ -1731,6 +2043,15 @@ pub fn run_replay(bag: &Path, opts: ReplayOptions) -> Result<ReplayOutcome, Repl
                         cerulion_core::trace_ring::trace_record_noun(record_type)
                     ),
                 },
+                TraceRecordFault::UnknownStopCause { rank, code } => {
+                    replay_engine::unknown_stop_cause_refusal(
+                        index,
+                        rank,
+                        code,
+                        stamped_trace_format(&reader),
+                        replay_engine::SUPPORTED_TRACE_FORMAT,
+                    )
+                }
                 TraceRecordFault::ZeroedRecord => ReplayError::TraceRecordUnsupported {
                     index,
                     record_type: 0,
@@ -1797,76 +2118,14 @@ pub fn run_replay(bag: &Path, opts: ReplayOptions) -> Result<ReplayOutcome, Repl
         None
     };
 
-    // 6b. `__cerulion/recorder.json`: OPTIONAL recorder-host identity
-    //     attachment. Absent = silent (pre-recorder.json bags); arch/os
-    //     mismatch vs THIS host = loud WARN (cross-arch float/libm ULP
-    //     advisory). Its contract keys are gated below.
-    let RecorderRead {
-        info: mut recorder,
-        unknown_coordination,
-        driver_stamp,
-    } = read_recorder_info(&reader, bag)?;
-
-    // 6b'. Trace-format version gate: a bag stamped with a `trace_format`
-    //      GREATER than this binary supports carries a scheduler-trace layout
-    //      this Cerulion cannot decode (e.g. a future `reserved`-bit assignment).
-    //      REFUSE it up front with a clear "recorded by a newer Cerulion —
-    //      upgrade to replay" message (exit 2, not replay-grade) rather than
-    //      silently mis-replaying. ABSENT `trace_format` decodes to version 1
-    //      (full back-compat: every unstamped bag). A recorder.json this
-    //      binary cannot read AT ALL never reaches here: an unparseable
-    //      CONTRACT CARRIER is a refusal inside
-    //      `read_recorder_info` rather than a silent treated-as-absent.
-    if let Some(info) = &recorder {
-        if info.trace_format > replay_engine::SUPPORTED_TRACE_FORMAT {
-            return Err(ReplayError::RecordingInconsistent {
-                detail: format!(
-                    "this bag's scheduler-trace format is version {} but this Cerulion \
-                     supports up to version {} — it was recorded by a NEWER Cerulion; \
-                     upgrade to replay it",
-                    info.trace_format,
-                    replay_engine::SUPPORTED_TRACE_FORMAT
-                ),
-            });
-        }
-        // 6b''. There is no free-run refusal here: `run_engine`
-        //       replays a free-run bag through
-        //       the SEQUENTIAL PER-RANK executor,
-        //       so a bag this binary can decode is a bag it can
-        //       re-execute. What this gate refuses is the UNKNOWN-value
-        //       case below, which is about a coordination contract this
-        //       binary has no variant for at all.
-        //
-        //       ORDER: the UNKNOWN-value refusal sits BELOW the version gate on
-        //       purpose. Both can be true at once — a bag from a newer Cerulion
-        //       stamping a format PAST `SUPPORTED_TRACE_FORMAT` and a
-        //       coordination mode this binary
-        //       has no variant for is ONE fact, and the version message states
-        //       its CAUSE ("recorded by a NEWER Cerulion; upgrade") while the
-        //       unknown-value message states only a SYMPTOM. The more
-        //       informative refusal therefore wins whenever both apply; the
-        //       unknown-value arm is what catches the same skew on a bag whose
-        //       format version this binary DOES support.
-        if let Some(value) = &unknown_coordination {
-            return Err(ReplayError::RecordingInconsistent {
-                detail: format!(
-                    "this bag's `coordination` stamp is {value}, which is not a coordination \
-                     contract this Cerulion knows — it was recorded by a NEWER Cerulion; \
-                     upgrade to replay it. (It is REFUSED rather than assumed to be lockstep: \
-                     an unknown stamp is positive evidence the recording was taken under a \
-                     contract this binary cannot apply, so replaying it under the lockstep one \
-                     would either refuse a correct bag as corrupt or mis-anchor it silently.)"
-                ),
-            });
-        }
-    }
-    // 6b'''. The driver stamp (`node_external`): refused when unreadable, and
-    //        checked against the embedded graph (its ros2 entries were taken
-    //        out above) when present. Below the version gate for the same
-    //        reason as the unknown-coordination refusal: a bag from a newer
-    //        Cerulion is named as such first. A validated stamp is what the
-    //        engine classifies drivers by; an absent one leaves the build
-    //        replayed to declare them.
+    // 6b. The driver stamp (`node_external`, read at 2b): refused when
+    //     unreadable, and checked against the embedded graph (its ros2
+    //     entries were taken out above) when present, so it is admitted
+    //     here, after the graph parse. Below the version gate for the same
+    //     reason as the unknown-coordination refusal: a bag from a newer
+    //     Cerulion is named as such first. A validated stamp is what the
+    //     engine classifies drivers by; an absent one leaves the build
+    //     replayed to declare them.
     if let Some(info) = recorder.as_mut() {
         info.driver_stamp = replay_engine::DriverStamp::admit(driver_stamp, &config)?;
     }
@@ -1897,6 +2156,37 @@ pub fn run_replay(bag: &Path, opts: ReplayOptions) -> Result<ReplayOutcome, Repl
     //    (the streamed scheduler-trace channel the engine re-walks per pass —
     //    never a materialized `Vec<TraceRingRecord>`, the memory
     //    scaler).
+    //
+    //    A recording made with the earlier schema hash is served with the
+    //    hash a build computes today: the table is installed BEFORE the first
+    //    frame walk, so the engine compares re-executed frames with the
+    //    rewritten recorded ones.
+    let earlier = {
+        let channels = reader.channels().unwrap_or_default();
+        crate::bag_hash_remap::EarlierHashes::for_channels(
+            &channels,
+            reader.schema_catalog().as_ref(),
+            Some(&workspace_root.join("schemas")),
+        )
+    };
+    if !earlier.remap().is_empty() {
+        reader
+            .install_hash_remap(earlier.remap().clone())
+            .map_err(|source| ReplayError::BagOpen {
+                path: bag.to_path_buf(),
+                source,
+            })?;
+    }
+    for c in earlier.unmatched() {
+        tracing::warn!(
+            topic = %c.topic,
+            schema_hash = c.recorded_hash,
+            "replay: the topic was recorded with the schema hash of a release before hash \
+             recipe 4 and no definition in the recording or the workspace reproduces it, so \
+             its frames are replayed as recorded and a node built with this release will not \
+             match them"
+        );
+    }
     let reader = std::sync::Arc::new(reader);
     let recorded_messages =
         replay_engine::RecordedMessages::from_reader(reader.clone()).map_err(|source| {
@@ -1918,7 +2208,13 @@ pub fn run_replay(bag: &Path, opts: ReplayOptions) -> Result<ReplayOutcome, Repl
     //     preflight (exit 4) BY DESIGN: the user's own input is validated
     //     before the bag's replay-grade is judged, so a run with both
     //     problems reports the tolerance error first.
-    detect_schema_drift(&reader, &recorded_messages, &config, &workspace_root)?;
+    detect_schema_drift(
+        &reader,
+        &recorded_messages,
+        &config,
+        &workspace_root,
+        &earlier,
+    )?;
 
     // `--record-out`: the output copies each produced topic's channel from this
     // bag's table, so read it while the reader is still here.
@@ -1933,6 +2229,7 @@ pub fn run_replay(bag: &Path, opts: ReplayOptions) -> Result<ReplayOutcome, Repl
                 })?
                 .into_iter()
                 .filter(|c| !c.topic.starts_with(cerulion_bag::RESERVED_PREFIX))
+                .map(|c| earlier.as_served(c))
                 .collect();
             // The current workspace's schema per topic: the frames the output
             // holds are published by the current builds, so it labels them.
@@ -1951,7 +2248,7 @@ pub fn run_replay(bag: &Path, opts: ReplayOptions) -> Result<ReplayOutcome, Repl
             Ok(crate::resim_record_out::RecordOutPlan {
                 path,
                 channels,
-                catalog: reader.schema_catalog(),
+                catalog: earlier.catalog_as_served(reader.schema_catalog()),
                 current,
             })
         })
@@ -1976,6 +2273,7 @@ pub fn run_replay(bag: &Path, opts: ReplayOptions) -> Result<ReplayOutcome, Repl
         record_health,
         duration_bound_ns: opts.duration_bound_ns,
         feed_index_budget: opts.feed_index_budget,
+        verifier_record_budget: opts.verifier_record_budget,
         report_path: opts.report_path,
         fire_tap: None,
         tolerance,
@@ -1995,7 +2293,7 @@ pub fn run_replay(bag: &Path, opts: ReplayOptions) -> Result<ReplayOutcome, Repl
 /// The schema-drift PRE-FLIGHT (exit 2). Compares each recorded
 /// graph-produced topic's recorded schema hash (the first recorded frame's
 /// `WireHeader.schema_hash`, already parsed by the `RecordedMessages` fold)
-/// against the CURRENT workspace's recipe-3 hash for that topic (resolved via
+/// against the CURRENT workspace's wire hash for that topic (resolved via
 /// [`crate::replay_field_registry::FieldRegistry`], the same machinery the
 /// tolerance gate uses). Any topic whose recorded and current hashes disagree is
 /// a [`SchemaDrift`]; a non-empty set is refused with
@@ -2007,9 +2305,11 @@ pub fn run_replay(bag: &Path, opts: ReplayOptions) -> Result<ReplayOutcome, Repl
 ///   external/consumed-only topics (whose schema is not in the graph YAML) and
 ///   unresolvable schemas are skipped.
 /// * Skips topics whose bag channel was NOT recorded under the current hash
-///   recipe (a legacy bag would carry a recipe-1 frame hash that is
-///   not comparable to the recipe-3 registry hash — those surface as an
-///   unexplained byte mismatch, out of this preflight's scope).
+///   recipe, unless the earlier recipe's hash maps to a current one (the
+///   reader then serves the frames with it). A legacy bag would carry a
+///   recipe-1 frame hash that is not comparable to the current registry hash:
+///   those surface as an unexplained byte mismatch, out of this preflight's
+///   scope.
 /// * A `channels()` read failure conservatively DISABLES the preflight (the
 ///   replay proceeds) rather than misclassifying a bag read error as schema drift.
 ///
@@ -2020,11 +2320,12 @@ fn detect_schema_drift(
     recorded: &replay_engine::RecordedMessages,
     config: &cerulion_core::graph::GraphConfig,
     workspace_root: &Path,
+    earlier: &crate::bag_hash_remap::EarlierHashes,
 ) -> Result<(), ReplayError> {
     use cerulion_core::trace::bag::HASH_RECIPE;
 
     // Current per-topic produced-schema hashes (workspace `schemas/*.yaml` +
-    // built-in ROS 2 registry), computed codegen-faithfully (recipe 3).
+    // built-in ROS 2 registry), computed codegen-faithfully (current recipe).
     let registry = crate::replay_field_registry::FieldRegistry::from_graph(config, workspace_root);
 
     // Recipe guard: map each recorded topic → whether its channel descriptor was
@@ -2035,6 +2336,9 @@ fn detect_schema_drift(
         Ok(chans) => chans
             .into_iter()
             .filter_map(|c| {
+                // A channel of the earlier recipe whose hash is mapped is
+                // served with the current hash, so it is compared as one.
+                let c = earlier.as_served(c);
                 c.descriptor
                     .map(|d| (c.topic, d.hash_recipe == HASH_RECIPE))
             })
@@ -2186,6 +2490,20 @@ struct RecorderRead {
     driver_stamp: replay_engine::RecordedDriverStamp,
 }
 
+/// The `trace_format` a bag's `recorder.json` stamps, read on its own for the
+/// one record refusal whose remedy depends on it, the record walk's unknown
+/// stop cause. The format gate runs before the walk, so a bag the walk reaches
+/// is stamped at or below this build's format. `1` when the attachment is absent or
+/// carries no readable stamp, as an absent field reads. Read through
+/// `cerulion_core::flashback::resim::recorded_trace_format`, as the capture
+/// judge reads it.
+fn stamped_trace_format(reader: &BagReader) -> u32 {
+    let attachment = reader.attachment(RECORDER_ATTACHMENT).ok().flatten();
+    cerulion_core::flashback::resim::recorded_trace_format(
+        attachment.as_ref().map(|att| att.data.as_slice()),
+    )
+}
+
 /// Read the OPTIONAL
 /// `__cerulion/recorder.json` attachment.
 ///
@@ -2226,6 +2544,7 @@ struct RecorderRead {
 ///   exists for.
 /// - `coordination` present but not a value this binary knows → carried out as
 ///   `unknown_coordination` for the caller to refuse (exit 2) — see the gate.
+///   The key is read by `cerulion_core::flashback::resim::stated_coordination`.
 /// - `node_external` (each node's driver flag) is carried out as read, and the
 ///   caller refuses an unreadable one and checks a readable one against the
 ///   graph ([`replay_engine::DriverStamp::admit`]), both after the version
@@ -2283,9 +2602,10 @@ fn read_recorder_info(reader: &BagReader, bag: &Path) -> Result<RecorderRead, Re
             Some(n) => n as u32,
             None => {
                 return Err(invalid(format!(
-                    "`trace_format` is {v}, which is not a scheduler-trace format version — it \
-                     is the key this binary gates on to decide whether it can decode this bag's \
-                     trace at all, so an unreadable value is refused rather than assumed"
+                    "`trace_format` is {}, which is not a scheduler-trace format version \u{2014} \
+                     it is the key this binary gates on to decide whether it can decode this \
+                     bag's trace at all, so an unreadable value is refused rather than assumed",
+                    PrintableAscii(&v.to_string())
                 )))
             }
         },
@@ -2295,12 +2615,15 @@ fn read_recorder_info(reader: &BagReader, bag: &Path) -> Result<RecorderRead, Re
     // lockstep inference; an UNKNOWN value is NOT (a value this binary has
     // no variant for was written by a NEWER one, so "assume lockstep" is
     // exactly the wrong guess). Carried out; refused by the caller.
-    let (coordination, unknown_coordination) = match obj.get("coordination") {
-        None => (None, None),
-        Some(v) => match serde_json::from_value::<replay_engine::CoordinationMode>(v.clone()) {
-            Ok(mode) => (Some(mode), None),
-            Err(_) => (None, Some(v.to_string())),
-        },
+    // `stated_coordination` reads the key of the object parsed above, so its
+    // only unreadable answer is an unknown stamp, carried out as its JSON text.
+    let (coordination, unknown_coordination) = match stated_coordination(obj) {
+        RecordedCoordination::Lockstep { stamped: false } => (None, None),
+        RecordedCoordination::Lockstep { stamped: true } => {
+            (Some(replay_engine::CoordinationMode::Lockstep), None)
+        }
+        RecordedCoordination::FreeRun => (Some(replay_engine::CoordinationMode::FreeRun), None),
+        RecordedCoordination::Unreadable(why) => (None, Some(why.to_string())),
     };
 
     // CONTRACT key 3: each node's driver flag. ABSENT is a recording made
@@ -2336,6 +2659,7 @@ fn read_recorder_info(reader: &BagReader, bag: &Path) -> Result<RecorderRead, Re
         coordination,
         // Filled by the gate once the stamp is checked against the graph.
         driver_stamp: None,
+        input_queues: replay_engine::RecordedInputQueues::read(obj),
     };
     if !unreadable.is_empty() {
         tracing::warn!(
@@ -2823,6 +3147,13 @@ mod tests {
                 2,
             ),
             (
+                ReplayError::TraceStopCauseUnknown {
+                    index: 7,
+                    reason: "cause".to_string(),
+                },
+                2,
+            ),
+            (
                 ReplayError::BagGraphMismatch {
                     topic: "/x/n/out".to_string(),
                     detail: "not in graph".to_string(),
@@ -2830,9 +3161,27 @@ mod tests {
                 2,
             ),
             (ReplayError::BagNoStepBoundaries, 2),
+            (ReplayError::CaptureNoProvenSteps { step: 0 }, 2),
             (
                 ReplayError::RecordingInconsistent {
                     detail: "frame 0 timestamp not in boundary set".to_string(),
+                },
+                2,
+            ),
+            // A bag from a newer Cerulion is not replay-grade FOR THIS BINARY,
+            // the class of every other recording-side refusal.
+            (
+                ReplayError::TraceFormatTooNew {
+                    recorded: 13,
+                    supported: 12,
+                    recorded_by: NewerRecorderVersion::newer_than("99.0.0", "2.1.0"),
+                },
+                2,
+            ),
+            (
+                ReplayError::CoordinationUnknown {
+                    value: "\"barrier\"".to_string(),
+                    recorded_by: None,
                 },
                 2,
             ),
@@ -2874,6 +3223,36 @@ mod tests {
             (
                 ReplayError::RecordOutExists {
                     path: PathBuf::from("/x.mcap"),
+                },
+                2,
+            ),
+            // A `block` edge the bag splits across ranks that no credit word
+            // can count: the bag (or the build's `block`) is not replay-grade,
+            // never an internal error.
+            (
+                ReplayError::SplitBlockEdgeUncreditable {
+                    edge: crate::replay_rank::UncreditableSplitEdge::new(
+                        "/x/bus".to_string(),
+                        "sink".to_string(),
+                        "inp".to_string(),
+                        1,
+                        vec![("a".to_string(), 0), ("b".to_string(), 1)],
+                        crate::replay_rank::BlockDeclaredBy::Node,
+                    )
+                    .expect("two producers, one in another rank"),
+                },
+                2,
+            ),
+            (
+                ReplayError::SplitBlockEdgeTimeout {
+                    edge: crate::replay_rank::SplitEdgeTimeout {
+                        topic: "/x/a/out".to_string(),
+                        consumer_node: "sink".to_string(),
+                        consumer_input: "gate".to_string(),
+                        consumer_rank: 1,
+                        producer: "a".to_string(),
+                        producer_rank: 0,
+                    },
                 },
                 2,
             ),
@@ -3000,6 +3379,290 @@ mod tests {
     }
 
     // =======================================================================
+    // A recording from a newer Cerulion: which refusal the contract gate
+    // picks, the sentence each renders, and the version token it may print.
+    // The highest format these rows read up to is the literal 12, a
+    // parameter of the pure picker, so the rows do not move with a bump.
+    // =======================================================================
+
+    /// The refusal [`newer_recording_refusal`] picks for a bag at `trace_format`
+    /// read by a build that reads up to 12, rendered, with its exit code.
+    fn newer_refusal(
+        trace_format: u32,
+        unknown_coordination: Option<&str>,
+        cerulion_version: Option<&str>,
+    ) -> Option<(String, u8)> {
+        newer_recording_refusal(trace_format, 12, unknown_coordination, cerulion_version)
+            .map(|err| (err.to_string(), err.exit_code()))
+    }
+
+    /// A newer-recording refusal names no damage: the recording is sound, so
+    /// it never calls the bag corrupt or says to re-record it.
+    fn assert_names_no_damage(text: &str) {
+        for word in ["corrupt", "re-record", "internal consistency"] {
+            assert!(!text.contains(word), "{word:?} in {text:?}");
+        }
+    }
+
+    /// A format past the one this build reads names the newer recording, its
+    /// recorder when the bag stamps one, both formats and this build's
+    /// version, and says to upgrade (exit 2).
+    #[test]
+    fn a_format_past_this_build_names_the_newer_recording_and_says_to_upgrade() {
+        let ours = env!("CARGO_PKG_VERSION");
+        let stamped = format!(
+            "this bag was recorded by a newer Cerulion (99.0.0): its scheduler-trace format is \
+             version 13, and this Cerulion ({ours}) reads up to version 12. Upgrade Cerulion \
+             to replay it."
+        );
+        let unstamped = format!(
+            "this bag was recorded by a newer Cerulion: its scheduler-trace format is version \
+             13, and this Cerulion ({ours}) reads up to version 12. Upgrade Cerulion to replay \
+             it."
+        );
+        assert_eq!(
+            newer_refusal(13, None, Some("99.0.0")),
+            Some((stamped.clone(), 2))
+        );
+        assert_eq!(newer_refusal(13, None, None), Some((unstamped.clone(), 2)));
+        assert_names_no_damage(&stamped);
+        assert_names_no_damage(&unstamped);
+        // Far past the boundary, the same sentence with the bag's number.
+        assert_eq!(
+            newer_refusal(999, None, None).map(|(text, _)| text),
+            Some(format!(
+                "this bag was recorded by a newer Cerulion: its scheduler-trace format is version \
+                 999, and this Cerulion ({ours}) reads up to version 12. Upgrade Cerulion to \
+                 replay it."
+            ))
+        );
+    }
+
+    /// A `coordination` value this build has no contract for, on a format it
+    /// reads, names the newer recording, quotes the value as the reader
+    /// carried it out, and says to upgrade (exit 2).
+    #[test]
+    fn an_unknown_coordination_names_the_newer_recording_and_says_to_upgrade() {
+        let ours = env!("CARGO_PKG_VERSION");
+        let stamped = format!(
+            "this bag was recorded by a newer Cerulion (99.0.0): its `coordination` stamp is \
+             \"barrier\", which this Cerulion ({ours}) does not know. Upgrade Cerulion to \
+             replay it."
+        );
+        let unstamped = format!(
+            "this bag was recorded by a newer Cerulion: its `coordination` stamp is \
+             \"barrier\", which this Cerulion ({ours}) does not know. Upgrade Cerulion to \
+             replay it."
+        );
+        assert_eq!(
+            newer_refusal(12, Some("\"barrier\""), Some("99.0.0")),
+            Some((stamped.clone(), 2))
+        );
+        assert_eq!(
+            newer_refusal(12, Some("\"barrier\""), None),
+            Some((unstamped.clone(), 2))
+        );
+        assert_names_no_damage(&stamped);
+        assert_names_no_damage(&unstamped);
+        // Below the highest format too: the value, not the format, is refused.
+        assert_eq!(
+            newer_refusal(3, Some("\"barrier\""), None),
+            Some((unstamped, 2))
+        );
+    }
+
+    /// A bag past the format AND with an unknown `coordination` value gets the
+    /// format refusal, with or without a recorder stamp; a bag this build reads
+    /// both keys of gets none, the highest format included.
+    #[test]
+    fn the_format_refusal_wins_over_an_unknown_coordination() {
+        let ours = env!("CARGO_PKG_VERSION");
+        assert_eq!(
+            newer_refusal(13, Some("\"barrier\""), Some("99.0.0")).map(|(text, _)| text),
+            Some(format!(
+                "this bag was recorded by a newer Cerulion (99.0.0): its scheduler-trace format \
+                 is version 13, and this Cerulion ({ours}) reads up to version 12. Upgrade \
+                 Cerulion to replay it."
+            ))
+        );
+        assert_eq!(
+            newer_refusal(13, Some("\"barrier\""), None).map(|(text, _)| text),
+            Some(format!(
+                "this bag was recorded by a newer Cerulion: its scheduler-trace format is \
+                 version 13, and this Cerulion ({ours}) reads up to version 12. Upgrade \
+                 Cerulion to replay it."
+            ))
+        );
+        assert_eq!(newer_refusal(12, None, Some("99.0.0")), None);
+        assert_eq!(newer_refusal(1, None, None), None);
+    }
+
+    /// The recorder stamp is printed only when it is a plain version token
+    /// (ASCII letters, digits, `.`, `-`, `+`; 1 to 64 bytes). Each stamp below
+    /// but the empty one names release 99.0.0, above this build's, so only the
+    /// token rule leaves it out: the offending byte, or the 65th, sits in the
+    /// suffix, and the sentence is the unstamped one.
+    #[test]
+    fn a_recorder_stamp_is_printed_only_as_a_plain_version_token() {
+        let ours = env!("CARGO_PKG_VERSION");
+        let unstamped = format!(
+            "this bag was recorded by a newer Cerulion: its scheduler-trace format is version \
+             13, and this Cerulion ({ours}) reads up to version 12. Upgrade Cerulion to replay \
+             it."
+        );
+        let sixty_five = format!("99.0.0-{}", "a".repeat(58));
+        for (stamp, what) in [
+            ("99.0.0-rc\u{7}", "a control byte"),
+            ("99.0.0-\u{1b}[31m", "an escape sequence"),
+            ("99.0.0-rc 1", "a space"),
+            ("", "an empty stamp"),
+            (sixty_five.as_str(), "65 bytes"),
+            ("99.0.0-rc_1", "an underscore"),
+            ("99.0.0-\u{e9}", "a byte past ASCII"),
+        ] {
+            assert_eq!(
+                newer_refusal(13, None, Some(stamp)).map(|(text, _)| text),
+                Some(unstamped.clone()),
+                "{what}: {stamp:?}"
+            );
+            assert_eq!(
+                newer_refusal(12, Some("7"), Some(stamp)).map(|(text, _)| text),
+                Some(format!(
+                    "this bag was recorded by a newer Cerulion: its `coordination` stamp is 7, \
+                     which this Cerulion ({ours}) does not know. Upgrade Cerulion to replay it."
+                )),
+                "{what}: {stamp:?}"
+            );
+        }
+        let sixty_four = format!("99.0.0-{}", "a".repeat(57));
+        for stamp in ["99.0.0-rc.1+abc", sixty_four.as_str()] {
+            assert_eq!(
+                newer_refusal(13, None, Some(stamp)).map(|(text, _)| text),
+                Some(format!(
+                    "this bag was recorded by a newer Cerulion ({stamp}): its scheduler-trace \
+                     format is version 13, and this Cerulion ({ours}) reads up to version 12. \
+                     Upgrade Cerulion to replay it."
+                )),
+            );
+        }
+    }
+
+    /// "a newer Cerulion (<stamp>)" names only a release above this build's:
+    /// the stamp's leading `MAJOR.MINOR.PATCH` against this build's, as three
+    /// integers, its suffix not compared. A stamp equal to this build's
+    /// version, a lower one, and one whose leading part is not three integers
+    /// read as absent, so the sentence is the unstamped one.
+    #[test]
+    fn a_recorder_stamp_is_printed_only_when_its_release_is_above_this_builds() {
+        let ours = env!("CARGO_PKG_VERSION");
+        let format_refusal = |by: &str| {
+            format!(
+                "this bag was recorded by a newer Cerulion{by}: its scheduler-trace format is \
+                 version 13, and this Cerulion ({ours}) reads up to version 12. Upgrade \
+                 Cerulion to replay it."
+            )
+        };
+        let coordination_refusal = |by: &str| {
+            format!(
+                "this bag was recorded by a newer Cerulion{by}: its `coordination` stamp is \
+                 \"barrier\", which this Cerulion ({ours}) does not know. Upgrade Cerulion to \
+                 replay it."
+            )
+        };
+        for (stamp, by) in [
+            ("99.0.0", " (99.0.0)"),
+            ("99.0.0-rc.1", " (99.0.0-rc.1)"),
+            // 100 is above 2 as a number, and below it as text.
+            ("100.0.0", " (100.0.0)"),
+            (ours, ""),
+            ("0.1.0", ""),
+            ("99.0", ""),
+            ("99.0.0.1", ""),
+            ("99", ""),
+        ] {
+            assert_eq!(
+                newer_refusal(13, None, Some(stamp)).map(|(text, _)| text),
+                Some(format_refusal(by)),
+                "{stamp:?}"
+            );
+            assert_eq!(
+                newer_refusal(12, Some("\"barrier\""), Some(stamp)).map(|(text, _)| text),
+                Some(coordination_refusal(by)),
+                "{stamp:?}"
+            );
+        }
+    }
+
+    /// The release comparison reads each of the three numbers as an integer,
+    /// in order, and holds nothing when either side has no
+    /// `MAJOR.MINOR.PATCH`, this build's version included.
+    #[test]
+    fn a_newer_release_is_three_integers_above_this_builds() {
+        let held = |stamp: &str, ours: &str| {
+            NewerRecorderVersion::newer_than(stamp, ours).map(|v| v.to_string())
+        };
+        for (stamp, ours) in [
+            ("2.10.0", "2.9.0"),
+            ("2.1.1", "2.1.0"),
+            ("3.0.0", "2.99.99"),
+            ("2.1.1-rc.1", "2.1.0"),
+            ("2.1.1+abc", "2.1.0-rc.2"),
+        ] {
+            assert_eq!(
+                held(stamp, ours).as_deref(),
+                Some(stamp),
+                "{stamp} > {ours}"
+            );
+        }
+        for (stamp, ours) in [
+            ("2.9.0", "2.10.0"),
+            ("2.1.0", "2.1.0"),
+            ("2.1.0-rc.9", "2.1.0"),
+            ("2.1.0", "2.1.1"),
+            ("2.99.99", "3.0.0"),
+            ("3.0.0", "2.1"),
+            ("3.0.0", ""),
+            ("3.x.0", "2.1.0"),
+            ("18446744073709551616.0.0", "2.1.0"),
+        ] {
+            assert_eq!(held(stamp, ours), None, "{stamp} vs {ours}");
+        }
+    }
+
+    /// JSON text is printed ASCII-only: printable ASCII as is, from the space
+    /// to `~`, and every other char as a `\uXXXX` escape, a char above U+FFFF
+    /// as its surrogate pair.
+    #[test]
+    fn json_text_is_printed_with_every_char_outside_printable_ascii_escaped() {
+        for (text, printed) in [
+            (" \"a~\\\"", " \"a~\\\""),
+            ("\"\u{7f}\"", "\"\\u007f\""),
+            ("\"\u{9b}2J\"", "\"\\u009b2J\""),
+            ("\"\u{202e}x\"", "\"\\u202ex\""),
+            ("\"caf\u{e9}\"", "\"caf\\u00e9\""),
+            ("\"\u{1f600}\"", "\"\\ud83d\\ude00\""),
+            ("\"\u{1f}\"", "\"\\u001f\""),
+        ] {
+            assert_eq!(PrintableAscii(text).to_string(), printed, "{text:?}");
+        }
+    }
+
+    /// Control: a genuine consistency failure keeps its corrupt-bag wrapper,
+    /// byte for byte (exit 2).
+    #[test]
+    fn a_consistency_failure_keeps_its_corrupt_bag_wrapper() {
+        let err = ReplayError::RecordingInconsistent {
+            detail: "boundary step 3 skipped".to_string(),
+        };
+        assert_eq!(
+            err.to_string(),
+            "bag internal consistency check failed: boundary step 3 skipped \u{2014} the \
+             recording is corrupt or hand-edited; re-record with `cerulion graph run --record`"
+        );
+        assert_eq!(err.exit_code(), 2);
+    }
+
+    // =======================================================================
     // `warn_on_recorder_host_mismatch` pins: the
     // warn fires on an arch OR os mismatch (with the ULP advisory + all four
     // structured fields), and stays SILENT on a matching host. The
@@ -3019,6 +3682,7 @@ mod tests {
             // binary writes today carries.
             coordination: Some(crate::replay_engine::CoordinationMode::Lockstep),
             driver_stamp: None,
+            input_queues: None,
         }
     }
 
@@ -3249,6 +3913,56 @@ mod tests {
         w.write_attachment(RECORDER_ATTACHMENT, "application/json", 0, 0, recorder)
             .unwrap();
         w.finalize().unwrap();
+    }
+
+    /// Each `coordination` stamp reads to the contract and the carried-out
+    /// value written here by hand, and a document that is not a JSON object is
+    /// refused, naming why, before the stamp is read.
+    #[test]
+    fn each_coordination_stamp_reads_to_its_contract_or_is_carried_out() {
+        use crate::replay_engine::CoordinationMode::{FreeRun, Lockstep};
+        let dir = tempfile::tempdir().unwrap();
+        let cases: [(&str, Option<replay_engine::CoordinationMode>, Option<&str>); 7] = [
+            (r#"{}"#, None, None),
+            (r#"{"coordination":"lockstep"}"#, Some(Lockstep), None),
+            (r#"{"coordination":"free_run"}"#, Some(FreeRun), None),
+            (r#"{"coordination":{"free_run":null}}"#, Some(FreeRun), None),
+            (
+                r#"{"coordination":"quantum_entangled"}"#,
+                None,
+                Some("\"quantum_entangled\""),
+            ),
+            (r#"{"coordination":null}"#, None, Some("null")),
+            (r#"{"coordination":7}"#, None, Some("7")),
+        ];
+        for (i, (doc, coordination, unknown)) in cases.into_iter().enumerate() {
+            let bag = dir.path().join(format!("coordination_{i}.mcap"));
+            write_min_bag_with_recorder(&bag, doc.as_bytes());
+            let reader = BagReader::open(&bag).unwrap();
+            let read = read_recorder_info(&reader, &bag).unwrap();
+            let info = read.info.expect("a JSON object is read");
+            assert_eq!(info.coordination, coordination, "{doc}");
+            assert_eq!(read.unknown_coordination.as_deref(), unknown, "{doc}");
+        }
+        for (i, (doc, why)) in [
+            (r#"{"coordination":"free_run""#, "did not parse as JSON: "),
+            (r#"["free_run"]"#, "expected a JSON object at the top level"),
+        ]
+        .into_iter()
+        .enumerate()
+        {
+            let bag = dir.path().join(format!("unreadable_{i}.mcap"));
+            write_min_bag_with_recorder(&bag, doc.as_bytes());
+            let reader = BagReader::open(&bag).unwrap();
+            match read_recorder_info(&reader, &bag) {
+                Err(ReplayError::BagInvalidAttachment { name, reason }) => {
+                    assert_eq!(name, RECORDER_ATTACHMENT, "{doc}");
+                    assert!(reason.starts_with(why), "{doc}: {reason}");
+                }
+                Err(other) => panic!("{doc}: expected BagInvalidAttachment, got {other:?}"),
+                Ok(_) => panic!("{doc}: a document that is not a JSON object is refused"),
+            }
+        }
     }
 
     /// A recorder.json whose CONTRACT keys read perfectly and whose HOST

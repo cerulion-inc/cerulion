@@ -28,16 +28,11 @@ version = 2
 #   unmaintained    the `unmaintained` key, a SCOPE taking all / workspace /
 #                   transitive / none, default all, which is what this file
 #                   leaves it at: every crate. error[unmaintained], nonzero.
-#   unsound         the `unsound` key, the same scope, default WORKSPACE, which
-#                   is what this file leaves it at: a crate is checked only when
-#                   at least one of its DIRECT dependents is a workspace member.
-#                   An unsound advisory on a crate reached only through
-#                   third-party edges emits NO diagnostic and the check exits 0.
-#                   Measured 2026-10-02 against this lockfile: the same run with
-#                   `unsound = "all"` exits 1 on seven such advisories, on anyhow
-#                   1.0.102, event-listener 5.4.1, lru 0.12.5, lru 0.18.1, rand
-#                   0.8.5 and scc 2.4.0, every one of them silent at workspace
-#                   scope.
+#   unsound         `unsound = "all"` below: every crate in the resolved graph
+#                   (cargo-deny 0.20.2's default is `workspace`, which checks
+#                   only crates with a direct workspace-member dependent and
+#                   leaves purely transitive unsound advisories silent).
+#                   error[unsound], nonzero.
 #   yanked          `yanked = "warn"` below: warning[yanked], exit 0.
 #   index-failure   not an advisory class. A registry index query that failed,
 #                   emitted whenever `yanked` is not "allow":
@@ -52,15 +47,44 @@ version = 2
 # level it also parses and discards, printing a deprecation diagnostic for each
 # one present.
 #
+# Check unsound advisories over every crate in the resolved graph, not just
+# direct workspace dependencies.
+unsound = "all"
+
 # yanked = "warn" (not "deny"): a maintainer yanking a release we already
 # lock would otherwise break every open PR with no action on our side.
 # Warnings stay visible in the job log; bump the lockfile when one appears.
 yanked = "warn"
 
-# Accepted advisories, each with a reason. Vulnerabilities are ignored
-# here only when the lockfile cannot fix them; RUSTSEC-2026-0041 below is
-# the one such entry, and its comment says when it goes.
+# Accepted advisories, each with a reason. Vulnerability and unsound advisories
+# are ignored here only when the lockfile cannot fix them; RUSTSEC-2026-0041 and
+# RUSTSEC-2026-0620 (vulnerability) plus RUSTSEC-2026-0002 and RUSTSEC-2026-0253
+# (unsound) below are the entries, and each comment says when it goes.
 ignore = [
+    # lru 0.12.5, RUSTSEC-2026-0002 (`IterMut` violates Stacked Borrows by
+    # invalidating an internal key pointer). The fix is lru >= 0.16.3, and the
+    # lockfile cannot reach it: ratatui 0.29.0 (pulled only by cerulion_cli_tui)
+    # requires lru ^0.12.0 as a non-optional dependency, and 0.12.5 is the final
+    # 0.12 release (`cargo update -p lru@0.12.5` locks 0 packages). ratatui
+    # 0.29.0 uses LruCache only for its thread-local LAYOUT_CACHE in
+    # src/layout/layout.rs (new, resize, get_or_insert) and never calls
+    # iter_mut(), so the affected iterator is unreachable. DROP this entry when
+    # cerulion_cli_tui upgrades to ratatui >= 0.30.1 (whose ratatui-core >=
+    # 0.1.1 requires lru ^0.18, deduplicating onto the patched 0.18.x release).
+    # Ignores this advisory id only.
+    { id = "RUSTSEC-2026-0002", reason = "lru 0.12.5 via cerulion_cli_tui -> ratatui 0.29.0: final 0.12 release, no lockfile upgrade, ratatui never calls IterMut so affected path is unreachable" },
+    # lru 0.12.5, RUSTSEC-2026-0253 (lack of panic safety in `LruCache::pop()`
+    # can leave dangling list pointers if a key's Drop impl panics and unwinds
+    # across catch_unwind). The fix is lru >= 0.18.2 (iroh-relay's lru 0.18.x
+    # copy is already patched at 0.18.5); ratatui 0.29.0 still pins lru ^0.12.0,
+    # so `cargo update -p lru@0.12.5` cannot move it. ratatui 0.29.0's
+    # LAYOUT_CACHE in src/layout/layout.rs calls only new, resize (which calls
+    # pop_lru -> remove_last, detaching before drop) and get_or_insert, never
+    # LruCache::pop(), and its key type `(Rect, Layout)` holds only plain u16,
+    # enum and Vec<Constraint> fields with no panicking Drop impl. DROP this
+    # entry when cerulion_cli_tui upgrades to ratatui >= 0.30.1. Ignores this
+    # advisory id only.
+    { id = "RUSTSEC-2026-0253", reason = "lru 0.12.5 via cerulion_cli_tui -> ratatui 0.29.0 (lru 0.18.x copy already patched at 0.18.5): final 0.12 release, ratatui never calls LruCache::pop() and its (Rect, Layout) key has no panicking Drop" },
     # lz4_flex 0.10.0, RUSTSEC-2026-0041 (block decompression can expose
     # uninitialised memory). zenoh-transport 1.10.1 requires lz4_flex ^0.10
     # as a NON-optional dependency (zenoh-transport-1.10.1/Cargo.toml.orig:65),
@@ -73,6 +97,23 @@ ignore = [
     # requires lz4_flex >= 0.11.6, or immediately if anything enables
     # `transport_compression`. Ignores this advisory id only.
     { id = "RUSTSEC-2026-0041", reason = "lz4_flex 0.10.0: non-optional dep of zenoh-transport 1.10.1, no patched 0.10 release, transport_compression never enabled so no affected function is compiled in" },
+    # curve25519-dalek 4.1.3 and 5.0.0-rc.0, RUSTSEC-2026-0620 (the AVX-512
+    # backend can compute a wrong scalar multiplication on an attacker-chosen
+    # point). The fix is curve25519-dalek >= 5.1.0, and the lockfile cannot
+    # reach it: ed25519-dalek 2.2.0 requires curve25519-dalek "4" and
+    # pake-cpace 0.1.7 requires "4.1", and no 4.x release is patched; iroh-base
+    # 1.0.2 requires "=5.0.0-rc.0" (ed25519-dalek 3.0.0-rc.0 follows it).
+    # `cargo update -p curve25519-dalek@4.1.3` and `@5.0.0-rc.0` both lock 0
+    # packages. The affected code is not compiled into a stable build: 4.1.3
+    # compiles its AVX-512 backend only under `cfg(nightly)`, which its build
+    # script sets only when rustc is a nightly (src/backend/mod.rs), and
+    # 5.0.0-rc.0 only under `--cfg curve25519_dalek_backend="unstable_avx512"`
+    # on a nightly, which no cerulion build sets. Releases build on stable
+    # (.github/workflows/release.yml and release-artifacts.yml). DROP this
+    # entry when ed25519-dalek, pake-cpace and iroh-base allow
+    # curve25519-dalek >= 5.1.0, and re-check it if any shipped build moves to
+    # a nightly toolchain. Ignores this advisory id only.
+    { id = "RUSTSEC-2026-0620", reason = "curve25519-dalek 4.1.3 and 5.0.0-rc.0: fix needs >= 5.1.0, which ed25519-dalek 2.2.0, pake-cpace 0.1.7 and iroh-base 1.0.2 do not allow; the AVX-512 backend is compiled only on a nightly toolchain, and releases build on stable" },
     # rustls-pemfile 2.2.0 is UNMAINTAINED-class (RUSTSEC-2025-0134), not a
     # vulnerability: its PEM parsing moved into rustls-pki-types. It reaches us
     # only through zenoh-link-commons 1.10.1, which parses the QUIC/TLS
@@ -387,8 +428,11 @@ unknown-git = "deny"
 # notified with nothing to read and no later notify would wake it.
 # The revision also adds Android support: filesystem paths, file-backed named
 # shared memory with private-directory checks, abstract-namespace Unix datagram
-# sockets and POSIX timers for the watchdog. PRUNE this the moment an iceoryx2
-# release carries all four fixes and the Android support.
+# sockets and POSIX timers for the watchdog, and a per-publisher history size,
+# so a publisher can retain less history than its service.
+# PRUNE this the moment an iceoryx2 release carries all four fixes, the Android
+# support and the per-publisher history size (and then drop the
+# `iceoryx2_publisher_history` probe in `crates/cerulion_core/build.rs`).
 allow-git = [
     "https://github.com/cerulion-inc/re_grpc_server",
     "https://github.com/cerulion-inc/iceoryx2",

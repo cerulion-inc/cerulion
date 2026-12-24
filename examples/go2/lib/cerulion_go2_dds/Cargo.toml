@@ -66,6 +66,11 @@ serde = { version = "1", features = ["derive"] }
 thiserror = "2"
 tracing = "0.1"
 
+[dev-dependencies]
+cerulion_core = { workspace = true }
+dds_bridge = { path = "../../nodes/dds_bridge" }
+serde_yaml = "0.9"
+
 # The demo workspace mirrors the root `[workspace.lints]` table (see
 # `examples/go2/Cargo.toml`), so every member here inherits the SAME strict lints as
 # the main tree rather than sitting under no lint table at all.

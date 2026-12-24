@@ -12,6 +12,21 @@ use std::io;
 /// Result alias for bag operations.
 pub type BagResult<T> = Result<T, BagError>;
 
+/// What caused a [`BagError::Compression`] failure.
+///
+/// Lets callers tell a reader-side refusal (an intact bag that exceeds the
+/// reader's decompressed byte budget or uses an unsupported codec) apart from
+/// corrupt or truncated compressed chunk bytes without parsing prose.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum CompressionErrorKind {
+    /// Compressor or decompressor codec failure or decompressed length mismatch.
+    Codec,
+    /// Chunk names a compression codec this build does not support.
+    Unsupported,
+    /// Chunk or bag decompressed byte count exceeded the reader's configured cap.
+    LimitExceeded,
+}
+
 /// Errors from the [`crate`] MCAP writer / reader.
 ///
 /// `#[non_exhaustive]` — new variants may be added without a breaking change;
@@ -311,6 +326,24 @@ pub enum BagError {
     #[error("version 1 wire header upgrade: {reason}")]
     LegacyUpgrade {
         /// What stopped the upgrade, and the remedy.
+        reason: String,
+    },
+    /// A schema-hash remap could not be installed on a reader (see
+    /// `BagReader::install_hash_remap`): one is already installed, or the
+    /// reader has already served its frames without it.
+    #[error("schema hash remap: {reason}")]
+    HashRemap {
+        /// Why the remap was refused.
+        reason: String,
+    },
+
+    /// Chunk compression or decompression failed (codec error, unsupported
+    /// compression, or a chunk exceeding the configured decompressed size cap).
+    #[error("bag chunk compression error: {reason}")]
+    Compression {
+        /// Structural cause (codec failure vs unsupported codec vs reader budget limit).
+        kind: CompressionErrorKind,
+        /// What failed during compression or decompression.
         reason: String,
     },
 }

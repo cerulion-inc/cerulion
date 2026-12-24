@@ -21,10 +21,13 @@
 //! | `restart` / `deploy` | Normal | Role ≥ `OPERATOR` (a lifecycle mutation; no fine-grained cap models it, so the role IS the gate). |
 //! | `teleop` | Normal | `CAP_TELEOP` AND role ≥ `OPERATOR` — actuation. |
 //! | `cloud-access` | Normal | Role `OWNER`; the handler also requires a non-cloud owner row. |
+//! | `shell` / `exec` / `remote-shell-policy` | Normal | Owner tier. Sessions additionally require the effective shell policy. |
 //! | `clear-estop` | **NonCloud** | Role `OPERATOR` or higher, and never a row whose principal is cloud, whatever the allow-from-cloud switch says. |
 //! | `estop-status` | Normal | `CAP_OBSERVE` and role `VIEWER` or higher: read the e-stop latch. |
 //! | `topic-publish` / `service-call` | Normal | `CAP_TELEOP` AND role ≥ `OPERATOR`: act on the robot's shared memory (`act_verbs`). |
 //! | `topic-snapshot` / `topic-echo-once` | Normal | `CAP_OBSERVE` (role ≥ `VIEWER`): read one frame. |
+//! | `acquire-lease` / `renew-lease` / `release-lease` | Normal | `CAP_TELEOP` AND role ≥ `OPERATOR`: control lease lifecycle (preemption in `acquire-lease` additionally requires `OWNER`). |
+//! | `lease-status` | Normal | `CAP_OBSERVE` (role ≥ `VIEWER`): read the current control lease state. |
 //! | *any other* | — | **DENY** (deny-by-default; an unclassified verb is refused, never fail-open — a new mutating verb must be classified here). |
 //!
 //! Before the class is consulted, a key whose access is
@@ -59,7 +62,10 @@ use cerulion_core::transport::demand_authorizer::{
 use cerulion_pairing::format::{PrincipalKind, Role, Scope};
 use cerulion_pairing::verify::TrustStore;
 
+use std::sync::Arc;
+
 use crate::device_index::DeviceAccountIndex;
+use crate::shell_policy::ShellPolicy;
 use crate::trust::{KeyAccess, SharedTrust};
 use crate::verbs;
 
@@ -115,6 +121,12 @@ fn classify_verb(verb: &str) -> Option<VerbClass> {
             required_caps: 0,
             max_role: Role::OPERATOR,
         }),
+        verbs::SHELL | verbs::EXEC | verbs::REMOTE_SHELL_POLICY => {
+            VerbClass::Normal(AccessRequirement {
+                required_caps: 0,
+                max_role: Role::OWNER,
+            })
+        }
         verbs::TELEOP => VerbClass::Normal(AccessRequirement {
             required_caps: Scope::CAP_TELEOP,
             max_role: Role::OPERATOR,
@@ -138,6 +150,16 @@ fn classify_verb(verb: &str) -> Option<VerbClass> {
             max_role: Role::VIEWER,
         }),
         crate::act_verbs::TOPIC_ECHO_ONCE => VerbClass::Normal(AccessRequirement {
+            required_caps: Scope::CAP_OBSERVE,
+            max_role: Role::VIEWER,
+        }),
+        verbs::ACQUIRE_LEASE | verbs::RENEW_LEASE | verbs::RELEASE_LEASE => {
+            VerbClass::Normal(AccessRequirement {
+                required_caps: Scope::CAP_TELEOP,
+                max_role: Role::OPERATOR,
+            })
+        }
+        verbs::LEASE_STATUS => VerbClass::Normal(AccessRequirement {
             required_caps: Scope::CAP_OBSERVE,
             max_role: Role::VIEWER,
         }),
@@ -184,6 +206,7 @@ pub enum AcceptDecision {
 #[derive(Debug)]
 pub struct PairingAuthorizer {
     shared: SharedTrust,
+    shell_policy: Option<Arc<ShellPolicy>>,
 }
 
 impl PairingAuthorizer {
@@ -199,12 +222,34 @@ impl PairingAuthorizer {
     /// Build the authorizer over an existing LIVE [`SharedTrust`] handle — the
     /// daemon path, so the accept gate reads the state the pairing verbs write.
     pub fn from_shared(shared: SharedTrust) -> Self {
-        PairingAuthorizer { shared }
+        PairingAuthorizer {
+            shared,
+            shell_policy: None,
+        }
     }
 
-    /// Authorize one `(caller, verb)`. The args-free core of the `Authorizer`
-    /// trait impl (the policy is verb-based; there is no args-based policy).
+    /// Attach the same durable policy handle used by the owner setting verb.
+    pub fn with_shell_policy(mut self, policy: Arc<ShellPolicy>) -> Self {
+        self.shell_policy = Some(policy);
+        self
+    }
+
+    /// Authorize one `(caller, verb)` against identity, scope and live policy.
     pub fn authorize_verb(&self, caller: &CallerIdentity, verb: &str) -> AuthzDecision {
+        let decision = self.authorize_identity_scope(caller, verb);
+        if matches!(decision, AuthzDecision::Allow)
+            && matches!(verb, verbs::SHELL | verbs::EXEC)
+            && !self
+                .shell_policy
+                .as_ref()
+                .is_some_and(|policy| policy.allowed())
+        {
+            return AuthzDecision::deny("remote shell is disabled by the robot policy".to_string());
+        }
+        decision
+    }
+
+    fn authorize_identity_scope(&self, caller: &CallerIdentity, verb: &str) -> AuthzDecision {
         // 1. Classify the verb. Unclassified → deny-by-default.
         let class = match classify_verb(verb) {
             Some(c) => c,
@@ -667,6 +712,28 @@ mod tests {
             Some(VerbClass::Normal(AccessRequirement {
                 required_caps: Scope::CAP_TELEOP,
                 max_role: Role::OPERATOR,
+            }))
+        );
+        // Control lease verbs.
+        for v in [
+            verbs::ACQUIRE_LEASE,
+            verbs::RENEW_LEASE,
+            verbs::RELEASE_LEASE,
+        ] {
+            assert_eq!(
+                classify_verb(v),
+                Some(VerbClass::Normal(AccessRequirement {
+                    required_caps: Scope::CAP_TELEOP,
+                    max_role: Role::OPERATOR,
+                })),
+                "{v} should be teleop-class"
+            );
+        }
+        assert_eq!(
+            classify_verb(verbs::LEASE_STATUS),
+            Some(VerbClass::Normal(AccessRequirement {
+                required_caps: Scope::CAP_OBSERVE,
+                max_role: Role::VIEWER,
             }))
         );
         // Deny-by-default for anything else.

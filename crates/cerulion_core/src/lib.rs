@@ -185,6 +185,7 @@ pub mod posix_shm;
 pub mod prelude;
 pub mod read_outcome;
 pub mod replay_feed;
+pub mod resim_slots;
 // Compiler provenance supports diagnostics and reproducible workspace defaults.
 // The stable node boundary is independent of this compiler fingerprint.
 pub mod rustc_fingerprint;
@@ -850,7 +851,23 @@ pub mod wire;
 /// Compiler-independent node table; legacy Rust boundaries require a rebuild.
 ///
 /// v33: host-side per-consumer `block` credit slots; the stable node table is unchanged.
-pub const CERULION_ABI_VERSION: u32 = 33;
+///
+/// v34: `DueShape::Pops` gains `peek: bool` inside existing tail padding so a
+/// replay read gate distinguishes recorded per-set `Sync` matcher peeks from
+/// drains; the stable node table is unchanged.
+///
+/// v35: a single-frame take (`CerulionSubscriber::try_receive_one` and its
+/// owned twin) on a graph-wired input is a recorded read (`trace_format` 13):
+/// it consults the replay read gate, stages its read record and pays the
+/// `block` credit word. `ReadOutcomeStage` gains `records_single_takes`, the
+/// rule a replay adopts from the bag's trace format,
+/// `OwnedInboundSample` gains `origin`, the writer stream key of a fed take,
+/// and `ReadOutcomeKind` gains `Taken` (9), the record a take stages.
+/// The take paths run inside a node library, so a library built against an
+/// earlier core reads the stage at stale offsets and takes without recording.
+///
+///   **OPERATOR COST: every node crate must be rebuilt against this core.**
+pub const CERULION_ABI_VERSION: u32 = 35;
 
 // Re-export commonly used types
 #[cfg(unix)]
@@ -1068,6 +1085,24 @@ fn build_env_filter(
 /// Also suppresses verbose iceoryx2 warnings (stale listener notifications).
 /// Override with: `IOX2_LOG_LEVEL=warn cargo run ...`
 pub fn init_logging(verbose: bool, quiet_default: bool) {
+    init_logging_with_colour(verbose, quiet_default, None);
+}
+
+/// [`init_logging`] for a worker process whose stderr another process passes
+/// through or records: log lines carry no colour codes unless stderr is a
+/// terminal, where the formatter's default applies (which honours `NO_COLOR`).
+pub fn init_worker_logging(verbose: bool, quiet_default: bool) {
+    use std::io::IsTerminal;
+    init_logging_with_colour(
+        verbose,
+        quiet_default,
+        (!std::io::stderr().is_terminal()).then_some(false),
+    );
+}
+
+/// [`init_logging`] with `colour`: `Some` sets whether log lines carry colour
+/// codes, `None` keeps the formatter's own default.
+fn init_logging_with_colour(verbose: bool, quiet_default: bool, colour: Option<bool>) {
     use tracing_subscriber::{fmt, prelude::*};
 
     // Suppress iceoryx2 verbose warnings about stale listeners
@@ -1085,29 +1120,35 @@ pub fn init_logging(verbose: bool, quiet_default: bool) {
     // names, breaking `topic list > file` and any downstream parsing. stdout is
     // for the command's result; stderr is for logs (standard Unix separation).
     if verbose {
+        let layer = fmt::layer()
+            .with_writer(std::io::stderr)
+            .with_target(true)
+            .with_thread_ids(true)
+            .with_file(true)
+            .with_line_number(true);
+        let layer = match colour {
+            Some(ansi) => layer.with_ansi(ansi),
+            None => layer,
+        };
         tracing_subscriber::registry()
             .with(filter)
-            .with(
-                fmt::layer()
-                    .with_writer(std::io::stderr)
-                    .with_target(true)
-                    .with_thread_ids(true)
-                    .with_file(true)
-                    .with_line_number(true),
-            )
+            .with(layer)
             .init();
     } else {
+        let layer = fmt::layer()
+            .with_writer(std::io::stderr)
+            .with_target(false)
+            .with_thread_ids(false)
+            .with_file(false)
+            .with_line_number(false)
+            .compact();
+        let layer = match colour {
+            Some(ansi) => layer.with_ansi(ansi),
+            None => layer,
+        };
         tracing_subscriber::registry()
             .with(filter)
-            .with(
-                fmt::layer()
-                    .with_writer(std::io::stderr)
-                    .with_target(false)
-                    .with_thread_ids(false)
-                    .with_file(false)
-                    .with_line_number(false)
-                    .compact(),
-            )
+            .with(layer)
             .init();
     }
 }

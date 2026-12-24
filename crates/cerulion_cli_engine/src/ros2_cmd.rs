@@ -63,6 +63,11 @@
 //! reported by `ros2` itself after the exec — verbatim forwarding means the
 //! native tool owns its argument surface.
 
+#[cfg(unix)]
+#[path = "ros2_edit.rs"]
+mod edit;
+
+use std::ffi::{OsStr, OsString};
 use std::path::{Path, PathBuf};
 
 use crate::error::{CliError, CliResult};
@@ -152,6 +157,18 @@ pub const DELIVERY_LOG_CHILD_ENV: &str = "CERULION_RMW_DELIVERY_LOG";
 /// The variable `rmw_cerulion` replays a delivery log under (a file).
 pub const REPLAY_CHILD_ENV: &str = "CERULION_RMW_REPLAY";
 
+/// The variable selecting strict verification (`verify`) or edit replay (`edit`).
+pub const REPLAY_MODE_CHILD_ENV: &str = "CERULION_RMW_REPLAY_MODE";
+/// The companion bag path staged for added subscriptions in edit replay.
+pub const REPLAY_INPUT_BAG_CHILD_ENV: &str = "CERULION_RMW_REPLAY_INPUT_BAG";
+/// The destination bag path staged for `--record-out` in edit replay.
+pub const REPLAY_RECORD_OUT_CHILD_ENV: &str = "CERULION_RMW_REPLAY_RECORD_OUT";
+const EDIT_FLAG: &str = "--edit";
+const VERIFY_FLAG: &str = "--verify";
+const INPUT_BAG_FLAG: &str = "--input-bag";
+const RECORD_OUT_FLAG: &str = "--record-out";
+const EDIT_REPORT_SUFFIX: &str = ".edit.json";
+
 /// The suffix the replaying rmw appends to the log path for its verdict.
 pub const VERDICT_SUFFIX: &str = ".verdict.json";
 
@@ -159,137 +176,353 @@ pub const VERDICT_SUFFIX: &str = ".verdict.json";
 /// [`EXIT_USAGE`]).
 const DELIVERY_FLAG_USAGE_PREFIX: &str = "delivery-log flag";
 
+#[path = "ros2_resume.rs"]
+mod resume;
+
 /// What the leading delivery flags ask for.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub enum DeliveryRequest {
     /// Record into this directory.
     Record(PathBuf),
+    /// Record into this directory with an explicit state-hook anchor interval.
+    RecordAnchors {
+        /// Output directory for per-process delivery logs.
+        dir: PathBuf,
+        /// Positive anchor capture interval in seconds.
+        every: OsString,
+    },
     /// Replay this log.
     Replay(PathBuf),
+    /// Replay this log from a mid-run target (`<ROS_SEC>` or `anchor:<N>`).
+    Resume {
+        /// Recorded delivery log path.
+        log: PathBuf,
+        /// Target ROS time in seconds or `anchor:<N>`.
+        at: OsString,
+        /// Optional pre-roll warmup duration in seconds.
+        preroll: Option<OsString>,
+    },
+    /// Replay this log in edit mode with optional companion input and output capture.
+    Edit {
+        /// Recorded delivery log path.
+        log: PathBuf,
+        /// Optional companion MCAP bag for newly added subscriptions.
+        input_bag: Option<PathBuf>,
+        /// Optional destination MCAP bag for edited outputs.
+        record_out: Option<PathBuf>,
+    },
 }
 
-/// Split the LEADING delivery flags (`--record-deliveries <DIR>`,
-/// `--replay-deliveries <LOG>`, either also as `--flag=value`) off `args`.
-/// Everything from the first other token on is returned verbatim. Pure: no
-/// filesystem or environment access.
-///
-/// Refused (usage, exit 2): a flag without a value (or with a value that
-/// starts with `-`, which is the next flag, not a path), a flag given twice,
-/// both flags, and `--replay-deliveries` on `launch`.
+/// Split leading delivery flags (`--record-deliveries`, `--replay-deliveries`,
+/// `--edit`, `--verify`, `--input-bag`, `--record-out`, `--anchor-every`,
+/// `--resume-at`, `--preroll`) off `args`, returning the remaining tokens
+/// verbatim. A resume option after the first other token is a usage error.
 pub fn split_delivery_flags(
     verb: Ros2NativeVerb,
-    args: &[String],
-) -> CliResult<(Option<DeliveryRequest>, Vec<String>)> {
-    let mut req: Option<DeliveryRequest> = None;
+    args: &[OsString],
+) -> CliResult<(Option<DeliveryRequest>, Vec<OsString>)> {
+    let mut delivery = None;
+    let mut mode = None;
+    let mut input_bag = None;
+    let mut record_out = None;
+    let mut options = resume::Options::default();
     let mut i = 0;
-    while i < args.len() {
-        let token = args[i].as_str();
-        let (flag, inline) = match token.split_once('=') {
-            Some((f, v)) => (f, Some(v)),
-            None => (token, None),
-        };
-        let record = flag == RECORD_DELIVERIES_FLAG;
-        if !record && flag != REPLAY_DELIVERIES_FLAG {
-            break;
-        }
-        let value = match inline {
-            Some(v) => v.to_string(),
-            None => {
-                i += 1;
-                args.get(i).cloned().unwrap_or_default()
-            }
-        };
-        if value.is_empty() || value.starts_with('-') {
-            return Err(CliError::Validation(format!(
-                "{DELIVERY_FLAG_USAGE_PREFIX} {flag} needs a value: {}",
-                if record {
-                    "the directory each ROS 2 process writes its delivery log into"
-                } else {
-                    "the delivery log file to replay"
-                }
-            )));
-        }
-        if req.is_some() {
-            return Err(CliError::Validation(format!(
-                "{DELIVERY_FLAG_USAGE_PREFIX}s: {RECORD_DELIVERIES_FLAG} and \
-                {REPLAY_DELIVERIES_FLAG} take one value each and exclude each other: a process \
-                either records its deliveries or replays a log"
-            )));
-        }
-        if !record && verb == Ros2NativeVerb::Launch {
-            return Err(CliError::Validation(format!(
-                "{DELIVERY_FLAG_USAGE_PREFIX} {REPLAY_DELIVERIES_FLAG} replays ONE process and \
-                `ros2 launch` starts several: replay each recorded process on its own with \
-                `cerulion ros2 run {REPLAY_DELIVERIES_FLAG} <its .rdl.mcap> <pkg> <exe> ...`"
-            )));
-        }
-        let path = PathBuf::from(value);
-        req = Some(if record {
-            DeliveryRequest::Record(path)
-        } else {
-            DeliveryRequest::Replay(path)
-        });
+    while let Some((flag, inline)) = args.get(i).and_then(|arg| delivery_flag_token(arg)) {
         i += 1;
+        if matches!(flag, EDIT_FLAG | VERIFY_FLAG) {
+            if inline.is_some() {
+                return Err(delivery_usage(format!("{flag} does not take a value")));
+            }
+            if mode.replace(flag).is_some() {
+                return Err(delivery_usage(
+                    "--edit and --verify are mutually exclusive and each may be given only once",
+                ));
+            }
+            continue;
+        }
+        let raw_value = match inline {
+            Some(v) => v,
+            None => match args.get(i) {
+                Some(v) => {
+                    i += 1;
+                    v.clone()
+                }
+                None => OsString::new(),
+            },
+        };
+        if matches!(flag, resume::ANCHOR | resume::AT | resume::PREROLL) {
+            options.set(verb, flag, raw_value)?;
+            continue;
+        }
+        if raw_value.is_empty() || raw_value.as_encoded_bytes().starts_with(b"-") {
+            return Err(delivery_usage(format!("{flag} needs a value")));
+        }
+        let path = PathBuf::from(raw_value);
+        match flag {
+            INPUT_BAG_FLAG | RECORD_OUT_FLAG => {
+                let value = if flag == INPUT_BAG_FLAG {
+                    &mut input_bag
+                } else {
+                    &mut record_out
+                };
+                if value.replace(path).is_some() {
+                    return Err(delivery_usage(format!("{flag} may be given only once")));
+                }
+            }
+            _ => {
+                if delivery.is_some() {
+                    return Err(delivery_usage(format!("{RECORD_DELIVERIES_FLAG} and {REPLAY_DELIVERIES_FLAG} take one value each and exclude each other")));
+                }
+                delivery = Some(if flag == RECORD_DELIVERIES_FLAG {
+                    DeliveryRequest::Record(path)
+                } else {
+                    DeliveryRequest::Replay(path)
+                });
+            }
+        }
     }
-    Ok((req, args[i..].to_vec()))
+    let replay = matches!(delivery, Some(DeliveryRequest::Replay(_)));
+    if (mode.is_some() || replay || input_bag.is_some() || record_out.is_some())
+        && verb == Ros2NativeVerb::Launch
+    {
+        return Err(replay_requires_run());
+    }
+    if mode.is_some() && !replay {
+        return Err(delivery_usage(
+            "--edit and --verify require --replay-deliveries",
+        ));
+    }
+    let delivery = if mode == Some(EDIT_FLAG) {
+        let Some(DeliveryRequest::Replay(log)) = delivery else {
+            unreachable!("edit requires replay");
+        };
+        Some(DeliveryRequest::Edit {
+            log,
+            input_bag,
+            record_out,
+        })
+    } else {
+        if input_bag.is_some() || record_out.is_some() {
+            return Err(delivery_usage(
+                "--input-bag and --record-out require --edit",
+            ));
+        }
+        delivery
+    };
+    Ok((options.bind(delivery, &args[i..])?, args[i..].to_vec()))
 }
 
-/// The child env pair a delivery request stages, with its path made absolute
-/// (the node's working directory is `ros2`'s choice, not ours). Refuses a
-/// replay log that is not a file, and an ambient value of the OTHER variable
-/// (the rmw would refuse both set; the launcher says so before anything
-/// starts).
-pub fn delivery_child_env(req: &DeliveryRequest) -> CliResult<(String, String)> {
-    let absolute = |p: &Path| -> CliResult<PathBuf> {
-        std::path::absolute(p).map_err(|e| {
-            CliError::Validation(format!(
-                "{DELIVERY_FLAG_USAGE_PREFIX}: cannot resolve `{}`: {e}",
-                p.display()
-            ))
-        })
+fn delivery_usage(reason: impl std::fmt::Display) -> CliError {
+    CliError::Validation(format!("{DELIVERY_FLAG_USAGE_PREFIX}: {reason}"))
+}
+
+fn replay_requires_run() -> CliError {
+    delivery_usage(format!("{REPLAY_DELIVERIES_FLAG} replays ONE process and `ros2 launch` starts several; use `cerulion ros2 run {REPLAY_DELIVERIES_FLAG} <LOG> <pkg> <exe>`"))
+}
+
+/// The delivery flag `token` spells, with its inline `=value` when it has one,
+/// or `None` for any other token. Matched on bytes, so an inline value that is
+/// not UTF-8 is still split off whole.
+fn delivery_flag_token(token: &OsStr) -> Option<(&'static str, Option<OsString>)> {
+    let bytes = token.as_encoded_bytes();
+    [
+        RECORD_DELIVERIES_FLAG,
+        REPLAY_DELIVERIES_FLAG,
+        EDIT_FLAG,
+        VERIFY_FLAG,
+        INPUT_BAG_FLAG,
+        RECORD_OUT_FLAG,
+        resume::ANCHOR,
+        resume::AT,
+        resume::PREROLL,
+    ]
+    .into_iter()
+    .find_map(
+        |flag| match bytes.strip_prefix(flag.as_bytes())?.split_first() {
+            None => Some((flag, None)),
+            Some((b'=', value)) => Some((flag, Some(os_string_from_bytes(value)))),
+            Some(_) => None,
+        },
+    )
+}
+
+/// The bytes after a delivery flag's `=`, as the argument held them.
+#[cfg(unix)]
+fn os_string_from_bytes(bytes: &[u8]) -> OsString {
+    use std::os::unix::ffi::OsStrExt as _;
+    OsStr::from_bytes(bytes).to_os_string()
+}
+
+/// Non-Unix stub: `cerulion ros2` runs on Unix only (see [`exec_ros2`]), so
+/// this only has to stay total; bytes that are not UTF-8 are replaced.
+#[cfg(not(unix))]
+fn os_string_from_bytes(bytes: &[u8]) -> OsString {
+    String::from_utf8_lossy(bytes).into_owned().into()
+}
+
+fn delivery_absolute(path: &Path) -> CliResult<PathBuf> {
+    std::path::absolute(path)
+        .map_err(|e| delivery_usage(format!("cannot resolve `{}`: {e}", path.display())))
+}
+
+fn delivery_ambient(key: &str) -> Option<OsString> {
+    std::env::var_os(key).filter(|v| !v.is_empty())
+}
+
+fn validate_replay_ambient_path(key: &str, want: Option<&Path>) -> CliResult<()> {
+    let Some(value) = delivery_ambient(key) else {
+        return Ok(());
     };
-    let ambient = |var: &str| std::env::var_os(var).filter(|v| !v.is_empty());
-    match req {
-        DeliveryRequest::Record(dir) => {
-            if let Some(v) = ambient(REPLAY_CHILD_ENV) {
-                return Err(CliError::Validation(format!(
-                    "{DELIVERY_FLAG_USAGE_PREFIX} {RECORD_DELIVERIES_FLAG}: \
-                    {REPLAY_CHILD_ENV}={} is set in the environment, and a process cannot \
-                    record and replay at once; unset it",
-                    v.to_string_lossy()
-                )));
-            }
-            Ok((
-                DELIVERY_LOG_CHILD_ENV.to_string(),
-                absolute(dir)?.display().to_string(),
-            ))
-        }
-        DeliveryRequest::Replay(log) => {
-            if let Some(v) = ambient(DELIVERY_LOG_CHILD_ENV) {
-                return Err(CliError::Validation(format!(
-                    "{DELIVERY_FLAG_USAGE_PREFIX} {REPLAY_DELIVERIES_FLAG}: \
-                    {DELIVERY_LOG_CHILD_ENV}={} is set in the environment, and a process \
-                    cannot record and replay at once; unset it",
-                    v.to_string_lossy()
-                )));
-            }
-            let log = absolute(log)?;
-            if !log.is_file() {
-                return Err(CliError::Validation(format!(
-                    "{DELIVERY_FLAG_USAGE_PREFIX} {REPLAY_DELIVERIES_FLAG}: `{}` is not a file \
-                    (a delivery log is the `<exe>-<pid>.rdl.mcap` a {RECORD_DELIVERIES_FLAG} \
-                    run wrote)",
-                    log.display()
-                )));
-            }
-            Ok((REPLAY_CHILD_ENV.to_string(), log.display().to_string()))
+    let actual = delivery_absolute(Path::new(&value))?;
+    if let Some(want) = want {
+        let want = delivery_absolute(want)?;
+        if actual == want
+            || actual
+                .canonicalize()
+                .ok()
+                .zip(want.canonicalize().ok())
+                .is_some_and(|(a, b)| a == b)
+        {
+            return Ok(());
         }
     }
+    Err(delivery_usage(format!(
+        "{key} conflicts with the requested replay; unset it"
+    )))
+}
+
+pub fn delivery_child_env(req: &DeliveryRequest) -> CliResult<(String, OsString)> {
+    let mode = delivery_ambient(REPLAY_MODE_CHILD_ENV);
+    let (log, expected_mode, input_bag, record_out) = match req {
+        DeliveryRequest::Record(dir) | DeliveryRequest::RecordAnchors { dir, .. } => {
+            for key in [
+                REPLAY_CHILD_ENV,
+                REPLAY_MODE_CHILD_ENV,
+                REPLAY_INPUT_BAG_CHILD_ENV,
+                REPLAY_RECORD_OUT_CHILD_ENV,
+                "CERULION_RMW_RESUME_AT",
+                "CERULION_RMW_RESUME_PREROLL",
+            ] {
+                if delivery_ambient(key).is_some() {
+                    return Err(delivery_usage(format!(
+                        "{key} is set; recording and replay exclude each other"
+                    )));
+                }
+            }
+            return Ok((
+                DELIVERY_LOG_CHILD_ENV.into(),
+                delivery_absolute(dir)?.into_os_string(),
+            ));
+        }
+        DeliveryRequest::Replay(log) => (log, "verify", None, None),
+        DeliveryRequest::Resume { log, .. } => (log, "verify", None, None),
+        DeliveryRequest::Edit {
+            log,
+            input_bag,
+            record_out,
+        } => (log, "edit", input_bag.as_deref(), record_out.as_deref()),
+    };
+    if delivery_ambient(DELIVERY_LOG_CHILD_ENV).is_some() {
+        return Err(delivery_usage(format!(
+            "{DELIVERY_LOG_CHILD_ENV} is set; recording and replay exclude each other"
+        )));
+    }
+    if matches!(
+        req,
+        DeliveryRequest::Replay(_) | DeliveryRequest::Edit { .. }
+    ) {
+        for key in ["CERULION_RMW_RESUME_AT", "CERULION_RMW_RESUME_PREROLL"] {
+            if let Some(v) = delivery_ambient(key) {
+                return Err(delivery_usage(format!(
+                    "{key}={} conflicts with {expected_mode} replay; unset it or pass --resume-at",
+                    v.to_string_lossy()
+                )));
+            }
+        }
+    }
+    if mode.as_deref().is_some_and(|v| v != expected_mode) {
+        return Err(delivery_usage(format!(
+            "{REPLAY_MODE_CHILD_ENV} conflicts with {expected_mode} replay; unset it"
+        )));
+    }
+    validate_replay_ambient_path(REPLAY_CHILD_ENV, Some(log))?;
+    validate_replay_ambient_path(REPLAY_INPUT_BAG_CHILD_ENV, input_bag)?;
+    validate_replay_ambient_path(REPLAY_RECORD_OUT_CHILD_ENV, record_out)?;
+    let log = delivery_absolute(log)?;
+    if !log.is_file() {
+        return Err(delivery_usage(format!("{REPLAY_DELIVERIES_FLAG}: `{}` is not a file (use the `<exe>-<pid>.rdl.mcap` written by {RECORD_DELIVERIES_FLAG})", log.display())));
+    }
+    Ok((REPLAY_CHILD_ENV.into(), log.into_os_string()))
+}
+
+fn delivery_environment(
+    verb: Ros2NativeVerb,
+    req: Option<DeliveryRequest>,
+) -> CliResult<Vec<(String, OsString)>> {
+    let req = if let Some(req) = req {
+        req
+    } else {
+        let Some(log) = delivery_ambient(REPLAY_CHILD_ENV).map(PathBuf::from) else {
+            for key in [
+                REPLAY_MODE_CHILD_ENV,
+                REPLAY_INPUT_BAG_CHILD_ENV,
+                REPLAY_RECORD_OUT_CHILD_ENV,
+            ] {
+                if delivery_ambient(key).is_some() {
+                    return Err(delivery_usage(format!("{key} requires {REPLAY_CHILD_ENV}")));
+                }
+            }
+            return Ok(Vec::new());
+        };
+        match delivery_ambient(REPLAY_MODE_CHILD_ENV).as_deref() {
+            Some(v) if v == "edit" => DeliveryRequest::Edit {
+                log,
+                input_bag: delivery_ambient(REPLAY_INPUT_BAG_CHILD_ENV).map(PathBuf::from),
+                record_out: delivery_ambient(REPLAY_RECORD_OUT_CHILD_ENV).map(PathBuf::from),
+            },
+            _ => match delivery_ambient("CERULION_RMW_RESUME_AT") {
+                Some(at) => DeliveryRequest::Resume {
+                    log,
+                    at,
+                    preroll: delivery_ambient("CERULION_RMW_RESUME_PREROLL"),
+                },
+                None => DeliveryRequest::Replay(log),
+            },
+        }
+    };
+    if verb == Ros2NativeVerb::Launch && !matches!(req, DeliveryRequest::Record(_)) {
+        return Err(replay_requires_run());
+    }
+    let mut env = vec![delivery_child_env(&req)?];
+    match req {
+        DeliveryRequest::Edit {
+            input_bag,
+            record_out,
+            ..
+        } => {
+            env.push((REPLAY_MODE_CHILD_ENV.into(), "edit".into()));
+            for (key, path) in [
+                (REPLAY_INPUT_BAG_CHILD_ENV, input_bag),
+                (REPLAY_RECORD_OUT_CHILD_ENV, record_out),
+            ] {
+                if let Some(path) = path {
+                    env.push((key.into(), delivery_absolute(&path)?.into_os_string()));
+                }
+            }
+        }
+        other => resume::stage(other, &mut env),
+    }
+    Ok(env)
 }
 
 /// One line for the operator about a staged record or replay, or `None`.
 pub fn delivery_notice(plan: &Ros2Plan) -> Option<String> {
-    let value = |k: &str| plan.env.iter().find(|(key, _)| key == k).map(|(_, v)| v);
+    let value = |k: &str| {
+        plan.env
+            .iter()
+            .find(|(key, _)| key == k)
+            .map(|(_, v)| Path::new(v).display())
+    };
     if let Some(dir) = value(DELIVERY_LOG_CHILD_ENV) {
         return Some(format!(
             "cerulion: recording the deliveries of every ROS 2 process into {dir} (one \
@@ -297,8 +530,20 @@ pub fn delivery_notice(plan: &Ros2Plan) -> Option<String> {
         ));
     }
     value(REPLAY_CHILD_ENV).map(|log| {
-        format!("cerulion: replaying {log}; the verdict is written to {log}{VERDICT_SUFFIX}")
+        if is_edit_plan(plan) {
+            format!(
+                "cerulion: editing {log}; the edit report is written to {log}{EDIT_REPORT_SUFFIX}"
+            )
+        } else {
+            format!("cerulion: replaying {log}; the verdict is written to {log}{VERDICT_SUFFIX}")
+        }
     })
+}
+
+fn is_edit_plan(plan: &Ros2Plan) -> bool {
+    plan.env
+        .iter()
+        .any(|(key, value)| key == REPLAY_MODE_CHILD_ENV && value == "edit")
 }
 
 /// Preload control for the ros2 child:
@@ -1248,10 +1493,12 @@ pub struct Ros2Plan {
     /// The program to exec (always `"ros2"` in production; tests point it at
     /// a fixture script to prove env staging + exit-code transparency).
     pub program: String,
-    /// The native verb token followed by the forwarded args, verbatim.
-    pub args: Vec<String>,
-    /// Env pairs to overlay onto the child environment.
-    pub env: Vec<(String, String)>,
+    /// The native verb token followed by the forwarded args, verbatim: an
+    /// argument that is not valid UTF-8 keeps its bytes.
+    pub args: Vec<OsString>,
+    /// Env pairs to overlay onto the child environment. A value is an
+    /// `OsString` because a delivery-log path keeps its bytes as given.
+    pub env: Vec<(String, OsString)>,
     /// TOCTOU guard: every file the launcher
     /// inspected and then names to the child, with the identity it had
     /// when inspected. The launcher validates by READING these paths and
@@ -1426,14 +1673,16 @@ pub fn stage_ament_prefix_under(state_dir: &Path, lib_dir: &Path) -> CliResult<P
 /// failure rather than the refusal — a genuinely prior fact, with no
 /// filesystem left behind either way.
 #[cfg(unix)]
-pub fn plan_ros2_passthrough(verb: Ros2NativeVerb, args: &[String]) -> CliResult<Ros2Plan> {
+pub fn plan_ros2_passthrough(verb: Ros2NativeVerb, args: &[OsString]) -> CliResult<Ros2Plan> {
+    let (delivery, rest) = split_delivery_flags(verb, args)?;
     let lib_dir = resolve_lib_dir()?;
-    // The delivery flags lead; the adopt-take refusal is decided on what
-    // follows them, still before anything is staged.
-    let (_, rest) = split_delivery_flags(verb, args)?;
     refuse_adopt_take_if_requested(&rest, &lib_dir)?;
+    let env = delivery_environment(verb, delivery)?;
     let ament_prefix = stage_ament_prefix(&lib_dir)?;
-    build_ros2_passthrough_plan(verb, args, &lib_dir, &ament_prefix)
+    let mut plan =
+        build_plan_with_adopt_gate(verb, &rest, &lib_dir, &ament_prefix, HostAbi::current())?;
+    plan.env.extend(env);
+    Ok(plan)
 }
 
 /// The launcher-refusal rule, decidable with nothing staged: `Err` iff `args`
@@ -1443,7 +1692,7 @@ pub fn plan_ros2_passthrough(verb: Ros2NativeVerb, args: &[String]) -> CliResult
 /// and what the engine's arms drive) while production can answer earlier.
 /// Both render the IDENTICAL message: the prefix path comes from
 /// [`ament_prefix_path`], which is what the staging would have produced.
-pub fn refuse_adopt_take_if_requested(args: &[String], lib_dir: &Path) -> CliResult<()> {
+pub fn refuse_adopt_take_if_requested(args: &[OsString], lib_dir: &Path) -> CliResult<()> {
     if split_adopt_take_flag(args).0 {
         let prefix = ament_prefix_path(lib_dir);
         return Err(refuse_adopt_take_under_the_ros2_cli(
@@ -1462,7 +1711,7 @@ pub fn refuse_adopt_take_if_requested(args: &[String], lib_dir: &Path) -> CliRes
 /// [`ROS2_PRELOAD_ENV`]'s contract.
 pub fn build_ros2_passthrough_plan(
     verb: Ros2NativeVerb,
-    args: &[String],
+    args: &[OsString],
     lib_dir: &Path,
     ament_prefix: &Path,
 ) -> CliResult<Ros2Plan> {
@@ -1485,7 +1734,7 @@ pub fn build_ros2_passthrough_plan(
 /// scheme will re-enable.
 pub fn build_ros2_passthrough_plan_for_host(
     verb: Ros2NativeVerb,
-    args: &[String],
+    args: &[OsString],
     lib_dir: &Path,
     ament_prefix: &Path,
     host: HostAbi,
@@ -1499,7 +1748,7 @@ pub fn build_ros2_passthrough_plan_for_host(
             Some(ament_prefix),
         ));
     }
-    let delivery_env = delivery.as_ref().map(delivery_child_env).transpose()?;
+    let delivery_env = delivery_environment(verb, delivery)?;
     let mut plan = build_plan_with_adopt_gate(verb, &args, lib_dir, ament_prefix, host)?;
     plan.env.extend(delivery_env);
     Ok(plan)
@@ -1518,7 +1767,7 @@ pub fn build_ros2_passthrough_plan_for_host(
 #[cfg(feature = "test-seams")]
 pub fn build_ros2_passthrough_plan_skipping_the_two_hop_refusal_for_test(
     verb: Ros2NativeVerb,
-    args: &[String],
+    args: &[OsString],
     lib_dir: &Path,
     ament_prefix: &Path,
     host: HostAbi,
@@ -1740,7 +1989,7 @@ fn refuse_adopt_take_under_the_ros2_cli(lib_dir: &Path, ament_prefix: Option<&Pa
 /// `build_ros2_passthrough_plan_skipping_the_two_hop_refusal_for_test`.
 fn build_plan_with_adopt_gate(
     verb: Ros2NativeVerb,
-    args: &[String],
+    args: &[OsString],
     lib_dir: &Path,
     ament_prefix: &Path,
     host: HostAbi,
@@ -2004,8 +2253,8 @@ fn build_plan_with_adopt_gate(
         env.push((ADOPT_TAKE_CHILD_ENV.to_string(), "1".to_string()));
     }
     let mut full_args = Vec::with_capacity(1 + forwarded.len());
-    full_args.push(verb.as_str().to_string());
-    full_args.extend(forwarded.iter().cloned());
+    full_args.push(OsString::from(verb.as_str()));
+    full_args.extend(forwarded);
     // TOCTOU guard: record what every file the
     // launcher validated resolved to, so `exec_ros2` can refuse if it is
     // no longer the same object. The sweep covers every path handed to
@@ -2059,7 +2308,7 @@ fn build_plan_with_adopt_gate(
     Ok(Ros2Plan {
         program: "ros2".to_string(),
         args: full_args,
-        env,
+        env: env.into_iter().map(|(k, v)| (k, v.into())).collect(),
         inspected,
     })
 }
@@ -2465,11 +2714,8 @@ fn verify_inspected(plan: &Ros2Plan) -> Result<(), CliError> {
 /// preserving the pass-through guarantee (a later `--adopt-take` belongs to
 /// ros2's argument surface and ros2 rejects it loudly, never silently).
 /// Repeats are idempotent.
-pub fn split_adopt_take_flag(args: &[String]) -> (bool, Vec<String>) {
-    let leading = args
-        .iter()
-        .take_while(|a| a.as_str() == ADOPT_TAKE_FLAG)
-        .count();
+pub fn split_adopt_take_flag(args: &[OsString]) -> (bool, Vec<OsString>) {
+    let leading = args.iter().take_while(|a| *a == ADOPT_TAKE_FLAG).count();
     (leading > 0, args[leading..].to_vec())
 }
 
@@ -2661,31 +2907,13 @@ pub fn stage_base_child_env(
             env.push(("LD_PRELOAD".to_string(), composed));
         }
     }
+    crate::ros2_loan_check::warn_if_loaned_messages_unsafe(&env);
     Ok(env)
 }
 
-/// `exec()` the plan — replaces the `cerulion` process image with the real
-/// `ros2`, so stdin/stdout/stderr stream untouched and signals + exit code
-/// propagate through the kernel with ZERO relay code. Returns ONLY on
-/// failure (`ErrorKind::NotFound` = "ros2 not on PATH", classified by the
-/// caller via [`classify`] → [`EXIT_ROS2_NOT_FOUND`]).
-///
-/// Deliberately installs NO signal handler: after `exec()` the real `ros2`
-/// owns the process group and SIGINT — a handler installed here would be both
-/// discarded by `exec()` and a transparency violation.
 #[cfg(unix)]
-pub fn exec_ros2(plan: &Ros2Plan) -> CliError {
-    use std::os::unix::process::CommandExt;
-    // TOCTOU guard: the last thing before the
-    // image is replaced. See `Ros2Plan::inspected` for what this does and
-    // does not close.
-    if let Err(e) = verify_inspected(plan) {
-        return e;
-    }
-    // The child must inherit the descriptors
-    // whose paths it is being handed, so their close-on-exec bit comes
-    // off — last, after verification, and only for entries the launcher
-    // itself opened and validated.
+fn prepare_ros2_command(plan: &Ros2Plan) -> CliResult<std::process::Command> {
+    verify_inspected(plan)?;
     for file in &plan.inspected {
         let Some(handle) = &file.fd else {
             continue;
@@ -2694,14 +2922,14 @@ pub fn exec_ros2(plan: &Ros2Plan) -> CliError {
         // SAFETY: `fd` is owned by `handle`, which outlives this call.
         let flags = unsafe { libc::fcntl(fd, libc::F_GETFD) };
         if flags < 0 || unsafe { libc::fcntl(fd, libc::F_SETFD, flags & !libc::FD_CLOEXEC) } < 0 {
-            return CliError::Validation(format!(
+            return Err(CliError::Validation(format!(
                 "{PRELOAD_CHANGED_PREFIX}: the validated hook's descriptor could not be kept \
                  open across exec ({}) — the child would then resolve `{}` by name, which is \
                  the substitution window this launcher closes; re-run, or drop \
                  {ADOPT_TAKE_FLAG} to run on the copy path",
                 std::io::Error::last_os_error(),
                 file.path.display()
-            ));
+            )));
         }
     }
     let mut cmd = std::process::Command::new(&plan.program);
@@ -2709,6 +2937,47 @@ pub fn exec_ros2(plan: &Ros2Plan) -> CliError {
     for (key, value) in &plan.env {
         cmd.env(key, value);
     }
+    Ok(cmd)
+}
+
+/// Execute a staged ROS 2 plan. Edit-mode replay supervises the child in its own
+/// process group and returns its exit code; all other plans replace the current
+/// process via `exec()` and return only on failure.
+#[cfg(unix)]
+pub fn run_ros2(plan: &Ros2Plan) -> CliResult<u8> {
+    use std::os::unix::process::CommandExt;
+
+    let mut cmd = prepare_ros2_command(plan)?;
+    if is_edit_plan(plan) {
+        let watch_status = plan.env.iter().any(|(key, _)| key == REPLAY_CHILD_ENV);
+        let code = edit::supervise(cmd, watch_status)?;
+        return Ok(code.clamp(0, 255) as u8);
+    }
+    Err(cmd.exec().into())
+}
+
+/// Non-Unix stub: the verb depends on the Unix dynamic loader and `exec()` semantics.
+#[cfg(not(unix))]
+pub fn run_ros2(_plan: &Ros2Plan) -> CliResult<u8> {
+    Err(exec_ros2(_plan))
+}
+
+/// `exec()` the plan: replaces the `cerulion` process image with the real
+/// `ros2`, so stdin/stdout/stderr stream untouched and signals + exit code
+/// propagate through the kernel with ZERO relay code. Returns ONLY on
+/// failure (`ErrorKind::NotFound` = "ros2 not on PATH", classified by the
+/// caller via [`classify`] → [`EXIT_ROS2_NOT_FOUND`]).
+///
+/// Deliberately installs NO signal handler: after `exec()` the real `ros2`
+/// owns the process group and SIGINT, so a handler installed here would be both
+/// discarded by `exec()` and a transparency violation.
+#[cfg(unix)]
+pub fn exec_ros2(plan: &Ros2Plan) -> CliError {
+    use std::os::unix::process::CommandExt;
+    let mut cmd = match prepare_ros2_command(plan) {
+        Ok(cmd) => cmd,
+        Err(e) => return e,
+    };
     cmd.exec().into()
 }
 

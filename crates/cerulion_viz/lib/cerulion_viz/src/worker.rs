@@ -38,7 +38,8 @@
 //! contract: first drop of a regime `warn!`, repeats `debug!` with a running
 //! count, recovery `info!` when the queue drains again). The worker owns the
 //! `RecordingStream`, the [`FrameWalker`], and the [`SinkState`] and runs the
-//! EXACT existing dispatch ([`dispatch_or_stage`] / [`dispatch_frame`] +
+//! EXACT existing dispatch ([`dispatch_or_stage_with_viz_walker`] /
+//! [`dispatch_frame_with_viz_walker`] +
 //! statics + blueprint) — the schema→archetype code is unchanged, only
 //! RELOCATED off the tick thread.
 //!
@@ -87,7 +88,10 @@ use rerun::RecordingStream;
 use crate::blueprint::{apply_runtime_blueprint, send_blueprint_once, BlueprintPlan};
 use crate::pointcloud::{FieldsLogAction, FieldsWarnLatch};
 use crate::representation::Representation;
-use crate::sink::{dispatch_frame, dispatch_or_stage, RenderProof, SinkState};
+use crate::schema_registry::{Recipe3Table, VizWalker};
+use crate::sink::{
+    dispatch_frame_with_viz_walker, dispatch_or_stage_with_viz_walker, RenderProof, SinkState,
+};
 use crate::tf::log_viz_statics_once;
 
 /// Bounded viz-batch queue depth (per-pass batches). A pass runs per producer
@@ -296,6 +300,35 @@ impl VizControl {
     pub fn close(&self) {
         *self.tx.lock().unwrap() = None;
     }
+
+    /// Test-only: park the worker until the returned guard drops, so a test can
+    /// fill the bounded queue deterministically. Returns once the worker confirms
+    /// it is parked. Blocking sends, so a full queue delays but never drops it.
+    #[cfg(any(test, feature = "test-helpers"))]
+    pub fn park_worker_for_test(&self) -> BlockGuard {
+        let tx = self.tx.lock().unwrap().clone().expect("worker alive");
+        let (reached_tx, reached_rx) = sync_channel::<()>(1);
+        let (release_tx, release_rx) = sync_channel::<()>(0);
+        tx.send(VizMsg::Block {
+            reached: reached_tx,
+            release: release_rx,
+        })
+        .expect("send block");
+        reached_rx.recv().expect("worker parks");
+        BlockGuard {
+            release: Some(release_tx),
+        }
+    }
+
+    /// Test-only: queue one message the worker discards, to fill its queue.
+    /// Returns false when the queue is full.
+    #[cfg(any(test, feature = "test-helpers"))]
+    pub fn try_enqueue_noop_for_test(&self) -> bool {
+        let Some(tx) = self.tx.lock().unwrap().clone() else {
+            return false;
+        };
+        tx.try_send(VizMsg::NoopForTest).is_ok()
+    }
 }
 
 /// One poll tick's worth of viz work: the raw wire frames drained from each
@@ -340,6 +373,8 @@ enum VizMsg {
     /// the new walker and frames before it against the old — deterministic. The
     /// `FrameWalker` is two `BTreeMap`s and a `Box` (~56 bytes), so the enum stays small.
     SwapWalker(FrameWalker),
+    /// Atomically replace the worker's [`VizWalker`] (recipe 4 + recipe 3 table).
+    SwapVizWalker(Box<VizWalker>),
     /// Runtime layout: apply a client-driven blueprint (the
     /// `set_blueprint` verb). Handled ON the worker — the ONE thread that owns
     /// the `RecordingStream` and is allowed to block on it — by
@@ -364,7 +399,9 @@ enum VizMsg {
     /// `release`) so a unit test can deterministically fill the bounded queue
     /// and pin the drop accounting — faithfully reproducing "the worker is
     /// stuck in `rec.log` and not draining", without a real wedged sink.
-    #[cfg(test)]
+    #[cfg(any(test, feature = "test-helpers"))]
+    NoopForTest,
+    #[cfg(any(test, feature = "test-helpers"))]
     Block {
         reached: SyncSender<()>,
         release: Receiver<()>,
@@ -617,11 +654,42 @@ impl VizLogWorker {
         )
     }
 
+    /// Spawn the worker with a [`VizWalker`] (recipe 4 + viewer-local recipe 3 table).
+    pub fn spawn_with_viz_walker(
+        rec: RecordingStream,
+        walker: VizWalker,
+        state: SinkState,
+    ) -> std::io::Result<Self> {
+        Self::spawn_viz_with_hooks(
+            rec,
+            walker,
+            state,
+            ReconnectHooks::production(),
+            PROBE_INTERVAL,
+        )
+    }
+
     /// Spawn with injected reconnect hooks + probe interval (test seam; also the
     /// single implementation [`Self::spawn`] delegates to).
     pub fn spawn_with_hooks(
         rec: RecordingStream,
         walker: FrameWalker,
+        state: SinkState,
+        hooks: ReconnectHooks,
+        probe_interval: Duration,
+    ) -> std::io::Result<Self> {
+        Self::spawn_viz_with_hooks(
+            rec,
+            VizWalker::with_recipe3_table(walker, Recipe3Table::default()),
+            state,
+            hooks,
+            probe_interval,
+        )
+    }
+
+    fn spawn_viz_with_hooks(
+        rec: RecordingStream,
+        walker: VizWalker,
         state: SinkState,
         hooks: ReconnectHooks,
         probe_interval: Duration,
@@ -850,6 +918,59 @@ impl VizLogWorker {
         }
     }
 
+    /// Blocking [`VizWalker`] swap (recipe 4 + recipe 3 table).
+    pub fn swap_viz_walker(&self, walker: VizWalker) {
+        let Some(tx) = self.tx.as_ref() else {
+            return;
+        };
+        let _ = tx.send(VizMsg::SwapVizWalker(Box::new(walker)));
+    }
+
+    /// Non-blocking [`VizWalker`] swap for the daemon poll thread.
+    pub fn try_swap_viz_walker(&self, walker: VizWalker) -> Option<VizWalker> {
+        let tx = self.tx.as_ref()?;
+        match tx.try_send(VizMsg::SwapVizWalker(Box::new(walker))) {
+            Ok(()) => None,
+            Err(TrySendError::Full(VizMsg::SwapVizWalker(w))) => Some(*w),
+            Err(TrySendError::Full(_)) => None,
+            Err(TrySendError::Disconnected(_)) => None,
+        }
+    }
+
+    /// Count one batch of viz frames that the poll loop dropped on purpose,
+    /// without offering it to the worker, through the same counters and
+    /// loud-once warning as a batch the full queue refused. An empty batch
+    /// counts nothing.
+    pub fn count_dropped_tick(&mut self, batch: &[InputFrames]) {
+        let dropped: u64 = batch.iter().map(InputFrames::frame_count).sum();
+        if dropped == 0 {
+            return;
+        }
+        self.counters
+            .dropped_batches
+            .fetch_add(1, Ordering::Relaxed);
+        let total = self
+            .counters
+            .dropped_frames
+            .fetch_add(dropped, Ordering::Relaxed)
+            + dropped;
+        match self.drop_latch.on_inferred() {
+            FieldsLogAction::WarnFirst => tracing::warn!(
+                dropped_frames = dropped,
+                total_dropped_frames = total,
+                "cerulion_viz: viz consumer/viewer not draining - DROPPING viz frames to keep \
+                 the sink ticking (the viz plane never blocks the sink; repeats log at \
+                 debug until the queue drains)"
+            ),
+            FieldsLogAction::DebugSuppressed { suppressed } => tracing::debug!(
+                suppressed,
+                dropped_frames = dropped,
+                total_dropped_frames = total,
+                "cerulion_viz: viz frames still dropping (viewer wedged; warn suppressed)"
+            ),
+        }
+    }
+
     /// The running total of viz frames dropped because the viewer wedged
     /// (Principle #3 queryability; surfaced at the owner's teardown).
     pub fn dropped_frames(&self) -> u64 {
@@ -925,12 +1046,12 @@ impl VizLogWorker {
 
 /// RAII guard that keeps the worker parked (test-only); dropping it releases the
 /// worker via a rendezvous send.
-#[cfg(test)]
-struct BlockGuard {
+#[cfg(any(test, feature = "test-helpers"))]
+pub struct BlockGuard {
     release: Option<SyncSender<()>>,
 }
 
-#[cfg(test)]
+#[cfg(any(test, feature = "test-helpers"))]
 impl Drop for BlockGuard {
     fn drop(&mut self) {
         if let Some(release) = self.release.take() {
@@ -977,7 +1098,7 @@ fn run(
     rec: RecordingStream,
     // Mutable so a `SwapWalker` message can replace it in place
     // between batches (the daemon reseeds it with a remote schema).
-    mut walker: FrameWalker,
+    mut walker: VizWalker,
     mut state: SinkState,
     rx: Receiver<VizMsg>,
     counters: Arc<VizWorkerCounters>,
@@ -1141,7 +1262,14 @@ fn run(
                 continue;
             }
             Some(VizMsg::SwapWalker(new_walker)) => {
-                walker = new_walker;
+                walker = VizWalker::with_recipe3_table(new_walker, Recipe3Table::default());
+                state.invalidate_schema_memos();
+                tracing::debug!("cerulion_viz: viz walker swapped (new schema set installed)");
+                None
+            }
+            Some(VizMsg::SwapVizWalker(new_walker)) => {
+                walker = *new_walker;
+                state.invalidate_schema_memos();
                 tracing::debug!("cerulion_viz: viz walker swapped (new schema set installed)");
                 None
             }
@@ -1225,7 +1353,7 @@ fn run(
 #[allow(clippy::too_many_arguments)]
 fn handle_message(
     rec: &RecordingStream,
-    walker: &FrameWalker,
+    walker: &VizWalker,
     state: &mut SinkState,
     hooks: &ReconnectHooks,
     counters: &VizWorkerCounters,
@@ -1295,7 +1423,7 @@ fn handle_message(
             handled.barrier_ack = Some(ack);
         }
         Some(VizMsg::InstallModel { .. }) => unreachable!("InstallModel is handled in run()"),
-        Some(VizMsg::SwapWalker(_)) => {
+        Some(VizMsg::SwapWalker(_) | VizMsg::SwapVizWalker(_)) => {
             // Unreachable by construction: `run` intercepts `SwapWalker` before
             // dispatch (it needs `walker` by ownership) and substitutes None. If a
             // future refactor lets one slip through, the worker's `catch_unwind`
@@ -1303,13 +1431,15 @@ fn handle_message(
             // drop the swap).
             unreachable!("SwapWalker is handled in run() before handle_message");
         }
-        #[cfg(test)]
+        #[cfg(any(test, feature = "test-helpers"))]
         Some(VizMsg::Block { reached, release }) => {
             // Confirm the worker is parked, then block until released — the
             // deterministic "worker not draining" stand-in for a wedged sink.
             let _ = reached.send(());
             let _ = release.recv();
         }
+        #[cfg(any(test, feature = "test-helpers"))]
+        Some(VizMsg::NoopForTest) => {}
         #[cfg(test)]
         Some(VizMsg::PanicForTest) => panic!("injected render-path panic (test)"),
         None => {
@@ -1506,7 +1636,7 @@ fn resubmit_bound_model_statics(rec: &RecordingStream, state: &mut SinkState) {
 /// every per-sample frame, fold the coalesced count), now off the tick thread.
 fn process_batch(
     rec: &RecordingStream,
-    walker: &FrameWalker,
+    walker: &VizWalker,
     state: &mut SinkState,
     inputs: Vec<InputFrames>,
 ) {
@@ -1515,7 +1645,7 @@ fn process_batch(
         let mut staged: Option<Vec<u8>> = None;
         let mut coalesced: u64 = 0;
         for frame in input.frames {
-            dispatch_or_stage(
+            dispatch_or_stage_with_viz_walker(
                 rec,
                 walker,
                 &input.name,
@@ -1526,7 +1656,7 @@ fn process_batch(
             );
         }
         if let Some(frame) = staged.take() {
-            dispatch_frame(rec, walker, &input.name, &frame, state);
+            dispatch_frame_with_viz_walker(rec, walker, &input.name, &frame, state);
         }
         if coalesced > 0 {
             state.record_coalesced(coalesced);

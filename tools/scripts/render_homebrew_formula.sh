@@ -83,7 +83,7 @@ class Cerulion < Formula
   end
 
   def install
-    ["cerulion", "cerulion-netd", "cerulion-connectd", "cerulion-remoted"].each do |binary|
+    ["cerulion", "cerulion-netd", "cerulion-connectd", "cerulion-remoted", "cerulion-rcpd"].each do |binary|
       path = Dir["{,*/}#{binary}"].find { |candidate| File.file?(candidate) }
       odie "release archive is missing #{binary}" unless path
       bin.install path
@@ -99,6 +99,13 @@ class Cerulion < Formula
         bin.install path
       end
     end
+
+    # The agent harness tree ships in every archive and sits beside the CLI,
+    # where the CLI looks for it. Homebrew links no directory under bin onto
+    # the PATH, so it stays in the keg beside the binaries.
+    harness = Dir["{,*/}harness"].find { |candidate| File.directory?(candidate) && !File.symlink?(candidate) }
+    odie "release archive is missing harness" unless harness
+    bin.install harness
 
     # The license notices the archive carries. Installing these binaries
     # redistributes the dependency graph they statically link, and most of
@@ -169,6 +176,10 @@ class Cerulion < Formula
 
   test do
     assert_match version.to_s, shell_output("#{bin}/cerulion --version")
+    assert_match version.to_s, shell_output("#{bin}/cerulion-rcpd --version")
+    assert_predicate bin/"harness", :directory?
+    assert_predicate bin/"harness/rcp.sh", :file?
+    assert_predicate bin/"harness/install.sh", :file?
   end
 end
 RUBY

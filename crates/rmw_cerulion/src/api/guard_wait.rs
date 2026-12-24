@@ -81,8 +81,9 @@
 //! [`WaitSetData::park_block`] arms the native monitor-wait on the
 //! primary doorbell line
 //! ([`cerulion_core::monitor_wait::monitor_wait_until_addr`] — `UMWAIT`
-//! on WAITPKG x86_64, `WFE` on aarch64, a bounded ~100 µs sleep-recheck
-//! where the CPU has no primitive; never a busy-spin) and re-checks every
+//! on WAITPKG x86_64, `MWAITX` on x86_64 with `MWAITX` and no WAITPKG, `WFE`
+//! on aarch64, a bounded ~100 µs sleep-recheck where the CPU has no
+//! primitive; never a busy-spin) and re-checks every
 //! doorbell plus the fd snapshot ([`FdWakeSet::check`], a zero-timeout
 //! poll) each recheck slice. A publish therefore wakes the waiter
 //! hardware-instantly on the primary topic and within one slice on the
@@ -416,8 +417,9 @@ pub enum ParkHorizon {
 }
 
 /// The shipped PLATFORM default (compile-time: Linux aarch64 is always
-/// `WFE`, parked for the call's first rung only; Linux x86_64 is `UMWAIT`
-/// or nothing, both measured slower than the kernel wait; off Linux no
+/// `WFE`, parked for the call's first rung only; Linux x86_64 is `UMWAIT`,
+/// `MWAITX` or nothing and does not park, because the `UMWAIT` park and the
+/// no-primitive wait both measured slower than the kernel wait; off Linux no
 /// ring wakes this park).
 pub fn park_policy() -> ParkHorizon {
     if cfg!(all(target_os = "linux", target_arch = "aarch64")) {
@@ -653,7 +655,7 @@ const PARK_HORIZON_US: u64 = BLOCK_FIRST_RUNG_US;
 /// The park's recheck slice: every slice re-checks the bells and the fd
 /// snapshot, and a slice that times out YIELDS the core. Short enough that
 /// a co-located peer (same core) runs within it — the same-core ping-pong
-/// stays well under 100 µs — while `UMWAIT`/`WFE` still wake instantly on
+/// stays well under 100 µs, while `UMWAIT`/`MWAITX`/`WFE` still wake instantly on
 /// the ring inside a slice. The VALUE is the shared
 /// `cerulion_core::monitor_wait::PARK_RECHECK` — the native live loop's
 /// `monitor_wait_block` hardware arm slices (and yields) at the same
@@ -698,19 +700,19 @@ fn block_strategy(event_wait: bool, degraded: bool) -> BlockStrategy {
 }
 
 pub(crate) fn create_guard_condition_raw() -> *mut ffi::rmw_guard_condition_t {
+    create_guard_condition_raw_with_owner(None)
+}
+
+pub(crate) fn create_guard_condition_raw_with_owner(
+    owner: Option<(&str, &str)>,
+) -> *mut ffi::rmw_guard_condition_t {
     let state = Box::new(GuardConditionState::new());
     let gc = Box::new(ffi::rmw_guard_condition_t {
         implementation_identifier: ffi::implementation_identifier_ptr(),
         data: Box::into_raw(state) as *mut std::os::raw::c_void,
         context: std::ptr::null_mut(),
     });
-    // Delivery log / replay: guards are named `gc#n` in creation order.
-    crate::replay::on_entity(
-        crate::replay::log::EntityKind::Guard,
-        gc.data as usize,
-        "",
-        "",
-    );
+    crate::replay::on_guard(gc.data as usize, owner);
     Box::into_raw(gc)
 }
 
@@ -819,10 +821,12 @@ pub struct WaitSetData {
     /// call (buffer reused across calls and iterations). Never contended:
     /// one wait per set at a time is the rcl contract.
     fd_set: Mutex<FdWakeSet>,
-    /// Delivery log / replay only: the index + 1 of the first thread that
-    /// waited on this wait set (0 = none yet). A second thread waiting here
-    /// is the rclcpp MultiThreadedExecutor mark (`replay::detect`). Never
-    /// touched with recording and replay off.
+    /// Delivery log / replay only: wait-set lane owner slot (0 = none yet).
+    /// During recording, stores first waiting thread index + 1 so shared wait
+    /// sets (`rclcpp::MultiThreadedExecutor`) emit `SharedWaitSet` lane links;
+    /// during replay, stores mapped recorded lane + 1 so sibling worker threads
+    /// sharing this wait set resolve to the same lane. Never touched with
+    /// recording and replay off.
     replay_owner: std::sync::atomic::AtomicU32,
     /// PER-CALL: a listener drain failed during this `rmw_wait`, so the fd
     /// path is untrustworthy for the rest of the call (an fd that cannot be
@@ -1433,6 +1437,8 @@ impl WaitSetData {
     /// fired-only drain/probe. Counters attributed here.
     fn fd_block(&self, budget: Duration) -> BlockWake {
         self.fd_blocks.fetch_add(1, Ordering::Relaxed);
+        #[cfg(feature = "test-seams")]
+        crate::test_seams::notify_wait_entering_block();
         let outcome = self
             .fd_set
             .lock()
@@ -1514,7 +1520,7 @@ impl WaitSetData {
     }
 
     /// One PARK-tier block: idle on the topic doorbells' SHM lines —
-    /// the hardware monitor-wait (`UMWAIT`/`WFE`) armed on the primary
+    /// the hardware monitor-wait (`UMWAIT`/`MWAITX`/`WFE`) armed on the primary
     /// line (bell `primary`; an index past the mapped bells arms the first)
     /// when the CPU has one, a bounded sleep-recheck slice otherwise
     /// (never a busy-spin) — re-checking every doorbell and the fd
@@ -3256,9 +3262,7 @@ unsafe fn rmw_wait_live(
 }
 
 // =====================================================================
-// Events — not produced by a SHM transport; the init fns return
-// UNSUPPORTED (rcl treats the event channel as absent, matching
-// rmw_iceoryx2).
+// QoS events are unsupported by this RMW.
 // =====================================================================
 
 /// # Safety
@@ -3278,16 +3282,22 @@ pub unsafe extern "C" fn rmw_publisher_event_init(
 pub unsafe extern "C" fn rmw_subscription_event_init(
     _rmw_event: *mut ffi::rmw_event_t,
     _subscription: *const ffi::rmw_subscription_t,
-    _event_type: ffi::rmw_event_type_t,
+    event_type: ffi::rmw_event_type_t,
 ) -> rmw_ret_t {
-    ffi::RMW_RET_UNSUPPORTED
+    ffi::ffi_guard(ffi::RMW_RET_ERROR, || {
+        #[cfg(cerulion_has_message_lost_event)]
+        if event_type == ffi::RMW_EVENT_MESSAGE_LOST {
+            let _ = ffi::rcutils_set_error_state_cstr(
+                c"rmw_cerulion does not support the MESSAGE_LOST subscription event",
+            );
+        }
+        #[cfg(not(cerulion_has_message_lost_event))]
+        let _ = event_type;
+        ffi::RMW_RET_UNSUPPORTED
+    })
 }
 
-/// Jazzy+ capability probe: which QoS events this rmw can generate.
-/// A SHM transport generates none (matching the UNSUPPORTED event-init
-/// surface above) — rcl logs-and-degrades per event type. Without this
-/// SYMBOL (not just a false return) every node spams rcutils
-/// resolve errors at startup.
+/// Reports that this RMW produces no QoS events.
 #[no_mangle]
 pub extern "C" fn rmw_event_type_is_supported(_event_type: ffi::rmw_event_type_t) -> bool {
     false

@@ -397,7 +397,10 @@ unsafe fn publish_serialized_live(
                     .get(cerulion_core::wire::WireHeader::SIZE..)
                     .unwrap_or(&[]),
             );
+            crate::replay::capture_output_frame(bytes);
         }
+        let ceiling = inner.publisher.max_slice_len().get();
+        let frame_len = bytes.len();
         match inner.publisher.publish_raw(bytes) {
             Ok(_) => {
                 // Native history: publish_raw retained this
@@ -407,10 +410,13 @@ unsafe fn publish_serialized_live(
                 super::pubsub::wake_after_send(&mut inner.publisher, &data.topic);
                 RMW_RET_OK
             }
-            Err(e) => {
-                tracing::error!(topic = %data.topic, error = %e, "serialized publish failed");
-                RMW_RET_ERROR
-            }
+            Err(e) => super::pubsub::report_publish_failure(
+                data,
+                ceiling,
+                &e,
+                frame_len,
+                "serialized publish failed",
+            ),
         }
     })
 }
@@ -452,8 +458,9 @@ pub unsafe extern "C" fn rmw_take_serialized_message_with_info(
         }
         *taken = false;
         let data = &*((*subscription).data as *const crate::runtime::SubscriptionData);
-        // A serialized take bypasses the bridge: a recording marks its log not
-        // replayable.
+        if crate::replay::refuse_edit_serialized_take() {
+            return ffi::RMW_RET_UNSUPPORTED;
+        }
         crate::replay::report_serialized_take(&data.topic);
         // Poisoned = wedged: never re-enter torn iceoryx2 state.
         let Some(inner) = runtime::lock_unpoisoned(&data.inner) else {
@@ -691,6 +698,55 @@ unsafe fn fill_names_and_types(
     RMW_RET_OK
 }
 
+/// [`fill_names_and_types`] for names that carry one or more types each: every
+/// name's types fill its `types[i]` in sorted order. On an allocation failure
+/// everything already allocated is freed and the out-param is left empty.
+unsafe fn fill_names_and_multi_types(
+    out: *mut ffi::rmw_names_and_types_t,
+    allocator: *mut ffi::rcutils_allocator_t,
+    entries: &TopicTypes,
+) -> rmw_ret_t {
+    let nat = &mut *out;
+    let names: Vec<String> = entries.keys().cloned().collect();
+    let ret = fill_string_array(&mut nat.names, allocator, &names);
+    if ret != RMW_RET_OK {
+        return ret;
+    }
+    if entries.is_empty() {
+        nat.types = std::ptr::null_mut();
+        return RMW_RET_OK;
+    }
+    let types = ffi::allocator_alloc(
+        allocator,
+        entries.len() * std::mem::size_of::<ffi::rcutils_string_array_t>(),
+    ) as *mut ffi::rcutils_string_array_t;
+    if types.is_null() {
+        free_string_array(&mut nat.names, allocator);
+        return ffi::RMW_RET_BAD_ALLOC;
+    }
+    for (i, type_set) in entries.values().enumerate() {
+        let slot = types.add(i);
+        std::ptr::write_bytes(slot, 0, 1);
+        let type_names: Vec<String> = type_set.iter().cloned().collect();
+        let ret = fill_string_array(slot, allocator, &type_names);
+        if ret != RMW_RET_OK {
+            // `fill_string_array` already freed this slot; free the filled
+            // ones before it, the buffer and the names, which the caller's
+            // fini cannot reach because `nat.types` was never assigned.
+            for j in 0..i {
+                free_string_array(types.add(j), allocator);
+            }
+            if let Some(dealloc) = (*allocator).deallocate {
+                dealloc(types as *mut std::os::raw::c_void, (*allocator).state);
+            }
+            free_string_array(&mut nat.names, allocator);
+            return ret;
+        }
+    }
+    nat.types = types;
+    RMW_RET_OK
+}
+
 /// Direction-filtered names-and-types over ONE (type,count) registry map
 /// — the services / clients by-node queries (they must not
 /// conflate servers with clients). Publishers/subscriptions use the
@@ -734,6 +790,110 @@ unsafe fn fill_from_endpoint_map(
 // identity — `runtime::ros_topic_to_cerulion`), so every names-and-types
 // query serves them VERBATIM: a name round-trips create → query unchanged.
 
+/// How long a topic listing waits for the other processes' writers on the
+/// rmw graph registry. The gather rings again as soon as a ring brings a
+/// frame of a writer that is not whole, so a live writer is heard as fast as it answers. `idle` bounds a
+/// writer that does not answer, and covers one interval send (500 ms), which
+/// serves a writer whose doorbell could not open. While such frames arrive the
+/// gather goes on, so a large snapshot is heard whole, up to `limit`; a
+/// writer cut there leaves its heard pairs in the listing and the
+/// `Incomplete` warning counts it.
+const TOPIC_GATHER_WINDOW: cerulion_core::transport::rmw_graph_registry::RmwGraphGatherWindow =
+    cerulion_core::transport::rmw_graph_registry::RmwGraphGatherWindow {
+        idle: std::time::Duration::from_millis(600),
+        limit: std::time::Duration::from_secs(3),
+    };
+
+/// One regime for the whole process: a listing that cannot reach the registry,
+/// or does not hear every writer, does so on every call while the cause
+/// lasts, and a polling tool such as rosbag2 lists topics again and again.
+static TOPIC_GATHER_FAILURES: std::sync::Mutex<
+    cerulion_core::transport::failure_regime_latch::FailureRegimeLatch,
+> = std::sync::Mutex::new(
+    cerulion_core::transport::failure_regime_latch::FailureRegimeLatch::new(),
+);
+
+type TopicTypes = std::collections::BTreeMap<String, std::collections::BTreeSet<String>>;
+
+/// The `(topic, types)` pairs of the other processes on the rmw graph
+/// registry, merged into `topics`. An error or an `Incomplete` verdict leaves
+/// this process's topics in place (an `Incomplete` one adds what was heard) and
+/// reports through [`TOPIC_GATHER_FAILURES`]. The report is panic-contained, so
+/// a panicking host subscriber cannot turn the listing into an error.
+fn merge_other_processes(rt: &runtime::Runtime, topics: &mut TopicTypes) {
+    use cerulion_core::transport::rmw_graph_registry::GatherCompleteness;
+    let Some(writer) = &rt.graph_registry else {
+        return;
+    };
+    // `AssertUnwindSafe`: the gather owns every port it opens, and `topics` is
+    // only written after it returns.
+    let outcome = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
+        rt.transport
+            .gather_rmw_graph(writer.writer_id(), TOPIC_GATHER_WINDOW)
+    }));
+    let failure = match outcome {
+        Ok(Ok(gather)) => {
+            for (topic, types) in gather.topics {
+                topics.entry(topic).or_default().extend(types);
+            }
+            match gather.completeness {
+                GatherCompleteness::Settled => None,
+                GatherCompleteness::Incomplete {
+                    live_writers,
+                    writers_heard,
+                } => Some(format!(
+                    "heard {writers_heard} of {live_writers} live writers whole"
+                )),
+            }
+        }
+        Ok(Err(error)) => Some(error.to_string()),
+        Err(payload) => Some(format!(
+            "the gather panicked: {}",
+            super::pubsub::panic_message(payload.as_ref())
+        )),
+    };
+    super::pubsub::contain_panic(|| report_topic_gather(failure));
+}
+
+/// Move [`TOPIC_GATHER_FAILURES`] by one listing and log what it decides.
+fn report_topic_gather(failure: Option<String>) {
+    use cerulion_core::transport::failure_regime_latch::{lock_regime_latch, RegimeDecision};
+    let Some(error) = failure else {
+        let recovered = lock_regime_latch(&TOPIC_GATHER_FAILURES).on_success();
+        if let Some(suppressed_count) = recovered {
+            tracing::info!(
+                service =
+                    cerulion_core::transport::rmw_graph_registry::RMW_GRAPH_REGISTRY_SERVICE_NAME,
+                suppressed_count,
+                "topic listing hears every other process again"
+            );
+        }
+        return;
+    };
+    let decision = lock_regime_latch(&TOPIC_GATHER_FAILURES).on_failure();
+    match decision {
+        RegimeDecision::Loud => tracing::warn!(
+            service = cerulion_core::transport::rmw_graph_registry::RMW_GRAPH_REGISTRY_SERVICE_NAME,
+            error = %error,
+            "topic listing may miss topics of other processes; it returns this \
+             process's topics and what it heard. Repeats log at debug"
+        ),
+        RegimeDecision::StillFailing { total, suppressed } => tracing::warn!(
+            service = cerulion_core::transport::rmw_graph_registry::RMW_GRAPH_REGISTRY_SERVICE_NAME,
+            error = %error,
+            total_failures = total,
+            suppressed,
+            "topic listing still may miss topics of other processes"
+        ),
+        RegimeDecision::Suppressed { suppressed } => tracing::debug!(
+            service = cerulion_core::transport::rmw_graph_registry::RMW_GRAPH_REGISTRY_SERVICE_NAME,
+            error = %error,
+            suppressed,
+            "topic listing may miss topics of other processes (suppressed repeat)"
+        ),
+    }
+}
+
 /// # Safety
 /// rmw ABI contract.
 #[no_mangle]
@@ -750,19 +910,18 @@ pub unsafe extern "C" fn rmw_get_topic_names_and_types(
         let Ok(rt) = runtime::runtime() else {
             return RMW_RET_ERROR;
         };
-        let graph = rt.graph.read().unwrap_or_else(|e| e.into_inner());
-        let mut entries: std::collections::BTreeMap<String, String> =
-            std::collections::BTreeMap::new();
-        // Endpoint maps: the type name is any record's `type_name` (all
-        // endpoints on a topic share it); a present topic always has >= 1
-        // record (the entry is dropped when the last leaves).
-        for (topic, records) in graph.publishers.iter().chain(graph.subscriptions.iter()) {
-            if let Some(first) = records.first() {
-                entries.insert(topic.clone(), first.type_name.clone());
+        let mut topics = TopicTypes::new();
+        {
+            let graph = rt.graph.read().unwrap_or_else(|e| e.into_inner());
+            for (topic, records) in graph.publishers.iter().chain(graph.subscriptions.iter()) {
+                topics
+                    .entry(topic.clone())
+                    .or_default()
+                    .extend(records.iter().map(|r| r.type_name.clone()));
             }
         }
-        let list: Vec<(String, String)> = entries.into_iter().collect();
-        fill_names_and_types(topic_names_and_types, allocator, &list)
+        merge_other_processes(rt, &mut topics);
+        fill_names_and_multi_types(topic_names_and_types, allocator, &topics)
     })
 }
 
@@ -917,7 +1076,7 @@ pub unsafe extern "C" fn rmw_count_publishers(
     };
     // A relative / empty name (unreachable through rcl, which validates
     // fully-qualified names first) is REFUSED, never prefixed.
-    let Ok(key) = runtime::ros_topic_to_cerulion(topic) else {
+    let Ok(key) = runtime::validate_ros_topic(topic) else {
         return RMW_RET_INVALID_ARGUMENT;
     };
     if count.is_null() {
@@ -927,13 +1086,15 @@ pub unsafe extern "C" fn rmw_count_publishers(
         crate::replay::log::GraphQuery::CountPublishers,
         topic,
         || {
-            let mut n = 0usize;
-            // The endpoint Vec IS the count: no parallel counter.
-            let ret = count_in(
-                move |g| g.publishers.get(&key).map(|v| v.len()).unwrap_or(0),
-                &mut n,
-            );
-            (ret, n as u64)
+            ffi::ffi_guard((RMW_RET_ERROR, 0), || {
+                let Ok(rt) = runtime::runtime() else {
+                    return (RMW_RET_ERROR, 0);
+                };
+                match count_publishers(rt, key) {
+                    Ok(total) => (RMW_RET_OK, total as u64),
+                    Err(()) => (RMW_RET_ERROR, 0),
+                }
+            })
         },
     );
     if ret == RMW_RET_OK {
@@ -958,7 +1119,7 @@ pub unsafe extern "C" fn rmw_count_subscribers(
     };
     // A relative / empty name (unreachable through rcl, which validates
     // fully-qualified names first) is REFUSED, never prefixed.
-    let Ok(key) = runtime::ros_topic_to_cerulion(topic) else {
+    let Ok(key) = runtime::validate_ros_topic(topic) else {
         return RMW_RET_INVALID_ARGUMENT;
     };
     if count.is_null() {
@@ -970,7 +1131,7 @@ pub unsafe extern "C" fn rmw_count_subscribers(
         || {
             let mut n = 0usize;
             let ret = count_in(
-                move |g| g.subscriptions.get(&key).map(|v| v.len()).unwrap_or(0),
+                move |g| g.subscriptions.get(key).map(|v| v.len()).unwrap_or(0),
                 &mut n,
             );
             (ret, n as u64)
@@ -997,11 +1158,11 @@ pub unsafe extern "C" fn rmw_count_services(
         return RMW_RET_INVALID_ARGUMENT;
     };
     // Refused, never prefixed — see `rmw_count_publishers`.
-    let Ok(key) = runtime::ros_topic_to_cerulion(name) else {
+    let Ok(key) = runtime::validate_ros_topic(name) else {
         return RMW_RET_INVALID_ARGUMENT;
     };
     count_in(
-        move |g| g.services.get(&key).map(|(_, n)| *n).unwrap_or(0),
+        move |g| g.services.get(key).map(|(_, n)| *n).unwrap_or(0),
         count,
     )
 }
@@ -1021,18 +1182,16 @@ pub unsafe extern "C" fn rmw_count_clients(
         return RMW_RET_INVALID_ARGUMENT;
     };
     // Refused, never prefixed — see `rmw_count_publishers`.
-    let Ok(key) = runtime::ros_topic_to_cerulion(name) else {
+    let Ok(key) = runtime::validate_ros_topic(name) else {
         return RMW_RET_INVALID_ARGUMENT;
     };
     count_in(
-        move |g| g.clients.get(&key).map(|(_, n)| *n).unwrap_or(0),
+        move |g| g.clients.get(key).map(|(_, n)| *n).unwrap_or(0),
         count,
     )
 }
 
-// Per-node and per-topic endpoint queries: local-process registry view
-// (cross-process discovery is not implemented; it would ride Zenoh
-// liveliness).
+// Per-node queries use the local registry.
 
 /// # Safety
 /// rmw ABI contract.
@@ -1132,17 +1291,17 @@ pub unsafe extern "C" fn rmw_get_client_names_and_types_by_node(
 /// not an echo of what the caller asked for:
 /// a `TRANSIENT_LOCAL` depth-1000 publisher reports
 /// the 16 frames it really keeps, a depth-5 one reports 5, a VOLATILE one
-/// reports 0, and a subscription reports the transport-default queue depth
-/// it really got. A create whose depth was really CLAMPED warns LOUDLY at
+/// reports 0, and a subscription reports its live queue depth.
+/// A create whose depth was really CLAMPED warns LOUDLY at
 /// create time naming both numbers, so the clamp is visible rather than
 /// concealed by a surface that repeats the request. A VOLATILE publisher's
 /// 0 is not a clamp — it is what VOLATILE means — so it reports 0 and
 /// stays quiet.
 ///
-/// The other three axes still carry the REQUESTED values, and the rest
-/// is defaulted like `rmw_publisher_get_actual_qos` — those (and that
-/// getter, which answers a constant that never touches the endpoint)
-/// are not derived from the endpoint.
+/// For publishers, `reliability` carries the resolved concrete policy from
+/// `resolve_publisher_reliability` (matching `rmw_publisher_get_actual_qos` and
+/// `rmw_publisher_wait_for_all_acked`). Durability and history still carry the
+/// requested values, and the remaining fields use `default_actual_qos()`.
 fn endpoint_qos_profile(qos: &runtime::QosSnapshot) -> ffi::rmw_qos_profile_t {
     let mut profile = super::pubsub::default_actual_qos();
     profile.reliability = qos.reliability;
@@ -1242,6 +1401,34 @@ unsafe fn fill_endpoint_info_array(
     RMW_RET_OK
 }
 
+fn count_publishers(rt: &runtime::Runtime, topic: &str) -> Result<usize, ()> {
+    let local = {
+        let graph = rt.graph.read().unwrap_or_else(|e| e.into_inner());
+        graph.publishers.get(topic).map_or(0, Vec::len)
+    };
+    let remote = match &rt.graph_registry {
+        Some(writer) => writer.count_remote_publishers(topic).map_err(|_| ())?,
+        None => 0,
+    };
+    local.checked_add(remote).ok_or(())
+}
+
+fn publisher_records(
+    rt: &runtime::Runtime,
+    topic: &str,
+) -> Result<Vec<runtime::EndpointRecord>, ()> {
+    let mut records = {
+        let graph = rt.graph.read().unwrap_or_else(|e| e.into_inner());
+        graph.publishers.get(topic).cloned().unwrap_or_default()
+    };
+    if let Some(writer) = &rt.graph_registry {
+        writer
+            .append_remote_publishers(topic, &mut records)
+            .map_err(|_| ())?;
+    }
+    Ok(records)
+}
+
 /// # Safety
 /// rmw ABI contract.
 #[no_mangle]
@@ -1262,18 +1449,12 @@ pub unsafe extern "C" fn rmw_get_publishers_info_by_topic(
         let Ok(rt) = runtime::runtime() else {
             return RMW_RET_ERROR;
         };
-        // Process-LOCAL endpoints only — cross-process endpoint discovery
-        // is not implemented (mirrors the nodes-map
-        // limitation). An unknown topic yields an empty array + OK.
         // Refused, never prefixed — see `rmw_count_publishers`.
-        let Ok(key) = runtime::ros_topic_to_cerulion(ros_topic) else {
+        let Ok(key) = runtime::validate_ros_topic(ros_topic) else {
             return RMW_RET_INVALID_ARGUMENT;
         };
-        // Clone the records out from under the read lock so the allocator
-        // call-throughs never run while holding it.
-        let records = {
-            let graph = rt.graph.read().unwrap_or_else(|e| e.into_inner());
-            graph.publishers.get(&key).cloned().unwrap_or_default()
+        let Ok(records) = publisher_records(rt, key) else {
+            return RMW_RET_ERROR;
         };
         fill_endpoint_info_array(
             publishers_info,
@@ -1305,12 +1486,12 @@ pub unsafe extern "C" fn rmw_get_subscriptions_info_by_topic(
             return RMW_RET_ERROR;
         };
         // Refused, never prefixed — see `rmw_count_publishers`.
-        let Ok(key) = runtime::ros_topic_to_cerulion(ros_topic) else {
+        let Ok(key) = runtime::validate_ros_topic(ros_topic) else {
             return RMW_RET_INVALID_ARGUMENT;
         };
         let records = {
             let graph = rt.graph.read().unwrap_or_else(|e| e.into_inner());
-            graph.subscriptions.get(&key).cloned().unwrap_or_default()
+            graph.subscriptions.get(key).cloned().unwrap_or_default()
         };
         fill_endpoint_info_array(
             subscriptions_info,

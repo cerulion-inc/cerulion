@@ -185,6 +185,8 @@ pub enum BlockSendHook {
 pub(crate) struct BlockCountSlot {
     word: crate::credit::CreditWord,
     pending: Option<crate::credit::PublishUndo>,
+    consumer_node: Arc<str>,
+    consumer_input: Arc<str>,
 }
 
 /// Why [`CerulionPublisher::send_counted`] sent nothing. Either arm has
@@ -275,10 +277,11 @@ pub struct CerulionPublisher {
     ///
     /// This is the ASK. What the publisher actually got is
     /// [`Self::provisioned_history_size`] — on an OPEN of a deeper existing
-    /// service the two differ, and the difference is observable to a late
-    /// joiner.
+    /// service without a history floor (or with one, under an iceoryx2 without
+    /// a per-publisher history size) the two differ, and the difference is
+    /// observable to a late joiner.
     history_size: usize,
-    /// The history depth the opened SERVICE really provides — see
+    /// The number of sent frames this publisher's port retains; see
     /// [`CerulionPublisherConfig::provisioned_history_size`] for why this is
     /// not always [`Self::history_size`] and how it is measured.
     provisioned_history_size: usize,
@@ -650,21 +653,21 @@ pub(crate) struct CerulionPublisherConfig {
     /// (0 = VOLATILE / no late-joiner history). Mirrored onto the
     /// publisher to back [`CerulionPublisher::has_history`].
     pub history_size: usize,
-    /// The history depth the OPENED SERVICE actually provides — which is
-    /// not always [`Self::history_size`], and the difference is observable.
+    /// The number of sent frames the publisher PORT retains, which is not
+    /// always [`Self::history_size`], and the difference is observable.
     ///
     /// iceoryx2's open-time verification on `.history_size(N)` is AT-LEAST
     /// (existing < required fails), so a request of 5 attaches to a service
-    /// already created at 16 — and the port iceoryx2 hands back is sized
-    /// from the SERVICE's static config, not from the request
-    /// (`iceoryx2-0.9.1/src/port/publisher.rs`:
-    /// `Queue::new(static_config.history_size)`). Such a publisher really
-    /// retains 16; a late joiner takes up to its own history request from
-    /// that ring.
+    /// already created at 16. On a service created with a history floor the
+    /// port is bounded to the request (`retain_own_history` in `mod.rs`), so
+    /// it retains 5. On any other such service, and under an iceoryx2 without a
+    /// per-publisher history size (the released 0.10.0, or a fork revision
+    /// before it), the port is sized
+    /// from the SERVICE's static config and really retains 16; a late joiner
+    /// takes up to its own history request from that ring.
     ///
-    /// Read back from `static_config()` at construction, so it is right for
-    /// a CREATE (where it equals the request) and for an OPEN (where it may
-    /// exceed it) alike.
+    /// Read back from the created port (`retained_history` in `mod.rs`), so
+    /// it is right for a CREATE and for an OPEN alike.
     pub provisioned_history_size: usize,
     /// The topic's EVENT-service factory (the same one the
     /// `notifier`/`listener` were minted from), retained on the publisher so
@@ -872,16 +875,32 @@ impl CerulionPublisher {
         self.notify_on_publish_raw = true;
     }
 
-    /// `block`: register one consumer's outstanding counter. The
-    /// graph runtime calls this once per `block` consumer of this
+    /// `block`: register one consumer's outstanding counter and its `(node, input)`
+    /// identity. The graph runtime calls this once per `block` consumer of this
     /// publisher's topic; the topic's other consumers register none. The
     /// same word is shared into that consumer's [`CerulionSubscriber`]
     /// (drain decrement) and the producer's pre-fire check (fullness read).
-    pub(crate) fn register_block_outstanding(&mut self, counter: crate::credit::CreditWord) {
+    pub(crate) fn register_block_outstanding(
+        &mut self,
+        counter: crate::credit::CreditWord,
+        consumer_node: Arc<str>,
+        consumer_input: Arc<str>,
+    ) {
         self.block_outstanding.push(BlockCountSlot {
             word: counter,
             pending: None,
+            consumer_node,
+            consumer_input,
         });
+    }
+
+    /// First registered `block` consumer `(node_id, input_name)` on this
+    /// publisher's topic, or `None` when the topic has no `block` consumer.
+    #[inline]
+    pub(crate) fn block_consumer(&self) -> Option<(&str, &str)> {
+        self.block_outstanding
+            .first()
+            .map(|slot| (slot.consumer_node.as_ref(), slot.consumer_input.as_ref()))
     }
 
     /// Wire this output's `#[output(promise_within_ms = N)]`
@@ -1032,11 +1051,34 @@ impl CerulionPublisher {
     /// Test-only public wrapper over `Self::register_block_outstanding` so
     /// integration tests (separate crate) can register a `block` outstanding
     /// mirror on a `TestTransport`-minted publisher. Gated behind
-    /// `test-helpers` — NOT part of the production surface (production wires
+    /// `test-helpers`, not part of the production surface (production wires
     /// this from `GraphRuntime::build`).
+    // hot-path-alloc-ok-fn: test-only block consumer registration helper
     #[cfg(any(test, feature = "test-helpers"))]
     pub fn register_block_outstanding_for_test(&mut self, counter: crate::credit::CreditWord) {
-        self.register_block_outstanding(counter);
+        self.register_block_outstanding(
+            counter,
+            Arc::from("<test_consumer>"),
+            Arc::from("<test_input>"),
+        );
+    }
+
+    /// Test-only public wrapper over `Self::register_block_outstanding` that
+    /// records a specific `(consumer_node, consumer_input)` name pair for
+    /// tests that assert the named refusal diagnostic.
+    // hot-path-alloc-ok-fn: test-only block consumer registration helper
+    #[cfg(any(test, feature = "test-helpers"))]
+    pub fn register_block_outstanding_named_for_test(
+        &mut self,
+        counter: crate::credit::CreditWord,
+        consumer_node: &str,
+        consumer_input: &str,
+    ) {
+        self.register_block_outstanding(
+            counter,
+            Arc::from(consumer_node),
+            Arc::from(consumer_input),
+        );
     }
 
     /// Test-only: force the next `deliver_history` to treat `update_connections`
@@ -1245,15 +1287,17 @@ impl CerulionPublisher {
         self.block_send_hook = Some(hook);
     }
 
-    /// The history depth this publisher's service ACTUALLY
-    /// provides: the number of past frames this publisher's port retains.
-    /// A late joiner receives at most that many, and fewer when its own
-    /// history request is smaller.
+    /// The number of past frames this publisher's port ACTUALLY retains. A
+    /// late joiner receives at most that many, and fewer when its own history
+    /// request is smaller.
     ///
-    /// Not the same as the request whenever the publisher OPENED a service
-    /// someone else created deeper: iceoryx2's open verification is
-    /// at-least, and the port it returns is sized from the service's static
-    /// config.
+    /// Equal to the request on a service this publisher created, and on a
+    /// service created with a history floor (`cerulion.history_floor`), where
+    /// the port retains its own request. Not the same as the request when the
+    /// publisher OPENED a service someone else created deeper without a
+    /// floor, or built against an iceoryx2 without per-publisher history:
+    /// iceoryx2's open verification is at-least, and that port retains the
+    /// service's whole history.
     ///
     /// [`Self::has_history`] deliberately still keys on the REQUEST: it
     /// gates the SentHistory wake, and changing what that gate means is a
@@ -2891,6 +2935,62 @@ impl CerulionPublisher {
         }
     }
 
+    /// How many subscribers this publisher is connected to now: the subscribers
+    /// a send goes to, which is not the number the topic's data service has
+    /// registered.
+    ///
+    /// The data service counts a subscriber the moment it claims its slot. A
+    /// publisher that already exists can send to it only after it runs the
+    /// connection update every send starts with, which sees the subscriber a
+    /// moment later. A sender that waits for the service's count and then sends
+    /// once can therefore send into that gap and reach nobody. This count runs
+    /// the same update first, so a sender that waits for it to turn nonzero
+    /// reaches the subscriber it counted. The count belongs to this publisher
+    /// alone: it is not a topic total, and a subscriber whose queue is full is
+    /// still counted.
+    ///
+    /// On a publisher with history the update delivers the history to a
+    /// subscriber it newly connects, so a read delivers it earlier than the next
+    /// send would. The `SentHistory` wake still follows from the next
+    /// [`Self::check_subscriber_events`] drain, which notifies after any
+    /// successful update.
+    ///
+    /// Only an iceoryx2 that has `Publisher::number_of_connected_subscribers`
+    /// provides this (the workspace's fork does; the build script sets
+    /// `iceoryx2_connected_subscribers` when it is there). Without it the
+    /// callers keep reading the topic-wide count.
+    ///
+    /// # Errors
+    ///
+    /// [`TransportError::Publish`] when iceoryx2 returns a connection failure.
+    /// It does so only for a publisher whose degradation action is
+    /// `DegradeAndFail`; this publisher keeps iceoryx2's default `Warn`, under
+    /// which iceoryx2 logs the warning itself and returns the count without the
+    /// subscriber it could not connect to. Either way the other connections are
+    /// kept, and the failed one is not retried by a later call while the
+    /// subscribers stay as they are: that call counts the connections that
+    /// exist, so a caller that polls this never counts a subscriber it cannot
+    /// reach.
+    #[cfg(iceoryx2_connected_subscribers)]
+    pub fn connected_subscribers(&self) -> TransportResult<usize> {
+        self.publisher
+            .number_of_connected_subscribers()
+            .map_err(|e| TransportError::Publish {
+                topic: self.topic.to_string(),
+                reason: format!("not every connection to a subscriber could be established: {e}"),
+            })
+    }
+
+    /// [`Self::connected_subscribers`] for a caller that waits on a count and
+    /// cannot act on an error: an `Err` reads as no subscriber, after one
+    /// warning from here. Under the default `Warn` degradation there is no `Err`
+    /// to read: iceoryx2 logs the warning and the count leaves the unreachable
+    /// subscriber out, so a wait ends at its own deadline.
+    #[cfg(iceoryx2_connected_subscribers)]
+    pub(crate) fn reachable_subscribers(&self) -> usize {
+        reachable_or_zero(&self.topic, self.connected_subscribers())
+    }
+
     /// Returns the topic name.
     pub fn topic(&self) -> &str {
         &self.topic
@@ -3145,6 +3245,58 @@ impl RawShmLoanUninit {
         RawShmLoan {
             sample: Some(self.sample.assume_init()),
         }
+    }
+}
+
+/// The count a waiting caller acts on from the outcome of a
+/// [`CerulionPublisher::connected_subscribers`] read: the count, or zero after
+/// one warning on an `Err`. A publisher with iceoryx2's default `Warn`
+/// degradation never returns the `Err` arm (iceoryx2 logs and returns the count
+/// without the failed connection); it is reached only by a publisher built with
+/// `DegradeAndFail`. A caller that sees it waits on as for no subscriber.
+#[cfg(any(iceoryx2_connected_subscribers, test))]
+fn reachable_or_zero(topic: &str, counted: TransportResult<usize>) -> usize {
+    match counted {
+        Ok(count) => count,
+        Err(error) => {
+            tracing::warn!(
+                topic = %topic,
+                error = %error,
+                "a subscriber could not be connected to this publisher, so it is not counted"
+            );
+            0
+        }
+    }
+}
+
+#[cfg(test)]
+mod reachable_count_tests {
+    //! The policy a waiting caller gets from a connected-subscriber read. A
+    //! failed connection update cannot be induced through the public API, so the
+    //! outcome of the read is passed in.
+
+    use super::*;
+    use tracing_test::traced_test;
+
+    #[test]
+    #[traced_test]
+    fn a_count_passes_through_without_a_warning() {
+        for count in [0, 1, 7] {
+            assert_eq!(reachable_or_zero("t/count", Ok(count)), count);
+        }
+        assert!(!logs_contain("could not be connected"));
+    }
+
+    #[test]
+    #[traced_test]
+    fn a_failed_update_reads_as_no_subscriber_and_warns_with_the_topic() {
+        let failed = Err(TransportError::Publish {
+            topic: "t/failed".to_string(),
+            reason: "not every connection to a subscriber could be established".to_string(),
+        });
+        assert_eq!(reachable_or_zero("t/failed", failed), 0);
+        assert!(logs_contain("could not be connected"));
+        assert!(logs_contain("t/failed"));
     }
 }
 

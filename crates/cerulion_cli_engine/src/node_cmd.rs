@@ -8,11 +8,12 @@ use cerulion_core::graph::node::{BackpressurePolicy, MacroPolicy};
 
 use crate::error::{CliError, CliResult};
 use crate::node_metadata::{parse_node_metadata, NodeMetadata, PortDef, PORT_SCHEMAS_MARKER};
-use crate::schema_cmd;
+pub use crate::py_modify::{PythonNodeEdit, PythonPolicyEdit};
 use crate::system_deps;
 use crate::templates;
 use crate::utils;
 use crate::workspace_lock::WorkspaceLock;
+use crate::{py_modify, schema_cmd};
 
 fn acquire_workspace_lock(dir: &Path) -> CliResult<(WorkspaceLock, std::path::PathBuf)> {
     let root = dir.parent().ok_or_else(|| {
@@ -49,34 +50,10 @@ fn acquire_workspace_lock(dir: &Path) -> CliResult<(WorkspaceLock, std::path::Pa
 fn python_trigger_inputs(policy: Option<&MacroPolicy>, inputs: &[(String, String)]) -> Vec<String> {
     match policy {
         Some(MacroPolicy::DataTrigger { input_name }) => vec![input_name.clone()],
-        Some(MacroPolicy::Sync { .. }) => inputs.iter().map(|(name, _)| name.clone()).collect(),
-        _ => Vec::new(),
-    }
-}
-
-fn python_policy(policy: Option<&MacroPolicy>) -> CliResult<(serde_json::Value, String)> {
-    match policy {
-        Some(MacroPolicy::Period { period_ms }) => Ok((
-            serde_json::json!({ "period_ms": period_ms }),
-            format!("period_ms={period_ms}"),
-        )),
-        Some(MacroPolicy::DataTrigger { input_name }) => Ok((
-            serde_json::json!({ "data_trigger": { "input_name": input_name } }),
-            format!("trigger={input_name:?}"),
-        )),
-        Some(MacroPolicy::Sync { window_ms }) => Ok((
-            serde_json::json!({ "sync_window_ms": window_ms }),
-            format!("sync_window_ms={window_ms}"),
-        )),
-        Some(MacroPolicy::External) | Some(MacroPolicy::UnboundedSync) => {
-            Err(CliError::Validation(
-                "Python node policy is not supported by the Python decorator".to_string(),
-            ))
+        Some(MacroPolicy::Sync { .. } | MacroPolicy::UnboundedSync) => {
+            inputs.iter().map(|(name, _)| name.clone()).collect()
         }
-        None => Err(CliError::Validation(
-            "Python nodes need a trigger policy: pass -T SCHEMA NAME or --policy period_ms=N (Python nodes cannot be modified after creation)"
-                .to_string(),
-        )),
+        _ => Vec::new(),
     }
 }
 
@@ -186,7 +163,7 @@ pub fn node_create_with_options(
             }),
             None => {
                 return Err(CliError::Validation(
-                    "Python nodes need a trigger policy: pass -T SCHEMA NAME or --policy period_ms=N (Python nodes cannot be modified after creation)"
+                    "Python nodes need a trigger policy: pass -T SCHEMA NAME or --policy SPEC"
                         .to_string(),
                 ));
             }
@@ -194,15 +171,6 @@ pub fn node_create_with_options(
     } else {
         policy
     };
-    if options.language == NodeLanguage::Python
-        && matches!(policy, Some(cerulion_core::MacroPolicy::Sync { .. }))
-        && options.inputs.len() < 2
-    {
-        return Err(CliError::Validation(
-            "a sync_window_ms Python node aligns two or more inputs: repeat `-i SCHEMA NAME` for each"
-                .to_string(),
-        ));
-    }
 
     if policy.is_none() && options.inputs.is_empty() && options.trigger.is_none() {
         return Err(CliError::Validation(
@@ -256,6 +224,16 @@ pub fn node_create_with_options(
         }
     }
     if options.language == NodeLanguage::Python {
+        let sync_policy = match policy {
+            Some(MacroPolicy::Sync { .. }) => Some("sync_window_ms"),
+            Some(MacroPolicy::UnboundedSync) => Some("unbounded_sync"),
+            _ => None,
+        };
+        if let Some(key) = sync_policy.filter(|_| options.inputs.len() < 2) {
+            return Err(CliError::Validation(format!(
+                "a {key} Python node aligns two or more inputs: repeat `-i SCHEMA NAME` for each"
+            )));
+        }
         for (_, name) in options.inputs.iter().chain(options.outputs.iter()) {
             utils::validate_python_identifier(name)?;
         }
@@ -266,6 +244,12 @@ pub fn node_create_with_options(
                     "trigger '{name}' does not name an input port"
                 )));
             }
+        }
+        if options.trigger.is_some() && !matches!(policy, Some(MacroPolicy::DataTrigger { .. })) {
+            return Err(CliError::Validation(
+                "-T declares a data-trigger input and conflicts with this Python node policy"
+                    .to_string(),
+            ));
         }
         if let Some(MacroPolicy::DataTrigger { input_name }) = policy.as_ref() {
             if !options.inputs.iter().any(|(_, input)| input == input_name) {
@@ -279,14 +263,6 @@ pub fn node_create_with_options(
                 )));
             }
         }
-        let mut seen: std::collections::HashSet<&str> = std::collections::HashSet::new();
-        for (_, name) in options.inputs.iter().chain(options.outputs.iter()) {
-            if !seen.insert(name.as_str()) {
-                return Err(CliError::Validation(format!(
-                    "duplicate port name '{name}': a Python node's inputs and outputs share one namespace"
-                )));
-            }
-        }
     }
 
     let node_dir = nodes_dir.join(node_type);
@@ -295,11 +271,6 @@ pub fn node_create_with_options(
             node_type: node_type.to_string(),
         });
     }
-    let python_paths = if options.language == NodeLanguage::Python {
-        Some(python_paths_for_new_node(&node_dir, node_type)?)
-    } else {
-        None
-    };
 
     let inputs = options.inputs.clone();
     let outputs = options.outputs.clone();
@@ -355,11 +326,6 @@ pub fn node_create_with_options(
     }
 
     let python = options.language == NodeLanguage::Python;
-    let python_policy = if python {
-        Some(python_policy(policy.as_ref())?)
-    } else {
-        None
-    };
     let python_inputs = metadata
         .inputs
         .iter()
@@ -386,24 +352,12 @@ pub fn node_create_with_options(
             Ok((port.name.clone(), schema))
         })
         .collect::<CliResult<Vec<(String, String)>>>()?;
-    let python_pynode_path = if python {
-        let base = crate::workspace::find_cerulion_root().ok_or_else(|| {
-            CliError::Validation(
-                "Python nodes need a Cerulion checkout: cerulion_pynode is not published to a registry"
-                    .to_string(),
-            )
-        })?;
-        let path = base.join("crates/cerulion_py/crates/cerulion_pynode");
-        if !path.is_dir() {
-            return Err(CliError::Validation(format!(
-                "Python nodes need cerulion_pynode at {}",
-                path.display()
-            )));
-        }
-        Some(path)
-    } else {
-        None
-    };
+    let python_pynode_path = python
+        .then(crate::workspace::find_pynode_crate)
+        .transpose()?;
+    let python_paths = python
+        .then(|| python_paths_for_new_node(&node_dir, node_type))
+        .transpose()?;
 
     let src_dir = node_dir.join("src");
     std::fs::create_dir_all(&src_dir)?;
@@ -432,14 +386,14 @@ pub fn node_create_with_options(
 
     // Generate lib.rs — macro template by default, raw FFI with --raw-ffi
     let lib_source = if python {
-        let (python_policy_json, _) = python_policy.as_ref().ok_or_else(|| {
-            CliError::Validation("Python node policy was not prepared".to_string())
-        })?;
+        let policy = policy.as_ref().expect("Python policy validated above");
+        let python_policy_json =
+            serde_json::json!(cerulion_core::graph::node::PolicyJson::from(policy));
         templates::generate_python_lib_rs(
             &python_node_dir,
             &python_inputs,
             &python_outputs,
-            python_policy_json,
+            &python_policy_json,
             &python_paths
                 .as_ref()
                 .expect("Python paths prepared above")
@@ -455,9 +409,6 @@ pub fn node_create_with_options(
     };
     std::fs::write(src_dir.join("lib.rs"), lib_source)?;
     if python {
-        let (_, python_policy_expr) = python_policy.as_ref().ok_or_else(|| {
-            CliError::Validation("Python node policy was not prepared".to_string())
-        })?;
         std::fs::write(
             node_dir.join("build.rs"),
             templates::generate_python_build_rs(
@@ -472,7 +423,7 @@ pub fn node_create_with_options(
             templates::generate_python_node_py(
                 &python_inputs,
                 &python_outputs,
-                python_policy_expr,
+                policy.as_ref().expect("Python policy validated above"),
                 &python_trigger_inputs(policy.as_ref(), &python_inputs),
             ),
         )?;
@@ -591,24 +542,46 @@ pub fn node_delete(
     Ok(())
 }
 
-fn refuse_python_node_modify(node_dir: &Path, node_type: &str) -> CliResult<()> {
-    if node_dir.join("node.py").is_file() {
-        return Err(CliError::Validation(format!(
-            "node '{node_type}' is a Python node; edit nodes/{node_type}/node.py and run `cerulion node build {node_type}`"
-        )));
+/// Apply one Python transaction. Returns `None` for Rust nodes, or whether
+/// the Python source changed.
+pub fn node_modify_python(
+    nodes_dir: &Path,
+    node_type: &str,
+    edit: PythonNodeEdit<'_>,
+) -> CliResult<Option<bool>> {
+    utils::validate_node_type(node_type)?;
+    if !nodes_dir.join(node_type).join("node.py").is_file() {
+        return Ok(None);
     }
-    Ok(())
+    let (_lock, nodes_dir) = acquire_workspace_lock(nodes_dir)?;
+    let node_dir = nodes_dir.join(node_type);
+    if !node_dir.join("node.py").is_file() {
+        return Ok(None);
+    }
+    modify_python_node(&nodes_dir, &node_dir, edit).map(Some)
+}
+
+fn modify_python_node(
+    nodes_dir: &Path,
+    node_dir: &Path,
+    edit: PythonNodeEdit<'_>,
+) -> CliResult<bool> {
+    py_modify::edit_file(
+        &resolve_python(node_dir),
+        &node_dir.join("node.py"),
+        &workspace_schemas_dir(nodes_dir),
+        edit,
+    )
 }
 
 /// Add input or output port to a node.
 ///
-/// Reads the current ports from `nodes/<type>/src/lib.rs` via
-/// `parse_node_metadata`, checks for duplicates, then mutates the
-/// source: for macro nodes splices a new `#[input]`/`#[output]`
+/// For Python nodes (`nodes/<type>/node.py`), edits `node.py` in place
+/// without disturbing unrelated lines or comments. For Rust macro nodes
+/// (`nodes/<type>/src/lib.rs`), splices a new `#[input]`/`#[output]`
 /// field into the struct via `templates::inject_macro_field`; for
 /// raw-FFI nodes regenerates the `INFO_BYTES` JSON. The user's
-/// hand-edited tick body, comments, and other struct fields
-/// (e.g. `tick_count: u32`) are preserved untouched.
+/// hand-edited tick body, comments, and other fields are preserved.
 ///
 /// `is_trigger` (when adding an input) designates the new field
 /// as the data trigger (`#[input(trigger)]`) AND clears any
@@ -643,7 +616,31 @@ pub fn node_modify_add_port(
             node_type: node_type.to_string(),
         });
     }
-    refuse_python_node_modify(&node_dir, node_type)?;
+    if node_dir.join("node.py").is_file() {
+        let schema = schema.ok_or_else(|| {
+            CliError::Validation(format!(
+                "Python nodes require a schema for port '{port_name}'"
+            ))
+        })?;
+        let port = [(schema.to_string(), port_name.to_string())];
+        let policy = MacroPolicy::DataTrigger {
+            input_name: port_name.to_string(),
+        };
+        return modify_python_node(
+            &nodes_dir,
+            &node_dir,
+            PythonNodeEdit {
+                inputs: if is_output { &[] } else { &port },
+                outputs: if is_output { &port } else { &[] },
+                policy: if is_trigger {
+                    PythonPolicyEdit::Set(&policy)
+                } else {
+                    PythonPolicyEdit::Keep
+                },
+            },
+        )
+        .map(|_| ());
+    }
 
     // Resolve the schema argument BEFORE reading or writing
     // any source, so a bare built-in name (`Vector3`) splices a
@@ -797,14 +794,11 @@ pub fn node_modify_add_port(
     Ok(())
 }
 
-/// Clear the data trigger on a macro node.
+/// Clear the data trigger on a Rust macro or Python node.
 ///
-/// Removes `#[input(trigger)]` from any input field (the trigger
-/// field becomes a regular `#[input]`) AND inserts
-/// `period_ms = 100` into the `#[cerulion_node(...)]` macro args
-/// so the node has a valid trigger-policy hint after the change.
-/// Raw-FFI nodes don't have a `trigger` concept; calling on a
-/// raw-FFI source returns a descriptive error.
+/// Removes `#[input(trigger)]` (or `trigger=True` in `node.py`) and falls
+/// back to `period_ms = 100` so the node keeps a valid policy. Raw-FFI
+/// nodes do not have a trigger attribute and return a descriptive error.
 pub fn node_modify_clear_trigger(nodes_dir: &Path, node_type: &str) -> CliResult<()> {
     let (_lock, nodes_dir) = acquire_workspace_lock(nodes_dir)?;
     let node_dir = nodes_dir.join(node_type);
@@ -813,7 +807,17 @@ pub fn node_modify_clear_trigger(nodes_dir: &Path, node_type: &str) -> CliResult
             node_type: node_type.to_string(),
         });
     }
-    refuse_python_node_modify(&node_dir, node_type)?;
+    if node_dir.join("node.py").is_file() {
+        return modify_python_node(
+            &nodes_dir,
+            &node_dir,
+            PythonNodeEdit {
+                policy: PythonPolicyEdit::ClearTrigger,
+                ..PythonNodeEdit::default()
+            },
+        )
+        .map(|_| ());
+    }
     let lib_path = node_dir.join("src/lib.rs");
     let source = std::fs::read_to_string(&lib_path)?;
     if !templates::is_macro_based(&source) {
@@ -830,20 +834,14 @@ pub fn node_modify_clear_trigger(nodes_dir: &Path, node_type: &str) -> CliResult
 }
 
 /// Enable/disable the `external` (self-triggering ingress/driver)
-/// policy on a node.
+/// policy on a Rust macro or Python node.
 ///
-/// For macro nodes this toggles the `external` token in the
-/// `#[cerulion_node(...)]` attribute via
-/// `templates::toggle_macro_external_flag`. Raw-FFI nodes have no
-/// equivalent macro arg; calling on a raw-FFI source returns a
-/// descriptive error rather than silently no-op'ing.
+/// For Rust macro nodes this toggles `external` in `#[cerulion_node(...)]`;
+/// for Python nodes it updates `@cerulion.node(...)` in `node.py`. Raw-FFI
+/// nodes have no equivalent attribute and return an error.
 ///
-/// Enabling `external` here (i.e. `node modify --policy external`)
-/// only flips the macro token — it deliberately does NOT inject the
-/// required `external_source()` method (unlike `node create`, which
-/// scaffolds a `HostDriven` stub). The macro then emits a hard
-/// compile error naming exactly what to add, so the user chooses the
-/// real source (`ExternalSource::Fd`/`Blocking`/`HostDriven`).
+/// Enabling `external` here flips only the policy marker and does not
+/// inject `external_source()`, so the author chooses the real source.
 pub fn node_modify_ext_trigger(nodes_dir: &Path, node_type: &str, ext: bool) -> CliResult<()> {
     let (_lock, nodes_dir) = acquire_workspace_lock(nodes_dir)?;
     let node_dir = nodes_dir.join(node_type);
@@ -852,7 +850,21 @@ pub fn node_modify_ext_trigger(nodes_dir: &Path, node_type: &str, ext: bool) -> 
             node_type: node_type.to_string(),
         });
     }
-    refuse_python_node_modify(&node_dir, node_type)?;
+    if node_dir.join("node.py").is_file() {
+        return modify_python_node(
+            &nodes_dir,
+            &node_dir,
+            PythonNodeEdit {
+                policy: if ext {
+                    PythonPolicyEdit::Set(&MacroPolicy::External)
+                } else {
+                    PythonPolicyEdit::DisableExternal
+                },
+                ..PythonNodeEdit::default()
+            },
+        )
+        .map(|_| ());
+    }
 
     let lib_path = node_dir.join("src/lib.rs");
     let source = std::fs::read_to_string(&lib_path)?;
@@ -872,20 +884,18 @@ pub fn node_modify_ext_trigger(nodes_dir: &Path, node_type: &str, ext: bool) -> 
     Ok(())
 }
 
-/// Set the trigger policy on a macro node by mutating the
-/// `#[cerulion_node(...)]` argument list. The supplied `policy`
-/// determines the resulting macro args:
+/// Set the trigger policy on a Rust macro or Python node.
 ///
-/// - `Period { period_ms }` → `period_ms = N` (strips other policy keys)
-/// - `Sync { window_ms }` → `sync_window_ms = N` (strips other policy keys)
-/// - `External` → `external` (strips other policy keys)
-/// - `DataTrigger { input_name }` is rejected here — DataTrigger is
-///   carried by `#[input(trigger)]` on the input field, not by a
-///   node-level macro arg. Callers handle DataTrigger at the
-///   `node_modify_add_port(... is_trigger=true)` site.
+/// - `Period { period_ms }` → `period_ms = N`
+/// - `Sync { window_ms }` → `sync_window_ms = N`
+/// - `UnboundedSync` → `unbounded_sync`
+/// - `External` → `external`
+/// - `DataTrigger { input_name }` is applied directly for Python nodes;
+///   for Rust macro nodes it is rejected here because `#[input(trigger)]`
+///   lives on the field (handled via `node_modify_add_port` or
+///   `node_modify_promote_input_to_trigger`).
 ///
-/// Raw-FFI nodes are not supported; the caller errors with a
-/// descriptive message when this is invoked on raw-FFI source.
+/// Raw-FFI nodes return a descriptive error.
 pub fn node_modify_set_policy(
     nodes_dir: &Path,
     node_type: &str,
@@ -899,7 +909,17 @@ pub fn node_modify_set_policy(
             node_type: node_type.to_string(),
         });
     }
-    refuse_python_node_modify(&node_dir, node_type)?;
+    if node_dir.join("node.py").is_file() {
+        return modify_python_node(
+            &nodes_dir,
+            &node_dir,
+            PythonNodeEdit {
+                policy: PythonPolicyEdit::Set(policy),
+                ..PythonNodeEdit::default()
+            },
+        )
+        .map(|_| ());
+    }
     let lib_path = node_dir.join("src/lib.rs");
     let source = std::fs::read_to_string(&lib_path)?;
     if !templates::is_macro_based(&source) {
@@ -950,12 +970,10 @@ pub fn node_modify_set_sync(nodes_dir: &Path, node_type: &str, window_ms: u64) -
     )
 }
 
-/// Promote an existing `#[input] NAME: T` field on the node to
-/// `#[input(trigger)] NAME: T`, AND clear any conflicting
-/// node-level policy args. The input must already exist.
+/// Promote an existing input on a Rust macro or Python node to be the
+/// data trigger and clear any conflicting node-level policy args.
 ///
-/// Errors if the named input doesn't exist or if the node is
-/// raw-FFI (no field-attribute path).
+/// Errors if the named input does not exist or if the node is raw-FFI.
 pub fn node_modify_promote_input_to_trigger(
     nodes_dir: &Path,
     node_type: &str,
@@ -968,7 +986,19 @@ pub fn node_modify_promote_input_to_trigger(
             node_type: node_type.to_string(),
         });
     }
-    refuse_python_node_modify(&node_dir, node_type)?;
+    if node_dir.join("node.py").is_file() {
+        return modify_python_node(
+            &nodes_dir,
+            &node_dir,
+            PythonNodeEdit {
+                policy: PythonPolicyEdit::Set(&MacroPolicy::DataTrigger {
+                    input_name: input_name.to_string(),
+                }),
+                ..PythonNodeEdit::default()
+            },
+        )
+        .map(|_| ());
+    }
     let metadata = parse_node_metadata(&node_dir)?;
     let input_exists = metadata.inputs.iter().any(|p| p.name == input_name);
     if !input_exists {
@@ -1231,7 +1261,8 @@ pub fn node_build_with_progress(
 /// [`check_rust`](crate::rust_setup::check_rust) returns after it installed
 /// Rust there and `PATH` does not find it yet. That directory also goes first
 /// on cargo's `PATH`, so Cargo runs the `rustc` installed beside it. `None`
-/// runs the `cargo` on `PATH`.
+/// runs the `cargo` on `PATH`, or Cargo's home `bin` directory when `PATH`
+/// does not have `cargo`.
 pub fn node_build_with_cargo_dir(
     workspace_root: &Path,
     node_type: &str,
@@ -1394,6 +1425,7 @@ fn build_node(
         // Cargo runs; a build takes minutes and writes nothing the lock guards.
         let (_lock, _) = acquire_workspace_lock(&nodes_dir)?;
         let python = resolve_python(&node_dir);
+        crate::py_lint::check(&python, &node_dir.join("node.py"), node_type)?;
         regenerate_python_info_with(&node_dir, node_type, &python)?;
         let paths = query_python_paths(&python).map_err(|reason| CliError::BuildFailed {
             target: node_type.to_string(),
@@ -1460,11 +1492,19 @@ fn build_node(
         warn_unsatisfied_deps(node_type, &tool);
     }
 
-    // `check_rust` returns only a directory it already placed on a PATH, so
-    // the join cannot fail for it; a directory that cannot be joined runs the
-    // `cargo` on PATH, which fails with the not-found error below.
+    // Use an explicit `cargo_dir` when given (for example after `check_rust`
+    // installed Rust there); otherwise, when `PATH` has no `cargo`, fall back
+    // to Cargo's home `bin` directory if `cargo` is installed there. Putting
+    // that directory first on `PATH` lets Cargo find the `rustc` installed
+    // beside it. If `PATH` cannot include the directory, fall back to plain
+    // `cargo`, which fails with the not-found error below.
     let path = std::env::var_os("PATH").unwrap_or_default();
-    let mut cmd = match cargo_dir
+    let fallback_dir = cargo_dir
+        .is_none()
+        .then(|| crate::rust_setup::fallback_cargo_dir(&path, workspace_root))
+        .flatten();
+    let effective_cargo_dir = cargo_dir.or(fallback_dir.as_deref());
+    let mut cmd = match effective_cargo_dir
         .and_then(|dir| Some((dir, crate::rust_setup::path_with_front(dir, &path)?)))
     {
         Some((dir, path)) => {
@@ -1472,7 +1512,22 @@ fn build_node(
             cmd.env("PATH", path);
             cmd
         }
-        None => std::process::Command::new("cargo"),
+        None => {
+            // `cargo` is on `PATH` as seen from the workspace root. Spawn it
+            // with each relative `PATH` entry made absolute against that
+            // root, because the lookup by name uses this process's current
+            // directory, which can be a subdirectory such as `graphs/`.
+            let mut cmd = std::process::Command::new("cargo");
+            // An unset PATH means the system default search path; leave it
+            // unset so cargo installed there is still found.
+            if let Some(path) = std::env::var_os("PATH") {
+                cmd.env(
+                    "PATH",
+                    crate::rust_setup::path_absolute_from(&path, workspace_root),
+                );
+            }
+            cmd
+        }
     };
     cmd.args(cargo_build_args(node_type, release, &features));
     cmd.current_dir(workspace_root);
@@ -1839,6 +1894,15 @@ fn regenerate_info_block_with_port_schemas(
     json: &str,
     port_schemas: Option<&str>,
 ) -> CliResult<String> {
+    regenerate_info_block_with_host_spec(source, json, port_schemas, None)
+}
+
+fn regenerate_info_block_with_host_spec(
+    source: &str,
+    json: &str,
+    port_schemas: Option<&str>,
+    host_spec: Option<&str>,
+) -> CliResult<String> {
     let start_marker = "// CERULION:INFO_START";
     let end_marker = "// CERULION:INFO_END";
     let start = source
@@ -1849,17 +1913,94 @@ fn regenerate_info_block_with_port_schemas(
         .ok_or_else(|| CliError::Validation("missing CERULION:INFO_END marker".to_string()))?;
     let end = start + end_rel + end_marker.len();
     let escaped = json.replace('\\', "\\\\").replace('"', "\\\"");
+    let has_host_spec_arg = source.contains("host_spec: HOST_SPEC");
+    let emit_host_spec = host_spec.is_some() || has_host_spec_arg;
+    let host_spec_line = if emit_host_spec {
+        let spec_escaped = host_spec
+            .unwrap_or("")
+            .replace('\\', "\\\\")
+            .replace('"', "\\\"");
+        format!("static HOST_SPEC: &[u8] = b\"{spec_escaped}\\0\";\n")
+    } else {
+        String::new()
+    };
     let schemas_line = port_schemas
         .map(|schemas| format!("{PORT_SCHEMAS_MARKER}{schemas}\n"))
         .unwrap_or_default();
     let block = format!(
-        "// CERULION:INFO_START\nstatic INFO_BYTES: &[u8] = b\"{escaped}\\0\";\n{schemas_line}// CERULION:INFO_END"
+        "// CERULION:INFO_START\nstatic INFO_BYTES: &[u8] = b\"{escaped}\\0\";\n{host_spec_line}{schemas_line}// CERULION:INFO_END"
     );
-    let mut result = String::with_capacity(source.len() + block.len());
+    let mut result = String::with_capacity(source.len() + block.len() + 32);
     result.push_str(&source[..start]);
     result.push_str(&block);
-    result.push_str(&source[end..]);
+    let tail = &source[end..];
+    if emit_host_spec && !has_host_spec_arg {
+        if let Some(rewritten) = wire_host_spec_into_export(tail) {
+            result.push_str(&rewritten);
+        } else if host_spec.is_some() {
+            return Err(CliError::Validation(
+                "cannot wire `host_spec: HOST_SPEC` into `export_node!` in src/lib.rs; \
+                 add `host_spec: HOST_SPEC` to `cerulion_pynode::export_node!`"
+                    .to_string(),
+            ));
+        } else {
+            result.push_str(tail);
+        }
+    } else {
+        result.push_str(tail);
+    }
     Ok(result)
+}
+
+fn wire_host_spec_into_export(tail: &str) -> Option<String> {
+    let export_start = tail.find("export_node!")?;
+    let brace_open = tail[export_start..].find('{')? + export_start;
+    let brace_close = tail[brace_open..].find('}')? + brace_open;
+    let body = &tail[brace_open + 1..brace_close];
+    let info_rel = body.find("info:")?;
+    let after_info = &body[info_rel + "info:".len()..];
+    let trimmed_ws = after_info.trim_start_matches([' ', '\t']);
+    let rest_after_ident = trimmed_ws.strip_prefix("INFO_BYTES")?;
+    let ident_end_in_body =
+        info_rel + "info:".len() + (after_info.len() - trimmed_ws.len()) + "INFO_BYTES".len();
+    let after_ident_trimmed = rest_after_ident.trim_start();
+    let (comma_consumed, remaining_after_comma) = match after_ident_trimmed.strip_prefix(',') {
+        Some(rest) => (true, rest),
+        None => (false, after_ident_trimmed),
+    };
+    if !remaining_after_comma.trim().is_empty() {
+        return None;
+    }
+    let line_start = body[..info_rel].rfind('\n').map_or(0, |idx| idx + 1);
+    let indent: String = body[line_start..info_rel]
+        .chars()
+        .take_while(|c| *c == ' ' || *c == '\t')
+        .collect();
+    let trailing_comma = if comma_consumed { "," } else { "" };
+    let insert_at = brace_open + 1 + ident_end_in_body;
+    let mut out = String::with_capacity(tail.len() + 32);
+    out.push_str(&tail[..insert_at]);
+    out.push(',');
+    out.push('\n');
+    out.push_str(&indent);
+    out.push_str("host_spec: HOST_SPEC");
+    out.push_str(trailing_comma);
+    out.push('\n');
+    out.push_str(&tail[brace_close..]);
+    Some(out)
+}
+
+/// Why a Python node declaration that carries `publisher_for_every_output` is
+/// refused: only the `#[cerulion_node]` macro sets that key.
+const PYTHON_PUBLISHER_KEY_REFUSAL: &str = "`publisher_for_every_output` is set by the \
+     `#[cerulion_node]` macro and cannot appear in a Python node declaration";
+
+/// The refusal of a Python node declaration that sets a key only the
+/// `#[cerulion_node]` macro sets, or `None` when it sets none.
+fn python_declaration_refusal(value: &serde_json::Value) -> Option<String> {
+    value
+        .get("publisher_for_every_output")
+        .map(|_| PYTHON_PUBLISHER_KEY_REFUSAL.to_string())
 }
 
 /// Moves each port's `schema` name out of the Python info document: the
@@ -2004,20 +2145,28 @@ fn python_paths_for_new_node(
 
 fn regenerate_python_info_with(node_dir: &Path, node_type: &str, python: &Path) -> CliResult<()> {
     static COUNTER: AtomicU64 = AtomicU64::new(0);
+    let seq = COUNTER.fetch_add(1, Ordering::Relaxed);
     let info_path = node_dir.join(format!(
         ".cerulion_info.{}.{}.json",
         std::process::id(),
-        COUNTER.fetch_add(1, Ordering::Relaxed)
+        seq
     ));
-    let file = std::fs::OpenOptions::new()
-        .write(true)
-        .create_new(true)
-        .open(&info_path)
-        .map_err(|error| CliError::BuildFailed {
-            target: node_type.to_string(),
-            reason: format!("python metadata temp file {}: {error}", info_path.display()),
-        })?;
-    drop(file);
+    let host_spec_path = node_dir.join(format!(
+        ".cerulion_host_spec.{}.{}.json",
+        std::process::id(),
+        seq
+    ));
+    for path in [&info_path, &host_spec_path] {
+        let file = std::fs::OpenOptions::new()
+            .write(true)
+            .create_new(true)
+            .open(path)
+            .map_err(|error| CliError::BuildFailed {
+                target: node_type.to_string(),
+                reason: format!("python metadata temp file {}: {error}", path.display()),
+            })?;
+        drop(file);
+    }
     // The import path the embedded host resolves at run time, so the build
     // imports `node.py` against the same modules the node will: a file beside
     // `node.py` first (the host's node-directory finder outranks every path
@@ -2046,6 +2195,11 @@ classes = [value for value in vars(module).values()
 if len(classes) != 1:
     raise RuntimeError("expected exactly one decorated node class")
 pathlib.Path(sys.argv[1]).write_text(classes[0].__cerulion_info__(), encoding="utf-8")
+host_spec = getattr(classes[0], "__cerulion_host_spec__", None)
+pathlib.Path(sys.argv[2]).write_text(
+    host_spec() if callable(host_spec) else "",
+    encoding="utf-8",
+)
 try:
     from cerulion.msgs._stubs import write_workspace_stubs
 except ImportError:
@@ -2057,10 +2211,12 @@ if write_workspace_stubs is not None:
         print(f"warning: the workspace type stubs were not written: {error}", file=sys.stderr)
 "#;
     let _remove_info = RemoveOnDrop(info_path.clone());
+    let _remove_host_spec = RemoveOnDrop(host_spec_path.clone());
     let output = std::process::Command::new(python)
         .arg("-c")
         .arg(script)
         .arg(&info_path)
+        .arg(&host_spec_path)
         .current_dir(node_dir)
         .env(
             "CERULION_WORKSPACE",
@@ -2123,15 +2279,59 @@ if write_workspace_stubs is not None:
                 .to_string(),
         });
     }
+    if let Some(reason) = python_declaration_refusal(&value) {
+        return Err(CliError::BuildFailed {
+            target: node_type.to_string(),
+            reason,
+        });
+    }
     let (info_json, port_schemas) =
         split_port_schemas(value).map_err(|reason| CliError::BuildFailed {
             target: node_type.to_string(),
             reason: format!("python metadata generation produced invalid JSON: {reason}"),
         })?;
+    let host_spec_raw =
+        std::fs::read_to_string(&host_spec_path).map_err(|error| CliError::BuildFailed {
+            target: node_type.to_string(),
+            reason: format!("python host spec generation failed: {error}"),
+        })?;
+    let host_spec_json = if host_spec_raw.trim().is_empty() {
+        None
+    } else {
+        let mut docs =
+            serde_json::Deserializer::from_str(&host_spec_raw).into_iter::<serde_json::Value>();
+        let doc = docs
+            .next()
+            .transpose()
+            .map_err(|error| CliError::BuildFailed {
+                target: node_type.to_string(),
+                reason: format!("python host spec generation produced invalid JSON: {error}"),
+            })?;
+        match (doc, docs.next()) {
+            (Some(val), None) if val.is_object() => Some(serde_json::to_string(&val).map_err(
+                |error| CliError::BuildFailed {
+                    target: node_type.to_string(),
+                    reason: format!("python host spec serialization failed: {error}"),
+                },
+            )?),
+            _ => {
+                return Err(CliError::BuildFailed {
+                    target: node_type.to_string(),
+                    reason:
+                        "python host spec generation produced invalid JSON: expected one object"
+                            .to_string(),
+                });
+            }
+        }
+    };
     let lib_path = node_dir.join("src/lib.rs");
     let source = std::fs::read_to_string(&lib_path)?;
-    let updated =
-        regenerate_info_block_with_port_schemas(&source, &info_json, port_schemas.as_deref())?;
+    let updated = regenerate_info_block_with_host_spec(
+        &source,
+        &info_json,
+        port_schemas.as_deref(),
+        host_spec_json.as_deref(),
+    )?;
     std::fs::write(lib_path, updated)?;
     Ok(())
 }
@@ -2567,6 +2767,48 @@ mod tests {
     }
 
     #[test]
+    fn test_regenerate_info_block_bakes_host_spec_and_upgrades_three_arg_export() {
+        let legacy = "// SPDX-License-Identifier: AGPL-3.0-only\n// CERULION:INFO_START\nstatic INFO_BYTES: &[u8] = b\"{}\\0\";\n// CERULION:INFO_END\n\ncerulion_pynode::export_node! {\n    module: \"node\",\n    sys_path: [],\n    info: INFO_BYTES\n}\n";
+        let spec = r#"{"class_name":"S","state_fields":[],"custom_state":false,"accumulate_caps":[],"external":false}"#;
+        let updated = regenerate_info_block_with_host_spec(
+            legacy,
+            r#"{"inputs":[],"outputs":[]}"#,
+            None,
+            Some(spec),
+        )
+        .unwrap();
+        assert!(updated.contains("static HOST_SPEC: &[u8] = b\"{\\\"class_name\\\":\\\"S\\\""));
+        assert!(updated.contains("    info: INFO_BYTES,\n    host_spec: HOST_SPEC\n}"));
+        let second = regenerate_info_block_with_host_spec(
+            &updated,
+            r#"{"inputs":[],"outputs":[]}"#,
+            None,
+            Some(spec),
+        )
+        .unwrap();
+        assert_eq!(second, updated);
+
+        let trailing = "// SPDX-License-Identifier: AGPL-3.0-only\n// CERULION:INFO_START\nstatic INFO_BYTES: &[u8] = b\"{}\\0\";\n// CERULION:INFO_END\n\ncerulion_pynode::export_node! {\n    module: \"node\",\n    sys_path: [],\n    info: INFO_BYTES,\n}\n";
+        let upgraded_trailing = regenerate_info_block_with_host_spec(
+            trailing,
+            r#"{"inputs":[],"outputs":[]}"#,
+            None,
+            Some(spec),
+        )
+        .unwrap();
+        assert!(upgraded_trailing.contains("    info: INFO_BYTES,\n    host_spec: HOST_SPEC,\n}"));
+
+        let custom = "// CERULION:INFO_START\nstatic INFO_BYTES: &[u8] = b\"{}\\0\";\n// CERULION:INFO_END\nfn custom() {}\n";
+        assert!(regenerate_info_block_with_host_spec(
+            custom,
+            r#"{"inputs":[],"outputs":[]}"#,
+            None,
+            Some(spec),
+        )
+        .is_err());
+    }
+
+    #[test]
     fn test_node_create_source_has_prelude() {
         let (_tmp, nodes_dir, cargo_toml) = setup_workspace();
         node_create(&nodes_dir, &cargo_toml, "camera", None).unwrap();
@@ -2642,6 +2884,29 @@ mod tests {
         let none: serde_json::Value =
             serde_json::from_str(r#"{"inputs":["inp"],"outputs":[]}"#).unwrap();
         assert_eq!(split_port_schemas(none).unwrap().1, None);
+    }
+
+    #[test]
+    fn a_python_declaration_that_sets_publisher_for_every_output_is_refused() {
+        let declaration = |key: &str| {
+            serde_json::from_str::<serde_json::Value>(&format!(
+                r#"{{"inputs":[],"outputs":[{{"name":"out","schema_hash":7}}]{key}}}"#
+            ))
+            .unwrap()
+        };
+        let refusal = "`publisher_for_every_output` is set by the `#[cerulion_node]` macro and \
+                       cannot appear in a Python node declaration";
+        for set in [
+            r#","publisher_for_every_output":true"#,
+            r#","publisher_for_every_output":false"#,
+        ] {
+            assert_eq!(
+                python_declaration_refusal(&declaration(set)).as_deref(),
+                Some(refusal),
+                "{set}"
+            );
+        }
+        assert_eq!(python_declaration_refusal(&declaration("")), None);
     }
 
     #[test]
@@ -2755,7 +3020,7 @@ mod tests {
                 .unwrap_err();
         assert_eq!(
             err.to_string(),
-            "Python nodes need a trigger policy: pass -T SCHEMA NAME or --policy period_ms=N (Python nodes cannot be modified after creation)"
+            "Python nodes need a trigger policy: pass -T SCHEMA NAME or --policy SPEC"
         );
         assert!(!nodes_dir.join("missing_policy").exists());
     }
@@ -2822,7 +3087,12 @@ mod tests {
             ("kw".to_string(), "pkg/class".to_string()),
             ("deep".to_string(), "a/b/C".to_string()),
         ];
-        let source = templates::generate_python_node_py(&inputs, &outputs, "period_ms=1", &[]);
+        let source = templates::generate_python_node_py(
+            &inputs,
+            &outputs,
+            &MacroPolicy::Period { period_ms: 1 },
+            &[],
+        );
         assert!(source.contains("    inp = cerulion.input(\"pkg/Q\\\"uo\\\\te\\nd\")\n"));
         assert!(source.contains("from cerulion.msgs.pkg import Plain\n"));
         assert!(source.contains("    out = cerulion.output(Plain)\n"));
@@ -2842,7 +3112,12 @@ mod tests {
             ("out".to_string(), "std_msgs/Header".to_string()),
             ("raw".to_string(), "Reading".to_string()),
         ];
-        let source = templates::generate_python_node_py(&inputs, &outputs, "period_ms=1", &[]);
+        let source = templates::generate_python_node_py(
+            &inputs,
+            &outputs,
+            &MacroPolicy::Period { period_ms: 1 },
+            &[],
+        );
         assert_eq!(
             source.split("\n\n\n").next().unwrap(),
             "import cerulion\n\
@@ -2868,7 +3143,12 @@ mod tests {
             ("d".to_string(), "Reading".to_string()),
             ("e".to_string(), "std_msgs/Int32".to_string()),
         ];
-        let source = templates::generate_python_node_py(&inputs, &[], "period_ms=1", &[]);
+        let source = templates::generate_python_node_py(
+            &inputs,
+            &[],
+            &MacroPolicy::Period { period_ms: 1 },
+            &[],
+        );
         assert_eq!(
             source.split("\n\n\n").next().unwrap(),
             "import cerulion\n\
@@ -2956,24 +3236,80 @@ mod tests {
     }
 
     #[test]
-    fn python_prerequisite_failure_creates_no_directory() {
+    fn python_sync_and_external_policies_emit_their_declarations() {
         let (_tmp, nodes_dir, cargo_toml) = setup_workspace();
-        let options = NodeCreateOptions {
-            language: NodeLanguage::Python,
-            ..NodeCreateOptions::default()
-        };
-        let err = node_create_with_options(
-            &nodes_dir,
-            &cargo_toml,
-            "unsupported",
-            Some(MacroPolicy::External),
-            &options,
-        )
-        .unwrap_err();
-        assert!(err
-            .to_string()
-            .contains("Python node policy is not supported by the Python decorator"));
-        assert!(!nodes_dir.join("unsupported").exists());
+        let port = |name: &str| ("geometry_msgs/Vector3".to_string(), name.to_string());
+        for (node, policy, decorator, inputs) in [
+            (
+                "bounded",
+                MacroPolicy::Sync { window_ms: 25 },
+                "sync_window_ms=25",
+                vec![port("left"), port("right")],
+            ),
+            (
+                "unbounded",
+                MacroPolicy::UnboundedSync,
+                "unbounded_sync=True",
+                vec![port("left"), port("right")],
+            ),
+            (
+                "ingress",
+                MacroPolicy::External,
+                "external=True",
+                vec![port("left")],
+            ),
+        ] {
+            let external = matches!(policy, MacroPolicy::External);
+            let options = NodeCreateOptions {
+                inputs,
+                language: NodeLanguage::Python,
+                ..NodeCreateOptions::default()
+            };
+            node_create_with_options(
+                &nodes_dir,
+                &cargo_toml,
+                node,
+                Some(policy.clone()),
+                &options,
+            )
+            .unwrap();
+            let dir = nodes_dir.join(node);
+            let source = std::fs::read_to_string(dir.join("node.py")).unwrap();
+            assert!(source.contains(&format!("@cerulion.node({decorator})")));
+            assert_eq!(
+                source.matches("trigger=True").count(),
+                if external { 0 } else { 2 }
+            );
+            assert_eq!(
+                source.contains("def external_source(self):\n        return cerulion.ExternalSource.host_driven()"),
+                external
+            );
+            assert_eq!(parse_node_metadata(&dir).unwrap().policy, Some(policy));
+        }
+        for (policy, trigger, expected) in [
+            (
+                MacroPolicy::UnboundedSync,
+                None,
+                "aligns two or more inputs",
+            ),
+            (
+                MacroPolicy::External,
+                Some("left".to_string()),
+                "-T declares a data-trigger input",
+            ),
+        ] {
+            let options = NodeCreateOptions {
+                inputs: vec![port("left")],
+                trigger,
+                language: NodeLanguage::Python,
+                ..NodeCreateOptions::default()
+            };
+            let err =
+                node_create_with_options(&nodes_dir, &cargo_toml, "bad", Some(policy), &options)
+                    .unwrap_err();
+            assert!(err.to_string().contains(expected), "{err}");
+            assert!(!nodes_dir.join("bad").exists());
+        }
     }
 
     #[test]
@@ -2998,57 +3334,93 @@ mod tests {
     }
 
     #[test]
-    fn python_node_refuses_every_modify_verb() {
-        let (_tmp, nodes_dir, cargo_toml) = setup_workspace();
-        let options = NodeCreateOptions {
-            language: NodeLanguage::Python,
-            inputs: vec![("geometry_msgs/Vector3".to_string(), "inp".to_string())],
-            outputs: vec![("geometry_msgs/Vector3".to_string(), "out".to_string())],
-            ..NodeCreateOptions::default()
-        };
-        node_create_with_options(
-            &nodes_dir,
-            &cargo_toml,
-            "python_node",
-            Some(MacroPolicy::Period { period_ms: 1 }),
-            &options,
-        )
-        .unwrap();
-        let lib_path = nodes_dir.join("python_node/src/lib.rs");
-        let py_path = nodes_dir.join("python_node/node.py");
-        let expected = "node 'python_node' is a Python node; edit nodes/python_node/node.py and run `cerulion node build python_node`";
-        let verbs: [Box<dyn Fn() -> CliResult<()> + '_>; 7] = [
-            Box::new(|| {
-                node_modify_add_port(
-                    &nodes_dir,
-                    "python_node",
-                    "extra",
-                    Some("geometry_msgs/Vector3"),
-                    true,
-                    false,
-                )
-            }),
-            Box::new(|| node_modify_clear_trigger(&nodes_dir, "python_node")),
-            Box::new(|| node_modify_ext_trigger(&nodes_dir, "python_node", true)),
-            Box::new(|| {
-                node_modify_set_policy(
-                    &nodes_dir,
-                    "python_node",
-                    &MacroPolicy::Period { period_ms: 2 },
-                )
-            }),
-            Box::new(|| node_modify_set_period(&nodes_dir, "python_node", 2)),
-            Box::new(|| node_modify_set_sync(&nodes_dir, "python_node", 2)),
-            Box::new(|| node_modify_promote_input_to_trigger(&nodes_dir, "python_node", "inp")),
-        ];
-        for modify in verbs {
-            let lib_before = std::fs::read(&lib_path).unwrap();
-            let py_before = std::fs::read(&py_path).unwrap();
-            let err = modify().unwrap_err();
-            assert_eq!(err.to_string(), expected);
-            assert_eq!(std::fs::read(&lib_path).unwrap(), lib_before);
-            assert_eq!(std::fs::read(&py_path).unwrap(), py_before);
+    fn python_modify_applies_ports_and_policy_as_one_transaction() {
+        let (_tmp, nodes_dir, _) = setup_workspace();
+        let node_dir = nodes_dir.join("python_node");
+        std::fs::create_dir_all(&node_dir).unwrap();
+        let py_path = node_dir.join("node.py");
+        let original = b"import cerulion\n@cerulion.node(period_ms=20)\nclass Node:\n    def tick(self): pass\n";
+        std::fs::write(&py_path, original).unwrap();
+        let inputs = [("Vector3".to_string(), "reading".to_string())];
+        let outputs = [("Vector3".to_string(), "result".to_string())];
+        let duplicate = [("Vector3".to_string(), "reading".to_string())];
+        let sync = MacroPolicy::UnboundedSync;
+        for (outputs, policy, expected) in [
+            (&duplicate[..], PythonPolicyEdit::Keep, "already exists"),
+            (&outputs[..], PythonPolicyEdit::Set(&sync), "at least two"),
+        ] {
+            let err = node_modify_python(
+                &nodes_dir,
+                "python_node",
+                PythonNodeEdit {
+                    inputs: &inputs,
+                    outputs,
+                    policy,
+                },
+            )
+            .unwrap_err();
+            assert!(err.to_string().contains(expected), "{err}");
+            assert_eq!(std::fs::read(&py_path).unwrap(), original);
         }
+        assert_eq!(
+            node_modify_python(
+                &nodes_dir,
+                "python_node",
+                PythonNodeEdit {
+                    inputs: &inputs,
+                    outputs: &outputs,
+                    policy: PythonPolicyEdit::Set(&MacroPolicy::DataTrigger {
+                        input_name: "reading".to_string(),
+                    }),
+                },
+            )
+            .unwrap(),
+            Some(true)
+        );
+        let after = std::fs::read_to_string(&py_path).unwrap();
+        assert!(after.contains("from cerulion.msgs.geometry_msgs import Vector3"));
+        assert!(after.contains("@cerulion.node(trigger=\"reading\")"));
+        assert!(after.contains("reading = cerulion.input(Vector3, trigger=True)"));
+        assert!(after.contains("result = cerulion.output(Vector3)"));
+        assert!(after.ends_with("    def tick(self): pass\n"));
+        assert_eq!(std::fs::read_dir(&node_dir).unwrap().count(), 1);
+    }
+
+    #[test]
+    fn denied_python_build_never_imports_the_node_or_spawns_cargo() {
+        let (_tmp, nodes_dir, _) = setup_workspace();
+        let node_dir = nodes_dir.join("probe");
+        std::fs::create_dir_all(&node_dir).unwrap();
+        let sentinel = b"import time as t\nopen('was_imported', 'w').close()\n";
+        let path = node_dir.join("node.py");
+        let mut source = sentinel.to_vec();
+        source.extend(b"t.time_ns()\n");
+        std::fs::write(&path, &source).unwrap();
+        let err = node_build_with_progress(
+            nodes_dir.parent().unwrap(),
+            "probe",
+            false,
+            &mut |_| {},
+            &mut |_| panic!("Cargo must not be reached"),
+        )
+        .unwrap_err();
+        assert!(matches!(err, CliError::BuildFailed { .. }));
+        assert!(
+            err.to_string().contains("node.py:3:1: DENY: time.time_ns"),
+            "{err}"
+        );
+        assert!(!node_dir.join("was_imported").exists());
+
+        std::fs::write(path, sentinel).unwrap();
+        let err =
+            regenerate_python_info_with(&node_dir, "probe", Path::new("python3")).unwrap_err();
+        assert!(err
+            .to_string()
+            .contains("expected exactly one decorated node class"));
+        assert!(
+            node_dir.join("was_imported").exists(),
+            "the metadata import must trip the sentinel"
+        );
     }
 
     /// Writes a `/bin/sh` stub running `body` at `path`, and returns once it
@@ -3244,7 +3616,7 @@ mod tests {
                 &[],
             )
             .unwrap(),
-            "// SPDX-License-Identifier: AGPL-3.0-only\n// CERULION:INFO_START\nstatic INFO_BYTES: &[u8] = b\"{\\\"inputs\\\":[{\\\"name\\\":\\\"inp\\\",\\\"schema_hash\\\":0}],\\\"outputs\\\":[{\\\"max_slice_len_default\\\":null,\\\"name\\\":\\\"out\\\",\\\"promise_within_ms\\\":null,\\\"schema_hash\\\":0,\\\"wire_fixed_size\\\":null}],\\\"policy\\\":{\\\"period_ms\\\":100}}\\0\";\n// CERULION:PORT_SCHEMAS {\"inputs\":{\"inp\":\"geometry_msgs/Vector3\"},\"outputs\":{\"out\":\"geometry_msgs/Vector3\"}}\n// CERULION:INFO_END\n\ncerulion_pynode::export_node! {\n    module: \"node\",\n    sys_path: [\n// CERULION:SYSPATH_START\n    \"/workspace/nodes/echo\",\n// CERULION:SYSPATH_END\n    ],\n    info: INFO_BYTES\n}\n"
+            "// SPDX-License-Identifier: AGPL-3.0-only\n// CERULION:INFO_START\nstatic INFO_BYTES: &[u8] = b\"{\\\"inputs\\\":[{\\\"name\\\":\\\"inp\\\",\\\"schema_hash\\\":0}],\\\"outputs\\\":[{\\\"max_slice_len_default\\\":null,\\\"name\\\":\\\"out\\\",\\\"promise_within_ms\\\":null,\\\"schema_hash\\\":0,\\\"wire_fixed_size\\\":null}],\\\"policy\\\":{\\\"period_ms\\\":100}}\\0\";\nstatic HOST_SPEC: &[u8] = b\"\\0\";\n// CERULION:PORT_SCHEMAS {\"inputs\":{\"inp\":\"geometry_msgs/Vector3\"},\"outputs\":{\"out\":\"geometry_msgs/Vector3\"}}\n// CERULION:INFO_END\n\ncerulion_pynode::export_node! {\n    module: \"node\",\n    sys_path: [\n// CERULION:SYSPATH_START\n    \"/workspace/nodes/echo\",\n// CERULION:SYSPATH_END\n    ],\n    info: INFO_BYTES,\n    host_spec: HOST_SPEC\n}\n"
         );
         // A node with no ports carries no schema line, so the block stays the
         // shape `regenerate_info_block` writes for it.
@@ -3258,7 +3630,7 @@ mod tests {
         .unwrap()
         .contains("CERULION:PORT_SCHEMAS"));
         assert_eq!(
-            templates::generate_python_node_py(&inputs, &outputs, "period_ms=100", &[]),
+            templates::generate_python_node_py(&inputs, &outputs, &MacroPolicy::Period { period_ms: 100 }, &[]),
             "import cerulion\nfrom cerulion.msgs.geometry_msgs import Vector3\n\n\n@cerulion.node(period_ms=100)\nclass Node:\n    inp = cerulion.input(Vector3)\n    out = cerulion.output(Vector3)\n\n    def tick(self):\n        msg = self.inp\n        if msg is None:  # no frame received yet\n            return\n        out = self.out  # first touch loans the output; it is committed at tick end\n        # copy fields here, e.g. out.x = msg.x\n"
         );
     }
@@ -3282,8 +3654,12 @@ mod tests {
         ];
         let triggers = python_trigger_inputs(Some(&MacroPolicy::Sync { window_ms: 10 }), &inputs);
         assert_eq!(triggers, vec!["left".to_string(), "right".to_string()]);
-        let source =
-            templates::generate_python_node_py(&inputs, &[], "sync_window_ms=10", &triggers);
+        let source = templates::generate_python_node_py(
+            &inputs,
+            &[],
+            &MacroPolicy::Sync { window_ms: 10 },
+            &triggers,
+        );
         assert!(source.contains("left = cerulion.input(Probe, trigger=True)"));
         assert!(source.contains("right = cerulion.input(Probe, trigger=True)"));
         assert_eq!(
@@ -3305,7 +3681,9 @@ mod tests {
         let source = templates::generate_python_node_py(
             &inputs,
             &outputs,
-            "trigger=\"triggered\"",
+            &MacroPolicy::DataTrigger {
+                input_name: "triggered".to_string(),
+            },
             &["triggered".to_string()],
         );
         assert!(source.contains("from cerulion.msgs import Probe\n"));
@@ -3313,18 +3691,27 @@ mod tests {
         assert!(source.contains("triggered = cerulion.input(Probe, trigger=True)"));
         assert!(source.contains("first = cerulion.output(Probe)"));
         assert!(source.contains("second = cerulion.output(Probe)"));
-        assert!(
-            templates::generate_python_node_py(&[], &[], "period_ms=1", &[])
-                .contains("        return\n")
-        );
-        assert!(
-            templates::generate_python_node_py(&inputs, &[], "period_ms=1", &[])
-                .contains("msg = self.left")
-        );
-        assert!(
-            templates::generate_python_node_py(&[], &outputs, "period_ms=1", &[])
-                .contains("out = self.first")
-        );
+        assert!(templates::generate_python_node_py(
+            &[],
+            &[],
+            &MacroPolicy::Period { period_ms: 1 },
+            &[]
+        )
+        .contains("        return\n"));
+        assert!(templates::generate_python_node_py(
+            &inputs,
+            &[],
+            &MacroPolicy::Period { period_ms: 1 },
+            &[]
+        )
+        .contains("msg = self.left"));
+        assert!(templates::generate_python_node_py(
+            &[],
+            &outputs,
+            &MacroPolicy::Period { period_ms: 1 },
+            &[]
+        )
+        .contains("out = self.first"));
     }
 
     #[test]
@@ -4595,7 +4982,8 @@ mod tests {
                 vec!["original", "first", "second"]
             );
             let source = std::fs::read_to_string(node.join("src/lib.rs")).unwrap();
-            let fixture = include_str!("../../test_fixtures/test_node_raw_ffi_template_cdylib/tests/fixtures/modified_raw.rs");
+            let fixture =
+                include_str!("../../test_fixtures/test_node_modified_raw_cdylib/src/lib.rs");
             let block = |text: &str| {
                 text.split_once("// CERULION:INFO_START")
                     .unwrap()
@@ -4822,6 +5210,252 @@ mod tests {
                 cargo.display(),
                 dir.display()
             )
+        );
+    }
+
+    #[cfg(unix)]
+    fn run_cargo_fallback_child(
+        test_name: &str,
+        mode: &str,
+        root: &Path,
+        path: &Path,
+        home: &Path,
+        cargo_home: Option<&Path>,
+    ) {
+        let mut cmd = std::process::Command::new(std::env::current_exe().unwrap());
+        cmd.args(["--exact", test_name, "--nocapture"])
+            .env("CERULION_CARGO_FALLBACK_TEST_MODE", mode)
+            .env("CERULION_CARGO_FALLBACK_TEST_ROOT", root)
+            .env("PATH", path)
+            .env("HOME", home);
+        match cargo_home {
+            Some(dir) => {
+                cmd.env("CARGO_HOME", dir);
+            }
+            None => {
+                cmd.env_remove("CARGO_HOME");
+            }
+        }
+        let output = cmd.output().unwrap();
+        assert!(
+            output.status.success(),
+            "{test_name} child failed:\nstdout: {}\nstderr: {}",
+            String::from_utf8_lossy(&output.stdout),
+            String::from_utf8_lossy(&output.stderr)
+        );
+    }
+
+    #[cfg(unix)]
+    fn maybe_run_cargo_fallback_child() -> bool {
+        let Ok(mode) = std::env::var("CERULION_CARGO_FALLBACK_TEST_MODE") else {
+            return false;
+        };
+        let root = std::path::PathBuf::from(
+            std::env::var_os("CERULION_CARGO_FALLBACK_TEST_ROOT").unwrap(),
+        );
+        let result =
+            node_build_with_cargo_dir(&root, "probe_node", false, &mut |_| {}, &mut |_| {}, None);
+        match mode.as_str() {
+            "ok" => {
+                result.unwrap();
+            }
+            "missing" => match result.unwrap_err() {
+                CliError::BuildFailed { target, reason } => {
+                    assert_eq!(target, "probe_node");
+                    assert!(
+                        reason.contains("`cargo` was not found on PATH"),
+                        "unexpected reason: {reason}"
+                    );
+                }
+                other => panic!("expected BuildFailed, got {other:?}"),
+            },
+            other => panic!("unknown child mode {other}"),
+        }
+        true
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn a_build_without_cargo_on_path_uses_cargo_home_bin() {
+        if maybe_run_cargo_fallback_child() {
+            return;
+        }
+        let tmp = tempfile::tempdir().unwrap();
+        let root = tmp.path().join("ws");
+        let node = root.join("nodes").join("probe_node");
+        std::fs::create_dir_all(&node).unwrap();
+        std::fs::write(
+            node.join("Cargo.toml"),
+            "[package]\nname = \"probe_node\"\nversion = \"0.1.0\"\n",
+        )
+        .unwrap();
+        let empty_path_dir = tmp.path().join("empty_bin");
+        std::fs::create_dir_all(&empty_path_dir).unwrap();
+        let fake_home = tmp.path().join("home");
+        let cargo_bin = fake_home.join(".cargo").join("bin");
+        std::fs::create_dir_all(&cargo_bin).unwrap();
+        let record = tmp.path().join("record");
+        let cargo = cargo_bin.join("cargo");
+        crate::fresh_executable::install_script(
+            &cargo,
+            &format!(
+                "#!/bin/sh\nprintf '%s\\n%s\\n%s\\n' \"$0\" \"${{PATH%%:*}}\" \"$*\" > '{}'\n",
+                record.display()
+            ),
+        );
+
+        run_cargo_fallback_child(
+            "node_cmd::tests::a_build_without_cargo_on_path_uses_cargo_home_bin",
+            "ok",
+            &root,
+            &empty_path_dir,
+            &fake_home,
+            None,
+        );
+        assert_eq!(
+            std::fs::read_to_string(&record).unwrap(),
+            format!(
+                "{}\n{}\nbuild -p probe_node\n",
+                cargo.display(),
+                cargo_bin.display()
+            )
+        );
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn a_build_with_cargo_on_path_prefers_path_over_cargo_home_bin() {
+        if maybe_run_cargo_fallback_child() {
+            return;
+        }
+        let tmp = tempfile::tempdir().unwrap();
+        let root = tmp.path().join("ws");
+        let node = root.join("nodes").join("probe_node");
+        std::fs::create_dir_all(&node).unwrap();
+        std::fs::write(
+            node.join("Cargo.toml"),
+            "[package]\nname = \"probe_node\"\nversion = \"0.1.0\"\n",
+        )
+        .unwrap();
+
+        let path_bin = tmp.path().join("path_bin");
+        std::fs::create_dir_all(&path_bin).unwrap();
+        let record = tmp.path().join("record");
+        let path_cargo = path_bin.join("cargo");
+        crate::fresh_executable::install_script(
+            &path_cargo,
+            &format!(
+                "#!/bin/sh\nprintf '%s\\n%s\\n%s\\n' \"$0\" \"${{PATH%%:*}}\" \"$*\" > '{}'\n",
+                record.display()
+            ),
+        );
+
+        let fake_home = tmp.path().join("home");
+        let cargo_bin = fake_home.join(".cargo").join("bin");
+        std::fs::create_dir_all(&cargo_bin).unwrap();
+        crate::fresh_executable::install_script(
+            &cargo_bin.join("cargo"),
+            &format!("#!/bin/sh\nprintf 'wrong\\n' > '{}'\n", record.display()),
+        );
+
+        run_cargo_fallback_child(
+            "node_cmd::tests::a_build_with_cargo_on_path_prefers_path_over_cargo_home_bin",
+            "ok",
+            &root,
+            &path_bin,
+            &fake_home,
+            None,
+        );
+        assert_eq!(
+            std::fs::read_to_string(&record).unwrap(),
+            format!(
+                "{}\n{}\nbuild -p probe_node\n",
+                path_cargo.display(),
+                path_bin.display()
+            )
+        );
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn a_build_without_cargo_on_path_uses_cargo_home_override() {
+        if maybe_run_cargo_fallback_child() {
+            return;
+        }
+        let tmp = tempfile::tempdir().unwrap();
+        let root = tmp.path().join("ws");
+        let node = root.join("nodes").join("probe_node");
+        std::fs::create_dir_all(&node).unwrap();
+        std::fs::write(
+            node.join("Cargo.toml"),
+            "[package]\nname = \"probe_node\"\nversion = \"0.1.0\"\n",
+        )
+        .unwrap();
+
+        let empty_path_dir = tmp.path().join("empty_bin");
+        std::fs::create_dir_all(&empty_path_dir).unwrap();
+        let custom_cargo_home = tmp.path().join("custom_cargo");
+        let custom_bin = custom_cargo_home.join("bin");
+        std::fs::create_dir_all(&custom_bin).unwrap();
+        let record = tmp.path().join("record");
+        let cargo = custom_bin.join("cargo");
+        crate::fresh_executable::install_script(
+            &cargo,
+            &format!(
+                "#!/bin/sh\nprintf '%s\\n%s\\n%s\\n' \"$0\" \"${{PATH%%:*}}\" \"$*\" > '{}'\n",
+                record.display()
+            ),
+        );
+
+        let fake_home = tmp.path().join("home");
+        std::fs::create_dir_all(&fake_home).unwrap();
+
+        run_cargo_fallback_child(
+            "node_cmd::tests::a_build_without_cargo_on_path_uses_cargo_home_override",
+            "ok",
+            &root,
+            &empty_path_dir,
+            &fake_home,
+            Some(&custom_cargo_home),
+        );
+        assert_eq!(
+            std::fs::read_to_string(&record).unwrap(),
+            format!(
+                "{}\n{}\nbuild -p probe_node\n",
+                cargo.display(),
+                custom_bin.display()
+            )
+        );
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn a_build_without_cargo_anywhere_keeps_the_missing_toolchain_error() {
+        if maybe_run_cargo_fallback_child() {
+            return;
+        }
+        let tmp = tempfile::tempdir().unwrap();
+        let root = tmp.path().join("ws");
+        let node = root.join("nodes").join("probe_node");
+        std::fs::create_dir_all(&node).unwrap();
+        std::fs::write(
+            node.join("Cargo.toml"),
+            "[package]\nname = \"probe_node\"\nversion = \"0.1.0\"\n",
+        )
+        .unwrap();
+
+        let empty_path_dir = tmp.path().join("empty_bin");
+        let fake_home = tmp.path().join("home");
+        std::fs::create_dir_all(&empty_path_dir).unwrap();
+        std::fs::create_dir_all(&fake_home).unwrap();
+
+        run_cargo_fallback_child(
+            "node_cmd::tests::a_build_without_cargo_anywhere_keeps_the_missing_toolchain_error",
+            "missing",
+            &root,
+            &empty_path_dir,
+            &fake_home,
+            None,
         );
     }
 

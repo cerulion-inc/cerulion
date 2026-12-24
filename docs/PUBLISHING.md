@@ -151,11 +151,17 @@ Run from the workspace root, in order:
 - [ ] Test fixtures (`crates/test_fixtures/*`) and `crates/cerulion_core/fuzz` all carry
       `publish = false`: they must never reach crates.io.
 - [ ] The shipped programs: every release archive, the Debian package and the
-      Homebrew formula carry `cerulion`, `cerulion-netd`, `cerulion-connectd`
-      and `cerulion-remoted`. `./tools/scripts/install.sh --self-test`,
-      `./tools/scripts/test_render_homebrew_formula.sh` and, on Linux,
-      `./tools/scripts/test_build_deb.sh` check the three lists; the install
-      smoke of `release-artifacts.yml` checks the installed release.
+      Homebrew formula carry `cerulion`, `cerulion-netd`, `cerulion-connectd`,
+      `cerulion-remoted` and `cerulion-rcpd`, and from 2.1.0 the agent harness tree `harness/`
+      beside them, staged from the tagged tree by `tools/scripts/stage_harness.sh`,
+      which leaves out its development files (its tests, its git ignore file and
+      its coding-agent instruction files) and removes group and other write. `./tools/scripts/install.sh --self-test`,
+      `./tools/scripts/test_render_homebrew_formula.sh`,
+      `./tools/scripts/stage_harness.sh --self-test` and, on Linux,
+      `./tools/scripts/test_build_deb.sh` check the lists; the install
+      smoke of `release-artifacts.yml` checks the installed release, the
+      harness tree byte for byte against what the tag's script stages, and
+      that the installed CLI verifies the harness beside it.
 - [ ] crates.io ownership: confirm publishing account / `cargo owner` team
       access for all twenty-two publishable crates listed above.
 - [ ] After each `cargo publish`, wait for the crates.io index to pick up
@@ -332,9 +338,13 @@ installer self-test.
 
 After every binary is activated and verified, `install.sh` links the
 programs (`cerulion`, `cerulion-netd`, `cerulion-connectd` and, when the
-archive carries it, `cerulion-remoted`) into `~/.local/bin` (and into `/usr/local/bin` when that directory is
+archive carries them, `cerulion-remoted` and `cerulion-rcpd`) into `~/.local/bin` (and into `/usr/local/bin` when that directory is
 on the PATH, writable without sudo, reachable by every account from the install
-directory, and neither `~/.local/bin` nor another `cerulion` is on the PATH), never replacing
+directory, neither `~/.local/bin` nor another `cerulion` is on the PATH, and no
+other account can change that directory, the install directory, the directories
+above them or the programs; on refusal it removes any existing `/usr/local/bin`
+links that directly belong to this install when `/usr/local/bin` itself is safe
+to unlink in), never replacing
 a name that is not already its own link, then writes the PATH setup
 that makes the install one command: `<cerulion home>/env` and a fish twin, each
 prepending the install directory, and Cargo's `bin` when that run provisioned
@@ -355,9 +365,11 @@ home alone.
 The self-test covers the first write, the second run, both opt-outs, a
 symlinked profile, an unset `HOME`, fish, a shell that already searches
 `~/.local/bin`, a foreign `cerulion` there, the system bin directory and its
-three guards, an archive without `cerulion-remoted` (no file and no link for
+guards (writable or foreign-owned directories and programs, symlinked paths and
+symlinked programs, macOS ACLs, old-link removal on refusal, and ignoring an
+inherited reach-root variable), an archive without `cerulion-remoted` (no file and no link for
 it, a downgrade that removes both, a failed downgrade that restores the
-file, and an interrupted one that restores the file and the link), and `--uninstall` including a refused directory and a second copy.
+file, and an interrupted one that restores the file and the link), and `--uninstall` including a refused directory, a second copy, and uninstall through a symlink even after the install directory is removed.
 
 ## The Homebrew formula
 
@@ -397,8 +409,9 @@ with contents read and write and pull requests read and write. The job keeps
 the branch push and the pull request are the token's two jobs, and the tap's
 `main` keeps its protection.
 
-The rendered formula installs the four binaries, plus the ROS 2 Jazzy rmw and
-the heap hook on Linux, generates shell completions, and carries the release's
+The rendered formula installs the five binaries and the agent harness tree
+beside them, plus the ROS 2 Jazzy rmw and the heap hook on Linux, generates
+shell completions, and carries the release's
 own `install_rust.sh` in `libexec` behind a `cerulion-install-rust` command,
 which installs current stable Rust (1.95 or newer). Homebrew runs installs with `HOME` pointing at
 a directory it deletes, so a formula cannot provision a Rust toolchain itself;

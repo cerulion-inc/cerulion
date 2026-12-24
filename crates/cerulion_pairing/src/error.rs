@@ -150,6 +150,32 @@ pub enum PairingError {
     /// The presented time is behind the persisted anti-rollback high-water mark.
     #[error("clock rollback detected: now={now_ns} is behind high-water={high_water_ns}")]
     RollbackDetected { now_ns: u64, high_water_ns: u64 },
+    /// A credential was issued at or before the store's revocation prune watermark,
+    /// so its revocation entry may have been pruned from the access-list epoch.
+    #[error(
+        "{kind} was issued at or before the revocation prune watermark \
+         (issued_at={issued_at_ns}, pruned_before={pruned_before_ns}); renew credentials online"
+    )]
+    PrePruneCredential {
+        kind: CertKind,
+        issued_at_ns: u64,
+        pruned_before_ns: u64,
+    },
+    /// A pushed access-list epoch tried to regress the monotonic prune floor.
+    #[error(
+        "access-list epoch prune floor regressed (held min_robot_epoch={held_min_robot_epoch}, \
+         offered={offered_min_robot_epoch}; held pruned_before_ns={held_pruned_before_ns}, \
+         offered={offered_pruned_before_ns}; held device_pruned_before_ns={held_device_pruned_before_ns}, \
+         offered={offered_device_pruned_before_ns})"
+    )]
+    EpochFloorRegressed {
+        held_min_robot_epoch: u32,
+        offered_min_robot_epoch: u32,
+        held_pruned_before_ns: u64,
+        offered_pruned_before_ns: u64,
+        held_device_pruned_before_ns: u64,
+        offered_device_pruned_before_ns: u64,
+    },
 
     // ---- trust store -------------------------------------------------------
     /// The trust store's HMAC tag did not verify — the file was tampered with.
@@ -288,15 +314,16 @@ pub enum PairingError {
     /// A certificate presented as a machine leaf is a CA certificate.
     #[error("machine leaf is a CA certificate")]
     TeamCertIsCa,
-    /// A machine leaf's keyUsage is absent, lacks digitalSignature or has
-    /// keyCertSign.
-    #[error("machine leaf keyUsage must be digitalSignature without keyCertSign")]
+    /// A machine leaf's keyUsage is absent, not critical, or does not contain
+    /// only digitalSignature.
+    #[error("machine leaf keyUsage must be critical and contain only digitalSignature")]
     TeamCertKeyUsage,
     /// A machine leaf has no extKeyUsage extension.
     #[error("machine leaf has no extKeyUsage; it must list serverAuth and clientAuth")]
     TeamCertMissingEku,
-    /// A machine leaf's extKeyUsage lacks serverAuth or clientAuth.
-    #[error("machine leaf extKeyUsage must list both serverAuth and clientAuth")]
+    /// A machine leaf's extKeyUsage does not list exactly serverAuth and
+    /// clientAuth.
+    #[error("machine leaf extKeyUsage must list exactly serverAuth and clientAuth")]
     TeamCertIncompleteEku,
     /// A machine leaf's validity does not match its role: a robot leaf must
     /// not expire, any other leaf must not outlive the role lifetime.
@@ -324,6 +351,13 @@ pub enum PairingError {
     /// A team statement is structurally invalid.
     #[error("team statement is invalid: {0}")]
     TeamStatementInvalid(&'static str),
+    /// A team statement carries a format version this build does not support.
+    #[error("{kind} format version {version} is not supported (expected {expected})")]
+    UnsupportedTeamStatementVersion {
+        kind: CertKind,
+        version: u16,
+        expected: u16,
+    },
     /// A team statement is for a different team than expected.
     #[error("team statement is for a different team")]
     TeamMismatch,
@@ -337,6 +371,10 @@ pub enum PairingError {
         held: u64,
         offered: u64,
     },
+    /// Two verified trust bundles for the same team, generation and issuance
+    /// time carry different contents.
+    #[error("conflicting team trust bundle at generation {generation}, issued_at {issued_at_ns}")]
+    TeamBundleConflict { generation: u32, issued_at_ns: u64 },
     // ---- machine identity on disk (`identity`) -----------------------------
     /// Neither `CERULION_HOME` nor a home directory resolves, so there is no
     /// place for the machine identity.

@@ -31,7 +31,7 @@
 //! `if !cfg!(unix) { return; }` (the guard is Unix, not Linux:
 //! `MappedBarrier` is real POSIX `shm_open` + `MAP_SHARED` on every Unix,
 //! so a re-exec'd worker rendezvouses on macOS too). Run on Linux
-//! (x86 with WAITPKG / aarch64 with WFE) or on macOS:
+//! (x86 with WAITPKG or MWAITX / aarch64 with WFE) or on macOS:
 //!
 //! ```bash
 //! cargo test -p cerulion_cli_engine --test mp_worker_box_test -- --ignored --nocapture
@@ -274,11 +274,13 @@ fn write_worker_plan(dir: &Path, ns: &str, ready: &Path, ix_config_json: String)
         // No credit-backed cross-process `block` edge.
         credit_edges: Vec::new(),
         paced_topic_warnings: Vec::new(),
+        sync_window_period_warnings: Vec::new(),
         // Not recording in this harness (the supervisor stamps the
         // ring tag in production; the worker recording seam has its own pins).
         recording_ring: None,
         trace_ring: None,
         state_arm_tag: None,
+        flashback_tap_budget_bytes: None,
         run_dir: None,
         wedge_page: None,
         pause_tag: None,

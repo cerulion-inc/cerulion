@@ -834,11 +834,12 @@ fn zeroed_record_type_is_trace_record_unsupported_exit_2() {
 fn reserved_record_type_is_trace_record_unsupported_exit_2() {
     let (_dir, path) = tmp_bag("reserved_rec.mcap");
     // record_type 4/5 are RESERVED (keyframe = kind 4 / nondeterminism =
-    // kind 5), as are 7+ — a bag carrying one was written by a newer/foreign
-    // writer. (Kind 3 is STEP_BOUNDARY and kind 6 is READ_OUTCOME, and both
-    // are accepted: see
-    // `step_boundary_records_pass_the_record_type_gate` /
-    // `read_outcome_records_pass_the_record_type_gate`.)
+    // kind 5), as are 8+; a bag carrying one was written by a newer/foreign
+    // writer. (Kind 3 is STEP_BOUNDARY, kind 6 is READ_OUTCOME and kind 7 is
+    // NODE_STOP, and all three are accepted: see
+    // `step_boundary_records_pass_the_record_type_gate`,
+    // `read_outcome_records_pass_the_record_type_gate` and
+    // `a_node_stop_record_on_a_node_stops_format_bag_passes_the_gates`.)
     write_bag(
         &path,
         &[fire(0, 1), fire(0, 2), trace_rec(4, 0, 3)],
@@ -950,6 +951,157 @@ fn read_outcome_records_pass_the_record_type_gate() {
          (NodeLoad for the missing cdylib); got {err:?}"
     );
     assert_eq!(err.exit_code(), 3);
+}
+
+/// A NODE-STOP record (kind 7) on a bag stamped at the node-stops format
+/// (`NODE_STOPS_MIN_TRACE_FORMAT`) passes the record-type gate and the version
+/// gate: the bag reaches the engine and fails at cdylib load (exit 3, no
+/// `test_pub` in this crate's tree), not with the exit-2
+/// `TraceRecordUnsupported` a gate unaware of kind 7 raises or the upgrade
+/// refusal a reader below that format raises. The record is spelled by hand: the
+/// stopping fire's step, instant and node, the fatal cause code (1) in
+/// `duration_ns`.
+#[test]
+fn a_node_stop_record_on_a_node_stops_format_bag_passes_the_gates() {
+    let (_dir, path) = tmp_bag("node_stop_ok.mcap");
+    let mut atts = replay_grade_attachments(&["node0"]);
+    atts.push(recorder_att(Some(
+        cerulion_cli_engine::replay_engine::NODE_STOPS_MIN_TRACE_FORMAT,
+    )));
+    let stop = TraceRingRecord {
+        step: 2,
+        fire_time_ns: 1002,
+        duration_ns: 1,
+        node_idx: 0,
+        global_level: 0,
+        record_type: 7,
+        reserved: 0,
+    };
+    write_bag(&path, &[fire(0, 1), fire(0, 2), stop], &atts, true);
+    let err = gate(&path);
+    assert!(
+        matches!(err, ReplayError::NodeLoad { .. }),
+        "a node-stops format bag carrying a stop record must pass both gates and reach the \
+         engine (NodeLoad for the missing cdylib); got {err:?}"
+    );
+    assert_eq!(err.exit_code(), 3);
+}
+
+/// A bag holding a NODE-STOP record of cause 9 under `stamp`: refused by the
+/// record gate at or below the supported format, and by the format refusal
+/// past it.
+fn gate_unknown_stop_cause(name: &str, stamp: u32) -> ReplayError {
+    let (_dir, path) = tmp_bag(name);
+    let mut atts = replay_grade_attachments(&["node0"]);
+    atts.push(recorder_att(Some(stamp)));
+    let stop = TraceRingRecord {
+        step: 2,
+        fire_time_ns: 1002,
+        duration_ns: 9,
+        node_idx: 0,
+        global_level: 0,
+        record_type: 7,
+        reserved: 0,
+    };
+    write_bag(&path, &[fire(0, 1), fire(0, 2), stop], &atts, true);
+    gate(&path)
+}
+
+/// At the format this build reads up to, every stop cause is defined, so a
+/// stop record of an unknown cause is a corrupt bag (exit 2) naming the
+/// record, its rank, the code and the stamp.
+#[test]
+fn a_stop_cause_unknown_at_the_supported_format_is_a_corrupt_bag_exit_2() {
+    let supported = cerulion_cli_engine::replay_engine::SUPPORTED_TRACE_FORMAT;
+    let err = gate_unknown_stop_cause("stop_cause_supported.mcap", supported);
+    assert_eq!(
+        err.to_string(),
+        format!(
+            "bag internal consistency check failed: trace record 2 is a NODE-STOP record of \
+             rank 0 that carries stop cause 9, which trace format {supported} does not define \
+             \u{2014} the recording is corrupt or hand-edited; re-record with `cerulion graph run \
+             --record`"
+        )
+    );
+    assert_eq!(err.exit_code(), 2);
+}
+
+/// One format past what this build reads, the same bag is refused by its
+/// format before any record is read, so its unknown stop cause is never
+/// reached: the format refusal, naming the bag's 99.0.0 stamp (exit 2).
+#[test]
+fn the_format_refusal_wins_over_an_unknown_stop_cause_in_a_bag_stamped_past_the_supported_format() {
+    let past = cerulion_cli_engine::replay_engine::SUPPORTED_TRACE_FORMAT + 1;
+    let err = gate_unknown_stop_cause("stop_cause_newer.mcap", past);
+    assert!(
+        matches!(err, ReplayError::TraceFormatTooNew { .. }),
+        "expected TraceFormatTooNew, got {err:?}"
+    );
+    assert_eq!(
+        err.to_string(),
+        format!(
+            "this bag was recorded by a newer Cerulion (99.0.0): its scheduler-trace format is \
+             version {past}, and this Cerulion ({}) reads up to version {}. Upgrade Cerulion to \
+             replay it.",
+            env!("CARGO_PKG_VERSION"),
+            cerulion_cli_engine::replay_engine::SUPPORTED_TRACE_FORMAT
+        )
+    );
+    assert_eq!(err.exit_code(), 2);
+}
+
+/// A NODE-STOP record's `node_idx` is manifest-indexed like a FIRE's, and one
+/// past the table is refused naming the record kind (exit 2).
+#[test]
+fn a_node_stop_record_past_its_manifest_is_exit_2() {
+    let (_dir, path) = tmp_bag("node_stop_idx.mcap");
+    let stop = TraceRingRecord {
+        step: 2,
+        fire_time_ns: 1002,
+        duration_ns: 1,
+        node_idx: 1,
+        global_level: 0,
+        record_type: 7,
+        reserved: 0,
+    };
+    write_bag(
+        &path,
+        &[fire(0, 2), stop],
+        &replay_grade_attachments(&["a"]),
+        true,
+    );
+    let err = gate(&path);
+    match &err {
+        ReplayError::BagInvalidAttachment { name, reason } => {
+            assert!(name.contains("trace_manifest_rank0"), "got {name}");
+            assert_eq!(
+                reason,
+                "a scheduler-trace NODE-STOP record references node_idx 1 but the manifest \
+                 lists only 1 node id(s)"
+            );
+        }
+        other => panic!("expected BagInvalidAttachment (stop node_idx), got {other:?}"),
+    }
+    assert_eq!(err.exit_code(), 2);
+}
+
+/// The version gate sits past the node-stops format, at the single-take one: a
+/// bag stamped one past that is refused as a recording from a newer Cerulion
+/// (exit 2), whatever its records.
+#[test]
+fn a_bag_stamped_past_the_node_stops_format_is_refused_with_the_upgrade_message() {
+    let (_dir, path) = tmp_bag("format_past_node_stops.mcap");
+    let past = cerulion_cli_engine::replay_engine::SINGLE_TAKE_MIN_TRACE_FORMAT + 1;
+    let mut atts = replay_grade_attachments(&["node0"]);
+    atts.push(recorder_att(Some(past)));
+    write_bag(&path, &[fire(0, 1), fire(0, 2)], &atts, true);
+    let err = gate(&path);
+    assert!(
+        matches!(err, ReplayError::TraceFormatTooNew { .. }),
+        "expected TraceFormatTooNew (format {past}), got {err:?}"
+    );
+    assert_eq!(err.to_string(), format_too_new_sentence(" (99.0.0)", past));
+    assert_eq!(err.exit_code(), 2);
 }
 
 #[test]
@@ -1432,7 +1584,7 @@ fn recorder_att(trace_format: Option<u32>) -> Att {
     let mut obj = serde_json::json!({
         "arch": std::env::consts::ARCH,
         "os": std::env::consts::OS,
-        "cerulion_version": "0.1.0",
+        "cerulion_version": "99.0.0",
         "recorded_at_ns": 42u64,
     });
     if let Some(tf) = trace_format {
@@ -1463,6 +1615,8 @@ fn production_recorder_att(coordination: CoordinationMode) -> Att {
             std::time::Duration::from_nanos(1_783_092_278_948_123_456),
             coordination,
             &std::collections::BTreeMap::from([("pub1".to_string(), false)]),
+            &std::collections::BTreeMap::new(),
+            0,
         ),
     )
 }
@@ -1495,7 +1649,7 @@ fn recorder_att_with(
     let mut obj = serde_json::json!({
         "arch": std::env::consts::ARCH,
         "os": std::env::consts::OS,
-        "cerulion_version": "0.1.0",
+        "cerulion_version": "99.0.0",
         "recorded_at_ns": 42u64,
     });
     if let Some(tf) = trace_format {
@@ -1569,29 +1723,48 @@ fn legitimately_marked_fire_passes_the_rank_gate() {
     );
 }
 
-/// Version gate — NEWER bag: a `trace_format` GREATER than this binary supports
-/// is refused up front with the explicit "newer Cerulion; upgrade to replay"
-/// message (exit 2), NOT a generic mis-decode.
+/// The sentence the format refusal renders, written out: `by` is the
+/// ` (<stamp>)` after "a newer Cerulion", or empty for a bag whose recorder
+/// stamp is absent, not a plain version token, or not a release above this
+/// build's.
+fn format_too_new_sentence(by: &str, recorded: u32) -> String {
+    format!(
+        "this bag was recorded by a newer Cerulion{by}: its scheduler-trace format is version \
+         {recorded}, and this Cerulion ({}) reads up to version {}. Upgrade Cerulion to replay \
+         it.",
+        env!("CARGO_PKG_VERSION"),
+        cerulion_cli_engine::replay_engine::SUPPORTED_TRACE_FORMAT
+    )
+}
+
+/// The sentence the unknown-coordination refusal renders, written out: `by`
+/// as for [`format_too_new_sentence`], `value` the stamp as JSON text.
+fn coordination_unknown_sentence(by: &str, value: &str) -> String {
+    format!(
+        "this bag was recorded by a newer Cerulion{by}: its `coordination` stamp is {value}, \
+         which this Cerulion ({}) does not know. Upgrade Cerulion to replay it.",
+        env!("CARGO_PKG_VERSION")
+    )
+}
+
+/// Version gate, NEWER bag: a `trace_format` GREATER than this binary supports
+/// is refused as a recording from a newer Cerulion, naming its recorder, both
+/// formats and the upgrade (exit 2), never a mis-decode and never a corrupt
+/// bag.
 #[test]
 fn newer_trace_format_is_refused_with_upgrade_message_exit_2() {
     let (_dir, path) = tmp_bag("newer_format.mcap");
     let mut atts = replay_grade_attachments(&["node0"]);
-    // Far newer than SUPPORTED_TRACE_FORMAT (whatever it currently is — the
+    // Far newer than SUPPORTED_TRACE_FORMAT, whatever it currently is (the
     // boundary itself is pinned by `supported_trace_format_at_boundary_is_accepted`).
     atts.push(recorder_att(Some(999)));
     write_bag(&path, &[fire(0, 0), fire(0, 1)], &atts, true);
     let err = gate(&path);
-    match &err {
-        ReplayError::RecordingInconsistent { detail } => {
-            assert!(
-                detail.contains("version 999")
-                    && detail.to_lowercase().contains("newer")
-                    && detail.to_lowercase().contains("upgrade"),
-                "expected an explicit upgrade message, got: {detail}"
-            );
-        }
-        other => panic!("expected RecordingInconsistent (newer trace_format), got {other:?}"),
-    }
+    assert!(
+        matches!(err, ReplayError::TraceFormatTooNew { .. }),
+        "expected TraceFormatTooNew, got {err:?}"
+    );
+    assert_eq!(err.to_string(), format_too_new_sentence(" (99.0.0)", 999));
     assert_eq!(err.exit_code(), 2);
 }
 
@@ -1605,17 +1778,17 @@ fn absent_trace_format_is_version_1_backcompat() {
     atts.push(recorder_att(None)); // legacy recorder.json (no trace_format)
     write_bag(&path, &[fire(0, 0), fire(0, 1)], &atts, true);
     let err = gate(&path);
-    // The version gate did not fire — the "upgrade to replay" message is absent.
-    if let ReplayError::RecordingInconsistent { detail } = &err {
-        assert!(
-            !detail.to_lowercase().contains("newer cerulion"),
-            "an absent trace_format must be treated as v1, not refused: {detail}"
-        );
-    }
+    // The version gate did not fire, nor did any other: the bag reaches the
+    // node load.
+    assert!(
+        matches!(err, ReplayError::NodeLoad { .. }),
+        "an absent trace_format must be treated as v1, not refused: {err:?}"
+    );
 }
 
 /// Version gate — trace_format == SUPPORTED is accepted (the boundary): a bag at
-/// exactly the supported version clears the version gate.
+/// exactly the supported version clears the version gate and reaches the
+/// downstream cdylib NodeLoad.
 #[test]
 fn supported_trace_format_at_boundary_is_accepted() {
     let (_dir, path) = tmp_bag("supported_format.mcap");
@@ -1628,12 +1801,10 @@ fn supported_trace_format_at_boundary_is_accepted() {
     )));
     write_bag(&path, &[fire(0, 0), fire(0, 1)], &atts, true);
     let err = gate(&path);
-    if let ReplayError::RecordingInconsistent { detail } = &err {
-        assert!(
-            !detail.to_lowercase().contains("newer cerulion"),
-            "trace_format == SUPPORTED must be accepted: {detail}"
-        );
-    }
+    assert!(
+        matches!(err, ReplayError::NodeLoad { .. }),
+        "trace_format == SUPPORTED must be accepted: {err:?}"
+    );
 }
 
 // ── The coordination stamp at the replay ENTRY ───────────────────────────
@@ -1867,25 +2038,126 @@ fn an_unknown_coordination_value_on_a_supported_format_is_refused_by_name() {
     ));
     write_bag(&path, &[fire(0, 0), fire(0, 1)], &atts, true);
     let err = gate(&path);
-    match &err {
-        ReplayError::RecordingInconsistent { detail } => {
-            assert!(
-                detail.contains("quantum_entangled"),
-                "the refusal quotes the VALUE it could not read: {detail}"
-            );
-            assert!(detail.contains("coordination"), "…names the key: {detail}");
-            assert!(
-                detail.to_uppercase().contains("NEWER") && detail.contains("upgrade"),
-                "…and says where the support is: {detail}"
-            );
-            assert!(
-                !detail.contains("version"),
-                "an unknown VALUE is not a version refusal — that arm is separate: {detail}"
-            );
-        }
-        other => panic!("expected RecordingInconsistent (unknown coordination), got {other:?}"),
-    }
+    assert!(
+        matches!(err, ReplayError::CoordinationUnknown { .. }),
+        "expected CoordinationUnknown, got {err:?}"
+    );
+    // The VALUE it could not read, quoted as JSON, the key, and the upgrade;
+    // no format number, since an unknown value is not the version arm.
+    assert_eq!(
+        err.to_string(),
+        coordination_unknown_sentence(" (99.0.0)", "\"quantum_entangled\"")
+    );
     assert_eq!(err.exit_code(), 2);
+}
+
+/// Bag text reaches the terminal escaped or not at all. An unknown
+/// `coordination` value is printed as the reader's JSON text with every char
+/// outside printable ASCII (0x20 to 0x7E) as a JSON `\uXXXX` escape: ESC
+/// (which the reader escapes already), DEL, the C1 control U+009B, the bidi
+/// control U+202E and a non-ASCII letter each arrive escaped, and the sentence
+/// holds printable ASCII only. A `cerulion_version` stamp that is not a plain
+/// version token is left out of both refusals.
+#[test]
+fn a_refusal_prints_bag_text_escaped_or_not_at_all() {
+    let supported = cerulion_cli_engine::replay_engine::SUPPORTED_TRACE_FORMAT;
+    for (name, trace_format, coordination, want) in [
+        (
+            "esc",
+            supported,
+            "\u{1b}[2Jbarrier",
+            coordination_unknown_sentence("", "\"\\u001b[2Jbarrier\""),
+        ),
+        (
+            "del",
+            supported,
+            "\u{7f}barrier",
+            coordination_unknown_sentence("", "\"\\u007fbarrier\""),
+        ),
+        (
+            "c1",
+            supported,
+            "\u{9b}2Jbarrier",
+            coordination_unknown_sentence("", "\"\\u009b2Jbarrier\""),
+        ),
+        (
+            "bidi",
+            supported,
+            "\u{202e}barrier",
+            coordination_unknown_sentence("", "\"\\u202ebarrier\""),
+        ),
+        (
+            "letter",
+            supported,
+            "barri\u{e8}re",
+            coordination_unknown_sentence("", "\"barri\\u00e8re\""),
+        ),
+        (
+            "format",
+            supported + 1,
+            "\u{1b}[2Jbarrier",
+            format_too_new_sentence("", supported + 1),
+        ),
+    ] {
+        let (_dir, path) = tmp_bag(&format!("escaped_{name}.mcap"));
+        let mut atts = replay_grade_attachments(&["node0"]);
+        atts.push(recorder_att_raw(
+            &serde_json::to_vec(&serde_json::json!({
+                "arch": std::env::consts::ARCH,
+                "os": std::env::consts::OS,
+                "cerulion_version": "99.0.0-\u{1b}[2J",
+                "recorded_at_ns": 42u64,
+                "trace_format": trace_format,
+                "coordination": coordination,
+            }))
+            .unwrap(),
+        ));
+        write_bag(&path, &[fire(0, 0), fire(0, 1)], &atts, true);
+        let err = gate(&path);
+        assert_eq!(err.to_string(), want, "{name}");
+        assert!(
+            err.to_string().chars().all(|c| (' '..='~').contains(&c)),
+            "{name}: {err}"
+        );
+        assert_eq!(err.exit_code(), 2, "{name}");
+    }
+}
+
+/// Through the real reader, a refusal names the recorder only when its stamp's
+/// release is above this build's: a stamp equal to this build's version, a
+/// lower one and one with no patch number are left out; a pre-release of a
+/// higher release is named, suffix and all.
+#[test]
+fn a_refusal_names_the_recorder_only_when_its_release_is_above_this_builds() {
+    let newer = cerulion_cli_engine::replay_engine::SUPPORTED_TRACE_FORMAT + 1;
+    for (stamp, by) in [
+        (env!("CARGO_PKG_VERSION"), ""),
+        ("0.1.0", ""),
+        ("99.0", ""),
+        ("99.0.0-rc.1", " (99.0.0-rc.1)"),
+    ] {
+        let (_dir, path) = tmp_bag("stamp_release.mcap");
+        let mut atts = replay_grade_attachments(&["node0"]);
+        atts.push(recorder_att_raw(
+            &serde_json::to_vec(&serde_json::json!({
+                "arch": std::env::consts::ARCH,
+                "os": std::env::consts::OS,
+                "cerulion_version": stamp,
+                "recorded_at_ns": 42u64,
+                "trace_format": newer,
+                "coordination": "lockstep",
+            }))
+            .unwrap(),
+        ));
+        write_bag(&path, &[fire(0, 0), fire(0, 1)], &atts, true);
+        let err = gate(&path);
+        assert_eq!(
+            err.to_string(),
+            format_too_new_sentence(by, newer),
+            "{stamp}"
+        );
+        assert_eq!(err.exit_code(), 2, "{stamp}");
+    }
 }
 
 /// ANTI-TAUTOLOGY for the arm above: the SAME document with a KNOWN
@@ -1915,16 +2187,17 @@ fn a_known_coordination_value_on_a_supported_format_is_not_refused() {
 /// ORDERING: when a bag is BOTH from a newer format AND carries an unknown
 /// coordination value, the VERSION refusal wins.
 ///
-/// Both facts are true at once and they are ONE fact — a bag from a newer
-/// Cerulion. The version message states the CAUSE ("recorded by a NEWER
-/// Cerulion; upgrade to replay it"); the unknown-value message states only a
-/// SYMPTOM. So the more informative refusal is the one an operator gets, and
+/// Both facts are true at once and they are ONE fact: a bag from a newer
+/// Cerulion. The version message also names the format the bag carries and
+/// the one this build reads up to, the evidence; the unknown-value message
+/// names only a value this build does not know. So the more informative
+/// refusal is the one an operator gets, and
 /// the unknown-value arm above is what catches the same skew on a bag whose
 /// format version this binary DOES support.
 ///
 /// This arm exists because the ordering is otherwise invisible: both refusals
-/// are `RecordingInconsistent` at exit 2, so swapping the two blocks changes
-/// only the TEXT — and the text is the whole remedy.
+/// are exit 2, so swapping the two arms changes only the variant and the TEXT,
+/// and the text is the whole remedy.
 #[test]
 fn a_newer_format_wins_over_the_unknown_coordination_value() {
     let (_dir, path) = tmp_bag("coord_unknown_newer.mcap");
@@ -1936,25 +2209,11 @@ fn a_newer_format_wins_over_the_unknown_coordination_value() {
     ));
     write_bag(&path, &[fire(0, 0), fire(0, 1)], &atts, true);
     let err = gate(&path);
-    match &err {
-        ReplayError::RecordingInconsistent { detail } => {
-            assert!(
-                detail.contains(&format!("version {newer}")),
-                "the VERSION refusal is the one served: {detail}"
-            );
-            assert!(
-                detail.to_lowercase().contains("newer")
-                    && detail.to_lowercase().contains("upgrade"),
-                "…with its upgrade remedy: {detail}"
-            );
-            assert!(
-                !detail.contains("quantum_entangled"),
-                "…and NOT the unknown-value message, which states a symptom rather than \
-                 the cause: {detail}"
-            );
-        }
-        other => panic!("expected RecordingInconsistent (version wins), got {other:?}"),
-    }
+    assert!(
+        matches!(err, ReplayError::TraceFormatTooNew { .. }),
+        "the VERSION refusal is the one served, not the unknown-value one: {err:?}"
+    );
+    assert_eq!(err.to_string(), format_too_new_sentence(" (99.0.0)", newer));
     assert_eq!(err.exit_code(), 2);
 }
 
@@ -1966,7 +2225,7 @@ fn recorder_att_with_stamp(trace_format: u32, stamp: Option<serde_json::Value>) 
     let mut obj = serde_json::json!({
         "arch": std::env::consts::ARCH,
         "os": std::env::consts::OS,
-        "cerulion_version": "0.1.0",
+        "cerulion_version": "99.0.0",
         "recorded_at_ns": 42u64,
         "trace_format": trace_format,
         "coordination": "lockstep",
@@ -2019,6 +2278,93 @@ fn an_unreadable_driver_stamp_is_refused() {
     }
 }
 
+/// Every refusal of the `recorder.json` contract carrier that quotes bag text
+/// prints it as printable ASCII: a `trace_format` that is not a version, a
+/// `node_external` that is not a map, a `node_external` key the graph does
+/// not run, and a graph node the stamp does not name. Each value holds DEL,
+/// U+009B and U+202E, read through the real reader, and each arrives as a
+/// JSON `\uXXXX` escape inside the refusal's own sentence.
+#[test]
+fn a_contract_carrier_refusal_prints_bag_text_as_printable_ascii() {
+    let supported = cerulion_cli_engine::replay_engine::SUPPORTED_TRACE_FORMAT;
+    let raw = "x\u{7f}\u{9b}\u{202e}y";
+    let shown = "x\\u007f\\u009b\\u202ey";
+    let mut unnamed_node = replay_grade_attachments(&["node0"]);
+    unnamed_node[0] = att(
+        "graph.yaml",
+        "application/yaml",
+        b"name: replaytest\nprefix: replaytest\nnodes:\n  - id: \"x\\x7f\\u009b\\u202ey\"\n    \
+          type: test_pub\n    outputs:\n      - name: data\n        schema: test/Data\n"
+            .to_vec(),
+    );
+    unnamed_node.push(recorder_att_with_stamp(
+        supported,
+        Some(serde_json::json!({})),
+    ));
+    let mut trace_format = replay_grade_attachments(&["node0"]);
+    trace_format.push(recorder_att_with(Some(serde_json::json!(raw)), None));
+    let mut stamp_value = replay_grade_attachments(&["node0"]);
+    stamp_value.push(recorder_att_with_stamp(
+        supported,
+        Some(serde_json::json!(raw)),
+    ));
+    let mut wrong: Vec<String> = Vec::new();
+    let mut stamp_key = replay_grade_attachments(&["node0"]);
+    stamp_key.push(recorder_att_with_stamp(
+        supported,
+        Some(serde_json::json!({ "pub1": false, raw: true })),
+    ));
+    for (name, atts, want) in [
+        (
+            "trace_format",
+            trace_format,
+            format!(
+                "bag attachment `__cerulion/recorder.json` is present but invalid: `trace_format` \
+                 is \"{shown}\", which is not a scheduler-trace format version \u{2014} it is the \
+                 key this binary gates on to decide whether it can decode this bag's trace at \
+                 all, so an unreadable value is refused rather than assumed"
+            ),
+        ),
+        (
+            "stamp_value",
+            stamp_value,
+            format!(
+                "bag attachment `__cerulion/recorder.json` is present but invalid: `node_external` \
+                 is \"{shown}\", which is not a map of node ids to true or false. It is the key a \
+                 replay judges external (driver) nodes by, so an unreadable value is refused \
+                 rather than guessed. Re-record the bag, or repair the attachment"
+            ),
+        ),
+        (
+            "stamp_key",
+            stamp_key,
+            format!(
+                "bag internal consistency check failed: recorder.json's `node_external` names \
+                 node(s) the embedded graph does not run: {shown} \u{2014} the recording is \
+                 corrupt or hand-edited; re-record with `cerulion graph run --record`"
+            ),
+        ),
+        (
+            "unnamed_node",
+            unnamed_node,
+            format!(
+                "bag internal consistency check failed: recorder.json's `node_external` does not \
+                 name node(s) the embedded graph runs: {shown} \u{2014} the recording is corrupt \
+                 or hand-edited; re-record with `cerulion graph run --record`"
+            ),
+        ),
+    ] {
+        let (_dir, path) = tmp_bag(&format!("ascii_{name}.mcap"));
+        write_bag(&path, &[fire(0, 0), fire(0, 1)], &atts, true);
+        let err = gate(&path);
+        if err.to_string() != want || err.exit_code() != 2 {
+            wrong.push(format!("{name}: exit {}, {err}", err.exit_code()));
+        }
+    }
+    // Every row is judged before the verdict, so one run names each site.
+    assert!(wrong.is_empty(), "{wrong:#?}");
+}
+
 /// ORDERING: an unreadable stamp on a bag from a NEWER format gets the
 /// version refusal, which names the cause.
 #[test]
@@ -2029,13 +2375,11 @@ fn an_unreadable_stamp_on_a_newer_format_bag_reports_the_version_first() {
     atts.push(recorder_att_with_stamp(newer, Some(serde_json::json!(42))));
     write_bag(&path, &[fire(0, 0), fire(0, 1)], &atts, true);
     let err = gate(&path);
-    match &err {
-        ReplayError::RecordingInconsistent { detail } => assert!(
-            detail.contains(&format!("version {newer}")) && detail.contains("NEWER"),
-            "the version refusal is the one served: {detail}"
-        ),
-        other => panic!("expected the version refusal, got {other:?}"),
-    }
+    assert!(
+        matches!(err, ReplayError::TraceFormatTooNew { .. }),
+        "the version refusal is the one served: {err:?}"
+    );
+    assert_eq!(err.to_string(), format_too_new_sentence(" (99.0.0)", newer));
     assert_eq!(err.exit_code(), 2);
 }
 
@@ -2624,7 +2968,7 @@ fn write_produced_topic_bag(
     w.finalize().unwrap();
 }
 
-/// The current workspace's recipe-3 schema hash for `topic`, resolved through
+/// The current workspace's wire schema hash for `topic`, resolved through
 /// the SAME field-registry machinery `run_replay`'s preflight uses. Built-in ROS
 /// 2 types (Image/Imu/Vector3) are never shadowed by a workspace schema, so this
 /// value is stable across the discovered workspace root run_replay picks.
@@ -2754,7 +3098,7 @@ fn matching_produced_topic_hash_is_no_drift_and_reaches_engine() {
 // `detect_schema_drift`'s recipe guard — `recipe_current.get(topic) != Some(true)`
 // — SKIPS any produced topic whose channel descriptor was NOT stamped with the
 // current `HASH_RECIPE`: a legacy (recipe-1) bag carries a frame hash that
-// is not comparable to the recipe-3 registry hash, so it proceeds to the engine
+// is not comparable to the current registry hash, so it proceeds to the engine
 // (an unexplained byte mismatch downstream) rather than a spurious schema-drift refusal.
 // The pin below covers that `continue`: it crafts a bag with a GENUINE
 // frame-hash drift but a LEGACY recipe descriptor and proves it is NOT refused
@@ -2816,7 +3160,7 @@ fn legacy_recipe_channel_skips_drift_preflight_and_reaches_engine() {
         &[(topic, "sensor_msgs/Image", 8, stale)],
     );
     // Downgrade the channel to a legacy recipe (1): the recorded frame hash
-    // is now recipe-incomparable to the recipe-3 registry, so the preflight must
+    // is now recipe-incomparable to the current registry, so the preflight must
     // SKIP it even though the frame hash genuinely drifted.
     let patched = downgrade_channel_recipe(&path, 8, 1);
     assert!(
@@ -2837,6 +3181,111 @@ fn legacy_recipe_channel_skips_drift_preflight_and_reaches_engine() {
         other => panic!("expected NodeLoad (reached the engine), got {other:?}"),
     }
     assert_eq!(err.exit_code(), 3);
+}
+
+// ── A recording made with the earlier schema hash ──────────────────
+//
+// A channel recorded with the schema hash before hash recipe 4 is served with
+// the current hash of its type, so the drift preflight compares it like any
+// other. The hashes are literals: the recorded ones are wire captures under
+// the earlier recipe, the current ones the values a stock ROS 2 publisher puts
+// on the wire now (`native_ros2_messages` pins both).
+
+const IMAGE_EARLIER_HASH: u64 = 0xbd08_dafc_eccf_a89e;
+const IMU_EARLIER_HASH: u64 = 0xa993_49e4_f040_ba93;
+const IMU_CURRENT_HASH: u64 = 0x9601_8018_53cd_9e4a;
+
+/// Stamp the produced topic's channel as the earlier release wrote it: hash
+/// recipe 3 and `hash` in the descriptor (the helper above leaves the
+/// descriptor hash 0). Same byte patch as [`downgrade_channel_recipe`].
+fn stamp_channel_earlier(path: &Path, wire_fixed_size: u32, hash: u64) -> usize {
+    let needle = SchemaDescriptor::new(0, wire_fixed_size).encode();
+    let mut bytes = std::fs::read(path).unwrap();
+    let mut patched = 0usize;
+    let mut i = 0usize;
+    while i + DESCRIPTOR_LEN <= bytes.len() {
+        if bytes[i..i + DESCRIPTOR_LEN] == needle[..] {
+            bytes[i + 2..i + 6].copy_from_slice(&3u32.to_le_bytes());
+            bytes[i + 6..i + 14].copy_from_slice(&hash.to_le_bytes());
+            patched += 1;
+            i += DESCRIPTOR_LEN;
+        } else {
+            i += 1;
+        }
+    }
+    std::fs::write(path, &bytes).unwrap();
+    patched
+}
+
+/// The earlier recording of a type that the graph declares: served with the
+/// current hash, it matches, so the replay reaches the engine.
+#[test]
+fn an_earlier_recipe_channel_of_the_graphs_type_clears_the_drift_preflight() {
+    let (_dir, path) = tmp_bag("earlier_matching.mcap");
+    let graph = image_graph_yaml();
+    let topic = "/replaytest/cam/image";
+    write_produced_topic_bag(
+        &path,
+        &graph,
+        &["cam"],
+        &[(topic, "sensor_msgs/Image", 8, IMAGE_EARLIER_HASH)],
+    );
+    assert!(stamp_channel_earlier(&path, 8, IMAGE_EARLIER_HASH) >= 1);
+
+    match gate(&path) {
+        ReplayError::NodeLoad { node_type, .. } => assert_eq!(node_type, "camera"),
+        other => panic!("expected NodeLoad (reached the engine), got {other:?}"),
+    }
+}
+
+/// The earlier recording of ANOTHER type than the graph declares is a real
+/// drift, and the refusal names the hash the frames are SERVED with: the
+/// current hash of the recorded type, not the one on disk.
+#[test]
+fn an_earlier_recipe_channel_of_another_type_is_drift_named_by_its_served_hash() {
+    let (_dir, path) = tmp_bag("earlier_other_type.mcap");
+    let graph = image_graph_yaml();
+    let topic = "/replaytest/cam/image";
+    write_produced_topic_bag(
+        &path,
+        &graph,
+        &["cam"],
+        &[(topic, "sensor_msgs/Imu", 8, IMU_EARLIER_HASH)],
+    );
+    assert!(stamp_channel_earlier(&path, 8, IMU_EARLIER_HASH) >= 1);
+
+    match gate(&path) {
+        ReplayError::SchemaDrift { drifts } => {
+            assert_eq!(drifts.len(), 1, "{drifts:?}");
+            assert_eq!(drifts[0].topic, topic);
+            assert_eq!(drifts[0].recorded_hash, IMU_CURRENT_HASH);
+            assert_eq!(drifts[0].current_hash, current_hash(&graph, topic));
+        }
+        other => panic!("expected SchemaDrift, got {other:?}"),
+    }
+}
+
+/// An earlier hash no definition reproduces is not guessed at: the preflight
+/// skips the topic as it skips any recipe it cannot compare, and the replay
+/// reaches the engine.
+#[test]
+fn an_earlier_recipe_hash_nothing_reproduces_is_not_compared() {
+    let (_dir, path) = tmp_bag("earlier_unmatched.mcap");
+    let graph = image_graph_yaml();
+    let topic = "/replaytest/cam/image";
+    let unknown = 0x0123_4567_89ab_cdef;
+    write_produced_topic_bag(
+        &path,
+        &graph,
+        &["cam"],
+        &[(topic, "sensor_msgs/Image", 8, unknown)],
+    );
+    assert!(stamp_channel_earlier(&path, 8, unknown) >= 1);
+
+    match gate(&path) {
+        ReplayError::NodeLoad { node_type, .. } => assert_eq!(node_type, "camera"),
+        other => panic!("expected NodeLoad, got {other:?}"),
+    }
 }
 
 // ── Tolerance (exit 4) PREEMPTS schema drift (exit 2) ──────────────
@@ -2884,4 +3333,43 @@ fn tolerance_error_wins_over_schema_drift_ordering_pin() {
         other => panic!("expected ToleranceInvalid, got {other:?}"),
     }
     assert_eq!(err.exit_code(), 4);
+}
+
+/// A bag from a newer Cerulion is named as such before any step that would
+/// read its graph or its records: one whose graph carries a key this build
+/// does not define, and one whose FIRE records set a `reserved` bit this build
+/// reads as part of the rank, each get the newer-recording refusal.
+#[test]
+fn a_newer_bag_is_named_before_its_graph_or_its_records_are_read() {
+    let newer = cerulion_cli_engine::replay_engine::SUPPORTED_TRACE_FORMAT + 1;
+    let mut graph_key = replay_grade_attachments(&["node0"]);
+    graph_key[0] = att(
+        "graph.yaml",
+        "application/yaml",
+        b"name: replaytest\nprefix: replaytest\nfuture_setting: 1\nnodes:\n  - id: pub1\n    \
+          type: test_pub\n    outputs:\n      - name: data\n        schema: test/Data\n"
+            .to_vec(),
+    );
+    let mut flagged = fire(0, 1);
+    flagged.reserved = 1 << 30;
+    for (name, atts, trace) in [
+        ("graph_key", graph_key, vec![fire(0, 0), fire(0, 1)]),
+        (
+            "rank_bit",
+            replay_grade_attachments(&["node0"]),
+            vec![fire(0, 0), flagged],
+        ),
+    ] {
+        let (_dir, path) = tmp_bag(&format!("newer_{name}.mcap"));
+        let mut atts = atts;
+        atts.push(recorder_att(Some(newer)));
+        write_bag(&path, &trace, &atts, true);
+        let err = gate(&path);
+        assert_eq!(
+            err.to_string(),
+            format_too_new_sentence(" (99.0.0)", newer),
+            "{name}"
+        );
+        assert_eq!(err.exit_code(), 2, "{name}");
+    }
 }

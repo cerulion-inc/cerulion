@@ -14,7 +14,7 @@ pub enum TransportError {
     #[error("Remote access policy for topic '{topic}' refused: {reason}")]
     EgressScope { topic: String, reason: String },
     /// Failed to create iceoryx2 node.
-    #[error("Failed to create node '{node_name}': {reason}. Check that no other Cerulion process is using the same node name, and that shared memory permissions are correct.")]
+    #[error("Failed to create node '{node_name}': {reason}. Check that no other Cerulion process is using the same node name, and that shared memory permissions are correct. If a Cerulion process stopped while it started, run `cerulion clean` to remove the shared memory state it left behind.")]
     NodeCreation { node_name: String, reason: String },
     /// Failed to create publisher.
     #[error("Failed to create publisher on topic '{topic}': {reason}. Verify the topic name in your graph YAML and ensure no conflicting publisher exists.")]
@@ -22,6 +22,9 @@ pub enum TransportError {
     /// Failed to create subscriber.
     #[error("Failed to create subscriber on topic '{topic}': {reason}. Verify the topic name in your graph YAML and that the publisher for this topic is configured.")]
     SubscriberCreation { topic: String, reason: String },
+    /// A full queue cannot replace its oldest sample on this service.
+    #[error("KEEP_LAST subscription refused on '{topic}': safe overflow is disabled. Set defaults.publish-subscribe.enable-safe-overflow = true in iceoryx2.toml and recreate the topic.")]
+    SafeOverflowRequired { topic: String },
     /// Failed to loan memory for publishing.
     #[error("Failed to loan shared memory on topic '{topic}': {reason}. The shared memory buffer may be exhausted — try reducing publish rate or increasing max_slice_len in your graph YAML.")]
     Loan { topic: String, reason: String },

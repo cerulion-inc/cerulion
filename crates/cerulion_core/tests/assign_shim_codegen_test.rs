@@ -219,6 +219,7 @@ fn signal_schema() -> MessageSchema {
             schema_name: "Child".to_string(),
             package: None,
             fixed: None,
+            target_hash: None,
         },
     )); // complex variable
     s
@@ -918,6 +919,7 @@ fn fixed_nested_sugar_emission_pins() {
                 alignment: 8,
                 target_hash: 0xBEEF,
             }),
+            target_hash: None,
         },
     ));
     let code = generate_schema(&s);
@@ -938,6 +940,7 @@ fn fixed_nested_sugar_emission_pins() {
             schema_name: "Child".to_string(),
             package: None,
             fixed: None,
+            target_hash: None,
         },
     ));
     let kcode = generate_schema(&k);
@@ -958,6 +961,7 @@ fn with_accessor_name_collision_is_caught() {
             schema_name: "Child".to_string(),
             package: None,
             fixed: None,
+            target_hash: None,
         },
     ));
     let code = generate_schema(&s);
@@ -1183,7 +1187,7 @@ fn no_complex_schema_still_emits_recursion_terminators() {
 fn keyword_nested_child_leaf_shim_is_r_hash_stripped() {
     // Keyword-nested pin (codegen route — a real native schema
     // `autoware_perception_msgs::PredictedObject.shape` → `Shape.type` also
-    // has a COMPILE pin in tests/ui/pass/shim_assign_and_fill_from_passes.rs).
+    // has a COMPILE pin in node_macro_ui's tests/ui/pass/shim_assign_and_fill_from_passes.rs).
     // A nested child schema with a keyword `type` field must emit the
     // r#-STRIPPED assign shim ident `__cer_assign_type`, never the invalid
     // `__cer_assign_r#type` (which panics `format_ident!`).
@@ -1207,6 +1211,7 @@ fn keyword_nested_child_leaf_shim_is_r_hash_stripped() {
             schema_name: "Shape".to_string(),
             package: None,
             fixed: None,
+            target_hash: None,
         },
     ));
     let pcode = generate_schema(&parent);
