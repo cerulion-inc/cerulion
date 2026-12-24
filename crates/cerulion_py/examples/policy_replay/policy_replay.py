@@ -108,14 +108,18 @@ class RecordedSteps:
     def __iter__(self) -> Iterator[Step]:
         return self
 
+    @staticmethod
+    def _prune(queue: deque[cerulion.Record], cutoff: int) -> None:
+        while len(queue) >= 2 and queue[1].log_time_ns <= cutoff:
+            queue.popleft()
+
     def _pair_with_delay(self, action: cerulion.Record) -> dict[str, cerulion.Record] | None:
         assert self.observation_delay_ns is not None
         cutoff = action.log_time_ns - self.observation_delay_ns
         paired: dict[str, cerulion.Record] = {}
         for topic in self.observation_topics:
             queue = self._observations[topic]
-            while len(queue) >= 2 and queue[1].log_time_ns <= cutoff:
-                queue.popleft()
+            self._prune(queue, cutoff)
             if not queue or queue[0].log_time_ns > cutoff:
                 return None
             paired[topic] = queue[0]
@@ -141,7 +145,9 @@ class RecordedSteps:
                 if self.observation_delay_ns is None:
                     self._latest[topic] = record
                 else:
-                    self._observations[topic].append(record)
+                    queue = self._observations[topic]
+                    queue.append(record)
+                    self._prune(queue, record.log_time_ns - self.observation_delay_ns)
         raise StopIteration
 
 

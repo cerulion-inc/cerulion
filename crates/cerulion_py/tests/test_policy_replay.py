@@ -638,3 +638,27 @@ def test_observation_delay_ns_prunes_earlier_frames_outside_window():
     )
     assert result == ReplayResult(steps=6, skipped=0, max_abs_error=0.0, pairing="delay")
     assert watch.alive == [0] * 6
+
+
+def test_observation_delay_ns_prunes_frames_during_idle_gaps_between_actions():
+    refs = []
+    peak_alive = 0
+
+    def idle_burst():
+        nonlocal peak_alive
+        # 20 frames spaced 10 ns apart with a 20 ns delay, and only one action at the end.
+        # At any point, only the anchor at/before (t - 20) and frames in (t - 20, t] stay live (<= 3).
+        for i in range(20):
+            rec = timed_record(i, [float(i)], (i + 1) * 10)
+            refs.append(weakref.ref(rec))
+            yield "/o", rec
+            del rec
+            gc.collect()
+            peak_alive = max(peak_alive, sum(ref() is not None for ref in refs))
+        yield "/act", timed_record(0, [17.0], 200)
+
+    paired = list(RecordedSteps(idle_burst(), "/o", "/act", observation_delay_ns=20))
+    assert len(paired) == 1
+    # action at t=200 with delay=20 -> cutoff=180 -> obs seq 17 (t=180)
+    assert paired[0].observation["/o"].sequence == 17
+    assert peak_alive <= 3
