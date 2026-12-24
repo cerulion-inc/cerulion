@@ -127,6 +127,8 @@ CI_WORKFLOW_REL=".github/workflows/ci.yml"
 OBSERVATION_EDGES_REL="tools/ci/observation_edges.tsv"
 # The selector.
 SELECTOR_REL="tools/scripts/ci_selected_packages.py"
+# The code-derived test router (also classifies crates/cerulion_py inputs).
+ROUTER_REL="tools/scripts/ci_test_router.py"
 
 # The sentinel that means "every package", in the touched set and in `pkgs`.
 EVERY=all
@@ -465,6 +467,14 @@ $1
 # array. A workspace this script cannot even list is a REFUSAL: the classifier
 # exits nonzero, the `changes` job goes red, and every job that needs it stops.
 # An empty `pkgs` would read as "run nothing" on every gated step.
+workspace_metadata() {
+    if [ -n "${CI_CHANGED_PATHS_METADATA_FILE:-}" ] && [ -s "$CI_CHANGED_PATHS_METADATA_FILE" ]; then
+        cat "$CI_CHANGED_PATHS_METADATA_FILE"
+        return 0
+    fi
+    (cd "$ROOT" && cargo metadata --format-version 1 --no-deps 2>/dev/null)
+}
+
 select_packages() {
     local touched=$1 out
     if [ -z "$touched" ]; then
@@ -473,7 +483,7 @@ select_packages() {
     fi
     if [ "$touched" != "$EVERY" ]; then
         # shellcheck disable=SC2086
-        if out=$(cd "$ROOT" && cargo metadata --format-version 1 --no-deps 2>/dev/null \
+        if out=$(workspace_metadata \
                 | python3 -B "$ROOT/$SELECTOR_REL" \
                     --observation-edges "$ROOT/$OBSERVATION_EDGES_REL" $touched 2>&1); then
             printf '%s\n' "$out"
@@ -481,7 +491,7 @@ select_packages() {
         fi
         printf 'ci_changed_paths: the selector refused, selecting everything: %s\n' "$out" >&2
     fi
-    if out=$(cd "$ROOT" && cargo metadata --format-version 1 --no-deps 2>/dev/null \
+    if out=$(workspace_metadata \
             | python3 -B "$ROOT/$SELECTOR_REL" --all 2>&1); then
         printf '%s\n' "$out"
         return 0
@@ -490,8 +500,110 @@ select_packages() {
     return 1
 }
 
+# Code-derived routing for `Python client (macos-latest)`.
+#
+# Runs unconditionally on `push` to `main`, `workflow_dispatch`, when
+# `CI_SELECTION` is not `on`, or when `merge_group` has no changed paths (e.g.
+# unresolved merge base).
+#
+# On `merge_group`, delegates to `tools/scripts/ci_test_router.py --python-client`
+# (the full code-derived closure: `crates/cerulion_py` metadata, ci.yml root
+# builds, and pytest source references), so every queue batch touching any
+# Python client input runs on macOS before landing on `main`.
+#
+# On `pull_request`, `Python client (ubuntu-latest)` already runs for the full
+# `cerulion_core` closure; the macOS leg runs on PRs that directly touch
+# `crates/cerulion_py/` or `docs/python.md` (and on `merge_group` + `main` for
+# indirect root-crate changes). Fails closed (`true`) on any router error.
+classify_python_macos() {
+    local input=$1 switch=${CI_SELECTION:-on} event=${GITHUB_EVENT_NAME:-}
+    local out val why path
+    if [ "$event" != "pull_request" ] && [ "$event" != "merge_group" ]; then
+        printf 'python_macos=true\nreason=event:%s\n' "${event:-none}"
+        return 0
+    fi
+    if [ "$switch" != "on" ]; then
+        printf 'python_macos=true\nreason=switch:%s\n' "$switch"
+        return 0
+    fi
+    if [ "$event" = "merge_group" ] && [ -z "${input//[[:space:]]/}" ]; then
+        printf 'python_macos=true\nreason=event:merge_group-empty\n'
+        return 0
+    fi
+    if out=$(printf '%s\n' "$input" \
+            | python3 -B "$ROOT/$ROUTER_REL" --python-client 2>&1); then
+        val=$(printf '%s\n' "$out" | sed -n 's/^python_macos=//p')
+        why=$(printf '%s\n' "$out" | sed -n 's/^reason=//p')
+        if [ "$val" = "true" ] || [ "$val" = "false" ]; then
+            printf 'python_macos=%s\nreason=%s\n' "$val" "${why:-none}"
+            return 0
+        fi
+    fi
+    printf 'ci_changed_paths: python-client router refused, failing closed: %s\n' "${out:-empty}" >&2
+    printf 'python_macos=true\nreason=router-fallback\n'
+}
+
+# Paths that trigger `android-check` and `android-host-jni` on a pull request.
+# Non-Android PRs still run full Android verification in `merge_group` and on
+# `main`. `.github/workflows/ci.yml` is deliberately excluded (matching
+# `PACKAGING_PATHS`) so workflow edits do not pay a 20-minute NDK build on PRs.
+ANDROID_PATHS='
+crates/cerulion_android/
+crates/cerulion_android_remote/
+crates/android_e2e_demand_probe/
+crates/temi_safety_gate/
+tools/scripts/android_
+tools/scripts/test_android_
+tools/scripts/package_android_java.py
+tools/scripts/test_package_android_java.py
+docs/android.md
+docs/android/
+Cargo.lock
+Cargo.toml
+.cargo/
+'
+
+matches_android() {
+    # $1 is one changed path.
+    local path=$1 entry
+    case "$path" in
+        rust-toolchain|rust-toolchain.*) return 0 ;;
+    esac
+    while IFS= read -r entry; do
+        [ -n "$entry" ] || continue
+        case "$entry" in
+            */|*_ ) case "$path" in "$entry"*) return 0 ;; esac ;;
+            *)      [ "$path" = "$entry" ] && return 0 ;;
+        esac
+    done <<< "$ANDROID_PATHS"
+    return 1
+}
+
+classify_android() {
+    local input=$1 switch=${CI_SELECTION:-on} event=${GITHUB_EVENT_NAME:-}
+    local path
+    if [ "$event" != "pull_request" ]; then
+        printf 'android=true\nreason=event:%s\n' "${event:-none}"
+        return 0
+    fi
+    if [ "$switch" != "on" ]; then
+        printf 'android=true\nreason=switch:%s\n' "$switch"
+        return 0
+    fi
+    while IFS= read -r path; do
+        [ -n "$path" ] || continue
+        if matches_android "$path"; then
+            printf 'android=true\nreason=path:%s\n' "$path"
+            return 0
+        fi
+    done <<< "$input"
+    printf 'android=false\nreason=none\n'
+}
+
 classify() {
     local packaging=false path lines code docs touched reason pkgs
+    local py_lines python_macos py_reason
+    local android_lines android android_reason
     local input
     input=$(cat)
     while IFS= read -r path; do
@@ -508,14 +620,33 @@ classify() {
     reason=$(printf '%s\n' "$lines" | sed -n 's/^reason=//p')
     pkgs=$(select_packages "$touched")
 
+    py_lines=$(classify_python_macos "$input")
+    python_macos=$(printf '%s\n' "$py_lines" | sed -n 's/^python_macos=//p')
+    py_reason=$(printf '%s\n' "$py_lines" | sed -n 's/^reason=//p')
+
+    android_lines=$(classify_android "$input")
+    android=$(printf '%s\n' "$android_lines" | sed -n 's/^android=//p')
+    android_reason=$(printf '%s\n' "$android_lines" | sed -n 's/^reason=//p')
+
     # THE REASON, on its own line with the fixed `selection:` prefix, and NOT as
     # a `<name>=<value>` output: it is for the reader of the log, and the step
-    # that consumes this writes only the four named classes to `$GITHUB_OUTPUT`.
+    # that consumes this writes only the named classes to `$GITHUB_OUTPUT`.
     printf 'selection: reason=%s\n' "$reason"
+    printf 'selection: python-macos %s (%s)\n' "$python_macos" "${py_reason:-none}"
+    printf 'selection: android %s (%s)\n' "$android" "${android_reason:-none}"
     printf 'packaging=%s\n' "$packaging"
     printf 'code=%s\n' "$code"
     printf 'docs=%s\n' "$docs"
     printf 'pkgs=%s\n' "$pkgs"
+    printf 'python_macos=%s\n' "$python_macos"
+    printf 'android=%s\n' "$android"
+}
+
+_SELF_TEST_TMP=""
+_cleanup_self_test_tmp() {
+    if [ -n "$_SELF_TEST_TMP" ] && [ -d "$_SELF_TEST_TMP" ]; then
+        rm -rf "$_SELF_TEST_TMP"
+    fi
 }
 
 self_test() {
@@ -526,6 +657,19 @@ self_test() {
     # it is what the nested run below is judged on, so a suite that stops
     # judging rows reports a smaller number rather than the same `OK`.
     local cases=0
+
+    # Cache static workspace metadata and python-client inputs once for the
+    # duration of this self-test (and its two nested runs), so repeated calls
+    # to `classify` and `classify_python_macos` do not run `cargo metadata`
+    # over a hundred times against an unchanging checkout.
+    if [ -z "${CI_CHANGED_PATHS_METADATA_FILE:-}" ]; then
+        _SELF_TEST_TMP=$(mktemp -d)
+        trap _cleanup_self_test_tmp EXIT
+        (cd "$ROOT" && cargo metadata --format-version 1 --no-deps 2>/dev/null) \
+            > "$_SELF_TEST_TMP/metadata.json"
+        export CI_CHANGED_PATHS_METADATA_FILE="$_SELF_TEST_TMP/metadata.json"
+        export CI_TEST_ROUTER_PY_INPUTS_CACHE="$_SELF_TEST_TMP/py_inputs.json"
+    fi
 
     # ---- the packaging table, unchanged -----------------------------------
     # `<input paths>|<expected packaging>`; `;` separates paths.
@@ -772,6 +916,86 @@ $name
             ;;
     esac
 
+    # ---- code-derived python_macos routing ---------------------------------
+    # `<event>;<switch>;<paths>|<expected python_macos>`
+    local py_cases='
+push;;crates/cerulion_viz/bin/cerulion_vizd/src/main.rs|true
+workflow_dispatch;;crates/cerulion_viz/bin/cerulion_vizd/src/main.rs|true
+pull_request;off;crates/cerulion_viz/bin/cerulion_vizd/src/main.rs|true
+pull_request;on;crates/cerulion_py/src/lib.rs|true
+pull_request;on;docs/python.md|true
+pull_request;on;crates/cerulion_core/src/wire.rs|true
+pull_request;on;.github/workflows/ci.yml|true
+pull_request;on;crates/cerulion_viz/bin/cerulion_vizd/src/main.rs|false
+pull_request;on;docs/user-api.md|false
+pull_request;on;harness/install.sh|false
+merge_group;on;crates/cerulion_viz/bin/cerulion_vizd/src/main.rs|false
+merge_group;on;crates/cerulion_py/src/lib.rs|true
+merge_group;on;docs/python.md|true
+merge_group;on;crates/cerulion_cli_engine/src/starters/obstacle_avoidance/README.md|true
+merge_group;on;crates/cerulion_cli_engine/AGENTS.md|false
+merge_group;on;crates/cerulion_core/src/wire.rs|true
+merge_group;on;crates/cerulion_core/tests/replay_test.rs|false
+merge_group;on;.github/workflows/ci.yml|true
+merge_group;on;|true
+'
+    while IFS= read -r line; do
+        [ -n "$line" ] || continue
+        cases=$((cases + 1))
+        head=${line%%|*}
+        event=${head%%;*}
+        head=${head#*;}
+        switch=${head%%;*}
+        paths=${head#*;}
+        want=${line#*|}
+        got=$(GITHUB_EVENT_NAME=$event CI_SELECTION=$switch classify_python_macos "${paths//,/$'\n'}" \
+              | sed -n 's/^python_macos=//p')
+        if [ "$got" != "$want" ]; then
+            printf 'ci_changed_paths self-test: python_macos [%s %s] %s -> %s, wanted %s\n' \
+                "$event" "${switch:-<unset>}" "${paths:-<empty>}" "$got" "$want" >&2
+            fails=$((fails + 1))
+        fi
+    done <<< "$py_cases"
+
+    # ---- android PR routing ------------------------------------------------
+    # `<event>;<switch>;<paths>|<expected android>`
+    local android_cases='
+push;;crates/cerulion_core/src/wire.rs|true
+merge_group;on;crates/cerulion_core/src/wire.rs|true
+workflow_dispatch;;crates/cerulion_core/src/wire.rs|true
+pull_request;off;crates/cerulion_core/src/wire.rs|true
+pull_request;on;crates/cerulion_android/src/lib.rs|true
+pull_request;on;crates/cerulion_android_remote/src/lib.rs|true
+pull_request;on;crates/android_e2e_demand_probe/src/main.rs|true
+pull_request;on;crates/temi_safety_gate/src/lib.rs|true
+pull_request;on;tools/scripts/android_jnilibs_gate.sh|true
+pull_request;on;tools/scripts/test_android_release_docs.py|true
+pull_request;on;docs/android.md|true
+pull_request;on;Cargo.lock|true
+pull_request;on;rust-toolchain.toml|true
+pull_request;on;crates/cerulion_core/src/wire.rs|false
+pull_request;on;.github/workflows/ci.yml|false
+pull_request;on;docs/user-api.md|false
+pull_request;on;|false
+'
+    while IFS= read -r line; do
+        [ -n "$line" ] || continue
+        cases=$((cases + 1))
+        head=${line%%|*}
+        event=${head%%;*}
+        head=${head#*;}
+        switch=${head%%;*}
+        paths=${head#*;}
+        want=${line#*|}
+        got=$(GITHUB_EVENT_NAME=$event CI_SELECTION=$switch classify_android "${paths//,/$'\n'}" \
+              | sed -n 's/^android=//p')
+        if [ "$got" != "$want" ]; then
+            printf 'ci_changed_paths self-test: android [%s %s] %s -> %s, wanted %s\n' \
+                "$event" "${switch:-<unset>}" "${paths:-<empty>}" "$got" "$want" >&2
+            fails=$((fails + 1))
+        fi
+    done <<< "$android_cases"
+
     # ---- THE EMERGENCY STOP DOES NOT BREAK THIS GATE ---------------------
     # `lint-gates` runs this self-test with the workflow-level environment, so the
     # repository variable `CI_SELECTION=off` reaches it. Every arm above pins
@@ -815,24 +1039,36 @@ $name
                 fails=$((fails + 1))
             fi
         }
-        if nested_out=$(CI_SELECTION=off CI_CHANGED_PATHS_NESTED_SELF_TEST=1 \
-                "$ROOT/tools/scripts/ci_changed_paths.sh" --self-test 2>/dev/null); then
+        local off_file unset_file pid_off pid_unset
+        off_file="${_SELF_TEST_TMP:-/tmp}/nested_off.$$.out"
+        unset_file="${_SELF_TEST_TMP:-/tmp}/nested_unset.$$.out"
+        (CI_SELECTION=off CI_CHANGED_PATHS_NESTED_SELF_TEST=1 \
+            "$ROOT/tools/scripts/ci_changed_paths.sh" --self-test \
+            > "$off_file" 2>/dev/null) &
+        pid_off=$!
+        # The other side, with the switch REALLY unset: `env -u` removes it, so
+        # this arm differs from the one above on every event. Inheriting it made
+        # the two runs the same command under the repository variable
+        # `CI_SELECTION=off`, which is the one state the block exists for.
+        (env -u CI_SELECTION CI_CHANGED_PATHS_NESTED_SELF_TEST=1 \
+            "$ROOT/tools/scripts/ci_changed_paths.sh" --self-test \
+            > "$unset_file" 2>/dev/null) &
+        pid_unset=$!
+        if wait "$pid_off"; then
+            nested_out=$(cat "$off_file")
             judge_nested 'under CI_SELECTION=off' "$nested_out"
         else
             printf 'ci_changed_paths self-test: the suite fails under CI_SELECTION=off, so the emergency stop reds the Lint job\n' >&2
             fails=$((fails + 1))
         fi
-        # The other side, with the switch REALLY unset: `env -u` removes it, so
-        # this arm differs from the one above on every event. Inheriting it made
-        # the two runs the same command under the repository variable
-        # `CI_SELECTION=off`, which is the one state the block exists for.
-        if nested_out=$(env -u CI_SELECTION CI_CHANGED_PATHS_NESTED_SELF_TEST=1 \
-                "$ROOT/tools/scripts/ci_changed_paths.sh" --self-test 2>/dev/null); then
+        if wait "$pid_unset"; then
+            nested_out=$(cat "$unset_file")
             judge_nested 'with the switch unset' "$nested_out"
         else
             printf 'ci_changed_paths self-test: the suite fails with the switch unset, so the arm above tells nothing apart\n' >&2
             fails=$((fails + 1))
         fi
+        rm -f "$off_file" "$unset_file"
         cases=$((cases + 2))
     fi
 

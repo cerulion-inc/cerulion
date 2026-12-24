@@ -33,6 +33,11 @@ use report::{Deviation, Fingerprint, Provenance, Report};
 use sched::{decide, Decision, Phase, Sched, Token, World};
 use timeline::{Endpoint, Event, Mailbox, Pos, Timeline};
 
+#[cfg(test)]
+pub(super) fn timeline_nodes_for_test(log: LoadedLog) -> Result<BTreeSet<String>, String> {
+    Timeline::from_log(log).map(|tl| tl.nodes)
+}
+
 const START_QUIET: Duration = Duration::from_millis(60);
 const START_LIMIT: Duration = Duration::from_millis(400);
 const TURN_LIMIT: Duration = Duration::from_secs(5);
@@ -72,6 +77,7 @@ struct State {
     last_creation: Instant,
     pending_deadline: Option<Instant>,
     waited_threads: BTreeSet<u32>,
+    normalizer: super::node_name::NodeNormalizer,
     nodes: BTreeMap<String, Option<usize>>,
     seen_nodes: BTreeSet<String>,
     guards: BTreeMap<usize, GuardRole>,
@@ -242,6 +248,7 @@ impl EditSession {
                 last_creation: Instant::now(),
                 pending_deadline: None,
                 waited_threads: BTreeSet::new(),
+                normalizer: super::node_name::NodeNormalizer::default(),
                 nodes: BTreeMap::new(),
                 seen_nodes: BTreeSet::new(),
                 guards: BTreeMap::new(),
@@ -276,8 +283,9 @@ impl EditSession {
         self.changed.notify_all();
     }
 
-    pub(super) fn node(&self, name: String) -> Result<(), String> {
+    pub(super) fn node(&self, name: &str, namespace: &str) -> Result<(), String> {
         let mut st = self.lock();
+        let (_, name) = st.normalizer.register_node(name, namespace);
         if st.nodes.contains_key(&name) {
             let why = format!("ambiguous live node {name}");
             let refused = self.refuse(&mut st, &why);
@@ -301,9 +309,14 @@ impl EditSession {
 
     pub(super) fn guard(&self, key: usize, role: GuardRole) {
         let mut st = self.lock();
-        if let GuardRole::NodeGraph(name) = &role {
-            st.nodes.insert(name.clone(), Some(key));
-        }
+        let role = match role {
+            GuardRole::NodeGraph(raw) => {
+                let name = st.normalizer.resolve_fqn(&raw);
+                st.nodes.insert(name.clone(), Some(key));
+                GuardRole::NodeGraph(name)
+            }
+            GuardRole::OpaqueLive => GuardRole::OpaqueLive,
+        };
         st.guards.insert(key, role);
         self.wake();
     }
@@ -317,6 +330,7 @@ impl EditSession {
         schema: Option<(&AnyBridge, bool)>,
     ) -> bool {
         let mut st = self.lock();
+        let owner = st.normalizer.resolve_fqn(&owner);
         let endpoint = Endpoint {
             owner,
             kind,
@@ -461,6 +475,12 @@ impl EditSession {
             return Err(());
         }
         let thread = thread_ix();
+        if !holds_python_gil()
+            && st.timeline.has_shared_wait_set
+            && st.sched.token.is_some_and(|token| token.thread != thread)
+        {
+            return Ok(None);
+        }
         if let Some(why) = self
             .detector
             .on_take(thread, st.waited_threads.contains(&thread))
@@ -498,6 +518,7 @@ impl EditSession {
             }
             let token = st.sched.token.get_or_insert_with(|| Token {
                 thread,
+                wait_set: 0,
                 until: Instant::now() + TURN_LIMIT,
                 clock_taken: false,
                 took_any: false,
@@ -858,9 +879,8 @@ impl EditSession {
     ) -> i32 {
         null_events(events);
         let thread = thread_ix();
-        if let Some(why) = self.detector.on_wait(owner, thread) {
-            self.fail(&why);
-        }
+        let ws_id = std::ptr::from_ref(owner) as usize;
+        let _ = self.detector.on_wait(owner, thread);
         let now = Instant::now();
         let deadline = timeout.as_ref().and_then(|t| {
             now.checked_add(Duration::from_secs(t.sec).saturating_add(Duration::from_nanos(t.nsec)))
@@ -942,9 +962,14 @@ impl EditSession {
                 st.pending_deadline = None;
             }
             let pending_expired = st.pending_deadline.is_some_and(|until| now >= until);
+            let sibling_holds_token = st
+                .sched
+                .token
+                .is_some_and(|token| token.thread != thread && token.wait_set == ws_id);
             let world = World {
                 now,
                 thread,
+                sibling_holds_token,
                 clock_only: clock && !other,
                 split_clock: matches!(st.sched.phase, Phase::TimerCheck { clock_thread, .. }
                     if st.clock_only.get(&clock_thread) == Some(&true)
@@ -965,7 +990,14 @@ impl EditSession {
                 expired: deadline.is_some_and(|t| now >= t),
             };
             match decide(&st.sched, &world) {
-                Decision::Start => st.sched.phase = Phase::Playing,
+                Decision::Start => {
+                    if let Err(why) = reconcile_tf2_listeners(&mut st) {
+                        let refused = self.refuse(&mut st, &why);
+                        arrays.null_all();
+                        break (RMW_RET_ERROR, refused, false);
+                    }
+                    st.sched.phase = Phase::Playing;
+                }
                 Decision::Advance => {
                     self.advance(&mut st, now);
                     advanced = true;
@@ -992,6 +1024,7 @@ impl EditSession {
                     });
                     st.sched.token = Some(Token {
                         thread,
+                        wait_set: ws_id,
                         until: now + TURN_LIMIT,
                         clock_taken: false,
                         took_any: false,
@@ -1167,6 +1200,172 @@ fn stable_guid(endpoint: &Endpoint) -> [u8; 16] {
     derive_client_guid(&endpoint.owner, &endpoint.topic, 0)
 }
 
+/// Reconcile live `tf2_ros::TransformListener` nodes against recorded listeners
+/// before the first delivery is released in edit replay.
+///
+/// When a namespace recorded 2+ `TransformListener` nodes and a topology edit
+/// removes, adds, or reorders listeners, naive ordinal assignment would silently
+/// redirect a removed listener's deliveries onto a surviving sibling. Match
+/// each live listener by unique distinguishing endpoints where possible, and
+/// refuse with an explicit ambiguity error otherwise.
+fn reconcile_tf2_listeners(st: &mut State) -> Result<(), String> {
+    let mut remaps: BTreeMap<String, String> = BTreeMap::new();
+    for (ns, recorded_list) in &st.timeline.recorded_tf2_by_ns {
+        if recorded_list.len() < 2 {
+            continue;
+        }
+        let mut live_list: Vec<String> = st
+            .nodes
+            .keys()
+            .filter(|fqn| {
+                let (fqn_ns, leaf) = super::node_name::split_fqn(fqn);
+                fqn_ns == ns.as_str() && super::node_name::is_normalized_tf2_listener_leaf(leaf)
+            })
+            .cloned()
+            .collect();
+        if live_list.is_empty() {
+            continue;
+        }
+        // Sort by numeric listener ordinal (`.0, .1, .2, ..., .10`) rather than
+        // BTreeMap's lexicographic order (where `.10` precedes `.2`).
+        live_list.sort_by_key(|fqn| {
+            (
+                super::node_name::tf2_listener_ordinal(fqn).unwrap_or(u32::MAX),
+                fqn.clone(),
+            )
+        });
+        // Endpoints owned by each live listener in this namespace.
+        let mut live_eps: BTreeMap<&str, BTreeSet<(EntityKind, String)>> = BTreeMap::new();
+        for fqn in &live_list {
+            live_eps.insert(fqn.as_str(), BTreeSet::new());
+        }
+        for binding in st.bindings.values() {
+            if let Some(set) = live_eps.get_mut(binding.endpoint.owner.as_str()) {
+                set.insert((binding.endpoint.kind, binding.endpoint.topic.clone()));
+            }
+        }
+        // Distinguishing endpoints: appear on exactly one recorded listener in `ns`.
+        let mut ep_counts: BTreeMap<&(EntityKind, String), usize> = BTreeMap::new();
+        for rec in recorded_list {
+            if let Some(sig) = st.timeline.tf2_signatures.get(rec) {
+                for ep in sig {
+                    *ep_counts.entry(ep).or_default() += 1;
+                }
+            }
+        }
+        let unique_for = |rec: &str| -> BTreeSet<(EntityKind, String)> {
+            st.timeline
+                .tf2_signatures
+                .get(rec)
+                .map(|sig| {
+                    sig.iter()
+                        .filter(|ep| ep_counts.get(ep).copied().unwrap_or(0) == 1)
+                        .cloned()
+                        .collect()
+                })
+                .unwrap_or_default()
+        };
+        let rec_unique: Vec<(&str, BTreeSet<(EntityKind, String)>)> = recorded_list
+            .iter()
+            .map(|r| (r.as_str(), unique_for(r)))
+            .collect();
+
+        // If the listener count is unchanged and no live listener carries a
+        // distinguishing endpoint belonging to a different recorded listener,
+        // keep the ordinal mapping. Compare by canonical name rather than
+        // position so 11+ listeners never trip lexicographic index mismatches.
+        if live_list.len() == recorded_list.len() {
+            let ordinal_consistent = live_list.iter().all(|live_fqn| {
+                let eps = &live_eps[live_fqn.as_str()];
+                rec_unique
+                    .iter()
+                    .all(|(rec_fqn, uniq)| *rec_fqn == live_fqn.as_str() || eps.is_disjoint(uniq))
+            });
+            if ordinal_consistent {
+                continue;
+            }
+        }
+
+        // Otherwise require a unique 1-to-1 match by distinguishing endpoints.
+        let mut claimed: BTreeSet<String> = BTreeSet::new();
+        for live_fqn in &live_list {
+            let eps = &live_eps[live_fqn.as_str()];
+            let candidates: Vec<&str> = rec_unique
+                .iter()
+                .filter(|(_, uniq)| !uniq.is_empty() && !eps.is_disjoint(uniq))
+                .map(|(rec, _)| *rec)
+                .collect();
+            if candidates.len() != 1 || !claimed.insert(candidates[0].to_string()) {
+                return Err(format!(
+                    "ambiguous tf2 listener edit in namespace {ns}: recording has {} \
+                     TransformListener nodes and this process created {}; cannot safely bind \
+                     {live_fqn} without redirecting deliveries",
+                    recorded_list.len(),
+                    live_list.len()
+                ));
+            }
+            if live_fqn != candidates[0] {
+                remaps.insert(live_fqn.clone(), candidates[0].to_string());
+            }
+        }
+    }
+    if remaps.is_empty() {
+        return Ok(());
+    }
+    st.normalizer.remap_fqn(&remaps);
+    let map_name = |name: &str| {
+        remaps
+            .get(name)
+            .cloned()
+            .unwrap_or_else(|| name.to_string())
+    };
+    let old_nodes = std::mem::take(&mut st.nodes);
+    for (name, guard) in old_nodes {
+        st.nodes.insert(map_name(&name), guard);
+    }
+    let old_seen = std::mem::take(&mut st.seen_nodes);
+    for name in old_seen {
+        st.seen_nodes.insert(map_name(&name));
+    }
+    for role in st.guards.values_mut() {
+        if let GuardRole::NodeGraph(name) = role {
+            *name = map_name(name);
+        }
+    }
+    st.names.clear();
+    st.attached.clear();
+    st.report.edited.clear();
+    let mut remapped_labels: BTreeSet<String> = BTreeSet::new();
+    for (&key, binding) in &mut st.bindings {
+        let old_label = binding.endpoint.label();
+        let new_owner = map_name(&binding.endpoint.owner);
+        if new_owner != binding.endpoint.owner {
+            remapped_labels.insert(old_label);
+            binding.endpoint.owner = new_owner;
+            binding.recorded = st.timeline.endpoints.get(&binding.endpoint).copied();
+            if binding.recorded.is_some() {
+                binding.feed_latched = None;
+            }
+        }
+        st.names.insert(binding.endpoint.clone());
+        if let Some(id) = binding.recorded {
+            st.attached.insert(id, key);
+        }
+        if binding.endpoint.kind == EntityKind::Publisher {
+            st.report
+                .edited
+                .entry(binding.endpoint.clone())
+                .or_default();
+        }
+    }
+    st.report.deviations.retain(|dev| match dev {
+        Deviation::NodeAdded { name } => !remaps.contains_key(name),
+        Deviation::Unfed { name } => !remapped_labels.contains(name),
+        _ => true,
+    });
+    Ok(())
+}
+
 fn same_artifact(a: &Path, b: &Path) -> bool {
     if a == b {
         return true;
@@ -1258,6 +1457,301 @@ mod tests {
                 _ => {}
             }
             assert!(check_identity(&recorded, &live).unwrap_err().contains(want));
+        }
+    }
+
+    #[test]
+    fn edit_reconciles_removed_tf2_listener_by_signature_and_refuses_ambiguous_removal() {
+        use crate::replay::log::{EntityRec, LoadedLog, LogEnding, Record};
+
+        let make_log = |distinguishable: bool| -> LoadedLog {
+            let mut records = vec![
+                Record::Node {
+                    k: 1,
+                    name: "transform_listener_impl_555500000001".into(),
+                    namespace: "/".into(),
+                },
+                Record::Entity(EntityRec {
+                    k: 2,
+                    id: 10,
+                    kind: EntityKind::Subscription,
+                    name: "sub:/tf#0".into(),
+                    topic: "/tf".into(),
+                    node: "/transform_listener_impl_555500000001".into(),
+                }),
+                Record::Node {
+                    k: 3,
+                    name: "transform_listener_impl_555500000002".into(),
+                    namespace: "/".into(),
+                },
+                Record::Entity(EntityRec {
+                    k: 4,
+                    id: 20,
+                    kind: EntityKind::Subscription,
+                    name: "sub:/tf#0".into(),
+                    topic: "/tf".into(),
+                    node: "/transform_listener_impl_555500000002".into(),
+                }),
+            ];
+            if distinguishable {
+                records.push(Record::Entity(EntityRec {
+                    k: 5,
+                    id: 11,
+                    kind: EntityKind::Publisher,
+                    name: "pub:/out_0#0".into(),
+                    topic: "/out_0".into(),
+                    node: "/transform_listener_impl_555500000001".into(),
+                }));
+                records.push(Record::Entity(EntityRec {
+                    k: 6,
+                    id: 21,
+                    kind: EntityKind::Publisher,
+                    name: "pub:/out_1#0".into(),
+                    topic: "/out_1".into(),
+                    node: "/transform_listener_impl_555500000002".into(),
+                }));
+            }
+            LoadedLog {
+                header: process(&["/app/node"]),
+                ending: LogEnding::Complete,
+                records,
+            }
+        };
+
+        let make_state = |log: LoadedLog| -> State {
+            let hdr = log.header.clone();
+            let timeline = Timeline::from_log(log).expect("timeline");
+            State {
+                timeline,
+                feed: None,
+                outbag: None,
+                stimulus: BTreeMap::new(),
+                clock_stamp: 0,
+                cursor: Pos::recorded(0),
+                sched: Sched {
+                    phase: Phase::Starting,
+                    token: None,
+                },
+                first_wait: None,
+                last_creation: Instant::now(),
+                pending_deadline: None,
+                waited_threads: BTreeSet::new(),
+                normalizer: super::super::node_name::NodeNormalizer::default(),
+                nodes: BTreeMap::new(),
+                seen_nodes: BTreeSet::new(),
+                guards: BTreeMap::new(),
+                names: BTreeSet::new(),
+                bindings: BTreeMap::new(),
+                attached: BTreeMap::new(),
+                matched_requests: BTreeSet::new(),
+                waiters: BTreeMap::new(),
+                clock_only: BTreeMap::new(),
+                missing: BTreeMap::new(),
+                skipped: BTreeMap::new(),
+                report: Report {
+                    provenance: Provenance::new(&hdr, &hdr),
+                    deviations: BTreeSet::new(),
+                    edited: BTreeMap::new(),
+                    feed_alignment: None,
+                    output_bag: BagStatus::Disabled,
+                },
+                failure: None,
+            }
+        };
+
+        // 1. Listener 0 removed; surviving listener has /out_1 so it uniquely
+        // matches recorded listener .1 and binds entity 20 (NOT entity 10).
+        let mut st = make_state(make_log(true));
+        let (_, fqn) = st
+            .normalizer
+            .register_node("transform_listener_impl_7fffdeadbeef", "/");
+        assert_eq!(fqn, "/transform_listener_impl.0");
+        st.nodes.insert(fqn.clone(), None);
+        st.seen_nodes.insert(fqn.clone());
+        let ep_tf = Endpoint {
+            owner: fqn.clone(),
+            kind: EntityKind::Subscription,
+            topic: "/tf".into(),
+        };
+        let ep_out1 = Endpoint {
+            owner: fqn.clone(),
+            kind: EntityKind::Publisher,
+            topic: "/out_1".into(),
+        };
+        st.bindings.insert(
+            100,
+            Binding {
+                endpoint: ep_tf.clone(),
+                recorded: st.timeline.endpoints.get(&ep_tf).copied(), // initially 10!
+                mailbox: Mailbox::default(),
+                feed_latched: None,
+                output_schema: None,
+                pending_requests: BTreeSet::new(),
+            },
+        );
+        st.bindings.insert(
+            101,
+            Binding {
+                endpoint: ep_out1,
+                recorded: None,
+                mailbox: Mailbox::default(),
+                feed_latched: None,
+                output_schema: None,
+                pending_requests: BTreeSet::new(),
+            },
+        );
+        reconcile_tf2_listeners(&mut st).expect("unique distinguishing endpoint resolves survivor");
+        assert_eq!(
+            st.bindings[&100].endpoint.owner,
+            "/transform_listener_impl.1"
+        );
+        assert_eq!(
+            st.bindings[&100].recorded,
+            Some(20),
+            "survivor must bind listener .1's /tf (20), not removed listener .0's (10)"
+        );
+        assert_eq!(st.bindings[&101].recorded, Some(21));
+        assert!(st.seen_nodes.contains("/transform_listener_impl.1"));
+        assert!(!st.seen_nodes.contains("/transform_listener_impl.0"));
+        // Normalizer must also reflect the reconciled owner so a subscription
+        // recreated later on the surviving node binds listener .1 (entity 20),
+        // not removed listener .0 (entity 10).
+        let raw_survivor = "/transform_listener_impl_7fffdeadbeef";
+        assert_eq!(
+            st.normalizer.resolve_fqn(raw_survivor),
+            "/transform_listener_impl.1"
+        );
+        let recreated = Endpoint {
+            owner: st.normalizer.resolve_fqn(raw_survivor),
+            kind: EntityKind::Subscription,
+            topic: "/tf".into(),
+        };
+        assert_eq!(st.timeline.endpoints.get(&recreated).copied(), Some(20));
+        // A brand-new listener registered afterward must not collide with .1.
+        let (_, fresh_fqn) = st
+            .normalizer
+            .register_node("transform_listener_impl_7fffcafebabe", "/");
+        assert_eq!(fresh_fqn, "/transform_listener_impl.2");
+
+        // 2. Listener 0 removed when both listeners only subscribe to /tf:
+        // genuinely ambiguous -> MUST refuse instead of misdirecting.
+        let mut st_ambig = make_state(make_log(false));
+        let (_, fqn) = st_ambig
+            .normalizer
+            .register_node("transform_listener_impl_7fffdeadbeef", "/");
+        st_ambig.nodes.insert(fqn.clone(), None);
+        st_ambig.seen_nodes.insert(fqn.clone());
+        let ep_tf = Endpoint {
+            owner: fqn,
+            kind: EntityKind::Subscription,
+            topic: "/tf".into(),
+        };
+        st_ambig.bindings.insert(
+            100,
+            Binding {
+                endpoint: ep_tf,
+                recorded: Some(10),
+                mailbox: Mailbox::default(),
+                feed_latched: None,
+                output_schema: None,
+                pending_requests: BTreeSet::new(),
+            },
+        );
+        let err = reconcile_tf2_listeners(&mut st_ambig).unwrap_err();
+        assert!(err.contains("ambiguous tf2 listener edit"), "{err}");
+
+        // 3. 12 unchanged listeners in one namespace (`.0` through `.11`):
+        // `.10` and `.11` sort before `.2` lexicographically in `st.nodes`, so
+        // reconciliation must match by canonical name / numeric ordinal and
+        // never falsely refuse an unchanged topology.
+        let mut many_records = Vec::new();
+        let mut k = 1u64;
+        for i in 0..12u32 {
+            let raw_leaf = format!("transform_listener_impl_55550000{i:04x}");
+            let raw_fqn = format!("/{raw_leaf}");
+            many_records.push(Record::Node {
+                k,
+                name: raw_leaf,
+                namespace: "/".into(),
+            });
+            k += 1;
+            many_records.push(Record::Entity(EntityRec {
+                k,
+                id: i * 10 + 1,
+                kind: EntityKind::Subscription,
+                name: "sub:/tf#0".into(),
+                topic: "/tf".into(),
+                node: raw_fqn.clone(),
+            }));
+            k += 1;
+            many_records.push(Record::Entity(EntityRec {
+                k,
+                id: i * 10 + 2,
+                kind: EntityKind::Publisher,
+                name: format!("pub:/out_{i}#0"),
+                topic: format!("/out_{i}"),
+                node: raw_fqn,
+            }));
+            k += 1;
+        }
+        let many_log = LoadedLog {
+            header: process(&["/app/node"]),
+            ending: LogEnding::Complete,
+            records: many_records,
+        };
+        let mut st_many = make_state(many_log);
+        for i in 0..12u32 {
+            let raw_leaf = format!("transform_listener_impl_7fff0000{i:04x}");
+            let (_, fqn) = st_many.normalizer.register_node(&raw_leaf, "/");
+            assert_eq!(fqn, format!("/transform_listener_impl.{i}"));
+            st_many.nodes.insert(fqn.clone(), None);
+            st_many.seen_nodes.insert(fqn.clone());
+            let ep_tf = Endpoint {
+                owner: fqn.clone(),
+                kind: EntityKind::Subscription,
+                topic: "/tf".into(),
+            };
+            let ep_out = Endpoint {
+                owner: fqn,
+                kind: EntityKind::Publisher,
+                topic: format!("/out_{i}"),
+            };
+            let tf_rec = st_many.timeline.endpoints.get(&ep_tf).copied();
+            let out_rec = st_many.timeline.endpoints.get(&ep_out).copied();
+            st_many.bindings.insert(
+                (i as usize) * 2 + 1,
+                Binding {
+                    endpoint: ep_tf,
+                    recorded: tf_rec,
+                    mailbox: Mailbox::default(),
+                    feed_latched: None,
+                    output_schema: None,
+                    pending_requests: BTreeSet::new(),
+                },
+            );
+            st_many.bindings.insert(
+                (i as usize) * 2 + 2,
+                Binding {
+                    endpoint: ep_out,
+                    recorded: out_rec,
+                    mailbox: Mailbox::default(),
+                    feed_latched: None,
+                    output_schema: None,
+                    pending_requests: BTreeSet::new(),
+                },
+            );
+        }
+        reconcile_tf2_listeners(&mut st_many)
+            .expect("12 unchanged listeners in one namespace must not be refused");
+        for i in 0..12u32 {
+            let key_tf = (i as usize) * 2 + 1;
+            let key_out = (i as usize) * 2 + 2;
+            assert_eq!(
+                st_many.bindings[&key_tf].endpoint.owner,
+                format!("/transform_listener_impl.{i}")
+            );
+            assert_eq!(st_many.bindings[&key_tf].recorded, Some(i * 10 + 1));
+            assert_eq!(st_many.bindings[&key_out].recorded, Some(i * 10 + 2));
         }
     }
 }

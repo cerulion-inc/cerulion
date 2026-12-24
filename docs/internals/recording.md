@@ -20,7 +20,10 @@ User-facing recording docs live in `docs/bag.md`.
   metadata, and `node_inputs`, each native node's inputs with the
   backpressure and depth the run's topology reads them with
   (`replay_engine::node_input_queues`), and `env_names_left_out`, the count of names `env.json` left out
-  for not being valid UTF-8), `record_health.json` (per-topic drain health),
+  for not being valid UTF-8), `record_health.json` (per-topic drain health;
+  Flashback captures carry `capture_recorder_health.json` with cumulative
+  recorder-lifetime counts snapshotted at capture close, matching `--record`
+  accounting rather than only frames retained inside the rolling window),
   `record_coverage.json` (what was and was not recorded, and why), plus
   `graph.yaml` and `env.json` for replay.
 - The bag's `env.json` attachment and the run directory's `env.json` are
@@ -239,7 +242,7 @@ by definition and must stay so:
 
 | Counter | Meaning | Producer |
 |---|---|---|
-| `frames_lost` | Never reached the recorder: the topic's SHM queue overflowed before the drain got there | Wire sequence-gap accounting in the tap drain (`record_health.json`, `TopicHealth`) |
+| `frames_lost` | Missing wire sequences between observations on a tap. A gap alone does not establish the cause. | Count once at continuous flush commit or window-only harvest, before retention cuts (`TopicHealth`). |
 | `prefix_lost` | Committed on the wire before the tap's first recorded frame: head truncation, proven by sequence arithmetic | The pure `prove_prefix_loss` predicate (`TappedTopic::prefix_lost`) |
 | `dropped_unwritten` | Reached the recorder but never reached the bag: the writer thread died with frames handed off | The dead-writer hand-off, its ONLY producer |
 

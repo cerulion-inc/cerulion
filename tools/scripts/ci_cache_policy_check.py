@@ -9,7 +9,7 @@ WHY THIS EXISTS. The repository's GitHub Actions cache store has a 10 GB free
 allowance, and above it saves are refused while the account carries a failed
 payment. The workflows now gate every `actions/cache/save` step behind a policy
 -- a list of namespaces that may save (`CACHE_SAVE_NAMESPACES`, default
-`macOS Linux`), main-only unless `CACHE_SAVE_ON_PULL_REQUEST` lifts it -- and a
+`macOS Linux py-macOS py-Linux macOS-shard1 macOS-shard2`), main-only unless `CACHE_SAVE_ON_PULL_REQUEST` lifts it -- and a
 prune step runs directly before each save of a lockfile-keyed archive so the
 namespace holds exactly the key the job is about to write. Every one of those
 conditions lives in an `if:` expression, which no runner evaluates until the job
@@ -623,7 +623,7 @@ STEPS_OUTPUT_SEG_RE = re.compile(r"-\$\{\{\s*steps\.[A-Za-z0-9_.\-]+\.outputs\.[
 STEPS_OUTPUT_EXPR_RE = re.compile(r"\$\{\{\s*steps\.[A-Za-z0-9_.\-]+\.outputs\.[A-Za-z0-9_.\-]+\s*\}\}")
 EXPR_RE = re.compile(r"\$\{\{(.*?)\}\}", re.S)
 POLICY_ENV = {
-    "CACHE_SAVE_NAMESPACES": "${{ vars.CACHE_SAVE_NAMESPACES || 'macOS Linux' }}",
+    "CACHE_SAVE_NAMESPACES": "${{ vars.CACHE_SAVE_NAMESPACES || 'macOS Linux py-macOS py-Linux macOS-shard1 macOS-shard2' }}",
     "CACHE_SAVE_ON_PULL_REQUEST": "${{ vars.CACHE_SAVE_ON_PULL_REQUEST }}",
 }
 POLICY_ENV_NAMES = tuple(sorted(POLICY_ENV))
@@ -1563,7 +1563,7 @@ permissions:
   contents: read
 
 env:
-  CACHE_SAVE_NAMESPACES: ${{ vars.CACHE_SAVE_NAMESPACES || 'macOS Linux' }}
+  CACHE_SAVE_NAMESPACES: ${{ vars.CACHE_SAVE_NAMESPACES || 'macOS Linux py-macOS py-Linux macOS-shard1 macOS-shard2' }}
   CACHE_SAVE_ON_PULL_REQUEST: ${{ vars.CACHE_SAVE_ON_PULL_REQUEST }}
 
 jobs:
@@ -2244,7 +2244,7 @@ def _mutants():
     ))
     out.append((
         "R5 default literal changed",
-        _mut(clean, "vars.CACHE_SAVE_NAMESPACES || 'macOS Linux'",
+        _mut(clean, "vars.CACHE_SAVE_NAMESPACES || 'macOS Linux py-macOS py-Linux macOS-shard1 macOS-shard2'",
              "vars.CACHE_SAVE_NAMESPACES || 'Linux'"),
         {"R5_POLICY_DEFAULT"},
     ))
@@ -2590,7 +2590,7 @@ def self_test():
     cases += 1
     try:
         check_text("mem.yml", "name: CI\npermissions:\n  contents: read\nenv:\n"
-                              "  CACHE_SAVE_NAMESPACES: ${{ vars.CACHE_SAVE_NAMESPACES || 'macOS Linux' }}\n"
+                              "  CACHE_SAVE_NAMESPACES: ${{ vars.CACHE_SAVE_NAMESPACES || 'macOS Linux py-macOS py-Linux macOS-shard1 macOS-shard2' }}\n"
                               "  CACHE_SAVE_ON_PULL_REQUEST: ${{ vars.CACHE_SAVE_ON_PULL_REQUEST }}\n")
     except ParseError:
         pass
