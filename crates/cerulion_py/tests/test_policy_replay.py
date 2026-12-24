@@ -720,3 +720,21 @@ def test_bool_max_report_and_min_steps_count_as_integers():
         assert_replay_matches(steps(), lambda s: np.float32([0.0]), decode, max_report=False)
     assert len(str(failure.value).splitlines()) == 1
     assert assert_replay_matches(steps(), summed, decode, min_steps=True).steps == 2
+
+
+def test_observation_delay_ns_out_of_order_insert_before_unspilled_boundary_spills_without_rescan():
+    # Ordered prefix advances _unspilled_from; then an out-of-order observation
+    # arrives before the spilled boundary, followed by ordered observations and
+    # an action whose cutoff selects that out-of-order observation.
+    log = [
+        ("/o", timed_record(0, [0.0], 100)),
+        ("/o", timed_record(1, [1.0], 200)),
+        ("/o", timed_record(2, [2.0], 300)),
+        ("/o", timed_record(3, [3.0], 150)),  # inserts before _unspilled_from
+        ("/o", timed_record(4, [4.0], 400)),
+        ("/a", timed_record(0, [3.0], 170)),  # delay 20 -> cutoff 150 -> pairs seq 3
+        ("/a", timed_record(1, [4.0], 420)),  # delay 20 -> cutoff 400 -> pairs seq 4
+    ]
+    it = RecordedSteps(log, "/o", "/a", observation_delay_ns=20)
+    paired = list(it)
+    assert [(s.action.sequence, s.observation["/o"].sequence) for s in paired] == [(0, 3), (1, 4)]

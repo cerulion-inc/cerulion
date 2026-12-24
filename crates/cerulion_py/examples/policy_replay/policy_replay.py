@@ -22,7 +22,7 @@ Copy this file next to your tests; it needs only ``cerulion`` and NumPy.
 
 from __future__ import annotations
 
-from bisect import bisect_right, insort
+from bisect import bisect_right
 import operator
 import struct
 import tempfile
@@ -111,9 +111,6 @@ class RecordedSteps:
         self._history: dict[str, list[list]] = {topic: [] for topic in self.observation_topics}
         self._counts: dict[str, int] = {topic: 0 for topic in self.observation_topics}
         self._unspilled_from: dict[str, int] = {topic: 0 for topic in self.observation_topics}
-        # Set once an observation sorts before an earlier one on its topic;
-        # from then on positions shift and every entry before the anchor is checked.
-        self._unordered = False
         self._spilled: dict[str, list] = {topic: [None, 0] for topic in self.observation_topics}
         self._newest_observation_ns: int | None = None
         self._max_action_ns: int | None = None
@@ -127,8 +124,14 @@ class RecordedSteps:
         entry = [(record.log_time_ns, self._counts[topic]), record]
         self._counts[topic] += 1
         if history and entry[0] < history[-1][0]:
-            insort(history, entry, key=lambda e: e[0])
-            self._unordered = True
+            pos = bisect_right(history, entry[0], key=lambda e: e[0])
+            history.insert(pos, entry)
+            if pos < self._unspilled_from[topic]:
+                # Every entry before ``self._unspilled_from[topic]`` is already
+                # on disk; spill this newly inserted one right away so the
+                # prefix invariant holds without rescanning from 0.
+                self._spill(topic, entry)
+                self._unspilled_from[topic] += 1
         else:
             history.append(entry)
         if self._newest_observation_ns is None or record.log_time_ns > self._newest_observation_ns:
@@ -154,10 +157,10 @@ class RecordedSteps:
         cutoff = horizon - self.observation_delay_ns
         for topic, history in self._history.items():
             anchor = bisect_right(history, cutoff, key=lambda e: e[0][0]) - 1
-            # The anchor only moves forward, so entries before the previous one
-            # are already on disk.
-            start = 0 if self._unordered else self._unspilled_from[topic]
-            for index in range(start, anchor):
+            # The anchor only moves forward, and out-of-order inserts before
+            # ``self._unspilled_from[topic]`` spill immediately on insert, so
+            # entries before ``self._unspilled_from[topic]`` are already on disk.
+            for index in range(self._unspilled_from[topic], anchor):
                 if isinstance(history[index][1], cerulion.Record):
                     self._spill(topic, history[index])
             self._unspilled_from[topic] = max(self._unspilled_from[topic], anchor)
