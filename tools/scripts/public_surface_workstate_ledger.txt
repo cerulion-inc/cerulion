@@ -11,7 +11,6 @@
 # `check_public_surface.sh --regenerate-workstate-ledger` rewrites this file
 # from the tree.
 3 review-round .claude/skills/deep-review/SKILL.md
-1 who-decided .github/CODEOWNERS
 1 change-ref AGENTS.md
 2 change-ref benches/latency/METHODOLOGY.md
 1 plan-step benches/latency/PITFALLS.md
