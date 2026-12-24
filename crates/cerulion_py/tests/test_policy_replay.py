@@ -738,3 +738,5 @@ def test_observation_delay_ns_out_of_order_insert_before_unspilled_boundary_spil
     it = RecordedSteps(log, "/o", "/a", observation_delay_ns=20)
     paired = list(it)
     assert [(s.action.sequence, s.observation["/o"].sequence) for s in paired] == [(0, 3), (1, 4)]
+    assert it._history == {}
+    assert it._latest == {}

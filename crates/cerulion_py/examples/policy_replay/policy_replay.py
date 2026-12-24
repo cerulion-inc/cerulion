@@ -230,6 +230,8 @@ class RecordedSteps:
                 else:
                     self._observe(topic, record)
         self._close_spills()
+        self._history.clear()
+        self._latest.clear()
         raise StopIteration
 
 
