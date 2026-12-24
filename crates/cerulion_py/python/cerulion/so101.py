@@ -3,7 +3,7 @@
 Implements the 6-DOF SO-101 Feetech STS3215 servo model, hardware bus protocol,
 safety invariants (idle torque-off, verified per-servo torque release, joint
 limit enforcement, slew-rate clamping, latched e-stop, command watchdog), and
-Cerulion topic/bag adapters using only the Python 3.11+ standard library.
+Cerulion topic/bag adapters using only the Python 3.10+ standard library.
 
 Importing ``cerulion.so101`` works with or without the compiled
 ``cerulion._native`` extension.
@@ -21,7 +21,7 @@ import types
 from collections import deque
 from collections.abc import Callable, Mapping, Sequence
 from dataclasses import dataclass
-from typing import Any, Literal, Protocol, Self, runtime_checkable
+from typing import Any, Literal, Protocol, runtime_checkable
 
 SO101_JOINT_NAMES: tuple[str, ...] = (
     "shoulder_pan",
@@ -1716,7 +1716,7 @@ class So101Bridge:
         if bg_stop_error is not None:
             raise bg_stop_error
 
-    def __enter__(self) -> Self:
+    def __enter__(self) -> So101Bridge:
         self.start()
         return self
 
@@ -2146,7 +2146,7 @@ class So101TeleopBridge:
         if errors:
             raise errors[0]
 
-    def __enter__(self) -> Self:
+    def __enter__(self) -> So101TeleopBridge:
         self.start()
         return self
 
