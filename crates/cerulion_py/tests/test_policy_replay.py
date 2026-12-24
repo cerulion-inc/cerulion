@@ -1041,3 +1041,26 @@ def test_observation_delay_ns_handles_u64_timestamps_at_or_above_2_to_63():
     ]
     paired = list(RecordedSteps(log, "/o", "/a", observation_delay_ns=50))
     assert [(s.action.sequence, s.observation["/o"].sequence) for s in paired] == [(0, 2)]
+
+
+def test_observation_delay_ns_rebuilds_history_once_for_rising_actions_after_clock_reset(tmp_path):
+    # 1000 ordered pairs, then 400 actions whose log times start back near 0
+    # and rise through the stream; delay 0. The first backdated action scans
+    # once, the second rebuilds the history once, and the rest pair from memory
+    # without rescanning the bag on every action.
+    rows = []
+    for i in range(1000):
+        rows.append(("/o", i, i * 1000))
+        rows.append(("/a", i, i * 1000))
+    rising = [(2 * j) * 1000 for j in range(400)]
+    for j, t in enumerate(rising):
+        rows.append(("/a", 1000 + j, t))
+    path = tmp_path / "rising_after_reset.mcap"
+    write_timed_bag(path, rows)
+    with cerulion.open_bag(path) as bag:
+        counting = CountingBag(bag)
+        pairs, skipped = bag_pairs_counting(counting, 0)
+    assert pairs[1000:] == [(1000 + j, t, t // 1000, t) for j, t in enumerate(rising)]
+    assert len(pairs) == 1400
+    assert skipped == 0
+    assert counting.calls == 3

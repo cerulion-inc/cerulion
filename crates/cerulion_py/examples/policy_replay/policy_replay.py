@@ -88,12 +88,12 @@ class RecordedSteps:
     the records can be read again, as with a bag or a sequence, the records
     before that action are scanned once more, and only the observation that
     pairs the action is kept. If a later action again needs a released
-    observation with a cutoff at or before that of the earlier one, the
-    records before it are read again and rebuilt into the history, which
-    then holds the observations from that cutoff on until log times move
-    past it again. Memory therefore stays bounded by the delay window while
-    log times advance, and while log times keep going back it is bounded by
-    the observations from the lowest cutoff of those actions on. A one-shot
+    observation, the records before it are read again and rebuilt into the
+    history, which then holds the observations from that cutoff on until log
+    times move past it again. Memory therefore stays bounded by the delay
+    window while log times advance, and while log times keep going back it is
+    bounded by the observations from the lowest cutoff of those actions on. A
+    one-shot
     iterator cannot be read again, so that action raises ``ValueError``. The
     error is raised only when a released observation would pair the action;
     an action that no observation can pair is skipped.
@@ -147,11 +147,11 @@ class RecordedSteps:
         }
         self._position = 0
         self._delay = self.observation_delay_ns or 0
-        # Cutoff of the last action that needed a released observation and was
-        # answered by scanning the prefix. A second such action at or before
-        # that cutoff rebuilds the history instead, so a run of backdated
-        # actions scans the prefix once.
-        self._scan_cutoff: int | None = None
+        # Whether an earlier action already needed a released observation and
+        # was answered by scanning the prefix. A second such action rebuilds
+        # the history instead, so a run of actions after a clock reset (whether
+        # rising or falling) scans the prefix once.
+        self._scanned_prefix = False
         # After the history is rebuilt, observations are not dropped while the
         # cutoff of the newest record stays at or below the cutoff of the
         # action that needed the rebuild.
@@ -236,7 +236,7 @@ class RecordedSteps:
                 "again; pass a bag or a sequence of records so earlier observations "
                 "can be read again"
             )
-        if self._scan_cutoff is not None and cutoff <= self._scan_cutoff:
+        if self._scanned_prefix:
             self._restore(position, cutoff)
             best: dict[str, cerulion.Record] = {}
             for topic in self.observation_topics:
@@ -245,7 +245,7 @@ class RecordedSteps:
                 if index:
                     best[topic] = history[index - 1]
             return best
-        self._scan_cutoff = cutoff
+        self._scanned_prefix = True
         # Scan the prefix and keep only the newest eligible observation per
         # topic, so memory does not grow with the prefix.
         best_scan: dict[str, tuple[tuple[int, int], cerulion.Record]] = {}
@@ -278,6 +278,7 @@ class RecordedSteps:
                 kept.append(record)
         self._history = history
         self._dropped_ns = {topic: array("Q") for topic in self.observation_topics}
+        self._scanned_prefix = False
         self._hold_cutoff = cutoff
 
     def __next__(self) -> Step:

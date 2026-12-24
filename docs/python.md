@@ -747,10 +747,9 @@ example after a clock reset. To keep memory bounded, delay mode releases
 observations that later records superseded. An action with an earlier cutoff
 can still need one of them. A bag or a sequence of records is then scanned
 once more up to that action, and only the observation that pairs the action
-is kept. If a later action again needs a released observation with a cutoff
-at or before that of the earlier one, the records before it are read again
-and rebuilt into memory, which then holds the observations from that cutoff
-on until log times move past it again. Memory therefore stays bounded by the
+is kept. If a later action again needs a released observation, the records
+before it are read again and rebuilt into memory, which then holds the
+observations from that cutoff on until log times move past it again. Memory therefore stays bounded by the
 delay window while log times advance, and while log times keep going back it
 is bounded by the observations from the lowest cutoff of those actions on.
 `RecordedSteps` over a one-shot iterator cannot read records again, so such an
