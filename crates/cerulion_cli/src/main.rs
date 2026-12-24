@@ -1712,7 +1712,7 @@ fn run(cli: Cli) -> CliResult<()> {
                         .nodes_dir
                         .join(&node_type)
                         .exists()
-                        .then(|| cerulion_cli_engine::rust_setup::check_rust(&ws.root))
+                        .then(|| cerulion_cli_engine::rust_setup::check_rust_before_build(&ws.root))
                         .flatten();
                     let started = std::time::Instant::now();
                     let outcome = node_cmd::node_build_with_cargo_dir(

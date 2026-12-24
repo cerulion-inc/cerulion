@@ -58,9 +58,9 @@ dependencies = [
 
 [[package]]
 name = "anyhow"
-version = "1.0.102"
+version = "1.0.105"
 source = "registry+https://github.com/rust-lang/crates.io-index"
-checksum = "7f202df86484c868dbad7eaa557ef785d5c66295e41b460ef922eca0723b842c"
+checksum = "2cb931c189b85683d69a5cfad41d4d418671e1ac413dd209f3f2fc31e3cfd902"
 
 [[package]]
 name = "arc-swap"
@@ -275,7 +275,7 @@ dependencies = [
 
 [[package]]
 name = "cerulion_bag"
-version = "2.1.0"
+version = "2.2.0"
 dependencies = [
  "cerulion_core",
  "crc32fast",
@@ -292,7 +292,7 @@ dependencies = [
 
 [[package]]
 name = "cerulion_core"
-version = "2.1.0"
+version = "2.2.0"
 dependencies = [
  "base64 0.22.1",
  "cerulion_macros",
@@ -343,7 +343,7 @@ dependencies = [
 
 [[package]]
 name = "cerulion_macros"
-version = "2.1.0"
+version = "2.2.0"
 dependencies = [
  "proc-macro-crate",
  "proc-macro2",
@@ -354,7 +354,7 @@ dependencies = [
 
 [[package]]
 name = "cerulion_node_abi"
-version = "2.1.0"
+version = "2.2.0"
 dependencies = [
  "libloading",
  "stabby",
@@ -363,7 +363,7 @@ dependencies = [
 
 [[package]]
 name = "cerulion_pairing"
-version = "2.1.0"
+version = "2.2.0"
 dependencies = [
  "dirs",
  "ed25519-dalek",
@@ -419,8 +419,148 @@ dependencies = [
 ]
 
 [[package]]
+name = "cerulion_pynode_builtin"
+version = "0.1.0"
+dependencies = [
+ "cerulion_pynode",
+]
+
+[[package]]
+name = "cerulion_pynode_counter"
+version = "0.1.0"
+dependencies = [
+ "cerulion_pynode",
+]
+
+[[package]]
+name = "cerulion_pynode_doubler"
+version = "0.1.0"
+dependencies = [
+ "cerulion_pynode",
+]
+
+[[package]]
+name = "cerulion_pynode_errors"
+version = "0.1.0"
+dependencies = [
+ "cerulion_pynode",
+]
+
+[[package]]
+name = "cerulion_pynode_parity_accumulate"
+version = "0.1.0"
+dependencies = [
+ "cerulion_pynode",
+]
+
+[[package]]
+name = "cerulion_pynode_parity_core"
+version = "0.1.0"
+dependencies = [
+ "cerulion_pynode",
+]
+
+[[package]]
+name = "cerulion_pynode_parity_custom"
+version = "0.1.0"
+dependencies = [
+ "cerulion_pynode",
+]
+
+[[package]]
+name = "cerulion_pynode_parity_events"
+version = "0.1.0"
+dependencies = [
+ "cerulion_pynode",
+]
+
+[[package]]
+name = "cerulion_pynode_parity_external"
+version = "0.1.0"
+dependencies = [
+ "cerulion_pynode",
+]
+
+[[package]]
+name = "cerulion_pynode_parity_fast"
+version = "0.1.0"
+dependencies = [
+ "cerulion_pynode",
+]
+
+[[package]]
+name = "cerulion_pynode_parity_fifo"
+version = "0.1.0"
+dependencies = [
+ "cerulion_pynode",
+]
+
+[[package]]
+name = "cerulion_pynode_parity_latest"
+version = "0.1.0"
+dependencies = [
+ "cerulion_pynode",
+]
+
+[[package]]
+name = "cerulion_pynode_parity_slow"
+version = "0.1.0"
+dependencies = [
+ "cerulion_pynode",
+]
+
+[[package]]
+name = "cerulion_pynode_parity_stateful"
+version = "0.1.0"
+dependencies = [
+ "cerulion_pynode",
+]
+
+[[package]]
+name = "cerulion_pynode_parity_unbounded"
+version = "0.1.0"
+dependencies = [
+ "cerulion_pynode",
+]
+
+[[package]]
+name = "cerulion_pynode_shared_counter"
+version = "0.1.0"
+dependencies = [
+ "cerulion_pynode",
+]
+
+[[package]]
+name = "cerulion_pynode_shared_doubler"
+version = "0.1.0"
+dependencies = [
+ "cerulion_pynode",
+]
+
+[[package]]
+name = "cerulion_pynode_shared_errors"
+version = "0.1.0"
+dependencies = [
+ "cerulion_pynode",
+]
+
+[[package]]
+name = "cerulion_pynode_varlen"
+version = "0.1.0"
+dependencies = [
+ "cerulion_pynode",
+]
+
+[[package]]
+name = "cerulion_pynode_wrongmeta"
+version = "0.1.0"
+dependencies = [
+ "cerulion_pynode",
+]
+
+[[package]]
 name = "cerulion_tf"
-version = "2.1.0"
+version = "2.2.0"
 dependencies = [
  "thiserror",
 ]
@@ -513,15 +653,6 @@ checksum = "4356eba6976435498d05a311ee9fc486da3bc81c200d3f0d7dd9703b41913f92"
 dependencies = [
  "bytes",
  "memchr",
-]
-
-[[package]]
-name = "concurrent-queue"
-version = "2.5.0"
-source = "registry+https://github.com/rust-lang/crates.io-index"
-checksum = "4ca0197aee26d1ae37445ee532fefce43251d24cc7c166799f4d46817f1d3973"
-dependencies = [
- "crossbeam-utils",
 ]
 
 [[package]]
@@ -938,11 +1069,10 @@ checksum = "877a4ace8713b0bcf2a4e7eec82529c029f1d0619886d18145fea96c3ffe5c0f"
 
 [[package]]
 name = "event-listener"
-version = "5.4.1"
+version = "5.4.2"
 source = "registry+https://github.com/rust-lang/crates.io-index"
-checksum = "e13b66accf52311f30a0db42147dadea9850cb48cd070028831ae5f5d4b856ab"
+checksum = "5a23add41df1562121a9393cb065eab5146a1242410f23a644851e90cfd669d2"
 dependencies = [
- "concurrent-queue",
  "parking",
  "pin-project-lite",
 ]
@@ -1927,7 +2057,7 @@ dependencies = [
 
 [[package]]
 name = "native_ros2_messages"
-version = "2.1.0"
+version = "2.2.0"
 dependencies = [
  "cerulion_core",
 ]
@@ -2427,9 +2557,9 @@ checksum = "f8dcc9c7d52a811697d2151c701e0d08956f92b0e24136cf4cf27b57a6a0d9bf"
 
 [[package]]
 name = "rand"
-version = "0.8.5"
+version = "0.8.8"
 source = "registry+https://github.com/rust-lang/crates.io-index"
-checksum = "34af8d1a0e25924bc5b7c43c079c942339d8f0a8b57c39049bef581b46327404"
+checksum = "e058c7de0b26af77780c769414d6257830bb240f3c38477dbc2c16e5f54d6d4c"
 dependencies = [
  "libc",
  "rand_chacha",
@@ -3513,7 +3643,7 @@ dependencies = [
  "humantime",
  "lazy_static",
  "log",
- "rand 0.8.5",
+ "rand 0.8.8",
  "serde",
  "spin 0.10.1",
 ]
@@ -4002,7 +4132,7 @@ dependencies = [
  "once_cell",
  "petgraph",
  "phf",
- "rand 0.8.5",
+ "rand 0.8.8",
  "rustc_version",
  "serde",
  "serde_json",
@@ -4046,7 +4176,7 @@ version = "1.10.1"
 source = "registry+https://github.com/rust-lang/crates.io-index"
 checksum = "bc959f727893eab9b66ec051c8f4a2d6f66b4ee70bf23f2ed244aa754705e854"
 dependencies = [
- "rand 0.8.5",
+ "rand 0.8.8",
  "tracing",
  "uhlc",
  "zenoh-buffers",
@@ -4108,7 +4238,7 @@ checksum = "e281a36cfd351ba9232a24899d946a782d0ff3ac0c3d759f87f3e7cbe09a4553"
 dependencies = [
  "aes",
  "hmac 0.12.1",
- "rand 0.8.5",
+ "rand 0.8.8",
  "rand_chacha",
  "sha3",
  "zenoh-result",
@@ -4123,7 +4253,7 @@ dependencies = [
  "getrandom 0.2.17",
  "hashbrown 0.16.1",
  "keyed-set",
- "rand 0.8.5",
+ "rand 0.8.8",
  "schemars 1.2.1",
  "serde",
  "token-cell",
@@ -4326,7 +4456,7 @@ source = "registry+https://github.com/rust-lang/crates.io-index"
 checksum = "4492192986df044627f33c8eeb8aa237fb4d3bbd2d8cc68bc7eee16748c2fb61"
 dependencies = [
  "const_format",
- "rand 0.8.5",
+ "rand 0.8.8",
  "serde",
  "uhlc",
  "zenoh-buffers",
@@ -4400,7 +4530,7 @@ dependencies = [
  "futures",
  "lazy_static",
  "lz4_flex",
- "rand 0.8.5",
+ "rand 0.8.8",
  "ringbuffer-spsc",
  "serde",
  "sha3",

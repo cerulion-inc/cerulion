@@ -68,6 +68,7 @@ pub unsafe extern "C" fn rmw_create_node(
             // unregistered here before being freed in rmw_destroy_node.
             guards.push(runtime::GraphGuardPtr::new(state));
         }
+        rt.ensure_graph_watcher();
         {
             let mut graph = rt.graph.write().unwrap_or_else(|e| e.into_inner());
             graph
@@ -192,7 +193,7 @@ pub unsafe extern "C" fn rmw_publisher_wait_for_all_acked(
         let Some(data) = publisher.data.cast::<runtime::PublisherData>().as_ref() else {
             return RMW_RET_INVALID_ARGUMENT;
         };
-        if data.best_effort {
+        if data.reliability == ffi::RMW_QOS_POLICY_RELIABILITY_BEST_EFFORT {
             return RMW_RET_OK;
         }
         let _ = ffi::rcutils_set_error_state_cstr(

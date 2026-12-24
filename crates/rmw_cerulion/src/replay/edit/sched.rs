@@ -13,6 +13,7 @@ pub(super) enum Phase {
 #[derive(Clone, Copy)]
 pub(super) struct Token {
     pub thread: u32,
+    pub wait_set: usize,
     pub until: Instant,
     pub clock_taken: bool,
     pub took_any: bool,
@@ -26,6 +27,7 @@ pub(super) struct Sched {
 pub(super) struct World {
     pub now: Instant,
     pub thread: u32,
+    pub sibling_holds_token: bool,
     pub clock_only: bool,
     pub split_clock: bool,
     pub holds_gil: bool,
@@ -65,7 +67,7 @@ pub(super) fn decide(sched: &Sched, world: &World) -> Decision {
     if let Some(token) = sched.token {
         return if world.now >= token.until {
             D::Watchdog
-        } else if world.holds_gil || world.expired {
+        } else if world.holds_gil || world.expired || world.sibling_holds_token {
             D::Timeout
         } else {
             D::Park
@@ -112,6 +114,7 @@ mod tests {
         World {
             now,
             thread: 2,
+            sibling_holds_token: false,
             clock_only: false,
             split_clock: true,
             holds_gil: false,
@@ -256,12 +259,16 @@ mod tests {
             phase: Phase::Playing,
             token: Some(Token {
                 thread: 1,
+                wait_set: 100,
                 until: now + Duration::from_secs(1),
                 clock_taken: true,
                 took_any: true,
             }),
         };
         assert_eq!(decide(&sched, &world), Decision::Park);
+        world.sibling_holds_token = true;
+        assert_eq!(decide(&sched, &world), Decision::Timeout);
+        world.sibling_holds_token = false;
         world.expired = true;
         assert_eq!(decide(&sched, &world), Decision::Timeout);
         world.expired = false;

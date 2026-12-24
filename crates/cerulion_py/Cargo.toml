@@ -11,7 +11,32 @@ name = "cerulion_py"
 crate-type = ["cdylib"]
 
 [workspace]
-members = [".", "fixtures", "crates/cerulion_pynode"]
+members = [
+    ".",
+    "fixtures",
+    "crates/cerulion_pynode",
+    "fixtures/pynodes/builtin",
+    "fixtures/pynodes/counter",
+    "fixtures/pynodes/doubler",
+    "fixtures/pynodes/errors",
+    "fixtures/pynodes/varlen",
+    "fixtures/pynodes/wrongmeta",
+    "fixtures/pynodes/shared/nodes/counter",
+    "fixtures/pynodes/shared/nodes/doubler",
+    "fixtures/pynodes/shared/nodes/errors",
+    "fixtures/pynodes/parity/nodes/accumulate",
+    "fixtures/pynodes/parity/nodes/core",
+    "fixtures/pynodes/parity/nodes/custom",
+    "fixtures/pynodes/parity/nodes/events",
+    "fixtures/pynodes/parity/nodes/external",
+    "fixtures/pynodes/parity/nodes/fast",
+    "fixtures/pynodes/parity/nodes/fifo",
+    "fixtures/pynodes/parity/nodes/latest",
+    "fixtures/pynodes/parity/nodes/slow",
+    "fixtures/pynodes/parity/nodes/stateful",
+    "fixtures/pynodes/parity/nodes/unbounded",
+]
+default-members = [".", "fixtures", "crates/cerulion_pynode"]
 
 # Copied verbatim from the root Cargo.toml's [workspace.lints] (rust +
 # clippy tables): this is a SEPARATE workspace so the same lint set is
@@ -40,8 +65,12 @@ workspace = true
 [profile.release]
 strip = true
 
+[features]
+default = ["abi3"]
+abi3 = ["pyo3/abi3-py311"]
+
 [dependencies]
-pyo3 = { version = "=0.29.2", features = ["abi3-py311", "extension-module"] }
+pyo3 = { version = "=0.29.2", features = ["extension-module"] }
 cerulion_core = { path = "../cerulion_core" }
 cerulion_bag = { path = "../cerulion_bag" }
 cerulion_tf = { path = "../cerulion_tf" }
