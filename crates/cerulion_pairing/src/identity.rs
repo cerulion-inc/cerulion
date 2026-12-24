@@ -290,7 +290,16 @@ impl IdentityLayout {
                             ),
                         ));
                     }
-                    PendingRotationRead::NoPendingRotation => return Err(conflict),
+                    PendingRotationRead::NoPendingRotation => {
+                        // The rotation may also have committed after the
+                        // conflict was seen; re-read both names before
+                        // reporting it.
+                        match self.load_existing_without_rotation() {
+                            Ok(Some(found)) => return Ok(found),
+                            Ok(None) => return Err(conflict),
+                            Err(e) => return Err(e),
+                        }
+                    }
                 }
             }
             Err(e) => return Err(e),
@@ -316,10 +325,16 @@ impl IdentityLayout {
             PendingRotationRead::Resolved(opt) => Ok(opt),
             PendingRotationRead::NoPendingRotation => match self.load_existing_without_rotation() {
                 Ok(found) => Ok(found.map(|(k, _)| k)),
-                Err(conflict @ PairingError::MachineKeyConflict { .. }) => {
+                Err(_conflict @ PairingError::MachineKeyConflict { .. }) => {
                     match self.resolve_pending_rotation_read_only()? {
                         PendingRotationRead::Resolved(opt) => Ok(opt),
-                        PendingRotationRead::NoPendingRotation => Err(conflict),
+                        PendingRotationRead::NoPendingRotation => {
+                            // The rotation may also have committed after the
+                            // conflict was seen; re-read both names before
+                            // reporting it.
+                            self.load_existing_without_rotation()
+                                .map(|found| found.map(|(k, _)| k))
+                        }
                     }
                 }
                 Err(e) => Err(e),

@@ -2202,6 +2202,36 @@ impl MachineKeyRotation {
         Ok(())
     }
 
+    /// Whether this rotation is still pending on disk with its own new key on
+    /// both `identity/device.key` and `desk.key`. False once another login
+    /// committed it (journal removed) or replaced the key. Caller holds the
+    /// store lock.
+    fn still_owns_pending_rotation(&self) -> CliResult<bool> {
+        if !has_pending_rotation_files(&self.layout) {
+            return Ok(false);
+        }
+        let holds_new = |path: &Path| -> CliResult<bool> {
+            match std::fs::symlink_metadata(path) {
+                Err(e) if e.kind() == std::io::ErrorKind::NotFound => Ok(false),
+                Err(e) => Err(CliError::Login(format!(
+                    "inspecting machine key ({}) before rollback: {e}",
+                    path.display()
+                ))),
+                Ok(_) => {
+                    let key = cerulion_pairing::identity::read_key_file(path).map_err(|e| {
+                        CliError::Login(format!(
+                            "reading machine key ({}) before rollback: {e}",
+                            path.display()
+                        ))
+                    })?;
+                    Ok(seeds_eq(key.seed(), self.new_key.seed()))
+                }
+            }
+        };
+        Ok(holds_new(&self.layout.device_key_path())?
+            && holds_new(&self.layout.legacy_desk_key_path())?)
+    }
+
     fn rollback(self) -> CliResult<()> {
         let canonical = self.layout.device_key_path();
         let legacy = self.layout.legacy_desk_key_path();
@@ -2368,11 +2398,22 @@ fn rollback_pending_rotation_on_error(
         // team credentials remain untouched.
         return err;
     };
+    // Another login may have registered this rotation's new key and finished
+    // (committed) the rotation while this login was outside the store lock.
+    // Under the lock, roll back only while the journal is still present and
+    // both key names still hold this rotation's new key.
+    let guarded = || -> CliResult<()> {
+        if rotation.still_owns_pending_rotation()? {
+            rotation.rollback()
+        } else {
+            Ok(())
+        }
+    };
     let rollback_res = match auth_path {
-        Some(path) => auth::with_store_lock(path, || Ok(rotation.rollback()))
+        Some(path) => auth::with_store_lock(path, || Ok(guarded()))
             .map_err(|e| CliError::Login(format!("locking credential store for rollback: {e}")))
             .and_then(|inner| inner),
-        None => rotation.rollback(),
+        None => guarded(),
     };
     match rollback_res {
         Ok(()) => err,
@@ -2622,13 +2663,13 @@ struct ChallengeResponse {
 }
 
 /// Fetch a fresh proof-of-possession challenge (`POST /v1/devices/challenge`,
-/// session-authed) and return `(challenge, account)` — the account is the 32-byte
+/// session-authed) and return `(challenge, account)`: the account is the 32-byte
 /// `AccountId` the challenge is bound to, decoded from the response so the caller signs
 /// the exact message the service rebuilds. Shared by the device-registration
 /// (login) + robot-registration (install) PoP paths so both fetch challenges the same
 /// way. A stale session (401) names the fix (`cerulion login`).
 ///
-/// `None` means this service has no such endpoint (404) — the hosted
+/// `None` means this service has no such endpoint (404): the hosted
 /// Supabase-backed issuer is identity-only, and a caller that needs a
 /// certificate must say so itself rather than read a 404 as a network fault.
 pub(crate) fn fetch_pop_challenge(
@@ -2660,7 +2701,7 @@ pub(crate) fn fetch_pop_challenge(
         };
         if status.as_u16() == 401 {
             return Err(CliError::Login(format!(
-                "the account service refused the session ({status}): {detail} — run `cerulion login`"
+                "the account service refused the session ({status}): {detail}; run `cerulion login`"
             )));
         }
         return Err(CliError::Login(format!(
@@ -2804,7 +2845,7 @@ fn build_secure_http_client(
     timeout: Duration,
 ) -> CliResult<reqwest::blocking::Client> {
     // `install_default` refuses a second install and hands the provider back in
-    // the Err — the already-installed case (an earlier client here, or a host
+    // the Err: the already-installed case (an earlier client here, or a host
     // that set one), not a failure.
     let _ = rustls::crypto::ring::default_provider().install_default();
     let mut headers = reqwest::header::HeaderMap::new();
@@ -3374,7 +3415,7 @@ mod tests {
 
     #[test]
     fn refresh_is_noop_and_zero_network_when_never_logged_in() {
-        // Never logged in ⇒ nothing to refresh — the dead endpoint MUST NOT be
+        // Never logged in ⇒ nothing to refresh: the dead endpoint MUST NOT be
         // dialed (a network call would hang/error on 127.0.0.1:1).
         let _g = env_lock();
         let dir = tempfile::tempdir().unwrap();
@@ -4097,7 +4138,7 @@ mod tests {
     fn challenge_response_parses_and_decodes_the_bound_account() {
         // The challenge DTO (shared by the device + robot PoP paths) deserializes a
         // SERVER-shaped body and the account_id decodes back to the exact 32 bytes the
-        // client signs the PoP over — a mismatch here would make the client sign the
+        // client signs the PoP over: a mismatch here would make the client sign the
         // wrong message and fail verify.
         let account_bytes = [0x33u8; 32];
         let account_b64 = URL_SAFE_NO_PAD.encode(account_bytes);
@@ -4116,7 +4157,7 @@ mod tests {
             .unwrap();
         assert_eq!(decoded, account_bytes);
 
-        // A signature built from the decoded account round-trips through verify —
+        // A signature built from the decoded account round-trips through verify:
         // proving the client half signs exactly what the issuer half rebuilds (the
         // device-registration purpose here; the robot purpose is the same shape).
         let sk = ed25519_dalek::SigningKey::from_bytes(&[9u8; 32]);
@@ -4143,25 +4184,25 @@ mod tests {
     /// Two pins cover the TLS-less reqwest build (the production default
     /// account service is HTTPS, so `http_client` MUST carry a TLS backend):
     /// building the client at all, and the manifest declaration. A runtime
-    /// request probe cannot discriminate here — `is_connect()` is true for
+    /// request probe cannot discriminate here: `is_connect()` is true for
     /// both a refused CONNECT (TLS present) and hyper-util's https-scheme
     /// refusal (TLS absent).
     ///
-    /// Pin one — behavioural: the lib-test build dev-depends on
+    /// Pin one, behavioural: the lib-test build dev-depends on
     /// `cerulion_accountd`, whose reqwest `rustls` feature unifies aws-lc-rs
     /// alongside our ring, so the build below panics inside
     /// `ClientConfig::builder()` ("Could not automatically determine the
     /// process-level CryptoProvider") the moment `http_client`'s provider
     /// install is removed.
     ///
-    /// Pin two — structural: the lib tests can never be TLS-less (that same
+    /// Pin two, structural: the lib tests can never be TLS-less (that same
     /// unification always supplies a backend), so only the manifest assertion
     /// catches a TLS-less `cargo build -p cerulion_cli`.
     #[test]
     fn reqwest_declares_a_tls_backend_and_the_client_builds_under_unified_providers() {
         let _environment = crate::test_env::env_lock();
         let _client = http_client().expect(
-            "the client builds under unified aws-lc-rs + ring providers — \
+            "the client builds under unified aws-lc-rs + ring providers: \
              without `http_client`'s ring install this panics in \
              ClientConfig::builder()",
         );
@@ -4176,7 +4217,7 @@ mod tests {
         assert!(
             reqwest_decl.contains("rustls"),
             "cerulion_cli_engine's own reqwest declaration must enable a TLS \
-             backend — the HTTPS default cannot rely on another crate's \
+             backend: the HTTPS default cannot rely on another crate's \
              feature unification: {reqwest_decl}"
         );
     }
@@ -4216,7 +4257,7 @@ mod tests {
             ["login_cmd.rs"],
             "a second reqwest::blocking::Client::builder() skips the ring \
              provider install in login_cmd::http_client and panics \
-             ClientConfig::builder() in two-provider builds — build through \
+             ClientConfig::builder() in two-provider builds: build through \
              http_client instead; found builders in: {builders:?}"
         );
     }
