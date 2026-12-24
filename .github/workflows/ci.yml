@@ -596,6 +596,7 @@ jobs:
           lane_public_surface() {
             ./tools/scripts/check_public_surface.sh --self-test
             ./tools/scripts/check_public_surface.sh
+            ./tools/scripts/render_humble_rmw_readme.sh --check
             python3 tools/scripts/build_media_theme_variants.py --check
             python3 -B docs/media/charts/build_harness_charts.py --check
             python3 -B tools/scripts/check_added_lines.py --self-test
@@ -633,6 +634,7 @@ jobs:
             ./tools/scripts/test_android_e2e_probe_verdict.sh
             bash tools/scripts/android_emulator_e2e.sh self-test
             ./tools/scripts/test_verify_published.sh
+            ./tools/scripts/test_verify_rmw_humble_archive_container.sh
             python3 -I tools/scripts/test_package_android_java.py
             python3 -I tools/scripts/test_android_release_docs.py
           }
