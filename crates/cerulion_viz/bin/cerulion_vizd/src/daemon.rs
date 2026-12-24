@@ -2142,11 +2142,7 @@ impl Ctx {
         // whose type was still unknown when it was drained is kept out of the
         // rows once a later schema load makes it decode only through recipe 3.
         if recipe3_unverified {
-            samples.retain(|s| {
-                s.body
-                    .as_deref()
-                    .is_some_and(|frame| decodes_via_recipe4(&walker, frame))
-            });
+            samples.retain(|s| hash_decodes_via_recipe4(&walker, s.schema_hash));
         }
         Response::Sample(SampleResponse {
             id,
@@ -8245,12 +8241,13 @@ enum LocalRecipe3Check {
 /// recipe 3 is withheld, and so is a frame whose hash no known definition
 /// matches, because a later schema load can make that hash recipe 3.
 fn decodes_via_recipe4(walker: &VizWalker, frame: &[u8]) -> bool {
-    WireHeader::read_from_buf(frame).is_some_and(|header| {
-        walker
-            .frame_walker()
-            .schema_name_for_hash(header.schema_hash)
-            .is_some()
-    })
+    WireHeader::read_from_buf(frame)
+        .is_some_and(|header| hash_decodes_via_recipe4(walker, header.schema_hash))
+}
+
+/// Whether wire hash `hash` is known to recipe 4, the hash 2.2.0 and later stamp.
+fn hash_decodes_via_recipe4(walker: &VizWalker, hash: u64) -> bool {
+    walker.frame_walker().schema_name_for_hash(hash).is_some()
 }
 
 /// Warn at most once per local topic when a drained frame from a same-computer
@@ -11076,17 +11073,18 @@ fn poll_loop(
         // scope as the drain (it is already held) and used strictly OUTSIDE it.
         // A wait taken under `ctx.state` would stall every control verb for its
         // whole duration — the very problem this chunk removes, re-created.
-        let mut wake_sources: Vec<Arc<cerulion_core::wake::WakeSource>> = Vec::new();
+        let wake_sources: Vec<Arc<cerulion_core::wake::WakeSource>>;
         // The topics this pass drained, for the demoter to
         // settle the PREVIOUS wait's fires against.
         let mut drained_topics: Vec<String> = Vec::new();
         // A retained swap is still owed to the worker, and the worker may free a
-        // queue slot at any moment. Draining now could enqueue this pass's frames
-        // ahead of that swap, so they would render against the old schema set
-        // (after a recipe-3 definition conflict, the old layout). Leave the frames
-        // in their taps and the detached keys untaken until the swap is queued;
-        // the next pass sends the swap first, then drains.
-        let drained_any = !swap_deferred && {
+        // queue slot at any moment. Every tap is still drained, so arrivals,
+        // rate, sequence loss, liveness and sample rings keep counting, but this
+        // pass's render batches are dropped: a freed slot could otherwise take
+        // them ahead of the swap, and they would render against the old schema
+        // set (after a recipe-3 definition conflict, the old layout). The
+        // detached keys stay pending until a pass that sends them after the swap.
+        let drained_any = {
             let mut st = ctx.state.lock().unwrap();
             let polled = st.taps.poll_detailed(POLL_MAX);
             // Same lock scope as the drain: a tap detached before this pass drained
@@ -11206,8 +11204,11 @@ fn poll_loop(
             // stale frames animate a new model bound to the reused route. The
             // detached keys ride the same message, in front of this pass's frames;
             // the ones a full queue refused are kept for the next pass.
-            let offered: Vec<String> = std::mem::take(&mut pending_detached).into_iter().collect();
-            pending_detached.extend(worker.try_enqueue_tick(input_frames, offered));
+            if !swap_deferred {
+                let offered: Vec<String> =
+                    std::mem::take(&mut pending_detached).into_iter().collect();
+                pending_detached.extend(worker.try_enqueue_tick(input_frames, offered));
+            }
             drained_any
         };
         // OUTSIDE the state lock (maybe_apply_default_layout re-locks `state` under

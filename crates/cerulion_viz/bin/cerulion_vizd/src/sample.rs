@@ -93,6 +93,8 @@ pub struct RawSample {
     pub size: usize,
     /// The whole frame, when it is at most [`SAMPLE_MAX_FRAME_BYTES`].
     pub body: Option<Arc<[u8]>>,
+    /// The schema hash the frame's header stamped, kept even when the body is not.
+    pub schema_hash: u64,
 }
 
 /// One topic's ring and the moment it was last asked for.
@@ -181,6 +183,7 @@ impl SampleRings {
                 ts_ns: header.timestamp_ns,
                 size: frame.len(),
                 body: (frame.len() <= SAMPLE_MAX_FRAME_BYTES).then(|| Arc::from(frame.as_slice())),
+                schema_hash: header.schema_hash,
             });
         }
     }
@@ -942,12 +945,14 @@ mod tests {
             ts_ns: 30,
             size: 99_999,
             body: None,
+            schema_hash: 0,
         };
         let unknown = RawSample {
             seq: 4,
             ts_ns: 40,
             size: WireHeader::SIZE,
             body: Some(Arc::from(frame(4, 40, 0).as_slice())),
+            schema_hash: 0,
         };
         let rows = rows_for(vec![header_only, unknown], &walker);
         assert_eq!(rows[0].seq, 3);

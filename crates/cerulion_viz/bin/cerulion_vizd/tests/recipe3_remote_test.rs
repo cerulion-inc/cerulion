@@ -2293,9 +2293,9 @@ fn spin_poll_passes(daemon: &RunningDaemon, passes: u64) {
 }
 
 /// While a walker swap is retained because the worker queue is full, the poll
-/// loop must not drain taps: a freed queue slot could otherwise take this
-/// pass's frames ahead of the swap, and they would render against the old
-/// schema set.
+/// loop still drains taps, so arrivals keep counting, but it sends no render
+/// batch: a freed queue slot could otherwise take this pass's frames ahead of
+/// the swap, and they would render against the old schema set.
 #[test]
 fn frames_are_not_drained_while_a_walker_swap_is_deferred() {
     let dir = unique_dir("r3_swap_deferred");
@@ -2344,8 +2344,14 @@ fn frames_are_not_drained_while_a_walker_swap_is_deferred() {
     spin_poll_passes(&daemon, 20);
     let drained_while_deferred = daemon.poll_loop_frames_drained() - before;
     assert_eq!(
-        drained_while_deferred, 0,
-        "frames were drained while a walker swap was deferred behind a full worker queue"
+        drained_while_deferred, 3,
+        "arrivals stopped counting while a walker swap was deferred behind a full worker queue"
+    );
+    let row = status_row(&mut client, "/s/track");
+    assert_eq!(
+        row["frames"],
+        json!(3),
+        "status stopped counting arrivals while a walker swap was deferred: {row}"
     );
 
     // Once the worker drains, the swap lands first and the held frames follow.
@@ -2358,6 +2364,87 @@ fn frames_are_not_drained_while_a_walker_swap_is_deferred() {
         4,
     );
     assert_eq!(row["fields"]["id"], json!(8), "row after release: {row}");
+    drop(client);
+    daemon.shutdown();
+}
+
+/// Spin (bounded by BOUND) until topic's sample ring holds a row for seq,
+/// returning that row. Re-arms the ring on every call. No sleep.
+fn spin_for_seq_row(client: &mut Client, topic: &str, seq: u32) -> Value {
+    let deadline = Instant::now() + BOUND;
+    loop {
+        let resp = client.request(json!({ "id": 91, "method": "sample", "topic": topic, "n": 30 }));
+        if let Some(row) = resp["rows"].as_array().and_then(|rows| {
+            rows.iter()
+                .find(|r| r["seq"].as_u64() == Some(u64::from(seq)))
+        }) {
+            return row.clone();
+        }
+        assert!(
+            Instant::now() < deadline,
+            "seq {seq} never arrived on {topic}; last resp={resp}"
+        );
+        std::hint::spin_loop();
+    }
+}
+
+/// A track_frame padded with zeros to size bytes in total.
+fn padded_track_frame(hash: u64, id: i32, seq: u32, size: usize) -> Vec<u8> {
+    let mut frame = track_frame(hash, id, 1.5, seq);
+    assert!(frame.len() < size);
+    frame.resize(size, 0);
+    let total = size as u32;
+    // total_size follows schema_hash in the wire header.
+    frame[8..12].copy_from_slice(&total.to_le_bytes());
+    frame
+}
+
+/// On a withheld tap, sample decides by the frame's schema hash, which the
+/// ring keeps even when the body is over the sampling limit. A recipe-4 frame
+/// over 16 KiB keeps its seq, timestamp, size and summary row; a recipe-3 frame
+/// over 16 KiB stays withheld.
+#[test]
+fn withheld_tap_keeps_large_recipe4_sample_rows_and_withholds_large_recipe3_frames() {
+    let dir = unique_dir("r3_withheld_large");
+    let viewer = VizWalker::with_store_and_docs(&[], &track_docs(false));
+    let track_r3 = viewer.recipe3_hash_for("my_msgs/Track").unwrap();
+    let track_r4 = viewer.schema_hash_for("my_msgs/Track").unwrap();
+    let plane = mirror_plane(Some(track_r3), false);
+    let manager = network_manager("r3_withheld_large");
+    let slice = MaxSliceLen::try_new(64 * 1024).unwrap();
+    let mut publisher = manager.create_publisher("/m/track", slice, 8).expect("pub");
+    assert!(manager
+        .register_mirror_provenance("/m/track", "bot210")
+        .expect("register mirror provenance"));
+    let (sock, mut daemon) =
+        spawn_daemon(&dir.0, "viz1", Arc::clone(&manager), viewer, plane.clone());
+    daemon.fail_next_provenance_gathers_for_test(1_000_000);
+    let mut client = Client::connect(&sock);
+
+    let a = client.request(json!({"id": 1, "method": "attach", "topic": "/m/track"}));
+    assert_eq!(a["ok"], json!(true), "attach: {a}");
+    let _ = client.request(json!({"id": 2, "method": "sample", "topic": "/m/track", "n": 30}));
+
+    let big = 20 * 1024;
+    publish_seq(&mut publisher, &padded_track_frame(track_r3, 7, 1, big));
+    publish_seq(&mut publisher, &padded_track_frame(track_r4, 9, 2, big));
+    wait_for_status_frames(&mut client, "/m/track", 2, "large frames");
+    let row = spin_for_seq_row(&mut client, "/m/track", 2);
+    assert_eq!(row["size"], json!(big), "large recipe-4 row: {row}");
+    assert_eq!(row["ts_ns"], json!(10_000), "large recipe-4 row: {row}");
+    assert!(
+        row["summary"]
+            .as_str()
+            .is_some_and(|s| s.contains("larger than")),
+        "large recipe-4 row keeps its header-only summary: {row}"
+    );
+    let resp = client.request(json!({"id": 4, "method": "sample", "topic": "/m/track", "n": 30}));
+    assert!(
+        !resp["rows"]
+            .as_array()
+            .is_some_and(|rows| rows.iter().any(|r| r["seq"].as_u64() == Some(1))),
+        "a large withheld recipe-3 frame was sampled: {resp}"
+    );
     drop(client);
     daemon.shutdown();
 }
