@@ -823,6 +823,30 @@ const UNDENIED_TYPES: &[(&str, &str, Classification, &str)] = &[
         Classification::ExemptWithReason,
         "not user-authored: internal child-to-supervisor JSON probe reading only `status` from the edit-replay status file emitted by rmw_cerulion",
     ),
+    (
+        "cerulion_cli_engine/src/bag_info_json.rs",
+        "FlashbackManifestFull",
+        Classification::ExemptWithReason,
+        "not user-authored: machine-written `__cerulion/flashback.json` bag manifest reader; forward-compatibility requires ignoring additive fields written by newer recorders",
+    ),
+    (
+        "cerulion_cli_engine/src/bag_info_json.rs",
+        "FlashbackCauseRaw",
+        Classification::ExemptWithReason,
+        "not user-authored: `causes[]` entry inside machine-written `__cerulion/flashback.json`; extra fields from newer recorders must be ignored by design",
+    ),
+    (
+        "cerulion_cli_engine/src/bag_info_json.rs",
+        "FlashbackAnchorRaw",
+        Classification::ExemptWithReason,
+        "not user-authored: `anchor` block inside machine-written `__cerulion/flashback.json`; extra fields from newer recorders must be ignored by design",
+    ),
+    (
+        "cerulion_cli_engine/src/bag_info_json.rs",
+        "FlashbackHandoffRaw",
+        Classification::ExemptWithReason,
+        "not user-authored: `handoff` block inside machine-written `__cerulion/flashback.json`; extra fields from newer recorders must be ignored by design",
+    ),
 ];
 
 // ─────────────────────────────────────────────────────────────────────────

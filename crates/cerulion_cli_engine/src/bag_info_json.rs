@@ -27,6 +27,7 @@ pub const REPORT_VERSION: u32 = 1;
 
 /// Top-level JSON report printed by `cerulion bag info <BAG> --json`.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
 pub struct BagInfoReport {
     /// Schema version of this JSON report ([`REPORT_VERSION`]).
     pub report_version: u32,
@@ -60,7 +61,7 @@ pub struct BagInfoReport {
 
 /// High-level bag classification.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
-#[serde(rename_all = "snake_case")]
+#[serde(rename_all = "snake_case", deny_unknown_fields)]
 pub enum BagKind {
     /// A Flashback rolling-window capture carrying `__cerulion/flashback.json`.
     FlashbackCapture,
@@ -73,7 +74,7 @@ pub enum BagKind {
 
 /// Machine-readable completeness status.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
-#[serde(rename_all = "snake_case")]
+#[serde(rename_all = "snake_case", deny_unknown_fields)]
 pub enum CompletenessStatus {
     /// Finalized with a readable summary footer.
     Finalized,
@@ -89,6 +90,7 @@ pub enum CompletenessStatus {
 
 /// File completeness report.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
 pub struct CompletenessReport {
     /// Machine-readable completeness status.
     pub status: CompletenessStatus,
@@ -98,6 +100,7 @@ pub struct CompletenessReport {
 
 /// Frame and channel summary.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
 pub struct BagSummaryReport {
     /// Total user frames counted across non-reserved channels.
     pub total_frames: u64,
@@ -115,6 +118,7 @@ pub struct BagSummaryReport {
 
 /// Per-topic channel summary.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
 pub struct ChannelSummaryReport {
     /// Topic name.
     pub topic: String,
@@ -134,7 +138,7 @@ pub struct ChannelSummaryReport {
 
 /// Whether a capture trigger is known, not applicable, or unknown.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
-#[serde(rename_all = "snake_case")]
+#[serde(rename_all = "snake_case", deny_unknown_fields)]
 pub enum TriggerStatus {
     /// At least one trigger cause was read from `__cerulion/flashback.json`.
     Known,
@@ -146,7 +150,7 @@ pub enum TriggerStatus {
 
 /// Clock domain of `trigger.timestamp_ns`.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
-#[serde(rename_all = "snake_case")]
+#[serde(rename_all = "snake_case", deny_unknown_fields)]
 pub enum TimestampClock {
     /// Recorder-local clock as stamped in `__cerulion/flashback.json`.
     RecorderClock,
@@ -156,6 +160,7 @@ pub enum TimestampClock {
 
 /// One trigger cause from `__cerulion/flashback.json`.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
 pub struct TriggerCauseReport {
     /// Wire trigger kind (`manual`, `process_fault`, `monitor_verdict`,
     /// `panic_disable`, `run_vanished`, `estop`, `declared`, or unknown string).
@@ -168,6 +173,7 @@ pub struct TriggerCauseReport {
 
 /// Capture window bounds and coverage metrics from `__cerulion/flashback.json`.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
 pub struct CaptureWindowReport {
     /// Capture sequence number within its recorder, if present.
     pub seq: Option<u64>,
@@ -197,6 +203,7 @@ pub struct CaptureWindowReport {
 
 /// Trigger and capture-time report.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
 pub struct TriggerReport {
     /// Whether trigger information is known, not applicable, or unknown.
     pub status: TriggerStatus,
@@ -216,6 +223,7 @@ pub struct TriggerReport {
 
 /// One piece of file-level evidence with its source.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
 pub struct EvidenceItem {
     /// Artifact or section where this fact was observed (for example
     /// `mcap_footer`, `graph.yaml`, `__cerulion/flashback.json`).
@@ -228,7 +236,7 @@ pub struct EvidenceItem {
 
 /// Three-valued capability assessment.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
-#[serde(rename_all = "snake_case")]
+#[serde(rename_all = "snake_case", deny_unknown_fields)]
 pub enum CapabilityStatus {
     /// File-level prerequisites for this mode are present.
     Supported,
@@ -240,6 +248,7 @@ pub enum CapabilityStatus {
 
 /// Assessment of one replay mode.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
 pub struct ModeAssessment {
     /// Whether this mode is supported, unsupported, or unknown.
     pub status: CapabilityStatus,
@@ -249,6 +258,7 @@ pub struct ModeAssessment {
 
 /// Distinct assessments for the three ways a recording can be used.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
 pub struct ReplayabilityReport {
     /// Republishing recorded messages verbatim onto local shared memory
     /// (`cerulion bag play <BAG>`).
@@ -263,6 +273,7 @@ pub struct ReplayabilityReport {
 
 /// Primary file-level blocker limiting replayability.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
 pub struct LimitingReason {
     /// Stable machine-readable reason code.
     pub code: String,
@@ -272,7 +283,7 @@ pub struct LimitingReason {
 
 /// Recommended next action category.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
-#[serde(rename_all = "snake_case")]
+#[serde(rename_all = "snake_case", deny_unknown_fields)]
 pub enum NextStepAction {
     /// Re-execute and verify the recorded graph against workspace builds.
     ResimVerify,
@@ -284,6 +295,7 @@ pub enum NextStepAction {
 
 /// One concrete, supported next step for this bag.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
 pub struct NextStep {
     /// Machine-readable action kind.
     pub action: NextStepAction,
