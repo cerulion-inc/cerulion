@@ -27,9 +27,8 @@ One host gateway/zenoh session; NDJSON refcounts; spy wiring pins
 - Idle reap waits for work/latch/owed delivery, retains singleton and exclusive
   `serving.hold`; guards/sources share it, never unlink. Own process group, direct
   TERM, hard budget plus 500 ms and fetch grace. See network-daemons.md.
-- Lifecycle I/O runs outside verbs, unlocked; outbound readers fence reap.
-  begin/ready/end restore live pins in 5 s or name losses; 1 s per pre-reader
-  Sync attempt within that budget; no empty migration.
+- Lifecycle I/O unlocked outside verbs; outbound readers fence reap.
+  begin/ready/end restore pins in 5 s or name losses. Sync 1 s per try; skip empty sets.
 - ONE `AccountWanController` serves manual/account routes. Install creates no endpoint.
   State `try_lock` under registry bookkeeping keeps LAN from waiting on WAN metadata;
   pins survive teardown. EVERY demand calls `prepare_demand`: stale identity/dead reader
