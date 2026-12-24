@@ -1146,3 +1146,30 @@ def test_observation_delay_ns_skipped_startup_action_does_not_inflate_lookback(t
                 kept_after_recovery = max(kept_after_recovery, len(steps_iter._history["/o"]))
     assert steps_iter.skipped == 1
     assert kept_after_recovery <= 10
+
+
+def test_observation_delay_ns_future_dated_observation_does_not_pin_the_look_back(tmp_path):
+    # Observations at 10**12, 100, 200 and 300, then actions at 100 and 200,
+    # delay 0, then 4000 ordered pairs. The second action rebuilds the history.
+    # The look-back it needs reaches back only to 200 on the timeline that
+    # follows, so the ordered tail must not stay in memory.
+    rows = [("/o", 0, 10**12), ("/o", 1, 100), ("/o", 2, 200), ("/o", 3, 300)]
+    rows += [("/a", 0, 100), ("/a", 1, 200)]
+    for i in range(4000):
+        t = 400 + i * 1000
+        rows.append(("/o", 4 + i, t))
+        rows.append(("/a", 2 + i, t))
+    path = tmp_path / "future_first_then_backdated.mcap"
+    write_timed_bag(path, rows)
+    most_kept = 0
+    steps = 0
+    with cerulion.open_bag(path) as bag:
+        steps_iter = recorded_steps(bag, ["/o"], "/a", observation_delay_ns=0)
+        for step in steps_iter:
+            steps += 1
+            assert step.observation["/o"].log_time_ns == step.action.log_time_ns
+            if step.action.sequence >= 2000:
+                most_kept = max(most_kept, len(steps_iter._history["/o"]))
+    assert steps == 4002
+    assert steps_iter.skipped == 0
+    assert most_kept <= 4

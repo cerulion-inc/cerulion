@@ -753,7 +753,10 @@ whole while later cutoffs stay at or below the cutoff of the action that
 needed the rebuild, as when actions keep going back. Once a later cutoff
 passes it, observations stay in memory only within a look-back: from the
 highest cutoff seen so far back to the cutoff of the action that needed the
-rebuild. The look-back never shrinks, and it at least doubles whenever an
+rebuild. The highest cutoff is counted only within the current stretch of
+the timeline: when a cutoff goes back, as after a clock reset or a record
+dated far in the future, the count starts again from that cutoff. The
+look-back never shrinks, and it at least doubles whenever an
 action needs an observation older than it, which reads the records again. So
 the records are read again at most once, plus once per doubling of the
 look-back, however the backdated actions are spread out. Memory is bounded by

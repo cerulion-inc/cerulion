@@ -93,7 +93,10 @@ class RecordedSteps:
     below the cutoff of the action that needed the rebuild, as when actions
     keep going back. Once a later cutoff passes it, observations stay in
     memory only within a look-back: from the highest cutoff seen so far back
-    to the cutoff of the action that needed the rebuild. The look-back never
+    to the cutoff of the action that needed the rebuild. The highest cutoff
+    is counted only within the current stretch of the timeline: when a cutoff
+    goes back, as after a clock reset or a record dated far in the future, the
+    count starts again from that cutoff. The look-back never
     shrinks, and it at least doubles whenever an action needs an observation
     older than it, which reads the records again. So the records are read
     again at most once, plus once per doubling of the look-back, however the
@@ -170,9 +173,11 @@ class RecordedSteps:
         # only when the look-back grows, which happens at most once per
         # doubling.
         self._lookback = 0
-        # The highest cutoff of any record read so far. The look-back is
-        # measured back from it.
+        # The highest cutoff in the current stretch of the timeline. It starts
+        # again when a cutoff goes back. The look-back is measured back from it.
         self._drop_ref: int | None = None
+        # The cutoff of the previous noted record, to see when a cutoff goes back.
+        self._last_cutoff: int | None = None
         # Set by a rebuild to the cutoff of the action that needed it. While
         # the cutoff of the newest record stays at or below it, as when actions
         # keep going back, nothing is dropped, so the rebuilt history answers
@@ -184,8 +189,15 @@ class RecordedSteps:
         return self
 
     def _note_record(self, cutoff: int) -> None:
-        if self._drop_ref is None or cutoff > self._drop_ref:
+        # A cutoff below the previous record's cutoff starts a new stretch of
+        # the timeline, as after a clock reset or a future-dated record. The
+        # reference then follows the new stretch, so one record dated far in
+        # the future does not pin the retention floor.
+        if self._last_cutoff is not None and cutoff < self._last_cutoff:
             self._drop_ref = cutoff
+        elif self._drop_ref is None or cutoff > self._drop_ref:
+            self._drop_ref = cutoff
+        self._last_cutoff = cutoff
 
     def _retention_floor(self, cutoff: int) -> int:
         if self._hold_cutoff is not None:
