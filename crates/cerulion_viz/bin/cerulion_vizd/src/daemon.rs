@@ -338,8 +338,10 @@ struct TopicStat {
     /// against the definitions of the robot they may come from: the mirror
     /// registry could not be read completely, or the origin robot's catalog or
     /// definitions could not be read. While set, frames that decode only through
-    /// recipe 3 are not rendered, sampled or resolved for this tap. Recipe 4
-    /// frames are unaffected. Dies with the tap's stats on detach.
+    /// recipe 3 are not rendered, sampled or resolved for this tap, but they
+    /// still count as drained frames (frame count, rate, sequence loss and
+    /// liveness).
+    /// Recipe 4 frames are unaffected. Dies with the tap's stats on detach.
     ///
     /// Known gap: a remote attach naming the robot does not lift the withhold on
     /// the same tap. While the tap is attached without a robot, such an attach is
@@ -11108,20 +11110,11 @@ fn poll_loop(
             // The `sample` verb: drop any ring past its five-second deadline.
             st.samples.sweep(now);
             let mut input_frames = Vec::with_capacity(polled.len());
-            for p in polled {
-                // Feed this topic's ring, if a controller is sampling it. Before
-                // the frames move into the render batch below; with no ring this
-                // is one lookup.
-                let withhold_recipe3 = st
-                    .stats
-                    .get(&p.topic)
-                    .is_some_and(|stat| stat.recipe3_unverified);
-                let mut p = p;
-                if withhold_recipe3 {
-                    p.frames.retain(|f| !decodes_only_via_recipe3(&walker, f));
-                }
-                st.samples.observe(&p.topic, &p.frames, now);
-                let stat = st.stats.entry(p.topic.clone()).or_default();
+            for mut p in polled {
+                // One reborrow of the guarded state, so this tap's stats entry and
+                // the sample rings can be borrowed side by side below.
+                let state = &mut *st;
+                let stat = state.stats.entry(p.topic.clone()).or_default();
                 // Bank the arrival against this tap's own observation.
                 // A tap that yields frames IS observing, so a stats entry the
                 // attach path somehow did not open (a topic re-entering the poll
@@ -11152,11 +11145,6 @@ fn poll_loop(
                 if let Some(header) = p.frames.last().and_then(|f| WireHeader::read_from_buf(f)) {
                     stat.observe_seq(header.sequence, p.frames.len() as u64, now, &p.topic);
                 }
-                // Resolve the schema ONCE, from the first decodable frame.
-                let first_frame = p.frames.first().map(Vec::as_slice);
-                maybe_warn_local_recipe3(stat, &walker, first_frame, &p.topic);
-                newly_resolved |=
-                    resolve_from_first_frame(stat, &walker, walker_gen, first_frame, &p.topic);
                 // The vizd-drain stage: the frame's SHM residency ends
                 // here. `t_drain_ns` minus netd's `t_shm_ns` for the SAME wire
                 // sequence IS the netd→vizd gap (bounded below by this loop's poll
@@ -11181,6 +11169,23 @@ fn poll_loop(
                         }
                     }
                 }
+                // Everything above counts the frames AS DRAINED, so a tap whose
+                // recipe-3 frames are withheld still reports their arrival, rate,
+                // sequence loss and liveness. Everything below sees only the
+                // frames this tap may decode: withheld frames are never sampled,
+                // resolved or rendered.
+                if stat.recipe3_unverified {
+                    p.frames.retain(|f| !decodes_only_via_recipe3(&walker, f));
+                }
+                // Feed this topic's ring, if a controller is sampling it. Before
+                // the frames move into the render batch below; with no ring this
+                // is one lookup.
+                state.samples.observe(&p.topic, &p.frames, now);
+                // Resolve the schema ONCE, from the first decodable frame.
+                let first_frame = p.frames.first().map(Vec::as_slice);
+                maybe_warn_local_recipe3(stat, &walker, first_frame, &p.topic);
+                newly_resolved |=
+                    resolve_from_first_frame(stat, &walker, walker_gen, first_frame, &p.topic);
                 input_frames.push(InputFrames {
                     name: p.route_key,
                     frames: p.frames,

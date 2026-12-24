@@ -2042,3 +2042,167 @@ fn remote_attach_on_a_withholding_local_tap_is_refused_and_the_withhold_stays() 
     drop(client);
     daemon.shutdown();
 }
+
+/// The `status` row for `topic`, or `Value::Null` when there is none.
+fn status_row(client: &mut Client, topic: &str) -> Value {
+    let status = client.request(json!({"id": 80, "method": "status"}));
+    status["topics"]
+        .as_array()
+        .and_then(|t| t.iter().find(|e| e["topic"] == json!(topic)))
+        .cloned()
+        .unwrap_or(Value::Null)
+}
+
+/// Poll `status` (bounded by BOUND) until `topic` reports at least `frames`
+/// drained frames, returning that row.
+fn wait_for_status_frames(client: &mut Client, topic: &str, frames: u64, why: &str) -> Value {
+    let deadline = Instant::now() + BOUND;
+    loop {
+        let row = status_row(client, topic);
+        if row["frames"].as_u64().is_some_and(|n| n >= frames) {
+            return row;
+        }
+        assert!(
+            Instant::now() < deadline,
+            "{why}: status never counted {frames} frames on {topic}; row={row}"
+        );
+        std::thread::sleep(Duration::from_millis(20));
+    }
+}
+
+/// Arm (or re-arm) `topic`'s sample ring and assert it holds no row for any
+/// of `seqs`, returning the reply.
+fn sample_without_rows_for(client: &mut Client, topic: &str, seqs: &[u32], why: &str) -> Value {
+    let resp = client.request(json!({"id": 92, "method": "sample", "topic": topic, "n": 30}));
+    assert_eq!(resp["ok"], json!(true), "sample: {resp}");
+    let rows = resp["rows"].as_array().cloned().unwrap_or_default();
+    for &seq in seqs {
+        assert!(
+            !rows
+                .iter()
+                .any(|r| r["seq"].as_u64() == Some(u64::from(seq))),
+            "{why}: seq {seq} was sampled: {resp}"
+        );
+    }
+    resp
+}
+
+/// A tap that withholds recipe-3 frames still counts them as ARRIVALS: `status`
+/// reports their frame count, rate and sequence loss, and the topic is never
+/// `no_data` while it keeps publishing. The withheld frames are still never
+/// sampled or decoded, and recipe-4 frames on the same topic still decode,
+/// including one published right behind a withheld frame.
+#[test]
+fn withheld_recipe3_frames_still_count_as_arrivals_and_keep_the_topic_live() {
+    let dir = unique_dir("r3_withheld_live");
+    let viewer = VizWalker::with_store_and_docs(&[], &track_docs(false));
+    let track_r3 = viewer.recipe3_hash_for("my_msgs/Track").unwrap();
+    let track_r4 = viewer.schema_hash_for("my_msgs/Track").unwrap();
+    let plane = mirror_plane(Some(track_r3), true);
+    let manager = network_manager("r3_withheld_live");
+    let slice = MaxSliceLen::try_new(16 * 1024).unwrap();
+    let mut publisher = manager.create_publisher("/m/track", slice, 8).expect("pub");
+    assert!(manager
+        .register_mirror_provenance("/m/track", "bot210")
+        .expect("register mirror provenance"));
+    let (sock, mut daemon) =
+        spawn_daemon(&dir.0, "viz1", Arc::clone(&manager), viewer, plane.clone());
+    daemon.fail_next_provenance_gathers_for_test(1_000_000);
+    let mut client = Client::connect(&sock);
+
+    let a = client.request(json!({"id": 1, "method": "attach", "topic": "/m/track"}));
+    assert_eq!(a["ok"], json!(true), "attach: {a}");
+
+    // Recipe-3 frames one at a time (each waits until status counts it): seq 1,
+    // 2, 3, then a jump to 10, so the frames 4..=9 were never delivered. The
+    // sample ring is re-armed before each one, so it is live while each drains.
+    let withheld = [1u32, 2, 3, 10, 11];
+    for (i, &seq) in withheld[..4].iter().enumerate() {
+        sample_without_rows_for(&mut client, "/m/track", &withheld, "withheld recipe-3");
+        publish_seq(&mut publisher, &track_frame(track_r3, 7, 1.5, seq));
+        wait_for_status_frames(
+            &mut client,
+            "/m/track",
+            i as u64 + 1,
+            &format!("withheld recipe-3 frame seq {seq}"),
+        );
+    }
+    let row = status_row(&mut client, "/m/track");
+    assert_eq!(
+        row["frames"],
+        json!(4),
+        "status must count every withheld recipe-3 frame: {row}"
+    );
+    assert_eq!(
+        row["frames_missed"],
+        json!(6),
+        "sequence tracking must see withheld frames (seq 3 -> 10 skips 6): {row}"
+    );
+    assert!(
+        row["hz"].as_f64().is_some_and(|hz| hz > 0.0),
+        "the rate window must see withheld frames: {row}"
+    );
+    assert_eq!(
+        row["schema"],
+        Value::Null,
+        "withheld frames resolve nothing: {row}"
+    );
+
+    // Watched for longer than the no-data threshold, a topic that delivered
+    // withheld frames is idle, never no_data.
+    assert!(
+        daemon.age_tap_observation_for_test("/m/track", Duration::from_secs(11)),
+        "the tap is observing"
+    );
+    let row = status_row(&mut client, "/m/track");
+    assert_eq!(
+        row["liveness_state"],
+        json!("idle"),
+        "a topic that keeps publishing withheld frames must not be no_data: {row}"
+    );
+    assert_eq!(row["liveness"]["frames_observed"], json!(4), "{row}");
+
+    // A withheld recipe-3 frame (seq 11) and a recipe-4 frame (seq 12) back to
+    // back: drained in one batch or in two, both count, and only the recipe-4
+    // frame is sampled, resolved and decoded.
+    sample_without_rows_for(&mut client, "/m/track", &withheld, "withheld recipe-3");
+    publish_seq(&mut publisher, &track_frame(track_r3, 7, 1.5, 11));
+    let r4_row = publish_and_wait(
+        &mut publisher,
+        &mut client,
+        "/m/track",
+        &track_frame(track_r4, 9, 2.5, 12),
+        12,
+    );
+    assert_eq!(r4_row["fields"]["id"], json!(9), "recipe-4 row: {r4_row}");
+    assert_eq!(
+        r4_row["fields"]["info"]["x"],
+        json!(2.5),
+        "recipe-4 row: {r4_row}"
+    );
+    let row = wait_for_status_frames(
+        &mut client,
+        "/m/track",
+        6,
+        "recipe-3 seq 11 + recipe-4 seq 12",
+    );
+    assert_eq!(row["frames"], json!(6), "{row}");
+    assert_eq!(
+        row["frames_missed"],
+        json!(6),
+        "seq 10 -> 11 -> 12 skips none: {row}"
+    );
+    assert_eq!(row["schema"], json!("my_msgs/Track"), "{row}");
+    assert_eq!(row["liveness_state"], json!("streaming"), "{row}");
+
+    // The withheld frames were never sampled, so none of them was decoded.
+    let resp = sample_without_rows_for(&mut client, "/m/track", &withheld, "withheld recipe-3");
+    assert!(
+        resp["rows"]
+            .as_array()
+            .is_some_and(|rows| rows.iter().any(|r| r["seq"].as_u64() == Some(12))),
+        "the recipe-4 row is sampled in the same ring: {resp}"
+    );
+    drop(client);
+    daemon.shutdown();
+}
