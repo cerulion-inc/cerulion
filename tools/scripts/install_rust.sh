@@ -214,12 +214,13 @@ remove_created_proxy() {
         # cleanup can retry it.
         rm -f "$remove_aside" && return 0
         if [ ! -e "$1" ] && [ ! -L "$1" ]; then
-            mv "$remove_aside" "$1" || :
+            mv -n "$remove_aside" "$1" 2>/dev/null || :
         fi
         return 1
     fi
     if [ ! -e "$1" ] && [ ! -L "$1" ]; then
-        mv "$remove_aside" "$1" || return 1
+        # -n, so that an entry another program put at $1 meanwhile stays.
+        mv -n "$remove_aside" "$1" 2>/dev/null || return 1
     fi
     return 0
 }

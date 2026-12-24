@@ -1115,6 +1115,47 @@ for late_left in "$race_cargo"/.cerulion-*; do
     [ ! -e "$late_left" ] || race_fail "the runs left ${late_left##*/} in the Cargo home"
 done
 unset LATE_RUSTUP_LOCK LATE_CARGO_LOCK LATE_RUSTUP_B LATE_HELPER
+# Another program can put a file at the proxy path after cleanup moved a
+# foreign entry aside and found the path free, but before it moves that entry
+# back. The file put there meanwhile must stay. The mv stand-in writes that
+# file just before the move back, which names the proxy path last.
+race_back_tools=$work/race-back-tools
+mkdir -p "$race_back_tools"
+cat > "$race_back_tools/mv" <<'EOF'
+#!/bin/sh
+set -eu
+PATH=$RACE_REAL_BIN
+for last do :; done
+for back_arg do
+    if [ "$back_arg" = "$RACE_PATH" ]; then sh "$RACE_FOREIGN"; fi
+    case $back_arg in
+        "$RACE_PATH".cerulion-removing)
+            if [ "$last" = "$RACE_PATH" ] && [ ! -e "$RACE_CASE/back-raced" ]; then
+                : > "$RACE_CASE/back-raced"
+                printf '%s\n' 'later file' > "$RACE_PATH"
+            fi
+            ;;
+    esac
+done
+exec mv "$@"
+EOF
+chmod +x "$race_back_tools/mv"
+for race_name in rustc cargo; do
+    race_case "swap-before-restore-$race_name" "$race_name"
+    RACE_KIND='file'
+    FIXTURE_DEFAULT_HOOK=$work/race-fail-default
+    export FIXTURE_DEFAULT_HOOK
+    race_run "$race_back_tools:$race_swap_tools:$race_rustup_bin"
+    unset FIXTURE_DEFAULT_HOOK
+    race_expect_fired
+    [ -e "$RACE_CASE/back-raced" ] || race_fail 'the move back was never reached'
+    [ ! -L "$RACE_PATH" ] && [ -f "$RACE_PATH" ] && [ "$(cat "$RACE_PATH")" = 'later file' ] ||
+        race_fail "the file put at bin/$race_name before the move back was overwritten"
+    race_expect_status 1
+    race_expect_rolled_back "$race_name"
+    rm -f "$RACE_PATH.cerulion-removing"
+    race_expect_unlocked
+done
 [ "$race_failures" -eq 0 ] ||
     { printf 'error: %s proxy ownership checks failed\n' "$race_failures" >&2; exit 1; }
 
