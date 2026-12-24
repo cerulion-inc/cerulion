@@ -160,6 +160,16 @@ async fn remote_publish_connection_close_during_wait_publishes_zero_frames() {
     });
 
     let topic = format!("/remote_limit/close_in_wait_{}", std::process::id());
+    let transport = TransportManager::get_or_init().expect("process transport");
+    assert!(
+        !transport
+            .list_topics()
+            .expect("list topics")
+            .iter()
+            .any(|t| t == &topic),
+        "test topic must not exist before topic-publish starts"
+    );
+
     let conn = bounded("dial ops", dial(&desk_ep, robot_addr, alpn::OPS))
         .await
         .expect("dial ok");
@@ -167,44 +177,95 @@ async fn remote_publish_connection_close_during_wait_publishes_zero_frames() {
         .await
         .expect("open bi ok");
 
-    let req_topic = topic.clone();
+    let args = json!({
+        "topic": topic,
+        "type": "std_msgs/String",
+        "message": {"data": "should-not-publish"},
+        "times": 1,
+        "wait_subscribers_s": 5.0,
+    });
+    let digest = cerud::receipt::args_digest(&args);
     let client_task = tokio::task::spawn_blocking(move || {
         let mut client = OpsClient::connect_current(QuicOpsStream::new(send, recv)).unwrap();
-        let _ = client.call(
-            "topic-publish",
-            json!({
-                "topic": req_topic,
-                "type": "std_msgs/String",
-                "message": {"data": "should-not-publish"},
-                "times": 1,
-                "wait_subscribers_s": 5.0,
-            }),
-        );
+        client.call("topic-publish", args)
     });
 
-    // Wait until remoted logs the intent receipt for this topic-publish, which it
-    // writes just before dispatch, then give the request time to enter the
-    // subscriber wait before closing the client connection.
-    let intent_deadline = Instant::now() + Duration::from_secs(5);
-    while !publish_receipts(dir.path())
-        .iter()
-        .any(|(_, outcome)| *outcome == ReceiptOutcome::Intent)
-    {
+    // Wait until remoted has logged the intent receipt AND opened the publisher
+    // service on local SHM (observable via `list_topics` without attaching a
+    // subscriber). Together with the in-flight client call and absence of any
+    // completion receipt, this confirms execution entered the subscriber wait
+    // before we close the connection.
+    let wait_deadline = Instant::now() + Duration::from_secs(5);
+    loop {
+        let receipts = publish_receipts(dir.path());
+        let has_intent = receipts
+            .iter()
+            .any(|(d, o)| *d == digest && *o == ReceiptOutcome::Intent);
+        let topic_opened = transport
+            .list_topics()
+            .expect("list topics")
+            .iter()
+            .any(|t| t == &topic);
+        if has_intent && topic_opened {
+            break;
+        }
         assert!(
-            Instant::now() < intent_deadline,
-            "topic-publish never reached the robot before the close"
+            Instant::now() < wait_deadline,
+            "topic-publish never entered the subscriber wait before close (has_intent={has_intent}, topic_opened={topic_opened})"
         );
         tokio::time::sleep(Duration::from_millis(5)).await;
     }
-    tokio::time::sleep(Duration::from_millis(200)).await;
+    assert!(
+        !client_task.is_finished(),
+        "topic-publish returned before the client connection was closed"
+    );
+    let pre_close_receipts = publish_receipts(dir.path());
+    assert!(
+        !pre_close_receipts
+            .iter()
+            .any(|(d, o)| *d == digest && *o != ReceiptOutcome::Intent),
+        "topic-publish must not record a completion receipt before close: {pre_close_receipts:?}"
+    );
+
     conn.close(0u32.into(), b"client closed during wait");
     drop(conn);
     desk_ep.close().await;
 
-    // Wait briefly for the robot to observe connection close, then attach a subscriber
-    // and ensure zero frames arrive.
-    tokio::time::sleep(Duration::from_millis(200)).await;
-    let transport = TransportManager::get_or_init().expect("process transport");
+    // Wait for the client call to observe the closed connection and for remoted
+    // to write the non-Ok completion receipt, confirming the subscriber wait
+    // aborted on disconnect.
+    let client_res = bounded("client stop", client_task)
+        .await
+        .expect("client task joined");
+    assert!(
+        client_res.is_err(),
+        "client call must return Err on disconnect during subscriber wait, got {client_res:?}"
+    );
+
+    let receipt_deadline = Instant::now() + Duration::from_secs(5);
+    let mut completion = None;
+    while completion.is_none() && Instant::now() < receipt_deadline {
+        completion = publish_receipts(dir.path())
+            .into_iter()
+            .find(|(d, o)| *d == digest && *o != ReceiptOutcome::Intent)
+            .map(|(_, o)| o);
+        if completion.is_none() {
+            tokio::time::sleep(Duration::from_millis(5)).await;
+        }
+    }
+    assert!(
+        matches!(completion, Some(ReceiptOutcome::Error(_))),
+        "expected an Error completion receipt after disconnect during wait, got {completion:?}"
+    );
+    let all_receipts = publish_receipts(dir.path());
+    assert!(
+        !all_receipts
+            .iter()
+            .any(|(d, o)| *d == digest && matches!(o, ReceiptOutcome::Ok)),
+        "remoted must not record ReceiptOutcome::Ok for the cancelled publish: {all_receipts:?}"
+    );
+
+    // Attach a subscriber after close and ensure zero frames arrive.
     let sub = transport.create_subscriber(&topic).expect("create sub");
     let count = Arc::new(AtomicUsize::new(0));
     let deadline = Instant::now() + Duration::from_millis(600);
@@ -217,7 +278,6 @@ async fn remote_publish_connection_close_during_wait_publishes_zero_frames() {
 
     let _ = stop_tx.send(());
     let _ = bounded("server stop", server).await;
-    let _ = bounded("client stop", client_task).await;
     robot_ep.close().await;
 
     assert_eq!(

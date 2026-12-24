@@ -557,7 +557,7 @@ fn watched_with_controls<R>(
                     None
                 };
                 if stop.is_some() {
-                    running.store(false, std::sync::atomic::Ordering::Relaxed);
+                    running.store(false, std::sync::atomic::Ordering::Release);
                     return stop;
                 }
                 std::thread::sleep(ESTOP_POLL); // ALLOW: e-stop/shutdown watch for one act verb, ends with it
@@ -708,12 +708,36 @@ fn send_unless_blocked_or_defer(
     }
 }
 
+/// Run `send` under `lease`'s lock via [`send_unless_blocked_or_defer`] only if
+/// `running` still reads true under the lock; otherwise return
+/// `Err(LivenessProbeOutcome::Interrupted)` without invoking `send`.
+fn send_unless_blocked_if_running(
+    lease: &EstopLease,
+    caller_id: Option<&str>,
+    admitted_token: Option<u64>,
+    running: &AtomicBool,
+    send: &mut dyn FnMut(),
+) -> Result<SendGateOutcome, LivenessProbeOutcome> {
+    match send_unless_blocked_or_defer(
+        lease,
+        caller_id,
+        admitted_token,
+        &mut || running.load(std::sync::atomic::Ordering::Acquire),
+        send,
+    ) {
+        GateStep::Done(outcome) => Ok(outcome),
+        GateStep::Deferred => Err(LivenessProbeOutcome::Interrupted),
+    }
+}
+
 /// Runs the client liveness probe for an aged request, then sends through the
-/// send gate. The age is read under the lease lock, after the gate has waited
-/// for it, so time spent blocked on the lock counts. When the request is aged,
-/// nothing is sent yet and the lock is released before the probe runs. The gate
-/// is then taken again, and its e-stop and lease checks run again before the
-/// send. The probe runs at most once per request.
+/// send gate. The age and `running` flag are read under the lease lock, after
+/// the gate has waited for it, so time spent blocked on the lock counts and a
+/// stop arriving while waiting on the lock aborts before sending or probing.
+/// When the request is aged, nothing is sent yet and the lock is released
+/// before the probe runs. The gate is then taken again, and its e-stop, lease,
+/// and `running` checks run again before the send. The probe runs at most once
+/// per request.
 #[allow(clippy::too_many_arguments)]
 fn send_after_liveness_check(
     lease: &EstopLease,
@@ -726,21 +750,27 @@ fn send_after_liveness_check(
     send: &mut dyn FnMut(),
 ) -> Result<SendGateOutcome, LivenessProbeOutcome> {
     let Some(probe) = probe else {
-        return Ok(send_unless_blocked(lease, caller_id, admitted_token, send));
+        return send_unless_blocked_if_running(lease, caller_id, admitted_token, running, send);
     };
     if !*checked {
-        let mut aged = false;
+        let mut interrupted = false;
         let step = send_unless_blocked_or_defer(
             lease,
             caller_id,
             admitted_token,
             &mut || {
-                aged = Instant::now().saturating_duration_since(request_received_at)
-                    > CLIENT_LIVENESS_AGE_THRESHOLD;
-                !aged
+                if !running.load(std::sync::atomic::Ordering::Acquire) {
+                    interrupted = true;
+                    return false;
+                }
+                Instant::now().saturating_duration_since(request_received_at)
+                    <= CLIENT_LIVENESS_AGE_THRESHOLD
             },
             send,
         );
+        if interrupted {
+            return Err(LivenessProbeOutcome::Interrupted);
+        }
         *checked = true;
         match step {
             GateStep::Done(outcome) => return Ok(outcome),
@@ -751,7 +781,7 @@ fn send_after_liveness_check(
             other => return Err(other),
         }
     }
-    Ok(send_unless_blocked(lease, caller_id, admitted_token, send))
+    send_unless_blocked_if_running(lease, caller_id, admitted_token, running, send)
 }
 
 #[cfg(test)]
@@ -4104,6 +4134,168 @@ mod tests {
                 "{_transport}: the probe held the lease lock"
             );
         }
+    }
+
+    #[test]
+    fn send_after_liveness_check_fresh_first_gate_aborts_when_running_clears_under_lock() {
+        let gate_lease = lease();
+        let probe_calls = Arc::new(std::sync::atomic::AtomicUsize::new(0));
+        let probe_calls_c = Arc::clone(&probe_calls);
+        let probe: cerud::verbs::ClientLivenessProbe = Arc::new(move |_, _| {
+            probe_calls_c.fetch_add(1, Ordering::Relaxed);
+            LivenessProbeOutcome::Alive
+        });
+        let running = Arc::new(AtomicBool::new(true));
+        let sent = Arc::new(std::sync::atomic::AtomicUsize::new(0));
+        // Future receive time keeps the request fresh (!aged) regardless of scheduling.
+        let request_received_at = Instant::now() + Duration::from_secs(3600);
+        let (entered_tx, entered_rx) = std::sync::mpsc::channel();
+
+        let held = gate_lease.lock().unwrap();
+        let send_lease = gate_lease.clone();
+        let running_c = Arc::clone(&running);
+        let sent_c = Arc::clone(&sent);
+        let publish = std::thread::spawn(move || {
+            let mut checked = false;
+            entered_tx.send(()).unwrap();
+            send_after_liveness_check(
+                &send_lease,
+                None,
+                None,
+                Some(&probe),
+                request_received_at,
+                &mut checked,
+                &running_c,
+                &mut || {
+                    sent_c.fetch_add(1, Ordering::Relaxed);
+                },
+            )
+        });
+
+        entered_rx.recv().unwrap();
+        running.store(false, Ordering::Release);
+        drop(held);
+
+        let outcome = publish.join().unwrap();
+        assert_eq!(outcome, Err(LivenessProbeOutcome::Interrupted));
+        assert_eq!(
+            sent.load(Ordering::Relaxed),
+            0,
+            "fresh first gate must not send after running became false"
+        );
+        assert_eq!(
+            probe_calls.load(Ordering::Relaxed),
+            0,
+            "fresh first gate must not run liveness probe after running became false"
+        );
+    }
+
+    #[test]
+    fn send_after_liveness_check_post_probe_gate_aborts_when_running_clears_under_lock() {
+        let gate_lease = lease();
+        let probe_calls = Arc::new(std::sync::atomic::AtomicUsize::new(0));
+        let probe_calls_c = Arc::clone(&probe_calls);
+        let probe_entered = Arc::new(std::sync::Barrier::new(2));
+        let probe_release = Arc::new(std::sync::Barrier::new(2));
+        let probe_returning = Arc::new(std::sync::Barrier::new(2));
+        let probe_entered_c = Arc::clone(&probe_entered);
+        let probe_release_c = Arc::clone(&probe_release);
+        let probe_returning_c = Arc::clone(&probe_returning);
+        let probe: cerud::verbs::ClientLivenessProbe = Arc::new(move |running, _| {
+            probe_calls_c.fetch_add(1, Ordering::Relaxed);
+            probe_entered_c.wait();
+            probe_release_c.wait();
+            assert!(
+                running.load(Ordering::Acquire),
+                "running should still be true while probe completes"
+            );
+            probe_returning_c.wait();
+            LivenessProbeOutcome::Alive
+        });
+        let running = Arc::new(AtomicBool::new(true));
+        let sent = Arc::new(std::sync::atomic::AtomicUsize::new(0));
+        // Past receive time ensures the request is aged (> 100 ms) so the probe runs.
+        let request_received_at = Instant::now()
+            .checked_sub(Duration::from_secs(1))
+            .unwrap_or_else(Instant::now);
+
+        let send_lease = gate_lease.clone();
+        let running_c = Arc::clone(&running);
+        let sent_c = Arc::clone(&sent);
+        let publish = std::thread::spawn(move || {
+            let mut checked = false;
+            send_after_liveness_check(
+                &send_lease,
+                None,
+                None,
+                Some(&probe),
+                request_received_at,
+                &mut checked,
+                &running_c,
+                &mut || {
+                    sent_c.fetch_add(1, Ordering::Relaxed);
+                },
+            )
+        });
+
+        // Wait until the first gate released the lease lock and entered the probe.
+        probe_entered.wait();
+        let held = gate_lease.lock().unwrap();
+        probe_release.wait();
+        probe_returning.wait();
+        // Flip running to false before releasing the lease lock so the post-probe gate sees it.
+        running.store(false, Ordering::Release);
+        drop(held);
+
+        let outcome = publish.join().unwrap();
+        assert_eq!(outcome, Err(LivenessProbeOutcome::Interrupted));
+        assert_eq!(
+            sent.load(Ordering::Relaxed),
+            0,
+            "post-probe gate must not send after running became false"
+        );
+        assert_eq!(probe_calls.load(Ordering::Relaxed), 1);
+    }
+
+    #[test]
+    fn send_after_liveness_check_no_probe_gate_aborts_when_running_clears_under_lock() {
+        let gate_lease = lease();
+        let running = Arc::new(AtomicBool::new(true));
+        let sent = Arc::new(std::sync::atomic::AtomicUsize::new(0));
+        let (entered_tx, entered_rx) = std::sync::mpsc::channel();
+
+        let held = gate_lease.lock().unwrap();
+        let send_lease = gate_lease.clone();
+        let running_c = Arc::clone(&running);
+        let sent_c = Arc::clone(&sent);
+        let publish = std::thread::spawn(move || {
+            let mut checked = false;
+            entered_tx.send(()).unwrap();
+            send_after_liveness_check(
+                &send_lease,
+                None,
+                None,
+                None,
+                Instant::now(),
+                &mut checked,
+                &running_c,
+                &mut || {
+                    sent_c.fetch_add(1, Ordering::Relaxed);
+                },
+            )
+        });
+
+        entered_rx.recv().unwrap();
+        running.store(false, Ordering::Release);
+        drop(held);
+
+        let outcome = publish.join().unwrap();
+        assert_eq!(outcome, Err(LivenessProbeOutcome::Interrupted));
+        assert_eq!(
+            sent.load(Ordering::Relaxed),
+            0,
+            "probe-free gate must not send after running became false"
+        );
     }
 
     #[test]

@@ -825,6 +825,8 @@ fn run_case_a_direct_netns(mode: CaseACutMode) {
     // Launch real `cerulion topic pub --robot repro-robot --times 50 --rate 10`
     // inside ns_desk in its own session/process group.
     let cli_pid_file = tmp.path().join("cli.pid");
+    let cli_stderr_path = tmp.path().join("cli.stderr");
+    let cli_stderr_file = fs::File::create(&cli_stderr_path).expect("create cli stderr file");
     let mut cli_child = Command::new("sudo")
         .args([
             "-n",
@@ -861,7 +863,7 @@ fn run_case_a_direct_netns(mode: CaseACutMode) {
             &format!("{{\"linear\":{{\"x\":{CMD_LINEAR_X}}}}}"),
         ])
         .stdout(Stdio::null())
-        .stderr(Stdio::null())
+        .stderr(Stdio::from(cli_stderr_file))
         .spawn()
         .expect("spawn cerulion topic pub in ns_desk");
     let cli_pgid = wait_for_pid_file(&cli_pid_file, Duration::from_secs(10));
@@ -880,6 +882,12 @@ fn run_case_a_direct_netns(mode: CaseACutMode) {
                 mode.label(),
                 CUT_AFTER_FRAMES,
                 sim.received_count()
+            );
+            let stderr = fs::read_to_string(&cli_stderr_path).unwrap_or_default();
+            assert!(
+                stderr.contains("remote publish refused") && stderr.contains("500 ms limit"),
+                "{}: client exited non-zero ({status}) without 500 ms cap refusal on stderr: {stderr:?}",
+                mode.label()
             );
             std::thread::sleep(Duration::from_millis(200));
             refused_up_front = true;
