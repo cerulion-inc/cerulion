@@ -821,10 +821,12 @@ pub fn run_login_carrying(
         }
         // A login publishing a rotated key, whether it rotated the key
         // itself or is finishing a rotation another login started, records
-        // the registered phase before it publishes auth.json. From here on the
+        // that it is publishing before it writes auth.json. From here on the
         // rotation counts as finished for rollback, so a peer login cannot
         // restore the revoked key if this login stops between publishing
-        // auth.json and committing, or its commit fails.
+        // auth.json and committing, or its commit fails. The journal itself
+        // stays `replaced` until the commit, so if this login fails to publish
+        // or stops before publishing, repair does not clear team credentials.
         let rotation_layout_to_mark = match pending_rotation.as_ref() {
             Some(PendingLoginRotation::PendingReplaced { layout }) => Some(layout),
             Some(PendingLoginRotation::Rotated(rotation)) => Some(&rotation.layout),
@@ -832,12 +834,28 @@ pub fn run_login_carrying(
         };
         if let Some(layout) = rotation_layout_to_mark {
             if has_pending_rotation_files(layout) {
-                write_private_atomic(
-                    &rotation_state_path(layout),
-                    ROTATION_PHASE_REGISTERED,
-                    "recording registered machine key rotation state before publishing login",
-                )
-                .map_err(|e| std::io::Error::other(e.to_string()))?;
+                if let Err(e) = write_private_atomic(
+                    &rotation_publishing_path(layout),
+                    b"publishing\n",
+                    "recording publishing machine key rotation state before publishing login",
+                ) {
+                    if let Some(cleared) = &cleared {
+                        if let Err(lost) = cleared.put_back() {
+                            certs_lost = lost;
+                        }
+                    }
+                    if let Some(PendingLoginRotation::Rotated(rotation)) = pending_rotation.take() {
+                        let rollback = match rotation.still_owns_pending_rotation() {
+                            Ok(true) => rotation.rollback(),
+                            Ok(false) => Ok(()),
+                            Err(e) => Err(e),
+                        };
+                        if let Err(rollback_err) = rollback {
+                            rotation_rollback_failure = Some(rollback_err.to_string());
+                        }
+                    }
+                    return Err(std::io::Error::other(e.to_string()));
+                }
             }
         }
         if let Err(e) = auth::write_to(&auth_path, &state) {
@@ -847,6 +865,16 @@ pub fn run_login_carrying(
             if let Some(cleared) = &cleared {
                 if let Err(lost) = cleared.put_back() {
                     certs_lost = lost;
+                }
+            }
+            // Nothing was published, so this login's publishing marker goes
+            // away and its own rotation can roll back as before.
+            if let Some(layout) = pending_rotation_layout(pending_rotation.as_ref()) {
+                if let Err(marker_err) = remove_if_present_and_sync(
+                    &rotation_publishing_path(layout),
+                    "removing publishing machine key rotation state",
+                ) {
+                    rotation_rollback_failure = Some(marker_err.to_string());
                 }
             }
             if let Some(PendingLoginRotation::Rotated(rotation)) = pending_rotation.take() {
@@ -1827,6 +1855,30 @@ fn rotation_state_path(layout: &cerulion_pairing::identity::IdentityLayout) -> P
         .join(DEVICE_KEY_ROTATION_STATE_FILENAME)
 }
 
+/// Present from just before a login publishes `auth.json` for a rotated key
+/// until that rotation is committed. While it exists the journal stays in the
+/// `replaced` phase, so rollback leaves the new key alone but a repair after a
+/// failed or interrupted publish does not clear team credentials.
+const DEVICE_KEY_ROTATION_PUBLISHING_FILENAME: &str = "device.key.rotation.publishing";
+
+fn rotation_publishing_path(layout: &cerulion_pairing::identity::IdentityLayout) -> PathBuf {
+    layout
+        .identity_dir()
+        .join(DEVICE_KEY_ROTATION_PUBLISHING_FILENAME)
+}
+
+fn rotation_is_publishing(layout: &cerulion_pairing::identity::IdentityLayout) -> CliResult<bool> {
+    let path = rotation_publishing_path(layout);
+    match std::fs::symlink_metadata(&path) {
+        Ok(_) => Ok(true),
+        Err(e) if e.kind() == std::io::ErrorKind::NotFound => Ok(false),
+        Err(e) => Err(CliError::Login(format!(
+            "inspecting machine key rotation state ({}): {e}",
+            path.display()
+        ))),
+    }
+}
+
 fn create_secret_dir(dir: &Path, step: &'static str) -> CliResult<()> {
     let mut builder = std::fs::DirBuilder::new();
     builder.recursive(true);
@@ -2104,6 +2156,10 @@ fn repair_pending_rotation_locked(
                 remove_if_present_and_sync(&backup_path, "removing machine key backup")?;
             }
             remove_if_present_and_sync(&state_path, "removing machine key rotation state")?;
+            remove_if_present_and_sync(
+                &rotation_publishing_path(layout),
+                "removing publishing machine key rotation state",
+            )?;
         }
         RotationPhase::Replaced => {
             if backup_exists {
@@ -2117,6 +2173,10 @@ fn repair_pending_rotation_locked(
                 reconcile_rotated_key_names_locked(layout, &old_key)?;
             } else {
                 remove_if_present_and_sync(&state_path, "removing machine key rotation state")?;
+                remove_if_present_and_sync(
+                    &rotation_publishing_path(layout),
+                    "removing publishing machine key rotation state",
+                )?;
             }
         }
         RotationPhase::Registered => {
@@ -2133,6 +2193,10 @@ fn repair_pending_rotation_locked(
             clear_all_team_credentials(&layout.identity_dir())?;
             remove_if_present_and_sync(&backup_path, "removing machine key backup")?;
             remove_if_present_and_sync(&state_path, "removing machine key rotation state")?;
+            remove_if_present_and_sync(
+                &rotation_publishing_path(layout),
+                "removing publishing machine key rotation state",
+            )?;
         }
     }
     Ok(())
@@ -2242,6 +2306,10 @@ impl MachineKeyRotation {
         clear_all_team_credentials(&self.layout.identity_dir())?;
         remove_if_present_and_sync(&backup_path, "removing machine key backup")?;
         remove_if_present_and_sync(&state_path, "removing machine key rotation state")?;
+        remove_if_present_and_sync(
+            &rotation_publishing_path(&self.layout),
+            "removing publishing machine key rotation state",
+        )?;
         Ok(())
     }
 
@@ -2253,10 +2321,14 @@ impl MachineKeyRotation {
         if !has_pending_rotation_files(&self.layout) {
             return Ok(false);
         }
-        // A login writes the registered phase only after it has published its
-        // login state. If cleanup then fails, the journal stays behind, but the
-        // rotation is finished and rolling it back would restore the revoked
-        // key under that published login.
+        // A login records that it is publishing before it writes auth.json,
+        // and writes the registered phase only once it has published. If
+        // cleanup then fails, the marker or journal stays behind, but the
+        // rotation is finished for rollback and rolling it back could restore
+        // the revoked key under that published login.
+        if rotation_is_publishing(&self.layout)? {
+            return Ok(false);
+        }
         match std::fs::read_to_string(rotation_state_path(&self.layout)) {
             Ok(text) if text.trim() == "registered" => return Ok(false),
             Ok(_) => {}
@@ -2333,6 +2405,10 @@ fn finish_pending_replaced_rotation(
     clear_all_team_credentials(&layout.identity_dir())?;
     remove_if_present_and_sync(&backup_path, "removing machine key backup")?;
     remove_if_present_and_sync(&state_path, "removing machine key rotation state")?;
+    remove_if_present_and_sync(
+        &rotation_publishing_path(layout),
+        "removing publishing machine key rotation state",
+    )?;
     Ok(true)
 }
 
@@ -2444,6 +2520,16 @@ struct LoginDeviceRegistration {
     issued: Option<IssuedRegistration>,
     registered_seed: Option<[u8; 32]>,
     pending_rotation: PendingLoginRotation,
+}
+
+fn pending_rotation_layout(
+    pending_rotation: Option<&PendingLoginRotation>,
+) -> Option<&cerulion_pairing::identity::IdentityLayout> {
+    match pending_rotation {
+        Some(PendingLoginRotation::PendingReplaced { layout }) => Some(layout),
+        Some(PendingLoginRotation::Rotated(rotation)) => Some(&rotation.layout),
+        Some(PendingLoginRotation::None) | None => None,
+    }
 }
 
 fn has_pending_rotation_files(layout: &cerulion_pairing::identity::IdentityLayout) -> bool {
@@ -5185,6 +5271,218 @@ mod tests {
         assert_ne!(final_key, old_seed);
         assert_eq!(key_after_peer, final_key);
         assert_eq!(legacy_after_peer, final_key);
+    }
+
+    #[test]
+    fn failed_auth_write_after_own_rotation_rolls_back_and_keeps_team_state() {
+        let _g = env_lock();
+        let dir = tempfile::tempdir().unwrap();
+        let (layout, old_seed, _old_fp, team) = seed_home_with_key_and_team(dir.path());
+        let auth_path = dir.path().join("auth.json");
+        let prior_state = AuthState {
+            account_id: "acct-prior".to_string(),
+            session_token: "prior-sess".to_string(),
+            refresh_token: "prior-ref".to_string(),
+            expires_at_ns: 99999,
+            logged_in_ever: true,
+            role: None,
+        };
+        auth::write_to(&auth_path, &prior_state).unwrap();
+        std::fs::write(dir.path().join("device.cert"), "prior-cert").unwrap();
+        // The auth.json staging file name is a directory, so staging the
+        // auth.json write fails after the rotation registered its new key.
+        let blocker = dir
+            .path()
+            .join(format!(".auth.json.{}.tmp", std::process::id()));
+        std::fs::create_dir(&blocker).unwrap();
+
+        let (base, seen, handle) = spawn_login_mock_server(vec![
+            MockDeviceReply {
+                status: "409 Conflict",
+                body: serde_json::json!({
+                    "error": "device_revoked",
+                    "error_description": "device key revoked"
+                })
+                .to_string(),
+            },
+            MockDeviceReply {
+                status: "200 OK",
+                body: serde_json::json!({
+                    "device_id": "dev-new",
+                    "device_cert": "cert-new",
+                    "intermediate": "inter-new",
+                    "account_id": "acct-1"
+                })
+                .to_string(),
+            },
+        ]);
+        let _home = EnvGuard::set("CERULION_HOME", dir.path().to_str().unwrap());
+        let _svc = EnvGuard::set(ACCOUNT_SERVICE_ENV, &base);
+
+        let mut out = Vec::new();
+        let waits = PollWaitLog::default();
+        let result = waits.shorten_during(|| run_login(&mut out));
+        shutdown_mock_server(&base, handle);
+        let err = result.expect_err("a failed auth.json write must fail login");
+        assert!(
+            err.to_string().contains("could not write"),
+            "unexpected error: {err}"
+        );
+        assert_eq!(seen.lock().unwrap().len(), 2, "login must rotate and retry");
+        assert_eq!(auth::load_from(&auth_path).state(), Some(&prior_state));
+        assert_eq!(
+            std::fs::read(layout.device_key_path()).unwrap(),
+            old_seed,
+            "a login that never published must roll its own rotation back"
+        );
+        assert_eq!(
+            std::fs::read(layout.legacy_desk_key_path()).unwrap(),
+            old_seed
+        );
+        assert_eq!(
+            std::fs::read_to_string(dir.path().join("device.cert")).unwrap(),
+            "prior-cert"
+        );
+
+        std::fs::remove_dir(&blocker).unwrap();
+        repair_pending_rotation_locked(&layout).unwrap();
+        assert!(
+            layout.leaf_path(&team).exists()
+                && layout.bundle_path(&team).exists()
+                && layout.high_water_path(&team).exists(),
+            "repair after a login that never published must keep team credentials"
+        );
+        assert_eq!(std::fs::read(layout.device_key_path()).unwrap(), old_seed);
+    }
+
+    fn block_pre_publish_marker(layout: &cerulion_pairing::identity::IdentityLayout) {
+        std::fs::create_dir(rotation_publishing_path(layout)).unwrap();
+    }
+
+    fn unblock_pre_publish_marker(layout: &cerulion_pairing::identity::IdentityLayout) {
+        let _ = std::fs::remove_dir(rotation_publishing_path(layout));
+    }
+
+    #[test]
+    fn failed_marker_write_before_publish_puts_cleared_device_cert_back() {
+        let _g = env_lock();
+        let dir = tempfile::tempdir().unwrap();
+        let (layout, old_seed, _old_fp, _team) = seed_home_with_key_and_team(dir.path());
+        let auth_path = dir.path().join("auth.json");
+        let prior_state = AuthState {
+            account_id: "acct-prior".to_string(),
+            session_token: "prior-sess".to_string(),
+            refresh_token: "prior-ref".to_string(),
+            expires_at_ns: 99999,
+            logged_in_ever: true,
+            role: None,
+        };
+        auth::write_to(&auth_path, &prior_state).unwrap();
+        std::fs::write(dir.path().join("device.cert"), "prior-cert").unwrap();
+        // A rotation another login left in the `replaced` phase.
+        let new_seed = [0x77u8; 32];
+        write_private_atomic(&rotation_backup_path(&layout), &old_seed, "test backup").unwrap();
+        write_private_atomic(&layout.device_key_path(), &new_seed, "test new key").unwrap();
+        write_private_atomic(&layout.legacy_desk_key_path(), &new_seed, "test new desk").unwrap();
+        write_private_atomic(
+            &rotation_state_path(&layout),
+            ROTATION_PHASE_REPLACED,
+            "test replaced marker",
+        )
+        .unwrap();
+        // Make the pre-publish marker write fail after the stale device cert
+        // was moved aside.
+        block_pre_publish_marker(&layout);
+
+        let (base, seen, handle) = spawn_login_mock_server(vec![MockDeviceReply {
+            status: "200 OK",
+            body: serde_json::json!({
+                "device_id": "dev-new",
+                "device_cert": "cert-new",
+                "intermediate": "inter-new",
+                "account_id": "acct-1"
+            })
+            .to_string(),
+        }]);
+        let _home = EnvGuard::set("CERULION_HOME", dir.path().to_str().unwrap());
+        let _svc = EnvGuard::set(ACCOUNT_SERVICE_ENV, &base);
+
+        let mut out = Vec::new();
+        let waits = PollWaitLog::default();
+        let result = waits.shorten_during(|| run_login(&mut out));
+        shutdown_mock_server(&base, handle);
+        unblock_pre_publish_marker(&layout);
+        result.expect_err("a failed pre-publish marker write must fail login");
+        assert_eq!(seen.lock().unwrap().len(), 1);
+        assert_eq!(auth::load_from(&auth_path).state(), Some(&prior_state));
+        assert_eq!(
+            std::fs::read_to_string(dir.path().join("device.cert"))
+                .ok()
+                .as_deref(),
+            Some("prior-cert"),
+            "a failed pre-publish marker write must put the cleared device cert back"
+        );
+    }
+
+    #[test]
+    fn failed_auth_write_while_finishing_pending_rotation_keeps_team_state_for_repair() {
+        let _g = env_lock();
+        let dir = tempfile::tempdir().unwrap();
+        let (layout, old_seed, _old_fp, team) = seed_home_with_key_and_team(dir.path());
+        let auth_path = dir.path().join("auth.json");
+        let prior_state = AuthState {
+            account_id: "acct-prior".to_string(),
+            session_token: "prior-sess".to_string(),
+            refresh_token: "prior-ref".to_string(),
+            expires_at_ns: 99999,
+            logged_in_ever: true,
+            role: None,
+        };
+        auth::write_to(&auth_path, &prior_state).unwrap();
+        let new_seed = [0x77u8; 32];
+        write_private_atomic(&rotation_backup_path(&layout), &old_seed, "test backup").unwrap();
+        write_private_atomic(&layout.device_key_path(), &new_seed, "test new key").unwrap();
+        write_private_atomic(&layout.legacy_desk_key_path(), &new_seed, "test new desk").unwrap();
+        write_private_atomic(
+            &rotation_state_path(&layout),
+            ROTATION_PHASE_REPLACED,
+            "test replaced marker",
+        )
+        .unwrap();
+        let blocker = dir
+            .path()
+            .join(format!(".auth.json.{}.tmp", std::process::id()));
+        std::fs::create_dir(&blocker).unwrap();
+
+        let (base, _seen, handle) = spawn_login_mock_server(vec![MockDeviceReply {
+            status: "200 OK",
+            body: serde_json::json!({
+                "device_id": "dev-new",
+                "device_cert": "cert-new",
+                "intermediate": "inter-new",
+                "account_id": "acct-1"
+            })
+            .to_string(),
+        }]);
+        let _home = EnvGuard::set("CERULION_HOME", dir.path().to_str().unwrap());
+        let _svc = EnvGuard::set(ACCOUNT_SERVICE_ENV, &base);
+
+        let mut out = Vec::new();
+        let waits = PollWaitLog::default();
+        let result = waits.shorten_during(|| run_login(&mut out));
+        shutdown_mock_server(&base, handle);
+        result.expect_err("a failed auth.json write must fail login");
+        assert_eq!(auth::load_from(&auth_path).state(), Some(&prior_state));
+
+        std::fs::remove_dir(&blocker).unwrap();
+        repair_pending_rotation_locked(&layout).unwrap();
+        assert!(
+            layout.leaf_path(&team).exists()
+                && layout.bundle_path(&team).exists()
+                && layout.high_water_path(&team).exists(),
+            "repair after a login that never published must keep team credentials"
+        );
+        assert_eq!(std::fs::read(layout.device_key_path()).unwrap(), new_seed);
     }
 
     #[test]
