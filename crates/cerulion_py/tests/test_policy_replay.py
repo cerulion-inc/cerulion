@@ -5,6 +5,7 @@ the fixture's oracle bag.
 """
 
 import gc
+import random
 import struct
 import sys
 import warnings
@@ -740,3 +741,66 @@ def test_observation_delay_ns_out_of_order_insert_before_unspilled_boundary_spil
     assert [(s.action.sequence, s.observation["/o"].sequence) for s in paired] == [(0, 3), (1, 4)]
     assert it._history == {}
     assert it._latest == {}
+
+
+def test_observation_delay_ns_ordered_replay_keeps_bounded_storage(tmp_path):
+    # 2000 observations of 2 KiB, each followed by an action 300 ns later; delay 300.
+    # Each action pairs the observation with the same sequence. Only the newest
+    # observation stays in memory, and no temporary file is opened.
+    path = tmp_path / "ordered.mcap"
+    payload = [0.0] * 512
+    with cerulion.create_bag(path) as writer:
+        writer.register_topic("/o", "synthetic/Obs", 1)
+        writer.register_topic("/a", "synthetic/Action", 1)
+        for i in range(2000):
+            writer.write_message("/o", timed_record(i, payload, i * 1000), log_time_ns=i * 1000)
+            writer.write_message("/a", timed_record(i, [float(i)], i * 1000 + 300), log_time_ns=i * 1000 + 300)
+    most_kept = 0
+    pairs = []
+    with cerulion.open_bag(path) as bag:
+        it = recorded_steps(bag, ["/o"], "/a", observation_delay_ns=300)
+        for step in it:
+            pairs.append((step.action.sequence, step.observation["/o"].sequence))
+            most_kept = max(most_kept, len(it._history["/o"]))
+    assert pairs == [(i, i) for i in range(2000)]
+    assert most_kept == 1
+    assert not hasattr(it, "_spilled")
+
+
+def brute_force_pairs(rows, delay):
+    """Pairs from the definition: each action pairs the observation before it in
+    file order with the greatest ``(log_time_ns, file position)`` at or before
+    its cutoff; otherwise it is skipped."""
+    seen = []
+    pairs = []
+    skipped = 0
+    for topic, sequence, log_time_ns in rows:
+        if topic == "/o":
+            seen.append((log_time_ns, len(seen), sequence))
+            continue
+        cutoff = log_time_ns - delay
+        eligible = [entry for entry in seen if entry[0] <= cutoff]
+        if not eligible:
+            skipped += 1
+            continue
+        best = max(eligible)
+        pairs.append((sequence, log_time_ns, best[2], best[0]))
+    return pairs, skipped
+
+
+def test_observation_delay_ns_matches_brute_force_on_seeded_shuffled_bags(tmp_path):
+    rng = random.Random(1676)
+    for case in range(300):
+        rows = []
+        clock = 0
+        for i in range(rng.randint(1, 40)):
+            clock += rng.randint(0, 50)
+            rows.append(("/o", len(rows), clock))
+            if rng.random() < 0.6:
+                rows.append(("/a", len(rows), max(0, clock + rng.randint(-60, 60))))
+        # Shuffle file order independently of log time, keeping every row.
+        rng.shuffle(rows)
+        delay = rng.choice([0, 10, 30, 80])
+        path = tmp_path / f"shuffled_{case}.mcap"
+        write_timed_bag(path, rows)
+        assert bag_pairs(path, delay) == brute_force_pairs(rows, delay), (case, rows, delay)

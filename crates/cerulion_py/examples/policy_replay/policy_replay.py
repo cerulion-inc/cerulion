@@ -23,9 +23,8 @@ Copy this file next to your tests; it needs only ``cerulion`` and NumPy.
 from __future__ import annotations
 
 from bisect import bisect_right
+from collections import deque
 import operator
-import struct
-import tempfile
 from dataclasses import dataclass
 from typing import Callable, Iterable, Iterator, Mapping, Sequence
 import warnings
@@ -33,6 +32,10 @@ import warnings
 import numpy as np
 
 import cerulion
+
+def _log_time(record: cerulion.Record) -> int:
+    return record.log_time_ns
+
 
 _ASSUMED_PAIRING_WARNING = (
     "observation_delay_ns is not set; pairing each action with the newest observation "
@@ -86,6 +89,7 @@ class RecordedSteps:
         action_topic: str,
         *,
         observation_delay_ns: int | None = None,
+        reread: Callable[[], Iterable[tuple[str, cerulion.Record]]] | None = None,
     ):
         self.observation_topics = _checked_topics(observation_topics, action_topic)
         self.action_topic = action_topic
@@ -100,20 +104,27 @@ class RecordedSteps:
             self.observation_delay_ns = delay
             self.pairing = "delay"
         self.skipped = 0
+        if reread is None and isinstance(records, Sequence):
+            sequence = records
+            reread = lambda: iter(sequence)
+        self._reread = reread
         self._records = iter(records)
         self._latest: dict[str, cerulion.Record] = {}
-        # Delay mode keeps every observation seen so far on each topic, sorted by
-        # ``(log_time_ns, file position)``, so a lookup is right whatever the file
-        # order. Observations that no action logged at or after the newest
-        # observation seen so far can pair move to a temporary file, which keeps
-        # memory bounded, and are read back if an action with an earlier log
-        # time needs one.
-        self._history: dict[str, list[list]] = {topic: [] for topic in self.observation_topics}
-        self._counts: dict[str, int] = {topic: 0 for topic in self.observation_topics}
-        self._unspilled_from: dict[str, int] = {topic: 0 for topic in self.observation_topics}
-        self._spilled: dict[str, list] = {topic: [None, 0] for topic in self.observation_topics}
-        self._newest_observation_ns: int | None = None
-        self._max_action_ns: int | None = None
+        # Delay mode keeps, per topic, the observations seen so far sorted by
+        # ``(log_time_ns, file position)``, minus those that only an action with
+        # an earlier log time than every action so far could still pair. Those
+        # are dropped, which keeps memory bounded on ordered replays, and are
+        # found again by reading the records before the action a second time
+        # when such an action arrives and the records can be read again.
+        # Records from a one-shot iterator cannot be read again, so an action
+        # that needs a dropped observation then raises ``ValueError``.
+        self._history: dict[str, deque[cerulion.Record]] = {
+            topic: deque() for topic in self.observation_topics
+        }
+        self._dropped: dict[str, bool] = {topic: False for topic in self.observation_topics}
+        self._position = 0
+        self._delay = self.observation_delay_ns or 0
+        self._horizon = -1
         self._index = 0
 
     def __iter__(self) -> Iterator[Step]:
@@ -121,115 +132,118 @@ class RecordedSteps:
 
     def _observe(self, topic: str, record: cerulion.Record) -> None:
         history = self._history[topic]
-        entry = [(record.log_time_ns, self._counts[topic]), record]
-        self._counts[topic] += 1
-        if history and entry[0] < history[-1][0]:
-            pos = bisect_right(history, entry[0], key=lambda e: e[0])
-            history.insert(pos, entry)
-            if pos < self._unspilled_from[topic]:
-                # Every entry before ``self._unspilled_from[topic]`` is already
-                # on disk; spill this newly inserted one right away so the
-                # prefix invariant holds without rescanning from 0.
-                self._spill(topic, entry)
-                self._unspilled_from[topic] += 1
+        # Equal log times keep file order: a later record goes after earlier ones.
+        if history and record.log_time_ns < history[-1].log_time_ns:
+            history.insert(bisect_right(history, record.log_time_ns, key=_log_time), record)
         else:
-            history.append(entry)
-        if self._newest_observation_ns is None or record.log_time_ns > self._newest_observation_ns:
-            self._newest_observation_ns = record.log_time_ns
-        self._spill_unneeded()
+            history.append(record)
+        if record.log_time_ns > self._horizon:
+            self._horizon = record.log_time_ns
+            self._drop_unneeded(record.log_time_ns - self._delay)
 
-    def _spill_unneeded(self) -> None:
-        """Move observations that no action logged at or after the newest
-        observation or action seen so far can pair to a temporary file.
+    def _drop_unneeded(self, cutoff: int) -> None:
+        """Drop observations that only an action logged before every action so
+        far, and before the newest observation, could still pair.
 
-        Such an action has a cutoff at or after the newest observation's
-        ``log_time_ns`` minus the delay, and pairs the newest observation at or
-        before its cutoff or a later one, never one before that. An action with
-        an earlier log time can still pair one of them, so they are kept on
-        disk rather than dropped.
+        An action logged at or after the newest observation and action so far
+        has a cutoff at or after that time minus the delay. It pairs the newest
+        observation at or before its cutoff, or a later one, never one before
+        the newest observation at or before that cutoff. ``cutoff`` is that
+        time minus the delay, and it never decreases.
         """
-        assert self.observation_delay_ns is not None
-        if self._newest_observation_ns is None:
-            return
-        horizon = self._newest_observation_ns
-        if self._max_action_ns is not None:
-            horizon = max(horizon, self._max_action_ns)
-        cutoff = horizon - self.observation_delay_ns
+        dropped = self._dropped
         for topic, history in self._history.items():
-            anchor = bisect_right(history, cutoff, key=lambda e: e[0][0]) - 1
-            # The anchor only moves forward, and out-of-order inserts before
-            # ``self._unspilled_from[topic]`` spill immediately on insert, so
-            # entries before ``self._unspilled_from[topic]`` are already on disk.
-            for index in range(self._unspilled_from[topic], anchor):
-                if isinstance(history[index][1], cerulion.Record):
-                    self._spill(topic, history[index])
-            self._unspilled_from[topic] = max(self._unspilled_from[topic], anchor)
+            # The second oldest is superseded once its log time is at or before the cutoff.
+            if len(history) > 1 and history[1].log_time_ns <= cutoff:
+                dropped[topic] = True
+                while len(history) > 1 and history[1].log_time_ns <= cutoff:
+                    history.popleft()
 
-    def _spill(self, topic: str, entry: list) -> None:
-        spill = self._spilled[topic]
-        if spill[0] is None:
-            spill[0] = tempfile.TemporaryFile()
-        raw = entry[1].raw
-        spill[0].seek(spill[1])
-        spill[0].write(struct.pack("<Q", len(raw)) + raw)
-        entry[1] = (spill[1], len(raw), entry[1].log_time_ns)
-        spill[1] += 8 + len(raw)
-
-    def _load(self, topic: str, stored):
-        if isinstance(stored, cerulion.Record):
-            return stored
-        offset, size, log_time_ns = stored
-        spill = self._spilled[topic][0]
-        spill.seek(offset + 8)
-        return cerulion.Record(spill.read(size), log_time_ns=log_time_ns)
-
-    def _pair_with_delay(self, action: cerulion.Record) -> dict[str, cerulion.Record] | None:
+    def _pair_with_delay(
+        self, action: cerulion.Record, position: int
+    ) -> dict[str, cerulion.Record] | None:
         assert self.observation_delay_ns is not None
-        if self._max_action_ns is None or action.log_time_ns > self._max_action_ns:
-            self._max_action_ns = action.log_time_ns
-        cutoff = action.log_time_ns - self.observation_delay_ns
+        log_time = action.log_time_ns
+        cutoff = log_time - self._delay
+        earlier = None
+        needs_earlier = False
         paired: dict[str, cerulion.Record] = {}
         for topic in self.observation_topics:
             history = self._history[topic]
-            index = bisect_right(history, cutoff, key=lambda e: e[0][0]) - 1
-            if index < 0:
-                return None
-            paired[topic] = self._load(topic, history[index][1])
-        self._spill_unneeded()
+            if history and history[-1].log_time_ns <= cutoff:
+                paired[topic] = history[-1]
+            elif not history or cutoff < history[0].log_time_ns:
+                if not self._dropped[topic]:
+                    return None
+                needs_earlier = True
+            else:
+                paired[topic] = history[bisect_right(history, cutoff, key=_log_time) - 1]
+        if needs_earlier or (
+            cutoff < self._horizon - self._delay and any(self._dropped[topic] for topic in self.observation_topics)
+        ):
+            # An observation that arrived after older ones were dropped can sit
+            # in front of the window, so a kept candidate older than the cutoff
+            # of the last drop may hide a dropped, newer eligible observation.
+            if earlier is None:
+                earlier = self._earlier(cutoff, position)
+            for topic in self.observation_topics:
+                if topic not in earlier:
+                    return None
+            paired = earlier
+        if log_time > self._horizon:
+            self._horizon = log_time
+            dropped = self._dropped
+            self._drop_unneeded(cutoff)
         return paired
 
-    def _close_spills(self) -> None:
-        for spill in self._spilled.values():
-            if spill[0] is not None:
-                spill[0].close()
-                spill[0] = None
-
-    def __del__(self):
-        if hasattr(self, "_spilled"):
-            self._close_spills()
+    def _earlier(self, cutoff: int, position: int) -> dict[str, cerulion.Record]:
+        """The newest observation at or before ``cutoff`` on each topic among
+        the records before ``position``, for topics whose candidates were dropped."""
+        if self._reread is None:
+            raise ValueError(
+                "an action logged before an earlier action needs an observation that "
+                "recorded_steps() already released; pass a bag or a sequence of records "
+                "so earlier observations can be read again"
+            )
+        best: dict[str, tuple[tuple[int, int], cerulion.Record]] = {}
+        counts = dict.fromkeys(self.observation_topics, 0)
+        for i, (topic, record) in enumerate(self._reread()):
+            if i >= position:
+                break
+            if topic in counts:
+                key = (record.log_time_ns, counts[topic])
+                counts[topic] += 1
+                if record.log_time_ns <= cutoff and (topic not in best or key > best[topic][0]):
+                    best[topic] = (key, record)
+        return {topic: entry[1] for topic, entry in best.items()}
 
     def __next__(self) -> Step:
-        for topic, record in self._records:
-            if topic == self.action_topic:
-                if self.observation_delay_ns is None:
+        if self.observation_delay_ns is None:
+            for topic, record in self._records:
+                if topic == self.action_topic:
                     if len(self._latest) < len(self.observation_topics):
                         self.skipped += 1
                         continue
-                    observation = dict(self._latest)
-                else:
-                    observation = self._pair_with_delay(record)
-                    if observation is None:
-                        self.skipped += 1
-                        continue
+                    step = Step(self._index, dict(self._latest), record)
+                    self._index += 1
+                    return step
+                if topic in self.observation_topics:
+                    self._latest[topic] = record
+            self._latest.clear()
+            raise StopIteration
+        for topic, record in self._records:
+            position = self._position
+            self._position += 1
+            if topic == self.action_topic:
+                observation = self._pair_with_delay(record, position)
+                if observation is None:
+                    self.skipped += 1
+                    continue
                 step = Step(self._index, observation, record)
                 self._index += 1
                 return step
             if topic in self.observation_topics:
-                if self.observation_delay_ns is None:
-                    self._latest[topic] = record
-                else:
-                    self._observe(topic, record)
-        self._close_spills()
+                self._observe(topic, record)
         self._history.clear()
         self._latest.clear()
         raise StopIteration
@@ -254,6 +268,7 @@ def recorded_steps(
         observation_topics,
         action_topic,
         observation_delay_ns=observation_delay_ns,
+        reread=lambda: bag.messages(topics),
     )
 
 
