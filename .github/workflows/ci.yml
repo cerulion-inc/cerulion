@@ -180,59 +180,6 @@ jobs:
             echo "android=$android"
           } >> "$GITHUB_OUTPUT"
 
-  # THE PER-BINARY TEST ROUTER, IN SHADOW MODE. It computes which test binaries
-  router-shadow:
-    name: Test router (shadow)
-    runs-on: ubuntu-latest
-    timeout-minutes: 10
-    if: ${{ !cancelled() && (github.event_name == 'pull_request' || github.event_name == 'merge_group') }}
-    steps:
-      # `fetch-depth: 0` because the router diffs against the base and reads
-      # files at both commits.
-      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
-        with:
-          fetch-depth: 0
-
-      # `cargo` is preinstalled on `ubuntu-latest`; the router runs
-      - name: Check the router over this checkout
-        run: python3 -B tools/scripts/ci_test_router.py --live-check
-
-      # Computed even when the live check failed, so a red check still leaves
-      # the run's selection to score: a run with no artifact is a hole in the
-      # shadow data.
-      - name: Compute the shadow selection
-        if: ${{ !cancelled() }}
-        env:
-          PR_BASE_SHA: ${{ github.event.pull_request.base.sha }}
-          QUEUE_BASE_SHA: ${{ github.event.merge_group.base_sha }}
-        run: |
-          set -euo pipefail
-          if [ "${GITHUB_EVENT_NAME}" = "pull_request" ]; then
-            if PARENT=$(git rev-parse --verify -q HEAD^2 >/dev/null 2>&1 \
-                        && git rev-parse --verify HEAD^1) \
-               && git merge-base --is-ancestor "$PR_BASE_SHA" "$PARENT"; then
-              BASE="$PARENT"
-            else
-              BASE="$PR_BASE_SHA"
-            fi
-          else
-            BASE="$QUEUE_BASE_SHA"
-          fi
-          git rev-parse --verify -q "$BASE^{commit}" > /dev/null \
-            || { echo "router-shadow: base '$BASE' does not name a commit"; exit 1; }
-          echo "router-shadow: base=$BASE head=$(git rev-parse HEAD)"
-          python3 -B tools/scripts/ci_test_router.py --base "$BASE" --head HEAD \
-            --json "$RUNNER_TEMP/router-shadow.json"
-
-      - name: Upload the shadow selection
-        if: ${{ !cancelled() }}
-        uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
-        with:
-          name: router-shadow-${{ github.run_id }}-${{ github.run_attempt }}
-          path: ${{ runner.temp }}/router-shadow.json
-          if-no-files-found: error
-          retention-days: 30
-
   deb-smoke:
     name: Debian and APT package smoke
     runs-on: ubuntu-22.04
@@ -624,6 +571,7 @@ jobs:
               fi
             fi
             ruby --version
+            ruby tools/ci/check_rust_stable.rb
             ./tools/scripts/test_render_homebrew_formula.sh
             ./tools/scripts/stage_harness.sh --self-test
             ./tools/scripts/test_wait_for_crates_io.sh
@@ -674,7 +622,6 @@ jobs:
 
             ./tools/scripts/ci_changed_paths.sh --self-test
             python3 -B tools/scripts/ci_test_router.py --self-test
-            python3 -B tools/scripts/ci_router_escapes.py --self-test
           }
 
           lanes=(installer public_surface scripts shellcheck_and_routing)
@@ -749,9 +696,8 @@ jobs:
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
 
       - name: Install Rust toolchain
-        uses: dtolnay/rust-toolchain@02cb101ec7c40f2c49e1d9714d64511d8e1b74de # master
+        uses: ./.github/actions/setup-rust
         with:
-          toolchain: 1.100.1
           components: rustfmt
 
       - name: Check formatting
@@ -807,9 +753,8 @@ jobs:
       - name: Prep runner
         run: python3 -B tools/scripts/ci_pkg_shard.py --prep linux
       - name: Install Rust toolchain
-        uses: dtolnay/rust-toolchain@02cb101ec7c40f2c49e1d9714d64511d8e1b74de # master
+        uses: ./.github/actions/setup-rust
         with:
-          toolchain: 1.100.1
           components: clippy
       - name: Cache cargo (restore)
         id: cache-restore-1
@@ -878,9 +823,8 @@ jobs:
       - name: Prep runner
         run: python3 -B tools/scripts/ci_pkg_shard.py --prep linux
       - name: Install Rust toolchain
-        uses: dtolnay/rust-toolchain@02cb101ec7c40f2c49e1d9714d64511d8e1b74de # master
+        uses: ./.github/actions/setup-rust
         with:
-          toolchain: 1.100.1
           components: clippy
       - name: Cache cargo (restore)
         id: cache-restore-1
@@ -963,9 +907,8 @@ jobs:
           { uname -m; if [ "$RUNNER_OS" = macOS ]; then sysctl -n machdep.cpu.brand_string hw.ncpu hw.memsize; else nproc; lscpu | grep -m1 'Model name' || true; grep MemTotal /proc/meminfo; fi; } | tee "$RUNNER_TEMP/cargo-timings/runner.txt"
 
       - name: Install Rust toolchain (+ aarch64-linux target)
-        uses: dtolnay/rust-toolchain@02cb101ec7c40f2c49e1d9714d64511d8e1b74de # master
+        uses: ./.github/actions/setup-rust
         with:
-          toolchain: 1.100.1
           targets: aarch64-unknown-linux-gnu
 
       - name: Cache cargo (restore)
@@ -1044,7 +987,6 @@ jobs:
     timeout-minutes: 60
     env:
       CERULION_ABI_TARGET_ROOT: ${{ github.workspace }}/target/stable-node-compiler-skew
-      CERULION_ABI_HOST_TOOLCHAIN: 1.100.1
       CARGO_BUILD_JOBS: 4
       CARGO_INCREMENTAL: 0
       CARGO_PROFILE_DEV_DEBUG: line-tables-only
@@ -1056,9 +998,7 @@ jobs:
         with:
           toolchain: 1.95.0
       - name: Install host compiler
-        uses: dtolnay/rust-toolchain@02cb101ec7c40f2c49e1d9714d64511d8e1b74de # master
-        with:
-          toolchain: 1.100.1
+        uses: ./.github/actions/setup-rust
       - name: Install native build dependencies
         run: |
           missing=()
@@ -1219,9 +1159,8 @@ jobs:
           { uname -m; if [ "$RUNNER_OS" = macOS ]; then sysctl -n machdep.cpu.brand_string hw.ncpu hw.memsize; else nproc; lscpu | grep -m1 'Model name' || true; grep MemTotal /proc/meminfo; fi; } | tee "$RUNNER_TEMP/cargo-timings/runner.txt"
 
       - name: Install Rust target
-        uses: dtolnay/rust-toolchain@02cb101ec7c40f2c49e1d9714d64511d8e1b74de # master
+        uses: ./.github/actions/setup-rust
         with:
-          toolchain: 1.100.1
           targets: aarch64-linux-android
 
       - name: Install Android NDK
@@ -1368,9 +1307,8 @@ jobs:
           { uname -m; if [ "$RUNNER_OS" = macOS ]; then sysctl -n machdep.cpu.brand_string hw.ncpu hw.memsize; else nproc; lscpu | grep -m1 'Model name' || true; grep MemTotal /proc/meminfo; fi; } | tee "$RUNNER_TEMP/cargo-timings/runner.txt"
 
       - name: Install Rust target
-        uses: dtolnay/rust-toolchain@02cb101ec7c40f2c49e1d9714d64511d8e1b74de # master
+        uses: ./.github/actions/setup-rust
         with:
-          toolchain: 1.100.1
           targets: aarch64-linux-android
 
       - name: Install Android NDK (join)
@@ -1537,9 +1475,7 @@ jobs:
           { uname -m; if [ "$RUNNER_OS" = macOS ]; then sysctl -n machdep.cpu.brand_string hw.ncpu hw.memsize; else nproc; lscpu | grep -m1 'Model name' || true; grep MemTotal /proc/meminfo; fi; } | tee "$RUNNER_TEMP/cargo-timings/runner.txt"
 
       - name: Install Rust toolchain
-        uses: dtolnay/rust-toolchain@02cb101ec7c40f2c49e1d9714d64511d8e1b74de # master
-        with:
-          toolchain: 1.100.1
+        uses: ./.github/actions/setup-rust
 
       - name: Cache cargo (restore)
         id: cache-restore-1
@@ -1622,9 +1558,7 @@ jobs:
           { uname -m; if [ "$RUNNER_OS" = macOS ]; then sysctl -n machdep.cpu.brand_string hw.ncpu hw.memsize; else nproc; lscpu | grep -m1 'Model name' || true; grep MemTotal /proc/meminfo; fi; } | tee "$RUNNER_TEMP/cargo-timings/runner.txt"
 
       - name: Install Rust toolchain
-        uses: dtolnay/rust-toolchain@02cb101ec7c40f2c49e1d9714d64511d8e1b74de # master
-        with:
-          toolchain: 1.100.1
+        uses: ./.github/actions/setup-rust
 
       - name: Cache cargo (restore)
         id: cache-restore-1
@@ -1725,9 +1659,7 @@ jobs:
           { uname -m; if [ "$RUNNER_OS" = macOS ]; then sysctl -n machdep.cpu.brand_string hw.ncpu hw.memsize; else nproc; lscpu | grep -m1 'Model name' || true; grep MemTotal /proc/meminfo; fi; } | tee "$RUNNER_TEMP/cargo-timings/runner.txt"
 
       - name: Install Rust toolchain
-        uses: dtolnay/rust-toolchain@02cb101ec7c40f2c49e1d9714d64511d8e1b74de # master
-        with:
-          toolchain: 1.100.1
+        uses: ./.github/actions/setup-rust
 
       - name: Cache cargo (restore)
         id: cache-restore-1
@@ -1831,9 +1763,7 @@ jobs:
           { uname -m; if [ "$RUNNER_OS" = macOS ]; then sysctl -n machdep.cpu.brand_string hw.ncpu hw.memsize; else nproc; lscpu | grep -m1 'Model name' || true; grep MemTotal /proc/meminfo; fi; } | tee "$RUNNER_TEMP/cargo-timings/runner.txt"
 
       - name: Install Rust toolchain
-        uses: dtolnay/rust-toolchain@02cb101ec7c40f2c49e1d9714d64511d8e1b74de # master
-        with:
-          toolchain: 1.100.1
+        uses: ./.github/actions/setup-rust
 
       - name: Cache cargo (restore)
         id: cache-restore-1
@@ -1939,9 +1869,8 @@ jobs:
       - name: Prep runner
         run: python3 -B tools/scripts/ci_pkg_shard.py --prep linux
       - name: Install Rust toolchain
-        uses: dtolnay/rust-toolchain@02cb101ec7c40f2c49e1d9714d64511d8e1b74de # master
+        uses: ./.github/actions/setup-rust
         with:
-          toolchain: 1.100.1
           components: clippy
       - name: Cache cargo (restore)
         id: cache-restore-1
@@ -2003,9 +1932,7 @@ jobs:
       - name: Prep runner
         run: python3 -B tools/scripts/ci_pkg_shard.py --prep linux
       - name: Install Rust toolchain
-        uses: dtolnay/rust-toolchain@02cb101ec7c40f2c49e1d9714d64511d8e1b74de # master
-        with:
-          toolchain: 1.100.1
+        uses: ./.github/actions/setup-rust
       - name: Cache cargo (restore)
         id: cache-restore-1
         uses: actions/cache/restore@55cc8345863c7cc4c66a329aec7e433d2d1c52a9 # v6.1.0
@@ -2143,9 +2070,8 @@ jobs:
       - name: Prep runner
         run: python3 -B tools/scripts/ci_pkg_shard.py --prep linux
       - name: Install Rust toolchain
-        uses: dtolnay/rust-toolchain@02cb101ec7c40f2c49e1d9714d64511d8e1b74de # master
+        uses: ./.github/actions/setup-rust
         with:
-          toolchain: 1.100.1
           components: clippy
       - name: Cache cargo (restore)
         id: cache-restore-1
@@ -2202,9 +2128,7 @@ jobs:
       - name: Prep runner
         run: python3 -B tools/scripts/ci_pkg_shard.py --prep linux
       - name: Install Rust toolchain
-        uses: dtolnay/rust-toolchain@02cb101ec7c40f2c49e1d9714d64511d8e1b74de # master
-        with:
-          toolchain: 1.100.1
+        uses: ./.github/actions/setup-rust
       - name: Cache cargo (restore)
         id: cache-restore-1
         uses: actions/cache/restore@55cc8345863c7cc4c66a329aec7e433d2d1c52a9 # v6.1.0
@@ -2258,9 +2182,7 @@ jobs:
       - name: Prep runner
         run: python3 -B tools/scripts/ci_pkg_shard.py --prep linux
       - name: Install Rust toolchain
-        uses: dtolnay/rust-toolchain@02cb101ec7c40f2c49e1d9714d64511d8e1b74de # master
-        with:
-          toolchain: 1.100.1
+        uses: ./.github/actions/setup-rust
       - name: Cache cargo (restore)
         id: cache-restore-1
         uses: actions/cache/restore@55cc8345863c7cc4c66a329aec7e433d2d1c52a9 # v6.1.0
@@ -2338,9 +2260,7 @@ jobs:
       - name: Prep runner
         run: python3 -B tools/scripts/ci_pkg_shard.py --prep linux
       - name: Install Rust toolchain
-        uses: dtolnay/rust-toolchain@02cb101ec7c40f2c49e1d9714d64511d8e1b74de # master
-        with:
-          toolchain: 1.100.1
+        uses: ./.github/actions/setup-rust
       - name: Cache cargo (restore)
         id: cache-restore-1
         uses: actions/cache/restore@55cc8345863c7cc4c66a329aec7e433d2d1c52a9 # v6.1.0
@@ -2465,9 +2385,8 @@ jobs:
       - name: Prep runner
         run: python3 -B tools/scripts/ci_pkg_shard.py --prep linux
       - name: Install Rust toolchain
-        uses: dtolnay/rust-toolchain@02cb101ec7c40f2c49e1d9714d64511d8e1b74de # master
+        uses: ./.github/actions/setup-rust
         with:
-          toolchain: 1.100.1
           components: clippy
       - name: Install libudev
         run: for a in 1 2 3; do sudo apt-get update && sudo apt-get install -y --no-install-recommends libudev-dev pkg-config && exit 0; sleep $((a * 5)); done; exit 1
@@ -2514,9 +2433,7 @@ jobs:
       - name: Prep runner
         run: python3 -B tools/scripts/ci_pkg_shard.py --prep linux
       - name: Install Rust toolchain
-        uses: dtolnay/rust-toolchain@02cb101ec7c40f2c49e1d9714d64511d8e1b74de # master
-        with:
-          toolchain: 1.100.1
+        uses: ./.github/actions/setup-rust
       - name: Install libudev
         run: for a in 1 2 3; do sudo apt-get update && sudo apt-get install -y --no-install-recommends libudev-dev pkg-config && exit 0; sleep $((a * 5)); done; exit 1
       - name: Cache cargo (restore)
@@ -2592,9 +2509,7 @@ jobs:
       - name: Prep runner
         run: python3 -B tools/scripts/ci_pkg_shard.py --prep linux
       - name: Install Rust toolchain
-        uses: dtolnay/rust-toolchain@02cb101ec7c40f2c49e1d9714d64511d8e1b74de # master
-        with:
-          toolchain: 1.100.1
+        uses: ./.github/actions/setup-rust
       - name: Cache cargo (restore)
         id: cache-restore-1
         uses: actions/cache/restore@55cc8345863c7cc4c66a329aec7e433d2d1c52a9 # v6.1.0
@@ -2713,9 +2628,7 @@ jobs:
       - name: Prep runner
         run: python3 -B tools/scripts/ci_pkg_shard.py --prep linux
       - name: Install Rust toolchain
-        uses: dtolnay/rust-toolchain@02cb101ec7c40f2c49e1d9714d64511d8e1b74de # master
-        with:
-          toolchain: 1.100.1
+        uses: ./.github/actions/setup-rust
       - name: Cache cargo (restore)
         id: cache-restore-1
         uses: actions/cache/restore@55cc8345863c7cc4c66a329aec7e433d2d1c52a9 # v6.1.0
@@ -2786,9 +2699,7 @@ jobs:
       - name: Prep runner
         run: python3 -B tools/scripts/ci_pkg_shard.py --prep linux
       - name: Install Rust toolchain
-        uses: dtolnay/rust-toolchain@02cb101ec7c40f2c49e1d9714d64511d8e1b74de # master
-        with:
-          toolchain: 1.100.1
+        uses: ./.github/actions/setup-rust
       - name: Cache cargo (restore)
         id: cache-restore-1
         uses: actions/cache/restore@55cc8345863c7cc4c66a329aec7e433d2d1c52a9 # v6.1.0
@@ -2859,9 +2770,7 @@ jobs:
       - name: Prep runner
         run: python3 -B tools/scripts/ci_pkg_shard.py --prep linux
       - name: Install Rust toolchain
-        uses: dtolnay/rust-toolchain@02cb101ec7c40f2c49e1d9714d64511d8e1b74de # master
-        with:
-          toolchain: 1.100.1
+        uses: ./.github/actions/setup-rust
       - name: Cache cargo (restore)
         id: cache-restore-1
         uses: actions/cache/restore@55cc8345863c7cc4c66a329aec7e433d2d1c52a9 # v6.1.0
@@ -2932,9 +2841,7 @@ jobs:
       - name: Prep runner
         run: python3 -B tools/scripts/ci_pkg_shard.py --prep linux
       - name: Install Rust toolchain
-        uses: dtolnay/rust-toolchain@02cb101ec7c40f2c49e1d9714d64511d8e1b74de # master
-        with:
-          toolchain: 1.100.1
+        uses: ./.github/actions/setup-rust
       - name: Cache cargo (restore)
         id: cache-restore-1
         uses: actions/cache/restore@55cc8345863c7cc4c66a329aec7e433d2d1c52a9 # v6.1.0
@@ -3010,9 +2917,7 @@ jobs:
       - name: Prep runner
         run: python3 -B tools/scripts/ci_pkg_shard.py --prep linux
       - name: Install Rust toolchain
-        uses: dtolnay/rust-toolchain@02cb101ec7c40f2c49e1d9714d64511d8e1b74de # master
-        with:
-          toolchain: 1.100.1
+        uses: ./.github/actions/setup-rust
       - name: Cache cargo (restore)
         id: cache-restore-1
         uses: actions/cache/restore@55cc8345863c7cc4c66a329aec7e433d2d1c52a9 # v6.1.0
@@ -3083,9 +2988,7 @@ jobs:
       - name: Prep runner
         run: python3 -B tools/scripts/ci_pkg_shard.py --prep linux
       - name: Install Rust toolchain
-        uses: dtolnay/rust-toolchain@02cb101ec7c40f2c49e1d9714d64511d8e1b74de # master
-        with:
-          toolchain: 1.100.1
+        uses: ./.github/actions/setup-rust
       - name: Cache cargo (restore)
         id: cache-restore-1
         uses: actions/cache/restore@55cc8345863c7cc4c66a329aec7e433d2d1c52a9 # v6.1.0
@@ -3156,9 +3059,7 @@ jobs:
       - name: Prep runner
         run: python3 -B tools/scripts/ci_pkg_shard.py --prep linux
       - name: Install Rust toolchain
-        uses: dtolnay/rust-toolchain@02cb101ec7c40f2c49e1d9714d64511d8e1b74de # master
-        with:
-          toolchain: 1.100.1
+        uses: ./.github/actions/setup-rust
       - name: Cache cargo (restore)
         id: cache-restore-1
         uses: actions/cache/restore@55cc8345863c7cc4c66a329aec7e433d2d1c52a9 # v6.1.0
@@ -3229,9 +3130,7 @@ jobs:
       - name: Prep runner
         run: python3 -B tools/scripts/ci_pkg_shard.py --prep linux
       - name: Install Rust toolchain
-        uses: dtolnay/rust-toolchain@02cb101ec7c40f2c49e1d9714d64511d8e1b74de # master
-        with:
-          toolchain: 1.100.1
+        uses: ./.github/actions/setup-rust
       - name: Cache cargo (restore)
         id: cache-restore-1
         uses: actions/cache/restore@55cc8345863c7cc4c66a329aec7e433d2d1c52a9 # v6.1.0
@@ -3341,9 +3240,7 @@ jobs:
         run: python3 -B tools/scripts/ci_pkg_shard.py --prep macos
       - name: Install Rust toolchain
         if: needs.changes.outputs.code == 'true'
-        uses: dtolnay/rust-toolchain@02cb101ec7c40f2c49e1d9714d64511d8e1b74de # master
-        with:
-          toolchain: 1.100.1
+        uses: ./.github/actions/setup-rust
       - name: Cache cargo (restore)
         id: cache-restore-1
         if: needs.changes.outputs.code == 'true'
@@ -3470,9 +3367,7 @@ jobs:
         run: python3 -B tools/scripts/ci_pkg_shard.py --prep macos
       - name: Install Rust toolchain
         if: needs.changes.outputs.code == 'true'
-        uses: dtolnay/rust-toolchain@02cb101ec7c40f2c49e1d9714d64511d8e1b74de # master
-        with:
-          toolchain: 1.100.1
+        uses: ./.github/actions/setup-rust
       - name: Cache cargo (restore)
         id: cache-restore-1
         if: needs.changes.outputs.code == 'true'
@@ -3556,9 +3451,7 @@ jobs:
         run: python3 -B tools/scripts/ci_pkg_shard.py --prep macos
       - name: Install Rust toolchain
         if: needs.changes.outputs.code == 'true'
-        uses: dtolnay/rust-toolchain@02cb101ec7c40f2c49e1d9714d64511d8e1b74de # master
-        with:
-          toolchain: 1.100.1
+        uses: ./.github/actions/setup-rust
       - name: Cache cargo (restore)
         id: cache-restore-1
         if: needs.changes.outputs.code == 'true'
@@ -3642,9 +3535,7 @@ jobs:
         run: python3 -B tools/scripts/ci_pkg_shard.py --prep macos
       - name: Install Rust toolchain
         if: needs.changes.outputs.code == 'true'
-        uses: dtolnay/rust-toolchain@02cb101ec7c40f2c49e1d9714d64511d8e1b74de # master
-        with:
-          toolchain: 1.100.1
+        uses: ./.github/actions/setup-rust
       - name: Cache cargo (restore)
         id: cache-restore-1
         if: needs.changes.outputs.code == 'true'
@@ -3728,9 +3619,7 @@ jobs:
         run: python3 -B tools/scripts/ci_pkg_shard.py --prep macos
       - name: Install Rust toolchain
         if: needs.changes.outputs.code == 'true'
-        uses: dtolnay/rust-toolchain@02cb101ec7c40f2c49e1d9714d64511d8e1b74de # master
-        with:
-          toolchain: 1.100.1
+        uses: ./.github/actions/setup-rust
       - name: Cache cargo (restore)
         id: cache-restore-1
         if: needs.changes.outputs.code == 'true'
@@ -3814,9 +3703,7 @@ jobs:
         run: python3 -B tools/scripts/ci_pkg_shard.py --prep macos
       - name: Install Rust toolchain
         if: needs.changes.outputs.code == 'true'
-        uses: dtolnay/rust-toolchain@02cb101ec7c40f2c49e1d9714d64511d8e1b74de # master
-        with:
-          toolchain: 1.100.1
+        uses: ./.github/actions/setup-rust
       - name: Cache cargo (restore)
         id: cache-restore-1
         if: needs.changes.outputs.code == 'true'
@@ -3900,9 +3787,7 @@ jobs:
         run: python3 -B tools/scripts/ci_pkg_shard.py --prep macos
       - name: Install Rust toolchain
         if: needs.changes.outputs.code == 'true'
-        uses: dtolnay/rust-toolchain@02cb101ec7c40f2c49e1d9714d64511d8e1b74de # master
-        with:
-          toolchain: 1.100.1
+        uses: ./.github/actions/setup-rust
       - name: Cache cargo (restore)
         id: cache-restore-1
         if: needs.changes.outputs.code == 'true'
@@ -3986,9 +3871,7 @@ jobs:
         run: python3 -B tools/scripts/ci_pkg_shard.py --prep macos
       - name: Install Rust toolchain
         if: needs.changes.outputs.code == 'true'
-        uses: dtolnay/rust-toolchain@02cb101ec7c40f2c49e1d9714d64511d8e1b74de # master
-        with:
-          toolchain: 1.100.1
+        uses: ./.github/actions/setup-rust
       - name: Cache cargo (restore)
         id: cache-restore-1
         if: needs.changes.outputs.code == 'true'
@@ -4072,9 +3955,7 @@ jobs:
         run: python3 -B tools/scripts/ci_pkg_shard.py --prep macos
       - name: Install Rust toolchain
         if: needs.changes.outputs.code == 'true'
-        uses: dtolnay/rust-toolchain@02cb101ec7c40f2c49e1d9714d64511d8e1b74de # master
-        with:
-          toolchain: 1.100.1
+        uses: ./.github/actions/setup-rust
       - name: Cache cargo (restore)
         id: cache-restore-1
         if: needs.changes.outputs.code == 'true'
@@ -4158,9 +4039,7 @@ jobs:
         run: python3 -B tools/scripts/ci_pkg_shard.py --prep macos
       - name: Install Rust toolchain
         if: needs.changes.outputs.code == 'true'
-        uses: dtolnay/rust-toolchain@02cb101ec7c40f2c49e1d9714d64511d8e1b74de # master
-        with:
-          toolchain: 1.100.1
+        uses: ./.github/actions/setup-rust
       - name: Cache cargo (restore)
         id: cache-restore-1
         if: needs.changes.outputs.code == 'true'
@@ -4246,9 +4125,7 @@ jobs:
         run: python3 -B tools/scripts/ci_pkg_shard.py --prep macos
       - name: Install Rust toolchain
         if: needs.changes.outputs.code == 'true'
-        uses: dtolnay/rust-toolchain@02cb101ec7c40f2c49e1d9714d64511d8e1b74de # master
-        with:
-          toolchain: 1.100.1
+        uses: ./.github/actions/setup-rust
       - name: Cache cargo (restore)
         id: cache-restore-1
         if: needs.changes.outputs.code == 'true'
@@ -4348,9 +4225,7 @@ jobs:
 
       - name: Install Rust toolchain
         if: contains(fromJSON(needs.changes.outputs.pkgs), 'cerulion_core')
-        uses: dtolnay/rust-toolchain@02cb101ec7c40f2c49e1d9714d64511d8e1b74de # master
-        with:
-          toolchain: 1.100.1
+        uses: ./.github/actions/setup-rust
 
       - name: Cache cargo (restore)
         id: cache-restore-1
@@ -4420,9 +4295,7 @@ jobs:
       - name: Prep runner
         run: python3 -B tools/scripts/ci_pkg_shard.py --prep linux
       - name: Install Rust toolchain
-        uses: dtolnay/rust-toolchain@02cb101ec7c40f2c49e1d9714d64511d8e1b74de # master
-        with:
-          toolchain: 1.100.1
+        uses: ./.github/actions/setup-rust
       - name: Cache cargo (restore)
         id: cache-restore-1
         uses: actions/cache/restore@55cc8345863c7cc4c66a329aec7e433d2d1c52a9 # v6.1.0
@@ -4475,9 +4348,7 @@ jobs:
       - name: Prep runner
         run: python3 -B tools/scripts/ci_pkg_shard.py --prep linux
       - name: Install Rust toolchain
-        uses: dtolnay/rust-toolchain@02cb101ec7c40f2c49e1d9714d64511d8e1b74de # master
-        with:
-          toolchain: 1.100.1
+        uses: ./.github/actions/setup-rust
       - name: Cache cargo (restore)
         id: cache-restore-1
         uses: actions/cache/restore@55cc8345863c7cc4c66a329aec7e433d2d1c52a9 # v6.1.0
@@ -4528,9 +4399,7 @@ jobs:
       - name: Prep runner
         run: python3 -B tools/scripts/ci_pkg_shard.py --prep linux
       - name: Install Rust toolchain
-        uses: dtolnay/rust-toolchain@02cb101ec7c40f2c49e1d9714d64511d8e1b74de # master
-        with:
-          toolchain: 1.100.1
+        uses: ./.github/actions/setup-rust
       - name: Cache cargo (restore)
         id: cache-restore-1
         uses: actions/cache/restore@55cc8345863c7cc4c66a329aec7e433d2d1c52a9 # v6.1.0
@@ -4577,9 +4446,7 @@ jobs:
       - name: Prep runner
         run: python3 -B tools/scripts/ci_pkg_shard.py --prep linux
       - name: Install Rust toolchain
-        uses: dtolnay/rust-toolchain@02cb101ec7c40f2c49e1d9714d64511d8e1b74de # master
-        with:
-          toolchain: 1.100.1
+        uses: ./.github/actions/setup-rust
       - name: Cache cargo (restore)
         id: cache-restore-1
         uses: actions/cache/restore@55cc8345863c7cc4c66a329aec7e433d2d1c52a9 # v6.1.0
@@ -4626,9 +4493,7 @@ jobs:
       - name: Prep runner
         run: python3 -B tools/scripts/ci_pkg_shard.py --prep linux
       - name: Install Rust toolchain
-        uses: dtolnay/rust-toolchain@02cb101ec7c40f2c49e1d9714d64511d8e1b74de # master
-        with:
-          toolchain: 1.100.1
+        uses: ./.github/actions/setup-rust
       - name: Cache cargo (restore)
         id: cache-restore-1
         uses: actions/cache/restore@55cc8345863c7cc4c66a329aec7e433d2d1c52a9 # v6.1.0
@@ -4687,9 +4552,7 @@ jobs:
       - name: Prep runner
         run: python3 -B tools/scripts/ci_pkg_shard.py --prep linux
       - name: Install Rust toolchain
-        uses: dtolnay/rust-toolchain@02cb101ec7c40f2c49e1d9714d64511d8e1b74de # master
-        with:
-          toolchain: 1.100.1
+        uses: ./.github/actions/setup-rust
       - name: Cache cargo (restore)
         id: cache-restore-1
         uses: actions/cache/restore@55cc8345863c7cc4c66a329aec7e433d2d1c52a9 # v6.1.0
@@ -4748,9 +4611,7 @@ jobs:
       - name: Prep runner
         run: python3 -B tools/scripts/ci_pkg_shard.py --prep linux
       - name: Install Rust toolchain
-        uses: dtolnay/rust-toolchain@02cb101ec7c40f2c49e1d9714d64511d8e1b74de # master
-        with:
-          toolchain: 1.100.1
+        uses: ./.github/actions/setup-rust
       - name: Cache cargo (restore)
         id: cache-restore-1
         uses: actions/cache/restore@55cc8345863c7cc4c66a329aec7e433d2d1c52a9 # v6.1.0
@@ -4795,9 +4656,7 @@ jobs:
       - name: Prep runner
         run: python3 -B tools/scripts/ci_pkg_shard.py --prep linux
       - name: Install Rust toolchain
-        uses: dtolnay/rust-toolchain@02cb101ec7c40f2c49e1d9714d64511d8e1b74de # master
-        with:
-          toolchain: 1.100.1
+        uses: ./.github/actions/setup-rust
       - name: Cache cargo (restore)
         id: cache-restore-1
         uses: actions/cache/restore@55cc8345863c7cc4c66a329aec7e433d2d1c52a9 # v6.1.0
@@ -4847,9 +4706,7 @@ jobs:
       - name: Prep runner
         run: python3 -B tools/scripts/ci_pkg_shard.py --prep linux
       - name: Install Rust toolchain
-        uses: dtolnay/rust-toolchain@02cb101ec7c40f2c49e1d9714d64511d8e1b74de # master
-        with:
-          toolchain: 1.100.1
+        uses: ./.github/actions/setup-rust
       - name: Cache cargo (restore)
         id: cache-restore-1
         uses: actions/cache/restore@55cc8345863c7cc4c66a329aec7e433d2d1c52a9 # v6.1.0
@@ -4902,9 +4759,7 @@ jobs:
       - name: Prep runner
         run: python3 -B tools/scripts/ci_pkg_shard.py --prep linux
       - name: Install Rust toolchain
-        uses: dtolnay/rust-toolchain@02cb101ec7c40f2c49e1d9714d64511d8e1b74de # master
-        with:
-          toolchain: 1.100.1
+        uses: ./.github/actions/setup-rust
       - name: Cache cargo (restore)
         id: cache-restore-1
         uses: actions/cache/restore@55cc8345863c7cc4c66a329aec7e433d2d1c52a9 # v6.1.0
@@ -4960,9 +4815,7 @@ jobs:
       - name: Prep runner
         run: python3 -B tools/scripts/ci_pkg_shard.py --prep linux
       - name: Install Rust toolchain
-        uses: dtolnay/rust-toolchain@02cb101ec7c40f2c49e1d9714d64511d8e1b74de # master
-        with:
-          toolchain: 1.100.1
+        uses: ./.github/actions/setup-rust
       - name: Cache cargo (restore)
         id: cache-restore-1
         uses: actions/cache/restore@55cc8345863c7cc4c66a329aec7e433d2d1c52a9 # v6.1.0
@@ -5018,9 +4871,7 @@ jobs:
       - name: Prep runner
         run: python3 -B tools/scripts/ci_pkg_shard.py --prep linux
       - name: Install Rust toolchain
-        uses: dtolnay/rust-toolchain@02cb101ec7c40f2c49e1d9714d64511d8e1b74de # master
-        with:
-          toolchain: 1.100.1
+        uses: ./.github/actions/setup-rust
       - name: Cache cargo (restore)
         id: cache-restore-1
         uses: actions/cache/restore@55cc8345863c7cc4c66a329aec7e433d2d1c52a9 # v6.1.0
@@ -5072,9 +4923,7 @@ jobs:
       - name: Prep runner
         run: python3 -B tools/scripts/ci_pkg_shard.py --prep linux
       - name: Install Rust toolchain
-        uses: dtolnay/rust-toolchain@02cb101ec7c40f2c49e1d9714d64511d8e1b74de # master
-        with:
-          toolchain: 1.100.1
+        uses: ./.github/actions/setup-rust
       - name: Cache cargo (restore)
         id: cache-restore-1
         uses: actions/cache/restore@55cc8345863c7cc4c66a329aec7e433d2d1c52a9 # v6.1.0
@@ -5129,9 +4978,7 @@ jobs:
       - name: Prep runner
         run: python3 -B tools/scripts/ci_pkg_shard.py --prep linux
       - name: Install Rust toolchain
-        uses: dtolnay/rust-toolchain@02cb101ec7c40f2c49e1d9714d64511d8e1b74de # master
-        with:
-          toolchain: 1.100.1
+        uses: ./.github/actions/setup-rust
       - name: Cache cargo (restore)
         id: cache-restore-1
         uses: actions/cache/restore@55cc8345863c7cc4c66a329aec7e433d2d1c52a9 # v6.1.0
@@ -5199,9 +5046,7 @@ jobs:
       - name: Prep runner
         run: python3 -B tools/scripts/ci_pkg_shard.py --prep linux
       - name: Install Rust toolchain
-        uses: dtolnay/rust-toolchain@02cb101ec7c40f2c49e1d9714d64511d8e1b74de # master
-        with:
-          toolchain: 1.100.1
+        uses: ./.github/actions/setup-rust
       - name: Cache cargo (restore)
         id: cache-restore-1
         uses: actions/cache/restore@55cc8345863c7cc4c66a329aec7e433d2d1c52a9 # v6.1.0
@@ -5267,9 +5112,7 @@ jobs:
       - name: Prep runner
         run: python3 -B tools/scripts/ci_pkg_shard.py --prep linux
       - name: Install Rust toolchain
-        uses: dtolnay/rust-toolchain@02cb101ec7c40f2c49e1d9714d64511d8e1b74de # master
-        with:
-          toolchain: 1.100.1
+        uses: ./.github/actions/setup-rust
       - name: Cache cargo (restore)
         id: cache-restore-1
         uses: actions/cache/restore@55cc8345863c7cc4c66a329aec7e433d2d1c52a9 # v6.1.0
@@ -5436,9 +5279,7 @@ jobs:
       - name: Prep runner
         run: python3 -B tools/scripts/ci_pkg_shard.py --prep linux
       - name: Install Rust toolchain
-        uses: dtolnay/rust-toolchain@02cb101ec7c40f2c49e1d9714d64511d8e1b74de # master
-        with:
-          toolchain: 1.100.1
+        uses: ./.github/actions/setup-rust
       - name: Cache cargo (restore)
         id: cache-restore-1
         uses: actions/cache/restore@55cc8345863c7cc4c66a329aec7e433d2d1c52a9 # v6.1.0
@@ -5473,9 +5314,7 @@ jobs:
       - name: Prep runner
         run: python3 -B tools/scripts/ci_pkg_shard.py --prep linux
       - name: Install Rust toolchain
-        uses: dtolnay/rust-toolchain@02cb101ec7c40f2c49e1d9714d64511d8e1b74de # master
-        with:
-          toolchain: 1.100.1
+        uses: ./.github/actions/setup-rust
       - name: Cache cargo (restore)
         id: cache-restore-1
         uses: actions/cache/restore@55cc8345863c7cc4c66a329aec7e433d2d1c52a9 # v6.1.0
@@ -5510,9 +5349,7 @@ jobs:
       - name: Prep runner
         run: python3 -B tools/scripts/ci_pkg_shard.py --prep linux
       - name: Install Rust toolchain
-        uses: dtolnay/rust-toolchain@02cb101ec7c40f2c49e1d9714d64511d8e1b74de # master
-        with:
-          toolchain: 1.100.1
+        uses: ./.github/actions/setup-rust
       - name: Cache cargo (restore)
         id: cache-restore-1
         uses: actions/cache/restore@55cc8345863c7cc4c66a329aec7e433d2d1c52a9 # v6.1.0
@@ -5547,9 +5384,7 @@ jobs:
       - name: Prep runner
         run: python3 -B tools/scripts/ci_pkg_shard.py --prep linux
       - name: Install Rust toolchain
-        uses: dtolnay/rust-toolchain@02cb101ec7c40f2c49e1d9714d64511d8e1b74de # master
-        with:
-          toolchain: 1.100.1
+        uses: ./.github/actions/setup-rust
       - name: Cache cargo (restore)
         id: cache-restore-1
         uses: actions/cache/restore@55cc8345863c7cc4c66a329aec7e433d2d1c52a9 # v6.1.0
@@ -5594,9 +5429,7 @@ jobs:
       - name: Prep runner
         run: python3 -B tools/scripts/ci_pkg_shard.py --prep linux
       - name: Install Rust toolchain
-        uses: dtolnay/rust-toolchain@02cb101ec7c40f2c49e1d9714d64511d8e1b74de # master
-        with:
-          toolchain: 1.100.1
+        uses: ./.github/actions/setup-rust
       - name: Cache cargo (restore)
         id: cache-restore-1
         uses: actions/cache/restore@55cc8345863c7cc4c66a329aec7e433d2d1c52a9 # v6.1.0
@@ -5646,9 +5479,7 @@ jobs:
       - name: Prep runner
         run: python3 -B tools/scripts/ci_pkg_shard.py --prep linux
       - name: Install Rust toolchain
-        uses: dtolnay/rust-toolchain@02cb101ec7c40f2c49e1d9714d64511d8e1b74de # master
-        with:
-          toolchain: 1.100.1
+        uses: ./.github/actions/setup-rust
       - name: Cache cargo (restore)
         id: cache-restore-1
         uses: actions/cache/restore@55cc8345863c7cc4c66a329aec7e433d2d1c52a9 # v6.1.0
@@ -5683,9 +5514,8 @@ jobs:
       - name: Prep runner
         run: python3 -B tools/scripts/ci_pkg_shard.py --prep linux
       - name: Install Rust toolchain
-        uses: dtolnay/rust-toolchain@02cb101ec7c40f2c49e1d9714d64511d8e1b74de # master
+        uses: ./.github/actions/setup-rust
         with:
-          toolchain: 1.100.1
           components: clippy
       - name: Cache cargo (restore)
         id: cache-restore-1
@@ -5790,9 +5620,7 @@ jobs:
       - name: Prep runner
         run: python3 -B tools/scripts/ci_pkg_shard.py --prep linux
       - name: Install Rust toolchain
-        uses: dtolnay/rust-toolchain@02cb101ec7c40f2c49e1d9714d64511d8e1b74de # master
-        with:
-          toolchain: 1.100.1
+        uses: ./.github/actions/setup-rust
       - name: Cache cargo (restore)
         id: cache-restore-1
         uses: actions/cache/restore@55cc8345863c7cc4c66a329aec7e433d2d1c52a9 # v6.1.0
@@ -5906,9 +5734,7 @@ jobs:
       - name: Prep runner
         run: python3 -B tools/scripts/ci_pkg_shard.py --prep linux
       - name: Install Rust toolchain
-        uses: dtolnay/rust-toolchain@02cb101ec7c40f2c49e1d9714d64511d8e1b74de # master
-        with:
-          toolchain: 1.100.1
+        uses: ./.github/actions/setup-rust
       - name: Cache cargo (restore)
         id: cache-restore-1
         uses: actions/cache/restore@55cc8345863c7cc4c66a329aec7e433d2d1c52a9 # v6.1.0
@@ -5997,9 +5823,7 @@ jobs:
       - name: Prep runner
         run: python3 -B tools/scripts/ci_pkg_shard.py --prep macos
       - name: Install Rust toolchain
-        uses: dtolnay/rust-toolchain@02cb101ec7c40f2c49e1d9714d64511d8e1b74de # master
-        with:
-          toolchain: 1.100.1
+        uses: ./.github/actions/setup-rust
       - name: Cache cargo (restore)
         id: cache-restore-1
         uses: actions/cache/restore@55cc8345863c7cc4c66a329aec7e433d2d1c52a9 # v6.1.0
@@ -6049,9 +5873,7 @@ jobs:
       - name: Prep runner
         run: python3 -B tools/scripts/ci_pkg_shard.py --prep macos
       - name: Install Rust toolchain
-        uses: dtolnay/rust-toolchain@02cb101ec7c40f2c49e1d9714d64511d8e1b74de # master
-        with:
-          toolchain: 1.100.1
+        uses: ./.github/actions/setup-rust
       - name: Cache cargo (restore)
         id: cache-restore-1
         uses: actions/cache/restore@55cc8345863c7cc4c66a329aec7e433d2d1c52a9 # v6.1.0
@@ -6101,9 +5923,7 @@ jobs:
       - name: Prep runner
         run: python3 -B tools/scripts/ci_pkg_shard.py --prep macos
       - name: Install Rust toolchain
-        uses: dtolnay/rust-toolchain@02cb101ec7c40f2c49e1d9714d64511d8e1b74de # master
-        with:
-          toolchain: 1.100.1
+        uses: ./.github/actions/setup-rust
       - name: Cache cargo (restore)
         id: cache-restore-1
         uses: actions/cache/restore@55cc8345863c7cc4c66a329aec7e433d2d1c52a9 # v6.1.0
@@ -6154,9 +5974,7 @@ jobs:
       - name: Prep runner
         run: python3 -B tools/scripts/ci_pkg_shard.py --prep macos
       - name: Install Rust toolchain
-        uses: dtolnay/rust-toolchain@02cb101ec7c40f2c49e1d9714d64511d8e1b74de # master
-        with:
-          toolchain: 1.100.1
+        uses: ./.github/actions/setup-rust
       - name: Cache cargo (restore)
         id: cache-restore-1
         uses: actions/cache/restore@55cc8345863c7cc4c66a329aec7e433d2d1c52a9 # v6.1.0
@@ -6214,9 +6032,7 @@ jobs:
       - name: Prep runner
         run: python3 -B tools/scripts/ci_pkg_shard.py --prep macos
       - name: Install Rust toolchain
-        uses: dtolnay/rust-toolchain@02cb101ec7c40f2c49e1d9714d64511d8e1b74de # master
-        with:
-          toolchain: 1.100.1
+        uses: ./.github/actions/setup-rust
       - name: Cache cargo (restore)
         id: cache-restore-1
         uses: actions/cache/restore@55cc8345863c7cc4c66a329aec7e433d2d1c52a9 # v6.1.0
@@ -6278,9 +6094,7 @@ jobs:
       - name: Prep runner
         run: python3 -B tools/scripts/ci_pkg_shard.py --prep macos
       - name: Install Rust toolchain
-        uses: dtolnay/rust-toolchain@02cb101ec7c40f2c49e1d9714d64511d8e1b74de # master
-        with:
-          toolchain: 1.100.1
+        uses: ./.github/actions/setup-rust
       - name: Cache cargo (restore)
         id: cache-restore-1
         uses: actions/cache/restore@55cc8345863c7cc4c66a329aec7e433d2d1c52a9 # v6.1.0
@@ -6331,9 +6145,7 @@ jobs:
       - name: Prep runner
         run: python3 -B tools/scripts/ci_pkg_shard.py --prep macos
       - name: Install Rust toolchain
-        uses: dtolnay/rust-toolchain@02cb101ec7c40f2c49e1d9714d64511d8e1b74de # master
-        with:
-          toolchain: 1.100.1
+        uses: ./.github/actions/setup-rust
       - name: Cache cargo (restore)
         id: cache-restore-1
         uses: actions/cache/restore@55cc8345863c7cc4c66a329aec7e433d2d1c52a9 # v6.1.0
@@ -6416,9 +6228,7 @@ jobs:
       - name: Prep runner
         run: python3 -B tools/scripts/ci_pkg_shard.py --prep macos
       - name: Install Rust toolchain
-        uses: dtolnay/rust-toolchain@02cb101ec7c40f2c49e1d9714d64511d8e1b74de # master
-        with:
-          toolchain: 1.100.1
+        uses: ./.github/actions/setup-rust
       - name: Cache cargo (restore)
         id: cache-restore-1
         uses: actions/cache/restore@55cc8345863c7cc4c66a329aec7e433d2d1c52a9 # v6.1.0
@@ -6511,9 +6321,7 @@ jobs:
       - name: Prep runner
         run: python3 -B tools/scripts/ci_pkg_shard.py --prep macos
       - name: Install Rust toolchain
-        uses: dtolnay/rust-toolchain@02cb101ec7c40f2c49e1d9714d64511d8e1b74de # master
-        with:
-          toolchain: 1.100.1
+        uses: ./.github/actions/setup-rust
       - name: Cache cargo (restore)
         id: cache-restore-1
         uses: actions/cache/restore@55cc8345863c7cc4c66a329aec7e433d2d1c52a9 # v6.1.0
@@ -6564,9 +6372,7 @@ jobs:
       - name: Prep runner
         run: python3 -B tools/scripts/ci_pkg_shard.py --prep macos
       - name: Install Rust toolchain
-        uses: dtolnay/rust-toolchain@02cb101ec7c40f2c49e1d9714d64511d8e1b74de # master
-        with:
-          toolchain: 1.100.1
+        uses: ./.github/actions/setup-rust
       - name: Cache cargo (restore)
         id: cache-restore-1
         uses: actions/cache/restore@55cc8345863c7cc4c66a329aec7e433d2d1c52a9 # v6.1.0
@@ -6620,9 +6426,7 @@ jobs:
       - name: Prep runner
         run: python3 -B tools/scripts/ci_pkg_shard.py --prep macos
       - name: Install Rust toolchain
-        uses: dtolnay/rust-toolchain@02cb101ec7c40f2c49e1d9714d64511d8e1b74de # master
-        with:
-          toolchain: 1.100.1
+        uses: ./.github/actions/setup-rust
       - name: Cache cargo (restore)
         id: cache-restore-1
         uses: actions/cache/restore@55cc8345863c7cc4c66a329aec7e433d2d1c52a9 # v6.1.0
@@ -6684,9 +6488,7 @@ jobs:
       - name: Prep runner
         run: python3 -B tools/scripts/ci_pkg_shard.py --prep macos
       - name: Install Rust toolchain
-        uses: dtolnay/rust-toolchain@02cb101ec7c40f2c49e1d9714d64511d8e1b74de # master
-        with:
-          toolchain: 1.100.1
+        uses: ./.github/actions/setup-rust
       - name: Cache cargo (restore)
         id: cache-restore-1
         uses: actions/cache/restore@55cc8345863c7cc4c66a329aec7e433d2d1c52a9 # v6.1.0
@@ -6751,9 +6553,7 @@ jobs:
       - name: Prep runner
         run: python3 -B tools/scripts/ci_pkg_shard.py --prep macos
       - name: Install Rust toolchain
-        uses: dtolnay/rust-toolchain@02cb101ec7c40f2c49e1d9714d64511d8e1b74de # master
-        with:
-          toolchain: 1.100.1
+        uses: ./.github/actions/setup-rust
       - name: Cache cargo (restore)
         id: cache-restore-1
         uses: actions/cache/restore@55cc8345863c7cc4c66a329aec7e433d2d1c52a9 # v6.1.0
@@ -6811,9 +6611,7 @@ jobs:
       - name: Prep runner
         run: python3 -B tools/scripts/ci_pkg_shard.py --prep macos
       - name: Install Rust toolchain
-        uses: dtolnay/rust-toolchain@02cb101ec7c40f2c49e1d9714d64511d8e1b74de # master
-        with:
-          toolchain: 1.100.1
+        uses: ./.github/actions/setup-rust
       - name: Cache cargo (restore)
         id: cache-restore-1
         uses: actions/cache/restore@55cc8345863c7cc4c66a329aec7e433d2d1c52a9 # v6.1.0
@@ -6872,9 +6670,7 @@ jobs:
       - name: Prep runner
         run: python3 -B tools/scripts/ci_pkg_shard.py --prep macos
       - name: Install Rust toolchain
-        uses: dtolnay/rust-toolchain@02cb101ec7c40f2c49e1d9714d64511d8e1b74de # master
-        with:
-          toolchain: 1.100.1
+        uses: ./.github/actions/setup-rust
       - name: Cache cargo (restore)
         id: cache-restore-1
         uses: actions/cache/restore@55cc8345863c7cc4c66a329aec7e433d2d1c52a9 # v6.1.0
@@ -6932,9 +6728,7 @@ jobs:
       - name: Prep runner
         run: python3 -B tools/scripts/ci_pkg_shard.py --prep macos
       - name: Install Rust toolchain
-        uses: dtolnay/rust-toolchain@02cb101ec7c40f2c49e1d9714d64511d8e1b74de # master
-        with:
-          toolchain: 1.100.1
+        uses: ./.github/actions/setup-rust
       - name: Cache cargo (restore)
         id: cache-restore-1
         uses: actions/cache/restore@55cc8345863c7cc4c66a329aec7e433d2d1c52a9 # v6.1.0
@@ -7034,9 +6828,7 @@ jobs:
       - name: Prep runner
         run: python3 -B tools/scripts/ci_pkg_shard.py --prep macos
       - name: Install Rust toolchain
-        uses: dtolnay/rust-toolchain@02cb101ec7c40f2c49e1d9714d64511d8e1b74de # master
-        with:
-          toolchain: 1.100.1
+        uses: ./.github/actions/setup-rust
       - name: Cache cargo (restore)
         id: cache-restore-1
         uses: actions/cache/restore@55cc8345863c7cc4c66a329aec7e433d2d1c52a9 # v6.1.0
@@ -7094,9 +6886,7 @@ jobs:
       - name: Prep runner
         run: python3 -B tools/scripts/ci_pkg_shard.py --prep macos
       - name: Install Rust toolchain
-        uses: dtolnay/rust-toolchain@02cb101ec7c40f2c49e1d9714d64511d8e1b74de # master
-        with:
-          toolchain: 1.100.1
+        uses: ./.github/actions/setup-rust
       - name: Cache cargo (restore)
         id: cache-restore-1
         uses: actions/cache/restore@55cc8345863c7cc4c66a329aec7e433d2d1c52a9 # v6.1.0
@@ -7153,9 +6943,7 @@ jobs:
       - name: Prep runner
         run: python3 -B tools/scripts/ci_pkg_shard.py --prep macos
       - name: Install Rust toolchain
-        uses: dtolnay/rust-toolchain@02cb101ec7c40f2c49e1d9714d64511d8e1b74de # master
-        with:
-          toolchain: 1.100.1
+        uses: ./.github/actions/setup-rust
       - name: Cache cargo (restore)
         id: cache-restore-1
         uses: actions/cache/restore@55cc8345863c7cc4c66a329aec7e433d2d1c52a9 # v6.1.0
@@ -7229,9 +7017,7 @@ jobs:
       - name: Prep runner
         run: python3 -B tools/scripts/ci_pkg_shard.py --prep macos
       - name: Install Rust toolchain
-        uses: dtolnay/rust-toolchain@02cb101ec7c40f2c49e1d9714d64511d8e1b74de # master
-        with:
-          toolchain: 1.100.1
+        uses: ./.github/actions/setup-rust
       - name: Cache cargo (restore)
         id: cache-restore-1
         uses: actions/cache/restore@55cc8345863c7cc4c66a329aec7e433d2d1c52a9 # v6.1.0
@@ -7298,9 +7084,7 @@ jobs:
       - name: Prep runner
         run: python3 -B tools/scripts/ci_pkg_shard.py --prep macos
       - name: Install Rust toolchain
-        uses: dtolnay/rust-toolchain@02cb101ec7c40f2c49e1d9714d64511d8e1b74de # master
-        with:
-          toolchain: 1.100.1
+        uses: ./.github/actions/setup-rust
       - name: Cache cargo (restore)
         id: cache-restore-1
         uses: actions/cache/restore@55cc8345863c7cc4c66a329aec7e433d2d1c52a9 # v6.1.0
@@ -7392,9 +7176,7 @@ jobs:
       - name: Prep runner
         run: python3 -B tools/scripts/ci_pkg_shard.py --prep macos
       - name: Install Rust toolchain
-        uses: dtolnay/rust-toolchain@02cb101ec7c40f2c49e1d9714d64511d8e1b74de # master
-        with:
-          toolchain: 1.100.1
+        uses: ./.github/actions/setup-rust
       - name: Cache cargo (restore)
         id: cache-restore-1
         uses: actions/cache/restore@55cc8345863c7cc4c66a329aec7e433d2d1c52a9 # v6.1.0
@@ -7452,9 +7234,8 @@ jobs:
       - name: Prep runner
         run: python3 -B tools/scripts/ci_pkg_shard.py --prep macos
       - name: Install Rust toolchain
-        uses: dtolnay/rust-toolchain@02cb101ec7c40f2c49e1d9714d64511d8e1b74de # master
+        uses: ./.github/actions/setup-rust
         with:
-          toolchain: 1.100.1
           components: clippy
       - name: Cache cargo (restore)
         id: cache-restore-1
@@ -7595,9 +7376,7 @@ jobs:
       - name: Prep runner
         run: python3 -B tools/scripts/ci_pkg_shard.py --prep macos
       - name: Install Rust toolchain
-        uses: dtolnay/rust-toolchain@02cb101ec7c40f2c49e1d9714d64511d8e1b74de # master
-        with:
-          toolchain: 1.100.1
+        uses: ./.github/actions/setup-rust
       - name: Cache cargo (restore)
         id: cache-restore-1
         uses: actions/cache/restore@55cc8345863c7cc4c66a329aec7e433d2d1c52a9 # v6.1.0
@@ -7721,9 +7500,7 @@ jobs:
       - name: Prep runner
         run: python3 -B tools/scripts/ci_pkg_shard.py --prep macos
       - name: Install Rust toolchain
-        uses: dtolnay/rust-toolchain@02cb101ec7c40f2c49e1d9714d64511d8e1b74de # master
-        with:
-          toolchain: 1.100.1
+        uses: ./.github/actions/setup-rust
       - name: Cache cargo (restore)
         id: cache-restore-1
         uses: actions/cache/restore@55cc8345863c7cc4c66a329aec7e433d2d1c52a9 # v6.1.0
@@ -7825,9 +7602,7 @@ jobs:
 
       - name: Install Rust toolchain
         if: contains(fromJSON(needs.changes.outputs.pkgs), 'cerulion_rcpd')
-        uses: dtolnay/rust-toolchain@02cb101ec7c40f2c49e1d9714d64511d8e1b74de # master
-        with:
-          toolchain: 1.100.1
+        uses: ./.github/actions/setup-rust
 
       - name: Cache cargo (restore)
         if: contains(fromJSON(needs.changes.outputs.pkgs), 'cerulion_rcpd')
@@ -8405,9 +8180,7 @@ jobs:
           { uname -m; if [ "$RUNNER_OS" = macOS ]; then sysctl -n machdep.cpu.brand_string hw.ncpu hw.memsize; else nproc; lscpu | grep -m1 'Model name' || true; grep MemTotal /proc/meminfo; fi; } | tee "$RUNNER_TEMP/cargo-timings/runner.txt"
 
       - name: Install Rust toolchain
-        uses: dtolnay/rust-toolchain@02cb101ec7c40f2c49e1d9714d64511d8e1b74de # master
-        with:
-          toolchain: 1.100.1
+        uses: ./.github/actions/setup-rust
 
       - name: Cache cargo (restore)
         id: cache-restore-1
@@ -8525,9 +8298,7 @@ jobs:
           nohup sudo bash -c 'rm -rf /usr/share/dotnet /opt/ghc /usr/local/lib/android /opt/hostedtoolcache/CodeQL /usr/local/share/boost' </dev/null >/dev/null 2>&1 &
 
       - name: Install Rust toolchain
-        uses: dtolnay/rust-toolchain@02cb101ec7c40f2c49e1d9714d64511d8e1b74de # master
-        with:
-          toolchain: 1.100.1
+        uses: ./.github/actions/setup-rust
 
       - name: Cache cargo (restore)
         id: cache-restore-1
@@ -8793,9 +8564,7 @@ jobs:
           nohup sudo bash -c 'rm -rf /usr/share/dotnet /usr/local/lib/android /opt/ghc /opt/hostedtoolcache/CodeQL' </dev/null >/dev/null 2>&1 &
 
       - name: Install Rust toolchain
-        uses: dtolnay/rust-toolchain@02cb101ec7c40f2c49e1d9714d64511d8e1b74de # master
-        with:
-          toolchain: 1.100.1
+        uses: ./.github/actions/setup-rust
 
       - name: Cache cargo (restore)
         id: cache-restore-1
@@ -8892,9 +8661,8 @@ jobs:
           nohup sudo bash -c 'rm -rf /usr/local/lib/android /usr/share/dotnet /opt/ghc /usr/local/.ghcup /usr/local/share/powershell /usr/share/swift /opt/hostedtoolcache/CodeQL; docker image prune --all --force' </dev/null >/dev/null 2>&1 &
 
       - name: Install Rust toolchain
-        uses: dtolnay/rust-toolchain@02cb101ec7c40f2c49e1d9714d64511d8e1b74de # master
+        uses: ./.github/actions/setup-rust
         with:
-          toolchain: 1.100.1
           components: clippy
 
       - name: Cache cargo (restore)
@@ -8994,9 +8762,7 @@ jobs:
 
       - name: Install Rust toolchain
         if: contains(fromJSON(needs.changes.outputs.pkgs), 'cerulion_remoted')
-        uses: dtolnay/rust-toolchain@02cb101ec7c40f2c49e1d9714d64511d8e1b74de # master
-        with:
-          toolchain: 1.100.1
+        uses: ./.github/actions/setup-rust
 
       - name: Cache cargo (restore)
         if: contains(fromJSON(needs.changes.outputs.pkgs), 'cerulion_remoted')
@@ -9062,9 +8828,7 @@ jobs:
 
       - name: Install Rust toolchain
         if: contains(fromJSON(needs.changes.outputs.pkgs), 'cerulion_netd')
-        uses: dtolnay/rust-toolchain@02cb101ec7c40f2c49e1d9714d64511d8e1b74de # master
-        with:
-          toolchain: 1.100.1
+        uses: ./.github/actions/setup-rust
 
       - name: Cache cargo (restore)
         if: contains(fromJSON(needs.changes.outputs.pkgs), 'cerulion_netd')
@@ -9120,9 +8884,7 @@ jobs:
       - name: Prep runner
         run: python3 -B tools/scripts/ci_pkg_shard.py --prep linux
       - name: Install Rust toolchain
-        uses: dtolnay/rust-toolchain@02cb101ec7c40f2c49e1d9714d64511d8e1b74de # master
-        with:
-          toolchain: 1.100.1
+        uses: ./.github/actions/setup-rust
       - name: Cache cargo (restore)
         id: cache-restore-1
         uses: actions/cache/restore@55cc8345863c7cc4c66a329aec7e433d2d1c52a9 # v6.1.0
@@ -9195,9 +8957,7 @@ jobs:
       - name: Prep runner
         run: python3 -B tools/scripts/ci_pkg_shard.py --prep linux
       - name: Install Rust toolchain
-        uses: dtolnay/rust-toolchain@02cb101ec7c40f2c49e1d9714d64511d8e1b74de # master
-        with:
-          toolchain: 1.100.1
+        uses: ./.github/actions/setup-rust
       - name: Cache cargo (restore)
         id: cache-restore-1
         uses: actions/cache/restore@55cc8345863c7cc4c66a329aec7e433d2d1c52a9 # v6.1.0
@@ -9256,9 +9016,7 @@ jobs:
       - name: Prep runner
         run: python3 -B tools/scripts/ci_pkg_shard.py --prep linux
       - name: Install Rust toolchain
-        uses: dtolnay/rust-toolchain@02cb101ec7c40f2c49e1d9714d64511d8e1b74de # master
-        with:
-          toolchain: 1.100.1
+        uses: ./.github/actions/setup-rust
       - name: Cache cargo (restore)
         id: cache-restore-1
         uses: actions/cache/restore@55cc8345863c7cc4c66a329aec7e433d2d1c52a9 # v6.1.0
@@ -9330,9 +9088,7 @@ jobs:
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
 
       - name: Install Rust toolchain
-        uses: dtolnay/rust-toolchain@02cb101ec7c40f2c49e1d9714d64511d8e1b74de # master
-        with:
-          toolchain: 1.100.1
+        uses: ./.github/actions/setup-rust
 
       # `~/.cargo/bin` only: machete resolves nothing and builds nothing, so a
       # warm binary is the whole cache. Same shape as the `fuzz` job's
@@ -9446,9 +9202,7 @@ jobs:
     steps:
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
       - name: Install Rust toolchain
-        uses: dtolnay/rust-toolchain@02cb101ec7c40f2c49e1d9714d64511d8e1b74de # master
-        with:
-          toolchain: 1.100.1
+        uses: ./.github/actions/setup-rust
       - name: Build heaphook shared library and probes
         run: cargo build --locked -p cerulion_heaphook -p heaphook_probe -p heaphook_shim
       - name: cerulion_heaphook e2e tests
@@ -9519,9 +9273,7 @@ jobs:
     steps:
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
       - name: Install Rust toolchain
-        uses: dtolnay/rust-toolchain@02cb101ec7c40f2c49e1d9714d64511d8e1b74de # master
-        with:
-          toolchain: 1.100.1
+        uses: ./.github/actions/setup-rust
       - name: Build release heaphook
         run: cargo build --release --locked -p cerulion_heaphook
       - name: gz sim on Jazzy with the runner-built hook
