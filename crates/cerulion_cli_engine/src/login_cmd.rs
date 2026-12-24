@@ -827,6 +827,7 @@ pub fn run_login_carrying(
         // auth.json and committing, or its commit fails. The journal itself
         // stays `replaced` until the commit, so if this login fails to publish
         // or stops before publishing, repair does not clear team credentials.
+        let mut publishing_marker_preexisted = false;
         let rotation_layout_to_mark = match pending_rotation.as_ref() {
             Some(PendingLoginRotation::PendingReplaced { layout }) => Some(layout),
             Some(PendingLoginRotation::Rotated(rotation)) => Some(&rotation.layout),
@@ -834,6 +835,19 @@ pub fn run_login_carrying(
         };
         if let Some(layout) = rotation_layout_to_mark {
             if has_pending_rotation_files(layout) {
+                // A marker already here belongs to an earlier login that
+                // published, so a failure of this login must leave it.
+                publishing_marker_preexisted = match rotation_is_publishing(layout) {
+                    Ok(preexisted) => preexisted,
+                    Err(e) => {
+                        if let Some(cleared) = &cleared {
+                            if let Err(lost) = cleared.put_back() {
+                                certs_lost = lost;
+                            }
+                        }
+                        return Err(std::io::Error::other(e.to_string()));
+                    }
+                };
                 if let Err(e) = write_private_atomic(
                     &rotation_publishing_path(layout),
                     b"publishing\n",
@@ -842,6 +856,16 @@ pub fn run_login_carrying(
                     if let Some(cleared) = &cleared {
                         if let Err(lost) = cleared.put_back() {
                             certs_lost = lost;
+                        }
+                    }
+                    // The marker may have been renamed into place before the
+                    // failure, which would stop this login's own rollback.
+                    if !publishing_marker_preexisted {
+                        if let Err(marker_err) = remove_if_present_and_sync(
+                            &rotation_publishing_path(layout),
+                            "removing publishing machine key rotation state",
+                        ) {
+                            rotation_rollback_failure = Some(marker_err.to_string());
                         }
                     }
                     if let Some(PendingLoginRotation::Rotated(rotation)) = pending_rotation.take() {
@@ -868,13 +892,16 @@ pub fn run_login_carrying(
                 }
             }
             // Nothing was published, so this login's publishing marker goes
-            // away and its own rotation can roll back as before.
+            // away and its own rotation can roll back as before. A marker an
+            // earlier login left after publishing stays.
             if let Some(layout) = pending_rotation_layout(pending_rotation.as_ref()) {
-                if let Err(marker_err) = remove_if_present_and_sync(
-                    &rotation_publishing_path(layout),
-                    "removing publishing machine key rotation state",
-                ) {
-                    rotation_rollback_failure = Some(marker_err.to_string());
+                if !publishing_marker_preexisted {
+                    if let Err(marker_err) = remove_if_present_and_sync(
+                        &rotation_publishing_path(layout),
+                        "removing publishing machine key rotation state",
+                    ) {
+                        rotation_rollback_failure = Some(marker_err.to_string());
+                    }
                 }
             }
             if let Some(PendingLoginRotation::Rotated(rotation)) = pending_rotation.take() {
@@ -2123,6 +2150,13 @@ fn repair_pending_rotation_locked(
         }
     };
     if state_text.is_none() && !backup_exists {
+        // A publishing marker left alone, after its rotation's backup and
+        // journal were removed, belongs to no rotation. Left in place, it
+        // would stop the rollback of a later rotation.
+        remove_if_present_and_sync(
+            &rotation_publishing_path(layout),
+            "removing publishing machine key rotation state",
+        )?;
         return Ok(());
     }
 
@@ -2191,12 +2225,12 @@ fn repair_pending_rotation_locked(
                 reconcile_rotated_key_names_locked(layout, &old_key)?;
             }
             clear_all_team_credentials(&layout.identity_dir())?;
-            remove_if_present_and_sync(&backup_path, "removing machine key backup")?;
-            remove_if_present_and_sync(&state_path, "removing machine key rotation state")?;
             remove_if_present_and_sync(
                 &rotation_publishing_path(layout),
                 "removing publishing machine key rotation state",
             )?;
+            remove_if_present_and_sync(&backup_path, "removing machine key backup")?;
+            remove_if_present_and_sync(&state_path, "removing machine key rotation state")?;
         }
     }
     Ok(())
@@ -2304,12 +2338,12 @@ impl MachineKeyRotation {
             "recording registered machine key rotation state",
         )?;
         clear_all_team_credentials(&self.layout.identity_dir())?;
-        remove_if_present_and_sync(&backup_path, "removing machine key backup")?;
-        remove_if_present_and_sync(&state_path, "removing machine key rotation state")?;
         remove_if_present_and_sync(
             &rotation_publishing_path(&self.layout),
             "removing publishing machine key rotation state",
         )?;
+        remove_if_present_and_sync(&backup_path, "removing machine key backup")?;
+        remove_if_present_and_sync(&state_path, "removing machine key rotation state")?;
         Ok(())
     }
 
@@ -2403,12 +2437,12 @@ fn finish_pending_replaced_rotation(
         "recording registered machine key rotation state",
     )?;
     clear_all_team_credentials(&layout.identity_dir())?;
-    remove_if_present_and_sync(&backup_path, "removing machine key backup")?;
-    remove_if_present_and_sync(&state_path, "removing machine key rotation state")?;
     remove_if_present_and_sync(
         &rotation_publishing_path(layout),
         "removing publishing machine key rotation state",
     )?;
+    remove_if_present_and_sync(&backup_path, "removing machine key backup")?;
+    remove_if_present_and_sync(&state_path, "removing machine key rotation state")?;
     Ok(true)
 }
 
@@ -5483,6 +5517,118 @@ mod tests {
             "repair after a login that never published must keep team credentials"
         );
         assert_eq!(std::fs::read(layout.device_key_path()).unwrap(), new_seed);
+    }
+
+    #[test]
+    fn failed_auth_write_keeps_publishing_marker_left_by_peer_publish() {
+        let _g = env_lock();
+        let dir = tempfile::tempdir().unwrap();
+        let (layout, old_seed, _old_fp, _team) = seed_home_with_key_and_team(dir.path());
+        let auth_path = dir.path().join("auth.json");
+        // Login B published auth.json for the rotated key and stopped before
+        // its commit: journal `replaced`, publishing marker present.
+        let new_seed = [0x77u8; 32];
+        write_private_atomic(&rotation_backup_path(&layout), &old_seed, "test backup").unwrap();
+        write_private_atomic(&layout.device_key_path(), &new_seed, "test new key").unwrap();
+        write_private_atomic(&layout.legacy_desk_key_path(), &new_seed, "test new desk").unwrap();
+        write_private_atomic(
+            &rotation_state_path(&layout),
+            ROTATION_PHASE_REPLACED,
+            "test replaced marker",
+        )
+        .unwrap();
+        write_private_atomic(
+            &rotation_publishing_path(&layout),
+            b"publishing\n",
+            "test publishing marker",
+        )
+        .unwrap();
+        let blocker = dir
+            .path()
+            .join(format!(".auth.json.{}.tmp", std::process::id()));
+        std::fs::create_dir(&blocker).unwrap();
+
+        let (base, _seen, handle) = spawn_login_mock_server(vec![MockDeviceReply {
+            status: "200 OK",
+            body: serde_json::json!({
+                "device_id": "dev-new",
+                "device_cert": "cert-new",
+                "intermediate": "inter-new",
+                "account_id": "acct-1"
+            })
+            .to_string(),
+        }]);
+        let _home = EnvGuard::set("CERULION_HOME", dir.path().to_str().unwrap());
+        let _svc = EnvGuard::set(ACCOUNT_SERVICE_ENV, &base);
+
+        let mut out = Vec::new();
+        let waits = PollWaitLog::default();
+        let result = waits.shorten_during(|| run_login(&mut out));
+        shutdown_mock_server(&base, handle);
+        result.expect_err("a failed auth.json write must fail login");
+        std::fs::remove_dir(&blocker).unwrap();
+        assert!(
+            rotation_publishing_path(&layout).exists(),
+            "a failed login must keep the publishing marker left by a peer that published"
+        );
+
+        // The login that started the rotation fails later and rolls back.
+        let rotation_a = MachineKeyRotation {
+            layout: layout.clone(),
+            old_key: cerulion_pairing::identity::read_key_file(&rotation_backup_path(&layout))
+                .unwrap(),
+            new_key: cerulion_pairing::identity::read_key_file(&layout.device_key_path()).unwrap(),
+        };
+        let err = rollback_pending_rotation_on_error(
+            Some(&auth_path),
+            PendingLoginRotation::Rotated(rotation_a),
+            CliError::Login("peer login failed after registering".into()),
+        );
+        assert!(err.to_string().contains("peer login failed"));
+        assert_eq!(
+            std::fs::read(layout.device_key_path()).unwrap(),
+            new_seed,
+            "a rollback must not restore the revoked key under the peer's published login"
+        );
+        assert_eq!(
+            std::fs::read(layout.legacy_desk_key_path()).unwrap(),
+            new_seed
+        );
+    }
+
+    #[test]
+    fn repair_removes_publishing_marker_left_without_rotation_files() {
+        let dir = tempfile::tempdir().unwrap();
+        let (layout, old_seed, _old_fp, _team) = seed_home_with_key_and_team(dir.path());
+        // A crash after commit removed the backup and journal but before it
+        // removed the publishing marker.
+        write_private_atomic(
+            &rotation_publishing_path(&layout),
+            b"publishing\n",
+            "test publishing marker",
+        )
+        .unwrap();
+        repair_pending_rotation_locked(&layout).unwrap();
+        assert!(
+            !rotation_publishing_path(&layout).exists(),
+            "repair must remove a publishing marker whose rotation files are gone"
+        );
+        assert_eq!(std::fs::read(layout.device_key_path()).unwrap(), old_seed);
+
+        // A later rotation that fails must still be able to roll back.
+        let rotation = MachineKeyRotation::begin(&layout).unwrap();
+        let new_seed = *rotation.new_key().seed();
+        assert_ne!(new_seed, old_seed);
+        rotation.rollback().unwrap();
+        assert_eq!(
+            std::fs::read(layout.device_key_path()).unwrap(),
+            old_seed,
+            "a leftover publishing marker must not stop a later rotation's rollback"
+        );
+        assert_eq!(
+            std::fs::read(layout.legacy_desk_key_path()).unwrap(),
+            old_seed
+        );
     }
 
     #[test]
