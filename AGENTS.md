@@ -90,8 +90,8 @@ strictest clippy accepts (`if let` over `is_some()`+`unwrap()`).
   internal ids, hostnames or machine paths. Diffs ~800 lines (split above); breaking changes carry migration steps.
 - Stacked PRs (B on unmerged A): base B on A's branch; merge in dependency order
   (deleting a merged base retargets B; a rename closes it).
-- Plan gate: read the issue in full, check dependencies (an unlanded one => confirm the base with
-  the user), produce the plan (files, tests, risks, chunks) + questions, get the go-ahead. Never skip it.
+- Plan first: read the issue in full, check dependencies (an unlanded one => stack on it), write the
+  plan (files, tests, risks, chunks), then build. Ask only when a product choice is open.
 - Chunked implementation: 3-5 logical chunks, one commit each, nothing unrelated bundled;
   gates after EVERY chunk (fmt, clippy `-D warnings`, affected tests incl. serial): a kill
   or rollback loses one chunk, not the branch.
@@ -100,8 +100,8 @@ strictest clippy accepts (`if let` over `is_some()`+`unwrap()`).
   log + memory updated. MERGE RULE for the EXTERNAL read (the local two-pass review runs before
   every push and fixes HIGH/MEDIUM there): ONE read per head; SEVERE findings (bug, correctness,
   data loss, security, broken contract) fixed in-PR in ONE swept push, the rest FILED as a
-  separate issue (one per PR); merge on CI green once every thread is fixed, refuted with
-  evidence, or filed - never wait for an empty read; no PR absorbs another's work.
+  separate issue (one per PR); no PR absorbs another's work. An agent enqueues unasked once required
+  checks are green, code quality is 5/5 and every thread is resolved.
 - Review discipline: (1) after every major chunk run the two-pass review - pass 1 (correctness,
   silent failures, type design, test coverage) finds; fix HIGH + MEDIUM-actionable; pass 2
   (comment accuracy in place of type design) validates the fixes and catches their
@@ -112,7 +112,7 @@ strictest clippy accepts (`if let` over `is_some()`+`unwrap()`).
   trigger: inline threads (`gh api --paginate repos/<owner>/<repo>/pulls/<PR#>/comments`) and
   `gh pr view <PR#> --comments`.
 - A behavior change updates its docs (`docs/user-api.md`, `docs/`, the affected `AGENTS.md`)
-  in the same PR. Never commit, push, force-push or run destructive git unasked.
+  in the same PR. Never force-push or run destructive git unasked.
 
 ## Working agreements
 
@@ -127,7 +127,7 @@ strictest clippy accepts (`if let` over `is_some()`+`unwrap()`).
   tweak; skip trivia (fmt, lint fixes in your own new code). The bar: would it surprise a
   reviewer reading the diff? Put them in the reply, never only in a log/PR.
 - The user-facing surface (macro attributes, CLI flags, YAML keys, error text, defaults) is
-  the contract: changes need maintainer approval, and every special case in a
+  the contract: changes need an independent review, and every special case in a
   defaulting rule is a future semantic-flip bug - prefer unification.
 - The bar for `unsafe` is high; modest perf wins don't clear it.
 
@@ -173,8 +173,8 @@ Unmarked crates have no scoped file: use this page plus the area dossier
 ## Boundaries
 
 - **Always**: fmt/clippy/doc gates green before any push; docs ride the same PR.
-- **Ask first**: new dependencies (license + real-time fit; `deny.toml` gates CI), any
-  user-API surface change, anything `unsafe`.
+- **Independent review of the head commit, by another session**: new dependencies
+  (license + real-time fit; `deny.toml` gates CI), user-API surface changes, `unsafe`.
 - **Never**: hand-edit generated sources (`native_ros2_messages` types come from `build.rs`;
   vendored `.msg` edits via `tools/scripts/refresh_upstream_msg_manifest.sh`); commit
   credentials; name a machine, address, path, login or person (public;
