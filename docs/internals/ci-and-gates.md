@@ -1118,17 +1118,18 @@ The policy is two workflow-level `env` values, each defaulting from a repository
   `github.event.pull_request.head.repo.full_name == github.repository`.
 
 Before every save of a lockfile-keyed archive (the tool caches are exempt, below)
-`tools/scripts/ci_cache_prune.sh "<the save key>"` runs: it keeps exactly that key and deletes
-every other entry of the namespace (stale lockfile generations, `pr` scoped entries, legacy
-unqualified keys), so the store never holds two archives of one namespace and a lockfile change
-costs one generation, never two. The jobs that prune carry
+`tools/scripts/ci_cache_prune.sh "<the save key>"` keeps that key and normally deletes the
+other entries in its namespace. The shared `cargo-Linux-main-` cache keeps one previous
+generation until the replacement is listed, since split Linux jobs restore that prefix while
+new uploads are in flight. If the upload fails, the fallback remains. The next main prune
+that sees the replacement can delete the fallback. The jobs that prune carry
 `permissions: {contents: read, actions: write}`; nothing else does.
 
 The prune's gate is WIDER than the save's, deliberately: the branch clause and the merge-queue
 clause, never the namespace list. Every default-branch run of a job that has a prune step
-prunes, whether or not its namespace may save, and keeps exactly that job's current key even
-when no entry under that key exists -- so a restore-only namespace is emptied rather than left
-holding archives nothing will ever replace. Nothing else reclaims them: a pull request's restore
+prunes, whether or not its namespace may save. A restore-only namespace is emptied rather
+than holding archives nothing will replace; the shared Linux fallback applies only when that
+namespace is enabled for saves. Nothing else reclaims them: a pull request's restore
 refreshes an entry's last-access time, so GitHub's seven-day idle eviction never fires on a
 stale archive that pull requests keep reading.
 

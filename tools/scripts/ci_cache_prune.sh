@@ -1,5 +1,5 @@
 #!/usr/bin/env bash
-# ci_cache_prune.sh — keep exactly one cache entry per namespace, delete the rest.
+# ci_cache_prune.sh: prune stale cache generations in one namespace.
 #
 #   bash tools/scripts/ci_cache_prune.sh <keep-key> [namespace-prefix]
 #   bash tools/scripts/ci_cache_prune.sh --self-test
@@ -11,7 +11,12 @@
 # and one `pr` entry per open branch reaches the allowance in a day. The
 # workflows run this script in the step DIRECTLY BEFORE every
 # `actions/cache/save` of a lockfile-keyed archive, so the namespace holds at
-# most the entry the job is about to write.
+# most the entry the job is about to write, apart from the fallback below.
+#
+# Shared fallback: with CI_CACHE_RETAIN_MAIN_ON_MISS=true, a main writer
+# keeps the newest readable main generation until the desired key is listed.
+# If an upload fails, a later job can still restore that fallback. Once the
+# new key is visible a subsequent main prune can remove the old generation.
 #
 # THE PRUNE RUNS WIDER THAN THE SAVE, deliberately. A save is gated on its
 # namespace being named in `CACHE_SAVE_NAMESPACES`; the prune is not. Every
@@ -283,6 +288,12 @@ prune() {
 
     local cand_ids=() cand_keys=() cand_refs=() cand_sizes=()
     local n_cand=0 ignored=0 out_of_scope=0 newer=0 n_rows=0
+    local keep_present=0 fallback_id="" fallback_stamp=""
+    local retain_main=false
+    if [ "${CI_CACHE_RETAIN_MAIN_ON_MISS:-}" = "true" ] &&
+        [ "$GITHUB_REF" = "refs/heads/main" ] && [ "$scope" = "main" ]; then
+        retain_main=true
+    fi
     local id key ref size created created_digits
     while IFS=$'\t' read -r id key ref size created; do
         [ -n "$id" ] || continue
@@ -296,6 +307,7 @@ prune() {
             continue
         fi
         if [ "$key" = "$keep_key" ] && [ "$ref" = "$GITHUB_REF" ]; then
+            keep_present=1
             continue
         fi
         if ! [[ $key =~ $cand_re ]]; then
@@ -307,6 +319,11 @@ prune() {
         if [ -z "$created_digits" ]; then
             err "cache prune: entry $key ($id) has an unreadable createdAt: ${created:-<empty>}"
             return 1
+        fi
+        if [ "$retain_main" = "true" ] && [ "$ref" = "$GITHUB_REF" ] &&
+            [[ "$key" == "$prefix"main-* && "$created_digits" > "$fallback_stamp" ]]; then
+            fallback_id="$id"
+            fallback_stamp="$created_digits"
         fi
         if [ "$((10#$created_digits))" -ge "$((10#$started))" ]; then
             printf 'cache prune: %s (%s) kept (created after this prune began)\n' "$key" "$ref"
@@ -332,6 +349,10 @@ prune() {
         ref="${cand_refs[$i]}"
         size="${cand_sizes[$i]}"
         i=$((i + 1))
+        if [ "$keep_present" -eq 0 ] && [ "$id" = "$fallback_id" ]; then
+            printf 'cache prune: %s (%s) retained until the new main key is listed\n' "$key" "$ref"
+            continue
+        fi
         if out=$(gh cache delete "$id" -R "$GITHUB_REPOSITORY" 2>&1); then
             printf 'cache prune: deleted %s (%s, %s MB)\n' "$key" "$ref" "$(mb "$size")"
             deleted=$((deleted + 1))
@@ -500,6 +521,7 @@ st_reset() {
     ST_TIP="$ST_SHA_TIP"
     ST_DATE_EARLY="-"
     ST_DATE_LATE="-"
+    ST_RETAIN_MAIN=false
     ST_GHOUT="$ST_DIR/gh_output"
 }
 
@@ -521,6 +543,7 @@ st_run() {
         GITHUB_REF="$ST_REF" \
         GITHUB_SHA="$ST_SHA" \
         GH_TOKEN="fake-token" \
+        CI_CACHE_RETAIN_MAIN_ON_MISS="$ST_RETAIN_MAIN" \
         FAKE_GH_LOG="$ST_DIR/gh.log" \
         FAKE_GH_STATE="$ST_DIR/state" \
         GITHUB_OUTPUT="$ST_GHOUT" \
@@ -1051,6 +1074,46 @@ JSON
 ${LIST_P}
 OK:2
 OK:3"
+
+    # A missing replacement preserves the newest default-branch fallback
+    # but does not stop the upload or leave other stale entries behind.
+    cat > "$ST_DIR/fallback.json" <<JSON
+[
+  {"id": 2, "key": "${P}main-${H2}", "ref": "refs/heads/main", "sizeInBytes": 1048576, "createdAt": "2020-01-02T00:00:00Z"},
+  {"id": 3, "key": "${P}main-${H3}", "ref": "refs/heads/main", "sizeInBytes": 1048576, "createdAt": "${PAST}"},
+  {"id": 4, "key": "${P}pr-${H4}", "ref": "refs/pull/9/merge", "sizeInBytes": 1048576, "createdAt": "2020-01-03T00:00:00Z"}
+]
+JSON
+    st_reset; ST_LIST="$ST_DIR/fallback.json"; ST_RETAIN_MAIN=true
+    st_run retain-main-on-miss "$KEEP"
+    st_expect_rc 0
+    st_expect_log "${API}
+${LIST_P}
+OK:3
+OK:4"
+    st_expect_contains "${P}main-${H2} (refs/heads/main) retained until the new main key is listed"
+    st_expect_output 'proceed=true'
+
+    # A listed replacement releases the fallback. Restore-only namespaces
+    # keep the old pruning behavior when the option is off.
+    st_reset; ST_LIST="$ST_DIR/a.json"; ST_RETAIN_MAIN=true
+    st_run retain-main-replacement-exists "$KEEP"
+    st_expect_rc 0
+    st_expect_log "${API}
+${LIST_P}
+OK:2
+OK:3
+OK:4"
+    st_expect_output 'proceed=true'
+
+    st_reset; ST_LIST="$ST_DIR/fallback.json"
+    st_run retain-main-disabled "$KEEP"
+    st_expect_rc 0
+    st_expect_log "${API}
+${LIST_P}
+OK:2
+OK:3
+OK:4"
 
     # ---- (s) what the step hands the save after it --------------------------
     st_reset; ST_LIST="$ST_DIR/a.json"
