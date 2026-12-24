@@ -1536,6 +1536,7 @@ dependencies = [
 name = "cerulion_heaphook"
 version = "2.2.0"
 dependencies = [
+ "cc",
  "libc",
  "tracing",
 ]

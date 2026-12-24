@@ -6,7 +6,7 @@ It is not an arbitrary ROS 2 rosbag. Deterministic re-simulation (`cerulion bag 
 
 ## CLI version note
 
-This recording uses scheduler-trace format version 13 (from `main`). The currently published `v2.1.0` release binary supports up to format version 10 and still requires `cerulion login` for local commands. Build `cerulion_cli` from this checkout (`cargo build --release -p cerulion_cli`) to replay this sample without signing in; both the no-signup local path and version 13 replay ship in the next release.
+The public `v2.2.0` release replays this sample without signing in. On Ubuntu 24.04 x86_64, `cerulion bag play --resim all --verify` prints `replay PASS` and exits 0. This recording uses scheduler-trace format version 13.
 
 ## How it was generated
 
@@ -18,7 +18,7 @@ cd safety_demo
 cerulion node build laser_scanner --release
 cerulion node build safety_controller --release
 cerulion graph run obstacle_avoidance --release --record --network off
-# Stopped with SIGTERM (Ctrl+C) after ~5 seconds so the recorder finalized the bag.
+# Stop it with Ctrl+C after ~5 seconds so the recorder finalizes the bag.
 ```
 
 ## Replay against the starter workspace
