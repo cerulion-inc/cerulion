@@ -1854,11 +1854,11 @@ fn paths_refer_to_same_file(a: &Path, b: &Path) -> bool {
 }
 
 fn key_file_matches_seed(path: &Path, seed: &[u8; 32]) -> Result<bool, String> {
-    let bytes =
-        std::fs::read(path).map_err(|e| format!("reading {} failed: {e}", path.display()))?;
-    let found: [u8; 32] = bytes
-        .try_into()
-        .map_err(|_| format!("{} is not a 32-byte key file", path.display()))?;
+    // Nonblocking and bounded: a FIFO robot key must not stall login while it
+    // holds the credential store lock, and an oversized file is not read whole.
+    let key = cerulion_pairing::identity::read_key_file(path)
+        .map_err(|e| format!("reading {} failed: {e}", path.display()))?;
+    let found: [u8; 32] = *key.seed();
     let diff = found
         .iter()
         .zip(seed.iter())
@@ -5691,6 +5691,59 @@ mod tests {
             err.to_string().contains("regular file"),
             "unexpected robot guard FIFO error: {err}"
         );
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn r5_robot_guard_rejects_fifo_robot_key_files_without_blocking() {
+        fn within<T: Send + 'static>(f: impl FnOnce() -> T + Send + 'static) -> T {
+            let (tx, rx) = std::sync::mpsc::channel();
+            std::thread::spawn(move || {
+                let _ = tx.send(f());
+            });
+            rx.recv_timeout(std::time::Duration::from_secs(10))
+                .expect("robot guard did not return within 10 s: it blocked on a robot key file")
+        }
+        fn mkfifo(path: &Path) {
+            let c = std::ffi::CString::new(path.to_str().unwrap()).unwrap();
+            assert_eq!(unsafe { libc::mkfifo(c.as_ptr(), 0o600) }, 0);
+        }
+
+        // remoted/device_key is a FIFO.
+        let dir = tempfile::tempdir().unwrap();
+        let (layout, old_seed, _old_fp, _team) = seed_home_with_key_and_team(dir.path());
+        let state_root = tempfile::tempdir().unwrap();
+        let remoted = state_root.path().join("remoted");
+        std::fs::create_dir_all(&remoted).unwrap();
+        mkfifo(&remoted.join("device_key"));
+        let root = state_root.path().to_path_buf();
+        let layout2 = layout.clone();
+        let err = within(move || {
+            let _g = env_lock();
+            let _root = EnvGuard::set("CERULION_STATE_ROOT", root.to_str().unwrap());
+            ensure_not_shared_with_robot(&layout2, &old_seed).map_err(|e| e.to_string())
+        })
+        .expect_err("a FIFO remoted/device_key must be refused");
+        assert!(err.contains("regular file"), "unexpected error: {err}");
+
+        // The key named by robot-registration.json is a FIFO.
+        let state_root = tempfile::tempdir().unwrap();
+        let robot_key = state_root.path().join("robot.key");
+        mkfifo(&robot_key);
+        std::fs::write(
+            state_root.path().join("robot-registration.json"),
+            serde_json::json!({ "device_key_file": "robot.key" }).to_string(),
+        )
+        .unwrap();
+        let root = state_root.path().to_path_buf();
+        let layout3 = layout.clone();
+        let err = within(move || {
+            let _g = env_lock();
+            let _root = EnvGuard::set("CERULION_STATE_ROOT", root.to_str().unwrap());
+            ensure_not_shared_with_robot(&layout3, &old_seed).map_err(|e| e.to_string())
+        })
+        .expect_err("a FIFO robot key named by robot-registration.json must be refused");
+        assert!(err.contains("regular file"), "unexpected error: {err}");
     }
 
     #[test]
