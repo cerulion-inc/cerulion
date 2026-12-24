@@ -14,6 +14,8 @@ SETUP_INPUTS = %w[
 ].freeze
 STABLE_LITERAL = /\A(?:stable(?:-[\w-]+)?|\d+\.\d+(?:\.\d+)?(?:-[\w-]+)?)\z/i
 TOOLCHAIN_KEY = /(?:^|[_-])toolchain\z/i
+# Check shell blocks as text so selectors in compound commands are visible.
+# Illustrative commands should be in comments, which the scanner skips.
 SHELL_LITERAL = /
   (?:--default-toolchain[=\s]+|\brustup\s+(?:default|override\s+set|toolchain\s+install)\s+|
      \b(?:cargo|rustc)\s+\+|\b[A-Z0-9_]*TOOLCHAIN=)
@@ -78,7 +80,11 @@ def check_path_filters(workflow, file, failures)
 end
 
 abort 'Invalid stable Rust pin' unless system('bash', "#{ROOT}/tools/ci/read_rust_stable.sh", out: File::NULL)
-paths = ARGV.empty? ? Dir.glob("#{ROOT}/.github/workflows/*.{yml,yaml}") : ARGV
+paths = ARGV
+if paths.empty?
+  paths = Dir.glob("#{ROOT}/.github/workflows/*.{yml,yaml}") +
+          Dir.glob("#{ROOT}/.github/actions/**/action.{yml,yaml}")
+end
 failures = []
 paths.sort.each do |file|
   workflow = YAML.safe_load(File.read(file), aliases: true)
@@ -94,4 +100,4 @@ unless failures.empty?
   failures.each { |message| warn message }
   exit 1
 end
-puts "Stable Rust policy: checked #{paths.size} workflow(s)"
+puts "Stable Rust policy: checked #{paths.size} workflow and action file(s)"
