@@ -155,6 +155,8 @@ if FAKE_LAUNCHER_HOOK_LINE='cerulion heap hook loaded: abi v1 won_malloc=1' \
    check_hook_loaded "$work/hookdir" "$work/c4-launcher.log" "$work/c4-talker.log" > "$work/c4.out" 2>&1; then
     fail "case 4: check_hook_loaded passed when talker printed won_malloc=0"
 fi
+grep -Fq 'has no "cerulion heap hook loaded ... won_malloc=1" line' "$work/c4.out" ||
+    fail "case 4: expected missing talker breadcrumb diagnostic, got: $(cat "$work/c4.out")"
 cases=$((cases + 1))
 printf 'pass: talker with won_malloc=0 fails even when launcher prints won_malloc=1\n'
 
