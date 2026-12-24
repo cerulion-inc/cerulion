@@ -18,7 +18,7 @@ TOOLCHAIN_KEY = /(?:^|[_-])toolchain\z/i
 # Illustrative commands should be in comments, which the scanner skips.
 # Match quoted and escaped text before comment markers so a literal hash
 # stays visible. Comment text is removed without removing its newline.
-SHELL_QUOTE_OR_COMMENT = /'[^']*'|"(?:[^"\\]|\\[\s\S])*"|\\[^\r\n]|(?<![^ \t\r\n;|&()<>])\#[^\r\n]*/
+SHELL_QUOTE_OR_COMMENT = /'[^']*'|"(?:[^"\\]|\\[\s\S])*"|\\[^\r\n]|(?<![^ \t\r\n;|&(<>])\#[^\r\n]*/
 SHELL_LITERAL = /
   (?:--default-toolchain[=\s]+|\brustup\s+(?:default|override\s+set|toolchain\s+install)\s+|
      \b(?:cargo|rustc)\s+\+|\b[A-Z0-9_]*TOOLCHAIN=)
@@ -87,6 +87,8 @@ end
 def check_shell_scan
   continuation = "\\\n"
   cases = [
+    ['hash attached to command substitution', 'echo $(printf setup)#note; cargo +1.100.1 check', true],
+    ['comment after a closing parenthesis', "echo $(printf setup) # note#{continuation}rustup toolchain install 1.100.1", true],
     ['continued argument', "rustup toolchain install #{continuation}  1.100.1", true],
     ['continued token', "cargo +1.#{continuation}100.1 check", true],
     ['inline comment before continued pin',
