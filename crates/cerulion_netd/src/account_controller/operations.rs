@@ -183,10 +183,11 @@ impl AccountWanController {
             return Ok(());
         }
         let mut sync_failures = FailureRegimeLatch::new();
+        let mut sync_budget = RestorationSyncBudget::new(deadline);
         let ready = match self.sync_identity(state) {
             Err(error) => Err(error),
             Ok(()) if state.serving_gateway => loop {
-                let attempt_deadline = deadline.min(Instant::now() + RESTORATION_SYNC_ATTEMPT);
+                let attempt_deadline = sync_budget.attempt_deadline(Instant::now());
                 let result = self.ensure_plane(state).and_then(|plane| {
                     plane
                         .synchronize_shared_endpoint_until(attempt_deadline)
@@ -194,7 +195,9 @@ impl AccountWanController {
                 });
                 match result {
                     Ok(()) => break Ok(()),
-                    Err(error) if Instant::now() >= deadline => break Err(error),
+                    Err(error) if !sync_budget.retry_after(attempt_deadline, Instant::now()) => {
+                        break Err(error)
+                    }
                     Err(error) => {
                         if !matches!(
                             sync_failures.on_failure(),

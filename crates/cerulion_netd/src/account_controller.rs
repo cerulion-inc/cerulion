@@ -71,9 +71,6 @@ struct Pin {
 }
 
 const RESTORATION_BUDGET: Duration = Duration::from_secs(5);
-/// Sync is local and precedes every restored reader. Bound one unanswered
-/// exchange so the next connection can still restore readers before the deadline.
-const RESTORATION_SYNC_ATTEMPT: Duration = Duration::from_secs(1);
 /// How long a serving start waits for a controller state held by another
 /// operation before it cancels its live WAN pins. It covers the short holders
 /// (demand admission, a release, an identity refresh apply) and stops well short
@@ -94,6 +91,36 @@ fn restoration_time_left(deadline: Instant, now: Instant) -> Option<Duration> {
     deadline
         .checked_duration_since(now)
         .filter(|left| !left.is_zero())
+}
+
+/// A local Sync owns no readers. Leave time to reconnect if it never answers,
+/// but give a slow responder longer after an attempt spends its allowance.
+struct RestorationSyncBudget {
+    deadline: Instant,
+    allowance: Duration,
+}
+
+impl RestorationSyncBudget {
+    fn new(deadline: Instant) -> Self {
+        Self {
+            deadline,
+            allowance: Duration::from_secs(1),
+        }
+    }
+
+    fn attempt_deadline(&self, now: Instant) -> Instant {
+        self.deadline.min(now + self.allowance)
+    }
+
+    fn retry_after(&mut self, attempt_deadline: Instant, now: Instant) -> bool {
+        if now >= self.deadline {
+            return false;
+        }
+        if now >= attempt_deadline {
+            self.allowance = (self.allowance * 2).min(RESTORATION_BUDGET);
+        }
+        true
+    }
 }
 
 struct State {

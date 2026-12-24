@@ -27,6 +27,27 @@ fn restoration_deadline_bounds_attempts_and_refuses_the_deadline_boundary() {
         None
     );
 }
+
+#[test]
+fn restoration_sync_starts_at_one_second_and_grows_only_after_a_stall() {
+    let start = Instant::now();
+    let at = |ms| start + Duration::from_millis(ms);
+    let mut budget = RestorationSyncBudget::new(at(5_000));
+
+    let first = budget.attempt_deadline(start);
+    assert_eq!(first, at(1_000));
+    assert!(budget.retry_after(first, at(20)));
+    let after_fast_refusal = budget.attempt_deadline(at(40));
+    assert_eq!(after_fast_refusal, at(1_040));
+
+    assert!(budget.retry_after(after_fast_refusal, at(1_040)));
+    let after_stall = budget.attempt_deadline(at(1_060));
+    assert_eq!(after_stall, at(3_060));
+    assert!(budget.retry_after(after_stall, at(3_060)));
+    let last = budget.attempt_deadline(at(3_080));
+    assert_eq!(last, at(5_000));
+    assert!(!budget.retry_after(last, at(5_000)));
+}
 use crate::account_access::{
     AccountAccessReply, AccountAccessRequest, AccountRobot, RobotPresence,
 };
