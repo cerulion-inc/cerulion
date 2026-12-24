@@ -2067,7 +2067,7 @@ impl BagReader {
                 for chan in summary.channels.values() {
                     out.push(Self::decode_channel(chan)?);
                 }
-                out.sort_by_key(|c| c.id);
+                out.sort_by_key(|c| std::cmp::Reverse(c.id));
                 return Ok(out);
             }
             return self.scan_channels_from_data_section();

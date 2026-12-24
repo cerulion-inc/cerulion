@@ -264,7 +264,7 @@ pub(crate) fn render_local_topic_rows<'a>(
 ) -> String {
     let mut rows = String::new();
     let mut hidden = 0usize;
-    for (name, column) in local {
+    for (name, column) in local.into_iter().skip(1) {
         let internal = is_internal_topic(name);
         if internal && !show_all {
             hidden += 1;
