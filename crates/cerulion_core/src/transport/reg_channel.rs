@@ -165,25 +165,32 @@
 //! `RegistrationChannel`. On a cold machine those boot simultaneously, and
 //! iceoryx2's `open_or_create` has a window where the loser observes the
 //! winner's creation IN PROGRESS: it waits up to `global.creation_timeout`
-//! (500 ms default) for the static storage to finalize and then surfaces
-//! `HangsInCreation` (verified against vendored iceoryx2 0.9.1
-//! `service/builder/mod.rs::is_service_available` —
-//! `InitializationNotYetFinalized` maps to `HangsInCreation`, and the variant
-//! is NOT in `open_or_create_impl`'s internal retry set, so it propagates to
-//! this module rather than being retried upstream).
+//! (1 s default in iceoryx2, configurable via `iceoryx2.toml`) for the static
+//! storage to finalize and then surfaces `HangsInCreation` (in iceoryx2's
+//! `service/builder/mod.rs`, `InitializationNotYetFinalized` maps to
+//! `HangsInCreation`, and the variant is NOT in `open_or_create_impl`'s
+//! internal retry set, so it propagates to this module rather than being
+//! retried upstream).
 //!
-//! The collision is transient BY CONSTRUCTION iff the creating peer is ALIVE:
-//! creating this tiny service is microseconds of work, so a live creator
-//! finalizes within one `creation_timeout` window and a re-attempt succeeds.
+//! The collision is transient when the creating peer is alive and finishes
+//! within the retry bound: creating this tiny service is ordinarily
+//! microseconds of work, so a healthy creator normally finalizes within
+//! `global.creation_timeout` and a re-attempt succeeds.
 //! `open_control_service` therefore re-attempts a `HangsInCreation` up to
 //! [`CONTROL_OPEN_ATTEMPTS`] total attempts ([`CONTROL_OPEN_RETRY_DELAY`]
-//! apart; each attempt already carries iceoryx2's own 500 ms wait) — bounded,
-//! never a spin, with a `warn!` per re-attempt and on a heal (at most
+//! apart; each attempt already waits up to iceoryx2's configured
+//! `global.creation_timeout`, 1 s by default, scaling with any override) -
+//! bounded, never a spin, with a `warn!` per re-attempt and on a heal (at most
 //! `CONTROL_OPEN_ATTEMPTS` lines per open, and the open runs once per process
 //! boot, so no flood is constructible and no regime latch is needed here).
-//! Exhausting the bound means the creator DIED mid-creation (stale artifacts
-//! no retry can heal) and is a hard, actionable error naming the service,
-//! both roles, and the stale-artifact remedy.
+//! Exhausting the bound means service creation did not finalize within those
+//! attempts: possible causes include a still-running creator that is slow or
+//! descheduled during startup, a creator that died mid-creation (leaving stale
+//! service artifacts), or a custom `global.creation_timeout` configuration.
+//! The returned error names the service, both boot roles, how to verify
+//! whether a gateway or worker process is still running (and retry if it is
+//! just slow), and cleanup (`cerulion clean` / removing stale iceoryx2
+//! shared-memory artifacts or rebooting) only once no creating process remains.
 //!
 //! # Record/replay inertness
 //!
@@ -297,12 +304,15 @@ pub const REG_REPUBLISH_INTERVAL: Duration = Duration::from_millis(250);
 /// `open_or_create` keeps surfacing the cross-process first-creation COLLISION
 /// (`HangsInCreation`) — 1 initial + 2 re-attempts. Each attempt already
 /// carries iceoryx2's own internal wait for a mid-creation peer
-/// (`global.creation_timeout`, 500 ms default), so the worst-case wall on the
-/// unhealable (dead-creator) path is ~3 × 500 ms + 2 × [`CONTROL_OPEN_RETRY_DELAY`]
-/// — bounded and loud, never a spin. A LIVE creator finalizes this tiny
-/// service in microseconds, so one re-attempt is already generous; the second
-/// covers a creator descheduled through a whole window on a saturated cold
-/// boot. See the module docs' collision section.
+/// (`global.creation_timeout`, 1 s by default in iceoryx2 and configurable via
+/// `iceoryx2.toml`), so the worst-case wait on exhaustion is
+/// `CONTROL_OPEN_ATTEMPTS` waits of `global.creation_timeout` plus
+/// `(CONTROL_OPEN_ATTEMPTS - 1)` × [`CONTROL_OPEN_RETRY_DELAY`] (roughly 3.1 s
+/// at the 1 s default, scaling with any `global.creation_timeout` override),
+/// bounded and loud, never a spin. A healthy creator ordinarily finalizes
+/// this tiny service in microseconds, so one re-attempt is usually enough; the
+/// second covers a creator descheduled through a whole window on a saturated
+/// cold boot. See the module docs' collision section.
 pub const CONTROL_OPEN_ATTEMPTS: usize = 3;
 
 /// Pause between control-service open re-attempts (see
@@ -493,11 +503,14 @@ pub fn decode_record(bytes: &[u8]) -> Result<RegRecord, RegRecordError> {
 /// The one failure `open_or_create` cannot absorb on its own is the
 /// cross-process first-creation COLLISION — `HangsInCreation`, surfaced when
 /// this opener observed the OTHER side's creation in progress and iceoryx2's
-/// internal `creation_timeout` wait expired. That arm (and ONLY that arm — see
-/// [`is_creation_collision`]) is re-attempted up to [`CONTROL_OPEN_ATTEMPTS`]
-/// times, [`CONTROL_OPEN_RETRY_DELAY`] apart, then classified into a loud,
-/// actionable hard error naming the service, both roles, and the
-/// stale-artifact remedy. Every other failure surfaces immediately.
+/// internal `global.creation_timeout` wait expired. That arm (and ONLY that
+/// arm; see [`is_creation_collision`]) is re-attempted up to
+/// [`CONTROL_OPEN_ATTEMPTS`] times, [`CONTROL_OPEN_RETRY_DELAY`] apart, then
+/// classified into a loud, actionable hard error naming the service, both
+/// roles, the possible causes (a slow/descheduled live creator, a creator that
+/// died mid-creation, or a custom `global.creation_timeout`), and how to verify
+/// no creator process is still running before cleaning up stale artifacts.
+/// Every other failure surfaces immediately.
 fn open_control_service(
     node: &Node<CerService>,
 ) -> TransportResult<PortFactory<CerService, [u8], ()>> {
@@ -517,8 +530,9 @@ fn open_control_service(
         // REAL open's result (test builds only): the classification, retry
         // and error-formatting code below run UNCHANGED on the genuine
         // `HangsInCreation` value — only its ORIGIN is synthetic, because the
-        // real window needs a peer stalled > 500 ms mid-create, which no
-        // in-process test can stage deterministically.
+        // real window needs a peer stalled past `global.creation_timeout`
+        // (1 s default) mid-create, which no in-process test can stage
+        // deterministically.
         let opened = match maybe_forced_creation_collision(node) {
             Some(forced) => Err(forced),
             None => try_open_control_service(node, &name),
@@ -542,28 +556,14 @@ fn open_control_service(
                         attempt = attempt,
                         error = ?e,
                         "registration channel: the control service hangs in creation \
-                         (a peer process is mid-creation, or died there) — \
-                         re-attempting"
+                         (a peer process may still be mid-creation, or may have died \
+                         mid-creation) - re-attempting"
                     );
                     std::thread::sleep(CONTROL_OPEN_RETRY_DELAY);
                     continue;
                 }
                 return Err(TransportError::Internal {
-                    reason: format!(
-                        "registration channel: the control service \
-                         '{REG_CHANNEL_SERVICE_NAME}' still HANGS IN CREATION after \
-                         {CONTROL_OPEN_ATTEMPTS} open attempts ({e:?}). Both sides open \
-                         this service open_or_create at boot — the gateway process's \
-                         registration READER and each worker process's registration \
-                         WRITER — so a cold-machine boot can collide with the other \
-                         side's first creation; a LIVE creator finalizes within \
-                         iceoryx2's creation window (global.creation_timeout, 500 ms \
-                         default) and a re-attempt heals it, which was tried. \
-                         Exhausting the bound means a process DIED mid-creation and \
-                         left stale service artifacts no retry can heal: remove the \
-                         stale iceoryx2 shared-memory artifacts (or reboot), then \
-                         restart the gateway and workers"
-                    ),
+                    reason: format_creation_collision_exhausted_error(&e),
                 });
             }
             Err(e) => {
@@ -576,6 +576,28 @@ fn open_control_service(
             }
         }
     }
+}
+
+/// Format the hard error surfaced when `open_control_service` exhausts
+/// [`CONTROL_OPEN_ATTEMPTS`] on `HangsInCreation`.
+fn format_creation_collision_exhausted_error(e: &PublishSubscribeOpenOrCreateError) -> String {
+    format!(
+        "registration channel: the control service '{REG_CHANNEL_SERVICE_NAME}' still \
+         HANGS IN CREATION after {CONTROL_OPEN_ATTEMPTS} open attempts ({e:?}). Both \
+         sides open this service open_or_create at boot (the gateway process's \
+         registration READER and each worker process's registration WRITER), and each \
+         attempt waits up to iceoryx2's global.creation_timeout (1 s default, \
+         configurable via iceoryx2.toml). Exhausting the retry bound means service \
+         creation did not finalize within those attempts: possible causes include a \
+         still-running gateway or worker process that is slow or descheduled during \
+         startup, a process that died mid-creation and left stale service artifacts, \
+         or a custom global.creation_timeout configuration. First check whether any \
+         gateway or worker process that could be creating the service is still \
+         running; if one is, wait for startup to settle and retry. Only if no such \
+         process remains, treat the service artifacts as stale, run `cerulion clean` \
+         (or remove the stale iceoryx2 shared-memory artifacts / reboot if an \
+         unfinalized service entry remains), then restart the gateway and workers"
+    )
 }
 
 /// One REAL `open_or_create` attempt on the control service — no retry, no
@@ -2144,5 +2166,69 @@ mod tests {
             "count = 1 must still fire — the zero no-op must not swallow real armings"
         );
         maybe_panic_after_pump_send(topic, SendSite::Republish); // disarmed after its one fire
+    }
+
+    /// Retry constants stay unchanged: 3 bounded attempts, 50 ms apart.
+    #[test]
+    fn control_open_retry_constants_remain_unchanged() {
+        assert_eq!(CONTROL_OPEN_ATTEMPTS, 3);
+        assert_eq!(CONTROL_OPEN_RETRY_DELAY, Duration::from_millis(50));
+    }
+
+    /// The creation-collision exhaustion message names `global.creation_timeout`
+    /// with its 1 s default (and configurability), avoids claiming the creator
+    /// definitively died, lists both slow-creator and dead-creator causes, and
+    /// directs the user to verify no creator process is still running before
+    /// running `cerulion clean` or removing stale artifacts.
+    #[test]
+    fn creation_collision_exhaustion_message_states_timeout_default_and_check_before_cleanup() {
+        let variants = [
+            PublishSubscribeOpenOrCreateError::PublishSubscribeOpenError(
+                PublishSubscribeOpenError::HangsInCreation,
+            ),
+            PublishSubscribeOpenOrCreateError::PublishSubscribeCreateError(
+                PublishSubscribeCreateError::HangsInCreation,
+            ),
+        ];
+        for err in &variants {
+            let msg = format_creation_collision_exhausted_error(err);
+            for needle in [
+                REG_CHANNEL_SERVICE_NAME,
+                "HANGS IN CREATION",
+                &CONTROL_OPEN_ATTEMPTS.to_string(),
+                "READER",
+                "WRITER",
+                "gateway",
+                "worker",
+                "global.creation_timeout",
+                "1 s default",
+                "configurable",
+                "did not finalize",
+                "slow or descheduled",
+                "died mid-creation",
+                "still running",
+                "cerulion clean",
+                "stale iceoryx2 shared-memory artifacts",
+            ] {
+                assert!(
+                    msg.contains(needle),
+                    "exhaustion message must contain '{needle}', got: {msg}"
+                );
+            }
+            for forbidden in ["500 ms", "DIED mid-creation"] {
+                assert!(
+                    !msg.contains(forbidden),
+                    "exhaustion message must not contain '{forbidden}', got: {msg}"
+                );
+            }
+            let check_pos = msg
+                .find("First check whether any gateway or worker process")
+                .expect("check-before-cleanup guidance");
+            let clean_pos = msg.find("cerulion clean").expect("cerulion clean guidance");
+            assert!(
+                check_pos < clean_pos,
+                "guidance must check running processes before suggesting cleanup: {msg}"
+            );
+        }
     }
 }
