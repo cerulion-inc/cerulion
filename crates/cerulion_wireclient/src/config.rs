@@ -200,6 +200,16 @@ pub fn resolve_desk_seed(key_file: Option<&Path>) -> ConnectResult<[u8; 32]> {
 /// key is loaded
 /// or created through [`cerulion_pairing::identity::IdentityLayout`], so both
 /// names stay one key.
+#[cfg(all(unix, any(target_os = "linux", target_os = "android")))]
+fn nonblocking_nofollow_flags() -> i32 {
+    0o4000 | 0o400000
+}
+
+#[cfg(all(unix, not(any(target_os = "linux", target_os = "android"))))]
+fn nonblocking_nofollow_flags() -> i32 {
+    0x0004 | 0x0100
+}
+
 /// Refuse durable key enrollment (such as pairing or robot registration) while
 /// a machine-key rotation is in the `replaced` phase without the publishing
 /// marker. In that window `cerulion login` has not yet published `auth.json` and
@@ -226,12 +236,29 @@ pub fn ensure_machine_key_not_rollbackable(
             state_path.display()
         )));
     }
-    let file = std::fs::File::open(&state_path).map_err(|e| {
+    let mut options = std::fs::OpenOptions::new();
+    options.read(true);
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::OpenOptionsExt as _;
+        options.custom_flags(nonblocking_nofollow_flags());
+    }
+    let file = options.open(&state_path).map_err(|e| {
         ConnectError::DeskKey(format!(
             "reading machine key rotation state ({}): {e}",
             state_path.display()
         ))
     })?;
+    if !file
+        .metadata()
+        .map(|m| m.file_type().is_file())
+        .unwrap_or(false)
+    {
+        return Err(ConnectError::DeskKey(format!(
+            "machine key rotation state ({}) must be a regular file",
+            state_path.display()
+        )));
+    }
     let mut bytes = Vec::new();
     file.take(65).read_to_end(&mut bytes).map_err(|e| {
         ConnectError::DeskKey(format!(
@@ -272,17 +299,98 @@ pub fn ensure_machine_key_not_rollbackable(
     Ok(())
 }
 
+/// Hold the credential store lock (`<config>/.studio-auth.lock`, the lock
+/// `cerulion login` holds while it rotates the machine key) shared across the
+/// rotation guard and the key read of a durable enrollment, so both observe one
+/// rotation state. The lock file is created when missing, as login does, so a
+/// login that starts later waits for this enrollment to finish reading.
+fn lock_store_for_enrollment(
+    layout: &cerulion_pairing::identity::IdentityLayout,
+) -> ConnectResult<std::fs::File> {
+    let lock_path = layout.config_dir().join(".studio-auth.lock");
+    // Pairing may enroll before the config directory exists; create it
+    // owner-only, as the key creation and login do, before opening the lock.
+    if !layout.config_dir().is_dir() {
+        let mut builder = std::fs::DirBuilder::new();
+        builder.recursive(true);
+        #[cfg(unix)]
+        {
+            use std::os::unix::fs::DirBuilderExt as _;
+            builder.mode(0o700);
+        }
+        builder.create(layout.config_dir()).map_err(|e| {
+            ConnectError::DeskKey(format!(
+                "opening credential store lock ({}): {e}",
+                lock_path.display()
+            ))
+        })?;
+    }
+    let mut options = std::fs::OpenOptions::new();
+    options.read(true).write(true).create(true).truncate(false);
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::OpenOptionsExt as _;
+        options
+            .mode(0o600)
+            .custom_flags(nonblocking_nofollow_flags());
+    }
+    let file = options.open(&lock_path).map_err(|e| {
+        ConnectError::DeskKey(format!(
+            "opening credential store lock ({}): {e}",
+            lock_path.display()
+        ))
+    })?;
+    let deadline = std::time::Instant::now() + std::time::Duration::from_secs(5);
+    loop {
+        match file.try_lock_shared() {
+            Ok(()) => return Ok(file),
+            Err(std::fs::TryLockError::WouldBlock) => {
+                if std::time::Instant::now() >= deadline {
+                    return Err(ConnectError::DeskKey(format!(
+                        "locking credential store for pairing ({}): another Cerulion process is writing the login state; retry",
+                        lock_path.display()
+                    )));
+                }
+                std::thread::sleep(std::time::Duration::from_millis(10));
+            }
+            Err(std::fs::TryLockError::Error(e)) => {
+                return Err(ConnectError::DeskKey(format!(
+                    "locking credential store for pairing ({}): {e}",
+                    lock_path.display()
+                )));
+            }
+        }
+    }
+}
+
+/// Load the machine key for durable enrollment (pairing) while holding the
+/// credential store lock across the rollback guard and the key read.
+pub fn enroll_machine_key(
+    layout: &cerulion_pairing::identity::IdentityLayout,
+) -> ConnectResult<[u8; 32]> {
+    let _store_lock = lock_store_for_enrollment(layout)?;
+    ensure_machine_key_not_rollbackable(layout)?;
+    let (key, _) = layout
+        .load_or_create_machine_key()
+        .map_err(|e| ConnectError::DeskKey(e.to_string()))?;
+    Ok(*key.seed())
+}
+
 pub fn resolve_or_create_desk_seed(path: &Path) -> ConnectResult<[u8; 32]> {
     use cerulion_pairing::identity::{load_or_create_key_file, IdentityLayout, KeyOrigin};
     let machine = IdentityLayout::resolve()
         .ok()
         .filter(|l| path == l.legacy_desk_key_path() || path == l.device_key_path());
-    if let Some(layout) = machine
+    let machine_layout = machine
         .as_ref()
         .cloned()
-        .or_else(|| layout_for_machine_key_path(path))
-    {
-        ensure_machine_key_not_rollbackable(&layout)?;
+        .or_else(|| layout_for_machine_key_path(path));
+    let _store_lock = match machine_layout.as_ref() {
+        Some(layout) => Some(lock_store_for_enrollment(layout)?),
+        None => None,
+    };
+    if let Some(layout) = machine_layout.as_ref() {
+        ensure_machine_key_not_rollbackable(layout)?;
     }
     let (key, origin) = match machine {
         Some(layout) => layout.load_or_create_machine_key(),
@@ -1763,5 +1871,88 @@ mod tests {
             seed, old_seed,
             "load_desk_seed must reconcile read-only when prepared rotation starts mid-read"
         );
+    }
+
+    #[cfg(unix)]
+    fn r3_mkfifo(path: &std::path::Path) {
+        let status = std::process::Command::new("mkfifo")
+            .arg(path)
+            .status()
+            .expect("run mkfifo");
+        assert!(status.success(), "mkfifo failed");
+    }
+
+    #[cfg(unix)]
+    fn r3_within<T: Send + 'static>(
+        limit: std::time::Duration,
+        f: impl FnOnce() -> T + Send + 'static,
+    ) -> T {
+        let (tx, rx) = std::sync::mpsc::channel();
+        std::thread::spawn(move || {
+            let _ = tx.send(f());
+        });
+        rx.recv_timeout(limit)
+            .expect("call did not return within the bound: it blocked on the file")
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn r3_pairing_waits_for_a_login_holding_the_store_lock() {
+        let dir = tempfile::tempdir().unwrap();
+        std::fs::create_dir_all(dir.path().join("identity")).unwrap();
+        let key = dir.path().join("identity").join("device.key");
+        std::fs::write(&key, [0x33u8; 32]).unwrap();
+        let lock = std::fs::OpenOptions::new()
+            .read(true)
+            .write(true)
+            .create(true)
+            .truncate(false)
+            .open(dir.path().join(".studio-auth.lock"))
+            .unwrap();
+        lock.lock().unwrap();
+        let k2 = key.clone();
+        let (tx, rx) = std::sync::mpsc::channel();
+        std::thread::spawn(move || {
+            let _ = tx.send(resolve_or_create_desk_seed(&k2));
+        });
+        let early = rx.recv_timeout(std::time::Duration::from_millis(1500));
+        lock.unlock().unwrap();
+        assert!(
+            early.is_err(),
+            "pairing read the machine key while login held the credential store lock: {early:?}"
+        );
+        let after = rx
+            .recv_timeout(std::time::Duration::from_secs(10))
+            .expect("pairing finishes once the store lock is released");
+        assert_eq!(after.unwrap(), [0x33u8; 32]);
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn r3_enrollment_guard_does_not_block_on_a_fifo_journal() {
+        let dir = tempfile::tempdir().unwrap();
+        let identity = dir.path().join("identity");
+        std::fs::create_dir_all(&identity).unwrap();
+        r3_mkfifo(&identity.join("device.key.rotation"));
+        let layout = cerulion_pairing::identity::IdentityLayout::at(dir.path());
+        let res = r3_within(std::time::Duration::from_secs(5), move || {
+            ensure_machine_key_not_rollbackable(&layout).map_err(|e| e.to_string())
+        });
+        let err = res.expect_err("a FIFO journal must be refused");
+        assert!(err.contains("regular file"), "unexpected error: {err}");
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn r3_read_only_seed_does_not_block_on_a_fifo_key() {
+        let dir = tempfile::tempdir().unwrap();
+        std::fs::create_dir_all(dir.path().join("identity")).unwrap();
+        let key = dir.path().join("identity").join("device.key");
+        r3_mkfifo(&key);
+        let res = r3_within(std::time::Duration::from_secs(5), move || {
+            resolve_desk_seed(Some(&key)).map_err(|e| e.to_string())
+        });
+        let err = res.expect_err("a FIFO key must be refused");
+        assert!(err.contains("regular file"), "unexpected error: {err}");
     }
 }

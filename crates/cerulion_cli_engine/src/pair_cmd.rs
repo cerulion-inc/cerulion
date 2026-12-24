@@ -236,11 +236,33 @@ fn resolve_desk_key_path(explicit: Option<PathBuf>) -> CliResult<PathBuf> {
                 .to_string(),
         )
     })?;
-    crate::auth::ensure_machine_key_not_rollbackable(&layout)
-        .map_err(|e| CliError::Validation(format!("cerulion pair: {e}")))?;
-    let (key, origin) = layout
-        .load_or_create_machine_key()
-        .map_err(|e| CliError::Validation(format!("cerulion pair: {e}")))?;
+    // Hold the credential store lock across the rotation guard and the key read
+    // so a concurrent `cerulion login` cannot start a rollback-able rotation
+    // between them.
+    let auth_path = layout.config_dir().join("auth.json");
+    let mut loaded: Option<
+        CliResult<(
+            cerulion_pairing::identity::MachineKey,
+            cerulion_pairing::identity::KeyOrigin,
+        )>,
+    > = None;
+    let locked = crate::auth::with_store_lock(&auth_path, || {
+        loaded = Some((|| {
+            crate::auth::ensure_machine_key_not_rollbackable(&layout)
+                .map_err(|e| CliError::Validation(format!("cerulion pair: {e}")))?;
+            layout
+                .load_or_create_machine_key()
+                .map_err(|e| CliError::Validation(format!("cerulion pair: {e}")))
+        })());
+        Ok(())
+    });
+    locked.map_err(|e| {
+        CliError::Validation(format!(
+            "cerulion pair: locking credential store for pairing ({}): {e}",
+            auth_path.display()
+        ))
+    })?;
+    let (key, origin) = loaded.expect("store lock closure ran")?;
     if origin == cerulion_pairing::identity::KeyOrigin::Created {
         tracing::info!(
             fingerprint = %key.short_fingerprint(),
@@ -1130,6 +1152,7 @@ mod debug_redaction_tests {
         std::fs::write(identity_dir.join("device.key"), new_seed).unwrap();
         std::fs::write(dir.path().join("desk.key"), new_seed).unwrap();
 
+        let _environment = crate::test_env::env_lock();
         let prev = std::env::var_os("CERULION_HOME");
         std::env::set_var("CERULION_HOME", dir.path());
         let refused = resolve_desk_key_path(None);
@@ -1157,5 +1180,42 @@ mod debug_redaction_tests {
         );
         assert_eq!(allowed_publishing.unwrap(), dir.path().join("desk.key"));
         assert_eq!(allowed_committed.unwrap(), dir.path().join("desk.key"));
+    }
+
+    #[test]
+    fn r3_pair_desk_key_waits_for_a_login_holding_the_store_lock() {
+        let dir = tempfile::tempdir().unwrap();
+        std::fs::create_dir_all(dir.path().join("identity")).unwrap();
+        std::fs::write(dir.path().join("identity").join("device.key"), [0x37u8; 32]).unwrap();
+        std::fs::write(dir.path().join("desk.key"), [0x37u8; 32]).unwrap();
+        let _environment = crate::test_env::env_lock();
+        let lock = std::fs::OpenOptions::new()
+            .read(true)
+            .write(true)
+            .create(true)
+            .truncate(false)
+            .open(dir.path().join(".studio-auth.lock"))
+            .unwrap();
+        lock.lock().unwrap();
+        let prev = std::env::var_os("CERULION_HOME");
+        std::env::set_var("CERULION_HOME", dir.path());
+        let (tx, rx) = std::sync::mpsc::channel();
+        let worker = std::thread::spawn(move || {
+            let _ = tx.send(resolve_desk_key_path(None).map_err(|e| e.to_string()));
+        });
+        let early = rx.recv_timeout(std::time::Duration::from_millis(500));
+        lock.unlock().unwrap();
+        let late = rx.recv_timeout(std::time::Duration::from_secs(10));
+        worker.join().unwrap();
+        match prev {
+            Some(v) => std::env::set_var("CERULION_HOME", v),
+            None => std::env::remove_var("CERULION_HOME"),
+        }
+        assert!(
+            early.is_err(),
+            "pair resolved the desk key while login held the credential store lock: {early:?}"
+        );
+        let result = late.expect("pair finishes once the store lock is released");
+        assert!(result.is_ok(), "unexpected: {result:?}");
     }
 }

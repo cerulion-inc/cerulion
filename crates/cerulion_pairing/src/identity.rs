@@ -744,8 +744,63 @@ impl Drop for MachineKey {
 ///
 /// [`PairingError::IdentityIo`] (including a missing file) or
 /// [`PairingError::MachineKeyMalformed`].
+/// Open `path` for reading without blocking on a FIFO. A symlinked key still
+/// resolves, but the opened descriptor must be a regular file. On Unix the open uses `O_NONBLOCK`, so a
+/// FIFO returns immediately instead of waiting for a writer.
+fn open_regular_nonblocking(path: &Path, op: &'static str) -> Result<std::fs::File, PairingError> {
+    let mut options = std::fs::OpenOptions::new();
+    options.read(true);
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::OpenOptionsExt as _;
+        #[cfg(any(target_os = "linux", target_os = "android"))]
+        const O_NONBLOCK: i32 = 0o4000;
+        #[cfg(not(any(target_os = "linux", target_os = "android")))]
+        const O_NONBLOCK: i32 = 0x0004;
+        options.custom_flags(O_NONBLOCK);
+    }
+    let file = options.open(path).map_err(|e| io_err(op, path, e))?;
+    let metadata = file.metadata().map_err(|e| io_err(op, path, e))?;
+    if !metadata.is_file() {
+        return Err(io_err(
+            op,
+            path,
+            std::io::Error::new(ErrorKind::InvalidData, "expected a regular file"),
+        ));
+    }
+    Ok(file)
+}
+
+fn read_bounded_regular(
+    path: &Path,
+    max_bytes: usize,
+    op: &'static str,
+) -> Result<Vec<u8>, PairingError> {
+    use std::io::Read as _;
+    let file = open_regular_nonblocking(path, op)?;
+    let mut bytes = Vec::new();
+    file.take(max_bytes as u64 + 1)
+        .read_to_end(&mut bytes)
+        .map_err(|e| io_err(op, path, e))?;
+    if bytes.len() > max_bytes {
+        return Err(io_err(
+            op,
+            path,
+            std::io::Error::new(
+                ErrorKind::InvalidData,
+                format!("file exceeds {max_bytes}-byte limit"),
+            ),
+        ));
+    }
+    Ok(bytes)
+}
+
+/// Largest accepted machine key file. A key is exactly 32 bytes; the bound only
+/// stops an oversized substitute from being read into memory.
+const MAX_KEY_FILE_BYTES: usize = 4096;
+
 pub fn read_key_file(path: &Path) -> Result<MachineKey, PairingError> {
-    let mut bytes = std::fs::read(path).map_err(|e| io_err("reading", path, e))?;
+    let mut bytes = read_bounded_regular(path, MAX_KEY_FILE_BYTES, "reading")?;
     let len = bytes.len();
     let seed: Result<[u8; SEED_LEN], _> = bytes.as_slice().try_into();
     bytes.zeroize();
@@ -1124,11 +1179,22 @@ impl IdentityLayout {
         let backup_path = self.device_key_backup_path();
         let state_path = self.device_key_rotation_state_path();
 
-        let state_text = match std::fs::read_to_string(&state_path) {
-            Ok(text) => Some(text),
-            Err(e) if e.kind() == ErrorKind::NotFound => None,
-            Err(e) => return Err(io_err("reading machine key rotation state", &state_path, e)),
-        };
+        let state_text =
+            match read_bounded_regular(&state_path, 64, "reading machine key rotation state") {
+                Ok(bytes) => Some(String::from_utf8(bytes).map_err(|_| {
+                    io_err(
+                        "reading machine key rotation state",
+                        &state_path,
+                        std::io::Error::new(ErrorKind::InvalidData, "rotation state is not UTF-8"),
+                    )
+                })?),
+                Err(PairingError::IdentityIo { source, .. })
+                    if source.kind() == ErrorKind::NotFound =>
+                {
+                    None
+                }
+                Err(e) => return Err(e),
+            };
         let backup_key = read_key_file_if_present(&backup_path)?;
         if state_text.is_none() && backup_key.is_none() {
             return Ok(PendingRotationRead::NoPendingRotation);
@@ -1434,5 +1500,58 @@ mod rotation_recovery_tests {
             after, before,
             "refused creation during pending rotation must not mutate disk"
         );
+    }
+
+    #[cfg(unix)]
+    fn r3_mkfifo(path: &std::path::Path) {
+        let status = std::process::Command::new("mkfifo")
+            .arg(path)
+            .status()
+            .expect("run mkfifo");
+        assert!(status.success(), "mkfifo failed");
+    }
+
+    #[cfg(unix)]
+    fn r3_within<T: Send + 'static>(
+        limit: std::time::Duration,
+        f: impl FnOnce() -> T + Send + 'static,
+    ) -> T {
+        let (tx, rx) = std::sync::mpsc::channel();
+        std::thread::spawn(move || {
+            let _ = tx.send(f());
+        });
+        rx.recv_timeout(limit)
+            .expect("call did not return within the bound: it blocked on the file")
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn r3_read_key_file_refuses_a_fifo_without_blocking() {
+        let dir = tempfile::tempdir().unwrap();
+        let key = dir.path().join("k.key");
+        r3_mkfifo(&key);
+        let res = r3_within(std::time::Duration::from_secs(5), move || {
+            read_key_file(&key).map(|_| ()).map_err(|e| e.to_string())
+        });
+        let err = res.expect_err("a FIFO key must be refused");
+        assert!(err.contains("regular file"), "unexpected error: {err}");
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn r3_read_only_rotation_refuses_a_fifo_journal_without_blocking() {
+        let dir = tempfile::tempdir().unwrap();
+        let layout = IdentityLayout::at(dir.path());
+        std::fs::create_dir_all(layout.identity_dir()).unwrap();
+        std::fs::write(layout.device_key_path(), [0x44u8; 32]).unwrap();
+        r3_mkfifo(&layout.identity_dir().join("device.key.rotation"));
+        let res = r3_within(std::time::Duration::from_secs(5), move || {
+            layout
+                .load_machine_key()
+                .map(|_| ())
+                .map_err(|e| e.to_string())
+        });
+        let err = res.expect_err("a FIFO journal must be refused");
+        assert!(err.contains("regular file"), "unexpected error: {err}");
     }
 }
