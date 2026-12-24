@@ -1156,6 +1156,70 @@ for race_name in rustc cargo; do
     rm -f "$RACE_PATH.cerulion-removing"
     race_expect_unlocked
 done
+# Another program can put a file or a directory at the proxy path after cleanup
+# moved a foreign entry aside, but before it moves that entry back. The entry
+# cannot go back then. Cleanup must fail and name the path, the entry put
+# there must stay as it is, and the displaced entry must stay at the private
+# name beside it, not inside a directory put at the path. The mv stand-in
+# puts the file or directory there just before the move back, which names
+# the proxy path last, and only once, so that later attempts see it too.
+race_occupied_tools=$work/race-occupied-tools
+mkdir -p "$race_occupied_tools"
+cat > "$race_occupied_tools/mv" <<'EOF'
+#!/bin/sh
+set -eu
+PATH=$RACE_REAL_BIN
+for last do :; done
+for back_arg do
+    if [ "$back_arg" = "$RACE_PATH" ]; then sh "$RACE_FOREIGN"; fi
+    case $back_arg in
+        "$RACE_PATH".cerulion-removing)
+            if [ "$last" = "$RACE_PATH" ] && [ ! -e "$RACE_CASE/back-raced" ]; then
+                : > "$RACE_CASE/back-raced"
+                case $BACK_PUTS in
+                    directory) mkdir "$RACE_PATH" ;;
+                    *) printf '%s\n' 'later file' > "$RACE_PATH" ;;
+                esac
+            fi
+            ;;
+    esac
+done
+exec mv "$@"
+EOF
+chmod +x "$race_occupied_tools/mv"
+for race_name in rustc cargo; do
+    for back_puts in file directory; do
+        race_case "restore-occupied-$back_puts-$race_name" "$race_name"
+        RACE_KIND='file' BACK_PUTS=$back_puts
+        FIXTURE_DEFAULT_HOOK=$work/race-fail-default
+        export FIXTURE_DEFAULT_HOOK BACK_PUTS
+        race_run "$race_occupied_tools:$race_swap_tools:$race_rustup_bin"
+        unset FIXTURE_DEFAULT_HOOK BACK_PUTS
+        race_expect_fired
+        [ -e "$RACE_CASE/back-raced" ] || race_fail 'the move back was never reached'
+        if [ "$back_puts" = directory ]; then
+            [ ! -L "$RACE_PATH" ] && [ -d "$RACE_PATH" ] ||
+                race_fail "the directory put at bin/$race_name before the move back was removed"
+            for race_entry in "$RACE_PATH"/* "$RACE_PATH"/.[!.]*; do
+                [ ! -e "$race_entry" ] && [ ! -L "$race_entry" ] ||
+                    race_fail "the move back left ${race_entry##*/} in the directory put at bin/$race_name"
+            done
+        else
+            [ ! -L "$RACE_PATH" ] && [ -f "$RACE_PATH" ] &&
+                [ "$(cat "$RACE_PATH")" = 'later file' ] ||
+                race_fail "the file put at bin/$race_name before the move back was overwritten"
+        fi
+        [ ! -L "$RACE_PATH.cerulion-removing" ] && [ -f "$RACE_PATH.cerulion-removing" ] &&
+            [ "$(cat "$RACE_PATH.cerulion-removing")" = 'foreign file' ] ||
+            race_fail "the displaced foreign file is not kept at bin/$race_name.cerulion-removing"
+        race_expect_status 1
+        grep -Fq "could not put $RACE_PATH.cerulion-removing back at $RACE_PATH" "$RACE_CASE/log" ||
+            race_fail "the helper did not name bin/$race_name as the path it could not put back"
+        race_expect_rolled_back "$race_name"
+        rm -f "$RACE_PATH.cerulion-removing"
+        race_expect_unlocked
+    done
+done
 [ "$race_failures" -eq 0 ] ||
     { printf 'error: %s proxy ownership checks failed\n' "$race_failures" >&2; exit 1; }
 

@@ -198,31 +198,63 @@ link_staged_proxy() {
         return 1
     fi
 }
+# Moves the entry at $2 back to $1 without replacing anything at $1. mv -n
+# does not replace an existing $1, but its exit status on a skip differs
+# between mv versions, and it moves $2 into $1 when $1 is a directory. So the
+# result is read from the file system: the move succeeded only when $2 is
+# gone and $1 is the entry that was at $2. Otherwise $2 still holds the
+# entry, or gets it back out of a directory at $1, and the failure is named.
+restore_proxy_aside() {
+    restore_id=$(setup_file_identity "$2") || restore_id=''
+    mv -n "$2" "$1" 2>/dev/null || :
+    if [ ! -e "$2" ] && [ ! -L "$2" ] && [ -n "$restore_id" ] &&
+        [ "$(setup_file_identity "$1" 2>/dev/null || :)" = "$restore_id" ]; then
+        return 0
+    fi
+    # A directory, or a symlink to one, raced into $1 received the entry.
+    if { [ -e "$2" ] || [ -L "$2" ]; } || [ ! -d "$1" ]; then
+        :
+    else
+        restore_inside=$1/${2##*/}
+        if [ -n "$restore_id" ] && { [ -e "$restore_inside" ] || [ -L "$restore_inside" ]; } &&
+            [ "$(setup_file_identity "$restore_inside" 2>/dev/null || :)" = "$restore_id" ]; then
+            mv "$restore_inside" "$2" 2>/dev/null || :
+        fi
+    fi
+    if [ -e "$2" ] || [ -L "$2" ]; then
+        printf 'error: could not put %s back at %s; it is kept at %s\n' "$2" "$1" "$2" >&2
+    else
+        printf 'error: could not put %s back at %s\n' "$2" "$1" >&2
+    fi
+    return 1
+}
 # Removes $1 only while it is still the link with identity $2. Anything
 # another program put there since stays. The check and the removal are one step:
 # whatever is at $1 moves to a private name beside it first, and only that
 # name is inspected and removed, so a replacement at $1 is never removed. A
 # moved entry that is not this run's link goes back while $1 is still free.
+# When it cannot go back, it stays at the private name and removal fails.
 remove_created_proxy() {
     [ -n "$2" ] || return 0
-    { [ -e "$1" ] || [ -L "$1" ]; } || return 0
     remove_aside=$1.cerulion-removing
-    [ ! -e "$remove_aside" ] && [ ! -L "$remove_aside" ] || return 1
+    # An entry an earlier attempt could not put back is still waiting there.
+    if [ -e "$remove_aside" ] || [ -L "$remove_aside" ]; then
+        if [ "$(proxy_link_identity "$remove_aside")" = "$2" ]; then
+            rm -f "$remove_aside" || return 1
+            { [ -e "$1" ] || [ -L "$1" ]; } || return 0
+        fi
+        restore_proxy_aside "$1" "$remove_aside" || return 1
+    fi
+    { [ -e "$1" ] || [ -L "$1" ]; } || return 0
     mv "$1" "$remove_aside" 2>/dev/null || return 0
     if [ "$(proxy_link_identity "$remove_aside")" = "$2" ]; then
         # A removal that fails puts the link back, still recorded, so that
         # cleanup can retry it.
         rm -f "$remove_aside" && return 0
-        if [ ! -e "$1" ] && [ ! -L "$1" ]; then
-            mv -n "$remove_aside" "$1" 2>/dev/null || :
-        fi
+        restore_proxy_aside "$1" "$remove_aside" || :
         return 1
     fi
-    if [ ! -e "$1" ] && [ ! -L "$1" ]; then
-        # -n, so that an entry another program put at $1 meanwhile stays.
-        mv -n "$remove_aside" "$1" 2>/dev/null || return 1
-    fi
-    return 0
+    restore_proxy_aside "$1" "$remove_aside"
 }
 roll_back_proxies() {
     remove_created_proxy "$cargo_home/bin/rustup" "$created_rustup_proxy" || setup_status=1
