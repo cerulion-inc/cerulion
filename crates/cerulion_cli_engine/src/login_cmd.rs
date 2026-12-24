@@ -2230,6 +2230,20 @@ impl MachineKeyRotation {
         if !has_pending_rotation_files(&self.layout) {
             return Ok(false);
         }
+        // A login writes the registered phase only after it has published its
+        // login state. If cleanup then fails, the journal stays behind, but the
+        // rotation is finished and rolling it back would restore the revoked
+        // key under that published login.
+        match std::fs::read_to_string(rotation_state_path(&self.layout)) {
+            Ok(text) if text.trim() == "registered" => return Ok(false),
+            Ok(_) => {}
+            Err(e) if e.kind() == std::io::ErrorKind::NotFound => {}
+            Err(e) => {
+                return Err(CliError::Login(format!(
+                    "reading machine key rotation state before rollback: {e}"
+                )));
+            }
+        }
         let holds_new = |path: &Path| -> CliResult<bool> {
             match std::fs::symlink_metadata(path) {
                 Err(e) if e.kind() == std::io::ErrorKind::NotFound => Ok(false),
