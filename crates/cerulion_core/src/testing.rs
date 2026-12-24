@@ -110,18 +110,24 @@ pub struct IsolatedRoot {
 impl IsolatedRoot {
     /// Mint a fresh root under the iceoryx2 test directory, tagged so a leftover
     /// is attributable to the test that made it.
+    ///
+    /// A process-wide counter keeps parallel tests apart: the macOS clock ticks
+    /// in microseconds, so two threads can read the same time. The counter is in
+    /// the prefix too, because shared memory names carry the prefix and not the
+    /// root. The seconds tell a leftover root from one under a recycled pid, and
+    /// stay short because a Unix socket path has about 100 bytes to spend.
     pub fn mint(tag: &str) -> Self {
-        let nanos = std::time::SystemTime::now()
+        static MINTED: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
+        let n = MINTED.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+        let secs = std::time::SystemTime::now()
             .duration_since(std::time::SystemTime::UNIX_EPOCH)
             .expect("system clock before the epoch")
-            .as_nanos();
-        let dir = std::path::PathBuf::from(format!(
-            "/tmp/iceoryx2/{tag}_{}_{nanos}",
-            std::process::id()
-        ));
+            .as_secs();
+        let pid = std::process::id();
+        let dir = std::path::PathBuf::from(format!("/tmp/iceoryx2/{tag}_{pid}_{secs}_{n}"));
         std::fs::create_dir_all(&dir).expect("create the isolated iceoryx2 root");
         let root = format!("{}/", dir.display());
-        let prefix = format!("{tag}{}_", std::process::id());
+        let prefix = format!("{tag}{pid}_{n}_");
         Self { dir, root, prefix }
     }
 
@@ -2054,6 +2060,33 @@ mod robust_ratio_tests {
             classify_flatness(&post, 5.0),
             FlatnessVerdict::Pass(_)
         ));
+    }
+
+    #[test]
+    fn roots_minted_in_parallel_never_share_a_directory_or_a_prefix() {
+        const THREADS: usize = 8;
+        const PER_THREAD: usize = 50;
+        let start = std::sync::Barrier::new(THREADS);
+        let roots: Vec<IsolatedRoot> = std::thread::scope(|s| {
+            let workers: Vec<_> = (0..THREADS)
+                .map(|_| {
+                    s.spawn(|| {
+                        start.wait();
+                        (0..PER_THREAD)
+                            .map(|_| IsolatedRoot::mint("mint"))
+                            .collect::<Vec<_>>()
+                    })
+                })
+                .collect();
+            workers
+                .into_iter()
+                .flat_map(|w| w.join().expect("mint thread"))
+                .collect()
+        });
+        let dirs: std::collections::BTreeSet<_> = roots.iter().map(|r| &r.root).collect();
+        let prefixes: std::collections::BTreeSet<_> = roots.iter().map(|r| &r.prefix).collect();
+        assert_eq!(dirs.len(), 400, "every root has its own directory");
+        assert_eq!(prefixes.len(), 400, "every root has its own prefix");
     }
 
     // ─── L23: fixture-cdylib resolution ────────────────────────────────
