@@ -781,12 +781,32 @@ fn read_bounded_prefix_with_len(
     op: &'static str,
 ) -> Result<(Vec<u8>, u64), PairingError> {
     use std::io::Read as _;
-    let file = open_regular_nonblocking(path, op)?;
-    let file_len = file.metadata().map_err(|e| io_err(op, path, e))?.len();
+    let mut file = open_regular_nonblocking(path, op)?;
+    #[cfg(test)]
+    rotation_recovery_tests::run_before_bounded_read_hook(path);
     let mut bytes = Vec::new();
-    file.take(max_bytes as u64 + 1)
+    (&file)
+        .take(max_bytes as u64 + 1)
         .read_to_end(&mut bytes)
         .map_err(|e| io_err(op, path, e))?;
+    // Length from the opened handle after the read, so growth that landed
+    // between open and read is counted.
+    let mut file_len = file.metadata().map_err(|e| io_err(op, path, e))?.len();
+    // The file can still grow past the prefix after that stat. Keep reading
+    // until the end, counting bytes without keeping them, so the reported
+    // size covers everything present when the read finished.
+    if bytes.len() > max_bytes {
+        let mut seen = bytes.len() as u64;
+        let mut buf = [0u8; 8192];
+        loop {
+            let n = file.read(&mut buf).map_err(|e| io_err(op, path, e))?;
+            if n == 0 {
+                break;
+            }
+            seen += n as u64;
+        }
+        file_len = file_len.max(seen);
+    }
     Ok((bytes, file_len))
 }
 
@@ -1606,6 +1626,40 @@ mod rotation_recovery_tests {
         let dir = tempfile::tempdir().unwrap();
         let path = dir.path().join("device.key");
         std::fs::write(&path, vec![7u8; 10000]).unwrap();
+        match read_key_file(&path) {
+            Err(PairingError::MachineKeyMalformed { len, .. }) => assert_eq!(len, 10000),
+            other => panic!("oversized key must be MachineKeyMalformed, got {other:?}"),
+        }
+    }
+
+    thread_local! {
+        static BEFORE_BOUNDED_READ: std::cell::RefCell<Option<Box<dyn FnOnce(&Path)>>> =
+            const { std::cell::RefCell::new(None) };
+    }
+
+    pub(super) fn run_before_bounded_read_hook(path: &Path) {
+        let hook = BEFORE_BOUNDED_READ.with(|h| h.borrow_mut().take());
+        if let Some(hook) = hook {
+            hook(path);
+        }
+    }
+
+    #[test]
+    fn r9_oversized_key_error_counts_growth_between_open_and_read() {
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("device.key");
+        std::fs::write(&path, vec![7u8; 32]).unwrap();
+        let grow = path.clone();
+        BEFORE_BOUNDED_READ.with(|h| {
+            *h.borrow_mut() = Some(Box::new(move |_| {
+                use std::io::Write as _;
+                let mut f = std::fs::OpenOptions::new()
+                    .append(true)
+                    .open(&grow)
+                    .unwrap();
+                f.write_all(&vec![7u8; 9968]).unwrap();
+            }));
+        });
         match read_key_file(&path) {
             Err(PairingError::MachineKeyMalformed { len, .. }) => assert_eq!(len, 10000),
             other => panic!("oversized key must be MachineKeyMalformed, got {other:?}"),

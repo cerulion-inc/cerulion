@@ -528,7 +528,22 @@ fn key_location(path: &Path) -> Option<PathBuf> {
 /// ancestors resolved. When the process config dir cannot be resolved, no
 /// path is known to be this process's key, so the answer is false.
 fn is_process_machine_key(path: &Path) -> bool {
-    let Ok(process) = cerulion_pairing::identity::IdentityLayout::resolve() else {
+    is_process_machine_key_in(
+        path,
+        cerulion_pairing::identity::IdentityLayout::resolve()
+            .ok()
+            .as_ref(),
+    )
+}
+
+/// [`is_process_machine_key`] against an already resolved process layout.
+/// `None` means the config dir could not be resolved, and then no path is
+/// this process's key.
+fn is_process_machine_key_in(
+    path: &Path,
+    process: Option<&cerulion_pairing::identity::IdentityLayout>,
+) -> bool {
+    let Some(process) = process else {
         return false;
     };
     let Some(location) = key_location(path) else {
@@ -2699,5 +2714,20 @@ mod tests {
             return;
         }
         assert_eq!(got.unwrap(), [0x44u8; 32]);
+    }
+
+    #[test]
+    fn r9_unresolvable_config_dir_is_never_the_process_machine_key() {
+        let dir = tempfile::tempdir().unwrap();
+        let layout = cerulion_pairing::identity::IdentityLayout::at(dir.path().to_path_buf());
+        assert!(is_process_machine_key_in(
+            &layout.legacy_desk_key_path(),
+            Some(&layout)
+        ));
+        assert!(!is_process_machine_key_in(
+            &layout.legacy_desk_key_path(),
+            None
+        ));
+        assert!(!is_process_machine_key_in(&layout.device_key_path(), None));
     }
 }
