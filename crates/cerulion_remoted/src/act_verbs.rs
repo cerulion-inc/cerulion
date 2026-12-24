@@ -2579,18 +2579,19 @@ mod tests {
         let walker = cerulion_msgio::checked_walker(cerulion_msgio::builtin_schemas()).unwrap();
         let running = AtomicBool::new(true);
 
-        let sub_mgr = Arc::clone(&manager);
-        let sub_topic = topic.clone();
-        let join = std::thread::spawn(move || {
-            std::thread::sleep(Duration::from_millis(80));
-            let _sub = sub_mgr
-                .create_subscriber(&sub_topic)
-                .expect("late subscriber attaches");
-            std::thread::sleep(Duration::from_millis(300));
-        });
-
-        let injectors = SharedInjectorCache::default();
-        let report = publish_on_manager(
+        let injectors = Arc::new(SharedInjectorCache::default());
+        let (published, published_rx) = mpsc::channel();
+        let join = late_subscriber(
+            Arc::clone(&manager),
+            topic.clone(),
+            {
+                let injectors = Arc::clone(&injectors);
+                let topic = topic.clone();
+                move || wait_for_cached_injector(&injectors, &topic)
+            },
+            published_rx,
+        );
+        let result = publish_on_manager(
             &manager,
             &injectors,
             &topic,
@@ -2603,11 +2604,13 @@ mod tests {
             None,
             &running,
             |send| send(),
-        )
-        .expect("publish_on_manager succeeds");
-        join.join().unwrap();
+        );
+        published.send(()).unwrap();
+        let (_, delivered) = join.join().unwrap();
+        let report = result.expect("publish_on_manager succeeds");
         assert_eq!(report.frames, 1);
         assert_eq!(report.subscribers, 1);
+        assert_eq!(delivered.len(), 1, "the late subscriber received the frame");
     }
 
     #[test]

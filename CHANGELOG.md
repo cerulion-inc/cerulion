@@ -19,6 +19,7 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
   - 16 KiB: `rcl_interfaces/LoggerLevel`, `SetLoggerLevelsResult`, `SetParametersResult`; `lifecycle_msgs/TransitionEvent`, `TransitionDescription`, `State`, `Transition`; `bond/Status`; `geometry_msgs/VelocityWithCovarianceStamped`
 - When a publisher or subscription can't be created, ROS now gets the real reason. Most of these messages name the topic, and when slots run out they include the slot limit. On Humble and Jazzy, the C++ exception for a subscription that finds no free slot still says `invalid allocator`; the reason is printed on stderr.
 - A message over its topic's size limit now returns an error that names the topic, type, size and limit, and says how to raise the limit. Before, this was only logged, without the limit.
+- Studio's live viewer shows messages from programs built with Cerulion 2.1.0 as well as 2.2.0. Before, topics from 2.1.0 programs such as sensor_msgs/Imu stayed empty.
 
 ### Changed
 
