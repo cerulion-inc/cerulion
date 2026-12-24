@@ -615,25 +615,25 @@ and `Crate tests (ubuntu-latest)` (`crate-linux-netd`) is the one a merge waits 
 
 On a push to `main`, `changes` looks up this workflow's successful, completed
 `merge_group` run targeting `main` with exactly the push SHA. It reads the jobs
-`of that attempt` with `actions: read`. A job can opt in to reuse through
+of that attempt with `actions: read`. A job can opt in to reuse through
 `needs.changes.outputs.queue_reused`. Every expected matrix leg must have
-+succeeded on its push runner label. Every workflow step must have succeeded
-+except a skipped path-selection marker or a step gated off on the same
-+matrix leg. An overall green run cannot prove that a path-selected job
-+actually ran its tests.
+succeeded on its push runner label. Every workflow step must have succeeded
+except a skipped path-selection marker or a step gated off on the same
+matrix leg. An overall green run cannot prove that a path-selected job
+actually ran its tests.
 
 Jobs with incomplete proof run as usual. A missing or failed queue run, an
-+unavailable API, or an unsupported workflow shape leaves the push with no
-+reuse. Pull requests, merge-queue runs and dispatches never consult the API.
-+Aggregators still run and accept a skipped part on a push only if the same
-+proof names that part. The required context and queue-watchdog part names
-+stay the same. The main badge still reports the workflow result.
+unavailable API, or an unsupported workflow shape leaves the push with no
+reuse. Pull requests, merge-queue runs and dispatches never consult the API.
+Aggregators still run and accept a skipped part on a push only if the same
+proof names that part. The required context and queue-watchdog part names
+stay the same. The main badge still reports the workflow result.
 
 Any job containing a cache save keeps its existing build and save gates,
-+including all legs of a matrix with a writer. The push-only jobs still run.
-+The heaphook allocation comparison also runs on push; it uses the previous
-+main commit there, which the merge-queue event does not supply. Nightly
-+dispatches keep running the full suite.
+including all legs of a matrix with a writer. The push-only jobs still run.
+The heaphook allocation comparison also runs on push; it uses the previous
+main commit there, which the merge-queue event does not supply. Nightly
+dispatches keep running the full suite.
 
 ### Build once per shard (`tools/scripts/ci_built_tests.py`)
 

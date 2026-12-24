@@ -2,10 +2,12 @@
 
 import contextlib
 import io
+import json
 import os
 import re
 import subprocess
 import unittest
+from unittest import mock
 
 import ci_queue_reuse as reuse
 from ci_cache_policy_check import Job, Parser
@@ -104,6 +106,48 @@ class QueueReuseTest(unittest.TestCase):
 
     def test_success_reuses_only_successful_present_jobs(self):
         self.verify((41, ["pair", "single"]), calls=((LIST, "workflow_runs"), (JOBS, "jobs")))
+
+    def read_pages(self, pages):
+        reply = subprocess.CompletedProcess([], 0, stdout=json.dumps(pages))
+        with mock.patch.object(reuse.subprocess, "run", return_value=reply) as run:
+            rows = reuse.read_api(LIST, "workflow_runs")
+        self.assertEqual(run.call_args.args[0], ["gh", "api", "--paginate", "--slurp", LIST])
+        self.assertTrue(run.call_args.kwargs["check"])
+        return rows
+
+    def test_api_reader_joins_every_page(self):
+        pages = [{"total_count": 3, "workflow_runs": [{"id": 1}, {"id": 2}]},
+                 {"total_count": 3, "workflow_runs": [{"id": 3}]}]
+        self.assertEqual(self.read_pages(pages), [{"id": 1}, {"id": 2}, {"id": 3}])
+        self.assertEqual(self.read_pages([{"total_count": 0, "workflow_runs": []}]), [])
+
+    def test_api_reader_refuses_partial_or_duplicate_rows(self):
+        for label, pages in (
+            ("missing row", [{"total_count": 2, "workflow_runs": [{"id": 1}]}]),
+            ("total changed", [{"total_count": 2, "workflow_runs": [{"id": 1}]},
+                               {"total_count": 3, "workflow_runs": [{"id": 2}]}]),
+            ("same row twice", [{"total_count": 2, "workflow_runs": [{"id": 1}, {"id": 1}]}]),
+        ):
+            with self.subTest(label), self.assertRaises(ValueError):
+                self.read_pages(pages)
+
+    def test_unusable_api_reply_leaves_full_push(self):
+        replies = {
+            "command failed": subprocess.CalledProcessError(1, "gh"),
+            "timed out": subprocess.TimeoutExpired("gh", 25),
+            "gh is missing": FileNotFoundError("gh"),
+            "not JSON": [subprocess.CompletedProcess([], 0, stdout="<html>")],
+            "no pages": [subprocess.CompletedProcess([], 0, stdout="[]")],
+            "error object": [subprocess.CompletedProcess([], 0, stdout='[{"message": "Bad credentials"}]')],
+        }
+        for label, reply in replies.items():
+            out, err = io.StringIO(), io.StringIO()
+            with self.subTest(label), mock.patch.object(reuse.subprocess, "run", side_effect=reply) as run, \
+                    contextlib.redirect_stdout(out), contextlib.redirect_stderr(err):
+                reuse.publish_reuse(PUSH, lambda: WORKFLOW, reuse.read_api)
+                run.assert_called_once()
+                self.assertEqual(out.getvalue(), "")
+                self.assertIn("running full CI", err.getvalue())
 
     def test_failed_or_unfinished_queue_run_leaves_full_push(self):
         for status, conclusion in (("completed", "failure"), ("completed", "cancelled"), ("in_progress", None)):
