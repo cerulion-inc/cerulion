@@ -892,6 +892,60 @@ for race_name in rustup rustc cargo; do
     race_expect_rolled_back
     race_expect_unlocked
 done
+# Setup succeeds, but the helper cannot remove its lock or its download
+# directory. It exits nonzero, so it also takes back the links it made. The rm
+# stand-in refuses only that path.
+race_stuck_tools=$work/race-stuck-tools
+mkdir -p "$race_stuck_tools"
+cat > "$race_stuck_tools/rm" <<'EOF'
+#!/bin/sh
+set -eu
+for last do :; done
+case "$last" in
+    "$RACE_PATH"*)
+        : > "$RACE_CASE/fired"
+        printf 'rm: %s: Operation not permitted\n' "$last" >&2
+        exit 1
+        ;;
+esac
+PATH=$RACE_REAL_BIN
+exec rm "$@"
+EOF
+chmod +x "$race_stuck_tools/rm"
+for race_stuck in cargo-lock rustup-lock download; do
+    for race_existing in none cargo; do
+        # With a cargo in place the helper refuses to download rustup.
+        [ "$race_stuck:$race_existing" != download:cargo ] || continue
+        race_case "stuck-$race_stuck-existing-$race_existing" cargo
+        race_path=$race_stuck_tools:$race_rustup_bin
+        race_kept=''
+        case "$race_stuck" in
+            cargo-lock) RACE_PATH=$race_cargo/.cerulion-cargo-setup.lock ;;
+            rustup-lock) RACE_PATH=$race_rustup/.cerulion-rustup-setup.lock ;;
+            download)
+                # The bootstrap installs a rustup of its own, which stays.
+                RACE_PATH=$RACE_CASE/cerulion-rust.
+                race_path=$race_stuck_tools
+                race_kept=rustup
+                ;;
+        esac
+        if [ "$race_existing" = cargo ]; then
+            mkdir -p "$race_cargo/bin"
+            ln -s "$race_rustup_bin/rustup" "$race_cargo/bin/cargo"
+            race_kept=cargo
+        fi
+        TMPDIR=$RACE_CASE race_run "$race_path"
+        race_expect_fired
+        race_expect_status 1
+        grep -Fxq 'Rust/Cargo 1.98.0 is ready.' "$RACE_CASE/log" ||
+            race_fail 'setup did not succeed before its cleanup failed'
+        race_expect_rolled_back "$race_kept"
+        if [ "$race_existing" = cargo ]; then
+            [ "$(readlink "$race_cargo/bin/cargo")" = "$race_rustup_bin/rustup" ] ||
+                race_fail 'the cargo link that was there before was removed'
+        fi
+    done
+done
 [ "$race_failures" -eq 0 ] ||
     { printf 'error: %s proxy ownership checks failed\n' "$race_failures" >&2; exit 1; }
 
