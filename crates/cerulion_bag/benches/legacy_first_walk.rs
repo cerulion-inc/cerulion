@@ -38,30 +38,64 @@ fn descriptor(wire_header_version: u16, recipe: u32, hash: u64, fixed_size: u32)
     d
 }
 
-fn current_frame(hash: u64, seq: u32) -> Vec<u8> {
-    let mut f = Vec::with_capacity(64);
+/// `geometry_msgs/Pose` body: seven little-endian f64 (position, orientation).
+fn pose_body(seq: u32) -> Vec<u8> {
+    let mut b = Vec::with_capacity(56);
+    let k = f64::from(seq);
+    for v in [k, k + 0.5, 0.25, 0.0, 0.0, 0.0, 1.0] {
+        b.extend_from_slice(&v.to_le_bytes());
+    }
+    assert_eq!(b.len(), 56);
+    b
+}
+
+/// `geometry_msgs/PoseStamped` body: the 56-byte pose fixed section, one
+/// offset-table entry for `header`, then the `std_msgs/Header` sub-frame
+/// (stamp, one entry for `frame_id`, the frame id bytes).
+fn pose_stamped_body(seq: u32) -> Vec<u8> {
+    let frame_id = b"map";
+    let mut header = Vec::new();
+    header.extend_from_slice(&(seq as i32).to_le_bytes()); // stamp.sec
+    header.extend_from_slice(&1_000u32.to_le_bytes()); // stamp.nanosec
+    header.extend_from_slice(&16u32.to_le_bytes()); // entry.offset
+    header.extend_from_slice(&(frame_id.len() as u32).to_le_bytes());
+    header.extend_from_slice(frame_id);
+    let mut b = pose_body(seq);
+    b.extend_from_slice(&64u32.to_le_bytes()); // entry.offset = 56 + 8
+    b.extend_from_slice(&(header.len() as u32).to_le_bytes());
+    b.extend_from_slice(&header);
+    b
+}
+
+/// A current (40-byte header) frame carrying `body`. `table` is
+/// `Some(offset)` of the body's offset table, or `None` for a fixed-only body.
+fn current_frame(hash: u64, seq: u32, body: &[u8], table: Option<u32>) -> Vec<u8> {
+    let total = (40 + body.len()) as u32;
+    let mut f = Vec::with_capacity(total as usize);
     f.extend_from_slice(&hash.to_le_bytes());
-    f.extend_from_slice(&64u32.to_le_bytes()); // total_size
-    f.extend_from_slice(&64u32.to_le_bytes()); // offset_table_offset
-    f.extend_from_slice(&0u32.to_le_bytes()); // offset_table_count
-    f.extend_from_slice(&seq.to_le_bytes()); // sequence
+    f.extend_from_slice(&total.to_le_bytes());
+    f.extend_from_slice(&table.unwrap_or(total).to_le_bytes()); // offset_table_offset
+    f.extend_from_slice(&u32::from(table.is_some()).to_le_bytes()); // offset_table_count
+    f.extend_from_slice(&seq.to_le_bytes());
     f.extend_from_slice(&1000u64.to_le_bytes()); // timestamp_ns
     f.extend_from_slice(&0u64.to_le_bytes()); // step_tag
-    f.extend_from_slice(&[seq as u8; 24]); // payload
-    assert_eq!(f.len(), 64);
+    f.extend_from_slice(body);
+    assert_eq!(f.len(), total as usize);
     f
 }
 
-fn v1_frame(hash: u64, seq: u32) -> Vec<u8> {
-    let mut f = Vec::with_capacity(56);
+/// A version 1 (32-byte header) frame carrying `body`.
+fn v1_frame(hash: u64, seq: u32, body: &[u8], table: Option<u32>) -> Vec<u8> {
+    let total = (32 + body.len()) as u32;
+    let mut f = Vec::with_capacity(total as usize);
     f.extend_from_slice(&hash.to_le_bytes());
-    f.extend_from_slice(&56u32.to_le_bytes()); // total_size (32-byte v1 header + 24-byte payload)
-    f.extend_from_slice(&56u32.to_le_bytes()); // offset_table_offset
-    f.extend_from_slice(&0u32.to_le_bytes()); // offset_table_count
-    f.extend_from_slice(&seq.to_le_bytes()); // sequence
+    f.extend_from_slice(&total.to_le_bytes());
+    f.extend_from_slice(&table.map_or(total, |t| t - 8).to_le_bytes()); // offset_table_offset
+    f.extend_from_slice(&u32::from(table.is_some()).to_le_bytes()); // offset_table_count
+    f.extend_from_slice(&seq.to_le_bytes());
     f.extend_from_slice(&1000u64.to_le_bytes()); // timestamp_ns
-    f.extend_from_slice(&[seq as u8; 24]); // payload
-    assert_eq!(f.len(), 56);
+    f.extend_from_slice(body);
+    assert_eq!(f.len(), total as usize);
     f
 }
 
@@ -84,7 +118,7 @@ fn build_bag(
             .add_schema(
                 schema_name,
                 "cerulion",
-                &descriptor(header_version, recipe, hash, 24),
+                &descriptor(header_version, recipe, hash, 56),
             )
             .expect("add schema");
         let channel = w
@@ -147,9 +181,17 @@ fn run_reader(
         count, expected_frames,
         "{case}: walked frame count mismatch"
     );
+    let expected_len = if matches!(
+        case,
+        "kept_hash" | "adversarial_alternating" | "adversarial_cycles"
+    ) {
+        40 + 56 // Pose: header + fixed body
+    } else {
+        40 + 56 + 8 + 8 + 8 + 3 // PoseStamped: header + pose + table + header sub-frame ("map")
+    };
     assert_eq!(
-        first_len, 64,
-        "{case}: served frame must be 64 bytes (upgraded if v1)"
+        first_len, expected_len,
+        "{case}: served frame length (upgraded if v1)"
     );
     if case == "changed_hash" {
         assert_eq!(
@@ -218,7 +260,7 @@ fn parse_arg_str<'a>(args: &'a [String], flag: &str) -> Option<&'a str> {
 fn build_case(name: &str, frames: usize) -> (Vec<u8>, bool, u64) {
     match name {
         "current" => {
-            let f = current_frame(POSE_STAMPED_R4, 0);
+            let f = current_frame(POSE_STAMPED_R4, 0, &pose_stamped_body(0), Some(96));
             (
                 build_bag(
                     "/pose",
@@ -234,7 +276,7 @@ fn build_case(name: &str, frames: usize) -> (Vec<u8>, bool, u64) {
             )
         }
         "changed_hash" => {
-            let f = current_frame(POSE_STAMPED_R3, 0);
+            let f = current_frame(POSE_STAMPED_R3, 0, &pose_stamped_body(0), Some(96));
             (
                 build_bag(
                     "/pose",
@@ -250,7 +292,7 @@ fn build_case(name: &str, frames: usize) -> (Vec<u8>, bool, u64) {
             )
         }
         "kept_hash" => {
-            let f = current_frame(POSE, 0);
+            let f = current_frame(POSE, 0, &pose_body(0), None);
             (
                 build_bag(
                     "/pose_fixed",
@@ -266,7 +308,7 @@ fn build_case(name: &str, frames: usize) -> (Vec<u8>, bool, u64) {
             )
         }
         "v1" => {
-            let f = v1_frame(POSE_STAMPED_R4, 0);
+            let f = v1_frame(POSE_STAMPED_R4, 0, &pose_stamped_body(0), Some(96));
             (
                 build_bag(
                     "/pose",
@@ -282,8 +324,8 @@ fn build_case(name: &str, frames: usize) -> (Vec<u8>, bool, u64) {
             )
         }
         "adversarial_alternating" => {
-            let fa = current_frame(STRAY_A, 0);
-            let fb = current_frame(STRAY_B, 1);
+            let fa = current_frame(STRAY_A, 0, &pose_body(0), None);
+            let fb = current_frame(STRAY_B, 1, &pose_body(1), None);
             (
                 build_bag(
                     "/pose_fixed",
@@ -305,8 +347,8 @@ fn build_case(name: &str, frames: usize) -> (Vec<u8>, bool, u64) {
             )
         }
         "adversarial_cycles" => {
-            let fm = current_frame(STRAY_A, 0);
-            let fh = current_frame(POSE, 1);
+            let fm = current_frame(STRAY_A, 0, &pose_body(0), None);
+            let fh = current_frame(POSE, 1, &pose_body(1), None);
             let expected_misses = (0..frames).filter(|i| i % 3 != 2).count() as u64;
             (
                 build_bag(

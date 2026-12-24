@@ -1167,6 +1167,55 @@ fn concurrent_first_walks_failing_the_build_then_a_retry_count_each_miss_once() 
     });
 }
 
+/// The loud first warning of a failure regime on `topic`, naming the hash
+/// the frame carries and the hash its channel recorded.
+fn loud_line(topic: &str, found: u64, recorded: u64) -> String {
+    format!(
+        "WARN a frame does not carry the schema hash its channel recorded, so it is served \
+         as recorded; later ones on this topic are counted only | topic={topic} error=the frame \
+         carries schema hash 0x{found:016x}, not the recorded 0x{recorded:016x}"
+    )
+}
+
+/// A suppressed repeat inside an open regime.
+fn suppressed_line(topic: &str, found: u64, recorded: u64, suppressed: u64) -> String {
+    format!(
+        "DEBUG a frame does not carry the schema hash its channel recorded | topic={topic} \
+         error=the frame carries schema hash 0x{found:016x}, not the recorded \
+         0x{recorded:016x} suppressed={suppressed}"
+    )
+}
+
+/// A decade re-announcement (running miss total 10, 100, ...).
+fn decade_line(topic: &str, found: u64, recorded: u64, total: u64, suppressed: u64) -> String {
+    format!(
+        "WARN frames on this topic still do not carry the schema hash their channel recorded, \
+         so they are served as recorded | topic={topic} error=the frame carries schema hash \
+         0x{found:016x}, not the recorded 0x{recorded:016x} total_failures={total} \
+         suppressed={suppressed}"
+    )
+}
+
+/// The recovery line that closes a regime which hid `suppressed` repeats.
+fn recovery_line(topic: &str, suppressed: u64) -> String {
+    format!(
+        "INFO frames on this topic carry the schema hash their channel recorded again | \
+         topic={topic} suppressed={suppressed}"
+    )
+}
+
+/// Drop `DEBUG` lines when the build compiles them out (`release_max_level_info`).
+fn visible(lines: Vec<String>) -> Vec<String> {
+    if tracing::level_filters::STATIC_MAX_LEVEL >= tracing::Level::DEBUG {
+        lines
+    } else {
+        lines
+            .into_iter()
+            .filter(|l| !l.starts_with("DEBUG"))
+            .collect()
+    }
+}
+
 /// In-cap (<= 64 notes) and overflow fallback (> 64 notes) paths must produce
 /// identical counter increments, log event sequences, and repeat-limiter state
 /// carried into a later message stream.
@@ -1202,41 +1251,33 @@ fn in_cap_and_overflow_fallback_produce_identical_counters_and_events() {
             (cycles * 2) as u64,
             "{label} changed-hash miss count"
         );
-        let loud = changed_events
-            .iter()
-            .filter(|l| l.starts_with("WARN") && !l.contains("still do not carry"))
-            .count();
-        let decades = changed_events
-            .iter()
-            .filter(|l| l.contains("still do not carry"))
-            .count();
-        let recovered = changed_events
-            .iter()
-            .filter(|l| l.starts_with("INFO"))
-            .count();
-        let suppressed = changed_events
-            .iter()
-            .filter(|l| l.starts_with("DEBUG"))
-            .count();
-        assert_eq!(loud, cycles, "{label} changed-hash loud warnings");
-        assert_eq!(decades, 1, "{label} changed-hash decade 10 re-announcement");
+        // Hand-computed oracle: each (miss A, miss B, hit) cycle opens a
+        // regime with a loud warning naming A, suppresses the B miss, and
+        // closes with a recovery line. The 10th miss (cycle 4, the B miss)
+        // is the decade re-announcement, so that regime hid nothing and
+        // closes without a recovery line.
+        let oracle = |topic: &str, recorded: u64| {
+            let mut want = Vec::new();
+            for c in 0..cycles {
+                let second = 2 * c as u64 + 2;
+                want.push(loud_line(topic, STRAY_A, recorded));
+                if second == 10 {
+                    want.push(decade_line(topic, STRAY_B, recorded, second, 0));
+                } else {
+                    want.push(suppressed_line(topic, STRAY_B, recorded, 1));
+                    want.push(recovery_line(topic, 1));
+                }
+            }
+            visible(want)
+        };
         assert_eq!(
-            recovered,
-            cycles - 1,
-            "{label} changed-hash recovery lines (decade 10 regime has 0 suppressed)"
-        );
-        let expected_suppressed =
-            if tracing::level_filters::STATIC_MAX_LEVEL >= tracing::Level::DEBUG {
-                cycles - 1
-            } else {
-                0
-            };
-        assert_eq!(
-            suppressed, expected_suppressed,
-            "{label} changed-hash suppressed debug lines"
+            changed_events,
+            oracle("/pose", POSE_STAMPED_R3),
+            "{label} changed-hash event sequence"
         );
 
-        // Single-channel kept-hash bag must match changed-hash event counts identically.
+        // Single-channel kept-hash bag must emit the same sequence, with its
+        // own topic and recorded hash.
         let r_kept = BagReader::from_bytes(bag(&[kept_spec(kept_frames)]));
         r_kept.install_hash_remap(table()).unwrap();
         let kept_events = hash_check_events(captured_events(|| {
@@ -1248,9 +1289,9 @@ fn in_cap_and_overflow_fallback_produce_identical_counters_and_events() {
             "{label} kept-hash miss count matches changed-hash"
         );
         assert_eq!(
-            kept_events.len(),
-            changed_events.len(),
-            "{label} kept-hash event count matches changed-hash"
+            kept_events,
+            oracle("/pose_fixed", POSE),
+            "{label} kept-hash event sequence"
         );
     }
 }
@@ -1285,14 +1326,30 @@ fn cap_boundary_64_and_65_misses_match_events_and_carry_limiter_state() {
 
     let events_64 = build_and_walk(64);
     let events_65 = build_and_walk(65);
-    if tracing::level_filters::STATIC_MAX_LEVEL >= tracing::Level::DEBUG {
-        assert_eq!(events_64.len(), 64);
-        assert_eq!(events_65.len(), 65);
-    } else {
-        // Under release_max_level_info, only the loud head + decade 10 WARN emit.
-        assert_eq!(events_64.len(), 2);
-        assert_eq!(events_65.len(), 2);
-    }
+    // Hand-computed oracle: one loud warning naming the first stray hash A,
+    // then suppressed repeats whose count grows by one per miss, except the
+    // 10th miss (hash B, since index 9 is odd), which is the decade
+    // re-announcement and reports the 8 repeats suppressed before it.
+    let oracle = |n: u64| {
+        let mut want = vec![loud_line("/pose_fixed", STRAY_A, POSE)];
+        let mut suppressed = 0;
+        for k in 2..=n {
+            let hash = if (k - 1).is_multiple_of(2) {
+                STRAY_A
+            } else {
+                STRAY_B
+            };
+            if k == 10 {
+                want.push(decade_line("/pose_fixed", hash, POSE, k, suppressed));
+            } else {
+                suppressed += 1;
+                want.push(suppressed_line("/pose_fixed", hash, POSE, suppressed));
+            }
+        }
+        visible(want)
+    };
+    assert_eq!(events_64, oracle(64), "64 misses (in-cap) event sequence");
+    assert_eq!(events_65, oracle(65), "65 misses (overflow) event sequence");
     assert_eq!(
         &events_65[..events_64.len()],
         &events_64[..],
