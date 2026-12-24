@@ -24,8 +24,8 @@ use std::collections::{BTreeMap, BTreeSet};
 use std::path::{Path, PathBuf};
 
 use cerulion_core::codegen::{
-    parse_rosmsg, resolve_fixed_nested, FieldType, FrameValue, FrameWalker, MessageSchema,
-    WalkError,
+    parse_rosmsg, resolve_fixed_nested, DefaultLiteral, FieldType, FrameValue, FrameWalker,
+    MessageSchema, ScalarLiteral, WalkError,
 };
 use cerulion_core::wire::WireHeader;
 use cerulion_core::{SchemaDoc, SchemaEncoding};
@@ -403,7 +403,9 @@ impl VizWalker {
     }
 
     /// Whether `qualified_name` and every transitive nested dependency are
-    /// unshadowed built-in ROS 2 schemas.
+    /// built-in ROS 2 schemas that no store file or robot-served doc redefines.
+    /// An unchanged copy of a built-in (comments and spacing aside) does not
+    /// redefine it.
     pub fn has_builtin_only_closure(&self, qualified_name: &str) -> bool {
         self.builtin_only_closure.contains(qualified_name)
     }
@@ -814,12 +816,11 @@ fn collect_schemas_with_store_and_docs(
     docs: &[SchemaDoc],
 ) -> (Vec<MessageSchema>, BTreeSet<String>) {
     let mut schemas: Vec<MessageSchema> = builtin_schemas();
-    let mut overridden = BTreeSet::new();
+    let builtin_count = schemas.len();
     let mut store_count = 0usize;
     for dir in msg_dirs {
         for schema in read_store_schemas(dir) {
             store_count += 1;
-            overridden.insert(schema.qualified_name());
             schemas.push(schema);
         }
     }
@@ -842,7 +843,6 @@ fn collect_schemas_with_store_and_docs(
                 match parse_rosmsg(&doc.text, ty, pkg) {
                     Ok(schema) => {
                         doc_count += 1;
-                        overridden.insert(schema.qualified_name());
                         schemas.push(schema);
                     }
                     Err(e) => tracing::warn!(
@@ -866,7 +866,95 @@ fn collect_schemas_with_store_and_docs(
              — custom remote types are decodable"
         );
     }
+    let (builtins, added) = schemas.split_at(builtin_count);
+    let overridden = redefined_builtins(builtins, added, &schemas);
     (schemas, overridden)
+}
+
+/// The built-in names that an entry of `added` (a store file or a robot-served
+/// doc) actually redefines: its parsed definition differs from the built-in of
+/// the same name ([`same_parsed_definition`]). An unchanged copy of a built-in
+/// leaves it unshadowed, and an entry that names no built-in changes nothing
+/// here. Nested references bind over `all`, the walker's whole schema set.
+fn redefined_builtins(
+    builtins: &[MessageSchema],
+    added: &[MessageSchema],
+    all: &[MessageSchema],
+) -> BTreeSet<String> {
+    let index = BareBindIndex::from_schemas(all);
+    let by_name: BTreeMap<String, &MessageSchema> =
+        builtins.iter().map(|s| (s.qualified_name(), s)).collect();
+    let mut out = BTreeSet::new();
+    for schema in added {
+        let qname = schema.qualified_name();
+        match by_name.get(&qname) {
+            Some(builtin) if same_parsed_definition(builtin, schema, &index) => {}
+            Some(_) => {
+                out.insert(qname);
+            }
+            // A built-in whose embedded text did not parse has nothing to compare
+            // against, so the entry counts as a redefinition.
+            None if is_builtin_schema_name(&qname) => {
+                out.insert(qname);
+            }
+            None => {}
+        }
+    }
+    out
+}
+
+/// Whether `a` and `b` are the same parsed definition of one type. Compared:
+/// field names and canonical field types in declaration order (nested
+/// references bound as resolution binds them, so a bare `Header` equals
+/// `std_msgs/Header`; array shapes and fixed string sizes are part of the
+/// type), each field's bounds and default, and the constants in declaration
+/// order. Comments and descriptions are ignored. Bounds, defaults and constants
+/// leave the wire layout alone, but a definition that changes them is still a
+/// different definition, so it counts as one.
+fn same_parsed_definition(a: &MessageSchema, b: &MessageSchema, index: &BareBindIndex) -> bool {
+    if canonical_schema_signature(a, index) != canonical_schema_signature(b, index) {
+        return false;
+    }
+    let fields_match = a.fields.iter().zip(&b.fields).all(|(fa, fb)| {
+        fa.bounds == fb.bounds
+            && match (&fa.default_literal, &fb.default_literal) {
+                (None, None) => true,
+                (Some(da), Some(db)) => default_literals_equal(da, db),
+                _ => false,
+            }
+    });
+    let (a_pkg, b_pkg) = (a.package.as_deref(), b.package.as_deref());
+    fields_match
+        && a.constants.len() == b.constants.len()
+        && a.constants.iter().zip(&b.constants).all(|(ca, cb)| {
+            ca.name == cb.name
+                && canonical_field_type(&ca.field_type, a_pkg, index)
+                    == canonical_field_type(&cb.field_type, b_pkg, index)
+                && scalar_literals_equal(&ca.value, &cb.value)
+        })
+}
+
+/// [`DefaultLiteral`] equality with floats compared by bit pattern.
+fn default_literals_equal(a: &DefaultLiteral, b: &DefaultLiteral) -> bool {
+    match (a, b) {
+        (DefaultLiteral::Scalar(x), DefaultLiteral::Scalar(y)) => scalar_literals_equal(x, y),
+        (DefaultLiteral::Array(xs), DefaultLiteral::Array(ys)) => {
+            xs.len() == ys.len() && xs.iter().zip(ys).all(|(x, y)| scalar_literals_equal(x, y))
+        }
+        _ => false,
+    }
+}
+
+/// [`ScalarLiteral`] equality with floats compared by bit pattern, so a NaN
+/// equals itself and `-0.0` differs from `0.0`.
+fn scalar_literals_equal(a: &ScalarLiteral, b: &ScalarLiteral) -> bool {
+    match (a, b) {
+        (ScalarLiteral::Bool(x), ScalarLiteral::Bool(y)) => x == y,
+        (ScalarLiteral::Int(x), ScalarLiteral::Int(y)) => x == y,
+        (ScalarLiteral::Float(x), ScalarLiteral::Float(y)) => x.to_bits() == y.to_bits(),
+        (ScalarLiteral::Str(x), ScalarLiteral::Str(y)) => x == y,
+        _ => false,
+    }
 }
 
 /// [`walker_with_store`] PLUS robot-served schema-closure docs (the remote
@@ -1143,6 +1231,147 @@ mod tests {
                 "{q:?} is not a resolvable `pkg/Type`"
             );
         }
+    }
+
+    /// A probe definition with a constant of each kind, fixed and dynamic arrays,
+    /// a bound, scalar and array defaults and a nested built-in.
+    const PROBE: &str = "uint8 KIND=1\nfloat64 SCALE=1.5\nint32[3] ids [1, 2, 3]\nfloat64 x -0.0\n\
+                         string<=8 label\nfloat64[] rest\nstd_msgs/Header header\n";
+
+    /// Parse `text` as `acme/Probe`, the shape a store file or served doc takes.
+    fn probe(text: &str) -> MessageSchema {
+        parse_rosmsg(text, "Probe", Some("acme")).expect("test .msg parses")
+    }
+
+    /// Each parsed part of a definition decides `same_parsed_definition` on its
+    /// own, while comments, spacing and a bare `Header` do not.
+    #[test]
+    fn same_parsed_definition_compares_each_parsed_part() {
+        let base = probe(PROBE);
+        let builtins = builtin_schemas();
+        let index = BareBindIndex::from_schemas(builtins.iter().chain(std::iter::once(&base)));
+        let same = |text: &str| same_parsed_definition(&base, &probe(text), &index);
+        assert!(same(PROBE), "a definition equals itself");
+        assert!(
+            same(
+                "# leading comment\nuint8 KIND=1  # kind\n\nfloat64 SCALE=1.5\n  int32[3] ids \
+                 [1, 2, 3]\nfloat64 x -0.0\nstring<=8 label\nfloat64[] rest\nHeader header # bare\n"
+            ),
+            "comments, spacing and a bare Header are not differences"
+        );
+        for (what, from, to) in [
+            ("a constant value", "KIND=1", "KIND=2"),
+            ("a constant type", "uint8 KIND=1", "uint16 KIND=1"),
+            ("a constant name", "KIND=1", "SORT=1"),
+            ("a float constant", "SCALE=1.5", "SCALE=1.25"),
+            ("a removed constant", "uint8 KIND=1\n", ""),
+            (
+                "a fixed array length",
+                "int32[3] ids [1, 2, 3]",
+                "int32[4] ids [1, 2, 3, 4]",
+            ),
+            ("a fixed array made dynamic", "int32[3] ids", "int32[] ids"),
+            ("an array default", "[1, 2, 3]", "[1, 2, 4]"),
+            (
+                "a removed array default",
+                "int32[3] ids [1, 2, 3]",
+                "int32[3] ids",
+            ),
+            (
+                "the sign of a zero default",
+                "float64 x -0.0",
+                "float64 x 0.0",
+            ),
+            ("a removed scalar default", "float64 x -0.0", "float64 x"),
+            ("a string bound", "string<=8", "string<=9"),
+            ("a removed string bound", "string<=8 label", "string label"),
+            ("an array bound", "float64[] rest", "float64[<=4] rest"),
+            ("an element type", "float64[] rest", "float32[] rest"),
+            (
+                "a field order",
+                "string<=8 label\nfloat64[] rest\n",
+                "float64[] rest\nstring<=8 label\n",
+            ),
+            (
+                "a nested target",
+                "std_msgs/Header header",
+                "acme/Header header",
+            ),
+        ] {
+            let changed = PROBE.replacen(from, to, 1);
+            assert_ne!(changed, PROBE, "{what}: the edit applies");
+            assert!(!same(&changed), "{what} is a different definition");
+        }
+    }
+
+    /// Only an added entry that names a built-in and differs from it counts; a
+    /// built-in name with no parsed built-in to compare against counts too.
+    #[test]
+    fn redefined_builtins_counts_only_differing_builtin_entries() {
+        let builtins = builtin_schemas();
+        let header = builtins
+            .iter()
+            .find(|s| s.qualified_name() == "std_msgs/Header")
+            .expect("std_msgs/Header is built in")
+            .clone();
+        let changed = parse_rosmsg(
+            "builtin_interfaces/Time stamp\nstring frame\n",
+            "Header",
+            Some("std_msgs"),
+        )
+        .expect("changed Header parses");
+        let widget = probe("int32 id\n");
+        let header_only = BTreeSet::from(["std_msgs/Header".to_string()]);
+        let all = |added: &[MessageSchema]| -> Vec<MessageSchema> {
+            builtins.iter().chain(added).cloned().collect()
+        };
+
+        let added = vec![header.clone(), widget.clone()];
+        assert!(
+            redefined_builtins(&builtins, &added, &all(&added)).is_empty(),
+            "an unchanged copy and a custom type redefine nothing"
+        );
+        let added = vec![header.clone(), changed, header.clone()];
+        assert_eq!(
+            redefined_builtins(&builtins, &added, &all(&added)),
+            header_only,
+            "one differing copy among unchanged ones counts"
+        );
+        let added = vec![header, widget];
+        assert_eq!(
+            redefined_builtins(&[], &added, &all(&added)),
+            header_only,
+            "a built-in name with no parsed built-in counts; a custom name does not"
+        );
+    }
+
+    /// Literal equality compares floats by bit pattern and never across kinds.
+    #[test]
+    fn literal_equality_compares_floats_by_bits() {
+        let float = ScalarLiteral::Float;
+        assert!(scalar_literals_equal(&float(f64::NAN), &float(f64::NAN)));
+        assert!(!scalar_literals_equal(&float(-0.0), &float(0.0)));
+        assert!(!scalar_literals_equal(&ScalarLiteral::Int(1), &float(1.0)));
+        assert!(!scalar_literals_equal(
+            &ScalarLiteral::Bool(true),
+            &ScalarLiteral::Bool(false)
+        ));
+        assert!(!scalar_literals_equal(
+            &ScalarLiteral::Str("a".to_string()),
+            &ScalarLiteral::Str("b".to_string())
+        ));
+        assert!(default_literals_equal(
+            &DefaultLiteral::Array(vec![float(f64::NAN)]),
+            &DefaultLiteral::Array(vec![float(f64::NAN)])
+        ));
+        assert!(!default_literals_equal(
+            &DefaultLiteral::Array(vec![ScalarLiteral::Int(1)]),
+            &DefaultLiteral::Scalar(ScalarLiteral::Int(1))
+        ));
+        assert!(!default_literals_equal(
+            &DefaultLiteral::Array(vec![ScalarLiteral::Int(1)]),
+            &DefaultLiteral::Array(vec![ScalarLiteral::Int(1), ScalarLiteral::Int(1)])
+        ));
     }
 
     /// Write `<store_dir>/<pkg>/msg/<Type>.msg` = `text` — a fake `.msg` store.

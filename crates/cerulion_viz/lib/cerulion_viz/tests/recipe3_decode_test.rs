@@ -34,6 +34,10 @@ use native_ros2_messages::std_msgs::{
 };
 use native_ros2_messages::tf2_msgs::{TFMessage, TFMessageSnapshot};
 
+/// `sensor_msgs/Imu` hash recorded from a real Cerulion 2.1.0 (recipe 3)
+/// publisher, written as a literal rather than computed by the code under test.
+const RECORDED_IMU_RECIPE_3: u64 = 0xA993_49E4_F040_BA93;
+
 fn frame_with_hash<M: ShmMessage>(hash: u64, fill: impl FnOnce(&mut M::Writer<'_>)) -> Vec<u8> {
     let cap = MaxPayloadCapacity::try_new(64 * 1024).expect("cap");
     let mut payload = vec![0u8; 64 * 1024];
@@ -561,7 +565,7 @@ fn supported_schema_hash_recipes_decodes_recorded_210_and_220_hashes_and_refuses
     // Recorded directly from real Cerulion 2.1.0 (recipe 3) and 2.2.0 (recipe 4)
     // publishers for `sensor_msgs/Imu`, written as numeric literals, not computed
     // by the code under test.
-    const IMU_HASH_2_1_0_RECIPE_3: u64 = 0xA993_49E4_F040_BA93;
+    const IMU_HASH_2_1_0_RECIPE_3: u64 = RECORDED_IMU_RECIPE_3;
     const IMU_HASH_2_2_0_RECIPE_4: u64 = 0x9601_8018_53CD_9E4A;
     const UNLISTED_RECIPE_HASH: u64 = 0x1111_2222_3333_4444;
 
@@ -761,4 +765,243 @@ fn bare_header_and_qualified_std_msgs_header_do_not_conflict() {
         None,
         "non-conflicting bare/qualified Header spellings must not be excluded"
     );
+}
+
+/// The exact `.msg` text the built-in `pkg/ty` compiled against.
+fn builtin_msg_text(pkg: &str, ty: &str) -> &'static str {
+    native_ros2_messages::BUILTIN_MSGS
+        .iter()
+        .find(|(p, t, _)| *p == pkg && *t == ty)
+        .map(|(_, _, text)| *text)
+        .unwrap_or_else(|| panic!("{pkg}/{ty} is a vendored built-in"))
+}
+
+/// Write `<store>/<pkg>/msg/<ty>.msg` holding `text`, a workspace `.msg` store.
+fn write_store_msg(store: &std::path::Path, pkg: &str, ty: &str, text: &str) {
+    let dir = store.join(pkg).join("msg");
+    std::fs::create_dir_all(&dir).expect("create store msg dir");
+    std::fs::write(dir.join(format!("{ty}.msg")), text).expect("write store .msg");
+}
+
+/// Decode a recipe-3 Imu frame stamped with the recorded 2.1.0 hash through
+/// `walker` and check every value written into it.
+fn assert_recorded_recipe3_imu_decodes(walker: &VizWalker, why: &str) {
+    let snap = ImuSnapshot {
+        header: header_bytes(21, "imu_store"),
+        orientation: QuaternionSnapshot {
+            x: 0.0,
+            y: 0.0,
+            z: 0.0,
+            w: 1.0,
+        },
+        linear_acceleration: Vector3Snapshot {
+            x: 0.5,
+            y: -1.5,
+            z: 9.75,
+        },
+        ..Default::default()
+    };
+    let frame = frame_with_hash::<Imu>(RECORDED_IMU_RECIPE_3, |w| {
+        w.write_from_snapshot(&snap).unwrap()
+    });
+    let fv = walker
+        .walk_by_hash(&frame)
+        .unwrap_or_else(|e| panic!("{why}: the recorded recipe-3 Imu must decode: {e:?}"));
+    let hdr = as_nested(field(&fv, "header"));
+    assert_eq!(as_str(field(hdr, "frame_id")), "imu_store", "{why}");
+    assert_eq!(
+        as_i32(field(as_nested(field(hdr, "stamp")), "sec")),
+        21,
+        "{why}"
+    );
+    let lin = as_nested(field(&fv, "linear_acceleration"));
+    assert_eq!(as_f64(field(lin, "x")), 0.5, "{why}");
+    assert_eq!(as_f64(field(lin, "y")), -1.5, "{why}");
+    assert_eq!(as_f64(field(lin, "z")), 9.75, "{why}");
+    let ori = as_nested(field(&fv, "orientation"));
+    assert_eq!(as_f64(field(ori, "w")), 1.0, "{why}");
+}
+
+/// A workspace store holding an UNCHANGED copy of a built-in (the exact
+/// `std_msgs/Header` text the built-ins compiled against) does not shadow it:
+/// `sensor_msgs/Imu` keeps its built-in-only closure, so a recipe-3 Imu from a
+/// robot without a schema service stays admissible. A store Header that adds a
+/// field, or an unchanged Header over a changed `builtin_interfaces/Time`, still
+/// takes Imu out of the closure.
+#[test]
+fn unchanged_store_copy_of_a_builtin_keeps_the_builtin_only_closure() {
+    let header_text = builtin_msg_text("std_msgs", "Header");
+
+    let copy = tempfile::tempdir().expect("store dir");
+    write_store_msg(copy.path(), "std_msgs", "Header", header_text);
+    // A custom store type beside it changes nothing about the built-ins.
+    write_store_msg(copy.path(), "acme", "Widget", "int32 id\nfloat64 value\n");
+    let dirs = vec![copy.path().to_path_buf()];
+    let walker = VizWalker::with_store(&dirs);
+    assert!(walker.knows("acme/Widget"), "the store was read");
+    assert!(
+        walker.has_builtin_only_closure("std_msgs/Header"),
+        "an unchanged store copy of std_msgs/Header must not count as an override"
+    );
+    assert!(
+        walker.has_builtin_only_closure("sensor_msgs/Imu"),
+        "Imu nests only unchanged built-ins, so it keeps its built-in-only closure"
+    );
+    assert_eq!(
+        walker.recipe3_hash_for("sensor_msgs/Imu"),
+        Some(RECORDED_IMU_RECIPE_3),
+        "the unchanged copy keeps Imu's recorded recipe-3 hash"
+    );
+    assert_recorded_recipe3_imu_decodes(&walker, "unchanged store Header");
+    // Determinism: a second build over the same store answers the same.
+    let again = VizWalker::with_store(&dirs);
+    for name in ["std_msgs/Header", "sensor_msgs/Imu", "acme/Widget"] {
+        assert_eq!(
+            again.has_builtin_only_closure(name),
+            walker.has_builtin_only_closure(name),
+            "{name}: two builds over one store must agree"
+        );
+    }
+
+    // A store Header with an extra field IS an override.
+    let extra = tempfile::tempdir().expect("store dir");
+    write_store_msg(
+        extra.path(),
+        "std_msgs",
+        "Header",
+        "builtin_interfaces/Time stamp\nstring frame_id\nuint32 extra_seq\n",
+    );
+    let changed = VizWalker::with_store(&[extra.path().to_path_buf()]);
+    assert!(
+        !changed.has_builtin_only_closure("std_msgs/Header"),
+        "a store Header with an extra field shadows the built-in"
+    );
+    assert!(
+        !changed.has_builtin_only_closure("sensor_msgs/Imu"),
+        "Imu nests the shadowed Header, so it leaves the built-in-only closure"
+    );
+    assert!(
+        changed.has_builtin_only_closure("geometry_msgs/Vector3"),
+        "a type that does not nest the changed Header keeps its closure"
+    );
+
+    // An unchanged Header over a changed nested Time still leaves the closure.
+    let nested = tempfile::tempdir().expect("store dir");
+    write_store_msg(nested.path(), "std_msgs", "Header", header_text);
+    write_store_msg(
+        nested.path(),
+        "builtin_interfaces",
+        "Time",
+        "int32 sec\nuint32 nanosec\nuint32 extra\n",
+    );
+    let via_time = VizWalker::with_store(&[nested.path().to_path_buf()]);
+    assert!(!via_time.has_builtin_only_closure("builtin_interfaces/Time"));
+    assert!(
+        !via_time.has_builtin_only_closure("std_msgs/Header"),
+        "an unchanged Header nests the changed Time"
+    );
+    assert!(
+        !via_time.has_builtin_only_closure("sensor_msgs/Imu"),
+        "Imu nests the changed Time through Header"
+    );
+}
+
+/// The comparison is over PARSED definitions, not text: a store Header that
+/// differs from the built-in only in comments, blank lines and spacing is
+/// unchanged, and so is a store Imu that spells its header field as a bare
+/// `Header` (which binds to `std_msgs/Header`).
+#[test]
+fn store_copy_differing_only_in_comments_spacing_or_bare_header_is_unchanged() {
+    let commented = tempfile::tempdir().expect("store dir");
+    write_store_msg(
+        commented.path(),
+        "std_msgs",
+        "Header",
+        "# A reworded comment block.\n#\n\n   builtin_interfaces/Time    stamp   # when it was \
+         taken\n\n\nstring  frame_id # which frame\n\n",
+    );
+    let walker = VizWalker::with_store(&[commented.path().to_path_buf()]);
+    assert!(
+        walker.has_builtin_only_closure("std_msgs/Header"),
+        "a comment and spacing only store Header must not count as an override"
+    );
+    assert!(
+        walker.has_builtin_only_closure("sensor_msgs/Imu"),
+        "Imu keeps its closure over a comment and spacing only store Header"
+    );
+    assert_recorded_recipe3_imu_decodes(&walker, "comment and spacing only store Header");
+
+    let imu_text = builtin_msg_text("sensor_msgs", "Imu");
+    let bare_imu = imu_text.replacen("std_msgs/Header header", "Header header", 1);
+    assert_ne!(bare_imu, imu_text, "the built-in Imu names std_msgs/Header");
+    let bare = tempfile::tempdir().expect("store dir");
+    write_store_msg(bare.path(), "sensor_msgs", "Imu", &bare_imu);
+    let walker = VizWalker::with_store(&[bare.path().to_path_buf()]);
+    assert!(
+        walker.has_builtin_only_closure("sensor_msgs/Imu"),
+        "a store Imu whose bare Header binds to std_msgs/Header must not count as an override"
+    );
+    assert_recorded_recipe3_imu_decodes(&walker, "store Imu with a bare Header");
+}
+
+/// Robot-served docs follow the store rule: a served `std_msgs/Header` equal to
+/// the built-in does not shadow it; one that differs does, including a change
+/// that keeps the wire layout but changes the parsed definition (a renamed field,
+/// a bound, a default or a constant).
+#[test]
+fn served_builtin_doc_counts_as_an_override_only_when_its_definition_differs() {
+    let header_doc = |text: &str| SchemaDoc {
+        qualified: "std_msgs/Header".to_string(),
+        encoding: SchemaEncoding::Msg,
+        text: text.to_string(),
+        deps: vec!["builtin_interfaces/Time".to_string()],
+    };
+    let same =
+        VizWalker::with_store_and_docs(&[], &[header_doc(builtin_msg_text("std_msgs", "Header"))]);
+    assert!(
+        same.has_builtin_only_closure("std_msgs/Header"),
+        "a served Header equal to the built-in must not count as an override"
+    );
+    assert!(
+        same.has_builtin_only_closure("sensor_msgs/Imu"),
+        "Imu keeps its closure over a served Header equal to the built-in"
+    );
+    assert_recorded_recipe3_imu_decodes(&same, "served unchanged Header");
+
+    for (what, text) in [
+        (
+            "an extra field",
+            "builtin_interfaces/Time stamp\nstring frame_id\nuint32 extra_seq\n",
+        ),
+        (
+            "a renamed field",
+            "builtin_interfaces/Time stamp\nstring frame\n",
+        ),
+        (
+            "a bounded string",
+            "builtin_interfaces/Time stamp\nstring<=64 frame_id\n",
+        ),
+        (
+            "a field default",
+            "builtin_interfaces/Time stamp\nstring frame_id \"map\"\n",
+        ),
+        (
+            "an added constant",
+            "uint8 KIND=1\nbuiltin_interfaces/Time stamp\nstring frame_id\n",
+        ),
+    ] {
+        let w = VizWalker::with_store_and_docs(&[], &[header_doc(text)]);
+        assert!(
+            !w.has_builtin_only_closure("std_msgs/Header"),
+            "{what}: a served Header that differs shadows the built-in"
+        );
+        assert!(
+            !w.has_builtin_only_closure("sensor_msgs/Imu"),
+            "{what}: Imu nests the shadowed Header"
+        );
+        assert!(
+            w.has_builtin_only_closure("geometry_msgs/Vector3"),
+            "{what}: a type that does not nest Header keeps its closure"
+        );
+    }
 }
