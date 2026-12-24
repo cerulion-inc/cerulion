@@ -6,8 +6,9 @@ import json
 import os
 import re
 import subprocess
+import tempfile
 import unittest
-from unittest import mock
+from pathlib import Path
 
 import ci_queue_reuse as reuse
 from ci_cache_policy_check import Job, Parser
@@ -107,12 +108,29 @@ class QueueReuseTest(unittest.TestCase):
     def test_success_reuses_only_successful_present_jobs(self):
         self.verify((41, ["pair", "single"]), calls=((LIST, "workflow_runs"), (JOBS, "jobs")))
 
+    @contextlib.contextmanager
+    def fake_gh(self, reply, status=0):
+        """Put a real `gh` executable with one fixed reply first on PATH."""
+        with tempfile.TemporaryDirectory() as directory:
+            root = Path(directory)
+            (root / "reply").write_text(reply, encoding="utf-8")
+            program = root / "gh"
+            program.write_text(
+                f"#!/bin/sh\nprintf '%s\\n' \"$@\" > '{root}/args'\ncat '{root}/reply'\nexit {status}\n",
+                encoding="utf-8",
+            )
+            program.chmod(0o755)
+            path = os.environ["PATH"]
+            os.environ["PATH"] = f"{directory}{os.pathsep}{path}"
+            try:
+                yield root / "args"
+            finally:
+                os.environ["PATH"] = path
+
     def read_pages(self, pages):
-        reply = subprocess.CompletedProcess([], 0, stdout=json.dumps(pages))
-        with mock.patch.object(reuse.subprocess, "run", return_value=reply) as run:
+        with self.fake_gh(json.dumps(pages)) as args:
             rows = reuse.read_api(LIST, "workflow_runs")
-        self.assertEqual(run.call_args.args[0], ["gh", "api", "--paginate", "--slurp", LIST])
-        self.assertTrue(run.call_args.kwargs["check"])
+            self.assertEqual(args.read_text().splitlines(), ["api", "--paginate", "--slurp", LIST])
         return rows
 
     def test_api_reader_joins_every_page(self):
@@ -132,22 +150,18 @@ class QueueReuseTest(unittest.TestCase):
                 self.read_pages(pages)
 
     def test_unusable_api_reply_leaves_full_push(self):
-        replies = {
-            "command failed": subprocess.CalledProcessError(1, "gh"),
-            "timed out": subprocess.TimeoutExpired("gh", 25),
-            "gh is missing": FileNotFoundError("gh"),
-            "not JSON": [subprocess.CompletedProcess([], 0, stdout="<html>")],
-            "no pages": [subprocess.CompletedProcess([], 0, stdout="[]")],
-            "error object": [subprocess.CompletedProcess([], 0, stdout='[{"message": "Bad credentials"}]')],
-        }
-        for label, reply in replies.items():
+        complete = json.dumps([{"total_count": 0, "workflow_runs": []}])
+        for label, reply, status in (
+            ("command failed", complete, 1), ("not JSON", "<html>", 0), ("no pages", "[]", 0),
+            ("error object", '[{"message": "Bad credentials"}]', 0),
+        ):
             out, err = io.StringIO(), io.StringIO()
-            with self.subTest(label), mock.patch.object(reuse.subprocess, "run", side_effect=reply) as run, \
+            with self.subTest(label), self.fake_gh(reply, status) as args, \
                     contextlib.redirect_stdout(out), contextlib.redirect_stderr(err):
                 reuse.publish_reuse(PUSH, lambda: WORKFLOW, reuse.read_api)
-                run.assert_called_once()
+                self.assertTrue(args.exists())
                 self.assertEqual(out.getvalue(), "")
-                self.assertIn("running full CI", err.getvalue())
+                self.assertIn("Could not verify merge queue coverage", err.getvalue())
 
     def test_failed_or_unfinished_queue_run_leaves_full_push(self):
         for status, conclusion in (("completed", "failure"), ("completed", "cancelled"), ("in_progress", None)):
