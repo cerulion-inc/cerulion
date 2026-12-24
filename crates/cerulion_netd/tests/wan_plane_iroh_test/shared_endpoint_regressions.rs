@@ -435,13 +435,29 @@ fn dropping_the_server_bounds_a_release_waiting_on_a_dead_robot() {
     drop(service);
     let stopped = started.elapsed();
     let released = release.join().unwrap();
+    // The drop joins the server's worker, so the release has its answer by the
+    // time the drop returns; timing through the join holds the release itself
+    // to the bound, not only the drop.
+    let released_in = started.elapsed();
     eprintln!(
-        "release_dead_robot: drop_service_ms={} released={released:?}",
-        stopped.as_millis()
+        "release_dead_robot: drop_service_ms={} released_in_ms={} released={released:?}",
+        stopped.as_millis(),
+        released_in.as_millis()
     );
     assert!(
         stopped < DROP_BOUND,
         "dropping the server took {stopped:?}, over the {DROP_BOUND:?} bound"
+    );
+    assert!(
+        released_in < DROP_BOUND,
+        "the release finished {released_in:?} after the drop began, over the {DROP_BOUND:?} bound"
+    );
+    // The drop shuts the control socket before the worker answers, so the
+    // release reads no answer and reports the mirror as kept.
+    assert_eq!(
+        released,
+        MirrorRelease::Lingering,
+        "the release reported {released:?}"
     );
     drop(remote);
     let _closed = rt.block_on(async { tokio::time::timeout(STEP, endpoint.close()).await });

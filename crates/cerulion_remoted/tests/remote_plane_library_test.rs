@@ -850,7 +850,12 @@ async fn frozen_peer() -> (WanRobot, oneshot::Receiver<()>, FrozenPeer) {
             };
             let _ = bound_tx.send(robot);
             let accepted = cerulion_link::accept_one(&endpoint).await;
-            let _ = accepted_tx.send(());
+            // Signal only an accepted connection: otherwise the sender drops
+            // unsent and the demand's wait fails instead of taking a failed
+            // accept for a frozen peer.
+            if matches!(accepted, Ok(Some(_))) {
+                let _ = accepted_tx.send(());
+            }
             let _thawed = frozen.recv();
             drop(accepted);
         });
@@ -907,6 +912,14 @@ async fn joined(
 /// close's 3 s allowance (whose own bound `host.rs` pins). Without the cancel
 /// the stop waits out the 15 s dial timeout before it starts to close.
 const STOP_BOUND: Duration = Duration::from_secs(6);
+
+/// The endpoint close's allowance, which the serve drives the close for.
+const CLOSE_ALLOWANCE: Duration = Duration::from_secs(3);
+
+/// Within this bound a daemon whose close outlives its allowance returns from
+/// the serve: the allowance, then the outbound control shutdown and
+/// scheduling. The measured serve returns about 10 ms past the allowance.
+const SERVE_BOUND: Duration = Duration::from_secs(6);
 
 /// The daemon stops promptly while an outbound demand waits on a peer that
 /// died without closing: the stop cancels the demand.
@@ -1176,17 +1189,23 @@ fn a_daemon_that_drops_its_runtime_after_the_serve_still_closes_its_connections(
     let started = Instant::now();
     let _ = stop.send(());
     daemon
-        .block_on(serving)
+        .block_on(async { tokio::time::timeout(SERVE_BOUND, serving).await })
+        .expect("the serve returned within its bound")
         .expect("serve task joins")
         .expect("serve returns Ok");
-    let served_ms = started.elapsed().as_millis();
+    let served = started.elapsed();
+    let served_ms = served.as_millis();
     drop(daemon);
     let reason = closed
         .recv_timeout(STEP)
         .expect("the desk observes the end of its connection");
-    let finished_in_time = served_ms < 3_000;
+    let finished_in_time = served < CLOSE_ALLOWANCE;
     eprintln!(
         "daemon_runtime_drop_close: served_ms={served_ms} close_finished_in_time={finished_in_time} reason={reason:?}"
+    );
+    assert!(
+        served < CLOSE_ALLOWANCE,
+        "the serve took {served:?} to return, not within the {CLOSE_ALLOWANCE:?} close allowance"
     );
     assert!(
         matches!(reason, cerulion_link::ConnectionError::ApplicationClosed(_)),
@@ -1303,17 +1322,23 @@ fn a_daemon_whose_close_outlives_its_allowance_still_closes_a_live_connection() 
     let started = Instant::now();
     let _ = stop.send(());
     daemon
-        .block_on(serving)
+        .block_on(async { tokio::time::timeout(SERVE_BOUND, serving).await })
+        .expect("the serve returned within its bound")
         .expect("serve task joins")
         .expect("serve returns Ok");
-    let served_ms = started.elapsed().as_millis();
+    let served = started.elapsed();
+    let served_ms = served.as_millis();
     drop(daemon);
     let reason = closed
         .recv_timeout(STEP)
         .expect("the desk observes the end of its connection");
     eprintln!(
         "daemon_close_outlives_allowance: served_ms={served_ms} close_finished_in_time={} reason={reason:?}",
-        served_ms < 3_000
+        served < CLOSE_ALLOWANCE
+    );
+    assert!(
+        served < SERVE_BOUND,
+        "the serve took {served:?} to return, over the {SERVE_BOUND:?} bound"
     );
     assert!(
         matches!(reason, cerulion_link::ConnectionError::ApplicationClosed(_)),
