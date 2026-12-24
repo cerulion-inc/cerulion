@@ -697,8 +697,6 @@ mod tests {
         })
         .await
         .unwrap();
-        let singleton = Arc::downgrade(running.guard.as_ref().unwrap());
-
         let workspace_lock = WorkspaceLock::acquire(&root).unwrap();
         let (started_tx, started_rx) = mpsc::channel();
         let (finished_tx, finished_rx) = mpsc::channel();
@@ -732,9 +730,28 @@ mod tests {
             .await
             .unwrap();
 
+        let accept = running.accept_handle.as_ref().unwrap().abort_handle();
+        let connection = {
+            let registry = running.connection_tasks.lock().unwrap();
+            let [connection] = registry.tasks.as_slice() else {
+                panic!("fixture must have exactly one connection task");
+            };
+            connection.abort_handle()
+        };
         drop(running);
+        // Cancellation runs asynchronously. With both tasks gone and the
+        // workspace still locked, only the blocked mutation can own the guard.
+        tokio::time::timeout(Duration::from_secs(5), async {
+            while !accept.is_finished() || !connection.is_finished() {
+                tokio::task::yield_now().await;
+            }
+        })
+        .await
+        .expect("daemon tasks did not finish cancelling");
         assert_eq!(
-            hygiene::acquire_socket(socket.clone()).unwrap_err().kind(),
+            hygiene::acquire_socket(socket.clone())
+                .expect_err("blocking mutation must still hold the singleton")
+                .kind(),
             io::ErrorKind::AddrInUse
         );
 
@@ -742,15 +759,6 @@ mod tests {
         tokio::task::spawn_blocking(move || finished_rx.recv().unwrap())
             .await
             .unwrap();
-        // The blocking worker has released its guard. The accept and connection
-        // tasks also hold guards until Tokio finishes cancelling them.
-        tokio::time::timeout(Duration::from_secs(5), async {
-            while singleton.strong_count() != 0 {
-                tokio::task::yield_now().await;
-            }
-        })
-        .await
-        .expect("aborted daemon tasks did not release the singleton");
         let node = node_cmd::node_info(&root.join("nodes"), "camera").unwrap();
         assert!(node.outputs.iter().any(|port| port.name == "image"));
         let (_listener, _replacement_guard) = hygiene::acquire_socket(socket).unwrap();
