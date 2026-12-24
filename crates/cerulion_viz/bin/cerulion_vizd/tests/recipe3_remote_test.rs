@@ -2206,3 +2206,158 @@ fn withheld_recipe3_frames_still_count_as_arrivals_and_keep_the_topic_live() {
     drop(client);
     daemon.shutdown();
 }
+
+/// A withheld tap whose custom type is still unknown keeps those frames out of
+/// `sample` even after a later `schemas` request makes them decode only
+/// through recipe 3.
+#[test]
+fn withheld_frames_of_a_type_unknown_at_drain_stay_unsampled_after_schemas_load() {
+    let dir = unique_dir("r3_withheld_unknown");
+    let known = VizWalker::with_store_and_docs(&[], &track_docs(false));
+    let track_r3 = known.recipe3_hash_for("my_msgs/Track").unwrap();
+    let track_r4 = known.schema_hash_for("my_msgs/Track").unwrap();
+    let viewer = VizWalker::with_store_and_docs(&[], &[]);
+    assert!(
+        viewer.recipe3_hash_for("my_msgs/Track").is_none(),
+        "the viewer must not know my_msgs/Track yet"
+    );
+    let plane = mirror_plane(Some(track_r3), false);
+    let manager = network_manager("r3_withheld_unknown");
+    let slice = MaxSliceLen::try_new(16 * 1024).unwrap();
+    let mut publisher = manager.create_publisher("/m/track", slice, 8).expect("pub");
+    assert!(manager
+        .register_mirror_provenance("/m/track", "bot210")
+        .expect("register mirror provenance"));
+    let (sock, mut daemon) =
+        spawn_daemon(&dir.0, "viz1", Arc::clone(&manager), viewer, plane.clone());
+    daemon.fail_next_provenance_gathers_for_test(1_000_000);
+    let mut client = Client::connect(&sock);
+
+    let a = client.request(json!({"id": 1, "method": "attach", "topic": "/m/track"}));
+    assert_eq!(a["ok"], json!(true), "attach: {a}");
+    // Arm the ring before the frames drain.
+    let _ = client.request(json!({"id": 2, "method": "sample", "topic": "/m/track", "n": 30}));
+    publish_seq(&mut publisher, &track_frame(track_r3, 7, 1.5, 1));
+    publish_seq(&mut publisher, &track_frame(track_r3, 8, 1.5, 2));
+    wait_for_status_frames(&mut client, "/m/track", 2, "unknown-type frames");
+
+    let docs: Vec<Value> = track_docs(false)
+        .iter()
+        .map(|d| {
+            json!({"qualified": d.qualified, "encoding": "msg", "text": d.text, "deps": d.deps})
+        })
+        .collect();
+    let s = client.request(json!({"id": 3, "method": "schemas", "docs": docs}));
+    assert_eq!(s["ok"], json!(true), "schemas: {s}");
+
+    let resp = client.request(json!({"id": 4, "method": "sample", "topic": "/m/track", "n": 30}));
+    let rows = resp["rows"].as_array().cloned().unwrap_or_default();
+    for row in &rows {
+        assert!(
+            row["fields"].is_null(),
+            "a withheld frame of a type unknown at drain decoded after schemas loaded: {resp}"
+        );
+    }
+    assert!(
+        !rows
+            .iter()
+            .any(|r| matches!(r["seq"].as_u64(), Some(1) | Some(2))),
+        "withheld frames of a type unknown at drain were sampled after schemas loaded: {resp}"
+    );
+
+    // Recipe-4 frames of the now-known type still decode on the same tap.
+    let r4 = publish_and_wait(
+        &mut publisher,
+        &mut client,
+        "/m/track",
+        &track_frame(track_r4, 9, 2.5, 3),
+        3,
+    );
+    assert_eq!(r4["fields"]["id"], json!(9), "recipe-4 row: {r4}");
+    drop(client);
+    daemon.shutdown();
+}
+
+/// Spin (bounded by BOUND) until the frame-drain loop has run `passes` more
+/// passes. No sleep: the loop iterations are counted.
+fn spin_poll_passes(daemon: &RunningDaemon, passes: u64) {
+    let start = daemon.poll_loop_iterations();
+    let deadline = Instant::now() + BOUND;
+    while daemon.poll_loop_iterations() < start + passes {
+        assert!(
+            Instant::now() < deadline,
+            "poll loop did not advance {passes} passes"
+        );
+        std::hint::spin_loop();
+    }
+}
+
+/// While a walker swap is retained because the worker queue is full, the poll
+/// loop must not drain taps: a freed queue slot could otherwise take this
+/// pass's frames ahead of the swap, and they would render against the old
+/// schema set.
+#[test]
+fn frames_are_not_drained_while_a_walker_swap_is_deferred() {
+    let dir = unique_dir("r3_swap_deferred");
+    let viewer = VizWalker::with_store_and_docs(&[], &track_docs(false));
+    let track_r4 = viewer.schema_hash_for("my_msgs/Track").unwrap();
+    let manager = network_manager("r3_swap_deferred");
+    let slice = MaxSliceLen::try_new(16 * 1024).unwrap();
+    let mut publisher = manager.create_publisher("/s/track", slice, 8).expect("pub");
+    let (sock, mut daemon) = spawn_daemon(
+        &dir.0,
+        "viz1",
+        Arc::clone(&manager),
+        viewer,
+        mirror_plane(None, false),
+    );
+    let mut client = Client::connect(&sock);
+    let a = client.request(json!({"id": 1, "method": "attach", "topic": "/s/track"}));
+    assert_eq!(a["ok"], json!(true), "attach: {a}");
+
+    let park = daemon.park_worker_for_test();
+    let mut filled = 0;
+    while daemon.try_enqueue_worker_noop_for_test() {
+        filled += 1;
+        assert!(filled < 10_000, "worker queue never reported full");
+    }
+    assert!(filled > 0, "worker queue took no filler");
+
+    // A new definition queues a walker swap for the worker; the full queue
+    // makes the poll loop retain it.
+    let s = client.request(json!({
+        "id": 2,
+        "method": "schemas",
+        "docs": [
+            {"qualified": "other_msgs/Note", "encoding": "msg", "text": "int32 n\n", "deps": []},
+            {"qualified": "my_msgs/Info", "encoding": "msg", "text": "string tag\nfloat64 x\n", "deps": []},
+            {"qualified": "my_msgs/Track", "encoding": "msg", "text": "my_msgs/Info info\nint32 id\n", "deps": ["my_msgs/Info"]},
+        ],
+    }));
+    assert_eq!(s["ok"], json!(true), "schemas: {s}");
+    spin_poll_passes(&daemon, 5);
+
+    let before = daemon.poll_loop_frames_drained();
+    for seq in 1..=3u32 {
+        publish_seq(&mut publisher, &track_frame(track_r4, 7, 1.5, seq));
+    }
+    spin_poll_passes(&daemon, 20);
+    let drained_while_deferred = daemon.poll_loop_frames_drained() - before;
+    assert_eq!(
+        drained_while_deferred, 0,
+        "frames were drained while a walker swap was deferred behind a full worker queue"
+    );
+
+    // Once the worker drains, the swap lands first and the held frames follow.
+    drop(park);
+    let row = publish_and_wait(
+        &mut publisher,
+        &mut client,
+        "/s/track",
+        &track_frame(track_r4, 8, 1.5, 4),
+        4,
+    );
+    assert_eq!(row["fields"]["id"], json!(8), "row after release: {row}");
+    drop(client);
+    daemon.shutdown();
+}

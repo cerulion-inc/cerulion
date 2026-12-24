@@ -2107,7 +2107,7 @@ impl Ctx {
                 .min(SAMPLE_MAX_ROWS),
         };
         let now = Instant::now();
-        let samples = {
+        let (mut samples, recipe3_unverified) = {
             let mut st = self.state.lock().unwrap_or_else(|e| e.into_inner());
             if !st.taps.contains(&topic) {
                 return Response::error(
@@ -2131,9 +2131,23 @@ impl Ctx {
                     Some(topic),
                 );
             }
-            st.samples.latest(&topic, n)
+            let unverified = st
+                .stats
+                .get(&topic)
+                .is_some_and(|stat| stat.recipe3_unverified);
+            (st.samples.latest(&topic, n), unverified)
         };
         let walker = self.walker_snapshot();
+        // The withholding rule is applied again when samples are read: a frame
+        // whose type was still unknown when it was drained is kept out of the
+        // rows once a later schema load makes it decode only through recipe 3.
+        if recipe3_unverified {
+            samples.retain(|s| {
+                s.body
+                    .as_deref()
+                    .is_some_and(|frame| decodes_via_recipe4(&walker, frame))
+            });
+        }
         Response::Sample(SampleResponse {
             id,
             ok: true,
@@ -8226,18 +8240,17 @@ enum LocalRecipe3Check {
     Refuse(String),
 }
 
-/// Whether wire hash `hash` is unknown to recipe 4 but names a type through
-/// recipe 3 (current or excluded by a conflict).
-fn hash_decodes_only_via_recipe3(walker: &VizWalker, hash: u64) -> bool {
-    walker.frame_walker().schema_name_for_hash(hash).is_none()
-        && (walker.recipe3_table().name_for_hash(hash).is_some()
-            || walker.excluded_recipe3_name_for_hash(hash).is_some())
-}
-
-/// Whether `frame` can only be decoded through recipe 3.
-fn decodes_only_via_recipe3(walker: &VizWalker, frame: &[u8]) -> bool {
-    WireHeader::read_from_buf(frame)
-        .is_some_and(|header| hash_decodes_only_via_recipe3(walker, header.schema_hash))
+/// Whether `frame` decodes through recipe 4, the hash 2.2.0 and later stamp.
+/// A withheld tap passes only these frames: a frame that decodes only through
+/// recipe 3 is withheld, and so is a frame whose hash no known definition
+/// matches, because a later schema load can make that hash recipe 3.
+fn decodes_via_recipe4(walker: &VizWalker, frame: &[u8]) -> bool {
+    WireHeader::read_from_buf(frame).is_some_and(|header| {
+        walker
+            .frame_walker()
+            .schema_name_for_hash(header.schema_hash)
+            .is_some()
+    })
 }
 
 /// Warn at most once per local topic when a drained frame from a same-computer
@@ -10144,6 +10157,20 @@ impl RunningDaemon {
         self.worker_control.close();
     }
 
+    /// Test seam: park the render worker until the guard drops, so a test can
+    /// fill its bounded queue deterministically.
+    #[cfg(any(test, feature = "test-helpers"))]
+    pub fn park_worker_for_test(&self) -> cerulion_viz::worker::BlockGuard {
+        self.worker_control.park_worker_for_test()
+    }
+
+    /// Test seam: queue one message the render worker discards. False when the
+    /// worker queue is full.
+    #[cfg(any(test, feature = "test-helpers"))]
+    pub fn try_enqueue_worker_noop_for_test(&self) -> bool {
+        self.worker_control.try_enqueue_noop_for_test()
+    }
+
     /// How many controllers are subscribed to catalog-change events.
     pub fn event_subscriber_count(&self) -> usize {
         self.events.subscriber_count()
@@ -11012,8 +11039,10 @@ fn poll_loop(
         // retried next poll (loud-once debug on sustained retry), never dropped —
         // so the swap lands the moment the queue drains.
         let pending_swap = ctx.seed.lock().unwrap().pending_worker_swap.take();
+        let mut swap_deferred = false;
         if let Some(new_walker) = pending_swap {
             if let Some(retained) = worker.try_swap_viz_walker(new_walker) {
+                swap_deferred = true;
                 // Queue full (viewer wedged) — retain for the next iteration. Do
                 // NOT clobber a NEWER swap another attach queued meanwhile
                 // (`get_or_insert` keeps the newer, monotone-superset walker).
@@ -11047,11 +11076,17 @@ fn poll_loop(
         // scope as the drain (it is already held) and used strictly OUTSIDE it.
         // A wait taken under `ctx.state` would stall every control verb for its
         // whole duration — the very problem this chunk removes, re-created.
-        let wake_sources: Vec<Arc<cerulion_core::wake::WakeSource>>;
+        let mut wake_sources: Vec<Arc<cerulion_core::wake::WakeSource>> = Vec::new();
         // The topics this pass drained, for the demoter to
         // settle the PREVIOUS wait's fires against.
         let mut drained_topics: Vec<String> = Vec::new();
-        let drained_any = {
+        // A retained swap is still owed to the worker, and the worker may free a
+        // queue slot at any moment. Draining now could enqueue this pass's frames
+        // ahead of that swap, so they would render against the old schema set
+        // (after a recipe-3 definition conflict, the old layout). Leave the frames
+        // in their taps and the detached keys untaken until the swap is queued;
+        // the next pass sends the swap first, then drains.
+        let drained_any = !swap_deferred && {
             let mut st = ctx.state.lock().unwrap();
             let polled = st.taps.poll_detailed(POLL_MAX);
             // Same lock scope as the drain: a tap detached before this pass drained
@@ -11146,7 +11181,7 @@ fn poll_loop(
                 // frames this tap may decode: withheld frames are never sampled,
                 // resolved or rendered.
                 if stat.recipe3_unverified {
-                    p.frames.retain(|f| !decodes_only_via_recipe3(&walker, f));
+                    p.frames.retain(|f| decodes_via_recipe4(&walker, f));
                 }
                 // Feed this topic's ring, if a controller is sampling it. Before
                 // the frames move into the render batch below; with no ring this

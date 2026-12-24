@@ -300,6 +300,35 @@ impl VizControl {
     pub fn close(&self) {
         *self.tx.lock().unwrap() = None;
     }
+
+    /// Test-only: park the worker until the returned guard drops, so a test can
+    /// fill the bounded queue deterministically. Returns once the worker confirms
+    /// it is parked. Blocking sends, so a full queue delays but never drops it.
+    #[cfg(any(test, feature = "test-helpers"))]
+    pub fn park_worker_for_test(&self) -> BlockGuard {
+        let tx = self.tx.lock().unwrap().clone().expect("worker alive");
+        let (reached_tx, reached_rx) = sync_channel::<()>(1);
+        let (release_tx, release_rx) = sync_channel::<()>(0);
+        tx.send(VizMsg::Block {
+            reached: reached_tx,
+            release: release_rx,
+        })
+        .expect("send block");
+        reached_rx.recv().expect("worker parks");
+        BlockGuard {
+            release: Some(release_tx),
+        }
+    }
+
+    /// Test-only: queue one message the worker discards, to fill its queue.
+    /// Returns false when the queue is full.
+    #[cfg(any(test, feature = "test-helpers"))]
+    pub fn try_enqueue_noop_for_test(&self) -> bool {
+        let Some(tx) = self.tx.lock().unwrap().clone() else {
+            return false;
+        };
+        tx.try_send(VizMsg::NoopForTest).is_ok()
+    }
 }
 
 /// One poll tick's worth of viz work: the raw wire frames drained from each
@@ -370,7 +399,9 @@ enum VizMsg {
     /// `release`) so a unit test can deterministically fill the bounded queue
     /// and pin the drop accounting — faithfully reproducing "the worker is
     /// stuck in `rec.log` and not draining", without a real wedged sink.
-    #[cfg(test)]
+    #[cfg(any(test, feature = "test-helpers"))]
+    NoopForTest,
+    #[cfg(any(test, feature = "test-helpers"))]
     Block {
         reached: SyncSender<()>,
         release: Receiver<()>,
@@ -981,12 +1012,12 @@ impl VizLogWorker {
 
 /// RAII guard that keeps the worker parked (test-only); dropping it releases the
 /// worker via a rendezvous send.
-#[cfg(test)]
-struct BlockGuard {
+#[cfg(any(test, feature = "test-helpers"))]
+pub struct BlockGuard {
     release: Option<SyncSender<()>>,
 }
 
-#[cfg(test)]
+#[cfg(any(test, feature = "test-helpers"))]
 impl Drop for BlockGuard {
     fn drop(&mut self) {
         if let Some(release) = self.release.take() {
@@ -1366,13 +1397,15 @@ fn handle_message(
             // drop the swap).
             unreachable!("SwapWalker is handled in run() before handle_message");
         }
-        #[cfg(test)]
+        #[cfg(any(test, feature = "test-helpers"))]
         Some(VizMsg::Block { reached, release }) => {
             // Confirm the worker is parked, then block until released — the
             // deterministic "worker not draining" stand-in for a wedged sink.
             let _ = reached.send(());
             let _ = release.recv();
         }
+        #[cfg(any(test, feature = "test-helpers"))]
+        Some(VizMsg::NoopForTest) => {}
         #[cfg(test)]
         Some(VizMsg::PanicForTest) => panic!("injected render-path panic (test)"),
         None => {
