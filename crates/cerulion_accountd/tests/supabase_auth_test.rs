@@ -341,6 +341,17 @@ fn the_empty_key_hmac_matches_the_published_vector() {
     );
 }
 
+#[test]
+fn the_empty_key_hmac_includes_the_message() {
+    // Expected tag computed independently with Python's hmac and hashlib.
+    let tag = hmac_sha256_empty_key(b"nonempty message");
+    let hex: String = tag.iter().map(|byte| format!("{byte:02x}")).collect();
+    assert_eq!(
+        hex,
+        "718e25c5cc5352e48819ce3c9fcc7ce856cbcd224f4b314b29eb18af97b74fbb"
+    );
+}
+
 async fn spawn(
     config: ServiceConfig,
     clock: Clock,
@@ -931,6 +942,71 @@ async fn jwks_without_alg_infers_es256_and_oct_keys_are_rejected() {
         .await
         .expect("exchange");
     assert_eq!(response.status(), reqwest::StatusCode::UNAUTHORIZED);
+}
+
+fn rs256_fixture() -> (String, Value) {
+    // The fixture contains only public verification material and a signed
+    // token for the test issuer. No private key is needed by the tests.
+    let fixture: Value = serde_json::from_str(include_str!("fixtures/supabase_rs256.json"))
+        .expect("valid RS256 fixture JSON");
+    let component = |name: &str| fixture[name].as_str().expect("RS256 encoded component");
+    (
+        format!(
+            "{}.{}.{}",
+            component("encoded_header"),
+            component("encoded_claims"),
+            component("signature")
+        ),
+        fixture["jwk"].clone(),
+    )
+}
+
+fn verifier_with_jwks(keys: JwkSet) -> SupabaseVerifier {
+    SupabaseVerifier::new(
+        config(None).supabase.expect("configured Supabase"),
+        Arc::new(StaticJwksSource(keys)),
+    )
+}
+
+fn single_jwk(key: Value) -> JwkSet {
+    serde_json::from_value(serde_json::json!({ "keys": [key] })).expect("valid JWK set")
+}
+
+#[tokio::test]
+async fn rs256_requires_valid_key_material_of_the_matching_family() {
+    let (jwt, rsa_key) = rs256_fixture();
+    let valid = verifier_with_jwks(single_jwk(rsa_key.clone()));
+    let claims = valid
+        .verify(&jwt, 100 * SEC_NS)
+        .await
+        .expect("valid RS256 token");
+    assert_eq!(claims.sub, "rsa-fixture-sub");
+
+    let mut malformed = rsa_key;
+    malformed["n"] = Value::String("invalid modulus".to_owned());
+    assert!(matches!(
+        verifier_with_jwks(single_jwk(malformed))
+            .verify(&jwt, 100 * SEC_NS)
+            .await,
+        Err(cerulion_accountd::AccountdError::Unauthorized(_))
+    ));
+    // Same key ID as the RSA token, but this fixture is an EC key.
+    assert!(matches!(
+        verifier_with_jwks(jwks()).verify(&jwt, 100 * SEC_NS).await,
+        Err(cerulion_accountd::AccountdError::Unauthorized(_))
+    ));
+}
+
+#[tokio::test]
+async fn rs256_expiry_allows_sixty_seconds_but_not_sixty_one() {
+    let (jwt, rsa_key) = rs256_fixture();
+    let verifier = verifier_with_jwks(single_jwk(rsa_key));
+    // The signed fixture expires at 200 seconds.
+    assert!(verifier.verify(&jwt, 260 * SEC_NS).await.is_ok());
+    assert!(matches!(
+        verifier.verify(&jwt, 261 * SEC_NS).await,
+        Err(cerulion_accountd::AccountdError::Unauthorized(_))
+    ));
 }
 
 #[tokio::test]
