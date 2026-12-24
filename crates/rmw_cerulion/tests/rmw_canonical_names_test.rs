@@ -33,8 +33,8 @@
 //! Every test is `#[traced_test]` (the loud-refusal pins read the log), so
 //! this is its OWN binary — the macro takes the process-global subscriber
 //! slot, the same reason the other traced rmw files are separate — and
-//! `#[serial]` (the rmw runtime singleton over the process-global iceoryx2
-//! root; the gateway arm opens a SECOND manager on that same root). Every
+//! `#[serial]`. Every test body runs in a child process on an iceoryx2 root of
+//! its own (the gateway arm opens a SECOND manager on that same root). Every
 //! test DESTROYS ITS NODE before returning: the graph-guard registry holds
 //! raw pointers that `runtime::notify_graph_change` dereferences on every
 //! later graph mutation, so a leaked node is a use-after-free in the next
@@ -51,11 +51,14 @@ use std::sync::atomic::{AtomicU64, Ordering};
 use std::time::Duration;
 use tracing_test::traced_test;
 
+use cerulion_core::testing::IsolatedRoot;
 use cerulion_core::transport::gateway::{GatewayEgressPolicy, GatewayPlan, GatewayRuntime};
 use cerulion_core::transport::network::NetworkConfig;
 use cerulion_core::transport::service::derive_client_guid;
 use cerulion_core::transport::{TransportConfig, TransportManager};
 use cerulion_core::wire::MaxSliceLen;
+use iceoryx2::prelude::NodeBuilder;
+use iceoryx2::service::ipc_threadsafe::Service as CerService;
 use rmw_cerulion::ffi::{self, RMW_RET_INVALID_ARGUMENT, RMW_RET_OK};
 use rmw_cerulion::runtime::{PublisherData, ServiceData};
 use rmw_cerulion::*;
@@ -228,6 +231,52 @@ fn unique_suffix() -> u64 {
     nanos ^ UNIQUE.fetch_add(1, Ordering::Relaxed)
 }
 
+/// Run `test` in a child process whose DEFAULT iceoryx2 root is private to it.
+/// Returns `true` in the parent, once the child passed, and `false` in the
+/// child, which goes on to run the body.
+///
+/// On the machine-wide root a gateway also drains the registrations of every
+/// other Cerulion process, and two processes that start in the same microsecond
+/// mint the same topic names. A process per test also makes each body the first
+/// user of the rmw singleton, in whatever order libtest runs them.
+fn ran_in_own_process(test: &str) -> bool {
+    const CHILD: &str = "CERULION_CANONICAL_NAMES_CHILD";
+    if std::env::var_os(CHILD).is_some() {
+        return false;
+    }
+    let root = IsolatedRoot::mint("rmwcn");
+    let config_dir = std::path::Path::new(&root.root).join("config");
+    std::fs::create_dir(&config_dir).expect("config directory");
+    std::fs::write(
+        config_dir.join("iceoryx2.toml"),
+        format!(
+            "[global]\nroot-path = \"{}\"\nprefix = \"{}\"\n",
+            root.root, root.prefix
+        ),
+    )
+    .expect("write the iceoryx2 config");
+    let output = std::process::Command::new(std::env::current_exe().expect("current_exe"))
+        .args(["--exact", test, "--test-threads=1"])
+        .current_dir(&root.root)
+        .env(CHILD, "1")
+        .output()
+        .expect("run the child test");
+    // The child's rmw singleton outlives its last test, so its shared memory is
+    // reclaimed here: no later process will ever sweep this root.
+    NodeBuilder::new()
+        .config(&root.config())
+        .create::<CerService>()
+        .expect("sweeper node")
+        .try_cleanup_dead_nodes();
+    let stdout = String::from_utf8_lossy(&output.stdout);
+    assert!(
+        output.status.success() && stdout.contains("1 passed"),
+        "{test}: {stdout}\n{}",
+        String::from_utf8_lossy(&output.stderr)
+    );
+    true
+}
+
 unsafe fn setup_node(name: &str) -> (*mut ffi::rmw_node_t, Box<ffi::rmw_init_options_t>) {
     let mut options: Box<ffi::rmw_init_options_t> = Box::new(std::mem::zeroed());
     let allocator: ffi::rcutils_allocator_t = std::mem::zeroed();
@@ -342,8 +391,9 @@ fn transport_has_no_service(topic: &str) -> bool {
         .is_err()
 }
 
-/// A GATEWAY on the process-global DEFAULT iceoryx2 root — the root the rmw
-/// singleton lives on — with an AllowAll, empty-announce plan: the runtime
+/// A GATEWAY on the child process's DEFAULT iceoryx2 root (see
+/// [`ran_in_own_process`]), the root the rmw
+/// singleton lives on, with an AllowAll, empty-announce plan: the runtime
 /// registrations arrive over the control channel, never the boot plan. A
 /// second manager on the same root models the separate gateway PROCESS a
 /// robot runs (crib `cerulion_core/tests/reg_channel_iox2_test.rs`).
@@ -407,6 +457,11 @@ fn settle_until(
 #[traced_test]
 #[serial]
 fn a_ros_topic_is_the_cerulion_canonical_name_and_a_native_subscriber_reads_it() {
+    if ran_in_own_process(
+        "a_ros_topic_is_the_cerulion_canonical_name_and_a_native_subscriber_reads_it",
+    ) {
+        return;
+    }
     let scoped_child = std::env::var_os("CERULION_SCOPE_CHILD").is_some();
     if !scoped_child {
         for profile in ["off", "declared"] {
@@ -590,6 +645,9 @@ fn a_ros_topic_is_the_cerulion_canonical_name_and_a_native_subscriber_reads_it()
 #[traced_test]
 #[serial]
 fn a_relative_ros_name_is_refused_loudly_and_never_prefixed() {
+    if ran_in_own_process("a_relative_ros_name_is_refused_loudly_and_never_prefixed") {
+        return;
+    }
     unsafe {
         let suffix = unique_suffix();
         let ts = point_ts(&format!("Rel{suffix}"));
@@ -713,6 +771,9 @@ fn a_relative_ros_name_is_refused_loudly_and_never_prefixed() {
 #[traced_test]
 #[serial]
 fn a_ros_service_name_is_the_cerulion_service_name_verbatim() {
+    if ran_in_own_process("a_ros_service_name_is_the_cerulion_service_name_verbatim") {
+        return;
+    }
     unsafe {
         let suffix = unique_suffix();
         let type_name = format!("Add{suffix}");
@@ -806,6 +867,9 @@ fn a_ros_service_name_is_the_cerulion_service_name_verbatim() {
 #[traced_test]
 #[serial]
 fn an_rmw_publisher_registers_its_topic_for_egress_with_its_schema_hash() {
+    if ran_in_own_process("an_rmw_publisher_registers_its_topic_for_egress_with_its_schema_hash") {
+        return;
+    }
     unsafe {
         let suffix = unique_suffix();
         let pod_ts = point_ts(&format!("Eg{suffix}"));
@@ -920,6 +984,11 @@ fn an_rmw_publisher_registers_its_topic_for_egress_with_its_schema_hash() {
 #[traced_test]
 #[serial]
 fn a_subscription_registers_nothing_and_a_destroyed_publishers_registration_outlives_it() {
+    if ran_in_own_process(
+        "a_subscription_registers_nothing_and_a_destroyed_publishers_registration_outlives_it",
+    ) {
+        return;
+    }
     unsafe {
         let suffix = unique_suffix();
         let ts = point_ts(&format!("Sub{suffix}"));
@@ -1006,6 +1075,9 @@ fn a_subscription_registers_nothing_and_a_destroyed_publishers_registration_outl
 #[traced_test]
 #[serial]
 fn a_failure_after_transport_creation_leaves_no_phantom_egress_record() {
+    if ran_in_own_process("a_failure_after_transport_creation_leaves_no_phantom_egress_record") {
+        return;
+    }
     unsafe {
         let suffix = unique_suffix();
         let ts = point_ts(&format!("Ph{suffix}"));
@@ -1075,9 +1147,9 @@ fn a_failure_after_transport_creation_leaves_no_phantom_egress_record() {
 /// A publisher whose egress registration PANICS inside the transport (the
 /// core `test-helpers` seam at the registration's live send — its one
 /// panic-capable step) is CONTAINED, and the egress plane stays usable for
-/// the rest of the process. Sorted FIRST in this binary on purpose (libtest
-/// runs tests in name order under one thread): it is the process's
-/// first-ever registration, so the pump-arm ordering is observable too.
+/// the rest of the process. It has a process to itself (see
+/// [`ran_in_own_process`]), so this is the process's first-ever registration
+/// and the pump-arm ordering is observable too.
 ///
 /// A transport that holds its lazy-slot guard across the whole
 /// registration lets the panic POISON it, and every later publisher in the
@@ -1094,6 +1166,9 @@ fn a_failure_after_transport_creation_leaves_no_phantom_egress_record() {
 #[traced_test]
 #[serial]
 fn a_contained_registration_panic_leaves_the_plane_usable() {
+    if ran_in_own_process("a_contained_registration_panic_leaves_the_plane_usable") {
+        return;
+    }
     unsafe {
         let suffix = unique_suffix();
         let ts = point_ts(&format!("Cp{suffix}"));
@@ -1109,8 +1184,8 @@ fn a_contained_registration_panic_leaves_the_plane_usable() {
 
         assert!(
             !rt.transport.registration_pump_active(),
-            "this test must be the process's FIRST registration (it is name-sorted \
-             first) for the pump-arm ordering half to be observable"
+            "this test must be the process's FIRST registration for the pump-arm \
+             ordering half to be observable"
         );
 
         cerulion_core::transport::reg_channel::panic_on_next_register_send_for_test(&first);
