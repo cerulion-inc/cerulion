@@ -1,0 +1,3030 @@
+// SPDX-License-Identifier: AGPL-3.0-only
+//! Machine-readable JSON report for `cerulion bag info <BAG> --json`.
+//!
+//! Reports what a recording or Flashback capture contains, why and when it was
+//! saved (when known), the file-level evidence behind each conclusion, whether
+//! playing recorded messages, rerunning from the start, and resuming a saved
+//! window are supported, the primary limiting reason (if any), one supported
+//! next step, and an explicit list of unknowns that cannot be established from
+//! the file alone.
+
+use std::collections::BTreeMap;
+use std::path::Path;
+
+use cerulion_bag::{BagCompleteness, BagReader};
+use cerulion_core::flashback::resim::{recorded_coordination, RecordedCoordination};
+use cerulion_core::trace_ring::{RECORD_TYPE_STEP_BOUNDARY, TRACE_DISCARD_BIT};
+use serde::{Deserialize, Serialize};
+
+use crate::bag_cmd::{self, BagScan, CoverageReading, StateCoverageReading, StateRingsReading};
+use crate::error::CliResult;
+
+/// Version of the `cerulion bag info --json` output schema.
+///
+/// Bumped only when a field is removed or changes meaning; additive fields keep
+/// the same version.
+pub const REPORT_VERSION: u32 = 1;
+
+/// Top-level JSON report printed by `cerulion bag info <BAG> --json`.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct BagInfoReport {
+    /// Schema version of this JSON report ([`REPORT_VERSION`]).
+    pub report_version: u32,
+    /// Cerulion version that produced this report.
+    pub cerulion_version: String,
+    /// Path to the inspected bag, as passed to the command.
+    pub bag: String,
+    /// High-level classification of the file.
+    pub kind: BagKind,
+    /// Whether the bag carries a readable MCAP summary footer.
+    pub finalized: bool,
+    /// File completeness classification.
+    pub completeness: CompletenessReport,
+    /// Basic frame, channel, and time-span summary.
+    pub summary: BagSummaryReport,
+    /// Why and when the window was captured (when known).
+    pub trigger: TriggerReport,
+    /// Concrete facts observed directly in the bag file, with their sources.
+    pub evidence: Vec<EvidenceItem>,
+    /// Distinct replayability assessments for playback, from-start rerun, and
+    /// mid-run window resume.
+    pub replayability: ReplayabilityReport,
+    /// Primary reason limiting re-execution or playback, or `null` when the
+    /// bag's applicable re-execution mode has no file-level blocker.
+    pub limiting_reason: Option<LimitingReason>,
+    /// One supported next step an operator or tool can take with this bag.
+    pub next_step: NextStep,
+    /// Facts that cannot be established from the bag file alone.
+    pub unknowns: Vec<String>,
+}
+
+/// High-level bag classification.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case", deny_unknown_fields)]
+pub enum BagKind {
+    /// A Flashback rolling-window capture carrying `__cerulion/flashback.json`.
+    FlashbackCapture,
+    /// A finalized recording without a Flashback capture manifest.
+    Recording,
+    /// Could not be classified (for example, an unfinalized bag with no
+    /// readable attachment index).
+    Unknown,
+}
+
+/// Machine-readable completeness status.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case", deny_unknown_fields)]
+pub enum CompletenessStatus {
+    /// Finalized with a readable summary footer.
+    Finalized,
+    /// Unfinalized, truncated cleanly at a chunk boundary.
+    TruncatedAtChunkBoundary,
+    /// Unfinalized, with a torn tail.
+    TornTail,
+    /// Unfinalized and stream unreadable.
+    Unreadable,
+    /// Unfinalized (other completeness classification).
+    NotFinalized,
+}
+
+/// File completeness report.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct CompletenessReport {
+    /// Machine-readable completeness status.
+    pub status: CompletenessStatus,
+    /// Human-readable completeness detail.
+    pub detail: String,
+}
+
+/// Frame and channel summary.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct BagSummaryReport {
+    /// Total user frames counted across non-reserved channels.
+    pub total_frames: u64,
+    /// Number of user topics declared in the bag.
+    pub topic_count: usize,
+    /// Longest single-channel wire-timestamp span in nanoseconds, if any.
+    pub span_ns: Option<u64>,
+    /// Count of per-channel backwards wire-timestamp steps.
+    pub backwards_log_times: u64,
+    /// Count of user frames whose wire header did not parse.
+    pub headerless_frames: u64,
+    /// Per-topic channel summaries in canonical topic order.
+    pub channels: Vec<ChannelSummaryReport>,
+}
+
+/// Per-topic channel summary.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct ChannelSummaryReport {
+    /// Topic name.
+    pub topic: String,
+    /// Declared or resolved schema name.
+    pub schema_name: String,
+    /// Recorded wire schema hash as `0x`-prefixed lowercase hex, if present.
+    pub schema_hash: Option<String>,
+    /// Recorded frames on this topic.
+    pub frames: u64,
+    /// Maximum served frame length in bytes.
+    pub max_frame_len: usize,
+    /// First wire timestamp seen on this channel in nanoseconds, if any.
+    pub first_log_time_ns: Option<u64>,
+    /// Last wire timestamp seen on this channel in nanoseconds, if any.
+    pub last_log_time_ns: Option<u64>,
+}
+
+/// Whether a capture trigger is known, not applicable, or unknown.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case", deny_unknown_fields)]
+pub enum TriggerStatus {
+    /// At least one trigger cause was read from `__cerulion/flashback.json`.
+    Known,
+    /// Ordinary recording (not a triggered Flashback capture).
+    NotApplicable,
+    /// Trigger could not be established from the file.
+    Unknown,
+}
+
+/// Clock domain of `trigger.timestamp_ns`.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case", deny_unknown_fields)]
+pub enum TimestampClock {
+    /// Recorder-local clock as stamped in `__cerulion/flashback.json`.
+    RecorderClock,
+    /// Timestamp is absent or clock domain cannot be established.
+    Unknown,
+}
+
+/// One trigger cause from `__cerulion/flashback.json`.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct TriggerCauseReport {
+    /// Wire trigger kind (`manual`, `process_fault`, `monitor_verdict`,
+    /// `panic_disable`, `run_vanished`, `estop`, `declared`, or unknown string).
+    pub kind: String,
+    /// Subject of the trigger (operator, node/rank, topic condition, etc.).
+    pub subject: String,
+    /// Trigger detail or operator note.
+    pub detail: String,
+}
+
+/// Capture window bounds and coverage metrics from `__cerulion/flashback.json`.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct CaptureWindowReport {
+    /// Capture sequence number within its recorder, if present.
+    pub seq: Option<u64>,
+    /// Whether the capture is pinned against retention eviction.
+    pub pinned: Option<bool>,
+    /// Claimed window floor timestamp (recorder clock, ns).
+    pub floor_ns: Option<u64>,
+    /// Earliest frame timestamp carried (recorder clock, ns), or `null` if empty.
+    pub achieved_from_ns: Option<u64>,
+    /// Capture closing timestamp (recorder clock, ns).
+    pub ended_ns: Option<u64>,
+    /// Claimed span in milliseconds.
+    pub span_ms: Option<u64>,
+    /// Achieved span in milliseconds.
+    pub achieved_span_ms: Option<u64>,
+    /// Coverage shortfall (`span_ms - achieved_span_ms`) in milliseconds.
+    pub coverage_shortfall_ms: Option<u64>,
+    /// Standing window span configured on the recorder, in milliseconds.
+    pub window_span_ms: Option<u64>,
+    /// Window byte ceiling in force, in bytes.
+    pub window_cap_bytes: Option<u64>,
+    /// Frames evicted by the byte ceiling during this capture.
+    pub truncated_frames: Option<u64>,
+    /// Tapped topics contributing zero frames to this capture.
+    pub topics_with_no_frames: Option<u64>,
+}
+
+/// Trigger and capture-time report.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct TriggerReport {
+    /// Whether trigger information is known, not applicable, or unknown.
+    pub status: TriggerStatus,
+    /// Recorded trigger causes (empty when unknown or not applicable).
+    pub causes: Vec<TriggerCauseReport>,
+    /// Count of coalesced causes dropped due to cause-list cap, if stated.
+    pub causes_dropped: Option<u64>,
+    /// Whether `causes_dropped` is exact, if stated.
+    pub causes_dropped_exact: Option<bool>,
+    /// Capture closing timestamp in nanoseconds (`ended_ns`), if known.
+    pub timestamp_ns: Option<u64>,
+    /// Clock domain of `timestamp_ns`.
+    pub timestamp_clock: TimestampClock,
+    /// Flashback window metrics when `__cerulion/flashback.json` decoded.
+    pub window: Option<CaptureWindowReport>,
+}
+
+/// One piece of file-level evidence with its source.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct EvidenceItem {
+    /// Artifact or section where this fact was observed (for example
+    /// `mcap_footer`, `graph.yaml`, `__cerulion/flashback.json`).
+    pub source: String,
+    /// Short machine-readable fact identifier.
+    pub fact: String,
+    /// Concise human-readable explanation of the observed fact.
+    pub detail: String,
+}
+
+/// Three-valued capability assessment.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case", deny_unknown_fields)]
+pub enum CapabilityStatus {
+    /// File-level prerequisites for this mode are present.
+    Supported,
+    /// File-level evidence rules this mode out.
+    Unsupported,
+    /// File does not provide enough readable evidence to decide.
+    Unknown,
+}
+
+/// Assessment of one replay mode.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct ModeAssessment {
+    /// Whether this mode is supported, unsupported, or unknown.
+    pub status: CapabilityStatus,
+    /// Plain-language reason tied to the file's evidence.
+    pub reason: String,
+}
+
+/// Distinct assessments for the three ways a recording can be used.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct ReplayabilityReport {
+    /// Republishing recorded messages verbatim onto local shared memory
+    /// (`cerulion bag play <BAG>`).
+    pub play_recorded_messages: ModeAssessment,
+    /// Re-executing the recorded graph from step 0
+    /// (`cerulion bag play <BAG> --resim all`).
+    pub rerun_from_start: ModeAssessment,
+    /// Re-executing a mid-run saved window from an embedded checkpoint
+    /// (`cerulion bag play <BAG> --resim all`).
+    pub resume_saved_window: ModeAssessment,
+}
+
+/// Primary file-level blocker limiting replayability.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct LimitingReason {
+    /// Stable machine-readable reason code.
+    pub code: String,
+    /// Plain-language explanation of the limiting condition.
+    pub message: String,
+}
+
+/// Recommended next action category.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case", deny_unknown_fields)]
+pub enum NextStepAction {
+    /// Re-execute and verify the recorded graph against workspace builds.
+    ResimVerify,
+    /// Play recorded frames onto local shared memory.
+    PlayRecordedMessages,
+    /// Capture a new finalized recording.
+    ReRecord,
+}
+
+/// One concrete, supported next step for this bag.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct NextStep {
+    /// Machine-readable action kind.
+    pub action: NextStepAction,
+    /// Ready-to-run CLI command, or `null` when no command applies to this file.
+    pub command: Option<String>,
+    /// Short explanation of what the next step does.
+    pub summary: String,
+}
+
+// ---------------------------------------------------------------------------
+// Internal reading shapes (pure inputs to `evaluate_bag_info`)
+// ---------------------------------------------------------------------------
+
+/// Full read shape of `__cerulion/flashback.json` for JSON inspection.
+///
+/// Every field is optional with `#[serde(default)]` so older manifests without
+/// newer fields and newer manifests with extra fields both decode cleanly.
+#[derive(Debug, Clone, Default, PartialEq, Eq, Deserialize)]
+pub struct FlashbackManifestFull {
+    #[serde(default)]
+    pub version: Option<u32>,
+    #[serde(default)]
+    pub seq: Option<u64>,
+    #[serde(default)]
+    pub pinned: Option<bool>,
+    #[serde(default)]
+    pub recorder: Option<String>,
+    #[serde(default)]
+    pub frames: Option<u64>,
+    #[serde(default)]
+    pub span_ms: Option<u64>,
+    #[serde(default)]
+    pub achieved_span_ms: Option<u64>,
+    #[serde(default)]
+    pub coverage_shortfall_ms: Option<u64>,
+    #[serde(default)]
+    pub floor_ns: Option<u64>,
+    #[serde(default)]
+    pub achieved_from_ns: Option<u64>,
+    #[serde(default)]
+    pub ended_ns: Option<u64>,
+    #[serde(default)]
+    pub topics_with_no_frames: Option<u64>,
+    #[serde(default)]
+    pub window_span_ms: Option<u64>,
+    #[serde(default)]
+    pub window_cap_bytes: Option<u64>,
+    #[serde(default)]
+    pub truncated_frames: Option<u64>,
+    #[serde(default)]
+    pub headerless_frames: Option<u64>,
+    #[serde(default)]
+    pub causes: Vec<FlashbackCauseRaw>,
+    #[serde(default)]
+    pub causes_dropped: Option<u64>,
+    #[serde(default)]
+    pub causes_dropped_exact: Option<bool>,
+    #[serde(default)]
+    pub anchor: Option<FlashbackAnchorRaw>,
+    #[serde(default)]
+    pub handoff: Option<FlashbackHandoffRaw>,
+}
+
+/// One element of `causes[]` in `__cerulion/flashback.json`.
+#[derive(Debug, Clone, Default, PartialEq, Eq, Deserialize)]
+pub struct FlashbackCauseRaw {
+    #[serde(default)]
+    pub kind: String,
+    #[serde(default)]
+    pub subject: String,
+    #[serde(default)]
+    pub detail: String,
+}
+
+/// The `anchor` object inside `__cerulion/flashback.json`.
+#[derive(Debug, Clone, Default, PartialEq, Eq, Deserialize)]
+pub struct FlashbackAnchorRaw {
+    #[serde(default)]
+    pub embedded: Option<bool>,
+    #[serde(default)]
+    pub step: Option<u64>,
+    #[serde(default)]
+    pub nodes: Option<u64>,
+    /// Number of complete node anchors embedded (the writer emits a count, not a boolean).
+    #[serde(default)]
+    pub complete: Option<u64>,
+    #[serde(default)]
+    pub records: Option<u64>,
+    #[serde(default)]
+    pub reason: Option<String>,
+    #[serde(default)]
+    pub resimmable: Option<bool>,
+    #[serde(default)]
+    pub resim_covered_through_ns: Option<u64>,
+    #[serde(default)]
+    pub resimmable_reason: Option<String>,
+}
+
+impl FlashbackAnchorRaw {
+    /// Whether the embedded anchor covers every node it declares (`complete >= nodes`).
+    /// Returns `None` when the manifest does not supply enough counts to judge.
+    #[must_use]
+    pub fn is_complete(&self) -> Option<bool> {
+        match (self.complete, self.nodes) {
+            (Some(complete), Some(nodes)) => Some(complete >= nodes),
+            (Some(0), None) => Some(false),
+            _ => None,
+        }
+    }
+}
+
+/// The `handoff` object inside `__cerulion/flashback.json`.
+#[derive(Debug, Clone, Default, PartialEq, Eq, Deserialize)]
+pub struct FlashbackHandoffRaw {
+    #[serde(default)]
+    pub graph: Option<String>,
+    #[serde(default)]
+    pub trace: Option<String>,
+    #[serde(default)]
+    pub state_plane: Option<String>,
+}
+
+/// Decoded state of `__cerulion/flashback.json`.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum FlashbackFullReading {
+    /// Finalized bag with no `__cerulion/flashback.json` attachment.
+    Absent,
+    /// Attachment index could not be read (unfinalized bag).
+    IndexUnreadable,
+    /// Attachment present but invalid JSON.
+    Malformed(String),
+    /// Attachment decoded.
+    Present(Box<FlashbackManifestFull>),
+}
+
+/// Decoded state of `graph.yaml`.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum GraphAttachmentReading {
+    /// Finalized bag with no `graph.yaml` attachment.
+    Absent,
+    /// Attachment index could not be read (unfinalized bag).
+    IndexUnreadable,
+    /// Present, UTF-8, and parses cleanly as a Cerulion graph.
+    Valid {
+        /// Number of ROS 2 entries embedded in the graph.
+        ros2_entries: usize,
+    },
+    /// Present, but non-UTF-8 or failed graph parsing.
+    Invalid(String),
+}
+
+/// Summary of the `__cerulion/scheduler_trace` channel.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum TraceReading {
+    /// Bag is not finalized so the trace could not be walked.
+    IndexUnreadable,
+    /// Trace walk succeeded.
+    Present {
+        /// Total trace records carried.
+        records: u64,
+        /// Departure (fault) boundary records in the trace.
+        departure_records: u64,
+        /// First step-boundary step per worker rank.
+        rank_first_steps: BTreeMap<u32, u64>,
+        /// Last step-boundary target timestamp (ns) per worker rank.
+        rank_last_boundary_target_ns: BTreeMap<u32, u64>,
+    },
+    /// Trace walk returned a read error.
+    Unreadable(String),
+}
+
+/// Summary of worker trace manifests (`__cerulion/trace_manifest_rank<N>.json`).
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum TraceManifestsReading {
+    /// Bag is not finalized so attachments could not be read.
+    IndexUnreadable,
+    /// No worker trace manifest attachment is present (excluding the `u32::MAX`
+    /// departure sentinel).
+    Missing,
+    /// One or more trace manifest attachments are invalid (non-integer rank,
+    /// duplicate rank, or invalid JSON).
+    Invalid(String),
+    /// Worker ranks are not contiguous `0..=max`.
+    Gap {
+        /// First missing rank in `0..=max`.
+        missing_rank: u32,
+        /// Present worker ranks, ascending.
+        present: Vec<u32>,
+    },
+    /// Contiguous, valid worker trace manifests `0..=k-1`.
+    Valid {
+        /// Contiguous worker ranks, ascending.
+        worker_ranks: Vec<u32>,
+    },
+}
+
+/// All facts extracted from a bag, fed into [`evaluate_bag_info`].
+#[derive(Debug, Clone)]
+pub struct BagInfoInputs {
+    /// Path string as supplied by the caller.
+    pub bag_path: String,
+    /// Pre-scan summary.
+    pub scan: BagScan,
+    /// Machine-readable completeness status.
+    pub completeness_status: CompletenessStatus,
+    /// Full Flashback manifest reading.
+    pub flashback: FlashbackFullReading,
+    /// Record coverage manifest reading.
+    pub coverage: CoverageReading,
+    /// State coverage manifest reading.
+    pub state_coverage: StateCoverageReading,
+    /// State rings decision reading from `__cerulion/run.json`.
+    pub state_rings: StateRingsReading,
+    /// Embedded `graph.yaml` reading.
+    pub graph: GraphAttachmentReading,
+    /// Recorded coordination contract from `__cerulion/recorder.json`.
+    pub coordination: Option<RecordedCoordination>,
+    /// Scheduler trace channel reading.
+    pub trace: TraceReading,
+    /// Worker trace manifest attachments reading.
+    pub trace_manifests: TraceManifestsReading,
+}
+
+/// Inspect a bag on disk and build a structured [`BagInfoReport`].
+pub fn bag_info_report(path: &Path, schemas_dir: Option<&Path>) -> CliResult<BagInfoReport> {
+    let reader = bag_cmd::open_bag(path)?;
+    let mut scan = bag_cmd::scan_bag(&reader, path)?;
+    let completeness_status = if scan.finalized {
+        CompletenessStatus::Finalized
+    } else {
+        match reader.completeness() {
+            Ok(BagCompleteness::TruncatedAtChunkBoundary) => {
+                scan.completeness =
+                    "TRUNCATED at a chunk boundary - the recorder never finalized it".to_string();
+                CompletenessStatus::TruncatedAtChunkBoundary
+            }
+            Ok(BagCompleteness::TornTail(e)) => {
+                scan.completeness = format!("TORN TAIL ({e})");
+                CompletenessStatus::TornTail
+            }
+            Ok(other) => {
+                scan.completeness = format!("{other:?}");
+                CompletenessStatus::NotFinalized
+            }
+            Err(e) => {
+                scan.completeness = format!("UNREADABLE ({e})");
+                CompletenessStatus::Unreadable
+            }
+        }
+    };
+
+    let catalog = reader.schema_catalog();
+    bag_cmd::apply_earlier_hashes(&mut scan, &reader, catalog.as_ref(), schemas_dir);
+
+    let flashback = read_flashback_full(&reader, scan.finalized);
+    let coverage = bag_cmd::read_record_coverage(&reader, scan.finalized);
+    let state_coverage = bag_cmd::read_state_coverage(&reader, scan.finalized);
+    let state_rings = bag_cmd::read_state_rings(&reader, scan.finalized);
+    let graph = read_graph_attachment(&reader, scan.finalized);
+    let coordination = read_coordination(&reader, scan.finalized);
+    let trace = read_trace_summary(&reader, scan.finalized);
+    let trace_manifests = read_trace_manifests(&reader, scan.finalized);
+
+    Ok(evaluate_bag_info(BagInfoInputs {
+        bag_path: path.display().to_string(),
+        scan,
+        completeness_status,
+        flashback,
+        coverage,
+        state_coverage,
+        state_rings,
+        graph,
+        coordination,
+        trace,
+        trace_manifests,
+    }))
+}
+
+/// Inspect a bag on disk and render its pretty-printed JSON report (with a
+/// trailing newline).
+pub fn bag_info_json(path: &Path, schemas_dir: Option<&Path>) -> CliResult<String> {
+    let report = bag_info_report(path, schemas_dir)?;
+    let mut text = serde_json::to_string_pretty(&report).map_err(|e| {
+        crate::error::CliError::Validation(format!("failed to serialize bag info JSON: {e}"))
+    })?;
+    text.push('\n');
+    Ok(text)
+}
+
+fn read_flashback_full(reader: &BagReader, finalized: bool) -> FlashbackFullReading {
+    if !finalized {
+        return FlashbackFullReading::IndexUnreadable;
+    }
+    match reader.attachment(cerulion_bagd::FLASHBACK_ATTACHMENT) {
+        Ok(Some(att)) => match serde_json::from_slice::<FlashbackManifestFull>(&att.data) {
+            Ok(m) => FlashbackFullReading::Present(Box::new(m)),
+            Err(e) => FlashbackFullReading::Malformed(e.to_string()),
+        },
+        Ok(None) => FlashbackFullReading::Absent,
+        Err(e) => {
+            tracing::debug!(
+                attachment = cerulion_bagd::FLASHBACK_ATTACHMENT,
+                error = %e,
+                "bag info --json: could not read attachment index for flashback manifest"
+            );
+            FlashbackFullReading::IndexUnreadable
+        }
+    }
+}
+
+fn read_graph_attachment(reader: &BagReader, finalized: bool) -> GraphAttachmentReading {
+    if !finalized {
+        return GraphAttachmentReading::IndexUnreadable;
+    }
+    match reader.attachment(cerulion_bagd::GRAPH_YAML_ATTACHMENT) {
+        Ok(Some(att)) => match std::str::from_utf8(&att.data) {
+            Ok(yaml) => match cerulion_core::graph::parse_recorded_graph(
+                yaml,
+                cerulion_bagd::GRAPH_YAML_ATTACHMENT,
+            ) {
+                Ok(config) => GraphAttachmentReading::Valid {
+                    ros2_entries: config.ros2_nodes().count(),
+                },
+                Err(e) => GraphAttachmentReading::Invalid(e.to_string()),
+            },
+            Err(e) => {
+                GraphAttachmentReading::Invalid(format!("graph.yaml is not valid UTF-8: {e}"))
+            }
+        },
+        Ok(None) => GraphAttachmentReading::Absent,
+        Err(e) => {
+            tracing::debug!(
+                attachment = cerulion_bagd::GRAPH_YAML_ATTACHMENT,
+                error = %e,
+                "bag info --json: could not read attachment index for graph.yaml"
+            );
+            GraphAttachmentReading::IndexUnreadable
+        }
+    }
+}
+
+fn read_coordination(reader: &BagReader, finalized: bool) -> Option<RecordedCoordination> {
+    if !finalized {
+        return None;
+    }
+    match reader.attachment(cerulion_bagd::RECORDER_JSON_ATTACHMENT) {
+        Ok(Some(att)) => Some(recorded_coordination(Some(&att.data))),
+        Ok(None) => Some(recorded_coordination(None)),
+        Err(_) => None,
+    }
+}
+
+fn read_trace_summary(reader: &BagReader, finalized: bool) -> TraceReading {
+    if !finalized {
+        return TraceReading::IndexUnreadable;
+    }
+    let iter = match reader.trace_records() {
+        Ok(it) => it,
+        Err(e) => return TraceReading::Unreadable(e.to_string()),
+    };
+    let mut records = 0u64;
+    let mut departure_records = 0u64;
+    let mut rank_first_steps: BTreeMap<u32, u64> = BTreeMap::new();
+    let mut rank_last_boundary_target_ns: BTreeMap<u32, u64> = BTreeMap::new();
+    for item in iter {
+        let rec = match item {
+            Ok(r) => r,
+            Err(e) => return TraceReading::Unreadable(e.to_string()),
+        };
+        records += 1;
+        if rec.is_departure_boundary() {
+            departure_records += 1;
+        } else if rec.record_type == RECORD_TYPE_STEP_BOUNDARY {
+            let rank = rec.reserved & !TRACE_DISCARD_BIT;
+            rank_first_steps.entry(rank).or_insert(rec.step);
+            rank_last_boundary_target_ns.insert(rank, rec.fire_time_ns);
+        }
+    }
+    TraceReading::Present {
+        records,
+        departure_records,
+        rank_first_steps,
+        rank_last_boundary_target_ns,
+    }
+}
+
+/// Mirror `replay_cmd::load_trace_manifests`'s file-level contract:
+/// non-empty worker ranks (excluding `DEPARTURE_RING_RANK`), valid integer rank
+/// suffixes, no duplicate ranks, contiguous `0..=max`, and valid `TraceManifest`
+/// JSON for every worker rank.
+fn read_trace_manifests(reader: &BagReader, finalized: bool) -> TraceManifestsReading {
+    use crate::replay_cmd::{
+        TraceManifest, DEPARTURE_RING_RANK, TRACE_MANIFEST_PREFIX, TRACE_MANIFEST_SUFFIX,
+    };
+
+    if !finalized {
+        return TraceManifestsReading::IndexUnreadable;
+    }
+    let attachments = match reader.attachments() {
+        Ok(a) => a,
+        Err(_) => return TraceManifestsReading::IndexUnreadable,
+    };
+    let manifests: Vec<_> = attachments
+        .iter()
+        .filter(|a| {
+            a.name.starts_with(TRACE_MANIFEST_PREFIX) && a.name.ends_with(TRACE_MANIFEST_SUFFIX)
+        })
+        .collect();
+    if manifests.is_empty() {
+        return TraceManifestsReading::Missing;
+    }
+
+    let mut ranked: Vec<(u32, &cerulion_bag::BagAttachment)> = Vec::with_capacity(manifests.len());
+    for m in &manifests {
+        let rank_segment =
+            &m.name[TRACE_MANIFEST_PREFIX.len()..m.name.len() - TRACE_MANIFEST_SUFFIX.len()];
+        let Ok(rank) = rank_segment.parse::<u32>() else {
+            return TraceManifestsReading::Invalid(format!(
+                "attachment `{}` has non-integer rank `{rank_segment}`",
+                m.name
+            ));
+        };
+        ranked.push((rank, m));
+    }
+    ranked.sort_unstable_by(|a, b| a.0.cmp(&b.0).then_with(|| a.1.name.cmp(&b.1.name)));
+
+    if let Some(pair) = ranked.windows(2).find(|w| w[0].0 == w[1].0) {
+        return TraceManifestsReading::Invalid(format!(
+            "duplicate trace manifest for rank {} (`{}` and `{}`)",
+            pair[0].0, pair[0].1.name, pair[1].1.name
+        ));
+    }
+
+    let worker_ranks: Vec<u32> = ranked
+        .iter()
+        .map(|(r, _)| *r)
+        .filter(|r| *r != DEPARTURE_RING_RANK)
+        .collect();
+    if worker_ranks.is_empty() {
+        return TraceManifestsReading::Missing;
+    }
+    if let Some(missing_rank) = cerulion_core::trace_ring::first_rank_manifest_gap(&worker_ranks) {
+        return TraceManifestsReading::Gap {
+            missing_rank,
+            present: worker_ranks,
+        };
+    }
+
+    for (rank, m) in &ranked {
+        if *rank == DEPARTURE_RING_RANK {
+            continue;
+        }
+        if let Err(e) = serde_json::from_slice::<TraceManifest>(&m.data) {
+            return TraceManifestsReading::Invalid(format!(
+                "attachment `{}` failed to parse as trace manifest JSON: {e}",
+                m.name
+            ));
+        }
+    }
+
+    TraceManifestsReading::Valid { worker_ranks }
+}
+
+/// PURE: evaluate extracted bag facts into the stable [`BagInfoReport`].
+#[must_use]
+pub fn evaluate_bag_info(inputs: BagInfoInputs) -> BagInfoReport {
+    let BagInfoInputs {
+        bag_path,
+        scan,
+        completeness_status,
+        flashback,
+        coverage,
+        state_coverage,
+        state_rings,
+        graph,
+        coordination,
+        trace,
+        trace_manifests,
+    } = inputs;
+
+    let kind = if !scan.finalized {
+        BagKind::Unknown
+    } else {
+        match &flashback {
+            FlashbackFullReading::Present(_) | FlashbackFullReading::Malformed(_) => {
+                BagKind::FlashbackCapture
+            }
+            FlashbackFullReading::Absent => BagKind::Recording,
+            FlashbackFullReading::IndexUnreadable => BagKind::Unknown,
+        }
+    };
+
+    let channels: Vec<ChannelSummaryReport> = scan
+        .channels
+        .iter()
+        .map(|c| ChannelSummaryReport {
+            topic: c.topic.clone(),
+            schema_name: c.schema_name.clone(),
+            schema_hash: c.schema_hash.map(|h| format!("0x{h:016x}")),
+            frames: c.frames,
+            max_frame_len: c.max_frame_len,
+            first_log_time_ns: c.first_log_time,
+            last_log_time_ns: c.last_log_time,
+        })
+        .collect();
+
+    let summary = BagSummaryReport {
+        total_frames: scan.total_frames,
+        topic_count: channels.len(),
+        span_ns: scan.span_ns,
+        backwards_log_times: scan.backwards_log_times,
+        headerless_frames: scan.headerless_frames,
+        channels,
+    };
+
+    let completeness = CompletenessReport {
+        status: completeness_status,
+        detail: scan.completeness.clone(),
+    };
+
+    let trigger = build_trigger(&flashback, scan.finalized);
+    let evidence = build_evidence(
+        &scan,
+        &flashback,
+        &coverage,
+        &state_coverage,
+        &state_rings,
+        &graph,
+        coordination.as_ref(),
+        &trace,
+        &trace_manifests,
+    );
+    let (replayability, limiting_reason) = evaluate_replayability(
+        &scan,
+        &flashback,
+        &state_coverage,
+        &graph,
+        coordination.as_ref(),
+        &trace,
+        &trace_manifests,
+    );
+    let next_step = choose_next_step(&bag_path, &replayability);
+    let unknowns = build_unknowns(
+        &scan,
+        &trigger,
+        &flashback,
+        &coverage,
+        &state_rings,
+        &replayability,
+    );
+
+    BagInfoReport {
+        report_version: REPORT_VERSION,
+        cerulion_version: env!("CARGO_PKG_VERSION").to_string(),
+        bag: bag_path,
+        kind,
+        finalized: scan.finalized,
+        completeness,
+        summary,
+        trigger,
+        evidence,
+        replayability,
+        limiting_reason,
+        next_step,
+        unknowns,
+    }
+}
+
+fn build_trigger(flashback: &FlashbackFullReading, finalized: bool) -> TriggerReport {
+    if !finalized {
+        return TriggerReport {
+            status: TriggerStatus::Unknown,
+            causes: Vec::new(),
+            causes_dropped: None,
+            causes_dropped_exact: None,
+            timestamp_ns: None,
+            timestamp_clock: TimestampClock::Unknown,
+            window: None,
+        };
+    }
+    match flashback {
+        FlashbackFullReading::Absent => TriggerReport {
+            status: TriggerStatus::NotApplicable,
+            causes: Vec::new(),
+            causes_dropped: None,
+            causes_dropped_exact: None,
+            timestamp_ns: None,
+            timestamp_clock: TimestampClock::Unknown,
+            window: None,
+        },
+        FlashbackFullReading::IndexUnreadable | FlashbackFullReading::Malformed(_) => {
+            TriggerReport {
+                status: TriggerStatus::Unknown,
+                causes: Vec::new(),
+                causes_dropped: None,
+                causes_dropped_exact: None,
+                timestamp_ns: None,
+                timestamp_clock: TimestampClock::Unknown,
+                window: None,
+            }
+        }
+        FlashbackFullReading::Present(m) => {
+            let causes: Vec<TriggerCauseReport> = m
+                .causes
+                .iter()
+                .map(|c| TriggerCauseReport {
+                    kind: c.kind.clone(),
+                    subject: c.subject.clone(),
+                    detail: c.detail.clone(),
+                })
+                .collect();
+            let status = if causes.is_empty() {
+                TriggerStatus::Unknown
+            } else {
+                TriggerStatus::Known
+            };
+            let (timestamp_ns, timestamp_clock) = match m.ended_ns {
+                Some(ns) => (Some(ns), TimestampClock::RecorderClock),
+                None => (None, TimestampClock::Unknown),
+            };
+            let window = Some(CaptureWindowReport {
+                seq: m.seq,
+                pinned: m.pinned,
+                floor_ns: m.floor_ns,
+                achieved_from_ns: m.achieved_from_ns,
+                ended_ns: m.ended_ns,
+                span_ms: m.span_ms,
+                achieved_span_ms: m.achieved_span_ms,
+                coverage_shortfall_ms: m.coverage_shortfall_ms,
+                window_span_ms: m.window_span_ms,
+                window_cap_bytes: m.window_cap_bytes,
+                truncated_frames: m.truncated_frames,
+                topics_with_no_frames: m.topics_with_no_frames,
+            });
+            TriggerReport {
+                status,
+                causes,
+                causes_dropped: m.causes_dropped,
+                causes_dropped_exact: m.causes_dropped_exact,
+                timestamp_ns,
+                timestamp_clock,
+                window,
+            }
+        }
+    }
+}
+
+#[allow(clippy::too_many_arguments)]
+fn build_evidence(
+    scan: &BagScan,
+    flashback: &FlashbackFullReading,
+    coverage: &CoverageReading,
+    state_coverage: &StateCoverageReading,
+    state_rings: &StateRingsReading,
+    graph: &GraphAttachmentReading,
+    coordination: Option<&RecordedCoordination>,
+    trace: &TraceReading,
+    trace_manifests: &TraceManifestsReading,
+) -> Vec<EvidenceItem> {
+    let mut items = Vec::new();
+
+    if scan.finalized {
+        items.push(EvidenceItem {
+            source: "mcap_footer".to_string(),
+            fact: "finalized".to_string(),
+            detail: "MCAP summary footer is readable.".to_string(),
+        });
+    } else {
+        items.push(EvidenceItem {
+            source: "mcap_footer".to_string(),
+            fact: "not_finalized".to_string(),
+            detail: scan.completeness.clone(),
+        });
+    }
+
+    items.push(EvidenceItem {
+        source: "mcap_channels".to_string(),
+        fact: "user_frames".to_string(),
+        detail: format!(
+            "{} user frame(s) across {} topic(s).",
+            scan.total_frames,
+            scan.channels.len()
+        ),
+    });
+
+    match flashback {
+        FlashbackFullReading::Present(m) => {
+            items.push(EvidenceItem {
+                source: cerulion_bagd::FLASHBACK_ATTACHMENT.to_string(),
+                fact: "present".to_string(),
+                detail: format!(
+                    "Flashback capture manifest decoded with {} trigger cause(s).",
+                    m.causes.len()
+                ),
+            });
+            if let Some(anchor) = &m.anchor {
+                let embedded = anchor.embedded.unwrap_or(false);
+                let detail = match (embedded, anchor.resimmable, &anchor.resimmable_reason) {
+                    (true, Some(resim), Some(reason)) => format!(
+                        "Checkpoint embedded (complete={:?}/{:?}, resimmable={resim}): {reason}",
+                        anchor.complete, anchor.nodes
+                    ),
+                    (false, Some(resim), Some(reason)) => {
+                        format!("No checkpoint embedded (resimmable={resim}): {reason}")
+                    }
+                    (true, _, _) => "Checkpoint embedded in capture.".to_string(),
+                    (false, _, _) => match &anchor.reason {
+                        Some(r) => format!("No checkpoint embedded ({r})."),
+                        None => "No checkpoint embedded.".to_string(),
+                    },
+                };
+                items.push(EvidenceItem {
+                    source: cerulion_bagd::FLASHBACK_ATTACHMENT.to_string(),
+                    fact: if embedded {
+                        "anchor_embedded".to_string()
+                    } else {
+                        "anchor_absent".to_string()
+                    },
+                    detail,
+                });
+            }
+            if let (Some(claimed), Some(achieved)) = (m.span_ms, m.achieved_span_ms) {
+                let shortfall = m
+                    .coverage_shortfall_ms
+                    .unwrap_or_else(|| claimed.saturating_sub(achieved));
+                if shortfall > 0 {
+                    items.push(EvidenceItem {
+                        source: cerulion_bagd::FLASHBACK_ATTACHMENT.to_string(),
+                        fact: "window_shortfall".to_string(),
+                        detail: format!(
+                            "Achieved {achieved} ms of {claimed} ms claimed (short by {shortfall} ms, recorder clock)."
+                        ),
+                    });
+                }
+            }
+        }
+        FlashbackFullReading::Malformed(err) => {
+            items.push(EvidenceItem {
+                source: cerulion_bagd::FLASHBACK_ATTACHMENT.to_string(),
+                fact: "malformed".to_string(),
+                detail: format!("Present but failed to parse: {err}"),
+            });
+        }
+        FlashbackFullReading::Absent => {}
+        FlashbackFullReading::IndexUnreadable => {
+            items.push(EvidenceItem {
+                source: cerulion_bagd::FLASHBACK_ATTACHMENT.to_string(),
+                fact: "index_unreadable".to_string(),
+                detail: "Attachment index is unreadable because the bag is not finalized."
+                    .to_string(),
+            });
+        }
+    }
+
+    match graph {
+        GraphAttachmentReading::Valid { ros2_entries } => {
+            let detail = if *ros2_entries > 0 {
+                format!(
+                    "Embedded graph parsed cleanly ({ros2_entries} ros2 entry/entries; resim never respawns ros2 entries)."
+                )
+            } else {
+                "Embedded graph parsed cleanly.".to_string()
+            };
+            items.push(EvidenceItem {
+                source: cerulion_bagd::GRAPH_YAML_ATTACHMENT.to_string(),
+                fact: "valid".to_string(),
+                detail,
+            });
+        }
+        GraphAttachmentReading::Invalid(err) => {
+            items.push(EvidenceItem {
+                source: cerulion_bagd::GRAPH_YAML_ATTACHMENT.to_string(),
+                fact: "invalid".to_string(),
+                detail: format!("Embedded graph failed to parse: {err}"),
+            });
+        }
+        GraphAttachmentReading::Absent => {
+            items.push(EvidenceItem {
+                source: cerulion_bagd::GRAPH_YAML_ATTACHMENT.to_string(),
+                fact: "absent".to_string(),
+                detail: "No graph.yaml attachment is present.".to_string(),
+            });
+        }
+        GraphAttachmentReading::IndexUnreadable => {}
+    }
+
+    if let Some(coord) = coordination {
+        match coord {
+            RecordedCoordination::Lockstep { stamped: true } => items.push(EvidenceItem {
+                source: cerulion_bagd::RECORDER_JSON_ATTACHMENT.to_string(),
+                fact: "coordination_lockstep".to_string(),
+                detail: "Coordination contract stamped as lockstep.".to_string(),
+            }),
+            RecordedCoordination::Lockstep { stamped: false } => {}
+            RecordedCoordination::FreeRun => items.push(EvidenceItem {
+                source: cerulion_bagd::RECORDER_JSON_ATTACHMENT.to_string(),
+                fact: "coordination_free_run".to_string(),
+                detail: "Coordination contract stamped as free_run.".to_string(),
+            }),
+            RecordedCoordination::Unreadable(why) => items.push(EvidenceItem {
+                source: cerulion_bagd::RECORDER_JSON_ATTACHMENT.to_string(),
+                fact: "coordination_unreadable".to_string(),
+                detail: format!("Coordination stamp is unreadable: {why}."),
+            }),
+        }
+    }
+
+    match trace {
+        TraceReading::Present { records: 0, .. } => {
+            items.push(EvidenceItem {
+                source: cerulion_bag::SCHEDULER_TRACE_TOPIC.to_string(),
+                fact: "empty".to_string(),
+                detail: "No scheduler-trace records are present.".to_string(),
+            });
+        }
+        TraceReading::Present {
+            records,
+            departure_records,
+            rank_first_steps,
+            ..
+        } => {
+            let steps_desc = if rank_first_steps.is_empty() {
+                "no step boundaries".to_string()
+            } else {
+                let parts: Vec<String> = rank_first_steps
+                    .iter()
+                    .map(|(r, s)| format!("rank {r} starts at step {s}"))
+                    .collect();
+                parts.join(", ")
+            };
+            items.push(EvidenceItem {
+                source: cerulion_bag::SCHEDULER_TRACE_TOPIC.to_string(),
+                fact: "present".to_string(),
+                detail: format!(
+                    "{records} scheduler-trace record(s) ({steps_desc}; {departure_records} departure record(s))."
+                ),
+            });
+        }
+        TraceReading::Unreadable(err) => {
+            items.push(EvidenceItem {
+                source: cerulion_bag::SCHEDULER_TRACE_TOPIC.to_string(),
+                fact: "unreadable".to_string(),
+                detail: format!("Scheduler trace could not be decoded: {err}"),
+            });
+        }
+        TraceReading::IndexUnreadable => {}
+    }
+
+    match trace_manifests {
+        TraceManifestsReading::Valid { worker_ranks } => {
+            items.push(EvidenceItem {
+                source: "__cerulion/trace_manifest_rank*.json".to_string(),
+                fact: "valid".to_string(),
+                detail: format!(
+                    "{} worker trace manifest(s) present (contiguous ranks 0..={}).",
+                    worker_ranks.len(),
+                    worker_ranks.last().copied().unwrap_or(0)
+                ),
+            });
+        }
+        TraceManifestsReading::Missing => {
+            items.push(EvidenceItem {
+                source: "__cerulion/trace_manifest_rank*.json".to_string(),
+                fact: "missing".to_string(),
+                detail: "No worker trace manifest attachment is present.".to_string(),
+            });
+        }
+        TraceManifestsReading::Invalid(why) => {
+            items.push(EvidenceItem {
+                source: "__cerulion/trace_manifest_rank*.json".to_string(),
+                fact: "invalid".to_string(),
+                detail: why.clone(),
+            });
+        }
+        TraceManifestsReading::Gap {
+            missing_rank,
+            present,
+        } => {
+            items.push(EvidenceItem {
+                source: "__cerulion/trace_manifest_rank*.json".to_string(),
+                fact: "rank_gap".to_string(),
+                detail: format!(
+                    "Worker trace manifests are missing rank {missing_rank} (present: {present:?})."
+                ),
+            });
+        }
+        TraceManifestsReading::IndexUnreadable => {}
+    }
+
+    match state_coverage {
+        StateCoverageReading::Present(sc) => {
+            let complete_nodes = sc.nodes.values().filter(|n| n.anchors_complete > 0).count();
+            items.push(EvidenceItem {
+                source: cerulion_bagd::STATE_COVERAGE_ATTACHMENT.to_string(),
+                fact: if sc.is_incomplete() {
+                    "incomplete".to_string()
+                } else {
+                    "complete".to_string()
+                },
+                detail: format!(
+                    "{} state record(s) across {} node(s) ({complete_nodes} with complete anchor(s); incomplete={}).",
+                    sc.records,
+                    sc.nodes.len(),
+                    sc.is_incomplete()
+                ),
+            });
+        }
+        StateCoverageReading::Malformed(err) => {
+            items.push(EvidenceItem {
+                source: cerulion_bagd::STATE_COVERAGE_ATTACHMENT.to_string(),
+                fact: "malformed".to_string(),
+                detail: format!("State coverage manifest failed to parse: {err}"),
+            });
+        }
+        StateCoverageReading::Absent | StateCoverageReading::IndexUnreadable => {}
+    }
+
+    match coverage {
+        CoverageReading::Present(cov) => {
+            let incomplete = cov.is_incomplete();
+            let gap_count = cov.gap_count();
+            let prefix_lost_topics = cov.prefix_lost_topics();
+            let pre_close_incomplete = cov.pre_close_drain_incomplete == Some(true);
+            let fact = if incomplete {
+                "incomplete"
+            } else if cov.enumerated {
+                "complete"
+            } else {
+                "present"
+            };
+            let mut detail = format!(
+                "{} tapped topic(s), {gap_count} coverage gap(s), enumerated={}",
+                cov.tapped.len(),
+                cov.enumerated
+            );
+            if prefix_lost_topics > 0 {
+                detail.push_str(&format!(", {prefix_lost_topics} topic(s) with lost prefix"));
+            }
+            if pre_close_incomplete {
+                detail.push_str(", pre-close drain incomplete");
+            }
+            if cov.enumeration_failures > 0 {
+                detail.push_str(&format!(
+                    ", {} failed enumeration scan(s)",
+                    cov.enumeration_failures
+                ));
+            }
+            detail.push('.');
+            items.push(EvidenceItem {
+                source: cerulion_bagd::RECORD_COVERAGE_ATTACHMENT.to_string(),
+                fact: fact.to_string(),
+                detail,
+            });
+        }
+        CoverageReading::Malformed(err) => {
+            items.push(EvidenceItem {
+                source: cerulion_bagd::RECORD_COVERAGE_ATTACHMENT.to_string(),
+                fact: "malformed".to_string(),
+                detail: format!("Record coverage manifest failed to parse: {err}"),
+            });
+        }
+        CoverageReading::AbsentPre942 | CoverageReading::IndexUnreadable => {}
+    }
+
+    if let StateRingsReading::Present {
+        verdict: Some(text),
+    } = state_rings
+    {
+        if !text.trim().is_empty() {
+            items.push(EvidenceItem {
+                source: "__cerulion/run.json".to_string(),
+                fact: "state_rings_decision".to_string(),
+                detail: text.trim().to_string(),
+            });
+        }
+    }
+
+    items
+}
+
+fn evaluate_replayability(
+    scan: &BagScan,
+    flashback: &FlashbackFullReading,
+    state_coverage: &StateCoverageReading,
+    graph: &GraphAttachmentReading,
+    coordination: Option<&RecordedCoordination>,
+    trace: &TraceReading,
+    trace_manifests: &TraceManifestsReading,
+) -> (ReplayabilityReport, Option<LimitingReason>) {
+    if !scan.finalized {
+        let report = ReplayabilityReport {
+            play_recorded_messages: ModeAssessment {
+                status: CapabilityStatus::Unsupported,
+                reason: "Bag is not finalized (no readable summary footer); `cerulion bag play` refuses unfinalized bags.".to_string(),
+            },
+            rerun_from_start: ModeAssessment {
+                status: CapabilityStatus::Unsupported,
+                reason: "Bag is not finalized; embedded graph and scheduler trace cannot be read."
+                    .to_string(),
+            },
+            resume_saved_window: ModeAssessment {
+                status: CapabilityStatus::Unsupported,
+                reason:
+                    "Bag is not finalized; embedded graph, scheduler trace, and checkpoints cannot be read."
+                        .to_string(),
+            },
+        };
+        return (
+            report,
+            Some(LimitingReason {
+                code: "bag_not_finalized".to_string(),
+                message: format!(
+                    "Bag is not finalized ({}), so it cannot be played or re-executed.",
+                    scan.completeness
+                ),
+            }),
+        );
+    }
+
+    let populated_channels = scan.channels.iter().filter(|c| c.frames > 0).count();
+    let playable_channels = scan
+        .channels
+        .iter()
+        .filter(|c| c.frames > 0 && c.schema_hash.is_some())
+        .count();
+    let playable_frames: u64 = scan
+        .channels
+        .iter()
+        .filter(|c| c.frames > 0 && c.schema_hash.is_some())
+        .map(|c| c.frames)
+        .sum();
+    let play_recorded_messages = if populated_channels == 0 {
+        ModeAssessment {
+            status: CapabilityStatus::Unsupported,
+            reason: "Bag carries 0 user frames to play.".to_string(),
+        }
+    } else if playable_channels == 0 {
+        ModeAssessment {
+            status: CapabilityStatus::Unsupported,
+            reason: format!(
+                "None of the {populated_channels} populated topic(s) carry a Cerulion schema descriptor hash; `cerulion bag play` refuses channels without one."
+            ),
+        }
+    } else if playable_channels < populated_channels {
+        let skipped = populated_channels - playable_channels;
+        ModeAssessment {
+            status: CapabilityStatus::Supported,
+            reason: format!(
+                "Partial playback: {playable_channels} of {populated_channels} populated topic(s) ({playable_frames} frame(s)) carry a Cerulion schema descriptor hash and can be played; {skipped} topic(s) without a descriptor hash will be skipped by `cerulion bag play`."
+            ),
+        }
+    } else {
+        ModeAssessment {
+            status: CapabilityStatus::Supported,
+            reason: format!(
+                "Finalized bag carries {playable_frames} user frame(s) across {playable_channels} topic(s) that can be played onto local shared memory."
+            ),
+        }
+    };
+
+    // Gate 1: readable coordination contract in recorder.json
+    if let Some(RecordedCoordination::Unreadable(why)) = coordination {
+        let msg = format!(
+            "Coordination contract in `__cerulion/recorder.json` is unreadable ({why}); `cerulion bag play --resim` refuses it."
+        );
+        return (
+            ReplayabilityReport {
+                play_recorded_messages,
+                rerun_from_start: ModeAssessment {
+                    status: CapabilityStatus::Unsupported,
+                    reason: msg.clone(),
+                },
+                resume_saved_window: ModeAssessment {
+                    status: CapabilityStatus::Unsupported,
+                    reason: msg.clone(),
+                },
+            },
+            Some(LimitingReason {
+                code: "unreadable_coordination".to_string(),
+                message: msg,
+            }),
+        );
+    }
+
+    // Gate 2: valid graph.yaml attachment
+    match graph {
+        GraphAttachmentReading::Absent | GraphAttachmentReading::IndexUnreadable => {
+            let msg = "Bag carries no `graph.yaml` attachment; without the recorded graph, nodes cannot be re-executed.".to_string();
+            return (
+                ReplayabilityReport {
+                    play_recorded_messages,
+                    rerun_from_start: ModeAssessment {
+                        status: CapabilityStatus::Unsupported,
+                        reason: msg.clone(),
+                    },
+                    resume_saved_window: ModeAssessment {
+                        status: CapabilityStatus::Unsupported,
+                        reason: msg.clone(),
+                    },
+                },
+                Some(LimitingReason {
+                    code: "missing_graph_yaml".to_string(),
+                    message: msg,
+                }),
+            );
+        }
+        GraphAttachmentReading::Invalid(err) => {
+            let msg = format!(
+                "Embedded `graph.yaml` failed to parse ({err}); re-execution is blocked until the graph is valid or migrated."
+            );
+            return (
+                ReplayabilityReport {
+                    play_recorded_messages,
+                    rerun_from_start: ModeAssessment {
+                        status: CapabilityStatus::Unsupported,
+                        reason: msg.clone(),
+                    },
+                    resume_saved_window: ModeAssessment {
+                        status: CapabilityStatus::Unsupported,
+                        reason: msg.clone(),
+                    },
+                },
+                Some(LimitingReason {
+                    code: "invalid_graph_yaml".to_string(),
+                    message: msg,
+                }),
+            );
+        }
+        GraphAttachmentReading::Valid { .. } => {}
+    }
+
+    // Gate 2b: worker trace manifests (`__cerulion/trace_manifest_rank<N>.json`),
+    // matching `replay_cmd::load_trace_manifests` (runs after graph.yaml and
+    // before the trace walk).
+    let worker_rank_count = match trace_manifests {
+        TraceManifestsReading::Valid { worker_ranks } => worker_ranks.len(),
+        TraceManifestsReading::Missing | TraceManifestsReading::IndexUnreadable => {
+            let msg = "Bag carries no worker trace manifest (`__cerulion/trace_manifest_rank0.json`); `cerulion bag play --resim` requires node-index mappings to re-execute.".to_string();
+            return (
+                ReplayabilityReport {
+                    play_recorded_messages,
+                    rerun_from_start: ModeAssessment {
+                        status: CapabilityStatus::Unsupported,
+                        reason: msg.clone(),
+                    },
+                    resume_saved_window: ModeAssessment {
+                        status: CapabilityStatus::Unsupported,
+                        reason: msg.clone(),
+                    },
+                },
+                Some(LimitingReason {
+                    code: "missing_trace_manifest".to_string(),
+                    message: msg,
+                }),
+            );
+        }
+        TraceManifestsReading::Invalid(why) => {
+            let msg = format!(
+                "Worker trace manifest is invalid ({why}); `cerulion bag play --resim` refuses invalid trace manifests."
+            );
+            return (
+                ReplayabilityReport {
+                    play_recorded_messages,
+                    rerun_from_start: ModeAssessment {
+                        status: CapabilityStatus::Unsupported,
+                        reason: msg.clone(),
+                    },
+                    resume_saved_window: ModeAssessment {
+                        status: CapabilityStatus::Unsupported,
+                        reason: msg.clone(),
+                    },
+                },
+                Some(LimitingReason {
+                    code: "invalid_trace_manifest".to_string(),
+                    message: msg,
+                }),
+            );
+        }
+        TraceManifestsReading::Gap {
+            missing_rank,
+            present,
+        } => {
+            let msg = format!(
+                "Worker trace manifests are non-contiguous: missing rank {missing_rank} (present: {present:?}); `cerulion bag play --resim` refuses rank gaps."
+            );
+            return (
+                ReplayabilityReport {
+                    play_recorded_messages,
+                    rerun_from_start: ModeAssessment {
+                        status: CapabilityStatus::Unsupported,
+                        reason: msg.clone(),
+                    },
+                    resume_saved_window: ModeAssessment {
+                        status: CapabilityStatus::Unsupported,
+                        reason: msg.clone(),
+                    },
+                },
+                Some(LimitingReason {
+                    code: "trace_manifest_gap".to_string(),
+                    message: msg,
+                }),
+            );
+        }
+    };
+
+    // Gate 3: scheduler trace channel
+    let (departure_records, rank_first_steps, rank_last_boundary_target_ns) = match trace {
+        TraceReading::Unreadable(err) => {
+            let msg = format!("Scheduler trace could not be decoded ({err}).");
+            return (
+                ReplayabilityReport {
+                    play_recorded_messages,
+                    rerun_from_start: ModeAssessment {
+                        status: CapabilityStatus::Unknown,
+                        reason: msg.clone(),
+                    },
+                    resume_saved_window: ModeAssessment {
+                        status: CapabilityStatus::Unknown,
+                        reason: msg.clone(),
+                    },
+                },
+                Some(LimitingReason {
+                    code: "unreadable_scheduler_trace".to_string(),
+                    message: msg,
+                }),
+            );
+        }
+        TraceReading::IndexUnreadable | TraceReading::Present { records: 0, .. } => {
+            let msg = "Bag carries no `__cerulion/scheduler_trace` records; re-execution requires a scheduler trace.".to_string();
+            return (
+                ReplayabilityReport {
+                    play_recorded_messages,
+                    rerun_from_start: ModeAssessment {
+                        status: CapabilityStatus::Unsupported,
+                        reason: msg.clone(),
+                    },
+                    resume_saved_window: ModeAssessment {
+                        status: CapabilityStatus::Unsupported,
+                        reason: msg.clone(),
+                    },
+                },
+                Some(LimitingReason {
+                    code: "no_scheduler_trace".to_string(),
+                    message: msg,
+                }),
+            );
+        }
+        TraceReading::Present {
+            departure_records,
+            rank_first_steps,
+            rank_last_boundary_target_ns,
+            ..
+        } => (
+            *departure_records,
+            rank_first_steps,
+            rank_last_boundary_target_ns,
+        ),
+    };
+
+    if departure_records > 0 {
+        let msg = format!(
+            "Scheduler trace contains {departure_records} departure (fault) boundary record(s); `cerulion bag play --resim` refuses fault-departure traces."
+        );
+        return (
+            ReplayabilityReport {
+                play_recorded_messages,
+                rerun_from_start: ModeAssessment {
+                    status: CapabilityStatus::Unsupported,
+                    reason: msg.clone(),
+                },
+                resume_saved_window: ModeAssessment {
+                    status: CapabilityStatus::Unsupported,
+                    reason: msg.clone(),
+                },
+            },
+            Some(LimitingReason {
+                code: "departure_in_trace".to_string(),
+                message: msg,
+            }),
+        );
+    }
+
+    if rank_first_steps.is_empty() {
+        let msg =
+            "Scheduler trace carries no step-boundary records; cannot establish a start or resume step."
+                .to_string();
+        return (
+            ReplayabilityReport {
+                play_recorded_messages,
+                rerun_from_start: ModeAssessment {
+                    status: CapabilityStatus::Unsupported,
+                    reason: msg.clone(),
+                },
+                resume_saved_window: ModeAssessment {
+                    status: CapabilityStatus::Unsupported,
+                    reason: msg.clone(),
+                },
+            },
+            Some(LimitingReason {
+                code: "no_step_boundary".to_string(),
+                message: msg,
+            }),
+        );
+    }
+
+    let is_free_run = matches!(coordination, Some(RecordedCoordination::FreeRun));
+    let starts_at_step_0 = if is_free_run {
+        rank_first_steps.values().all(|&step| step == 0)
+    } else {
+        rank_first_steps.get(&0).copied() == Some(0)
+    };
+    let min_first_step = rank_first_steps.values().copied().min().unwrap_or(0);
+
+    // Gate 4: Flashback capture manifest verdict (when present) vs ordinary recording
+    match flashback {
+        FlashbackFullReading::Malformed(err) => {
+            let msg = format!(
+                "Flashback manifest `__cerulion/flashback.json` is malformed ({err}); capture replayability cannot be confirmed."
+            );
+            let (rerun_from_start, resume_saved_window) = if starts_at_step_0 {
+                (
+                    ModeAssessment {
+                        status: CapabilityStatus::Unknown,
+                        reason: msg.clone(),
+                    },
+                    ModeAssessment {
+                        status: CapabilityStatus::Unsupported,
+                        reason: "Recorded trace begins at step 0; mid-run resume does not apply."
+                            .to_string(),
+                    },
+                )
+            } else {
+                (
+                    ModeAssessment {
+                        status: CapabilityStatus::Unsupported,
+                        reason: format!(
+                            "Recorded scheduler trace begins at step {min_first_step}, not step 0."
+                        ),
+                    },
+                    ModeAssessment {
+                        status: CapabilityStatus::Unknown,
+                        reason: msg.clone(),
+                    },
+                )
+            };
+            (
+                ReplayabilityReport {
+                    play_recorded_messages,
+                    rerun_from_start,
+                    resume_saved_window,
+                },
+                Some(LimitingReason {
+                    code: "malformed_flashback_manifest".to_string(),
+                    message: msg,
+                }),
+            )
+        }
+        FlashbackFullReading::Present(m) => {
+            let anchor = m.anchor.as_ref();
+            let resimmable = anchor.and_then(|a| a.resimmable);
+            let embedded = anchor.and_then(|a| a.embedded).unwrap_or(false);
+            let declared_through_ns = anchor.and_then(|a| a.resim_covered_through_ns);
+            let earliest_last_target_ns = rank_last_boundary_target_ns.values().copied().min();
+            let manifest_reason = anchor
+                .and_then(|a| a.resimmable_reason.as_deref())
+                .map(str::trim)
+                .filter(|s| !s.is_empty());
+
+            // Match `replay_engine::resolve_covered_range`: if the manifest declares
+            // `resim_covered_through_ns` past the earliest rank's last kept step boundary
+            // (e.g., after `cerulion bag slice` keeps attachments verbatim while trimming
+            // the trace), replay refuses the bag.
+            if let (Some(declared), Some(earliest)) = (declared_through_ns, earliest_last_target_ns)
+            {
+                if declared > earliest {
+                    let msg = format!(
+                        "Flashback manifest declares resim_covered_through_ns={declared} ns, which exceeds the retained scheduler trace endpoint ({earliest} ns); `cerulion bag play --resim` refuses over-declared ranges."
+                    );
+                    return (
+                        ReplayabilityReport {
+                            play_recorded_messages,
+                            rerun_from_start: ModeAssessment {
+                                status: CapabilityStatus::Unsupported,
+                                reason: msg.clone(),
+                            },
+                            resume_saved_window: ModeAssessment {
+                                status: CapabilityStatus::Unsupported,
+                                reason: msg.clone(),
+                            },
+                        },
+                        Some(LimitingReason {
+                            code: "trace_shorter_than_declared_range".to_string(),
+                            message: msg,
+                        }),
+                    );
+                }
+            }
+
+            match resimmable {
+                Some(false) => {
+                    let fallback = if !embedded && !starts_at_step_0 {
+                        "No checkpoint is embedded in this mid-run capture, so the saved window cannot be resumed."
+                    } else {
+                        "Capture manifest marks this capture as not resimmable."
+                    };
+                    let why = manifest_reason.unwrap_or(fallback).to_string();
+                    let code = if !embedded && !starts_at_step_0 {
+                        "no_checkpoint"
+                    } else {
+                        "flashback_not_resimmable"
+                    };
+                    let (rerun_from_start, resume_saved_window) = if starts_at_step_0 {
+                        (
+                            ModeAssessment {
+                                status: CapabilityStatus::Unsupported,
+                                reason: why.clone(),
+                            },
+                            ModeAssessment {
+                                status: CapabilityStatus::Unsupported,
+                                reason: "No usable mid-run checkpoint; capture begins at step 0 and is marked not resimmable.".to_string(),
+                            },
+                        )
+                    } else {
+                        (
+                            ModeAssessment {
+                                status: CapabilityStatus::Unsupported,
+                                reason: format!(
+                                    "Recorded scheduler trace begins at step {min_first_step}, not step 0."
+                                ),
+                            },
+                            ModeAssessment {
+                                status: CapabilityStatus::Unsupported,
+                                reason: why.clone(),
+                            },
+                        )
+                    };
+                    (
+                        ReplayabilityReport {
+                            play_recorded_messages,
+                            rerun_from_start,
+                            resume_saved_window,
+                        },
+                        Some(LimitingReason {
+                            code: code.to_string(),
+                            message: why,
+                        }),
+                    )
+                }
+                Some(true) => {
+                    if starts_at_step_0 {
+                        // Short run or capture reaching step 0: can rerun from start even with no checkpoint.
+                        let resume_reason = if embedded {
+                            "Capture reaches step 0; rerunning from the start is preferred over mid-run resume.".to_string()
+                        } else {
+                            "No checkpoint is embedded; this capture reaches step 0, so rerun from the start instead of mid-run resume.".to_string()
+                        };
+                        (
+                            ReplayabilityReport {
+                                play_recorded_messages,
+                                rerun_from_start: ModeAssessment {
+                                    status: CapabilityStatus::Supported,
+                                    reason: "Recorded graph and scheduler trace starting at step 0 are present; no checkpoint is required to rerun from the start.".to_string(),
+                                },
+                                resume_saved_window: ModeAssessment {
+                                    status: CapabilityStatus::Unsupported,
+                                    reason: resume_reason,
+                                },
+                            },
+                            None,
+                        )
+                    } else if embedded {
+                        // `judge_resimmable` (which wrote `resimmable: true`) already verified
+                        // complete checkpoints for every node that fires in the retained window.
+                        // `complete < nodes` is valid when an idle node has a skipped anchor, so
+                        // do not reject on aggregate counts here.
+                        (
+                            ReplayabilityReport {
+                                play_recorded_messages,
+                                rerun_from_start: ModeAssessment {
+                                    status: CapabilityStatus::Unsupported,
+                                    reason: format!(
+                                        "Recorded scheduler trace begins mid-run at step {min_first_step}, not step 0."
+                                    ),
+                                },
+                                resume_saved_window: ModeAssessment {
+                                    status: CapabilityStatus::Supported,
+                                    reason: "Recorded graph, mid-run scheduler trace, and embedded checkpoint covering the executed nodes are present to resume the saved window.".to_string(),
+                                },
+                            },
+                            None,
+                        )
+                    } else {
+                        let msg = "Mid-run resume requires an embedded checkpoint, which this capture does not carry.".to_string();
+                        (
+                            ReplayabilityReport {
+                                play_recorded_messages,
+                                rerun_from_start: ModeAssessment {
+                                    status: CapabilityStatus::Unsupported,
+                                    reason: format!(
+                                        "Recorded scheduler trace begins mid-run at step {min_first_step}, not step 0."
+                                    ),
+                                },
+                                resume_saved_window: ModeAssessment {
+                                    status: CapabilityStatus::Unsupported,
+                                    reason: msg.clone(),
+                                },
+                            },
+                            Some(LimitingReason {
+                                code: "no_checkpoint".to_string(),
+                                message: msg,
+                            }),
+                        )
+                    }
+                }
+                None => {
+                    // Older flashback manifest without an `anchor.resimmable` verdict.
+                    evaluate_without_flashback_verdict(
+                        play_recorded_messages,
+                        starts_at_step_0,
+                        min_first_step,
+                        is_free_run,
+                        worker_rank_count,
+                        state_coverage,
+                    )
+                }
+            }
+        }
+        FlashbackFullReading::Absent | FlashbackFullReading::IndexUnreadable => {
+            evaluate_without_flashback_verdict(
+                play_recorded_messages,
+                starts_at_step_0,
+                min_first_step,
+                is_free_run,
+                worker_rank_count,
+                state_coverage,
+            )
+        }
+    }
+}
+
+fn evaluate_without_flashback_verdict(
+    play_recorded_messages: ModeAssessment,
+    starts_at_step_0: bool,
+    min_first_step: u64,
+    is_free_run: bool,
+    worker_rank_count: usize,
+    state_coverage: &StateCoverageReading,
+) -> (ReplayabilityReport, Option<LimitingReason>) {
+    if starts_at_step_0 {
+        return (
+            ReplayabilityReport {
+                play_recorded_messages,
+                rerun_from_start: ModeAssessment {
+                    status: CapabilityStatus::Supported,
+                    reason: "Recorded graph and scheduler trace starting at step 0 are present; no checkpoint is required to rerun from the start.".to_string(),
+                },
+                resume_saved_window: ModeAssessment {
+                    status: CapabilityStatus::Unsupported,
+                    reason: "Recording begins at step 0; rerun from the start instead of mid-run resume.".to_string(),
+                },
+            },
+            None,
+        );
+    }
+
+    let rerun_from_start = ModeAssessment {
+        status: CapabilityStatus::Unsupported,
+        reason: format!(
+            "Recorded scheduler trace begins mid-run at step {min_first_step}, not step 0."
+        ),
+    };
+
+    if is_free_run && worker_rank_count > 1 {
+        let msg = format!(
+            "Mid-run resume of multi-worker free-run recordings ({worker_rank_count} worker ranks) is not supported."
+        );
+        return (
+            ReplayabilityReport {
+                play_recorded_messages,
+                rerun_from_start,
+                resume_saved_window: ModeAssessment {
+                    status: CapabilityStatus::Unsupported,
+                    reason: msg.clone(),
+                },
+            },
+            Some(LimitingReason {
+                code: "free_run_resume_unsupported".to_string(),
+                message: msg,
+            }),
+        );
+    }
+
+    match state_coverage {
+        StateCoverageReading::Present(sc) => {
+            let has_complete = sc.nodes.values().any(|n| n.anchors_complete > 0);
+            if !sc.is_incomplete() && has_complete {
+                let anchor_step = min_first_step.saturating_sub(1);
+                let msg = format!(
+                    "Aggregate node-state checkpoints are present in `__cerulion/state_coverage.json`, but per-node checkpoint coverage at step {anchor_step} for the executed suffix nodes is not established without checking the state records during `cerulion bag play --resim`."
+                );
+                (
+                    ReplayabilityReport {
+                        play_recorded_messages,
+                        rerun_from_start,
+                        resume_saved_window: ModeAssessment {
+                            status: CapabilityStatus::Unknown,
+                            reason: msg.clone(),
+                        },
+                    },
+                    Some(LimitingReason {
+                        code: "checkpoint_step_unverified".to_string(),
+                        message: msg,
+                    }),
+                )
+            } else {
+                let msg = "Node-state checkpoint coverage is incomplete, so mid-run resume cannot restore every node.".to_string();
+                (
+                    ReplayabilityReport {
+                        play_recorded_messages,
+                        rerun_from_start,
+                        resume_saved_window: ModeAssessment {
+                            status: CapabilityStatus::Unsupported,
+                            reason: msg.clone(),
+                        },
+                    },
+                    Some(LimitingReason {
+                        code: "incomplete_checkpoint".to_string(),
+                        message: msg,
+                    }),
+                )
+            }
+        }
+        StateCoverageReading::Malformed(err) => {
+            let msg = format!(
+                "Node-state manifest `__cerulion/state_coverage.json` is malformed ({err}); checkpoint coverage cannot be confirmed."
+            );
+            (
+                ReplayabilityReport {
+                    play_recorded_messages,
+                    rerun_from_start,
+                    resume_saved_window: ModeAssessment {
+                        status: CapabilityStatus::Unknown,
+                        reason: msg.clone(),
+                    },
+                },
+                Some(LimitingReason {
+                    code: "malformed_state_coverage".to_string(),
+                    message: msg,
+                }),
+            )
+        }
+        StateCoverageReading::Absent | StateCoverageReading::IndexUnreadable => {
+            let msg = "No node-state checkpoint manifest is present; mid-run resume requires a checkpoint.".to_string();
+            (
+                ReplayabilityReport {
+                    play_recorded_messages,
+                    rerun_from_start,
+                    resume_saved_window: ModeAssessment {
+                        status: CapabilityStatus::Unsupported,
+                        reason: msg.clone(),
+                    },
+                },
+                Some(LimitingReason {
+                    code: "no_checkpoint".to_string(),
+                    message: msg,
+                }),
+            )
+        }
+    }
+}
+
+fn choose_next_step(bag_path: &str, replayability: &ReplayabilityReport) -> NextStep {
+    let quoted = shell_quote_arg(bag_path);
+    if replayability.rerun_from_start.status == CapabilityStatus::Supported
+        || replayability.resume_saved_window.status == CapabilityStatus::Supported
+    {
+        NextStep {
+            action: NextStepAction::ResimVerify,
+            command: Some(format!("cerulion bag play {quoted} --resim all --verify")),
+            summary: "Re-execute the recorded graph against your workspace builds and verify outputs against the bag.".to_string(),
+        }
+    } else if replayability.play_recorded_messages.status == CapabilityStatus::Supported {
+        NextStep {
+            action: NextStepAction::PlayRecordedMessages,
+            command: Some(format!("cerulion bag play {quoted}")),
+            summary: "Play recorded messages onto local shared memory (graph re-execution is unavailable for this bag).".to_string(),
+        }
+    } else {
+        NextStep {
+            action: NextStepAction::ReRecord,
+            command: None,
+            summary:
+                "Capture a new finalized recording; this file cannot be played or re-executed."
+                    .to_string(),
+        }
+    }
+}
+
+fn shell_quote_arg(s: &str) -> String {
+    if !s.is_empty()
+        && s.bytes().all(|b| {
+            b.is_ascii_alphanumeric() || matches!(b, b'/' | b'.' | b'_' | b'-' | b'+' | b':')
+        })
+    {
+        s.to_string()
+    } else {
+        format!("'{}'", s.replace('\'', "'\\''"))
+    }
+}
+
+fn build_unknowns(
+    scan: &BagScan,
+    trigger: &TriggerReport,
+    flashback: &FlashbackFullReading,
+    coverage: &CoverageReading,
+    state_rings: &StateRingsReading,
+    replayability: &ReplayabilityReport,
+) -> Vec<String> {
+    let mut unknowns = Vec::new();
+
+    if !scan.finalized {
+        unknowns.push(
+            "Attachment manifests (flashback.json, graph.yaml, record_coverage.json, state_coverage.json) could not be read because the bag has no readable summary footer.".to_string(),
+        );
+        return unknowns;
+    }
+
+    if replayability.rerun_from_start.status == CapabilityStatus::Supported
+        || replayability.resume_saved_window.status == CapabilityStatus::Supported
+    {
+        unknowns.push(
+            "Whether matching workspace node builds, runtime parameters, and host environment are available cannot be established from the bag file alone.".to_string(),
+        );
+        unknowns.push(
+            "This file alone does not prove that a replay has been run or succeeded.".to_string(),
+        );
+    }
+
+    if trigger.status == TriggerStatus::Unknown {
+        unknowns.push(
+            "Why this window was captured and when it was triggered cannot be established from the file.".to_string(),
+        );
+    } else if trigger.timestamp_clock == TimestampClock::RecorderClock {
+        unknowns.push(
+            "Wall-clock (UTC) time of the trigger is not stored in `__cerulion/flashback.json`; window timestamps are on the recorder clock.".to_string(),
+        );
+    }
+
+    if matches!(flashback, FlashbackFullReading::Malformed(_)) {
+        unknowns.push(
+            "Capture metadata in `__cerulion/flashback.json` could not be decoded.".to_string(),
+        );
+    }
+
+    match coverage {
+        CoverageReading::AbsentPre942 | CoverageReading::IndexUnreadable => {
+            unknowns.push(
+                "Whether other live topics existed on the machine during recording cannot be established (no record coverage manifest).".to_string(),
+            );
+        }
+        CoverageReading::Malformed(_) => {
+            unknowns.push(
+                "Record coverage manifest `__cerulion/record_coverage.json` could not be decoded, so live-topic coverage is unknown.".to_string(),
+            );
+        }
+        CoverageReading::Present(cov) if !cov.enumerated => {
+            unknowns.push(
+                "Live-service enumeration did not run during recording, so unrecorded live topics on the machine are unknown.".to_string(),
+            );
+        }
+        CoverageReading::Present(cov) if cov.enumeration_failures > 0 => {
+            unknowns.push(format!(
+                "{} live-topic enumeration scan(s) failed during recording, so the list of unrecorded live topics may be incomplete.",
+                cov.enumeration_failures
+            ));
+        }
+        CoverageReading::Present(_) => {}
+    }
+
+    if matches!(
+        state_rings,
+        StateRingsReading::Present { verdict: None } | StateRingsReading::UnreadableValue { .. }
+    ) {
+        unknowns.push(
+            "Whether this mid-run attach swept or declined the run's node-state rings could not be established from `__cerulion/run.json`.".to_string(),
+        );
+    }
+
+    if replayability.resume_saved_window.status == CapabilityStatus::Unknown
+        && matches!(flashback, FlashbackFullReading::Absent)
+    {
+        unknowns.push(
+            "Per-node checkpoint coverage at the exact resume step was not verified from aggregate `__cerulion/state_coverage.json` alone.".to_string(),
+        );
+    }
+
+    unknowns
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::bag_cmd::ChannelScan;
+    use cerulion_bagd::{RecordCoverage, StateCoverage, StateNodeCoverage};
+    use std::collections::BTreeSet;
+
+    fn sample_scan(finalized: bool, frames: u64) -> BagScan {
+        BagScan {
+            channels: if frames > 0 {
+                vec![ChannelScan {
+                    topic: "/imu".to_string(),
+                    schema_name: "sensor_msgs/msg/Imu".to_string(),
+                    schema_hash: Some(0x1122_3344_5566_7788),
+                    hash_recipe: Some(2),
+                    current_hash: None,
+                    frames,
+                    max_frame_len: 128,
+                    first_log_time: Some(1_000),
+                    last_log_time: Some(2_000),
+                }]
+            } else {
+                Vec::new()
+            },
+            total_frames: frames,
+            backwards_log_times: 0,
+            headerless_frames: 0,
+            legacy_wire_header_topics: Vec::new(),
+            legacy_passthrough_frames: 0,
+            legacy_upgrade_bytes: 0,
+            earlier_hash_topics: Vec::new(),
+            earlier_hash_unmatched: Vec::new(),
+            span_ns: (frames > 1).then_some(1_000),
+            completeness: if finalized {
+                "finalized".to_string()
+            } else {
+                "NOT FINALIZED - no readable summary footer".to_string()
+            },
+            finalized,
+        }
+    }
+
+    fn base_inputs() -> BagInfoInputs {
+        BagInfoInputs {
+            bag_path: "test.mcap".to_string(),
+            scan: sample_scan(true, 10),
+            completeness_status: CompletenessStatus::Finalized,
+            flashback: FlashbackFullReading::Absent,
+            coverage: CoverageReading::AbsentPre942,
+            state_coverage: StateCoverageReading::Absent,
+            state_rings: StateRingsReading::NotAnAttach,
+            graph: GraphAttachmentReading::Valid { ros2_entries: 0 },
+            coordination: Some(RecordedCoordination::Lockstep { stamped: true }),
+            trace: TraceReading::Present {
+                records: 20,
+                departure_records: 0,
+                rank_first_steps: BTreeMap::from([(0, 0)]),
+                rank_last_boundary_target_ns: BTreeMap::from([(0, 10_000_000_000)]),
+            },
+            trace_manifests: TraceManifestsReading::Valid {
+                worker_ranks: vec![0],
+            },
+        }
+    }
+
+    #[test]
+    fn ordinary_recording_from_step_0_supports_play_and_rerun_not_resume() {
+        let report = evaluate_bag_info(base_inputs());
+        assert_eq!(report.report_version, REPORT_VERSION);
+        assert_eq!(report.kind, BagKind::Recording);
+        assert_eq!(report.trigger.status, TriggerStatus::NotApplicable);
+        assert_eq!(
+            report.replayability.play_recorded_messages.status,
+            CapabilityStatus::Supported
+        );
+        assert_eq!(
+            report.replayability.rerun_from_start.status,
+            CapabilityStatus::Supported
+        );
+        assert_eq!(
+            report.replayability.resume_saved_window.status,
+            CapabilityStatus::Unsupported
+        );
+        assert!(report.limiting_reason.is_none());
+        assert_eq!(report.next_step.action, NextStepAction::ResimVerify);
+        assert_eq!(
+            report.next_step.command.as_deref(),
+            Some("cerulion bag play test.mcap --resim all --verify")
+        );
+        assert!(report
+            .unknowns
+            .iter()
+            .any(|u| u.contains("does not prove that a replay has been run or succeeded")));
+    }
+
+    #[test]
+    fn short_flashback_capture_without_checkpoint_can_still_rerun_from_start() {
+        let mut inputs = base_inputs();
+        inputs.flashback = FlashbackFullReading::Present(Box::new(FlashbackManifestFull {
+            version: Some(1),
+            seq: Some(3),
+            pinned: Some(false),
+            frames: Some(10),
+            span_ms: Some(4_000),
+            achieved_span_ms: Some(4_000),
+            coverage_shortfall_ms: Some(0),
+            floor_ns: Some(0),
+            achieved_from_ns: Some(0),
+            ended_ns: Some(4_000_000_000),
+            window_span_ms: Some(30_000),
+            causes: vec![FlashbackCauseRaw {
+                kind: "manual".to_string(),
+                subject: "operator".to_string(),
+                detail: "early trigger".to_string(),
+            }],
+            causes_dropped: Some(0),
+            causes_dropped_exact: Some(true),
+            anchor: Some(FlashbackAnchorRaw {
+                embedded: Some(false),
+                reason: Some("no_checkpoint_yet".to_string()),
+                resimmable: Some(true),
+                resimmable_reason: Some("Trace starts at step 0.".to_string()),
+                ..Default::default()
+            }),
+            ..Default::default()
+        }));
+
+        let report = evaluate_bag_info(inputs);
+        assert_eq!(report.kind, BagKind::FlashbackCapture);
+        assert_eq!(report.trigger.status, TriggerStatus::Known);
+        assert_eq!(report.trigger.causes.len(), 1);
+        assert_eq!(report.trigger.causes[0].kind, "manual");
+        assert_eq!(report.trigger.timestamp_ns, Some(4_000_000_000));
+        assert_eq!(
+            report.trigger.timestamp_clock,
+            TimestampClock::RecorderClock
+        );
+        assert_eq!(
+            report.replayability.rerun_from_start.status,
+            CapabilityStatus::Supported
+        );
+        assert_eq!(
+            report.replayability.resume_saved_window.status,
+            CapabilityStatus::Unsupported
+        );
+        assert!(
+            report.limiting_reason.is_none(),
+            "short run starting at step 0 must not be marked unusable"
+        );
+        assert_eq!(report.next_step.action, NextStepAction::ResimVerify);
+    }
+
+    #[test]
+    fn mid_run_flashback_with_embedded_complete_numeric_anchor_supports_resume() {
+        let mut inputs = base_inputs();
+        inputs.trace = TraceReading::Present {
+            records: 50,
+            departure_records: 0,
+            rank_first_steps: BTreeMap::from([(0, 120)]),
+            rank_last_boundary_target_ns: BTreeMap::from([(0, 90_000_000_000)]),
+        };
+        let raw_json = r#"{
+            "version": 1,
+            "seq": 7,
+            "ended_ns": 90000000000,
+            "causes": [{"kind": "monitor_verdict", "subject": "stalled:local:/cmd_vel", "detail": "topic stalled for 500ms"}],
+            "anchor": {
+                "embedded": true,
+                "run_id": 1,
+                "step": 119,
+                "nodes": 2,
+                "complete": 2,
+                "records": 2,
+                "resimmable": true,
+                "resim_covered_through_ns": 90000000000,
+                "resimmable_reason": "Capture carries a complete anchor."
+            }
+        }"#;
+        let parsed: FlashbackManifestFull =
+            serde_json::from_str(raw_json).expect("numeric complete count must deserialize");
+        inputs.flashback = FlashbackFullReading::Present(Box::new(parsed));
+
+        let report = evaluate_bag_info(inputs);
+        assert_eq!(report.trigger.status, TriggerStatus::Known);
+        assert_eq!(report.trigger.causes[0].kind, "monitor_verdict");
+        assert_eq!(
+            report.replayability.rerun_from_start.status,
+            CapabilityStatus::Unsupported
+        );
+        assert_eq!(
+            report.replayability.resume_saved_window.status,
+            CapabilityStatus::Supported
+        );
+        assert!(report.limiting_reason.is_none());
+        assert_eq!(report.next_step.action, NextStepAction::ResimVerify);
+    }
+
+    #[test]
+    fn mid_run_flashback_with_idle_node_partial_count_and_resimmable_true_supports_resume() {
+        let mut inputs = base_inputs();
+        inputs.trace = TraceReading::Present {
+            records: 50,
+            departure_records: 0,
+            rank_first_steps: BTreeMap::from([(0, 120)]),
+            rank_last_boundary_target_ns: BTreeMap::from([(0, 90_000_000_000)]),
+        };
+        inputs.flashback = FlashbackFullReading::Present(Box::new(FlashbackManifestFull {
+            seq: Some(7),
+            ended_ns: Some(90_000_000_000),
+            causes: vec![FlashbackCauseRaw {
+                kind: "manual".to_string(),
+                subject: "operator".to_string(),
+                detail: "idle node skipped anchor".to_string(),
+            }],
+            anchor: Some(FlashbackAnchorRaw {
+                embedded: Some(true),
+                step: Some(119),
+                nodes: Some(2),
+                complete: Some(1),
+                resimmable: Some(true),
+                resim_covered_through_ns: Some(90_000_000_000),
+                ..Default::default()
+            }),
+            ..Default::default()
+        }));
+
+        let report = evaluate_bag_info(inputs);
+        assert_eq!(
+            report.replayability.rerun_from_start.status,
+            CapabilityStatus::Unsupported
+        );
+        assert_eq!(
+            report.replayability.resume_saved_window.status,
+            CapabilityStatus::Supported
+        );
+        assert!(report.limiting_reason.is_none());
+        assert_eq!(report.next_step.action, NextStepAction::ResimVerify);
+    }
+
+    #[test]
+    fn sliced_flashback_whose_trace_ends_before_declared_covered_range_is_rejected() {
+        let mut inputs = base_inputs();
+        inputs.trace = TraceReading::Present {
+            records: 20,
+            departure_records: 0,
+            rank_first_steps: BTreeMap::from([(0, 120)]),
+            rank_last_boundary_target_ns: BTreeMap::from([(0, 50_000_000_000)]),
+        };
+        inputs.flashback = FlashbackFullReading::Present(Box::new(FlashbackManifestFull {
+            seq: Some(9),
+            ended_ns: Some(90_000_000_000),
+            causes: vec![FlashbackCauseRaw {
+                kind: "manual".to_string(),
+                subject: "operator".to_string(),
+                detail: "sliced".to_string(),
+            }],
+            anchor: Some(FlashbackAnchorRaw {
+                embedded: Some(true),
+                step: Some(119),
+                nodes: Some(1),
+                complete: Some(1),
+                resimmable: Some(true),
+                resim_covered_through_ns: Some(90_000_000_000),
+                ..Default::default()
+            }),
+            ..Default::default()
+        }));
+
+        let report = evaluate_bag_info(inputs);
+        assert_eq!(
+            report.replayability.rerun_from_start.status,
+            CapabilityStatus::Unsupported
+        );
+        assert_eq!(
+            report.replayability.resume_saved_window.status,
+            CapabilityStatus::Unsupported
+        );
+        assert_eq!(
+            report.limiting_reason.as_ref().map(|r| r.code.as_str()),
+            Some("trace_shorter_than_declared_range")
+        );
+        assert_eq!(
+            report.next_step.action,
+            NextStepAction::PlayRecordedMessages
+        );
+    }
+
+    #[test]
+    fn mid_run_flashback_without_checkpoint_never_claims_resume() {
+        let mut inputs = base_inputs();
+        inputs.trace = TraceReading::Present {
+            records: 50,
+            departure_records: 0,
+            rank_first_steps: BTreeMap::from([(0, 120)]),
+            rank_last_boundary_target_ns: BTreeMap::from([(0, 90_000_000_000)]),
+        };
+        inputs.flashback = FlashbackFullReading::Present(Box::new(FlashbackManifestFull {
+            seq: Some(8),
+            ended_ns: Some(90_000_000_000),
+            causes: vec![FlashbackCauseRaw {
+                kind: "estop".to_string(),
+                subject: "safety".to_string(),
+                detail: "estop pressed".to_string(),
+            }],
+            anchor: Some(FlashbackAnchorRaw {
+                embedded: Some(false),
+                reason: Some("evicted".to_string()),
+                resimmable: Some(false),
+                resimmable_reason: Some("No checkpoint covers step 120.".to_string()),
+                ..Default::default()
+            }),
+            ..Default::default()
+        }));
+
+        let report = evaluate_bag_info(inputs);
+        assert_eq!(
+            report.replayability.play_recorded_messages.status,
+            CapabilityStatus::Supported
+        );
+        assert_eq!(
+            report.replayability.rerun_from_start.status,
+            CapabilityStatus::Unsupported
+        );
+        assert_eq!(
+            report.replayability.resume_saved_window.status,
+            CapabilityStatus::Unsupported
+        );
+        assert_eq!(
+            report.limiting_reason.as_ref().map(|r| r.code.as_str()),
+            Some("no_checkpoint")
+        );
+        assert_eq!(
+            report.next_step.action,
+            NextStepAction::PlayRecordedMessages
+        );
+    }
+
+    #[test]
+    fn mid_run_attach_recording_with_only_aggregate_state_coverage_reports_resume_unknown() {
+        let mut inputs = base_inputs();
+        inputs.trace = TraceReading::Present {
+            records: 30,
+            departure_records: 0,
+            rank_first_steps: BTreeMap::from([(0, 40)]),
+            rank_last_boundary_target_ns: BTreeMap::from([(0, 50_000_000_000)]),
+        };
+        let mut sc = StateCoverage {
+            version: 1,
+            attached_mid_run: true,
+            armed: None,
+            rings_declared: 1,
+            ring_ranks: BTreeMap::new(),
+            state_record_format_version: Some(1),
+            ranks_discovered: vec![0],
+            ranks_missing: Vec::new(),
+            rings_unavailable: BTreeMap::new(),
+            records: 2,
+            head_records_discarded: 0,
+            malformed_records: 0,
+            foreign_run_records: 0,
+            nodes: BTreeMap::new(),
+            unattributed_indices: BTreeMap::new(),
+        };
+        sc.nodes.insert(
+            "controller".to_string(),
+            StateNodeCoverage {
+                ring: "r0".to_string(),
+                node_idx: Some(0),
+                anchors_complete: 2,
+                anchors_torn: 0,
+                anchors_skipped: 0,
+                anchors_skipped_after_complete: 0,
+                skip_causes: BTreeMap::new(),
+                last_complete_step: Some(39),
+                bytes: 64,
+            },
+        );
+        inputs.state_coverage = StateCoverageReading::Present(Box::new(sc));
+
+        let report = evaluate_bag_info(inputs);
+        assert_eq!(
+            report.replayability.rerun_from_start.status,
+            CapabilityStatus::Unsupported
+        );
+        assert_eq!(
+            report.replayability.resume_saved_window.status,
+            CapabilityStatus::Unknown
+        );
+        assert_eq!(
+            report.limiting_reason.as_ref().map(|r| r.code.as_str()),
+            Some("checkpoint_step_unverified")
+        );
+        assert_eq!(
+            report.next_step.action,
+            NextStepAction::PlayRecordedMessages
+        );
+    }
+
+    #[test]
+    fn foreign_mcap_without_schema_descriptors_is_not_recommended_for_play() {
+        let mut inputs = base_inputs();
+        inputs.graph = GraphAttachmentReading::Absent;
+        inputs.trace = TraceReading::Present {
+            records: 0,
+            departure_records: 0,
+            rank_first_steps: BTreeMap::new(),
+            rank_last_boundary_target_ns: BTreeMap::new(),
+        };
+        inputs.scan.channels[0].schema_hash = None;
+
+        let report = evaluate_bag_info(inputs);
+        assert_eq!(
+            report.replayability.play_recorded_messages.status,
+            CapabilityStatus::Unsupported
+        );
+        assert_eq!(report.next_step.action, NextStepAction::ReRecord);
+    }
+
+    #[test]
+    fn mixed_schema_descriptor_channels_report_partial_playback() {
+        let mut inputs = base_inputs();
+        inputs.scan.channels.push(ChannelScan {
+            topic: "/foreign".to_string(),
+            schema_name: "unknown".to_string(),
+            schema_hash: None,
+            hash_recipe: None,
+            current_hash: None,
+            frames: 5,
+            max_frame_len: 32,
+            first_log_time: Some(1_000),
+            last_log_time: Some(2_000),
+        });
+        inputs.scan.total_frames += 5;
+
+        let report = evaluate_bag_info(inputs);
+        assert_eq!(
+            report.replayability.play_recorded_messages.status,
+            CapabilityStatus::Supported
+        );
+        assert!(
+            report
+                .replayability
+                .play_recorded_messages
+                .reason
+                .contains("Partial playback"),
+            "expected partial playback wording, got: {}",
+            report.replayability.play_recorded_messages.reason
+        );
+    }
+
+    #[test]
+    fn record_coverage_evidence_honors_lost_prefix_and_incomplete_pre_close_drain() {
+        let cov_prefix: RecordCoverage = serde_json::from_value(serde_json::json!({
+            "version": 1,
+            "enumerated": true,
+            "tapped": {
+                "/imu": {
+                    "source": "declared",
+                    "frames_recorded": 10,
+                    "attached_late": false,
+                    "prefix_lost": 3
+                }
+            },
+            "untapped": {}
+        }))
+        .expect("deserialize RecordCoverage with prefix_lost");
+        let mut inputs = base_inputs();
+        inputs.coverage = CoverageReading::Present(cov_prefix);
+        let report_prefix = evaluate_bag_info(inputs);
+        let cov_ev = report_prefix
+            .evidence
+            .iter()
+            .find(|e| e.source == cerulion_bagd::RECORD_COVERAGE_ATTACHMENT)
+            .expect("record coverage evidence");
+        assert_eq!(cov_ev.fact, "incomplete");
+        assert!(cov_ev.detail.contains("lost prefix"));
+
+        let cov_drain = RecordCoverage {
+            version: 1,
+            enumerated: true,
+            pre_close_drain_incomplete: Some(true),
+            ..Default::default()
+        };
+        let mut inputs2 = base_inputs();
+        inputs2.coverage = CoverageReading::Present(cov_drain);
+        let report_drain = evaluate_bag_info(inputs2);
+        let drain_ev = report_drain
+            .evidence
+            .iter()
+            .find(|e| e.source == cerulion_bagd::RECORD_COVERAGE_ATTACHMENT)
+            .expect("record coverage evidence");
+        assert_eq!(drain_ev.fact, "incomplete");
+        assert!(drain_ev.detail.contains("pre-close drain incomplete"));
+    }
+
+    #[test]
+    fn bare_topic_recording_without_graph_or_trace_supports_play_only() {
+        let mut inputs = base_inputs();
+        inputs.graph = GraphAttachmentReading::Absent;
+        inputs.trace = TraceReading::Present {
+            records: 0,
+            departure_records: 0,
+            rank_first_steps: BTreeMap::new(),
+            rank_last_boundary_target_ns: BTreeMap::new(),
+        };
+
+        let report = evaluate_bag_info(inputs);
+        assert_eq!(
+            report.replayability.play_recorded_messages.status,
+            CapabilityStatus::Supported
+        );
+        assert_eq!(
+            report.replayability.rerun_from_start.status,
+            CapabilityStatus::Unsupported
+        );
+        assert_eq!(
+            report.replayability.resume_saved_window.status,
+            CapabilityStatus::Unsupported
+        );
+        assert_eq!(
+            report.limiting_reason.as_ref().map(|r| r.code.as_str()),
+            Some("missing_graph_yaml")
+        );
+        assert_eq!(
+            report.next_step.action,
+            NextStepAction::PlayRecordedMessages
+        );
+    }
+
+    #[test]
+    fn unfinalized_bag_reports_unknown_trigger_and_no_supported_replay() {
+        let mut inputs = base_inputs();
+        inputs.scan = sample_scan(false, 0);
+        inputs.completeness_status = CompletenessStatus::TruncatedAtChunkBoundary;
+        inputs.flashback = FlashbackFullReading::IndexUnreadable;
+        inputs.graph = GraphAttachmentReading::IndexUnreadable;
+        inputs.trace = TraceReading::IndexUnreadable;
+        inputs.coordination = None;
+
+        let report = evaluate_bag_info(inputs);
+        assert_eq!(report.kind, BagKind::Unknown);
+        assert!(!report.finalized);
+        assert_eq!(report.trigger.status, TriggerStatus::Unknown);
+        assert_eq!(
+            report.replayability.play_recorded_messages.status,
+            CapabilityStatus::Unsupported
+        );
+        assert_eq!(
+            report.replayability.rerun_from_start.status,
+            CapabilityStatus::Unsupported
+        );
+        assert_eq!(
+            report.replayability.resume_saved_window.status,
+            CapabilityStatus::Unsupported
+        );
+        assert_eq!(
+            report.limiting_reason.as_ref().map(|r| r.code.as_str()),
+            Some("bag_not_finalized")
+        );
+        assert_eq!(report.next_step.action, NextStepAction::ReRecord);
+        assert!(report.next_step.command.is_none());
+    }
+
+    #[test]
+    fn malformed_flashback_manifest_keeps_trigger_and_replayability_unknown() {
+        let mut inputs = base_inputs();
+        inputs.flashback = FlashbackFullReading::Malformed("expected value at line 1".to_string());
+
+        let report = evaluate_bag_info(inputs);
+        assert_eq!(report.kind, BagKind::FlashbackCapture);
+        assert_eq!(report.trigger.status, TriggerStatus::Unknown);
+        assert_eq!(
+            report.replayability.rerun_from_start.status,
+            CapabilityStatus::Unknown
+        );
+        assert_eq!(
+            report.limiting_reason.as_ref().map(|r| r.code.as_str()),
+            Some("malformed_flashback_manifest")
+        );
+    }
+
+    #[test]
+    fn departure_records_in_trace_block_reexecution() {
+        let mut inputs = base_inputs();
+        inputs.trace = TraceReading::Present {
+            records: 15,
+            departure_records: 1,
+            rank_first_steps: BTreeMap::from([(0, 0)]),
+            rank_last_boundary_target_ns: BTreeMap::from([(0, 10_000_000_000)]),
+        };
+
+        let report = evaluate_bag_info(inputs);
+        assert_eq!(
+            report.replayability.rerun_from_start.status,
+            CapabilityStatus::Unsupported
+        );
+        assert_eq!(
+            report.limiting_reason.as_ref().map(|r| r.code.as_str()),
+            Some("departure_in_trace")
+        );
+    }
+
+    #[test]
+    fn json_schema_keys_and_enum_strings_are_locked() {
+        let mut inputs = base_inputs();
+        inputs.graph = GraphAttachmentReading::Absent;
+        inputs.trace = TraceReading::Present {
+            records: 0,
+            departure_records: 0,
+            rank_first_steps: BTreeMap::new(),
+            rank_last_boundary_target_ns: BTreeMap::new(),
+        };
+        inputs.flashback = FlashbackFullReading::Present(Box::new(FlashbackManifestFull {
+            seq: Some(1),
+            pinned: Some(false),
+            ended_ns: Some(1_000),
+            causes: vec![FlashbackCauseRaw {
+                kind: "manual".to_string(),
+                subject: "operator".to_string(),
+                detail: "note".to_string(),
+            }],
+            ..Default::default()
+        }));
+        let report = evaluate_bag_info(inputs);
+        let v = serde_json::to_value(&report).expect("serialize report");
+
+        let keys = |obj: &serde_json::Value| -> BTreeSet<String> {
+            obj.as_object()
+                .expect("JSON object")
+                .keys()
+                .cloned()
+                .collect()
+        };
+
+        assert_eq!(
+            keys(&v),
+            BTreeSet::from(
+                [
+                    "bag",
+                    "cerulion_version",
+                    "completeness",
+                    "evidence",
+                    "finalized",
+                    "kind",
+                    "limiting_reason",
+                    "next_step",
+                    "replayability",
+                    "report_version",
+                    "summary",
+                    "trigger",
+                    "unknowns",
+                ]
+                .map(str::to_string)
+            )
+        );
+        assert_eq!(
+            keys(&v["completeness"]),
+            BTreeSet::from(["detail", "status"].map(str::to_string))
+        );
+        assert_eq!(
+            keys(&v["trigger"]),
+            BTreeSet::from(
+                [
+                    "causes",
+                    "causes_dropped",
+                    "causes_dropped_exact",
+                    "status",
+                    "timestamp_clock",
+                    "timestamp_ns",
+                    "window",
+                ]
+                .map(str::to_string)
+            )
+        );
+        assert_eq!(
+            keys(&v["trigger"]["causes"][0]),
+            BTreeSet::from(["detail", "kind", "subject"].map(str::to_string))
+        );
+        assert_eq!(
+            keys(&v["replayability"]),
+            BTreeSet::from(
+                [
+                    "play_recorded_messages",
+                    "rerun_from_start",
+                    "resume_saved_window",
+                ]
+                .map(str::to_string)
+            )
+        );
+        for mode in [
+            "play_recorded_messages",
+            "rerun_from_start",
+            "resume_saved_window",
+        ] {
+            assert_eq!(
+                keys(&v["replayability"][mode]),
+                BTreeSet::from(["reason", "status"].map(str::to_string))
+            );
+        }
+        assert_eq!(
+            keys(&v["limiting_reason"]),
+            BTreeSet::from(["code", "message"].map(str::to_string))
+        );
+        assert_eq!(
+            keys(&v["next_step"]),
+            BTreeSet::from(["action", "command", "summary"].map(str::to_string))
+        );
+
+        // Lock exact enum wire strings.
+        assert_eq!(
+            serde_json::to_value(BagKind::FlashbackCapture).unwrap(),
+            "flashback_capture"
+        );
+        assert_eq!(
+            serde_json::to_value(BagKind::Recording).unwrap(),
+            "recording"
+        );
+        assert_eq!(serde_json::to_value(BagKind::Unknown).unwrap(), "unknown");
+
+        assert_eq!(
+            serde_json::to_value(CompletenessStatus::Finalized).unwrap(),
+            "finalized"
+        );
+        assert_eq!(
+            serde_json::to_value(CompletenessStatus::TruncatedAtChunkBoundary).unwrap(),
+            "truncated_at_chunk_boundary"
+        );
+        assert_eq!(
+            serde_json::to_value(CompletenessStatus::TornTail).unwrap(),
+            "torn_tail"
+        );
+        assert_eq!(
+            serde_json::to_value(CompletenessStatus::Unreadable).unwrap(),
+            "unreadable"
+        );
+        assert_eq!(
+            serde_json::to_value(CompletenessStatus::NotFinalized).unwrap(),
+            "not_finalized"
+        );
+
+        assert_eq!(serde_json::to_value(TriggerStatus::Known).unwrap(), "known");
+        assert_eq!(
+            serde_json::to_value(TriggerStatus::NotApplicable).unwrap(),
+            "not_applicable"
+        );
+        assert_eq!(
+            serde_json::to_value(TriggerStatus::Unknown).unwrap(),
+            "unknown"
+        );
+
+        assert_eq!(
+            serde_json::to_value(TimestampClock::RecorderClock).unwrap(),
+            "recorder_clock"
+        );
+        assert_eq!(
+            serde_json::to_value(TimestampClock::Unknown).unwrap(),
+            "unknown"
+        );
+
+        assert_eq!(
+            serde_json::to_value(CapabilityStatus::Supported).unwrap(),
+            "supported"
+        );
+        assert_eq!(
+            serde_json::to_value(CapabilityStatus::Unsupported).unwrap(),
+            "unsupported"
+        );
+        assert_eq!(
+            serde_json::to_value(CapabilityStatus::Unknown).unwrap(),
+            "unknown"
+        );
+
+        assert_eq!(
+            serde_json::to_value(NextStepAction::ResimVerify).unwrap(),
+            "resim_verify"
+        );
+        assert_eq!(
+            serde_json::to_value(NextStepAction::PlayRecordedMessages).unwrap(),
+            "play_recorded_messages"
+        );
+        assert_eq!(
+            serde_json::to_value(NextStepAction::ReRecord).unwrap(),
+            "re_record"
+        );
+    }
+
+    #[test]
+    fn missing_invalid_and_gap_trace_manifests_block_reexecution() {
+        let mut missing = base_inputs();
+        missing.trace_manifests = TraceManifestsReading::Missing;
+        let r_missing = evaluate_bag_info(missing);
+        assert_eq!(
+            r_missing.replayability.rerun_from_start.status,
+            CapabilityStatus::Unsupported
+        );
+        assert_eq!(
+            r_missing.replayability.resume_saved_window.status,
+            CapabilityStatus::Unsupported
+        );
+        assert_eq!(
+            r_missing.limiting_reason.as_ref().map(|r| r.code.as_str()),
+            Some("missing_trace_manifest")
+        );
+
+        let mut invalid = base_inputs();
+        invalid.trace_manifests = TraceManifestsReading::Invalid("bad json".to_string());
+        let r_invalid = evaluate_bag_info(invalid);
+        assert_eq!(
+            r_invalid.limiting_reason.as_ref().map(|r| r.code.as_str()),
+            Some("invalid_trace_manifest")
+        );
+
+        let mut gap = base_inputs();
+        gap.trace_manifests = TraceManifestsReading::Gap {
+            missing_rank: 1,
+            present: vec![0, 2],
+        };
+        let r_gap = evaluate_bag_info(gap);
+        assert_eq!(
+            r_gap.limiting_reason.as_ref().map(|r| r.code.as_str()),
+            Some("trace_manifest_gap")
+        );
+    }
+
+    #[test]
+    fn single_rank_free_run_mid_run_evaluates_checkpoints_while_multi_rank_refuses() {
+        let mut single = base_inputs();
+        single.coordination = Some(RecordedCoordination::FreeRun);
+        single.trace = TraceReading::Present {
+            records: 30,
+            departure_records: 0,
+            rank_first_steps: BTreeMap::from([(0, 40)]),
+            rank_last_boundary_target_ns: BTreeMap::from([(0, 50_000_000_000)]),
+        };
+        single.trace_manifests = TraceManifestsReading::Valid {
+            worker_ranks: vec![0],
+        };
+        let mut sc = StateCoverage {
+            version: 1,
+            attached_mid_run: true,
+            armed: None,
+            rings_declared: 1,
+            ring_ranks: BTreeMap::new(),
+            state_record_format_version: Some(1),
+            ranks_discovered: vec![0],
+            ranks_missing: Vec::new(),
+            rings_unavailable: BTreeMap::new(),
+            records: 2,
+            head_records_discarded: 0,
+            malformed_records: 0,
+            foreign_run_records: 0,
+            nodes: BTreeMap::new(),
+            unattributed_indices: BTreeMap::new(),
+        };
+        sc.nodes.insert(
+            "controller".to_string(),
+            StateNodeCoverage {
+                ring: "r0".to_string(),
+                node_idx: Some(0),
+                anchors_complete: 2,
+                anchors_torn: 0,
+                anchors_skipped: 0,
+                anchors_skipped_after_complete: 0,
+                skip_causes: BTreeMap::new(),
+                last_complete_step: Some(39),
+                bytes: 64,
+            },
+        );
+        single.state_coverage = StateCoverageReading::Present(Box::new(sc));
+
+        let r_single = evaluate_bag_info(single.clone());
+        assert_eq!(
+            r_single.replayability.resume_saved_window.status,
+            CapabilityStatus::Unknown
+        );
+        assert_eq!(
+            r_single.limiting_reason.as_ref().map(|r| r.code.as_str()),
+            Some("checkpoint_step_unverified")
+        );
+
+        let mut multi = single;
+        multi.trace_manifests = TraceManifestsReading::Valid {
+            worker_ranks: vec![0, 1],
+        };
+        let r_multi = evaluate_bag_info(multi);
+        assert_eq!(
+            r_multi.replayability.resume_saved_window.status,
+            CapabilityStatus::Unsupported
+        );
+        assert_eq!(
+            r_multi.limiting_reason.as_ref().map(|r| r.code.as_str()),
+            Some("free_run_resume_unsupported")
+        );
+    }
+
+    #[test]
+    fn enumeration_failures_appear_in_evidence_and_unknowns_even_when_enumerated() {
+        let cov = RecordCoverage {
+            version: 1,
+            enumerated: true,
+            enumeration_failures: 2,
+            ..Default::default()
+        };
+        let mut inputs = base_inputs();
+        inputs.coverage = CoverageReading::Present(cov);
+        let report = evaluate_bag_info(inputs);
+        let cov_ev = report
+            .evidence
+            .iter()
+            .find(|e| e.source == cerulion_bagd::RECORD_COVERAGE_ATTACHMENT)
+            .expect("record coverage evidence");
+        assert_eq!(cov_ev.fact, "incomplete");
+        assert!(cov_ev.detail.contains("2 failed enumeration scan(s)"));
+        assert!(report
+            .unknowns
+            .iter()
+            .any(|u| u.contains("2 live-topic enumeration scan(s) failed")));
+    }
+
+    #[test]
+    fn evaluation_is_deterministic_across_runs() {
+        let a = serde_json::to_string_pretty(&evaluate_bag_info(base_inputs())).unwrap();
+        let b = serde_json::to_string_pretty(&evaluate_bag_info(base_inputs())).unwrap();
+        assert_eq!(a, b);
+    }
+
+    #[test]
+    fn shell_quote_arg_quotes_paths_with_spaces_and_single_quotes() {
+        assert_eq!(shell_quote_arg("/tmp/a.mcap"), "/tmp/a.mcap");
+        assert_eq!(shell_quote_arg("/tmp/my bag.mcap"), "'/tmp/my bag.mcap'");
+        assert_eq!(shell_quote_arg("/tmp/it's.mcap"), "'/tmp/it'\\''s.mcap'");
+    }
+}
