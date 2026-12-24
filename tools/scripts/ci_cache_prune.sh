@@ -4,14 +4,10 @@
 #   bash tools/scripts/ci_cache_prune.sh <keep-key> [namespace-prefix]
 #   bash tools/scripts/ci_cache_prune.sh --self-test
 #
-# WHY THIS EXISTS. The repository's GitHub Actions cache store has a 10 GB free
-# allowance, and above it saves are refused while the account carries a failed
-# payment. A cargo cache for one job is a few GB, so a handful of namespaces
-# each holding a `main` entry, a stale `main` entry from the previous lockfile,
-# and one `pr` entry per open branch reaches the allowance in a day. The
-# workflows run this script in the step DIRECTLY BEFORE every
-# `actions/cache/save` of a lockfile-keyed archive, so the namespace holds at
-# most the entry the job is about to write, apart from the fallback below.
+# WHY THIS EXISTS. Cargo archives can be several GB. Stale main generations
+# and per-PR entries can quickly exhaust the configured repository cache limit.
+# The workflows run this script directly before saving a lockfile-keyed
+# archive. It removes stale generations, apart from the fallback below.
 #
 # Shared fallback: with CI_CACHE_RETAIN_MAIN_ON_MISS=true, a main writer
 # keeps the newest readable main generation until the desired key is listed.
@@ -67,10 +63,9 @@
 # `proceed=true` or `proceed=false` to `$GITHUB_OUTPUT`, and every save step
 # tests `steps.cache-prune.outputs.proceed == 'true'`. `false` is written on
 # exactly one path: a default-branch run that is behind the tip, which deletes
-# nothing. Without that test such a run would skip the prune and still UPLOAD,
-# putting a second generation of its namespace in the store beside the tip's --
-# 14.90 GB for the two shard namespaces, over the allowance, and the next save
-# refused. A run behind the tip now deletes nothing and saves nothing. A failing
+# nothing. Without that test such a run would skip the prune and still upload,
+# competing for storage with the tip's archive. A run behind the tip deletes
+# nothing and saves nothing. A failing
 # exit writes no output at all, and the job is red on the step itself.
 #
 # THE SCOPE RULE. A keep key scoped `-pr-` may delete only `-pr-` scoped

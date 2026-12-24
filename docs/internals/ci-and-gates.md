@@ -1089,16 +1089,9 @@ compare) and `actions: write` (the jobs and the cancel). Its oracle,
 
 ## The cache save policy (`CACHE_SAVE_*` in `ci.yml`)
 
-The Actions cache store has a 10 GB free allowance; storage above it is billed, and while the
-account carries a failed payment the service refuses every save into a store above 10 GB
-(measured 2026-09-28: 13 refusals into a 15.8 GB store, then one accepted save into an emptied
-one). One generation of the eight namespaces measured is 17.1 GB (the rmw lanes and the smaller
-tool caches are not in that figure), so the workflows save only what fits and pays: the macOS
-test shards' archive (4.27 GB, shard 0 of `test-macos`; shard 0 ran 28.3 min with a cache hit on
-run 35666419690, against 29 to 44 min across eight 2026-09-27 runs whose cache state is not
-recorded) and the Linux test shards' archive (3.18 GB, shard 0 of `test-linux`; 19 to 28 min
-across runs 36284081039, 36295731007 and 36357164260), 7.45 GB together, on `main` only. Every other `actions/cache/save` step is gated off by default and its job is
-restore-only.
+GitHub enforces the repository's configured cache storage limit separately from this policy.
+The pruning script limits stale generations and does not enforce a byte quota. Workflows
+enable saves for selected namespaces; the rest only restore caches.
 
 The policy is two workflow-level `env` values, each defaulting from a repository variable:
 
@@ -1141,9 +1134,8 @@ Three rules inside the script keep a prune from deleting what another run still 
   skip its own save as an exact hit, leaving the namespace empty. A run behind the tip deletes
   nothing and saves nothing: the prune step writes `proceed=false` to its `$GITHUB_OUTPUT` and
   every save step tests `steps.cache-prune.outputs.proceed == 'true'`, because a run that skipped
-  the prune and uploaded anyway would leave two generations of its namespace resident (14.90 GB
-  across the two shard namespaces, over the allowance, with the next save refused). The next tip
-  run prunes what it left.
+  the prune and uploaded anyway could crowd out the tip's archive. The next tip run prunes
+  stale generations.
 * **The clock guard.** The prune records the UTC second it began -- before the tip check, which
   is a network round trip a newer run can save during -- and deletes only entries created strictly
   earlier than that. An entry that appeared while the prune was
