@@ -2288,9 +2288,9 @@ fn a_force_dropped_arming_batch_trips_the_impossible_triple_tripwire() {
     let shutdown = Arc::new(AtomicBool::new(false));
     let mut cfg = record_cfg(out.clone(), vec![tap(&topic, false)], ready.clone());
     cfg.fault_inject_writer_stall_gate = Some(gate.clone());
-    // The A/B control: a full channel DROPS the batch instead of
-    // retaining it, which is what strands the catch-up.
-    cfg.fault_inject_force_drop_on_channel_full = true;
+    // Prefix and filler frames still defer if the writer has not caught up.
+    let force_drop = Arc::new(AtomicBool::new(false));
+    cfg.fault_inject_force_drop_on_channel_full = Some(force_drop.clone());
 
     let step = Arc::new(StimulusStep::new("spawned"));
     let recorder = spawn_bagd_traced(mgr.clone(), cfg, shutdown.clone());
@@ -2363,6 +2363,7 @@ fn a_force_dropped_arming_batch_trips_the_impossible_triple_tripwire() {
         ]
         .into_iter()
         .collect();
+        force_drop.store(true, Ordering::Release);
         writer_b.publish_raw(&frame('B', 0)).expect("publish B");
         // Hold the stall until a drop is REPORTED. With `force_drop` a full
         // channel drops rather than retains, so a tap holds nothing between
