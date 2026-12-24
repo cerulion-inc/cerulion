@@ -804,3 +804,20 @@ def test_observation_delay_ns_matches_brute_force_on_seeded_shuffled_bags(tmp_pa
         path = tmp_path / f"shuffled_{case}.mcap"
         write_timed_bag(path, rows)
         assert bag_pairs(path, delay) == brute_force_pairs(rows, delay), (case, rows, delay)
+
+
+def test_observation_delay_ns_interleaved_backdated_action_uses_kept_window_without_reread():
+    # After earlier observations are dropped, a newer observation at t=350
+    # advances _horizon to 350 while keeping t=300 in _history. An interleaved
+    # action at t=340 (delay 20, cutoff 320 < _horizon - delay = 330) still has
+    # its exact answer (t=300 > max dropped 200) in _history, so a one-shot
+    # iterator must pair it without rereading or raising ValueError.
+    def one_shot():
+        yield "/o", timed_record(0, [0.0], 100)
+        yield "/o", timed_record(1, [1.0], 200)
+        yield "/o", timed_record(2, [2.0], 300)
+        yield "/o", timed_record(3, [3.0], 350)
+        yield "/a", timed_record(0, [2.0], 340)
+
+    paired = list(RecordedSteps(one_shot(), "/o", "/a", observation_delay_ns=20))
+    assert [(s.action.sequence, s.observation["/o"].sequence) for s in paired] == [(0, 2)]

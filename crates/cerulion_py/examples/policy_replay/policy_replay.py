@@ -121,7 +121,9 @@ class RecordedSteps:
         self._history: dict[str, deque[cerulion.Record]] = {
             topic: deque() for topic in self.observation_topics
         }
-        self._dropped: dict[str, bool] = {topic: False for topic in self.observation_topics}
+        self._dropped_max_ns: dict[str, int | None] = {
+            topic: None for topic in self.observation_topics
+        }
         self._position = 0
         self._delay = self.observation_delay_ns or 0
         self._horizon = -1
@@ -151,13 +153,16 @@ class RecordedSteps:
         the newest observation at or before that cutoff. ``cutoff`` is that
         time minus the delay, and it never decreases.
         """
-        dropped = self._dropped
+        dropped_max = self._dropped_max_ns
         for topic, history in self._history.items():
             # The second oldest is superseded once its log time is at or before the cutoff.
             if len(history) > 1 and history[1].log_time_ns <= cutoff:
-                dropped[topic] = True
+                prev = dropped_max[topic]
                 while len(history) > 1 and history[1].log_time_ns <= cutoff:
-                    history.popleft()
+                    old = history.popleft()
+                    if prev is None or old.log_time_ns > prev:
+                        prev = old.log_time_ns
+                dropped_max[topic] = prev
 
     def _pair_with_delay(
         self, action: cerulion.Record, position: int
@@ -165,34 +170,36 @@ class RecordedSteps:
         assert self.observation_delay_ns is not None
         log_time = action.log_time_ns
         cutoff = log_time - self._delay
-        earlier = None
         needs_earlier = False
         paired: dict[str, cerulion.Record] = {}
         for topic in self.observation_topics:
             history = self._history[topic]
+            dropped_max = self._dropped_max_ns[topic]
             if history and history[-1].log_time_ns <= cutoff:
-                paired[topic] = history[-1]
+                candidate = history[-1]
             elif not history or cutoff < history[0].log_time_ns:
-                if not self._dropped[topic]:
+                if dropped_max is None:
                     return None
                 needs_earlier = True
+                continue
             else:
-                paired[topic] = history[bisect_right(history, cutoff, key=_log_time) - 1]
-        if needs_earlier or (
-            cutoff < self._horizon - self._delay and any(self._dropped[topic] for topic in self.observation_topics)
-        ):
-            # An observation that arrived after older ones were dropped can sit
-            # in front of the window, so a kept candidate older than the cutoff
-            # of the last drop may hide a dropped, newer eligible observation.
-            if earlier is None:
-                earlier = self._earlier(cutoff, position)
+                candidate = history[bisect_right(history, cutoff, key=_log_time) - 1]
+            # Every dropped record on ``topic`` has ``log_time_ns <= dropped_max``
+            # and an earlier file position than any record still kept with
+            # ``log_time_ns >= dropped_max``, so a dropped record can only beat
+            # ``candidate`` when ``candidate.log_time_ns < dropped_max``.
+            if dropped_max is not None and candidate.log_time_ns < dropped_max:
+                needs_earlier = True
+            else:
+                paired[topic] = candidate
+        if needs_earlier:
+            earlier = self._earlier(cutoff, position)
             for topic in self.observation_topics:
                 if topic not in earlier:
                     return None
             paired = earlier
         if log_time > self._horizon:
             self._horizon = log_time
-            dropped = self._dropped
             self._drop_unneeded(cutoff)
         return paired
 
