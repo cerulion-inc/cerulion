@@ -684,7 +684,10 @@ may stamp hash 0 itself; for other rejections, it says the frames failed wire va
 the channel's recorded schema hash. Frames that cannot be decoded as Cerulion wire
 frames (too short for the header, an unparseable header, or `total_size`
 different from the frame length) are reported as decode failures instead,
-because their schema hash was never compared. A topic with both schema hash
+because their schema hash was never compared. One exception: on a channel
+rewritten from an earlier schema hash, a frame whose header hash differs from
+the recorded hash is refused before its size is checked, so it is reported as a
+schema mismatch even if it is malformed. A topic with both schema hash
 mismatches and undecodable frames lists each cause with its own frame count.
 A mix of a fully rejected topic and empty
 (0-frame) topics with nothing published still exits 1.

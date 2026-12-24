@@ -251,18 +251,17 @@ pub struct TopicPlayback {
     /// Frames that validated but could not be published locally (loan-pool
     /// pressure). Investigate THIS machine.
     pub failed: u64,
-    /// Channel descriptor schema hash from the bag (`Some(0)` for a quiet-start
-    /// placeholder channel whose type was never observed before opening).
-    pub recorded_hash: Option<u64>,
-    /// How many of [`Self::rejected`] failed for each validation category, so
-    /// the rejection reason names the cause that actually refused the frames.
-    rejected_by_cause: RejectedByCause,
 }
 
 /// Rejected frames of one topic, split by the validation category that
-/// refused them. The two counts sum to [`TopicPlayback::rejected`].
+/// refused them, with the channel's recorded schema hash. The two counts sum
+/// to [`TopicPlayback::rejected`]. Kept beside [`TopicPlayback`] rather than
+/// in it, so the public per-topic result keeps its fields.
 #[derive(Debug, Clone, Copy, Default, PartialEq, Eq)]
-struct RejectedByCause {
+struct RejectionDetail {
+    /// Channel descriptor schema hash from the bag (`Some(0)` for a quiet-start
+    /// placeholder channel whose type was never observed before opening).
+    recorded_hash: Option<u64>,
     /// Frames whose wire `schema_hash` did not match the channel's recorded
     /// hash, including frames of a rewritten channel that did not carry its
     /// recorded hash.
@@ -274,7 +273,7 @@ struct RejectedByCause {
 }
 
 /// The outcome of a [`bag_play`] run.
-#[derive(Debug, Clone)]
+#[derive(Debug)]
 pub struct PlaySummary {
     /// Per-topic accounting, in topic order.
     pub topics: Vec<TopicPlayback>,
@@ -332,6 +331,76 @@ pub struct PlaySummary {
     pub scheduled_advance_ns: u64,
 }
 
+/// Rejection details of played summaries, keyed by the address of each
+/// summary's `topics` buffer and holding one entry per topic, in topic order.
+///
+/// [`PlaySummary`] and [`TopicPlayback`] keep exactly their public fields, so
+/// the details the rejection wording needs live here instead. An entry is
+/// written when `bag play` builds its summary, copied when the summary is
+/// cloned with it, and removed when it is dropped. A summary built elsewhere has no
+/// entry, and its rejections are worded as schema hash mismatches against a
+/// nonzero recorded hash.
+static REJECTION_DETAILS: std::sync::Mutex<BTreeMap<usize, Vec<RejectionDetail>>> =
+    std::sync::Mutex::new(BTreeMap::new());
+
+fn topics_key(topics: &[TopicPlayback]) -> Option<usize> {
+    (!topics.is_empty()).then_some(topics.as_ptr() as usize)
+}
+
+fn remember_rejection_details(topics: &[TopicPlayback], details: Vec<RejectionDetail>) {
+    if let Some(key) = topics_key(topics) {
+        REJECTION_DETAILS
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner)
+            .insert(key, details);
+    }
+}
+
+fn rejection_details_of(topics: &[TopicPlayback]) -> Vec<RejectionDetail> {
+    topics_key(topics)
+        .and_then(|key| {
+            REJECTION_DETAILS
+                .lock()
+                .unwrap_or_else(std::sync::PoisonError::into_inner)
+                .get(&key)
+                .cloned()
+        })
+        .unwrap_or_default()
+}
+
+impl Clone for PlaySummary {
+    fn clone(&self) -> Self {
+        let cloned = Self {
+            topics: self.topics.clone(),
+            passes: self.passes,
+            refused: self.refused.clone(),
+            elapsed: self.elapsed,
+            max_slip_ns: self.max_slip_ns,
+            slipped_frames: self.slipped_frames,
+            timeline_restarts: self.timeline_restarts,
+            catchup_channels: self.catchup_channels,
+            scheduled_span_ns: self.scheduled_span_ns,
+            scheduled_advance_ns: self.scheduled_advance_ns,
+        };
+        let details = rejection_details_of(&self.topics);
+        if !details.is_empty() {
+            remember_rejection_details(&cloned.topics, details);
+        }
+        cloned
+    }
+}
+
+impl Drop for PlaySummary {
+    fn drop(&mut self) {
+        if let Some(key) = topics_key(&self.topics) {
+            REJECTION_DETAILS
+                .lock()
+                .unwrap_or_else(std::sync::PoisonError::into_inner)
+                .remove(&key);
+        }
+    }
+}
+
 impl PlaySummary {
     /// Total frames published across every topic and pass.
     pub fn total_injected(&self) -> u64 {
@@ -349,16 +418,18 @@ impl PlaySummary {
         if self.total_injected() > 0 || self.total_rejected() == 0 {
             return None;
         }
+        let details = rejection_details_of(&self.topics);
         let details: Vec<String> = self
             .topics
             .iter()
-            .filter(|t| t.rejected > 0)
-            .map(|t| {
+            .enumerate()
+            .filter(|(_, t)| t.rejected > 0)
+            .map(|(i, t)| {
                 format!(
                     "  {}: {} frame(s) rejected ({})",
                     t.topic,
                     t.rejected,
-                    rejection_reason(t)
+                    rejection_reason(&rejection_detail(&details, i))
                 )
             })
             .collect();
@@ -4937,24 +5008,25 @@ pub fn bag_play_with_manager(
         }
     }
 
+    let mut rejection_details = Vec::with_capacity(routes.len());
     let topics: Vec<TopicPlayback> = routes
         .iter()
         .map(|r| {
             let s = r.injector.stats();
+            rejection_details.push(RejectionDetail {
+                recorded_hash: Some(r.recorded_hash),
+                schema_mismatch: s.schema_mismatch_drops + r.unrewritten - r.unrewritten_too_short,
+                decode_error: s.decode_errors + r.unrewritten_too_short,
+            });
             TopicPlayback {
                 topic: r.topic.clone(),
                 injected: s.frames,
                 rejected: s.schema_mismatch_drops + s.decode_errors + r.unrewritten,
                 failed: s.reinject_failure_drops,
-                recorded_hash: Some(r.recorded_hash),
-                rejected_by_cause: RejectedByCause {
-                    schema_mismatch: s.schema_mismatch_drops + r.unrewritten
-                        - r.unrewritten_too_short,
-                    decode_error: s.decode_errors + r.unrewritten_too_short,
-                },
             }
         })
         .collect();
+    remember_rejection_details(&topics, rejection_details);
 
     // The run's IDEAL duration is the LATEST wall instant any channel's final
     // frame was due — `anchor + cumulative`, per channel, maxed. The anchor term
@@ -5318,9 +5390,13 @@ fn sleep_interruptible(ns: u64, running: &AtomicBool) -> bool {
 /// decoded as Cerulion wire frames name the structural failure instead, since
 /// their hash was never compared. A topic with both reports each cause with
 /// its own frame count.
-fn rejection_reason(topic: &TopicPlayback) -> String {
-    let hash_zero = topic.recorded_hash == Some(0);
-    let cause = topic.rejected_by_cause;
+fn rejection_detail(details: &[RejectionDetail], index: usize) -> RejectionDetail {
+    details.get(index).copied().unwrap_or_default()
+}
+
+fn rejection_reason(detail: &RejectionDetail) -> String {
+    let hash_zero = detail.recorded_hash == Some(0);
+    let cause = detail;
     let schema = if hash_zero {
         "the channel records schema hash 0, so no type was recorded for it, and the frames failed wire validation against hash 0"
     } else {
@@ -5363,13 +5439,13 @@ pub fn render_play_summary(summary: &PlaySummary) -> String {
     }
     out.push_str(&format!("total published: {}\n", summary.total_injected()));
     if summary.total_injected() > 0 {
-        for t in &summary.topics {
+        for (i, t) in summary.topics.iter().enumerate() {
             if t.injected == 0 && t.rejected > 0 {
                 out.push_str(&format!(
                     "warning: {}: 0 frames played and {} rejected ({}).\n",
                     t.topic,
                     t.rejected,
-                    rejection_reason(t)
+                    rejection_reason(&rejection_detail(&rejection_details_of(&summary.topics), i))
                 ));
             }
         }
@@ -10657,12 +10733,15 @@ mod tests {
             injected: 0,
             rejected: 11,
             failed: 0,
-            rejected_by_cause: RejectedByCause {
+        }];
+        remember_rejection_details(
+            &all_placeholder.topics,
+            vec![RejectionDetail {
+                recorded_hash: Some(0),
                 schema_mismatch: 11,
                 decode_error: 0,
-            },
-            recorded_hash: Some(0),
-        }];
+            }],
+        );
         let err = all_placeholder
             .all_rejected_error()
             .expect("0 injected and >0 rejected must fail");
@@ -10676,12 +10755,15 @@ mod tests {
             injected: 0,
             rejected: 4,
             failed: 0,
-            rejected_by_cause: RejectedByCause {
+        }];
+        remember_rejection_details(
+            &all_wire.topics,
+            vec![RejectionDetail {
+                recorded_hash: Some(0x1234_5678),
                 schema_mismatch: 4,
                 decode_error: 0,
-            },
-            recorded_hash: Some(0x1234_5678),
-        }];
+            }],
+        );
         let err = all_wire
             .all_rejected_error()
             .expect("0 injected and >0 rejected must fail");
@@ -10699,24 +10781,29 @@ mod tests {
                 injected: 10,
                 rejected: 0,
                 failed: 0,
-                rejected_by_cause: RejectedByCause {
-                    schema_mismatch: 0,
-                    decode_error: 0,
-                },
-                recorded_hash: Some(0xabcd),
             },
             TopicPlayback {
                 topic: "/quiet".to_string(),
                 injected: 0,
                 rejected: 7,
                 failed: 0,
-                rejected_by_cause: RejectedByCause {
+            },
+        ];
+        remember_rejection_details(
+            &partial.topics,
+            vec![
+                RejectionDetail {
+                    recorded_hash: Some(0xabcd),
+                    schema_mismatch: 0,
+                    decode_error: 0,
+                },
+                RejectionDetail {
+                    recorded_hash: Some(0),
                     schema_mismatch: 7,
                     decode_error: 0,
                 },
-                recorded_hash: Some(0),
-            },
-        ];
+            ],
+        );
         assert_eq!(partial.all_rejected_error(), None);
         let rendered = render_play_summary(&partial);
         assert!(
@@ -10732,11 +10819,6 @@ mod tests {
             injected: 10,
             rejected: 0,
             failed: 0,
-            rejected_by_cause: RejectedByCause {
-                schema_mismatch: 0,
-                decode_error: 0,
-            },
-            recorded_hash: Some(0xabcd),
         }];
         assert_eq!(clean.all_rejected_error(), None);
         assert!(!render_play_summary(&clean).contains("warning:"));
