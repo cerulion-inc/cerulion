@@ -3609,8 +3609,18 @@ jobs:
     env:
       CARGO_PROFILE_DEV_DEBUG: line-tables-only
     steps:
-      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+      - name: Download the checkout
+        id: checkout
+        uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
         if: needs.changes.outputs.code == 'true'
+        continue-on-error: true
+        with:
+          fetch-depth: 200
+          filter: blob:none
+      # Partial checkout fetches missing blobs after the action's fetch retry.
+      - name: Retry the checkout download
+        if: ${{ !cancelled() && needs.changes.outputs.code == 'true' && steps.checkout.outcome == 'failure' }}
+        uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
         with:
           fetch-depth: 200
           filter: blob:none
