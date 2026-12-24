@@ -1121,12 +1121,17 @@ def check_text(path, text):
                     "job %s prunes but its permissions are %s; expected exactly "
                     "{contents: read, actions: write}" % (job.job_id, _fmt(got)),
                 )
-        elif "actions" in got:
+        # Only the CI classifier needs read access to Actions run and job data.
+        elif "actions" in got and not (
+            os.path.basename(path) == "ci.yml"
+            and job.job_id == "changes"
+            and got == {"contents": "read", "actions": "read"}
+        ):
             add(
                 job.permissions_line,
                 "R4_PERMISSIONS",
-                "job %s has no prune step but takes `actions: %s`; only a pruning job needs it"
-                % (job.job_id, got["actions"]),
+                "job %s has no prune step but takes `actions: %s`; only the CI classifier "
+                "may take `actions: read` without pruning" % (job.job_id, got["actions"]),
             )
 
         for index, step in enumerate(steps):
@@ -2567,6 +2572,22 @@ def self_test():
         fails.append("restore-only workflow reported %d violation(s): %s" % (len(problems), problems))
     if stats != {"saves": 0, "prunes": 0, "policy": 0}:
         fails.append("restore-only workflow parsed to %r, expected no saves and no policy" % (stats,))
+
+    # Read-only Actions access is scoped to the job that proves queue reuse.
+    lookup = (
+        "  changes:\n    runs-on: ubuntu-latest\n    permissions:\n"
+        "      contents: read\n      actions: read\n    steps:\n      - run: true\n"
+    )
+    actions_read = CLEAN_WORKFLOW.replace("jobs:\n", "jobs:\n" + lookup, 1)
+    for filename, text, expected in (
+        ("ci.yml", actions_read, set()),
+        ("other.yml", actions_read, {"R4_PERMISSIONS"}),
+        ("ci.yml", actions_read.replace(lookup, lookup.replace("actions: read", "actions: write")), {"R4_PERMISSIONS"}),
+    ):
+        cases += 1
+        problems, _ = check_text(filename, text)
+        if _codes(problems) != expected:
+            fails.append("unexpected queue lookup permissions: %r" % (problems,))
 
     for name, text, expected in _mutants():
         cases += 1

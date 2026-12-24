@@ -2,10 +2,13 @@
 
 import contextlib
 import io
+import os
+import re
 import subprocess
 import unittest
 
 import ci_queue_reuse as reuse
+from ci_cache_policy_check import Job, Parser
 
 
 HEAD = "ab" * 20
@@ -185,6 +188,45 @@ class QueueReuseTest(unittest.TestCase):
         ):
             with self.assertRaises(ValueError):
                 reuse.workflow_jobs(bad)
+
+    def test_every_aggregate_accepts_only_its_proven_skips_on_push(self):
+        text = reuse.WORKFLOW.read_text(encoding="utf-8")
+        jobs = Parser(text).parse().get("jobs")
+        candidates = reuse.workflow_jobs(text)
+        checked = 0
+        for job_id in jobs.keys():
+            aggregate = Job(job_id, jobs.get(job_id))
+            if reuse.expression(aggregate.cond) != "always()":
+                continue
+            needs = [node.value for node in aggregate.node.get("needs").items]
+            parts = set(needs) & candidates.keys()
+            if not parts:
+                continue
+            checked += 1
+            self.assertIn("changes", needs, job_id)
+            step, = aggregate.steps
+            self.assertEqual(step.env.get("QUEUE_REUSED").value,
+                             "${{ github.event_name == 'push' && needs.changes.outputs.queue_reused || '' }}")
+            part_env = {
+                re.fullmatch(r"\$\{\{\s*needs\.([a-z0-9-]+)\.result\s*\}\}", step.env.get(key).value)[1]: key
+                for key in step.env.keys() if key != "QUEUE_REUSED"
+            }
+            self.assertEqual(set(part_env), set(needs) - {"changes"})
+            script = step.run.replace("${{ github.event_name }}", "push")
+            results = dict.fromkeys(part_env.values(), "success")
+            for part in parts:
+                for state, proof, passes in (
+                    ("skipped", f"|{part}|", True), ("skipped", f"|{part}-other|", False),
+                    ("skipped", "", False), ("failure", f"|{part}|", False),
+                    ("cancelled", f"|{part}|", False),
+                ):
+                    with self.subTest(aggregate=job_id, part=part, state=state, proof=proof):
+                        env = dict(os.environ, **results, QUEUE_REUSED=proof, GITHUB_EVENT_NAME="push")
+                        env[part_env[part]] = state
+                        proc = subprocess.run(["bash", "-c", script], env=env, capture_output=True, text=True)
+                        self.assertEqual(proc.returncode == 0, passes, proc.stdout + proc.stderr)
+        self.assertGreaterEqual(checked, 10)
+
 
 if __name__ == "__main__":
     unittest.main()
