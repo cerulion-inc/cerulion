@@ -2,6 +2,8 @@
 //! `TopicPlayback` and `PlaySummary` with struct literals, and that the
 //! all-rejected wording follows the public rejection causes.
 
+#![cfg(unix)]
+
 use cerulion_cli_engine::bag_cmd::{PlaySummary, RejectedByCause, TopicPlayback};
 
 fn topic(
