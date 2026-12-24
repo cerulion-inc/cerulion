@@ -22,6 +22,7 @@ Copy this file next to your tests; it needs only ``cerulion`` and NumPy.
 
 from __future__ import annotations
 
+from array import array
 from bisect import bisect_right
 from collections import deque
 import operator
@@ -85,7 +86,14 @@ class RecordedSteps:
     bounded when log times increase. An action whose cutoff is earlier, for
     example after the clock went back, can need a released observation. When
     the records can be read again, as with a bag or a sequence, the records
-    before that action are read once more and kept from then on. A one-shot
+    before that action are scanned once more, and only the observation that
+    pairs the action is kept. If a later action again needs a released
+    observation with a cutoff at or before that of the earlier one, the
+    records before it are read again and rebuilt into the history, which
+    then holds the observations from that cutoff on until log times move
+    past it again. Memory therefore stays bounded by the delay window while
+    log times advance, and while log times keep going back it is bounded by
+    the observations from the lowest cutoff of those actions on. A one-shot
     iterator cannot be read again, so that action raises ``ValueError``. The
     error is raised only when a released observation would pair the action;
     an action that no observation can pair is skipped.
@@ -125,19 +133,29 @@ class RecordedSteps:
         # cutoff follows the newest record read, so a record logged after a
         # clock reset moves it back. Dropped observations keep memory bounded
         # on ordered replays. When an action with an earlier cutoff needs a
-        # dropped observation, the records before it are read again and every
-        # observation is kept from then on. Records from a one-shot iterator
+        # dropped observation, the records before it are scanned again without
+        # keeping them. Records from a one-shot iterator
         # cannot be read again, so that action then raises ``ValueError``.
         self._history: dict[str, deque[cerulion.Record]] = {
             topic: deque() for topic in self.observation_topics
         }
         # Log times of the observations dropped on each topic, ascending. They
         # tell whether a dropped observation could pair an action, without
-        # keeping the observation itself.
-        self._dropped_ns: dict[str, list[int]] = {topic: [] for topic in self.observation_topics}
+        # keeping the observation itself. Stored as 8-byte integers.
+        self._dropped_ns: dict[str, array[int]] = {
+            topic: array("q") for topic in self.observation_topics
+        }
         self._position = 0
         self._delay = self.observation_delay_ns or 0
-        self._keep_all = False
+        # Cutoff of the last action that needed a released observation and was
+        # answered by scanning the prefix. A second such action at or before
+        # that cutoff rebuilds the history instead, so a run of backdated
+        # actions scans the prefix once.
+        self._scan_cutoff: int | None = None
+        # After the history is rebuilt, observations are not dropped while the
+        # cutoff of the newest record stays at or below the cutoff of the
+        # action that needed the rebuild.
+        self._hold_cutoff: int | None = None
         self._index = 0
 
     def __iter__(self) -> Iterator[Step]:
@@ -202,7 +220,8 @@ class RecordedSteps:
                 if topic not in earlier:
                     return None
             paired = earlier
-        if not self._keep_all:
+        if self._hold_cutoff is None or cutoff > self._hold_cutoff:
+            self._hold_cutoff = None
             for topic in self._history:
                 self._drop_topic(topic, cutoff)
         return paired
@@ -217,18 +236,31 @@ class RecordedSteps:
                 "again; pass a bag or a sequence of records so earlier observations "
                 "can be read again"
             )
-        # Read the prefix once and keep every observation from now on, so later
-        # actions with earlier cutoffs are answered from memory.
-        self._restore(position)
-        best: dict[str, cerulion.Record] = {}
-        for topic in self.observation_topics:
-            history = self._history[topic]
-            index = bisect_right(history, cutoff, key=_log_time)
-            if index:
-                best[topic] = history[index - 1]
-        return best
+        if self._scan_cutoff is not None and cutoff <= self._scan_cutoff:
+            self._restore(position, cutoff)
+            best: dict[str, cerulion.Record] = {}
+            for topic in self.observation_topics:
+                history = self._history[topic]
+                index = bisect_right(history, cutoff, key=_log_time)
+                if index:
+                    best[topic] = history[index - 1]
+            return best
+        self._scan_cutoff = cutoff
+        # Scan the prefix and keep only the newest eligible observation per
+        # topic, so memory does not grow with the prefix.
+        best_scan: dict[str, tuple[tuple[int, int], cerulion.Record]] = {}
+        counts = dict.fromkeys(self.observation_topics, 0)
+        for i, (topic, record) in enumerate(self._reread()):
+            if i >= position:
+                break
+            if topic in counts:
+                key = (record.log_time_ns, counts[topic])
+                counts[topic] += 1
+                if record.log_time_ns <= cutoff and (topic not in best_scan or key > best_scan[topic][0]):
+                    best_scan[topic] = (key, record)
+        return {topic: entry[1] for topic, entry in best_scan.items()}
 
-    def _restore(self, position: int) -> None:
+    def _restore(self, position: int, cutoff: int = 0) -> None:
         """Rebuild the observation history from every record before the action."""
         history: dict[str, deque[cerulion.Record]] = {
             topic: deque() for topic in self.observation_topics
@@ -245,8 +277,8 @@ class RecordedSteps:
             else:
                 kept.append(record)
         self._history = history
-        self._dropped_ns = {topic: [] for topic in self.observation_topics}
-        self._keep_all = True
+        self._dropped_ns = {topic: array("q") for topic in self.observation_topics}
+        self._hold_cutoff = cutoff
 
     def __next__(self) -> Step:
         if self.observation_delay_ns is None:
@@ -280,7 +312,9 @@ class RecordedSteps:
                 else:
                     history.append(record)
                 cutoff = record.log_time_ns - self._delay
-                if not self._keep_all and len(history) > 1 and history[1].log_time_ns <= cutoff:
+                if self._hold_cutoff is not None and cutoff > self._hold_cutoff:
+                    self._hold_cutoff = None
+                if self._hold_cutoff is None and len(history) > 1 and history[1].log_time_ns <= cutoff:
                     self._drop_topic(topic, cutoff)
         self._history.clear()
         self._dropped_ns.clear()

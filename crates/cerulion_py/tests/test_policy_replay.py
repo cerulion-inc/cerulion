@@ -948,7 +948,9 @@ def test_observation_delay_ns_reads_a_bag_again_once_for_actions_whose_log_time_
         pairs, skipped = bag_pairs_counting(counting, 0)
     assert pairs == expected
     assert skipped == 0
-    assert counting.calls == 2
+    # One scan answers the first backdated action, and one rebuild serves the
+    # backdated actions after it.
+    assert counting.calls == 3
 
 
 def test_observation_delay_ns_one_shot_iterator_raises_only_for_a_released_observation():
@@ -976,3 +978,52 @@ def test_observation_delay_ns_one_shot_iterator_raises_only_for_a_released_obser
     paired = [(s.action.sequence, s.observation["/o"].sequence) for s in steps_iter]
     assert paired == [(0, 19)]
     assert steps_iter.skipped == 1
+
+
+def test_observation_delay_ns_releases_observations_again_after_a_backdated_action(tmp_path):
+    # 1000 ordered pairs, one action whose log time goes back to the start, then
+    # 1000 more ordered pairs; delay 300. After the backdated action, later
+    # observations are released again as log times advance, so only a few
+    # observations stay in memory.
+    rows = []
+    for i in range(1000):
+        rows.append(("/o", i, i * 1000))
+        rows.append(("/a", i, i * 1000 + 300))
+    rows.append(("/a", 1000, 300))
+    for i in range(1000, 2000):
+        rows.append(("/o", i, i * 1000))
+        rows.append(("/a", i + 1, i * 1000 + 300))
+    path = tmp_path / "backdated_then_ordered.mcap"
+    write_timed_bag(path, rows)
+    most_kept = 0
+    steps = 0
+    with cerulion.open_bag(path) as bag:
+        steps_iter = recorded_steps(bag, ["/o"], "/a", observation_delay_ns=300)
+        for step in steps_iter:
+            steps += 1
+            assert step.observation["/o"].log_time_ns == step.action.log_time_ns - 300
+            most_kept = max(most_kept, len(steps_iter._history["/o"]))
+    assert steps == 2001
+    assert most_kept <= 3
+
+
+def test_observation_delay_ns_rebuilds_history_once_for_actions_that_keep_going_back(tmp_path):
+    # 1000 ordered pairs, then actions whose log time walks back to the start;
+    # delay 0. The first backdated action scans the earlier records, the next
+    # rebuilds them, and the rest are answered from memory.
+    rows = []
+    for i in range(1000):
+        rows.append(("/o", i, i * 1000))
+        rows.append(("/a", i, i * 1000))
+    back = [(999 - 2 * j) * 1000 for j in range(400)]
+    for j, t in enumerate(back):
+        rows.append(("/a", 1000 + j, t))
+    path = tmp_path / "keeps_going_back.mcap"
+    write_timed_bag(path, rows)
+    with cerulion.open_bag(path) as bag:
+        counting = CountingBag(bag)
+        pairs, skipped = bag_pairs_counting(counting, 0)
+    assert pairs[1000:] == [(1000 + j, t, t // 1000, t) for j, t in enumerate(back)]
+    assert len(pairs) == 1400
+    assert skipped == 0
+    assert counting.calls == 3
