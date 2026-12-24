@@ -2582,6 +2582,8 @@ def self_test():
     for filename, text, expected in (
         ("ci.yml", actions_read, set()),
         ("other.yml", actions_read, {"R4_PERMISSIONS"}),
+        ("ci.yml", actions_read.replace("  changes:\n", "  lookup:\n", 1), {"R4_PERMISSIONS"}),
+        ("ci.yml", actions_read.replace(lookup, lookup.replace("contents: read", "contents: write")), {"R4_PERMISSIONS"}),
         ("ci.yml", actions_read.replace(lookup, lookup.replace("actions: read", "actions: write")), {"R4_PERMISSIONS"}),
     ):
         cases += 1

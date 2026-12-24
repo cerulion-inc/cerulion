@@ -228,6 +228,15 @@ class QueueReuseTest(unittest.TestCase):
                 self.assertEqual(out.getvalue(), "")
                 self.assertIn("running full CI", err.getvalue())
 
+    def test_complete_proof_is_published_for_the_workflow(self):
+        for _ in range(2):
+            with contextlib.redirect_stdout(io.StringIO()) as out, contextlib.redirect_stderr(io.StringIO()) as err:
+                reuse.publish_reuse(
+                    PUSH, lambda: WORKFLOW, lambda _, key: [RUN] if key == "workflow_runs" else successful_jobs()
+                )
+            self.assertEqual(out.getvalue(), "|pair|single|\n")
+            self.assertIn("Merge queue run 41 covered 2 jobs", err.getvalue())
+
     def test_mixed_attempt_is_not_a_source_of_coverage(self):
         jobs = successful_jobs()
         jobs[0]["run_attempt"] = 1
