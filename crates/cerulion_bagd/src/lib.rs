@@ -6853,15 +6853,18 @@ fn attachment_media_type(name: &str) -> &'static str {
 // ===========================================================================
 
 /// TEST SEAM (`test-helpers` feature): deterministic writer-stall gate.
-/// A test sets `engaged`; the write path flips `entered` (so the test knows the
-/// stall is live) and busy-waits until `engaged` clears.
+/// A test sets `engaged`; on the next eligible batch the write path flips
+/// `entered` and waits until `engaged` clears.
 #[cfg(any(test, feature = "test-helpers"))]
 #[derive(Debug, Default)]
 pub struct WriterStallGate {
     /// Set by the test to hold the writer in the write path; cleared to release.
     pub engaged: AtomicBool,
-    /// Flipped by the write path when it first blocks — the stall is now active.
+    /// Set when the writer dequeues an eligible batch, even when disarmed.
     pub entered: AtomicBool,
+    /// Number of tap messages the writer must write before any batch can stall.
+    /// The default of zero allows the first batch to stall.
+    pub min_written_tap_frames: u64,
     /// Zero-copy trace rider: a SECOND stall point — holds the writer AFTER it has
     /// drained the trace-ring slices (the read cursor is now held on an
     /// un-committed span) but BEFORE the `writev` — so a test can lap the held
@@ -8612,8 +8615,11 @@ impl WriterCore {
     fn maybe_stall(&self) {
         #[cfg(any(test, feature = "test-helpers"))]
         if let Some(gate) = &self.stall_gate {
-            gate.entered.store(true, Ordering::Relaxed);
-            while gate.engaged.load(Ordering::Relaxed) {
+            if self.written_total < gate.min_written_tap_frames {
+                return;
+            }
+            gate.entered.store(true, Ordering::Release);
+            while gate.engaged.load(Ordering::Acquire) {
                 std::thread::sleep(Duration::from_millis(1));
             }
         }
