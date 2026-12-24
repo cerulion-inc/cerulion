@@ -596,3 +596,286 @@ fn discard_heavy_recorded_stream_is_gapless_and_deterministic() {
          (sequence field included)"
     );
 }
+
+#[cerulion_node(period_ms = 10)]
+#[derive(Default)]
+struct ExtConsumer {
+    #[input]
+    inp: Vector3,
+}
+
+#[cerulion_node_impl]
+impl ExtConsumer {
+    fn tick(&mut self) -> Result<(), NodeError> {
+        let _ = self.inp.x;
+        Ok(())
+    }
+}
+
+#[test]
+#[serial]
+fn window_only_flashback_raises_tap_ceiling_while_non_flashback_stays_stock() {
+    use cerulion_core::graph::config::InputDef;
+    use cerulion_core::graph::runtime::CrossProcessWiring;
+    use cerulion_core::transport::{
+        flashback_service_buffer_ceiling, FLASHBACK_EXTERNAL_CREATE_BUFFER_FLOOR,
+        FLASHBACK_TAP_BUFFER_CEILING_CAP,
+    };
+
+    const BUDGET: u64 = 64 * 1024 * 1024;
+    const SMALL_MSL: usize = 1024;
+    const HUGE_MSL: usize = 16 * 1024 * 1024;
+
+    // (1) Flashback-enabled graph: small-slice SingleWriter topic (e.g. 500 Hz
+    // /go2/lowstate) gets ceiling 1024 instead of clamping to 16, and a
+    // budgeted window-only tap opens at 1024 and absorbs >16 frames lossless.
+    let (config, factories) = producer_graph("fb1", Some(SMALL_MSL), None, vec![]);
+    let topic = "/fb1/producer/out";
+    let clock = Arc::new(VirtualClock::new());
+    let mgr = TransportManager::init_for_test(
+        TransportConfig {
+            node_name: "cerulion_fb_prov_1".into(),
+            clock: clock.clone(),
+            subscriber_buffer_size: 16,
+            network: None,
+        },
+        iceoryx_test_config(),
+    )
+    .expect("init_for_test");
+    let mut runtime = GraphRuntime::build_live_free_run(
+        config,
+        factories,
+        &mgr,
+        clock.clone(),
+        None,
+        cerulion_core::MonitorWaitPolicy::off(),
+        CrossProcessWiring::none().with_flashback_tap_budget(Some(BUDGET)),
+    )
+    .expect("build flashback graph");
+
+    assert_eq!(
+        flashback_service_buffer_ceiling(BUDGET, SMALL_MSL),
+        FLASHBACK_TAP_BUFFER_CEILING_CAP
+    );
+    let mut tap = mgr
+        .create_data_only_subscriber_budgeted(topic, BUDGET)
+        .expect("budgeted tap");
+    assert_eq!(
+        tap.buffer_size(),
+        FLASHBACK_TAP_BUFFER_CEILING_CAP,
+        "window-only Flashback tap must open at the raised 1024 ceiling, not clamp to 16"
+    );
+    // Burst 40 frames (> 16 stock ceiling) without draining; every single
+    // published frame must survive with zero head, middle, or tail loss.
+    const BURST_FRAMES: usize = 40;
+    for _ in 0..BURST_FRAMES {
+        clock.advance_ms(10);
+        runtime.run_live_step_once_for_test(Duration::from_millis(10));
+    }
+    let mut seqs = Vec::new();
+    let mut scratch = Vec::with_capacity(1);
+    loop {
+        let n = tap.drain_owned(1, &mut scratch).expect("drain");
+        if n == 0 {
+            break;
+        }
+        for sample in scratch.drain(..) {
+            seqs.push(sample.wire_header().expect("header").sequence);
+        }
+    }
+    let expected_seqs: Vec<u32> = (0..BURST_FRAMES as u32).collect();
+    assert_eq!(
+        seqs, expected_seqs,
+        "raised Flashback tap must deliver the exact full burst sequence 0..{BURST_FRAMES} with zero drops"
+    );
+    drop(tap);
+    runtime.shutdown();
+
+    // (2) Huge-slice SingleWriter topic stays bounded at stock 16 (never
+    // inflates huge camera SHM pools).
+    let (huge_cfg, huge_fac) = producer_graph("fb2", Some(HUGE_MSL), None, vec![]);
+    let huge_topic = "/fb2/producer/out";
+    let clock2 = Arc::new(VirtualClock::new());
+    let mgr2 = TransportManager::init_for_test(
+        TransportConfig {
+            node_name: "cerulion_fb_prov_2".into(),
+            clock: clock2.clone(),
+            subscriber_buffer_size: 16,
+            network: None,
+        },
+        iceoryx_test_config(),
+    )
+    .expect("init_for_test");
+    let huge_rt = GraphRuntime::build_live_free_run(
+        huge_cfg,
+        huge_fac,
+        &mgr2,
+        clock2,
+        None,
+        cerulion_core::MonitorWaitPolicy::off(),
+        CrossProcessWiring::none().with_flashback_tap_budget(Some(BUDGET)),
+    )
+    .expect("build huge flashback graph");
+    assert!(
+        attach_requiring(&mgr2, huge_topic, 17).is_err(),
+        "16 MiB topic under 64 MiB Flashback budget must stay bounded at stock 16"
+    );
+    huge_rt.shutdown();
+
+    // (3) External topic in a Flashback-enabled graph gets the create-leg floor
+    // (64) when created first, AND still opens a pre-existing 16-slot service.
+    let ext_topic_fresh = "/go2/lowstate";
+    let ext_topic_existing = "/go2/existing_lowstate";
+    let ext_cfg = GraphConfig {
+        level_assignments: None,
+        network: None,
+        process_groups: Default::default(),
+        process_group_order: Default::default(),
+        multi_publisher_topics: vec![],
+        name: None,
+        identity: "fb_ext".into(),
+        prefix: "fb_ext".into(),
+        nodes: vec![
+            NodeDef {
+                isolate: None,
+                params: Default::default(),
+                ros2: None,
+                id: "c_fresh".into(),
+                node_type: "ext_consumer".into(),
+                inputs: vec![InputDef {
+                    name: "inp".into(),
+                    source: ext_topic_fresh.into(),
+                    depth: None,
+                    backpressure: None,
+                    block_timeout_ms: None,
+                }],
+                outputs: vec![],
+            },
+            NodeDef {
+                isolate: None,
+                params: Default::default(),
+                ros2: None,
+                id: "c_existing".into(),
+                node_type: "ext_consumer".into(),
+                inputs: vec![InputDef {
+                    name: "inp".into(),
+                    source: ext_topic_existing.into(),
+                    depth: None,
+                    backpressure: None,
+                    block_timeout_ms: None,
+                }],
+                outputs: vec![],
+            },
+        ],
+    };
+    let mut ext_fac: IndexMap<String, Box<dyn NodeEntry>> = IndexMap::new();
+    ext_fac.insert("c_fresh".into(), Box::new(ExtConsumerEntry::new()));
+    ext_fac.insert("c_existing".into(), Box::new(ExtConsumerEntry::new()));
+    let clock3 = Arc::new(VirtualClock::new());
+    let mgr3 = TransportManager::init_for_test(
+        TransportConfig {
+            node_name: "cerulion_fb_prov_3".into(),
+            clock: clock3.clone(),
+            subscriber_buffer_size: 16,
+            network: None,
+        },
+        iceoryx_test_config(),
+    )
+    .expect("init_for_test");
+    // Pre-create `ext_topic_existing` at stock 16 buffer (with borrow 3 for
+    // the snapshot consumer) as a foreign publisher would.
+    let mut foreign_cfg = mgr3.default_topic_config();
+    foreign_cfg.create_borrow_floor = Some(cerulion_core::transport::SUBSCRIBER_MAX_BORROWED_HELD);
+    let _foreign = mgr3
+        .create_publisher_with_topic_config(
+            ext_topic_existing,
+            MaxSliceLen::const_new(1024),
+            0,
+            foreign_cfg,
+        )
+        .expect("foreign pub at stock 16");
+    let ext_rt = GraphRuntime::build_live_free_run(
+        ext_cfg,
+        ext_fac,
+        &mgr3,
+        clock3,
+        None,
+        cerulion_core::MonitorWaitPolicy::off(),
+        CrossProcessWiring::none().with_flashback_tap_budget(Some(BUDGET)),
+    )
+    .expect("Flashback graph must create fresh external at floor and still open stock 16 external");
+    let fresh_tap = mgr3
+        .create_data_only_subscriber(ext_topic_fresh)
+        .expect("tap fresh external");
+    assert_eq!(
+        fresh_tap.buffer_size(),
+        FLASHBACK_EXTERNAL_CREATE_BUFFER_FLOOR,
+        "fresh External topic in Flashback graph must be created at the external floor (64)"
+    );
+    let existing_tap = mgr3
+        .create_data_only_subscriber(ext_topic_existing)
+        .expect("tap existing external");
+    assert_eq!(existing_tap.buffer_size(), 16);
+
+    // (3b) Consumer-first startup: while `ext_rt` already holds
+    // `ext_topic_fresh` (`/go2/lowstate`) at the 64-slot external floor, a
+    // separate Flashback-enabled PRODUCER graph owning `/go2/lowstate` (whose
+    // create-leg Flashback ceiling is 1024) must still open cleanly rather than
+    // failing startup with `DoesNotSupportRequestedMinBufferSize`.
+    let (prod_after_cons_cfg, prod_after_cons_fac) = producer_graph(
+        "fb3_prod",
+        Some(SMALL_MSL),
+        Some(ext_topic_fresh.to_string()),
+        vec![],
+    );
+    let prod_after_cons_rt = GraphRuntime::build_live_free_run(
+        prod_after_cons_cfg,
+        prod_after_cons_fac,
+        &mgr3,
+        Arc::new(VirtualClock::new()),
+        None,
+        cerulion_core::MonitorWaitPolicy::off(),
+        CrossProcessWiring::none().with_flashback_tap_budget(Some(BUDGET)),
+    )
+    .expect("Flashback producer graph must attach cleanly when a consumer graph created the topic first at 64 slots");
+    prod_after_cons_rt.shutdown();
+
+    drop(fresh_tap);
+    drop(existing_tap);
+    ext_rt.shutdown();
+
+    // (4) Non-Flashback graph (`with_flashback_tap_budget(None)`) stays at 16.
+    let (plain_cfg, plain_fac) = producer_graph("fb4", Some(SMALL_MSL), None, vec![]);
+    let plain_topic = "/fb4/producer/out";
+    let clock4 = Arc::new(VirtualClock::new());
+    let mgr4 = TransportManager::init_for_test(
+        TransportConfig {
+            node_name: "cerulion_fb_prov_4".into(),
+            clock: clock4.clone(),
+            subscriber_buffer_size: 16,
+            network: None,
+        },
+        iceoryx_test_config(),
+    )
+    .expect("init_for_test");
+    let plain_rt = GraphRuntime::build_live_free_run(
+        plain_cfg,
+        plain_fac,
+        &mgr4,
+        clock4,
+        None,
+        cerulion_core::MonitorWaitPolicy::off(),
+        CrossProcessWiring::none(),
+    )
+    .expect("build non-flashback graph");
+    let plain_tap = mgr4
+        .create_data_only_subscriber(plain_topic)
+        .expect("tap non-flashback");
+    assert_eq!(
+        plain_tap.buffer_size(),
+        16,
+        "non-Flashback graph must remain unaffected at stock 16"
+    );
+    drop(plain_tap);
+    plain_rt.shutdown();
+}

@@ -2887,6 +2887,27 @@ impl GatewayRuntime {
             .unwrap_or_default()
     }
 
+    /// Observable state (Principle #3): harvested producer identities the DEMANDER
+    /// refused because its identity set was full (`0` on a pure-egress gateway).
+    /// Not 0 means [`Self::harvested_identities`] is incomplete.
+    pub fn harvested_identity_overflow_count(&self) -> u64 {
+        self.demand_get_state
+            .as_ref()
+            .map(|s| s.harvested_identity_overflow_count())
+            .unwrap_or(0)
+    }
+
+    /// Observable state (Principle #3): harvested producer identities the DEMANDER
+    /// refused because the identity was longer than 256 bytes (`0` on a
+    /// pure-egress gateway). Not 0 means [`Self::harvested_identities`] is
+    /// incomplete.
+    pub fn harvested_identity_overlong_count(&self) -> u64 {
+        self.demand_get_state
+            .as_ref()
+            .map(|s| s.harvested_identity_overlong_count())
+            .unwrap_or(0)
+    }
+
     /// SYNC SEAM (DEMANDER): run exactly ONE demand-GET pass inline (no
     /// thread) — the deterministic driver for the inversion e2e. Harvests
     /// identities + GETs every ingress topic once. No-op `Ok(())` on a
@@ -3506,5 +3527,14 @@ mod hosted_runs_tests {
             gone.run_id, run_id,
             "a withdrawn run is unknown to the next GET"
         );
+    }
+
+    #[test]
+    fn pure_egress_gateway_reports_zero_for_harvested_identity_bound_counters() {
+        let (_manager, gateway, _port) = listening_gateway();
+        assert_eq!(gateway.harvested_identity_count(), 0);
+        assert!(gateway.harvested_identities().is_empty());
+        assert_eq!(gateway.harvested_identity_overflow_count(), 0);
+        assert_eq!(gateway.harvested_identity_overlong_count(), 0);
     }
 }
