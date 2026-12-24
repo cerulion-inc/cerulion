@@ -2501,11 +2501,24 @@ fn register_device_for_login(
                             session_token,
                             locked_seed,
                         )? {
-                            Some(issued) => Ok(LoginDeviceRegistration {
-                                issued: Some(issued),
-                                registered_seed: Some(locked_seed),
-                                pending_rotation: PendingLoginRotation::None,
-                            }),
+                            Some(issued) => {
+                                // The other login rotated the key and may not
+                                // have finished its rotation yet. Carry that
+                                // pending rotation so this login finishes it
+                                // once its own login state is published.
+                                let pending_rotation = if has_pending_rotation_files(&layout) {
+                                    PendingLoginRotation::PendingReplaced {
+                                        layout: layout.clone(),
+                                    }
+                                } else {
+                                    PendingLoginRotation::None
+                                };
+                                Ok(LoginDeviceRegistration {
+                                    issued: Some(issued),
+                                    registered_seed: Some(locked_seed),
+                                    pending_rotation,
+                                })
+                            }
                             None => Ok(LoginDeviceRegistration {
                                 issued: None,
                                 registered_seed: None,
