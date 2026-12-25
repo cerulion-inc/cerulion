@@ -769,7 +769,7 @@ attempt=0
 while [ ! -f "$FIXTURE_CASE/release.$FIXTURE_ROLE" ]; do
     attempt=$((attempt + 1))
     [ "$attempt" -lt 400 ] || exit 81
-    sleep 0.05
+    sleep 0.05 || :
 done
 EOF
 con_wait_file() {
