@@ -175,7 +175,8 @@ pub(crate) struct MirrorOrigin {
 
 /// Companion marker held only by a graph's own run-gateway ingress bridge
 /// alongside [`MirrorOrigin`]. Acquired after [`MirrorOrigin`] and before the
-/// injection publisher; dropped after the publisher and before [`MirrorOrigin`].
+/// injection publisher; dropped before the publisher and, with it, before
+/// [`MirrorOrigin`].
 pub(crate) struct RunIngressOrigin {
     _notifier: Notifier<CerService>,
     _service: MarkerService,

@@ -578,8 +578,8 @@ spill lifetime, repeat views, state refusal and allocation-detector controls.
   marker before exposing data and retain it until after publisher teardown so
   another serving plane on the machine cannot re-export an imported topic as a
   local producer. `register_run_ingress_topic` additionally carries a companion
-  run-ingress marker (`/__cerulion/run_ingress/`, dropped after the publisher
-  and before `MirrorOrigin`) so local CLI observers (`is_run_ingress`) can
+  run-ingress marker (`/__cerulion/run_ingress/`, dropped before the publisher
+  so a replacement publisher cannot attach while the marker is present) so local CLI observers (`is_run_ingress`) can
   attach a read-only subscriber in either scope without taking a
   `LocalObservationLease` or asking `cerulion-netd` to open a second writer.
   Refusals are role-specific: `MirrorIdentity` for a

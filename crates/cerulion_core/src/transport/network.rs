@@ -3751,11 +3751,24 @@ pub struct IngressInjector {
     /// [`TransportManager::create_ingress_injector_with`].
     data_service: Option<super::DataServiceFactory>,
     // Identity and remote admission both outlive the injection publisher.
-    // Run-owned ingress identity drops after the publisher and before
-    // `_origin`, so no serving plane ever sees an unmarked publisher.
+    // Run-owned ingress identity drops BEFORE the publisher (see the `Drop`
+    // impl) so a replacement publisher cannot attach while the run-ingress
+    // marker is still present, and `_origin` drops after the publisher, so no
+    // serving plane ever sees an unmarked publisher.
     _run_ingress: Option<super::mirror_origin::RunIngressOrigin>,
     _origin: Option<super::mirror_origin::MirrorOrigin>,
     remote_lease: Option<super::egress_scope::RemoteTopicLease>,
+}
+
+impl Drop for IngressInjector {
+    /// Drop the run-ingress marker BEFORE the injection publisher. A local
+    /// CLI observer pins the publisher attached while the marker is present,
+    /// so no replacement publisher may attach while the marker still says the
+    /// run gateway owns the topic. The mirror-origin marker still outlives
+    /// the publisher.
+    fn drop(&mut self) {
+        self._run_ingress = None;
+    }
 }
 
 impl IngressInjector {
