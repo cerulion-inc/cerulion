@@ -15,8 +15,11 @@
 # (repository and revision) of LOCKS, so a moved revision is a new key and a
 # lockfile change that moves none keeps it.
 #
-# `fill` lets cargo clone them: `cargo update --locked --workspace` reads every
-# git dependency's manifest, compiles nothing and changes no lockfile.
+# `fill` lets cargo clone them: `cargo update --locked --workspace` loads every
+# git dependency's manifest, which clones its repository. It compiles nothing,
+# downloads no crate and changes no lockfile. `fill` then looks up every pinned
+# revision in the clones and fails when one is absent, so an archive that would
+# send a job back to github.com is never saved.
 #
 # LOCKS are the lockfiles that between them name every git source of the
 # repository's lockfiles; test_git_dep_cache.sh holds that.
@@ -39,22 +42,45 @@ sha256_text() {
     fi
 }
 
-cmd_key() {
-    local lock sources digest
+# The git sources of LOCKS, one `git+<url>?rev=<rev>#<commit>` a line.
+git_sources() {
+    local lock sources
     for lock in "${LOCKS[@]}"; do
         [ -r "$root/$lock" ] || die "cannot read $lock"
     done
     sources=$(cd "$root" && sed -n 's/^source = "\(git+[^"]*\)"$/\1/p' "${LOCKS[@]}" | LC_ALL=C sort -u)
     [ -n "$sources" ] || die "no git source in ${LOCKS[*]}"
+    printf '%s\n' "$sources"
+}
+
+cmd_key() {
+    local sources digest
+    sources=$(git_sources) || exit 1
     digest=$(printf '%s\n' "$sources" | sha256_text)
     printf 'key=cargo-git-db-%s\n' "${digest:0:16}"
 }
 
+# Whether one of cargo's clones holds the commit `$1`.
+cloned() {
+    local db
+    for db in "${CARGO_HOME:-$HOME/.cargo}"/git/db/*/; do
+        if git --git-dir="$db" cat-file -e "$1^{commit}" 2>/dev/null; then
+            return 0
+        fi
+    done
+    return 1
+}
+
 cmd_fill() {
-    local lock
+    local lock sources source
+    sources=$(git_sources) || exit 1
     for lock in "${LOCKS[@]}"; do
         (cd "$root/$(dirname "$lock")" && cargo update --locked --workspace)
     done
+    while IFS= read -r source; do
+        cloned "${source##*#}" || die "cargo cloned no repository that holds $source"
+        printf 'git_dep_cache: cloned %s\n' "$source"
+    done <<<"$sources"
 }
 
 case "${1-}:$#" in

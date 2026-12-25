@@ -616,6 +616,14 @@ SELECTION_CODE_CLAUSE = "needs.changes.outputs.code == 'true'"
 TOOL_CACHE_PATH_RE = re.compile(r"^(?:~/\.cargo/bin/[A-Za-z0-9_.\-]+|"
                                 r"~/\.cache/cerulion-tool-tarballs|"
                                 r"~/\.cargo/git/db)$")
+# The tool caches whose key a script derives from the pins, by path. The key of
+# one must be that script's output: a key written by hand would keep its value
+# when a pin moves, and every restore would then hit an archive of the old pins.
+TOOL_CACHE_KEY_SCRIPTS = {
+    "~/.cache/cerulion-tool-tarballs": "tools/scripts/tool_tarball_cache.sh key",
+    "~/.cargo/git/db": "tools/scripts/git_dep_cache.sh key",
+}
+STEP_KEY_OUTPUT_RE = re.compile(r"^\$\{\{\s*steps\.([A-Za-z0-9_\-]+)\.outputs\.key\s*\}\}$")
 EVENT_NE_PULL_REQUEST = "github.event_name != 'pull_request'"
 EVENT_EQ_RE = re.compile(r"^github\.event_name == '([A-Za-z0-9_]+)'$")
 SCOPE_SUFFIX = "-${{ github.ref == 'refs/heads/main' && 'main' || 'pr' }}"
@@ -1240,7 +1248,9 @@ def _check_tool_cache(add, steps, index, step, key):
     re-upload what was restored) and the merge-queue test (nothing could restore
     it), and carries no namespace gate and no prune step. Any other
     lockhash-free key is a violation: a per-commit key inside a namespace the
-    policy does name would drift generation on generation with no prune.
+    policy does name would drift generation on generation with no prune. The key
+    of the last two is the output of the script that derives it
+    (TOOL_CACHE_KEY_SCRIPTS), run by an earlier step of the job.
     """
     label = step.label()
     path = (step.path or "").strip()
@@ -1263,6 +1273,18 @@ def _check_tool_cache(add, steps, index, step, key):
             "the prune script refuses a key with no lockfile hash"
             % (label, steps[index - 1].label()),
         )
+    script = TOOL_CACHE_KEY_SCRIPTS.get(path)
+    if script is not None:
+        mo = STEP_KEY_OUTPUT_RE.match(key.strip())
+        makers = [s for s in steps[:index] if mo and s.step_id == mo.group(1)]
+        if len(makers) != 1 or norm(makers[0].run) != './%s >> "$GITHUB_OUTPUT"' % script:
+            add(
+                step.line,
+                "TOOL_CACHE",
+                "save step %r caches %s under the key %r; the key must be the `key` output of an "
+                "earlier step that runs `./%s >> \"$GITHUB_OUTPUT\"`, or a moved pin keeps the key"
+                % (label, path, key, script),
+            )
     _check_closed_conjunction(
         add, step.cond_line, "tool-cache save step %r" % label, norm(step.cond),
         TOOL_CACHE_ALLOWED, (),
@@ -2400,6 +2422,22 @@ def _mutants():
              "          path: ~/.cache/cerulion-tool-tarballs\n",
              "        uses: actions/cache/save@v4\n        with:\n"
              "          path: ~/.cache\n"),
+        {"TOOL_CACHE"},
+    ))
+    # TOOL_CACHE: a key written by hand, which a moved pin keeps.
+    out.append((
+        "TOOL_CACHE the git dependency cache under a constant key",
+        _mut(clean,
+             "          key: ${{ steps.git-deps-key.outputs.key }}\n",
+             "          key: cargo-git-db-v1\n", total=2, occurrence=2),
+        {"TOOL_CACHE"},
+    ))
+    # TOOL_CACHE: the key output of a step that runs another script.
+    out.append((
+        "TOOL_CACHE the git dependency cache under another script's key",
+        _mut(clean,
+             "        run: ./tools/scripts/git_dep_cache.sh key >> \"$GITHUB_OUTPUT\"\n",
+             "        run: ./tools/scripts/other.sh key >> \"$GITHUB_OUTPUT\"\n"),
         {"TOOL_CACHE"},
     ))
     # TOOL_CACHE: the clones' key over all of ~/.cargo/git, whose checkouts

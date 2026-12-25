@@ -80,20 +80,48 @@ missing=$(comm -13 <(sources "$root/Cargo.lock" "$root/examples/go2/Cargo.lock")
 [ -z "$missing" ] || fail "a lockfile outside LOCKS names a git source the archive lacks: $missing"
 printf 'the archive covers every git source of every lockfile: passed\n'
 
-# fill: one locked, build-free cargo call per lockfile, in its directory.
+# fill: one locked, build-free cargo call per lockfile, in its directory, and
+# then every pinned revision looked up in the clones. The copy's lockfiles pin
+# the commits of two local repositories, one each, and the stub `cargo` clones
+# the one its directory pins, as cargo does.
+export GIT_CONFIG_GLOBAL=/dev/null GIT_CONFIG_NOSYSTEM=1
+commit_of() {
+    git init -q "$work/repo-$1"
+    git -C "$work/repo-$1" -c user.name=t -c user.email=t@example.invalid commit -q --allow-empty -m "$1"
+    git -C "$work/repo-$1" rev-parse HEAD
+}
+root_commit=$(commit_of root)
+go2_commit=$(commit_of go2)
 dir=$(copy fill)
+pin() { sed -e "s/^\(source = \"git+.*#\)[0-9a-f]\{40\}\"\$/\1$2\"/" "$1" > "$dir/x" && mv "$dir/x" "$1"; }
+pin "$dir/Cargo.lock" "$root_commit"
+pin "$dir/examples/go2/Cargo.lock" "$go2_commit"
 mkdir "$dir/bin"
 cat > "$dir/bin/cargo" <<STUB
 #!/bin/sh
 printf '%s %s\n' "\$(pwd -P)" "\$*" >> "$work/fill.log"
-exit "\${STUB_STATUS:-0}"
+case \$(pwd -P) in
+    */examples/go2) name=go2 ;;
+    *) name=root ;;
+esac
+[ "\${STUB_FAILS:-}" != "\$name" ] || exit 7
+[ "\${STUB_CLONES_NO:-}" = "\$name" ] || git clone -q --bare "$work/repo-\$name" "\$CARGO_HOME/git/db/\$name-0"
 STUB
 chmod +x "$dir/bin/cargo"
-PATH="$dir/bin:$PATH" "$dir/tools/scripts/git_dep_cache.sh" fill
+# run_fill NAME: `fill` over an empty cargo home of its own.
+run_fill() {
+    : > "$work/fill.log"
+    CARGO_HOME="$work/home-$1" PATH="$dir/bin:$PATH" "$dir/tools/scripts/git_dep_cache.sh" fill > "$work/$1.out" 2>&1
+}
+run_fill good || fail "fill failed: $(cat "$work/good.out")"
 [ "$(cat "$work/fill.log")" = "$dir update --locked --workspace
 $dir/examples/go2 update --locked --workspace" ] || fail "fill ran: $(cat "$work/fill.log")"
-STUB_STATUS=7 PATH="$dir/bin:$PATH" "$dir/tools/scripts/git_dep_cache.sh" fill && fail "a failed cargo call did not fail fill"
-printf 'fill clones over both lockfiles and fails with cargo: passed\n'
+for name in root go2; do
+    STUB_FAILS=$name run_fill "fails-$name" && fail "a failed cargo call for $name did not fail fill"
+    STUB_CLONES_NO=$name run_fill "absent-$name" && fail "a revision of $name that cargo did not clone passed fill"
+    grep -q 'cargo cloned no repository that holds git+' "$work/absent-$name.out" || fail "absent-$name: the revision is not named"
+done
+printf 'fill clones over both lockfiles and fails with either call or an absent revision: passed\n'
 
 "$root/tools/scripts/git_dep_cache.sh" > "$work/usage.out" 2>&1 && fail "no argument was accepted"
 grep -q '^git_dep_cache: usage:' "$work/usage.out" || fail "the usage line is missing"

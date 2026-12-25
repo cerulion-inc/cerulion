@@ -1225,7 +1225,8 @@ key. Only the `git-deps` job saves it, and `./.github/actions/setup-rust` restor
 job that calls that action has it. Cargo asks the remote only for a revision its clone lacks: a
 job with the clones reaches the build with no request to github.com, and a runner that cannot
 reach github.com does not fail there. On a miss (a pull request that moves a revision) cargo
-clones as before. The MSRV and Python client jobs install Rust without that action and do not
+clones as before. `git_dep_cache.sh fill` fails when a clone lacks a pinned revision, so an
+incomplete archive is never saved. The MSRV and Python client jobs install Rust without that action and do not
 restore it. `tools/scripts/test_git_dep_cache.sh` runs as a step of `lint-gates`; it also holds
 that the two lockfiles name every git source of every tracked lockfile.
 `release.yml` restores and never saves: a tag run's entry is restorable by no other ref, so
@@ -1251,7 +1252,8 @@ events naming none (R11); a lockfile-keyed save in a job whose matrix declares `
 key or in an `include` entry) runs on shard 0 alone or carries the shard in its key in one of
 two forms, `${{ matrix.shard }}` or nothing on shard 0 and `-shard<k>` on shard k, so shards
 never race for one archive; any other key expression naming `matrix.shard` is refused (R12); a
-key with no lockfile hash is a tool cache or a violation (TOOL_CACHE);
+key with no lockfile hash is a tool cache or a violation, and the key of the tarball and git
+dependency caches is the output of the script that derives it from the pins (TOOL_CACHE);
 a job that passes `--timings` in a step carries `Collect the cargo timing reports` under
 `if: always()` with no `continue-on-error`, running the one script the checker holds, directly
 followed by `Upload the cargo timing reports` under `if: always()` with `continue-on-error: true`
