@@ -444,9 +444,11 @@ pub struct BagReader {
     /// published, so a leading hit is not dropped before the build's misses
     /// open a regime.
     legacy_checks_pending: AtomicBool,
-    /// Paired with legacy_checks_pending. The build clears the flag and
-    /// notifies waiters after it publishes its checks.
-    legacy_checks_done: (Mutex<()>, std::sync::Condvar),
+    /// Topics whose recorded-hash frame was read by a message stream while
+    /// a legacy build had not yet published its checks, and while no miss had
+    /// been counted. The hit is applied after that stream later records a miss
+    /// and the build has published, so the leading hit can close the regime.
+    legacy_deferred_hits: Mutex<std::collections::BTreeSet<String>>,
     /// TEST SEAM: when set, the legacy build waits here after its walks and
     /// before it decides how to publish its checks, so a test can run a
     /// concurrent message stream inside that window.
@@ -808,24 +810,22 @@ impl LegacyPublishGate {
     }
 }
 
-/// Clears the legacy-check pending flag and wakes streams waiting to apply a
-/// recorded-hash hit, including when the build returns an error.
+/// Clears the legacy-check pending flag, including when the build returns an error.
 struct LegacyChecksPending<'a> {
     reader: &'a BagReader,
 }
 
-impl Drop for LegacyChecksPending<'_> {
-    fn drop(&mut self) {
-        let _done = self
-            .reader
-            .legacy_checks_done
-            .0
-            .lock()
-            .unwrap_or_else(std::sync::PoisonError::into_inner);
+impl LegacyChecksPending<'_> {
+    fn finish(&self) {
         self.reader
             .legacy_checks_pending
             .store(false, Ordering::Release);
-        self.reader.legacy_checks_done.1.notify_all();
+    }
+}
+
+impl Drop for LegacyChecksPending<'_> {
+    fn drop(&mut self) {
+        self.finish();
     }
 }
 
@@ -862,7 +862,7 @@ impl BagReader {
                 legacy_passthrough_warned: Mutex::new(Default::default()),
                 legacy_cap: AtomicUsize::new(LEGACY_UPGRADE_CAP_BYTES),
                 legacy_checks_pending: AtomicBool::new(false),
-                legacy_checks_done: (Mutex::new(()), std::sync::Condvar::new()),
+                legacy_deferred_hits: Mutex::new(std::collections::BTreeSet::new()),
                 #[cfg(any(test, feature = "test-helpers"))]
                 legacy_publish_gate: Mutex::new(None),
                 hash_remap: OnceLock::new(),
@@ -890,7 +890,7 @@ impl BagReader {
             legacy_passthrough_warned: Mutex::new(Default::default()),
             legacy_cap: AtomicUsize::new(LEGACY_UPGRADE_CAP_BYTES),
             legacy_checks_pending: AtomicBool::new(false),
-            legacy_checks_done: (Mutex::new(()), std::sync::Condvar::new()),
+            legacy_deferred_hits: Mutex::new(std::collections::BTreeSet::new()),
             #[cfg(any(test, feature = "test-helpers"))]
             legacy_publish_gate: Mutex::new(None),
             hash_remap: OnceLock::new(),
@@ -924,7 +924,7 @@ impl BagReader {
             legacy_passthrough_warned: Mutex::new(Default::default()),
             legacy_cap: AtomicUsize::new(LEGACY_UPGRADE_CAP_BYTES),
             legacy_checks_pending: AtomicBool::new(false),
-            legacy_checks_done: (Mutex::new(()), std::sync::Condvar::new()),
+            legacy_deferred_hits: Mutex::new(std::collections::BTreeSet::new()),
             #[cfg(any(test, feature = "test-helpers"))]
             legacy_publish_gate: Mutex::new(None),
             hash_remap: OnceLock::new(),
@@ -1560,6 +1560,7 @@ impl BagReader {
         if notes.is_overflowed() || stale_prior_misses {
             drop(latches);
             self.publish_legacy_build_checks(&built)?;
+            self.legacy_checks_pending.store(false, Ordering::Release);
         } else {
             for note in notes.entries {
                 match note {
@@ -1577,6 +1578,8 @@ impl BagReader {
                     }
                 }
             }
+            self.legacy_checks_pending.store(false, Ordering::Release);
+            self.apply_deferred_hits_locked(&mut latches);
             drop(latches);
         }
         let _ = self.legacy.set(built);
@@ -1694,6 +1697,7 @@ impl BagReader {
             .lock()
             .unwrap_or_else(std::sync::PoisonError::into_inner);
         self.note_hash_remap_miss_locked(&mut latches, topic, miss);
+        self.apply_deferred_hits_locked(&mut latches);
     }
 
     /// Record an already counted miss on the latch map, with the latch lock
@@ -1737,34 +1741,44 @@ impl BagReader {
             if !self.legacy_checks_pending.load(Ordering::Acquire) {
                 return;
             }
-            // A legacy build has not published its checks yet. Wait so this
-            // hit is applied after those checks, and can close a regime the
-            // build opens. The leading hit of a stream is otherwise dropped
-            // when no miss has been counted yet.
-            #[cfg(any(test, feature = "test-helpers"))]
-            self.note_stream_miss_about_to_lock();
-            let mut done = self
-                .legacy_checks_done
-                .0
+            // Remember the hit and keep reading. The stream still records its
+            // later misses while the build is paused before publishing.
+            self.legacy_deferred_hits
                 .lock()
-                .unwrap_or_else(std::sync::PoisonError::into_inner);
-            while self.legacy_checks_pending.load(Ordering::Acquire) {
-                done = self
-                    .legacy_checks_done
-                    .1
-                    .wait(done)
-                    .unwrap_or_else(std::sync::PoisonError::into_inner);
-            }
-            drop(done);
-            if self.hash_remap_misses.load(Ordering::Relaxed) == 0 {
-                return;
-            }
+                .unwrap_or_else(std::sync::PoisonError::into_inner)
+                .insert(topic.to_string());
+            return;
         }
         let mut latches = self
             .hash_remap_latches
             .lock()
             .unwrap_or_else(std::sync::PoisonError::into_inner);
         self.note_hash_remap_hit_locked(&mut latches, topic);
+    }
+
+    /// Apply hits that a stream read before any miss was counted, once the
+    /// legacy build has published and this miss has been latched.
+    fn apply_deferred_hits_locked(&self, latches: &mut BTreeMap<String, FailureRegimeLatch>) {
+        if self.legacy_checks_pending.load(Ordering::Acquire) {
+            return;
+        }
+        let topics: Vec<String> = {
+            let hits = self
+                .legacy_deferred_hits
+                .lock()
+                .unwrap_or_else(std::sync::PoisonError::into_inner);
+            if hits.is_empty() {
+                return;
+            }
+            hits.iter().cloned().collect()
+        };
+        self.legacy_deferred_hits
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner)
+            .clear();
+        for topic in topics {
+            self.note_hash_remap_hit_locked(latches, &topic);
+        }
     }
 
     /// Close the topic's regime, with the latch lock already held.
