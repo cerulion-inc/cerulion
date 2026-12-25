@@ -76,7 +76,18 @@ pub fn schema_create(schemas_dir: &Path, name: &str) -> CliResult<()> {
     let _lock = WorkspaceLock::acquire_and_track_gitignore(root)?;
     match std::fs::create_dir(schemas_dir) {
         Ok(()) => {}
-        Err(e) if e.kind() == std::io::ErrorKind::AlreadyExists => {}
+        Err(e) if e.kind() == std::io::ErrorKind::AlreadyExists => {
+            // `create_dir` also reports AlreadyExists when a file or a
+            // dangling symlink occupies the path. Only an existing
+            // directory is fine; anything else is refused here, naming
+            // the path, instead of failing later with a bare I/O error.
+            if !schemas_dir.is_dir() {
+                return Err(CliError::Validation(format!(
+                    "'{}' exists and is not a directory; `schema create` writes schemas/<name>.yaml, so move or remove that path and retry",
+                    schemas_dir.display()
+                )));
+            }
+        }
         Err(e) => return Err(e.into()),
     }
     let schemas_dir = schemas_dir.canonicalize()?;

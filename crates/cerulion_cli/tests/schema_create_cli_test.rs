@@ -101,3 +101,43 @@ fn schema_create_fails_when_workspace_root_is_missing_without_creating_parents()
         "must not create schemas/ under a missing workspace root"
     );
 }
+
+#[test]
+fn schema_create_refuses_schemas_path_that_is_a_regular_file() {
+    let tmp = tempfile::tempdir().unwrap();
+    build_workspace_without_schemas(tmp.path());
+
+    let schemas_path = tmp.path().join("schemas");
+    std::fs::write(&schemas_path, b"not a directory").unwrap();
+
+    let out = run_schema_create(tmp.path(), "proof_schema");
+    let stdout = String::from_utf8_lossy(&out.stdout);
+    let stderr = String::from_utf8_lossy(&out.stderr);
+
+    assert_eq!(
+        out.status.code(),
+        Some(1),
+        "expected exit 1 when schemas is a regular file, got {:?}; stdout: {stdout}; stderr: {stderr}",
+        out.status.code()
+    );
+    assert!(
+        stderr.contains(&format!(
+            "'{}' exists and is not a directory",
+            schemas_path.display()
+        )),
+        "expected a refusal naming the schemas path on stderr, got: {stderr}"
+    );
+    assert!(
+        !stdout.contains("Created schema"),
+        "must not report success, got: {stdout}"
+    );
+    assert!(
+        schemas_path.is_file(),
+        "the existing file must be left in place"
+    );
+    assert_eq!(
+        std::fs::read(&schemas_path).unwrap(),
+        b"not a directory",
+        "the existing file must not be modified"
+    );
+}
