@@ -17,9 +17,10 @@
 #
 # `fill` lets cargo clone them: `cargo update --locked --workspace` loads every
 # git dependency's manifest, which clones its repository. It compiles nothing,
-# downloads no crate and changes no lockfile. `fill` then looks up every pinned
-# revision in the clones and fails when one is absent, so an archive that would
-# send a job back to github.com is never saved.
+# downloads no crate and changes no lockfile. It runs in an empty cargo home, so
+# the clones are this run's own. `fill` then looks up every pinned revision in
+# them and fails when one is absent, so an archive that would send a job back to
+# github.com is never saved, and copies them to the caller's cargo home.
 #
 # LOCKS are the lockfiles that between them name every git source of the
 # repository's lockfiles; test_git_dep_cache.sh holds that.
@@ -72,14 +73,15 @@ cmd_key() {
     printf 'key=cargo-git-db-%s\n' "${digest:0:16}"
 }
 
-# Whether cargo's clone of the source `$1` holds the commit it pins. Cargo names
-# a clone `<name_of>-<hash of the URL>`; `cmd_fill` has refused two URLs of one
-# name, so every clone of that name is of this source.
+# Whether the clone of the source `$2` in the cargo home `$1` holds the commit
+# it pins. Cargo names a clone `<name_of>-<hash of the URL>`. `cmd_fill` has
+# refused two URLs of one name and starts from an empty home, so every clone of
+# that name is of this source.
 cloned() {
     local db name
-    name=$(name_of "$1")
-    for db in "${CARGO_HOME:-$HOME/.cargo}/git/db/$name"-*/; do
-        if git --git-dir="$db" cat-file -e "${1##*#}^{commit}" 2>/dev/null; then
+    name=$(name_of "$2")
+    for db in "$1/git/db/$name"-*/; do
+        if git --git-dir="$db" cat-file -e "${2##*#}^{commit}" 2>/dev/null; then
             return 0
         fi
     done
@@ -87,19 +89,27 @@ cloned() {
 }
 
 cmd_fill() {
-    local lock sources source shared
+    local lock sources source shared db home=${CARGO_HOME:-$HOME/.cargo}
     sources=$(git_sources) || exit 1
     shared=$(while IFS= read -r source; do
         printf '%s %s\n' "$(name_of "$source")" "$(url_of "$source")"
     done <<<"$sources" | LC_ALL=C sort -u | cut -d' ' -f1 | uniq -d)
     [ -z "$shared" ] || die "two repositories are named $shared, and their clones cannot be told apart"
+    fresh=$(mktemp -d "${TMPDIR:-/tmp}/git-dep-cache.XXXXXX")
+    trap 'rm -rf "$fresh"' EXIT
     for lock in "${LOCKS[@]}"; do
-        (cd "$root/$(dirname "$lock")" && cargo update --locked --workspace)
+        (cd "$root/$(dirname "$lock")" && CARGO_HOME="$fresh" cargo update --locked --workspace)
     done
     while IFS= read -r source; do
-        cloned "$source" || die "cargo's clones do not hold $source"
+        cloned "$fresh" "$source" || die "cargo's clones do not hold $source"
         printf 'git_dep_cache: cloned %s\n' "$source"
     done <<<"$sources"
+    # Over an older clone of the same URL, the objects of both stay.
+    for db in "$fresh"/git/db/*/; do
+        db=${db%/}
+        mkdir -p "$home/git/db/${db##*/}"
+        cp -Rf "$db/." "$home/git/db/${db##*/}/"
+    done
 }
 
 case "${1-}:$#" in

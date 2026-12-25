@@ -120,7 +120,7 @@ fi
 [ "\${STUB_FAILS:-}" != "\$name" ] || exit 7
 STUB
 chmod +x "$dir/bin/cargo"
-# run_fill NAME: `fill` over an empty cargo home of its own.
+# run_fill NAME: `fill` for the cargo home `home-NAME`.
 run_fill() {
     : > "$work/fill.log"
     CARGO_HOME="$work/home-$1" PATH="$dir/bin:$PATH" "$dir/tools/scripts/git_dep_cache.sh" fill > "$work/$1.out" 2>&1
@@ -138,6 +138,19 @@ for name in root go2; do
         grep -q "cargo's clones do not hold git+" "$work/$case-$name.out" || fail "$case-$name: the revision is not named"
     done
 done
+# The clones land in the caller's cargo home. A clone already there is not read
+# as this run's own, and an older clone of the same name gains the new commits.
+[ "$(cd "$work/home-good/git/db" && printf '%s ' *)" = "iceoryx2-0 re_grpc_server-0 rustdds-0 " ] || fail "fill left: $(ls "$work/home-good/git/db")"
+mkdir -p "$work/home-stale/git/db"
+git clone -q --bare "$work/repo-go2" "$work/home-stale/git/db/rustdds-stale"
+STUB_CLONES_NO=go2 run_fill stale && fail "a clone already in the cargo home passed for this run's own"
+git init -q --bare "$work/home-stale/git/db/iceoryx2-0"
+run_fill stale || fail "fill beside an older clone failed: $(cat "$work/stale.out")"
+git --git-dir="$work/home-stale/git/db/iceoryx2-0" cat-file -e "$root_commit^{commit}" || fail "an older clone did not gain the pinned commit"
+run_fill stale || fail "a second fill over the same cargo home failed: $(cat "$work/stale.out")"
+[ "$(cd "$work/home-stale/git/db" && printf '%s ' *)" = "iceoryx2-0 re_grpc_server-0 rustdds-0 rustdds-stale " ] || fail "fill beside an older clone left: $(ls "$work/home-stale/git/db")"
+printf 'an older clone is not taken for this run'"'"'s own: passed\n'
+
 # Two repositories of one name: refused before cargo runs.
 cp "$dir/Cargo.lock" "$work/Cargo.lock.pinned"
 sed -e 's|^\(source = "git+https://github.com/\)[^/]*/re_grpc_server|\1another-owner/ICEORYX2|' "$work/Cargo.lock.pinned" > "$dir/Cargo.lock"
