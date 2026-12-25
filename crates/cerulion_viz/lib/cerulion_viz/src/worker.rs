@@ -2099,9 +2099,10 @@ mod tests {
         let mut worker = VizLogWorker::spawn(rec, walker, SinkState::new()).expect("spawn worker");
 
         let guard = worker.park_worker_for_test(); // worker now parked
-                                                   // Count the enqueues that reach the budget instead of taking the worst one:
-                                                   // a stalled runner lands in the one call it interrupts, while a blocking
-                                                   // enqueue costs every call once the queue is full.
+
+        // Count the enqueues that reach the budget instead of taking the worst one:
+        // a stalled runner lands in the one call it interrupts, while a blocking
+        // enqueue costs every call once the queue is full.
         let mut over_budget = 0usize;
         let mut max_enqueue = Duration::ZERO;
         // Fill the queue exactly to capacity (these are BUFFERED, not dropped).

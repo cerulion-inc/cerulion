@@ -389,10 +389,14 @@ fn reachable_lost_source_recovers_before_offline_retry_and_vizd_delivers_oracle_
         let local_plane = plane.clone();
         let lookup =
             std::thread::spawn(move || sent.send(local_plane.local_channel("A", "/a")).unwrap());
-        // The lookup must return while B's observe is STILL held. A lookup that
-        // waited behind it would come back only after the spy let go (busy is
-        // then false), whatever the clock says.
-        let unlocked = received.recv_timeout(LIVENESS).is_ok() && spy.busy.load(Ordering::Acquire);
+        // The lookup must return while B's observe is STILL held, and this stays a
+        // short clock on purpose. The plane gives up on that observe after its own
+        // couple of seconds, long before the spy's 12 s hold ends, so a lookup that
+        // waited behind it would still come back with the spy busy: a state check or
+        // a long limit cannot tell it from a prompt one (measured: a lock held over
+        // the observe passed that check). A stall inside these 250 ms is the one
+        // exposure left in this test.
+        let unlocked = received.recv_timeout(Duration::from_millis(250)).is_ok();
         assert!(first.join().unwrap().is_err());
         lookup.join().unwrap();
         assert!(wait(|| !spy.busy.load(Ordering::Acquire), LIVENESS));

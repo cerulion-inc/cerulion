@@ -1986,9 +1986,10 @@ fn an_idle_subscriber_at_the_default_park_does_not_hold_a_core() {
 
 /// Ladder pin (iii) — a publish AFTER backoff still wakes promptly via the
 /// fd. Each round: the waiter idles long enough to climb to the 20 ms cap
-/// (`block_backoffs` grows), then a publish must return well inside a
-/// generous hang guard (< 50 ms after the publish — the wake is an fd, not
-/// the cap timer) and reset the ladder. The fd-wake count is asserted
+/// (`block_backoffs` grows), then a publish must return inside a
+/// hang guard (< 5 s after the publish, against the waiter's own 10 s timeout) and
+/// reset the ladder. That the wake is an fd and not the cap timer is the fd-wake
+/// count's job, not the clock's. The fd-wake count is asserted
 /// CUMULATIVELY: `1 <= fd_wakes delta <= rounds` — at least one round's
 /// wake rode the fd (a single publish can land in the tens-of-µs loop-head
 /// window between two cap blocks and be seen by the probe instead, a

@@ -36,13 +36,13 @@ fn memory() -> (rerun::RecordingStream, rerun::sink::MemorySinkStorage) {
         .expect("memory sink")
 }
 
-/// Bounded poll: run `cond` every 10 ms until it returns true or `deadline`
-/// elapses. Returns whether it converged.
 /// How long a wait for the worker thread may take. Each wait returns as soon as its
 /// condition holds, so this only stops a stuck test, and a stalled runner cannot
 /// fail it.
 const LIVENESS: Duration = Duration::from_secs(30);
 
+/// Bounded poll: run `cond` every 10 ms until it returns true or `deadline`
+/// elapses. Returns whether it converged.
 fn wait_until(deadline: Duration, mut cond: impl FnMut() -> bool) -> bool {
     let start = Instant::now();
     while start.elapsed() < deadline {
