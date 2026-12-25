@@ -63,9 +63,9 @@ pub mod sample;
 pub mod telemetry;
 
 pub use daemon::{
-    start_on_socket, start_with_demand_plane, start_with_planes, ControlSocket, DemandPlane,
-    NetdDemandPlane, RunningDaemon, DEFAULT_POLL_INTERVAL, MAX_REQUEST_LINE_BYTES,
-    PROVENANCE_CACHE_TTL,
+    start_on_socket, start_on_socket_with_viz_walker, start_with_demand_plane, start_with_planes,
+    ControlSocket, DemandPlane, NetdDemandPlane, RunningDaemon, DEFAULT_POLL_INTERVAL,
+    MAX_REQUEST_LINE_BYTES, PROVENANCE_CACHE_TTL,
 };
 #[cfg(any(test, feature = "test-helpers"))]
 pub use daemon::{GatherHold, GatherHold as ProvenanceGatherHold};

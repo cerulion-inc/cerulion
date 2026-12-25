@@ -10,6 +10,27 @@ use cerulion_netd::account_controller::{AccountControllerConfig, AccountWanContr
 use cerulion_netd::registry::DemandRegistry;
 use cerulion_netd::shared_endpoint::OutboundServer;
 
+fn schema_query_error_diagnostic(error: &str) -> &'static str {
+    const PUBLIC_REASONS: &[&str] = &[
+        "'/__cerulion' is in Cerulion's reserved control-plane namespace",
+        "robot schema query exceeded its time budget",
+        "outbound metadata operation exceeded its time budget",
+        "outbound control connection ended",
+        "robot returned an incompatible schema reply",
+        "robot returned an inconsistent schema result",
+        "robot returned an unexpected schema reply",
+        "outbound schema reply is invalid",
+    ];
+    if error.starts_with("dial robot 'producer' over iroh: failed to dial peer ") {
+        return "failed to dial peer over iroh";
+    }
+    PUBLIC_REASONS
+        .iter()
+        .copied()
+        .find(|&reason| reason == error)
+        .unwrap_or("unknown schema query error (details withheld)")
+}
+
 #[test]
 fn shared_endpoint_operation_errors_preserve_canonical_and_observer_delivery() {
     let seed = unique_secret();
@@ -66,10 +87,16 @@ fn shared_endpoint_operation_errors_preserve_canonical_and_observer_delivery() {
                     ORACLE_SCHEMA_HASH
                 )
                 .is_err()),
-            2 => assert!(plane
-                .query_schema("producer", "/__cerulion", Duration::from_millis(500))
-                .unwrap_err()
-                .contains("is in Cerulion's reserved control-plane namespace")),
+            2 => {
+                let error = plane
+                    .query_schema("producer", "/__cerulion", Duration::from_millis(500))
+                    .unwrap_err();
+                assert!(
+                    error.contains("is in Cerulion's reserved control-plane namespace"),
+                    "schema query for /__cerulion returned {}",
+                    schema_query_error_diagnostic(&error)
+                );
+            }
             _ => unreachable!(),
         }
         assert!(
@@ -282,4 +309,183 @@ fn shared_endpoint_serving_discovery_lists_two_online_and_one_offline_without_lo
     assert_eq!(runs[0], expected);
     assert_eq!(runs[1], expected);
     assert_eq!(runs[0], runs[1]);
+}
+
+/// A robot on a current-thread runtime of its own that serves the wire plane
+/// until told to freeze, then blocks that runtime: its connection stays open,
+/// unclosed and unnoticed by the desk, but nothing on it is ever answered
+/// again. Dropping the guard unblocks the runtime, which ends.
+struct FrozenRobot {
+    eid: EndpointId,
+    addrs: Vec<SocketAddr>,
+    manager: Arc<TransportManager>,
+    freeze: Option<tokio::sync::oneshot::Sender<()>>,
+    blocked: std::sync::mpsc::Receiver<()>,
+    _thaw: std::sync::mpsc::Sender<()>,
+}
+
+impl FrozenRobot {
+    fn start(tag: &str, authz: Arc<PairingAuthorizer>) -> Self {
+        let manager = test_manager(&format!("robot_{tag}"));
+        let plane = Arc::new(WirePlane::with_manager(
+            format!("robot-{tag}"),
+            manager.clone(),
+        ));
+        let (bound_tx, bound) = std::sync::mpsc::channel();
+        let (freeze, frozen) = tokio::sync::oneshot::channel::<()>();
+        let (thaw, thawed) = std::sync::mpsc::channel::<()>();
+        let (blocked_tx, blocked) = std::sync::mpsc::channel();
+        std::thread::spawn(move || {
+            let runtime = tokio::runtime::Builder::new_current_thread()
+                .enable_all()
+                .build()
+                .unwrap();
+            runtime.block_on(async move {
+                let endpoint = disabled_endpoint(unique_secret()).await;
+                bound_tx
+                    .send((endpoint.id(), loopback_sockets(&endpoint.bound_sockets())))
+                    .unwrap();
+                let serve = tokio::spawn(robot_serve_loop(endpoint.clone(), authz, plane));
+                let _ = frozen.await;
+                // Block the runtime's only thread: no packet is read or sent.
+                let _ = blocked_tx.send(());
+                let _thawed = thawed.recv();
+                serve.abort();
+                drop(endpoint);
+            });
+        });
+        let (eid, addrs) = bound
+            .recv_timeout(Duration::from_secs(20))
+            .expect("the robot binds");
+        Self {
+            eid,
+            addrs,
+            manager,
+            freeze: Some(freeze),
+            blocked,
+            _thaw: thaw,
+        }
+    }
+
+    /// Returns once the robot's runtime is blocked.
+    fn freeze(&mut self) {
+        if let Some(freeze) = self.freeze.take() {
+            let _ = freeze.send(());
+            self.blocked
+                .recv_timeout(Duration::from_secs(20))
+                .expect("the robot freezes");
+        }
+    }
+}
+
+/// A release whose undemand waits on a robot that stopped answering without
+/// closing ends soon after the outbound server drops. The robot's runtime is
+/// blocked, so its connection stays open and its undemand gets no reply;
+/// without the stop allowance the drop's join waits out the 15 s round-trip
+/// bound.
+#[test]
+fn dropping_the_server_bounds_a_release_waiting_on_a_dead_robot() {
+    const DROP_BOUND: Duration = Duration::from_secs(5);
+    const STEP: Duration = Duration::from_secs(20);
+    let seed = unique_secret();
+    let rt = tokio::runtime::Runtime::new().unwrap();
+    let endpoint = rt.block_on(disabled_endpoint(seed));
+    let mut remote = FrozenRobot::start("release_dead", Arc::new(claimed_paired(public_of(&seed))));
+    let manager = test_manager("release_dead_host");
+    let directory = tempfile::tempdir().unwrap();
+    let socket = directory.path().join("outbound.sock");
+    let service = OutboundServer::start(
+        socket.clone(),
+        endpoint.clone(),
+        rt.handle().clone(),
+        seed,
+        manager.clone(),
+    )
+    .unwrap();
+    let plane = IrohMirrorPlane::new_shared(
+        manager.clone(),
+        Arc::new(WanRegistry::new(
+            HashMap::from([(
+                "producer".into(),
+                WanRobot {
+                    eid: remote.eid,
+                    direct_addrs: remote.addrs.clone(),
+                },
+            )]),
+            seed,
+            RelayConfig::Disabled,
+        )),
+        socket,
+    )
+    .unwrap();
+    let topic = format!("/shared/release_dead/{}", unique_id());
+    let stop = Arc::new(AtomicBool::new(false));
+    let producer = spawn_producer(remote.manager.clone(), topic.clone(), stop.clone());
+    let key = TopicKey::new("producer", &topic);
+    plane.ensure_mirror(&key, ORACLE_SCHEMA_HASH).unwrap();
+    assert_oracle_and_gap_free(&collect_frames(&manager, &key.local_topic(), 3));
+    // The robot stops answering without closing its connection. Frozen before
+    // its producer stops, it cannot end the tap, so the mirror stays live.
+    remote.freeze();
+    stop.store(true, Ordering::Relaxed);
+    producer.join().unwrap();
+
+    // The mirror's reader publishes the topic locally through its injector.
+    let local = key.local_topic();
+    assert!(
+        manager.topic_publisher_count(&local) >= 1,
+        "the live mirror publishes locally"
+    );
+
+    let release = std::thread::spawn(move || {
+        let released = plane.release_mirror(&key);
+        drop(plane);
+        released
+    });
+    // A release aborts and joins its reader, which drops its local publisher,
+    // before it sends the undemand: once the topic has no publisher, the
+    // server's worker is in the release and its undemand is the only step left.
+    let waited = Instant::now();
+    while manager.topic_publisher_count(&local) != 0 {
+        assert!(
+            waited.elapsed() < STEP,
+            "the release never dropped its reader"
+        );
+        std::thread::yield_now();
+    }
+    assert!(
+        !release.is_finished(),
+        "the release waits on the frozen robot"
+    );
+
+    let started = Instant::now();
+    drop(service);
+    let stopped = started.elapsed();
+    let released = release.join().unwrap();
+    // The drop joins the server's worker, so the release has its answer by the
+    // time the drop returns; timing through the join holds the release itself
+    // to the bound, not only the drop.
+    let released_in = started.elapsed();
+    eprintln!(
+        "release_dead_robot: drop_service_ms={} released_in_ms={} released={released:?}",
+        stopped.as_millis(),
+        released_in.as_millis()
+    );
+    assert!(
+        stopped < DROP_BOUND,
+        "dropping the server took {stopped:?}, over the {DROP_BOUND:?} bound"
+    );
+    assert!(
+        released_in < DROP_BOUND,
+        "the release finished {released_in:?} after the drop began, over the {DROP_BOUND:?} bound"
+    );
+    // The drop shuts the control socket before the worker answers, so the
+    // release reads no answer and reports the mirror as kept.
+    assert_eq!(
+        released,
+        MirrorRelease::Lingering,
+        "the release reported {released:?}"
+    );
+    drop(remote);
+    let _closed = rt.block_on(async { tokio::time::timeout(STEP, endpoint.close()).await });
 }
