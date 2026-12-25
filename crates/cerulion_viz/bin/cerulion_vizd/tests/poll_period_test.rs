@@ -251,30 +251,36 @@ const MIN_SAMPLES: usize = 12;
 const SLOW_POLL_INTERVAL: Duration = Duration::from_millis(250);
 
 fn sample_periods(daemon: &RunningDaemon) -> Stats {
-    sample_periods_until(daemon, || true)
+    sample_periods_until(daemon, MIN_SAMPLES, || true)
 }
 
-/// Collect at least MIN_SAMPLES changed readings and let the caller wait for
-/// its workload as well. A pause may hide writes to this last-value register;
-/// keep sampling afterward instead of assuming a fixed number of writes.
-fn sample_periods_until(daemon: &RunningDaemon, workload_observed: impl Fn() -> bool) -> Stats {
+/// Collect at least `min_samples` newly changed readings and let the caller
+/// wait for its workload as well. Seed `last` from the current register value
+/// so a stale reading taken before the workload started cannot enter `seen`.
+/// A pause may hide writes to this last-value register; keep sampling afterward
+/// instead of assuming a fixed number of writes.
+fn sample_periods_until(
+    daemon: &RunningDaemon,
+    min_samples: usize,
+    workload_observed: impl Fn() -> bool,
+) -> Stats {
     let deadline = Instant::now() + TEST_TIMEOUT;
     let mut seen = Vec::new();
-    let mut last = 0;
+    let mut last = daemon.poll_loop_period_ns();
     loop {
         let value = daemon.poll_loop_period_ns();
         if value != 0 && value != last {
             seen.push(value);
             last = value;
         }
-        if (seen.len() >= MIN_SAMPLES && workload_observed()) || Instant::now() >= deadline {
+        if (seen.len() >= min_samples && workload_observed()) || Instant::now() >= deadline {
             break;
         }
         std::thread::sleep(Duration::from_micros(500));
     }
     assert!(
-        seen.len() >= MIN_SAMPLES,
-        "only {} changed period sample(s) in {TEST_TIMEOUT:?} (need {MIN_SAMPLES}, last: {last} ns); \
+        seen.len() >= min_samples,
+        "only {} changed period sample(s) in {TEST_TIMEOUT:?} (need {min_samples}, last: {last} ns); \
          the poll loop must report a changing measurement",
         seen.len()
     );
@@ -419,8 +425,18 @@ fn the_reported_period_covers_the_loops_real_drain_work() {
     );
 
     await_first_period(&h.daemon);
+    // Wait for the first drained frame after attach so pre-attach idle periods
+    // cannot satisfy the busy-loop minimum ceiling.
+    let first_frame_deadline = Instant::now() + TEST_TIMEOUT;
+    while h.daemon.poll_loop_frames_drained() == 0 {
+        assert!(
+            Instant::now() < first_frame_deadline,
+            "the drain loop drained no frames for {topic} within {TEST_TIMEOUT:?} after attach"
+        );
+        std::thread::sleep(Duration::from_millis(2));
+    }
     let frames_before = h.daemon.poll_loop_frames_drained();
-    let stats = sample_periods_until(&h.daemon, || {
+    let stats = sample_periods_until(&h.daemon, MIN_SAMPLES, || {
         h.daemon.poll_loop_frames_drained() > frames_before
     });
 
@@ -517,7 +533,7 @@ fn a_persistently_late_drain_loop_still_yields_on_every_pass() {
     let before_late = h.daemon.poll_loop_late_passes();
     let before_iters = h.daemon.poll_loop_iterations();
     // Keep the injector armed until both the pass and sample counts are met.
-    let stats = sample_periods_until(&h.daemon, || {
+    let stats = sample_periods_until(&h.daemon, MIN_PASSES as usize, || {
         h.daemon.poll_loop_iterations() - before_iters >= MIN_PASSES
     });
     // Read iterations first here and last above so a pause between counter
