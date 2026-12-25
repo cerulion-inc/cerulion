@@ -811,7 +811,7 @@ async fn run_pair_command(cli: PairCli) -> ExitCode {
                 return ExitCode::from(EXIT_USAGE);
             }
             Err(e) => {
-                tracing::error!("cerulion pair: reading the pairing code failed: {e}");
+                tracing::error!(error = %e, "cerulion pair: reading the pairing code failed");
                 return ExitCode::from(EXIT_USAGE);
             }
         };
@@ -826,7 +826,7 @@ async fn run_pair_command(cli: PairCli) -> ExitCode {
             Ok(Ok(())) => {}
             Ok(Err(e)) => return usage_error(e),
             Err(e) => {
-                tracing::error!("cerulion pair: verifying the desk key failed: {e}");
+                tracing::error!(error = %e, "cerulion pair: verifying the desk key failed");
                 return ExitCode::from(EXIT_USAGE);
             }
         }
