@@ -1,10 +1,9 @@
 """Rust<->Python interop round trips through the fixture binary."""
 
+import subprocess
+
 import numpy as np
 import pytest
-
-import cerulion
-
 from conftest import (
     expected_header_bytes,
     finish_proc,
@@ -38,11 +37,16 @@ def test_rust_publish_to_python(session, fixture_bin, size):
             str(SCHEMA_HASH),
             "--timestamp-ns",
             str(TIMESTAMP_NS),
+            "--hold-stdin",
+            "yes",
         ],
+        stdin=subprocess.PIPE,
     )
+    # The publisher lives until stdin closes (finish_proc closes it), so a
+    # stopped test machine cannot outlive it before the subscriber maps it.
     try:
         for i in range(3):
-            frame = sub.receive(5000)
+            frame = sub.receive(30000)
             assert frame is not None, f"frame {i} not received"
             assert frame.schema_hash == SCHEMA_HASH
             assert frame.timestamp_ns == TIMESTAMP_NS
