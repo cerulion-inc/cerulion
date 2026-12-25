@@ -559,6 +559,7 @@ fn the_server_loop_runs_the_revocation_sync_while_the_server_lives() {
         &running,
         "eid",
         &mirror.socket,
+        OUTBOUND_READY_TIMEOUT,
         &mirror,
         &|_| Ok(false),
     );
@@ -733,10 +734,12 @@ fn stop_returns_once_the_worker_exits_and_at_once_with_none_running() {
 struct RecordingMirror {
     holds_readers: AtomicBool,
     socket: PathBuf,
+    fail_when_unready: bool,
     begin_calls: std::sync::atomic::AtomicUsize,
     ready_calls: std::sync::atomic::AtomicUsize,
     end_calls: std::sync::atomic::AtomicUsize,
     socket_ready_at_serving_ready: AtomicBool,
+    ready_tx: std::sync::Mutex<Option<mpsc::Sender<()>>>,
 }
 
 impl RecordingMirror {
@@ -744,11 +747,25 @@ impl RecordingMirror {
         Self {
             holds_readers: AtomicBool::new(holds_readers),
             socket,
+            fail_when_unready: false,
             begin_calls: std::sync::atomic::AtomicUsize::new(0),
             ready_calls: std::sync::atomic::AtomicUsize::new(0),
             end_calls: std::sync::atomic::AtomicUsize::new(0),
             socket_ready_at_serving_ready: AtomicBool::new(false),
+            ready_tx: std::sync::Mutex::new(None),
         }
+    }
+
+    fn with_ready_channel(
+        holds_readers: bool,
+        socket: PathBuf,
+        fail_when_unready: bool,
+    ) -> (Self, mpsc::Receiver<()>) {
+        let (tx, rx) = mpsc::channel();
+        let mut mirror = Self::new(holds_readers, socket);
+        mirror.fail_when_unready = fail_when_unready;
+        mirror.ready_tx = std::sync::Mutex::new(Some(tx));
+        (mirror, rx)
     }
 }
 
@@ -763,7 +780,14 @@ impl crate::mirror::MirrorPlane for RecordingMirror {
         self.socket_ready_at_serving_ready
             .store(ready, Ordering::SeqCst);
         self.ready_calls.fetch_add(1, Ordering::SeqCst);
-        Ok(())
+        if let Some(tx) = self.ready_tx.lock().unwrap().as_ref() {
+            let _ = tx.send(());
+        }
+        if self.fail_when_unready && !ready {
+            Err("outbound shared operation deadline expired".into())
+        } else {
+            Ok(())
+        }
     }
 
     fn holds_outbound_readers(&self) -> bool {
@@ -787,6 +811,21 @@ impl crate::mirror::MirrorPlane for RecordingMirror {
     }
 }
 
+/// Bind a Unix stream socket path without calling `listen()`, then drop it.
+/// Unlike `UnixListener::bind`, the socket never enters the listening state, so
+/// a concurrent `fork()` in another parallel test thread cannot keep the stale
+/// inode accepting connections between bind and drop.
+fn create_stale_socket(path: &Path) {
+    let stale = socket2::Socket::new(socket2::Domain::UNIX, socket2::Type::STREAM, None).unwrap();
+    stale.bind(&socket2::SockAddr::unix(path).unwrap()).unwrap();
+    drop(stale);
+    assert!(path.exists());
+    assert!(
+        std::os::unix::net::UnixStream::connect(path).is_err(),
+        "stale socket inode must refuse connections"
+    );
+}
+
 fn test_provisioned() -> Provisioned {
     Provisioned {
         version: 1,
@@ -802,16 +841,13 @@ fn serve_waits_for_live_outbound_socket_before_calling_serving_ready() {
     let root = dir.path().join("state");
     let socket = outbound_socket_path(&root);
     std::fs::create_dir_all(socket.parent().unwrap()).unwrap();
-    // Leave a stale socket inode on disk; connect() fails with ECONNREFUSED and
-    // must not trigger serving_ready before the child binds a live listener.
-    let stale = std::os::unix::net::UnixListener::bind(&socket).unwrap();
-    drop(stale);
-    assert!(socket.exists());
+    create_stale_socket(&socket);
 
     let remoted = dir.path().join("cerulion-remoted");
-    install_script(&remoted, "#!/bin/sh\nsleep 30\n");
+    install_script(&remoted, "#!/bin/sh\nexec sleep 30\n");
 
-    let mirror = Arc::new(RecordingMirror::new(true, socket.clone()));
+    let (mirror, ready_rx) = RecordingMirror::with_ready_channel(true, socket.clone(), false);
+    let mirror = Arc::new(mirror);
     let held = Arc::new(AtomicBool::new(false));
     let running = Arc::new(AtomicBool::new(true));
     let ownership = EndpointOwnership {
@@ -821,9 +857,13 @@ fn serve_waits_for_live_outbound_socket_before_calling_serving_ready() {
     };
     let provisioned = test_provisioned();
 
+    let (started_tx, started_rx) = mpsc::channel();
+    let first_refresh_ready_calls = Arc::new(std::sync::atomic::AtomicUsize::new(usize::MAX));
     let worker_root = root.clone();
     let worker_remoted = remoted.clone();
     let worker_running = running.clone();
+    let worker_mirror = mirror.clone();
+    let worker_first_refresh = first_refresh_ready_calls.clone();
     let handle = std::thread::spawn(move || {
         serve(
             &worker_root,
@@ -832,25 +872,42 @@ fn serve_waits_for_live_outbound_socket_before_calling_serving_ready() {
             provisioned,
             &worker_running,
             &ownership,
-            |_| Ok(false),
+            move |_| {
+                if worker_first_refresh
+                    .compare_exchange(
+                        usize::MAX,
+                        worker_mirror.ready_calls.load(Ordering::SeqCst),
+                        Ordering::SeqCst,
+                        Ordering::SeqCst,
+                    )
+                    .is_ok()
+                {
+                    let _ = started_tx.send(());
+                }
+                Ok(false)
+            },
         )
     });
 
-    wait_until("begin_serving ran", || {
-        mirror.begin_calls.load(Ordering::SeqCst) == 1
-    });
-    std::thread::sleep(Duration::from_millis(150));
+    started_rx
+        .recv_timeout(Duration::from_secs(5))
+        .expect("supervise_server reached its first loop pass");
+    assert_eq!(
+        first_refresh_ready_calls.load(Ordering::SeqCst),
+        0,
+        "serving_ready must wait until outbound.sock accepts connections"
+    );
     assert_eq!(
         mirror.ready_calls.load(Ordering::SeqCst),
         0,
-        "serving_ready must wait until outbound.sock accepts connections"
+        "serving_ready must still wait while only the stale socket exists"
     );
 
     std::fs::remove_file(&socket).unwrap();
     let _listener = std::os::unix::net::UnixListener::bind(&socket).unwrap();
-    wait_until("serving_ready ran once outbound.sock bound", || {
-        mirror.ready_calls.load(Ordering::SeqCst) == 1
-    });
+    ready_rx
+        .recv_timeout(Duration::from_secs(5))
+        .expect("serving_ready ran once outbound.sock bound");
     assert!(
         mirror.socket_ready_at_serving_ready.load(Ordering::SeqCst),
         "outbound.sock must already admit connections when serving_ready is called"
@@ -862,6 +919,84 @@ fn serve_waits_for_live_outbound_socket_before_calling_serving_ready() {
     assert_eq!(mirror.ready_calls.load(Ordering::SeqCst), 1);
     assert_eq!(mirror.end_calls.load(Ordering::SeqCst), 1);
     assert!(!held.load(Ordering::Acquire));
+}
+
+#[test]
+#[tracing_test::traced_test]
+fn serve_warns_and_runs_serving_ready_when_outbound_socket_never_binds() {
+    assert_eq!(OUTBOUND_READY_TIMEOUT, Duration::from_secs(5));
+
+    let dir = tempfile::tempdir_in("/tmp").unwrap();
+    let root = dir.path().join("state");
+    let socket = outbound_socket_path(&root);
+    std::fs::create_dir_all(socket.parent().unwrap()).unwrap();
+    create_stale_socket(&socket);
+
+    let remoted = dir.path().join("cerulion-remoted");
+    install_script(&remoted, "#!/bin/sh\nexec sleep 30\n");
+
+    let (mirror, ready_rx) = RecordingMirror::with_ready_channel(true, socket, true);
+    let mirror = Arc::new(mirror);
+    let held = Arc::new(AtomicBool::new(false));
+    let running = Arc::new(AtomicBool::new(true));
+    let ownership = EndpointOwnership {
+        mirror: mirror.clone(),
+        held: held.clone(),
+        stop_grace: Duration::from_secs(5),
+    };
+    let provisioned = test_provisioned();
+
+    let stop_running = running.clone();
+    let stopper = std::thread::spawn(move || {
+        ready_rx
+            .recv_timeout(Duration::from_secs(5))
+            .expect("serving_ready must run once the outbound ready deadline elapses");
+        stop_running.store(false, Ordering::SeqCst);
+    });
+
+    let first_refresh_ready_calls = std::sync::atomic::AtomicUsize::new(usize::MAX);
+    let result = serve_with_outbound_ready_timeout(
+        &root,
+        &remoted,
+        None,
+        provisioned,
+        &running,
+        &ownership,
+        Duration::from_millis(100),
+        |_| {
+            let _ = first_refresh_ready_calls.compare_exchange(
+                usize::MAX,
+                mirror.ready_calls.load(Ordering::SeqCst),
+                Ordering::SeqCst,
+                Ordering::SeqCst,
+            );
+            Ok(false)
+        },
+    );
+    stopper.join().unwrap();
+
+    assert!(
+        result.is_ok(),
+        "ops plane must remain available: {result:?}"
+    );
+    assert_eq!(
+        first_refresh_ready_calls.load(Ordering::SeqCst),
+        0,
+        "serving_ready must wait for the outbound ready deadline before running"
+    );
+    assert_eq!(mirror.begin_calls.load(Ordering::SeqCst), 1);
+    assert_eq!(mirror.ready_calls.load(Ordering::SeqCst), 1);
+    assert_eq!(mirror.end_calls.load(Ordering::SeqCst), 1);
+    assert!(
+        !mirror.socket_ready_at_serving_ready.load(Ordering::SeqCst),
+        "outbound.sock never bound before the deadline"
+    );
+    assert!(!held.load(Ordering::Acquire));
+    assert!(logs_contain("WARN"));
+    assert!(logs_contain(
+        "remote outbound socket did not accept connections before deadline"
+    ));
+    assert!(logs_contain("remote outbound reader migration failed"));
 }
 
 #[test]
@@ -905,9 +1040,10 @@ fn serve_calls_serving_ready_immediately_without_outbound_readers() {
     let root = dir.path().join("state");
     let socket = outbound_socket_path(&root);
     let remoted = dir.path().join("cerulion-remoted");
-    install_script(&remoted, "#!/bin/sh\nsleep 30\n");
+    install_script(&remoted, "#!/bin/sh\nexec sleep 30\n");
 
-    let mirror = Arc::new(RecordingMirror::new(false, socket));
+    let (mirror, ready_rx) = RecordingMirror::with_ready_channel(false, socket, false);
+    let mirror = Arc::new(mirror);
     let held = Arc::new(AtomicBool::new(false));
     let running = Arc::new(AtomicBool::new(true));
     let ownership = EndpointOwnership {
@@ -932,9 +1068,9 @@ fn serve_calls_serving_ready_immediately_without_outbound_readers() {
         )
     });
 
-    wait_until("serving_ready ran without outbound socket", || {
-        mirror.ready_calls.load(Ordering::SeqCst) == 1
-    });
+    ready_rx
+        .recv_timeout(Duration::from_secs(5))
+        .expect("serving_ready ran without outbound socket");
 
     running.store(false, Ordering::SeqCst);
     assert!(handle.join().unwrap().is_ok());
