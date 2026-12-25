@@ -82,7 +82,6 @@ fn spawn_mock_account_service(
             }
             let head_end = header_end.unwrap_or(raw.len());
             let head = String::from_utf8_lossy(&raw[..head_end]);
-            let body_bytes = &raw[head_end..raw.len().min(head_end + content_len)];
             let path = head
                 .lines()
                 .next()
