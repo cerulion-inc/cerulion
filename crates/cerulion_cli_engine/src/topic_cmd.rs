@@ -421,11 +421,24 @@ impl ScopedSubscriber {
 
     pub(super) fn check_run_ingress_sample(&self, origin: u128) -> CliResult<()> {
         if let ObservationGuard::RunIngress {
-            verified_origin, ..
+            topic,
+            verified_origin,
+            ..
         } = &self._guard
         {
-            if origin != 0 && verified_origin.get() == Some(origin) {
+            let verified = verified_origin.get();
+            if origin != 0 && verified == Some(origin) {
                 return Ok(());
+            }
+            // A frame from a different publisher is a replacement even while
+            // the run-ingress marker is still present: teardown drops the run
+            // publisher before its marker, so a daemon mirror can publish in
+            // that window.
+            if origin != 0 && verified.is_some_and(|prev| prev != origin) {
+                return Err(CliError::Validation(format!(
+                    "run-gateway ingress topic '{}' changed publisher; local observation ended before source change",
+                    topic
+                )));
             }
             self.check_run_ingress_now()?;
             if origin != 0 {
@@ -452,6 +465,54 @@ impl ScopedSubscriber {
         }
         self.check_run_ingress_periodic()?;
         Ok(())
+    }
+}
+
+#[cfg(any(test, feature = "test-seams"))]
+static ECHO_BEFORE_WAIT_HOOK_ARMED: AtomicBool = AtomicBool::new(false);
+#[cfg(any(test, feature = "test-seams"))]
+static ECHO_BEFORE_WAIT_HOOK: std::sync::Mutex<Option<Box<dyn Fn() + Send + Sync>>> =
+    std::sync::Mutex::new(None);
+
+#[cfg(any(test, feature = "test-seams"))]
+fn run_echo_before_wait_hook() {
+    if !ECHO_BEFORE_WAIT_HOOK_ARMED.load(Ordering::Relaxed) {
+        return;
+    }
+    if let Ok(hook) = ECHO_BEFORE_WAIT_HOOK.lock() {
+        if let Some(f) = hook.as_ref() {
+            f();
+        }
+    }
+}
+
+/// Arm the `topic echo` pre-`wait_for_message` seam. The returned guard disarms
+/// on drop, so an arm that panics cannot leave it set for the rest of the
+/// binary. Integration tests enable this through the crate's `test-seams`
+/// feature (see `Cargo.toml`).
+#[cfg(any(test, feature = "test-seams"))]
+#[doc(hidden)]
+pub fn arm_echo_before_wait_hook_for_test(
+    f: Box<dyn Fn() + Send + Sync>,
+) -> EchoBeforeWaitHookGuard {
+    *ECHO_BEFORE_WAIT_HOOK.lock().expect("echo before-wait hook") = Some(f);
+    ECHO_BEFORE_WAIT_HOOK_ARMED.store(true, Ordering::Relaxed);
+    EchoBeforeWaitHookGuard(())
+}
+
+/// RAII disarm for [`arm_echo_before_wait_hook_for_test`].
+#[cfg(any(test, feature = "test-seams"))]
+#[doc(hidden)]
+#[must_use = "the seam is armed only while the guard is held"]
+pub struct EchoBeforeWaitHookGuard(());
+
+#[cfg(any(test, feature = "test-seams"))]
+impl Drop for EchoBeforeWaitHookGuard {
+    fn drop(&mut self) {
+        ECHO_BEFORE_WAIT_HOOK_ARMED.store(false, Ordering::Relaxed);
+        if let Ok(mut hook) = ECHO_BEFORE_WAIT_HOOK.lock() {
+            *hook = None;
+        }
     }
 }
 
@@ -5091,6 +5152,11 @@ fn echo_observed(
         let wait_started = std::time::Instant::now();
         subscriber.check_remote()?;
         let mut source_err: Option<CliError> = None;
+        // Test seam: pause exactly before the next `wait_for_message` so a
+        // takeover test can replace the publisher while the observer is known
+        // to be at that boundary (never a fixed sleep).
+        #[cfg(any(test, feature = "test-seams"))]
+        run_echo_before_wait_hook();
         let received = subscriber.wait_for_message(OBSERVER_HEARTBEAT, |msg| {
             if source_err.is_some() {
                 return;

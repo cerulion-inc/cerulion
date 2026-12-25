@@ -2200,7 +2200,9 @@ fn run_gateway_ingress_is_observable_in_both_scopes_while_daemon_mirror_refuses_
 #[test]
 #[serial]
 fn local_observer_on_run_ingress_stops_and_rejects_daemon_mirror_takeover() {
-    use cerulion_cli_engine::topic_cmd::{topic_echo_with_scope, TopicScope};
+    use cerulion_cli_engine::topic_cmd::{
+        arm_echo_before_wait_hook_for_test, topic_echo_with_scope, TopicScope,
+    };
     use cerulion_core::transport::network::NetworkConfig;
     use cerulion_core::transport::{TeardownWait, TransportConfig, TransportManager};
     use cerulion_core::wire::MaxSliceLen;
@@ -2272,6 +2274,43 @@ fn local_observer_on_run_ingress_stops_and_rejects_daemon_mirror_takeover() {
             "({tag}) observer must receive run-gateway ingress frame before teardown: {output}"
         );
 
+        // Park the observer at its next pre-`wait_for_message` boundary, then
+        // replace the publisher while it is known to be there. The daemon frame
+        // injected before release is queued for the observer, so the resumed
+        // wait delivers it and the per-frame check decides whether it prints.
+        let arm_park = Arc::new(AtomicBool::new(false));
+        let parked_once = Arc::new(AtomicBool::new(false));
+        let (at_boundary_tx, at_boundary_rx) = std::sync::mpsc::sync_channel::<()>(0);
+        let (release_tx, release_rx) = std::sync::mpsc::sync_channel::<()>(0);
+        let release_rx = Arc::new(std::sync::Mutex::new(Some(release_rx)));
+        let arm_hook = Arc::clone(&arm_park);
+        let parked_hook = Arc::clone(&parked_once);
+        let release_hook = Arc::clone(&release_rx);
+        let _seam = arm_echo_before_wait_hook_for_test(Box::new(move || {
+            if !arm_hook.load(Ordering::SeqCst) {
+                return;
+            }
+            if parked_hook.swap(true, Ordering::SeqCst) {
+                return;
+            }
+            let _ = at_boundary_tx.send(());
+            let rx = release_hook
+                .lock()
+                .expect("echo release lock")
+                .take()
+                .expect("echo release must arm once");
+            let _ = rx.recv();
+        }));
+        arm_park.store(true, Ordering::SeqCst);
+        at_boundary_rx
+            .recv_timeout(Duration::from_secs(5))
+            .unwrap_or_else(|_| {
+                panic!("({tag}) topic echo must reach the pre-wait seam before takeover")
+            });
+        while let Ok(bytes) = receiver.try_recv() {
+            output.push_str(&String::from_utf8(bytes).unwrap());
+        }
+
         // Run gateway stops and drops both markers; the observer's subscriber
         // keeps the SHM data service alive so a daemon-owned mirror can claim
         // the freed publisher slot and inject a replacement frame.
@@ -2288,7 +2327,15 @@ fn local_observer_on_run_ingress_stops_and_rejects_daemon_mirror_takeover() {
             )
             .expect("daemon mirror claims freed publisher slot after run gateway stops");
         let daemon_frame = build_string_frame(2, 2_000, "daemon-after");
-        daemon_injector.reinject_raw(&daemon_frame);
+        assert_eq!(
+            daemon_injector.reinject_raw(&daemon_frame),
+            cerulion_core::transport::network::ReinjectOutcome::Injected { recipients: 1 },
+            "({tag}) daemon mirror frame must be waiting in the parked observer's queue"
+        );
+        release_tx.send(()).unwrap_or_else(|_| {
+            panic!("({tag}) echo observer must still be parked on the pre-wait seam")
+        });
+        drop(_seam);
 
         let exit_deadline = std::time::Instant::now() + Duration::from_secs(5);
         while !handle.is_finished() && std::time::Instant::now() < exit_deadline {
