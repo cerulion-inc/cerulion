@@ -34,3 +34,8 @@ runs:
       with:
         path: ~/.cargo/git/db
         key: ${{ steps.git-deps.outputs.key }}
+    # In a container job the clones land beside the workspace and not in cargo's
+    # home; the script's header says why.
+    - if: steps.git-deps.outputs.key != ''
+      shell: bash
+      run: bash "$GITHUB_ACTION_PATH/../../../tools/scripts/git_dep_cache.sh" place
