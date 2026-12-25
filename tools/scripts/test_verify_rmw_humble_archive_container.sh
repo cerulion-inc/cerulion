@@ -41,7 +41,7 @@ v_transition="$work/transition.verdict.json"
 napped="$work/transition.napped"
 printf '{"verdict": "running", "log_complete": false, "units_recorded": 5, "units_served": 0}\n' > "$v_transition"
 sleep() {
-    : > "$napped"
+    printf '%s\n' "${1:-}" >> "$napped"
     command sleep "$@"
 }
 (
@@ -58,7 +58,9 @@ if ! wait_for_final_verdict "$v_transition" 60; then
     fail "case 1: wait_for_final_verdict failed when verdict transitioned from running to identical"
 fi
 unset -f sleep
-[ -e "$napped" ] || fail "case 1: returned without waiting on the running verdict"
+[ -s "$napped" ] || fail "case 1: returned without waiting on the running verdict"
+awk '$1 + 0 > 0 { ok = 1 } END { exit !ok }' "$napped" ||
+    fail "case 1: polled with a zero delay: $(cat "$napped")"
 got_verdict=$(read_verdict_field "$v_transition" verdict)
 [ "$got_verdict" = identical ] || fail "case 1: expected verdict identical, got '$got_verdict'"
 got_complete=$(read_verdict_field "$v_transition" log_complete)
