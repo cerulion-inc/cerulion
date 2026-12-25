@@ -1621,3 +1621,152 @@ fn a_stream_finished_before_the_fallback_replay_does_not_recover_after_misses() 
         "stream finished while the build was pending, then the fallback replay"
     );
 }
+
+/// A stream reads its leading valid frame while the legacy build is pending,
+/// then the build fails at the copy limit before the stream reads two bad
+/// frames. The failed build must drop the saved hit, so the two misses stay
+/// one failure run.
+#[test]
+fn a_failed_legacy_build_drops_a_stream_hit_saved_while_it_was_pending() {
+    let _ordered_log_test = ORDERED_LOG_TEST
+        .lock()
+        .unwrap_or_else(std::sync::PoisonError::into_inner);
+    let r = std::sync::Arc::new(BagReader::from_bytes(bag(&[pose_stamped_spec(
+        3,
+        POSE_STAMPED_R3,
+        vec![
+            frame(POSE_STAMPED_R3, 1),
+            frame(STRAY_A, 2),
+            frame(STRAY_A, 3),
+        ],
+    )])));
+    r.install_hash_remap(table()).unwrap();
+    r.set_legacy_upgrade_cap_for_test(1);
+    let topic = "/pose";
+    let want = visible(vec![
+        loud_line(topic, STRAY_A, POSE_STAMPED_R3),
+        suppressed_line(topic, STRAY_A, POSE_STAMPED_R3, 1),
+    ]);
+
+    static INIT: std::sync::Once = std::sync::Once::new();
+    INIT.call_once(|| {
+        let _ = tracing::subscriber::set_global_default(ThreadLocalSink);
+    });
+    tracing::callsite::rebuild_interest_cache();
+
+    let gate = std::sync::Arc::new(cerulion_bag::reader::LegacyPublishGate::default());
+    r.set_legacy_scan_gate_for_test(std::sync::Arc::clone(&gate));
+    let walker = {
+        let r = std::sync::Arc::clone(&r);
+        std::thread::spawn(move || r.user_frames().err())
+    };
+    gate.wait_until_reached();
+    *ORDERED_LOGS
+        .lock()
+        .unwrap_or_else(std::sync::PoisonError::into_inner) = Some(Vec::new());
+    let stream_id = std::thread::current().id();
+    let mut stream = r.messages().unwrap();
+    let first = stream.next().unwrap().unwrap();
+    assert_eq!(first.topic, topic);
+    let walk_id = walker.thread().id();
+    gate.release();
+    let err = walker.join().expect("the paused first walk finished");
+    assert!(
+        matches!(err, Some(BagError::LegacyUpgrade { .. })),
+        "expected the copy limit refusal, got {err:?}"
+    );
+    let rest = stream
+        .filter_map(|m| m.ok())
+        .filter(|m| !m.topic.starts_with("__cerulion/"))
+        .count();
+    assert_eq!(rest, 2);
+    let lines = ORDERED_LOGS
+        .lock()
+        .unwrap_or_else(std::sync::PoisonError::into_inner)
+        .take()
+        .unwrap_or_default();
+    let events = hash_check_events(
+        lines
+            .into_iter()
+            .filter(|(id, _)| *id == walk_id || *id == stream_id)
+            .map(|(_, line)| line)
+            .collect(),
+    );
+    assert_eq!(
+        events, want,
+        "leading hit saved while the build was pending, then the build failed"
+    );
+}
+
+/// A stream leading hit checks that the build is pending, then pauses before
+/// it inserts. The build publishes and clears saved hits during that pause.
+/// The resumed insert must not queue the hit after cleanup.
+#[test]
+fn a_stream_hit_paused_before_insert_is_not_queued_after_publication() {
+    let _ordered_log_test = ORDERED_LOG_TEST
+        .lock()
+        .unwrap_or_else(std::sync::PoisonError::into_inner);
+    let r = std::sync::Arc::new(BagReader::from_bytes(bag(&[kept_spec(vec![
+        frame(POSE, 1),
+        frame(STRAY_A, 2),
+        frame(STRAY_A, 3),
+    ])])));
+    r.install_hash_remap(table()).unwrap();
+    let topic = "/pose_fixed";
+    let want = visible(vec![
+        loud_line(topic, STRAY_A, POSE),
+        suppressed_line(topic, STRAY_A, POSE, 1),
+        suppressed_line(topic, STRAY_A, POSE, 2),
+        suppressed_line(topic, STRAY_A, POSE, 3),
+    ]);
+
+    static INIT: std::sync::Once = std::sync::Once::new();
+    INIT.call_once(|| {
+        let _ = tracing::subscriber::set_global_default(ThreadLocalSink);
+    });
+    tracing::callsite::rebuild_interest_cache();
+
+    let publish = std::sync::Arc::new(cerulion_bag::reader::LegacyPublishGate::default());
+    let hit = std::sync::Arc::new(cerulion_bag::reader::LegacyPublishGate::default());
+    r.set_legacy_publish_gate_for_test(std::sync::Arc::clone(&publish));
+    r.set_legacy_hit_gate_for_test(std::sync::Arc::clone(&hit));
+    let walker = {
+        let r = std::sync::Arc::clone(&r);
+        std::thread::spawn(move || {
+            assert_eq!(walked(&r).len(), 3);
+        })
+    };
+    publish.wait_until_reached();
+    *ORDERED_LOGS
+        .lock()
+        .unwrap_or_else(std::sync::PoisonError::into_inner) = Some(Vec::new());
+    let streamer = {
+        let r = std::sync::Arc::clone(&r);
+        std::thread::spawn(move || {
+            assert_eq!(streamed(&r).len(), 3);
+        })
+    };
+    hit.wait_until_reached();
+    let walk_id = walker.thread().id();
+    let stream_id = streamer.thread().id();
+    publish.release();
+    walker.join().expect("the paused first walk finished");
+    hit.release();
+    streamer.join().expect("the message stream finished");
+    let lines = ORDERED_LOGS
+        .lock()
+        .unwrap_or_else(std::sync::PoisonError::into_inner)
+        .take()
+        .unwrap_or_default();
+    let events = hash_check_events(
+        lines
+            .into_iter()
+            .filter(|(id, _)| *id == walk_id || *id == stream_id)
+            .map(|(_, line)| line)
+            .collect(),
+    );
+    assert_eq!(
+        events, want,
+        "stream hit paused before insert, then the build published"
+    );
+}
