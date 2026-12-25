@@ -647,7 +647,9 @@ fn motion_guard_counts_wrapped_demo_rows_at_widths_41_40_and_20() {
     for &(cols, expected_rewind) in &[(45usize, 2usize), (41, 3), (40, 3), (20, 6)] {
         let mut buf = Vec::new();
         {
-            let mut guard = MotionGuard::new(&mut buf, &cfg).with_width(cols);
+            let mut guard = MotionGuard::new(&mut buf, &cfg)
+                .with_width(cols)
+                .with_ambiguous_wide(false);
             guard.draw_frame(&frame0).expect("frame 0");
             guard.draw_frame(&frame1).expect("frame 1");
             guard.finish().expect("finish");
@@ -765,4 +767,45 @@ fn screen_rows_count_double_width_blocks_on_narrow_terminals() {
     // 24 cells at 20 columns is two rows; 48 cells is three rows.
     assert_eq!(motion::line_screen_rows(&line, Some(20), false), 2);
     assert_eq!(motion::line_screen_rows(&line, Some(20), true), 3);
+}
+
+#[test]
+fn motion_guard_counts_double_width_demo_glyphs_in_east_asian_mode() {
+    let cfg = StyleConfig::truecolor(Theme::Dark);
+    let frame0 = build_motion_demo_frame(&cfg, 0, 20);
+    let frame1 = build_motion_demo_frame(&cfg, 1, 20);
+    let rows = |frame: &[String], cols: usize, wide: bool| -> usize {
+        frame
+            .iter()
+            .map(|line| motion::line_screen_rows(line, Some(cols), wide))
+            .sum()
+    };
+
+    // The redraw before the second frame rewinds one fewer row than the first
+    // frame occupies. Expected counts come from the same cell-width rules, so
+    // the assertion holds in both narrow and East Asian wide modes.
+    for cols in [45usize, 41, 40, 20] {
+        for wide in [false, true] {
+            let mut buf = Vec::new();
+            {
+                let mut guard = MotionGuard::new(&mut buf, &cfg)
+                    .with_width(cols)
+                    .with_ambiguous_wide(wide);
+                guard.draw_frame(&frame0).expect("frame 0");
+                guard.draw_frame(&frame1).expect("frame 1");
+                guard.finish().expect("finish");
+            }
+            let out = String::from_utf8(buf).expect("valid utf8");
+            let expected = rows(&frame0, cols, wide) - 1;
+            let needle = format!("\x1b[{expected}A\r\x1b[J");
+            assert!(
+                out.contains(&needle),
+                "cols={cols} wide={wide}: expected rewind {needle:?}, got: {out:?}"
+            );
+        }
+        assert!(
+            rows(&frame0, cols, true) > rows(&frame0, cols, false),
+            "cols={cols}: East Asian wide mode should occupy more rows"
+        );
+    }
 }

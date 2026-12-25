@@ -103,6 +103,15 @@ impl<W: Write> MotionGuard<W> {
         self
     }
 
+    /// Override whether East Asian Ambiguous glyphs count as two cells.
+    ///
+    /// Tests use this so redraw expectations do not depend on the host locale.
+    #[cfg(test)]
+    pub(crate) fn with_ambiguous_wide(mut self, wide: bool) -> Self {
+        self.ambiguous_wide = wide;
+        self
+    }
+
     /// Whether this guard is actively animating in place.
     #[must_use]
     pub const fn is_animating(&self) -> bool {
