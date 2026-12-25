@@ -740,7 +740,7 @@ mod tests {
     #[test]
     fn closed_status_stream_with_ready_pei_stream_still_honors_deadline() {
         let (done_tx, done_rx) = std::sync::mpsc::channel::<std::time::Duration>();
-        std::thread::spawn(move || {
+        let worker = std::thread::spawn(move || {
             let dds_stream = futures::stream::empty::<DomainParticipantStatusEvent>();
             let started = Instant::now();
             let deadline = started + Duration::from_millis(300);
@@ -754,6 +754,7 @@ mod tests {
         let elapsed = done_rx
             .recv_timeout(Duration::from_secs(5))
             .expect("collector must return at the deadline when the status stream is closed and ros_discovery_info stays ready");
+        worker.join().expect("collector thread must not panic");
         assert!(
             elapsed < Duration::from_secs(3),
             "collector overran its 300 ms deadline (elapsed {elapsed:?})"
