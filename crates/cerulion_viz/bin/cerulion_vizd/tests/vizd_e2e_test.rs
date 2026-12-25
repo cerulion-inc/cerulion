@@ -8730,7 +8730,7 @@ fn compose_over_many_silent_topics_is_bounded_by_one_shared_peek_budget() {
         // The OUTCOME: all N attach, none resolves an archetype, so the compile
         // has zero placements and the request refuses loudly (and rolls the taps back).
         // Asserted because it is what proves the request ran the resolve loop over the
-        // whole batch — a compose that refused EARLY would be fast for the wrong reason.
+        // whole batch: a compose that refused EARLY would be fast for the wrong reason.
         assert_eq!(
             composed["ok"].as_bool(),
             Some(false),
@@ -8738,7 +8738,7 @@ fn compose_over_many_silent_topics_is_bounded_by_one_shared_peek_budget() {
         );
         let err = composed["error"].as_str().unwrap_or_default();
         // `no views` is the shared head of every zero-placement refusal (silent / dead
-        // / mixed — the compose pin above uses the same conservative pair), while "could
+        // / mixed; the compose pin above uses the same conservative pair), while "could
         // not attach" is the SHORT-CIRCUITING failure this arm must not have taken: an
         // attach error returns from the loop early, so a fast wall would prove nothing.
         assert!(
@@ -8748,7 +8748,7 @@ fn compose_over_many_silent_topics_is_bounded_by_one_shared_peek_budget() {
         );
         assert!(
             err.contains(&topics[N - 1]),
-            "the LAST topic must appear in the refusal — proof the loop reached the end of the \
+            "the LAST topic must appear in the refusal, proof the loop reached the end of the \
          batch rather than bailing out partway: {composed}"
         );
         elapsed

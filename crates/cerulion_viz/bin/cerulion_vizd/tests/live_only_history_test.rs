@@ -34,7 +34,7 @@
 //! - **(d) no accumulation** — repeated fresh connects each receive the SAME
 //!   (constant) count of skeleton markers (`SetStoreInfo` + activation): the
 //!   proxy holds ONE copy, nothing accumulates.
-//! - **(e) instant scene** — a fresh viewer receives the statics before any live
+//! - **(e) instant scene**: a fresh viewer receives the statics before any live
 //!   frame sent from the moment it connects (delivered in the connect-history, not
 //!   after a wait).
 

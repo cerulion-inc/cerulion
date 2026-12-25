@@ -2231,7 +2231,7 @@ fn shutdown_with_queued_overflow_frame_lands_without_eviction() {
         );
         settle();
 
-        // Fill the tap exactly to budget (held = 2, writer absent — B is silent).
+        // Fill the tap exactly to budget (held = 2, writer absent: B is silent).
         let mut expect: Vec<Vec<u8>> = Vec::new();
         for i in 0..BUDGET {
             let frame = build_frame(0x5D0F, i as u32, 800 + i as u64, &[(i as u8) + 3; 12]);
@@ -2240,7 +2240,7 @@ fn shutdown_with_queued_overflow_frame_lands_without_eviction() {
         }
         settle(); // both drained into held
 
-        // SIGTERM FIRST, then the overflow frame — it is "queued at SIGTERM": any
+        // SIGTERM FIRST, then the overflow frame: it is "queued at SIGTERM": any
         // in-flight pass that wakes on it finds the tap at `room == 0` and must
         // WAIT, leaving the frame in the queue for a post-flush pass.
         let flip = std::time::Instant::now();

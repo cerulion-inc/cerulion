@@ -1018,7 +1018,7 @@ fn an_idle_controllers_read_loop_is_paced_by_the_read_timeout_not_spinning() {
     };
 
     // Hand oracle: one iteration per CONN_READ_TIMEOUT ⇒ 1500/200 = 7 over HOLD. The
-    // ceiling is 5× that — unreachable by timer jitter, and ~5 orders of magnitude
+    // ceiling is 5× that, unreachable by timer jitter, and ~5 orders of magnitude
     // below a spinner (MEASURED without the read timeout: an idle read returns in
     // ~0.6 µs).
     let expected = elapsed.as_nanos() / cerulion_vizd::daemon::CONN_READ_TIMEOUT.as_nanos();
@@ -1033,7 +1033,7 @@ fn an_idle_controllers_read_loop_is_paced_by_the_read_timeout_not_spinning() {
     // died (or never started) would satisfy the ceiling with a delta of 0.
     assert!(
         delta >= 2,
-        "the read loop ran only {delta} times in {elapsed:?} — the handler is not alive, \
+        "the read loop ran only {delta} times in {elapsed:?}: the handler is not alive, \
          so the ceiling above proves nothing"
     );
 
