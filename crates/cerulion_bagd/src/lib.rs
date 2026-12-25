@@ -15757,11 +15757,25 @@ impl Recorder {
         }
     }
 
-    /// Total staged payload bytes across all taps (the chunk-size flush
-    /// trigger). O(taps) since copy-at-drain — each tap's staging buffer knows its
+    /// Whether a flush can take this tap's staging. A flush skips an
+    /// unregistered tap, and a deferred attach tap stays unregistered until it
+    /// learns a schema, so its headerless staging is not flushable yet. The
+    /// budget and chunk-size flush triggers both use this definition.
+    fn tap_flushable(tap: &TapState) -> bool {
+        tap.registered || tap.learned.is_some()
+    }
+
+    /// Staged payload bytes a flush can take (the chunk-size flush
+    /// trigger). Headerless staging of unregistered deferred taps is excluded:
+    /// counting it would make every pass size-due while the flush frees nothing.
+    /// O(taps) since copy-at-drain — each tap's staging buffer knows its
     /// own length.
     fn held_bytes(&self) -> usize {
-        self.taps.iter().map(|t| t.held.byte_len()).sum()
+        self.taps
+            .iter()
+            .filter(|t| Self::tap_flushable(t))
+            .map(|t| t.held.byte_len())
+            .sum()
     }
 
     /// Whether anything is pending to write (held samples or trace records).
@@ -20170,8 +20184,7 @@ fn drive_loop(
         // The budget is BYTES of recorder-owned staging now, not a
         // count of borrowed samples.
         let at_budget = rec.taps.iter().any(|t| {
-            (t.registered || t.learned.is_some())
-                && t.held.byte_len() >= RECORDING_TAP_STAGING_MAX_BYTES
+            Recorder::tap_flushable(t) && t.held.byte_len() >= RECORDING_TAP_STAGING_MAX_BYTES
         });
         let interval_due = last_flush.elapsed() >= rec.cfg.flush_interval;
         let size_due = rec.held_bytes() >= rec.cfg.chunk_max_bytes;
@@ -32279,6 +32292,165 @@ mod catalog_chunk_count_tests {
         assert_eq!(
             core.chunks, on_disk,
             "summary chunk count must equal the chunks the writer flushed"
+        );
+    }
+}
+
+#[cfg(test)]
+mod deferred_size_due_spin_tests {
+    use super::*;
+    use cerulion_core::clock::VirtualClock;
+    use cerulion_core::testing::iceoryx_test_config;
+    use cerulion_core::transport::TransportConfig;
+
+    const FLOOD: usize = 560_000;
+    const IDLE_PASSES: usize = 50;
+
+    fn valid_frame(seq: u32) -> Vec<u8> {
+        let total = WireHeader::SIZE + 4;
+        let mut header = WireHeader::new(0x1289_0916, seq, 1_000 + u64::from(seq) * 1_000);
+        header.total_size = total as u32;
+        let mut frame = vec![1u8; total];
+        header.write_to_buf(&mut frame[..WireHeader::SIZE]);
+        frame
+    }
+
+    /// One drive-loop pass's flush and pacing decision, computed exactly as
+    /// `drive_loop` computes it, without the pacing sleep.
+    struct PassDecision {
+        at_budget: bool,
+        size_due: bool,
+        flush_attempted: bool,
+        sleep: Option<Duration>,
+    }
+
+    fn pass(rec: &mut Recorder, last_flush: &mut Instant) -> PassDecision {
+        let drained_taps = rec.drain_taps().unwrap();
+        rec.ensure_writer(true).unwrap();
+        let had_pending = rec.has_pending();
+        let at_budget = rec.taps.iter().any(|t| {
+            Recorder::tap_flushable(t) && t.held.byte_len() >= RECORDING_TAP_STAGING_MAX_BYTES
+        });
+        let interval_due = last_flush.elapsed() >= rec.cfg.flush_interval;
+        let size_due = rec.held_bytes() >= rec.cfg.chunk_max_bytes;
+        let flush_attempted = rec.bag_exists() && (at_budget || interval_due || size_due);
+        if flush_attempted {
+            rec.flush_threaded_with_placeholders(false, false).unwrap();
+            *last_flush = Instant::now();
+        }
+        let pending_after = rec.has_pending();
+        let flushed = had_pending && !pending_after;
+        let paced = next_pass_sleep(
+            PassOutcome {
+                made_progress: drained_taps || flushed,
+                pending_after,
+                flush_attempted,
+            },
+            0,
+        );
+        PassDecision {
+            at_budget,
+            size_due,
+            flush_attempted,
+            sleep: paced.sleep,
+        }
+    }
+
+    /// An unregistered deferred tap holding 4 MiB of headerless frames must
+    /// not make every pass size-due: the flush skips that tap, so the pass
+    /// frees nothing and the loop retries at the 200 us backpressure pace
+    /// until a valid header arrives or the run stops.
+    #[test]
+    fn unregistered_headerless_staging_does_not_keep_every_pass_size_due() {
+        let mgr = TransportManager::init_for_test(
+            TransportConfig {
+                node_name: "bagd_size_due".into(),
+                clock: Arc::new(VirtualClock::new()),
+                subscriber_buffer_size: FLOOD + 4096,
+                network: None,
+            },
+            iceoryx_test_config(),
+        )
+        .unwrap();
+        let busy = "/sizedue/busy";
+        let quiet = "/sizedue/quiet";
+        let mut pub_busy = mgr
+            .create_publisher(busy, MaxSliceLen::const_new(64), 0)
+            .unwrap();
+        let mut pub_quiet = mgr
+            .create_publisher(quiet, MaxSliceLen::const_new(64), 0)
+            .unwrap();
+        let dir = tempfile::tempdir().unwrap();
+        let mut cfg = BagdConfig::new(
+            dir.path().join("sizedue.mcap"),
+            vec![TapSpec::attach(busy), TapSpec::attach(quiet)],
+        );
+        // Long enough that the interval trigger never fires during the test.
+        cfg.flush_interval = Duration::from_secs(3600);
+        let mut rec = Recorder::setup(&mgr, cfg, &AtomicBool::new(false)).unwrap();
+
+        pub_busy.publish_raw(&valid_frame(0)).unwrap();
+        rec.drain_taps().unwrap();
+        rec.ensure_writer(true).unwrap();
+        assert!(rec.bag_exists());
+        let qi = rec.taps.iter().position(|t| t.topic == quiet).unwrap();
+        assert!(!rec.taps[qi].registered, "quiet tap is deferred");
+
+        let bad = [0xAAu8; 8];
+        for _ in 0..FLOOD {
+            pub_quiet.publish_raw(&bad).unwrap();
+        }
+        let mut last_flush = Instant::now();
+        // Drain the flood (and flush the busy tap's frame) until passes stop
+        // draining anything.
+        let mut settle = 0;
+        let mut idle = 0;
+        while idle < 3 {
+            let before: u64 = rec.taps.iter().map(|t| t.drained_total).sum();
+            pass(&mut rec, &mut last_flush);
+            let after: u64 = rec.taps.iter().map(|t| t.drained_total).sum();
+            idle = if after == before { idle + 1 } else { 0 };
+            settle += 1;
+            assert!(settle < 200, "flood did not drain");
+        }
+        assert!(rec.taps[qi].learned.is_none());
+        assert!(!rec.taps[qi].registered);
+        assert!(
+            rec.taps[qi].held.byte_len() >= RECORDING_TAP_STAGING_MAX_BYTES,
+            "precondition: deferred tap holds a full staging budget of headerless frames"
+        );
+
+        let mut size_due_passes = 0;
+        let mut flush_passes = 0;
+        let mut retry_passes = 0;
+        let mut at_budget_passes = 0;
+        for _ in 0..IDLE_PASSES {
+            let d = pass(&mut rec, &mut last_flush);
+            if d.size_due {
+                size_due_passes += 1;
+            }
+            if d.at_budget {
+                at_budget_passes += 1;
+            }
+            if d.flush_attempted {
+                flush_passes += 1;
+            }
+            if d.sleep == Some(BACKPRESSURE_RETRY) {
+                retry_passes += 1;
+            }
+        }
+        eprintln!(
+            "SIZE_DUE idle_passes={IDLE_PASSES} size_due={size_due_passes} at_budget={at_budget_passes} flush_attempted={flush_passes} retry_200us={retry_passes} quiet_held={} quiet_dropped={}",
+            rec.taps[qi].held.byte_len(),
+            rec.taps[qi].headerless_dropped
+        );
+        assert_eq!(
+            size_due_passes, 0,
+            "headerless staging of an unregistered deferred tap must not make passes size-due"
+        );
+        assert_eq!(
+            retry_passes, 0,
+            "no 200 us backpressure retries while nothing can flush"
         );
     }
 }
