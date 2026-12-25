@@ -203,9 +203,14 @@ def test_per_byte_baud_delay_and_timeout_behavior() -> None:
     now = late_sim.virtual_time_s
     assert any(arrival > now for arrival, _ in port._rx)
     late_sim.servos[1].extra_delay_s = 0.0
-    # The late reply is from servo 1, so a request to servo 2 must not accept it.
-    with pytest.raises(So101ProtocolError, match="servo id mismatch"):
-        late_bus.read_present_positions([2])
+    # Servo 2 replies before servo 1's delayed reply, so servo 2's answer is
+    # the earlier frame and the late servo 1 reply stays queued.
+    assert late_bus.read_present_positions([2]) == {2: ENCODER_MID_STEP}
+    pending = list(port._rx)
+    assert len(pending) == 8
+    assert pending[2][1] == 1
+    assert all(arrival > late_sim.virtual_time_s for arrival, _ in pending)
+    assert [arrival for arrival, _ in pending] == sorted(arrival for arrival, _ in pending)
     late_bus.disconnect()
 
     sim = SimulatedSts3215Bus(turnaround_delay_s=50e-6)
