@@ -37,9 +37,17 @@ use cerulion_netd::ConvergenceWait;
 /// shrinking the numbers changes the wall clock and nothing else.
 const TEST_CEILING: Duration = Duration::from_millis(900);
 const TEST_POLL: Duration = Duration::from_millis(100);
+/// A ceiling for the arms that are NOT about the ceiling. It only stops a stuck run: each
+/// of those arms ends on its own event (success, a settled hint, the cancel flag), so a
+/// runner that stalls for seconds cannot cross it and the normal run is no slower.
+const LONG_CEILING: Duration = Duration::from_secs(30);
 
 fn policy() -> ConvergenceWait {
     ConvergenceWait::new(TEST_CEILING, TEST_POLL)
+}
+
+fn long_policy() -> ConvergenceWait {
+    ConvergenceWait::new(LONG_CEILING, TEST_POLL)
 }
 
 /// The most polls `policy()` can start: `decide` is PREDICTIVE (it refuses to begin a
@@ -245,6 +253,11 @@ fn attach(conn: &mut VizdConn, running: Option<&AtomicBool>) -> std::io::Result<
     attach_outcome(conn, running).map(|o| o.reply)
 }
 
+/// [`attach`] under [`long_policy`], for the arms that end on their own event.
+fn attach_long(conn: &mut VizdConn, running: Option<&AtomicBool>) -> std::io::Result<AttachReply> {
+    attach_outcome_with(conn, running, long_policy()).map(|o| o.reply)
+}
+
 /// Drive the waiting attach and hand back the full [`AttachOutcome`] — for the arms that
 /// assert on HOW the wait ended (a cancelled wait must not be reported
 /// as a discovery verdict).
@@ -252,8 +265,34 @@ fn attach_outcome(
     conn: &mut VizdConn,
     running: Option<&AtomicBool>,
 ) -> std::io::Result<AttachOutcome> {
+    attach_outcome_with(conn, running, policy())
+}
+
+fn attach_outcome_with(
+    conn: &mut VizdConn,
+    running: Option<&AtomicBool>,
+    wait: ConvergenceWait,
+) -> std::io::Result<AttachOutcome> {
     let mut sink = |_: Duration| {};
-    conn.attach_waiting_for_discovery(1, "/t", None, None, None, policy(), running, &mut sink)
+    conn.attach_waiting_for_discovery(1, "/t", None, None, None, wait, running, &mut sink)
+}
+
+/// A cancel flag that flips once `daemon` has served `requests` (a CONDITION, not a
+/// timer). Under [`long_policy`] the loop cannot reach its ceiling first, so a stalled
+/// watcher only delays the flip. The watcher's own 30 s deadline stops it if the loop
+/// never asks.
+fn cancel_once_served(daemon: &FakeVizd, requests: u32) -> Arc<AtomicBool> {
+    let running = Arc::new(AtomicBool::new(true));
+    let flag = Arc::clone(&running);
+    let served = Arc::clone(&daemon.served);
+    std::thread::spawn(move || {
+        let deadline = Instant::now() + LONG_CEILING;
+        while served.load(Ordering::Relaxed) < requests && Instant::now() < deadline {
+            std::thread::sleep(Duration::from_millis(1));
+        }
+        flag.store(false, Ordering::Relaxed);
+    });
+    running
 }
 
 /// THE headline: a not-discoverable-YET answer is RE-ASKED, and the loop settles on the
@@ -275,7 +314,7 @@ fn a_not_found_yet_attach_is_re_asked_until_the_topic_appears() {
         ],
     );
     let mut conn = daemon.connect();
-    let reply = attach(&mut conn, None).expect("no transport error");
+    let reply = attach_long(&mut conn, None).expect("no transport error");
     assert!(reply.ok, "the attach succeeded once the topic appeared");
     assert_eq!(daemon.served(), 3, "one request per scripted step");
 }
@@ -295,7 +334,7 @@ fn a_settled_hint_answers_at_once_while_a_discovering_one_keeps_asking() {
         }],
     );
     let mut conn = settled.connect();
-    let reply = attach(&mut conn, None).expect("no transport error");
+    let reply = attach_long(&mut conn, None).expect("no transport error");
     assert!(!reply.ok);
     assert_eq!(
         settled.served(),
@@ -303,25 +342,38 @@ fn a_settled_hint_answers_at_once_while_a_discovering_one_keeps_asking() {
         "a settled LAN is authoritative about NOW — never re-ask it in a loop"
     );
 
-    let discovering = FakeVizd::start(
-        "discovering",
-        vec![Script::Retryable {
-            discovery: DiscoveryState::NotConverged,
-            plane_unsettled_ms: Some(0),
-        }],
-    );
+    let script = vec![Script::Retryable {
+        discovery: DiscoveryState::NotConverged,
+        plane_unsettled_ms: Some(0),
+    }];
+    // Re-asked: stopped on a CONDITION (a second request served), not on a timer, so no
+    // stall can make this half see fewer than two requests.
+    let discovering = FakeVizd::start("discovering", script.clone());
     let mut conn = discovering.connect();
-    let reply = attach(&mut conn, None).expect("no transport error");
-    assert!(!reply.ok, "it never converged, so it still fails");
+    let running = cancel_once_served(&discovering, 2);
+    let out = attach_outcome_with(&mut conn, Some(running.as_ref()), long_policy())
+        .expect("no transport error");
+    assert_eq!(
+        out.outcome,
+        WaitOutcome::Cancelled,
+        "the wait ran until the flag, so it never settled on an answer"
+    );
     assert!(
         discovering.served() > 1,
         "ANTI-TAUTOLOGY: an unconverged plane really is re-asked ({} requests)",
         discovering.served()
     );
+
+    // Bounded: left alone it gives up at the ceiling. The bound is from ABOVE only, which
+    // a stall can only help (fewer polls), never break.
+    let bounded = FakeVizd::start("discovering_bounded", script);
+    let mut conn = bounded.connect();
+    let reply = attach(&mut conn, None).expect("no transport error");
+    assert!(!reply.ok, "it never converged, so it still fails");
     assert!(
-        discovering.served() <= max_polls(),
-        "and the predictive ceiling bounds it: {} > {}",
-        discovering.served(),
+        bounded.served() <= max_polls(),
+        "the predictive ceiling bounds it: {} > {}",
+        bounded.served(),
         max_polls()
     );
 }
@@ -365,7 +417,11 @@ fn a_plane_that_already_out_waited_the_ceiling_buys_no_wait_but_a_young_one_does
         }],
     );
     let mut conn = young.connect();
-    attach(&mut conn, None).expect("no transport error");
+    // Stopped on a second request served, not on the ceiling, so a stall cannot end the
+    // wait before the re-ask this half proves.
+    let running = cancel_once_served(&young, 2);
+    attach_outcome_with(&mut conn, Some(running.as_ref()), long_policy())
+        .expect("no transport error");
     assert!(
         young.served() > 1,
         "ANTI-TAUTOLOGY: a young plane still waits ({} requests)",
@@ -472,15 +528,11 @@ fn an_interrupted_wait_is_reported_as_cancelled_not_as_a_discovery_verdict() {
     // ── Interrupted mid-wait.
     let daemon = FakeVizd::start("cancel_outcome", script.clone());
     let mut conn = daemon.connect();
-    let running = Arc::new(AtomicBool::new(true));
-    {
-        let running = Arc::clone(&running);
-        std::thread::spawn(move || {
-            std::thread::sleep(TEST_POLL * 2);
-            running.store(false, Ordering::Relaxed);
-        });
-    }
-    let out = attach_outcome(&mut conn, Some(running.as_ref())).expect("no transport error");
+    // Flip on a CONDITION (a request served), not after a fixed sleep: a watcher that
+    // starts late must not let the loop reach its ceiling and report `GaveUp`.
+    let running = cancel_once_served(&daemon, 1);
+    let out = attach_outcome_with(&mut conn, Some(running.as_ref()), long_policy())
+        .expect("no transport error");
     assert_eq!(
         out.outcome,
         WaitOutcome::Cancelled,
