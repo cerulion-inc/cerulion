@@ -142,6 +142,11 @@ def test_checksum_header_id_and_truncation_fault_injection() -> None:
     sim.servos[2].corrupt_header_remaining = 1
     with pytest.raises(So101ProtocolError, match="bad status header"):
         bus.read_present_positions([2])
+    # The rest of that reply is still in flight. Let it arrive so the next
+    # input reset discards bytes already received, not bytes still on the wire.
+    port = sim.active_ports[-1]
+    if port._rx:
+        sim.virtual_time_s = max(sim.virtual_time_s, max(arrival for arrival, _ in port._rx))
 
     # Injected wrong servo ID in reply raises So101ProtocolError.
     sim.servos[1].wrong_reply_id = 5
@@ -184,6 +189,28 @@ def test_per_byte_baud_delay_and_timeout_behavior() -> None:
         bus.read_present_positions([1])
     assert sim.virtual_time_s - t_before >= 0.05
     sim.servos[1].extra_delay_s = 0.0
+
+    bus.disconnect()
+
+    # A timeout followed by another request must still see the reply that had not arrived.
+    late_sim = SimulatedSts3215Bus(turnaround_delay_s=50e-6)
+    late_bus = _make_feetech_bus(late_sim, baudrate=1_000_000, timeout_s=0.05)
+    late_bus.connect()
+    late_sim.servos[1].extra_delay_s = 0.08
+    with pytest.raises(So101BusError, match="short read"):
+        late_bus.read_present_positions([1])
+    port = late_sim.active_ports[-1]
+    now = late_sim.virtual_time_s
+    assert any(arrival > now for arrival, _ in port._rx)
+    late_sim.servos[1].extra_delay_s = 0.0
+    late_sim.servos[1].write_u16(REG_PRESENT_POSITION, 1234)
+    # The late reply still carries the earlier present position.
+    assert late_bus.read_present_positions([1]) == {1: ENCODER_MID_STEP}
+    late_bus.disconnect()
+
+    sim = SimulatedSts3215Bus(turnaround_delay_s=50e-6)
+    bus = _make_feetech_bus(sim, baudrate=1_000_000, timeout_s=0.05)
+    bus.connect()
 
     # Silent servo times out on read and write.
     sim.servos[4].silent = True
@@ -339,10 +366,29 @@ def test_torque_off_safety_invariant_retries_isolation_watchdog_and_estop() -> N
         assert all(sim.servos[sid].registers[REG_TORQUE_ENABLE] == 0 for sid in SO101_SERVO_IDS)
 
         # Partial command energizes ONLY servo 1 and leaves servos 2..6 OFF (no stale-goal jump).
+        tx_before = len(sim.transactions)
         bridge.apply_command(
             JointCommand(stamp_ns=1_020_000_000, name=("shoulder_pan",), position=(0.05,)),
             now_ns=1_020_000_000,
         )
+        writes = []
+        for tx in sim.transactions[tx_before:]:
+            if tx.instruction != INST_WRITE or tx.servo_id != 1 or not tx.tx_valid:
+                continue
+            writes.append(unpack_frame(tx.tx_bytes).params)
+        seed_at = next(
+            i
+            for i, params in enumerate(writes)
+            if len(params) >= 3
+            and params[0] == REG_GOAL_POSITION
+            and int.from_bytes(params[1:3], "little") == ENCODER_MID_STEP
+        )
+        enable_at = next(
+            i
+            for i, params in enumerate(writes)
+            if len(params) >= 2 and params[0] == REG_TORQUE_ENABLE and params[1] == 1
+        )
+        assert seed_at < enable_at
         assert sim.servos[1].registers[REG_TORQUE_ENABLE] == 1
         for sid in (2, 3, 4, 5, 6):
             assert sim.servos[sid].registers[REG_TORQUE_ENABLE] == 0

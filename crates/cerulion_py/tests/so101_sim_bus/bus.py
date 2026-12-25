@@ -143,7 +143,12 @@ class SimulatedSerialPort:
         return sum(1 for arrival, _ in self._rx if arrival <= now)
 
     def reset_input_buffer(self) -> None:
-        self._rx.clear()
+        # A real input reset discards bytes already received. It cannot cancel
+        # a reply the servo has not sent yet, so keep future arrivals scheduled.
+        now = self._bus.virtual_time_s
+        self._rx = deque(
+            (arrival, byte_val) for arrival, byte_val in self._rx if arrival > now
+        )
 
     def write(self, data: bytes | bytearray | memoryview) -> int:
         if not self.is_open or self._bus.disconnected:
