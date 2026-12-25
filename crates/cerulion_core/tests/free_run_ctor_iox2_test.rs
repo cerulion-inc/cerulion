@@ -1284,8 +1284,8 @@ fn shared_start_ticker(prefix: &str, fires: Arc<AtomicU64>) -> (GraphRuntime, Ar
 /// the clock at the hand-picked value, and spends the arm.
 ///
 /// "At once" is under 150 ms, far below the epoch. A stall of the machine can
-/// make one run slow, so a slow run says nothing and a fresh one takes its place.
-/// A loop that sits out the wait, or is slow to see the flag, is slow every time.
+/// make one run slow, so a slow run is checked in full and then a fresh one is
+/// timed. A loop that sits out the wait, or is slow to see the flag, is slow every time.
 #[test]
 fn run_live_places_the_armed_epoch_at_the_shared_start_epoch_exactly() {
     /// The product refuses an epoch more than one second ahead; stay inside it.
@@ -1307,12 +1307,6 @@ fn run_live_places_the_armed_epoch_at_the_shared_start_epoch_exactly() {
         rt.run_live(&std::sync::atomic::AtomicBool::new(false))
             .expect("run_live with a pre-flipped running flag runs no step");
         let took = started.elapsed();
-        if real_ns() >= epoch {
-            // Past its epoch, a late run may start its own timeline.
-            slow.push(took);
-            rt.shutdown();
-            continue;
-        }
         assert_eq!(clock.now_ns(), epoch, "the clock sits at the shared epoch");
         assert_eq!(rt.live_start_epoch_for_test(), None, "run_live spent it");
         assert_eq!(
