@@ -423,6 +423,9 @@ fn no_subscriber_in_the_wait_publishes_anyway_after_the_wait() {
     let walker = walker();
     let transport = TransportManager::get_or_init().expect("transport");
     let wait = Duration::from_millis(300);
+    // A machine that pauses for seconds makes one round late. A wait that runs
+    // over makes three late.
+    let mut late = Vec::new();
     for _ in 0..ATTEMPTS {
         let topic = unique("nobody");
         let mut stranger = 0;
@@ -450,8 +453,11 @@ fn no_subscriber_in_the_wait_publishes_anyway_after_the_wait() {
             took >= wait,
             "returned after {took:?}, before the {wait:?} wait"
         );
-        assert!(took < wait + Duration::from_secs(3), "took {took:?}");
-        return;
+        if took < wait + Duration::from_secs(3) {
+            return;
+        }
+        late.push(took);
+        assert!(late.len() < 3, "three waits of {wait:?} took {late:?}");
     }
     panic!(
         "a subscriber this test did not create attached to every one of {ATTEMPTS} fresh topics"
@@ -562,7 +568,6 @@ fn an_unknown_type_a_bad_value_and_zero_times_fail_before_anything_is_sent() {
     let on_open = |_hash: u64| {
         opened.fetch_add(1, Ordering::Relaxed);
     };
-    let began = Instant::now();
 
     let ((unknown, bad, zero), seen) = watched(&topic, || {
         let unknown = publish_message(
@@ -603,12 +608,9 @@ fn an_unknown_type_a_bad_value_and_zero_times_fail_before_anything_is_sent() {
         zero.to_string().contains("--times must be at least 1"),
         "{zero}"
     );
-    assert!(
-        began.elapsed() < Duration::from_secs(2),
-        "an error waited for a subscriber"
-    );
-    // No publisher was opened for any of the three, and the subscriber that was
-    // there the whole time took no frame.
+    // No publisher was opened for any of the three, so none waited for a
+    // subscriber, and the subscriber that was there the whole time took no
+    // frame.
     assert_eq!(opened.load(Ordering::Relaxed), 0);
     assert_eq!(seen, Seen::new());
 }

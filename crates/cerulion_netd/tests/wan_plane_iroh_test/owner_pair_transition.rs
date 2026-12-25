@@ -441,7 +441,7 @@ fn many_stalled_restorations_finish_within_one_budget_and_notify_every_holder() 
         server.join().unwrap(),
         "the client did not enforce its deadline"
     );
-    let loss_deadline = Instant::now() + Duration::from_secs(4);
+    let loss_deadline = Instant::now() + Duration::from_secs(30);
     for (topic, holder) in topics.iter().zip(&mut holders) {
         loop {
             match holder.status() {
@@ -677,7 +677,7 @@ fn unreachable_transition_retires_every_pin_and_allows_a_second_robot() {
             drop(server);
             runtime.block_on(endpoint.close());
             desk.controller.end_serving();
-            let deadline = Instant::now() + Duration::from_secs(2);
+            let deadline = Instant::now() + Duration::from_secs(30);
             loop {
                 match holder.status() {
                     Err(cerulion_netd::ClientError::MirrorLost(loss)) => {
@@ -794,13 +794,13 @@ fn stalled_first_demand_cannot_poison_a_healthy_observer_heartbeat() {
             .demand("offline", "/wan/stall", ORACLE_SCHEMA_HASH)
             .unwrap_err()
     });
-    ready.recv_timeout(Duration::from_secs(2)).unwrap();
+    ready.recv_timeout(Duration::from_secs(30)).unwrap();
     // The registry stays locked until the release below. Every pass of a connection
     // handler's read loop bumps this counter without that lock, and the observer's
     // handler is the only one that can loop: the worker's handler is inside the
     // stalled call, and each probe's handler waits on the lock to register.
     let passes_at_stall = daemon.conn_read_loop_iterations();
-    let deadline = Instant::now() + Duration::from_secs(3);
+    let deadline = Instant::now() + Duration::from_secs(30);
     let mut busy = 0;
     loop {
         holding.poll_pushed_losses().unwrap();

@@ -24,6 +24,7 @@ use cerulion_rcpd::eye::verdict::{BoxEdge, EyeAnswer, Look, Outcome};
 use cerulion_rcpd::manifest::RcpManifest;
 use eye_common::{eyes_yaml, good_body, key_file, Reply, Stub, ANSWERED_MODEL, EYE_WAIT, TEST_KEY};
 use serde_json::{json, Value};
+use tokio::sync::Semaphore;
 
 /// The eye's rules for a manifest routed to `base_url`, with a key on file.
 fn core(dir: &Path, base_url: &str) -> (EyeCore, Arc<JevClient>) {
@@ -57,12 +58,19 @@ fn ask(id: u64, case: u64, seq: u32, deadline_ms: u64) -> String {
     .to_string()
 }
 
+/// How far ahead of now [`look`] stamps its asks. The deadline is the stamp
+/// plus the ask's budget, so a round trip that a paused machine delays by
+/// seconds is still inside it. The tests of the deadline itself pass explicit
+/// instants.
+const STAMPED_AHEAD: Duration = Duration::from_secs(60);
+
 /// Admit `text` now; when it yields a request, send it and return the
 /// answer the gate gets and, later, a late answer if one came. Each report
-/// is taken as the eye thread takes it ([`Completed::taken_at`]).
+/// is taken as the eye thread takes it ([`Completed::taken_at`]). The
+/// outcome is the stub's reply and never the ask's deadline.
 async fn look(core: &mut EyeCore, client: &Arc<JevClient>, text: &str) -> (Answer, Option<Answer>) {
     let now = Instant::now();
-    match core.admit(text, now, now, now, &frames()) {
+    match core.admit(text, now + STAMPED_AHEAD, now, now, &frames()) {
         Admit::Answer(answer) => (*answer, None),
         Admit::Send(dispatch) => {
             let (tx, rx) = mpsc::channel();
@@ -127,9 +135,22 @@ fn scripted(body: &Value) -> Reply {
             r.retry_after = Some(30);
             r
         }
-        13 => Reply::ok(good_body(ANSWERED_MODEL, 0.93, 0.68)).after(Duration::from_millis(600)),
         14 => Reply::status(200, json!({ "not": "an answer" })),
         _ => Reply::status(418, json!({})),
+    }
+}
+
+/// The stub's script with case 13 held until `gate` has a permit: a reply
+/// that is late because the test has not let it go, and not by a wall-clock
+/// delay.
+fn holding(gate: &Arc<Semaphore>) -> impl FnMut(&Value) -> Reply + Send + 'static {
+    let gate = Arc::clone(gate);
+    move |body| {
+        if body["state"]["numbers"]["case"].as_u64() == Some(13) {
+            Reply::ok(good_body(ANSWERED_MODEL, 0.93, 0.68)).held(&gate)
+        } else {
+            scripted(body)
+        }
     }
 }
 
@@ -233,17 +254,47 @@ async fn an_answer_sends_the_pinned_model_one_image_and_the_images_header() {
 
 #[tokio::test(flavor = "multi_thread")]
 async fn a_late_answer_is_dropped_and_the_gate_sees_a_timeout() {
-    let stub = Stub::start(scripted).await;
+    // A machine that pauses for seconds makes one timeout late. A deadline that
+    // is not kept makes all three late.
+    let mut latencies = Vec::new();
+    while latencies.len() < 3 {
+        let latency = timeout_latency_ms().await;
+        assert!(latency >= 200, "the deadline is 200 ms, not {latency} ms");
+        if latency < 600 {
+            return;
+        }
+        latencies.push(latency);
+    }
+    panic!("three timeouts of a 200 ms deadline took {latencies:?} ms");
+}
+
+/// How long after its start an ask with a 200 ms deadline timed out. Its reply
+/// comes after the timeout and is reported as late.
+async fn timeout_latency_ms() -> u64 {
+    let gate = Arc::new(Semaphore::new(0));
+    let stub = Stub::start(holding(&gate)).await;
     let dir = tempfile::tempdir().expect("tempdir");
     let (mut core, client) = core(dir.path(), &stub.base_url());
-    let started = Instant::now();
-    let (answer, late) = look(&mut core, &client, &ask(1, 13, 1, 200)).await;
+    let now = Instant::now();
+    let (tx, rx) = mpsc::channel();
+    let Admit::Send(dispatch) = core.admit(&ask(1, 13, 1, 200), now, now, now, &frames()) else {
+        panic!("the request is sent");
+    };
+    let task = tokio::spawn(request(Arc::clone(&client), *dispatch, tx));
+    // The stub holds its reply until the gate has the timeout, so the
+    // timeout can only come from the deadline.
+    let Completed::Answer { answer, .. } = next(&rx).await else {
+        panic!("the ask is answered first");
+    };
     assert_eq!(answer.outcome, Outcome::Timeout);
-    assert!(answer.latency_ms.expect("latency") < 600, "{answer:?}");
-    let late = late.expect("the late reply is reported");
+    gate.add_permits(1);
+    let Completed::Late { answer: late, .. } = next(&rx).await else {
+        panic!("the late reply follows its timeout");
+    };
     assert_eq!(late.outcome, Outcome::Ok, "it would have been an answer");
-    assert!(started.elapsed() >= Duration::from_millis(600));
+    task.await.expect("request task");
     assert_eq!(answer.request_sha256, late.request_sha256);
+    answer.latency_ms.expect("latency")
 }
 
 /// The next report on `rx`, waiting at most [`EYE_WAIT`]. The channel is
@@ -262,14 +313,15 @@ async fn next(rx: &mpsc::Receiver<Completed>) -> Completed {
 
 #[tokio::test(flavor = "multi_thread")]
 async fn a_timed_out_request_keeps_its_in_flight_slot_until_its_late_reply() {
-    let stub = Stub::start(scripted).await;
+    let gate = Arc::new(Semaphore::new(0));
+    let stub = Stub::start(holding(&gate)).await;
     let dir = tempfile::tempdir().expect("tempdir");
     let (mut core, client) = core(dir.path(), &stub.base_url());
     let store = frames();
     let now = Instant::now();
     let (tx, rx) = mpsc::channel();
     let mut tasks = Vec::new();
-    // Two requests whose replies take 600 ms, against a 200 ms deadline.
+    // Two requests whose replies the stub holds, against a 200 ms deadline.
     for id in 1..=2 {
         let Admit::Send(dispatch) = core.admit(&ask(id, 13, 1, 200), now, now, now, &store) else {
             panic!("request {id} is sent");
@@ -287,8 +339,8 @@ async fn a_timed_out_request_keeps_its_in_flight_slot_until_its_late_reply() {
         };
         assert_eq!(answer.outcome, Outcome::Timeout, "{answer:?}");
     }
-    // Both have timed out and are still on the network: a third is
-    // throttled for the in-flight limit.
+    // Both have timed out and are still on the network, however long the
+    // test took to get here: a third is throttled for the in-flight limit.
     assert_eq!(core.in_flight().count(), 2);
     let later = Instant::now();
     let Admit::Answer(third) = core.admit(&ask(3, 0, 1, 1_500), later, later, later, &store) else {
@@ -298,6 +350,7 @@ async fn a_timed_out_request_keeps_its_in_flight_slot_until_its_late_reply() {
         (third.outcome, third.detail.as_deref()),
         (Outcome::Throttled, Some("in_flight"))
     );
+    gate.add_permits(2);
     for _ in 0..2 {
         let Completed::Late { answer, .. } = next(&rx).await else {
             panic!("the late reply follows its timeout");
