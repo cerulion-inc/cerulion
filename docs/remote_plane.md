@@ -226,8 +226,9 @@ checks the lease: there is no timer. What follows depends on the request:
   if the lease lapsed before the send.
 - `cerulion-remoted` checks a queued mutating rcp tool call against the lease
   just before it forwards the call. If the lease it was admitted under has
-  lapsed, it still forwards the call, marked blocked with
-  `lease_expired`, and `cerulion-rcpd` refuses it. `cerulion-rcpd` also
+  lapsed, it still forwards the call, marked blocked with `lease_expired`,
+  or with `lease_held:<desk>` when another desk now holds the lease, and
+  `cerulion-rcpd` refuses it. `cerulion-rcpd` also
   refuses a mutating call whose lease ran out while the call waited.
 - A call that already reached the graph is not cancelled by a lapse. The graph
   node that received it decides what happens next.
