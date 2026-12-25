@@ -18,7 +18,7 @@
 
 set -euo pipefail
 
-CASES_EXPECTED=53
+CASES_EXPECTED=55
 
 script_dir=$(CDPATH='' cd "$(dirname "$0")" && pwd)
 workdir=$(mktemp -d "${TMPDIR:-/tmp}/cerulion-watchdog-test.XXXXXX")
@@ -123,6 +123,8 @@ chmod 0755 "$shim_bin/gh" "$shim_bin/sleep"
 R=repos/owner/repo
 SHA=0123456789abcdef0123456789abcdef01234567
 LIST="$R/actions/workflows/ci.yml/runs?event=merge_group&head_sha=$SHA&per_page=10"
+# The newest merge-queue runs, read when the listing by commit has none.
+NEWEST="$R/actions/workflows/ci.yml/runs?event=merge_group&per_page=100"
 RUN="$R/actions/runs/555"
 JOBS="$R/actions/runs/555/jobs?filter=latest&per_page=100"
 CANCEL="$R/actions/runs/555/cancel"
@@ -223,6 +225,7 @@ new_case() {
     : > "$case_dir/calls"
     : > "$case_dir/sleeps"
     runs 555 | answer GET "$LIST"
+    runs | answer GET "$NEWEST"
     run_json in_progress null | answer GET "$RUN"
     queue_page false MQ "$OTHER" "$SHA" null | answer POST "$QUEUE"
 }
@@ -721,6 +724,33 @@ expect_no_call 'runs/444'
 expect_sleeps 15 15
 ok 'a run listed late is waited for and a run of another commit is not it'
 
+# The listing by commit never has the run, the newest runs do: it is watched at
+# once. A run of another commit there is not it.
+new_case run_only_among_the_newest
+runs | answer GET "$LIST"
+printf '{"workflow_runs":[{"id":444,"head_sha":"ffff"},{"id":555,"head_sha":"%s"}]}\n' "$SHA" | answer GET "$NEWEST"
+jobs 'Lint|completed|failure' | answer GET "$JOBS"
+: | answer POST "$CANCEL"
+run_case
+expect_status 0
+expect_output 'watching run 555 of ci.yml'
+expect_cancels 1
+expect_no_call 'runs/444'
+expect_calls "api $LIST" "api $NEWEST" "api $JOBS" "api -X POST $CANCEL"
+expect_sleeps
+ok 'a run listed only among the newest runs is watched'
+
+# Two runs among the newest carry the commit: refused as well.
+new_case two_runs_among_the_newest
+runs | answer GET "$LIST"
+runs 556 555 | answer GET "$NEWEST"
+run_case
+expect_status 2
+expect_output '2 runs of ci.yml carry commit'
+expect_reads 0
+expect_cancels 0
+ok 'two runs for the commit among the newest runs are refused'
+
 # Two runs carry the commit: refuse rather than pick one.
 new_case two_runs
 runs 556 555 | answer GET "$LIST"
@@ -731,15 +761,17 @@ expect_reads 0
 expect_cancels 0
 ok 'two runs for the commit are refused'
 
-# No run ever appears: refuse after FIND_TRIES reads, 15 s apart.
+# No run ever appears: refuse after 20 reads 15 s apart and 25 more 60 s apart.
 new_case no_run
 runs | answer GET "$LIST"
 run_case
 expect_status 2
-expect_output "no merge-queue run of ci.yml for commit $SHA appeared within 300 s"
+expect_output "no merge-queue run of ci.yml for commit $SHA appeared within 1785 s"
 expect_reads 0
-[ "$(grep -Fxc -- "api $LIST" "$case_dir/calls")" -eq 20 ] || fail "$case_name: expected 20 run listings"
-expect_sleeps 15 15 15 15 15 15 15 15 15 15 15 15 15 15 15 15 15 15 15
+[ "$(grep -Fxc -- "api $LIST" "$case_dir/calls")" -eq 45 ] || fail "$case_name: expected 45 run listings"
+[ "$(grep -Fxc -- "api $NEWEST" "$case_dir/calls")" -eq 45 ] || fail "$case_name: expected 45 reads of the newest runs"
+expect_sleeps 15 15 15 15 15 15 15 15 15 15 15 15 15 15 15 15 15 15 15 \
+    60 60 60 60 60 60 60 60 60 60 60 60 60 60 60 60 60 60 60 60 60 60 60 60 60
 ok 'a run that never appears is refused'
 
 # A live queue entry keeps the watch going: the queue is read once per poll
