@@ -1258,3 +1258,74 @@ def test_observation_delay_ns_pruned_dropped_observation_beats_late_older_observ
         [(0, 200, 19, 200), (1, 65, 5, 60)],
         0,
     )
+
+
+def test_observation_delay_ns_late_observations_that_already_pair_do_not_reload_earlier_frames(
+    tmp_path,
+):
+    # 2000 ordered observations at 10..20000, action at 20000, then late
+    # (obs 55, act 58) and (obs 56, act 59) with delay 0. Neither late action
+    # needs a released observation, so neither may invoke _restore to reload
+    # earlier frames into memory.
+    rows = [("/o", i, (i + 1) * 10) for i in range(2000)]
+    rows += [("/a", 0, 20000), ("/o", 2000, 55), ("/a", 1, 58), ("/o", 2001, 56), ("/a", 2, 59)]
+    path = tmp_path / "late_no_reload.mcap"
+    write_timed_bag(path, rows)
+    reads = 0
+    hist_lens = []
+    paired = []
+    with cerulion.open_bag(path) as bag:
+        class CountingBag:
+            def messages(self, topics):
+                nonlocal reads
+                reads += 1
+                return bag.messages(topics)
+
+        steps_iter = recorded_steps(CountingBag(), ["/o"], "/a", observation_delay_ns=0)
+        for step in steps_iter:
+            paired.append((step.action.log_time_ns, step.observation["/o"].log_time_ns))
+            hist_lens.append(len(steps_iter._history["/o"]))
+    assert paired == [(20000, 20000), (58, 55), (59, 56)]
+    assert reads == 2
+    assert max(hist_lens) <= 4
+
+
+def test_observation_delay_ns_positive_delay_drops_superseded_frames_on_frozen_timestamp():
+    # Repeated observations sharing a frozen timestamp with positive delay must
+    # replace the superseded equal-timestamp frame immediately rather than
+    # retaining every frame in _history.
+    max_hist = 0
+    steps_iter = None
+
+    def frozen_stream():
+        nonlocal max_hist
+        for i in range(5000):
+            yield "/o", timed_record(i, [float(i)], 1000)
+            if steps_iter is not None:
+                max_hist = max(max_hist, len(steps_iter._history["/o"]))
+        yield "/a", timed_record(0, [4999.0], 1100)
+
+    steps_iter = RecordedSteps(frozen_stream(), "/o", "/a", observation_delay_ns=100)
+    paired = list(steps_iter)
+    assert [(s.action.sequence, s.observation["/o"].sequence) for s in paired] == [(0, 4999)]
+    assert max_hist == 1
+
+
+def test_observation_delay_ns_one_shot_ordered_replay_bounds_dropped_timestamps():
+    # Ordered distinct obs/act pairs on a one-shot generator with positive
+    # delay must keep _dropped_ns bounded in O(1), not O(N).
+    def one_shot():
+        for i in range(5000):
+            t = (i + 1) * 1000
+            yield "/o", timed_record(i, [float(i)], t)
+            yield "/a", timed_record(i, [float(i)], t + 100)
+
+    steps_iter = RecordedSteps(one_shot(), "/o", "/a", observation_delay_ns=100)
+    max_dropped_len = 0
+    count = 0
+    for step in steps_iter:
+        count += 1
+        assert step.observation["/o"].sequence == step.action.sequence
+        max_dropped_len = max(max_dropped_len, len(steps_iter._dropped_ns["/o"]))
+    assert count == 5000
+    assert max_dropped_len <= 2

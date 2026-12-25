@@ -767,7 +767,7 @@ by the observations within the look-back. When backdated actions reach
 further back, the look-back, and with it the memory kept, grows to cover
 them.
 `RecordedSteps` over a one-shot iterator cannot read records again, so such an
-action raises `ValueError`. It raises only when a released observation would
+action raises `ValueError`. It raises when a released observation could
 pair the action; an action that no observation can pair is skipped. `assert_replay_matches(steps, policy,
 recorded_action, *, atol=0.0, rtol=0.0, max_report=5, min_steps=1)` calls
 `policy(step)` on every step in order and compares the result with
