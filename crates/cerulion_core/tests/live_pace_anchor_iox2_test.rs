@@ -440,11 +440,12 @@ fn a_resumed_run_re_anchors_instead_of_replaying_the_pause() {
 /// stale anchor waits for wall to catch up to the gating clock.
 #[test]
 fn a_run_of_early_wakes_slips_the_pace_instead_of_stalling() {
-    const EARLY_STEPS: u64 = 25; // 100 ms of gating in a few ms of wall
-                                 // A machine stall inside the burst lets wall catch up with the gating clock, so
-                                 // there is no drift left to slip: that voids the PRECONDITION, not the claim. A
-                                 // fresh run takes its place. Every assertion about the loop itself is made once,
-                                 // on the run whose precondition held, with no retry.
+    // 100 ms of gating in a few ms of wall.
+    const EARLY_STEPS: u64 = 25;
+    // A machine stall inside the burst lets wall catch up with the gating clock, so
+    // there is no drift left to slip: that voids the PRECONDITION, not the claim. A
+    // fresh run takes its place. Every assertion about the loop itself is made once,
+    // on the run whose precondition held, with no retry.
     const ATTEMPTS: usize = 3;
     let mut burst_walls = Vec::new();
     let (mut rt, clock, fires, burst) = 'attempt: {
