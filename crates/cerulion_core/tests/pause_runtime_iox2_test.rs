@@ -183,6 +183,33 @@ fn page(what: &str) -> Arc<MappedPausePage> {
     )
 }
 
+/// One live run: its keep-running flag and the count of holds its loop took.
+///
+/// `page.pause()` returns before the loop has seen the pause: a loop in the middle of a
+/// wait, or on a stalled host, takes the hold only later. The count says when it did, so
+/// no fixed sleep has to guess when the fire count is safe to read.
+struct LiveRun {
+    running: AtomicBool,
+    holds_taken: Arc<AtomicU64>,
+}
+
+impl LiveRun {
+    fn new(rt: &GraphRuntime) -> Self {
+        Self {
+            running: AtomicBool::new(true),
+            holds_taken: rt.holds_taken_for_test(),
+        }
+    }
+
+    fn holds(&self) -> bool {
+        self.holds_taken.load(Ordering::Acquire) > 0
+    }
+
+    fn stop(&self) {
+        self.running.store(false, Ordering::Relaxed);
+    }
+}
+
 /// What the helper thread observed around a pause.
 #[derive(Debug)]
 struct Observed {
@@ -199,6 +226,9 @@ struct Observed {
     real_across: Duration,
     /// Fires after the post-resume window.
     after: u64,
+    /// The instant of the `clock_after` read, and the total time the run spent paused.
+    clock_after_at: Instant,
+    paused: Duration,
 }
 
 /// How many steps the node under test must have taken before the pause lands. The
@@ -212,7 +242,7 @@ const RAN_BEFORE_PAUSE: u64 = 25;
 /// end of the hold, just before the resume.
 fn pause_around(
     page: &MappedPausePage,
-    running: &AtomicBool,
+    run: &LiveRun,
     fires: &AtomicU64,
     clock_now: impl Fn() -> u64,
     hold: Duration,
@@ -226,9 +256,18 @@ fn pause_around(
         std::thread::sleep(Duration::from_millis(5));
     }
     page.pause();
-    // Long enough for a loop in the middle of an idle wait to reach its next step
-    // boundary (a wait is at most 250 ms) and take the hold.
-    std::thread::sleep(Duration::from_millis(400));
+    // Wait until the loop holds: until then it may still take one more step.
+    // The backstop only stops a loop that never holds, which fails below.
+    let waited = Instant::now();
+    while !run.holds() && waited.elapsed() < Duration::from_secs(30) {
+        std::thread::sleep(Duration::from_millis(5));
+    }
+    if !run.holds() {
+        run.stop();
+        // A caller's feeder thread ends only here; without it the panic would hang.
+        before_resume();
+        panic!("the live loop never took the hold after the run was paused");
+    }
     let held_start = fires.load(Ordering::Relaxed);
     let clock_held_start = clock_now();
     std::thread::sleep(hold);
@@ -240,8 +279,10 @@ fn pause_around(
     std::thread::sleep(window);
     let after = fires.load(Ordering::Relaxed);
     let clock_after = clock_now();
+    let clock_after_at = Instant::now();
     let real_across = across_from.elapsed();
-    running.store(false, Ordering::Relaxed);
+    let paused = Duration::from_nanos(page.paused_ns());
+    run.stop();
     Observed {
         held_start,
         held_end,
@@ -250,6 +291,8 @@ fn pause_around(
         clock_after,
         real_across,
         after,
+        clock_after_at,
+        paused,
     }
 }
 
@@ -290,22 +333,13 @@ fn run_ticker_through_a_pause(
     .expect("build the live ticker");
     rt.attach_pause(Arc::clone(&page));
 
-    let running = AtomicBool::new(true);
+    let run = LiveRun::new(&rt);
     let hold = Duration::from_millis(1000);
     let window = Duration::from_millis(400);
     let observed = std::thread::scope(|s| {
-        let helper = s.spawn(|| {
-            pause_around(
-                &page,
-                &running,
-                &fires,
-                || clock.now_ns(),
-                hold,
-                window,
-                || {},
-            )
-        });
-        rt.run_live(&running).expect("run_live");
+        let helper =
+            s.spawn(|| pause_around(&page, &run, &fires, || clock.now_ns(), hold, window, || {}));
+        rt.run_live(&run.running).expect("run_live");
         helper.join().expect("helper")
     });
     rt.shutdown();
@@ -425,7 +459,7 @@ fn a_held_run_does_not_step_a_data_driven_node_for_frames_that_keep_arriving() {
         .create_publisher(TOPIC, MaxSliceLen::const_new(256), 0)
         .expect("an out-of-graph publisher attaches to the absolute external topic");
 
-    let running = AtomicBool::new(true);
+    let run = LiveRun::new(&rt);
     let feeding = AtomicBool::new(true);
     // Held by the feeder across each check-and-publish, and by the resume callback
     // while it stops the feed and reads the count: after the callback releases it, no
@@ -459,7 +493,7 @@ fn a_held_run_does_not_step_a_data_driven_node_for_frames_that_keep_arriving() {
         let helper = s.spawn(|| {
             pause_around(
                 &page,
-                &running,
+                &run,
                 &fires,
                 || clock.now_ns(),
                 Duration::from_millis(1000),
@@ -472,7 +506,7 @@ fn a_held_run_does_not_step_a_data_driven_node_for_frames_that_keep_arriving() {
                 },
             )
         });
-        rt.run_live(&running).expect("run_live");
+        rt.run_live(&run.running).expect("run_live");
         feeder.join().expect("feeder");
         helper.join().expect("helper")
     });
@@ -528,22 +562,14 @@ fn a_clock_that_follows_the_wall_excludes_the_paused_time() {
         .expect("a controlled clock can follow the wall");
     rt.attach_pause(Arc::clone(&page));
 
-    let running = AtomicBool::new(true);
+    let run = LiveRun::new(&rt);
     let hold = Duration::from_millis(1000);
     let window = Duration::from_millis(400);
+    let run_began = Instant::now();
     let observed = std::thread::scope(|s| {
-        let helper = s.spawn(|| {
-            pause_around(
-                &page,
-                &running,
-                &fires,
-                || gating.now_ns(),
-                hold,
-                window,
-                || {},
-            )
-        });
-        rt.run_live(&running).expect("run_live");
+        let helper =
+            s.spawn(|| pause_around(&page, &run, &fires, || gating.now_ns(), hold, window, || {}));
+        rt.run_live(&run.running).expect("run_live");
         helper.join().expect("helper")
     });
     rt.shutdown();
@@ -562,9 +588,24 @@ fn a_clock_that_follows_the_wall_excludes_the_paused_time() {
     );
     let across = observed.clock_after - observed.clock_held_end;
     assert!(
-        across > 0 && across < 700_000_000,
-        "after a 1 s hold the gating clock advances by the 400 ms window, not by the hold: \
-         {across} ns; {observed:?}"
+        across > 0,
+        "the gating clock advances again after the resume: {observed:?}"
+    );
+    // The clock follows the wall, so it can never read more than the real time since the
+    // run began less the time it spent paused. A host that stretches the window only
+    // moves the real time up with it, where a clock that counted the 1 s hold would
+    // read that much above the bound. The window's nominal length is not a bound.
+    let run_time_bound = observed
+        .clock_after_at
+        .duration_since(run_began)
+        .saturating_sub(observed.paused);
+    assert!(
+        u128::from(observed.clock_after) <= run_time_bound.as_nanos(),
+        "the gating clock must not count the 1 s hold: it read {} ns after a run that was \
+         live for {} ns and paused for {} ns; {observed:?}",
+        observed.clock_after,
+        run_time_bound.as_nanos(),
+        observed.paused.as_nanos()
     );
 }
 

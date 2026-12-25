@@ -133,6 +133,21 @@ impl BagSchemaCatalog {
         self.hashes = hashes.into_values().collect();
     }
 
+    /// Merge `other` into `self` (later entries in `other` win on key
+    /// collision) and re-normalize both lists. Returns `true` when `self`
+    /// changed (at least one new or updated `SchemaDoc` or `SchemaHashName`).
+    pub fn merge(&mut self, other: Self) -> bool {
+        if other.is_empty() {
+            return false;
+        }
+        let prev_docs = self.docs.clone();
+        let prev_hashes = self.hashes.clone();
+        self.docs.extend(other.docs);
+        self.hashes.extend(other.hashes);
+        self.normalize();
+        self.docs != prev_docs || self.hashes != prev_hashes
+    }
+
     /// The qualified name bound to `schema_hash`, if the recorder resolved one.
     ///
     /// A LINEAR scan, deliberately: the fields are `pub` (serde), so a caller can
