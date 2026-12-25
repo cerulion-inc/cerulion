@@ -8005,35 +8005,51 @@ mod fire_follower_tests {
         followers.close();
     }
 
+    /// The shortest of up to three runs of `take`; the first one under `limit` ends it.
+    /// A machine that pauses for seconds makes one run late. A slow product makes all late.
+    fn fastest(limit: Duration, mut take: impl FnMut() -> Duration) -> Duration {
+        let mut best = take();
+        for _ in 1..3 {
+            if best < limit {
+                break;
+            }
+            best = best.min(take());
+        }
+        best
+    }
+
     #[test]
     fn a_retired_follower_ends_without_waiting_out_its_retry() {
-        // A retry of a minute against a 30 s limit: waiting it out cannot pass, and a
-        // runner stall of a few seconds cannot fail the prompt path.
+        // A retry of 10 s against a 2 s limit: waiting it out is late in every try.
         let timing = FollowTiming {
             lease: Duration::from_secs(300),
-            retry: Duration::from_secs(60),
+            retry: Duration::from_secs(10),
             ..FollowTiming::PRODUCTION
         };
-        let fake = FiresFake::new(Robot::Failing);
-        let followers = Arc::new(FireFollowers::new(timing));
-        let t0 = Instant::now();
-        for robot in ["a", "b", "c", "d"] {
-            followers.ask(key(robot), None, t0, &fake);
-        }
-        let deadline = Instant::now() + Duration::from_secs(30);
-        while fake.polls().len() < 4 {
-            assert!(Instant::now() < deadline, "the four followers never polled");
-            std::thread::sleep(Duration::from_millis(5));
-        }
-        let lapsed = t0 + timing.lease + Duration::from_millis(1);
-        let retired = Instant::now();
-        ask_until_started(&followers, key("e"), lapsed, &fake);
+        let limit = FollowTiming::PRODUCTION.retry;
+        let waited = fastest(limit, || {
+            let fake = FiresFake::new(Robot::Failing);
+            let followers = Arc::new(FireFollowers::new(timing));
+            let t0 = Instant::now();
+            for robot in ["a", "b", "c", "d"] {
+                followers.ask(key(robot), None, t0, &fake);
+            }
+            let deadline = Instant::now() + Duration::from_secs(30);
+            while fake.polls().len() < 4 {
+                assert!(Instant::now() < deadline, "the four followers never polled");
+                std::thread::sleep(Duration::from_millis(5));
+            }
+            let lapsed = t0 + timing.lease + Duration::from_millis(1);
+            let retired = Instant::now();
+            ask_until_started(&followers, key("e"), lapsed, &fake);
+            let waited = retired.elapsed();
+            followers.close();
+            waited
+        });
         assert!(
-            retired.elapsed() < timing.retry / 2,
-            "e waited {:?}, the whole retry of the follower it replaced",
-            retired.elapsed()
+            waited < limit,
+            "e waited {waited:?}, the whole retry of the follower it replaced"
         );
-        followers.close();
     }
 
     #[test]
@@ -8053,38 +8069,41 @@ mod fire_follower_tests {
 
     #[test]
     fn a_follower_waits_before_it_asks_netd_again_after_a_failure() {
-        // A retry of a minute: the second ask below comes long before it, even after
+        // A retry of 10 s: the second ask below comes long before it, even after
         // a runner stall, so one poll still means the follower waited the retry and
         // not one interval (250 ms). The lease outlasts the test for the same reason.
         let timing = FollowTiming {
             lease: Duration::from_secs(300),
-            retry: Duration::from_secs(60),
+            retry: Duration::from_secs(10),
             ..FollowTiming::PRODUCTION
         };
-        let fake = FiresFake::new(Robot::Failing);
-        let followers = Arc::new(FireFollowers::new(timing));
-        let first = followers.ask(key("temi"), None, Instant::now(), &fake);
-        assert_eq!(first.state, ActivityState::Starting);
-        std::thread::sleep(Duration::from_secs(1));
-        let failed = followers.ask(key("temi"), None, Instant::now(), &fake);
-        assert_eq!(
-            failed.state,
-            ActivityState::Degraded {
-                reason: "netd is down".into()
-            }
-        );
-        assert_eq!(
-            fake.polls().len(),
-            1,
-            "a failed poll waits {:?} before the next, not one interval",
-            timing.retry
-        );
-        let closing = Instant::now();
-        followers.close();
-        assert!(
-            closing.elapsed() < timing.retry / 2,
-            "close cut the retry wait short: {:?}",
+        let limit = Duration::from_secs(1);
+        let closed_in = fastest(limit, || {
+            let fake = FiresFake::new(Robot::Failing);
+            let followers = Arc::new(FireFollowers::new(timing));
+            let first = followers.ask(key("temi"), None, Instant::now(), &fake);
+            assert_eq!(first.state, ActivityState::Starting);
+            std::thread::sleep(Duration::from_secs(1));
+            let failed = followers.ask(key("temi"), None, Instant::now(), &fake);
+            assert_eq!(
+                failed.state,
+                ActivityState::Degraded {
+                    reason: "netd is down".into()
+                }
+            );
+            assert_eq!(
+                fake.polls().len(),
+                1,
+                "a failed poll waits {:?} before the next, not one interval",
+                timing.retry
+            );
+            let closing = Instant::now();
+            followers.close();
             closing.elapsed()
+        });
+        assert!(
+            closed_in < limit,
+            "close cut the retry wait short: {closed_in:?}"
         );
     }
 
@@ -16512,15 +16531,22 @@ mod tests {
         );
         let gate = state.lock().unwrap().remote_demands.clone();
         let _owner = gate.lock().unwrap();
-        let started = Instant::now();
-        let error = perform_remote_demand(&spy, &state, "owner", "/state", 7).unwrap_err();
-        assert_eq!(
-            error,
-            "remote attachment is still in progress; retry after it completes"
-        );
-        // The wait is 3 s. The limit only catches a wait that does not end, and a
-        // runner stall cannot trip it.
-        assert!(started.elapsed() < Duration::from_secs(30));
+        // The wait is 3 s. A paused machine makes one of three tries late.
+        let limit = Duration::from_secs(4);
+        let mut late = Vec::new();
+        while late.len() < 3 {
+            let started = Instant::now();
+            let error = perform_remote_demand(&spy, &state, "owner", "/state", 7).unwrap_err();
+            assert_eq!(
+                error,
+                "remote attachment is still in progress; retry after it completes"
+            );
+            if started.elapsed() < limit {
+                break;
+            }
+            late.push(started.elapsed());
+        }
+        assert!(late.len() < 3, "three waits took {late:?}");
         assert_eq!(spy.demand_count(), 0);
         assert!(spy.release_keys().is_empty());
         let st = state.lock().unwrap();

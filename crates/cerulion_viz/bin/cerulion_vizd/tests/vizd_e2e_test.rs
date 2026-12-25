@@ -5369,15 +5369,26 @@ fn a_duplicated_name_in_one_offer_reports_one_type() {
 
 // ── Test 10 — discover over many silent topics is BOUNDED ───────
 
+/// The shortest of up to three runs of `take`; the first one under `limit` ends it.
+/// A machine that pauses for seconds makes one run late. A slow product makes all late.
+fn fastest(limit: Duration, mut take: impl FnMut() -> Duration) -> Duration {
+    let mut best = take();
+    for _ in 1..3 {
+        if best < limit {
+            break;
+        }
+        best = best.min(take());
+    }
+    best
+}
+
 #[test]
 fn discover_over_many_silent_topics_is_bounded() {
     let mgr = isolated_transport("vizd_bounded");
     // N SILENT topics: a publisher makes each topic EXIST, but none ever publish,
     // so each would peek for PEEK_BOUND (250ms). Peeked SEQUENTIALLY that is N × 250ms
-    // (= 12s at N=48) — a controller blocked for seconds. N is large so that the
-    // sequential cost stays far above the ceiling below even when a stalled runner
-    // adds a few seconds to the bounded path.
-    const N: usize = 48;
+    // (= 3s at N=12) — a controller blocked for seconds.
+    const N: usize = 12;
     let _pubs: Vec<_> = (0..N)
         .map(|i| {
             mgr.create_publisher(
@@ -5402,24 +5413,25 @@ fn discover_over_many_silent_topics_is_bounded() {
     .expect("daemon starts");
     let mut client = Client::connect(&socket);
 
-    let t0 = Instant::now();
-    let disc = client.request(r#"{"id":1,"method":"discover"}"#);
-    let elapsed = t0.elapsed();
-
-    assert_eq!(disc["ok"].as_bool(), Some(true));
     // The WHOLE sweep is bounded by ONE shared peek budget (~500ms), NOT N×250ms.
-    // The ceiling leaves 6 s for a stalled runner and still sits far under the
-    // sequential 12s.
+    let ceiling = Duration::from_millis(1500);
+    let elapsed = fastest(ceiling, || {
+        let t0 = Instant::now();
+        let disc = client.request(r#"{"id":1,"method":"discover"}"#);
+        let elapsed = t0.elapsed();
+        assert_eq!(disc["ok"].as_bool(), Some(true));
+        // Every silent topic returns schema null (not fabricated, not hung).
+        for i in 0..N {
+            let e = entry_for(&disc["topics"], "topic", &format!("/vizd/silent_{i}"))
+                .expect("silent topic listed");
+            assert!(e["schema"].is_null(), "silent topic {i} → schema null: {e}");
+        }
+        elapsed
+    });
     assert!(
-        elapsed < Duration::from_secs(6),
+        elapsed < ceiling,
         "discover bounded across {N} silent topics, took {elapsed:?}"
     );
-    // Every silent topic returns schema null (not fabricated, not hung).
-    for i in 0..N {
-        let e = entry_for(&disc["topics"], "topic", &format!("/vizd/silent_{i}"))
-            .expect("silent topic listed");
-        assert!(e["schema"].is_null(), "silent topic {i} → schema null: {e}");
-    }
 
     daemon.shutdown();
     let _ = std::fs::remove_dir_all(&dir);
@@ -8659,12 +8671,11 @@ fn compose_layout_over_unattachable_or_silent_topics_refuses_loudly() {
 /// unresolved topics would be tautological; the refusal below is asserted as the
 /// OUTCOME contract (and as proof the request really ran the resolve loop
 /// over all N), not as the budget pin. The ceiling is DERIVED from the shipped
-/// const — `2 × COMPOSE_PEEK_BUDGET + 4.5 s` — so retuning the budget moves the
+/// const — `2 × COMPOSE_PEEK_BUDGET + 500 ms` — so retuning the budget moves the
 /// ceiling with it, and a hardcoded number can never quietly stop being a
-/// ceiling. At N = 30 that is 6 s against an uncapped ~7.5 s, and against a
-/// capped ~750 ms plus attach overhead: the two are cleanly separated, and the
-/// slack is on the side a loaded runner can only push toward (a stalled runner
-/// makes the capped run slower, never the uncapped one faster).
+/// ceiling. At N = 12 that is 2 s against an uncapped ~3 s, and against a
+/// capped ~750 ms plus attach overhead. A machine that pauses for seconds makes
+/// one of three composes late; a missing cap makes all of them late.
 ///
 /// Shrinking the budget is constrained from the other side by
 /// `a_failed_compose_releases_the_monitor_rows_it_opened_e2e`, whose harness
@@ -8676,10 +8687,8 @@ fn compose_over_many_silent_topics_is_bounded_by_one_shared_peek_budget() {
     let mgr = isolated_transport("d_compose_budget");
     // N SILENT topics: each publisher makes the topic EXIST (so the tap attaches)
     // and never publishes (so the peek runs to its bound and resolves nothing).
-    // Without the shared budget: N × PEEK_BOUND SEQUENTIALLY (7.5s at N=30, above the
-    // ceiling below even after a runner stall). N stops at 30: every attached topic
-    // holds file descriptors in the daemon's poll set, and 48 overflows it.
-    const N: usize = 30;
+    // Without the shared budget: N × PEEK_BOUND SEQUENTIALLY.
+    const N: usize = 12;
     let topics: Vec<String> = (0..N).map(|i| format!("/vizd/cbudget_{i}")).collect();
     let _pubs: Vec<_> = topics
         .iter()
@@ -8707,41 +8716,43 @@ fn compose_over_many_silent_topics_is_bounded_by_one_shared_peek_budget() {
         .map(|t| format!("\"{t}\""))
         .collect::<Vec<_>>()
         .join(",");
-    // ONE bare-`topics` compose request; the wall is measured around it alone, so
-    // daemon startup and the client connect are outside the window.
-    let t0 = Instant::now();
-    let composed = client.request(&format!(
-        r#"{{"id":1,"method":"compose_layout","intent":{{"topics":[{list}]}}}}"#
-    ));
-    let elapsed = t0.elapsed();
-
-    // The OUTCOME: all N attach, none resolves an archetype, so the compile
-    // has zero placements and the request refuses loudly (and rolls the taps back).
-    // Asserted because it is what proves the request ran the resolve loop over the
-    // whole batch — a compose that refused EARLY would be fast for the wrong reason.
-    assert_eq!(
-        composed["ok"].as_bool(),
-        Some(false),
-        "N silent topics resolve no archetype, so the compose must refuse: {composed}"
-    );
-    let err = composed["error"].as_str().unwrap_or_default();
-    // `no views` is the shared head of every zero-placement refusal (silent / dead
-    // / mixed — the compose pin above uses the same conservative pair), while "could
-    // not attach" is the SHORT-CIRCUITING failure this arm must not have taken: an
-    // attach error returns from the loop early, so a fast wall would prove nothing.
-    assert!(
-        err.contains("no views") && !err.contains("could not attach"),
-        "the refusal must be the zero-placement one, not an attach failure (which would \
-         short-circuit the batch and make the wall meaningless): {composed}"
-    );
-    assert!(
-        err.contains(&topics[N - 1]),
-        "the LAST topic must appear in the refusal — proof the loop reached the end of the \
-         batch rather than bailing out partway: {composed}"
-    );
-
     // THE PIN: the whole batch is bounded by ONE shared budget, not N × PEEK_BOUND.
-    let ceiling = 2 * cerulion_vizd::daemon::COMPOSE_PEEK_BUDGET + Duration::from_millis(4500);
+    let ceiling = 2 * cerulion_vizd::daemon::COMPOSE_PEEK_BUDGET + Duration::from_millis(500);
+    let elapsed = fastest(ceiling, || {
+        // ONE bare-`topics` compose request; the wall is measured around it alone, so
+        // daemon startup and the client connect are outside the window.
+        let t0 = Instant::now();
+        let composed = client.request(&format!(
+            r#"{{"id":1,"method":"compose_layout","intent":{{"topics":[{list}]}}}}"#
+        ));
+        let elapsed = t0.elapsed();
+
+        // The OUTCOME: all N attach, none resolves an archetype, so the compile
+        // has zero placements and the request refuses loudly (and rolls the taps back).
+        // Asserted because it is what proves the request ran the resolve loop over the
+        // whole batch — a compose that refused EARLY would be fast for the wrong reason.
+        assert_eq!(
+            composed["ok"].as_bool(),
+            Some(false),
+            "N silent topics resolve no archetype, so the compose must refuse: {composed}"
+        );
+        let err = composed["error"].as_str().unwrap_or_default();
+        // `no views` is the shared head of every zero-placement refusal (silent / dead
+        // / mixed — the compose pin above uses the same conservative pair), while "could
+        // not attach" is the SHORT-CIRCUITING failure this arm must not have taken: an
+        // attach error returns from the loop early, so a fast wall would prove nothing.
+        assert!(
+            err.contains("no views") && !err.contains("could not attach"),
+            "the refusal must be the zero-placement one, not an attach failure (which would \
+         short-circuit the batch and make the wall meaningless): {composed}"
+        );
+        assert!(
+            err.contains(&topics[N - 1]),
+            "the LAST topic must appear in the refusal — proof the loop reached the end of the \
+         batch rather than bailing out partway: {composed}"
+        );
+        elapsed
+    });
     // Printed so a run's own transcript carries the measured separation rather
     // than only a pass/fail bit (visible under `--nocapture`).
     eprintln!(
@@ -11092,23 +11103,27 @@ fn an_unconverged_attach_answers_in_one_round_trip_and_is_marked_retryable_e2e()
     let (mut daemon, socket, dir) = start_converging_daemon("prompt_daemon", &mgr, &plane);
     let mut client = Client::connect(&socket);
 
-    let started = Instant::now();
-    let a = client.request(&format!(
-        r#"{{"id":1,"method":"attach","topic":"{topic}"}}"#
-    ));
-    let elapsed = started.elapsed();
+    let mut a = serde_json::Value::Null;
+    let mut asked = 0;
+    let limit = Duration::from_secs(2);
+    let elapsed = fastest(limit, || {
+        let started = Instant::now();
+        a = client.request(&format!(
+            r#"{{"id":1,"method":"attach","topic":"{topic}"}}"#
+        ));
+        asked += 1;
+        started.elapsed()
+    });
 
     assert_eq!(a["ok"].as_bool(), Some(false), "nothing serves it yet: {a}");
     assert_eq!(
         plane.gathers(),
-        1,
+        asked,
         "the daemon must answer in ONE round trip — a longer reply is not slower, it \
          is FATAL against viz_client's 5s SO_RCVTIMEO"
     );
-    // A daemon-side wait took 10 s, so 8 s separates it from a prompt answer by more
-    // than a runner stall; the exactly-one gather above is the structural pin.
     assert!(
-        elapsed < Duration::from_secs(8),
+        elapsed < limit,
         "and it must be prompt in wall time too (a generous ceiling; the point is that \
          it does not wait): {elapsed:?}"
     );

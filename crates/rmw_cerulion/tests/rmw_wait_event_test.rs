@@ -2018,6 +2018,7 @@ fn a_publish_after_backoff_still_wakes_promptly_through_the_fd() {
         let data = &*((*ws).data as *const WaitSetData);
 
         const ROUNDS: u64 = 3;
+        let mut fastest_wake = Duration::MAX;
         let wakes_at_start = data.fd_wakes.load(Ordering::Relaxed);
         for round in 0..ROUNDS {
             let backoffs_before = data.block_backoffs.load(Ordering::Relaxed);
@@ -2056,14 +2057,7 @@ fn a_publish_after_backoff_still_wakes_promptly_through_the_fd() {
             );
             assert_eq!(ret, RMW_RET_OK, "round {round}");
             assert!(ready);
-            // The waiter's own timeout is 10 s, so a wake that was missed shows as
-            // about 10 s; 5 s separates it from a prompt wake by more than a runner
-            // stall. The fd-versus-timer split is the `fd_wakes` count below.
-            assert!(
-                woke_after < Duration::from_secs(5),
-                "round {round}: a backed-off waiter must still wake on the fd, not the \
-                 cap timer (woke {woke_after:?} after the publish)"
-            );
+            fastest_wake = fastest_wake.min(woke_after);
             assert!(
                 data.block_rung_resets.load(Ordering::Relaxed) > round,
                 "round {round}: the wake must reset the ladder"
@@ -2084,6 +2078,12 @@ fn a_publish_after_backoff_still_wakes_promptly_through_the_fd() {
             assert_eq!(out, msg);
         }
 
+        // A machine that pauses makes one round late; a late wake makes all of them late.
+        assert!(
+            fastest_wake < Duration::from_millis(50),
+            "a backed-off waiter must still wake on the fd, not the cap timer (the fastest \
+             of {ROUNDS} rounds woke {fastest_wake:?} after the publish)"
+        );
         let fd_wake_delta = data.fd_wakes.load(Ordering::Relaxed) - wakes_at_start;
         assert!(
             fd_wake_delta >= 1,

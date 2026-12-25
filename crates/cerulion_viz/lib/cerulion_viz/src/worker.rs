@@ -2145,6 +2145,19 @@ mod tests {
         worker.sync();
     }
 
+    /// The shortest of up to three runs of `take`; the first one under `limit` ends it.
+    /// A machine that pauses for seconds makes one run late. A slow product makes all late.
+    fn fastest(limit: Duration, mut take: impl FnMut() -> Duration) -> Duration {
+        let mut best = take();
+        for _ in 1..3 {
+            if best < limit {
+                break;
+            }
+            best = best.min(take());
+        }
+        best
+    }
+
     #[test]
     fn try_swap_walker_never_blocks_on_a_full_queue_and_lands_after_it_drains() {
         // This test SPAWNS a worker, whose boot runs `ensure_setup`
@@ -2178,13 +2191,22 @@ mod tests {
         for _ in 0..VIZ_QUEUE_CAP {
             worker.try_enqueue(batch("cloud", 1));
         }
-        let (w1, _) = FrameWalker::new(Vec::new());
-        // No clock: a blocking send never returns, so the call returning at all is the
-        // proof, and a hang is what the test runner's own limit reports.
-        let returned = worker.try_swap_walker(w1);
+        let mut returned = Some(FrameWalker::new(Vec::new()).0);
+        let limit = Duration::from_millis(50);
+        let elapsed = fastest(limit, || {
+            let walker = returned.take().expect("the walker came back");
+            let t0 = Instant::now();
+            returned = worker.try_swap_walker(walker);
+            let elapsed = t0.elapsed();
+            assert!(
+                returned.is_some(),
+                "a FULL queue returns the walker BACK to retain (never dropped, never blocked)"
+            );
+            elapsed
+        });
         assert!(
-            returned.is_some(),
-            "a FULL queue returns the walker BACK to retain (never dropped, never blocked)"
+            elapsed < limit,
+            "the swap hand-off is NON-BLOCKING even against a wedged worker (took {elapsed:?})"
         );
 
         // Release → the worker drains the buffered batches → a retry of the
@@ -2347,17 +2369,19 @@ mod tests {
         }
         // The queue is full + the worker is parked → set_blueprint bounces off
         // try_send until the deadline, then reports Busy (bounded).
-        let t0 = Instant::now();
-        let err = control
-            .set_blueprint(BlueprintPlan::go2_default())
-            .expect_err("a wedged worker makes set_blueprint Busy");
-        let elapsed = t0.elapsed();
-        assert!(matches!(err, VizControlError::Busy), "got {err:?}");
-        // The upper bound is a hang guard, far above the timeout, so a runner stall
-        // cannot trip it; the lower bound is the property (it waited its timeout).
+        let limit = CONTROL_SEND_TIMEOUT + Duration::from_secs(2);
+        let elapsed = fastest(limit, || {
+            let t0 = Instant::now();
+            let err = control
+                .set_blueprint(BlueprintPlan::go2_default())
+                .expect_err("a wedged worker makes set_blueprint Busy");
+            let elapsed = t0.elapsed();
+            assert!(matches!(err, VizControlError::Busy), "got {err:?}");
+            assert!(elapsed >= CONTROL_SEND_TIMEOUT, "gave up after {elapsed:?}");
+            elapsed
+        });
         assert!(
-            elapsed >= CONTROL_SEND_TIMEOUT
-                && elapsed < CONTROL_SEND_TIMEOUT + Duration::from_secs(30),
+            elapsed < limit,
             "Busy is bounded by CONTROL_SEND_TIMEOUT (took {elapsed:?})"
         );
         drop(guard); // release the worker → drains the buffered batches

@@ -1794,11 +1794,15 @@ mod tests {
         // callback.
         assert_eq!(gate.wait_turn(1, |_| panic!("no stall")), Turn::Serve(1));
         // Thread 0 idles, never told Exhausted while thread 1 holds the
-        // token, and is not held either (it returns at once).
-        // No clock: a call that parked would reach the watchdog, and `on_stall` panics.
+        // token, and is not held either (one of three calls returns at once: a paused
+        // machine makes one late, a call that parks is late every time).
+        let mut quickest = Duration::MAX;
         for _ in 0..3 {
+            let t = Instant::now();
             assert_eq!(gate.wait_turn(0, |_| panic!("no stall")), Turn::NoMore);
+            quickest = quickest.min(t.elapsed());
         }
+        assert!(quickest < Duration::from_secs(1), "held for {quickest:?}");
         // Thread 1 is back in rmw_wait: the schedule is exhausted for both.
         assert_eq!(gate.wait_turn(1, |_| panic!("no stall")), Turn::Exhausted);
         assert_eq!(gate.wait_turn(0, |_| panic!("no stall")), Turn::Exhausted);
@@ -2065,10 +2069,19 @@ mod tests {
         // Sibling live thread 11 (same lane 0) enters rmw_wait while thread 10
         // is still inside its callback: must yield immediately instead of
         // parking (which would deadlock on rclcpp's wait_mutex_).
-        // No clock: a call that parked would reach the watchdog, and `on_stall` panics.
-        assert_eq!(
-            gate.wait_turn_for(11, 0, |_| panic!("no stall")),
-            Turn::YieldSibling
+        // A paused machine makes one of three calls late, a call that parks all three.
+        let mut quickest = Duration::MAX;
+        for _ in 0..3 {
+            let started = Instant::now();
+            assert_eq!(
+                gate.wait_turn_for(11, 0, |_| panic!("no stall")),
+                Turn::YieldSibling
+            );
+            quickest = quickest.min(started.elapsed());
+        }
+        assert!(
+            quickest < Duration::from_millis(50),
+            "parked for {quickest:?}"
         );
         // Thread 10 finishes its callback and re-enters rmw_wait: releases
         // token and receives unit 1 (or thread 11 could receive it next).

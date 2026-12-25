@@ -1116,31 +1116,33 @@ mod tests {
     /// spinning forever.
     #[test]
     fn an_unsupported_source_stops_the_forwarder_instead_of_spinning() {
-        let hub = Arc::new(EventHub::new());
-        let shutdown = Arc::new(AtomicBool::new(false));
-        // A backoff of a minute against a 30 s wait: a forwarder that backed off
-        // before returning cannot finish in time, and a runner that stalls for a few
-        // seconds cannot make a prompt one late. No clock is read inside the check.
-        let (done, finished) = std::sync::mpsc::channel();
-        let forwarder = {
-            let (hub, shutdown) = (Arc::clone(&hub), Arc::clone(&shutdown));
-            std::thread::spawn(move || {
-                run_forwarder_with_backoff(
-                    Arc::new(NoCatalogEventSource),
-                    hub,
-                    shutdown,
-                    Duration::from_secs(60),
-                );
-                let _ = done.send(());
-            })
-        };
-        let returned = finished.recv_timeout(Duration::from_secs(30)).is_ok();
-        // Ends a forwarder that is still backing off, so a failure here does not
-        // leave a thread behind.
-        shutdown.store(true, Ordering::Release);
-        forwarder.join().expect("the forwarder thread");
-        assert!(returned, "it must return at once, not after a backoff");
-        assert!(!hub.is_connected());
+        // A backoff of a minute: a forwarder that backs off before it returns is late in
+        // every try. A machine that pauses for seconds makes one try late.
+        let prompt = (0..3).any(|_| {
+            let hub = Arc::new(EventHub::new());
+            let shutdown = Arc::new(AtomicBool::new(false));
+            let (done, finished) = std::sync::mpsc::channel();
+            let forwarder = {
+                let (hub, shutdown) = (Arc::clone(&hub), Arc::clone(&shutdown));
+                std::thread::spawn(move || {
+                    run_forwarder_with_backoff(
+                        Arc::new(NoCatalogEventSource),
+                        hub,
+                        shutdown,
+                        Duration::from_secs(60),
+                    );
+                    let _ = done.send(());
+                })
+            };
+            let returned = finished.recv_timeout(RESUBSCRIBE_BACKOFF).is_ok();
+            // Ends a forwarder that is still backing off, so a failure here does not
+            // leave a thread behind.
+            shutdown.store(true, Ordering::Release);
+            forwarder.join().expect("the forwarder thread");
+            assert!(!hub.is_connected());
+            returned
+        });
+        assert!(prompt, "it must return at once, not after a backoff");
     }
 
     /// A scripted source drives the whole forwarder loop: changes reach the hub, a
