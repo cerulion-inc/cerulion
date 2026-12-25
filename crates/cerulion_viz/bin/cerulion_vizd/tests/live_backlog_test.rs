@@ -249,13 +249,11 @@ fn big_blueprint_chunk(store_id: &StoreId) -> LogMsg {
 /// and then stops pulling, after which every delivered frame stays resident in
 /// the broadcast and a drop is arithmetically inevitable. At 2_779_552 encoded
 /// bytes a frame that is 48.3 frames of absorption from COLD, which a pressure
-/// phase never pays: [`flood_until_budget_engages`] does not return until that
-/// sink is within a frame or two of full and the queue is over the 8 MiB budget, so
-/// a phase starts with no sink headroom left to fill. It need not start in the
-/// dropping state: the forwarding task still takes whatever fits before its push
-/// cannot fit, at most three frames (the one it blocks on has left the broadcast
-/// too), which leaves the queue that much under the budget, so a phase can admit up
-/// to three frames before it drops every frame after.
+/// phase never pays: [`wait_until_the_forwarder_is_parked`] does not return until
+/// that sink is full and a frame is still resident, so a phase starts with no sink
+/// headroom left to fill. It need not start in the dropping state: the queue can be
+/// up to three frames under the 8 MiB budget, so a phase can admit up to three
+/// frames before it drops every frame after.
 ///
 /// 120 is ~2.5x the cold worst case it can no longer inherit, and ~25x what a
 /// phase has actually been measured to need (3-5 frames, 70-90 ms).
@@ -657,13 +655,12 @@ struct Flood {
 /// then keeps pressing frames would otherwise have that park land INSIDE its own
 /// measurement, taking a worker out from under a viewer that is already streaming
 /// and leaving the arm to spend its delivery wall waiting on a receiver that
-/// cannot be polled. Exiting once the sink is a frame or two from full, with the
-/// broadcast holding more frames than the task can still take, leaves the park a
-/// receive or two away, reachable without another frame being sent. Which frame it
-/// lands on is neither established nor needed here: a caller that will connect a
-/// viewer waits for it positively with `wait_until_the_forwarder_is_parked`, which
-/// reads the park off the broadcast going still while that task is the queue's only
-/// receiver.
+/// cannot be polled. Exiting once the sink is close to full, with frames still in the
+/// broadcast, leaves the park a few receives away. Which frame it lands on is neither
+/// established nor needed here: a caller that will connect a viewer waits for it
+/// positively with `wait_until_the_forwarder_is_parked`, which reads the park off the
+/// broadcast going still while that task is the queue's only receiver, and feeds
+/// another frame if this flood stopped too early.
 ///
 /// So the loop exits only once all three of these hold, each read off the proxy's
 /// own accounting rather than off a frame count:
@@ -675,13 +672,10 @@ struct Flood {
 ///    task took, as the upper bound the `absorbed` field documents;
 ///  * `live_dropped > 0`, so the gate itself has fired at least once;
 ///  * the final reading is OVER the budget, which takes at least four camera frames
-///    at this size, so the broadcast holds more than the task can still absorb and
-///    the park needs no further frame to be reached. It lands on whichever of those
-///    pushes overflows the sink; occupancy dips by the at most three frames the task
-///    still takes first (the one it blocks on leaves the broadcast as well) and then
-///    only grows, since the park leaves no consumer anywhere.
-///    `wait_until_the_forwarder_is_parked` is what OBSERVES it, so no caller infers
-///    the ordering from this exit.
+///    at this size. That is normally more than the task can still absorb: occupancy
+///    dips by the frames it still takes and then only grows, since the park leaves no
+///    consumer anywhere. `wait_until_the_forwarder_is_parked` is what OBSERVES it, so
+///    no caller infers the ordering from this exit.
 ///
 /// Load can only make this spend more frames: a frame the gate drops while the
 /// task lags is a frame that never entered the sink, so it is replaced by a
@@ -761,7 +755,7 @@ fn flood_until_budget_engages(
 /// The shared precondition: the flood really did fill the forwarding sink and
 /// drive the live queue over budget, so the probes the caller is about to send
 /// cross a gate that is actually deciding something, and the push that parks a
-/// runtime worker is a receive or two away rather than tens of frames away, close
+/// runtime worker is a few receives away rather than tens of frames away, close
 /// enough for `wait_until_the_forwarder_is_parked` to wait it out.
 ///
 /// Every exit is a FAILURE — this never converts a flood that did not flood into
@@ -1363,7 +1357,11 @@ fn a_fresh_viewer_still_gets_its_scene_while_the_live_queue_is_over_budget() {
         // ordering the plot arm does: the push that parks an OS worker has to land
         // here, in a window where nothing is being sent, rather than during that
         // viewer's connect.
-        wait_until_the_forwarder_is_parked(&handle, &rx, &flood);
+        wait_until_the_forwarder_is_parked(&handle, &rx, &flood, |seq| {
+            let entity = "cam/video/rendition";
+            prod.send_blocking(image_frame(&store, entity, seq as i64, &rgb, w, h));
+            let _ = prod.flush_blocking(Duration::from_secs(20));
+        });
         let dropped_before = flood.last.live_dropped;
 
         // The probes: a STATIC in the recording store and a BLUEPRINT chunk in its
@@ -1497,6 +1495,8 @@ struct Parked {
     /// Readings that differed from the one before, which is frames the task was
     /// still taking (or a straggler the proxy was still handling).
     changes: usize,
+    /// Frames fed here because the task took all that the flood left.
+    topped_up: usize,
     elapsed: Duration,
 }
 
@@ -1508,18 +1508,15 @@ struct Parked {
 /// is the broadcast's ONLY receiver and these arms drain nothing, and a broadcast
 /// message's bytes are released when every receiver has received it, so with one
 /// receiver the live-queue reading falls by exactly one frame per receive and
-/// nothing else can move it down. Nothing is produced in this window either, so
-/// nothing can move it up. Three facts are required TOGETHER, and the third is
+/// nothing else can move it down. Only a top-up moves it up (below), and the hold
+/// starts again after each one. Three facts are required TOGETHER, and the third is
 /// measured rather than derived:
 ///
 ///  * the reading holds across [`FORWARDER_PARK_HOLD_POLLS`] spaced polls, so the
 ///    task is taking nothing;
 ///  * at least one frame is still resident, so there was something there for it to
-///    take. One frame is the floor the flood's exit guarantees and not a round
-///    number: it exits with at least four resident, and the task can take at most
-///    three more before the push that cannot fit, since the frame it blocks on has
-///    already left the broadcast (those bytes are freed at the receive). A drained
-///    broadcast is the opposite reading and is refused below;
+///    take. A drained broadcast is the opposite reading: the task is waiting for a
+///    frame, not blocked;
 ///  * the receiver the arm holds reports at least `sink_floor` messages, which is the
 ///    frames that fit in [`FORWARDER_SINK_BYTES`] less one of allowance for the byte
 ///    difference between what the proxy reports and what the sink charges. That count
@@ -1539,6 +1536,13 @@ struct Parked {
 /// snapshot. That is not this signal's to catch and it does not escape: the pressure
 /// phases after it need the same counter to advance, and report it when it does not.
 ///
+/// The flood does not always leave enough frames for that. Its estimate reads the
+/// proxy's counts up to a few frames late, so on a loaded runner it can stop with
+/// room for all four resident frames. When the broadcast empties, `feed` sends one
+/// more frame. Nothing drains the sink, so each frame brings the push that cannot
+/// fit one closer, and the frame after it stays resident. A sink that never blocks
+/// takes every top-up and still fails at the deadline.
+///
 /// A FALL is not required before the hold, and that is not a weakening. When the
 /// task keeps pace with the producer it parks several frames BEFORE the flood's own
 /// stop condition is met (the frames that then pile up resident are what takes the
@@ -1549,6 +1553,7 @@ fn wait_until_the_forwarder_is_parked(
     handle: &re_grpc_server::MessageProxyHandle,
     rx: &re_log_channel::LogReceiver,
     flood: &Flood,
+    feed: impl Fn(usize),
 ) -> Parked {
     let start = Instant::now();
     // The LEAST count the sink may report: the frames that fit, from the two constants
@@ -1564,6 +1569,7 @@ fn wait_until_the_forwarder_is_parked(
         sink_floor,
         polls: 1,
         changes: 0,
+        topped_up: 0,
         elapsed: Duration::ZERO,
     };
     let mut held = 1usize;
@@ -1590,12 +1596,10 @@ fn wait_until_the_forwarder_is_parked(
             } else if !a_frame_is_resident {
                 format!(
                     "the reading held at {} bytes, under the {} one frame takes: the broadcast \
-                     EMPTIED. The task took every frame the flood left resident, so its sink \
-                     had more room than those frames and a blocked push is not what stopped \
-                     it. One frame is the floor because the flood exits with at least four \
-                     resident and the task can take at most three more before its push cannot \
-                     fit",
-                    parked.settled_at, flood.frame_bytes
+                     EMPTIED. The task took every frame the flood left resident and the {} \
+                     fed after it, so its sink had more room than those frames and a blocked \
+                     push is not what stopped it",
+                    parked.settled_at, flood.frame_bytes, parked.topped_up
                 )
             } else {
                 format!(
@@ -1611,6 +1615,11 @@ fn wait_until_the_forwarder_is_parked(
                 "precondition: the forwarding task must have PARKED before a viewer connects, \
                  and after {FORWARDER_PARK_DEADLINE:?} it had not: {why}. {parked:?}"
             );
+        }
+        if FORWARDER_PARK_HOLD_POLLS <= held && !a_frame_is_resident {
+            feed(flood.frames + parked.topped_up);
+            parked.topped_up += 1;
+            held = 0;
         }
         std::thread::sleep(FORWARDER_PARK_POLL);
         let next = usage(handle, Duration::from_secs(5)).broadcast;
@@ -1628,12 +1637,13 @@ fn wait_until_the_forwarder_is_parked(
     println!(
         "forwarder park: the live queue held {} bytes across {FORWARDER_PARK_HOLD_POLLS} readings \
          {FORWARDER_PARK_POLL:?} apart, with {} message(s) in the sink against its floor of {} \
-         ({} readings, {} changes, {} bytes when the flood returned) in {:?}",
+         ({} readings, {} changes, {} topped up, {} bytes when the flood returned) in {:?}",
         parked.settled_at,
         parked.sink_frames,
         parked.sink_floor,
         parked.polls,
         parked.changes,
+        parked.topped_up,
         parked.at_flood_exit,
         parked.elapsed
     );
@@ -1787,7 +1797,11 @@ fn a_plot_sample_survives_a_queue_full_of_camera_frames() {
         // ordering this arm cannot measure through. The signal reads the park off the
         // broadcast going still while that task is the queue's only receiver, and the
         // frame count off the receiver the arm is holding undrained.
-        wait_until_the_forwarder_is_parked(&handle, &rx, &flood);
+        wait_until_the_forwarder_is_parked(&handle, &rx, &flood, |seq| {
+            let entity = "cam/video/rendition";
+            prod.send_blocking(image_frame(&store, entity, seq as i64, &rgb, w, h));
+            let _ = prod.flush_blocking(Duration::from_secs(20));
+        });
 
         // The viewer joins NOW — after the backlog, before the sample — and is
         // drained CONTINUOUSLY by its own thread, which is both what a real
@@ -3127,7 +3141,11 @@ fn measure_plot_sample_delivery_under_pressure() {
         // with the worker already parked. Without it a figure here could come from a
         // run whose park landed mid-delivery, and the wall the arm is set against
         // would be the wall of a different apparatus.
-        wait_until_the_forwarder_is_parked(&handle, &rx, &flood);
+        wait_until_the_forwarder_is_parked(&handle, &rx, &flood, |seq| {
+            let entity = "cam/video/rendition";
+            prod.send_blocking(image_frame(&store, entity, seq as i64, &rgb, w, h));
+            let _ = prod.flush_blocking(Duration::from_secs(20));
+        });
 
         // An ORDERED log of every entity path the viewer received, so a round can
         // ask "what had arrived by then", not merely "did ours".
