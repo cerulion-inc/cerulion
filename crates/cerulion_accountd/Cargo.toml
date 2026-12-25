@@ -63,7 +63,7 @@ base64 = "0.22"
 sha2 = "0.11"
 # JWT verification for Supabase Auth. The aws-lc-rs backend (and its CMake/C
 # build dependency via aws-lc-sys) is deliberate: rust_crypto pulls the rsa
-# crate, which cargo-deny rejects for RUSTSEC-2023-0071 with no fixed release.
+# crate, which cargo-deny rejects for RUSTSEC-2023-0071 before rsa 0.10.
 # accountd is outside default-members, so plain cargo builds stay C-toolchain-free.
 jsonwebtoken = { version = "12", default-features = false, features = ["aws_lc_rs"] }
 # Random device seeds, session/refresh tokens, device/user codes, account ids.
