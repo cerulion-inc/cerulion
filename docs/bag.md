@@ -671,6 +671,32 @@ summary still reports slipped frames; those are the structural case above.
 The player retains no late-joiner history. A viewer that attaches mid-run sees
 what is published *after* it attaches; `--loop` gives it the next pass.
 
+### Rejected frames and exit status
+
+When `cerulion bag play` finishes with 0 frames published across all selected
+topics and at least one frame rejected, it prints the summary table, prints an
+error naming each topic with rejected frames and why, and exits **1**. For a
+channel whose recorded schema hash is 0, the error
+says the channel records schema hash 0, so no type was recorded for it, and the
+frames failed wire validation against hash 0. Hash 0 does not say how it arose:
+the bag may have been opened before the topic sent anything, or the publisher
+may stamp hash 0 itself; for other rejections, it says the frames failed wire validation against
+the channel's recorded schema hash. Frames that cannot be decoded as Cerulion wire
+frames (too short for the header, an unparseable header, or `total_size`
+different from the frame length) are reported as decode failures instead,
+because their schema hash was never compared. One exception: on a channel
+rewritten from an earlier schema hash, a frame whose header hash differs from
+the recorded hash is refused before its size is checked, so it is reported as a
+schema mismatch even if it is malformed. A topic with both schema hash
+mismatches and undecodable frames lists each cause with its own frame count.
+A mix of a fully rejected topic and empty
+(0-frame) topics with nothing published still exits 1.
+
+When at least one frame is published (partial rejection), `cerulion bag play`
+keeps exit **0** and prints a `warning:` line in the summary naming any topic
+where 0 frames were played and at least one was rejected, with the same reason.
+`--topics` scopes the check to the selected topics.
+
 ### A non-finalized bag is refused
 
 Playback needs the summary footer a clean recorder shutdown writes. A bag from a
@@ -1809,7 +1835,7 @@ Two consequences worth stating plainly:
 
 ### What `bag info` / the `bag play` banner report
 
-Each channel resolves to exactly one of SEVEN readings (six markers plus the
+Each channel resolves to exactly one of EIGHT readings (seven markers plus the
 unmarked case), and they are kept apart because they mean different things and
 carry different remedies:
 
@@ -1820,6 +1846,7 @@ carry different remedies:
 | `[defined by the bag, but the viewer cannot use that form]` | The definition is workspace-YAML. `topic echo` / `bag info` read it; `cerulion-vizd` parses only ROS `.msg` (the YAML parser lives in the CLI engine, which the daemon must not depend on) | decodes, does not render: express the type as a `.msg` and re-record |
 | `[defined by the bag under a BUILT-IN name — the viewer refuses it]` | The bag carries a definition under a name that is ALSO a built-in; the viewer refuses to guess which one is meant | no: rename the type, or re-record against the built-in |
 | `[named, but this build cannot decode it]` | The bag says what the type is and carries no text, and this build's copy hashes differently, a corpus skew | no |
+| `[no schema recorded (placeholder hash 0)]` | The channel descriptor carries schema hash 0, so no type was recorded for it: either the bag was opened before the topic sent anything, or the publisher stamps hash 0 itself. `cerulion bag play` rejects frames whose wire hash differs from 0 and plays frames that carry hash 0 | only if its frames were rejected: record again with a longer `cerulion bag record --schema-wait-ms` (default 2000), or start the recording while the topic is publishing |
 | `[hash resolves to nothing here]` | Nothing local knows it and the bag says nothing about it | no: re-record so the bag carries the definitions, or point `DDS_BRIDGE_CONFIG` at a `msg_dirs` |
 | `[no Cerulion descriptor — unplayable]` | The channel carries no Cerulion descriptor at all, so there is no hash to resolve and the route is refused outright. Deliberately NOT folded in with the row above: that row's remedy is about resolving a hash, and cannot help a channel that has none | no: the channel was not recorded through Cerulion |
 
