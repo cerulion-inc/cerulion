@@ -6574,6 +6574,31 @@ fn promoted_served_closure(
     (docs, hashes)
 }
 
+/// Merge a later catalog into the resolved one without replacing a definition
+/// an earlier channel was already recorded against. Two peers can serve
+/// different versions of one qualified name: the later document would win by
+/// name while both hash bindings stay, so the earlier channel would lose the
+/// definition matching its frames. A document whose qualified name is already
+/// defined with different text or encoding is dropped from `extra`, and its
+/// name is returned so the caller can recheck the channels that use it.
+fn merge_catalog_keeping_earlier_definitions(
+    resolved: &mut cerulion_bag::BagSchemaCatalog,
+    mut extra: cerulion_bag::BagSchemaCatalog,
+) -> (bool, Vec<String>) {
+    let mut conflicts: Vec<String> = Vec::new();
+    extra.docs.retain(
+        |d| match resolved.docs.iter().find(|e| e.qualified == d.qualified) {
+            Some(e) if e.text != d.text || e.encoding != d.encoding => {
+                conflicts.push(d.qualified.clone());
+                false
+            }
+            _ => true,
+        },
+    );
+    let changed = resolved.merge(extra);
+    (changed, conflicts)
+}
+
 /// Fold the `--schema-catalog` closure for `used` together with the docs a
 /// verified demand promoted.
 ///
@@ -15049,10 +15074,19 @@ impl Recorder {
         if !extra.is_empty() {
             // The writer may still hold the preceding catalog Arc for an earlier file.
             let mut merged = (*self.resolved_catalog).clone();
-            if merged.merge(extra) {
+            let (changed, conflicts) =
+                merge_catalog_keeping_earlier_definitions(&mut merged, extra);
+            if changed {
                 let arc = Arc::new(merged);
                 self.resolved_catalog = arc.clone();
                 self.pending_catalog = Some(arc);
+            }
+            if !conflicts.is_empty() {
+                tracing::warn!(
+                    types = ?conflicts,
+                    "bagd kept the earlier definition of these types: a later channel definition of the same qualified name differs, and one catalog cannot carry both"
+                );
+                self.recheck_definition_reachable();
             }
         }
         self.pending_channels
@@ -15763,6 +15797,43 @@ impl Recorder {
     /// budget and chunk-size flush triggers both use this definition.
     fn tap_flushable(tap: &TapState) -> bool {
         tap.registered || tap.learned.is_some()
+    }
+
+    /// Recompute `definition_reachable` for every named channel against the
+    /// catalog that will actually be written, after a conflicting later
+    /// definition was refused. A channel whose name no longer resolves to a
+    /// definition matching its wire hash stops claiming it is replayable.
+    fn recheck_definition_reachable(&mut self) {
+        let corpus = schema_resolve::corpus_from_bag_closure(&self.resolved_catalog.docs);
+        let builtins = schema_resolve::builtin_qualified_names();
+        for tap in &self.taps {
+            let Some(schema) = tap.learned.as_ref() else {
+                continue;
+            };
+            let Some(desc) = self.schema_descriptors.get_mut(&tap.topic) else {
+                continue;
+            };
+            if !desc.named || schema.schema_hash == 0 {
+                continue;
+            }
+            let name = if schema.schema_name != ATTACH_MODE_SCHEMA_NAME {
+                schema.schema_name.clone()
+            } else if let Some(n) = self.resolved_catalog.name_for_hash(schema.schema_hash) {
+                n.to_string()
+            } else {
+                continue;
+            };
+            desc.definition_reachable = match corpus.identity_of(&name) {
+                Some((h, _)) => h == schema.schema_hash,
+                None => {
+                    builtins.contains(&name)
+                        || self.resolved_catalog.docs.iter().any(|d| {
+                            d.qualified == name
+                                && matches!(d.encoding, cerulion_core::SchemaEncoding::Yaml)
+                        })
+                }
+            };
+        }
     }
 
     /// Staged payload bytes a flush can take (the chunk-size flush
@@ -32451,6 +32522,129 @@ mod deferred_size_due_spin_tests {
         assert_eq!(
             retry_passes, 0,
             "no 200 us backpressure retries while nothing can flush"
+        );
+    }
+}
+
+#[cfg(test)]
+mod deferred_catalog_conflict_tests {
+    use super::*;
+    use cerulion_core::{SchemaDoc, SchemaEncoding, SchemaHashName};
+
+    fn doc(text: &str) -> SchemaDoc {
+        SchemaDoc {
+            qualified: "acme/Sensor".into(),
+            encoding: SchemaEncoding::Msg,
+            text: text.into(),
+            deps: vec![],
+        }
+    }
+
+    fn hash_of(d: &SchemaDoc) -> u64 {
+        schema_resolve::corpus_from_bag_closure(std::slice::from_ref(d))
+            .identity_of("acme/Sensor")
+            .expect("doc parses")
+            .0
+    }
+
+    fn answers(d: &SchemaDoc, topics: &[&str]) -> schema_resolve::ResolverAnswers {
+        let mut a = schema_resolve::ResolverAnswers {
+            corpus: schema_resolve::corpus_from_bag_closure(std::slice::from_ref(d)),
+            ..Default::default()
+        };
+        a.served_docs.insert(d.qualified.clone(), d.clone());
+        for t in topics {
+            a.candidates.insert(
+                t.to_string(),
+                schema_resolve::DemandCandidate {
+                    schema_name: "acme/Sensor".into(),
+                    source: schema_resolve::SchemaSource::Demanded {
+                        robot: "peer".into(),
+                    },
+                },
+            );
+        }
+        a
+    }
+
+    fn attach(topic: &str, hash: u64) -> TopicSchema {
+        TopicSchema {
+            topic: topic.into(),
+            schema_name: ATTACH_MODE_SCHEMA_NAME.into(),
+            schema_hash: hash,
+            wire_fixed_size: 0,
+        }
+    }
+
+    /// Two peers serve different versions of one qualified type. The earlier
+    /// topic is named from version A at bag creation; a deferred topic is named
+    /// from version B later. The catalog written for the late topic must not
+    /// replace version A while the earlier channel still claims its definition
+    /// is reachable.
+    #[test]
+    fn later_definition_of_same_name_does_not_replace_earlier_channels_definition() {
+        let a = doc("int32 x\n");
+        let b = doc("int32 x\nfloat64 y\n");
+        let (ha, hb) = (hash_of(&a), hash_of(&b));
+        assert_ne!(ha, hb);
+
+        let mut sources = BTreeMap::new();
+        let mut descriptors = BTreeMap::new();
+        let mut early = vec![attach("/conflict/early", ha)];
+        let first = resolve_recording_schemas(
+            None,
+            &answers(&a, &["/conflict/early"]),
+            &mut early,
+            &mut sources,
+            &mut descriptors,
+        );
+        assert_eq!(
+            early[0].schema_name, "acme/Sensor",
+            "early topic named from version A"
+        );
+        let mut resolved = first.clone();
+
+        let mut late = vec![attach("/conflict/late", hb)];
+        let extra = resolve_recording_schemas(
+            None,
+            &answers(&b, &["/conflict/late"]),
+            &mut late,
+            &mut sources,
+            &mut descriptors,
+        );
+        eprintln!(
+            "CONFLICT late_name={} late_extra_docs={}",
+            late[0].schema_name,
+            extra.docs.len()
+        );
+        if !extra.is_empty() {
+            merge_catalog_keeping_earlier_definitions(&mut resolved, extra);
+        }
+        let shipped = resolved
+            .docs
+            .iter()
+            .find(|d| d.qualified == "acme/Sensor")
+            .cloned();
+        let early_ok = shipped.as_ref().is_some_and(|d| {
+            schema_resolve::corpus_from_bag_closure(std::slice::from_ref(d))
+                .identity_of("acme/Sensor")
+                .is_some_and(|(h, _)| h == ha)
+        });
+        let early_claims = descriptors
+            .get("/conflict/early")
+            .is_some_and(|d| d.definition_reachable);
+        eprintln!(
+            "CONFLICT shipped_text={:?} early_definition_matches={early_ok} early_definition_reachable={early_claims} bindings={:?}",
+            shipped.as_ref().map(|d| d.text.clone()),
+            resolved
+                .hashes
+                .iter()
+                .map(|h: &SchemaHashName| (h.schema_hash, h.qualified.clone()))
+                .collect::<Vec<_>>()
+        );
+        assert!(
+            early_ok || !early_claims,
+            "earlier channel's definition was replaced while it still reports definition_reachable"
         );
     }
 }
