@@ -35,9 +35,21 @@ use serial_test::serial;
 
 const GATE_FIXTURE: &str = "test_node_macro_gate_cdylib";
 
-/// How long instance B's tick may take while A holds its own tick open.
-/// B's tick does no waiting, so anything near this bound is a block.
-const B_TICK_BOUND: Duration = Duration::from_secs(2);
+/// How long instance B's ticks may take while A holds its own tick open.
+/// B's tick does no waiting and returns at once; the bound only ends a block.
+/// A shared lock holds B until A is released, which happens only after this
+/// bound, so a block cannot slip through however long the bound is, and a
+/// stalled machine cannot use it up.
+const B_TICK_BOUND: Duration = Duration::from_secs(10);
+
+/// What the fastest of B's [`B_TICKS`] ticks may take. A tick that waits is slow
+/// every time; a stalled machine slows one of them.
+const B_FAST_TICK_BOUND: Duration = Duration::from_millis(500);
+const B_TICKS: usize = 3;
+
+/// How long to wait for a published frame to be readable. The reads return as
+/// soon as the frame is there; the bound only ends a frame that never comes.
+const FRAME_BOUND: Duration = Duration::from_secs(30);
 
 fn wire(tt: &TestTransport, tag: &str) -> (NodeContext, CerulionSubscriber) {
     let topic = format!("test/cdylib_instance_lock/{tag}/cmd");
@@ -101,16 +113,18 @@ fn a_held_tick_of_one_instance_does_not_hold_another_instance_of_the_same_librar
          so this run proves nothing"
     );
 
-    // B's tick on another thread, with a bound.
+    // B's ticks on another thread, with a bound.
     let (b_done_tx, b_done_rx) = mpsc::channel();
     let b_thread = std::thread::spawn(move || {
-        b.tick().expect("tick b");
-        b_done_tx.send(()).expect("report b");
+        let ticks = [(); B_TICKS].map(|()| {
+            let started = Instant::now();
+            b.tick().expect("tick b");
+            started.elapsed()
+        });
+        b_done_tx.send(ticks).expect("report b");
         b
     });
-    let started = Instant::now();
-    let b_finished = b_done_rx.recv_timeout(B_TICK_BOUND).is_ok();
-    let b_elapsed = started.elapsed();
+    let b_ticks = b_done_rx.recv_timeout(B_TICK_BOUND);
     let a_still_held = a_done_rx.try_recv().is_err();
 
     // Release A whatever happened, so neither thread outlives the test.
@@ -118,23 +132,24 @@ fn a_held_tick_of_one_instance_does_not_hold_another_instance_of_the_same_librar
     let mut a = a_thread.join().expect("join a");
     let mut b = b_thread.join().expect("join b");
 
-    assert!(
-        b_finished,
-        "instance B's tick did not finish within {B_TICK_BOUND:?} while instance A of the same \
-         library was inside its tick: the two instances share one lock across the tick"
-    );
+    let b_ticks = b_ticks.unwrap_or_else(|_| {
+        panic!(
+            "instance B's ticks did not finish within {B_TICK_BOUND:?} while instance A of the \
+             same library was inside its tick: the two instances share one lock across the tick"
+        )
+    });
     assert!(
         a_still_held,
         "instance A finished before B was measured, so B's tick was not concurrent with A's"
     );
     assert!(
-        b_elapsed < Duration::from_millis(500),
-        "instance B's tick took {b_elapsed:?}; it does no waiting of its own"
+        b_ticks.iter().min() < Some(&B_FAST_TICK_BOUND),
+        "every one of instance B's ticks was slow, {b_ticks:?}; it does no waiting of its own"
     );
 
     // Both instances published their own value: B's frame exists before A's
     // release, A's after it.
-    let deadline = Instant::now() + Duration::from_secs(2);
+    let deadline = Instant::now() + FRAME_BOUND;
     let (mut got_a, mut got_b) = (None, None);
     while (got_a.is_none() || got_b.is_none()) && Instant::now() < deadline {
         got_a = got_a.or_else(|| read_x(&mut sub_a));
@@ -160,7 +175,7 @@ fn a_shut_down_handle_is_not_found_and_its_twin_keeps_ticking() {
         "a tick on a shut-down instance must be refused, not run"
     );
     b.tick().expect("tick b after its twin's shutdown");
-    let deadline = Instant::now() + Duration::from_secs(2);
+    let deadline = Instant::now() + FRAME_BOUND;
     let mut got = None;
     while got.is_none() && Instant::now() < deadline {
         got = read_x(&mut sub_b);

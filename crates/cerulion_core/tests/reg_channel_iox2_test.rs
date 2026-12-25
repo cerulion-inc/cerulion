@@ -1261,11 +1261,11 @@ fn a_dead_pump_thread_reads_inactive_and_stays_down() {
 
 /// Retry pin: ONE forced `HangsInCreation` on the first open attempt
 /// (the node-name-keyed injection seam — the real collision window needs a
-/// peer stalled past iceoryx2's 500 ms creation wait, which no in-process
-/// test can stage deterministically; the seam substitutes only the ORIGIN of
-/// the genuine error value, and the classification/retry/heal code runs
-/// unchanged) heals on the bounded re-attempt: the registration succeeds,
-/// the channel is fully live, and records flow e2e.
+/// peer stalled past iceoryx2's `global.creation_timeout` (1 s default), which
+/// no in-process test can stage deterministically; the seam substitutes only
+/// the ORIGIN of the genuine error value, and the classification/retry/heal
+/// code runs unchanged) heals on the bounded re-attempt: the registration
+/// succeeds, the channel is fully live, and records flow e2e.
 ///
 /// Removing the retry (surfacing the collision on the first
 /// attempt) makes the register call error instead of healing.
@@ -1317,10 +1317,13 @@ fn a_transient_creation_collision_is_retried_and_heals() {
 
 /// Exhaustion pin: forcing MORE collisions than the bound surfaces
 /// the classified hard error — naming the service, BOTH boot roles (the
-/// gateway's READER, a worker's WRITER), the exhausted bound, the diagnosis
-/// (a peer died mid-creation) and the stale-artifact remedy — after exactly
-/// `CONTROL_OPEN_ATTEMPTS` attempts, and the failure is NOT sticky: once the
-/// environment heals, the next register lazily re-attempts and succeeds.
+/// gateway's READER, a worker's WRITER), the exhausted bound,
+/// `global.creation_timeout` (1 s default, configurable), the possible causes
+/// (slow/descheduled creator, dead creator, custom timeout), and the
+/// check-before-cleanup guidance (`cerulion clean` only once no creator
+/// process remains) - after exactly `CONTROL_OPEN_ATTEMPTS` attempts, and the
+/// failure is NOT sticky: once the environment heals, the next register lazily
+/// re-attempts and succeeds.
 #[test]
 fn an_exhausted_creation_collision_is_a_loud_actionable_error_and_not_sticky() {
     let root = cerulion_core::testing::iceoryx_test_config();
@@ -1350,12 +1353,23 @@ fn an_exhausted_creation_collision_is_a_loud_actionable_error_and_not_sticky() {
         "WRITER",
         "gateway",
         "worker",
-        "DIED mid-creation",
+        "global.creation_timeout",
+        "1 s default",
+        "configurable",
+        "did not finalize",
+        "still running",
+        "cerulion clean",
         "stale iceoryx2 shared-memory artifacts",
     ] {
         assert!(
             msg.contains(needle),
             "the exhaustion error must carry '{needle}' — got: {msg}"
+        );
+    }
+    for forbidden in ["500 ms", "DIED mid-creation"] {
+        assert!(
+            !msg.contains(forbidden),
+            "the exhaustion error must not carry '{forbidden}', got: {msg}"
         );
     }
     assert_eq!(
@@ -1386,8 +1400,9 @@ fn an_exhausted_creation_collision_is_a_loud_actionable_error_and_not_sticky() {
 /// the keepalive is how the pre-existing race pin DODGES this window; here
 /// the window is the subject. Scope: the deterministic coverage of
 /// the `HangsInCreation` classification + retry is the seam-driven pair
-/// above (the true collision needs a creator stalled past iceoryx2's 500 ms
-/// creation window, which a healthy in-process peer never is); this arm pins
+/// above (the true collision needs a creator stalled past iceoryx2's
+/// `global.creation_timeout` (1 s default), which a healthy in-process peer
+/// never is); this arm pins
 /// that concurrent cold-boot first creations ALL SUCCEED through the
 /// production open path — iceoryx2's internal AlreadyExists/IsBeingCreated
 /// retry composed with our bounded collision retry — round after round.

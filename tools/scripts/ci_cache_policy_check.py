@@ -5,13 +5,13 @@
     python3 tools/scripts/ci_cache_policy_check.py .github/workflows/ci.yml ...
     python3 tools/scripts/ci_cache_policy_check.py --self-test
 
-WHY THIS EXISTS. The repository's GitHub Actions cache store has a 10 GB free
-allowance, and above it saves are refused while the account carries a failed
-payment. The workflows now gate every `actions/cache/save` step behind a policy
+WHY THIS EXISTS. Large archives and stale generations consume the repository's
+cache capacity. The workflows gate every `actions/cache/save` step behind a policy
 -- a list of namespaces that may save (`CACHE_SAVE_NAMESPACES`, default
 `macOS Linux py-macOS py-Linux macOS-shard1 macOS-shard2`), main-only unless `CACHE_SAVE_ON_PULL_REQUEST` lifts it -- and a
 prune step runs directly before each save of a lockfile-keyed archive so the
-namespace holds exactly the key the job is about to write. Every one of those
+namespace prunes stale keys while allowing a fallback during shared Linux cache
+replacement. Every one of those
 conditions lives in an `if:` expression, which no runner evaluates until the job
 is already running and which nothing else in the tree reads. This file reads
 them.
@@ -586,7 +586,7 @@ PRUNE_TOOLS_STEP_NAME = "Install the cache prune tools (gh, jq)"
 PRUNE_STEP_ID = "cache-prune"
 # What the prune step tells the save step after it. `false` on exactly one path:
 # a default-branch run behind the tip, which deletes nothing and must therefore
-# upload nothing -- two generations of one namespace do not fit the allowance.
+# upload nothing, so it cannot consume capacity needed by the tip.
 PROCEED_CLAUSE = "steps.%s.outputs.proceed == 'true'" % PRUNE_STEP_ID
 # The fork half is load-bearing: a pull request from a fork gets a read-only
 # token, so the prune's delete would fail the job outright.
@@ -614,7 +614,16 @@ STEP_OUTPUT_GUARD_RE = re.compile(
 # conjunct like the others, so it only ever narrows the gate.
 SELECTION_CODE_CLAUSE = "needs.changes.outputs.code == 'true'"
 TOOL_CACHE_PATH_RE = re.compile(r"^(?:~/\.cargo/bin/[A-Za-z0-9_.\-]+|"
-                                r"~/\.cache/cerulion-tool-tarballs)$")
+                                r"~/\.cache/cerulion-tool-tarballs|"
+                                r"~/\.cargo/git/db)$")
+# The tool caches whose key a script derives from the pins, by path. The key of
+# one must be that script's output: a key written by hand would keep its value
+# when a pin moves, and every restore would then hit an archive of the old pins.
+TOOL_CACHE_KEY_SCRIPTS = {
+    "~/.cache/cerulion-tool-tarballs": "tools/scripts/tool_tarball_cache.sh key",
+    "~/.cargo/git/db": "tools/scripts/git_dep_cache.sh key",
+}
+STEP_KEY_OUTPUT_RE = re.compile(r"^\$\{\{\s*steps\.([A-Za-z0-9_\-]+)\.outputs\.key\s*\}\}$")
 EVENT_NE_PULL_REQUEST = "github.event_name != 'pull_request'"
 EVENT_EQ_RE = re.compile(r"^github\.event_name == '([A-Za-z0-9_]+)'$")
 SCOPE_SUFFIX = "-${{ github.ref == 'refs/heads/main' && 'main' || 'pr' }}"
@@ -884,8 +893,7 @@ def _check_closed_conjunction(add, line, what, cond, allowed, ns_clauses):
 # The `proceed` conjunct is what keeps a default-branch run BEHIND THE TIP from
 # uploading. Such a run skips the prune (correctly: only the tip may delete) and
 # would otherwise still save, putting a second generation of its namespace in
-# the store beside the tip's -- 14.90 GB across the two shard namespaces, over
-# the allowance, and the next save refused.
+# the store beside the tip's, consuming capacity without helping the tip.
 #
 # The prune deliberately does NOT carry the namespace gate. When it did, a
 # namespace the policy does not name was never pruned and its stale archives
@@ -1121,12 +1129,17 @@ def check_text(path, text):
                     "job %s prunes but its permissions are %s; expected exactly "
                     "{contents: read, actions: write}" % (job.job_id, _fmt(got)),
                 )
-        elif "actions" in got:
+        # Only the CI classifier needs read access to Actions run and job data.
+        elif "actions" in got and not (
+            os.path.basename(path) == "ci.yml"
+            and job.job_id == "changes"
+            and got == {"contents": "read", "actions": "read"}
+        ):
             add(
                 job.permissions_line,
                 "R4_PERMISSIONS",
-                "job %s has no prune step but takes `actions: %s`; only a pruning job needs it"
-                % (job.job_id, got["actions"]),
+                "job %s has no prune step but takes `actions: %s`; only the CI classifier "
+                "may take `actions: read` without pruning" % (job.job_id, got["actions"]),
             )
 
         for index, step in enumerate(steps):
@@ -1225,15 +1238,19 @@ def _check_tool_cache(add, steps, index, step, key):
     A key with no `hashFiles(...)` has no lockfile generation, so
     `ci_cache_prune.sh` refuses it and there is nothing for the namespace policy
     to name -- gating it into a namespace the default never lists means the tool
-    is never cached and gets reinstalled on every run. Two shapes are allowed to
+    is never cached and gets reinstalled on every run. Three shapes are allowed to
     be keyed that way: a TOOL binary under `~/.cargo/bin/`, a few MB, whose key
-    names the pinned version; and `~/.cache/cerulion-tool-tarballs`, the pinned
+    names the pinned version; `~/.cache/cerulion-tool-tarballs`, the pinned
     release tarballs `tools/scripts/tool_tarball_cache.sh` fills, whose key that
-    script derives from the pins. Each keeps the cache-hit test (do not
+    script derives from the pins; and `~/.cargo/git/db`, the clones
+    `tools/scripts/git_dep_cache.sh` fills, whose key that script derives from
+    the pinned revisions. Each keeps the cache-hit test (do not
     re-upload what was restored) and the merge-queue test (nothing could restore
     it), and carries no namespace gate and no prune step. Any other
     lockhash-free key is a violation: a per-commit key inside a namespace the
-    policy does name would drift generation on generation with no prune.
+    policy does name would drift generation on generation with no prune. The key
+    of the last two is the output of the script that derives it
+    (TOOL_CACHE_KEY_SCRIPTS), run by an earlier step of the job.
     """
     label = step.label()
     path = (step.path or "").strip()
@@ -1243,7 +1260,7 @@ def _check_tool_cache(add, steps, index, step, key):
             "TOOL_CACHE",
             "save step %r has a key with no hashFiles(...) lockfile hash (%r), so no prune can "
             "reclaim its generations; only a tool cache (one `with.path` under "
-            "`~/.cargo/bin/`, or `~/.cache/cerulion-tool-tarballs`) may be keyed that way, "
+            "`~/.cargo/bin/`, `~/.cache/cerulion-tool-tarballs` or `~/.cargo/git/db`) may be keyed that way, "
             "and this one caches %r"
             % (label, key, step.path),
         )
@@ -1256,6 +1273,24 @@ def _check_tool_cache(add, steps, index, step, key):
             "the prune script refuses a key with no lockfile hash"
             % (label, steps[index - 1].label()),
         )
+    script = TOOL_CACHE_KEY_SCRIPTS.get(path)
+    if script is not None:
+        mo = STEP_KEY_OUTPUT_RE.match(key.strip())
+        makers = [s for s in steps[:index] if mo and s.step_id == mo.group(1)]
+        if (
+            len(makers) != 1
+            or norm(makers[0].run) != './%s >> "$GITHUB_OUTPUT"' % script
+            or makers[0].cond is not None
+            or makers[0].node.has("continue-on-error")
+        ):
+            add(
+                step.line,
+                "TOOL_CACHE",
+                "save step %r caches %s under the key %r; the key must be the `key` output of an "
+                "earlier step that runs `./%s >> \"$GITHUB_OUTPUT\"` with no `if:` and no "
+                "`continue-on-error`, or a moved pin keeps the key and a skipped step leaves none"
+                % (label, path, key, script),
+            )
     _check_closed_conjunction(
         add, step.cond_line, "tool-cache save step %r" % label, norm(step.cond),
         TOOL_CACHE_ALLOWED, (),
@@ -1882,6 +1917,30 @@ jobs:
         with:
           path: ~/.cache/cerulion-tool-tarballs
           key: ${{ steps.tool-tarballs-key.outputs.key }}
+
+  git-deps:
+    runs-on: ubuntu-latest
+    steps:
+      - name: Git dependency cache key
+        id: git-deps-key
+        run: ./tools/scripts/git_dep_cache.sh key >> "$GITHUB_OUTPUT"
+      - name: Cache the git dependencies (restore)
+        id: cache-restore-git-deps
+        uses: actions/cache/restore@v4
+        with:
+          path: ~/.cargo/git/db
+          key: ${{ steps.git-deps-key.outputs.key }}
+      - name: Clone the git dependencies
+        if: steps.cache-restore-git-deps.outputs.cache-hit != 'true'
+        run: ./tools/scripts/git_dep_cache.sh fill
+      - name: Cache the git dependencies (save)
+        if: >-
+          steps.cache-restore-git-deps.outputs.cache-hit != 'true'
+          && github.event_name != 'merge_group'
+        uses: actions/cache/save@v4
+        with:
+          path: ~/.cargo/git/db
+          key: ${{ steps.git-deps-key.outputs.key }}
 """.replace("<MAIN>", MAIN_ONLY_CLAUSE).replace(
     "<COLLECT_TARGET>\n",
     "".join("          " + line + "\n" for line in (TIMINGS_COLLECT_RUN % "target").splitlines()),
@@ -2371,6 +2430,45 @@ def _mutants():
              "          path: ~/.cache\n"),
         {"TOOL_CACHE"},
     ))
+    # TOOL_CACHE: a key written by hand, which a moved pin keeps.
+    out.append((
+        "TOOL_CACHE the git dependency cache under a constant key",
+        _mut(clean,
+             "          key: ${{ steps.git-deps-key.outputs.key }}\n",
+             "          key: cargo-git-db-v1\n", total=2, occurrence=2),
+        {"TOOL_CACHE"},
+    ))
+    # TOOL_CACHE: the key output of a step that runs another script.
+    out.append((
+        "TOOL_CACHE the git dependency cache under another script's key",
+        _mut(clean,
+             "        run: ./tools/scripts/git_dep_cache.sh key >> \"$GITHUB_OUTPUT\"\n",
+             "        run: ./tools/scripts/other.sh key >> \"$GITHUB_OUTPUT\"\n"),
+        {"TOOL_CACHE"},
+    ))
+    # TOOL_CACHE: a key step that can be skipped, or fail unseen, leaves no key.
+    for what, line in (
+        ("can be skipped", "        if: false\n"),
+        ("may fail", "        continue-on-error: true\n"),
+    ):
+        out.append((
+            "TOOL_CACHE the git dependency cache's key step %s" % what,
+            _mut(clean,
+                 "        id: git-deps-key\n",
+                 "        id: git-deps-key\n" + line),
+            {"TOOL_CACHE"},
+        ))
+    # TOOL_CACHE: the clones' key over all of ~/.cargo/git, whose checkouts
+    # nothing prunes.
+    out.append((
+        "TOOL_CACHE a lockhash-free key over all of ~/.cargo/git",
+        _mut(clean,
+             "        uses: actions/cache/save@v4\n        with:\n"
+             "          path: ~/.cargo/git/db\n",
+             "        uses: actions/cache/save@v4\n        with:\n"
+             "          path: ~/.cargo/git\n"),
+        {"TOOL_CACHE"},
+    ))
     # TOOL_CACHE: the tarball cache's save without its merge-queue test.
     out.append((
         "TOOL_CACHE the tarball cache saved from the merge queue",
@@ -2436,7 +2534,7 @@ def _mutants():
     out.append((
         "parse error: a YAML anchor",
         _mut(clean, "    runs-on: ubuntu-latest\n", "    runs-on: &ru ubuntu-latest\n",
-             total=8, occurrence=1),
+             total=9, occurrence=1),
         None,
     ))
     # TIMINGS_REPORTS: the reports must leave the target directory before any
@@ -2558,8 +2656,8 @@ def self_test():
         fails.append("clean workflow reported %d violation(s): %s" % (len(problems), problems))
     # Guard against a fixture or reader that silently stopped seeing the steps:
     # every rule below would pass vacuously on an empty step list.
-    if stats != {"saves": 8, "prunes": 6, "policy": 1}:
-        fails.append("clean workflow parsed to %r, expected 8 saves and 6 prunes" % (stats,))
+    if stats != {"saves": 9, "prunes": 6, "policy": 1}:
+        fails.append("clean workflow parsed to %r, expected 9 saves and 6 prunes" % (stats,))
 
     cases += 1
     problems, stats = check_text("mem.yml", RESTORE_ONLY_WORKFLOW)
@@ -2567,6 +2665,24 @@ def self_test():
         fails.append("restore-only workflow reported %d violation(s): %s" % (len(problems), problems))
     if stats != {"saves": 0, "prunes": 0, "policy": 0}:
         fails.append("restore-only workflow parsed to %r, expected no saves and no policy" % (stats,))
+
+    # Read-only Actions access is scoped to the job that proves queue reuse.
+    lookup = (
+        "  changes:\n    runs-on: ubuntu-latest\n    permissions:\n"
+        "      contents: read\n      actions: read\n    steps:\n      - run: true\n"
+    )
+    actions_read = CLEAN_WORKFLOW.replace("jobs:\n", "jobs:\n" + lookup, 1)
+    for filename, text, expected in (
+        ("ci.yml", actions_read, set()),
+        ("other.yml", actions_read, {"R4_PERMISSIONS"}),
+        ("ci.yml", actions_read.replace("  changes:\n", "  lookup:\n", 1), {"R4_PERMISSIONS"}),
+        ("ci.yml", actions_read.replace(lookup, lookup.replace("contents: read", "contents: write")), {"R4_PERMISSIONS"}),
+        ("ci.yml", actions_read.replace(lookup, lookup.replace("actions: read", "actions: write")), {"R4_PERMISSIONS"}),
+    ):
+        cases += 1
+        problems, _ = check_text(filename, text)
+        if _codes(problems) != expected:
+            fails.append("unexpected queue lookup permissions: %r" % (problems,))
 
     for name, text, expected in _mutants():
         cases += 1

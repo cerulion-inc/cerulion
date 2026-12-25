@@ -541,3 +541,132 @@ fn slice_refuses_unupgradable_kept_v1_frame_before_installing_output() {
     let sliced = BagReader::open(&good_out).unwrap();
     assert!(sliced.legacy_wire_header_topics().unwrap().is_empty());
 }
+
+#[test]
+fn slice_preserves_early_and_late_schema_catalog_copies() {
+    use cerulion_core::{SchemaDoc, SchemaEncoding};
+
+    let dir = tempfile::tempdir().unwrap();
+    let input = dir.path().join("multi_cat.mcap");
+    let output = dir.path().join("multi_cat_sliced.mcap");
+
+    let early_hash = 0x1111_2222_3333_4444u64;
+    let late_hash = 0x5555_6666_7777_8888u64;
+    let topics = vec![
+        TopicSchema {
+            topic: "/early".into(),
+            schema_name: "acme/Early".into(),
+            schema_hash: early_hash,
+            wire_fixed_size: 64,
+        },
+        TopicSchema {
+            topic: "/late".into(),
+            schema_name: "acme/Late".into(),
+            schema_hash: late_hash,
+            wire_fixed_size: 64,
+        },
+    ];
+    let mut w = BagWriter::create(&input, BagWriterConfig::default(), &topics).unwrap();
+    let early_cat = BagSchemaCatalog::new(
+        vec![SchemaDoc {
+            qualified: "acme/Early".into(),
+            encoding: SchemaEncoding::Msg,
+            text: "uint32 a\n".into(),
+            deps: vec![],
+        }],
+        vec![SchemaHashName {
+            schema_hash: early_hash,
+            qualified: "acme/Early".into(),
+        }],
+    );
+    w.write_schema_catalog(&early_cat).unwrap();
+    let f0 = make_wire_frame(early_hash, 1, 100, 1);
+    w.write_message("/early", 1, 100, 100, &[&f0]).unwrap();
+
+    let late_cat = BagSchemaCatalog::new(
+        vec![
+            SchemaDoc {
+                qualified: "acme/Early".into(),
+                encoding: SchemaEncoding::Msg,
+                text: "uint32 a\n".into(),
+                deps: vec![],
+            },
+            SchemaDoc {
+                qualified: "acme/Late".into(),
+                encoding: SchemaEncoding::Msg,
+                text: "float64 b\n".into(),
+                deps: vec![],
+            },
+        ],
+        vec![
+            SchemaHashName {
+                schema_hash: early_hash,
+                qualified: "acme/Early".into(),
+            },
+            SchemaHashName {
+                schema_hash: late_hash,
+                qualified: "acme/Late".into(),
+            },
+        ],
+    );
+    w.write_schema_catalog(&late_cat).unwrap();
+    let f1 = make_wire_frame(late_hash, 1, 200, 2);
+    w.write_message("/late", 1, 200, 200, &[&f1]).unwrap();
+    w.finalize().unwrap();
+
+    bag_slice(
+        &input,
+        &output,
+        &SliceOptions {
+            t0: Some(100),
+            t1: Some(200),
+            topics: vec![],
+            compression: None,
+        },
+    )
+    .expect("slice succeeds");
+
+    let reader = BagReader::open(&output).unwrap();
+    let catalog_attachments: Vec<_> = reader
+        .attachments()
+        .unwrap()
+        .into_iter()
+        .filter(|a| a.name == cerulion_bag::SCHEMA_DOCS_ATTACHMENT)
+        .collect();
+    assert_eq!(
+        catalog_attachments.len(),
+        2,
+        "sliced bag must retain both __cerulion/schemas.json catalog attachments"
+    );
+    let (source_attachments, _) = BagReader::open(&input)
+        .unwrap()
+        .data_section_attachments_and_metadata()
+        .unwrap();
+    let source_catalogs: Vec<Vec<u8>> = source_attachments
+        .into_iter()
+        .filter(|a| a.name == cerulion_bag::SCHEMA_DOCS_ATTACHMENT)
+        .map(|a| a.data)
+        .collect();
+    let (output_attachments, _) = reader.data_section_attachments_and_metadata().unwrap();
+    let output_catalogs: Vec<Vec<u8>> = output_attachments
+        .into_iter()
+        .filter(|a| a.name == cerulion_bag::SCHEMA_DOCS_ATTACHMENT)
+        .map(|a| a.data)
+        .collect();
+    assert_eq!(source_catalogs.len(), 2, "precondition: two source copies");
+    assert_ne!(
+        source_catalogs[0], source_catalogs[1],
+        "precondition: the early and late copies differ"
+    );
+    assert_eq!(
+        output_catalogs, source_catalogs,
+        "sliced bag must keep both catalog copies byte for byte, in file order"
+    );
+    let cat = reader
+        .schema_catalog()
+        .expect("sliced bag must preserve merged schema catalog");
+    assert_eq!(cat.name_for_hash(early_hash), Some("acme/Early"));
+    assert_eq!(cat.name_for_hash(late_hash), Some("acme/Late"));
+    assert!(cat.docs.iter().any(|d| d.qualified == "acme/Early"));
+    assert!(cat.docs.iter().any(|d| d.qualified == "acme/Late"));
+}
