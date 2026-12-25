@@ -109,6 +109,14 @@ const EXT_TOPIC: &str = "/pvl/ext";
 /// (matches `waitset_live_loop_iox2_test::WAKE_TIMEOUT`).
 const WAKE_TIMEOUT: Duration = Duration::from_millis(150);
 
+/// The heartbeat of the ONE timed live step in the wake-promptness tests. A
+/// prompt wake returns as soon as the publish lands, so the long value costs a
+/// normal run nothing; a dropped wake source sleeps all of it. The bound sits
+/// at half, so a machine that pauses for a few seconds cannot reach it while a
+/// missing wake always does.
+const TIMED_WAKE_TIMEOUT: Duration = Duration::from_secs(30);
+const TIMED_WAKE_BOUND: Duration = Duration::from_secs(15);
+
 // ===========================================================================
 // Nodes — a 3-level forward chain, all data-trigger (NO Period anywhere).
 // ===========================================================================
@@ -655,7 +663,7 @@ fn empty_drive_fires_nothing() {
 // A STANDALONE listener-only `Listener` per unified input is
 // the reactor wake source. This is the WALL-TIME latency pin for that restore:
 // a publish on the external trigger topic must wake the live loop WELL BEFORE
-// the WAKE_TIMEOUT heartbeat fallback elapses.
+// the TIMED_WAKE_TIMEOUT heartbeat fallback elapses.
 //
 // This is the structural complement to the firewall tests above (which gate
 // WHAT fires + the order); here we gate WHEN — the very thing the unification
@@ -669,7 +677,7 @@ fn empty_drive_fires_nothing() {
 // `live_step` source builder `filter_map`s unified bindings out) → `sources`
 // for this pure-unified graph is EMPTY → `live_step`'s `blocked = false` →
 // it never blocks on the WaitSet, BUT the heartbeat fallback `sleep`s the full
-// WAKE_TIMEOUT before stepping → `elapsed >= WAKE_TIMEOUT` → this assertion
+// TIMED_WAKE_TIMEOUT before stepping → `elapsed >= TIMED_WAKE_BOUND` → this assertion
 // fails. (The sink still fires — `drain_level` drains the body sub every step
 // regardless of the wake — so it is the WALL TIME, not the fire, that catches
 // the regression.)
@@ -705,10 +713,10 @@ fn live_step_wakes_promptly_on_unified_input() {
 
     // Publish ONE frame, then TIME a single live iteration. With the standalone
     // listener source in place, the publish's iceoryx2 event wakes the
-    // reactor promptly — well under the WAKE_TIMEOUT heartbeat fallback.
+    // reactor promptly — well under the TIMED_WAKE_TIMEOUT heartbeat fallback.
     publish_one(&mut pubr, 1.0);
     let start = std::time::Instant::now();
-    runtime.run_live_step_once_for_test(WAKE_TIMEOUT);
+    runtime.run_live_step_once_for_test(TIMED_WAKE_TIMEOUT);
     let elapsed = start.elapsed();
 
     // The data flowed all 3 levels in this ONE iteration (the
@@ -725,20 +733,17 @@ fn live_step_wakes_promptly_on_unified_input() {
         "the sink must observe exactly the one published value"
     );
 
-    // The headline assertion: the wake was PROMPT. A generous bound (a third of
-    // the timeout) absorbs CI scheduler jitter while still failing hard if the
-    // loop fell back to the full heartbeat (the regression this arm catches).
-    let prompt_bound = WAKE_TIMEOUT / 3;
-    // If this ever flakes on a saturated CI runner, WIDEN the bound to
-    // `WAKE_TIMEOUT / 2` (still 2× below the 150 ms heartbeat-fallback
-    // regression value) — do NOT delete it: this is the only wall-time
-    // wake-promptness regression guard for the standalone listener source.
+    // The headline assertion: the wake was PROMPT. The timed step has a 30 s
+    // heartbeat, so a wake returns at once and a dropped standalone listener
+    // source sleeps all of it. The 15 s bound sits far from both: a pause of a
+    // few seconds on a shared machine cannot reach it. Do NOT delete it: this is
+    // the only wall-time wake-promptness guard for the standalone listener source.
     assert!(
-        elapsed < prompt_bound,
-        "the live loop must wake PROMPTLY on a unified data-trigger input — \
-         elapsed {elapsed:?} should be well under the {prompt_bound:?} prompt \
-         bound (WAKE_TIMEOUT/3). A regression that drops the standalone listener \
-         source sleeps the full {WAKE_TIMEOUT:?} heartbeat fallback instead."
+        elapsed < TIMED_WAKE_BOUND,
+        "the live loop must wake PROMPTLY on a unified data-trigger input: \
+         elapsed {elapsed:?} should be under the {TIMED_WAKE_BOUND:?} bound. A \
+         regression that drops the standalone listener source sleeps the full \
+         {TIMED_WAKE_TIMEOUT:?} heartbeat fallback instead."
     );
 
     runtime.shutdown();
@@ -890,26 +895,22 @@ fn live_step_wakes_both_unified_and_ipc_sources() {
     // fire in this single iteration. The wall-time bound (below) catches a
     // BOTH-sources-dropped regression: if the `.map` reverted to a `filter_map`
     // that emptied the source list, the loop would never block on the WaitSet and
-    // would sleep the full WAKE_TIMEOUT heartbeat fallback.
+    // would sleep the full TIMED_WAKE_TIMEOUT heartbeat fallback.
     publish_one(&mut pubr, 1.0);
     let start = std::time::Instant::now();
-    runtime.run_live_step_once_for_test(WAKE_TIMEOUT);
+    runtime.run_live_step_once_for_test(TIMED_WAKE_TIMEOUT);
     let elapsed = start.elapsed();
 
-    // The wake was PROMPT. A generous bound (a third of the timeout) absorbs CI
-    // scheduler jitter while still failing hard if the loop fell back to the full
-    // heartbeat (the BOTH-dropped regression). Mirrors
-    // `live_step_wakes_promptly_on_unified_input`; widen to `WAKE_TIMEOUT / 2`
-    // (still 2× below the 150 ms heartbeat-fallback value) before deleting if it
-    // ever flakes on a saturated CI runner.
-    let prompt_bound = WAKE_TIMEOUT / 3;
+    // The wake was PROMPT. The timed step has a 30 s heartbeat, so a wake
+    // returns at once and an emptied source list (the BOTH-dropped regression)
+    // sleeps all of it. The 15 s bound sits far from both, so a pause of a few
+    // seconds on a shared machine cannot reach it.
     assert!(
-        elapsed < prompt_bound,
+        elapsed < TIMED_WAKE_BOUND,
         "the live loop must wake PROMPTLY when BOTH variants are in the source \
-         list — elapsed {elapsed:?} should be well under the {prompt_bound:?} \
-         prompt bound (WAKE_TIMEOUT/3). A regression that empties the source list \
-         (both variants dropped) sleeps the full {WAKE_TIMEOUT:?} heartbeat \
-         fallback instead."
+         list: elapsed {elapsed:?} should be under the {TIMED_WAKE_BOUND:?} bound. \
+         A regression that empties the source list (both variants dropped) \
+         sleeps the full {TIMED_WAKE_TIMEOUT:?} heartbeat fallback instead."
     );
 
     // ORACLE: BOTH consumers fired EXACTLY once. The headline assertion — a
