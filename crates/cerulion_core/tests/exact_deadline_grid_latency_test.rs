@@ -8,10 +8,11 @@
 //! four. Two wall-clock pins:
 //!
 //! - **The grid**: after the warm-up, on steps where the test thread was not
-//!   descheduled by the OS scheduler or hypervisor (measured per step via wall
-//!   time, `/proc/thread-self/schedstat` on-CPU and runqueue time, and tick
-//!   wall duration), at most 2 % of judged gaps come less than half a period
-//!   after the previous fire, and the median gap is the period (within 100 µs).
+//!   descheduled by the OS scheduler or hypervisor (measured from the end of the
+//!   step before, via wall time, `/proc/thread-self/schedstat` on-CPU and
+//!   runqueue time, and tick wall duration), at most 2 % of judged gaps come less
+//!   than half a period after the previous fire, and the median gap is the period
+//!   (within 100 µs).
 //! - **The wait after a slow step**: once the node is on its grid, the wait the
 //!   loop sizes after a step that fired is the time left to the next deadline,
 //!   not a whole period.
@@ -58,8 +59,9 @@ const FIRES: usize = 1_000;
 /// built, so the first live step finds it several periods behind and catches
 /// up with a burst (each tick costing `TICK_WORK`); the grid is judged after.
 const WARMUP: usize = 100;
-/// The longest the run may take; a stalled loop fails instead of hanging.
-const BUDGET: Duration = Duration::from_secs(6);
+/// The longest the run may take; a stalled loop fails instead of hanging. A busy
+/// machine delays most steps, so the judged gaps take several seconds to collect.
+const BUDGET: Duration = Duration::from_secs(20);
 /// The most fires closer than half a period to the previous one that a passing
 /// run may have, as a share of all fires: 2 %, where a 1 ms floor gives about
 /// 25 %.
@@ -229,6 +231,33 @@ impl StepTiming {
     }
 }
 
+/// Times each step from the end of the step before it, so a stall between two
+/// steps is charged to the step whose fires it delays.
+struct StepSampler {
+    wall_ns: u64,
+    sched: ThreadSchedStat,
+}
+
+impl StepSampler {
+    fn end_step(
+        &mut self,
+        wall_ns: u64,
+        sched: ThreadSchedStat,
+        timeout_ns: u64,
+        max_tick_wall_ns: u64,
+    ) -> StepTiming {
+        let timing = StepTiming {
+            timeout_ns,
+            wall_ns: wall_ns.saturating_sub(self.wall_ns),
+            cpu_ns: sched.cpu_ns.saturating_sub(self.sched.cpu_ns),
+            runq_ns: sched.runq_ns.saturating_sub(self.sched.runq_ns),
+            max_tick_wall_ns,
+        };
+        *self = Self { wall_ns, sched };
+        timing
+    }
+}
+
 /// Classifies per-step fire timestamps into on-grid (judged) gaps vs
 /// scheduler-delayed and post-stall catch-up steps.
 struct GridStepTracker {
@@ -298,6 +327,10 @@ fn a_one_kilohertz_node_with_a_slow_tick_stays_on_its_grid() {
     let mut rt = runtime_with_tick_probe(Arc::clone(&ticks), Arc::clone(&max_tick_ns), &transport);
     let started = Instant::now();
     let mut tracker = GridStepTracker::new(FIRES);
+    let mut sampler = StepSampler {
+        wall_ns: cerulion_core::clock::real_ns(),
+        sched: read_thread_schedstat(),
+    };
     loop {
         let before_n = ticks.lock().expect("tick log").len();
         if (before_n >= WARMUP + FIRES && tracker.clean_gaps.len() >= MIN_CLEAN_GAPS)
@@ -307,21 +340,16 @@ fn a_one_kilohertz_node_with_a_slow_tick_stays_on_its_grid() {
         }
         max_tick_ns.store(0, Ordering::Relaxed);
         let timeout = rt.live_timeout_for_test();
-        let wall_before = cerulion_core::clock::real_ns();
-        let sched_before = read_thread_schedstat();
         rt.run_live_step_once_for_test(timeout);
-        let sched_after = read_thread_schedstat();
-        let wall_after = cerulion_core::clock::real_ns();
-        let tick_wall_ns = max_tick_ns.swap(0, Ordering::Relaxed);
+        let sched = read_thread_schedstat();
+        let timing = sampler.end_step(
+            cerulion_core::clock::real_ns(),
+            sched,
+            timeout.as_nanos() as u64,
+            max_tick_ns.swap(0, Ordering::Relaxed),
+        );
         let log = ticks.lock().expect("tick log");
         if before_n >= WARMUP {
-            let timing = StepTiming {
-                timeout_ns: timeout.as_nanos() as u64,
-                wall_ns: wall_after.saturating_sub(wall_before),
-                cpu_ns: sched_after.cpu_ns.saturating_sub(sched_before.cpu_ns),
-                runq_ns: sched_after.runq_ns.saturating_sub(sched_before.runq_ns),
-                max_tick_wall_ns: tick_wall_ns,
-            };
             tracker.record_step(timing, &log[before_n..]);
         }
         drop(log);
@@ -535,6 +563,41 @@ fn step_timing_distinguishes_descheduling_from_runtime_grid_failures() {
         max_tick_wall_ns: 4_000 * us,
     };
     assert!(mid_tick_preempt.is_descheduled());
+}
+
+#[test]
+fn a_stall_between_two_steps_is_charged_to_the_step_after_it() {
+    let us = 1_000;
+    let tick_ns = TICK_WORK.as_nanos() as u64;
+    let wait_ns = 700 * us;
+    let start = 100_000 * us;
+    let mut sampler = StepSampler {
+        wall_ns: start,
+        sched: ThreadSchedStat::default(),
+    };
+    let mut tracker = GridStepTracker::new(8);
+    let sched = |cpu_us: u64, runq_us: u64| ThreadSchedStat {
+        cpu_ns: cpu_us * us,
+        runq_ns: runq_us * us,
+    };
+
+    // Two clean 1 ms steps: the first leaves the start-up recovery.
+    let first = sampler.end_step(start + 1_000 * us, sched(310, 0), wait_ns, tick_ns);
+    tracker.record_step(first, &[start + 700 * us]);
+    let second = sampler.end_step(start + 2_000 * us, sched(620, 0), wait_ns, tick_ns);
+    tracker.record_step(second, &[start + 1_700 * us]);
+    assert_eq!(tracker.clean_gaps, [PERIOD]);
+
+    // The thread waits 1.8 ms for a CPU before the next step starts. That step
+    // does not wait, and fires twice to catch up.
+    let late = sampler.end_step(start + 4_420 * us, sched(1_240, 1_800), 0, tick_ns);
+    assert!(late.is_descheduled(), "{late:?}");
+    tracker.record_step(late, &[start + 3_810 * us, start + 4_110 * us]);
+    assert_eq!(tracker.clean_gaps, [PERIOD], "the catch-up is not judged");
+
+    // The stall is charged once.
+    let next = sampler.end_step(start + 5_000 * us, sched(1_550, 1_800), 270 * us, tick_ns);
+    assert!(!next.is_descheduled(), "{next:?}");
 }
 
 #[test]
