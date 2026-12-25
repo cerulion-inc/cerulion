@@ -2479,7 +2479,7 @@ fn topic_hz_on_run_ingress_keeps_up_at_high_publish_rate() {
 #[serial]
 fn topic_bw_on_run_ingress_stops_and_rejects_daemon_mirror_takeover() {
     use cerulion_cli_engine::topic_cmd::introspect::{
-        arm_bw_before_wait_hook_for_test, topic_bw_with_scope,
+        arm_bw_before_wait_hook_for_test, take_bw_counted_sizes_for_test, topic_bw_with_scope,
     };
     use cerulion_cli_engine::topic_cmd::TopicScope;
     use cerulion_core::transport::network::NetworkConfig;
@@ -2600,6 +2600,10 @@ fn topic_bw_on_run_ingress_stops_and_rejects_daemon_mirror_takeover() {
         output.push_str(&String::from_utf8(bytes).unwrap());
     }
     let initial_lines = output.lines().count();
+    // Drop frames counted before the park. The observer is paused before its
+    // next wait, so anything recorded after this point is a frame it counts
+    // after takeover, including a daemon frame that never reaches a report.
+    let _ = take_bw_counted_sizes_for_test();
 
     gw_mgr.unregister_ingress_topic(&topic).unwrap();
     assert!(!observer_mgr
@@ -2647,6 +2651,16 @@ fn topic_bw_on_run_ingress_stops_and_rejects_daemon_mirror_takeover() {
     assert!(
         extra_lines.is_empty(),
         "topic bw must not count or print a report line after daemon mirror takeover: {extra_lines:?}\nfull output:\n{output}"
+    );
+    let counted_after_takeover = take_bw_counted_sizes_for_test();
+    let daemon_frame_bytes = (daemon_frame.len() - WireHeader::SIZE) as u64;
+    assert!(
+        !counted_after_takeover.contains(&daemon_frame_bytes),
+        "topic bw counted the daemon mirror frame after takeover: counted sizes {counted_after_takeover:?}, daemon frame {daemon_frame_bytes} bytes"
+    );
+    assert!(
+        counted_after_takeover.is_empty(),
+        "topic bw counted frames after daemon mirror takeover: {counted_after_takeover:?}"
     );
     drop(daemon_injector);
 }

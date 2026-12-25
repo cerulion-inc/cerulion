@@ -1342,15 +1342,18 @@ pub(super) fn bw_observed(
                 source_err = Some(err);
                 return;
             }
+            let size_bytes = msg.payload().len() as u64;
             push_bw_frame(
                 &mut ring,
                 window,
                 BwFrame {
                     timestamp_ns: msg.header().timestamp_ns,
-                    size_bytes: msg.payload().len() as u64,
+                    size_bytes,
                     publisher: msg.origin(),
                 },
             );
+            #[cfg(any(test, feature = "test-seams"))]
+            note_bw_frame_counted(size_bytes);
             delivered += 1;
         });
         if let Some(err) = source_err {
@@ -1422,17 +1425,52 @@ fn write_report_line(writer: &mut dyn Write, line: &str) -> CliResult<Output> {
 #[cfg(any(test, feature = "test-seams"))]
 static BW_BEFORE_WAIT_HOOK_ARMED: AtomicBool = AtomicBool::new(false);
 #[cfg(any(test, feature = "test-seams"))]
-static BW_BEFORE_WAIT_HOOK: Mutex<Option<Box<dyn Fn() + Send + Sync>>> = Mutex::new(None);
+static BW_BEFORE_WAIT_HOOK: Mutex<Option<Arc<dyn Fn() + Send + Sync>>> = Mutex::new(None);
+
+/// Frames `topic bw` has pushed into its bandwidth ring, in arrival order.
+/// Recorded only for tests, so a takeover test can see a counted frame even
+/// when the 1 s report interval has not printed yet.
+#[cfg(any(test, feature = "test-seams"))]
+static BW_COUNTED_SIZES: Mutex<Vec<u64>> = Mutex::new(Vec::new());
+
+#[cfg(any(test, feature = "test-seams"))]
+fn lock_bw_hook() -> std::sync::MutexGuard<'static, Option<Arc<dyn Fn() + Send + Sync>>> {
+    BW_BEFORE_WAIT_HOOK
+        .lock()
+        .unwrap_or_else(|poisoned| poisoned.into_inner())
+}
+
+#[cfg(any(test, feature = "test-seams"))]
+fn note_bw_frame_counted(size_bytes: u64) {
+    BW_COUNTED_SIZES
+        .lock()
+        .unwrap_or_else(|poisoned| poisoned.into_inner())
+        .push(size_bytes);
+}
+
+/// Payload sizes of frames `topic bw` has counted into its ring since the
+/// last call, oldest first. Taking the list clears it.
+#[cfg(any(test, feature = "test-seams"))]
+#[doc(hidden)]
+pub fn take_bw_counted_sizes_for_test() -> Vec<u64> {
+    std::mem::take(
+        &mut *BW_COUNTED_SIZES
+            .lock()
+            .unwrap_or_else(|poisoned| poisoned.into_inner()),
+    )
+}
 
 #[cfg(any(test, feature = "test-seams"))]
 fn run_bw_before_wait_hook() {
     if !BW_BEFORE_WAIT_HOOK_ARMED.load(Ordering::Relaxed) {
         return;
     }
-    if let Ok(hook) = BW_BEFORE_WAIT_HOOK.lock() {
-        if let Some(f) = hook.as_ref() {
-            f();
-        }
+    // Clone the callback and drop the mutex before calling it. The takeover
+    // hook blocks inside the callback, and a panic while it is parked must
+    // not leave this mutex held for the guard's Drop.
+    let hook = lock_bw_hook().as_ref().map(Arc::clone);
+    if let Some(f) = hook {
+        f();
     }
 }
 
@@ -1443,7 +1481,7 @@ fn run_bw_before_wait_hook() {
 #[cfg(any(test, feature = "test-seams"))]
 #[doc(hidden)]
 pub fn arm_bw_before_wait_hook_for_test(f: Box<dyn Fn() + Send + Sync>) -> BwBeforeWaitHookGuard {
-    *BW_BEFORE_WAIT_HOOK.lock().expect("bw before-wait hook") = Some(f);
+    *lock_bw_hook() = Some(Arc::from(f));
     BW_BEFORE_WAIT_HOOK_ARMED.store(true, Ordering::Relaxed);
     BwBeforeWaitHookGuard(())
 }
@@ -1458,9 +1496,7 @@ pub struct BwBeforeWaitHookGuard(());
 impl Drop for BwBeforeWaitHookGuard {
     fn drop(&mut self) {
         BW_BEFORE_WAIT_HOOK_ARMED.store(false, Ordering::Relaxed);
-        if let Ok(mut hook) = BW_BEFORE_WAIT_HOOK.lock() {
-            *hook = None;
-        }
+        *lock_bw_hook() = None;
     }
 }
 

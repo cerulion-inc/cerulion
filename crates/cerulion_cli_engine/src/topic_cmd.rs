@@ -507,18 +507,28 @@ impl ScopedSubscriber {
 #[cfg(any(test, feature = "test-seams"))]
 static ECHO_BEFORE_WAIT_HOOK_ARMED: AtomicBool = AtomicBool::new(false);
 #[cfg(any(test, feature = "test-seams"))]
-static ECHO_BEFORE_WAIT_HOOK: std::sync::Mutex<Option<Box<dyn Fn() + Send + Sync>>> =
+static ECHO_BEFORE_WAIT_HOOK: std::sync::Mutex<Option<Arc<dyn Fn() + Send + Sync>>> =
     std::sync::Mutex::new(None);
+
+#[cfg(any(test, feature = "test-seams"))]
+fn lock_echo_before_wait_hook(
+) -> std::sync::MutexGuard<'static, Option<Arc<dyn Fn() + Send + Sync>>> {
+    ECHO_BEFORE_WAIT_HOOK
+        .lock()
+        .unwrap_or_else(|poisoned| poisoned.into_inner())
+}
 
 #[cfg(any(test, feature = "test-seams"))]
 fn run_echo_before_wait_hook() {
     if !ECHO_BEFORE_WAIT_HOOK_ARMED.load(Ordering::Relaxed) {
         return;
     }
-    if let Ok(hook) = ECHO_BEFORE_WAIT_HOOK.lock() {
-        if let Some(f) = hook.as_ref() {
-            f();
-        }
+    // Clone the callback and drop the mutex before calling it. The takeover
+    // hook blocks inside the callback, and a panic while it is parked must
+    // not leave this mutex held for the guard's Drop.
+    let hook = lock_echo_before_wait_hook().as_ref().map(Arc::clone);
+    if let Some(f) = hook {
+        f();
     }
 }
 
@@ -531,7 +541,7 @@ fn run_echo_before_wait_hook() {
 pub fn arm_echo_before_wait_hook_for_test(
     f: Box<dyn Fn() + Send + Sync>,
 ) -> EchoBeforeWaitHookGuard {
-    *ECHO_BEFORE_WAIT_HOOK.lock().expect("echo before-wait hook") = Some(f);
+    *lock_echo_before_wait_hook() = Some(Arc::from(f));
     ECHO_BEFORE_WAIT_HOOK_ARMED.store(true, Ordering::Relaxed);
     EchoBeforeWaitHookGuard(())
 }
@@ -546,9 +556,7 @@ pub struct EchoBeforeWaitHookGuard(());
 impl Drop for EchoBeforeWaitHookGuard {
     fn drop(&mut self) {
         ECHO_BEFORE_WAIT_HOOK_ARMED.store(false, Ordering::Relaxed);
-        if let Ok(mut hook) = ECHO_BEFORE_WAIT_HOOK.lock() {
-            *hook = None;
-        }
+        *lock_echo_before_wait_hook() = None;
     }
 }
 
