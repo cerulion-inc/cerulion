@@ -1158,6 +1158,20 @@ class InMemoryTopicAdapter:
         self.closed = True
 
 
+def _is_sendable_native_bag_writer(writer: Any) -> bool:
+    """Return ``True`` for a native ``cerulion.BagWriter``, which may move across threads.
+
+    The native writer guards its state with a mutex, so a writer created on one
+    thread can record and finalize on another. Other writer objects passed to
+    ``NativeTopicAdapter`` keep the thread-affinity check.
+    """
+    cls = type(writer)
+    return cls.__name__ == "BagWriter" and cls.__module__ in (
+        "cerulion._bag",
+        "cerulion._native",
+    )
+
+
 class NativeTopicAdapter:
     """Topic adapter binding ``So101Bridge`` to ``cerulion.Session`` and optional ``BagWriter``.
 
@@ -1287,6 +1301,7 @@ class NativeTopicAdapter:
             self._bag_writer is not None
             and self._bag_writer_thread_id is not None
             and self._bag_writer_thread_id != current_tid
+            and not _is_sendable_native_bag_writer(self._bag_writer)
         ):
             raise So101Error(
                 f"BagWriter was created on thread {self._bag_writer_thread_id} "
@@ -1983,7 +1998,9 @@ class So101Bridge:
                 "pass an unbound NativeTopicAdapter to start_background()"
             )
         bag_tid = getattr(self._topics, "bag_writer_thread_id", None)
-        if bag_tid is not None:
+        if bag_tid is not None and not _is_sendable_native_bag_writer(
+            getattr(self._topics, "_bag_writer", None)
+        ):
             raise So101Error(
                 f"topic adapter holds a BagWriter created on thread {bag_tid}; "
                 "pass bag_writer_factory to NativeTopicAdapter instead of bag_writer "

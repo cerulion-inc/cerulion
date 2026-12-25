@@ -1192,6 +1192,24 @@ def test_bag_writer_thread_affinity_rejects_precreated_and_supports_factory() ->
     assert len(worker_bags[0].messages) >= 2
 
 
+def test_background_accepts_native_bag_writer_created_on_main_thread(tmp_path: Path) -> None:
+    """A native BagWriter is sendable, so a pre-created one may record on the worker thread."""
+    path = tmp_path / "precreated.mcap"
+    writer = cerulion.create_bag(path)
+    assert type(writer).__module__ == "cerulion._bag"
+    adapter = NativeTopicAdapter(_FakeSession(), bag_writer=writer)
+    assert adapter.bag_writer_thread_id == threading.get_ident()
+    with So101Bridge(MockSo101Bus(), adapter, rate_hz=100.0) as bridge:
+        bridge.start_background()
+        threading.Event().wait(0.3)
+        bridge.stop_background()
+        assert bridge.background_error is None
+    writer.finalize()
+    with cerulion.open_bag(path) as bag:
+        topics = {topic.name for topic in bag.topics()}
+    assert DEFAULT_JOINT_STATES_TOPIC in topics
+
+
 def test_native_topic_adapter_uses_real_cerulion_message_schema_attributes(
     monkeypatch: pytest.MonkeyPatch,
 ) -> None:
