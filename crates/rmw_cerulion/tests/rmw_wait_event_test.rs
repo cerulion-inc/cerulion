@@ -1774,8 +1774,8 @@ fn ping_pong_traffic_keeps_the_block_ladder_on_its_first_rung() {
     }
 }
 
-/// Ladder pin (ii) — an IDLE wait set backs off: over a 250 ms wait on a
-/// silent topic the ladder doubles (`block_backoffs > 0`) and the number
+/// Ladder pin (ii): an IDLE wait set doubles its rung after 50 empty
+/// blocks on a silent topic. In the first 250 ms wait the number
 /// of kernel blocks — `fd_blocks + park_blocks`: on Linux a subscription-
 /// only wait set maps its bell (the consumer-side open creates the page)
 /// and PARKS, elsewhere it blocks on the fd; the ladder bounds both tiers
@@ -1802,8 +1802,9 @@ fn an_idle_wait_set_climbs_the_ladder_and_stops_burning_wakeups() {
         assert!(!subscription.is_null());
         let ws = rmw_create_wait_set(context, 8);
 
+        let wait = Duration::from_millis(250);
         let start = Instant::now();
-        let (ret, ready) = wait_on_sub((*subscription).data, ws, Duration::from_millis(250));
+        let (ret, ready) = wait_on_sub((*subscription).data, ws, wait);
         assert_eq!(ret, ffi::RMW_RET_TIMEOUT);
         assert!(!ready);
         assert!(start.elapsed() >= Duration::from_millis(200));
@@ -1815,10 +1816,6 @@ fn an_idle_wait_set_climbs_the_ladder_and_stops_burning_wakeups() {
             "ladder(ii) idle 250ms: blocks={blocks} block_backoffs={backoffs} \
              timeout_wakes={} (flat 100µs would be ~2500)",
             data.timeout_wakes.load(Ordering::Relaxed)
-        );
-        assert!(
-            backoffs > 0,
-            "an idle wait set must back off (got 0 backoffs)"
         );
         assert!(
             blocks < 500,
@@ -1839,6 +1836,27 @@ fn an_idle_wait_set_climbs_the_ladder_and_stops_burning_wakeups() {
         } else {
             assert_eq!(yields, 0, "no park off Linux ⇒ no yields");
         }
+
+        // A descheduled waiter can return with fewer than 50 empty blocks
+        // in the first window. Keep that window's wake count above, then
+        // exercise the backoff by giving this same idle set 50 empty blocks.
+        const FIRST_BACKOFF_EMPTIES: u64 = 50;
+        for _ in 0..7 {
+            if data.consecutive_empty() >= FIRST_BACKOFF_EMPTIES {
+                break;
+            }
+            let (ret, ready) = wait_on_sub((*subscription).data, ws, wait);
+            assert_eq!(ret, ffi::RMW_RET_TIMEOUT);
+            assert!(!ready);
+        }
+        assert!(
+            data.consecutive_empty() >= FIRST_BACKOFF_EMPTIES,
+            "the idle wait set did not get enough empty blocks to judge its backoff"
+        );
+        assert!(
+            data.block_backoffs.load(Ordering::Relaxed) > 0,
+            "an idle wait set must back off (got 0 backoffs)"
+        );
 
         assert_eq!(rmw_destroy_wait_set(ws), RMW_RET_OK);
         assert_eq!(rmw_destroy_subscription(node, subscription), RMW_RET_OK);
