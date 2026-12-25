@@ -6,12 +6,18 @@ on:
       - 'crates/cerulion_dds/**'
       - 'crates/cerulion_cli_engine/src/ros_cmd.rs'
       - '.github/workflows/dds-humble-interop.yml'
+      - 'tools/ci/rust_stable.txt'
+      - 'tools/ci/read_rust_stable.sh'
+      - '.github/actions/setup-rust/action.yml'
   push:
     branches: [main]
     paths:
       - 'crates/cerulion_dds/**'
       - 'crates/cerulion_cli_engine/src/ros_cmd.rs'
       - '.github/workflows/dds-humble-interop.yml'
+      - 'tools/ci/rust_stable.txt'
+      - 'tools/ci/read_rust_stable.sh'
+      - '.github/actions/setup-rust/action.yml'
   workflow_dispatch:
 
 permissions:
@@ -37,9 +43,7 @@ jobs:
           DEBIAN_FRONTEND=noninteractive apt-get install -y --no-install-recommends ca-certificates build-essential pkg-config ros-${{ matrix.distro }}-demo-nodes-cpp
 
       - name: Install Rust toolchain
-        uses: dtolnay/rust-toolchain@02cb101ec7c40f2c49e1d9714d64511d8e1b74de # master
-        with:
-          toolchain: stable
+        uses: ./.github/actions/setup-rust
 
       - name: Run cerulion_dds live interop against real ROS 2 talker and listener
         shell: bash

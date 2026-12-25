@@ -2,13 +2,13 @@
 //! Dual-width CDR decoder for ros_discovery_info
 //! (rmw_dds_common/msg/ParticipantEntitiesInfo).
 //!
-//! ROS 2 changed rmw_dds_common/msg/Gid from char[24] (Galactic/Humble)
-//! to char[16] (Iron/Jazzy/Kilted/Lyrical). Both widths share the same DDS
+//! ROS 2 changed rmw_dds_common/msg/Gid from `char[24]` (Galactic/Humble)
+//! to `char[16]` (Iron/Jazzy/Kilted/Lyrical). Both widths share the same DDS
 //! topic (ros_discovery_info), type name
 //! (rmw_dds_common::msg::dds_::ParticipantEntitiesInfo_), and field layout:
 //!
 //! - ParticipantEntitiesInfo:
-//!   - Gid gid (char[W], W in {16, 24})
+//!   - Gid gid (`char[W]`, W in {16, 24})
 //!   - NodeEntitiesInfo[] node_entities_info_seq
 //! - NodeEntitiesInfo:
 //!   - string<=256 node_namespace (u32 len incl. NUL + bytes + NUL)

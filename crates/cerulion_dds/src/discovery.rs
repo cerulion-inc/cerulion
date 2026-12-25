@@ -2,7 +2,7 @@
 //! The live SPDP/SEDP discovery backend — a [`DdsDiscovery`] impl over
 //! `ros2-client`/`rustdds`.
 //!
-//! [`LiveDiscovery::discover`] builds a one-per-process [`RawDiscoveryParticipant`],
+//! [`LiveDiscovery::discover`] builds a one-per-process `RawDiscoveryParticipant`,
 //! starts the node spinner, and runs a bounded discovery window on one
 //! `smol::LocalExecutor` (the demos-bridge pump's exact executor shape). The
 //! window harvest has TWO halves (the wire rung):
@@ -309,9 +309,12 @@ where
                     // already queued on ros_discovery_info are still consumed
                     // first, as they were when that stream was polled first.
                     if pei_open {
-                        while let Some(Some(item)) =
-                            futures::FutureExt::now_or_never(pei_stream.next())
-                        {
+                        while !collect_deadline_reached(Instant::now(), deadline) {
+                            let Some(Some(item)) =
+                                futures::FutureExt::now_or_never(pei_stream.next())
+                            else {
+                                break;
+                            };
                             match item {
                                 Ok(pei) => {
                                     if let Some(suppressed) = decode_latch.on_success() {
@@ -720,6 +723,33 @@ mod tests {
         futures::stream::poll_fn(|_| {
             std::task::Poll::Ready(Some(Err("malformed ros_discovery_info".to_string())))
         })
+    }
+
+    /// When the DDS status stream has closed and ros_discovery_info stays
+    /// ready, draining the queued samples must still stop at the deadline.
+    /// The collector runs on its own thread and the test waits at most 5 s, so
+    /// a regression fails instead of hanging the suite.
+    #[test]
+    fn closed_status_stream_with_ready_pei_stream_still_honors_deadline() {
+        let (done_tx, done_rx) = std::sync::mpsc::channel::<std::time::Duration>();
+        std::thread::spawn(move || {
+            let dds_stream = futures::stream::empty::<DomainParticipantStatusEvent>();
+            let started = Instant::now();
+            let deadline = started + Duration::from_millis(300);
+            let _ = smol::block_on(collect_live_streams(
+                dds_stream,
+                always_ready_rejected_peis(),
+                deadline,
+            ));
+            let _ = done_tx.send(started.elapsed());
+        });
+        let elapsed = done_rx
+            .recv_timeout(Duration::from_secs(5))
+            .expect("collector must return at the deadline when the status stream is closed and ros_discovery_info stays ready");
+        assert!(
+            elapsed < Duration::from_secs(3),
+            "collector overran its 300 ms deadline (elapsed {elapsed:?})"
+        );
     }
 
     /// A continuously-ready ros_discovery_info stream must not starve the DDS

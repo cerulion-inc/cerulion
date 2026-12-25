@@ -6708,6 +6708,10 @@ fn migration_report_valid_empty_node_sample_is_not_reported_as_missing_sample() 
         !out.contains("nothing published ros_discovery_info"),
         "a decoded sample was published, got:\n{out}"
     );
+    assert!(
+        !out.contains("Nothing was discovered this window"),
+        "a decoded sample must not be described as nothing discovered, got:\n{out}"
+    );
 }
 
 #[test]
