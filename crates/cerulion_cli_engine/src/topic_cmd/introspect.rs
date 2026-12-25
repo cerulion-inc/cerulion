@@ -525,22 +525,42 @@ pub const TYPED_LISTING_BATCH: usize = 128;
 /// spin a core. A failed wait is retried within the observers' consecutive
 /// error budget; a failure that outlasts the budget, or that ends the wait,
 /// is returned, never read as silence.
+enum FirstSchemaHash {
+    Hash(u64),
+    Silent,
+    SourceStopped(CliError),
+}
+
 fn first_schema_hash(
-    subscriber: &cerulion_core::CerulionSubscriber,
+    subscriber: &super::ScopedSubscriber,
     wait: Duration,
-) -> Result<Option<u64>, cerulion_core::TransportError> {
+) -> Result<FirstSchemaHash, cerulion_core::TransportError> {
     let deadline = Instant::now() + wait;
     let mut hash = None;
+    let mut source_err: Option<CliError> = None;
     let mut idle_churn: u32 = 0;
     let mut consecutive_wait_errors: u32 = 0;
     loop {
+        if let Err(err) = subscriber.check_remote() {
+            return Ok(FirstSchemaHash::SourceStopped(err));
+        }
         let remaining = deadline.saturating_duration_since(Instant::now());
         let started = Instant::now();
         let received = subscriber.wait_for_message(remaining, |msg| {
-            hash.get_or_insert(msg.header().schema_hash);
+            if hash.is_some() || source_err.is_some() {
+                return;
+            }
+            if let Err(err) = subscriber.check_run_ingress_sample(msg.origin()) {
+                source_err = Some(err);
+                return;
+            }
+            hash = Some(msg.header().schema_hash);
         });
-        if hash.is_some() {
-            return Ok(hash);
+        if let Some(err) = source_err {
+            return Ok(FirstSchemaHash::SourceStopped(err));
+        }
+        if let Some(h) = hash {
+            return Ok(FirstSchemaHash::Hash(h));
         }
         let action =
             super::decide_wait_outcome(received.is_ok(), true, &mut consecutive_wait_errors);
@@ -552,7 +572,10 @@ fn first_schema_hash(
             Err(_) => continue,
         };
         if remaining.is_zero() {
-            return Ok(None);
+            if let Err(err) = subscriber.check_run_ingress_now() {
+                return Ok(FirstSchemaHash::SourceStopped(err));
+            }
+            return Ok(FirstSchemaHash::Silent);
         }
         if let Some(pause) =
             super::decide_observer_pacing(delivered, started.elapsed(), remaining, &mut idle_churn)
@@ -578,13 +601,14 @@ enum LocalOpen {
 /// Open `topic` for a typed listing the way `topic info` opens a genuine
 /// local producer (or an active graph run-gateway ingress topic):
 /// - An active run-owned ingress topic (`is_network_mirror && is_run_ingress`)
-///   attaches a read-only subscriber with `ObservationGuard::None` (never
-///   granting a local-producer lease) in both scopes.
+///   attaches a read-only subscriber with `ObservationGuard::RunIngress` (never
+///   granting a local-producer lease) so frames from a replacement daemon
+///   mirror are refused if the run gateway stops during the typing wait.
 /// - A daemon-owned network mirror returns [`LocalOpen::Absent`].
 /// - A genuine local producer takes the local-observation lease first under
 ///   `local_only`, opens the subscriber, and rechecks `!is_network_mirror`.
 fn open_genuine_local(
-    transport: &cerulion_core::TransportManager,
+    transport: &Arc<cerulion_core::TransportManager>,
     topic: &str,
     local_only: bool,
 ) -> LocalOpen {
@@ -595,7 +619,10 @@ fn open_genuine_local(
                     let subscriber = match transport.create_subscriber_open_only(topic) {
                         Ok(subscriber) => super::ScopedSubscriber {
                             subscriber,
-                            _guard: super::ObservationGuard::None,
+                            _guard: super::ObservationGuard::run_ingress(
+                                Arc::clone(transport),
+                                topic,
+                            ),
                         },
                         Err(_) if transport.data_service_missing(topic) => {
                             return LocalOpen::Absent;
@@ -754,7 +781,7 @@ pub fn silent_local_note(silent: &[String]) -> Option<String> {
 /// `listing` in order. Each subscriber drops once its topic is read, so every
 /// listener descriptor of the batch is free before the next batch opens.
 fn type_local_batch(
-    transport: &cerulion_core::TransportManager,
+    transport: &Arc<cerulion_core::TransportManager>,
     batch: &[super::TopicInfo],
     walker: &cerulion_core::codegen::FrameWalker,
     local_only: bool,
@@ -773,12 +800,15 @@ fn type_local_batch(
     for (topic, open) in batch.iter().zip(opened) {
         let read = match open {
             Some(LocalOpen::Opened(s)) => {
-                let read =
-                    first_schema_hash(&s, deadline.saturating_duration_since(Instant::now()));
-                if matches!(read, Ok(None)) {
-                    listing.silent.push(topic.name.clone());
+                match first_schema_hash(&s, deadline.saturating_duration_since(Instant::now())) {
+                    Ok(FirstSchemaHash::Hash(h)) => Ok(Some(h)),
+                    Ok(FirstSchemaHash::Silent) => {
+                        listing.silent.push(topic.name.clone());
+                        Ok(None)
+                    }
+                    Ok(FirstSchemaHash::SourceStopped(_)) => Ok(None),
+                    Err(e) => Err(e),
                 }
-                read
             }
             Some(LocalOpen::Absent) | None => Ok(None),
             Some(LocalOpen::Failed(e)) => Err(e),
@@ -1160,9 +1190,12 @@ pub(super) fn type_observed(
         subscriber.check_remote()?;
         let remaining = deadline.saturating_duration_since(Instant::now());
         match first_schema_hash(&subscriber, remaining.min(super::OBSERVER_HEARTBEAT)) {
-            Ok(Some(hash)) => break hash,
-            Ok(None) if remaining.is_zero() => return Err(silent_topic_error(topic, wait)),
-            Ok(None) => {}
+            Ok(FirstSchemaHash::Hash(hash)) => break hash,
+            Ok(FirstSchemaHash::SourceStopped(err)) => return Err(err),
+            Ok(FirstSchemaHash::Silent) if remaining.is_zero() => {
+                return Err(silent_topic_error(topic, wait))
+            }
+            Ok(FirstSchemaHash::Silent) => {}
             Err(error) => return Err(receive_failed_error(topic, &error)),
         }
     };
@@ -1290,7 +1323,15 @@ pub(super) fn bw_observed(
         let wait = until_report.min(super::OBSERVER_HEARTBEAT);
         let wait_started = Instant::now();
         let mut delivered = 0usize;
+        let mut source_err: Option<CliError> = None;
         let received = subscriber.wait_for_message(wait, |msg| {
+            if source_err.is_some() {
+                return;
+            }
+            if let Err(err) = subscriber.check_run_ingress_sample(msg.origin()) {
+                source_err = Some(err);
+                return;
+            }
             push_bw_frame(
                 &mut ring,
                 window,
@@ -1302,6 +1343,9 @@ pub(super) fn bw_observed(
             );
             delivered += 1;
         });
+        if let Some(err) = source_err {
+            return Err(err);
+        }
         // Count what reached the ring before any error path: a receive can
         // deliver frames and then fail, and those frames are in the window.
         if delivered > 0 {

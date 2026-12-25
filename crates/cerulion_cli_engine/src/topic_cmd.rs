@@ -362,6 +362,14 @@ struct ScopedSubscriber {
     _guard: ObservationGuard,
 }
 
+/// Minimum interval between periodic marker re-checks for a run-ingress
+/// observer when the publisher identity has not changed. Per-sample checks
+/// still re-verify immediately whenever a frame arrives from a different
+/// publisher ID (such as a replacement daemon mirror), so zero replacement
+/// frames can slip through while high-rate `topic hz`/`topic bw` loops avoid
+/// opening the marker service on every sample.
+const RUN_INGRESS_CHECK_INTERVAL: Duration = Duration::from_millis(100);
+
 enum ObservationGuard {
     None,
     LocalLease {
@@ -370,30 +378,79 @@ enum ObservationGuard {
     RunIngress {
         transport: Arc<cerulion_core::TransportManager>,
         topic: String,
+        last_check: std::cell::Cell<std::time::Instant>,
+        verified_origin: std::cell::Cell<Option<u128>>,
     },
     RemoteDemand {
         _demand: Box<DemandGuard>,
     },
 }
 
+impl ObservationGuard {
+    fn run_ingress(
+        transport: Arc<cerulion_core::TransportManager>,
+        topic: impl Into<String>,
+    ) -> Self {
+        Self::RunIngress {
+            transport,
+            topic: topic.into(),
+            last_check: std::cell::Cell::new(std::time::Instant::now()),
+            verified_origin: std::cell::Cell::new(None),
+        }
+    }
+}
+
 impl ScopedSubscriber {
-    fn check_run_ingress(&self) -> CliResult<()> {
-        if let ObservationGuard::RunIngress { transport, topic } = &self._guard {
+    fn check_run_ingress_now(&self) -> CliResult<()> {
+        if let ObservationGuard::RunIngress {
+            transport,
+            topic,
+            last_check,
+            ..
+        } = &self._guard
+        {
             if !transport.is_run_ingress(topic, cerulion_core::transport::TeardownWait::Bounded)? {
                 return Err(CliError::Validation(format!(
                     "run-gateway ingress topic '{topic}' stopped; local observation ended before source change"
                 )));
             }
+            last_check.set(std::time::Instant::now());
         }
         Ok(())
     }
 
-    fn check_remote(&self) -> CliResult<()> {
+    pub(super) fn check_run_ingress_sample(&self, origin: u128) -> CliResult<()> {
+        if let ObservationGuard::RunIngress {
+            verified_origin, ..
+        } = &self._guard
+        {
+            if origin != 0 && verified_origin.get() == Some(origin) {
+                return Ok(());
+            }
+            self.check_run_ingress_now()?;
+            if origin != 0 {
+                verified_origin.set(Some(origin));
+            }
+        }
+        Ok(())
+    }
+
+    fn check_run_ingress_periodic(&self) -> CliResult<()> {
+        if let ObservationGuard::RunIngress { last_check, .. } = &self._guard {
+            if last_check.get().elapsed() < RUN_INGRESS_CHECK_INTERVAL {
+                return Ok(());
+            }
+            self.check_run_ingress_now()?;
+        }
+        Ok(())
+    }
+
+    pub(super) fn check_remote(&self) -> CliResult<()> {
         #[cfg(unix)]
         if let ObservationGuard::RemoteDemand { _demand } = &self._guard {
             _demand.check_remote()?;
         }
-        self.check_run_ingress()?;
+        self.check_run_ingress_periodic()?;
         Ok(())
     }
 }
@@ -593,10 +650,7 @@ fn ensure_topic_available_with_selection(
         // Track the run-ingress marker so the observer stops if the run gateway
         // exits instead of silently reading frames from a replacement daemon
         // mirror on the freed publisher slot.
-        let guard = ObservationGuard::RunIngress {
-            transport: Arc::clone(&transport),
-            topic: topic.to_string(),
-        };
+        let guard = ObservationGuard::run_ingress(Arc::clone(&transport), topic);
         match transport.create_subscriber_open_only(topic) {
             Ok(subscriber) => {
                 let subscriber = ScopedSubscriber {
@@ -5041,7 +5095,7 @@ fn echo_observed(
             if source_err.is_some() {
                 return;
             }
-            if let Err(err) = subscriber.check_run_ingress() {
+            if let Err(err) = subscriber.check_run_ingress_sample(msg.origin()) {
                 source_err = Some(err);
                 return;
             }
@@ -5261,7 +5315,7 @@ pub fn topic_hz_with_selection(
             if source_err.is_some() {
                 return;
             }
-            if let Err(err) = subscriber.check_run_ingress() {
+            if let Err(err) = subscriber.check_run_ingress_sample(msg.origin()) {
                 source_err = Some(err);
                 return;
             }
@@ -5448,7 +5502,7 @@ pub fn topic_info_with_selection(
         if source_err.is_some() {
             return;
         }
-        if let Err(err) = subscriber.check_run_ingress() {
+        if let Err(err) = subscriber.check_run_ingress_sample(msg.origin()) {
             source_err = Some(err);
             return;
         }
