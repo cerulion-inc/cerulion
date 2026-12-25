@@ -1971,6 +1971,7 @@ mod tests {
     }
 
     #[test]
+    #[serial_test::serial]
     fn default_topic_publish_path_aborts_immediately_on_shutdown() {
         let l = lease();
         let shutdown = Arc::new(AtomicBool::new(false));
