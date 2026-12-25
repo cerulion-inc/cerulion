@@ -2600,10 +2600,15 @@ fn topic_bw_on_run_ingress_stops_and_rejects_daemon_mirror_takeover() {
         output.push_str(&String::from_utf8(bytes).unwrap());
     }
     let initial_lines = output.lines().count();
-    // Drop frames counted before the park. The observer is paused before its
-    // next wait, so anything recorded after this point is a frame it counts
-    // after takeover, including a daemon frame that never reaches a report.
-    let _ = take_bw_counted_sizes_for_test();
+    // The recorder must have seen the positive-control run frames. If the
+    // note beside `push_bw_frame` is removed, this fails even when the
+    // post-takeover list would otherwise stay empty.
+    let counted_before_takeover = take_bw_counted_sizes_for_test();
+    let run_frame_bytes = 8 + 1;
+    assert!(
+        counted_before_takeover.contains(&run_frame_bytes),
+        "topic bw must record positive-control run frames before takeover: {counted_before_takeover:?}"
+    );
 
     gw_mgr.unregister_ingress_topic(&topic).unwrap();
     assert!(!observer_mgr
