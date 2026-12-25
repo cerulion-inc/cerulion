@@ -571,7 +571,7 @@ impl OpsServing {
         //    frames its own bytes inside the stream; QuicOpsStream is a raw
         //    byte pipe (wrapped in PreloadedRead when the opening frame was
         //    already read asynchronously).
-        let ops_stream = QuicOpsStream::new(send, recv);
+        let (ops_stream, mut writer_done) = QuicOpsStream::new_with_writer_handle(send, recv);
         let stream: Box<dyn cerud::transport::OpsStream> = if preloaded.is_empty() {
             Box::new(ops_stream)
         } else {
@@ -652,14 +652,24 @@ impl OpsServing {
             hook();
         }
 
-        tokio::select! {
+        let drain_writer = tokio::select! {
             res = &mut join => match res {
-                Ok(Ok(Ok(()))) => tracing::debug!(remote_id = %remote_id, "cerulion_remoted ops: session ended cleanly"),
-                Ok(Ok(Err(e))) => tracing::warn!(remote_id = %remote_id, error = %e, "cerulion_remoted ops: session ended with error"),
+                Ok(Ok(Ok(()))) => {
+                    tracing::debug!(remote_id = %remote_id, "cerulion_remoted ops: session ended cleanly");
+                    true
+                }
+                Ok(Ok(Err(e))) => {
+                    tracing::warn!(remote_id = %remote_id, error = %e, "cerulion_remoted ops: session ended with error");
+                    true
+                }
                 Ok(Err(ReceiptSinkPoisoned)) => {
                     refuse_poisoned_receipt_sink(&remote_id, &connection);
+                    false
                 }
-                Err(join_err) => tracing::error!(remote_id = %remote_id, error = %join_err, "cerulion_remoted ops: session task panicked"),
+                Err(join_err) => {
+                    tracing::error!(remote_id = %remote_id, error = %join_err, "cerulion_remoted ops: session task panicked");
+                    false
+                }
             },
             _ = &mut overall => {
                 tracing::warn!(remote_id = %remote_id, deadline_secs = deadline.as_secs(),
@@ -671,6 +681,26 @@ impl OpsServing {
                 // Now bounded: the blocking read errors on the reset stream and
                 // serve_connection returns, freeing the session's blocking task.
                 let _ = join.await;
+                let _ = writer_done.await;
+                return;
+            }
+        };
+
+        if drain_writer {
+            // Keep the QUIC connection open until the writer drains any final
+            // reply, finishes the send stream, and sees peer acknowledgement
+            // (or connection close), bounded by the session deadline.
+            tokio::select! {
+                _ = &mut writer_done => {}
+                _ = &mut overall => {
+                    tracing::warn!(
+                        remote_id = %remote_id,
+                        deadline_secs = deadline.as_secs(),
+                        "cerulion_remoted ops: writer drain exceeded its deadline; closing the connection"
+                    );
+                    close(&connection);
+                    let _ = writer_done.await;
+                }
             }
         }
     }

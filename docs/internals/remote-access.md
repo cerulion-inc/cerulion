@@ -662,8 +662,12 @@ when its first-to-last frame span `(times - 1) / rate_hz` exceeds 500 ms (exact
 is refused; `times: 1` has span 0). A running remote publish is stopped if
 it runs more than 500 ms plus a 50 ms margin past its first send, or when the
 client's QUIC connection closes or the session deadline fires (the session's
-`ExecutionContext` carries a per-session `cancel` flag; closing only the
-client's write half of the bidi stream does not cancel a healthy call). A
+`ExecutionContext` carries a per-session `cancel` flag, re-checked along with
+the slow-run cutoff under the lease lock; closing only the client's write half
+of the bidi stream does not cancel a healthy call, and `OpsServing` awaits the
+`QuicOpsStream` writer task to drain and observe peer acknowledgement before
+dropping the connection). A disconnect before or at the send gate sends zero
+frames, and a frame already in flight when the disconnect lands may complete. A
 client that stops waiting (Ctrl+C) or a lost link does not stop frames the
 robot has already accepted at once: up to 500 ms of them can still go out,
 and a send already in progress cannot be interrupted. If

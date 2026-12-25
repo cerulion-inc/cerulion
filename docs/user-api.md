@@ -318,7 +318,9 @@ is omitted, so `--times 2` without `--rate` is refused; a single frame
 with `--times 1` is always allowed). Requests over 500 ms are refused with
 exit 2 before anything is published, and a running remote publish stops after
 500 ms from its first send (plus a 50 ms scheduling margin) or when its
-client connection closes. Ctrl+C or a lost link does not stop frames the
+client connection closes. A disconnect before or at the send gate sends zero
+frames, and a frame already in flight when the disconnect lands may complete.
+Ctrl+C or a lost link does not stop frames the
 robot has already accepted at once: up to 500 ms of them can still go out,
 and a send already in progress cannot be interrupted. If the first frame
 would go out more than 100 ms after the robot read the request (including
