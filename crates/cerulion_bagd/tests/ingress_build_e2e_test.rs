@@ -79,8 +79,21 @@ const SETTLED_STALL_OVERRIDE: Duration = Duration::from_millis(300);
 /// A gap longer than the WHOLE `DEFAULT_DISCOVERY_SETTLE_MS` cap (2 s), so an
 /// arm that spans it needs no timing argument for "the settle would have closed
 /// the channel set here" — the settle cannot hold past its own ceiling. Still
-/// well inside the shipped 5 s stall window, which is what the hold must use.
+/// well inside the stall window ([`COLD_BOOT_STALL_WINDOW`]), which is what the hold
+/// must use.
 const OVER_SETTLE_GAP: Duration = Duration::from_millis(2500);
+
+/// The stall window the COLD-BOOT arm runs with. The shipped 5 s leaves 2.5 s of
+/// headroom over [`OVER_SETTLE_GAP`], which one stalled runner can use up: the hold
+/// then lets go before route 2 is minted and the arm reports a defect that is not
+/// there. 6 s leaves 3.5 s, and costs the arm one second, because the arm ends by
+/// waiting this window out. That the recorder uses the window it is given is pinned by
+/// the settled-plane arm and the disabled-hold control, which fail if it does not.
+const COLD_BOOT_STALL_WINDOW: Duration = Duration::from_secs(6);
+const _: () = assert!(
+    COLD_BOOT_STALL_WINDOW.as_millis() >= OVER_SETTLE_GAP.as_millis() + 3_000,
+    "the cold-boot arm needs 3 s of headroom over its gap"
+);
 
 /// The stall window the SHUTDOWN arm runs with. Deliberately far larger than
 /// that arm's own runtime, so "the recorder exited before this elapsed" is an
@@ -725,13 +738,11 @@ fn cold_boot_attempt(attempt: usize) -> bool {
     let out = unique_out("coldboot");
     let ready = unique_out("coldboot_ready");
 
+    let mut cfg = cfg_for(out.clone(), &declared, ready.clone());
+    cfg.ingress_stall_window_override = Some(COLD_BOOT_STALL_WINDOW);
     let mut declared_pub = publisher_with_provisioning(&mgr, &declared, 8, 16, 4096);
     let shutdown = Arc::new(AtomicBool::new(false));
-    let handle = spawn_bagd(
-        Arc::clone(&mgr),
-        cfg_for(out.clone(), &declared, ready.clone()),
-        Arc::clone(&shutdown),
-    );
+    let handle = spawn_bagd(Arc::clone(&mgr), cfg, Arc::clone(&shutdown));
     assert!(wait_for_file(&ready, Duration::from_secs(20)), "bagd ready");
     declared_pub
         .publish_raw(&build_frame(HASH, 0, 1, &oracle_body(&declared, 0)))
@@ -787,7 +798,7 @@ fn cold_boot_attempt(attempt: usize) -> bool {
         .expect("late publish");
 
     assert!(
-        wait_for_file(&out, INGRESS_BUILD_STALL_WINDOW + BAG_FILE_DEADLINE),
+        wait_for_file(&out, COLD_BOOT_STALL_WINDOW + BAG_FILE_DEADLINE),
         "the hold must release on its own once the build stalls"
     );
     std::thread::sleep(MANY_RESCANS);
