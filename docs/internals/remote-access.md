@@ -662,11 +662,37 @@ stopped before its request goes out sends none, and a publish sends each
 frame, and a call its request, only while it holds the lease's lock and reads
 the latch clear. The rcp plane shares this latch: an rcp `estop` engages it,
 and while it is engaged rcp tool calls other than `estop` are refused (the rcp
-plane below). A
-publish is
-refused when its subscriber wait plus its frames at the rate exceed 90 s, and
-is stopped if it is still running 100 s after it started (a frame that takes
-longer to send than its period delays the rest). A topic under
+plane below). A remote `topic-publish` request is refused before publishing
+when its first-to-last frame span `(times - 1) / rate_hz` exceeds 500 ms (exact
+500 ms is allowed; default `rate_hz` is 1.0, so `times: 2` without `rate_hz`
+is refused; `times: 1` has span 0). A running remote publish is stopped if
+it runs more than 500 ms plus a 50 ms margin past its first send, or when the
+client's QUIC connection closes or the session deadline fires (the session's
+`ExecutionContext` carries a per-session `cancel` flag, re-checked along with
+the slow-run cutoff under the lease lock; closing only the client's write half
+of the bidi stream does not cancel a healthy call, and `OpsServing` awaits the
+`QuicOpsStream` writer task to drain and observe peer acknowledgement before
+dropping the connection). A disconnect before or at the send gate sends zero
+frames, and a frame already in flight when the disconnect lands may complete. A
+client that stops waiting (Ctrl+C) or a lost link does not stop frames the
+robot has already accepted at once: up to 500 ms of them can still go out,
+and a send already in progress cannot be interrupted. If
+the first frame of a non-single-shot publish would go out more than 100 ms
+after the robot read the request (whether the subscriber wait matched or
+timed out), the robot runs one transport reachability probe on a separate
+one-way QUIC stream with a 1 s total budget (outside the e-stop lease lock,
+watching e-stop, shutdown, and connection close) and publishes nothing if it
+is not acknowledged. Worst case is about 1.5 s of publishing after the
+client's last sign of life (up to 1 s for the probe acknowledgement plus up
+to a 500 ms first-to-last span). The probe only proves the client's network process
+is alive (killing only the parent `cerulion` CLI process can leave its
+`cerulion-connectd act` child alive and still acknowledging probes); Ctrl+C during the subscriber wait publishes nothing only when the signal reaches the whole process group, and a SIGINT sent to only the parent `cerulion` process leaves `cerulion-connectd act` running and it still publishes, the same as in 2.2.0; a request
+delayed in transit that finds a subscriber immediately skips the probe; if the
+client never receives the reply, the outcome is unknown; and the actuator
+node still needs its own command timeout. Embedded single-shot publishing
+(`with_single_shot_only`) keeps its own freshness window and never runs the
+probe or connection-close cancel. The outer 90 s wait-plus-frames cap and
+100 s total-run stop remain in place. A topic under
 `/__cerulion` is refused. `service-call` also returns `response_text`.
 
 Each verb answers in one order: `topic-publish` and `service-call` read the
