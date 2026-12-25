@@ -475,19 +475,44 @@ fn spawn_hz(topic: String) -> ObserverThread<ObserverOutcome> {
 }
 
 /// An output sink the observer fills and the test reads while the observer runs, so a
-/// test waits for the lines it needs instead of sleeping a fixed time.
+/// test waits for the lines it needs instead of sleeping a fixed time. It keeps the
+/// length of the output after each write, and when the observer made that write.
 #[derive(Clone, Default)]
-struct SharedOutput(Arc<std::sync::Mutex<Vec<u8>>>);
+struct SharedOutput(Arc<std::sync::Mutex<Written>>);
+
+#[derive(Default)]
+struct Written {
+    bytes: Vec<u8>,
+    writes: Vec<(usize, std::time::Instant)>,
+}
 
 impl SharedOutput {
     fn text(&self) -> String {
-        String::from_utf8_lossy(&self.0.lock().expect("output lock")).into_owned()
+        String::from_utf8_lossy(&self.0.lock().expect("output lock").bytes).into_owned()
+    }
+
+    /// The time between each `line` the observer wrote and the one before it.
+    fn gaps_between(&self, line: &str) -> Vec<Duration> {
+        let written = self.0.lock().expect("output lock");
+        let text = String::from_utf8_lossy(&written.bytes);
+        let times: Vec<_> = text
+            .match_indices(line)
+            .filter_map(|(at, _)| {
+                let end = at + line.len();
+                let write = written.writes.iter().find(|(len, _)| *len >= end);
+                write.map(|(_, when)| *when)
+            })
+            .collect();
+        times.windows(2).map(|pair| pair[1] - pair[0]).collect()
     }
 }
 
 impl std::io::Write for SharedOutput {
     fn write(&mut self, bytes: &[u8]) -> std::io::Result<usize> {
-        self.0.lock().expect("output lock").extend_from_slice(bytes);
+        let mut written = self.0.lock().expect("output lock");
+        written.bytes.extend_from_slice(bytes);
+        let len = written.bytes.len();
+        written.writes.push((len, std::time::Instant::now()));
         Ok(bytes.len())
     }
 
@@ -1037,23 +1062,20 @@ fn hz_reports_tick_on_silent_topic() {
     let (handle, shared) = spawn_hz_watched(topic.clone());
 
     // Two reports in a row come about 1 s apart. A machine that pauses for seconds
-    // spreads one pair; a report that is slower than its second spreads all of them.
-    let mut gaps = Vec::new();
-    let mut last = None;
-    while gaps.iter().all(|gap| *gap >= Duration::from_millis(1400)) && gaps.len() < 4 {
-        let seen = gaps.len() + usize::from(last.is_some());
-        wait_for_output(&handle, &shared, "the next silent report", |out| {
-            out.matches("no messages received").count() > seen
-        });
-        let now = std::time::Instant::now();
-        gaps.extend(last.map(|last| now.duration_since(last)));
-        last = Some(now);
-    }
+    // spreads one pair; a report that is slower than its second spreads all of them. The
+    // times are those of the writes, so a test thread that reads late changes nothing.
+    const LINE: &str = "no messages received";
+    let limit = Duration::from_millis(1200);
+    wait_for_output(&handle, &shared, "two silent reports 1 s apart", |_| {
+        let gaps = shared.gaps_between(LINE);
+        gaps.iter().any(|gap| *gap < limit) || gaps.len() >= 8
+    });
 
     let (res, _out) = handle.finish();
     res.expect("topic_hz must return Ok on a silent topic");
+    let gaps = shared.gaps_between(LINE);
     assert!(
-        gaps.iter().any(|gap| *gap < Duration::from_millis(1400)),
+        gaps.iter().any(|gap| *gap < limit),
         "hz must tick its 1s report on a silent topic; the reports came {gaps:?} apart"
     );
 }

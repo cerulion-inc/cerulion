@@ -297,26 +297,40 @@ fn cancel_once_served(daemon: &FakeVizd, requests: u32) -> Arc<AtomicBool> {
 
 /// THE headline: a not-discoverable-YET answer is RE-ASKED, and the loop settles on the
 /// answer that finally succeeded. Hand oracle: exactly 3 requests served.
+///
+/// Two polls apart is 200 ms, so three requests fit well inside the 900 ms ceiling. A
+/// machine that pauses for seconds makes one of three tries late; a loop that sleeps
+/// longer than its poll is late in all of them.
 #[test]
 fn a_not_found_yet_attach_is_re_asked_until_the_topic_appears() {
-    let daemon = FakeVizd::start(
-        "reask",
-        vec![
-            Script::Retryable {
-                discovery: DiscoveryState::NotConverged,
-                plane_unsettled_ms: Some(0),
-            },
-            Script::Retryable {
-                discovery: DiscoveryState::NotConverged,
-                plane_unsettled_ms: Some(0),
-            },
-            Script::Success,
-        ],
-    );
-    let mut conn = daemon.connect();
-    let reply = attach_long(&mut conn, None).expect("no transport error");
-    assert!(reply.ok, "the attach succeeded once the topic appeared");
-    assert_eq!(daemon.served(), 3, "one request per scripted step");
+    let mut late = Vec::new();
+    while late.len() < 3 {
+        let daemon = FakeVizd::start(
+            "reask",
+            vec![
+                Script::Retryable {
+                    discovery: DiscoveryState::NotConverged,
+                    plane_unsettled_ms: Some(0),
+                },
+                Script::Retryable {
+                    discovery: DiscoveryState::NotConverged,
+                    plane_unsettled_ms: Some(0),
+                },
+                Script::Success,
+            ],
+        );
+        let mut conn = daemon.connect();
+        let started = Instant::now();
+        let reply = attach_long(&mut conn, None).expect("no transport error");
+        let took = started.elapsed();
+        assert!(reply.ok, "the attach succeeded once the topic appeared");
+        assert_eq!(daemon.served(), 3, "one request per scripted step");
+        if took < TEST_CEILING {
+            return;
+        }
+        late.push(took);
+    }
+    panic!("three requests {TEST_POLL:?} apart took {late:?}");
 }
 
 /// A daemon that vouches for its discovery (`settled`) is believed on the FIRST ask —

@@ -670,7 +670,7 @@ fn the_supervisor_keeps_the_exit_code_and_kills_surviving_group_members() {
     let mut child = SupervisedFixture::spawn(
         root,
         r#"
-sleep 30 &
+sleep 600 &
 child=$!
 ps -o pgid= -p "$child" > "$1/group"
 printf '%s %s\n' "$$" "$child" > "$1/ids"
@@ -684,8 +684,8 @@ exit 37
         std::fs::read_to_string(root.join("group")).unwrap().trim(),
         leader
     );
-    // Returns as soon as the member is gone; the deadline only stops a supervisor that
-    // leaves it running.
+    // Returns as soon as the member is gone. The member sleeps for 600 s, so within the
+    // deadline only the supervisor can have ended it.
     let stop = std::time::Instant::now() + std::time::Duration::from_secs(30);
     loop {
         let status = std::process::Command::new("ps")
@@ -699,10 +699,13 @@ exit 37
         {
             break;
         }
-        assert!(
-            std::time::Instant::now() < stop,
-            "the supervisor left its group member running"
-        );
+        if std::time::Instant::now() >= stop {
+            // SAFETY: ending the process this test's own fixture started.
+            unsafe {
+                libc::kill(member.parse().unwrap(), libc::SIGKILL);
+            }
+            panic!("the supervisor left its group member running");
+        }
         std::thread::sleep(std::time::Duration::from_millis(10));
     }
 }

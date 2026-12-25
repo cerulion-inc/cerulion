@@ -338,6 +338,55 @@ fn actual_http_directory_installs_public_membership_and_keeps_viewer_daemon_aliv
     daemon.shutdown();
 }
 
+/// An account service that accepts every connection and never answers.
+struct Blackhole {
+    address: std::net::SocketAddr,
+    stopping: Arc<std::sync::atomic::AtomicBool>,
+    worker: Option<std::thread::JoinHandle<usize>>,
+}
+
+impl Blackhole {
+    fn start() -> Self {
+        let listener = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
+        let address = listener.local_addr().unwrap();
+        let stopping = Arc::new(std::sync::atomic::AtomicBool::new(false));
+        let stop = Arc::clone(&stopping);
+        let worker = std::thread::spawn(move || {
+            let mut held = Vec::new();
+            for stream in listener.incoming().flatten() {
+                if stop.load(std::sync::atomic::Ordering::Acquire) {
+                    break;
+                }
+                held.push(stream);
+            }
+            held.len()
+        });
+        Self {
+            address,
+            stopping,
+            worker: Some(worker),
+        }
+    }
+
+    /// Ends the worker and returns how many connections it held.
+    fn stop(&mut self) -> usize {
+        let Some(worker) = self.worker.take() else {
+            return 0;
+        };
+        self.stopping
+            .store(true, std::sync::atomic::Ordering::Release);
+        // The worker waits in `accept`, so one last connection wakes it.
+        drop(std::net::TcpStream::connect(self.address));
+        worker.join().unwrap_or(0)
+    }
+}
+
+impl Drop for Blackhole {
+    fn drop(&mut self) {
+        self.stop();
+    }
+}
+
 /// The shortest of up to three runs of `take`; the first one under `limit` ends it.
 /// A machine that pauses for seconds makes one run late. A budget that is not kept
 /// makes all of them late.
@@ -431,16 +480,8 @@ fn time_a_silent_peer_is_held() -> std::time::Duration {
 #[serial]
 fn a_blackholed_account_service_bounds_the_listing_and_names_the_gap() {
     use std::time::{Duration, Instant};
-    // Accepts every connection and never answers.
-    let listener = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
-    let address = listener.local_addr().unwrap();
-    let held = Arc::new(std::sync::Mutex::new(Vec::new()));
-    let holder = Arc::clone(&held);
-    std::thread::spawn(move || {
-        for stream in listener.incoming().flatten() {
-            holder.lock().unwrap().push(stream);
-        }
-    });
+    let mut service = Blackhole::start();
+    let address = service.address;
     let home = tempfile::tempdir().unwrap();
     let _home = EnvGuard::set("CERULION_HOME", home.path());
     let _service = EnvGuard::set("CERULION_ACCOUNT_SERVICE", format!("http://{address}"));
@@ -477,7 +518,7 @@ fn a_blackholed_account_service_bounds_the_listing_and_names_the_gap() {
     });
     assert!(elapsed < limit, "{elapsed:?}");
     assert!(
-        !held.lock().unwrap().is_empty(),
+        service.stop() > 0,
         "the request reached the blackholed service"
     );
 }
@@ -488,15 +529,8 @@ fn read_only_directory_listing_does_not_spend_a_refresh_token() {
     use std::time::{Duration, Instant};
     // The read-only worker cannot rotate tokens. Automatic discovery refreshes
     // separately on its calling thread before using this listing helper.
-    let listener = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
-    let address = listener.local_addr().unwrap();
-    let held = Arc::new(std::sync::Mutex::new(Vec::new()));
-    let holder = Arc::clone(&held);
-    std::thread::spawn(move || {
-        for stream in listener.incoming().flatten() {
-            holder.lock().unwrap().push(stream);
-        }
-    });
+    let mut service = Blackhole::start();
+    let address = service.address;
     let home = tempfile::tempdir().unwrap();
     let _home = EnvGuard::set("CERULION_HOME", home.path());
     let _service = EnvGuard::set("CERULION_ACCOUNT_SERVICE", format!("http://{address}"));
@@ -528,10 +562,7 @@ fn read_only_directory_listing_does_not_spend_a_refresh_token() {
     );
     assert!(started.elapsed() < Duration::from_secs(1));
     std::thread::sleep(Duration::from_millis(200));
-    assert!(
-        held.lock().unwrap().is_empty(),
-        "nothing reached the account service"
-    );
+    assert!(service.stop() == 0, "nothing reached the account service");
     assert_eq!(
         std::fs::read(&auth_path).unwrap(),
         auth_before,
@@ -991,18 +1022,11 @@ fn automatic_discovery_bounds_a_blackholed_refresh_and_serves_the_cache() {
         .cache_for_offline()
         .unwrap();
     let stale = expire_session(&fixture);
-    let listener = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
+    let mut service = Blackhole::start();
     let _service = EnvGuard::set(
         "CERULION_ACCOUNT_SERVICE",
-        format!("http://{}", listener.local_addr().unwrap()),
+        format!("http://{}", service.address),
     );
-    let held = Arc::new(std::sync::Mutex::new(Vec::new()));
-    let holder = Arc::clone(&held);
-    std::thread::spawn(move || {
-        for stream in listener.incoming().flatten() {
-            holder.lock().unwrap().push(stream);
-        }
-    });
     let mut daemon = cerulion_netd::start(
         fixture.socket(),
         Arc::new(AccessSpy::default()),
@@ -1037,7 +1061,7 @@ fn automatic_discovery_bounds_a_blackholed_refresh_and_serves_the_cache() {
     });
     assert!(elapsed < limit, "{elapsed:?}");
     assert!(
-        !held.lock().unwrap().is_empty(),
+        service.stop() > 0,
         "the refresh reached the blackholed service"
     );
     daemon.shutdown();
