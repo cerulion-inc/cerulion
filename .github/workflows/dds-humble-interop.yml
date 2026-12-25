@@ -40,7 +40,7 @@ jobs:
       - name: Install demo_nodes_cpp and build tools
         run: |
           apt-get update
-          DEBIAN_FRONTEND=noninteractive apt-get install -y --no-install-recommends ca-certificates build-essential pkg-config ros-${{ matrix.distro }}-demo-nodes-cpp
+          DEBIAN_FRONTEND=noninteractive apt-get install -y --no-install-recommends ca-certificates build-essential pkg-config clang libclang-dev ros-${{ matrix.distro }}-demo-nodes-cpp
 
       - name: Install Rust toolchain
         uses: ./.github/actions/setup-rust

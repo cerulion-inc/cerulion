@@ -103,45 +103,10 @@ impl fmt::Display for WidthParseError {
     }
 }
 
-/// Error returned when a raw ros_discovery_info CDR payload cannot be decoded
-/// unambiguously under either 16-byte or 24-byte GID encoding.
-#[derive(Debug, Clone, PartialEq, Eq)]
-pub enum PeiDecodeError {
-    /// Both 16-byte and 24-byte parsers consumed the payload validly and
-    /// produced different participant prefixes or node tables.
-    Ambiguous,
-    /// Neither 16-byte nor 24-byte parsing succeeded.
-    Invalid {
-        err_16: WidthParseError,
-        err_24: WidthParseError,
-    },
-    /// Unsupported RTPS representation identifier.
-    UnsupportedEncoding(String),
-}
-
-impl fmt::Display for PeiDecodeError {
-    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
-        match self {
-            Self::Ambiguous => f.write_str(
-                "ambiguous ros_discovery_info payload: both 16-byte and 24-byte GID parses succeeded with different results",
-            ),
-            Self::Invalid { err_16, err_24 } => write!(
-                f,
-                "invalid ros_discovery_info payload (16-byte: {err_16}; 24-byte: {err_24})"
-            ),
-            Self::UnsupportedEncoding(enc) => {
-                write!(f, "unsupported ros_discovery_info CDR encoding: {enc}")
-            }
-        }
-    }
-}
-
-impl std::error::Error for PeiDecodeError {}
-
 /// Decode a raw CDR-encoded ParticipantEntitiesInfo payload (after the 4-byte
 /// RTPS encapsulation header has been stripped), accepting either 16-byte
 /// (Iron/Jazzy+) or 24-byte (Humble/Galactic) GIDs.
-pub fn decode_pei_cdr(input: &[u8], endian: CdrEndian) -> Result<DecodedPei, PeiDecodeError> {
+pub fn decode_pei_cdr(input: &[u8], endian: CdrEndian) -> Result<DecodedPei, crate::DdsError> {
     let parse_16 = parse_with_width(input, endian, GidWidth::Bytes16);
     let parse_24 = parse_with_width(input, endian, GidWidth::Bytes24);
     match (parse_16, parse_24) {
@@ -151,10 +116,10 @@ pub fn decode_pei_cdr(input: &[u8], endian: CdrEndian) -> Result<DecodedPei, Pei
             if p16.participant_prefix == p24.participant_prefix && p16.nodes == p24.nodes {
                 Ok(p16)
             } else {
-                Err(PeiDecodeError::Ambiguous)
+                Err(crate::DdsError::PeiDecodeAmbiguous)
             }
         }
-        (Err(err_16), Err(err_24)) => Err(PeiDecodeError::Invalid { err_16, err_24 }),
+        (Err(err_16), Err(err_24)) => Err(crate::DdsError::PeiDecodeInvalid { err_16, err_24 }),
     }
 }
 
@@ -296,7 +261,7 @@ pub(crate) mod adapter {
     use ros2_client::rustdds::no_key::{Decode, DefaultDecoder, DeserializerAdapter};
     use ros2_client::rustdds::RepresentationIdentifier;
 
-    use super::{decode_pei_cdr, CdrEndian, DecodedPei, PeiDecodeError};
+    use super::{decode_pei_cdr, CdrEndian, DecodedPei};
 
     const SUPPORTED_ENCODINGS: [RepresentationIdentifier; 2] = [
         RepresentationIdentifier::CDR_LE,
@@ -312,7 +277,7 @@ pub(crate) mod adapter {
     pub(crate) struct PeiCdrDecoder;
 
     impl DeserializerAdapter<DecodedPei> for PeiCdrAdapter {
-        type Error = PeiDecodeError;
+        type Error = crate::DdsError;
         type Decoded = DecodedPei;
 
         fn supported_encodings() -> &'static [RepresentationIdentifier] {
@@ -330,7 +295,7 @@ pub(crate) mod adapter {
     }
 
     impl<'de> Decode<'de, DecodedPei> for PeiCdrDecoder {
-        type Error = PeiDecodeError;
+        type Error = crate::DdsError;
 
         fn decode_bytes(
             self,
@@ -341,7 +306,9 @@ pub(crate) mod adapter {
                 RepresentationIdentifier::CDR_LE => CdrEndian::Little,
                 RepresentationIdentifier::CDR_BE => CdrEndian::Big,
                 other => {
-                    return Err(PeiDecodeError::UnsupportedEncoding(format!("{other:?}")));
+                    return Err(crate::DdsError::PeiDecodeUnsupportedEncoding(format!(
+                        "{other:?}"
+                    )));
                 }
             };
             decode_pei_cdr(input_bytes, endian)
@@ -513,7 +480,7 @@ mod tests {
         let err = decode_pei_cdr(&[0x01; 12], CdrEndian::Little).unwrap_err();
         assert!(matches!(
             err,
-            PeiDecodeError::Invalid {
+            crate::DdsError::PeiDecodeInvalid {
                 err_16: WidthParseError::Truncated,
                 err_24: WidthParseError::Truncated,
             }
@@ -525,7 +492,7 @@ mod tests {
             .chain([0x01, 0x00, 0x00, 0x00, 0x05, 0x00])
             .collect();
         let err = decode_pei_cdr(&mid_node, CdrEndian::Little).unwrap_err();
-        assert!(matches!(err, PeiDecodeError::Invalid { .. }));
+        assert!(matches!(err, crate::DdsError::PeiDecodeInvalid { .. }));
     }
 
     /// A hand-crafted 76-byte payload that validly parses under BOTH 16-byte
@@ -570,7 +537,7 @@ mod tests {
 
         // And the dual-width entry point rejects it as Ambiguous.
         let err = decode_pei_cdr(&bytes, CdrEndian::Little).unwrap_err();
-        assert_eq!(err, PeiDecodeError::Ambiguous);
+        assert_eq!(err, crate::DdsError::PeiDecodeAmbiguous);
     }
 
     /// Trailing bytes beyond 3 bytes (e.g. 4 extra bytes) are rejected.
@@ -582,7 +549,7 @@ mod tests {
         let err = decode_pei_cdr(&bytes, CdrEndian::Little).unwrap_err();
         assert_eq!(
             err,
-            PeiDecodeError::Invalid {
+            crate::DdsError::PeiDecodeInvalid {
                 err_16: WidthParseError::TrailingBytes(4),
                 err_24: WidthParseError::Truncated,
             }
@@ -604,7 +571,7 @@ mod tests {
         ];
         assert!(matches!(
             decode_pei_cdr(&no_nul, CdrEndian::Little),
-            Err(PeiDecodeError::Invalid {
+            Err(crate::DdsError::PeiDecodeInvalid {
                 err_16: WidthParseError::MissingNulTerminator,
                 ..
             })
@@ -622,7 +589,7 @@ mod tests {
         ];
         assert!(matches!(
             decode_pei_cdr(&empty_name, CdrEndian::Little),
-            Err(PeiDecodeError::Invalid {
+            Err(crate::DdsError::PeiDecodeInvalid {
                 err_16: WidthParseError::EmptyNodeName,
                 ..
             })
@@ -650,7 +617,10 @@ mod tests {
             let err = adapter::PeiCdrDecoder
                 .decode_bytes(&[], enc)
                 .expect_err("PL_CDR must be rejected");
-            assert_eq!(err, PeiDecodeError::UnsupportedEncoding(format!("{enc:?}")));
+            assert_eq!(
+                err,
+                crate::DdsError::PeiDecodeUnsupportedEncoding(format!("{enc:?}"))
+            );
         }
     }
 }

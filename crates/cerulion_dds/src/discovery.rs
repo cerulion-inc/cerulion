@@ -1247,7 +1247,7 @@ mod tests {
     #[tracing_test::traced_test]
     #[test]
     fn collect_live_streams_merges_16_and_24_byte_peis_and_counts_failures() {
-        use crate::pei_cdr::{DecodedNodeInfo, GidWidth, PeiDecodeError};
+        use crate::pei_cdr::{DecodedNodeInfo, GidWidth};
 
         let humble_pei = DecodedPei {
             participant_prefix: [0x11; 12],
@@ -1271,7 +1271,7 @@ mod tests {
 
         pei_tx.send_blocking(Ok(humble_pei)).expect("send humble");
         pei_tx
-            .send_blocking(Err(PeiDecodeError::Ambiguous.to_string()))
+            .send_blocking(Err(crate::DdsError::PeiDecodeAmbiguous.to_string()))
             .expect("send ambiguous");
         pei_tx
             .send_blocking(Err("truncated payload".to_string()))

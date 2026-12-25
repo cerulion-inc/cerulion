@@ -337,6 +337,21 @@ pub enum DdsError {
     /// Starting the node spinner (needed for discovery status events) failed.
     #[error("failed to start the DDS node spinner: {cause}")]
     Spinner { cause: String },
+    /// Both 16-byte and 24-byte parsers consumed a ros_discovery_info payload
+    /// validly and produced different participant prefixes or node tables.
+    #[error(
+        "ambiguous ros_discovery_info payload: both 16-byte and 24-byte GID parses succeeded with different results"
+    )]
+    PeiDecodeAmbiguous,
+    /// Neither 16-byte nor 24-byte parsing of a ros_discovery_info payload succeeded.
+    #[error("invalid ros_discovery_info payload (16-byte: {err_16}; 24-byte: {err_24})")]
+    PeiDecodeInvalid {
+        err_16: crate::pei_cdr::WidthParseError,
+        err_24: crate::pei_cdr::WidthParseError,
+    },
+    /// Unsupported RTPS representation identifier on ros_discovery_info.
+    #[error("unsupported ros_discovery_info CDR encoding: {0}")]
+    PeiDecodeUnsupportedEncoding(String),
 }
 
 // ─────────────────────── Schema acquisition seam ──────────────────
