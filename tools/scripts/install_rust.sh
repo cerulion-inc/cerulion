@@ -246,7 +246,62 @@ remove_created_proxy() {
         restore_proxy_aside "$1" "$remove_aside" || return 1
     fi
     { [ -e "$1" ] || [ -L "$1" ]; } || return 0
-    mv "$1" "$remove_aside" 2>/dev/null || return 0
+    # mv replaces an entry another program put at the aside path after the
+    # check above. A hard link fails when that path is taken, so a file or
+    # symlink at $1 gets the aside name only while it is free. Its own name at
+    # $1 then moves into a fresh private directory, which catches a
+    # replacement put at $1 meanwhile, and that replacement goes back to $1.
+    # Directories cannot be hard linked; mv -n moves one, and moves it into a
+    # directory at the aside path, which is undone below.
+    remove_id=$(setup_file_identity "$1") || remove_id=''
+    [ -n "$remove_id" ] || return 1
+    remove_hold=''
+    if [ -d "$1" ] && [ ! -L "$1" ]; then
+        mv -n "$1" "$remove_aside" 2>/dev/null || :
+        if { [ ! -e "$1" ] && [ ! -L "$1" ]; } && [ -d "$remove_aside" ] &&
+            [ "$(setup_file_identity "$remove_aside" 2>/dev/null || :)" != "$remove_id" ] &&
+            [ "$(setup_file_identity "$remove_aside/${1##*/}" 2>/dev/null || :)" = "$remove_id" ]; then
+            mv "$remove_aside/${1##*/}" "$1" 2>/dev/null || :
+        fi
+    elif ln -P "$1" "$remove_aside" 2>/dev/null; then
+        if [ "$(setup_file_identity "$remove_aside" 2>/dev/null || :)" = "$remove_id" ]; then
+            remove_hold=$(mktemp -d "$remove_aside.XXXXXX") || remove_hold=''
+        fi
+        if [ -n "$remove_hold" ]; then
+            remove_held=$remove_hold/${1##*/}
+            mv "$1" "$remove_hold/" 2>/dev/null || :
+            if [ "$(setup_file_identity "$remove_held" 2>/dev/null || :)" = "$remove_id" ]; then
+                rm -f "$remove_held"
+            elif [ -e "$remove_held" ] || [ -L "$remove_held" ]; then
+                # $1 was replaced before its name moved; the replacement goes back.
+                restore_proxy_aside "$1" "$remove_held" || :
+            fi
+            if { [ -e "$remove_held" ] || [ -L "$remove_held" ]; } &&
+                [ "$(setup_file_identity "$remove_aside" 2>/dev/null || :)" = "$remove_id" ] &&
+                [ "$(setup_file_identity "$remove_held" 2>/dev/null || :)" != "$remove_id" ]; then
+                printf 'error: could not put %s back at %s; it is kept at %s\n' \
+                    "$remove_held" "$1" "$remove_held" >&2
+                return 1
+            fi
+            # rm -d removes the directory only while it is empty, and unlike
+            # rmdir it is there on a restricted PATH.
+            rm -d "$remove_hold" 2>/dev/null || :
+        else
+            # No aside name was taken for this entry, or no private directory.
+            if [ "$(setup_file_identity "$remove_aside" 2>/dev/null || :)" = "$remove_id" ]; then
+                rm -f "$remove_aside" || :
+            fi
+        fi
+    fi
+    if [ "$(setup_file_identity "$remove_aside" 2>/dev/null || :)" != "$remove_id" ] ||
+        [ "$(setup_file_identity "$1" 2>/dev/null || :)" = "$remove_id" ]; then
+        # Not moved aside. A link of this run still at $1 stays recorded, so
+        # that cleanup can retry it; anything else at $1 is not this run's.
+        if [ "$(proxy_link_identity "$1" 2>/dev/null || :)" = "$2" ]; then
+            return 1
+        fi
+        return 0
+    fi
     if [ "$(proxy_link_identity "$remove_aside")" = "$2" ]; then
         # A removal that fails puts the link back, still recorded, so that
         # cleanup can retry it.
@@ -428,7 +483,9 @@ record_created_proxy() {
 # to $2, which fails when $2 is taken. Its identity is therefore known before
 # any other program can reach it, and a replacement at $2 never matches it.
 place_proxy_link() {
-    place_stage=$cargo_home/bin/.cerulion-proxy-link
+    # A fresh private name, so an entry another program keeps under a staging
+    # name is never removed.
+    place_stage=$(mktemp "$cargo_home/bin/.cerulion-proxy-link.XXXXXX") || return 1
     rm -f "$place_stage" || return 1
     ln -s "$1" "$place_stage" || return 1
     place_identity=$(proxy_link_identity "$place_stage") || place_identity=''
@@ -440,7 +497,11 @@ place_proxy_link() {
         remove_created_proxy "$2/${place_stage##*/}" "$place_identity"
         place_status=1
     fi
-    rm -f "$place_stage"
+    # Only the staged link itself goes, not an entry put at its name since.
+    if [ -n "$place_identity" ] &&
+        [ "$(proxy_link_identity "$place_stage" 2>/dev/null || :)" = "$place_identity" ]; then
+        rm -f "$place_stage"
+    fi
     [ "$place_status" -eq 0 ] && [ -n "$place_identity" ] || return 1
     printf '%s\n' "$place_identity"
 }

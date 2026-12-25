@@ -800,7 +800,7 @@ race_expect_foreign() {
     esac
     case "$RACE_KIND" in
         directory*)
-            for race_entry in "$RACE_PATH"/*; do
+            for race_entry in "$RACE_PATH"/* "$RACE_PATH"/.[!.]* "$RACE_PATH"/..?*; do
                 [ ! -e "$race_entry" ] && [ ! -L "$race_entry" ] ||
                     race_fail "the helper left ${race_entry##*/} in the foreign directory"
             done
@@ -817,7 +817,8 @@ race_expect_rolled_back() {
 }
 race_expect_unlocked() {
     for race_leftover in "$race_cargo"/.cerulion-* "$race_rustup"/.cerulion-*; do
-        [ ! -e "$race_leftover" ] || race_fail "the run left ${race_leftover##*/}"
+        [ ! -e "$race_leftover" ] && [ ! -L "$race_leftover" ] ||
+            race_fail "the run left ${race_leftover##*/}"
     done
 }
 
@@ -1219,6 +1220,59 @@ for race_name in rustc cargo; do
         rm -f "$RACE_PATH.cerulion-removing"
         race_expect_unlocked
     done
+done
+# Another program can keep a file of its own at the old fixed staging name
+# bin/.cerulion-proxy-link. Creating the proxies must leave it as it is.
+race_case staging-name-taken rustc
+mkdir -p "$race_cargo/bin"
+printf '%s\n' 'foreign staging file' > "$race_cargo/bin/.cerulion-proxy-link"
+race_run "$race_rustup_bin"
+race_expect_status 0
+[ ! -L "$race_cargo/bin/.cerulion-proxy-link" ] && [ -f "$race_cargo/bin/.cerulion-proxy-link" ] &&
+    [ "$(cat "$race_cargo/bin/.cerulion-proxy-link")" = 'foreign staging file' ] ||
+    race_fail 'the file at bin/.cerulion-proxy-link was removed or changed'
+for race_proxy in rustup rustc cargo; do
+    [ -L "$race_cargo/bin/$race_proxy" ] || race_fail "setup left no bin/$race_proxy link"
+done
+race_expect_unlocked
+# Another program can put a file at a proxy's aside name after cleanup finds
+# that name free, but before cleanup moves its link aside. The ln stand-in
+# puts the file there just before the hard link that takes the aside name.
+# The file must stay, and the helper's links must stay too, still recorded,
+# rather than being counted as removed.
+race_aside_tools=$work/race-aside-tools
+mkdir -p "$race_aside_tools"
+cat > "$race_aside_tools/ln" <<'EOF'
+#!/bin/sh
+set -eu
+PATH=$RACE_REAL_BIN
+for last do :; done
+case "$last" in
+    "$RACE_PATH".cerulion-removing)
+        if [ ! -e "$RACE_CASE/fired" ]; then
+            : > "$RACE_CASE/fired"
+            printf '%s\n' 'foreign aside file' > "$last"
+        fi
+        ;;
+esac
+exec ln "$@"
+EOF
+chmod +x "$race_aside_tools/ln"
+for race_name in rustc cargo; do
+    race_case "aside-taken-$race_name" "$race_name"
+    FIXTURE_DEFAULT_HOOK=$work/race-fail-default
+    export FIXTURE_DEFAULT_HOOK
+    race_run "$race_aside_tools:$race_rustup_bin"
+    unset FIXTURE_DEFAULT_HOOK
+    race_expect_fired
+    race_expect_status 1
+    [ ! -L "$RACE_PATH.cerulion-removing" ] && [ -f "$RACE_PATH.cerulion-removing" ] &&
+        [ "$(cat "$RACE_PATH.cerulion-removing")" = 'foreign aside file' ] ||
+        race_fail "the file put at bin/$race_name.cerulion-removing was removed or changed"
+    [ -L "$RACE_PATH" ] ||
+        race_fail "the helper's bin/$race_name link went missing"
+    rm -f "$RACE_PATH.cerulion-removing"
+    race_expect_unlocked
 done
 [ "$race_failures" -eq 0 ] ||
     { printf 'error: %s proxy ownership checks failed\n' "$race_failures" >&2; exit 1; }
