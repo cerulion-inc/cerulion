@@ -513,7 +513,7 @@ mod tests {
     /// The deadline check under a sustained event flood: the flood must NOT
     /// starve the deadline. `futures::future::select` polls recv first, so
     /// without the top-of-loop `Instant` check a perpetually-Ready channel keeps
-    /// the loop consuming events past the window — this test's flooder runs 60 s
+    /// the loop consuming events past the window, this test's flooder runs 60 s
     /// past the 200 ms deadline, and `collect_endpoints` would only return when
     /// the flooder stopped (elapsed >= ~60 s, failing the 5 s bound). The
     /// `Instant` check breaks at the deadline regardless of recv readiness.

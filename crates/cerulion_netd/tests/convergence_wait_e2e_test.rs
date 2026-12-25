@@ -95,7 +95,7 @@ const NOT_CONVERGED_EMPTY: Answer = Answer {
     plane_unsettled_ms: Some(0),
 };
 /// The same, from a daemon whose plane has ALREADY been trying longer than the
-/// [`PATIENT_CEILING`] — the robot-less-desk shape after the first command.
+/// [`PATIENT_CEILING`], the robot-less-desk shape after the first command.
 const NOT_CONVERGED_OLD_PLANE: Answer = Answer {
     discovery: DiscoveryState::NotConverged,
     non_empty: false,
@@ -1069,7 +1069,7 @@ fn cancellation_is_noticed_inside_a_long_sleep_not_only_at_poll_boundaries() {
     assert_eq!(out.outcome, WaitOutcome::Cancelled);
     assert!(
         wall < Duration::from_secs(5),
-        "the flag flipped 150 ms in, inside a 60 s sleep — an unsliced sleep would not \
+        "the flag flipped 150 ms in, inside a 60 s sleep, an unsliced sleep would not \
          notice until it ended. wall={wall:?}"
     );
 }

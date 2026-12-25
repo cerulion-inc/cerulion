@@ -1220,7 +1220,7 @@ mod tests {
         );
         assert!(
             elapsed < Duration::from_secs(5),
-            "the slice must be clamped to the budget — ~100 ms, never the 60 s \
+            "the slice must be clamped to the budget, ~100 ms, never the 60 s \
              slice (got {elapsed:?})"
         );
     }

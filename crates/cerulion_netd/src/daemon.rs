@@ -2940,7 +2940,7 @@ mod tests {
         );
         assert!(
             passes.total >= 2,
-            "the loop ran only {} times — the handler is not alive, so the ceiling \
+            "the loop ran only {} times, the handler is not alive, so the ceiling \
              above proves nothing",
             passes.total
         );

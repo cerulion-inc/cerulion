@@ -2899,7 +2899,7 @@ fn an_idle_connections_read_loop_is_paced_by_the_read_timeout_not_spinning() {
     let delta = netd.conn_read_loop_iterations() - before;
 
     // Hand oracle: one iteration per CONN_READ_TIMEOUT ⇒ 1500/200 = 7 (÷ any number
-    // of runner stalls), of the window as it really ran. The ceiling is 5× that —
+    // of runner stalls), of the window as it really ran. The ceiling is 5× that,
     // unreachable by timer jitter, and ~5 orders of magnitude below a spinner
     // (MEASURED on a spinning loop: reads returned in ~0.6 µs each, i.e. millions of
     // iterations in this window).
@@ -2920,7 +2920,7 @@ fn an_idle_connections_read_loop_is_paced_by_the_read_timeout_not_spinning() {
             || netd.conn_read_loop_iterations() - before >= 2,
             EVENT_WAIT
         ),
-        "the read loop ran only {} times — the handler is not alive, so the ceiling \
+        "the read loop ran only {} times, the handler is not alive, so the ceiling \
          above proves nothing",
         netd.conn_read_loop_iterations() - before
     );

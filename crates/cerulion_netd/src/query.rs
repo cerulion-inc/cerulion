@@ -2068,7 +2068,7 @@ mod tests {
     fn a_plane_that_never_sees_anything_answers_cold_start_within_the_budget() {
         assert_the_grace_retries(|| {
             // The robot-less network: the grace is spent, the answer is empty, and it is
-            // marked NotConverged — NEVER a confident empty. Bounded: the whole call
+            // marked NotConverged, NEVER a confident empty. Bounded: the whole call
             // stays inside a small multiple of its budget.
             let maturity = DiscoveryMaturity::default();
             let budget = Duration::from_millis(60);
@@ -2087,7 +2087,7 @@ mod tests {
             );
             assert!(
                 elapsed < budget + Duration::from_secs(5),
-                "and it is BOUNDED — it did not hang ({elapsed:?})"
+                "and it is BOUNDED, it did not hang ({elapsed:?})"
             );
             assert!(
                 maturity.is_grace_spent(),
@@ -2120,7 +2120,7 @@ mod tests {
             // runner to trip (the loaded-runner class), and the counts say the same thing
             // exactly. `first_wall >= budget` is kept because load only makes it MORE true.
 
-            // QUERY 1 — the cold start: retries across the whole budget, then answers
+            // QUERY 1, the cold start: retries across the whole budget, then answers
             // `NotConverged`. (The pre-existing first-query pin, restated here so the second
             // query's contrast is anchored in the same body.)
             let started = Instant::now();
@@ -2130,13 +2130,13 @@ mod tests {
             assert_eq!(state, DiscoveryState::NotConverged);
             assert!(
                 first_wall >= budget,
-                "the first query spent the grace ({first_wall:?}) — load only makes this \
+                "the first query spent the grace ({first_wall:?}), load only makes this \
              more true, so it is safe to assert"
             );
             assert!(maturity.is_grace_spent(), "and latched it");
             assert!(!maturity.is_settled(), "an empty gather never settles");
 
-            // QUERY 2 on the SAME plane — the daemon's grace is spent, so this answers
+            // QUERY 2 on the SAME plane, the daemon's grace is spent, so this answers
             // after EXACTLY ONE harvest. THIS is the latch pin: reverting the `grace_spent`
             // arm makes it retry for the whole budget again. The oracle is the COUNT (1 vs
             // the ~16 a re-pay produces at this budget/floor), which is load-independent.
@@ -2145,7 +2145,7 @@ mod tests {
             assert_eq!(
                 state,
                 DiscoveryState::NotConverged,
-                "still NotConverged — the grace is spent, the verdict is unchanged"
+                "still NotConverged, the grace is spent, the verdict is unchanged"
             );
             assert_eq!(
                 attempts, 1,
@@ -2153,7 +2153,7 @@ mod tests {
             );
 
             // …and the ONE fresh harvest is a REAL one: a robot that appears later is
-            // discovered on the next query and SETTLES the plane (the anti-tautology arm —
+            // discovered on the next query and SETTLES the plane (the anti-tautology arm,
             // a "fix" that stopped harvesting entirely would pass everything above).
             let (out, state, attempts) = drive_grace(&maturity, 0, budget);
             assert_eq!(out, vec![7u8], "the late-appearing robot's answer");
@@ -2197,7 +2197,7 @@ mod tests {
             );
             assert!(
                 !maturity.is_settled(),
-                "seeing an announce is not the same as reading a catalog — the plane must \
+                "seeing an announce is not the same as reading a catalog, the plane must \
              not latch settled on it, or the next empty gather becomes a false absence"
             );
             attempts.load(Ordering::SeqCst)
