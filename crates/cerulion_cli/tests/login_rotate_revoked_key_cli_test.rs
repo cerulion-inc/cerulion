@@ -642,6 +642,12 @@ fn r11_login_unsupported_does_not_drop_prepared_rotation_injected_mid_registrati
         canonical.as_slice() == old_seed || journal.exists(),
         "prepared rotation was dropped without restoring the old key"
     );
+    if journal.exists() {
+        assert!(
+            paths.identity_dir.join("device.key.bak").exists(),
+            "a pending rotation must retain its backup"
+        );
+    }
     let (base, _seen, handle) = r11_spawn_mock(vec![r11_not_found()], None);
     let again = run_login_process(home.path(), cwd.path(), &base, None);
     shutdown_mock(&base, handle);

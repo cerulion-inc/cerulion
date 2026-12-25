@@ -2105,8 +2105,40 @@ fn remove_if_present_and_sync(path: &Path, step: &'static str) -> CliResult<bool
     }
 }
 
+/// Exclusive lock on a team's sibling `high_water.lock`, the same lock
+/// [`cerulion_pairing::identity::IdentityLayout::raise_high_water`] holds
+/// across its read and atomic replace. Never unlinks the lock file.
+fn lock_high_water(team_dir: &Path) -> CliResult<std::fs::File> {
+    let lock_path = team_dir.join(format!(
+        "{}.lock",
+        cerulion_pairing::identity::HIGH_WATER_FILENAME
+    ));
+    let mut opts = std::fs::OpenOptions::new();
+    opts.write(true).create(true).truncate(false);
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::OpenOptionsExt;
+        opts.mode(0o600);
+    }
+    let lock = opts.open(&lock_path).map_err(|e| {
+        CliError::Login(format!(
+            "locking high-water state ({}): {e}",
+            lock_path.display()
+        ))
+    })?;
+    lock.lock().map_err(|e| {
+        CliError::Login(format!(
+            "locking high-water state ({}): {e}",
+            lock_path.display()
+        ))
+    })?;
+    Ok(lock)
+}
+
 /// Remove `leaf.der`, `bundle`, and `high_water` from every team directory
-/// under `identity_dir`. Never unlinks `high_water.lock` because another
+/// under `identity_dir`. Holds that team's `high_water.lock` while removing
+/// `high_water`, so a peer `raise_high_water` cannot rename an old-key file
+/// back after this removal. Never unlinks `high_water.lock` because another
 /// process may hold an exclusive lock on its inode.
 fn clear_all_team_credentials(identity_dir: &Path) -> CliResult<()> {
     let entries = match std::fs::read_dir(identity_dir) {
@@ -2136,6 +2168,7 @@ fn clear_all_team_credentials(identity_dir: &Path) -> CliResult<()> {
             continue;
         }
         let team_dir = entry.path();
+        let high_water_lock = lock_high_water(&team_dir)?;
         let mut removed_any = false;
         for name in [
             cerulion_pairing::identity::LEAF_FILENAME,
@@ -2160,6 +2193,7 @@ fn clear_all_team_credentials(identity_dir: &Path) -> CliResult<()> {
                 "clearing team credentials",
             )?;
         }
+        drop(high_water_lock);
     }
     Ok(())
 }
@@ -3406,6 +3440,58 @@ fn post_json<T: for<'de> Deserialize<'de>>(
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn clearing_team_credentials_waits_for_the_high_water_lock() {
+        let dir = tempfile::tempdir().unwrap();
+        let layout = cerulion_pairing::identity::IdentityLayout::at(dir.path().to_path_buf());
+        let team = cerulion_pairing::identity::TeamDirName::new("acme").unwrap();
+        let team_dir = layout.team_dir(&team);
+        std::fs::create_dir_all(&team_dir).unwrap();
+        let old_key = cerulion_pairing::identity::MachineKey::from_seed([0x11; 32]);
+        layout
+            .raise_high_water(
+                &team,
+                &old_key,
+                cerulion_pairing::identity::HighWater {
+                    clock_unix_s: 500,
+                    bundle_generation: 3,
+                    status_seq: 7,
+                },
+            )
+            .unwrap();
+        let lock_path = team_dir.join("high_water.lock");
+        let held = std::fs::OpenOptions::new()
+            .write(true)
+            .open(&lock_path)
+            .unwrap();
+        held.lock().unwrap();
+
+        let identity_dir = layout.identity_dir();
+        let worker = std::thread::spawn(move || clear_all_team_credentials(&identity_dir));
+        std::thread::sleep(Duration::from_millis(300));
+        assert!(
+            layout.high_water_path(&team).exists(),
+            "high_water was removed while a peer held high_water.lock"
+        );
+        // The peer that holds the lock finishes its old-key replace.
+        let rewritten = cerulion_pairing::identity::encode_high_water(
+            &cerulion_pairing::identity::HighWater {
+                clock_unix_s: 900,
+                bundle_generation: 4,
+                status_seq: 8,
+            },
+            &old_key,
+        );
+        std::fs::write(layout.high_water_path(&team), rewritten).unwrap();
+        held.unlock().unwrap();
+        worker.join().unwrap().unwrap();
+        assert!(
+            !layout.high_water_path(&team).exists(),
+            "high_water must be gone after the lock is released"
+        );
+        assert!(lock_path.exists(), "high_water.lock must never be unlinked");
+    }
 
     #[test]
     fn the_refresh_budget_left_is_read_off_the_given_instant_and_stops_at_zero() {
