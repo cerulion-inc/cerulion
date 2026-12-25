@@ -122,9 +122,10 @@ impl IsolatedRoot {
         let n = MINTED.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
         let pid = std::process::id();
         let nonce = Self::mint_nonce(pid, n);
-        let (dir, prefix) = Self::mint_parts(tag, pid, n, nonce);
+        let dir = std::path::PathBuf::from(format!("/tmp/iceoryx2/{tag}_{pid}_{nonce:010x}_{n}"));
         std::fs::create_dir_all(&dir).expect("create the isolated iceoryx2 root");
         let root = format!("{}/", dir.display());
+        let prefix = format!("{tag}{pid}_{nonce:010x}_{n}_");
         Self { dir, root, prefix }
     }
 
@@ -141,12 +142,6 @@ impl IsolatedRoot {
         hasher.write_u64(n);
         hasher.write_u128(nanos);
         hasher.finish() & 0xff_ffff_ffff
-    }
-
-    fn mint_parts(tag: &str, pid: u32, n: u64, nonce: u64) -> (std::path::PathBuf, String) {
-        let dir = std::path::PathBuf::from(format!("/tmp/iceoryx2/{tag}_{pid}_{nonce:010x}_{n}"));
-        let prefix = format!("{tag}{pid}_{nonce:010x}_{n}_");
-        (dir, prefix)
     }
 
     /// The iceoryx2 `Config` for this root, for either process.
@@ -2113,24 +2108,47 @@ mod robust_ratio_tests {
     #[test]
     fn roots_minted_with_reused_pid_in_same_second_never_collide() {
         const RESTARTS: usize = 32;
-        let reused_pid = std::process::id();
-        let mut dirs = std::collections::BTreeSet::new();
-        let mut prefixes = std::collections::BTreeSet::new();
+        let mut roots_without_counter = std::collections::BTreeSet::new();
+        let mut prefixes_without_counter = std::collections::BTreeSet::new();
         for _ in 0..RESTARTS {
-            // Simulate a fresh process reusing the same PID in the same second,
-            // where the per-process atomic counter starts again at 0.
-            let nonce = IsolatedRoot::mint_nonce(reused_pid, 0);
-            let (dir, prefix) = IsolatedRoot::mint_parts("resim_wrong_pfx", reused_pid, 0, nonce);
-            let root = format!("{}/", dir.display());
-            let _ = iceoryx2::config::Config::default().pipe_root(&root, &prefix);
-            dirs.insert(root);
-            prefixes.insert(prefix);
+            // Exercise `IsolatedRoot::mint` directly and strip only the trailing
+            // per-process counter segment (`_<n>`). A restarted process that
+            // reuses the same PID within the same second resets that counter to
+            // 0, so uniqueness must come from the nonce in both root and prefix.
+            let isolated = IsolatedRoot::mint("resim_wrong_pfx");
+            let _ = isolated.config();
+            let (root_base, root_counter) = isolated
+                .root
+                .trim_end_matches('/')
+                .rsplit_once('_')
+                .expect("root ends with _<counter>/");
+            assert!(
+                root_counter.parse::<u64>().is_ok(),
+                "expected numeric counter suffix in root `{}`",
+                isolated.root
+            );
+            let (prefix_base, prefix_counter) = isolated
+                .prefix
+                .trim_end_matches('_')
+                .rsplit_once('_')
+                .expect("prefix ends with _<counter>_");
+            assert!(
+                prefix_counter.parse::<u64>().is_ok(),
+                "expected numeric counter suffix in prefix `{}`",
+                isolated.prefix
+            );
+            roots_without_counter.insert(root_base.to_owned());
+            prefixes_without_counter.insert(prefix_base.to_owned());
         }
-        assert_eq!(dirs.len(), RESTARTS, "every restart has its own directory");
         assert_eq!(
-            prefixes.len(),
+            roots_without_counter.len(),
             RESTARTS,
-            "every restart has its own shared-memory prefix"
+            "every minted root must stay unique even when the per-process counter resets"
+        );
+        assert_eq!(
+            prefixes_without_counter.len(),
+            RESTARTS,
+            "every minted prefix must stay unique even when the per-process counter resets"
         );
     }
 

@@ -313,21 +313,52 @@ fn ran_in_own_process(test: &str) -> bool {
 
 #[test]
 fn stray_child_env_var_does_not_skip_isolation() {
-    let root = IsolatedRoot::mint("rmwcn_tok");
-    let root_path = std::path::Path::new(&root.root);
-    let config_dir = root_path.join("config");
-    std::fs::create_dir(&config_dir).expect("config directory");
+    const PROBE_ENV: &str = "CERULION_STRAY_CHILD_ENV_PROBE";
+    const TEST_NAME: &str = "stray_child_env_var_does_not_skip_isolation";
 
-    let test = "a_relative_ros_name_is_refused_loudly_and_never_prefixed";
-    assert!(!is_spawned_child(test, None, root_path));
-    assert!(!is_spawned_child(test, Some("1"), root_path));
+    if std::env::var_os(PROBE_ENV).is_none() {
+        let output = std::process::Command::new(std::env::current_exe().expect("current_exe"))
+            .args(["--exact", TEST_NAME, "--test-threads=1"])
+            .env(PROBE_ENV, "1")
+            .env(CHILD_ENV, "1")
+            .output()
+            .expect("spawn probe with stray child marker");
+        let stdout = String::from_utf8_lossy(&output.stdout);
+        assert!(
+            output.status.success() && stdout.contains("1 passed"),
+            "probe with stray {CHILD_ENV}=1 failed: {stdout}\n{}",
+            String::from_utf8_lossy(&output.stderr)
+        );
+        return;
+    }
 
-    let token = format!("{}:{:016x}:{test}", std::process::id(), child_nonce());
-    std::fs::write(root_path.join(CHILD_TOKEN_REL_PATH), &token).expect("write token");
+    if ran_in_own_process(TEST_NAME) {
+        return;
+    }
 
-    assert!(!is_spawned_child(test, Some("1"), root_path));
-    assert!(!is_spawned_child("other_test", Some(&token), root_path));
-    assert!(is_spawned_child(test, Some(&token), root_path));
+    // Reached only inside the isolated child spawned by `ran_in_own_process`.
+    // If `ran_in_own_process` trusted the stray `CERULION_CANONICAL_NAMES_CHILD=1`,
+    // this body would run in the probe parent without an isolated root or token.
+    let marker = std::env::var(CHILD_ENV).expect("wrapper sets child marker");
+    assert_ne!(
+        marker, "1",
+        "stray inherited {CHILD_ENV}=1 must not bypass isolation"
+    );
+    let file_token = std::fs::read_to_string(CHILD_TOKEN_REL_PATH)
+        .expect("isolated child must run in a root containing config/child.token");
+    assert_eq!(marker, file_token);
+    assert!(
+        std::path::Path::new("config/iceoryx2.toml").is_file(),
+        "isolated child must run in a root containing config/iceoryx2.toml"
+    );
+    assert!(
+        !is_spawned_child(
+            "other_test",
+            Some(&marker),
+            &std::env::current_dir().unwrap()
+        ),
+        "child marker must remain bound to its own test name"
+    );
 }
 
 unsafe fn setup_node(name: &str) -> (*mut ffi::rmw_node_t, Box<ffi::rmw_init_options_t>) {
