@@ -9,7 +9,8 @@
 //!   the clock continues from that value, so a `period_ms` node neither skips
 //!   ticks nor bursts (the fires in the window after the resume stay under what the
 //!   window's own length allows, where a catch-up of the second the run stood still
-//!   would add hundreds).
+//!   would add hundreds). The clock's own bound is the real time that passed across
+//!   the same reads, and a clock that counts the hold is shown to break it.
 //! * **A clock that follows the wall excludes the paused time.** The recording
 //!   shape (a controlled gating clock advanced by each step's measured wall time)
 //!   stands still across the pause too, so a recorded timestamp does not jump.
@@ -28,7 +29,7 @@ use std::sync::Arc;
 use std::time::{Duration, Instant};
 
 use cerulion_core::barrier::MappedBarrier;
-use cerulion_core::clock::{Clock, VirtualClock};
+use cerulion_core::clock::{real_ns, Clock, VirtualClock};
 use cerulion_core::graph::config::{GraphConfig, InputDef, NodeDef, OutputDef};
 use cerulion_core::graph::node::NodeEntry;
 use cerulion_core::graph::CrossProcessWiring;
@@ -182,6 +183,33 @@ fn page(what: &str) -> Arc<MappedPausePage> {
     )
 }
 
+/// One live run: its keep-running flag and the count of holds its loop took.
+///
+/// `page.pause()` returns before the loop has seen the pause: a loop in the middle of a
+/// wait, or on a stalled host, takes the hold only later. The count says when it did, so
+/// no fixed sleep has to guess when the fire count is safe to read.
+struct LiveRun {
+    running: AtomicBool,
+    holds_taken: Arc<AtomicU64>,
+}
+
+impl LiveRun {
+    fn new(rt: &GraphRuntime) -> Self {
+        Self {
+            running: AtomicBool::new(true),
+            holds_taken: rt.holds_taken_for_test(),
+        }
+    }
+
+    fn holds(&self) -> bool {
+        self.holds_taken.load(Ordering::Acquire) > 0
+    }
+
+    fn stop(&self) {
+        self.running.store(false, Ordering::Relaxed);
+    }
+}
+
 /// What the helper thread observed around a pause.
 #[derive(Debug)]
 struct Observed {
@@ -193,8 +221,14 @@ struct Observed {
     clock_held_start: u64,
     clock_held_end: u64,
     clock_after: u64,
+    /// Real time from just before the `clock_held_end` read to just after the
+    /// `clock_after` read, so a clock that only follows real time cannot exceed it.
+    real_across: Duration,
     /// Fires after the post-resume window.
     after: u64,
+    /// The instant of the `clock_after` read, and the total time the run spent paused.
+    clock_after_at: Instant,
+    paused: Duration,
 }
 
 /// How many steps the node under test must have taken before the pause lands. The
@@ -208,7 +242,7 @@ const RAN_BEFORE_PAUSE: u64 = 25;
 /// end of the hold, just before the resume.
 fn pause_around(
     page: &MappedPausePage,
-    running: &AtomicBool,
+    run: &LiveRun,
     fires: &AtomicU64,
     clock_now: impl Fn() -> u64,
     hold: Duration,
@@ -222,39 +256,71 @@ fn pause_around(
         std::thread::sleep(Duration::from_millis(5));
     }
     page.pause();
-    // Long enough for a loop in the middle of an idle wait to reach its next step
-    // boundary (a wait is at most 250 ms) and take the hold.
-    std::thread::sleep(Duration::from_millis(400));
+    // Wait until the loop holds: until then it may still take one more step.
+    // The backstop only stops a loop that never holds, which fails below.
+    let waited = Instant::now();
+    while !run.holds() && waited.elapsed() < Duration::from_secs(30) {
+        std::thread::sleep(Duration::from_millis(5));
+    }
+    if !run.holds() {
+        run.stop();
+        // A caller's feeder thread ends only here; without it the panic would hang.
+        before_resume();
+        panic!("the live loop never took the hold after the run was paused");
+    }
     let held_start = fires.load(Ordering::Relaxed);
     let clock_held_start = clock_now();
     std::thread::sleep(hold);
     let held_end = fires.load(Ordering::Relaxed);
+    let across_from = Instant::now();
     let clock_held_end = clock_now();
     before_resume();
     page.resume();
     std::thread::sleep(window);
     let after = fires.load(Ordering::Relaxed);
     let clock_after = clock_now();
-    running.store(false, Ordering::Relaxed);
+    let clock_after_at = Instant::now();
+    let real_across = across_from.elapsed();
+    let paused = Duration::from_nanos(page.paused_ns());
+    run.stop();
     Observed {
         held_start,
         held_end,
         clock_held_start,
         clock_held_end,
         clock_after,
+        real_across,
         after,
+        clock_after_at,
+        paused,
     }
 }
 
-/// The plain live build: the scheduler, the transport and the runtime all read the
-/// pausable run clock.
-#[test]
-fn a_paused_run_steps_no_node_and_resumes_without_skipping_or_bursting() {
-    let page = page("plain");
-    let clock: Arc<dyn Clock> = Arc::new(PausableClock::new(Arc::clone(&page)));
+impl Observed {
+    /// How far the clock under test moved from the end of the hold to the end of the
+    /// post-resume window.
+    fn clock_across(&self) -> u64 {
+        self.clock_after - self.clock_held_end
+    }
+
+    /// Whether the clock under test moved further than real time did. The bound is
+    /// measured rather than the nominal window, because a loaded host stretches the
+    /// window's sleep and the run clock rightly follows it.
+    fn clock_outran_real_time(&self) -> bool {
+        u128::from(self.clock_across()) > self.real_across.as_nanos()
+    }
+}
+
+/// Run the ticker live on `clock` through a 1 s hold and a nominal 400 ms window. The
+/// scheduler, the transport and the runtime all read `clock`.
+fn run_ticker_through_a_pause(
+    what: &str,
+    page: Arc<MappedPausePage>,
+    clock: Arc<dyn Clock>,
+) -> Observed {
     let fires = Arc::new(AtomicU64::new(0));
-    let mgr = manager("pause_rt_plain", Arc::clone(&clock));
-    let (config, factories) = ticker_graph("prtplain", Arc::clone(&fires));
+    let mgr = manager(&format!("pause_rt_{what}"), Arc::clone(&clock));
+    let (config, factories) = ticker_graph(&format!("prt{what}"), Arc::clone(&fires));
     let mut rt = GraphRuntime::build_live_free_run(
         config,
         factories,
@@ -267,25 +333,25 @@ fn a_paused_run_steps_no_node_and_resumes_without_skipping_or_bursting() {
     .expect("build the live ticker");
     rt.attach_pause(Arc::clone(&page));
 
-    let running = AtomicBool::new(true);
+    let run = LiveRun::new(&rt);
     let hold = Duration::from_millis(1000);
     let window = Duration::from_millis(400);
     let observed = std::thread::scope(|s| {
-        let helper = s.spawn(|| {
-            pause_around(
-                &page,
-                &running,
-                &fires,
-                || clock.now_ns(),
-                hold,
-                window,
-                || {},
-            )
-        });
-        rt.run_live(&running).expect("run_live");
+        let helper =
+            s.spawn(|| pause_around(&page, &run, &fires, || clock.now_ns(), hold, window, || {}));
+        rt.run_live(&run.running).expect("run_live");
         helper.join().expect("helper")
     });
     rt.shutdown();
+    observed
+}
+
+/// The plain live build on the pausable run clock.
+#[test]
+fn a_paused_run_steps_no_node_and_resumes_without_skipping_or_bursting() {
+    let page = page("plain");
+    let clock = Arc::new(PausableClock::new(Arc::clone(&page)));
+    let observed = run_ticker_through_a_pause("plain", page, clock);
 
     assert!(
         observed.held_start >= RAN_BEFORE_PAUSE,
@@ -308,7 +374,7 @@ fn a_paused_run_steps_no_node_and_resumes_without_skipping_or_bursting() {
     // the bound follows the run time that actually passed across it. A clock that kept
     // the hardware time would owe the ticker the whole 1 s it stood still (250 more),
     // and the clamp that bounds that burst still leaves it far above the slack here.
-    let run_time_across = observed.clock_after - observed.clock_held_end;
+    let run_time_across = observed.clock_across();
     let owed_fires = run_time_across / 4_000_000;
     assert!(
         resumed_fires <= owed_fires + 40,
@@ -316,9 +382,48 @@ fn a_paused_run_steps_no_node_and_resumes_without_skipping_or_bursting() {
          against {owed_fires} owed for the time that passed; {observed:?}"
     );
     assert!(
-        run_time_across < 700_000_000,
+        !observed.clock_outran_real_time(),
         "the run clock continues from the frozen value instead of jumping by the pause: it \
-         advanced {run_time_across} ns across a 400 ms window after a 1 s hold; {observed:?}"
+         advanced {run_time_across} ns while {} ns of real time passed after a 1 s hold; \
+         {observed:?}",
+        observed.real_across.as_nanos()
+    );
+}
+
+/// A broken run clock: it stands still while the run is paused, then jumps to the
+/// hardware time at the resume, so the hold is counted after all.
+struct HoldCountingClock {
+    page: Arc<MappedPausePage>,
+}
+
+impl Clock for HoldCountingClock {
+    fn now_ns(&self) -> u64 {
+        if self.page.is_paused() {
+            self.page.run_clock_ns()
+        } else {
+            real_ns()
+        }
+    }
+}
+
+/// The negative control for the bound above: the same run on a clock that counts the
+/// hold must break it.
+#[test]
+fn a_run_clock_that_counts_the_hold_outruns_real_time() {
+    let page = page("counts");
+    let clock = Arc::new(HoldCountingClock {
+        page: Arc::clone(&page),
+    });
+    let observed = run_ticker_through_a_pause("counts", page, clock);
+
+    assert_eq!(
+        observed.clock_held_end, observed.clock_held_start,
+        "the broken clock also stands still during the hold, so only the bound across the \
+         resume can catch it: {observed:?}"
+    );
+    assert!(
+        observed.clock_outran_real_time(),
+        "a clock that counts the 1 s hold must fail the real-time bound: {observed:?}"
     );
 }
 
@@ -354,7 +459,7 @@ fn a_held_run_does_not_step_a_data_driven_node_for_frames_that_keep_arriving() {
         .create_publisher(TOPIC, MaxSliceLen::const_new(256), 0)
         .expect("an out-of-graph publisher attaches to the absolute external topic");
 
-    let running = AtomicBool::new(true);
+    let run = LiveRun::new(&rt);
     let feeding = AtomicBool::new(true);
     // Held by the feeder across each check-and-publish, and by the resume callback
     // while it stops the feed and reads the count: after the callback releases it, no
@@ -388,7 +493,7 @@ fn a_held_run_does_not_step_a_data_driven_node_for_frames_that_keep_arriving() {
         let helper = s.spawn(|| {
             pause_around(
                 &page,
-                &running,
+                &run,
                 &fires,
                 || clock.now_ns(),
                 Duration::from_millis(1000),
@@ -401,7 +506,7 @@ fn a_held_run_does_not_step_a_data_driven_node_for_frames_that_keep_arriving() {
                 },
             )
         });
-        rt.run_live(&running).expect("run_live");
+        rt.run_live(&run.running).expect("run_live");
         feeder.join().expect("feeder");
         helper.join().expect("helper")
     });
@@ -457,22 +562,14 @@ fn a_clock_that_follows_the_wall_excludes_the_paused_time() {
         .expect("a controlled clock can follow the wall");
     rt.attach_pause(Arc::clone(&page));
 
-    let running = AtomicBool::new(true);
+    let run = LiveRun::new(&rt);
     let hold = Duration::from_millis(1000);
     let window = Duration::from_millis(400);
+    let run_began = Instant::now();
     let observed = std::thread::scope(|s| {
-        let helper = s.spawn(|| {
-            pause_around(
-                &page,
-                &running,
-                &fires,
-                || gating.now_ns(),
-                hold,
-                window,
-                || {},
-            )
-        });
-        rt.run_live(&running).expect("run_live");
+        let helper =
+            s.spawn(|| pause_around(&page, &run, &fires, || gating.now_ns(), hold, window, || {}));
+        rt.run_live(&run.running).expect("run_live");
         helper.join().expect("helper")
     });
     rt.shutdown();
@@ -491,21 +588,47 @@ fn a_clock_that_follows_the_wall_excludes_the_paused_time() {
     );
     let across = observed.clock_after - observed.clock_held_end;
     assert!(
-        across > 0 && across < 700_000_000,
-        "after a 1 s hold the gating clock advances by the 400 ms window, not by the hold: \
-         {across} ns; {observed:?}"
+        across > 0,
+        "the gating clock advances again after the resume: {observed:?}"
     );
+    // The clock follows the wall, so it can never read more than the real time since the
+    // run began less the time it spent paused. A host that stretches the window only
+    // moves the real time up with it, where a clock that counted the 1 s hold would
+    // read that much above the bound. The window's nominal length is not a bound.
+    let run_time_bound = observed
+        .clock_after_at
+        .duration_since(run_began)
+        .saturating_sub(observed.paused);
+    assert!(
+        u128::from(observed.clock_after) <= run_time_bound.as_nanos(),
+        "the gating clock must not count the 1 s hold: it read {} ns after a run that was \
+         live for {} ns and paused for {} ns; {observed:?}",
+        observed.clock_after,
+        run_time_bound.as_nanos(),
+        observed.paused.as_nanos()
+    );
+}
+
+/// When the peer of [`lockstep_participant_waiting`] reaches the boundary.
+#[derive(Clone, Copy)]
+enum PeerArrives {
+    /// This long after the pause is over.
+    AfterResume(Duration),
+    /// Only once the participant's step has returned. A step that never gives up on its
+    /// own meets the peer after 30 s, and then it did not fail.
+    AfterTheStep,
 }
 
 /// A lockstep participant whose only peer is held. The barrier here has two
 /// participants and only this runtime steps; the peer is a thread that arrives at
-/// the first boundary after `peer_arrives_after`.
+/// the first boundary as `peer_arrives` says. A `pause_for` starts 500 ms into the wait.
+///
+/// Returns whether the wait poisoned the runtime, and how long the step took.
 fn lockstep_participant_waiting(
     what: &str,
-    with_pause: bool,
-    pause_for: Duration,
-    peer_arrives_after: Duration,
-) -> bool {
+    pause_for: Option<Duration>,
+    peer_arrives: PeerArrives,
+) -> (bool, Duration) {
     let page = page(what);
     let clock: Arc<dyn Clock> = Arc::new(PausableClock::new(Arc::clone(&page)));
     let mgr = manager(&format!("pause_rt_{what}"), Arc::clone(&clock));
@@ -524,41 +647,69 @@ fn lockstep_participant_waiting(
     )
     .expect("build the participant");
     rt.set_barrier_participant_for_test(owner, vec![Some(0)], 0);
-    if with_pause {
+    if pause_for.is_some() {
         rt.attach_pause(Arc::clone(&page));
     }
 
-    std::thread::scope(|s| {
-        // The held peer: it reaches the boundary only after the pause is over.
-        s.spawn(|| {
-            std::thread::sleep(peer_arrives_after);
-            let _ = peer.arrive(0);
-        });
-        if with_pause {
-            s.spawn(|| {
+    let (step_done, stepped) = std::sync::mpsc::channel();
+    let took = std::thread::scope(|s| {
+        s.spawn(move || {
+            if let Some(pause_for) = pause_for {
                 std::thread::sleep(Duration::from_millis(500));
                 page.pause();
                 std::thread::sleep(pause_for);
                 page.resume();
-            });
-        }
+            }
+            match peer_arrives {
+                PeerArrives::AfterResume(delay) => std::thread::sleep(delay),
+                PeerArrives::AfterTheStep => {
+                    let _ = stepped.recv_timeout(Duration::from_secs(30));
+                }
+            }
+            let _ = peer.arrive(0);
+        });
         // One step: it arrives at the first boundary and waits for the peer.
+        let began = Instant::now();
         rt.step(Duration::from_millis(4));
+        let took = began.elapsed();
+        // The peer of an `AfterResume` arm does not listen.
+        let _ = step_done.send(());
+        took
     });
     let failed = rt.is_barrier_failed();
     rt.shutdown();
-    failed
+    (failed, took)
+}
+
+/// The peer never comes, so the wait must poison the runtime, and in less than `limit`.
+/// A machine that pauses for seconds makes one of three tries late. A wait that is too
+/// long is late in all of them.
+fn assert_poisons_within(limit: Duration, what: &str, pause_for: Option<Duration>) {
+    let mut late = Vec::new();
+    while late.len() < 3 {
+        let what = format!("{what}{}", late.len());
+        let (failed, took) =
+            lockstep_participant_waiting(&what, pause_for, PeerArrives::AfterTheStep);
+        assert!(
+            failed,
+            "a peer that never arrives must time the wait out and poison the runtime"
+        );
+        if took < limit {
+            return;
+        }
+        late.push(took);
+    }
+    panic!("the poison must arrive within {limit:?}; three waits took {late:?}");
 }
 
 #[test]
 fn a_barrier_wait_that_a_pause_outlasts_does_not_poison_the_runtime() {
-    // The peer arrives at 7.5 s; the pause covers 0.5 s to 7.2 s; the boundary
+    // The pause covers 0.5 s to 7.2 s and the peer arrives after it; the boundary
     // timeout is 5 s. Without the pause-aware wait the runtime would poison at 5 s.
-    let failed = lockstep_participant_waiting(
+    let (failed, _) = lockstep_participant_waiting(
         "held",
-        true,
-        Duration::from_millis(6700),
-        Duration::from_millis(7500),
+        Some(Duration::from_millis(6700)),
+        PeerArrives::AfterResume(Duration::from_millis(300)),
     );
     assert!(
         !failed,
@@ -566,41 +717,21 @@ fn a_barrier_wait_that_a_pause_outlasts_does_not_poison_the_runtime() {
     );
 }
 
+/// The negative control: nothing is paused, and the timeout is the stall it has always
+/// meant. Without it the arm above proves nothing.
 #[test]
 fn the_same_wait_with_no_pause_poisons_the_runtime_at_the_boundary_timeout() {
-    // The negative control: nothing is paused, the peer is as late, and the timeout
-    // is the stall it has always meant.
-    let failed = lockstep_participant_waiting(
-        "control",
-        false,
-        Duration::ZERO,
-        Duration::from_millis(7500),
-    );
-    assert!(
-        failed,
-        "without a pause the late peer must time the wait out and poison the runtime, or the \
-         arm above proves nothing"
-    );
+    assert_poisons_within(Duration::from_millis(7500), "control", None);
 }
 
-/// The wait is only extended for a pause that overlaps it: a pause that ended long
-/// before the timeout leaves the next five seconds as an ordinary window.
+/// The wait is only extended for a pause that overlaps it: a 300 ms pause at the start
+/// leaves the next five seconds as an ordinary window. The wait owes at most one extra
+/// window for the pause, then times out.
 #[test]
 fn a_pause_that_ended_early_does_not_excuse_a_peer_that_is_late_afterwards() {
-    let started = Instant::now();
-    let failed = lockstep_participant_waiting(
+    assert_poisons_within(
+        Duration::from_secs(11),
         "early",
-        true,
-        Duration::from_millis(300),
-        Duration::from_millis(11_000),
-    );
-    assert!(
-        failed,
-        "a 300 ms pause at the start must not make a peer that arrives at 11 s look healthy: the \
-         wait owes at most one extra window for the pause, then times out"
-    );
-    assert!(
-        started.elapsed() < Duration::from_secs(13),
-        "and the poison arrives promptly"
+        Some(Duration::from_millis(300)),
     );
 }

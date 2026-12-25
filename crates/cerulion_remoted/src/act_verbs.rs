@@ -17,10 +17,10 @@
 //! are [`cerulion_msgio`]'s, the same ones `cerulion topic pub`,
 //! `service call` and `topic snapshot` run on a desk.
 //!
-//! `topic-publish` and `service-call` check only the e-stop, not the control
-//! lease: each is refused while the e-stop latch (`cerud::lease::ControlLease`)
-//! is engaged or an engage is counted on the [`EstopLease`], a running
-//! publish or call stops at the next check (every 10 ms) after either, and
+//! `topic-publish` and `service-call` check the e-stop, then the control
+//! lease. For the e-stop, each is refused while the e-stop latch
+//! (`cerud::lease::ControlLease`) is engaged or an engage is counted on the
+//! [`EstopLease`], a running publish or call stops at the next check (every 10 ms) after either, and
 //! each `topic-publish` frame and the `service-call` request are sent only
 //! while the verb holds the lease's lock and reads, under it, the latch clear
 //! and no engage counted. The publishers those sends go through are built
@@ -40,9 +40,9 @@
 //!
 //! Every act verb answers in one order. `topic-publish` and `service-call`
 //! read the e-stop first, so while it holds every call to them is refused
-//! with the e-stop reason. Each verb then checks its arguments (required
-//! keys, numbers and limits, and for those two verbs that the type resolves
-//! on this robot) before it reads anything in shared memory, so such a
+//! with the e-stop reason, and check the control lease next. Each verb then
+//! checks its arguments (required keys, numbers and limits, and for those two
+//! verbs that the type resolves on this robot) before it reads anything in shared memory, so such a
 //! malformed request is a usage error whatever the topic's state. Only then
 //! does it read the topic's network mirror marker and remote access policy
 //! and take the topic's remote lease. The `message` or `request` text itself
@@ -56,12 +56,12 @@
 use std::collections::BTreeSet;
 use std::path::PathBuf;
 use std::sync::atomic::AtomicBool;
-use std::sync::Arc;
+use std::sync::{Arc, OnceLock};
 use std::time::{Duration, Instant};
 
 use cerud::lease::EstopState;
 use cerud::transport::CallerIdentity;
-use cerud::verbs::VerbHandler;
+use cerud::verbs::{ExecutionContext, LivenessProbeOutcome, VerbHandler};
 use cerud::{CerudError, CerudResult};
 use cerulion_core::wire::{MaxSliceLen, WireHeader};
 use cerulion_core::{Clock, FullQueueSend, RealClock, ReinjectOutcome, TransportManager};
@@ -121,6 +121,24 @@ const MAX_TIMEOUT: Duration = Duration::from_secs(60);
 /// The longest a `topic-publish` may run in all (subscriber wait plus
 /// frames), inside the ops session's 120 s deadline.
 const MAX_PUBLISH_SPAN: Duration = Duration::from_secs(90);
+
+/// Maximum allowed span from the first message to the last message of a remote
+/// `topic-publish` request.
+pub const MAX_REMOTE_PUBLISH_SPAN: Duration = Duration::from_millis(500);
+
+/// Grace margin above [`MAX_REMOTE_PUBLISH_SPAN`] before a slow publish is
+/// stopped, so normal scheduler jitter does not drop the last message of an
+/// exact-500 ms request.
+pub const REMOTE_PUBLISH_OVERRUN_MARGIN: Duration = Duration::from_millis(50);
+
+/// If the first frame of a non-single-shot remote publish would go out more
+/// than this long after the robot read the request, the robot probes whether
+/// the client's transport is still reachable before publishing.
+pub const CLIENT_LIVENESS_AGE_THRESHOLD: Duration = Duration::from_millis(100);
+
+/// Total time budget for the client reachability probe, including opening the
+/// one-way QUIC stream and waiting for acknowledgement.
+pub const CLIENT_LIVENESS_PROBE_TIMEOUT: Duration = Duration::from_secs(1);
 
 /// When the watcher stops a `topic-publish` that is still running: the 90 s
 /// span the request was checked against plus room for the encode and the
@@ -298,8 +316,176 @@ enum Stop {
     LeaseRequired,
     /// The embedded host runtime is shutting down.
     Shutdown,
+    /// The client connection closed or the ops session deadline fired.
+    ConnectionClosed,
+    /// The client reachability probe did not receive acknowledgement in time.
+    ClientUnconfirmed,
+    /// Publishing ran longer than [`MAX_REMOTE_PUBLISH_SPAN`] plus
+    /// [`REMOTE_PUBLISH_OVERRUN_MARGIN`] after the first frame was sent.
+    SlowRun,
     /// The deadline passed.
     Deadline,
+}
+
+#[derive(Clone)]
+struct SlowRunWatch {
+    first_send_at: Arc<OnceLock<Instant>>,
+    frames_done: Arc<AtomicBool>,
+    limit: Duration,
+    /// Clock the slow-run cut-off reads.
+    clock: CutoffClock,
+}
+
+/// Test-only clock for the slow-run cut-off. It starts at a real `Instant`
+/// and moves only when a test advances it, so cut-off tests do not depend on
+/// how late the OS wakes a sleeping thread. Shipped builds have no such clock
+/// and read `Instant::now()`.
+#[cfg(test)]
+#[derive(Clone, Debug)]
+struct CutoffTestClock(Arc<std::sync::Mutex<(Instant, Duration)>>);
+
+#[cfg(test)]
+impl CutoffTestClock {
+    fn new() -> Self {
+        Self(Arc::new(std::sync::Mutex::new((
+            Instant::now(),
+            Duration::ZERO,
+        ))))
+    }
+
+    fn now(&self) -> Instant {
+        let (origin, offset) = *self.0.lock().unwrap_or_else(|e| e.into_inner());
+        origin + offset
+    }
+
+    fn advance(&self, by: Duration) {
+        self.0.lock().unwrap_or_else(|e| e.into_inner()).1 += by;
+    }
+}
+
+/// The clock the slow-run cut-off reads, in the watcher and in both send
+/// gates. In shipped builds it holds no state and `now()` is
+/// `Instant::now()`. In tests it can follow a [`CutoffTestClock`] that the
+/// test advances.
+#[derive(Clone, Debug, Default)]
+struct CutoffClock {
+    #[cfg(test)]
+    controlled: Option<CutoffTestClock>,
+}
+
+impl CutoffClock {
+    fn now(&self) -> Instant {
+        #[cfg(test)]
+        if let Some(clock) = &self.controlled {
+            return clock.now();
+        }
+        Instant::now()
+    }
+
+    /// Follow `clock` instead of `Instant::now()`.
+    #[cfg(test)]
+    fn follow(clock: CutoffTestClock) -> Self {
+        Self {
+            controlled: Some(clock),
+        }
+    }
+
+    /// Move the controlled clock forward by `by`. Does nothing when the clock
+    /// reads `Instant::now()`.
+    #[cfg(test)]
+    fn advance(&self, by: Duration) {
+        if let Some(clock) = &self.controlled {
+            clock.advance(by);
+        }
+    }
+}
+
+/// Exact span from the first message to the last message of `times` messages
+/// at `rate_hz`: zero for a single message, `(times - 1) / rate` otherwise.
+/// Computing directly from `(times - 1) / rate` avoids refusing exact-500 ms
+/// inputs whose per-frame period rounds up by a nanosecond (for example
+/// 4 at 6 Hz or 31 at 60 Hz).
+pub(crate) fn first_to_last_span(times: u64, rate_hz: Option<f64>) -> Duration {
+    if times <= 1 {
+        return Duration::ZERO;
+    }
+    let rate = rate_hz.unwrap_or(publish::DEFAULT_REPEAT_RATE_HZ);
+    if !(rate.is_finite() && rate > 0.0) {
+        return Duration::MAX;
+    }
+    let secs = ((times - 1) as f64) / rate;
+    Duration::try_from_secs_f64(secs).unwrap_or(Duration::MAX)
+}
+
+fn trim_decimal(mut raw: String) -> String {
+    if raw.contains('.') {
+        while raw.ends_with('0') {
+            raw.pop();
+        }
+        if raw.ends_with('.') {
+            raw.pop();
+        }
+    }
+    raw
+}
+
+fn format_rate_clause(rate_hz: Option<f64>) -> String {
+    match rate_hz {
+        None => "at the default 1 Hz".to_string(),
+        Some(rate) => {
+            let formatted = if rate.fract() == 0.0 && rate.abs() < 1e15 {
+                format!("{rate:.0}")
+            } else {
+                let fixed = trim_decimal(format!("{rate:.6}"));
+                // A small valid rate such as 0.0000001 rounds to 0 at six decimals.
+                if fixed
+                    .trim_start_matches('-')
+                    .chars()
+                    .all(|c| c == '0' || c == '.')
+                {
+                    format!("{rate}")
+                } else {
+                    fixed
+                }
+            };
+            format!("at {formatted} Hz")
+        }
+    }
+}
+
+fn format_publish_span(span: Duration) -> String {
+    if span >= Duration::from_secs(100_000_000) {
+        return "more than 500 ms".to_string();
+    }
+    if span >= Duration::from_secs(1) {
+        let secs = span.as_secs_f64();
+        let raw = if secs >= 10.0 {
+            format!("{secs:.1}")
+        } else {
+            format!("{secs:.3}")
+        };
+        return format!("{} s", trim_decimal(raw));
+    }
+    let micros = span.as_micros();
+    if micros >= 501_000 {
+        format!("{} ms", (micros + 500) / 1_000)
+    } else if micros >= 500_100 {
+        format!(
+            "{} ms",
+            trim_decimal(format!("{:.1}", (micros as f64) / 1_000.0))
+        )
+    } else {
+        "over 500 ms".to_string()
+    }
+}
+
+fn remote_publish_span_refusal(times: u64, rate_hz: Option<f64>, span: Duration) -> CerudError {
+    let limit_ms = MAX_REMOTE_PUBLISH_SPAN.as_millis();
+    usage(format!(
+        "remote publish refused: {times} frames {} would span {} from first to last, over the {limit_ms} ms limit. Nothing was published. Send fewer frames, or raise --rate so the first-to-last span is {limit_ms} ms or less.",
+        format_rate_clause(rate_hz),
+        format_publish_span(span),
+    ))
 }
 
 /// Run `op` with a running flag that a watcher thread clears when, given
@@ -312,8 +498,23 @@ fn watched_with_shutdown<R>(
     shutdown: Option<&Arc<AtomicBool>>,
     op: impl FnOnce(&AtomicBool) -> R,
 ) -> (R, Option<Stop>) {
+    watched_with_controls(lease, verb, deadline, shutdown, None, None, op)
+}
+
+fn watched_with_controls<R>(
+    lease: &EstopLease,
+    verb: &'static str,
+    deadline: Option<Instant>,
+    shutdown: Option<&Arc<AtomicBool>>,
+    cancel: Option<&Arc<AtomicBool>>,
+    slow_run: Option<SlowRunWatch>,
+    op: impl FnOnce(&AtomicBool) -> R,
+) -> (R, Option<Stop>) {
     if shutdown.is_some_and(|flag| flag.load(std::sync::atomic::Ordering::Relaxed)) {
         return (op(&AtomicBool::new(false)), Some(Stop::Shutdown));
+    }
+    if cancel.is_some_and(|flag| flag.load(std::sync::atomic::Ordering::Acquire)) {
+        return (op(&AtomicBool::new(false)), Some(Stop::ConnectionClosed));
     }
     if refuse_under_estop(lease, verb).is_err() {
         return (op(&AtomicBool::new(false)), Some(Stop::Estop));
@@ -321,11 +522,12 @@ fn watched_with_shutdown<R>(
     let running = Arc::new(AtomicBool::new(true));
     let done = Arc::new(AtomicBool::new(false));
     let watcher = {
-        let (running, done, lease, shutdown) = (
+        let (running, done, lease, shutdown, cancel) = (
             running.clone(),
             done.clone(),
             lease.clone(),
             shutdown.cloned(),
+            cancel.cloned(),
         );
         std::thread::spawn(move || {
             while !done.load(std::sync::atomic::Ordering::Relaxed) {
@@ -334,15 +536,28 @@ fn watched_with_shutdown<R>(
                     .is_some_and(|flag| flag.load(std::sync::atomic::Ordering::Relaxed))
                 {
                     Some(Stop::Shutdown)
+                } else if cancel
+                    .as_ref()
+                    .is_some_and(|flag| flag.load(std::sync::atomic::Ordering::Acquire))
+                {
+                    Some(Stop::ConnectionClosed)
                 } else if deadline.is_some_and(|at| Instant::now() >= at) {
                     Some(Stop::Deadline)
+                } else if slow_run.as_ref().is_some_and(|watch| {
+                    !watch.frames_done.load(std::sync::atomic::Ordering::Acquire)
+                        && watch
+                            .first_send_at
+                            .get()
+                            .is_some_and(|at| watch.clock.now() >= *at + watch.limit)
+                }) {
+                    Some(Stop::SlowRun)
                 } else if estop_reads_engaged(&lease) {
                     Some(Stop::Estop)
                 } else {
                     None
                 };
                 if stop.is_some() {
-                    running.store(false, std::sync::atomic::Ordering::Relaxed);
+                    running.store(false, std::sync::atomic::Ordering::Release);
                     return stop;
                 }
                 std::thread::sleep(ESTOP_POLL); // ALLOW: e-stop/shutdown watch for one act verb, ends with it
@@ -416,6 +631,13 @@ enum SendGateOutcome {
     LeaseRequired,
 }
 
+/// Result of [`send_unless_blocked_or_defer`].
+enum GateStep {
+    Done(SendGateOutcome),
+    /// The gate checks passed, but `proceed` asked not to send yet.
+    Deferred,
+}
+
 /// Run `send` while holding `lease`'s lock, if under that lock its e-stop
 /// latch reads clear, no engage is counted, and the caller is permitted under
 /// the live control lease at `lease.mono_now_ns()` (re-checking active holder
@@ -427,46 +649,204 @@ fn send_unless_blocked(
     admitted_token: Option<u64>,
     send: &mut dyn FnMut(),
 ) -> SendGateOutcome {
+    match send_unless_blocked_or_defer(lease, caller_id, admitted_token, &mut || true, send) {
+        GateStep::Done(outcome) => outcome,
+        GateStep::Deferred => unreachable!("proceed always returns true here"),
+    }
+}
+
+/// [`send_unless_blocked`], except that once the checks pass, `proceed` runs
+/// while the lease lock is still held. When `proceed` returns false, `send`
+/// does not run, and the result is [`GateStep::Deferred`].
+fn send_unless_blocked_or_defer(
+    lease: &EstopLease,
+    caller_id: Option<&str>,
+    admitted_token: Option<u64>,
+    proceed: &mut dyn FnMut() -> bool,
+    send: &mut dyn FnMut(),
+) -> GateStep {
     match lease.lock() {
         Ok(mut latch) => {
             if !matches!(latch.estop(), EstopState::Clear) || lease.engage_pending() {
-                return SendGateOutcome::Estop;
+                return GateStep::Done(SendGateOutcome::Estop);
             }
             let mono_now = lease.mono_now_ns();
             let _ = latch.poll_deadman(mono_now);
             match admitted_token {
                 Some(token) => {
                     let Some(session) = caller_id else {
-                        return SendGateOutcome::LeaseLost;
+                        return GateStep::Done(SendGateOutcome::LeaseLost);
                     };
                     if latch
                         .validate_fencing_token(session, token, mono_now)
                         .is_err()
                     {
-                        return SendGateOutcome::LeaseLost;
+                        return GateStep::Done(SendGateOutcome::LeaseLost);
                     }
                 }
                 None => match latch.active_holder(mono_now) {
-                    Some(holder) => {
-                        if caller_id != Some(holder.session.as_str()) {
-                            return SendGateOutcome::LeaseHeld {
-                                held_by: holder.session.clone(),
-                                role: holder.role.as_str(),
-                                fencing_token: holder.fencing_token,
-                            };
-                        }
+                    Some(holder) if caller_id != Some(holder.session.as_str()) => {
+                        return GateStep::Done(SendGateOutcome::LeaseHeld {
+                            held_by: holder.session.clone(),
+                            role: holder.role.as_str(),
+                            fencing_token: holder.fencing_token,
+                        });
                     }
                     None if lease.require_lease() => {
-                        return SendGateOutcome::LeaseRequired;
+                        return GateStep::Done(SendGateOutcome::LeaseRequired);
                     }
-                    None => {}
+                    Some(_) | None => {}
                 },
             }
+            if !proceed() {
+                return GateStep::Deferred;
+            }
             send();
-            SendGateOutcome::Sent
+            GateStep::Done(SendGateOutcome::Sent)
         }
-        Err(_) => SendGateOutcome::Estop,
+        Err(_) => GateStep::Done(SendGateOutcome::Estop),
     }
+}
+
+/// Slow-run cutoff parameters re-checked under the lease lock before sending.
+#[derive(Clone, Copy)]
+struct SendCutoff<'a> {
+    first_send_at: &'a OnceLock<Instant>,
+    limit: Duration,
+    clock: &'a CutoffClock,
+}
+
+impl SendCutoff<'_> {
+    fn expired(self) -> bool {
+        self.first_send_at
+            .get()
+            .is_some_and(|at| self.clock.now().saturating_duration_since(*at) > self.limit)
+    }
+}
+
+fn gate_interrupted(
+    running: &AtomicBool,
+    cancel: Option<&AtomicBool>,
+    cutoff: Option<SendCutoff<'_>>,
+) -> bool {
+    !running.load(std::sync::atomic::Ordering::Acquire)
+        || cancel.is_some_and(|flag| flag.load(std::sync::atomic::Ordering::Acquire))
+        || cutoff.is_some_and(SendCutoff::expired)
+}
+
+fn interrupted_send_stop(
+    cancel: Option<&AtomicBool>,
+    cutoff: Option<SendCutoff<'_>>,
+    watcher_already_stopped: bool,
+) -> Option<Stop> {
+    if watcher_already_stopped {
+        return None;
+    }
+    if cancel.is_some_and(|flag| flag.load(std::sync::atomic::Ordering::Acquire)) {
+        Some(Stop::ConnectionClosed)
+    } else if cutoff.is_some_and(SendCutoff::expired) {
+        Some(Stop::SlowRun)
+    } else {
+        None
+    }
+}
+
+/// Run `send` under `lease`'s lock via [`send_unless_blocked_or_defer`] only if
+/// `running` still reads true, the live `cancel` flag is clear, and any
+/// slow-run `cutoff` has not expired under the lock; otherwise return
+/// `Err(LivenessProbeOutcome::Interrupted)` without invoking `send`.
+fn send_unless_blocked_if_running(
+    lease: &EstopLease,
+    caller_id: Option<&str>,
+    admitted_token: Option<u64>,
+    running: &AtomicBool,
+    cancel: Option<&AtomicBool>,
+    cutoff: Option<SendCutoff<'_>>,
+    send: &mut dyn FnMut(),
+) -> Result<SendGateOutcome, LivenessProbeOutcome> {
+    match send_unless_blocked_or_defer(
+        lease,
+        caller_id,
+        admitted_token,
+        &mut || !gate_interrupted(running, cancel, cutoff),
+        send,
+    ) {
+        GateStep::Done(outcome) => Ok(outcome),
+        GateStep::Deferred => Err(LivenessProbeOutcome::Interrupted),
+    }
+}
+
+/// Runs the client liveness probe for an aged request, then sends through the
+/// send gate. The age, `running` flag, live `cancel` flag, and slow-run
+/// `cutoff` are read under the lease lock, after the gate has waited for it,
+/// so time spent blocked on the lock counts and a stop, disconnect, or cutoff
+/// expiry arriving while waiting on the lock aborts before sending or probing.
+/// When the request is aged, nothing is sent yet and the lock is released
+/// before the probe runs. The gate is then taken again, and its e-stop, lease,
+/// `running`, live `cancel`, and `cutoff` checks run again before the send.
+/// The probe runs at most once per request.
+#[allow(clippy::too_many_arguments)]
+fn send_after_liveness_check(
+    lease: &EstopLease,
+    caller_id: Option<&str>,
+    admitted_token: Option<u64>,
+    probe: Option<&cerud::verbs::ClientLivenessProbe>,
+    request_received_at: Instant,
+    checked: &mut bool,
+    running: &AtomicBool,
+    cancel: Option<&AtomicBool>,
+    cutoff: Option<SendCutoff<'_>>,
+    send: &mut dyn FnMut(),
+) -> Result<SendGateOutcome, LivenessProbeOutcome> {
+    let Some(probe) = probe else {
+        return send_unless_blocked_if_running(
+            lease,
+            caller_id,
+            admitted_token,
+            running,
+            cancel,
+            cutoff,
+            send,
+        );
+    };
+    if !*checked {
+        let mut interrupted = false;
+        let step = send_unless_blocked_or_defer(
+            lease,
+            caller_id,
+            admitted_token,
+            &mut || {
+                if gate_interrupted(running, cancel, cutoff) {
+                    interrupted = true;
+                    return false;
+                }
+                Instant::now().saturating_duration_since(request_received_at)
+                    <= CLIENT_LIVENESS_AGE_THRESHOLD
+            },
+            send,
+        );
+        if interrupted {
+            return Err(LivenessProbeOutcome::Interrupted);
+        }
+        *checked = true;
+        match step {
+            GateStep::Done(outcome) => return Ok(outcome),
+            GateStep::Deferred => {}
+        }
+        match probe(running, CLIENT_LIVENESS_PROBE_TIMEOUT) {
+            LivenessProbeOutcome::Alive => {}
+            other => return Err(other),
+        }
+    }
+    send_unless_blocked_if_running(
+        lease,
+        caller_id,
+        admitted_token,
+        running,
+        cancel,
+        cutoff,
+        send,
+    )
 }
 
 #[cfg(test)]
@@ -544,6 +924,19 @@ pub struct TopicPublishVerb {
     transport: Option<Arc<TransportManager>>,
     injectors: SharedInjectorCache,
     shutdown: Option<Arc<AtomicBool>>,
+    #[cfg(test)]
+    post_send_delay: Option<Duration>,
+    cutoff_clock: CutoffClock,
+    /// Added to the test clock after each sent frame but the last.
+    #[cfg(test)]
+    cutoff_step: Duration,
+    /// Added to the test clock once, after the subscriber wait and before the
+    /// first frame.
+    #[cfg(test)]
+    cutoff_before_first: Duration,
+    /// Added to the test clock after the last frame, before the tail.
+    #[cfg(test)]
+    cutoff_after_last: Duration,
 }
 
 impl TopicPublishVerb {
@@ -559,6 +952,15 @@ impl TopicPublishVerb {
             transport: None,
             injectors: std::sync::Mutex::new(std::collections::HashMap::new()),
             shutdown: None,
+            #[cfg(test)]
+            post_send_delay: None,
+            cutoff_clock: CutoffClock::default(),
+            #[cfg(test)]
+            cutoff_step: Duration::ZERO,
+            #[cfg(test)]
+            cutoff_before_first: Duration::ZERO,
+            #[cfg(test)]
+            cutoff_after_last: Duration::ZERO,
         }
     }
 
@@ -601,7 +1003,43 @@ impl TopicPublishVerb {
         self
     }
 
-    fn execute_inner(&self, caller_id: Option<&str>, args: &Value) -> CerudResult<Value> {
+    /// Inject a deterministic sleep after each sent frame (before the last) so
+    /// tests can exercise slow-run stopping on both publish loops.
+    #[cfg(test)]
+    fn with_post_send_delay(mut self, delay: Duration) -> Self {
+        self.post_send_delay = Some(delay);
+        self
+    }
+
+    /// Drive the slow-run cut-off from `clock`, adding `step` to it after each
+    /// sent frame but the last.
+    #[cfg(test)]
+    fn with_cutoff_clock(mut self, clock: CutoffTestClock, step: Duration) -> Self {
+        self.cutoff_clock = CutoffClock::follow(clock);
+        self.cutoff_step = step;
+        self
+    }
+
+    /// Add `before_first` to the test clock before the first frame and
+    /// `after_last` after the last frame.
+    #[cfg(test)]
+    fn with_cutoff_edges(mut self, before_first: Duration, after_last: Duration) -> Self {
+        self.cutoff_before_first = before_first;
+        self.cutoff_after_last = after_last;
+        self
+    }
+
+    fn execute_inner(
+        &self,
+        caller_id: Option<&str>,
+        args: &Value,
+        ctx: Option<&ExecutionContext>,
+    ) -> CerudResult<Value> {
+        // Age counts from when the server read the request, so time spent on
+        // authorization and the intent receipt before this handler still counts.
+        let request_received_at = ctx
+            .and_then(|ctx| ctx.request_read_at)
+            .unwrap_or_else(Instant::now);
         // A single-shot request's admission, read on the clock that stamps its
         // frame before anything else runs: its age counts from here.
         let admission = self.single_shot_only.then(|| Admission {
@@ -665,6 +1103,10 @@ impl TopicPublishVerb {
             publish::DEFAULT_WAIT_SUBSCRIBERS,
         )?;
         let period = publish::publish_period(times, rate_hz).map_err(verb_error)?;
+        let publish_span = first_to_last_span(times, rate_hz);
+        if publish_span > MAX_REMOTE_PUBLISH_SPAN {
+            return Err(remote_publish_span_refusal(times, rate_hz, publish_span));
+        }
         let frames_span = publish::frames_span(period, times);
         if wait.saturating_add(frames_span) > MAX_PUBLISH_SPAN {
             return Err(usage(format!(
@@ -701,7 +1143,38 @@ impl TopicPublishVerb {
             }
             None => None,
         };
+        let cancel = if self.single_shot_only {
+            None
+        } else {
+            ctx.and_then(|c| c.cancel.as_ref())
+        };
+        let liveness_probe = if self.single_shot_only {
+            None
+        } else {
+            ctx.and_then(|c| c.liveness_probe.as_ref())
+        };
+        if cancel.is_some_and(|flag| flag.load(std::sync::atomic::Ordering::Acquire)) {
+            return Err(verb_error(VerbError::Unavailable(
+                "Nothing was published because the client connection closed.".to_string(),
+            )));
+        }
         let deadline = Instant::now() + PUBLISH_DEADLINE;
+        let slow_run_limit = MAX_REMOTE_PUBLISH_SPAN + REMOTE_PUBLISH_OVERRUN_MARGIN;
+        let first_send_at: Arc<OnceLock<Instant>> = Arc::new(OnceLock::new());
+        let frames_done = Arc::new(AtomicBool::new(false));
+        let slow_run = (!self.single_shot_only).then(|| SlowRunWatch {
+            first_send_at: Arc::clone(&first_send_at),
+            frames_done: Arc::clone(&frames_done),
+            limit: slow_run_limit,
+            clock: self.cutoff_clock.clone(),
+        });
+        let send_cutoff = (!self.single_shot_only).then(|| SendCutoff {
+            first_send_at: &first_send_at,
+            limit: slow_run_limit,
+            clock: &self.cutoff_clock,
+        });
+        let mut sent_count: u64 = 0;
+        let mut liveness_checked = false;
         let mut send_stop: Option<Stop> = None;
         let (report, stop) = if let Some(manager) = manager {
             crate::wire::wire_servable(
@@ -723,11 +1196,13 @@ impl TopicPublishVerb {
             let _remote_lease = manager
                 .acquire_remote_topic_lease(&canonical_topic)
                 .map_err(|error| verb_error(VerbError::Unavailable(error.to_string())))?;
-            watched_with_shutdown(
+            watched_with_controls(
                 &self.lease,
                 TOPIC_PUBLISH,
                 Some(deadline),
                 self.shutdown.as_ref(),
+                cancel,
+                slow_run,
                 |running| {
                     publish_on_manager(
                         manager,
@@ -741,36 +1216,112 @@ impl TopicPublishVerb {
                         &name,
                         admission,
                         running,
-                        |send| match send_unless_blocked(
-                            &self.lease,
-                            caller_id,
-                            admitted_token,
-                            send,
-                        ) {
-                            SendGateOutcome::Sent => {}
-                            SendGateOutcome::Estop => {
+                        |send| {
+                            if cancel
+                                .is_some_and(|flag| flag.load(std::sync::atomic::Ordering::Acquire))
+                            {
                                 running.store(false, std::sync::atomic::Ordering::Relaxed);
-                                send_stop = Some(Stop::Estop);
+                                send_stop = Some(Stop::ConnectionClosed);
+                                return;
                             }
-                            SendGateOutcome::LeaseLost => {
-                                running.store(false, std::sync::atomic::Ordering::Relaxed);
-                                send_stop = Some(Stop::LeaseLost);
+                            #[cfg(test)]
+                            if first_send_at.get().is_none() {
+                                self.cutoff_clock.advance(self.cutoff_before_first);
                             }
-                            SendGateOutcome::LeaseHeld {
-                                held_by,
-                                role,
-                                fencing_token,
-                            } => {
+                            if send_cutoff.is_some_and(SendCutoff::expired) {
                                 running.store(false, std::sync::atomic::Ordering::Relaxed);
-                                send_stop = Some(Stop::LeaseHeld {
+                                send_stop = Some(Stop::SlowRun);
+                                return;
+                            }
+                            // Start the slow-run window when the first send begins, not when it
+                            // returns, so a slow first send does not give later frames a new window.
+                            let mut send_marked = || {
+                                if first_send_at.get().is_none() {
+                                    let _ = first_send_at.set(self.cutoff_clock.now());
+                                }
+                                send();
+                            };
+                            let gate = match send_after_liveness_check(
+                                &self.lease,
+                                caller_id,
+                                admitted_token,
+                                liveness_probe,
+                                request_received_at,
+                                &mut liveness_checked,
+                                running,
+                                cancel.map(Arc::as_ref),
+                                send_cutoff,
+                                &mut send_marked,
+                            ) {
+                                Ok(gate) => gate,
+                                Err(LivenessProbeOutcome::Interrupted) => {
+                                    let watcher_already_stopped =
+                                        !running.load(std::sync::atomic::Ordering::Acquire);
+                                    running.store(false, std::sync::atomic::Ordering::Relaxed);
+                                    if let Some(reason) = interrupted_send_stop(
+                                        cancel.map(Arc::as_ref),
+                                        send_cutoff,
+                                        watcher_already_stopped,
+                                    ) {
+                                        send_stop = Some(reason);
+                                    }
+                                    return;
+                                }
+                                Err(LivenessProbeOutcome::Alive) => {
+                                    unreachable!(
+                                        "an alive probe returns Ok from the liveness check"
+                                    )
+                                }
+                                Err(LivenessProbeOutcome::Unconfirmed) => {
+                                    running.store(false, std::sync::atomic::Ordering::Relaxed);
+                                    send_stop = Some(Stop::ClientUnconfirmed);
+                                    return;
+                                }
+                            };
+                            match gate {
+                                SendGateOutcome::Sent => {
+                                    sent_count += 1;
+                                    if sent_count >= times {
+                                        frames_done
+                                            .store(true, std::sync::atomic::Ordering::Release);
+                                    }
+                                    #[cfg(test)]
+                                    if let Some(delay) = self.post_send_delay {
+                                        if sent_count < times {
+                                            std::thread::sleep(delay);
+                                        }
+                                    }
+                                    #[cfg(test)]
+                                    if sent_count < times {
+                                        self.cutoff_clock.advance(self.cutoff_step);
+                                    } else {
+                                        self.cutoff_clock.advance(self.cutoff_after_last);
+                                    }
+                                }
+                                SendGateOutcome::Estop => {
+                                    running.store(false, std::sync::atomic::Ordering::Relaxed);
+                                    send_stop = Some(Stop::Estop);
+                                }
+                                SendGateOutcome::LeaseLost => {
+                                    running.store(false, std::sync::atomic::Ordering::Relaxed);
+                                    send_stop = Some(Stop::LeaseLost);
+                                }
+                                SendGateOutcome::LeaseHeld {
                                     held_by,
                                     role,
                                     fencing_token,
-                                });
-                            }
-                            SendGateOutcome::LeaseRequired => {
-                                running.store(false, std::sync::atomic::Ordering::Relaxed);
-                                send_stop = Some(Stop::LeaseRequired);
+                                } => {
+                                    running.store(false, std::sync::atomic::Ordering::Relaxed);
+                                    send_stop = Some(Stop::LeaseHeld {
+                                        held_by,
+                                        role,
+                                        fencing_token,
+                                    });
+                                }
+                                SendGateOutcome::LeaseRequired => {
+                                    running.store(false, std::sync::atomic::Ordering::Relaxed);
+                                    send_stop = Some(Stop::LeaseRequired);
+                                }
                             }
                         },
                     )
@@ -789,11 +1340,13 @@ impl TopicPublishVerb {
             // The publish loop polls the running flag in the subscriber wait,
             // between frames and in the linger, and sends each frame through
             // send_unless_blocked.
-            watched_with_shutdown(
+            watched_with_controls(
                 &self.lease,
                 TOPIC_PUBLISH,
                 Some(deadline),
                 self.shutdown.as_ref(),
+                cancel,
+                slow_run,
                 |running| {
                     publish::publish_message_gated(
                         &req,
@@ -801,36 +1354,112 @@ impl TopicPublishVerb {
                         &name,
                         running,
                         |_| (),
-                        |send| match send_unless_blocked(
-                            &self.lease,
-                            caller_id,
-                            admitted_token,
-                            send,
-                        ) {
-                            SendGateOutcome::Sent => {}
-                            SendGateOutcome::Estop => {
+                        |send| {
+                            if cancel
+                                .is_some_and(|flag| flag.load(std::sync::atomic::Ordering::Acquire))
+                            {
                                 running.store(false, std::sync::atomic::Ordering::Relaxed);
-                                send_stop = Some(Stop::Estop);
+                                send_stop = Some(Stop::ConnectionClosed);
+                                return;
                             }
-                            SendGateOutcome::LeaseLost => {
-                                running.store(false, std::sync::atomic::Ordering::Relaxed);
-                                send_stop = Some(Stop::LeaseLost);
+                            #[cfg(test)]
+                            if first_send_at.get().is_none() {
+                                self.cutoff_clock.advance(self.cutoff_before_first);
                             }
-                            SendGateOutcome::LeaseHeld {
-                                held_by,
-                                role,
-                                fencing_token,
-                            } => {
+                            if send_cutoff.is_some_and(SendCutoff::expired) {
                                 running.store(false, std::sync::atomic::Ordering::Relaxed);
-                                send_stop = Some(Stop::LeaseHeld {
+                                send_stop = Some(Stop::SlowRun);
+                                return;
+                            }
+                            // Start the slow-run window when the first send begins, not when it
+                            // returns, so a slow first send does not give later frames a new window.
+                            let mut send_marked = || {
+                                if first_send_at.get().is_none() {
+                                    let _ = first_send_at.set(self.cutoff_clock.now());
+                                }
+                                send();
+                            };
+                            let gate = match send_after_liveness_check(
+                                &self.lease,
+                                caller_id,
+                                admitted_token,
+                                liveness_probe,
+                                request_received_at,
+                                &mut liveness_checked,
+                                running,
+                                cancel.map(Arc::as_ref),
+                                send_cutoff,
+                                &mut send_marked,
+                            ) {
+                                Ok(gate) => gate,
+                                Err(LivenessProbeOutcome::Interrupted) => {
+                                    let watcher_already_stopped =
+                                        !running.load(std::sync::atomic::Ordering::Acquire);
+                                    running.store(false, std::sync::atomic::Ordering::Relaxed);
+                                    if let Some(reason) = interrupted_send_stop(
+                                        cancel.map(Arc::as_ref),
+                                        send_cutoff,
+                                        watcher_already_stopped,
+                                    ) {
+                                        send_stop = Some(reason);
+                                    }
+                                    return;
+                                }
+                                Err(LivenessProbeOutcome::Alive) => {
+                                    unreachable!(
+                                        "an alive probe returns Ok from the liveness check"
+                                    )
+                                }
+                                Err(LivenessProbeOutcome::Unconfirmed) => {
+                                    running.store(false, std::sync::atomic::Ordering::Relaxed);
+                                    send_stop = Some(Stop::ClientUnconfirmed);
+                                    return;
+                                }
+                            };
+                            match gate {
+                                SendGateOutcome::Sent => {
+                                    sent_count += 1;
+                                    if sent_count >= times {
+                                        frames_done
+                                            .store(true, std::sync::atomic::Ordering::Release);
+                                    }
+                                    #[cfg(test)]
+                                    if let Some(delay) = self.post_send_delay {
+                                        if sent_count < times {
+                                            std::thread::sleep(delay);
+                                        }
+                                    }
+                                    #[cfg(test)]
+                                    if sent_count < times {
+                                        self.cutoff_clock.advance(self.cutoff_step);
+                                    } else {
+                                        self.cutoff_clock.advance(self.cutoff_after_last);
+                                    }
+                                }
+                                SendGateOutcome::Estop => {
+                                    running.store(false, std::sync::atomic::Ordering::Relaxed);
+                                    send_stop = Some(Stop::Estop);
+                                }
+                                SendGateOutcome::LeaseLost => {
+                                    running.store(false, std::sync::atomic::Ordering::Relaxed);
+                                    send_stop = Some(Stop::LeaseLost);
+                                }
+                                SendGateOutcome::LeaseHeld {
                                     held_by,
                                     role,
                                     fencing_token,
-                                });
-                            }
-                            SendGateOutcome::LeaseRequired => {
-                                running.store(false, std::sync::atomic::Ordering::Relaxed);
-                                send_stop = Some(Stop::LeaseRequired);
+                                } => {
+                                    running.store(false, std::sync::atomic::Ordering::Relaxed);
+                                    send_stop = Some(Stop::LeaseHeld {
+                                        held_by,
+                                        role,
+                                        fencing_token,
+                                    });
+                                }
+                                SendGateOutcome::LeaseRequired => {
+                                    running.store(false, std::sync::atomic::Ordering::Relaxed);
+                                    send_stop = Some(Stop::LeaseRequired);
+                                }
                             }
                         },
                     )
@@ -877,6 +1506,36 @@ impl TopicPublishVerb {
                     "the embedded host is shutting down after {sent} of {times} frames{skipped}"
                 ))))
             }
+            Some(Stop::ClientUnconfirmed) => {
+                return Err(verb_error(VerbError::Unavailable(
+                    "Nothing was published: the robot could not confirm that the client was still connected. If you were trying to stop the robot, use its hardware stop."
+                        .to_string(),
+                )));
+            }
+            Some(Stop::ConnectionClosed) => {
+                if sent == 0 {
+                    return Err(verb_error(VerbError::Unavailable(
+                        "Nothing was published because the client connection closed.".to_string(),
+                    )));
+                }
+                return Err(verb_error(VerbError::Unavailable(format!(
+                    "the publish was stopped after {sent} of {times} frames because the client connection closed{skipped}."
+                ))));
+            }
+            // Never report a slow-run error if every requested message already went out.
+            Some(Stop::SlowRun) if sent < times => {
+                if sent == 0 {
+                    return Err(verb_error(VerbError::Unavailable(format!(
+                        "the publish was stopped before any frame went out because it ran longer than {} ms.",
+                        MAX_REMOTE_PUBLISH_SPAN.as_millis()
+                    ))));
+                }
+                return Err(verb_error(VerbError::Unavailable(format!(
+                    "the publish was stopped after {sent} of {times} frames because it ran longer than {} ms{skipped}.",
+                    MAX_REMOTE_PUBLISH_SPAN.as_millis()
+                ))));
+            }
+            Some(Stop::SlowRun) => {}
             Some(Stop::Deadline) => {
                 return Err(verb_error(VerbError::Internal(format!(
                     "the publish was still running {} s after it started and was stopped after \
@@ -952,6 +1611,30 @@ fn ensure_cached_injector(
     Ok(())
 }
 
+// Test-only signal fired when a publish on this thread enters its subscriber wait.
+// It is thread-local, so another publish on another thread cannot wake it.
+// Shipped builds have no such hook.
+#[cfg(test)]
+thread_local! {
+    static SUBSCRIBER_WAIT_ENTERED: std::cell::RefCell<Option<std::sync::Arc<dyn Fn() + Send + Sync>>> =
+        const { std::cell::RefCell::new(None) };
+}
+
+#[cfg(test)]
+fn note_subscriber_wait_entered() {
+    let hook = SUBSCRIBER_WAIT_ENTERED.with(|slot| slot.borrow().clone());
+    if let Some(hook) = hook {
+        hook();
+    }
+}
+
+#[cfg(test)]
+fn set_subscriber_wait_entered_hook(hook: Option<std::sync::Arc<dyn Fn() + Send + Sync>>) {
+    SUBSCRIBER_WAIT_ENTERED.with(|slot| {
+        *slot.borrow_mut() = hook;
+    });
+}
+
 /// Publish frames on an injected [`TransportManager`] (for embedded hosts
 /// running `local-transport` without a process-wide singleton), reusing one
 /// cached [`cerulion_core::transport::network::IngressInjector`] per topic
@@ -1001,6 +1684,8 @@ fn publish_on_manager(
     // `cerulion_msgio::publish::publish_message_gated`, without holding the
     // injector lock across sleeps.
     if !wait_subscribers.is_zero() {
+        #[cfg(test)]
+        note_subscriber_wait_entered();
         let wait_until = Instant::now() + wait_subscribers;
         while running.load(std::sync::atomic::Ordering::Relaxed) && Instant::now() < wait_until {
             if admission
@@ -1027,6 +1712,11 @@ fn publish_on_manager(
     let mut subscribers = 0usize;
     let mut skipped = 0u64;
     let mut next = Instant::now();
+    // When the first frame's send is entered, after the send gate has run its
+    // checks (slot retries included). A gate that takes long (a client
+    // liveness probe) must not make the later frames overdue, so pacing is
+    // re-based on it once the first frame is out.
+    let mut first_send_entered: Option<Instant> = None;
     while frames < times && running.load(std::sync::atomic::Ordering::Relaxed) {
         if frames > 0 {
             next += period;
@@ -1063,6 +1753,9 @@ fn publish_on_manager(
 
             let mut outcome = None;
             send_gate(&mut || {
+                if frames == 0 {
+                    first_send_entered = Some(Instant::now());
+                }
                 // Lock order is strictly `self.lease` (held by `send_gate`) -> `slot_lock`.
                 // Use non-blocking `try_lock` ONLY and never create/open services
                 // here so `engage-estop` is never delayed by injector contention
@@ -1144,6 +1837,11 @@ fn publish_on_manager(
             None => break,
             Some((ReinjectOutcome::Injected { recipients }, attached)) => {
                 frames += 1;
+                if frames == 1 {
+                    if let Some(at) = first_send_entered {
+                        next = at;
+                    }
+                }
                 subscribers = recipients;
                 skipped += attached.saturating_sub(recipients) as u64;
             }
@@ -1182,11 +1880,20 @@ impl VerbHandler for TopicPublishVerb {
     }
 
     fn execute(&self, args: &Value) -> CerudResult<Value> {
-        self.execute_inner(None, args)
+        self.execute_inner(None, args, None)
     }
 
     fn execute_with_caller(&self, caller: &CallerIdentity, args: &Value) -> CerudResult<Value> {
-        self.execute_inner(Some(&caller.id), args)
+        self.execute_inner(Some(&caller.id), args, None)
+    }
+
+    fn execute_with_context(
+        &self,
+        caller: &CallerIdentity,
+        args: &Value,
+        ctx: &ExecutionContext,
+    ) -> CerudResult<Value> {
+        self.execute_inner(Some(&caller.id), args, Some(ctx))
     }
 }
 
@@ -1460,6 +2167,7 @@ mod tests {
     }
 
     #[test]
+    #[serial_test::serial]
     fn publish_and_call_are_refused_under_an_engaged_estop_and_reserved_topics_always() {
         let l = lease();
         l.lock().unwrap().engage_estop("test");
@@ -1897,7 +2605,8 @@ mod tests {
     }
 
     #[test]
-    fn a_bad_message_value_is_an_encode_error_before_anything_is_opened() {
+    #[serial_test::serial]
+    fn a_bad_message_value_is_an_encode_error_before_any_frame_is_sent() {
         let err = TopicPublishVerb::new(lease())
             .execute(
                 &json!({"topic": "/c1_act/bad", "type": "std_msgs/msg/UInt8",
@@ -1971,27 +2680,40 @@ mod tests {
     }
 
     #[test]
+    #[serial_test::serial]
     fn default_topic_publish_path_aborts_immediately_on_shutdown() {
         let l = lease();
         let shutdown = Arc::new(AtomicBool::new(false));
         let trigger = Arc::clone(&shutdown);
         let verb = TopicPublishVerb::new(l).with_shutdown_flag(shutdown);
         let topic = format!("/c1_act/default_shutdown_{}", std::process::id());
-        let trigger_thread = std::thread::spawn(move || {
-            std::thread::sleep(Duration::from_millis(50));
-            trigger.store(true, std::sync::atomic::Ordering::SeqCst);
+        // Opening the transport and the topic can take seconds on a busy machine,
+        // and is not the wait this test is about. Shut down once the topic is open,
+        // and measure from there.
+        let trigger_thread = std::thread::spawn({
+            let topic = topic.clone();
+            move || {
+                let manager = TransportManager::get_or_init().unwrap();
+                let until = Instant::now() + Duration::from_secs(30);
+                while !manager.list_topics().unwrap().contains(&topic) {
+                    assert!(Instant::now() < until, "the publish never opened {topic}");
+                    std::thread::sleep(Duration::from_millis(5));
+                }
+                let shut_down = Instant::now();
+                trigger.store(true, std::sync::atomic::Ordering::SeqCst);
+                shut_down
+            }
         });
-        let started = Instant::now();
         let err = verb
             .execute(&json!({
                 "topic": topic,
                 "type": "std_msgs/msg/String",
                 "message": {"data": "hello"},
-                "wait_subscribers_s": 5.0
+                "wait_subscribers_s": 60.0
             }))
             .expect_err("default publish path must abort when shutdown flag fires");
-        let elapsed = started.elapsed();
-        trigger_thread.join().unwrap();
+        let returned = Instant::now();
+        let elapsed = returned.duration_since(trigger_thread.join().unwrap());
         assert!(
             elapsed < Duration::from_secs(2),
             "default publish path waited {elapsed:?} instead of aborting on shutdown"
@@ -2012,35 +2734,40 @@ mod tests {
         let walker = cerulion_msgio::checked_walker(cerulion_msgio::builtin_schemas()).unwrap();
         let running = AtomicBool::new(true);
 
-        let sub_mgr = Arc::clone(&manager);
-        let sub_topic = topic.clone();
-        let join = std::thread::spawn(move || {
-            std::thread::sleep(Duration::from_millis(80));
-            let _sub = sub_mgr
-                .create_subscriber(&sub_topic)
-                .expect("late subscriber attaches");
-            std::thread::sleep(Duration::from_millis(300));
-        });
-
-        let injectors = SharedInjectorCache::default();
-        let report = publish_on_manager(
+        let injectors = Arc::new(SharedInjectorCache::default());
+        let (published, published_rx) = mpsc::channel();
+        let join = late_subscriber(
+            Arc::clone(&manager),
+            topic.clone(),
+            {
+                let injectors = Arc::clone(&injectors);
+                let topic = topic.clone();
+                move || wait_for_cached_injector(&injectors, &topic)
+            },
+            published_rx,
+        );
+        let result = publish_on_manager(
             &manager,
             &injectors,
             &topic,
             r#"{"data":"hello"}"#,
             1,
             Duration::ZERO,
-            Duration::from_secs(2),
+            // The wait ends when the subscriber attaches, so only a busy machine
+            // uses more than a moment of it.
+            Duration::from_secs(30),
             &walker,
             "std_msgs/String",
             None,
             &running,
             |send| send(),
-        )
-        .expect("publish_on_manager succeeds");
-        join.join().unwrap();
+        );
+        published.send(()).unwrap();
+        let (_, delivered) = join.join().unwrap();
+        let report = result.expect("publish_on_manager succeeds");
         assert_eq!(report.frames, 1);
         assert_eq!(report.subscribers, 1);
+        assert_eq!(delivered.len(), 1, "the late subscriber received the frame");
     }
 
     #[test]
@@ -2895,5 +3622,1643 @@ mod tests {
             delivered[0] >= attaching_ns,
             "a repeatable publish must stamp its send time, after the subscriber began to attach"
         );
+    }
+
+    #[test]
+    fn remote_publish_refuses_spans_over_500ms_with_actionable_text() {
+        let verb = TopicPublishVerb::new(lease());
+
+        // Exact refusal text for 200 frames at 10 Hz (19.9 s span).
+        let err = verb
+            .execute(&json!({
+                "topic": "/x",
+                "type": "std_msgs/String",
+                "times": 200,
+                "rate_hz": 10.0,
+            }))
+            .unwrap_err();
+        let text = err.to_string();
+        assert_eq!(class_of(err), "usage");
+        assert!(
+            text.contains(
+                "remote publish refused: 200 frames at 10 Hz would span 19.9 s from first to last, over the 500 ms limit. Nothing was published. Send fewer frames, or raise --rate so the first-to-last span is 500 ms or less."
+            ),
+            "unexpected refusal text: {text}"
+        );
+
+        // Just over 500 ms at 10 Hz: 7 frames = 600 ms span.
+        let err = verb
+            .execute(&json!({
+                "topic": "/x",
+                "type": "std_msgs/String",
+                "times": 7,
+                "rate_hz": 10.0,
+            }))
+            .unwrap_err();
+        let text = err.to_string();
+        assert_eq!(class_of(err), "usage");
+        assert!(
+            text.contains("7 frames at 10 Hz would span 600 ms from first to last"),
+            "unexpected refusal text: {text}"
+        );
+
+        // Default rate (rate_hz omitted): 2 frames at default 1 Hz = 1 s span.
+        let err = verb
+            .execute(&json!({
+                "topic": "/x",
+                "type": "std_msgs/String",
+                "times": 2,
+            }))
+            .unwrap_err();
+        let text = err.to_string();
+        assert_eq!(class_of(err), "usage");
+        assert!(
+            text.contains("2 frames at the default 1 Hz would span 1 s from first to last"),
+            "unexpected refusal text: {text}"
+        );
+
+        // Just over 500 ms (fractional rate): must never print "0.5 s" or "500 ms.".
+        let err = verb
+            .execute(&json!({
+                "topic": "/x",
+                "type": "std_msgs/String",
+                "times": 2,
+                "rate_hz": 1.9999,
+            }))
+            .unwrap_err();
+        let text = err.to_string();
+        assert_eq!(class_of(err), "usage");
+        assert!(
+            !text.contains("would span 0.5 s") && !text.contains("would span 500 ms"),
+            "refusal rounded over-limit span down to 500 ms: {text}"
+        );
+
+        // Other over-limit inputs including rounding-adjacent ones.
+        for args in [
+            json!({"topic": "/x", "type": "std_msgs/String", "times": 17, "rate_hz": 30.0}),
+            json!({"topic": "/x", "type": "std_msgs/String", "times": 5, "rate_hz": 6.0}),
+            json!({"topic": "/x", "type": "std_msgs/String", "times": 2, "rate_hz": 1.5}),
+        ] {
+            let err = verb.execute(&args).unwrap_err();
+            assert_eq!(class_of(err), "usage", "{args}");
+        }
+    }
+
+    #[test]
+    #[cfg_attr(
+        target_os = "macos",
+        ignore = "real-time pacing depends on sleep wakeups, which GitHub's macOS runners delay by tens of ms; runs on Linux"
+    )]
+    fn remote_publish_allows_exact_500ms_including_rounding_edges_and_single_message() {
+        let manager =
+            cerulion_core::TransportManager::init(cerulion_core::TransportConfig::default())
+                .expect("init transport manager");
+        let verb = TopicPublishVerb::new(lease()).with_transport(Arc::clone(&manager));
+
+        // Exact 500 ms cases including rates where 1/rate rounds up in nanoseconds
+        // (6 Hz, 18 Hz, 24 Hz, 60 Hz) or down (30 Hz), plus single-message with and
+        // without a subscriber wait.
+        for (idx, (times, rate_hz, wait_s)) in [
+            (6u64, Some(10.0f64), 0.0f64),
+            (16, Some(30.0), 0.0),
+            (4, Some(6.0), 0.0),
+            (10, Some(18.0), 0.0),
+            (13, Some(24.0), 0.0),
+            (31, Some(60.0), 0.0),
+            (2, Some(2.0), 0.0),
+            (1, None, 0.0),
+            (1, None, 0.15),
+        ]
+        .into_iter()
+        .enumerate()
+        {
+            let topic = format!("/remote_limit_exact_{}_{idx}", std::process::id());
+            let mut args = json!({
+                "topic": topic,
+                "type": "std_msgs/String",
+                "message": {"data": "ok"},
+                "times": times,
+                "wait_subscribers_s": wait_s,
+            });
+            if let Some(rate) = rate_hz {
+                args["rate_hz"] = json!(rate);
+            }
+            let out = verb
+                .execute(&args)
+                .unwrap_or_else(|e| panic!("case {idx} ({args}) must be allowed: {e}"));
+            assert_eq!(out["frames"], times, "case {idx}");
+        }
+    }
+
+    #[test]
+    #[serial_test::serial]
+    fn remote_publish_slow_run_stops_early_on_injected_and_process_transports() {
+        let manager =
+            cerulion_core::TransportManager::init(cerulion_core::TransportConfig::default())
+                .expect("init transport manager");
+
+        // 1. Injected transport (publish_on_manager).
+        let injected_topic = format!("/remote_limit_slow_inj_{}", std::process::id());
+        let injected_verb = TopicPublishVerb::new(lease())
+            .with_transport(Arc::clone(&manager))
+            .with_post_send_delay(Duration::from_millis(220));
+        let err = injected_verb
+            .execute(&json!({
+                "topic": injected_topic,
+                "type": "std_msgs/String",
+                "message": {"data": "slow"},
+                "times": 6,
+                "rate_hz": 20.0,
+                "wait_subscribers_s": 0.0,
+            }))
+            .expect_err("slow injected publish must stop early");
+        let text = err.to_string();
+        assert_eq!(class_of(err), "unavailable");
+        assert!(
+            text.contains("the publish was stopped after ")
+                && text.contains(" of 6 frames because it ran longer than 500 ms."),
+            "unexpected slow-run error (injected): {text}"
+        );
+
+        // 2. Process transport (publish_message_gated).
+        let process_topic = format!("/remote_limit_slow_proc_{}", std::process::id());
+        let process_verb =
+            TopicPublishVerb::new(lease()).with_post_send_delay(Duration::from_millis(220));
+        let err = process_verb
+            .execute(&json!({
+                "topic": process_topic,
+                "type": "std_msgs/String",
+                "message": {"data": "slow"},
+                "times": 6,
+                "rate_hz": 20.0,
+                "wait_subscribers_s": 0.0,
+            }))
+            .expect_err("slow process publish must stop early");
+        let text = err.to_string();
+        assert_eq!(class_of(err), "unavailable");
+        assert!(
+            text.contains("the publish was stopped after ")
+                && text.contains(" of 6 frames because it ran longer than 500 ms."),
+            "unexpected slow-run error (process): {text}"
+        );
+    }
+
+    #[test]
+    fn remote_publish_context_cancel_during_wait_publishes_nothing() {
+        let manager =
+            cerulion_core::TransportManager::init(cerulion_core::TransportConfig::default())
+                .expect("init transport manager");
+        let cancel = Arc::new(AtomicBool::new(false));
+        let trigger = Arc::clone(&cancel);
+        let verb = TopicPublishVerb::new(lease()).with_transport(manager);
+        let topic = format!("/remote_limit_ctx_cancel_{}", std::process::id());
+        let caller = CallerIdentity::verified("desk-cancel");
+        let ctx = ExecutionContext {
+            cancel: Some(cancel),
+            liveness_probe: None,
+            request_read_at: None,
+        };
+        let (entered_tx, entered_rx) = mpsc::channel();
+        let worker = std::thread::spawn(move || {
+            set_subscriber_wait_entered_hook(Some(Arc::new(move || {
+                let _ = entered_tx.send(());
+            })));
+            let result = verb.execute_with_context(
+                &caller,
+                &json!({
+                    "topic": topic,
+                    "type": "std_msgs/String",
+                    "message": {"data": "never"},
+                    "times": 1,
+                    "wait_subscribers_s": 5.0,
+                }),
+                &ctx,
+            );
+            set_subscriber_wait_entered_hook(None);
+            result
+        });
+        entered_rx
+            .recv_timeout(Duration::from_secs(5))
+            .expect("subscriber wait was not entered before cancel");
+        let started = Instant::now();
+        trigger.store(true, Ordering::Release);
+        let err = worker
+            .join()
+            .unwrap()
+            .expect_err("cancel during wait must stop with zero published");
+        assert!(
+            started.elapsed() < Duration::from_secs(2),
+            "cancel took too long: {:?}",
+            started.elapsed()
+        );
+        let text = err.to_string();
+        assert_eq!(class_of(err), "unavailable");
+        assert!(
+            text.contains("Nothing was published because the client connection closed."),
+            "unexpected cancel error: {text}"
+        );
+    }
+
+    #[test]
+    fn embedded_single_shot_ignores_session_cancel_and_behaves_unchanged() {
+        let manager =
+            cerulion_core::TransportManager::init(cerulion_core::TransportConfig::default())
+                .expect("init transport manager");
+        let topic = format!("/teleop_single_shot_unchanged_{}", std::process::id());
+        let allowed = BTreeSet::from([topic.clone()]);
+        let verb = TopicPublishVerb::new(lease())
+            .with_allowed_topics(allowed)
+            .with_single_shot_only()
+            .with_single_shot_max_age(UNHURRIED_WINDOW)
+            .with_transport(manager);
+        let caller = CallerIdentity::verified("phone-teleop");
+        let ctx = ExecutionContext {
+            cancel: Some(Arc::new(AtomicBool::new(true))),
+            liveness_probe: None,
+            request_read_at: None,
+        };
+        let out = verb
+            .execute_with_context(
+                &caller,
+                &json!({
+                    "topic": topic,
+                    "type": "std_msgs/String",
+                    "message": {"data": "cmd"},
+                    "times": 1,
+                    "wait_subscribers_s": 0.0,
+                }),
+                &ctx,
+            )
+            .expect("embedded single-shot must stay unchanged");
+        assert_eq!(out["frames"], 1);
+    }
+
+    #[test]
+    #[ignore = "measurement bench: prints first-to-last overshoot over 30 runs idle and loaded"]
+    #[serial_test::serial]
+    fn measure_exact_500ms_overshoot_idle_and_loaded() {
+        let manager =
+            cerulion_core::TransportManager::init(cerulion_core::TransportConfig::default())
+                .expect("init transport manager");
+        const RUNS: usize = 30;
+
+        for loaded in [false, true] {
+            let stop_burn = Arc::new(AtomicBool::new(false));
+            let mut burners = Vec::new();
+            if loaded {
+                for _ in 0..4 {
+                    let flag = Arc::clone(&stop_burn);
+                    burners.push(std::thread::spawn(move || {
+                        let mut acc = 1u64;
+                        while !flag.load(Ordering::Relaxed) {
+                            acc = acc.wrapping_mul(6364136223846793005).wrapping_add(1);
+                            std::hint::black_box(acc);
+                        }
+                    }));
+                }
+            }
+
+            for use_injected in [true, false] {
+                let label = format!(
+                    "{}_{}",
+                    if use_injected { "injected" } else { "process" },
+                    if loaded { "loaded" } else { "idle" }
+                );
+                let mut overshoots_ms = Vec::with_capacity(RUNS);
+                let mut frame_span_overshoots_ms = Vec::with_capacity(RUNS);
+                let mut dropped = 0usize;
+                for run in 0..RUNS {
+                    let topic = format!("/overshoot_{label}_{}_{run}", std::process::id());
+                    let arrivals = Arc::new(std::sync::Mutex::new(Vec::<Instant>::new()));
+                    let sub_done = Arc::new(AtomicBool::new(false));
+                    let sub_ready = Arc::new(AtomicBool::new(false));
+                    let sub_thread = {
+                        let topic = topic.clone();
+                        let arrivals = Arc::clone(&arrivals);
+                        let sub_done = Arc::clone(&sub_done);
+                        let sub_ready = Arc::clone(&sub_ready);
+                        let injected_mgr = if use_injected {
+                            Some(Arc::clone(&manager))
+                        } else {
+                            None
+                        };
+                        std::thread::spawn(move || {
+                            let mgr = injected_mgr.unwrap_or_else(|| {
+                                cerulion_core::TransportManager::get_or_init()
+                                    .expect("process transport")
+                            });
+                            let sub = mgr.create_subscriber(&topic).expect("create subscriber");
+                            sub_ready.store(true, Ordering::Release);
+                            while !sub_done.load(Ordering::Relaxed) {
+                                let _ = sub
+                                    .try_receive(|_| arrivals.lock().unwrap().push(Instant::now()));
+                                std::thread::sleep(Duration::from_millis(1));
+                            }
+                        })
+                    };
+                    while !sub_ready.load(Ordering::Acquire) {
+                        std::thread::sleep(Duration::from_millis(1));
+                    }
+                    let verb = if use_injected {
+                        TopicPublishVerb::new(lease()).with_transport(Arc::clone(&manager))
+                    } else {
+                        TopicPublishVerb::new(lease())
+                    };
+                    let started = Instant::now();
+                    let res = verb.execute(&json!({
+                        "topic": topic,
+                        "type": "std_msgs/String",
+                        "message": {"data": "m"},
+                        "times": 6,
+                        "rate_hz": 10.0,
+                        "wait_subscribers_s": 0.0,
+                    }));
+                    let elapsed = started.elapsed();
+                    std::thread::sleep(Duration::from_millis(10));
+                    sub_done.store(true, Ordering::Relaxed);
+                    let _ = sub_thread.join();
+                    let times_seen = arrivals.lock().unwrap().clone();
+                    match res {
+                        Ok(v) if v["frames"] == 6 => {
+                            // Process transport includes a 500 ms post-publish linger.
+                            let publish_elapsed = if use_injected {
+                                elapsed
+                            } else {
+                                elapsed.saturating_sub(Duration::from_millis(500))
+                            };
+                            let overshoot = publish_elapsed
+                                .saturating_sub(MAX_REMOTE_PUBLISH_SPAN)
+                                .as_secs_f64()
+                                * 1000.0;
+                            overshoots_ms.push(overshoot);
+                            if let (Some(first), Some(last)) =
+                                (times_seen.first(), times_seen.last())
+                            {
+                                let span = last.saturating_duration_since(*first);
+                                let span_over =
+                                    span.saturating_sub(MAX_REMOTE_PUBLISH_SPAN).as_secs_f64()
+                                        * 1000.0;
+                                frame_span_overshoots_ms.push(span_over);
+                            }
+                        }
+                        _ => dropped += 1,
+                    }
+                }
+                overshoots_ms.sort_by(|a, b| a.total_cmp(b));
+                frame_span_overshoots_ms.sort_by(|a, b| a.total_cmp(b));
+                let pct = |xs: &[f64], num: usize, den: usize| -> f64 {
+                    xs.get((xs.len() * num) / den).copied().unwrap_or(0.0)
+                };
+                let p50 = pct(&overshoots_ms, 1, 2);
+                let p95 = pct(&overshoots_ms, 95, 100);
+                let max = overshoots_ms.last().copied().unwrap_or(0.0);
+                let fp50 = pct(&frame_span_overshoots_ms, 1, 2);
+                let fp95 = pct(&frame_span_overshoots_ms, 95, 100);
+                let fmax = frame_span_overshoots_ms.last().copied().unwrap_or(0.0);
+                eprintln!(
+                    "overshoot[{label}]: runs={RUNS} dropped={dropped} wall_p50={p50:.2}ms wall_p95={p95:.2}ms wall_max={max:.2}ms frame_span_p50={fp50:.2}ms frame_span_p95={fp95:.2}ms frame_span_max={fmax:.2}ms margin={}ms",
+                    REMOTE_PUBLISH_OVERRUN_MARGIN.as_millis()
+                );
+                assert_eq!(
+                    dropped, 0,
+                    "{label}: dropped last message on exact-500ms request"
+                );
+            }
+
+            stop_burn.store(true, Ordering::Relaxed);
+            for b in burners {
+                let _ = b.join();
+            }
+        }
+    }
+
+    #[test]
+    fn client_liveness_probe_behavior_across_fresh_aged_unconfirmed_estop_and_single_shot() {
+        let manager =
+            cerulion_core::TransportManager::init(cerulion_core::TransportConfig::default())
+                .expect("init transport manager");
+        let caller = CallerIdentity::verified("desk-probe");
+
+        // 1. Fresh request (<= 100 ms): probe is skipped.
+        let calls = Arc::new(std::sync::atomic::AtomicUsize::new(0));
+        let calls_c = Arc::clone(&calls);
+        let ctx = ExecutionContext {
+            cancel: None,
+            liveness_probe: Some(Arc::new(move |_, _| {
+                calls_c.fetch_add(1, Ordering::Relaxed);
+                LivenessProbeOutcome::Alive
+            })),
+            // Stamped 1 hour ahead, so the request stays fresh however long the
+            // runner takes to reach the first send. The age uses a saturating
+            // subtraction, so a read time in the future counts as 0.
+            request_read_at: Some(Instant::now() + Duration::from_secs(3600)),
+        };
+        let verb = TopicPublishVerb::new(lease()).with_transport(Arc::clone(&manager));
+        let out = verb
+            .execute_with_context(
+                &caller,
+                &json!({
+                    "topic": format!("/probe_fresh_{}", std::process::id()),
+                    "type": "std_msgs/String",
+                    "message": {"data": "fresh"},
+                    "times": 1,
+                    "wait_subscribers_s": 0.0,
+                }),
+                &ctx,
+            )
+            .expect("fresh request publishes without probing");
+        assert_eq!(out["frames"], 1);
+        assert_eq!(calls.load(Ordering::Relaxed), 0);
+
+        // 2. Aged request (> 100 ms, wait timed out) + Alive: probes once and publishes.
+        let calls = Arc::new(std::sync::atomic::AtomicUsize::new(0));
+        let calls_c = Arc::clone(&calls);
+        let ctx = ExecutionContext {
+            cancel: None,
+            liveness_probe: Some(Arc::new(move |_, timeout| {
+                assert_eq!(timeout, CLIENT_LIVENESS_PROBE_TIMEOUT);
+                calls_c.fetch_add(1, Ordering::Relaxed);
+                LivenessProbeOutcome::Alive
+            })),
+            // Read 200 ms ago, so the request is aged even if the subscriber wait ends early.
+            request_read_at: Instant::now().checked_sub(Duration::from_millis(200)),
+        };
+        let out = verb
+            .execute_with_context(
+                &caller,
+                &json!({
+                    "topic": format!("/probe_aged_ok_{}", std::process::id()),
+                    "type": "std_msgs/String",
+                    "message": {"data": "aged"},
+                    "times": 1,
+                    "wait_subscribers_s": 0.15,
+                }),
+                &ctx,
+            )
+            .expect("acked probe allows publish");
+        assert_eq!(out["frames"], 1);
+        assert_eq!(calls.load(Ordering::Relaxed), 1);
+
+        // 3. Aged request + Unconfirmed: zero frames published, clear error.
+        let unconfirmed_topic = format!("/probe_unconfirmed_wait_{}", std::process::id());
+        let ctx = ExecutionContext {
+            cancel: None,
+            liveness_probe: Some(Arc::new(|_, _| LivenessProbeOutcome::Unconfirmed)),
+            // Read 200 ms ago, so the request is aged even if the subscriber wait ends early.
+            request_read_at: Instant::now().checked_sub(Duration::from_millis(200)),
+        };
+        let verb_delay = TopicPublishVerb::new(lease()).with_transport(Arc::clone(&manager));
+        let err = verb_delay
+            .execute_with_context(
+                &caller,
+                &json!({
+                    "topic": unconfirmed_topic,
+                    "type": "std_msgs/String",
+                    "message": {"data": "never"},
+                    "times": 1,
+                    "wait_subscribers_s": 0.15,
+                }),
+                &ctx,
+            )
+            .expect_err("unconfirmed probe must refuse publish");
+        let text = err.to_string();
+        assert_eq!(class_of(err), "unavailable");
+        assert!(
+            text.contains(
+                "Nothing was published: the robot could not confirm that the client was still connected. If you were trying to stop the robot, use its hardware stop."
+            ),
+            "unexpected unconfirmed error: {text}"
+        );
+
+        // 4. E-stop engaged during the probe: zero frames published and reports e-stop.
+        let estop_lease = lease();
+        let estop_trigger = estop_lease.clone();
+        let ctx = ExecutionContext {
+            cancel: None,
+            liveness_probe: Some(Arc::new(move |running, _| {
+                estop_trigger.lock().unwrap().engage_estop("during probe");
+                let until = Instant::now() + Duration::from_secs(1);
+                while running.load(Ordering::Relaxed) && Instant::now() < until {
+                    std::thread::sleep(Duration::from_millis(5));
+                }
+                LivenessProbeOutcome::Interrupted
+            })),
+            // Read 200 ms ago, so the request is aged even if the subscriber wait ends early.
+            request_read_at: Instant::now().checked_sub(Duration::from_millis(200)),
+        };
+        let verb_estop = TopicPublishVerb::new(estop_lease).with_transport(Arc::clone(&manager));
+        let err = verb_estop
+            .execute_with_context(
+                &caller,
+                &json!({
+                    "topic": format!("/probe_estop_{}", std::process::id()),
+                    "type": "std_msgs/String",
+                    "message": {"data": "never"},
+                    "times": 1,
+                    "wait_subscribers_s": 0.15,
+                }),
+                &ctx,
+            )
+            .expect_err("e-stop during probe must fail with e-stop");
+        let text = err.to_string();
+        assert_eq!(class_of(err), "unavailable");
+        assert!(
+            text.contains("e-stop engaged after 0 of 1 frames"),
+            "expected e-stop error, got: {text}"
+        );
+
+        // 5. Embedded single-shot never probes even when aged > 100 ms.
+        let ss_topic = format!("/probe_single_shot_{}", std::process::id());
+        let calls = Arc::new(std::sync::atomic::AtomicUsize::new(0));
+        let calls_c = Arc::clone(&calls);
+        let ctx = ExecutionContext {
+            cancel: None,
+            liveness_probe: Some(Arc::new(move |_, _| {
+                calls_c.fetch_add(1, Ordering::Relaxed);
+                LivenessProbeOutcome::Unconfirmed
+            })),
+            // Read 200 ms ago, so the request is aged even if the subscriber wait ends early.
+            request_read_at: Instant::now().checked_sub(Duration::from_millis(200)),
+        };
+        let ss_verb = TopicPublishVerb::new(lease())
+            .with_allowed_topics(BTreeSet::from([ss_topic.clone()]))
+            .with_single_shot_only()
+            .with_single_shot_max_age(UNHURRIED_WINDOW)
+            .with_transport(manager);
+        let out = ss_verb
+            .execute_with_context(
+                &caller,
+                &json!({
+                    "topic": ss_topic,
+                    "type": "std_msgs/String",
+                    "message": {"data": "ss"},
+                    "times": 1,
+                    "wait_subscribers_s": 0.15,
+                }),
+                &ctx,
+            )
+            .expect("embedded single-shot must never run liveness probe");
+        assert_eq!(out["frames"], 1);
+        assert_eq!(calls.load(Ordering::Relaxed), 0);
+    }
+
+    #[test]
+    fn fresh_request_blocked_on_the_lease_lock_past_100ms_probes_without_holding_it() {
+        // Calls the send path directly, so the held lock can only delay the send
+        // gate. Holding it before the handler starts would instead block the
+        // e-stop admission check, and the request would be aged before it ever
+        // reached the gate.
+        for _transport in ["injected", "process"] {
+            let gate_lease = lease();
+            let calls = Arc::new(std::sync::atomic::AtomicUsize::new(0));
+            let lock_free = Arc::new(AtomicBool::new(false));
+            let calls_c = Arc::clone(&calls);
+            let lock_free_c = Arc::clone(&lock_free);
+            let probe_lease = gate_lease.clone();
+            let probe: cerud::verbs::ClientLivenessProbe = Arc::new(move |_, _| {
+                calls_c.fetch_add(1, Ordering::Relaxed);
+                // The probe must run without the lease lock held.
+                if let Ok(guard) = probe_lease.try_lock() {
+                    lock_free_c.store(true, Ordering::Relaxed);
+                    drop(guard);
+                }
+                LivenessProbeOutcome::Alive
+            });
+            let running = AtomicBool::new(true);
+            let sent = Arc::new(std::sync::atomic::AtomicUsize::new(0));
+            // Fresh when the send starts. The gate holds it past 100 ms.
+            let request_received_at = Instant::now();
+            let held = gate_lease.lock().unwrap();
+            let send_lease = gate_lease.clone();
+            let sent_c = Arc::clone(&sent);
+            let publish = std::thread::spawn(move || {
+                let mut checked = false;
+                send_after_liveness_check(
+                    &send_lease,
+                    None,
+                    None,
+                    Some(&probe),
+                    request_received_at,
+                    &mut checked,
+                    &running,
+                    None,
+                    None,
+                    &mut || {
+                        sent_c.fetch_add(1, Ordering::Relaxed);
+                    },
+                )
+            });
+            // Hold the lease lock for longer than the 100 ms liveness age.
+            std::thread::sleep(Duration::from_millis(250));
+            assert_eq!(
+                calls.load(Ordering::Relaxed),
+                0,
+                "{_transport}: the probe ran while the lease lock was held"
+            );
+            assert_eq!(
+                sent.load(Ordering::Relaxed),
+                0,
+                "{_transport}: sent while held"
+            );
+            drop(held);
+            let outcome = publish.join().unwrap().expect("probe completes");
+            assert_eq!(outcome, SendGateOutcome::Sent, "{_transport}");
+            assert_eq!(sent.load(Ordering::Relaxed), 1, "{_transport}");
+            assert_eq!(
+                calls.load(Ordering::Relaxed),
+                1,
+                "{_transport}: a request that waited past 100 ms on the lease lock must probe"
+            );
+            assert!(
+                lock_free.load(Ordering::Relaxed),
+                "{_transport}: the probe held the lease lock"
+            );
+        }
+    }
+
+    #[test]
+    fn send_after_liveness_check_fresh_first_gate_aborts_when_running_clears_under_lock() {
+        let gate_lease = lease();
+        let probe_calls = Arc::new(std::sync::atomic::AtomicUsize::new(0));
+        let probe_calls_c = Arc::clone(&probe_calls);
+        let probe: cerud::verbs::ClientLivenessProbe = Arc::new(move |_, _| {
+            probe_calls_c.fetch_add(1, Ordering::Relaxed);
+            LivenessProbeOutcome::Alive
+        });
+        let running = Arc::new(AtomicBool::new(true));
+        let sent = Arc::new(std::sync::atomic::AtomicUsize::new(0));
+        // Future receive time keeps the request fresh (!aged) regardless of scheduling.
+        let request_received_at = Instant::now() + Duration::from_secs(3600);
+        let (entered_tx, entered_rx) = std::sync::mpsc::channel();
+
+        let held = gate_lease.lock().unwrap();
+        let send_lease = gate_lease.clone();
+        let running_c = Arc::clone(&running);
+        let sent_c = Arc::clone(&sent);
+        let publish = std::thread::spawn(move || {
+            let mut checked = false;
+            entered_tx.send(()).unwrap();
+            send_after_liveness_check(
+                &send_lease,
+                None,
+                None,
+                Some(&probe),
+                request_received_at,
+                &mut checked,
+                &running_c,
+                None,
+                None,
+                &mut || {
+                    sent_c.fetch_add(1, Ordering::Relaxed);
+                },
+            )
+        });
+
+        entered_rx.recv().unwrap();
+        running.store(false, Ordering::Release);
+        drop(held);
+
+        let outcome = publish.join().unwrap();
+        assert_eq!(outcome, Err(LivenessProbeOutcome::Interrupted));
+        assert_eq!(
+            sent.load(Ordering::Relaxed),
+            0,
+            "fresh first gate must not send after running became false"
+        );
+        assert_eq!(
+            probe_calls.load(Ordering::Relaxed),
+            0,
+            "fresh first gate must not run liveness probe after running became false"
+        );
+    }
+
+    #[test]
+    fn send_after_liveness_check_post_probe_gate_aborts_when_running_clears_under_lock() {
+        let gate_lease = lease();
+        let probe_calls = Arc::new(std::sync::atomic::AtomicUsize::new(0));
+        let probe_calls_c = Arc::clone(&probe_calls);
+        let probe_entered = Arc::new(std::sync::Barrier::new(2));
+        let probe_release = Arc::new(std::sync::Barrier::new(2));
+        let probe_returning = Arc::new(std::sync::Barrier::new(2));
+        let probe_entered_c = Arc::clone(&probe_entered);
+        let probe_release_c = Arc::clone(&probe_release);
+        let probe_returning_c = Arc::clone(&probe_returning);
+        let probe: cerud::verbs::ClientLivenessProbe = Arc::new(move |running, _| {
+            probe_calls_c.fetch_add(1, Ordering::Relaxed);
+            probe_entered_c.wait();
+            probe_release_c.wait();
+            assert!(
+                running.load(Ordering::Acquire),
+                "running should still be true while probe completes"
+            );
+            probe_returning_c.wait();
+            LivenessProbeOutcome::Alive
+        });
+        let running = Arc::new(AtomicBool::new(true));
+        let sent = Arc::new(std::sync::atomic::AtomicUsize::new(0));
+        // Past receive time ensures the request is aged (> 100 ms) so the probe runs.
+        let request_received_at = Instant::now()
+            .checked_sub(Duration::from_secs(1))
+            .unwrap_or_else(Instant::now);
+
+        let send_lease = gate_lease.clone();
+        let running_c = Arc::clone(&running);
+        let sent_c = Arc::clone(&sent);
+        let publish = std::thread::spawn(move || {
+            let mut checked = false;
+            send_after_liveness_check(
+                &send_lease,
+                None,
+                None,
+                Some(&probe),
+                request_received_at,
+                &mut checked,
+                &running_c,
+                None,
+                None,
+                &mut || {
+                    sent_c.fetch_add(1, Ordering::Relaxed);
+                },
+            )
+        });
+
+        // Wait until the first gate released the lease lock and entered the probe.
+        probe_entered.wait();
+        let held = gate_lease.lock().unwrap();
+        probe_release.wait();
+        probe_returning.wait();
+        // Flip running to false before releasing the lease lock so the post-probe gate sees it.
+        running.store(false, Ordering::Release);
+        drop(held);
+
+        let outcome = publish.join().unwrap();
+        assert_eq!(outcome, Err(LivenessProbeOutcome::Interrupted));
+        assert_eq!(
+            sent.load(Ordering::Relaxed),
+            0,
+            "post-probe gate must not send after running became false"
+        );
+        assert_eq!(probe_calls.load(Ordering::Relaxed), 1);
+    }
+
+    #[test]
+    fn send_after_liveness_check_no_probe_gate_aborts_when_running_clears_under_lock() {
+        let gate_lease = lease();
+        let running = Arc::new(AtomicBool::new(true));
+        let sent = Arc::new(std::sync::atomic::AtomicUsize::new(0));
+        let (entered_tx, entered_rx) = std::sync::mpsc::channel();
+
+        let held = gate_lease.lock().unwrap();
+        let send_lease = gate_lease.clone();
+        let running_c = Arc::clone(&running);
+        let sent_c = Arc::clone(&sent);
+        let publish = std::thread::spawn(move || {
+            let mut checked = false;
+            entered_tx.send(()).unwrap();
+            send_after_liveness_check(
+                &send_lease,
+                None,
+                None,
+                None,
+                Instant::now(),
+                &mut checked,
+                &running_c,
+                None,
+                None,
+                &mut || {
+                    sent_c.fetch_add(1, Ordering::Relaxed);
+                },
+            )
+        });
+
+        entered_rx.recv().unwrap();
+        running.store(false, Ordering::Release);
+        drop(held);
+
+        let outcome = publish.join().unwrap();
+        assert_eq!(outcome, Err(LivenessProbeOutcome::Interrupted));
+        assert_eq!(
+            sent.load(Ordering::Relaxed),
+            0,
+            "probe-free gate must not send after running became false"
+        );
+    }
+
+    #[test]
+    fn send_after_liveness_check_under_lock_live_cancel_aborts_without_sending_or_probing() {
+        // 1. No-probe gate: live cancel set while blocked on the lock, running stays true.
+        {
+            let gate_lease = lease();
+            let running = Arc::new(AtomicBool::new(true));
+            let cancel = Arc::new(AtomicBool::new(false));
+            let sent = Arc::new(std::sync::atomic::AtomicUsize::new(0));
+            let (entered_tx, entered_rx) = std::sync::mpsc::channel();
+
+            let held = gate_lease.lock().unwrap();
+            let send_lease = gate_lease.clone();
+            let running_c = Arc::clone(&running);
+            let cancel_c = Arc::clone(&cancel);
+            let sent_c = Arc::clone(&sent);
+            let publish = std::thread::spawn(move || {
+                let mut checked = false;
+                entered_tx.send(()).unwrap();
+                send_after_liveness_check(
+                    &send_lease,
+                    None,
+                    None,
+                    None,
+                    Instant::now(),
+                    &mut checked,
+                    &running_c,
+                    Some(&cancel_c),
+                    None,
+                    &mut || {
+                        sent_c.fetch_add(1, Ordering::Relaxed);
+                    },
+                )
+            });
+
+            entered_rx.recv().unwrap();
+            cancel.store(true, Ordering::Release);
+            drop(held);
+
+            let outcome = publish.join().unwrap();
+            assert_eq!(outcome, Err(LivenessProbeOutcome::Interrupted));
+            assert_eq!(
+                sent.load(Ordering::Relaxed),
+                0,
+                "no-probe gate must not send when live cancel sets under lock"
+            );
+        }
+
+        // 2. Fresh and aged first-gate requests: live cancel set while blocked on the lock,
+        // running stays true. Neither send nor liveness probe may run.
+        for (label, request_received_at) in [
+            ("fresh", Instant::now() + Duration::from_secs(3600)),
+            (
+                "aged",
+                Instant::now()
+                    .checked_sub(Duration::from_secs(1))
+                    .unwrap_or_else(Instant::now),
+            ),
+        ] {
+            let gate_lease = lease();
+            let probe_calls = Arc::new(std::sync::atomic::AtomicUsize::new(0));
+            let probe_calls_c = Arc::clone(&probe_calls);
+            let probe: cerud::verbs::ClientLivenessProbe = Arc::new(move |_, _| {
+                probe_calls_c.fetch_add(1, Ordering::Relaxed);
+                LivenessProbeOutcome::Alive
+            });
+            let running = Arc::new(AtomicBool::new(true));
+            let cancel = Arc::new(AtomicBool::new(false));
+            let sent = Arc::new(std::sync::atomic::AtomicUsize::new(0));
+            let (entered_tx, entered_rx) = std::sync::mpsc::channel();
+
+            let held = gate_lease.lock().unwrap();
+            let send_lease = gate_lease.clone();
+            let running_c = Arc::clone(&running);
+            let cancel_c = Arc::clone(&cancel);
+            let sent_c = Arc::clone(&sent);
+            let publish = std::thread::spawn(move || {
+                let mut checked = false;
+                entered_tx.send(()).unwrap();
+                send_after_liveness_check(
+                    &send_lease,
+                    None,
+                    None,
+                    Some(&probe),
+                    request_received_at,
+                    &mut checked,
+                    &running_c,
+                    Some(&cancel_c),
+                    None,
+                    &mut || {
+                        sent_c.fetch_add(1, Ordering::Relaxed);
+                    },
+                )
+            });
+
+            entered_rx.recv().unwrap();
+            cancel.store(true, Ordering::Release);
+            drop(held);
+
+            let outcome = publish.join().unwrap();
+            assert_eq!(outcome, Err(LivenessProbeOutcome::Interrupted), "{label}");
+            assert_eq!(
+                sent.load(Ordering::Relaxed),
+                0,
+                "{label}: first gate must not send when live cancel sets under lock"
+            );
+            assert_eq!(
+                probe_calls.load(Ordering::Relaxed),
+                0,
+                "{label}: first gate must not probe when live cancel sets under lock"
+            );
+        }
+    }
+
+    #[test]
+    fn send_after_liveness_check_under_lock_live_cancel_post_probe_aborts() {
+        let gate_lease = lease();
+        let probe_calls = Arc::new(std::sync::atomic::AtomicUsize::new(0));
+        let probe_calls_c = Arc::clone(&probe_calls);
+        let probe_entered = Arc::new(std::sync::Barrier::new(2));
+        let probe_release = Arc::new(std::sync::Barrier::new(2));
+        let probe_returning = Arc::new(std::sync::Barrier::new(2));
+        let probe_entered_c = Arc::clone(&probe_entered);
+        let probe_release_c = Arc::clone(&probe_release);
+        let probe_returning_c = Arc::clone(&probe_returning);
+        let probe: cerud::verbs::ClientLivenessProbe = Arc::new(move |running, _| {
+            probe_calls_c.fetch_add(1, Ordering::Relaxed);
+            probe_entered_c.wait();
+            probe_release_c.wait();
+            assert!(
+                running.load(Ordering::Acquire),
+                "running should stay true while probe completes"
+            );
+            probe_returning_c.wait();
+            LivenessProbeOutcome::Alive
+        });
+        let running = Arc::new(AtomicBool::new(true));
+        let cancel = Arc::new(AtomicBool::new(false));
+        let sent = Arc::new(std::sync::atomic::AtomicUsize::new(0));
+        let request_received_at = Instant::now()
+            .checked_sub(Duration::from_secs(1))
+            .unwrap_or_else(Instant::now);
+
+        let send_lease = gate_lease.clone();
+        let running_c = Arc::clone(&running);
+        let cancel_c = Arc::clone(&cancel);
+        let sent_c = Arc::clone(&sent);
+        let publish = std::thread::spawn(move || {
+            let mut checked = false;
+            send_after_liveness_check(
+                &send_lease,
+                None,
+                None,
+                Some(&probe),
+                request_received_at,
+                &mut checked,
+                &running_c,
+                Some(&cancel_c),
+                None,
+                &mut || {
+                    sent_c.fetch_add(1, Ordering::Relaxed);
+                },
+            )
+        });
+
+        probe_entered.wait();
+        let held = gate_lease.lock().unwrap();
+        probe_release.wait();
+        probe_returning.wait();
+        cancel.store(true, Ordering::Release);
+        drop(held);
+
+        let outcome = publish.join().unwrap();
+        assert_eq!(outcome, Err(LivenessProbeOutcome::Interrupted));
+        assert_eq!(
+            sent.load(Ordering::Relaxed),
+            0,
+            "post-probe gate must not send when live cancel sets under lock"
+        );
+        assert_eq!(probe_calls.load(Ordering::Relaxed), 1);
+    }
+
+    #[test]
+    fn send_after_liveness_check_under_lock_live_cutoff_aborts_without_sending() {
+        let slow_run_limit = MAX_REMOTE_PUBLISH_SPAN + REMOTE_PUBLISH_OVERRUN_MARGIN;
+
+        for with_probe in [false, true] {
+            let gate_lease = lease();
+            let running = Arc::new(AtomicBool::new(true));
+            let sent = Arc::new(std::sync::atomic::AtomicUsize::new(0));
+            let test_clock = CutoffTestClock::new();
+            let cutoff_clock = CutoffClock::follow(test_clock.clone());
+            let first_send_at = Arc::new(OnceLock::new());
+            let _ = first_send_at.set(cutoff_clock.now());
+            let (entered_tx, entered_rx) = std::sync::mpsc::channel();
+
+            let held = gate_lease.lock().unwrap();
+            let send_lease = gate_lease.clone();
+            let running_c = Arc::clone(&running);
+            let sent_c = Arc::clone(&sent);
+            let first_send_at_c = Arc::clone(&first_send_at);
+            let cutoff_clock_c = cutoff_clock.clone();
+            let publish = std::thread::spawn(move || {
+                let probe: cerud::verbs::ClientLivenessProbe =
+                    Arc::new(|_, _| LivenessProbeOutcome::Alive);
+                // On a subsequent frame, liveness has already been checked.
+                let mut checked = with_probe;
+                let cutoff = SendCutoff {
+                    first_send_at: &first_send_at_c,
+                    limit: slow_run_limit,
+                    clock: &cutoff_clock_c,
+                };
+                entered_tx.send(()).unwrap();
+                send_after_liveness_check(
+                    &send_lease,
+                    None,
+                    None,
+                    with_probe.then_some(&probe),
+                    Instant::now(),
+                    &mut checked,
+                    &running_c,
+                    None,
+                    Some(cutoff),
+                    &mut || {
+                        sent_c.fetch_add(1, Ordering::Relaxed);
+                    },
+                )
+            });
+
+            entered_rx.recv().unwrap();
+            test_clock.advance(slow_run_limit + Duration::from_millis(1));
+            drop(held);
+
+            let outcome = publish.join().unwrap();
+            assert_eq!(
+                outcome,
+                Err(LivenessProbeOutcome::Interrupted),
+                "with_probe={with_probe}"
+            );
+            assert_eq!(
+                sent.load(Ordering::Relaxed),
+                0,
+                "with_probe={with_probe}: gate must not send after cutoff expires under lock"
+            );
+        }
+
+        // Control: not cancelled and at/within slow_run_limit still sends normally.
+        let gate_lease = lease();
+        let running = AtomicBool::new(true);
+        let cancel = AtomicBool::new(false);
+        let test_clock = CutoffTestClock::new();
+        let cutoff_clock = CutoffClock::follow(test_clock.clone());
+        let first_send_at = OnceLock::new();
+        let _ = first_send_at.set(cutoff_clock.now());
+        test_clock.advance(slow_run_limit);
+        let mut checked = true;
+        let mut sent = 0usize;
+        let cutoff = SendCutoff {
+            first_send_at: &first_send_at,
+            limit: slow_run_limit,
+            clock: &cutoff_clock,
+        };
+        let outcome = send_after_liveness_check(
+            &gate_lease,
+            None,
+            None,
+            None,
+            Instant::now(),
+            &mut checked,
+            &running,
+            Some(&cancel),
+            Some(cutoff),
+            &mut || sent += 1,
+        );
+        assert_eq!(outcome, Ok(SendGateOutcome::Sent));
+        assert_eq!(sent, 1);
+    }
+
+    #[test]
+    fn interrupted_send_stop_under_lock_live_cancel_and_cutoff_preserve_reason() {
+        let slow_run_limit = MAX_REMOTE_PUBLISH_SPAN + REMOTE_PUBLISH_OVERRUN_MARGIN;
+        let test_clock = CutoffTestClock::new();
+        let cutoff_clock = CutoffClock::follow(test_clock.clone());
+        let first_send_at = OnceLock::new();
+        let _ = first_send_at.set(cutoff_clock.now());
+        let cutoff = SendCutoff {
+            first_send_at: &first_send_at,
+            limit: slow_run_limit,
+            clock: &cutoff_clock,
+        };
+        let cancel = AtomicBool::new(false);
+
+        // Neither cancel nor cutoff tripped: returns None so watcher stop reason is preserved.
+        assert_eq!(
+            interrupted_send_stop(Some(&cancel), Some(cutoff), false),
+            None
+        );
+
+        // Live cancel set: ConnectionClosed.
+        cancel.store(true, Ordering::Release);
+        assert_eq!(
+            interrupted_send_stop(Some(&cancel), Some(cutoff), false),
+            Some(Stop::ConnectionClosed)
+        );
+
+        // Cutoff expired without cancel: SlowRun.
+        cancel.store(false, Ordering::Release);
+        test_clock.advance(slow_run_limit + Duration::from_millis(1));
+        assert_eq!(
+            interrupted_send_stop(Some(&cancel), Some(cutoff), false),
+            Some(Stop::SlowRun)
+        );
+
+        // The watcher already cleared running for a higher-priority stop
+        // (shutdown or deadline). Leave the reason unset so that watcher
+        // result is not replaced by SlowRun or ConnectionClosed.
+        assert_eq!(
+            interrupted_send_stop(Some(&cancel), Some(cutoff), true),
+            None,
+            "a watcher stop already recorded must keep its own reason"
+        );
+        cancel.store(false, Ordering::Release);
+        assert_eq!(
+            interrupted_send_stop(Some(&cancel), Some(cutoff), true),
+            None,
+            "an expired cutoff must not replace a watcher stop already recorded"
+        );
+
+        // Both cancel and cutoff tripped: ConnectionClosed takes precedence (matches watcher order).
+        cancel.store(true, Ordering::Release);
+        assert_eq!(
+            interrupted_send_stop(Some(&cancel), Some(cutoff), false),
+            Some(Stop::ConnectionClosed)
+        );
+    }
+
+    #[test]
+    fn topic_publish_under_lock_live_cancel_post_probe_reports_connection_closed() {
+        let manager =
+            cerulion_core::TransportManager::init(cerulion_core::TransportConfig::default())
+                .expect("init transport manager");
+        let gate_lease = lease();
+        let cancel = Arc::new(AtomicBool::new(false));
+        let probe_entered = Arc::new(std::sync::Barrier::new(2));
+        let probe_release = Arc::new(std::sync::Barrier::new(2));
+        let probe_returning = Arc::new(std::sync::Barrier::new(2));
+        let probe_entered_c = Arc::clone(&probe_entered);
+        let probe_release_c = Arc::clone(&probe_release);
+        let probe_returning_c = Arc::clone(&probe_returning);
+        let probe: cerud::verbs::ClientLivenessProbe = Arc::new(move |running, _| {
+            probe_entered_c.wait();
+            probe_release_c.wait();
+            assert!(
+                running.load(Ordering::Acquire),
+                "running should stay true while probe completes"
+            );
+            probe_returning_c.wait();
+            LivenessProbeOutcome::Alive
+        });
+        let ctx = ExecutionContext {
+            cancel: Some(Arc::clone(&cancel)),
+            liveness_probe: Some(probe),
+            request_read_at: Instant::now().checked_sub(Duration::from_secs(1)),
+        };
+        let topic = format!("/live_cancel_post_probe_{}", std::process::id());
+        let sub = manager
+            .create_subscriber(&topic)
+            .expect("subscriber attaches");
+        let verb = TopicPublishVerb::new(gate_lease.clone()).with_transport(Arc::clone(&manager));
+        let caller = CallerIdentity::verified("desk-live-cancel");
+        let worker = std::thread::spawn(move || {
+            verb.execute_with_context(
+                &caller,
+                &json!({
+                    "topic": topic,
+                    "type": "std_msgs/String",
+                    "message": {"data": "never"},
+                    "times": 1,
+                    "wait_subscribers_s": 0.0,
+                }),
+                &ctx,
+            )
+        });
+
+        probe_entered.wait();
+        let held = gate_lease.lock().unwrap();
+        probe_release.wait();
+        probe_returning.wait();
+        cancel.store(true, Ordering::Release);
+        drop(held);
+
+        let err = worker
+            .join()
+            .unwrap()
+            .expect_err("live cancel under post-probe lock must refuse publish");
+        let text = err.to_string();
+        assert_eq!(class_of(err), "unavailable");
+        assert!(
+            text.contains("Nothing was published because the client connection closed."),
+            "expected connection-closed error, got: {text}"
+        );
+        let mut received = 0usize;
+        while sub.try_receive(|_| received += 1).expect("try_receive") > 0 {}
+        assert_eq!(received, 0, "no frame may be delivered after live cancel");
+    }
+
+    #[test]
+    #[serial_test::serial]
+    fn remote_publish_errors_from_this_change_never_contain_two_consecutive_spaces() {
+        let manager =
+            cerulion_core::TransportManager::init(cerulion_core::TransportConfig::default())
+                .expect("init transport manager");
+        let caller = CallerIdentity::verified("desk-spaces");
+        let pid = std::process::id();
+        let mut texts: Vec<String> = Vec::new();
+
+        // Refusal, with and without a rate, and spans printed in ms and s.
+        let verb = TopicPublishVerb::new(lease()).with_transport(Arc::clone(&manager));
+        for args in [
+            json!({"topic": "/x", "type": "std_msgs/String", "times": 200, "rate_hz": 10.0}),
+            json!({"topic": "/x", "type": "std_msgs/String", "times": 2}),
+            json!({"topic": "/x", "type": "std_msgs/String", "times": 7, "rate_hz": 10.0}),
+            json!({"topic": "/x", "type": "std_msgs/String", "times": 6, "rate_hz": 9.5}),
+            json!({"topic": "/x", "type": "std_msgs/String", "times": 100, "rate_hz": 0.5}),
+        ] {
+            texts.push(verb.execute(&args).expect_err("over 500 ms").to_string());
+        }
+        for (times, rate) in [(2u64, 1.0f64), (7, 10.0), (3, 0.0000001)] {
+            texts.push(
+                remote_publish_span_refusal(
+                    times,
+                    Some(rate),
+                    first_to_last_span(times, Some(rate)),
+                )
+                .to_string(),
+            );
+        }
+        texts.push(remote_publish_span_refusal(2, None, first_to_last_span(2, None)).to_string());
+
+        // Slow run, some frames sent, on both transports.
+        for injected in [true, false] {
+            let mut slow =
+                TopicPublishVerb::new(lease()).with_post_send_delay(Duration::from_millis(220));
+            if injected {
+                slow = slow.with_transport(Arc::clone(&manager));
+            }
+            texts.push(
+                slow.execute(&json!({
+                    "topic": format!("/spaces_slow_{injected}_{pid}"),
+                    "type": "std_msgs/String",
+                    "message": {"data": "slow"},
+                    "times": 6,
+                    "rate_hz": 20.0,
+                    "wait_subscribers_s": 0.0,
+                }))
+                .expect_err("slow run stops")
+                .to_string(),
+            );
+        }
+
+        // Connection already closed before the request runs.
+        let closed = ExecutionContext {
+            cancel: Some(Arc::new(AtomicBool::new(true))),
+            liveness_probe: None,
+            request_read_at: None,
+        };
+        texts.push(
+            verb.execute_with_context(
+                &caller,
+                &json!({
+                    "topic": format!("/spaces_closed_{pid}"),
+                    "type": "std_msgs/String",
+                    "message": {"data": "x"},
+                    "times": 1,
+                }),
+                &closed,
+            )
+            .expect_err("closed connection publishes nothing")
+            .to_string(),
+        );
+
+        // Connection closed mid-publish, after some frames went out.
+        let cancel = Arc::new(AtomicBool::new(false));
+        let trigger = Arc::clone(&cancel);
+        let mid = ExecutionContext {
+            cancel: Some(cancel),
+            liveness_probe: None,
+            request_read_at: None,
+        };
+        let mid_topic = format!("/spaces_closed_mid_{pid}");
+        let sub = manager
+            .create_subscriber(&mid_topic)
+            .expect("subscriber attaches");
+        let mid_verb = TopicPublishVerb::new(lease()).with_transport(Arc::clone(&manager));
+        let mid_args = json!({
+            "topic": mid_topic,
+            "type": "std_msgs/String",
+            "message": {"data": "x"},
+            "times": 6,
+            "rate_hz": 10.0,
+            "wait_subscribers_s": 0.0,
+        });
+        let mid_caller = caller.clone();
+        let worker =
+            std::thread::spawn(move || mid_verb.execute_with_context(&mid_caller, &mid_args, &mid));
+        let first_frame_deadline = Instant::now() + Duration::from_secs(5);
+        let mut saw_first = false;
+        while Instant::now() < first_frame_deadline {
+            if sub.try_receive(|_| {}).expect("try_receive") > 0 {
+                saw_first = true;
+                break;
+            }
+            if worker.is_finished() {
+                break;
+            }
+            std::thread::yield_now();
+        }
+        assert!(
+            saw_first,
+            "mid-publish cancel must wait until the first frame is published"
+        );
+        trigger.store(true, Ordering::Release);
+        let mid_text = worker
+            .join()
+            .unwrap()
+            .expect_err("close mid-publish stops")
+            .to_string();
+        assert!(
+            mid_text.contains("the publish was stopped after ")
+                && mid_text.contains("because the client connection closed"),
+            "expected a mid-publish connection-closed error, got: {mid_text}"
+        );
+        texts.push(mid_text);
+
+        // Client liveness not confirmed after an aged wait.
+        let unconfirmed = ExecutionContext {
+            cancel: None,
+            liveness_probe: Some(Arc::new(|_, _| LivenessProbeOutcome::Unconfirmed)),
+            request_read_at: None,
+        };
+        texts.push(
+            verb.execute_with_context(
+                &caller,
+                &json!({
+                    "topic": format!("/spaces_unconfirmed_{pid}"),
+                    "type": "std_msgs/String",
+                    "message": {"data": "x"},
+                    "times": 1,
+                    "wait_subscribers_s": 0.15,
+                }),
+                &unconfirmed,
+            )
+            .expect_err("unconfirmed probe publishes nothing")
+            .to_string(),
+        );
+
+        assert!(texts.len() >= 12, "expected every error path: {texts:?}");
+        for text in &texts {
+            assert!(
+                !text.contains("  "),
+                "user-facing error contains two consecutive spaces: {text:?}"
+            );
+        }
+    }
+
+    #[test]
+    #[cfg_attr(
+        target_os = "macos",
+        ignore = "real-time pacing depends on sleep wakeups, which GitHub's macOS runners delay by tens of ms; runs on Linux"
+    )]
+    #[serial_test::serial]
+    fn frames_after_a_slow_client_probe_keep_their_rate_on_both_transports() {
+        let pid = std::process::id();
+        for injected in [true, false] {
+            let manager = if injected {
+                cerulion_core::TransportManager::init(cerulion_core::TransportConfig::default())
+                    .expect("init transport manager")
+            } else {
+                cerulion_core::TransportManager::get_or_init().expect("process transport")
+            };
+            let topic = format!("/probe_pacing_{injected}_{pid}");
+            let arrivals: Arc<Mutex<Vec<Instant>>> = Arc::new(Mutex::new(Vec::new()));
+            let done = Arc::new(AtomicBool::new(false));
+            // No subscriber at first, so the 600 ms subscriber wait runs on and
+            // the request is older than 100 ms when the first frame would go
+            // out. The subscriber attaches 300 ms in, during that wait.
+            let reader = {
+                let manager = Arc::clone(&manager);
+                let topic = topic.clone();
+                let arrivals = Arc::clone(&arrivals);
+                let done = Arc::clone(&done);
+                std::thread::spawn(move || {
+                    std::thread::sleep(Duration::from_millis(300));
+                    let sub = manager
+                        .create_subscriber(&topic)
+                        .expect("subscriber attaches");
+                    while !done.load(Ordering::Acquire) {
+                        let _ = sub.try_receive(|_| {
+                            arrivals.lock().unwrap().push(Instant::now());
+                        });
+                        std::thread::sleep(Duration::from_millis(1));
+                    }
+                })
+            };
+
+            let probe_calls = Arc::new(std::sync::atomic::AtomicUsize::new(0));
+            let probe_calls_c = Arc::clone(&probe_calls);
+            let ctx = ExecutionContext {
+                cancel: None,
+                liveness_probe: Some(Arc::new(move |_, _| {
+                    probe_calls_c.fetch_add(1, Ordering::Relaxed);
+                    std::thread::sleep(Duration::from_millis(400));
+                    LivenessProbeOutcome::Alive
+                })),
+                request_read_at: None,
+            };
+            let mut verb = TopicPublishVerb::new(lease());
+            if injected {
+                verb = verb.with_transport(Arc::clone(&manager));
+            }
+            let caller = CallerIdentity::verified("desk-pacing");
+            let out = verb
+                .execute_with_context(
+                    &caller,
+                    &json!({
+                        "topic": topic,
+                        "type": "std_msgs/String",
+                        "message": {"data": "pace"},
+                        "times": 6,
+                        "rate_hz": 10.0,
+                        "wait_subscribers_s": 0.6,
+                    }),
+                    &ctx,
+                )
+                .unwrap_or_else(|e| panic!("injected={injected}: publish failed: {e}"));
+            assert_eq!(out["frames"], 6, "injected={injected}");
+            assert_eq!(
+                probe_calls.load(Ordering::Relaxed),
+                1,
+                "injected={injected}: the slow probe must run once"
+            );
+
+            let deadline = Instant::now() + Duration::from_secs(2);
+            while arrivals.lock().unwrap().len() < 6 && Instant::now() < deadline {
+                std::thread::sleep(Duration::from_millis(5));
+            }
+            done.store(true, Ordering::Release);
+            reader.join().unwrap();
+            let at = arrivals.lock().unwrap().clone();
+            assert_eq!(
+                at.len(),
+                6,
+                "injected={injected}: subscriber saw {}",
+                at.len()
+            );
+            let gaps: Vec<u128> = at
+                .windows(2)
+                .map(|w| w[1].duration_since(w[0]).as_millis())
+                .collect();
+            let span = at[5].duration_since(at[0]).as_millis();
+            eprintln!("injected={injected} gaps_ms={gaps:?} first_to_last_ms={span}");
+            for (i, gap) in gaps.iter().enumerate() {
+                assert!(
+                    (60..=160).contains(gap),
+                    "injected={injected}: gap {i} was {gap} ms, expected about 100 ms (gaps {gaps:?})"
+                );
+            }
+            assert!(
+                (400..=650).contains(&span),
+                "injected={injected}: first-to-last was {span} ms, expected about 500 ms"
+            );
+        }
+    }
+
+    /// Runs one exact-500 ms request (6 messages at 10 Hz) on the controlled
+    /// cut-off clock, which moves by `step` after each sent frame but the last,
+    /// by `before_first` before the first frame and by `after_last` after the
+    /// last. Returns the verb result.
+    fn cutoff_clock_request(
+        manager: &Arc<cerulion_core::TransportManager>,
+        injected: bool,
+        label: &str,
+        step: Duration,
+        before_first: Duration,
+        after_last: Duration,
+    ) -> CerudResult<serde_json::Value> {
+        static NEXT: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
+        let n = NEXT.fetch_add(1, Ordering::Relaxed);
+        let topic = format!(
+            "/cutoff_clock_{label}_{injected}_{}_{n}",
+            std::process::id()
+        );
+        let sub_manager = if injected {
+            Arc::clone(manager)
+        } else {
+            cerulion_core::TransportManager::get_or_init().expect("process transport")
+        };
+        // A separate subscriber, attached before the request, so no subscriber
+        // wait runs and frames have somewhere to go.
+        let _sub = sub_manager
+            .create_subscriber(&topic)
+            .expect("subscriber attaches");
+        let mut verb = TopicPublishVerb::new(lease())
+            .with_cutoff_clock(CutoffTestClock::new(), step)
+            .with_cutoff_edges(before_first, after_last);
+        if injected {
+            verb = verb.with_transport(Arc::clone(manager));
+        }
+        verb.execute(&json!({
+            "topic": topic,
+            "type": "std_msgs/String",
+            "message": {"data": "clock"},
+            "times": 6,
+            "rate_hz": 10.0,
+            "wait_subscribers_s": 0.0,
+        }))
+    }
+
+    #[test]
+    #[serial_test::serial]
+    fn controlled_clock_exact_500ms_request_is_allowed_and_finishes_on_both_transports() {
+        let manager =
+            cerulion_core::TransportManager::init(cerulion_core::TransportConfig::default())
+                .expect("init transport manager");
+        for injected in [true, false] {
+            // 5 gaps of 100 ms: first to last is exactly 500 ms.
+            let out = cutoff_clock_request(
+                &manager,
+                injected,
+                "exact",
+                Duration::from_millis(100),
+                Duration::ZERO,
+                Duration::ZERO,
+            )
+            .unwrap_or_else(|e| panic!("injected={injected}: exact 500 ms must finish: {e}"));
+            assert_eq!(out["frames"], 6, "injected={injected}");
+        }
+    }
+
+    #[test]
+    #[serial_test::serial]
+    fn controlled_clock_span_over_500ms_but_under_550ms_finishes_on_both_transports() {
+        let manager =
+            cerulion_core::TransportManager::init(cerulion_core::TransportConfig::default())
+                .expect("init transport manager");
+        for injected in [true, false] {
+            // 5 gaps of 109 ms: first to last is 545 ms, over 500 and under 550.
+            let out = cutoff_clock_request(
+                &manager,
+                injected,
+                "under",
+                Duration::from_millis(109),
+                Duration::ZERO,
+                Duration::ZERO,
+            )
+            .unwrap_or_else(|e| {
+                panic!("injected={injected}: a 545 ms span must finish under the 550 ms stop: {e}")
+            });
+            assert_eq!(out["frames"], 6, "injected={injected}");
+        }
+    }
+
+    #[test]
+    #[serial_test::serial]
+    fn controlled_clock_span_just_past_550ms_stops_with_the_sent_count_on_both_transports() {
+        let manager =
+            cerulion_core::TransportManager::init(cerulion_core::TransportConfig::default())
+                .expect("init transport manager");
+        for injected in [true, false] {
+            // 111 ms per gap. Frame 5 goes out at 4 x 111 = 444 ms, and the
+            // clock then reads 5 x 111 = 555 ms, just past the 550 ms stop, so
+            // frame 6 is not sent.
+            let err = cutoff_clock_request(
+                &manager,
+                injected,
+                "over",
+                Duration::from_millis(111),
+                Duration::ZERO,
+                Duration::ZERO,
+            )
+            .expect_err("a span past 550 ms must stop before the last message");
+            let text = err.to_string();
+            assert_eq!(class_of(err), "unavailable", "injected={injected}");
+            // Frame 1 at 0, frame 2 at 111, frame 3 at 222, frame 4 at 333,
+            // frame 5 at 444, then 555 ms before frame 6: stopped after 5.
+            let expected =
+                "the publish was stopped after 5 of 6 frames because it ran longer than 500 ms.";
+            assert!(
+                text.contains(expected),
+                "injected={injected}: expected {expected:?}, got {text:?}"
+            );
+        }
+    }
+
+    #[test]
+    #[serial_test::serial]
+    fn controlled_clock_time_before_the_first_message_and_after_the_last_is_not_counted() {
+        let manager =
+            cerulion_core::TransportManager::init(cerulion_core::TransportConfig::default())
+                .expect("init transport manager");
+        for injected in [true, false] {
+            // 5 s pass on the clock before the first frame (setup and the
+            // subscriber wait) and 5 s after the last (the tail). Neither is
+            // part of the first-to-last span, which stays 500 ms.
+            let out = cutoff_clock_request(
+                &manager,
+                injected,
+                "edges",
+                Duration::from_millis(100),
+                Duration::from_secs(5),
+                Duration::from_secs(5),
+            )
+            .unwrap_or_else(|e| {
+                panic!("injected={injected}: time before the first and after the last message must not count: {e}")
+            });
+            assert_eq!(out["frames"], 6, "injected={injected}");
+        }
     }
 }

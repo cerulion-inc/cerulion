@@ -1469,6 +1469,19 @@ con_join() {
         [ "$con_status" -ne 0 ]
     fi
 }
+# The installer sends the processes below its child TERM and does not wait for
+# them. The barrier acts on it after the sleep it is in, so it can outlive the
+# installer by a moment and removes its pid file then. A barrier that got no
+# signal runs for 20 s, so one still there after 5 s was left running.
+con_wait_children_gone() {
+    con_attempt=0
+    for con_child in "$con_case"/child.*; do
+        while [ -e "$con_child" ] && [ "$con_attempt" -lt 100 ]; do
+            con_attempt=$((con_attempt + 1))
+            sleep 0.05
+        done
+    done
+}
 for con_mode in same-destination fresh-shared split-cargo identical-homes cancel cancel-cargo; do
     con_case=$work/concurrent-$con_mode
     mkdir -p "$con_case/a" "$con_case/b" "$con_case/cargo" "$con_case/rustup"
@@ -1512,6 +1525,7 @@ for con_mode in same-destination fresh-shared split-cargo identical-homes cancel
         fi
         kill -0 "$con_a"
         kill -TERM "$con_a"; con_join "$con_a" failure
+        con_wait_children_gone
         for con_dest in "$con_case/a" "$con_case/b"; do
             for binary in cerulion cerulion-netd cerulion-connectd cerulion-remoted cerulion-rcpd; do
                 [ "$(cat "$con_dest/$binary")" = "old $binary" ]

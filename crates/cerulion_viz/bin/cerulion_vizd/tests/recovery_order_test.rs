@@ -287,6 +287,16 @@ fn frame(hash: u64, seq: u32, payload: [u8; 8]) -> [u8; 48] {
     frame
 }
 
+/// A limit that only stops a stuck test: every wait it bounds returns as soon as
+/// its condition holds, so a runner that stalls cannot fail it.
+const LIVENESS: Duration = Duration::from_secs(30);
+
+/// How long C may take to recover while B's offline observe is NOT in the way.
+/// B's observe holds the spy's registry lock for 12 s, so a recovery that went
+/// behind B's retry would take at least that long: this limit sits between the
+/// two paths (a few seconds of stall on one side, 12 s on the other).
+const RECOVERY_BEFORE_RETRY: Duration = Duration::from_secs(8);
+
 fn delivered(client: &mut Client, topic: &str, seq: u32, data: f64) {
     assert!(
         wait(
@@ -298,7 +308,7 @@ fn delivered(client: &mut Client, topic: &str, seq: u32, data: f64) {
                 assert_eq!(reply["rows"][0]["fields"], json!({"data":data}));
                 true
             },
-            Duration::from_secs(2)
+            LIVENESS
         ),
         "vizd did not deliver {topic} sequence {seq}"
     );
@@ -363,14 +373,11 @@ fn reachable_lost_source_recovers_before_offline_retry_and_vizd_delivers_oracle_
         spy.lose.store(true, Ordering::Release);
         assert!(wait(
             || spy.holder("B").is_none() && spy.holder("C").is_none(),
-            Duration::from_secs(2)
+            LIVENESS
         ));
         let first_plane = plane.clone();
         let first = std::thread::spawn(move || first_plane.check_remote_readers());
-        assert!(wait(
-            || spy.busy.load(Ordering::Acquire),
-            Duration::from_secs(2)
-        ));
+        assert!(wait(|| spy.busy.load(Ordering::Acquire), LIVENESS));
         assert_eq!(
             client.request(json!({"method":"sample","topic":"/a"}))["ok"],
             true
@@ -382,16 +389,20 @@ fn reachable_lost_source_recovers_before_offline_retry_and_vizd_delivers_oracle_
         let local_plane = plane.clone();
         let lookup =
             std::thread::spawn(move || sent.send(local_plane.local_channel("A", "/a")).unwrap());
+        // The lookup must return while B's observe is STILL held, and this stays a
+        // short clock on purpose. The plane gives up on that observe after its own
+        // couple of seconds, long before the spy's 12 s hold ends, so a lookup that
+        // waited behind it would still come back with the spy busy: a state check or
+        // a long limit cannot tell it from a prompt one (measured: a lock held over
+        // the observe passed that check). A stall inside these 250 ms is the one
+        // exposure left in this test.
         let unlocked = received.recv_timeout(Duration::from_millis(250)).is_ok();
         assert!(first.join().unwrap().is_err());
         lookup.join().unwrap();
-        assert!(wait(
-            || !spy.busy.load(Ordering::Acquire),
-            Duration::from_secs(15)
-        ));
+        assert!(wait(|| !spy.busy.load(Ordering::Acquire), LIVENESS));
         let second_plane = plane.clone();
         let second = std::thread::spawn(move || second_plane.check_remote_readers());
-        let recovered = wait(|| spy.holder("C").is_some(), Duration::from_secs(2));
+        let recovered = wait(|| spy.holder("C").is_some(), RECOVERY_BEFORE_RETRY);
         if recovered {
             assert_ne!(
                 spy.holder("C"),
@@ -405,10 +416,7 @@ fn reachable_lost_source_recovers_before_offline_retry_and_vizd_delivers_oracle_
             spy.send("C", &frame(hash, 0, [0, 0, 0, 0, 0, 0, 0x04, 0xc0]));
             delivered(&mut client, "/c", 0, -2.5);
         }
-        assert!(wait(
-            || spy.busy.load(Ordering::Acquire),
-            Duration::from_secs(2)
-        ));
+        assert!(wait(|| spy.busy.load(Ordering::Acquire), LIVENESS));
         assert_eq!(
             client.request(json!({"method":"sample","topic":"/a"}))["ok"],
             true
@@ -417,10 +425,7 @@ fn reachable_lost_source_recovers_before_offline_retry_and_vizd_delivers_oracle_
         delivered(&mut client, "/a", 1, 3.5);
         assert_eq!(spy.holder("A"), Some(a));
         assert!(second.join().unwrap().is_err());
-        assert!(wait(
-            || !spy.busy.load(Ordering::Acquire),
-            Duration::from_secs(15)
-        ));
+        assert!(wait(|| !spy.busy.load(Ordering::Acquire), LIVENESS));
         daemon.shutdown();
         drop(client);
         drop(plane);

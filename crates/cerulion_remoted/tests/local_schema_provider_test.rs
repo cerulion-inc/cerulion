@@ -8,7 +8,7 @@ mod fixture;
 use std::io::{BufRead, BufReader, Read, Write};
 use std::os::unix::net::UnixListener;
 use std::path::Path;
-use std::sync::Arc;
+use std::sync::{mpsc, Arc};
 use std::time::Duration;
 
 use cerulion_core::transport::cerulion_q::{SchemaDoc, SchemaEncoding, SchemaReply};
@@ -159,28 +159,31 @@ async fn late_registration_serves_exact_nested_closure_and_names_builtin_wire_ha
         .manager
         .create_publisher_simple(RAW_TOPIC, MaxSliceLen::const_new(256))
         .unwrap();
-    desk.send(&WireRequest::Catalog).await;
-    // The catalog's introspection subscribers attach at a time this test does
-    // not observe (other subscribers already count toward
-    // `topic_subscriber_count`), so both fixed oracle frames are republished
-    // every 10 ms until the catalog reply arrives. The reply future is pinned
-    // once and polled to completion, never dropped mid-frame; publication
-    // stops when it resolves or the bound fires.
-    let reply = bounded("catalog reply", async {
-        let reply = desk.receive();
-        tokio::pin!(reply);
-        let mut tick = tokio::time::interval(Duration::from_millis(10));
-        loop {
-            tokio::select! {
-                reply = &mut reply => break reply,
-                _ = tick.tick() => {
-                    custom.publish_raw(&frame(CUSTOM_HASH)).unwrap();
-                    builtin.publish_raw(&frame(BUILTIN_HASH)).unwrap();
-                }
-            }
+    // The catalog's tap attaches during the request. Arm both producers
+    // before sending it and keep them running independently of the requesting
+    // task, which can be descheduled while the server is already peeking.
+    let (stop, stopped) = mpsc::channel::<()>();
+    let (ready, producing) = tokio::sync::oneshot::channel();
+    let feed = std::thread::spawn(move || {
+        let custom_frame = frame(CUSTOM_HASH);
+        let builtin_frame = frame(BUILTIN_HASH);
+        let mut publish = || {
+            custom.publish_raw(&custom_frame).unwrap();
+            builtin.publish_raw(&builtin_frame).unwrap();
+        };
+        publish();
+        ready.send(()).expect("catalog producers are running");
+        while let Err(mpsc::RecvTimeoutError::Timeout) =
+            stopped.recv_timeout(Duration::from_millis(10))
+        {
+            publish();
         }
-    })
-    .await;
+        (custom, builtin)
+    });
+    bounded("catalog producers ready", producing).await.unwrap();
+    let reply = desk.request(&WireRequest::Catalog).await;
+    drop(stop);
+    let (custom, builtin) = feed.join().expect("catalog producers stop on reply");
     let WireResponse::Catalog(catalog) = reply else {
         panic!("expected named catalog")
     };

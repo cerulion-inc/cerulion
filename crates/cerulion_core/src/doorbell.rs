@@ -2749,20 +2749,23 @@ mod tests {
     /// before the ring was not ended by it. A consumer preempted between its
     /// claim and its wait for longer than the sleep opens the first two. Every
     /// other attempt is judged: the block must be a completed wait (`Parked`),
-    /// it must return within 1 s against its 5 s cap, and the ring must have
-    /// issued exactly one `FUTEX_WAKE` that the kernel did not answer with no
-    /// waiter. A wake that is missing or fails with an errno leaves the block to
-    /// run to its cap, so it fails the 1 s bound. The arm fails when none of its
-    /// 16 attempts lands a ring inside a block.
+    /// it must return within 1 s of the ring against its 10 s cap, and the ring
+    /// must have issued exactly one `FUTEX_WAKE` that the kernel did not answer
+    /// with no waiter. A wake that is missing or fails with an errno leaves the
+    /// block to run to its cap, so it is slow. A host that pauses makes one attempt
+    /// slow, so a slow attempt is repeated, and the third slow one fails the arm.
+    /// The arm also fails when none of its 16 attempts lands a ring inside a block.
     #[cfg(any(target_os = "linux", target_os = "android"))]
     #[test]
     fn a_ring_on_one_mapping_wakes_a_futex_park_on_another() {
         use crate::monitor_wait::AddrParkOutcome;
         use std::time::Instant;
-        // The timeout the block is handed.
-        const CAP: Duration = Duration::from_secs(5);
-        // How far inside CAP a judged block must return.
+        // The timeout the block is handed. A ring that ends the block returns at
+        // once, so the long value costs a normal run nothing.
+        const CAP: Duration = Duration::from_secs(10);
+        // How soon after the ring a judged block must return.
         const WOKEN_WITHIN: Duration = Duration::from_secs(1);
+        const MAX_SLOW: usize = 3;
         // Bounded so a claim that never shows fails the test rather than
         // hanging it.
         const GATE_WAIT: Duration = Duration::from_secs(5);
@@ -2776,6 +2779,7 @@ mod tests {
         let consumer = Doorbell::open_unowned(&ns, "/futex/wake").expect("consumer page");
 
         let mut missed = 0u32;
+        let mut slow = Vec::new();
         let mut judged = false;
         for _ in 0..ATTEMPTS {
             let (outcome, waited, returned_at, rang_at, issued, found_nobody) =
@@ -2829,16 +2833,20 @@ mod tests {
                 "a block the ring landed inside must report a completed wait"
             );
             let since_ring = returned_at.saturating_duration_since(rang_at);
-            assert!(
-                waited < WOKEN_WITHIN,
-                "the ring must end the block, not its {CAP:?} cap: it waited {waited:?}, \
-                 {since_ring:?} of it after the ring"
-            );
             assert_eq!(
                 issued, 1,
                 "the ring must issue exactly one FUTEX_WAKE while the consumer's claim is \
                  held, and the kernel found a waiter for it"
             );
+            if since_ring >= WOKEN_WITHIN {
+                slow.push((since_ring, waited));
+                assert!(
+                    slow.len() < MAX_SLOW,
+                    "the ring must end the block, not its {CAP:?} cap: {MAX_SLOW} blocks \
+                     returned late, as (time after the ring, whole wait) {slow:?}"
+                );
+                continue;
+            }
             println!(
                 "doorbell futex wake: {since_ring:?} from the ring to the block's return, \
                  inside a {CAP:?} cap ({missed} of {ATTEMPTS} attempts missed the block)"

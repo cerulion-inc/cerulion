@@ -670,7 +670,7 @@ fn the_supervisor_keeps_the_exit_code_and_kills_surviving_group_members() {
     let mut child = SupervisedFixture::spawn(
         root,
         r#"
-sleep 30 &
+sleep 600 &
 child=$!
 ps -o pgid= -p "$child" > "$1/group"
 printf '%s %s\n' "$$" "$child" > "$1/ids"
@@ -684,7 +684,9 @@ exit 37
         std::fs::read_to_string(root.join("group")).unwrap().trim(),
         leader
     );
-    let stop = std::time::Instant::now() + std::time::Duration::from_secs(2);
+    // Returns as soon as the member is gone. The member sleeps for 600 s, so within the
+    // deadline only the supervisor can have ended it.
+    let stop = std::time::Instant::now() + std::time::Duration::from_secs(30);
     loop {
         let status = std::process::Command::new("ps")
             .args(["-p", member, "-o", "stat="])
@@ -697,10 +699,13 @@ exit 37
         {
             break;
         }
-        assert!(
-            std::time::Instant::now() < stop,
-            "the supervisor left its group member running"
-        );
+        if std::time::Instant::now() >= stop {
+            // SAFETY: ending the process this test's own fixture started.
+            unsafe {
+                libc::kill(member.parse().unwrap(), libc::SIGKILL);
+            }
+            panic!("the supervisor left its group member running");
+        }
         std::thread::sleep(std::time::Duration::from_millis(10));
     }
 }
@@ -718,7 +723,9 @@ printf waiting > "$1/ready"
 while :; do sleep 1; done
 "#,
     );
-    let stop = std::time::Instant::now() + std::time::Duration::from_secs(3);
+    // Starting the test binary, the supervisor and the shell takes as long as the runner
+    // lets it. The deadline only stops a command that never starts.
+    let stop = std::time::Instant::now() + std::time::Duration::from_secs(30);
     while !root.join("ready").is_file() {
         assert!(
             std::time::Instant::now() < stop,
