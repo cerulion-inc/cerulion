@@ -1321,6 +1321,18 @@ mod tests {
         fn enabled(&self, _metadata: &tracing::Metadata<'_>) -> bool {
             true
         }
+        // Other tests install global subscribers that can disable debug
+        // callsites; always record so the level check does not depend on
+        // test order.
+        fn register_callsite(
+            &self,
+            _metadata: &'static tracing::Metadata<'static>,
+        ) -> tracing::subscriber::Interest {
+            tracing::subscriber::Interest::always()
+        }
+        fn max_level_hint(&self) -> Option<tracing::level_filters::LevelFilter> {
+            Some(tracing::level_filters::LevelFilter::TRACE)
+        }
         fn new_span(&self, _span: &tracing::span::Attributes<'_>) -> tracing::span::Id {
             tracing::span::Id::from_u64(1)
         }
@@ -1343,6 +1355,32 @@ mod tests {
     /// of bad samples cannot flood the log.
     #[test]
     fn consecutive_malformed_pei_samples_stay_at_debug_level() {
+        // tracing callsite interest and the process max-level hint are global.
+        // Other tests in this binary install subscribers concurrently and can
+        // drop debug events, so capture in a child process that runs only this
+        // test.
+        const CHILD: &str = "CERULION_DDS_LEVEL_CAPTURE_CHILD";
+        if std::env::var_os(CHILD).is_none() {
+            let exe = std::env::current_exe().expect("current test binary");
+            let output = std::process::Command::new(exe)
+                .args([
+                    "--exact",
+                    "discovery::tests::consecutive_malformed_pei_samples_stay_at_debug_level",
+                    "--nocapture",
+                    "--test-threads=1",
+                ])
+                .env(CHILD, "1")
+                .output()
+                .expect("spawn isolated level capture");
+            assert!(
+                output.status.success(),
+                "isolated level capture failed:
+{}{}",
+                String::from_utf8_lossy(&output.stdout),
+                String::from_utf8_lossy(&output.stderr)
+            );
+            return;
+        }
         let capture = LevelCapture::default();
         let events = capture.0.clone();
         let (dds_tx, dds_rx) = async_channel::unbounded::<DomainParticipantStatusEvent>();
