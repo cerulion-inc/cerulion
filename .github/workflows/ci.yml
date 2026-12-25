@@ -3647,7 +3647,9 @@ jobs:
     name: Test (macOS) core 4 of 9
     runs-on: ${{ needs.changes.outputs.code == 'true' && 'macos-latest' || 'ubuntu-latest' }}
     needs: [changes]
-    if: ${{ !cancelled() && github.event_name != 'pull_request' && (github.event_name != 'push' || !contains(needs.changes.outputs.queue_reused, '|test-macos-core-4|')) }}
+    # Always runs on main: its checkout may fail once, so a green job in the
+    # queue is not the step by step proof that queue reuse needs.
+    if: ${{ !cancelled() && github.event_name != 'pull_request' }}
     timeout-minutes: 45
     env:
       CARGO_PROFILE_DEV_DEBUG: line-tables-only
