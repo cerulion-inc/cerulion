@@ -2052,7 +2052,10 @@ fn a_deferred_arming_batch_keeps_its_catch_up() {
     let mut writer_decoy = multi_publisher_with_provisioning(&mgr, &topic_decoy, DEEP, 4096);
     let mut writer_a = multi_publisher_with_provisioning(&mgr, &topic, DEEP, 4096);
 
-    let gate = Arc::new(cerulion_bagd::WriterStallGate::default());
+    let gate = Arc::new(cerulion_bagd::WriterStallGate {
+        min_written_tap_frames: u64::from(PRE_STALL) + u64::from(DECOY_FRAMES),
+        ..Default::default()
+    });
     let shutdown = Arc::new(AtomicBool::new(false));
     let _guard = StallAndShutdownGuard::new(gate.clone(), shutdown.clone());
     let mut cfg = record_cfg(
@@ -2093,7 +2096,7 @@ fn a_deferred_arming_batch_keeps_its_catch_up() {
     // be COMPRESSED into a single batch by a loaded runner — the writer then
     // takes that one batch, the channel is EMPTY, and the arming frame is handed
     // off cleanly with nothing to restore.
-    gate.engaged.store(true, Ordering::Relaxed);
+    gate.engaged.store(true, Ordering::Release);
     for k in 1..=FILLERS {
         writer_a.publish_raw(&frame('A', seq)).expect("publish A");
         seq += 1;
@@ -2103,13 +2106,15 @@ fn a_deferred_arming_batch_keeps_its_catch_up() {
             u64::from(PRE_STALL + k),
             "deferred channel filler",
         );
+        if k == 1 {
+            assert!(
+                await_condition(RECORDER_JOIN_DEADLINE, || gate
+                    .entered
+                    .load(Ordering::Acquire)),
+                "the writer must take the first filler before the rest fill the channel"
+            );
+        }
     }
-    assert!(
-        await_condition(RECORDER_JOIN_DEADLINE, || gate
-            .entered
-            .load(Ordering::Relaxed)),
-        "the writer must ENTER the stall, or the channel never fills and nothing defers"
-    );
 
     // The SECOND writer arrives while the channel is full: this frame arms
     // labeling, mints the catch-up, and its batch cannot be handed off.
@@ -2276,13 +2281,16 @@ fn a_force_dropped_arming_batch_trips_the_impossible_triple_tripwire() {
     // does not exist yet is a hard refusal rather than a late attach.
     let mut writer_a = multi_publisher_with_provisioning(&mgr, &topic, DEEP, 4096);
 
-    let gate = Arc::new(cerulion_bagd::WriterStallGate::default());
+    let gate = Arc::new(cerulion_bagd::WriterStallGate {
+        min_written_tap_frames: u64::from(PRE_STALL),
+        ..Default::default()
+    });
     let shutdown = Arc::new(AtomicBool::new(false));
     let mut cfg = record_cfg(out.clone(), vec![tap(&topic, false)], ready.clone());
     cfg.fault_inject_writer_stall_gate = Some(gate.clone());
-    // The A/B control: a full channel DROPS the batch instead of
-    // retaining it, which is what strands the catch-up.
-    cfg.fault_inject_force_drop_on_channel_full = true;
+    // Prefix and filler frames still defer if the writer has not caught up.
+    let force_drop = Arc::new(AtomicBool::new(false));
+    cfg.fault_inject_force_drop_on_channel_full = Some(force_drop.clone());
 
     let step = Arc::new(StimulusStep::new("spawned"));
     let recorder = spawn_bagd_traced(mgr.clone(), cfg, shutdown.clone());
@@ -2323,7 +2331,7 @@ fn a_force_dropped_arming_batch_trips_the_impossible_triple_tripwire() {
         // COMPRESSED into one batch by a loaded runner, which leaves the channel
         // empty and lets the arming frame through cleanly.
         step_c.set("fill_channel_while_stalled");
-        gate_c.engaged.store(true, Ordering::Relaxed);
+        gate_c.engaged.store(true, Ordering::Release);
         for k in 1..=FILLERS {
             writer_a.publish_raw(&frame('A', seq)).expect("publish A");
             seq += 1;
@@ -2333,14 +2341,17 @@ fn a_force_dropped_arming_batch_trips_the_impossible_triple_tripwire() {
                 u64::from(PRE_STALL + k),
                 "force-drop channel filler",
             );
+            if k == 1 {
+                step_c.set("await_first_filler_dequeued");
+                assert!(
+                    await_condition(RECORDER_JOIN_DEADLINE, || gate_c
+                        .entered
+                        .load(Ordering::Acquire)),
+                    "the writer must take the first filler before the rest fill the channel"
+                );
+                step_c.set("fill_channel_while_stalled");
+            }
         }
-        step_c.set("await_stall_entered");
-        assert!(
-            await_condition(RECORDER_JOIN_DEADLINE, || gate_c
-                .entered
-                .load(Ordering::Relaxed)),
-            "the writer must ENTER the stall, or the channel never fills and nothing drops"
-        );
 
         // The arming frame lands on a FULL channel, so its batch — carrying the
         // catch-up it just minted — is dropped outright.
@@ -2352,6 +2363,7 @@ fn a_force_dropped_arming_batch_trips_the_impossible_triple_tripwire() {
         ]
         .into_iter()
         .collect();
+        force_drop.store(true, Ordering::Release);
         writer_b.publish_raw(&frame('B', 0)).expect("publish B");
         // Hold the stall until a drop is REPORTED. With `force_drop` a full
         // channel drops rather than retains, so a tap holds nothing between
@@ -2383,11 +2395,11 @@ fn a_force_dropped_arming_batch_trips_the_impossible_triple_tripwire() {
         // batch that frees the slot. Load can only DELAY this wait.
         step_c.set("release_stall_and_await_slot_freed");
         gate_c.entered.store(false, Ordering::Relaxed);
-        gate_c.engaged.store(false, Ordering::Relaxed);
+        gate_c.engaged.store(false, Ordering::Release);
         assert!(
             await_condition(RECORDER_JOIN_DEADLINE, || gate_c
                 .entered
-                .load(Ordering::Relaxed)),
+                .load(Ordering::Acquire)),
             "force-drop release: the writer never took another batch off the hand-off channel \
              within {RECORDER_JOIN_DEADLINE:?}, so the channel stayed full and the tail below \
              would have been force-dropped exactly like the arming batch"

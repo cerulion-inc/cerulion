@@ -17,6 +17,7 @@ Demo workspace (examples/go2)
 Dependency Audit (cargo-deny)
 Documentation
 Examples (cargo check)
+Harness (Linux)
 Leak guard (media)
 Leak guard (messages)
 Leak guard (tree and names)
