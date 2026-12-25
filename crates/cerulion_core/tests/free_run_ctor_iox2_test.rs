@@ -1283,18 +1283,16 @@ fn shared_start_ticker(prefix: &str, fires: Arc<AtomicU64>) -> (GraphRuntime, Ar
 /// `run_live` ends its wait at once (a Ctrl-C never sits out the wait), places
 /// the clock at the hand-picked value, and spends the arm.
 ///
-/// "At once" is read from the epoch itself, not from a wall limit: a loop that
-/// sat out the wait returns only AFTER the epoch, one that ended it returns
-/// BEFORE. A stall of the machine can carry a run past the epoch too, and the
-/// product refuses an epoch more than a second ahead, so such a run says nothing
-/// either way and a fresh run takes its place. The loop that sits out the wait
-/// can never return before the epoch, so it fails every run.
+/// "At once" is under 150 ms, far below the epoch. A stall of the machine can
+/// make one run slow, so a slow run says nothing and a fresh one takes its place.
+/// A loop that sits out the wait, or is slow to see the flag, is slow every time.
 #[test]
 fn run_live_places_the_armed_epoch_at_the_shared_start_epoch_exactly() {
     /// The product refuses an epoch more than one second ahead; stay inside it.
     const LEAD_NS: u64 = 900_000_000;
     const ATTEMPTS: usize = 3;
-    let mut overshoots_ns = Vec::new();
+    const AT_ONCE: Duration = Duration::from_millis(150);
+    let mut slow = Vec::new();
     for attempt in 0..ATTEMPTS {
         let fires = Arc::new(AtomicU64::new(0));
         let (mut rt, clock) =
@@ -1305,11 +1303,12 @@ fn run_live_places_the_armed_epoch_at_the_shared_start_epoch_exactly() {
         rt.start_live_at_shared_epoch(epoch)
             .expect("an epoch ahead of now is accepted");
         assert_eq!(rt.live_start_epoch_for_test(), Some(epoch));
+        let started = std::time::Instant::now();
         rt.run_live(&std::sync::atomic::AtomicBool::new(false))
             .expect("run_live with a pre-flipped running flag runs no step");
-        let returned_ns = real_ns();
-        if returned_ns >= epoch {
-            overshoots_ns.push(returned_ns - epoch);
+        let took = started.elapsed();
+        if took >= AT_ONCE {
+            slow.push(took);
             rt.shutdown();
             continue;
         }
@@ -1326,7 +1325,7 @@ fn run_live_places_the_armed_epoch_at_the_shared_start_epoch_exactly() {
     }
     panic!(
         "a pre-flipped running flag ends the wait at once, yet every one of {ATTEMPTS} runs \
-         returned only after its epoch (by {overshoots_ns:?} ns)"
+         took {AT_ONCE:?} or more: {slow:?}"
     );
 }
 

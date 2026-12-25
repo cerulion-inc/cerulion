@@ -97,7 +97,7 @@ fn drain_notifies<S: iceoryx2::service::Service>(
 /// and a stall of a shared runner cannot carry one into the other.
 const WAIT_TIMEOUT: Duration = Duration::from_secs(60);
 /// What a wake must beat, measured from the publish to the subscriber's return.
-const BOUNDED_WINDOW: Duration = Duration::from_secs(30);
+const BOUNDED_WINDOW: Duration = Duration::from_secs(10);
 const SETTLE: Duration = Duration::from_millis(150);
 
 /// Header-only, all-fixed Vector3 raw frame carrying a stamped `timestamp_ns`

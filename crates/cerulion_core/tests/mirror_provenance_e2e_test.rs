@@ -235,7 +235,7 @@ fn no_mirror_desk_settles_at_once_without_ringing_the_doorbell() {
     let elapsed = started.elapsed();
 
     assert!(
-        elapsed < window / 2,
+        elapsed < window / 6,
         "a desk with no mirror writer must not pay the gather window \
          (elapsed {elapsed:?}, window {window:?})"
     );

@@ -1805,7 +1805,7 @@ fn fd_written_mid_block_wakes_live_seam_and_fires() {
         "delivery oracle: the woken step's publish reached the consumer"
     );
     assert!(
-        elapsed < PARK_TIMEOUT / 2,
+        elapsed < PARK_TIMEOUT / 6,
         "the seam must WAKE on the fd event (~50ms), not sit out the {PARK_TIMEOUT:?} timeout; \
          elapsed = {elapsed:?}"
     );

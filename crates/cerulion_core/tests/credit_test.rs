@@ -940,10 +940,9 @@ fn the_park_guard_clears_its_bit_on_normal_exit_and_on_unwind() {
 /// carry it to the cap.
 const PARK_CAP: Duration = Duration::from_secs(60);
 
-/// The bound a prompt wake must beat. Half the cap: a wake that never came spends
-/// the whole cap and fails it, while a stalled machine would need to stand still
-/// for half a minute.
-const WAKE_BOUND: Duration = Duration::from_secs(30);
+/// The bound a prompt wake must beat. It leaves room for a machine that stands
+/// still for some seconds, and a wake that comes much later fails it.
+const WAKE_BOUND: Duration = Duration::from_secs(10);
 
 /// THE HEADLINE for the park: a producer kernel-blocked on the credit word is
 /// WOKEN by the consumer's drain, over the REAL shared page and the REAL
