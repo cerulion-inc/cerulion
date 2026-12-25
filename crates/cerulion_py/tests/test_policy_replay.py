@@ -1331,11 +1331,12 @@ def test_observation_delay_ns_one_shot_ordered_replay_bounds_dropped_timestamps(
     assert max_dropped_len <= 2
 
 
-def test_observation_delay_ns_clock_reset_across_pruned_gaps_scans_prefix_once(tmp_path):
+def test_observation_delay_ns_clock_reset_across_pruned_gaps_bounds_prefix_scans(tmp_path):
     # After 500 observations at 10..5000 (pruning _dropped_ns), a clock reset
     # streams 200 (obs, act) pairs landing in distinct gaps (15/18, 25/28, ...).
-    # One prefix scan restores the 8-byte dropped timestamps so the remaining
-    # actions pair from memory with zero further rereads and no payload reload.
+    # The first gap scans in O(1) memory; the second gap restores compact 8-byte
+    # dropped timestamps so the remaining 198 actions pair from memory with zero
+    # further rereads and no payload reload.
     rows = [("/o", i, (i + 1) * 10) for i in range(500)]
     rows.append(("/a", 0, 5000))
     for i in range(1, 201):
@@ -1360,5 +1361,32 @@ def test_observation_delay_ns_clock_reset_across_pruned_gaps_scans_prefix_once(t
     assert len(steps) == 201
     assert steps[0] == (5000, 5000)
     assert steps[1:] == [(i * 10 + 8, i * 10 + 5) for i in range(1, 201)]
-    assert reads == 2
+    assert reads == 3
     assert max_hist <= 3
+
+
+def test_observation_delay_ns_single_late_pair_keeps_dropped_index_and_scan_memory_bounded():
+    # After 20,000 ordered observations and an action at 200,000, one late
+    # (obs=55, act=58) pair already in memory must verify in O(1) memory
+    # without collecting prefix timestamps into Python sets or _dropped_ns.
+    import tracemalloc
+
+    n = 20_000
+    records = [("/o", timed_record(i, [float(i)], (i + 1) * 10)) for i in range(n)]
+    records.append(("/a", timed_record(0, [float(n)], n * 10)))
+    records.append(("/o", timed_record(n, [55.0], 55)))
+    records.append(("/a", timed_record(1, [55.0], 58)))
+    max_dropped_len = 0
+    paired = []
+    tracemalloc.start()
+    try:
+        steps_iter = RecordedSteps(records, ["/o"], "/a", observation_delay_ns=0)
+        for step in steps_iter:
+            paired.append((step.action.log_time_ns, step.observation["/o"].log_time_ns))
+            max_dropped_len = max(max_dropped_len, len(steps_iter._dropped_ns["/o"]))
+        _, peak_bytes = tracemalloc.get_traced_memory()
+    finally:
+        tracemalloc.stop()
+    assert paired == [(n * 10, n * 10), (58, 55)]
+    assert max_dropped_len <= 2
+    assert peak_bytes < 64 * 1024
