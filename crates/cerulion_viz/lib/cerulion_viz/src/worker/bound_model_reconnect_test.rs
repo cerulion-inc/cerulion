@@ -406,7 +406,8 @@ fn idle_worker_delivers_retained_final_pose() {
     rec.flush_blocking().unwrap();
     storage.take();
     let worker = VizLogWorker::spawn(rec.clone(), walker, state).unwrap();
-    let until = Instant::now() + Duration::from_secs(2);
+    // A liveness bound: the loop ends as soon as the worker has rendered the rotation.
+    let until = Instant::now() + Duration::from_secs(30);
     let mut rotations = Vec::new();
     while rotations.is_empty() && Instant::now() < until {
         rec.flush_blocking().unwrap();

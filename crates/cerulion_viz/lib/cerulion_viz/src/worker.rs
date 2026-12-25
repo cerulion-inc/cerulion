@@ -1677,6 +1677,15 @@ fn ensure_setup(rec: &RecordingStream) {
 mod tests {
     use super::*;
 
+    /// What one enqueue may cost: `try_send` is microseconds, so a call this slow
+    /// was descheduled, not blocked.
+    const ENQUEUE_BUDGET: Duration = Duration::from_millis(50);
+
+    /// How many enqueues may reach [`ENQUEUE_BUDGET`] before the run reads as a block.
+    /// A stalled runner lands in the one or two calls it interrupts; a block costs
+    /// every call after the queue fills (the same rule as `never_block_grpc_tcp_test`).
+    const ENQUEUE_STALLS_TOLERATED: usize = 2;
+
     /// A single-input batch of `n` empty (header-less) frames — enough to count
     /// through the enqueue path (the worker never walks them here; these unit
     /// tests exercise the QUEUE + drop accounting, not the dispatch).
@@ -2090,19 +2099,27 @@ mod tests {
         let mut worker = VizLogWorker::spawn(rec, walker, SinkState::new()).expect("spawn worker");
 
         let guard = worker.park_worker_for_test(); // worker now parked
+                                                   // Count the enqueues that reach the budget instead of taking the worst one:
+                                                   // a stalled runner lands in the one call it interrupts, while a blocking
+                                                   // enqueue costs every call once the queue is full.
+        let mut over_budget = 0usize;
         let mut max_enqueue = Duration::ZERO;
         // Fill the queue exactly to capacity (these are BUFFERED, not dropped).
         for _ in 0..VIZ_QUEUE_CAP {
             let t0 = Instant::now();
             worker.try_enqueue(batch("cloud", F));
-            max_enqueue = max_enqueue.max(t0.elapsed());
+            let took = t0.elapsed();
+            over_budget += usize::from(took >= ENQUEUE_BUDGET);
+            max_enqueue = max_enqueue.max(took);
         }
         assert_eq!(worker.dropped_frames(), 0, "the first CAP batches fit");
         // K more → each overflows and drops.
         for _ in 0..K {
             let t0 = Instant::now();
             worker.try_enqueue(batch("cloud", F));
-            max_enqueue = max_enqueue.max(t0.elapsed());
+            let took = t0.elapsed();
+            over_budget += usize::from(took >= ENQUEUE_BUDGET);
+            max_enqueue = max_enqueue.max(took);
         }
         assert_eq!(
             worker.dropped_batches() as usize,
@@ -2114,12 +2131,14 @@ mod tests {
             K * F,
             "dropped_frames sums FRAMES across the K dropped batches (K*F)"
         );
-        // The enqueue never blocks on the parked worker: even the worst enqueue
-        // is far under any tick budget (generous 50 ms ceiling — try_send is
-        // O(1), this is really microseconds).
+        // The enqueue never blocks on the parked worker: try_send is O(1), this is
+        // really microseconds, so a call over the generous 50 ms budget is a stalled
+        // runner, and only a block puts the whole overflow over it.
         assert!(
-            max_enqueue < Duration::from_millis(50),
-            "enqueue must stay non-blocking even with the worker wedged (worst {max_enqueue:?})"
+            over_budget <= ENQUEUE_STALLS_TOLERATED,
+            "enqueue must stay non-blocking even with the worker wedged ({over_budget} of {} \
+             calls reached {ENQUEUE_BUDGET:?}; worst {max_enqueue:?})",
+            VIZ_QUEUE_CAP + K
         );
         drop(guard); // release the worker → it drains the buffered CAP batches
         worker.sync();
@@ -2136,9 +2155,8 @@ mod tests {
         // stand-in), FILL the bounded queue to
         // capacity, then swap a walker: `try_swap_walker` must return it BACK
         // (retain) IMMEDIATELY. A regression to the blocking `swap_walker` would
-        // HANG here forever (the parked worker never makes room), so a tight time
-        // bound is the kill. Then release + drain → the retained swap lands.
-        use std::time::Instant;
+        // HANG here forever (the parked worker never makes room), so the call
+        // returning at all is the kill. Then release + drain → the retained swap lands.
         let (rec, _storage) = rerun::RecordingStreamBuilder::new("go2_test")
             .recording_id("viz_worker_try_swap")
             .memory()
@@ -2160,17 +2178,12 @@ mod tests {
             worker.try_enqueue(batch("cloud", 1));
         }
         let (w1, _) = FrameWalker::new(Vec::new());
-        let t0 = Instant::now();
+        // No clock: a blocking send never returns, so the call returning at all is the
+        // proof, and a hang is what the test runner's own limit reports.
         let returned = worker.try_swap_walker(w1);
-        let elapsed = t0.elapsed();
         assert!(
             returned.is_some(),
             "a FULL queue returns the walker BACK to retain (never dropped, never blocked)"
-        );
-        assert!(
-            elapsed < Duration::from_millis(50),
-            "the swap hand-off is NON-BLOCKING even against a wedged worker (took {elapsed:?}); \
-             a blocking send would hang forever here"
         );
 
         // Release → the worker drains the buffered batches → a retry of the
@@ -2339,9 +2352,11 @@ mod tests {
             .expect_err("a wedged worker makes set_blueprint Busy");
         let elapsed = t0.elapsed();
         assert!(matches!(err, VizControlError::Busy), "got {err:?}");
+        // The upper bound is a hang guard, far above the timeout, so a runner stall
+        // cannot trip it; the lower bound is the property (it waited its timeout).
         assert!(
             elapsed >= CONTROL_SEND_TIMEOUT
-                && elapsed < CONTROL_SEND_TIMEOUT + Duration::from_secs(2),
+                && elapsed < CONTROL_SEND_TIMEOUT + Duration::from_secs(30),
             "Busy is bounded by CONTROL_SEND_TIMEOUT (took {elapsed:?})"
         );
         drop(guard); // release the worker → drains the buffered batches

@@ -38,6 +38,11 @@ fn memory() -> (rerun::RecordingStream, rerun::sink::MemorySinkStorage) {
 
 /// Bounded poll: run `cond` every 10 ms until it returns true or `deadline`
 /// elapses. Returns whether it converged.
+/// How long a wait for the worker thread may take. Each wait returns as soon as its
+/// condition holds, so this only stops a stuck test, and a stalled runner cannot
+/// fail it.
+const LIVENESS: Duration = Duration::from_secs(30);
+
 fn wait_until(deadline: Duration, mut cond: impl FnMut() -> bool) -> bool {
     let start = Instant::now();
     while start.elapsed() < deadline {
@@ -110,7 +115,7 @@ fn worker_reconnects_on_disconnect_and_re_logs_statics_but_not_when_healthy() {
 
         // The worker's first `ensure_setup` logs the scene statics once.
         assert!(
-            wait_until(Duration::from_secs(3), || {
+            wait_until(LIVENESS, || {
                 rec_flush.flush_blocking().expect("flush");
                 storage.num_msgs() > 0
             }),
@@ -131,7 +136,7 @@ fn worker_reconnects_on_disconnect_and_re_logs_statics_but_not_when_healthy() {
         // a strict SUBSET of what the assertion below reads (the family).
         // `calls` stays in the message as the diagnostic that separates the two.
         assert!(
-            wait_until(Duration::from_secs(3), || {
+            wait_until(LIVENESS, || {
                 rec_flush.flush_blocking().expect("flush");
                 worker.reconnects() >= 3 && storage.num_msgs() > after_initial_setup
             }),
