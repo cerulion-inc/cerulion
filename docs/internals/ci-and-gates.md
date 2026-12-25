@@ -613,9 +613,11 @@ and `Crate tests (ubuntu-latest)` (`crate-linux-netd`) is the one a merge waits 
 
 ### Reuse merge-queue tests on main
 
-On a push to `main`, `changes` looks up this workflow's successful, completed
-`merge_group` run targeting `main` with exactly the push SHA. It reads the jobs
-of that attempt with `actions: read`. A job can opt in to reuse through
+On a push to `main`, `changes` looks up this workflow's `merge_group` run
+targeting `main` with exactly the push SHA. The queue merges as soon as the
+required contexts pass, so that run can still be working on other jobs. A run
+that ended without success does not count. The step reads the jobs of that
+attempt with `actions: read`. A job can opt in to reuse through
 `needs.changes.outputs.queue_reused`. Every expected matrix leg must have
 succeeded on its push runner label. Every workflow step must have succeeded
 except a skipped path-selection marker or a step gated off on the same
