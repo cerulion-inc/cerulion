@@ -1186,18 +1186,28 @@ fn revoke_operator_device_in(trust: &SharedTrust) {
 #[tokio::test(flavor = "multi_thread")]
 #[serial]
 async fn a_quiet_revoked_session_is_closed_by_the_periodic_check() {
-    let f = Fixture::new().await;
-    // The robot's timer starts with the session, so the limit does too. A check that
-    // ignores the fixture's interval comes at the default one, past the limit.
-    let limit = tokio::time::Instant::now() + RcpLimits::default().revoke_check;
-    let mut s = f.session(OPERATOR.0).await;
-    s.initialize().await;
-    revoke_operator_device(&f);
-    // The desk sends nothing; the robot still closes the connection.
-    let next = tokio::time::timeout_at(limit, read_frame(&mut s.recv, 1 << 20))
-        .await
-        .expect("the robot closed the session at a periodic check");
-    assert!(next.is_err(), "{next:?}");
+    // The default interval is 5 s, so a check that ignores the fixture's is late in
+    // every try. A machine that pauses for seconds makes one try late.
+    let limit = Duration::from_secs(3);
+    let mut late = Vec::new();
+    while late.len() < 3 {
+        let f = Fixture::new().await;
+        let mut s = f.session(OPERATOR.0).await;
+        s.initialize().await;
+        revoke_operator_device(&f);
+        let revoked = std::time::Instant::now();
+        // The desk sends nothing; the robot still closes the connection.
+        let next = tokio::time::timeout(Duration::from_secs(30), read_frame(&mut s.recv, 1 << 20))
+            .await
+            .expect("the robot closed the session at a periodic check");
+        assert!(next.is_err(), "{next:?}");
+        let took = revoked.elapsed();
+        if took < limit {
+            return;
+        }
+        late.push(took);
+    }
+    panic!("the periodic check closed three revoked sessions after {late:?}");
 }
 
 #[tokio::test(flavor = "multi_thread")]

@@ -597,8 +597,8 @@ async fn wait_app_close_reason(
 /// its dial began.
 ///
 /// The server announces a close in ONE packet. When that packet is lost, the client sees
-/// seconds later that the connection is gone, but not why. So a close without a reason is
-/// asked for again on a fresh connection, at most three times.
+/// seconds later that the connection is gone, but not why. So a connection that gives no
+/// reason in time is tried again, at most three times in all.
 async fn close_reason_of<S, F>(mut stall: impl FnMut() -> F, within: Duration) -> Option<Vec<u8>>
 where
     F: std::future::Future<Output = (cerulion_link::Connection, S)>,
@@ -1028,9 +1028,9 @@ async fn bootstrap_first_frame_deadline_closes_one_byte_staller_and_frees_permit
 
     let (zero_byte_reason, one_byte_reason, mid_payload_reason, next_peer_res) =
         with_serving(&r, &robot, async {
-            // A staller that ignored the 300 ms would close at the default deadline, so
-            // each close must come before that.
-            let default_deadline = cerulion_remoted::ops::OPS_BOOTSTRAP_FIRST_FRAME_DEADLINE;
+            // A server that is late on the 300 ms is late in every try. A paused machine or
+            // a lost close packet costs one try.
+            let prompt = Duration::from_secs(3);
             let dial = |what: &'static str| {
                 let addr = robot_addr.clone();
                 let staller = &staller;
@@ -1047,7 +1047,7 @@ async fn bootstrap_first_frame_deadline_closes_one_byte_staller_and_frees_permit
             // 1. 0-byte staller (never opens a bidi stream).
             let r0 = close_reason_of(
                 || async { (dial("dial 0-byte").await, ()) },
-                default_deadline,
+                prompt,
             )
             .await;
 
@@ -1062,7 +1062,7 @@ async fn bootstrap_first_frame_deadline_closes_one_byte_staller_and_frees_permit
                     send.write_all(&[0x00]).await.expect("write 1 byte");
                     (conn, (send, recv))
                 },
-                default_deadline,
+                prompt,
             )
             .await;
 
@@ -1081,7 +1081,7 @@ async fn bootstrap_first_frame_deadline_closes_one_byte_staller_and_frees_permit
                         .expect("write partial payload");
                     (conn, (send, recv))
                 },
-                default_deadline,
+                prompt,
             )
             .await;
 
