@@ -534,6 +534,12 @@ fn with_the_hold_disabled_the_same_build_loses_every_route_minted_after_creation
         "no late route was enumerated at all after {MANY_RESCANS:?} — the enumerator never ran, \
          so this control's reporting claim would be vacuous"
     );
+    // Bag creation alone cannot show that the hold was off: a hold of the shipped window
+    // also ends, and the late routes wait for the bag. The manifest names every hold.
+    assert_eq!(
+        summary.record_coverage.ingress_build, None,
+        "the hold engaged, so the recorder did not use this arm's window of zero"
+    );
 
     cleanup(&out);
     let _ = std::fs::remove_file(&ready);
