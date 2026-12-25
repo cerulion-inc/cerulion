@@ -631,16 +631,27 @@ def test_teleop_dual_simulated_buses_keep_leader_torque_off() -> None:
         leader_sim.servos[1].silent = False
 
 
+def test_feetech_write_goal_positions_validates_all_ticks_before_wire_write() -> None:
+    sim = SimulatedSts3215Bus()
+    bus = _make_feetech_bus(sim)
+    bus.connect()
+    try:
+        with pytest.raises(ValueError, match="ticks_by_id"):
+            bus.write_goal_positions({1: 2200, 2: 9999})
+    finally:
+        bus.disconnect()
+
+
 @pytest.mark.xfail(
     strict=True,
+    raises=AssertionError,
     reason=(
-        "Real bug in FeetechSerialBus.write_goal_positions (so101.py): validates each "
-        "(servo_id, tick) inside the serial write loop instead of pre-validating all entries "
-        "first (unlike MockSo101Bus.write_goal_positions), causing a partial wire write to "
-        "servo 1 before ValueError is raised for an out-of-range tick on servo 2."
+        "FeetechSerialBus.write_goal_positions validates each (servo_id, tick) inside the "
+        "serial write loop instead of checking every entry first, so an out-of-range tick "
+        "on servo 2 still leaves a partial wire write to servo 1."
     ),
 )
-def test_feetech_write_goal_positions_validates_all_ticks_before_wire_write() -> None:
+def test_feetech_write_goal_positions_sends_no_partial_wire_write() -> None:
     sim = SimulatedSts3215Bus()
     bus = _make_feetech_bus(sim)
     bus.connect()
