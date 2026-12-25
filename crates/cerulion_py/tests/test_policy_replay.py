@@ -1329,3 +1329,36 @@ def test_observation_delay_ns_one_shot_ordered_replay_bounds_dropped_timestamps(
         max_dropped_len = max(max_dropped_len, len(steps_iter._dropped_ns["/o"]))
     assert count == 5000
     assert max_dropped_len <= 2
+
+
+def test_observation_delay_ns_clock_reset_across_pruned_gaps_scans_prefix_once(tmp_path):
+    # After 500 observations at 10..5000 (pruning _dropped_ns), a clock reset
+    # streams 200 (obs, act) pairs landing in distinct gaps (15/18, 25/28, ...).
+    # One prefix scan restores the 8-byte dropped timestamps so the remaining
+    # actions pair from memory with zero further rereads and no payload reload.
+    rows = [("/o", i, (i + 1) * 10) for i in range(500)]
+    rows.append(("/a", 0, 5000))
+    for i in range(1, 201):
+        rows.append(("/o", 500 + i, i * 10 + 5))
+        rows.append(("/a", i, i * 10 + 8))
+    path = tmp_path / "clock_reset_pruned_gaps.mcap"
+    write_timed_bag(path, rows)
+    reads = 0
+    max_hist = 0
+    steps = []
+    with cerulion.open_bag(path) as bag:
+        class CountingBag:
+            def messages(self, topics):
+                nonlocal reads
+                reads += 1
+                return bag.messages(topics)
+
+        steps_iter = recorded_steps(CountingBag(), ["/o"], "/a", observation_delay_ns=0)
+        for step in steps_iter:
+            steps.append((step.action.log_time_ns, step.observation["/o"].log_time_ns))
+            max_hist = max(max_hist, len(steps_iter._history["/o"]))
+    assert len(steps) == 201
+    assert steps[0] == (5000, 5000)
+    assert steps[1:] == [(i * 10 + 8, i * 10 + 5) for i in range(1, 201)]
+    assert reads == 2
+    assert max_hist <= 3

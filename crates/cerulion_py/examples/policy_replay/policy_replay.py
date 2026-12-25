@@ -211,12 +211,6 @@ class RecordedSteps:
         self._pruned_max: dict[str, int | None] = {
             topic: None for topic in self.observation_topics
         }
-        # Open interval (lo, hi) proven by a prefix scan to contain no dropped
-        # observation on each topic, invalidated if an observation inside it is
-        # later dropped.
-        self._clear_gap: dict[str, tuple[int, int] | None] = {
-            topic: None for topic in self.observation_topics
-        }
 
     def __iter__(self) -> Iterator[Step]:
         return self
@@ -251,9 +245,6 @@ class RecordedSteps:
             dropped = self._dropped_ns[topic]
             while len(history) > 1 and history[1].log_time_ns <= cutoff:
                 key = history.popleft().log_time_ns
-                gap = self._clear_gap[topic]
-                if gap is not None and gap[0] < key < gap[1]:
-                    self._clear_gap[topic] = None
                 # Dropped log times leave in ascending order, except that an
                 # observation inserted out of order can leave after a later one.
                 if not dropped or key > dropped[-1]:
@@ -319,13 +310,11 @@ class RecordedSteps:
                     maybe = False
                 else:
                     pruned_max = self._pruned_max[topic]
-                    gap = self._clear_gap[topic]
                     maybe = (
                         pruned_max is not None
                         and floor < cutoff
                         and floor < pruned_max
                         and dropped[0] < cutoff
-                        and not (gap is not None and gap[0] <= floor and cutoff < gap[1])
                     )
             if confirmed or maybe:
                 needs_earlier = True
@@ -376,9 +365,13 @@ class RecordedSteps:
                     best[topic] = history[index - 1]
             return best
         # Scan the prefix and keep only the newest eligible observation per
-        # topic, so memory does not grow with the prefix.
+        # topic, so memory does not grow with the prefix. Also collect dropped
+        # timestamps (8-byte ints) for any topic with pruned drops so later
+        # actions in the pruned range can check _dropped_ns without rescanning
+        # or reloading payloads.
         best_scan: dict[str, tuple[tuple[int, int], cerulion.Record]] = {}
-        next_after = dict.fromkeys(self.observation_topics, 1 << 64)
+        pruned_topics = [t for t in self.observation_topics if self._pruned_max[t] is not None]
+        seen_ts: dict[str, set[int]] = {t: set() for t in pruned_topics}
         counts = dict.fromkeys(self.observation_topics, 0)
         for i, (topic, record) in enumerate(self._reread()):
             if i >= position:
@@ -387,18 +380,18 @@ class RecordedSteps:
                 ts = record.log_time_ns
                 key = (ts, counts[topic])
                 counts[topic] += 1
-                if ts <= cutoff:
-                    if topic not in best_scan or key > best_scan[topic][0]:
-                        best_scan[topic] = (key, record)
-                elif ts < next_after[topic]:
-                    next_after[topic] = ts
-        used_released = False
-        for topic, (_, rec) in best_scan.items():
-            kept_ts = kept_times.get(topic)
-            if kept_ts is None or rec.log_time_ns > kept_ts:
-                used_released = True
-            elif rec.log_time_ns == kept_ts:
-                self._clear_gap[topic] = (kept_ts, next_after[topic])
+                if topic in seen_ts:
+                    seen_ts[topic].add(ts)
+                if ts <= cutoff and (topic not in best_scan or key > best_scan[topic][0]):
+                    best_scan[topic] = (key, record)
+        for topic in pruned_topics:
+            kept = {r.log_time_ns for r in self._history[topic]}
+            self._dropped_ns[topic] = array("Q", sorted(seen_ts[topic] - kept))
+            self._pruned_max[topic] = None
+        used_released = any(
+            kept_times.get(topic) is None or rec.log_time_ns > kept_times[topic]
+            for topic, (_, rec) in best_scan.items()
+        )
         if used_released:
             if self._scanned_prefix or self._lookback:
                 ref = cutoff if self._drop_ref is None else max(cutoff, self._drop_ref)
@@ -431,7 +424,6 @@ class RecordedSteps:
         self._history = history
         self._dropped_ns = {topic: array("Q") for topic in self.observation_topics}
         self._pruned_max = {topic: None for topic in self.observation_topics}
-        self._clear_gap = {topic: None for topic in self.observation_topics}
         self._scanned_prefix = False
         self._hold_cutoff = self._restore_cutoff
 
@@ -476,7 +468,6 @@ class RecordedSteps:
         self._history.clear()
         self._dropped_ns.clear()
         self._pruned_max.clear()
-        self._clear_gap.clear()
         self._latest.clear()
         raise StopIteration
 
