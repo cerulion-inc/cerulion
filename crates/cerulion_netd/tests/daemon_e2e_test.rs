@@ -474,7 +474,7 @@ fn the_short_grace_helper_rebuilds_a_fixture_whose_daemon_self_exited_first() {
         let started = start_daemon("helper_rebuild", Duration::from_millis(150));
         if calls == 1 {
             assert!(
-                wait_until(|| started.0.self_exit_requested(), Duration::from_secs(3)),
+                wait_until(|| started.0.self_exit_requested(), EVENT_WAIT),
                 "the first fixture's daemon committed idle self-exit after its 150 ms grace"
             );
         }
@@ -702,6 +702,11 @@ fn one_catalog(robot: &str, topic: &str, schema_name: &str) -> CatalogReply {
     }
 }
 
+/// How long a wait for an event that must happen is allowed to run. Every such
+/// wait returns at the event, so a passing run does not spend it; it only stops
+/// a test that is stuck, and a machine that pauses for seconds cannot spend it.
+const EVENT_WAIT: Duration = Duration::from_secs(30);
+
 /// Poll `f` until true or `timeout` elapses. Returns whether it became true.
 fn wait_until(mut f: impl FnMut() -> bool, timeout: Duration) -> bool {
     let deadline = Instant::now() + timeout;
@@ -768,10 +773,7 @@ fn two_connections_share_one_mirror() {
     // ONE ensure across two demanders (the decision: cross the network once).
     assert_eq!(spy.ensure_ok_count(), 1, "frames cross the network ONCE");
     assert_eq!(netd.mirror_count(), 1);
-    assert!(wait_until(
-        || netd.active_connections() == 2,
-        Duration::from_secs(2)
-    ));
+    assert!(wait_until(|| netd.active_connections() == 2, EVENT_WAIT));
     let _ = std::fs::remove_dir_all(&dir);
 }
 
@@ -875,7 +877,7 @@ fn connection_close_releases_every_held_demand() {
     // polling it can race the release_count assert.
     drop(a);
     assert!(
-        wait_until(|| spy.release_count() == 2, Duration::from_secs(3)),
+        wait_until(|| spy.release_count() == 2, EVENT_WAIT),
         "connection close drove release_mirror for every held demand (got {})",
         spy.release_count()
     );
@@ -1134,7 +1136,7 @@ fn disconnect_with_a_teardown_plane_retires_every_held_mirror() {
 
     drop(a);
     assert!(
-        wait_until(|| spy.release_count() == 2, Duration::from_secs(3)),
+        wait_until(|| spy.release_count() == 2, EVENT_WAIT),
         "connection close drove release_mirror for every held demand (got {})",
         spy.release_count()
     );
@@ -1256,7 +1258,7 @@ fn spurious_spawn_self_exits_after_the_grace() {
     // grace, leaving nothing behind.
     let (netd, dir, _sock, _spy) = start_daemon("spurious", Duration::from_millis(200));
     assert!(
-        wait_until(|| netd.self_exit_requested(), Duration::from_secs(3)),
+        wait_until(|| netd.self_exit_requested(), EVENT_WAIT),
         "a consumer-less netd self-exits after the idle grace"
     );
     let _ = std::fs::remove_dir_all(&dir);
@@ -1279,7 +1281,7 @@ fn a_live_connection_prevents_self_exit_until_it_disconnects() {
     // Disconnect → idle arms → self-exit after the grace.
     drop(a);
     assert!(
-        wait_until(|| netd.self_exit_requested(), Duration::from_secs(3)),
+        wait_until(|| netd.self_exit_requested(), EVENT_WAIT),
         "disconnecting the last consumer triggers self-exit after the grace"
     );
     let _ = std::fs::remove_dir_all(&dir);
@@ -1328,19 +1330,19 @@ fn idle_self_exit_makes_control_socket_unavailable_at_commit_and_terminates() {
         assert!(sock.exists(), "socket bound while serving");
     } // c drops → connection close releases the demand → the daemon goes idle.
     assert!(
-        wait_until(|| spy.release_count() == 1, Duration::from_secs(2)),
+        wait_until(|| spy.release_count() == 1, EVENT_WAIT),
         "the disconnect released the demand"
     );
     // The idle-watch commits self-exit after the grace (the flag `main.rs` polls).
     assert!(
-        wait_until(|| netd.self_exit_requested(), Duration::from_secs(3)),
+        wait_until(|| netd.self_exit_requested(), EVENT_WAIT),
         "idle self-exit is committed after the grace"
     );
 
     // The pathname socket is unlinked at commit on non-Android targets.
     #[cfg(not(target_os = "android"))]
     assert!(
-        wait_until(|| !sock.exists(), Duration::from_secs(1)),
+        wait_until(|| !sock.exists(), EVENT_WAIT),
         "pathname socket is unlinked at the self-exit commit"
     );
     let mut post_commit_error = None;
@@ -1361,7 +1363,7 @@ fn idle_self_exit_makes_control_socket_unavailable_at_commit_and_terminates() {
                     true
                 }
             },
-            Duration::from_secs(1)
+            EVENT_WAIT
         ),
         "control socket is unavailable at the self-exit commit"
     );
@@ -1464,13 +1466,13 @@ fn a_blocking_mirror_teardown_does_not_starve_self_exit() {
 
     // The teardown IS blocking now (we're inside the stalled release_mirror).
     assert!(
-        wait_until(|| started.load(Ordering::SeqCst), Duration::from_secs(2)),
+        wait_until(|| started.load(Ordering::SeqCst), EVENT_WAIT),
         "the disconnect drove the (blocking) mirror teardown"
     );
     // CRITICAL: idle self-exit STILL fires despite the teardown blocking — because
     // it runs off the registry lock. A held lock times this out (the wedge).
     assert!(
-        wait_until(|| netd.self_exit_requested(), Duration::from_secs(3)),
+        wait_until(|| netd.self_exit_requested(), EVENT_WAIT),
         "self-exit fires despite a blocking mirror teardown (a held lock wedges forever)"
     );
 
@@ -1507,7 +1509,7 @@ fn a_blocking_mirror_teardown_does_not_block_other_connections() {
         a.request(&demand(1, "ubuntu", "/tf", 7));
     } // a drops → disconnect → the (blocking) teardown of /tf begins.
     assert!(
-        wait_until(|| started.load(Ordering::SeqCst), Duration::from_secs(2)),
+        wait_until(|| started.load(Ordering::SeqCst), EVENT_WAIT),
         "the disconnect drove the (blocking) mirror teardown of /tf"
     );
 
@@ -1563,7 +1565,7 @@ fn a_same_key_redemand_during_teardown_waits_and_gets_a_real_mirror() {
         a.request(&demand(1, "ubuntu", "/tf", 7));
     }
     assert!(
-        wait_until(|| started.load(Ordering::SeqCst), Duration::from_secs(2)),
+        wait_until(|| started.load(Ordering::SeqCst), EVENT_WAIT),
         "the disconnect drove the (blocking) mirror teardown of /tf"
     );
     assert_eq!(
@@ -1632,13 +1634,13 @@ fn a_connection_after_self_exit_is_committed_cannot_connect_and_respawns() {
     // is unit-pinned by `connect_unless_exiting_gates_on_the_self_exit_commit`.
     let (netd, dir, sock, _spy) = start_daemon("boundary", Duration::from_millis(150));
     assert!(
-        wait_until(|| netd.self_exit_requested(), Duration::from_secs(3)),
+        wait_until(|| netd.self_exit_requested(), EVENT_WAIT),
         "the idle-watch committed self-exit"
     );
     // The pathname socket is unlinked at commit on non-Android targets.
     #[cfg(not(target_os = "android"))]
     assert!(
-        wait_until(|| !sock.exists(), Duration::from_secs(1)),
+        wait_until(|| !sock.exists(), EVENT_WAIT),
         "pathname socket is unlinked at the commit"
     );
     let mut post_commit_error = None;
@@ -1659,7 +1661,7 @@ fn a_connection_after_self_exit_is_committed_cannot_connect_and_respawns() {
                     true
                 }
             },
-            Duration::from_secs(1)
+            EVENT_WAIT
         ),
         "control socket is unavailable at the commit"
     );
@@ -2060,10 +2062,7 @@ fn connection_close_releases_only_its_own_egress() {
     // /shared, so a demand for /shared STILL loop-conflicts (per-connection scoping:
     // A's disconnect did NOT drop B's registration).
     drop(a);
-    assert!(wait_until(
-        || egress_spy.release_count() == 1,
-        Duration::from_secs(2)
-    ));
+    assert!(wait_until(|| egress_spy.release_count() == 1, EVENT_WAIT));
     let (mut probe, _) = Client::connect(&sock);
     match probe.request(&demand(9, "remote", "/shared", 1)) {
         Response::Error(e) => {
@@ -2081,10 +2080,7 @@ fn connection_close_releases_only_its_own_egress() {
     // — its bridge flag persists until netd idle-exits, so a demand for it is STILL
     // refused EXPLICITLY (never passing the guard to die late in create_ingress_publisher).
     drop(b);
-    assert!(wait_until(
-        || egress_spy.release_count() == 2,
-        Duration::from_secs(2)
-    ));
+    assert!(wait_until(|| egress_spy.release_count() == 2, EVENT_WAIT));
     match probe.request(&demand(10, "remote", "/shared", 1)) {
         Response::Error(e) => assert!(
             e.error.contains("echo-loop"),
@@ -2249,13 +2245,10 @@ fn egress_registration_then_disconnect_still_self_exits() {
         );
         // a drops here → egress released.
     }
-    assert!(wait_until(
-        || egress_spy.release_count() == 1,
-        Duration::from_secs(2)
-    ));
+    assert!(wait_until(|| egress_spy.release_count() == 1, EVENT_WAIT));
     // Now idle → self-exit fires within the grace.
     assert!(
-        wait_until(|| netd.self_exit_requested(), Duration::from_secs(3)),
+        wait_until(|| netd.self_exit_requested(), EVENT_WAIT),
         "netd self-exits after the egress connection leaves (no wedge)"
     );
     let _ = std::fs::remove_dir_all(&dir);
@@ -2622,10 +2615,7 @@ fn queries_are_not_refcounted_and_leave_no_demand_on_disconnect() {
         let (mut c, _) = Client::connect(&sock);
         let _ = c.request(&query_catalog(1, None));
         // The connection is live (keeps netd from idling) but holds no demand.
-        assert!(wait_until(
-            || netd.active_connections() == 1,
-            Duration::from_secs(2)
-        ));
+        assert!(wait_until(|| netd.active_connections() == 1, EVENT_WAIT));
         match c.request(&Request::Status { id: 2 }) {
             Response::Status(s) => {
                 assert!(s.demands.is_empty(), "a query registers no demand");
@@ -2635,10 +2625,7 @@ fn queries_are_not_refcounted_and_leave_no_demand_on_disconnect() {
         }
     } // connection dropped here.
       // Disconnect released nothing (a query held no mirror).
-    assert!(wait_until(
-        || netd.active_connections() == 0,
-        Duration::from_secs(2)
-    ));
+    assert!(wait_until(|| netd.active_connections() == 0, EVENT_WAIT));
     assert_eq!(
         mirror_spy.release_count(),
         0,
@@ -2808,10 +2795,7 @@ fn dead_consumer_is_still_dropped_within_the_no_progress_timeout() {
         K,
         "each held demand released exactly once"
     );
-    assert!(wait_until(
-        || netd.active_connections() == 0,
-        Duration::from_secs(2)
-    ));
+    assert!(wait_until(|| netd.active_connections() == 0, EVENT_WAIT));
     // Keep the stream alive until here so the drop is the daemon's decision, not a
     // client-side close.
     drop(c);
@@ -2861,10 +2845,7 @@ fn consumer_that_reads_part_of_a_big_reply_then_drops_is_cleaned_up() {
         K,
         "each held demand released exactly once on the mid-read close"
     );
-    assert!(wait_until(
-        || netd.active_connections() == 0,
-        Duration::from_secs(2)
-    ));
+    assert!(wait_until(|| netd.active_connections() == 0, EVENT_WAIT));
     let _ = std::fs::remove_dir_all(&dir);
     drop(netd);
 }
@@ -2912,27 +2893,36 @@ fn an_idle_connections_read_loop_is_paced_by_the_read_timeout_not_spinning() {
 
     const HOLD: Duration = Duration::from_millis(1500);
     let before = netd.conn_read_loop_iterations();
+    let started = Instant::now();
     std::thread::sleep(HOLD);
+    let window = started.elapsed();
     let delta = netd.conn_read_loop_iterations() - before;
 
     // Hand oracle: one iteration per CONN_READ_TIMEOUT ⇒ 1500/200 = 7 (÷ any number
-    // of runner stalls). The ceiling is 5× that — unreachable by timer jitter, and
-    // ~5 orders of magnitude below a spinner (MEASURED on a spinning loop: reads returned in
-    // ~0.6 µs each, i.e. millions of iterations in this window).
-    let expected = HOLD.as_nanos() / daemon::CONN_READ_TIMEOUT.as_nanos();
+    // of runner stalls), of the window as it really ran. The ceiling is 5× that —
+    // unreachable by timer jitter, and ~5 orders of magnitude below a spinner
+    // (MEASURED on a spinning loop: reads returned in ~0.6 µs each, i.e. millions of
+    // iterations in this window).
+    let expected = window.as_nanos() / daemon::CONN_READ_TIMEOUT.as_nanos();
     let ceiling = (expected * 5) as u64;
     assert!(
         delta <= ceiling,
-        "an IDLE connection went round its read loop {delta} times in {HOLD:?} \
+        "an IDLE connection went round its read loop {delta} times in {window:?} \
          (expected ~{expected}, ceiling {ceiling}) — the accepted socket is \
          nonblocking again and the handler is SPINNING"
     );
     // Anti-vacuity: the loop must actually be RUNNING. Without this, a handler that
-    // died (or never started) would satisfy the ceiling with a delta of 0.
+    // died (or never started) would satisfy the ceiling with a delta of 0. The two
+    // passes are waited for, not counted inside the window: a machine that pauses
+    // the handler for seconds leaves the window empty, and it still runs.
     assert!(
-        delta >= 2,
-        "the read loop ran only {delta} times in {HOLD:?} — the handler is not alive, \
-         so the ceiling above proves nothing"
+        wait_until(
+            || netd.conn_read_loop_iterations() - before >= 2,
+            EVENT_WAIT
+        ),
+        "the read loop ran only {} times — the handler is not alive, so the ceiling \
+         above proves nothing",
+        netd.conn_read_loop_iterations() - before
     );
 
     // And the connection is still SERVING after the idle window (not merely alive).

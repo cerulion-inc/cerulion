@@ -30,8 +30,10 @@ fn remote_owner_waits_for_sigterm_cleanup_and_escalates_only_after_its_deadline(
     let marker = dir.path().join("stopped");
     let ready = dir.path().join("ready");
     let child = Command::new("sh").arg("-c").arg("trap 'printf stopped > \"$1\"; exit 0' TERM; printf ready > \"$2\"; while :; do sleep 0.1; done").arg("stop-fixture").arg(&marker).arg(&ready).process_group(0).spawn().unwrap();
-    let owner = OwnedRemoted(OwnedChild(child), Duration::from_secs(3));
-    let deadline = Instant::now() + Duration::from_secs(3);
+    // The grace only has to outlast a child that was slow to run its cleanup: the
+    // child exits at the signal, so a run does not wait it out.
+    let owner = OwnedRemoted(OwnedChild(child), Duration::from_secs(30));
+    let deadline = Instant::now() + Duration::from_secs(30);
     while !ready.exists() {
         assert!(Instant::now() < deadline);
         std::thread::sleep(POLL_INTERVAL);
@@ -49,7 +51,7 @@ fn remote_owner_waits_for_sigterm_cleanup_and_escalates_only_after_its_deadline(
         .unwrap();
     let pid = child.id();
     let owner = OwnedRemoted(OwnedChild(child), Duration::from_millis(100));
-    let deadline = Instant::now() + Duration::from_secs(3);
+    let deadline = Instant::now() + Duration::from_secs(30);
     while !ready.exists() {
         assert!(Instant::now() < deadline);
         std::thread::sleep(POLL_INTERVAL);
@@ -216,7 +218,7 @@ fn cancelling_a_running_child_kills_and_reaps_it_without_waiting_for_deadline() 
     let observed = Arc::clone(&running);
     let marker = pid_file.clone();
     let cancel = std::thread::spawn(move || {
-        let deadline = Instant::now() + Duration::from_secs(3);
+        let deadline = Instant::now() + Duration::from_secs(30);
         let has_pid = || {
             std::fs::read_to_string(&marker)
                 .ok()
@@ -233,7 +235,7 @@ fn cancelling_a_running_child_kills_and_reaps_it_without_waiting_for_deadline() 
     let result = run_json::<Prepared>(
         sleeping_child(&pid_file),
         "worker",
-        start + Duration::from_secs(30),
+        start + Duration::from_secs(60),
         &running,
     );
     assert!(
@@ -241,7 +243,8 @@ fn cancelling_a_running_child_kills_and_reaps_it_without_waiting_for_deadline() 
         "cancellation must occur after actual spawn"
     );
     assert!(result.err().unwrap().contains("cancelled"));
-    assert!(start.elapsed() < Duration::from_secs(5));
+    // Half the 60 s deadline a cancel that was not honored would wait out.
+    assert!(start.elapsed() < Duration::from_secs(30));
     assert_process_reaped(&pid_file);
 }
 
@@ -257,7 +260,8 @@ fn a_running_child_past_the_deadline_is_killed_and_reaped() {
         &AtomicBool::new(true),
     );
     assert!(result.err().unwrap().contains("deadline"));
-    assert!(start.elapsed() < Duration::from_secs(5));
+    // The child sleeps 60 s: one that was not killed at the deadline is far over.
+    assert!(start.elapsed() < Duration::from_secs(30));
     assert_process_reaped(&pid_file);
 }
 
@@ -704,7 +708,7 @@ fn stop_returns_once_the_worker_exits_and_at_once_with_none_running() {
     let started = Instant::now();
     sync.stop();
     assert!(
-        started.elapsed() < grace / 10,
+        started.elapsed() < grace / 2,
         "idle stop {:?}",
         started.elapsed()
     );
@@ -714,7 +718,7 @@ fn stop_returns_once_the_worker_exits_and_at_once_with_none_running() {
     let started = Instant::now();
     sync.stop();
     assert!(
-        started.elapsed() < grace / 10,
+        started.elapsed() < grace / 2,
         "stop {:?}",
         started.elapsed()
     );

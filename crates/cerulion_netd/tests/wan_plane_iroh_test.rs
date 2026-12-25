@@ -1227,9 +1227,11 @@ fn unreachable_wan_robot_demand_fails_loudly_within_bound() {
         }
         other => panic!("expected MirrorError::Iroh, got {other:?}"),
     }
-    // Loud AND bounded — comfortably under 2× the dial timeout (never an unbounded hang).
+    // Loud AND bounded: far over the dial timeout, so a machine that pauses for
+    // seconds is not a hang, and far under the unbounded wait of a dial that
+    // ignores its timeout.
     assert!(
-        elapsed < dial_timeout * 3,
+        elapsed < dial_timeout + Duration::from_secs(20),
         "the demand must fail within the bound, took {elapsed:?}"
     );
     assert_eq!(

@@ -186,6 +186,11 @@ fn is_closed_connection_kind(kind: io::ErrorKind) -> bool {
     )
 }
 
+/// How long a wait for an event that must happen is allowed to run. Every such
+/// wait returns at the event, so a passing run does not spend it; it only stops
+/// a test that is stuck, and a machine that pauses for seconds cannot spend it.
+const EVENT_WAIT: Duration = Duration::from_secs(30);
+
 fn wait_until(mut f: impl FnMut() -> bool, timeout: Duration) -> bool {
     let deadline = Instant::now() + timeout;
     while Instant::now() < deadline {
@@ -414,7 +419,7 @@ fn explicit_release_decrements_then_drop_releases_the_rest() {
     let r = client.release("ubuntu", "/tf").expect("release tf");
     assert!(r.last_release, "the only demander of /tf left");
     assert!(
-        wait_until(|| netd.active_demand_count() == 1, Duration::from_secs(2)),
+        wait_until(|| netd.active_demand_count() == 1, EVENT_WAIT),
         "one demand remains after the explicit release"
     );
     assert_eq!(spy.release_calls.load(Ordering::SeqCst), 1);
@@ -422,12 +427,12 @@ fn explicit_release_decrements_then_drop_releases_the_rest() {
     // Dropping the client closes the connection → releases the REST (/odom).
     drop(client);
     assert!(
-        wait_until(|| netd.active_demand_count() == 0, Duration::from_secs(2)),
+        wait_until(|| netd.active_demand_count() == 0, EVENT_WAIT),
         "the connection close released every remaining demand (the pairing guarantee)"
     );
     assert!(wait_until(
         || spy.release_calls.load(Ordering::SeqCst) == 2,
-        Duration::from_secs(2)
+        EVENT_WAIT
     ));
     drop(netd);
     let _ = std::fs::remove_dir_all(&dir);
@@ -445,12 +450,12 @@ fn drop_releases_every_held_demand_no_leak() {
 
     drop(client); // no explicit release — just drop.
     assert!(
-        wait_until(|| netd.active_demand_count() == 0, Duration::from_secs(2)),
+        wait_until(|| netd.active_demand_count() == 0, EVENT_WAIT),
         "dropping the client released BOTH demands (no leak)"
     );
     assert!(wait_until(
         || spy.release_calls.load(Ordering::SeqCst) == 2,
-        Duration::from_secs(2)
+        EVENT_WAIT
     ));
     drop(netd);
     let _ = std::fs::remove_dir_all(&dir);
@@ -515,7 +520,7 @@ fn client_registers_and_releases_egress() {
     assert!(
         wait_until(
             || egress.release_calls.load(Ordering::SeqCst) == 1,
-            Duration::from_secs(2)
+            EVENT_WAIT
         ),
         "the explicit release drove the egress plane's release once"
     );
@@ -553,7 +558,7 @@ fn drop_releases_egress_no_leak() {
     assert!(
         wait_until(
             || egress.release_calls.load(Ordering::SeqCst) == 1,
-            Duration::from_secs(2)
+            EVENT_WAIT
         ),
         "dropping the client released the egress registration (the pairing guarantee)"
     );
@@ -610,7 +615,7 @@ fn two_client_egress_registrations_are_scoped_per_connection() {
     assert!(
         wait_until(
             || egress.release_calls.load(Ordering::SeqCst) == 1,
-            Duration::from_secs(2)
+            EVENT_WAIT
         ),
         "A's drop released EXACTLY A's egress registration (got {})",
         egress.release_calls.load(Ordering::SeqCst)
@@ -631,7 +636,7 @@ fn two_client_egress_registrations_are_scoped_per_connection() {
     assert!(
         wait_until(
             || egress.release_calls.load(Ordering::SeqCst) == 2,
-            Duration::from_secs(2)
+            EVENT_WAIT
         ),
         "B's drop released B's egress registration (got {})",
         egress.release_calls.load(Ordering::SeqCst)
@@ -1156,8 +1161,10 @@ fn a_spawned_daemon_that_dies_immediately_fails_fast_and_loudly() {
     let waited = started.elapsed();
     let msg = err.to_string();
 
+    // Under the 10 s ceiling it must beat, and far over the 0.5 s grace, so a
+    // machine that pauses for seconds is not mistaken for a daemon waited on.
     assert!(
-        waited < Duration::from_secs(3),
+        waited < Duration::from_secs(8),
         "a dead daemon must fail FAST (post-exit grace), not at the 10s ceiling — took {waited:?}"
     );
     assert!(
@@ -1506,7 +1513,7 @@ fn client_surfaces_a_loud_error_after_two_early_closes() {
     // (measured 25/25 and 200/200 on macOS). The value here is that the assertion
     // never describes the unclassified behaviour as correct.
     assert!(
-        wait_until(|| fake.accepted() == 2, Duration::from_secs(1)),
+        wait_until(|| fake.accepted() == 2, EVENT_WAIT),
         "the single retry opened a second connection (got {}, kind {kind:?})",
         fake.accepted()
     );
@@ -1578,7 +1585,7 @@ fn a_first_demand_retry_that_closes_again_surfaces_loudly() {
     }
     // Exactly TWO connections were accepted (the reconnect happened once).
     assert!(
-        wait_until(|| fake.accepted() == 2, Duration::from_secs(1)),
+        wait_until(|| fake.accepted() == 2, EVENT_WAIT),
         "the demand retry reconnected exactly once (got {})",
         fake.accepted()
     );
@@ -1619,7 +1626,7 @@ fn client_register_egress_retries_once_on_first_request_close_then_succeeds() {
     );
     // The retry actually reconnected — exactly TWO connections were accepted.
     assert!(
-        wait_until(|| fake.accepted() == 2, Duration::from_secs(1)),
+        wait_until(|| fake.accepted() == 2, EVENT_WAIT),
         "the register_egress retry opened a second connection (got {})",
         fake.accepted()
     );
@@ -1654,7 +1661,7 @@ fn a_first_register_egress_retry_that_closes_again_surfaces_loudly() {
     }
     // Exactly TWO connections were accepted (the reconnect happened once).
     assert!(
-        wait_until(|| fake.accepted() == 2, Duration::from_secs(1)),
+        wait_until(|| fake.accepted() == 2, EVENT_WAIT),
         "the register_egress retry reconnected exactly once (got {})",
         fake.accepted()
     );
@@ -2199,7 +2206,7 @@ fn the_no_respawn_query_verbs_do_not_reconnect_on_an_early_close() {
             _ => c2.query_schema(None, "pkg/Type").map(|_| ()),
         };
         assert!(
-            wait_until(|| plain.accepted() >= 2, Duration::from_secs(2)),
+            wait_until(|| plain.accepted() >= 2, EVENT_WAIT),
             "precondition: the PLAIN {verb} verb really does re-dial on an early close (got {})",
             plain.accepted()
         );

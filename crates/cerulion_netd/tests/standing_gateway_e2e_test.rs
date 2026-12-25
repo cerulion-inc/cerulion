@@ -101,6 +101,11 @@ fn probe_ephemeral_port() -> u16 {
         .port()
 }
 
+/// How long a wait for an event that must happen is allowed to run. Every such
+/// wait returns at the event, so a passing run does not spend it; it only stops
+/// a test that is stuck, and a machine that pauses for seconds cannot spend it.
+const EVENT_WAIT: Duration = Duration::from_secs(30);
+
 fn wait_until(mut f: impl FnMut() -> bool, timeout: Duration) -> bool {
     let deadline = Instant::now() + timeout;
     while Instant::now() < deadline {
@@ -296,11 +301,11 @@ fn a_standing_daemon_never_idle_self_exits_and_the_default_pair_does() {
         "the DEFAULT is the self-exit lifecycle (a desk is byte-identical to today)"
     );
     assert!(
-        wait_until(|| netd.self_exit_requested(), Duration::from_secs(3)),
+        wait_until(|| netd.self_exit_requested(), EVENT_WAIT),
         "the default daemon self-exits after the idle grace"
     );
     assert!(
-        wait_until(|| !sock.exists(), Duration::from_secs(3)),
+        wait_until(|| !sock.exists(), EVENT_WAIT),
         "the self-exit commit unlinks the socket"
     );
     drop(netd);
@@ -555,10 +560,7 @@ fn a_rebooted_gateway_retains_every_previously_registered_serving() {
         // the death to be RECORDED.
         plane.fault_inject_drive_failure_for_test();
         assert!(
-            wait_until(
-                || plane.gateway_drive_died_for_test(),
-                Duration::from_secs(3)
-            ),
+            wait_until(|| plane.gateway_drive_died_for_test(), EVENT_WAIT),
             "the faulted drive thread marks the slot dead"
         );
 
