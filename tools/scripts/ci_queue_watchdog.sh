@@ -6,8 +6,10 @@
 #
 # Runs in `queue-watchdog.yml`, on the same merge-queue event as the `ci.yml`
 # run it watches. It finds that run as the one run of WORKFLOW with event
-# `merge_group` and head commit WATCH_SHA, then every POLL_SECONDS reads the
-# newest attempt's jobs of that run:
+# `merge_group` and head commit WATCH_SHA. GitHub can list a run by its commit
+# more than five minutes late, so a read by commit that finds none is followed
+# by a read of the newest merge-queue runs, matched on the commit here. Then
+# every POLL_SECONDS it reads the newest attempt's jobs of that run:
 #
 #   a job whose name is a required context, or a part of one, ended
 #   failure, timed_out or cancelled         cancel the run, name the job, exit 0
@@ -93,8 +95,11 @@ set -euo pipefail
 
 WORKFLOW=ci.yml
 POLL_SECONDS=60
+# The run is looked for FIND_TRIES times FIND_SECONDS apart, then
+# FIND_SLOW_TRIES times POLL_SECONDS apart: 30 minutes in all.
 FIND_TRIES=20
 FIND_SECONDS=15
+FIND_SLOW_TRIES=25
 # One page of jobs; ci.yml expands to fewer jobs than this.
 MAX_JOBS=100
 # Pages of 100 queue entries read in one poll before it decides nothing.
@@ -195,20 +200,34 @@ api() {
     api_try "$@" || die "gh api $* failed three times: $(tr '\n' ' ' < "$err_file")" 2
 }
 
+# The ids of the runs of a listing, `$1`, that carry the watched commit.
+ids_of() {
+    jq -r --arg sha "$sha" '.workflow_runs[] | select(.head_sha == $sha) | .id' <<< "$1"
+}
+
 # The run to watch: created by the same event as this one, so it may be listed
-# a moment later.
+# later, and by its commit much later than among the newest runs.
+listing="repos/${repository}/actions/workflows/${WORKFLOW}/runs?event=merge_group"
 try=1
 while :; do
-    page=$(api "repos/${repository}/actions/workflows/${WORKFLOW}/runs?event=merge_group&head_sha=${sha}&per_page=10")
-    ids=$(jq -r --arg sha "$sha" '.workflow_runs[] | select(.head_sha == $sha) | .id' <<< "$page")
+    page=$(api "${listing}&head_sha=${sha}&per_page=10")
+    ids=$(ids_of "$page")
+    if [ -z "$ids" ]; then
+        page=$(api "${listing}&per_page=100")
+        ids=$(ids_of "$page")
+    fi
     count=$(printf '%s' "$ids" | grep -c . || true)
     [ "$count" -le 1 ] ||
         die "${count} runs of ${WORKFLOW} carry commit ${sha} ($(printf '%s' "$ids" | tr '\n' ' ')): which one to watch cannot be told" 2
     [ "$count" -eq 0 ] || break
-    [ "$try" -lt "$FIND_TRIES" ] ||
-        die "no merge-queue run of ${WORKFLOW} for commit ${sha} appeared within $((FIND_TRIES * FIND_SECONDS)) s" 2
+    [ "$try" -lt "$((FIND_TRIES + FIND_SLOW_TRIES))" ] ||
+        die "no merge-queue run of ${WORKFLOW} for commit ${sha} appeared within $((FIND_TRIES * FIND_SECONDS + FIND_SLOW_TRIES * POLL_SECONDS)) s" 2
+    if [ "$try" -lt "$FIND_TRIES" ]; then
+        sleep "$FIND_SECONDS"
+    else
+        sleep "$POLL_SECONDS"
+    fi
     try=$((try + 1))
-    sleep "$FIND_SECONDS"
 done
 run_id=$ids
 say "watching run ${run_id} of ${WORKFLOW} for commit ${sha}"
