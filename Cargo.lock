@@ -1517,6 +1517,7 @@ version = "2.2.0"
 dependencies = [
  "async-channel",
  "cerulion-ros2-client",
+ "cerulion_core",
  "futures",
  "serde",
  "smol",

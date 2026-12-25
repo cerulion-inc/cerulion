@@ -57,6 +57,11 @@ pub mod discovery;
 #[cfg(feature = "live")]
 pub mod participant;
 
+/// Dual-width CDR decoder for `ros_discovery_info` (`ParticipantEntitiesInfo`),
+/// supporting both 16-byte (Iron/Jazzy+) and 24-byte (Humble/Galactic) GIDs at
+/// runtime. Always compiled so unit fixtures run even with `live` off.
+pub mod pei_cdr;
+
 // The wire rung's PURE half (USER_DATA parse, endpoint→node
 // join, vendor→mapping decision, service-response → `.msg` closure mapping).
 // ALWAYS compiled — no `ros2-client`/`rustdds` types — so the humble/no-live
@@ -261,6 +266,16 @@ pub struct DiscoveryResult {
     /// CONSUMED by the wire rung via the threaded `DiscoveryResult` (see
     /// [`SchemaAcquirer::acquire`]).
     pub participants: Vec<DiscoveredParticipant>,
+    /// Number of `ros_discovery_info` samples that arrived during the discovery
+    /// window but failed dual-width (16-byte / 24-byte) CDR decoding (truncated,
+    /// malformed, or ambiguous). Lets callers distinguish "nothing published
+    /// ros_discovery_info" from "data arrived but could not be decoded".
+    pub ros_discovery_info_decode_failures: usize,
+    /// Number of ros_discovery_info samples that arrived during the discovery
+    /// window and decoded successfully, including valid samples whose node list
+    /// is empty. Lets callers tell "no sample arrived" apart from "a sample
+    /// arrived that listed no nodes".
+    pub ros_discovery_info_decoded_samples: usize,
 }
 
 impl DiscoveryResult {
@@ -273,6 +288,8 @@ impl DiscoveryResult {
             own_endpoints_hidden: 0,
             nodes: Vec::new(),
             participants: Vec::new(),
+            ros_discovery_info_decode_failures: 0,
+            ros_discovery_info_decoded_samples: 0,
         }
     }
 }
@@ -320,6 +337,21 @@ pub enum DdsError {
     /// Starting the node spinner (needed for discovery status events) failed.
     #[error("failed to start the DDS node spinner: {cause}")]
     Spinner { cause: String },
+    /// Both 16-byte and 24-byte parsers consumed a ros_discovery_info payload
+    /// validly and produced different participant prefixes or node tables.
+    #[error(
+        "ambiguous ros_discovery_info payload: both 16-byte and 24-byte GID parses succeeded with different results"
+    )]
+    PeiDecodeAmbiguous,
+    /// Neither 16-byte nor 24-byte parsing of a ros_discovery_info payload succeeded.
+    #[error("invalid ros_discovery_info payload (16-byte: {err_16}; 24-byte: {err_24})")]
+    PeiDecodeInvalid {
+        err_16: crate::pei_cdr::WidthParseError,
+        err_24: crate::pei_cdr::WidthParseError,
+    },
+    /// Unsupported RTPS representation identifier on ros_discovery_info.
+    #[error("unsupported ros_discovery_info CDR encoding: {0}")]
+    PeiDecodeUnsupportedEncoding(String),
 }
 
 // ─────────────────────── Schema acquisition seam ──────────────────

@@ -2263,6 +2263,13 @@ pub struct MigrationReportInputs<'a> {
     /// resolvable becomes usable once consent materializes the acquired
     /// `.msg` schemas.
     pub resolvable: &'a BTreeSet<String>,
+    /// Number of `ros_discovery_info` samples that arrived during the discovery
+    /// window but failed decoding (truncated, malformed, or ambiguous).
+    pub ros_discovery_info_decode_failures: usize,
+    /// Number of ros_discovery_info samples that arrived and decoded
+    /// successfully during the window, including valid samples with an empty
+    /// node list.
+    pub ros_discovery_info_decoded_samples: usize,
 }
 
 /// ROS plumbing endpoints EXCLUDED from the migration judgment: service
@@ -2448,7 +2455,13 @@ pub fn render_migration_report(inp: &MigrationReportInputs) -> String {
     // Nothing discovered at all ⇒ the EMPTY form. Still a section —
     // "every attach report ends with MIGRATION" is a contract, and a silent
     // absence is indistinguishable from the feature not running.
-    if inp.endpoints.is_empty() && inp.nodes.is_empty() {
+    // Decode failures or decoded samples are observations too: an otherwise
+    // empty result that carries them is not "nothing discovered".
+    if inp.endpoints.is_empty()
+        && inp.nodes.is_empty()
+        && inp.ros_discovery_info_decode_failures == 0
+        && inp.ros_discovery_info_decoded_samples == 0
+    {
         return concat!(
             "\nMIGRATION — what could run natively on rmw_cerulion:\n",
             "\nNothing was discovered this window, so there is nothing to judge — see the \
@@ -2555,7 +2568,38 @@ pub fn render_migration_report(inp: &MigrationReportInputs) -> String {
     if nothing_restartable {
         // The everything-stays-bridged line (a robot
         // with zero restartable nodes must say so plainly).
-        if inp.nodes.is_empty() {
+        if inp.nodes.is_empty() && inp.ros_discovery_info_decode_failures > 0 {
+            out.push_str(&format!(
+                "\nNo restartable process can be named: ros_discovery_info data arrived \
+                 during the window, but {} sample(s) could not be decoded. Every discovered \
+                 topic stays on the dds_bridge; where a topic's type already resolves, its \
+                 line below says what a restart would buy.\n",
+                inp.ros_discovery_info_decode_failures
+            ));
+        } else if inp.nodes.is_empty() && inp.ros_discovery_info_decoded_samples > 0 {
+            // A valid sample arrived and listed no nodes, so neither "no
+            // sample arrived" nor "nothing published" holds. This branch
+            // does not fall through: it writes its own sentence.
+            out.push_str(
+                "\nNo restartable process can be named: a ros_discovery_info sample arrived \
+                 during the window, but it listed no nodes. Every discovered topic stays on \
+                 the dds_bridge; where a topic's type already resolves, its line below says \
+                 what a restart would buy.\n",
+            );
+        } else if inp.nodes.is_empty()
+            && inp
+                .endpoints
+                .iter()
+                .any(|e| e.dds_topic == "ros_discovery_info" && e.kind == EndpointKind::Writer)
+        {
+            out.push_str(
+                "\nNo restartable process can be named: a ros_discovery_info publisher was \
+                 discovered, but no node table sample arrived during the window (try \
+                 lengthening --timeout). Every discovered topic stays on the dds_bridge; \
+                 where a topic's type already resolves, its line below says what a restart \
+                 would buy.\n",
+            );
+        } else if inp.nodes.is_empty() {
             out.push_str(
                 "\nNo restartable process can be named: no ROS 2 node table was seen \
                  (nothing published ros_discovery_info during the window — vendor/raw-DDS \
@@ -2708,6 +2752,14 @@ pub fn render_migration_report(inp: &MigrationReportInputs) -> String {
              dds_bridge; a native topic is published once on the Cerulion wire — no decode \
              hop, zero-copy eligible. The cost of native is one process restart.\n",
         );
+    }
+
+    // Decode failures are reported even when other peers' node tables decoded.
+    if !inp.nodes.is_empty() && inp.ros_discovery_info_decode_failures > 0 {
+        out.push_str(&format!(
+            "\nros_discovery_info data arrived during the window, but {} sample(s) could not be decoded.\n",
+            inp.ros_discovery_info_decode_failures
+        ));
     }
 
     // Part 4: the publish-side sibling.
@@ -3433,6 +3485,8 @@ pub fn ros_attach_with_acquirer(
         endpoints: &discovered.endpoints,
         locally_resolvable: &locally_resolvable_types,
         resolvable: &resolvable_types,
+        ros_discovery_info_decode_failures: discovered.ros_discovery_info_decode_failures,
+        ros_discovery_info_decoded_samples: discovered.ros_discovery_info_decoded_samples,
     }));
 
     // --dry-run: the "what would I get" view; write nothing, run nothing.

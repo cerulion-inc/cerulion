@@ -38,6 +38,8 @@ impl DdsDiscovery for FakeDiscovery {
             // is a live acquirer wired in the binary).
             nodes: Vec::new(),
             participants: Vec::new(),
+            ros_discovery_info_decode_failures: 0,
+            ros_discovery_info_decoded_samples: 0,
         })
     }
 }
