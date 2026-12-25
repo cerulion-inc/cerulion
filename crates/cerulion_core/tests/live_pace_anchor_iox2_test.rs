@@ -448,10 +448,10 @@ fn a_run_of_early_wakes_slips_the_pace_instead_of_stalling() {
     // on the run whose precondition held, with no retry.
     const ATTEMPTS: usize = 3;
     let mut burst_walls = Vec::new();
-    let (mut rt, clock, fires, burst) = 'attempt: {
+    let (mut rt, clock, _mgr, fires, burst) = 'attempt: {
         for attempt in 0..ATTEMPTS {
             let fires = Arc::new(AtomicU64::new(0));
-            let (mut rt, clock, _mgr) =
+            let (mut rt, clock, mgr) =
                 lockstep_ticker(&format!("early{attempt}"), Arc::clone(&fires));
             rt.anchor_live_pace_for_test();
 
@@ -462,7 +462,7 @@ fn a_run_of_early_wakes_slips_the_pace_instead_of_stalling() {
             let burst = t0.elapsed();
             assert_eq!(clock.now_ns(), EARLY_STEPS * PERIOD_NS);
             if burst < PERIOD * (EARLY_STEPS as u32) / 2 {
-                break 'attempt (rt, clock, fires, burst);
+                break 'attempt (rt, clock, mgr, fires, burst);
             }
             burst_walls.push(burst);
             rt.shutdown();
