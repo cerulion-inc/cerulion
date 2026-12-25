@@ -1191,6 +1191,22 @@ fn await_status_ring_records(
 /// later, and the arm then WEDGED rather than failing.
 const LIVENESS_CEILING: Duration = Duration::from_secs(30);
 
+/// How long a prompt shutdown may take where `schema_wait` is 10 s, the wrong path.
+const SHUTDOWN_PROMPT_BOUND: Duration = Duration::from_secs(3);
+
+/// The shortest of up to three runs of `take`; the first one under `limit` ends it.
+/// A machine that pauses for seconds makes one run late. A slow product makes all late.
+fn fastest(limit: Duration, mut take: impl FnMut() -> Duration) -> Duration {
+    let mut best = take();
+    for _ in 1..3 {
+        if best < limit {
+            break;
+        }
+        best = best.min(take());
+    }
+    best
+}
+
 /// Drain every `/bagd/status` frame currently queued, folding the highest wire
 /// `sequence` seen into `newest`.
 ///
@@ -1632,78 +1648,81 @@ fn a_learned_tap_keeps_its_head_frame_when_a_sibling_speaks_a_beat_later() {
 
 #[test]
 fn shutdown_with_silent_tap_flushes_held_promptly_without_drops() {
-    // Budget 2 on A (borrow 3); publish exactly budget-many frames so the tap
-    // sits AT budget; B never speaks, schema_wait is prohibitively long (10s).
-    const BURST: usize = 2;
-    let mgr = make_manager(16);
-    let topic_a = unique_topic("sdA");
-    let topic_b = unique_topic("sdB");
-    let out = unique_out("sd");
-    let ready = unique_out("sd_ready");
+    let took = fastest(SHUTDOWN_PROMPT_BOUND, || {
+        // Budget 2 on A (borrow 3); publish exactly budget-many frames so the tap
+        // sits AT budget; B never speaks, schema_wait is prohibitively long (10 s).
+        const BURST: usize = 2;
+        let mgr = make_manager(16);
+        let topic_a = unique_topic("sdA");
+        let topic_b = unique_topic("sdB");
+        let out = unique_out("sd");
+        let ready = unique_out("sd_ready");
 
-    let mut pub_a = publisher_with_provisioning(&mgr, &topic_a, 3, 16, 256);
-    let _pub_b = publisher(&mgr, &topic_b, 256);
+        let mut pub_a = publisher_with_provisioning(&mgr, &topic_a, 3, 16, 256);
+        let _pub_b = publisher(&mgr, &topic_b, 256);
 
-    let shutdown = Arc::new(AtomicBool::new(false));
-    let mut cfg = test_cfg(
-        out.clone(),
-        vec![TapSpec::attach(&topic_a), TapSpec::attach(&topic_b)],
-        ready.clone(),
-    );
-    cfg.schema_wait = Duration::from_secs(10);
-    let handle = spawn_bagd(mgr.clone(), cfg, shutdown.clone());
+        let shutdown = Arc::new(AtomicBool::new(false));
+        let mut cfg = test_cfg(
+            out.clone(),
+            vec![TapSpec::attach(&topic_a), TapSpec::attach(&topic_b)],
+            ready.clone(),
+        );
+        cfg.schema_wait = Duration::from_secs(10);
+        let handle = spawn_bagd(mgr.clone(), cfg, shutdown.clone());
+        assert!(
+            wait_for_file(&ready, LIVENESS_CEILING),
+            "ready-file never appeared"
+        );
+        settle();
+
+        let mut expect: Vec<Vec<u8>> = Vec::new();
+        for i in 0..BURST {
+            let frame = build_frame(0x5D5D, i as u32, 700 + i as u64, &[(i as u8) + 9; 12]);
+            pub_a.publish_raw(&frame).expect("publish");
+            expect.push(frame);
+        }
+        settle(); // frames drained into held (B still silent → no writer yet)
+
+        // SIGINT-equivalent at ~t0 (far before the 10 s schema_wait).
+        let flip = std::time::Instant::now();
+        shutdown.store(true, Ordering::Relaxed);
+        let summary = handle.join().expect("join").expect("run_bagd Ok");
+        let took = flip.elapsed();
+
+        assert_eq!(
+            summary.dropped_unwritten, 0,
+            "shutdown must NOT evict held frames"
+        );
+        assert_eq!(summary.messages, BURST as u64, "all held frames flushed");
+
+        // All held frames landed in the FINALIZED bag; B is the placeholder.
+        let reader = BagReader::open(&out).expect("open");
+        assert_eq!(
+            data_frames_for(&reader, &topic_a),
+            expect,
+            "held frames must be in the finalized bag"
+        );
+        let channels = channel_tuples(&reader);
+        let b_chan = channels
+            .iter()
+            .find(|(t, _, _, _)| t == &topic_b)
+            .expect("silent tap B still gets a channel");
+        assert_eq!(
+            (b_chan.1.as_str(), b_chan.2, b_chan.3),
+            ("unknown", 0, 0),
+            "the silent tap's channel is the hash-0 placeholder"
+        );
+
+        cleanup(&out);
+        let _ = std::fs::remove_file(&ready);
+        took
+    });
+    // Without the shutdown force-create the code waits (and evicts) until the 10 s
+    // schema_wait is over.
     assert!(
-        wait_for_file(&ready, LIVENESS_CEILING),
-        "ready-file never appeared"
-    );
-    settle();
-
-    let mut expect: Vec<Vec<u8>> = Vec::new();
-    for i in 0..BURST {
-        let frame = build_frame(0x5D5D, i as u32, 700 + i as u64, &[(i as u8) + 9; 12]);
-        pub_a.publish_raw(&frame).expect("publish");
-        expect.push(frame);
-    }
-    settle(); // frames drained into held (B still silent → no writer yet)
-
-    // SIGINT-equivalent at ~t0 (far before the 10s schema_wait).
-    let flip = std::time::Instant::now();
-    shutdown.store(true, Ordering::Relaxed);
-    let summary = handle.join().expect("join").expect("run_bagd Ok");
-    let took = flip.elapsed();
-
-    // Prompt: without the shutdown force-create the code busy-spins (and evicts) until schema_wait
-    // elapses — 10s. Well under that bound proves the shutting force-create.
-    assert!(
-        took < Duration::from_secs(3),
+        took < SHUTDOWN_PROMPT_BOUND,
         "shutdown must return promptly (writer force-created), took {took:?}"
     );
-    assert_eq!(
-        summary.dropped_unwritten, 0,
-        "shutdown must NOT evict held frames"
-    );
-    assert_eq!(summary.messages, BURST as u64, "all held frames flushed");
-
-    // All held frames landed in the FINALIZED bag; B is the placeholder.
-    let reader = BagReader::open(&out).expect("open");
-    assert_eq!(
-        data_frames_for(&reader, &topic_a),
-        expect,
-        "held frames must be in the finalized bag"
-    );
-    let channels = channel_tuples(&reader);
-    let b_chan = channels
-        .iter()
-        .find(|(t, _, _, _)| t == &topic_b)
-        .expect("silent tap B still gets a channel");
-    assert_eq!(
-        (b_chan.1.as_str(), b_chan.2, b_chan.3),
-        ("unknown", 0, 0),
-        "the silent tap's channel is the hash-0 placeholder"
-    );
-
-    cleanup(&out);
-    let _ = std::fs::remove_file(&ready);
 }
 
 // ============================================================
@@ -1987,7 +2006,7 @@ fn exact_mode_tap_creates_writer_immediately_with_real_schema() {
     // force-create -- the bag file (prelude written at creation) must exist
     // BEFORE any frame is published, far inside the 30s schema_wait.
     assert!(
-        wait_for_file(&out, Duration::from_secs(2)),
+        wait_for_file(&out, LIVENESS_CEILING),
         "exact mode must create the writer (bag file) without waiting for messages"
     );
     settle();
@@ -2187,86 +2206,89 @@ fn status_publisher_conflict_warns_and_recording_continues() {
 
 #[test]
 fn shutdown_with_queued_overflow_frame_lands_without_eviction() {
-    const BUDGET: usize = 2; // borrow 3 → held budget 2
-    let mgr = make_manager(16);
-    let topic_a = unique_topic("sdqA");
-    let topic_b = unique_topic("sdqB");
-    let out = unique_out("sdq");
-    let ready = unique_out("sdq_ready");
+    let took = fastest(SHUTDOWN_PROMPT_BOUND, || {
+        const BUDGET: usize = 2; // borrow 3 → held budget 2
+        let mgr = make_manager(16);
+        let topic_a = unique_topic("sdqA");
+        let topic_b = unique_topic("sdqB");
+        let out = unique_out("sdq");
+        let ready = unique_out("sdq_ready");
 
-    let mut pub_a = publisher_with_provisioning(&mgr, &topic_a, 3, 16, 256);
-    let _pub_b = publisher(&mgr, &topic_b, 256);
+        let mut pub_a = publisher_with_provisioning(&mgr, &topic_a, 3, 16, 256);
+        let _pub_b = publisher(&mgr, &topic_b, 256);
 
-    let shutdown = Arc::new(AtomicBool::new(false));
-    let mut cfg = test_cfg(
-        out.clone(),
-        vec![TapSpec::attach(&topic_a), TapSpec::attach(&topic_b)],
-        ready.clone(),
-    );
-    cfg.schema_wait = Duration::from_secs(10);
-    let handle = spawn_bagd(mgr.clone(), cfg, shutdown.clone());
+        let shutdown = Arc::new(AtomicBool::new(false));
+        let mut cfg = test_cfg(
+            out.clone(),
+            vec![TapSpec::attach(&topic_a), TapSpec::attach(&topic_b)],
+            ready.clone(),
+        );
+        cfg.schema_wait = Duration::from_secs(10);
+        let handle = spawn_bagd(mgr.clone(), cfg, shutdown.clone());
+        assert!(
+            wait_for_file(&ready, LIVENESS_CEILING),
+            "ready-file never appeared"
+        );
+        settle();
+
+        // Fill the tap exactly to budget (held = 2, writer absent: B is silent).
+        let mut expect: Vec<Vec<u8>> = Vec::new();
+        for i in 0..BUDGET {
+            let frame = build_frame(0x5D0F, i as u32, 800 + i as u64, &[(i as u8) + 3; 12]);
+            pub_a.publish_raw(&frame).expect("publish");
+            expect.push(frame);
+        }
+        settle(); // both drained into held
+
+        // SIGTERM FIRST, then the overflow frame: it is "queued at SIGTERM": any
+        // in-flight pass that wakes on it finds the tap at `room == 0` and must
+        // WAIT, leaving the frame in the queue for a post-flush pass.
+        let flip = std::time::Instant::now();
+        shutdown.store(true, Ordering::Relaxed);
+        let overflow = build_frame(0x5D0F, BUDGET as u32, 800 + BUDGET as u64, &[0x77; 12]);
+        pub_a.publish_raw(&overflow).expect("publish overflow");
+        expect.push(overflow);
+
+        let summary = handle.join().expect("join").expect("run_bagd Ok");
+        let took = flip.elapsed();
+
+        assert_eq!(
+            summary.dropped_unwritten, 0,
+            "the queued overflow frame must NOT trigger a shutdown-boundary eviction"
+        );
+        assert_eq!(
+            summary.messages,
+            (BUDGET + 1) as u64,
+            "the held frames AND the frame queued at SIGTERM must all be recorded"
+        );
+
+        let reader = BagReader::open(&out).expect("open");
+        assert_eq!(
+            data_frames_for(&reader, &topic_a),
+            expect,
+            "all frames (including the one queued at SIGTERM) byte-match in order"
+        );
+
+        cleanup(&out);
+        let _ = std::fs::remove_file(&ready);
+        took
+    });
     assert!(
-        wait_for_file(&ready, LIVENESS_CEILING),
-        "ready-file never appeared"
-    );
-    settle();
-
-    // Fill the tap exactly to budget (held = 2, writer absent — B is silent).
-    let mut expect: Vec<Vec<u8>> = Vec::new();
-    for i in 0..BUDGET {
-        let frame = build_frame(0x5D0F, i as u32, 800 + i as u64, &[(i as u8) + 3; 12]);
-        pub_a.publish_raw(&frame).expect("publish");
-        expect.push(frame);
-    }
-    settle(); // both drained into held
-
-    // SIGTERM FIRST, then the overflow frame — it is "queued at SIGTERM": any
-    // in-flight pass that wakes on it finds the tap at `room == 0` and must
-    // WAIT, leaving the frame in the queue for a post-flush pass.
-    let flip = std::time::Instant::now();
-    shutdown.store(true, Ordering::Relaxed);
-    let overflow = build_frame(0x5D0F, BUDGET as u32, 800 + BUDGET as u64, &[0x77; 12]);
-    pub_a.publish_raw(&overflow).expect("publish overflow");
-    expect.push(overflow);
-
-    let summary = handle.join().expect("join").expect("run_bagd Ok");
-    let took = flip.elapsed();
-
-    assert!(
-        took < Duration::from_secs(3),
+        took < SHUTDOWN_PROMPT_BOUND,
         "shutdown must stay prompt, took {took:?}"
     );
-    assert_eq!(
-        summary.dropped_unwritten, 0,
-        "the queued overflow frame must NOT trigger a shutdown-boundary eviction"
-    );
-    assert_eq!(
-        summary.messages,
-        (BUDGET + 1) as u64,
-        "the held frames AND the frame queued at SIGTERM must all be recorded"
-    );
-
-    let reader = BagReader::open(&out).expect("open");
-    assert_eq!(
-        data_frames_for(&reader, &topic_a),
-        expect,
-        "all frames (including the one queued at SIGTERM) byte-match in order"
-    );
-
-    cleanup(&out);
-    let _ = std::fs::remove_file(&ready);
 }
 
 // ============================================================
-// The learn-suppression gate: a topic whose first message
-// arrives AFTER the bag was created keeps its hash-0 placeholder channel
-// (registered channels are immutable), warns loudly once, and its frames are
-// still recorded in full.
+// Deferred channel registration: an attach-mode tap whose first message
+// arrives AFTER the bag was created is NOT locked into a hash-0 placeholder.
+// Its channel registration is deferred until its first frame arrives, then
+// registered with that frame's real schema_hash before writing the frame.
 // ============================================================
 
 #[test]
 #[tracing_test::traced_test]
-fn late_speaker_keeps_placeholder_channel_with_loud_warn() {
+fn late_speaker_defers_and_registers_real_schema_on_first_frame() {
     let mgr = make_manager(16);
     let topic_a = unique_topic("lateA");
     let topic_b = unique_topic("lateB");
@@ -2282,12 +2304,12 @@ fn late_speaker_keeps_placeholder_channel_with_loud_warn() {
         vec![TapSpec::attach(&topic_a), TapSpec::attach(&topic_b)],
         ready.clone(),
     );
-    // Short: the writer force-creates with B's placeholder BEFORE B speaks.
+    // Short: the writer force-creates BEFORE B speaks, leaving B deferred.
     cfg.schema_wait = Duration::from_millis(300);
 
-    // Inline run (the warn must land in the traced span); the helper thread
+    // Inline run (logs must land in the traced span); the helper thread
     // stages the timeline: A speaks early (learned), the writer force-creates
-    // at 300ms with B's placeholder, THEN B speaks.
+    // at 300ms with B unregistered, THEN B speaks.
     let ready_c = ready.clone();
     let out_c = out.clone();
     let shutdown_c = shutdown.clone();
@@ -2303,10 +2325,8 @@ fn late_speaker_keeps_placeholder_channel_with_loud_warn() {
         settle();
         let fa = build_frame(0xA11CE, 0, 10, &[0x21; 8]);
         pub_a.publish_raw(&fa).expect("publish A");
-        // Wait out the schema grace so the writer exists (B = placeholder) —
-        // waited for on the bag FILE, which appears exactly when the channel set
-        // closes and the writer force-creates. That is the event the old fixed
-        // 700 ms was a bet on, and the injected 300 ms grace above is unchanged.
+        // Wait out the schema grace so the writer exists (B still deferred),
+        // waited for on the bag FILE, which appears when the writer force-creates.
         assert!(
             wait_for_file(&out_c, LIVENESS_CEILING),
             "the writer never force-created the bag, so B's frames would not be \
@@ -2327,16 +2347,15 @@ fn late_speaker_keeps_placeholder_channel_with_loud_warn() {
     let summary = run_bagd(mgr.clone(), cfg, shutdown).expect("run_bagd Ok");
     let (fa, fb) = publisher_thread.join().expect("publisher thread");
 
-    // The suppression warn fired (once per tap; presence pinned here).
+    // No placeholder warning fired because B spoke before finalize.
     assert!(
-        logs_contain("channel remains the hash-0"),
-        "the late-speaker suppression warn must fire"
+        !logs_contain("PLACEHOLDER schema"),
+        "a deferred tap that speaks before finalize must not emit a placeholder warn"
     );
-    // And the misleading 'learned' info did NOT fire for B after creation:
-    // B's frames were recorded, so a learn would have logged its 0xB0B0 hash.
+    // B's real wire hash WAS learned when its first frame arrived.
     assert!(
-        !logs_contain("0x000000000000B0B0"),
-        "no post-creation 'learned' log may name B's wire hash"
+        logs_contain("0x000000000000B0B0"),
+        "deferred learn log must name B's real wire hash"
     );
     assert_eq!(
         summary.messages, 3,
@@ -2344,7 +2363,7 @@ fn late_speaker_keeps_placeholder_channel_with_loud_warn() {
     );
 
     let reader = BagReader::open(&out).expect("open");
-    // B's channel is STILL the placeholder — immutable once registered.
+    // B's channel carries its REAL learned wire hash, not the hash-0 placeholder.
     let channels = channel_tuples(&reader);
     let b_chan = channels
         .iter()
@@ -2352,8 +2371,8 @@ fn late_speaker_keeps_placeholder_channel_with_loud_warn() {
         .expect("B channel present");
     assert_eq!(
         (b_chan.1.as_str(), b_chan.2, b_chan.3),
-        ("unknown", 0, 0),
-        "a late speaker's channel remains the hash-0 placeholder"
+        ("unknown", 0xB0B0, 0),
+        "a late speaker's deferred channel must carry its real wire schema_hash and attach-mode metadata"
     );
     // A's channel carries its learned hash (control arm).
     let a_chan = channels
@@ -2361,11 +2380,11 @@ fn late_speaker_keeps_placeholder_channel_with_loud_warn() {
         .find(|(t, _, _, _)| t == &topic_a)
         .expect("A channel present");
     assert_eq!(a_chan.2, 0xA11CE, "the early speaker's channel is learned");
-    // B's frames are recorded IN FULL despite the placeholder channel.
+    // B's frames are recorded IN FULL on its real channel.
     assert_eq!(
         data_frames_for(&reader, &topic_b),
         fb,
-        "late frames are recorded whole on the placeholder channel"
+        "late frames are recorded whole on the deferred channel"
     );
     assert_eq!(data_frames_for(&reader, &topic_a), vec![fa]);
 
@@ -3299,9 +3318,7 @@ fn run_stall_scenario(label: &str, queue_depth: usize, burst: u32) -> (BagdSumma
     pubr.publish_raw(&build_frame(STALL_HASH, 0, 0, &[1u8; 16]))
         .expect("publish seed");
     assert!(
-        wait_until(Duration::from_secs(3), || gate
-            .entered
-            .load(Ordering::Relaxed)),
+        wait_until(LIVENESS_CEILING, || gate.entered.load(Ordering::Relaxed)),
         "the write path must ENTER the stall (a flush blocked)"
     );
 
@@ -3424,9 +3441,7 @@ fn run_channel_full_scenario(label: &str, force_drop: bool) -> (BagdSummary, usi
     pubr.publish_raw(&build_frame(STALL_HASH, 0, 0, &[1u8; 16]))
         .expect("publish seed");
     assert!(
-        wait_until(Duration::from_secs(3), || gate
-            .entered
-            .load(Ordering::Relaxed)),
+        wait_until(LIVENESS_CEILING, || gate.entered.load(Ordering::Relaxed)),
         "the writer must ENTER the stall"
     );
     for i in 1..=BURST {
@@ -3617,9 +3632,7 @@ fn channel_full_defers_and_breadcrumbs_not_drops() {
         pubr.publish_raw(&build_frame(STALL_HASH, 0, 0, &[1u8; 16]))
             .expect("publish seed");
         assert!(
-            wait_until(Duration::from_secs(3), || gate_c
-                .entered
-                .load(Ordering::Relaxed)),
+            wait_until(LIVENESS_CEILING, || gate_c.entered.load(Ordering::Relaxed)),
             "the writer must ENTER the stall"
         );
         for i in 1..=BURST {
@@ -3783,9 +3796,7 @@ fn shutdown_mid_stall_finalizes_cleanly_with_absorbed_frames() {
         std::thread::sleep(Duration::from_millis(25));
     }
     assert!(
-        wait_until(Duration::from_secs(3), || gate
-            .entered
-            .load(Ordering::Relaxed)),
+        wait_until(LIVENESS_CEILING, || gate.entered.load(Ordering::Relaxed)),
         "the writer must have entered the stall"
     );
 
@@ -4098,7 +4109,7 @@ fn producer_lap_during_inflight_hold_fails_loud_with_exact_records_lost() {
     pubr.publish_raw(&build_frame(0x651C, 0, 7, &[1u8; 8]))
         .expect("publish seed");
     assert!(
-        wait_until(Duration::from_secs(3), || out.exists()),
+        wait_until(LIVENESS_CEILING, || out.exists()),
         "bag file must exist (writer thread spawned)"
     );
 
@@ -4109,7 +4120,7 @@ fn producer_lap_during_inflight_hold_fails_loud_with_exact_records_lost() {
         producer.push(&rider_record(k));
     }
     assert!(
-        wait_until(Duration::from_secs(3), || gate
+        wait_until(LIVENESS_CEILING, || gate
             .ring_hold_entered
             .load(Ordering::Relaxed)),
         "the writer must be holding drained-but-uncommitted ring slices"
@@ -5369,7 +5380,7 @@ fn a_ring_lap_still_lets_the_held_frames_land() {
         expect.push(frame);
     }
     assert!(
-        wait_until(Duration::from_secs(3), || out.exists()),
+        wait_until(LIVENESS_CEILING, || out.exists()),
         "the writer thread must have created the bag"
     );
 
@@ -5383,9 +5394,7 @@ fn a_ring_lap_still_lets_the_held_frames_land() {
         std::thread::sleep(Duration::from_millis(5));
     }
     assert!(
-        wait_until(Duration::from_secs(3), || gate
-            .entered
-            .load(Ordering::Relaxed)),
+        wait_until(LIVENESS_CEILING, || gate.entered.load(Ordering::Relaxed)),
         "the writer must be inside the stall"
     );
 

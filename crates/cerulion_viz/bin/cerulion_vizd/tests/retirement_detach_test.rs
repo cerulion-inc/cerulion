@@ -40,6 +40,10 @@ impl Drop for Directory {
 use cerulion_vizd::{DemandPlane, NetdDemandPlane};
 use serde_json::{json, Value};
 
+/// A limit that only stops a stuck test: each wait it bounds returns as soon as
+/// its event happens, so a runner that stalls cannot fail it.
+const LIVENESS: Duration = Duration::from_secs(30);
+
 #[test]
 fn retirement_during_detach_removes_recovery_before_release_io() {
     cancellation_keeps_no_recovery_intent(false);
@@ -56,7 +60,11 @@ fn detach_during_reobserve_removes_intent_before_the_pending_reply() {
     use std::sync::Arc;
     use std::time::Instant;
 
-    for _ in 0..2 {
+    // The intent goes at once, not when the held observe ends. A stalled runner makes
+    // one round late; a detach that waits is late in all of them.
+    let prompt = Duration::from_millis(250);
+    let mut removals: Vec<Duration> = Vec::new();
+    while removals.len() < 2 || (removals.len() < 4 && removals.iter().all(|r| *r >= prompt)) {
         let root = Directory::new();
         let socket = root.0.join("control.sock");
         let listener = UnixListener::bind(&socket).unwrap();
@@ -76,7 +84,10 @@ fn detach_during_reobserve_removes_intent_before_the_pending_reply() {
                         .unwrap();
                     } else {
                         server_started.store(true, Ordering::Release);
-                        let deadline = Instant::now() + Duration::from_secs(3);
+                        // Hold until the test has its answer: a spy that gave up on its
+                        // own clock would change what the test is testing. The backstop
+                        // outlasts every wait in the test.
+                        let deadline = Instant::now() + 2 * LIVENESS;
                         while !server_finish.load(Ordering::Acquire) && Instant::now() < deadline {
                             std::thread::sleep(Duration::from_millis(2));
                         }
@@ -94,7 +105,7 @@ fn detach_during_reobserve_removes_intent_before_the_pending_reply() {
         plane.demand("arm", "/vector", 7).unwrap();
         let recovery_plane = plane.clone();
         let recovery = std::thread::spawn(move || recovery_plane.check_remote_readers());
-        let deadline = Instant::now() + Duration::from_secs(2);
+        let deadline = Instant::now() + LIVENESS;
         while !started.load(Ordering::Acquire) {
             assert!(
                 Instant::now() < deadline,
@@ -103,11 +114,12 @@ fn detach_during_reobserve_removes_intent_before_the_pending_reply() {
             std::thread::sleep(Duration::from_millis(2));
         }
         let release_plane = plane.clone();
+        let detached = Instant::now();
         let release = std::thread::spawn(move || release_plane.release("arm", "/vector"));
         let (sent, received) = std::sync::mpsc::channel();
         let lookup_plane = plane.clone();
         let lookup = std::thread::spawn(move || {
-            let deadline = Instant::now() + Duration::from_secs(1);
+            let deadline = Instant::now() + LIVENESS;
             while lookup_plane.local_channel("arm", "/vector").is_ok() {
                 if Instant::now() >= deadline {
                     sent.send(false).unwrap();
@@ -117,9 +129,11 @@ fn detach_during_reobserve_removes_intent_before_the_pending_reply() {
             }
             sent.send(true).unwrap();
         });
-        let removed = received
-            .recv_timeout(Duration::from_millis(250))
-            .unwrap_or(false);
+        // The lookup thread always answers: `true` once the intent is gone, `false`
+        // when it is still there after LIVENESS. The spy holds the observe all that
+        // time, so a detach that waited for it cannot answer `true`.
+        let removed = received.recv().unwrap_or(false);
+        removals.push(detached.elapsed());
         finish.store(true, Ordering::Release);
         recovery.join().unwrap().unwrap();
         release.join().unwrap().unwrap();
@@ -140,6 +154,10 @@ fn detach_during_reobserve_removes_intent_before_the_pending_reply() {
             .collect();
         assert_eq!(calls, ["observe", "observe", "unobserve"]);
     }
+    assert!(
+        removals.iter().any(|r| *r < prompt),
+        "detach waited before it removed the recovery intent: {removals:?}"
+    );
 }
 
 #[test]

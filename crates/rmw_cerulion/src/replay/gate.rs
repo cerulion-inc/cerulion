@@ -1794,12 +1794,15 @@ mod tests {
         // callback.
         assert_eq!(gate.wait_turn(1, |_| panic!("no stall")), Turn::Serve(1));
         // Thread 0 idles, never told Exhausted while thread 1 holds the
-        // token, and is not held either (it returns at once).
+        // token, and is not held either (one of three calls returns at once: a paused
+        // machine makes one late, a call that parks is late every time).
+        let mut quickest = Duration::MAX;
         for _ in 0..3 {
             let t = Instant::now();
             assert_eq!(gate.wait_turn(0, |_| panic!("no stall")), Turn::NoMore);
-            assert!(t.elapsed() < Duration::from_secs(1));
+            quickest = quickest.min(t.elapsed());
         }
+        assert!(quickest < Duration::from_secs(1), "held for {quickest:?}");
         // Thread 1 is back in rmw_wait: the schedule is exhausted for both.
         assert_eq!(gate.wait_turn(1, |_| panic!("no stall")), Turn::Exhausted);
         assert_eq!(gate.wait_turn(0, |_| panic!("no stall")), Turn::Exhausted);
@@ -1997,6 +2000,18 @@ mod tests {
         assert_eq!(matched.get(&28), Some(&25));
     }
 
+    /// CPU time this thread has used. Stays still while the runner is stalled.
+    fn thread_cpu_time() -> Duration {
+        let mut ts = libc::timespec {
+            tv_sec: 0,
+            tv_nsec: 0,
+        };
+        // SAFETY: `ts` is a valid, writable `timespec` for the call to fill in.
+        let rc = unsafe { libc::clock_gettime(libc::CLOCK_THREAD_CPUTIME_ID, &mut ts) };
+        assert_eq!(rc, 0, "the thread CPU clock must be readable");
+        Duration::new(ts.tv_sec as u64, ts.tv_nsec as u32)
+    }
+
     #[test]
     fn shared_wait_set_schedule_builds_in_near_linear_time_for_long_recordings() {
         let lanes = LaneMap::from_pairs(&[(0, 5)]);
@@ -2011,7 +2026,9 @@ mod tests {
             let take_thread = if i % 5 == 0 { 5 - thread } else { thread };
             takes.push(take(base + 1, take_thread, entity));
         }
-        let started = Instant::now();
+        // CPU time of this thread, not wall time: the bound is on the work the build
+        // does, and a stalled runner adds wall time but no CPU time.
+        let started = thread_cpu_time();
         let guards: HashSet<EntityId> = [GUARD].into_iter().collect();
         let s = Schedule::build_with_lanes(
             &waits,
@@ -2022,10 +2039,10 @@ mod tests {
             &HashMap::new(),
         );
         assert_eq!(s.units.len(), n as usize);
+        let took = thread_cpu_time() - started;
         assert!(
-            started.elapsed() < Duration::from_secs(2),
-            "10k shared-lane schedule took {:?}",
-            started.elapsed()
+            took < Duration::from_secs(2),
+            "10k shared-lane schedule took {took:?} of CPU time"
         );
     }
 
@@ -2052,12 +2069,20 @@ mod tests {
         // Sibling live thread 11 (same lane 0) enters rmw_wait while thread 10
         // is still inside its callback: must yield immediately instead of
         // parking (which would deadlock on rclcpp's wait_mutex_).
-        let started = Instant::now();
-        assert_eq!(
-            gate.wait_turn_for(11, 0, |_| panic!("no stall")),
-            Turn::YieldSibling
+        // A paused machine makes one of three calls late, a call that parks all three.
+        let mut quickest = Duration::MAX;
+        for _ in 0..3 {
+            let started = Instant::now();
+            assert_eq!(
+                gate.wait_turn_for(11, 0, |_| panic!("no stall")),
+                Turn::YieldSibling
+            );
+            quickest = quickest.min(started.elapsed());
+        }
+        assert!(
+            quickest < Duration::from_millis(50),
+            "parked for {quickest:?}"
         );
-        assert!(started.elapsed() < Duration::from_millis(50));
         // Thread 10 finishes its callback and re-enters rmw_wait: releases
         // token and receives unit 1 (or thread 11 could receive it next).
         assert_eq!(

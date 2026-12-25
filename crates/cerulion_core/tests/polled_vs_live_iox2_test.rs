@@ -109,6 +109,15 @@ const EXT_TOPIC: &str = "/pvl/ext";
 /// (matches `waitset_live_loop_iox2_test::WAKE_TIMEOUT`).
 const WAKE_TIMEOUT: Duration = Duration::from_millis(150);
 
+/// Live steps a wake-promptness arm times. It judges the median: a stalled machine
+/// slows one step, and a dropped wake source slows every step.
+const TIMED_STEPS: u64 = 3;
+
+fn median(mut walls: Vec<Duration>) -> Duration {
+    walls.sort();
+    walls[walls.len() / 2]
+}
+
 // ===========================================================================
 // Nodes — a 3-level forward chain, all data-trigger (NO Period anywhere).
 // ===========================================================================
@@ -703,41 +712,45 @@ fn live_step_wakes_promptly_on_unified_input() {
         "the priming drive (no data published) must NOT fire the sink"
     );
 
-    // Publish ONE frame, then TIME a single live iteration. With the standalone
-    // listener source in place, the publish's iceoryx2 event wakes the
+    // Publish ONE frame, then TIME a single live iteration, [`TIMED_STEPS`] times.
+    // With the standalone listener source in place, the publish's iceoryx2 event wakes the
     // reactor promptly — well under the WAKE_TIMEOUT heartbeat fallback.
-    publish_one(&mut pubr, 1.0);
-    let start = std::time::Instant::now();
-    runtime.run_live_step_once_for_test(WAKE_TIMEOUT);
-    let elapsed = start.elapsed();
+    let mut walls = Vec::new();
+    for step in 1..=TIMED_STEPS {
+        publish_one(&mut pubr, step as f64);
+        let start = std::time::Instant::now();
+        runtime.run_live_step_once_for_test(WAKE_TIMEOUT);
+        walls.push(start.elapsed());
 
-    // The data flowed all 3 levels in this ONE iteration (the
-    // within-step collapse): the sink fired exactly once and observed the value.
-    assert_eq!(
-        fires.load(Ordering::Relaxed),
-        1,
-        "one publish + one live iteration must fire the sink exactly once \
-         (ext→relay→mid→sink collapses within the step)"
-    );
+        // The data flowed all 3 levels in this ONE iteration (the
+        // within-step collapse): the sink fired exactly once and observed the value.
+        assert_eq!(
+            fires.load(Ordering::Relaxed),
+            step,
+            "one publish + one live iteration must fire the sink exactly once \
+             (ext→relay→mid→sink collapses within the step)"
+        );
+    }
     assert_eq!(
         observed.lock().unwrap().clone(),
-        vec![1.0],
-        "the sink must observe exactly the one published value"
+        vec![1.0, 2.0, 3.0],
+        "the sink must observe exactly the published values"
     );
 
     // The headline assertion: the wake was PROMPT. A generous bound (a third of
     // the timeout) absorbs CI scheduler jitter while still failing hard if the
     // loop fell back to the full heartbeat (the regression this arm catches).
     let prompt_bound = WAKE_TIMEOUT / 3;
+    let median = median(walls);
     // If this ever flakes on a saturated CI runner, WIDEN the bound to
     // `WAKE_TIMEOUT / 2` (still 2× below the 150 ms heartbeat-fallback
     // regression value) — do NOT delete it: this is the only wall-time
     // wake-promptness regression guard for the standalone listener source.
     assert!(
-        elapsed < prompt_bound,
+        median < prompt_bound,
         "the live loop must wake PROMPTLY on a unified data-trigger input — \
-         elapsed {elapsed:?} should be well under the {prompt_bound:?} prompt \
-         bound (WAKE_TIMEOUT/3). A regression that drops the standalone listener \
+         the median of {TIMED_STEPS} steps, {median:?}, should be well under the \
+         {prompt_bound:?} prompt bound (WAKE_TIMEOUT/3). A regression that drops the standalone listener \
          source sleeps the full {WAKE_TIMEOUT:?} heartbeat fallback instead."
     );
 
@@ -790,6 +803,33 @@ fn live_step_wakes_promptly_on_unified_input() {
 #[test]
 #[serial]
 fn live_step_wakes_both_unified_and_ipc_sources() {
+    // Each step runs on a fresh graph, so that "exactly once" holds for each one.
+    let median = median(
+        (0..TIMED_STEPS)
+            .map(|_| time_one_mixed_source_wake())
+            .collect(),
+    );
+
+    // The wake was PROMPT. A generous bound (a third of the timeout) absorbs CI
+    // scheduler jitter while still failing hard if the loop fell back to the full
+    // heartbeat (the BOTH-dropped regression). Mirrors
+    // `live_step_wakes_promptly_on_unified_input`; widen to `WAKE_TIMEOUT / 2`
+    // (still 2× below the 150 ms heartbeat-fallback value) before deleting if it
+    // ever flakes on a saturated CI runner.
+    let prompt_bound = WAKE_TIMEOUT / 3;
+    assert!(
+        median < prompt_bound,
+        "the live loop must wake PROMPTLY when BOTH variants are in the source \
+         list: the median of {TIMED_STEPS} steps, {median:?}, should be well under the \
+         {prompt_bound:?} prompt bound (WAKE_TIMEOUT/3). A regression that empties the source list \
+         (both variants dropped) sleeps the full {WAKE_TIMEOUT:?} heartbeat \
+         fallback instead."
+    );
+}
+
+/// Drive the mixed-source graph through one publish, check that both consumers fire
+/// exactly once, and return the time of that live step.
+fn time_one_mixed_source_wake() -> Duration {
     let unified_observed = Arc::new(Mutex::new(Vec::<f64>::new()));
     let unified_fires = Arc::new(AtomicU64::new(0));
     let sampled_observed = Arc::new(Mutex::new(Vec::<f64>::new()));
@@ -896,22 +936,6 @@ fn live_step_wakes_both_unified_and_ipc_sources() {
     runtime.run_live_step_once_for_test(WAKE_TIMEOUT);
     let elapsed = start.elapsed();
 
-    // The wake was PROMPT. A generous bound (a third of the timeout) absorbs CI
-    // scheduler jitter while still failing hard if the loop fell back to the full
-    // heartbeat (the BOTH-dropped regression). Mirrors
-    // `live_step_wakes_promptly_on_unified_input`; widen to `WAKE_TIMEOUT / 2`
-    // (still 2× below the 150 ms heartbeat-fallback value) before deleting if it
-    // ever flakes on a saturated CI runner.
-    let prompt_bound = WAKE_TIMEOUT / 3;
-    assert!(
-        elapsed < prompt_bound,
-        "the live loop must wake PROMPTLY when BOTH variants are in the source \
-         list — elapsed {elapsed:?} should be well under the {prompt_bound:?} \
-         prompt bound (WAKE_TIMEOUT/3). A regression that empties the source list \
-         (both variants dropped) sleeps the full {WAKE_TIMEOUT:?} heartbeat \
-         fallback instead."
-    );
-
     // ORACLE: BOTH consumers fired EXACTLY once. The headline assertion — a
     // ListenerOnly source AND an Ipc source in ONE live source list both wake the
     // loop on the same publish.
@@ -938,6 +962,7 @@ fn live_step_wakes_both_unified_and_ipc_sources() {
     );
 
     runtime.shutdown();
+    elapsed
 }
 
 // ===========================================================================

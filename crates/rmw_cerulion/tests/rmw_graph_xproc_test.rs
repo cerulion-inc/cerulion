@@ -2164,8 +2164,30 @@ fn steady_state_and_rapid_remote_churn_do_not_cause_wake_storms() {
     // Rapid burst: 20 creates + 20 destroys (40 transitions) must coalesce cleanly
     // with bounded wakes and zero lingering wake storm.
     assert_eq!(publisher.ask(&format!("burst_pub {p}/burst 20")), "ok");
-    std::thread::sleep(Duration::from_millis(50));
-    let wakes_after_burst: u64 = listener.ask("watcher_wakes").parse().expect("wakes");
+    // The wakes land when the listener's watcher thread has seen the burst, so wait
+    // for the first one and then for the count to stop moving (two samples 100 ms
+    // apart agree), instead of assuming a fixed pause was long enough. A storm
+    // never stops moving, or passes 40, and fails either way.
+    let burst_deadline = Instant::now() + Duration::from_secs(30);
+    let mut wakes_after_burst: u64 = listener.ask("watcher_wakes").parse().expect("wakes");
+    loop {
+        if wakes_after_burst > wakes_after_steady {
+            std::thread::sleep(Duration::from_millis(100));
+            let again: u64 = listener.ask("watcher_wakes").parse().expect("wakes");
+            if again == wakes_after_burst {
+                break;
+            }
+            wakes_after_burst = again;
+        } else {
+            std::thread::sleep(Duration::from_millis(10));
+            wakes_after_burst = listener.ask("watcher_wakes").parse().expect("wakes");
+        }
+        assert!(
+            Instant::now() < burst_deadline,
+            "the burst's wakes never arrived or never settled (got {wakes_after_burst} after \
+             {wakes_after_steady} while steady)"
+        );
+    }
     let burst_delta = wakes_after_burst - wakes_after_steady;
     assert!(
         (1..=40).contains(&burst_delta),

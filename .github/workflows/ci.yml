@@ -585,6 +585,7 @@ jobs:
             ./tools/scripts/test_install_actionlint.sh
             ./tools/scripts/test_install_cargo_deny.sh
             ./tools/scripts/test_tool_tarball_cache.sh
+            ./tools/scripts/test_git_dep_cache.sh
             python3 -B tools/scripts/check_tool_downloads.py --self-test
             python3 -B tools/scripts/check_tool_downloads.py
             if ! command -v ruby >/dev/null 2>&1; then
@@ -9217,6 +9218,43 @@ jobs:
         with:
           path: ~/.cache/cerulion-tool-tarballs
           key: ${{ steps.tool-tarballs-key.outputs.key }}
+
+  # Cargo's clones of the git dependencies, in one actions/cache entry that
+  # `setup-rust` restores in every job.
+  git-deps:
+    name: Git dependency cache
+    runs-on: ubuntu-latest
+    if: github.event_name == 'push' || github.event_name == 'workflow_dispatch'
+    timeout-minutes: 20
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+
+      - name: Install Rust toolchain
+        uses: ./.github/actions/setup-rust
+
+      - name: Git dependency cache key
+        id: git-deps-key
+        run: ./tools/scripts/git_dep_cache.sh key >> "$GITHUB_OUTPUT"
+
+      - name: Cache the git dependencies (restore)
+        id: cache-restore-git-deps
+        uses: actions/cache/restore@55cc8345863c7cc4c66a329aec7e433d2d1c52a9 # v6.1.0
+        with:
+          path: ~/.cargo/git/db
+          key: ${{ steps.git-deps-key.outputs.key }}
+
+      - name: Clone the git dependencies
+        if: steps.cache-restore-git-deps.outputs.cache-hit != 'true'
+        run: ./tools/scripts/git_dep_cache.sh fill
+
+      - name: Cache the git dependencies (save)
+        if: >-
+          steps.cache-restore-git-deps.outputs.cache-hit != 'true'
+          && github.event_name != 'merge_group'
+        uses: actions/cache/save@55cc8345863c7cc4c66a329aec7e433d2d1c52a9 # v6.1.0
+        with:
+          path: ~/.cargo/git/db
+          key: ${{ steps.git-deps-key.outputs.key }}
 
   deps:
     name: Dependency Audit (cargo-deny)
