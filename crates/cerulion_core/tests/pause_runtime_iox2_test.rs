@@ -9,7 +9,8 @@
 //!   the clock continues from that value, so a `period_ms` node neither skips
 //!   ticks nor bursts (the fires in the window after the resume stay under what the
 //!   window's own length allows, where a catch-up of the second the run stood still
-//!   would add hundreds).
+//!   would add hundreds). The clock's own bound is the real time that passed across
+//!   the same reads, and a clock that counts the hold is shown to break it.
 //! * **A clock that follows the wall excludes the paused time.** The recording
 //!   shape (a controlled gating clock advanced by each step's measured wall time)
 //!   stands still across the pause too, so a recorded timestamp does not jump.
@@ -28,7 +29,7 @@ use std::sync::Arc;
 use std::time::{Duration, Instant};
 
 use cerulion_core::barrier::MappedBarrier;
-use cerulion_core::clock::{Clock, VirtualClock};
+use cerulion_core::clock::{real_ns, Clock, VirtualClock};
 use cerulion_core::graph::config::{GraphConfig, InputDef, NodeDef, OutputDef};
 use cerulion_core::graph::node::NodeEntry;
 use cerulion_core::graph::CrossProcessWiring;
@@ -193,6 +194,9 @@ struct Observed {
     clock_held_start: u64,
     clock_held_end: u64,
     clock_after: u64,
+    /// Real time from just before the `clock_held_end` read to just after the
+    /// `clock_after` read, so a clock that only follows real time cannot exceed it.
+    real_across: Duration,
     /// Fires after the post-resume window.
     after: u64,
 }
@@ -229,12 +233,14 @@ fn pause_around(
     let clock_held_start = clock_now();
     std::thread::sleep(hold);
     let held_end = fires.load(Ordering::Relaxed);
+    let across_from = Instant::now();
     let clock_held_end = clock_now();
     before_resume();
     page.resume();
     std::thread::sleep(window);
     let after = fires.load(Ordering::Relaxed);
     let clock_after = clock_now();
+    let real_across = across_from.elapsed();
     running.store(false, Ordering::Relaxed);
     Observed {
         held_start,
@@ -242,19 +248,36 @@ fn pause_around(
         clock_held_start,
         clock_held_end,
         clock_after,
+        real_across,
         after,
     }
 }
 
-/// The plain live build: the scheduler, the transport and the runtime all read the
-/// pausable run clock.
-#[test]
-fn a_paused_run_steps_no_node_and_resumes_without_skipping_or_bursting() {
-    let page = page("plain");
-    let clock: Arc<dyn Clock> = Arc::new(PausableClock::new(Arc::clone(&page)));
+impl Observed {
+    /// How far the clock under test moved from the end of the hold to the end of the
+    /// post-resume window.
+    fn clock_across(&self) -> u64 {
+        self.clock_after - self.clock_held_end
+    }
+
+    /// Whether the clock under test moved further than real time did. The bound is
+    /// measured rather than the nominal window, because a loaded host stretches the
+    /// window's sleep and the run clock rightly follows it.
+    fn clock_outran_real_time(&self) -> bool {
+        u128::from(self.clock_across()) > self.real_across.as_nanos()
+    }
+}
+
+/// Run the ticker live on `clock` through a 1 s hold and a nominal 400 ms window. The
+/// scheduler, the transport and the runtime all read `clock`.
+fn run_ticker_through_a_pause(
+    what: &str,
+    page: Arc<MappedPausePage>,
+    clock: Arc<dyn Clock>,
+) -> Observed {
     let fires = Arc::new(AtomicU64::new(0));
-    let mgr = manager("pause_rt_plain", Arc::clone(&clock));
-    let (config, factories) = ticker_graph("prtplain", Arc::clone(&fires));
+    let mgr = manager(&format!("pause_rt_{what}"), Arc::clone(&clock));
+    let (config, factories) = ticker_graph(&format!("prt{what}"), Arc::clone(&fires));
     let mut rt = GraphRuntime::build_live_free_run(
         config,
         factories,
@@ -286,6 +309,15 @@ fn a_paused_run_steps_no_node_and_resumes_without_skipping_or_bursting() {
         helper.join().expect("helper")
     });
     rt.shutdown();
+    observed
+}
+
+/// The plain live build on the pausable run clock.
+#[test]
+fn a_paused_run_steps_no_node_and_resumes_without_skipping_or_bursting() {
+    let page = page("plain");
+    let clock = Arc::new(PausableClock::new(Arc::clone(&page)));
+    let observed = run_ticker_through_a_pause("plain", page, clock);
 
     assert!(
         observed.held_start >= RAN_BEFORE_PAUSE,
@@ -308,7 +340,7 @@ fn a_paused_run_steps_no_node_and_resumes_without_skipping_or_bursting() {
     // the bound follows the run time that actually passed across it. A clock that kept
     // the hardware time would owe the ticker the whole 1 s it stood still (250 more),
     // and the clamp that bounds that burst still leaves it far above the slack here.
-    let run_time_across = observed.clock_after - observed.clock_held_end;
+    let run_time_across = observed.clock_across();
     let owed_fires = run_time_across / 4_000_000;
     assert!(
         resumed_fires <= owed_fires + 40,
@@ -316,9 +348,48 @@ fn a_paused_run_steps_no_node_and_resumes_without_skipping_or_bursting() {
          against {owed_fires} owed for the time that passed; {observed:?}"
     );
     assert!(
-        run_time_across < 700_000_000,
+        !observed.clock_outran_real_time(),
         "the run clock continues from the frozen value instead of jumping by the pause: it \
-         advanced {run_time_across} ns across a 400 ms window after a 1 s hold; {observed:?}"
+         advanced {run_time_across} ns while {} ns of real time passed after a 1 s hold; \
+         {observed:?}",
+        observed.real_across.as_nanos()
+    );
+}
+
+/// A broken run clock: it stands still while the run is paused, then jumps to the
+/// hardware time at the resume, so the hold is counted after all.
+struct HoldCountingClock {
+    page: Arc<MappedPausePage>,
+}
+
+impl Clock for HoldCountingClock {
+    fn now_ns(&self) -> u64 {
+        if self.page.is_paused() {
+            self.page.run_clock_ns()
+        } else {
+            real_ns()
+        }
+    }
+}
+
+/// The negative control for the bound above: the same run on a clock that counts the
+/// hold must break it.
+#[test]
+fn a_run_clock_that_counts_the_hold_outruns_real_time() {
+    let page = page("counts");
+    let clock = Arc::new(HoldCountingClock {
+        page: Arc::clone(&page),
+    });
+    let observed = run_ticker_through_a_pause("counts", page, clock);
+
+    assert_eq!(
+        observed.clock_held_end, observed.clock_held_start,
+        "the broken clock also stands still during the hold, so only the bound across the \
+         resume can catch it: {observed:?}"
+    );
+    assert!(
+        observed.clock_outran_real_time(),
+        "a clock that counts the 1 s hold must fail the real-time bound: {observed:?}"
     );
 }
 
