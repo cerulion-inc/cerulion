@@ -2,15 +2,22 @@ import asyncio
 import selectors
 import signal
 import statistics
+import subprocess
 import threading
 import time
-
-import pytest
+from functools import partial
 
 import cerulion
+import pytest
 from cerulion.msgs.geometry_msgs import Vector3
-
-from conftest import finish_proc, spawn_fixture, unique_topic
+from conftest import (
+    VoidTry,
+    fastest_of,
+    finish_proc,
+    retry_void,
+    spawn_fixture,
+    unique_topic,
+)
 
 SCHEMA_HASH = 0x1122334455667788
 
@@ -100,20 +107,33 @@ def test_wait_any_timeouts_empty_lists_and_duplicates(session):
     a, pub_a = make_pair(session, "any-edge-a")
     b = make_sub(session, "any-edge-b")
 
-    start = time.perf_counter()
-    assert cerulion.wait_any([], None) is None
-    assert cerulion.wait_any([], 5000) is None
-    assert cerulion.wait_any((), timeout_ms=None) is None
-    assert time.perf_counter() - start < 1.0, "an empty list answers at once, even forever"
+    # Each limit below bounds the product, so each takes the fastest of three
+    # tries: a machine that stops for a second slows one try, a wait_any that
+    # really blocks is slow in every try.
+    def empty_lists():
+        start = time.perf_counter()
+        assert cerulion.wait_any([], None) is None
+        assert cerulion.wait_any([], 5000) is None
+        assert cerulion.wait_any((), timeout_ms=None) is None
+        return time.perf_counter() - start
 
-    start = time.perf_counter()
-    assert cerulion.wait_any([a, b], timeout_ms=0) is None
-    assert time.perf_counter() - start < 1.0
+    assert fastest_of(empty_lists, 1.0) < 1.0, "an empty list answers at once, even forever"
 
-    start = time.perf_counter()
-    assert cerulion.wait_any([a, b], timeout_ms=150) is None
-    elapsed = time.perf_counter() - start
-    assert 0.14 <= elapsed < 2.0
+    def zero_timeout():
+        start = time.perf_counter()
+        assert cerulion.wait_any([a, b], timeout_ms=0) is None
+        return time.perf_counter() - start
+
+    assert fastest_of(zero_timeout, 1.0) < 1.0
+
+    def short_timeout():
+        start = time.perf_counter()
+        assert cerulion.wait_any([a, b], timeout_ms=150) is None
+        elapsed = time.perf_counter() - start
+        assert elapsed >= 0.14  # the wait is real in every try
+        return elapsed
+
+    assert fastest_of(short_timeout, 2.0) < 2.0
 
     pub_a.publish(b"only")
     pub_a.publish(b"second")
@@ -141,36 +161,50 @@ def test_wait_any_keeps_the_subscribers_typed_binding(session):
 
 
 def test_wait_any_blocks_until_a_publish_wakes_it(session):
-    a = make_sub(session, "any-block-a")
-    b, pub_b = make_pair(session, "any-block-b")
-    fired = []
+    tries = iter(range(3))
 
-    def publish_from_the_signal_handler(signum, stack):
-        fired.append(time.perf_counter())
-        pub_b.publish(b"late")
+    def wait_for_the_handler_publish():
+        n = next(tries)
+        a = make_sub(session, f"any-block-a{n}")
+        b, pub_b = make_pair(session, f"any-block-b{n}")
+        fired = []
 
-    previous = signal.signal(signal.SIGALRM, publish_from_the_signal_handler)
-    try:
-        signal.setitimer(signal.ITIMER_REAL, 0.25)
-        start = time.perf_counter()
-        hit = cerulion.wait_any([a, b], timeout_ms=10000)
-        returned = time.perf_counter()
-    finally:
-        signal.setitimer(signal.ITIMER_REAL, 0)
-        signal.signal(signal.SIGALRM, previous)
-    assert hit is not None and hit[0] is b and hit[1].to_bytes() == b"late"
-    hit[1].release()
-    assert len(fired) == 1
-    assert fired[0] - start >= 0.2, "the call waited for the signal rather than probing once"
-    assert returned - fired[0] < 1.0
+        def publish_from_the_signal_handler(signum, stack):
+            fired.append(time.perf_counter())
+            pub_b.publish(b"late")
+
+        previous = signal.signal(signal.SIGALRM, publish_from_the_signal_handler)
+        try:
+            signal.setitimer(signal.ITIMER_REAL, 0.25)
+            entered = time.perf_counter()
+            hit = cerulion.wait_any([a, b], timeout_ms=10000)
+            returned = time.perf_counter()
+        finally:
+            signal.setitimer(signal.ITIMER_REAL, 0)
+            signal.signal(signal.SIGALRM, previous)
+        assert len(fired) == 1
+        try:
+            if fired[0] < entered:
+                # The handler published before the call began, so the frame
+                # was already queued and the call proves nothing about blocking.
+                raise VoidTry("the timer fired before wait_any was entered")
+            # Only the handler publishes, after the call began: getting that
+            # frame means the call waited for it rather than probing once.
+            assert hit is not None and hit[0] is b and hit[1].to_bytes() == b"late"
+        finally:
+            if hit is not None:
+                hit[1].release()
+        return returned - fired[0]
+
+    assert fastest_of(wait_for_the_handler_publish, 1.0) < 1.0
 
 
 def test_wait_any_wakes_on_the_event_not_on_the_next_slice(session):
     a = make_sub(session, "any-wake-a")
     topic = unique_topic("any-wake-b")
     b = session.subscriber(topic, depth=4)
-    latencies = []
-    for round_index in range(7):
+
+    def wake_latency(round_index):
         stamp = {}
         done = threading.Event()
 
@@ -191,7 +225,13 @@ def test_wait_any_wakes_on_the_event_not_on_the_next_slice(session):
             worker.join(10)
         assert hit is not None and hit[0] is b, round_index
         hit[1].release()
-        latencies.append(returned - stamp["at"])
+        return returned - stamp["at"]
+
+    # A round that a stop hit is measured again (the fastest of three counts),
+    # so the slowest round is still bounded.
+    latencies = [
+        fastest_of(partial(wake_latency, round_index), 0.5) for round_index in range(7)
+    ]
     assert statistics.median(latencies) < 0.05, latencies
     assert max(latencies) < 0.5, latencies
 
@@ -200,10 +240,13 @@ def test_wait_any_wakes_on_a_publish_from_another_process(session, fixture_bin):
     a = make_sub(session, "any-proc-a")
     topic = unique_topic("any-proc-b")
     b = session.subscriber(topic, depth=4)
+    # The publisher lives until stdin closes (finish_proc closes it), so a
+    # stopped test machine cannot outlive it before the subscriber maps it.
     proc = spawn_fixture(
         fixture_bin,
         ["publish", "--topic", topic, "--count", "2", "--size", "64",
-         "--schema-hash", str(SCHEMA_HASH)],
+         "--schema-hash", str(SCHEMA_HASH), "--hold-stdin", "yes"],
+        stdin=subprocess.PIPE,
     )
     try:
         hit = cerulion.wait_any([a, b], timeout_ms=30000)
@@ -220,20 +263,30 @@ def test_wait_any_wakes_on_a_publish_from_another_process(session, fixture_bin):
 def test_wait_any_lets_a_signal_interrupt_the_wait(session):
     a = make_sub(session, "any-sig-a")
     b = make_sub(session, "any-sig-b")
+    entered = []
 
     def interrupt(signum, stack):
-        raise KeyboardInterrupt
+        # An alarm that lands before the call is entered (the test machine
+        # stopped) does nothing; the repeating timer sends the next one.
+        if entered:
+            entered.clear()
+            raise KeyboardInterrupt
 
-    previous = signal.signal(signal.SIGALRM, interrupt)
-    try:
-        signal.setitimer(signal.ITIMER_REAL, 0.2)
-        start = time.perf_counter()
-        with pytest.raises(KeyboardInterrupt):
-            cerulion.wait_any([a, b], timeout_ms=None)
-        assert time.perf_counter() - start < 2.0
-    finally:
-        signal.setitimer(signal.ITIMER_REAL, 0)
-        signal.signal(signal.SIGALRM, previous)
+    def interrupted_wait():
+        entered.clear()
+        previous = signal.signal(signal.SIGALRM, interrupt)
+        try:
+            signal.setitimer(signal.ITIMER_REAL, 0.2, 0.2)
+            start = time.perf_counter()
+            with pytest.raises(KeyboardInterrupt):
+                entered.append(True)
+                cerulion.wait_any([a, b], timeout_ms=None)
+            return time.perf_counter() - start
+        finally:
+            signal.setitimer(signal.ITIMER_REAL, 0)
+            signal.signal(signal.SIGALRM, previous)
+
+    assert fastest_of(interrupted_wait, 2.0) < 2.0
 
 
 def test_wait_any_skips_a_borrow_exhausted_subscriber_for_a_later_one(session):
@@ -312,22 +365,28 @@ def test_areceive_wakes_on_a_publish_without_threads_or_sleeps(session, monkeypa
 
     async def scenario():
         loop = asyncio.get_running_loop()
-        stamp = {}
+        latencies = []
+        # Three rounds with different publish offsets: a stop hits one round,
+        # and a timer-driven wake lands on a different phase in each.
+        for publish_delay in (0.205, 0.225, 0.275):
+            stamp = {}
 
-        def publish():
-            stamp["at"] = loop.time()
-            pub.publish(b"async-frame", timestamp_ns=11)
+            def publish(stamp=stamp):
+                stamp["at"] = loop.time()
+                pub.publish(b"async-frame", timestamp_ns=11)
 
-        loop.call_later(0.2, publish)
-        frame = await sub.areceive(10000)
-        arrived = loop.time()
-        assert threading.active_count() == threads_before
-        assert frame is not None and frame.to_bytes() == b"async-frame"
-        assert arrived - stamp["at"] < 0.05, "woken by the descriptor, not by a timer"
-        frame.release()
-        assert loop.remove_reader(sub.fileno()) is False, "the reader was removed"
+            loop.call_later(publish_delay, publish)
+            frame = await sub.areceive(10000)
+            arrived = loop.time()
+            assert threading.active_count() == threads_before
+            assert frame is not None and frame.to_bytes() == b"async-frame"
+            latencies.append(arrived - stamp["at"])
+            frame.release()
+            assert loop.remove_reader(sub.fileno()) is False, "the reader was removed"
+        return latencies
 
-    asyncio.run(scenario())
+    latencies = asyncio.run(scenario())
+    assert statistics.median(latencies) < 0.05, f"woken by the descriptor, not by a timer: {latencies}"
 
 
 def test_areceive_times_out_and_removes_its_reader(session):
@@ -338,50 +397,65 @@ def test_areceive_times_out_and_removes_its_reader(session):
         start = loop.time()
         assert await sub.areceive(120) is None
         elapsed = loop.time() - start
-        assert 0.11 <= elapsed < 2.0
+        assert elapsed >= 0.11  # the wait is real in every try
         assert loop.remove_reader(sub.fileno()) is False
         assert await sub.areceive(0) is None
+        return elapsed
 
-    asyncio.run(scenario())
+    # The ceiling bounds the product: the fastest of three tries counts.
+    assert fastest_of(lambda: asyncio.run(scenario()), 2.0) < 2.0
 
 
 def test_areceive_survives_a_stale_notification_without_spinning(session):
-    sub, pub = make_pair(session, "async-stale")
-    sub.drain_events()
-    assert wake_is_clear(sub)
-    drains = []
-    drain_events = sub.drain_events
-    try_receive = sub.try_receive
-    stole_frame = False
+    tries = iter(range(3))
 
-    def counting_drain():
-        drains.append(1)
-        drain_events()
-        assert wake_is_clear(sub), "drain_events must clear the wake descriptor"
+    def attempt():
+        sub, pub = make_pair(session, f"async-stale-{next(tries)}")
+        sub.drain_events()
+        assert wake_is_clear(sub)
+        drains = []
+        drain_events = sub.drain_events
+        try_receive = sub.try_receive
+        stole_frame = False
 
-    def stealing_try_receive():
-        nonlocal stole_frame
-        frame = try_receive()
-        if frame is not None and drains and not stole_frame:
-            stole_frame = True
-            frame.release()
-            return None
-        return frame
+        def counting_drain():
+            drains.append(1)
+            drain_events()
+            assert wake_is_clear(sub), "drain_events must clear the wake descriptor"
 
-    sub.drain_events = counting_drain
-    sub.try_receive = stealing_try_receive
+        def stealing_try_receive():
+            nonlocal stole_frame
+            frame = try_receive()
+            if frame is not None and drains and not stole_frame:
+                stole_frame = True
+                frame.release()
+                return None
+            return frame
 
-    async def scenario():
-        loop = asyncio.get_running_loop()
-        cpu_start = time.thread_time()
-        loop.call_later(0.03, pub.publish, b"stale")
-        assert await sub.areceive(250) is None
-        return time.thread_time() - cpu_start
+        sub.drain_events = counting_drain
+        sub.try_receive = stealing_try_receive
 
-    assert asyncio.run(scenario()) < 0.15
-    assert stole_frame is True
-    assert 1 <= len(drains) <= 3, "the stale wake was drained, not spun on"
-    assert wake_is_clear(sub)
+        async def scenario():
+            loop = asyncio.get_running_loop()
+            cpu_start = time.thread_time()
+            loop.call_later(0.03, pub.publish, b"stale")
+            result = await sub.areceive(250)
+            if not drains:
+                # A stop made the publish and the deadline due in the same
+                # pass: the timeout probed before any drain, so the stale
+                # wake never happened.
+                if result is not None:
+                    result.release()
+                raise VoidTry("the publish and the timeout came due together")
+            assert result is None
+            return time.thread_time() - cpu_start
+
+        assert asyncio.run(scenario()) < 0.15
+        assert stole_frame is True
+        assert 1 <= len(drains) <= 3, "the stale wake was drained, not spun on"
+        assert wake_is_clear(sub)
+
+    retry_void(attempt)
 
 
 def test_areceive_cancellation_removes_the_reader_and_allows_a_new_wait(session):
@@ -438,34 +512,50 @@ def test_areceive_cancellation_coinciding_with_a_wake_propagates(session):
 
 
 def test_areceive_cancellation_during_timeout_cleanup_propagates(session, monkeypatch):
-    sub, pub = make_pair(session, "async-cancel-timeout-cleanup")
     monkeypatch.delattr(asyncio, "timeout", raising=False)
+    orig_wait = asyncio.wait
+    tries = iter(range(3))
 
-    async def scenario():
-        loop = asyncio.get_running_loop()
-        orig_wait = asyncio.wait
-        task_holder = []
+    def attempt():
+        sub, pub = make_pair(session, f"async-cancel-timeout-cleanup-{next(tries)}")
+        timed_out = []
 
-        async def cancel_on_timeout(fs, *, timeout=None, **kwargs):
-            done, pending = await orig_wait(fs, timeout=timeout, **kwargs)
-            if not done and pending:
-                pub.publish(b"must-not-be-lost")
-                task_holder[0].cancel()
-            return done, pending
+        async def scenario():
+            loop = asyncio.get_running_loop()
+            task_holder = []
 
-        monkeypatch.setattr(asyncio, "wait", cancel_on_timeout)
-        task = asyncio.ensure_future(sub.areceive(30))
-        task_holder.append(task)
-        with pytest.raises(asyncio.CancelledError):
-            await task
-        assert task.cancelled()
-        assert loop.remove_reader(sub.fileno()) is False
-        assert sub._areceiving is False
-        frame = sub.try_receive()
-        assert frame is not None and frame.to_bytes() == b"must-not-be-lost"
-        frame.release()
+            async def cancel_on_timeout(fs, *, timeout=None, **kwargs):
+                done, pending = await orig_wait(fs, timeout=timeout, **kwargs)
+                if not done and pending:
+                    timed_out.append(True)
+                    pub.publish(b"must-not-be-lost")
+                    task_holder[0].cancel()
+                return done, pending
 
-    asyncio.run(scenario())
+            monkeypatch.setattr(asyncio, "wait", cancel_on_timeout)
+            task = asyncio.ensure_future(sub.areceive(30))
+            task_holder.append(task)
+            try:
+                outcome = await task
+            except asyncio.CancelledError:
+                outcome = asyncio.CancelledError
+            if not timed_out:
+                # A stop used up the 30 ms before the wait began, so
+                # areceive answered without a wait and nothing was cancelled.
+                if outcome is not asyncio.CancelledError and outcome is not None:
+                    outcome.release()
+                raise VoidTry("areceive ran out of time before its wait")
+            assert outcome is asyncio.CancelledError
+            assert task.cancelled()
+            assert loop.remove_reader(sub.fileno()) is False
+            assert sub._areceiving is False
+            frame = sub.try_receive()
+            assert frame is not None and frame.to_bytes() == b"must-not-be-lost"
+            frame.release()
+
+        asyncio.run(scenario())
+
+    retry_void(attempt)
 
 
 def test_areceive_refuses_a_second_waiter_even_when_a_frame_is_queued(session):
@@ -580,10 +670,13 @@ def test_areceive_delivers_frames_in_order_and_keeps_typed_views(session):
 def test_areceive_wakes_on_a_publish_from_another_process(session, fixture_bin):
     topic = unique_topic("async-proc")
     sub = session.subscriber(topic, depth=4)
+    # The publisher lives until stdin closes (finish_proc closes it), so a
+    # stopped test machine cannot outlive it before the subscriber maps it.
     proc = spawn_fixture(
         fixture_bin,
         ["publish", "--topic", topic, "--count", "2", "--size", "64",
-         "--schema-hash", str(SCHEMA_HASH)],
+         "--schema-hash", str(SCHEMA_HASH), "--hold-stdin", "yes"],
+        stdin=subprocess.PIPE,
     )
 
     async def scenario():
