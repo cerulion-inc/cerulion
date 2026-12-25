@@ -250,11 +250,12 @@ runs, and it does not resume when that lease lapses or is released. It is
 not stopped when the desk disconnects: the robot runs the request to its
 end and only then reads the closed connection. The actuator node's command
 timeout stays clear during a repeat only while consecutive frames arrive
-less than the timeout apart. Frames are spaced by one period, 1 / `rate_hz`,
-so a slow valid rate leaves longer gaps: `times` 2 at `rate_hz` 0.05 puts
-20 s between the two frames, and still passes the 90 s span check. A send
-that takes longer than its period delays every later frame. Do not use
-repeats on motion topics.
+less than the timeout apart. The intended spacing is one period,
+1 / `rate_hz`, so a slow valid rate leaves longer gaps: `times` 2 at
+`rate_hz` 0.05 puts 20 s between the two frames, and still passes the 90 s
+span check. The spacing is not guaranteed. The loop follows a fixed
+schedule, so a frame that a slow send made overdue goes out at once, and
+later frames can catch up. Do not use repeats on motion topics.
 
 The lease TTL is set by `ttl_ms` on `acquire-lease`: **30 s** when omitted
 (`DEFAULT_OPS_LEASE_TTL_MS`), from 100 ms to 5 minutes
