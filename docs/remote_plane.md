@@ -240,21 +240,25 @@ lease. With no live lease, a mutating call from any paired desk that passes
 the other checks goes through, and a caller with no lease can send again
 after another operator's lease lapses.
 
-**A repeated `topic-publish` keeps publishing on the robot.** With `times`
-and `rate_hz`, the robot publishes the message again and again. The
-request is refused if its subscriber wait plus its frames would take longer
-than 90 s. Slow sends can stretch a run past that span, and a publish still
-running 100 s after it started is stopped. A repeat that started while its
+**A repeated remote `topic-publish` is capped at 500 ms from first frame to last.** With `times`
+and `rate_hz`, the robot publishes the message again and again only when the
+first-to-last span `(times - 1) / rate_hz` is at most 500 ms. Exact 500 ms is
+allowed. The default `rate_hz` is 1.0, so `times` 2 without `rate_hz` is
+refused. `times` 6 at `rate_hz` 10 is exactly 500 ms and is allowed. `times` 2
+at `rate_hz` 0.05 would put 20 s between the two frames, and is refused.
+Requests over 500 ms are refused before anything is published. A request whose
+subscriber wait plus its frames would take longer than 90 s is still refused,
+and a publish still running 100 s after it started is stopped. A running remote
+publish stops if it runs more than 500 ms plus a 50 ms margin past its first
+send, or when the client's connection closes. A disconnect before or at the
+send gate sends zero frames, and a frame already in flight when the disconnect
+lands may complete. A repeat that started while its
 caller held no lease is not stopped when a lease lapses. It stops at its
 next frame, with `lease_held`, if another desk acquires the lease while it
-runs, and it does not resume when that lease lapses or is released. It is
-not stopped when the desk disconnects: the robot runs the request to its
-end and only then reads the closed connection. The actuator node's command
+runs, and it does not resume when that lease lapses or is released. The actuator node's command
 timeout stays clear during a repeat only while consecutive frames arrive
 less than the timeout apart. The intended spacing is one period,
-1 / `rate_hz`, so a slow valid rate leaves longer gaps: `times` 2 at
-`rate_hz` 0.05 puts 20 s between the two frames, and still passes the 90 s
-span check. The spacing is not guaranteed. The loop follows a fixed
+1 / `rate_hz`. The spacing is not guaranteed. The loop follows a fixed
 schedule, so a frame that a slow send made overdue goes out at once, and
 later frames can catch up. Do not use repeats on motion topics.
 
@@ -396,8 +400,11 @@ a wait of at least 5 s, only while this machine still serves. A
 drop **longer** than the lease TTL lapses the lease. The lapse frees the lease
 and sends no stop, so the robot keeps doing what its last command told it.
 An actuator node's command timeout helps only once commands stop arriving. A
-repeated `topic-publish` keeps sending commands on the robot, and a dropped
-desk connection does not stop it.
+repeated remote `topic-publish` is capped at 500 ms from first frame to last.
+When the robot sees the client's connection close, a disconnect before or at
+the send gate sends zero frames, and a frame already in flight when the
+disconnect lands may complete. A lost link does not stop frames the robot
+already accepted at once.
 
 ## It never bricks offline
 

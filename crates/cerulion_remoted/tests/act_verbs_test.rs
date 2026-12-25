@@ -878,7 +878,7 @@ fn an_estop_engaged_while_a_publish_meets_a_full_queue_completes_within_the_boun
         let (l, topic) = (l.clone(), topic.clone());
         move || {
             TopicPublishVerb::new(l).execute(&json!({"topic": topic,
-                "type": "std_msgs/String", "message": {"data": "x"}, "times": 500,
+                "type": "std_msgs/String", "message": {"data": "x"}, "times": 25,
                 "rate_hz": 50, "wait_subscribers_s": 5}))
         }
     });
@@ -898,7 +898,7 @@ fn an_estop_engaged_while_a_publish_meets_a_full_queue_completes_within_the_boun
     match full.bounded(&publish, "the publish").unwrap_err() {
         CerudError::Verb(m) => assert!(
             m.starts_with("unavailable: the robot's e-stop engaged after ")
-                && m.contains("of 500 frames; ")
+                && m.contains("of 25 frames; ")
                 && m.ends_with(" skipped because a subscriber's queue was full"),
             "{m}"
         ),
@@ -965,7 +965,7 @@ fn unleased_multi_frame_publish_and_waiting_service_call_stop_when_another_desk_
             TopicPublishVerb::new(l).execute_with_caller(
                 &desk_a,
                 &json!({"topic": topic, "type": "std_msgs/String", "message": {"data": "x"},
-                        "times": 200, "rate_hz": 50, "wait_subscribers_s": 5}),
+                        "times": 25, "rate_hz": 50, "wait_subscribers_s": 5}),
             )
         }
     });
