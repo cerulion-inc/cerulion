@@ -1053,7 +1053,7 @@ fn hz_reports_tick_on_silent_topic() {
     let ticks = out.matches("no messages received").count();
     assert!(
         ticks >= 2,
-        "hz must tick its 1s report on a silent topic (expected >= 2 in ~2.4s); \
+        "hz must tick its 1s report on a silent topic (expected >= 2 reports); \
          saw {ticks}:\n{out}"
     );
 }
