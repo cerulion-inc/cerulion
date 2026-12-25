@@ -2226,7 +2226,7 @@ impl WaitSetData {
                     if !self.guard_wake_warned.swap(true, Ordering::Relaxed) {
                         tracing::warn!(
                             error = %e,
-                            "guard-condition doorbell creation failed — triggers on this \
+                            "guard-condition doorbell creation failed - triggers on this \
                              guard will wake a blocked rmw_wait at its 20ms pump cap \
                              instead of immediately (check the process fd limit)"
                         );
