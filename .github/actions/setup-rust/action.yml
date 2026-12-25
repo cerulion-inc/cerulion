@@ -34,3 +34,16 @@ runs:
       with:
         path: ~/.cargo/git/db
         key: ${{ steps.git-deps.outputs.key }}
+    # actions/cache stores a path relative to the workspace. In a container job
+    # the workspace is elsewhere, so the clones land beside it and not in cargo's
+    # home. The copy gives them the job's user as owner, which git requires.
+    - if: steps.git-deps.outputs.key != ''
+      shell: bash
+      run: |
+        landed=$GITHUB_WORKSPACE/../../../.cargo/git/db
+        home=${CARGO_HOME:-$HOME/.cargo}/git/db
+        if [ -d "$landed" ] && ! [ "$landed" -ef "$home" ]; then
+          mkdir -p "$home"
+          cp -R "$landed/." "$home/"
+          echo "git dependency clones copied to $home"
+        fi
