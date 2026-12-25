@@ -233,8 +233,11 @@ reads=$(cat "$FAKE_CLOCK.reads" 2>/dev/null || printf 0)
 reads=$((reads + 1))
 printf '%s\n' "$reads" >"$FAKE_CLOCK.reads"
 if [ "$reads" -gt 200 ]; then
+    : >"$FAKE_CLOCK.spun"
     printf 'fake date: the budget never ran out\n' >&2
-    exit 99
+    clock=$(cat "$FAKE_CLOCK")
+    printf '%s\n' "$((clock + 1000000))"
+    exit 0
 fi
 cat "$FAKE_CLOCK"
 SHIM
@@ -422,7 +425,7 @@ new_case() {
 start_clock() {
     clock_file="$case_dir/clock"
     date +%s >"$clock_file"
-    rm -f "$clock_file.reads"
+    rm -f "$clock_file.reads" "$clock_file.spun"
 }
 
 # run_script [args...]: the script under test, in the case directory, over the
@@ -448,6 +451,8 @@ run_script() {
     )
     status=$?
     set -e
+    [ -z "$clock_file" ] || [ ! -e "$clock_file.spun" ] ||
+        fail "$case_name: fake clock exceeded 200 reads (spinning poll)"
 }
 
 expect_status() {

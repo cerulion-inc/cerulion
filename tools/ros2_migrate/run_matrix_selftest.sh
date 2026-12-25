@@ -1726,26 +1726,14 @@ esac
 # intact. (This arm exists because a bound that wraps the producer is the
 # easy mistake; nothing else in the suite would catch it, since
 # every other producer here returns instantly.)
-WS25_SLOW_BOUND=2
-# Retry only a refusal before the producer starts. A paused open can spend
-# the bound, but a producer that started and was killed must fail at once.
+WS25_SLOW_BOUND=8
+# Single try with an open bound above a 1-4 s host pause and a producer
+# slower than the bound, so any pre-producer failure fails immediately.
 # shellcheck disable=SC2016  # $1 expands in the child shell
 OUT25=$(timeout 40 env WS_GIT_OPEN_TIMEOUT=$WS25_SLOW_BOUND bash -c '
     . ./matrix_lib.sh
-    slow() { : > "$1" || return; sleep 5; echo SLOW_PRODUCER_FINISHED; }
-    for try in 1 2 3; do
-        out="$1/slow.$try.json"
-        if ws_capture_result "$out" slow "$out.started" 2>"$out.err"; then
-            cat "$out"
-            exit
-        else
-            rc=$?
-        fi
-        if [ "$rc" -ne 2 ] || [ -e "$out.started" ] || [ "$try" -eq 3 ]; then
-            cat "$out.err" >&2
-            exit "$rc"
-        fi
-    done' _ "$WS25" 2>&1) \
+    slow() { sleep 10; echo SLOW_PRODUCER_FINISHED; }
+    ws_capture_result "$1/slow.json" slow && cat "$1/slow.json"' _ "$WS25" 2>&1) \
     || fail "a producer slower than the ${WS25_SLOW_BOUND}s open bound was KILLED: $OUT25"
 [ "$OUT25" = SLOW_PRODUCER_FINISHED ] \
     || fail "the slow producer's bytes did not survive: $OUT25"

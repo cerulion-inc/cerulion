@@ -85,8 +85,13 @@ start_ros2() {
         if [ -z "$start_pgid" ]; then
             return 0
         fi
-        [ "$start_tries" -lt 600 ] ||
+        if [ "$start_tries" -ge 600 ]; then
+            kill -TERM "$started_pid" 2>/dev/null || true
+            sleep 0.1
+            kill -KILL "$started_pid" 2>/dev/null || true
+            wait "$started_pid" 2>/dev/null || true
             die "launcher $started_pid never became its own process group leader"
+        fi
         sleep 0.1
         start_tries=$((start_tries + 1))
     done
