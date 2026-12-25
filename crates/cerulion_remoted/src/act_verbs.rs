@@ -737,7 +737,11 @@ fn gate_interrupted(
 fn interrupted_send_stop(
     cancel: Option<&AtomicBool>,
     cutoff: Option<SendCutoff<'_>>,
+    watcher_already_stopped: bool,
 ) -> Option<Stop> {
+    if watcher_already_stopped {
+        return None;
+    }
     if cancel.is_some_and(|flag| flag.load(std::sync::atomic::Ordering::Acquire)) {
         Some(Stop::ConnectionClosed)
     } else if cutoff.is_some_and(SendCutoff::expired) {
@@ -1251,10 +1255,14 @@ impl TopicPublishVerb {
                             ) {
                                 Ok(gate) => gate,
                                 Err(LivenessProbeOutcome::Interrupted) => {
+                                    let watcher_already_stopped =
+                                        !running.load(std::sync::atomic::Ordering::Acquire);
                                     running.store(false, std::sync::atomic::Ordering::Relaxed);
-                                    if let Some(reason) =
-                                        interrupted_send_stop(cancel.map(Arc::as_ref), send_cutoff)
-                                    {
+                                    if let Some(reason) = interrupted_send_stop(
+                                        cancel.map(Arc::as_ref),
+                                        send_cutoff,
+                                        watcher_already_stopped,
+                                    ) {
                                         send_stop = Some(reason);
                                     }
                                     return;
@@ -1385,10 +1393,14 @@ impl TopicPublishVerb {
                             ) {
                                 Ok(gate) => gate,
                                 Err(LivenessProbeOutcome::Interrupted) => {
+                                    let watcher_already_stopped =
+                                        !running.load(std::sync::atomic::Ordering::Acquire);
                                     running.store(false, std::sync::atomic::Ordering::Relaxed);
-                                    if let Some(reason) =
-                                        interrupted_send_stop(cancel.map(Arc::as_ref), send_cutoff)
-                                    {
+                                    if let Some(reason) = interrupted_send_stop(
+                                        cancel.map(Arc::as_ref),
+                                        send_cutoff,
+                                        watcher_already_stopped,
+                                    ) {
                                         send_stop = Some(reason);
                                     }
                                     return;
@@ -4670,12 +4682,15 @@ mod tests {
         let cancel = AtomicBool::new(false);
 
         // Neither cancel nor cutoff tripped: returns None so watcher stop reason is preserved.
-        assert_eq!(interrupted_send_stop(Some(&cancel), Some(cutoff)), None);
+        assert_eq!(
+            interrupted_send_stop(Some(&cancel), Some(cutoff), false),
+            None
+        );
 
         // Live cancel set: ConnectionClosed.
         cancel.store(true, Ordering::Release);
         assert_eq!(
-            interrupted_send_stop(Some(&cancel), Some(cutoff)),
+            interrupted_send_stop(Some(&cancel), Some(cutoff), false),
             Some(Stop::ConnectionClosed)
         );
 
@@ -4683,14 +4698,29 @@ mod tests {
         cancel.store(false, Ordering::Release);
         test_clock.advance(slow_run_limit + Duration::from_millis(1));
         assert_eq!(
-            interrupted_send_stop(Some(&cancel), Some(cutoff)),
+            interrupted_send_stop(Some(&cancel), Some(cutoff), false),
             Some(Stop::SlowRun)
+        );
+
+        // The watcher already cleared running for a higher-priority stop
+        // (shutdown or deadline). Leave the reason unset so that watcher
+        // result is not replaced by SlowRun or ConnectionClosed.
+        assert_eq!(
+            interrupted_send_stop(Some(&cancel), Some(cutoff), true),
+            None,
+            "a watcher stop already recorded must keep its own reason"
+        );
+        cancel.store(false, Ordering::Release);
+        assert_eq!(
+            interrupted_send_stop(Some(&cancel), Some(cutoff), true),
+            None,
+            "an expired cutoff must not replace a watcher stop already recorded"
         );
 
         // Both cancel and cutoff tripped: ConnectionClosed takes precedence (matches watcher order).
         cancel.store(true, Ordering::Release);
         assert_eq!(
-            interrupted_send_stop(Some(&cancel), Some(cutoff)),
+            interrupted_send_stop(Some(&cancel), Some(cutoff), false),
             Some(Stop::ConnectionClosed)
         );
     }
