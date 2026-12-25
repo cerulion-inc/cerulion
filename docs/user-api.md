@@ -2922,6 +2922,9 @@ lowered the log level below error, set `RUST_LOG=rmw_cerulion=error`. Only if
 that line says safe overflow is disabled, set
 `defaults.publish-subscribe.enable-safe-overflow = true` in the topic
 creator's `iceoryx2.toml` and recreate the topic.
+Other subscription failures, such as a bad topic name, invalid arguments, or a
+refused scope or buffer backend, can show the same Jazzy message; the
+`rmw_cerulion` stderr line, when present, names the real cause.
 
 A depth of zero and history policies other than `KEEP_LAST` use the transport
 default of 16. This also bounds `KEEP_ALL`. If the queue depth differs from
