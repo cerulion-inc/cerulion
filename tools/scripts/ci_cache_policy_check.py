@@ -614,7 +614,8 @@ STEP_OUTPUT_GUARD_RE = re.compile(
 # conjunct like the others, so it only ever narrows the gate.
 SELECTION_CODE_CLAUSE = "needs.changes.outputs.code == 'true'"
 TOOL_CACHE_PATH_RE = re.compile(r"^(?:~/\.cargo/bin/[A-Za-z0-9_.\-]+|"
-                                r"~/\.cache/cerulion-tool-tarballs)$")
+                                r"~/\.cache/cerulion-tool-tarballs|"
+                                r"~/\.cargo/git/db)$")
 EVENT_NE_PULL_REQUEST = "github.event_name != 'pull_request'"
 EVENT_EQ_RE = re.compile(r"^github\.event_name == '([A-Za-z0-9_]+)'$")
 SCOPE_SUFFIX = "-${{ github.ref == 'refs/heads/main' && 'main' || 'pr' }}"
@@ -1229,11 +1230,13 @@ def _check_tool_cache(add, steps, index, step, key):
     A key with no `hashFiles(...)` has no lockfile generation, so
     `ci_cache_prune.sh` refuses it and there is nothing for the namespace policy
     to name -- gating it into a namespace the default never lists means the tool
-    is never cached and gets reinstalled on every run. Two shapes are allowed to
+    is never cached and gets reinstalled on every run. Three shapes are allowed to
     be keyed that way: a TOOL binary under `~/.cargo/bin/`, a few MB, whose key
-    names the pinned version; and `~/.cache/cerulion-tool-tarballs`, the pinned
+    names the pinned version; `~/.cache/cerulion-tool-tarballs`, the pinned
     release tarballs `tools/scripts/tool_tarball_cache.sh` fills, whose key that
-    script derives from the pins. Each keeps the cache-hit test (do not
+    script derives from the pins; and `~/.cargo/git/db`, the clones
+    `tools/scripts/git_dep_cache.sh` fills, whose key that script derives from
+    the pinned revisions. Each keeps the cache-hit test (do not
     re-upload what was restored) and the merge-queue test (nothing could restore
     it), and carries no namespace gate and no prune step. Any other
     lockhash-free key is a violation: a per-commit key inside a namespace the
@@ -1247,7 +1250,7 @@ def _check_tool_cache(add, steps, index, step, key):
             "TOOL_CACHE",
             "save step %r has a key with no hashFiles(...) lockfile hash (%r), so no prune can "
             "reclaim its generations; only a tool cache (one `with.path` under "
-            "`~/.cargo/bin/`, or `~/.cache/cerulion-tool-tarballs`) may be keyed that way, "
+            "`~/.cargo/bin/`, `~/.cache/cerulion-tool-tarballs` or `~/.cargo/git/db`) may be keyed that way, "
             "and this one caches %r"
             % (label, key, step.path),
         )
@@ -1886,6 +1889,30 @@ jobs:
         with:
           path: ~/.cache/cerulion-tool-tarballs
           key: ${{ steps.tool-tarballs-key.outputs.key }}
+
+  git-deps:
+    runs-on: ubuntu-latest
+    steps:
+      - name: Git dependency cache key
+        id: git-deps-key
+        run: ./tools/scripts/git_dep_cache.sh key >> "$GITHUB_OUTPUT"
+      - name: Cache the git dependencies (restore)
+        id: cache-restore-git-deps
+        uses: actions/cache/restore@v4
+        with:
+          path: ~/.cargo/git/db
+          key: ${{ steps.git-deps-key.outputs.key }}
+      - name: Clone the git dependencies
+        if: steps.cache-restore-git-deps.outputs.cache-hit != 'true'
+        run: ./tools/scripts/git_dep_cache.sh fill
+      - name: Cache the git dependencies (save)
+        if: >-
+          steps.cache-restore-git-deps.outputs.cache-hit != 'true'
+          && github.event_name != 'merge_group'
+        uses: actions/cache/save@v4
+        with:
+          path: ~/.cargo/git/db
+          key: ${{ steps.git-deps-key.outputs.key }}
 """.replace("<MAIN>", MAIN_ONLY_CLAUSE).replace(
     "<COLLECT_TARGET>\n",
     "".join("          " + line + "\n" for line in (TIMINGS_COLLECT_RUN % "target").splitlines()),
@@ -2375,6 +2402,17 @@ def _mutants():
              "          path: ~/.cache\n"),
         {"TOOL_CACHE"},
     ))
+    # TOOL_CACHE: the clones' key over all of ~/.cargo/git, whose checkouts
+    # nothing prunes.
+    out.append((
+        "TOOL_CACHE a lockhash-free key over all of ~/.cargo/git",
+        _mut(clean,
+             "        uses: actions/cache/save@v4\n        with:\n"
+             "          path: ~/.cargo/git/db\n",
+             "        uses: actions/cache/save@v4\n        with:\n"
+             "          path: ~/.cargo/git\n"),
+        {"TOOL_CACHE"},
+    ))
     # TOOL_CACHE: the tarball cache's save without its merge-queue test.
     out.append((
         "TOOL_CACHE the tarball cache saved from the merge queue",
@@ -2440,7 +2478,7 @@ def _mutants():
     out.append((
         "parse error: a YAML anchor",
         _mut(clean, "    runs-on: ubuntu-latest\n", "    runs-on: &ru ubuntu-latest\n",
-             total=8, occurrence=1),
+             total=9, occurrence=1),
         None,
     ))
     # TIMINGS_REPORTS: the reports must leave the target directory before any
@@ -2562,8 +2600,8 @@ def self_test():
         fails.append("clean workflow reported %d violation(s): %s" % (len(problems), problems))
     # Guard against a fixture or reader that silently stopped seeing the steps:
     # every rule below would pass vacuously on an empty step list.
-    if stats != {"saves": 8, "prunes": 6, "policy": 1}:
-        fails.append("clean workflow parsed to %r, expected 8 saves and 6 prunes" % (stats,))
+    if stats != {"saves": 9, "prunes": 6, "policy": 1}:
+        fails.append("clean workflow parsed to %r, expected 9 saves and 6 prunes" % (stats,))
 
     cases += 1
     problems, stats = check_text("mem.yml", RESTORE_ONLY_WORKFLOW)

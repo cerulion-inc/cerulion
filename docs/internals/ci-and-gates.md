@@ -769,7 +769,8 @@ surfaces, revert-on-red), and the coverage walk drops any job behind a job-level
 from its PR-blocking view, so none of the five can credit pull-request coverage it does not
 provide. `tool-tarballs` runs on push and `workflow_dispatch` only as well, by an `if:` that
 lists those two events; it fills and saves the pinned tool tarball cache (below) and runs no
-test.
+test. `git-deps` carries the same `if:`; it saves cargo's git dependency clones (below) and
+runs no test either.
 
 The MSRV check (`msrv`) runs on every pull request and every push to `main`, and carries
 `if: github.event_name != 'merge_group'` alone: a compiler-floor break found after the merge
@@ -1206,7 +1207,7 @@ own key and saves it when the policy names its namespace.
 
 Two exemptions, both narrow. The TOOL caches carry no lockfile generation for the prune to
 work from, so they carry no namespace gate and no prune step, only the cache-hit test and the
-merge-queue test. There are two. The machete binary cache (`~/.cargo/bin/cargo-machete`, keyed
+merge-queue test. There are three. The machete binary cache (`~/.cargo/bin/cargo-machete`, keyed
 on the pinned version) is a few MB; gating it into a namespace the default never names meant the
 binary was never cached and `cargo install cargo-machete` ran on every push. The pinned tool
 tarball cache (`~/.cache/cerulion-tool-tarballs`, about 33 MB) holds the nextest tarballs for
@@ -1217,6 +1218,16 @@ lists its `fill` fetches, so a moved pin is a new key. Only the `tool-tarballs` 
 `CERULION_TOOL_TARBALLS` at it; `install_nextest.sh` and `install_cargo_deny.sh` use a cached
 tarball only after the pinned checksum test a download faces, and a cached file that fails it
 is an `::error::` annotation, is deleted and is downloaded again.
+The git dependency cache (`~/.cargo/git/db`, about 30 MB) holds the bare clones cargo keeps of
+iceoryx2, re_grpc_server and RustDDS, under the key `tools/scripts/git_dep_cache.sh key` derives
+from the git sources of `Cargo.lock` and `examples/go2/Cargo.lock`, so a moved revision is a new
+key. Only the `git-deps` job saves it, and `./.github/actions/setup-rust` restores it, so every
+job that calls that action has it. Cargo asks the remote only for a revision its clone lacks: a
+job with the clones reaches the build with no request to github.com, and a runner that cannot
+reach github.com does not fail there. On a miss (a pull request that moves a revision) cargo
+clones as before. The MSRV and Python client jobs install Rust without that action and do not
+restore it. `tools/scripts/test_git_dep_cache.sh` runs as a step of `lint-gates`; it also holds
+that the two lockfiles name every git source of every tracked lockfile.
 `release.yml` restores and never saves: a tag run's entry is restorable by no other ref, so
 saving one would only add to the store.
 
@@ -1316,7 +1327,8 @@ have to be pinned before any CI test step is gated on the selection.
 Jobs that use stable Rust call `./.github/actions/setup-rust` after checkout.
 The action reads `tools/ci/rust_stable.txt`, which also supplies the compiler
 version for the emulated Foxy installer and the host side of the compiler skew
-check. Edit the file to change the version. The MSRV, release-compatibility and
+check. Edit the file to change the version. The action also restores the git
+dependency cache ("The cache save policy" above). The MSRV, release-compatibility and
 nightly lanes keep their separate compiler selections.
 
 ## The per-binary test router

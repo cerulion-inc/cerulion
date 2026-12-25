@@ -1,0 +1,64 @@
+#!/usr/bin/env bash
+# git_dep_cache.sh: the actions/cache archive of cargo's git dependencies.
+#
+#   tools/scripts/git_dep_cache.sh key
+#   tools/scripts/git_dep_cache.sh fill
+#
+# The archive is `~/.cargo/git/db`, the bare clones cargo keeps of the
+# dependencies it takes from a git repository. Cargo asks the remote only for a
+# revision its clone lacks, so a job that restores the archive reaches the
+# build with no request to github.com. Without it every job with no cargo cache
+# of its own clones them, and fails when its runner cannot reach github.com.
+#
+# `key` prints `key=cargo-git-db-<digest>`, the line form `$GITHUB_OUTPUT`
+# reads. The digest is the SHA-256, cut to 16 hex digits, of the git sources
+# (repository and revision) of LOCKS, so a moved revision is a new key and a
+# lockfile change that moves none keeps it.
+#
+# `fill` lets cargo clone them: `cargo update --locked --workspace` reads every
+# git dependency's manifest, compiles nothing and changes no lockfile.
+#
+# LOCKS are the lockfiles that between them name every git source of the
+# repository's lockfiles; test_git_dep_cache.sh holds that.
+set -euo pipefail
+
+LOCKS=(Cargo.lock examples/go2/Cargo.lock)
+
+root=$(CDPATH='' cd -- "$(dirname -- "$0")/../.." && pwd)
+
+die() {
+    printf 'git_dep_cache: %s\n' "$1" >&2
+    exit 1
+}
+
+sha256_text() {
+    if command -v sha256sum >/dev/null 2>&1; then
+        sha256sum | cut -d' ' -f1
+    else
+        shasum -a 256 | cut -d' ' -f1
+    fi
+}
+
+cmd_key() {
+    local lock sources digest
+    for lock in "${LOCKS[@]}"; do
+        [ -r "$root/$lock" ] || die "cannot read $lock"
+    done
+    sources=$(cd "$root" && sed -n 's/^source = "\(git+[^"]*\)"$/\1/p' "${LOCKS[@]}" | LC_ALL=C sort -u)
+    [ -n "$sources" ] || die "no git source in ${LOCKS[*]}"
+    digest=$(printf '%s\n' "$sources" | sha256_text)
+    printf 'key=cargo-git-db-%s\n' "${digest:0:16}"
+}
+
+cmd_fill() {
+    local lock
+    for lock in "${LOCKS[@]}"; do
+        (cd "$root/$(dirname "$lock")" && cargo update --locked --workspace)
+    done
+}
+
+case "${1-}:$#" in
+    key:1)  cmd_key ;;
+    fill:1) cmd_fill ;;
+    *)      die "usage: git_dep_cache.sh key|fill" ;;
+esac
