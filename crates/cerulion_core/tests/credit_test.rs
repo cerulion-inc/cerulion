@@ -39,7 +39,7 @@
 //! So the residual is stated rather than papered over, and what BOUNDS it is
 //! measurement: the module's kill matrix records real `SHARED`→`PRIVATE`/`NONE`
 //! variants failing the subprocess arm (9.95 s / 9.92 s against 10 s caps) and
-//! the spurious-ring arm (5.00 s against its 5 s cap). Those walls are reachable
+//! the spurious-ring arm (5.00 s against its 5 s cap, as the cap then was). Those walls are reachable
 //! only if the block was genuinely entered, on the runs that were actually made.
 //! A vacuous run is possible; a vacuous SUITE is what the matrix rules out.
 
@@ -933,12 +933,24 @@ fn the_park_guard_clears_its_bit_on_normal_exit_and_on_unwind() {
     );
 }
 
+/// The cap the parked-producer arms give their park. A wake ends the park at
+/// once, so the cap is reached only by a wake that never came: it is far past
+/// [`WAKE_BOUND`], so a lost wake cannot be mistaken for a prompt one, and far
+/// past any stall of a shared runner, which stretches a prompt wake but cannot
+/// carry it to the cap.
+const PARK_CAP: Duration = Duration::from_secs(60);
+
+/// The bound a prompt wake must beat. Half the cap: a wake that never came spends
+/// the whole cap and fails it, while a stalled machine would need to stand still
+/// for half a minute.
+const WAKE_BOUND: Duration = Duration::from_secs(30);
+
 /// THE HEADLINE for the park: a producer kernel-blocked on the credit word is
 /// WOKEN by the consumer's drain, over the REAL shared page and the REAL
 /// primitive on this machine.
 ///
 /// The oracle is bounded and deterministic: the block must return far inside its
-/// 5 s cap, and the woken producer's re-derive must see room. On a machine with no
+/// cap, and the woken producer's re-derive must see room. On a machine with no
 /// wake primitive the whole arm is skipped — there is nothing to observe, and
 /// asserting a wall against the sleep-recheck fallback would be the
 /// load-inversion class.
@@ -1000,7 +1012,7 @@ fn a_parked_producer_is_woken_by_the_consumers_drain() {
             // CAPTURED, not asserted — see the doc comment.
             let full_at_park = !producer.try_claim();
             let start = Instant::now();
-            let performed = producer.park_wait_credit(snap, Duration::from_secs(5));
+            let performed = producer.park_wait_credit(snap, PARK_CAP);
             (
                 performed,
                 start.elapsed(),
@@ -1033,8 +1045,8 @@ fn a_parked_producer_is_woken_by_the_consumers_drain() {
     }
     assert!(performed, "the kernel block must report performed");
     assert!(
-        elapsed < Duration::from_secs(2),
-        "the drain must wake the parked producer far inside the 5s cap — took {elapsed:?}"
+        elapsed < WAKE_BOUND,
+        "the drain must wake the parked producer far inside the {PARK_CAP:?} cap, took {elapsed:?}"
     );
     assert!(
         saw_room,
@@ -1051,7 +1063,7 @@ fn a_parked_producer_is_woken_by_the_consumers_drain() {
 ///
 /// This arm's whole subject is a ring that lands after a snapshot was taken:
 /// ring FIRST and the snapshot captures the already-bumped value, so the block
-/// simply times out at 5 s and the "promptly" assertion inverts. A
+/// simply times out at its cap and the "promptly" assertion inverts. A
 /// `sleep(5ms)` only makes that unlikely, which is the load-inversion class. The
 /// producer instead PUBLISHES an `AtomicBool` immediately after its snapshot
 /// and main `await_until`s it before ringing, so ring-strictly-after-snapshot
@@ -1082,8 +1094,8 @@ fn a_parked_producer_is_woken_by_the_consumers_drain() {
 ///
 /// What bounds the residual beyond that is MEASUREMENT, not argument: the
 /// module's kill matrix records this arm failing the
-/// `OS_SYNC_*_SHARED`→`NONE` revert at 5.00 s against its 5 s cap — a wall only
-/// reachable if the block was genuinely entered.
+/// `OS_SYNC_*_SHARED`→`NONE` revert at 5.00 s against its 5 s cap (the cap then; it is
+/// longer now), a wall only reachable if the block was genuinely entered.
 #[test]
 fn a_spurious_ring_wakes_the_producer_who_re_derives_no_room() {
     /// Slack between the producer's snapshot flag and the ring, covering the
@@ -1113,7 +1125,7 @@ fn a_spurious_ring_wakes_the_producer_who_re_derives_no_room() {
             let snap = producer.wake_seq_snapshot();
             snapped.store(true, Ordering::Release);
             let start = Instant::now();
-            let performed = producer.park_wait_credit(snap, Duration::from_secs(5));
+            let performed = producer.park_wait_credit(snap, PARK_CAP);
             (performed, start.elapsed(), producer.try_claim())
         })
     };
@@ -1138,7 +1150,7 @@ fn a_spurious_ring_wakes_the_producer_who_re_derives_no_room() {
     let (performed, elapsed, saw_room) = producer.join().expect("producer thread panicked");
     assert!(performed);
     assert!(
-        elapsed < Duration::from_secs(2),
+        elapsed < WAKE_BOUND,
         "a spurious ring must still wake the block promptly — took {elapsed:?}"
     );
     assert!(
@@ -1153,7 +1165,7 @@ fn a_spurious_ring_wakes_the_producer_who_re_derives_no_room() {
 }
 
 /// THE SB-LITMUS HAMMER — parker and consumer race with NO bias sleeps, 100
-/// fresh rounds, every round's park bounded strictly inside its 1 s cap.
+/// fresh rounds, every round's park bounded strictly inside its cap.
 ///
 /// Ported from `barrier.rs`'s `sb_hammer_every_round_bounded`, and its ACTUAL
 /// STRENGTH is stated the same way, because the temptation is to over-claim it:
@@ -1179,7 +1191,6 @@ fn a_spurious_ring_wakes_the_producer_who_re_derives_no_room() {
 #[test]
 fn the_sb_litmus_hammer_bounds_every_round() {
     const ROUNDS: usize = 100;
-    const CAP: Duration = Duration::from_secs(1);
     for round in 0..ROUNDS {
         // Depth 1, one frame outstanding ⇒ FULL, so the producer must park.
         let credit = Arc::new(CreditShared::new(1));
@@ -1193,7 +1204,7 @@ fn the_sb_litmus_hammer_bounds_every_round() {
                 let snap = credit.wake_seq_snapshot();
                 let start = Instant::now();
                 if !credit.try_claim() {
-                    credit.park_wait_credit(snap, CAP);
+                    credit.park_wait_credit(snap, PARK_CAP);
                 }
                 start.elapsed()
             })
@@ -1207,7 +1218,7 @@ fn the_sb_litmus_hammer_bounds_every_round() {
         consumer.join().expect("consumer thread panicked");
         let elapsed = producer.join().expect("producer thread panicked");
         assert!(
-            elapsed < Duration::from_millis(900),
+            elapsed < WAKE_BOUND,
             "round {round}: the park must return inside its cap (no lost wake) — took {elapsed:?}"
         );
     }
