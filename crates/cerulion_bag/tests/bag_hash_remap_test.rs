@@ -1512,3 +1512,39 @@ fn a_stream_inside_the_legacy_publish_window_logs_like_a_stream_before_the_walk(
         "stream miss recorded after the locked re-read, then the walk publishes"
     );
 }
+
+/// A leading recorded-hash frame followed by 65 misses overflows the note
+/// buffer, so the build replays its checks. That replay must not leave its
+/// own leading hit queued for a later message stream. The later stream sees
+/// the leading hit, which closes the build's open regime, and then repeats
+/// the misses as one failure run.
+#[test]
+fn a_leading_hit_overflow_build_does_not_reset_warnings_in_a_later_stream() {
+    let mut frames = vec![frame(POSE, 1)];
+    for i in 0..65u8 {
+        frames.push(frame(STRAY_A, i));
+    }
+    let r = BagReader::from_bytes(bag(&[kept_spec(frames)]));
+    r.install_hash_remap(table()).unwrap();
+    let topic = "/pose_fixed";
+    let events = hash_check_events(captured_events(|| {
+        assert_eq!(walked(&r).len(), 66);
+        assert_eq!(streamed(&r).len(), 66);
+    }));
+    let mut want = vec![loud_line(topic, STRAY_A, POSE)];
+    for suppressed in 1..64 {
+        want.push(suppressed_line(topic, STRAY_A, POSE, suppressed));
+        if suppressed == 8 {
+            want.push(decade_line(topic, STRAY_A, POSE, 10, suppressed));
+        }
+    }
+    want.push(recovery_line(topic, 63));
+    want.push(loud_line(topic, STRAY_A, POSE));
+    for suppressed in 1..64 {
+        want.push(suppressed_line(topic, STRAY_A, POSE, suppressed));
+        if suppressed == 33 {
+            want.push(decade_line(topic, STRAY_A, POSE, 100, suppressed));
+        }
+    }
+    assert_eq!(events, visible(want), "overflow build, then a later stream");
+}

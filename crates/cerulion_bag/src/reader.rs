@@ -1561,6 +1561,11 @@ impl BagReader {
             drop(latches);
             self.publish_legacy_build_checks(&built)?;
             self.legacy_checks_pending.store(false, Ordering::Release);
+            let mut latches = self
+                .hash_remap_latches
+                .lock()
+                .unwrap_or_else(std::sync::PoisonError::into_inner);
+            self.apply_deferred_hits_locked(&mut latches);
         } else {
             for note in notes.entries {
                 match note {
@@ -1618,7 +1623,7 @@ impl BagReader {
                 }
                 if let Some(&(recorded, _)) = built.remaps.get(&channel_id) {
                     match check_recorded_hash(src, recorded) {
-                        Ok(()) => self.note_hash_remap_hit(walk.topic(channel_id)),
+                        Ok(()) => self.note_replayed_hash_remap_hit(walk.topic(channel_id)),
                         Err(miss) => self.note_hash_remap_miss(walk.topic(channel_id), &miss),
                     }
                 }
@@ -1631,7 +1636,7 @@ impl BagReader {
                     continue;
                 };
                 match check_recorded_hash(self.frame(&span), hash) {
-                    Ok(()) => self.note_hash_remap_hit(walk.topic(channel_id)),
+                    Ok(()) => self.note_replayed_hash_remap_hit(walk.topic(channel_id)),
                     Err(miss) => self.note_hash_remap_miss(walk.topic(channel_id), &miss),
                 }
             }
@@ -1733,6 +1738,20 @@ impl BagReader {
         }
     }
 
+    /// A hit replayed by the legacy build itself. It is applied in file order
+    /// and is never queued in legacy_deferred_hits, which is only for a
+    /// message stream's leading hit while that build has not published.
+    fn note_replayed_hash_remap_hit(&self, topic: &str) {
+        if self.hash_remap_misses.load(Ordering::Relaxed) == 0 {
+            return;
+        }
+        let mut latches = self
+            .hash_remap_latches
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner);
+        self.note_hash_remap_hit_locked(&mut latches, topic);
+    }
+
     /// A frame of a remapped channel was rewritten: close the topic's regime,
     /// and say so once when it had hidden repeats. Costs one atomic load until
     /// a miss has happened.
@@ -1762,20 +1781,16 @@ impl BagReader {
         if self.legacy_checks_pending.load(Ordering::Acquire) {
             return;
         }
-        let topics: Vec<String> = {
-            let hits = self
+        let topics = {
+            let mut hits = self
                 .legacy_deferred_hits
                 .lock()
                 .unwrap_or_else(std::sync::PoisonError::into_inner);
             if hits.is_empty() {
                 return;
             }
-            hits.iter().cloned().collect()
+            std::mem::take(&mut *hits)
         };
-        self.legacy_deferred_hits
-            .lock()
-            .unwrap_or_else(std::sync::PoisonError::into_inner)
-            .clear();
         for topic in topics {
             self.note_hash_remap_hit_locked(latches, &topic);
         }
