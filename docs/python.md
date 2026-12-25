@@ -656,6 +656,9 @@ writer finalizes on a normal exit (raising any finalize error) and abandons on
 an exception. Dropping an open writer without `finalize()` or `abandon()` runs
 a best-effort finalize and emits a `ResourceWarning` (or `RuntimeWarning` if
 finalizing fails).
+A writer still held by a daemon thread when the interpreter exits is never
+dropped, so the bag stays unfinalized; use a `with` block or call `finalize()`
+explicitly.
 
 ```python
 import pathlib
