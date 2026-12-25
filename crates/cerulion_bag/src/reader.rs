@@ -2318,52 +2318,151 @@ impl BagReader {
         Ok(out)
     }
 
-    /// The bag's OWN schema provenance — the custom-type text + the
-    /// `schema_hash` → name bindings its recorder resolved, from the
-    /// [`SCHEMA_DOCS_ATTACHMENT`](crate::SCHEMA_DOCS_ATTACHMENT) attachment.
+    /// Scan top-level Attachment records named `name_filter` directly from an
+    /// unfinalized data section (e.g. after `SIGKILL`), stopping cleanly at
+    /// `DATA_END`, EOF, or any torn trailing record. Chunk payloads are skipped
+    /// in O(1) via their framing lengths.
+    fn scan_unfinalized_attachments(&self, name_filter: &str) -> Vec<BagAttachment> {
+        let bytes = self.bytes();
+        if !bytes.starts_with(&crate::record::MAGIC) {
+            return Vec::new();
+        }
+        let mut out = Vec::new();
+        let mut pos = crate::record::MAGIC.len();
+        while pos + 9 <= bytes.len() {
+            let opcode = bytes[pos];
+            let len = u64::from_le_bytes(bytes[pos + 1..pos + 9].try_into().unwrap()) as usize;
+            let body_start = pos + 9;
+            let Some(body_end) = body_start.checked_add(len) else {
+                break;
+            };
+            if body_end > bytes.len() {
+                break;
+            }
+            pos = body_end;
+            if opcode == crate::record::op::DATA_END {
+                break;
+            }
+            if opcode != crate::record::op::ATTACHMENT {
+                continue;
+            }
+            let body = &bytes[body_start..body_end];
+            let Ok(mcap::records::Record::Attachment { header, data, crc }) =
+                mcap::parse_record(opcode, body)
+            else {
+                continue;
+            };
+            if header.name != name_filter {
+                continue;
+            }
+            if crc != 0 && body.len() >= 4 {
+                let actual = crc32fast::hash(&body[..body.len() - 4]);
+                if actual != crc {
+                    tracing::warn!(
+                        attachment = name_filter,
+                        expected_crc = crc,
+                        actual_crc = actual,
+                        "bag: skipping an attachment copy with a CRC32 mismatch in an \
+                         unfinalized bag"
+                    );
+                    continue;
+                }
+            }
+            out.push(BagAttachment {
+                name: header.name,
+                media_type: header.media_type,
+                log_time: header.log_time,
+                create_time: header.create_time,
+                data: data.into_owned(),
+            });
+        }
+        out
+    }
+
+    /// The bag's OWN schema provenance: the custom-type text plus the
+    /// `schema_hash` -> name bindings its recorder resolved, merged across
+    /// every [`SCHEMA_DOCS_ATTACHMENT`](crate::SCHEMA_DOCS_ATTACHMENT)
+    /// attachment copy in file order (later copies extend earlier ones and win
+    /// on key collision).
+    ///
+    /// A recorder writes an initial catalog at bag creation for types already
+    /// known then, and may append a fuller copy later if a quiet topic resolves
+    /// a new type mid-recording. Reading every copy ensures both early and late
+    /// definitions survive, including on an unfinalized (`SIGKILL`) bag where
+    /// the summary index is absent and attachments are scanned directly from
+    /// the data section.
     ///
     /// WARN-NEVER-REFUSE, following the `__cerulion/recorder.json` precedent:
-    /// every failure mode answers `None`, because schema provenance
-    /// is ADDITIVE — a bag whose frames are perfectly playable must not become
-    /// unplayable because its schema attachment is unreadable. That is why this
-    /// returns a bare `Option` and not a `BagResult`: there is no error a caller
-    /// could act on differently, so there is no `Err` to hand them (unlike the
-    /// neighbouring [`attachment`](Self::attachment), which genuinely does return
-    /// a `Result`).
+    /// every failure mode degrades gracefully rather than refusing the bag,
+    /// because schema provenance is ADDITIVE.
     ///
-    /// - ABSENT ⇒ `None`, silent. Every bag recorded before the attachment
-    ///   existed, and every bag whose topics are all built-in types, is in this
-    ///   state by construction.
-    /// - MALFORMED / a FUTURE catalog version ⇒ `None` + a loud `warn!` naming
-    ///   the reason, so the operator learns why the types did not resolve
-    ///   instead of watching an empty scene.
-    /// - The attachment index itself unreadable ⇒ `None` + a `debug!` (a
-    ///   non-finalized bag has no summary; the caller's own finalization gate is
-    ///   the loud one).
+    /// - ABSENT => `None`, silent.
+    /// - MALFORMED / FUTURE catalog version on one copy => `warn!` and skip
+    ///   that copy so it never loses definitions held by a valid copy.
+    /// - Returns `None` only if no valid non-empty copy exists.
     pub fn schema_catalog(&self) -> Option<crate::BagSchemaCatalog> {
-        let attachment = match self.attachment(crate::SCHEMA_DOCS_ATTACHMENT) {
-            Ok(Some(a)) => a,
-            Ok(None) => return None,
+        let indexed: BagResult<Vec<BagAttachment>> = (|| {
+            let summary = match mcap::Summary::read(&self.data)? {
+                Some(s) => s,
+                None => return Ok(Vec::new()),
+            };
+            let mut indexes: Vec<&mcap::records::AttachmentIndex> = summary
+                .attachment_indexes
+                .iter()
+                .filter(|idx| idx.name == crate::SCHEMA_DOCS_ATTACHMENT)
+                .collect();
+            // Preserve later-copy-wins merge order even if Summary AttachmentIndex
+            // records are not stored in ascending data-section offset order.
+            indexes.sort_by_key(|idx| idx.offset);
+            let mut out = Vec::with_capacity(indexes.len());
+            for idx in indexes {
+                let a = mcap::read::attachment(&self.data, idx)?;
+                out.push(BagAttachment {
+                    name: a.name,
+                    media_type: a.media_type,
+                    log_time: a.log_time,
+                    create_time: a.create_time,
+                    data: a.data.into_owned(),
+                });
+            }
+            Ok(out)
+        })();
+        let copies: Vec<BagAttachment> = match indexed {
+            Ok(all) => all,
             Err(e) => {
                 tracing::debug!(
                     error = %e,
-                    "bag: could not read the attachment index while looking for the schema \
-                     catalog — treating the bag as carrying no schema provenance"
+                    "bag: attachment index unreadable while looking for the schema catalog; \
+                     falling back to data-section attachment scan"
                 );
-                return None;
+                self.scan_unfinalized_attachments(crate::SCHEMA_DOCS_ATTACHMENT)
             }
         };
-        match crate::BagSchemaCatalog::decode(&attachment.data) {
-            Ok(c) => Some(c),
-            Err(e) => {
-                tracing::warn!(
-                    attachment = crate::SCHEMA_DOCS_ATTACHMENT,
-                    error = %e,
-                    "bag: the schema-provenance attachment is unreadable — the bag still plays \
-                     byte-verbatim, but any type this machine has not compiled will not resolve"
-                );
-                None
+        if copies.is_empty() {
+            return None;
+        }
+        let mut merged = crate::BagSchemaCatalog::empty();
+        let mut any_valid = false;
+        for copy in copies {
+            match crate::BagSchemaCatalog::decode(&copy.data) {
+                Ok(c) => {
+                    any_valid = true;
+                    merged.merge(c);
+                }
+                Err(e) => {
+                    tracing::warn!(
+                        attachment = crate::SCHEMA_DOCS_ATTACHMENT,
+                        error = %e,
+                        "bag: skipping an unreadable schema-provenance attachment copy; valid \
+                         copies remain usable and frames still play byte-verbatim"
+                    );
+                }
             }
+        }
+        if any_valid && !merged.is_empty() {
+            Some(merged)
+        } else {
+            None
         }
     }
 
