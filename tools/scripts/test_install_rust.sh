@@ -790,7 +790,20 @@ con_wait_file() {
 }
 con_spawn() {
     mkdir -p "$2" "$3"
-    PATH="$con_bin" CARGO_HOME="$2" RUSTUP_HOME="$3" \
+    con_spawn_path="$con_bin"
+    if [ "${6:-}" = count-ps ]; then
+        con_ps_bin="$con_case/ps-bin.$1"
+        con_real_ps=$(PATH="$con_bin" command -v ps)
+        mkdir -p "$con_ps_bin"
+        cat > "$con_ps_bin/ps" <<EOF
+#!/bin/sh
+printf '1\n' >> "$con_case/ps-calls.$1"
+exec "$con_real_ps" "\$@"
+EOF
+        chmod +x "$con_ps_bin/ps"
+        con_spawn_path="$con_ps_bin:$con_bin"
+    fi
+    PATH="$con_spawn_path" CARGO_HOME="$2" RUSTUP_HOME="$3" \
         FIXTURE_CASE="$con_case" FIXTURE_ROLE="$1" FIXTURE_BARRIER="$work/concurrent-barrier" \
         CERULION_SELF_TEST_SKIP_CHILD_PID="${5:-0}" \
         sh "$script_dir/install.sh" --version v0.2.0 --base-url "file://$work/dist" \
@@ -832,6 +845,7 @@ for con_mode in same-destination fresh-shared split-cargo identical-homes cancel
     con_rustup_a=$con_case/rustup
     con_cargo_b=$con_case/cargo con_rustup_b=$con_case/rustup con_dest_b=$con_case/b
     con_skip_pid=0
+    con_count_ps=
     if [ "$con_mode" = same-destination ]; then
         con_cargo_b=$con_case/cargo-b con_rustup_b=$con_case/rustup-b con_dest_b=$con_case/a
     elif [ "$con_mode" = identical-homes ]; then
@@ -841,6 +855,7 @@ for con_mode in same-destination fresh-shared split-cargo identical-homes cancel
     elif [ "$con_mode" = cancel-unrecorded ]; then
         # Cancel installer A before it has recorded the Rust setup child's pid.
         con_skip_pid=1
+        con_count_ps=count-ps
     elif [ "$con_mode" = split-cargo ]; then
         con_cargo_b=$con_case/cargo-b
         cp "$work/rustup-fixture" "$con_bin/rustup"
@@ -852,7 +867,7 @@ for con_mode in same-destination fresh-shared split-cargo identical-homes cancel
             printf 'old %s\n' "$binary" > "$con_dest/$binary"
         done
     done
-    con_spawn a "$con_case/cargo" "$con_rustup_a" "$con_case/a" "$con_skip_pid"; con_a=$con_last
+    con_spawn a "$con_case/cargo" "$con_rustup_a" "$con_case/a" "$con_skip_pid" "$con_count_ps"; con_a=$con_last
     con_wait_file "$con_case/entered.a"
     con_spawn b "$con_cargo_b" "$con_rustup_b" "$con_dest_b"; con_b=$con_last
     con_wait_file "$con_case/wait.b"
@@ -873,6 +888,15 @@ for con_mode in same-destination fresh-shared split-cargo identical-homes cancel
         fi
         kill -0 "$con_a"
         kill -TERM "$con_a"; con_join "$con_a" failure
+        if [ "$con_mode" = cancel-unrecorded ]; then
+            # Recorded-pid cancellation scans ps once; launch-window discovery
+            # scans ps to find direct children and again for each child tree.
+            con_ps_calls=$(wc -l < "$con_case/ps-calls.a" 2>/dev/null | tr -d ' ' || printf 0)
+            [ "$con_ps_calls" -ge 2 ] || {
+                printf 'error: cancel-unrecorded scanned ps %s time(s); expected launch-window discovery (>= 2)\n' "$con_ps_calls" >&2
+                exit 1
+            }
+        fi
         for con_dest in "$con_case/a" "$con_case/b"; do
             for binary in cerulion cerulion-netd cerulion-connectd cerulion-remoted cerulion-rcpd; do
                 [ "$(cat "$con_dest/$binary")" = "old $binary" ]

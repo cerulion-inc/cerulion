@@ -395,13 +395,17 @@ terminate_process_tree() {
         # deepest first: the archive's Rust setup runs its own helpers, so the
         # tree under one foreground child is several levels deep, and killing a
         # parent first reparents its descendants where a later scan misses them.
-        # Check the root's parent again in case it exited after discovery.
-        # Without ps, we can still signal a pid saved at launch.
-        ps -eo pid=,ppid= 2>/dev/null |
+        # Separate -o options keep BusyBox ps from treating ",ppid=" as a header,
+        # and checking for numeric pid/ppid pairs preserves the recorded-pid
+        # fallback when ps is absent or omits parent pids.
+        ps -e -o pid= -o ppid= 2>/dev/null |
             awk -v root="$process_tree_root" -v installer="$$" -v recorded="${2:-}" '
-                { parent[$1] = $2 }
+                $1 ~ /^[0-9]+$/ && $2 ~ /^[0-9]+$/ {
+                    parent[$1] = $2
+                    valid++
+                }
                 END {
-                    if (parent[root] != installer && !(recorded && NR == 0)) exit
+                    if (parent[root] != installer && !(recorded && valid == 0)) exit
                     depth[root] = 0
                     found = 1
                     max_depth = 0
@@ -431,8 +435,8 @@ terminate_process_tree() {
 
 reap_foreground_children() {
     reap_child_pids=$(
-        ps -eo pid=,ppid= 2>/dev/null |
-            awk -v parent="$$" '$2 == parent { print $1 }'
+        ps -e -o pid= -o ppid= 2>/dev/null |
+            awk -v parent="$$" '$1 ~ /^[0-9]+$/ && $2 ~ /^[0-9]+$/ && $2 == parent { print $1 }'
     )
     for reap_child_pid in $reap_child_pids; do
         terminate_process_tree "$reap_child_pid"
@@ -452,9 +456,9 @@ cancel_foreground() {
 
 has_descendant() {
     descendant_root=$1
-    ps -eo pid=,ppid=,stat= 2>/dev/null |
+    ps -e -o pid= -o ppid= -o stat= 2>/dev/null |
         awk -v root="$descendant_root" '
-            {
+            $1 ~ /^[0-9]+$/ && $2 ~ /^[0-9]+$/ {
                 if ($3 !~ /^Z/) {
                     parent[$1] = $2
                 }
@@ -1684,12 +1688,37 @@ EOF
     run_blocked_channel_case() {
         blocked_channel_case=$1
         blocked_channel_skip_pid=$2
+        blocked_channel_ps_mode=${4:-}
         blocked_channel_dir="$channel_test_dir/$blocked_channel_case"
         blocked_channel_tmpdir="$blocked_channel_dir/tmp"
         blocked_channel_install_dir="$blocked_channel_dir/install"
         blocked_channel_marker="$blocked_channel_dir/started"
         blocked_channel_pid="$blocked_channel_dir/curl.pid"
         mkdir -p "$blocked_channel_tmpdir" "$blocked_channel_install_dir"
+        blocked_channel_path="$channel_test_bin:$channel_test_previous_path"
+        if [ -n "$blocked_channel_ps_mode" ]; then
+            blocked_channel_real_ps=$(PATH=$channel_test_previous_path command -v ps)
+            blocked_channel_ps_bin="$blocked_channel_dir/ps-bin"
+            mkdir -p "$blocked_channel_ps_bin"
+            cat >"$blocked_channel_ps_bin/ps" <<EOF
+#!/bin/sh
+if [ "$blocked_channel_ps_mode" = single-col ]; then
+    "$blocked_channel_real_ps" -e -o pid=
+    exit \$?
+fi
+for ps_arg in "\$@"; do
+    case "\$ps_arg" in
+        *,*)
+            "$blocked_channel_real_ps" -e -o pid=
+            exit \$?
+            ;;
+    esac
+done
+exec "$blocked_channel_real_ps" "\$@"
+EOF
+            chmod 0755 "$blocked_channel_ps_bin/ps"
+            blocked_channel_path="$blocked_channel_ps_bin:$blocked_channel_path"
+        fi
         blocked_channel_output="$blocked_channel_dir/output"
         blocked_channel_error="$blocked_channel_dir/error"
         TMPDIR="$blocked_channel_tmpdir" \
@@ -1698,7 +1727,7 @@ EOF
         CERULION_SELF_TEST_CHANNEL_MARKER="$blocked_channel_marker" \
         CERULION_SELF_TEST_CHANNEL_PID="$blocked_channel_pid" \
         CERULION_SELF_TEST_SKIP_CHILD_PID="$blocked_channel_skip_pid" \
-        PATH="$channel_test_bin:$channel_test_previous_path" \
+        PATH="$blocked_channel_path" \
             "$0" --dir "$blocked_channel_install_dir" \
             --base-url https://example.test/dist --no-modify-path \
             >"$blocked_channel_output" 2>"$blocked_channel_error" &
@@ -1744,6 +1773,9 @@ EOF
     run_blocked_channel_case blocked-skip-pid 1
     run_blocked_channel_case blocked-nested 0 blocked-nested
     run_blocked_channel_case blocked-nested-skip-pid 1 blocked-nested
+    run_blocked_channel_case blocked-busybox-ps 0 blocked busybox
+    run_blocked_channel_case blocked-busybox-ps-skip-pid 1 blocked-nested busybox
+    run_blocked_channel_case blocked-single-col-ps 0 blocked single-col
     PATH=$channel_test_previous_path
     export PATH
     rm -rf "$channel_test_dir"
