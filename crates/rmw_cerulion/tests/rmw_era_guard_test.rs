@@ -1618,54 +1618,112 @@ const DECLARED_OPAQUE_STRIPS: [(&str, usize, &str); 6] = [
     ),
 ];
 
-/// A copy of `text` (byte length and newline positions PRESERVED so an offset
-/// into it still names a line) plus the one-based numbers of the lines the scan
-/// cannot trust. `//` line comments and `/* */` block comments are blanked to
-/// spaces so neither a prose mention of a verb nor a comment between a verb and
-/// its paren can be read as, or hide, a call; any non-ASCII byte is blanked so a
-/// byte offset is a character offset; and, when `keep_strings` is false, every
-/// `"..."` literal is blanked too so a verb spelled inside one is not read as a
-/// call. Strings are KEPT when the caller reads a call's argument, so a
-/// string-literal variable name (`"ROS_DISTRO"`) survives to be classified.
-///
-/// The masker is deliberately LINE-LOCAL. Block-comment depth is NEVER carried
-/// across a newline: a `/*` still open at the end of its line records that line
-/// UNREADABLE (the caller's loud assert), so a block comment that crosses a line
-/// cannot silently blank a removal call on a later line.
-///
-/// The string tracking is per line, and that is a limitation to know. State
-/// resets at each newline, so a closing quote on a continuation line of a
-/// multi-line, backslash-continued, or raw string, or a char literal holding a
-/// quote (`'"'`), is read as an OPENING quote, and a removal call later on that
-/// same line is not seen. A `//` or `/*` inside a string is not a comment,
-/// because the in-string branch runs before the comment tests; and a `"`
-/// inside a comment does not open a string, because the line-comment and
-/// block-comment branches both run before the normal-code quote test.
+/// Length through the closing apostrophe, starting just after the opening one.
+/// An identifier after an apostrophe can be a lifetime or label.
+fn char_literal_len(body: &str) -> Result<Option<usize>, ()> {
+    let first = body.chars().next().ok_or(())?;
+    let width = match first {
+        '\\' => match body.as_bytes().get(1) {
+            Some(b'\'' | b'"' | b'\\' | b'n' | b'r' | b't' | b'0') => 2,
+            Some(b'x')
+                if body
+                    .as_bytes()
+                    .get(2..4)
+                    .is_some_and(|hex| hex.iter().all(u8::is_ascii_hexdigit)) =>
+            {
+                4
+            }
+            Some(b'u') => {
+                let (hex, _) = body
+                    .strip_prefix("\\u{")
+                    .ok_or(())?
+                    .split_once('}')
+                    .ok_or(())?;
+                if !hex.as_bytes().first().is_some_and(u8::is_ascii_hexdigit)
+                    || !hex.bytes().all(|b| b.is_ascii_hexdigit() || b == b'_')
+                    || hex.bytes().filter(u8::is_ascii_hexdigit).count() > 6
+                {
+                    return Err(());
+                }
+                hex.len() + 4
+            }
+            _ => return Err(()),
+        },
+        '\'' | '\n' | '\r' | '\t' => return Err(()),
+        ch => ch.len_utf8(),
+    };
+    if body.as_bytes().get(width) == Some(&b'\'') {
+        Ok(Some(width + 1))
+    } else if first == '_' || first.is_alphabetic() {
+        Ok(None)
+    } else {
+        Err(())
+    }
+}
+
+fn literal_len(source: &str, at: usize) -> Result<Option<usize>, ()> {
+    let text = &source[at..];
+    let prefix_allowed = !source[..at]
+        .chars()
+        .next_back()
+        .is_some_and(|ch| ch == '_' || ch.is_alphanumeric());
+    let prefix_len =
+        usize::from(prefix_allowed && matches!(text.as_bytes().first(), Some(b'b' | b'c')));
+    let literal = &text[prefix_len..];
+    if let Some(body) = literal.strip_prefix('\'') {
+        let width = char_literal_len(body)?;
+        if prefix_len > 0 && (width.is_none() || text.starts_with('c')) {
+            return Err(());
+        }
+        return Ok(width.map(|width| prefix_len + 1 + width));
+    }
+    if let Some(body) = literal.strip_prefix('"') {
+        let mut escaped = false;
+        for (index, byte) in body.bytes().enumerate() {
+            if escaped {
+                escaped = false;
+            } else if byte == b'\\' {
+                escaped = true;
+            } else if byte == b'"' {
+                return Ok(Some(prefix_len + index + 2));
+            }
+        }
+        return Err(());
+    }
+    if let Some(raw) = literal.strip_prefix('r').filter(|_| prefix_allowed) {
+        let after_hashes = raw.trim_start_matches('#');
+        let hashes = raw.len() - after_hashes.len();
+        if let Some(body) = after_hashes.strip_prefix('"') {
+            return body
+                .match_indices('"')
+                .find(|&(index, _)| body[index + 1..].starts_with(&raw[..hashes]))
+                .map(|(index, _)| prefix_len + 2 * hashes + index + 3)
+                .map(Some)
+                .ok_or(());
+        }
+    }
+    Ok(None)
+}
+
+/// Mask comments, bytes outside ASCII, and optionally literals without moving
+/// offsets or newlines. Keep literals in the argument view to classify names.
+/// A block comment still open at a newline or a literal whose end cannot be
+/// found makes the scan unreadable on that line.
 fn masked_source(text: &str, keep_strings: bool) -> (String, Vec<usize>) {
     let mut out = text.as_bytes().to_vec();
     let mut in_line_comment = false;
-    let mut in_string = false;
-    let mut escape = false;
     let mut block_depth = 0usize;
     let mut line = 1usize;
     let mut unreadable: Vec<usize> = Vec::new();
     let n = out.len();
     let mut i = 0;
     while i < n {
-        let b = out[i];
+        let b = text.as_bytes()[i];
         if b == b'\n' {
-            // FAIL CLOSED: a block comment left open at a line's end is either a
-            // multi-line block comment or a `/*` the per-line string reset
-            // exposed from inside a multi-line or raw string. The masker cannot
-            // tell which, and carrying the guess onto the next line is the
-            // silent-drop path, so it records this line as unreadable and starts
-            // the next line in known-normal state.
             if block_depth > 0 {
                 unreadable.push(line);
             }
             in_line_comment = false;
-            in_string = false;
-            escape = false;
             block_depth = 0;
             line += 1;
             i += 1;
@@ -1673,20 +1731,6 @@ fn masked_source(text: &str, keep_strings: bool) -> (String, Vec<usize>) {
         }
         if in_line_comment {
             out[i] = b' ';
-            i += 1;
-            continue;
-        }
-        if in_string {
-            if escape {
-                escape = false;
-            } else if b == b'\\' {
-                escape = true;
-            } else if b == b'"' {
-                in_string = false;
-            }
-            if !keep_strings || !b.is_ascii() {
-                out[i] = b' ';
-            }
             i += 1;
             continue;
         }
@@ -1723,13 +1767,31 @@ fn masked_source(text: &str, keep_strings: bool) -> (String, Vec<usize>) {
             i += 2;
             continue;
         }
-        if b == b'"' {
-            in_string = true;
-            if !keep_strings {
-                out[i] = b' ';
+        if matches!(b, b'"' | b'\'' | b'r' | b'b' | b'c') {
+            match literal_len(text, i) {
+                Ok(Some(width)) => {
+                    for byte in &mut out[i..i + width] {
+                        if *byte == b'\n' {
+                            line += 1;
+                        } else if !keep_strings || !byte.is_ascii() {
+                            *byte = b' ';
+                        }
+                    }
+                    i += width;
+                    continue;
+                }
+                Ok(None) => {}
+                Err(()) => {
+                    unreadable.push(line);
+                    // Preserve the ASCII view even when the remaining source is unreadable.
+                    for byte in &mut out[i..] {
+                        if *byte != b'\n' {
+                            *byte = b' ';
+                        }
+                    }
+                    break;
+                }
             }
-            i += 1;
-            continue;
         }
         if !b.is_ascii() {
             out[i] = b' ';
@@ -1848,20 +1910,13 @@ fn env_constant_values(sources: &[(String, String)]) -> std::collections::HashMa
 /// Classify every removal-verb call site in ONE source's text: the count of
 /// sites that strip the distro variable, the count whose argument the walk
 /// cannot resolve to a variable name, and the one-based line of each UNREADABLE
-/// site (an argument that never closes, or a line the masker could not trust
-/// because a block comment was left open on it). A block comment that crosses a
-/// line fails closed here: its line lands in the unreadable list for the caller
-/// to report loudly, so it cannot blank a removal call on a later line. The
-/// per-line string tracking is the limit (see `masked_source`): a closing quote
-/// on a continuation line of a multi-line, backslash-continued, or raw string,
-/// or a char literal holding a quote, reads as an opening quote and hides a
-/// removal call later on that same line. Shared by the tree walk below and by
-/// the unit test that drives it over in-memory fixtures.
+/// site (an unclosed argument, a block comment open at the end of the line,
+/// or a literal whose end cannot be determined).
 fn scan_removal_sites(
     text: &str,
     constants: &std::collections::HashMap<String, String>,
 ) -> (usize, usize, Vec<usize>) {
-    // Verbs are hunted in a view with comments AND string literals blanked (so a
+    // Verbs are hunted in a view with comments AND literals blanked (so a
     // verb spelled in a declaration is not a call); arguments are read from a
     // view with only comments blanked (so a string-literal variable name
     // survives to be classified). Both views share the byte offsets of `text`,
@@ -1974,12 +2029,8 @@ fn the_strip_matcher_reads_spaced_split_and_commented_calls() {
 
 #[test]
 fn the_strip_matcher_fails_closed_on_a_slash_star_from_a_multiline_string() {
-    // The per-line string reset can expose a `/*` that is really string data on
-    // a multi-line or raw string's continuation line. The masker must never let
-    // that `/*` blank a real strip below it: the strip is either COUNTED or the
-    // ambiguous line is reported unreadable, never silently dropped. A revert to
-    // carrying block-comment depth across newlines drops the strip and turns
-    // both cases red here.
+    // A `/*` inside a literal must not silently hide a real strip below it.
+    // Either the strip is counted or the scanner reports an unreadable line.
     let mut constants = std::collections::HashMap::new();
     constants.insert(
         "RUNTIME_DISTRO_ENV".to_string(),
@@ -1995,15 +2046,75 @@ fn the_strip_matcher_fails_closed_on_a_slash_star_from_a_multiline_string() {
         );
     };
 
-    // A normal, line-continued multi-line string whose continuation carries a
-    // `/*`, immediately above a real strip. The trailing `*/` closes the block
-    // comment a reverted (carrying) masker would open, so that revert drops the
-    // strip with an empty unreadable list, turning this case red.
+    // The trailing `*/` would close a comment opened by misreading the literal.
     let normal = "fn f() {\n    let m = \"text \\\n    more /* here\";\n    std::env::remove_var(RUNTIME_DISTRO_ENV); */\n}";
     not_silently_dropped(normal, "multi-line normal string");
     // A raw string whose body carries a `/*`, immediately above a real strip.
     let raw = "fn f() {\n    let m = r#\"raw\n    /* text \"#;\n    EnvVarGuard::unset(RUNTIME_DISTRO_ENV); */\n}";
     not_silently_dropped(raw, "raw string");
+}
+
+#[test]
+fn the_strip_matcher_counts_calls_after_literals_and_lifetimes() {
+    let cases = [
+        (
+            "cooked string across lines",
+            r#"let _m = "part one
+part two ends here"; std::env::remove_var("ROS_DISTRO");"#,
+        ),
+        (
+            "cooked string with a continuation",
+            r#"let _m = "part one \
+part two ends here"; std::env::remove_var("ROS_DISTRO");"#,
+        ),
+        (
+            "raw string across lines",
+            r#"let _m = r"part one
+part two ends here"; std::env::remove_var("ROS_DISTRO");"#,
+        ),
+        (
+            "raw string with a shorter delimiter inside",
+            r###"let _m = r##"not the end "#; std::env::remove_var("ROS_DISTRO");
+part two ends here"##; std::env::remove_var("ROS_DISTRO");"###,
+        ),
+        (
+            "char holding a double quote",
+            r#"let _q = '"'; std::env::remove_var("ROS_DISTRO");"#,
+        ),
+        (
+            "char holding an escaped quote",
+            r#"let _q = '\''; std::env::remove_var("ROS_DISTRO");"#,
+        ),
+        (
+            "lifetime in a parameter type",
+            r#"fn f<'a>(_: &'a str) { std::env::remove_var("ROS_DISTRO"); }"#,
+        ),
+    ];
+    let constants = std::collections::HashMap::new();
+    for (shape, text) in cases {
+        let expected = (1, 0, vec![]);
+        assert_eq!(scan_removal_sites(text, &constants), expected, "{shape}");
+        assert_eq!(scan_removal_sites(text, &constants), expected, "{shape}");
+    }
+}
+
+#[test]
+fn the_strip_matcher_reports_unreadable_literals() {
+    let cases = [
+        ("unclosed cooked string", "let _m = \"one\ntwo;"),
+        ("unclosed raw string", "let _m = r##\"one\ntwo\"#;"),
+        ("unclosed char after an escape", "let _q = '\\n;"),
+        ("ambiguous apostrophe", "let _q = '!;"),
+    ];
+    let constants = std::collections::HashMap::new();
+    for (shape, text) in cases {
+        let text = format!("\n{text}");
+        assert_eq!(
+            scan_removal_sites(&text, &constants),
+            (0, 0, vec![2]),
+            "{shape}"
+        );
+    }
 }
 
 #[test]
@@ -2032,8 +2143,8 @@ fn every_ros_distro_strip_is_declared() {
         }
         for line in unread {
             unreadable.push(format!(
-                "{path}:{line} a removal site the walk could not read (argument never closes, or a \
-                 block comment left open on the line)"
+                "{path}:{line} a removal site the walk could not read (unclosed argument, \
+                 open block comment, or unreadable literal)"
             ));
         }
     }

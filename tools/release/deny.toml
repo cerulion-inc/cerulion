@@ -28,16 +28,11 @@ version = 2
 #   unmaintained    the `unmaintained` key, a SCOPE taking all / workspace /
 #                   transitive / none, default all, which is what this file
 #                   leaves it at: every crate. error[unmaintained], nonzero.
-#   unsound         the `unsound` key, the same scope, default WORKSPACE, which
-#                   is what this file leaves it at: a crate is checked only when
-#                   at least one of its DIRECT dependents is a workspace member.
-#                   An unsound advisory on a crate reached only through
-#                   third-party edges emits NO diagnostic and the check exits 0.
-#                   Measured 2026-10-02 against this lockfile: the same run with
-#                   `unsound = "all"` exits 1 on seven such advisories, on anyhow
-#                   1.0.102, event-listener 5.4.1, lru 0.12.5, lru 0.18.1, rand
-#                   0.8.5 and scc 2.4.0, every one of them silent at workspace
-#                   scope.
+#   unsound         `unsound = "all"` below: every crate in the resolved graph
+#                   (cargo-deny 0.20.2's default is `workspace`, which checks
+#                   only crates with a direct workspace-member dependent and
+#                   leaves purely transitive unsound advisories silent).
+#                   error[unsound], nonzero.
 #   yanked          `yanked = "warn"` below: warning[yanked], exit 0.
 #   index-failure   not an advisory class. A registry index query that failed,
 #                   emitted whenever `yanked` is not "allow":
@@ -52,15 +47,17 @@ version = 2
 # level it also parses and discards, printing a deprecation diagnostic for each
 # one present.
 #
+# Check unsound advisories over every crate in the resolved graph, not just
+# direct workspace dependencies.
+unsound = "all"
+
 # yanked = "warn" (not "deny"): a maintainer yanking a release we already
 # lock would otherwise break every open PR with no action on our side.
 # Warnings stay visible in the job log; bump the lockfile when one appears.
 yanked = "warn"
 
-# Accepted advisories, each with a reason. Vulnerabilities are ignored
-# here only when the lockfile cannot fix them; RUSTSEC-2026-0041 and
-# RUSTSEC-2026-0620 below are the two such entries, and each comment says
-# when it goes.
+# Accepted advisories, each with a reason and a condition for removal.
+# Ignore vulnerabilities only when the current lockfile cannot fix them.
 ignore = [
     # lz4_flex 0.10.0, RUSTSEC-2026-0041 (block decompression can expose
     # uninitialised memory). zenoh-transport 1.10.1 requires lz4_flex ^0.10

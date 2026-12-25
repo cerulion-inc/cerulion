@@ -219,7 +219,7 @@ pub use flashback_plane::{FlashbackSettings, FlashbackStats};
 // stays hand-rolled beside the plane; this is the reader's half, and
 // `render_capture_manifest`'s own arms parse through it so the two cannot drift.
 pub use capture::FLASHBACK_ATTACHMENT;
-pub use flashback_plane::FlashbackManifest;
+pub use flashback_plane::{FlashbackManifest, FlashbackReplayEvidence, FlashbackTrigger};
 
 // The rule a capture's trace END is cut by: per rank, records at or after the
 // last step boundary are removed, with every step before it tied to its target.
