@@ -23,23 +23,43 @@ fn parent_stop_budget_tracks_the_remote_daemons_deadline() {
     }
 }
 
+/// The shortest of up to three runs of `take`; the first one under `limit` ends it.
+/// A machine that pauses for seconds makes one run late. A slow product makes all late.
+fn fastest(limit: Duration, mut take: impl FnMut() -> Duration) -> Duration {
+    let mut best = take();
+    for _ in 1..3 {
+        if best < limit {
+            break;
+        }
+        best = best.min(take());
+    }
+    best
+}
+
 #[test]
 fn remote_owner_waits_for_sigterm_cleanup_and_escalates_only_after_its_deadline() {
     use std::os::unix::process::CommandExt;
     let dir = tempfile::tempdir().unwrap();
     let marker = dir.path().join("stopped");
     let ready = dir.path().join("ready");
-    let child = Command::new("sh").arg("-c").arg("trap 'printf stopped > \"$1\"; exit 0' TERM; printf ready > \"$2\"; while :; do sleep 0.1; done").arg("stop-fixture").arg(&marker).arg(&ready).process_group(0).spawn().unwrap();
-    // The grace only has to outlast a child that was slow to run its cleanup: the
-    // child exits at the signal, so a run does not wait it out.
-    let owner = OwnedRemoted(OwnedChild(child), Duration::from_secs(30));
-    let deadline = Instant::now() + Duration::from_secs(30);
-    while !ready.exists() {
-        assert!(Instant::now() < deadline);
-        std::thread::sleep(POLL_INTERVAL);
-    }
-    drop(owner);
-    assert_eq!(std::fs::read(&marker).unwrap(), b"stopped");
+    let prompt = Duration::from_secs(3);
+    let stopped_in = fastest(prompt, || {
+        let _ = std::fs::remove_file(&marker);
+        let _ = std::fs::remove_file(&ready);
+        let child = Command::new("sh").arg("-c").arg("trap 'printf stopped > \"$1\"; exit 0' TERM; printf ready > \"$2\"; while :; do sleep 0.1; done").arg("stop-fixture").arg(&marker).arg(&ready).process_group(0).spawn().unwrap();
+        // The child exits at the signal, so only a late signal spends this grace.
+        let owner = OwnedRemoted(OwnedChild(child), Duration::from_secs(30));
+        let deadline = Instant::now() + Duration::from_secs(30);
+        while !ready.exists() {
+            assert!(Instant::now() < deadline);
+            std::thread::sleep(POLL_INTERVAL);
+        }
+        let stopping = Instant::now();
+        drop(owner);
+        assert_eq!(std::fs::read(&marker).unwrap(), b"stopped");
+        stopping.elapsed()
+    });
+    assert!(stopped_in < prompt, "the signal was late: {stopped_in:?}");
     std::fs::remove_file(&ready).unwrap();
     let child = Command::new("sh")
         .arg("-c")
@@ -212,57 +232,68 @@ fn assert_process_reaped(pid_file: &Path) {
 
 #[test]
 fn cancelling_a_running_child_kills_and_reaps_it_without_waiting_for_deadline() {
-    let temp = tempfile::tempdir().unwrap();
-    let pid_file = temp.path().join("child.pid");
-    let running = Arc::new(AtomicBool::new(true));
-    let observed = Arc::clone(&running);
-    let marker = pid_file.clone();
-    let cancel = std::thread::spawn(move || {
-        let deadline = Instant::now() + Duration::from_secs(30);
-        let has_pid = || {
-            std::fs::read_to_string(&marker)
-                .ok()
-                .is_some_and(|text| text.trim().parse::<u32>().is_ok())
-        };
-        while !has_pid() && Instant::now() < deadline {
-            std::thread::sleep(Duration::from_millis(10));
-        }
-        let started = has_pid();
-        observed.store(false, Ordering::SeqCst);
-        started
+    let limit = Duration::from_secs(5);
+    let took = fastest(limit, || {
+        let temp = tempfile::tempdir().unwrap();
+        let pid_file = temp.path().join("child.pid");
+        let running = Arc::new(AtomicBool::new(true));
+        let observed = Arc::clone(&running);
+        let marker = pid_file.clone();
+        let cancel = std::thread::spawn(move || {
+            let deadline = Instant::now() + Duration::from_secs(30);
+            let has_pid = || {
+                std::fs::read_to_string(&marker)
+                    .ok()
+                    .is_some_and(|text| text.trim().parse::<u32>().is_ok())
+            };
+            while !has_pid() && Instant::now() < deadline {
+                std::thread::sleep(Duration::from_millis(10));
+            }
+            let started = has_pid();
+            observed.store(false, Ordering::SeqCst);
+            started
+        });
+        let start = Instant::now();
+        let result = run_json::<Prepared>(
+            sleeping_child(&pid_file),
+            "worker",
+            start + Duration::from_secs(60),
+            &running,
+        );
+        assert!(
+            cancel.join().unwrap(),
+            "cancellation must occur after actual spawn"
+        );
+        assert!(result.err().unwrap().contains("cancelled"));
+        let took = start.elapsed();
+        assert_process_reaped(&pid_file);
+        took
     });
-    let start = Instant::now();
-    let result = run_json::<Prepared>(
-        sleeping_child(&pid_file),
-        "worker",
-        start + Duration::from_secs(60),
-        &running,
-    );
     assert!(
-        cancel.join().unwrap(),
-        "cancellation must occur after actual spawn"
+        took < limit,
+        "the cancelled child was reaped after {took:?}"
     );
-    assert!(result.err().unwrap().contains("cancelled"));
-    // Far under the 60 s deadline a cancel that was not honored would wait out.
-    assert!(start.elapsed() < Duration::from_secs(8));
-    assert_process_reaped(&pid_file);
 }
 
 #[test]
 fn a_running_child_past_the_deadline_is_killed_and_reaped() {
-    let temp = tempfile::tempdir().unwrap();
-    let pid_file = temp.path().join("child.pid");
-    let start = Instant::now();
-    let result = run_json::<Prepared>(
-        sleeping_child(&pid_file),
-        "worker",
-        start + Duration::from_secs(2),
-        &AtomicBool::new(true),
-    );
-    assert!(result.err().unwrap().contains("deadline"));
-    // The child sleeps 60 s: one that was not killed at the deadline is far over.
-    assert!(start.elapsed() < Duration::from_secs(8));
-    assert_process_reaped(&pid_file);
+    let limit = Duration::from_secs(5);
+    let took = fastest(limit, || {
+        let temp = tempfile::tempdir().unwrap();
+        let pid_file = temp.path().join("child.pid");
+        let start = Instant::now();
+        let result = run_json::<Prepared>(
+            sleeping_child(&pid_file),
+            "worker",
+            start + Duration::from_secs(2),
+            &AtomicBool::new(true),
+        );
+        let took = start.elapsed();
+        assert!(result.err().unwrap().contains("deadline"));
+        assert_process_reaped(&pid_file);
+        took
+    });
+    assert!(took < limit, "the 2 s deadline was enforced after {took:?}");
 }
 
 #[test]
@@ -704,23 +735,35 @@ fn stop_returns_once_the_worker_exits_and_at_once_with_none_running() {
     let root = dir.path().join("state");
     std::fs::create_dir_all(root.join("remoted")).unwrap();
     let t0 = Instant::now();
-    let mut sync = EpochSync::new(cli, root, DEFAULT_EPOCH_SYNC_PERIOD, grace, t0);
-    let started = Instant::now();
-    sync.stop();
-    assert!(
-        started.elapsed() < grace / 6,
-        "idle stop {:?}",
-        started.elapsed()
+    let mut sync = EpochSync::new(
+        cli.clone(),
+        root.clone(),
+        DEFAULT_EPOCH_SYNC_PERIOD,
+        grace,
+        t0,
     );
-    sync.poll(t0);
-    assert!(sync.child.is_some());
-    wait_until("the scripted worker ran", || runs(&log) == 1);
-    let started = Instant::now();
-    sync.stop();
-    assert!(
-        started.elapsed() < grace / 6,
-        "stop {:?}",
+    let stop = |sync: &mut EpochSync| {
+        let started = Instant::now();
+        sync.stop();
         started.elapsed()
-    );
-    assert_eq!(runs(&log), 1);
+    };
+    let idle = fastest(grace / 10, || stop(&mut sync));
+    assert!(idle < grace / 10, "idle stop {idle:?}");
+    let mut fetches = 0;
+    let busy = fastest(grace / 10, || {
+        let mut sync = EpochSync::new(
+            cli.clone(),
+            root.clone(),
+            DEFAULT_EPOCH_SYNC_PERIOD,
+            grace,
+            t0,
+        );
+        sync.poll(t0);
+        assert!(sync.child.is_some());
+        fetches += 1;
+        wait_until("the scripted worker ran", || runs(&log) == fetches);
+        stop(&mut sync)
+    });
+    assert!(busy < grace / 10, "stop {busy:?}");
+    assert_eq!(runs(&log), fetches);
 }

@@ -423,6 +423,9 @@ fn no_subscriber_in_the_wait_publishes_anyway_after_the_wait() {
     let walker = walker();
     let transport = TransportManager::get_or_init().expect("transport");
     let wait = Duration::from_millis(300);
+    // A machine that pauses for seconds makes one round late. A wait that runs
+    // over makes three late.
+    let mut late = Vec::new();
     for _ in 0..ATTEMPTS {
         let topic = unique("nobody");
         let mut stranger = 0;
@@ -450,9 +453,11 @@ fn no_subscriber_in_the_wait_publishes_anyway_after_the_wait() {
             took >= wait,
             "returned after {took:?}, before the {wait:?} wait"
         );
-        // A paused machine can spend up to 3 s inside the call.
-        assert!(took < wait + Duration::from_secs(5), "took {took:?}");
-        return;
+        if took < wait + Duration::from_secs(3) {
+            return;
+        }
+        late.push(took);
+        assert!(late.len() < 3, "three waits of {wait:?} took {late:?}");
     }
     panic!(
         "a subscriber this test did not create attached to every one of {ATTEMPTS} fresh topics"

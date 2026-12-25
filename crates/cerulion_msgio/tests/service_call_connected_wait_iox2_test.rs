@@ -373,24 +373,32 @@ fn no_server_within_the_timeout_is_exit_3_naming_the_request_topic() {
     let types = types(&dir);
     let service = unique("absent");
     let running = AtomicBool::new(true);
-    let began = Instant::now();
-    let err = service_call(
-        &call(&service, "value: 1", Duration::from_millis(300)),
-        &types,
-        &running,
-    )
-    .unwrap_err();
-    assert_eq!(err.exit_code(), EXIT_UNAVAILABLE);
-    assert_eq!(
-        err.to_string(),
-        format!(
-            "no server for service '{service}' on this machine within 0.3 s (nothing subscribes \
-             to svc{}/request)",
-            service
+    // A machine that pauses for seconds makes one call late. A call that does not
+    // keep its timeout is late all three times.
+    let mut late = Vec::new();
+    while late.len() < 3 {
+        let began = Instant::now();
+        let err = service_call(
+            &call(&service, "value: 1", Duration::from_millis(300)),
+            &types,
+            &running,
         )
-    );
-    // A paused machine can spend up to 3 s inside the call.
-    assert!(began.elapsed() < Duration::from_secs(6));
+        .unwrap_err();
+        assert_eq!(err.exit_code(), EXIT_UNAVAILABLE);
+        assert_eq!(
+            err.to_string(),
+            format!(
+                "no server for service '{service}' on this machine within 0.3 s (nothing \
+                 subscribes to svc{service}/request)"
+            )
+        );
+        let took = began.elapsed();
+        if took < Duration::from_secs(3) {
+            return;
+        }
+        late.push(took);
+    }
+    panic!("three calls with a 0.3 s timeout took {late:?}");
 }
 
 /// A call stopped before its request goes out sends nothing, whether `running`

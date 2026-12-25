@@ -285,31 +285,35 @@ fn a_standing_daemon_never_idle_self_exits_and_the_default_pair_does() {
     // THE PAIR (byte-identical to today): the default config self-exits after one
     // grace. Without this arm a daemon that ignored the flag in BOTH directions
     // (never exiting) would pass the standing arm.
-    let (dir, sock) = unique_socket("default");
-    let netd = daemon::start(
-        sock.clone(),
-        Arc::new(NoopMirrorPlane),
-        NetdConfig {
-            idle_grace: grace,
-            idle_watch_poll: poll,
-            ..NetdConfig::default()
-        },
-    )
-    .expect("daemon start (default)");
     assert!(
         NetdConfig::default().idle_self_exit,
         "the DEFAULT is the self-exit lifecycle (a desk is byte-identical to today)"
     );
+    // A machine that pauses for seconds makes one of the three daemons late. A
+    // daemon that waits longer than its grace is late all three times.
+    let prompt = Duration::from_secs(3);
+    let exited = (0..3).any(|_| {
+        let (dir, sock) = unique_socket("default");
+        let netd = daemon::start(
+            sock.clone(),
+            Arc::new(NoopMirrorPlane),
+            NetdConfig {
+                idle_grace: grace,
+                idle_watch_poll: poll,
+                ..NetdConfig::default()
+            },
+        )
+        .expect("daemon start (default)");
+        let exited = wait_until(|| netd.self_exit_requested(), prompt)
+            && wait_until(|| !sock.exists(), prompt);
+        drop(netd);
+        let _ = std::fs::remove_dir_all(&dir);
+        exited
+    });
     assert!(
-        wait_until(|| netd.self_exit_requested(), EVENT_WAIT),
-        "the default daemon self-exits after the idle grace"
+        exited,
+        "the default daemon self-exits after the idle grace and unlinks its socket"
     );
-    assert!(
-        wait_until(|| !sock.exists(), EVENT_WAIT),
-        "the self-exit commit unlinks the socket"
-    );
-    drop(netd);
-    let _ = std::fs::remove_dir_all(&dir);
 }
 
 /// Arm 3: over the REAL binary, the kill switch wins — LISTEN set + local-only ⇒

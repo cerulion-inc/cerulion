@@ -1155,16 +1155,25 @@ fn a_spawned_daemon_that_dies_immediately_fails_fast_and_loudly() {
     let _b = EnvGuard::set(NETD_BIN_ENV, script.to_str().unwrap());
     let _s = EnvGuard::set(SOCKET_ENV, sock.to_str().unwrap());
 
-    let started = Instant::now();
-    let err = NetdClient::connect_or_spawn_at(sock.clone())
-        .expect_err("a daemon that exits immediately never binds the socket");
-    let waited = started.elapsed();
+    // A machine that pauses for seconds makes one of three connects late. A client
+    // that waits on a dead daemon is late all three times.
+    let limit = Duration::from_secs(3);
+    let connect = || {
+        let started = Instant::now();
+        let err = NetdClient::connect_or_spawn_at(sock.clone())
+            .expect_err("a daemon that exits immediately never binds the socket");
+        (started.elapsed(), err)
+    };
+    let (mut waited, mut err) = connect();
+    for _ in 1..3 {
+        if waited >= limit {
+            (waited, err) = connect();
+        }
+    }
     let msg = err.to_string();
 
-    // Under the 10 s ceiling it must beat, and far over the 0.5 s grace, so a
-    // machine that pauses for seconds is not mistaken for a daemon waited on.
     assert!(
-        waited < Duration::from_secs(8),
+        waited < limit,
         "a dead daemon must fail FAST (post-exit grace), not at the 10s ceiling — took {waited:?}"
     );
     assert!(

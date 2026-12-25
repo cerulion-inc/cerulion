@@ -2777,8 +2777,9 @@ mod tests {
     /// gets its own isolating arm below, and `set_waker`'s answer its own beside that.
     #[test]
     fn a_connection_whose_waker_cannot_be_armed_is_paced_not_spinning() {
-        let passes = drive_idle_connection(|_ctx, _conn| {}, true);
-        assert_paced("a connection whose waker could not be ARMED", passes);
+        assert_paced("a connection whose waker could not be ARMED", || {
+            drive_idle_connection(|_ctx, _conn| {}, true)
+        });
     }
 
     /// The EOF guard in ISOLATION: a waker armed normally and CLOSED afterwards must
@@ -2792,24 +2793,24 @@ mod tests {
     /// any path that clears or replaces an entry under a live handler produces it.
     #[test]
     fn a_waker_closed_under_a_live_handler_is_paced_not_spinning() {
-        let passes = drive_idle_connection(
-            // The handler is inside its loop with a HEALTHY waker; take the write end
-            // away underneath it.
-            |ctx, conn| ctx.events.clear_waker(conn),
-            false,
-        );
-        assert_paced("a connection whose waker was CLOSED underneath it", passes);
+        assert_paced("a connection whose waker was CLOSED underneath it", || {
+            drive_idle_connection(
+                // The handler is inside its loop with a HEALTHY waker; take the write end
+                // away underneath it.
+                |ctx, conn| ctx.events.clear_waker(conn),
+                false,
+            )
+        });
     }
 
     /// How long the idle-pacing arms hold a connection open while counting passes.
     const IDLE_HOLD: Duration = Duration::from_millis(1200);
 
-    /// The loop passes of one idle connection: those inside the measured window,
-    /// how long that window really was, and the total once the handler has run.
+    /// The loop passes of one idle connection inside the measured window, and how
+    /// long that window really was.
     struct IdlePasses {
         in_window: u64,
         window: Duration,
-        total: u64,
     }
 
     /// Drive one real `handle_connection` to idle and report its loop passes over
@@ -2850,24 +2851,12 @@ mod tests {
         std::thread::sleep(IDLE_HOLD);
         let window = started.elapsed();
         let in_window = iterations.load(Ordering::Relaxed) - before;
-        // The handler is alive when it makes two passes. It is waited for, not
-        // counted inside the window: a machine that pauses the handler for
-        // seconds leaves the window empty, and it still runs.
-        let until = Instant::now() + Duration::from_secs(30);
-        while iterations.load(Ordering::Relaxed) - before < 2 && Instant::now() < until {
-            std::thread::sleep(Duration::from_millis(5));
-        }
-        let total = iterations.load(Ordering::Relaxed) - before;
 
         shutdown.store(true, Ordering::Release);
         drop(reader);
         drop(client);
         handler.join_or_panic();
-        IdlePasses {
-            in_window,
-            window,
-            total,
-        }
+        IdlePasses { in_window, window }
     }
 
     /// A connection handler with a BOUNDED join.
@@ -2923,27 +2912,30 @@ mod tests {
     }
 
     /// The shared verdict: a paced loop, not a spin, with anti-vacuity.
-    fn assert_paced(what: &str, passes: IdlePasses) {
-        // Hand oracle: one pass per CONN_READ_TIMEOUT ⇒ 1200/200 = 6. The ceiling is
-        // 5× that, of the window as it really ran (a paused machine lengthens it);
-        // a spinning handler reaches hundreds of thousands.
-        let delta = passes.in_window;
-        let expected = (passes.window.as_nanos() / CONN_READ_TIMEOUT.as_nanos()) as u64;
-        let ceiling = expected * 5;
-        assert!(
-            delta <= ceiling,
-            "{what} went round its loop {delta} times in {:?} (expected \
-             ~{expected}, ceiling {ceiling}) — it kept a read end with no writer, so \
-             every poll reports POLLHUP and the handler is SPINNING rather than \
-             falling back to the read-timeout cadence",
-            passes.window
-        );
-        assert!(
-            passes.total >= 2,
-            "the loop ran only {} times, the handler is not alive, so the ceiling \
-             above proves nothing",
-            passes.total
-        );
+    ///
+    /// A window with under two passes proves nothing. A machine that pauses for
+    /// seconds can empty one; a handler that is dead, or slower than its cadence,
+    /// empties all three.
+    fn assert_paced(what: &str, idle: impl Fn() -> IdlePasses) {
+        for _ in 0..3 {
+            let IdlePasses { in_window, window } = idle();
+            // Hand oracle: one pass per CONN_READ_TIMEOUT, 1200/200 = 6. The ceiling is
+            // 5 times that, of the window as it really ran (a paused machine lengthens
+            // it); a spinning handler reaches hundreds of thousands.
+            let expected = (window.as_nanos() / CONN_READ_TIMEOUT.as_nanos()) as u64;
+            let ceiling = expected * 5;
+            assert!(
+                in_window <= ceiling,
+                "{what} went round its loop {in_window} times in {window:?} (expected \
+                 ~{expected}, ceiling {ceiling}). It kept a read end with no writer, so \
+                 every poll reports POLLHUP and the handler is SPINNING rather than \
+                 falling back to the read-timeout cadence"
+            );
+            if in_window >= 2 {
+                return;
+            }
+        }
+        panic!("{what} went round its loop under 2 times in each of three windows");
     }
 
     /// A waker-less connection still RECEIVES its catalog pushes — the other half of

@@ -254,6 +254,23 @@ async fn an_answer_sends_the_pinned_model_one_image_and_the_images_header() {
 
 #[tokio::test(flavor = "multi_thread")]
 async fn a_late_answer_is_dropped_and_the_gate_sees_a_timeout() {
+    // A machine that pauses for seconds makes one timeout late. A deadline that
+    // is not kept makes all three late.
+    let mut latencies = Vec::new();
+    while latencies.len() < 3 {
+        let latency = timeout_latency_ms().await;
+        assert!(latency >= 200, "the deadline is 200 ms, not {latency} ms");
+        if latency < 600 {
+            return;
+        }
+        latencies.push(latency);
+    }
+    panic!("three timeouts of a 200 ms deadline took {latencies:?} ms");
+}
+
+/// How long after its start an ask with a 200 ms deadline timed out. Its reply
+/// comes after the timeout and is reported as late.
+async fn timeout_latency_ms() -> u64 {
     let gate = Arc::new(Semaphore::new(0));
     let stub = Stub::start(holding(&gate)).await;
     let dir = tempfile::tempdir().expect("tempdir");
@@ -270,10 +287,6 @@ async fn a_late_answer_is_dropped_and_the_gate_sees_a_timeout() {
         panic!("the ask is answered first");
     };
     assert_eq!(answer.outcome, Outcome::Timeout);
-    assert!(
-        answer.latency_ms.expect("latency") >= 200,
-        "the deadline is 200 ms: {answer:?}"
-    );
     gate.add_permits(1);
     let Completed::Late { answer: late, .. } = next(&rx).await else {
         panic!("the late reply follows its timeout");
@@ -281,6 +294,7 @@ async fn a_late_answer_is_dropped_and_the_gate_sees_a_timeout() {
     assert_eq!(late.outcome, Outcome::Ok, "it would have been an answer");
     task.await.expect("request task");
     assert_eq!(answer.request_sha256, late.request_sha256);
+    answer.latency_ms.expect("latency")
 }
 
 /// The next report on `rx`, waiting at most [`EYE_WAIT`]. The channel is
