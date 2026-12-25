@@ -3130,6 +3130,10 @@ async fn legacy_open_lan_graph_ingress_retains_mirror_origin_against_remote_plan
                 ix_clone,
             )
             .expect("paired consumer gateway manager");
+            paired_mgr
+                .network()
+                .expect("paired network fixture")
+                .set_retain_ingress_subscriber_for_test(true);
             let paired_sub = paired_mgr
                 .create_subscriber(&imported_clone)
                 .expect("paired local subscriber");
@@ -3155,18 +3159,19 @@ async fn legacy_open_lan_graph_ingress_retains_mirror_origin_against_remote_plan
         .expect("paired ingress still carries mirror marker"));
     let paired_probe = vector3_wire_frame(3, 30_000, 1.0, 2.0, 3.0);
     let mut paired_received = 0usize;
-    for _ in 0..10 {
+    let paired_deadline = std::time::Instant::now() + Duration::from_secs(5);
+    while std::time::Instant::now() < paired_deadline {
         *prod_next.lock().unwrap() = Some(paired_probe.clone());
         producer_graph.step(Duration::from_millis(1));
         let p_gw = Arc::clone(&paired_gw);
         let prod_gw = Arc::clone(&producer_gw);
         run_blocking("drive paired LAN refusal probe", move || {
-            let _ = p_gw
-                .lock()
+            p_gw.lock()
                 .unwrap()
                 .as_mut()
                 .expect("paired gateway active")
-                .demand_get_once();
+                .demand_get_once()
+                .expect("paired demand_get_once");
             prod_gw
                 .lock()
                 .unwrap()
@@ -3179,20 +3184,34 @@ async fn legacy_open_lan_graph_ingress_retains_mirror_origin_against_remote_plan
         paired_sub
             .try_receive(|_| paired_received += 1)
             .expect("paired try_receive");
+        if paired_mgr
+            .network()
+            .unwrap()
+            .ingress_stats(&imported_topic)
+            .unwrap()
+            .lan_refused_drops
+            > 0
+        {
+            break;
+        }
         tokio::time::sleep(Duration::from_millis(25)).await;
     }
+    let paired_stats = paired_mgr
+        .network()
+        .unwrap()
+        .ingress_stats(&imported_topic)
+        .unwrap();
     assert_eq!(
         paired_received, 0,
         "paired default must refuse unauthenticated LAN ingress frames"
     );
     assert_eq!(
-        paired_mgr
-            .network()
-            .unwrap()
-            .ingress_stats(&imported_topic)
-            .unwrap()
-            .frames,
-        0
+        paired_stats.frames, 0,
+        "paired default must not re-inject unauthenticated LAN ingress frames: {paired_stats:?}"
+    );
+    assert!(
+        paired_stats.lan_refused_drops > 0,
+        "paired default must prove an inbound LAN frame reached and was refused by the ingress callback: {paired_stats:?}"
     );
     drop(paired_sub);
     {

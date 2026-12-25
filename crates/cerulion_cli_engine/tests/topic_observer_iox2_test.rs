@@ -2044,6 +2044,12 @@ fn run_gateway_ingress_is_observable_in_both_scopes_while_daemon_mirror_refuses_
             "type_local_topics ({scope:?}) must open run-owned ingress without error: {:?}",
             typed.unread
         );
+        assert!(
+            typed.silent.contains(&run_topic),
+            "type_local_topics ({scope:?}) must open run-owned ingress rather than treating it as Absent: silent={:?} unread={:?}",
+            typed.silent,
+            typed.unread
+        );
     }
 
     // Daemon-owned mirror is STILL refused under `--local` scope.
@@ -2079,6 +2085,129 @@ fn run_gateway_ingress_is_observable_in_both_scopes_while_daemon_mirror_refuses_
         .unwrap());
     drop(_graph_consumer);
     let _local = observer_mgr.acquire_local_topic_lease(&run_topic).unwrap();
+}
+
+/// Under explicit `--local` scope (or `CERULION_NETWORK=off`), a live
+/// `topic echo` attached to a graph run-gateway ingress topic must stop and
+/// never print frames from a daemon-owned network mirror that claims the freed
+/// publisher slot after the run gateway tears down.
+#[test]
+#[serial]
+fn local_observer_on_run_ingress_stops_and_rejects_daemon_mirror_takeover() {
+    use cerulion_cli_engine::topic_cmd::{topic_echo_with_scope, TopicScope};
+    use cerulion_core::transport::network::NetworkConfig;
+    use cerulion_core::transport::{TeardownWait, TransportConfig, TransportManager};
+    use cerulion_core::wire::MaxSliceLen;
+    use cerulion_core::LanAccess;
+
+    struct Frames(std::sync::mpsc::Sender<Vec<u8>>);
+    impl std::io::Write for Frames {
+        fn write(&mut self, bytes: &[u8]) -> std::io::Result<usize> {
+            let _ = self.0.send(bytes.to_vec());
+            Ok(bytes.len())
+        }
+        fn flush(&mut self) -> std::io::Result<()> {
+            Ok(())
+        }
+    }
+
+    let root = tempfile::tempdir().unwrap();
+    let socket = root.path().join("netd.sock");
+    let _socket = EnvGuard::set("CERULION_NETD_SOCK", socket.to_str().unwrap());
+
+    for (scope, net_env, tag) in [
+        (TopicScope::Local, "", "explicit_local"),
+        (TopicScope::Automatic, "off", "env_kill"),
+    ] {
+        let _env = EnvGuard::set("CERULION_NETWORK", net_env);
+        let observer_mgr = TransportManager::get_or_init().unwrap();
+        let global_ix = observer_mgr.iox_config().clone();
+        let topic = unique_topic(&format!("run_ingress_takeover_{tag}"));
+
+        let gw_mgr = TransportManager::detached_with_config(
+            TransportConfig {
+                node_name: format!("test_run_gw_takeover_{tag}_{}", std::process::id()),
+                network: Some(NetworkConfig::default()),
+                ..Default::default()
+            },
+            global_ix,
+        )
+        .unwrap();
+        gw_mgr.network().unwrap().set_lan_access(LanAccess::Open);
+        gw_mgr
+            .register_run_ingress_topic(
+                &topic,
+                STD_MSGS_STRING_SCHEMA_HASH,
+                MaxSliceLen::const_new(256),
+            )
+            .unwrap();
+
+        let (sender, receiver) = std::sync::mpsc::channel();
+        let topic_clone = topic.clone();
+        let handle = ObserverThread::spawn(move |running| {
+            topic_echo_with_scope(&topic_clone, None, running, &mut Frames(sender), 128, scope)
+        });
+
+        // Positive control: observer attaches and prints a live run-gateway frame.
+        let gw_net = gw_mgr.network().unwrap();
+        let before_frame = build_string_frame(1, 1_000, "run-before");
+        let deadline = std::time::Instant::now() + Duration::from_secs(10);
+        let mut output = String::new();
+        while !output.contains("run-before") && std::time::Instant::now() < deadline {
+            gw_net
+                .publish_to_network(&topic, before_frame.clone())
+                .unwrap();
+            if let Ok(bytes) = receiver.recv_timeout(Duration::from_millis(50)) {
+                output.push_str(&String::from_utf8(bytes).unwrap());
+            }
+        }
+        assert!(
+            output.contains("run-before"),
+            "({tag}) observer must receive run-gateway ingress frame before teardown: {output}"
+        );
+
+        // Run gateway stops and drops both markers; the observer's subscriber
+        // keeps the SHM data service alive so a daemon-owned mirror can claim
+        // the freed publisher slot and inject a replacement frame.
+        gw_mgr.unregister_ingress_topic(&topic).unwrap();
+        assert!(!observer_mgr
+            .is_run_ingress(&topic, TeardownWait::Bounded)
+            .unwrap());
+
+        let daemon_injector = observer_mgr
+            .create_remote_ingress_injector(
+                &topic,
+                STD_MSGS_STRING_SCHEMA_HASH,
+                MaxSliceLen::const_new(256),
+            )
+            .expect("daemon mirror claims freed publisher slot after run gateway stops");
+        let daemon_frame = build_string_frame(2, 2_000, "daemon-after");
+        daemon_injector.reinject_raw(&daemon_frame);
+
+        let exit_deadline = std::time::Instant::now() + Duration::from_secs(5);
+        while !handle.is_finished() && std::time::Instant::now() < exit_deadline {
+            if let Ok(bytes) = receiver.recv_timeout(Duration::from_millis(25)) {
+                output.push_str(&String::from_utf8(bytes).unwrap());
+            }
+        }
+        while let Ok(bytes) = receiver.try_recv() {
+            output.push_str(&String::from_utf8(bytes).unwrap());
+        }
+        assert!(
+            handle.is_finished(),
+            "({tag}) local observer must exit on its own once run-gateway ingress stops"
+        );
+        let result = handle.finish();
+        assert!(
+            result.is_err(),
+            "({tag}) local observer must report source loss when run-gateway ingress stops: {result:?}"
+        );
+        assert!(
+            !output.contains("daemon-after"),
+            "({tag}) local observer must never print frames from a replacement daemon mirror: {output}"
+        );
+        drop(daemon_injector);
+    }
 }
 
 /// In automatic scope, an active run-gateway ingress topic still goes through

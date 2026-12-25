@@ -1101,6 +1101,10 @@ fn gateway_boot_rolls_back_earlier_ingress_markers_on_partial_failure() {
         "first ingress mirror-origin marker must be released on rollback"
     );
     assert!(
+        mgr.data_service_missing(&first),
+        "first ingress topic must have released its SHM data service and publisher on rollback"
+    );
+    assert!(
         mgr.data_service_missing(&blocked),
         "blocked topic must not have created a data service or publisher"
     );

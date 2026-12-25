@@ -367,17 +367,33 @@ enum ObservationGuard {
     LocalLease {
         _lease: Box<cerulion_core::transport::mirror_origin::LocalObservationLease>,
     },
+    RunIngress {
+        transport: Arc<cerulion_core::TransportManager>,
+        topic: String,
+    },
     RemoteDemand {
         _demand: Box<DemandGuard>,
     },
 }
 
 impl ScopedSubscriber {
+    fn check_run_ingress(&self) -> CliResult<()> {
+        if let ObservationGuard::RunIngress { transport, topic } = &self._guard {
+            if !transport.is_run_ingress(topic, cerulion_core::transport::TeardownWait::Bounded)? {
+                return Err(CliError::Validation(format!(
+                    "run-gateway ingress topic '{topic}' stopped; local observation ended before source change"
+                )));
+            }
+        }
+        Ok(())
+    }
+
     fn check_remote(&self) -> CliResult<()> {
         #[cfg(unix)]
         if let ObservationGuard::RemoteDemand { _demand } = &self._guard {
             _demand.check_remote()?;
         }
+        self.check_run_ingress()?;
         Ok(())
     }
 }
@@ -574,11 +590,18 @@ fn ensure_topic_available_with_selection(
         // Attach a read-only subscriber directly to the active run-owned
         // ingress stream without granting a `LocalObservationLease` and without
         // asking `netd` to open a second writer on the single-writer channel.
+        // Track the run-ingress marker so the observer stops if the run gateway
+        // exits instead of silently reading frames from a replacement daemon
+        // mirror on the freed publisher slot.
+        let guard = ObservationGuard::RunIngress {
+            transport: Arc::clone(&transport),
+            topic: topic.to_string(),
+        };
         match transport.create_subscriber_open_only(topic) {
             Ok(subscriber) => {
                 let subscriber = ScopedSubscriber {
                     subscriber,
-                    _guard: ObservationGuard::None,
+                    _guard: guard,
                 };
                 let still_mirror = transport
                     .is_network_mirror(topic, cerulion_core::transport::TeardownWait::Bounded)?;
@@ -5013,7 +5036,15 @@ fn echo_observed(
         // `decide_observer_pacing`).
         let wait_started = std::time::Instant::now();
         subscriber.check_remote()?;
+        let mut source_err: Option<CliError> = None;
         let received = subscriber.wait_for_message(OBSERVER_HEARTBEAT, |msg| {
+            if source_err.is_some() {
+                return;
+            }
+            if let Err(err) = subscriber.check_run_ingress() {
+                source_err = Some(err);
+                return;
+            }
             let header = msg.header();
             let payload = msg.payload();
             if let Some(last) = last_seq {
@@ -5068,6 +5099,9 @@ fn echo_observed(
             );
             writeln!(writer, "---").ok();
         });
+        if let Some(err) = source_err {
+            return Err(err);
+        }
 
         match received {
             // `Ok(0)` = the wait returned with nothing displayed — either the
@@ -5222,9 +5256,21 @@ pub fn topic_hz_with_selection(
         let wait_started = std::time::Instant::now();
         let before = timestamps.len();
         subscriber.check_remote()?;
-        if let Err(e) = subscriber.wait_for_message(wait, |msg| {
+        let mut source_err: Option<CliError> = None;
+        let wait_result = subscriber.wait_for_message(wait, |msg| {
+            if source_err.is_some() {
+                return;
+            }
+            if let Err(err) = subscriber.check_run_ingress() {
+                source_err = Some(err);
+                return;
+            }
             timestamps.push(msg.header().timestamp_ns);
-        }) {
+        });
+        if let Some(err) = source_err {
+            return Err(err);
+        }
+        if let Err(e) = wait_result {
             // Same SIGINT-during-blocking-wait class as `topic_echo`
             // — a Ctrl-C arriving while blocked here interrupts the wait,
             // surfacing as an `Err` indistinguishable in type from a genuine
@@ -5396,11 +5442,22 @@ pub fn topic_info_with_selection(
         TopicSource::Local => Duration::from_secs(1),
     };
     let mut captured: Option<(u64, u32, u64)> = None;
+    let mut source_err: Option<CliError> = None;
     subscriber.check_remote()?;
     let _ = subscriber.wait_for_message(wait, |msg| {
+        if source_err.is_some() {
+            return;
+        }
+        if let Err(err) = subscriber.check_run_ingress() {
+            source_err = Some(err);
+            return;
+        }
         let header = msg.header();
         captured = Some((header.schema_hash, header.sequence, header.timestamp_ns));
     });
+    if let Some(err) = source_err {
+        return Err(err);
+    }
 
     subscriber.check_remote()?;
     let Some((schema_hash, sequence, timestamp_ns)) = captured else {
