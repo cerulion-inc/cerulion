@@ -1776,40 +1776,211 @@ pub fn ament_prefix_path(lib_dir: &Path) -> Option<PathBuf> {
     Some(ament_prefix_path_under(&state_dir, lib_dir))
 }
 
+#[cfg(unix)]
+const STAGING_DIR_PREFIX: &str = ".staging-";
+#[cfg(unix)]
+const STAGING_LINK_PREFIX: &str = ".rmw-link-";
+#[cfg(unix)]
+const STAGING_LOCK_SUFFIX: &str = ".lock";
+
+#[cfg(unix)]
+fn next_staging_id() -> (u32, u64, u64) {
+    use std::collections::hash_map::RandomState;
+    use std::hash::{BuildHasher, Hasher};
+    use std::sync::atomic::{AtomicU64, Ordering};
+
+    static STAGING_SEQ: AtomicU64 = AtomicU64::new(0);
+    let pid = std::process::id();
+    let seq = STAGING_SEQ.fetch_add(1, Ordering::Relaxed);
+    let mut hasher = RandomState::new().build_hasher();
+    hasher.write_u32(pid);
+    hasher.write_u64(seq);
+    (pid, seq, hasher.finish())
+}
+
+#[cfg(unix)]
+fn same_inode(file: &std::fs::File, path: &Path) -> bool {
+    use std::os::unix::fs::MetadataExt;
+    let Ok(fd_meta) = file.metadata() else {
+        return false;
+    };
+    let Ok(path_meta) = std::fs::symlink_metadata(path) else {
+        return false;
+    };
+    fd_meta.dev() == path_meta.dev() && fd_meta.ino() == path_meta.ino()
+}
+
+#[cfg(unix)]
+fn remove_staging_path(path: &Path) {
+    let Ok(meta) = std::fs::symlink_metadata(path) else {
+        return;
+    };
+    if meta.is_dir() {
+        let _ = std::fs::remove_dir_all(path);
+    } else {
+        let _ = std::fs::remove_file(path);
+    }
+}
+
+/// Exclusive kernel-released lease (`flock`) protecting an in-progress hidden
+/// staging entry. Acquired and inode-verified BEFORE the entry is created, and
+/// unlinked/released ONLY AFTER the entry is renamed away or deleted, so a
+/// sweeper can tell live builders from killed ones without relying on PIDs.
+#[cfg(unix)]
+struct StagingLease {
+    entry_path: PathBuf,
+    lock_path: PathBuf,
+    committed: bool,
+    _lock_file: Option<std::fs::File>,
+}
+
+#[cfg(unix)]
+impl StagingLease {
+    fn acquire(dir: &Path, entry_prefix: &str) -> std::io::Result<Self> {
+        let (pid, seq, token) = next_staging_id();
+        let fallback_name = format!("{entry_prefix}{pid}-{seq}-{token:016x}");
+        for _ in 0..8 {
+            let (pid, seq, token) = next_staging_id();
+            let entry_name = format!("{entry_prefix}{pid}-{seq}-{token:016x}");
+            let entry_path = dir.join(&entry_name);
+            let lock_path = dir.join(format!("{entry_name}{STAGING_LOCK_SUFFIX}"));
+            let file = match std::fs::OpenOptions::new()
+                .create_new(true)
+                .read(true)
+                .write(true)
+                .open(&lock_path)
+            {
+                Ok(f) => f,
+                Err(e) if e.kind() == std::io::ErrorKind::AlreadyExists => continue,
+                // The lock file cannot be created (for example a read-only or
+                // quota-limited state dir that still allows the entry itself).
+                // Stage without a lease, exactly as before leases existed; the
+                // sweep never removes an entry that has no lock file.
+                Err(_) => return Ok(Self::unleased(dir, &fallback_name)),
+            };
+            match file.try_lock() {
+                Ok(()) => {}
+                Err(std::fs::TryLockError::WouldBlock) => continue,
+                // Locking failed (unsupported, or a transient error such as
+                // ENOLCK). Remove the lock file and stage without a lease: an
+                // unlocked lock file could later be taken by a sweeper, which
+                // would then delete this live entry, while an entry with no
+                // lock file is never swept.
+                Err(std::fs::TryLockError::Error(_)) => {
+                    drop(file);
+                    let _ = std::fs::remove_file(&lock_path);
+                    return Ok(Self::unleased(dir, &entry_name));
+                }
+            }
+            if !same_inode(&file, &lock_path) {
+                continue;
+            }
+            return Ok(Self {
+                entry_path,
+                lock_path,
+                committed: false,
+                _lock_file: Some(file),
+            });
+        }
+        Ok(Self::unleased(dir, &fallback_name))
+    }
+
+    /// A lease with no lock file. Its entry is never swept by other runs
+    /// (the sweep leaves entries without a lock file alone), and its own
+    /// `Drop` still removes it if it is not committed.
+    fn unleased(dir: &Path, entry_name: &str) -> Self {
+        Self {
+            entry_path: dir.join(entry_name),
+            lock_path: dir.join(format!("{entry_name}{STAGING_LOCK_SUFFIX}")),
+            committed: false,
+            _lock_file: None,
+        }
+    }
+
+    fn path(&self) -> &Path {
+        &self.entry_path
+    }
+
+    fn mark_committed(&mut self) {
+        self.committed = true;
+    }
+}
+
+#[cfg(unix)]
+impl Drop for StagingLease {
+    fn drop(&mut self) {
+        if !self.committed {
+            remove_staging_path(&self.entry_path);
+        }
+        // An unleased builder created no lock file, so it removes none.
+        if self._lock_file.is_some() {
+            let _ = std::fs::remove_file(&self.lock_path);
+        }
+    }
+}
+
+/// Best-effort cleanup of leftover hidden staging entries from killed runs.
+/// Skips any entry whose companion `.lock` file is still locked (or cannot be
+/// locked), so live builders are never disturbed. On a clean directory this is
+/// a single `read_dir` with no extra syscalls.
+#[cfg(unix)]
+fn sweep_stale_entries(dir: &Path, entry_prefix: &str) {
+    let Ok(read_dir) = std::fs::read_dir(dir) else {
+        return;
+    };
+    let mut candidates = std::collections::BTreeSet::new();
+    for entry in read_dir.flatten() {
+        let Ok(name) = entry.file_name().into_string() else {
+            continue;
+        };
+        if !name.starts_with(entry_prefix) {
+            continue;
+        }
+        let base = name.strip_suffix(STAGING_LOCK_SUFFIX).unwrap_or(&name);
+        candidates.insert(base.to_string());
+    }
+    for base in candidates {
+        let entry_path = dir.join(&base);
+        let lock_path = dir.join(format!("{base}{STAGING_LOCK_SUFFIX}"));
+        match std::fs::OpenOptions::new()
+            .read(true)
+            .write(true)
+            .open(&lock_path)
+        {
+            Ok(lock_file) => {
+                if lock_file.try_lock().is_err() {
+                    continue;
+                }
+                if !same_inode(&lock_file, &lock_path) {
+                    continue;
+                }
+                remove_staging_path(&entry_path);
+                let _ = std::fs::remove_file(&lock_path);
+            }
+            // No lock file: either a builder that could not create one, or a
+            // leftover from a build that predates lock files. Neither can be
+            // told apart from a live builder, so leave it alone.
+            Err(e) if e.kind() == std::io::ErrorKind::NotFound => {}
+            Err(_) => {}
+        }
+    }
+}
+
+#[cfg(unix)]
+fn replace_link_atomically(staged_lib: &Path, target: &Path, link: &Path) -> std::io::Result<()> {
+    let mut lease = StagingLease::acquire(staged_lib, STAGING_LINK_PREFIX)?;
+    std::os::unix::fs::symlink(target, lease.path())?;
+    std::fs::rename(lease.path(), link)?;
+    lease.mark_committed();
+    Ok(())
+}
+
 pub fn stage_ament_prefix_under(state_dir: &Path, lib_dir: &Path) -> CliResult<PathBuf> {
     if is_installed_layout(lib_dir) {
-        // Installed layout: `<prefix>/lib/librmw_cerulion.so` — the prefix
+        // Installed layout: `<prefix>/lib/librmw_cerulion.so` - the prefix
         // already has the ament shape, so no staging is needed.
         return Ok(ament_prefix_path_under(state_dir, lib_dir));
     }
-    let prefix = ament_prefix_path_under(state_dir, lib_dir);
-    let staged_lib = prefix.join("lib");
-    let link = staged_lib.join(RMW_LIB_FILENAME);
-    let target = lib_dir.join(RMW_LIB_FILENAME);
-    let stage_err = |e: std::io::Error| {
-        CliError::Validation(format!(
-            "failed to stage the minimal ament prefix at `{}`: {e}",
-            prefix.display()
-        ))
-    };
-    std::fs::create_dir_all(&staged_lib).map_err(stage_err)?;
-    match std::fs::read_link(&link) {
-        Ok(existing) if existing == target => return Ok(prefix),
-        Ok(_) => {
-            // Stale link from a different lib dir landing on the same key
-            // (practically unreachable given the hash, but never serve a
-            // wrong target silently) — refresh it.
-            std::fs::remove_file(&link).map_err(stage_err)?;
-        }
-        Err(_) => {
-            // Not a symlink: either absent (the common first run) or some
-            // stray regular file — clear the way. A failed remove of an
-            // absent path is fine; symlink creation below reports loudly.
-            let _ = std::fs::remove_file(&link);
-        }
-    }
-    #[cfg(unix)]
-    std::os::unix::fs::symlink(&target, &link).map_err(stage_err)?;
     #[cfg(not(unix))]
     return Err(CliError::Validation(
         "`cerulion ros2` is only supported on Unix platforms (LD_PRELOAD + rmw_cerulion \
@@ -1817,7 +1988,76 @@ pub fn stage_ament_prefix_under(state_dir: &Path, lib_dir: &Path) -> CliResult<P
             .to_string(),
     ));
     #[cfg(unix)]
-    Ok(prefix)
+    {
+        let prefix = ament_prefix_path_under(state_dir, lib_dir);
+        let staged_lib = prefix.join("lib");
+        let link = staged_lib.join(RMW_LIB_FILENAME);
+        let target = lib_dir.join(RMW_LIB_FILENAME);
+        let stage_err = |e: std::io::Error| {
+            CliError::Validation(format!(
+                "failed to stage the minimal ament prefix at `{}`: {e}",
+                prefix.display()
+            ))
+        };
+
+        // Fast path: prefix is already staged with the expected symlink.
+        // Still run best-effort cleanup so leftovers from a killed concurrent
+        // run do not linger once the prefix is already valid.
+        if std::fs::read_link(&link).is_ok_and(|existing| existing == target) {
+            sweep_stale_entries(state_dir, STAGING_DIR_PREFIX);
+            sweep_stale_entries(&staged_lib, STAGING_LINK_PREFIX);
+            return Ok(prefix);
+        }
+
+        std::fs::create_dir_all(state_dir).map_err(stage_err)?;
+
+        // Stage a complete prefix under an exclusive lockfile lease in a hidden
+        // sibling directory and publish it in one rename so concurrent callers
+        // never observe a half-built prefix and dot-prefixed temp dirs never
+        // match `prefix-*` globs after a crash.
+        let published = {
+            let mut lease =
+                StagingLease::acquire(state_dir, STAGING_DIR_PREFIX).map_err(stage_err)?;
+            let tmp_lib = lease.path().join("lib");
+            let tmp_link = tmp_lib.join(RMW_LIB_FILENAME);
+            std::fs::create_dir_all(&tmp_lib)
+                .and_then(|()| std::os::unix::fs::symlink(&target, &tmp_link))
+                .map_err(stage_err)?;
+
+            match std::fs::rename(lease.path(), &prefix) {
+                Ok(()) => {
+                    lease.mark_committed();
+                    true
+                }
+                Err(e)
+                    if matches!(
+                        e.kind(),
+                        std::io::ErrorKind::AlreadyExists | std::io::ErrorKind::DirectoryNotEmpty
+                    ) =>
+                {
+                    false
+                }
+                Err(e) => return Err(stage_err(e)),
+            }
+        };
+
+        if published {
+            sweep_stale_entries(state_dir, STAGING_DIR_PREFIX);
+            return Ok(prefix);
+        }
+
+        // Another caller published `prefix`, or an older/crashed run left a
+        // partial or stale prefix behind. Re-check first; if still missing or
+        // stale, repair `lib/<rmw>` via temp symlink + rename so a live symlink
+        // is never unlinked out from under another process.
+        if !std::fs::read_link(&link).is_ok_and(|existing| existing == target) {
+            std::fs::create_dir_all(&staged_lib).map_err(stage_err)?;
+            replace_link_atomically(&staged_lib, &target, &link).map_err(stage_err)?;
+        }
+        sweep_stale_entries(state_dir, STAGING_DIR_PREFIX);
+        sweep_stale_entries(&staged_lib, STAGING_LINK_PREFIX);
+        Ok(prefix)
+    }
 }
 
 /// THE production entry for `cerulion ros2 run|launch` — resolve the lib
