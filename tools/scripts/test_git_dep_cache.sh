@@ -176,6 +176,28 @@ cp "$work/Cargo.lock.pinned" "$dir/Cargo.lock"
 printf 'two repositories of one name are refused: passed\n'
 printf 'fill clones over both lockfiles and fails with either call or an absent revision: passed\n'
 
+# place: over the folders of a container job, where the clones landed three
+# levels above the workspace, and over those of a hosted runner, where that is
+# cargo's home itself.
+# place NAME WORKSPACE HOME
+place() {
+    env -u CARGO_HOME GITHUB_WORKSPACE="$work/$1/$2" HOME="$work/$1/$3" "$root/tools/scripts/git_dep_cache.sh" place > "$work/$1.out"
+}
+mkdir -p "$work/container/__w/repo/repo" "$work/container/github/home" "$work/container/.cargo/git/db"
+git clone -q --bare "$work/repo-iceoryx2" "$work/container/.cargo/git/db/iceoryx2-0"
+place container __w/repo/repo github/home
+git --git-dir="$work/container/github/home/.cargo/git/db/iceoryx2-0" cat-file -e "$iceoryx2_commit^{commit}" || fail "place did not bring the clone to cargo's home"
+grep -q 'placed the clones in' "$work/container.out" || fail "place said: $(cat "$work/container.out")"
+place container __w/repo/repo github/home || fail "a second place over the same home failed"
+mkdir -p "$work/hosted/runner/work/repo/repo" "$work/hosted/runner/.cargo/git/db"
+git clone -q --bare "$work/repo-iceoryx2" "$work/hosted/runner/.cargo/git/db/iceoryx2-0"
+place hosted runner/work/repo/repo runner
+[ ! -s "$work/hosted.out" ] || fail "place copied a directory onto itself: $(cat "$work/hosted.out")"
+mkdir -p "$work/miss/__w/repo/repo" "$work/miss/github/home"
+place miss __w/repo/repo github/home
+[ ! -e "$work/miss/github/home/.cargo" ] || fail "place made a cargo home with no clone to put there"
+printf 'place brings the clones of a container job to cargo'"'"'s home: passed\n'
+
 "$root/tools/scripts/git_dep_cache.sh" > "$work/usage.out" 2>&1 && fail "no argument was accepted"
 grep -q '^git_dep_cache: usage:' "$work/usage.out" || fail "the usage line is missing"
 printf 'test_git_dep_cache: every case passed\n'

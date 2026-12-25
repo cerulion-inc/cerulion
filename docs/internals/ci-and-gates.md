@@ -1225,8 +1225,8 @@ key. Only the `git-deps` job saves it, and `./.github/actions/setup-rust` restor
 job that calls that action has it. Cargo asks the remote only for a revision its clone lacks: a
 job with the clones reaches the build with no request to github.com, and a runner that cannot
 reach github.com does not fail there. `actions/cache` stores the path relative to the
-workspace, which is elsewhere in a container job, so the action then copies the clones to
-cargo's home. On a miss (a pull request that moves a revision) cargo
+workspace, which is elsewhere in a container job, so the action then runs
+`git_dep_cache.sh place`, which copies the clones to cargo's home. On a miss (a pull request that moves a revision) cargo
 clones as before. `git_dep_cache.sh fill` fails when a clone lacks a pinned revision, so an
 incomplete archive is never saved. The MSRV and Python client jobs install Rust without that action and do not
 restore it. `tools/scripts/test_git_dep_cache.sh` runs as a step of `lint-gates`; it also holds

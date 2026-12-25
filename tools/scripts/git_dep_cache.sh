@@ -3,6 +3,7 @@
 #
 #   tools/scripts/git_dep_cache.sh key
 #   tools/scripts/git_dep_cache.sh fill
+#   tools/scripts/git_dep_cache.sh place
 #
 # The archive is `~/.cargo/git/db`, the bare clones cargo keeps of the
 # dependencies it takes from a git repository. Cargo asks the remote only for a
@@ -21,6 +22,13 @@
 # the clones are this run's own. `fill` then looks up every pinned revision in
 # them and fails when one is absent, so an archive that would send a job back to
 # github.com is never saved, and copies them to the caller's cargo home.
+#
+# `place` runs after a restore. actions/cache stores a path relative to the
+# workspace, and the hosted runner that saves the archive has `~` three levels
+# above it. In a container job the workspace is elsewhere, so the clones land
+# three levels above that one and not in cargo's home. `place` copies them there;
+# the copy belongs to the job's user, which git requires. Where both are one
+# directory, or no clone landed, it does nothing.
 #
 # LOCKS are the lockfiles that between them name every git source of the
 # repository's lockfiles; test_git_dep_cache.sh holds that.
@@ -112,8 +120,21 @@ cmd_fill() {
     done
 }
 
+cmd_place() {
+    local landed home=${CARGO_HOME:-$HOME/.cargo}/git/db
+    [ -n "${GITHUB_WORKSPACE:-}" ] || die "place reads GITHUB_WORKSPACE, which is not set"
+    landed=$GITHUB_WORKSPACE/../../../.cargo/git/db
+    if [ ! -d "$landed" ] || [ "$landed" -ef "$home" ]; then
+        return 0
+    fi
+    mkdir -p "$home"
+    cp -Rf "$landed/." "$home/"
+    printf 'git_dep_cache: placed the clones in %s\n' "$home"
+}
+
 case "${1-}:$#" in
     key:1)  cmd_key ;;
     fill:1) cmd_fill ;;
-    *)      die "usage: git_dep_cache.sh key|fill" ;;
+    place:1) cmd_place ;;
+    *)      die "usage: git_dep_cache.sh key|fill|place" ;;
 esac
