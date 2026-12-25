@@ -798,7 +798,7 @@ fn type_local_batch(
         .collect();
     let deadline = Instant::now() + TYPED_LISTING_WAIT;
     for (topic, open) in batch.iter().zip(opened) {
-        let read = match open {
+        let read: Result<Option<u64>, String> = match open {
             Some(LocalOpen::Opened(s)) => {
                 match first_schema_hash(&s, deadline.saturating_duration_since(Instant::now())) {
                     Ok(FirstSchemaHash::Hash(h)) => Ok(Some(h)),
@@ -806,12 +806,12 @@ fn type_local_batch(
                         listing.silent.push(topic.name.clone());
                         Ok(None)
                     }
-                    Ok(FirstSchemaHash::SourceStopped(_)) => Ok(None),
-                    Err(e) => Err(e),
+                    Ok(FirstSchemaHash::SourceStopped(err)) => Err(err.to_string()),
+                    Err(e) => Err(e.to_string()),
                 }
             }
             Some(LocalOpen::Absent) | None => Ok(None),
-            Some(LocalOpen::Failed(e)) => Err(e),
+            Some(LocalOpen::Failed(e)) => Err(e.to_string()),
         };
         let hash = read.unwrap_or_else(|e| {
             tracing::warn!(topic = %topic.name, error = %e, "typed listing: the topic could not be read, so its type is unknown");

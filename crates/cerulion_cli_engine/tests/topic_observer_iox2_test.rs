@@ -2385,13 +2385,14 @@ fn topic_bw_on_run_ingress_stops_and_rejects_daemon_mirror_takeover() {
     });
 
     // Positive control: publish small run-gateway frames until `topic bw`
-    // emits its first 1 s report line.
+    // emits a real bandwidth rate line (not the silence or waiting line).
     let gw_net = gw_mgr.network().unwrap();
-    let small_frame = build_string_frame(1, 1_000_000, "a");
     let deadline = std::time::Instant::now() + Duration::from_secs(6);
     let mut seq: u32 = 1;
     let mut output = String::new();
-    while !output.contains('\n') && std::time::Instant::now() < deadline {
+    while !output.lines().any(|line| line.starts_with("bandwidth: "))
+        && std::time::Instant::now() < deadline
+    {
         let frame = build_string_frame(seq, u64::from(seq) * 50_000_000, "a");
         gw_net.publish_to_network(&topic, frame).unwrap();
         seq += 1;
@@ -2400,9 +2401,8 @@ fn topic_bw_on_run_ingress_stops_and_rejects_daemon_mirror_takeover() {
         }
     }
     assert!(
-        !output.is_empty(),
-        "topic bw must emit an initial report for run-gateway frames (sample len={}): {output:?}",
-        small_frame.len()
+        output.lines().any(|line| line.starts_with("bandwidth: ")),
+        "topic bw positive control must emit a real bandwidth rate line for run-gateway frames: {output:?}"
     );
     let initial_lines = output.lines().count();
 
@@ -2496,11 +2496,26 @@ fn typed_listing_on_run_ingress_rejects_daemon_mirror_takeover_during_wait() {
         )
         .unwrap();
 
+    // Create a second local topic (`sentinel_topic`) placed AFTER `topic` in
+    // the batch. Because `type_local_batch` opens every topic in `batch` in
+    // order before entering `TYPED_LISTING_WAIT`, observing `sentinel_topic`'s
+    // subscriber/listener attach is a deterministic happens-before barrier
+    // proving `open_genuine_local(&topic)` already passed its post-open
+    // `is_run_ingress` recheck and returned `LocalOpen::Opened`.
+    let sentinel_topic = unique_topic("run_ingress_typed_sentinel");
+    let sentinel_writer = RawTopicWriter::new(&sentinel_topic, true);
+
     let topic_clone = topic.clone();
+    let sentinel_clone = sentinel_topic.clone();
     let listing_thread = std::thread::spawn(move || {
         let (walker, _) = cerulion_core::codegen::FrameWalker::new(Vec::new());
         type_local_topics(
-            &[TopicInfo { name: topic_clone }],
+            &[
+                TopicInfo { name: topic_clone },
+                TopicInfo {
+                    name: sentinel_clone,
+                },
+            ],
             &walker,
             true,
             InternalTopics::Skip,
@@ -2508,9 +2523,14 @@ fn typed_listing_on_run_ingress_rejects_daemon_mirror_takeover_during_wait() {
         .unwrap()
     });
 
-    // Give `open_genuine_local` time to open the subscriber and enter the 1 s
-    // `TYPED_LISTING_WAIT` while the run gateway is silent.
-    std::thread::sleep(Duration::from_millis(150));
+    assert!(
+        sentinel_writer.await_connected(
+            1,
+            std::time::Instant::now() + Duration::from_secs(5),
+            || listing_thread.is_finished(),
+        ),
+        "type_local_topics must finish open_genuine_local(&topic) and open the following sentinel topic before run-gateway teardown"
+    );
 
     // Tear down the run gateway mid-wait and let a daemon mirror claim the
     // freed publisher slot and inject a valid `std_msgs/String` frame.
@@ -2528,20 +2548,29 @@ fn typed_listing_on_run_ingress_rejects_daemon_mirror_takeover_during_wait() {
         .expect("daemon mirror claims freed publisher slot during TYPED_LISTING_WAIT");
     let daemon_frame = build_string_frame(1, 1_000, "daemon-type-spoof");
     daemon_injector.reinject_raw(&daemon_frame);
+    // Also send one frame on the sentinel topic so `type_local_batch` finishes
+    // promptly instead of waiting out the full 1 s deadline on the sentinel.
+    sentinel_writer.publish_with_counts(&build_string_frame(1, 1_000, "sentinel"));
 
     let typed = listing_thread.join().unwrap();
     drop(daemon_injector);
+    drop(sentinel_writer);
 
-    assert_eq!(typed.topics.len(), 1);
+    assert_eq!(typed.topics.len(), 2);
     assert_eq!(
         typed.topics[0].ty,
         TopicType::Unknown,
         "typed listing must never type a run-ingress topic from a replacement daemon mirror frame: {typed:?}"
     );
-    assert!(
-        typed.unread.is_empty(),
-        "stopped run-ingress topic should be treated as absent, not unread: {:?}",
-        typed.unread
+    assert_eq!(
+        typed.topics[1].ty,
+        TopicType::Unnamed(STD_MSGS_STRING_SCHEMA_HASH),
+        "sentinel topic in the same batch must still be typed normally: {typed:?}"
+    );
+    assert_eq!(
+        typed.unread,
+        vec![topic.clone()],
+        "mid-wait run-ingress stop/takeover must be reported in unread (proving the listing opened the topic and caught the takeover rather than skipping it as Absent): {typed:?}"
     );
     assert!(
         !typed.silent.contains(&topic),
