@@ -5076,9 +5076,8 @@ fn a_low_rate_recording_reaches_disk_on_the_chunk_time_floor() {
     /// required 5, and the doc's own record of the 2x-widened-floor variant is 4
     /// — a margin of exactly ONE on each side, on an assertion whose comment
     /// claimed "load can only ADD closes to it". That claim is FALSE in the
-    /// direction that matters: a TIME close needs a BATCH to have been handed to
-    /// the writer, so a floor window in which a starved drain hands over nothing
-    /// closes nothing, and starvation REMOVES closes. Streaming for more floors
+    /// direction that matters: starving the writer of tap batches leaves no new
+    /// chunk to close after any pending one, so starvation REMOVES closes. Streaming for more floors
     /// than are demanded is what buys the slack, and it is nearly free in suite
     /// wall — this arm is not the critical path.
     const STREAM_FLOORS: u64 = 9;
@@ -5212,6 +5211,181 @@ fn a_low_rate_recording_reaches_disk_on_the_chunk_time_floor() {
 
     cleanup(&out);
     let _ = std::fs::remove_file(&ready);
+}
+
+#[test]
+fn a_single_frame_becomes_readable_before_a_quiet_recorder_stops() {
+    check_single_quiet_frame(None);
+}
+
+#[test]
+fn a_pending_chunk_closes_with_an_attached_quiet_ring() {
+    let ring = TraceRingOwner::create(&unique_ring_tag("timefloorquiet"), 8, 0, &["node"])
+        .expect("create trace ring");
+    check_single_quiet_frame(Some(&ring));
+}
+
+fn check_single_quiet_frame(ring: Option<&TraceRingOwner>) {
+    let mgr = make_manager(16);
+    let topic = unique_topic("timefloorquiet");
+    let out = unique_out("timefloorquiet");
+    let ready = unique_out("timefloorquiet_ready");
+    let mut pubr = publisher_with_provisioning(&mgr, &topic, 4, 16, 256);
+    let receipt = Arc::new(WriterStallGate::default());
+    let mut cfg = test_cfg(out.clone(), vec![TapSpec::attach(&topic)], ready.clone());
+    cfg.flush_interval = Duration::from_millis(30);
+    cfg.fault_inject_writer_stall_gate = Some(receipt.clone());
+    cfg.rings = ring.iter().map(|ring| ring.name().to_owned()).collect();
+    let shutdown = Arc::new(AtomicBool::new(false));
+    let handle = spawn_bagd(mgr.clone(), cfg, shutdown.clone());
+    let attached = wait_for_file(&ready, LIVENESS_CEILING)
+        && wait_until(LIVENESS_CEILING, || mgr.topic_subscriber_count(&topic) == 1);
+    let frame = build_frame(0x71F2, 0, 73, &[0x12, 0x34, 0xAB, 0xCD]);
+    if attached {
+        pubr.publish_raw(&frame).expect("publish the only frame");
+    }
+    // No ring produces records, so only the tap batch can reach the gate.
+    let received =
+        attached && wait_until(LIVENESS_CEILING, || receipt.entered.load(Ordering::Relaxed));
+    let mut readable = None;
+    let landed = received
+        && wait_until(Duration::from_secs(4), || {
+            let bytes = std::fs::read(&out).expect("open recording");
+            if bytes.ends_with(mcap::MAGIC) {
+                return false;
+            }
+            let Ok(messages) = mcap::MessageStream::new_with_options(
+                &bytes,
+                mcap::read::Options::IgnoreEndMagic.into(),
+            )
+            .and_then(Iterator::collect::<Result<Vec<_>, _>>) else {
+                return false;
+            };
+            if !messages.iter().any(|m| m.channel.topic == topic) {
+                return false;
+            }
+            readable = Some(messages);
+            true
+        });
+    let running = !handle.is_finished();
+    shutdown.store(true, Ordering::Relaxed);
+    let summary = join_bagd(handle, &shutdown, "quiet recorder").expect("clean shutdown");
+    let bytes = std::fs::read(&out).expect("finalized recording");
+    cleanup(&out);
+    let _ = std::fs::remove_file(&ready);
+
+    let finalized = mcap::MessageStream::new(&bytes)
+        .expect("finalized MCAP")
+        .collect::<Result<Vec<_>, _>>()
+        .expect("finalized messages");
+    let observed = |messages: Vec<mcap::Message<'_>>| {
+        messages
+            .into_iter()
+            .filter(|m| m.channel.topic == topic)
+            .map(|m| (m.sequence, m.log_time, m.publish_time, m.data.into_owned()))
+            .collect::<Vec<_>>()
+    };
+    let want = vec![(0, 73, 73, frame)];
+    assert!(received, "the writer never took the only frame's batch");
+    assert!(running, "recorder stopped before shutdown was requested");
+    assert_eq!(observed(finalized), want);
+    assert_eq!(summary.messages, 1);
+    assert_eq!(summary.chunks, 1);
+    assert_eq!(summary.ring_records, 0);
+    let mcap_summary = mcap::Summary::read(&bytes)
+        .expect("read MCAP summary")
+        .expect("finalized summary");
+    assert_eq!(mcap_summary.chunk_indexes.len(), 1);
+    assert!(
+        landed,
+        "the only frame reached the writer and finalized MCAP, but was not readable before shutdown"
+    );
+    assert_eq!(observed(readable.expect("open MCAP messages")), want);
+}
+
+#[test]
+fn a_quiet_empty_recorder_writes_no_chunks() {
+    let mgr = make_manager(16);
+    let topic = unique_topic("timefloorempty");
+    let out = unique_out("timefloorempty");
+    let ready = unique_out("timefloorempty_ready");
+    let _pubr = publisher(&mgr, &topic, 256);
+    let cfg = test_cfg(out.clone(), vec![TapSpec::attach(&topic)], ready.clone());
+    let shutdown = Arc::new(AtomicBool::new(false));
+    let handle = spawn_bagd(mgr, cfg, shutdown.clone());
+    let created = wait_for_file(&out, LIVENESS_CEILING);
+    let stopped_or_wrote = created
+        && wait_until(
+            Duration::from_millis(2 * cerulion_bagd::CHUNK_TIME_FLOOR_MS),
+            || {
+                handle.is_finished()
+                    || mcap::read::LinearReader::new_with_options(
+                        &std::fs::read(&out).expect("open recording"),
+                        mcap::read::Options::IgnoreEndMagic.into(),
+                    )
+                    .is_ok_and(|mut records| {
+                        records
+                            .any(|record| matches!(record, Ok(mcap::records::Record::Chunk { .. })))
+                    })
+            },
+        );
+    shutdown.store(true, Ordering::Relaxed);
+    let summary = join_bagd(handle, &shutdown, "empty recorder").expect("clean shutdown");
+    let bytes = std::fs::read(&out).expect("finalized recording");
+    cleanup(&out);
+    let _ = std::fs::remove_file(&ready);
+
+    assert!(created, "no open MCAP file to inspect");
+    assert!(!stopped_or_wrote, "empty recorder stopped or wrote a chunk");
+    assert_eq!(summary.chunks, 0);
+    let mcap_summary = mcap::Summary::read(&bytes)
+        .expect("read MCAP summary")
+        .expect("finalized summary");
+    assert!(mcap_summary.chunk_indexes.is_empty());
+}
+
+#[test]
+fn a_quiet_chunk_write_failure_stops_the_recorder_without_a_footer() {
+    let mgr = make_manager(16);
+    let topic = unique_topic("timefloorfault");
+    let out = unique_out("timefloorfault");
+    let ready = unique_out("timefloorfault_ready");
+    let mut pubr = publisher_with_provisioning(&mgr, &topic, 4, 16, 256);
+    let receipt = Arc::new(WriterStallGate::default());
+    let mut cfg = test_cfg(out.clone(), vec![TapSpec::attach(&topic)], ready.clone());
+    cfg.fault_inject_writer_stall_gate = Some(receipt.clone());
+    cfg.fault_inject_flush_chunk_failures = 1;
+    let shutdown = Arc::new(AtomicBool::new(false));
+    let handle = spawn_bagd(mgr.clone(), cfg, shutdown.clone());
+    let attached = wait_for_file(&ready, LIVENESS_CEILING)
+        && wait_until(LIVENESS_CEILING, || mgr.topic_subscriber_count(&topic) == 1);
+    if attached {
+        pubr.publish_raw(&build_frame(0x71F3, 0, 74, &[0x91, 0x82]))
+            .expect("publish the only frame");
+    }
+    let received =
+        attached && wait_until(LIVENESS_CEILING, || receipt.entered.load(Ordering::Relaxed));
+    let stopped = received && wait_until(Duration::from_secs(4), || handle.is_finished());
+    shutdown.store(true, Ordering::Relaxed);
+    let result = join_bagd(handle, &shutdown, "failed quiet recorder");
+    let bytes = std::fs::read(&out).expect("open MCAP after writer failure");
+    cleanup(&out);
+    let _ = std::fs::remove_file(&ready);
+
+    assert!(received, "the writer never took the only frame's batch");
+    assert!(stopped, "the idle write failure did not stop the recorder");
+    assert!(
+        matches!(
+            result,
+            Err(BagdError::Bag(cerulion_bag::BagError::Writev {
+                errno: libc::EIO,
+                ..
+            }))
+        ),
+        "expected the writer's I/O failure, got {result:?}"
+    );
+    assert!(bytes.starts_with(mcap::MAGIC));
+    assert!(!bytes.ends_with(mcap::MAGIC));
 }
 
 /// HIGH RATE: the SIZE threshold still fires first, well inside the time floor.
