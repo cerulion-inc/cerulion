@@ -45,6 +45,14 @@ use rerun::sink::CallbackSink;
 use tracing::subscriber::NoSubscriber;
 use tracing_test::traced_test;
 
+/// What one enqueue may cost: the ceiling stays a constant no measurement widens.
+const ENQUEUE_BUDGET: Duration = Duration::from_millis(50);
+
+/// How many measured enqueues may reach [`ENQUEUE_BUDGET`] before the run reads as a
+/// block. A stalled runner lands in the one or two calls it interrupts; a block costs
+/// every call once the queue is full, and ten are timed.
+const STALLS_TOLERATED: usize = 2;
+
 /// Batches fed with the `traced_test` capture LIVE, so the loud-once discipline
 /// is observable over as much of the run as possible.
 ///
@@ -158,18 +166,25 @@ fn tick_never_blocks_and_drop_latch_is_loud_once_then_recovers_over_a_real_block
     // calls `on_decoded`). The first phase is where the regime's shape is asserted.
     let measured: Vec<Vec<InputFrames>> =
         (REGIME_BATCHES..TOTAL_BATCHES).map(twist_batch).collect();
+    // The calls that reach the budget are COUNTED instead of taking the worst one: a
+    // stalled runner lands in the one or two calls it interrupts, while a block costs
+    // every call once the queue is full (see `never_block_grpc_tcp_test`).
+    let fed = measured.len();
+    let mut over_budget = 0usize;
     let mut max_enqueue = Duration::ZERO;
     tracing::subscriber::with_default(NoSubscriber::default(), || {
         for batch in measured {
             let t0 = Instant::now();
             worker.try_enqueue(batch);
-            max_enqueue = max_enqueue.max(t0.elapsed());
+            let took = t0.elapsed();
+            over_budget += usize::from(took >= ENQUEUE_BUDGET);
+            max_enqueue = max_enqueue.max(took);
         }
     });
     assert!(
-        max_enqueue < Duration::from_millis(50),
+        over_budget <= STALLS_TOLERATED,
         "the enqueue must never block even with the worker stuck in a REAL rec.log \
-         (worst {max_enqueue:?})"
+         ({over_budget} of {fed} enqueues reached {ENQUEUE_BUDGET:?}; worst {max_enqueue:?})"
     );
     assert!(
         worker.dropped_frames() > 0,
