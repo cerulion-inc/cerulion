@@ -1345,6 +1345,12 @@ fn cap_boundary_64_and_65_misses_match_events_and_carry_limiter_state() {
                 .all(|l| l.contains("still do not carry")),
             "n={n}: later stream must not re-open a loud warning; got {stream_warns:?}"
         );
+        assert!(
+            stream_warns
+                .iter()
+                .any(|l| l.contains("still do not carry") && l.contains("total_failures=100")),
+            "n={n}: later stream must emit its decade warning; got {stream_warns:?}"
+        );
         walk_events
     };
 
@@ -1768,5 +1774,73 @@ fn a_stream_hit_paused_before_insert_is_not_queued_after_publication() {
     assert_eq!(
         events, want,
         "stream hit paused before insert, then the build published"
+    );
+}
+
+#[test]
+fn a_stream_leading_hit_only_then_buffered_publish_does_not_recover_after_misses() {
+    let _ordered_log_test = ORDERED_LOG_TEST
+        .lock()
+        .unwrap_or_else(std::sync::PoisonError::into_inner);
+    let r = std::sync::Arc::new(BagReader::from_bytes(bag(&[kept_spec(vec![
+        frame(POSE, 1),
+        frame(STRAY_A, 2),
+        frame(STRAY_A, 3),
+    ])])));
+    r.install_hash_remap(table()).unwrap();
+    let topic = "/pose_fixed";
+    // The build publishes its two misses. The stream then reads the same two
+    // misses. Its leading hit was read before any miss, so it must not close
+    // the build's run after those misses.
+    let want = visible(vec![
+        loud_line(topic, STRAY_A, POSE),
+        suppressed_line(topic, STRAY_A, POSE, 1),
+        suppressed_line(topic, STRAY_A, POSE, 2),
+        suppressed_line(topic, STRAY_A, POSE, 3),
+    ]);
+    static INIT: std::sync::Once = std::sync::Once::new();
+    INIT.call_once(|| {
+        let _ = tracing::subscriber::set_global_default(ThreadLocalSink);
+    });
+    tracing::callsite::rebuild_interest_cache();
+    let gate = std::sync::Arc::new(cerulion_bag::reader::LegacyPublishGate::default());
+    r.set_legacy_scan_gate_for_test(std::sync::Arc::clone(&gate));
+    let walker = {
+        let r = std::sync::Arc::clone(&r);
+        std::thread::spawn(move || {
+            assert_eq!(walked(&r).len(), 3);
+        })
+    };
+    gate.wait_until_reached();
+    *ORDERED_LOGS
+        .lock()
+        .unwrap_or_else(std::sync::PoisonError::into_inner) = Some(Vec::new());
+    let stream_id = std::thread::current().id();
+    let mut stream = r.messages().unwrap();
+    let first = stream.next().unwrap().unwrap();
+    assert_eq!(first.topic, topic);
+    let walk_id = walker.thread().id();
+    gate.release();
+    walker.join().expect("the paused first walk finished");
+    let rest = stream
+        .filter_map(|m| m.ok())
+        .filter(|m| !m.topic.starts_with("__cerulion/"))
+        .count();
+    assert_eq!(rest, 2);
+    let lines = ORDERED_LOGS
+        .lock()
+        .unwrap_or_else(std::sync::PoisonError::into_inner)
+        .take()
+        .unwrap_or_default();
+    let events = hash_check_events(
+        lines
+            .into_iter()
+            .filter(|(id, _)| *id == walk_id || *id == stream_id)
+            .map(|(_, line)| line)
+            .collect(),
+    );
+    assert_eq!(
+        events, want,
+        "stream read only its leading hit before the buffered publish"
     );
 }

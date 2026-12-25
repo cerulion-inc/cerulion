@@ -1636,6 +1636,13 @@ impl BagReader {
         // in that window.
         #[cfg(any(test, feature = "test-helpers"))]
         self.pause_before_legacy_publish();
+        // A saved stream hit was read while no miss had been counted. If a
+        // stream has counted a miss since then, that miss is still waiting
+        // for this lock, and the saved hit must close its regime before the
+        // miss is logged. If no miss has been counted, the build's own misses
+        // are the next events, and applying the saved hit after them would
+        // log recovery with no valid frame in between.
+        let stream_miss_waiting = self.hash_remap_misses.load(Ordering::Acquire) > 0;
         if notes.is_overflowed() || stale_prior_misses {
             drop(latches);
             self.publish_legacy_build_checks(&built)?;
@@ -1678,8 +1685,13 @@ impl BagReader {
                     .lock()
                     .unwrap_or_else(std::sync::PoisonError::into_inner);
                 hits.pending = false;
+                if !stream_miss_waiting {
+                    hits.topics.clear();
+                }
             }
-            self.apply_deferred_hits_locked(&mut latches);
+            if stream_miss_waiting {
+                self.apply_deferred_hits_locked(&mut latches);
+            }
             drop(latches);
         }
         let _ = self.legacy.set(built);
