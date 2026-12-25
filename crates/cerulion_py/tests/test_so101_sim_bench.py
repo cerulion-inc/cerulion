@@ -203,9 +203,9 @@ def test_per_byte_baud_delay_and_timeout_behavior() -> None:
     now = late_sim.virtual_time_s
     assert any(arrival > now for arrival, _ in port._rx)
     late_sim.servos[1].extra_delay_s = 0.0
-    late_sim.servos[1].write_u16(REG_PRESENT_POSITION, 1234)
-    # The late reply still carries the earlier present position.
-    assert late_bus.read_present_positions([1]) == {1: ENCODER_MID_STEP}
+    # The late reply is from servo 1, so a request to servo 2 must not accept it.
+    with pytest.raises(So101ProtocolError, match="servo id mismatch"):
+        late_bus.read_present_positions([2])
     late_bus.disconnect()
 
     sim = SimulatedSts3215Bus(turnaround_delay_s=50e-6)
@@ -349,6 +349,30 @@ def test_torque_off_safety_invariant_retries_isolation_watchdog_and_estop() -> N
     sim.servos[3].sticky_torque_off_remaining = 2
     sim.servos[5].sticky_torque_off_remaining = 1
 
+    servo1_after_write: list[tuple[int, int]] = []
+    advance_physics = False
+    orig_factory = sim.serial_factory
+
+    def factory(port: str, baudrate: int, timeout_s: float):
+        handle = orig_factory(port, baudrate, timeout_s)
+        orig_write = handle.write
+
+        def write(data: bytes | bytearray | memoryview) -> int:
+            written = orig_write(data)
+            if advance_physics:
+                sim.step_physics(0.05)
+            servo1_after_write.append(
+                (
+                    sim.servos[1].read_u16(REG_GOAL_POSITION),
+                    sim.servos[1].read_u16(REG_PRESENT_POSITION),
+                )
+            )
+            return written
+
+        handle.write = write  # type: ignore[method-assign]
+        return handle
+
+    sim.serial_factory = factory
     bus = _make_feetech_bus(sim)
     topics = InMemoryTopicAdapter()
     with So101Bridge(
@@ -367,15 +391,30 @@ def test_torque_off_safety_invariant_retries_isolation_watchdog_and_estop() -> N
 
         # Partial command energizes ONLY servo 1 and leaves servos 2..6 OFF (no stale-goal jump).
         tx_before = len(sim.transactions)
+        trace_before = len(servo1_after_write)
+        advance_physics = True
         bridge.apply_command(
             JointCommand(stamp_ns=1_020_000_000, name=("shoulder_pan",), position=(0.05,)),
             now_ns=1_020_000_000,
         )
+        advance_physics = False
         writes = []
         for tx in sim.transactions[tx_before:]:
             if tx.instruction != INST_WRITE or tx.servo_id != 1 or not tx.tx_valid:
                 continue
             writes.append(unpack_frame(tx.tx_bytes).params)
+        # Physics advances after every write. Servo 1 must stay at its present
+        # position until the commanded goal is written, so a missing seed or
+        # torque enabled before the seed moves it toward the stale goal.
+        command_goal_seen = False
+        for goal, present in servo1_after_write[trace_before:]:
+            if goal == 3500:
+                assert present == ENCODER_MID_STEP
+            if goal not in (3500, ENCODER_MID_STEP):
+                command_goal_seen = True
+            if not command_goal_seen:
+                assert present == ENCODER_MID_STEP
+        assert command_goal_seen
         seed_at = next(
             i
             for i, params in enumerate(writes)
