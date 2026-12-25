@@ -803,9 +803,12 @@ impl PyBagWriter {
         self.lock_state().is_none()
     }
 
-    /// The `(schema_name, schema_hash)` a user topic is registered with, or
-    /// `None` when the topic is not registered.
-    fn _registered_topic_schema(&self, topic: String) -> PyResult<Option<(String, u64)>> {
+    /// The `(topic, schema_name, schema_hash, wire_fixed_size)` a user topic
+    /// is registered with, or `None` when the topic is not registered.
+    fn _registered_topic_schema(
+        &self,
+        topic: String,
+    ) -> PyResult<Option<(String, String, u64, u32)>> {
         let guard = self.lock_state();
         let open = guard.as_ref().ok_or_else(writer_closed)?;
         Ok(open
@@ -813,7 +816,7 @@ impl PyBagWriter {
             .registered_topics()
             .into_iter()
             .find(|t| t.topic == topic)
-            .map(|t| (t.schema_name, t.schema_hash)))
+            .map(|t| (t.topic, t.schema_name, t.schema_hash, t.wire_fixed_size)))
     }
 
     /// Register a topic after creation; returns its channel id. A reserved

@@ -1251,6 +1251,27 @@ def test_background_refuses_a_preregistered_bridge_topic_with_another_schema(
     assert counts.get(DEFAULT_JOINT_STATES_TOPIC, 0) == 0
 
 
+def test_background_refuses_a_preregistered_bridge_topic_with_another_wire_size(
+    tmp_path: Path,
+) -> None:
+    """A bridge topic pre-registered with another wire_fixed_size is not reused."""
+    path = tmp_path / "preregistered-other-wire-size.mcap"
+    writer = cerulion.create_bag(
+        path, [(DEFAULT_JOINT_STATES_TOPIC, "sensor_msgs/JointState", SO101_JSON_SCHEMA_HASH, 1)]
+    )
+    adapter = NativeTopicAdapter(_FakeSession(), bag_writer=writer)
+    with So101Bridge(MockSo101Bus(), adapter, rate_hz=100.0) as bridge:
+        bridge.start_background()
+        threading.Event().wait(0.3)
+        bridge.stop_background()
+        assert bridge.background_error is not None
+        assert "duplicate topic" in str(bridge.background_error)
+    writer.finalize()
+    with cerulion.open_bag(path) as bag:
+        counts = {topic.name: topic.count for topic in bag.topics()}
+    assert counts.get(DEFAULT_JOINT_STATES_TOPIC, 0) == 0
+
+
 def test_native_topic_adapter_uses_real_cerulion_message_schema_attributes(
     monkeypatch: pytest.MonkeyPatch,
 ) -> None:

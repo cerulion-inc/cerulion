@@ -1296,7 +1296,7 @@ class NativeTopicAdapter:
         self._registered_bag_topics.add(topic)
 
     def _duplicate_registration_matches(self, topic: str) -> bool:
-        """Return ``True`` when ``topic`` is already registered with this adapter's schema."""
+        """Return ``True`` when ``topic`` is already registered with the same registration this adapter would write."""
         writer = self._bag_writer
         lookup = getattr(writer, "_registered_topic_schema", None)
         if not callable(lookup):
@@ -1306,16 +1306,24 @@ class NativeTopicAdapter:
         registered = lookup(topic)
         if registered is None:
             return False
-        name, schema_hash = registered
-        if self._schema is not None:
-            from cerulion._bag import _schema_arg
+        from cerulion._bag import _topic_schema
 
-            _schemas, expected_name = _schema_arg(self._schema, None, "NativeTopicAdapter")
-            expected_hash = _schemas.schema_hash(expected_name)
+        if self._schema is not None:
+            expected = _topic_schema(topic, self._schema, None, 0, "NativeTopicAdapter")
         else:
-            expected_name = "sensor_msgs/JointState"
-            expected_hash = self._schema_hash
-        return name == expected_name and int(schema_hash) == int(expected_hash) & 0xFFFFFFFFFFFFFFFF
+            expected = _topic_schema(
+                topic, "sensor_msgs/JointState", self._schema_hash, 0, "NativeTopicAdapter"
+            )
+        if len(registered) != len(expected):
+            return False
+        reg_topic, name, schema_hash, wire_fixed_size = registered
+        exp_topic, expected_name, expected_hash, expected_size = expected
+        return (
+            reg_topic == exp_topic
+            and name == expected_name
+            and int(schema_hash) == int(expected_hash) & 0xFFFFFFFFFFFFFFFF
+            and int(wire_fixed_size) == int(expected_size)
+        )
 
     def _ensure_bound(self) -> None:
         current_tid = threading.get_ident()
