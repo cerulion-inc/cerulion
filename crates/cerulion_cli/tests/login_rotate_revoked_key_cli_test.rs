@@ -439,3 +439,44 @@ fn base64url_no_pad(input: &[u8]) -> String {
     }
     out
 }
+
+#[test]
+fn r10_login_unsupported_registration_finishes_replaced_rotation_left_by_crash() {
+    let home = tempfile::tempdir().unwrap();
+    let cwd = tempfile::tempdir().unwrap();
+    let (paths, old_seed) = seed_home(home.path());
+    // A crash after login replaced the key: journal says replaced, backup kept.
+    let new_seed = [0x43u8; 32];
+    write_secret(&paths.device_key, &new_seed);
+    write_secret(&paths.legacy_desk_key, &new_seed);
+    write_secret(&paths.identity_dir.join("device.key.bak"), &old_seed);
+    std::fs::write(
+        paths.identity_dir.join("device.key.rotation"),
+        b"replaced\n",
+    )
+    .unwrap();
+
+    let (base, _seen, handle) = spawn_mock_account_service(vec![MockReply {
+        status: "404 Not Found",
+        body: r#"{"error":"not_found"}"#.to_string(),
+    }]);
+    let output = run_login_process(home.path(), cwd.path(), &base, None);
+    shutdown_mock(&base, handle);
+    let stderr = String::from_utf8_lossy(&output.stderr);
+    assert_eq!(
+        output.status.code(),
+        Some(0),
+        "login against a service without device registration must succeed; stderr:\n{stderr}"
+    );
+    let journal = paths.identity_dir.join("device.key.rotation");
+    let publishing = paths.identity_dir.join("device.key.rotation.publishing");
+    let blocked = journal.exists()
+        && std::fs::read(&journal).unwrap().trim_ascii() == b"replaced"
+        && !publishing.exists();
+    assert!(
+        !blocked,
+        "successful login left a replaced rotation that pairing refuses; journal exists: {}, backup exists: {}",
+        journal.exists(),
+        paths.identity_dir.join("device.key.bak").exists()
+    );
+}

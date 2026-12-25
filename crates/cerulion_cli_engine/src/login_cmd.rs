@@ -2726,11 +2726,22 @@ fn register_device_for_login(
                 pending_rotation,
             })
         }
-        DeviceRegistrationAttempt::Unsupported => Ok(LoginDeviceRegistration {
-            issued: None,
-            registered_seed: None,
-            pending_rotation: PendingLoginRotation::None,
-        }),
+        DeviceRegistrationAttempt::Unsupported => {
+            // The service issues no device certificates, but a rotation left by
+            // an earlier crash is still pending. Carry it so this login marks
+            // it publishing and finishes it once auth.json is written, instead
+            // of reporting success while pairing stays blocked.
+            let pending_rotation = if has_pending_rotation_files(&layout) {
+                PendingLoginRotation::PendingReplaced { layout }
+            } else {
+                PendingLoginRotation::None
+            };
+            Ok(LoginDeviceRegistration {
+                issued: None,
+                registered_seed: None,
+                pending_rotation,
+            })
+        }
         DeviceRegistrationAttempt::Revoked { .. } => {
             auth::with_store_lock(&auth_path, || {
                 Ok((|| -> CliResult<LoginDeviceRegistration> {

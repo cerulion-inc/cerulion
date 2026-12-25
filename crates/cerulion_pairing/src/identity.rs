@@ -798,14 +798,19 @@ fn read_bounded_prefix_with_len(
     if bytes.len() > max_bytes {
         let mut seen = bytes.len() as u64;
         let mut buf = [0u8; 8192];
-        loop {
+        // Stop counting at a fixed multiple of the limit, so a huge or still
+        // growing file cannot keep this read going. A count that reaches the
+        // cap is a lower bound.
+        let cap = (max_bytes as u64).saturating_mul(OVERSIZED_COUNT_CAP_MULTIPLE);
+        while seen < cap {
             let n = file.read(&mut buf).map_err(|e| io_err(op, path, e))?;
             if n == 0 {
                 break;
             }
             seen += n as u64;
         }
-        file_len = file_len.max(seen);
+        seen = seen.min(cap);
+        file_len = file_len.max(seen).min(cap);
     }
     Ok((bytes, file_len))
 }
@@ -833,6 +838,9 @@ fn read_bounded_regular(
     }
     Ok(bytes)
 }
+
+/// Multiple of the key size limit at which counting an oversized file stops.
+const OVERSIZED_COUNT_CAP_MULTIPLE: u64 = 16;
 
 /// Largest accepted machine key file. A key is exactly 32 bytes; the bound only
 /// stops an oversized substitute from being read into memory.
@@ -1664,6 +1672,20 @@ mod rotation_recovery_tests {
         });
         match read_key_file(&path) {
             Err(PairingError::MachineKeyMalformed { len, .. }) => assert_eq!(len, 10000),
+            other => panic!("oversized key must be MachineKeyMalformed, got {other:?}"),
+        }
+    }
+
+    #[test]
+    fn r10_oversized_key_length_count_stops_at_cap() {
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("device.key");
+        let size = MAX_KEY_FILE_BYTES * 16 + 5000;
+        std::fs::write(&path, vec![7u8; size]).unwrap();
+        match read_key_file(&path) {
+            Err(PairingError::MachineKeyMalformed { len, .. }) => {
+                assert_eq!(len, MAX_KEY_FILE_BYTES * 16)
+            }
             other => panic!("oversized key must be MachineKeyMalformed, got {other:?}"),
         }
     }
