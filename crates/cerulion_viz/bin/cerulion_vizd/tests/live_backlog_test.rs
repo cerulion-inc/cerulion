@@ -1357,12 +1357,14 @@ fn a_fresh_viewer_still_gets_its_scene_while_the_live_queue_is_over_budget() {
         // ordering the plot arm does: the push that parks an OS worker has to land
         // here, in a window where nothing is being sent, rather than during that
         // viewer's connect.
-        wait_until_the_forwarder_is_parked(&handle, &rx, &flood, |seq| {
+        wait_until_the_forwarder_is_parked(&handle, &rx, &flood, |seq, left| {
             let entity = "cam/video/rendition";
             prod.send_blocking(image_frame(&store, entity, seq as i64, &rgb, w, h));
-            let _ = prod.flush_blocking(Duration::from_secs(20));
+            let _ = prod.flush_blocking(left);
         });
-        let dropped_before = flood.last.live_dropped;
+        // Read after the park: the flood's own reading can miss its last drops, and
+        // the first pressure phase would then confirm on those.
+        let dropped_before = usage(&handle, Duration::from_secs(5)).live_dropped;
 
         // The probes: a STATIC in the recording store and a BLUEPRINT chunk in its
         // own store, both above the small-message floor so misclassification
@@ -1553,7 +1555,7 @@ fn wait_until_the_forwarder_is_parked(
     handle: &re_grpc_server::MessageProxyHandle,
     rx: &re_log_channel::LogReceiver,
     flood: &Flood,
-    feed: impl Fn(usize),
+    feed: impl Fn(usize, Duration),
 ) -> Parked {
     let start = Instant::now();
     // The LEAST count the sink may report: the frames that fit, from the two constants
@@ -1617,7 +1619,8 @@ fn wait_until_the_forwarder_is_parked(
             );
         }
         if FORWARDER_PARK_HOLD_POLLS <= held && !a_frame_is_resident {
-            feed(flood.frames + parked.topped_up);
+            let left = FORWARDER_PARK_DEADLINE.saturating_sub(start.elapsed());
+            feed(flood.frames + parked.topped_up, left);
             parked.topped_up += 1;
             held = 0;
         }
@@ -1797,10 +1800,10 @@ fn a_plot_sample_survives_a_queue_full_of_camera_frames() {
         // ordering this arm cannot measure through. The signal reads the park off the
         // broadcast going still while that task is the queue's only receiver, and the
         // frame count off the receiver the arm is holding undrained.
-        wait_until_the_forwarder_is_parked(&handle, &rx, &flood, |seq| {
+        wait_until_the_forwarder_is_parked(&handle, &rx, &flood, |seq, left| {
             let entity = "cam/video/rendition";
             prod.send_blocking(image_frame(&store, entity, seq as i64, &rgb, w, h));
-            let _ = prod.flush_blocking(Duration::from_secs(20));
+            let _ = prod.flush_blocking(left);
         });
 
         // The viewer joins NOW — after the backlog, before the sample — and is
@@ -3141,10 +3144,10 @@ fn measure_plot_sample_delivery_under_pressure() {
         // with the worker already parked. Without it a figure here could come from a
         // run whose park landed mid-delivery, and the wall the arm is set against
         // would be the wall of a different apparatus.
-        wait_until_the_forwarder_is_parked(&handle, &rx, &flood, |seq| {
+        wait_until_the_forwarder_is_parked(&handle, &rx, &flood, |seq, left| {
             let entity = "cam/video/rendition";
             prod.send_blocking(image_frame(&store, entity, seq as i64, &rgb, w, h));
-            let _ = prod.flush_blocking(Duration::from_secs(20));
+            let _ = prod.flush_blocking(left);
         });
 
         // An ORDERED log of every entity path the viewer received, so a round can
