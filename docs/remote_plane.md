@@ -142,8 +142,11 @@ act verbs, work on the robot's own shared memory; with `--robot`,
   role, `topic-publish` publishes a message on a robot topic and
   `service-call` calls a robot service once. Both are refused while the
   robot's e-stop is engaged, and one already running stops when it engages.
-  They check the e-stop, not the control lease, so the deadman does not cover
-  them.
+  They also check the control lease. While another operator holds the lease,
+  both are refused with `lease_held`. If the caller's own lease lapses or is
+  preempted, a `topic-publish` still sending frames stops at its next frame,
+  and a `service-call` whose request has not gone out does not send it. A
+  lapsed lease sends nothing to the robot.
 - With observe access, `topic-snapshot` reads the newest frame of a camera
   topic as a JPEG and `topic-echo-once` reads the newest message of a topic,
   decoded.
@@ -155,9 +158,9 @@ topic and preserve its remote-access policy context.
 
 An act verb answers in one order. `topic-publish` and `service-call` check the
 e-stop first, so while it is engaged every call is refused with the e-stop
-reason. Each verb then checks its arguments (required keys, numbers, limits
-and that the message or service type is known on the robot), so such a
-malformed request is a usage error whatever the state of the topic. Only then
+reason, and check the control lease next. Each verb then checks its arguments
+(required keys, numbers, limits and that the message or service type is known
+on the robot), so such a malformed request is a usage error whatever the state of the topic. Only then
 does it check the topic's network mirror marker and remote-access policy; the
 message or request text itself is read when the publish or call runs, after
 that check. A marker that is still being torn down, because the producer or
@@ -205,49 +208,102 @@ explicit `CERULION_LAN_ACCESS=open` and warns at startup. Authenticated discover
 
 ## The deadman: a quiet operator loses the lease
 
-Actuation through a teleop handler is held by a control lease, and the holder
-must renew it inside the deadman window. Miss the window and the deadman fires,
-putting the robot into its safe frame, so an operator who goes silent, for any
-reason, is designed not to leave a robot moving.
+An operator can hold the robot's exclusive control lease with `acquire-lease`
+and keep it with `renew-lease`. A lease that is not renewed within its time to
+live (TTL) lapses. **A lapsed lease does not stop the robot.** Cerulion sends
+no stop when the operator or the link goes silent.
 
-The window ships at **500 ms**
-(`LEASE_DEADMAN_WINDOW_MS_ROBOT_CONFIRM`, `crates/cerud/src/constants.rs`).
+A lapse frees the lease, and the daemon notices it only when a later request
+checks the lease: there is no timer. What follows depends on the request:
 
-**Size it from the actuator, not from the network.** The right window is decided
-by the actuator's control-loop rate and its physical stopping distance, so a
-deployment sets it on the robot and confirms it there. The same applies to what
-the safe frame does: which actuators to zero, which brakes to engage, the ramp
-profile. The lease layer owns the permission floor only, who may stop; it emits
-no actuation of its own. Do not treat 500 ms as an actuation contract until it
-has been confirmed against your own hardware.
+- A new `acquire-lease` from any operator can take the free lease.
+- While another operator holds a live lease, `topic-publish`, `service-call`
+  and mutating rcp tool calls from other desks are refused with `lease_held`.
+  Once that lease lapses, they are no longer refused for that reason.
+- A `topic-publish` that was admitted under the caller's own lease and is
+  still sending frames stops at its next frame after the lease lapses or is
+  preempted. A `service-call` admitted the same way does not send its request
+  if the lease lapsed before the send.
+- `cerulion-remoted` checks a queued mutating rcp tool call against the lease
+  just before it forwards the call. If the lease it was admitted under has
+  lapsed, it still forwards the call, marked blocked with `lease_expired`,
+  or with `lease_held:<desk>` when another desk now holds the lease, and
+  `cerulion-rcpd` refuses it. `cerulion-rcpd` also
+  refuses a mutating call whose lease ran out while the call waited.
+- A call that already reached the graph is not cancelled by a lapse. The graph
+  node that received it decides what happens next.
+
+No lease is required by default, and no shipped client acquires or renews
+one. `cerulion topic pub --robot` sends no lease fields, and there is no user
+setting that requires a lease. So normal remote driving does not run under a
+lease. With no live lease, a mutating call from any paired desk that passes
+the other checks goes through, and a caller with no lease can send again
+after another operator's lease lapses.
+
+**A repeated `topic-publish` keeps publishing on the robot.** With `times`
+and `rate_hz`, the robot publishes the message again and again. The
+request is refused if its subscriber wait plus its frames would take longer
+than 90 s. Slow sends can stretch a run past that span, and a publish still
+running 100 s after it started is stopped. A repeat that started while its
+caller held no lease is not stopped when a lease lapses. It stops at its
+next frame, with `lease_held`, if another desk acquires the lease while it
+runs, and it does not resume when that lease lapses or is released. It is
+not stopped when the desk disconnects: the robot runs the request to its
+end and only then reads the closed connection. The actuator node's command
+timeout stays clear during a repeat only while consecutive frames arrive
+less than the timeout apart. The intended spacing is one period,
+1 / `rate_hz`, so a slow valid rate leaves longer gaps: `times` 2 at
+`rate_hz` 0.05 puts 20 s between the two frames, and still passes the 90 s
+span check. The spacing is not guaranteed. The loop follows a fixed
+schedule, so a frame that a slow send made overdue goes out at once, and
+later frames can catch up. Do not use repeats on motion topics.
+
+The lease TTL is set by `ttl_ms` on `acquire-lease`: **30 s** when omitted
+(`DEFAULT_OPS_LEASE_TTL_MS`), from 100 ms to 5 minutes
+(`MIN_OPS_LEASE_TTL_MS` to `MAX_OPS_LEASE_TTL_MS`, `crates/cerud/src/lease.rs`).
+A `renew-lease` or a repeated `acquire-lease` by the holder can change it with
+its own `ttl_ms`. When `ttl_ms` is omitted, `renew-lease` keeps the current
+TTL, while a repeated `acquire-lease` resets it to 30 s. The
+**500 ms** constant `LEASE_DEADMAN_WINDOW_MS_ROBOT_CONFIRM`
+(`crates/cerud/src/constants.rs`) is the lease state's default window. It is
+used as the TTL only for a lease granted with no TTL, and `acquire-lease`
+always passes one. `lease-status` reports it as `deadman_window_ms`.
+
+**The node that drives the actuators must stop on its own.** Give it a command
+timeout, so it stops when commands stop arriving. Only an explicit e-stop
+(`engage-estop`, or `estop` over the rcp plane) makes `cerulion-rcpd` publish
+an `estop` frame, and motion stops only if your actuator node reads that frame
+and stops. Fit the robot with a hardwired e-stop and rely on it for any stop
+that must not depend on the network, Cerulion's daemons or a graph node.
 
 ## A slow link eats the window
 
-The deadman measures wall time between renewals **on the robot**. A remote
-operator's renewals travel the control path, so the cadence the robot sees is
-your send cadence plus the one-way latency and its jitter. On a path with
-round-trip time `R` and jitter `J`, renewing every `T` keeps actuation live only
-while:
+The lease measures time between renewals **on the robot**, on the robot's
+monotonic clock. A remote operator's renewals travel the control path, so the
+cadence the robot sees is your send cadence plus the one-way latency and its
+jitter. On a path with round-trip time `R` and jitter `J`, renewing every `T`
+keeps the lease from lapsing only while:
 
 ```
-T + (R/2) + J  <  deadman_window
+T + (R/2) + J  <  lease TTL
 ```
 
-| Path | Typical round trip | Against a 500 ms window |
+| Path | Typical round trip | Against a lease with a 500 ms TTL |
 |---|---|---|
-| LAN or direct hole punch | under 5 ms | Ample. Renew every 100 ms and normal jitter never fires the deadman. |
-| Relayed wide-area | 100 to 300 ms plus jitter | Tight. One stall or a jitter burst can push a renewal past the window and fire the safe frame. |
+| LAN or direct hole punch | under 5 ms | Ample. Renew every 100 ms and normal jitter does not lapse the lease. |
+| Relayed wide-area | 100 to 300 ms plus jitter | Tight against a 500 ms TTL. One stall or a jitter burst can push a renewal past the TTL and lapse the lease. |
 
-That is the intended failure: a degraded control link produces a stop, not a
-runaway. Size the window for the worst latency the paths you allow teleop over
-can produce.
+A lapse on a slow link frees the lease. It does not stop the robot, so a
+degraded control link can leave a robot moving on its last command. Size the
+TTL for the worst latency the paths you allow control over can produce, and
+give the actuator node its own command timeout.
 
 **Relayed paths are not refused.** Authorization does not look at the path, so a
-teleop handler will not refuse a relayed connection, including relay fallback:
-degraded latency is designed to drive a safe frame through the deadman rather
-than a silent runaway. A teleop client should show the operator the live
-control-path round trip and warn as it approaches the window, rather than
-quietly downgrading.
+teleop handler will not refuse a relayed connection, including relay fallback.
+A slow relayed path can lapse the lease, and a lapse sends no stop. A teleop
+client should show the operator the live
+control-path round trip and warn as `T + (R/2) + J` approaches the lease TTL,
+rather than quietly downgrading.
 
 ## E-stop does not wait behind another session
 
@@ -327,18 +383,21 @@ daemon's 512-thread blocking pool with one another.
 The lease names its holder, and the e-stop its engager, by a session token,
 and the remote plane uses the TLS-authenticated device key as that token
 (`engage-estop` records its engager by that key). The key is stable per pairing, unlike the
-connection id. A link that drops and reopens inside the deadman window
-re-presents the same identity, so a teleop handler renews the same lease: no
+connection id. A link that drops and reopens before the lease TTL runs
+out re-presents the same identity, so a teleop handler renews the same lease: no
 fresh grant, no re-arbitration, no gap in actuation. An engaged e-stop stays
 engaged across a dropped connection and its reconnect while `cerulion-remoted`
 keeps running, and an engage from a second paired device keeps the first
-engager on record. No verb clears it; any exit of `cerulion-remoted` does: a
-crash, a stop or restart of `cerulion-netd` (which stops `cerulion-remoted`
-too) or a restart of the machine. After a crash, `cerulion-netd` starts it
-again, after a wait of at least 5 s, only while this machine still serves. So while you need the e-stop
-engaged, engage it again after any reconnect. A
-drop **longer** than the window lapses the lease under the deadman contract,
-which is correct: the operator is gone.
+engager on record. The `clear-estop` verb clears it. It is persisted to
+`estop.latch`, so it also stays engaged across a crash, a stop or restart of
+`cerulion-netd` (which stops `cerulion-remoted` too) or a restart of the
+machine. After a crash, `cerulion-netd` starts `cerulion-remoted` again, after
+a wait of at least 5 s, only while this machine still serves. A
+drop **longer** than the lease TTL lapses the lease. The lapse frees the lease
+and sends no stop, so the robot keeps doing what its last command told it.
+An actuator node's command timeout helps only once commands stop arriving. A
+repeated `topic-publish` keeps sending commands on the robot, and a dropped
+desk connection does not stop it.
 
 ## It never bricks offline
 
