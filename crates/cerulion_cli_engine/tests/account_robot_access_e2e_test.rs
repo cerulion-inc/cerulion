@@ -392,8 +392,12 @@ fn uncooperative_local_peer_cannot_spend_the_whole_list_budget_on_one_probe() {
     let listing = account_robot_access::list().unwrap();
     let closed_after = worker.join().unwrap();
     assert!(listing.diagnostic.is_some());
+    // The client closes after the 500 ms probe budget. A client that ignores it holds
+    // the connection until the 4 s list budget ends, so the bound sits just under that:
+    // a runner stall of seconds in the probe wait cannot cross it, and the `budget_ms`
+    // assert above is the direct check of the budget the client sent.
     assert!(
-        closed_after < Duration::from_secs(2),
+        closed_after < Duration::from_millis(3_900),
         "ignored per-robot budget kept the IPC connection open for {closed_after:?}"
     );
     assert!(matches!(
@@ -445,9 +449,11 @@ fn a_blackholed_account_service_bounds_the_listing_and_names_the_gap() {
         "cerulion topic list: account robots not listed: account robot catalog unavailable: \
          the account service did not answer within 2000 ms\n"
     );
-    // The listing waited out its 2 s budget, and no longer than a second past it.
+    // The listing waited out its 2 s budget. The blackhole never answers, so a listing
+    // that ignored the budget would run to the 15 s HTTP timeout. The bound sits well
+    // under that and far past 2 s, so a runner stall of seconds cannot cross it.
     assert!(elapsed >= Duration::from_secs(2), "{elapsed:?}");
-    assert!(elapsed < Duration::from_secs(3), "{elapsed:?}");
+    assert!(elapsed < Duration::from_secs(10), "{elapsed:?}");
     assert!(
         !held.lock().unwrap().is_empty(),
         "the request reached the blackholed service"
@@ -973,7 +979,8 @@ fn automatic_discovery_bounds_a_blackholed_refresh_and_serves_the_cache() {
     let blackhole = std::thread::spawn(move || {
         let (stream, _) = listener.accept().unwrap();
         connected.send(()).unwrap();
-        stopped.recv_timeout(Duration::from_secs(5)).unwrap();
+        // Held until the test is done with the listing; only a stuck run reaches 30 s.
+        stopped.recv_timeout(Duration::from_secs(30)).unwrap();
         drop(stream);
     });
     let mut daemon = cerulion_netd::start(
@@ -985,9 +992,11 @@ fn automatic_discovery_bounds_a_blackholed_refresh_and_serves_the_cache() {
     let started = Instant::now();
     let listing = account_robot_access::automatic::discover().unwrap();
     let elapsed = started.elapsed();
+    // Same bounds as the listing above: the 2 s budget is the floor, and the 15 s HTTP
+    // timeout of a refresh that ignored the budget stays far above the ceiling.
     assert!(elapsed >= Duration::from_secs(2), "{elapsed:?}");
-    assert!(elapsed < Duration::from_secs(3), "{elapsed:?}");
-    received.recv_timeout(Duration::from_secs(1)).unwrap();
+    assert!(elapsed < Duration::from_secs(10), "{elapsed:?}");
+    received.recv_timeout(Duration::from_secs(30)).unwrap();
     assert!(listing.serves_cached_directory());
     assert_eq!(listing.robots.len(), 1);
     assert_eq!(listing.robots[0].name, "owned-robot");

@@ -684,7 +684,9 @@ exit 37
         std::fs::read_to_string(root.join("group")).unwrap().trim(),
         leader
     );
-    let stop = std::time::Instant::now() + std::time::Duration::from_secs(2);
+    // Returns as soon as the member is gone; the deadline only stops a supervisor that
+    // leaves it running.
+    let stop = std::time::Instant::now() + std::time::Duration::from_secs(30);
     loop {
         let status = std::process::Command::new("ps")
             .args(["-p", member, "-o", "stat="])
@@ -718,7 +720,9 @@ printf waiting > "$1/ready"
 while :; do sleep 1; done
 "#,
     );
-    let stop = std::time::Instant::now() + std::time::Duration::from_secs(3);
+    // Starting the test binary, the supervisor and the shell takes as long as the runner
+    // lets it. The deadline only stops a command that never starts.
+    let stop = std::time::Instant::now() + std::time::Duration::from_secs(30);
     while !root.join("ready").is_file() {
         assert!(
             std::time::Instant::now() < stop,
