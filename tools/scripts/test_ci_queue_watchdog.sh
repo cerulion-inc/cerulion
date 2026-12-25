@@ -766,7 +766,7 @@ new_case no_run
 runs | answer GET "$LIST"
 run_case
 expect_status 2
-expect_output "no merge-queue run of ci.yml for commit $SHA appeared within 1800 s"
+expect_output "no merge-queue run of ci.yml for commit $SHA appeared within 1785 s"
 expect_reads 0
 [ "$(grep -Fxc -- "api $LIST" "$case_dir/calls")" -eq 45 ] || fail "$case_name: expected 45 run listings"
 [ "$(grep -Fxc -- "api $NEWEST" "$case_dir/calls")" -eq 45 ] || fail "$case_name: expected 45 reads of the newest runs"

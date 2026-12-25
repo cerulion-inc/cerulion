@@ -96,7 +96,7 @@ set -euo pipefail
 WORKFLOW=ci.yml
 POLL_SECONDS=60
 # The run is looked for FIND_TRIES times FIND_SECONDS apart, then
-# FIND_SLOW_TRIES times POLL_SECONDS apart: 30 minutes in all.
+# FIND_SLOW_TRIES times POLL_SECONDS apart: 1785 s, almost 30 minutes, in all.
 FIND_TRIES=20
 FIND_SECONDS=15
 FIND_SLOW_TRIES=25
@@ -221,7 +221,7 @@ while :; do
         die "${count} runs of ${WORKFLOW} carry commit ${sha} ($(printf '%s' "$ids" | tr '\n' ' ')): which one to watch cannot be told" 2
     [ "$count" -eq 0 ] || break
     [ "$try" -lt "$((FIND_TRIES + FIND_SLOW_TRIES))" ] ||
-        die "no merge-queue run of ${WORKFLOW} for commit ${sha} appeared within $((FIND_TRIES * FIND_SECONDS + FIND_SLOW_TRIES * POLL_SECONDS)) s" 2
+        die "no merge-queue run of ${WORKFLOW} for commit ${sha} appeared within $(((FIND_TRIES - 1) * FIND_SECONDS + FIND_SLOW_TRIES * POLL_SECONDS)) s" 2
     if [ "$try" -lt "$FIND_TRIES" ]; then
         sleep "$FIND_SECONDS"
     else
