@@ -1804,7 +1804,11 @@ fn a_stream_leading_hit_only_then_buffered_publish_does_not_recover_after_misses
     });
     tracing::callsite::rebuild_interest_cache();
     let gate = std::sync::Arc::new(cerulion_bag::reader::LegacyPublishGate::default());
-    r.set_legacy_scan_gate_for_test(std::sync::Arc::clone(&gate));
+    // Pause after the scan and the locked miss-count re-read, immediately
+    // before the buffered notes are published. The stream then reads only
+    // its leading valid frame while publication cannot proceed, so that hit
+    // is saved before the publish decision on every run.
+    r.set_legacy_publish_gate_for_test(std::sync::Arc::clone(&gate));
     let walker = {
         let r = std::sync::Arc::clone(&r);
         std::thread::spawn(move || {
