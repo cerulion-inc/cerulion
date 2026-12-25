@@ -1622,6 +1622,30 @@ fn ensure_cached_injector(
 /// its send time, and a request older than `max_age` when its frame is about
 /// to go out (checked under `send_gate`, so slot retries count) is refused
 /// unsent.
+/// Test-only signal fired when a publish enters its subscriber wait.
+/// Shipped builds have no such hook.
+#[cfg(test)]
+static SUBSCRIBER_WAIT_ENTERED: std::sync::Mutex<Option<std::sync::Arc<dyn Fn() + Send + Sync>>> =
+    std::sync::Mutex::new(None);
+
+#[cfg(test)]
+fn note_subscriber_wait_entered() {
+    let hook = SUBSCRIBER_WAIT_ENTERED
+        .lock()
+        .unwrap_or_else(|e| e.into_inner())
+        .clone();
+    if let Some(hook) = hook {
+        hook();
+    }
+}
+
+#[cfg(test)]
+fn set_subscriber_wait_entered_hook(hook: Option<std::sync::Arc<dyn Fn() + Send + Sync>>) {
+    *SUBSCRIBER_WAIT_ENTERED
+        .lock()
+        .unwrap_or_else(|e| e.into_inner()) = hook;
+}
+
 #[allow(clippy::too_many_arguments)]
 fn publish_on_manager(
     manager: &TransportManager,
@@ -1660,6 +1684,8 @@ fn publish_on_manager(
     // `cerulion_msgio::publish::publish_message_gated`, without holding the
     // injector lock across sleeps.
     if !wait_subscribers.is_zero() {
+        #[cfg(test)]
+        note_subscriber_wait_entered();
         let wait_until = Instant::now() + wait_subscribers;
         while running.load(std::sync::atomic::Ordering::Relaxed) && Instant::now() < wait_until {
             if admission
@@ -3708,6 +3734,7 @@ mod tests {
     }
 
     #[test]
+    #[serial_test::serial]
     fn remote_publish_slow_run_stops_early_on_injected_and_process_transports() {
         let manager =
             cerulion_core::TransportManager::init(cerulion_core::TransportConfig::default())
@@ -3774,13 +3801,12 @@ mod tests {
             liveness_probe: None,
             request_read_at: None,
         };
-        let t = std::thread::spawn(move || {
-            std::thread::sleep(Duration::from_millis(60));
-            trigger.store(true, Ordering::Release);
-        });
-        let started = Instant::now();
-        let err = verb
-            .execute_with_context(
+        let (entered_tx, entered_rx) = mpsc::channel();
+        set_subscriber_wait_entered_hook(Some(Arc::new(move || {
+            let _ = entered_tx.send(());
+        })));
+        let worker = std::thread::spawn(move || {
+            verb.execute_with_context(
                 &caller,
                 &json!({
                     "topic": topic,
@@ -3791,8 +3817,17 @@ mod tests {
                 }),
                 &ctx,
             )
+        });
+        entered_rx
+            .recv_timeout(Duration::from_secs(5))
+            .expect("subscriber wait was not entered before cancel");
+        let started = Instant::now();
+        trigger.store(true, Ordering::Release);
+        let err = worker
+            .join()
+            .unwrap()
             .expect_err("cancel during wait must stop with zero published");
-        t.join().unwrap();
+        set_subscriber_wait_entered_hook(None);
         assert!(
             started.elapsed() < Duration::from_secs(2),
             "cancel took too long: {:?}",
@@ -3842,6 +3877,7 @@ mod tests {
 
     #[test]
     #[ignore = "measurement bench: prints first-to-last overshoot over 30 runs idle and loaded"]
+    #[serial_test::serial]
     fn measure_exact_500ms_overshoot_idle_and_loaded() {
         let manager =
             cerulion_core::TransportManager::init(cerulion_core::TransportConfig::default())
@@ -4796,6 +4832,7 @@ mod tests {
     }
 
     #[test]
+    #[serial_test::serial]
     fn remote_publish_errors_from_this_change_never_contain_two_consecutive_spaces() {
         let manager =
             cerulion_core::TransportManager::init(cerulion_core::TransportConfig::default())
@@ -4877,27 +4914,50 @@ mod tests {
             liveness_probe: None,
             request_read_at: None,
         };
-        let t = std::thread::spawn(move || {
-            std::thread::sleep(Duration::from_millis(150));
-            trigger.store(true, Ordering::Release);
+        let mid_topic = format!("/spaces_closed_mid_{pid}");
+        let sub = manager
+            .create_subscriber(&mid_topic)
+            .expect("subscriber attaches");
+        let mid_verb = TopicPublishVerb::new(lease()).with_transport(Arc::clone(&manager));
+        let mid_args = json!({
+            "topic": mid_topic,
+            "type": "std_msgs/String",
+            "message": {"data": "x"},
+            "times": 6,
+            "rate_hz": 10.0,
+            "wait_subscribers_s": 0.0,
         });
-        texts.push(
-            verb.execute_with_context(
-                &caller,
-                &json!({
-                    "topic": format!("/spaces_closed_mid_{pid}"),
-                    "type": "std_msgs/String",
-                    "message": {"data": "x"},
-                    "times": 6,
-                    "rate_hz": 10.0,
-                    "wait_subscribers_s": 0.0,
-                }),
-                &mid,
-            )
-            .expect_err("close mid-publish stops")
-            .to_string(),
+        let mid_caller = caller.clone();
+        let worker =
+            std::thread::spawn(move || mid_verb.execute_with_context(&mid_caller, &mid_args, &mid));
+        let first_frame_deadline = Instant::now() + Duration::from_secs(5);
+        let mut saw_first = false;
+        while Instant::now() < first_frame_deadline {
+            if sub.try_receive(|_| {}).expect("try_receive") > 0 {
+                saw_first = true;
+                break;
+            }
+            if worker.is_finished() {
+                break;
+            }
+            std::thread::yield_now();
+        }
+        assert!(
+            saw_first,
+            "mid-publish cancel must wait until the first frame is published"
         );
-        t.join().unwrap();
+        trigger.store(true, Ordering::Release);
+        let mid_text = worker
+            .join()
+            .unwrap()
+            .expect_err("close mid-publish stops")
+            .to_string();
+        assert!(
+            mid_text.contains("the publish was stopped after ")
+                && mid_text.contains("because the client connection closed"),
+            "expected a mid-publish connection-closed error, got: {mid_text}"
+        );
+        texts.push(mid_text);
 
         // Client liveness not confirmed after an aged wait.
         let unconfirmed = ExecutionContext {
@@ -4935,6 +4995,7 @@ mod tests {
         target_os = "macos",
         ignore = "real-time pacing depends on sleep wakeups, which GitHub's macOS runners delay by tens of ms; runs on Linux"
     )]
+    #[serial_test::serial]
     fn frames_after_a_slow_client_probe_keep_their_rate_on_both_transports() {
         let pid = std::process::id();
         for injected in [true, false] {
@@ -5083,6 +5144,7 @@ mod tests {
     }
 
     #[test]
+    #[serial_test::serial]
     fn controlled_clock_exact_500ms_request_is_allowed_and_finishes_on_both_transports() {
         let manager =
             cerulion_core::TransportManager::init(cerulion_core::TransportConfig::default())
@@ -5103,6 +5165,7 @@ mod tests {
     }
 
     #[test]
+    #[serial_test::serial]
     fn controlled_clock_span_over_500ms_but_under_550ms_finishes_on_both_transports() {
         let manager =
             cerulion_core::TransportManager::init(cerulion_core::TransportConfig::default())
@@ -5125,6 +5188,7 @@ mod tests {
     }
 
     #[test]
+    #[serial_test::serial]
     fn controlled_clock_span_just_past_550ms_stops_with_the_sent_count_on_both_transports() {
         let manager =
             cerulion_core::TransportManager::init(cerulion_core::TransportConfig::default())
@@ -5156,6 +5220,7 @@ mod tests {
     }
 
     #[test]
+    #[serial_test::serial]
     fn controlled_clock_time_before_the_first_message_and_after_the_last_is_not_counted() {
         let manager =
             cerulion_core::TransportManager::init(cerulion_core::TransportConfig::default())
