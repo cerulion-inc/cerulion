@@ -1403,3 +1403,79 @@ fn prior_stream_miss_recovered_by_in_cap_first_walk_emits_recovery() {
     );
     assert_eq!(r2.hash_remap_miss_count(), 4);
 }
+
+/// Start capturing tracing events on the calling thread.
+fn start_capture() {
+    static INIT: std::sync::Once = std::sync::Once::new();
+    INIT.call_once(|| {
+        let _ = tracing::subscriber::set_global_default(ThreadLocalSink);
+    });
+    tracing::callsite::rebuild_interest_cache();
+    CAPTURED_LOGS.with(|slot| *slot.borrow_mut() = Some(Vec::new()));
+}
+
+/// Stop capturing on the calling thread and return its events.
+fn stop_capture() -> Vec<String> {
+    CAPTURED_LOGS.with(|slot| slot.borrow_mut().take().unwrap_or_default())
+}
+
+fn kept_probe_reader() -> BagReader {
+    let r = BagReader::from_bytes(bag(&[kept_spec(vec![
+        frame(POSE, 1),
+        frame(STRAY_A, 2),
+        frame(STRAY_A, 3),
+        frame(STRAY_B, 4),
+    ])]));
+    r.install_hash_remap(table()).unwrap();
+    r
+}
+
+/// A message stream that runs to completion before the first frame walk, and
+/// the same stream run while that walk is paused after its checks and before
+/// it publishes them, must log the same hash-check events. The leading frame
+/// carries the recorded hash, so the build records no hit for it unless a
+/// regime was already open when the build started.
+#[test]
+fn a_stream_inside_the_legacy_publish_window_logs_like_a_stream_before_the_walk() {
+    let topic = "/pose_fixed";
+    let want = visible(vec![
+        loud_line(topic, STRAY_A, POSE),
+        suppressed_line(topic, STRAY_A, POSE, 1),
+        suppressed_line(topic, STRAY_B, POSE, 2),
+        recovery_line(topic, 2),
+        loud_line(topic, STRAY_A, POSE),
+        suppressed_line(topic, STRAY_A, POSE, 1),
+        suppressed_line(topic, STRAY_B, POSE, 2),
+    ]);
+
+    let ordered = kept_probe_reader();
+    let ordered_events = hash_check_events(captured_events(|| {
+        assert_eq!(streamed(&ordered).len(), 4);
+        assert_eq!(walked(&ordered).len(), 4);
+    }));
+    assert_eq!(ordered_events, want, "stream first, then the first walk");
+
+    let raced = std::sync::Arc::new(kept_probe_reader());
+    let gate = std::sync::Arc::new(cerulion_bag::reader::LegacyPublishGate::default());
+    raced.set_legacy_publish_gate_for_test(std::sync::Arc::clone(&gate));
+    let walker = {
+        let raced = std::sync::Arc::clone(&raced);
+        std::thread::spawn(move || {
+            start_capture();
+            assert_eq!(walked(&raced).len(), 4);
+            stop_capture()
+        })
+    };
+    gate.wait_until_reached();
+    let stream_events = captured_events(|| {
+        assert_eq!(streamed(&raced).len(), 4);
+    });
+    gate.release();
+    let walk_events = walker.join().expect("the paused first walk finished");
+    let mut raced_events = hash_check_events(stream_events);
+    raced_events.extend(hash_check_events(walk_events));
+    assert_eq!(
+        raced_events, want,
+        "stream inside the publish window, then the walk publishes"
+    );
+}
