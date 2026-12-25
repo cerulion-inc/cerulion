@@ -863,7 +863,8 @@ async fn the_65th_connection_is_refused(last: bool) -> bool {
 
     const UNPAIRED_CAP: usize = 64;
     /// A refusal at the cap comes at once; the 10 s handshake deadline is no refusal.
-    const CAP_CLOSE_WAIT: Duration = Duration::from_secs(5);
+    /// It is asked for up to three times, so a paused machine costs one try.
+    const CAP_CLOSE_WAIT: Duration = Duration::from_secs(2);
     const CAP_REASON: &[u8] = b"unpaired session cap";
     const CLIENT_ENDPOINTS: usize = 4;
     const MAX_CONCURRENT_DIALS: usize = 8;
