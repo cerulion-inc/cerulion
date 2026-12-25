@@ -1372,12 +1372,22 @@ mod tests {
                 .env(CHILD, "1")
                 .output()
                 .expect("spawn isolated level capture");
+            let stdout = String::from_utf8_lossy(&output.stdout);
+            let stderr = String::from_utf8_lossy(&output.stderr);
+            // The child prints its completion marker before libtest writes "ok",
+            // so the test name and "ok" are on separate lines.
+            let ran_this_test = stdout.contains(
+                "test discovery::tests::consecutive_malformed_pei_samples_stay_at_debug_level ...",
+            ) && stdout.lines().any(|line| line.trim() == "ok");
+            let exactly_one_passed = stdout.contains("test result: ok. 1 passed; 0 failed");
+            let finished = stdout.contains("level capture child finished");
             assert!(
-                output.status.success(),
-                "isolated level capture failed:
+                output.status.success() && ran_this_test && exactly_one_passed && finished,
+                "isolated level capture must run exactly this test and pass, status {}:
 {}{}",
-                String::from_utf8_lossy(&output.stdout),
-                String::from_utf8_lossy(&output.stderr)
+                output.status,
+                stdout,
+                stderr
             );
             return;
         }
@@ -1427,6 +1437,7 @@ mod tests {
             loud, 1,
             "only the first malformed sample of a run is warned, got {events:?}"
         );
+        println!("level capture child finished");
     }
 
     /// Only a deserialization error is a ros_discovery_info decode failure;
