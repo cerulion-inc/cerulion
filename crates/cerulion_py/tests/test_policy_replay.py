@@ -1390,3 +1390,22 @@ def test_observation_delay_ns_single_late_pair_keeps_dropped_index_and_scan_memo
     assert paired == [(n * 10, n * 10), (58, 55)]
     assert max_dropped_len <= 2
     assert peak_bytes < 64 * 1024
+
+
+def test_observation_delay_ns_one_shot_pairs_a_kept_observation_after_pruned_drops():
+    # One-shot records, delay 80. Action 22 at 144 has cutoff 64 and pairs
+    # observation 12 at 53, which is still in history. No released observation
+    # is newer than 53 and at or before 64, so the replay must not raise.
+    rows = [('/o', 1, 31), ('/o', 25, 174), ('/a', 18, 148), ('/o', 19, 149), ('/a', 4, 72), ('/o', 14, 93), ('/a', 28, 182), ('/o', 5, 22), ('/o', 30, 254), ('/o', 7, 71), ('/o', 26, 193), ('/a', 11, 39), ('/o', 32, 267), ('/o', 16, 142), ('/a', 15, 80), ('/a', 31, 279), ('/o', 12, 53), ('/o', 17, 171), ('/o', 24, 203), ('/o', 10, 19), ('/a', 13, 8), ('/a', 6, 0), ('/o', 0, 0), ('/a', 8, 17), ('/o', 23, 174), ('/a', 22, 144), ('/a', 20, 78), ('/o', 3, 27), ('/o', 27, 179), ('/o', 21, 197), ('/o', 9, 34), ('/o', 29, 228), ('/a', 2, 20)]
+
+    def one_shot():
+        for topic, sequence, log_time_ns in rows:
+            yield topic, timed_record(sequence, [float(sequence)], log_time_ns)
+
+    steps = list(RecordedSteps(one_shot(), "/o", "/a", observation_delay_ns=80))
+    assert [(s.action.sequence, s.observation["/o"].sequence) for s in steps] == [
+        (18, 1),
+        (28, 14),
+        (31, 26),
+        (22, 12),
+    ]

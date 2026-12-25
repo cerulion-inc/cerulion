@@ -221,6 +221,12 @@ class RecordedSteps:
         # O(1) memory; a second speculative scan in a different pruned gap
         # restores compact 8-byte timestamps directly into _dropped_ns.
         self._scanned_gaps = False
+        # Dropped log times pruned from _dropped_ns on a one-shot iterator.
+        # They stay available so pairing can tell whether a released
+        # observation is still the one an action should use.
+        self._oneshot_pruned: dict[str, array[int]] = {
+            topic: array("Q") for topic in self.observation_topics
+        }
 
     def __iter__(self) -> Iterator[Step]:
         return self
@@ -277,6 +283,21 @@ class RecordedSteps:
         # kept observation are removed.
         k = bisect_right(dropped, history[0].log_time_ns)
         if k > 1:
+            if self._reread is None:
+                # One-shot records cannot be read again, so a pruned timestamp
+                # cannot be recovered if a later, older observation is still in
+                # history and needs it. Move the pruned timestamps into a
+                # compact side array and keep deciding from the exact set.
+                side = self._oneshot_pruned[topic]
+                for ts in dropped[1:k]:
+                    if not side or ts > side[-1]:
+                        side.append(ts)
+                    elif ts < side[-1]:
+                        pos = bisect_right(side, ts)
+                        if pos == 0 or side[pos - 1] != ts:
+                            side.insert(pos, ts)
+                del dropped[1:k]
+                return
             removed_max = dropped[k - 1]
             prev = self._pruned_max[topic]
             if prev is None or removed_max > prev:
@@ -307,6 +328,7 @@ class RecordedSteps:
             # an earlier file position, because equal log times leave the
             # sorted history from the front first.
             dropped = self._dropped_ns[topic]
+            side = self._oneshot_pruned[topic]
             if not dropped:
                 confirmed = False
                 maybe = False
@@ -318,6 +340,10 @@ class RecordedSteps:
                 confirmed = (
                     dropped[-1] > floor
                     and bisect_right(dropped, cutoff) > bisect_right(dropped, floor)
+                ) or (
+                    bool(side)
+                    and side[-1] > floor
+                    and bisect_right(side, cutoff) > bisect_right(side, floor)
                 )
                 if confirmed:
                     maybe = False
@@ -474,6 +500,7 @@ class RecordedSteps:
             _insert_observation(kept, record)
         self._history = history
         self._dropped_ns = {topic: array("Q") for topic in self.observation_topics}
+        self._oneshot_pruned = {topic: array("Q") for topic in self.observation_topics}
         self._pruned_max = {topic: None for topic in self.observation_topics}
         self._clear_gap = {topic: None for topic in self.observation_topics}
         self._scanned_gaps = False
@@ -520,6 +547,7 @@ class RecordedSteps:
                     self._drop_topic(topic, cutoff)
         self._history.clear()
         self._dropped_ns.clear()
+        self._oneshot_pruned.clear()
         self._pruned_max.clear()
         self._clear_gap.clear()
         self._latest.clear()
