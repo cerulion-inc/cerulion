@@ -803,6 +803,19 @@ impl PyBagWriter {
         self.lock_state().is_none()
     }
 
+    /// The `(schema_name, schema_hash)` a user topic is registered with, or
+    /// `None` when the topic is not registered.
+    fn _registered_topic_schema(&self, topic: String) -> PyResult<Option<(String, u64)>> {
+        let guard = self.lock_state();
+        let open = guard.as_ref().ok_or_else(writer_closed)?;
+        Ok(open
+            .writer
+            .registered_topics()
+            .into_iter()
+            .find(|t| t.topic == topic)
+            .map(|t| (t.schema_name, t.schema_hash)))
+    }
+
     /// Register a topic after creation; returns its channel id. A reserved
     /// `__cerulion/` topic or one already registered raises `BagError`.
     fn register_topic(

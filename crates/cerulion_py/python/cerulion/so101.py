@@ -1291,7 +1291,31 @@ class NativeTopicAdapter:
             except Exception as exc:
                 if type(exc).__name__ != "BagError" or "duplicate topic" not in str(exc).lower():
                     raise
+                if not self._duplicate_registration_matches(topic):
+                    raise
         self._registered_bag_topics.add(topic)
+
+    def _duplicate_registration_matches(self, topic: str) -> bool:
+        """Return ``True`` when ``topic`` is already registered with this adapter's schema."""
+        writer = self._bag_writer
+        lookup = getattr(writer, "_registered_topic_schema", None)
+        if not callable(lookup):
+            lookup = getattr(getattr(writer, "_native", None), "_registered_topic_schema", None)
+        if not callable(lookup):
+            return False
+        registered = lookup(topic)
+        if registered is None:
+            return False
+        name, schema_hash = registered
+        if self._schema is not None:
+            from cerulion._bag import _schema_arg
+
+            _schemas, expected_name = _schema_arg(self._schema, None, "NativeTopicAdapter")
+            expected_hash = _schemas.schema_hash(expected_name)
+        else:
+            expected_name = "sensor_msgs/JointState"
+            expected_hash = self._schema_hash
+        return name == expected_name and int(schema_hash) == int(expected_hash) & 0xFFFFFFFFFFFFFFFF
 
     def _ensure_bound(self) -> None:
         current_tid = threading.get_ident()
