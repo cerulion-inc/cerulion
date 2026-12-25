@@ -971,11 +971,13 @@ mod tests {
     #[cfg(all(target_os = "linux", target_env = "gnu"))]
     #[test]
     fn open_handoff_aborts_when_push_fails_without_spare_capacity() {
-        use std::os::unix::process::ExitStatusExt;
+        use std::os::unix::process::{parent_id, ExitStatusExt};
 
         const CHILD_ENV: &str = "CERULION_HEAPHOOK_OPEN_HANDOFF_ABORT_CHILD";
+        const CHILD_MARKER_PREFIX: &str = "parent:";
 
-        if std::env::var_os(CHILD_ENV).is_some() {
+        let expected_child_marker = format!("{CHILD_MARKER_PREFIX}{}", parent_id());
+        if std::env::var(CHILD_ENV).ok().as_deref() == Some(expected_child_marker.as_str()) {
             let mut r = SegmentRegistry::new();
             assert_eq!(r.spare_capacity(), 0);
 
@@ -1041,6 +1043,7 @@ mod tests {
             .unwrap_or(256 * 1024);
         let limit_kib = vm_size_kib.saturating_add(256 * 1024).max(256 * 1024);
 
+        let child_marker = format!("{CHILD_MARKER_PREFIX}{}", std::process::id());
         let exe = std::env::current_exe().expect("current test binary path");
         let output = std::process::Command::new("/bin/sh")
             .args([
@@ -1056,7 +1059,7 @@ mod tests {
                 "--test-threads=1",
                 "--nocapture",
             ])
-            .env(CHILD_ENV, "1")
+            .env(CHILD_ENV, &child_marker)
             .output()
             .expect("spawn child test process");
 
