@@ -5,6 +5,8 @@
 //! stamps deterministic-pattern wire frames a Python subscriber can
 //! oracle-check; `publish-hold` does the same in stdin-requested batches,
 //! with an optional raised subscriber borrow floor, for memory probes;
+//! `publish` and `publish-typed` take `--hold-stdin yes` to live until the
+//! peer closes stdin instead of a fixed linger;
 //! `subscribe` receives frames and prints a
 //! one-line digest (sequence, header fields, FNV-1a of the body) Python
 //! publishers can be asserted against.
@@ -122,6 +124,40 @@ fn flag_usize(args: &Args, name: &str) -> Result<usize, String> {
         .map_err(|e| format!("--{name}: {e}"))
 }
 
+/// `--hold-stdin yes` (opt-in; default `no`) lets the peer order a `publish` or
+/// `publish-typed` run instead of fixed sleeps: the publisher stays alive until
+/// the peer closes stdin, so a stopped or slow peer cannot outlive it before
+/// it maps the segment. `publish-typed` also waits for one request line
+/// before it publishes, so the frame is sent after the peer's subscriber exists.
+fn hold_stdin(args: &Args) -> Result<bool, String> {
+    match args.flags.get("hold-stdin").map(String::as_str) {
+        None | Some("no") => Ok(false),
+        Some("yes") => Ok(true),
+        Some(other) => Err(format!("--hold-stdin: expected yes or no, got '{other}'")),
+    }
+}
+
+/// Block until the peer sends one stdin line. Input that ends first is an
+/// error: the peer is gone, so there is nobody to publish to.
+fn wait_for_stdin_request() -> Result<(), String> {
+    let mut line = String::new();
+    let read = std::io::stdin()
+        .lock()
+        .read_line(&mut line)
+        .map_err(|e| format!("hold-stdin: {e}"))?;
+    if read == 0 {
+        return Err("hold-stdin: stdin closed before the publish request".to_string());
+    }
+    Ok(())
+}
+
+/// Block until the peer closes stdin, discarding anything it still sends.
+fn wait_for_stdin_end() -> Result<(), String> {
+    std::io::copy(&mut std::io::stdin().lock(), &mut std::io::sink())
+        .map(|_| ())
+        .map_err(|e| format!("hold-stdin: {e}"))
+}
+
 /// Pure CLI validation: the mode and every flag the mode requires,
 /// checked before any transport initialisation so a bad command line
 /// never opens shared memory.
@@ -216,6 +252,7 @@ fn parse_cli(argv: &[String]) -> Result<(&str, Args), String> {
                     v.parse::<u64>().map_err(|e| format!("--{opt}: {e}"))?;
                 }
             }
+            hold_stdin(&args)?;
         }
         "subscribe" => {
             flag(&args, "topic")?;
@@ -234,6 +271,7 @@ fn parse_cli(argv: &[String]) -> Result<(&str, Args), String> {
                         value.parse::<u64>().map_err(|e| format!("--{opt}: {e}"))?;
                     }
                 }
+                hold_stdin(&args)?;
             }
         }
         _ => unreachable!("mode already validated"),
@@ -1070,6 +1108,7 @@ fn cmd_publish_typed(mgr: &TransportManager, args: &Args) -> Result<ExitCode, St
         .map(|s| s.parse::<u64>().map_err(|e| format!("--linger-ms: {e}")))
         .transpose()?
         .unwrap_or(1000);
+    let hold = hold_stdin(args)?;
     let schema = typed_schema(args)?;
     match schema {
         "geometry_msgs/Vector3" => {
@@ -1078,7 +1117,11 @@ fn cmd_publish_typed(mgr: &TransportManager, args: &Args) -> Result<ExitCode, St
                 .map_err(|e| e.to_string())?;
             println!("READY");
             std::io::stdout().flush().map_err(|e| e.to_string())?;
-            std::thread::sleep(Duration::from_millis(wait_ms));
+            if hold {
+                wait_for_stdin_request()?;
+            } else {
+                std::thread::sleep(Duration::from_millis(wait_ms));
+            }
             for _ in 0..count {
                 let mut proxy = publisher
                     .loan_proxy::<geometry_msgs::Vector3>()
@@ -1095,7 +1138,11 @@ fn cmd_publish_typed(mgr: &TransportManager, args: &Args) -> Result<ExitCode, St
             }
             // Linger INSIDE the arm: `publisher` owns the SHM segment the
             // frames live in, and the arm's end drops it (see `cmd_publish`).
-            std::thread::sleep(Duration::from_millis(linger_ms));
+            if hold {
+                wait_for_stdin_end()?;
+            } else {
+                std::thread::sleep(Duration::from_millis(linger_ms));
+            }
         }
         "sensor_msgs/LaserScan" => {
             let mut publisher = mgr
@@ -1106,7 +1153,11 @@ fn cmd_publish_typed(mgr: &TransportManager, args: &Args) -> Result<ExitCode, St
                 .map_err(|e| e.to_string())?;
             println!("READY");
             std::io::stdout().flush().map_err(|e| e.to_string())?;
-            std::thread::sleep(Duration::from_millis(wait_ms));
+            if hold {
+                wait_for_stdin_request()?;
+            } else {
+                std::thread::sleep(Duration::from_millis(wait_ms));
+            }
             for _ in 0..count {
                 let mut proxy = publisher
                     .loan_proxy::<sensor_msgs::LaserScan>()
@@ -1132,7 +1183,11 @@ fn cmd_publish_typed(mgr: &TransportManager, args: &Args) -> Result<ExitCode, St
             }
             // Linger INSIDE the arm: `publisher` owns the SHM segment the
             // frames live in, and the arm's end drops it (see `cmd_publish`).
-            std::thread::sleep(Duration::from_millis(linger_ms));
+            if hold {
+                wait_for_stdin_end()?;
+            } else {
+                std::thread::sleep(Duration::from_millis(linger_ms));
+            }
         }
         _ => unreachable!(),
     }
@@ -1330,8 +1385,13 @@ fn cmd_publish(mgr: &TransportManager, args: &Args) -> Result<ExitCode, String> 
     // that mapping happens destroys the segment under the queued
     // offsets and the frame is silently undeliverable (measured: an
     // instant-exit publisher loses every frame). Linger so receivers
-    // parked on the notify can connect and map.
-    std::thread::sleep(Duration::from_millis(linger_ms));
+    // parked on the notify can connect and map; with `--hold-stdin yes`
+    // wait for the peer to close stdin instead.
+    if hold_stdin(args)? {
+        wait_for_stdin_end()?;
+    } else {
+        std::thread::sleep(Duration::from_millis(linger_ms));
+    }
     Ok(ExitCode::SUCCESS)
 }
 
@@ -1484,7 +1544,7 @@ fn cmd_subscribe(mgr: &TransportManager, args: &Args) -> Result<ExitCode, String
     Ok(ExitCode::SUCCESS)
 }
 
-const USAGE: &str = "usage:\n  cerulion_py_fixture publish --topic T --schema-hash H --count N --size S [--timestamp-ns TS] [--linger-ms L]\n  cerulion_py_fixture publish-hold --topic T --schema-hash H --count N --size S [--borrow-floor F] [--linger-ms L]\n  cerulion_py_fixture subscribe --topic T --count N --timeout-ms M\n  cerulion_py_fixture publish-typed --topic T --schema geometry_msgs/Vector3|sensor_msgs/LaserScan --count N [--wait-ms W] [--linger-ms L]\n  cerulion_py_fixture subscribe-typed --topic T --schema geometry_msgs/Vector3|sensor_msgs/LaserScan --count N --timeout-ms M\n  cerulion_py_fixture host-pynode <path> <ticks> [--also <path>] [--bench] [--seed <n>] [--snapshot] [--input-ticks <n>] [--sync-probe] [--interleave] [--unwired-outputs] [--params <json>] [--virt-ns <n> | --ext-ns <n>] [--input-stamp <seq>,<ts>]\n  cerulion_py_fixture host-pynode-graph <graph.yaml> <steps> <step_ms> --node <id>=<path> [--node ...] [--watch <topic> ...] [--attach <topic>@<step> ...] [--detach <topic>@<step> ...]\n  cerulion_py_fixture host-pynode-state <library> <script> [--frames-per-tick N] [--params <json>]   (script steps: tick:N frames:N rewind:T capture bounded:CAP restore:anchor restore:hex:HEX probe publish)\n  cerulion_py_fixture write-bag --path FILE";
+const USAGE: &str = "usage:\n  cerulion_py_fixture publish --topic T --schema-hash H --count N --size S [--timestamp-ns TS] [--linger-ms L] [--hold-stdin yes|no]\n  cerulion_py_fixture publish-hold --topic T --schema-hash H --count N --size S [--borrow-floor F] [--linger-ms L]\n  cerulion_py_fixture subscribe --topic T --count N --timeout-ms M\n  cerulion_py_fixture publish-typed --topic T --schema geometry_msgs/Vector3|sensor_msgs/LaserScan --count N [--wait-ms W] [--linger-ms L] [--hold-stdin yes|no]\n  cerulion_py_fixture subscribe-typed --topic T --schema geometry_msgs/Vector3|sensor_msgs/LaserScan --count N --timeout-ms M\n  cerulion_py_fixture host-pynode <path> <ticks> [--also <path>] [--bench] [--seed <n>] [--snapshot] [--input-ticks <n>] [--sync-probe] [--interleave] [--unwired-outputs] [--params <json>] [--virt-ns <n> | --ext-ns <n>] [--input-stamp <seq>,<ts>]\n  cerulion_py_fixture host-pynode-graph <graph.yaml> <steps> <step_ms> --node <id>=<path> [--node ...] [--watch <topic> ...] [--attach <topic>@<step> ...] [--detach <topic>@<step> ...]\n  cerulion_py_fixture host-pynode-state <library> <script> [--frames-per-tick N] [--params <json>]   (script steps: tick:N frames:N rewind:T capture bounded:CAP restore:anchor restore:hex:HEX probe publish)\n  cerulion_py_fixture write-bag --path FILE";
 
 fn main() -> ExitCode {
     match run() {
@@ -1582,6 +1642,34 @@ mod tests {
         let (mode, args) = parse_cli(&argv).unwrap();
         assert_eq!(mode, "publish");
         assert_eq!(args.flags.len(), 6);
+    }
+
+    #[test]
+    fn hold_stdin_is_opt_in_and_validated() {
+        let publish = |extra: &[&str]| {
+            let mut words = vec!["publish", "--topic", "/t", "--schema-hash", "1"];
+            words.extend(["--count", "1", "--size", "8"]);
+            words.extend(extra);
+            parse_cli(&argv(&words)).map(|(_, args)| hold_stdin(&args))
+        };
+        assert_eq!(publish(&[]), Ok(Ok(false)));
+        assert_eq!(publish(&["--hold-stdin", "no"]), Ok(Ok(false)));
+        assert_eq!(publish(&["--hold-stdin", "yes"]), Ok(Ok(true)));
+        let err = publish(&["--hold-stdin", "maybe"]).unwrap_err();
+        assert!(err.contains("--hold-stdin"), "{err}");
+        let typed = parse_cli(&argv(&[
+            "publish-typed",
+            "--topic",
+            "/t",
+            "--schema",
+            "geometry_msgs/Vector3",
+            "--count",
+            "1",
+            "--hold-stdin",
+            "2",
+        ]))
+        .unwrap_err();
+        assert!(typed.contains("--hold-stdin"), "{typed}");
     }
 
     #[test]
