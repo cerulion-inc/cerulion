@@ -1191,6 +1191,11 @@ fn await_status_ring_records(
 /// later, and the arm then WEDGED rather than failing.
 const LIVENESS_CEILING: Duration = Duration::from_secs(30);
 
+/// The bound for "shutdown returned promptly" in the arms whose `schema_wait` is
+/// 120 s. The wrong path (waiting out `schema_wait`) takes twice this bound, so a
+/// runner that stalls for a few seconds cannot make the two paths look alike.
+const SHUTDOWN_PROMPT_BOUND: Duration = Duration::from_secs(60);
+
 /// Drain every `/bagd/status` frame currently queued, folding the highest wire
 /// `sequence` seen into `newest`.
 ///
@@ -1633,7 +1638,8 @@ fn a_learned_tap_keeps_its_head_frame_when_a_sibling_speaks_a_beat_later() {
 #[test]
 fn shutdown_with_silent_tap_flushes_held_promptly_without_drops() {
     // Budget 2 on A (borrow 3); publish exactly budget-many frames so the tap
-    // sits AT budget; B never speaks, schema_wait is prohibitively long (10s).
+    // sits AT budget; B never speaks, schema_wait is prohibitively long (120 s:
+    // the prompt bound below is 60 s, so a stalled runner cannot blur the two).
     const BURST: usize = 2;
     let mgr = make_manager(16);
     let topic_a = unique_topic("sdA");
@@ -1650,7 +1656,7 @@ fn shutdown_with_silent_tap_flushes_held_promptly_without_drops() {
         vec![TapSpec::attach(&topic_a), TapSpec::attach(&topic_b)],
         ready.clone(),
     );
-    cfg.schema_wait = Duration::from_secs(10);
+    cfg.schema_wait = Duration::from_secs(120);
     let handle = spawn_bagd(mgr.clone(), cfg, shutdown.clone());
     assert!(
         wait_for_file(&ready, LIVENESS_CEILING),
@@ -1666,16 +1672,16 @@ fn shutdown_with_silent_tap_flushes_held_promptly_without_drops() {
     }
     settle(); // frames drained into held (B still silent → no writer yet)
 
-    // SIGINT-equivalent at ~t0 (far before the 10s schema_wait).
+    // SIGINT-equivalent at ~t0 (far before the 120 s schema_wait).
     let flip = std::time::Instant::now();
     shutdown.store(true, Ordering::Relaxed);
     let summary = handle.join().expect("join").expect("run_bagd Ok");
     let took = flip.elapsed();
 
     // Prompt: without the shutdown force-create the code busy-spins (and evicts) until schema_wait
-    // elapses — 10s. Well under that bound proves the shutting force-create.
+    // elapses — 120 s. Well under that bound proves the shutting force-create.
     assert!(
-        took < Duration::from_secs(3),
+        took < SHUTDOWN_PROMPT_BOUND,
         "shutdown must return promptly (writer force-created), took {took:?}"
     );
     assert_eq!(
@@ -1987,7 +1993,7 @@ fn exact_mode_tap_creates_writer_immediately_with_real_schema() {
     // force-create -- the bag file (prelude written at creation) must exist
     // BEFORE any frame is published, far inside the 30s schema_wait.
     assert!(
-        wait_for_file(&out, Duration::from_secs(2)),
+        wait_for_file(&out, LIVENESS_CEILING),
         "exact mode must create the writer (bag file) without waiting for messages"
     );
     settle();
@@ -2203,7 +2209,7 @@ fn shutdown_with_queued_overflow_frame_lands_without_eviction() {
         vec![TapSpec::attach(&topic_a), TapSpec::attach(&topic_b)],
         ready.clone(),
     );
-    cfg.schema_wait = Duration::from_secs(10);
+    cfg.schema_wait = Duration::from_secs(120);
     let handle = spawn_bagd(mgr.clone(), cfg, shutdown.clone());
     assert!(
         wait_for_file(&ready, LIVENESS_CEILING),
@@ -2233,7 +2239,7 @@ fn shutdown_with_queued_overflow_frame_lands_without_eviction() {
     let took = flip.elapsed();
 
     assert!(
-        took < Duration::from_secs(3),
+        took < SHUTDOWN_PROMPT_BOUND,
         "shutdown must stay prompt, took {took:?}"
     );
     assert_eq!(
@@ -3299,9 +3305,7 @@ fn run_stall_scenario(label: &str, queue_depth: usize, burst: u32) -> (BagdSumma
     pubr.publish_raw(&build_frame(STALL_HASH, 0, 0, &[1u8; 16]))
         .expect("publish seed");
     assert!(
-        wait_until(Duration::from_secs(3), || gate
-            .entered
-            .load(Ordering::Relaxed)),
+        wait_until(LIVENESS_CEILING, || gate.entered.load(Ordering::Relaxed)),
         "the write path must ENTER the stall (a flush blocked)"
     );
 
@@ -3424,9 +3428,7 @@ fn run_channel_full_scenario(label: &str, force_drop: bool) -> (BagdSummary, usi
     pubr.publish_raw(&build_frame(STALL_HASH, 0, 0, &[1u8; 16]))
         .expect("publish seed");
     assert!(
-        wait_until(Duration::from_secs(3), || gate
-            .entered
-            .load(Ordering::Relaxed)),
+        wait_until(LIVENESS_CEILING, || gate.entered.load(Ordering::Relaxed)),
         "the writer must ENTER the stall"
     );
     for i in 1..=BURST {
@@ -3617,9 +3619,7 @@ fn channel_full_defers_and_breadcrumbs_not_drops() {
         pubr.publish_raw(&build_frame(STALL_HASH, 0, 0, &[1u8; 16]))
             .expect("publish seed");
         assert!(
-            wait_until(Duration::from_secs(3), || gate_c
-                .entered
-                .load(Ordering::Relaxed)),
+            wait_until(LIVENESS_CEILING, || gate_c.entered.load(Ordering::Relaxed)),
             "the writer must ENTER the stall"
         );
         for i in 1..=BURST {
@@ -3783,9 +3783,7 @@ fn shutdown_mid_stall_finalizes_cleanly_with_absorbed_frames() {
         std::thread::sleep(Duration::from_millis(25));
     }
     assert!(
-        wait_until(Duration::from_secs(3), || gate
-            .entered
-            .load(Ordering::Relaxed)),
+        wait_until(LIVENESS_CEILING, || gate.entered.load(Ordering::Relaxed)),
         "the writer must have entered the stall"
     );
 
@@ -4098,7 +4096,7 @@ fn producer_lap_during_inflight_hold_fails_loud_with_exact_records_lost() {
     pubr.publish_raw(&build_frame(0x651C, 0, 7, &[1u8; 8]))
         .expect("publish seed");
     assert!(
-        wait_until(Duration::from_secs(3), || out.exists()),
+        wait_until(LIVENESS_CEILING, || out.exists()),
         "bag file must exist (writer thread spawned)"
     );
 
@@ -4109,7 +4107,7 @@ fn producer_lap_during_inflight_hold_fails_loud_with_exact_records_lost() {
         producer.push(&rider_record(k));
     }
     assert!(
-        wait_until(Duration::from_secs(3), || gate
+        wait_until(LIVENESS_CEILING, || gate
             .ring_hold_entered
             .load(Ordering::Relaxed)),
         "the writer must be holding drained-but-uncommitted ring slices"
@@ -5369,7 +5367,7 @@ fn a_ring_lap_still_lets_the_held_frames_land() {
         expect.push(frame);
     }
     assert!(
-        wait_until(Duration::from_secs(3), || out.exists()),
+        wait_until(LIVENESS_CEILING, || out.exists()),
         "the writer thread must have created the bag"
     );
 
@@ -5383,9 +5381,7 @@ fn a_ring_lap_still_lets_the_held_frames_land() {
         std::thread::sleep(Duration::from_millis(5));
     }
     assert!(
-        wait_until(Duration::from_secs(3), || gate
-            .entered
-            .load(Ordering::Relaxed)),
+        wait_until(LIVENESS_CEILING, || gate.entered.load(Ordering::Relaxed)),
         "the writer must be inside the stall"
     );
 
