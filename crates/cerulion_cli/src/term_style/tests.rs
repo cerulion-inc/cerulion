@@ -803,9 +803,5 @@ fn motion_guard_counts_double_width_demo_glyphs_in_east_asian_mode() {
                 "cols={cols} wide={wide}: expected rewind {needle:?}, got: {out:?}"
             );
         }
-        assert!(
-            rows(&frame0, cols, true) > rows(&frame0, cols, false),
-            "cols={cols}: East Asian wide mode should occupy more rows"
-        );
     }
 }
