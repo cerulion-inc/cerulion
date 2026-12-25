@@ -94,9 +94,9 @@ const SILENT_PASSES: u32 = 200;
 /// normal run nothing.
 const WAIT_TIMEOUT: Duration = Duration::from_secs(60);
 /// The BOUNDED window the resweep must deliver within. Far above the ~150 ms the
-/// main thread settles before publishing and any pause a shared host takes, and half
-/// of `WAIT_TIMEOUT`, which a missing wake sits out.
-const BOUNDED_WINDOW: Duration = Duration::from_secs(30);
+/// main thread settles before publishing and any pause a shared host takes, and far
+/// below `WAIT_TIMEOUT`, which a missing wake sits out.
+const BOUNDED_WINDOW: Duration = Duration::from_secs(10);
 /// The main thread lets the foreign subscriber block on an EMPTY queue before
 /// publishing, so the frame arrives DURING the blocking wait (needs the wake).
 const SETTLE: Duration = Duration::from_millis(150);

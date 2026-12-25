@@ -294,8 +294,20 @@ fn a_run_that_disappears_without_announcing_is_reported_vanished() {
 /// first pass.
 #[test]
 fn a_live_run_is_never_reported_ended() {
+    // A stalled machine makes one run silent for real. A run that stops publishing by
+    // itself is silent in every attempt.
+    const ATTEMPTS: u128 = 3;
+    assert!(
+        (0..ATTEMPTS).any(live_run_stays_live),
+        "every one of {ATTEMPTS} runs that should keep publishing went silent for {TEST_GRACE:?}"
+    );
+}
+
+/// Watch one live run. `false` when the run went silent for longer than the grace, so
+/// the watcher was right to report it ended and the attempt proves nothing.
+fn live_run_stays_live(attempt: u128) -> bool {
     let config = cerulion_core::testing::iceoryx_test_config();
-    let run_id = 0x3333_4444_5555_6666_7777_8888_9999_aaaa;
+    let run_id = 0x3333_4444_5555_6666_7777_8888_9999_aaaa + attempt;
     let _handle = RunHandle::publish_on_config(&config, record(run_id, "healthy")).expect("run");
 
     let mut watcher =
@@ -338,9 +350,7 @@ fn a_live_run_is_never_reported_ended() {
                  {TEST_GRACE:?} grace (signal {:?})",
                 observation.signal
             );
-            // The run really went quiet past the grace, so it is no longer a live run
-            // and there is nothing left for this arm to say about one.
-            return;
+            return false;
         }
         if observation.signal == RunSignal::Live {
             live_sightings += 1;
@@ -360,6 +370,7 @@ fn a_live_run_is_never_reported_ended() {
          vacuous"
     );
     assert_eq!(watcher.ended(), None);
+    true
 }
 
 /// **The motivating scenario.** A run dies; the consumer is still bound to it;

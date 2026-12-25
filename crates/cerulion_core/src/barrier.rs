@@ -3576,7 +3576,7 @@ mod tests {
     fn sb_hammer_every_round_bounded() {
         const ROUNDS: usize = 100;
         const CAP: Duration = Duration::from_secs(60);
-        const BOUND: Duration = Duration::from_secs(30);
+        const BOUND: Duration = Duration::from_secs(10);
         for round in 0..ROUNDS {
             let b = std::sync::Arc::new(BarrierShared::new(2));
             let parker = {

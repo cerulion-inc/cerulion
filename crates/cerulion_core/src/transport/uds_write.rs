@@ -486,7 +486,7 @@ mod tests {
         // poll slices and any pause a shared host takes, so only a loop that
         // never aborts reaches it.
         assert!(
-            elapsed >= budget && elapsed < budget + Duration::from_secs(30),
+            elapsed >= budget && elapsed < budget + Duration::from_secs(10),
             "abort must land near the budget, got {elapsed:?}"
         );
     }

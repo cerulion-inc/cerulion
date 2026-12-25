@@ -2749,10 +2749,10 @@ mod tests {
     /// before the ring was not ended by it. A consumer preempted between its
     /// claim and its wait for longer than the sleep opens the first two. Every
     /// other attempt is judged: the block must be a completed wait (`Parked`),
-    /// it must return within 30 s against its 60 s cap, and the ring must have
+    /// it must return within 10 s against its 60 s cap, and the ring must have
     /// issued exactly one `FUTEX_WAKE` that the kernel did not answer with no
     /// waiter. A wake that is missing or fails with an errno leaves the block to
-    /// run to its cap, so it fails the 30 s bound. The cap and the bound sit far
+    /// run to its cap, so it fails the 10 s bound. The cap and the bound sit far
     /// apart so a host that pauses for a few seconds cannot reach the bound. The
     /// arm fails when none of its 16 attempts lands a ring inside a block.
     #[cfg(any(target_os = "linux", target_os = "android"))]
@@ -2764,7 +2764,7 @@ mod tests {
         // once, so the long value costs a normal run nothing.
         const CAP: Duration = Duration::from_secs(60);
         // How far inside CAP a judged block must return.
-        const WOKEN_WITHIN: Duration = Duration::from_secs(30);
+        const WOKEN_WITHIN: Duration = Duration::from_secs(10);
         // Bounded so a claim that never shows fails the test rather than
         // hanging it.
         const GATE_WAIT: Duration = Duration::from_secs(5);
