@@ -2687,21 +2687,33 @@ mod tests {
         let trigger = Arc::clone(&shutdown);
         let verb = TopicPublishVerb::new(l).with_shutdown_flag(shutdown);
         let topic = format!("/c1_act/default_shutdown_{}", std::process::id());
-        let trigger_thread = std::thread::spawn(move || {
-            std::thread::sleep(Duration::from_millis(50));
-            trigger.store(true, std::sync::atomic::Ordering::SeqCst);
+        // Opening the transport and the topic can take seconds on a busy machine,
+        // and is not the wait this test is about. Shut down once the topic is open,
+        // and measure from there.
+        let trigger_thread = std::thread::spawn({
+            let topic = topic.clone();
+            move || {
+                let manager = TransportManager::get_or_init().unwrap();
+                let until = Instant::now() + Duration::from_secs(30);
+                while !manager.list_topics().unwrap().contains(&topic) {
+                    assert!(Instant::now() < until, "the publish never opened {topic}");
+                    std::thread::sleep(Duration::from_millis(5));
+                }
+                let shut_down = Instant::now();
+                trigger.store(true, std::sync::atomic::Ordering::SeqCst);
+                shut_down
+            }
         });
-        let started = Instant::now();
         let err = verb
             .execute(&json!({
                 "topic": topic,
                 "type": "std_msgs/msg/String",
                 "message": {"data": "hello"},
-                "wait_subscribers_s": 5.0
+                "wait_subscribers_s": 60.0
             }))
             .expect_err("default publish path must abort when shutdown flag fires");
-        let elapsed = started.elapsed();
-        trigger_thread.join().unwrap();
+        let returned = Instant::now();
+        let elapsed = returned.duration_since(trigger_thread.join().unwrap());
         assert!(
             elapsed < Duration::from_secs(2),
             "default publish path waited {elapsed:?} instead of aborting on shutdown"
@@ -2741,7 +2753,9 @@ mod tests {
             r#"{"data":"hello"}"#,
             1,
             Duration::ZERO,
-            Duration::from_secs(2),
+            // The wait ends when the subscriber attaches, so only a busy machine
+            // uses more than a moment of it.
+            Duration::from_secs(30),
             &walker,
             "std_msgs/String",
             None,
