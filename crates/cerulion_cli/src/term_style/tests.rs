@@ -724,3 +724,45 @@ fn parse_welcome_args_reports_bad_flags_and_sanitizes_control_chars() {
     assert!(!err.contains('\n'));
     assert!(err.contains("supported options: --theme dark|light, --dark, --light, --ascii, --demo"));
 }
+
+#[test]
+fn column_count_treats_ambiguous_glyphs_as_wide_only_in_east_asian_locales() {
+    let bar = "\x1b[38;2;1;2;3m".to_owned() + &"\u{2588}".repeat(24) + "\x1b[0m pipeline 100%";
+    assert_eq!(
+        motion::visible_column_count(&bar, false),
+        24 + " pipeline 100%".len()
+    );
+    assert_eq!(
+        motion::visible_column_count(&bar, true),
+        48 + " pipeline 100%".len()
+    );
+    // Light shade is East Asian Neutral, so it stays one cell either way.
+    assert_eq!(motion::visible_column_count("\u{2591}\u{2591}", true), 2);
+    // CJK ideographs are wide regardless of locale.
+    assert_eq!(motion::visible_column_count("\u{6F22}\u{5B57}", false), 4);
+    assert_eq!(motion::visible_column_count("ascii", true), 5);
+}
+
+#[test]
+fn east_asian_locale_detection_follows_language_prefix() {
+    for loc in [
+        "ja_JP.UTF-8",
+        "ko_KR.UTF-8",
+        "zh_CN.UTF-8",
+        "zh_TW",
+        "JA_jp",
+    ] {
+        assert!(motion::locale_is_east_asian(loc), "{loc}");
+    }
+    for loc in ["en_US.UTF-8", "C.UTF-8", "C", "de_DE.UTF-8", ""] {
+        assert!(!motion::locale_is_east_asian(loc), "{loc}");
+    }
+}
+
+#[test]
+fn screen_rows_count_double_width_blocks_on_narrow_terminals() {
+    let line = "\u{2588}".repeat(24);
+    // 24 cells at 20 columns is two rows; 48 cells is three rows.
+    assert_eq!(motion::line_screen_rows(&line, Some(20), false), 2);
+    assert_eq!(motion::line_screen_rows(&line, Some(20), true), 3);
+}
