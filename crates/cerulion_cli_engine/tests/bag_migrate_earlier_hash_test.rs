@@ -826,3 +826,218 @@ fn two_migrations_are_byte_identical_and_the_output_is_a_fixed_point() {
     let again = refusal(&a, dir.path());
     assert!(again.contains("nothing to migrate"), "{again}");
 }
+
+/// When an input bag carries multiple `__cerulion/schemas.json` copies (early
+/// copy + fuller late copy), `bag migrate` preserves and remaps every
+/// definition across both copies.
+#[test]
+fn migrate_preserves_and_remaps_early_and_late_schema_catalog_copies() {
+    let dir = tempfile::tempdir().unwrap();
+    let outer = Chan {
+        topic: "/outer",
+        name: "unknown",
+        current: outer_hash(true),
+        recorded: outer_hash(false),
+    };
+    let chans: &[&Chan] = &[&IMU, &outer];
+    let path = dir.path().join("multi_cat_current.mcap");
+    let schemas: Vec<TopicSchema> = chans
+        .iter()
+        .map(|c| TopicSchema {
+            topic: c.topic.into(),
+            schema_name: c.name.into(),
+            schema_hash: c.current,
+            wire_fixed_size: 0,
+        })
+        .collect();
+    let mut w = BagWriter::create(&path, BagWriterConfig::default(), &schemas).unwrap();
+    // Early copy: only /imu binding.
+    let early = BagSchemaCatalog::new(
+        vec![],
+        vec![SchemaHashName {
+            schema_hash: IMU.recorded,
+            qualified: IMU.name.into(),
+        }],
+    );
+    w.write_schema_catalog(&early).unwrap();
+    let f0 = frame(IMU.current, 1, 100, &[1, 2]);
+    w.write_message(IMU.topic, 1, 100, 100, &[&f0]).unwrap();
+    // Late copy: custom outer type doc + its earlier hash binding.
+    let late = outer_catalog(outer.recorded);
+    w.write_schema_catalog(&late).unwrap();
+    let f1 = frame(outer.current, 1, 200, &[3, 4]);
+    w.write_message(outer.topic, 1, 200, 200, &[&f1]).unwrap();
+    w.finalize().unwrap();
+
+    let mut remap = BTreeMap::new();
+    for c in chans {
+        if c.current != c.recorded {
+            remap.insert(c.topic.to_string(), c.recorded);
+        }
+    }
+    let bytes = std::fs::read(&path).unwrap();
+    let recorded_bytes = restamp_bag_with_earlier_hash_editing(&bytes, &remap, |_, _| {});
+    let input = dir.path().join("multi_cat_earlier.mcap");
+    std::fs::write(&input, recorded_bytes).unwrap();
+
+    let out = dir.path().join("multi_cat_migrated.mcap");
+    migrate(&input, &out).expect("migrate succeeds on multi-copy catalog");
+
+    let reader = BagReader::open(&out).unwrap();
+    let cat = reader
+        .schema_catalog()
+        .expect("migrated bag must preserve merged schema catalog");
+    assert_eq!(cat.name_for_hash(IMU.current), Some(IMU.name));
+    assert_eq!(cat.name_for_hash(outer.current), Some("acme/Outer"));
+    assert_eq!(cat.name_for_hash(IMU.recorded), None);
+    assert_eq!(cat.name_for_hash(outer.recorded), None);
+    assert!(cat.docs.iter().any(|d| d.qualified == "acme/Outer"));
+    assert!(cat.docs.iter().any(|d| d.qualified == "acme/Inner"));
+}
+
+/// The later catalog copy binds the outer type's recorded hash to "acme/Outer"
+/// and the earlier copy binds the same hash to "acme/Old". Reversing the summary
+/// AttachmentIndex order must not let migration write the copies in reverse
+/// file order.
+#[test]
+fn migrate_keeps_later_catalog_binding_when_attachment_index_order_is_reversed() {
+    let dir = tempfile::tempdir().unwrap();
+    let outer = Chan {
+        topic: "/outer",
+        name: "unknown",
+        current: outer_hash(true),
+        recorded: outer_hash(false),
+    };
+    let path = dir.path().join("reversed_idx_current.mcap");
+    let schemas = vec![TopicSchema {
+        topic: outer.topic.into(),
+        schema_name: outer.name.into(),
+        schema_hash: outer.current,
+        wire_fixed_size: 0,
+    }];
+    let mut w = BagWriter::create(&path, BagWriterConfig::default(), &schemas).unwrap();
+    let early = BagSchemaCatalog::new(
+        vec![
+            doc("acme/Inner", "string label\n", &[]),
+            doc("acme/Outer", "acme/Inner inner\n", &["acme/Inner"]),
+        ],
+        vec![SchemaHashName {
+            schema_hash: outer.recorded,
+            qualified: "acme/Old".into(),
+        }],
+    );
+    w.write_schema_catalog(&early).unwrap();
+    let f0 = frame(outer.current, 1, 100, &[1, 2]);
+    w.write_message(outer.topic, 1, 100, 100, &[&f0]).unwrap();
+    let late = outer_catalog(outer.recorded);
+    w.write_schema_catalog(&late).unwrap();
+    let f1 = frame(outer.current, 2, 200, &[3, 4]);
+    w.write_message(outer.topic, 2, 200, 200, &[&f1]).unwrap();
+    w.finalize().unwrap();
+
+    let mut remap = BTreeMap::new();
+    remap.insert(outer.topic.to_string(), outer.recorded);
+    let bytes = std::fs::read(&path).unwrap();
+    let mut bytes = restamp_bag_with_earlier_hash_editing(&bytes, &remap, |_, _| {});
+
+    let tail_len = 9 + 20 + 8;
+    let footer_body = bytes.len() - tail_len + 9;
+    let summary_start =
+        u64::from_le_bytes(bytes[footer_body..footer_body + 8].try_into().unwrap()) as usize;
+    let summary_offset_start =
+        u64::from_le_bytes(bytes[footer_body + 8..footer_body + 16].try_into().unwrap()) as usize;
+    let mut pos = summary_start;
+    let mut spans: Vec<(usize, usize)> = Vec::new();
+    while pos < summary_offset_start {
+        let op = bytes[pos];
+        let len = u64::from_le_bytes(bytes[pos + 1..pos + 9].try_into().unwrap()) as usize;
+        let end = pos + 9 + len;
+        if op == 0x0A {
+            spans.push((pos, end));
+        }
+        pos = end;
+    }
+    assert_eq!(spans.len(), 2, "precondition: two AttachmentIndex records");
+    assert_eq!(
+        spans[0].1, spans[1].0,
+        "precondition: contiguous index records"
+    );
+    let first = bytes[spans[0].0..spans[0].1].to_vec();
+    let second = bytes[spans[1].0..spans[1].1].to_vec();
+    let s = spans[0].0;
+    bytes[s..s + second.len()].copy_from_slice(&second);
+    bytes[s + second.len()..s + second.len() + first.len()].copy_from_slice(&first);
+    let crc_pos = footer_body + 16;
+    let crc = test_crc32(&bytes[summary_start..crc_pos]);
+    bytes[crc_pos..crc_pos + 4].copy_from_slice(&crc.to_le_bytes());
+
+    let input = dir.path().join("reversed_idx_earlier.mcap");
+    std::fs::write(&input, &bytes).unwrap();
+    let listed = catalog_bindings_in_summary_order(&input, outer.recorded);
+    assert_eq!(
+        listed,
+        vec![Some("acme/Outer".to_string()), Some("acme/Old".to_string())],
+        "precondition: attachments() lists the later copy first"
+    );
+    let in_cat = BagReader::open(&input).unwrap().schema_catalog().unwrap();
+    assert_eq!(
+        in_cat.name_for_hash(outer.recorded),
+        Some("acme/Outer"),
+        "precondition: the input reads the later binding"
+    );
+
+    let out = dir.path().join("reversed_idx_migrated.mcap");
+    migrate(&input, &out).expect("migrate succeeds");
+    let reader = BagReader::open(&out).unwrap();
+    let (atts, _) = reader.data_section_attachments_and_metadata().unwrap();
+    let copies: Vec<_> = atts
+        .iter()
+        .filter(|a| a.name == cerulion_bag::SCHEMA_DOCS_ATTACHMENT)
+        .map(|a| BagSchemaCatalog::decode(&a.data).unwrap())
+        .collect();
+    let names: Vec<Option<&str>> = copies
+        .iter()
+        .map(|c| c.name_for_hash(outer.current))
+        .collect();
+    let merged = reader.schema_catalog().unwrap();
+    eprintln!(
+        "MIGRATE_REVERSED output_copy_bindings={names:?} merged={:?}",
+        merged.name_for_hash(outer.current)
+    );
+    assert_eq!(
+        merged.name_for_hash(outer.current),
+        Some("acme/Outer"),
+        "migrated bag must keep the later catalog binding"
+    );
+}
+
+fn catalog_bindings_in_summary_order(path: &Path, hash: u64) -> Vec<Option<String>> {
+    BagReader::open(path)
+        .unwrap()
+        .attachments()
+        .unwrap()
+        .iter()
+        .filter(|a| a.name == cerulion_bag::SCHEMA_DOCS_ATTACHMENT)
+        .map(|a| {
+            BagSchemaCatalog::decode(&a.data)
+                .unwrap()
+                .name_for_hash(hash)
+                .map(str::to_string)
+        })
+        .collect()
+}
+
+fn test_crc32(data: &[u8]) -> u32 {
+    let mut crc = 0xFFFF_FFFFu32;
+    for &b in data {
+        crc ^= u32::from(b);
+        for _ in 0..8 {
+            crc = if crc & 1 != 0 {
+                (crc >> 1) ^ 0xEDB8_8320
+            } else {
+                crc >> 1
+            };
+        }
+    }
+    !crc
+}

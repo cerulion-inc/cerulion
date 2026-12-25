@@ -338,25 +338,33 @@ fn spin_sources_quiescent_returns_false_within_budget() {
     let (runtime, _pubr, _observed, _fires) = build_chain();
 
     // Time the spin too, so a regression that ignores `budget` (spins forever /
-    // far past it) is also caught — the budget is the wall-clock ceiling.
+    // far past it) is also caught, the budget is the wall-clock ceiling. The
+    // spin runs several times and the FASTEST run is judged: one stall of the
+    // machine spoils one sample, while a spin that ignores `budget` is slow in
+    // every sample.
+    const SAMPLES: usize = 5;
     let budget = Duration::from_micros(200);
-    let start = std::time::Instant::now();
-    let got = runtime.spin_sources_for_test(budget);
-    let elapsed = start.elapsed();
+    let mut fastest = Duration::MAX;
+    for _ in 0..SAMPLES {
+        let start = std::time::Instant::now();
+        let got = runtime.spin_sources_for_test(budget);
+        fastest = fastest.min(start.elapsed());
 
-    assert!(
-        !got,
-        "a quiescent graph (no publish) must yield NO event within the spin \
-         budget — the record-only spin drains empty notification queues and \
-         times out, so the live loop falls through to the blocking WaitSet"
-    );
+        assert!(
+            !got,
+            "a quiescent graph (no publish) must yield NO event within the spin \
+             budget, the record-only spin drains empty notification queues and \
+             times out, so the live loop falls through to the blocking WaitSet"
+        );
+    }
     // Generous 50× ceiling absorbs scheduler jitter on a loaded CI runner while
     // still failing hard if the spin ignored `budget` entirely (an unbounded
     // spin would blow this by orders of magnitude).
     assert!(
-        elapsed < budget * 50,
+        fastest < budget * 50,
         "the quiescent spin must return within a small multiple of its {budget:?} \
-         budget, took {elapsed:?} — the budget is the wall-clock spin ceiling"
+         budget, fastest of {SAMPLES} took {fastest:?}, the budget is the wall-clock \
+         spin ceiling"
     );
 
     runtime.shutdown();

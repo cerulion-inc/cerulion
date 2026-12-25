@@ -2374,10 +2374,18 @@ pub enum BagAction {
         /// (ros2's `--max-bag-duration` SPLITS files; this one just stops.)
         #[arg(long, value_name = "SECS", value_parser = parse_at_least_one)]
         duration: Option<u64>,
-        /// Milliseconds to wait for each topic's first frame before creating the
-        /// bag, so its channel can carry the real wire schema hash. Frames seen
-        /// during the wait are recorded, not dropped. A topic still silent when
-        /// it elapses gets a hash-0 placeholder, permanently for that bag.
+        /// Milliseconds to wait for each topic's first valid frame before
+        /// creating the bag, so its channel can carry the real wire schema
+        /// hash. Frames seen during the wait are recorded, not dropped, except
+        /// that once a topic has staged 4 MiB of headerless data, further
+        /// headerless frames are dropped and counted as lost. A topic
+        /// without a valid wire header when the window ends has its channel
+        /// registration deferred until its first valid frame arrives, and is
+        /// then registered with its real wire schema hash and resolved name. If
+        /// no valid wire header arrives before a normal stop, finalize
+        /// registers a hash-0 placeholder channel. A recording whose recorder
+        /// was killed (SIGKILL) does not list topics that never received a
+        /// valid frame.
         #[arg(long = "schema-wait-ms", value_name = "MS", default_value_t = 2000)]
         schema_wait_ms: u64,
         /// ATTACH to a live `cerulion graph run`.

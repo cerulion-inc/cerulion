@@ -982,9 +982,13 @@ Consequences, stated plainly:
   graph, its env and the scheduler trace. Use `cerulion graph run --record` for
   a replay-grade bag.
 
-A topic that is silent through the whole `--schema-wait-ms` window gets a
-hash-0 placeholder, permanently for that bag: MCAP channels are immutable once
-written.
+A topic without a valid wire header through the whole `--schema-wait-ms` window
+has its channel registration deferred until its first valid frame arrives, at
+which point it is registered with its real wire schema hash and resolved name.
+If no valid wire header arrives before a normal stop, finalize registers a
+hash-0 placeholder channel (with 0 messages if silent, or any headerless frames
+it received), whereas a recording whose recorder was killed (`SIGKILL`) does
+not list topics that never received a valid frame.
 
 ### What sequence gaps tell you
 
@@ -1108,6 +1112,12 @@ better answer; migration is for a recording of something you cannot do again.
 cannot answer **"what existed, and did I tap it?"**. A bag can finalize with
 `frames_lost = 0`, truthfully, while live producers stream outside the tapped
 set entirely and contribute no loss to count.
+`frames_lost` also counts
+headerless frames (frames with no valid wire header) that a deferred topic
+received after its 4 MiB staging buffer filled with headerless frames and
+before its first valid frame arrived. Those frames are dropped so the recorder
+can reach the valid frame and register the topic with its real schema, and the
+count makes that loss visible.
 
 So every finalized bag carries a second, separate attachment:
 `__cerulion/record_coverage.json`.
