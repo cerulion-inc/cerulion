@@ -22,7 +22,8 @@ use std::path::Path;
 use std::sync::{Arc, Mutex};
 use std::time::Duration;
 
-use cerulion_connectd::pair::{run_pair, PairConfig, PairError};
+use cerulion_connectd::config::verify_desk_seed_unchanged;
+use cerulion_connectd::pair::{run_pair, run_pair_with_confirm, PairConfig, PairError};
 
 use cerulion_link::{build_endpoint, Endpoint, EndpointConfig, RelayConfig};
 
@@ -290,4 +291,178 @@ async fn no_armed_code_is_refused_and_writes_no_row() {
         store.account_access(&account, 0).is_none(),
         "no row without an armed code"
     );
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn pair_command_fails_when_desk_key_rotates_while_waiting_for_code() {
+    use std::io::{BufRead, BufReader, Read, Write};
+    use std::process::{Command, Stdio};
+    use std::sync::mpsc;
+
+    let robot_dir = tempfile::tempdir().unwrap();
+    let home_dir = tempfile::tempdir().unwrap();
+    let identity_dir = home_dir.path().join("identity");
+    std::fs::create_dir_all(&identity_dir).unwrap();
+    let old_seed = [0x33u8; 32];
+    let new_seed = [0x44u8; 32];
+    let device_key = identity_dir.join("device.key");
+    let desk_key = home_dir.path().join("desk.key");
+    std::fs::write(&device_key, old_seed).unwrap();
+    std::fs::write(&desk_key, old_seed).unwrap();
+
+    let robot_ep = disabled_endpoint([203; 32]).await;
+    let robot_key = *robot_ep.id().as_bytes();
+    let r = build_robot(robot_dir.path(), robot_key);
+
+    const CODE: &str = "SWAN-42";
+    r.sessions.arm(CODE, CeremonyConfig::default());
+
+    let robot_eid_hex = hex::encode(robot_ep.id().as_bytes());
+    let addrs = localhost_sockets(&robot_ep.bound_sockets());
+    let home_path = home_dir.path().to_path_buf();
+    let device_key_path = device_key.clone();
+    let desk_key_path = desk_key.clone();
+
+    let (status, stdout, stderr) = with_serving(&r, &robot_ep, async move {
+        tokio::task::spawn_blocking(move || {
+            let mut cmd = Command::new(env!("CARGO_BIN_EXE_cerulion-connectd"));
+            cmd.args([
+                "pair",
+                "--eid",
+                &robot_eid_hex,
+                "--key-file",
+                desk_key_path.to_str().unwrap(),
+                "--relay-disabled",
+                "--robot-name",
+                "go2",
+            ]);
+            for addr in &addrs {
+                cmd.args(["--addr", &addr.to_string()]);
+            }
+            cmd.env("CERULION_HOME", &home_path)
+                .env("RUST_LOG", "info")
+                .env_remove("CERULION_NETWORK")
+                .env_remove("CERULION_RELAY_URL")
+                .stdin(Stdio::piped())
+                .stdout(Stdio::piped())
+                .stderr(Stdio::piped());
+
+            let mut child = cmd.spawn().expect("spawn cerulion-connectd pair");
+            let mut stdin = child.stdin.take().expect("piped stdin");
+            let mut stdout_pipe = child.stdout.take().expect("piped stdout");
+            let stderr_pipe = child.stderr.take().expect("piped stderr");
+
+            let (ready_tx, ready_rx) = mpsc::channel::<()>();
+            let stderr_reader = std::thread::spawn(move || {
+                let mut reader = BufReader::new(stderr_pipe);
+                let mut collected = String::new();
+                let mut line = String::new();
+                let mut signalled = false;
+                while let Ok(n) = reader.read_line(&mut line) {
+                    if n == 0 {
+                        break;
+                    }
+                    if !signalled && line.contains("using the existing desk device key") {
+                        let _ = ready_tx.send(());
+                        signalled = true;
+                    }
+                    collected.push_str(&line);
+                    line.clear();
+                }
+                collected
+            });
+
+            let ready = ready_rx.recv_timeout(STEP_TIMEOUT);
+            if ready.is_ok() {
+                // Rotate both machine key files while pairing is waiting for the
+                // pairing code on stdin, as `cerulion login` does.
+                std::fs::write(&device_key_path, new_seed).unwrap();
+                std::fs::write(&desk_key_path, new_seed).unwrap();
+                let _ = writeln!(stdin, "{CODE}");
+                let _ = stdin.flush();
+            }
+            drop(stdin);
+
+            let status = child.wait().expect("wait for cerulion-connectd pair");
+            let mut stdout = String::new();
+            let _ = stdout_pipe.read_to_string(&mut stdout);
+            let stderr = stderr_reader.join().expect("join stderr reader");
+            assert!(
+                ready.is_ok(),
+                "timed out waiting for pairing to load the initial desk key; stderr:\n{stderr}"
+            );
+            (status, stdout, stderr)
+        })
+        .await
+        .expect("join blocking pair subprocess task")
+    })
+    .await;
+
+    assert_eq!(
+        status.code(),
+        Some(1),
+        "pairing must fail with exit 1 when the desk key rotates; stdout:\n{stdout}\nstderr:\n{stderr}"
+    );
+    assert!(
+        !stdout.contains("paired:"),
+        "pairing must not report success on stdout; stdout:\n{stdout}"
+    );
+    assert!(
+        stderr.contains("changed during pairing"),
+        "stderr must explain that the desk key changed during pairing; stderr:\n{stderr}"
+    );
+    assert!(
+        !home_dir.path().join("robots.toml").exists(),
+        "robots.toml must not be created or pinned on failed pairing"
+    );
+
+    // Because the pre-ceremony check caught the rotation before dialing, the
+    // robot must not have enrolled the displaced key.
+    let old_account = AccountId(desk_pubkey(old_seed));
+    let store = TrustStore::load(&r.store_path, MAC_KEY).expect("store reloads");
+    assert!(
+        store.account_access(&old_account, 0).is_none(),
+        "displaced key must not be enrolled when rotated before ceremony starts"
+    );
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn run_pair_with_confirm_refuses_success_when_desk_key_changes_during_ceremony() {
+    let dir = tempfile::tempdir().unwrap();
+    let key_dir = tempfile::tempdir().unwrap();
+    let key_path = key_dir.path().join("custom.key");
+    let old_seed = [0x55u8; 32];
+    let new_seed = [0x66u8; 32];
+    std::fs::write(&key_path, old_seed).unwrap();
+
+    let robot_ep = disabled_endpoint([204; 32]).await;
+    let robot_key = *robot_ep.id().as_bytes();
+    let r = build_robot(dir.path(), robot_key);
+
+    const CODE: &str = "HAWK-99";
+    r.sessions.arm(CODE, CeremonyConfig::default());
+
+    let key_path_for_check = key_path.clone();
+    let result = with_serving(&r, &robot_ep, async {
+        run_pair_with_confirm(pair_config(&robot_ep, old_seed, CODE), move || {
+            // Simulate the key file rotating while the ceremony was in flight.
+            std::fs::write(&key_path_for_check, new_seed).unwrap();
+            verify_desk_seed_unchanged(&key_path_for_check, &old_seed)
+                .map_err(|e| PairError::Usage(e.to_string()))
+        })
+        .await
+    })
+    .await;
+
+    match result {
+        Err(PairError::Usage(msg)) => {
+            assert!(
+                msg.contains("changed during pairing"),
+                "unexpected error message: {msg}"
+            );
+        }
+        other => panic!(
+            "run_pair_with_confirm must return PairError::Usage when key changes, got {other:?}"
+        ),
+    }
 }

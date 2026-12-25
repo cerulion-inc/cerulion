@@ -416,6 +416,39 @@ pub fn resolve_or_create_desk_seed(path: &Path) -> ConnectResult<[u8; 32]> {
     Ok(*key.seed())
 }
 
+/// Verify that the effective desk key at `path` still matches `expected` and
+/// is not in a rollback-able rotation phase.
+///
+/// Called by `cerulion-connectd pair` after the pairing code is read and again
+/// before reporting pairing success, so a concurrent `cerulion login` that
+/// rotated this machine's revoked key while pairing was waiting at the prompt
+/// or running the ceremony cannot report success for the displaced key.
+pub fn verify_desk_seed_unchanged(path: &Path, expected: &[u8; 32]) -> ConnectResult<()> {
+    let machine_layout = cerulion_pairing::identity::IdentityLayout::resolve()
+        .ok()
+        .filter(|l| names_machine_key_of(path, l));
+    let _store_lock = match machine_layout.as_ref() {
+        Some(layout) => Some(lock_store_for_enrollment(layout)?),
+        None => None,
+    };
+    if let Some(layout) = machine_layout.as_ref() {
+        ensure_machine_key_not_rollbackable(layout)?;
+    }
+    let current = resolve_desk_seed(Some(path)).map_err(|e| {
+        ConnectError::DeskKey(format!(
+            "desk device key ({}) could not be verified ({e}); run pairing again",
+            path.display()
+        ))
+    })?;
+    if &current != expected {
+        return Err(ConnectError::DeskKey(format!(
+            "desk device key ({}) changed during pairing; run pairing again so the robot trusts the current key",
+            path.display()
+        )));
+    }
+    Ok(())
+}
+
 /// Canonical form of `path`: the path itself when it exists, otherwise its
 /// canonical parent joined with its file name. Relative paths resolve against
 /// the current directory.
@@ -2729,5 +2762,83 @@ mod tests {
             None
         ));
         assert!(!is_process_machine_key_in(&layout.device_key_path(), None));
+    }
+
+    #[test]
+    fn verify_desk_seed_unchanged_detects_rotation_and_rollbackable_states() {
+        let _cwd = CWD_LOCK.lock().unwrap_or_else(|e| e.into_inner());
+        let dir = tempfile::tempdir().unwrap();
+        let _home = R5HomeGuard::unset_pending().set(dir.path());
+        let identity_dir = dir.path().join("identity");
+        std::fs::create_dir_all(&identity_dir).unwrap();
+        let old_seed = [0x21u8; 32];
+        let new_seed = [0x32u8; 32];
+        let device_key = identity_dir.join("device.key");
+        let desk_key = dir.path().join("desk.key");
+        std::fs::write(&device_key, old_seed).unwrap();
+        std::fs::write(&desk_key, old_seed).unwrap();
+
+        // Unchanged machine key passes for both canonical and legacy paths.
+        verify_desk_seed_unchanged(&desk_key, &old_seed).unwrap();
+        verify_desk_seed_unchanged(&device_key, &old_seed).unwrap();
+
+        // Rollback-able replaced rotation (no publishing marker) is refused.
+        std::fs::write(identity_dir.join("device.key.bak"), old_seed).unwrap();
+        std::fs::write(identity_dir.join("device.key.rotation"), b"replaced\n").unwrap();
+        std::fs::write(&device_key, new_seed).unwrap();
+        let err = verify_desk_seed_unchanged(&desk_key, &old_seed)
+            .expect_err("rollback-able rotation must fail verification");
+        assert!(
+            err.to_string().contains("still in progress"),
+            "unexpected error: {err}"
+        );
+
+        // Committed replaced rotation (publishing marker present, desk.key still
+        // holds the old seed) resolves read-only to the new seed and fails.
+        std::fs::write(
+            identity_dir.join("device.key.rotation.publishing"),
+            b"publishing\n",
+        )
+        .unwrap();
+        let err = verify_desk_seed_unchanged(&desk_key, &old_seed)
+            .expect_err("committed pending rotation must fail verification for old seed");
+        assert!(
+            err.to_string().contains("changed during pairing"),
+            "unexpected error: {err}"
+        );
+
+        // Completed rotation (both files hold the new seed, markers removed) fails
+        // for the old seed and passes for the new seed.
+        std::fs::write(&desk_key, new_seed).unwrap();
+        std::fs::remove_file(identity_dir.join("device.key.rotation.publishing")).unwrap();
+        std::fs::remove_file(identity_dir.join("device.key.bak")).unwrap();
+        std::fs::remove_file(identity_dir.join("device.key.rotation")).unwrap();
+        let err = verify_desk_seed_unchanged(&desk_key, &old_seed)
+            .expect_err("rotated key must fail verification for old seed");
+        assert!(
+            err.to_string().contains("changed during pairing"),
+            "unexpected error: {err}"
+        );
+        verify_desk_seed_unchanged(&desk_key, &new_seed).unwrap();
+
+        // Explicit foreign key file is also checked without touching machine layout.
+        let foreign = tempfile::tempdir().unwrap();
+        let foreign_key = foreign.path().join("custom.key");
+        std::fs::write(&foreign_key, old_seed).unwrap();
+        verify_desk_seed_unchanged(&foreign_key, &old_seed).unwrap();
+        std::fs::write(&foreign_key, new_seed).unwrap();
+        let err = verify_desk_seed_unchanged(&foreign_key, &old_seed)
+            .expect_err("replaced foreign key must fail verification");
+        assert!(
+            err.to_string().contains("changed during pairing"),
+            "unexpected error: {err}"
+        );
+        std::fs::remove_file(&foreign_key).unwrap();
+        let err = verify_desk_seed_unchanged(&foreign_key, &new_seed)
+            .expect_err("deleted key file must fail verification");
+        assert!(
+            err.to_string().contains("could not be verified"),
+            "unexpected error: {err}"
+        );
     }
 }
