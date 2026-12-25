@@ -100,15 +100,22 @@ pub fn gather_mirror_provenance() -> BTreeMap<String, String> {
 }
 
 /// Listing identities combine optional attribution with required mirror markers.
-/// A marked mirror with no readable attribution remains REMOTE, with an explicit
-/// unknown-origin label. Marker read errors never downgrade it to a local row.
+/// A marked daemon mirror with no readable attribution remains REMOTE, with an
+/// explicit unknown-origin label. Active graph run-gateway ingress topics carry
+/// both `MirrorOrigin` (for export/source-lease isolation) and `RunIngressOrigin`
+/// (so local CLI listing keeps them under LOCAL). Marker read errors never
+/// downgrade a topic to a local row.
 pub fn gather_mirror_identities() -> CliResult<BTreeMap<String, String>> {
     let mut mirrors = gather_mirror_provenance();
     let transport = cerulion_core::TransportManager::get_or_init()?;
     for topic in transport.network_mirror_topics(cerulion_core::transport::TeardownWait::Bounded)? {
-        mirrors
-            .entry(topic)
-            .or_insert_with(|| "origin unavailable".to_string());
+        if mirrors.contains_key(&topic) {
+            continue;
+        }
+        if transport.is_run_ingress(&topic, cerulion_core::transport::TeardownWait::Bounded)? {
+            continue;
+        }
+        mirrors.insert(topic, "origin unavailable".to_string());
     }
     Ok(mirrors)
 }
@@ -355,22 +362,95 @@ struct ScopedSubscriber {
     _guard: ObservationGuard,
 }
 
+/// Minimum interval between periodic marker re-checks for a run-ingress
+/// observer when the publisher identity has not changed. Per-sample checks
+/// still re-verify immediately whenever a frame arrives from a different
+/// publisher ID (such as a replacement daemon mirror), so zero replacement
+/// frames can slip through while high-rate `topic hz`/`topic bw` loops avoid
+/// opening the marker service on every sample.
+const RUN_INGRESS_CHECK_INTERVAL: Duration = Duration::from_millis(100);
+
 enum ObservationGuard {
     None,
     LocalLease {
         _lease: Box<cerulion_core::transport::mirror_origin::LocalObservationLease>,
+    },
+    RunIngress {
+        transport: Arc<cerulion_core::TransportManager>,
+        topic: String,
+        last_check: std::cell::Cell<std::time::Instant>,
+        verified_origin: std::cell::Cell<Option<u128>>,
     },
     RemoteDemand {
         _demand: Box<DemandGuard>,
     },
 }
 
+impl ObservationGuard {
+    fn run_ingress(
+        transport: Arc<cerulion_core::TransportManager>,
+        topic: impl Into<String>,
+    ) -> Self {
+        Self::RunIngress {
+            transport,
+            topic: topic.into(),
+            last_check: std::cell::Cell::new(std::time::Instant::now()),
+            verified_origin: std::cell::Cell::new(None),
+        }
+    }
+}
+
 impl ScopedSubscriber {
-    fn check_remote(&self) -> CliResult<()> {
+    fn check_run_ingress_now(&self) -> CliResult<()> {
+        if let ObservationGuard::RunIngress {
+            transport,
+            topic,
+            last_check,
+            ..
+        } = &self._guard
+        {
+            if !transport.is_run_ingress(topic, cerulion_core::transport::TeardownWait::Bounded)? {
+                return Err(CliError::Validation(format!(
+                    "run-gateway ingress topic '{topic}' stopped; local observation ended before source change"
+                )));
+            }
+            last_check.set(std::time::Instant::now());
+        }
+        Ok(())
+    }
+
+    pub(super) fn check_run_ingress_sample(&self, origin: u128) -> CliResult<()> {
+        if let ObservationGuard::RunIngress {
+            verified_origin, ..
+        } = &self._guard
+        {
+            if origin != 0 && verified_origin.get() == Some(origin) {
+                return Ok(());
+            }
+            self.check_run_ingress_now()?;
+            if origin != 0 {
+                verified_origin.set(Some(origin));
+            }
+        }
+        Ok(())
+    }
+
+    fn check_run_ingress_periodic(&self) -> CliResult<()> {
+        if let ObservationGuard::RunIngress { last_check, .. } = &self._guard {
+            if last_check.get().elapsed() < RUN_INGRESS_CHECK_INTERVAL {
+                return Ok(());
+            }
+            self.check_run_ingress_now()?;
+        }
+        Ok(())
+    }
+
+    pub(super) fn check_remote(&self) -> CliResult<()> {
         #[cfg(unix)]
         if let ObservationGuard::RemoteDemand { _demand } = &self._guard {
             _demand.check_remote()?;
         }
+        self.check_run_ingress_periodic()?;
         Ok(())
     }
 }
@@ -466,6 +546,16 @@ fn ensure_topic_available_with_selection(
     let mirror_robot = gather_mirror_provenance().get(topic).cloned();
     let mut marked_mirror =
         transport.is_network_mirror(topic, cerulion_core::transport::TeardownWait::Bounded)?;
+    // An active graph run-gateway ingress topic carries the required
+    // `MirrorOrigin` marker (refusing export planes and local-producer leases)
+    // plus the companion `RunIngressOrigin` marker. Automatic scope still
+    // checks remote catalogs via `topic_candidates(..., local = true, ...)`
+    // below so a duplicate remote source returns `CliError::AmbiguousTopic`
+    // instead of silently picking the run-gateway stream; `--local` skips
+    // remote queries and attaches directly.
+    let run_ingress = marked_mirror
+        && mirror_robot.is_none()
+        && transport.is_run_ingress(topic, cerulion_core::transport::TeardownWait::Bounded)?;
     #[cfg(unix)]
     let remote_directory = if !killed {
         Some(crate::account_robot_access::automatic::discover()?)
@@ -507,7 +597,10 @@ fn ensure_topic_available_with_selection(
         let selector = selected_robot.map(|robot| robot.route.as_str()).or(robot);
         let selection = crate::account_robot_access::automatic::topic_candidates(
             topic,
-            listed_local && mirror_robot.is_none() && !marked_mirror && selected_robot.is_none(),
+            listed_local
+                && mirror_robot.is_none()
+                && (!marked_mirror || run_ingress)
+                && selected_robot.is_none(),
             &source_catalogs,
             selector,
         )?;
@@ -549,6 +642,44 @@ fn ensure_topic_available_with_selection(
                 walker: target.walker,
             },
         ));
+    }
+    if robot.is_none() && listed_local && run_ingress {
+        // Attach a read-only subscriber directly to the active run-owned
+        // ingress stream without granting a `LocalObservationLease` and without
+        // asking `netd` to open a second writer on the single-writer channel.
+        // Track the run-ingress marker so the observer stops if the run gateway
+        // exits instead of silently reading frames from a replacement daemon
+        // mirror on the freed publisher slot.
+        let guard = ObservationGuard::run_ingress(Arc::clone(&transport), topic);
+        match transport.create_subscriber_open_only(topic) {
+            Ok(subscriber) => {
+                let subscriber = ScopedSubscriber {
+                    subscriber,
+                    _guard: guard,
+                };
+                let still_mirror = transport
+                    .is_network_mirror(topic, cerulion_core::transport::TeardownWait::Bounded)?;
+                let still_run_ingress = still_mirror
+                    && transport
+                        .is_run_ingress(topic, cerulion_core::transport::TeardownWait::Bounded)?;
+                if still_run_ingress {
+                    return Ok((transport, subscriber, TopicSource::Local));
+                }
+                marked_mirror = still_mirror;
+            }
+            Err(e) => {
+                if !transport.data_service_missing(topic) {
+                    return Err(e.into());
+                }
+                tracing::debug!(
+                    topic = %topic,
+                    error = %e,
+                    "run-owned ingress topic's data service disappeared during open; falling through"
+                );
+                marked_mirror = transport
+                    .is_network_mirror(topic, cerulion_core::transport::TeardownWait::Bounded)?;
+            }
+        }
     }
     if robot.is_none()
         && matches!(
@@ -4959,7 +5090,15 @@ fn echo_observed(
         // `decide_observer_pacing`).
         let wait_started = std::time::Instant::now();
         subscriber.check_remote()?;
+        let mut source_err: Option<CliError> = None;
         let received = subscriber.wait_for_message(OBSERVER_HEARTBEAT, |msg| {
+            if source_err.is_some() {
+                return;
+            }
+            if let Err(err) = subscriber.check_run_ingress_sample(msg.origin()) {
+                source_err = Some(err);
+                return;
+            }
             let header = msg.header();
             let payload = msg.payload();
             if let Some(last) = last_seq {
@@ -5014,6 +5153,9 @@ fn echo_observed(
             );
             writeln!(writer, "---").ok();
         });
+        if let Some(err) = source_err {
+            return Err(err);
+        }
 
         match received {
             // `Ok(0)` = the wait returned with nothing displayed — either the
@@ -5168,9 +5310,21 @@ pub fn topic_hz_with_selection(
         let wait_started = std::time::Instant::now();
         let before = timestamps.len();
         subscriber.check_remote()?;
-        if let Err(e) = subscriber.wait_for_message(wait, |msg| {
+        let mut source_err: Option<CliError> = None;
+        let wait_result = subscriber.wait_for_message(wait, |msg| {
+            if source_err.is_some() {
+                return;
+            }
+            if let Err(err) = subscriber.check_run_ingress_sample(msg.origin()) {
+                source_err = Some(err);
+                return;
+            }
             timestamps.push(msg.header().timestamp_ns);
-        }) {
+        });
+        if let Some(err) = source_err {
+            return Err(err);
+        }
+        if let Err(e) = wait_result {
             // Same SIGINT-during-blocking-wait class as `topic_echo`
             // — a Ctrl-C arriving while blocked here interrupts the wait,
             // surfacing as an `Err` indistinguishable in type from a genuine
@@ -5342,11 +5496,22 @@ pub fn topic_info_with_selection(
         TopicSource::Local => Duration::from_secs(1),
     };
     let mut captured: Option<(u64, u32, u64)> = None;
+    let mut source_err: Option<CliError> = None;
     subscriber.check_remote()?;
     let _ = subscriber.wait_for_message(wait, |msg| {
+        if source_err.is_some() {
+            return;
+        }
+        if let Err(err) = subscriber.check_run_ingress_sample(msg.origin()) {
+            source_err = Some(err);
+            return;
+        }
         let header = msg.header();
         captured = Some((header.schema_hash, header.sequence, header.timestamp_ns));
     });
+    if let Some(err) = source_err {
+        return Err(err);
+    }
 
     subscriber.check_remote()?;
     let Some((schema_hash, sequence, timestamp_ns)) = captured else {

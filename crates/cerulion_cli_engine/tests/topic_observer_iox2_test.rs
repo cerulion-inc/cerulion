@@ -1283,9 +1283,9 @@ fn topic_info_names_known_builtin_schema() {
     let topic = unique_topic("info_known");
     let writer = RawTopicWriter::new(&topic, /* notifying = */ true);
 
-    // topic_info blocks up to 1s for a frame; run it on a thread, then publish
-    // a std_msgs/String frame (a built-in the local walker names) once its
-    // subscriber has attached.
+    // topic_info blocks up to 1s for a frame; run it on a thread, wait for its
+    // subscriber to connect on this publisher, then send a std_msgs/String frame
+    // (a built-in the local walker names).
     let handle = {
         let topic = topic.clone();
         ObserverThread::spawn(move |_| topic_info(&topic, None))
@@ -1295,7 +1295,7 @@ fn topic_info_names_known_builtin_schema() {
         writer.await_connected(1, deadline, || handle.is_finished()),
         "topic_info subscriber and listener must connect before send"
     );
-    writer.publish(&build_string_frame(0, 1_000, "info-known"));
+    writer.publish_to_reader(&build_string_frame(0, 1_000, "info-known"));
 
     let info = handle
         .finish()
@@ -1955,4 +1955,1266 @@ fn observe_source_replacement(
             MaxSliceLen::const_new(256),
         )
         .unwrap();
+}
+
+/// A graph's own live run-gateway ingress topic retains its required
+/// `MirrorOrigin` marker (refusing local-producer source leases and remote
+/// re-export), while its companion `RunIngressOrigin` marker allows CLI
+/// observers (`topic echo`, `topic info`, `topic list`, `topic list -t`) to
+/// attach a read-only subscriber in BOTH `Automatic` and `Local` scopes
+/// without granting a `LocalObservationLease` and without contacting or
+/// starting `cerulion-netd` (which could not open a second writer on the
+/// single-writer channel). A daemon-owned mirror (`register_ingress_topic`)
+/// remains refused in `Local` scope and listed under REMOTE.
+#[test]
+#[serial]
+#[cfg(unix)]
+fn run_gateway_ingress_is_observable_in_both_scopes_while_daemon_mirror_refuses_local() {
+    use cerulion_cli_engine::topic_cmd::introspect::{type_local_topics, InternalTopics};
+    use cerulion_cli_engine::topic_cmd::{
+        gather_mirror_identities, topic_echo_with_scope, topic_info_with_scope, TopicInfo,
+        TopicScope,
+    };
+    use cerulion_core::transport::network::NetworkConfig;
+    use cerulion_core::transport::{
+        PublisherProvisioning, TeardownWait, TopicServiceConfig, TransportConfig, TransportManager,
+    };
+    use cerulion_core::wire::MaxSliceLen;
+    use cerulion_core::{LanAccess, TransportError};
+
+    struct Frames(std::sync::mpsc::Sender<Vec<u8>>);
+    impl std::io::Write for Frames {
+        fn write(&mut self, bytes: &[u8]) -> std::io::Result<usize> {
+            self.0.send(bytes.to_vec()).unwrap();
+            Ok(bytes.len())
+        }
+        fn flush(&mut self) -> std::io::Result<()> {
+            Ok(())
+        }
+    }
+
+    let root = tempfile::tempdir().unwrap();
+    let home = root.path().join("home");
+    let socket = root.path().join("netd.sock");
+    let marker = root.path().join("netd-started");
+    let binary = root.path().join("netd-start-detector");
+    fresh_executable::install_script(
+        &binary,
+        "#!/bin/sh\n: > \"$CERULION_LOCAL_TEST_START_MARKER\"\nexit 0\n",
+    );
+    let _home = EnvGuard::set("CERULION_HOME", home.to_str().unwrap());
+    let _lan = EnvGuard::set("CERULION_LAN_ACCESS", "");
+    let _env = EnvGuard::set("CERULION_NETWORK", "");
+    let _socket = EnvGuard::set("CERULION_NETD_SOCK", socket.to_str().unwrap());
+    let _binary = EnvGuard::set("CERULION_NETD_BIN", binary.to_str().unwrap());
+    let _marker = EnvGuard::set("CERULION_LOCAL_TEST_START_MARKER", marker.to_str().unwrap());
+
+    let observer_mgr = TransportManager::get_or_init().unwrap();
+    let global_ix = iceoryx2::config::Config::global_config().clone();
+    let run_topic = unique_topic("run_gw_obs");
+    let daemon_topic = unique_topic("daemon_mirror_obs");
+
+    // Pre-provision the declared graph ingress channel as SingleWriter (matching
+    // `GraphRuntime::build` for `network: ingress:` topics) so any second writer
+    // attempt is refused by iceoryx2.
+    let sw_cfg = TopicServiceConfig::for_topology(
+        observer_mgr.default_topic_config(),
+        16,
+        1,
+        PublisherProvisioning::SingleWriter,
+        0,
+        0,
+    );
+    let seed_pub = observer_mgr
+        .create_publisher_with_topic_config(&run_topic, MaxSliceLen::const_new(256), 0, sw_cfg)
+        .unwrap();
+    let _graph_consumer = observer_mgr.create_subscriber(&run_topic).unwrap();
+    drop(seed_pub);
+
+    // Separate detached gateway manager on the same global SHM namespace.
+    let gw_mgr = TransportManager::detached_with_config(
+        TransportConfig {
+            node_name: format!("test_run_gw_{}", std::process::id()),
+            network: Some(NetworkConfig::default()),
+            ..Default::default()
+        },
+        global_ix,
+    )
+    .unwrap();
+    gw_mgr.network().unwrap().set_lan_access(LanAccess::Open);
+    gw_mgr
+        .register_run_ingress_topic(
+            &run_topic,
+            STD_MSGS_STRING_SCHEMA_HASH,
+            MaxSliceLen::const_new(256),
+        )
+        .unwrap();
+    // Prove the channel is truly SingleWriter: a second writer is refused.
+    assert!(gw_mgr
+        .create_ingress_publisher(&run_topic, MaxSliceLen::const_new(256))
+        .is_err());
+    gw_mgr
+        .register_ingress_topic(
+            &daemon_topic,
+            STD_MSGS_STRING_SCHEMA_HASH,
+            MaxSliceLen::const_new(256),
+        )
+        .unwrap();
+
+    // Security invariants remain intact: run-gateway ingress carries BOTH
+    // `MirrorOrigin` (refusing local-producer source leases & export planes)
+    // and the companion `RunIngressOrigin` marker; daemon mirror carries ONLY
+    // `MirrorOrigin`.
+    assert!(observer_mgr
+        .is_network_mirror(&run_topic, TeardownWait::Bounded)
+        .unwrap());
+    assert!(observer_mgr
+        .is_run_ingress(&run_topic, TeardownWait::Bounded)
+        .unwrap());
+    assert!(matches!(
+        observer_mgr.acquire_local_topic_lease(&run_topic),
+        Err(TransportError::LocalObservationLease { .. })
+    ));
+    assert!(observer_mgr
+        .is_network_mirror(&daemon_topic, TeardownWait::Bounded)
+        .unwrap());
+    assert!(!observer_mgr
+        .is_run_ingress(&daemon_topic, TeardownWait::Bounded)
+        .unwrap());
+
+    // `topic list` keeps active run-owned ingress under LOCAL (absent from
+    // remote mirror identities), while the unattributed daemon mirror stays
+    // REMOTE (`origin unavailable`).
+    let identities = gather_mirror_identities().unwrap();
+    assert!(
+        !identities.contains_key(&run_topic),
+        "run-owned ingress should stay under LOCAL in topic list: {identities:?}"
+    );
+    assert_eq!(
+        identities.get(&daemon_topic).map(String::as_str),
+        Some("origin unavailable")
+    );
+
+    // Observe the live run-owned ingress topic in BOTH `Automatic` and `Local`
+    // scopes: `topic echo`, `topic info`, and `topic list -t` all attach
+    // read-only subscribers without touching netd or opening a second writer.
+    let gw_net = gw_mgr.network().unwrap();
+    for (seq, (scope, label)) in [
+        (TopicScope::Automatic, "run-ingress-automatic"),
+        (TopicScope::Local, "run-ingress-local"),
+    ]
+    .into_iter()
+    .enumerate()
+    {
+        let (sender, receiver) = std::sync::mpsc::channel();
+        let topic_clone = run_topic.clone();
+        let handle = ObserverThread::spawn(move |running| {
+            topic_echo_with_scope(&topic_clone, None, running, &mut Frames(sender), 128, scope)
+        });
+        let frame = build_string_frame(seq as u32 + 1, (seq as u64 + 1) * 1_000, label);
+        let deadline = std::time::Instant::now() + Duration::from_secs(10);
+        let mut output = String::new();
+        while !output.contains(label) && std::time::Instant::now() < deadline {
+            gw_net
+                .publish_to_network(&run_topic, frame.clone())
+                .unwrap();
+            if let Ok(bytes) = receiver.recv_timeout(Duration::from_millis(50)) {
+                output.push_str(&String::from_utf8(bytes).unwrap());
+            }
+        }
+        handle.finish().unwrap();
+        assert!(
+            output.contains(label),
+            "topic echo ({scope:?}) failed to observe live run-gateway ingress: {output}"
+        );
+
+        let info = topic_info_with_scope(&run_topic, None, scope)
+            .unwrap_or_else(|e| panic!("topic info ({scope:?}) must succeed on run ingress: {e}"));
+        assert!(
+            info.contains(&run_topic),
+            "topic info ({scope:?}) should name the run-owned ingress topic: {info}"
+        );
+
+        let (walker, _) = cerulion_core::codegen::FrameWalker::new(Vec::new());
+        let typed = type_local_topics(
+            &[TopicInfo {
+                name: run_topic.clone(),
+            }],
+            &walker,
+            scope == TopicScope::Local,
+            InternalTopics::Skip,
+        )
+        .unwrap();
+        assert!(
+            typed.unread.is_empty(),
+            "type_local_topics ({scope:?}) must open run-owned ingress without error: {:?}",
+            typed.unread
+        );
+        assert!(
+            typed.silent.contains(&run_topic),
+            "type_local_topics ({scope:?}) must open run-owned ingress rather than treating it as Absent: silent={:?} unread={:?}",
+            typed.silent,
+            typed.unread
+        );
+    }
+
+    // Daemon-owned mirror is STILL refused under `--local` scope.
+    let mut daemon_out = Vec::new();
+    let daemon_echo = topic_echo_with_scope(
+        &daemon_topic,
+        None,
+        Arc::new(AtomicBool::new(true)),
+        &mut daemon_out,
+        128,
+        TopicScope::Local,
+    )
+    .unwrap_err();
+    let daemon_info = topic_info_with_scope(&daemon_topic, None, TopicScope::Local).unwrap_err();
+    for err in [daemon_echo, daemon_info] {
+        let text = err.to_string();
+        assert!(
+            text.contains("network mirror with origin unavailable"),
+            "daemon mirror must remain refused in Local scope: {text}"
+        );
+    }
+    assert!(!socket.exists(), "observation must not contact netd");
+    assert!(!marker.exists(), "observation must not start netd");
+
+    // Teardown releases both markers and restores local-source availability.
+    gw_mgr.unregister_ingress_topic(&run_topic).unwrap();
+    gw_mgr.unregister_ingress_topic(&daemon_topic).unwrap();
+    assert!(!observer_mgr
+        .is_network_mirror(&run_topic, TeardownWait::Bounded)
+        .unwrap());
+    assert!(!observer_mgr
+        .is_run_ingress(&run_topic, TeardownWait::Bounded)
+        .unwrap());
+    drop(_graph_consumer);
+    let _local = observer_mgr.acquire_local_topic_lease(&run_topic).unwrap();
+}
+
+/// Under explicit `--local` scope (or `CERULION_NETWORK=off`), a live
+/// `topic echo` attached to a graph run-gateway ingress topic must stop and
+/// never print frames from a daemon-owned network mirror that claims the freed
+/// publisher slot after the run gateway tears down.
+#[test]
+#[serial]
+fn local_observer_on_run_ingress_stops_and_rejects_daemon_mirror_takeover() {
+    use cerulion_cli_engine::topic_cmd::{topic_echo_with_scope, TopicScope};
+    use cerulion_core::transport::network::NetworkConfig;
+    use cerulion_core::transport::{TeardownWait, TransportConfig, TransportManager};
+    use cerulion_core::wire::MaxSliceLen;
+    use cerulion_core::LanAccess;
+
+    struct Frames(std::sync::mpsc::Sender<Vec<u8>>);
+    impl std::io::Write for Frames {
+        fn write(&mut self, bytes: &[u8]) -> std::io::Result<usize> {
+            let _ = self.0.send(bytes.to_vec());
+            Ok(bytes.len())
+        }
+        fn flush(&mut self) -> std::io::Result<()> {
+            Ok(())
+        }
+    }
+
+    let root = tempfile::tempdir().unwrap();
+    let socket = root.path().join("netd.sock");
+    let _socket = EnvGuard::set("CERULION_NETD_SOCK", socket.to_str().unwrap());
+
+    for (scope, net_env, tag) in [
+        (TopicScope::Local, "", "explicit_local"),
+        (TopicScope::Automatic, "off", "env_kill"),
+    ] {
+        let _env = EnvGuard::set("CERULION_NETWORK", net_env);
+        let observer_mgr = TransportManager::get_or_init().unwrap();
+        let global_ix = observer_mgr.iox_config().clone();
+        let topic = unique_topic(&format!("run_ingress_takeover_{tag}"));
+
+        let gw_mgr = TransportManager::detached_with_config(
+            TransportConfig {
+                node_name: format!("test_run_gw_takeover_{tag}_{}", std::process::id()),
+                network: Some(NetworkConfig::default()),
+                ..Default::default()
+            },
+            global_ix,
+        )
+        .unwrap();
+        gw_mgr.network().unwrap().set_lan_access(LanAccess::Open);
+        gw_mgr
+            .register_run_ingress_topic(
+                &topic,
+                STD_MSGS_STRING_SCHEMA_HASH,
+                MaxSliceLen::const_new(256),
+            )
+            .unwrap();
+
+        let (sender, receiver) = std::sync::mpsc::channel();
+        let topic_clone = topic.clone();
+        let handle = ObserverThread::spawn(move |running| {
+            topic_echo_with_scope(&topic_clone, None, running, &mut Frames(sender), 128, scope)
+        });
+
+        // Positive control: observer attaches and prints a live run-gateway frame.
+        let gw_net = gw_mgr.network().unwrap();
+        let before_frame = build_string_frame(1, 1_000, "run-before");
+        let deadline = std::time::Instant::now() + Duration::from_secs(10);
+        let mut output = String::new();
+        while !output.contains("run-before") && std::time::Instant::now() < deadline {
+            gw_net
+                .publish_to_network(&topic, before_frame.clone())
+                .unwrap();
+            if let Ok(bytes) = receiver.recv_timeout(Duration::from_millis(50)) {
+                output.push_str(&String::from_utf8(bytes).unwrap());
+            }
+        }
+        assert!(
+            output.contains("run-before"),
+            "({tag}) observer must receive run-gateway ingress frame before teardown: {output}"
+        );
+
+        // Run gateway stops and drops both markers; the observer's subscriber
+        // keeps the SHM data service alive so a daemon-owned mirror can claim
+        // the freed publisher slot and inject a replacement frame.
+        gw_mgr.unregister_ingress_topic(&topic).unwrap();
+        assert!(!observer_mgr
+            .is_run_ingress(&topic, TeardownWait::Bounded)
+            .unwrap());
+
+        let daemon_injector = observer_mgr
+            .create_remote_ingress_injector(
+                &topic,
+                STD_MSGS_STRING_SCHEMA_HASH,
+                MaxSliceLen::const_new(256),
+            )
+            .expect("daemon mirror claims freed publisher slot after run gateway stops");
+        let daemon_frame = build_string_frame(2, 2_000, "daemon-after");
+        daemon_injector.reinject_raw(&daemon_frame);
+
+        let exit_deadline = std::time::Instant::now() + Duration::from_secs(5);
+        while !handle.is_finished() && std::time::Instant::now() < exit_deadline {
+            if let Ok(bytes) = receiver.recv_timeout(Duration::from_millis(25)) {
+                output.push_str(&String::from_utf8(bytes).unwrap());
+            }
+        }
+        while let Ok(bytes) = receiver.try_recv() {
+            output.push_str(&String::from_utf8(bytes).unwrap());
+        }
+        assert!(
+            handle.is_finished(),
+            "({tag}) local observer must exit on its own once run-gateway ingress stops"
+        );
+        let result = handle.finish();
+        assert!(
+            result.is_err(),
+            "({tag}) local observer must report source loss when run-gateway ingress stops: {result:?}"
+        );
+        assert!(
+            !output.contains("daemon-after"),
+            "({tag}) local observer must never print frames from a replacement daemon mirror: {output}"
+        );
+        drop(daemon_injector);
+    }
+}
+
+/// High-rate `topic hz` on a run-gateway ingress topic must not overflow the
+/// drop-oldest subscriber queue by opening the marker service on every sample:
+/// caching the verified publisher origin keeps the reported rate faithful to
+/// the published 500 Hz cadence.
+#[test]
+#[serial]
+fn topic_hz_on_run_ingress_keeps_up_at_high_publish_rate() {
+    use cerulion_cli_engine::topic_cmd::{topic_hz_with_scope, TopicScope};
+    use cerulion_core::transport::network::NetworkConfig;
+    use cerulion_core::transport::{TransportConfig, TransportManager};
+    use cerulion_core::wire::MaxSliceLen;
+    use cerulion_core::LanAccess;
+
+    struct Lines(std::sync::mpsc::Sender<Vec<u8>>);
+    impl std::io::Write for Lines {
+        fn write(&mut self, bytes: &[u8]) -> std::io::Result<usize> {
+            let _ = self.0.send(bytes.to_vec());
+            Ok(bytes.len())
+        }
+        fn flush(&mut self) -> std::io::Result<()> {
+            Ok(())
+        }
+    }
+
+    let root = tempfile::tempdir().unwrap();
+    let socket = root.path().join("netd.sock");
+    let _socket = EnvGuard::set("CERULION_NETD_SOCK", socket.to_str().unwrap());
+    let _env = EnvGuard::set("CERULION_NETWORK", "");
+
+    let observer_mgr = TransportManager::get_or_init().unwrap();
+    let global_ix = observer_mgr.iox_config().clone();
+    let topic = unique_topic("run_ingress_high_rate_hz");
+
+    let gw_mgr = TransportManager::detached_with_config(
+        TransportConfig {
+            node_name: format!("test_run_gw_hz_{}", std::process::id()),
+            network: Some(NetworkConfig::default()),
+            ..Default::default()
+        },
+        global_ix,
+    )
+    .unwrap();
+    gw_mgr.network().unwrap().set_lan_access(LanAccess::Open);
+    gw_mgr
+        .register_run_ingress_topic(
+            &topic,
+            STD_MSGS_STRING_SCHEMA_HASH,
+            MaxSliceLen::const_new(256),
+        )
+        .unwrap();
+
+    let (sender, receiver) = std::sync::mpsc::channel();
+    let topic_clone = topic.clone();
+    let handle = ObserverThread::spawn(move |running| {
+        topic_hz_with_scope(
+            &topic_clone,
+            None,
+            running,
+            &mut Lines(sender),
+            TopicScope::Local,
+        )
+    });
+
+    // Publish at 500 Hz (2 ms spacing in both wall time and wire timestamp)
+    // until `topic hz` emits its first rate report after 1 s.
+    let gw_net = gw_mgr.network().unwrap();
+    let period = Duration::from_millis(2);
+    let step_ns: u64 = 2_000_000;
+    let start = std::time::Instant::now();
+    let deadline = start + Duration::from_secs(6);
+    let mut seq: u32 = 1;
+    let mut output = String::new();
+    let mut reported_hz: Option<f64> = None;
+
+    while reported_hz.is_none() && std::time::Instant::now() < deadline {
+        let frame = build_string_frame(seq, u64::from(seq) * step_ns, "tick");
+        gw_net.publish_to_network(&topic, frame).unwrap();
+        seq += 1;
+        while let Ok(bytes) = receiver.try_recv() {
+            output.push_str(&String::from_utf8(bytes).unwrap());
+            for line in output.lines() {
+                if let Some(rest) = line.strip_prefix("average rate: ") {
+                    if let Some(val) = rest.split_whitespace().next() {
+                        if let Ok(hz) = val.parse::<f64>() {
+                            reported_hz = Some(hz);
+                        }
+                    }
+                }
+            }
+        }
+        let target = start + period * seq;
+        if let Some(rem) = target.checked_duration_since(std::time::Instant::now()) {
+            std::thread::sleep(rem);
+        }
+    }
+
+    handle.finish().unwrap();
+    gw_mgr.unregister_ingress_topic(&topic).unwrap();
+
+    let hz = reported_hz.unwrap_or_else(|| {
+        panic!("topic hz did not emit an average rate report at 500 Hz: {output:?}")
+    });
+    assert!(
+        hz >= 400.0,
+        "high-rate run-ingress topic hz must not lose frames to per-sample marker opens: got {hz:.1} Hz (expected >= 400 Hz)\n{output}"
+    );
+}
+
+/// `topic bw` attached to a graph run-gateway ingress topic must verify
+/// run-ingress identity per frame before pushing into the bandwidth ring, so a
+/// daemon mirror claiming the freed publisher slot after teardown can never
+/// have its frames counted or reported.
+#[test]
+#[serial]
+fn topic_bw_on_run_ingress_stops_and_rejects_daemon_mirror_takeover() {
+    use cerulion_cli_engine::topic_cmd::introspect::{
+        arm_bw_before_wait_hook_for_test, topic_bw_with_scope,
+    };
+    use cerulion_cli_engine::topic_cmd::TopicScope;
+    use cerulion_core::transport::network::NetworkConfig;
+    use cerulion_core::transport::{TeardownWait, TransportConfig, TransportManager};
+    use cerulion_core::wire::MaxSliceLen;
+    use cerulion_core::LanAccess;
+    use std::num::NonZeroUsize;
+
+    struct Lines(std::sync::mpsc::Sender<Vec<u8>>);
+    impl std::io::Write for Lines {
+        fn write(&mut self, bytes: &[u8]) -> std::io::Result<usize> {
+            let _ = self.0.send(bytes.to_vec());
+            Ok(bytes.len())
+        }
+        fn flush(&mut self) -> std::io::Result<()> {
+            Ok(())
+        }
+    }
+
+    let root = tempfile::tempdir().unwrap();
+    let socket = root.path().join("netd.sock");
+    let _socket = EnvGuard::set("CERULION_NETD_SOCK", socket.to_str().unwrap());
+    let _env = EnvGuard::set("CERULION_NETWORK", "");
+
+    let observer_mgr = TransportManager::get_or_init().unwrap();
+    let global_ix = observer_mgr.iox_config().clone();
+    let topic = unique_topic("run_ingress_bw_takeover");
+
+    let gw_mgr = TransportManager::detached_with_config(
+        TransportConfig {
+            node_name: format!("test_run_gw_bw_{}", std::process::id()),
+            network: Some(NetworkConfig::default()),
+            ..Default::default()
+        },
+        global_ix,
+    )
+    .unwrap();
+    gw_mgr.network().unwrap().set_lan_access(LanAccess::Open);
+    gw_mgr
+        .register_run_ingress_topic(
+            &topic,
+            STD_MSGS_STRING_SCHEMA_HASH,
+            MaxSliceLen::const_new(512),
+        )
+        .unwrap();
+
+    let (sender, receiver) = std::sync::mpsc::channel();
+    let topic_clone = topic.clone();
+    let handle = ObserverThread::spawn(move |running| {
+        topic_bw_with_scope(
+            &topic_clone,
+            None,
+            running,
+            &mut Lines(sender),
+            TopicScope::Local,
+            NonZeroUsize::new(100).unwrap(),
+        )
+    });
+
+    // Positive control: publish small run-gateway frames until `topic bw`
+    // emits a real bandwidth rate line (not the silence or waiting line).
+    let gw_net = gw_mgr.network().unwrap();
+    let deadline = std::time::Instant::now() + Duration::from_secs(6);
+    let mut seq: u32 = 1;
+    let mut output = String::new();
+    while !output.lines().any(|line| line.starts_with("bandwidth: "))
+        && std::time::Instant::now() < deadline
+    {
+        let frame = build_string_frame(seq, u64::from(seq) * 50_000_000, "a");
+        gw_net.publish_to_network(&topic, frame).unwrap();
+        seq += 1;
+        if let Ok(bytes) = receiver.recv_timeout(Duration::from_millis(50)) {
+            output.push_str(&String::from_utf8(bytes).unwrap());
+        }
+    }
+    assert!(
+        output.lines().any(|line| line.starts_with("bandwidth: ")),
+        "topic bw positive control must emit a real bandwidth rate line for run-gateway frames: {output:?}"
+    );
+
+    // Park the observer at the next pre-`wait_for_message` boundary, then
+    // replace the publisher while it is known to be there. A daemon frame
+    // injected after that release arrives inside the wait and must fail
+    // `check_run_ingress_sample` (never a fixed sleep to "aim" at a report).
+    let arm_park = Arc::new(AtomicBool::new(false));
+    let parked_once = Arc::new(AtomicBool::new(false));
+    let (at_boundary_tx, at_boundary_rx) = std::sync::mpsc::sync_channel::<()>(0);
+    let (release_tx, release_rx) = std::sync::mpsc::sync_channel::<()>(0);
+    let release_rx = Arc::new(std::sync::Mutex::new(Some(release_rx)));
+    let arm_hook = Arc::clone(&arm_park);
+    let parked_hook = Arc::clone(&parked_once);
+    let release_hook = Arc::clone(&release_rx);
+    let _seam = arm_bw_before_wait_hook_for_test(Box::new(move || {
+        if !arm_hook.load(Ordering::SeqCst) {
+            return;
+        }
+        if parked_hook.swap(true, Ordering::SeqCst) {
+            return;
+        }
+        // Rendezvous: the send returns only once the test has observed that
+        // the observer is paused immediately before `wait_for_message`.
+        let _ = at_boundary_tx.send(());
+        let rx = release_hook
+            .lock()
+            .expect("bw release lock")
+            .take()
+            .expect("bw release must arm once");
+        let _ = rx.recv();
+    }));
+    arm_park.store(true, Ordering::SeqCst);
+    at_boundary_rx
+        .recv_timeout(Duration::from_secs(5))
+        .expect("topic bw must reach the pre-wait seam before takeover");
+    // Drain lines written while the current wait finished and the seam
+    // parked: those precede takeover and must not count as post-takeover
+    // reports.
+    while let Ok(bytes) = receiver.try_recv() {
+        output.push_str(&String::from_utf8(bytes).unwrap());
+    }
+    let initial_lines = output.lines().count();
+
+    gw_mgr.unregister_ingress_topic(&topic).unwrap();
+    assert!(!observer_mgr
+        .is_run_ingress(&topic, TeardownWait::Bounded)
+        .unwrap());
+
+    let daemon_injector = observer_mgr
+        .create_remote_ingress_injector(
+            &topic,
+            STD_MSGS_STRING_SCHEMA_HASH,
+            MaxSliceLen::const_new(512),
+        )
+        .expect("daemon mirror claims freed publisher slot after run gateway stops");
+    let big_payload = "D".repeat(320);
+    let daemon_frame = build_string_frame(999, 999_000_000_000, &big_payload);
+    assert_eq!(
+        daemon_injector.reinject_raw(&daemon_frame),
+        cerulion_core::transport::network::ReinjectOutcome::Injected { recipients: 1 },
+        "daemon mirror frame must be waiting in the subscriber queue before the bw wait resumes"
+    );
+    release_tx
+        .send(())
+        .expect("bw observer must still be parked on the pre-wait seam");
+    drop(_seam);
+
+    let exit_deadline = std::time::Instant::now() + Duration::from_secs(5);
+    while !handle.is_finished() && std::time::Instant::now() < exit_deadline {
+        if let Ok(bytes) = receiver.recv_timeout(Duration::from_millis(25)) {
+            output.push_str(&String::from_utf8(bytes).unwrap());
+        }
+    }
+    while let Ok(bytes) = receiver.try_recv() {
+        output.push_str(&String::from_utf8(bytes).unwrap());
+    }
+    assert!(
+        handle.is_finished(),
+        "topic bw must exit on its own once run-gateway ingress stops"
+    );
+    let result = handle.finish();
+    assert!(
+        result.is_err(),
+        "topic bw must report source loss when run-gateway ingress stops: {result:?}"
+    );
+    let extra_lines: Vec<&str> = output.lines().skip(initial_lines).collect();
+    assert!(
+        extra_lines.is_empty(),
+        "topic bw must not count or print a report line after daemon mirror takeover: {extra_lines:?}\nfull output:\n{output}"
+    );
+    drop(daemon_injector);
+}
+
+/// Typed local listing must still report a frame's schema type while the
+/// run-gateway ingress is ACTIVE. A broken `check_run_ingress_sample` that
+/// rejects every run-ingress frame would make this Unknown/unread and fail
+/// here; the takeover test alone cannot catch that (it also expects Unknown).
+#[test]
+#[serial]
+fn typed_listing_on_active_run_ingress_reports_schema_type_from_frame() {
+    use cerulion_cli_engine::topic_cmd::introspect::{
+        type_local_topics, InternalTopics, TopicType,
+    };
+    use cerulion_cli_engine::topic_cmd::TopicInfo;
+    use cerulion_core::transport::network::NetworkConfig;
+    use cerulion_core::transport::{TransportConfig, TransportManager};
+    use cerulion_core::wire::MaxSliceLen;
+    use cerulion_core::LanAccess;
+
+    let root = tempfile::tempdir().unwrap();
+    let socket = root.path().join("netd.sock");
+    let _socket = EnvGuard::set("CERULION_NETD_SOCK", socket.to_str().unwrap());
+    let _env = EnvGuard::set("CERULION_NETWORK", "");
+
+    let observer_mgr = TransportManager::get_or_init().unwrap();
+    let global_ix = observer_mgr.iox_config().clone();
+    let topic = unique_topic("run_ingress_typed_active");
+
+    let gw_mgr = TransportManager::detached_with_config(
+        TransportConfig {
+            node_name: format!("test_run_gw_typed_active_{}", std::process::id()),
+            network: Some(NetworkConfig::default()),
+            ..Default::default()
+        },
+        global_ix,
+    )
+    .unwrap();
+    gw_mgr.network().unwrap().set_lan_access(LanAccess::Open);
+    gw_mgr
+        .register_run_ingress_topic(
+            &topic,
+            STD_MSGS_STRING_SCHEMA_HASH,
+            MaxSliceLen::const_new(256),
+        )
+        .unwrap();
+
+    // Sentinel after `topic` proves `open_genuine_local(&topic)` finished
+    // before we publish the active-ingress frame.
+    let sentinel_topic = unique_topic("run_ingress_typed_active_sentinel");
+    let sentinel_writer = RawTopicWriter::new(&sentinel_topic, true);
+
+    let topic_clone = topic.clone();
+    let sentinel_clone = sentinel_topic.clone();
+    let listing_thread = std::thread::spawn(move || {
+        let (walker, _) = cerulion_core::codegen::FrameWalker::new(Vec::new());
+        type_local_topics(
+            &[
+                TopicInfo { name: topic_clone },
+                TopicInfo {
+                    name: sentinel_clone,
+                },
+            ],
+            &walker,
+            true,
+            InternalTopics::Skip,
+        )
+        .unwrap()
+    });
+
+    assert!(
+        sentinel_writer.await_connected(
+            1,
+            std::time::Instant::now() + Duration::from_secs(5),
+            || listing_thread.is_finished(),
+        ),
+        "type_local_topics must open the run-ingress topic before the active frame is sent"
+    );
+
+    {
+        let probe_node = iceoryx2::node::NodeBuilder::new()
+            .config(&observer_mgr.iox_config())
+            .create::<RawService>()
+            .expect("probe iceoryx2 node");
+        let data_name: iceoryx2::service::service_name::ServiceName = format!("{topic}/data")
+            .as_str()
+            .try_into()
+            .expect("run-ingress data service name");
+        let data_service = probe_node
+            .service_builder(&data_name)
+            .publish_subscribe::<[u8]>()
+            .open()
+            .expect("run-ingress data service must exist while listing holds subscriber");
+        assert_eq!(
+            data_service.dynamic_config().number_of_subscribers(),
+            1,
+            "type_local_topics must hold an open subscriber on the active run-ingress topic"
+        );
+    }
+
+    let gw_net = gw_mgr.network().unwrap();
+    let active_frame = build_string_frame(1, 1_000, "active-run-ingress");
+    gw_net
+        .publish_to_network(&topic, active_frame)
+        .expect("active run-gateway frame must publish into the open listing subscriber");
+    sentinel_writer.publish_with_counts(&build_string_frame(1, 1_000, "sentinel"));
+
+    let typed = listing_thread.join().unwrap();
+    drop(sentinel_writer);
+    gw_mgr.unregister_ingress_topic(&topic).unwrap();
+
+    assert_eq!(typed.topics.len(), 2);
+    assert_eq!(
+        typed.topics[0].ty,
+        TopicType::Unnamed(STD_MSGS_STRING_SCHEMA_HASH),
+        "typed listing must report the schema type of a frame from an ACTIVE run-gateway ingress: {typed:?}"
+    );
+    assert_eq!(
+        typed.topics[1].ty,
+        TopicType::Unnamed(STD_MSGS_STRING_SCHEMA_HASH),
+        "sentinel topic in the same batch must still be typed normally: {typed:?}"
+    );
+    assert!(
+        typed.unread.is_empty(),
+        "active run-ingress frame must not be reported as unread: {:?}",
+        typed.unread
+    );
+    assert!(
+        !typed.silent.contains(&topic),
+        "active run-ingress topic that delivered a frame must not be silent: {:?}",
+        typed.silent
+    );
+}
+
+/// Typed local listing (`type_local_topics`) must hold a run-ingress guard
+/// through `TYPED_LISTING_WAIT` so a daemon mirror that claims the freed
+/// publisher slot during the 1 s typing wait cannot spoof the topic's type as
+/// run-gateway ingress.
+#[test]
+#[serial]
+fn typed_listing_on_run_ingress_rejects_daemon_mirror_takeover_during_wait() {
+    use cerulion_cli_engine::topic_cmd::introspect::{
+        type_local_topics, InternalTopics, TopicType,
+    };
+    use cerulion_cli_engine::topic_cmd::TopicInfo;
+    use cerulion_core::transport::network::NetworkConfig;
+    use cerulion_core::transport::{TeardownWait, TransportConfig, TransportManager};
+    use cerulion_core::wire::MaxSliceLen;
+    use cerulion_core::LanAccess;
+
+    let root = tempfile::tempdir().unwrap();
+    let socket = root.path().join("netd.sock");
+    let _socket = EnvGuard::set("CERULION_NETD_SOCK", socket.to_str().unwrap());
+    let _env = EnvGuard::set("CERULION_NETWORK", "");
+
+    let observer_mgr = TransportManager::get_or_init().unwrap();
+    let global_ix = observer_mgr.iox_config().clone();
+    let topic = unique_topic("run_ingress_typed_takeover");
+
+    let gw_mgr = TransportManager::detached_with_config(
+        TransportConfig {
+            node_name: format!("test_run_gw_typed_{}", std::process::id()),
+            network: Some(NetworkConfig::default()),
+            ..Default::default()
+        },
+        global_ix,
+    )
+    .unwrap();
+    gw_mgr.network().unwrap().set_lan_access(LanAccess::Open);
+    gw_mgr
+        .register_run_ingress_topic(
+            &topic,
+            STD_MSGS_STRING_SCHEMA_HASH,
+            MaxSliceLen::const_new(256),
+        )
+        .unwrap();
+
+    // Create a second local topic (`sentinel_topic`) placed AFTER `topic` in
+    // the batch. Because `type_local_batch` opens every topic in `batch` in
+    // order before entering `TYPED_LISTING_WAIT`, observing `sentinel_topic`'s
+    // subscriber/listener attach is a deterministic happens-before barrier
+    // proving `open_genuine_local(&topic)` already passed its post-open
+    // `is_run_ingress` recheck and returned `LocalOpen::Opened`.
+    let sentinel_topic = unique_topic("run_ingress_typed_sentinel");
+    let sentinel_writer = RawTopicWriter::new(&sentinel_topic, true);
+
+    let topic_clone = topic.clone();
+    let sentinel_clone = sentinel_topic.clone();
+    let listing_thread = std::thread::spawn(move || {
+        let (walker, _) = cerulion_core::codegen::FrameWalker::new(Vec::new());
+        type_local_topics(
+            &[
+                TopicInfo { name: topic_clone },
+                TopicInfo {
+                    name: sentinel_clone,
+                },
+            ],
+            &walker,
+            true,
+            InternalTopics::Skip,
+        )
+        .unwrap()
+    });
+
+    assert!(
+        sentinel_writer.await_connected(
+            1,
+            std::time::Instant::now() + Duration::from_secs(5),
+            || listing_thread.is_finished(),
+        ),
+        "type_local_topics must finish open_genuine_local(&topic) and open the following sentinel topic before run-gateway teardown"
+    );
+
+    // Prove `open_genuine_local(&topic)` returned `LocalOpen::Opened` (not
+    // `LocalOpen::Failed` or `LocalOpen::Absent`, which would leave 0
+    // subscribers on `{topic}/data` while still letting the sentinel open).
+    {
+        let probe_node = iceoryx2::node::NodeBuilder::new()
+            .config(&observer_mgr.iox_config())
+            .create::<RawService>()
+            .expect("probe iceoryx2 node");
+        let data_name: iceoryx2::service::service_name::ServiceName = format!("{topic}/data")
+            .as_str()
+            .try_into()
+            .expect("run-ingress data service name");
+        let data_service = probe_node
+            .service_builder(&data_name)
+            .publish_subscribe::<[u8]>()
+            .open()
+            .expect("run-ingress data service must exist while listing holds subscriber");
+        assert_eq!(
+            data_service.dynamic_config().number_of_subscribers(),
+            1,
+            "type_local_topics must hold an open subscriber on the run-ingress topic before teardown"
+        );
+    }
+
+    let takeover_start = std::time::Instant::now();
+
+    // Tear down the run gateway mid-wait and let a daemon mirror claim the
+    // freed publisher slot and inject a valid `std_msgs/String` frame.
+    gw_mgr.unregister_ingress_topic(&topic).unwrap();
+    assert!(!observer_mgr
+        .is_run_ingress(&topic, TeardownWait::Bounded)
+        .unwrap());
+
+    let daemon_injector = observer_mgr
+        .create_remote_ingress_injector(
+            &topic,
+            STD_MSGS_STRING_SCHEMA_HASH,
+            MaxSliceLen::const_new(256),
+        )
+        .expect("daemon mirror claims freed publisher slot during TYPED_LISTING_WAIT");
+    let daemon_frame = build_string_frame(1, 1_000, "daemon-type-spoof");
+    // Prove the daemon frame was physically delivered to the listing's open
+    // subscriber on `{topic}/data` (`recipients == 1`), not dropped with 0
+    // subscribers as would happen under `LocalOpen::Failed`.
+    assert_eq!(
+        daemon_injector.reinject_raw(&daemon_frame),
+        cerulion_core::transport::network::ReinjectOutcome::Injected { recipients: 1 },
+        "daemon mirror frame must be delivered to the listing's open run-ingress subscriber"
+    );
+    // Also send one frame on the sentinel topic so `type_local_batch` finishes
+    // promptly instead of waiting out the full 1 s deadline on the sentinel.
+    sentinel_writer.publish_with_counts(&build_string_frame(1, 1_000, "sentinel"));
+
+    let typed = listing_thread.join().unwrap();
+    let takeover_elapsed = takeover_start.elapsed();
+    drop(daemon_injector);
+    drop(sentinel_writer);
+
+    assert!(
+        takeover_elapsed < Duration::from_millis(800),
+        "daemon frame must wake first_schema_hash and fail via check_run_ingress_sample well before the 1 s TYPED_LISTING_WAIT deadline (elapsed={takeover_elapsed:?})"
+    );
+
+    assert_eq!(typed.topics.len(), 2);
+    assert_eq!(
+        typed.topics[0].ty,
+        TopicType::Unknown,
+        "typed listing must never type a run-ingress topic from a replacement daemon mirror frame: {typed:?}"
+    );
+    assert_eq!(
+        typed.topics[1].ty,
+        TopicType::Unnamed(STD_MSGS_STRING_SCHEMA_HASH),
+        "sentinel topic in the same batch must still be typed normally: {typed:?}"
+    );
+    assert_eq!(
+        typed.unread,
+        vec![topic.clone()],
+        "mid-wait run-ingress stop/takeover must be reported in unread (proving the listing opened the topic and caught the takeover rather than skipping it as Absent): {typed:?}"
+    );
+    assert!(
+        !typed.silent.contains(&topic),
+        "stopped run-ingress topic should not be reported as silent: {:?}",
+        typed.silent
+    );
+}
+
+/// In automatic scope, an active run-gateway ingress topic still goes through
+/// `automatic::topic_candidates(topic, true, ...)` before attaching directly:
+/// - when a remote catalog also advertises the same topic name, automatic
+///   `topic echo` and `topic info` return `CliError::AmbiguousTopic` naming
+///   both `local` and the remote robot and prompting `--robot NAME`;
+/// - `--local` skips remote queries and still attaches a read-only subscriber
+///   directly to the run-gateway ingress stream;
+/// - with no remote duplicate, automatic scope attaches directly without
+///   contacting `netd`.
+#[test]
+#[serial]
+#[cfg(unix)]
+fn run_gateway_ingress_automatic_scope_errors_when_remote_catalog_duplicates_topic() {
+    use cerulion_cli_engine::error::CliError;
+    use cerulion_cli_engine::topic_cmd::{
+        topic_echo_with_scope, topic_info_with_scope, TopicScope,
+    };
+    use cerulion_core::transport::cerulion_q::{CatalogEntry, CatalogReply, CATALOG_WIRE_VERSION};
+    use cerulion_core::transport::network::NetworkConfig;
+    use cerulion_core::transport::{
+        PublisherProvisioning, TeardownWait, TopicServiceConfig, TransportConfig, TransportManager,
+    };
+    use cerulion_core::wire::MaxSliceLen;
+    use cerulion_core::{LanAccess, TransportError};
+    use cerulion_netd::account_access::{
+        AccountAccessReply, AccountAccessRequest, AccountAccessResponse, RobotCatalog, RobotPath,
+        RobotPresence, RobotTrustSource,
+    };
+    use cerulion_netd::protocol::{Hello, Request, Response};
+    use std::io::{BufRead, BufReader, Write};
+    use std::os::unix::net::UnixListener;
+
+    struct Frames(std::sync::mpsc::Sender<Vec<u8>>);
+    impl std::io::Write for Frames {
+        fn write(&mut self, bytes: &[u8]) -> std::io::Result<usize> {
+            self.0.send(bytes.to_vec()).unwrap();
+            Ok(bytes.len())
+        }
+        fn flush(&mut self) -> std::io::Result<()> {
+            Ok(())
+        }
+    }
+
+    let root = tempfile::tempdir_in("/tmp").unwrap();
+    let paired_home = root.path().join("paired_home");
+    std::fs::create_dir_all(paired_home.join("identity")).unwrap();
+    let key_path = paired_home.join("identity/device.key");
+    std::fs::write(&key_path, [0x22u8; 32]).unwrap();
+    {
+        use std::os::unix::fs::PermissionsExt as _;
+        std::fs::set_permissions(&key_path, std::fs::Permissions::from_mode(0o600)).unwrap();
+    }
+    let peer_key_hex = "11".repeat(32);
+    std::fs::write(
+        paired_home.join("robots.toml"),
+        format!("[robots]\npeer-bot = \"{peer_key_hex}\"\n"),
+    )
+    .unwrap();
+    let socket = root.path().join("netd.sock");
+    let listener = UnixListener::bind(&socket).unwrap();
+    listener.set_nonblocking(true).unwrap();
+
+    let observer_mgr = TransportManager::get_or_init().unwrap();
+    let global_ix = iceoryx2::config::Config::global_config().clone();
+    let run_topic = unique_topic("run_gw_ambig");
+
+    let sw_cfg = TopicServiceConfig::for_topology(
+        observer_mgr.default_topic_config(),
+        16,
+        1,
+        PublisherProvisioning::SingleWriter,
+        0,
+        0,
+    );
+    let seed_pub = observer_mgr
+        .create_publisher_with_topic_config(&run_topic, MaxSliceLen::const_new(256), 0, sw_cfg)
+        .unwrap();
+    let _graph_consumer = observer_mgr.create_subscriber(&run_topic).unwrap();
+    drop(seed_pub);
+
+    let gw_mgr = TransportManager::detached_with_config(
+        TransportConfig {
+            node_name: format!("test_run_gw_ambig_{}", std::process::id()),
+            network: Some(NetworkConfig::default()),
+            ..Default::default()
+        },
+        global_ix,
+    )
+    .unwrap();
+    gw_mgr.network().unwrap().set_lan_access(LanAccess::Open);
+    gw_mgr
+        .register_run_ingress_topic(
+            &run_topic,
+            STD_MSGS_STRING_SCHEMA_HASH,
+            MaxSliceLen::const_new(256),
+        )
+        .unwrap();
+
+    // Stand-in netd UDS answering automatic::discover() with `peer-bot`
+    // advertising the same topic name. Build the catalog fixture on the test
+    // thread before spawning so any schema mismatch fails loudly immediately.
+    let entry: CatalogEntry = serde_json::from_value(serde_json::json!({
+        "topic": run_topic,
+        "schema_hash": STD_MSGS_STRING_SCHEMA_HASH,
+        "provenance": "boot",
+    }))
+    .unwrap();
+    let robot = RobotCatalog {
+        route: "peer-bot".to_string(),
+        name: "peer-bot".to_string(),
+        endpoint_key: Some([0x11; 32]),
+        trust: RobotTrustSource::Paired,
+        presence: RobotPresence::Online,
+        path: RobotPath::Direct,
+        catalog: Some(CatalogReply {
+            version: CATALOG_WIRE_VERSION,
+            robot: "peer-bot".to_string(),
+            entries: vec![entry],
+            error: None,
+            wire_header_version: cerulion_core::wire::WIRE_HEADER_VERSION,
+        }),
+    };
+    let stop_server = Arc::new(AtomicBool::new(false));
+    let stop_flag = Arc::clone(&stop_server);
+    let server = std::thread::spawn(move || {
+        while !stop_flag.load(Ordering::Relaxed) {
+            match listener.accept() {
+                Ok((mut stream, _)) => {
+                    stream.set_nonblocking(false).unwrap();
+                    stream
+                        .set_read_timeout(Some(Duration::from_secs(2)))
+                        .unwrap();
+                    let hello = serde_json::to_string(&Hello::new()).unwrap();
+                    let _ = writeln!(stream, "{hello}");
+                    let _ = stream.flush();
+                    let mut reader = BufReader::new(stream);
+                    let mut line = String::new();
+                    while reader.read_line(&mut line).unwrap_or(0) > 0 {
+                        let req: Request = serde_json::from_str(line.trim()).unwrap();
+                        line.clear();
+                        let resp = match req {
+                            Request::AccountAccess {
+                                id,
+                                action: AccountAccessRequest::InstallPaired { robots },
+                            } => Response::AccountAccess(AccountAccessResponse {
+                                id,
+                                account_access: AccountAccessReply::PairedInstalled {
+                                    robot_count: robots.len(),
+                                },
+                            }),
+                            Request::AccountAccess {
+                                id,
+                                action: AccountAccessRequest::Discover { .. },
+                            } => Response::AccountAccess(AccountAccessResponse {
+                                id,
+                                account_access: AccountAccessReply::Discovery {
+                                    robots: vec![robot.clone()],
+                                },
+                            }),
+                            other => panic!("unexpected netd request: {other:?}"),
+                        };
+                        let payload = serde_json::to_string(&resp).unwrap();
+                        let _ = writeln!(reader.get_mut(), "{payload}");
+                        let _ = reader.get_mut().flush();
+                    }
+                }
+                Err(e) if e.kind() == std::io::ErrorKind::WouldBlock => {
+                    std::thread::sleep(Duration::from_millis(10));
+                }
+                Err(_) => break,
+            }
+        }
+    });
+
+    let absent_bin = root.path().join("absent-netd");
+    {
+        let _home = EnvGuard::set("CERULION_HOME", paired_home.to_str().unwrap());
+        let _lan = EnvGuard::set("CERULION_LAN_ACCESS", "");
+        let _net = EnvGuard::set("CERULION_NETWORK", "");
+        let _sock = EnvGuard::set("CERULION_NETD_SOCK", socket.to_str().unwrap());
+        let _bin = EnvGuard::set("CERULION_NETD_BIN", absent_bin.to_str().unwrap());
+
+        // Anti-tautology: confirm the stand-in netd actually delivered `peer-bot`'s
+        // catalog through `automatic::discover()`.
+        let discovered = cerulion_cli_engine::account_robot_access::automatic::discover().unwrap();
+        assert_eq!(
+            discovered.robots.len(),
+            1,
+            "stand-in netd must deliver peer-bot catalog; diagnostics={:?}",
+            discovered.diagnostics
+        );
+        assert!(
+            discovered.robots[0].catalog.is_some(),
+            "peer-bot catalog missing; diagnostics={:?}",
+            discovered.diagnostics
+        );
+        drop(discovered);
+
+        // (a) Automatic scope sees both local run-gateway ingress and `peer-bot`
+        //     and refuses with AmbiguousTopic instead of silently picking one.
+        let mut echo_out = Vec::new();
+        let echo_err = topic_echo_with_scope(
+            &run_topic,
+            None,
+            Arc::new(AtomicBool::new(true)),
+            &mut echo_out,
+            128,
+            TopicScope::Automatic,
+        )
+        .unwrap_err();
+        let info_err = topic_info_with_scope(&run_topic, None, TopicScope::Automatic).unwrap_err();
+        for err in [echo_err, info_err] {
+            assert!(
+                matches!(err, CliError::AmbiguousTopic(_)),
+                "expected AmbiguousTopic when remote catalog duplicates run ingress, got {err:?}"
+            );
+            let msg = err.to_string();
+            assert!(
+                msg.contains("local") && msg.contains("peer-bot") && msg.contains("--robot NAME"),
+                "ambiguity error must name local, remote robot, and --robot remedy: {msg}"
+            );
+        }
+        assert!(echo_out.is_empty());
+
+        // (b) `--local` skips remote queries and reads the run-owned stream directly.
+        let (sender, receiver) = std::sync::mpsc::channel();
+        let topic_clone = run_topic.clone();
+        let handle = ObserverThread::spawn(move |running| {
+            topic_echo_with_scope(
+                &topic_clone,
+                None,
+                running,
+                &mut Frames(sender),
+                128,
+                TopicScope::Local,
+            )
+        });
+        let frame = build_string_frame(1, 1_000, "local-scope-wins");
+        let deadline = std::time::Instant::now() + Duration::from_secs(10);
+        let mut output = String::new();
+        while !output.contains("local-scope-wins") && std::time::Instant::now() < deadline {
+            gw_mgr
+                .network()
+                .unwrap()
+                .publish_to_network(&run_topic, frame.clone())
+                .unwrap();
+            if let Ok(bytes) = receiver.recv_timeout(Duration::from_millis(50)) {
+                output.push_str(&String::from_utf8(bytes).unwrap());
+            }
+        }
+        handle.finish().unwrap();
+        assert!(
+            output.contains("local-scope-wins"),
+            "--local must still read live run-gateway ingress directly: {output}"
+        );
+        let info = topic_info_with_scope(&run_topic, None, TopicScope::Local).unwrap();
+        assert!(info.contains(&run_topic), "{info}");
+    }
+
+    stop_server.store(true, Ordering::Relaxed);
+    server.join().unwrap();
+
+    // (c) With no remote duplicate (empty CERULION_HOME), automatic scope reads
+    //     the run-owned stream directly without touching netd.
+    let empty_home = root.path().join("empty_home");
+    let absent_sock = root.path().join("absent-netd.sock");
+    {
+        let _home = EnvGuard::set("CERULION_HOME", empty_home.to_str().unwrap());
+        let _lan = EnvGuard::set("CERULION_LAN_ACCESS", "");
+        let _net = EnvGuard::set("CERULION_NETWORK", "");
+        let _sock = EnvGuard::set("CERULION_NETD_SOCK", absent_sock.to_str().unwrap());
+
+        let (sender, receiver) = std::sync::mpsc::channel();
+        let topic_clone = run_topic.clone();
+        let handle = ObserverThread::spawn(move |running| {
+            topic_echo_with_scope(
+                &topic_clone,
+                None,
+                running,
+                &mut Frames(sender),
+                128,
+                TopicScope::Automatic,
+            )
+        });
+        let frame = build_string_frame(2, 2_000, "auto-unique-direct");
+        let deadline = std::time::Instant::now() + Duration::from_secs(10);
+        let mut output = String::new();
+        while !output.contains("auto-unique-direct") && std::time::Instant::now() < deadline {
+            gw_mgr
+                .network()
+                .unwrap()
+                .publish_to_network(&run_topic, frame.clone())
+                .unwrap();
+            if let Ok(bytes) = receiver.recv_timeout(Duration::from_millis(50)) {
+                output.push_str(&String::from_utf8(bytes).unwrap());
+            }
+        }
+        handle.finish().unwrap();
+        assert!(
+            output.contains("auto-unique-direct"),
+            "automatic scope with no remote duplicate must read directly: {output}"
+        );
+        let info = topic_info_with_scope(&run_topic, None, TopicScope::Automatic).unwrap();
+        assert!(info.contains(&run_topic), "{info}");
+    }
+
+    // Security invariants unchanged throughout.
+    assert!(observer_mgr
+        .is_network_mirror(&run_topic, TeardownWait::Bounded)
+        .unwrap());
+    assert!(matches!(
+        observer_mgr.acquire_local_topic_lease(&run_topic),
+        Err(TransportError::LocalObservationLease { .. })
+    ));
+
+    gw_mgr.unregister_ingress_topic(&run_topic).unwrap();
+    drop(_graph_consumer);
+    let _local = observer_mgr.acquire_local_topic_lease(&run_topic).unwrap();
 }

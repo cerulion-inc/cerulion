@@ -978,16 +978,25 @@ fn gateway_ingress_reinjects_into_local_shm() {
         }],
     };
     let b_observer = Arc::clone(&b_mgr);
-    let _gateway = GatewayRuntime::new(b_mgr, plan).expect("gateway boot (ingress)");
-    // The run's own ingress is NOT a network mirror: a topic observer on B reads
-    // it from local SHM directly (automatic or local scope), and a local-scope
-    // observer may hold its source lease while the gateway re-injects.
-    assert!(!b_observer
+    let gateway = GatewayRuntime::new(b_mgr, plan).expect("gateway boot (ingress)");
+    // Declared run-gateway ingress carries the required native mirror-origin
+    // identity marker before its injector publisher becomes visible, so another
+    // serving plane or local observer cannot treat the imported topic as a
+    // local producer while the gateway re-injects.
+    assert!(b_observer
         .is_network_mirror(&topic, cerulion_core::transport::TeardownWait::Bounded)
         .expect("marker check"));
-    let _b_lease = b_observer
-        .acquire_local_topic_lease(&topic)
-        .expect("a declared ingress topic belongs to the run's local set");
+    let lease_err = match b_observer.acquire_local_topic_lease(&topic) {
+        Ok(_) => panic!("local source lease must refuse a live run-gateway ingress topic"),
+        Err(err) => err,
+    };
+    assert!(
+        matches!(
+            lease_err,
+            cerulion_core::TransportError::LocalObservationLease { .. }
+        ),
+        "expected LocalObservationLease refusal, got {lease_err:?}"
+    );
 
     // A RE-PUTS a hand-built frame each iteration (the cross-session ingress
     // subscriber may not have propagated to A yet — re-putting is robust against
@@ -1019,6 +1028,89 @@ fn gateway_ingress_reinjects_into_local_shm() {
         Some((Vector3::SCHEMA_HASH, 7, 9_000, payload)),
         "the gateway must re-inject the remote frame byte-identical into local SHM"
     );
+
+    // Release clears the mirror-origin marker after publisher teardown so a
+    // local source lease succeeds again.
+    drop(b_sub);
+    drop(gateway);
+    b_observer
+        .unregister_ingress_topic(&topic)
+        .expect("release run-gateway ingress bridge");
+    assert!(!b_observer
+        .is_network_mirror(&topic, cerulion_core::transport::TeardownWait::Bounded)
+        .expect("marker cleared after teardown"));
+    let _local = b_observer
+        .acquire_local_topic_lease(&topic)
+        .expect("local source lease succeeds after run-gateway ingress teardown");
+}
+
+/// If a later declared ingress entry in `GatewayRuntime::new` fails (for
+/// example because a local observer holds its source lease), earlier ingress
+/// entries registered during the same boot are rolled back cleanly so neither
+/// their publisher nor their mirror-origin marker leaks.
+#[test]
+fn gateway_boot_rolls_back_earlier_ingress_markers_on_partial_failure() {
+    let id = unique_id();
+    let first = format!("/gwrollback/{id}/first");
+    let blocked = format!("/gwrollback/{id}/blocked");
+    let mgr = TransportManager::init_for_test(
+        TransportConfig {
+            node_name: format!("gwrollback_{id}"),
+            network: Some(NetworkConfig {
+                robot_identity: Some("gwrollback".to_string()),
+                ..Default::default()
+            }),
+            ..Default::default()
+        },
+        cerulion_core::testing::iceoryx_test_config(),
+    )
+    .expect("init manager");
+    mgr.network()
+        .expect("network fixture")
+        .set_lan_access(cerulion_core::LanAccess::Open);
+    let _lease = mgr
+        .acquire_local_topic_lease(&blocked)
+        .expect("hold local source lease on second topic");
+    let plan = GatewayPlan {
+        egress_policy: GatewayEgressPolicy::AllowList(vec![]),
+        announce: vec![],
+        ingress: vec![
+            GatewayIngressEntry {
+                topic: first.clone(),
+                schema_hash: Vector3::SCHEMA_HASH,
+            },
+            GatewayIngressEntry {
+                topic: blocked.clone(),
+                schema_hash: Vector3::SCHEMA_HASH,
+            },
+        ],
+    };
+    let err = GatewayRuntime::new(Arc::clone(&mgr), plan)
+        .expect_err("second ingress topic must fail against held local source lease");
+    assert!(
+        matches!(err, cerulion_core::TransportError::MirrorIdentity { .. }),
+        "expected MirrorIdentity refusal, got {err:?}"
+    );
+    assert!(
+        !mgr.network().unwrap().is_ingress_registered(&first),
+        "first ingress entry must be rolled back on partial boot failure"
+    );
+    assert!(
+        !mgr.is_network_mirror(&first, cerulion_core::transport::TeardownWait::Bounded)
+            .expect("marker check"),
+        "first ingress mirror-origin marker must be released on rollback"
+    );
+    assert!(
+        mgr.data_service_missing(&first),
+        "first ingress topic must have released its SHM data service and publisher on rollback"
+    );
+    assert!(
+        mgr.data_service_missing(&blocked),
+        "blocked topic must not have created a data service or publisher"
+    );
+    let _first_local = mgr
+        .acquire_local_topic_lease(&first)
+        .expect("local source lease on rolled-back topic succeeds");
 }
 
 /// A manager runs one demand-GET loop for its lifetime. A gateway booted on

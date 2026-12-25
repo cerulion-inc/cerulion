@@ -12,6 +12,8 @@ use std::num::NonZeroUsize;
 use std::path::Path;
 use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::Arc;
+#[cfg(any(test, feature = "test-seams"))]
+use std::sync::Mutex;
 use std::time::{Duration, Instant};
 
 use super::{TopicScope, TopicSource};
@@ -525,22 +527,42 @@ pub const TYPED_LISTING_BATCH: usize = 128;
 /// spin a core. A failed wait is retried within the observers' consecutive
 /// error budget; a failure that outlasts the budget, or that ends the wait,
 /// is returned, never read as silence.
+enum FirstSchemaHash {
+    Hash(u64),
+    Silent,
+    SourceStopped(CliError),
+}
+
 fn first_schema_hash(
-    subscriber: &cerulion_core::CerulionSubscriber,
+    subscriber: &super::ScopedSubscriber,
     wait: Duration,
-) -> Result<Option<u64>, cerulion_core::TransportError> {
+) -> Result<FirstSchemaHash, cerulion_core::TransportError> {
     let deadline = Instant::now() + wait;
     let mut hash = None;
+    let mut source_err: Option<CliError> = None;
     let mut idle_churn: u32 = 0;
     let mut consecutive_wait_errors: u32 = 0;
     loop {
+        if let Err(err) = subscriber.check_remote() {
+            return Ok(FirstSchemaHash::SourceStopped(err));
+        }
         let remaining = deadline.saturating_duration_since(Instant::now());
         let started = Instant::now();
         let received = subscriber.wait_for_message(remaining, |msg| {
-            hash.get_or_insert(msg.header().schema_hash);
+            if hash.is_some() || source_err.is_some() {
+                return;
+            }
+            if let Err(err) = subscriber.check_run_ingress_sample(msg.origin()) {
+                source_err = Some(err);
+                return;
+            }
+            hash = Some(msg.header().schema_hash);
         });
-        if hash.is_some() {
-            return Ok(hash);
+        if let Some(err) = source_err {
+            return Ok(FirstSchemaHash::SourceStopped(err));
+        }
+        if let Some(h) = hash {
+            return Ok(FirstSchemaHash::Hash(h));
         }
         let action =
             super::decide_wait_outcome(received.is_ok(), true, &mut consecutive_wait_errors);
@@ -552,7 +574,10 @@ fn first_schema_hash(
             Err(_) => continue,
         };
         if remaining.is_zero() {
-            return Ok(None);
+            if let Err(err) = subscriber.check_run_ingress_now() {
+                return Ok(FirstSchemaHash::SourceStopped(err));
+            }
+            return Ok(FirstSchemaHash::Silent);
         }
         if let Some(pause) =
             super::decide_observer_pacing(delivered, started.elapsed(), remaining, &mut idle_churn)
@@ -576,17 +601,51 @@ enum LocalOpen {
 }
 
 /// Open `topic` for a typed listing the way `topic info` opens a genuine
-/// local producer: under a local scope the local-observation lease is taken
-/// first, and a topic that turns out to be a network mirror after the open
-/// is dropped (it is not a local topic). A failed lease is a mirror when the
-/// topic is marked as one (a live mirror refuses the lease), and a failed
-/// open is a topic that went away when its data service is missing; any
-/// other failure is [`LocalOpen::Failed`].
+/// local producer (or an active graph run-gateway ingress topic):
+/// - An active run-owned ingress topic (`is_network_mirror && is_run_ingress`)
+///   attaches a read-only subscriber with `ObservationGuard::RunIngress` (never
+///   granting a local-producer lease) so frames from a replacement daemon
+///   mirror are refused if the run gateway stops during the typing wait.
+/// - A daemon-owned network mirror returns [`LocalOpen::Absent`].
+/// - A genuine local producer takes the local-observation lease first under
+///   `local_only`, opens the subscriber, and rechecks `!is_network_mirror`.
 fn open_genuine_local(
-    transport: &cerulion_core::TransportManager,
+    transport: &Arc<cerulion_core::TransportManager>,
     topic: &str,
     local_only: bool,
 ) -> LocalOpen {
+    match transport.is_network_mirror(topic, cerulion_core::transport::TeardownWait::Bounded) {
+        Ok(true) => {
+            match transport.is_run_ingress(topic, cerulion_core::transport::TeardownWait::Bounded) {
+                Ok(true) => {
+                    let subscriber = match transport.create_subscriber_open_only(topic) {
+                        Ok(subscriber) => super::ScopedSubscriber {
+                            subscriber,
+                            _guard: super::ObservationGuard::run_ingress(
+                                Arc::clone(transport),
+                                topic,
+                            ),
+                        },
+                        Err(_) if transport.data_service_missing(topic) => {
+                            return LocalOpen::Absent;
+                        }
+                        Err(e) => return LocalOpen::Failed(e),
+                    };
+                    return match transport
+                        .is_run_ingress(topic, cerulion_core::transport::TeardownWait::Bounded)
+                    {
+                        Ok(true) => LocalOpen::Opened(Box::new(subscriber)),
+                        Ok(false) => LocalOpen::Absent,
+                        Err(e) => LocalOpen::Failed(e),
+                    };
+                }
+                Ok(false) => return LocalOpen::Absent,
+                Err(e) => return LocalOpen::Failed(e),
+            }
+        }
+        Ok(false) => {}
+        Err(e) => return LocalOpen::Failed(e),
+    }
     let guard = if local_only {
         match transport.acquire_local_topic_lease(topic) {
             Ok(lease) => super::ObservationGuard::LocalLease {
@@ -724,7 +783,7 @@ pub fn silent_local_note(silent: &[String]) -> Option<String> {
 /// `listing` in order. Each subscriber drops once its topic is read, so every
 /// listener descriptor of the batch is free before the next batch opens.
 fn type_local_batch(
-    transport: &cerulion_core::TransportManager,
+    transport: &Arc<cerulion_core::TransportManager>,
     batch: &[super::TopicInfo],
     walker: &cerulion_core::codegen::FrameWalker,
     local_only: bool,
@@ -741,17 +800,20 @@ fn type_local_batch(
         .collect();
     let deadline = Instant::now() + TYPED_LISTING_WAIT;
     for (topic, open) in batch.iter().zip(opened) {
-        let read = match open {
+        let read: Result<Option<u64>, String> = match open {
             Some(LocalOpen::Opened(s)) => {
-                let read =
-                    first_schema_hash(&s, deadline.saturating_duration_since(Instant::now()));
-                if matches!(read, Ok(None)) {
-                    listing.silent.push(topic.name.clone());
+                match first_schema_hash(&s, deadline.saturating_duration_since(Instant::now())) {
+                    Ok(FirstSchemaHash::Hash(h)) => Ok(Some(h)),
+                    Ok(FirstSchemaHash::Silent) => {
+                        listing.silent.push(topic.name.clone());
+                        Ok(None)
+                    }
+                    Ok(FirstSchemaHash::SourceStopped(err)) => Err(err.to_string()),
+                    Err(e) => Err(e.to_string()),
                 }
-                read
             }
             Some(LocalOpen::Absent) | None => Ok(None),
-            Some(LocalOpen::Failed(e)) => Err(e),
+            Some(LocalOpen::Failed(e)) => Err(e.to_string()),
         };
         let hash = read.unwrap_or_else(|e| {
             tracing::warn!(topic = %topic.name, error = %e, "typed listing: the topic could not be read, so its type is unknown");
@@ -1130,9 +1192,12 @@ pub(super) fn type_observed(
         subscriber.check_remote()?;
         let remaining = deadline.saturating_duration_since(Instant::now());
         match first_schema_hash(&subscriber, remaining.min(super::OBSERVER_HEARTBEAT)) {
-            Ok(Some(hash)) => break hash,
-            Ok(None) if remaining.is_zero() => return Err(silent_topic_error(topic, wait)),
-            Ok(None) => {}
+            Ok(FirstSchemaHash::Hash(hash)) => break hash,
+            Ok(FirstSchemaHash::SourceStopped(err)) => return Err(err),
+            Ok(FirstSchemaHash::Silent) if remaining.is_zero() => {
+                return Err(silent_topic_error(topic, wait))
+            }
+            Ok(FirstSchemaHash::Silent) => {}
             Err(error) => return Err(receive_failed_error(topic, &error)),
         }
     };
@@ -1260,7 +1325,20 @@ pub(super) fn bw_observed(
         let wait = until_report.min(super::OBSERVER_HEARTBEAT);
         let wait_started = Instant::now();
         let mut delivered = 0usize;
+        let mut source_err: Option<CliError> = None;
+        // Test seam: pause exactly before the next `wait_for_message` so a
+        // takeover test can replace the publisher while the observer is known
+        // to be at that boundary (never a fixed sleep).
+        #[cfg(any(test, feature = "test-seams"))]
+        run_bw_before_wait_hook();
         let received = subscriber.wait_for_message(wait, |msg| {
+            if source_err.is_some() {
+                return;
+            }
+            if let Err(err) = subscriber.check_run_ingress_sample(msg.origin()) {
+                source_err = Some(err);
+                return;
+            }
             push_bw_frame(
                 &mut ring,
                 window,
@@ -1272,6 +1350,9 @@ pub(super) fn bw_observed(
             );
             delivered += 1;
         });
+        if let Some(err) = source_err {
+            return Err(err);
+        }
         // Count what reached the ring before any error path: a receive can
         // deliver frames and then fail, and those frames are in the window.
         if delivered > 0 {
@@ -1332,6 +1413,51 @@ fn write_report_line(writer: &mut dyn Write, line: &str) -> CliResult<Output> {
         Ok(()) => Ok(Output::Open),
         Err(e) if e.kind() == std::io::ErrorKind::BrokenPipe => Ok(Output::Closed),
         Err(e) => Err(e.into()),
+    }
+}
+
+#[cfg(any(test, feature = "test-seams"))]
+static BW_BEFORE_WAIT_HOOK_ARMED: AtomicBool = AtomicBool::new(false);
+#[cfg(any(test, feature = "test-seams"))]
+static BW_BEFORE_WAIT_HOOK: Mutex<Option<Box<dyn Fn() + Send + Sync>>> = Mutex::new(None);
+
+#[cfg(any(test, feature = "test-seams"))]
+fn run_bw_before_wait_hook() {
+    if !BW_BEFORE_WAIT_HOOK_ARMED.load(Ordering::Relaxed) {
+        return;
+    }
+    if let Ok(hook) = BW_BEFORE_WAIT_HOOK.lock() {
+        if let Some(f) = hook.as_ref() {
+            f();
+        }
+    }
+}
+
+/// Arm the `topic bw` pre-`wait_for_message` seam. The returned guard disarms
+/// on drop, so an arm that panics cannot leave it set for the rest of the
+/// binary. Integration tests enable this through the crate's `test-seams`
+/// feature (see `Cargo.toml`).
+#[cfg(any(test, feature = "test-seams"))]
+#[doc(hidden)]
+pub fn arm_bw_before_wait_hook_for_test(f: Box<dyn Fn() + Send + Sync>) -> BwBeforeWaitHookGuard {
+    *BW_BEFORE_WAIT_HOOK.lock().expect("bw before-wait hook") = Some(f);
+    BW_BEFORE_WAIT_HOOK_ARMED.store(true, Ordering::Relaxed);
+    BwBeforeWaitHookGuard(())
+}
+
+/// RAII disarm for [`arm_bw_before_wait_hook_for_test`].
+#[cfg(any(test, feature = "test-seams"))]
+#[doc(hidden)]
+#[must_use = "the seam is armed only while the guard is held"]
+pub struct BwBeforeWaitHookGuard(());
+
+#[cfg(any(test, feature = "test-seams"))]
+impl Drop for BwBeforeWaitHookGuard {
+    fn drop(&mut self) {
+        BW_BEFORE_WAIT_HOOK_ARMED.store(false, Ordering::Relaxed);
+        if let Ok(mut hook) = BW_BEFORE_WAIT_HOOK.lock() {
+            *hook = None;
+        }
     }
 }
 

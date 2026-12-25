@@ -2485,3 +2485,783 @@ async fn producer_exclusion_refuses_remote_catalog_schema_and_demand_but_declare
     tokio::join!(daemon_fut, client_fut);
     assert!(manager.remote_access_refusals() >= 3);
 }
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn legacy_open_lan_graph_ingress_retains_mirror_origin_against_remote_plane_and_paired_default_refuses(
+) {
+    use cerulion_core::clock::VirtualClock;
+    use cerulion_core::graph::config::GraphConfig;
+    use cerulion_core::graph::node::{
+        BackpressurePolicy, ClosureNodeEntry, InputConsume, InputMeta, MacroPolicy, NodeInfo,
+        OutputMeta,
+    };
+    use cerulion_core::graph::GraphRuntime;
+    use cerulion_core::transport::gateway::{
+        GatewayEgressPolicy, GatewayIngressEntry, GatewayPlan, GatewayRuntime,
+    };
+    use cerulion_core::transport::network::NetworkConfig;
+    use cerulion_core::transport::TeardownWait;
+    use cerulion_core::wire::StepTag;
+    use cerulion_core::{LanAccess, ShmMessage, TransportError};
+    use native_ros2_messages::geometry_msgs::Vector3;
+    use std::net::TcpListener;
+    use std::sync::Mutex;
+
+    fn vector3_wire_frame(sequence: u32, timestamp_ns: u64, x: f64, y: f64, z: f64) -> Vec<u8> {
+        let mut frame = vec![0u8; WireHeader::SIZE + 24];
+        WireHeader {
+            schema_hash: Vector3::SCHEMA_HASH,
+            total_size: frame.len() as u32,
+            offset_table_offset: frame.len() as u32,
+            offset_table_count: 0,
+            sequence,
+            timestamp_ns,
+            step_tag: StepTag::UNTAGGED,
+        }
+        .write_to_buf(&mut frame[..WireHeader::SIZE]);
+        frame[WireHeader::SIZE..WireHeader::SIZE + 8].copy_from_slice(&x.to_le_bytes());
+        frame[WireHeader::SIZE + 8..WireHeader::SIZE + 16].copy_from_slice(&y.to_le_bytes());
+        frame[WireHeader::SIZE + 16..WireHeader::SIZE + 24].copy_from_slice(&z.to_le_bytes());
+        frame
+    }
+
+    fn probe_loopback_port() -> u16 {
+        let listener = TcpListener::bind("127.0.0.1:0").expect("bind ephemeral port");
+        listener.local_addr().expect("local_addr").port()
+    }
+
+    async fn run_blocking<T: Send + 'static>(
+        what: &str,
+        f: impl FnOnce() -> T + Send + 'static,
+    ) -> T {
+        bounded(what, tokio::task::spawn_blocking(f))
+            .await
+            .unwrap_or_else(|err| panic!("wire-plane e2e: '{what}' blocking task panicked: {err}"))
+    }
+
+    fn start_consumer_gateway(
+        tag: &str,
+        id: &str,
+        prod_port: u16,
+        imported_topic: &str,
+        consumer_ix: iceoryx2::config::Config,
+        access: LanAccess,
+    ) -> Result<GatewayRuntime, TransportError> {
+        let gw_mgr = TransportManager::init_for_test(
+            TransportConfig {
+                node_name: format!("cons_gw_{tag}_{id}"),
+                network: Some(NetworkConfig {
+                    connect_endpoints: vec![format!("tcp/127.0.0.1:{prod_port}")],
+                    robot_identity: Some(format!("open-consumer-{tag}")),
+                    ..Default::default()
+                }),
+                ..Default::default()
+            },
+            consumer_ix,
+        )
+        .expect("consumer gateway manager");
+        gw_mgr.network().unwrap().set_lan_access(access);
+        GatewayRuntime::new(
+            gw_mgr,
+            GatewayPlan {
+                egress_policy: GatewayEgressPolicy::AllowList(vec![]),
+                announce: vec![],
+                ingress: vec![GatewayIngressEntry {
+                    topic: imported_topic.to_string(),
+                    schema_hash: Vector3::SCHEMA_HASH,
+                }],
+            },
+        )
+    }
+
+    let id = unique_id();
+    let imported_topic = "/producer/source/vector".to_string();
+    let local_topic = "/consumer/relay/output".to_string();
+
+    // 1. Producer machine (explicit Open LAN): real GraphRuntime producing
+    //    `/producer/source/vector` + legacy LAN GatewayRuntime serving it.
+    let producer_ix = cerulion_core::testing::iceoryx_test_config();
+    let producer_graph_mgr = TransportManager::init_for_test(
+        TransportConfig {
+            node_name: format!("prod_graph_{id}"),
+            ..Default::default()
+        },
+        producer_ix.clone(),
+    )
+    .expect("producer graph manager");
+    let producer_cfg: GraphConfig = cerulion_core::graph::parse_graph(
+        "name: producer\nprefix: producer\nnodes:\n  - id: source\n    type: source\n    outputs:\n      - name: vector\n        schema: geometry_msgs/Vector3\nnetwork:\n  mode: peer\n  egress: [/producer/source/vector]\n",
+    )
+    .expect("parse producer graph");
+    let prod_next = Arc::new(Mutex::new(None::<Vec<u8>>));
+    let prod_next_cb = Arc::clone(&prod_next);
+    let prod_node = ClosureNodeEntry::new(
+        NodeInfo::with_meta(
+            vec![],
+            vec![OutputMeta::new(
+                "vector".into(),
+                Vector3::SCHEMA_HASH,
+                Some(MaxSliceLen::const_new(256)),
+            )],
+        )
+        .with_policy(MacroPolicy::Period { period_ms: 1 }),
+        move |ctx| {
+            if let Some(frame) = prod_next_cb.lock().unwrap().take() {
+                ctx.publisher_mut("vector").unwrap().publish_raw(&frame)?;
+            }
+            Ok(())
+        },
+    );
+    let mut producer_graph = GraphRuntime::build(
+        producer_cfg,
+        [(
+            "source".into(),
+            Box::new(prod_node) as Box<dyn cerulion_core::NodeEntry>,
+        )]
+        .into_iter()
+        .collect(),
+        &producer_graph_mgr,
+        Arc::new(VirtualClock::new()),
+    )
+    .expect("build producer graph");
+
+    // Run blocking Zenoh/Gateway setup, stepping, and teardown on blocking
+    // threads so `zenoh::Wait::wait` (`block_in_place`) and `thread::join`
+    // never stall Tokio async workers or share a task with the daemon loop.
+    let (producer_gw, prod_port) = {
+        let id_clone = id.clone();
+        let imported_clone = imported_topic.clone();
+        let ix_clone = producer_ix.clone();
+        run_blocking("start producer gateway", move || {
+            for _ in 0..3 {
+                let port = probe_loopback_port();
+                let gw_mgr = TransportManager::init_for_test(
+                    TransportConfig {
+                        node_name: format!("prod_gw_{id_clone}_{port}"),
+                        network: Some(NetworkConfig {
+                            listen_endpoints: vec![format!("tcp/127.0.0.1:{port}")],
+                            robot_identity: Some("open-producer".into()),
+                            ..Default::default()
+                        }),
+                        ..Default::default()
+                    },
+                    ix_clone.clone(),
+                )
+                .expect("producer gateway manager");
+                gw_mgr.network().unwrap().set_lan_access(LanAccess::Open);
+                let plan = GatewayPlan {
+                    egress_policy: GatewayEgressPolicy::AllowList(vec![imported_clone.clone()]),
+                    announce: vec![imported_clone.clone()],
+                    ingress: vec![],
+                };
+                if let Ok(gw) = GatewayRuntime::new(gw_mgr, plan) {
+                    return (gw, port);
+                }
+            }
+            panic!("producer gateway bound");
+        })
+        .await
+    };
+    let producer_gw = Arc::new(Mutex::new(Some(producer_gw)));
+
+    // 2. Consumer machine (explicit Open LAN): real GraphRuntime consuming
+    //    `/producer/source/vector` and producing a real local output
+    //    `/consumer/relay/output` (hand-oracle frames).
+    let consumer_ix = cerulion_core::testing::iceoryx_test_config();
+    let consumer_graph_mgr = TransportManager::init_for_test(
+        TransportConfig {
+            node_name: format!("cons_graph_{id}"),
+            ..Default::default()
+        },
+        consumer_ix.clone(),
+    )
+    .expect("consumer graph manager");
+    let consumer_cfg: GraphConfig = cerulion_core::graph::parse_graph(
+        "name: consumer\nprefix: consumer\nnodes:\n  - id: relay\n    type: relay\n    inputs:\n      - name: inp\n        source: /producer/source/vector\n    outputs:\n      - name: output\n        schema: geometry_msgs/Vector3\nnetwork:\n  mode: peer\n  ingress: [/producer/source/vector]\n",
+    )
+    .expect("parse consumer graph");
+    let imported_received = Arc::new(Mutex::new(Vec::<Vec<u8>>::new()));
+    let imported_received_cb = Arc::clone(&imported_received);
+    let local_next = Arc::new(Mutex::new(None::<Vec<u8>>));
+    let local_next_cb = Arc::clone(&local_next);
+    let consumer_node = ClosureNodeEntry::new(
+        NodeInfo::with_meta(
+            vec![InputMeta {
+                name: "inp".into(),
+                schema_hash: Vector3::SCHEMA_HASH,
+                trigger: false,
+                depth: 16,
+                backpressure: BackpressurePolicy::DropOldest,
+                expect_within_ms: None,
+                accumulate: false,
+                consume: InputConsume::Fifo,
+            }],
+            vec![OutputMeta::new(
+                "output".into(),
+                Vector3::SCHEMA_HASH,
+                Some(MaxSliceLen::const_new(256)),
+            )],
+        )
+        .with_policy(MacroPolicy::Period { period_ms: 1 }),
+        move |ctx| {
+            let _ = ctx.subscriber_mut("inp").unwrap().try_receive(|msg| {
+                let mut raw = vec![0u8; WireHeader::SIZE + msg.payload().len()];
+                msg.header().write_to_buf(&mut raw[..WireHeader::SIZE]);
+                raw[WireHeader::SIZE..].copy_from_slice(msg.payload());
+                imported_received_cb.lock().unwrap().push(raw);
+            });
+            if let Some(frame) = local_next_cb.lock().unwrap().take() {
+                ctx.publisher_mut("output").unwrap().publish_raw(&frame)?;
+            }
+            Ok(())
+        },
+    );
+    let mut consumer_graph = GraphRuntime::build(
+        consumer_cfg,
+        [(
+            "relay".into(),
+            Box::new(consumer_node) as Box<dyn cerulion_core::NodeEntry>,
+        )]
+        .into_iter()
+        .collect(),
+        &consumer_graph_mgr,
+        Arc::new(VirtualClock::new()),
+    )
+    .expect("build consumer graph");
+
+    let consumer_gw = {
+        let id_clone = id.clone();
+        let imported_clone = imported_topic.clone();
+        let ix_clone = consumer_ix.clone();
+        run_blocking("start first consumer gateway", move || {
+            start_consumer_gateway(
+                "first",
+                &id_clone,
+                prod_port,
+                &imported_clone,
+                ix_clone,
+                LanAccess::Open,
+            )
+            .expect("consumer legacy LAN gateway boots")
+        })
+        .await
+    };
+    let consumer_gw = Arc::new(Mutex::new(Some(consumer_gw)));
+
+    // 3. Separately running remote serving plane (`WirePlane`) on the consuming
+    //    machine, sharing the consumer's SHM namespace and carrying schema docs
+    //    for BOTH topics (so schema refusal on the imported topic proves the
+    //    mirror-origin gate rather than schema absence).
+    let remote_mgr = TransportManager::init_for_test(
+        TransportConfig {
+            node_name: format!("cons_remoted_{id}"),
+            ..Default::default()
+        },
+        consumer_ix.clone(),
+    )
+    .expect("separate remote serving plane manager");
+
+    // Verify native mirror-origin marker and source-lease refusal immediately.
+    assert!(remote_mgr
+        .is_network_mirror(&imported_topic, TeardownWait::Bounded)
+        .expect("mirror check"));
+    assert!(matches!(
+        remote_mgr.acquire_local_topic_lease(&imported_topic),
+        Err(TransportError::LocalObservationLease { .. })
+    ));
+    assert!(!remote_mgr
+        .is_network_mirror(&local_topic, TeardownWait::Bounded)
+        .expect("local output is not a mirror"));
+
+    // Prove real open-LAN ingress delivery from producer graph through the
+    // consumer's legacy LAN gateway into the consumer graph.
+    let imported_oracle = vector3_wire_frame(1, 10_000, 1.5, -2.5, 3.5);
+    let lan_deadline = Instant::now() + Duration::from_secs(15);
+    while imported_received.lock().unwrap().is_empty() && Instant::now() < lan_deadline {
+        *prod_next.lock().unwrap() = Some(imported_oracle.clone());
+        producer_graph.step(Duration::from_millis(1));
+        let cgw = Arc::clone(&consumer_gw);
+        let pgw = Arc::clone(&producer_gw);
+        run_blocking("drive initial LAN ingress", move || {
+            let _ = cgw
+                .lock()
+                .unwrap()
+                .as_mut()
+                .expect("consumer gateway active")
+                .demand_get_once();
+            pgw.lock()
+                .unwrap()
+                .as_mut()
+                .expect("producer gateway active")
+                .drive_once()
+                .expect("producer drive");
+        })
+        .await;
+        consumer_graph.step(Duration::from_millis(1));
+        tokio::time::sleep(Duration::from_millis(20)).await;
+    }
+    assert_eq!(
+        imported_received.lock().unwrap().first().cloned(),
+        Some(imported_oracle.clone()),
+        "explicit open LAN producer->consumer graph must deliver byte-identical frames"
+    );
+
+    let mut topic_types = BTreeMap::new();
+    topic_types.insert(imported_topic.clone(), "geometry_msgs/Vector3".to_string());
+    topic_types.insert(local_topic.clone(), "geometry_msgs/Vector3".to_string());
+    let mut docs = BTreeMap::new();
+    docs.insert(
+        "geometry_msgs/Vector3".to_string(),
+        SchemaDoc {
+            qualified: "geometry_msgs/Vector3".to_string(),
+            encoding: SchemaEncoding::Msg,
+            text: "float64 x\nfloat64 y\nfloat64 z\n".to_string(),
+            deps: vec![],
+        },
+    );
+    let plane = Arc::new(
+        WirePlane::with_manager("consumer-remote-plane", Arc::clone(&remote_mgr))
+            .with_schema(topic_types, docs),
+    );
+
+    let daemon = disabled_endpoint([221; 32]).await;
+    let client = disabled_endpoint([22; 32]).await;
+    let client_key = *client.id().as_bytes();
+    let authz = Arc::new(claimed_paired(client_key));
+    let daemon_addr = loopback_addr(daemon.id(), &daemon.bound_sockets());
+
+    let local_oracle_1 = vector3_wire_frame(10, 100_000, 4.0, 5.0, 6.0);
+    let local_oracle_2 = vector3_wire_frame(11, 200_000, 7.0, 8.0, 9.0);
+    let local_oracle_3 = vector3_wire_frame(12, 300_000, 10.0, 11.0, 12.0);
+
+    // Spawn the daemon loop on its own task so the client's control and
+    // teardown steps never share a task poll loop with `serve_wire_connection`.
+    let daemon_for_task = daemon.clone();
+    let daemon_task = tokio::spawn(async move {
+        let accepted = bounded("accept_one", accept_one(&daemon_for_task))
+            .await
+            .expect("accept ok")
+            .expect("incoming");
+        handle_accepted_with_wire(accepted, authz, None, Some(plane)).await;
+    });
+
+    let conn = bounded("dial", dial(&client, daemon_addr, alpn::WIRE))
+        .await
+        .expect("dial wire");
+    let (mut send, mut recv) = open_control(&conn).await;
+
+    // (a) Catalog omits imported topic and includes real local output.
+    match request(&mut send, &mut recv, &WireRequest::Catalog).await {
+        WireResponse::Catalog(reply) => {
+            assert!(
+                !reply.entries.iter().any(|e| e.topic == imported_topic),
+                "imported LAN topic must stay absent from remote catalog: {:?}",
+                reply.entries
+            );
+            assert!(
+                reply.entries.iter().any(|e| e.topic == local_topic),
+                "real local output must appear in remote catalog: {:?}",
+                reply.entries
+            );
+        }
+        other => panic!("unexpected catalog reply: {other:?}"),
+    }
+
+    // (b) Direct Schema and Demand requests refuse the imported topic, while
+    //     Schema succeeds for the real local output.
+    match request(
+        &mut send,
+        &mut recv,
+        &WireRequest::Schema {
+            topic: imported_topic.clone(),
+        },
+    )
+    .await
+    {
+        WireResponse::Error { topic, message } => {
+            assert_eq!(topic.as_deref(), Some(imported_topic.as_str()));
+            assert!(
+                message.contains("network mirror"),
+                "imported schema refusal must identify network mirror: {message}"
+            );
+        }
+        other => panic!("imported schema request must be refused, got {other:?}"),
+    }
+    for graph_ingress in [false, true] {
+        match request(
+            &mut send,
+            &mut recv,
+            &WireRequest::Demand {
+                topic: imported_topic.clone(),
+                graph_ingress,
+            },
+        )
+        .await
+        {
+            WireResponse::Error { topic, message } => {
+                assert_eq!(topic.as_deref(), Some(imported_topic.as_str()));
+                assert!(
+                    message.contains("network mirror"),
+                    "imported demand refusal must identify network mirror: {message}"
+                );
+            }
+            other => panic!(
+                "imported demand (graph_ingress={graph_ingress}) must be refused, got {other:?}"
+            ),
+        }
+    }
+    match request(
+        &mut send,
+        &mut recv,
+        &WireRequest::Schema {
+            topic: local_topic.clone(),
+        },
+    )
+    .await
+    {
+        WireResponse::Schema(reply) => {
+            assert!(
+                reply.error.is_none(),
+                "unexpected schema error: {:?}",
+                reply.error
+            );
+            assert_eq!(reply.requested, local_topic);
+            assert_eq!(reply.docs[0].qualified, "geometry_msgs/Vector3");
+        }
+        other => panic!("local output schema must succeed, got {other:?}"),
+    }
+
+    // (c) Real wire-frame delivery for the permitted local output.
+    assert_eq!(
+        request(
+            &mut send,
+            &mut recv,
+            &WireRequest::Demand {
+                topic: local_topic.clone(),
+                graph_ingress: false,
+            },
+        )
+        .await,
+        WireResponse::DemandAccepted {
+            topic: local_topic.clone()
+        }
+    );
+    *local_next.lock().unwrap() = Some(local_oracle_1.clone());
+    consumer_graph.step(Duration::from_millis(1));
+    *local_next.lock().unwrap() = Some(local_oracle_2.clone());
+    consumer_graph.step(Duration::from_millis(1));
+    let mut local_uni = bounded("accept_uni", accept_uni_frame_stream(&conn))
+        .await
+        .expect("accept_uni");
+    let preamble_bytes = bounded(
+        "read preamble",
+        read_frame(&mut local_uni, DEFAULT_MAX_FRAME_LEN),
+    )
+    .await
+    .expect("read preamble");
+    let preamble: StreamPreamble =
+        serde_json::from_slice(&preamble_bytes).expect("decode preamble");
+    assert_eq!(preamble.topic, local_topic);
+    let f1 = bounded("read f1", read_frame(&mut local_uni, DEFAULT_MAX_FRAME_LEN))
+        .await
+        .expect("read f1");
+    let f2 = bounded("read f2", read_frame(&mut local_uni, DEFAULT_MAX_FRAME_LEN))
+        .await
+        .expect("read f2");
+    assert_eq!(f1, local_oracle_1);
+    assert_eq!(f2, local_oracle_2);
+
+    // (d) Release and restart: dropping the consumer legacy LAN gateway
+    //     tears down its publisher before releasing the mirror-origin marker,
+    //     a held local source lease blocks restart BEFORE creating a
+    //     publisher, and restarting re-establishes mirror-origin refusal
+    //     while local output delivery keeps working.
+    {
+        let cgw = Arc::clone(&consumer_gw);
+        run_blocking("drop first consumer gateway", move || {
+            drop(cgw.lock().unwrap().take());
+        })
+        .await;
+    }
+    assert!(!remote_mgr
+        .is_network_mirror(&imported_topic, TeardownWait::Bounded)
+        .expect("marker cleared after gateway teardown"));
+    let held_lease = remote_mgr
+        .acquire_local_topic_lease(&imported_topic)
+        .expect("local source lease succeeds once legacy LAN gateway releases");
+    let restart_blocked = {
+        let id_clone = id.clone();
+        let imported_clone = imported_topic.clone();
+        let ix_clone = consumer_ix.clone();
+        run_blocking("blocked consumer gateway restart", move || {
+            start_consumer_gateway(
+                "blocked",
+                &id_clone,
+                prod_port,
+                &imported_clone,
+                ix_clone,
+                LanAccess::Open,
+            )
+            .expect_err("restarted legacy LAN gateway must refuse while local source lease is held")
+        })
+        .await
+    };
+    assert!(
+        matches!(restart_blocked, TransportError::MirrorIdentity { .. }),
+        "expected MirrorIdentity refusal, got {restart_blocked:?}"
+    );
+    drop(held_lease);
+
+    let restarted_gw = {
+        let id_clone = id.clone();
+        let imported_clone = imported_topic.clone();
+        let ix_clone = consumer_ix.clone();
+        run_blocking("restart consumer gateway", move || {
+            start_consumer_gateway(
+                "restarted",
+                &id_clone,
+                prod_port,
+                &imported_clone,
+                ix_clone,
+                LanAccess::Open,
+            )
+            .expect("restarted legacy LAN gateway boots after local lease release")
+        })
+        .await
+    };
+    *consumer_gw.lock().unwrap() = Some(restarted_gw);
+    assert!(remote_mgr
+        .is_network_mirror(&imported_topic, TeardownWait::Bounded)
+        .expect("marker re-established after restart"));
+    assert!(matches!(
+        remote_mgr.acquire_local_topic_lease(&imported_topic),
+        Err(TransportError::LocalObservationLease { .. })
+    ));
+
+    // Prove the restarted legacy LAN gateway still imports from producer.
+    imported_received.lock().unwrap().clear();
+    let restarted_import = vector3_wire_frame(2, 20_000, 9.5, -8.5, 7.5);
+    let restart_deadline = Instant::now() + Duration::from_secs(15);
+    while imported_received.lock().unwrap().is_empty() && Instant::now() < restart_deadline {
+        *prod_next.lock().unwrap() = Some(restarted_import.clone());
+        producer_graph.step(Duration::from_millis(1));
+        let cgw = Arc::clone(&consumer_gw);
+        let pgw = Arc::clone(&producer_gw);
+        run_blocking("drive restarted LAN ingress", move || {
+            let _ = cgw
+                .lock()
+                .unwrap()
+                .as_mut()
+                .expect("restarted consumer gateway active")
+                .demand_get_once();
+            pgw.lock()
+                .unwrap()
+                .as_mut()
+                .expect("producer gateway active")
+                .drive_once()
+                .expect("producer drive");
+        })
+        .await;
+        consumer_graph.step(Duration::from_millis(1));
+        tokio::time::sleep(Duration::from_millis(20)).await;
+    }
+    assert_eq!(
+        imported_received.lock().unwrap().first().cloned(),
+        Some(restarted_import)
+    );
+
+    // Separately running remote serving plane continues to hide and refuse
+    // the re-imported topic after restart while delivering local output.
+    match request(&mut send, &mut recv, &WireRequest::Catalog).await {
+        WireResponse::Catalog(reply) => {
+            assert!(!reply.entries.iter().any(|e| e.topic == imported_topic));
+            assert!(reply.entries.iter().any(|e| e.topic == local_topic));
+        }
+        other => panic!("unexpected post-restart catalog reply: {other:?}"),
+    }
+    assert!(matches!(
+        request(
+            &mut send,
+            &mut recv,
+            &WireRequest::Demand {
+                topic: imported_topic.clone(),
+                graph_ingress: false,
+            },
+        )
+        .await,
+        WireResponse::Error { ref message, .. } if message.contains("network mirror")
+    ));
+    assert!(matches!(
+        request(
+            &mut send,
+            &mut recv,
+            &WireRequest::Schema {
+                topic: imported_topic.clone(),
+            },
+        )
+        .await,
+        WireResponse::Error { ref message, .. } if message.contains("network mirror")
+    ));
+    *local_next.lock().unwrap() = Some(local_oracle_3.clone());
+    consumer_graph.step(Duration::from_millis(1));
+    let f3 = bounded("read f3", read_frame(&mut local_uni, DEFAULT_MAX_FRAME_LEN))
+        .await
+        .expect("read f3");
+    assert_eq!(f3, local_oracle_3);
+
+    // (e) Paired default continues to refuse unauthenticated LAN ingress.
+    assert_eq!(LanAccess::platform_default(), LanAccess::Paired);
+    let paired_ix = cerulion_core::testing::iceoryx_test_config();
+    let (paired_mgr, paired_sub, paired_gw) = {
+        let id_clone = id.clone();
+        let imported_clone = imported_topic.clone();
+        let ix_clone = paired_ix.clone();
+        run_blocking("start paired consumer gateway", move || {
+            let paired_mgr = TransportManager::init_for_test(
+                TransportConfig {
+                    node_name: format!("paired_cons_gw_{id_clone}"),
+                    network: Some(NetworkConfig {
+                        connect_endpoints: vec![format!("tcp/127.0.0.1:{prod_port}")],
+                        robot_identity: Some("paired-consumer".into()),
+                        ..Default::default()
+                    }),
+                    ..Default::default()
+                },
+                ix_clone,
+            )
+            .expect("paired consumer gateway manager");
+            paired_mgr
+                .network()
+                .expect("paired network fixture")
+                .set_retain_ingress_subscriber_for_test(true);
+            let paired_sub = paired_mgr
+                .create_subscriber(&imported_clone)
+                .expect("paired local subscriber");
+            let paired_gw = GatewayRuntime::new(
+                Arc::clone(&paired_mgr),
+                GatewayPlan {
+                    egress_policy: GatewayEgressPolicy::AllowList(vec![]),
+                    announce: vec![],
+                    ingress: vec![GatewayIngressEntry {
+                        topic: imported_clone,
+                        schema_hash: Vector3::SCHEMA_HASH,
+                    }],
+                },
+            )
+            .expect("paired consumer gateway boots");
+            (paired_mgr, paired_sub, paired_gw)
+        })
+        .await
+    };
+    let paired_gw = Arc::new(Mutex::new(Some(paired_gw)));
+    assert!(paired_mgr
+        .is_network_mirror(&imported_topic, TeardownWait::Bounded)
+        .expect("paired ingress still carries mirror marker"));
+    let paired_probe = vector3_wire_frame(3, 30_000, 1.0, 2.0, 3.0);
+    let mut paired_received = 0usize;
+    let paired_deadline = std::time::Instant::now() + Duration::from_secs(5);
+    while std::time::Instant::now() < paired_deadline {
+        *prod_next.lock().unwrap() = Some(paired_probe.clone());
+        producer_graph.step(Duration::from_millis(1));
+        let p_gw = Arc::clone(&paired_gw);
+        let prod_gw = Arc::clone(&producer_gw);
+        run_blocking("drive paired LAN refusal probe", move || {
+            p_gw.lock()
+                .unwrap()
+                .as_mut()
+                .expect("paired gateway active")
+                .demand_get_once()
+                .expect("paired demand_get_once");
+            prod_gw
+                .lock()
+                .unwrap()
+                .as_mut()
+                .expect("producer gateway active")
+                .drive_once()
+                .expect("producer drive");
+        })
+        .await;
+        paired_sub
+            .try_receive(|_| paired_received += 1)
+            .expect("paired try_receive");
+        if paired_mgr
+            .network()
+            .unwrap()
+            .ingress_stats(&imported_topic)
+            .unwrap()
+            .lan_refused_drops
+            > 0
+        {
+            break;
+        }
+        tokio::time::sleep(Duration::from_millis(25)).await;
+    }
+    let paired_stats = paired_mgr
+        .network()
+        .unwrap()
+        .ingress_stats(&imported_topic)
+        .unwrap();
+    assert_eq!(
+        paired_received, 0,
+        "paired default must refuse unauthenticated LAN ingress frames"
+    );
+    assert_eq!(
+        paired_stats.frames, 0,
+        "paired default must not re-inject unauthenticated LAN ingress frames: {paired_stats:?}"
+    );
+    assert!(
+        paired_stats.lan_refused_drops > 0,
+        "paired default must prove an inbound LAN frame reached and was refused by the ingress callback: {paired_stats:?}"
+    );
+    drop(paired_sub);
+    {
+        let p_gw = Arc::clone(&paired_gw);
+        let p_mgr = Arc::clone(&paired_mgr);
+        let imported_clone = imported_topic.clone();
+        run_blocking("teardown paired consumer gateway", move || {
+            drop(p_gw.lock().unwrap().take());
+            p_mgr
+                .unregister_ingress_topic(&imported_clone)
+                .expect("release paired ingress");
+        })
+        .await;
+    }
+    assert!(!paired_mgr
+        .is_network_mirror(&imported_topic, TeardownWait::Bounded)
+        .expect("paired mirror marker cleared after teardown"));
+
+    // Cleanly stop the active remote tap and close both QUIC endpoints so the
+    // daemon wire loop exits deterministically under parallel test traffic.
+    assert_eq!(
+        request(
+            &mut send,
+            &mut recv,
+            &WireRequest::Undemand {
+                topic: local_topic.clone(),
+            },
+        )
+        .await,
+        WireResponse::Undemanded {
+            topic: local_topic.clone(),
+            was_demanded: true,
+        }
+    );
+    drop(local_uni);
+    let _ = send.finish();
+    conn.close(0u32.into(), b"done");
+    drop(send);
+    drop(recv);
+    drop(conn);
+    bounded("close client endpoint", client.close()).await;
+    bounded("daemon wire task", daemon_task)
+        .await
+        .expect("daemon wire task join");
+    bounded("close daemon endpoint", daemon.close()).await;
+
+    // Teardown remaining Zenoh gateways on a blocking thread with a bounded wait.
+    run_blocking("teardown producer and consumer gateways", move || {
+        drop(consumer_gw.lock().unwrap().take());
+        drop(producer_gw.lock().unwrap().take());
+    })
+    .await;
+}
