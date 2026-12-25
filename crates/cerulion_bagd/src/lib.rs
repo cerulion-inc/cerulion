@@ -15768,7 +15768,7 @@ impl Recorder {
     /// Staged payload bytes a flush can take (the chunk-size flush
     /// trigger). Headerless staging of unregistered deferred taps is excluded:
     /// counting it would make every pass size-due while the flush frees nothing.
-    /// O(taps) since copy-at-drain — each tap's staging buffer knows its
+    /// O(taps) since copy-at-drain: each tap's staging buffer knows its
     /// own length.
     fn held_bytes(&self) -> usize {
         self.taps
