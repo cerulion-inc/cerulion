@@ -2606,7 +2606,7 @@ mod tests {
 
     #[test]
     #[serial_test::serial]
-    fn a_bad_message_value_is_an_encode_error_before_anything_is_opened() {
+    fn a_bad_message_value_is_an_encode_error_before_any_frame_is_sent() {
         let err = TopicPublishVerb::new(lease())
             .execute(
                 &json!({"topic": "/c1_act/bad", "type": "std_msgs/msg/UInt8",
