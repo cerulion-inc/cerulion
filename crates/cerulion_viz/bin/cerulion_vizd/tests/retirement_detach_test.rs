@@ -60,7 +60,11 @@ fn detach_during_reobserve_removes_intent_before_the_pending_reply() {
     use std::sync::Arc;
     use std::time::Instant;
 
-    for _ in 0..2 {
+    // The intent goes at once, not when the held observe ends. A stalled runner makes
+    // one round late; a detach that waits is late in all of them.
+    let prompt = Duration::from_millis(250);
+    let mut removals: Vec<Duration> = Vec::new();
+    while removals.len() < 2 || (removals.len() < 4 && removals.iter().all(|r| *r >= prompt)) {
         let root = Directory::new();
         let socket = root.0.join("control.sock");
         let listener = UnixListener::bind(&socket).unwrap();
@@ -110,6 +114,7 @@ fn detach_during_reobserve_removes_intent_before_the_pending_reply() {
             std::thread::sleep(Duration::from_millis(2));
         }
         let release_plane = plane.clone();
+        let detached = Instant::now();
         let release = std::thread::spawn(move || release_plane.release("arm", "/vector"));
         let (sent, received) = std::sync::mpsc::channel();
         let lookup_plane = plane.clone();
@@ -128,6 +133,7 @@ fn detach_during_reobserve_removes_intent_before_the_pending_reply() {
         // when it is still there after LIVENESS. The spy holds the observe all that
         // time, so a detach that waited for it cannot answer `true`.
         let removed = received.recv().unwrap_or(false);
+        removals.push(detached.elapsed());
         finish.store(true, Ordering::Release);
         recovery.join().unwrap().unwrap();
         release.join().unwrap().unwrap();
@@ -148,6 +154,10 @@ fn detach_during_reobserve_removes_intent_before_the_pending_reply() {
             .collect();
         assert_eq!(calls, ["observe", "observe", "unobserve"]);
     }
+    assert!(
+        removals.iter().any(|r| *r < prompt),
+        "detach waited before it removed the recovery intent: {removals:?}"
+    );
 }
 
 #[test]

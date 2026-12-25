@@ -817,22 +817,28 @@ mod tests {
 
     #[test]
     fn retry_while_addr_in_use_succeeds_after_two_failures() {
-        let mut calls = 0;
-        // A wait far above the retries: a paused runner must not use it up. The
-        // loop ends on success, so it costs nothing.
-        let value =
-            retry_while_addr_in_use(Duration::from_secs(60), Duration::from_millis(1), || {
-                calls += 1;
-                if calls <= 2 {
-                    Err(io::Error::new(io::ErrorKind::AddrInUse, "busy"))
-                } else {
-                    Ok(calls)
-                }
-            })
-            .unwrap();
-
-        assert_eq!(value, 3);
-        assert_eq!(calls, 3);
+        // A paused runner can use up the wait in one of three tries. A loop that sleeps
+        // longer than its poll uses it up in all of them.
+        let mut results = Vec::new();
+        while results.len() < 3 {
+            let mut calls = 0;
+            let result =
+                retry_while_addr_in_use(Duration::from_secs(1), Duration::from_millis(1), || {
+                    calls += 1;
+                    if calls <= 2 {
+                        Err(io::Error::new(io::ErrorKind::AddrInUse, "busy"))
+                    } else {
+                        Ok(calls)
+                    }
+                });
+            if let Ok(value) = result {
+                assert_eq!(value, 3);
+                assert_eq!(calls, 3);
+                return;
+            }
+            results.push(result);
+        }
+        panic!("the third call never came in time: {results:?}");
     }
 
     #[test]
@@ -877,26 +883,27 @@ mod tests {
     fn retry_while_addr_in_use_waits_for_abstract_listener_to_close() {
         use std::os::linux::net::SocketAddrExt;
 
-        let name = format!("cerulion_retry_{}", std::process::id());
-        let addr =
-            <std::os::unix::net::SocketAddr as SocketAddrExt>::from_abstract_name(name.as_bytes())
-                .unwrap();
-        let listener = UnixListener::bind_addr(&addr).unwrap();
-        let closer = std::thread::spawn(move || {
-            std::thread::sleep(Duration::from_millis(150));
-            drop(listener);
-        });
-
-        // The wait only stops a stuck test: the retry returns as soon as the closer
-        // thread has dropped the listener, even if that thread was paused first.
-        let listener =
-            retry_while_addr_in_use(Duration::from_secs(60), Duration::from_millis(10), || {
-                UnixListener::bind_addr(&addr)
-            })
+        // A paused runner can use up the wait in one of three tries.
+        let bound = (0..3).any(|attempt| {
+            let name = format!("cerulion_retry_{}_{attempt}", std::process::id());
+            let addr = <std::os::unix::net::SocketAddr as SocketAddrExt>::from_abstract_name(
+                name.as_bytes(),
+            )
             .unwrap();
-
-        closer.join().unwrap();
-        drop(listener);
+            let listener = UnixListener::bind_addr(&addr).unwrap();
+            let closer = std::thread::spawn(move || {
+                std::thread::sleep(Duration::from_millis(150));
+                drop(listener);
+            });
+            let bound =
+                retry_while_addr_in_use(Duration::from_secs(2), Duration::from_millis(10), || {
+                    UnixListener::bind_addr(&addr)
+                })
+                .is_ok();
+            closer.join().unwrap();
+            bound
+        });
+        assert!(bound, "the bind never succeeded after the listener closed");
     }
 
     #[cfg(target_os = "linux")]

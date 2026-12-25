@@ -772,6 +772,7 @@ fn cold_boot_attempt(attempt: usize) -> bool {
     // ever exist on this topic is the one published once the tap is attached
     // (see `mint_route_silent` for the race a mint-time frame would leave open).
     let second = format!("{base}/r2");
+    let minted = std::time::Instant::now();
     keep_alive.push(mint_route_silent(&mgr, &second));
 
     assert!(
@@ -795,6 +796,14 @@ fn cold_boot_attempt(attempt: usize) -> bool {
     assert!(
         wait_for_file(&out, COLD_BOOT_STALL_WINDOW + BAG_FILE_DEADLINE),
         "the hold must release on its own once the build stalls"
+    );
+    // The window starts when the recorder hears of route 2, which is after `minted`. A
+    // stalled runner only adds to this.
+    let held = minted.elapsed();
+    assert!(
+        held >= COLD_BOOT_STALL_WINDOW,
+        "the hold let go after {held:?}, so it did not use this arm's window of \
+         {COLD_BOOT_STALL_WINDOW:?}"
     );
     std::thread::sleep(MANY_RESCANS);
     let summary = finish(handle, &shutdown);
