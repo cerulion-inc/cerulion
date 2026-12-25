@@ -556,6 +556,18 @@ fn short(s: &str) -> String {
 }
 
 fn children_named(parent: u32, name: &str) -> Vec<u32> {
+    #[cfg(target_os = "linux")]
+    {
+        linux_children_named(parent, name)
+    }
+    #[cfg(not(target_os = "linux"))]
+    {
+        ps_children_named(parent, name)
+    }
+}
+
+#[cfg(target_os = "linux")]
+fn linux_children_named(parent: u32, name: &str) -> Vec<u32> {
     let mut out = Vec::new();
     let Ok(entries) = std::fs::read_dir("/proc") else {
         return out;
@@ -601,8 +613,52 @@ fn children_named(parent: u32, name: &str) -> Vec<u32> {
     out
 }
 
+#[cfg(not(target_os = "linux"))]
+fn ps_children_named(parent: u32, name: &str) -> Vec<u32> {
+    let mut out = Vec::new();
+    let Ok(output) = Command::new("ps")
+        .args(["-axo", "pid=,ppid=,comm="])
+        .output()
+    else {
+        return out;
+    };
+    if !output.status.success() {
+        return out;
+    }
+    for line in String::from_utf8_lossy(&output.stdout).lines() {
+        let mut parts = line.split_whitespace();
+        let Some(pid) = parts.next().and_then(|p| p.parse::<u32>().ok()) else {
+            continue;
+        };
+        let Some(ppid) = parts.next().and_then(|p| p.parse::<u32>().ok()) else {
+            continue;
+        };
+        let comm = parts.collect::<Vec<_>>().join(" ");
+        let base = Path::new(&comm)
+            .file_name()
+            .map(|n| n.to_string_lossy().to_string())
+            .unwrap_or_default();
+        if ppid == parent && base == name {
+            out.push(pid);
+        }
+    }
+    out
+}
+
 fn alive(pid: u32) -> bool {
-    Path::new(&format!("/proc/{pid}")).exists()
+    #[cfg(target_os = "linux")]
+    {
+        Path::new(&format!("/proc/{pid}")).exists()
+    }
+    #[cfg(not(target_os = "linux"))]
+    {
+        Command::new("kill")
+            .args(["-0", &pid.to_string()])
+            .stdout(Stdio::null())
+            .stderr(Stdio::null())
+            .status()
+            .is_ok_and(|status| status.success())
+    }
 }
 
 fn signal(target: &str, sig: &str) {
@@ -1001,4 +1057,26 @@ fn bench_process_lifecycle_with_real_clients() {
     interrupts(&bins, &mut failures);
     eprintln!("[bench] process failures={failures:?}");
     assert!(failures.is_empty(), "failed cases: {failures:?}");
+}
+
+#[test]
+fn children_named_finds_a_live_child_of_this_process() {
+    let mut child = Command::new("sleep")
+        .arg("30")
+        .spawn()
+        .expect("spawn sleep");
+    let child_pid = child.id();
+    let found = children_named(std::process::id(), "sleep");
+    let child_alive = alive(child_pid);
+    let _ = child.kill();
+    let _ = child.wait();
+    assert!(
+        found.contains(&child_pid),
+        "expected live child sleep pid {child_pid}, got {found:?}"
+    );
+    assert!(child_alive, "live child pid {child_pid} must read as alive");
+    assert!(
+        !alive(child_pid),
+        "reaped child pid {child_pid} must not read as alive"
+    );
 }
