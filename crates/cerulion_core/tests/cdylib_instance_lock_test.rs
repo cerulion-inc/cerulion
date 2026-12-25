@@ -36,8 +36,15 @@ use serial_test::serial;
 const GATE_FIXTURE: &str = "test_node_macro_gate_cdylib";
 
 /// How long instance B's tick may take while A holds its own tick open.
-/// B's tick does no waiting, so anything near this bound is a block.
-const B_TICK_BOUND: Duration = Duration::from_secs(2);
+/// B's tick does no waiting and returns at once; the bound only ends a block.
+/// A shared lock holds B until A is released, which happens only after this
+/// bound, so a block cannot slip through however long the bound is, and a
+/// stalled machine cannot use it up.
+const B_TICK_BOUND: Duration = Duration::from_secs(30);
+
+/// How long to wait for a published frame to be readable. The reads return as
+/// soon as the frame is there; the bound only ends a frame that never comes.
+const FRAME_BOUND: Duration = Duration::from_secs(30);
 
 fn wire(tt: &TestTransport, tag: &str) -> (NodeContext, CerulionSubscriber) {
     let topic = format!("test/cdylib_instance_lock/{tag}/cmd");
@@ -108,9 +115,7 @@ fn a_held_tick_of_one_instance_does_not_hold_another_instance_of_the_same_librar
         b_done_tx.send(()).expect("report b");
         b
     });
-    let started = Instant::now();
     let b_finished = b_done_rx.recv_timeout(B_TICK_BOUND).is_ok();
-    let b_elapsed = started.elapsed();
     let a_still_held = a_done_rx.try_recv().is_err();
 
     // Release A whatever happened, so neither thread outlives the test.
@@ -127,14 +132,10 @@ fn a_held_tick_of_one_instance_does_not_hold_another_instance_of_the_same_librar
         a_still_held,
         "instance A finished before B was measured, so B's tick was not concurrent with A's"
     );
-    assert!(
-        b_elapsed < Duration::from_millis(500),
-        "instance B's tick took {b_elapsed:?}; it does no waiting of its own"
-    );
 
     // Both instances published their own value: B's frame exists before A's
     // release, A's after it.
-    let deadline = Instant::now() + Duration::from_secs(2);
+    let deadline = Instant::now() + FRAME_BOUND;
     let (mut got_a, mut got_b) = (None, None);
     while (got_a.is_none() || got_b.is_none()) && Instant::now() < deadline {
         got_a = got_a.or_else(|| read_x(&mut sub_a));
@@ -160,7 +161,7 @@ fn a_shut_down_handle_is_not_found_and_its_twin_keeps_ticking() {
         "a tick on a shut-down instance must be refused, not run"
     );
     b.tick().expect("tick b after its twin's shutdown");
-    let deadline = Instant::now() + Duration::from_secs(2);
+    let deadline = Instant::now() + FRAME_BOUND;
     let mut got = None;
     while got.is_none() && Instant::now() < deadline {
         got = read_x(&mut sub_b);

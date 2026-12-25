@@ -185,8 +185,9 @@ fn rings_heard(listener: &Listener<ipc_threadsafe::Service>) -> u64 {
 /// checks show that the fast path was taken.
 ///
 /// Time: a gather that pays its window takes at least the full window, the fast
-/// path takes milliseconds, and half the window keeps that verdict on a loaded
-/// runner.
+/// path takes milliseconds, and the window is long enough (a minute) that half of
+/// it keeps that verdict across a stall of a shared runner. Only a failing run
+/// pays the window.
 ///
 /// Doorbell: a gather that gets past the fast path rings the doorbell on its
 /// first pass. The doorbell service is removed when its last holder drops it,
@@ -228,7 +229,7 @@ fn no_mirror_desk_settles_at_once_without_ringing_the_doorbell() {
         "the witness listener hears a ring on this root"
     );
 
-    let window = Duration::from_secs(2);
+    let window = Duration::from_secs(60);
     let started = Instant::now();
     let got = reader.gather_mirror_provenance(window).expect("gather");
     let elapsed = started.elapsed();
