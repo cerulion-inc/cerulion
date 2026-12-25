@@ -2923,10 +2923,10 @@ that line says safe overflow is disabled, set
 `defaults.publish-subscribe.enable-safe-overflow = true` in the topic
 creator's `iceoryx2.toml` and recreate the topic.
 Other subscription failures, such as a bad topic name, invalid arguments, or a
-refused scope or buffer backend, can show the same Jazzy message. A refused
-scope logs `subscription scope admission failed` instead, and some of these
-failures log no `rmw_cerulion` line at all, so search stderr for
-`rmw_cerulion` rather than one exact message.
+refused scope, can show the same Jazzy message. A refused scope logs
+`subscription scope admission failed` instead, and some of these failures log
+no `rmw_cerulion` line at all, so search stderr for `rmw_cerulion` rather than
+one exact message.
 
 A depth of zero and history policies other than `KEEP_LAST` use the transport
 default of 16. This also bounds `KEEP_ALL`. If the queue depth differs from
