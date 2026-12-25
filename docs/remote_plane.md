@@ -225,9 +225,10 @@ checks the lease: there is no timer. What follows depends on the request:
   preempted. A `service-call` admitted the same way does not send its request
   if the lease lapsed before the send.
 - `cerulion-remoted` checks a queued mutating rcp tool call against the lease
-  just before it forwards the call, and refuses it if the lease it was
-  admitted under has lapsed. `cerulion-rcpd` refuses a mutating call whose
-  lease ran out while the call waited.
+  just before it forwards the call. If the lease it was admitted under has
+  lapsed, it still forwards the call, marked blocked with
+  `lease_expired`, and `cerulion-rcpd` refuses it. `cerulion-rcpd` also
+  refuses a mutating call whose lease ran out while the call waited.
 - A call that already reached the graph is not cancelled by a lapse. The graph
   node that received it decides what happens next.
 
@@ -247,9 +248,13 @@ caller held no lease is not stopped when a lease lapses. It stops at its
 next frame, with `lease_held`, if another desk acquires the lease while it
 runs, and it does not resume when that lease lapses or is released. It is
 not stopped when the desk disconnects: the robot runs the request to its
-end and only then reads the closed connection. While those frames keep arriving, the
-actuator node's command timeout does not trip. Do not use repeats on motion
-topics.
+end and only then reads the closed connection. The actuator node's command
+timeout stays clear during a repeat only while consecutive frames arrive
+less than the timeout apart. Frames are spaced by one period, 1 / `rate_hz`,
+so a slow valid rate leaves longer gaps: `times` 2 at `rate_hz` 0.05 puts
+20 s between the two frames, and still passes the 90 s span check. A send
+that takes longer than its period delays every later frame. Do not use
+repeats on motion topics.
 
 The lease TTL is set by `ttl_ms` on `acquire-lease`: **30 s** when omitted
 (`DEFAULT_OPS_LEASE_TTL_MS`), from 100 ms to 5 minutes
