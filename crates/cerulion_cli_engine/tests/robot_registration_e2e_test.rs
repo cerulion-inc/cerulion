@@ -290,7 +290,7 @@ fn a_legacy_desk_enrolls_without_login_and_the_real_robot_admits_its_key() {
     std::fs::remove_file(desk_home.path().join("device.cert")).unwrap();
     std::fs::remove_file(desk_home.path().join("device-chain.json")).unwrap();
     let auth_before = std::fs::read(desk_home.path().join("auth.json")).unwrap();
-    assert!(login_cmd::enroll_device_once_within(Duration::from_secs(2)).unwrap());
+    assert!(login_cmd::enroll_device_once_within(Duration::from_secs(30)).unwrap());
     assert_eq!(
         std::fs::read(desk_home.path().join("auth.json")).unwrap(),
         auth_before

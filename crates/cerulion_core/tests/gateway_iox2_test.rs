@@ -6612,8 +6612,18 @@ fn a_zero_demand_gateway_parks_and_a_demand_transition_wakes_it() {
     // reconciler, neither of which is the drive thread.
     let flipper_bridges = gateway.manager().bridge_manager_arc();
     let flipper_topic = topic.clone();
+    let flipper_stats = Arc::clone(&stats);
     let flipper = std::thread::spawn(move || {
-        std::thread::sleep(Duration::from_millis(40));
+        // Flip only once the main thread has taken the blocking arm: the counter is
+        // the park event, so a slow thread start cannot let the flip land first.
+        let give_up = Instant::now() + WAKE_LIVENESS_CEILING;
+        while flipper_stats.zero_demand_waits() == 0 {
+            assert!(
+                Instant::now() < give_up,
+                "the gateway never reached the blocking idle wait"
+            );
+            std::thread::sleep(Duration::from_millis(1));
+        }
         flipper_bridges
             .enable_bridge(&flipper_topic)
             .expect("enable the demand flag")

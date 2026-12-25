@@ -64,6 +64,8 @@
 use std::collections::{HashMap, HashSet};
 use std::fmt;
 use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
+#[cfg(any(test, feature = "test-helpers"))]
+use std::sync::{mpsc, OnceLock};
 use std::sync::{Arc, Mutex};
 use std::time::Duration;
 
@@ -174,6 +176,8 @@ pub struct GatewayDriveStats {
     passes: AtomicU64,
     zero_demand_waits: AtomicU64,
     demand_wakes: AtomicU64,
+    #[cfg(any(test, feature = "test-helpers"))]
+    demanded_wait_samples: OnceLock<mpsc::SyncSender<(Duration, Duration)>>,
 }
 
 impl GatewayDriveStats {
@@ -196,6 +200,36 @@ impl GatewayDriveStats {
     /// A LOWER bound load can delay but never fake: a timeout cannot increment it.
     pub fn demand_wakes(&self) -> u64 {
         self.demand_wakes.load(Ordering::Relaxed)
+    }
+
+    /// Observe completed demanded idle waits as (requested duration, elapsed time).
+    /// Install once before enabling demand. The bounded buffer holds the first
+    /// samples even if the receiver has not been scheduled; a full buffer never
+    /// blocks the drive thread.
+    #[cfg(any(test, feature = "test-helpers"))]
+    #[doc(hidden)]
+    pub fn observe_demanded_waits_for_test(
+        &self,
+        capacity: usize,
+    ) -> mpsc::Receiver<(Duration, Duration)> {
+        let (tx, rx) = mpsc::sync_channel(capacity);
+        self.demanded_wait_samples
+            .set(tx)
+            .expect("one demanded wait observer per gateway");
+        rx
+    }
+
+    fn sleep_with_demand(&self, duration: Duration) {
+        #[cfg(any(test, feature = "test-helpers"))]
+        let sample = self
+            .demanded_wait_samples
+            .get()
+            .map(|tx| (tx, std::time::Instant::now()));
+        std::thread::sleep(duration);
+        #[cfg(any(test, feature = "test-helpers"))]
+        if let Some((tx, started)) = sample {
+            let _ = tx.try_send((duration, started.elapsed()));
+        }
     }
 }
 
@@ -1539,7 +1573,7 @@ impl GatewayRuntime {
         // Snapshot FIRST — see the ordering note above.
         let seen = self.demand_signal.generation();
         if self.any_demand_on() {
-            std::thread::sleep(GATEWAY_IDLE_POLL);
+            self.drive_stats.sleep_with_demand(GATEWAY_IDLE_POLL);
             return;
         }
         // Test seam: run INSIDE the race window (between the scan and the wait).

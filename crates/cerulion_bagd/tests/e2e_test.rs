@@ -2258,15 +2258,15 @@ fn shutdown_with_queued_overflow_frame_lands_without_eviction() {
 }
 
 // ============================================================
-// The learn-suppression gate: a topic whose first message
-// arrives AFTER the bag was created keeps its hash-0 placeholder channel
-// (registered channels are immutable), warns loudly once, and its frames are
-// still recorded in full.
+// Deferred channel registration: an attach-mode tap whose first message
+// arrives AFTER the bag was created is NOT locked into a hash-0 placeholder.
+// Its channel registration is deferred until its first frame arrives, then
+// registered with that frame's real schema_hash before writing the frame.
 // ============================================================
 
 #[test]
 #[tracing_test::traced_test]
-fn late_speaker_keeps_placeholder_channel_with_loud_warn() {
+fn late_speaker_defers_and_registers_real_schema_on_first_frame() {
     let mgr = make_manager(16);
     let topic_a = unique_topic("lateA");
     let topic_b = unique_topic("lateB");
@@ -2282,12 +2282,12 @@ fn late_speaker_keeps_placeholder_channel_with_loud_warn() {
         vec![TapSpec::attach(&topic_a), TapSpec::attach(&topic_b)],
         ready.clone(),
     );
-    // Short: the writer force-creates with B's placeholder BEFORE B speaks.
+    // Short: the writer force-creates BEFORE B speaks, leaving B deferred.
     cfg.schema_wait = Duration::from_millis(300);
 
-    // Inline run (the warn must land in the traced span); the helper thread
+    // Inline run (logs must land in the traced span); the helper thread
     // stages the timeline: A speaks early (learned), the writer force-creates
-    // at 300ms with B's placeholder, THEN B speaks.
+    // at 300ms with B unregistered, THEN B speaks.
     let ready_c = ready.clone();
     let out_c = out.clone();
     let shutdown_c = shutdown.clone();
@@ -2303,10 +2303,8 @@ fn late_speaker_keeps_placeholder_channel_with_loud_warn() {
         settle();
         let fa = build_frame(0xA11CE, 0, 10, &[0x21; 8]);
         pub_a.publish_raw(&fa).expect("publish A");
-        // Wait out the schema grace so the writer exists (B = placeholder) —
-        // waited for on the bag FILE, which appears exactly when the channel set
-        // closes and the writer force-creates. That is the event the old fixed
-        // 700 ms was a bet on, and the injected 300 ms grace above is unchanged.
+        // Wait out the schema grace so the writer exists (B still deferred),
+        // waited for on the bag FILE, which appears when the writer force-creates.
         assert!(
             wait_for_file(&out_c, LIVENESS_CEILING),
             "the writer never force-created the bag, so B's frames would not be \
@@ -2327,16 +2325,15 @@ fn late_speaker_keeps_placeholder_channel_with_loud_warn() {
     let summary = run_bagd(mgr.clone(), cfg, shutdown).expect("run_bagd Ok");
     let (fa, fb) = publisher_thread.join().expect("publisher thread");
 
-    // The suppression warn fired (once per tap; presence pinned here).
+    // No placeholder warning fired because B spoke before finalize.
     assert!(
-        logs_contain("channel remains the hash-0"),
-        "the late-speaker suppression warn must fire"
+        !logs_contain("PLACEHOLDER schema"),
+        "a deferred tap that speaks before finalize must not emit a placeholder warn"
     );
-    // And the misleading 'learned' info did NOT fire for B after creation:
-    // B's frames were recorded, so a learn would have logged its 0xB0B0 hash.
+    // B's real wire hash WAS learned when its first frame arrived.
     assert!(
-        !logs_contain("0x000000000000B0B0"),
-        "no post-creation 'learned' log may name B's wire hash"
+        logs_contain("0x000000000000B0B0"),
+        "deferred learn log must name B's real wire hash"
     );
     assert_eq!(
         summary.messages, 3,
@@ -2344,7 +2341,7 @@ fn late_speaker_keeps_placeholder_channel_with_loud_warn() {
     );
 
     let reader = BagReader::open(&out).expect("open");
-    // B's channel is STILL the placeholder — immutable once registered.
+    // B's channel carries its REAL learned wire hash, not the hash-0 placeholder.
     let channels = channel_tuples(&reader);
     let b_chan = channels
         .iter()
@@ -2352,8 +2349,8 @@ fn late_speaker_keeps_placeholder_channel_with_loud_warn() {
         .expect("B channel present");
     assert_eq!(
         (b_chan.1.as_str(), b_chan.2, b_chan.3),
-        ("unknown", 0, 0),
-        "a late speaker's channel remains the hash-0 placeholder"
+        ("unknown", 0xB0B0, 0),
+        "a late speaker's deferred channel must carry its real wire schema_hash and attach-mode metadata"
     );
     // A's channel carries its learned hash (control arm).
     let a_chan = channels
@@ -2361,11 +2358,11 @@ fn late_speaker_keeps_placeholder_channel_with_loud_warn() {
         .find(|(t, _, _, _)| t == &topic_a)
         .expect("A channel present");
     assert_eq!(a_chan.2, 0xA11CE, "the early speaker's channel is learned");
-    // B's frames are recorded IN FULL despite the placeholder channel.
+    // B's frames are recorded IN FULL on its real channel.
     assert_eq!(
         data_frames_for(&reader, &topic_b),
         fb,
-        "late frames are recorded whole on the placeholder channel"
+        "late frames are recorded whole on the deferred channel"
     );
     assert_eq!(data_frames_for(&reader, &topic_a), vec![fa]);
 
@@ -3406,7 +3403,8 @@ fn run_channel_full_scenario(label: &str, force_drop: bool) -> (BagdSummary, usi
     cfg.flush_interval = Duration::from_millis(20);
     cfg.schema_wait = Duration::from_millis(200);
     cfg.fault_inject_writer_stall_gate = Some(gate.clone());
-    cfg.fault_inject_force_drop_on_channel_full = force_drop;
+    cfg.fault_inject_force_drop_on_channel_full =
+        force_drop.then(|| Arc::new(AtomicBool::new(true)));
 
     let shutdown = Arc::new(AtomicBool::new(false));
     let _guard = StallAndShutdownGuard::new(gate.clone(), shutdown.clone());

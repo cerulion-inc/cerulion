@@ -303,6 +303,11 @@ pub const DEFAULT_FLUSH_INTERVAL_MS: u64 = 100;
 /// counts it per topic as `frames_lost`.
 pub const RECORDING_TAP_STAGING_MAX_BYTES: usize = 4 * 1024 * 1024;
 
+/// Maximum headerless frames dropped per drain pass when scanning past a full
+/// staging buffer on an unregistered deferred attach tap, so a headerless flood
+/// cannot starve sibling taps or shutdown polling.
+const MAX_DEFERRED_HEADERLESS_DROPS_PER_PASS: usize = 16_384;
+
 /// How many samples to ask for per `drain_owned` call.
 ///
 /// Copy-at-drain releases every borrow inside the call, so this is a
@@ -1188,8 +1193,9 @@ pub struct BagdArgs {
     #[arg(long, default_value_t = DEFAULT_STATUS_PERIOD_MS)]
     pub status_period_ms: u64,
 
-    /// Grace period (ms) to wait for every attach-mode tap to see its first
-    /// message before creating the bag with placeholders for still-silent taps.
+    /// Grace period (ms) to wait for attach-mode taps to see their first
+    /// message before creating the bag; still-silent taps stay unregistered
+    /// until their first valid frame or finalize.
     #[arg(long, default_value_t = DEFAULT_SCHEMA_WAIT_MS)]
     pub schema_wait_timeout_ms: u64,
 
@@ -2785,8 +2791,8 @@ pub struct BagdConfig {
     pub ready_file: Option<PathBuf>,
     /// Status-publish cadence; `None` disables `/bagd/status`.
     pub status_period: Option<Duration>,
-    /// Schema-learning grace before creating the bag with placeholders for
-    /// still-silent attach-mode taps.
+    /// Schema-learning grace before creating the bag; still-silent attach-mode
+    /// taps stay unregistered until their first valid frame or finalize.
     pub schema_wait: Duration,
     /// The bag writer's per-chunk flush ceiling (bytes).
     pub chunk_max_bytes: usize,
@@ -3130,17 +3136,14 @@ pub struct BagdConfig {
     /// untouched.
     #[cfg(any(test, feature = "test-helpers"))]
     pub fault_inject_write_error_armed: Option<std::sync::Arc<AtomicBool>>,
-    /// TEST SEAM (`test-helpers` feature): defer-not-drop. Force the
-    /// original drop-newest behavior on a full drain→writer channel — the A/B
-    /// control for the defer-not-drop regression pin. When `true`,
-    /// [`Recorder::flush_threaded`] on a `try_send` `Full` DROPS the batch and
-    /// counts `dropped_unwritten` (exactly as before the defer fix); the default
-    /// `false` DEFERS (retains the frames in their taps, retries next cycle).
+    /// TEST SEAM (`test-helpers` feature): force drop-newest on a full writer
+    /// channel while the flag is armed. An absent or clear flag keeps the
+    /// normal defer path. A test can arm the drop after filling the channel.
     /// Threaded, non-blocking path only. Compiled out of production builds (no
     /// FFI crosses this struct — see the `reference_ffi_struct_layout_cfg_gate`
     /// rule).
     #[cfg(any(test, feature = "test-helpers"))]
-    pub fault_inject_force_drop_on_channel_full: bool,
+    pub fault_inject_force_drop_on_channel_full: Option<Arc<AtomicBool>>,
     /// TEST SEAM (`test-helpers` feature). Make every state-ring
     /// hand-off behave as if the writer channel were FULL, so the RETENTION branch
     /// runs deterministically.
@@ -3403,7 +3406,7 @@ impl BagdConfig {
             #[cfg(any(test, feature = "test-helpers"))]
             fault_inject_write_error_armed: None,
             #[cfg(any(test, feature = "test-helpers"))]
-            fault_inject_force_drop_on_channel_full: false,
+            fault_inject_force_drop_on_channel_full: None,
             #[cfg(any(test, feature = "test-helpers"))]
             fault_inject_state_ring_handoff_always_full: false,
             #[cfg(any(test, feature = "test-helpers"))]
@@ -5641,6 +5644,15 @@ impl StagedFrames {
     pub(crate) fn byte_len(&self) -> usize {
         self.bytes.len()
     }
+    /// Whether this batch has filled the staging budget, by payload bytes or
+    /// by entry count. Payload bytes alone miss zero-byte samples, whose
+    /// entries would otherwise grow without bound. Any sample with at least
+    /// one payload byte adds at least as many payload bytes as entries, so
+    /// the entry bound never binds before the byte bound for such samples.
+    pub(crate) fn staging_full(&self) -> bool {
+        self.bytes.len() >= RECORDING_TAP_STAGING_MAX_BYTES
+            || self.frames.len() >= RECORDING_TAP_STAGING_MAX_BYTES
+    }
     /// Push one drained sample's payload as a COPY. The caller drops the
     /// sample immediately afterwards, returning its borrow.
     ///
@@ -5751,6 +5763,14 @@ struct TapState {
     staging_full_passes: u64,
     /// Whether the staging-full warn has fired for this tap (once per run).
     staging_full_warned: bool,
+    /// Headerless frames dropped past the staging cap while an unregistered
+    /// deferred attach tap scanned for its first valid WireHeader. Counted in
+    /// `frames_lost` so overflow past staging is never silent.
+    headerless_dropped: u64,
+    /// Flood suppression for the headerless-drop warning on this tap: loud on
+    /// the first drop of a regime, counted repeats, decade re-announcements,
+    /// and one recovery line when a valid WireHeader is finally learned.
+    headerless_drop_latch: cerulion_core::transport::failure_regime_latch::FailureRegimeLatch,
     /// How this tap's drain ended in the most recent `drain_taps` pass.
     last_pass_exit: DrainExit,
     /// The receive-queue depth this tap was ACTUALLY created
@@ -5899,9 +5919,11 @@ struct TapState {
     headerless: u64,
     /// The headerless warn fired for this tap (warn once per topic, count all).
     headerless_warned: bool,
-    /// The "spoke AFTER bag creation" warn fired for this tap (a
-    /// placeholder channel is immutable once registered — say so once).
-    placeholder_stuck_warned: bool,
+    /// Whether this tap's MCAP channel has been registered (or queued into
+    /// `Recorder::pending_channels` for registration). An attach-mode tap that
+    /// is still silent when `ensure_writer(true)` fires stays `false` until its
+    /// first frame arrives (or finalize registers it as empty).
+    registered: bool,
     /// Recorded message count.
     count: u64,
     /// Number of times this tap's held batch was DEFERRED
@@ -6264,6 +6286,12 @@ impl GapObserver {
 }
 
 impl TapState {
+    /// Total frames lost on this tap: wire-sequence gaps plus any headerless
+    /// frames dropped past the staging cap while scanning for a valid header.
+    fn total_frames_lost(&self) -> u64 {
+        self.gap.frames_lost + self.headerless_dropped
+    }
+
     /// The placeholder schema for a still-silent attach-mode tap (channel
     /// exists so late messages have somewhere to land; hash/size 0, name
     /// `"unknown"`).
@@ -6550,6 +6578,31 @@ fn promoted_served_closure(
         }
     }
     (docs, hashes)
+}
+
+/// Merge a later catalog into the resolved one without replacing a definition
+/// an earlier channel was already recorded against. Two peers can serve
+/// different versions of one qualified name: the later document would win by
+/// name while both hash bindings stay, so the earlier channel would lose the
+/// definition matching its frames. A document whose qualified name is already
+/// defined with different text or encoding is dropped from `extra`, and its
+/// name is returned so the caller can recheck the channels that use it.
+fn merge_catalog_keeping_earlier_definitions(
+    resolved: &mut cerulion_bag::BagSchemaCatalog,
+    mut extra: cerulion_bag::BagSchemaCatalog,
+) -> (bool, Vec<String>) {
+    let mut conflicts: Vec<String> = Vec::new();
+    extra.docs.retain(
+        |d| match resolved.docs.iter().find(|e| e.qualified == d.qualified) {
+            Some(e) if e.text != d.text || e.encoding != d.encoding => {
+                conflicts.push(d.qualified.clone());
+                false
+            }
+            _ => true,
+        },
+    );
+    let changed = resolved.merge(extra);
+    (changed, conflicts)
 }
 
 /// Fold the `--schema-catalog` closure for `used` together with the docs a
@@ -6853,15 +6906,18 @@ fn attachment_media_type(name: &str) -> &'static str {
 // ===========================================================================
 
 /// TEST SEAM (`test-helpers` feature): deterministic writer-stall gate.
-/// A test sets `engaged`; the write path flips `entered` (so the test knows the
-/// stall is live) and busy-waits until `engaged` clears.
+/// A test sets `engaged`; on the next eligible batch the write path flips
+/// `entered` and waits until `engaged` clears.
 #[cfg(any(test, feature = "test-helpers"))]
 #[derive(Debug, Default)]
 pub struct WriterStallGate {
     /// Set by the test to hold the writer in the write path; cleared to release.
     pub engaged: AtomicBool,
-    /// Flipped by the write path when it first blocks — the stall is now active.
+    /// Set when the writer dequeues an eligible batch, even when disarmed.
     pub entered: AtomicBool,
+    /// Number of tap messages the writer must write before any batch can stall.
+    /// The default of zero allows the first batch to stall.
+    pub min_written_tap_frames: u64,
     /// Zero-copy trace rider: a SECOND stall point — holds the writer AFTER it has
     /// drained the trace-ring slices (the read cursor is now held on an
     /// un-committed span) but BEFORE the `writev` — so a test can lap the held
@@ -7098,6 +7154,12 @@ fn write_producer_record(
 /// after the write lands.
 struct WriteBatch {
     per_tap: Vec<StagedFrames>,
+    /// Channels to register on the writer BEFORE writing any frame in
+    /// `per_tap`. Preserved across deferred (`TrySendError::Full`) retries.
+    registrations: Vec<(usize, TopicSchema)>,
+    /// Updated schema catalog for write-at-close / rotation when
+    /// `registrations` added or updated catalog provenance.
+    catalog: Option<Arc<cerulion_bag::BagSchemaCatalog>>,
     /// Per tap, a `CatchUpPrefix` OWED — `Some(prefix_origin)` when
     /// this tap armed labeling by observing a second publisher and the run of
     /// frames before the arming frame has not been attributed yet.
@@ -7231,7 +7293,7 @@ struct WriterInit {
     created_topics: Vec<TopicSchema>,
     /// This recording's pruned schema provenance, written into EVERY
     /// file (rotation included, so each is self-describing). Empty writes nothing.
-    schema_catalog: cerulion_bag::BagSchemaCatalog,
+    schema_catalog: Arc<cerulion_bag::BagSchemaCatalog>,
     ring_manifest_attachments: Vec<(String, Vec<u8>)>,
     attachments: Vec<(String, Vec<u8>)>,
     topic_names: Vec<String>,
@@ -7301,7 +7363,7 @@ struct WriterCore {
     created_topics: Vec<TopicSchema>,
     /// This recording's pruned schema provenance, written into EVERY
     /// file (rotation included, so each is self-describing). Empty writes nothing.
-    schema_catalog: cerulion_bag::BagSchemaCatalog,
+    schema_catalog: Arc<cerulion_bag::BagSchemaCatalog>,
     /// Pre-serialized `(name, json)` trace-ring manifest attachments, written
     /// into EVERY file (including rotation siblings). Serialized once at spawn
     /// so this thread never touches drain-side state.
@@ -7639,6 +7701,31 @@ impl WriterCore {
     /// slow drain today.
     fn write_batch(&mut self, batch: &WriteBatch) -> Result<(), BagdError> {
         self.maybe_stall();
+        if !batch.registrations.is_empty() {
+            let n = batch.per_tap.len();
+            if n > self.topic_names.len() {
+                self.topic_names.resize_with(n, String::new);
+                self.frozen_burst.resize(n, FrozenBurstTracker::default());
+                self.frame_ordinals.resize(n, 0);
+                self.label_channel_unresolved_reported.resize(n, false);
+            }
+            for (idx, topic) in &batch.registrations {
+                self.writer.register_topic(topic)?;
+                self.topic_names[*idx].clone_from(&topic.topic);
+                self.created_topics.push(topic.clone());
+            }
+        }
+        // Snapshot BEFORE the catalog write: writing the catalog goes through
+        // `write_attachment`, which flushes an open chunk, and that chunk
+        // belongs to this batch's count.
+        let before_chunks = self.writer.chunks_flushed();
+        if let Some(catalog) = &batch.catalog {
+            // Write the fuller catalog immediately before the late topic's
+            // first message lands, so even an unfinalized (SIGKILL) file
+            // carries the definition.
+            self.writer.write_schema_catalog(catalog)?;
+            self.schema_catalog.clone_from(catalog);
+        }
         // TEST SEAM: panic the writer thread mid-run — on the
         // second batch, once at least one has written — so the drain-side
         // dead-writer accounting (a `Disconnected` hand-off folds as
@@ -7663,7 +7750,6 @@ impl WriterCore {
             .write_error_armed
             .as_ref()
             .is_none_or(|g| g.load(Ordering::Relaxed));
-        let before_chunks = self.writer.chunks_flushed();
         // Messages the writer has ACCEPTED so far — durable ones plus
         // the ones sitting in the still-open chunk. A chunk now spans many
         // batches, so `messages_persisted()` alone under-counts by everything
@@ -8001,6 +8087,9 @@ impl WriterCore {
             // Position of the next message in this batch's write ORDER.
             let mut pos = 0u64;
             for (idx, samples) in batch.per_tap.iter().enumerate() {
+                if samples.is_empty() {
+                    continue;
+                }
                 let topic = topic_names[idx].as_str();
                 // This tap's DATA channel — the id a producer record
                 // ANNOTATES. Resolved per tap per batch rather than cached in a
@@ -8612,8 +8701,11 @@ impl WriterCore {
     fn maybe_stall(&self) {
         #[cfg(any(test, feature = "test-helpers"))]
         if let Some(gate) = &self.stall_gate {
-            gate.entered.store(true, Ordering::Relaxed);
-            while gate.engaged.load(Ordering::Relaxed) {
+            if self.written_total < gate.min_written_tap_frames {
+                return;
+            }
+            gate.entered.store(true, Ordering::Release);
+            while gate.engaged.load(Ordering::Acquire) {
                 std::thread::sleep(Duration::from_millis(1));
             }
         }
@@ -8678,6 +8770,10 @@ impl WriterCore {
             next.write_attachment(name, attachment_media_type(name), 0, 0, bytes)?;
         }
         next.write_schema_catalog(&self.schema_catalog)?;
+        // Reserved channel IDs follow initial user channels, which can grow
+        // across rotations as deferred topics register.
+        self.state_channel_id = next.state_channel_id();
+        self.frame_producers_channel_id = next.frame_producers_channel_id();
         let prev = std::mem::replace(&mut self.writer, next);
         // An outgoing file carries no
         // marker saying it is an earlier file of a rotated recording. That
@@ -8849,6 +8945,8 @@ fn writer_thread_main(
     };
     let empty_batch = WriteBatch {
         per_tap: Vec::new(),
+        registrations: Vec::new(),
+        catalog: None,
         // No taps, so no producer catch-up can be owed.
         catch_up: Vec::new(),
     };
@@ -10766,12 +10864,23 @@ struct Recorder {
     /// discards every batch, so every later successful hand-off is nonetheless a
     /// drop — counted `dropped_unwritten`, warned once.
     writer_errored_warned: bool,
-    /// The pruned schema provenance for THIS recording, resolved once
-    /// at bag creation from `cfg.schema_catalog` and the hashes the taps learned.
+    /// Deferred channel registrations waiting to enter the writer queue on
+    /// the next batch (preserved across `TrySendError::Full` retries).
+    pending_channels: Vec<(usize, TopicSchema)>,
+    /// Fuller schema catalog waiting to be appended to the bag before the
+    /// newly registered channel's first message (set only when a late topic
+    /// adds at least one new doc or hash binding; preserved across
+    /// `TrySendError::Full` retries).
+    pending_catalog: Option<Arc<cerulion_bag::BagSchemaCatalog>>,
+    /// Count of taps in `self.taps` with `registered == false`. Zero in steady
+    /// state so `prepare_deferred_channels` is an O(1) zero-alloc branch.
+    unregistered_taps: usize,
+    /// The pruned schema provenance for THIS recording, resolved from
+    /// `cfg.schema_catalog` and the hashes the taps learned (initial + deferred).
     /// Written into every bag file (rotation included, so each file is
     /// self-describing). Empty when the CLI handed no catalog, or when nothing
     /// resolved — and an empty one writes nothing at all.
-    resolved_catalog: cerulion_bag::BagSchemaCatalog,
+    resolved_catalog: Arc<cerulion_bag::BagSchemaCatalog>,
     /// Topics the discovery walk must not re-consider — every tapped
     /// topic plus every topic already given a TERMINAL untapped verdict. Keeps
     /// an incumbent tap undisturbed and a settled verdict from being re-logged
@@ -11443,6 +11552,9 @@ fn open_tap(
         window_harvested: 0,
         staging_full_passes: 0,
         staging_full_warned: false,
+        headerless_dropped: 0,
+        headerless_drop_latch:
+            cerulion_core::transport::failure_regime_latch::FailureRegimeLatch::new(),
         last_pass_exit: DrainExit::NotReached,
         tap_buffer_depth,
         prices_occupancy: matches!(depth_mode, TapDepthMode::Budgeted { .. }),
@@ -11472,7 +11584,7 @@ fn open_tap(
         dropped_unwritten: 0,
         headerless: 0,
         headerless_warned: false,
-        placeholder_stuck_warned: false,
+        registered: false,
         count: 0,
         defer_count: 0,
         // Multi-publisher taps start with detection OFF (their
@@ -12246,7 +12358,10 @@ impl Recorder {
             status_pub,
             status_unavailable,
             writer_handle: None,
-            resolved_catalog: cerulion_bag::BagSchemaCatalog::empty(),
+            pending_channels: Vec::new(),
+            pending_catalog: None,
+            unregistered_taps: 0,
+            resolved_catalog: Arc::new(cerulion_bag::BagSchemaCatalog::empty()),
             rings_unavailable,
             state_rings,
             state_rings_unavailable,
@@ -13899,7 +14014,6 @@ impl Recorder {
                 return Ok(false);
             }
         }
-        let writer_exists = self.bag_exists();
         // Every tap starts the pass NOT REACHED; each exit below overwrites it,
         // so after an error-aborted pass the taps past the error still read so
         // (what a capture close consults: `taps_left_undrained_after_pass`).
@@ -13925,6 +14039,12 @@ impl Recorder {
         // holds a borrow across a request. Hoisted out of the tap loop purely
         // so the allocation is made once per recorder, not once per pass.
         let mut scratch: Vec<OwnedInboundSample> = Vec::with_capacity(DRAIN_REQUEST_SAMPLES);
+        // A window-only Flashback tap has no channel registration waiting and
+        // no bag writer: `harvest_window` moves its staging into the rolling
+        // window after every pass. So it never scans past the staging cap and
+        // never drops headerless frames; it stops at the cap like any other
+        // full tap, and the next pass drains on after the harvest.
+        let window_only = self.window_only();
         // Flashback trigger 3: a DISJOINT field borrow, taken before the tap loop
         // so the observer can be fed from inside it. `self.verdict` and
         // `self.taps` are different fields, which the borrow checker allows
@@ -13942,7 +14062,12 @@ impl Recorder {
             // nothing is pinned in the topic's SHM pool while they wait, and
             // the ceiling is one the recorder chose rather than one a foreign
             // producer baked into its service.
-            if tap.held.byte_len() >= RECORDING_TAP_STAGING_MAX_BYTES {
+            // An unregistered deferred attach tap that filled staging with
+            // headerless frames must keep draining so a valid WireHeader behind
+            // the flood can still be learned (dropping excess headerless frames
+            // and counting them in frames_lost).
+            let scanning_deferred = tap.attach_mode && tap.learned.is_none() && !window_only;
+            if tap.held.staging_full() && !scanning_deferred {
                 tap.staging_full_passes += 1;
                 if !tap.staging_full_warned {
                     tap.staging_full_warned = true;
@@ -14026,8 +14151,7 @@ impl Recorder {
                     tap.sub.live_slot_bytes().map(|s| s as u64),
                 );
             }
-            let before = tap.held.len();
-            let bytes_before = tap.held.byte_len();
+            let mut dropped_this_pass: usize = 0;
             // COPY-AT-DRAIN, and the loop is the fix.
             //
             // Each iteration asks for `DRAIN_REQUEST_SAMPLES` samples — a
@@ -14063,7 +14187,53 @@ impl Recorder {
             loop {
                 let n = tap.sub.drain_owned(DRAIN_REQUEST_SAMPLES, &mut scratch)?;
                 for sample in scratch.drain(..) {
-                    let header = sample.wire_header().map(|h| (h.sequence, h.timestamp_ns));
+                    let wire_hdr = sample.wire_header();
+                    let header = wire_hdr.map(|h| (h.sequence, h.timestamp_ns));
+                    if tap.attach_mode && tap.learned.is_none() {
+                        if let Some(wh) = wire_hdr {
+                            let schema = attach_schema_from_header(&tap.topic, &wh);
+                            tracing::info!(
+                                topic = %tap.topic,
+                                schema_hash = format!("0x{:016X}", schema.schema_hash),
+                                "bagd learned attach-mode schema (name \"unknown\", observability-grade)"
+                            );
+                            tap.learned = Some(schema);
+                            if let Some(suppressed) = tap.headerless_drop_latch.on_success() {
+                                tracing::info!(
+                                    topic = %tap.topic,
+                                    suppressed,
+                                    dropped = tap.headerless_dropped,
+                                    "bagd headerless drops stopped: a valid WireHeader arrived and the deferred tap learned its schema"
+                                );
+                            }
+                        } else if !window_only && tap.held.staging_full() {
+                            tap.headerless_dropped += 1;
+                            dropped_this_pass += 1;
+                            use cerulion_core::transport::failure_regime_latch::RegimeDecision;
+                            match tap.headerless_drop_latch.on_failure() {
+                                RegimeDecision::Loud => tracing::warn!(
+                                    topic = %tap.topic,
+                                    staged_bytes = tap.held.byte_len(),
+                                    budget_bytes = RECORDING_TAP_STAGING_MAX_BYTES,
+                                    "bagd DROPPING headerless frames on unregistered deferred tap: staging budget is full and no valid WireHeader has arrived yet; continuing to drain so a subsequent valid frame can learn the schema (counted in frames_lost)"
+                                ),
+                                RegimeDecision::Suppressed { .. } => tracing::debug!(
+                                    topic = %tap.topic,
+                                    dropped = tap.headerless_dropped,
+                                    "bagd still dropping headerless frames on unregistered deferred tap (suppressed repeat)"
+                                ),
+                                RegimeDecision::StillFailing { total, suppressed } => {
+                                    tracing::warn!(
+                                        topic = %tap.topic,
+                                        total_failures = total,
+                                        suppressed,
+                                        "bagd still DROPPING headerless frames on unregistered deferred tap: staging budget is full and no valid WireHeader has arrived yet (counted in frames_lost)"
+                                    )
+                                }
+                            }
+                            continue;
+                        }
+                    }
                     if let Some((seq, stamp)) = header {
                         // The batch MAX, which is what `DrainObservation`
                         // documents and what the advancement rule compares
@@ -14139,12 +14309,17 @@ impl Recorder {
                     break;
                 }
                 any = true;
-                if tap.held.byte_len() >= RECORDING_TAP_STAGING_MAX_BYTES {
-                    // Budget spent mid-pass; the gate at the top of the next
-                    // pass owns the warn + the accounting. The exit is recorded
-                    // for a capture close: the queue may still hold frames.
-                    tap.last_pass_exit = DrainExit::StagingBound;
-                    break;
+                if tap.held.staging_full() {
+                    let still_scanning = tap.attach_mode && tap.learned.is_none() && !window_only;
+                    if !still_scanning
+                        || dropped_this_pass >= MAX_DEFERRED_HEADERLESS_DROPS_PER_PASS
+                    {
+                        // Budget spent mid-pass (or per-pass headerless scan cap
+                        // reached so sibling taps and shutdown polling are not
+                        // starved).
+                        tap.last_pass_exit = DrainExit::StagingBound;
+                        break;
+                    }
                 }
             }
             // Fold the live slot price AGAIN, now
@@ -14290,41 +14465,6 @@ impl Recorder {
                 };
                 v.note_drain(&tap.topic, obs);
             }
-            // Learn the attach-mode schema from the first frame ever staged —
-            // but ONLY before the bag exists. Registered channels are
-            // immutable and rotation reuses the created set verbatim, so a
-            // topic that first speaks AFTER bag creation keeps its hash-0
-            // placeholder forever; say so LOUDLY once instead of logging a
-            // misleading "learned".
-            if tap.attach_mode && tap.learned.is_none() && tap.held.len() > before {
-                if writer_exists {
-                    if !tap.placeholder_stuck_warned {
-                        tap.placeholder_stuck_warned = true;
-                        tracing::warn!(
-                            topic = %tap.topic,
-                            "bagd: topic sent its FIRST message AFTER the bag was created — its \
-                             channel remains the hash-0 \"unknown\" placeholder in this bag AND in \
-                             every rotation file (registered channels are immutable; the frames \
-                             themselves are recorded in full)"
-                        );
-                    }
-                } else {
-                    // The sample is already released, so the header is re-read
-                    // from the staged COPY — `bytes_before` is exactly where
-                    // this pass's first frame landed.
-                    let first_len = tap.held.frames[before].len;
-                    let first = &tap.held.bytes[bytes_before..bytes_before + first_len];
-                    if let Some(header) = WireHeader::read_from_buf(first) {
-                        let schema = attach_schema_from_header(&tap.topic, &header);
-                        tracing::info!(
-                            topic = %tap.topic,
-                            schema_hash = format!("0x{:016X}", schema.schema_hash),
-                            "bagd learned attach-mode schema (name \"unknown\", observability-grade)"
-                        );
-                        tap.learned = Some(schema);
-                    }
-                }
-            }
         }
         Ok(any)
     }
@@ -14383,8 +14523,7 @@ impl Recorder {
                 if let Some(header) = tap
                     .held
                     .iter()
-                    .next()
-                    .and_then(|(_, _, payload)| WireHeader::read_from_buf(payload))
+                    .find_map(|(_, _, payload)| WireHeader::read_from_buf(payload))
                 {
                     tap.learned = Some(attach_schema_from_header(&tap.topic, &header));
                 }
@@ -14416,8 +14555,10 @@ impl Recorder {
             return;
         }
         // Hand the frames to the writer thread `ensure_writer` above just
-        // spawned; `flush_threaded(true)` blocks so the batch is never dropped
-        // on a full channel.
+        // spawned; register any still-unregistered tap with held frames before
+        // `flush_threaded(true)` blocks so the batch is never dropped on a full
+        // channel.
+        self.prepare_deferred_channels(true);
         match self.flush_threaded(true) {
             Ok(()) => tracing::error!(
                 salvaged_frames = held_total,
@@ -14525,24 +14666,48 @@ impl Recorder {
         // between drain and write, so the writer thread costs a topic nothing
         // and there is one write path for every producer whatever budget it
         // was created with.
+        // Reject reserved-namespace topic names across ALL taps (including
+        // still-silent deferred ones) before opening or truncating the
+        // destination file. A deferred tap is not handed to the writer at
+        // creation, so the writer's own check would otherwise run only when
+        // that tap speaks or the recording finalizes.
         for tap in &self.taps {
-            if tap.learned.is_none() {
-                tracing::warn!(
-                    topic = %tap.topic,
-                    "bagd creating bag with a PLACEHOLDER schema for a topic that never sent a \
-                     message (schema_hash 0, name \"unknown\")"
-                );
+            if tap.topic.starts_with(cerulion_bag::RESERVED_PREFIX) {
+                return Err(cerulion_bag::BagError::ReservedTopicPrefix {
+                    topic: tap.topic.clone(),
+                }
+                .into());
             }
         }
-        let mut topics: Vec<TopicSchema> = self
-            .taps
-            .iter()
-            .map(TapState::registration_schema)
-            .collect();
+        // Validate topic uniqueness across ALL taps (including still-silent
+        // deferred ones) before opening or truncating the destination file.
+        let mut seen_topics: BTreeSet<&str> = BTreeSet::new();
+        for tap in &self.taps {
+            if !seen_topics.insert(tap.topic.as_str()) {
+                return Err(cerulion_bag::BagError::DuplicateTopic {
+                    topic: tap.topic.clone(),
+                }
+                .into());
+            }
+        }
+        // Only register taps whose schema is already known (exact or learned).
+        // Still-silent attach-mode taps stay unregistered until their first
+        // frame arrives (or finalize registers them as empty), so a quiet
+        // publisher is never locked into a hash-0 placeholder channel.
+        let mut topics: Vec<TopicSchema> = Vec::with_capacity(self.taps.len());
+        let mut deferred_count = 0usize;
+        for tap in &mut self.taps {
+            if let Some(schema) = tap.learned.clone() {
+                tap.registered = true;
+                topics.push(schema);
+            } else {
+                deferred_count += 1;
+            }
+        }
+        self.unregistered_taps = deferred_count;
         // Resolve what this machine knows about the hashes it just
         // learned — name the "unknown" channels and prune the catalog down to the
-        // closure these topics actually need. MCAP channels are immutable once
-        // written, so this is the ONE moment either can happen.
+        // closure these topics actually need.
         // Read whatever the background resolver has published SO FAR.
         // This is an `Arc` clone under the lock, so the drive loop can never be
         // delayed by anything the resolver is doing — the budget bounds the
@@ -14554,23 +14719,16 @@ impl Recorder {
             .unwrap_or_default();
         let mut sources = BTreeMap::new();
         let mut descriptors = BTreeMap::new();
-        self.resolved_catalog = resolve_recording_schemas(
+        let catalog = resolve_recording_schemas(
             self.cfg.schema_catalog.as_ref(),
             &answers,
             &mut topics,
             &mut sources,
             &mut descriptors,
         );
+        self.resolved_catalog = Arc::new(catalog);
         self.schema_sources = sources;
         self.schema_descriptors = descriptors;
-        // AFTER the ladder, deliberately. This line is a verdict about the
-        // durable artifact ("this bag is not replay-grade"), and it used to run
-        // BEFORE the ladder over tap MODE — so it fired identically whether the
-        // ladder had named every channel or none, which is exactly the
-        // distinction `replay_grade` exists to draw, and it pointed the reader at
-        // `all_channels_exact`, whose own doc then contradicted the
-        // `replay_grade` in the same manifest.
-        self.announce_bag_grade();
         // The writer thread creates + owns the bag (the `!Send`
         // `BagWriter` never crosses the boundary). This is now the only
         // path.
@@ -14876,6 +15034,75 @@ impl Recorder {
         Ok(())
     }
 
+    /// Resolve deferred taps on their first batch, or register still-silent
+    /// taps with a placeholder at finalize so `bag info` shows them as empty.
+    /// Zero allocations on steady-state passes once all taps are registered.
+    fn prepare_deferred_channels(&mut self, finalizing: bool) {
+        if self.unregistered_taps == 0 {
+            return;
+        }
+        let mut indices: Vec<usize> = Vec::new();
+        let mut topics: Vec<TopicSchema> = Vec::new();
+        for (i, tap) in self.taps.iter_mut().enumerate() {
+            if tap.registered {
+                continue;
+            }
+            if !finalizing && tap.learned.is_none() {
+                continue;
+            }
+            tap.registered = true;
+            self.unregistered_taps -= 1;
+            let schema = match tap.learned.clone() {
+                Some(s) => s,
+                None => {
+                    tracing::warn!(
+                        topic = %tap.topic,
+                        "bagd registering PLACEHOLDER schema for a topic that never sent a \
+                         message (schema_hash 0, name \"unknown\")"
+                    );
+                    tap.placeholder_schema()
+                }
+            };
+            indices.push(i);
+            topics.push(schema);
+        }
+        if topics.is_empty() {
+            return;
+        }
+        let answers = self
+            .schema_resolver
+            .as_ref()
+            .map(|r| r.answers())
+            .unwrap_or_default();
+        let extra = resolve_recording_schemas(
+            self.cfg.schema_catalog.as_ref(),
+            &answers,
+            &mut topics,
+            &mut self.schema_sources,
+            &mut self.schema_descriptors,
+        );
+        if !extra.is_empty() {
+            // The writer may still hold the preceding catalog Arc for an earlier file.
+            let mut merged = (*self.resolved_catalog).clone();
+            let (changed, conflicts) =
+                merge_catalog_keeping_earlier_definitions(&mut merged, extra);
+            if changed {
+                let arc = Arc::new(merged);
+                self.resolved_catalog = arc.clone();
+                self.pending_catalog = Some(arc);
+            }
+            if !conflicts.is_empty() {
+                tracing::warn!(
+                    types = ?conflicts,
+                    "bagd kept the earlier definition of these types: a later channel definition of the same qualified name differs, and one catalog cannot carry both"
+                );
+                self.recheck_definition_reachable();
+            }
+        }
+        self.pending_channels
+            .extend(indices.into_iter().zip(topics));
+    }
+
     /// Hand one flush's held samples to the writer thread (gap detection
     /// and counters commit on THIS drain thread). The drain thread NEVER blocks
     /// on the live path.
@@ -14899,7 +15126,27 @@ impl Recorder {
     /// quiet (no-stall) run produces byte-identical bag content to the original
     /// inline path.
     fn flush_threaded(&mut self, blocking: bool) -> Result<(), BagdError> {
-        if !self.has_pending() {
+        self.flush_threaded_with_placeholders(blocking, blocking)
+    }
+
+    fn flush_threaded_with_placeholders(
+        &mut self,
+        blocking: bool,
+        finalize_placeholders: bool,
+    ) -> Result<(), BagdError> {
+        if !self.has_pending() && self.pending_channels.is_empty() && self.pending_catalog.is_none()
+        {
+            return Ok(());
+        }
+        // Register placeholders only once draining has emptied all taps (or on
+        // salvage/finalize), so a shutdown pass that is still draining queued
+        // headerless frames ahead of a valid frame never locks the tap into a
+        // hash-0 placeholder prematurely.
+        self.prepare_deferred_channels(finalize_placeholders);
+        let any_flushable = self.taps.iter().any(|t| t.registered && !t.held.is_empty())
+            || !self.pending_channels.is_empty()
+            || self.pending_catalog.is_some();
+        if !any_flushable {
             return Ok(());
         }
         // Pass 1: take each tap's held batch and gather (n, bytes, headerless)
@@ -14919,6 +15166,13 @@ impl Recorder {
         // WITH the frames it precedes. Restored on the defer path below.
         let mut catch_up: Vec<Option<u128>> = Vec::with_capacity(self.taps.len());
         for tap in &mut self.taps {
+            if !tap.registered {
+                meta.push((0, 0, 0, 0, false));
+                seqs.push(Vec::new());
+                catch_up.push(None);
+                per_tap.push(StagedFrames::default());
+                continue;
+            }
             let samples = std::mem::take(&mut tap.held);
             // The buffer is empty, so nothing in it is harvested.
             tap.window_harvested = 0;
@@ -14953,14 +15207,22 @@ impl Recorder {
         // already been sent, and that fact rides `meta`'s last field — folded into
         // the tuple the same loop already builds rather than kept as a second,
         // per-flush clone of the vector.
-        let batch = WriteBatch { per_tap, catch_up };
+        let batch = WriteBatch {
+            per_tap,
+            catalog: self.pending_catalog.take(),
+            registrations: std::mem::take(&mut self.pending_channels),
+            catch_up,
+        };
 
         // Defer-not-drop A/B control (test seam): force the drop-newest
         // behavior so a regression pin can compare the two.
         let force_drop = {
             #[cfg(any(test, feature = "test-helpers"))]
             {
-                self.cfg.fault_inject_force_drop_on_channel_full
+                self.cfg
+                    .fault_inject_force_drop_on_channel_full
+                    .as_ref()
+                    .is_some_and(|armed| armed.load(Ordering::Acquire))
             }
             #[cfg(not(any(test, feature = "test-helpers")))]
             {
@@ -14991,7 +15253,12 @@ impl Recorder {
                     let WriterMsg::Batch(returned) = msg else {
                         unreachable!("non-blocking flush only sends WriterMsg::Batch");
                     };
+                    self.pending_channels = returned.registrations;
+                    self.pending_catalog = returned.catalog;
                     for (i, samples) in returned.per_tap.into_iter().enumerate() {
+                        if !self.taps[i].registered {
+                            continue;
+                        }
                         // Every restored frame was HARVESTED
                         // before the flush attempted it (the window harvests each
                         // pass, ahead of the flush), so the mark comes back with
@@ -15006,6 +15273,9 @@ impl Recorder {
                     // the whole recording, on nothing worse than a transiently
                     // full channel.
                     for (i, owed) in returned.catch_up.into_iter().enumerate() {
+                        if !self.taps[i].registered {
+                            continue;
+                        }
                         self.taps[i].producers.restore_catch_up(owed);
                     }
                     // Count every per-tap defer into the
@@ -15061,7 +15331,14 @@ impl Recorder {
                 }
                 // `_` drops the returned batch, releasing its SHM borrows (the
                 // force-drop A/B control OR a disconnected/dead writer).
-                Err(TrySendError::Full(_)) => (false, false),
+                Err(TrySendError::Full(msg)) => {
+                    // Forced frame drop drops frames, never channel registrations or catalog updates.
+                    if let WriterMsg::Batch(returned) = msg {
+                        self.pending_channels = returned.registrations;
+                        self.pending_catalog = returned.catalog;
+                    }
+                    (false, false)
+                }
                 Err(TrySendError::Disconnected(_)) => (false, true),
             }
         };
@@ -15214,7 +15491,9 @@ impl Recorder {
         // Placed ahead of the final flush so an adopted ring's records still ride the
         // last write pass, and so the whole stream stays FIFO.
         let undelivered = self.flush_pending_state_ring_handoffs_at_finalize();
+        self.prepare_deferred_channels(true);
         self.flush_threaded(true)?;
+        self.announce_bag_grade();
         // FREEZE the drive span before anything reads it. The health
         // stamp and the summary are built microseconds apart, and a span read
         // live at each would differ between the two — a cross-surface equality
@@ -15284,7 +15563,7 @@ impl Recorder {
             dropped_unwritten: self.taps.iter().map(|t| t.dropped_unwritten).sum(),
             headerless: self.taps.iter().map(|t| t.headerless).sum(),
             status_unavailable: self.status_unavailable,
-            frames_lost: self.taps.iter().map(|t| t.gap.frames_lost).sum(),
+            frames_lost: self.taps.iter().map(TapState::total_frames_lost).sum(),
             record_health: health,
             record_coverage: coverage,
             channel_set_closed_after: self.channel_set_closed_after,
@@ -15525,11 +15804,62 @@ impl Recorder {
         }
     }
 
-    /// Total staged payload bytes across all taps (the chunk-size flush
-    /// trigger). O(taps) since copy-at-drain — each tap's staging buffer knows its
+    /// Whether a flush can take this tap's staging. A flush skips an
+    /// unregistered tap, and a deferred attach tap stays unregistered until it
+    /// learns a schema, so its headerless staging is not flushable yet. The
+    /// budget and chunk-size flush triggers both use this definition.
+    fn tap_flushable(tap: &TapState) -> bool {
+        tap.registered || tap.learned.is_some()
+    }
+
+    /// Recompute `definition_reachable` for every named channel against the
+    /// catalog that will actually be written, after a conflicting later
+    /// definition was refused. A channel whose name no longer resolves to a
+    /// definition matching its wire hash stops claiming it is replayable.
+    fn recheck_definition_reachable(&mut self) {
+        let corpus = schema_resolve::corpus_from_bag_closure(&self.resolved_catalog.docs);
+        let builtins = schema_resolve::builtin_qualified_names();
+        for tap in &self.taps {
+            let Some(schema) = tap.learned.as_ref() else {
+                continue;
+            };
+            let Some(desc) = self.schema_descriptors.get_mut(&tap.topic) else {
+                continue;
+            };
+            if !desc.named || schema.schema_hash == 0 {
+                continue;
+            }
+            let name = if schema.schema_name != ATTACH_MODE_SCHEMA_NAME {
+                schema.schema_name.clone()
+            } else if let Some(n) = self.resolved_catalog.name_for_hash(schema.schema_hash) {
+                n.to_string()
+            } else {
+                continue;
+            };
+            desc.definition_reachable = match corpus.identity_of(&name) {
+                Some((h, _)) => h == schema.schema_hash,
+                None => {
+                    builtins.contains(&name)
+                        || self.resolved_catalog.docs.iter().any(|d| {
+                            d.qualified == name
+                                && matches!(d.encoding, cerulion_core::SchemaEncoding::Yaml)
+                        })
+                }
+            };
+        }
+    }
+
+    /// Staged payload bytes a flush can take (the chunk-size flush
+    /// trigger). Headerless staging of unregistered deferred taps is excluded:
+    /// counting it would make every pass size-due while the flush frees nothing.
+    /// O(taps) since copy-at-drain: each tap's staging buffer knows its
     /// own length.
     fn held_bytes(&self) -> usize {
-        self.taps.iter().map(|t| t.held.byte_len()).sum()
+        self.taps
+            .iter()
+            .filter(|t| Self::tap_flushable(t))
+            .map(|t| t.held.byte_len())
+            .sum()
     }
 
     /// Whether anything is pending to write (held samples or trace records).
@@ -15578,7 +15908,7 @@ impl Recorder {
             "headerless": self.taps.iter().map(|t| t.headerless).sum::<u64>(),
             // Surface tap-queue loss on the live status feed too (a
             // dashboard sees the silent-loss the moment it is counted).
-            "frames_lost": self.taps.iter().map(|t| t.gap.frames_lost).sum::<u64>(),
+            "frames_lost": self.taps.iter().map(TapState::total_frames_lost).sum::<u64>(),
             // The loop's own cadence, LIVE. A dashboard watching a
             // firehose needs to see the drain interval widening while it is
             // happening, not only in the finalized bag. Three scalars, not the
@@ -15850,7 +16180,7 @@ impl Recorder {
             dropped_unwritten: self.taps.iter().map(|t| t.dropped_unwritten).sum(),
             headerless: self.taps.iter().map(|t| t.headerless).sum(),
             status_unavailable: self.status_unavailable,
-            frames_lost: self.taps.iter().map(|t| t.gap.frames_lost).sum(),
+            frames_lost: self.taps.iter().map(TapState::total_frames_lost).sum(),
             record_health,
             record_coverage,
             // The channel set never closed, because there was never a channel
@@ -18801,7 +19131,7 @@ impl Recorder {
                     t.topic.clone(),
                     TopicHealth {
                         frames_recorded: t.count,
-                        frames_lost: t.gap.frames_lost,
+                        frames_lost: t.total_frames_lost(),
                         gap_events: t.gap.gap_events,
                         // Report the DECLARED flag and the RUNTIME anomaly
                         // distinctly (both imply detection was off + counts 0).
@@ -19940,7 +20270,7 @@ fn drive_loop(
         let at_budget = rec
             .taps
             .iter()
-            .any(|t| t.held.byte_len() >= RECORDING_TAP_STAGING_MAX_BYTES);
+            .any(|t| Recorder::tap_flushable(t) && t.held.staging_full());
         let interval_due = last_flush.elapsed() >= rec.cfg.flush_interval;
         let size_due = rec.held_bytes() >= rec.cfg.chunk_max_bytes;
         // Whether a flush actually RAN this pass (writer exists + a trigger
@@ -19954,7 +20284,7 @@ fn drive_loop(
             // blocks on `writev`. `shutting` forces a blocking hand-off so
             // the shutdown tail is never dropped. Rotation is writer-thread-
             // local (inside `write_batch`). This is now the only arm.
-            rec.flush_threaded(shutting)?;
+            rec.flush_threaded_with_placeholders(shutting, shutting && !drained_taps)?;
             last_flush = Instant::now();
         }
 
@@ -20089,7 +20419,10 @@ impl Recorder {
             status_pub: None,
             status_unavailable: false,
             writer_handle: None,
-            resolved_catalog: cerulion_bag::BagSchemaCatalog::empty(),
+            pending_channels: Vec::new(),
+            pending_catalog: None,
+            unregistered_taps: 0,
+            resolved_catalog: Arc::new(cerulion_bag::BagSchemaCatalog::empty()),
             state_rings: Vec::new(),
             state_rings_unavailable: Vec::new(),
             state_ring_names: BTreeSet::new(),
@@ -23819,6 +24152,192 @@ mod tap_listener_drain_tests {
             iceoryx_test_config(),
         )
         .expect("isolated transport manager")
+    }
+
+    #[test]
+    #[serial]
+    fn deferred_quiet_registrations_survive_a_full_writer_queue() {
+        use cerulion_core::message::ShmMessage;
+        use native_ros2_messages::std_msgs::UInt32;
+
+        let mgr = isolated_manager();
+        let make_pub = |name| {
+            mgr.create_publisher(name, MaxSliceLen::const_new(64), 0)
+                .expect("create publisher")
+        };
+        let mut initial = make_pub("/initial");
+        let mut quiet_a = make_pub("/quiet_a");
+        let mut quiet_b = make_pub("/quiet_b");
+
+        let dir = tempfile::tempdir().expect("tempdir");
+        let out = dir.path().join("deferred_full_queue.mcap");
+        let mut cfg = BagdConfig::new(
+            out.clone(),
+            vec![
+                TapSpec::attach("/initial"),
+                TapSpec::attach("/quiet_a"),
+                TapSpec::attach("/quiet_b"),
+            ],
+        );
+        cfg.status_period = None;
+        let gate = Arc::new(WriterStallGate::default());
+        cfg.fault_inject_writer_stall_gate = Some(gate.clone());
+
+        let text_a = "uint32 value\n";
+        let hash_a = cerulion_core::codegen::parse_rosmsg(text_a, "ReadingA", Some("probe"))
+            .expect("parse ReadingA")
+            .schema_hash();
+        let text_b = "float64 reading\n";
+        let hash_b = cerulion_core::codegen::parse_rosmsg(text_b, "ReadingB", Some("probe"))
+            .expect("parse ReadingB")
+            .schema_hash();
+        cfg.schema_catalog = Some(cerulion_bag::BagSchemaCatalog::new(
+            vec![
+                cerulion_core::SchemaDoc {
+                    qualified: "probe/ReadingA".into(),
+                    encoding: cerulion_core::SchemaEncoding::Msg,
+                    text: text_a.into(),
+                    deps: vec![],
+                },
+                cerulion_core::SchemaDoc {
+                    qualified: "probe/ReadingB".into(),
+                    encoding: cerulion_core::SchemaEncoding::Msg,
+                    text: text_b.into(),
+                    deps: vec![],
+                },
+            ],
+            vec![
+                cerulion_core::SchemaHashName {
+                    qualified: "probe/ReadingA".into(),
+                    schema_hash: hash_a,
+                },
+                cerulion_core::SchemaHashName {
+                    qualified: "probe/ReadingB".into(),
+                    schema_hash: hash_b,
+                },
+            ],
+        ));
+
+        let mut rec = Recorder::setup(&mgr, cfg, &AtomicBool::new(false)).expect("setup");
+
+        let send = |rec: &mut Recorder,
+                    p: &mut CerulionPublisher,
+                    hash: u64,
+                    seq: u32,
+                    payload: &[u8],
+                    force_create: bool| {
+            let mut frame = vec![0u8; WireHeader::SIZE + payload.len()];
+            let mut header = WireHeader::new(hash, seq, 1000 + u64::from(seq));
+            header.total_size = frame.len() as u32;
+            header.write_to_buf(&mut frame[..WireHeader::SIZE]);
+            frame[WireHeader::SIZE..].copy_from_slice(payload);
+            assert_eq!(p.publish_raw(&frame).expect("publish"), 1);
+            rec.drain_taps().expect("drain_taps");
+            rec.ensure_writer(force_create).expect("ensure_writer");
+            rec.flush_threaded(false).expect("flush_threaded");
+            frame
+        };
+
+        // Force-create while /quiet_a and /quiet_b are still silent.
+        gate.engaged.store(true, Ordering::Relaxed);
+        send(
+            &mut rec,
+            &mut initial,
+            UInt32::SCHEMA_HASH,
+            0,
+            &0u32.to_le_bytes(),
+            true,
+        );
+        assert_eq!(rec.unregistered_taps, 2);
+
+        let deadline = Instant::now() + Duration::from_secs(10);
+        while !gate.entered.load(Ordering::Relaxed) {
+            assert!(Instant::now() < deadline, "writer never entered stall gate");
+            std::thread::sleep(Duration::from_millis(1));
+        }
+        // Fill the bounded drain->writer channel so subsequent non-blocking
+        // flushes hit TrySendError::Full.
+        for i in 1..=RECORDING_WRITER_CHANNEL_BOUND {
+            send(
+                &mut rec,
+                &mut initial,
+                UInt32::SCHEMA_HASH,
+                i as u32,
+                &1u32.to_le_bytes(),
+                false,
+            );
+        }
+
+        // Now both quiet taps speak while the writer queue is full.
+        let frame_a = send(
+            &mut rec,
+            &mut quiet_a,
+            hash_a,
+            0,
+            &42u32.to_le_bytes(),
+            false,
+        );
+        let frame_b = send(
+            &mut rec,
+            &mut quiet_b,
+            hash_b,
+            0,
+            &3.5f64.to_le_bytes(),
+            false,
+        );
+        assert_eq!(
+            rec.pending_channels.len(),
+            2,
+            "both deferred registrations must survive TrySendError::Full"
+        );
+        assert_eq!(rec.unregistered_taps, 0);
+
+        gate.engaged.store(false, Ordering::Relaxed);
+        let summary = rec.finalize().expect("finalize");
+        assert_eq!(summary.dropped_unwritten, 0);
+
+        let bytes = std::fs::read(&out).expect("read mcap");
+        let messages: Vec<_> = mcap::MessageStream::new(&bytes)
+            .expect("mcap stream")
+            .map(|m| m.expect("each deferred channel must precede its messages"))
+            .collect();
+        let reader = cerulion_bag::BagReader::open(&out).expect("open bag");
+        let catalog = reader.schema_catalog().expect("schema catalog");
+        assert_eq!(catalog.name_for_hash(hash_a), Some("probe/ReadingA"));
+        assert_eq!(catalog.name_for_hash(hash_b), Some("probe/ReadingB"));
+
+        for (topic, expected_name, expected_hash, expected_frame) in [
+            ("/quiet_a", "probe/ReadingA", hash_a, frame_a),
+            ("/quiet_b", "probe/ReadingB", hash_b, frame_b),
+        ] {
+            let chan = reader
+                .channels()
+                .expect("channels")
+                .into_iter()
+                .find(|c| c.topic == topic)
+                .expect("channel present");
+            assert_eq!(chan.schema_name, expected_name);
+            assert_eq!(
+                chan.descriptor.expect("descriptor").schema_hash,
+                expected_hash
+            );
+
+            let upstream: Vec<_> = messages
+                .iter()
+                .filter(|m| m.channel.topic == topic)
+                .map(|m| (m.sequence, m.data.as_ref()))
+                .collect();
+            assert_eq!(upstream, [(0, expected_frame.as_slice())], "{topic}");
+
+            let frames: Vec<_> = reader
+                .messages()
+                .expect("messages")
+                .map(Result::unwrap)
+                .filter(|m| m.topic == topic)
+                .map(|m| m.data)
+                .collect();
+            assert_eq!(frames, [expected_frame]);
+        }
     }
 
     /// Call-site pin: the recorder's taps are DATA-ONLY subscribers
@@ -31525,5 +32044,723 @@ mod relatch_rule_tests {
                 "the rule must agree with the hand oracle for {d:?}"
             );
         }
+    }
+}
+
+#[cfg(test)]
+mod headerless_window_only_tests {
+    use super::*;
+    use cerulion_core::clock::VirtualClock;
+    use cerulion_core::testing::iceoryx_test_config;
+    use cerulion_core::transport::TransportConfig;
+
+    /// 560,000 8-byte headerless frames exceed the 4 MiB staging cap
+    /// (524,288 frames) and fit the receive queue requested below.
+    const HEADERLESS: usize = 560_000;
+
+    fn manager(buffer: usize) -> Arc<TransportManager> {
+        TransportManager::init_for_test(
+            TransportConfig {
+                node_name: "bagd_hdr_window".into(),
+                clock: Arc::new(VirtualClock::new()),
+                subscriber_buffer_size: buffer,
+                network: None,
+            },
+            iceoryx_test_config(),
+        )
+        .expect("isolated transport manager")
+    }
+
+    fn settings(dir: &Path) -> flashback_plane::FlashbackSettings {
+        flashback_plane::FlashbackSettings {
+            window_span: Duration::from_secs(30),
+            window_max_bytes: 64 * 1024 * 1024,
+            anchor_max_bytes: 8 * 1024 * 1024,
+            anchor_cap_basis: cerulion_core::flashback::CapBasis::Env,
+            trace_max_bytes: 1 << 20,
+            dir: dir.to_path_buf(),
+            label: "hdrwindow".into(),
+            caps: cerulion_core::flashback::retention::RetentionCaps::default(),
+            policy: cerulion_core::flashback::trigger::TriggerPolicy::default(),
+            posture: cerulion_core::flashback::switch::TriggerPosture::default(),
+            window_only: true,
+            exclude_topics: cerulion_core::flashback::ExcludeTopics::default(),
+            tap_budget_bytes: 64 * 1024 * 1024,
+        }
+    }
+
+    /// A window-only Flashback tap has no channel registration waiting, so a
+    /// headerless flood past the 4 MiB staging cap must not drop frames: the
+    /// pass stops at the cap, the harvest moves staging into the window, and
+    /// the next pass drains on. Driven synchronously, with no sleeps.
+    #[test]
+    fn window_only_tap_keeps_every_headerless_frame_past_the_staging_cap() {
+        let mgr = manager(HEADERLESS + 4096);
+        let topic = "/hdrwindow/only";
+        let mut publisher = mgr
+            .create_publisher(topic, MaxSliceLen::const_new(64), 0)
+            .unwrap();
+        let dir = tempfile::tempdir().unwrap();
+        let mut cfg = BagdConfig::new(dir.path().join("unused.mcap"), vec![TapSpec::attach(topic)]);
+        cfg.flashback = Some(settings(dir.path()));
+        let mut rec = Recorder::setup(&mgr, cfg, &AtomicBool::new(false)).unwrap();
+        assert!(rec.window_only());
+        assert!(
+            rec.taps[0].sub.buffer_size() >= HEADERLESS,
+            "receive queue must hold the whole flood"
+        );
+
+        let bad = [0xAAu8; 8];
+        for _ in 0..HEADERLESS {
+            publisher.publish_raw(&bad).unwrap();
+        }
+        let mut passes = 0;
+        let mut idle = 0;
+        while idle < 2 {
+            let before = rec.taps[0].drained_total;
+            rec.drain_taps().unwrap();
+            rec.harvest_window(1_000 + passes);
+            passes += 1;
+            idle = if rec.taps[0].drained_total == before {
+                idle + 1
+            } else {
+                0
+            };
+            assert!(passes < 100, "drain did not finish");
+        }
+        let dropped = rec.taps[0].headerless_dropped;
+        let window_frames = rec
+            .flashback
+            .as_ref()
+            .map(|p| p.window_frames())
+            .unwrap_or(0);
+        eprintln!(
+            "WINDOW_ONLY passes={passes} drained_total={} headerless_dropped={dropped} window_frames={window_frames}",
+            rec.taps[0].drained_total
+        );
+        assert_eq!(
+            dropped, 0,
+            "window-only tap must not drop headerless frames"
+        );
+        assert_eq!(
+            window_frames, HEADERLESS as u64,
+            "every published headerless frame must reach the rolling window"
+        );
+    }
+}
+
+#[cfg(test)]
+mod headerless_drop_warning_cadence_tests {
+    use super::*;
+    use cerulion_core::clock::VirtualClock;
+    use cerulion_core::testing::iceoryx_test_config;
+    use cerulion_core::transport::TransportConfig;
+    use std::sync::Mutex;
+
+    #[derive(Clone, Default)]
+    struct LogBuf(Arc<Mutex<Vec<u8>>>);
+
+    impl std::io::Write for LogBuf {
+        fn write(&mut self, buf: &[u8]) -> std::io::Result<usize> {
+            self.0.lock().unwrap().extend_from_slice(buf);
+            Ok(buf.len())
+        }
+        fn flush(&mut self) -> std::io::Result<()> {
+            Ok(())
+        }
+    }
+
+    impl<'a> tracing_subscriber::fmt::MakeWriter<'a> for LogBuf {
+        type Writer = LogBuf;
+        fn make_writer(&'a self) -> Self::Writer {
+            self.clone()
+        }
+    }
+
+    fn valid_frame(seq: u32) -> Vec<u8> {
+        let total = WireHeader::SIZE + 4;
+        let mut header = WireHeader::new(0x1289_0916, seq, 1_000 + u64::from(seq) * 1_000);
+        header.total_size = total as u32;
+        let mut frame = vec![1u8; total];
+        header.write_to_buf(&mut frame[..WireHeader::SIZE]);
+        frame
+    }
+
+    /// Headerless drops on a deferred recording tap follow the shared
+    /// FailureRegimeLatch cadence: one loud warning when dropping starts,
+    /// loud decade re-announcements while it continues, and one recovery
+    /// line once a valid WireHeader is learned. Driven synchronously.
+    #[test]
+    fn headerless_drop_warnings_follow_the_shared_regime_cadence() {
+        const FLOOD: usize = 524_288 + 250;
+        let mgr = TransportManager::init_for_test(
+            TransportConfig {
+                node_name: "bagd_hdr_cadence".into(),
+                clock: Arc::new(VirtualClock::new()),
+                subscriber_buffer_size: FLOOD + 4096,
+                network: None,
+            },
+            iceoryx_test_config(),
+        )
+        .unwrap();
+        let topic = "/hdrcadence/quiet";
+        let mut publisher = mgr
+            .create_publisher(topic, MaxSliceLen::const_new(64), 0)
+            .unwrap();
+        let dir = tempfile::tempdir().unwrap();
+        let cfg = BagdConfig::new(
+            dir.path().join("cadence.mcap"),
+            vec![TapSpec::attach(topic)],
+        );
+        let mut rec = Recorder::setup(&mgr, cfg, &AtomicBool::new(false)).unwrap();
+        assert!(!rec.window_only());
+
+        let bad = [0xAAu8; 8];
+        for _ in 0..FLOOD {
+            publisher.publish_raw(&bad).unwrap();
+        }
+        let buf = LogBuf::default();
+        let subscriber = tracing_subscriber::fmt()
+            .with_writer(buf.clone())
+            .with_max_level(tracing::Level::TRACE)
+            .with_ansi(false)
+            .finish();
+        tracing::subscriber::with_default(subscriber, || {
+            rec.drain_taps().unwrap();
+            publisher.publish_raw(&valid_frame(1)).unwrap();
+            rec.drain_taps().unwrap();
+        });
+        let dropped = rec.taps[0].headerless_dropped;
+        let log = String::from_utf8(buf.0.lock().unwrap().clone()).unwrap();
+        let loud = log.matches("bagd DROPPING headerless frames").count();
+        let decade = log.matches("bagd still DROPPING headerless frames").count();
+        let recovered = log.matches("bagd headerless drops stopped").count();
+        eprintln!(
+            "CADENCE dropped={dropped} learned={} loud={loud} decade={decade} recovered={recovered}",
+            rec.taps[0].learned.is_some()
+        );
+        assert_eq!(
+            dropped, 250,
+            "frames past the staging cap are dropped and counted"
+        );
+        assert!(
+            rec.taps[0].learned.is_some(),
+            "valid frame learns the schema"
+        );
+        assert_eq!(loud, 1, "first drop of the regime is loud once");
+        assert_eq!(
+            decade, 2,
+            "decade re-announcements at the 10th and 100th drop"
+        );
+        assert_eq!(recovered, 1, "one recovery line when the schema is learned");
+    }
+}
+
+#[cfg(test)]
+mod catalog_chunk_count_tests {
+    use super::*;
+
+    fn core(dir: &Path) -> WriterCore {
+        let path = dir.join("catalog_chunks.mcap");
+        let early = TopicSchema {
+            topic: "/chunks/early".into(),
+            schema_name: "acme/EarlySensor".into(),
+            schema_hash: 0x1111,
+            wire_fixed_size: 0,
+        };
+        WriterCore::create(WriterInit {
+            path: path.clone(),
+            out: path,
+            display_dir: None,
+            size_cap_bytes: None,
+            chunk_max_bytes: 64 * 1024 * 1024,
+            compression: cerulion_bag::ChunkCompression::None,
+            created_topics: vec![early],
+            schema_catalog: Arc::new(cerulion_bag::BagSchemaCatalog::empty()),
+            ring_manifest_attachments: Vec::new(),
+            attachments: Vec::new(),
+            topic_names: vec!["/chunks/early".into(), "/chunks/late".into()],
+            rings: Vec::new(),
+            state_rings: Vec::new(),
+            state_coverage_seed: None,
+            anchors: None,
+            trace_window: None,
+            ring_flush_interval: Duration::from_millis(20),
+            #[cfg(any(test, feature = "test-helpers"))]
+            stall_gate: None,
+            #[cfg(any(test, feature = "test-helpers"))]
+            write_error_after: None,
+            #[cfg(any(test, feature = "test-helpers"))]
+            panic_seam: false,
+            #[cfg(any(test, feature = "test-helpers"))]
+            write_error_armed: None,
+            #[cfg(any(test, feature = "test-helpers"))]
+            flush_chunk_failures: 0,
+            #[cfg(any(test, feature = "test-helpers"))]
+            flush_chunk_skip: 0,
+        })
+        .expect("writer core")
+    }
+
+    fn frames(n: usize) -> StagedFrames {
+        let mut f = StagedFrames::default();
+        for i in 0..n {
+            f.push(
+                Some((i as u32, 1_000 + i as u64)),
+                FrameOrigin::Unlabeled,
+                &[7u8; 32],
+            );
+        }
+        f
+    }
+
+    fn catalog() -> Arc<cerulion_bag::BagSchemaCatalog> {
+        Arc::new(cerulion_bag::BagSchemaCatalog::new(
+            vec![cerulion_core::SchemaDoc {
+                qualified: "acme/LateSensor".into(),
+                encoding: cerulion_core::SchemaEncoding::Msg,
+                text: "int64 stamp".into(),
+                deps: vec![],
+            }],
+            vec![cerulion_core::SchemaHashName {
+                schema_hash: 0x2222,
+                qualified: "acme/LateSensor".into(),
+            }],
+        ))
+    }
+
+    /// A late topic's fuller catalog is written while the previous chunk is
+    /// still open, and that write flushes the open chunk. The summary's chunk
+    /// count must include the chunk the catalog write closed.
+    #[test]
+    fn catalog_write_that_closes_an_open_chunk_is_counted() {
+        let dir = tempfile::tempdir().unwrap();
+        let mut core = core(dir.path());
+        core.write_batch(&WriteBatch {
+            per_tap: vec![frames(3), StagedFrames::default()],
+            registrations: Vec::new(),
+            catalog: None,
+            catch_up: vec![None, None],
+        })
+        .unwrap();
+        assert!(
+            core.writer.open_chunk_messages() > 0,
+            "precondition: the first batch leaves a chunk open"
+        );
+        let flushed_before = core.writer.chunks_flushed();
+
+        core.write_batch(&WriteBatch {
+            per_tap: vec![StagedFrames::default(), frames(2)],
+            registrations: vec![(
+                1,
+                TopicSchema {
+                    topic: "/chunks/late".into(),
+                    schema_name: "acme/LateSensor".into(),
+                    schema_hash: 0x2222,
+                    wire_fixed_size: 0,
+                },
+            )],
+            catalog: Some(catalog()),
+            catch_up: vec![None, None],
+        })
+        .unwrap();
+        assert!(
+            core.writer.chunks_flushed() > flushed_before,
+            "precondition: the catalog write closed the open chunk"
+        );
+        core.close_open_chunk().unwrap();
+        let on_disk = core.writer.chunks_flushed();
+        eprintln!(
+            "CATALOG_CHUNKS summary_chunks={} writer_chunks={}",
+            core.chunks, on_disk
+        );
+        assert_eq!(
+            core.chunks, on_disk,
+            "summary chunk count must equal the chunks the writer flushed"
+        );
+    }
+}
+
+#[cfg(test)]
+mod deferred_size_due_spin_tests {
+    use super::*;
+    use cerulion_core::clock::VirtualClock;
+    use cerulion_core::testing::iceoryx_test_config;
+    use cerulion_core::transport::TransportConfig;
+
+    const FLOOD: usize = 560_000;
+    const IDLE_PASSES: usize = 50;
+
+    fn valid_frame(seq: u32) -> Vec<u8> {
+        let total = WireHeader::SIZE + 4;
+        let mut header = WireHeader::new(0x1289_0916, seq, 1_000 + u64::from(seq) * 1_000);
+        header.total_size = total as u32;
+        let mut frame = vec![1u8; total];
+        header.write_to_buf(&mut frame[..WireHeader::SIZE]);
+        frame
+    }
+
+    /// One drive-loop pass's flush and pacing decision, computed exactly as
+    /// `drive_loop` computes it, without the pacing sleep.
+    struct PassDecision {
+        at_budget: bool,
+        size_due: bool,
+        flush_attempted: bool,
+        sleep: Option<Duration>,
+    }
+
+    fn pass(rec: &mut Recorder, last_flush: &mut Instant) -> PassDecision {
+        let drained_taps = rec.drain_taps().unwrap();
+        rec.ensure_writer(true).unwrap();
+        let had_pending = rec.has_pending();
+        let at_budget = rec
+            .taps
+            .iter()
+            .any(|t| Recorder::tap_flushable(t) && t.held.staging_full());
+        let interval_due = last_flush.elapsed() >= rec.cfg.flush_interval;
+        let size_due = rec.held_bytes() >= rec.cfg.chunk_max_bytes;
+        let flush_attempted = rec.bag_exists() && (at_budget || interval_due || size_due);
+        if flush_attempted {
+            rec.flush_threaded_with_placeholders(false, false).unwrap();
+            *last_flush = Instant::now();
+        }
+        let pending_after = rec.has_pending();
+        let flushed = had_pending && !pending_after;
+        let paced = next_pass_sleep(
+            PassOutcome {
+                made_progress: drained_taps || flushed,
+                pending_after,
+                flush_attempted,
+            },
+            0,
+        );
+        PassDecision {
+            at_budget,
+            size_due,
+            flush_attempted,
+            sleep: paced.sleep,
+        }
+    }
+
+    /// An unregistered deferred tap holding 4 MiB of headerless frames must
+    /// not make every pass size-due: the flush skips that tap, so the pass
+    /// frees nothing and the loop retries at the 200 us backpressure pace
+    /// until a valid header arrives or the run stops.
+    #[test]
+    fn unregistered_headerless_staging_does_not_keep_every_pass_size_due() {
+        let mgr = TransportManager::init_for_test(
+            TransportConfig {
+                node_name: "bagd_size_due".into(),
+                clock: Arc::new(VirtualClock::new()),
+                subscriber_buffer_size: FLOOD + 4096,
+                network: None,
+            },
+            iceoryx_test_config(),
+        )
+        .unwrap();
+        let busy = "/sizedue/busy";
+        let quiet = "/sizedue/quiet";
+        let mut pub_busy = mgr
+            .create_publisher(busy, MaxSliceLen::const_new(64), 0)
+            .unwrap();
+        let mut pub_quiet = mgr
+            .create_publisher(quiet, MaxSliceLen::const_new(64), 0)
+            .unwrap();
+        let dir = tempfile::tempdir().unwrap();
+        let mut cfg = BagdConfig::new(
+            dir.path().join("sizedue.mcap"),
+            vec![TapSpec::attach(busy), TapSpec::attach(quiet)],
+        );
+        // Long enough that the interval trigger never fires during the test.
+        cfg.flush_interval = Duration::from_secs(3600);
+        let mut rec = Recorder::setup(&mgr, cfg, &AtomicBool::new(false)).unwrap();
+
+        pub_busy.publish_raw(&valid_frame(0)).unwrap();
+        rec.drain_taps().unwrap();
+        rec.ensure_writer(true).unwrap();
+        assert!(rec.bag_exists());
+        let qi = rec.taps.iter().position(|t| t.topic == quiet).unwrap();
+        assert!(!rec.taps[qi].registered, "quiet tap is deferred");
+
+        let bad = [0xAAu8; 8];
+        for _ in 0..FLOOD {
+            pub_quiet.publish_raw(&bad).unwrap();
+        }
+        let mut last_flush = Instant::now();
+        // Drain the flood (and flush the busy tap's frame) until passes stop
+        // draining anything.
+        let mut settle = 0;
+        let mut idle = 0;
+        while idle < 3 {
+            let before: u64 = rec.taps.iter().map(|t| t.drained_total).sum();
+            pass(&mut rec, &mut last_flush);
+            let after: u64 = rec.taps.iter().map(|t| t.drained_total).sum();
+            idle = if after == before { idle + 1 } else { 0 };
+            settle += 1;
+            assert!(settle < 200, "flood did not drain");
+        }
+        assert!(rec.taps[qi].learned.is_none());
+        assert!(!rec.taps[qi].registered);
+        assert!(
+            rec.taps[qi].held.byte_len() >= RECORDING_TAP_STAGING_MAX_BYTES,
+            "precondition: deferred tap holds a full staging budget of headerless frames"
+        );
+
+        let mut size_due_passes = 0;
+        let mut flush_passes = 0;
+        let mut retry_passes = 0;
+        let mut at_budget_passes = 0;
+        for _ in 0..IDLE_PASSES {
+            let d = pass(&mut rec, &mut last_flush);
+            if d.size_due {
+                size_due_passes += 1;
+            }
+            if d.at_budget {
+                at_budget_passes += 1;
+            }
+            if d.flush_attempted {
+                flush_passes += 1;
+            }
+            if d.sleep == Some(BACKPRESSURE_RETRY) {
+                retry_passes += 1;
+            }
+        }
+        eprintln!(
+            "SIZE_DUE idle_passes={IDLE_PASSES} size_due={size_due_passes} at_budget={at_budget_passes} flush_attempted={flush_passes} retry_200us={retry_passes} quiet_held={} quiet_dropped={}",
+            rec.taps[qi].held.byte_len(),
+            rec.taps[qi].headerless_dropped
+        );
+        assert_eq!(
+            size_due_passes, 0,
+            "headerless staging of an unregistered deferred tap must not make passes size-due"
+        );
+        assert_eq!(
+            retry_passes, 0,
+            "no 200 us backpressure retries while nothing can flush"
+        );
+    }
+}
+
+#[cfg(test)]
+mod deferred_catalog_conflict_tests {
+    use super::*;
+    use cerulion_core::{SchemaDoc, SchemaEncoding, SchemaHashName};
+
+    fn doc(text: &str) -> SchemaDoc {
+        SchemaDoc {
+            qualified: "acme/Sensor".into(),
+            encoding: SchemaEncoding::Msg,
+            text: text.into(),
+            deps: vec![],
+        }
+    }
+
+    fn hash_of(d: &SchemaDoc) -> u64 {
+        schema_resolve::corpus_from_bag_closure(std::slice::from_ref(d))
+            .identity_of("acme/Sensor")
+            .expect("doc parses")
+            .0
+    }
+
+    fn answers(d: &SchemaDoc, topics: &[&str]) -> schema_resolve::ResolverAnswers {
+        let mut a = schema_resolve::ResolverAnswers {
+            corpus: schema_resolve::corpus_from_bag_closure(std::slice::from_ref(d)),
+            ..Default::default()
+        };
+        a.served_docs.insert(d.qualified.clone(), d.clone());
+        for t in topics {
+            a.candidates.insert(
+                t.to_string(),
+                schema_resolve::DemandCandidate {
+                    schema_name: "acme/Sensor".into(),
+                    source: schema_resolve::SchemaSource::Demanded {
+                        robot: "peer".into(),
+                    },
+                },
+            );
+        }
+        a
+    }
+
+    fn attach(topic: &str, hash: u64) -> TopicSchema {
+        TopicSchema {
+            topic: topic.into(),
+            schema_name: ATTACH_MODE_SCHEMA_NAME.into(),
+            schema_hash: hash,
+            wire_fixed_size: 0,
+        }
+    }
+
+    /// Two peers serve different versions of one qualified type. The earlier
+    /// topic is named from version A at bag creation; a deferred topic is named
+    /// from version B later. The catalog written for the late topic must not
+    /// replace version A while the earlier channel still claims its definition
+    /// is reachable.
+    #[test]
+    fn later_definition_of_same_name_does_not_replace_earlier_channels_definition() {
+        let a = doc("int32 x\n");
+        let b = doc("int32 x\nfloat64 y\n");
+        let (ha, hb) = (hash_of(&a), hash_of(&b));
+        assert_ne!(ha, hb);
+
+        let mut sources = BTreeMap::new();
+        let mut descriptors = BTreeMap::new();
+        let mut early = vec![attach("/conflict/early", ha)];
+        let first = resolve_recording_schemas(
+            None,
+            &answers(&a, &["/conflict/early"]),
+            &mut early,
+            &mut sources,
+            &mut descriptors,
+        );
+        assert_eq!(
+            early[0].schema_name, "acme/Sensor",
+            "early topic named from version A"
+        );
+        let mut resolved = first.clone();
+
+        let mut late = vec![attach("/conflict/late", hb)];
+        let extra = resolve_recording_schemas(
+            None,
+            &answers(&b, &["/conflict/late"]),
+            &mut late,
+            &mut sources,
+            &mut descriptors,
+        );
+        eprintln!(
+            "CONFLICT late_name={} late_extra_docs={}",
+            late[0].schema_name,
+            extra.docs.len()
+        );
+        if !extra.is_empty() {
+            merge_catalog_keeping_earlier_definitions(&mut resolved, extra);
+        }
+        let shipped = resolved
+            .docs
+            .iter()
+            .find(|d| d.qualified == "acme/Sensor")
+            .cloned();
+        let early_ok = shipped.as_ref().is_some_and(|d| {
+            schema_resolve::corpus_from_bag_closure(std::slice::from_ref(d))
+                .identity_of("acme/Sensor")
+                .is_some_and(|(h, _)| h == ha)
+        });
+        let early_claims = descriptors
+            .get("/conflict/early")
+            .is_some_and(|d| d.definition_reachable);
+        eprintln!(
+            "CONFLICT shipped_text={:?} early_definition_matches={early_ok} early_definition_reachable={early_claims} bindings={:?}",
+            shipped.as_ref().map(|d| d.text.clone()),
+            resolved
+                .hashes
+                .iter()
+                .map(|h: &SchemaHashName| (h.schema_hash, h.qualified.clone()))
+                .collect::<Vec<_>>()
+        );
+        assert!(
+            early_ok || !early_claims,
+            "earlier channel's definition was replaced while it still reports definition_reachable"
+        );
+    }
+}
+
+#[cfg(test)]
+mod empty_sample_staging_tests {
+    use super::*;
+    use cerulion_core::clock::VirtualClock;
+    use cerulion_core::testing::iceoryx_test_config;
+    use cerulion_core::transport::TransportConfig;
+
+    const BATCH: usize = 500_000;
+    const BATCHES: usize = 9;
+
+    fn valid_frame(seq: u32) -> Vec<u8> {
+        let total = WireHeader::SIZE + 4;
+        let mut header = WireHeader::new(0x1289_0916, seq, 1_000 + u64::from(seq) * 1_000);
+        header.total_size = total as u32;
+        let mut frame = vec![1u8; total];
+        header.write_to_buf(&mut frame[..WireHeader::SIZE]);
+        frame
+    }
+
+    /// An attach tap that receives only zero-byte samples never learns a
+    /// header, so it stays deferred and unregistered. Its staged entries must
+    /// stay bounded by the staging budget, and the samples past the bound must
+    /// be dropped and counted. Driven synchronously, with no sleeps.
+    #[test]
+    fn empty_samples_on_a_deferred_tap_keep_staged_entries_bounded() {
+        let mgr = TransportManager::init_for_test(
+            TransportConfig {
+                node_name: "bagd_empty_samples".into(),
+                clock: Arc::new(VirtualClock::new()),
+                subscriber_buffer_size: BATCH + 4096,
+                network: None,
+            },
+            iceoryx_test_config(),
+        )
+        .unwrap();
+        let busy = "/empty/busy";
+        let quiet = "/empty/quiet";
+        let mut pub_busy = mgr
+            .create_publisher(busy, MaxSliceLen::const_new(64), 0)
+            .unwrap();
+        let mut pub_quiet = mgr
+            .create_publisher(quiet, MaxSliceLen::const_new(64), 0)
+            .unwrap();
+        let dir = tempfile::tempdir().unwrap();
+        let cfg = BagdConfig::new(
+            dir.path().join("empty.mcap"),
+            vec![TapSpec::attach(busy), TapSpec::attach(quiet)],
+        );
+        let mut rec = Recorder::setup(&mgr, cfg, &AtomicBool::new(false)).unwrap();
+        pub_busy.publish_raw(&valid_frame(0)).unwrap();
+        rec.drain_taps().unwrap();
+        rec.ensure_writer(true).unwrap();
+        assert!(rec.bag_exists());
+        let qi = rec.taps.iter().position(|t| t.topic == quiet).unwrap();
+        assert!(!rec.taps[qi].registered, "quiet tap is deferred");
+
+        // The receive queue cannot hold every sample at once, so publish and
+        // drain in batches. Nothing flushes an unregistered deferred tap, so
+        // its staging carries over from batch to batch.
+        let mut passes = 0;
+        for _ in 0..BATCHES {
+            for _ in 0..BATCH {
+                pub_quiet.publish_raw(&[]).unwrap();
+            }
+            let mut idle = 0;
+            while idle < 3 {
+                let before = rec.taps[qi].drained_total + rec.taps[qi].headerless_dropped;
+                rec.drain_taps().unwrap();
+                let after = rec.taps[qi].drained_total + rec.taps[qi].headerless_dropped;
+                idle = if after == before { idle + 1 } else { 0 };
+                passes += 1;
+                assert!(passes < 5000, "drain did not finish");
+            }
+        }
+        let sent = BATCH * BATCHES;
+        let staged = rec.taps[qi].held.len();
+        let dropped = rec.taps[qi].headerless_dropped;
+        let bound = RECORDING_TAP_STAGING_MAX_BYTES;
+        eprintln!(
+            "EMPTY passes={passes} staged={staged} dropped={dropped} bound={bound} payload_bytes={} learned={} registered={} latch_failures={}",
+            rec.taps[qi].held.byte_len(),
+            rec.taps[qi].learned.is_some(),
+            rec.taps[qi].registered,
+            rec.taps[qi].headerless_drop_latch.total_failures()
+        );
+        assert!(
+            rec.taps[qi].learned.is_none(),
+            "empty samples carry no header"
+        );
+        assert!(
+            staged <= bound,
+            "staged entries of a deferred tap receiving only empty samples must stay bounded: staged={staged} bound={bound}"
+        );
+        assert_eq!(
+            staged as u64 + dropped,
+            sent as u64,
+            "every empty sample is either staged or dropped and counted"
+        );
     }
 }

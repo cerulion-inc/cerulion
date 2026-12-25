@@ -34,36 +34,37 @@
 #
 # MUTABILITY, stated because the gate's design leans on provenance being
 # reviewable: only the 5 `release` pins name an IMMUTABLE tag. The other 17 name a
-# moving branch (`@jazzy` x15, `@main` x2), so two refreshes months apart emit
-# byte-identical `!source` lines over different upstream states. For those 17 the
-# line records WHERE we looked, not WHEN — only this file's git history dates a
-# branch-pinned signature.
+# moving branch (`@jazzy` x15, `@main` x2) in their `<owner/repo>@<ref>` spec (the
+# token cross-checked against the refresh script's `clone` table), followed by
+# the exact upstream commit verified against this manifest's signatures and the
+# vendored `.msg` tree. Where a vendored copy was hand-transcribed, qualified, or
+# reconstructed rather than copied byte-for-byte, the note states how it matches.
 #
 # These lines are cross-checked against the refresh script's `clone` table by
 # `upstream_drift_test.rs::refresh_script_clone_refs_match_the_manifest_source_pins`,
 # so the two copies of each pin cannot drift apart silently.
-!source action_msgs jazzy ros2/rcl_interfaces@jazzy
-!source builtin_interfaces jazzy ros2/rcl_interfaces@jazzy
-!source statistics_msgs jazzy ros2/rcl_interfaces@jazzy
-!source unique_identifier_msgs jazzy ros2/unique_identifier_msgs@jazzy
-!source diagnostic_msgs jazzy ros2/common_interfaces@jazzy
-!source geometry_msgs jazzy ros2/common_interfaces@jazzy
-!source nav_msgs jazzy ros2/common_interfaces@jazzy
-!source sensor_msgs jazzy ros2/common_interfaces@jazzy
-!source shape_msgs jazzy ros2/common_interfaces@jazzy
-!source std_msgs jazzy ros2/common_interfaces@jazzy
-!source trajectory_msgs jazzy ros2/common_interfaces@jazzy
-!source visualization_msgs jazzy ros2/common_interfaces@jazzy
-!source tf2_msgs jazzy ros2/geometry2@jazzy
-!source grid_map_msgs jazzy ANYbotics/grid_map@jazzy
-!source vision_msgs jazzy ros-perception/vision_msgs@jazzy
+!source action_msgs jazzy ros2/rcl_interfaces@jazzy (verified commit 7aa3caf43377ea6ad615bc1040832e2c7566bfbe, 2026-05-13; last msg touch f5b4ab352c96; normalized-sig match, local comment/qualification edits)
+!source builtin_interfaces jazzy ros2/rcl_interfaces@jazzy (verified commit 7aa3caf43377ea6ad615bc1040832e2c7566bfbe, 2026-05-13; last msg touch ba421f3c6ed8; normalized-sig match, local comment edits)
+!source statistics_msgs jazzy ros2/rcl_interfaces@jazzy (verified commit 7aa3caf43377ea6ad615bc1040832e2c7566bfbe, 2026-05-13; last msg touch bd4e491b2d3b; no single commit matches vendored copy due to inlined constants in StatisticDataPoint)
+!source unique_identifier_msgs jazzy ros2/unique_identifier_msgs@jazzy (verified commit 901599ee92c2ee949f42a5c5d821c92b3e515d69, 2026-06-03; last msg touch 04225ff57a64; byte-exact match)
+!source diagnostic_msgs jazzy ros2/common_interfaces@jazzy (verified commit a941f14bb318d8d904505ed935ccbb97f24a70a4, 2026-06-08; last msg touch ece65a489ab7; normalized-sig match, local comment/qualification edits)
+!source geometry_msgs jazzy ros2/common_interfaces@jazzy (verified commit a941f14bb318d8d904505ed935ccbb97f24a70a4, 2026-06-08; last msg touch c593e1cce41f; normalized-sig match, local comment/qualification edits)
+!source nav_msgs jazzy ros2/common_interfaces@jazzy (verified commit a941f14bb318d8d904505ed935ccbb97f24a70a4, 2026-06-08; last msg touch ba32be269639; normalized-sig match, local comment/qualification edits)
+!source sensor_msgs jazzy ros2/common_interfaces@jazzy (verified commit a941f14bb318d8d904505ed935ccbb97f24a70a4, 2026-06-08; last msg touch d407bd0d0cfc; normalized-sig match, local comment/qualification edits)
+!source shape_msgs jazzy ros2/common_interfaces@jazzy (verified commit a941f14bb318d8d904505ed935ccbb97f24a70a4, 2026-06-08; last msg touch dfb9991f6a7e; normalized-sig match, local comment/qualification edits)
+!source std_msgs jazzy ros2/common_interfaces@jazzy (verified commit a941f14bb318d8d904505ed935ccbb97f24a70a4, 2026-06-08; last msg touch 72dfe4234284; normalized-sig match, local comment/qualification edits)
+!source trajectory_msgs jazzy ros2/common_interfaces@jazzy (verified commit a941f14bb318d8d904505ed935ccbb97f24a70a4, 2026-06-08; last msg touch ba32be269639; normalized-sig match, local comment/qualification edits)
+!source visualization_msgs jazzy ros2/common_interfaces@jazzy (verified commit a941f14bb318d8d904505ed935ccbb97f24a70a4, 2026-06-08; last msg touch 9da4a197743f; normalized-sig match, local comment/qualification edits)
+!source tf2_msgs jazzy ros2/geometry2@jazzy (verified commit 1e031f4af5c3575e66a9b2630639d2b53f6cb6c0, 2026-12-16; last msg touch c016de4a4041; normalized-sig match, local comment edits)
+!source grid_map_msgs jazzy ANYbotics/grid_map@jazzy (verified commit d9614992e36c66d3fe67d9125ca105a0a47676fe, 2025-09-23; last msg touch d12ab7f0c7d1; normalized-sig match, local comment/qualification edits)
+!source vision_msgs jazzy ros-perception/vision_msgs@jazzy (verified commit adbf56af9f77e3c8ab2552e25dc99e4a8a77fb27, 2025-06-23; last msg touch 87c3ba4800ab; normalized-sig match, local qualification/comment edits)
 !source control_msgs release ros2-gbp/control_msgs-release@release/lyrical/control_msgs/6.10.0-1
 !source moveit_msgs release ros2-gbp/moveit_msgs-release@release/jazzy/moveit_msgs/2.6.0-1
 !source octomap_msgs release ros2-gbp/octomap_msgs-release@release/jazzy/octomap_msgs/2.0.1-1
 !source object_recognition_msgs release ros2-gbp/object_recognition_msgs-release@release/jazzy/object_recognition_msgs/2.0.0-5
 !source radar_msgs release ros2-gbp/radar_msgs-release@release/jazzy/radar_msgs/0.2.2-4
-!source autoware_perception_msgs UNVERIFIED autowarefoundation/autoware_msgs@main (not a rosdistro package — no Jazzy pin exists)
-!source autoware_planning_msgs UNVERIFIED autowarefoundation/autoware_msgs@main (not a rosdistro package — no Jazzy pin exists)
+!source autoware_perception_msgs UNVERIFIED autowarefoundation/autoware_msgs@main (not a rosdistro package, no Jazzy pin; manifest commit f9b65d66a1c542fe8facabde664a04c1bfce640f, 2026-12-08; reconstructed copy matches no single commit verbatim; wire-normalized sig matches 2096152a7811..b20ad2603046 before f0e1125 added constants)
+!source autoware_planning_msgs UNVERIFIED autowarefoundation/autoware_msgs@main (not a rosdistro package, no Jazzy pin; manifest commit f9b65d66a1c542fe8facabde664a04c1bfce640f, 2026-12-08; reconstructed copy matches no single commit verbatim due to [<=10000]; wire-normalized sig matches 11aa88355ce4..f9b65d66a1c5)
 
 # ─── accepted divergences ───
 # Each line is a message whose vendored text deliberately does NOT match the
