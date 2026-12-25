@@ -202,7 +202,7 @@ impl LiveRun {
     }
 
     fn holds(&self) -> bool {
-        self.holds_taken.load(Ordering::Relaxed) > 0
+        self.holds_taken.load(Ordering::Acquire) > 0
     }
 
     fn stop(&self) {

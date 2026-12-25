@@ -11673,7 +11673,7 @@ impl GraphRuntime {
     }
 
     /// Test-only: the counter of holds taken. From its step on, no node steps until the
-    /// resume.
+    /// resume. Load it with `Acquire` to also see what the steps before the hold wrote.
     #[cfg(all(unix, any(test, feature = "test-helpers")))]
     pub fn holds_taken_for_test(&self) -> Arc<std::sync::atomic::AtomicU64> {
         Arc::clone(&self.holds_taken)
@@ -11703,7 +11703,9 @@ impl GraphRuntime {
             graph = %self.config.identity(),
             "run paused at a step boundary: no node steps and the run clock is stopped"
         );
-        self.holds_taken.fetch_add(1, Relaxed);
+        // Release: a thread that sees the hold also sees what every earlier step wrote.
+        self.holds_taken
+            .fetch_add(1, std::sync::atomic::Ordering::Release);
         while page.is_paused() && running.load(Relaxed) && !self.shutdown_requested() {
             // A held rank is not a wedged rank: keep the progress word a supervisor
             // watches moving, exactly as a rank parked on credit does.
