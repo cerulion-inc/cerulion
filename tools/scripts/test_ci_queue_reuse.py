@@ -163,8 +163,23 @@ class QueueReuseTest(unittest.TestCase):
                 self.assertEqual(out.getvalue(), "")
                 self.assertIn("Could not verify merge queue coverage", err.getvalue())
 
-    def test_failed_or_unfinished_queue_run_leaves_full_push(self):
-        for status, conclusion in (("completed", "failure"), ("completed", "cancelled"), ("in_progress", None)):
+    def test_unfinished_queue_run_reuses_only_its_finished_jobs(self):
+        both = ((LIST, "workflow_runs"), (JOBS, "jobs"))
+        for status in ("in_progress", "queued", "waiting"):
+            run = dict(RUN, status=status, conclusion=None)
+            with self.subTest(status=status):
+                self.verify((41, ["pair", "single"]), runs=[run], calls=both)
+                jobs = successful_jobs()
+                # One shard still runs, so the push must run the whole job.
+                jobs[2].update(status="in_progress", conclusion=None)
+                self.verify((41, ["single"]), runs=[run], jobs=jobs, calls=both)
+                jobs[2].update(status="completed", conclusion="failure")
+                self.verify((41, ["single"]), runs=[run], jobs=jobs, calls=both)
+
+    def test_queue_run_that_ended_without_success_leaves_full_push(self):
+        for status, conclusion in (
+            ("completed", "failure"), ("completed", "cancelled"), ("completed", None), ("in_progress", "failure"),
+        ):
             with self.subTest(status=status, conclusion=conclusion):
                 self.verify((None, []), runs=[dict(RUN, status=status, conclusion=conclusion)],
                             calls=((LIST, "workflow_runs"),))
