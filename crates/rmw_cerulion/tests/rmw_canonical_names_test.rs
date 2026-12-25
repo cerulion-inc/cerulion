@@ -231,6 +231,33 @@ fn unique_suffix() -> u64 {
     nanos ^ UNIQUE.fetch_add(1, Ordering::Relaxed)
 }
 
+const CHILD_ENV: &str = "CERULION_CANONICAL_NAMES_CHILD";
+const CHILD_TOKEN_REL_PATH: &str = "config/child.token";
+
+fn child_nonce() -> u64 {
+    use std::collections::hash_map::RandomState;
+    use std::hash::{BuildHasher, Hasher};
+
+    let mut hasher = RandomState::new().build_hasher();
+    hasher.write_u32(std::process::id());
+    hasher.write_u64(unique_suffix());
+    hasher.finish()
+}
+
+fn is_spawned_child(test: &str, env_val: Option<&str>, cwd: &std::path::Path) -> bool {
+    let Some(token) = env_val else {
+        return false;
+    };
+    let expected_suffix = format!(":{test}");
+    if !token.ends_with(&expected_suffix) {
+        return false;
+    }
+    match std::fs::read_to_string(cwd.join(CHILD_TOKEN_REL_PATH)) {
+        Ok(file_token) => !file_token.is_empty() && file_token == token,
+        Err(_) => false,
+    }
+}
+
 /// Run `test` in a child process whose DEFAULT iceoryx2 root is private to it.
 /// Returns `true` in the parent, once the child passed, and `false` in the
 /// child, which goes on to run the body.
@@ -240,8 +267,9 @@ fn unique_suffix() -> u64 {
 /// mint the same topic names. A process per test also makes each body the first
 /// user of the rmw singleton, in whatever order libtest runs them.
 fn ran_in_own_process(test: &str) -> bool {
-    const CHILD: &str = "CERULION_CANONICAL_NAMES_CHILD";
-    if std::env::var_os(CHILD).is_some() {
+    let env_val = std::env::var(CHILD_ENV).ok();
+    let cwd = std::env::current_dir().expect("current_dir");
+    if is_spawned_child(test, env_val.as_deref(), &cwd) {
         return false;
     }
     let root = IsolatedRoot::mint("rmwcn");
@@ -255,10 +283,16 @@ fn ran_in_own_process(test: &str) -> bool {
         ),
     )
     .expect("write the iceoryx2 config");
+    let token = format!("{}:{:016x}:{test}", std::process::id(), child_nonce());
+    std::fs::write(
+        std::path::Path::new(&root.root).join(CHILD_TOKEN_REL_PATH),
+        &token,
+    )
+    .expect("write the child marker token");
     let output = std::process::Command::new(std::env::current_exe().expect("current_exe"))
         .args(["--exact", test, "--test-threads=1"])
         .current_dir(&root.root)
-        .env(CHILD, "1")
+        .env(CHILD_ENV, &token)
         .output()
         .expect("run the child test");
     // The child's rmw singleton outlives its last test, so its shared memory is
@@ -275,6 +309,25 @@ fn ran_in_own_process(test: &str) -> bool {
         String::from_utf8_lossy(&output.stderr)
     );
     true
+}
+
+#[test]
+fn stray_child_env_var_does_not_skip_isolation() {
+    let root = IsolatedRoot::mint("rmwcn_tok");
+    let root_path = std::path::Path::new(&root.root);
+    let config_dir = root_path.join("config");
+    std::fs::create_dir(&config_dir).expect("config directory");
+
+    let test = "a_relative_ros_name_is_refused_loudly_and_never_prefixed";
+    assert!(!is_spawned_child(test, None, root_path));
+    assert!(!is_spawned_child(test, Some("1"), root_path));
+
+    let token = format!("{}:{:016x}:{test}", std::process::id(), child_nonce());
+    std::fs::write(root_path.join(CHILD_TOKEN_REL_PATH), &token).expect("write token");
+
+    assert!(!is_spawned_child(test, Some("1"), root_path));
+    assert!(!is_spawned_child("other_test", Some(&token), root_path));
+    assert!(is_spawned_child(test, Some(&token), root_path));
 }
 
 unsafe fn setup_node(name: &str) -> (*mut ffi::rmw_node_t, Box<ffi::rmw_init_options_t>) {

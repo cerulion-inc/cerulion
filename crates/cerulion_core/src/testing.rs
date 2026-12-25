@@ -112,23 +112,41 @@ impl IsolatedRoot {
     /// is attributable to the test that made it.
     ///
     /// A process-wide counter keeps parallel tests apart: the macOS clock ticks
-    /// in microseconds, so two threads can read the same time. The counter is in
-    /// the prefix too, because shared memory names carry the prefix and not the
-    /// root. The seconds tell a leftover root from one under a recycled pid, and
-    /// stay short because a Unix socket path has about 100 bytes to spend.
+    /// in microseconds, so two threads can read the same time. A 40-bit nonce
+    /// mixed from OS-seeded randomness and subsecond time keeps both the root
+    /// directory and the shared-memory prefix unique across process restarts
+    /// even when a pid is reused in the same second, while keeping paths compact
+    /// for Unix socket and iceoryx2 name limits.
     pub fn mint(tag: &str) -> Self {
         static MINTED: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
         let n = MINTED.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
-        let secs = std::time::SystemTime::now()
-            .duration_since(std::time::SystemTime::UNIX_EPOCH)
-            .expect("system clock before the epoch")
-            .as_secs();
         let pid = std::process::id();
-        let dir = std::path::PathBuf::from(format!("/tmp/iceoryx2/{tag}_{pid}_{secs}_{n}"));
+        let nonce = Self::mint_nonce(pid, n);
+        let (dir, prefix) = Self::mint_parts(tag, pid, n, nonce);
         std::fs::create_dir_all(&dir).expect("create the isolated iceoryx2 root");
         let root = format!("{}/", dir.display());
-        let prefix = format!("{tag}{pid}_{n}_");
         Self { dir, root, prefix }
+    }
+
+    fn mint_nonce(pid: u32, n: u64) -> u64 {
+        use std::collections::hash_map::RandomState;
+        use std::hash::{BuildHasher, Hasher};
+
+        let nanos = std::time::SystemTime::now()
+            .duration_since(std::time::SystemTime::UNIX_EPOCH)
+            .expect("system clock before the epoch")
+            .as_nanos();
+        let mut hasher = RandomState::new().build_hasher();
+        hasher.write_u32(pid);
+        hasher.write_u64(n);
+        hasher.write_u128(nanos);
+        hasher.finish() & 0xff_ffff_ffff
+    }
+
+    fn mint_parts(tag: &str, pid: u32, n: u64, nonce: u64) -> (std::path::PathBuf, String) {
+        let dir = std::path::PathBuf::from(format!("/tmp/iceoryx2/{tag}_{pid}_{nonce:010x}_{n}"));
+        let prefix = format!("{tag}{pid}_{nonce:010x}_{n}_");
+        (dir, prefix)
     }
 
     /// The iceoryx2 `Config` for this root, for either process.
@@ -2087,6 +2105,33 @@ mod robust_ratio_tests {
         let prefixes: std::collections::BTreeSet<_> = roots.iter().map(|r| &r.prefix).collect();
         assert_eq!(dirs.len(), 400, "every root has its own directory");
         assert_eq!(prefixes.len(), 400, "every root has its own prefix");
+        for root in &roots {
+            let _ = root.config();
+        }
+    }
+
+    #[test]
+    fn roots_minted_with_reused_pid_in_same_second_never_collide() {
+        const RESTARTS: usize = 32;
+        let reused_pid = std::process::id();
+        let mut dirs = std::collections::BTreeSet::new();
+        let mut prefixes = std::collections::BTreeSet::new();
+        for _ in 0..RESTARTS {
+            // Simulate a fresh process reusing the same PID in the same second,
+            // where the per-process atomic counter starts again at 0.
+            let nonce = IsolatedRoot::mint_nonce(reused_pid, 0);
+            let (dir, prefix) = IsolatedRoot::mint_parts("resim_wrong_pfx", reused_pid, 0, nonce);
+            let root = format!("{}/", dir.display());
+            let _ = iceoryx2::config::Config::default().pipe_root(&root, &prefix);
+            dirs.insert(root);
+            prefixes.insert(prefix);
+        }
+        assert_eq!(dirs.len(), RESTARTS, "every restart has its own directory");
+        assert_eq!(
+            prefixes.len(),
+            RESTARTS,
+            "every restart has its own shared-memory prefix"
+        );
     }
 
     // ─── L23: fixture-cdylib resolution ────────────────────────────────
