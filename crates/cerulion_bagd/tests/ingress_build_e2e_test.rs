@@ -87,8 +87,13 @@ const OVER_SETTLE_GAP: Duration = Duration::from_millis(2500);
 /// headroom over [`OVER_SETTLE_GAP`], which one stalled runner can use up: the hold
 /// then lets go before route 2 is minted and the arm reports a defect that is not
 /// there. 6 s leaves 3.5 s, and costs the arm one second, because the arm ends by
-/// waiting this window out.
+/// waiting this window out. That the recorder uses the window it is given is pinned by
+/// the settled-plane arm and the disabled-hold control, which fail if it does not.
 const COLD_BOOT_STALL_WINDOW: Duration = Duration::from_secs(6);
+const _: () = assert!(
+    COLD_BOOT_STALL_WINDOW.as_millis() >= OVER_SETTLE_GAP.as_millis() + 3_000,
+    "the cold-boot arm needs 3 s of headroom over its gap"
+);
 
 /// The stall window the SHUTDOWN arm runs with. Deliberately far larger than
 /// that arm's own runtime, so "the recorder exited before this elapsed" is an
@@ -772,7 +777,6 @@ fn cold_boot_attempt(attempt: usize) -> bool {
     // ever exist on this topic is the one published once the tap is attached
     // (see `mint_route_silent` for the race a mint-time frame would leave open).
     let second = format!("{base}/r2");
-    let minted = std::time::Instant::now();
     keep_alive.push(mint_route_silent(&mgr, &second));
 
     assert!(
@@ -796,14 +800,6 @@ fn cold_boot_attempt(attempt: usize) -> bool {
     assert!(
         wait_for_file(&out, COLD_BOOT_STALL_WINDOW + BAG_FILE_DEADLINE),
         "the hold must release on its own once the build stalls"
-    );
-    // The window starts when the recorder hears of route 2, which is after `minted`. A
-    // stalled runner only adds to this.
-    let held = minted.elapsed();
-    assert!(
-        held >= COLD_BOOT_STALL_WINDOW,
-        "the hold let go after {held:?}, so it did not use this arm's window of \
-         {COLD_BOOT_STALL_WINDOW:?}"
     );
     std::thread::sleep(MANY_RESCANS);
     let summary = finish(handle, &shutdown);
