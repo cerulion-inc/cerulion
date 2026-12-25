@@ -1201,25 +1201,31 @@ fn hostile_frames_are_skipped_and_the_frames_after_them_still_count() {
         .open()
         .expect("the writer created the doorbell");
     let rings = doorbell.listener_builder().create().expect("raw listener");
+
+    // Keep the raw publisher listed until the gather finishes.
     let got = std::thread::scope(|scope| {
-        let raw = &raw;
-        let sender = scope.spawn(move || {
+        let sender = scope.spawn(|| {
             assert!(
-                rings
-                    .timed_wait(|_| {}, SETTLE_WINDOW)
-                    .expect("read the doorbell")
-                    > 0,
-                "the gather rang after creating its subscriber"
+                rings.timed_wait(|_| {}, SETTLE_WINDOW).expect("doorbell") > 0,
+                "the gather did not ring after opening its subscriber"
             );
-            for frame in hostile.iter().chain(valid.iter()) {
+            assert_eq!(
+                raw.number_of_connected_subscribers().expect("connections"),
+                1,
+                "the raw publisher must be connected to the gather subscriber"
+            );
+            for (index, frame) in hostile.iter().chain(&valid).enumerate() {
                 let sample = raw.loan_slice_uninit(frame.len()).expect("loan");
-                let readers = sample.write_from_slice(frame).send().expect("send");
-                assert_eq!(readers, 1, "every frame reached the gather");
+                assert_eq!(
+                    sample.write_from_slice(frame).send().expect("send"),
+                    1,
+                    "raw frame {index} must reach the gather subscriber"
+                );
             }
         });
-        let result = reader.gather_rmw_graph(None, RmwGraphGatherWindow::fixed(SETTLE_WINDOW));
+        let got = reader.gather_rmw_graph(None, RmwGraphGatherWindow::fixed(SETTLE_WINDOW));
         sender.join().expect("sender thread");
-        result
+        got
     });
 
     assert_eq!(
