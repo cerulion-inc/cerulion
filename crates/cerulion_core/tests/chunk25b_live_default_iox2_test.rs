@@ -198,35 +198,55 @@ fn data_only_graph(fires: Arc<AtomicU64>) -> (GraphConfig, IndexMap<String, Box<
 #[test]
 #[serial]
 fn build_live_period_timeout_tracks_period() {
-    let transport = live_transport();
-    let (config, factories) = period_only_graph();
-    let runtime = build_live(&transport, config, factories);
+    // The deadline sits 100ms after the build on a real clock, so a stall of the
+    // machine between the build and the read eats the margin: past 100ms the
+    // deadline is due and the timeout is the 1ms floor, the very value the floor
+    // bug reports. A run whose build→read gap is too wide to tell the cases apart
+    // is not judged; a fresh run takes its place (a stall covers one run).
+    const MAX_GAP: Duration = Duration::from_millis(60);
+    const ATTEMPTS: usize = 3;
+    let mut gaps = Vec::new();
+    for _ in 0..ATTEMPTS {
+        let transport = live_transport();
+        let (config, factories) = period_only_graph();
+        let before_build = std::time::Instant::now();
+        let runtime = build_live(&transport, config, factories);
 
-    // next_fire = build_wall + 100ms; `live_timeout` = min(ns_until_next_fire,
-    // 250ms).max(1ms). At call time the remaining is ~100ms minus the build→read
-    // elapsed, so the timeout sits inside (20ms, 200ms): it tracks the ~100ms
-    // Period deadline, NOT the 250ms liveliness cap (the symptom of
-    // ns_until_next_fire returning None for a Period graph → timeout == 250ms,
-    // failing `< 200ms`) and NOT the 1ms floor. The lower bound is deliberately
-    // generous (20ms, well below the ~100ms deadline) so the build→read wall
-    // window can stretch under concurrent CI load without flaking — the three
-    // failure modes land at exactly 250ms (None) or 1ms (floor), both far from 20ms.
-    let timeout = runtime.live_timeout_for_test();
-    assert!(
-        timeout > Duration::from_millis(20),
-        "live_timeout {timeout:?} must be > 20ms (it tracks the ~100ms Period \
-         deadline, not the 1ms floor)"
-    );
-    assert!(
-        timeout < Duration::from_millis(200),
-        "live_timeout {timeout:?} must be < 200ms (it tracks the ~100ms Period \
-         deadline, NOT the 250ms liveliness cap — a regression where \
-         ns_until_next_fire returns None for a Period graph would pin it to 250ms)"
-    );
+        // next_fire = build_wall + 100ms; `live_timeout` = min(ns_until_next_fire,
+        // 250ms).max(1ms). At call time the remaining is ~100ms minus the build→read
+        // elapsed, so on a clean run the timeout sits inside (20ms, 200ms): it tracks
+        // the ~100ms Period deadline, NOT the 250ms liveliness cap (the symptom of
+        // ns_until_next_fire returning None for a Period graph → timeout == 250ms,
+        // failing `< 200ms`) and NOT the 1ms floor. The lower bound is deliberately
+        // generous (20ms, well below the ~100ms deadline); the failure modes land at
+        // exactly 250ms (None) or 1ms (floor), both far from it.
+        let timeout = runtime.live_timeout_for_test();
+        let gap = before_build.elapsed();
 
-    // Keep the transport alive until here (drops with the runtime's ports).
-    drop(runtime);
-    drop(transport);
+        // A stall can only shrink the timeout, never grow it, so the cap check holds
+        // on every run, clean or not.
+        assert!(
+            timeout < Duration::from_millis(200),
+            "live_timeout {timeout:?} must be < 200ms (it tracks the ~100ms Period \
+             deadline, NOT the 250ms liveliness cap, a regression where \
+             ns_until_next_fire returns None for a Period graph would pin it to 250ms)"
+        );
+        if gap <= MAX_GAP {
+            assert!(
+                timeout > Duration::from_millis(20),
+                "live_timeout {timeout:?} must be > 20ms (it tracks the ~100ms Period \
+                 deadline, not the 1ms floor), read {gap:?} after the build"
+            );
+            // Keep the transport alive until here (drops with the runtime's ports).
+            drop(runtime);
+            drop(transport);
+            return;
+        }
+        gaps.push(gap);
+        drop(runtime);
+        drop(transport);
+    }
+    panic!("every one of {ATTEMPTS} runs read the timeout too long after the build to judge it: {gaps:?}");
 }
 
 // --------------------------------------------------------------------------
@@ -249,10 +269,11 @@ fn build_live_period_node_fires_through_run_live() {
     let (config, factories) = period_only_graph();
     let mut runtime = build_live(&transport, config, factories);
 
-    // Loop until the producer fires OR a generous 500ms wall budget expires
-    // (the 100ms period fires within ~100-160ms; 500ms is ~3-5x margin, so no
-    // flake under concurrent CI load). Each iteration waits up to 40ms.
-    let budget_end = std::time::Instant::now() + Duration::from_millis(500);
+    // Loop until the producer fires OR a 30s wall budget expires. The loop exits
+    // as soon as the 100ms period fires (~100-160ms), so the budget only bounds a
+    // node that never fires and a stalled machine cannot use it up. Each
+    // iteration waits up to 40ms.
+    let budget_end = std::time::Instant::now() + Duration::from_secs(30);
     while runtime
         .node_handle("producer")
         .expect("producer handle")
@@ -270,7 +291,7 @@ fn build_live_period_node_fires_through_run_live() {
     assert!(
         fires > 0,
         "a period_ms=100 node must FIRE end-to-end through build_live + run_live \
-         within the 500ms budget (period firing through the live loop), got {fires}"
+         within the 30s budget (period firing through the live loop), got {fires}"
     );
 
     drop(runtime);

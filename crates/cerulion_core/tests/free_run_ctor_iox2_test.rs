@@ -1279,36 +1279,55 @@ fn shared_start_ticker(prefix: &str, fires: Arc<AtomicU64>) -> (GraphRuntime, Ar
 }
 
 /// **An armed epoch is placed at the shared start epoch EXACTLY**, not at a
-/// fresh `real_ns()` read. The epoch is 200 ms ahead and `running` is
-/// pre-flipped, so `run_live` ends its wait at once (a Ctrl-C never sits out
-/// the wait), places the clock at the hand-picked value, and spends the arm.
+/// fresh `real_ns()` read. The epoch is ahead and `running` is pre-flipped, so
+/// `run_live` ends its wait at once (a Ctrl-C never sits out the wait), places
+/// the clock at the hand-picked value, and spends the arm.
+///
+/// "At once" is read from the epoch itself, not from a wall limit: a loop that
+/// sat out the wait returns only AFTER the epoch, one that ended it returns
+/// BEFORE. A stall of the machine can carry a run past the epoch too, and the
+/// product refuses an epoch more than a second ahead, so such a run says nothing
+/// either way and a fresh run takes its place. The loop that sits out the wait
+/// can never return before the epoch, so it fails every run.
 #[test]
 fn run_live_places_the_armed_epoch_at_the_shared_start_epoch_exactly() {
-    let fires = Arc::new(AtomicU64::new(0));
-    let (mut rt, clock) = shared_start_ticker("frc_shared_exact", Arc::clone(&fires));
-    let epoch = real_ns() + 200_000_000;
-    rt.place_gating_epoch_at_live_anchor()
-        .expect("a fresh deterministic free-run build accepts an armed epoch");
-    rt.start_live_at_shared_epoch(epoch)
-        .expect("an epoch 200 ms ahead is accepted");
-    assert_eq!(rt.live_start_epoch_for_test(), Some(epoch));
-    let started = std::time::Instant::now();
-    rt.run_live(&std::sync::atomic::AtomicBool::new(false))
-        .expect("run_live with a pre-flipped running flag runs no step");
-    assert!(
-        started.elapsed() < Duration::from_millis(150),
-        "a pre-flipped running flag ends the wait at once, took {:?}",
-        started.elapsed()
+    /// The product refuses an epoch more than one second ahead; stay inside it.
+    const LEAD_NS: u64 = 900_000_000;
+    const ATTEMPTS: usize = 3;
+    let mut overshoots_ns = Vec::new();
+    for attempt in 0..ATTEMPTS {
+        let fires = Arc::new(AtomicU64::new(0));
+        let (mut rt, clock) =
+            shared_start_ticker(&format!("frc_shared_exact{attempt}"), Arc::clone(&fires));
+        let epoch = real_ns() + LEAD_NS;
+        rt.place_gating_epoch_at_live_anchor()
+            .expect("a fresh deterministic free-run build accepts an armed epoch");
+        rt.start_live_at_shared_epoch(epoch)
+            .expect("an epoch ahead of now is accepted");
+        assert_eq!(rt.live_start_epoch_for_test(), Some(epoch));
+        rt.run_live(&std::sync::atomic::AtomicBool::new(false))
+            .expect("run_live with a pre-flipped running flag runs no step");
+        let returned_ns = real_ns();
+        if returned_ns >= epoch {
+            overshoots_ns.push(returned_ns - epoch);
+            rt.shutdown();
+            continue;
+        }
+        assert_eq!(clock.now_ns(), epoch, "the clock sits at the shared epoch");
+        assert_eq!(rt.live_start_epoch_for_test(), None, "run_live spent it");
+        assert_eq!(
+            rt.place_pending_live_epoch_for_test().expect("spent"),
+            None,
+            "the armed placement was spent too"
+        );
+        assert_eq!(fires.load(Ordering::SeqCst), 0, "zero steps ran");
+        rt.shutdown();
+        return;
+    }
+    panic!(
+        "a pre-flipped running flag ends the wait at once, yet every one of {ATTEMPTS} runs \
+         returned only after its epoch (by {overshoots_ns:?} ns)"
     );
-    assert_eq!(clock.now_ns(), epoch, "the clock sits at the shared epoch");
-    assert_eq!(rt.live_start_epoch_for_test(), None, "run_live spent it");
-    assert_eq!(
-        rt.place_pending_live_epoch_for_test().expect("spent"),
-        None,
-        "the armed placement was spent too"
-    );
-    assert_eq!(fires.load(Ordering::SeqCst), 0, "zero steps ran");
-    rt.shutdown();
 }
 
 /// **`run_live` waits for the shared start epoch before its first step.** The

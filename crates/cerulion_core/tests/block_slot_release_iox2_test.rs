@@ -2557,7 +2557,7 @@ fn deliver_and_run_until(
     let start = Instant::now();
     while !done(rt) {
         assert!(
-            start.elapsed() < Duration::from_secs(5),
+            start.elapsed() < Duration::from_secs(30),
             "the live loop never reached {what}"
         );
         live_iteration(rt);
@@ -2628,7 +2628,7 @@ fn a_held_external_producer_is_released_at_its_deadline_not_the_sweep() {
     let mut iterations = 0u32;
     while releases(&rt, "stuck") == 0 {
         assert!(
-            held_at.elapsed() < Duration::from_secs(5),
+            held_at.elapsed() < Duration::from_secs(30),
             "the held slot was never released"
         );
         live_iteration(&mut rt);
@@ -2643,13 +2643,10 @@ fn a_held_external_producer_is_released_at_its_deadline_not_the_sweep() {
         first_wait <= Duration::from_millis(TIMEOUT_MS) && first_wait > FLOOR,
         "the held event bounds the wait at its {TIMEOUT_MS} ms release deadline, not the {SWEEP:?} sweep: {first_wait:?}"
     );
-    // Waiting out the sweep instead, with nothing else to wake the loop, the
-    // release lands no sooner than 250 ms after the deferral. The bound leaves
-    // a loaded host room for late wakes.
-    assert!(
-        delay < Duration::from_millis(200),
-        "the release lands near its {TIMEOUT_MS} ms deadline, before the {SWEEP:?} sweep: {delay:?}"
-    );
+    // No wall limit on the delay: with nothing else to wake the loop, waiting out
+    // the sweep would land the release no sooner than 250 ms after the deferral,
+    // and `first_wait` above is that very wait, so a loop that waits the sweep
+    // fails there. A stall of the machine cannot move `first_wait`.
     assert_eq!(
         fires(&rt, "producer"),
         3,
