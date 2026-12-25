@@ -468,17 +468,7 @@ fn r10_login_unsupported_registration_finishes_replaced_rotation_left_by_crash()
         Some(0),
         "login against a service without device registration must succeed; stderr:\n{stderr}"
     );
-    let journal = paths.identity_dir.join("device.key.rotation");
-    let publishing = paths.identity_dir.join("device.key.rotation.publishing");
-    let blocked = journal.exists()
-        && std::fs::read(&journal).unwrap().trim_ascii() == b"replaced"
-        && !publishing.exists();
-    assert!(
-        !blocked,
-        "successful login left a replaced rotation that pairing refuses; journal exists: {}, backup exists: {}",
-        journal.exists(),
-        paths.identity_dir.join("device.key.bak").exists()
-    );
+    r12_assert_rotation_finalized(&paths, &stderr);
 }
 
 fn r11_spawn_mock(
@@ -684,14 +674,38 @@ fn r11_login_revoked_peer_rotation_unsupported_retry_settles_pending_rotation() 
     let output = run_login_process(home.path(), cwd.path(), &base, None);
     shutdown_mock(&base, handle);
     let stderr = String::from_utf8_lossy(&output.stderr);
-    let journal = paths.identity_dir.join("device.key.rotation");
-    let publishing = paths.identity_dir.join("device.key.rotation.publishing");
-    let blocked = journal.exists()
-        && std::fs::read(&journal).unwrap().trim_ascii() == b"replaced"
-        && !publishing.exists();
+    assert_eq!(
+        output.status.code(),
+        Some(0),
+        "login must succeed; stderr:\n{stderr}"
+    );
+    r12_assert_rotation_finalized(&paths, &stderr);
+}
+
+/// A finished replaced rotation leaves no journal, backup or publishing marker,
+/// keeps the new key on both names, and clears the team credentials tied to
+/// the old key.
+fn r12_assert_rotation_finalized(paths: &SeededPaths, stderr: &str) {
+    for name in [
+        "device.key.rotation",
+        "device.key.bak",
+        "device.key.rotation.publishing",
+    ] {
+        assert!(
+            !paths.identity_dir.join(name).exists(),
+            "{name} must be gone after the rotation is finished; stderr:\n{stderr}"
+        );
+    }
+    let canonical = std::fs::read(&paths.device_key).unwrap();
+    assert_eq!(
+        canonical, [0x43u8; 32],
+        "the replaced key must stay in place"
+    );
+    assert_eq!(std::fs::read(&paths.legacy_desk_key).unwrap(), canonical);
+    assert!(!paths.leaf.exists(), "team leaf must be cleared");
+    assert!(!paths.bundle.exists(), "team bundle must be cleared");
     assert!(
-        !blocked,
-        "login (exit {:?}) left a replaced rotation that pairing refuses; stderr:\n{stderr}",
-        output.status.code()
+        !paths.high_water.exists(),
+        "team high_water must be cleared"
     );
 }

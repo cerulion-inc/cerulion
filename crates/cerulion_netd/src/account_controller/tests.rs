@@ -971,7 +971,7 @@ fn r8_manual_mode_sync_does_not_block_on_a_fifo_rotation_journal() {
     let _env = crate::test_env::env_lock();
     let (tx, rx) = std::sync::mpsc::channel();
     let home_path = home.path().to_path_buf();
-    std::thread::spawn(move || {
+    let worker = std::thread::spawn(move || {
         let previous = std::env::var_os("CERULION_HOME");
         std::env::set_var("CERULION_HOME", &home_path);
         let mut state = controller.state().unwrap();
@@ -982,9 +982,16 @@ fn r8_manual_mode_sync_does_not_block_on_a_fifo_rotation_journal() {
         }
         let _ = tx.send(result);
     });
-    let result = rx
-        .recv_timeout(std::time::Duration::from_secs(10))
-        .expect("manual-mode sync blocked on a FIFO rotation journal");
+    let result = rx.recv_timeout(std::time::Duration::from_secs(10)).ok();
+    if result.is_none() {
+        // Unblock a sync stuck opening or reading the FIFO, then join.
+        let _ = std::fs::OpenOptions::new()
+            .read(true)
+            .write(true)
+            .open(&fifo);
+    }
+    worker.join().expect("sync worker panicked");
+    let result = result.expect("manual-mode sync blocked on a FIFO rotation journal");
     assert!(
         result.is_err(),
         "an unreadable rotation journal must be reported, got {result:?}"

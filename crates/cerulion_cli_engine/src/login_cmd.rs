@@ -2520,7 +2520,16 @@ fn finish_pending_replaced_rotation(
             state_path.display()
         ))
     })?;
-    if matches!(phase.as_deref().map(str::trim), None | Some("prepared")) {
+    let phase = phase.as_deref().map(str::trim);
+    if let Some(other) = phase {
+        if !matches!(other, "prepared" | "replaced" | "registered") {
+            return Err(CliError::Login(format!(
+                "reading machine key rotation state ({}): unrecognized rotation phase '{other}'; the rotation journal and backup were kept",
+                state_path.display()
+            )));
+        }
+    }
+    if matches!(phase, None | Some("prepared")) {
         if has_backup {
             let old_key = read_bounded_key_file(&backup_path, "reading machine key backup")?;
             write_private_atomic(
@@ -5807,6 +5816,33 @@ mod tests {
         assert!(!rotation_state_path(&layout).exists());
     }
 
+    #[test]
+    fn r12_finish_rejects_unknown_rotation_phase_and_keeps_files() {
+        let dir = tempfile::tempdir().unwrap();
+        let (layout, old_seed, _old_fp, _team) = seed_home_with_key_and_team(dir.path());
+        let new_seed = [0x43u8; 32];
+        write_private_atomic(&layout.device_key_path(), &new_seed, "test key").unwrap();
+        write_private_atomic(&layout.legacy_desk_key_path(), &new_seed, "test key").unwrap();
+        write_private_atomic(&rotation_backup_path(&layout), &old_seed, "test backup").unwrap();
+        for phase in [&b""[..], &b"bogus\n"[..]] {
+            std::fs::write(rotation_state_path(&layout), phase).unwrap();
+            let err = finish_pending_replaced_rotation(&layout)
+                .expect_err("an unknown rotation phase must be rejected");
+            assert!(
+                err.to_string().contains("unrecognized rotation phase"),
+                "unexpected error: {err}"
+            );
+            assert!(
+                rotation_state_path(&layout).exists(),
+                "journal must be kept"
+            );
+            assert!(
+                rotation_backup_path(&layout).exists(),
+                "backup must be kept"
+            );
+        }
+    }
+
     fn rotation_a_commit_by_peer(layout: &cerulion_pairing::identity::IdentityLayout) {
         for p in [rotation_backup_path(layout), rotation_state_path(layout)] {
             let _ = std::fs::remove_file(p);
@@ -5816,13 +5852,25 @@ mod tests {
     #[cfg(unix)]
     #[test]
     fn r5_robot_guard_rejects_fifo_robot_key_files_without_blocking() {
-        fn within<T: Send + 'static>(f: impl FnOnce() -> T + Send + 'static) -> T {
+        // Runs `f` on a helper thread, which a blocking FIFO read needs, and
+        // always joins it before returning. If `f` has not finished within
+        // 10 s, the FIFO is opened read-write so a blocked open or read
+        // returns, the worker is joined, and the test fails.
+        fn within<T: Send + 'static>(fifo: &Path, f: impl FnOnce() -> T + Send + 'static) -> T {
             let (tx, rx) = std::sync::mpsc::channel();
-            std::thread::spawn(move || {
+            let worker = std::thread::spawn(move || {
                 let _ = tx.send(f());
             });
-            rx.recv_timeout(std::time::Duration::from_secs(10))
-                .expect("robot guard did not return within 10 s: it blocked on a robot key file")
+            let outcome = rx.recv_timeout(std::time::Duration::from_secs(10));
+            if outcome.is_err() {
+                let c = std::ffi::CString::new(fifo.to_str().unwrap()).unwrap();
+                let fd = unsafe { libc::open(c.as_ptr(), libc::O_RDWR | libc::O_NONBLOCK) };
+                if fd >= 0 {
+                    unsafe { libc::close(fd) };
+                }
+            }
+            worker.join().expect("robot guard worker panicked");
+            outcome.expect("robot guard did not return within 10 s: it blocked on a robot key file")
         }
         fn mkfifo(path: &Path) {
             let c = std::ffi::CString::new(path.to_str().unwrap()).unwrap();
@@ -5838,9 +5886,9 @@ mod tests {
         mkfifo(&remoted.join("device_key"));
         let root = state_root.path().to_path_buf();
         let layout2 = layout.clone();
-        let err = within(move || {
-            let _g = env_lock();
-            let _root = EnvGuard::set("CERULION_STATE_ROOT", root.to_str().unwrap());
+        let _g = env_lock();
+        let _root = EnvGuard::set("CERULION_STATE_ROOT", root.to_str().unwrap());
+        let err = within(&remoted.join("device_key"), move || {
             ensure_not_shared_with_robot(&layout2, &old_seed).map_err(|e| e.to_string())
         })
         .expect_err("a FIFO remoted/device_key must be refused");
@@ -5857,9 +5905,8 @@ mod tests {
         .unwrap();
         let root = state_root.path().to_path_buf();
         let layout3 = layout.clone();
-        let err = within(move || {
-            let _g = env_lock();
-            let _root = EnvGuard::set("CERULION_STATE_ROOT", root.to_str().unwrap());
+        let _root = EnvGuard::set("CERULION_STATE_ROOT", root.to_str().unwrap());
+        let err = within(&robot_key, move || {
             ensure_not_shared_with_robot(&layout3, &old_seed).map_err(|e| e.to_string())
         })
         .expect_err("a FIFO robot key named by robot-registration.json must be refused");
