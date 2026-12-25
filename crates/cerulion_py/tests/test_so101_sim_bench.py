@@ -642,9 +642,13 @@ def test_feetech_write_goal_positions_validates_all_ticks_before_wire_write() ->
         bus.disconnect()
 
 
+class _PartialWireWrite(Exception):
+    """Raised only when an invalid goal-position write still reached the wire."""
+
+
 @pytest.mark.xfail(
     strict=True,
-    raises=AssertionError,
+    raises=_PartialWireWrite,
     reason=(
         "FeetechSerialBus.write_goal_positions validates each (servo_id, tick) inside the "
         "serial write loop instead of checking every entry first, so an out-of-range tick "
@@ -660,7 +664,11 @@ def test_feetech_write_goal_positions_sends_no_partial_wire_write() -> None:
         with pytest.raises(ValueError, match="ticks_by_id"):
             bus.write_goal_positions({1: 2200, 2: 9999})
         # Expected: zero wire writes when any entry in ticks_by_id is invalid.
-        assert len(sim.transactions) == tx_before
+        if len(sim.transactions) != tx_before:
+            raise _PartialWireWrite(
+                f"partial wire write: {len(sim.transactions) - tx_before} transaction(s) "
+                "sent before the invalid tick was rejected"
+            )
         assert sim.servos[1].read_u16(REG_GOAL_POSITION) == ENCODER_MID_STEP
     finally:
         bus.disconnect()
