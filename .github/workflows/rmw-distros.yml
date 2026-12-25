@@ -92,10 +92,13 @@ jobs:
       CARGO_TERM_COLOR: never
     steps:
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+      # zstd is for actions/cache, which compresses with it where it is installed
+      # and only finds archives of the compression it would write. The hosted
+      # runner that saves the shared git dependency cache has it.
       - name: Install the bindgen toolchain
         run: |
           bash tools/ci/rmw-distros/apt_install.sh setup \
-            build-essential curl ca-certificates git clang libclang-dev pkg-config procps
+            build-essential curl ca-certificates git clang libclang-dev pkg-config procps zstd
       - name: Install Rust (stable, with rustfmt for the bindgen layout-test reader)
         uses: ./.github/actions/setup-rust
         with:

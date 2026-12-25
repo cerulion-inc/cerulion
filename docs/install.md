@@ -16,6 +16,11 @@ The [README](../README.md#install) has the commands for the install script, Home
 
    Set `CERULION_NO_MODIFY_PATH=1` (or pass `--no-modify-path`) to leave your startup files and `~/.local/bin` alone; the installer then prints the PATH line for you to add yourself.
 
+If you interrupt a download or Rust setup, the installer stops the running
+step before it exits. If you interrupt binary replacement, it stops the
+replacement before restoring the previous binaries. If a restore fails, the
+error names the directory holding the backups.
+
 <!-- humble-rmw-archive:start -->
 ## ROS 2 Humble rmw archive
 

@@ -20,3 +20,22 @@ runs:
         toolchain: ${{ steps.pin.outputs.toolchain }}
         components: ${{ inputs.components }}
         targets: ${{ inputs.targets }}
+    # Cargo's clones of its git dependencies, saved by the `git-deps` job of
+    # ci.yml. A job with them asks github.com for nothing before it builds; on
+    # a miss cargo clones, as it does with no cache.
+    - id: git-deps
+      shell: bash
+      run: |
+        if key=$(bash "$GITHUB_ACTION_PATH/../../../tools/scripts/git_dep_cache.sh" key); then
+          printf '%s\n' "$key" >> "$GITHUB_OUTPUT"
+        fi
+    - if: steps.git-deps.outputs.key != ''
+      uses: actions/cache/restore@55cc8345863c7cc4c66a329aec7e433d2d1c52a9 # v6.1.0
+      with:
+        path: ~/.cargo/git/db
+        key: ${{ steps.git-deps.outputs.key }}
+    # In a container job the clones land beside the workspace and not in cargo's
+    # home; the script's header says why.
+    - if: steps.git-deps.outputs.key != ''
+      shell: bash
+      run: bash "$GITHUB_ACTION_PATH/../../../tools/scripts/git_dep_cache.sh" place

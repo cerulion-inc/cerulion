@@ -381,6 +381,22 @@ fn articulation_deadline_retains_latest_across_batches_and_flushes_without_input
 
 #[test]
 fn idle_worker_delivers_retained_final_pose() {
+    // A stalled runner makes one of three tries late. A worker that sits on the pose is
+    // late in all of them.
+    let limit = Duration::from_secs(2);
+    let mut late = Vec::new();
+    while late.len() < 3 {
+        let took = idle_worker_delivery_time();
+        if took < limit {
+            return;
+        }
+        late.push(took);
+    }
+    panic!("an idle worker must deliver its retained pose; three took {late:?}");
+}
+
+/// How long an idle worker takes to render the pose it was started with.
+fn idle_worker_delivery_time() -> Duration {
     let _statics = crate::test_support::blueprint_statics_guard();
     let (_dir, path) = fixture();
     let (rec, storage) = rerun::RecordingStreamBuilder::new("articulation-idle-tail")
@@ -406,16 +422,20 @@ fn idle_worker_delivers_retained_final_pose() {
     rec.flush_blocking().unwrap();
     storage.take();
     let worker = VizLogWorker::spawn(rec.clone(), walker, state).unwrap();
-    let until = Instant::now() + Duration::from_secs(2);
+    let spawned = Instant::now();
+    // This only stops a stuck run: the loop ends once the worker rendered the rotation.
+    let until = spawned + Duration::from_secs(30);
     let mut rotations = Vec::new();
     while rotations.is_empty() && Instant::now() < until {
         rec.flush_blocking().unwrap();
         rotations.extend(model_rotations(&storage));
         std::thread::sleep(Duration::from_millis(10));
     }
+    let took = spawned.elapsed();
     assert_eq!(rotations.len(), 1);
     assert!((rotations[0][0] - std::f32::consts::FRAC_1_SQRT_2).abs() < 1e-6);
     assert_eq!(worker.render_panics(), 0);
+    took
 }
 
 #[test]

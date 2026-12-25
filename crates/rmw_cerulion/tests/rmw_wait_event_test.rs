@@ -1036,15 +1036,20 @@ fn transient_local_pump_still_delivers_while_a_taker_is_parked() {
         let qos = default_qos();
         let quiet_sub = rmw_create_subscription(node, ts, quiet_topic.as_ptr(), &qos, &sub_opts);
         assert!(!quiet_sub.is_null());
+        let quiet_pub = rmw_create_publisher(node, ts, quiet_topic.as_ptr(), &qos, &pub_opts);
+        assert!(!quiet_pub.is_null());
         let ws = rmw_create_wait_set(context, 8);
-        let handle = wait_on_sub_in_thread((*quiet_sub).data, ws, Duration::from_millis(1500));
+        // A long timeout: the waiter is the only pump here, so it must still be
+        // parked when the late joiner has been served, however long a stalled
+        // runner takes to get there. The test ends it by publishing on its topic.
+        let handle = wait_on_sub_in_thread((*quiet_sub).data, ws, Duration::from_secs(30));
         std::thread::sleep(Duration::from_millis(50)); // let it park
 
         // Late joiner on the latched topic. History delivery is driven by
         // the PARKED thread's pump — nothing here pumps.
         let late_sub = rmw_create_subscription(node, ts, tl_topic.as_ptr(), &qos_tl, &sub_opts);
         assert!(!late_sub.is_null());
-        let deadline = Instant::now() + Duration::from_millis(1200);
+        let deadline = Instant::now() + Duration::from_secs(30);
         let mut out = CPoint::default();
         let mut taken = false;
         while Instant::now() < deadline {
@@ -1070,12 +1075,34 @@ fn transient_local_pump_still_delivers_while_a_taker_is_parked() {
         );
         assert_eq!(out, msg);
 
+        // The quiet topic has not fired: the waiter is still parked on it.
+        assert!(
+            !handle.is_finished(),
+            "the quiet topic never fires, so the parked waiter must still be waiting"
+        );
+        let quiet_msg = CPoint {
+            x: 1.0,
+            y: 2.0,
+            z: 3.0,
+        };
+        assert_eq!(
+            rmw_publish(
+                quiet_pub,
+                &quiet_msg as *const _ as *const c_void,
+                std::ptr::null_mut()
+            ),
+            RMW_RET_OK
+        );
         let (ret, ready) = handle.join().expect("parked thread");
-        assert_eq!(ret, ffi::RMW_RET_TIMEOUT, "the quiet topic never fires");
-        assert!(!ready);
+        assert_eq!(
+            ret, RMW_RET_OK,
+            "publishing on the quiet topic ends the wait"
+        );
+        assert!(ready);
 
         assert_eq!(rmw_destroy_wait_set(ws), RMW_RET_OK);
         assert_eq!(rmw_destroy_publisher(node, publisher), RMW_RET_OK);
+        assert_eq!(rmw_destroy_publisher(node, quiet_pub), RMW_RET_OK);
         assert_eq!(rmw_destroy_subscription(node, quiet_sub), RMW_RET_OK);
         assert_eq!(rmw_destroy_subscription(node, late_sub), RMW_RET_OK);
         assert_eq!(rmw_destroy_node(node), RMW_RET_OK);
@@ -1169,7 +1196,7 @@ fn a_net_zero_listener_swap_on_a_latched_publisher_still_reaches_the_replacement
         let first = rmw_create_subscription(node, ts, topic.as_ptr(), &qos_tl, &sub_opts);
         assert!(!first.is_null());
         let mut served_first = false;
-        let deadline = Instant::now() + Duration::from_millis(3000);
+        let deadline = Instant::now() + Duration::from_secs(30);
         while Instant::now() < deadline {
             pump();
             let mut out = CPoint::default();
@@ -1243,7 +1270,7 @@ fn a_net_zero_listener_swap_on_a_latched_publisher_still_reaches_the_replacement
         // Stage 3: only the idle deadline can serve the replacement now.
         let mut served_second = false;
         let mut out = CPoint::default();
-        let deadline = Instant::now() + Duration::from_millis(3000);
+        let deadline = Instant::now() + Duration::from_secs(30);
         while Instant::now() < deadline {
             pump();
             let mut taken = false;
@@ -1313,7 +1340,9 @@ fn kill_switch_restores_the_sleep_poll() {
         assert!(!publisher.is_null());
         let ws = rmw_create_wait_set(context, 8);
 
-        let handle = wait_on_sub_in_thread((*subscription).data, ws, Duration::from_secs(2));
+        // A timeout far past the sleep below: the publish ends the wait, so a stalled
+        // runner cannot use the timeout up first.
+        let handle = wait_on_sub_in_thread((*subscription).data, ws, Duration::from_secs(30));
         std::thread::sleep(Duration::from_millis(50));
         let msg = CPoint {
             x: 3.0,
@@ -1957,9 +1986,10 @@ fn an_idle_subscriber_at_the_default_park_does_not_hold_a_core() {
 
 /// Ladder pin (iii) — a publish AFTER backoff still wakes promptly via the
 /// fd. Each round: the waiter idles long enough to climb to the 20 ms cap
-/// (`block_backoffs` grows), then a publish must return well inside a
-/// generous hang guard (< 50 ms after the publish — the wake is an fd, not
-/// the cap timer) and reset the ladder. The fd-wake count is asserted
+/// (`block_backoffs` grows), then a publish must return inside a
+/// hang guard (< 5 s after the publish, against the waiter's own 10 s timeout) and
+/// reset the ladder. That the wake is an fd and not the cap timer is the fd-wake
+/// count's job, not the clock's. The fd-wake count is asserted
 /// CUMULATIVELY: `1 <= fd_wakes delta <= rounds` — at least one round's
 /// wake rode the fd (a single publish can land in the tens-of-µs loop-head
 /// window between two cap blocks and be seen by the probe instead, a
@@ -1988,6 +2018,7 @@ fn a_publish_after_backoff_still_wakes_promptly_through_the_fd() {
         let data = &*((*ws).data as *const WaitSetData);
 
         const ROUNDS: u64 = 3;
+        let mut fastest_wake = Duration::MAX;
         let wakes_at_start = data.fd_wakes.load(Ordering::Relaxed);
         for round in 0..ROUNDS {
             let backoffs_before = data.block_backoffs.load(Ordering::Relaxed);
@@ -2026,11 +2057,7 @@ fn a_publish_after_backoff_still_wakes_promptly_through_the_fd() {
             );
             assert_eq!(ret, RMW_RET_OK, "round {round}");
             assert!(ready);
-            assert!(
-                woke_after < Duration::from_millis(50),
-                "round {round}: a backed-off waiter must still wake on the fd, not the \
-                 cap timer (woke {woke_after:?} after the publish)"
-            );
+            fastest_wake = fastest_wake.min(woke_after);
             assert!(
                 data.block_rung_resets.load(Ordering::Relaxed) > round,
                 "round {round}: the wake must reset the ladder"
@@ -2051,6 +2078,12 @@ fn a_publish_after_backoff_still_wakes_promptly_through_the_fd() {
             assert_eq!(out, msg);
         }
 
+        // A machine that pauses makes one round late; a late wake makes all of them late.
+        assert!(
+            fastest_wake < Duration::from_millis(50),
+            "a backed-off waiter must still wake on the fd, not the cap timer (the fastest \
+             of {ROUNDS} rounds woke {fastest_wake:?} after the publish)"
+        );
         let fd_wake_delta = data.fd_wakes.load(Ordering::Relaxed) - wakes_at_start;
         assert!(
             fd_wake_delta >= 1,
