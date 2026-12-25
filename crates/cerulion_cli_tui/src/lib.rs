@@ -17,18 +17,46 @@ pub mod event;
 pub mod terminal;
 pub mod ui;
 
+use std::sync::atomic::{AtomicBool, Ordering};
+use std::sync::OnceLock;
 use std::time::Duration;
 
 use app::{App, EchoEntry};
 use event::EventResult;
 
+static STOP_REQUESTED: AtomicBool = AtomicBool::new(false);
+static SIGNAL_HANDLER: OnceLock<Result<(), String>> = OnceLock::new();
+
+fn install_signal_handler() -> std::io::Result<()> {
+    STOP_REQUESTED.store(false, Ordering::SeqCst);
+    let res = SIGNAL_HANDLER.get_or_init(|| {
+        match ctrlc::set_handler(|| {
+            STOP_REQUESTED.store(true, Ordering::SeqCst);
+        }) {
+            Ok(()) | Err(ctrlc::Error::MultipleHandlers) => Ok(()),
+            Err(e) => Err(e.to_string()),
+        }
+    });
+    match res {
+        Ok(()) => Ok(()),
+        Err(msg) => Err(std::io::Error::other(msg.clone())),
+    }
+}
+
 /// Run the TUI dashboard main loop.
 ///
 /// Discovers the workspace (if any) to populate node/topic data, then enters
-/// the render-poll-update loop until the user presses `q` or Ctrl+C.
+/// the render-poll-update loop until the user presses `q` or Ctrl+C, or the
+/// process receives SIGINT/SIGTERM.
 ///
-/// Terminal is always restored on exit, even if the main loop panics.
+/// Terminal is always restored on exit, including on external SIGINT/SIGTERM
+/// and if the main loop panics.
 pub fn run() -> std::io::Result<()> {
+    install_signal_handler()?;
+    if STOP_REQUESTED.load(Ordering::Relaxed) {
+        return Ok(());
+    }
+
     let mut terminal = terminal::init()?;
     let mut app = App::new();
 
@@ -42,7 +70,8 @@ pub fn run() -> std::io::Result<()> {
         let _ = crossterm::execute!(
             std::io::stdout(),
             crossterm::terminal::LeaveAlternateScreen,
-            crossterm::event::DisableMouseCapture
+            crossterm::event::DisableMouseCapture,
+            crossterm::cursor::Show
         );
         original_hook(info);
     }));
@@ -65,14 +94,27 @@ fn main_loop(terminal: &mut terminal::Tui, app: &mut App) -> std::io::Result<()>
     // messages between renders.
     let mut echo_state: Option<EchoSubscription> = None;
 
-    while app.running {
-        terminal.draw(|f| ui::draw(f, app))?;
+    while app.running && !STOP_REQUESTED.load(Ordering::Relaxed) {
+        match terminal.draw(|f| ui::draw(f, app)) {
+            Ok(_) => {}
+            Err(e) if e.kind() == std::io::ErrorKind::Interrupted => continue,
+            Err(e) => return Err(e),
+        }
 
-        // Poll for keyboard events (50ms — responsive but not busy)
-        if let Some(key) = event::poll_event(Duration::from_millis(50))? {
-            if let EventResult::Quit = event::handle_key(app, key) {
-                app.running = false;
+        // Poll for keyboard events (50ms; responsive to keypresses and signals)
+        match event::poll_event(Duration::from_millis(50)) {
+            Ok(Some(key)) => {
+                if let EventResult::Quit = event::handle_key(app, key) {
+                    app.running = false;
+                }
             }
+            Ok(None) => {}
+            Err(e) if e.kind() == std::io::ErrorKind::Interrupted => continue,
+            Err(e) => return Err(e),
+        }
+
+        if STOP_REQUESTED.load(Ordering::Relaxed) {
+            break;
         }
 
         // Refresh data every 2 seconds

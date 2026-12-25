@@ -1399,6 +1399,7 @@ dependencies = [
  "cerulion_cli_engine",
  "cerulion_core",
  "crossterm 0.28.1",
+ "ctrlc",
  "ratatui",
 ]
 
