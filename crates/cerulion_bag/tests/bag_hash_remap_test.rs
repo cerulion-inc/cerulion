@@ -841,6 +841,9 @@ fn a_32_byte_header_kept_hash_channel_counts_a_stray_frame_during_its_upgrade() 
     assert_eq!(r.hash_remap_miss_count(), 2, "stream counts it again");
 }
 
+static ORDERED_LOGS: std::sync::Mutex<Option<Vec<(std::thread::ThreadId, String)>>> =
+    std::sync::Mutex::new(None);
+
 thread_local! {
     static CAPTURED_LOGS: std::cell::RefCell<Option<Vec<String>>> =
         const { std::cell::RefCell::new(None) };
@@ -862,11 +865,17 @@ impl tracing::Subscriber for ThreadLocalSink {
     fn record(&self, _: &tracing::Id, _: &tracing::span::Record<'_>) {}
     fn record_follows_from(&self, _: &tracing::Id, _: &tracing::Id) {}
     fn event(&self, event: &tracing::Event<'_>) {
+        let thread_local = CAPTURED_LOGS.with(|slot| slot.borrow().is_some());
+        let global = ORDERED_LOGS
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner)
+            .is_some();
+        if !thread_local && !global {
+            return;
+        }
         CAPTURED_LOGS.with(|slot| {
             let mut slot = slot.borrow_mut();
-            let Some(lines) = slot.as_mut() else {
-                return;
-            };
+            let lines = slot.as_mut();
             #[derive(Default)]
             struct Msg {
                 message: String,
@@ -894,12 +903,24 @@ impl tracing::Subscriber for ThreadLocalSink {
             }
             let mut msg = Msg::default();
             event.record(&mut msg);
-            lines.push(format!(
+            let line = format!(
                 "{} {} | {}",
                 event.metadata().level(),
                 msg.message,
                 msg.fields.join(" ")
-            ));
+            );
+            if let Some(lines) = lines {
+                lines.push(line.clone());
+            }
+            if global {
+                if let Some(lines) = ORDERED_LOGS
+                    .lock()
+                    .unwrap_or_else(std::sync::PoisonError::into_inner)
+                    .as_mut()
+                {
+                    lines.push((std::thread::current().id(), line));
+                }
+            }
         });
     }
     fn enter(&self, _: &tracing::Id) {}
@@ -1404,21 +1425,6 @@ fn prior_stream_miss_recovered_by_in_cap_first_walk_emits_recovery() {
     assert_eq!(r2.hash_remap_miss_count(), 4);
 }
 
-/// Start capturing tracing events on the calling thread.
-fn start_capture() {
-    static INIT: std::sync::Once = std::sync::Once::new();
-    INIT.call_once(|| {
-        let _ = tracing::subscriber::set_global_default(ThreadLocalSink);
-    });
-    tracing::callsite::rebuild_interest_cache();
-    CAPTURED_LOGS.with(|slot| *slot.borrow_mut() = Some(Vec::new()));
-}
-
-/// Stop capturing on the calling thread and return its events.
-fn stop_capture() -> Vec<String> {
-    CAPTURED_LOGS.with(|slot| slot.borrow_mut().take().unwrap_or_default())
-}
-
 fn kept_probe_reader() -> BagReader {
     let r = BagReader::from_bytes(bag(&[kept_spec(vec![
         frame(POSE, 1),
@@ -1431,10 +1437,11 @@ fn kept_probe_reader() -> BagReader {
 }
 
 /// A message stream that runs to completion before the first frame walk, and
-/// the same stream run while that walk is paused after its checks and before
-/// it publishes them, must log the same hash-check events. The leading frame
-/// carries the recorded hash, so the build records no hit for it unless a
-/// regime was already open when the build started.
+/// the same stream whose miss is recorded after the build has re-read the
+/// miss count and before it publishes its buffered notes, must log the same
+/// hash-check events. The leading frame carries the recorded hash, so the
+/// build records no hit for it unless a regime was already open when the
+/// build started.
 #[test]
 fn a_stream_inside_the_legacy_publish_window_logs_like_a_stream_before_the_walk() {
     let topic = "/pose_fixed";
@@ -1455,27 +1462,53 @@ fn a_stream_inside_the_legacy_publish_window_logs_like_a_stream_before_the_walk(
     }));
     assert_eq!(ordered_events, want, "stream first, then the first walk");
 
+    static INIT: std::sync::Once = std::sync::Once::new();
+    INIT.call_once(|| {
+        let _ = tracing::subscriber::set_global_default(ThreadLocalSink);
+    });
+    tracing::callsite::rebuild_interest_cache();
+
     let raced = std::sync::Arc::new(kept_probe_reader());
     let gate = std::sync::Arc::new(cerulion_bag::reader::LegacyPublishGate::default());
     raced.set_legacy_publish_gate_for_test(std::sync::Arc::clone(&gate));
     let walker = {
         let raced = std::sync::Arc::clone(&raced);
         std::thread::spawn(move || {
-            start_capture();
             assert_eq!(walked(&raced).len(), 4);
-            stop_capture()
         })
     };
     gate.wait_until_reached();
-    let stream_events = captured_events(|| {
-        assert_eq!(streamed(&raced).len(), 4);
-    });
+    *ORDERED_LOGS
+        .lock()
+        .unwrap_or_else(std::sync::PoisonError::into_inner) = Some(Vec::new());
+    let streamer = {
+        let raced = std::sync::Arc::clone(&raced);
+        std::thread::spawn(move || {
+            assert_eq!(streamed(&raced).len(), 4);
+        })
+    };
+    let walk_id = walker.thread().id();
+    let stream_id = streamer.thread().id();
+    // The stream has counted a miss and is about to take the latch lock.
+    // If the paused build holds that lock, the stream waits here.
+    gate.wait_until_stream_miss();
     gate.release();
-    let walk_events = walker.join().expect("the paused first walk finished");
-    let mut raced_events = hash_check_events(stream_events);
-    raced_events.extend(hash_check_events(walk_events));
+    walker.join().expect("the paused first walk finished");
+    streamer.join().expect("the message stream finished");
+    let lines = ORDERED_LOGS
+        .lock()
+        .unwrap_or_else(std::sync::PoisonError::into_inner)
+        .take()
+        .unwrap_or_default();
+    let raced_events = hash_check_events(
+        lines
+            .into_iter()
+            .filter(|(id, _)| *id == walk_id || *id == stream_id)
+            .map(|(_, line)| line)
+            .collect(),
+    );
     assert_eq!(
         raced_events, want,
-        "stream inside the publish window, then the walk publishes"
+        "stream miss recorded after the locked re-read, then the walk publishes"
     );
 }
