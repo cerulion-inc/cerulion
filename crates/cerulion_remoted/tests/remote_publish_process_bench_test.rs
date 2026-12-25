@@ -1060,6 +1060,7 @@ fn bench_process_lifecycle_with_real_clients() {
 }
 
 #[test]
+#[serial]
 fn children_named_finds_a_live_child_of_this_process() {
     let mut child = Command::new("sleep")
         .arg("30")
