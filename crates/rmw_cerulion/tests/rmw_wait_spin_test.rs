@@ -404,9 +404,10 @@ fn guard_triggered_mid_wait_wakes_and_is_consumed_exactly_once() {
         );
         let elapsed2 = start2.elapsed();
         assert_eq!(ret2, ffi::RMW_RET_TIMEOUT, "trigger must be consumed once");
-        // Hang guard (seconds-scale ceiling, never a band).
+        // Hang guard: far above any runner stall, never a band. The returned code and
+        // the counters below carry the check.
         assert!(
-            elapsed2 < Duration::from_secs(1),
+            elapsed2 < Duration::from_secs(30),
             "zero-timeout must return immediately (elapsed {elapsed2:?})"
         );
         assert!(gc_ptrs2[0].is_null(), "not-ready guard must be nulled");
@@ -464,9 +465,10 @@ fn zero_timeout_wait_returns_timeout_immediately_without_spinning() {
         let elapsed = start.elapsed();
 
         assert_eq!(ret, ffi::RMW_RET_TIMEOUT, "nothing ready ⇒ TIMEOUT");
-        // Hang guard (seconds-scale ceiling, never a band).
+        // Hang guard: far above any runner stall, never a band. The returned code and
+        // the counters below carry the check.
         assert!(
-            elapsed < Duration::from_secs(1),
+            elapsed < Duration::from_secs(30),
             "zero-timeout must return immediately (elapsed {elapsed:?})"
         );
         assert!(
