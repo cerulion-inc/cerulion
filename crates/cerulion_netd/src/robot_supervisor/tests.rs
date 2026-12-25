@@ -735,34 +735,32 @@ fn stop_returns_once_the_worker_exits_and_at_once_with_none_running() {
     let root = dir.path().join("state");
     std::fs::create_dir_all(root.join("remoted")).unwrap();
     let t0 = Instant::now();
-    let mut sync = EpochSync::new(
-        cli.clone(),
-        root.clone(),
-        DEFAULT_EPOCH_SYNC_PERIOD,
-        grace,
-        t0,
-    );
-    let stop = |sync: &mut EpochSync| {
-        let started = Instant::now();
-        sync.stop();
-        started.elapsed()
-    };
-    let idle = fastest(grace / 10, || stop(&mut sync));
-    assert!(idle < grace / 10, "idle stop {idle:?}");
-    let mut fetches = 0;
-    let busy = fastest(grace / 10, || {
-        let mut sync = EpochSync::new(
+    // Every try stops a sync of its own, so a slow first stop cannot hide behind a
+    // second one that has nothing left to do.
+    let sync = || {
+        EpochSync::new(
             cli.clone(),
             root.clone(),
             DEFAULT_EPOCH_SYNC_PERIOD,
             grace,
             t0,
-        );
+        )
+    };
+    let stop = |mut sync: EpochSync| {
+        let started = Instant::now();
+        sync.stop();
+        started.elapsed()
+    };
+    let idle = fastest(grace / 10, || stop(sync()));
+    assert!(idle < grace / 10, "idle stop {idle:?}");
+    let mut fetches = 0;
+    let busy = fastest(grace / 10, || {
+        let mut sync = sync();
         sync.poll(t0);
         assert!(sync.child.is_some());
         fetches += 1;
         wait_until("the scripted worker ran", || runs(&log) == fetches);
-        stop(&mut sync)
+        stop(sync)
     });
     assert!(busy < grace / 10, "stop {busy:?}");
     assert_eq!(runs(&log), fetches);
