@@ -2505,6 +2505,59 @@ fn finish_pending_replaced_rotation(
     if !has_backup && !has_state {
         return Ok(false);
     }
+    // Read the phase under the caller's store lock. A rotation another login
+    // left in `prepared` has not finished replacing the key, so the two key
+    // names can disagree. Recover it the way crash repair does (restore the
+    // backup to both names) instead of finishing it.
+    let phase = read_bounded_regular_string_if_present(
+        &state_path,
+        MAX_ROTATION_STATE_BYTES,
+        "reading machine key rotation state",
+    )
+    .map_err(|e| {
+        CliError::Login(format!(
+            "reading machine key rotation state ({}): {e}",
+            state_path.display()
+        ))
+    })?;
+    if matches!(phase.as_deref().map(str::trim), None | Some("prepared")) {
+        if has_backup {
+            let old_key = read_bounded_key_file(&backup_path, "reading machine key backup")?;
+            write_private_atomic(
+                &layout.device_key_path(),
+                old_key.seed(),
+                "restoring old machine key",
+            )?;
+            write_private_atomic(
+                &layout.legacy_desk_key_path(),
+                old_key.seed(),
+                "restoring legacy desk.key",
+            )?;
+            remove_if_present_and_sync(&backup_path, "removing machine key backup")?;
+        }
+        remove_if_present_and_sync(&state_path, "removing machine key rotation state")?;
+        remove_if_present_and_sync(
+            &rotation_publishing_path(layout),
+            "removing publishing machine key rotation state",
+        )?;
+        return Ok(false);
+    }
+    // Only a replaced or registered rotation whose two key names agree may be
+    // finished. Never delete the journal or backup while they disagree.
+    let canonical = read_key_file_if_present(&layout.device_key_path())?;
+    let legacy = read_key_file_if_present(&layout.legacy_desk_key_path())?;
+    let agree = match (&canonical, &legacy) {
+        (Some(c), Some(l)) => seeds_eq(c.seed(), l.seed()),
+        (Some(_), None) | (None, Some(_)) => true,
+        (None, None) => false,
+    };
+    if !agree {
+        return Err(CliError::Login(format!(
+            "finalizing pending local key rotation refused: {} and {} hold different machine keys; the rotation journal and backup were kept",
+            layout.device_key_path().display(),
+            layout.legacy_desk_key_path().display()
+        )));
+    }
     write_private_atomic(
         &state_path,
         ROTATION_PHASE_REGISTERED,
@@ -2775,11 +2828,23 @@ fn register_device_for_login(
                                     pending_rotation,
                                 })
                             }
-                            None => Ok(LoginDeviceRegistration {
-                                issued: None,
-                                registered_seed: None,
-                                pending_rotation: PendingLoginRotation::None,
-                            }),
+                            None => {
+                                // The service issues no device certificates.
+                                // Carry a rotation the other login left so
+                                // this login settles it after auth.json.
+                                let pending_rotation = if has_pending_rotation_files(&layout) {
+                                    PendingLoginRotation::PendingReplaced {
+                                        layout: layout.clone(),
+                                    }
+                                } else {
+                                    PendingLoginRotation::None
+                                };
+                                Ok(LoginDeviceRegistration {
+                                    issued: None,
+                                    registered_seed: None,
+                                    pending_rotation,
+                                })
+                            }
                         };
                     }
                     ensure_not_shared_with_robot(&layout, &locked_seed)?;

@@ -480,3 +480,218 @@ fn r10_login_unsupported_registration_finishes_replaced_rotation_left_by_crash()
         paths.identity_dir.join("device.key.bak").exists()
     );
 }
+
+fn r11_spawn_mock(
+    device_replies: Vec<MockReply>,
+    inject: Option<Box<dyn FnOnce() + Send>>,
+) -> (String, std::thread::JoinHandle<()>) {
+    let listener = TcpListener::bind("127.0.0.1:0").expect("bind mock listener");
+    let port = listener.local_addr().unwrap().port();
+    let base = format!("http://127.0.0.1:{port}");
+    let account_b64 = MOCK_ACCOUNT_ID_B64.to_string();
+    let handle = std::thread::spawn(move || {
+        let mut replies = device_replies.into_iter();
+        let mut inject = inject;
+        let mut done = false;
+        while !done {
+            let Ok((mut stream, _)) = listener.accept() else {
+                break;
+            };
+            let _ = stream.set_read_timeout(Some(Duration::from_secs(5)));
+            let mut raw = Vec::new();
+            let mut buf = [0u8; 4096];
+            let mut header_end = None;
+            let mut content_len = 0usize;
+            while let Ok(n) = stream.read(&mut buf) {
+                if n == 0 {
+                    break;
+                }
+                raw.extend_from_slice(&buf[..n]);
+                if header_end.is_none() {
+                    if let Some(pos) = raw.windows(4).position(|w| w == b"\r\n\r\n") {
+                        header_end = Some(pos + 4);
+                        let headers = String::from_utf8_lossy(&raw[..pos]);
+                        for line in headers.lines() {
+                            if let Some((k, v)) = line.split_once(':') {
+                                if k.trim().eq_ignore_ascii_case("content-length") {
+                                    content_len = v.trim().parse().unwrap_or(0);
+                                }
+                            }
+                        }
+                    }
+                }
+                if let Some(end) = header_end {
+                    if raw.len() >= end + content_len {
+                        break;
+                    }
+                }
+            }
+            let head_end = header_end.unwrap_or(raw.len());
+            let head = String::from_utf8_lossy(&raw[..head_end]);
+            let path = head
+                .lines()
+                .next()
+                .unwrap_or("")
+                .split_whitespace()
+                .nth(1)
+                .unwrap_or("")
+                .to_string();
+            let (status, resp_body) = match path.as_str() {
+                "/v1/auth/device/start" => (
+                    "200 OK",
+                    serde_json::json!({
+                        "device_code": "dc-proc-1",
+                        "user_code": "PROC-1234",
+                        "verification_uri": format!("http://127.0.0.1:{port}/verify"),
+                        "verification_uri_complete": format!("http://127.0.0.1:{port}/verify?code=PROC-1234"),
+                        "expires_in": 60,
+                        "interval": 0
+                    })
+                    .to_string(),
+                ),
+                "/v1/auth/device/poll" => (
+                    "200 OK",
+                    serde_json::json!({
+                        "session_token": "sess-proc-1",
+                        "refresh_token": "ref-proc-1",
+                        "expires_in": 3600
+                    })
+                    .to_string(),
+                ),
+                "/v1/devices/challenge" => (
+                    "200 OK",
+                    serde_json::json!({
+                        "challenge": "chal-proc-1",
+                        "account_id": account_b64,
+                        "expires_in": 300
+                    })
+                    .to_string(),
+                ),
+                "/v1/devices" => {
+                    if let Some(f) = inject.take() {
+                        f();
+                    }
+                    if let Some(next) = replies.next() {
+                        (next.status, next.body)
+                    } else {
+                        ("500 Internal Server Error", r#"{"error":"unexpected"}"#.to_string())
+                    }
+                }
+                "/v1/me" => {
+                    done = true;
+                    (
+                        "200 OK",
+                        serde_json::json!({ "account_id": "acct-proc-1" }).to_string(),
+                    )
+                }
+                "/__shutdown" => {
+                    done = true;
+                    ("200 OK", "{}".to_string())
+                }
+                _ => ("404 Not Found", "{}".to_string()),
+            };
+            let response = format!(
+                "HTTP/1.1 {status}\r\nContent-Type: application/json\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{resp_body}",
+                resp_body.len()
+            );
+            let _ = stream.write_all(response.as_bytes());
+            let _ = stream.flush();
+        }
+    });
+    (base, handle)
+}
+
+fn r11_not_found() -> MockReply {
+    MockReply {
+        status: "404 Not Found",
+        body: r#"{"error":"not_found"}"#.to_string(),
+    }
+}
+
+#[test]
+fn r11_login_unsupported_does_not_drop_prepared_rotation_injected_mid_registration() {
+    let home = tempfile::tempdir().unwrap();
+    let cwd = tempfile::tempdir().unwrap();
+    let (paths, old_seed) = seed_home(home.path());
+    let new_seed = [0x43u8; 32];
+    let id = paths.identity_dir.clone();
+    let device_key = paths.device_key.clone();
+    let inject: Box<dyn FnOnce() + Send> = Box::new(move || {
+        // A peer login crashed mid-begin: backup old, journal prepared,
+        // canonical new, legacy still old.
+        write_secret(&id.join("device.key.bak"), &old_seed);
+        std::fs::write(id.join("device.key.rotation"), b"prepared\n").unwrap();
+        write_secret(&device_key, &new_seed);
+    });
+    let (base, handle) = r11_spawn_mock(vec![r11_not_found()], Some(inject));
+    let output = run_login_process(home.path(), cwd.path(), &base, None);
+    shutdown_mock(&base, handle);
+    let stderr = String::from_utf8_lossy(&output.stderr);
+    let canonical = std::fs::read(&paths.device_key).unwrap();
+    let legacy = std::fs::read(&paths.legacy_desk_key).unwrap();
+    let journal = paths.identity_dir.join("device.key.rotation");
+    assert_eq!(
+        canonical, legacy,
+        "device.key and desk.key disagree after login (exit {:?}); journal exists: {}; stderr:\n{stderr}",
+        output.status.code(),
+        journal.exists()
+    );
+    assert!(
+        canonical.as_slice() == old_seed || journal.exists(),
+        "prepared rotation was dropped without restoring the old key"
+    );
+    let (base, handle) = r11_spawn_mock(vec![r11_not_found()], None);
+    let again = run_login_process(home.path(), cwd.path(), &base, None);
+    shutdown_mock(&base, handle);
+    assert_eq!(
+        again.status.code(),
+        Some(0),
+        "next login failed: {}",
+        String::from_utf8_lossy(&again.stderr)
+    );
+}
+
+#[test]
+fn r11_login_revoked_peer_rotation_unsupported_retry_settles_pending_rotation() {
+    let home = tempfile::tempdir().unwrap();
+    let cwd = tempfile::tempdir().unwrap();
+    let (paths, old_seed) = seed_home(home.path());
+    let new_seed = [0x43u8; 32];
+    let id = paths.identity_dir.clone();
+    let device_key = paths.device_key.clone();
+    let legacy = paths.legacy_desk_key.clone();
+    let inject: Box<dyn FnOnce() + Send> = Box::new(move || {
+        // A peer login rotated the revoked key and crashed after replacing it.
+        write_secret(&id.join("device.key.bak"), &old_seed);
+        std::fs::write(id.join("device.key.rotation"), b"replaced\n").unwrap();
+        write_secret(&device_key, &new_seed);
+        write_secret(&legacy, &new_seed);
+    });
+    let (base, handle) = r11_spawn_mock(
+        vec![
+            MockReply {
+                status: "409 Conflict",
+                body: serde_json::json!({
+                    "error": "conflict",
+                    "error_description": "this device key is REVOKED and cannot obtain a new device cert"
+                })
+                .to_string(),
+            },
+            r11_not_found(),
+        ],
+        Some(inject),
+    );
+    let output = run_login_process(home.path(), cwd.path(), &base, None);
+    shutdown_mock(&base, handle);
+    let stderr = String::from_utf8_lossy(&output.stderr);
+    let journal = paths.identity_dir.join("device.key.rotation");
+    let publishing = paths.identity_dir.join("device.key.rotation.publishing");
+    let blocked = journal.exists()
+        && std::fs::read(&journal).unwrap().trim_ascii() == b"replaced"
+        && !publishing.exists();
+    assert!(
+        !blocked,
+        "login (exit {:?}) left a replaced rotation that pairing refuses; stderr:\n{stderr}",
+        output.status.code()
+    );
+}

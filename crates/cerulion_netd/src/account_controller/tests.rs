@@ -967,6 +967,8 @@ fn r8_manual_mode_sync_does_not_block_on_a_fifo_rotation_journal() {
         .status()
         .unwrap()
         .success());
+    // Serialize the CERULION_HOME change with every other env-mutating test.
+    let _env = crate::test_env::env_lock();
     let (tx, rx) = std::sync::mpsc::channel();
     let home_path = home.path().to_path_buf();
     std::thread::spawn(move || {
