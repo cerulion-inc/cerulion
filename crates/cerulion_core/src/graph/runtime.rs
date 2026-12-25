@@ -4460,6 +4460,11 @@ pub struct GraphRuntime {
     /// the IDLE wait path (negligible) and the field access keeps it from being
     /// dead code in non-test builds. Read via [`Self::park_entry_count_for_test`].
     park_entries: std::sync::atomic::AtomicU64,
+    /// Holds the live loop took at a step boundary because the run was paused. Shared,
+    /// so another thread can read it while the loop runs. Read via
+    /// [`Self::holds_taken_for_test`].
+    #[cfg(unix)]
+    holds_taken: Arc<std::sync::atomic::AtomicU64>,
     /// Wake-cause attribution for the shallow monitor-wait park —
     /// count of park exits woken by a LISTENER event (an iceoryx2 notification
     /// `try_wait_one`). Record-only diagnostics (Principle #3: all state
@@ -10935,6 +10940,8 @@ impl GraphRuntime {
             producer_doorbells_planned,
             // Park-entry routing counter (see field doc) — starts at 0.
             park_entries: std::sync::atomic::AtomicU64::new(0),
+            #[cfg(unix)]
+            holds_taken: Arc::default(),
             // Park wake-cause counters (record-only) — all start at 0.
             park_wakes_listener: std::sync::atomic::AtomicU64::new(0),
             park_wakes_doorbell: std::sync::atomic::AtomicU64::new(0),
@@ -11665,6 +11672,13 @@ impl GraphRuntime {
         self.pause = Some(page);
     }
 
+    /// Test-only: the counter of holds taken. From its step on, no node steps until the
+    /// resume.
+    #[cfg(all(unix, any(test, feature = "test-helpers")))]
+    pub fn holds_taken_for_test(&self) -> Arc<std::sync::atomic::AtomicU64> {
+        Arc::clone(&self.holds_taken)
+    }
+
     /// Hold here while the run is paused. Returns `true` when it held, so the
     /// caller re-checks its exit conditions before stepping again.
     ///
@@ -11689,6 +11703,7 @@ impl GraphRuntime {
             graph = %self.config.identity(),
             "run paused at a step boundary: no node steps and the run clock is stopped"
         );
+        self.holds_taken.fetch_add(1, Relaxed);
         while page.is_paused() && running.load(Relaxed) && !self.shutdown_requested() {
             // A held rank is not a wedged rank: keep the progress word a supervisor
             // watches moving, exactly as a rank parked on credit does.

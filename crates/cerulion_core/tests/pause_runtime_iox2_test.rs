@@ -183,63 +183,30 @@ fn page(what: &str) -> Arc<MappedPausePage> {
     )
 }
 
-/// The line the live loop logs when it takes the hold at a step boundary.
-const HOLD_TAKEN_LINE: &str = "run paused at a step boundary";
-
-/// The live loop's own log, kept so the helper can wait for the hold itself. The loop
-/// exposes no counter for it, and `page.pause()` returns before the loop has seen the
-/// pause: a loop in the middle of a wait, or a host that stalled it, takes the hold
-/// only later, so no fixed sleep says when it is safe to read the fire count.
-#[derive(Clone, Default)]
-struct HoldLog(Arc<std::sync::Mutex<Vec<u8>>>);
-
-impl std::io::Write for HoldLog {
-    fn write(&mut self, buf: &[u8]) -> std::io::Result<usize> {
-        self.0.lock().expect("hold log").extend_from_slice(buf);
-        Ok(buf.len())
-    }
-
-    fn flush(&mut self) -> std::io::Result<()> {
-        Ok(())
-    }
-}
-
-/// One live run: its keep-running flag and the log of what its loop says.
+/// One live run: its keep-running flag and the count of holds its loop took.
+///
+/// `page.pause()` returns before the loop has seen the pause: a loop in the middle of a
+/// wait, or on a stalled host, takes the hold only later. The count says when it did, so
+/// no fixed sleep has to guess when the fire count is safe to read.
 struct LiveRun {
     running: AtomicBool,
-    log: HoldLog,
+    holds_taken: Arc<AtomicU64>,
 }
 
 impl LiveRun {
-    fn new() -> Self {
+    fn new(rt: &GraphRuntime) -> Self {
         Self {
             running: AtomicBool::new(true),
-            log: HoldLog::default(),
+            holds_taken: rt.holds_taken_for_test(),
         }
     }
 
-    /// `run_live` on the calling thread, with the log capturing what the loop says.
-    fn run_live(&self, rt: &mut GraphRuntime) {
-        let writer = self.log.clone();
-        let subscriber = tracing_subscriber::fmt()
-            .with_ansi(false)
-            .with_max_level(tracing::Level::INFO)
-            .with_writer(move || writer.clone())
-            .finish();
-        tracing::subscriber::with_default(subscriber, || {
-            rt.run_live(&self.running).expect("run_live");
-        });
+    fn holds(&self) -> bool {
+        self.holds_taken.load(Ordering::Relaxed) > 0
     }
 
     fn stop(&self) {
         self.running.store(false, Ordering::Relaxed);
-    }
-}
-
-impl HoldLog {
-    /// Whether the loop has said it holds.
-    fn hold_taken(&self) -> bool {
-        String::from_utf8_lossy(&self.0.lock().expect("hold log")).contains(HOLD_TAKEN_LINE)
     }
 }
 
@@ -289,14 +256,16 @@ fn pause_around(
         std::thread::sleep(Duration::from_millis(5));
     }
     page.pause();
-    // Wait for the loop to say it holds: until then it may still take one more step.
+    // Wait until the loop holds: until then it may still take one more step.
     // The backstop only stops a loop that never holds, which fails below.
     let waited = Instant::now();
-    while !run.log.hold_taken() && waited.elapsed() < Duration::from_secs(30) {
+    while !run.holds() && waited.elapsed() < Duration::from_secs(30) {
         std::thread::sleep(Duration::from_millis(5));
     }
-    if !run.log.hold_taken() {
+    if !run.holds() {
         run.stop();
+        // A caller's feeder thread ends only here; without it the panic would hang.
+        before_resume();
         panic!("the live loop never took the hold after the run was paused");
     }
     let held_start = fires.load(Ordering::Relaxed);
@@ -364,13 +333,13 @@ fn run_ticker_through_a_pause(
     .expect("build the live ticker");
     rt.attach_pause(Arc::clone(&page));
 
-    let run = LiveRun::new();
+    let run = LiveRun::new(&rt);
     let hold = Duration::from_millis(1000);
     let window = Duration::from_millis(400);
     let observed = std::thread::scope(|s| {
         let helper =
             s.spawn(|| pause_around(&page, &run, &fires, || clock.now_ns(), hold, window, || {}));
-        run.run_live(&mut rt);
+        rt.run_live(&run.running).expect("run_live");
         helper.join().expect("helper")
     });
     rt.shutdown();
@@ -490,7 +459,7 @@ fn a_held_run_does_not_step_a_data_driven_node_for_frames_that_keep_arriving() {
         .create_publisher(TOPIC, MaxSliceLen::const_new(256), 0)
         .expect("an out-of-graph publisher attaches to the absolute external topic");
 
-    let run = LiveRun::new();
+    let run = LiveRun::new(&rt);
     let feeding = AtomicBool::new(true);
     // Held by the feeder across each check-and-publish, and by the resume callback
     // while it stops the feed and reads the count: after the callback releases it, no
@@ -537,7 +506,7 @@ fn a_held_run_does_not_step_a_data_driven_node_for_frames_that_keep_arriving() {
                 },
             )
         });
-        run.run_live(&mut rt);
+        rt.run_live(&run.running).expect("run_live");
         feeder.join().expect("feeder");
         helper.join().expect("helper")
     });
@@ -593,14 +562,14 @@ fn a_clock_that_follows_the_wall_excludes_the_paused_time() {
         .expect("a controlled clock can follow the wall");
     rt.attach_pause(Arc::clone(&page));
 
-    let run = LiveRun::new();
+    let run = LiveRun::new(&rt);
     let hold = Duration::from_millis(1000);
     let window = Duration::from_millis(400);
     let run_began = Instant::now();
     let observed = std::thread::scope(|s| {
         let helper =
             s.spawn(|| pause_around(&page, &run, &fires, || gating.now_ns(), hold, window, || {}));
-        run.run_live(&mut rt);
+        rt.run_live(&run.running).expect("run_live");
         helper.join().expect("helper")
     });
     rt.shutdown();

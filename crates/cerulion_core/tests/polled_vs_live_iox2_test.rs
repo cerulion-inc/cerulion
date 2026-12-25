@@ -743,8 +743,8 @@ fn live_step_wakes_promptly_on_unified_input() {
     assert!(
         fastest < prompt_bound,
         "the live loop must wake PROMPTLY on a unified data-trigger input — \
-         the fastest of {TIMED_STEPS} steps, {fastest:?}, should be well under the {prompt_bound:?} prompt \
-         bound (WAKE_TIMEOUT/3). A regression that drops the standalone listener \
+         the fastest of {TIMED_STEPS} steps, {fastest:?}, should be well under the \
+         {prompt_bound:?} prompt bound (WAKE_TIMEOUT/3). A regression that drops the standalone listener \
          source sleeps the full {WAKE_TIMEOUT:?} heartbeat fallback instead."
     );
 
@@ -813,8 +813,8 @@ fn live_step_wakes_both_unified_and_ipc_sources() {
     assert!(
         fastest < prompt_bound,
         "the live loop must wake PROMPTLY when BOTH variants are in the source \
-         list — the fastest of {TIMED_STEPS} steps, {fastest:?}, should be well under the {prompt_bound:?} \
-         prompt bound (WAKE_TIMEOUT/3). A regression that empties the source list \
+         list: the fastest of {TIMED_STEPS} steps, {fastest:?}, should be well under the \
+         {prompt_bound:?} prompt bound (WAKE_TIMEOUT/3). A regression that empties the source list \
          (both variants dropped) sleeps the full {WAKE_TIMEOUT:?} heartbeat \
          fallback instead."
     );
