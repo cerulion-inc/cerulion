@@ -634,7 +634,10 @@ fn open_genuine_local(
                     return match transport
                         .is_run_ingress(topic, cerulion_core::transport::TeardownWait::Bounded)
                     {
-                        Ok(true) => LocalOpen::Opened(Box::new(subscriber)),
+                        Ok(true) => match subscriber.pin_run_ingress_publisher() {
+                            Ok(()) => LocalOpen::Opened(Box::new(subscriber)),
+                            Err(e) => LocalOpen::Failed(e),
+                        },
                         Ok(false) => LocalOpen::Absent,
                         Err(e) => LocalOpen::Failed(e),
                     };

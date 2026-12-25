@@ -6714,6 +6714,49 @@ impl TransportManager {
         classify_producer_probe(probe)
     }
 
+    /// The publisher id of every publisher attached to `topic`'s data service
+    /// right now, in every process. The ids are iceoryx2 `UniquePublisherId`
+    /// values, the same value a received frame reports as its origin.
+    ///
+    /// An empty list when the service does not exist, and when it exists with
+    /// no publisher.
+    ///
+    /// # Errors
+    ///
+    /// [`TransportError::TopicPublishers`], naming the cause, when the topic
+    /// is not a valid service name, the service cannot be opened for a reason
+    /// other than not existing, or it states another wire header version.
+    pub fn topic_publisher_ids(&self, topic: &str) -> TransportResult<Vec<u128>> {
+        use iceoryx2::service::builder::publish_subscribe::PublishSubscribeOpenError;
+        let map_err = |reason: String| TransportError::TopicPublishers {
+            topic: topic.to_string(),
+            reason,
+        };
+        let name: ServiceName = format!("{}/data", topic)
+            .as_str()
+            .try_into()
+            .map_err(|e| map_err(format!("{e}")))?;
+        match self
+            .node
+            .service_builder(&name)
+            .publish_subscribe::<[u8]>()
+            .open()
+        {
+            Ok(service) => {
+                wire_header_attribute::check_opened(topic, service.attributes())
+                    .map_err(map_err)?;
+                let mut ids = Vec::new();
+                service.dynamic_config().list_publishers(|details| {
+                    ids.push(details.publisher_id.value());
+                    CallbackProgression::Continue
+                });
+                Ok(ids)
+            }
+            Err(PublishSubscribeOpenError::DoesNotExist) => Ok(Vec::new()),
+            Err(e) => Err(map_err(format!("{e}"))),
+        }
+    }
+
     /// One entry per publisher attached to `topic`'s data service right now,
     /// in every process: `true` when that publisher carries
     /// [`RETAINING_PUBLISHER_NAME`] (it asked for history of its own).

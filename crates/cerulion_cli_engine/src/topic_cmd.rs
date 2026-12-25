@@ -380,6 +380,9 @@ enum ObservationGuard {
         topic: String,
         last_check: std::cell::Cell<std::time::Instant>,
         verified_origin: std::cell::Cell<Option<u128>>,
+        /// Set at attach when the run publisher could not be identified (no
+        /// publisher, or more than one). Frames are then refused.
+        refuse_frames: std::cell::Cell<bool>,
     },
     RemoteDemand {
         _demand: Box<DemandGuard>,
@@ -396,6 +399,7 @@ impl ObservationGuard {
             topic: topic.into(),
             last_check: std::cell::Cell::new(std::time::Instant::now()),
             verified_origin: std::cell::Cell::new(None),
+            refuse_frames: std::cell::Cell::new(false),
         }
     }
 }
@@ -419,13 +423,45 @@ impl ScopedSubscriber {
         Ok(())
     }
 
+    /// Pin the run publisher present at attach, before any frame arrives.
+    ///
+    /// The first frame alone cannot identify the run publisher: if the run
+    /// publisher exits before the observer reads a frame, a daemon mirror can
+    /// publish while the run-ingress marker is still present and would
+    /// otherwise become the pinned origin. Exactly one attached publisher at
+    /// attach is the run publisher. With none, it has already exited, and with
+    /// more than one the source is ambiguous, so frames are refused.
+    pub(super) fn pin_run_ingress_publisher(&self) -> Result<(), cerulion_core::TransportError> {
+        if let ObservationGuard::RunIngress {
+            transport,
+            topic,
+            verified_origin,
+            refuse_frames,
+            ..
+        } = &self._guard
+        {
+            let ids = transport.topic_publisher_ids(topic)?;
+            match ids.as_slice() {
+                [id] if *id != 0 => verified_origin.set(Some(*id)),
+                _ => refuse_frames.set(true),
+            }
+        }
+        Ok(())
+    }
+
     pub(super) fn check_run_ingress_sample(&self, origin: u128) -> CliResult<()> {
         if let ObservationGuard::RunIngress {
             topic,
             verified_origin,
+            refuse_frames,
             ..
         } = &self._guard
         {
+            if refuse_frames.get() {
+                return Err(CliError::Validation(format!(
+                    "run-gateway ingress topic '{topic}' stopped; local observation ended before source change"
+                )));
+            }
             let verified = verified_origin.get();
             if origin != 0 && verified == Some(origin) {
                 return Ok(());
@@ -724,6 +760,7 @@ fn ensure_topic_available_with_selection(
                     && transport
                         .is_run_ingress(topic, cerulion_core::transport::TeardownWait::Bounded)?;
                 if still_run_ingress {
+                    subscriber.pin_run_ingress_publisher()?;
                     return Ok((transport, subscriber, TopicSource::Local));
                 }
                 marked_mirror = still_mirror;
