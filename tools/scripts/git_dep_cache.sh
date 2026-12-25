@@ -60,11 +60,15 @@ cmd_key() {
     printf 'key=cargo-git-db-%s\n' "${digest:0:16}"
 }
 
-# Whether one of cargo's clones holds the commit `$1`.
+# Whether cargo's clone of the source `$1` holds the commit it pins. Cargo names
+# a clone `<repository name in lower case>-<hash of the URL>`.
 cloned() {
-    local db
-    for db in "${CARGO_HOME:-$HOME/.cargo}"/git/db/*/; do
-        if git --git-dir="$db" cat-file -e "$1^{commit}" 2>/dev/null; then
+    local db url name
+    url=${1#git+}
+    url=${url%%[?#]*}
+    name=$(basename "$url" .git | tr '[:upper:]' '[:lower:]')
+    for db in "${CARGO_HOME:-$HOME/.cargo}/git/db/$name"-*/; do
+        if git --git-dir="$db" cat-file -e "${1##*#}^{commit}" 2>/dev/null; then
             return 0
         fi
     done
@@ -78,7 +82,7 @@ cmd_fill() {
         (cd "$root/$(dirname "$lock")" && cargo update --locked --workspace)
     done
     while IFS= read -r source; do
-        cloned "${source##*#}" || die "cargo cloned no repository that holds $source"
+        cloned "$source" || die "cargo's clones do not hold $source"
         printf 'git_dep_cache: cloned %s\n' "$source"
     done <<<"$sources"
 }

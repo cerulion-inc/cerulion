@@ -1277,12 +1277,18 @@ def _check_tool_cache(add, steps, index, step, key):
     if script is not None:
         mo = STEP_KEY_OUTPUT_RE.match(key.strip())
         makers = [s for s in steps[:index] if mo and s.step_id == mo.group(1)]
-        if len(makers) != 1 or norm(makers[0].run) != './%s >> "$GITHUB_OUTPUT"' % script:
+        if (
+            len(makers) != 1
+            or norm(makers[0].run) != './%s >> "$GITHUB_OUTPUT"' % script
+            or makers[0].cond is not None
+            or makers[0].node.has("continue-on-error")
+        ):
             add(
                 step.line,
                 "TOOL_CACHE",
                 "save step %r caches %s under the key %r; the key must be the `key` output of an "
-                "earlier step that runs `./%s >> \"$GITHUB_OUTPUT\"`, or a moved pin keeps the key"
+                "earlier step that runs `./%s >> \"$GITHUB_OUTPUT\"` with no `if:` and no "
+                "`continue-on-error`, or a moved pin keeps the key and a skipped step leaves none"
                 % (label, path, key, script),
             )
     _check_closed_conjunction(
@@ -2440,6 +2446,18 @@ def _mutants():
              "        run: ./tools/scripts/other.sh key >> \"$GITHUB_OUTPUT\"\n"),
         {"TOOL_CACHE"},
     ))
+    # TOOL_CACHE: a key step that can be skipped, or fail unseen, leaves no key.
+    for what, line in (
+        ("can be skipped", "        if: false\n"),
+        ("may fail", "        continue-on-error: true\n"),
+    ):
+        out.append((
+            "TOOL_CACHE the git dependency cache's key step %s" % what,
+            _mut(clean,
+                 "        id: git-deps-key\n",
+                 "        id: git-deps-key\n" + line),
+            {"TOOL_CACHE"},
+        ))
     # TOOL_CACHE: the clones' key over all of ~/.cargo/git, whose checkouts
     # nothing prunes.
     out.append((

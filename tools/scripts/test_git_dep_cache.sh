@@ -81,9 +81,12 @@ missing=$(comm -13 <(sources "$root/Cargo.lock" "$root/examples/go2/Cargo.lock")
 printf 'the archive covers every git source of every lockfile: passed\n'
 
 # fill: one locked, build-free cargo call per lockfile, in its directory, and
-# then every pinned revision looked up in the clones. The copy's lockfiles pin
-# the commits of two local repositories, one each, and the stub `cargo` clones
-# the one its directory pins, as cargo does.
+# then every pinned revision looked up in the clone of its own repository. The
+# copy's lockfiles pin a commit of a local repository each, and the stub
+# `cargo` clones that one under the names cargo gives the sources of the
+# lockfile. STUB_FAILS makes a call clone and then fail, so only its status can
+# fail `fill`; STUB_CLONES_NO makes a call succeed and clone nothing; and
+# STUB_MISNAMES makes a call clone under another repository's name.
 export GIT_CONFIG_GLOBAL=/dev/null GIT_CONFIG_NOSYSTEM=1
 commit_of() {
     git init -q "$work/repo-$1"
@@ -104,8 +107,17 @@ case \$(pwd -P) in
     */examples/go2) name=go2 ;;
     *) name=root ;;
 esac
+case \$name in
+    go2) clones=rustdds ;;
+    *) clones="iceoryx2 re_grpc_server" ;;
+esac
+[ "\${STUB_MISNAMES:-}" != "\$name" ] || clones=other
+if [ "\${STUB_CLONES_NO:-}" != "\$name" ]; then
+    for clone in \$clones; do
+        git clone -q --bare "$work/repo-\$name" "\$CARGO_HOME/git/db/\$clone-0" || exit 9
+    done
+fi
 [ "\${STUB_FAILS:-}" != "\$name" ] || exit 7
-[ "\${STUB_CLONES_NO:-}" = "\$name" ] || git clone -q --bare "$work/repo-\$name" "\$CARGO_HOME/git/db/\$name-0"
 STUB
 chmod +x "$dir/bin/cargo"
 # run_fill NAME: `fill` over an empty cargo home of its own.
@@ -117,9 +129,14 @@ run_fill good || fail "fill failed: $(cat "$work/good.out")"
 [ "$(cat "$work/fill.log")" = "$dir update --locked --workspace
 $dir/examples/go2 update --locked --workspace" ] || fail "fill ran: $(cat "$work/fill.log")"
 for name in root go2; do
-    STUB_FAILS=$name run_fill "fails-$name" && fail "a failed cargo call for $name did not fail fill"
+    status=0
+    STUB_FAILS=$name run_fill "fails-$name" || status=$?
+    [ "$status" -eq 7 ] || fail "a cargo call for $name that exits 7 made fill exit $status"
     STUB_CLONES_NO=$name run_fill "absent-$name" && fail "a revision of $name that cargo did not clone passed fill"
-    grep -q 'cargo cloned no repository that holds git+' "$work/absent-$name.out" || fail "absent-$name: the revision is not named"
+    STUB_MISNAMES=$name run_fill "misnamed-$name" && fail "a revision of $name in another repository's clone passed fill"
+    for case in absent misnamed; do
+        grep -q "cargo's clones do not hold git+" "$work/$case-$name.out" || fail "$case-$name: the revision is not named"
+    done
 done
 printf 'fill clones over both lockfiles and fails with either call or an absent revision: passed\n'
 
