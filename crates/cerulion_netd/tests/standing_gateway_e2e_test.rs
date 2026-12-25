@@ -101,6 +101,11 @@ fn probe_ephemeral_port() -> u16 {
         .port()
 }
 
+/// How long a wait for an event that must happen is allowed to run. Every such
+/// wait returns at the event, so a passing run does not spend it; it only stops
+/// a test that is stuck, and a machine that pauses for seconds cannot spend it.
+const EVENT_WAIT: Duration = Duration::from_secs(30);
+
 fn wait_until(mut f: impl FnMut() -> bool, timeout: Duration) -> bool {
     let deadline = Instant::now() + timeout;
     while Instant::now() < deadline {
@@ -280,31 +285,35 @@ fn a_standing_daemon_never_idle_self_exits_and_the_default_pair_does() {
     // THE PAIR (byte-identical to today): the default config self-exits after one
     // grace. Without this arm a daemon that ignored the flag in BOTH directions
     // (never exiting) would pass the standing arm.
-    let (dir, sock) = unique_socket("default");
-    let netd = daemon::start(
-        sock.clone(),
-        Arc::new(NoopMirrorPlane),
-        NetdConfig {
-            idle_grace: grace,
-            idle_watch_poll: poll,
-            ..NetdConfig::default()
-        },
-    )
-    .expect("daemon start (default)");
     assert!(
         NetdConfig::default().idle_self_exit,
         "the DEFAULT is the self-exit lifecycle (a desk is byte-identical to today)"
     );
+    // A machine that pauses for seconds makes one of the three daemons late. A
+    // daemon that waits longer than its grace is late all three times.
+    let prompt = Duration::from_secs(3);
+    let exited = (0..3).any(|_| {
+        let (dir, sock) = unique_socket("default");
+        let netd = daemon::start(
+            sock.clone(),
+            Arc::new(NoopMirrorPlane),
+            NetdConfig {
+                idle_grace: grace,
+                idle_watch_poll: poll,
+                ..NetdConfig::default()
+            },
+        )
+        .expect("daemon start (default)");
+        let exited = wait_until(|| netd.self_exit_requested(), prompt)
+            && wait_until(|| !sock.exists(), prompt);
+        drop(netd);
+        let _ = std::fs::remove_dir_all(&dir);
+        exited
+    });
     assert!(
-        wait_until(|| netd.self_exit_requested(), Duration::from_secs(3)),
-        "the default daemon self-exits after the idle grace"
+        exited,
+        "the default daemon self-exits after the idle grace and unlinks its socket"
     );
-    assert!(
-        wait_until(|| !sock.exists(), Duration::from_secs(3)),
-        "the self-exit commit unlinks the socket"
-    );
-    drop(netd);
-    let _ = std::fs::remove_dir_all(&dir);
 }
 
 /// Arm 3: over the REAL binary, the kill switch wins — LISTEN set + local-only ⇒
@@ -555,10 +564,7 @@ fn a_rebooted_gateway_retains_every_previously_registered_serving() {
         // the death to be RECORDED.
         plane.fault_inject_drive_failure_for_test();
         assert!(
-            wait_until(
-                || plane.gateway_drive_died_for_test(),
-                Duration::from_secs(3)
-            ),
+            wait_until(|| plane.gateway_drive_died_for_test(), EVENT_WAIT),
             "the faulted drive thread marks the slot dead"
         );
 

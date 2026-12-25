@@ -2933,6 +2933,23 @@ topic has safe overflow disabled, subscription creation fails. To use
 in the topic creator's `iceoryx2.toml` and recreate the topic. Changing only
 the reader's settings cannot change an existing topic.
 
+On ROS 2 Jazzy, a refused Python subscription can report
+`Failed to create subscription: invalid allocator, at ./src/rcl/subscription.c:261`
+instead of the refusal reason. This was reproduced with `rcl` 9.2.11 and
+`rclpy` 7.1.13, and the Jazzy `rcl` source at 9.2.12 still runs the same
+cleanup. When a subscription fails with that message, check stderr for the
+`rmw_cerulion` error line `subscription creation failed`, which names the
+topic and the reason. The default log level already prints it. If you have
+lowered the log level below error, set `RUST_LOG=rmw_cerulion=error`. Only if
+that line says safe overflow is disabled, set
+`defaults.publish-subscribe.enable-safe-overflow = true` in the topic
+creator's `iceoryx2.toml` and recreate the topic.
+Other subscription failures, such as a bad topic name, invalid arguments, or a
+refused scope, can show the same Jazzy message. A refused scope logs
+`subscription scope admission failed` instead, and some of these failures log
+no `rmw_cerulion` line at all, so search stderr for `rmw_cerulion` rather than
+one exact message.
+
 A depth of zero and history policies other than `KEEP_LAST` use the transport
 default of 16. This also bounds `KEEP_ALL`. If the queue depth differs from
 the request, creation warns with both values. Subscription endpoint info and

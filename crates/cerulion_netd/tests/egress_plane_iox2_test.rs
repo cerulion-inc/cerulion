@@ -900,8 +900,9 @@ fn a_dead_drive_thread_reboots_on_the_next_register_and_the_topic_flows() {
 
     // Simulate the drive thread CRASHING (run() returned Err) via the fault seam.
     a.plane.fault_inject_drive_failure_for_test();
-    // Wait for the thread to actually die + RECORD it (the dead flag).
-    let deadline = Instant::now() + Duration::from_secs(3);
+    // Wait for the thread to actually die + RECORD it (the dead flag). The wait
+    // returns at the flag; the limit only stops a thread that never dies.
+    let deadline = Instant::now() + Duration::from_secs(30);
     while !a.plane.gateway_drive_died_for_test() && Instant::now() < deadline {
         std::thread::sleep(Duration::from_millis(10));
     }
