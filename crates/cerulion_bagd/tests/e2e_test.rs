@@ -3406,7 +3406,8 @@ fn run_channel_full_scenario(label: &str, force_drop: bool) -> (BagdSummary, usi
     cfg.flush_interval = Duration::from_millis(20);
     cfg.schema_wait = Duration::from_millis(200);
     cfg.fault_inject_writer_stall_gate = Some(gate.clone());
-    cfg.fault_inject_force_drop_on_channel_full = force_drop;
+    cfg.fault_inject_force_drop_on_channel_full =
+        force_drop.then(|| Arc::new(AtomicBool::new(true)));
 
     let shutdown = Arc::new(AtomicBool::new(false));
     let _guard = StallAndShutdownGuard::new(gate.clone(), shutdown.clone());

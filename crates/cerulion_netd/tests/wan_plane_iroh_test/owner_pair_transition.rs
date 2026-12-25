@@ -3,6 +3,7 @@
 //! Real socket, owner proof, shared endpoint and retained subscriber transitions.
 
 use super::*;
+use cerulion_core::transport::publisher::CerulionPublisher;
 use cerulion_core::transport::subscriber::DataOnlySubscriber;
 use cerulion_netd::protocol::ServingPlane;
 use std::path::Path;
@@ -78,6 +79,53 @@ fn read_after(tap: &mut DataOnlySubscriber, after: Option<u32>) -> (u32, Vec<u8>
         );
         std::thread::sleep(Duration::from_millis(3));
     }
+}
+
+fn assert_next_frames(tap: &mut DataOnlySubscriber, expected: std::ops::Range<u32>) {
+    let deadline = Instant::now() + Duration::from_secs(20);
+    let budget = tap.max_borrowed_samples().max(1);
+    let mut batch = Vec::with_capacity(budget);
+    let mut remaining = expected.clone();
+    loop {
+        tap.drain_owned(budget, &mut batch).unwrap();
+        for sample in batch.drain(..) {
+            let actual = sample.wire_header().unwrap().sequence;
+            // Pre-marker traffic supplies the catalog's schema peek. It cannot
+            // stand in for the first frame published after restoration.
+            if remaining.start == expected.start && actual < expected.start {
+                continue;
+            }
+            let sequence = remaining.next().expect("unexpected extra frame");
+            assert_eq!(actual, sequence);
+            assert_eq!(sample.payload(), oracle_frame(sequence));
+        }
+        if remaining.is_empty() {
+            return;
+        }
+        assert!(
+            Instant::now() < deadline,
+            "retained subscriber missed frames {remaining:?}"
+        );
+        std::thread::sleep(Duration::from_millis(3));
+    }
+}
+
+fn publish_during_restoration<T: Send>(
+    publisher: &mut CerulionPublisher,
+    sequence: &mut u32,
+    restore: impl FnOnce() -> T + Send,
+) -> T {
+    // A live producer can answer each reader's catalog schema peek. Keeping it
+    // silent here spends the peek budget for each reconnect before admission.
+    std::thread::scope(|scope| {
+        let restoration = scope.spawn(restore);
+        while !restoration.is_finished() {
+            publisher.publish_raw(&oracle_frame(*sequence)).unwrap();
+            *sequence += 1;
+            std::thread::sleep(Duration::from_millis(5));
+        }
+        restoration.join().unwrap()
+    })
 }
 
 #[test]
@@ -418,7 +466,7 @@ fn many_stalled_restorations_finish_within_one_budget_and_notify_every_holder() 
 }
 
 #[test]
-fn failed_initial_sync_does_not_retire_readers_restored_on_a_fresh_connection() {
+fn failed_or_stalled_initial_sync_preserves_readers_on_a_fresh_connection() {
     use std::io::Read;
     use std::os::unix::net::UnixListener;
     let robot = OwnerRobot::start_with_robot_id("sync_retry", ROBOT, None, None);
@@ -428,8 +476,11 @@ fn failed_initial_sync_does_not_retire_readers_restored_on_a_fresh_connection() 
     let desk = Desk::start(&login, &[(ROBOT, &robot)], true, false);
     let route = robot_route(&ROBOT.0);
     let topic = "/wan/sync/retry";
-    let mut producers = Producers::new();
-    producers.start(&robot, topic);
+    let mut publisher = robot
+        .fixture
+        .manager
+        .create_publisher_simple(topic, MaxSliceLen::const_new(256))
+        .unwrap();
     desk.install(login.snapshot(&[(ROBOT, &robot)]));
     let mut canonical = desk.client();
     canonical.demand(&route, topic, ORACLE_SCHEMA_HASH).unwrap();
@@ -440,10 +491,19 @@ fn failed_initial_sync_does_not_retire_readers_restored_on_a_fresh_connection() 
         .local_topic;
     let mut canonical_tap = desk.manager.create_data_only_subscriber(topic).unwrap();
     let mut observer_tap = desk.manager.create_data_only_subscriber(&channel).unwrap();
-    let mut a = read_after(&mut canonical_tap, None).0;
-    let mut b = read_after(&mut observer_tap, None).0;
+    let mut publish_and_check = |publisher: &mut CerulionPublisher, start: &mut u32, count| {
+        let sequences = *start..*start + count;
+        for seq in sequences.clone() {
+            assert_ne!(publisher.publish_raw(&oracle_frame(seq)).unwrap(), 0);
+        }
+        *start = sequences.end;
+        assert_next_frames(&mut canonical_tap, sequences.clone());
+        assert_next_frames(&mut observer_tap, sequences);
+    };
+    let mut sequence = 1;
+    publish_and_check(&mut publisher, &mut sequence, 1);
     let runtime = tokio::runtime::Runtime::new().unwrap();
-    for _ in 0..2 {
+    for stall in [false, true] {
         desk.controller.begin_serving().unwrap();
         let endpoint = runtime.block_on(disabled_endpoint(login.seed));
         let socket = cerulion_netd::shared_endpoint::socket_path(login.directory.path());
@@ -454,8 +514,9 @@ fn failed_initial_sync_does_not_retire_readers_restored_on_a_fresh_connection() 
         let seed = login.seed;
         let manager = desk.manager.clone();
         let server = std::thread::spawn(move || {
-            // Close the first real framed Sync without a reply, then serve the
-            // same socket with the authentic owner-aware outbound endpoint.
+            // Leave the first real Sync unanswered. In the stall arm only the
+            // client's own deadline can end the exchange and let the real
+            // owner take over this socket.
             let (mut stream, _) = listener.accept().unwrap();
             stream
                 .set_read_timeout(Some(Duration::from_secs(6)))
@@ -469,6 +530,10 @@ fn failed_initial_sync_does_not_retire_readers_restored_on_a_fresh_connection() 
             let request: serde_json::Value = serde_json::from_slice(&bytes).unwrap();
             assert_eq!(request["operation"]["op"], "sync");
             assert!(request["configuration"]["owner"].is_array());
+            if stall {
+                let mut byte = [0];
+                assert_eq!(stream.read(&mut byte).unwrap(), 0);
+            }
             drop(stream);
             drop(listener);
             std::fs::remove_file(&socket).unwrap();
@@ -481,15 +546,18 @@ fn failed_initial_sync_does_not_retire_readers_restored_on_a_fresh_connection() 
             )
             .unwrap()
         });
-        let ready = desk.controller.serving_ready();
+        let ready = publish_during_restoration(&mut publisher, &mut sequence, || {
+            desk.controller.serving_ready()
+        });
         let server = server.join().unwrap();
         assert!(
             ready.is_ok(),
-            "fresh Sync and restored readers reported loss: {ready:?}"
+            "fresh Sync and restored readers reported loss (stalled: {stall}): {ready:?}"
         );
         assert_eq!(desk.daemon.active_demand_count(), 2);
-        a = read_after(&mut canonical_tap, Some(a)).0;
-        b = read_after(&mut observer_tap, Some(b)).0;
+        // Publish the marker and its tail only after both readers are ready.
+        // A sample buffered by either old reader cannot satisfy this check.
+        publish_and_check(&mut publisher, &mut sequence, 3);
         for holder in [&mut canonical, &mut observer] {
             let rows = holder.status().unwrap().demands;
             assert_eq!(rows.len(), 2);
@@ -498,9 +566,10 @@ fn failed_initial_sync_does_not_retire_readers_restored_on_a_fresh_connection() 
         }
         drop(server);
         runtime.block_on(endpoint.close());
-        desk.controller.end_serving();
-        a = read_after(&mut canonical_tap, Some(a)).0;
-        b = read_after(&mut observer_tap, Some(b)).0;
+        publish_during_restoration(&mut publisher, &mut sequence, || {
+            desk.controller.end_serving()
+        });
+        publish_and_check(&mut publisher, &mut sequence, 3);
     }
 }
 

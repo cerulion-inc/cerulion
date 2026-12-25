@@ -5,13 +5,13 @@
     python3 tools/scripts/ci_cache_policy_check.py .github/workflows/ci.yml ...
     python3 tools/scripts/ci_cache_policy_check.py --self-test
 
-WHY THIS EXISTS. The repository's GitHub Actions cache store has a 10 GB free
-allowance, and above it saves are refused while the account carries a failed
-payment. The workflows now gate every `actions/cache/save` step behind a policy
+WHY THIS EXISTS. Large archives and stale generations consume the repository's
+cache capacity. The workflows gate every `actions/cache/save` step behind a policy
 -- a list of namespaces that may save (`CACHE_SAVE_NAMESPACES`, default
 `macOS Linux py-macOS py-Linux macOS-shard1 macOS-shard2`), main-only unless `CACHE_SAVE_ON_PULL_REQUEST` lifts it -- and a
 prune step runs directly before each save of a lockfile-keyed archive so the
-namespace holds exactly the key the job is about to write. Every one of those
+namespace prunes stale keys while allowing a fallback during shared Linux cache
+replacement. Every one of those
 conditions lives in an `if:` expression, which no runner evaluates until the job
 is already running and which nothing else in the tree reads. This file reads
 them.
@@ -586,7 +586,7 @@ PRUNE_TOOLS_STEP_NAME = "Install the cache prune tools (gh, jq)"
 PRUNE_STEP_ID = "cache-prune"
 # What the prune step tells the save step after it. `false` on exactly one path:
 # a default-branch run behind the tip, which deletes nothing and must therefore
-# upload nothing -- two generations of one namespace do not fit the allowance.
+# upload nothing, so it cannot consume capacity needed by the tip.
 PROCEED_CLAUSE = "steps.%s.outputs.proceed == 'true'" % PRUNE_STEP_ID
 # The fork half is load-bearing: a pull request from a fork gets a read-only
 # token, so the prune's delete would fail the job outright.
@@ -884,8 +884,7 @@ def _check_closed_conjunction(add, line, what, cond, allowed, ns_clauses):
 # The `proceed` conjunct is what keeps a default-branch run BEHIND THE TIP from
 # uploading. Such a run skips the prune (correctly: only the tip may delete) and
 # would otherwise still save, putting a second generation of its namespace in
-# the store beside the tip's -- 14.90 GB across the two shard namespaces, over
-# the allowance, and the next save refused.
+# the store beside the tip's, consuming capacity without helping the tip.
 #
 # The prune deliberately does NOT carry the namespace gate. When it did, a
 # namespace the policy does not name was never pruned and its stale archives
@@ -1121,12 +1120,17 @@ def check_text(path, text):
                     "job %s prunes but its permissions are %s; expected exactly "
                     "{contents: read, actions: write}" % (job.job_id, _fmt(got)),
                 )
-        elif "actions" in got:
+        # Only the CI classifier needs read access to Actions run and job data.
+        elif "actions" in got and not (
+            os.path.basename(path) == "ci.yml"
+            and job.job_id == "changes"
+            and got == {"contents": "read", "actions": "read"}
+        ):
             add(
                 job.permissions_line,
                 "R4_PERMISSIONS",
-                "job %s has no prune step but takes `actions: %s`; only a pruning job needs it"
-                % (job.job_id, got["actions"]),
+                "job %s has no prune step but takes `actions: %s`; only the CI classifier "
+                "may take `actions: read` without pruning" % (job.job_id, got["actions"]),
             )
 
         for index, step in enumerate(steps):
@@ -2567,6 +2571,24 @@ def self_test():
         fails.append("restore-only workflow reported %d violation(s): %s" % (len(problems), problems))
     if stats != {"saves": 0, "prunes": 0, "policy": 0}:
         fails.append("restore-only workflow parsed to %r, expected no saves and no policy" % (stats,))
+
+    # Read-only Actions access is scoped to the job that proves queue reuse.
+    lookup = (
+        "  changes:\n    runs-on: ubuntu-latest\n    permissions:\n"
+        "      contents: read\n      actions: read\n    steps:\n      - run: true\n"
+    )
+    actions_read = CLEAN_WORKFLOW.replace("jobs:\n", "jobs:\n" + lookup, 1)
+    for filename, text, expected in (
+        ("ci.yml", actions_read, set()),
+        ("other.yml", actions_read, {"R4_PERMISSIONS"}),
+        ("ci.yml", actions_read.replace("  changes:\n", "  lookup:\n", 1), {"R4_PERMISSIONS"}),
+        ("ci.yml", actions_read.replace(lookup, lookup.replace("contents: read", "contents: write")), {"R4_PERMISSIONS"}),
+        ("ci.yml", actions_read.replace(lookup, lookup.replace("actions: read", "actions: write")), {"R4_PERMISSIONS"}),
+    ):
+        cases += 1
+        problems, _ = check_text(filename, text)
+        if _codes(problems) != expected:
+            fails.append("unexpected queue lookup permissions: %r" % (problems,))
 
     for name, text, expected in _mutants():
         cases += 1

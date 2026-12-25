@@ -165,6 +165,10 @@ remove them before committing.
   `serving_ready` to restore retained WAN pins once the owned socket admits work,
   and `end_serving` after child and fetch reap, also on transfer or spawn failure.
   Controllers preserve holders and schema pins or notify holders of failed restores.
+  Before restoring any reader, local Sync starts with a 1 s allowance. A
+  timed-out attempt doubles the next allowance within the same 5 s budget;
+  fast refusals keep the current allowance. Sync owns no readers, so it can
+  reconnect. Reader admission uses the remaining budget.
   `serving_ready` waits up to 250 ms for a controller state another operation holds,
   then cancels every live WAN pin, names the first in its error, and leaves each
   holder's loss to registry retirement. `AccountWanController` counts the
