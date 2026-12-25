@@ -3136,17 +3136,14 @@ pub struct BagdConfig {
     /// untouched.
     #[cfg(any(test, feature = "test-helpers"))]
     pub fault_inject_write_error_armed: Option<std::sync::Arc<AtomicBool>>,
-    /// TEST SEAM (`test-helpers` feature): defer-not-drop. Force the
-    /// original drop-newest behavior on a full drain→writer channel — the A/B
-    /// control for the defer-not-drop regression pin. When `true`,
-    /// [`Recorder::flush_threaded`] on a `try_send` `Full` DROPS the batch and
-    /// counts `dropped_unwritten` (exactly as before the defer fix); the default
-    /// `false` DEFERS (retains the frames in their taps, retries next cycle).
+    /// TEST SEAM (`test-helpers` feature): force drop-newest on a full writer
+    /// channel while the flag is armed. An absent or clear flag keeps the
+    /// normal defer path. A test can arm the drop after filling the channel.
     /// Threaded, non-blocking path only. Compiled out of production builds (no
     /// FFI crosses this struct — see the `reference_ffi_struct_layout_cfg_gate`
     /// rule).
     #[cfg(any(test, feature = "test-helpers"))]
-    pub fault_inject_force_drop_on_channel_full: bool,
+    pub fault_inject_force_drop_on_channel_full: Option<Arc<AtomicBool>>,
     /// TEST SEAM (`test-helpers` feature). Make every state-ring
     /// hand-off behave as if the writer channel were FULL, so the RETENTION branch
     /// runs deterministically.
@@ -3409,7 +3406,7 @@ impl BagdConfig {
             #[cfg(any(test, feature = "test-helpers"))]
             fault_inject_write_error_armed: None,
             #[cfg(any(test, feature = "test-helpers"))]
-            fault_inject_force_drop_on_channel_full: false,
+            fault_inject_force_drop_on_channel_full: None,
             #[cfg(any(test, feature = "test-helpers"))]
             fault_inject_state_ring_handoff_always_full: false,
             #[cfg(any(test, feature = "test-helpers"))]
@@ -6909,15 +6906,18 @@ fn attachment_media_type(name: &str) -> &'static str {
 // ===========================================================================
 
 /// TEST SEAM (`test-helpers` feature): deterministic writer-stall gate.
-/// A test sets `engaged`; the write path flips `entered` (so the test knows the
-/// stall is live) and busy-waits until `engaged` clears.
+/// A test sets `engaged`; on the next eligible batch the write path flips
+/// `entered` and waits until `engaged` clears.
 #[cfg(any(test, feature = "test-helpers"))]
 #[derive(Debug, Default)]
 pub struct WriterStallGate {
     /// Set by the test to hold the writer in the write path; cleared to release.
     pub engaged: AtomicBool,
-    /// Flipped by the write path when it first blocks — the stall is now active.
+    /// Set when the writer dequeues an eligible batch, even when disarmed.
     pub entered: AtomicBool,
+    /// Number of tap messages the writer must write before any batch can stall.
+    /// The default of zero allows the first batch to stall.
+    pub min_written_tap_frames: u64,
     /// Zero-copy trace rider: a SECOND stall point — holds the writer AFTER it has
     /// drained the trace-ring slices (the read cursor is now held on an
     /// un-committed span) but BEFORE the `writev` — so a test can lap the held
@@ -8701,8 +8701,11 @@ impl WriterCore {
     fn maybe_stall(&self) {
         #[cfg(any(test, feature = "test-helpers"))]
         if let Some(gate) = &self.stall_gate {
-            gate.entered.store(true, Ordering::Relaxed);
-            while gate.engaged.load(Ordering::Relaxed) {
+            if self.written_total < gate.min_written_tap_frames {
+                return;
+            }
+            gate.entered.store(true, Ordering::Release);
+            while gate.engaged.load(Ordering::Acquire) {
                 std::thread::sleep(Duration::from_millis(1));
             }
         }
@@ -15216,7 +15219,10 @@ impl Recorder {
         let force_drop = {
             #[cfg(any(test, feature = "test-helpers"))]
             {
-                self.cfg.fault_inject_force_drop_on_channel_full
+                self.cfg
+                    .fault_inject_force_drop_on_channel_full
+                    .as_ref()
+                    .is_some_and(|armed| armed.load(Ordering::Acquire))
             }
             #[cfg(not(any(test, feature = "test-helpers")))]
             {

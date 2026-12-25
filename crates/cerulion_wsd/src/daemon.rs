@@ -697,7 +697,6 @@ mod tests {
         })
         .await
         .unwrap();
-
         let workspace_lock = WorkspaceLock::acquire(&root).unwrap();
         let (started_tx, started_rx) = mpsc::channel();
         let (finished_tx, finished_rx) = mpsc::channel();
@@ -731,13 +730,37 @@ mod tests {
             .await
             .unwrap();
 
+        let accept = running.accept_handle.as_ref().unwrap().abort_handle();
+        let connection = {
+            let registry = running.connection_tasks.lock().unwrap();
+            let [connection] = registry.tasks.as_slice() else {
+                panic!("fixture must have exactly one connection task");
+            };
+            connection.abort_handle()
+        };
         drop(running);
-        assert!(hygiene::acquire_socket(socket.clone()).is_err());
+        // Cancellation runs asynchronously. With both tasks gone and the
+        // workspace still locked, only the blocked mutation can own the guard.
+        tokio::time::timeout(Duration::from_secs(5), async {
+            while !accept.is_finished() || !connection.is_finished() {
+                tokio::task::yield_now().await;
+            }
+        })
+        .await
+        .expect("daemon tasks did not finish cancelling");
+        assert_eq!(
+            hygiene::acquire_socket(socket.clone())
+                .expect_err("blocking mutation must still hold the singleton")
+                .kind(),
+            io::ErrorKind::AddrInUse
+        );
 
         drop(workspace_lock);
         tokio::task::spawn_blocking(move || finished_rx.recv().unwrap())
             .await
             .unwrap();
+        let node = node_cmd::node_info(&root.join("nodes"), "camera").unwrap();
+        assert!(node.outputs.iter().any(|port| port.name == "image"));
         let (_listener, _replacement_guard) = hygiene::acquire_socket(socket).unwrap();
     }
 }
