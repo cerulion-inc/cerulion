@@ -193,6 +193,11 @@ pub fn publish_message_gated<G>(
     let mut skipped = 0u64;
     let mut gated = false;
     let mut next = Instant::now();
+    // When the first frame's send is entered, after the send gate has run its
+    // checks. A gate that takes long (a client liveness probe) must not make
+    // the later frames overdue, so pacing is re-based on it once the first
+    // frame is out.
+    let mut first_send_entered: Option<Instant> = None;
     while frames < req.times && running.load(Ordering::Relaxed) {
         if frames > 0 {
             next += period;
@@ -201,10 +206,17 @@ pub fn publish_message_gated<G>(
             }
         }
         header.sequence = header.sequence.wrapping_add(1);
-        header.timestamp_ns = transport.clock().now_ns();
-        header.write_to_buf(&mut frame[..WireHeader::SIZE]);
         let mut sent = None;
-        send_gate(&mut || sent = Some(reinject_counted(&injector, &frame)));
+        send_gate(&mut || {
+            if frames == 0 {
+                first_send_entered = Some(Instant::now());
+            }
+            // Stamp after the gate's checks, so a gate that waits (a client
+            // liveness probe) does not make the frame arrive already old.
+            header.timestamp_ns = transport.clock().now_ns();
+            header.write_to_buf(&mut frame[..WireHeader::SIZE]);
+            sent = Some(reinject_counted(&injector, &frame));
+        });
         match sent {
             None => {
                 gated = true;
@@ -212,6 +224,11 @@ pub fn publish_message_gated<G>(
             }
             Some((ReinjectOutcome::Injected { recipients }, attached)) => {
                 frames += 1;
+                if frames == 1 {
+                    if let Some(at) = first_send_entered {
+                        next = at;
+                    }
+                }
                 subscribers = recipients;
                 skipped += attached.saturating_sub(recipients) as u64;
             }

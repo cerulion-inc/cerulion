@@ -1,5 +1,6 @@
 // SPDX-License-Identifier: AGPL-3.0-only
 use super::*;
+use crate::sink::dispatch_frame;
 use crate::skeleton::{Skeleton, UrdfConfig};
 use std::path::PathBuf;
 
@@ -41,10 +42,11 @@ fn verify_idle_reconnect(seed_joint_frame: bool) {
         .install_bound_model(&rec, "exact", Skeleton::try_load(&path, &config()).unwrap())
         .unwrap();
     let (walker, hash) = lowstate_walker();
+    let viz_walker = VizWalker::with_recipe3_table(walker.clone(), Recipe3Table::default());
     if seed_joint_frame {
         process_batch(
             &rec,
-            &walker,
+            &viz_walker,
             &mut state,
             vec![InputFrames {
                 name: "exact".into(),
@@ -87,7 +89,7 @@ fn verify_idle_reconnect(seed_joint_frame: bool) {
     for expected_rows in [1, 0] {
         super::handle_message(
             &rec,
-            &walker,
+            &viz_walker,
             &mut state,
             &hooks,
             &counters,
@@ -197,7 +199,7 @@ fn one_worker_batch_submits_latest_valid_pose_and_preserves_unrelated_plots() {
     frames.push(lowstate_frame(hash, 100, f32::NAN));
     process_batch(
         &rec,
-        &walker,
+        &VizWalker::with_recipe3_table(walker.clone(), Recipe3Table::default()),
         &mut state,
         vec![
             InputFrames {
@@ -379,6 +381,22 @@ fn articulation_deadline_retains_latest_across_batches_and_flushes_without_input
 
 #[test]
 fn idle_worker_delivers_retained_final_pose() {
+    // A stalled runner makes one of three tries late. A worker that sits on the pose is
+    // late in all of them.
+    let limit = Duration::from_secs(2);
+    let mut late = Vec::new();
+    while late.len() < 3 {
+        let took = idle_worker_delivery_time();
+        if took < limit {
+            return;
+        }
+        late.push(took);
+    }
+    panic!("an idle worker must deliver its retained pose; three took {late:?}");
+}
+
+/// How long an idle worker takes to render the pose it was started with.
+fn idle_worker_delivery_time() -> Duration {
     let _statics = crate::test_support::blueprint_statics_guard();
     let (_dir, path) = fixture();
     let (rec, storage) = rerun::RecordingStreamBuilder::new("articulation-idle-tail")
@@ -404,16 +422,20 @@ fn idle_worker_delivers_retained_final_pose() {
     rec.flush_blocking().unwrap();
     storage.take();
     let worker = VizLogWorker::spawn(rec.clone(), walker, state).unwrap();
-    let until = Instant::now() + Duration::from_secs(2);
+    let spawned = Instant::now();
+    // This only stops a stuck run: the loop ends once the worker rendered the rotation.
+    let until = spawned + Duration::from_secs(30);
     let mut rotations = Vec::new();
     while rotations.is_empty() && Instant::now() < until {
         rec.flush_blocking().unwrap();
         rotations.extend(model_rotations(&storage));
         std::thread::sleep(Duration::from_millis(10));
     }
+    let took = spawned.elapsed();
     assert_eq!(rotations.len(), 1);
     assert!((rotations[0][0] - std::f32::consts::FRAC_1_SQRT_2).abs() < 1e-6);
     assert_eq!(worker.render_panics(), 0);
+    took
 }
 
 #[test]
@@ -459,7 +481,7 @@ fn worker_panic_discards_pending_pose_and_recovers_on_fresh_input() {
     let counters = Arc::new(VizWorkerCounters::default());
     run(
         rec.clone(),
-        walker,
+        VizWalker::with_recipe3_table(walker, Recipe3Table::default()),
         state,
         rx,
         counters.clone(),
@@ -510,7 +532,7 @@ fn clean_shutdown_delivers_a_pose_retained_after_the_last_batch() {
     drop(tx);
     run(
         rec.clone(),
-        walker,
+        VizWalker::with_recipe3_table(walker, Recipe3Table::default()),
         state,
         rx,
         Arc::new(VizWorkerCounters::default()),

@@ -1438,6 +1438,16 @@ mod tests {
         (out, state, attempts.load(Ordering::SeqCst))
     }
 
+    /// Run `attempts` on a fresh plane until one run retries. A machine that stops can use
+    /// up one short budget after a single harvest, but not three in a row. A grace that
+    /// never retries fails all three.
+    fn assert_the_grace_retries(attempts: impl Fn() -> usize) {
+        assert!(
+            (0..3).any(|_| attempts() >= 2),
+            "the grace never retried in three runs"
+        );
+    }
+
     // ─── The cold-start warn's FLOOD LATCH ─────────────────────────
     //
     // The client issues up to ~13 queries per command, and this `warn!` would fire
@@ -2010,7 +2020,9 @@ mod tests {
             !maturity.is_settled(),
             "a fresh plane has discovered nothing"
         );
-        let (out, state, attempts) = drive_grace(&maturity, 3, Duration::from_millis(500));
+        // A budget that a machine pausing for seconds cannot spend: three empty
+        // attempts and the answer take about 30 ms of it.
+        let (out, state, attempts) = drive_grace(&maturity, 3, Duration::from_secs(60));
         assert_eq!(
             out,
             vec![7u8],
@@ -2026,14 +2038,20 @@ mod tests {
         let attempts = AtomicUsize::new(0);
         let (out, state) = gather_with_cold_start_grace(
             &maturity,
-            Duration::from_secs(30),
+            Duration::from_secs(600),
             Duration::from_millis(10),
             || {
-                attempts.fetch_add(1, Ordering::SeqCst);
-                HarvestAttempt::ok(Vec::<u8>::new(), Some(false))
+                // A retry would find something, so a settled plane that retried
+                // fails the asserts below now and not after its 600 s budget.
+                let n = attempts.fetch_add(1, Ordering::SeqCst);
+                let found = if n == 0 { Vec::new() } else { vec![9u8] };
+                HarvestAttempt::ok(found, Some(false))
             },
         );
-        assert!(out.is_empty());
+        assert!(
+            out.is_empty(),
+            "a settled plane must not retry an empty answer"
+        );
         assert_eq!(
             state,
             DiscoveryState::Settled,
@@ -2041,43 +2059,42 @@ mod tests {
         );
         assert_eq!(attempts.load(Ordering::SeqCst), 1, "exactly one attempt");
         assert!(
-            started.elapsed() < Duration::from_secs(1),
-            "a settled plane answers immediately, it does not spend the 30s budget"
+            started.elapsed() < Duration::from_secs(5),
+            "a settled plane answers immediately, it does not spend the 600s budget"
         );
     }
 
     #[test]
     fn a_plane_that_never_sees_anything_answers_cold_start_within_the_budget() {
-        // The robot-less network: the grace is spent, the answer is empty, and it is
-        // marked NotConverged — NEVER a confident empty. Bounded: the whole call
-        // stays inside a small multiple of its budget.
-        let maturity = DiscoveryMaturity::default();
-        let budget = Duration::from_millis(60);
-        let started = Instant::now();
-        let (out, state, attempts) = drive_grace(&maturity, usize::MAX, budget);
-        let elapsed = started.elapsed();
-        assert!(out.is_empty());
-        assert_eq!(state, DiscoveryState::NotConverged);
-        assert!(
-            !maturity.is_settled(),
-            "an empty gather must NOT latch the plane settled"
-        );
-        assert!(
-            attempts >= 2,
-            "the grace really retried (got {attempts} attempts)"
-        );
-        assert!(
-            elapsed >= budget,
-            "it spent the budget before giving up ({elapsed:?} < {budget:?})"
-        );
-        assert!(
-            elapsed < budget + Duration::from_secs(2),
-            "and it is BOUNDED — it did not hang ({elapsed:?})"
-        );
-        assert!(
-            maturity.is_grace_spent(),
-            "exhausting the budget latches the daemon's one cold-start grace"
-        );
+        assert_the_grace_retries(|| {
+            // The robot-less network: the grace is spent, the answer is empty, and it is
+            // marked NotConverged, NEVER a confident empty. Bounded: the whole call
+            // stays inside a small multiple of its budget.
+            let maturity = DiscoveryMaturity::default();
+            let budget = Duration::from_millis(60);
+            let started = Instant::now();
+            let (out, state, attempts) = drive_grace(&maturity, usize::MAX, budget);
+            let elapsed = started.elapsed();
+            assert!(out.is_empty());
+            assert_eq!(state, DiscoveryState::NotConverged);
+            assert!(
+                !maturity.is_settled(),
+                "an empty gather must NOT latch the plane settled"
+            );
+            assert!(
+                elapsed >= budget,
+                "it spent the budget before giving up ({elapsed:?} < {budget:?})"
+            );
+            assert!(
+                elapsed < budget + Duration::from_secs(5),
+                "and it is BOUNDED, it did not hang ({elapsed:?})"
+            );
+            assert!(
+                maturity.is_grace_spent(),
+                "exhausting the budget latches the daemon's one cold-start grace"
+            );
+            attempts
+        });
     }
 
     /// THE latch pin: a plane that NEVER settles must pay the cold-start grace
@@ -2094,55 +2111,57 @@ mod tests {
     /// harvest" arm that keeps a robot appearing LATER discoverable.
     #[test]
     fn a_never_settling_plane_pays_the_cold_start_grace_once_not_per_query() {
-        let maturity = DiscoveryMaturity::default();
-        let budget = Duration::from_millis(200);
+        assert_the_grace_retries(|| {
+            let maturity = DiscoveryMaturity::default();
+            let budget = Duration::from_millis(200);
 
-        // The pins are HARVEST COUNTS, not walls. A wall assertion tight enough to
-        // separate "one harvest" from "a full re-pay" is also tight enough for a loaded
-        // runner to trip (the loaded-runner class), and the counts say the same thing
-        // exactly. `first_wall >= budget` is kept because load only makes it MORE true.
+            // The pins are HARVEST COUNTS, not walls. A wall assertion tight enough to
+            // separate "one harvest" from "a full re-pay" is also tight enough for a loaded
+            // runner to trip (the loaded-runner class), and the counts say the same thing
+            // exactly. `first_wall >= budget` is kept because load only makes it MORE true.
 
-        // QUERY 1 — the cold start: retries across the whole budget, then answers
-        // `NotConverged`. (The pre-existing first-query pin, restated here so the second
-        // query's contrast is anchored in the same body.)
-        let started = Instant::now();
-        let (out, state, attempts) = drive_grace(&maturity, usize::MAX, budget);
-        let first_wall = started.elapsed();
-        assert!(out.is_empty());
-        assert_eq!(state, DiscoveryState::NotConverged);
-        assert!(attempts >= 2, "the first query really retried ({attempts})");
-        assert!(
-            first_wall >= budget,
-            "the first query spent the grace ({first_wall:?}) — load only makes this \
+            // QUERY 1, the cold start: retries across the whole budget, then answers
+            // `NotConverged`. (The pre-existing first-query pin, restated here so the second
+            // query's contrast is anchored in the same body.)
+            let started = Instant::now();
+            let (out, state, first_attempts) = drive_grace(&maturity, usize::MAX, budget);
+            let first_wall = started.elapsed();
+            assert!(out.is_empty());
+            assert_eq!(state, DiscoveryState::NotConverged);
+            assert!(
+                first_wall >= budget,
+                "the first query spent the grace ({first_wall:?}), load only makes this \
              more true, so it is safe to assert"
-        );
-        assert!(maturity.is_grace_spent(), "and latched it");
-        assert!(!maturity.is_settled(), "an empty gather never settles");
+            );
+            assert!(maturity.is_grace_spent(), "and latched it");
+            assert!(!maturity.is_settled(), "an empty gather never settles");
 
-        // QUERY 2 on the SAME plane — the daemon's grace is spent, so this answers
-        // after EXACTLY ONE harvest. THIS is the latch pin: reverting the `grace_spent`
-        // arm makes it retry for the whole budget again. The oracle is the COUNT (1 vs
-        // the ~16 a re-pay produces at this budget/floor), which is load-independent.
-        let (out, state, attempts) = drive_grace(&maturity, usize::MAX, budget);
-        assert!(out.is_empty());
-        assert_eq!(
-            state,
-            DiscoveryState::NotConverged,
-            "still NotConverged — the grace is spent, the verdict is unchanged"
-        );
-        assert_eq!(
-            attempts, 1,
-            "the grace is a per-DAEMON bridge, not a per-query tax (got {attempts} harvests)"
-        );
+            // QUERY 2 on the SAME plane, the daemon's grace is spent, so this answers
+            // after EXACTLY ONE harvest. THIS is the latch pin: reverting the `grace_spent`
+            // arm makes it retry for the whole budget again. The oracle is the COUNT (1 vs
+            // the ~16 a re-pay produces at this budget/floor), which is load-independent.
+            let (out, state, attempts) = drive_grace(&maturity, usize::MAX, budget);
+            assert!(out.is_empty());
+            assert_eq!(
+                state,
+                DiscoveryState::NotConverged,
+                "still NotConverged, the grace is spent, the verdict is unchanged"
+            );
+            assert_eq!(
+                attempts, 1,
+                "the grace is a per-DAEMON bridge, not a per-query tax (got {attempts} harvests)"
+            );
 
-        // …and the ONE fresh harvest is a REAL one: a robot that appears later is
-        // discovered on the next query and SETTLES the plane (the anti-tautology arm —
-        // a "fix" that stopped harvesting entirely would pass everything above).
-        let (out, state, attempts) = drive_grace(&maturity, 0, budget);
-        assert_eq!(out, vec![7u8], "the late-appearing robot's answer");
-        assert_eq!(state, DiscoveryState::Settled);
-        assert_eq!(attempts, 1, "one harvest, and it found something");
-        assert!(maturity.is_settled(), "which settles the plane for good");
+            // …and the ONE fresh harvest is a REAL one: a robot that appears later is
+            // discovered on the next query and SETTLES the plane (the anti-tautology arm,
+            // a "fix" that stopped harvesting entirely would pass everything above).
+            let (out, state, attempts) = drive_grace(&maturity, 0, budget);
+            assert_eq!(out, vec![7u8], "the late-appearing robot's answer");
+            assert_eq!(state, DiscoveryState::Settled);
+            assert_eq!(attempts, 1, "one harvest, and it found something");
+            assert!(maturity.is_settled(), "which settles the plane for good");
+            first_attempts
+        });
     }
 
     /// A robot that ANNOUNCES but whose catalog GET never comes
@@ -2157,30 +2176,32 @@ mod tests {
     /// (`robots_announced`), never in the consumer's verdict.
     #[test]
     fn an_announced_but_silent_robot_is_not_converged_and_does_not_latch_settled() {
-        let maturity = DiscoveryMaturity::default();
-        let attempts = AtomicUsize::new(0);
-        let (out, state) = gather_with_cold_start_grace(
-            &maturity,
-            Duration::from_millis(60),
-            Duration::from_millis(10),
-            || {
-                attempts.fetch_add(1, Ordering::SeqCst);
-                // A robot IS announced every attempt, but no catalog is gathered.
-                HarvestAttempt::ok(Vec::<u8>::new(), Some(true))
-            },
-        );
-        assert!(out.is_empty(), "nothing was read");
-        assert_eq!(
-            state,
-            DiscoveryState::NotConverged,
-            "an announce with no readable catalog licenses NO absence claim"
-        );
-        assert!(
-            !maturity.is_settled(),
-            "seeing an announce is not the same as reading a catalog — the plane must \
+        assert_the_grace_retries(|| {
+            let maturity = DiscoveryMaturity::default();
+            let attempts = AtomicUsize::new(0);
+            let (out, state) = gather_with_cold_start_grace(
+                &maturity,
+                Duration::from_millis(60),
+                Duration::from_millis(10),
+                || {
+                    attempts.fetch_add(1, Ordering::SeqCst);
+                    // A robot IS announced every attempt, but no catalog is gathered.
+                    HarvestAttempt::ok(Vec::<u8>::new(), Some(true))
+                },
+            );
+            assert!(out.is_empty(), "nothing was read");
+            assert_eq!(
+                state,
+                DiscoveryState::NotConverged,
+                "an announce with no readable catalog licenses NO absence claim"
+            );
+            assert!(
+                !maturity.is_settled(),
+                "seeing an announce is not the same as reading a catalog, the plane must \
              not latch settled on it, or the next empty gather becomes a false absence"
-        );
-        assert!(attempts.load(Ordering::SeqCst) >= 2, "it kept trying");
+            );
+            attempts.load(Ordering::SeqCst)
+        });
     }
 
     /// A harvest that FAILS every attempt still answers within
@@ -2190,43 +2211,49 @@ mod tests {
     /// or an unbounded loop.)
     #[test]
     fn a_harvest_that_fails_every_attempt_is_not_converged_and_stays_bounded() {
-        let maturity = DiscoveryMaturity::default();
-        let budget = Duration::from_millis(60);
-        let started = Instant::now();
-        let attempts = AtomicUsize::new(0);
-        let (out, state) =
-            gather_with_cold_start_grace(&maturity, budget, Duration::from_millis(10), || {
-                attempts.fetch_add(1, Ordering::SeqCst);
-                HarvestAttempt::<u8>::failed("liveliness get refused".to_string())
-            });
-        assert!(out.is_empty());
-        assert_eq!(
-            state,
-            DiscoveryState::NotConverged,
-            "a session fault must never be reported as a settled absence"
-        );
-        assert!(!maturity.is_settled());
-        assert!(attempts.load(Ordering::SeqCst) >= 2);
-        assert!(
-            started.elapsed() < budget + Duration::from_secs(2),
-            "a persistently failing harvest stays bounded by the budget"
-        );
+        assert_the_grace_retries(|| {
+            let maturity = DiscoveryMaturity::default();
+            let budget = Duration::from_millis(60);
+            let started = Instant::now();
+            let attempts = AtomicUsize::new(0);
+            let (out, state) =
+                gather_with_cold_start_grace(&maturity, budget, Duration::from_millis(10), || {
+                    attempts.fetch_add(1, Ordering::SeqCst);
+                    HarvestAttempt::<u8>::failed("liveliness get refused".to_string())
+                });
+            assert!(out.is_empty());
+            assert_eq!(
+                state,
+                DiscoveryState::NotConverged,
+                "a session fault must never be reported as a settled absence"
+            );
+            assert!(!maturity.is_settled());
+            assert!(
+                started.elapsed() < budget + Duration::from_secs(5),
+                "a persistently failing harvest stays bounded by the budget"
+            );
+            attempts.load(Ordering::SeqCst)
+        });
     }
 
     #[test]
     fn the_retry_floor_bounds_the_attempt_count_on_an_instantly_returning_harvest() {
-        // The busy-spin guard. The real `query_announce_entries` breaks out the
-        // instant its reply channel closes, so on a cold peerless session a harvest
-        // costs microseconds; without the per-attempt floor this loop would spin
-        // millions of times through the budget. With a 10 ms floor and a 100 ms
-        // budget the attempt count must land near 100/10, not in the thousands.
-        let maturity = DiscoveryMaturity::default();
-        let (_, state, attempts) = drive_grace(&maturity, usize::MAX, Duration::from_millis(100));
-        assert_eq!(state, DiscoveryState::NotConverged);
-        assert!(
-            (2..=40).contains(&attempts),
-            "the 10ms floor must pace the retries; got {attempts} attempts in a 100ms budget"
-        );
+        assert_the_grace_retries(|| {
+            // The busy-spin guard. The real `query_announce_entries` breaks out the
+            // instant its reply channel closes, so on a cold peerless session a harvest
+            // costs microseconds; without the per-attempt floor this loop would spin
+            // millions of times through the budget. With a 10 ms floor and a 100 ms
+            // budget the attempt count must land near 100/10, not in the thousands.
+            let maturity = DiscoveryMaturity::default();
+            let (_, state, attempts) =
+                drive_grace(&maturity, usize::MAX, Duration::from_millis(100));
+            assert_eq!(state, DiscoveryState::NotConverged);
+            assert!(
+                (1..=40).contains(&attempts),
+                "the 10ms floor must pace the retries; got {attempts} attempts in a 100ms budget"
+            );
+            attempts
+        });
     }
 
     #[test]

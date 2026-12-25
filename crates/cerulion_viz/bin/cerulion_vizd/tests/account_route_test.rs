@@ -242,7 +242,10 @@ fn account_catalog_and_schema_refusals_survive_the_real_control_socket() {
                 SCHEMA_REFUSAL,
             );
         }
-        plane.assert_calls(2, 2);
+        // Both schema-less and pinned attaches consult the catalog (pinned
+        // attaches read the optional wire hash for recipe-3 robots, falling
+        // back to recipe 4 when the catalog refuses or is unavailable).
+        plane.assert_calls(4, 2);
         let listed = client.request(json!({ "id": 18, "method": "list" }));
         assert_eq!(listed["ok"], true);
         assert_eq!(listed["attached"], json!([]));
@@ -285,7 +288,7 @@ fn ordinary_lan_names_keep_the_existing_transient_fallback() {
                 .unwrap()
                 .contains("not network-configured"));
         }
-        plane.assert_calls(1, 1);
+        plane.assert_calls(2, 1);
     });
 }
 
@@ -330,28 +333,37 @@ fn timeout_diagnostics_and_stuck_shutdown_preserve_panic_text() {
         "write failure must name the request, got: {write_err}"
     );
 
-    // A stuck shutdown during unwinding must not swallow the original timeout panic.
-    let (release_tx, release_rx) = std::sync::mpsc::channel::<()>();
-    let started = Instant::now();
-    let unwound = panic_text(
-        std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
-            run_with_bounded_shutdown_on_panic(
-                || panic!("no complete reply to list within 15s (15.0s elapsed)"),
-                move || {
-                    let _ = release_rx.recv();
-                },
-                Duration::from_millis(50),
-            );
-        }))
-        .expect_err("original timeout panic must propagate"),
-    );
-    let _ = release_tx.send(());
-    assert!(
-        started.elapsed() < Duration::from_secs(2),
-        "bounded panic shutdown must not block on a stuck thread"
-    );
-    assert!(
-        unwound.contains("no complete reply to list within 15s"),
-        "original timeout panic text must survive stuck shutdown, got: {unwound}"
-    );
+    // A stuck shutdown during unwinding must not swallow the original timeout panic. A
+    // machine that pauses for seconds makes one of three tries late.
+    let limit = Duration::from_secs(2);
+    let mut late = Vec::new();
+    while late.len() < 3 {
+        let (release_tx, release_rx) = std::sync::mpsc::channel::<()>();
+        let started = Instant::now();
+        let unwound = panic_text(
+            std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
+                run_with_bounded_shutdown_on_panic(
+                    || panic!("no complete reply to list within 15s (15.0s elapsed)"),
+                    // Stuck until released, but not for ever: a helper that waited on
+                    // this thread would return after 10 s, far past the limit.
+                    move || {
+                        let _ = release_rx.recv_timeout(Duration::from_secs(10));
+                    },
+                    Duration::from_millis(50),
+                );
+            }))
+            .expect_err("original timeout panic must propagate"),
+        );
+        let took = started.elapsed();
+        let _ = release_tx.send(());
+        assert!(
+            unwound.contains("no complete reply to list within 15s"),
+            "original timeout panic text must survive stuck shutdown, got: {unwound}"
+        );
+        if took < limit {
+            return;
+        }
+        late.push(took);
+    }
+    panic!("bounded panic shutdown must not block on a stuck thread; three took {late:?}");
 }

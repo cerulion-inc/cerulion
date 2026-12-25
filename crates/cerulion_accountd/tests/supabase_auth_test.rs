@@ -234,7 +234,7 @@ fn token_with_kid(
         "role": role
     });
     let key = if algorithm == Algorithm::HS256 {
-        EncodingKey::from_secret(b"legacy-secret")
+        EncodingKey::from_secret(b"legacy-secret").expect("a non-empty HMAC fixture key")
     } else {
         let der = base64::engine::general_purpose::STANDARD
             .decode(PRIVATE_KEY_DER_B64)
@@ -293,9 +293,8 @@ fn token(algorithm: Algorithm, subject: &str, issuer: &str, audience: &str, exp:
     )
 }
 
-fn hs256_token(subject: &str, secret: &[u8]) -> String {
-    let header = Header::new(Algorithm::HS256);
-    let claims = serde_json::json!({
+fn hs256_claims(subject: &str) -> serde_json::Value {
+    serde_json::json!({
         "sub": subject,
         "email": "person@example.com",
         "exp": 20_000,
@@ -303,8 +302,54 @@ fn hs256_token(subject: &str, secret: &[u8]) -> String {
         "iss": ISSUER,
         "aud": AUDIENCE,
         "role": "authenticated"
-    });
-    encode(&header, &claims, &EncodingKey::from_secret(secret)).expect("signed HS256 fixture token")
+    })
+}
+
+/// HMAC-SHA256 with an EMPTY key. The key pads to 64 zero bytes, so the
+/// inner and outer pads are the bare ipad and opad bytes.
+fn hmac_sha256_empty_key(message: &[u8]) -> Vec<u8> {
+    use sha2::{Digest, Sha256};
+    let inner = Sha256::new()
+        .chain_update([0x36u8; 64])
+        .chain_update(message)
+        .finalize();
+    Sha256::new()
+        .chain_update([0x5cu8; 64])
+        .chain_update(inner)
+        .finalize()
+        .to_vec()
+}
+
+/// An HS256 token signed with an EMPTY key, built by hand: jsonwebtoken
+/// refuses to sign with an empty HMAC key, but any client can send one.
+fn hs256_token_with_empty_key(subject: &str) -> String {
+    let header = URL_SAFE_NO_PAD.encode(br#"{"typ":"JWT","alg":"HS256"}"#);
+    let claims = URL_SAFE_NO_PAD.encode(hs256_claims(subject).to_string());
+    let signing_input = format!("{header}.{claims}");
+    let signature = hmac_sha256_empty_key(signing_input.as_bytes());
+    format!("{signing_input}.{}", URL_SAFE_NO_PAD.encode(signature))
+}
+
+#[test]
+fn the_empty_key_hmac_matches_the_published_vector() {
+    // HMAC-SHA256 of the empty message under the empty key.
+    let tag = hmac_sha256_empty_key(b"");
+    let hex: String = tag.iter().map(|byte| format!("{byte:02x}")).collect();
+    assert_eq!(
+        hex,
+        "b613679a0814d9ec772f95d778c35fc5ff1697c493715653c6c712144292c5ad"
+    );
+}
+
+#[test]
+fn the_empty_key_hmac_includes_the_message() {
+    // Expected tag computed independently with Python's hmac and hashlib.
+    let tag = hmac_sha256_empty_key(b"nonempty message");
+    let hex: String = tag.iter().map(|byte| format!("{byte:02x}")).collect();
+    assert_eq!(
+        hex,
+        "718e25c5cc5352e48819ce3c9fcc7ce856cbcd224f4b314b29eb18af97b74fbb"
+    );
 }
 
 async fn spawn(
@@ -899,6 +944,117 @@ async fn jwks_without_alg_infers_es256_and_oct_keys_are_rejected() {
     assert_eq!(response.status(), reqwest::StatusCode::UNAUTHORIZED);
 }
 
+fn rs256_fixture() -> (String, Value) {
+    // The fixture contains only public verification material and a signed
+    // token for the test issuer. No private key is needed by the tests.
+    let fixture: Value = serde_json::from_str(include_str!("fixtures/supabase_rs256.json"))
+        .expect("valid RS256 fixture JSON");
+    let component = |name: &str| fixture[name].as_str().expect("RS256 encoded component");
+    (
+        format!(
+            "{}.{}.{}",
+            component("encoded_header"),
+            component("encoded_claims"),
+            component("signature")
+        ),
+        fixture["jwk"].clone(),
+    )
+}
+
+fn verifier_with_jwks(keys: JwkSet) -> SupabaseVerifier {
+    SupabaseVerifier::new(
+        config(None).supabase.expect("configured Supabase"),
+        Arc::new(StaticJwksSource(keys)),
+    )
+}
+
+fn single_jwk(key: Value) -> JwkSet {
+    serde_json::from_value(serde_json::json!({ "keys": [key] })).expect("valid JWK set")
+}
+
+#[tokio::test]
+async fn rs256_requires_valid_key_material_of_the_matching_family() {
+    let (jwt, rsa_key) = rs256_fixture();
+    let valid = verifier_with_jwks(single_jwk(rsa_key.clone()));
+    let claims = valid
+        .verify(&jwt, 100 * SEC_NS)
+        .await
+        .expect("valid RS256 token");
+    assert_eq!(claims.sub, "rsa-fixture-sub");
+
+    let mut malformed = rsa_key;
+    malformed["n"] = Value::String("invalid modulus".to_owned());
+    assert!(matches!(
+        verifier_with_jwks(single_jwk(malformed))
+            .verify(&jwt, 100 * SEC_NS)
+            .await,
+        Err(cerulion_accountd::AccountdError::Unauthorized(_))
+    ));
+    // Same key ID as the RSA token, but this fixture is an EC key.
+    assert!(matches!(
+        verifier_with_jwks(jwks()).verify(&jwt, 100 * SEC_NS).await,
+        Err(cerulion_accountd::AccountdError::Unauthorized(_))
+    ));
+}
+
+#[tokio::test]
+async fn rs256_rejects_a_signature_that_does_not_match() {
+    let flip_middle_bit = |encoded: &str| {
+        let mut bytes = URL_SAFE_NO_PAD.decode(encoded).expect("base64url part");
+        let middle = bytes.len() / 2;
+        bytes[middle] ^= 1;
+        URL_SAFE_NO_PAD.encode(bytes)
+    };
+    let (jwt, rsa_key) = rs256_fixture();
+    let parts: Vec<&str> = jwt.split('.').collect();
+    let [header, claims, signature] = parts[..] else {
+        panic!("a signed JWT has three parts");
+    };
+    let claims_json = URL_SAFE_NO_PAD.decode(claims).expect("base64url claims");
+    let mut other_claims: Value = serde_json::from_slice(&claims_json).expect("JSON claims");
+    other_claims["sub"] = Value::String("someone-else".to_owned());
+    let other_claims = URL_SAFE_NO_PAD.encode(other_claims.to_string());
+    let mut other_key = rsa_key.clone();
+    other_key["n"] = Value::String(flip_middle_bit(rsa_key["n"].as_str().expect("modulus")));
+
+    for (case, token, key) in [
+        (
+            "changed signature",
+            format!("{header}.{claims}.{}", flip_middle_bit(signature)),
+            &rsa_key,
+        ),
+        (
+            "changed claims",
+            format!("{header}.{other_claims}.{signature}"),
+            &rsa_key,
+        ),
+        ("another RSA key", jwt.clone(), &other_key),
+    ] {
+        let result = verifier_with_jwks(single_jwk(key.clone()))
+            .verify(&token, 100 * SEC_NS)
+            .await;
+        assert!(
+            matches!(
+                result,
+                Err(cerulion_accountd::AccountdError::Unauthorized(_))
+            ),
+            "{case} was not refused"
+        );
+    }
+}
+
+#[tokio::test]
+async fn rs256_expiry_allows_sixty_seconds_but_not_sixty_one() {
+    let (jwt, rsa_key) = rs256_fixture();
+    let verifier = verifier_with_jwks(single_jwk(rsa_key));
+    // The signed fixture expires at 200 seconds.
+    assert!(verifier.verify(&jwt, 260 * SEC_NS).await.is_ok());
+    assert!(matches!(
+        verifier.verify(&jwt, 261 * SEC_NS).await,
+        Err(cerulion_accountd::AccountdError::Unauthorized(_))
+    ));
+}
+
 #[tokio::test]
 async fn unsupported_and_tampered_tokens_are_unauthorized() {
     let (addr, _state) = spawn(
@@ -1001,7 +1157,7 @@ async fn empty_hs256_secret_rejects_hs256_tokens() {
     let response = reqwest::Client::new()
         .post(format!("{addr}/v1/auth/supabase/exchange"))
         .json(&serde_json::json!({
-            "access_token": hs256_token("empty-secret-sub", b"")
+            "access_token": hs256_token_with_empty_key("empty-secret-sub")
         }))
         .send()
         .await

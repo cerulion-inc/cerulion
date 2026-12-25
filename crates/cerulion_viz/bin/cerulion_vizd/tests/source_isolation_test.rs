@@ -196,7 +196,9 @@ fn offline_source_reobserve_preserves_healthy_source_refcount_and_oracle_deliver
                 frame[20..24].copy_from_slice(&sequence.to_le_bytes());
                 frame[40..].copy_from_slice(&[0x31, 0x72]);
                 publisher.publish_raw(&frame).unwrap();
-                let deadline = Instant::now() + Duration::from_secs(1);
+                // A liveness bound only: the loop returns as soon as the frame is
+                // drained, so a runner that stalls cannot fail it.
+                let deadline = Instant::now() + Duration::from_secs(30);
                 let mut batch = Vec::new();
                 loop {
                     tap.drain_owned(1, &mut batch).unwrap();
