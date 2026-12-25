@@ -82,23 +82,30 @@ printf 'the archive covers every git source of every lockfile: passed\n'
 
 # fill: one locked, build-free cargo call per lockfile, in its directory, and
 # then every pinned revision looked up in the clone of its own repository. The
-# copy's lockfiles pin a commit of a local repository each, and the stub
-# `cargo` clones that one under the names cargo gives the sources of the
-# lockfile. STUB_FAILS makes a call clone and then fail, so only its status can
+# copy's lockfiles pin each source to the commit of a local repository of its
+# own, and the stub `cargo` clones the ones of its directory under the names
+# cargo gives them. STUB_FAILS makes a call clone and then fail, so only its status can
 # fail `fill`; STUB_CLONES_NO makes a call succeed and clone nothing; and
-# STUB_MISNAMES makes a call clone under another repository's name.
+# STUB_SWAPS makes a call give each clone the name of another source.
 export GIT_CONFIG_GLOBAL=/dev/null GIT_CONFIG_NOSYSTEM=1
 commit_of() {
     git init -q "$work/repo-$1"
     git -C "$work/repo-$1" -c user.name=t -c user.email=t@example.invalid commit -q --allow-empty -m "$1"
     git -C "$work/repo-$1" rev-parse HEAD
 }
-root_commit=$(commit_of root)
-go2_commit=$(commit_of go2)
+iceoryx2_commit=$(commit_of iceoryx2)
+re_grpc_server_commit=$(commit_of re_grpc_server)
+rustdds_commit=$(commit_of rustdds)
 dir=$(copy fill)
-pin() { sed -e "s/^\(source = \"git+.*#\)[0-9a-f]\{40\}\"\$/\1$2\"/" "$1" > "$dir/x" && mv "$dir/x" "$1"; }
-pin "$dir/Cargo.lock" "$root_commit"
-pin "$dir/examples/go2/Cargo.lock" "$go2_commit"
+# pin LOCKFILE REPOSITORY COMMIT: every source of that repository, repinned.
+pin() {
+    sed -e "s/^\(source = \"git+[^\"]*\/$2?[^\"]*#\)[0-9a-f]\{40\}\"\$/\1$3\"/" "$1" > "$dir/x"
+    cmp -s "$dir/x" "$1" && fail "pin: $1 names no $2"
+    mv "$dir/x" "$1"
+}
+pin "$dir/Cargo.lock" iceoryx2 "$iceoryx2_commit"
+pin "$dir/Cargo.lock" re_grpc_server "$re_grpc_server_commit"
+pin "$dir/examples/go2/Cargo.lock" RustDDS "$rustdds_commit"
 mkdir "$dir/bin"
 cat > "$dir/bin/cargo" <<STUB
 #!/bin/sh
@@ -111,10 +118,17 @@ case \$name in
     go2) clones=rustdds ;;
     *) clones="iceoryx2 re_grpc_server" ;;
 esac
-[ "\${STUB_MISNAMES:-}" != "\$name" ] || clones=other
 if [ "\${STUB_CLONES_NO:-}" != "\$name" ]; then
     for clone in \$clones; do
-        git clone -q --bare "$work/repo-\$name" "\$CARGO_HOME/git/db/\$clone-0" || exit 9
+        as=\$clone
+        if [ "\${STUB_SWAPS:-}" = "\$name" ]; then
+            case \$clone in
+                iceoryx2) as=re_grpc_server ;;
+                re_grpc_server) as=iceoryx2 ;;
+                *) as=other ;;
+            esac
+        fi
+        git clone -q --bare "$work/repo-\$clone" "\$CARGO_HOME/git/db/\$as-0" || exit 9
     done
 fi
 [ "\${STUB_FAILS:-}" != "\$name" ] || exit 7
@@ -133,8 +147,8 @@ for name in root go2; do
     STUB_FAILS=$name run_fill "fails-$name" || status=$?
     [ "$status" -eq 7 ] || fail "a cargo call for $name that exits 7 made fill exit $status"
     STUB_CLONES_NO=$name run_fill "absent-$name" && fail "a revision of $name that cargo did not clone passed fill"
-    STUB_MISNAMES=$name run_fill "misnamed-$name" && fail "a revision of $name in another repository's clone passed fill"
-    for case in absent misnamed; do
+    STUB_SWAPS=$name run_fill "swapped-$name" && fail "a revision of $name in another repository's clone passed fill"
+    for case in absent swapped; do
         grep -q "cargo's clones do not hold git+" "$work/$case-$name.out" || fail "$case-$name: the revision is not named"
     done
 done
@@ -142,11 +156,11 @@ done
 # as this run's own, and an older clone of the same name gains the new commits.
 [ "$(cd "$work/home-good/git/db" && printf '%s ' *)" = "iceoryx2-0 re_grpc_server-0 rustdds-0 " ] || fail "fill left: $(ls "$work/home-good/git/db")"
 mkdir -p "$work/home-stale/git/db"
-git clone -q --bare "$work/repo-go2" "$work/home-stale/git/db/rustdds-stale"
+git clone -q --bare "$work/repo-rustdds" "$work/home-stale/git/db/rustdds-stale"
 STUB_CLONES_NO=go2 run_fill stale && fail "a clone already in the cargo home passed for this run's own"
 git init -q --bare "$work/home-stale/git/db/iceoryx2-0"
 run_fill stale || fail "fill beside an older clone failed: $(cat "$work/stale.out")"
-git --git-dir="$work/home-stale/git/db/iceoryx2-0" cat-file -e "$root_commit^{commit}" || fail "an older clone did not gain the pinned commit"
+git --git-dir="$work/home-stale/git/db/iceoryx2-0" cat-file -e "$iceoryx2_commit^{commit}" || fail "an older clone did not gain the pinned commit"
 run_fill stale || fail "a second fill over the same cargo home failed: $(cat "$work/stale.out")"
 [ "$(cd "$work/home-stale/git/db" && printf '%s ' *)" = "iceoryx2-0 re_grpc_server-0 rustdds-0 rustdds-stale " ] || fail "fill beside an older clone left: $(ls "$work/home-stale/git/db")"
 printf 'an older clone is not taken for this run'"'"'s own: passed\n'
