@@ -34,8 +34,9 @@
 //! - **(d) no accumulation** — repeated fresh connects each receive the SAME
 //!   (constant) count of skeleton markers (`SetStoreInfo` + activation): the
 //!   proxy holds ONE copy, nothing accumulates.
-//! - **(e) instant scene** — a fresh viewer receives the statics within a small
-//!   bound of connecting (delivered in the connect-history, not after a wait).
+//! - **(e) instant scene** — a fresh viewer receives the statics before any live
+//!   frame sent from the moment it connects (delivered in the connect-history, not
+//!   after a wait).
 
 use std::collections::BTreeSet;
 use std::net::{Ipv4Addr, SocketAddr, TcpListener};
@@ -417,9 +418,11 @@ fn repeated_connects_do_not_accumulate_skeleton_markers() {
 fn a_fresh_viewer_gets_the_scene_instantly_not_after_a_wait() {
     with_runtime(|| {
         // (e) The scene skeleton is in the connect-history, delivered on connect —
-        // NOT after a heartbeat wait. A fresh viewer receives the static frame
-        // within a small bound of connecting (the removed heartbeat would have
-        // left a ~2 s blank).
+        // NOT after a heartbeat wait (the removed heartbeat would have left a ~2 s
+        // blank). The oracle is ORDER, not a clock: live frames are sent from the
+        // moment of connecting, and a viewer is served its connect-history before
+        // any live frame, so a static frame that arrives after a live one was
+        // delayed. A stalled runner delays both alike and keeps the order.
         let uri = host_proxy(cerulion_vizd::host::server_options());
         let rec = StoreId::random(StoreKind::Recording, "histe");
         let bp = StoreId::random(StoreKind::Blueprint, "histebp");
@@ -427,28 +430,40 @@ fn a_fresh_viewer_gets_the_scene_instantly_not_after_a_wait() {
         send(&prod, &skeleton(&rec, &bp));
         std::thread::sleep(Duration::from_millis(200));
 
-        let connect_at = Instant::now();
         let c = re_grpc_client::stream(uri.clone());
-        // Drain until the first static frame arrives (or a hard bound).
-        let mut saw_static_at: Option<Instant> = None;
-        let deadline = Instant::now() + Duration::from_secs(3);
+        // Liveness bound only: the loop ends as soon as the static frame arrives.
+        let deadline = Instant::now() + Duration::from_secs(30);
         let mut received = Vec::new();
-        while Instant::now() < deadline && saw_static_at.is_none() {
-            if let Ok(sm) = c.recv_timeout(Duration::from_millis(100)) {
+        let mut live_before_static = None;
+        let mut round = 0;
+        while Instant::now() < deadline && !tally(&received).statics.contains("scene/axes") {
+            // A live frame per round; any that reach the viewer before its first
+            // static frame prove the connect-history was not served first.
+            send(
+                &prod,
+                &[temporal_frame(&rec, &format!("live/{round}"), 100 + round)],
+            );
+            round += 1;
+            if let Ok(sm) = c.recv_timeout(Duration::from_millis(50)) {
                 if let Some(re_log_channel::DataSourceMessage::LogMsg(m)) = sm.into_data() {
                     received.push(m);
-                    if tally(&received).statics.contains("scene/axes") {
-                        saw_static_at = Some(Instant::now());
+                    let seen = tally(&received);
+                    if live_before_static.is_none()
+                        && !seen.statics.contains("scene/axes")
+                        && !seen.temporal.is_empty()
+                    {
+                        live_before_static = Some(seen.temporal);
                     }
                 }
             }
         }
-        let elapsed = saw_static_at
-            .expect("the fresh viewer received the static scene frame from the connect-history")
-            .duration_since(connect_at);
         assert!(
-            elapsed < Duration::from_secs(2),
-            "the scene skeleton must arrive on connect (not after a wait), took {elapsed:?}"
+            tally(&received).statics.contains("scene/axes"),
+            "the fresh viewer received the static scene frame from the connect-history"
+        );
+        assert_eq!(
+            live_before_static, None,
+            "the scene skeleton must arrive on connect, before any live frame (not after a wait)"
         );
         drop(prod);
     });

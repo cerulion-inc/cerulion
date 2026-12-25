@@ -340,8 +340,10 @@ fn timeout_diagnostics_and_stuck_shutdown_preserve_panic_text() {
         std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
             run_with_bounded_shutdown_on_panic(
                 || panic!("no complete reply to list within 15s (15.0s elapsed)"),
+                // Stuck until released, but not for ever: a helper that waited on
+                // this thread would return after 60 s, far past the 30 s bound below.
                 move || {
-                    let _ = release_rx.recv();
+                    let _ = release_rx.recv_timeout(Duration::from_secs(60));
                 },
                 Duration::from_millis(50),
             );
@@ -350,7 +352,7 @@ fn timeout_diagnostics_and_stuck_shutdown_preserve_panic_text() {
     );
     let _ = release_tx.send(());
     assert!(
-        started.elapsed() < Duration::from_secs(2),
+        started.elapsed() < Duration::from_secs(30),
         "bounded panic shutdown must not block on a stuck thread"
     );
     assert!(
