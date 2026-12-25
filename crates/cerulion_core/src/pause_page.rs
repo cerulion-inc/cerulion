@@ -746,28 +746,41 @@ mod tests {
     /// The run clock never steps backwards while another thread pauses and resumes
     /// the run as fast as it can: a read that began before a pause must not return a
     /// time later than the value the pause froze.
+    ///
+    /// The reader runs until the toggler has completed a fixed number of flips
+    /// since the reader began, not for a fixed time: a toggler that a loaded host
+    /// schedules late would otherwise leave a window with no racing flip in it, and
+    /// the monotonic check would prove nothing.
     #[test]
     fn the_run_clock_is_monotonic_under_racing_pauses_and_resumes() {
+        use std::sync::atomic::AtomicU64;
+        // Enough racing flips to put many reads on both sides of a transition.
+        const RACING_FLIPS: u64 = 100_000;
+        // Stops a toggler that never runs; a normal run ends on the flip count.
+        const BACKSTOP: Duration = Duration::from_secs(30);
         let t = tag("race");
         let owner = std::sync::Arc::new(MappedPausePage::create_owned(&t).expect("create"));
         let stop = std::sync::Arc::new(std::sync::atomic::AtomicBool::new(false));
+        let flips = std::sync::Arc::new(AtomicU64::new(0));
         let toggler = {
             let page = std::sync::Arc::clone(&owner);
             let stop = std::sync::Arc::clone(&stop);
+            let flips = std::sync::Arc::clone(&flips);
             std::thread::spawn(move || {
-                let mut flips = 0u64;
                 while !stop.load(Ordering::Relaxed) {
                     page.pause();
                     page.resume();
-                    flips += 1;
+                    flips.fetch_add(1, Ordering::Relaxed);
                 }
-                flips
             })
         };
+        let flips_before = flips.load(Ordering::Relaxed);
         let mut last = owner.run_clock_ns();
-        let deadline = std::time::Instant::now() + Duration::from_millis(300);
+        let started = std::time::Instant::now();
         let mut reads = 0u64;
-        while std::time::Instant::now() < deadline {
+        while flips.load(Ordering::Relaxed) - flips_before < RACING_FLIPS
+            && started.elapsed() < BACKSTOP
+        {
             let now = owner.run_clock_ns();
             assert!(
                 now >= last,
@@ -777,10 +790,11 @@ mod tests {
             reads += 1;
         }
         stop.store(true, Ordering::Relaxed);
-        let flips = toggler.join().expect("toggler");
+        toggler.join().expect("toggler");
+        let racing_flips = flips.load(Ordering::Relaxed) - flips_before;
         assert!(
-            flips > 0 && reads > 0,
-            "both sides ran: {flips} flips, {reads} reads"
+            racing_flips >= RACING_FLIPS && reads > 0,
+            "both sides ran: {racing_flips} racing flips, {reads} reads"
         );
     }
 

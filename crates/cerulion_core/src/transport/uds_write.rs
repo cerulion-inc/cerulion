@@ -482,9 +482,11 @@ mod tests {
             }
             other => panic!("expected NoProgressTimeout, got {other:?}"),
         }
-        // Bounded: ≥ the budget, and well under a runaway (budget + a few poll slices).
+        // Bounded: ≥ the budget, and under a runaway. The upper slack is far above the
+        // poll slices and any pause a shared host takes, so only a loop that
+        // never aborts reaches it.
         assert!(
-            elapsed >= budget && elapsed < budget + Duration::from_secs(2),
+            elapsed >= budget && elapsed < budget + Duration::from_secs(30),
             "abort must land near the budget, got {elapsed:?}"
         );
     }

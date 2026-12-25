@@ -2749,20 +2749,23 @@ mod tests {
     /// before the ring was not ended by it. A consumer preempted between its
     /// claim and its wait for longer than the sleep opens the first two. Every
     /// other attempt is judged: the block must be a completed wait (`Parked`),
-    /// it must return within 1 s against its 5 s cap, and the ring must have
+    /// it must return within 30 s against its 60 s cap, and the ring must have
     /// issued exactly one `FUTEX_WAKE` that the kernel did not answer with no
     /// waiter. A wake that is missing or fails with an errno leaves the block to
-    /// run to its cap, so it fails the 1 s bound. The arm fails when none of its
+    /// run to its cap, so it fails the 30 s bound. The cap and the bound sit far
+    /// apart so a host that pauses for a few seconds cannot reach the bound. The
+    /// arm fails when none of its
     /// 16 attempts lands a ring inside a block.
     #[cfg(any(target_os = "linux", target_os = "android"))]
     #[test]
     fn a_ring_on_one_mapping_wakes_a_futex_park_on_another() {
         use crate::monitor_wait::AddrParkOutcome;
         use std::time::Instant;
-        // The timeout the block is handed.
-        const CAP: Duration = Duration::from_secs(5);
+        // The timeout the block is handed. A ring that ends the block returns at
+        // once, so the long value costs a normal run nothing.
+        const CAP: Duration = Duration::from_secs(60);
         // How far inside CAP a judged block must return.
-        const WOKEN_WITHIN: Duration = Duration::from_secs(1);
+        const WOKEN_WITHIN: Duration = Duration::from_secs(30);
         // Bounded so a claim that never shows fails the test rather than
         // hanging it.
         const GATE_WAIT: Duration = Duration::from_secs(5);

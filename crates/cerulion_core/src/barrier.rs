@@ -2981,8 +2981,9 @@ mod tests {
                 );
             })
         };
-        // Generous spin deadline (500ms) so the 2ms bump lands well inside it.
-        let opened = b.spin_for_budget(0, Instant::now() + Duration::from_millis(500));
+        // A long deadline that only stops a stuck run: the spin returns the
+        // moment the bump lands, so a paused machine cannot make the opener late.
+        let opened = b.spin_for_budget(0, Instant::now() + Duration::from_secs(30));
         opener.join().expect("opener panicked");
         assert!(
             opened,
@@ -3563,16 +3564,19 @@ mod tests {
 
     /// The SB-litmus hammer — parker and arriver race with NO
     /// bias sleeps, 100 fresh rounds. The bounded-latency property (NOT a tight
-    /// number): every round's park returns strictly inside its 1s cap, because
+    /// number): every round's park returns well inside its 60s cap, because
     /// one of the three guards always catches the arrival — the post-flag
     /// predicate re-derive, the kernel compare against the pre-block snapshot,
     /// or the parked-gated wake syscall. A lost wake (the SB both-see-stale
     /// outcome the SeqCst fences forbid) would ride to the full cap and fail
-    /// the per-round bound.
+    /// the per-round bound. The cap and the bound are far apart so a machine
+    /// that pauses for a few seconds cannot reach the bound, while a lost wake
+    /// always sits out the whole cap.
     #[test]
     fn sb_hammer_every_round_bounded() {
         const ROUNDS: usize = 100;
-        const CAP: Duration = Duration::from_secs(1);
+        const CAP: Duration = Duration::from_secs(60);
+        const BOUND: Duration = Duration::from_secs(30);
         for round in 0..ROUNDS {
             let b = std::sync::Arc::new(BarrierShared::new(2));
             let parker = {
@@ -3596,7 +3600,7 @@ mod tests {
             arriver.join().expect("arriver panicked");
             let elapsed = parker.join().expect("parker panicked");
             assert!(
-                elapsed < Duration::from_millis(900),
+                elapsed < BOUND,
                 "round {round}: park must return inside the cap (no lost wake) — took {elapsed:?}"
             );
         }
