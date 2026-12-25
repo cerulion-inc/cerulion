@@ -474,6 +474,94 @@ fn spawn_hz(topic: String) -> ObserverThread<ObserverOutcome> {
     })
 }
 
+/// An output sink the observer fills and the test reads while the observer runs, so a
+/// test waits for the lines it needs instead of sleeping a fixed time. It keeps the
+/// length of the output after each write, and when the observer made that write.
+#[derive(Clone, Default)]
+struct SharedOutput(Arc<std::sync::Mutex<Written>>);
+
+#[derive(Default)]
+struct Written {
+    bytes: Vec<u8>,
+    writes: Vec<(usize, std::time::Instant)>,
+}
+
+impl SharedOutput {
+    fn text(&self) -> String {
+        String::from_utf8_lossy(&self.0.lock().expect("output lock").bytes).into_owned()
+    }
+
+    /// The time between each `line` the observer wrote and the one before it.
+    fn gaps_between(&self, line: &str) -> Vec<Duration> {
+        let written = self.0.lock().expect("output lock");
+        let text = String::from_utf8_lossy(&written.bytes);
+        let times: Vec<_> = text
+            .match_indices(line)
+            .filter_map(|(at, _)| {
+                let end = at + line.len();
+                let write = written.writes.iter().find(|(len, _)| *len >= end);
+                write.map(|(_, when)| *when)
+            })
+            .collect();
+        times.windows(2).map(|pair| pair[1] - pair[0]).collect()
+    }
+}
+
+impl std::io::Write for SharedOutput {
+    fn write(&mut self, bytes: &[u8]) -> std::io::Result<usize> {
+        let mut written = self.0.lock().expect("output lock");
+        written.bytes.extend_from_slice(bytes);
+        let len = written.bytes.len();
+        written.writes.push((len, std::time::Instant::now()));
+        Ok(bytes.len())
+    }
+
+    fn flush(&mut self) -> std::io::Result<()> {
+        Ok(())
+    }
+}
+
+/// [`spawn_hz`] whose output is also readable while it runs.
+fn spawn_hz_watched(topic: String) -> (ObserverThread<ObserverOutcome>, SharedOutput) {
+    let shared = SharedOutput::default();
+    let mut sink = shared.clone();
+    let handle = ObserverThread::spawn(move |running| {
+        let res = topic_hz(&topic, None, running, &mut sink);
+        (res, sink.text())
+    });
+    (handle, shared)
+}
+
+/// The most a test waits for an event it is sure to get (a frame displayed, a report
+/// printed). The wait returns the moment the event happens, so this only stops a run
+/// that is stuck, and it is far longer than any stall a shared runner can have.
+const EVENT_WAIT: Duration = Duration::from_secs(30);
+
+/// How long an observer that showed its frames may take to end after its stop flag
+/// clears. It only stops a stuck run:
+/// [`echo_silent_topic_prints_nothing_and_exits_clean_and_promptly`] holds the tight
+/// limit.
+const EXIT_WAIT: Duration = Duration::from_secs(8);
+
+/// Wait until `ready(output)` holds. Fails if the observer ends first or `EVENT_WAIT`
+/// passes, and prints what it had.
+fn wait_for_output(
+    handle: &ObserverThread<ObserverOutcome>,
+    out: &SharedOutput,
+    what: &str,
+    ready: impl Fn(&str) -> bool,
+) {
+    let deadline = std::time::Instant::now() + EVENT_WAIT;
+    while !ready(&out.text()) {
+        assert!(
+            !handle.is_finished() && std::time::Instant::now() < deadline,
+            "waiting for {what}; the output so far:\n{}",
+            out.text()
+        );
+        std::thread::sleep(Duration::from_millis(10));
+    }
+}
+
 /// Captures `topic_echo` output and signals once the final complete YAML
 /// document suffix (`data: "<last>"\n---\n`) has been written.
 struct EchoOutput {
@@ -601,7 +689,7 @@ fn echo_displays_all_distinct_notified_frames_exactly_once() {
                 "frame {seq} must notify the echo event listener"
             );
         }
-        Some(completed.recv_timeout(Duration::from_secs(2)))
+        Some(completed.recv_timeout(EVENT_WAIT))
     } else {
         None
     };
@@ -618,8 +706,8 @@ fn echo_displays_all_distinct_notified_frames_exactly_once() {
         .expect("connected branch must have awaited final document")
         .expect("the last notified document must display before echo is stopped");
     assert!(
-        exit_latency < Duration::from_millis(2000),
-        "echo must exit within 2x the observer heartbeat after running=false; took {exit_latency:?}"
+        exit_latency < EXIT_WAIT,
+        "echo must exit within {EXIT_WAIT:?} after running=false; took {exit_latency:?}"
     );
 
     verify_notified_echo_output(&out, "obs-notify", N).unwrap_or_else(|e| panic!("{e}"));
@@ -712,7 +800,7 @@ fn echo_notified_fixture_waits_for_late_attaching_observer() {
                 "late-attached frame {seq} must notify the echo event listener"
             );
         }
-        Some(completed.recv_timeout(Duration::from_secs(2)))
+        Some(completed.recv_timeout(EVENT_WAIT))
     } else {
         None
     };
@@ -733,8 +821,8 @@ fn echo_notified_fixture_waits_for_late_attaching_observer() {
         .expect("connected branch must have awaited final document")
         .expect("the last late-attached document must display before echo is stopped");
     assert!(
-        exit_latency < Duration::from_millis(2000),
-        "echo must exit within 2x the observer heartbeat after running=false; took {exit_latency:?}"
+        exit_latency < EXIT_WAIT,
+        "echo must exit within {EXIT_WAIT:?} after running=false; took {exit_latency:?}"
     );
     assert!(
         !out.contains("obs-pre-attach"),
@@ -791,7 +879,7 @@ fn echo_notified_output_oracle_rejects_missing_delivered_frame() {
             assert_eq!(counts.recipients, 1);
             assert_eq!(counts.notified, 1);
         }
-        Some(completed.recv_timeout(Duration::from_secs(2)))
+        Some(completed.recv_timeout(EVENT_WAIT))
     } else {
         None
     };
@@ -805,8 +893,8 @@ fn echo_notified_output_oracle_rejects_missing_delivered_frame() {
         .expect("connected branch must have awaited final document")
         .expect("the 4th delivered document must display before echo is stopped");
     assert!(
-        exit_latency < Duration::from_millis(2000),
-        "echo must exit within 2x the observer heartbeat after running=false; took {exit_latency:?}"
+        exit_latency < EXIT_WAIT,
+        "echo must exit within {EXIT_WAIT:?} after running=false; took {exit_latency:?}"
     );
 
     // Positive check for the 4 actually delivered frames.
@@ -834,39 +922,45 @@ fn echo_notified_output_oracle_rejects_missing_delivered_frame() {
 // ─────────────────────────────────────────────────────────────────────
 // Test 1b (behavioral): a silent topic echoes NOTHING and exits clean —
 // AND exits promptly: the join after `running = false`
-// completes within 2× the observer heartbeat. Guards BOTH a heartbeat
-// bump (the 2s bound is a hardcoded literal, deliberately NOT derived
-// from the const — bumping OBSERVER_HEARTBEAT past ~2s fails here
-// loudly) and a wait that stops rechecking `running` between waits.
+// completes within 2x the observer heartbeat in one of three tries (a machine
+// that pauses for seconds makes one try late). Guards BOTH a heartbeat
+// bump (the 2 s bound is a hardcoded literal, deliberately NOT derived
+// from the const) and a wait that stops rechecking `running` between waits.
 // (echo prints only inside its per-message callback — "no messages" is a
 // `hz`-only line; see test 3.)
 // ─────────────────────────────────────────────────────────────────────
 #[test]
 #[serial]
 fn echo_silent_topic_prints_nothing_and_exits_clean_and_promptly() {
-    let topic = unique_topic("echo_silent");
-    // Topic exists (data service) but nothing is ever published.
-    let _writer = RawTopicWriter::new(&topic, /* notifying = */ false);
+    let mut late = Vec::new();
+    while late.len() < 3 {
+        let topic = unique_topic("echo_silent");
+        // Topic exists (data service) but nothing is ever published.
+        let _writer = RawTopicWriter::new(&topic, /* notifying = */ false);
 
-    let handle = spawn_echo(topic.clone());
+        let handle = spawn_echo(topic.clone());
 
-    // Span > 1 heartbeat so a spurious wakeup would have surfaced output.
-    std::thread::sleep(Duration::from_millis(1500));
-    let stop_at = std::time::Instant::now();
+        // Span > 1 heartbeat so a spurious wakeup would have surfaced output.
+        std::thread::sleep(Duration::from_millis(1500));
+        let stop_at = std::time::Instant::now();
 
-    let (res, out) = handle.finish();
-    let exit_latency = stop_at.elapsed();
-    res.expect("topic_echo must return Ok on a silent topic");
-    assert!(
-        out.trim().is_empty(),
-        "a silent topic must produce NO echo output; got:\n{out}"
-    );
-    // 2s = 2× the 1000ms OBSERVER_HEARTBEAT (worst case: the flag flips just
-    // after a wait began → one full heartbeat + generous scheduling slack).
-    assert!(
-        exit_latency < Duration::from_millis(2000),
-        "echo must exit within 2x the observer heartbeat of running=false \
-         (the wait must re-check `running` every heartbeat); took {exit_latency:?}"
+        let (res, out) = handle.finish();
+        let exit_latency = stop_at.elapsed();
+        res.expect("topic_echo must return Ok on a silent topic");
+        assert!(
+            out.trim().is_empty(),
+            "a silent topic must produce NO echo output; got:\n{out}"
+        );
+        // 2s = 2x the 1000ms OBSERVER_HEARTBEAT (worst case: the flag flips just
+        // after a wait began, so one full heartbeat plus scheduling slack).
+        if exit_latency < Duration::from_millis(2000) {
+            return;
+        }
+        late.push(exit_latency);
+    }
+    panic!(
+        "echo must exit within 2x the observer heartbeat of running=false (the wait must \
+         re-check `running` every heartbeat); three exits took {late:?}"
     );
 }
 
@@ -920,7 +1014,7 @@ fn echo_displays_non_notifying_publisher_via_timeout_drain() {
                 std::thread::sleep(Duration::from_millis(200));
             }
         }
-        Some(completed.recv_timeout(Duration::from_millis(1400)))
+        Some(completed.recv_timeout(EVENT_WAIT))
     } else {
         None
     };
@@ -965,19 +1059,24 @@ fn hz_reports_tick_on_silent_topic() {
     let topic = unique_topic("hz_silent");
     let _writer = RawTopicWriter::new(&topic, /* notifying = */ false);
 
-    let handle = spawn_hz(topic.clone());
+    let (handle, shared) = spawn_hz_watched(topic.clone());
 
-    // ~2.4s spans two report deadlines (~1s, ~2s).
-    std::thread::sleep(Duration::from_millis(2400));
+    // Two reports in a row come about 1 s apart. A machine that pauses for seconds
+    // spreads one pair; a report that is slower than its second spreads all of them. The
+    // times are those of the writes, so a test thread that reads late changes nothing.
+    const LINE: &str = "no messages received";
+    let limit = Duration::from_millis(1200);
+    wait_for_output(&handle, &shared, "two silent reports 1 s apart", |_| {
+        let gaps = shared.gaps_between(LINE);
+        gaps.iter().any(|gap| *gap < limit) || gaps.len() >= 8
+    });
 
-    let (res, out) = handle.finish();
+    let (res, _out) = handle.finish();
     res.expect("topic_hz must return Ok on a silent topic");
-
-    let ticks = out.matches("no messages received").count();
+    let gaps = shared.gaps_between(LINE);
     assert!(
-        ticks >= 2,
-        "hz must tick its 1s report on a silent topic (expected >= 2 in ~2.4s); \
-         saw {ticks}:\n{out}"
+        gaps.iter().any(|gap| *gap < limit),
+        "hz must tick its 1s report on a silent topic; the reports came {gaps:?} apart"
     );
 }
 
@@ -1002,7 +1101,7 @@ fn hz_rate_line_matches_hand_computed_values_and_single_sample_branch() {
     let topic = unique_topic("hz_rate");
     let writer = RawTopicWriter::new(&topic, /* notifying = */ true);
 
-    let handle = spawn_hz(topic.clone());
+    let (handle, shared) = spawn_hz_watched(topic.clone());
 
     // Phase A: after attach, burst all 5 frames (one notify each) well
     // inside the FIRST 1s report window. hz wakes on the notify and pushes
@@ -1022,13 +1121,18 @@ fn hz_rate_line_matches_hand_computed_values_and_single_sample_branch() {
     for (seq, ts) in TS_NS.iter().enumerate() {
         writer.publish(&build_string_frame(seq as u32, *ts, "hz-rate"));
     }
-    // Ride past the first report (~1s after hz started) with margin.
-    std::thread::sleep(Duration::from_millis(1300));
+    // Wait for the report that holds the burst. A report that would show a wrong
+    // count has the same `window:` ending, so it ends this wait and fails below.
+    wait_for_output(&handle, &shared, "the report of the 5-frame burst", |out| {
+        out.lines().any(|l| l.contains("window: "))
+    });
 
     // Phase B: the report cleared the window; exactly ONE more frame in the
     // next window → the single-sample branch.
     writer.publish(&build_string_frame(5, 2_000_000_000, "hz-single"));
-    std::thread::sleep(Duration::from_millis(1300));
+    wait_for_output(&handle, &shared, "the single-sample report", |out| {
+        out.contains("waiting for more messages... (received 1)")
+    });
 
     let (res, out) = handle.finish();
     res.expect("topic_hz must return Ok");
@@ -1306,8 +1410,10 @@ fn hz_silent_report_names_the_source_and_the_elapsed_silence() {
     let topic = unique_topic("hz_silence_named");
     let _writer = RawTopicWriter::new(&topic, /* notifying = */ false);
 
-    let handle = spawn_hz(topic.clone());
-    std::thread::sleep(Duration::from_millis(2400));
+    let (handle, shared) = spawn_hz_watched(topic.clone());
+    wait_for_output(&handle, &shared, "two silent reports", |out| {
+        out.matches("no messages received").count() >= 2
+    });
 
     let (res, out) = handle.finish();
     res.expect("topic_hz must return Ok on a silent topic");

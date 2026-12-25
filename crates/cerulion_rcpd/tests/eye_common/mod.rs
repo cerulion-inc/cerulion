@@ -28,6 +28,10 @@ pub struct Reply {
     pub status: u16,
     pub body: String,
     pub delay: Duration,
+    /// When set, the reply is sent once a permit can be taken: the test
+    /// releases it with `add_permits`, so the reply is late by the test's
+    /// choice and not by a wall-clock delay a paused machine could spend.
+    pub hold: Option<Arc<tokio::sync::Semaphore>>,
     pub retry_after: Option<u64>,
 }
 
@@ -41,12 +45,19 @@ impl Reply {
             status,
             body: body.to_string(),
             delay: Duration::ZERO,
+            hold: None,
             retry_after: None,
         }
     }
 
     pub fn after(mut self, delay: Duration) -> Self {
         self.delay = delay;
+        self
+    }
+
+    /// Hold the reply until `gate` has a permit; each reply takes one.
+    pub fn held(mut self, gate: &Arc<tokio::sync::Semaphore>) -> Self {
+        self.hold = Some(Arc::clone(gate));
         self
     }
 }
@@ -116,6 +127,9 @@ async fn handle(
         });
     if !reply.delay.is_zero() {
         tokio::time::sleep(reply.delay).await;
+    }
+    if let Some(gate) = &reply.hold {
+        gate.acquire().await.expect("the gate stays open").forget();
     }
     let mut response = Response::builder()
         .status(reply.status)

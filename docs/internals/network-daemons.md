@@ -450,15 +450,12 @@ rung itself.
   so wire-vs-ament copies of one member never false-refuse. Materialized files
   ride the SAME consent gate as the generated graph: dry-run writes nothing;
   non-TTY requires `--yes`.
-- **Distro / GID matrix**: `jazzy` (default) selects the 16-byte GID world: Iron
-  and newer, which is exactly the rung's functional domain (RIHS01 hashes and the
-  type-description service exist only there). `humble` is the explicit pre-Iron
-  24-byte opt-in. A default build cannot decode pre-Iron participant-entities
-  messages; the resulting empty node table is expected, and every other attach
-  rung is GID-independent.
-- **Executor shape**: discovery and service calls run through the node spinner +
-  async status stream on one `smol::LocalExecutor` (`smol::block_on`), with DDS
-  objects created on the drain thread.
+- **Distro / GID matrix**: `LiveDiscovery` reads `ros_discovery_info` directly
+  through a dual-width CDR decoder (`pei_cdr.rs`) that accepts both 16-byte
+  (Iron/Jazzy+) and 24-byte (Humble/Galactic) GIDs in one binary, without
+  publishing a discovery node on `ros_discovery_info`. The default `jazzy`
+  feature still configures `ros2-client` for `WireServiceAcquirer` (Iron+ only,
+  where RIHS01 hashes and `get_type_description` exist).
 
 ## 12. Test map
 

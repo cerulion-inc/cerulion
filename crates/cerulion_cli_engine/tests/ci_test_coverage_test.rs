@@ -6140,11 +6140,10 @@ fn a_shard_check_step_outside_a_blocking_lint_job_is_named() {
 /// one, a dependency that went red is the other, and a job that runs while
 /// every scanning step inside it skips is the third.
 ///
-/// The file mirrors two settings, the branch protection of `main` and the merge
-/// queue ruleset, and its own header carries the command that regenerates it.
-/// Comparing this file against those two settings on GitHub happens outside
-/// this test, before a pull request enters the merge queue; this walk reads the
-/// file and holds the workflows to it.
+/// The file mirrors the merge queue ruleset on `main`, and its own header
+/// carries the command that regenerates it. Comparing this file against the
+/// ruleset on GitHub happens outside this test, before a pull request enters
+/// the merge queue; this walk reads the file and holds the workflows to it.
 const REQUIRED_CONTEXTS_FILE: &str = "tools/ci/required_contexts.txt";
 
 /// How many names that export carries.

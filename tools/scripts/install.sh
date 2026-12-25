@@ -164,13 +164,8 @@ stable_channel_cleanup() {
 }
 
 stable_channel_abort() {
-    if [ -n "${foreground_child_pid:-}" ]; then
-        terminate_process_tree "$foreground_child_pid"
-        wait "$foreground_child_pid" 2>/dev/null || :
-        foreground_child_pid=""
-    else
-        reap_foreground_children
-    fi
+    trap '' HUP INT TERM
+    cancel_foreground
     stable_channel_cleanup
     exit 1
 }
@@ -373,10 +368,12 @@ lock_claim_is_current() {
 }
 
 run_foreground() {
+    foreground_starting=1
     "$@" &
     run_foreground_pid=$!
     if [ "${CERULION_SELF_TEST_SKIP_CHILD_PID:-0}" -eq 0 ]; then
         foreground_child_pid=$run_foreground_pid
+        foreground_starting=0
     fi
     while kill -0 "$run_foreground_pid" 2>/dev/null; do
         sleep 0.1
@@ -387,20 +384,28 @@ run_foreground() {
         foreground_status=$?
     fi
     foreground_child_pid=""
+    foreground_starting=0
     return "$foreground_status"
 }
 
 terminate_process_tree() {
     process_tree_root=$1
-    process_tree_descendants=$(
+    process_tree_pids=$(
         # Every generation, captured before anything is signalled and listed
         # deepest first: the archive's Rust setup runs its own helpers, so the
         # tree under one foreground child is several levels deep, and killing a
         # parent first reparents its descendants where a later scan misses them.
-        ps -eo pid=,ppid= 2>/dev/null |
-            awk -v root="$process_tree_root" '
-                { parent[$1] = $2 }
+        # Separate -o options keep BusyBox ps from treating ",ppid=" as a header,
+        # and checking for numeric pid/ppid pairs preserves the recorded-pid
+        # fallback when ps is absent or omits parent pids.
+        ps -e -o pid= -o ppid= 2>/dev/null |
+            awk -v root="$process_tree_root" -v installer="$$" -v recorded="${2:-}" '
+                $1 ~ /^[0-9]+$/ && $2 ~ /^[0-9]+$/ {
+                    parent[$1] = $2
+                    valid++
+                }
                 END {
+                    if (parent[root] != installer && !(recorded && valid == 0)) exit
                     depth[root] = 0
                     found = 1
                     max_depth = 0
@@ -419,37 +424,41 @@ terminate_process_tree() {
                             if (depth[pid] == level) print pid
                         }
                     }
+                    print root
                 }
             '
     )
-    for process_tree_pid in $process_tree_descendants; do
+    for process_tree_pid in $process_tree_pids; do
         kill -TERM "$process_tree_pid" 2>/dev/null || :
     done
-    kill -TERM "$process_tree_root" 2>/dev/null || :
 }
 
 reap_foreground_children() {
-    reap_attempt=0
-    while [ "$reap_attempt" -lt 10 ]; do
-        reap_attempt=$((reap_attempt + 1))
-        reap_child_pids=$(
-            ps -eo pid=,ppid= 2>/dev/null |
-                awk -v parent="$$" '$2 == parent { print $1 }'
-        )
-        [ -n "$reap_child_pids" ] || return 0
-        for reap_child_pid in $reap_child_pids; do
-            terminate_process_tree "$reap_child_pid"
-            wait "$reap_child_pid" 2>/dev/null || :
-        done
-        sleep 0.1
+    reap_child_pids=$(
+        ps -e -o pid= -o ppid= 2>/dev/null |
+            awk -v parent="$$" '$1 ~ /^[0-9]+$/ && $2 ~ /^[0-9]+$/ && $2 == parent { print $1 }'
+    )
+    for reap_child_pid in $reap_child_pids; do
+        terminate_process_tree "$reap_child_pid"
+        wait "$reap_child_pid" 2>/dev/null || :
     done
+}
+
+cancel_foreground() {
+    if [ -n "${foreground_child_pid:-}" ]; then
+        terminate_process_tree "$foreground_child_pid" recorded
+        wait "$foreground_child_pid" 2>/dev/null || :
+    elif [ "${foreground_starting:-0}" -eq 1 ]; then
+        # A signal can arrive after the fork but before the pid is saved.
+        reap_foreground_children
+    fi
 }
 
 has_descendant() {
     descendant_root=$1
-    ps -eo pid=,ppid=,stat= 2>/dev/null |
+    ps -e -o pid= -o ppid= -o stat= 2>/dev/null |
         awk -v root="$descendant_root" '
-            {
+            $1 ~ /^[0-9]+$/ && $2 ~ /^[0-9]+$/ {
                 if ($3 !~ /^Z/) {
                     parent[$1] = $2
                 }
@@ -1560,8 +1569,9 @@ case "$*" in
                 exit 7
                 ;;
             blocked)
-                : > "${CERULION_SELF_TEST_CHANNEL_MARKER:?}"
+                # The marker comes last: it proves the pid file is on disk.
                 printf '%s\n' "$$" > "${CERULION_SELF_TEST_CHANNEL_PID:?}"
+                : > "${CERULION_SELF_TEST_CHANNEL_MARKER:?}"
                 while :; do
                     sleep 1
                 done
@@ -1678,12 +1688,37 @@ EOF
     run_blocked_channel_case() {
         blocked_channel_case=$1
         blocked_channel_skip_pid=$2
+        blocked_channel_ps_mode=${4:-}
         blocked_channel_dir="$channel_test_dir/$blocked_channel_case"
         blocked_channel_tmpdir="$blocked_channel_dir/tmp"
         blocked_channel_install_dir="$blocked_channel_dir/install"
         blocked_channel_marker="$blocked_channel_dir/started"
         blocked_channel_pid="$blocked_channel_dir/curl.pid"
         mkdir -p "$blocked_channel_tmpdir" "$blocked_channel_install_dir"
+        blocked_channel_path="$channel_test_bin:$channel_test_previous_path"
+        if [ -n "$blocked_channel_ps_mode" ]; then
+            blocked_channel_real_ps=$(PATH=$channel_test_previous_path command -v ps)
+            blocked_channel_ps_bin="$blocked_channel_dir/ps-bin"
+            mkdir -p "$blocked_channel_ps_bin"
+            cat >"$blocked_channel_ps_bin/ps" <<EOF
+#!/bin/sh
+if [ "$blocked_channel_ps_mode" = single-col ]; then
+    "$blocked_channel_real_ps" -e -o pid=
+    exit \$?
+fi
+for ps_arg in "\$@"; do
+    case "\$ps_arg" in
+        *,*)
+            "$blocked_channel_real_ps" -e -o pid=
+            exit \$?
+            ;;
+    esac
+done
+exec "$blocked_channel_real_ps" "\$@"
+EOF
+            chmod 0755 "$blocked_channel_ps_bin/ps"
+            blocked_channel_path="$blocked_channel_ps_bin:$blocked_channel_path"
+        fi
         blocked_channel_output="$blocked_channel_dir/output"
         blocked_channel_error="$blocked_channel_dir/error"
         TMPDIR="$blocked_channel_tmpdir" \
@@ -1692,7 +1727,7 @@ EOF
         CERULION_SELF_TEST_CHANNEL_MARKER="$blocked_channel_marker" \
         CERULION_SELF_TEST_CHANNEL_PID="$blocked_channel_pid" \
         CERULION_SELF_TEST_SKIP_CHILD_PID="$blocked_channel_skip_pid" \
-        PATH="$channel_test_bin:$channel_test_previous_path" \
+        PATH="$blocked_channel_path" \
             "$0" --dir "$blocked_channel_install_dir" \
             --base-url https://example.test/dist --no-modify-path \
             >"$blocked_channel_output" 2>"$blocked_channel_error" &
@@ -1716,6 +1751,8 @@ EOF
             -print -quit | grep -q .; then
             die "self-test: blocked release channel $blocked_channel_case left a temporary body"
         fi
+        [ -s "$blocked_channel_pid" ] ||
+            die "self-test: blocked release channel $blocked_channel_case recorded no curl pid"
         while IFS= read -r blocked_channel_curl_pid; do
             blocked_channel_attempt=0
             while kill -0 "$blocked_channel_curl_pid" 2>/dev/null; do
@@ -1736,6 +1773,9 @@ EOF
     run_blocked_channel_case blocked-skip-pid 1
     run_blocked_channel_case blocked-nested 0 blocked-nested
     run_blocked_channel_case blocked-nested-skip-pid 1 blocked-nested
+    run_blocked_channel_case blocked-busybox-ps 0 blocked busybox
+    run_blocked_channel_case blocked-busybox-ps-skip-pid 1 blocked-nested busybox
+    run_blocked_channel_case blocked-single-col-ps 0 blocked single-col
     PATH=$channel_test_previous_path
     export PATH
     rm -rf "$channel_test_dir"
@@ -1985,8 +2025,13 @@ EOF
     chmod +x "$signal_bin/mv"
     chmod +x "$signal_bin/launch"
     signal_previous_path=$PATH
-    for signal in HUP INT TERM; do
-        signal_dir="$owner_test_dir/signal-$signal"
+    # Send both signals with the child pid unrecorded to exercise cancellation
+    # in the launch window without relying on when the installer is scheduled.
+    for signal_case in HUP INT TERM HUP-TERM; do
+        signal=${signal_case%%-*}
+        signal_skip_pid=0
+        [ "$signal" = "$signal_case" ] || signal_skip_pid=1
+        signal_dir="$owner_test_dir/signal-$signal_case"
         signal_install_dir="$signal_dir/install"
         signal_ready="$signal_dir/ready"
         signal_release="$signal_dir/release"
@@ -2008,7 +2053,8 @@ EOF
                 "install.sh self-test: skipping INT signal arm because perl is unavailable to reset inherited signal dispositions" >&2
             continue
         fi
-        "$signal_bin/launch" "$0" --version v0.1.0 \
+        CERULION_SELF_TEST_SKIP_CHILD_PID="$signal_skip_pid" \
+            "$signal_bin/launch" "$0" --version v0.1.0 \
             --dir "$signal_install_dir" \
             --base-url "file://$signal_fixture_dir" \
             >"$signal_dir/output" 2>"$signal_dir/error" &
@@ -2027,7 +2073,7 @@ EOF
             sleep 1
         done
         [ "$signal_ready_seen" -eq 1 ] ||
-            die "self-test: $signal install did not reach its in-progress state"
+            die "self-test: $signal_case install did not reach its in-progress state"
         # The stub writes its own pid as the first line of the pid file before
         # it creates the ready file, so that line names the held child here.
         # It is read before the signal is sent: the install's rollback moves
@@ -2036,10 +2082,13 @@ EOF
         signal_held_pid=$(sed -n 1p "$signal_child_pid")
         case "$signal_held_pid" in
         '' | *[!0-9]*)
-            die "self-test: $signal install recorded no held child pid"
+            die "self-test: $signal_case install recorded no held child pid"
             ;;
         esac
         kill "-$signal" "$signal_pid"
+        if [ "$signal_case" = HUP-TERM ]; then
+            kill -TERM "$signal_pid" 2>/dev/null || :
+        fi
         # The install acts on the signal by terminating its foreground child,
         # the held stub. Wait for that child to end, up to the same ceiling as
         # the ready wait, instead of releasing the hold after a fixed delay.
@@ -2056,110 +2105,47 @@ EOF
         : > "$signal_release"
         if [ "$signal_acted" -eq 0 ]; then
             wait "$signal_pid" || :
-            printf '%s\n' "--- $signal install output" >&2
+            printf '%s\n' "--- $signal_case install output" >&2
             cat "$signal_dir/output" "$signal_dir/error" >&2 2>/dev/null || :
-            die "self-test: $signal install did not act on the signal within $signal_attempt s"
+            die "self-test: $signal_case install did not act on the signal within $signal_attempt s"
         fi
         if wait "$signal_pid"; then
-            printf '%s\n' "--- $signal install output" >&2
+            printf '%s\n' "--- $signal_case install output" >&2
             cat "$signal_dir/output" "$signal_dir/error" >&2 2>/dev/null || :
-            die "self-test: $signal install unexpectedly succeeded"
+            die "self-test: $signal_case install unexpectedly succeeded"
         else
             signal_status=$?
         fi
-        case "$signal" in
-        HUP) signal_expected_status=129 ;;
-        INT) signal_expected_status=130 ;;
-        TERM) signal_expected_status=143 ;;
+        case "$signal_case:$signal_status" in
+            HUP:129 | INT:130 | TERM:143 | HUP-TERM:129 | HUP-TERM:143) ;;
+            *)
+                printf '%s\n' "--- $signal_case install output" >&2
+                cat "$signal_dir/output" "$signal_dir/error" >&2 2>/dev/null || :
+                die "self-test: $signal_case install returned unexpected status $signal_status"
+                ;;
         esac
-        if [ "$signal_status" -ne "$signal_expected_status" ]; then
-            printf '%s\n' "--- $signal install output" >&2
-            cat "$signal_dir/output" "$signal_dir/error" >&2 2>/dev/null || :
-            die "self-test: $signal install returned status $signal_status, expected $signal_expected_status"
-        fi
         if has_descendant "$signal_pid"; then
-            die "self-test: $signal install left a descendant process running"
+            die "self-test: $signal_case install left a descendant process running"
         fi
         [ -s "$signal_child_pid" ] ||
-            die "self-test: $signal install did not record its foreground child"
+            die "self-test: $signal_case install did not record its foreground child"
         while IFS= read -r signal_child; do
             if is_running_pid "$signal_child"; then
-                die "self-test: $signal install left a descendant process running"
+                die "self-test: $signal_case install left a descendant process running"
             fi
         done < "$signal_child_pid"
         [ ! -e "$signal_install_dir/.cerulion-install.lock" ] ||
-            die "self-test: $signal install stranded its lock"
+            die "self-test: $signal_case install stranded its lock"
         for binary in cerulion cerulion-netd cerulion-connectd cerulion-remoted cerulion-rcpd; do
             [ "$(cat "$signal_install_dir/$binary")" = "old-$binary" ] ||
-                die "self-test: $signal install did not restore old $binary bytes"
+                die "self-test: $signal_case install did not restore old $binary bytes"
         done
         for leftover_path in "$signal_install_dir"/.cerulion-install.* \
             "$signal_install_dir"/.cerulion-install-lock.*; do
             [ -e "$leftover_path" ] ||
                 continue
-            die "self-test: $signal install left temporary files"
+            die "self-test: $signal_case install left temporary files"
         done
-    done
-    signal_dir="$owner_test_dir/signal-double"
-    signal_install_dir="$signal_dir/install"
-    signal_ready="$signal_dir/ready"
-    signal_release="$signal_dir/release"
-    signal_child_pid="$signal_dir/child.pid"
-    mkdir -p "$signal_dir" "$signal_install_dir"
-    for binary in cerulion cerulion-netd cerulion-connectd cerulion-remoted cerulion-rcpd; do
-        printf '%s\n' "old-$binary" > "$signal_install_dir/$binary"
-    done
-    PATH="$signal_bin:$signal_previous_path"
-    export PATH
-    export CERULION_SELF_TEST_SIGNAL_READY="$signal_ready"
-    export CERULION_SELF_TEST_SIGNAL_RELEASE="$signal_release"
-    export CERULION_SELF_TEST_SIGNAL_CHILD_PID="$signal_child_pid"
-    "$signal_bin/launch" "$0" --version v0.1.0 \
-        --dir "$signal_install_dir" \
-        --base-url "file://$signal_fixture_dir" \
-        >"$signal_dir/output" 2>"$signal_dir/error" &
-    signal_pid=$!
-    signal_ready_seen=0
-    signal_attempt=0
-    while [ "$signal_attempt" -lt 100 ]; do
-        if [ -e "$signal_ready" ]; then
-            signal_ready_seen=1
-            break
-        fi
-        if ! kill -0 "$signal_pid" 2>/dev/null; then
-            break
-        fi
-        signal_attempt=$((signal_attempt + 1))
-        sleep 1
-    done
-    [ "$signal_ready_seen" -eq 1 ] ||
-        die "self-test: double-signal install did not reach its in-progress state"
-    kill -HUP "$signal_pid"
-    kill -TERM "$signal_pid" 2>/dev/null || :
-    sleep 1
-    : > "$signal_release"
-    wait "$signal_pid" || :
-    if has_descendant "$signal_pid"; then
-        die "self-test: double-signal install left a descendant process running"
-    fi
-    [ -s "$signal_child_pid" ] ||
-        die "self-test: double-signal install did not record its foreground child"
-    while IFS= read -r signal_child; do
-        if is_running_pid "$signal_child"; then
-            die "self-test: double-signal install left a descendant process running"
-        fi
-    done < "$signal_child_pid"
-    [ ! -e "$signal_install_dir/.cerulion-install.lock" ] ||
-        die "self-test: double-signal install stranded its lock"
-    for binary in cerulion cerulion-netd cerulion-connectd cerulion-remoted cerulion-rcpd; do
-        [ "$(cat "$signal_install_dir/$binary")" = "old-$binary" ] ||
-            die "self-test: double-signal install did not restore old $binary bytes"
-    done
-    for leftover_path in "$signal_install_dir"/.cerulion-install.* \
-        "$signal_install_dir"/.cerulion-install-lock.*; do
-        [ -e "$leftover_path" ] ||
-            continue
-        die "self-test: double-signal install left temporary files"
     done
     PATH=$signal_previous_path
     export PATH
@@ -4697,6 +4683,8 @@ command -v curl >/dev/null 2>&1 ||
 command -v tar >/dev/null 2>&1 ||
     die "tar is required to install Cerulion"
 
+foreground_child_pid=""
+foreground_starting=0
 if [ -z "$version" ]; then
     stable_channel_quiet=1
     resolve_stable_release "$stable_base_url" ||
@@ -4720,7 +4708,6 @@ archive_name="cerulion-${version#v}-${target}.tar.gz"
 archive_stem=${archive_name%.tar.gz}
 workdir=$(mktemp -d "${TMPDIR:-/tmp}/cerulion-install.XXXXXX") ||
     die "could not create a temporary directory"
-foreground_child_pid=""
 cleanup() {
     status=$?
     rm -rf "$workdir" || status=1
@@ -4730,11 +4717,7 @@ cleanup() {
 interrupt_install() {
     interrupt_status=$1
     trap '' HUP INT TERM
-    if [ -n "${foreground_child_pid:-}" ]; then
-        terminate_process_tree "$foreground_child_pid"
-        wait "$foreground_child_pid" 2>/dev/null || :
-        foreground_child_pid=""
-    fi
+    cancel_foreground
     exit "$interrupt_status"
 }
 trap cleanup EXIT

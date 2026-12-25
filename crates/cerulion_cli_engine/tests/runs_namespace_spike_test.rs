@@ -123,11 +123,17 @@ use cerulion_core::{
 use cerulion_cli_engine::multiprocess::{mint_deployment_ix_config, planning_ix_config};
 use cerulion_netd::egress::{EgressError, EgressPlane, GatewayEgressPlane};
 
-/// The gather window every arm uses. Generous relative to the registry's
-/// republish interval, and never the thing being asserted — a gather EARLY-EXITS
-/// the instant it has heard from every live writer, so a healthy arm returns in
-/// milliseconds and this is only the ceiling on an unhealthy one.
-const WINDOW: Duration = Duration::from_millis(600);
+/// The gather window of every arm that needs the gather to HEAR a live writer. Never the
+/// thing being asserted: a gather EARLY-EXITS the instant it has heard every live
+/// writer, so a healthy arm returns in milliseconds and this is only the ceiling on a
+/// stuck one. It is far longer than a stall on a shared runner, which would otherwise
+/// end the gather as `Incomplete` or with no record.
+const WINDOW: Duration = Duration::from_secs(30);
+
+/// The window of an arm that asserts only that a record is ABSENT. A stall can only
+/// make a gather hear less, so a short window cannot fail such an arm, and it keeps an
+/// arm on the global namespace from waiting on a writer that is not this test's.
+const ABSENCE_WINDOW: Duration = Duration::from_millis(600);
 
 /// How long an arm waits for a just-published run to become gatherable before
 /// reporting that it never did. A liveness ceiling against milliseconds of work:
@@ -497,7 +503,7 @@ fn a_production_minted_run_record_is_gatherable_by_a_netd_shaped_host() {
     // And the production teardown: the record goes, and so does the directory.
     let run_dir_path = descriptor.path().to_path_buf();
     drop(descriptor);
-    let after = serve_side_gather(&host, WINDOW);
+    let after = serve_side_gather(&host, ABSENCE_WINDOW);
     assert!(
         after.records.iter().all(|r| r.run_id != seen.run_id),
         "a dropped RunDescriptor must leave no record: {:?}",
@@ -614,7 +620,7 @@ fn only_a_gather_threading_the_hosts_own_config_sees_that_hosts_run() {
     // Oracle 2: the literal substitution. Neither run is reachable from the global
     // namespace, so a serve side that threaded it would answer a confident
     // "no runs" to a robot that is running one.
-    let global = gather_runs_on_config(iceoryx2::config::Config::global_config(), WINDOW)
+    let global = gather_runs_on_config(iceoryx2::config::Config::global_config(), ABSENCE_WINDOW)
         .expect("gather on the global namespace");
     assert!(
         global

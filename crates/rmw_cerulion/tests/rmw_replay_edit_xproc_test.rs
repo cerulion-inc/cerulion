@@ -417,7 +417,8 @@ unsafe fn edit_topology(rmw: &mut Rmw) {
         rmw.wait(&subs, &guards),
         (vec![false; 4], vec![false, true, true])
     );
-    let deadline = Instant::now() + Duration::from_secs(1);
+    // A liveness bound: the loop ends as soon as the barrier clears.
+    let deadline = Instant::now() + Duration::from_secs(30);
     loop {
         let (ready, g) = rmw.wait(&subs, &guards);
         assert!(
@@ -1285,7 +1286,9 @@ unsafe fn clock_threads(rmw: &mut Rmw, editing: bool) {
             rmw.wait(&[], &[]);
             for value in [1.0, 2.0] {
                 publish(publisher, value);
-                assert_eq!(taken.recv_timeout(Duration::from_secs(2)).unwrap(), value);
+                // A liveness bound: the sample is taken as soon as the replay worker
+                // has run, however long a stalled runner delays it.
+                assert_eq!(taken.recv_timeout(Duration::from_secs(30)).unwrap(), value);
                 rmw.wait(&[], &[]);
             }
             assert_eq!(rmw_destroy_publisher(node, publisher), RMW_RET_OK);
@@ -1408,7 +1411,7 @@ unsafe fn two_executors(rmw: &mut Rmw, editing: bool) {
                 }
                 publish(pub_b, (i * 10) as f64);
                 assert_eq!(
-                    ack_b_rx.recv_timeout(Duration::from_secs(2)).unwrap(),
+                    ack_b_rx.recv_timeout(Duration::from_secs(30)).unwrap(),
                     (i * 10) as f64
                 );
             }

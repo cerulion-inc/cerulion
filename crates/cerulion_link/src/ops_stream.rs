@@ -250,10 +250,11 @@ async fn drive_writer(
             return;
         }
     }
-    // The synchronous half closed the write channel → drain complete; signal a
-    // clean end-of-stream to the peer. `finish()` only errors if the stream was
-    // already closed, which is harmless here.
+    // The synchronous half closed the write channel; drain complete. Signal a
+    // clean end-of-stream to the peer and wait until the peer's QUIC stack
+    // acknowledges all stream bytes and FIN (or resets/closes the connection).
     let _ = send.finish();
+    let _ = send.stopped().await;
 }
 
 /// A synchronous [`Read`] + [`Write`] adapter over a QUIC bidirectional stream,
@@ -330,6 +331,19 @@ impl QuicOpsStream {
     /// runtime context (it uses [`tokio::spawn`]). The returned value is `Send`
     /// and can be moved onto a `spawn_blocking` task.
     pub fn new(send: SendStream, recv: RecvStream) -> Self {
+        Self::new_with_writer_handle(send, recv).0
+    }
+
+    /// Wrap a QUIC bidirectional stream's `(send, recv)` halves in a synchronous
+    /// [`Read`] + [`Write`] adapter and return the writer task's [`JoinHandle`].
+    ///
+    /// After the stream is dropped, awaiting the returned handle waits until
+    /// the writer task has drained queued bytes, called `finish()`, and
+    /// observed peer acknowledgement of the stream data and FIN (or a reset /
+    /// connection close). Callers that own the QUIC connection can await this
+    /// handle before dropping the connection so a final reply is not cut off by
+    /// an immediate `CONNECTION_CLOSE`.
+    pub fn new_with_writer_handle(send: SendStream, recv: RecvStream) -> (Self, JoinHandle<()>) {
         let (read_tx, read_rx) = mpsc::channel::<Vec<u8>>(OPS_STREAM_QUEUE_CAP);
         let (write_tx, write_rx) = mpsc::channel::<Vec<u8>>(OPS_STREAM_QUEUE_CAP);
 
@@ -337,21 +351,20 @@ impl QuicOpsStream {
         let write_err: TerminalErrorSlot = Arc::new(Mutex::new(None));
 
         let reader = tokio::spawn(drive_reader(recv, read_tx, Arc::clone(&read_err)));
-        // Detached on purpose: the writer self-terminates when `write_tx` closes
-        // (drains, `finish()`es, exits), so its handle is not retained here. Its
-        // `JoinHandle` is not `#[must_use]`, so dropping it here is a no-op for
-        // the task (dropping a `JoinHandle` detaches; it does NOT cancel).
-        tokio::spawn(drive_writer(send, write_rx, Arc::clone(&write_err)));
+        let writer = tokio::spawn(drive_writer(send, write_rx, Arc::clone(&write_err)));
 
-        Self {
-            read_rx,
-            read_leftover: Vec::new(),
-            read_pos: 0,
-            read_err,
-            write_tx,
-            write_err,
-            reader,
-        }
+        (
+            Self {
+                read_rx,
+                read_leftover: Vec::new(),
+                read_pos: 0,
+                read_err,
+                write_tx,
+                write_err,
+                reader,
+            },
+            writer,
+        )
     }
 }
 
