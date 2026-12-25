@@ -512,11 +512,10 @@ fn spawn_hz_watched(topic: String) -> (ObserverThread<ObserverOutcome>, SharedOu
 /// that is stuck, and it is far longer than any stall a shared runner can have.
 const EVENT_WAIT: Duration = Duration::from_secs(30);
 
-/// How long an observer may take to end after its stop flag clears. The loops wake every
-/// `OBSERVER_HEARTBEAT` (1 s, pinned by
-/// [`the_observer_heartbeat_is_one_second`]), so a correct stop takes about 1 s plus
-/// whatever a stalled runner adds. A wait that ignores the heartbeat and sleeps a longer
-/// fixed time ends well after this.
+/// How long an observer that showed its frames may take to end after its stop flag
+/// clears. It only stops a stuck run:
+/// [`echo_silent_topic_prints_nothing_and_exits_clean_and_promptly`] holds the tight
+/// limit.
 const EXIT_WAIT: Duration = Duration::from_secs(8);
 
 /// Wait until `ready(output)` holds. Fails if the observer ends first or `EVENT_WAIT`
@@ -536,18 +535,6 @@ fn wait_for_output(
         );
         std::thread::sleep(Duration::from_millis(10));
     }
-}
-
-/// The 1 s heartbeat that every exit bound in this file is measured against. The
-/// constant is private to the engine, so this reads its definition: a bump fails here
-/// by name, which the wide [`EXIT_WAIT`] no longer does.
-#[test]
-fn the_observer_heartbeat_is_one_second() {
-    let source = include_str!("../src/topic_cmd.rs");
-    assert!(
-        source.contains("const OBSERVER_HEARTBEAT: Duration = Duration::from_millis(1000);"),
-        "OBSERVER_HEARTBEAT changed: the exit bounds in this file assume 1 s"
-    );
 }
 
 /// Captures `topic_echo` output and signals once the final complete YAML
@@ -695,7 +682,7 @@ fn echo_displays_all_distinct_notified_frames_exactly_once() {
         .expect("the last notified document must display before echo is stopped");
     assert!(
         exit_latency < EXIT_WAIT,
-        "echo must exit within {EXIT_WAIT:?} (a few heartbeats) after running=false; took {exit_latency:?}"
+        "echo must exit within {EXIT_WAIT:?} after running=false; took {exit_latency:?}"
     );
 
     verify_notified_echo_output(&out, "obs-notify", N).unwrap_or_else(|e| panic!("{e}"));
@@ -810,7 +797,7 @@ fn echo_notified_fixture_waits_for_late_attaching_observer() {
         .expect("the last late-attached document must display before echo is stopped");
     assert!(
         exit_latency < EXIT_WAIT,
-        "echo must exit within {EXIT_WAIT:?} (a few heartbeats) after running=false; took {exit_latency:?}"
+        "echo must exit within {EXIT_WAIT:?} after running=false; took {exit_latency:?}"
     );
     assert!(
         !out.contains("obs-pre-attach"),
@@ -882,7 +869,7 @@ fn echo_notified_output_oracle_rejects_missing_delivered_frame() {
         .expect("the 4th delivered document must display before echo is stopped");
     assert!(
         exit_latency < EXIT_WAIT,
-        "echo must exit within {EXIT_WAIT:?} (a few heartbeats) after running=false; took {exit_latency:?}"
+        "echo must exit within {EXIT_WAIT:?} after running=false; took {exit_latency:?}"
     );
 
     // Positive check for the 4 actually delivered frames.
@@ -910,38 +897,45 @@ fn echo_notified_output_oracle_rejects_missing_delivered_frame() {
 // ─────────────────────────────────────────────────────────────────────
 // Test 1b (behavioral): a silent topic echoes NOTHING and exits clean —
 // AND exits promptly: the join after `running = false`
-// completes within `EXIT_WAIT` (8 s: the 1 s heartbeat plus room for a stalled
-// runner). Guards BOTH a heartbeat bump (`the_observer_heartbeat_is_one_second`
-// pins the const by name) and a wait that stops rechecking `running` between waits.
+// completes within 2x the observer heartbeat in one of three tries (a machine
+// that pauses for seconds makes one try late). Guards BOTH a heartbeat
+// bump (the 2 s bound is a hardcoded literal, deliberately NOT derived
+// from the const) and a wait that stops rechecking `running` between waits.
 // (echo prints only inside its per-message callback — "no messages" is a
 // `hz`-only line; see test 3.)
 // ─────────────────────────────────────────────────────────────────────
 #[test]
 #[serial]
 fn echo_silent_topic_prints_nothing_and_exits_clean_and_promptly() {
-    let topic = unique_topic("echo_silent");
-    // Topic exists (data service) but nothing is ever published.
-    let _writer = RawTopicWriter::new(&topic, /* notifying = */ false);
+    let mut late = Vec::new();
+    while late.len() < 3 {
+        let topic = unique_topic("echo_silent");
+        // Topic exists (data service) but nothing is ever published.
+        let _writer = RawTopicWriter::new(&topic, /* notifying = */ false);
 
-    let handle = spawn_echo(topic.clone());
+        let handle = spawn_echo(topic.clone());
 
-    // Span > 1 heartbeat so a spurious wakeup would have surfaced output.
-    std::thread::sleep(Duration::from_millis(1500));
-    let stop_at = std::time::Instant::now();
+        // Span > 1 heartbeat so a spurious wakeup would have surfaced output.
+        std::thread::sleep(Duration::from_millis(1500));
+        let stop_at = std::time::Instant::now();
 
-    let (res, out) = handle.finish();
-    let exit_latency = stop_at.elapsed();
-    res.expect("topic_echo must return Ok on a silent topic");
-    assert!(
-        out.trim().is_empty(),
-        "a silent topic must produce NO echo output; got:\n{out}"
-    );
-    // Worst case: the flag flips just after a wait began, so one full 1000 ms
-    // OBSERVER_HEARTBEAT, plus the slack of a stalled runner.
-    assert!(
-        exit_latency < EXIT_WAIT,
-        "echo must exit within {EXIT_WAIT:?} (a few heartbeats) of running=false \
-         (the wait must re-check `running` every heartbeat); took {exit_latency:?}"
+        let (res, out) = handle.finish();
+        let exit_latency = stop_at.elapsed();
+        res.expect("topic_echo must return Ok on a silent topic");
+        assert!(
+            out.trim().is_empty(),
+            "a silent topic must produce NO echo output; got:\n{out}"
+        );
+        // 2s = 2x the 1000ms OBSERVER_HEARTBEAT (worst case: the flag flips just
+        // after a wait began, so one full heartbeat plus scheduling slack).
+        if exit_latency < Duration::from_millis(2000) {
+            return;
+        }
+        late.push(exit_latency);
+    }
+    panic!(
+        "echo must exit within 2x the observer heartbeat of running=false (the wait must \
+         re-check `running` every heartbeat); three exits took {late:?}"
     );
 }
 
@@ -1042,19 +1036,25 @@ fn hz_reports_tick_on_silent_topic() {
 
     let (handle, shared) = spawn_hz_watched(topic.clone());
 
-    // Two report deadlines (~1s, ~2s): wait for both ticks, not for a fixed time.
-    wait_for_output(&handle, &shared, "two silent reports", |out| {
-        out.matches("no messages received").count() >= 2
-    });
+    // Two reports in a row come about 1 s apart. A machine that pauses for seconds
+    // spreads one pair; a report that is slower than its second spreads all of them.
+    let mut gaps = Vec::new();
+    let mut last = None;
+    while gaps.iter().all(|gap| *gap >= Duration::from_millis(1400)) && gaps.len() < 4 {
+        let seen = gaps.len() + usize::from(last.is_some());
+        wait_for_output(&handle, &shared, "the next silent report", |out| {
+            out.matches("no messages received").count() > seen
+        });
+        let now = std::time::Instant::now();
+        gaps.extend(last.map(|last| now.duration_since(last)));
+        last = Some(now);
+    }
 
-    let (res, out) = handle.finish();
+    let (res, _out) = handle.finish();
     res.expect("topic_hz must return Ok on a silent topic");
-
-    let ticks = out.matches("no messages received").count();
     assert!(
-        ticks >= 2,
-        "hz must tick its 1s report on a silent topic (expected >= 2 reports); \
-         saw {ticks}:\n{out}"
+        gaps.iter().any(|gap| *gap < Duration::from_millis(1400)),
+        "hz must tick its 1s report on a silent topic; the reports came {gaps:?} apart"
     );
 }
 
