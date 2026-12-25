@@ -1632,9 +1632,9 @@ mod rotation_recovery_tests {
         }
     }
 
-    thread_local! {
-        type BeforeBoundedReadHook = Box<dyn FnOnce(&Path)>;
+    type BeforeBoundedReadHook = Box<dyn FnOnce(&Path)>;
 
+    thread_local! {
         static BEFORE_BOUNDED_READ: std::cell::RefCell<Option<BeforeBoundedReadHook>> =
             const { std::cell::RefCell::new(None) };
     }
