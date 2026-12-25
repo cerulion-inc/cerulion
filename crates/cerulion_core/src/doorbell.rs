@@ -2754,8 +2754,7 @@ mod tests {
     /// waiter. A wake that is missing or fails with an errno leaves the block to
     /// run to its cap, so it fails the 30 s bound. The cap and the bound sit far
     /// apart so a host that pauses for a few seconds cannot reach the bound. The
-    /// arm fails when none of its
-    /// 16 attempts lands a ring inside a block.
+    /// arm fails when none of its 16 attempts lands a ring inside a block.
     #[cfg(any(target_os = "linux", target_os = "android"))]
     #[test]
     fn a_ring_on_one_mapping_wakes_a_futex_park_on_another() {
