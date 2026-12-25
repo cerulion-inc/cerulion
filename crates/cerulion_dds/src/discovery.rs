@@ -513,18 +513,18 @@ mod tests {
     /// The deadline check under a sustained event flood: the flood must NOT
     /// starve the deadline. `futures::future::select` polls recv first, so
     /// without the top-of-loop `Instant` check a perpetually-Ready channel keeps
-    /// the loop consuming events past the window — this test's flooder runs 3 s
+    /// the loop consuming events past the window — this test's flooder runs 60 s
     /// past the 200 ms deadline, and `collect_endpoints` would only return when
-    /// the flooder stopped (elapsed >= ~3.2 s, failing the 1.5 s bound). The
+    /// the flooder stopped (elapsed >= ~60 s, failing the 30 s bound). The
     /// `Instant` check breaks at the deadline regardless of recv readiness.
-    /// Bounds are generous (200 ms window, 1.5 s allowance) so a stalled CI VM
-    /// does not flake the pin.
+    /// The wrong path is 60 s and the bound is 30 s, so a stalled CI VM that
+    /// pauses the right path for seconds cannot be mistaken for it.
     #[test]
     fn sustained_event_flood_cannot_starve_the_deadline() {
         let (tx, rx) = async_channel::bounded::<NodeEvent>(8);
         let window = Duration::from_millis(200);
         let deadline = Instant::now() + window;
-        let flood_stop = deadline + Duration::from_millis(3000);
+        let flood_stop = deadline + Duration::from_secs(60);
 
         let (nodes, participants, closed_early, elapsed) = smol::block_on(async move {
             let ex = smol::LocalExecutor::new();
@@ -546,9 +546,9 @@ mod tests {
         });
 
         assert!(
-            elapsed < Duration::from_millis(1500),
+            elapsed < Duration::from_secs(30),
             "the deadline must bound the collect regardless of recv readiness \
-             (elapsed {elapsed:?}; without the deadline check this runs until the flooder stops at ~3.2 s)"
+             (elapsed {elapsed:?}; without the deadline check this runs until the flooder stops at ~60 s)"
         );
         assert!(!closed_early, "the channel never closed before the break");
         // `TopicDetected` is neither a node (ROS PEI) nor a participant
