@@ -158,8 +158,8 @@ Unmarked crates have no scoped file: use this page plus the area dossier
   runtime-API construction belongs under `tests/` only, never in `examples/` or a doc.
 - No number on a user-facing page without a shipped package behind it: print a figure exactly as
   the package under `docs/benchmarks/results/` prints it (10.45, never 10.4), or ship the package.
-- Plain English: no tracker ids, no typographic dashes in shipped text (a dash you remove lowers
-  that file's line in `tools/scripts/public_surface_dash_ledger.txt`; never raise one).
+- Plain English: no tracker ids or typographic dashes. The dash ledger caps old counts;
+  removals need no ledger edit. Never raise a ceiling.
 - A bulk edit never rewrites the inside of a string literal: fix each by hand and run its tests.
 - Shipped text (docs, examples, comments, test comments, strings) tells the user what works, what
   is experimental, what is not supported and what to do; never how the project was built. Gate

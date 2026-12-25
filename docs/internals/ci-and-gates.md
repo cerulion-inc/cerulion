@@ -611,6 +611,30 @@ test 20 times in a row on one runner, on every event but a merge-queue batch, wi
 step past the checkout gated on `cerulion_netd`'s selection; it reports no required context,
 and `Crate tests (ubuntu-latest)` (`crate-linux-netd`) is the one a merge waits for.
 
+### Reuse merge-queue tests on main
+
+On a push to `main`, `changes` looks up this workflow's successful, completed
+`merge_group` run targeting `main` with exactly the push SHA. It reads the jobs
+of that attempt with `actions: read`. A job can opt in to reuse through
+`needs.changes.outputs.queue_reused`. Every expected matrix leg must have
+succeeded on its push runner label. Every workflow step must have succeeded
+except a skipped path-selection marker or a step gated off on the same
+matrix leg. An overall green run cannot prove that a path-selected job
+actually ran its tests.
+
+Jobs with incomplete proof run as usual. A missing or failed queue run, an
+unavailable API, or an unsupported workflow shape leaves the push with no
+reuse. Pull requests, merge-queue runs and dispatches never consult the API.
+Aggregators still run and accept a skipped part on a push only if the same
+proof names that part. The required context and queue-watchdog part names
+stay the same. The main badge still reports the workflow result.
+
+Any job containing a cache save keeps its existing build and save gates,
+including all legs of a matrix with a writer. The push-only jobs still run.
+The heaphook allocation comparison also runs on push; it uses the previous
+main commit there, which the merge-queue event does not supply. Nightly
+dispatches keep running the full suite.
+
 ### Build once per shard (`tools/scripts/ci_built_tests.py`)
 
 A `cargo test -p X` per package resolves features for X alone, so a leg that runs several
@@ -1089,16 +1113,9 @@ compare) and `actions: write` (the jobs and the cancel). Its oracle,
 
 ## The cache save policy (`CACHE_SAVE_*` in `ci.yml`)
 
-The Actions cache store has a 10 GB free allowance; storage above it is billed, and while the
-account carries a failed payment the service refuses every save into a store above 10 GB
-(measured 2026-09-28: 13 refusals into a 15.8 GB store, then one accepted save into an emptied
-one). One generation of the eight namespaces measured is 17.1 GB (the rmw lanes and the smaller
-tool caches are not in that figure), so the workflows save only what fits and pays: the macOS
-test shards' archive (4.27 GB, shard 0 of `test-macos`; shard 0 ran 28.3 min with a cache hit on
-run 35666419690, against 29 to 44 min across eight 2026-09-27 runs whose cache state is not
-recorded) and the Linux test shards' archive (3.18 GB, shard 0 of `test-linux`; 19 to 28 min
-across runs 36284081039, 36295731007 and 36357164260), 7.45 GB together, on `main` only. Every other `actions/cache/save` step is gated off by default and its job is
-restore-only.
+GitHub enforces the repository's configured cache storage limit separately from this policy.
+The pruning script limits stale generations and does not enforce a byte quota. Workflows
+enable saves for selected namespaces; the rest only restore caches.
 
 The policy is two workflow-level `env` values, each defaulting from a repository variable:
 
@@ -1118,17 +1135,18 @@ The policy is two workflow-level `env` values, each defaulting from a repository
   `github.event.pull_request.head.repo.full_name == github.repository`.
 
 Before every save of a lockfile-keyed archive (the tool caches are exempt, below)
-`tools/scripts/ci_cache_prune.sh "<the save key>"` runs: it keeps exactly that key and deletes
-every other entry of the namespace (stale lockfile generations, `pr` scoped entries, legacy
-unqualified keys), so the store never holds two archives of one namespace and a lockfile change
-costs one generation, never two. The jobs that prune carry
+`tools/scripts/ci_cache_prune.sh "<the save key>"` keeps that key and normally deletes the
+other entries in its namespace. The shared `cargo-Linux-main-` cache keeps one previous
+generation until the replacement is listed, since split Linux jobs restore that prefix while
+new uploads are in flight. If the upload fails, the fallback remains. The next main prune
+that sees the replacement can delete the fallback. The jobs that prune carry
 `permissions: {contents: read, actions: write}`; nothing else does.
 
 The prune's gate is WIDER than the save's, deliberately: the branch clause and the merge-queue
 clause, never the namespace list. Every default-branch run of a job that has a prune step
-prunes, whether or not its namespace may save, and keeps exactly that job's current key even
-when no entry under that key exists -- so a restore-only namespace is emptied rather than left
-holding archives nothing will ever replace. Nothing else reclaims them: a pull request's restore
+prunes, whether or not its namespace may save. A restore-only namespace is emptied rather
+than holding archives nothing will replace; the shared Linux fallback applies only when that
+namespace is enabled for saves. Nothing else reclaims them: a pull request's restore
 refreshes an entry's last-access time, so GitHub's seven-day idle eviction never fires on a
 stale archive that pull requests keep reading.
 
@@ -1140,9 +1158,8 @@ Three rules inside the script keep a prune from deleting what another run still 
   skip its own save as an exact hit, leaving the namespace empty. A run behind the tip deletes
   nothing and saves nothing: the prune step writes `proceed=false` to its `$GITHUB_OUTPUT` and
   every save step tests `steps.cache-prune.outputs.proceed == 'true'`, because a run that skipped
-  the prune and uploaded anyway would leave two generations of its namespace resident (14.90 GB
-  across the two shard namespaces, over the allowance, with the next save refused). The next tip
-  run prunes what it left.
+  the prune and uploaded anyway could crowd out the tip's archive. The next tip run prunes
+  stale generations.
 * **The clock guard.** The prune records the UTC second it began -- before the tip check, which
   is a network round trip a newer run can save during -- and deletes only entries created strictly
   earlier than that. An entry that appeared while the prune was
@@ -1205,7 +1222,7 @@ invocation reported clean. The rules: the gate names the key's namespace (R1); i
 main-only clause with its fork condition (R2); the prune step directly precedes the save with
 the byte-identical key under `id: cache-prune`, an explicit sweep prefix is exactly the key text
 before the generation segment, and the save's condition is the prune's own plus the cache-hit test
-in front and the prune's `proceed` output and the namespace gate behind (R3); the job permission is declared (R4); the default literal is
+in front and the prune's `proceed` output and the namespace gate behind (R3); the job permission is declared (R4, with `actions: read` for the CI classifier's run lookup); the default literal is
 unchanged (R5); a save is never reachable from a merge-queue run (R6); the save is the job's
 last step (R7); every gate is a conjunction of clauses from a closed set, each at most once,
 with no top-level `||` (R8 -- which is what stops `... || true` from turning a gate off while
@@ -1251,8 +1268,7 @@ and the target trim's self-test, before the checker reads the real files.
 | `tools/scripts/ci_pkg_shard.py --self-test` | deterministic total-and-disjoint LPT package test sharding, single-binary `--split-test` sharding, `--anchor`/`--lib-anchor` feature unification with `--exec-only` filtering, per-shard prereq binary/fixture detection, and workflow shard-coverage checks (`--check-workflow`) | n/a |
 | `tools/scripts/ci_restore_git_mtime.py --self-test` | strict exact-mode git mtime restoration across 4 scenarios over a synthetic checkout and target cache: fail-closed skip when `.ci-cache-base-sha` is absent even on a PR merge commit, `--stamp` recording HEAD SHA on a clean tree and skipping on a dirty tree, exact mode over distinct `diff_paths` (including non-ASCII paths), dirty files, both sides of staged renames, and tracked symlinks, and fail-closed handling of non-UTF-8, embedded NUL, invalid hex, and unknown-commit stamps | n/a |
 | `tools/scripts/ci_selected_packages.py --self-test` | the reverse CARGO-DEPENDENCY closure of a set of touched packages, over hand-built metadata documents and over this workspace, with normal, build and dev edges followed, a renamed dependency keyed by its package name, and an unknown name refused. A document that is not an object carrying `packages` (a list), `workspace_members` (a list) and `version` is refused with exit 2 and one line naming the field, in every mode including `--all`, so no caller reads an empty selection as the answer. It does NOT prove that the selected set is everything a change can break: see below | n/a |
-| `tools/scripts/ci_test_router.py --self-test` | a hand-built workspace with every selection written out beside it: own sources through `mod`, inline and `cfg(test)` modules and `include_str!`; a dev-dependency source selecting only the binaries that name it, and its manifest selecting every binary of the package that dev-depends on it; a daemon spawned from library code through a `const` reaching every linker transitively, and a thread named like a daemon reaching none; a proc-macro consumer's manifest; a cdylib found by its table row and by a literal; a one-file crate-path read; build-script inputs and a file the script does not name; an unresolvable `mod` widening its target; the doc-pin markers; `Cargo.lock` narrowed through a normal and through a dev-dependency; the root manifest's tables and its comments; every global input; the empty change; and every row run twice, in reverse order and under two hash seeds, byte-identical. It reads no file of this checkout; `--live-check`, run in `router-shadow`, pins shapes the real tree keeps. The run ends on a case-count floor | n/a |
-| `tools/scripts/ci_router_escapes.py --self-test` | hand-written nextest and libtest logs and TSV extracts: a failure in a skipped binary is an escape and in a selected one is caught, a failure that passed on a rerun at the same head or that a flake issue names (by binary, target or failing test) is a flake and nothing else is, a retry that passed is no failure, a library that failed to compile is an escape only when no selected binary builds it, a failure no binary owns is unplaced, a skipped binary with no verdict is unverified, and two runs give the same document | n/a |
+| `tools/scripts/ci_test_router.py --self-test` | a hand-built workspace with every selection written out beside it: own sources through `mod`, inline and `cfg(test)` modules and `include_str!`; a dev-dependency source selecting only the binaries that name it, and its manifest selecting every binary of the package that dev-depends on it; a daemon spawned from library code through a `const` reaching every linker transitively, and a thread named like a daemon reaching none; a proc-macro consumer's manifest; a cdylib found by its table row and by a literal; a one-file crate-path read; build-script inputs and a file the script does not name; an unresolvable `mod` widening its target; the doc-pin markers; `Cargo.lock` narrowed through a normal and through a dev-dependency; the root manifest's tables and its comments; every global input; the empty change; and every row run twice, in reverse order and under two hash seeds, byte-identical. It reads no file of this checkout; The run ends on a case-count floor | n/a |
 | `tools/scripts/leak_scan.py --self-test` | every generic class on every surface, the redacted private output contract, exit codes, allowlist and pragma rules, the self-scan | n/a |
 | `tools/scripts/install_hooks.sh --self-test` | the hooks refuse a planted leak and a planted message, pass a clean commit, cover a worktree without `tools/hooks`, and uninstall cleanly | n/a |
 | `tools/scripts/test_nightly_full_run.sh` | the oracle table for `tools/scripts/nightly_full_run.sh`: every issue write of both modes (none, open, comment, comment and close) with its exact text; the run id taken from the dispatch's answer, and found by listing when the answer has none, late, by either actor field, and never a person's dispatch; a dispatch that errors after starting a run is not sent again, one that starts nothing is, and three that start nothing are refused; attempt 1 read by number when someone reran the run by hand, and the nightly's own rerun read at the attempt it started after a rerun by hand; a rerun's attempt answering 404 until it exists; a rerun that reads `completed` on the old attempt for a moment, a refused rerun, a rerun unfinished at the 330-minute deadline and none requested past it; a neutral job and a jobs page cut at 100; the alarm's findings, its silence while a nightly is in progress or in the workflow's first 26 hours, and its once-a-day limit; every refusal; and the same fixtures giving the same calls and text twice. The run ends on a case-count floor | n/a |
@@ -1290,16 +1306,19 @@ shared documentation and tool trees (`docs`, `tools`, `.github`, `benches`,
 `ci.yml`. Cross-crate source literals and dlopen fixtures are an open class. They
 have to be pinned before any CI test step is gated on the selection.
 
-## The per-binary test router (shadow mode)
+## Stable Rust in CI
 
-`router-shadow` (`Test router (shadow)`) runs on every pull request and merge-queue run.
-It computes, with `tools/scripts/ci_test_router.py`, which test binaries of the root
-workspace a change can affect, prints one line per binary, and uploads the answer as the
-`router-shadow-<run id>-<attempt>` artifact. It ROUTES NOTHING: no job `needs:` it, no step
-reads its output, it is not a required context, and every job runs exactly the tests it
-runs without it. On a pull request it diffs against the base the `changes` job resolves; in
-the merge queue against `merge_group.base_sha`, so an entry is scored on everything its run
-built on top of `main`.
+Jobs that use stable Rust call `./.github/actions/setup-rust` after checkout.
+The action reads `tools/ci/rust_stable.txt`, which also supplies the compiler
+version for the emulated Foxy installer and the host side of the compiler skew
+check. Edit the file to change the version. The MSRV, release-compatibility and
+nightly lanes keep their separate compiler selections.
+
+## The per-binary test router
+
+Run `tools/scripts/ci_test_router.py --base BASE --head HEAD` to inspect which
+test binaries a change can affect. The result does not route CI tests.
+The Python client path classifier still runs in CI through `--python-client`.
 
 A binary is named the way nextest names it (`pkg`, `pkg::test`, `pkg::bin/name`,
 `pkg::example/name`, and `pkg::doctest/<lib>` for the doctests). It is selected when a
@@ -1354,33 +1373,3 @@ target file the head lacks, or a file cargo would make a target that the metadat
 list), and any path no rule claims. The separate cargo workspaces (`examples/*`, `benches/*`,
 `crates/cerulion_py`, the fuzz and Android runtime workspaces) are one unit each, selected
 by a path inside them, a changed workspace library or binary, or a changed shared tree.
-
-THE ESCAPE CRITERION. Run by hand on the artifact and the run's job logs,
-`tools/scripts/ci_router_escapes.py --selection <artifact> <job logs>` reads the same run's
-verdicts (nextest status lines, libtest blocks, cargo's rerun
-and compile-failure lines, or the `per_test.tsv` and `per_binary.tsv` extracts) and lists
-every binary that failed while the selection skipped it, as one of two kinds. It is a
-FLAKE when it passed on a later attempt at the same head (`--reruns`, a JSON object of the
-selection's `head` commit, the merge commit on a pull request, to binary ids) or when a
-flake issue, open or closed, names it (`--issues`, a JSON object of key to issue numbers;
-a key is a binary id, a target name only one binary carries, or a binary id and a full
-failing test path separated by a space, and an ambiguous key is refused); the two maps are
-files, so a score is offline and repeatable. Every other one is an ESCAPE. A libtest binary whose
-`Running` line has no `test result:` line before its step ends died, hung or was cancelled,
-and counts as failed, and so does a nextest test whose last status is a word the scorer
-does not know (a `SLOW` in the list after `Summary` is a slow pass). A nextest run with no
-`Summary`, a test list nextest could not build, and a step that failed with no binary named
-are unplaced. A failure it cannot place on a binary is UNPLACED and fails the score
-like an escape (exit 1). A skipped binary with no verdict in the logs it was given is
-UNVERIFIED (exit 3 when nothing else is wrong), because only a job's own log shows its
-tests ran: read every job's log by its name, never the aggregate result of a matrix job,
-which cannot show a leg that never ran. Shadow escapes must be 0 over the shadow period
-before any job is routed, and a maintainer reviews the shadow data, flakes included,
-before any routing lands. A run that left no `router-shadow` artifact counts against the
-period: its selection cannot be scored.
-
-The router's self-test in `lint-gates` reads only its fixture. `router-shadow` first runs
-`ci_test_router.py --live-check`, which pins shapes the real tree keeps (the vizd binary
-reached through `viz_client.rs`, the empty change selecting nothing, a head other than the
-checkout refused), so a change to the tree reds that unrequired job and never `Lint`. The
-selection is computed and uploaded even when the live check fails.
