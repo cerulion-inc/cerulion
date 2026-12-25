@@ -1307,7 +1307,8 @@ fn run_live_places_the_armed_epoch_at_the_shared_start_epoch_exactly() {
         rt.run_live(&std::sync::atomic::AtomicBool::new(false))
             .expect("run_live with a pre-flipped running flag runs no step");
         let took = started.elapsed();
-        if took >= AT_ONCE {
+        if real_ns() >= epoch {
+            // Past its epoch, a late run may start its own timeline.
             slow.push(took);
             rt.shutdown();
             continue;
@@ -1321,7 +1322,10 @@ fn run_live_places_the_armed_epoch_at_the_shared_start_epoch_exactly() {
         );
         assert_eq!(fires.load(Ordering::SeqCst), 0, "zero steps ran");
         rt.shutdown();
-        return;
+        if took < AT_ONCE {
+            return;
+        }
+        slow.push(took);
     }
     panic!(
         "a pre-flipped running flag ends the wait at once, yet every one of {ATTEMPTS} runs \

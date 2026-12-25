@@ -230,18 +230,21 @@ fn no_mirror_desk_settles_at_once_without_ringing_the_doorbell() {
     );
 
     let window = Duration::from_secs(60);
-    let started = Instant::now();
-    let got = reader.gather_mirror_provenance(window).expect("gather");
-    let elapsed = started.elapsed();
+    // A stalled machine slows one gather. A gather that waits is slow every time.
+    let gathers = [(); 3].map(|()| {
+        let started = Instant::now();
+        let got = reader.gather_mirror_provenance(window).expect("gather");
+        assert!(
+            got.is_empty(),
+            "a desk with no mirror gathers nothing: {got:?}"
+        );
+        started.elapsed()
+    });
 
     assert!(
-        elapsed < window / 6,
+        gathers.iter().min() < Some(&Duration::from_secs(1)),
         "a desk with no mirror writer must not pay the gather window \
-         (elapsed {elapsed:?}, window {window:?})"
-    );
-    assert!(
-        got.is_empty(),
-        "a desk with no mirror gathers nothing: {got:?}"
+         (gathers took {gathers:?}, window {window:?})"
     );
     assert_eq!(
         rings_heard(&listener),
