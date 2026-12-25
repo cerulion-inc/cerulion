@@ -2532,6 +2532,32 @@ fn typed_listing_on_run_ingress_rejects_daemon_mirror_takeover_during_wait() {
         "type_local_topics must finish open_genuine_local(&topic) and open the following sentinel topic before run-gateway teardown"
     );
 
+    // Prove `open_genuine_local(&topic)` returned `LocalOpen::Opened` (not
+    // `LocalOpen::Failed` or `LocalOpen::Absent`, which would leave 0
+    // subscribers on `{topic}/data` while still letting the sentinel open).
+    {
+        let probe_node = iceoryx2::node::NodeBuilder::new()
+            .config(&observer_mgr.iox_config())
+            .create::<RawService>()
+            .expect("probe iceoryx2 node");
+        let data_name: iceoryx2::service::service_name::ServiceName = format!("{topic}/data")
+            .as_str()
+            .try_into()
+            .expect("run-ingress data service name");
+        let data_service = probe_node
+            .service_builder(&data_name)
+            .publish_subscribe::<[u8]>()
+            .open()
+            .expect("run-ingress data service must exist while listing holds subscriber");
+        assert_eq!(
+            data_service.dynamic_config().number_of_subscribers(),
+            1,
+            "type_local_topics must hold an open subscriber on the run-ingress topic before teardown"
+        );
+    }
+
+    let takeover_start = std::time::Instant::now();
+
     // Tear down the run gateway mid-wait and let a daemon mirror claim the
     // freed publisher slot and inject a valid `std_msgs/String` frame.
     gw_mgr.unregister_ingress_topic(&topic).unwrap();
@@ -2547,14 +2573,27 @@ fn typed_listing_on_run_ingress_rejects_daemon_mirror_takeover_during_wait() {
         )
         .expect("daemon mirror claims freed publisher slot during TYPED_LISTING_WAIT");
     let daemon_frame = build_string_frame(1, 1_000, "daemon-type-spoof");
-    daemon_injector.reinject_raw(&daemon_frame);
+    // Prove the daemon frame was physically delivered to the listing's open
+    // subscriber on `{topic}/data` (`recipients == 1`), not dropped with 0
+    // subscribers as would happen under `LocalOpen::Failed`.
+    assert_eq!(
+        daemon_injector.reinject_raw(&daemon_frame),
+        cerulion_core::transport::network::ReinjectOutcome::Injected { recipients: 1 },
+        "daemon mirror frame must be delivered to the listing's open run-ingress subscriber"
+    );
     // Also send one frame on the sentinel topic so `type_local_batch` finishes
     // promptly instead of waiting out the full 1 s deadline on the sentinel.
     sentinel_writer.publish_with_counts(&build_string_frame(1, 1_000, "sentinel"));
 
     let typed = listing_thread.join().unwrap();
+    let takeover_elapsed = takeover_start.elapsed();
     drop(daemon_injector);
     drop(sentinel_writer);
+
+    assert!(
+        takeover_elapsed < Duration::from_millis(800),
+        "daemon frame must wake first_schema_hash and fail via check_run_ingress_sample well before the 1 s TYPED_LISTING_WAIT deadline (elapsed={takeover_elapsed:?})"
+    );
 
     assert_eq!(typed.topics.len(), 2);
     assert_eq!(
