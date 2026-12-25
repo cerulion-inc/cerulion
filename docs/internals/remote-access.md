@@ -539,7 +539,8 @@ binds each session to its pairing key over an authenticated transport and
 authorizes each peer and each demanded topic, with revocation. Its wire protocol
 carries the observe direction only (robot to desk topic data). The teleop
 command direction is classified (`teleop` needs `CAP_TELEOP`) but has no
-handler, so no verb takes the control lease or runs under the deadman. The
+handler. The ops protocol's `acquire-lease`, `renew-lease`, `release-lease`
+and `lease-status` verbs take and report the control lease. The
 ops protocol still runs the verbs the robot registers (for example `restart` and
 `engage-estop`), the act verbs among them (§5.1): with `CAP_TELEOP` and
 role ≥ OPERATOR a desk publishes a message on a robot topic (`topic-publish`) or
@@ -613,9 +614,14 @@ preempting an active operator lease additionally requires role `OWNER`.
   TLS-authenticated device key, not the QUIC connection id; e-stop is robot
   state persisting across reconnects until cleared, and a different paired key
   cannot take the floor from the first engager (`crates/cerud/tests/lease_test.rs`
-  pure; `estop_starvation_test.rs` e2e). The deadman window is
-  `LEASE_DEADMAN_WINDOW_MS_ROBOT_CONFIRM` (500 ms); it requires validation
-  against the deployed robot's own stopping behavior before it can be relied on.
+  pure; `estop_starvation_test.rs` e2e). `acquire-lease` sets the lease TTL
+  with `ttl_ms` (30 s by default, 100 ms to 5 minutes). The deadman window
+  `LEASE_DEADMAN_WINDOW_MS_ROBOT_CONFIRM` (500 ms) is the lease state's default
+  window, used as the TTL only when a lease is granted with none. A lease that
+  is not renewed within its TTL lapses. The lapse is noticed only when a later
+  request calls `poll_deadman`, whose result every non-test caller discards, and
+  it frees the lease without sending any stop to the robot. Only an explicit
+  e-stop makes `cerulion-rcpd` publish an `estop` frame.
   See `docs/remote_plane.md`; the doc's figure is pinned against the constant by
   `crates/cerud/tests/constants_test.rs`.
 - **Receipts**: every ops request is authorized, dispatched and receipted into
@@ -656,11 +662,37 @@ stopped before its request goes out sends none, and a publish sends each
 frame, and a call its request, only while it holds the lease's lock and reads
 the latch clear. The rcp plane shares this latch: an rcp `estop` engages it,
 and while it is engaged rcp tool calls other than `estop` are refused (the rcp
-plane below). A
-publish is
-refused when its subscriber wait plus its frames at the rate exceed 90 s, and
-is stopped if it is still running 100 s after it started (a frame that takes
-longer to send than its period delays the rest). A topic under
+plane below). A remote `topic-publish` request is refused before publishing
+when its first-to-last frame span `(times - 1) / rate_hz` exceeds 500 ms (exact
+500 ms is allowed; default `rate_hz` is 1.0, so `times: 2` without `rate_hz`
+is refused; `times: 1` has span 0). A running remote publish is stopped if
+it runs more than 500 ms plus a 50 ms margin past its first send, or when the
+client's QUIC connection closes or the session deadline fires (the session's
+`ExecutionContext` carries a per-session `cancel` flag, re-checked along with
+the slow-run cutoff under the lease lock; closing only the client's write half
+of the bidi stream does not cancel a healthy call, and `OpsServing` awaits the
+`QuicOpsStream` writer task to drain and observe peer acknowledgement before
+dropping the connection). A disconnect before or at the send gate sends zero
+frames, and a frame already in flight when the disconnect lands may complete. A
+client that stops waiting (Ctrl+C) or a lost link does not stop frames the
+robot has already accepted at once: up to 500 ms of them can still go out,
+and a send already in progress cannot be interrupted. If
+the first frame of a non-single-shot publish would go out more than 100 ms
+after the robot read the request (whether the subscriber wait matched or
+timed out), the robot runs one transport reachability probe on a separate
+one-way QUIC stream with a 1 s total budget (outside the e-stop lease lock,
+watching e-stop, shutdown, and connection close) and publishes nothing if it
+is not acknowledged. Worst case is about 1.5 s of publishing after the
+client's last sign of life (up to 1 s for the probe acknowledgement plus up
+to a 500 ms first-to-last span). The probe only proves the client's network process
+is alive (killing only the parent `cerulion` CLI process can leave its
+`cerulion-connectd act` child alive and still acknowledging probes); Ctrl+C during the subscriber wait publishes nothing only when the signal reaches the whole process group, and a SIGINT sent to only the parent `cerulion` process leaves `cerulion-connectd act` running and it still publishes, the same as in 2.2.0; a request
+delayed in transit that finds a subscriber immediately skips the probe; if the
+client never receives the reply, the outcome is unknown; and the actuator
+node still needs its own command timeout. Embedded single-shot publishing
+(`with_single_shot_only`) keeps its own freshness window and never runs the
+probe or connection-close cancel. The outer 90 s wait-plus-frames cap and
+100 s total-run stop remain in place. A topic under
 `/__cerulion` is refused. `service-call` also returns `response_text`.
 
 Each verb answers in one order: `topic-publish` and `service-call` read the

@@ -66,11 +66,14 @@ const FIRES: usize = 1_000;
 const WARMUP: usize = 100;
 /// The producer's period, in ns.
 const PERIOD_NS: u64 = 1_000_000;
-/// The longest the run may take; a stalled loop fails instead of hanging.
-const BUDGET: Duration = Duration::from_secs(6);
+/// The longest the run may take; a stalled loop fails instead of hanging. The run
+/// ends as soon as it has its fires, so the budget is no part of a normal run and a
+/// stall of a shared runner cannot use it up.
+const BUDGET: Duration = Duration::from_secs(30);
 /// The longest the consumer may take to empty its queue, at the warm-up mark
 /// and at the end; a consumer that never catches up fails instead of hanging.
-const SETTLE_BUDGET: Duration = Duration::from_secs(2);
+/// The wait ends as soon as the queue is empty, which takes milliseconds.
+const SETTLE_BUDGET: Duration = Duration::from_secs(30);
 
 #[cerulion_node(period_ms = 1)]
 #[derive(Default)]

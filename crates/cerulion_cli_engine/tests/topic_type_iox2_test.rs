@@ -339,6 +339,28 @@ impl<T> Drop for ReaderThread<T> {
     }
 }
 
+/// A report buffer that a reader thread fills and the test reads while the reader runs,
+/// so a test waits for a line instead of a fixed time.
+#[derive(Clone, Default)]
+struct SharedOutput(std::sync::Arc<std::sync::Mutex<Vec<u8>>>);
+
+impl SharedOutput {
+    fn text(&self) -> String {
+        String::from_utf8_lossy(&self.0.lock().expect("report lock")).into_owned()
+    }
+}
+
+impl std::io::Write for SharedOutput {
+    fn write(&mut self, buf: &[u8]) -> std::io::Result<usize> {
+        self.0.lock().expect("report lock").extend_from_slice(buf);
+        Ok(buf.len())
+    }
+
+    fn flush(&mut self) -> std::io::Result<()> {
+        Ok(())
+    }
+}
+
 /// Run `topic type --local` on a thread, then call `act` once `writer` is
 /// connected to its subscriber, so a frame `act` sends reaches the probe. A
 /// probe that ends before it connects returns its own result and `act` does not
@@ -638,10 +660,11 @@ fn bw_measures_a_publisher_slower_than_one_report_a_second() {
     let _net = EnvGuard::set("CERULION_NETWORK", "off");
     let topic = unique_topic("bw_slow");
     let writer = RawTopicWriter::new(&topic, true);
+    let out = SharedOutput::default();
     let handle = {
         let topic = topic.clone();
+        let mut out = out.clone();
         ReaderThread::spawn(move |running| {
-            let mut out: Vec<u8> = Vec::new();
             topic_bw_with_scope(
                 &topic,
                 None,
@@ -651,7 +674,6 @@ fn bw_measures_a_publisher_slower_than_one_report_a_second() {
                 NonZeroUsize::new(100).unwrap(),
             )
             .expect("topic bw");
-            String::from_utf8(out).expect("utf-8 report")
         })
     };
     assert!(
@@ -667,9 +689,20 @@ fn bw_measures_a_publisher_slower_than_one_report_a_second() {
     writer.publish_to_reader(&build_string_frame(0, 0, &text));
     std::thread::sleep(Duration::from_millis(2_500));
     writer.publish_to_reader(&build_string_frame(1, 10_000_000_000, &text));
-    // Let the next report, which sees the second frame, print.
-    std::thread::sleep(Duration::from_millis(1_200));
-    let report = handle.finish();
+    // Wait for the next report, which sees the second frame, instead of a fixed
+    // time. A wrong rate also ends the wait, so it fails on its own assert below.
+    // The deadline only stops a reader that never reports.
+    let deadline = Instant::now() + Duration::from_secs(30);
+    while !out.text().lines().any(|l| l.ends_with("window: 2")) {
+        assert!(
+            !handle.is_finished() && Instant::now() < deadline,
+            "no two-frame bandwidth report:\n{}",
+            out.text()
+        );
+        std::thread::sleep(Duration::from_millis(10));
+    }
+    handle.finish();
+    let report = out.text();
     assert!(
         report.contains("no messages received: attached to"),
         "a silent second prints its notice:\n{report}"
