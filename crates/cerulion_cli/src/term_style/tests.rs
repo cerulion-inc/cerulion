@@ -767,6 +767,14 @@ fn screen_rows_count_double_width_blocks_on_narrow_terminals() {
     // 24 cells at 20 columns is two rows; 48 cells is three rows.
     assert_eq!(motion::line_screen_rows(&line, Some(20), false), 2);
     assert_eq!(motion::line_screen_rows(&line, Some(20), true), 3);
+
+    // On a 31-column terminal with double-width ambiguous glyphs, the REC +
+    // sparkline line has 62 total cells, but the 5th sparkline glyph starts at
+    // column 30 and wraps early onto row 2, pushing the final 'z' onto row 3.
+    let cfg = StyleConfig::truecolor(Theme::Dark);
+    let frame = build_motion_demo_frame(&cfg, 0, 20);
+    assert_eq!(motion::line_screen_rows(&frame[2], Some(31), true), 3);
+    assert_eq!(motion::line_screen_rows(&frame[2], Some(31), false), 2);
 }
 
 #[test]

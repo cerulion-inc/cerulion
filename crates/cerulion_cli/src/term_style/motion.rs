@@ -202,14 +202,38 @@ pub(crate) fn line_screen_rows(line: &str, max_cols: Option<usize>, ambiguous_wi
     match max_cols {
         Some(cols) => line
             .split('\n')
-            .map(|seg| {
-                visible_column_count(seg, ambiguous_wide)
-                    .max(1)
-                    .div_ceil(cols)
-            })
+            .map(|seg| wrapped_segment_rows(seg, cols, ambiguous_wide))
             .sum(),
         None => line.split('\n').count(),
     }
+}
+
+/// Count screen rows for one newline-free segment on a terminal of width
+/// `max_cols`, accounting for two-cell glyphs that cannot fit in the final
+/// single column of a row and wrap early onto the next row.
+fn wrapped_segment_rows(seg: &str, max_cols: usize, ambiguous_wide: bool) -> usize {
+    let mut rows = 1usize;
+    let mut col = 0usize;
+    let mut chars = seg.chars().peekable();
+    while let Some(ch) = chars.next() {
+        if ch == '\x1b' && chars.peek() == Some(&'[') {
+            chars.next();
+            for c in chars.by_ref() {
+                if ('@'..='~').contains(&c) {
+                    break;
+                }
+            }
+            continue;
+        }
+        let width = char_columns(ch, ambiguous_wide).min(max_cols);
+        if col + width > max_cols {
+            rows += 1;
+            col = width;
+        } else {
+            col += width;
+        }
+    }
+    rows
 }
 
 /// Query the current column width of standard output when it is a TTY.
@@ -271,6 +295,7 @@ fn detect_width_from_env() -> Option<usize> {
 /// Ambiguous characters, such as the block glyphs `█` and `▁`, take two
 /// cells only when `ambiguous_wide` is set, which follows a Japanese,
 /// Korean, or Chinese locale.
+#[cfg(test)]
 pub(crate) fn visible_column_count(input: &str, ambiguous_wide: bool) -> usize {
     let mut count = 0usize;
     let mut chars = input.chars().peekable();
