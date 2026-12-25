@@ -762,7 +762,7 @@ cat > "$work/concurrent-barrier" <<'EOF'
 set -eu
 printf '%s\n' "$$" > "$FIXTURE_CASE/child.$FIXTURE_ROLE"
 trap 'rm -f "$FIXTURE_CASE/child.$FIXTURE_ROLE"' EXIT
-trap 'exit 143' TERM
+trap ': > "$FIXTURE_CASE/termed.$FIXTURE_ROLE"; exit 143' TERM
 printf '%s\n' "$FIXTURE_ROLE" >> "$FIXTURE_CASE/mutations"
 : > "$FIXTURE_CASE/entered.$FIXTURE_ROLE"
 attempt=0
@@ -792,6 +792,7 @@ con_spawn() {
     mkdir -p "$2" "$3"
     PATH="$con_bin" CARGO_HOME="$2" RUSTUP_HOME="$3" \
         FIXTURE_CASE="$con_case" FIXTURE_ROLE="$1" FIXTURE_BARRIER="$work/concurrent-barrier" \
+        CERULION_SELF_TEST_SKIP_CHILD_PID="${5:-0}" \
         sh "$script_dir/install.sh" --version v0.2.0 --base-url "file://$work/dist" \
         --dir "$4" > "$con_case/$1.log" 2>&1 &
     con_last=$!
@@ -813,28 +814,33 @@ con_join() {
 }
 # The installer sends the processes below its child TERM and does not wait for
 # them. The barrier acts on it after the sleep it is in, so it can outlive the
-# installer by a moment and removes its pid file then. A barrier that got no
-# signal runs for 20 s, so one still there after 5 s was left running.
-con_wait_children_gone() {
+# installer briefly. Require the TERM marker as well as exit: the barrier
+# also removes its pid file when it times out on its own.
+con_wait_barrier_gone() {
     con_attempt=0
-    for con_child in "$con_case"/child.*; do
-        while [ -e "$con_child" ] && [ "$con_attempt" -lt 100 ]; do
-            con_attempt=$((con_attempt + 1))
-            sleep 0.05
-        done
+    while [ -e "$con_case/child.$1" ]; do
+        con_attempt=$((con_attempt + 1))
+        [ "$con_attempt" -lt 100 ] || { printf 'error: barrier %s still running\n' "$1" >&2; exit 1; }
+        sleep 0.05
     done
+    [ -e "$con_case/termed.$1" ] ||
+        { printf 'error: barrier %s ended without receiving TERM\n' "$1" >&2; exit 1; }
 }
-for con_mode in same-destination fresh-shared split-cargo identical-homes cancel cancel-cargo; do
+for con_mode in same-destination fresh-shared split-cargo identical-homes cancel cancel-cargo cancel-unrecorded; do
     con_case=$work/concurrent-$con_mode
     mkdir -p "$con_case/a" "$con_case/b" "$con_case/cargo" "$con_case/rustup"
     con_rustup_a=$con_case/rustup
     con_cargo_b=$con_case/cargo con_rustup_b=$con_case/rustup con_dest_b=$con_case/b
+    con_skip_pid=0
     if [ "$con_mode" = same-destination ]; then
         con_cargo_b=$con_case/cargo-b con_rustup_b=$con_case/rustup-b con_dest_b=$con_case/a
     elif [ "$con_mode" = identical-homes ]; then
         con_rustup_a=$con_case/cargo con_rustup_b=$con_case/cargo
     elif [ "$con_mode" = cancel-cargo ]; then
         con_rustup_b=$con_case/rustup-b
+    elif [ "$con_mode" = cancel-unrecorded ]; then
+        # Cancel installer A before it has recorded the Rust setup child's pid.
+        con_skip_pid=1
     elif [ "$con_mode" = split-cargo ]; then
         con_cargo_b=$con_case/cargo-b
         cp "$work/rustup-fixture" "$con_bin/rustup"
@@ -846,7 +852,7 @@ for con_mode in same-destination fresh-shared split-cargo identical-homes cancel
             printf 'old %s\n' "$binary" > "$con_dest/$binary"
         done
     done
-    con_spawn a "$con_case/cargo" "$con_rustup_a" "$con_case/a"; con_a=$con_last
+    con_spawn a "$con_case/cargo" "$con_rustup_a" "$con_case/a" "$con_skip_pid"; con_a=$con_last
     con_wait_file "$con_case/entered.a"
     con_spawn b "$con_cargo_b" "$con_rustup_b" "$con_dest_b"; con_b=$con_last
     con_wait_file "$con_case/wait.b"
@@ -857,7 +863,7 @@ for con_mode in same-destination fresh-shared split-cargo identical-homes cancel
             [ "$(cat "$con_dest/$binary")" = "old $binary" ]
         done
     done
-    if [ "$con_mode" = cancel ] || [ "$con_mode" = cancel-cargo ]; then
+    if [ "$con_mode" = cancel ] || [ "$con_mode" = cancel-cargo ] || [ "$con_mode" = cancel-unrecorded ]; then
         kill -TERM "$con_b"; con_join "$con_b" failure
         [ ! -e "$con_case/entered.b" ]
         [ -f "$con_case/rustup/.cerulion-rustup-setup.lock" ]
@@ -867,7 +873,6 @@ for con_mode in same-destination fresh-shared split-cargo identical-homes cancel
         fi
         kill -0 "$con_a"
         kill -TERM "$con_a"; con_join "$con_a" failure
-        con_wait_children_gone
         for con_dest in "$con_case/a" "$con_case/b"; do
             for binary in cerulion cerulion-netd cerulion-connectd cerulion-remoted cerulion-rcpd; do
                 [ "$(cat "$con_dest/$binary")" = "old $binary" ]
@@ -889,13 +894,19 @@ for con_mode in same-destination fresh-shared split-cargo identical-homes cancel
             [ "$(cat "$con_case/mutations")" = a ]
         fi
     fi
-    for con_leftover in "$con_case"/*/.cerulion-* "$con_case"/child.*; do
+    for con_leftover in "$con_case"/*/.cerulion-*; do
         case "$con_leftover" in
             */.cerulion-provenance.json)
                 # A finished install leaves its marker; a cancelled one must not.
-                case "$con_mode" in cancel | cancel-cargo) ;; *) continue ;; esac
+                case "$con_mode" in cancel | cancel-cargo | cancel-unrecorded) ;; *) continue ;; esac
                 ;;
         esac
+        [ ! -e "$con_leftover" ] || { printf 'error: leaked setup state %s\n' "$con_leftover" >&2; exit 1; }
+    done
+    case "$con_mode" in
+        cancel | cancel-cargo | cancel-unrecorded) con_wait_barrier_gone a ;;
+    esac
+    for con_leftover in "$con_case"/child.*; do
         [ ! -e "$con_leftover" ] || { printf 'error: leaked setup state %s\n' "$con_leftover" >&2; exit 1; }
     done
     [ "$con_mode" != split-cargo ] || cmp "$con_case/settings-before" "$con_case/rustup/settings.toml"
