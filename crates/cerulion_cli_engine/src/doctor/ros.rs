@@ -190,8 +190,12 @@ fn run_rmw(_ctx: &Context) -> Outcome {
     } else {
         None
     };
-    let raw_distro = std::env::var("ROS_DISTRO").ok();
-    let raw_version = std::env::var("ROS_VERSION").ok();
+    // var_os plus a lossy rendering, as rmw_cerulion reads ROS_DISTRO: a
+    // non-UTF-8 value is a runtime claim, and var(..).ok() would fold it into
+    // "unset", so a present library would pass here while the rmw guard
+    // refuses it. The lossy rendering carries U+FFFD and matches no distro.
+    let raw_distro = std::env::var_os("ROS_DISTRO").map(|v| v.to_string_lossy().into_owned());
+    let raw_version = std::env::var_os("ROS_VERSION").map(|v| v.to_string_lossy().into_owned());
     let ros_distro = ros2_distro(raw_distro.as_deref(), raw_version.as_deref());
     let rmw_env = std::env::var("RMW_IMPLEMENTATION").ok();
     decide_rmw(
@@ -397,5 +401,64 @@ mod tests {
             None,
         );
         assert_eq!(o.status, Status::Skip);
+    }
+}
+
+#[cfg(all(test, unix))]
+mod non_utf8_distro_tests {
+    use super::*;
+    use serial_test::serial;
+    use std::ffi::OsString;
+    use std::os::unix::ffi::OsStringExt;
+
+    struct RestoreEnv {
+        key: &'static str,
+        prior: Option<OsString>,
+    }
+
+    impl RestoreEnv {
+        fn set(key: &'static str, value: OsString) -> Self {
+            let prior = std::env::var_os(key);
+            std::env::set_var(key, value);
+            Self { key, prior }
+        }
+    }
+
+    impl Drop for RestoreEnv {
+        fn drop(&mut self) {
+            match &self.prior {
+                Some(v) => std::env::set_var(self.key, v),
+                None => std::env::remove_var(self.key),
+            }
+        }
+    }
+
+    #[test]
+    #[serial]
+    fn a_non_utf8_ros_distro_does_not_pass_a_present_library() {
+        let tmp = tempfile::tempdir().expect("tempdir");
+        std::fs::write(
+            tmp.path().join(crate::ros2_cmd::RMW_LIB_FILENAME),
+            b"\0distro=jazzy bindings=generated caps=is_key\0",
+        )
+        .expect("write jazzy stub");
+        let _lib = RestoreEnv::set(
+            crate::ros2_cmd::LIB_DIR_ENV,
+            tmp.path().as_os_str().to_os_string(),
+        );
+        let _version = RestoreEnv::set("ROS_VERSION", OsString::from("2"));
+        let _distro = RestoreEnv::set("ROS_DISTRO", OsString::from_vec(vec![b'h', 0xff, b'e']));
+
+        let o = run_rmw(&Context {
+            cwd: tmp.path().to_path_buf(),
+            udp_targets: Vec::new(),
+        });
+        assert_eq!(
+            o.status,
+            Status::Fail,
+            "a non-UTF-8 ROS_DISTRO is a runtime claim the rmw guard refuses, so ros.rmw must fail: status={:?} summary={}",
+            o.status,
+            o.summary
+        );
     }
 }

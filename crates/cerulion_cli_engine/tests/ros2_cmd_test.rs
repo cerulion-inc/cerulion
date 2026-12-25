@@ -4867,3 +4867,95 @@ fn humble_refuses_unstamped_library_beside_binary_and_names_humble_package() {
         EXIT_UNAVAILABLE
     );
 }
+
+#[cfg(unix)]
+#[test]
+#[serial]
+fn missing_humble_library_refusal_comes_from_the_env_builder() {
+    let tmp = tempfile::tempdir().expect("tempdir");
+    let exe_dir = tmp.path().join("bin");
+    let humble_dir = tmp.path().join("empty-humble-dir");
+    let state_dir = tmp.path().join("state");
+    std::fs::create_dir_all(&exe_dir).expect("mkdir bin");
+    std::fs::create_dir_all(&humble_dir).expect("mkdir humble");
+    // A Jazzy library beside the binary, and an unstamped one in a second case.
+    std::fs::write(
+        exe_dir.join(RMW_LIB_FILENAME),
+        b"\0distro=jazzy bindings=generated caps=is_key\0",
+    )
+    .expect("write jazzy stub");
+    let _distro = EnvVarGuard::set("ROS_DISTRO", "humble");
+    let _version = EnvVarGuard::set("ROS_VERSION", "2");
+    let _lib_env = EnvVarGuard::unset(LIB_DIR_ENV);
+
+    for beside in ["jazzy", "unstamped"] {
+        if beside == "unstamped" {
+            std::fs::write(exe_dir.join(RMW_LIB_FILENAME), b"unstamped-so-bytes")
+                .expect("write unstamped stub");
+        }
+        let dirs = cerulion_cli_engine::ros2_cmd::resolve_lib_dirs_from(
+            None,
+            Some("humble"),
+            Some("2"),
+            Some(&exe_dir),
+            &humble_dir,
+        )
+        .expect("resolves to humble dir");
+        assert_eq!(dirs.rmw_dir, humble_dir, "beside={beside}");
+        let prefix = stage_ament_prefix_under(&state_dir, &dirs.rmw_dir).expect("stage prefix");
+
+        let run_err = stage_base_child_env(&dirs.rmw_dir, &prefix, AdoptTakeGate::NotRun)
+            .expect_err("ros2 run env builder must refuse a missing Humble library");
+        let run_msg = run_err.to_string();
+        assert!(
+            run_msg.contains("cerulion-rmw-humble"),
+            "beside={beside} ros2 run refusal: {run_msg}"
+        );
+        assert_eq!(classify(&run_err), EXIT_UNAVAILABLE, "beside={beside}");
+
+        let graph_err = cerulion_cli_engine::ros2_graph::stage_ros2_child_env_for_dirs(&dirs)
+            .expect_err("graph staging must refuse a missing Humble library");
+        let graph_msg = graph_err.to_string();
+        assert!(
+            graph_msg.contains("cerulion-rmw-humble"),
+            "beside={beside} graph refusal: {graph_msg}"
+        );
+        assert_eq!(classify(&graph_err), EXIT_UNAVAILABLE, "beside={beside}");
+    }
+}
+
+#[cfg(unix)]
+#[test]
+#[serial]
+#[tracing_test::traced_test]
+fn graph_staging_warns_when_lib_dir_lacks_the_heap_hook() {
+    let _preload = EnvVarGuard::unset(ROS2_PRELOAD_ENV);
+    let _adopt = EnvVarGuard::unset(ADOPT_TAKE_CHILD_ENV);
+    let tmp = tempfile::tempdir().expect("tempdir");
+    let custom_dir = tmp.path().join("graph-custom-rmw-only");
+    std::fs::create_dir_all(&custom_dir).expect("mkdir custom");
+    std::fs::write(
+        custom_dir.join(RMW_LIB_FILENAME),
+        b"\0distro=humble bindings=generated caps=fetch_function\0",
+    )
+    .expect("write rmw");
+    assert!(!custom_dir.join(HEAPHOOK_FILENAME).exists());
+
+    let custom_str = custom_dir.display().to_string();
+    let _lib_env = EnvVarGuard::set(LIB_DIR_ENV, &custom_str);
+    let dirs = cerulion_cli_engine::ros2_cmd::resolve_lib_dirs().expect("resolve dirs");
+    assert_eq!(dirs.hook_dir, custom_dir);
+    let graph_env = cerulion_cli_engine::ros2_graph::stage_ros2_child_env_for_dirs(&dirs)
+        .expect("graph env must succeed without hook");
+    assert!(
+        !graph_env.iter().any(|(k, _)| k == "LD_PRELOAD"),
+        "graph path must not fall back to an installed heap hook"
+    );
+    assert!(
+        logs_contain(&custom_str)
+            && logs_contain(
+                "CERULION_LIB_DIR does not contain libcerulion_heaphook.so; skipping heap-hook preload without falling back to an installed copy"
+            ),
+        "graph staging alone must warn and name the CERULION_LIB_DIR folder"
+    );
+}
