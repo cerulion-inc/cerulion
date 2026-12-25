@@ -1169,7 +1169,7 @@ def _is_sendable_native_bag_writer(writer: Any) -> bool:
     for module_name in ("cerulion._bag", "cerulion._native"):
         module = sys.modules.get(module_name)
         cls = getattr(module, "BagWriter", None)
-        if isinstance(cls, type) and isinstance(writer, cls):
+        if isinstance(cls, type) and type(writer) is cls:
             return True
     return False
 
