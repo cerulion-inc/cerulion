@@ -275,6 +275,13 @@ class RelayExchange(unittest.TestCase):
         self.addCleanup(end.close)
         return end
 
+    def wait_until(self, done, message):
+        """Waits until done() holds, at most 60 s, for a thread of the relay or of the endpoint to get there."""
+        until = time.monotonic() + 60
+        while not done() and time.monotonic() < until:
+            time.sleep(0.01)
+        self.assertTrue(done(), message)
+
     def assert_operator_headers(self, end, bodies):
         """Each request reaches the endpoint with the three headers the operator set and the five urllib adds to
         every request, and no other: the headers the measured operator sent the endpoint itself."""
@@ -379,17 +386,21 @@ class RelayExchange(unittest.TestCase):
         self.assertEqual(err.getvalue(), "")
 
     def test_an_operator_that_stopped_waiting_costs_the_relay_nothing(self):
-        end = self.endpoint("google")
-        end.delay = 1.0
+        end = self.endpoint("openrouter")
+        end.gate = threading.Event()   # no answer until the operator has timed out
+        self.addCleanup(end.gate.set)
         with route.Relay(end.url + "/v1") as relay:
             req = urllib.request.Request(relay.base_url + "/chat/completions", data=TURN_1, method="POST")
-            with self.assertRaises(OSError):   # the operator's own timeout
+            with self.assertRaises(TimeoutError):   # the operator's own timeout
                 urllib.request.build_opener(urllib.request.ProxyHandler({})).open(req, timeout=0.2)
-            end.delay = 0.0
-            time.sleep(1.2)   # the late answer finds the connection closed
-            status, _ = post(relay.base_url, TURN_1)
+            self.wait_until(lambda: len(end.seen) == 1, "the first request never reached the endpoint")
+            end.gate.set()
+            # Wait for the late answer to be remembered before sending the next turn.
+            self.wait_until(lambda: relay.snapshot()["replies_with_reasoning_blocks"] == 1,
+                            "the relay never took the late answer")
+            status, _ = post(relay.base_url, OPERATOR_TURN_2)
         self.assertEqual(status, 200)
-        self.assertEqual(len(end.seen), 2)
+        self.assertEqual([s[2] for s in end.seen], [TURN_1, ENDPOINT_TURN_2])
 
     def test_a_request_that_broke_off_prints_nothing(self):
         err = io.StringIO()

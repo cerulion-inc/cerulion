@@ -568,19 +568,27 @@ class Launcher(unittest.TestCase):
                 self.assertFalse((self.harness / "python-ran.txt").exists())
 
     def test_a_stop_during_the_copy_ends_the_run_and_leaves_no_partial_copy(self):
-        # cp on PATH is one that says it started, then takes a second before it copies.
+        # cp on PATH is one that says it started, then waits for the stop to be sent before it copies.
         tools = self.tmp / "tools"
         started = self.tmp / "copy-started"
+        release = self.tmp / "copy-release"
         real_cp = shutil.which("cp")
-        write(tools / "cp", f'#!/usr/bin/env bash\necho started > "{started}"\nsleep 1\nexec "{real_cp}" "$@"\n', 0o755)
+        write(tools / "cp", f'#!/usr/bin/env bash\necho started > "{started}"\n'
+                            f'for ((i=0; i<1200; i++)); do\n'
+                            f'  if [ -e "{release}" ]; then exec "{real_cp}" "$@"; fi\n'
+                            f'  sleep 0.05\ndone\nexit 1\n', 0o755)
         env = {"PATH": f"{tools}{os.pathsep}{os.environ['PATH']}"}
         before = tree(self.harness)
         for sig, code in STOPS:
             with self.subTest(signal=sig.name):
                 started.unlink(missing_ok=True)
+                release.unlink(missing_ok=True)
                 launcher = self.start_launcher("sim", env=env, packaged=True)
-                self.assertIsNotNone(wait_for(started), "the copy never started")
-                launcher.send_signal(sig)
+                try:
+                    self.assertIsNotNone(wait_for(started), "the copy never started")
+                    launcher.send_signal(sig)
+                finally:
+                    release.touch()
                 _out, err = launcher.communicate(timeout=20)
                 self.assertEqual(launcher.returncode, code, err)
                 self.assertEqual(sorted(p.name for p in self.home.parent.iterdir()), [],
