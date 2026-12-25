@@ -26,7 +26,7 @@ concurrency:
   cancel-in-progress: ${{ github.event_name == 'pull_request' }}
 
 env:
-  # CACHE SAVE POLICY. The Actions cache store has a 10 GB free allowance; the
+  # CACHE SAVE POLICY. Store only caches named by an enabled namespace.
   CACHE_SAVE_NAMESPACES: ${{ vars.CACHE_SAVE_NAMESPACES || 'macOS Linux py-macOS py-Linux macOS-shard1 macOS-shard2' }}
   CACHE_SAVE_ON_PULL_REQUEST: ${{ vars.CACHE_SAVE_ON_PULL_REQUEST }}
   CARGO_TERM_COLOR: always
@@ -47,6 +47,9 @@ jobs:
     name: Changed paths
     runs-on: ubuntu-latest
     timeout-minutes: 10
+    permissions:
+      contents: read
+      actions: read
     outputs:
       packaging: ${{ steps.classify.outputs.packaging }}
       code: ${{ steps.classify.outputs.code }}
@@ -54,6 +57,7 @@ jobs:
       pkgs: ${{ steps.classify.outputs.pkgs }}
       python_macos: ${{ steps.classify.outputs.python_macos }}
       android: ${{ steps.classify.outputs.android }}
+      queue_reused: ${{ steps.queue-reuse.outputs.jobs }}
     steps:
       # `fetch-depth: 0` because the diff is against the base this job resolves
       # below, which a shallow checkout does not have. It is the whole cost of
@@ -180,58 +184,27 @@ jobs:
             echo "android=$android"
           } >> "$GITHUB_OUTPUT"
 
-  # THE PER-BINARY TEST ROUTER, IN SHADOW MODE. It computes which test binaries
-  router-shadow:
-    name: Test router (shadow)
-    runs-on: ubuntu-latest
-    timeout-minutes: 10
-    if: ${{ !cancelled() && (github.event_name == 'pull_request' || github.event_name == 'merge_group') }}
-    steps:
-      # `fetch-depth: 0` because the router diffs against the base and reads
-      # files at both commits.
-      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
-        with:
-          fetch-depth: 0
-
-      # `cargo` is preinstalled on `ubuntu-latest`; the router runs
-      - name: Check the router over this checkout
-        run: python3 -B tools/scripts/ci_test_router.py --live-check
-
-      # Computed even when the live check failed, so a red check still leaves
-      # the run's selection to score: a run with no artifact is a hole in the
-      # shadow data.
-      - name: Compute the shadow selection
-        if: ${{ !cancelled() }}
-        env:
-          PR_BASE_SHA: ${{ github.event.pull_request.base.sha }}
-          QUEUE_BASE_SHA: ${{ github.event.merge_group.base_sha }}
-        run: |
-          set -euo pipefail
-          if [ "${GITHUB_EVENT_NAME}" = "pull_request" ]; then
-            if PARENT=$(git rev-parse --verify -q HEAD^2 >/dev/null 2>&1 \
-                        && git rev-parse --verify HEAD^1) \
-               && git merge-base --is-ancestor "$PR_BASE_SHA" "$PARENT"; then
-              BASE="$PARENT"
-            else
-              BASE="$PR_BASE_SHA"
-            fi
-          else
-            BASE="$QUEUE_BASE_SHA"
+          if grep -Fxq 'full_workspace=true' "$RUNNER_TEMP/classes.txt"; then
+            echo "full_workspace=true" >> "$GITHUB_OUTPUT"
           fi
-          git rev-parse --verify -q "$BASE^{commit}" > /dev/null \
-            || { echo "router-shadow: base '$BASE' does not name a commit"; exit 1; }
-          echo "router-shadow: base=$BASE head=$(git rev-parse HEAD)"
-          python3 -B tools/scripts/ci_test_router.py --base "$BASE" --head HEAD \
-            --json "$RUNNER_TEMP/router-shadow.json"
 
-      - name: Upload the shadow selection
-        if: ${{ !cancelled() }}
-        uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
-        with:
-          name: router-shadow-${{ github.run_id }}-${{ github.run_attempt }}
-          path: ${{ runner.temp }}/router-shadow.json
-          if-no-files-found: error
-          retention-days: 30
+      # Some successful test steps filter packages inside the command.
+      - name: Queue selected the full workspace
+        if: github.event_name == 'merge_group' && steps.classify.outputs.full_workspace == 'true'
+        run: echo "All workspace packages selected."
+
+      # Queue proof is a separate, optional input; path selection is unchanged.
+      - name: Find jobs already run by the merge queue
+        id: queue-reuse
+        if: github.event_name == 'push' && github.ref == 'refs/heads/main'
+        env:
+          GH_TOKEN: ${{ github.token }}
+        run: |
+          if jobs=$(python3 -B tools/scripts/ci_queue_reuse.py); then
+            echo "jobs=$jobs" >> "$GITHUB_OUTPUT"
+          else
+            echo "::warning::Could not verify merge queue coverage; running full CI."
+          fi
 
   deb-smoke:
     name: Debian and APT package smoke
@@ -596,6 +569,7 @@ jobs:
           lane_public_surface() {
             ./tools/scripts/check_public_surface.sh --self-test
             ./tools/scripts/check_public_surface.sh
+            ./tools/scripts/render_humble_rmw_readme.sh --check
             python3 tools/scripts/build_media_theme_variants.py --check
             python3 -B docs/media/charts/build_harness_charts.py --check
             python3 -B tools/scripts/check_added_lines.py --self-test
@@ -623,6 +597,7 @@ jobs:
               fi
             fi
             ruby --version
+            ruby tools/ci/check_rust_stable.rb
             ./tools/scripts/test_render_homebrew_formula.sh
             ./tools/scripts/stage_harness.sh --self-test
             ./tools/scripts/test_wait_for_crates_io.sh
@@ -633,6 +608,7 @@ jobs:
             ./tools/scripts/test_android_e2e_probe_verdict.sh
             bash tools/scripts/android_emulator_e2e.sh self-test
             ./tools/scripts/test_verify_published.sh
+            ./tools/scripts/test_verify_rmw_humble_archive_container.sh
             python3 -I tools/scripts/test_package_android_java.py
             python3 -I tools/scripts/test_android_release_docs.py
           }
@@ -657,6 +633,8 @@ jobs:
             bash tools/scripts/ci_cache_trim_target.sh --self-test
             python3 tools/scripts/ci_cache_policy_check.py --self-test
             python3 tools/scripts/ci_cache_policy_check.py .github/workflows
+            python3 -B tools/scripts/ci_queue_reuse.py --check-workflow
+            python3 -B tools/scripts/test_ci_queue_reuse.py
 
             python3 -B tools/scripts/leak_scan.py --self-test
             python3 -B tools/scripts/leak_scan.py tree --no-private --offline
@@ -672,7 +650,6 @@ jobs:
 
             ./tools/scripts/ci_changed_paths.sh --self-test
             python3 -B tools/scripts/ci_test_router.py --self-test
-            python3 -B tools/scripts/ci_router_escapes.py --self-test
           }
 
           lanes=(installer public_surface scripts shellcheck_and_routing)
@@ -747,9 +724,8 @@ jobs:
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
 
       - name: Install Rust toolchain
-        uses: dtolnay/rust-toolchain@02cb101ec7c40f2c49e1d9714d64511d8e1b74de # master
+        uses: ./.github/actions/setup-rust
         with:
-          toolchain: stable
           components: rustfmt
 
       - name: Check formatting
@@ -805,9 +781,8 @@ jobs:
       - name: Prep runner
         run: python3 -B tools/scripts/ci_pkg_shard.py --prep linux
       - name: Install Rust toolchain
-        uses: dtolnay/rust-toolchain@02cb101ec7c40f2c49e1d9714d64511d8e1b74de # master
+        uses: ./.github/actions/setup-rust
         with:
-          toolchain: stable
           components: clippy
       - name: Cache cargo (restore)
         id: cache-restore-1
@@ -876,9 +851,8 @@ jobs:
       - name: Prep runner
         run: python3 -B tools/scripts/ci_pkg_shard.py --prep linux
       - name: Install Rust toolchain
-        uses: dtolnay/rust-toolchain@02cb101ec7c40f2c49e1d9714d64511d8e1b74de # master
+        uses: ./.github/actions/setup-rust
         with:
-          toolchain: stable
           components: clippy
       - name: Cache cargo (restore)
         id: cache-restore-1
@@ -961,9 +935,8 @@ jobs:
           { uname -m; if [ "$RUNNER_OS" = macOS ]; then sysctl -n machdep.cpu.brand_string hw.ncpu hw.memsize; else nproc; lscpu | grep -m1 'Model name' || true; grep MemTotal /proc/meminfo; fi; } | tee "$RUNNER_TEMP/cargo-timings/runner.txt"
 
       - name: Install Rust toolchain (+ aarch64-linux target)
-        uses: dtolnay/rust-toolchain@02cb101ec7c40f2c49e1d9714d64511d8e1b74de # master
+        uses: ./.github/actions/setup-rust
         with:
-          toolchain: stable
           targets: aarch64-unknown-linux-gnu
 
       - name: Cache cargo (restore)
@@ -1039,6 +1012,8 @@ jobs:
   stable-node-compiler-skew:
     name: Stable node compiler compatibility
     runs-on: ubuntu-latest
+    needs: [changes]
+    if: ${{ !cancelled() && (github.event_name != 'push' || !contains(needs.changes.outputs.queue_reused, '|stable-node-compiler-skew|')) }}
     timeout-minutes: 60
     env:
       CERULION_ABI_TARGET_ROOT: ${{ github.workspace }}/target/stable-node-compiler-skew
@@ -1053,9 +1028,7 @@ jobs:
         with:
           toolchain: 1.95.0
       - name: Install host compiler
-        uses: dtolnay/rust-toolchain@02cb101ec7c40f2c49e1d9714d64511d8e1b74de # master
-        with:
-          toolchain: stable
+        uses: ./.github/actions/setup-rust
       - name: Install native build dependencies
         run: |
           missing=()
@@ -1216,9 +1189,8 @@ jobs:
           { uname -m; if [ "$RUNNER_OS" = macOS ]; then sysctl -n machdep.cpu.brand_string hw.ncpu hw.memsize; else nproc; lscpu | grep -m1 'Model name' || true; grep MemTotal /proc/meminfo; fi; } | tee "$RUNNER_TEMP/cargo-timings/runner.txt"
 
       - name: Install Rust target
-        uses: dtolnay/rust-toolchain@02cb101ec7c40f2c49e1d9714d64511d8e1b74de # master
+        uses: ./.github/actions/setup-rust
         with:
-          toolchain: stable
           targets: aarch64-linux-android
 
       - name: Install Android NDK
@@ -1365,9 +1337,8 @@ jobs:
           { uname -m; if [ "$RUNNER_OS" = macOS ]; then sysctl -n machdep.cpu.brand_string hw.ncpu hw.memsize; else nproc; lscpu | grep -m1 'Model name' || true; grep MemTotal /proc/meminfo; fi; } | tee "$RUNNER_TEMP/cargo-timings/runner.txt"
 
       - name: Install Rust target
-        uses: dtolnay/rust-toolchain@02cb101ec7c40f2c49e1d9714d64511d8e1b74de # master
+        uses: ./.github/actions/setup-rust
         with:
-          toolchain: stable
           targets: aarch64-linux-android
 
       - name: Install Android NDK (join)
@@ -1516,7 +1487,7 @@ jobs:
             || contains(fromJSON(needs.changes.outputs.pkgs), 'rmw_cerulion')
             || contains(fromJSON(needs.changes.outputs.pkgs), 'cerulion_dds')
             || contains(fromJSON(needs.changes.outputs.pkgs), 'cerulion_android')
-          ) }}
+          ) && (github.event_name != 'push' || !contains(needs.changes.outputs.queue_reused, '|android-host-jni|')) }}
     permissions:
       contents: read
     timeout-minutes: 30
@@ -1534,9 +1505,7 @@ jobs:
           { uname -m; if [ "$RUNNER_OS" = macOS ]; then sysctl -n machdep.cpu.brand_string hw.ncpu hw.memsize; else nproc; lscpu | grep -m1 'Model name' || true; grep MemTotal /proc/meminfo; fi; } | tee "$RUNNER_TEMP/cargo-timings/runner.txt"
 
       - name: Install Rust toolchain
-        uses: dtolnay/rust-toolchain@02cb101ec7c40f2c49e1d9714d64511d8e1b74de # master
-        with:
-          toolchain: stable
+        uses: ./.github/actions/setup-rust
 
       - name: Cache cargo (restore)
         id: cache-restore-1
@@ -1600,7 +1569,7 @@ jobs:
   local-transport:
     name: Local transport
     needs: [changes]
-    if: ${{ !cancelled() }}
+    if: ${{ !cancelled() && (github.event_name != 'push' || !contains(needs.changes.outputs.queue_reused, '|local-transport|')) }}
     runs-on: ubuntu-latest
     permissions:
       contents: read
@@ -1619,9 +1588,7 @@ jobs:
           { uname -m; if [ "$RUNNER_OS" = macOS ]; then sysctl -n machdep.cpu.brand_string hw.ncpu hw.memsize; else nproc; lscpu | grep -m1 'Model name' || true; grep MemTotal /proc/meminfo; fi; } | tee "$RUNNER_TEMP/cargo-timings/runner.txt"
 
       - name: Install Rust toolchain
-        uses: dtolnay/rust-toolchain@02cb101ec7c40f2c49e1d9714d64511d8e1b74de # master
-        with:
-          toolchain: stable
+        uses: ./.github/actions/setup-rust
 
       - name: Cache cargo (restore)
         id: cache-restore-1
@@ -1703,7 +1670,7 @@ jobs:
   local-transport-cdylib:
     name: Local transport (cdylib delivery)
     needs: [changes]
-    if: ${{ !cancelled() }}
+    if: ${{ !cancelled() && (github.event_name != 'push' || !contains(needs.changes.outputs.queue_reused, '|local-transport-cdylib|')) }}
     runs-on: ubuntu-latest
     permissions:
       contents: read
@@ -1722,9 +1689,7 @@ jobs:
           { uname -m; if [ "$RUNNER_OS" = macOS ]; then sysctl -n machdep.cpu.brand_string hw.ncpu hw.memsize; else nproc; lscpu | grep -m1 'Model name' || true; grep MemTotal /proc/meminfo; fi; } | tee "$RUNNER_TEMP/cargo-timings/runner.txt"
 
       - name: Install Rust toolchain
-        uses: dtolnay/rust-toolchain@02cb101ec7c40f2c49e1d9714d64511d8e1b74de # master
-        with:
-          toolchain: stable
+        uses: ./.github/actions/setup-rust
 
       - name: Cache cargo (restore)
         id: cache-restore-1
@@ -1809,7 +1774,7 @@ jobs:
   local-transport-android:
     name: Local transport (android)
     needs: [changes]
-    if: ${{ !cancelled() }}
+    if: ${{ !cancelled() && (github.event_name != 'push' || !contains(needs.changes.outputs.queue_reused, '|local-transport-android|')) }}
     runs-on: ubuntu-latest
     permissions:
       contents: read
@@ -1828,9 +1793,7 @@ jobs:
           { uname -m; if [ "$RUNNER_OS" = macOS ]; then sysctl -n machdep.cpu.brand_string hw.ncpu hw.memsize; else nproc; lscpu | grep -m1 'Model name' || true; grep MemTotal /proc/meminfo; fi; } | tee "$RUNNER_TEMP/cargo-timings/runner.txt"
 
       - name: Install Rust toolchain
-        uses: dtolnay/rust-toolchain@02cb101ec7c40f2c49e1d9714d64511d8e1b74de # master
-        with:
-          toolchain: stable
+        uses: ./.github/actions/setup-rust
 
       - name: Cache cargo (restore)
         id: cache-restore-1
@@ -1927,7 +1890,7 @@ jobs:
     name: Period park (x86_64 Linux, clippy)
     runs-on: ubuntu-latest
     needs: [changes]
-    if: ${{ !cancelled() }}
+    if: ${{ !cancelled() && (github.event_name != 'push' || !contains(needs.changes.outputs.queue_reused, '|period-park-x86-clippy|')) }}
     timeout-minutes: 30
     env:
       CARGO_PROFILE_DEV_DEBUG: line-tables-only
@@ -1936,9 +1899,8 @@ jobs:
       - name: Prep runner
         run: python3 -B tools/scripts/ci_pkg_shard.py --prep linux
       - name: Install Rust toolchain
-        uses: dtolnay/rust-toolchain@02cb101ec7c40f2c49e1d9714d64511d8e1b74de # master
+        uses: ./.github/actions/setup-rust
         with:
-          toolchain: stable
           components: clippy
       - name: Cache cargo (restore)
         id: cache-restore-1
@@ -1991,7 +1953,7 @@ jobs:
       fail-fast: false
       matrix:
         shard: [0, 1]
-    if: ${{ !cancelled() }}
+    if: ${{ !cancelled() && (github.event_name != 'push' || !contains(needs.changes.outputs.queue_reused, '|period-park-x86-tests|')) }}
     timeout-minutes: 35
     env:
       CARGO_PROFILE_DEV_DEBUG: line-tables-only
@@ -2000,9 +1962,7 @@ jobs:
       - name: Prep runner
         run: python3 -B tools/scripts/ci_pkg_shard.py --prep linux
       - name: Install Rust toolchain
-        uses: dtolnay/rust-toolchain@02cb101ec7c40f2c49e1d9714d64511d8e1b74de # master
-        with:
-          toolchain: stable
+        uses: ./.github/actions/setup-rust
       - name: Cache cargo (restore)
         id: cache-restore-1
         uses: actions/cache/restore@55cc8345863c7cc4c66a329aec7e433d2d1c52a9 # v6.1.0
@@ -2113,25 +2073,26 @@ jobs:
 
   period-park-x86:
     name: Period park (x86_64 Linux)
-    needs: [period-park-x86-clippy, period-park-x86-tests]
+    needs: [period-park-x86-clippy, period-park-x86-tests, changes]
     if: ${{ always() }}
     runs-on: ubuntu-latest
     timeout-minutes: 5
     steps:
       - name: Require every part to succeed
         env:
+          QUEUE_REUSED: ${{ github.event_name == 'push' && needs.changes.outputs.queue_reused || '' }}
           P0: ${{ needs.period-park-x86-clippy.result }}
           P1: ${{ needs.period-park-x86-tests.result }}
         run: |
           set -euo pipefail; bad=""
-          for p in "period-park-x86-clippy=$P0" "period-park-x86-tests=$P1"; do echo "$p"; [ "${p#*=}" = success ] || bad="$bad $p"; done
+          for p in "period-park-x86-clippy=$P0" "period-park-x86-tests=$P1"; do echo "$p"; [ "${p#*=}" = success ] || { [ "${p#*=}" = skipped ] && [[ "$QUEUE_REUSED" == *"|${p%=*}|"* ]]; } || bad="$bad $p"; done
           [ -z "$bad" ] || { echo "::error::period-park-x86 parts failed:$bad"; exit 1; }
 
   period-park-aarch64-clippy:
     name: Period park (aarch64 Linux, clippy)
     runs-on: ubuntu-24.04-arm
     needs: [changes]
-    if: ${{ !cancelled() }}
+    if: ${{ !cancelled() && (github.event_name != 'push' || !contains(needs.changes.outputs.queue_reused, '|period-park-aarch64-clippy|')) }}
     timeout-minutes: 35
     env:
       CARGO_PROFILE_DEV_DEBUG: line-tables-only
@@ -2140,9 +2101,8 @@ jobs:
       - name: Prep runner
         run: python3 -B tools/scripts/ci_pkg_shard.py --prep linux
       - name: Install Rust toolchain
-        uses: dtolnay/rust-toolchain@02cb101ec7c40f2c49e1d9714d64511d8e1b74de # master
+        uses: ./.github/actions/setup-rust
         with:
-          toolchain: stable
           components: clippy
       - name: Cache cargo (restore)
         id: cache-restore-1
@@ -2190,7 +2150,7 @@ jobs:
     name: Period park (aarch64 Linux, park on)
     runs-on: ubuntu-24.04-arm
     needs: [changes]
-    if: ${{ !cancelled() }}
+    if: ${{ !cancelled() && (github.event_name != 'push' || !contains(needs.changes.outputs.queue_reused, '|period-park-aarch64-on|')) }}
     timeout-minutes: 35
     env:
       CARGO_PROFILE_DEV_DEBUG: line-tables-only
@@ -2199,9 +2159,7 @@ jobs:
       - name: Prep runner
         run: python3 -B tools/scripts/ci_pkg_shard.py --prep linux
       - name: Install Rust toolchain
-        uses: dtolnay/rust-toolchain@02cb101ec7c40f2c49e1d9714d64511d8e1b74de # master
-        with:
-          toolchain: stable
+        uses: ./.github/actions/setup-rust
       - name: Cache cargo (restore)
         id: cache-restore-1
         uses: actions/cache/restore@55cc8345863c7cc4c66a329aec7e433d2d1c52a9 # v6.1.0
@@ -2246,7 +2204,7 @@ jobs:
     name: Period park (aarch64 Linux, park off)
     runs-on: ubuntu-24.04-arm
     needs: [changes]
-    if: ${{ !cancelled() }}
+    if: ${{ !cancelled() && (github.event_name != 'push' || !contains(needs.changes.outputs.queue_reused, '|period-park-aarch64-off|')) }}
     timeout-minutes: 35
     env:
       CARGO_PROFILE_DEV_DEBUG: line-tables-only
@@ -2255,9 +2213,7 @@ jobs:
       - name: Prep runner
         run: python3 -B tools/scripts/ci_pkg_shard.py --prep linux
       - name: Install Rust toolchain
-        uses: dtolnay/rust-toolchain@02cb101ec7c40f2c49e1d9714d64511d8e1b74de # master
-        with:
-          toolchain: stable
+        uses: ./.github/actions/setup-rust
       - name: Cache cargo (restore)
         id: cache-restore-1
         uses: actions/cache/restore@55cc8345863c7cc4c66a329aec7e433d2d1c52a9 # v6.1.0
@@ -2301,19 +2257,20 @@ jobs:
 
   period-park-aarch64:
     name: Period park (aarch64 Linux)
-    needs: [period-park-aarch64-clippy, period-park-aarch64-on, period-park-aarch64-off]
+    needs: [period-park-aarch64-clippy, period-park-aarch64-on, period-park-aarch64-off, changes]
     if: ${{ always() }}
     runs-on: ubuntu-latest
     timeout-minutes: 5
     steps:
       - name: Require every part to succeed
         env:
+          QUEUE_REUSED: ${{ github.event_name == 'push' && needs.changes.outputs.queue_reused || '' }}
           P0: ${{ needs.period-park-aarch64-clippy.result }}
           P1: ${{ needs.period-park-aarch64-on.result }}
           P2: ${{ needs.period-park-aarch64-off.result }}
         run: |
           set -euo pipefail; bad=""
-          for p in "period-park-aarch64-clippy=$P0" "period-park-aarch64-on=$P1" "period-park-aarch64-off=$P2"; do echo "$p"; [ "${p#*=}" = success ] || bad="$bad $p"; done
+          for p in "period-park-aarch64-clippy=$P0" "period-park-aarch64-on=$P1" "period-park-aarch64-off=$P2"; do echo "$p"; [ "${p#*=}" = success ] || { [ "${p#*=}" = skipped ] && [[ "$QUEUE_REUSED" == *"|${p%=*}|"* ]]; } || bad="$bad $p"; done
           [ -z "$bad" ] || { echo "::error::period-park-aarch64 parts failed:$bad"; exit 1; }
 
   examples-part:
@@ -2335,9 +2292,7 @@ jobs:
       - name: Prep runner
         run: python3 -B tools/scripts/ci_pkg_shard.py --prep linux
       - name: Install Rust toolchain
-        uses: dtolnay/rust-toolchain@02cb101ec7c40f2c49e1d9714d64511d8e1b74de # master
-        with:
-          toolchain: stable
+        uses: ./.github/actions/setup-rust
       - name: Cache cargo (restore)
         id: cache-restore-1
         uses: actions/cache/restore@55cc8345863c7cc4c66a329aec7e433d2d1c52a9 # v6.1.0
@@ -2454,6 +2409,8 @@ jobs:
   demos-go2-clippy:
     name: Demo workspace (examples/go2, clippy)
     runs-on: ubuntu-latest
+    needs: [changes]
+    if: ${{ !cancelled() && (github.event_name != 'push' || !contains(needs.changes.outputs.queue_reused, '|demos-go2-clippy|')) }}
     timeout-minutes: 30
     env:
       CARGO_PROFILE_DEV_DEBUG: "0"
@@ -2462,9 +2419,8 @@ jobs:
       - name: Prep runner
         run: python3 -B tools/scripts/ci_pkg_shard.py --prep linux
       - name: Install Rust toolchain
-        uses: dtolnay/rust-toolchain@02cb101ec7c40f2c49e1d9714d64511d8e1b74de # master
+        uses: ./.github/actions/setup-rust
         with:
-          toolchain: stable
           components: clippy
       - name: Install libudev
         run: for a in 1 2 3; do sudo apt-get update && sudo apt-get install -y --no-install-recommends libudev-dev pkg-config && exit 0; sleep $((a * 5)); done; exit 1
@@ -2503,6 +2459,8 @@ jobs:
   demos-go2-tests:
     name: Demo workspace (examples/go2, tests)
     runs-on: ubuntu-latest
+    needs: [changes]
+    if: ${{ !cancelled() && (github.event_name != 'push' || !contains(needs.changes.outputs.queue_reused, '|demos-go2-tests|')) }}
     timeout-minutes: 35
     env:
       CARGO_PROFILE_DEV_DEBUG: "0"
@@ -2511,9 +2469,7 @@ jobs:
       - name: Prep runner
         run: python3 -B tools/scripts/ci_pkg_shard.py --prep linux
       - name: Install Rust toolchain
-        uses: dtolnay/rust-toolchain@02cb101ec7c40f2c49e1d9714d64511d8e1b74de # master
-        with:
-          toolchain: stable
+        uses: ./.github/actions/setup-rust
       - name: Install libudev
         run: for a in 1 2 3; do sudo apt-get update && sudo apt-get install -y --no-install-recommends libudev-dev pkg-config && exit 0; sleep $((a * 5)); done; exit 1
       - name: Cache cargo (restore)
@@ -2556,18 +2512,19 @@ jobs:
 
   demos-go2:
     name: Demo workspace (examples/go2)
-    needs: [demos-go2-clippy, demos-go2-tests]
+    needs: [demos-go2-clippy, demos-go2-tests, changes]
     if: ${{ always() }}
     runs-on: ubuntu-latest
     timeout-minutes: 5
     steps:
       - name: Require every part to succeed
         env:
+          QUEUE_REUSED: ${{ github.event_name == 'push' && needs.changes.outputs.queue_reused || '' }}
           P0: ${{ needs.demos-go2-clippy.result }}
           P1: ${{ needs.demos-go2-tests.result }}
         run: |
           set -euo pipefail; bad=""
-          for p in "demos-go2-clippy=$P0" "demos-go2-tests=$P1"; do echo "$p"; [ "${p#*=}" = success ] || bad="$bad $p"; done
+          for p in "demos-go2-clippy=$P0" "demos-go2-tests=$P1"; do echo "$p"; [ "${p#*=}" = success ] || { [ "${p#*=}" = skipped ] && [[ "$QUEUE_REUSED" == *"|${p%=*}|"* ]]; } || bad="$bad $p"; done
           [ -z "$bad" ] || { echo "::error::demos-go2 parts failed:$bad"; exit 1; }
 
   test-linux-core-0:
@@ -2589,9 +2546,7 @@ jobs:
       - name: Prep runner
         run: python3 -B tools/scripts/ci_pkg_shard.py --prep linux
       - name: Install Rust toolchain
-        uses: dtolnay/rust-toolchain@02cb101ec7c40f2c49e1d9714d64511d8e1b74de # master
-        with:
-          toolchain: stable
+        uses: ./.github/actions/setup-rust
       - name: Cache cargo (restore)
         id: cache-restore-1
         uses: actions/cache/restore@55cc8345863c7cc4c66a329aec7e433d2d1c52a9 # v6.1.0
@@ -2681,6 +2636,8 @@ jobs:
           && (github.ref == 'refs/heads/main' || (env.CACHE_SAVE_ON_PULL_REQUEST != '' && github.event.pull_request.head.repo.full_name == github.repository))
         env:
           GH_TOKEN: ${{ github.token }}
+          # Split jobs restore this namespace while its new archive uploads.
+          CI_CACHE_RETAIN_MAIN_ON_MISS: ${{ env.CACHE_SAVE_NAMESPACES == 'all' || contains(format(' {0} ', env.CACHE_SAVE_NAMESPACES), ' Linux ') }}
         run: bash tools/scripts/ci_cache_prune.sh "cargo-${{ runner.os }}-${{ github.ref == 'refs/heads/main' && 'main' || 'pr' }}-${{ hashFiles('Cargo.lock', 'crates/cerulion_core/src/**/*.rs', 'crates/native_ros2_messages/src/**/*.rs') }}"
       - name: Cache cargo, per-shard archive (save)
         if: >-
@@ -2701,7 +2658,7 @@ jobs:
     name: Test (Linux) core 1 of 8
     runs-on: ubuntu-latest
     needs: [changes]
-    if: ${{ !cancelled() }}
+    if: ${{ !cancelled() && (github.event_name != 'push' || !contains(needs.changes.outputs.queue_reused, '|test-linux-core-1|')) }}
     timeout-minutes: 45
     env:
       CARGO_PROFILE_DEV_DEBUG: line-tables-only
@@ -2710,9 +2667,7 @@ jobs:
       - name: Prep runner
         run: python3 -B tools/scripts/ci_pkg_shard.py --prep linux
       - name: Install Rust toolchain
-        uses: dtolnay/rust-toolchain@02cb101ec7c40f2c49e1d9714d64511d8e1b74de # master
-        with:
-          toolchain: stable
+        uses: ./.github/actions/setup-rust
       - name: Cache cargo (restore)
         id: cache-restore-1
         uses: actions/cache/restore@55cc8345863c7cc4c66a329aec7e433d2d1c52a9 # v6.1.0
@@ -2774,7 +2729,7 @@ jobs:
     name: Test (Linux) core 2 of 8
     runs-on: ubuntu-latest
     needs: [changes]
-    if: ${{ !cancelled() }}
+    if: ${{ !cancelled() && (github.event_name != 'push' || !contains(needs.changes.outputs.queue_reused, '|test-linux-core-2|')) }}
     timeout-minutes: 45
     env:
       CARGO_PROFILE_DEV_DEBUG: line-tables-only
@@ -2783,9 +2738,7 @@ jobs:
       - name: Prep runner
         run: python3 -B tools/scripts/ci_pkg_shard.py --prep linux
       - name: Install Rust toolchain
-        uses: dtolnay/rust-toolchain@02cb101ec7c40f2c49e1d9714d64511d8e1b74de # master
-        with:
-          toolchain: stable
+        uses: ./.github/actions/setup-rust
       - name: Cache cargo (restore)
         id: cache-restore-1
         uses: actions/cache/restore@55cc8345863c7cc4c66a329aec7e433d2d1c52a9 # v6.1.0
@@ -2847,7 +2800,7 @@ jobs:
     name: Test (Linux) core 3 of 8
     runs-on: ubuntu-latest
     needs: [changes]
-    if: ${{ !cancelled() }}
+    if: ${{ !cancelled() && (github.event_name != 'push' || !contains(needs.changes.outputs.queue_reused, '|test-linux-core-3|')) }}
     timeout-minutes: 45
     env:
       CARGO_PROFILE_DEV_DEBUG: line-tables-only
@@ -2856,9 +2809,7 @@ jobs:
       - name: Prep runner
         run: python3 -B tools/scripts/ci_pkg_shard.py --prep linux
       - name: Install Rust toolchain
-        uses: dtolnay/rust-toolchain@02cb101ec7c40f2c49e1d9714d64511d8e1b74de # master
-        with:
-          toolchain: stable
+        uses: ./.github/actions/setup-rust
       - name: Cache cargo (restore)
         id: cache-restore-1
         uses: actions/cache/restore@55cc8345863c7cc4c66a329aec7e433d2d1c52a9 # v6.1.0
@@ -2920,7 +2871,7 @@ jobs:
     name: Test (Linux) core 4 of 8
     runs-on: ubuntu-latest
     needs: [changes]
-    if: ${{ !cancelled() }}
+    if: ${{ !cancelled() && (github.event_name != 'push' || !contains(needs.changes.outputs.queue_reused, '|test-linux-core-4|')) }}
     timeout-minutes: 45
     env:
       CARGO_PROFILE_DEV_DEBUG: line-tables-only
@@ -2929,9 +2880,7 @@ jobs:
       - name: Prep runner
         run: python3 -B tools/scripts/ci_pkg_shard.py --prep linux
       - name: Install Rust toolchain
-        uses: dtolnay/rust-toolchain@02cb101ec7c40f2c49e1d9714d64511d8e1b74de # master
-        with:
-          toolchain: stable
+        uses: ./.github/actions/setup-rust
       - name: Cache cargo (restore)
         id: cache-restore-1
         uses: actions/cache/restore@55cc8345863c7cc4c66a329aec7e433d2d1c52a9 # v6.1.0
@@ -2998,7 +2947,7 @@ jobs:
     name: Test (Linux) core 5 of 8
     runs-on: ubuntu-latest
     needs: [changes]
-    if: ${{ !cancelled() }}
+    if: ${{ !cancelled() && (github.event_name != 'push' || !contains(needs.changes.outputs.queue_reused, '|test-linux-core-5|')) }}
     timeout-minutes: 45
     env:
       CARGO_PROFILE_DEV_DEBUG: line-tables-only
@@ -3007,9 +2956,7 @@ jobs:
       - name: Prep runner
         run: python3 -B tools/scripts/ci_pkg_shard.py --prep linux
       - name: Install Rust toolchain
-        uses: dtolnay/rust-toolchain@02cb101ec7c40f2c49e1d9714d64511d8e1b74de # master
-        with:
-          toolchain: stable
+        uses: ./.github/actions/setup-rust
       - name: Cache cargo (restore)
         id: cache-restore-1
         uses: actions/cache/restore@55cc8345863c7cc4c66a329aec7e433d2d1c52a9 # v6.1.0
@@ -3071,7 +3018,7 @@ jobs:
     name: Test (Linux) core 6 of 8
     runs-on: ubuntu-latest
     needs: [changes]
-    if: ${{ !cancelled() }}
+    if: ${{ !cancelled() && (github.event_name != 'push' || !contains(needs.changes.outputs.queue_reused, '|test-linux-core-6|')) }}
     timeout-minutes: 45
     env:
       CARGO_PROFILE_DEV_DEBUG: line-tables-only
@@ -3080,9 +3027,7 @@ jobs:
       - name: Prep runner
         run: python3 -B tools/scripts/ci_pkg_shard.py --prep linux
       - name: Install Rust toolchain
-        uses: dtolnay/rust-toolchain@02cb101ec7c40f2c49e1d9714d64511d8e1b74de # master
-        with:
-          toolchain: stable
+        uses: ./.github/actions/setup-rust
       - name: Cache cargo (restore)
         id: cache-restore-1
         uses: actions/cache/restore@55cc8345863c7cc4c66a329aec7e433d2d1c52a9 # v6.1.0
@@ -3144,7 +3089,7 @@ jobs:
     name: Test (Linux) core 7 of 8
     runs-on: ubuntu-latest
     needs: [changes]
-    if: ${{ !cancelled() }}
+    if: ${{ !cancelled() && (github.event_name != 'push' || !contains(needs.changes.outputs.queue_reused, '|test-linux-core-7|')) }}
     timeout-minutes: 45
     env:
       CARGO_PROFILE_DEV_DEBUG: line-tables-only
@@ -3153,9 +3098,7 @@ jobs:
       - name: Prep runner
         run: python3 -B tools/scripts/ci_pkg_shard.py --prep linux
       - name: Install Rust toolchain
-        uses: dtolnay/rust-toolchain@02cb101ec7c40f2c49e1d9714d64511d8e1b74de # master
-        with:
-          toolchain: stable
+        uses: ./.github/actions/setup-rust
       - name: Cache cargo (restore)
         id: cache-restore-1
         uses: actions/cache/restore@55cc8345863c7cc4c66a329aec7e433d2d1c52a9 # v6.1.0
@@ -3217,7 +3160,7 @@ jobs:
     name: Test (Linux) core waivers
     runs-on: ubuntu-latest
     needs: [changes]
-    if: ${{ !cancelled() }}
+    if: ${{ !cancelled() && (github.event_name != 'push' || !contains(needs.changes.outputs.queue_reused, '|test-linux-core-waivers|')) }}
     timeout-minutes: 45
     env:
       CARGO_PROFILE_DEV_DEBUG: line-tables-only
@@ -3226,9 +3169,7 @@ jobs:
       - name: Prep runner
         run: python3 -B tools/scripts/ci_pkg_shard.py --prep linux
       - name: Install Rust toolchain
-        uses: dtolnay/rust-toolchain@02cb101ec7c40f2c49e1d9714d64511d8e1b74de # master
-        with:
-          toolchain: stable
+        uses: ./.github/actions/setup-rust
       - name: Cache cargo (restore)
         id: cache-restore-1
         uses: actions/cache/restore@55cc8345863c7cc4c66a329aec7e433d2d1c52a9 # v6.1.0
@@ -3253,67 +3194,71 @@ jobs:
 
   test-linux-0:
     name: Test (Linux) shard 0
-    needs: [test-linux-core-0, test-linux-core-4]
+    needs: [test-linux-core-0, test-linux-core-4, changes]
     if: ${{ always() }}
     runs-on: ubuntu-latest
     timeout-minutes: 5
     steps:
       - name: Require every part to succeed
         env:
+          QUEUE_REUSED: ${{ github.event_name == 'push' && needs.changes.outputs.queue_reused || '' }}
           P0: ${{ needs.test-linux-core-0.result }}
           P1: ${{ needs.test-linux-core-4.result }}
         run: |
           set -euo pipefail; bad=""
-          for p in "test-linux-core-0=$P0" "test-linux-core-4=$P1"; do echo "$p"; [ "${p#*=}" = success ] || bad="$bad $p"; done
+          for p in "test-linux-core-0=$P0" "test-linux-core-4=$P1"; do echo "$p"; [ "${p#*=}" = success ] || { [ "${p#*=}" = skipped ] && [[ "$QUEUE_REUSED" == *"|${p%=*}|"* ]]; } || bad="$bad $p"; done
           [ -z "$bad" ] || { echo "::error::test-linux-0 parts failed:$bad"; exit 1; }
 
   test-linux-1:
     name: Test (Linux) shard 1
-    needs: [test-linux-core-1, test-linux-core-5, test-linux-core-waivers]
+    needs: [test-linux-core-1, test-linux-core-5, test-linux-core-waivers, changes]
     if: ${{ always() }}
     runs-on: ubuntu-latest
     timeout-minutes: 5
     steps:
       - name: Require every part to succeed
         env:
+          QUEUE_REUSED: ${{ github.event_name == 'push' && needs.changes.outputs.queue_reused || '' }}
           P0: ${{ needs.test-linux-core-1.result }}
           P1: ${{ needs.test-linux-core-5.result }}
           P2: ${{ needs.test-linux-core-waivers.result }}
         run: |
           set -euo pipefail; bad=""
-          for p in "test-linux-core-1=$P0" "test-linux-core-5=$P1" "test-linux-core-waivers=$P2"; do echo "$p"; [ "${p#*=}" = success ] || bad="$bad $p"; done
+          for p in "test-linux-core-1=$P0" "test-linux-core-5=$P1" "test-linux-core-waivers=$P2"; do echo "$p"; [ "${p#*=}" = success ] || { [ "${p#*=}" = skipped ] && [[ "$QUEUE_REUSED" == *"|${p%=*}|"* ]]; } || bad="$bad $p"; done
           [ -z "$bad" ] || { echo "::error::test-linux-1 parts failed:$bad"; exit 1; }
 
   test-linux-2:
     name: Test (Linux) shard 2
-    needs: [test-linux-core-2, test-linux-core-6]
+    needs: [test-linux-core-2, test-linux-core-6, changes]
     if: ${{ always() }}
     runs-on: ubuntu-latest
     timeout-minutes: 5
     steps:
       - name: Require every part to succeed
         env:
+          QUEUE_REUSED: ${{ github.event_name == 'push' && needs.changes.outputs.queue_reused || '' }}
           P0: ${{ needs.test-linux-core-2.result }}
           P1: ${{ needs.test-linux-core-6.result }}
         run: |
           set -euo pipefail; bad=""
-          for p in "test-linux-core-2=$P0" "test-linux-core-6=$P1"; do echo "$p"; [ "${p#*=}" = success ] || bad="$bad $p"; done
+          for p in "test-linux-core-2=$P0" "test-linux-core-6=$P1"; do echo "$p"; [ "${p#*=}" = success ] || { [ "${p#*=}" = skipped ] && [[ "$QUEUE_REUSED" == *"|${p%=*}|"* ]]; } || bad="$bad $p"; done
           [ -z "$bad" ] || { echo "::error::test-linux-2 parts failed:$bad"; exit 1; }
 
   test-linux-3:
     name: Test (Linux) shard 3
-    needs: [test-linux-core-3, test-linux-core-7]
+    needs: [test-linux-core-3, test-linux-core-7, changes]
     if: ${{ always() }}
     runs-on: ubuntu-latest
     timeout-minutes: 5
     steps:
       - name: Require every part to succeed
         env:
+          QUEUE_REUSED: ${{ github.event_name == 'push' && needs.changes.outputs.queue_reused || '' }}
           P0: ${{ needs.test-linux-core-3.result }}
           P1: ${{ needs.test-linux-core-7.result }}
         run: |
           set -euo pipefail; bad=""
-          for p in "test-linux-core-3=$P0" "test-linux-core-7=$P1"; do echo "$p"; [ "${p#*=}" = success ] || bad="$bad $p"; done
+          for p in "test-linux-core-3=$P0" "test-linux-core-7=$P1"; do echo "$p"; [ "${p#*=}" = success ] || { [ "${p#*=}" = skipped ] && [[ "$QUEUE_REUSED" == *"|${p%=*}|"* ]]; } || bad="$bad $p"; done
           [ -z "$bad" ] || { echo "::error::test-linux-3 parts failed:$bad"; exit 1; }
 
   test-macos-core-0:
@@ -3338,9 +3283,7 @@ jobs:
         run: python3 -B tools/scripts/ci_pkg_shard.py --prep macos
       - name: Install Rust toolchain
         if: needs.changes.outputs.code == 'true'
-        uses: dtolnay/rust-toolchain@02cb101ec7c40f2c49e1d9714d64511d8e1b74de # master
-        with:
-          toolchain: stable
+        uses: ./.github/actions/setup-rust
       - name: Cache cargo (restore)
         id: cache-restore-1
         if: needs.changes.outputs.code == 'true'
@@ -3452,7 +3395,7 @@ jobs:
     name: Test (macOS) core 1 of 9
     runs-on: ${{ needs.changes.outputs.code == 'true' && 'macos-latest' || 'ubuntu-latest' }}
     needs: [changes]
-    if: ${{ !cancelled() && github.event_name != 'pull_request' }}
+    if: ${{ !cancelled() && github.event_name != 'pull_request' && (github.event_name != 'push' || !contains(needs.changes.outputs.queue_reused, '|test-macos-core-1|')) }}
     timeout-minutes: 45
     env:
       CARGO_PROFILE_DEV_DEBUG: line-tables-only
@@ -3467,9 +3410,7 @@ jobs:
         run: python3 -B tools/scripts/ci_pkg_shard.py --prep macos
       - name: Install Rust toolchain
         if: needs.changes.outputs.code == 'true'
-        uses: dtolnay/rust-toolchain@02cb101ec7c40f2c49e1d9714d64511d8e1b74de # master
-        with:
-          toolchain: stable
+        uses: ./.github/actions/setup-rust
       - name: Cache cargo (restore)
         id: cache-restore-1
         if: needs.changes.outputs.code == 'true'
@@ -3538,7 +3479,7 @@ jobs:
     name: Test (macOS) core 2 of 9
     runs-on: ${{ needs.changes.outputs.code == 'true' && 'macos-latest' || 'ubuntu-latest' }}
     needs: [changes]
-    if: ${{ !cancelled() }}
+    if: ${{ !cancelled() && (github.event_name != 'push' || !contains(needs.changes.outputs.queue_reused, '|test-macos-core-2|')) }}
     timeout-minutes: 45
     env:
       CARGO_PROFILE_DEV_DEBUG: line-tables-only
@@ -3553,9 +3494,7 @@ jobs:
         run: python3 -B tools/scripts/ci_pkg_shard.py --prep macos
       - name: Install Rust toolchain
         if: needs.changes.outputs.code == 'true'
-        uses: dtolnay/rust-toolchain@02cb101ec7c40f2c49e1d9714d64511d8e1b74de # master
-        with:
-          toolchain: stable
+        uses: ./.github/actions/setup-rust
       - name: Cache cargo (restore)
         id: cache-restore-1
         if: needs.changes.outputs.code == 'true'
@@ -3624,7 +3563,7 @@ jobs:
     name: Test (macOS) core 3 of 9
     runs-on: ${{ needs.changes.outputs.code == 'true' && 'macos-latest' || 'ubuntu-latest' }}
     needs: [changes]
-    if: ${{ !cancelled() && github.event_name != 'pull_request' }}
+    if: ${{ !cancelled() && github.event_name != 'pull_request' && (github.event_name != 'push' || !contains(needs.changes.outputs.queue_reused, '|test-macos-core-3|')) }}
     timeout-minutes: 45
     env:
       CARGO_PROFILE_DEV_DEBUG: line-tables-only
@@ -3639,9 +3578,7 @@ jobs:
         run: python3 -B tools/scripts/ci_pkg_shard.py --prep macos
       - name: Install Rust toolchain
         if: needs.changes.outputs.code == 'true'
-        uses: dtolnay/rust-toolchain@02cb101ec7c40f2c49e1d9714d64511d8e1b74de # master
-        with:
-          toolchain: stable
+        uses: ./.github/actions/setup-rust
       - name: Cache cargo (restore)
         id: cache-restore-1
         if: needs.changes.outputs.code == 'true'
@@ -3710,7 +3647,7 @@ jobs:
     name: Test (macOS) core 4 of 9
     runs-on: ${{ needs.changes.outputs.code == 'true' && 'macos-latest' || 'ubuntu-latest' }}
     needs: [changes]
-    if: ${{ !cancelled() && github.event_name != 'pull_request' }}
+    if: ${{ !cancelled() && github.event_name != 'pull_request' && (github.event_name != 'push' || !contains(needs.changes.outputs.queue_reused, '|test-macos-core-4|')) }}
     timeout-minutes: 45
     env:
       CARGO_PROFILE_DEV_DEBUG: line-tables-only
@@ -3725,9 +3662,7 @@ jobs:
         run: python3 -B tools/scripts/ci_pkg_shard.py --prep macos
       - name: Install Rust toolchain
         if: needs.changes.outputs.code == 'true'
-        uses: dtolnay/rust-toolchain@02cb101ec7c40f2c49e1d9714d64511d8e1b74de # master
-        with:
-          toolchain: stable
+        uses: ./.github/actions/setup-rust
       - name: Cache cargo (restore)
         id: cache-restore-1
         if: needs.changes.outputs.code == 'true'
@@ -3796,7 +3731,7 @@ jobs:
     name: Test (macOS) core 5 of 9
     runs-on: ${{ needs.changes.outputs.code == 'true' && 'macos-latest' || 'ubuntu-latest' }}
     needs: [changes]
-    if: ${{ !cancelled() && github.event_name != 'pull_request' }}
+    if: ${{ !cancelled() && github.event_name != 'pull_request' && (github.event_name != 'push' || !contains(needs.changes.outputs.queue_reused, '|test-macos-core-5|')) }}
     timeout-minutes: 45
     env:
       CARGO_PROFILE_DEV_DEBUG: line-tables-only
@@ -3811,9 +3746,7 @@ jobs:
         run: python3 -B tools/scripts/ci_pkg_shard.py --prep macos
       - name: Install Rust toolchain
         if: needs.changes.outputs.code == 'true'
-        uses: dtolnay/rust-toolchain@02cb101ec7c40f2c49e1d9714d64511d8e1b74de # master
-        with:
-          toolchain: stable
+        uses: ./.github/actions/setup-rust
       - name: Cache cargo (restore)
         id: cache-restore-1
         if: needs.changes.outputs.code == 'true'
@@ -3882,7 +3815,7 @@ jobs:
     name: Test (macOS) core 6 of 9
     runs-on: ${{ needs.changes.outputs.code == 'true' && 'macos-latest' || 'ubuntu-latest' }}
     needs: [changes]
-    if: ${{ !cancelled() && github.event_name != 'pull_request' }}
+    if: ${{ !cancelled() && github.event_name != 'pull_request' && (github.event_name != 'push' || !contains(needs.changes.outputs.queue_reused, '|test-macos-core-6|')) }}
     timeout-minutes: 45
     env:
       CARGO_PROFILE_DEV_DEBUG: line-tables-only
@@ -3897,9 +3830,7 @@ jobs:
         run: python3 -B tools/scripts/ci_pkg_shard.py --prep macos
       - name: Install Rust toolchain
         if: needs.changes.outputs.code == 'true'
-        uses: dtolnay/rust-toolchain@02cb101ec7c40f2c49e1d9714d64511d8e1b74de # master
-        with:
-          toolchain: stable
+        uses: ./.github/actions/setup-rust
       - name: Cache cargo (restore)
         id: cache-restore-1
         if: needs.changes.outputs.code == 'true'
@@ -3968,7 +3899,7 @@ jobs:
     name: Test (macOS) core 7 of 9
     runs-on: ${{ needs.changes.outputs.code == 'true' && 'macos-latest' || 'ubuntu-latest' }}
     needs: [changes]
-    if: ${{ !cancelled() && github.event_name != 'pull_request' }}
+    if: ${{ !cancelled() && github.event_name != 'pull_request' && (github.event_name != 'push' || !contains(needs.changes.outputs.queue_reused, '|test-macos-core-7|')) }}
     timeout-minutes: 45
     env:
       CARGO_PROFILE_DEV_DEBUG: line-tables-only
@@ -3983,9 +3914,7 @@ jobs:
         run: python3 -B tools/scripts/ci_pkg_shard.py --prep macos
       - name: Install Rust toolchain
         if: needs.changes.outputs.code == 'true'
-        uses: dtolnay/rust-toolchain@02cb101ec7c40f2c49e1d9714d64511d8e1b74de # master
-        with:
-          toolchain: stable
+        uses: ./.github/actions/setup-rust
       - name: Cache cargo (restore)
         id: cache-restore-1
         if: needs.changes.outputs.code == 'true'
@@ -4054,7 +3983,7 @@ jobs:
     name: Test (macOS) core 8 of 9
     runs-on: ${{ needs.changes.outputs.code == 'true' && 'macos-latest' || 'ubuntu-latest' }}
     needs: [changes]
-    if: ${{ !cancelled() && github.event_name != 'pull_request' }}
+    if: ${{ !cancelled() && github.event_name != 'pull_request' && (github.event_name != 'push' || !contains(needs.changes.outputs.queue_reused, '|test-macos-core-8|')) }}
     timeout-minutes: 45
     env:
       CARGO_PROFILE_DEV_DEBUG: line-tables-only
@@ -4069,9 +3998,7 @@ jobs:
         run: python3 -B tools/scripts/ci_pkg_shard.py --prep macos
       - name: Install Rust toolchain
         if: needs.changes.outputs.code == 'true'
-        uses: dtolnay/rust-toolchain@02cb101ec7c40f2c49e1d9714d64511d8e1b74de # master
-        with:
-          toolchain: stable
+        uses: ./.github/actions/setup-rust
       - name: Cache cargo (restore)
         id: cache-restore-1
         if: needs.changes.outputs.code == 'true'
@@ -4140,7 +4067,7 @@ jobs:
     name: Test (macOS) core lib & doc
     runs-on: ${{ needs.changes.outputs.code == 'true' && 'macos-latest' || 'ubuntu-latest' }}
     needs: [changes]
-    if: ${{ !cancelled() }}
+    if: ${{ !cancelled() && (github.event_name != 'push' || !contains(needs.changes.outputs.queue_reused, '|test-macos-core-lib|')) }}
     timeout-minutes: 45
     env:
       CARGO_PROFILE_DEV_DEBUG: line-tables-only
@@ -4155,9 +4082,7 @@ jobs:
         run: python3 -B tools/scripts/ci_pkg_shard.py --prep macos
       - name: Install Rust toolchain
         if: needs.changes.outputs.code == 'true'
-        uses: dtolnay/rust-toolchain@02cb101ec7c40f2c49e1d9714d64511d8e1b74de # master
-        with:
-          toolchain: stable
+        uses: ./.github/actions/setup-rust
       - name: Cache cargo (restore)
         id: cache-restore-1
         if: needs.changes.outputs.code == 'true'
@@ -4228,7 +4153,7 @@ jobs:
     name: Test (macOS) core waivers
     runs-on: ${{ needs.changes.outputs.code == 'true' && 'macos-latest' || 'ubuntu-latest' }}
     needs: [changes]
-    if: ${{ !cancelled() }}
+    if: ${{ !cancelled() && (github.event_name != 'push' || !contains(needs.changes.outputs.queue_reused, '|test-macos-core-waivers|')) }}
     timeout-minutes: 45
     env:
       CARGO_PROFILE_DEV_DEBUG: line-tables-only
@@ -4243,9 +4168,7 @@ jobs:
         run: python3 -B tools/scripts/ci_pkg_shard.py --prep macos
       - name: Install Rust toolchain
         if: needs.changes.outputs.code == 'true'
-        uses: dtolnay/rust-toolchain@02cb101ec7c40f2c49e1d9714d64511d8e1b74de # master
-        with:
-          toolchain: stable
+        uses: ./.github/actions/setup-rust
       - name: Cache cargo (restore)
         id: cache-restore-1
         if: needs.changes.outputs.code == 'true'
@@ -4274,58 +4197,61 @@ jobs:
 
   test-macos-0:
     name: Test (macOS) shard 0
-    needs: [test-macos-core-0, test-macos-core-3, test-macos-core-6, test-macos-core-lib]
+    needs: [test-macos-core-0, test-macos-core-3, test-macos-core-6, test-macos-core-lib, changes]
     if: ${{ always() }}
     runs-on: ubuntu-latest
     timeout-minutes: 5
     steps:
       - name: Require every part to succeed
         env:
+          QUEUE_REUSED: ${{ github.event_name == 'push' && needs.changes.outputs.queue_reused || '' }}
           P0: ${{ needs.test-macos-core-0.result }}
           P1: ${{ needs.test-macos-core-3.result }}
           P2: ${{ needs.test-macos-core-6.result }}
           P3: ${{ needs.test-macos-core-lib.result }}
         run: |
           set -euo pipefail; bad=""
-          echo "test-macos-core-lib=$P3"; [ "$P3" = success ] || bad="$bad test-macos-core-lib=$P3"
-          for p in "test-macos-core-0=$P0" "test-macos-core-3=$P1" "test-macos-core-6=$P2"; do echo "$p"; [ "${p#*=}" = success ] || { [ "${{ github.event_name }}" = pull_request ] && [ "${p#*=}" = skipped ]; } || bad="$bad $p"; done
+          echo "test-macos-core-lib=$P3"; [ "$P3" = success ] || { [ "$P3" = skipped ] && [[ "$QUEUE_REUSED" == *"|test-macos-core-lib|"* ]]; } || bad="$bad test-macos-core-lib=$P3"
+          for p in "test-macos-core-0=$P0" "test-macos-core-3=$P1" "test-macos-core-6=$P2"; do echo "$p"; [ "${p#*=}" = success ] || { [ "${{ github.event_name }}" = pull_request ] && [ "${p#*=}" = skipped ]; } || { [ "${p#*=}" = skipped ] && [[ "$QUEUE_REUSED" == *"|${p%=*}|"* ]]; } || bad="$bad $p"; done
           [ -z "$bad" ] || { echo "::error::test-macos-0 parts failed:$bad"; exit 1; }
 
   test-macos-1:
     name: Test (macOS) shard 1
-    needs: [test-macos-core-1, test-macos-core-4, test-macos-core-7, test-macos-core-waivers]
+    needs: [test-macos-core-1, test-macos-core-4, test-macos-core-7, test-macos-core-waivers, changes]
     if: ${{ always() }}
     runs-on: ubuntu-latest
     timeout-minutes: 5
     steps:
       - name: Require every part to succeed
         env:
+          QUEUE_REUSED: ${{ github.event_name == 'push' && needs.changes.outputs.queue_reused || '' }}
           P0: ${{ needs.test-macos-core-1.result }}
           P1: ${{ needs.test-macos-core-4.result }}
           P2: ${{ needs.test-macos-core-7.result }}
           P3: ${{ needs.test-macos-core-waivers.result }}
         run: |
           set -euo pipefail; bad=""
-          echo "test-macos-core-waivers=$P3"; [ "$P3" = success ] || bad="$bad test-macos-core-waivers=$P3"
-          for p in "test-macos-core-1=$P0" "test-macos-core-4=$P1" "test-macos-core-7=$P2"; do echo "$p"; [ "${p#*=}" = success ] || { [ "${{ github.event_name }}" = pull_request ] && [ "${p#*=}" = skipped ]; } || bad="$bad $p"; done
+          echo "test-macos-core-waivers=$P3"; [ "$P3" = success ] || { [ "$P3" = skipped ] && [[ "$QUEUE_REUSED" == *"|test-macos-core-waivers|"* ]]; } || bad="$bad test-macos-core-waivers=$P3"
+          for p in "test-macos-core-1=$P0" "test-macos-core-4=$P1" "test-macos-core-7=$P2"; do echo "$p"; [ "${p#*=}" = success ] || { [ "${{ github.event_name }}" = pull_request ] && [ "${p#*=}" = skipped ]; } || { [ "${p#*=}" = skipped ] && [[ "$QUEUE_REUSED" == *"|${p%=*}|"* ]]; } || bad="$bad $p"; done
           [ -z "$bad" ] || { echo "::error::test-macos-1 parts failed:$bad"; exit 1; }
 
   test-macos-2:
     name: Test (macOS) shard 2
-    needs: [test-macos-core-2, test-macos-core-5, test-macos-core-8]
+    needs: [test-macos-core-2, test-macos-core-5, test-macos-core-8, changes]
     if: ${{ always() }}
     runs-on: ubuntu-latest
     timeout-minutes: 5
     steps:
       - name: Require every part to succeed
         env:
+          QUEUE_REUSED: ${{ github.event_name == 'push' && needs.changes.outputs.queue_reused || '' }}
           P0: ${{ needs.test-macos-core-2.result }}
           P1: ${{ needs.test-macos-core-5.result }}
           P2: ${{ needs.test-macos-core-8.result }}
         run: |
           set -euo pipefail; bad=""
-          echo "test-macos-core-2=$P0"; [ "$P0" = success ] || bad="$bad test-macos-core-2=$P0"
-          for p in "test-macos-core-5=$P1" "test-macos-core-8=$P2"; do echo "$p"; [ "${p#*=}" = success ] || { [ "${{ github.event_name }}" = pull_request ] && [ "${p#*=}" = skipped ]; } || bad="$bad $p"; done
+          echo "test-macos-core-2=$P0"; [ "$P0" = success ] || { [ "$P0" = skipped ] && [[ "$QUEUE_REUSED" == *"|test-macos-core-2|"* ]]; } || bad="$bad test-macos-core-2=$P0"
+          for p in "test-macos-core-5=$P1" "test-macos-core-8=$P2"; do echo "$p"; [ "${p#*=}" = success ] || { [ "${{ github.event_name }}" = pull_request ] && [ "${p#*=}" = skipped ]; } || { [ "${p#*=}" = skipped ] && [[ "$QUEUE_REUSED" == *"|${p%=*}|"* ]]; } || bad="$bad $p"; done
           [ -z "$bad" ] || { echo "::error::test-macos-2 parts failed:$bad"; exit 1; }
 
   core-repeat:
@@ -4345,9 +4271,7 @@ jobs:
 
       - name: Install Rust toolchain
         if: contains(fromJSON(needs.changes.outputs.pkgs), 'cerulion_core')
-        uses: dtolnay/rust-toolchain@02cb101ec7c40f2c49e1d9714d64511d8e1b74de # master
-        with:
-          toolchain: stable
+        uses: ./.github/actions/setup-rust
 
       - name: Cache cargo (restore)
         id: cache-restore-1
@@ -4404,7 +4328,7 @@ jobs:
     name: Crate tests (ubuntu-latest, cli ${{ matrix.shard }}/3)
     runs-on: ubuntu-latest
     needs: [changes]
-    if: ${{ !cancelled() }}
+    if: ${{ !cancelled() && (github.event_name != 'push' || !contains(needs.changes.outputs.queue_reused, '|crate-linux-cli|')) }}
     strategy:
       fail-fast: false
       matrix:
@@ -4417,9 +4341,7 @@ jobs:
       - name: Prep runner
         run: python3 -B tools/scripts/ci_pkg_shard.py --prep linux
       - name: Install Rust toolchain
-        uses: dtolnay/rust-toolchain@02cb101ec7c40f2c49e1d9714d64511d8e1b74de # master
-        with:
-          toolchain: stable
+        uses: ./.github/actions/setup-rust
       - name: Cache cargo (restore)
         id: cache-restore-1
         uses: actions/cache/restore@55cc8345863c7cc4c66a329aec7e433d2d1c52a9 # v6.1.0
@@ -4459,7 +4381,7 @@ jobs:
     name: Crate tests (ubuntu-latest, cli resim e2e ${{ matrix.shard }}/3)
     runs-on: ubuntu-latest
     needs: [changes]
-    if: ${{ !cancelled() }}
+    if: ${{ !cancelled() && (github.event_name != 'push' || !contains(needs.changes.outputs.queue_reused, '|crate-linux-cli-resim|')) }}
     strategy:
       fail-fast: false
       matrix:
@@ -4472,9 +4394,7 @@ jobs:
       - name: Prep runner
         run: python3 -B tools/scripts/ci_pkg_shard.py --prep linux
       - name: Install Rust toolchain
-        uses: dtolnay/rust-toolchain@02cb101ec7c40f2c49e1d9714d64511d8e1b74de # master
-        with:
-          toolchain: stable
+        uses: ./.github/actions/setup-rust
       - name: Cache cargo (restore)
         id: cache-restore-1
         uses: actions/cache/restore@55cc8345863c7cc4c66a329aec7e433d2d1c52a9 # v6.1.0
@@ -4512,7 +4432,7 @@ jobs:
     name: Crate tests (ubuntu-latest, cli identity oracle ${{ matrix.shard }}/3)
     runs-on: ubuntu-latest
     needs: [changes]
-    if: ${{ !cancelled() }}
+    if: ${{ !cancelled() && (github.event_name != 'push' || !contains(needs.changes.outputs.queue_reused, '|crate-linux-cli-oracle|')) }}
     strategy:
       fail-fast: false
       matrix:
@@ -4525,9 +4445,7 @@ jobs:
       - name: Prep runner
         run: python3 -B tools/scripts/ci_pkg_shard.py --prep linux
       - name: Install Rust toolchain
-        uses: dtolnay/rust-toolchain@02cb101ec7c40f2c49e1d9714d64511d8e1b74de # master
-        with:
-          toolchain: stable
+        uses: ./.github/actions/setup-rust
       - name: Cache cargo (restore)
         id: cache-restore-1
         uses: actions/cache/restore@55cc8345863c7cc4c66a329aec7e433d2d1c52a9 # v6.1.0
@@ -4565,7 +4483,7 @@ jobs:
     name: Crate tests (ubuntu-latest, cli viz verb)
     runs-on: ubuntu-latest
     needs: [changes]
-    if: ${{ !cancelled() }}
+    if: ${{ !cancelled() && (github.event_name != 'push' || !contains(needs.changes.outputs.queue_reused, '|crate-linux-cli-viz|')) }}
     timeout-minutes: 35
     env:
       CARGO_PROFILE_DEV_DEBUG: line-tables-only
@@ -4574,9 +4492,7 @@ jobs:
       - name: Prep runner
         run: python3 -B tools/scripts/ci_pkg_shard.py --prep linux
       - name: Install Rust toolchain
-        uses: dtolnay/rust-toolchain@02cb101ec7c40f2c49e1d9714d64511d8e1b74de # master
-        with:
-          toolchain: stable
+        uses: ./.github/actions/setup-rust
       - name: Cache cargo (restore)
         id: cache-restore-1
         uses: actions/cache/restore@55cc8345863c7cc4c66a329aec7e433d2d1c52a9 # v6.1.0
@@ -4614,7 +4530,7 @@ jobs:
     name: Crate tests (ubuntu-latest, cli harness & connectd)
     runs-on: ubuntu-latest
     needs: [changes]
-    if: ${{ !cancelled() }}
+    if: ${{ !cancelled() && (github.event_name != 'push' || !contains(needs.changes.outputs.queue_reused, '|crate-linux-cli-harness|')) }}
     timeout-minutes: 35
     env:
       CARGO_PROFILE_DEV_DEBUG: line-tables-only
@@ -4623,9 +4539,7 @@ jobs:
       - name: Prep runner
         run: python3 -B tools/scripts/ci_pkg_shard.py --prep linux
       - name: Install Rust toolchain
-        uses: dtolnay/rust-toolchain@02cb101ec7c40f2c49e1d9714d64511d8e1b74de # master
-        with:
-          toolchain: stable
+        uses: ./.github/actions/setup-rust
       - name: Cache cargo (restore)
         id: cache-restore-1
         uses: actions/cache/restore@55cc8345863c7cc4c66a329aec7e433d2d1c52a9 # v6.1.0
@@ -4671,7 +4585,7 @@ jobs:
     name: Crate tests (ubuntu-latest, cli_engine ${{ matrix.shard }}/6)
     runs-on: ubuntu-latest
     needs: [changes]
-    if: ${{ !cancelled() }}
+    if: ${{ !cancelled() && (github.event_name != 'push' || !contains(needs.changes.outputs.queue_reused, '|crate-linux-cli-engine|')) }}
     strategy:
       fail-fast: false
       matrix:
@@ -4684,9 +4598,7 @@ jobs:
       - name: Prep runner
         run: python3 -B tools/scripts/ci_pkg_shard.py --prep linux
       - name: Install Rust toolchain
-        uses: dtolnay/rust-toolchain@02cb101ec7c40f2c49e1d9714d64511d8e1b74de # master
-        with:
-          toolchain: stable
+        uses: ./.github/actions/setup-rust
       - name: Cache cargo (restore)
         id: cache-restore-1
         uses: actions/cache/restore@55cc8345863c7cc4c66a329aec7e433d2d1c52a9 # v6.1.0
@@ -4732,7 +4644,7 @@ jobs:
     name: Crate tests (ubuntu-latest, cli_engine replay ${{ matrix.shard }}/2)
     runs-on: ubuntu-latest
     needs: [changes]
-    if: ${{ !cancelled() }}
+    if: ${{ !cancelled() && (github.event_name != 'push' || !contains(needs.changes.outputs.queue_reused, '|crate-linux-cli-engine-replay|')) }}
     strategy:
       fail-fast: false
       matrix:
@@ -4745,9 +4657,7 @@ jobs:
       - name: Prep runner
         run: python3 -B tools/scripts/ci_pkg_shard.py --prep linux
       - name: Install Rust toolchain
-        uses: dtolnay/rust-toolchain@02cb101ec7c40f2c49e1d9714d64511d8e1b74de # master
-        with:
-          toolchain: stable
+        uses: ./.github/actions/setup-rust
       - name: Cache cargo (restore)
         id: cache-restore-1
         uses: actions/cache/restore@55cc8345863c7cc4c66a329aec7e433d2d1c52a9 # v6.1.0
@@ -4783,7 +4693,7 @@ jobs:
     name: Crate tests (ubuntu-latest, node links as library)
     runs-on: ubuntu-latest
     needs: [changes]
-    if: ${{ !cancelled() }}
+    if: ${{ !cancelled() && (github.event_name != 'push' || !contains(needs.changes.outputs.queue_reused, '|crate-linux-node-links|')) }}
     timeout-minutes: 35
     env:
       CARGO_PROFILE_DEV_DEBUG: line-tables-only
@@ -4792,9 +4702,7 @@ jobs:
       - name: Prep runner
         run: python3 -B tools/scripts/ci_pkg_shard.py --prep linux
       - name: Install Rust toolchain
-        uses: dtolnay/rust-toolchain@02cb101ec7c40f2c49e1d9714d64511d8e1b74de # master
-        with:
-          toolchain: stable
+        uses: ./.github/actions/setup-rust
       - name: Cache cargo (restore)
         id: cache-restore-1
         uses: actions/cache/restore@55cc8345863c7cc4c66a329aec7e433d2d1c52a9 # v6.1.0
@@ -4831,7 +4739,7 @@ jobs:
     name: Crate tests (ubuntu-latest, netd ${{ matrix.shard }}/3)
     runs-on: ubuntu-latest
     needs: [changes]
-    if: ${{ !cancelled() }}
+    if: ${{ !cancelled() && (github.event_name != 'push' || !contains(needs.changes.outputs.queue_reused, '|crate-linux-netd|')) }}
     strategy:
       fail-fast: false
       matrix:
@@ -4844,9 +4752,7 @@ jobs:
       - name: Prep runner
         run: python3 -B tools/scripts/ci_pkg_shard.py --prep linux
       - name: Install Rust toolchain
-        uses: dtolnay/rust-toolchain@02cb101ec7c40f2c49e1d9714d64511d8e1b74de # master
-        with:
-          toolchain: stable
+        uses: ./.github/actions/setup-rust
       - name: Cache cargo (restore)
         id: cache-restore-1
         uses: actions/cache/restore@55cc8345863c7cc4c66a329aec7e433d2d1c52a9 # v6.1.0
@@ -4890,7 +4796,7 @@ jobs:
     name: Crate tests (ubuntu-latest, netd unit tests & doctests)
     runs-on: ubuntu-latest
     needs: [changes]
-    if: ${{ !cancelled() }}
+    if: ${{ !cancelled() && (github.event_name != 'push' || !contains(needs.changes.outputs.queue_reused, '|crate-linux-netd-units|')) }}
     timeout-minutes: 35
     env:
       CARGO_PROFILE_DEV_DEBUG: line-tables-only
@@ -4899,9 +4805,7 @@ jobs:
       - name: Prep runner
         run: python3 -B tools/scripts/ci_pkg_shard.py --prep linux
       - name: Install Rust toolchain
-        uses: dtolnay/rust-toolchain@02cb101ec7c40f2c49e1d9714d64511d8e1b74de # master
-        with:
-          toolchain: stable
+        uses: ./.github/actions/setup-rust
       - name: Cache cargo (restore)
         id: cache-restore-1
         uses: actions/cache/restore@55cc8345863c7cc4c66a329aec7e433d2d1c52a9 # v6.1.0
@@ -4944,7 +4848,7 @@ jobs:
     name: Crate tests (ubuntu-latest, netd wan e2e ${{ matrix.shard }}/2)
     runs-on: ubuntu-latest
     needs: [changes]
-    if: ${{ !cancelled() }}
+    if: ${{ !cancelled() && (github.event_name != 'push' || !contains(needs.changes.outputs.queue_reused, '|crate-linux-netd-wan|')) }}
     strategy:
       fail-fast: false
       matrix:
@@ -4957,9 +4861,7 @@ jobs:
       - name: Prep runner
         run: python3 -B tools/scripts/ci_pkg_shard.py --prep linux
       - name: Install Rust toolchain
-        uses: dtolnay/rust-toolchain@02cb101ec7c40f2c49e1d9714d64511d8e1b74de # master
-        with:
-          toolchain: stable
+        uses: ./.github/actions/setup-rust
       - name: Cache cargo (restore)
         id: cache-restore-1
         uses: actions/cache/restore@55cc8345863c7cc4c66a329aec7e433d2d1c52a9 # v6.1.0
@@ -5002,7 +4904,7 @@ jobs:
     name: Crate tests (ubuntu-latest, bagd ${{ matrix.shard }}/3)
     runs-on: ubuntu-latest
     needs: [changes]
-    if: ${{ !cancelled() }}
+    if: ${{ !cancelled() && (github.event_name != 'push' || !contains(needs.changes.outputs.queue_reused, '|crate-linux-bagd|')) }}
     strategy:
       fail-fast: false
       matrix:
@@ -5015,9 +4917,7 @@ jobs:
       - name: Prep runner
         run: python3 -B tools/scripts/ci_pkg_shard.py --prep linux
       - name: Install Rust toolchain
-        uses: dtolnay/rust-toolchain@02cb101ec7c40f2c49e1d9714d64511d8e1b74de # master
-        with:
-          toolchain: stable
+        uses: ./.github/actions/setup-rust
       - name: Cache cargo (restore)
         id: cache-restore-1
         uses: actions/cache/restore@55cc8345863c7cc4c66a329aec7e433d2d1c52a9 # v6.1.0
@@ -5060,7 +4960,7 @@ jobs:
     name: Crate tests (ubuntu-latest, rmw)
     runs-on: ubuntu-latest
     needs: [changes]
-    if: ${{ !cancelled() }}
+    if: ${{ !cancelled() && (github.event_name != 'push' || !contains(needs.changes.outputs.queue_reused, '|crate-linux-rmw|')) }}
     timeout-minutes: 35
     env:
       CARGO_PROFILE_DEV_DEBUG: line-tables-only
@@ -5069,9 +4969,7 @@ jobs:
       - name: Prep runner
         run: python3 -B tools/scripts/ci_pkg_shard.py --prep linux
       - name: Install Rust toolchain
-        uses: dtolnay/rust-toolchain@02cb101ec7c40f2c49e1d9714d64511d8e1b74de # master
-        with:
-          toolchain: stable
+        uses: ./.github/actions/setup-rust
       - name: Cache cargo (restore)
         id: cache-restore-1
         uses: actions/cache/restore@55cc8345863c7cc4c66a329aec7e433d2d1c52a9 # v6.1.0
@@ -5117,7 +5015,7 @@ jobs:
     name: Crate tests (ubuntu-latest, bag, macros, msgio, tui)
     runs-on: ubuntu-latest
     needs: [changes]
-    if: ${{ !cancelled() }}
+    if: ${{ !cancelled() && (github.event_name != 'push' || !contains(needs.changes.outputs.queue_reused, '|crate-linux-bag-small|')) }}
     timeout-minutes: 35
     env:
       CARGO_PROFILE_DEV_DEBUG: line-tables-only
@@ -5126,9 +5024,7 @@ jobs:
       - name: Prep runner
         run: python3 -B tools/scripts/ci_pkg_shard.py --prep linux
       - name: Install Rust toolchain
-        uses: dtolnay/rust-toolchain@02cb101ec7c40f2c49e1d9714d64511d8e1b74de # master
-        with:
-          toolchain: stable
+        uses: ./.github/actions/setup-rust
       - name: Cache cargo (restore)
         id: cache-restore-1
         uses: actions/cache/restore@55cc8345863c7cc4c66a329aec7e433d2d1c52a9 # v6.1.0
@@ -5187,7 +5083,7 @@ jobs:
     name: Crate tests (ubuntu-latest, msgs, wireclient, heaphook)
     runs-on: ubuntu-latest
     needs: [changes]
-    if: ${{ !cancelled() }}
+    if: ${{ !cancelled() && (github.event_name != 'push' || !contains(needs.changes.outputs.queue_reused, '|crate-linux-heaphook|')) }}
     timeout-minutes: 35
     env:
       CARGO_PROFILE_DEV_DEBUG: line-tables-only
@@ -5196,9 +5092,7 @@ jobs:
       - name: Prep runner
         run: python3 -B tools/scripts/ci_pkg_shard.py --prep linux
       - name: Install Rust toolchain
-        uses: dtolnay/rust-toolchain@02cb101ec7c40f2c49e1d9714d64511d8e1b74de # master
-        with:
-          toolchain: stable
+        uses: ./.github/actions/setup-rust
       - name: Cache cargo (restore)
         id: cache-restore-1
         uses: actions/cache/restore@55cc8345863c7cc4c66a329aec7e433d2d1c52a9 # v6.1.0
@@ -5255,7 +5149,7 @@ jobs:
     name: Crate tests (ubuntu-latest, android host)
     runs-on: ubuntu-latest
     needs: [changes]
-    if: ${{ !cancelled() }}
+    if: ${{ !cancelled() && (github.event_name != 'push' || !contains(needs.changes.outputs.queue_reused, '|crate-linux-android|')) }}
     timeout-minutes: 35
     env:
       CARGO_PROFILE_DEV_DEBUG: line-tables-only
@@ -5264,9 +5158,7 @@ jobs:
       - name: Prep runner
         run: python3 -B tools/scripts/ci_pkg_shard.py --prep linux
       - name: Install Rust toolchain
-        uses: dtolnay/rust-toolchain@02cb101ec7c40f2c49e1d9714d64511d8e1b74de # master
-        with:
-          toolchain: stable
+        uses: ./.github/actions/setup-rust
       - name: Cache cargo (restore)
         id: cache-restore-1
         uses: actions/cache/restore@55cc8345863c7cc4c66a329aec7e433d2d1c52a9 # v6.1.0
@@ -5424,7 +5316,7 @@ jobs:
     name: Crate tests (ubuntu-latest, node_macro_ui trybuild)
     runs-on: ubuntu-latest
     needs: [changes]
-    if: ${{ !cancelled() }}
+    if: ${{ !cancelled() && (github.event_name != 'push' || !contains(needs.changes.outputs.queue_reused, '|crate-linux-node-macro-ui|')) }}
     timeout-minutes: 35
     env:
       CARGO_PROFILE_DEV_DEBUG: line-tables-only
@@ -5433,9 +5325,7 @@ jobs:
       - name: Prep runner
         run: python3 -B tools/scripts/ci_pkg_shard.py --prep linux
       - name: Install Rust toolchain
-        uses: dtolnay/rust-toolchain@02cb101ec7c40f2c49e1d9714d64511d8e1b74de # master
-        with:
-          toolchain: stable
+        uses: ./.github/actions/setup-rust
       - name: Cache cargo (restore)
         id: cache-restore-1
         uses: actions/cache/restore@55cc8345863c7cc4c66a329aec7e433d2d1c52a9 # v6.1.0
@@ -5461,7 +5351,7 @@ jobs:
     name: Crate tests (ubuntu-latest, test_node_macro_cdylib trybuild)
     runs-on: ubuntu-latest
     needs: [changes]
-    if: ${{ !cancelled() }}
+    if: ${{ !cancelled() && (github.event_name != 'push' || !contains(needs.changes.outputs.queue_reused, '|crate-linux-node-macro-cdylib|')) }}
     timeout-minutes: 35
     env:
       CARGO_PROFILE_DEV_DEBUG: line-tables-only
@@ -5470,9 +5360,7 @@ jobs:
       - name: Prep runner
         run: python3 -B tools/scripts/ci_pkg_shard.py --prep linux
       - name: Install Rust toolchain
-        uses: dtolnay/rust-toolchain@02cb101ec7c40f2c49e1d9714d64511d8e1b74de # master
-        with:
-          toolchain: stable
+        uses: ./.github/actions/setup-rust
       - name: Cache cargo (restore)
         id: cache-restore-1
         uses: actions/cache/restore@55cc8345863c7cc4c66a329aec7e433d2d1c52a9 # v6.1.0
@@ -5498,7 +5386,7 @@ jobs:
     name: Crate tests (ubuntu-latest, iroh remoted)
     runs-on: ubuntu-latest
     needs: [changes]
-    if: ${{ !cancelled() }}
+    if: ${{ !cancelled() && (github.event_name != 'push' || !contains(needs.changes.outputs.queue_reused, '|crate-linux-iroh-remoted|')) }}
     timeout-minutes: 35
     env:
       CARGO_PROFILE_DEV_DEBUG: line-tables-only
@@ -5507,9 +5395,7 @@ jobs:
       - name: Prep runner
         run: python3 -B tools/scripts/ci_pkg_shard.py --prep linux
       - name: Install Rust toolchain
-        uses: dtolnay/rust-toolchain@02cb101ec7c40f2c49e1d9714d64511d8e1b74de # master
-        with:
-          toolchain: stable
+        uses: ./.github/actions/setup-rust
       - name: Cache cargo (restore)
         id: cache-restore-1
         uses: actions/cache/restore@55cc8345863c7cc4c66a329aec7e433d2d1c52a9 # v6.1.0
@@ -5535,7 +5421,7 @@ jobs:
     name: Crate tests (ubuntu-latest, iroh robot registration)
     runs-on: ubuntu-latest
     needs: [changes]
-    if: ${{ !cancelled() }}
+    if: ${{ !cancelled() && (github.event_name != 'push' || !contains(needs.changes.outputs.queue_reused, '|crate-linux-iroh-robot-reg|')) }}
     timeout-minutes: 35
     env:
       CARGO_PROFILE_DEV_DEBUG: line-tables-only
@@ -5544,9 +5430,7 @@ jobs:
       - name: Prep runner
         run: python3 -B tools/scripts/ci_pkg_shard.py --prep linux
       - name: Install Rust toolchain
-        uses: dtolnay/rust-toolchain@02cb101ec7c40f2c49e1d9714d64511d8e1b74de # master
-        with:
-          toolchain: stable
+        uses: ./.github/actions/setup-rust
       - name: Cache cargo (restore)
         id: cache-restore-1
         uses: actions/cache/restore@55cc8345863c7cc4c66a329aec7e433d2d1c52a9 # v6.1.0
@@ -5582,7 +5466,7 @@ jobs:
     name: Crate tests (ubuntu-latest, iroh accountd & link)
     runs-on: ubuntu-latest
     needs: [changes]
-    if: ${{ !cancelled() }}
+    if: ${{ !cancelled() && (github.event_name != 'push' || !contains(needs.changes.outputs.queue_reused, '|crate-linux-iroh-other|')) }}
     timeout-minutes: 35
     env:
       CARGO_PROFILE_DEV_DEBUG: line-tables-only
@@ -5591,9 +5475,7 @@ jobs:
       - name: Prep runner
         run: python3 -B tools/scripts/ci_pkg_shard.py --prep linux
       - name: Install Rust toolchain
-        uses: dtolnay/rust-toolchain@02cb101ec7c40f2c49e1d9714d64511d8e1b74de # master
-        with:
-          toolchain: stable
+        uses: ./.github/actions/setup-rust
       - name: Cache cargo (restore)
         id: cache-restore-1
         uses: actions/cache/restore@55cc8345863c7cc4c66a329aec7e433d2d1c52a9 # v6.1.0
@@ -5634,7 +5516,7 @@ jobs:
     name: Crate tests (ubuntu-latest, iroh android remote)
     runs-on: ubuntu-latest
     needs: [changes]
-    if: ${{ !cancelled() }}
+    if: ${{ !cancelled() && (github.event_name != 'push' || !contains(needs.changes.outputs.queue_reused, '|crate-linux-iroh-android-remote|')) }}
     timeout-minutes: 35
     env:
       CARGO_PROFILE_DEV_DEBUG: line-tables-only
@@ -5643,9 +5525,7 @@ jobs:
       - name: Prep runner
         run: python3 -B tools/scripts/ci_pkg_shard.py --prep linux
       - name: Install Rust toolchain
-        uses: dtolnay/rust-toolchain@02cb101ec7c40f2c49e1d9714d64511d8e1b74de # master
-        with:
-          toolchain: stable
+        uses: ./.github/actions/setup-rust
       - name: Cache cargo (restore)
         id: cache-restore-1
         uses: actions/cache/restore@55cc8345863c7cc4c66a329aec7e433d2d1c52a9 # v6.1.0
@@ -5671,7 +5551,7 @@ jobs:
     name: Crate tests (ubuntu-latest, misc identity & hygiene)
     runs-on: ubuntu-latest
     needs: [changes]
-    if: ${{ !cancelled() }}
+    if: ${{ !cancelled() && (github.event_name != 'push' || !contains(needs.changes.outputs.queue_reused, '|crate-linux-misc-a|')) }}
     timeout-minutes: 35
     env:
       CARGO_PROFILE_DEV_DEBUG: line-tables-only
@@ -5680,9 +5560,8 @@ jobs:
       - name: Prep runner
         run: python3 -B tools/scripts/ci_pkg_shard.py --prep linux
       - name: Install Rust toolchain
-        uses: dtolnay/rust-toolchain@02cb101ec7c40f2c49e1d9714d64511d8e1b74de # master
+        uses: ./.github/actions/setup-rust
         with:
-          toolchain: stable
           components: clippy
       - name: Cache cargo (restore)
         id: cache-restore-1
@@ -5778,7 +5657,7 @@ jobs:
     name: Crate tests (ubuntu-latest, misc runtime & dds)
     runs-on: ubuntu-latest
     needs: [changes]
-    if: ${{ !cancelled() }}
+    if: ${{ !cancelled() && (github.event_name != 'push' || !contains(needs.changes.outputs.queue_reused, '|crate-linux-misc-b|')) }}
     timeout-minutes: 35
     env:
       CARGO_PROFILE_DEV_DEBUG: line-tables-only
@@ -5787,9 +5666,7 @@ jobs:
       - name: Prep runner
         run: python3 -B tools/scripts/ci_pkg_shard.py --prep linux
       - name: Install Rust toolchain
-        uses: dtolnay/rust-toolchain@02cb101ec7c40f2c49e1d9714d64511d8e1b74de # master
-        with:
-          toolchain: stable
+        uses: ./.github/actions/setup-rust
       - name: Cache cargo (restore)
         id: cache-restore-1
         uses: actions/cache/restore@55cc8345863c7cc4c66a329aec7e433d2d1c52a9 # v6.1.0
@@ -5894,7 +5771,7 @@ jobs:
     name: Crate tests (ubuntu-latest, umbrella)
     runs-on: ubuntu-latest
     needs: [changes]
-    if: ${{ !cancelled() }}
+    if: ${{ !cancelled() && (github.event_name != 'push' || !contains(needs.changes.outputs.queue_reused, '|crate-linux-umbrella|')) }}
     timeout-minutes: 35
     env:
       CARGO_PROFILE_DEV_DEBUG: line-tables-only
@@ -5903,9 +5780,7 @@ jobs:
       - name: Prep runner
         run: python3 -B tools/scripts/ci_pkg_shard.py --prep linux
       - name: Install Rust toolchain
-        uses: dtolnay/rust-toolchain@02cb101ec7c40f2c49e1d9714d64511d8e1b74de # master
-        with:
-          toolchain: stable
+        uses: ./.github/actions/setup-rust
       - name: Cache cargo (restore)
         id: cache-restore-1
         uses: actions/cache/restore@55cc8345863c7cc4c66a329aec7e433d2d1c52a9 # v6.1.0
@@ -5941,13 +5816,14 @@ jobs:
 
   crate-tests-linux:
     name: Crate tests (ubuntu-latest)
-    needs: [crate-linux-cli, crate-linux-cli-resim, crate-linux-cli-oracle, crate-linux-cli-viz, crate-linux-cli-harness, crate-linux-cli-engine, crate-linux-cli-engine-replay, crate-linux-node-links, crate-linux-netd, crate-linux-netd-units, crate-linux-netd-wan, crate-linux-bagd, crate-linux-rmw, crate-linux-bag-small, crate-linux-heaphook, crate-linux-android, crate-linux-node-macro-ui, crate-linux-node-macro-cdylib, crate-linux-iroh-remoted, crate-linux-iroh-robot-reg, crate-linux-iroh-other, crate-linux-iroh-android-remote, crate-linux-misc-a, crate-linux-misc-b, crate-linux-umbrella]
+    needs: [crate-linux-cli, crate-linux-cli-resim, crate-linux-cli-oracle, crate-linux-cli-viz, crate-linux-cli-harness, crate-linux-cli-engine, crate-linux-cli-engine-replay, crate-linux-node-links, crate-linux-netd, crate-linux-netd-units, crate-linux-netd-wan, crate-linux-bagd, crate-linux-rmw, crate-linux-bag-small, crate-linux-heaphook, crate-linux-android, crate-linux-node-macro-ui, crate-linux-node-macro-cdylib, crate-linux-iroh-remoted, crate-linux-iroh-robot-reg, crate-linux-iroh-other, crate-linux-iroh-android-remote, crate-linux-misc-a, crate-linux-misc-b, crate-linux-umbrella, changes]
     if: ${{ always() }}
     runs-on: ubuntu-latest
     timeout-minutes: 5
     steps:
       - name: Require every part to succeed
         env:
+          QUEUE_REUSED: ${{ github.event_name == 'push' && needs.changes.outputs.queue_reused || '' }}
           P0: ${{ needs.crate-linux-cli.result }}
           P1: ${{ needs.crate-linux-cli-resim.result }}
           P2: ${{ needs.crate-linux-cli-oracle.result }}
@@ -5975,14 +5851,14 @@ jobs:
           P24: ${{ needs.crate-linux-umbrella.result }}
         run: |
           set -euo pipefail; bad=""
-          for p in "crate-linux-cli=$P0" "crate-linux-cli-resim=$P1" "crate-linux-cli-oracle=$P2" "crate-linux-cli-viz=$P3" "crate-linux-cli-harness=$P4" "crate-linux-cli-engine=$P5" "crate-linux-cli-engine-replay=$P6" "crate-linux-node-links=$P7" "crate-linux-netd=$P8" "crate-linux-netd-units=$P9" "crate-linux-netd-wan=$P10" "crate-linux-bagd=$P11" "crate-linux-rmw=$P12" "crate-linux-bag-small=$P13" "crate-linux-heaphook=$P14" "crate-linux-android=$P15" "crate-linux-node-macro-ui=$P16" "crate-linux-node-macro-cdylib=$P17" "crate-linux-iroh-remoted=$P18" "crate-linux-iroh-robot-reg=$P19" "crate-linux-iroh-other=$P20" "crate-linux-iroh-android-remote=$P21" "crate-linux-misc-a=$P22" "crate-linux-misc-b=$P23" "crate-linux-umbrella=$P24"; do echo "$p"; [ "${p#*=}" = success ] || bad="$bad $p"; done
+          for p in "crate-linux-cli=$P0" "crate-linux-cli-resim=$P1" "crate-linux-cli-oracle=$P2" "crate-linux-cli-viz=$P3" "crate-linux-cli-harness=$P4" "crate-linux-cli-engine=$P5" "crate-linux-cli-engine-replay=$P6" "crate-linux-node-links=$P7" "crate-linux-netd=$P8" "crate-linux-netd-units=$P9" "crate-linux-netd-wan=$P10" "crate-linux-bagd=$P11" "crate-linux-rmw=$P12" "crate-linux-bag-small=$P13" "crate-linux-heaphook=$P14" "crate-linux-android=$P15" "crate-linux-node-macro-ui=$P16" "crate-linux-node-macro-cdylib=$P17" "crate-linux-iroh-remoted=$P18" "crate-linux-iroh-robot-reg=$P19" "crate-linux-iroh-other=$P20" "crate-linux-iroh-android-remote=$P21" "crate-linux-misc-a=$P22" "crate-linux-misc-b=$P23" "crate-linux-umbrella=$P24"; do echo "$p"; [ "${p#*=}" = success ] || { [ "${p#*=}" = skipped ] && [[ "$QUEUE_REUSED" == *"|${p%=*}|"* ]]; } || bad="$bad $p"; done
           [ -z "$bad" ] || { echo "::error::crate-tests-linux parts failed:$bad"; exit 1; }
 
   crate-macos-cli:
     name: Crate tests (macos-latest, cli)
     runs-on: macos-latest
     needs: [changes]
-    if: ${{ !cancelled() && github.event_name != 'pull_request' }}
+    if: ${{ !cancelled() && github.event_name != 'pull_request' && (github.event_name != 'push' || !contains(needs.changes.outputs.queue_reused, '|crate-macos-cli|')) }}
     timeout-minutes: 45
     env:
       CARGO_PROFILE_DEV_DEBUG: line-tables-only
@@ -5994,9 +5870,7 @@ jobs:
       - name: Prep runner
         run: python3 -B tools/scripts/ci_pkg_shard.py --prep macos
       - name: Install Rust toolchain
-        uses: dtolnay/rust-toolchain@02cb101ec7c40f2c49e1d9714d64511d8e1b74de # master
-        with:
-          toolchain: stable
+        uses: ./.github/actions/setup-rust
       - name: Cache cargo (restore)
         id: cache-restore-1
         uses: actions/cache/restore@55cc8345863c7cc4c66a329aec7e433d2d1c52a9 # v6.1.0
@@ -6034,7 +5908,7 @@ jobs:
     name: Crate tests (macos-latest, cli identity oracle)
     runs-on: macos-latest
     needs: [changes]
-    if: ${{ !cancelled() && github.event_name != 'pull_request' }}
+    if: ${{ !cancelled() && github.event_name != 'pull_request' && (github.event_name != 'push' || !contains(needs.changes.outputs.queue_reused, '|crate-macos-cli-oracle|')) }}
     timeout-minutes: 45
     env:
       CARGO_PROFILE_DEV_DEBUG: line-tables-only
@@ -6046,9 +5920,7 @@ jobs:
       - name: Prep runner
         run: python3 -B tools/scripts/ci_pkg_shard.py --prep macos
       - name: Install Rust toolchain
-        uses: dtolnay/rust-toolchain@02cb101ec7c40f2c49e1d9714d64511d8e1b74de # master
-        with:
-          toolchain: stable
+        uses: ./.github/actions/setup-rust
       - name: Cache cargo (restore)
         id: cache-restore-1
         uses: actions/cache/restore@55cc8345863c7cc4c66a329aec7e433d2d1c52a9 # v6.1.0
@@ -6086,7 +5958,7 @@ jobs:
     name: Crate tests (macos-latest, cli viz verb)
     runs-on: macos-latest
     needs: [changes]
-    if: ${{ !cancelled() && github.event_name != 'pull_request' }}
+    if: ${{ !cancelled() && github.event_name != 'pull_request' && (github.event_name != 'push' || !contains(needs.changes.outputs.queue_reused, '|crate-macos-cli-viz|')) }}
     timeout-minutes: 45
     env:
       CARGO_PROFILE_DEV_DEBUG: line-tables-only
@@ -6098,9 +5970,7 @@ jobs:
       - name: Prep runner
         run: python3 -B tools/scripts/ci_pkg_shard.py --prep macos
       - name: Install Rust toolchain
-        uses: dtolnay/rust-toolchain@02cb101ec7c40f2c49e1d9714d64511d8e1b74de # master
-        with:
-          toolchain: stable
+        uses: ./.github/actions/setup-rust
       - name: Cache cargo (restore)
         id: cache-restore-1
         uses: actions/cache/restore@55cc8345863c7cc4c66a329aec7e433d2d1c52a9 # v6.1.0
@@ -6139,7 +6009,7 @@ jobs:
     name: Crate tests (macos-latest, vizd unit tests & doctests)
     runs-on: macos-latest
     needs: [changes]
-    if: ${{ !cancelled() && github.event_name != 'pull_request' }}
+    if: ${{ !cancelled() && github.event_name != 'pull_request' && (github.event_name != 'push' || !contains(needs.changes.outputs.queue_reused, '|crate-macos-vizd-units|')) }}
     timeout-minutes: 45
     env:
       CARGO_PROFILE_DEV_DEBUG: line-tables-only
@@ -6151,9 +6021,7 @@ jobs:
       - name: Prep runner
         run: python3 -B tools/scripts/ci_pkg_shard.py --prep macos
       - name: Install Rust toolchain
-        uses: dtolnay/rust-toolchain@02cb101ec7c40f2c49e1d9714d64511d8e1b74de # master
-        with:
-          toolchain: stable
+        uses: ./.github/actions/setup-rust
       - name: Cache cargo (restore)
         id: cache-restore-1
         uses: actions/cache/restore@55cc8345863c7cc4c66a329aec7e433d2d1c52a9 # v6.1.0
@@ -6199,7 +6067,7 @@ jobs:
     name: Crate tests (macos-latest, cli harness, mp worker & connectd)
     runs-on: macos-latest
     needs: [changes]
-    if: ${{ !cancelled() && github.event_name != 'pull_request' }}
+    if: ${{ !cancelled() && github.event_name != 'pull_request' && (github.event_name != 'push' || !contains(needs.changes.outputs.queue_reused, '|crate-macos-cli-harness|')) }}
     timeout-minutes: 45
     env:
       CARGO_PROFILE_DEV_DEBUG: line-tables-only
@@ -6211,9 +6079,7 @@ jobs:
       - name: Prep runner
         run: python3 -B tools/scripts/ci_pkg_shard.py --prep macos
       - name: Install Rust toolchain
-        uses: dtolnay/rust-toolchain@02cb101ec7c40f2c49e1d9714d64511d8e1b74de # master
-        with:
-          toolchain: stable
+        uses: ./.github/actions/setup-rust
       - name: Cache cargo (restore)
         id: cache-restore-1
         uses: actions/cache/restore@55cc8345863c7cc4c66a329aec7e433d2d1c52a9 # v6.1.0
@@ -6263,7 +6129,7 @@ jobs:
     name: Crate tests (macos-latest, cli_engine unit tests & doctests)
     runs-on: macos-latest
     needs: [changes]
-    if: ${{ !cancelled() && github.event_name != 'pull_request' }}
+    if: ${{ !cancelled() && github.event_name != 'pull_request' && (github.event_name != 'push' || !contains(needs.changes.outputs.queue_reused, '|crate-macos-cli-engine-units|')) }}
     timeout-minutes: 45
     env:
       CARGO_PROFILE_DEV_DEBUG: line-tables-only
@@ -6275,9 +6141,7 @@ jobs:
       - name: Prep runner
         run: python3 -B tools/scripts/ci_pkg_shard.py --prep macos
       - name: Install Rust toolchain
-        uses: dtolnay/rust-toolchain@02cb101ec7c40f2c49e1d9714d64511d8e1b74de # master
-        with:
-          toolchain: stable
+        uses: ./.github/actions/setup-rust
       - name: Cache cargo (restore)
         id: cache-restore-1
         uses: actions/cache/restore@55cc8345863c7cc4c66a329aec7e433d2d1c52a9 # v6.1.0
@@ -6316,7 +6180,7 @@ jobs:
     name: Crate tests (macos-latest, s1 daemon unit tests & doctests)
     runs-on: macos-latest
     needs: [changes]
-    if: ${{ !cancelled() }}
+    if: ${{ !cancelled() && (github.event_name != 'push' || !contains(needs.changes.outputs.queue_reused, '|crate-macos-s1-daemon-units|')) }}
     timeout-minutes: 45
     env:
       CARGO_PROFILE_DEV_DEBUG: line-tables-only
@@ -6328,9 +6192,7 @@ jobs:
       - name: Prep runner
         run: python3 -B tools/scripts/ci_pkg_shard.py --prep macos
       - name: Install Rust toolchain
-        uses: dtolnay/rust-toolchain@02cb101ec7c40f2c49e1d9714d64511d8e1b74de # master
-        with:
-          toolchain: stable
+        uses: ./.github/actions/setup-rust
       - name: Cache cargo (restore)
         id: cache-restore-1
         uses: actions/cache/restore@55cc8345863c7cc4c66a329aec7e433d2d1c52a9 # v6.1.0
@@ -6413,9 +6275,7 @@ jobs:
       - name: Prep runner
         run: python3 -B tools/scripts/ci_pkg_shard.py --prep macos
       - name: Install Rust toolchain
-        uses: dtolnay/rust-toolchain@02cb101ec7c40f2c49e1d9714d64511d8e1b74de # master
-        with:
-          toolchain: stable
+        uses: ./.github/actions/setup-rust
       - name: Cache cargo (restore)
         id: cache-restore-1
         uses: actions/cache/restore@55cc8345863c7cc4c66a329aec7e433d2d1c52a9 # v6.1.0
@@ -6496,7 +6356,7 @@ jobs:
     name: Crate tests (macos-latest, cli_engine replay)
     runs-on: macos-latest
     needs: [changes]
-    if: ${{ !cancelled() && github.event_name != 'pull_request' }}
+    if: ${{ !cancelled() && github.event_name != 'pull_request' && (github.event_name != 'push' || !contains(needs.changes.outputs.queue_reused, '|crate-macos-cli-engine-replay|')) }}
     timeout-minutes: 45
     env:
       CARGO_PROFILE_DEV_DEBUG: line-tables-only
@@ -6508,9 +6368,7 @@ jobs:
       - name: Prep runner
         run: python3 -B tools/scripts/ci_pkg_shard.py --prep macos
       - name: Install Rust toolchain
-        uses: dtolnay/rust-toolchain@02cb101ec7c40f2c49e1d9714d64511d8e1b74de # master
-        with:
-          toolchain: stable
+        uses: ./.github/actions/setup-rust
       - name: Cache cargo (restore)
         id: cache-restore-1
         uses: actions/cache/restore@55cc8345863c7cc4c66a329aec7e433d2d1c52a9 # v6.1.0
@@ -6549,7 +6407,7 @@ jobs:
     name: Crate tests (macos-latest, node links as library)
     runs-on: macos-latest
     needs: [changes]
-    if: ${{ !cancelled() && github.event_name != 'pull_request' }}
+    if: ${{ !cancelled() && github.event_name != 'pull_request' && (github.event_name != 'push' || !contains(needs.changes.outputs.queue_reused, '|crate-macos-node-links|')) }}
     timeout-minutes: 45
     env:
       CARGO_PROFILE_DEV_DEBUG: line-tables-only
@@ -6561,9 +6419,7 @@ jobs:
       - name: Prep runner
         run: python3 -B tools/scripts/ci_pkg_shard.py --prep macos
       - name: Install Rust toolchain
-        uses: dtolnay/rust-toolchain@02cb101ec7c40f2c49e1d9714d64511d8e1b74de # master
-        with:
-          toolchain: stable
+        uses: ./.github/actions/setup-rust
       - name: Cache cargo (restore)
         id: cache-restore-1
         uses: actions/cache/restore@55cc8345863c7cc4c66a329aec7e433d2d1c52a9 # v6.1.0
@@ -6601,7 +6457,7 @@ jobs:
     name: Crate tests (macos-latest, netd ${{ matrix.shard }}/2)
     runs-on: macos-latest
     needs: [changes]
-    if: ${{ !cancelled() && github.event_name != 'pull_request' }}
+    if: ${{ !cancelled() && github.event_name != 'pull_request' && (github.event_name != 'push' || !contains(needs.changes.outputs.queue_reused, '|crate-macos-netd|')) }}
     strategy:
       fail-fast: false
       matrix:
@@ -6617,9 +6473,7 @@ jobs:
       - name: Prep runner
         run: python3 -B tools/scripts/ci_pkg_shard.py --prep macos
       - name: Install Rust toolchain
-        uses: dtolnay/rust-toolchain@02cb101ec7c40f2c49e1d9714d64511d8e1b74de # master
-        with:
-          toolchain: stable
+        uses: ./.github/actions/setup-rust
       - name: Cache cargo (restore)
         id: cache-restore-1
         uses: actions/cache/restore@55cc8345863c7cc4c66a329aec7e433d2d1c52a9 # v6.1.0
@@ -6665,7 +6519,7 @@ jobs:
     name: Crate tests (macos-latest, netd wan e2e & robot reg ${{ matrix.shard }}/2)
     runs-on: macos-latest
     needs: [changes]
-    if: ${{ !cancelled() && github.event_name != 'pull_request' }}
+    if: ${{ !cancelled() && github.event_name != 'pull_request' && (github.event_name != 'push' || !contains(needs.changes.outputs.queue_reused, '|crate-macos-netd-wan|')) }}
     strategy:
       fail-fast: false
       matrix:
@@ -6681,9 +6535,7 @@ jobs:
       - name: Prep runner
         run: python3 -B tools/scripts/ci_pkg_shard.py --prep macos
       - name: Install Rust toolchain
-        uses: dtolnay/rust-toolchain@02cb101ec7c40f2c49e1d9714d64511d8e1b74de # master
-        with:
-          toolchain: stable
+        uses: ./.github/actions/setup-rust
       - name: Cache cargo (restore)
         id: cache-restore-1
         uses: actions/cache/restore@55cc8345863c7cc4c66a329aec7e433d2d1c52a9 # v6.1.0
@@ -6732,7 +6584,7 @@ jobs:
     name: Crate tests (macos-latest, bagd ${{ matrix.shard }}/2)
     runs-on: macos-latest
     needs: [changes]
-    if: ${{ !cancelled() && github.event_name != 'pull_request' }}
+    if: ${{ !cancelled() && github.event_name != 'pull_request' && (github.event_name != 'push' || !contains(needs.changes.outputs.queue_reused, '|crate-macos-bagd|')) }}
     strategy:
       fail-fast: false
       matrix:
@@ -6748,9 +6600,7 @@ jobs:
       - name: Prep runner
         run: python3 -B tools/scripts/ci_pkg_shard.py --prep macos
       - name: Install Rust toolchain
-        uses: dtolnay/rust-toolchain@02cb101ec7c40f2c49e1d9714d64511d8e1b74de # master
-        with:
-          toolchain: stable
+        uses: ./.github/actions/setup-rust
       - name: Cache cargo (restore)
         id: cache-restore-1
         uses: actions/cache/restore@55cc8345863c7cc4c66a329aec7e433d2d1c52a9 # v6.1.0
@@ -6796,7 +6646,7 @@ jobs:
     name: Crate tests (macos-latest, rmw)
     runs-on: macos-latest
     needs: [changes]
-    if: ${{ !cancelled() && github.event_name != 'pull_request' }}
+    if: ${{ !cancelled() && github.event_name != 'pull_request' && (github.event_name != 'push' || !contains(needs.changes.outputs.queue_reused, '|crate-macos-rmw|')) }}
     timeout-minutes: 45
     env:
       CARGO_PROFILE_DEV_DEBUG: line-tables-only
@@ -6808,9 +6658,7 @@ jobs:
       - name: Prep runner
         run: python3 -B tools/scripts/ci_pkg_shard.py --prep macos
       - name: Install Rust toolchain
-        uses: dtolnay/rust-toolchain@02cb101ec7c40f2c49e1d9714d64511d8e1b74de # master
-        with:
-          toolchain: stable
+        uses: ./.github/actions/setup-rust
       - name: Cache cargo (restore)
         id: cache-restore-1
         uses: actions/cache/restore@55cc8345863c7cc4c66a329aec7e433d2d1c52a9 # v6.1.0
@@ -6857,7 +6705,7 @@ jobs:
     name: Crate tests (macos-latest, viz lib)
     runs-on: macos-latest
     needs: [changes]
-    if: ${{ !cancelled() && github.event_name != 'pull_request' }}
+    if: ${{ !cancelled() && github.event_name != 'pull_request' && (github.event_name != 'push' || !contains(needs.changes.outputs.queue_reused, '|crate-macos-viz-lib|')) }}
     timeout-minutes: 45
     env:
       CARGO_PROFILE_DEV_DEBUG: line-tables-only
@@ -6869,9 +6717,7 @@ jobs:
       - name: Prep runner
         run: python3 -B tools/scripts/ci_pkg_shard.py --prep macos
       - name: Install Rust toolchain
-        uses: dtolnay/rust-toolchain@02cb101ec7c40f2c49e1d9714d64511d8e1b74de # master
-        with:
-          toolchain: stable
+        uses: ./.github/actions/setup-rust
       - name: Cache cargo (restore)
         id: cache-restore-1
         uses: actions/cache/restore@55cc8345863c7cc4c66a329aec7e433d2d1c52a9 # v6.1.0
@@ -6929,9 +6775,7 @@ jobs:
       - name: Prep runner
         run: python3 -B tools/scripts/ci_pkg_shard.py --prep macos
       - name: Install Rust toolchain
-        uses: dtolnay/rust-toolchain@02cb101ec7c40f2c49e1d9714d64511d8e1b74de # master
-        with:
-          toolchain: stable
+        uses: ./.github/actions/setup-rust
       - name: Cache cargo (restore)
         id: cache-restore-1
         uses: actions/cache/restore@55cc8345863c7cc4c66a329aec7e433d2d1c52a9 # v6.1.0
@@ -7019,7 +6863,7 @@ jobs:
     name: Crate tests (macos-latest, vizd e2e)
     runs-on: macos-latest
     needs: [changes]
-    if: ${{ !cancelled() && github.event_name != 'pull_request' }}
+    if: ${{ !cancelled() && github.event_name != 'pull_request' && (github.event_name != 'push' || !contains(needs.changes.outputs.queue_reused, '|crate-macos-vizd-e2e|')) }}
     timeout-minutes: 45
     env:
       CARGO_PROFILE_DEV_DEBUG: line-tables-only
@@ -7031,9 +6875,7 @@ jobs:
       - name: Prep runner
         run: python3 -B tools/scripts/ci_pkg_shard.py --prep macos
       - name: Install Rust toolchain
-        uses: dtolnay/rust-toolchain@02cb101ec7c40f2c49e1d9714d64511d8e1b74de # master
-        with:
-          toolchain: stable
+        uses: ./.github/actions/setup-rust
       - name: Cache cargo (restore)
         id: cache-restore-1
         uses: actions/cache/restore@55cc8345863c7cc4c66a329aec7e433d2d1c52a9 # v6.1.0
@@ -7079,7 +6921,7 @@ jobs:
     name: Crate tests (macos-latest, node_macro_ui trybuild)
     runs-on: macos-latest
     needs: [changes]
-    if: ${{ !cancelled() && github.event_name != 'pull_request' }}
+    if: ${{ !cancelled() && github.event_name != 'pull_request' && (github.event_name != 'push' || !contains(needs.changes.outputs.queue_reused, '|crate-macos-node-macro-ui|')) }}
     timeout-minutes: 45
     env:
       CARGO_PROFILE_DEV_DEBUG: line-tables-only
@@ -7091,9 +6933,7 @@ jobs:
       - name: Prep runner
         run: python3 -B tools/scripts/ci_pkg_shard.py --prep macos
       - name: Install Rust toolchain
-        uses: dtolnay/rust-toolchain@02cb101ec7c40f2c49e1d9714d64511d8e1b74de # master
-        with:
-          toolchain: stable
+        uses: ./.github/actions/setup-rust
       - name: Cache cargo (restore)
         id: cache-restore-1
         uses: actions/cache/restore@55cc8345863c7cc4c66a329aec7e433d2d1c52a9 # v6.1.0
@@ -7138,7 +6978,7 @@ jobs:
     name: Crate tests (macos-latest, test_node_macro_cdylib trybuild)
     runs-on: macos-latest
     needs: [changes]
-    if: ${{ !cancelled() && github.event_name != 'pull_request' }}
+    if: ${{ !cancelled() && github.event_name != 'pull_request' && (github.event_name != 'push' || !contains(needs.changes.outputs.queue_reused, '|crate-macos-node-macro-cdylib|')) }}
     timeout-minutes: 45
     env:
       CARGO_PROFILE_DEV_DEBUG: line-tables-only
@@ -7150,9 +6990,7 @@ jobs:
       - name: Prep runner
         run: python3 -B tools/scripts/ci_pkg_shard.py --prep macos
       - name: Install Rust toolchain
-        uses: dtolnay/rust-toolchain@02cb101ec7c40f2c49e1d9714d64511d8e1b74de # master
-        with:
-          toolchain: stable
+        uses: ./.github/actions/setup-rust
       - name: Cache cargo (restore)
         id: cache-restore-1
         uses: actions/cache/restore@55cc8345863c7cc4c66a329aec7e433d2d1c52a9 # v6.1.0
@@ -7197,7 +7035,7 @@ jobs:
     name: Crate tests (macos-latest, installer)
     runs-on: macos-latest
     needs: [changes]
-    if: ${{ !cancelled() && github.event_name != 'pull_request' }}
+    if: ${{ !cancelled() && github.event_name != 'pull_request' && (github.event_name != 'push' || !contains(needs.changes.outputs.queue_reused, '|crate-macos-installer|')) }}
     timeout-minutes: 45
     env:
       CARGO_PROFILE_DEV_DEBUG: line-tables-only
@@ -7214,7 +7052,7 @@ jobs:
     name: Crate tests (macos-latest, iroh remoted & netd auto-serving)
     runs-on: macos-latest
     needs: [changes]
-    if: ${{ !cancelled() && github.event_name != 'pull_request' }}
+    if: ${{ !cancelled() && github.event_name != 'pull_request' && (github.event_name != 'push' || !contains(needs.changes.outputs.queue_reused, '|crate-macos-iroh-remoted|')) }}
     timeout-minutes: 45
     env:
       CARGO_PROFILE_DEV_DEBUG: line-tables-only
@@ -7226,9 +7064,7 @@ jobs:
       - name: Prep runner
         run: python3 -B tools/scripts/ci_pkg_shard.py --prep macos
       - name: Install Rust toolchain
-        uses: dtolnay/rust-toolchain@02cb101ec7c40f2c49e1d9714d64511d8e1b74de # master
-        with:
-          toolchain: stable
+        uses: ./.github/actions/setup-rust
       - name: Cache cargo (restore)
         id: cache-restore-1
         uses: actions/cache/restore@55cc8345863c7cc4c66a329aec7e433d2d1c52a9 # v6.1.0
@@ -7283,7 +7119,7 @@ jobs:
     name: Crate tests (macos-latest, iroh accountd, link, msgio & s1 runtime)
     runs-on: macos-latest
     needs: [changes]
-    if: ${{ !cancelled() && github.event_name != 'pull_request' }}
+    if: ${{ !cancelled() && github.event_name != 'pull_request' && (github.event_name != 'push' || !contains(needs.changes.outputs.queue_reused, '|crate-macos-iroh-other|')) }}
     timeout-minutes: 45
     env:
       CARGO_PROFILE_DEV_DEBUG: line-tables-only
@@ -7295,9 +7131,7 @@ jobs:
       - name: Prep runner
         run: python3 -B tools/scripts/ci_pkg_shard.py --prep macos
       - name: Install Rust toolchain
-        uses: dtolnay/rust-toolchain@02cb101ec7c40f2c49e1d9714d64511d8e1b74de # master
-        with:
-          toolchain: stable
+        uses: ./.github/actions/setup-rust
       - name: Cache cargo (restore)
         id: cache-restore-1
         uses: actions/cache/restore@55cc8345863c7cc4c66a329aec7e433d2d1c52a9 # v6.1.0
@@ -7377,7 +7211,7 @@ jobs:
     name: Crate tests (macos-latest, iroh android remote)
     runs-on: macos-latest
     needs: [changes]
-    if: ${{ !cancelled() && github.event_name != 'pull_request' }}
+    if: ${{ !cancelled() && github.event_name != 'pull_request' && (github.event_name != 'push' || !contains(needs.changes.outputs.queue_reused, '|crate-macos-iroh-android-remote|')) }}
     timeout-minutes: 45
     env:
       CARGO_PROFILE_DEV_DEBUG: line-tables-only
@@ -7389,9 +7223,7 @@ jobs:
       - name: Prep runner
         run: python3 -B tools/scripts/ci_pkg_shard.py --prep macos
       - name: Install Rust toolchain
-        uses: dtolnay/rust-toolchain@02cb101ec7c40f2c49e1d9714d64511d8e1b74de # master
-        with:
-          toolchain: stable
+        uses: ./.github/actions/setup-rust
       - name: Cache cargo (restore)
         id: cache-restore-1
         uses: actions/cache/restore@55cc8345863c7cc4c66a329aec7e433d2d1c52a9 # v6.1.0
@@ -7437,7 +7269,7 @@ jobs:
     name: Crate tests (macos-latest, misc identity, hygiene & small crates)
     runs-on: macos-latest
     needs: [changes]
-    if: ${{ !cancelled() }}
+    if: ${{ !cancelled() && (github.event_name != 'push' || !contains(needs.changes.outputs.queue_reused, '|crate-macos-misc-a|')) }}
     timeout-minutes: 45
     env:
       CARGO_PROFILE_DEV_DEBUG: line-tables-only
@@ -7449,9 +7281,8 @@ jobs:
       - name: Prep runner
         run: python3 -B tools/scripts/ci_pkg_shard.py --prep macos
       - name: Install Rust toolchain
-        uses: dtolnay/rust-toolchain@02cb101ec7c40f2c49e1d9714d64511d8e1b74de # master
+        uses: ./.github/actions/setup-rust
         with:
-          toolchain: stable
           components: clippy
       - name: Cache cargo (restore)
         id: cache-restore-1
@@ -7580,7 +7411,7 @@ jobs:
     name: Crate tests (macos-latest, misc runtime & dds)
     runs-on: macos-latest
     needs: [changes]
-    if: ${{ !cancelled() && github.event_name != 'pull_request' }}
+    if: ${{ !cancelled() && github.event_name != 'pull_request' && (github.event_name != 'push' || !contains(needs.changes.outputs.queue_reused, '|crate-macos-misc-b|')) }}
     timeout-minutes: 45
     env:
       CARGO_PROFILE_DEV_DEBUG: line-tables-only
@@ -7592,9 +7423,7 @@ jobs:
       - name: Prep runner
         run: python3 -B tools/scripts/ci_pkg_shard.py --prep macos
       - name: Install Rust toolchain
-        uses: dtolnay/rust-toolchain@02cb101ec7c40f2c49e1d9714d64511d8e1b74de # master
-        with:
-          toolchain: stable
+        uses: ./.github/actions/setup-rust
       - name: Cache cargo (restore)
         id: cache-restore-1
         uses: actions/cache/restore@55cc8345863c7cc4c66a329aec7e433d2d1c52a9 # v6.1.0
@@ -7702,7 +7531,7 @@ jobs:
     name: Crate tests (macos-latest, umbrella ${{ matrix.shard }}/2)
     runs-on: macos-latest
     needs: [changes]
-    if: ${{ !cancelled() && github.event_name != 'pull_request' }}
+    if: ${{ !cancelled() && github.event_name != 'pull_request' && (github.event_name != 'push' || !contains(needs.changes.outputs.queue_reused, '|crate-macos-umbrella|')) }}
     strategy:
       fail-fast: false
       matrix:
@@ -7718,9 +7547,7 @@ jobs:
       - name: Prep runner
         run: python3 -B tools/scripts/ci_pkg_shard.py --prep macos
       - name: Install Rust toolchain
-        uses: dtolnay/rust-toolchain@02cb101ec7c40f2c49e1d9714d64511d8e1b74de # master
-        with:
-          toolchain: stable
+        uses: ./.github/actions/setup-rust
       - name: Cache cargo (restore)
         id: cache-restore-1
         uses: actions/cache/restore@55cc8345863c7cc4c66a329aec7e433d2d1c52a9 # v6.1.0
@@ -7763,13 +7590,14 @@ jobs:
 
   crate-tests-macos:
     name: Crate tests (macos-latest)
-    needs: [crate-macos-cli, crate-macos-cli-oracle, crate-macos-cli-viz, crate-macos-vizd-units, crate-macos-cli-harness, crate-macos-cli-engine-units, crate-macos-s1-daemon-units, crate-macos-cli-engine, crate-macos-cli-engine-replay, crate-macos-node-links, crate-macos-netd, crate-macos-netd-wan, crate-macos-bagd, crate-macos-rmw, crate-macos-viz-lib, crate-macos-vizd, crate-macos-vizd-e2e, crate-macos-node-macro-ui, crate-macos-node-macro-cdylib, crate-macos-installer, crate-macos-iroh-remoted, crate-macos-iroh-other, crate-macos-iroh-android-remote, crate-macos-misc-a, crate-macos-misc-b, crate-macos-umbrella]
+    needs: [crate-macos-cli, crate-macos-cli-oracle, crate-macos-cli-viz, crate-macos-vizd-units, crate-macos-cli-harness, crate-macos-cli-engine-units, crate-macos-s1-daemon-units, crate-macos-cli-engine, crate-macos-cli-engine-replay, crate-macos-node-links, crate-macos-netd, crate-macos-netd-wan, crate-macos-bagd, crate-macos-rmw, crate-macos-viz-lib, crate-macos-vizd, crate-macos-vizd-e2e, crate-macos-node-macro-ui, crate-macos-node-macro-cdylib, crate-macos-installer, crate-macos-iroh-remoted, crate-macos-iroh-other, crate-macos-iroh-android-remote, crate-macos-misc-a, crate-macos-misc-b, crate-macos-umbrella, changes]
     if: ${{ always() }}
     runs-on: ubuntu-latest
     timeout-minutes: 5
     steps:
       - name: Require every part to succeed
         env:
+          QUEUE_REUSED: ${{ github.event_name == 'push' && needs.changes.outputs.queue_reused || '' }}
           P0: ${{ needs.crate-macos-cli.result }}
           P1: ${{ needs.crate-macos-cli-oracle.result }}
           P2: ${{ needs.crate-macos-cli-viz.result }}
@@ -7798,8 +7626,8 @@ jobs:
           P25: ${{ needs.crate-macos-umbrella.result }}
         run: |
           set -euo pipefail; bad=""
-          for p in "crate-macos-s1-daemon-units=$P6" "crate-macos-misc-a=$P23"; do echo "$p"; [ "${p#*=}" = success ] || bad="$bad $p"; done
-          for p in "crate-macos-cli=$P0" "crate-macos-cli-oracle=$P1" "crate-macos-cli-viz=$P2" "crate-macos-vizd-units=$P3" "crate-macos-cli-harness=$P4" "crate-macos-cli-engine-units=$P5" "crate-macos-cli-engine=$P7" "crate-macos-cli-engine-replay=$P8" "crate-macos-node-links=$P9" "crate-macos-netd=$P10" "crate-macos-netd-wan=$P11" "crate-macos-bagd=$P12" "crate-macos-rmw=$P13" "crate-macos-viz-lib=$P14" "crate-macos-vizd=$P15" "crate-macos-vizd-e2e=$P16" "crate-macos-node-macro-ui=$P17" "crate-macos-node-macro-cdylib=$P18" "crate-macos-installer=$P19" "crate-macos-iroh-remoted=$P20" "crate-macos-iroh-other=$P21" "crate-macos-iroh-android-remote=$P22" "crate-macos-misc-b=$P24" "crate-macos-umbrella=$P25"; do echo "$p"; [ "${p#*=}" = success ] || { [ "${{ github.event_name }}" = pull_request ] && [ "${p#*=}" = skipped ]; } || bad="$bad $p"; done
+          for p in "crate-macos-s1-daemon-units=$P6" "crate-macos-misc-a=$P23"; do echo "$p"; [ "${p#*=}" = success ] || { [ "${p#*=}" = skipped ] && [[ "$QUEUE_REUSED" == *"|${p%=*}|"* ]]; } || bad="$bad $p"; done
+          for p in "crate-macos-cli=$P0" "crate-macos-cli-oracle=$P1" "crate-macos-cli-viz=$P2" "crate-macos-vizd-units=$P3" "crate-macos-cli-harness=$P4" "crate-macos-cli-engine-units=$P5" "crate-macos-cli-engine=$P7" "crate-macos-cli-engine-replay=$P8" "crate-macos-node-links=$P9" "crate-macos-netd=$P10" "crate-macos-netd-wan=$P11" "crate-macos-bagd=$P12" "crate-macos-rmw=$P13" "crate-macos-viz-lib=$P14" "crate-macos-vizd=$P15" "crate-macos-vizd-e2e=$P16" "crate-macos-node-macro-ui=$P17" "crate-macos-node-macro-cdylib=$P18" "crate-macos-installer=$P19" "crate-macos-iroh-remoted=$P20" "crate-macos-iroh-other=$P21" "crate-macos-iroh-android-remote=$P22" "crate-macos-misc-b=$P24" "crate-macos-umbrella=$P25"; do echo "$p"; [ "${p#*=}" = success ] || { [ "${{ github.event_name }}" = pull_request ] && [ "${p#*=}" = skipped ]; } || { [ "${p#*=}" = skipped ] && [[ "$QUEUE_REUSED" == *"|${p%=*}|"* ]]; } || bad="$bad $p"; done
           [ -z "$bad" ] || { echo "::error::crate-tests-macos parts failed:$bad"; exit 1; }
 
   rcpd-eye-host-repeat:
@@ -7822,9 +7650,7 @@ jobs:
 
       - name: Install Rust toolchain
         if: contains(fromJSON(needs.changes.outputs.pkgs), 'cerulion_rcpd')
-        uses: dtolnay/rust-toolchain@02cb101ec7c40f2c49e1d9714d64511d8e1b74de # master
-        with:
-          toolchain: stable
+        uses: ./.github/actions/setup-rust
 
       - name: Cache cargo (restore)
         if: contains(fromJSON(needs.changes.outputs.pkgs), 'cerulion_rcpd')
@@ -7879,7 +7705,7 @@ jobs:
   python-client-rust:
     name: Python client Rust checks (${{ matrix.os }})
     needs: [changes]
-    if: ${{ !cancelled() }}
+    if: ${{ !cancelled() && (github.event_name != 'push' || !contains(needs.changes.outputs.queue_reused, '|python-client-rust|')) }}
     strategy:
       fail-fast: false
       matrix:
@@ -8144,7 +7970,7 @@ jobs:
   python-client-cli-e2e:
     name: Python client CLI e2e (${{ matrix.os }}, ${{ matrix.shard }}/4)
     needs: [changes]
-    if: ${{ !cancelled() }}
+    if: ${{ !cancelled() && (github.event_name != 'push' || !contains(needs.changes.outputs.queue_reused, '|python-client-cli-e2e|')) }}
     strategy:
       fail-fast: false
       matrix:
@@ -8307,6 +8133,8 @@ jobs:
   harness:
     name: Harness (Linux)
     runs-on: ubuntu-latest
+    needs: [changes]
+    if: ${{ !cancelled() && (github.event_name != 'push' || !contains(needs.changes.outputs.queue_reused, '|harness|')) }}
     timeout-minutes: 10
     permissions:
       contents: read
@@ -8402,9 +8230,7 @@ jobs:
           { uname -m; if [ "$RUNNER_OS" = macOS ]; then sysctl -n machdep.cpu.brand_string hw.ncpu hw.memsize; else nproc; lscpu | grep -m1 'Model name' || true; grep MemTotal /proc/meminfo; fi; } | tee "$RUNNER_TEMP/cargo-timings/runner.txt"
 
       - name: Install Rust toolchain
-        uses: dtolnay/rust-toolchain@02cb101ec7c40f2c49e1d9714d64511d8e1b74de # master
-        with:
-          toolchain: stable
+        uses: ./.github/actions/setup-rust
 
       - name: Cache cargo (restore)
         id: cache-restore-1
@@ -8522,9 +8348,7 @@ jobs:
           nohup sudo bash -c 'rm -rf /usr/share/dotnet /opt/ghc /usr/local/lib/android /opt/hostedtoolcache/CodeQL /usr/local/share/boost' </dev/null >/dev/null 2>&1 &
 
       - name: Install Rust toolchain
-        uses: dtolnay/rust-toolchain@02cb101ec7c40f2c49e1d9714d64511d8e1b74de # master
-        with:
-          toolchain: stable
+        uses: ./.github/actions/setup-rust
 
       - name: Cache cargo (restore)
         id: cache-restore-1
@@ -8790,9 +8614,7 @@ jobs:
           nohup sudo bash -c 'rm -rf /usr/share/dotnet /usr/local/lib/android /opt/ghc /opt/hostedtoolcache/CodeQL' </dev/null >/dev/null 2>&1 &
 
       - name: Install Rust toolchain
-        uses: dtolnay/rust-toolchain@02cb101ec7c40f2c49e1d9714d64511d8e1b74de # master
-        with:
-          toolchain: stable
+        uses: ./.github/actions/setup-rust
 
       - name: Cache cargo (restore)
         id: cache-restore-1
@@ -8889,9 +8711,8 @@ jobs:
           nohup sudo bash -c 'rm -rf /usr/local/lib/android /usr/share/dotnet /opt/ghc /usr/local/.ghcup /usr/local/share/powershell /usr/share/swift /opt/hostedtoolcache/CodeQL; docker image prune --all --force' </dev/null >/dev/null 2>&1 &
 
       - name: Install Rust toolchain
-        uses: dtolnay/rust-toolchain@02cb101ec7c40f2c49e1d9714d64511d8e1b74de # master
+        uses: ./.github/actions/setup-rust
         with:
-          toolchain: stable
           components: clippy
 
       - name: Cache cargo (restore)
@@ -8991,9 +8812,7 @@ jobs:
 
       - name: Install Rust toolchain
         if: contains(fromJSON(needs.changes.outputs.pkgs), 'cerulion_remoted')
-        uses: dtolnay/rust-toolchain@02cb101ec7c40f2c49e1d9714d64511d8e1b74de # master
-        with:
-          toolchain: stable
+        uses: ./.github/actions/setup-rust
 
       - name: Cache cargo (restore)
         if: contains(fromJSON(needs.changes.outputs.pkgs), 'cerulion_remoted')
@@ -9059,9 +8878,7 @@ jobs:
 
       - name: Install Rust toolchain
         if: contains(fromJSON(needs.changes.outputs.pkgs), 'cerulion_netd')
-        uses: dtolnay/rust-toolchain@02cb101ec7c40f2c49e1d9714d64511d8e1b74de # master
-        with:
-          toolchain: stable
+        uses: ./.github/actions/setup-rust
 
       - name: Cache cargo (restore)
         if: contains(fromJSON(needs.changes.outputs.pkgs), 'cerulion_netd')
@@ -9108,7 +8925,7 @@ jobs:
     name: Viz tests (viz, ubuntu-latest)
     runs-on: ubuntu-latest
     needs: [changes]
-    if: ${{ !cancelled() }}
+    if: ${{ !cancelled() && (github.event_name != 'push' || !contains(needs.changes.outputs.queue_reused, '|viz-viz|')) }}
     timeout-minutes: 35
     env:
       CARGO_PROFILE_DEV_DEBUG: line-tables-only
@@ -9117,9 +8934,7 @@ jobs:
       - name: Prep runner
         run: python3 -B tools/scripts/ci_pkg_shard.py --prep linux
       - name: Install Rust toolchain
-        uses: dtolnay/rust-toolchain@02cb101ec7c40f2c49e1d9714d64511d8e1b74de # master
-        with:
-          toolchain: stable
+        uses: ./.github/actions/setup-rust
       - name: Cache cargo (restore)
         id: cache-restore-1
         uses: actions/cache/restore@55cc8345863c7cc4c66a329aec7e433d2d1c52a9 # v6.1.0
@@ -9176,7 +8991,7 @@ jobs:
     name: Viz tests (vizd ${{ matrix.shard }}/4, ubuntu-latest)
     runs-on: ubuntu-latest
     needs: [changes]
-    if: ${{ !cancelled() }}
+    if: ${{ !cancelled() && (github.event_name != 'push' || !contains(needs.changes.outputs.queue_reused, '|viz-vizd-shard|')) }}
     strategy:
       fail-fast: false
       matrix:
@@ -9192,9 +9007,7 @@ jobs:
       - name: Prep runner
         run: python3 -B tools/scripts/ci_pkg_shard.py --prep linux
       - name: Install Rust toolchain
-        uses: dtolnay/rust-toolchain@02cb101ec7c40f2c49e1d9714d64511d8e1b74de # master
-        with:
-          toolchain: stable
+        uses: ./.github/actions/setup-rust
       - name: Cache cargo (restore)
         id: cache-restore-1
         uses: actions/cache/restore@55cc8345863c7cc4c66a329aec7e433d2d1c52a9 # v6.1.0
@@ -9240,7 +9053,7 @@ jobs:
     name: Viz tests (vizd e2e ${{ matrix.shard }}/3, ubuntu-latest)
     runs-on: ubuntu-latest
     needs: [changes]
-    if: ${{ !cancelled() }}
+    if: ${{ !cancelled() && (github.event_name != 'push' || !contains(needs.changes.outputs.queue_reused, '|viz-vizd-e2e|')) }}
     strategy:
       fail-fast: false
       matrix:
@@ -9253,9 +9066,7 @@ jobs:
       - name: Prep runner
         run: python3 -B tools/scripts/ci_pkg_shard.py --prep linux
       - name: Install Rust toolchain
-        uses: dtolnay/rust-toolchain@02cb101ec7c40f2c49e1d9714d64511d8e1b74de # master
-        with:
-          toolchain: stable
+        uses: ./.github/actions/setup-rust
       - name: Cache cargo (restore)
         id: cache-restore-1
         uses: actions/cache/restore@55cc8345863c7cc4c66a329aec7e433d2d1c52a9 # v6.1.0
@@ -9300,18 +9111,19 @@ jobs:
 
   viz-vizd:
     name: Viz tests (vizd, ubuntu-latest)
-    needs: [viz-vizd-shard, viz-vizd-e2e]
+    needs: [viz-vizd-shard, viz-vizd-e2e, changes]
     if: ${{ always() }}
     runs-on: ubuntu-latest
     timeout-minutes: 5
     steps:
       - name: Require every part to succeed
         env:
+          QUEUE_REUSED: ${{ github.event_name == 'push' && needs.changes.outputs.queue_reused || '' }}
           P0: ${{ needs.viz-vizd-shard.result }}
           P1: ${{ needs.viz-vizd-e2e.result }}
         run: |
           set -euo pipefail; bad=""
-          for p in "viz-vizd-shard=$P0" "viz-vizd-e2e=$P1"; do echo "$p"; [ "${p#*=}" = success ] || bad="$bad $p"; done
+          for p in "viz-vizd-shard=$P0" "viz-vizd-e2e=$P1"; do echo "$p"; [ "${p#*=}" = success ] || { [ "${p#*=}" = skipped ] && [[ "$QUEUE_REUSED" == *"|${p%=*}|"* ]]; } || bad="$bad $p"; done
           [ -z "$bad" ] || { echo "::error::viz-vizd parts failed:$bad"; exit 1; }
 
   machete:
@@ -9327,9 +9139,7 @@ jobs:
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
 
       - name: Install Rust toolchain
-        uses: dtolnay/rust-toolchain@02cb101ec7c40f2c49e1d9714d64511d8e1b74de # master
-        with:
-          toolchain: stable
+        uses: ./.github/actions/setup-rust
 
       # `~/.cargo/bin` only: machete resolves nothing and builds nothing, so a
       # warm binary is the whole cache. Same shape as the `fuzz` job's
@@ -9443,9 +9253,7 @@ jobs:
     steps:
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
       - name: Install Rust toolchain
-        uses: dtolnay/rust-toolchain@02cb101ec7c40f2c49e1d9714d64511d8e1b74de # master
-        with:
-          toolchain: stable
+        uses: ./.github/actions/setup-rust
       - name: Build heaphook shared library and probes
         run: cargo build --locked -p cerulion_heaphook -p heaphook_probe -p heaphook_shim
       - name: cerulion_heaphook e2e tests
@@ -9507,7 +9315,7 @@ jobs:
     name: Heaphook gz sim (${{ matrix.os }})
     runs-on: ${{ matrix.os }}
     needs: [changes]
-    if: ${{ !cancelled() && contains(fromJSON(needs.changes.outputs.pkgs), 'cerulion_heaphook') }}
+    if: ${{ !cancelled() && contains(fromJSON(needs.changes.outputs.pkgs), 'cerulion_heaphook') && (github.event_name != 'push' || !contains(needs.changes.outputs.queue_reused, '|heaphook-gz-sim|')) }}
     timeout-minutes: 40
     strategy:
       fail-fast: false
@@ -9516,9 +9324,7 @@ jobs:
     steps:
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
       - name: Install Rust toolchain
-        uses: dtolnay/rust-toolchain@02cb101ec7c40f2c49e1d9714d64511d8e1b74de # master
-        with:
-          toolchain: stable
+        uses: ./.github/actions/setup-rust
       - name: Build release heaphook
         run: cargo build --release --locked -p cerulion_heaphook
       - name: gz sim on Jazzy with the runner-built hook

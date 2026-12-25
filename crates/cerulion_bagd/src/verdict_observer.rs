@@ -682,6 +682,83 @@ mod tests {
         assert!(logs_contain("use an exact topic name"));
     }
 
+    #[test]
+    fn an_exact_stall_exclusion_keeps_recovery_and_rate_capture() {
+        use cerulion_core::testing::TestTransport;
+        use cerulion_core::transport::liveness::TopicRateEstimate;
+
+        let manager = TestTransport::new().manager().arc_self();
+        let topics = ["/cam/a", "/cam/aux"];
+        let mut observer = VerdictObserver::with_stall_exclusions(
+            manager,
+            TriggerPosture::default(),
+            BTreeSet::from([topics[0].to_owned()]),
+        );
+
+        let mut now_ns = 0;
+        let mut last_frame_ns = [0; 2];
+        let mut frames_observed = [0; 2];
+        let mut observe_phase = |rates_mhz: [Option<u64>; 2]| {
+            let mut actions = Vec::new();
+            for _ in 0..20_000_000_000 / MONITOR_SAMPLE_INTERVAL_NS {
+                now_ns += MONITOR_SAMPLE_INTERVAL_NS;
+                let samples: [MonitorSample; 2] = std::array::from_fn(|i| {
+                    let rate_estimate = rates_mhz[i].map(|millihertz| {
+                        frames_observed[i] +=
+                            millihertz * MONITOR_SAMPLE_INTERVAL_NS / 1_000_000_000_000;
+                        last_frame_ns[i] = now_ns;
+                        TopicRateEstimate {
+                            millihertz,
+                            is_floor: false,
+                        }
+                    });
+                    let liveness = TopicLiveness {
+                        last_frame_age_ms: Some((now_ns - last_frame_ns[i]) / 1_000_000),
+                        observed_for_ms: now_ns / 1_000_000,
+                        frames_observed: frames_observed[i],
+                        rate_estimate,
+                    };
+                    MonitorSample::new(topics[i], None, now_ns, Some(liveness), true)
+                });
+                actions.extend(observer.observe_samples(&samples, now_ns));
+            }
+            actions
+        };
+
+        let nominal = Some(100_000);
+        let healthy = observe_phase([nominal, nominal]);
+        assert!(healthy.is_empty(), "healthy streams: {healthy:?}");
+
+        let stalled = observe_phase([None, None]);
+        let [VerdictAction::Capture(neighbor)] = stalled.as_slice() else {
+            panic!("only the neighboring stall should request capture: {stalled:?}");
+        };
+        assert_eq!(neighbor.kind, TriggerKind::MonitorVerdict);
+        assert_eq!(neighbor.subject, "stalled:local:/cam/aux");
+
+        let recovered = observe_phase([nominal, nominal]);
+        assert_eq!(
+            recovered.len(),
+            2,
+            "both stalls should clear: {recovered:?}"
+        );
+        for subject in ["stalled:local:/cam/a", "stalled:local:/cam/aux"] {
+            assert!(
+                recovered.contains(&VerdictAction::Recover {
+                    subject: subject.to_owned(),
+                }),
+                "missing recovery for {subject}: {recovered:?}"
+            );
+        }
+
+        let deviated = observe_phase([Some(25_000), nominal]);
+        let [VerdictAction::Capture(rate)] = deviated.as_slice() else {
+            panic!("only the slower stream should request capture: {deviated:?}");
+        };
+        assert_eq!(rate.kind, TriggerKind::MonitorVerdict);
+        assert_eq!(rate.subject, "rate_deviation:local:/cam/a");
+    }
+
     /// A RAISED alert, hand-built — the engine's own shape, minted here so these
     /// arms are oracles rather than a re-run of the engine's tests.
     fn raised(topic: &str, robot: Option<&str>, condition: MonitorCondition) -> Alert {
