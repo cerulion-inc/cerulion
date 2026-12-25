@@ -42,6 +42,18 @@ sha256_text() {
     fi
 }
 
+# The repository URL of the source `$1`.
+url_of() {
+    local url=${1#git+}
+    printf '%s\n' "${url%%[?#]*}"
+}
+
+# The name cargo starts a clone of the source `$1` with: the repository's own,
+# in lower case.
+name_of() {
+    basename "$(url_of "$1")" .git | tr '[:upper:]' '[:lower:]'
+}
+
 # The git sources of LOCKS, one `git+<url>?rev=<rev>#<commit>` a line.
 git_sources() {
     local lock sources
@@ -61,12 +73,11 @@ cmd_key() {
 }
 
 # Whether cargo's clone of the source `$1` holds the commit it pins. Cargo names
-# a clone `<repository name in lower case>-<hash of the URL>`.
+# a clone `<name_of>-<hash of the URL>`; `cmd_fill` has refused two URLs of one
+# name, so every clone of that name is of this source.
 cloned() {
-    local db url name
-    url=${1#git+}
-    url=${url%%[?#]*}
-    name=$(basename "$url" .git | tr '[:upper:]' '[:lower:]')
+    local db name
+    name=$(name_of "$1")
     for db in "${CARGO_HOME:-$HOME/.cargo}/git/db/$name"-*/; do
         if git --git-dir="$db" cat-file -e "${1##*#}^{commit}" 2>/dev/null; then
             return 0
@@ -76,8 +87,12 @@ cloned() {
 }
 
 cmd_fill() {
-    local lock sources source
+    local lock sources source shared
     sources=$(git_sources) || exit 1
+    shared=$(while IFS= read -r source; do
+        printf '%s %s\n' "$(name_of "$source")" "$(url_of "$source")"
+    done <<<"$sources" | LC_ALL=C sort -u | cut -d' ' -f1 | uniq -d)
+    [ -z "$shared" ] || die "two repositories are named $shared, and their clones cannot be told apart"
     for lock in "${LOCKS[@]}"; do
         (cd "$root/$(dirname "$lock")" && cargo update --locked --workspace)
     done

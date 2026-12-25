@@ -138,6 +138,15 @@ for name in root go2; do
         grep -q "cargo's clones do not hold git+" "$work/$case-$name.out" || fail "$case-$name: the revision is not named"
     done
 done
+# Two repositories of one name: refused before cargo runs.
+cp "$dir/Cargo.lock" "$work/Cargo.lock.pinned"
+sed -e 's|^\(source = "git+https://github.com/\)[^/]*/re_grpc_server|\1another-owner/ICEORYX2|' "$work/Cargo.lock.pinned" > "$dir/Cargo.lock"
+cmp -s "$dir/Cargo.lock" "$work/Cargo.lock.pinned" && fail "same-name: the edit changed nothing"
+run_fill same-name && fail "two repositories of one name passed fill"
+grep -q 'two repositories are named iceoryx2' "$work/same-name.out" || fail "same-name: $(cat "$work/same-name.out")"
+[ ! -s "$work/fill.log" ] || fail "same-name: cargo ran"
+cp "$work/Cargo.lock.pinned" "$dir/Cargo.lock"
+printf 'two repositories of one name are refused: passed\n'
 printf 'fill clones over both lockfiles and fails with either call or an absent revision: passed\n'
 
 "$root/tools/scripts/git_dep_cache.sh" > "$work/usage.out" 2>&1 && fail "no argument was accepted"
