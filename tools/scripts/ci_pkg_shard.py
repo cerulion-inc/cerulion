@@ -74,8 +74,10 @@ HEAVY_TEST_WEIGHTS = {
     ("cerulion_bagd", "producer_labels_e2e_test"): 190_000,
     ("cerulion_bagd", "schema_resolve_e2e_test"): 170_000,
     ("cerulion_bagd", "discovery_event_e2e_test"): 150_000,
+    ("cerulion_cli", "network_switch_sweep_test"): 450_000,
     ("cerulion_cli", "plain_run_resim_e2e_test"): 4_000_000,
     ("cerulion_cli", "read_identity_oracle_test"): 4_000_000,
+    ("cerulion_cli", "verifier_budget_cli_e2e_test"): 250_000,
     ("cerulion_cli_engine", "node_links_as_library_test"): 4_000_000,
     ("cerulion_cli_engine", "replay_engine_test"): 4_000_000,
     ("cerulion_cli_engine", "ci_doc_pin_walk_test"): 650_000,
@@ -130,6 +132,13 @@ CLI_DEV_DEP_SENTINEL = "scaffold_dir_test"
 CORE_DEV_DEP_SENTINEL = "doc_inventory_discipline_test"
 
 
+# A production shared library read by a test is a build prerequisite even
+# when it is not a Cargo dependency or a test_node_* fixture.
+LINUX_SHARD_CDYLIBS = {
+    ("cerulion_cli_engine", "ros2_cmd_test"): "cerulion_heaphook",
+}
+
+
 def die(msg):
     print(f"ci_pkg_shard: error: {msg}", file=sys.stderr)
     sys.exit(2)
@@ -140,8 +149,8 @@ def parse_shard(spec):
     if not m:
         die(f"invalid --shard {spec!r}; expected <index>/<count> (e.g. 0/2)")
     k, n = int(m.group(1)), int(m.group(2))
-    if n < 2:
-        die(f"shard count must be >= 2, got {n}")
+    if n < 1:
+        die(f"shard count must be >= 1, got {n}")
     if not (0 <= k < n):
         die(f"shard index {k} out of range 0..{n - 1}")
     return k, n
@@ -773,7 +782,7 @@ def _shard_extra_prereq_bins(pkg, txt):
             bins.append(("cerulion_wsd", "cerulion-wsd"))
         if _references_spawned_bin(txt, "cerulion-remoted"):
             bins.append(("cerulion_remoted", "cerulion-remoted"))
-        if "cerulion-netd" in txt or "cerulion_netd" in txt:
+        if _references_spawned_bin(txt, "cerulion-netd"):
             bins.append(("cerulion_netd", "cerulion-netd"))
     elif pkg == "cerulion_netd":
         if _references_cerulion_bin(txt):
@@ -784,15 +793,32 @@ def _shard_extra_prereq_bins(pkg, txt):
         if _references_cerulion_bin(txt):
             bins.append(("cerulion_cli", "cerulion"))
     elif pkg in ("cerulion_bagd", "cerulion_vizd"):
-        if "cerulion-netd" in txt or "cerulion_netd" in txt:
+        if _references_spawned_bin(txt, "cerulion-netd"):
             bins.append(("cerulion_netd", "cerulion-netd"))
     return bins
 
 
-def _plan_pkg_prereqs(pkg, sel, run_lib, run_bins, pkg_dirs, fixtures):
+def _pkg_own_bin_needed(bname, sel_txt, run_bins, build_bins):
+    """Return True when `pkg`'s own `[[bin]]` target `bname` must be built."""
+    return (
+        run_bins
+        or bname in build_bins
+        or f"CARGO_BIN_EXE_{bname}" in sel_txt
+        or _references_spawned_bin(sel_txt, bname)
+        or (bname == "cerulion" and _references_cerulion_bin(sel_txt))
+    )
+
+
+def _plan_pkg_prereqs(pkg, sel, run_lib, run_bins, pkg_dirs, fixtures, platform=sys.platform):
     """Return (extra_bins, shard_fixtures) required by the selected targets of `pkg`."""
     txt = _read_concat(_collect_test_sources(pkg_dirs[pkg], sel))
     needed_fixtures = {c for c in fixtures if c in txt}
+    if platform == "linux":
+        needed_fixtures.update(
+            cdylib
+            for (owner, test), cdylib in LINUX_SHARD_CDYLIBS.items()
+            if owner == pkg and test in sel
+        )
     if run_lib or run_bins:
         needed_fixtures |= _collect_src_quoted_fixtures(pkg_dirs[pkg], fixtures)
     return _shard_extra_prereq_bins(pkg, txt), sorted(needed_fixtures)
@@ -966,6 +992,7 @@ def run_build_and_run_targets(
 
     built_bins = []
     pkg_own_test_bins = []
+    sel_txt = _read_concat(_collect_test_sources(pkg_dirs[pkg], sel)) if sel else ""
     enabled_feats = set(feats)
     for f in list(enabled_feats):
         if f.startswith(f"{pkg}/"):
@@ -981,7 +1008,7 @@ def run_build_and_run_targets(
                 if req and not all((r in enabled_feats or f"{pkg}/{r}" in enabled_feats) for r in req):
                     continue
                 bname = t.get("name")
-                if bname and bname not in built_bins:
+                if bname and bname not in built_bins and _pkg_own_bin_needed(bname, sel_txt, run_bins, build_bins):
                     built_bins.append(bname)
                 if bname and t.get("test", True) and bname not in pkg_own_test_bins:
                     pkg_own_test_bins.append(bname)
@@ -1002,7 +1029,7 @@ def run_build_and_run_targets(
 
     unit_pkgs = [
         p for p in pkgs
-        if p not in shard_fixtures and not (p == "cerulion_core" and pkg != "cerulion_core")
+        if p not in shard_fixtures and not (p == "cerulion_core" and pkg != "cerulion_core" and "cerulion_core" not in anchor_pkgs)
     ]
     unit_dep_scope = _direct_workspace_deps(meta, unit_pkgs)
     unit_feats = [f for f in feats if f.split("/", 1)[0] in unit_dep_scope]
@@ -1347,12 +1374,13 @@ def run_prep(kind):
         )
         open(os.path.join(out_dir, "runner.txt"), "w").write(info)
         print(info, end="", flush=True)
-        # Stop Spotlight indexing before extracting multi-GB cargo caches onto APFS.
-        subprocess.run(
+        # Stop Spotlight indexing asynchronously so mdutil does not block runner startup.
+        subprocess.Popen(
             ["sudo", "mdutil", "-a", "-i", "off"],
+            stdin=subprocess.DEVNULL,
             stdout=subprocess.DEVNULL,
             stderr=subprocess.DEVNULL,
-            check=False,
+            start_new_session=True,
         )
         subprocess.run(["sudo", "sysctl", "-w", "kern.maxfiles=131072", "kern.maxfilesperproc=65536"], check=True)
         subprocess.run(["sudo", "launchctl", "limit", "maxfiles", "65536", "131072"], check=False)
@@ -1738,6 +1766,17 @@ def self_test():
         )
         check("src_quoted_fixtures", sorted(found), ["test_node_macro_param_cdylib"])
 
+        for platform, tests, expected in (
+            ("linux", ["ros2_cmd_test"], ["cerulion_heaphook"]),
+            ("linux", ["other_test"], []),
+            ("darwin", ["ros2_cmd_test"], []),
+        ):
+            _, cdylibs = _plan_pkg_prereqs(
+                "cerulion_cli_engine", tests, False, False,
+                {"cerulion_cli_engine": td}, set(), platform=platform,
+            )
+            check(f"heaphook_prereq_{platform}_{tests[0]}", cdylibs, expected)
+
         # Verify --exec-only skips non-matching CARGO_PKG_NAME and runs matching one
         cnt_file = os.path.join(td, "cnt")
         self_path = os.path.abspath(__file__)
@@ -1775,6 +1814,31 @@ def self_test():
         _shard_extra_prereq_bins("cerulion_cli_engine", 'dir.join(format!("cerulion{}", EXE_SUFFIX))'),
         [("cerulion_cli", "cerulion")],
     )
+    check(
+        "cli_engine_lib_import_netd_no_false_positive",
+        _shard_extra_prereq_bins("cerulion_cli_engine", "use cerulion_netd::protocol::DiscoveryState;"),
+        [],
+    )
+    check(
+        "bagd_lib_import_netd_no_false_positive",
+        _shard_extra_prereq_bins("cerulion_bagd", "let _ = cerulion_netd::SOCKET_ENV;"),
+        [],
+    )
+    check(
+        "vizd_lib_import_netd_no_false_positive",
+        _shard_extra_prereq_bins("cerulion_vizd", "use cerulion_netd::daemon::RunningNetd;"),
+        [],
+    )
+    check(
+        "cli_engine_spawned_netd_detected",
+        _shard_extra_prereq_bins("cerulion_cli_engine", 'dir.join("cerulion-netd")'),
+        [("cerulion_netd", "cerulion-netd")],
+    )
+    check("own_bin_skipped_on_banner_only", _pkg_own_bin_needed("cerulion-vizd", 'assert_eq!(s, "cerulion-vizd");', False, ()), False)
+    check("own_bin_kept_on_cargo_bin_exe", _pkg_own_bin_needed("pass_a", 'env!("CARGO_BIN_EXE_pass_a")', False, ()), True)
+    check("own_bin_kept_on_spawn", _pkg_own_bin_needed("cerulion-vizd", 'dir.join("cerulion-vizd")', False, ()), True)
+    check("own_bin_kept_on_run_bins", _pkg_own_bin_needed("cerulion-vizd", "", True, ()), True)
+    check("own_bin_kept_on_explicit_build_bin", _pkg_own_bin_needed("cerulion-vizd", "", False, ("cerulion-vizd",)), True)
     with tempfile.TemporaryDirectory() as td2:
         tdir = os.path.join(td2, "tests")
         os.makedirs(tdir)

@@ -882,6 +882,12 @@ pub struct PublisherData {
     /// self-heal sweep.
     pub wrong_thread_returns:
         Mutex<cerulion_core::transport::failure_regime_latch::FailureRegimeLatch>,
+    /// Publishes refused because the frame is larger than this publisher's
+    /// slice ceiling, plain and serialized alike: flood-suppressed loudness
+    /// plus an unconditional counter. Never closed by a success, because
+    /// the limit is fixed for the publisher's life.
+    pub over_ceiling_refusals:
+        Mutex<cerulion_core::transport::failure_regime_latch::FailureRegimeLatch>,
     /// Windowed publishes whose every forgeable member
     /// adopted (fully zero-copy). Principle #3 — with
     /// [`Self::borrow_copied_frames`] this is the adoption RATE.

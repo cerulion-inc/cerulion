@@ -2269,6 +2269,14 @@ impl SinkState {
         Some((series, dump))
     }
 
+    /// Drop per-input memos keyed by `schema_hash` when the active schema walker
+    /// is swapped, so a replaced or invalidated recipe-3 definition cannot be
+    /// served from a stale hash-keyed memo.
+    pub(crate) fn invalidate_schema_memos(&mut self) {
+        self.inferred_kind.clear();
+        self.plot_kind_hint.clear();
+    }
+
     /// The ONE gate consult every curated-series emission passes
     /// through. `Decided` means the early pre-walk gate already decided AND
     /// accounted this frame; `Undecided` means nothing has, so decide now.
@@ -2754,7 +2762,36 @@ pub fn dispatch_frame(
     frame: &[u8],
     state: &mut SinkState,
 ) {
-    if let Some(c) = classify_and_route(walker, input_name, frame, state) {
+    dispatch_frame_inner(rec, walker, None, input_name, frame, state);
+}
+
+/// [`dispatch_frame`] with viewer-local recipe-3 fallback via [`crate::schema_registry::VizWalker`].
+pub fn dispatch_frame_with_viz_walker(
+    rec: &RecordingStream,
+    walker: &crate::schema_registry::VizWalker,
+    input_name: &str,
+    frame: &[u8],
+    state: &mut SinkState,
+) {
+    dispatch_frame_inner(
+        rec,
+        walker.frame_walker(),
+        Some(walker.recipe3_table()),
+        input_name,
+        frame,
+        state,
+    );
+}
+
+fn dispatch_frame_inner(
+    rec: &RecordingStream,
+    walker: &FrameWalker,
+    recipe3: Option<&crate::schema_registry::Recipe3Table>,
+    input_name: &str,
+    frame: &[u8],
+    state: &mut SinkState,
+) {
+    if let Some(c) = classify_and_route(walker, recipe3, input_name, frame, state) {
         state.submit_bound_model_frame(rec, input_name, c.timestamp_ns, &c.fv);
         render_classified(
             rec,
@@ -2779,6 +2816,45 @@ pub fn dispatch_frame(
 pub fn dispatch_or_stage(
     rec: &RecordingStream,
     walker: &FrameWalker,
+    input_name: &str,
+    frame: Vec<u8>,
+    state: &mut SinkState,
+    staged: &mut Option<Vec<u8>>,
+    coalesced: &mut u64,
+) {
+    dispatch_or_stage_inner(
+        rec, walker, None, input_name, frame, state, staged, coalesced,
+    );
+}
+
+/// [`dispatch_or_stage`] with viewer-local recipe-3 fallback via [`crate::schema_registry::VizWalker`].
+#[allow(clippy::too_many_arguments)]
+pub fn dispatch_or_stage_with_viz_walker(
+    rec: &RecordingStream,
+    walker: &crate::schema_registry::VizWalker,
+    input_name: &str,
+    frame: Vec<u8>,
+    state: &mut SinkState,
+    staged: &mut Option<Vec<u8>>,
+    coalesced: &mut u64,
+) {
+    dispatch_or_stage_inner(
+        rec,
+        walker.frame_walker(),
+        Some(walker.recipe3_table()),
+        input_name,
+        frame,
+        state,
+        staged,
+        coalesced,
+    );
+}
+
+#[allow(clippy::too_many_arguments)]
+fn dispatch_or_stage_inner(
+    rec: &RecordingStream,
+    walker: &FrameWalker,
+    recipe3: Option<&crate::schema_registry::Recipe3Table>,
     input_name: &str,
     frame: Vec<u8>,
     state: &mut SinkState,
@@ -2813,7 +2889,7 @@ pub fn dispatch_or_stage(
         .filter(|seq| cerulion_core::lat_probe::should_sample(*seq));
     let probe_t0 = probe_seq.map(|_| Instant::now());
     let should_stage = {
-        let Some(c) = classify_and_route(walker, input_name, &frame, state) else {
+        let Some(c) = classify_and_route(walker, recipe3, input_name, &frame, state) else {
             return;
         };
         // Staging is keyed on what the LADDER elected, never on the operator's
@@ -2872,6 +2948,7 @@ pub fn dispatch_or_stage(
 /// `None` on an undecodable frame (warned once per hash / input and skipped).
 fn classify_and_route<'a>(
     walker: &FrameWalker,
+    recipe3: Option<&crate::schema_registry::Recipe3Table>,
     input_name: &str,
     frame: &'a [u8],
     state: &mut SinkState,
@@ -2900,7 +2977,10 @@ fn classify_and_route<'a>(
     {
         Some((false, false))
             if !(state.is_bound_model_input(input_name)
-                && walker.schema_name_for_hash(schema_hash) == Some("unitree_go/LowState")) =>
+                && walker
+                    .schema_name_for_hash(schema_hash)
+                    .or_else(|| recipe3.and_then(|t| t.name_for_hash(schema_hash)))
+                    == Some("unitree_go/LowState")) =>
         {
             state.pre_walk_drops += 1;
             return None;
@@ -2910,7 +2990,7 @@ fn classify_and_route<'a>(
         None => PlotAdmission::Undecided,
     };
 
-    let fv = match walker.walk_by_hash(frame) {
+    let fv = match crate::schema_registry::walk_with_recipe3(walker, recipe3, frame) {
         Ok(fv) => {
             // A frame that DID resolve closes any open undecodable
             // regime on this topic and re-arms it. Reachable in production, not

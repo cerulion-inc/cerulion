@@ -731,13 +731,23 @@ fn run_bag(action: BagAction) -> CliResult<()> {
                 running,
                 &mut out,
             );
+            let all_rejected = summary
+                .as_ref()
+                .ok()
+                .and_then(bag_cmd::PlaySummary::all_rejected_error);
             telemetry::emit(
                 telemetry_events::BAG_REPLAY_COMPLETED,
-                telemetry_events::bag_replay_completed(started.elapsed(), summary.is_ok()),
+                telemetry_events::bag_replay_completed(
+                    started.elapsed(),
+                    summary.is_ok() && all_rejected.is_none(),
+                ),
             );
             let summary = summary?;
             print!("{}", bag_cmd::render_play_summary(&summary));
             out.flush()?;
+            if let Some(err) = all_rejected {
+                return Err(cerulion_cli_engine::error::CliError::Validation(err));
+            }
             Ok(())
         }
         BagAction::Record {
@@ -1702,7 +1712,7 @@ fn run(cli: Cli) -> CliResult<()> {
                         .nodes_dir
                         .join(&node_type)
                         .exists()
-                        .then(|| cerulion_cli_engine::rust_setup::check_rust(&ws.root))
+                        .then(|| cerulion_cli_engine::rust_setup::check_rust_before_build(&ws.root))
                         .flatten();
                     let started = std::time::Instant::now();
                     let outcome = node_cmd::node_build_with_cargo_dir(

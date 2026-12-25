@@ -19,7 +19,7 @@
 //! `gateway_iox2_test` convention.
 
 use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
-use std::sync::Arc;
+use std::sync::{mpsc, Arc};
 use std::thread::JoinHandle;
 use std::time::{Duration, Instant};
 
@@ -28,7 +28,9 @@ use cerulion_core::transport::network::NetworkConfig;
 use cerulion_core::transport::{TransportConfig, TransportManager};
 use cerulion_core::wire::{MaxSliceLen, WireHeader};
 
-use cerulion_core::{GatewayEgressPolicy, GatewayPlan, SchemaServing, GATEWAY_ZERO_DEMAND_IDLE};
+use cerulion_core::{
+    GatewayDriveStats, GatewayEgressPolicy, GatewayPlan, SchemaServing, GATEWAY_ZERO_DEMAND_IDLE,
+};
 use cerulion_netd::egress::{EgressError, EgressPlane, GatewayEgressPlane};
 
 /// The wire schema hash the egress frames carry — B's ingress bridge validates every
@@ -246,11 +248,7 @@ fn process_cpu() -> Duration {
     secs(usage.ru_utime) + secs(usage.ru_stime)
 }
 
-/// How long a zero-demand observation window runs. Nominal passes
-/// over it are `WINDOW / GATEWAY_ZERO_DEMAND_IDLE` = 5; earlier it was ~1000.
-const SAMPLE_WINDOW: Duration = Duration::from_secs(1);
-
-/// A generous LIVENESS ceiling for every bounded wait in this file's wake arms.
+/// A generous liveness ceiling for the drive thread to report progress.
 ///
 /// Never a discriminating wall: each wake is now DETERMINED by the time
 /// it is polled for, so load can only delay the observation, never change it. The
@@ -370,18 +368,20 @@ impl WindowRendezvous {
     }
 }
 
-/// Block until the drive loop has ENTERED a zero-demand wait at least once — the
-/// precondition every wake arm needs (a gateway that never parks cannot be woken).
-fn await_zero_demand_park(stats: &cerulion_core::GatewayDriveStats) -> u64 {
+/// Wait for the drive loop to enter at least this many zero-demand waits.
+fn await_zero_demand_parks(stats: &GatewayDriveStats, target: u64) -> u64 {
     let deadline = Instant::now() + LIVENESS_CEILING;
-    while Instant::now() < deadline {
+    loop {
         let waits = stats.zero_demand_waits();
-        if waits > 0 {
+        if waits >= target {
             return waits;
         }
+        assert!(
+            Instant::now() < deadline,
+            "the drive thread only entered {waits}/{target} zero-demand waits"
+        );
         std::thread::sleep(Duration::from_millis(2));
     }
-    panic!("precondition: the drive thread never took the zero-demand blocking arm");
 }
 
 /// Block until `demand_wakes` moves past `before`, and return the delta.
@@ -390,7 +390,7 @@ fn await_zero_demand_park(stats: &cerulion_core::GatewayDriveStats) -> u64 {
 /// DETERMINED (the stimulus bumped the generation while the thread was held in the
 /// window with an older snapshot), so contention can delay this observation but
 /// cannot change its outcome.
-fn await_demand_wake(stats: &cerulion_core::GatewayDriveStats, before: u64) -> u64 {
+fn await_demand_wake(stats: &GatewayDriveStats, before: u64) -> u64 {
     let deadline = Instant::now() + LIVENESS_CEILING;
     while Instant::now() < deadline {
         let wakes = stats.demand_wakes();
@@ -416,60 +416,58 @@ fn await_generation_past(signal: &cerulion_core::DemandSignal, before: u64) {
     panic!("the stimulus never bumped the demand signal's generation (was {before})");
 }
 
-/// The zero-demand pass CEILING over [`SAMPLE_WINDOW`].
-///
-/// A CEILING, never a band — contention can only make a paced loop run FEWER
-/// passes, so load can delay this assertion but never invert it (the rate-floor
-/// lesson). 60 sits ~12x above the nominal 5 (so scheduler jitter, a slow boot and
-/// a couple of spurious condvar wakes are all absorbed) and ~17x BELOW the
-/// earlier ~1000, which is the number an unpaced loop produces.
-const ZERO_DEMAND_PASS_CEILING: u64 = 60;
+/// At zero demand the loop normally drives about 5 times per second. This
+/// ceiling leaves room for startup and wakes, and still catches a flag-map spin.
+const ZERO_DEMAND_PASSES_PER_SEC_CEILING: u64 = 60;
+const ZERO_DEMAND_WAITS_TO_OBSERVE: u64 = 5;
+const DEMANDED_WAITS_TO_OBSERVE: usize = 4;
 
-/// The DEMANDED loop's pass ceiling, per
-/// millisecond of the measured window.
-///
-/// The idle pacing lives in one place,
-/// `GatewayRuntime::idle_wait`, so `sleep(GATEWAY_IDLE_POLL)` is the SINGLE line
-/// pacing the demanded loop for `GatewayRuntime::run`, netd's egress drive thread and
-/// `graph run-gateway` alike. Deleting it left **388 arms green** while the loop ran
-/// at 17,699-44,452 passes/s — a full core, and a standing denial of deep C-states on
-/// a Jetson, the exact cost the idle wait exists to remove, re-introduced on the path that
-/// runs whenever Studio is attached.
-///
-/// A CEILING is load-SAFE by arithmetic and is the one direction a floor is not: a
-/// 1 ms sleep caps the loop at ~1000 passes/s, so 5 passes/ms can only be exceeded by
-/// running FASTER, which contention cannot cause. That is why this file carries no
-/// pass-RATE floors (the load-inverted floor class — macOS
-/// background QoS takes this loop to 45 passes/s) and still wants this ceiling.
-///
-/// 5/ms sits ~7x above the measured 655/s and ~9x below an unpaced variant's 44,452/s.
-const DEMANDED_PASSES_PER_MS_CEILING: u64 = 5;
+fn assert_demanded_waits(
+    plane: &GatewayEgressPlane,
+    stats: &GatewayDriveStats,
+    completed: &mpsc::Receiver<(Duration, Duration)>,
+    expected_parks: u64,
+) {
+    let deadline = Instant::now() + LIVENESS_CEILING;
+    for observed in 0..DEMANDED_WAITS_TO_OBSERVE {
+        let (requested, elapsed) = completed
+            .recv_timeout(deadline.saturating_duration_since(Instant::now()))
+            .unwrap_or_else(|err| {
+                panic!(
+                    "the drive thread completed {observed}/{DEMANDED_WAITS_TO_OBSERVE} demanded \
+                     idle waits: {err} (drive failed: {}, passes: {}, zero-demand waits: {})",
+                    plane.gateway_drive_died_for_test(),
+                    stats.passes(),
+                    stats.zero_demand_waits()
+                )
+            });
+        assert_eq!(
+            requested,
+            Duration::from_millis(1),
+            "a demanded idle pass must request a 1 ms sleep"
+        );
+        assert!(
+            elapsed >= requested,
+            "the demanded sleep returned before {requested:?} elapsed ({elapsed:?})"
+        );
+    }
+    assert_eq!(
+        stats.zero_demand_waits(),
+        expected_parks,
+        "with demand on, the drive thread must not start another zero-demand wait"
+    );
+}
 
-/// THE zero-demand pin — a gateway with registered-but-UNDEMANDED
-/// egress topics stops re-scanning its flag map a thousand times a second and parks
-/// on the demand signal instead.
-///
-/// This is the half `gateway_iox2_test`'s arms structurally cannot see: those drive
-/// `idle_wait` by hand, while this observes a REAL drive thread the netd egress
-/// plane owns and started. The oracle is `GatewayDriveStats` read through the
-/// plane's `drive_stats()` — a wall cannot express this claim (a spinning loop and a
-/// parked one both "take one second"), and the counters are load-safe in the only
-/// direction that matters.
+/// A gateway with no demand parks instead of spinning on its flag map.
 #[test]
 fn a_zero_demand_gateway_stops_spinning_its_flag_map() {
     let id = unique_id();
     let topic = format!("/egp/idle/{id}");
     let a = establish_machine_a("wkidle", &id, &topic);
-    let stats = a
-        .plane
-        .drive_stats()
-        .expect("the gateway booted, so it reports pacing stats");
+    let stats = a.plane.drive_stats().expect("gateway booted");
 
-    // Let boot settle (the plan registration bumps the signal once, and the topic
-    // reaches the bridge map only once the drive thread drains the reg channel),
-    // then measure a clean window with NO demand anywhere.
     await_registered(&a.plane, &topic);
-    std::thread::sleep(Duration::from_millis(300));
+    await_zero_demand_parks(&stats, 1);
     assert!(
         !a.plane
             .manager()
@@ -479,29 +477,28 @@ fn a_zero_demand_gateway_stops_spinning_its_flag_map() {
         "precondition: nothing has demanded this topic"
     );
 
+    // End the sample on observed progress, so a thread that never parks cannot
+    // satisfy the ceiling and a delayed thread need not finish within one second.
+    let cpu_before = process_cpu();
+    let started = Instant::now();
     let passes_before = stats.passes();
     let waits_before = stats.zero_demand_waits();
-    let cpu_before = process_cpu();
-    std::thread::sleep(SAMPLE_WINDOW);
-    let cpu = process_cpu() - cpu_before;
+    let waits =
+        await_zero_demand_parks(&stats, waits_before + ZERO_DEMAND_WAITS_TO_OBSERVE) - waits_before;
     let passes = stats.passes() - passes_before;
-    let waits = stats.zero_demand_waits() - waits_before;
+    let elapsed = started.elapsed();
+    let cpu = process_cpu() - cpu_before;
+    let ceiling = (u128::from(ZERO_DEMAND_PASSES_PER_SEC_CEILING) * elapsed.as_nanos())
+        .div_ceil(Duration::from_secs(1).as_nanos())
+        + 1; // A pass can start at the sample boundary.
 
     println!(
-        "{passes} drive passes / {waits} zero-demand waits in \
-         {SAMPLE_WINDOW:?} at ZERO demand, process CPU {cpu:?} \
-         (earlier: ~1000 passes)"
+        "{passes} drive passes / {waits} zero-demand waits in {elapsed:?}, process CPU {cpu:?}"
     );
     assert!(
-        waits > 0,
-        "anti-tautology: the loop must really be taking the BLOCKING arm (got {waits} \
-         waits) — without this a wedged drive thread would satisfy the ceiling below"
-    );
-    assert!(
-        passes <= ZERO_DEMAND_PASS_CEILING,
+        u128::from(passes) <= ceiling,
         "a gateway with NO demand must not spin its flag map: {passes} passes in \
-         {SAMPLE_WINDOW:?} exceeds the {ZERO_DEMAND_PASS_CEILING} ceiling (the \
-         earlier 1 ms tick produces ~1000)"
+         {elapsed:?} exceeds the {ceiling} ceiling"
     );
 }
 
@@ -534,7 +531,7 @@ fn a_demand_transition_wakes_the_parked_drive_thread() {
     await_registered(&a.plane, &topic);
     // The gate is still INERT here, so this precondition observes the untouched
     // production loop: it really is parking, with nothing demanded.
-    await_zero_demand_park(&stats);
+    await_zero_demand_parks(&stats, 1);
     assert!(
         !a.plane
             .manager()
@@ -545,13 +542,15 @@ fn a_demand_transition_wakes_the_parked_drive_thread() {
     );
     let wakes_before = stats.demand_wakes();
     let waits_before = stats.zero_demand_waits();
-    let passes_before = stats.passes();
+    let completed = stats.observe_demanded_waits_for_test(DEMANDED_WAITS_TO_OBSERVE);
 
     // Hold the drive thread in the window: past the generation snapshot, past a
     // scan that found no demand, not yet blocked.
     window.arm();
     window.await_window();
 
+    // Releasing the gate lets the already selected park count once.
+    let expected_parks = stats.zero_demand_waits() + 1;
     let started = Instant::now();
     let gen_before = signal.generation();
     assert!(
@@ -591,101 +590,36 @@ fn a_demand_transition_wakes_the_parked_drive_thread() {
          the signal, and the transition was raised while the thread was HELD in that \
          wait's own window, so this is not a race that can be lost (waited {elapsed:?})"
     );
-    // And the wake did REAL work rather than merely posting a counter: from here on
-    // the loop takes the DEMANDED arm and never parks again.
-    //
-    // Asserted as an EXACT ZERO on the park counter, never as a pass RATE. A rate
-    // floor is the load-inverted class and it FIRED here: under `taskpolicy -b`
-    // macOS coalesces the demanded loop's 1 ms sleep down to ~45 passes/s against
-    // ~780 on an idle desk, so any floor separating "demanded" from "parked" (4/s)
-    // is one throttled runner away from inverting. Load cannot inflate a zero.
-    let waits_at_wake = stats.zero_demand_waits();
-    let passes_at_wake = stats.passes();
-    std::thread::sleep(SAMPLE_WINDOW);
-    assert_eq!(
-        stats.zero_demand_waits() - waits_at_wake,
-        0,
-        "once demand is ON the woken loop must never park again"
-    );
-    // Anti-vacuity: the drive thread is ALIVE. Deliberately a tiny floor — it
-    // separates "running" from "dead", which is all the zero above needs, and not
-    // "1 ms-paced" from "parked", which is what load can invert.
-    assert!(
-        stats.passes() - passes_at_wake >= 2,
-        "the drive thread must still be running (else the zero above proves nothing)"
-    );
-    let _ = passes_before;
+    assert_demanded_waits(&a.plane, &stats, &completed, expected_parks);
 }
 
-/// With demand ON the drive thread NEVER parks — the netd-side
-/// twin of `gateway_iox2_test::with_demand_on_the_loop_never_takes_the_blocking_arm`,
-/// observed on a real thread. The exact-zero delta is the load-safe assertion; a
-/// pass FLOOR would be the load-inverted class (contention lowers it).
+/// The plane's drive thread completes real 1 ms idle waits while demand is on.
+/// A park, a skipped sleep or a stopped loop cannot supply the same evidence.
 #[test]
 fn a_demanded_gateway_keeps_the_unchanged_one_ms_pacing() {
     let id = unique_id();
     let topic = format!("/egp/on/{id}");
-    let a = establish_machine_a("wkon", &id, &topic);
+    let window = WindowRendezvous::new();
+    let a = establish_machine_a_gated("wkon", &id, &topic, "127.0.0.1", Some(window.hook()));
     let stats = a.plane.drive_stats().expect("gateway booted");
 
     await_registered(&a.plane, &topic);
+    let completed = stats.observe_demanded_waits_for_test(DEMANDED_WAITS_TO_OBSERVE);
+    window.arm();
+    window.await_window();
+    // The in-flight zero-demand wait still counts. Any subsequent park is wrong.
+    let expected_parks = stats.zero_demand_waits() + 1;
     assert!(
         a.plane
             .manager()
             .bridge_manager()
             .enable_bridge(&topic)
             .expect("enable demand"),
-        "a genuine false→true transition — an unregistered topic silently returns \
-         false and this arm would then be asserting about a gateway with NO demand"
+        "the registered topic must transition from no demand to demand"
     );
-    // Let the drive thread observe the flag (it may be mid-park when the flip
-    // lands; the wake is what ends that park).
-    std::thread::sleep(Duration::from_millis(300));
+    window.release();
 
-    let passes_before = stats.passes();
-    let waits_before = stats.zero_demand_waits();
-    let measured_from = Instant::now();
-    std::thread::sleep(SAMPLE_WINDOW);
-    // The ceiling is derived from the window the run ACTUALLY took, not the nominal
-    // one: a coalesced sleep overshoots, and charging the loop for wall it was never
-    // given is the load-inverted class in miniature (the wake_drain precedent).
-    let elapsed = measured_from.elapsed();
-    let passes = stats.passes() - passes_before;
-    let waits = stats.zero_demand_waits() - waits_before;
-
-    println!(
-        "{passes} drive passes / {waits} zero-demand waits in \
-         {elapsed:?} with demand ON"
-    );
-    assert_eq!(
-        waits, 0,
-        "a DEMANDED gateway must never park — the demand plane's ~1 kHz cadence is \
-         what the liveness observer's `queue_emptied`, sustained bands and \
-         rate window were all derived against"
-    );
-    // Anti-vacuity ONLY: the drive thread is alive. Deliberately NOT a rate FLOOR
-    // separating "1 ms-paced" from "parked" — that is the load-inverted floor class and
-    // it FIRED here, 20/20, under `taskpolicy -b`: macOS background-QoS coalescing
-    // took this loop from ~780 passes/s to 45, which is on the wrong side of the
-    // parked loop's own ceiling. The EXACT ZERO above is the whole claim, and load
-    // cannot inflate a zero.
-    assert!(
-        passes >= 2,
-        "the drive thread must still be running (else the zero above proves nothing)"
-    );
-    // And it must still be PACED. `sleep(GATEWAY_IDLE_POLL)` is the
-    // single line pacing this loop for all three gateway shapes (they share
-    // one `idle_wait`), and deleting it left 388 arms green at 44,452 passes/s. A
-    // ceiling is the load-SAFE direction (contention makes a paced loop SLOWER, and
-    // 5 passes/ms can only be beaten by running faster).
-    let ceiling = (elapsed.as_millis() as u64) * DEMANDED_PASSES_PER_MS_CEILING;
-    assert!(
-        passes <= ceiling,
-        "a DEMANDED gateway ran {passes} drive passes in {elapsed:?} (ceiling \
-         {ceiling} = {DEMANDED_PASSES_PER_MS_CEILING}/ms) — the ON-path \
-         `sleep(GATEWAY_IDLE_POLL)` is gone and every gateway shape is now a busy \
-         loop the moment ANY topic is demanded, which is the moment Studio attaches"
-    );
+    assert_demanded_waits(&a.plane, &stats, &completed, expected_parks);
 }
 
 /// An IN-PROCESS runtime egress registration wakes the parked drive
@@ -717,7 +651,7 @@ fn an_in_process_runtime_registration_wakes_the_parked_drive_thread() {
     let stats = a.plane.drive_stats().expect("gateway booted");
     let signal = a.plane.manager().bridge_manager().demand_signal();
     await_registered(&a.plane, &topic);
-    await_zero_demand_park(&stats);
+    await_zero_demand_parks(&stats, 1);
     let wakes_before = stats.demand_wakes();
 
     // Hold the drive thread in the lost-wakeup window, then register.
@@ -792,7 +726,7 @@ fn tearing_down_an_idle_plane_wakes_its_parked_drive_thread() {
     let stats = a.plane.drive_stats().expect("gateway booted");
     let signal = a.plane.manager().bridge_manager().demand_signal();
     await_registered(&a.plane, &topic);
-    await_zero_demand_park(&stats);
+    await_zero_demand_parks(&stats, 1);
     let wakes_before = stats.demand_wakes();
 
     // Hold the drive thread in the lost-wakeup window, then tear the plane down.

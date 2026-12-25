@@ -1712,9 +1712,9 @@ pub(crate) struct CaptureHandoff {
     pub trace_records_trimmed_away: usize,
     /// Steps THIS capture's end cut removed, summed over the ranks that carried
     /// a step boundary (each rank's final step and every step before it at the
-    /// same target), and the records they held. Rendered as `trace_end_cut`.
+    /// same target). Rendered as `trace_end_cut_steps` and described in `trace_end_cut`.
     pub trace_end_cut_steps: usize,
-    /// See [`trace_end_cut_steps`](Self::trace_end_cut_steps).
+    /// The number of trace records the removed steps held.
     pub trace_end_cut_records: usize,
     /// Trace records THIS capture's byte ceiling took.
     ///
@@ -1983,6 +1983,7 @@ impl CaptureHandoff {
              \"trace_ring_records\":{},\
              \"trace_laps\":{},\
              \"trace_rings_configured\":{},\
+             \"trace_end_cut_steps\":{},\
              \"trace_end_cut\":\"{}\"}}",
             esc(slot(self.graph_yaml, HANDOFF_GRAPH_ABSENT)),
             esc(slot(self.env_json, HANDOFF_ENV_ABSENT)),
@@ -2004,6 +2005,7 @@ impl CaptureHandoff {
             self.trace_ring_records,
             self.trace_laps,
             self.trace_rings_configured,
+            self.trace_end_cut_steps,
             esc(&self.trace_end_cut()),
         )
     }

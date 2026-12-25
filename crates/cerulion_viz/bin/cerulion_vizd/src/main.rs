@@ -25,7 +25,7 @@ use std::sync::Arc;
 use std::time::Duration;
 
 use cerulion_core::transport::{TransportConfig, TransportManager};
-use cerulion_viz::schema_registry::walker_from_bridge_config_env;
+use cerulion_viz::schema_registry::VizWalker;
 use cerulion_viz::sink::SinkState;
 use cerulion_viz::worker::VizLogWorker;
 
@@ -169,7 +169,7 @@ fn run() -> Result<(), Box<dyn std::error::Error>> {
     // discover/attach schemas with it. Building it once (then cloning) guarantees
     // BOTH halves see the IDENTICAL schema set (no env TOCTOU between two parses)
     // and avoids re-parsing the store twice at startup.
-    let walker = walker_from_bridge_config_env();
+    let walker = VizWalker::from_bridge_config_env();
     // Live-only: vizd logs the scene skeleton (statics + blueprint) on
     // demand — including a runtime `set_blueprint` when a Studio layout changes.
     // The hosted proxy runs the fork's drop-temporal mode (see
@@ -178,7 +178,7 @@ fn run() -> Result<(), Box<dyn std::error::Error>> {
     // delivers it to each new viewer via rerun's per-client connect-history, so a
     // late joiner gets the current scene skeleton on connect (no heartbeat, no
     // clobber, no accumulation) while temporal data is never replayed.
-    let worker = VizLogWorker::spawn(rec, walker.clone(), SinkState::new())?;
+    let worker = VizLogWorker::spawn_with_viz_walker(rec, walker.clone(), SinkState::new())?;
 
     // Production planes: the netd demand plane opens ONE lazy persistent connection
     // to the one-per-computer cerulion-netd daemon (spawning it on the first remote
@@ -196,7 +196,7 @@ fn run() -> Result<(), Box<dyn std::error::Error>> {
     // idle grace once the desk's consumers are gone. Closing Studio must therefore
     // stop vizd; that teardown belongs to the Studio shell. See
     // `cerulion_vizd::events`.
-    let mut daemon = cerulion_vizd::start_on_socket(
+    let mut daemon = cerulion_vizd::start_on_socket_with_viz_walker(
         socket,
         cerulion_vizd::DEFAULT_POLL_INTERVAL,
         manager,
