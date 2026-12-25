@@ -2578,8 +2578,14 @@ pub fn render_migration_report(inp: &MigrationReportInputs) -> String {
             ));
         } else if inp.nodes.is_empty() && inp.ros_discovery_info_decoded_samples > 0 {
             // A valid sample arrived and listed no nodes, so neither "no
-            // sample arrived" nor "nothing published" holds. No new sentence:
-            // fall through to the plain nothing-restartable line below.
+            // sample arrived" nor "nothing published" holds. This branch
+            // does not fall through: it writes its own sentence.
+            out.push_str(
+                "\nNo restartable process can be named: a ros_discovery_info sample arrived \
+                 during the window, but it listed no nodes. Every discovered topic stays on \
+                 the dds_bridge; where a topic's type already resolves, its line below says \
+                 what a restart would buy.\n",
+            );
         } else if inp.nodes.is_empty()
             && inp
                 .endpoints

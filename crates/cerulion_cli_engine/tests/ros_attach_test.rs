@@ -6712,6 +6712,12 @@ fn migration_report_valid_empty_node_sample_is_not_reported_as_missing_sample() 
         !out.contains("Nothing was discovered this window"),
         "a decoded sample must not be described as nothing discovered, got:\n{out}"
     );
+    assert!(
+        out.contains(
+            "a ros_discovery_info sample arrived during the window, but it listed no nodes"
+        ),
+        "a decoded empty-node sample must say that it arrived and listed no nodes, got:\n{out}"
+    );
 }
 
 #[test]
