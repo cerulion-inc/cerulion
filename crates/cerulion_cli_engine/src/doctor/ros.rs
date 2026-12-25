@@ -404,7 +404,9 @@ mod tests {
     }
 }
 
-#[cfg(all(test, unix))]
+// Linux only: on macOS `decide_rmw` returns not applicable before it reads
+// ROS_DISTRO, so this Fail expectation does not hold there.
+#[cfg(all(test, target_os = "linux"))]
 mod non_utf8_distro_tests {
     use super::*;
     use std::ffi::OsString;
