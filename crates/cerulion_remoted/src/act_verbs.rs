@@ -1611,6 +1611,30 @@ fn ensure_cached_injector(
     Ok(())
 }
 
+// Test-only signal fired when a publish on this thread enters its subscriber wait.
+// It is thread-local, so another publish on another thread cannot wake it.
+// Shipped builds have no such hook.
+#[cfg(test)]
+thread_local! {
+    static SUBSCRIBER_WAIT_ENTERED: std::cell::RefCell<Option<std::sync::Arc<dyn Fn() + Send + Sync>>> =
+        const { std::cell::RefCell::new(None) };
+}
+
+#[cfg(test)]
+fn note_subscriber_wait_entered() {
+    let hook = SUBSCRIBER_WAIT_ENTERED.with(|slot| slot.borrow().clone());
+    if let Some(hook) = hook {
+        hook();
+    }
+}
+
+#[cfg(test)]
+fn set_subscriber_wait_entered_hook(hook: Option<std::sync::Arc<dyn Fn() + Send + Sync>>) {
+    SUBSCRIBER_WAIT_ENTERED.with(|slot| {
+        *slot.borrow_mut() = hook;
+    });
+}
+
 /// Publish frames on an injected [`TransportManager`] (for embedded hosts
 /// running `local-transport` without a process-wide singleton), reusing one
 /// cached [`cerulion_core::transport::network::IngressInjector`] per topic
@@ -1622,30 +1646,6 @@ fn ensure_cached_injector(
 /// its send time, and a request older than `max_age` when its frame is about
 /// to go out (checked under `send_gate`, so slot retries count) is refused
 /// unsent.
-/// Test-only signal fired when a publish enters its subscriber wait.
-/// Shipped builds have no such hook.
-#[cfg(test)]
-static SUBSCRIBER_WAIT_ENTERED: std::sync::Mutex<Option<std::sync::Arc<dyn Fn() + Send + Sync>>> =
-    std::sync::Mutex::new(None);
-
-#[cfg(test)]
-fn note_subscriber_wait_entered() {
-    let hook = SUBSCRIBER_WAIT_ENTERED
-        .lock()
-        .unwrap_or_else(|e| e.into_inner())
-        .clone();
-    if let Some(hook) = hook {
-        hook();
-    }
-}
-
-#[cfg(test)]
-fn set_subscriber_wait_entered_hook(hook: Option<std::sync::Arc<dyn Fn() + Send + Sync>>) {
-    *SUBSCRIBER_WAIT_ENTERED
-        .lock()
-        .unwrap_or_else(|e| e.into_inner()) = hook;
-}
-
 #[allow(clippy::too_many_arguments)]
 fn publish_on_manager(
     manager: &TransportManager,
@@ -2167,6 +2167,7 @@ mod tests {
     }
 
     #[test]
+    #[serial_test::serial]
     fn publish_and_call_are_refused_under_an_engaged_estop_and_reserved_topics_always() {
         let l = lease();
         l.lock().unwrap().engage_estop("test");
@@ -2604,6 +2605,7 @@ mod tests {
     }
 
     #[test]
+    #[serial_test::serial]
     fn a_bad_message_value_is_an_encode_error_before_anything_is_opened() {
         let err = TopicPublishVerb::new(lease())
             .execute(
@@ -2678,6 +2680,7 @@ mod tests {
     }
 
     #[test]
+    #[serial_test::serial]
     fn default_topic_publish_path_aborts_immediately_on_shutdown() {
         let l = lease();
         let shutdown = Arc::new(AtomicBool::new(false));
@@ -3802,11 +3805,11 @@ mod tests {
             request_read_at: None,
         };
         let (entered_tx, entered_rx) = mpsc::channel();
-        set_subscriber_wait_entered_hook(Some(Arc::new(move || {
-            let _ = entered_tx.send(());
-        })));
         let worker = std::thread::spawn(move || {
-            verb.execute_with_context(
+            set_subscriber_wait_entered_hook(Some(Arc::new(move || {
+                let _ = entered_tx.send(());
+            })));
+            let result = verb.execute_with_context(
                 &caller,
                 &json!({
                     "topic": topic,
@@ -3816,7 +3819,9 @@ mod tests {
                     "wait_subscribers_s": 5.0,
                 }),
                 &ctx,
-            )
+            );
+            set_subscriber_wait_entered_hook(None);
+            result
         });
         entered_rx
             .recv_timeout(Duration::from_secs(5))
@@ -3827,7 +3832,6 @@ mod tests {
             .join()
             .unwrap()
             .expect_err("cancel during wait must stop with zero published");
-        set_subscriber_wait_entered_hook(None);
         assert!(
             started.elapsed() < Duration::from_secs(2),
             "cancel took too long: {:?}",
