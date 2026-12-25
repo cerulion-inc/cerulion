@@ -12,6 +12,8 @@ use std::num::NonZeroUsize;
 use std::path::Path;
 use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::Arc;
+#[cfg(any(test, feature = "test-seams"))]
+use std::sync::Mutex;
 use std::time::{Duration, Instant};
 
 use super::{TopicScope, TopicSource};
@@ -1324,6 +1326,11 @@ pub(super) fn bw_observed(
         let wait_started = Instant::now();
         let mut delivered = 0usize;
         let mut source_err: Option<CliError> = None;
+        // Test seam: pause exactly before the next `wait_for_message` so a
+        // takeover test can replace the publisher while the observer is known
+        // to be at that boundary (never a fixed sleep).
+        #[cfg(any(test, feature = "test-seams"))]
+        run_bw_before_wait_hook();
         let received = subscriber.wait_for_message(wait, |msg| {
             if source_err.is_some() {
                 return;
@@ -1406,6 +1413,51 @@ fn write_report_line(writer: &mut dyn Write, line: &str) -> CliResult<Output> {
         Ok(()) => Ok(Output::Open),
         Err(e) if e.kind() == std::io::ErrorKind::BrokenPipe => Ok(Output::Closed),
         Err(e) => Err(e.into()),
+    }
+}
+
+#[cfg(any(test, feature = "test-seams"))]
+static BW_BEFORE_WAIT_HOOK_ARMED: AtomicBool = AtomicBool::new(false);
+#[cfg(any(test, feature = "test-seams"))]
+static BW_BEFORE_WAIT_HOOK: Mutex<Option<Box<dyn Fn() + Send + Sync>>> = Mutex::new(None);
+
+#[cfg(any(test, feature = "test-seams"))]
+fn run_bw_before_wait_hook() {
+    if !BW_BEFORE_WAIT_HOOK_ARMED.load(Ordering::Relaxed) {
+        return;
+    }
+    if let Ok(hook) = BW_BEFORE_WAIT_HOOK.lock() {
+        if let Some(f) = hook.as_ref() {
+            f();
+        }
+    }
+}
+
+/// Arm the `topic bw` pre-`wait_for_message` seam. The returned guard disarms
+/// on drop, so an arm that panics cannot leave it set for the rest of the
+/// binary. Integration tests enable this through the crate's `test-seams`
+/// feature (see `Cargo.toml`).
+#[cfg(any(test, feature = "test-seams"))]
+#[doc(hidden)]
+pub fn arm_bw_before_wait_hook_for_test(f: Box<dyn Fn() + Send + Sync>) -> BwBeforeWaitHookGuard {
+    *BW_BEFORE_WAIT_HOOK.lock().expect("bw before-wait hook") = Some(f);
+    BW_BEFORE_WAIT_HOOK_ARMED.store(true, Ordering::Relaxed);
+    BwBeforeWaitHookGuard(())
+}
+
+/// RAII disarm for [`arm_bw_before_wait_hook_for_test`].
+#[cfg(any(test, feature = "test-seams"))]
+#[doc(hidden)]
+#[must_use = "the seam is armed only while the guard is held"]
+pub struct BwBeforeWaitHookGuard(());
+
+#[cfg(any(test, feature = "test-seams"))]
+impl Drop for BwBeforeWaitHookGuard {
+    fn drop(&mut self) {
+        BW_BEFORE_WAIT_HOOK_ARMED.store(false, Ordering::Relaxed);
+        if let Ok(mut hook) = BW_BEFORE_WAIT_HOOK.lock() {
+            *hook = None;
+        }
     }
 }
 
