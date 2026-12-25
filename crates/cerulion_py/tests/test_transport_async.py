@@ -366,9 +366,10 @@ def test_areceive_wakes_on_a_publish_without_threads_or_sleeps(session, monkeypa
     async def scenario():
         loop = asyncio.get_running_loop()
         latencies = []
-        # Three rounds with different publish offsets: a stop hits one round,
-        # and a timer-driven wake lands on a different phase in each.
-        for publish_delay in (0.205, 0.225, 0.275):
+        # Five rounds with varied publish offsets: the median tolerates up to
+        # two paused rounds, and any >=100 ms timer-driven wake (per-call or
+        # shared at any phase) puts at least three rounds past 35 ms.
+        for publish_delay in (0.120, 0.141, 0.162, 0.183, 0.204):
             stamp = {}
 
             def publish(stamp=stamp):
@@ -386,7 +387,7 @@ def test_areceive_wakes_on_a_publish_without_threads_or_sleeps(session, monkeypa
         return latencies
 
     latencies = asyncio.run(scenario())
-    assert statistics.median(latencies) < 0.05, f"woken by the descriptor, not by a timer: {latencies}"
+    assert statistics.median(latencies) < 0.035, f"woken by the descriptor, not by a timer: {latencies}"
 
 
 def test_areceive_times_out_and_removes_its_reader(session):

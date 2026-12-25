@@ -868,7 +868,12 @@ def test_notification_stream_handles_server_ping_and_honors_deadline():
         )
         with MockRcpServer(state) as srv, RcpClient(srv.base_url, token="secret-token") as client:
             start = time.monotonic()
-            events = list(client.listen_notifications(timeout=1.4))
+            try:
+                events = list(client.listen_notifications(timeout=1.4))
+            except RcpTransportError as exc:
+                if not isinstance(exc.__cause__, TimeoutError):
+                    raise
+                raise VoidTry(f"no stream headers within the deadline: {exc}") from exc
             elapsed = time.monotonic() - start
             if not events and elapsed >= 1.4:
                 # A stop of the server thread used up the 0.7 s margin.

@@ -84,10 +84,19 @@ def request_publish(proc):
     proc.stdin.flush()
 
 
+def _abort_proc(proc):
+    if proc.stdin is not None:
+        proc.stdin.close()
+    if proc.poll() is None:
+        proc.kill()
+    proc.wait()
+
+
 def test_rust_vector3_decodes_as_typed_message(session, fixture_bin):
     schemas = ros_schemas()
     topic = unique_topic("interop-rust-vector3")
     proc = start_typed_publisher(fixture_bin, topic, "geometry_msgs/Vector3")
+    frame = None
     try:
         wait_ready(proc)
         sub = session.subscriber(topic, schema="geometry_msgs/Vector3", schemas=schemas)
@@ -96,15 +105,20 @@ def test_rust_vector3_decodes_as_typed_message(session, fixture_bin):
         assert frame is not None
         message = frame.view()
         assert (message.x, message.y, message.z) == (1.5, -2.25, 1e-3)
-    finally:
-        finish_proc(proc)
+    except BaseException:
+        if frame is not None:
+            frame.release()
+        _abort_proc(proc)
+        raise
     frame.release()
+    finish_proc(proc)
 
 
 def test_rust_laserscan_decodes_as_typed_message(session, fixture_bin):
     schemas = ros_schemas()
     topic = unique_topic("interop-rust-laserscan")
     proc = start_typed_publisher(fixture_bin, topic, "sensor_msgs/LaserScan")
+    frame = None
     try:
         wait_ready(proc)
         sub = session.subscriber(topic, schema="sensor_msgs/LaserScan", schemas=schemas)
@@ -123,9 +137,13 @@ def test_rust_laserscan_decodes_as_typed_message(session, fixture_bin):
         np.testing.assert_allclose(message.intensities, [10.0, 20.0, 30.0, 40.0])
         assert message.header.stamp.sec == 7
         assert message.header.frame_id == "laser"
-    finally:
-        finish_proc(proc)
+    except BaseException:
+        if frame is not None:
+            frame.release()
+        _abort_proc(proc)
+        raise
     frame.release()
+    finish_proc(proc)
 
 
 def _python_to_rust(schema, payload, session, fixture_bin, schemas, name, expected_values):
