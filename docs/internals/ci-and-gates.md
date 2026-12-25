@@ -611,6 +611,30 @@ test 20 times in a row on one runner, on every event but a merge-queue batch, wi
 step past the checkout gated on `cerulion_netd`'s selection; it reports no required context,
 and `Crate tests (ubuntu-latest)` (`crate-linux-netd`) is the one a merge waits for.
 
+### Reuse merge-queue tests on main
+
+On a push to `main`, `changes` looks up this workflow's successful, completed
+`merge_group` run targeting `main` with exactly the push SHA. It reads the jobs
+of that attempt with `actions: read`. A job can opt in to reuse through
+`needs.changes.outputs.queue_reused`. Every expected matrix leg must have
+succeeded on its push runner label. Every workflow step must have succeeded
+except a skipped path-selection marker or a step gated off on the same
+matrix leg. An overall green run cannot prove that a path-selected job
+actually ran its tests.
+
+Jobs with incomplete proof run as usual. A missing or failed queue run, an
+unavailable API, or an unsupported workflow shape leaves the push with no
+reuse. Pull requests, merge-queue runs and dispatches never consult the API.
+Aggregators still run and accept a skipped part on a push only if the same
+proof names that part. The required context and queue-watchdog part names
+stay the same. The main badge still reports the workflow result.
+
+Any job containing a cache save keeps its existing build and save gates,
+including all legs of a matrix with a writer. The push-only jobs still run.
+The heaphook allocation comparison also runs on push; it uses the previous
+main commit there, which the merge-queue event does not supply. Nightly
+dispatches keep running the full suite.
+
 ### Build once per shard (`tools/scripts/ci_built_tests.py`)
 
 A `cargo test -p X` per package resolves features for X alone, so a leg that runs several
@@ -1089,16 +1113,9 @@ compare) and `actions: write` (the jobs and the cancel). Its oracle,
 
 ## The cache save policy (`CACHE_SAVE_*` in `ci.yml`)
 
-The Actions cache store has a 10 GB free allowance; storage above it is billed, and while the
-account carries a failed payment the service refuses every save into a store above 10 GB
-(measured 2026-09-28: 13 refusals into a 15.8 GB store, then one accepted save into an emptied
-one). One generation of the eight namespaces measured is 17.1 GB (the rmw lanes and the smaller
-tool caches are not in that figure), so the workflows save only what fits and pays: the macOS
-test shards' archive (4.27 GB, shard 0 of `test-macos`; shard 0 ran 28.3 min with a cache hit on
-run 35666419690, against 29 to 44 min across eight 2026-09-27 runs whose cache state is not
-recorded) and the Linux test shards' archive (3.18 GB, shard 0 of `test-linux`; 19 to 28 min
-across runs 36284081039, 36295731007 and 36357164260), 7.45 GB together, on `main` only. Every other `actions/cache/save` step is gated off by default and its job is
-restore-only.
+GitHub enforces the repository's configured cache storage limit separately from this policy.
+The pruning script limits stale generations and does not enforce a byte quota. Workflows
+enable saves for selected namespaces; the rest only restore caches.
 
 The policy is two workflow-level `env` values, each defaulting from a repository variable:
 
@@ -1118,17 +1135,18 @@ The policy is two workflow-level `env` values, each defaulting from a repository
   `github.event.pull_request.head.repo.full_name == github.repository`.
 
 Before every save of a lockfile-keyed archive (the tool caches are exempt, below)
-`tools/scripts/ci_cache_prune.sh "<the save key>"` runs: it keeps exactly that key and deletes
-every other entry of the namespace (stale lockfile generations, `pr` scoped entries, legacy
-unqualified keys), so the store never holds two archives of one namespace and a lockfile change
-costs one generation, never two. The jobs that prune carry
+`tools/scripts/ci_cache_prune.sh "<the save key>"` keeps that key and normally deletes the
+other entries in its namespace. The shared `cargo-Linux-main-` cache keeps one previous
+generation until the replacement is listed, since split Linux jobs restore that prefix while
+new uploads are in flight. If the upload fails, the fallback remains. The next main prune
+that sees the replacement can delete the fallback. The jobs that prune carry
 `permissions: {contents: read, actions: write}`; nothing else does.
 
 The prune's gate is WIDER than the save's, deliberately: the branch clause and the merge-queue
 clause, never the namespace list. Every default-branch run of a job that has a prune step
-prunes, whether or not its namespace may save, and keeps exactly that job's current key even
-when no entry under that key exists -- so a restore-only namespace is emptied rather than left
-holding archives nothing will ever replace. Nothing else reclaims them: a pull request's restore
+prunes, whether or not its namespace may save. A restore-only namespace is emptied rather
+than holding archives nothing will replace; the shared Linux fallback applies only when that
+namespace is enabled for saves. Nothing else reclaims them: a pull request's restore
 refreshes an entry's last-access time, so GitHub's seven-day idle eviction never fires on a
 stale archive that pull requests keep reading.
 
@@ -1140,9 +1158,8 @@ Three rules inside the script keep a prune from deleting what another run still 
   skip its own save as an exact hit, leaving the namespace empty. A run behind the tip deletes
   nothing and saves nothing: the prune step writes `proceed=false` to its `$GITHUB_OUTPUT` and
   every save step tests `steps.cache-prune.outputs.proceed == 'true'`, because a run that skipped
-  the prune and uploaded anyway would leave two generations of its namespace resident (14.90 GB
-  across the two shard namespaces, over the allowance, with the next save refused). The next tip
-  run prunes what it left.
+  the prune and uploaded anyway could crowd out the tip's archive. The next tip run prunes
+  stale generations.
 * **The clock guard.** The prune records the UTC second it began -- before the tip check, which
   is a network round trip a newer run can save during -- and deletes only entries created strictly
   earlier than that. An entry that appeared while the prune was
@@ -1205,7 +1222,7 @@ invocation reported clean. The rules: the gate names the key's namespace (R1); i
 main-only clause with its fork condition (R2); the prune step directly precedes the save with
 the byte-identical key under `id: cache-prune`, an explicit sweep prefix is exactly the key text
 before the generation segment, and the save's condition is the prune's own plus the cache-hit test
-in front and the prune's `proceed` output and the namespace gate behind (R3); the job permission is declared (R4); the default literal is
+in front and the prune's `proceed` output and the namespace gate behind (R3); the job permission is declared (R4, with `actions: read` for the CI classifier's run lookup); the default literal is
 unchanged (R5); a save is never reachable from a merge-queue run (R6); the save is the job's
 last step (R7); every gate is a conjunction of clauses from a closed set, each at most once,
 with no top-level `||` (R8 -- which is what stops `... || true` from turning a gate off while
