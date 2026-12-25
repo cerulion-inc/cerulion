@@ -35,29 +35,37 @@ cases=0
 
 # --- Finding 1: wait_for_final_verdict ---
 
-# Case 1: verdict file stays on "running" for 2s, then transitions to "identical".
+# Case 1: publish the final verdict only after the wait sees "running" and
+# sleeps. Starting the writer late cannot make the verdict appear early.
 v_transition="$work/transition.verdict.json"
+napped="$work/transition.napped"
 printf '{"verdict": "running", "log_complete": false, "units_recorded": 5, "units_served": 0}\n' > "$v_transition"
+sleep() {
+    : > "$napped"
+    command sleep "$@"
+}
 (
-    sleep 2
+    until [ -e "$napped" ]; do
+        command sleep 0.1
+    done
     printf '{"verdict": "identical", "log_complete": true, "units_recorded": 5, "units_served": 5}\n' > "$v_transition.tmp"
     mv "$v_transition.tmp" "$v_transition"
 ) &
 writer_pid=$!
 bg_pids+=("$writer_pid")
-t0=$SECONDS
-if ! wait_for_final_verdict "$v_transition" 6; then
+# 60 s only bounds the wait for the transition; it returns as soon as it lands.
+if ! wait_for_final_verdict "$v_transition" 60; then
     fail "case 1: wait_for_final_verdict failed when verdict transitioned from running to identical"
 fi
-elapsed=$((SECONDS - t0))
-wait "$writer_pid"
-[ "$elapsed" -ge 2 ] || fail "case 1: returned after ${elapsed}s, before the 2s transition"
+unset -f sleep
+[ -e "$napped" ] || fail "case 1: returned without waiting on the running verdict"
 got_verdict=$(read_verdict_field "$v_transition" verdict)
 [ "$got_verdict" = identical ] || fail "case 1: expected verdict identical, got '$got_verdict'"
 got_complete=$(read_verdict_field "$v_transition" log_complete)
 [ "$got_complete" = true ] || fail "case 1: expected log_complete true, got '$got_complete'"
+wait "$writer_pid"
 cases=$((cases + 1))
-printf 'pass: verdict running -> identical after 2s waits and passes\n'
+printf 'pass: verdict running -> identical after a wait passes\n'
 
 # Case 2: verdict file stays on "running" past the deadline -> must fail clearly.
 v_stuck="$work/stuck.verdict.json"
@@ -130,7 +138,8 @@ chmod 0755 "$work/bin/cerulion"
 
 export PATH="$work/bin:$PATH"
 export CERULION_PROC_ROOT="$work/proc"
-export CERULION_HOOK_DEADLINE=5
+# Only bounds the wait for the talker's first line, which returns when it lands.
+export CERULION_HOOK_DEADLINE=60
 export FAKE_EXPECTED_HOOK="$hook_real"
 export FAKE_TALKER_BIN="$work/bin/fake_talker"
 

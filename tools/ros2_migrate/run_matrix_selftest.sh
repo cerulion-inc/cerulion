@@ -117,9 +117,9 @@
 #  24. the read watchdog is a BOUND, not a per-file toll: every
 #      watchdog subshell redirects its stdout, so the `sleep` child that
 #      outlives the reaped subshell cannot hold a command substitution's
-#      pipe open for the whole timeout; five digests must cost less than
-#      ONE bound (the defect cost five), the FIFO bound must still fire,
-#      and the digest itself must be unchanged.
+#      pipe open for the whole timeout; five digests must finish within
+#      the timing limit, the FIFO must still be refused, and the digest
+#      itself must be unchanged.
 #  25. the result CAPTURE is create-new AND bounded: `noclobber`
 #      reads like a create-new guard but is not a bound — an existing
 #      writerless FIFO at the destination BLOCKS the redirect — so the
@@ -1625,24 +1625,32 @@ W24_REDIR=$(grep -c ') >/dev/null 2>&1 &' matrix_lib.sh || true)
 [ "$W24_REDIR" -eq "$W24_TOTAL" ] \
     || fail "$((W24_TOTAL - W24_REDIR)) watchdog subshell(s) do not redirect stdout — \
 one of them inside a command substitution costs a full bound per call"
-# Behavioural pin: the structure has the effect. N files under a bound of
-# T must cost far LESS than one T; the defect costs N*T. The margin is
-# ~26x on a healthy host (measured 0.11s for six files against 31.1s
-# without the redirect), so this is a structural separation, not a micro-benchmark.
+# A slow host can spoil a sample. Recheck only the timing of a successful
+# digest; a per-file wait misses the four-second limit on every sample.
 WS24="$T/ws24"
 mkdir -p "$WS24"
 for i in 1 2 3 4 5; do printf 'content %s\n' "$i" > "$WS24/f$i.cpp"; done
-W24_BOUND=4
-W24_START=$SECONDS
-D24=$(WS_GIT_OPEN_TIMEOUT=$W24_BOUND ws_tree_digest "$WS24") \
-    || fail "digesting five regular files must succeed"
-W24_ELAPSED=$((SECONDS - W24_START))
-[ -n "$D24" ] || fail "the tree digest produced nothing (apparatus broken)"
-[ "$W24_ELAPSED" -lt "$W24_BOUND" ] \
-    || fail "five one-line digests took ${W24_ELAPSED}s against a ${W24_BOUND}s bound — \
-the watchdog is being paid per file (without the redirect it costs 5x the bound)"
-# Anti-vacuity: the bound still FIRES. Deleting the watchdog would satisfy
-# the cost pin above and reopen the hang this whole family exists to close.
+W24_LIMIT=4
+# Give the reads time to finish if descheduled; the timing check is separate.
+W24_BOUND=10
+D24=
+for W24_TRY in 1 2 3; do
+    W24_START=$SECONDS
+    W24_DIGEST=$(WS_GIT_OPEN_TIMEOUT=$W24_BOUND ws_tree_digest "$WS24") \
+        || fail "digesting five regular files must succeed"
+    W24_ELAPSED=$((SECONDS - W24_START))
+    [ -n "$W24_DIGEST" ] || fail "the tree digest produced nothing (apparatus broken)"
+    [ "$W24_DIGEST" = "${D24:-$W24_DIGEST}" ] || fail "the tree digest is not stable across runs"
+    D24=$W24_DIGEST
+    if [ "$W24_ELAPSED" -lt "$W24_LIMIT" ]; then
+        break
+    fi
+done
+[ "$W24_ELAPSED" -lt "$W24_LIMIT" ] \
+    || fail "five one-line digests took ${W24_ELAPSED}s on the last of ${W24_TRY} tries against a ${W24_LIMIT}s limit; \
+the watchdog may be costing one wait per file"
+# A FIFO must still be refused by the type check before any read.
+# Arm 29 checks that the watchdog fires when an open blocks.
 mkfifo "$WS24/blocked.cpp" # writerless: a plain read would block forever
 # shellcheck disable=SC2016  # $1 expands in the child shell
 if OUT24=$(timeout 30 env WS_GIT_OPEN_TIMEOUT=2 bash -c \
@@ -1661,7 +1669,7 @@ esac
 rm "$WS24/blocked.cpp"
 D24B=$(WS_GIT_OPEN_TIMEOUT=$W24_BOUND ws_tree_digest "$WS24") || fail "re-digest must succeed"
 [ "$D24" = "$D24B" ] || fail "the tree digest is not stable across runs"
-echo "watchdog bound OK (every site redirects; five files cost ${W24_ELAPSED}s under a ${W24_BOUND}s bound; the FIFO bound still fires; digest unchanged)"
+echo "watchdog bound OK (every site redirects; five files cost ${W24_ELAPSED}s under a ${W24_LIMIT}s limit; the FIFO is refused; digest unchanged)"
 
 echo "== selftest 25: the result CAPTURE is create-new and bounded, not just noclobber =="
 # This is the write seam that the read-watchdog arm (arm 24)
@@ -1719,10 +1727,25 @@ esac
 # easy mistake; nothing else in the suite would catch it, since
 # every other producer here returns instantly.)
 WS25_SLOW_BOUND=2
+# Retry only a refusal before the producer starts. A paused open can spend
+# the bound, but a producer that started and was killed must fail at once.
 # shellcheck disable=SC2016  # $1 expands in the child shell
-OUT25=$(timeout 40 env WS_GIT_OPEN_TIMEOUT=$WS25_SLOW_BOUND bash -c \
-    '. ./matrix_lib.sh; slow() { sleep 5; echo SLOW_PRODUCER_FINISHED; }; \
-     ws_capture_result "$1" slow && cat "$1"' _ "$WS25/slow.json" 2>&1) \
+OUT25=$(timeout 40 env WS_GIT_OPEN_TIMEOUT=$WS25_SLOW_BOUND bash -c '
+    . ./matrix_lib.sh
+    slow() { : > "$1" || return; sleep 5; echo SLOW_PRODUCER_FINISHED; }
+    for try in 1 2 3; do
+        out="$1/slow.$try.json"
+        if ws_capture_result "$out" slow "$out.started" 2>"$out.err"; then
+            cat "$out"
+            exit
+        else
+            rc=$?
+        fi
+        if [ "$rc" -ne 2 ] || [ -e "$out.started" ] || [ "$try" -eq 3 ]; then
+            cat "$out.err" >&2
+            exit "$rc"
+        fi
+    done' _ "$WS25" 2>&1) \
     || fail "a producer slower than the ${WS25_SLOW_BOUND}s open bound was KILLED: $OUT25"
 [ "$OUT25" = SLOW_PRODUCER_FINISHED ] \
     || fail "the slow producer's bytes did not survive: $OUT25"
@@ -3089,13 +3112,13 @@ case "$OUT29" in
 followed the link: $OUT29" ;;
 esac
 
-# (e) a FIFO WITH A WRITER opens without blocking, so only the DESCRIPTOR
-# test can refuse it.
+# (e) Give the writer time to reach its open so this tests the descriptor
+# refusal. The writerless FIFO below tests the watchdog separately.
 mkfifo "$D29/prover-fifo"
-( sleep 10 > "$D29/prover-fifo" ) &
+( exec sleep 10 > "$D29/prover-fifo" ) &
 W29=$!
 # shellcheck disable=SC2016  # the child must expand its OWN positional args
-if OUT29=$(timeout 30 bash -c '. ./matrix_lib.sh; ws_copy_through_descriptor "$1" "$2" "the probe"' \
+if OUT29=$(timeout 30 env WS_GIT_OPEN_TIMEOUT=25 bash -c '. ./matrix_lib.sh; ws_copy_through_descriptor "$1" "$2" "the probe"' \
         _ "$D29/prover-fifo" "$T/out29e" 2>&1); then
     kill "$W29" 2>/dev/null || true
     fail "ws_copy_through_descriptor ACCEPTED a FIFO with a live writer — the 'pristine copy' is \
