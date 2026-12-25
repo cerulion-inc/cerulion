@@ -515,9 +515,9 @@ mod tests {
     /// without the top-of-loop `Instant` check a perpetually-Ready channel keeps
     /// the loop consuming events past the window — this test's flooder runs 60 s
     /// past the 200 ms deadline, and `collect_endpoints` would only return when
-    /// the flooder stopped (elapsed >= ~60 s, failing the 30 s bound). The
+    /// the flooder stopped (elapsed >= ~60 s, failing the 5 s bound). The
     /// `Instant` check breaks at the deadline regardless of recv readiness.
-    /// The wrong path is 60 s and the bound is 30 s, so a stalled CI VM that
+    /// The wrong path is 60 s and the bound is 5 s, so a stalled CI VM that
     /// pauses the right path for seconds cannot be mistaken for it.
     #[test]
     fn sustained_event_flood_cannot_starve_the_deadline() {
@@ -546,7 +546,7 @@ mod tests {
         });
 
         assert!(
-            elapsed < Duration::from_secs(30),
+            elapsed < Duration::from_secs(5),
             "the deadline must bound the collect regardless of recv readiness \
              (elapsed {elapsed:?}; without the deadline check this runs until the flooder stops at ~60 s)"
         );

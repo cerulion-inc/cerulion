@@ -1046,7 +1046,7 @@ fn cancellation_is_noticed_inside_a_long_sleep_not_only_at_poll_boundaries() {
     let daemon = spawn_fake_daemon("slice", PROTOCOL_VERSION, vec![NOT_CONVERGED_EMPTY]);
     let mut client = connect(&daemon);
     // A 60 s poll interval: 600× the cancel slice. A loop that sleeps it whole
-    // cannot observe the flag until the sleep ends, a minute away from a 30 s
+    // cannot observe the flag until the sleep ends, a minute away from a 5 s
     // bound that a machine pausing for seconds does not reach.
     let long_poll = ConvergenceWait::new(Duration::from_secs(600), Duration::from_secs(60));
     let running = Arc::new(AtomicBool::new(true));
@@ -1068,7 +1068,7 @@ fn cancellation_is_noticed_inside_a_long_sleep_not_only_at_poll_boundaries() {
 
     assert_eq!(out.outcome, WaitOutcome::Cancelled);
     assert!(
-        wall < Duration::from_secs(30),
+        wall < Duration::from_secs(5),
         "the flag flipped 150 ms in, inside a 60 s sleep — an unsliced sleep would not \
          notice until it ended. wall={wall:?}"
     );

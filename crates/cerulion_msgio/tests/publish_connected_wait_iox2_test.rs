@@ -450,9 +450,8 @@ fn no_subscriber_in_the_wait_publishes_anyway_after_the_wait() {
             took >= wait,
             "returned after {took:?}, before the {wait:?} wait"
         );
-        // Only a wait that never ends fails: a paused machine can spend
-        // seconds inside the call.
-        assert!(took < wait + Duration::from_secs(30), "took {took:?}");
+        // A paused machine can spend up to 3 s inside the call.
+        assert!(took < wait + Duration::from_secs(5), "took {took:?}");
         return;
     }
     panic!(

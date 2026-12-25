@@ -1231,7 +1231,7 @@ fn unreachable_wan_robot_demand_fails_loudly_within_bound() {
     // seconds is not a hang, and far under the unbounded wait of a dial that
     // ignores its timeout.
     assert!(
-        elapsed < dial_timeout + Duration::from_secs(20),
+        elapsed < dial_timeout + Duration::from_secs(5),
         "the demand must fail within the bound, took {elapsed:?}"
     );
     assert_eq!(

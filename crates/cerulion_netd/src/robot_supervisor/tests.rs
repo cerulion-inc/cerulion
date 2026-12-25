@@ -243,8 +243,8 @@ fn cancelling_a_running_child_kills_and_reaps_it_without_waiting_for_deadline() 
         "cancellation must occur after actual spawn"
     );
     assert!(result.err().unwrap().contains("cancelled"));
-    // Half the 60 s deadline a cancel that was not honored would wait out.
-    assert!(start.elapsed() < Duration::from_secs(30));
+    // Far under the 60 s deadline a cancel that was not honored would wait out.
+    assert!(start.elapsed() < Duration::from_secs(8));
     assert_process_reaped(&pid_file);
 }
 
@@ -261,7 +261,7 @@ fn a_running_child_past_the_deadline_is_killed_and_reaped() {
     );
     assert!(result.err().unwrap().contains("deadline"));
     // The child sleeps 60 s: one that was not killed at the deadline is far over.
-    assert!(start.elapsed() < Duration::from_secs(30));
+    assert!(start.elapsed() < Duration::from_secs(8));
     assert_process_reaped(&pid_file);
 }
 
@@ -708,7 +708,7 @@ fn stop_returns_once_the_worker_exits_and_at_once_with_none_running() {
     let started = Instant::now();
     sync.stop();
     assert!(
-        started.elapsed() < grace / 2,
+        started.elapsed() < grace / 6,
         "idle stop {:?}",
         started.elapsed()
     );
@@ -718,7 +718,7 @@ fn stop_returns_once_the_worker_exits_and_at_once_with_none_running() {
     let started = Instant::now();
     sync.stop();
     assert!(
-        started.elapsed() < grace / 2,
+        started.elapsed() < grace / 6,
         "stop {:?}",
         started.elapsed()
     );

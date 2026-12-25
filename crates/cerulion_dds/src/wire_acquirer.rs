@@ -1203,7 +1203,7 @@ mod tests {
     /// The FINAL slice is clamped to the remaining budget: with a slice far
     /// larger than the budget, a never-ready waiter still returns at ~budget,
     /// not at ~slice (pre-clamp this would burn the whole 60 s slice, and the
-    /// 30 s bound is well under it and well over a stalled machine).
+    /// 5 s bound is well under it and well over a stalled machine).
     #[test]
     fn poll_wait_budget_clamps_the_final_slice() {
         let started = std::time::Instant::now();
@@ -1219,7 +1219,7 @@ mod tests {
             "full budget consumed"
         );
         assert!(
-            elapsed < Duration::from_secs(30),
+            elapsed < Duration::from_secs(5),
             "the slice must be clamped to the budget — ~100 ms, never the 60 s \
              slice (got {elapsed:?})"
         );

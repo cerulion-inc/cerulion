@@ -217,7 +217,7 @@ fn a_closed_udp_port_falls_back_to_tcp_with_one_loud_line() {
     assert_eq!(outcome.fell_back.len(), 1);
     assert_eq!(outcome.fell_back[0].reason, QuicProbeOutcome::Refused);
     assert!(
-        took < Duration::from_secs(30),
+        took < Duration::from_secs(5),
         "a closed port answers at once; the fold took {took:?}"
     );
 

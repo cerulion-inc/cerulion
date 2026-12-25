@@ -1657,7 +1657,7 @@ mod tests {
         // The limit only stops a stop that waits on `latch_io`, which is held
         // until the test lets it go; a stop that does not returns at once.
         let superseded_res = tokio::time::timeout(
-            Duration::from_secs(30),
+            Duration::from_secs(5),
             tokio::spawn(async move {
                 estop_gen_scope(EstopGeneration { epoch, seq: 1 }, async {
                     host_superseded.estop(&serde_json::Map::new()).await
@@ -1681,7 +1681,7 @@ mod tests {
             .await
         });
 
-        let deadline = tokio::time::Instant::now() + Duration::from_secs(30);
+        let deadline = tokio::time::Instant::now() + Duration::from_secs(5);
         while !host.estopped() {
             assert!(
                 tokio::time::Instant::now() < deadline,
