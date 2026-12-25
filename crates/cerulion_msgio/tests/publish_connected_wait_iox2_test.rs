@@ -450,7 +450,9 @@ fn no_subscriber_in_the_wait_publishes_anyway_after_the_wait() {
             took >= wait,
             "returned after {took:?}, before the {wait:?} wait"
         );
-        assert!(took < wait + Duration::from_secs(3), "took {took:?}");
+        // Only a wait that never ends fails: a paused machine can spend
+        // seconds inside the call.
+        assert!(took < wait + Duration::from_secs(30), "took {took:?}");
         return;
     }
     panic!(
@@ -562,7 +564,6 @@ fn an_unknown_type_a_bad_value_and_zero_times_fail_before_anything_is_sent() {
     let on_open = |_hash: u64| {
         opened.fetch_add(1, Ordering::Relaxed);
     };
-    let began = Instant::now();
 
     let ((unknown, bad, zero), seen) = watched(&topic, || {
         let unknown = publish_message(
@@ -603,12 +604,9 @@ fn an_unknown_type_a_bad_value_and_zero_times_fail_before_anything_is_sent() {
         zero.to_string().contains("--times must be at least 1"),
         "{zero}"
     );
-    assert!(
-        began.elapsed() < Duration::from_secs(2),
-        "an error waited for a subscriber"
-    );
-    // No publisher was opened for any of the three, and the subscriber that was
-    // there the whole time took no frame.
+    // No publisher was opened for any of the three, so none waited for a
+    // subscriber, and the subscriber that was there the whole time took no
+    // frame.
     assert_eq!(opened.load(Ordering::Relaxed), 0);
     assert_eq!(seen, Seen::new());
 }

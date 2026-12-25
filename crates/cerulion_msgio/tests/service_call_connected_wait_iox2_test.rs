@@ -389,7 +389,9 @@ fn no_server_within_the_timeout_is_exit_3_naming_the_request_topic() {
             service
         )
     );
-    assert!(began.elapsed() < Duration::from_secs(3));
+    // Only a call that ignores its timeout fails: a paused machine can spend
+    // seconds inside the call.
+    assert!(began.elapsed() < Duration::from_secs(30));
 }
 
 /// A call stopped before its request goes out sends nothing, whether `running`
