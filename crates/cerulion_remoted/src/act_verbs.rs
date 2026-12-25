@@ -17,10 +17,10 @@
 //! are [`cerulion_msgio`]'s, the same ones `cerulion topic pub`,
 //! `service call` and `topic snapshot` run on a desk.
 //!
-//! `topic-publish` and `service-call` check only the e-stop, not the control
-//! lease: each is refused while the e-stop latch (`cerud::lease::ControlLease`)
-//! is engaged or an engage is counted on the [`EstopLease`], a running
-//! publish or call stops at the next check (every 10 ms) after either, and
+//! `topic-publish` and `service-call` check the e-stop, then the control
+//! lease. For the e-stop, each is refused while the e-stop latch
+//! (`cerud::lease::ControlLease`) is engaged or an engage is counted on the
+//! [`EstopLease`], a running publish or call stops at the next check (every 10 ms) after either, and
 //! each `topic-publish` frame and the `service-call` request are sent only
 //! while the verb holds the lease's lock and reads, under it, the latch clear
 //! and no engage counted. The publishers those sends go through are built
@@ -40,9 +40,9 @@
 //!
 //! Every act verb answers in one order. `topic-publish` and `service-call`
 //! read the e-stop first, so while it holds every call to them is refused
-//! with the e-stop reason. Each verb then checks its arguments (required
-//! keys, numbers and limits, and for those two verbs that the type resolves
-//! on this robot) before it reads anything in shared memory, so such a
+//! with the e-stop reason, and check the control lease next. Each verb then
+//! checks its arguments (required keys, numbers and limits, and for those two
+//! verbs that the type resolves on this robot) before it reads anything in shared memory, so such a
 //! malformed request is a usage error whatever the topic's state. Only then
 //! does it read the topic's network mirror marker and remote access policy
 //! and take the topic's remote lease. The `message` or `request` text itself
@@ -2012,18 +2012,19 @@ mod tests {
         let walker = cerulion_msgio::checked_walker(cerulion_msgio::builtin_schemas()).unwrap();
         let running = AtomicBool::new(true);
 
-        let sub_mgr = Arc::clone(&manager);
-        let sub_topic = topic.clone();
-        let join = std::thread::spawn(move || {
-            std::thread::sleep(Duration::from_millis(80));
-            let _sub = sub_mgr
-                .create_subscriber(&sub_topic)
-                .expect("late subscriber attaches");
-            std::thread::sleep(Duration::from_millis(300));
-        });
-
-        let injectors = SharedInjectorCache::default();
-        let report = publish_on_manager(
+        let injectors = Arc::new(SharedInjectorCache::default());
+        let (published, published_rx) = mpsc::channel();
+        let join = late_subscriber(
+            Arc::clone(&manager),
+            topic.clone(),
+            {
+                let injectors = Arc::clone(&injectors);
+                let topic = topic.clone();
+                move || wait_for_cached_injector(&injectors, &topic)
+            },
+            published_rx,
+        );
+        let result = publish_on_manager(
             &manager,
             &injectors,
             &topic,
@@ -2036,11 +2037,13 @@ mod tests {
             None,
             &running,
             |send| send(),
-        )
-        .expect("publish_on_manager succeeds");
-        join.join().unwrap();
+        );
+        published.send(()).unwrap();
+        let (_, delivered) = join.join().unwrap();
+        let report = result.expect("publish_on_manager succeeds");
         assert_eq!(report.frames, 1);
         assert_eq!(report.subscribers, 1);
+        assert_eq!(delivered.len(), 1, "the late subscriber received the frame");
     }
 
     #[test]
