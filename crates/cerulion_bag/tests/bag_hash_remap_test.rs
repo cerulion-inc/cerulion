@@ -844,6 +844,9 @@ fn a_32_byte_header_kept_hash_channel_counts_a_stray_frame_during_its_upgrade() 
 static ORDERED_LOGS: std::sync::Mutex<Option<Vec<(std::thread::ThreadId, String)>>> =
     std::sync::Mutex::new(None);
 
+/// Serializes tests that install the process-wide ordered log.
+static ORDERED_LOG_TEST: std::sync::Mutex<()> = std::sync::Mutex::new(());
+
 thread_local! {
     static CAPTURED_LOGS: std::cell::RefCell<Option<Vec<String>>> =
         const { std::cell::RefCell::new(None) };
@@ -1444,6 +1447,9 @@ fn kept_probe_reader() -> BagReader {
 /// build started.
 #[test]
 fn a_stream_inside_the_legacy_publish_window_logs_like_a_stream_before_the_walk() {
+    let _ordered_log_test = ORDERED_LOG_TEST
+        .lock()
+        .unwrap_or_else(std::sync::PoisonError::into_inner);
     let topic = "/pose_fixed";
     let want = visible(vec![
         loud_line(topic, STRAY_A, POSE),
@@ -1547,4 +1553,71 @@ fn a_leading_hit_overflow_build_does_not_reset_warnings_in_a_later_stream() {
         }
     }
     assert_eq!(events, visible(want), "overflow build, then a later stream");
+}
+
+/// A message stream that finishes after the legacy build has marked its
+/// checks pending, and before that build re-reads the miss count, saves its
+/// leading hit and records its misses. Those misses make the build replay
+/// its checks in file order. The replay applies the leading hit, which
+/// closes the stream's regime, and then the misses. The saved stream hit
+/// must not be applied again after those misses.
+#[test]
+fn a_stream_finished_before_the_fallback_replay_does_not_recover_after_misses() {
+    let _ordered_log_test = ORDERED_LOG_TEST
+        .lock()
+        .unwrap_or_else(std::sync::PoisonError::into_inner);
+    let r = std::sync::Arc::new(BagReader::from_bytes(bag(&[kept_spec(vec![
+        frame(POSE, 1),
+        frame(STRAY_A, 2),
+        frame(STRAY_A, 3),
+    ])])));
+    r.install_hash_remap(table()).unwrap();
+    let topic = "/pose_fixed";
+    let want = visible(vec![
+        loud_line(topic, STRAY_A, POSE),
+        suppressed_line(topic, STRAY_A, POSE, 1),
+        recovery_line(topic, 1),
+        loud_line(topic, STRAY_A, POSE),
+        suppressed_line(topic, STRAY_A, POSE, 1),
+    ]);
+
+    static INIT: std::sync::Once = std::sync::Once::new();
+    INIT.call_once(|| {
+        let _ = tracing::subscriber::set_global_default(ThreadLocalSink);
+    });
+    tracing::callsite::rebuild_interest_cache();
+
+    let gate = std::sync::Arc::new(cerulion_bag::reader::LegacyPublishGate::default());
+    r.set_legacy_scan_gate_for_test(std::sync::Arc::clone(&gate));
+    let walker = {
+        let r = std::sync::Arc::clone(&r);
+        std::thread::spawn(move || {
+            assert_eq!(walked(&r).len(), 3);
+        })
+    };
+    gate.wait_until_reached();
+    *ORDERED_LOGS
+        .lock()
+        .unwrap_or_else(std::sync::PoisonError::into_inner) = Some(Vec::new());
+    let stream_id = std::thread::current().id();
+    assert_eq!(streamed(&r).len(), 3);
+    let walk_id = walker.thread().id();
+    gate.release();
+    walker.join().expect("the paused first walk finished");
+    let lines = ORDERED_LOGS
+        .lock()
+        .unwrap_or_else(std::sync::PoisonError::into_inner)
+        .take()
+        .unwrap_or_default();
+    let events = hash_check_events(
+        lines
+            .into_iter()
+            .filter(|(id, _)| *id == walk_id || *id == stream_id)
+            .map(|(_, line)| line)
+            .collect(),
+    );
+    assert_eq!(
+        events, want,
+        "stream finished while the build was pending, then the fallback replay"
+    );
 }

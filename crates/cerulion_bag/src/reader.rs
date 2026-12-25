@@ -454,6 +454,11 @@ pub struct BagReader {
     /// concurrent message stream inside that window.
     #[cfg(any(test, feature = "test-helpers"))]
     legacy_publish_gate: Mutex<Option<std::sync::Arc<LegacyPublishGate>>>,
+    /// TEST SEAM: when set, the legacy build waits here after it marks its
+    /// checks pending and before it scans frames, so a test can finish a
+    /// concurrent message stream before the publish decision re-reads misses.
+    #[cfg(any(test, feature = "test-helpers"))]
+    legacy_scan_gate: Mutex<Option<std::sync::Arc<LegacyPublishGate>>>,
     /// The recorded-to-current schema hash table of
     /// [`BagReader::install_hash_remap`], set at most once.
     hash_remap: OnceLock<HashRemap>,
@@ -865,6 +870,8 @@ impl BagReader {
                 legacy_deferred_hits: Mutex::new(std::collections::BTreeSet::new()),
                 #[cfg(any(test, feature = "test-helpers"))]
                 legacy_publish_gate: Mutex::new(None),
+                #[cfg(any(test, feature = "test-helpers"))]
+                legacy_scan_gate: Mutex::new(None),
                 hash_remap: OnceLock::new(),
                 hash_remap_misses: AtomicU64::new(0),
                 hash_remap_latches: Mutex::new(Default::default()),
@@ -893,6 +900,8 @@ impl BagReader {
             legacy_deferred_hits: Mutex::new(std::collections::BTreeSet::new()),
             #[cfg(any(test, feature = "test-helpers"))]
             legacy_publish_gate: Mutex::new(None),
+            #[cfg(any(test, feature = "test-helpers"))]
+            legacy_scan_gate: Mutex::new(None),
             hash_remap: OnceLock::new(),
             hash_remap_misses: AtomicU64::new(0),
             hash_remap_latches: Mutex::new(Default::default()),
@@ -927,6 +936,8 @@ impl BagReader {
             legacy_deferred_hits: Mutex::new(std::collections::BTreeSet::new()),
             #[cfg(any(test, feature = "test-helpers"))]
             legacy_publish_gate: Mutex::new(None),
+            #[cfg(any(test, feature = "test-helpers"))]
+            legacy_scan_gate: Mutex::new(None),
             hash_remap: OnceLock::new(),
             hash_remap_misses: AtomicU64::new(0),
             hash_remap_latches: Mutex::new(Default::default()),
@@ -1162,6 +1173,28 @@ impl BagReader {
             .clone();
         if let Some(gate) = gate {
             gate.note_stream_miss();
+        }
+    }
+
+    /// TEST SEAM (test-helpers feature): pause the next legacy builds of
+    /// this reader after its checks are pending and before it scans frames.
+    #[cfg(any(test, feature = "test-helpers"))]
+    pub fn set_legacy_scan_gate_for_test(&self, gate: std::sync::Arc<LegacyPublishGate>) {
+        *self
+            .legacy_scan_gate
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner) = Some(gate);
+    }
+
+    #[cfg(any(test, feature = "test-helpers"))]
+    fn pause_before_legacy_scan(&self) {
+        let gate = self
+            .legacy_scan_gate
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner)
+            .clone();
+        if let Some(gate) = gate {
+            gate.pause();
         }
     }
 
@@ -1426,6 +1459,8 @@ impl BagReader {
         self.legacy_checks_pending.store(true, Ordering::Release);
         let _pending = LegacyChecksPending { reader: self };
         let prior_misses = self.hash_remap_misses.load(Ordering::Acquire) > 0;
+        #[cfg(any(test, feature = "test-helpers"))]
+        self.pause_before_legacy_scan();
         let mut notes = LegacyBuildNotes::new(prior_misses, &built, &topic_by_id);
         if !built.channels.is_empty() {
             let grow = WireHeader::SIZE - V1_HEADER_SIZE;
@@ -1560,12 +1595,21 @@ impl BagReader {
         if notes.is_overflowed() || stale_prior_misses {
             drop(latches);
             self.publish_legacy_build_checks(&built)?;
-            self.legacy_checks_pending.store(false, Ordering::Release);
-            let mut latches = self
+            // Hold the latch lock across clearing pending and dropping saved
+            // hits, so a stream miss cannot apply a saved hit in between.
+            // The replay already applied every frame in file order, leading
+            // hits included. A stream hit saved while this build was pending
+            // is that same earlier hit, so applying it now would log recovery
+            // after the misses that followed it.
+            let _latches = self
                 .hash_remap_latches
                 .lock()
                 .unwrap_or_else(std::sync::PoisonError::into_inner);
-            self.apply_deferred_hits_locked(&mut latches);
+            self.legacy_checks_pending.store(false, Ordering::Release);
+            self.legacy_deferred_hits
+                .lock()
+                .unwrap_or_else(std::sync::PoisonError::into_inner)
+                .clear();
         } else {
             for note in notes.entries {
                 match note {
