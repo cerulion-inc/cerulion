@@ -185,6 +185,15 @@ def leg_passed(leg, records):
     return all(steps[name] == [("completed", result)] for name, result in leg.steps.items())
 
 
+def may_hold_proof(run):
+    """The queue merges once the required contexts pass, while other jobs of
+    the same run can still be working. Each job is proven on its own, so an
+    unfinished run counts and a run that ended any way but green does not."""
+    if run["status"] == "completed":
+        return run["conclusion"] == "success"
+    return run["conclusion"] is None
+
+
 def is_main_push(env):
     return env.get("GITHUB_EVENT_NAME") == "push" and env.get("GITHUB_REF") == MAIN
 
@@ -205,7 +214,7 @@ def find_reuse(env, plan, api):
             run["event"] == "merge_group" and run["head_sha"] == head
             and run["head_branch"].startswith(QUEUE_BRANCH) and run["path"] == str(WORKFLOW)
             and run["head_repository"]["full_name"] == repo
-            and run["status"] == "completed" and run["conclusion"] == "success"
+            and may_hold_proof(run)
         ):
             continue
         run_id, attempt = run["id"], run["run_attempt"]
