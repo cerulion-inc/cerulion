@@ -103,6 +103,9 @@ test-helpers = []
 # One of them busy-spins the daemon's frame-drain thread for a caller-supplied
 # span, which must not be reachable from a crate that merely links this lib.
 cerulion_vizd = { path = ".", features = ["test-helpers"] }
+# The viz worker's park seam (`VizControl::park_worker_for_test`), so a test can
+# fill the worker queue deterministically.
+cerulion_viz = { path = "../../lib/cerulion_viz", features = ["test-helpers"] }
 # A log-level pin for the incumbent-fallback warn on the remote-attach
 # path (`seed_and_resolve_schema`). `no-env-filter` so the capture sees this
 # crate's own target. Already resolved at 0.2.6 in the workspace lockfile

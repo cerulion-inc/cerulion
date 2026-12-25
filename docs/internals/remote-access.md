@@ -87,9 +87,15 @@ the same entry instead of running the daemon.
   participant that returns an error, panics or is cancelled never stops a later
   one; `serve_planes` returns `RemotedError::Shutdown` naming each. `serve_core`
   then ends the rcpd e-stop delivery in flight (at most 5 s) and stops the
-  epoch poller, failed stage or not, and logs that it did; the entry closes the
-  endpoint (about 3 s with default parameters, longer on a high round-trip
-  path), and the runtime teardown waits for the work left on the blocking pool,
+  epoch poller, failed stage or not, and logs that it did; the entry stops its
+  outbound control, which cancels the outbound demands still in flight, and
+  closes the endpoint, driving the close on its own task for at most 3 s
+  (its first poll sends the close to every peer; a peer that died without
+  closing never acknowledges it, and the entry then logs a warning, hands the
+  same close to a task of its own and returns; a runtime that ends that task
+  first, as the daemon's does at exit, logs a second warning that the close
+  did not finish), and the runtime
+  teardown waits for the work left on the blocking pool,
   such as a running ops verb. The exit status is 0, also when the stop started
   because the accept loop stopped on its own, or 3 with one error line per
   participant (`participant`, `kind`) that failed, panicked or was cancelled;
@@ -103,8 +109,9 @@ the same entry instead of running the daemon.
   already counts as that second one. The default was chosen as a sum of
   nominal shares: 18 s reserved for the participants the host registers, 5 s for
   the wait for the task of an rcpd delivery that the stop has already ended,
-  which gives the delivery no more time, about 3 s for the endpoint close and
-  4 s of scheduling. The shares bound no real work: a
+  which gives the delivery no more time, at most 3 s for the endpoint close and
+  4 s of scheduling. The rcpd delivery wait and the endpoint close are held to
+  their shares. The other shares bound no real work: a
   participant may keep awaiting work past its share, and that work stays
   pending until the process exits; a participant that needs more than its share
   needs the deadline raised with it. The deadline is a separate failure policy:
@@ -116,7 +123,8 @@ the same entry instead of running the daemon.
   and logs nothing. Under `cerulion-netd`'s robot supervisor, a netd stop sends
   SIGTERM and waits `CERULION_REMOTED_HARD_EXIT_MS` plus 500 ms before SIGKILL,
   so the graceful stop runs within its own deadline. Pinned by `daemon_stop_signal_test.rs`,
-  `shutdown_stage_test.rs` and the stage tests in `shutdown.rs`.
+  `shutdown_stage_test.rs`, the stage tests in `shutdown.rs`, and, for the outbound
+  cancel and the bounded endpoint close, `remote_plane_library_test.rs`.
 
 - **Logging** (`log_writer.rs`, `main.rs`). The binary's fmt subscriber writes
   through a `LogWriter`: fmt formats each event on the thread that logs it,
@@ -531,7 +539,8 @@ binds each session to its pairing key over an authenticated transport and
 authorizes each peer and each demanded topic, with revocation. Its wire protocol
 carries the observe direction only (robot to desk topic data). The teleop
 command direction is classified (`teleop` needs `CAP_TELEOP`) but has no
-handler, so no verb takes the control lease or runs under the deadman. The
+handler. The ops protocol's `acquire-lease`, `renew-lease`, `release-lease`
+and `lease-status` verbs take and report the control lease. The
 ops protocol still runs the verbs the robot registers (for example `restart` and
 `engage-estop`), the act verbs among them (§5.1): with `CAP_TELEOP` and
 role ≥ OPERATOR a desk publishes a message on a robot topic (`topic-publish`) or
@@ -605,9 +614,14 @@ preempting an active operator lease additionally requires role `OWNER`.
   TLS-authenticated device key, not the QUIC connection id; e-stop is robot
   state persisting across reconnects until cleared, and a different paired key
   cannot take the floor from the first engager (`crates/cerud/tests/lease_test.rs`
-  pure; `estop_starvation_test.rs` e2e). The deadman window is
-  `LEASE_DEADMAN_WINDOW_MS_ROBOT_CONFIRM` (500 ms); it requires validation
-  against the deployed robot's own stopping behavior before it can be relied on.
+  pure; `estop_starvation_test.rs` e2e). `acquire-lease` sets the lease TTL
+  with `ttl_ms` (30 s by default, 100 ms to 5 minutes). The deadman window
+  `LEASE_DEADMAN_WINDOW_MS_ROBOT_CONFIRM` (500 ms) is the lease state's default
+  window, used as the TTL only when a lease is granted with none. A lease that
+  is not renewed within its TTL lapses. The lapse is noticed only when a later
+  request calls `poll_deadman`, whose result every non-test caller discards, and
+  it frees the lease without sending any stop to the robot. Only an explicit
+  e-stop makes `cerulion-rcpd` publish an `estop` frame.
   See `docs/remote_plane.md`; the doc's figure is pinned against the constant by
   `crates/cerud/tests/constants_test.rs`.
 - **Receipts**: every ops request is authorized, dispatched and receipted into
@@ -1316,7 +1330,7 @@ platforms: most in the crate-tests job; `cerulion_connectd` and
 | `crates/cerulion_remoted/tests/daemon_stop_signal_test.rs` | The real binary: SIGTERM and Ctrl-C stop it gracefully with exit 0 and the teardown line; a test-seam stage participant that never finishes is ended by `CERULION_REMOTED_HARD_EXIT_MS` with status 4, also when the endpoint's own close (a test seam) started the stop with no signal; a second signal during the stop exits 4 long before the deadline; after the endpoint's own close, the first stop signal exits 4 as a second one does; a participant that fails exits 3 after the teardown ran; the stage runs before the rcpd e-stop sender is stopped; with stderr full the deadline still exits 4, a graceful stop exits 0, and a graceful stop waits for its queued lines until the pipe drains |
 | `crates/cerulion_remoted/tests/estop_full_stderr_test.rs` | The real binary with its stderr pipe full and a log queue of one line (test seam): an rcp `estop` and an ops `engage-estop` each reach a stand-in rcpd within 5 s, with the desk's caller; `status` counts two or more dropped lines while the pipe is full; once it drains, the warn drop line and the info caught-up line are written, and every line `status` then counts is named by them or by a later drop or caught-up line |
 | `crates/cerulion_remoted/tests/shutdown_stage_test.rs` | `serve_planes` drops its shutdown future before the stage, on a stop request (endpoint open during the stage) and when the endpoint closes on its own (endpoint closed), and before the line that says the loop stopped; `run` under the kill switch drops it before its warn line; the drop before the endpoint-closed stop line and before the kill-switch warn is pinned against a log writer that blocks |
-| `crates/cerulion_remoted/tests/remote_plane_library_test.rs` | The library entry: temp state root, in-memory keys, catalog through the injected control socket or an in-process schema source, a fresh state root refused before any write, daemon-only verbs refused, key provider error arms |
+| `crates/cerulion_remoted/tests/remote_plane_library_test.rs` | The library entry: temp state root, in-memory keys, catalog through the injected control socket or an in-process schema source, a fresh state root refused before any write, daemon-only verbs refused, key provider error arms; the daemon stops within 6 s while an outbound demand waits on a peer that died without closing, an e-stop answered before that stop stays receipted and latched, an e-stop reply still in flight when that stop cancels the demand reaches the desk on the connection that stayed open through it, and a daemon that drops its runtime as soon as the serve returns still ends a served connection with its CONNECTION_CLOSE, also when peers that stop answering hold its close past the 3 s allowance |
 | `crates/cerulion_connectd/tests/act_network_switch_test.rs` | The real `cerulion-connectd act` under `CERULION_NETWORK=off` or `--network off` exits 1 with the refusal and sends no datagram to the robot's address; with no switch the same call dials it |
 | `crates/cerulion_connectd/tests/rcp_network_switch_test.rs` | The real `cerulion-connectd rcp` under `CERULION_NETWORK=off` or `--network off` exits 1 with the refusal and sends no datagram to the robot's address; with no switch the same command dials it |
 | `crates/cerulion_connectd/tests/protocol_parity_test.rs` | Desk protocol mirror == robot serve types, byte-for-byte |

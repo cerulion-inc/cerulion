@@ -100,7 +100,8 @@ Period park (aarch64 Linux, clippy)|Period park (aarch64 Linux)
 Period park (aarch64 Linux, park off)|Period park (aarch64 Linux)
 Period park (aarch64 Linux, park on)|Period park (aarch64 Linux)
 Period park (x86_64 Linux, clippy)|Period park (x86_64 Linux)
-Period park (x86_64 Linux, tests)|Period park (x86_64 Linux)
+Period park (x86_64 Linux, tests 0/2)|Period park (x86_64 Linux)
+Period park (x86_64 Linux, tests 1/2)|Period park (x86_64 Linux)
 Test (Linux) core 0 of 8|Test (Linux) shard 0
 Test (Linux) core 1 of 8|Test (Linux) shard 1
 Test (Linux) core 2 of 8|Test (Linux) shard 2
