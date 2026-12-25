@@ -1498,16 +1498,19 @@ fn change_watcher_wakes_on_remote_transitions_and_ignores_steady_state_and_self(
     }
     rx.recv_timeout(Duration::from_secs(2))
         .expect("burst must wake watcher at least once");
-    std::thread::sleep(Duration::from_millis(50));
-    while rx.try_recv().is_ok() {}
+    // A busy machine can run the watcher thread late, so wait until no wake comes
+    // for a quiet window. A storm does not go quiet, or passes the count below.
+    let settle_by = Instant::now() + SETTLE_WINDOW;
+    while rx.recv_timeout(Duration::from_millis(150)).is_ok() {
+        assert!(
+            Instant::now() < settle_by,
+            "the watcher still wakes {SETTLE_WINDOW:?} after the burst"
+        );
+    }
     let wakes_after_burst = watcher.wakes() - wakes_before_burst;
     assert!(
         (1..=40).contains(&wakes_after_burst),
         "burst wakes must be bounded (got {wakes_after_burst})"
-    );
-    assert!(
-        rx.recv_timeout(Duration::from_millis(150)).is_err(),
-        "no lingering wakes after burst settles"
     );
 
     // Dropping a writer with live pairs wakes the watcher.
