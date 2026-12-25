@@ -1278,3 +1278,131 @@ def test_writer_with_block_finalizes_without_warning_and_raises_finalize_errors(
         if use_chmod:
             ro_dir.chmod(0o755)
 
+
+def test_writer_drop_write_failure_during_flush_or_finalize_keeps_recoverable_temp_file(
+    tmp_path,
+):
+    import resource
+    import signal
+
+    if not hasattr(resource, "RLIMIT_FSIZE"):
+        pytest.skip("RLIMIT_FSIZE is unavailable on this platform")
+
+    ow_dir = tmp_path / "fsize"
+    ow_dir.mkdir()
+    target = ow_dir / "target.mcap"
+    gc.collect()
+    fds_before = _open_fd_count()
+
+    writer = cerulion.create_bag(target, [("/t", "pkg/T", HASH_A, 0)], overwrite=True)
+    for seq in range(10):
+        writer.write_message("/t", small_frame(seq, 600 + seq))
+    writer.flush()
+    staged_files = [p for p in ow_dir.iterdir() if ".cerulion-tmp-" in p.name]
+    assert len(staged_files) == 1
+    temp_path = staged_files[0]
+    flushed_size = temp_path.stat().st_size
+
+    # Buffer more messages so drop must write beyond the file-size limit during flush/finalize.
+    for seq in range(10, 20):
+        writer.write_message("/t", small_frame(seq, 600 + seq))
+
+    soft, hard = resource.getrlimit(resource.RLIMIT_FSIZE)
+    prev_sig = signal.signal(signal.SIGXFSZ, signal.SIG_IGN)
+    try:
+        resource.setrlimit(resource.RLIMIT_FSIZE, (flushed_size, hard))
+        with warnings.catch_warnings(record=True) as caught:
+            warnings.simplefilter("always")
+            del writer
+            gc.collect()
+    finally:
+        resource.setrlimit(resource.RLIMIT_FSIZE, (soft, hard))
+        signal.signal(signal.SIGXFSZ, prev_sig)
+
+    assert _open_fd_count() == fds_before
+    runtime_warnings = [w for w in caught if issubclass(w.category, RuntimeWarning)]
+    assert len(runtime_warnings) == 1
+    msg = str(runtime_warnings[0].message)
+    assert msg.startswith(
+        f"cerulion: bag writer for {temp_path} was dropped without finalize and finalizing failed ("
+    )
+    assert msg.endswith(
+        "); the bag may be incomplete. Open it with allow_unfinalized=True to recover."
+    )
+    assert temp_path.is_file()
+    assert not target.exists()
+    with pytest.raises(cerulion.BagError):
+        cerulion.open_bag(temp_path)
+    with cerulion.open_bag(temp_path, allow_unfinalized=True) as bag:
+        assert bag.completeness != "finalized"
+        assert [r.sequence for _, r in bag.messages()] == list(range(10))
+
+
+def test_writer_drop_with_warnings_as_errors_falls_back_to_stderr(tmp_path):
+    ok_path = tmp_path / "werror-ok.mcap"
+    fail_dir = tmp_path / "werror-fail"
+    fail_dir.mkdir()
+    fail_target = fail_dir / "target.mcap"
+
+    script = f"""
+import gc, os, pathlib, struct, cerulion
+HASH_A = {HASH_A}
+payload = b"hello123"
+def frame(seq, ts):
+    return struct.pack("<QIIIIQQ", HASH_A, cerulion.WIRE_HEADER_SIZE + len(payload), 0, 0, seq, ts, 0) + payload
+
+ok_path = pathlib.Path({str(ok_path)!r})
+w = cerulion.create_bag(ok_path, [("/t", "pkg/T", HASH_A, 0)])
+for seq in range(20):
+    w.write_message("/t", frame(seq, 700 + seq))
+del w
+gc.collect()
+
+fail_dir = pathlib.Path({str(fail_dir)!r})
+fail_target = pathlib.Path({str(fail_target)!r})
+w2 = cerulion.create_bag(fail_target, [("/t", "pkg/T", HASH_A, 0)], overwrite=True)
+for seq in range(20):
+    w2.write_message("/t", frame(seq, 800 + seq))
+use_chmod = os.geteuid() != 0
+if use_chmod:
+    fail_dir.chmod(0o555)
+else:
+    fail_target.mkdir()
+try:
+    del w2
+    gc.collect()
+finally:
+    if use_chmod:
+        fail_dir.chmod(0o755)
+"""
+    res = subprocess.run(
+        [sys.executable, "-W", "error", "-c", script],
+        capture_output=True,
+        text=True,
+        check=False,
+    )
+    assert res.returncode == 0, res.stderr
+    expected_ok = (
+        f'cerulion: bag writer for {ok_path} was not finalized; finalized it on drop. '
+        f'Use "with" or call finalize().'
+    )
+    assert expected_ok in res.stderr
+
+    staged_files = [p for p in fail_dir.iterdir() if ".cerulion-tmp-" in p.name]
+    assert len(staged_files) == 1
+    temp_path = staged_files[0]
+    assert (
+        f"cerulion: bag writer for {temp_path} was dropped without finalize and finalizing failed ("
+        in res.stderr
+    )
+    assert (
+        "); the bag may be incomplete. Open it with allow_unfinalized=True to recover."
+        in res.stderr
+    )
+
+    with cerulion.open_bag(ok_path) as bag:
+        assert bag.completeness == "finalized"
+        assert [r.sequence for _, r in bag.messages()] == list(range(20))
+    with cerulion.open_bag(temp_path, allow_unfinalized=True) as bag:
+        assert [r.sequence for _, r in bag.messages()] == list(range(20))
+

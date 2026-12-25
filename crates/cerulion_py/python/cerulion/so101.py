@@ -1283,10 +1283,14 @@ class NativeTopicAdapter:
             return
         register_fn = getattr(self._bag_writer, "register_topic", None)
         if callable(register_fn):
-            if self._schema is not None:
-                register_fn(topic, self._schema)
-            else:
-                register_fn(topic, "sensor_msgs/JointState", self._schema_hash)
+            try:
+                if self._schema is not None:
+                    register_fn(topic, self._schema)
+                else:
+                    register_fn(topic, "sensor_msgs/JointState", self._schema_hash)
+            except Exception as exc:
+                if type(exc).__name__ != "BagError" or "duplicate topic" not in str(exc).lower():
+                    raise
         self._registered_bag_topics.add(topic)
 
     def _ensure_bound(self) -> None:

@@ -1210,6 +1210,26 @@ def test_background_accepts_native_bag_writer_created_on_main_thread(tmp_path: P
     assert counts.get(DEFAULT_JOINT_STATES_TOPIC, 0) >= 1
 
 
+def test_background_accepts_native_bag_writer_with_preregistered_bridge_topic(
+    tmp_path: Path,
+) -> None:
+    """A pre-created native BagWriter with the bridge topic already registered records cleanly."""
+    path = tmp_path / "preregistered.mcap"
+    writer = cerulion.create_bag(
+        path, [(DEFAULT_JOINT_STATES_TOPIC, "sensor_msgs/JointState", SO101_JSON_SCHEMA_HASH, 0)]
+    )
+    adapter = NativeTopicAdapter(_FakeSession(), bag_writer=writer)
+    with So101Bridge(MockSo101Bus(), adapter, rate_hz=100.0) as bridge:
+        bridge.start_background()
+        threading.Event().wait(0.3)
+        bridge.stop_background()
+        assert bridge.background_error is None
+    writer.finalize()
+    with cerulion.open_bag(path) as bag:
+        counts = {topic.name: topic.count for topic in bag.topics()}
+    assert counts.get(DEFAULT_JOINT_STATES_TOPIC, 0) >= 1
+
+
 def test_native_topic_adapter_uses_real_cerulion_message_schema_attributes(
     monkeypatch: pytest.MonkeyPatch,
 ) -> None:

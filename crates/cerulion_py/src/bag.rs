@@ -7,7 +7,7 @@ use cerulion_bag::{
     CompressionErrorKind, FileSink, TopicSchema, WalkPosition, RESERVED_PREFIX,
 };
 use cerulion_core::WireHeader;
-use pyo3::exceptions::{PyResourceWarning, PyRuntimeWarning, PyValueError, PyWarning};
+use pyo3::exceptions::{PyResourceWarning, PyRuntimeWarning, PyValueError};
 use pyo3::prelude::*;
 use pyo3::types::{PyBytes, PyString};
 use std::cell::RefCell;
@@ -608,15 +608,12 @@ fn emit_drop_warning(is_failure: bool, text: &str) {
         } else {
             PyErr::warn(py, &py.get_type::<PyResourceWarning>(), &c_text, 1)
         };
-        match result {
-            Ok(()) => true,
-            Err(err) => err.is_instance_of::<PyWarning>(py),
-        }
+        result.is_ok()
     })
     .unwrap_or(false);
     if !warned {
         #[allow(clippy::print_stderr)]
-        // Required fallback when Python warnings are unavailable at shutdown.
+        // Required fallback when Python warnings fail (for example -W error) or are unavailable at shutdown.
         {
             eprintln!("{text}");
         }
