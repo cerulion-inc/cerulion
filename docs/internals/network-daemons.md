@@ -165,6 +165,10 @@ remove them before committing.
   `serving_ready` to restore retained WAN pins once the owned socket admits work,
   and `end_serving` after child and fetch reap, also on transfer or spawn failure.
   Controllers preserve holders and schema pins or notify holders of failed restores.
+  Before restoring any reader, local Sync starts with a 1 s allowance. A
+  timed-out attempt doubles the next allowance within the same 5 s budget;
+  fast refusals keep the current allowance. Sync owns no readers, so it can
+  reconnect. Reader admission uses the remaining budget.
   `serving_ready` waits up to 250 ms for a controller state another operation holds,
   then cancels every live WAN pin, names the first in its error, and leaves each
   holder's loss to registry retirement. `AccountWanController` counts the
@@ -477,7 +481,7 @@ rung itself.
 | `crates/cerulion_netd/tests/discovery_fold_test.rs` | The boot-time peer-cache fold: real cache document, real TTL reader, real TCP pre-filter, the exact `NetworkConfig` mutation main performs | no | none |
 | `crates/cerulion_netd/tests/mdns_suppression_confinement_test.rs` | Source walk: suppressed-advertiser test constructors are referenced by no shipped code path | no | none |
 | `crates/cerulion_netd/tests/networking_doc_banner_test.rs` | The `docs/networking.md` banner example is the exact line `Hello::new()` writes (protocol and wire header versions, field order) | no | none |
-| `crates/cerulion_netd/tests/wan_plane_iroh_test.rs` | The iroh WAN plane over loopback iroh: byte-identical re-inject, release frees the slot, pairing gate, reader-death teardown, dual-plane routing (compiles by default; absent under `--no-default-features`) | no | none |
+| `crates/cerulion_netd/tests/wan_plane_iroh_test.rs` | The iroh WAN plane over loopback iroh: byte-identical re-inject, release frees the slot, pairing gate, reader-death teardown, dual-plane routing, a release waiting on a robot that died without closing ends within 5 s of the outbound server drop (compiles by default; absent under `--no-default-features`) | no | none |
 | `cerulion_dds` inline unit tests (`wire.rs`, `discovery.rs`, `wire_acquirer.rs`) | The pure wire decision engine, discovery mapping, feature/GID pins, skew-warn emit sites, all DDS-free oracles | no | none |
 | `crates/cerulion_dds/tests/live_discovery_box_test.rs` | Live SPDP/SEDP + spinner against a real CycloneDDS peer; precondition-panics with the bring-up recipe | `#[ignore]`, hardware only | `DDS_IFACE` env + a DDS talker |
 | `cerulion_discovery` inline unit tests | Ladder planning (`plan_connect_set`), locator validation/dedupe, cache-reader TTL, LOUD corrupt-cache warns (level-matched) | no | none |

@@ -111,10 +111,12 @@ const WARMUP_ITERS: usize = 50;
 /// by the window-health change (this test keeps the single-pass per-size sweep; (c) interleaving
 /// is applied only to the sibling `flat_latency_test` — see the module header).
 const MEASURE_ITERS: usize = 200;
-/// (b) Max window-health RE-MEASUREMENTS per elevated size. A transient
-/// VM stall almost always clears within a fresh window; 2 bounded retries give
-/// every would-fail size a second (and third) chance without unbounded looping.
-const MAX_RETRIES: usize = 2;
+/// (b) Max window-health RE-MEASUREMENTS per elevated size. On a shared macOS
+/// runner the typical round trip can take twice the uncontended floor, and a
+/// window of 200 can miss that floor: 7 of the 10 windows of one failed run did.
+/// A fresh window cannot hide a copy, because every round trip pays for it, so a
+/// larger budget only adds chances to see the floor. A healthy sweep uses none.
+const MAX_RETRIES: usize = 20;
 
 /// TIGHT flatness ceiling for the full cross-thread round-trip path.
 ///
