@@ -2031,11 +2031,17 @@ mod tests {
             Duration::from_secs(600),
             Duration::from_millis(10),
             || {
-                attempts.fetch_add(1, Ordering::SeqCst);
-                HarvestAttempt::ok(Vec::<u8>::new(), Some(false))
+                // A retry would find something, so a settled plane that retried
+                // fails the asserts below now and not after its 600 s budget.
+                let n = attempts.fetch_add(1, Ordering::SeqCst);
+                let found = if n == 0 { Vec::new() } else { vec![9u8] };
+                HarvestAttempt::ok(found, Some(false))
             },
         );
-        assert!(out.is_empty());
+        assert!(
+            out.is_empty(),
+            "a settled plane must not retry an empty answer"
+        );
         assert_eq!(
             state,
             DiscoveryState::Settled,

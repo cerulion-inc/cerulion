@@ -1195,7 +1195,7 @@ async fn a_quiet_revoked_session_is_closed_by_the_periodic_check() {
     let limit = Duration::from_secs(30);
     let next = tokio::time::timeout(limit, read_frame(&mut s.recv, 1 << 20))
         .await
-        .expect("the robot closed the session within the check interval");
+        .expect("the robot closed the session at a periodic check");
     assert!(next.is_err(), "{next:?}");
 }
 

@@ -9,7 +9,6 @@ mod eye_common;
 
 use std::path::Path;
 use std::sync::{mpsc, Arc};
-
 use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
 
 use base64::Engine as _;
