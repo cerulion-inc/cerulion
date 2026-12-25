@@ -1,10 +1,9 @@
 # Dash ledger for tools/scripts/check_public_surface.sh (class shipped-text).
-# `<count> <path>`: the typographic dashes (U+2013, U+2014) each shipped file
-# carries in its scanned surface today. The gate fails a file whose count is
-# ABOVE its line (a new dash) or BELOW it (a stale line pre-authorises the next
-# dash): after removing dashes from a file, lower its line or delete it. Lines
-# only ever go down. `check_public_surface.sh --regenerate-dash-ledger`
-# rewrites this file from the tree, for the maintainer-ruled scrub of a crate.
+# `<count> <path>`: the ceiling for typographic dashes (U+2013, U+2014)
+# in each shipped file. Missing rows allow none. Removing dashes or deleting
+# a file does not require a ledger edit. Never raise a ceiling.
+# `check_public_surface.sh --regenerate-dash-ledger` rewrites the ceilings
+# from the tree for a dedicated cleanup.
 1 benches/latency/METHODOLOGY.md
 1 benches/latency/native/src/bin/raw_iceoryx2_round_trip.rs
 9 benches/latency/native/src/bin/zenoh_shm_round_trip.rs
@@ -164,7 +163,7 @@
 2 crates/cerulion_core/src/transport/notify_delivery_latch.rs
 5 crates/cerulion_core/src/transport/output_proxy.rs
 13 crates/cerulion_core/src/transport/publisher.rs
-20 crates/cerulion_core/src/transport/reg_channel.rs
+17 crates/cerulion_core/src/transport/reg_channel.rs
 3 crates/cerulion_core/src/transport/run_artifacts.rs
 25 crates/cerulion_core/src/transport/run_registry.rs
 4 crates/cerulion_core/src/transport/service.rs
