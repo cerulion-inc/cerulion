@@ -20,7 +20,7 @@ use crate::error::{CliError, CliResult};
 use crate::{account_cmd, account_identity, auth, login_cmd, owner_certificate, robot_cmd};
 
 const BUNDLE_FILE: &str = "robot-registration.json";
-const MAX_BUNDLE_BYTES: usize = 256 * 1024;
+const MAX_BUNDLE_BYTES: usize = login_cmd::MAX_ROBOT_REGISTRATION_BYTES;
 
 /// Public identity facts and the private handoff location; never contains a key seed.
 #[derive(Serialize, Deserialize, PartialEq, Eq, Debug)]

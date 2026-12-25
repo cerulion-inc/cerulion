@@ -428,6 +428,37 @@ async fn pair_command_fails_when_desk_key_rotates_while_waiting_for_code() {
 
 #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
 async fn run_pair_with_confirm_refuses_success_when_desk_key_changes_during_ceremony() {
+    const CHILD_ENV: &str = "CERULION_TEST_PAIR_CONFIRM_CHILD";
+    if std::env::var_os(CHILD_ENV).is_none() {
+        let exe = std::env::current_exe().expect("resolve current test binary");
+        let output = std::process::Command::new(exe)
+            .args([
+                "--exact",
+                "run_pair_with_confirm_refuses_success_when_desk_key_changes_during_ceremony",
+                "--nocapture",
+                "--test-threads=1",
+            ])
+            .env(CHILD_ENV, "1")
+            .output()
+            .expect("spawn child test process");
+        let stdout = String::from_utf8_lossy(&output.stdout);
+        let stderr = String::from_utf8_lossy(&output.stderr);
+        assert!(
+            output.status.success(),
+            "child test failed (exit {:?}); stdout:\n{stdout}\nstderr:\n{stderr}",
+            output.status.code()
+        );
+        assert!(
+            stdout.contains("pairing:"),
+            "child must emit the initial pairing: line on stdout; stdout:\n{stdout}"
+        );
+        assert!(
+            !stdout.contains("paired:"),
+            "run_pair_with_confirm must not emit paired: when confirmation fails; stdout:\n{stdout}"
+        );
+        return;
+    }
+
     let dir = tempfile::tempdir().unwrap();
     let key_dir = tempfile::tempdir().unwrap();
     let key_path = key_dir.path().join("custom.key");

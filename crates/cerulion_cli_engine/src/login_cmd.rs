@@ -621,25 +621,66 @@ pub fn run_login_carrying(
     let written = auth::with_store_lock(&auth_path, || {
         // Verify that the machine key on disk still matches the seed we
         // registered before clearing certs or writing auth.json. If a
-        // concurrent login replaced it, refuse to publish stale bindings.
+        // concurrent login replaced it or left a partial prepared rotation on
+        // disk, refuse to publish stale bindings.
         if let Some(expected_seed) = registered_seed {
-            let current_seed = auth::identity_layout()
-                .ok_or_else(|| std::io::Error::other("no home directory to verify machine key"))
-                .and_then(|layout| {
-                    layout
-                        .load_machine_key()
-                        .map_err(|e| std::io::Error::other(e.to_string()))
-                });
-            let matches = matches!(
-                &current_seed,
-                Ok(Some(key)) if seeds_eq(key.seed(), &expected_seed)
-            );
-            if !matches {
-                let detail = match current_seed {
-                    Ok(Some(_)) => "the machine key on disk changed concurrently".to_string(),
-                    Ok(None) => "the machine key on disk is missing".to_string(),
-                    Err(e) => format!("could not read the machine key on disk: {e}"),
-                };
+            let verify_res: Result<(), String> = (|| {
+                let layout = auth::identity_layout()
+                    .ok_or_else(|| "no home directory to verify machine key".to_string())?;
+                if has_pending_rotation_files(&layout) {
+                    let phase_text = read_bounded_regular_string_if_present(
+                        &rotation_state_path(&layout),
+                        MAX_ROTATION_STATE_BYTES,
+                        "reading machine key rotation state",
+                    )
+                    .map_err(|e| format!("could not read machine key rotation state: {e}"))?;
+                    match phase_text.as_deref().map(str::trim) {
+                        Some("replaced") | Some("registered") => {}
+                        None | Some("prepared") => {
+                            return Err(
+                                "a peer machine key rotation left a partial prepared state on disk"
+                                    .to_string(),
+                            );
+                        }
+                        Some(other) => {
+                            return Err(format!(
+                                "unrecognized machine key rotation phase '{other}'"
+                            ));
+                        }
+                    }
+                    if let Some(PendingLoginRotation::Rotated(ref rotation)) = pending_rotation {
+                        rotation
+                            .verify_pending_ownership()
+                            .map_err(|e| e.to_string())?;
+                    }
+                }
+                let current_seed = layout
+                    .load_machine_key()
+                    .map_err(|e| format!("could not read the machine key on disk: {e}"))?;
+                match current_seed {
+                    Some(key) if seeds_eq(key.seed(), &expected_seed) => {}
+                    Some(_) => {
+                        return Err("the machine key on disk changed concurrently".to_string());
+                    }
+                    None => {
+                        return Err("the machine key on disk is missing".to_string());
+                    }
+                }
+                for path in [layout.device_key_path(), layout.legacy_desk_key_path()] {
+                    if let Some(key) = read_key_file_if_present(&path)
+                        .map_err(|e| format!("could not read the machine key on disk: {e}"))?
+                    {
+                        if !seeds_eq(key.seed(), &expected_seed) {
+                            return Err(format!(
+                                "machine key file {} disagrees with the registered key",
+                                path.display()
+                            ));
+                        }
+                    }
+                }
+                Ok(())
+            })();
+            if let Err(detail) = verify_res {
                 key_changed_failure = Some(format!(
                     "verifying machine key before publishing login state: {detail}; \
                      refusing to publish auth.json or device certificates"
@@ -1895,7 +1936,7 @@ fn rotation_publishing_path(layout: &cerulion_pairing::identity::IdentityLayout)
 }
 
 const MAX_ROTATION_STATE_BYTES: usize = 64;
-const MAX_ROBOT_REGISTRATION_BYTES: usize = 64 * 1024;
+pub(crate) const MAX_ROBOT_REGISTRATION_BYTES: usize = 256 * 1024;
 
 /// Read a regular file nonblocking (on Unix, `O_NONBLOCK | O_NOFOLLOW`) with a
 /// hard size bound so a substituted FIFO, symlink, or oversized file cannot
@@ -2384,6 +2425,90 @@ impl MachineKeyRotation {
         self.new_key.short_fingerprint()
     }
 
+    /// Verify that a pending rotation journal on disk still belongs to this
+    /// rotation: the phase is `replaced` or `registered`, any present backup
+    /// holds `self.old_key` (required for `replaced`), and both `device.key`
+    /// and `desk.key` exist and hold `self.new_key`. Caller holds the store lock.
+    fn verify_pending_ownership(&self) -> CliResult<()> {
+        let backup_path = rotation_backup_path(&self.layout);
+        let state_path = rotation_state_path(&self.layout);
+        let has_backup = match std::fs::symlink_metadata(&backup_path) {
+            Ok(_) => true,
+            Err(e) if e.kind() == std::io::ErrorKind::NotFound => false,
+            Err(e) => {
+                return Err(CliError::Login(format!(
+                    "inspecting machine key backup ({}): {e}",
+                    backup_path.display()
+                )));
+            }
+        };
+        let phase_text = read_bounded_regular_string_if_present(
+            &state_path,
+            MAX_ROTATION_STATE_BYTES,
+            "reading machine key rotation state",
+        )
+        .map_err(|e| {
+            CliError::Login(format!(
+                "reading machine key rotation state ({}): {e}",
+                state_path.display()
+            ))
+        })?;
+        match phase_text.as_deref().map(str::trim) {
+            Some("replaced") => {
+                if !has_backup {
+                    return Err(CliError::Login(format!(
+                        "refusing to commit machine key rotation: backup {} is missing while journal {} is in replaced phase; journal was kept",
+                        backup_path.display(),
+                        state_path.display()
+                    )));
+                }
+            }
+            Some("registered") => {}
+            None | Some("prepared") => {
+                return Err(CliError::Login(format!(
+                    "refusing to commit machine key rotation: journal {} is in prepared phase and does not belong to this rotation; journal and backup were kept",
+                    state_path.display()
+                )));
+            }
+            Some(other) => {
+                return Err(CliError::Login(format!(
+                    "refusing to commit machine key rotation: unrecognized rotation phase '{other}' in {}; journal and backup were kept",
+                    state_path.display()
+                )));
+            }
+        }
+        if has_backup {
+            let backup_key = read_bounded_key_file(&backup_path, "reading machine key backup")?;
+            if !seeds_eq(backup_key.seed(), self.old_key.seed()) {
+                return Err(CliError::Login(format!(
+                    "refusing to commit machine key rotation: backup {} belongs to a different rotation; journal and backup were kept",
+                    backup_path.display()
+                )));
+            }
+        }
+        for path in [
+            self.layout.device_key_path(),
+            self.layout.legacy_desk_key_path(),
+        ] {
+            match read_key_file_if_present(&path)? {
+                Some(key) if seeds_eq(key.seed(), self.new_key.seed()) => {}
+                Some(_) => {
+                    return Err(CliError::Login(format!(
+                        "refusing to commit machine key rotation: {} does not hold this rotation's new key; journal and backup were kept",
+                        path.display()
+                    )));
+                }
+                None => {
+                    return Err(CliError::Login(format!(
+                        "refusing to commit machine key rotation: {} is missing; journal and backup were kept",
+                        path.display()
+                    )));
+                }
+            }
+        }
+        Ok(())
+    }
+
     fn commit(self) -> CliResult<()> {
         let backup_path = rotation_backup_path(&self.layout);
         let state_path = rotation_state_path(&self.layout);
@@ -2403,6 +2528,7 @@ impl MachineKeyRotation {
         if !present(&state_path)? && !present(&backup_path)? {
             return Ok(());
         }
+        self.verify_pending_ownership()?;
         write_private_atomic(
             &state_path,
             ROTATION_PHASE_REGISTERED,
@@ -5215,6 +5341,236 @@ mod tests {
     }
 
     #[test]
+    fn robot_guard_accepts_registration_between_64k_and_256k_and_refuses_above_limit() {
+        let _g = env_lock();
+        let home_dir = tempfile::tempdir().unwrap();
+        let state_dir = tempfile::tempdir().unwrap();
+        let (layout, old_seed, _old_fp, _team) = seed_home_with_key_and_team(home_dir.path());
+        let other_key_path = state_dir.path().join("other_robot.key");
+        let other_seed = [0xCDu8; 32];
+        assert_ne!(other_seed, old_seed);
+        std::fs::write(&other_key_path, other_seed).unwrap();
+
+        let reg_path = state_dir.path().join("robot-registration.json");
+        let _state = EnvGuard::set("CERULION_STATE_ROOT", state_dir.path().to_str().unwrap());
+
+        // Valid registration > 64 KiB and <= MAX_ROBOT_REGISTRATION_BYTES (256 KiB)
+        // with an unrelated device key must not refuse rotation.
+        let large_bundle = serde_json::json!({
+            "version": 1,
+            "robot_id": "00112233445566778899aabbccddeeff00112233445566778899aabbccddeeff",
+            "owner_account": "acct-1",
+            "device_key_file": other_key_path,
+            "root_set_postcard": "a".repeat(80 * 1024),
+            "intermediate_postcard": "inter",
+            "device_cert_postcard": "cert",
+            "owner_grant_postcard": "grant"
+        })
+        .to_string();
+        assert!(large_bundle.len() > 64 * 1024);
+        assert!(large_bundle.len() <= 256 * 1024);
+        std::fs::write(&reg_path, &large_bundle).unwrap();
+        ensure_not_shared_with_robot(&layout, &old_seed).expect(
+            "valid robot registration over 64 KiB within 256 KiB limit must allow rotation",
+        );
+
+        // Registration over MAX_ROBOT_REGISTRATION_BYTES (256 KiB) is still refused.
+        let oversized = serde_json::json!({
+            "device_key_file": other_key_path,
+            "root_set_postcard": "a".repeat(256 * 1024 + 1)
+        })
+        .to_string();
+        assert!(oversized.len() > 256 * 1024);
+        std::fs::write(&reg_path, &oversized).unwrap();
+        let err = ensure_not_shared_with_robot(&layout, &old_seed)
+            .expect_err("robot registration exceeding 256 KiB limit must still be refused");
+        assert!(
+            err.to_string().contains("byte limit"),
+            "unexpected oversized robot registration error: {err}"
+        );
+    }
+
+    #[test]
+    fn commit_refuses_peer_partial_prepared_rotation_and_keeps_backup_and_team_creds() {
+        let dir = tempfile::tempdir().unwrap();
+        let (layout, _k0_seed, _k0_fp, team) = seed_home_with_key_and_team(dir.path());
+        // Login A rotates K0 -> K1 and pauses before committing.
+        let rotation_a = MachineKeyRotation::begin(&layout).unwrap();
+        let k1_seed = *rotation_a.new_key().seed();
+        // Login B commits rotation A, then new team creds are issued for K1.
+        rotation_a_commit_by_peer(&layout);
+        std::fs::write(layout.leaf_path(&team), b"k1-leaf").unwrap();
+        std::fs::write(layout.bundle_path(&team), b"k1-bundle").unwrap();
+        // Login C starts rotating K1 -> K2 and fails after writing device.key
+        // and before writing desk.key, leaving prepared + backup K1 + split keys.
+        let k2_seed = [0x91u8; 32];
+        assert_ne!(k2_seed, k1_seed);
+        write_private_atomic(&rotation_backup_path(&layout), &k1_seed, "peer backup").unwrap();
+        write_private_atomic(
+            &rotation_state_path(&layout),
+            ROTATION_PHASE_PREPARED,
+            "peer prepared",
+        )
+        .unwrap();
+        write_private_atomic(&layout.device_key_path(), &k2_seed, "peer split device.key").unwrap();
+
+        let err = rotation_a
+            .commit()
+            .expect_err("commit must refuse a peer's partial prepared journal");
+        assert!(
+            err.to_string().contains("prepared phase"),
+            "unexpected commit refusal: {err}"
+        );
+        assert_eq!(
+            std::fs::read(rotation_state_path(&layout)).unwrap(),
+            ROTATION_PHASE_PREPARED,
+            "commit refusal must keep the peer's prepared journal intact"
+        );
+        assert_eq!(
+            std::fs::read(rotation_backup_path(&layout)).unwrap(),
+            k1_seed,
+            "commit refusal must keep the peer's backup key intact"
+        );
+        assert_eq!(
+            std::fs::read(layout.leaf_path(&team)).unwrap(),
+            b"k1-leaf",
+            "commit refusal must not delete team credentials"
+        );
+        assert_eq!(
+            std::fs::read(layout.bundle_path(&team)).unwrap(),
+            b"k1-bundle"
+        );
+
+        // Locked repair restores both key names cleanly back to K1.
+        repair_pending_rotation_locked(&layout).unwrap();
+        assert_eq!(std::fs::read(layout.device_key_path()).unwrap(), k1_seed);
+        assert_eq!(
+            std::fs::read(layout.legacy_desk_key_path()).unwrap(),
+            k1_seed
+        );
+        assert!(!rotation_backup_path(&layout).exists());
+        assert!(!rotation_state_path(&layout).exists());
+    }
+
+    #[test]
+    fn login_refuses_to_publish_when_peer_fails_mid_begin_between_key_writes() {
+        let _g = env_lock();
+        let dir = tempfile::tempdir().unwrap();
+        let (layout, _k0_seed, _k0_fp, team) = seed_home_with_key_and_team(dir.path());
+        let auth_path = dir.path().join("auth.json");
+        let cert_path = dir.path().join("device.cert");
+        let k2_seed = [0x92u8; 32];
+
+        // Login A rotates K0 -> K1 and registers K1. While Login A is calling
+        // /v1/me (outside the store lock), Login B commits rotation A and then
+        // Login C crashes mid-begin (K1 -> K2) between device.key and desk.key.
+        let layout_for_me = layout.clone();
+        let team_for_me = team.clone();
+        let (base, seen_pubkeys, handle) = spawn_login_mock_server_with_hooks(
+            vec![
+                MockDeviceReply {
+                    status: "409 Conflict",
+                    body: serde_json::json!({
+                        "error": "device_revoked",
+                        "error_description": "device key revoked"
+                    })
+                    .to_string(),
+                },
+                MockDeviceReply {
+                    status: "200 OK",
+                    body: serde_json::json!({
+                        "device_id": "dev-k1",
+                        "device_cert": "cert-k1",
+                        "intermediate": "inter-k1",
+                        "account_id": "acct-1"
+                    })
+                    .to_string(),
+                },
+            ],
+            (
+                "200 OK",
+                serde_json::json!({ "account_id": "acct-1" }).to_string(),
+            ),
+            None,
+            Some(Box::new(move || {
+                let k1_seed = std::fs::read(layout_for_me.device_key_path()).unwrap();
+                rotation_a_commit_by_peer(&layout_for_me);
+                std::fs::write(layout_for_me.leaf_path(&team_for_me), b"k1-leaf").unwrap();
+                write_private_atomic(
+                    &rotation_backup_path(&layout_for_me),
+                    &k1_seed,
+                    "peer backup k1",
+                )
+                .unwrap();
+                write_private_atomic(
+                    &rotation_state_path(&layout_for_me),
+                    ROTATION_PHASE_PREPARED,
+                    "peer prepared",
+                )
+                .unwrap();
+                write_private_atomic(
+                    &layout_for_me.device_key_path(),
+                    &k2_seed,
+                    "peer split device.key",
+                )
+                .unwrap();
+            })),
+        );
+        let _home = EnvGuard::set("CERULION_HOME", dir.path().to_str().unwrap());
+        let _svc = EnvGuard::set(ACCOUNT_SERVICE_ENV, &base);
+
+        let mut out = Vec::new();
+        let waits = PollWaitLog::default();
+        let result = waits.shorten_during(|| run_login(&mut out));
+        shutdown_mock_server(&base, handle);
+
+        let err = result.expect_err(
+            "login must refuse to publish against the backup key of a peer's partial prepared rotation",
+        );
+        assert!(
+            err.to_string().contains("prepared"),
+            "unexpected error: {err}"
+        );
+        assert_eq!(seen_pubkeys.lock().unwrap().len(), 2);
+        assert!(!auth_path.exists(), "auth.json must not be published");
+        assert!(!cert_path.exists(), "device.cert must not be published");
+        assert!(
+            !rotation_publishing_path(&layout).exists(),
+            "publishing marker must not be created over a peer's prepared journal"
+        );
+        assert_eq!(
+            std::fs::read(rotation_state_path(&layout)).unwrap(),
+            ROTATION_PHASE_PREPARED,
+            "peer's prepared journal must be left intact"
+        );
+        let backup_k1 = std::fs::read(rotation_backup_path(&layout)).unwrap();
+        assert_eq!(
+            std::fs::read(layout.legacy_desk_key_path()).unwrap(),
+            backup_k1
+        );
+        assert_eq!(
+            std::fs::read(layout.device_key_path()).unwrap(),
+            k2_seed,
+            "split device.key must remain guarded by the prepared journal until repair"
+        );
+        assert_eq!(
+            std::fs::read(layout.leaf_path(&team)).unwrap(),
+            b"k1-leaf",
+            "team credentials must not be cleared"
+        );
+
+        // Next locked repair recovers both key names back to K1.
+        repair_pending_rotation_locked(&layout).unwrap();
+        assert_eq!(std::fs::read(layout.device_key_path()).unwrap(), backup_k1);
+        assert_eq!(
+            std::fs::read(layout.legacy_desk_key_path()).unwrap(),
+            backup_k1
+        );
+        assert!(!rotation_backup_path(&layout).exists());
+        assert!(!rotation_state_path(&layout).exists());
+    }
+
+    #[test]
     fn login_finishes_pending_replaced_rotation_after_crash_and_clears_team_state() {
         let _g = env_lock();
         let dir = tempfile::tempdir().unwrap();
@@ -6691,14 +7047,32 @@ mod tests {
         assert_eq!(snapshot_tree(dir.path()), before);
 
         // Part 2: Unsynchronized continuous pass during MachineKeyRotation::begin + commit.
+        // Synchronize on per-reader observation counts so every reader samples
+        // before begin, during the replaced phase, and after commit.
         let dir2 = tempfile::tempdir().unwrap();
         let (layout2, old_seed2, _old_fp2, _team2) = seed_home_with_key_and_team(dir2.path());
         let stop = Arc::new(AtomicBool::new(false));
+        let reader_exited = Arc::new(AtomicBool::new(false));
+        let counts: Arc<[std::sync::atomic::AtomicUsize; 4]> = Arc::new([
+            std::sync::atomic::AtomicUsize::new(0),
+            std::sync::atomic::AtomicUsize::new(0),
+            std::sync::atomic::AtomicUsize::new(0),
+            std::sync::atomic::AtomicUsize::new(0),
+        ]);
         let mut readers = Vec::new();
-        for _ in 0..4 {
+        for idx in 0..4 {
             let l = layout2.clone();
             let stop_flag = Arc::clone(&stop);
+            let exited_flag = Arc::clone(&reader_exited);
+            let counts_ref = Arc::clone(&counts);
             readers.push(std::thread::spawn(move || {
+                struct ExitGuard(Arc<AtomicBool>);
+                impl Drop for ExitGuard {
+                    fn drop(&mut self) {
+                        self.0.store(true, Ordering::Release);
+                    }
+                }
+                let _guard = ExitGuard(exited_flag);
                 let mut observed = Vec::new();
                 while !stop_flag.load(Ordering::Acquire) {
                     let k1 = l.load_machine_key().expect("concurrent load_machine_key");
@@ -6709,27 +7083,75 @@ mod tests {
                     assert_eq!(origin, cerulion_pairing::identity::KeyOrigin::Existing);
                     observed.push(s1);
                     observed.push(*k2.seed());
+                    counts_ref[idx].fetch_add(1, Ordering::Release);
                 }
                 observed
             }));
         }
 
+        let wait_all_advance = |targets: [usize; 4]| {
+            let deadline = std::time::Instant::now() + Duration::from_secs(10);
+            while counts
+                .iter()
+                .zip(targets.iter())
+                .any(|(c, target)| c.load(Ordering::Acquire) < *target)
+            {
+                if reader_exited.load(Ordering::Acquire) || std::time::Instant::now() >= deadline {
+                    break;
+                }
+                std::thread::yield_now();
+            }
+        };
+
+        // Ensure every reader has sampled at least once before begin starts.
+        wait_all_advance([1, 1, 1, 1]);
+
         let auth_path2 = dir2.path().join("auth.json");
-        let committed_seed = auth::with_store_lock(&auth_path2, || {
+        let rotation_result = auth::with_store_lock(&auth_path2, || {
             Ok((|| -> CliResult<[u8; 32]> {
                 let rot = MachineKeyRotation::begin(&layout2)?;
                 let new_s = *rot.new_key().seed();
+                // Wait for every reader to observe while the rotation is live.
+                let mid_targets = [
+                    counts[0].load(Ordering::Acquire) + 1,
+                    counts[1].load(Ordering::Acquire) + 1,
+                    counts[2].load(Ordering::Acquire) + 1,
+                    counts[3].load(Ordering::Acquire) + 1,
+                ];
+                wait_all_advance(mid_targets);
                 rot.commit()?;
                 Ok(new_s)
             })())
-        })
-        .unwrap()
-        .unwrap();
-        assert_ne!(committed_seed, old_seed2);
+        });
+
+        let post_targets = [
+            counts[0].load(Ordering::Acquire) + 1,
+            counts[1].load(Ordering::Acquire) + 1,
+            counts[2].load(Ordering::Acquire) + 1,
+            counts[3].load(Ordering::Acquire) + 1,
+        ];
+        wait_all_advance(post_targets);
 
         stop.store(true, Ordering::Release);
-        for h in readers {
-            let observed = h.join().expect("continuous reader panicked");
+        // Join all reader threads before asserting so a failure never leaks threads.
+        let joined: Vec<_> = readers.into_iter().map(|h| h.join()).collect();
+        let committed_seed = rotation_result.unwrap().unwrap();
+        assert_ne!(committed_seed, old_seed2);
+
+        for (idx, res) in joined.into_iter().enumerate() {
+            let observed = res.expect("continuous reader panicked");
+            assert!(
+                !observed.is_empty(),
+                "reader {idx} must observe at least once during rotation"
+            );
+            assert!(
+                observed.contains(&old_seed2),
+                "reader {idx} must observe the pre-rotation key before begin"
+            );
+            assert!(
+                observed.contains(&committed_seed),
+                "reader {idx} must observe the rotated key during/after rotation"
+            );
             for s in observed {
                 assert!(
                     s == old_seed2 || s == committed_seed,

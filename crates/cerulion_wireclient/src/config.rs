@@ -528,19 +528,6 @@ fn layout_for_machine_key_path(path: &Path) -> Option<cerulion_pairing::identity
     None
 }
 
-/// Load a 32-byte raw device seed from `path` (exactly 32 bytes).
-///
-/// When `path` names a machine key inside a config directory with a pending key
-/// rotation (`identity/device.key.bak` or `identity/device.key.rotation`),
-/// reconciles the key read-only through
-/// [`cerulion_pairing::identity::IdentityLayout::load_machine_key`] so lockless
-/// readers never observe a split state or mutate rotation files.
-fn has_pending_rotation_markers(layout: &cerulion_pairing::identity::IdentityLayout) -> bool {
-    let identity_dir = layout.identity_dir();
-    std::fs::symlink_metadata(identity_dir.join("device.key.bak")).is_ok()
-        || std::fs::symlink_metadata(identity_dir.join("device.key.rotation")).is_ok()
-}
-
 /// Location of `path`: its parent directory canonicalized (so symlinked
 /// ancestors resolve) plus its own file name. The final component is not
 /// followed, because rotation markers live beside the named path, not beside
@@ -598,6 +585,24 @@ fn load_desk_seed_inner(
     after_reread: impl FnOnce(),
     after_final_read: impl FnOnce(),
 ) -> ConnectResult<[u8; 32]> {
+    load_desk_seed_with_attempts(
+        path,
+        MAX_DESK_SEED_SNAPSHOT_ATTEMPTS,
+        before_read,
+        after_read,
+        after_reread,
+        after_final_read,
+    )
+}
+
+fn load_desk_seed_with_attempts(
+    path: &Path,
+    max_attempts: usize,
+    before_read: impl FnOnce(),
+    after_read: impl FnOnce(),
+    after_reread: impl FnOnce(),
+    after_final_read: impl FnOnce(),
+) -> ConnectResult<[u8; 32]> {
     // Only this process's own machine key gets rotation handling. A foreign
     // explicit key file that happens to be named desk.key or
     // identity/device.key reads its own contents.
@@ -616,7 +621,7 @@ fn load_desk_seed_inner(
     let mut after_read = Some(after_read);
     let mut after_reread = Some(after_reread);
     let mut after_final_read = Some(after_final_read);
-    for _ in 0..MAX_DESK_SEED_SNAPSHOT_ATTEMPTS {
+    for _ in 0..max_attempts {
         let start = rotation_marker_snapshot(&layout)?;
         if start.pending() {
             match layout.load_machine_key() {
@@ -656,17 +661,12 @@ fn load_desk_seed_inner(
             return Ok(latest);
         }
     }
-    // Rotations kept overlapping the reads. Reconcile if a rotation is
-    // pending now, otherwise return the current key.
-    if has_pending_rotation_markers(&layout) {
-        if let Some(key) = layout
-            .load_machine_key()
-            .map_err(|e| ConnectError::DeskKey(e.to_string()))?
-        {
-            return Ok(*key.seed());
-        }
-    }
-    read_desk_seed_file(path)
+    // Rotations kept overlapping every snapshot attempt. Refuse instead of
+    // falling back to an unbracketed read that could observe an uncommitted key.
+    Err(ConnectError::DeskKey(format!(
+        "desk device key ({}) changed repeatedly during rotation; retry",
+        path.display()
+    )))
 }
 
 const MAX_DESK_SEED_SNAPSHOT_ATTEMPTS: usize = 16;
@@ -2838,6 +2838,39 @@ mod tests {
             .expect_err("deleted key file must fail verification");
         assert!(
             err.to_string().contains("could not be verified"),
+            "unexpected error: {err}"
+        );
+    }
+
+    #[test]
+    fn load_desk_seed_refuses_unbracketed_fallback_when_retries_exhaust() {
+        let _cwd = CWD_LOCK.lock().unwrap_or_else(|e| e.into_inner());
+        let dir = tempfile::tempdir().unwrap();
+        let _home = R5HomeGuard::unset_pending().set(dir.path());
+        let identity_dir = dir.path().join("identity");
+        std::fs::create_dir_all(&identity_dir).unwrap();
+        let old_seed = [0x31u8; 32];
+        let new_seed = [0x42u8; 32];
+        let key_path = identity_dir.join("device.key");
+        std::fs::write(&key_path, old_seed).unwrap();
+        std::fs::write(dir.path().join("desk.key"), old_seed).unwrap();
+
+        // A single attempt whose snapshot invalidates mid-read must return an
+        // error rather than falling back to an unbracketed read of device.key.
+        let err = load_desk_seed_with_attempts(
+            &key_path,
+            1,
+            || {
+                std::fs::write(&key_path, new_seed).unwrap();
+            },
+            || {},
+            || {},
+            || {},
+        )
+        .expect_err("exhausted snapshot retries must fail instead of returning an unverified read");
+        assert!(
+            err.to_string()
+                .contains("changed repeatedly during rotation"),
             "unexpected error: {err}"
         );
     }

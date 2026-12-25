@@ -82,6 +82,7 @@ fn spawn_mock_account_service(
             }
             let head_end = header_end.unwrap_or(raw.len());
             let head = String::from_utf8_lossy(&raw[..head_end]);
+            let body_bytes = &raw[head_end..raw.len().min(head_end + content_len)];
             let path = head
                 .lines()
                 .next()
@@ -474,10 +475,16 @@ fn r10_login_unsupported_registration_finishes_replaced_rotation_left_by_crash()
 fn r11_spawn_mock(
     device_replies: Vec<MockReply>,
     inject: Option<Box<dyn FnOnce() + Send>>,
-) -> (String, std::thread::JoinHandle<()>) {
+) -> (
+    String,
+    std::sync::Arc<std::sync::Mutex<Vec<String>>>,
+    std::thread::JoinHandle<()>,
+) {
     let listener = TcpListener::bind("127.0.0.1:0").expect("bind mock listener");
     let port = listener.local_addr().unwrap().port();
     let base = format!("http://127.0.0.1:{port}");
+    let seen_pubkeys = std::sync::Arc::new(std::sync::Mutex::new(Vec::new()));
+    let seen_clone = std::sync::Arc::clone(&seen_pubkeys);
     let account_b64 = MOCK_ACCOUNT_ID_B64.to_string();
     let handle = std::thread::spawn(move || {
         let mut replies = device_replies.into_iter();
@@ -518,6 +525,7 @@ fn r11_spawn_mock(
             }
             let head_end = header_end.unwrap_or(raw.len());
             let head = String::from_utf8_lossy(&raw[..head_end]);
+            let body_bytes = &raw[head_end..raw.len().min(head_end + content_len)];
             let path = head
                 .lines()
                 .next()
@@ -558,6 +566,11 @@ fn r11_spawn_mock(
                     .to_string(),
                 ),
                 "/v1/devices" => {
+                    if let Ok(v) = serde_json::from_slice::<serde_json::Value>(body_bytes) {
+                        if let Some(pk) = v.get("public_key").and_then(|p| p.as_str()) {
+                            seen_clone.lock().unwrap().push(pk.to_string());
+                        }
+                    }
                     if let Some(f) = inject.take() {
                         f();
                     }
@@ -588,7 +601,7 @@ fn r11_spawn_mock(
             let _ = stream.flush();
         }
     });
-    (base, handle)
+    (base, seen_pubkeys, handle)
 }
 
 fn r11_not_found() -> MockReply {
@@ -613,7 +626,7 @@ fn r11_login_unsupported_does_not_drop_prepared_rotation_injected_mid_registrati
         std::fs::write(id.join("device.key.rotation"), b"prepared\n").unwrap();
         write_secret(&device_key, &new_seed);
     });
-    let (base, handle) = r11_spawn_mock(vec![r11_not_found()], Some(inject));
+    let (base, _seen, handle) = r11_spawn_mock(vec![r11_not_found()], Some(inject));
     let output = run_login_process(home.path(), cwd.path(), &base, None);
     shutdown_mock(&base, handle);
     let stderr = String::from_utf8_lossy(&output.stderr);
@@ -630,7 +643,7 @@ fn r11_login_unsupported_does_not_drop_prepared_rotation_injected_mid_registrati
         canonical.as_slice() == old_seed || journal.exists(),
         "prepared rotation was dropped without restoring the old key"
     );
-    let (base, handle) = r11_spawn_mock(vec![r11_not_found()], None);
+    let (base, _seen, handle) = r11_spawn_mock(vec![r11_not_found()], None);
     let again = run_login_process(home.path(), cwd.path(), &base, None);
     shutdown_mock(&base, handle);
     assert_eq!(
@@ -657,7 +670,7 @@ fn r11_login_revoked_peer_rotation_unsupported_retry_settles_pending_rotation() 
         write_secret(&device_key, &new_seed);
         write_secret(&legacy, &new_seed);
     });
-    let (base, handle) = r11_spawn_mock(
+    let (base, seen_pubkeys, handle) = r11_spawn_mock(
         vec![
             MockReply {
                 status: "409 Conflict",
@@ -678,6 +691,24 @@ fn r11_login_revoked_peer_rotation_unsupported_retry_settles_pending_rotation() 
         output.status.code(),
         Some(0),
         "login must succeed; stderr:\n{stderr}"
+    );
+    let seen = seen_pubkeys.lock().unwrap().clone();
+    assert_eq!(
+        seen.len(),
+        2,
+        "expected initial attempt plus peer-rotation retry"
+    );
+    let expected_old_pk =
+        base64url_no_pad(&cerulion_pairing::identity::MachineKey::from_seed(old_seed).public_key());
+    let expected_new_pk =
+        base64url_no_pad(&cerulion_pairing::identity::MachineKey::from_seed(new_seed).public_key());
+    assert_eq!(
+        seen[0], expected_old_pk,
+        "first registration must present the revoked key"
+    );
+    assert_eq!(
+        seen[1], expected_new_pk,
+        "peer-rotation retry must present the peer's rotated key"
     );
     r12_assert_rotation_finalized(&paths, &stderr);
 }
