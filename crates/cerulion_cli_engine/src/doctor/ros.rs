@@ -407,7 +407,6 @@ mod tests {
 #[cfg(all(test, unix))]
 mod non_utf8_distro_tests {
     use super::*;
-    use serial_test::serial;
     use std::ffi::OsString;
     use std::os::unix::ffi::OsStringExt;
 
@@ -434,8 +433,11 @@ mod non_utf8_distro_tests {
     }
 
     #[test]
-    #[serial]
     fn a_non_utf8_ros_distro_does_not_pass_a_present_library() {
+        // The crate-wide env lock, not #[serial]: serial_test has its own mutex,
+        // so it would not serialize this test against the lib tests that take
+        // test_env::env_lock(). Declared before the guards so it drops last.
+        let _env_lock = crate::test_env::env_lock();
         let tmp = tempfile::tempdir().expect("tempdir");
         std::fs::write(
             tmp.path().join(crate::ros2_cmd::RMW_LIB_FILENAME),
