@@ -342,29 +342,6 @@ fn serve(
     ownership: &EndpointOwnership,
     refresh_facts: impl Fn(&str) -> Result<bool, String>,
 ) -> Result<(), String> {
-    serve_with_outbound_ready_timeout(
-        root,
-        remoted,
-        cli,
-        provisioned,
-        running,
-        ownership,
-        OUTBOUND_READY_TIMEOUT,
-        refresh_facts,
-    )
-}
-
-#[allow(clippy::too_many_arguments)]
-fn serve_with_outbound_ready_timeout(
-    root: &Path,
-    remoted: &Path,
-    cli: Option<PathBuf>,
-    provisioned: Provisioned,
-    running: &AtomicBool,
-    ownership: &EndpointOwnership,
-    outbound_ready_timeout: Duration,
-    refresh_facts: impl Fn(&str) -> Result<bool, String>,
-) -> Result<(), String> {
     use std::os::unix::process::CommandExt;
     if !running.load(Ordering::SeqCst) {
         return Ok(());
@@ -410,7 +387,6 @@ fn serve_with_outbound_ready_timeout(
         running,
         &provisioned.endpoint_id,
         &outbound_socket,
-        outbound_ready_timeout,
         ownership.mirror.as_ref(),
         &refresh_facts,
     );
@@ -445,23 +421,21 @@ fn outbound_socket_ready(socket: &Path) -> bool {
 
 /// While `running`: watch the server child (its exit is an error), restore
 /// retained outbound reader pins once the child's outbound socket admits work
-/// (or once `outbound_ready_timeout` elapses), advance the revocation sync, and
-/// refresh the LAN advertisement's endpoint facts during the first
+/// (or once [`OUTBOUND_READY_TIMEOUT`] elapses), advance the revocation sync,
+/// and refresh the LAN advertisement's endpoint facts during the first
 /// [`FACT_REFRESH_WINDOW`].
-#[allow(clippy::too_many_arguments)]
 fn supervise_server(
     child: &mut OwnedChild,
     epoch_sync: &mut Option<EpochSync>,
     running: &AtomicBool,
     endpoint_id: &str,
     outbound_socket: &Path,
-    outbound_ready_timeout: Duration,
     mirror: &dyn crate::mirror::MirrorPlane,
     refresh_facts: &impl Fn(&str) -> Result<bool, String>,
 ) -> Result<(), String> {
     let started = Instant::now();
     let refresh_deadline = started + FACT_REFRESH_WINDOW;
-    let outbound_ready_deadline = started + outbound_ready_timeout;
+    let outbound_ready_deadline = started + OUTBOUND_READY_TIMEOUT;
     let mut next_refresh = started;
     let mut refresh_failed = false;
     let mut readers_migrated = false;
@@ -477,7 +451,7 @@ fn supervise_server(
                 readers_migrated = true;
                 if timed_out {
                     tracing::warn!(
-                        timeout_s = outbound_ready_timeout.as_secs(),
+                        timeout_s = OUTBOUND_READY_TIMEOUT.as_secs(),
                         "remote outbound socket did not accept connections before deadline; \
                          restoring outbound readers now while robot ops plane remains available"
                     );

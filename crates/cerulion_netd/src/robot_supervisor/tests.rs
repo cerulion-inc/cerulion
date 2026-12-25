@@ -594,7 +594,6 @@ fn the_server_loop_runs_the_revocation_sync_while_the_server_lives() {
         &running,
         "eid",
         &mirror.socket,
-        OUTBOUND_READY_TIMEOUT,
         &mirror,
         &|_| Ok(false),
     );
@@ -784,7 +783,7 @@ struct RecordingMirror {
     ready_calls: std::sync::atomic::AtomicUsize,
     end_calls: std::sync::atomic::AtomicUsize,
     socket_ready_at_serving_ready: AtomicBool,
-    ready_tx: std::sync::Mutex<Option<mpsc::Sender<()>>>,
+    ready_tx: std::sync::Mutex<Option<mpsc::Sender<Instant>>>,
 }
 
 impl RecordingMirror {
@@ -805,7 +804,7 @@ impl RecordingMirror {
         holds_readers: bool,
         socket: PathBuf,
         fail_when_unready: bool,
-    ) -> (Self, mpsc::Receiver<()>) {
+    ) -> (Self, mpsc::Receiver<Instant>) {
         let (tx, rx) = mpsc::channel();
         let mut mirror = Self::new(holds_readers, socket);
         mirror.fail_when_unready = fail_when_unready;
@@ -826,7 +825,7 @@ impl crate::mirror::MirrorPlane for RecordingMirror {
             .store(ready, Ordering::SeqCst);
         self.ready_calls.fetch_add(1, Ordering::SeqCst);
         if let Some(tx) = self.ready_tx.lock().unwrap().as_ref() {
-            let _ = tx.send(());
+            let _ = tx.send(Instant::now());
         }
         if self.fail_when_unready && !ready {
             Err("outbound shared operation deadline expired".into())
@@ -993,21 +992,22 @@ fn serve_warns_and_runs_serving_ready_when_outbound_socket_never_binds() {
 
     let stop_running = running.clone();
     let stopper = std::thread::spawn(move || {
-        ready_rx
-            .recv_timeout(Duration::from_secs(5))
-            .expect("serving_ready must run once the outbound ready deadline elapses");
+        let ready_at = ready_rx
+            .recv_timeout(Duration::from_secs(30))
+            .expect("serving_ready must run once the 5 s outbound ready deadline elapses");
         stop_running.store(false, Ordering::SeqCst);
+        ready_at
     });
 
     let first_refresh_ready_calls = std::sync::atomic::AtomicUsize::new(usize::MAX);
-    let result = serve_with_outbound_ready_timeout(
+    let before_serve = Instant::now();
+    let result = serve(
         &root,
         &remoted,
         None,
         provisioned,
         &running,
         &ownership,
-        Duration::from_millis(100),
         |_| {
             let _ = first_refresh_ready_calls.compare_exchange(
                 usize::MAX,
@@ -1018,7 +1018,8 @@ fn serve_warns_and_runs_serving_ready_when_outbound_socket_never_binds() {
             Ok(false)
         },
     );
-    stopper.join().unwrap();
+    let ready_at = stopper.join().unwrap();
+    let waited = ready_at.saturating_duration_since(before_serve);
 
     assert!(
         result.is_ok(),
@@ -1029,6 +1030,10 @@ fn serve_warns_and_runs_serving_ready_when_outbound_socket_never_binds() {
         0,
         "serving_ready must wait for the outbound ready deadline before running"
     );
+    assert!(
+        waited >= OUTBOUND_READY_TIMEOUT,
+        "serve() must wait the full 5 s outbound ready deadline, waited {waited:?}"
+    );
     assert_eq!(mirror.begin_calls.load(Ordering::SeqCst), 1);
     assert_eq!(mirror.ready_calls.load(Ordering::SeqCst), 1);
     assert_eq!(mirror.end_calls.load(Ordering::SeqCst), 1);
@@ -1038,6 +1043,7 @@ fn serve_warns_and_runs_serving_ready_when_outbound_socket_never_binds() {
     );
     assert!(!held.load(Ordering::Acquire));
     assert!(logs_contain("WARN"));
+    assert!(logs_contain("timeout_s=5"));
     assert!(logs_contain(
         "remote outbound socket did not accept connections before deadline"
     ));
