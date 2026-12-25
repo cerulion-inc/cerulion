@@ -998,6 +998,52 @@ async fn rs256_requires_valid_key_material_of_the_matching_family() {
 }
 
 #[tokio::test]
+async fn rs256_rejects_a_signature_that_does_not_match() {
+    let flip_middle_bit = |encoded: &str| {
+        let mut bytes = URL_SAFE_NO_PAD.decode(encoded).expect("base64url part");
+        let middle = bytes.len() / 2;
+        bytes[middle] ^= 1;
+        URL_SAFE_NO_PAD.encode(bytes)
+    };
+    let (jwt, rsa_key) = rs256_fixture();
+    let parts: Vec<&str> = jwt.split('.').collect();
+    let [header, claims, signature] = parts[..] else {
+        panic!("a signed JWT has three parts");
+    };
+    let claims_json = URL_SAFE_NO_PAD.decode(claims).expect("base64url claims");
+    let mut other_claims: Value = serde_json::from_slice(&claims_json).expect("JSON claims");
+    other_claims["sub"] = Value::String("someone-else".to_owned());
+    let other_claims = URL_SAFE_NO_PAD.encode(other_claims.to_string());
+    let mut other_key = rsa_key.clone();
+    other_key["n"] = Value::String(flip_middle_bit(rsa_key["n"].as_str().expect("modulus")));
+
+    for (case, token, key) in [
+        (
+            "changed signature",
+            format!("{header}.{claims}.{}", flip_middle_bit(signature)),
+            &rsa_key,
+        ),
+        (
+            "changed claims",
+            format!("{header}.{other_claims}.{signature}"),
+            &rsa_key,
+        ),
+        ("another RSA key", jwt.clone(), &other_key),
+    ] {
+        let result = verifier_with_jwks(single_jwk(key.clone()))
+            .verify(&token, 100 * SEC_NS)
+            .await;
+        assert!(
+            matches!(
+                result,
+                Err(cerulion_accountd::AccountdError::Unauthorized(_))
+            ),
+            "{case} was not refused"
+        );
+    }
+}
+
+#[tokio::test]
 async fn rs256_expiry_allows_sixty_seconds_but_not_sixty_one() {
     let (jwt, rsa_key) = rs256_fixture();
     let verifier = verifier_with_jwks(single_jwk(rsa_key));
