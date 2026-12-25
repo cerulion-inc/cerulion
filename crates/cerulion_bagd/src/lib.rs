@@ -5647,6 +5647,15 @@ impl StagedFrames {
     pub(crate) fn byte_len(&self) -> usize {
         self.bytes.len()
     }
+    /// Whether this batch has filled the staging budget, by payload bytes or
+    /// by entry count. Payload bytes alone miss zero-byte samples, whose
+    /// entries would otherwise grow without bound. Any sample with at least
+    /// one payload byte adds at least as many payload bytes as entries, so
+    /// the entry bound never binds before the byte bound for such samples.
+    pub(crate) fn staging_full(&self) -> bool {
+        self.bytes.len() >= RECORDING_TAP_STAGING_MAX_BYTES
+            || self.frames.len() >= RECORDING_TAP_STAGING_MAX_BYTES
+    }
     /// Push one drained sample's payload as a COPY. The caller drops the
     /// sample immediately afterwards, returning its borrow.
     ///
@@ -14055,7 +14064,7 @@ impl Recorder {
             // the flood can still be learned (dropping excess headerless frames
             // and counting them in frames_lost).
             let scanning_deferred = tap.attach_mode && tap.learned.is_none() && !window_only;
-            if tap.held.byte_len() >= RECORDING_TAP_STAGING_MAX_BYTES && !scanning_deferred {
+            if tap.held.staging_full() && !scanning_deferred {
                 tap.staging_full_passes += 1;
                 if !tap.staging_full_warned {
                     tap.staging_full_warned = true;
@@ -14194,9 +14203,7 @@ impl Recorder {
                                     "bagd headerless drops stopped: a valid WireHeader arrived and the deferred tap learned its schema"
                                 );
                             }
-                        } else if !window_only
-                            && tap.held.byte_len() >= RECORDING_TAP_STAGING_MAX_BYTES
-                        {
+                        } else if !window_only && tap.held.staging_full() {
                             tap.headerless_dropped += 1;
                             dropped_this_pass += 1;
                             use cerulion_core::transport::failure_regime_latch::RegimeDecision;
@@ -14299,7 +14306,7 @@ impl Recorder {
                     break;
                 }
                 any = true;
-                if tap.held.byte_len() >= RECORDING_TAP_STAGING_MAX_BYTES {
+                if tap.held.staging_full() {
                     let still_scanning = tap.attach_mode && tap.learned.is_none() && !window_only;
                     if !still_scanning
                         || dropped_this_pass >= MAX_DEFERRED_HEADERLESS_DROPS_PER_PASS
@@ -20254,9 +20261,10 @@ fn drive_loop(
         let had_pending = rec.has_pending();
         // The budget is BYTES of recorder-owned staging now, not a
         // count of borrowed samples.
-        let at_budget = rec.taps.iter().any(|t| {
-            Recorder::tap_flushable(t) && t.held.byte_len() >= RECORDING_TAP_STAGING_MAX_BYTES
-        });
+        let at_budget = rec
+            .taps
+            .iter()
+            .any(|t| Recorder::tap_flushable(t) && t.held.staging_full());
         let interval_due = last_flush.elapsed() >= rec.cfg.flush_interval;
         let size_due = rec.held_bytes() >= rec.cfg.chunk_max_bytes;
         // Whether a flush actually RAN this pass (writer exists + a trigger
@@ -32399,9 +32407,10 @@ mod deferred_size_due_spin_tests {
         let drained_taps = rec.drain_taps().unwrap();
         rec.ensure_writer(true).unwrap();
         let had_pending = rec.has_pending();
-        let at_budget = rec.taps.iter().any(|t| {
-            Recorder::tap_flushable(t) && t.held.byte_len() >= RECORDING_TAP_STAGING_MAX_BYTES
-        });
+        let at_budget = rec
+            .taps
+            .iter()
+            .any(|t| Recorder::tap_flushable(t) && t.held.staging_full());
         let interval_due = last_flush.elapsed() >= rec.cfg.flush_interval;
         let size_due = rec.held_bytes() >= rec.cfg.chunk_max_bytes;
         let flush_attempted = rec.bag_exists() && (at_budget || interval_due || size_due);
@@ -32645,6 +32654,107 @@ mod deferred_catalog_conflict_tests {
         assert!(
             early_ok || !early_claims,
             "earlier channel's definition was replaced while it still reports definition_reachable"
+        );
+    }
+}
+
+#[cfg(test)]
+mod empty_sample_staging_tests {
+    use super::*;
+    use cerulion_core::clock::VirtualClock;
+    use cerulion_core::testing::iceoryx_test_config;
+    use cerulion_core::transport::TransportConfig;
+
+    const BATCH: usize = 500_000;
+    const BATCHES: usize = 9;
+
+    fn valid_frame(seq: u32) -> Vec<u8> {
+        let total = WireHeader::SIZE + 4;
+        let mut header = WireHeader::new(0x1289_0916, seq, 1_000 + u64::from(seq) * 1_000);
+        header.total_size = total as u32;
+        let mut frame = vec![1u8; total];
+        header.write_to_buf(&mut frame[..WireHeader::SIZE]);
+        frame
+    }
+
+    /// An attach tap that receives only zero-byte samples never learns a
+    /// header, so it stays deferred and unregistered. Its staged entries must
+    /// stay bounded by the staging budget, and the samples past the bound must
+    /// be dropped and counted. Driven synchronously, with no sleeps.
+    #[test]
+    fn empty_samples_on_a_deferred_tap_keep_staged_entries_bounded() {
+        let mgr = TransportManager::init_for_test(
+            TransportConfig {
+                node_name: "bagd_empty_samples".into(),
+                clock: Arc::new(VirtualClock::new()),
+                subscriber_buffer_size: BATCH + 4096,
+                network: None,
+            },
+            iceoryx_test_config(),
+        )
+        .unwrap();
+        let busy = "/empty/busy";
+        let quiet = "/empty/quiet";
+        let mut pub_busy = mgr
+            .create_publisher(busy, MaxSliceLen::const_new(64), 0)
+            .unwrap();
+        let mut pub_quiet = mgr
+            .create_publisher(quiet, MaxSliceLen::const_new(64), 0)
+            .unwrap();
+        let dir = tempfile::tempdir().unwrap();
+        let cfg = BagdConfig::new(
+            dir.path().join("empty.mcap"),
+            vec![TapSpec::attach(busy), TapSpec::attach(quiet)],
+        );
+        let mut rec = Recorder::setup(&mgr, cfg, &AtomicBool::new(false)).unwrap();
+        pub_busy.publish_raw(&valid_frame(0)).unwrap();
+        rec.drain_taps().unwrap();
+        rec.ensure_writer(true).unwrap();
+        assert!(rec.bag_exists());
+        let qi = rec.taps.iter().position(|t| t.topic == quiet).unwrap();
+        assert!(!rec.taps[qi].registered, "quiet tap is deferred");
+
+        // The receive queue cannot hold every sample at once, so publish and
+        // drain in batches. Nothing flushes an unregistered deferred tap, so
+        // its staging carries over from batch to batch.
+        let mut passes = 0;
+        for _ in 0..BATCHES {
+            for _ in 0..BATCH {
+                pub_quiet.publish_raw(&[]).unwrap();
+            }
+            let mut idle = 0;
+            while idle < 3 {
+                let before = rec.taps[qi].drained_total + rec.taps[qi].headerless_dropped;
+                rec.drain_taps().unwrap();
+                let after = rec.taps[qi].drained_total + rec.taps[qi].headerless_dropped;
+                idle = if after == before { idle + 1 } else { 0 };
+                passes += 1;
+                assert!(passes < 5000, "drain did not finish");
+            }
+        }
+        let sent = BATCH * BATCHES;
+        let staged = rec.taps[qi].held.len();
+        let dropped = rec.taps[qi].headerless_dropped;
+        let bound = RECORDING_TAP_STAGING_MAX_BYTES;
+        eprintln!(
+            "EMPTY passes={passes} staged={staged} dropped={dropped} bound={bound} payload_bytes={} learned={} registered={} latch_failures={}",
+            rec.taps[qi].held.byte_len(),
+            rec.taps[qi].learned.is_some(),
+            rec.taps[qi].registered,
+            rec.taps[qi].headerless_drop_latch.total_failures()
+        );
+        assert!(
+            rec.taps[qi].learned.is_none(),
+            "empty samples carry no header"
+        );
+        assert!(
+            staged <= bound,
+            "staged entries of a deferred tap receiving only empty samples must stay bounded: staged={staged} bound={bound}"
+        );
+        assert_eq!(
+            staged as u64 + dropped,
+            sent as u64,
+            "every empty sample is either staged or dropped and counted"
         );
     }
 }
