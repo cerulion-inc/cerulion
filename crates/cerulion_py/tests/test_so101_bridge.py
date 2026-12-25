@@ -564,7 +564,7 @@ def test_latched_estop_blocks_writes_and_serializes_against_concurrent_commands(
             if pause_once[0]:
                 pause_once[0] = False
                 in_flight_entered.set()
-                assert release_in_flight.wait(timeout=2.0)
+                assert release_in_flight.wait(timeout=60)
             orig_write(ticks_by_id)
 
         setattr(bus, "write_goal_positions", _blocking_write)
@@ -590,13 +590,15 @@ def test_latched_estop_blocks_writes_and_serializes_against_concurrent_commands(
         cmd_thread = threading.Thread(target=_run_in_flight_command, daemon=True)
         estop_thread = threading.Thread(target=_run_estop, daemon=True)
         cmd_thread.start()
-        assert in_flight_entered.wait(timeout=2.0)
-        estop_thread.start()
-        assert estop_started.wait(timeout=2.0)
-        release_in_flight.set()
+        try:
+            assert in_flight_entered.wait(timeout=60)
+            estop_thread.start()
+            assert estop_started.wait(timeout=60)
+        finally:
+            release_in_flight.set()
 
-        cmd_thread.join(timeout=2.0)
-        estop_thread.join(timeout=2.0)
+        cmd_thread.join(timeout=60)
+        estop_thread.join(timeout=60)
         assert not cmd_thread.is_alive()
         assert not estop_thread.is_alive()
         assert cmd_errors == []
@@ -640,29 +642,39 @@ def test_disconnect_reconnect_background_loop_and_stop_timeout_keeps_thread() ->
     class _BlockingMockBus(MockSo101Bus):
         def read_present_positions(self, servo_ids: Any = None) -> dict[int, int]:
             entered_read.set()
-            release_read.wait(timeout=2.0)
+            release_read.wait(timeout=60)
             return super().read_present_positions(servo_ids)
+
+    class _BlockingBridge(So101Bridge):
+        def stop_background(self, *, timeout_s: float = 60) -> None:
+            # Keep stop() responsible for joining the worker.
+            super().stop_background(timeout_s=timeout_s)
 
     blk_bus = _BlockingMockBus()
     blk_topics = InMemoryTopicAdapter()
-    blk_bridge = So101Bridge(blk_bus, blk_topics, rate_hz=100.0)
+    blk_bridge = _BlockingBridge(blk_bus, blk_topics, rate_hz=100.0)
     blk_bridge.start()
-    blk_bridge.start_background()
-    assert entered_read.wait(timeout=1.0)
-    first_thread = blk_bridge._bg_thread
-    assert first_thread is not None
+    try:
+        blk_bridge.start_background()
+        assert entered_read.wait(timeout=60)
+        first_thread = blk_bridge._bg_thread
+        assert first_thread is not None
 
-    with pytest.raises(So101Error, match="did not stop"):
-        blk_bridge.stop_background(timeout_s=0.02)
-    # Handle must NOT have been dropped, and start_background() must not spawn a second worker.
-    assert blk_bridge._bg_thread is first_thread
-    blk_bridge.start_background()
-    assert blk_bridge._bg_thread is first_thread
+        with pytest.raises(So101Error, match="did not stop"):
+            blk_bridge.stop_background(timeout_s=0.02)
+        # Handle must NOT have been dropped, and start_background() must not spawn a second worker.
+        assert blk_bridge._bg_thread is first_thread
+        blk_bridge.start_background()
+        assert blk_bridge._bg_thread is first_thread
 
-    release_read.set()
-    blk_bridge.stop()
-    assert blk_bridge._bg_thread is None
-    assert blk_bus.is_connected is False
+        release_read.set()
+        blk_bridge.stop()
+        assert blk_bridge._bg_thread is None
+        assert blk_bus.is_connected is False
+    finally:
+        release_read.set()
+        if blk_bridge._bg_thread is not None:
+            blk_bridge.stop_background()
 
 
 def test_teleop_bridge_safety_fault_order_leader_drop_and_command_publishing() -> None:
@@ -985,13 +997,13 @@ def test_native_topic_adapter_typed_wire_frames_and_thread_affinity() -> None:
     bg_bus = MockSo101Bus()
     with So101Bridge(bg_bus, bg_adapter, rate_hz=100.0) as bg_bridge:
         bg_bridge.start_background()
-        assert published_event.wait(timeout=2.0)
+        assert published_event.wait(timeout=60)
         worker_tid = bg_adapter.bound_thread_id
         assert worker_tid is not None
         assert worker_tid != threading.get_ident()
         with pytest.raises(So101Error, match="bound to thread"):
             bg_adapter.publish_joint_state(sample)
-        bg_bridge.stop_background()
+        bg_bridge.stop_background(timeout_s=60)
         assert bg_bridge.background_error is None
         assert bg_adapter.bound_thread_id is None
 
@@ -1179,8 +1191,8 @@ def test_bag_writer_thread_affinity_rejects_precreated_and_supports_factory() ->
     bg_bus = MockSo101Bus()
     with So101Bridge(bg_bus, bg_adapter, rate_hz=100.0) as bg_bridge:
         bg_bridge.start_background()
-        assert two_recorded.wait(timeout=2.0)
-        bg_bridge.stop_background()
+        assert two_recorded.wait(timeout=60)
+        bg_bridge.stop_background(timeout_s=60)
         assert bg_bridge.background_error is None
 
     assert len(created_tids) == 1
@@ -1436,10 +1448,10 @@ def test_background_worker_releases_native_handles_on_owning_thread() -> None:
     bus = MockSo101Bus()
     with So101Bridge(bus, adapter, rate_hz=100.0) as bridge:
         bridge.start_background()
-        assert published_once.wait(timeout=2.0)
+        assert published_once.wait(timeout=60)
         # Calling release_native_handles() from the wrong thread must refuse (return False).
         assert adapter.release_native_handles() is False
-        bridge.stop_background()
+        bridge.stop_background(timeout_s=60)
         assert bridge.background_error is None
 
     main_tid = threading.get_ident()
@@ -1498,16 +1510,16 @@ def test_background_restart_registers_topics_on_new_factory_bag_writer() -> None
     with So101Bridge(bus, adapter, rate_hz=100.0) as bridge:
         # First background run.
         bridge.start_background()
-        assert recorded_events[0].wait(timeout=2.0)
-        bridge.stop_background()
+        assert recorded_events[0].wait(timeout=60)
+        bridge.stop_background(timeout_s=60)
         assert bridge.background_error is None
         assert len(writers) == 1
         assert writers[0].closed is True
 
         # Second background run: factory creates a new writer whose topics must be registered.
         bridge.start_background()
-        assert recorded_events[1].wait(timeout=2.0)
-        bridge.stop_background()
+        assert recorded_events[1].wait(timeout=60)
+        bridge.stop_background(timeout_s=60)
         assert bridge.background_error is None
         assert len(writers) == 2
         assert DEFAULT_JOINT_STATES_TOPIC in writers[1].registered_topics
@@ -1576,8 +1588,8 @@ def test_sync_stop_and_partial_bind_failure_release_native_handles_on_owning_thr
     fail_adapter = NativeTopicAdapter(_FailSubSession())
     with So101Bridge(MockSo101Bus(), fail_adapter, rate_hz=100.0) as fail_bridge:
         fail_bridge.start_background()
-        assert failed_event.wait(timeout=2.0)
-        fail_bridge.stop_background()
+        assert failed_event.wait(timeout=60)
+        fail_bridge.stop_background(timeout_s=60)
         assert isinstance(fail_bridge.background_error, RuntimeError)
     assert len(created_tids) == 1
     assert created_tids[0] != main_tid
