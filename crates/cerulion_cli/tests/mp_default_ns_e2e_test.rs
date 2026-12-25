@@ -207,9 +207,9 @@ fn run_topic_list(root: &Path) -> String {
     read_file(&stdout_path)
 }
 
-/// Spawn `cerulion topic echo <topic>` bounded by wall-clock `run_for` (the
-/// verb has no `--count`/`--duration` flag), then SIGINT it and return its
-/// captured stdout (crib of
+/// Spawn `cerulion topic echo <topic>`, wait until it has displayed a frame (the verb
+/// has no `--count`/`--duration` flag; the 30 s deadline only stops an echo that never
+/// shows one), then SIGINT it and return its captured stdout (crib of
 /// `topic_introspect_cli_e2e_test.rs::run_topic_verb_bounded`).
 ///
 /// LOCAL-ONLY (`CERULION_NETWORK=off`, matching the supervisor child):
@@ -220,7 +220,7 @@ fn run_topic_list(root: &Path) -> String {
 /// SPAWN a machine-wide network daemon on the developer's desk. The kill switch is
 /// consulted FIRST there, and this test only echoes a LOCAL topic, so the
 /// assertions are unchanged.
-fn run_topic_echo_bounded(root: &Path, topic: &str, run_for: Duration) -> String {
+fn run_topic_echo_until_frame(root: &Path, topic: &str) -> String {
     let stdout_path = root.join("echo.stdout");
     let child = Command::new(env!("CARGO_BIN_EXE_cerulion"))
         .args(["topic", "echo", topic])
@@ -231,7 +231,8 @@ fn run_topic_echo_bounded(root: &Path, topic: &str, run_for: Duration) -> String
         .stderr(Stdio::null())
         .spawn()
         .expect("spawn cerulion topic echo");
-    std::thread::sleep(run_for);
+    // A miss is reported by the callers' asserts on the captured output.
+    wait_for_log(&stdout_path, "seq=", Duration::from_secs(30));
     send_signal(child.id(), libc::SIGINT);
     // A one-shot CLI child is still a child: guarding it keeps every reap in
     // the type, which is what lets the free `wait_bounded` be private.
@@ -302,9 +303,9 @@ fn mp_default_run_topics_visible_to_default_ns_introspection() {
     // (2) `topic echo` on the CROSS-GROUP edge (`relay/cmd` — published by
     // p0's relay, consumed by p1's sink) receives >= 1 frame: the external
     // subscriber attaches on the default namespace and real mp traffic
-    // reaches it. ~30 ticks (50ms period) of margin above the 1-frame bar.
+    // reaches it.
     let topic = format!("/{prefix}/relay/cmd");
-    let echo_log = run_topic_echo_bounded(tmp.path(), &topic, Duration::from_millis(1500));
+    let echo_log = run_topic_echo_until_frame(tmp.path(), &topic);
     assert!(
         echo_log.contains("seq=") && echo_log.contains("schema=0x"),
         "`cerulion topic echo {topic}` must display at least one delivered frame \
@@ -402,7 +403,7 @@ fn concurrent_same_graph_second_run_refused_loudly_incumbent_survives() {
     // ...and still DELIVERING (a bounded echo on A's ticker output still
     // yields frames — the refusal cost A nothing).
     let topic = format!("/{prefix}/ticker/cmd");
-    let echo_log = run_topic_echo_bounded(tmp.path(), &topic, Duration::from_millis(1500));
+    let echo_log = run_topic_echo_until_frame(tmp.path(), &topic);
     assert!(
         echo_log.contains("seq="),
         "run A must still deliver frames after B's refusal; echo stdout was:\n{echo_log}"

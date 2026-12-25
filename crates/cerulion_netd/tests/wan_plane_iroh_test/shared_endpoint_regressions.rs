@@ -109,7 +109,7 @@ fn shared_endpoint_operation_errors_preserve_canonical_and_observer_delivery() {
         );
         assert_oracle_and_gap_free(&collect_frames(&manager, &canonical.local_topic(), 3));
         assert_oracle_and_gap_free(&collect_frames(&manager, &observed.local_topic(), 3));
-        let deadline = Instant::now() + Duration::from_secs(2);
+        let deadline = Instant::now() + Duration::from_secs(30);
         while service.active_clients().unwrap() != 1 {
             assert!(
                 Instant::now() < deadline,

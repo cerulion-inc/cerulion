@@ -1687,7 +1687,8 @@ nodes:
                 ready += chunk
             else:
                 assert os.write(write_fd, ring) == len(ring)
-            out, err = child.communicate(timeout=30)
+            # Longer than the fixture's 30 s step, so its own error names a missed wake.
+            out, err = child.communicate(timeout=60)
         finally:
             if child.poll() is None:
                 child.kill()
