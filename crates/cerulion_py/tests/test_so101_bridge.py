@@ -1206,8 +1206,8 @@ def test_background_accepts_native_bag_writer_created_on_main_thread(tmp_path: P
         assert bridge.background_error is None
     writer.finalize()
     with cerulion.open_bag(path) as bag:
-        topics = {topic.name for topic in bag.topics()}
-    assert DEFAULT_JOINT_STATES_TOPIC in topics
+        counts = {topic.name: topic.count for topic in bag.topics()}
+    assert counts.get(DEFAULT_JOINT_STATES_TOPIC, 0) >= 1
 
 
 def test_native_topic_adapter_uses_real_cerulion_message_schema_attributes(

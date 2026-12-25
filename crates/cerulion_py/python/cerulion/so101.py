@@ -15,6 +15,7 @@ import importlib
 import json
 import math
 import struct
+import sys
 import threading
 import time
 import types
@@ -1165,11 +1166,12 @@ def _is_sendable_native_bag_writer(writer: Any) -> bool:
     thread can record and finalize on another. Other writer objects passed to
     ``NativeTopicAdapter`` keep the thread-affinity check.
     """
-    cls = type(writer)
-    return cls.__name__ == "BagWriter" and cls.__module__ in (
-        "cerulion._bag",
-        "cerulion._native",
-    )
+    for module_name in ("cerulion._bag", "cerulion._native"):
+        module = sys.modules.get(module_name)
+        cls = getattr(module, "BagWriter", None)
+        if isinstance(cls, type) and isinstance(writer, cls):
+            return True
+    return False
 
 
 class NativeTopicAdapter:
