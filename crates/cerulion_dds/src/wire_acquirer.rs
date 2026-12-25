@@ -1202,13 +1202,14 @@ mod tests {
 
     /// The FINAL slice is clamped to the remaining budget: with a slice far
     /// larger than the budget, a never-ready waiter still returns at ~budget,
-    /// not at ~slice (pre-clamp this would burn the whole 5 s slice).
+    /// not at ~slice (pre-clamp this would burn the whole 60 s slice, and the
+    /// 5 s bound is well under it and well over a stalled machine).
     #[test]
     fn poll_wait_budget_clamps_the_final_slice() {
         let started = std::time::Instant::now();
         let ok = smol::block_on(poll_wait(
             Duration::from_millis(100),
-            Duration::from_secs(5),
+            Duration::from_secs(60),
             std::future::pending::<()>,
         ));
         let elapsed = started.elapsed();
@@ -1218,9 +1219,9 @@ mod tests {
             "full budget consumed"
         );
         assert!(
-            elapsed < Duration::from_millis(2500),
-            "the slice must be clamped to the budget — ~100 ms, never the 5 s \
-             slice (got {elapsed:?}; generous VM margin)"
+            elapsed < Duration::from_secs(5),
+            "the slice must be clamped to the budget, ~100 ms, never the 60 s \
+             slice (got {elapsed:?})"
         );
     }
 
@@ -1280,7 +1281,9 @@ mod tests {
 
     /// Composition pin: a wait started near wall exhaustion is bounded by the
     /// REMAINING wall time, not the 2 s WARM base — the clamped budget feeds
-    /// `poll_wait`, which times out at the (clamped) cumulative budget.
+    /// `poll_wait`, which times out at the (clamped) cumulative budget. The
+    /// bound is counted in fresh futures made, not in seconds: one 250 ms slice
+    /// covers the ~60 ms left, while the 2 s base would make about eight.
     #[test]
     fn deadline_clamped_wait_is_bounded_by_remaining_wall() {
         let started = Instant::now();
@@ -1290,17 +1293,17 @@ mod tests {
             budget <= Duration::from_millis(60),
             "the wait budget must be the remaining wall, not the WARM base (got {budget:?})"
         );
-        let ok = smol::block_on(poll_wait(
-            budget,
-            WAIT_POLL_SLICE,
-            std::future::pending::<()>,
-        ));
-        let elapsed = started.elapsed();
+        let makes = std::cell::Cell::new(0u32);
+        let ok = smol::block_on(poll_wait(budget, WAIT_POLL_SLICE, || {
+            makes.set(makes.get() + 1);
+            std::future::pending::<()>()
+        }));
         assert!(!ok, "a never-ready waiter on a clamped budget times out");
         assert!(
-            elapsed < Duration::from_millis(1500),
+            makes.get() <= 2,
             "bounded by the ~60 ms remaining wall, never the 2 s WARM base \
-             (got {elapsed:?}; generous VM margin)"
+             (made {} futures)",
+            makes.get()
         );
     }
 }
