@@ -818,8 +818,10 @@ mod tests {
     #[test]
     fn retry_while_addr_in_use_succeeds_after_two_failures() {
         let mut calls = 0;
+        // A wait far above the retries: a paused runner must not use it up. The
+        // loop ends on success, so it costs nothing.
         let value =
-            retry_while_addr_in_use(Duration::from_secs(1), Duration::from_millis(1), || {
+            retry_while_addr_in_use(Duration::from_secs(60), Duration::from_millis(1), || {
                 calls += 1;
                 if calls <= 2 {
                     Err(io::Error::new(io::ErrorKind::AddrInUse, "busy"))
@@ -885,8 +887,10 @@ mod tests {
             drop(listener);
         });
 
+        // The wait only stops a stuck test: the retry returns as soon as the closer
+        // thread has dropped the listener, even if that thread was paused first.
         let listener =
-            retry_while_addr_in_use(Duration::from_secs(2), Duration::from_millis(10), || {
+            retry_while_addr_in_use(Duration::from_secs(60), Duration::from_millis(10), || {
                 UnixListener::bind_addr(&addr)
             })
             .unwrap();
