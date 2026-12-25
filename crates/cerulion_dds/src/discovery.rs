@@ -1304,6 +1304,93 @@ mod tests {
         assert_eq!(fqns, vec!["/humble_talker", "/robot/jazzy_listener"]);
     }
 
+    /// Records (level, message) of every event from this crate.
+    #[derive(Clone, Default)]
+    struct LevelCapture(std::sync::Arc<std::sync::Mutex<Vec<(tracing::Level, String)>>>);
+
+    struct MessageVisitor(String);
+    impl tracing::field::Visit for MessageVisitor {
+        fn record_debug(&mut self, field: &tracing::field::Field, value: &dyn std::fmt::Debug) {
+            if field.name() == "message" {
+                self.0 = format!("{value:?}");
+            }
+        }
+    }
+
+    impl tracing::Subscriber for LevelCapture {
+        fn enabled(&self, _metadata: &tracing::Metadata<'_>) -> bool {
+            true
+        }
+        fn new_span(&self, _span: &tracing::span::Attributes<'_>) -> tracing::span::Id {
+            tracing::span::Id::from_u64(1)
+        }
+        fn record(&self, _span: &tracing::span::Id, _values: &tracing::span::Record<'_>) {}
+        fn record_follows_from(&self, _span: &tracing::span::Id, _follows: &tracing::span::Id) {}
+        fn event(&self, event: &tracing::Event<'_>) {
+            let mut visitor = MessageVisitor(String::new());
+            event.record(&mut visitor);
+            self.0
+                .lock()
+                .unwrap()
+                .push((*event.metadata().level(), visitor.0));
+        }
+        fn enter(&self, _span: &tracing::span::Id) {}
+        fn exit(&self, _span: &tracing::span::Id) {}
+    }
+
+    /// Consecutive malformed ros_discovery_info samples after the first loud
+    /// one are logged at debug, never at warn or info, so a sustained stream
+    /// of bad samples cannot flood the log.
+    #[test]
+    fn consecutive_malformed_pei_samples_stay_at_debug_level() {
+        let capture = LevelCapture::default();
+        let events = capture.0.clone();
+        let (dds_tx, dds_rx) = async_channel::unbounded::<DomainParticipantStatusEvent>();
+        let (pei_tx, pei_rx) = async_channel::unbounded::<Result<DecodedPei, String>>();
+        for n in 0..4 {
+            pei_tx
+                .send_blocking(Err(format!("malformed sample {n}")))
+                .expect("send malformed");
+        }
+        drop(pei_tx);
+        drop(dds_tx);
+        let deadline = Instant::now() + Duration::from_secs(10);
+        let (_nodes, _parts, decode_failures, _decoded, _closed) =
+            tracing::subscriber::with_default(capture, || {
+                smol::block_on(collect_live_streams(dds_rx, pei_rx, deadline))
+            });
+        assert_eq!(decode_failures, 4);
+
+        let events = events.lock().unwrap().clone();
+        let rejected: Vec<&(tracing::Level, String)> = events
+            .iter()
+            .filter(|(_, msg)| msg.contains("rejected ros_discovery_info sample"))
+            .collect();
+        let suppressed: Vec<&&(tracing::Level, String)> = rejected
+            .iter()
+            .filter(|(_, msg)| msg.contains("(suppressed)"))
+            .collect();
+        assert!(
+            suppressed.len() >= 2,
+            "at least two consecutive malformed samples must be suppressed, got {events:?}"
+        );
+        for (level, msg) in &suppressed {
+            assert_eq!(
+                *level,
+                tracing::Level::DEBUG,
+                "suppressed malformed sample must log at debug, got {level} for {msg}"
+            );
+        }
+        let loud = rejected
+            .iter()
+            .filter(|(level, msg)| *level == tracing::Level::WARN && !msg.contains("(suppressed)"))
+            .count();
+        assert_eq!(
+            loud, 1,
+            "only the first malformed sample of a run is warned, got {events:?}"
+        );
+    }
+
     /// Only a deserialization error is a ros_discovery_info decode failure;
     /// poisoned, internal and unknown-key reader errors are not.
     #[test]
