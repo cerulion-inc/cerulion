@@ -5075,6 +5075,7 @@ fn a_trigger_before_registration_skips_the_predicted_plan() {
             (ret, !gc_ptrs[0].is_null())
         };
         // Teach the learner a regular 10 ms period.
+        let mut next_publish = Instant::now();
         for k in 0..30u32 {
             let msg = CPoint {
                 x: f64::from(k),
@@ -5106,7 +5107,15 @@ fn a_trigger_before_registration_skips_the_predicted_plan() {
                     break;
                 }
             }
-            std::thread::sleep(Duration::from_millis(10));
+            // Pace on an absolute deadline so the time spent in wait and
+            // take does not stretch the 10 ms period the learner sees.
+            next_publish += Duration::from_millis(10);
+            // A stall longer than the period restarts the schedule instead
+            // of publishing a burst to catch up.
+            next_publish = next_publish.max(Instant::now());
+            while Instant::now() < next_publish {
+                std::hint::spin_loop();
+            }
         }
         // Keep the 10 ms publisher running, so the learner keeps
         // predicting while the waits below block.
@@ -5120,13 +5129,20 @@ fn a_trigger_before_registration_skips_the_predicted_plan() {
                     y: 0.0,
                     z: 0.0,
                 };
+                let mut next = Instant::now();
                 while !stop.load(Ordering::Relaxed) {
                     let _ = rmw_publish(
                         p as *mut ffi::rmw_publisher_t,
                         &msg as *const _ as *const c_void,
                         std::ptr::null_mut(),
                     );
-                    std::thread::sleep(Duration::from_millis(10));
+                    // Deadline pacing keeps the feeder's period near 10 ms
+                    // even when a sleep would overshoot under runner load.
+                    next += Duration::from_millis(10);
+                    next = next.max(Instant::now());
+                    while Instant::now() < next && !stop.load(Ordering::Relaxed) {
+                        std::hint::spin_loop();
+                    }
                 }
             })
         };
@@ -5151,11 +5167,20 @@ fn a_trigger_before_registration_skips_the_predicted_plan() {
         // Control: waits that block with no guard trigger. A prediction
         // that is due shows as a predicted park.
         let parks_before = data.predicted_parks.load(Ordering::Relaxed);
-        for _ in 0..20 {
-            let _ = wait(50);
-            drain();
+        let mut parks_control = parks_before;
+        // Up to five rounds of 20 control waits. One round can miss a
+        // predicted park when the learner is still settling, and the
+        // rounds stop as soon as one predicted park is recorded.
+        for _ in 0..5 {
+            for _ in 0..20 {
+                let _ = wait(50);
+                drain();
+            }
+            parks_control = data.predicted_parks.load(Ordering::Relaxed);
+            if parks_control > parks_before {
+                break;
+            }
         }
-        let parks_control = data.predicted_parks.load(Ordering::Relaxed);
         if parks_control <= parks_before {
             stop.store(true, Ordering::Relaxed);
             feeder.join().unwrap();
