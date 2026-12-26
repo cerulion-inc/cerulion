@@ -136,6 +136,15 @@ jobs:
       - name: Gate (expected state for this distro)
         run: bash tools/ci/rmw-distros/gate.sh "${{ matrix.distro }}"
 
+      - name: Upload Jazzy rmw library for cross-distro refusal check
+        if: matrix.distro == 'jazzy'
+        uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
+        with:
+          name: rmw-jazzy-so
+          path: target/release/librmw_cerulion.so
+          if-no-files-found: error
+          retention-days: 1
+
       # `gh` and `jq` are on every hosted runner image and on NEITHER of the
       # ros:<distro>-ros-base images this lane runs in, so the prune step below
       # died at its first `gh cache list` the moment the policy enabled this
@@ -383,3 +392,53 @@ jobs:
             || { echo "::error::the POLICY line that names the deferred tests is absent"; exit 1; }
 
           echo "Foxy aarch64 (QEMU) PASSED: planted-failure self-test + real arm64 compile + symbol audit + staged-library digest + 4 fresh-process rclpy exchanges + wrong-payload self-test (glibc 2.31, aarch64)."
+
+  jazzy_refused_under_humble:
+    name: Jazzy rmw refused under ROS 2 Humble
+    needs: [lane]
+    runs-on: ubuntu-latest
+    permissions:
+      contents: read
+    timeout-minutes: 15
+    container:
+      image: ros:humble-ros-base
+      options: --shm-size=1g
+    steps:
+      - name: Download Jazzy-built librmw_cerulion.so
+        uses: actions/download-artifact@9000827ccba6bdab643e8b6fd33ac0654aef8333 # v8.0.2
+        with:
+          name: rmw-jazzy-so
+          path: /tmp/jazzy-rmw
+      - name: Verify Jazzy library refuses to load under ROS_DISTRO=humble
+        shell: bash
+        run: |
+          set -euo pipefail
+          so="/tmp/jazzy-rmw/librmw_cerulion.so"
+          [ -f "$so" ] || { echo "::error::missing $so"; exit 1; }
+          prefix="/tmp/jazzy-prefix"
+          mkdir -p "$prefix/lib"
+          cp "$so" "$prefix/lib/librmw_cerulion.so"
+          set +u; source /opt/ros/humble/setup.bash; set -u
+          [ "${ROS_DISTRO:-}" = "humble" ] || { echo "::error::expected ROS_DISTRO=humble, got ${ROS_DISTRO:-}"; exit 1; }
+          log="/tmp/refusal.log"
+          set +e
+          RMW_IMPLEMENTATION=rmw_cerulion \
+            LD_LIBRARY_PATH="$prefix/lib:${LD_LIBRARY_PATH:-}" \
+            AMENT_PREFIX_PATH="$prefix:${AMENT_PREFIX_PATH:-}" \
+            python3 -c "import rclpy; rclpy.init()" >"$log" 2>&1
+          rc=$?
+          set -e
+          cat "$log"
+          if [ "$rc" -eq 0 ]; then
+            echo "::error::Jazzy librmw_cerulion.so unexpectedly succeeded under ROS_DISTRO=humble"
+            exit 1
+          fi
+          if [ "$rc" -ge 128 ]; then
+            echo "::error::Jazzy librmw_cerulion.so crashed with signal $((rc - 128)) instead of refusing cleanly"
+            exit 1
+          fi
+          grep -Fq "built for a DIFFERENT ROS distro" "$log" || { echo "::error::missing distro mismatch refusal text"; exit 1; }
+          grep -Fq "cerulion-rmw-humble" "$log" || { echo "::error::refusal error did not name cerulion-rmw-humble"; exit 1; }
+          grep -Fq "baked_ros_distro=jazzy" "$log" || { echo "::error::refusal error did not name baked_ros_distro=jazzy"; exit 1; }
+          grep -Fq "runtime_ros_distro=humble" "$log" || { echo "::error::refusal error did not name runtime_ros_distro=humble"; exit 1; }
+          echo "CROSS-DISTRO REFUSAL OK: Jazzy librmw_cerulion.so refused cleanly under ROS_DISTRO=humble (rc=$rc)"

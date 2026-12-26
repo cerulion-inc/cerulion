@@ -103,6 +103,18 @@ pub const HEAPHOOK_FILENAME: &str = "libcerulion_heaphook.so";
 /// Env var overriding the `current_exe()`-relative lib-dir resolution.
 pub const LIB_DIR_ENV: &str = "CERULION_LIB_DIR";
 
+/// System directory where the `cerulion-rmw-humble` Debian package installs
+/// its `librmw_cerulion.so`, beside the main package's Jazzy library in
+/// `/usr/bin`.
+pub const HUMBLE_RMW_LIB_DIR: &str = "/usr/lib/cerulion/rmw/humble";
+
+/// Debian package shipping the ROS 2 Humble `librmw_cerulion.so`.
+pub const HUMBLE_RMW_PACKAGE: &str = "cerulion-rmw-humble";
+
+/// Maximum file size read when inspecting `librmw_cerulion.so` for its
+/// embedded build-distro stamp (matches `HEAPHOOK_INSPECT_LIMIT`).
+const RMW_INSPECT_LIMIT: u64 = HEAPHOOK_INSPECT_LIMIT;
+
 /// The `--adopt-take` launcher flag — Cerulion's
 /// OWN flag, recognized only as a LEADING token right after
 /// `cerulion ros2 run|launch` (before the first forwarded argument), so the
@@ -1521,28 +1533,184 @@ pub struct Ros2Plan {
     pub inspected: Vec<InspectedFile>,
 }
 
-/// Resolve the Cerulion lib dir: `$CERULION_LIB_DIR` (absolutized) when set,
-/// else the directory of the running `cerulion` binary (`current_exe()`),
-/// which is where `cargo` drops the cdylibs.
-pub fn resolve_lib_dir() -> CliResult<PathBuf> {
-    if let Some(raw) = std::env::var_os(LIB_DIR_ENV) {
+/// Resolved library directories for a ROS 2 child process.
+///
+/// The `cerulion-rmw-humble` Debian package installs only `librmw_cerulion.so`
+/// under `/usr/lib/cerulion/rmw/humble/`, while `libcerulion_heaphook.so`
+/// stays beside the `cerulion` binary in `/usr/bin`. When `CERULION_LIB_DIR`
+/// is set, both fields point to that directory (matching archive installs).
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct LibDirs {
+    pub rmw_dir: PathBuf,
+    pub hook_dir: PathBuf,
+}
+
+/// Normalize the active ROS 2 distribution from `ROS_DISTRO` and `ROS_VERSION`.
+/// Returns `None` when `ROS_DISTRO` is unset/empty or `ROS_VERSION` is `1`.
+pub fn active_ros2_distro(distro: Option<&str>, version: Option<&str>) -> Option<String> {
+    if version.map(str::trim) == Some("1") {
+        return None;
+    }
+    let trimmed = distro?.trim();
+    if trimmed.is_empty() {
+        return None;
+    }
+    Some(trimmed.to_ascii_lowercase())
+}
+
+fn current_ros2_distro() -> Option<String> {
+    let distro = std::env::var("ROS_DISTRO").ok();
+    let version = std::env::var("ROS_VERSION").ok();
+    active_ros2_distro(distro.as_deref(), version.as_deref())
+}
+
+/// Parse the baked ROS 2 distro claim from `librmw_cerulion.so` bytes.
+///
+/// Every built `librmw_cerulion.so` embeds `distro=<claim> bindings=generated caps=`
+/// or `distro=<claim> bindings=vendored caps=` via `rmw_cerulion::era::built_for`.
+/// Returns `None` if no valid build stamp is present (for example in a dummy stub).
+pub fn parse_rmw_baked_distro(bytes: &[u8]) -> Option<String> {
+    const MARKERS: [&[u8]; 2] = [b" bindings=generated caps=", b" bindings=vendored caps="];
+    const PREFIX: &[u8] = b"distro=";
+    for marker in MARKERS {
+        let mut search_from = 0usize;
+        while let Some(rel) = bytes[search_from..]
+            .windows(marker.len())
+            .position(|w| w == marker)
+        {
+            let marker_pos = search_from + rel;
+            let lookback_start = marker_pos.saturating_sub(64);
+            let window = &bytes[lookback_start..marker_pos];
+            if let Some(pref_rel) = window.windows(PREFIX.len()).rposition(|w| w == PREFIX) {
+                let claim_bytes = &window[pref_rel + PREFIX.len()..];
+                if !claim_bytes.is_empty()
+                    && claim_bytes
+                        .iter()
+                        .all(|b| b.is_ascii_graphic() && !b.is_ascii_whitespace())
+                {
+                    if let Ok(claim) = std::str::from_utf8(claim_bytes) {
+                        return Some(claim.to_ascii_lowercase());
+                    }
+                }
+            }
+            search_from = marker_pos + marker.len();
+        }
+    }
+    None
+}
+
+/// Read a bounded prefix of `path` and extract its baked ROS 2 distro claim.
+pub fn inspect_rmw_baked_distro(path: &Path) -> Option<String> {
+    use std::io::Read;
+    let file = std::fs::File::open(path).ok()?;
+    let meta = file.metadata().ok()?;
+    if !meta.is_file() || meta.len() > RMW_INSPECT_LIMIT {
+        return None;
+    }
+    let mut bytes = Vec::with_capacity(usize::try_from(meta.len()).unwrap_or(0));
+    file.take(RMW_INSPECT_LIMIT).read_to_end(&mut bytes).ok()?;
+    parse_rmw_baked_distro(&bytes)
+}
+
+/// Whether a library baked for `baked` is ABI-compatible with a `runtime` ROS 2
+/// distribution (matching `rmw_cerulion::era::classify_distro_pair`).
+pub fn rmw_distro_compatible(baked: &str, runtime: &str) -> bool {
+    let baked = baked.trim().to_ascii_lowercase();
+    let runtime = runtime.trim().to_ascii_lowercase();
+    if baked.is_empty() || runtime.is_empty() {
+        return true;
+    }
+    if baked == "vendored-dev" {
+        return matches!(runtime.as_str(), "lyrical" | "rolling");
+    }
+    if let Some(era_token) = baked.strip_prefix("era:") {
+        return match era_token {
+            "jazzy" => runtime == "jazzy",
+            "lyrical" => matches!(runtime.as_str(), "lyrical" | "rolling"),
+            _ => false,
+        };
+    }
+    baked == runtime
+        || matches!(
+            (baked.as_str(), runtime.as_str()),
+            ("lyrical", "rolling") | ("rolling", "lyrical")
+        )
+}
+
+/// Pure resolver over explicit env/path inputs (tested directly without mutating
+/// process environment or system paths).
+pub fn resolve_lib_dirs_from(
+    lib_dir_env: Option<&OsStr>,
+    ros_distro: Option<&str>,
+    ros_version: Option<&str>,
+    exe_dir: Option<&Path>,
+    humble_system_dir: &Path,
+) -> CliResult<LibDirs> {
+    if let Some(raw) = lib_dir_env {
         if raw.is_empty() {
             return Err(CliError::Validation(format!(
-                "{LIB_DIR_ENV} is set but empty — unset it to use the default (the `cerulion` \
+                "{LIB_DIR_ENV} is set but empty: unset it to use the default (the `cerulion` \
                  binary's directory) or point it at the directory containing {RMW_LIB_FILENAME}"
             )));
         }
-        return Ok(std::path::absolute(PathBuf::from(raw))?);
+        let dir = std::path::absolute(PathBuf::from(raw))?;
+        return Ok(LibDirs {
+            rmw_dir: dir.clone(),
+            hook_dir: dir,
+        });
     }
+    let Some(exe_dir) = exe_dir else {
+        return Err(CliError::Validation(format!(
+            "cannot resolve the Cerulion lib dir: the running binary has no parent directory; set \
+             {LIB_DIR_ENV} to the directory containing {RMW_LIB_FILENAME}"
+        )));
+    };
+    let hook_dir = exe_dir.to_path_buf();
+    let rmw_dir = match active_ros2_distro(ros_distro, ros_version).as_deref() {
+        Some("humble") => {
+            if humble_system_dir.join(RMW_LIB_FILENAME).exists() {
+                humble_system_dir.to_path_buf()
+            } else {
+                // Support archive installs and local Humble builds that place a
+                // Humble-built librmw_cerulion.so beside the binary, while NEVER
+                // falling through to a Jazzy or unidentified library.
+                let beside = exe_dir.join(RMW_LIB_FILENAME);
+                if beside.exists() && inspect_rmw_baked_distro(&beside).as_deref() == Some("humble")
+                {
+                    exe_dir.to_path_buf()
+                } else {
+                    humble_system_dir.to_path_buf()
+                }
+            }
+        }
+        _ => exe_dir.to_path_buf(),
+    };
+    Ok(LibDirs { rmw_dir, hook_dir })
+}
+
+/// Resolve both the rmw library directory (selected by `ROS_DISTRO` when
+/// `CERULION_LIB_DIR` is unset) and the heap-hook directory (beside the
+/// running `cerulion` binary unless `CERULION_LIB_DIR` overrides both).
+pub fn resolve_lib_dirs() -> CliResult<LibDirs> {
+    let env_val = std::env::var_os(LIB_DIR_ENV);
+    let distro = std::env::var("ROS_DISTRO").ok();
+    let version = std::env::var("ROS_VERSION").ok();
     let exe = std::env::current_exe()?;
-    match exe.parent() {
-        Some(dir) => Ok(dir.to_path_buf()),
-        None => Err(CliError::Validation(format!(
-            "cannot resolve the Cerulion lib dir: `{}` has no parent directory — set \
-             {LIB_DIR_ENV} to the directory containing {RMW_LIB_FILENAME}",
-            exe.display()
-        ))),
-    }
+    resolve_lib_dirs_from(
+        env_val.as_deref(),
+        distro.as_deref(),
+        version.as_deref(),
+        exe.parent(),
+        Path::new(HUMBLE_RMW_LIB_DIR),
+    )
+}
+
+/// Resolve the Cerulion rmw lib dir: `$CERULION_LIB_DIR` (absolutized) when set,
+/// else selected by `ROS_DISTRO` (Humble uses `/usr/lib/cerulion/rmw/humble`
+/// unless a Humble-built library sits beside the binary; Jazzy and other distros
+/// use the binary's directory).
+pub fn resolve_lib_dir() -> CliResult<PathBuf> {
+    resolve_lib_dirs().map(|d| d.rmw_dir)
 }
 
 /// Resolve (and if needed CREATE) the minimal ament prefix whose
@@ -1675,12 +1843,18 @@ pub fn stage_ament_prefix_under(state_dir: &Path, lib_dir: &Path) -> CliResult<P
 #[cfg(unix)]
 pub fn plan_ros2_passthrough(verb: Ros2NativeVerb, args: &[OsString]) -> CliResult<Ros2Plan> {
     let (delivery, rest) = split_delivery_flags(verb, args)?;
-    let lib_dir = resolve_lib_dir()?;
-    refuse_adopt_take_if_requested(&rest, &lib_dir)?;
+    let dirs = resolve_lib_dirs()?;
+    refuse_adopt_take_if_requested_with_hook_dir(&rest, &dirs.rmw_dir, &dirs.hook_dir)?;
     let env = delivery_environment(verb, delivery)?;
-    let ament_prefix = stage_ament_prefix(&lib_dir)?;
-    let mut plan =
-        build_plan_with_adopt_gate(verb, &rest, &lib_dir, &ament_prefix, HostAbi::current())?;
+    let ament_prefix = stage_ament_prefix(&dirs.rmw_dir)?;
+    let mut plan = build_plan_with_adopt_gate(
+        verb,
+        &rest,
+        &dirs.rmw_dir,
+        &dirs.hook_dir,
+        &ament_prefix,
+        HostAbi::current(),
+    )?;
     plan.env.extend(env);
     Ok(plan)
 }
@@ -1693,10 +1867,19 @@ pub fn plan_ros2_passthrough(verb: Ros2NativeVerb, args: &[OsString]) -> CliResu
 /// Both render the IDENTICAL message: the prefix path comes from
 /// [`ament_prefix_path`], which is what the staging would have produced.
 pub fn refuse_adopt_take_if_requested(args: &[OsString], lib_dir: &Path) -> CliResult<()> {
+    refuse_adopt_take_if_requested_with_hook_dir(args, lib_dir, lib_dir)
+}
+
+pub fn refuse_adopt_take_if_requested_with_hook_dir(
+    args: &[OsString],
+    lib_dir: &Path,
+    hook_dir: &Path,
+) -> CliResult<()> {
     if split_adopt_take_flag(args).0 {
         let prefix = ament_prefix_path(lib_dir);
         return Err(refuse_adopt_take_under_the_ros2_cli(
             lib_dir,
+            hook_dir,
             prefix.as_deref(),
         ));
     }
@@ -1739,17 +1922,39 @@ pub fn build_ros2_passthrough_plan_for_host(
     ament_prefix: &Path,
     host: HostAbi,
 ) -> CliResult<Ros2Plan> {
+    build_ros2_passthrough_plan_for_host_with_hook_dir(
+        verb,
+        args,
+        lib_dir,
+        lib_dir,
+        ament_prefix,
+        host,
+    )
+}
+
+/// Like [`build_ros2_passthrough_plan_for_host`], with separate directories
+/// for `librmw_cerulion.so` and `libcerulion_heaphook.so` (the Debian
+/// package layout for non-Jazzy distros such as Humble).
+pub fn build_ros2_passthrough_plan_for_host_with_hook_dir(
+    verb: Ros2NativeVerb,
+    args: &[OsString],
+    lib_dir: &Path,
+    hook_dir: &Path,
+    ament_prefix: &Path,
+    host: HostAbi,
+) -> CliResult<Ros2Plan> {
     // Cerulion's leading delivery flags come off first; everything after them
     // is handled exactly as before (`--adopt-take` refused, the rest verbatim).
     let (delivery, args) = split_delivery_flags(verb, args)?;
     if split_adopt_take_flag(&args).0 {
         return Err(refuse_adopt_take_under_the_ros2_cli(
             lib_dir,
+            hook_dir,
             Some(ament_prefix),
         ));
     }
     let delivery_env = delivery_environment(verb, delivery)?;
-    let mut plan = build_plan_with_adopt_gate(verb, &args, lib_dir, ament_prefix, host)?;
+    let mut plan = build_plan_with_adopt_gate(verb, &args, lib_dir, hook_dir, ament_prefix, host)?;
     plan.env.extend(delivery_env);
     Ok(plan)
 }
@@ -1772,7 +1977,7 @@ pub fn build_ros2_passthrough_plan_skipping_the_two_hop_refusal_for_test(
     ament_prefix: &Path,
     host: HostAbi,
 ) -> CliResult<Ros2Plan> {
-    build_plan_with_adopt_gate(verb, args, lib_dir, ament_prefix, host)
+    build_plan_with_adopt_gate(verb, args, lib_dir, lib_dir, ament_prefix, host)
 }
 
 /// POSIX-shell-quote one interpolated path for the direct-launch recipe.
@@ -1919,8 +2124,12 @@ enum RecipeAment<'a> {
     Unresolvable,
 }
 
-fn refuse_adopt_take_under_the_ros2_cli(lib_dir: &Path, ament_prefix: Option<&Path>) -> CliError {
-    let hook_path = lib_dir.join(HEAPHOOK_FILENAME);
+fn refuse_adopt_take_under_the_ros2_cli(
+    lib_dir: &Path,
+    hook_dir: &Path,
+    ament_prefix: Option<&Path>,
+) -> CliError {
+    let hook_path = hook_dir.join(HEAPHOOK_FILENAME);
     let ament_kind = match ament_prefix {
         Some(p) => RecipeAment::Staged(p),
         // No home directory resolves, so the prefix has no path to name.
@@ -1991,6 +2200,7 @@ fn build_plan_with_adopt_gate(
     verb: Ros2NativeVerb,
     args: &[OsString],
     lib_dir: &Path,
+    hook_dir: &Path,
     ament_prefix: &Path,
     host: HostAbi,
 ) -> CliResult<Ros2Plan> {
@@ -2010,8 +2220,9 @@ fn build_plan_with_adopt_gate(
             host.describe()
         )));
     }
-    let mut env = stage_base_child_env(
+    let mut env = stage_base_child_env_with_hook_dir(
         lib_dir,
+        hook_dir,
         ament_prefix,
         if adopt_take {
             AdoptTakeGate::Ran
@@ -2034,7 +2245,7 @@ fn build_plan_with_adopt_gate(
         // behind a flag that promised adoption (the rmw would warn once
         // and degrade — visibly, but the launcher can refuse BEFORE the
         // robot is running on the wrong path).
-        let hook_path = lib_dir.join(HEAPHOOK_FILENAME);
+        let hook_path = hook_dir.join(HEAPHOOK_FILENAME);
         let staged: Vec<PathBuf> = env
             .iter()
             .find(|(k, _)| k == "LD_PRELOAD")
@@ -2801,6 +3012,17 @@ pub fn stage_base_child_env(
     ament_prefix: &Path,
     gate: AdoptTakeGate,
 ) -> CliResult<Vec<(String, String)>> {
+    stage_base_child_env_with_hook_dir(lib_dir, lib_dir, ament_prefix, gate)
+}
+
+/// Like [`stage_base_child_env`], with separate directories for
+/// `librmw_cerulion.so` and `libcerulion_heaphook.so`.
+pub fn stage_base_child_env_with_hook_dir(
+    lib_dir: &Path,
+    hook_dir: &Path,
+    ament_prefix: &Path,
+    gate: AdoptTakeGate,
+) -> CliResult<Vec<(String, String)>> {
     // The rmw arms adoption from
     // `CERULION_RMW_ADOPT_TAKE` alone, so an ambient arming value in the
     // launcher's environment would arm the child without the host, hook and
@@ -2832,9 +3054,10 @@ pub fn stage_base_child_env(
     }
     let rmw_lib = lib_dir.join(RMW_LIB_FILENAME);
     if !rmw_lib.exists() {
-        return Err(CliError::Validation(missing_rmw_lib_message(
+        return Err(CliError::Validation(missing_rmw_lib_message_for_distro(
             HostAbi::current().os,
             &rmw_lib,
+            current_ros2_distro().as_deref(),
         )));
     }
     let mut env: Vec<(String, String)> = Vec::new();
@@ -2847,13 +3070,23 @@ pub fn stage_base_child_env(
         "AMENT_PREFIX_PATH".to_string(),
         prepend_path_var(&ament_prefix.display().to_string(), "AMENT_PREFIX_PATH"),
     ));
-    let hook_path = lib_dir.join(HEAPHOOK_FILENAME);
+    let hook_path = hook_dir.join(HEAPHOOK_FILENAME);
     let hook_exists = hook_path.exists();
-    match decide_preload(
-        std::env::var_os(ROS2_PRELOAD_ENV).as_deref(),
-        lib_dir,
-        hook_exists,
-    )? {
+    let preload_env = std::env::var_os(ROS2_PRELOAD_ENV);
+    let preload_disabled = preload_env
+        .as_deref()
+        .is_some_and(|v| v == "off" || v == "none");
+    if !hook_exists
+        && !preload_disabled
+        && std::env::var_os(LIB_DIR_ENV).is_some_and(|v| !v.is_empty())
+    {
+        tracing::warn!(
+            lib_dir = %hook_dir.display(),
+            heaphook = HEAPHOOK_FILENAME,
+            "CERULION_LIB_DIR does not contain libcerulion_heaphook.so; skipping heap-hook preload without falling back to an installed copy"
+        );
+    }
+    match decide_preload(preload_env.as_deref(), hook_dir, hook_exists)? {
         PreloadDecision::None => {}
         PreloadDecision::Inject(sos) => {
             // EVERY entry is existence-checked — the explicit one AND the
@@ -3005,11 +3238,32 @@ pub fn exec_ros2(_plan: &Ros2Plan) -> CliError {
 /// on every host. Both keep `LIB_MISSING_PREFIX` (a private constant), which is what
 /// [`classify`] maps to [`EXIT_UNAVAILABLE`].
 pub fn missing_rmw_lib_message(host_os: &str, rmw_lib: &Path) -> String {
+    missing_rmw_lib_message_for_distro(host_os, rmw_lib, None)
+}
+
+/// Distro-aware missing-library refusal. When `distro` is `"humble"` (or
+/// `rmw_lib` sits under `HUMBLE_RMW_LIB_DIR`), names `cerulion-rmw-humble`
+/// as the package to install instead of pointing at the Jazzy package.
+pub fn missing_rmw_lib_message_for_distro(
+    host_os: &str,
+    rmw_lib: &Path,
+    distro: Option<&str>,
+) -> String {
     if host_os == "macos" {
-        format!(
+        return format!(
             "{LIB_MISSING_PREFIX}: {}: ROS 2 Jazzy has no macOS binaries, so `cerulion ros2 run` \
              and `cerulion ros2 launch` need a Linux machine, where the Cerulion Linux packages \
              install {RMW_LIB_FILENAME} beside the `cerulion` binary",
+            rmw_lib.display()
+        );
+    }
+    let is_humble = distro.is_some_and(|d| d.trim().eq_ignore_ascii_case("humble"))
+        || rmw_lib.parent() == Some(Path::new(HUMBLE_RMW_LIB_DIR));
+    if is_humble {
+        format!(
+            "{LIB_MISSING_PREFIX}: {}: ROS_DISTRO=humble requires the Humble rmw library; \
+             install the `{HUMBLE_RMW_PACKAGE}` Debian package (apt install {HUMBLE_RMW_PACKAGE}), \
+             or set {LIB_DIR_ENV} to a directory containing a Humble-built {RMW_LIB_FILENAME}",
             rmw_lib.display()
         )
     } else {

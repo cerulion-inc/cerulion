@@ -75,7 +75,7 @@
 9 crates/cerulion_cli_engine/src/replay_state.rs
 13 crates/cerulion_cli_engine/src/resim_cmd.rs
 2 crates/cerulion_cli_engine/src/robot_cmd.rs
-43 crates/cerulion_cli_engine/src/ros2_cmd.rs
+41 crates/cerulion_cli_engine/src/ros2_cmd.rs
 34 crates/cerulion_cli_engine/src/ros2_graph.rs
 84 crates/cerulion_cli_engine/src/ros2_migrate.rs
 79 crates/cerulion_cli_engine/src/ros_cmd.rs
@@ -252,7 +252,7 @@
 25 crates/rmw_cerulion/src/api/pubsub.rs
 8 crates/rmw_cerulion/src/borrow_degrade_latch.rs
 13 crates/rmw_cerulion/src/decode_failure_latch.rs
-5 crates/rmw_cerulion/src/era.rs
+4 crates/rmw_cerulion/src/era.rs
 4 crates/rmw_cerulion/src/era_check.rs
 11 crates/rmw_cerulion/src/ffi/era_pins.rs
 1 crates/rmw_cerulion/src/ffi/introspection_cpp.rs
