@@ -1351,6 +1351,19 @@ pub(crate) struct StoreLock {
     _file: std::fs::File,
 }
 
+#[cfg(unix)]
+impl Drop for StoreLock {
+    fn drop(&mut self) {
+        // Release the kernel `flock` on the open file description explicitly
+        // before `close(2)`. If another thread forked a child while this lock
+        // was held, the child holds a duplicate fd to the same open file
+        // description until `execve(2)` closes `O_CLOEXEC` descriptors, so
+        // `close(2)` alone leaves the lock held and causes an immediate
+        // non-blocking re-acquire to hit `WouldBlock`.
+        let _ = self._file.unlock();
+    }
+}
+
 /// Non-Unix: no `flock`, nothing held. `~/.cerulion` is a Unix path story and a
 /// fake lock claiming exclusion would be worse than none.
 #[cfg(not(unix))]
@@ -2833,6 +2846,24 @@ mod refresh_lock_tests {
             .expect("the waiter acquired the lock after the holder died");
         assert!(held);
         assert!(waited < REFRESH_LOCK_WAIT, "{waited:?}");
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn dropping_store_lock_releases_flock_even_with_duplicate_open_description_fd() {
+        let dir = tempfile::tempdir().unwrap();
+        let auth_path = dir.path().join("auth.json");
+        let lock = try_hold_grant_renew_lock(&auth_path).unwrap();
+        // A duplicate fd (as inherited by a concurrently forked child before
+        // `execve` closes `O_CLOEXEC` descriptors) keeps the open file
+        // description alive after `lock` closes its own fd.
+        let inherited_fd = lock._file.try_clone().unwrap();
+        drop(lock);
+
+        let reacquired = try_hold_grant_renew_lock(&auth_path)
+            .expect("dropping StoreLock must unlock the open file description immediately");
+        drop(reacquired);
+        drop(inherited_fd);
     }
 }
 
