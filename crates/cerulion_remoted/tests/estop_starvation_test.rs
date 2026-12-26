@@ -867,7 +867,9 @@ async fn the_65th_connection_is_refused(last: bool) -> bool {
     const CAP_CLOSE_WAIT: Duration = Duration::from_secs(2);
     const CAP_REASON: &[u8] = b"unpaired session cap";
     const CLIENT_ENDPOINTS: usize = 4;
-    const MAX_CONCURRENT_DIALS: usize = 8;
+    // All four loopback client endpoints share 127.0.0.1, so cap concurrent
+    // dials at PER_SOURCE_PENDING (4) to stay within the pre-TLS IP admission cap.
+    const MAX_CONCURRENT_DIALS: usize = 4;
 
     let dir = tempfile::tempdir().unwrap();
     let robot = disabled_endpoint([241; 32]).await;
@@ -1004,7 +1006,9 @@ async fn bootstrap_first_frame_deadline_closes_one_byte_staller_and_frees_permit
 
     const UNPAIRED_CAP: usize = 64;
     const CLIENT_ENDPOINTS: usize = 4;
-    const MAX_CONCURRENT_DIALS: usize = 8;
+    // All four loopback client endpoints share 127.0.0.1, so cap concurrent
+    // dials at PER_SOURCE_PENDING (4) to stay within the pre-TLS IP admission cap.
+    const MAX_CONCURRENT_DIALS: usize = 4;
 
     let dir = tempfile::tempdir().unwrap();
     let robot = disabled_endpoint([242; 32]).await;
