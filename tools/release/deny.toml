@@ -362,11 +362,12 @@ name = "rerun"
 wrappers = ["cerulion_viz", "cerulion_vizd"]
 
 # -----------------------------------------------------------------------------
-# Sources: crates.io plus the re_grpc_server fork
+# Sources: crates.io plus the pinned git sources below
 # -----------------------------------------------------------------------------
 [sources]
-# Cargo.lock resolves from the crates.io registry plus the pinned re_grpc_server
-# source below.
+# Cargo.lock resolves from the crates.io registry plus the pinned git sources
+# listed in `allow-git` below (re_grpc_server, iceoryx2, and
+# eclipse-zenoh/zenoh).
 # re_grpc_server fork - a sparse single-crate fork of 0.34.1
 #      adding TWO `ServerOptions` modes for cerulion-vizd's instant-only live viz,
 #      one per buffer on that path: `drop_temporal_history` (the
@@ -376,13 +377,22 @@ wrappers = ["cerulion_viz", "cerulion_vizd"]
 #      rather than a backlog), plus one test-only change: the forwarder behind
 #      `spawn_with_recv` runs on a blocking-pool thread, so a receiver left
 #      undrained parks no runtime worker. Pinned until upstream ships equivalents.
-# zenoh still comes from crates.io; iceoryx2 comes from the pinned fork below.
+# zenoh comes from the pinned upstream commit below (1.10.2 +
+# eclipse-zenoh/zenoh#2910); iceoryx2 comes from the pinned fork below.
 unknown-registry = "deny"
 unknown-git = "deny"
 # The pinned re_grpc_server fork. PRUNE this the moment the
 # root `[patch.crates-io]` is dropped (upstream re_grpc_server ships BOTH a
 # statics-only / drop-temporal history mode and a bounded, non-blocking live
 # queue, and runs the `spawn_with_recv` forwarder's send off its runtime workers).
+#
+# The pinned upstream eclipse-zenoh/zenoh commit (169d9182cb, 8 commits past
+# 1.10.2) pulls in eclipse-zenoh/zenoh#2910, which replaces `LinkUnicastTls`'s
+# `UnsafeCell` around `TlsStream<TcpStream>` with `tokio::io::split` so
+# concurrent RX and TX tasks never enter `rustls::Connection` simultaneously
+# (fixing spurious TLS link drops and SIGBUS/SIGSEGV under full-duplex
+# traffic). PRUNE this the moment upstream publishes a release carrying
+# eclipse-zenoh/zenoh#2910 and we bump `zenoh`.
 #
 # The iceoryx2 fork removes the process umask from the unix datagram socket
 # bind. The released 0.10.0 sets a process global umask for the duration of a
@@ -410,4 +420,5 @@ unknown-git = "deny"
 allow-git = [
     "https://github.com/cerulion-inc/re_grpc_server",
     "https://github.com/cerulion-inc/iceoryx2",
+    "https://github.com/eclipse-zenoh/zenoh",
 ]

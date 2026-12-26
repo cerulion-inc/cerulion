@@ -438,6 +438,32 @@ pub struct BagReader {
     /// The upgraded-copy limit, [`LEGACY_UPGRADE_CAP_BYTES`] unless a test
     /// lowered it.
     legacy_cap: AtomicUsize,
+    /// True while this reader is building its legacy copy and has not yet
+    /// published that build's hash-remap checks. A message stream that sees a
+    /// recorded-hash frame while this is set waits until those checks are
+    /// published, so a leading hit is not dropped before the build's misses
+    /// open a regime.
+    /// Whether a legacy build has not yet published its hash-remap checks,
+    /// together with the topics whose recorded-hash frame a message stream
+    /// read while that build was pending and while no miss had been counted.
+    /// One mutex owns both, so a hit is queued only while the build is still
+    /// pending, and finishing the build (published or failed) clears both.
+    legacy_deferred_hits: Mutex<LegacyDeferredHits>,
+    /// TEST SEAM: when set, the legacy build waits here after its walks and
+    /// before it decides how to publish its checks, so a test can run a
+    /// concurrent message stream inside that window.
+    #[cfg(any(test, feature = "test-helpers"))]
+    legacy_publish_gate: Mutex<Option<std::sync::Arc<LegacyPublishGate>>>,
+    /// TEST SEAM: when set, the legacy build waits here after it marks its
+    /// checks pending and before it scans frames, so a test can finish a
+    /// concurrent message stream before the publish decision re-reads misses.
+    #[cfg(any(test, feature = "test-helpers"))]
+    legacy_scan_gate: Mutex<Option<std::sync::Arc<LegacyPublishGate>>>,
+    /// TEST SEAM: when set, a stream hit that saw no miss yet waits here
+    /// before it locks the deferred-hit set, so a test can finish publication
+    /// between the pending check and the insert.
+    #[cfg(any(test, feature = "test-helpers"))]
+    legacy_hit_gate: Mutex<Option<std::sync::Arc<LegacyPublishGate>>>,
     /// The recorded-to-current schema hash table of
     /// [`BagReader::install_hash_remap`], set at most once.
     hash_remap: OnceLock<HashRemap>,
@@ -554,6 +580,119 @@ fn check_recorded_hash(src: &[u8], recorded: u64) -> Result<(), HashRemapMiss> {
     remap_frame_schema_hash(&mut head[..n], recorded, recorded)
 }
 
+/// Cap on check notes kept in memory during one [`BagReader::legacy_frames`]
+/// build. A normal bag (no stray or passthrough frames) stores nothing; a bag
+/// with at most this many state-changing check notes publishes them directly
+/// without a replay walk; past this cap the buffer drops its entries and falls
+/// back to [`BagReader::publish_legacy_build_checks`], keeping build memory
+/// bounded on adversarial inputs.
+const LEGACY_BUILD_NOTE_CAP: usize = 64;
+
+enum LegacyBuildNote<'a> {
+    Passthrough {
+        topic: &'a str,
+        error: FrameUpgradeError,
+    },
+    RemapMiss {
+        topic: &'a str,
+        miss: HashRemapMiss,
+    },
+    RemapHit {
+        topic: &'a str,
+    },
+}
+
+struct LegacyBuildNotes<'a> {
+    entries: Vec<LegacyBuildNote<'a>>,
+    /// Topics that may currently have an open failure regime in
+    /// [`BagReader::hash_remap_latches`] (opened by a miss in this build, or
+    /// already open from an earlier stream). Only a hit on a topic in this set
+    /// can close a regime; consecutive hits are no-ops and are not recorded.
+    open_regimes: std::collections::HashSet<&'a str>,
+    overflowed: bool,
+}
+
+impl<'a> LegacyBuildNotes<'a> {
+    // hot-path-alloc-ok-fn: once per reader, a version 1 or earlier-hash recording only.
+    fn new(prior_misses: bool, built: &LegacyFrames, topic_by_id: &BTreeMap<u16, &'a str>) -> Self {
+        let mut notes = Self {
+            entries: Vec::new(),
+            open_regimes: std::collections::HashSet::new(),
+            overflowed: false,
+        };
+        if prior_misses {
+            for id in built.remaps.keys().chain(built.kept.keys()) {
+                let topic = topic_by_id.get(id).copied().unwrap_or("<unknown>");
+                notes.open_regimes.insert(topic);
+                if notes.open_regimes.len() > LEGACY_BUILD_NOTE_CAP {
+                    notes.overflow();
+                    break;
+                }
+            }
+        }
+        notes
+    }
+
+    #[inline]
+    fn is_overflowed(&self) -> bool {
+        self.overflowed
+    }
+
+    #[inline]
+    fn needs_hit_note(&self) -> bool {
+        !self.overflowed && !self.open_regimes.is_empty()
+    }
+
+    fn overflow(&mut self) {
+        self.overflowed = true;
+        self.entries.clear();
+        self.entries.shrink_to_fit();
+        self.open_regimes.clear();
+        self.open_regimes.shrink_to_fit();
+    }
+
+    // hot-path-alloc-ok-fn: bounded to LEGACY_BUILD_NOTE_CAP entries on cold recording read path.
+    fn push(&mut self, note: LegacyBuildNote<'a>) {
+        if self.overflowed {
+            return;
+        }
+        if self.entries.len() >= LEGACY_BUILD_NOTE_CAP {
+            self.overflow();
+            return;
+        }
+        self.entries.push(note);
+    }
+
+    // hot-path-alloc-ok-fn: bounded to LEGACY_BUILD_NOTE_CAP entries on cold recording read path.
+    fn record_passthrough(&mut self, topic: &'a str, error: FrameUpgradeError) {
+        self.push(LegacyBuildNote::Passthrough { topic, error });
+    }
+
+    // hot-path-alloc-ok-fn: bounded to LEGACY_BUILD_NOTE_CAP entries on cold recording read path.
+    fn record_remap_miss(&mut self, topic: &'a str, miss: HashRemapMiss) {
+        if self.overflowed {
+            return;
+        }
+        if self.entries.len() >= LEGACY_BUILD_NOTE_CAP {
+            self.overflow();
+            return;
+        }
+        self.entries
+            .push(LegacyBuildNote::RemapMiss { topic, miss });
+        self.open_regimes.insert(topic);
+    }
+
+    // hot-path-alloc-ok-fn: bounded to LEGACY_BUILD_NOTE_CAP entries on cold recording read path.
+    fn record_remap_hit(&mut self, topic: &'a str) {
+        if self.overflowed || self.open_regimes.is_empty() {
+            return;
+        }
+        if self.open_regimes.remove(topic) {
+            self.push(LegacyBuildNote::RemapHit { topic });
+        }
+    }
+}
+
 impl LegacyFrames {
     /// How a mapped frame of a version 1 channel is served; `None` only for a
     /// frame the copy was not built from (unreachable for one walk of one bag).
@@ -622,6 +761,95 @@ fn remap_of(
 /// never share an id. Policy-only (an equality check), never a replayed value.
 static READER_IDS: AtomicU64 = AtomicU64::new(1);
 
+/// TEST SEAM: a two-way handoff between a legacy build paused before it
+/// publishes its checks and the test that runs a message stream meanwhile.
+#[cfg(any(test, feature = "test-helpers"))]
+#[derive(Default)]
+pub struct LegacyPublishGate {
+    reached: (Mutex<bool>, std::sync::Condvar),
+    released: (Mutex<bool>, std::sync::Condvar),
+    stream_miss: (Mutex<bool>, std::sync::Condvar),
+}
+
+#[cfg(any(test, feature = "test-helpers"))]
+impl LegacyPublishGate {
+    fn wait(pair: &(Mutex<bool>, std::sync::Condvar)) {
+        let mut flag = pair
+            .0
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner);
+        while !*flag {
+            flag = pair
+                .1
+                .wait(flag)
+                .unwrap_or_else(std::sync::PoisonError::into_inner);
+        }
+    }
+
+    fn set(pair: &(Mutex<bool>, std::sync::Condvar)) {
+        *pair
+            .0
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner) = true;
+        pair.1.notify_all();
+    }
+
+    /// Block until the paused build reaches the gate.
+    pub fn wait_until_reached(&self) {
+        Self::wait(&self.reached);
+    }
+
+    /// Let the paused build continue to its publish decision.
+    pub fn release(&self) {
+        Self::set(&self.released);
+    }
+
+    fn pause(&self) {
+        Self::set(&self.reached);
+        Self::wait(&self.released);
+    }
+
+    fn note_stream_miss(&self) {
+        Self::set(&self.stream_miss);
+    }
+
+    /// Block until a stream miss has been counted and is about to take the
+    /// latch lock.
+    pub fn wait_until_stream_miss(&self) {
+        Self::wait(&self.stream_miss);
+    }
+}
+
+/// Pending flag and the stream hits saved while it is set.
+#[derive(Default)]
+struct LegacyDeferredHits {
+    pending: bool,
+    topics: std::collections::BTreeSet<String>,
+}
+
+/// Clears the pending flag and any saved hits, including when the build returns an error.
+struct LegacyChecksPending<'a> {
+    reader: &'a BagReader,
+}
+
+impl LegacyChecksPending<'_> {
+    fn finish(&self) {
+        let mut hits = self
+            .reader
+            .legacy_deferred_hits
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner);
+        hits.pending = false;
+        hits.topics.clear();
+    }
+}
+
+impl Drop for LegacyChecksPending<'_> {
+    fn drop(&mut self) {
+        self.finish();
+    }
+}
+
 impl BagReader {
     /// Open a bag file from disk, mapping it read-only (no full-file heap copy).
     ///
@@ -654,6 +882,13 @@ impl BagReader {
                 legacy_passthrough: AtomicU64::new(0),
                 legacy_passthrough_warned: Mutex::new(Default::default()),
                 legacy_cap: AtomicUsize::new(LEGACY_UPGRADE_CAP_BYTES),
+                legacy_deferred_hits: Mutex::new(LegacyDeferredHits::default()),
+                #[cfg(any(test, feature = "test-helpers"))]
+                legacy_publish_gate: Mutex::new(None),
+                #[cfg(any(test, feature = "test-helpers"))]
+                legacy_scan_gate: Mutex::new(None),
+                #[cfg(any(test, feature = "test-helpers"))]
+                legacy_hit_gate: Mutex::new(None),
                 hash_remap: OnceLock::new(),
                 hash_remap_misses: AtomicU64::new(0),
                 hash_remap_latches: Mutex::new(Default::default()),
@@ -678,6 +913,13 @@ impl BagReader {
             legacy_passthrough: AtomicU64::new(0),
             legacy_passthrough_warned: Mutex::new(Default::default()),
             legacy_cap: AtomicUsize::new(LEGACY_UPGRADE_CAP_BYTES),
+            legacy_deferred_hits: Mutex::new(LegacyDeferredHits::default()),
+            #[cfg(any(test, feature = "test-helpers"))]
+            legacy_publish_gate: Mutex::new(None),
+            #[cfg(any(test, feature = "test-helpers"))]
+            legacy_scan_gate: Mutex::new(None),
+            #[cfg(any(test, feature = "test-helpers"))]
+            legacy_hit_gate: Mutex::new(None),
             hash_remap: OnceLock::new(),
             hash_remap_misses: AtomicU64::new(0),
             hash_remap_latches: Mutex::new(Default::default()),
@@ -708,6 +950,13 @@ impl BagReader {
             legacy_passthrough: AtomicU64::new(0),
             legacy_passthrough_warned: Mutex::new(Default::default()),
             legacy_cap: AtomicUsize::new(LEGACY_UPGRADE_CAP_BYTES),
+            legacy_deferred_hits: Mutex::new(LegacyDeferredHits::default()),
+            #[cfg(any(test, feature = "test-helpers"))]
+            legacy_publish_gate: Mutex::new(None),
+            #[cfg(any(test, feature = "test-helpers"))]
+            legacy_scan_gate: Mutex::new(None),
+            #[cfg(any(test, feature = "test-helpers"))]
+            legacy_hit_gate: Mutex::new(None),
             hash_remap: OnceLock::new(),
             hash_remap_misses: AtomicU64::new(0),
             hash_remap_latches: Mutex::new(Default::default()),
@@ -921,6 +1170,87 @@ impl BagReader {
         self.legacy_cap.store(cap, Ordering::Relaxed);
     }
 
+    /// TEST SEAM (test-helpers feature): pause the next legacy builds of
+    /// this reader just before they decide how to publish their checks.
+    #[cfg(any(test, feature = "test-helpers"))]
+    pub fn set_legacy_publish_gate_for_test(&self, gate: std::sync::Arc<LegacyPublishGate>) {
+        *self
+            .legacy_publish_gate
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner) = Some(gate);
+    }
+
+    /// TEST SEAM: a stream miss has been counted and is about to take the
+    /// latch lock. Lets a test know the miss is recorded even if the lock is
+    /// held by a paused legacy build.
+    #[cfg(any(test, feature = "test-helpers"))]
+    fn note_stream_miss_about_to_lock(&self) {
+        let gate = self
+            .legacy_publish_gate
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner)
+            .clone();
+        if let Some(gate) = gate {
+            gate.note_stream_miss();
+        }
+    }
+
+    /// TEST SEAM (test-helpers feature): pause the next legacy builds of
+    /// this reader after its checks are pending and before it scans frames.
+    #[cfg(any(test, feature = "test-helpers"))]
+    pub fn set_legacy_scan_gate_for_test(&self, gate: std::sync::Arc<LegacyPublishGate>) {
+        *self
+            .legacy_scan_gate
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner) = Some(gate);
+    }
+
+    #[cfg(any(test, feature = "test-helpers"))]
+    fn pause_before_legacy_scan(&self) {
+        let gate = self
+            .legacy_scan_gate
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner)
+            .clone();
+        if let Some(gate) = gate {
+            gate.pause();
+        }
+    }
+
+    /// TEST SEAM (test-helpers feature): pause a stream hit after it has
+    /// decided to look at the deferred set and before it locks that set.
+    #[cfg(any(test, feature = "test-helpers"))]
+    pub fn set_legacy_hit_gate_for_test(&self, gate: std::sync::Arc<LegacyPublishGate>) {
+        *self
+            .legacy_hit_gate
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner) = Some(gate);
+    }
+
+    #[cfg(any(test, feature = "test-helpers"))]
+    fn pause_before_deferred_hit_insert(&self) {
+        let gate = self
+            .legacy_hit_gate
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner)
+            .clone();
+        if let Some(gate) = gate {
+            gate.pause();
+        }
+    }
+
+    #[cfg(any(test, feature = "test-helpers"))]
+    fn pause_before_legacy_publish(&self) {
+        let gate = self
+            .legacy_publish_gate
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner)
+            .clone();
+        if let Some(gate) = gate {
+            gate.pause();
+        }
+    }
+
     /// TEST SEAM: lower the per-chunk Zstd decompressed byte ceiling (default
     /// [`MAX_DECOMPRESSED_CHUNK_BYTES`]) so tests can drive over-limit refusals
     /// without allocating 256 MiB.
@@ -1127,7 +1457,8 @@ impl BagReader {
         // the current recipe, or of the previous one with a hash the installed
         // remap holds.
         let mut migrate_takes_all = true;
-        if let Ok(chans) = self.channels() {
+        let chans = self.channels().unwrap_or_default();
+        {
             for c in &chans {
                 match channel_header(&c.topic, c.descriptor.as_ref()) {
                     ChannelHeader::Current => {}
@@ -1159,6 +1490,22 @@ impl BagReader {
                 }
             }
         }
+        if built.channels.is_empty() && built.kept.is_empty() {
+            let _ = self.legacy.set(built);
+            return Ok(self.legacy.get().expect("legacy frames just initialized"));
+        }
+        let topic_by_id: BTreeMap<u16, &str> =
+            chans.iter().map(|c| (c.id, c.topic.as_str())).collect();
+        let topic_of = |id: u16| topic_by_id.get(&id).copied().unwrap_or("<unknown>");
+        self.legacy_deferred_hits
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner)
+            .pending = true;
+        let _pending = LegacyChecksPending { reader: self };
+        let prior_misses = self.hash_remap_misses.load(Ordering::Acquire) > 0;
+        #[cfg(any(test, feature = "test-helpers"))]
+        self.pause_before_legacy_scan();
+        let mut notes = LegacyBuildNotes::new(prior_misses, &built, &topic_by_id);
         if !built.channels.is_empty() {
             let grow = WireHeader::SIZE - V1_HEADER_SIZE;
             let mut total = 0usize;
@@ -1211,10 +1558,11 @@ impl BagReader {
                             Some(n)
                         }
                         Err(
-                            _e @ (FrameUpgradeError::TooShort { .. }
+                            e @ (FrameUpgradeError::TooShort { .. }
                             | FrameUpgradeError::SizeMismatch { .. }),
                         ) => {
                             built.arena.truncate(at);
+                            notes.record_passthrough(topic_of(channel_id), e);
                             None
                         }
                         Err(e) => {
@@ -1232,8 +1580,14 @@ impl BagReader {
                     continue;
                 };
                 if let Some(&(recorded, current)) = built.remaps.get(&channel_id) {
-                    let _ =
-                        remap_frame_schema_hash(&mut built.arena[at..at + n], recorded, current);
+                    match remap_frame_schema_hash(&mut built.arena[at..at + n], recorded, current) {
+                        Ok(()) => {
+                            if notes.needs_hit_note() {
+                                notes.record_remap_hit(topic_of(channel_id));
+                            }
+                        }
+                        Err(miss) => notes.record_remap_miss(topic_of(channel_id), miss),
+                    }
                 }
                 built.index.push((span.offset, LegacySlot::Upgraded(at, n)));
             }
@@ -1248,21 +1602,98 @@ impl BagReader {
                 let Some(&hash) = built.kept.get(&channel_id) else {
                     continue;
                 };
-                // The first 8 bytes only: the hash is checked and, being kept,
-                // rewritten to itself on a stack copy of them.
-                let src = self.frame(&span);
-                let n = src.len().min(8);
-                let mut head = [0u8; 8];
-                head[..n].copy_from_slice(&src[..n]);
-                let _ = remap_frame_schema_hash(&mut head[..n], hash, hash);
+                if notes.is_overflowed() {
+                    continue;
+                }
+                match check_recorded_hash(self.frame(&span), hash) {
+                    Ok(()) => {
+                        if notes.needs_hit_note() {
+                            notes.record_remap_hit(topic_of(channel_id));
+                        }
+                    }
+                    Err(miss) => notes.record_remap_miss(topic_of(channel_id), miss),
+                }
             }
         }
-        // Every walk succeeded. Replay the checks in the order the build made
-        // them and publish their counts and warnings now, before
+        // Every walk succeeded. Publish the check counts and warnings before
         // `self.legacy.set(built)` makes the frames visible, so any thread
-        // observing `self.legacy.get()` sees the committed counts. Nothing is
-        // kept per frame between the check and the publish.
-        self.publish_legacy_build_checks(&built)?;
+        // observing `self.legacy.get()` sees the committed counts. Normal bags
+        // and small miss bursts publish directly from the bounded note buffer;
+        // only an overflowed buffer falls back to the replay walk.
+        // Decide and publish while holding the latch lock, and re-read the
+        // miss count here: a message stream on another thread cannot record a
+        // miss between the staleness check and the publication, so a stream
+        // that recorded misses after this build started always makes the
+        // build replay its checks, leading hits included.
+        let mut latches = self
+            .hash_remap_latches
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner);
+        let stale_prior_misses =
+            !prior_misses && self.hash_remap_misses.load(Ordering::Acquire) > 0;
+        // TEST SEAM: pause after the locked miss-count re-read and before
+        // publishing the buffered notes, so a test can record a stream miss
+        // in that window.
+        #[cfg(any(test, feature = "test-helpers"))]
+        self.pause_before_legacy_publish();
+        // A saved stream hit was read while no miss had been counted. If a
+        // stream has counted a miss since then, that miss is still waiting
+        // for this lock, and the saved hit must close its regime before the
+        // miss is logged. If no miss has been counted, the build's own misses
+        // are the next events, and applying the saved hit after them would
+        // log recovery with no valid frame in between.
+        let stream_miss_waiting = self.hash_remap_misses.load(Ordering::Acquire) > 0;
+        if notes.is_overflowed() || stale_prior_misses {
+            drop(latches);
+            self.publish_legacy_build_checks(&built)?;
+            // Hold the latch lock across clearing pending and dropping saved
+            // hits, so a stream miss cannot apply a saved hit in between.
+            // The replay already applied every frame in file order, leading
+            // hits included. A stream hit saved while this build was pending
+            // is that same earlier hit, so applying it now would log recovery
+            // after the misses that followed it.
+            let _latches = self
+                .hash_remap_latches
+                .lock()
+                .unwrap_or_else(std::sync::PoisonError::into_inner);
+            let mut hits = self
+                .legacy_deferred_hits
+                .lock()
+                .unwrap_or_else(std::sync::PoisonError::into_inner);
+            hits.pending = false;
+            hits.topics.clear();
+        } else {
+            for note in notes.entries {
+                match note {
+                    LegacyBuildNote::Passthrough { topic, error } => {
+                        self.note_legacy_passthrough(topic, &error);
+                    }
+                    LegacyBuildNote::RemapMiss { topic, miss } => {
+                        // The locked helper does not count: the stream path
+                        // counts before it takes the latch lock.
+                        self.hash_remap_misses.fetch_add(1, Ordering::Release);
+                        self.note_hash_remap_miss_locked(&mut latches, topic, &miss);
+                    }
+                    LegacyBuildNote::RemapHit { topic } => {
+                        self.note_hash_remap_hit_locked(&mut latches, topic);
+                    }
+                }
+            }
+            {
+                let mut hits = self
+                    .legacy_deferred_hits
+                    .lock()
+                    .unwrap_or_else(std::sync::PoisonError::into_inner);
+                hits.pending = false;
+                if !stream_miss_waiting {
+                    hits.topics.clear();
+                }
+            }
+            if stream_miss_waiting {
+                self.apply_deferred_hits_locked(&mut latches);
+            }
+            drop(latches);
+        }
         let _ = self.legacy.set(built);
         Ok(self.legacy.get().expect("legacy frames just initialized"))
     }
@@ -1299,7 +1730,7 @@ impl BagReader {
                 }
                 if let Some(&(recorded, _)) = built.remaps.get(&channel_id) {
                     match check_recorded_hash(src, recorded) {
-                        Ok(()) => self.note_hash_remap_hit(walk.topic(channel_id)),
+                        Ok(()) => self.note_replayed_hash_remap_hit(walk.topic(channel_id)),
                         Err(miss) => self.note_hash_remap_miss(walk.topic(channel_id), &miss),
                     }
                 }
@@ -1312,7 +1743,7 @@ impl BagReader {
                     continue;
                 };
                 match check_recorded_hash(self.frame(&span), hash) {
-                    Ok(()) => self.note_hash_remap_hit(walk.topic(channel_id)),
+                    Ok(()) => self.note_replayed_hash_remap_hit(walk.topic(channel_id)),
                     Err(miss) => self.note_hash_remap_miss(walk.topic(channel_id), &miss),
                 }
             }
@@ -1368,14 +1799,28 @@ impl BagReader {
 
     // hot-path-alloc-ok-fn: recording read path, cold, once per unmatched frame.
     fn note_hash_remap_miss(&self, topic: &str, miss: &HashRemapMiss) {
-        self.hash_remap_misses.fetch_add(1, Ordering::Relaxed);
-        let decision = self
+        // Count before taking the latch lock, so a publisher that holds the
+        // lock sees every miss whose latch update is still waiting for it.
+        self.hash_remap_misses.fetch_add(1, Ordering::Release);
+        #[cfg(any(test, feature = "test-helpers"))]
+        self.note_stream_miss_about_to_lock();
+        let mut latches = self
             .hash_remap_latches
             .lock()
-            .unwrap_or_else(std::sync::PoisonError::into_inner)
-            .entry(topic.to_string())
-            .or_default()
-            .on_failure();
+            .unwrap_or_else(std::sync::PoisonError::into_inner);
+        self.note_hash_remap_miss_locked(&mut latches, topic, miss);
+        self.apply_deferred_hits_locked(&mut latches);
+    }
+
+    /// Record an already counted miss on the latch map, with the latch lock
+    /// already held by the caller.
+    fn note_hash_remap_miss_locked(
+        &self,
+        latches: &mut BTreeMap<String, FailureRegimeLatch>,
+        topic: &str,
+        miss: &HashRemapMiss,
+    ) {
+        let decision = latches.entry(topic.to_string()).or_default().on_failure();
         match decision {
             RegimeDecision::Loud => tracing::warn!(
                 topic = %topic,
@@ -1400,17 +1845,75 @@ impl BagReader {
         }
     }
 
+    /// A hit replayed by the legacy build itself. It is applied in file order
+    /// and is never queued in legacy_deferred_hits, which is only for a
+    /// message stream's leading hit while that build has not published.
+    fn note_replayed_hash_remap_hit(&self, topic: &str) {
+        if self.hash_remap_misses.load(Ordering::Relaxed) == 0 {
+            return;
+        }
+        let mut latches = self
+            .hash_remap_latches
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner);
+        self.note_hash_remap_hit_locked(&mut latches, topic);
+    }
+
     /// A frame of a remapped channel was rewritten: close the topic's regime,
     /// and say so once when it had hidden repeats. Costs one atomic load until
     /// a miss has happened.
     fn note_hash_remap_hit(&self, topic: &str) {
         if self.hash_remap_misses.load(Ordering::Relaxed) == 0 {
+            // TEST SEAM: pause before locking the deferred-hit state.
+            #[cfg(any(test, feature = "test-helpers"))]
+            self.pause_before_deferred_hit_insert();
+            // Remember the hit and keep reading. The stream still records its
+            // later misses while the build is paused before publishing.
+            // The pending check and the insert share this lock with cleanup.
+            let mut hits = self
+                .legacy_deferred_hits
+                .lock()
+                .unwrap_or_else(std::sync::PoisonError::into_inner);
+            if hits.pending {
+                hits.topics.insert(topic.to_string());
+            }
             return;
         }
-        let recovered = self
+        let mut latches = self
             .hash_remap_latches
             .lock()
-            .unwrap_or_else(std::sync::PoisonError::into_inner)
+            .unwrap_or_else(std::sync::PoisonError::into_inner);
+        self.note_hash_remap_hit_locked(&mut latches, topic);
+    }
+
+    /// Apply hits that a stream read before any miss was counted, once the
+    /// legacy build has published and this miss has been latched.
+    fn apply_deferred_hits_locked(&self, latches: &mut BTreeMap<String, FailureRegimeLatch>) {
+        let topics = {
+            let mut hits = self
+                .legacy_deferred_hits
+                .lock()
+                .unwrap_or_else(std::sync::PoisonError::into_inner);
+            if hits.pending || hits.topics.is_empty() {
+                return;
+            }
+            std::mem::take(&mut hits.topics)
+        };
+        for topic in topics {
+            self.note_hash_remap_hit_locked(latches, &topic);
+        }
+    }
+
+    /// Close the topic's regime, with the latch lock already held.
+    fn note_hash_remap_hit_locked(
+        &self,
+        latches: &mut BTreeMap<String, FailureRegimeLatch>,
+        topic: &str,
+    ) {
+        if self.hash_remap_misses.load(Ordering::Relaxed) == 0 {
+            return;
+        }
+        let recovered = latches
             .get_mut(topic)
             .and_then(FailureRegimeLatch::on_success);
         if let Some(suppressed) = recovered {
@@ -3831,5 +4334,57 @@ mod log_time_tests {
             "the trailing reserved message was skipped"
         );
         std::fs::remove_file(&path).ok();
+    }
+    #[test]
+    fn legacy_build_notes_stays_in_cap_at_limit_and_overflows_past_it() {
+        use super::{
+            BTreeMap, HashRemapMiss, LegacyBuildNotes, LegacyFrames, LEGACY_BUILD_NOTE_CAP,
+        };
+        let built = LegacyFrames::default();
+        let topics = BTreeMap::new();
+        let mut notes = LegacyBuildNotes::new(false, &built, &topics);
+        let miss = HashRemapMiss::Different {
+            expected: 1,
+            found: 2,
+        };
+        // Consecutive hits with no open regime record nothing.
+        for _ in 0..100 {
+            assert!(!notes.needs_hit_note());
+            notes.record_remap_hit("/a");
+        }
+        assert!(notes.entries.is_empty());
+        assert!(!notes.is_overflowed());
+
+        // Fill up to the exact cap: 64 misses stay in-cap.
+        for _ in 0..LEGACY_BUILD_NOTE_CAP {
+            notes.record_remap_miss("/a", miss);
+        }
+        assert!(!notes.is_overflowed());
+        assert_eq!(notes.entries.len(), LEGACY_BUILD_NOTE_CAP);
+
+        // One more note overflows and frees the buffer.
+        notes.record_remap_hit("/a");
+        assert!(notes.is_overflowed());
+        assert!(notes.entries.is_empty());
+        assert_eq!(notes.entries.capacity(), 0);
+        assert!(notes.open_regimes.is_empty());
+    }
+
+    #[test]
+    fn legacy_build_notes_deduplicates_consecutive_hits_and_tracks_prior_misses() {
+        use super::{BTreeMap, LegacyBuildNotes, LegacyFrames};
+        let mut built = LegacyFrames::default();
+        built.kept.insert(1, 0xAA);
+        let mut topics = BTreeMap::new();
+        topics.insert(1u16, "/kept");
+        let mut notes = LegacyBuildNotes::new(true, &built, &topics);
+        assert!(notes.needs_hit_note());
+        // First hit closes the pre-existing open regime; later hits are no-ops.
+        notes.record_remap_hit("/kept");
+        notes.record_remap_hit("/kept");
+        notes.record_remap_hit("/kept");
+        assert!(!notes.is_overflowed());
+        assert_eq!(notes.entries.len(), 1);
+        assert!(!notes.needs_hit_note());
     }
 }

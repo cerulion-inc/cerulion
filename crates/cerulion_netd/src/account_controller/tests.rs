@@ -816,3 +816,331 @@ fn a_non_live_pin_without_an_owned_reader_is_retired_on_identity_refresh() {
         runtime.block_on(endpoint.close());
     }
 }
+#[test]
+fn manual_mode_sync_identity_reloads_rotated_desk_key() {
+    let dir = tempfile::tempdir().unwrap();
+    let key_path = dir.path().join("desk.key");
+    let old_seed = [0x17u8; 32];
+    let new_seed = [0x28u8; 32];
+    std::fs::write(&key_path, old_seed).unwrap();
+
+    let registry = WanRegistry::new(HashMap::new(), old_seed, RelayConfig::Disabled)
+        .with_desk_paths(crate::wan::DeskPathInputs {
+            key_file: Some(key_path.clone()),
+            device_cert_env: None,
+            epoch_dir_env: None,
+        });
+    let manager = TransportManager::init_for_test(
+        TransportConfig::default(),
+        cerulion_core::testing::iceoryx_test_config(),
+    )
+    .unwrap();
+    let controller = AccountWanController::new(
+        manager,
+        registry,
+        Arc::new(AllowAllAuthorizer),
+        AccountControllerConfig {
+            config_home: None,
+            network_enabled: true,
+            serving_gateway: false,
+            epoch_dir: None,
+            trusted_direct: HashMap::new(),
+        },
+    );
+
+    std::fs::write(&key_path, new_seed).unwrap();
+    let controller = controller.unwrap();
+    let mut state = controller.state().unwrap();
+    assert!(!state.account_mode);
+    assert_eq!(state.registry.desk_seed(), old_seed);
+    controller.sync_identity(&mut state).unwrap();
+    assert_eq!(
+        state.registry.desk_seed(),
+        new_seed,
+        "manual-mode sync_identity must reload the rotated desk key"
+    );
+}
+
+#[test]
+fn r7_manual_mode_sync_keeps_old_key_while_replaced_rotation_can_roll_back() {
+    let dir = tempfile::tempdir().unwrap();
+    let key_path = dir.path().join("desk.key");
+    let identity_dir = dir.path().join("identity");
+    std::fs::create_dir_all(&identity_dir).unwrap();
+    let old_seed = [0x17u8; 32];
+    let new_seed = [0x28u8; 32];
+    std::fs::write(&key_path, old_seed).unwrap();
+    let registry = WanRegistry::new(HashMap::new(), old_seed, RelayConfig::Disabled)
+        .with_desk_paths(crate::wan::DeskPathInputs {
+            key_file: Some(key_path.clone()),
+            device_cert_env: None,
+            epoch_dir_env: None,
+        });
+    let manager = TransportManager::init_for_test(
+        TransportConfig::default(),
+        cerulion_core::testing::iceoryx_test_config(),
+    )
+    .unwrap();
+    let controller = AccountWanController::new(
+        manager,
+        registry,
+        Arc::new(AllowAllAuthorizer),
+        AccountControllerConfig {
+            config_home: None,
+            network_enabled: true,
+            serving_gateway: false,
+            epoch_dir: None,
+            trusted_direct: HashMap::new(),
+        },
+    )
+    .unwrap();
+    // Login replaced the key but has not started publishing, so it can still roll back.
+    std::fs::write(identity_dir.join("device.key.bak"), old_seed).unwrap();
+    std::fs::write(identity_dir.join("device.key.rotation"), b"replaced\n").unwrap();
+    std::fs::write(identity_dir.join("device.key"), new_seed).unwrap();
+    std::fs::write(&key_path, new_seed).unwrap();
+    let mut state = controller.state().unwrap();
+    assert!(!state.account_mode);
+    controller.sync_identity(&mut state).unwrap();
+    assert_eq!(
+        state.registry.desk_seed(),
+        old_seed,
+        "manual-mode sync must not activate a replaced key that login can still roll back"
+    );
+    drop(state);
+    // Once login records that it is publishing, the new key is final.
+    std::fs::write(
+        identity_dir.join("device.key.rotation.publishing"),
+        b"publishing\n",
+    )
+    .unwrap();
+    let mut state = controller.state().unwrap();
+    controller.sync_identity(&mut state).unwrap();
+    assert_eq!(
+        state.registry.desk_seed(),
+        new_seed,
+        "manual-mode sync must reload the new key once login is publishing"
+    );
+}
+
+#[cfg(unix)]
+#[test]
+fn r8_manual_mode_sync_does_not_block_on_a_fifo_rotation_journal() {
+    let home = tempfile::tempdir().unwrap();
+    let foreign = tempfile::tempdir().unwrap();
+    let key_path = foreign.path().join("desk.key");
+    let identity_dir = foreign.path().join("identity");
+    std::fs::create_dir_all(&identity_dir).unwrap();
+    let old_seed = [0x17u8; 32];
+    let new_seed = [0x28u8; 32];
+    std::fs::write(&key_path, old_seed).unwrap();
+    let registry = WanRegistry::new(HashMap::new(), old_seed, RelayConfig::Disabled)
+        .with_desk_paths(crate::wan::DeskPathInputs {
+            key_file: Some(key_path.clone()),
+            device_cert_env: None,
+            epoch_dir_env: None,
+        });
+    let manager = TransportManager::init_for_test(
+        TransportConfig::default(),
+        cerulion_core::testing::iceoryx_test_config(),
+    )
+    .unwrap();
+    let controller = AccountWanController::new(
+        manager,
+        registry,
+        Arc::new(AllowAllAuthorizer),
+        AccountControllerConfig {
+            config_home: None,
+            network_enabled: true,
+            serving_gateway: false,
+            epoch_dir: None,
+            trusted_direct: HashMap::new(),
+        },
+    )
+    .unwrap();
+    // A foreign explicit key changed, and the journal beside it is a FIFO
+    // with no writer.
+    std::fs::write(&key_path, new_seed).unwrap();
+    let fifo = identity_dir.join("device.key.rotation");
+    assert!(std::process::Command::new("mkfifo")
+        .arg(&fifo)
+        .status()
+        .unwrap()
+        .success());
+    // Serialize the CERULION_HOME change with every other env-mutating test.
+    let _env = crate::test_env::env_lock();
+    let (tx, rx) = std::sync::mpsc::channel();
+    let home_path = home.path().to_path_buf();
+    let worker = std::thread::spawn(move || {
+        let previous = std::env::var_os("CERULION_HOME");
+        std::env::set_var("CERULION_HOME", &home_path);
+        let mut state = controller.state().unwrap();
+        let result = controller.sync_identity(&mut state);
+        match previous {
+            Some(v) => std::env::set_var("CERULION_HOME", v),
+            None => std::env::remove_var("CERULION_HOME"),
+        }
+        let _ = tx.send(result);
+    });
+    let result = rx.recv_timeout(std::time::Duration::from_secs(10)).ok();
+    if result.is_none() {
+        // Unblock a sync stuck opening or reading the FIFO, then join.
+        let _ = std::fs::OpenOptions::new()
+            .read(true)
+            .write(true)
+            .open(&fifo);
+    }
+    worker.join().expect("sync worker panicked");
+    let result = result.expect("manual-mode sync blocked on a FIFO rotation journal");
+    assert!(
+        result.is_err(),
+        "an unreadable rotation journal must be reported, got {result:?}"
+    );
+}
+
+#[test]
+fn r4_manual_mode_discovery_after_reload_with_wan_pin_succeeds() {
+    let dir = tempfile::tempdir().unwrap();
+    let key_path = dir.path().join("desk.key");
+    let old_seed = [0x17u8; 32];
+    let new_seed = [0x28u8; 32];
+    std::fs::write(&key_path, old_seed).unwrap();
+    let registry = WanRegistry::new(HashMap::new(), old_seed, RelayConfig::Disabled)
+        .with_desk_paths(crate::wan::DeskPathInputs {
+            key_file: Some(key_path.clone()),
+            device_cert_env: None,
+            epoch_dir_env: None,
+        });
+    let manager = TransportManager::init_for_test(
+        TransportConfig::default(),
+        cerulion_core::testing::iceoryx_test_config(),
+    )
+    .unwrap();
+    let controller = AccountWanController::new(
+        manager,
+        registry,
+        Arc::new(AllowAllAuthorizer),
+        AccountControllerConfig {
+            config_home: None,
+            network_enabled: true,
+            serving_gateway: false,
+            epoch_dir: None,
+            trusted_direct: HashMap::new(),
+        },
+    )
+    .unwrap();
+    controller.paired.lock().unwrap().insert(
+        "paired-robot".to_string(),
+        WanRobot {
+            eid: EndpointId::from_bytes(&DeviceIdentity::from_seed(&[0x33; 32]).public_key().0)
+                .unwrap(),
+            direct_addrs: Vec::new(),
+        },
+    );
+    let key = TopicKey::new(account_access::robot_route(&[1; 32]), "/state");
+    controller.pins().unwrap().insert(
+        key.clone(),
+        Pin {
+            route: Route::Wan,
+            schema_hash: 7,
+            live: true,
+        },
+    );
+    let mut demands = DemandRegistry::new(Instant::now());
+
+    // Rotate the desk key while a WAN pin exists, then discover before any demand.
+    std::fs::write(&key_path, new_seed).unwrap();
+    let discover = controller.discover(Duration::from_millis(200));
+    assert!(
+        discover.is_ok(),
+        "discovery after a manual desk key reload must not fail on pending retirement: {discover:?}"
+    );
+    assert!(
+        discover
+            .as_ref()
+            .is_ok_and(|rows| rows.iter().any(|row| row.name == "paired-robot")),
+        "discovery after a manual desk key reload must return the seeded paired-robot: {discover:?}"
+    );
+    println!(
+        "discover with pin: {discover:?}; pending_all: {}; pins: {}",
+        controller.state().unwrap().pending_all,
+        controller.pins().unwrap().len()
+    );
+    let paired = controller.paired_metadata("paired-robot", None);
+    assert!(
+        paired.is_some(),
+        "paired metadata must recognize the seeded paired-robot"
+    );
+    let paired_err = format!("{paired:?}");
+    assert!(
+        !paired_err.contains("awaiting registry retirement"),
+        "paired metadata after a manual desk key reload must not fail on pending retirement: {paired_err}"
+    );
+    println!("paired_metadata with pin: {paired:?}");
+    // The demand path holds the registry and retires before it syncs.
+    let demand = controller.prepare_demand(&key, &mut demands);
+    println!(
+        "prepare_demand: {demand:?}; pending_all: {}; pins: {}",
+        controller.state().unwrap().pending_all,
+        controller.pins().unwrap().len()
+    );
+    assert!(
+        !controller.state().unwrap().pending_all
+            && controller.state().unwrap().pending_robots.is_empty(),
+        "the demand must retire the pending pin"
+    );
+    let discover_after = controller.discover(Duration::from_millis(200));
+    println!("discover after demand: {discover_after:?}");
+    assert!(
+        discover_after
+            .as_ref()
+            .is_ok_and(|rows| rows.iter().any(|row| row.name == "paired-robot")),
+        "discovery after the demand must return the seeded paired-robot: {discover_after:?}"
+    );
+}
+
+#[test]
+fn r4_manual_mode_demand_reloads_rotated_desk_key() {
+    let dir = tempfile::tempdir().unwrap();
+    let key_path = dir.path().join("desk.key");
+    let old_seed = [0x17u8; 32];
+    let new_seed = [0x28u8; 32];
+    std::fs::write(&key_path, old_seed).unwrap();
+    let registry = WanRegistry::new(HashMap::new(), old_seed, RelayConfig::Disabled)
+        .with_desk_paths(crate::wan::DeskPathInputs {
+            key_file: Some(key_path.clone()),
+            device_cert_env: None,
+            epoch_dir_env: None,
+        });
+    let manager = TransportManager::init_for_test(
+        TransportConfig::default(),
+        cerulion_core::testing::iceoryx_test_config(),
+    )
+    .unwrap();
+    let controller = AccountWanController::new(
+        manager,
+        registry,
+        Arc::new(AllowAllAuthorizer),
+        AccountControllerConfig {
+            config_home: None,
+            network_enabled: true,
+            serving_gateway: false,
+            epoch_dir: None,
+            trusted_direct: HashMap::new(),
+        },
+    )
+    .unwrap();
+    let mut demands = DemandRegistry::new(Instant::now());
+    let key = TopicKey::new(account_access::robot_route(&[1; 32]), "/state");
+    assert!(!controller.state().unwrap().account_mode);
+    assert_eq!(controller.state().unwrap().registry.desk_seed(), old_seed);
+
+    // Login rotates the desk key while the manual-WAN daemon keeps running.
+    std::fs::write(&key_path, new_seed).unwrap();
+    let _ = controller.prepare_demand(&key, &mut demands);
+    assert_eq!(
+        controller.state().unwrap().registry.desk_seed(),
+        new_seed,
+        "a WAN demand in manual mode must reload the rotated desk key"
+    );
+}

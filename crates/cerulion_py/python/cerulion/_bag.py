@@ -303,6 +303,9 @@ class BagWriter:
         """``True`` once the writer was finalized or abandoned."""
         return self._native.closed
 
+    def _registered_topic_schema(self, topic):
+        return self._native._registered_topic_schema(topic)
+
     def register_topic(self, topic, schema, schema_hash=None, wire_fixed_size=0):
         """Add a topic and return its channel id: ``register_topic(topic,
         message_class)``, or ``register_topic(topic, schema_name, schema_hash,

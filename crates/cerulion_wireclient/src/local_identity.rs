@@ -201,14 +201,52 @@ fn read_identity_locked(
         login::read_login_state(&home.join("auth.json"), open).map_err(SnapshotError::Auth)?;
     let account =
         identity_cache::pairing_account_id(&auth_account_id).map_err(|_| SnapshotError::Account)?;
-    let seed: [u8; 32] = read_regular_bounded(
-        &cerulion_pairing::identity::IdentityLayout::at(home).machine_key_read_path(),
-        32,
-        open,
-    )
-    .map_err(SnapshotError::Key)?
-    .try_into()
-    .map_err(|_| SnapshotError::KeySize)?;
+    let layout = cerulion_pairing::identity::IdentityLayout::at(home);
+    let identity_dir = layout.identity_dir();
+    let backup_path = identity_dir.join("device.key.bak");
+    let state_path = identity_dir.join("device.key.rotation");
+    let backup_present = match std::fs::symlink_metadata(&backup_path) {
+        Ok(_) => true,
+        Err(error) if error.kind() == io::ErrorKind::NotFound => false,
+        Err(_) => return Err(SnapshotError::Key(LoginProblem::Unreadable)),
+    };
+    let state_present = match std::fs::symlink_metadata(&state_path) {
+        Ok(_) => true,
+        Err(error) if error.kind() == io::ErrorKind::NotFound => false,
+        Err(_) => return Err(SnapshotError::Key(LoginProblem::Unreadable)),
+    };
+    let chosen_key_path = if backup_present || state_present {
+        let use_backup = if state_present {
+            let marker = read_regular_bounded(&state_path, 64, open).map_err(SnapshotError::Key)?;
+            let text = std::str::from_utf8(&marker)
+                .map_err(|_| SnapshotError::Key(LoginProblem::Malformed))?;
+            match text.trim() {
+                "prepared" => true,
+                "replaced" | "registered" => false,
+                _ => return Err(SnapshotError::Key(LoginProblem::Malformed)),
+            }
+        } else {
+            true
+        };
+        if use_backup && backup_present {
+            backup_path
+        } else {
+            let canonical = layout.device_key_path();
+            match std::fs::symlink_metadata(&canonical) {
+                Ok(_) => canonical,
+                Err(error) if error.kind() == io::ErrorKind::NotFound => {
+                    layout.legacy_desk_key_path()
+                }
+                Err(_) => return Err(SnapshotError::Key(LoginProblem::Unreadable)),
+            }
+        }
+    } else {
+        layout.machine_key_read_path()
+    };
+    let seed: [u8; 32] = read_regular_bounded(&chosen_key_path, 32, open)
+        .map_err(SnapshotError::Key)?
+        .try_into()
+        .map_err(|_| SnapshotError::KeySize)?;
     let device_key = DeviceIdentity::from_seed(&seed).public_key();
     Ok(LocalIdentity {
         auth_account_id,
@@ -233,10 +271,21 @@ fn optional_file(
     }
 }
 
+/// Explicitly calls `unlock()` on drop so a shared `flock` is released on the
+/// open file description immediately rather than lingering until any sibling
+/// thread's `fork()`ed child reaches `execve()`.
+struct SharedLockGuard(File);
+
+impl Drop for SharedLockGuard {
+    fn drop(&mut self) {
+        let _ = self.0.unlock();
+    }
+}
+
 fn lock_existing(
     path: &Path,
     open: &impl Fn(&Path) -> io::Result<File>,
-) -> Result<File, SnapshotError> {
+) -> Result<SharedLockGuard, SnapshotError> {
     let file = open(path).map_err(|error| {
         SnapshotError::Lock(if error.kind() == io::ErrorKind::NotFound {
             LoginProblem::Missing
@@ -255,7 +304,7 @@ fn lock_existing(
         TryLockError::WouldBlock => SnapshotError::Busy,
         TryLockError::Error(_) => SnapshotError::Lock(LoginProblem::Unreadable),
     })?;
-    Ok(file)
+    Ok(SharedLockGuard(file))
 }
 
 #[cfg(test)]

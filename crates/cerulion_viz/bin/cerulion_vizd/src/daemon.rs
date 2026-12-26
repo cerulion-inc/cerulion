@@ -6473,6 +6473,10 @@ struct ObserveAcks {
     changed: std::sync::Condvar,
 }
 
+/// How long `check_remote_readers` waits for a local `netd` status probe before
+/// treating `netd` as busy on an in-flight dial and skipping this pass.
+const STATUS_PROBE_TIMEOUT: Duration = Duration::from_millis(200);
+
 /// The production demand plane. Each source owns its holding connection, so a
 /// failed recovery closes only that source's demands. Catalog, schema and runs
 /// queries use a separate demand-free client. All connections are lazy; a daemon
@@ -6486,6 +6490,8 @@ pub struct NetdDemandPlane {
     socket: Option<PathBuf>,
     #[cfg(any(test, feature = "test-helpers"))]
     observe_acks: ObserveAcks,
+    #[cfg(any(test, feature = "test-helpers"))]
+    status_probe_timeout: Mutex<Duration>,
 }
 
 impl NetdDemandPlane {
@@ -6499,6 +6505,8 @@ impl NetdDemandPlane {
             socket: None,
             #[cfg(any(test, feature = "test-helpers"))]
             observe_acks: Default::default(),
+            #[cfg(any(test, feature = "test-helpers"))]
+            status_probe_timeout: Mutex::new(STATUS_PROBE_TIMEOUT),
         }
     }
 
@@ -6512,7 +6520,28 @@ impl NetdDemandPlane {
             socket: Some(socket),
             #[cfg(any(test, feature = "test-helpers"))]
             observe_acks: Default::default(),
+            #[cfg(any(test, feature = "test-helpers"))]
+            status_probe_timeout: Mutex::new(STATUS_PROBE_TIMEOUT),
         }
+    }
+
+    /// Override the status-probe deadline for integration tests that drive a
+    /// single manual recovery pass against an idle spy and are not testing the
+    /// busy-probe skip.
+    #[cfg(any(test, feature = "test-helpers"))]
+    pub fn with_status_probe_timeout_for_test(self, timeout: Duration) -> Self {
+        self.set_status_probe_timeout_for_test(timeout);
+        self
+    }
+
+    /// Update the status-probe deadline between passes in integration tests
+    /// (for example after exercising the default busy-probe skip).
+    #[cfg(any(test, feature = "test-helpers"))]
+    pub fn set_status_probe_timeout_for_test(&self, timeout: Duration) {
+        *self
+            .status_probe_timeout
+            .lock()
+            .unwrap_or_else(|e| e.into_inner()) = timeout;
     }
 
     #[cfg(any(test, feature = "test-helpers"))]
@@ -6664,7 +6693,20 @@ impl DemandPlane for NetdDemandPlane {
         // Stable ordering preserves canonical key order for ties. Untimed sources
         // precede timed-out ones; oldest timeouts go first so offline peers rotate.
         held.sort_by_key(|row| row.4);
-        let deadline = Instant::now() + Duration::from_millis(200);
+        let probe_timeout = {
+            #[cfg(any(test, feature = "test-helpers"))]
+            {
+                *self
+                    .status_probe_timeout
+                    .lock()
+                    .unwrap_or_else(|e| e.into_inner())
+            }
+            #[cfg(not(any(test, feature = "test-helpers")))]
+            {
+                STATUS_PROBE_TIMEOUT
+            }
+        };
+        let deadline = Instant::now() + probe_timeout;
         let status = match &self.socket {
             Some(socket) => NetdClient::connect_existing_at_until(socket.clone(), deadline),
             None => NetdClient::connect_existing_until(deadline),

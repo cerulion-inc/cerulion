@@ -272,12 +272,41 @@ impl AccountWanController {
     }
 
     fn ensure_plane<'a>(&self, state: &'a mut State) -> Result<&'a IrohMirrorPlane, String> {
+        self.ensure_plane_inner(state, false)
+    }
+
+    /// Like [`Self::ensure_plane`], for read-only queries (discovery, paired
+    /// metadata) that never register a demand mirror. They may open the plane
+    /// while pinned WAN mirrors still await daemon registry retirement: the
+    /// pending keys and `pending_all` stay set, so the next demand or refresh,
+    /// which holds the registry, still retires them before any mirror is reused.
+    fn ensure_query_plane<'a>(&self, state: &'a mut State) -> Result<&'a IrohMirrorPlane, String> {
+        self.ensure_plane_inner(state, true)
+    }
+
+    fn ensure_plane_inner<'a>(
+        &self,
+        state: &'a mut State,
+        query_only: bool,
+    ) -> Result<&'a IrohMirrorPlane, String> {
         self.network_allowed()?;
         if state.pending_all
             || !state.pending_robots.is_empty()
             || !state.pending_restores.is_empty()
         {
-            return Err("previous WAN mirrors are awaiting registry retirement".into());
+            // Retirement only touches the daemon registry for keys that have a
+            // WAN pin. With no such pin there is nothing to retire, so a path
+            // that has no registry (discovery, metadata, mirror ensure) can
+            // finish it here instead of failing until the next demand.
+            if !self.pending_keys(state)?.is_empty() {
+                if !query_only {
+                    return Err("previous WAN mirrors are awaiting registry retirement".into());
+                }
+            } else {
+                state.pending_all = false;
+                state.pending_robots.clear();
+                state.pending_restores.clear();
+            }
         }
         if state.account_mode && state.identity.is_none() {
             return Err(NEED_INSTALL.into());
@@ -399,8 +428,59 @@ impl AccountWanController {
         Ok(())
     }
 
+    /// Whether the config dir holding the machine key at KEY_FILE has a rotation
+    /// journal in the replaced phase and no publishing marker, so login can still
+    /// roll the rotation back to the old key.
+    fn replaced_rotation_can_roll_back(key_file: &std::path::Path) -> Result<bool, String> {
+        let Some(parent) = key_file.parent() else {
+            return Ok(false);
+        };
+        let identity_dir = if parent.file_name().is_some_and(|n| n == "identity") {
+            parent.to_path_buf()
+        } else {
+            parent.join("identity")
+        };
+        // Same bounded, nonblocking, no-follow read the desk seed reader uses
+        // for rotation markers, so a FIFO journal cannot block the daemon.
+        let state = match cerulion_wireclient::config::read_rotation_marker_bytes(
+            &identity_dir.join("device.key.rotation"),
+        ) {
+            Ok(Some(bytes)) => bytes,
+            Ok(None) => return Ok(false),
+            Err(error) => {
+                return Err(format!(
+                    "checking machine key rotation state ({}): {error}",
+                    identity_dir.join("device.key.rotation").display()
+                ))
+            }
+        };
+        if state.trim_ascii() != b"replaced" {
+            return Ok(false);
+        }
+        Ok(std::fs::symlink_metadata(identity_dir.join("device.key.rotation.publishing")).is_err())
+    }
+
     fn sync_identity(&self, state: &mut State) -> Result<(), String> {
         if !state.account_mode {
+            if let Some(key_file) = state
+                .registry
+                .desk_paths()
+                .and_then(|inputs| inputs.key_file.as_deref())
+            {
+                let seed = cerulion_wireclient::config::resolve_desk_seed(Some(key_file))
+                    .map_err(|error| format!("desk identity unavailable: {error}"))?;
+                // A replaced rotation can still roll back until login records
+                // that it is publishing. Keep the installed key until then.
+                if state.registry.desk_seed() != seed
+                    && Self::replaced_rotation_can_roll_back(key_file)?
+                {
+                    return Ok(());
+                }
+                if state.registry.desk_seed() != seed {
+                    Self::invalidate(state)?;
+                    state.registry = Arc::new(state.registry.with_reloaded_seed(seed)?);
+                }
+            }
             return Ok(());
         }
         let current = self.read_identity();

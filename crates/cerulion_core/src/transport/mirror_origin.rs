@@ -25,10 +25,12 @@ use super::CerService;
 use crate::error::{TransportError, TransportResult};
 
 const PREFIX: &str = "/__cerulion/mirror_origin/";
+const RUN_INGRESS_PREFIX: &str = "/__cerulion/run_ingress/";
 const TOPIC_ATTRIBUTE: &str = "topic";
 
 /// The marker a refusal names while it is still being torn down.
 const MIRROR_MARKER: &str = "its network mirror marker";
+const RUN_INGRESS_MARKER: &str = "its run ingress marker";
 
 /// Native event listener quota per marker, the ceiling on simultaneous
 /// explicitly local observers of one topic when the configuration is untouched.
@@ -129,6 +131,18 @@ pub fn marker_service_name(topic: &str) -> String {
     format!("{PREFIX}{:016x}", crate::wire::fnv1a_hash(topic.as_bytes()))
 }
 
+/// Companion marker name for a graph's own active run-gateway ingress bridge.
+/// Held strictly alongside the required network mirror marker so CLI observers
+/// can attach a read-only subscriber without weakening the mirror marker's
+/// export or local-source-lease refusal boundary.
+// hot-path-alloc-ok-fn: mirror construction and source selection, never frame delivery.
+pub fn run_ingress_service_name(topic: &str) -> String {
+    format!(
+        "{RUN_INGRESS_PREFIX}{:016x}",
+        crate::wire::fnv1a_hash(topic.as_bytes())
+    )
+}
+
 // hot-path-alloc-ok-fn: cold admission and refusal text, never frame delivery.
 fn verifier(
     topic: &str,
@@ -145,18 +159,25 @@ fn verifier(
 }
 
 // hot-path-alloc-ok-fn: cold admission and refusal text, never frame delivery.
-fn service_name(
+fn service_name_for(
+    raw: &str,
     topic: &str,
     err: &impl Fn(&str, String) -> TransportError,
 ) -> TransportResult<ServiceName> {
-    marker_service_name(topic)
-        .as_str()
-        .try_into()
-        .map_err(|e| err(topic, format!("{e}")))
+    raw.try_into().map_err(|e| err(topic, format!("{e}")))
 }
 
 /// Held only by a remote injector, after that injector's data publisher field.
 pub(crate) struct MirrorOrigin {
+    _notifier: Notifier<CerService>,
+    _service: MarkerService,
+}
+
+/// Companion marker held only by a graph's own run-gateway ingress bridge
+/// alongside [`MirrorOrigin`]. Acquired after [`MirrorOrigin`] and before the
+/// injection publisher; dropped before the publisher and, with it, before
+/// [`MirrorOrigin`].
+pub(crate) struct RunIngressOrigin {
     _notifier: Notifier<CerService>,
     _service: MarkerService,
 }
@@ -201,12 +222,14 @@ impl LocalObservationLease {
 }
 
 // hot-path-alloc-ok-fn: cold admission and refusal text, never frame delivery.
-fn open_marker(
+fn open_event_marker(
     node: &Node<CerService>,
+    raw_name: &str,
     topic: &str,
+    marker_label: &str,
     err: &impl Fn(&str, String) -> TransportError,
 ) -> TransportResult<MarkerService> {
-    let name = service_name(topic, err)?;
+    let name = service_name_for(raw_name, topic, err)?;
     node.service_builder(&name)
         .event()
         // Same event-id ceiling as every other Cerulion event service; see
@@ -221,9 +244,18 @@ fn open_marker(
         .map_err(|e| {
             err(
                 topic,
-                open_marker_reason(e, node.config().global.creation_timeout),
+                open_marker_reason(e, marker_label, node.config().global.creation_timeout),
             )
         })
+}
+
+// hot-path-alloc-ok-fn: cold admission and refusal text, never frame delivery.
+fn open_marker(
+    node: &Node<CerService>,
+    topic: &str,
+    err: &impl Fn(&str, String) -> TransportError,
+) -> TransportResult<MarkerService> {
+    open_event_marker(node, &marker_service_name(topic), topic, MIRROR_MARKER, err)
 }
 
 /// The reason a failed open-or-create of a marker refuses with. iceoryx2's
@@ -231,10 +263,14 @@ fn open_marker(
 /// node's creation window (`window`) ends, and then returns that state: it is
 /// named, and every other error is quoted as iceoryx2 returned it.
 // hot-path-alloc-ok-fn: cold admission and refusal text, never frame delivery.
-fn open_marker_reason(e: EventOpenOrCreateError, window: std::time::Duration) -> String {
+fn open_marker_reason(
+    e: EventOpenOrCreateError,
+    marker_label: &str,
+    window: std::time::Duration,
+) -> String {
     match e {
         EventOpenOrCreateError::EventOpenError(EventOpenError::IsMarkedForDestruction) => {
-            super::marker_teardown::outlasted_creation_window(MIRROR_MARKER, window)
+            super::marker_teardown::outlasted_creation_window(marker_label, window)
         }
         e => e.to_string(),
     }
@@ -262,6 +298,27 @@ impl MirrorOrigin {
     }
 }
 
+impl RunIngressOrigin {
+    // hot-path-alloc-ok-fn: cold admission and refusal text, never frame delivery.
+    pub(crate) fn open(node: &Node<CerService>, topic: &str) -> TransportResult<Self> {
+        let service = open_event_marker(
+            node,
+            &run_ingress_service_name(topic),
+            topic,
+            RUN_INGRESS_MARKER,
+            &identity_error,
+        )?;
+        let notifier = service
+            .notifier_builder()
+            .create()
+            .map_err(|e| identity_error(topic, e.to_string()))?;
+        Ok(Self {
+            _notifier: notifier,
+            _service: service,
+        })
+    }
+}
+
 /// Open-only identity check. A malformed/incompatible marker fails closed and
 /// names the marker service plus the remedy. A marker still being torn down is
 /// opened again as `wait` allows and refuses, naming that wait, only once it
@@ -277,6 +334,24 @@ pub(crate) fn is_network_mirror(
     })
 }
 
+/// Open-only check for an active graph run-gateway ingress bridge.
+/// Fails closed on a malformed or torn-down marker just like [`is_network_mirror`].
+// hot-path-alloc-ok-fn: cold admission and refusal text, never frame delivery.
+pub(crate) fn is_run_ingress(
+    node: &Node<CerService>,
+    topic: &str,
+    wait: TeardownWait,
+) -> TransportResult<bool> {
+    open_marker_presence_with(
+        node,
+        &run_ingress_service_name(topic),
+        topic,
+        RUN_INGRESS_MARKER,
+        wait.budget(),
+        &mut |builder, verifier| builder.open_with_attributes(verifier),
+    )
+}
+
 /// [`is_network_mirror`] with its teardown budget and its open of an existing
 /// marker supplied.
 // hot-path-alloc-ok-fn: cold admission and refusal text, never frame delivery.
@@ -289,7 +364,29 @@ fn is_network_mirror_with(
         &AttributeVerifier,
     ) -> Result<MarkerService, EventOpenError>,
 ) -> TransportResult<bool> {
-    let name = service_name(topic, &identity_error)?;
+    open_marker_presence_with(
+        node,
+        &marker_service_name(topic),
+        topic,
+        MIRROR_MARKER,
+        teardown,
+        open,
+    )
+}
+
+// hot-path-alloc-ok-fn: cold admission and refusal text, never frame delivery.
+fn open_marker_presence_with(
+    node: &Node<CerService>,
+    raw_name: &str,
+    topic: &str,
+    marker_label: &str,
+    teardown: MarkerTeardown,
+    open: &mut dyn FnMut(
+        MarkerBuilder,
+        &AttributeVerifier,
+    ) -> Result<MarkerService, EventOpenError>,
+) -> TransportResult<bool> {
+    let name = service_name_for(raw_name, topic, &identity_error)?;
     let verifier = verifier(topic, &identity_error)?;
     let opened = teardown.open(
         || {
@@ -312,7 +409,7 @@ fn is_network_mirror_with(
             format!("opening it as the marker of topic '{topic}' failed with {e}"),
         )),
         Err(MarkerOpenError::TornDown(budget)) => {
-            Err(identity_error(topic, budget.outlasted(MIRROR_MARKER)))
+            Err(identity_error(topic, budget.outlasted(marker_label)))
         }
     }
 }
@@ -599,13 +696,23 @@ mod tests {
         assert_eq!(
             open_marker_reason(
                 EventOpenOrCreateError::EventOpenError(EventOpenError::IsMarkedForDestruction),
+                MIRROR_MARKER,
                 window,
             ),
             "its network mirror marker was still being torn down when the 500 ms shared-memory \
              creation window ended; retry the request"
         );
         assert_eq!(
-            open_marker_reason(EventOpenOrCreateError::SystemInFlux, window),
+            open_marker_reason(
+                EventOpenOrCreateError::EventOpenError(EventOpenError::IsMarkedForDestruction),
+                RUN_INGRESS_MARKER,
+                window,
+            ),
+            "its run ingress marker was still being torn down when the 500 ms shared-memory \
+             creation window ended; retry the request"
+        );
+        assert_eq!(
+            open_marker_reason(EventOpenOrCreateError::SystemInFlux, MIRROR_MARKER, window,),
             "EventOpenOrCreateError::SystemInFlux"
         );
     }

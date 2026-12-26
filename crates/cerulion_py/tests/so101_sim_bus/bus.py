@@ -182,6 +182,9 @@ class SimulatedSerialPort:
             for b in frame:
                 cursor_s += byte_time_s
                 self._rx.append((cursor_s, b))
+        # A later request can schedule a reply that arrives before one already
+        # queued, so keep the receive queue ordered by arrival time.
+        self._rx = deque(sorted(self._rx, key=lambda item: item[0]))
         return len(raw)
 
     def read(self, size: int = 1) -> bytes:
