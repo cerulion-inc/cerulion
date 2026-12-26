@@ -3759,6 +3759,7 @@ mod tests {
     }
 
     #[test]
+    #[serial_test::serial(state_hooks)]
     fn shared_wait_set_recorder_skips_state_hook_anchors_loudly_and_normalizes_listener_hooks() {
         use std::ffi::{c_void, CString};
 
