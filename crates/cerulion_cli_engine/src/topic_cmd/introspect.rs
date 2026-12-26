@@ -675,7 +675,18 @@ fn open_genuine_local(
         Err(e) => return LocalOpen::Failed(e),
     };
     match transport.is_network_mirror(topic, cerulion_core::transport::TeardownWait::Bounded) {
-        Ok(false) => LocalOpen::Opened(Box::new(subscriber)),
+        Ok(false) => {
+            // Same rule as the observer path: a local-scope lease on a channel
+            // with no publisher would refuse a stopped run gateway's restart.
+            if local_only {
+                match transport.topic_publisher_ids(topic) {
+                    Ok(ids) if ids.is_empty() => return LocalOpen::Absent,
+                    Ok(_) => {}
+                    Err(e) => return LocalOpen::Failed(e),
+                }
+            }
+            LocalOpen::Opened(Box::new(subscriber))
+        }
         Ok(true) => LocalOpen::Absent,
         Err(e) => LocalOpen::Failed(e),
     }

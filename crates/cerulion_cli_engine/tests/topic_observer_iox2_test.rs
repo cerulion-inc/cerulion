@@ -3284,3 +3284,151 @@ fn run_gateway_ingress_automatic_scope_errors_when_remote_catalog_duplicates_top
     drop(_graph_consumer);
     let _local = observer_mgr.acquire_local_topic_lease(&run_topic).unwrap();
 }
+
+/// After a run gateway stops, an independent subscriber can keep the imported
+/// topic's channel listed with no publisher. A local-scope observer started on
+/// that publisherless channel must not keep a local-producer lease, or the
+/// restarted run gateway is refused and the graph runs without network ingress.
+#[test]
+#[serial]
+fn local_echo_on_publisherless_stopped_run_ingress_does_not_block_gateway_restart() {
+    use cerulion_cli_engine::topic_cmd::{topic_echo_with_scope, TopicScope};
+    use cerulion_core::transport::network::NetworkConfig;
+    use cerulion_core::transport::{
+        PublisherProvisioning, TeardownWait, TopicServiceConfig, TransportConfig, TransportManager,
+    };
+    use cerulion_core::wire::MaxSliceLen;
+    use cerulion_core::{LanAccess, TransportError};
+
+    let root = tempfile::tempdir().unwrap();
+    let socket = root.path().join("netd.sock");
+    let _socket = EnvGuard::set("CERULION_NETD_SOCK", socket.to_str().unwrap());
+    let _env = EnvGuard::set("CERULION_NETWORK", "");
+
+    let observer_mgr = TransportManager::get_or_init().unwrap();
+    let global_ix = observer_mgr.iox_config().clone();
+    let topic = unique_topic("run_gw_restart_publisherless");
+
+    let sw_cfg = TopicServiceConfig::for_topology(
+        observer_mgr.default_topic_config(),
+        16,
+        1,
+        PublisherProvisioning::SingleWriter,
+        0,
+        0,
+    );
+    let seed_pub = observer_mgr
+        .create_publisher_with_topic_config(&topic, MaxSliceLen::const_new(256), 0, sw_cfg)
+        .unwrap();
+    // The independent subscriber (a second graph) that outlives the gateway.
+    let _other_graph_consumer = observer_mgr.create_subscriber(&topic).unwrap();
+    drop(seed_pub);
+
+    let gw_mgr = TransportManager::detached_with_config(
+        TransportConfig {
+            node_name: format!("test_run_gw_restart_{}", std::process::id()),
+            network: Some(NetworkConfig::default()),
+            ..Default::default()
+        },
+        global_ix,
+    )
+    .unwrap();
+    gw_mgr.network().unwrap().set_lan_access(LanAccess::Open);
+    gw_mgr
+        .register_run_ingress_topic(
+            &topic,
+            STD_MSGS_STRING_SCHEMA_HASH,
+            MaxSliceLen::const_new(256),
+        )
+        .unwrap();
+    // The importing graph stops: publisher and markers go, the channel stays.
+    gw_mgr.unregister_ingress_topic(&topic).unwrap();
+    assert!(!observer_mgr
+        .is_network_mirror(&topic, TeardownWait::Bounded)
+        .unwrap());
+    assert!(observer_mgr.topic_publisher_ids(&topic).unwrap().is_empty());
+    let consumers_before = observer_mgr.topic_subscriber_count(&topic);
+
+    let topic_clone = topic.clone();
+    let handle = ObserverThread::spawn(move |running| {
+        let mut out = Vec::new();
+        let result = topic_echo_with_scope(
+            &topic_clone,
+            None,
+            running,
+            &mut out,
+            128,
+            TopicScope::Local,
+        );
+        (result, String::from_utf8_lossy(&out).into_owned())
+    });
+    // Wait until the observer has attached (subscriber count rises) or ended.
+    let deadline = std::time::Instant::now() + Duration::from_secs(10);
+    while !handle.is_finished()
+        && observer_mgr.topic_subscriber_count(&topic) <= consumers_before
+        && std::time::Instant::now() < deadline
+    {
+        std::thread::yield_now();
+    }
+    let attached = observer_mgr.topic_subscriber_count(&topic) > consumers_before;
+
+    // Restart the importing graph's gateway while the observer is still alive.
+    let restart = gw_mgr.register_run_ingress_topic(
+        &topic,
+        STD_MSGS_STRING_SCHEMA_HASH,
+        MaxSliceLen::const_new(256),
+    );
+    let observer_finished_early = handle.is_finished();
+    let (echo_result, echo_out) = handle.finish();
+    let echo_refused = echo_result.is_err();
+    let restart_ok = restart.is_ok();
+    let restart_err = restart.err().map(|e| e.to_string()).unwrap_or_default();
+
+    // Invariants after restart: the restarted run ingress is marked, refuses a
+    // local-producer lease, and a daemon mirror cannot take the slot.
+    let marked = observer_mgr
+        .is_network_mirror(&topic, TeardownWait::Bounded)
+        .unwrap_or(false);
+    let run_marked = observer_mgr
+        .is_run_ingress(&topic, TeardownWait::Bounded)
+        .unwrap_or(false);
+    let lease_refused = matches!(
+        observer_mgr.acquire_local_topic_lease(&topic),
+        Err(TransportError::LocalObservationLease { .. })
+    );
+    // A daemon mirror must not take over the restarted run ingress channel.
+    let daemon_takeover_refused = restart_ok
+        && gw_mgr
+            .register_ingress_topic(
+                &topic,
+                STD_MSGS_STRING_SCHEMA_HASH,
+                MaxSliceLen::const_new(256),
+            )
+            .is_err();
+    let still_run_marked = observer_mgr
+        .is_run_ingress(&topic, TeardownWait::Bounded)
+        .unwrap_or(false);
+    if restart_ok {
+        gw_mgr.unregister_ingress_topic(&topic).unwrap();
+    }
+    assert!(
+        restart_ok,
+        "restarted run gateway must register ingress while a local echo sits on the publisherless channel: {restart_err} (attached={attached}, echo ended early={observer_finished_early}, echo={echo_result:?} {echo_out})"
+    );
+    assert!(
+        observer_finished_early && echo_refused,
+        "local echo on the publisherless channel must refuse instead of holding a lease: {echo_result:?} {echo_out}"
+    );
+    assert!(
+        daemon_takeover_refused && still_run_marked,
+        "daemon mirror must not take over the restarted run ingress"
+    );
+    assert!(
+        marked && run_marked,
+        "restarted run ingress must carry both markers"
+    );
+    assert!(
+        lease_refused,
+        "restarted run ingress must refuse a local-producer lease"
+    );
+}

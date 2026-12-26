@@ -817,7 +817,16 @@ fn ensure_topic_available_with_selection(
                 marked_mirror = transport
                     .is_network_mirror(topic, cerulion_core::transport::TeardownWait::Bounded)?;
                 if !marked_mirror {
-                    return Ok((transport, subscriber, TopicSource::Local));
+                    // A local-scope lease on a channel with no publisher pins
+                    // nothing local: the channel can be left listed by another
+                    // subscriber after a run gateway stopped, and the lease
+                    // would refuse that gateway's restart. Release it (after
+                    // the subscriber) and treat the topic as not local.
+                    let publisherless_lease =
+                        killed && transport.topic_publisher_ids(topic)?.is_empty();
+                    if !publisherless_lease {
+                        return Ok((transport, subscriber, TopicSource::Local));
+                    }
                 }
             }
             // DISCRIMINATE the failure. A LISTED topic whose data service
