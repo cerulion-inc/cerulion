@@ -351,6 +351,49 @@ impl SharedTrust {
         Ok(account)
     }
 
+    /// Verify `key` is bound to this robot's claimed owner account through an
+    /// active, non-revoked, non-cloud row, returning the owner account.
+    fn require_non_cloud_owner(
+        inner: &TrustInner,
+        key: &PublicKey,
+        now_ns: u64,
+    ) -> Result<AccountId, TrustError> {
+        let owner = inner
+            .store
+            .owner()
+            .ok_or(TrustError::Pairing(PairingError::Unclaimed))?;
+        if inner.store.is_device_revoked(key) {
+            return Err(TrustError::Pairing(PairingError::NotOwner));
+        }
+        let account = inner
+            .index
+            .account_for(key)
+            .ok_or(TrustError::Pairing(PairingError::NotOwner))?;
+        if account != owner {
+            return Err(TrustError::Pairing(PairingError::NotOwner));
+        }
+        let row = inner
+            .store
+            .is_allowed(&account, key, now_ns)
+            .ok_or(TrustError::Pairing(PairingError::NotOwner))?;
+        if row.principal_kind == PrincipalKind::Cloud {
+            return Err(TrustError::Pairing(PairingError::NotOwner));
+        }
+        Ok(account)
+    }
+
+    /// Read the robot's allow-from-cloud switch for the caller `device_key`,
+    /// which must be bound to the OWNER account through an active row whose
+    /// principal is not cloud (the same caller check
+    /// [`SharedTrust::set_allow_cloud`] runs).
+    pub fn allow_cloud_for_caller(&self, device_key: &[u8; 32]) -> Result<bool, TrustError> {
+        let key = PublicKey(*device_key);
+        let now_ns = self.clock.now_ns();
+        let guard = self.lock();
+        Self::require_non_cloud_owner(&guard, &key, now_ns)?;
+        Ok(guard.store.allow_cloud())
+    }
+
     /// Set the robot's allow-from-cloud switch for the caller `device_key`, which
     /// must be bound to the OWNER account through a row whose principal is not
     /// cloud. The new value is written to disk first and published to the live
@@ -361,20 +404,7 @@ impl SharedTrust {
         let now_ns = self.clock.now_ns();
         let _writer = self.writer_lock();
         let guard = self.lock();
-        if guard.store.is_device_revoked(&key) {
-            return Err(TrustError::Pairing(PairingError::NotOwner));
-        }
-        let account = guard
-            .index
-            .account_for(&key)
-            .ok_or(TrustError::Pairing(PairingError::NotOwner))?;
-        let row = guard
-            .store
-            .is_allowed(&account, &key, now_ns)
-            .ok_or(TrustError::Pairing(PairingError::NotOwner))?;
-        if row.principal_kind == cerulion_pairing::format::PrincipalKind::Cloud {
-            return Err(TrustError::Pairing(PairingError::NotOwner));
-        }
+        let account = Self::require_non_cloud_owner(&guard, &key, now_ns)?;
         let mut staged = guard.store.clone();
         staged.set_allow_cloud(&account, allow)?;
         drop(guard);
