@@ -1351,6 +1351,7 @@ dependencies = [
  "cerulion_dds",
  "cerulion_discovery",
  "cerulion_netd",
+ "cerulion_pairing",
  "cerulion_telemetry",
  "clap",
  "clap_complete",
