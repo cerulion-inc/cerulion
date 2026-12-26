@@ -74,7 +74,6 @@ pub struct MotionGuard<W: Write> {
     cursor_hidden: bool,
     last_rows: usize,
     max_cols: Option<usize>,
-    ambiguous_wide: bool,
     newline_written: bool,
     finished: bool,
 }
@@ -89,7 +88,6 @@ impl<W: Write> MotionGuard<W> {
             cursor_hidden: false,
             last_rows: 0,
             max_cols: None,
-            ambiguous_wide: ambiguous_glyphs_are_wide(),
             newline_written: false,
             finished: false,
         }
@@ -100,15 +98,6 @@ impl<W: Write> MotionGuard<W> {
     #[must_use]
     pub fn with_width(mut self, cols: usize) -> Self {
         self.max_cols = (cols > 0).then_some(cols);
-        self
-    }
-
-    /// Override whether East Asian Ambiguous glyphs count as two cells.
-    ///
-    /// Tests use this so redraw expectations do not depend on the host locale.
-    #[cfg(test)]
-    pub(crate) fn with_ambiguous_wide(mut self, wide: bool) -> Self {
-        self.ambiguous_wide = wide;
         self
     }
 
@@ -152,7 +141,7 @@ impl<W: Write> MotionGuard<W> {
             if idx + 1 < lines.len() {
                 self.writer.write_all(b"\n")?;
             }
-            total_rows += line_screen_rows(line, self.max_cols, self.ambiguous_wide);
+            total_rows += line_screen_rows(line, self.max_cols);
         }
         self.writer.flush()?;
         self.last_rows = total_rows;
@@ -198,11 +187,11 @@ impl<W: Write> MotionGuard<W> {
 
 /// Count how many screen rows `line` occupies on a terminal of width `max_cols`,
 /// ignoring ANSI CSI escape sequences.
-pub(crate) fn line_screen_rows(line: &str, max_cols: Option<usize>, ambiguous_wide: bool) -> usize {
+pub(crate) fn line_screen_rows(line: &str, max_cols: Option<usize>) -> usize {
     match max_cols {
         Some(cols) => line
             .split('\n')
-            .map(|seg| wrapped_segment_rows(seg, cols, ambiguous_wide))
+            .map(|seg| wrapped_segment_rows(seg, cols))
             .sum(),
         None => line.split('\n').count(),
     }
@@ -211,7 +200,7 @@ pub(crate) fn line_screen_rows(line: &str, max_cols: Option<usize>, ambiguous_wi
 /// Count screen rows for one newline-free segment on a terminal of width
 /// `max_cols`, accounting for two-cell glyphs that cannot fit in the final
 /// single column of a row and wrap early onto the next row.
-fn wrapped_segment_rows(seg: &str, max_cols: usize, ambiguous_wide: bool) -> usize {
+fn wrapped_segment_rows(seg: &str, max_cols: usize) -> usize {
     let mut rows = 1usize;
     let mut col = 0usize;
     let mut chars = seg.chars().peekable();
@@ -225,7 +214,7 @@ fn wrapped_segment_rows(seg: &str, max_cols: usize, ambiguous_wide: bool) -> usi
             }
             continue;
         }
-        let width = char_columns(ch, ambiguous_wide).min(max_cols);
+        let width = char_columns(ch).min(max_cols);
         if col + width > max_cols {
             rows += 1;
             col = width;
@@ -289,40 +278,19 @@ fn detect_width_from_env() -> Option<usize> {
         .filter(|&cols| cols > 0)
 }
 
-/// Count the terminal cells `input` occupies, ignoring ANSI CSI escapes.
+/// Terminal cells occupied by `ch`.
 ///
-/// East Asian Wide and Fullwidth characters take two cells. East Asian
-/// Ambiguous characters, such as the block glyphs `█` and `▁`, take two
-/// cells only when `ambiguous_wide` is set, which follows a Japanese,
-/// Korean, or Chinese locale.
-#[cfg(test)]
-pub(crate) fn visible_column_count(input: &str, ambiguous_wide: bool) -> usize {
-    let mut count = 0usize;
-    let mut chars = input.chars().peekable();
-    while let Some(ch) = chars.next() {
-        if ch == '\x1b' && chars.peek() == Some(&'[') {
-            chars.next();
-            for c in chars.by_ref() {
-                if ('@'..='~').contains(&c) {
-                    break;
-                }
-            }
-        } else {
-            count += char_columns(ch, ambiguous_wide);
-        }
-    }
-    count
-}
-
-fn char_columns(ch: char, ambiguous_wide: bool) -> usize {
+/// East Asian Wide and Fullwidth characters take two cells. Every other
+/// character, including East Asian Ambiguous glyphs, counts as one cell: a
+/// terminal's ambiguous-width policy cannot be read from the shell locale, and
+/// counting an ambiguous glyph as two cells on a terminal that draws it in one
+/// overcounts wrapped rows.
+fn char_columns(ch: char) -> usize {
     let cp = ch as u32;
     if cp < 0x80 {
         return 1;
     }
     if in_ranges(cp, WIDE_RANGES) || in_ranges(cp, FULLWIDTH_RANGES) {
-        return 2;
-    }
-    if ambiguous_wide && in_ranges(cp, AMBIGUOUS_DEMO_GLYPHS) {
         return 2;
     }
     1
@@ -342,28 +310,6 @@ fn in_ranges(cp: u32, ranges: &[(u32, u32)]) -> bool {
         .is_ok()
 }
 
-/// Whether East Asian Ambiguous characters render two cells wide.
-///
-/// Uses the same locale precedence as Unicode detection: `LC_ALL`, then
-/// `LC_CTYPE`, then `LANG`. Japanese, Korean, and Chinese locales count as
-/// wide; anything else, including an unset locale, counts as narrow.
-fn ambiguous_glyphs_are_wide() -> bool {
-    let locale = ["LC_ALL", "LC_CTYPE", "LANG"]
-        .into_iter()
-        .find_map(|key| std::env::var(key).ok().filter(|v| !v.trim().is_empty()));
-    locale.is_some_and(|loc| locale_is_east_asian(&loc))
-}
-
-pub(crate) fn locale_is_east_asian(locale: &str) -> bool {
-    let lang = locale
-        .trim()
-        .split(['.', '@', '_', '-'])
-        .next()
-        .unwrap_or("")
-        .to_ascii_lowercase();
-    matches!(lang.as_str(), "ja" | "ko" | "zh")
-}
-
 /// East Asian Wide ranges that can appear in terminal text: Hangul Jamo,
 /// CJK radicals through Yi, Hangul syllables, CJK compatibility ideographs,
 /// and CJK compatibility forms.
@@ -377,17 +323,6 @@ const WIDE_RANGES: &[(u32, u32)] = &[
 
 /// Fullwidth forms.
 const FULLWIDTH_RANGES: &[(u32, u32)] = &[(0xFF01, 0xFF60), (0xFFE0, 0xFFE6)];
-
-/// East Asian Ambiguous glyphs the motion demo emits: block elements
-/// (`\u{2581}`..`\u{2588}`, which includes the progress fill `\u{2588}`),
-/// `\u{25CB}` and `\u{25CF}` (REC dots), and the `\u{273D}` spinner frame.
-/// Other characters count as one cell, matching non-CJK terminals.
-const AMBIGUOUS_DEMO_GLYPHS: &[(u32, u32)] = &[
-    (0x2581, 0x2588),
-    (0x25CB, 0x25CB),
-    (0x25CF, 0x25CF),
-    (0x273D, 0x273D),
-];
 
 impl<W: Write> Drop for MotionGuard<W> {
     fn drop(&mut self) {
@@ -414,6 +349,12 @@ pub fn build_motion_demo_frame(
         "Verifying deterministic replay"
     };
 
+    // Draw the animated frames with the single-cell ASCII glyph set. The
+    // Unicode block, dot, and spark glyphs are East Asian Ambiguous, so a
+    // terminal may draw them one or two cells wide, and the redraw cannot know
+    // which. Single-cell glyphs keep the wrapped-row count exact on every
+    // terminal. The static welcome card keeps its Unicode artwork.
+    let frame_config = config.with_ascii();
     let spinner = SpinnerState {
         verb,
         tick: clamped_step,
@@ -433,9 +374,13 @@ pub fn build_motion_demo_frame(
     let spark = Sparkline::new(&rotated);
 
     vec![
-        spinner.render(config),
-        bar.render(config),
-        format!("{}   {}", rec.render(config), spark.render(config)),
+        spinner.render(&frame_config),
+        bar.render(&frame_config),
+        format!(
+            "{}   {}",
+            rec.render(&frame_config),
+            spark.render(&frame_config)
+        ),
     ]
 }
 

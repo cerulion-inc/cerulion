@@ -464,6 +464,178 @@ mod pty_tests {
             .collect()
     }
 
+    /// Replay the PTY stream on a screen of the given columns where every printed
+    /// character takes one cell, and report the rows above the animation that
+    /// an in-place redraw cleared.
+    ///
+    /// Returns the final screen, the row where the animation started, and the
+    /// number of cursor-up moves that reached above that row.
+    fn replay_single_cell_screen(stream: &str, cols: usize) -> (Vec<String>, usize, usize) {
+        let mut lines: Vec<Vec<char>> = vec![Vec::new()];
+        let mut row = 0usize;
+        let mut col = 0usize;
+        let mut pending_wrap = false;
+        let mut animation_start: Option<usize> = None;
+        let mut over_rewinds = 0usize;
+        let mut chars = stream.chars().peekable();
+
+        while let Some(ch) = chars.next() {
+            if ch == '\x1b' && chars.peek() == Some(&'[') {
+                chars.next();
+                let mut params = String::new();
+                let mut final_ch = None;
+                for c in chars.by_ref() {
+                    if ('@'..='~').contains(&c) {
+                        final_ch = Some(c);
+                        break;
+                    }
+                    params.push(c);
+                }
+                match final_ch {
+                    Some('l') if params == "?25" => {
+                        if animation_start.is_none() {
+                            animation_start = Some(row);
+                        }
+                    }
+                    Some('A') => {
+                        let count = params.parse::<usize>().unwrap_or(1).max(1);
+                        if let Some(start) = animation_start {
+                            if count > row.saturating_sub(start) {
+                                over_rewinds += 1;
+                            }
+                        }
+                        row = row.saturating_sub(count);
+                        pending_wrap = false;
+                    }
+                    Some('J') if params.parse::<usize>().unwrap_or(0) == 0 => {
+                        lines[row].truncate(col);
+                        lines.truncate(row + 1);
+                        pending_wrap = false;
+                    }
+                    Some('K') if params.parse::<usize>().unwrap_or(0) == 2 => {
+                        lines[row].clear();
+                        pending_wrap = false;
+                    }
+                    _ => {}
+                }
+                continue;
+            }
+            match ch {
+                '\r' => {
+                    col = 0;
+                    pending_wrap = false;
+                }
+                '\n' => {
+                    row += 1;
+                    if lines.len() <= row {
+                        lines.resize_with(row + 1, Vec::new);
+                    }
+                    pending_wrap = false;
+                }
+                _ => {
+                    if pending_wrap {
+                        row += 1;
+                        col = 0;
+                        pending_wrap = false;
+                        if lines.len() <= row {
+                            lines.resize_with(row + 1, Vec::new);
+                        }
+                    }
+                    if lines.len() <= row {
+                        lines.resize_with(row + 1, Vec::new);
+                    }
+                    let line = &mut lines[row];
+                    if col >= line.len() {
+                        line.resize(col + 1, ' ');
+                    }
+                    line[col] = ch;
+                    if col + 1 == cols {
+                        pending_wrap = true;
+                    } else {
+                        col += 1;
+                    }
+                }
+            }
+        }
+        let screen = lines
+            .into_iter()
+            .map(|r| r.into_iter().collect::<String>().trim_end().to_owned())
+            .collect();
+        (screen, animation_start.unwrap_or(0), over_rewinds)
+    }
+
+    #[test]
+    fn real_pty_demo_under_japanese_locale_keeps_output_above_the_animation() {
+        // A Japanese UTF-8 shell locale does not mean the terminal draws East
+        // Asian Ambiguous glyphs two cells wide. Model a terminal that draws
+        // every glyph in one cell and check that no redraw moves above the
+        // animation or erases the welcome card and step block printed before it.
+        for cols in [45u16, 41, 40, 31, 20] {
+            let (status, out) = run_on_pty_with_size(
+                &[INTERNAL_WELCOME_ARG, "--demo"],
+                &[
+                    ("CERULION_THEME", "dark"),
+                    ("LC_ALL", "ja_JP.UTF-8"),
+                    ("LC_CTYPE", "ja_JP.UTF-8"),
+                    ("LANG", "ja_JP.UTF-8"),
+                ],
+                Some((120, cols)),
+                true,
+            );
+            assert!(status.success(), "pty demo at {cols} cols failed");
+            let text = String::from_utf8(out).expect("valid utf8 pty output");
+            let (screen, animation_start, over_rewinds) =
+                replay_single_cell_screen(&text, usize::from(cols));
+            assert!(
+                animation_start > 0,
+                "cols={cols}: welcome card precedes the demo"
+            );
+            assert_eq!(
+                over_rewinds, 0,
+                "cols={cols}: a redraw moved above the animation start row {animation_start}:\n{screen:#?}"
+            );
+            let above = screen[..animation_start].join("\n");
+            assert!(
+                above.contains("Workspace ready"),
+                "cols={cols}: step block above the demo was erased:\n{screen:#?}"
+            );
+            assert!(
+                screen[..animation_start]
+                    .iter()
+                    .filter(|l| !l.is_empty())
+                    .count()
+                    >= 10,
+                "cols={cols}: welcome card above the demo lost rows:\n{screen:#?}"
+            );
+            let demo_rows: Vec<&str> = screen[animation_start..]
+                .iter()
+                .map(String::as_str)
+                .filter(|line| {
+                    [
+                        "Resolving",
+                        "Streaming",
+                        "Verifying",
+                        "pipeline",
+                        "REC",
+                        "Hz",
+                    ]
+                    .iter()
+                    .any(|marker| line.contains(marker))
+                })
+                .collect();
+            assert!(
+                !demo_rows.is_empty() && demo_rows.iter().all(|line| line.is_ascii()),
+                "cols={cols}: animated demo frames must use single-cell ASCII glyphs:\n{screen:#?}"
+            );
+            let below = screen[animation_start..].join("");
+            assert_eq!(
+                below.matches("pipeline").count(),
+                1,
+                "cols={cols}: progress bar should appear once:\n{screen:#?}"
+            );
+        }
+    }
+
     #[test]
     fn real_pty_demo_leaves_no_stray_lines_on_narrow_terminals() {
         for &(cols, expected_content_rows) in &[(41u16, 4usize), (40, 4), (20, 7)] {
