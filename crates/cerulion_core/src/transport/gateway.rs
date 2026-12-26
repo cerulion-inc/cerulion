@@ -47,10 +47,11 @@
 //! The gateway registers one network→local ingress bridge per declared ingress
 //! topic ([`super::TransportManager::register_run_ingress_topic`]): it validates
 //! every inbound frame against the topic's expected schema hash and re-injects
-//! it into local SHM for the graph process to read. The bridge carries NO
-//! network mirror identity marker: a declared ingress topic belongs to this
-//! run's topic set, so a topic observer on the machine reads it from shared
-//! memory directly, in automatic and local scope alike.
+//! it into local SHM for the graph process to read. The bridge carries the same
+//! required native mirror-origin identity marker as shared remote mirrors before
+//! its re-injection publisher becomes visible, retained until after publisher
+//! teardown, so another serving plane on the machine cannot treat the imported
+//! topic as a local producer and re-export it.
 //!
 //! # Loop safety
 //!
@@ -1317,13 +1318,37 @@ impl GatewayRuntime {
 
         // 4. Open each ingress bridge (validate + re-inject; the loop-exclusion
         //    guard rejects a topic already announced — belt-and-suspenders with
-        //    `plan.validate` above).
+        //    `plan.validate` above). Each bridge acquires the required native
+        //    mirror-origin marker before its injector publisher becomes visible
+        //    and retains it until after publisher teardown. An RAII rollback
+        //    guard cleans up already-registered bridges on error or unwind.
+        struct IngressRollback<'a> {
+            manager: &'a TransportManager,
+            topics: Vec<String>,
+        }
+        impl Drop for IngressRollback<'_> {
+            fn drop(&mut self) {
+                if let Some(network) = self.manager.network() {
+                    for topic in &self.topics {
+                        network.remove_ingress_demand_keepalive(topic);
+                    }
+                }
+                for topic in &self.topics {
+                    let _ = self.manager.unregister_ingress_topic(topic);
+                }
+            }
+        }
+        let mut registered_ingress = IngressRollback {
+            manager: &manager,
+            topics: Vec::with_capacity(plan.ingress.len()),
+        };
         for entry in &plan.ingress {
             manager.register_run_ingress_topic(
                 &entry.topic,
                 entry.schema_hash,
                 MaxSliceLen::const_new(crate::graph::config::DEFAULT_MAX_SLICE_LEN as u32),
             )?;
+            registered_ingress.topics.push(entry.topic.clone());
         }
 
         // 4b. DEMANDER half (this gateway has INGRESS): start the demand-GET loop
@@ -1345,6 +1370,9 @@ impl GatewayRuntime {
             }
             Some(network.ingress_demand_state())
         };
+        // Disarm rollback now that all fallible boot steps succeeded.
+        registered_ingress.topics.clear();
+        drop(registered_ingress);
 
         // Open the READER on the runtime-registration control service.
         // Non-fatal on failure: a gateway with only boot-plan topics must still

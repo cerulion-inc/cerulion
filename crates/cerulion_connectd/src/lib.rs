@@ -56,7 +56,7 @@ pub mod worker;
 
 pub use cerulion_wireclient::config::{
     parse_account, parse_addrs, parse_eid, resolve_desk_seed, resolve_or_create_desk_seed,
-    ConnectConfig, DemandSet,
+    verify_desk_seed_unchanged, ConnectConfig, DemandSet,
 };
 // The SHARED epoch-cache directory resolution (`cerulion-netd`'s WAN plane
 // calls the same function) — one env name, one fallback, one answer for both desk
@@ -72,5 +72,5 @@ pub use cerulion_wireclient::epoch::{EpochPushOutcome, EpochPushSeverity};
 // session's log lines use. No second convention that could forget the escape class.
 pub use cerulion_wireclient::epoch::sanitize_peer_text;
 pub use cerulion_wireclient::error::{ConnectError, ConnectResult};
-pub use pair::{run_pair, PairConfig, PairError, PairOutcome};
+pub use pair::{run_pair, run_pair_with_confirm, PairConfig, PairError, PairOutcome};
 pub use worker::{run_connect, ConnectSummary, TopicReinjectStats};

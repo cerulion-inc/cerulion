@@ -652,33 +652,43 @@ fn snapshot_locked(auth_path: &Path) -> CliResult<LoginSnapshot> {
         .ok_or_else(|| invalid("a login session is required; run `cerulion login`"))?;
     let account = account_identity::pairing_account_id(&state.account_id)
         .map_err(|_| invalid("the login has no valid pairing account identity"))?;
-    let key_path = auth::machine_key_read_path()
-        .ok_or_else(|| invalid("the login key path is unavailable"))?;
-    let mut options = OpenOptions::new();
-    options.read(true);
-    #[cfg(unix)]
-    {
-        use std::os::unix::fs::OpenOptionsExt;
-        options.custom_flags(libc::O_NONBLOCK);
-    }
-    let file = options
-        .open(key_path)
-        .map_err(|_| invalid("the login device key could not be read"))?;
-    let metadata = file
-        .metadata()
-        .map_err(|_| invalid("the login device key could not be inspected"))?;
-    if !metadata.is_file() || metadata.len() != 32 {
-        return Err(invalid(
-            "the login device key must be a regular file containing exactly 32 bytes",
-        ));
-    }
-    let mut bytes = Vec::new();
-    file.take(33)
-        .read_to_end(&mut bytes)
-        .map_err(|_| invalid("the login device key could not be read"))?;
-    let seed: [u8; 32] = bytes
-        .try_into()
-        .map_err(|_| invalid("the login device key changed while reading it"))?;
+    let layout =
+        auth::identity_layout().ok_or_else(|| invalid("the login key path is unavailable"))?;
+    let seed: [u8; 32] = if auth::has_pending_key_rotation(&layout) {
+        auth::read_pending_rotation_machine_key_seed(&layout).map_err(|err| match err {
+            auth::PendingKeyReadError::NotRegularOrSize => {
+                invalid("the login device key must be a regular file containing exactly 32 bytes")
+            }
+            auth::PendingKeyReadError::Io => invalid("the login device key could not be read"),
+        })?
+    } else {
+        let key_path = layout.machine_key_read_path();
+        let mut options = OpenOptions::new();
+        options.read(true);
+        #[cfg(unix)]
+        {
+            use std::os::unix::fs::OpenOptionsExt;
+            options.custom_flags(libc::O_NONBLOCK);
+        }
+        let file = options
+            .open(key_path)
+            .map_err(|_| invalid("the login device key could not be read"))?;
+        let metadata = file
+            .metadata()
+            .map_err(|_| invalid("the login device key could not be inspected"))?;
+        if !metadata.is_file() || metadata.len() != 32 {
+            return Err(invalid(
+                "the login device key must be a regular file containing exactly 32 bytes",
+            ));
+        }
+        let mut bytes = Vec::new();
+        file.take(33)
+            .read_to_end(&mut bytes)
+            .map_err(|_| invalid("the login device key could not be read"))?;
+        bytes
+            .try_into()
+            .map_err(|_| invalid("the login device key changed while reading it"))?
+    };
     let key = PublicKey(
         ed25519_dalek::SigningKey::from_bytes(&seed)
             .verifying_key()

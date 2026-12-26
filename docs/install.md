@@ -16,6 +16,11 @@ The [README](../README.md#install) has the commands for the install script, Home
 
    Set `CERULION_NO_MODIFY_PATH=1` (or pass `--no-modify-path`) to leave your startup files and `~/.local/bin` alone; the installer then prints the PATH line for you to add yourself.
 
+If you interrupt a download or Rust setup, the installer stops the running
+step before it exits. If you interrupt binary replacement, it stops the
+replacement before restoring the previous binaries. If a restore fails, the
+error names the directory holding the backups.
+
 <!-- humble-rmw-archive:start -->
 ## ROS 2 Humble rmw archive
 
@@ -117,6 +122,7 @@ Each release archive carries `install_rust.sh`, the helper that makes Rust 1.95 
 
 - When the Rust that will build nodes reports Rust 1.95 or newer and its `cargo` runs, the helper says `Rust/Cargo <version> is ready.` and changes nothing. That is the `rustc` in `${CARGO_HOME:-$HOME/.cargo}/bin` when that directory holds both programs, since the script puts it first on your PATH, and otherwise the one on your PATH. This check turns rustup's automatic toolchain install off (`RUSTUP_AUTO_INSTALL=0`), and a toolchain file in the directory you run the script from does not apply.
 - When rustup is already installed, the helper adds current stable beside your existing toolchains (`rustup toolchain install stable --profile minimal`), unless the stable you have is already 1.95 or newer. Stable becomes the default only when you have no default. An older default is kept, and the helper says how to select stable: `rustup default stable`, or `RUSTUP_TOOLCHAIN=stable cerulion node build <node>` for one build.
+- When rustup is on your PATH as a wrapper script that ignores its invoked name (such as Homebrew's `rustup`), the helper links `rustc` and `cargo` in `${CARGO_HOME:-$HOME/.cargo}/bin` to the sibling `rustc` and `cargo` wrappers (preferring Homebrew's version-stable `opt/<formula>/bin` path) rather than symlinking them to the `rustup` wrapper itself. Pre-existing files, links and rustup defaults are left unchanged, and a failed setup removes any proxy links it created during that run.
 - When there is neither Rust nor rustup, the helper downloads the official rustup installer from `sh.rustup.rs`, which installs rustup with the minimal profile, then adds current stable through that rustup and makes it the default, so nothing further is needed. The rustup installer's stdout (its note on setting PATH, which the install script does for you, and, with rustup 1.29 on Linux, a block of Cargo build-script lines) is shown only when it fails; rustup's info, warning and error lines and the toolchain's download progress stay on your terminal.
 - The Rust step honors `CARGO_HOME` and `RUSTUP_HOME`. Without `HOME`, set those two and `CERULION_INSTALL_DIR` to absolute paths first.
 - When there is no rustup, a Rust that is older than 1.95 or has no working Cargo is left alone: the script stops there without replacing any binary. Upgrade it with the tool that installed it, or add [rustup](https://rustup.rs) first.

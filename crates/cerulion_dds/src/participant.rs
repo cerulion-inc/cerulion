@@ -205,6 +205,65 @@ impl DiscoveryParticipant {
     }
 }
 
+/// A lightweight raw `rustdds::DomainParticipant` guarded by the same
+/// one-per-process slot and short SPDP lease as [`DiscoveryParticipant`], but
+/// WITHOUT constructing a `ros2_client::Context` or `Node`.
+///
+/// Used by [`crate::LiveDiscovery`] so attach discovery:
+/// 1. Publishes nothing on `ros_discovery_info` (avoids sending a 16-byte
+///    `ParticipantEntitiesInfo` to 24-byte Humble peers).
+/// 2. Avoids `ros2_client`'s compile-time `ROS_DISTRO` mismatch error when
+///    attaching to a Humble network from a default Jazzy-featured binary.
+/// 3. Reads `ros_discovery_info` directly through our dual-width CDR adapter.
+pub(crate) struct RawDiscoveryParticipant {
+    participant: ros2_client::rustdds::DomainParticipant,
+    _claim: ParticipantClaim,
+}
+
+impl RawDiscoveryParticipant {
+    pub(crate) fn new(domain_id: u16, only_networks: &[IpAddr]) -> Result<Self, DdsError> {
+        let claim = claim_participant_slot()?;
+
+        if only_networks.is_empty() {
+            tracing::warn!(
+                "cerulion_dds: no only_networks restriction; rustdds will advertise EVERY local \
+                 interface as a DDS locator. Pass --iface <robot-LAN-IP> on multi-homed hosts."
+            );
+        }
+
+        let mut builder = ros2_client::rustdds::DomainParticipantBuilder::new(domain_id)
+            .participant_lease_duration(DEFAULT_LEASE_DURATION);
+        if !only_networks.is_empty() {
+            builder = builder.with_only_networks(only_networks.iter().copied());
+        }
+        let participant = builder.build().map_err(|e| DdsError::ParticipantBuild {
+            domain_id,
+            only_networks: only_networks.to_vec(),
+            cause: format!("{e:?}"),
+        })?;
+
+        tracing::info!(
+            domain = domain_id,
+            only_networks = ?only_networks,
+            lease_secs = DEFAULT_LEASE_DURATION.as_secs_f64(),
+            "cerulion_dds: raw DDS discovery participant created"
+        );
+        Ok(Self {
+            participant,
+            _claim: claim,
+        })
+    }
+
+    pub(crate) fn guid(&self) -> ros2_client::rustdds::GUID {
+        use ros2_client::rustdds::RTPSEntity as _;
+        self.participant.guid()
+    }
+
+    pub(crate) fn domain_participant(&self) -> &ros2_client::rustdds::DomainParticipant {
+        &self.participant
+    }
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;

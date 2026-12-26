@@ -359,3 +359,24 @@ fn optional_and_complete_proofs_reject_invalid_format_intervals_and_unsigned_iss
     assert!(optional(&fixture).is_err());
     fixture.refuse("intermediate certificate has an invalid format");
 }
+
+#[test]
+fn load_reconciles_mid_prepared_rotation_without_mutating_disk() {
+    let fixture = Fixture::new();
+    let identity_dir = fixture.path("identity");
+    std::fs::create_dir_all(&identity_dir).unwrap();
+    let new_seed = [0x99u8; 32];
+    std::fs::write(identity_dir.join("device.key.bak"), DESK_SEED).unwrap();
+    std::fs::write(identity_dir.join("device.key.rotation"), b"prepared\n").unwrap();
+    std::fs::write(identity_dir.join("device.key"), new_seed).unwrap();
+
+    // Must resolve the old DESK_SEED from .bak so the cached cert verifies,
+    // without modifying any rotation file on disk.
+    load_at(fixture.dir.path()).expect("mid-prepared rotation must reconcile to old key");
+    assert_eq!(
+        std::fs::read(identity_dir.join("device.key")).unwrap(),
+        new_seed
+    );
+    assert!(identity_dir.join("device.key.bak").exists());
+    assert!(identity_dir.join("device.key.rotation").exists());
+}

@@ -15,9 +15,11 @@ It provides two things:
 
 ## Features
 
-- `jazzy` (default): the live backend with the 16-byte GID used by ROS 2 Iron
-  and newer.
-- `humble`: the live backend with the 24-byte GID of older distributions. It
+- `jazzy` (default): the live backend (16-byte GID in `ros2-client`; discovery
+  decodes both 16-byte Iron/Jazzy+ and 24-byte Humble/Galactic
+  `ros_discovery_info` GIDs at runtime).
+- `humble`: opt-in 24-byte `ros2-client` GID build. Discovery still decodes both
+  widths at runtime; this feature
   cannot decode discovery data from Iron or newer.
 - `live`: the backend without choosing a distribution; enabled by both of the
   above.
