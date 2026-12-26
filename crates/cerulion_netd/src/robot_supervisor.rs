@@ -422,8 +422,8 @@ fn outbound_socket_ready(socket: &Path) -> bool {
 /// While `running`: watch the server child (its exit is an error), restore
 /// retained outbound reader pins once the child's outbound socket admits work
 /// (or once [`OUTBOUND_READY_TIMEOUT`] elapses), advance the revocation sync,
-/// and refresh the LAN advertisement's endpoint facts during the first
-/// [`FACT_REFRESH_WINDOW`].
+/// and refresh the LAN advertisement's endpoint facts until
+/// [`FACT_REFRESH_WINDOW`] after `serving_ready` completes.
 fn supervise_server(
     child: &mut OwnedChild,
     epoch_sync: &mut Option<EpochSync>,
@@ -434,7 +434,7 @@ fn supervise_server(
     refresh_facts: &impl Fn(&str) -> Result<bool, String>,
 ) -> Result<(), String> {
     let started = Instant::now();
-    let refresh_deadline = started + FACT_REFRESH_WINDOW;
+    let mut refresh_deadline = started + FACT_REFRESH_WINDOW;
     let outbound_ready_deadline = started + OUTBOUND_READY_TIMEOUT;
     let mut next_refresh = started;
     let mut refresh_failed = false;
@@ -461,6 +461,7 @@ fn supervise_server(
                     // bounded migration failure. Keep the live ops plane and its e-stop latch.
                     tracing::warn!(error = %error, "remote outbound reader migration failed; robot ops plane remains available");
                 }
+                refresh_deadline = Instant::now() + FACT_REFRESH_WINDOW;
             }
         }
         let now = Instant::now();
