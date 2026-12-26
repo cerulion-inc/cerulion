@@ -3330,8 +3330,17 @@ unsafe fn rmw_wait_live(
                                 };
                             let (ns, _, _, _) = ents.counts();
                             let mut ready = ws.ready_buf.lock().unwrap_or_else(|e| e.into_inner());
+                            // Fault seam (`test-seams` builds only): one extra
+                            // trigger lands HERE, after the fired-only probe and
+                            // before this post-wake scan reads the flags.
+                            #[cfg(feature = "test-seams")]
+                            crate::test_seams::maybe_trigger_guard_before_post_wake_scan();
                             for (i, g) in guards {
-                                if g.triggered.swap(false, Ordering::AcqRel) {
+                                // A guard the fired-only probe already marked
+                                // ready had its flag consumed there. Swapping it
+                                // again would clear a second trigger that landed
+                                // since, and this call already reports the guard.
+                                if !ready[ns + i] && g.triggered.swap(false, Ordering::AcqRel) {
                                     ready[ns + i] = true;
                                     any = true;
                                 }

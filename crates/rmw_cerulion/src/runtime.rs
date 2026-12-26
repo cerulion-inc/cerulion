@@ -672,6 +672,13 @@ pub(crate) fn note_guard_wake_cap_miss() {
 }
 
 impl GuardConditionState {
+    /// Clone of this guard's shared flag (`test-seams` builds only), so a
+    /// test seam can set the flag without dereferencing a raw pointer.
+    #[cfg(feature = "test-seams")]
+    pub fn shared_clone(&self) -> Arc<GuardShared> {
+        Arc::clone(&self.shared)
+    }
+
     pub fn new() -> Self {
         Self {
             shared: Arc::new(GuardShared {

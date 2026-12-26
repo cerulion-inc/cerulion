@@ -3348,6 +3348,100 @@ fn a_trigger_landing_between_probe_and_consume_is_not_lost() {
     }
 }
 
+/// Second-trigger pin for the post-wake guard scan: a guard wakes a
+/// BLOCKED wait, the fired-only probe consumes that trigger and marks the
+/// guard ready, and the guard is triggered AGAIN before the post-wake scan
+/// reads the flags. That second trigger must SURVIVE to the next call.
+/// The `test-seams` hook sets the flag in exactly that window (its fired
+/// counter makes the injection attributable); the next wait must return
+/// the guard ready with NO new trigger. Mutant: drop the
+/// `!ready[ns + i]` guard from the post-wake scan, and the scan swaps the
+/// second trigger away, so the second wait times out.
+#[test]
+#[serial]
+fn a_second_trigger_before_the_post_wake_scan_is_not_lost() {
+    let _spin = EnvVarGuard::set("CERULION_LIVE_SPIN_US", "0");
+    // fd tier on every platform, so the block observer sees the block.
+    let _park = EnvVarGuard::set("CERULION_MONITOR_WAIT", "0");
+    unsafe {
+        let suffix = unique_suffix();
+        let (context, node, _opts) = setup_node(&format!("wev_fs_{suffix}"));
+        let gc = rmw_create_guard_condition(context);
+        assert!(!gc.is_null());
+        let ws = rmw_create_wait_set(context, 4);
+        let state = &*((*gc).data as *const runtime::GuardConditionState);
+
+        let fired_before = test_seams::post_wake_scan_triggers_fired();
+        let _seam = test_seams::PostWakeScanTriggerGuard::arm(state.shared_clone());
+
+        let gc_addr = (*gc).data as usize;
+        let ws_addr = ws as usize;
+        let baseline = test_seams::rmw_wait_block_entries();
+        let handle = std::thread::spawn(move || {
+            let mut gc_ptrs = [gc_addr as *mut c_void];
+            let mut guards = ffi::rmw_guard_conditions_t {
+                guard_condition_count: 1,
+                guard_conditions: gc_ptrs.as_mut_ptr(),
+            };
+            let timeout = ffi::rmw_time_t { sec: 5, nsec: 0 };
+            let ret = rmw_wait(
+                std::ptr::null_mut(),
+                &mut guards,
+                std::ptr::null_mut(),
+                std::ptr::null_mut(),
+                std::ptr::null_mut(),
+                ws_addr as *mut ffi::rmw_wait_set_t,
+                &timeout,
+            );
+            (ret, !gc_ptrs[0].is_null())
+        });
+        assert!(
+            test_seams::wait_until_rmw_wait_blocks(baseline, Duration::from_secs(5)),
+            "the waiter did not reach rmw_wait's blocking boundary"
+        );
+        // The first trigger wakes the blocked wait: the wake pass is the
+        // fired-only one, which the post-wake scan follows.
+        assert_eq!(rmw_trigger_guard_condition(gc), RMW_RET_OK);
+        let (ret, ready) = handle.join().expect("wait thread");
+        assert_eq!(ret, RMW_RET_OK, "the trigger must wake the blocked wait");
+        assert!(ready, "the first trigger is served");
+        assert_eq!(
+            test_seams::post_wake_scan_triggers_fired() - fired_before,
+            1,
+            "the seam must have fired between the fired-only probe and the post-wake scan (else this pin proves nothing)"
+        );
+
+        // The SECOND trigger must still be pending: ready with NO new trigger.
+        let mut gc_ptrs2 = [(*gc).data];
+        let mut guards2 = ffi::rmw_guard_conditions_t {
+            guard_condition_count: 1,
+            guard_conditions: gc_ptrs2.as_mut_ptr(),
+        };
+        let t2 = ffi::rmw_time_t {
+            sec: 0,
+            nsec: 300_000_000,
+        };
+        let ret2 = rmw_wait(
+            std::ptr::null_mut(),
+            &mut guards2,
+            std::ptr::null_mut(),
+            std::ptr::null_mut(),
+            std::ptr::null_mut(),
+            ws,
+            &t2,
+        );
+        assert_eq!(
+            ret2, RMW_RET_OK,
+            "a second trigger landing after the fired-only probe and before the post-wake scan was LOST (the scan swapped a slot already marked ready)"
+        );
+        assert!(!gc_ptrs2[0].is_null());
+
+        assert_eq!(rmw_destroy_wait_set(ws), RMW_RET_OK);
+        assert_eq!(rmw_destroy_guard_condition(gc), RMW_RET_OK);
+        assert_eq!(rmw_destroy_node(node), RMW_RET_OK);
+    }
+}
+
 /// The idle-spin bound must survive a notification-WITHOUT-readiness
 /// storm (the arming rule): productive = the call returned
 /// READY, not "a wake happened". Untriggered doorbell rings wake blocks

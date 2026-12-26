@@ -117,6 +117,62 @@ pub(crate) fn maybe_trigger_guard_between_probe_and_consume() {
 }
 
 // ---------------------------------------------------------------------
+// Post-wake scan seam: fire ONE extra trigger AFTER the fired-only probe
+// of a non-pumped wake and BEFORE the post-wake guard-flag scan. A scan
+// that swaps a slot the probe already marked ready would erase it.
+// ---------------------------------------------------------------------
+
+static TRIGGER_GUARD_BEFORE_POST_WAKE_SCAN: std::sync::Mutex<
+    Option<std::sync::Arc<crate::runtime::GuardShared>>,
+> = std::sync::Mutex::new(None);
+static POST_WAKE_SCAN_TRIGGERS_FIRED: AtomicU64 = AtomicU64::new(0);
+
+/// RAII arm of the post-wake scan seam: while held, the FIRST post-wake
+/// guard-flag scan of a non-pumped wake sets the given guard's flag once
+/// (self-clearing) right before the scan reads the flags.
+#[must_use = "the seam is armed only while the guard is held"]
+pub struct PostWakeScanTriggerGuard(());
+
+impl PostWakeScanTriggerGuard {
+    /// Arm the seam. The guard condition behind `shared` must outlive the
+    /// returned guard (the test owns it).
+    pub fn arm(shared: std::sync::Arc<crate::runtime::GuardShared>) -> Self {
+        *TRIGGER_GUARD_BEFORE_POST_WAKE_SCAN
+            .lock()
+            .unwrap_or_else(|e| e.into_inner()) = Some(shared);
+        Self(())
+    }
+}
+
+impl Drop for PostWakeScanTriggerGuard {
+    fn drop(&mut self) {
+        *TRIGGER_GUARD_BEFORE_POST_WAKE_SCAN
+            .lock()
+            .unwrap_or_else(|e| e.into_inner()) = None;
+    }
+}
+
+/// How many times the post-wake scan seam has fired in this process.
+pub fn post_wake_scan_triggers_fired() -> u64 {
+    POST_WAKE_SCAN_TRIGGERS_FIRED.load(Ordering::SeqCst)
+}
+
+/// The seam itself, called by `rmw_wait` right before the post-wake
+/// guard-flag scan of a non-pumped wake. A no-op unless armed; fires ONCE
+/// per arming. Only the flag is set: the wait is already awake, and the
+/// scan reads the flag.
+pub(crate) fn maybe_trigger_guard_before_post_wake_scan() {
+    let armed = TRIGGER_GUARD_BEFORE_POST_WAKE_SCAN
+        .lock()
+        .unwrap_or_else(|e| e.into_inner())
+        .take();
+    if let Some(shared) = armed {
+        shared.triggered.store(true, Ordering::Release);
+        POST_WAKE_SCAN_TRIGGERS_FIRED.fetch_add(1, Ordering::SeqCst);
+    }
+}
+
+// ---------------------------------------------------------------------
 // Publish-before-park seam: ONE publish lands after `rmw_wait`'s entry
 // probe found nothing and before its park starts, the window a publisher
 // on another thread or process can land in at any time.
