@@ -1204,6 +1204,86 @@ def test_bag_writer_thread_affinity_rejects_precreated_and_supports_factory() ->
     assert len(worker_bags[0].messages) >= 2
 
 
+def test_background_accepts_native_bag_writer_created_on_main_thread(tmp_path: Path) -> None:
+    """A native BagWriter is sendable, so a pre-created one may record on the worker thread."""
+    path = tmp_path / "precreated.mcap"
+    writer = cerulion.create_bag(path)
+    assert type(writer).__module__ == "cerulion._bag"
+    adapter = NativeTopicAdapter(_FakeSession(), bag_writer=writer)
+    assert adapter.bag_writer_thread_id == threading.get_ident()
+    with So101Bridge(MockSo101Bus(), adapter, rate_hz=100.0) as bridge:
+        bridge.start_background()
+        threading.Event().wait(0.3)
+        bridge.stop_background()
+        assert bridge.background_error is None
+    writer.finalize()
+    with cerulion.open_bag(path) as bag:
+        counts = {topic.name: topic.count for topic in bag.topics()}
+    assert counts.get(DEFAULT_JOINT_STATES_TOPIC, 0) >= 1
+
+
+def test_background_accepts_native_bag_writer_with_preregistered_bridge_topic(
+    tmp_path: Path,
+) -> None:
+    """A pre-created native BagWriter with the bridge topic already registered records cleanly."""
+    path = tmp_path / "preregistered.mcap"
+    writer = cerulion.create_bag(
+        path, [(DEFAULT_JOINT_STATES_TOPIC, "sensor_msgs/JointState", SO101_JSON_SCHEMA_HASH, 0)]
+    )
+    adapter = NativeTopicAdapter(_FakeSession(), bag_writer=writer)
+    with So101Bridge(MockSo101Bus(), adapter, rate_hz=100.0) as bridge:
+        bridge.start_background()
+        threading.Event().wait(0.3)
+        bridge.stop_background()
+        assert bridge.background_error is None
+    writer.finalize()
+    with cerulion.open_bag(path) as bag:
+        counts = {topic.name: topic.count for topic in bag.topics()}
+    assert counts.get(DEFAULT_JOINT_STATES_TOPIC, 0) >= 1
+
+
+def test_background_refuses_a_preregistered_bridge_topic_with_another_schema(
+    tmp_path: Path,
+) -> None:
+    """A bridge topic pre-registered under another schema name is not reused."""
+    path = tmp_path / "preregistered-other-schema.mcap"
+    writer = cerulion.create_bag(
+        path, [(DEFAULT_JOINT_STATES_TOPIC, "example/Other", SO101_JSON_SCHEMA_HASH, 0)]
+    )
+    adapter = NativeTopicAdapter(_FakeSession(), bag_writer=writer)
+    with So101Bridge(MockSo101Bus(), adapter, rate_hz=100.0) as bridge:
+        bridge.start_background()
+        threading.Event().wait(0.3)
+        bridge.stop_background()
+        assert bridge.background_error is not None
+        assert "duplicate topic" in str(bridge.background_error)
+    writer.finalize()
+    with cerulion.open_bag(path) as bag:
+        counts = {topic.name: topic.count for topic in bag.topics()}
+    assert counts.get(DEFAULT_JOINT_STATES_TOPIC, 0) == 0
+
+
+def test_background_refuses_a_preregistered_bridge_topic_with_another_wire_size(
+    tmp_path: Path,
+) -> None:
+    """A bridge topic pre-registered with another wire_fixed_size is not reused."""
+    path = tmp_path / "preregistered-other-wire-size.mcap"
+    writer = cerulion.create_bag(
+        path, [(DEFAULT_JOINT_STATES_TOPIC, "sensor_msgs/JointState", SO101_JSON_SCHEMA_HASH, 1)]
+    )
+    adapter = NativeTopicAdapter(_FakeSession(), bag_writer=writer)
+    with So101Bridge(MockSo101Bus(), adapter, rate_hz=100.0) as bridge:
+        bridge.start_background()
+        threading.Event().wait(0.3)
+        bridge.stop_background()
+        assert bridge.background_error is not None
+        assert "duplicate topic" in str(bridge.background_error)
+    writer.finalize()
+    with cerulion.open_bag(path) as bag:
+        counts = {topic.name: topic.count for topic in bag.topics()}
+    assert counts.get(DEFAULT_JOINT_STATES_TOPIC, 0) == 0
+
+
 def test_native_topic_adapter_uses_real_cerulion_message_schema_attributes(
     monkeypatch: pytest.MonkeyPatch,
 ) -> None:

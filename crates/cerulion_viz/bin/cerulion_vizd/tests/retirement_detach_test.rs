@@ -6,7 +6,7 @@
 #[path = "support/idle_spy.rs"]
 mod idle_spy;
 
-use std::io::{BufReader, Write};
+use std::io::Write;
 use std::os::unix::net::UnixListener;
 use std::time::Duration;
 
@@ -101,7 +101,9 @@ fn detach_during_reobserve_removes_intent_before_the_pending_reply() {
                 other => panic!("unexpected source request {other}"),
             }
         });
-        let plane = Arc::new(NetdDemandPlane::with_socket(socket));
+        let plane = Arc::new(
+            NetdDemandPlane::with_socket(socket).with_status_probe_timeout_for_test(LIVENESS),
+        );
         plane.demand("arm", "/vector", 7).unwrap();
         let recovery_plane = plane.clone();
         let recovery = std::thread::spawn(move || recovery_plane.check_remote_readers());
@@ -305,7 +307,8 @@ fn cancellation_keeps_no_recovery_intent(changed_channel: bool) {
                     other => panic!("unexpected control method {other}"),
                 }
             });
-            let plane = NetdDemandPlane::with_socket(socket);
+            let plane =
+                NetdDemandPlane::with_socket(socket).with_status_probe_timeout_for_test(LIVENESS);
             plane.demand("arm", "/vector", 7).unwrap();
             let error = if changed_channel {
                 plane.check_remote_readers().unwrap_err()
@@ -356,7 +359,10 @@ impl Drop for Spy {
         self.running
             .store(false, std::sync::atomic::Ordering::Release);
         if let Some(thread) = self.thread.take() {
-            let _ = thread.join();
+            let result = thread.join();
+            if !std::thread::panicking() {
+                result.unwrap();
+            }
         }
     }
 }
@@ -389,12 +395,11 @@ fn spy(
             let reply = reply.clone();
             let worker_running = thread_running.clone();
             workers.push(std::thread::spawn(move || {
-                stream.set_nonblocking(false).unwrap();
-                stream
-                    .set_read_timeout(Some(Duration::from_millis(200)))
-                    .unwrap();
-                writeln!(stream, "{}", cerulion_netd::Hello::new().to_json_line()).unwrap();
-                let mut reader = BufReader::new(stream.try_clone().unwrap());
+                let Some(mut reader) =
+                    idle_spy::accept_and_greet(&mut stream, Duration::from_millis(200))
+                else {
+                    return;
+                };
                 while let Some(line) = idle_spy::read_request(&mut reader, &worker_running) {
                     let request: Value = serde_json::from_str(&line).unwrap();
                     let method = request["method"].as_str().unwrap();
@@ -405,7 +410,9 @@ fn spy(
                             .push((method.into(), request["topic"].as_str().unwrap().into()));
                     }
                     let response = reply(&request, &mut stream);
-                    writeln!(stream, "{response}").unwrap();
+                    if writeln!(stream, "{response}").is_err() {
+                        break;
+                    }
                 }
             }));
         }
