@@ -2560,6 +2560,17 @@ fn topic_bw_on_run_ingress_stops_and_rejects_daemon_mirror_takeover() {
         "topic bw positive control must emit a real bandwidth rate line for run-gateway frames: {output:?}"
     );
 
+    // The recorder must have seen the positive-control run frames. If the
+    // note beside `push_bw_frame` is removed, this fails even when the
+    // post-takeover list would otherwise stay empty. Taken here, before the
+    // drain below clears the recorder.
+    let counted_before_takeover = take_bw_counted_sizes_for_test();
+    let run_frame_bytes = 8 + 1;
+    assert!(
+        counted_before_takeover.contains(&run_frame_bytes),
+        "topic bw must record positive-control run frames before takeover: {counted_before_takeover:?}"
+    );
+
     // Park the observer at the next pre-`wait_for_message` boundary, then
     // replace the publisher while it is known to be there. A daemon frame
     // injected after that release arrives inside the wait and must fail
@@ -2569,16 +2580,30 @@ fn topic_bw_on_run_ingress_stops_and_rejects_daemon_mirror_takeover() {
     let (at_boundary_tx, at_boundary_rx) = std::sync::mpsc::sync_channel::<()>(0);
     let (release_tx, release_rx) = std::sync::mpsc::sync_channel::<()>(0);
     let release_rx = Arc::new(std::sync::Mutex::new(Some(release_rx)));
+    let drained_one_wait = Arc::new(AtomicBool::new(false));
     let arm_hook = Arc::clone(&arm_park);
     let parked_hook = Arc::clone(&parked_once);
+    let drained_hook = Arc::clone(&drained_one_wait);
     let release_hook = Arc::clone(&release_rx);
     let _seam = arm_bw_before_wait_hook_for_test(Box::new(move || {
         if !arm_hook.load(Ordering::SeqCst) {
             return;
         }
-        if parked_hook.swap(true, Ordering::SeqCst) {
+        if parked_hook.load(Ordering::SeqCst) {
             return;
         }
+        // Drain in-flight positive-control frames before parking. The first
+        // armed boundary lets one `wait_for_message` run. Each later boundary
+        // follows a completed wait, which drains every queued sample, so an
+        // empty count there means nothing was left unread. A quiet wait ends
+        // within `OBSERVER_HEARTBEAT` (1 s), inside the 5 s boundary timeout.
+        if !drained_hook.swap(true, Ordering::SeqCst) {
+            return;
+        }
+        if !take_bw_counted_sizes_for_test().is_empty() {
+            return;
+        }
+        parked_hook.store(true, Ordering::SeqCst);
         // Rendezvous: the send returns only once the test has observed that
         // the observer is paused immediately before `wait_for_message`.
         let _ = at_boundary_tx.send(());
@@ -2600,15 +2625,9 @@ fn topic_bw_on_run_ingress_stops_and_rejects_daemon_mirror_takeover() {
         output.push_str(&String::from_utf8(bytes).unwrap());
     }
     let initial_lines = output.lines().count();
-    // The recorder must have seen the positive-control run frames. If the
-    // note beside `push_bw_frame` is removed, this fails even when the
-    // post-takeover list would otherwise stay empty.
-    let counted_before_takeover = take_bw_counted_sizes_for_test();
-    let run_frame_bytes = 8 + 1;
-    assert!(
-        counted_before_takeover.contains(&run_frame_bytes),
-        "topic bw must record positive-control run frames before takeover: {counted_before_takeover:?}"
-    );
+    // Positive-control frames counted while the drain ran are pre-takeover,
+    // so clear them before the takeover window opens.
+    let _ = take_bw_counted_sizes_for_test();
 
     gw_mgr.unregister_ingress_topic(&topic).unwrap();
     assert!(!observer_mgr
