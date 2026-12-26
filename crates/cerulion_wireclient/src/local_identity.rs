@@ -271,10 +271,21 @@ fn optional_file(
     }
 }
 
+/// Explicitly calls `unlock()` on drop so a shared `flock` is released on the
+/// open file description immediately rather than lingering until any sibling
+/// thread's `fork()`ed child reaches `execve()`.
+struct SharedLockGuard(File);
+
+impl Drop for SharedLockGuard {
+    fn drop(&mut self) {
+        let _ = self.0.unlock();
+    }
+}
+
 fn lock_existing(
     path: &Path,
     open: &impl Fn(&Path) -> io::Result<File>,
-) -> Result<File, SnapshotError> {
+) -> Result<SharedLockGuard, SnapshotError> {
     let file = open(path).map_err(|error| {
         SnapshotError::Lock(if error.kind() == io::ErrorKind::NotFound {
             LoginProblem::Missing
@@ -293,7 +304,7 @@ fn lock_existing(
         TryLockError::WouldBlock => SnapshotError::Busy,
         TryLockError::Error(_) => SnapshotError::Lock(LoginProblem::Unreadable),
     })?;
-    Ok(file)
+    Ok(SharedLockGuard(file))
 }
 
 #[cfg(test)]

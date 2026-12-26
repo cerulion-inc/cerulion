@@ -299,6 +299,17 @@ pub fn ensure_machine_key_not_rollbackable(
     Ok(())
 }
 
+/// Explicitly calls `unlock()` on drop so the shared `flock` is released on
+/// the open file description immediately even if a sibling thread forked a
+/// subprocess while the lock was held.
+struct StoreLockGuard(std::fs::File);
+
+impl Drop for StoreLockGuard {
+    fn drop(&mut self) {
+        let _ = self.0.unlock();
+    }
+}
+
 /// Hold the credential store lock (`<config>/.studio-auth.lock`, the lock
 /// `cerulion login` holds while it rotates the machine key) shared across the
 /// rotation guard and the key read of a durable enrollment, so both observe one
@@ -306,7 +317,7 @@ pub fn ensure_machine_key_not_rollbackable(
 /// login that starts later waits for this enrollment to finish reading.
 fn lock_store_for_enrollment(
     layout: &cerulion_pairing::identity::IdentityLayout,
-) -> ConnectResult<std::fs::File> {
+) -> ConnectResult<StoreLockGuard> {
     let lock_path = layout.config_dir().join(".studio-auth.lock");
     // Pairing may enroll before the config directory exists; create it
     // owner-only, as the key creation and login do, before opening the lock.
@@ -343,7 +354,7 @@ fn lock_store_for_enrollment(
     let deadline = std::time::Instant::now() + std::time::Duration::from_secs(5);
     loop {
         match file.try_lock_shared() {
-            Ok(()) => return Ok(file),
+            Ok(()) => return Ok(StoreLockGuard(file)),
             Err(std::fs::TryLockError::WouldBlock) => {
                 if std::time::Instant::now() >= deadline {
                     return Err(ConnectError::DeskKey(format!(
