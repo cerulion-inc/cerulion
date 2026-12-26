@@ -796,56 +796,67 @@ fn ensure_topic_available_with_selection(
         // Only explicit local scope (including the environment kill-switch)
         // claims a local source for the full observation. Automatic retains its
         // existing local-direct behavior. Acquire before opening the subscriber.
-        let guard = if killed {
-            let lease = transport.acquire_local_topic_lease(topic).map_err(|e| {
-                CliError::Validation(local_lease_refusal_message(&e, scope, &env_kill))
-            })?;
-            ObservationGuard::LocalLease {
-                _lease: Box::new(lease),
-            }
-        } else {
-            ObservationGuard::None
-        };
-        match transport.create_subscriber_open_only(topic) {
-            Ok(subscriber) => {
-                // Bundle immediately: any later failure drops the subscriber
-                // before the local lease. Retain the identity recheck as well.
-                let subscriber = ScopedSubscriber {
-                    subscriber,
-                    _guard: guard,
-                };
-                marked_mirror = transport
-                    .is_network_mirror(topic, cerulion_core::transport::TeardownWait::Bounded)?;
-                if !marked_mirror {
-                    // A local-scope lease on a channel with no publisher pins
-                    // nothing local: the channel can be left listed by another
-                    // subscriber after a run gateway stopped, and the lease
-                    // would refuse that gateway's restart. Release it (after
-                    // the subscriber) and treat the topic as not local.
-                    let publisherless_lease =
-                        killed && transport.topic_publisher_ids(topic)?.is_empty();
-                    if !publisherless_lease {
-                        return Ok((transport, subscriber, TopicSource::Local));
+        //
+        // A local-scope lease on a channel with no publisher pins nothing
+        // local: the channel can be left listed by another subscriber after a
+        // run gateway stopped, and the lease would refuse that gateway's
+        // restart from the moment it is taken. Check for a publisher before
+        // taking the lease or opening a subscriber, and treat a publisherless
+        // channel as not local.
+        let publisherless_before_lease = killed && transport.topic_publisher_ids(topic)?.is_empty();
+        if !publisherless_before_lease {
+            let guard = if killed {
+                let lease = transport.acquire_local_topic_lease(topic).map_err(|e| {
+                    CliError::Validation(local_lease_refusal_message(&e, scope, &env_kill))
+                })?;
+                ObservationGuard::LocalLease {
+                    _lease: Box::new(lease),
+                }
+            } else {
+                ObservationGuard::None
+            };
+            match transport.create_subscriber_open_only(topic) {
+                Ok(subscriber) => {
+                    // Bundle immediately: any later failure drops the subscriber
+                    // before the local lease. Retain the identity recheck as well.
+                    let subscriber = ScopedSubscriber {
+                        subscriber,
+                        _guard: guard,
+                    };
+                    marked_mirror = transport.is_network_mirror(
+                        topic,
+                        cerulion_core::transport::TeardownWait::Bounded,
+                    )?;
+                    if !marked_mirror {
+                        // Recheck under the lease: a publisher present before the
+                        // lease can exit while the subscriber opens. Release the
+                        // subscriber and then the lease and treat the topic as not
+                        // local.
+                        let publisherless_lease =
+                            killed && transport.topic_publisher_ids(topic)?.is_empty();
+                        if !publisherless_lease {
+                            return Ok((transport, subscriber, TopicSource::Local));
+                        }
                     }
                 }
-            }
-            // DISCRIMINATE the failure. A LISTED topic whose data service
-            // is GONE (`data_service_missing` ⇒ the open failed `DoesNotExist`) is
-            // a STALE re-injection mirror — do NOT surface its "verify your graph
-            // YAML" local error for what is really a remote topic; fall through to
-            // the netd demand rung. ANY OTHER failure (slot/listener exhaustion,
-            // type-skew) is on a topic that DOES exist and carries an actionable
-            // remedy — surface it DIRECTLY, never masked by the remote not-found.
-            Err(e) => {
-                if !transport.data_service_missing(topic) {
-                    return Err(e.into());
+                // DISCRIMINATE the failure. A LISTED topic whose data service
+                // is GONE (`data_service_missing` ⇒ the open failed `DoesNotExist`) is
+                // a STALE re-injection mirror — do NOT surface its "verify your graph
+                // YAML" local error for what is really a remote topic; fall through to
+                // the netd demand rung. ANY OTHER failure (slot/listener exhaustion,
+                // type-skew) is on a topic that DOES exist and carries an actionable
+                // remedy — surface it DIRECTLY, never masked by the remote not-found.
+                Err(e) => {
+                    if !transport.data_service_missing(topic) {
+                        return Err(e.into());
+                    }
+                    tracing::debug!(
+                        topic = %topic,
+                        error = %e,
+                        "listed local topic's data service is gone (stale re-injection mirror) — falling through to the netd demand rung"
+                    );
+                    // fall through to the remote rung below.
                 }
-                tracing::debug!(
-                    topic = %topic,
-                    error = %e,
-                    "listed local topic's data service is gone (stale re-injection mirror) — falling through to the netd demand rung"
-                );
-                // fall through to the remote rung below.
             }
         }
     }

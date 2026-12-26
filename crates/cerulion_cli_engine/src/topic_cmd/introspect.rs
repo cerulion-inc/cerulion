@@ -649,6 +649,15 @@ fn open_genuine_local(
         Ok(false) => {}
         Err(e) => return LocalOpen::Failed(e),
     }
+    // Same rule as the observer path: decide before taking the lease, so a
+    // local-scope typed listing never holds a lease on a publisherless channel.
+    if local_only {
+        match transport.topic_publisher_ids(topic) {
+            Ok(ids) if ids.is_empty() => return LocalOpen::Absent,
+            Ok(_) => {}
+            Err(e) => return LocalOpen::Failed(e),
+        }
+    }
     let guard = if local_only {
         match transport.acquire_local_topic_lease(topic) {
             Ok(lease) => super::ObservationGuard::LocalLease {
@@ -676,8 +685,8 @@ fn open_genuine_local(
     };
     match transport.is_network_mirror(topic, cerulion_core::transport::TeardownWait::Bounded) {
         Ok(false) => {
-            // Same rule as the observer path: a local-scope lease on a channel
-            // with no publisher would refuse a stopped run gateway's restart.
+            // Recheck under the lease: a publisher present before the lease
+            // can exit while the subscriber opens.
             if local_only {
                 match transport.topic_publisher_ids(topic) {
                     Ok(ids) if ids.is_empty() => return LocalOpen::Absent,

@@ -3362,15 +3362,17 @@ fn local_echo_on_publisherless_stopped_run_ingress_does_not_block_gateway_restar
         );
         (result, String::from_utf8_lossy(&out).into_owned())
     });
-    // Wait until the observer has attached (subscriber count rises) or ended.
+    // A local echo on this publisherless channel must never open a subscriber
+    // on it. Watch the subscriber count until the echo ends on its own, and
+    // remember any rise, however brief. An echo that attaches and stays (the
+    // old behavior) is stopped by the bounded deadline below.
     let deadline = std::time::Instant::now() + Duration::from_secs(10);
-    while !handle.is_finished()
-        && observer_mgr.topic_subscriber_count(&topic) <= consumers_before
-        && std::time::Instant::now() < deadline
-    {
+    let mut attached = false;
+    while !handle.is_finished() && std::time::Instant::now() < deadline {
+        attached |= observer_mgr.topic_subscriber_count(&topic) > consumers_before;
         std::thread::yield_now();
     }
-    let attached = observer_mgr.topic_subscriber_count(&topic) > consumers_before;
+    attached |= observer_mgr.topic_subscriber_count(&topic) > consumers_before;
 
     // Restart the importing graph's gateway while the observer is still alive.
     let restart = gw_mgr.register_run_ingress_topic(
@@ -3418,6 +3420,20 @@ fn local_echo_on_publisherless_stopped_run_ingress_does_not_block_gateway_restar
     assert!(
         observer_finished_early && echo_refused,
         "local echo on the publisherless channel must refuse instead of holding a lease: {echo_result:?} {echo_out}"
+    );
+    let echo_error = echo_result
+        .as_ref()
+        .err()
+        .map(|e| e.to_string())
+        .unwrap_or_default();
+    assert!(
+        echo_error.contains("not found locally")
+            && echo_error.contains("remote discovery is disabled by --local"),
+        "local echo on the publisherless channel must report the local not-found error: {echo_result:?}"
+    );
+    assert!(
+        !attached,
+        "local echo on the publisherless channel must not open a subscriber on it"
     );
     assert!(
         daemon_takeover_refused && still_run_marked,
