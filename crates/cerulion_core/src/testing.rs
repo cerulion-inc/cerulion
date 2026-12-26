@@ -120,7 +120,10 @@ impl IsolatedRoot {
     pub fn mint(tag: &str) -> Self {
         static MINTED: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
         let n = MINTED.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
-        let pid = std::process::id();
+        Self::mint_for(tag, std::process::id(), n)
+    }
+
+    fn mint_for(tag: &str, pid: u32, n: u64) -> Self {
         let nonce = Self::mint_nonce(pid, n);
         let dir = std::path::PathBuf::from(format!("/tmp/iceoryx2/{tag}_{pid}_{nonce:010x}_{n}"));
         std::fs::create_dir_all(&dir).expect("create the isolated iceoryx2 root");
@@ -2108,47 +2111,36 @@ mod robust_ratio_tests {
     #[test]
     fn roots_minted_with_reused_pid_in_same_second_never_collide() {
         const RESTARTS: usize = 32;
+        let reused_pid = std::process::id();
         let mut roots_without_counter = std::collections::BTreeSet::new();
         let mut prefixes_without_counter = std::collections::BTreeSet::new();
         for _ in 0..RESTARTS {
-            // Exercise `IsolatedRoot::mint` directly and strip only the trailing
-            // per-process counter segment (`_<n>`). A restarted process that
-            // reuses the same PID within the same second resets that counter to
-            // 0, so uniqueness must come from the nonce in both root and prefix.
-            let isolated = IsolatedRoot::mint("resim_wrong_pfx");
+            // Simulate repeated process restarts that reuse the same PID within
+            // the same second, resetting the per-process counter to 0 on every
+            // restart. Because `n` is held at 0, uniqueness must come from the
+            // cross-restart nonce rather than from `(pid, n)`.
+            let isolated = IsolatedRoot::mint_for("resim_wrong_pfx", reused_pid, 0);
             let _ = isolated.config();
-            let (root_base, root_counter) = isolated
+            let root_base = isolated
                 .root
-                .trim_end_matches('/')
-                .rsplit_once('_')
-                .expect("root ends with _<counter>/");
-            assert!(
-                root_counter.parse::<u64>().is_ok(),
-                "expected numeric counter suffix in root `{}`",
-                isolated.root
-            );
-            let (prefix_base, prefix_counter) = isolated
+                .strip_suffix("_0/")
+                .expect("root ends with _0/");
+            let prefix_base = isolated
                 .prefix
-                .trim_end_matches('_')
-                .rsplit_once('_')
-                .expect("prefix ends with _<counter>_");
-            assert!(
-                prefix_counter.parse::<u64>().is_ok(),
-                "expected numeric counter suffix in prefix `{}`",
-                isolated.prefix
-            );
+                .strip_suffix("_0_")
+                .expect("prefix ends with _0_");
             roots_without_counter.insert(root_base.to_owned());
             prefixes_without_counter.insert(prefix_base.to_owned());
         }
         assert_eq!(
             roots_without_counter.len(),
             RESTARTS,
-            "every minted root must stay unique even when the per-process counter resets"
+            "every restart with a reused PID and reset counter must mint a unique root"
         );
         assert_eq!(
             prefixes_without_counter.len(),
             RESTARTS,
-            "every minted prefix must stay unique even when the per-process counter resets"
+            "every restart with a reused PID and reset counter must mint a unique prefix"
         );
     }
 
