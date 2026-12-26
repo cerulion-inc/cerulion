@@ -1161,13 +1161,13 @@ print_next_step() {
         next_cargo_ready=0
     fi
     if [ "$next_ready" -eq 1 ] && [ "$next_cargo_ready" -eq 1 ]; then
-        printf '%s\n' 'cerulion is ready in this terminal; sign in once with cerulion login'
+        printf '%s\n' 'cerulion is ready in this terminal'
         return 0
     fi
     if [ -n "$next_found" ] && [ "$next_ready" -eq 0 ] && dir_on_path "$next_install"; then
         # Sourcing the env file changes nothing when the install directory is
         # already on the PATH, so it is not offered as the fix.
-        printf 'Another cerulion (%s) comes before %s on this PATH; remove it or move %s earlier, then sign in once with cerulion login\n' \
+        printf 'Another cerulion (%s) comes before %s on this PATH; remove it or move %s earlier\n' \
             "$next_found" "$next_install" "$next_install"
         return 0
     fi
@@ -1179,13 +1179,13 @@ print_next_step() {
         *) next_command=". $(sh_quote "$next_env")" ;;
     esac
     if [ "$next_ready" -eq 1 ]; then
-        printf 'cerulion is ready in this terminal; run %s to put Cargo on its PATH too (new terminals have both), then sign in once with cerulion login\n' \
+        printf 'cerulion is ready in this terminal; run %s to put Cargo on its PATH too (new terminals have both)\n' \
             "$next_command"
     elif [ -n "$next_found" ]; then
-        printf 'Another cerulion (%s) comes first on this PATH; run %s to put this install first, then sign in once with cerulion login\n' \
+        printf 'Another cerulion (%s) comes first on this PATH; run %s to put this install first\n' \
             "$next_found" "$next_command"
     else
-        printf 'To use cerulion in this terminal, run %s (new terminals already have it), then sign in once with cerulion login\n' \
+        printf 'To use cerulion in this terminal, run %s (new terminals already have it)\n' \
             "$next_command"
     fi
     return 0
@@ -3650,7 +3650,7 @@ EOF
     grep -Fq "PATH line added to $first_home/.profile" "$first_output" ||
         die "self-test: PATH setup did not report the profile it edited"
     first_last=$(tail -n 1 "$first_output")
-    [ "$first_last" = "To use cerulion in this terminal, run . $(sh_quote "$first_env") (new terminals already have it), then sign in once with cerulion login" ] ||
+    [ "$first_last" = "To use cerulion in this terminal, run . $(sh_quote "$first_env") (new terminals already have it)" ] ||
         die "self-test: an install off this PATH ended with: $first_last"
     for path_program in $LINKED_PROGRAMS; do
         [ -L "$first_home/.local/bin/$path_program" ] ||
@@ -3823,7 +3823,7 @@ EOF
     run_path_setup_install "$onpath_home" "$onpath_install" \
         "$path_setup_root/onpath-output" "$path_setup_root/onpath-error" ||
         die "self-test: the install with ~/.local/bin on PATH failed"
-    [ "$(tail -n 1 "$path_setup_root/onpath-output")" = 'cerulion is ready in this terminal; sign in once with cerulion login' ] ||
+    [ "$(tail -n 1 "$path_setup_root/onpath-output")" = 'cerulion is ready in this terminal' ] ||
         die "self-test: an install already on PATH ended with: $(tail -n 1 "$path_setup_root/onpath-output")"
     [ "$(PATH="$path_run_path" command -v cerulion)" = "$onpath_home/.local/bin/cerulion" ] ||
         die "self-test: cerulion does not resolve through the ~/.local/bin link"
@@ -3852,7 +3852,7 @@ EOF
     grep -Fq "leaving $foreign_home/.local/bin/cerulion-netd alone: it links to" \
         "$path_setup_root/foreign-error" ||
         die "self-test: the foreign link was not reported"
-    [ "$(tail -n 1 "$path_setup_root/foreign-output")" = "Another cerulion ($foreign_home/.local/bin/cerulion) comes first on this PATH; run . $(sh_quote "$foreign_home/.cerulion/env") to put this install first, then sign in once with cerulion login" ] ||
+    [ "$(tail -n 1 "$path_setup_root/foreign-output")" = "Another cerulion ($foreign_home/.local/bin/cerulion) comes first on this PATH; run . $(sh_quote "$foreign_home/.cerulion/env") to put this install first" ] ||
         die "self-test: a shadowed install ended with: $(tail -n 1 "$path_setup_root/foreign-output")"
 
     # With ~/.local/bin off this PATH, a writable system bin directory that is
@@ -4325,7 +4325,7 @@ EOF
         [ -L "$system_home/.local/bin/$path_program" ] ||
             die "self-test: the system bin links replaced the ~/.local/bin ones"
     done
-    [ "$(tail -n 1 "$path_setup_root/system-output")" = 'cerulion is ready in this terminal; sign in once with cerulion login' ] ||
+    [ "$(tail -n 1 "$path_setup_root/system-output")" = 'cerulion is ready in this terminal' ] ||
         die "self-test: an install linked into the system bin directory ended with: $(tail -n 1 "$path_setup_root/system-output")"
     fish_home="$path_setup_root/fish-home"
     fish_install="$path_setup_root/fish-install"
@@ -4339,7 +4339,7 @@ EOF
     if grep -Fq "$path_run_system" "$path_setup_root/fish-error"; then
         die "self-test: an install with the system bin directory off PATH tried to link there"
     fi
-    [ "$(tail -n 1 "$path_setup_root/fish-output")" = "To use cerulion in this terminal, run source $(fish_quote "$fish_home/.cerulion/env.fish") (new terminals already have it), then sign in once with cerulion login" ] ||
+    [ "$(tail -n 1 "$path_setup_root/fish-output")" = "To use cerulion in this terminal, run source $(fish_quote "$fish_home/.cerulion/env.fish") (new terminals already have it)" ] ||
         die "self-test: an install under fish ended with: $(tail -n 1 "$path_setup_root/fish-output")"
     path_run_shell=/bin/sh
     path_run_system="$path_setup_root/no-system-bin"
@@ -4456,8 +4456,9 @@ EOF
     fi
     grep -Fq 'Add tools to PATH' "$path_setup_root/nomod-output" ||
         die "self-test: --no-modify-path printed no PATH to set"
-    grep -Fq 'cerulion login' "$path_setup_root/nomod-output" ||
-        die "self-test: --no-modify-path did not name the sign-in command"
+    if grep -Fq 'cerulion login' "$path_setup_root/nomod-output"; then
+        die "self-test: --no-modify-path unexpectedly prompted for cerulion login"
+    fi
 
     envvar_home="$path_setup_root/envvar-home"
     envvar_install="$path_setup_root/envvar-install"
@@ -5336,5 +5337,4 @@ if ! print_next_step "$install_dir_absolute" "$cargo_bin_dir" "$path_setup_env";
     # Expand PATH in the user's shell, not while printing these instructions.
     # shellcheck disable=SC2016
     printf 'Add tools to PATH: export PATH=%s:"$PATH"\n' "'$quoted_path_prefix'"
-    printf '%s\n' 'Then sign in once with cerulion login'
 fi

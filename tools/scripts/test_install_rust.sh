@@ -24,7 +24,7 @@ fi
 
 tools=$work/tools
 mkdir -p "$tools"
-for utility in awk grep sed mktemp rm chmod cp cat cmp dirname mkdir ln readlink sleep; do
+for utility in awk grep sed mktemp rm chmod cp cat cmp dirname mkdir mv ln readlink sleep; do
     ln -s "$(command -v "$utility")" "$tools/$utility"
 done
 # A hand-written rustup. Toolchains are files under RUSTUP_HOME holding the
@@ -103,6 +103,8 @@ case "$1" in
         else
             [ "$*" = 'default stable' ] || unexpected "$@"
             [ -f "$toolchains/stable" ] || exit 1
+            # Runs the hook, then fails as a rustup that cannot save does.
+            if [ -n "${FIXTURE_DEFAULT_HOOK:-}" ]; then sh "$FIXTURE_DEFAULT_HOOK"; exit 1; fi
             fixture_settings=$( { grep -v '^default_toolchain = ' "$settings" 2>/dev/null || :; } )
             {
                 [ -z "$fixture_settings" ] || printf '%s\n' "$fixture_settings"
@@ -564,6 +566,716 @@ grep -Fq 'cargo proxy is unusable; existing files were preserved' "$work/broken-
 rm -rf "$CARGO_HOME" "$RUSTUP_HOME"
 mkdir -p "$CARGO_HOME" "$RUSTUP_HOME"
 rm "$tools/rustup"
+
+# Homebrew-style wrapper rustup: /opt/homebrew/bin/rustup symlinks to a wrapper
+# script in Cellar/rustup/<ver>/bin/rustup that ignores $0 and execs
+# libexec/bin/rustup, while sibling rustc and cargo wrappers live beside it
+# (and under the version-stable opt/rustup/bin symlink).
+mkdir -p "$work/homebrew"
+hb_root=$(CDPATH='' cd -P -- "$work/homebrew" && pwd -P)
+mkdir -p "$hb_root/bin" "$hb_root/opt" "$hb_root/Cellar/rustup/1.29.3/bin"     "$hb_root/Cellar/rustup/1.29.3/libexec/bin"
+cp "$work/rustup-fixture" "$hb_root/Cellar/rustup/1.29.3/libexec/bin/rustup"
+chmod +x "$hb_root/Cellar/rustup/1.29.3/libexec/bin/rustup"
+ln -s rustup "$hb_root/Cellar/rustup/1.29.3/libexec/bin/rustc"
+ln -s rustup "$hb_root/Cellar/rustup/1.29.3/libexec/bin/cargo"
+for hb_tool in rustup rustc cargo; do
+    cat > "$hb_root/Cellar/rustup/1.29.3/bin/$hb_tool" <<EOF
+#!/bin/sh
+exec "$hb_root/Cellar/rustup/1.29.3/libexec/bin/$hb_tool" "\$@"
+EOF
+    chmod +x "$hb_root/Cellar/rustup/1.29.3/bin/$hb_tool"
+done
+ln -s ../Cellar/rustup/1.29.3 "$hb_root/opt/rustup"
+ln -s "$hb_root/Cellar/rustup/1.29.3/bin/rustup" "$hb_root/bin/rustup"
+PATH="$hb_root/bin:$tools" sh "$script_dir/install_rust.sh" > "$work/homebrew-rustup.log"
+grep -Fxq 'Rust/Cargo 1.98.0 is ready.' "$work/homebrew-rustup.log"
+for proxy in rustup cargo rustc; do
+    [ -L "$CARGO_HOME/bin/$proxy" ]
+done
+[ "$(readlink "$CARGO_HOME/bin/rustc")" = "$hb_root/opt/rustup/bin/rustc" ] ||
+    { printf 'error: rustc proxy did not use version-stable opt path: %s\n' "$(readlink "$CARGO_HOME/bin/rustc")" >&2; exit 1; }
+[ "$(readlink "$CARGO_HOME/bin/cargo")" = "$hb_root/opt/rustup/bin/cargo" ] ||
+    { printf 'error: cargo proxy did not use version-stable opt path: %s\n' "$(readlink "$CARGO_HOME/bin/cargo")" >&2; exit 1; }
+"$CARGO_HOME/bin/rustc" -vV | grep -Fxq 'release: 1.98.0'
+"$CARGO_HOME/bin/cargo" --version | grep -Fxq 'cargo 1.98.0 (fixture)'
+# Idempotent rerun leaves Homebrew-backed proxies and settings untouched.
+: > "$CARGO_HOME/calls"
+PATH="$hb_root/bin:$tools" sh "$script_dir/install_rust.sh" > "$work/homebrew-repeat.log"
+grep -Fxq 'Rust/Cargo 1.98.0 is ready.' "$work/homebrew-repeat.log"
+if grep -Fq 'toolchain install' "$CARGO_HOME/calls"; then
+    printf '%s\n' 'error: Homebrew rustup rerun reinstalled stable' >&2; exit 1
+fi
+# Existing default is preserved when creating proxies for Homebrew wrapper.
+rm -rf "$CARGO_HOME" "$RUSTUP_HOME"
+mkdir -p "$CARGO_HOME" "$RUSTUP_HOME/fixture-toolchains"
+printf '%s\n' '1.80.0' > "$RUSTUP_HOME/fixture-toolchains/1.80.0"
+printf '%s\n' 'default_toolchain = "1.80.0"' 'profile = "minimal"' > "$RUSTUP_HOME/settings.toml"
+PATH="$hb_root/bin:$tools" sh "$script_dir/install_rust.sh" > "$work/homebrew-keep-default.log"
+grep -Fq 'your default toolchain was kept' "$work/homebrew-keep-default.log"
+[ "$(cat "$RUSTUP_HOME/settings.toml")" = "$(printf '%s\n' 'default_toolchain = "1.80.0"' 'profile = "minimal"')" ]
+RUSTUP_TOOLCHAIN=stable "$CARGO_HOME/bin/rustc" -vV | grep -Fxq 'release: 1.98.0'
+RUSTUP_TOOLCHAIN=stable "$CARGO_HOME/bin/cargo" --version | grep -Fxq 'cargo 1.98.0 (fixture)'
+rm -rf "$CARGO_HOME" "$RUSTUP_HOME"
+mkdir -p "$CARGO_HOME" "$RUSTUP_HOME"
+
+# Symlinked PATH directory with a relative rustup symlink containing '..':
+# kernel resolves '..' from the physical directory, not the logical symlinked
+# PATH directory. Proxy links must still resolve to the version-stable opt/ path.
+hb_sym_root=$work/homebrew-sym
+mkdir -p "$hb_sym_root/brew/bin" "$hb_sym_root/brew/opt" \
+    "$hb_sym_root/brew/Cellar/rustup/1.29.3/bin" \
+    "$hb_sym_root/brew/Cellar/rustup/1.29.3/libexec/bin"
+hb_sym_root=$(CDPATH='' cd -P -- "$hb_sym_root" && pwd -P)
+cp "$work/rustup-fixture" "$hb_sym_root/brew/Cellar/rustup/1.29.3/libexec/bin/rustup"
+chmod +x "$hb_sym_root/brew/Cellar/rustup/1.29.3/libexec/bin/rustup"
+ln -s rustup "$hb_sym_root/brew/Cellar/rustup/1.29.3/libexec/bin/rustc"
+ln -s rustup "$hb_sym_root/brew/Cellar/rustup/1.29.3/libexec/bin/cargo"
+for hb_tool in rustup rustc cargo; do
+    cat > "$hb_sym_root/brew/Cellar/rustup/1.29.3/bin/$hb_tool" <<EOF
+#!/bin/sh
+exec "$hb_sym_root/brew/Cellar/rustup/1.29.3/libexec/bin/$hb_tool" "\$@"
+EOF
+    chmod +x "$hb_sym_root/brew/Cellar/rustup/1.29.3/bin/$hb_tool"
+done
+ln -s ../Cellar/rustup/1.29.3 "$hb_sym_root/brew/opt/rustup"
+ln -s ../Cellar/rustup/1.29.3/bin/rustup "$hb_sym_root/brew/bin/rustup"
+ln -s "$hb_sym_root/brew/bin" "$hb_sym_root/bin"
+PATH="$hb_sym_root/bin:$tools" sh "$script_dir/install_rust.sh" > "$work/homebrew-sym-rustup.log"
+grep -Fxq 'Rust/Cargo 1.98.0 is ready.' "$work/homebrew-sym-rustup.log"
+[ "$(readlink "$CARGO_HOME/bin/rustc")" = "$hb_sym_root/brew/opt/rustup/bin/rustc" ] ||
+    { printf 'error: symlinked PATH rustc proxy did not use opt path: %s\n' "$(readlink "$CARGO_HOME/bin/rustc")" >&2; exit 1; }
+[ "$(readlink "$CARGO_HOME/bin/cargo")" = "$hb_sym_root/brew/opt/rustup/bin/cargo" ] ||
+    { printf 'error: symlinked PATH cargo proxy did not use opt path: %s\n' "$(readlink "$CARGO_HOME/bin/cargo")" >&2; exit 1; }
+"$CARGO_HOME/bin/rustc" -vV | grep -Fxq 'release: 1.98.0'
+"$CARGO_HOME/bin/cargo" --version | grep -Fxq 'cargo 1.98.0 (fixture)'
+rm -rf "$CARGO_HOME" "$RUSTUP_HOME"
+mkdir -p "$CARGO_HOME" "$RUSTUP_HOME"
+
+# Failed setup with a wrapper that ignores $0 and has no sibling rustc/cargo:
+# must exit non-zero, leave no broken links in CARGO_HOME/bin, set no default,
+# and preserve any pre-existing files or links the user already had.
+broken_wrap=$work/broken-wrapper
+mkdir -p "$broken_wrap/bin" "$broken_wrap/libexec"
+cp "$work/rustup-fixture" "$broken_wrap/libexec/rustup"
+chmod +x "$broken_wrap/libexec/rustup"
+cat > "$broken_wrap/bin/rustup" <<EOF
+#!/bin/sh
+exec "$broken_wrap/libexec/rustup" "\$@"
+EOF
+chmod +x "$broken_wrap/bin/rustup"
+if PATH="$broken_wrap/bin:$tools" sh "$script_dir/install_rust.sh" > "$work/wrapper-fail.log" 2>&1; then
+    printf '%s\n' 'error: wrapper without sibling proxies was accepted' >&2; exit 1
+fi
+for proxy in rustup cargo rustc; do
+    if [ -e "$CARGO_HOME/bin/$proxy" ] || [ -L "$CARGO_HOME/bin/$proxy" ]; then
+        printf 'error: failed setup left behind %s/bin/%s\n' "$CARGO_HOME" "$proxy" >&2; exit 1
+    fi
+done
+[ ! -e "$RUSTUP_HOME/settings.toml" ] || ! grep -Fq 'default_toolchain' "$RUSTUP_HOME/settings.toml"
+# Pre-existing file in CARGO_HOME/bin must survive a failed setup while newly
+# created links are still rolled back.
+mkdir -p "$CARGO_HOME/bin"
+printf '%s\n' '#!/bin/sh' 'echo user-cargo' > "$CARGO_HOME/bin/cargo"
+chmod +x "$CARGO_HOME/bin/cargo"
+cp "$CARGO_HOME/bin/cargo" "$work/user-cargo-before"
+if PATH="$broken_wrap/bin:$tools" sh "$script_dir/install_rust.sh" > "$work/wrapper-fail-preserve.log" 2>&1; then
+    printf '%s\n' 'error: wrapper without sibling proxies was accepted with pre-existing cargo' >&2; exit 1
+fi
+cmp "$work/user-cargo-before" "$CARGO_HOME/bin/cargo" ||
+    { printf '%s\n' 'error: failed setup modified or removed pre-existing cargo' >&2; exit 1; }
+for proxy in rustup rustc; do
+    if [ -e "$CARGO_HOME/bin/$proxy" ] || [ -L "$CARGO_HOME/bin/$proxy" ]; then
+        printf 'error: failed setup left behind newly created %s/bin/%s\n' "$CARGO_HOME" "$proxy" >&2; exit 1
+    fi
+done
+rm -rf "$CARGO_HOME" "$RUSTUP_HOME"
+mkdir -p "$CARGO_HOME" "$RUSTUP_HOME"
+
+# Another program can create a proxy path after the helper saw it absent, or
+# replace a link the helper made. The helper removes only its own links, so
+# whatever that program put there stays. The cases below count their failures,
+# so that one run reports all of them.
+race_failures=0
+race_fail() {
+    printf 'error: %s: %s\n' "$race_label" "$1" >&2
+    race_failures=$((race_failures + 1))
+}
+race_tools=$work/race-tools
+race_rustup_bin=$work/race-rustup-bin
+mkdir -p "$race_tools" "$race_rustup_bin"
+cp "$work/rustup-fixture" "$race_rustup_bin/rustup"
+# Puts a foreign file, link or directory at RACE_PATH, once, in place of
+# whatever is there. A twin is a link with the same target as the one it
+# replaces; both exist until the rename, so their inodes differ.
+cat > "$work/race-foreign" <<'EOF'
+#!/bin/sh
+set -eu
+PATH=$RACE_REAL_BIN
+[ ! -e "$RACE_CASE/fired" ] || exit 0
+: > "$RACE_CASE/fired"
+case "$RACE_KIND" in
+    file) printf '%s\n' 'foreign file' > "$RACE_CASE/foreign" ;;
+    link) ln -s "$RACE_CASE/foreign-target" "$RACE_CASE/foreign" ;;
+    twin)
+        readlink "$RACE_PATH" > "$RACE_CASE/twin-target"
+        ln -s "$(cat "$RACE_CASE/twin-target")" "$RACE_CASE/foreign"
+        ;;
+    directory) mkdir "$RACE_PATH"; exit 0 ;;
+    directory-link)
+        mkdir "$RACE_CASE/foreign-target"
+        ln -s "$RACE_CASE/foreign-target" "$RACE_CASE/foreign"
+        ;;
+esac
+mv -f "$RACE_CASE/foreign" "$RACE_PATH"
+EOF
+# Stands in for both ln and rm, and acts only on a command whose last argument
+# is RACE_PATH: `before` runs race-foreign ahead of the real tool, `signal`
+# sends TERM to the helper, whose PID its lock holds, after a real ln. The
+# real tool runs without the stand-ins on its PATH, since an rm that is itself
+# a wrapper would find them there and loop.
+cat > "$race_tools/ln" <<'EOF'
+#!/bin/sh
+set -eu
+tool=${0##*/}
+PATH=$RACE_REAL_BIN
+for last do :; done
+if [ "$last" != "$RACE_PATH" ]; then exec "$tool" "$@"; fi
+case "$RACE_MODE:$tool" in
+    before:*) sh "$RACE_FOREIGN" ;;
+    signal:ln)
+        ln "$@"
+        : > "$RACE_CASE/fired"
+        kill -TERM "$(cat "$CARGO_HOME/.cerulion-cargo-setup.lock")"
+        exit 0
+        ;;
+esac
+exec "$tool" "$@"
+EOF
+chmod +x "$race_tools/ln"
+cp "$race_tools/ln" "$race_tools/rm"
+RACE_REAL_BIN=$tools RACE_FOREIGN=$work/race-foreign
+RACE_CASE='' RACE_PATH='' RACE_KIND='' RACE_MODE=''
+export RACE_REAL_BIN RACE_FOREIGN RACE_CASE RACE_PATH RACE_KIND RACE_MODE
+# Starts case $1, which acts on proxy $2, with empty Rust homes.
+race_case() {
+    race_label=$1
+    RACE_CASE="$work/race/$1"
+    race_cargo=$RACE_CASE/cargo race_rustup=$RACE_CASE/rustup
+    mkdir -p "$race_cargo" "$race_rustup"
+    RACE_PATH=$race_cargo/bin/$2 RACE_KIND='' RACE_MODE=''
+}
+# Runs the helper with the directories $1 ahead of the plain utilities.
+race_run() {
+    if PATH="$1:$tools" CARGO_HOME="$race_cargo" RUSTUP_HOME="$race_rustup" \
+        sh "$script_dir/install_rust.sh" > "$RACE_CASE/log" 2>&1; then
+        race_status=0
+    else
+        race_status=$?
+    fi
+}
+race_expect_status() {
+    [ "$race_status" -eq "$1" ] || race_fail "the helper exited $race_status, not $1"
+}
+race_expect_fired() {
+    [ -e "$RACE_CASE/fired" ] || race_fail 'the case never reached its race'
+}
+race_expect_foreign() {
+    case "$RACE_KIND" in
+        file)
+            [ ! -L "$RACE_PATH" ] && [ -f "$RACE_PATH" ] && [ "$(cat "$RACE_PATH")" = 'foreign file' ] ||
+                race_fail "the foreign file at bin/${RACE_PATH##*/} was removed or changed"
+            ;;
+        link | directory-link)
+            [ -L "$RACE_PATH" ] && [ "$(readlink "$RACE_PATH")" = "$RACE_CASE/foreign-target" ] ||
+                race_fail "the foreign link at bin/${RACE_PATH##*/} was removed or changed"
+            ;;
+        twin)
+            [ -L "$RACE_PATH" ] && [ "$(readlink "$RACE_PATH")" = "$(cat "$RACE_CASE/twin-target")" ] ||
+                race_fail "the foreign link at bin/${RACE_PATH##*/} was removed or changed"
+            ;;
+        directory)
+            [ ! -L "$RACE_PATH" ] && [ -d "$RACE_PATH" ] ||
+                race_fail "the foreign directory at bin/${RACE_PATH##*/} was removed"
+            ;;
+    esac
+    case "$RACE_KIND" in
+        directory*)
+            for race_entry in "$RACE_PATH"/* "$RACE_PATH"/.[!.]* "$RACE_PATH"/..?*; do
+                [ ! -e "$race_entry" ] && [ ! -L "$race_entry" ] ||
+                    race_fail "the helper left ${race_entry##*/} in the foreign directory"
+            done
+            ;;
+    esac
+}
+# No proxy but the named ones, which are not the helper's, and no lock is left.
+race_expect_rolled_back() {
+    for race_proxy in rustup rustc cargo; do
+        case " $* " in *" $race_proxy "*) continue ;; esac
+        [ ! -e "$race_cargo/bin/$race_proxy" ] && [ ! -L "$race_cargo/bin/$race_proxy" ] ||
+            race_fail "the failed run left its bin/$race_proxy"
+    done
+}
+race_expect_unlocked() {
+    for race_leftover in "$race_cargo"/.cerulion-* "$race_rustup"/.cerulion-*; do
+        [ ! -e "$race_leftover" ] && [ ! -L "$race_leftover" ] ||
+            race_fail "the run left ${race_leftover##*/}"
+    done
+}
+
+# The path fills between the absence check and the helper's own link.
+for race_name in rustup rustc cargo; do
+    for race_kind in file link directory directory-link; do
+        race_case "appears-$race_name-$race_kind" "$race_name"
+        RACE_KIND=$race_kind RACE_MODE=before
+        race_run "$race_tools:$race_rustup_bin"
+        race_expect_fired
+        race_expect_foreign
+        race_expect_status 1
+        grep -Fxq "error: could not create Rust proxy: $RACE_PATH" "$RACE_CASE/log" ||
+            race_fail 'the helper did not name the proxy it could not create'
+        race_expect_rolled_back "$race_name"
+        race_expect_unlocked
+    done
+done
+# The helper's own link is replaced, and then setup fails at its last step.
+for race_name in rustup rustc cargo; do
+    for race_kind in file link twin; do
+        race_case "rollback-$race_name-$race_kind" "$race_name"
+        RACE_KIND=$race_kind
+        FIXTURE_DEFAULT_HOOK=$RACE_FOREIGN
+        export FIXTURE_DEFAULT_HOOK
+        race_run "$race_rustup_bin"
+        unset FIXTURE_DEFAULT_HOOK
+        race_expect_fired
+        race_expect_foreign
+        race_expect_status 1
+        grep -Fxq 'error: could not make stable Rust the default toolchain' "$RACE_CASE/log" ||
+            race_fail 'setup did not fail at the default toolchain'
+        race_expect_rolled_back "$race_name"
+        race_expect_unlocked
+    done
+done
+# The helper's link to the first candidate is replaced while the helper checks
+# it. This rustup is a wrapper that ignores its name, so that check fails and
+# the helper goes on to the wrapper's siblings.
+race_wrapper=$work/race-wrapper
+mkdir -p "$race_wrapper/bin" "$race_wrapper/libexec"
+cp "$work/rustup-fixture" "$race_wrapper/libexec/rustup"
+for race_name in rustc cargo; do
+    ln -s rustup "$race_wrapper/libexec/$race_name"
+    printf '#!/bin/sh\nexec "%s" "$@"\n' "$race_wrapper/libexec/$race_name" > "$race_wrapper/bin/$race_name"
+done
+cat > "$race_wrapper/bin/rustup" <<EOF
+#!/bin/sh
+[ "\$0" != "\$RACE_PATH" ] || sh "\$RACE_FOREIGN"
+exec "$race_wrapper/libexec/rustup" "\$@"
+EOF
+chmod +x "$race_wrapper/bin/rustup" "$race_wrapper/bin/rustc" "$race_wrapper/bin/cargo"
+for race_name in rustc cargo; do
+    for race_kind in file link twin; do
+        race_case "candidate-$race_name-$race_kind" "$race_name"
+        RACE_KIND=$race_kind
+        race_run "$race_wrapper/bin"
+        race_expect_fired
+        race_expect_foreign
+        race_expect_status 1
+        race_expect_rolled_back "$race_name"
+        race_expect_unlocked
+    done
+done
+# A signal that arrives as a link is made still removes that link.
+for race_name in rustup rustc cargo; do
+    race_case "signal-$race_name" "$race_name"
+    RACE_MODE=signal
+    race_run "$race_tools:$race_rustup_bin"
+    race_expect_fired
+    race_expect_status 143
+    race_expect_rolled_back
+    race_expect_unlocked
+done
+# Setup succeeds, but the helper cannot remove its lock or its download
+# directory. It exits nonzero, so it also takes back the links it made. The rm
+# stand-in refuses only that path.
+race_stuck_tools=$work/race-stuck-tools
+mkdir -p "$race_stuck_tools"
+cat > "$race_stuck_tools/rm" <<'EOF'
+#!/bin/sh
+set -eu
+for last do :; done
+case "$last" in
+    "$RACE_PATH"*)
+        : > "$RACE_CASE/fired"
+        printf 'rm: %s: Operation not permitted\n' "$last" >&2
+        exit 1
+        ;;
+esac
+PATH=$RACE_REAL_BIN
+exec rm "$@"
+EOF
+chmod +x "$race_stuck_tools/rm"
+for race_stuck in cargo-lock rustup-lock download; do
+    for race_existing in none cargo; do
+        # With a cargo in place the helper refuses to download rustup.
+        [ "$race_stuck:$race_existing" != download:cargo ] || continue
+        race_case "stuck-$race_stuck-existing-$race_existing" cargo
+        race_path=$race_stuck_tools:$race_rustup_bin
+        race_kept=''
+        case "$race_stuck" in
+            cargo-lock) RACE_PATH=$race_cargo/.cerulion-cargo-setup.lock ;;
+            rustup-lock) RACE_PATH=$race_rustup/.cerulion-rustup-setup.lock ;;
+            download)
+                # The bootstrap installs a rustup of its own, which stays.
+                RACE_PATH=$RACE_CASE/cerulion-rust.
+                race_path=$race_stuck_tools
+                race_kept=rustup
+                ;;
+        esac
+        if [ "$race_existing" = cargo ]; then
+            mkdir -p "$race_cargo/bin"
+            ln -s "$race_rustup_bin/rustup" "$race_cargo/bin/cargo"
+            race_kept=cargo
+        fi
+        TMPDIR=$RACE_CASE race_run "$race_path"
+        race_expect_fired
+        race_expect_status 1
+        grep -Fxq 'Rust/Cargo 1.98.0 is ready.' "$RACE_CASE/log" ||
+            race_fail 'setup did not succeed before its cleanup failed'
+        race_expect_rolled_back "$race_kept"
+        if [ "$race_existing" = cargo ]; then
+            [ "$(readlink "$race_cargo/bin/cargo")" = "$race_rustup_bin/rustup" ] ||
+                race_fail 'the cargo link that was there before was removed'
+        fi
+    done
+done
+# Removing a rejected candidate link can fail. The helper must then stop
+# trying further candidates and keep the link recorded, so that cleanup still
+# removes it. The rm stand-in refuses only the first removal of the proxy path,
+# so cleanup's own attempt can succeed.
+race_stuck_once=$work/race-stuck-once
+mkdir -p "$race_stuck_once"
+cat > "$race_stuck_once/rm" <<'EOF'
+#!/bin/sh
+set -eu
+for last do :; done
+# Removal moves the link to a private name beside it before removing it.
+if { [ "$last" = "$RACE_PATH" ] || [ "$last" = "$RACE_PATH.cerulion-removing" ]; } &&
+    [ ! -e "$RACE_CASE/rm-refused" ]; then
+    : > "$RACE_CASE/rm-refused"
+    : > "$RACE_CASE/fired"
+    printf 'rm: %s: Operation not permitted\n' "$last" >&2
+    exit 1
+fi
+PATH=$RACE_REAL_BIN
+exec rm "$@"
+EOF
+chmod +x "$race_stuck_once/rm"
+for race_name in rustc cargo; do
+    race_case "stuck-removal-$race_name" "$race_name"
+    race_run "$race_stuck_once:$race_wrapper/bin"
+    race_expect_fired
+    race_expect_status 1
+    for race_proxy in rustup rustc cargo; do
+        [ ! -e "$race_cargo/bin/$race_proxy" ] && [ ! -L "$race_cargo/bin/$race_proxy" ] ||
+            race_fail "cleanup left the helper's bin/$race_proxy"
+    done
+    race_expect_unlocked
+done
+# Another program can replace a link between the helper's identity check and
+# its removal. The rm stand-in puts a foreign file or a same-target twin link
+# at the proxy path just before the removal that names it, and the mv
+# stand-in does the same just before the proxy path is moved aside. Whatever
+# replaced the link must survive cleanup.
+race_swap_tools=$work/race-swap-tools
+mkdir -p "$race_swap_tools"
+cat > "$race_swap_tools/rm" <<'EOF'
+#!/bin/sh
+set -eu
+tool=${0##*/}
+for last do :; done
+for swap_arg do
+    if [ "$swap_arg" = "$RACE_PATH" ]; then
+        PATH=$RACE_REAL_BIN
+        sh "$RACE_FOREIGN"
+    fi
+done
+PATH=$RACE_REAL_BIN
+exec "$tool" "$@"
+EOF
+chmod +x "$race_swap_tools/rm"
+cp "$race_swap_tools/rm" "$race_swap_tools/mv"
+printf '#!/bin/sh\nexit 1\n' > "$work/race-fail-default"
+for race_name in rustc cargo; do
+    for race_kind in file twin; do
+        race_case "swap-before-removal-$race_name-$race_kind" "$race_name"
+        RACE_KIND=$race_kind
+        FIXTURE_DEFAULT_HOOK=$work/race-fail-default
+        export FIXTURE_DEFAULT_HOOK
+        race_run "$race_swap_tools:$race_rustup_bin"
+        unset FIXTURE_DEFAULT_HOOK
+        race_expect_fired
+        race_expect_foreign
+        race_expect_status 1
+        race_expect_rolled_back "$race_name"
+        race_expect_unlocked
+    done
+done
+# Another program can replace a new link with a same-target twin right after
+# it is published and before the helper records it. The ln stand-in swaps in
+# the twin just after the ln that publishes the proxy path. Cleanup must not
+# take the twin for the helper's link.
+race_publish_tools=$work/race-publish-tools
+mkdir -p "$race_publish_tools"
+cat > "$race_publish_tools/ln" <<'EOF'
+#!/bin/sh
+set -eu
+PATH=$RACE_REAL_BIN
+for last do :; done
+ln "$@" || exit $?
+if [ "$last" = "$RACE_PATH" ]; then
+    RACE_KIND=twin sh "$RACE_FOREIGN"
+fi
+EOF
+chmod +x "$race_publish_tools/ln"
+for race_name in rustup rustc cargo; do
+    race_case "swap-before-record-$race_name" "$race_name"
+    RACE_KIND=twin
+    FIXTURE_DEFAULT_HOOK=$work/race-fail-default
+    export FIXTURE_DEFAULT_HOOK
+    race_run "$race_publish_tools:$race_rustup_bin"
+    unset FIXTURE_DEFAULT_HOOK
+    race_expect_fired
+    race_expect_foreign
+    race_expect_status 1
+    race_expect_rolled_back "$race_name"
+    race_expect_unlocked
+done
+# Setup succeeds, but the helper cannot release its Rustup lock. A waiting
+# installer that shares only the Cargo home must not get the Cargo lock until
+# the helper has taken back its links, and the links it makes afterwards must
+# stay. The rm stand-in refuses to remove the Rustup lock. When the Cargo lock
+# goes, it starts the waiting installer and, once that installer holds the
+# Cargo lock or finishes, lets a refused Rustup lock removal go ahead, so the
+# helper finishes either way.
+race_late_tools=$work/race-late-tools
+mkdir -p "$race_late_tools"
+cat > "$race_late_tools/rm" <<'EOF'
+#!/bin/sh
+set -eu
+PATH=$RACE_REAL_BIN
+for last do :; done
+if [ "$last" = "$LATE_RUSTUP_LOCK" ]; then
+    : > "$RACE_CASE/fired"
+    printf 'rm: %s: Operation not permitted\n' "$last" >&2
+    exit 1
+fi
+if [ "$last" = "$LATE_CARGO_LOCK" ]; then
+    rm "$@" || exit $?
+    : > "$RACE_CASE/cargo-released"
+    (
+        PATH="$race_rustup_bin:$RACE_REAL_BIN" CARGO_HOME="$race_cargo" RUSTUP_HOME="$LATE_RUSTUP_B"
+        if sh "$LATE_HELPER" > "$RACE_CASE/waiter.log" 2>&1; then late_status=0; else late_status=$?; fi
+        echo $late_status > "$RACE_CASE/waiter.status"
+    ) &
+    late_attempt=0
+    while [ ! -e "$RACE_CASE/waiter.status" ] && [ "$late_attempt" -lt 100 ]; do
+        # The helper removed the Cargo lock just above, so a lock here is the waiter's.
+        [ ! -f "$race_cargo/.cerulion-cargo-setup.lock" ] || break
+        late_attempt=$((late_attempt + 1))
+        sleep 0.05
+    done
+    exit 0
+fi
+exec rm "$@"
+EOF
+chmod +x "$race_late_tools/rm"
+race_case late-rustup-release-waiter cargo
+LATE_RUSTUP_LOCK=$race_rustup/.cerulion-rustup-setup.lock
+LATE_CARGO_LOCK=$race_cargo/.cerulion-cargo-setup.lock
+LATE_RUSTUP_B=$RACE_CASE/rustup-b
+LATE_HELPER=$script_dir/install_rust.sh
+mkdir -p "$LATE_RUSTUP_B"
+export LATE_RUSTUP_LOCK LATE_CARGO_LOCK LATE_RUSTUP_B LATE_HELPER race_late_tools race_rustup_bin race_cargo
+race_run "$race_late_tools:$race_rustup_bin"
+late_attempt=0
+while [ ! -e "$RACE_CASE/waiter.status" ] && [ "$late_attempt" -lt 600 ]; do
+    late_attempt=$((late_attempt + 1))
+    sleep 0.05
+done
+race_expect_fired
+race_expect_status 1
+grep -Fxq 'Rust/Cargo 1.98.0 is ready.' "$RACE_CASE/log" ||
+    race_fail 'setup did not succeed before its Rustup lock release failed'
+[ -e "$RACE_CASE/waiter.status" ] || race_fail 'the waiting installer did not finish'
+[ "$(cat "$RACE_CASE/waiter.status" 2>/dev/null)" = 0 ] ||
+    race_fail "the waiting installer exited $(cat "$RACE_CASE/waiter.status" 2>/dev/null)"
+for race_proxy in rustup rustc cargo; do
+    [ -e "$race_cargo/bin/$race_proxy" ] ||
+        race_fail "the waiting installer lost bin/$race_proxy"
+done
+for late_left in "$race_cargo"/.cerulion-*; do
+    [ ! -e "$late_left" ] || race_fail "the runs left ${late_left##*/} in the Cargo home"
+done
+unset LATE_RUSTUP_LOCK LATE_CARGO_LOCK LATE_RUSTUP_B LATE_HELPER
+# Another program can put a file at the proxy path after cleanup moved a
+# foreign entry aside and found the path free, but before it moves that entry
+# back. The file put there meanwhile must stay. The mv stand-in writes that
+# file just before the move back, which names the proxy path last.
+race_back_tools=$work/race-back-tools
+mkdir -p "$race_back_tools"
+cat > "$race_back_tools/mv" <<'EOF'
+#!/bin/sh
+set -eu
+PATH=$RACE_REAL_BIN
+for last do :; done
+for back_arg do
+    if [ "$back_arg" = "$RACE_PATH" ]; then sh "$RACE_FOREIGN"; fi
+    case $back_arg in
+        "$RACE_PATH".cerulion-removing)
+            if [ "$last" = "$RACE_PATH" ] && [ ! -e "$RACE_CASE/back-raced" ]; then
+                : > "$RACE_CASE/back-raced"
+                printf '%s\n' 'later file' > "$RACE_PATH"
+            fi
+            ;;
+    esac
+done
+exec mv "$@"
+EOF
+chmod +x "$race_back_tools/mv"
+for race_name in rustc cargo; do
+    race_case "swap-before-restore-$race_name" "$race_name"
+    RACE_KIND='file'
+    FIXTURE_DEFAULT_HOOK=$work/race-fail-default
+    export FIXTURE_DEFAULT_HOOK
+    race_run "$race_back_tools:$race_swap_tools:$race_rustup_bin"
+    unset FIXTURE_DEFAULT_HOOK
+    race_expect_fired
+    [ -e "$RACE_CASE/back-raced" ] || race_fail 'the move back was never reached'
+    [ ! -L "$RACE_PATH" ] && [ -f "$RACE_PATH" ] && [ "$(cat "$RACE_PATH")" = 'later file' ] ||
+        race_fail "the file put at bin/$race_name before the move back was overwritten"
+    race_expect_status 1
+    race_expect_rolled_back "$race_name"
+    rm -f "$RACE_PATH.cerulion-removing"
+    race_expect_unlocked
+done
+# Another program can put a file or a directory at the proxy path after cleanup
+# moved a foreign entry aside, but before it moves that entry back. The entry
+# cannot go back then. Cleanup must fail and name the path, the entry put
+# there must stay as it is, and the displaced entry must stay at the private
+# name beside it, not inside a directory put at the path. The mv stand-in
+# puts the file or directory there just before the move back, which names
+# the proxy path last, and only once, so that later attempts see it too.
+race_occupied_tools=$work/race-occupied-tools
+mkdir -p "$race_occupied_tools"
+cat > "$race_occupied_tools/mv" <<'EOF'
+#!/bin/sh
+set -eu
+PATH=$RACE_REAL_BIN
+for last do :; done
+for back_arg do
+    if [ "$back_arg" = "$RACE_PATH" ]; then sh "$RACE_FOREIGN"; fi
+    case $back_arg in
+        "$RACE_PATH".cerulion-removing)
+            if [ "$last" = "$RACE_PATH" ] && [ ! -e "$RACE_CASE/back-raced" ]; then
+                : > "$RACE_CASE/back-raced"
+                case $BACK_PUTS in
+                    directory) mkdir "$RACE_PATH" ;;
+                    *) printf '%s\n' 'later file' > "$RACE_PATH" ;;
+                esac
+            fi
+            ;;
+    esac
+done
+exec mv "$@"
+EOF
+chmod +x "$race_occupied_tools/mv"
+for race_name in rustc cargo; do
+    for back_puts in file directory; do
+        race_case "restore-occupied-$back_puts-$race_name" "$race_name"
+        RACE_KIND='file' BACK_PUTS=$back_puts
+        FIXTURE_DEFAULT_HOOK=$work/race-fail-default
+        export FIXTURE_DEFAULT_HOOK BACK_PUTS
+        race_run "$race_occupied_tools:$race_swap_tools:$race_rustup_bin"
+        unset FIXTURE_DEFAULT_HOOK BACK_PUTS
+        race_expect_fired
+        [ -e "$RACE_CASE/back-raced" ] || race_fail 'the move back was never reached'
+        if [ "$back_puts" = directory ]; then
+            [ ! -L "$RACE_PATH" ] && [ -d "$RACE_PATH" ] ||
+                race_fail "the directory put at bin/$race_name before the move back was removed"
+            for race_entry in "$RACE_PATH"/* "$RACE_PATH"/.[!.]*; do
+                [ ! -e "$race_entry" ] && [ ! -L "$race_entry" ] ||
+                    race_fail "the move back left ${race_entry##*/} in the directory put at bin/$race_name"
+            done
+        else
+            [ ! -L "$RACE_PATH" ] && [ -f "$RACE_PATH" ] &&
+                [ "$(cat "$RACE_PATH")" = 'later file' ] ||
+                race_fail "the file put at bin/$race_name before the move back was overwritten"
+        fi
+        [ ! -L "$RACE_PATH.cerulion-removing" ] && [ -f "$RACE_PATH.cerulion-removing" ] &&
+            [ "$(cat "$RACE_PATH.cerulion-removing")" = 'foreign file' ] ||
+            race_fail "the displaced foreign file is not kept at bin/$race_name.cerulion-removing"
+        race_expect_status 1
+        grep -Fq "could not put $RACE_PATH.cerulion-removing back at $RACE_PATH" "$RACE_CASE/log" ||
+            race_fail "the helper did not name bin/$race_name as the path it could not put back"
+        race_expect_rolled_back "$race_name"
+        rm -f "$RACE_PATH.cerulion-removing"
+        race_expect_unlocked
+    done
+done
+# Another program can keep a file of its own at the old fixed staging name
+# bin/.cerulion-proxy-link. Creating the proxies must leave it as it is.
+race_case staging-name-taken rustc
+mkdir -p "$race_cargo/bin"
+printf '%s\n' 'foreign staging file' > "$race_cargo/bin/.cerulion-proxy-link"
+race_run "$race_rustup_bin"
+race_expect_status 0
+[ ! -L "$race_cargo/bin/.cerulion-proxy-link" ] && [ -f "$race_cargo/bin/.cerulion-proxy-link" ] &&
+    [ "$(cat "$race_cargo/bin/.cerulion-proxy-link")" = 'foreign staging file' ] ||
+    race_fail 'the file at bin/.cerulion-proxy-link was removed or changed'
+for race_proxy in rustup rustc cargo; do
+    [ -L "$race_cargo/bin/$race_proxy" ] || race_fail "setup left no bin/$race_proxy link"
+done
+race_expect_unlocked
+# Another program can put a file at a proxy's aside name after cleanup finds
+# that name free, but before cleanup moves its link aside. The ln stand-in
+# puts the file there just before the hard link that takes the aside name.
+# The file must stay, and the helper's links must stay too, still recorded,
+# rather than being counted as removed.
+race_aside_tools=$work/race-aside-tools
+mkdir -p "$race_aside_tools"
+cat > "$race_aside_tools/ln" <<'EOF'
+#!/bin/sh
+set -eu
+PATH=$RACE_REAL_BIN
+for last do :; done
+case "$last" in
+    "$RACE_PATH".cerulion-removing)
+        if [ ! -e "$RACE_CASE/fired" ]; then
+            : > "$RACE_CASE/fired"
+            printf '%s\n' 'foreign aside file' > "$last"
+        fi
+        ;;
+esac
+exec ln "$@"
+EOF
+chmod +x "$race_aside_tools/ln"
+for race_name in rustc cargo; do
+    race_case "aside-taken-$race_name" "$race_name"
+    FIXTURE_DEFAULT_HOOK=$work/race-fail-default
+    export FIXTURE_DEFAULT_HOOK
+    race_run "$race_aside_tools:$race_rustup_bin"
+    unset FIXTURE_DEFAULT_HOOK
+    race_expect_fired
+    race_expect_status 1
+    [ ! -L "$RACE_PATH.cerulion-removing" ] && [ -f "$RACE_PATH.cerulion-removing" ] &&
+        [ "$(cat "$RACE_PATH.cerulion-removing")" = 'foreign aside file' ] ||
+        race_fail "the file put at bin/$race_name.cerulion-removing was removed or changed"
+    [ -L "$RACE_PATH" ] ||
+        race_fail "the helper's bin/$race_name link went missing"
+    rm -f "$RACE_PATH.cerulion-removing"
+    race_expect_unlocked
+done
+[ "$race_failures" -eq 0 ] ||
+    { printf 'error: %s proxy ownership checks failed\n' "$race_failures" >&2; exit 1; }
 
 # Exercise the real installer transaction: a failed toolchain install cannot
 # replace any of the existing sibling binaries, and success activates all three.
