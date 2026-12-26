@@ -107,4 +107,18 @@ fn main() {
     if env::var_os("DEP_ICEORYX2_LIST_PUBLISH_SUBSCRIBE_PUBLISHERS").is_some() {
         println!("cargo:rustc-cfg=iceoryx2_list_publish_subscribe_publishers");
     }
+
+    // The fork also sets `DEP_ICEORYX2_SHM_ADVICE_AT_MAPPING`: it applies
+    // `MADV_NOHUGEPAGE` and `MADV_DONTFORK` to every iceoryx2 shared memory
+    // block as it is mapped, and records each `MADV_DONTFORK` outcome. Built
+    // against it, `shm_guard::advise_shm_pools_no_hugepage` returns before
+    // the `/proc/self/maps` scan, and the arm-time sweep adds the fork's
+    // recorded outcomes. The released iceoryx2 sets nothing, and there the scan stays. See
+    // `shm_guard::advise_shm_pools_no_hugepage` and
+    // `state_carrier::sweep_birth_exclusions_at_arm`.
+    println!("cargo:rustc-check-cfg=cfg(iceoryx2_shm_advice_at_mapping)");
+    println!("cargo:rerun-if-env-changed=DEP_ICEORYX2_SHM_ADVICE_AT_MAPPING");
+    if env::var_os("DEP_ICEORYX2_SHM_ADVICE_AT_MAPPING").is_some() {
+        println!("cargo:rustc-cfg=iceoryx2_shm_advice_at_mapping");
+    }
 }
