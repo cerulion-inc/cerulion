@@ -7,7 +7,7 @@
 mod idle_spy;
 
 use std::collections::{BTreeMap, BTreeSet};
-use std::io::{BufReader, Write};
+use std::io::Write;
 use std::os::unix::net::UnixListener;
 use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
 use std::sync::{Arc, Mutex};
@@ -57,7 +57,10 @@ impl Drop for Spy {
     fn drop(&mut self) {
         self.running.store(false, Ordering::Release);
         if let Some(thread) = self.thread.take() {
-            let _ = thread.join();
+            let result = thread.join();
+            if !std::thread::panicking() {
+                result.unwrap();
+            }
         }
     }
 }
@@ -97,10 +100,11 @@ fn offline_source_reobserve_preserves_healthy_source_refcount_and_oracle_deliver
                 let attempts = server_attempts.clone();
                 let worker_running = server_running.clone();
                 workers.push(std::thread::spawn(move || {
-                    stream.set_nonblocking(false).unwrap();
-                    stream.set_read_timeout(Some(Duration::from_millis(200))).unwrap();
-                    writeln!(stream, "{}", cerulion_netd::Hello::new().to_json_line()).unwrap();
-                    let mut reader = BufReader::new(stream.try_clone().unwrap());
+                    let Some(mut reader) =
+                        idle_spy::accept_and_greet(&mut stream, Duration::from_millis(200))
+                    else {
+                        return;
+                    };
                     while let Some(line) = idle_spy::read_request(&mut reader, &worker_running) {
                         let request: Value = serde_json::from_str(&line).unwrap();
                         let request_id = request["id"].as_u64().unwrap();
@@ -112,12 +116,12 @@ fn offline_source_reobserve_preserves_healthy_source_refcount_and_oracle_deliver
                                     json!({"id":request_id,"error":"B is offline","robot":"B","topic":"/b"})
                                 } else {
                                     held.lock().unwrap().entry(id).or_default().insert(robot.into());
-                                    let reply = json!({"id":request_id,"robot":robot,"topic":request["topic"],
-                                        "refcount":1,"mirror_created":true,"local_topic":request["topic"]});
-                                    writeln!(stream, "{reply}").unwrap();
                                     if robot == "B" {
                                         writeln!(stream, "{{\"event\":\"mirror_lost\",\"robot\":\"B\",\"topic\":\"/b\"}}").unwrap();
                                     }
+                                    let reply = json!({"id":request_id,"robot":robot,"topic":request["topic"],
+                                        "refcount":1,"mirror_created":true,"local_topic":request["topic"]});
+                                    writeln!(stream, "{reply}").unwrap();
                                     continue;
                                 }
                             }
@@ -159,6 +163,9 @@ fn offline_source_reobserve_preserves_healthy_source_refcount_and_oracle_deliver
         let busy_result = plane.check_remote_readers();
         let busy_attempts = attempts.load(Ordering::Acquire);
         busy.store(false, Ordering::Release);
+        // The busy-probe contract was exercised above; bound the non-busy pass
+        // by liveness so a >200 ms CI pause cannot turn it into a busy-skip.
+        plane.set_status_probe_timeout_for_test(Duration::from_secs(30));
         let recovery_plane = plane.clone();
         let recovery = std::thread::spawn(move || recovery_plane.check_remote_readers());
         let mut config =
