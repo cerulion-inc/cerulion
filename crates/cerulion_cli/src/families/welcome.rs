@@ -11,7 +11,8 @@
 //! non-UTF-8 included) and handed to
 //! [`cerulion_cli::term_style::run_internal_welcome`], which owns the preview
 //! flags (`--theme dark|light`, `--dark`, `--light`, `--ascii`, `--demo`) and
-//! exits 2 silently on anything else, `--help` included.
+//! prints one short error line to stderr before exiting 2 on anything else,
+//! `--help` included.
 
 use std::ffi::OsString;
 use std::process::ExitCode;
