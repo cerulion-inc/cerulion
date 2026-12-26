@@ -273,7 +273,7 @@ fn subs_and_guards_bench() {
             .map(|_| rmw_create_guard_condition(context))
             .collect();
 
-        let wait = || {
+        let wait = |target_idx: usize| {
             let mut sp: Vec<*mut c_void> = subs.iter().map(|s| (**s).data).collect();
             let mut sa = ffi::rmw_subscriptions_t {
                 subscriber_count: sp.len(),
@@ -293,11 +293,12 @@ fn subs_and_guards_bench() {
                 ws,
                 &inf,
             );
-            (ret, sp.iter().filter(|p| !p.is_null()).count())
+            (ret, !sp[target_idx].is_null())
         };
-        let take_all = |s: *mut ffi::rmw_subscription_t| {
+        let take_all = |s: *mut ffi::rmw_subscription_t| -> usize {
             let mut out = CPoint::default();
             let mut taken = false;
+            let mut count = 0usize;
             loop {
                 assert_eq!(
                     rmw_take(
@@ -311,7 +312,9 @@ fn subs_and_guards_bench() {
                 if !taken {
                     break;
                 }
+                count += 1;
             }
+            count
         };
 
         let mut d = Vec::with_capacity(SAMPLES / 4);
@@ -336,12 +339,19 @@ fn subs_and_guards_bench() {
                 );
                 t
             });
-            let (ret, ready_subs) = wait();
+            let (ret, target_ready) = wait(idx);
             let t1 = Instant::now();
             let t0 = h.join().unwrap();
             assert_eq!(ret, RMW_RET_OK);
-            assert!(ready_subs >= 1, "no subscription ready");
-            take_all(subs[idx]);
+            assert!(
+                target_ready,
+                "published subscription {idx} was not marked ready"
+            );
+            let taken_count = take_all(subs[idx]);
+            assert!(
+                taken_count >= 1,
+                "expected at least one message on subscription {idx}"
+            );
             d.push(t1.saturating_duration_since(t0).as_nanos() as u64);
         }
         d.sort_unstable();

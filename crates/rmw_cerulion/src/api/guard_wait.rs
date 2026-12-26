@@ -2181,6 +2181,22 @@ impl GuardWaitRegistration {
             .iter()
             .any(|(_, g)| g.triggered.load(Ordering::Acquire))
     }
+
+    /// Whether any attached guard holds a triggered flag whose trigger has
+    /// already finished its ring loop (not still paused between setting the
+    /// flag and ringing the wake channels).
+    fn any_settled_triggered(&self) -> bool {
+        self.guards.iter().any(|(_, g)| {
+            g.triggered.load(Ordering::Acquire) && g.pending_rings.load(Ordering::Acquire) == 0
+        })
+    }
+
+    /// Whether a cap timeout observed a settled triggered guard whose wake
+    /// channel was not rung (a genuine missed wake, excluding triggers paused
+    /// between storing the flag and ringing the channel).
+    fn missed_wake_at_cap_timeout(&self, ws: &WaitSetData) -> bool {
+        self.any_settled_triggered() && !self.channel_rung(ws)
+    }
 }
 
 impl Drop for GuardWaitRegistration {
@@ -3173,7 +3189,7 @@ unsafe fn rmw_wait_live(
                 cap_timeout = false;
                 if guard_reg
                     .as_ref()
-                    .is_some_and(|reg| reg.any_triggered() && !reg.channel_rung(ws))
+                    .is_some_and(|reg| reg.missed_wake_at_cap_timeout(ws))
                 {
                     runtime::note_guard_wake_cap_miss();
                 }
@@ -4792,5 +4808,59 @@ mod tests {
             i += 1;
         }
         out
+    }
+
+    /// A trigger paused between storing `triggered = true` and ringing the
+    /// wake channel must not be counted as a missed wake at a cap timeout,
+    /// while a genuinely un-rung settled flag still counts as a miss.
+    #[test]
+    #[serial_test::serial]
+    fn store_before_ring_interleaving_is_not_counted_as_a_missed_wake() {
+        let ws = WaitSetData::default();
+        let gc = std::sync::Arc::new(runtime::GuardConditionState::new());
+        let mut reg = ws
+            .guard_registration(vec![(0, std::sync::Arc::clone(&gc.shared))])
+            .expect("guard wake channel");
+        assert!(!reg.register(), "guard starts untriggered");
+
+        let (paused_tx, paused_rx) = std::sync::mpsc::channel();
+        let (release_tx, release_rx) = std::sync::mpsc::channel();
+        let _hook = runtime::GuardTriggerBeforeRingGuard::arm(move || {
+            paused_tx.send(()).expect("signal paused after flag store");
+            release_rx.recv().expect("wait for release before ring");
+        });
+
+        let gc_trig = std::sync::Arc::clone(&gc);
+        let trig = std::thread::spawn(move || gc_trig.trigger());
+        paused_rx
+            .recv()
+            .expect("trigger reached store-before-ring pause");
+
+        assert!(reg.any_triggered(), "flag is already stored");
+        assert!(!reg.channel_rung(&ws), "ring has not run yet");
+        assert!(
+            !reg.missed_wake_at_cap_timeout(&ws),
+            "in-flight store-before-ring trigger must not count as a missed wake"
+        );
+
+        release_tx.send(()).expect("release trigger to ring");
+        trig.join().expect("trigger thread finished");
+
+        assert!(reg.channel_rung(&ws), "ring made the wake channel readable");
+        assert!(
+            !reg.missed_wake_at_cap_timeout(&ws),
+            "rung channel must not count as a missed wake"
+        );
+
+        // Positive arm: a settled flag with no ring in flight and an un-rung
+        // channel is still detected as a real missed wake.
+        reg.release();
+        gc.triggered.store(false, Ordering::Release);
+        assert!(!reg.register(), "re-registered cleanly");
+        gc.triggered.store(true, Ordering::Release);
+        assert!(
+            reg.missed_wake_at_cap_timeout(&ws),
+            "settled flag without a channel ring must still count as a missed wake"
+        );
     }
 }

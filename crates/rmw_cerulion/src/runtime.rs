@@ -9,7 +9,7 @@
 //! (Principle #7: introspection output is reproducible).
 
 use std::collections::BTreeMap;
-use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
+use std::sync::atomic::{AtomicBool, AtomicU64, AtomicUsize, Ordering};
 use std::sync::{Arc, Mutex, OnceLock, RwLock};
 
 use cerulion_core::transport::failure_regime_latch::{
@@ -628,6 +628,7 @@ pub struct GuardConditionState {
 /// One guard condition's flag and the wait sets blocked on it.
 pub struct GuardShared {
     pub triggered: AtomicBool,
+    pub(crate) pending_rings: AtomicUsize,
     pub(crate) waiters: Mutex<Vec<GuardWaiter>>,
 }
 
@@ -675,6 +676,7 @@ impl GuardConditionState {
         Self {
             shared: Arc::new(GuardShared {
                 triggered: AtomicBool::new(false),
+                pending_rings: AtomicUsize::new(0),
                 waiters: Mutex::new(Vec::new()),
             }),
         }
@@ -691,14 +693,61 @@ impl GuardConditionState {
     /// rclpy on Humble and Jazzy trigger guards from a deferred thread,
     /// not from the signal handler itself.
     pub fn trigger(&self) {
+        struct PendingRingGuard<'a>(&'a AtomicUsize);
+        impl Drop for PendingRingGuard<'_> {
+            fn drop(&mut self) {
+                self.0.fetch_sub(1, Ordering::Release);
+            }
+        }
+        self.pending_rings.fetch_add(1, Ordering::AcqRel);
+        let _pending = PendingRingGuard(&self.pending_rings);
         self.triggered.store(true, Ordering::Release);
+        #[cfg(test)]
+        maybe_pause_guard_trigger_before_ring();
         {
             let waiters = self.waiters.lock().unwrap_or_else(|e| e.into_inner());
             for w in waiters.iter() {
                 w.wake.ring();
             }
         }
+        drop(_pending);
         crate::replay::on_guard_trigger();
+    }
+}
+
+#[cfg(test)]
+static GUARD_TRIGGER_BEFORE_RING_HOOK: Mutex<Option<Box<dyn FnOnce() + Send>>> = Mutex::new(None);
+
+#[cfg(test)]
+pub(crate) struct GuardTriggerBeforeRingGuard;
+
+#[cfg(test)]
+impl GuardTriggerBeforeRingGuard {
+    pub(crate) fn arm(hook: impl FnOnce() + Send + 'static) -> Self {
+        *GUARD_TRIGGER_BEFORE_RING_HOOK
+            .lock()
+            .unwrap_or_else(|e| e.into_inner()) = Some(Box::new(hook));
+        Self
+    }
+}
+
+#[cfg(test)]
+impl Drop for GuardTriggerBeforeRingGuard {
+    fn drop(&mut self) {
+        *GUARD_TRIGGER_BEFORE_RING_HOOK
+            .lock()
+            .unwrap_or_else(|e| e.into_inner()) = None;
+    }
+}
+
+#[cfg(test)]
+fn maybe_pause_guard_trigger_before_ring() {
+    let hook = GUARD_TRIGGER_BEFORE_RING_HOOK
+        .lock()
+        .unwrap_or_else(|e| e.into_inner())
+        .take();
+    if let Some(hook) = hook {
+        hook();
     }
 }
 

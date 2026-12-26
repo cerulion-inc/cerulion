@@ -4582,9 +4582,11 @@ fn guards_created_and_destroyed_while_another_waits() {
         });
         let _ = warm.join().unwrap();
         let base = open_fds();
-        let mut made = Vec::new();
-        for _ in 0..200 {
-            made.push(rmw_create_guard_condition(context));
+        let mut made = Vec::with_capacity(200);
+        for i in 0..200 {
+            let g = rmw_create_guard_condition(context);
+            assert!(!g.is_null(), "guard creation {i} returned null");
+            made.push(g);
         }
         let after_create = open_fds();
         let (w, g) = (ws as usize, gc as usize);
@@ -4599,11 +4601,14 @@ fn guards_created_and_destroyed_while_another_waits() {
         while guard_waiter_count(gc) < 1 && Instant::now() < deadline {
             std::thread::sleep(Duration::from_millis(1));
         }
+        assert_eq!(
+            guard_waiter_count(gc),
+            1,
+            "waiter did not register on guard before churn loop"
+        );
         for m in &made {
-            if !m.is_null() {
-                let _ = rmw_trigger_guard_condition(*m);
-                assert_eq!(rmw_destroy_guard_condition(*m), RMW_RET_OK);
-            }
+            assert_eq!(rmw_trigger_guard_condition(*m), RMW_RET_OK);
+            assert_eq!(rmw_destroy_guard_condition(*m), RMW_RET_OK);
         }
         assert_eq!(rmw_trigger_guard_condition(gc), RMW_RET_OK);
         let (ret, ready) = h.join().unwrap();
@@ -4925,6 +4930,14 @@ fn a_trigger_before_registration_skips_the_predicted_plan() {
     let _spin = EnvVarGuard::set("CERULION_LIVE_SPIN_US", "0");
     let _monitor_unset = MonitorWaitUnset::new();
     let _period_unset = PeriodParkUnset::new();
+    let runs_here =
+        cfg!(target_os = "linux") && cerulion_core::monitor_wait::monitor_wait_available();
+    if !runs_here {
+        eprintln!(
+            "NOT TESTED: a_trigger_before_registration_skips_the_predicted_plan: period-learned park is unavailable on this platform/CPU"
+        );
+        return;
+    }
     test_seams::set_block_cap_override_ms(10_000);
     let _seam_reset = SeamReset;
     unsafe {
@@ -5049,18 +5062,17 @@ fn a_trigger_before_registration_skips_the_predicted_plan() {
             drain();
         }
         let parks_control = data.predicted_parks.load(Ordering::Relaxed);
-        if parks_control == parks_before {
+        if parks_control <= parks_before {
             stop.store(true, Ordering::Relaxed);
             feeder.join().unwrap();
-            eprintln!(
-                "NOT TESTED: a_trigger_before_registration_skips_the_predicted_plan: no predicted park in the control waits on this runner"
+            let _ = rmw_destroy_wait_set(ws);
+            let _ = rmw_destroy_guard_condition(gc);
+            let _ = rmw_destroy_publisher(node, publisher);
+            let _ = rmw_destroy_subscription(node, subscription);
+            let _ = rmw_destroy_node(node);
+            panic!(
+                "control waits recorded no predicted park on a capable runner ({parks_before} -> {parks_control})"
             );
-            assert_eq!(rmw_destroy_wait_set(ws), RMW_RET_OK);
-            assert_eq!(rmw_destroy_guard_condition(gc), RMW_RET_OK);
-            assert_eq!(rmw_destroy_publisher(node, publisher), RMW_RET_OK);
-            assert_eq!(rmw_destroy_subscription(node, subscription), RMW_RET_OK);
-            assert_eq!(rmw_destroy_node(node), RMW_RET_OK);
-            return;
         }
         // Seam case under the same conditions. The feeder keeps running, so
         // a message can arrive before wait starts and make the entry probe
