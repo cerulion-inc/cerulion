@@ -120,10 +120,11 @@ fn schema_create_refuses_schemas_path_that_is_a_regular_file() {
         "expected exit 1 when schemas is a regular file, got {:?}; stdout: {stdout}; stderr: {stderr}",
         out.status.code()
     );
+    let canonical_schemas_path = schemas_path.canonicalize().unwrap();
     assert!(
         stderr.contains(&format!(
             "'{}' exists and is not a directory",
-            schemas_path.display()
+            canonical_schemas_path.display()
         )),
         "expected a refusal naming the schemas path on stderr, got: {stderr}"
     );
