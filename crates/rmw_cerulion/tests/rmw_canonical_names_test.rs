@@ -267,10 +267,14 @@ fn is_spawned_child(test: &str, env_val: Option<&str>, cwd: &std::path::Path) ->
 /// mint the same topic names. A process per test also makes each body the first
 /// user of the rmw singleton, in whatever order libtest runs them.
 fn ran_in_own_process(test: &str) -> bool {
+    run_in_own_process(test).is_some()
+}
+
+fn run_in_own_process(test: &str) -> Option<iceoryx2::config::Config> {
     let env_val = std::env::var(CHILD_ENV).ok();
     let cwd = std::env::current_dir().expect("current_dir");
     if is_spawned_child(test, env_val.as_deref(), &cwd) {
-        return false;
+        return None;
     }
     let root = IsolatedRoot::mint("rmwcn");
     let config_dir = std::path::Path::new(&root.root).join("config");
@@ -295,20 +299,54 @@ fn ran_in_own_process(test: &str) -> bool {
         .env(CHILD_ENV, &token)
         .output()
         .expect("run the child test");
+    let config = root.config();
     // The child's rmw singleton outlives its last test, so its shared memory is
     // reclaimed here: no later process will ever sweep this root.
-    NodeBuilder::new()
-        .config(&root.config())
-        .create::<CerService>()
-        .expect("sweeper node")
-        .try_cleanup_dead_nodes();
+    {
+        let sweeper = NodeBuilder::new()
+            .config(&config)
+            .create::<CerService>()
+            .expect("sweeper node");
+        let _ = sweeper.try_cleanup_dead_nodes();
+    }
+    // Remove the namespace's persistent global management segment once both the
+    // child and the sweeper node are gone so nothing leaks in host SHM.
+    // SAFETY: the child exited before `.output()` returned and `sweeper` was
+    // dropped above, so no process is using `config`'s private domain.
+    let removed = unsafe { iceoryx2::testing::remove_global_mgmt_segment::<CerService>(&config) }
+        .expect("remove global management segment for isolated root");
+    assert!(
+        removed,
+        "isolated root `{}` should have had a global management segment to remove",
+        root.root
+    );
     let stdout = String::from_utf8_lossy(&output.stdout);
     assert!(
         output.status.success() && stdout.contains("1 passed"),
         "{test}: {stdout}\n{}",
         String::from_utf8_lossy(&output.stderr)
     );
-    true
+    Some(config)
+}
+
+#[test]
+fn isolated_wrapper_removes_global_mgmt_segment() {
+    const TEST_NAME: &str = "isolated_wrapper_removes_global_mgmt_segment";
+    let Some(config) = run_in_own_process(TEST_NAME) else {
+        let _node = NodeBuilder::new()
+            .create::<CerService>()
+            .expect("child node on isolated root");
+        return;
+    };
+    // SAFETY: the child exited and the sweeper dropped inside `run_in_own_process`,
+    // so no process is using `config`'s private domain.
+    let still_present =
+        unsafe { iceoryx2::testing::remove_global_mgmt_segment::<CerService>(&config) }
+            .expect("check global management segment removal");
+    assert!(
+        !still_present,
+        "global management segment must already be removed after isolated wrapper returns"
+    );
 }
 
 #[test]

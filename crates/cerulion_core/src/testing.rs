@@ -155,6 +155,14 @@ impl IsolatedRoot {
 
 impl Drop for IsolatedRoot {
     fn drop(&mut self) {
+        // SAFETY: `IsolatedRoot` owns this private domain and is dropped only
+        // after all nodes and child processes using it have exited (the same
+        // lifetime invariant required to remove `self.dir` below).
+        let _ = unsafe {
+            iceoryx2::testing::remove_global_mgmt_segment::<
+                iceoryx2::service::ipc_threadsafe::Service,
+            >(&self.config())
+        };
         let _ = std::fs::remove_dir_all(&self.dir);
     }
 }
