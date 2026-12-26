@@ -331,6 +331,68 @@ const ARM_WORD_APPARENT_BYTES: u64 = 4096;
 /// The caller holds its OWN `run.lock` before calling this, so its directory
 /// probes [`LockState::Held`] through the kernel and is skipped as a live run —
 /// there is no path comparison to get wrong.
+/// Read-only summary of dead run directories under a runs root, for
+/// `cerulion clean --report-only` and `cerulion doctor`.
+#[derive(Debug, Clone, Default, PartialEq, Eq)]
+pub struct StaleRunsInspection {
+    /// Dead run directories that `sweep_stale_runs` would reclaim.
+    pub dead_runs: usize,
+    /// Declared SHM object names across those dead runs that would be unlinked.
+    pub shm_names: usize,
+    /// Live run directories left alone.
+    pub live_runs: usize,
+    /// Directories that could not be classified.
+    pub unknown_runs: usize,
+    /// Names that would be refused because a live run shares an explicit arm tag.
+    pub names_refused: usize,
+}
+
+/// Read-only inspection of stale runs under `root`. Never unlinks SHM or
+/// removes any files.
+#[must_use]
+pub fn inspect_stale_runs(root: &Path) -> StaleRunsInspection {
+    let mut out = StaleRunsInspection::default();
+    let Ok(entries) = std::fs::read_dir(root) else {
+        return out;
+    };
+    let mut candidates: Vec<RunLedger> = Vec::new();
+    let mut live_state_tags: BTreeSet<String> = BTreeSet::new();
+    for entry in entries.flatten() {
+        let dir = entry.path();
+        if !dir.is_dir() {
+            continue;
+        }
+        let ledger = std::fs::read(dir.join(RUN_MANIFEST_FILE))
+            .ok()
+            .and_then(|b| parse_run_ledger(&b));
+        match classify_dir(&dir) {
+            DirVerdict::Live => {
+                out.live_runs += 1;
+                if let Some(tag) = ledger.and_then(|l| l.state_arm_tag) {
+                    live_state_tags.insert(tag);
+                }
+            }
+            DirVerdict::Unknown => {
+                out.unknown_runs += 1;
+                if let Some(tag) = ledger.and_then(|l| l.state_arm_tag) {
+                    live_state_tags.insert(tag);
+                }
+            }
+            DirVerdict::Dead => match ledger {
+                None => out.unknown_runs += 1,
+                Some(l) => candidates.push(l),
+            },
+        }
+    }
+    for ledger in &candidates {
+        let plan = plan_reclaim(ledger, &live_state_tags);
+        out.dead_runs += 1;
+        out.shm_names += plan.unlink_names.len();
+        out.names_refused += plan.refused.len();
+    }
+    out
+}
+
 pub fn sweep_stale_runs(root: &Path) -> SweepReport {
     sweep_stale_runs_with_hook(root, &mut || {})
 }

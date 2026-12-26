@@ -1265,6 +1265,11 @@ pub struct WorkerPlan {
     /// step counter, clock and ring.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub host: Option<String>,
+    /// Stop this worker when stdin reaches EOF (the supervisor closed its pipe
+    /// or died, including via SIGKILL). Defaults to false so standalone test
+    /// invocations with null stdin are unaffected.
+    #[serde(default)]
+    pub stop_on_stdin_eof: bool,
 }
 
 /// The serde default for [`WorkerPlan::trace_limit`] — the single-source
@@ -2468,6 +2473,7 @@ pub fn plan_deployment(
             // pure planner must not create.
             pause_tag: None,
             host: None,
+            stop_on_stdin_eof: false,
         });
     }
 
