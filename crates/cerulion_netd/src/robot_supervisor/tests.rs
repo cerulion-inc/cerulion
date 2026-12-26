@@ -1130,3 +1130,91 @@ fn serve_calls_serving_ready_immediately_without_outbound_readers() {
     assert_eq!(mirror.end_calls.load(Ordering::SeqCst), 1);
     assert!(!held.load(Ordering::Acquire));
 }
+
+/// A mirror whose `serving_ready` blocks until the test releases it, so the
+/// test decides how long the serving transition takes.
+struct GatedMirror {
+    entered: mpsc::Sender<()>,
+    release: std::sync::Mutex<mpsc::Receiver<()>>,
+}
+
+impl crate::mirror::MirrorPlane for GatedMirror {
+    fn serving_ready(&self) -> Result<(), String> {
+        let _ = self.entered.send(());
+        let _ = self.release.lock().unwrap().recv();
+        Ok(())
+    }
+
+    fn ensure_mirror(
+        &self,
+        _key: &crate::registry::TopicKey,
+        _schema_hash: u64,
+    ) -> Result<(), crate::mirror::MirrorError> {
+        Ok(())
+    }
+
+    fn release_mirror(&self, _key: &crate::registry::TopicKey) -> crate::mirror::MirrorRelease {
+        crate::mirror::MirrorRelease::Retired
+    }
+}
+
+#[test]
+fn refresh_facts_continue_after_slow_serving_ready_exhausts_the_initial_window() {
+    let dir = tempfile::tempdir().unwrap();
+    let mut server = OwnedChild(Command::new("sleep").arg("30").spawn().unwrap());
+    let window = Duration::from_millis(200);
+    let interval = Duration::from_millis(10);
+    let (entered_tx, entered_rx) = mpsc::channel();
+    let (release_tx, release_rx) = mpsc::channel();
+    let mirror = GatedMirror {
+        entered: entered_tx,
+        release: std::sync::Mutex::new(release_rx),
+    };
+    let running = Arc::new(AtomicBool::new(true));
+    let refreshes = Arc::new(std::sync::atomic::AtomicUsize::new(0));
+    let (refreshed_tx, refreshed_rx) = mpsc::channel();
+
+    let worker_running = Arc::clone(&running);
+    let worker_refreshes = Arc::clone(&refreshes);
+    let socket = dir.path().join("outbound.sock");
+    let worker = std::thread::spawn(move || {
+        let mut sync = None;
+        supervise_server_with_timing(
+            &mut server,
+            &mut sync,
+            &worker_running,
+            "eid",
+            &socket,
+            &mirror,
+            &|_| {
+                worker_refreshes.fetch_add(1, Ordering::SeqCst);
+                let _ = refreshed_tx.send(());
+                Ok(false)
+            },
+            window,
+            interval,
+        )
+    });
+
+    entered_rx
+        .recv_timeout(Duration::from_secs(10))
+        .expect("serving_ready started");
+    // Hold the serving transition past the initial refresh window. Waiting
+    // longer than the window only makes the exhaustion more certain.
+    std::thread::sleep(window * 3);
+    assert_eq!(
+        refreshes.load(Ordering::SeqCst),
+        0,
+        "no refresh runs while serving_ready is still in progress"
+    );
+    release_tx.send(()).unwrap();
+
+    let refreshed = refreshed_rx.recv_timeout(Duration::from_secs(10));
+    running.store(false, Ordering::SeqCst);
+    let result = worker.join().unwrap();
+    assert!(result.is_ok(), "{result:?}");
+    assert!(
+        refreshed.is_ok(),
+        "refresh_facts must run after a slow serving_ready outlasts the initial refresh window"
+    );
+}

@@ -433,8 +433,35 @@ fn supervise_server(
     mirror: &dyn crate::mirror::MirrorPlane,
     refresh_facts: &impl Fn(&str) -> Result<bool, String>,
 ) -> Result<(), String> {
+    supervise_server_with_timing(
+        child,
+        epoch_sync,
+        running,
+        endpoint_id,
+        outbound_socket,
+        mirror,
+        refresh_facts,
+        FACT_REFRESH_WINDOW,
+        FACT_REFRESH_INTERVAL,
+    )
+}
+
+/// [`supervise_server`] with the fact refresh window and interval supplied by
+/// the caller, so tests can drive a short window.
+#[allow(clippy::too_many_arguments)]
+fn supervise_server_with_timing(
+    child: &mut OwnedChild,
+    epoch_sync: &mut Option<EpochSync>,
+    running: &AtomicBool,
+    endpoint_id: &str,
+    outbound_socket: &Path,
+    mirror: &dyn crate::mirror::MirrorPlane,
+    refresh_facts: &impl Fn(&str) -> Result<bool, String>,
+    refresh_window: Duration,
+    refresh_interval: Duration,
+) -> Result<(), String> {
     let started = Instant::now();
-    let mut refresh_deadline = started + FACT_REFRESH_WINDOW;
+    let mut refresh_deadline = started + refresh_window;
     let outbound_ready_deadline = started + OUTBOUND_READY_TIMEOUT;
     let mut next_refresh = started;
     let mut refresh_failed = false;
@@ -461,7 +488,7 @@ fn supervise_server(
                     // bounded migration failure. Keep the live ops plane and its e-stop latch.
                     tracing::warn!(error = %error, "remote outbound reader migration failed; robot ops plane remains available");
                 }
-                refresh_deadline = Instant::now() + FACT_REFRESH_WINDOW;
+                refresh_deadline = Instant::now() + refresh_window;
             }
         }
         let now = Instant::now();
@@ -479,7 +506,7 @@ fn supervise_server(
                     tracing::warn!(error = %error, "robot endpoint facts refresh failed; LAN advertisement remains available");
                 }
             }
-            next_refresh = now + FACT_REFRESH_INTERVAL;
+            next_refresh = now + refresh_interval;
         }
         std::thread::sleep(if readers_migrated {
             POLL_INTERVAL
