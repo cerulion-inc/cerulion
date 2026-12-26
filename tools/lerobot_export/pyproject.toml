@@ -1,0 +1,26 @@
+[build-system]
+requires = ["setuptools>=68"]
+build-backend = "setuptools.build_meta"
+
+[project]
+name = "cerulion-lerobot-export"
+version = "0.1.0"
+description = "Export Cerulion MCAP recordings to Hugging Face LeRobot v3 datasets"
+requires-python = ">=3.11"
+dependencies = [
+    "cerulion>=0.1.0",
+    "lerobot[dataset]>=0.4.0",
+    "numpy>=1.26.0",
+    "pillow>=10.0.0",
+]
+
+[project.optional-dependencies]
+dev = [
+    "pytest>=8.0.0",
+]
+
+[project.scripts]
+cerulion-lerobot-export = "cerulion_lerobot_export.cli:main"
+
+[tool.setuptools.packages.find]
+include = ["cerulion_lerobot_export*"]
