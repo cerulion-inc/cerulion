@@ -270,6 +270,17 @@ fn ran_in_own_process(test: &str) -> bool {
     run_in_own_process(test).is_some()
 }
 
+/// Remove the private domain's persistent global management segment.
+///
+/// Only call this after the child process has exited and the parent sweeper
+/// node has been dropped, so no process is using `config`'s private domain.
+fn remove_isolated_global_mgmt_segment(config: &iceoryx2::config::Config) -> bool {
+    // SAFETY: called only after the isolated child exited and the sweeper node
+    // was dropped, so no process is using `config`'s private iceoryx2 domain.
+    unsafe { iceoryx2::testing::remove_global_mgmt_segment::<CerService>(config) }
+        .expect("remove global management segment for isolated root")
+}
+
 fn run_in_own_process(test: &str) -> Option<iceoryx2::config::Config> {
     let env_val = std::env::var(CHILD_ENV).ok();
     let cwd = std::env::current_dir().expect("current_dir");
@@ -311,10 +322,7 @@ fn run_in_own_process(test: &str) -> Option<iceoryx2::config::Config> {
     }
     // Remove the namespace's persistent global management segment once both the
     // child and the sweeper node are gone so nothing leaks in host SHM.
-    // SAFETY: the child exited before `.output()` returned and `sweeper` was
-    // dropped above, so no process is using `config`'s private domain.
-    let removed = unsafe { iceoryx2::testing::remove_global_mgmt_segment::<CerService>(&config) }
-        .expect("remove global management segment for isolated root");
+    let removed = remove_isolated_global_mgmt_segment(&config);
     assert!(
         removed,
         "isolated root `{}` should have had a global management segment to remove",
@@ -338,11 +346,7 @@ fn isolated_wrapper_removes_global_mgmt_segment() {
             .expect("child node on isolated root");
         return;
     };
-    // SAFETY: the child exited and the sweeper dropped inside `run_in_own_process`,
-    // so no process is using `config`'s private domain.
-    let still_present =
-        unsafe { iceoryx2::testing::remove_global_mgmt_segment::<CerService>(&config) }
-            .expect("check global management segment removal");
+    let still_present = remove_isolated_global_mgmt_segment(&config);
     assert!(
         !still_present,
         "global management segment must already be removed after isolated wrapper returns"

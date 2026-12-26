@@ -112,11 +112,12 @@ impl IsolatedRoot {
     /// is attributable to the test that made it.
     ///
     /// A process-wide counter keeps parallel tests apart: the macOS clock ticks
-    /// in microseconds, so two threads can read the same time. A 40-bit nonce
+    /// in microseconds, so two threads can read the same time. A 32-bit nonce
     /// mixed from OS-seeded randomness and subsecond time keeps both the root
     /// directory and the shared-memory prefix unique across process restarts
-    /// even when a pid is reused in the same second, while keeping paths compact
-    /// for Unix socket and iceoryx2 name limits.
+    /// even when a pid is reused in the same second, while keeping iceoryx2
+    /// Unix socket paths below the 104-byte macOS `sockaddr_un.sun_path` limit
+    /// even for 7-digit PIDs and long test tags.
     pub fn mint(tag: &str) -> Self {
         static MINTED: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
         let n = MINTED.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
@@ -125,10 +126,15 @@ impl IsolatedRoot {
 
     fn mint_for(tag: &str, pid: u32, n: u64) -> Self {
         let nonce = Self::mint_nonce(pid, n);
-        let dir = std::path::PathBuf::from(format!("/tmp/iceoryx2/{tag}_{pid}_{nonce:010x}_{n}"));
+        let short_tag: String = tag
+            .chars()
+            .filter(|c| c.is_ascii_alphanumeric() || *c == '_' || *c == '-')
+            .take(5)
+            .collect();
+        let dir = std::path::PathBuf::from(format!("/tmp/i2/{pid:x}_{nonce:08x}_{n}"));
         std::fs::create_dir_all(&dir).expect("create the isolated iceoryx2 root");
         let root = format!("{}/", dir.display());
-        let prefix = format!("{tag}{pid}_{nonce:010x}_{n}_");
+        let prefix = format!("{short_tag}_{pid:x}_{nonce:08x}_{n}_");
         Self { dir, root, prefix }
     }
 
@@ -144,7 +150,7 @@ impl IsolatedRoot {
         hasher.write_u32(pid);
         hasher.write_u64(n);
         hasher.write_u128(nanos);
-        hasher.finish() & 0xff_ffff_ffff
+        hasher.finish() & 0xffff_ffff
     }
 
     /// The iceoryx2 `Config` for this root, for either process.
@@ -155,14 +161,6 @@ impl IsolatedRoot {
 
 impl Drop for IsolatedRoot {
     fn drop(&mut self) {
-        // SAFETY: `IsolatedRoot` owns this private domain and is dropped only
-        // after all nodes and child processes using it have exited (the same
-        // lifetime invariant required to remove `self.dir` below).
-        let _ = unsafe {
-            iceoryx2::testing::remove_global_mgmt_segment::<
-                iceoryx2::service::ipc_threadsafe::Service,
-            >(&self.config())
-        };
         let _ = std::fs::remove_dir_all(&self.dir);
     }
 }
@@ -2149,6 +2147,24 @@ mod robust_ratio_tests {
             prefixes_without_counter.len(),
             RESTARTS,
             "every restart with a reused PID and reset counter must mint a unique prefix"
+        );
+    }
+
+    #[test]
+    fn isolated_root_socket_path_stays_within_unix_limit_for_7_digit_pid_and_long_tag() {
+        // macOS `sockaddr_un.sun_path` is 104 bytes (103 + NUL); Linux is 108.
+        // iceoryx2 builds event listener UnixDatagramSocket paths as:
+        // `{root}{prefix}{UniqueListenerId(u128)}.event`.
+        const MAX_UNIX_SOCKET_PATH_LEN: usize = 103;
+        let isolated = IsolatedRoot::mint_for("resim_wrong_pfx_extra_long_tag", 9_999_999, 999);
+        let _ = isolated.config();
+        let worst_case_socket_path =
+            format!("{}{}{}.event", isolated.root, isolated.prefix, u128::MAX);
+        assert!(
+            worst_case_socket_path.len() <= MAX_UNIX_SOCKET_PATH_LEN,
+            "worst-case iceoryx2 event socket path `{worst_case_socket_path}` is {} bytes, \
+             exceeding the {MAX_UNIX_SOCKET_PATH_LEN}-byte macOS Unix socket limit",
+            worst_case_socket_path.len()
         );
     }
 
