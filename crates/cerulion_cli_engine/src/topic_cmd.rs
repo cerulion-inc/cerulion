@@ -841,11 +841,11 @@ fn ensure_topic_available_with_selection(
                 }
                 // DISCRIMINATE the failure. A LISTED topic whose data service
                 // is GONE (`data_service_missing` ⇒ the open failed `DoesNotExist`) is
-                // a STALE re-injection mirror — do NOT surface its "verify your graph
+                // a STALE re-injection mirror, so do NOT surface its "verify your graph
                 // YAML" local error for what is really a remote topic; fall through to
                 // the netd demand rung. ANY OTHER failure (slot/listener exhaustion,
                 // type-skew) is on a topic that DOES exist and carries an actionable
-                // remedy — surface it DIRECTLY, never masked by the remote not-found.
+                // remedy, so surface it DIRECTLY, never masked by the remote not-found.
                 Err(e) => {
                     if !transport.data_service_missing(topic) {
                         return Err(e.into());
@@ -853,7 +853,7 @@ fn ensure_topic_available_with_selection(
                     tracing::debug!(
                         topic = %topic,
                         error = %e,
-                        "listed local topic's data service is gone (stale re-injection mirror) — falling through to the netd demand rung"
+                        "listed local topic's data service is gone (stale re-injection mirror), falling through to the netd demand rung"
                     );
                     // fall through to the remote rung below.
                 }
