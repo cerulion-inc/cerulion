@@ -4399,8 +4399,8 @@ external-fd graphs on all tiers.
 
 Read by `rmw_cerulion` (`RMW_IMPLEMENTATION=rmw_cerulion`) inside the ROS 2
 process, per `rmw_wait` call. `rmw_wait` blocks on the attached
-entities' existing iceoryx2 event listeners (plus an fd doorbell per guard
-condition) rather than sleep-polling, and on Linux it goes one
+entities' existing iceoryx2 event listeners (plus one fd doorbell per wait
+set, which the wait registers on its guard conditions) rather than sleep-polling, and on Linux it goes one
 tier shallower: every rmw publisher arms its topic's shared-memory doorbell
 at create, and a wait whose subscription topics have mapped doorbell pages
 PARKS on them with the same CPU monitor-wait the native live loop uses

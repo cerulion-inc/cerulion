@@ -2716,9 +2716,6 @@ impl Player {
                         if !state.triggered.swap(false, Ordering::AcqRel) {
                             not_triggered += 1;
                         }
-                        if let Some(d) = &state.doorbell {
-                            d.drain();
-                        }
                     }
                 });
                 drop(reg);
