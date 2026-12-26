@@ -95,6 +95,7 @@ commit_of() {
 }
 iceoryx2_commit=$(commit_of iceoryx2)
 re_grpc_server_commit=$(commit_of re_grpc_server)
+zenoh_commit=$(commit_of zenoh)
 rustdds_commit=$(commit_of rustdds)
 dir=$(copy fill)
 # pin LOCKFILE REPOSITORY COMMIT: every source of that repository, repinned.
@@ -105,6 +106,7 @@ pin() {
 }
 pin "$dir/Cargo.lock" iceoryx2 "$iceoryx2_commit"
 pin "$dir/Cargo.lock" re_grpc_server "$re_grpc_server_commit"
+pin "$dir/Cargo.lock" zenoh "$zenoh_commit"
 pin "$dir/examples/go2/Cargo.lock" RustDDS "$rustdds_commit"
 mkdir "$dir/bin"
 cat > "$dir/bin/cargo" <<STUB
@@ -116,7 +118,7 @@ case \$(pwd -P) in
 esac
 case \$name in
     go2) clones=rustdds ;;
-    *) clones="iceoryx2 re_grpc_server" ;;
+    *) clones="iceoryx2 re_grpc_server zenoh" ;;
 esac
 if [ "\${STUB_CLONES_NO:-}" != "\$name" ]; then
     for clone in \$clones; do
@@ -124,7 +126,8 @@ if [ "\${STUB_CLONES_NO:-}" != "\$name" ]; then
         if [ "\${STUB_SWAPS:-}" = "\$name" ]; then
             case \$clone in
                 iceoryx2) as=re_grpc_server ;;
-                re_grpc_server) as=iceoryx2 ;;
+                re_grpc_server) as=zenoh ;;
+                zenoh) as=iceoryx2 ;;
                 *) as=other ;;
             esac
         fi
@@ -154,7 +157,7 @@ for name in root go2; do
 done
 # The clones land in the caller's cargo home. A clone already there is not read
 # as this run's own, and an older clone of the same name gains the new commits.
-[ "$(cd "$work/home-good/git/db" && printf '%s ' *)" = "iceoryx2-0 re_grpc_server-0 rustdds-0 " ] || fail "fill left: $(ls "$work/home-good/git/db")"
+[ "$(cd "$work/home-good/git/db" && printf '%s ' *)" = "iceoryx2-0 re_grpc_server-0 rustdds-0 zenoh-0 " ] || fail "fill left: $(ls "$work/home-good/git/db")"
 mkdir -p "$work/home-stale/git/db"
 git clone -q --bare "$work/repo-rustdds" "$work/home-stale/git/db/rustdds-stale"
 STUB_CLONES_NO=go2 run_fill stale && fail "a clone already in the cargo home passed for this run's own"
@@ -162,7 +165,7 @@ git init -q --bare "$work/home-stale/git/db/iceoryx2-0"
 run_fill stale || fail "fill beside an older clone failed: $(cat "$work/stale.out")"
 git --git-dir="$work/home-stale/git/db/iceoryx2-0" cat-file -e "$iceoryx2_commit^{commit}" || fail "an older clone did not gain the pinned commit"
 run_fill stale || fail "a second fill over the same cargo home failed: $(cat "$work/stale.out")"
-[ "$(cd "$work/home-stale/git/db" && printf '%s ' *)" = "iceoryx2-0 re_grpc_server-0 rustdds-0 rustdds-stale " ] || fail "fill beside an older clone left: $(ls "$work/home-stale/git/db")"
+[ "$(cd "$work/home-stale/git/db" && printf '%s ' *)" = "iceoryx2-0 re_grpc_server-0 rustdds-0 rustdds-stale zenoh-0 " ] || fail "fill beside an older clone left: $(ls "$work/home-stale/git/db")"
 printf 'an older clone is not taken for this run'"'"'s own: passed\n'
 
 # Two repositories of one name: refused before cargo runs.
