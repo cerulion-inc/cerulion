@@ -54,11 +54,40 @@ fn identity_only_never_opens_present_invalid_proof_and_returns_the_actual_key() 
         Some(SnapshotError::InvalidCertificate)
     );
     let lock = File::open(dir.path().join("auth.lock")).unwrap();
-    lock.try_lock().unwrap();
+    lock.lock().unwrap();
     assert_eq!(
         load_identity(dir.path(), &dir.path().join("auth.lock"), &open).err(),
         Some(SnapshotError::Busy)
     );
+    lock.unlock().unwrap();
+}
+
+#[cfg(unix)]
+#[test]
+fn load_identity_and_proof_unlock_before_drop_even_when_fd_is_duplicated() {
+    let dir = fixture();
+    let lock_path = dir.path().join("auth.lock");
+    let inherited = RefCell::new(Vec::new());
+    // Cloning the opened lock descriptor models a concurrent thread calling
+    // fork() while the shared flock is held and before the child execs.
+    let open = |path: &Path| {
+        let file = File::open(path)?;
+        if path == lock_path {
+            inherited.borrow_mut().push(file.try_clone()?);
+        }
+        Ok(file)
+    };
+    let _ = load_identity(dir.path(), &lock_path, &open).unwrap();
+    let _ = load_with_proof(dir.path(), &lock_path, &open).unwrap();
+    assert_eq!(inherited.borrow().len(), 2);
+
+    // Even while both duplicated fds remain open, an exclusive try_lock must
+    // succeed immediately because SharedLockGuard unlocks explicitly on drop.
+    let exclusive = File::open(&lock_path).unwrap();
+    exclusive
+        .try_lock()
+        .expect("shared lock must be released on drop even if a dup fd is still open");
+    exclusive.unlock().unwrap();
 }
 
 #[test]
