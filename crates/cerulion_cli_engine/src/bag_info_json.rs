@@ -289,6 +289,9 @@ pub struct LimitingReason {
 pub enum NextStepAction {
     /// Re-execute and verify the recorded graph against workspace builds.
     ResimVerify,
+    /// Re-execute the recorded graph without `--verify` (e.g. when `--verify`
+    /// is refused on a single unproven boundary-only step).
+    Resim,
     /// Play recorded frames onto local shared memory.
     PlayRecordedMessages,
     /// Capture a new finalized recording.
@@ -588,74 +591,178 @@ pub struct BagInfoInputs {
     /// `RecordedMessages::from_reader` must materialize in memory during resim
     /// (against `LEGACY_UPGRADE_CAP_BYTES`).
     pub earlier_hash_remap_bytes: u64,
+    /// Refusal from replay's bag-only pre-execution validation gates
+    /// (`validate_env_attachment`, `classify_topics`, `build_rank_plans`,
+    /// `validate_recording_consistency`, `validate_stop_records`, etc.).
+    pub resim_precheck_refusal: Option<String>,
+    /// Refusal that applies only to `--resim all --verify` (while neutral
+    /// `--resim all` succeeds), e.g. `CaptureNoProvenSteps`.
+    pub verify_only_refusal: Option<String>,
+    /// Whether `__cerulion/recorder.json` omitted `node_external` (driver
+    /// classification then depends on the workspace build being replayed).
+    pub driver_stamp_absent: bool,
+}
+
+fn unfinalized_scan(completeness: String) -> BagScan {
+    BagScan {
+        channels: Vec::new(),
+        total_frames: 0,
+        backwards_log_times: 0,
+        headerless_frames: 0,
+        legacy_wire_header_topics: Vec::new(),
+        legacy_passthrough_frames: 0,
+        legacy_upgrade_bytes: 0,
+        earlier_hash_topics: Vec::new(),
+        earlier_hash_unmatched: Vec::new(),
+        span_ns: None,
+        completeness,
+        finalized: false,
+    }
 }
 
 /// Inspect a bag on disk and build a structured [`BagInfoReport`].
 pub fn bag_info_report(path: &Path, schemas_dir: Option<&Path>) -> CliResult<BagInfoReport> {
     let reader = std::sync::Arc::new(bag_cmd::open_bag(path)?);
-    let mut scan = bag_cmd::scan_bag(&reader, path)?;
-    let completeness_status = match reader.completeness() {
-        Ok(BagCompleteness::Finalized) if scan.finalized => CompletenessStatus::Finalized,
-        Ok(BagCompleteness::TruncatedAtChunkBoundary) => {
-            scan.finalized = false;
-            scan.completeness =
-                "TRUNCATED at a chunk boundary - the recorder never finalized it".to_string();
-            CompletenessStatus::TruncatedAtChunkBoundary
+    // Run `reader.completeness()` BEFORE `scan_bag`: a bag with a readable
+    // footer and a corrupted compressed/uncompressed chunk would otherwise fail
+    // inside `scan_bag` with exit 1 instead of producing a torn-tail JSON report.
+    let (mut scan, completeness_status) = match reader.completeness() {
+        Ok(BagCompleteness::Finalized) if reader.has_readable_footer() => {
+            match bag_cmd::scan_bag(&reader, path) {
+                Ok(s) if s.finalized => (s, CompletenessStatus::Finalized),
+                Ok(mut s) => {
+                    s.finalized = false;
+                    (s, CompletenessStatus::NotFinalized)
+                }
+                Err(e) => (
+                    unfinalized_scan(format!("TORN TAIL ({e})")),
+                    CompletenessStatus::TornTail,
+                ),
+            }
         }
-        Ok(BagCompleteness::TornTail(e)) => {
-            scan.finalized = false;
-            scan.completeness = format!("TORN TAIL ({e})");
-            CompletenessStatus::TornTail
-        }
-        Ok(other) => {
-            scan.finalized = false;
-            scan.completeness = format!("{other:?}");
-            CompletenessStatus::NotFinalized
-        }
-        Err(e) => {
-            scan.finalized = false;
-            scan.completeness = format!("UNREADABLE ({e})");
-            CompletenessStatus::Unreadable
-        }
+        Ok(BagCompleteness::Finalized) => (
+            unfinalized_scan("NOT FINALIZED - no readable summary footer".to_string()),
+            CompletenessStatus::NotFinalized,
+        ),
+        Ok(BagCompleteness::TruncatedAtChunkBoundary) => (
+            unfinalized_scan(
+                "TRUNCATED at a chunk boundary - the recorder never finalized it".to_string(),
+            ),
+            CompletenessStatus::TruncatedAtChunkBoundary,
+        ),
+        Ok(BagCompleteness::TornTail(e)) => (
+            unfinalized_scan(format!("TORN TAIL ({e})")),
+            CompletenessStatus::TornTail,
+        ),
+        Ok(other) => (
+            unfinalized_scan(format!("{other:?}")),
+            CompletenessStatus::NotFinalized,
+        ),
+        Err(e) => (
+            unfinalized_scan(format!("UNREADABLE ({e})")),
+            CompletenessStatus::Unreadable,
+        ),
     };
 
     let capture_scope = bag_cmd::CaptureMetadataScope::read(&reader);
     let catalog = reader.schema_catalog();
-    bag_cmd::apply_earlier_hashes(&mut scan, &reader, catalog.as_ref(), schemas_dir);
+    if scan.finalized {
+        bag_cmd::apply_earlier_hashes(&mut scan, &reader, catalog.as_ref(), schemas_dir);
+    }
 
     let flashback = read_flashback_full(&reader, scan.finalized);
     let coverage = bag_cmd::read_record_coverage(&reader, scan.finalized);
     let state_coverage = bag_cmd::read_state_coverage(&reader, scan.finalized);
     let state_rings = bag_cmd::read_state_rings(&reader, scan.finalized);
-    let graph = read_graph_attachment(&reader, scan.finalized);
-    let (coordination, recorder_refusal, trace_format) =
+    let (graph, mut parsed_graph) = read_graph_attachment(&reader, scan.finalized);
+    if let Some(cfg) = parsed_graph.as_mut() {
+        // Match `replay_cmd.rs` step 4: lift `ros2:` entries out before
+        // `DriverStamp::admit`, `classify_topics`, and `precheck_bag_for_resim`.
+        let _ = cfg.take_ros2_nodes();
+    }
+    let (coordination, mut recorder_refusal, trace_format, mut recorder_info, driver_stamp) =
         read_recorder_contract(&reader, path, scan.finalized);
+    let driver_stamp_absent = scan.finalized
+        && matches!(
+            driver_stamp,
+            crate::replay_engine::RecordedDriverStamp::Absent
+        );
+    // Match `replay_cmd.rs` step 6b: admit `node_external` against the parsed
+    // embedded graph (below the trace_format / unknown_coordination version gate).
+    if recorder_refusal.is_none() {
+        if let Some(ref cfg) = parsed_graph {
+            match crate::replay_engine::DriverStamp::admit(driver_stamp, cfg) {
+                Ok(admitted) => {
+                    if let Some(info) = recorder_info.as_mut() {
+                        info.driver_stamp = admitted;
+                    }
+                }
+                Err(e) => {
+                    recorder_refusal = Some(e.to_string());
+                }
+            }
+        }
+    }
     let (trace_manifests, rank_node_ids) = read_trace_manifests(&reader, scan.finalized);
-    let (trace, executed_nodes, unproven_final_step) = read_trace_summary(
+    let (trace, _executed_nodes, unproven_final_step) = read_trace_summary(
         &reader,
         scan.finalized,
         rank_node_ids.as_deref(),
         coordination.as_ref(),
         trace_format,
     );
-    let anchor_check = if scan.finalized {
-        if let TraceReading::Present {
-            ref rank_first_steps,
-            ..
-        } = trace
-        {
-            let min_first_step = rank_first_steps.values().copied().min().unwrap_or(0);
-            if min_first_step > 0 {
-                check_resume_anchors(&reader, min_first_step, &executed_nodes)
-            } else {
-                AnchorCheckReading::Unchecked
-            }
-        } else {
-            AnchorCheckReading::Unchecked
+
+    let mut resim_precheck_refusal = None;
+    let mut verify_only_refusal = None;
+    let mut anchor_check = AnchorCheckReading::Unchecked;
+
+    if scan.finalized {
+        // Match `replay_cmd.rs` step 6: `__cerulion/env.json`, if present, must
+        // be a JSON object.
+        if let Err(e) = crate::replay_cmd::validate_env_attachment(&reader, path) {
+            resim_precheck_refusal = Some(e.to_string());
         }
-    } else {
-        AnchorCheckReading::Unchecked
-    };
+    }
+
+    if scan.finalized && recorder_refusal.is_none() && resim_precheck_refusal.is_none() {
+        if let (Some(cfg), Some(rank_tables)) = (parsed_graph.as_ref(), rank_node_ids.as_deref()) {
+            if let Some(rank0_ids) = rank_tables.first() {
+                if matches!(trace, TraceReading::Present { .. }) {
+                    let record_health = match crate::replay_cmd::read_record_health(&reader, path) {
+                        Ok(h) => h,
+                        Err(e) => {
+                            resim_precheck_refusal = Some(e.to_string());
+                            crate::replay_engine::RecordHealthReport::Absent
+                        }
+                    };
+                    if resim_precheck_refusal.is_none() {
+                        let cov_ref = match &coverage {
+                            CoverageReading::Present(c) => Some(c),
+                            _ => None,
+                        };
+                        let precheck = crate::replay_engine::precheck_bag_for_resim(
+                            &reader,
+                            cfg,
+                            rank0_ids,
+                            recorder_info.as_ref(),
+                            &record_health,
+                            cov_ref,
+                        );
+                        if let Some((anchor_step, restored_nodes)) = precheck.anchor_verified {
+                            anchor_check = AnchorCheckReading::Verified {
+                                anchor_step,
+                                restored_nodes,
+                            };
+                        } else if let Some(why) = precheck.resume_refusal {
+                            anchor_check = AnchorCheckReading::Refused(why);
+                        }
+                        resim_precheck_refusal = precheck.refusal;
+                        verify_only_refusal = precheck.verify_only_refusal;
+                    }
+                }
+            }
+        }
+    }
     let (frame_validity, earlier_hash_remap_bytes) = read_frame_validity(&reader, &scan);
 
     Ok(evaluate_bag_info(BagInfoInputs {
@@ -677,6 +784,9 @@ pub fn bag_info_report(path: &Path, schemas_dir: Option<&Path>) -> CliResult<Bag
         anchor_check,
         unproven_final_step,
         earlier_hash_remap_bytes,
+        resim_precheck_refusal,
+        verify_only_refusal,
+        driver_stamp_absent,
     }))
 }
 
@@ -712,9 +822,15 @@ fn read_flashback_full(reader: &BagReader, finalized: bool) -> FlashbackFullRead
     }
 }
 
-fn read_graph_attachment(reader: &BagReader, finalized: bool) -> GraphAttachmentReading {
+fn read_graph_attachment(
+    reader: &BagReader,
+    finalized: bool,
+) -> (
+    GraphAttachmentReading,
+    Option<cerulion_core::graph::GraphConfig>,
+) {
     if !finalized {
-        return GraphAttachmentReading::IndexUnreadable;
+        return (GraphAttachmentReading::IndexUnreadable, None);
     }
     match reader.attachment(cerulion_bagd::GRAPH_YAML_ATTACHMENT) {
         Ok(Some(att)) => match std::str::from_utf8(&att.data) {
@@ -723,27 +839,30 @@ fn read_graph_attachment(reader: &BagReader, finalized: bool) -> GraphAttachment
                 cerulion_bagd::GRAPH_YAML_ATTACHMENT,
             ) {
                 Ok(config) => match cerulion_core::graph::validate_graph(&config) {
-                    Ok(()) => GraphAttachmentReading::Valid {
-                        ros2_entries: config.ros2_nodes().count(),
-                    },
-                    Err(e) => {
-                        GraphAttachmentReading::Invalid(format!("graph failed validation: {e}"))
+                    Ok(()) => {
+                        let ros2_entries = config.ros2_nodes().count();
+                        (GraphAttachmentReading::Valid { ros2_entries }, Some(config))
                     }
+                    Err(e) => (
+                        GraphAttachmentReading::Invalid(format!("graph failed validation: {e}")),
+                        None,
+                    ),
                 },
-                Err(e) => GraphAttachmentReading::Invalid(e.to_string()),
+                Err(e) => (GraphAttachmentReading::Invalid(e.to_string()), None),
             },
-            Err(e) => {
-                GraphAttachmentReading::Invalid(format!("graph.yaml is not valid UTF-8: {e}"))
-            }
+            Err(e) => (
+                GraphAttachmentReading::Invalid(format!("graph.yaml is not valid UTF-8: {e}")),
+                None,
+            ),
         },
-        Ok(None) => GraphAttachmentReading::Absent,
+        Ok(None) => (GraphAttachmentReading::Absent, None),
         Err(e) => {
             tracing::debug!(
                 attachment = cerulion_bagd::GRAPH_YAML_ATTACHMENT,
                 error = %e,
                 "bag info --json: could not read attachment index for graph.yaml"
             );
-            GraphAttachmentReading::IndexUnreadable
+            (GraphAttachmentReading::IndexUnreadable, None)
         }
     }
 }
@@ -752,14 +871,32 @@ fn read_recorder_contract(
     reader: &BagReader,
     bag_path: &Path,
     finalized: bool,
-) -> (Option<RecordedCoordination>, Option<String>, u32) {
+) -> (
+    Option<RecordedCoordination>,
+    Option<String>,
+    u32,
+    Option<crate::replay_engine::RecorderInfo>,
+    crate::replay_engine::RecordedDriverStamp,
+) {
     use cerulion_core::trace_ring::SUPPORTED_TRACE_FORMAT;
 
     if !finalized {
-        return (None, None, 1);
+        return (
+            None,
+            None,
+            1,
+            None,
+            crate::replay_engine::RecordedDriverStamp::Absent,
+        );
     }
     match crate::replay_cmd::read_recorder_info(reader, bag_path) {
-        Err(e) => (None, Some(e.to_string()), 1),
+        Err(e) => (
+            None,
+            Some(e.to_string()),
+            1,
+            None,
+            crate::replay_engine::RecordedDriverStamp::Absent,
+        ),
         Ok(rec) => {
             let trace_format = rec.info.as_ref().map_or(1, |i| i.trace_format);
             let cerulion_version = rec
@@ -788,7 +925,7 @@ fn read_recorder_contract(
                 cerulion_version,
             )
             .map(|e| e.to_string());
-            (coord, refusal, trace_format)
+            (coord, refusal, trace_format, rec.info, rec.driver_stamp)
         }
     }
 }
@@ -935,37 +1072,6 @@ fn read_trace_summary(
         executed_nodes.into_iter().collect(),
         unproven_final_step,
     )
-}
-
-fn check_resume_anchors(
-    reader: &BagReader,
-    first_recorded_step: u64,
-    executed_nodes: &[String],
-) -> AnchorCheckReading {
-    use cerulion_core::state_restore::{plan_restore, RestorePlan, RestoreRequest};
-
-    let anchors = match crate::replay_state::read_resume_anchors(reader) {
-        Ok(a) => a,
-        Err(refusal) => return AnchorCheckReading::Refused(refusal.to_string()),
-    };
-    let anchor_step = first_recorded_step.saturating_sub(1);
-    let run_id = match crate::replay_state::resolve_run_at(&anchors, anchor_step) {
-        Ok(r) => r.unwrap_or_default(),
-        Err(refusal) => return AnchorCheckReading::Refused(refusal.to_string()),
-    };
-    match plan_restore(&RestoreRequest {
-        run_id,
-        required_nodes: executed_nodes,
-        first_recorded_step,
-        facts: &anchors.facts,
-    }) {
-        Ok(RestorePlan::FromAnchor(anchor)) => AnchorCheckReading::Verified {
-            anchor_step: anchor.step,
-            restored_nodes: executed_nodes.len(),
-        },
-        Ok(RestorePlan::FromStart) => AnchorCheckReading::Unchecked,
-        Err(refusal) => AnchorCheckReading::Refused(refusal.to_string()),
-    }
 }
 
 /// Validate descriptor-bearing user frames against the same wire-header,
@@ -1188,8 +1294,12 @@ pub fn evaluate_bag_info(inputs: BagInfoInputs) -> BagInfoReport {
         anchor_check,
         unproven_final_step,
         earlier_hash_remap_bytes,
+        resim_precheck_refusal,
+        verify_only_refusal,
+        driver_stamp_absent,
     } = inputs;
 
+    let capture_coverage = matches!(&coverage, CoverageReading::Present(c) if c.window_capture);
     let kind = if !scan.finalized {
         BagKind::Unknown
     } else {
@@ -1197,6 +1307,7 @@ pub fn evaluate_bag_info(inputs: BagInfoInputs) -> BagInfoReport {
             FlashbackFullReading::Present(_) | FlashbackFullReading::Malformed(_) => {
                 BagKind::FlashbackCapture
             }
+            FlashbackFullReading::Absent if capture_coverage => BagKind::FlashbackCapture,
             FlashbackFullReading::Absent => BagKind::Recording,
             FlashbackFullReading::IndexUnreadable => BagKind::Unknown,
         }
@@ -1240,7 +1351,7 @@ pub fn evaluate_bag_info(inputs: BagInfoInputs) -> BagInfoReport {
         detail: scan.completeness.clone(),
     };
 
-    let trigger = build_trigger(&flashback, scan.finalized);
+    let trigger = build_trigger(&flashback, capture_coverage, scan.finalized);
     let evidence = build_evidence(
         &scan,
         capture_scope,
@@ -1257,6 +1368,7 @@ pub fn evaluate_bag_info(inputs: BagInfoInputs) -> BagInfoReport {
     );
     let (replayability, limiting_reason) = evaluate_replayability(
         &scan,
+        capture_scope,
         &frame_validity,
         &flashback,
         &coverage,
@@ -1269,11 +1381,15 @@ pub fn evaluate_bag_info(inputs: BagInfoInputs) -> BagInfoReport {
         &anchor_check,
         unproven_final_step,
         earlier_hash_remap_bytes,
+        resim_precheck_refusal.as_deref(),
     );
-    let next_step = choose_next_step(&bag_path, bag_path_utf8, &replayability);
+    let verify_blocked = verify_only_refusal.is_some()
+        || unproven_final_step.is_some_and(|t| t.previous_step.is_none());
+    let next_step = choose_next_step(&bag_path, bag_path_utf8, &replayability, verify_blocked);
     let mut unknowns = build_unknowns(
         &scan,
         capture_scope,
+        capture_coverage,
         &trigger,
         &flashback,
         &coverage,
@@ -1281,6 +1397,8 @@ pub fn evaluate_bag_info(inputs: BagInfoInputs) -> BagInfoReport {
         &state_rings,
         &replayability,
         unproven_final_step,
+        verify_only_refusal.as_deref(),
+        driver_stamp_absent,
     );
     if !bag_path_utf8 && next_step.action != NextStepAction::ReRecord {
         unknowns.push(
@@ -1306,7 +1424,11 @@ pub fn evaluate_bag_info(inputs: BagInfoInputs) -> BagInfoReport {
     }
 }
 
-fn build_trigger(flashback: &FlashbackFullReading, finalized: bool) -> TriggerReport {
+fn build_trigger(
+    flashback: &FlashbackFullReading,
+    capture_coverage: bool,
+    finalized: bool,
+) -> TriggerReport {
     if !finalized {
         return TriggerReport {
             status: TriggerStatus::Unknown,
@@ -1319,6 +1441,15 @@ fn build_trigger(flashback: &FlashbackFullReading, finalized: bool) -> TriggerRe
         };
     }
     match flashback {
+        FlashbackFullReading::Absent if capture_coverage => TriggerReport {
+            status: TriggerStatus::Unknown,
+            causes: Vec::new(),
+            causes_dropped: None,
+            causes_dropped_exact: None,
+            timestamp_ns: None,
+            timestamp_clock: TimestampClock::Unknown,
+            window: None,
+        },
         FlashbackFullReading::Absent => TriggerReport {
             status: TriggerStatus::NotApplicable,
             causes: Vec::new(),
@@ -1788,6 +1919,7 @@ fn build_evidence(
 #[allow(clippy::too_many_arguments)]
 fn evaluate_replayability(
     scan: &BagScan,
+    capture_scope: bag_cmd::CaptureMetadataScope,
     frame_validity: &FrameValiditySummary,
     flashback: &FlashbackFullReading,
     coverage: &CoverageReading,
@@ -1798,8 +1930,9 @@ fn evaluate_replayability(
     trace: &TraceReading,
     trace_manifests: &TraceManifestsReading,
     anchor_check: &AnchorCheckReading,
-    unproven_final_step: Option<UnprovenFinalStep>,
+    _unproven_final_step: Option<UnprovenFinalStep>,
     earlier_hash_remap_bytes: u64,
+    resim_precheck_refusal: Option<&str>,
 ) -> (ReplayabilityReport, Option<LimitingReason>) {
     if !scan.finalized {
         let report = ReplayabilityReport {
@@ -2106,6 +2239,32 @@ fn evaluate_replayability(
         }
     };
 
+    // Gate 3b: replay's own bag-only pre-execution validation gates
+    // (env.json, classify_topics, build_rank_plans, mixed_start, neutral
+    // resolve_covered_range, validate_recording_consistency, validate_stop_records).
+    if let Some(why) = resim_precheck_refusal {
+        let msg = format!(
+            "Pre-execution replay validation failed ({why}); `cerulion bag play --resim` refuses it."
+        );
+        return (
+            ReplayabilityReport {
+                play_recorded_messages,
+                rerun_from_start: ModeAssessment {
+                    status: CapabilityStatus::Unsupported,
+                    reason: msg.clone(),
+                },
+                resume_saved_window: ModeAssessment {
+                    status: CapabilityStatus::Unsupported,
+                    reason: msg.clone(),
+                },
+            },
+            Some(LimitingReason {
+                code: "replay_precheck_refused".to_string(),
+                message: msg,
+            }),
+        );
+    }
+
     // Gate 3: scheduler trace channel
     let (departure_records, rank_first_steps, rank_last_boundary_target_ns) = match trace {
         TraceReading::Invalid(err) => {
@@ -2373,33 +2532,23 @@ fn evaluate_replayability(
                 }
             }
 
-            // Single-worker capture whose ONLY boundary step is unproven (no work
-            // and no recorded successor): `--verify` refuses with
-            // CaptureNoProvenSteps.
-            if let Some(tail) = unproven_final_step {
-                if tail.previous_step.is_none() {
-                    let msg = format!(
-                        "Single-worker capture contains only unproven boundary-only step {} with no recorded work or successor; `cerulion bag play --resim --verify` refuses it (no proven steps).",
-                        tail.step
-                    );
-                    return (
-                        ReplayabilityReport {
-                            play_recorded_messages,
-                            rerun_from_start: ModeAssessment {
-                                status: CapabilityStatus::Unsupported,
-                                reason: msg.clone(),
-                            },
-                            resume_saved_window: ModeAssessment {
-                                status: CapabilityStatus::Unsupported,
-                                reason: msg.clone(),
-                            },
-                        },
-                        Some(LimitingReason {
-                            code: "capture_no_proven_steps".to_string(),
-                            message: msg,
-                        }),
-                    );
-                }
+            // When this file was produced by `bag slice` or `bag migrate`
+            // (`CaptureMetadataScope::SourceCapture`), `__cerulion/flashback.json`
+            // is copied verbatim from the source capture; replay does not gate
+            // on a copied `resimmable: false` verdict. Judge the current file
+            // using replay's own checks (`evaluate_without_flashback_verdict`).
+            if capture_scope == bag_cmd::CaptureMetadataScope::SourceCapture
+                && resimmable == Some(false)
+            {
+                return evaluate_without_flashback_verdict(
+                    play_recorded_messages,
+                    starts_at_step_0,
+                    min_first_step,
+                    is_free_run,
+                    worker_rank_count,
+                    state_coverage,
+                    anchor_check,
+                );
             }
 
             match resimmable {
@@ -2818,16 +2967,25 @@ fn choose_next_step(
     bag_path: &str,
     bag_path_utf8: bool,
     replayability: &ReplayabilityReport,
+    verify_blocked: bool,
 ) -> NextStep {
     let quoted = format_cli_path_arg(bag_path);
     if replayability.rerun_from_start.status == CapabilityStatus::Supported
         || replayability.resume_saved_window.status == CapabilityStatus::Supported
     {
-        NextStep {
-            action: NextStepAction::ResimVerify,
-            command: bag_path_utf8
-                .then(|| format!("cerulion bag play {quoted} --resim all --verify")),
-            summary: "Re-execute the recorded graph against your workspace builds and verify outputs against the bag.".to_string(),
+        if verify_blocked {
+            NextStep {
+                action: NextStepAction::Resim,
+                command: bag_path_utf8.then(|| format!("cerulion bag play {quoted} --resim all")),
+                summary: "Re-execute the recorded graph without `--verify` (verification is unavailable because the only recorded step is unproven).".to_string(),
+            }
+        } else {
+            NextStep {
+                action: NextStepAction::ResimVerify,
+                command: bag_path_utf8
+                    .then(|| format!("cerulion bag play {quoted} --resim all --verify")),
+                summary: "Re-execute the recorded graph against your workspace builds and verify outputs against the bag.".to_string(),
+            }
         }
     } else if replayability.play_recorded_messages.status == CapabilityStatus::Supported {
         NextStep {
@@ -2870,6 +3028,7 @@ fn shell_quote_arg(s: &str) -> String {
 fn build_unknowns(
     scan: &BagScan,
     capture_scope: bag_cmd::CaptureMetadataScope,
+    capture_coverage: bool,
     trigger: &TriggerReport,
     flashback: &FlashbackFullReading,
     coverage: &CoverageReading,
@@ -2877,6 +3036,8 @@ fn build_unknowns(
     state_rings: &StateRingsReading,
     replayability: &ReplayabilityReport,
     unproven_final_step: Option<UnprovenFinalStep>,
+    verify_only_refusal: Option<&str>,
+    driver_stamp_absent: bool,
 ) -> Vec<String> {
     let mut unknowns = Vec::new();
 
@@ -2902,13 +3063,38 @@ fn build_unknowns(
         );
     }
 
-    if let Some(tail) = unproven_final_step {
-        if let Some(prev) = tail.previous_step {
-            unknowns.push(format!(
+    if matches!(flashback, FlashbackFullReading::Absent) && capture_coverage {
+        unknowns.push(
+            "Window capture marker (`window_capture: true`) is set in `__cerulion/record_coverage.json`, but `__cerulion/flashback.json` is missing; capture trigger causes and recorded replay eligibility are unknown."
+                .to_string(),
+        );
+    }
+
+    if let Some(why) = verify_only_refusal {
+        unknowns.push(format!(
+            "`cerulion bag play --resim all --verify` refuses this bag ({why}); neutral `--resim all` without `--verify` is unaffected."
+        ));
+    } else if let Some(tail) = unproven_final_step {
+        match tail.previous_step {
+            Some(prev) => unknowns.push(format!(
                 "Final boundary-only step {} has no recorded work or successor; `cerulion bag play --resim --verify` excludes it and verifies through step {prev}.",
                 tail.step
-            ));
+            )),
+            None => unknowns.push(format!(
+                "Single-worker capture contains only unproven boundary-only step {} with no recorded work or successor; `cerulion bag play --resim all --verify` refuses it (no proven steps), while neutral `--resim all` is unaffected.",
+                tail.step
+            )),
         }
+    }
+
+    if driver_stamp_absent
+        && (replayability.rerun_from_start.status == CapabilityStatus::Supported
+            || replayability.resume_saved_window.status == CapabilityStatus::Supported)
+    {
+        unknowns.push(
+            "This recording does not carry a `node_external` driver stamp in `__cerulion/recorder.json`; external (driver) node classification depends on the workspace build being replayed."
+                .to_string(),
+        );
     }
 
     if replayability.rerun_from_start.status == CapabilityStatus::Supported
@@ -3054,6 +3240,9 @@ mod tests {
             anchor_check: AnchorCheckReading::Unchecked,
             unproven_final_step: None,
             earlier_hash_remap_bytes: 0,
+            resim_precheck_refusal: None,
+            verify_only_refusal: None,
+            driver_stamp_absent: false,
         }
     }
 
@@ -4249,7 +4438,7 @@ mod tests {
 
         let schema_hash = 0x1111_2222_3333_4444;
         let topics = vec![TopicSchema {
-            topic: "/imu".to_string(),
+            topic: "/test_graph/n1/imu".to_string(),
             schema_name: "sensor_msgs/msg/Imu".to_string(),
             schema_hash,
             wire_fixed_size: 8,
@@ -4261,7 +4450,7 @@ mod tests {
         hdr.total_size = buf.len() as u32;
         hdr.write_to_buf(&mut buf);
         writer
-            .write_message("/imu", 1, 10_000_000, 10_000_000, &[&buf])
+            .write_message("/test_graph/n1/imu", 1, 10_000_000, 10_000_000, &[&buf])
             .expect("write msg");
         for (i, rec) in trace_records.iter().enumerate() {
             writer
@@ -4301,7 +4490,7 @@ mod tests {
     }
 
     fn minimal_valid_graph_yaml() -> &'static str {
-        "name: test_graph\nnodes:\n  - id: n1\n    type: sensor\n"
+        "prefix: test_graph\nnodes:\n  - id: n1\n    type: sensor\n    outputs:\n      - name: imu\n        schema: sensor_msgs/Imu\n"
     }
 
     fn boundary_rec(step: u64, fire_time_ns: u64) -> cerulion_core::trace_ring::TraceRingRecord {
@@ -4775,10 +4964,656 @@ mod tests {
         let report = bag_info_report(&path, None).expect("report");
         assert_eq!(
             report.replayability.rerun_from_start.status,
-            CapabilityStatus::Unsupported,
-            "capture with only an unproven boundary-only step must not advertise --verify: {:?}",
+            CapabilityStatus::Supported,
+            "neutral --resim all supports single-worker capture with unproven boundary-only step: {:?}",
             report.replayability.rerun_from_start
         );
-        assert_ne!(report.next_step.action, NextStepAction::ResimVerify);
+        assert_eq!(report.next_step.action, NextStepAction::Resim);
+        let cmd = report
+            .next_step
+            .command
+            .as_deref()
+            .expect("neutral resim command");
+        assert!(cmd.contains("--resim all") && !cmd.contains("--verify"));
+    }
+
+    fn r3_valid_graph_yaml() -> &'static str {
+        "prefix: test_graph\nnodes:\n  - id: n1\n    type: sensor\n    outputs:\n      - name: imu\n        schema: sensor_msgs/Imu\n"
+    }
+
+    fn write_r3_bag(
+        path: &Path,
+        topic: &str,
+        graph_yaml: &str,
+        trace_records: &[cerulion_core::trace_ring::TraceRingRecord],
+        state_records: &[Vec<u8>],
+        extra_attachments: &[(&str, &str, &[u8])],
+    ) {
+        use cerulion_bag::{BagWriter, BagWriterConfig, TopicSchema};
+        use cerulion_core::wire::WireHeader;
+
+        let schema_hash = 0x1234_5678_9abc_def0u64;
+        let topics = vec![TopicSchema {
+            topic: topic.to_string(),
+            schema_name: "sensor_msgs/Imu".to_string(),
+            schema_hash,
+            wire_fixed_size: 8,
+        }];
+        let mut writer =
+            BagWriter::create(path, BagWriterConfig::default(), &topics).expect("create r3 bag");
+        let mut buf = vec![0u8; WireHeader::SIZE + 8];
+        let mut hdr = WireHeader::new(schema_hash, 1, 10_000_000);
+        hdr.total_size = buf.len() as u32;
+        hdr.write_to_buf(&mut buf);
+        writer
+            .write_message(topic, 1, 10_000_000, 10_000_000, &[&buf])
+            .expect("write msg");
+        for (i, rec) in trace_records.iter().enumerate() {
+            writer
+                .write_scheduler_trace(i as u32, rec.fire_time_ns, rec.fire_time_ns, rec)
+                .expect("write trace");
+        }
+        for (i, raw) in state_records.iter().enumerate() {
+            writer
+                .write_message(
+                    cerulion_bag::STATE_TOPIC,
+                    i as u32,
+                    10_000_000,
+                    10_000_000,
+                    &[raw.as_slice()],
+                )
+                .expect("write state record");
+        }
+        writer
+            .write_attachment(
+                cerulion_bagd::GRAPH_YAML_ATTACHMENT,
+                "application/yaml",
+                10_000_000,
+                10_000_000,
+                graph_yaml.as_bytes(),
+            )
+            .expect("write graph");
+        let mut has_manifest = false;
+        for (name, mime, data) in extra_attachments {
+            if *name == "__cerulion/trace_manifest_rank0.json" {
+                has_manifest = true;
+            }
+            writer
+                .write_attachment(name, mime, 10_000_000, 10_000_000, data)
+                .expect("write extra attachment");
+        }
+        if !has_manifest {
+            writer
+                .write_attachment(
+                    "__cerulion/trace_manifest_rank0.json",
+                    "application/json",
+                    10_000_000,
+                    10_000_000,
+                    br#"{"rank":0,"node_ids":["n1"]}"#,
+                )
+                .expect("write manifest");
+        }
+        writer.finalize().expect("finalize r3 bag");
+    }
+
+    fn fire_rec(
+        step: u64,
+        fire_time_ns: u64,
+        node_idx: u32,
+    ) -> cerulion_core::trace_ring::TraceRingRecord {
+        cerulion_core::trace_ring::TraceRingRecord {
+            step,
+            fire_time_ns,
+            duration_ns: 0,
+            node_idx,
+            global_level: 0,
+            record_type: cerulion_core::trace_ring::RECORD_TYPE_FIRE,
+            reserved: 0,
+        }
+    }
+
+    fn stop_rec(
+        step: u64,
+        fire_time_ns: u64,
+        node_idx: u32,
+    ) -> cerulion_core::trace_ring::TraceRingRecord {
+        cerulion_core::trace_ring::TraceRingRecord {
+            step,
+            fire_time_ns,
+            duration_ns: 0,
+            node_idx,
+            global_level: 1,
+            record_type: cerulion_core::trace_ring::RECORD_TYPE_NODE_STOP,
+            reserved: 0,
+        }
+    }
+
+    fn minimal_anchor_record(run_id: u64, step: u64, node_idx: u32) -> Vec<u8> {
+        use cerulion_core::state_ring::{
+            encode_record, StateRecordHeader, RECORD_KIND_FINAL_V2, STATE_RECORD_FORMAT_VERSION,
+        };
+        let payload = [0u8; 4];
+        encode_record(
+            &StateRecordHeader {
+                run_id,
+                step,
+                node_idx,
+                part: 0,
+                kind: RECORD_KIND_FINAL_V2,
+                len: payload.len() as u32,
+                rank: 0,
+                format_version: STATE_RECORD_FORMAT_VERSION,
+            },
+            &payload,
+        )
+        .to_vec()
+    }
+
+    #[test]
+    fn r3_f01_zstd_corrupt_chunk_reports_unfinalized_json_instead_of_error() {
+        let dir = tempfile::tempdir().expect("tempdir");
+        let src = dir.path().join("src.mcap");
+        let zstd_path = dir.path().join("zstd.mcap");
+        let trace = vec![boundary_rec(0, 10_000_000)];
+        write_r3_bag(
+            &src,
+            "/test_graph/n1/imu",
+            r3_valid_graph_yaml(),
+            &trace,
+            &[],
+            &[],
+        );
+
+        crate::bag_slice::bag_slice(
+            &src,
+            &zstd_path,
+            &crate::bag_slice::SliceOptions {
+                t0: None,
+                t1: None,
+                topics: Vec::new(),
+                compression: Some(cerulion_bag::ChunkCompression::Zstd { level: 3 }),
+            },
+        )
+        .expect("slice with zstd");
+
+        // Flip bytes inside the first chunk's compressed stream (opcode 6 = Chunk).
+        let mut bytes = std::fs::read(&zstd_path).expect("read zstd bag");
+        let mut pos = 8usize;
+        let mut flipped = false;
+        while pos + 9 <= bytes.len() {
+            let op = bytes[pos];
+            let len = u64::from_le_bytes(bytes[pos + 1..pos + 9].try_into().unwrap()) as usize;
+            let body_start = pos + 9;
+            let body_end = body_start + len;
+            if op == 6 && body_end <= bytes.len() && len > 64 {
+                for b in &mut bytes[body_end - 32..body_end - 8] {
+                    *b ^= 0xFF;
+                }
+                flipped = true;
+                break;
+            }
+            pos = body_end;
+        }
+        assert!(flipped, "must locate a zstd chunk to corrupt");
+        std::fs::write(&zstd_path, &bytes).expect("write corrupt zstd bag");
+
+        let report = bag_info_report(&zstd_path, None)
+            .expect("corrupt zstd chunk must return JSON report, not Err");
+        assert_ne!(
+            report.completeness.status,
+            CompletenessStatus::Finalized,
+            "corrupt zstd chunk must not be reported finalized"
+        );
+        assert!(report.summary.total_frames.is_none());
+        assert_eq!(
+            report.replayability.play_recorded_messages.status,
+            CapabilityStatus::Unsupported
+        );
+        assert_eq!(
+            report.replayability.rerun_from_start.status,
+            CapabilityStatus::Unsupported
+        );
+        assert_eq!(report.next_step.action, NextStepAction::ReRecord);
+    }
+
+    #[test]
+    fn r3_f02_fire_without_step_boundary_blocks_rerun() {
+        let dir = tempfile::tempdir().expect("tempdir");
+        let path = dir.path().join("fire_no_boundary.mcap");
+        let trace = vec![
+            boundary_rec(0, 10_000_000),
+            fire_rec(0, 10_000_000, 0),
+            fire_rec(1, 20_000_000, 0),
+        ];
+        write_r3_bag(
+            &path,
+            "/test_graph/n1/imu",
+            r3_valid_graph_yaml(),
+            &trace,
+            &[],
+            &[],
+        );
+
+        let report = bag_info_report(&path, None).expect("report");
+        assert_eq!(
+            report.replayability.rerun_from_start.status,
+            CapabilityStatus::Unsupported,
+            "FIRE at step 1 without STEP_BOUNDARY must block rerun: {:?}",
+            report.replayability.rerun_from_start
+        );
+    }
+
+    #[test]
+    fn r3_f03_lossy_reexecuted_topic_blocks_resume_in_both_flashback_and_plain_branches() {
+        let dir = tempfile::tempdir().expect("tempdir");
+        let trace = vec![boundary_rec(2, 20_000_000), fire_rec(2, 20_000_000, 0)];
+        let state_recs = vec![minimal_anchor_record(1, 1, 0)];
+        let state_cov = serde_json::json!({
+            "version": 1,
+            "attached_mid_run": false,
+            "rings_declared": 1,
+            "ring_ranks": {"r0": 0},
+            "ranks_discovered": [0],
+            "ranks_missing": [],
+            "rings_unavailable": {},
+            "state_record_format_version": cerulion_core::state_ring::STATE_RECORD_FORMAT_VERSION,
+            "records": 1,
+            "head_records_discarded": 0,
+            "malformed_records": 0,
+            "foreign_run_records": 0,
+            "nodes": {
+                "n1": {
+                    "ring": "r0",
+                    "node_idx": 0,
+                    "anchors_complete": 1,
+                    "anchors_torn": 0,
+                    "anchors_skipped": 0,
+                    "anchors_skipped_after_complete": 0,
+                    "skip_causes": {},
+                    "last_complete_step": 1,
+                    "bytes": 64
+                }
+            },
+            "unattributed_indices": {}
+        });
+        let state_cov_bytes = serde_json::to_vec(&state_cov).unwrap();
+        let rec_cov = br#"{
+            "version": 1,
+            "tapped": {
+                "/test_graph/n1/imu": {
+                    "source": "declared",
+                    "attached_late": false,
+                    "prefix_lost": 3
+                }
+            },
+            "untapped": {},
+            "enumerated": true,
+            "window_capture": true
+        }"#;
+        let flashback = br#"{
+            "seq": 1,
+            "ended_ns": 20000000,
+            "causes": [{"kind": "manual"}],
+            "anchor": {
+                "embedded": true,
+                "step": 1,
+                "resimmable": true,
+                "resim_covered_through_ns": 20000000
+            }
+        }"#;
+
+        // Case A: Flashback branch (flashback.json present).
+        let fb_path = dir.path().join("lossy_fb.mcap");
+        write_r3_bag(
+            &fb_path,
+            "/test_graph/n1/imu",
+            r3_valid_graph_yaml(),
+            &trace,
+            &state_recs,
+            &[
+                (
+                    cerulion_bagd::STATE_COVERAGE_ATTACHMENT,
+                    "application/json",
+                    &state_cov_bytes,
+                ),
+                (
+                    cerulion_bagd::RECORD_COVERAGE_ATTACHMENT,
+                    "application/json",
+                    rec_cov,
+                ),
+                (
+                    cerulion_bagd::FLASHBACK_ATTACHMENT,
+                    "application/json",
+                    flashback,
+                ),
+            ],
+        );
+        let fb_report = bag_info_report(&fb_path, None).expect("fb report");
+        assert_eq!(
+            fb_report.replayability.resume_saved_window.status,
+            CapabilityStatus::Unsupported,
+            "lossy re-executed topic must block Flashback resume: {:?}",
+            fb_report.replayability.resume_saved_window
+        );
+
+        // Case B: Non-Flashback verified-anchor branch (flashback.json absent).
+        let plain_path = dir.path().join("lossy_plain.mcap");
+        write_r3_bag(
+            &plain_path,
+            "/test_graph/n1/imu",
+            r3_valid_graph_yaml(),
+            &trace,
+            &state_recs,
+            &[
+                (
+                    cerulion_bagd::STATE_COVERAGE_ATTACHMENT,
+                    "application/json",
+                    &state_cov_bytes,
+                ),
+                (
+                    cerulion_bagd::RECORD_COVERAGE_ATTACHMENT,
+                    "application/json",
+                    rec_cov,
+                ),
+            ],
+        );
+        let plain_report = bag_info_report(&plain_path, None).expect("plain report");
+        assert_eq!(
+            plain_report.replayability.resume_saved_window.status,
+            CapabilityStatus::Unsupported,
+            "lossy re-executed topic must block non-Flashback resume: {:?}",
+            plain_report.replayability.resume_saved_window
+        );
+    }
+
+    #[test]
+    fn r3_f04_window_capture_without_flashback_manifest_reports_capture_and_unknown_trigger() {
+        let dir = tempfile::tempdir().expect("tempdir");
+        let path = dir.path().join("window_no_fb.mcap");
+        let trace = vec![boundary_rec(0, 10_000_000)];
+        let rec_cov =
+            br#"{"version":1,"tapped":{},"untapped":{},"enumerated":true,"window_capture":true}"#;
+        write_r3_bag(
+            &path,
+            "/test_graph/n1/imu",
+            r3_valid_graph_yaml(),
+            &trace,
+            &[],
+            &[(
+                cerulion_bagd::RECORD_COVERAGE_ATTACHMENT,
+                "application/json",
+                rec_cov,
+            )],
+        );
+
+        let report = bag_info_report(&path, None).expect("report");
+        assert_eq!(
+            report.kind,
+            BagKind::FlashbackCapture,
+            "window_capture: true without flashback.json must report flashback_capture"
+        );
+        assert_eq!(
+            report.trigger.status,
+            TriggerStatus::Unknown,
+            "window_capture: true without flashback.json must report trigger unknown"
+        );
+    }
+
+    #[test]
+    fn r3_f05_migrated_bag_ignores_copied_source_capture_resimmable_false() {
+        let dir = tempfile::tempdir().expect("tempdir");
+        let src = dir.path().join("legacy_cap.mcap");
+        let migrated = dir.path().join("migrated_cap.mcap");
+        let legacy_graph = "prefix: test_graph\npolicy: {}\nnodes:\n  - id: n1\n    type: sensor\n    outputs:\n      - name: imu\n        schema: sensor_msgs/Imu\n";
+        let trace = vec![boundary_rec(0, 10_000_000), fire_rec(0, 10_000_000, 0)];
+        let flashback = br#"{
+            "seq": 1,
+            "ended_ns": 10000000,
+            "causes": [{"kind": "manual"}],
+            "anchor": {
+                "embedded": false,
+                "resimmable": false,
+                "resimmable_reason": "source capture had legacy graph"
+            }
+        }"#;
+        write_r3_bag(
+            &src,
+            "/test_graph/n1/imu",
+            legacy_graph,
+            &trace,
+            &[],
+            &[(
+                cerulion_bagd::FLASHBACK_ATTACHMENT,
+                "application/json",
+                flashback,
+            )],
+        );
+
+        crate::bag_migrate::bag_migrate(
+            &src,
+            &crate::bag_migrate::MigrateOptions {
+                out: Some(migrated.clone()),
+                dry_run: false,
+                assume_yes: true,
+                schemas_dir: None,
+            },
+            crate::bag_migrate::MigrationStamp::at_epoch_ns(10_000_000),
+            false,
+            &mut |_| Ok(true),
+        )
+        .expect("migrate bag");
+
+        let report = bag_info_report(&migrated, None).expect("report migrated");
+        assert_eq!(
+            report.replayability.rerun_from_start.status,
+            CapabilityStatus::Supported,
+            "migrated bag must not be blocked by copied source-capture resimmable: false: {:?}",
+            report.replayability.rerun_from_start
+        );
+    }
+
+    #[test]
+    fn r3_f06_invalid_recorder_driver_stamp_blocks_replay() {
+        let dir = tempfile::tempdir().expect("tempdir");
+        let trace = vec![boundary_rec(0, 10_000_000), fire_rec(0, 10_000_000, 0)];
+        for (name, rec_json) in [
+            (
+                "bad_type.mcap",
+                br#"{"trace_format":13,"node_external":{"n1":"no"}}"#.as_slice(),
+            ),
+            (
+                "unknown_node.mcap",
+                br#"{"trace_format":13,"node_external":{"n1":false,"ghost":true}}"#.as_slice(),
+            ),
+        ] {
+            let path = dir.path().join(name);
+            write_r3_bag(
+                &path,
+                "/test_graph/n1/imu",
+                r3_valid_graph_yaml(),
+                &trace,
+                &[],
+                &[(
+                    cerulion_bagd::RECORDER_JSON_ATTACHMENT,
+                    "application/json",
+                    rec_json,
+                )],
+            );
+            let report = bag_info_report(&path, None).expect("report");
+            assert_eq!(
+                report.replayability.rerun_from_start.status,
+                CapabilityStatus::Unsupported,
+                "{name}: invalid driver_stamp must block rerun: {:?}",
+                report.replayability.rerun_from_start
+            );
+        }
+    }
+
+    #[test]
+    fn r3_f07_unproven_single_worker_final_step_keeps_neutral_resim_supported() {
+        let dir = tempfile::tempdir().expect("tempdir");
+        let path = dir.path().join("single_unproven_neutral.mcap");
+        let trace = vec![boundary_rec(0, 10_000_000)];
+        let flashback = br#"{
+            "seq": 1,
+            "ended_ns": 10000000,
+            "causes": [{"kind": "manual"}],
+            "anchor": {
+                "embedded": false,
+                "resimmable": true,
+                "resim_covered_through_ns": 10000000
+            },
+            "handoff": {
+                "trace_end_cut_steps": 0
+            }
+        }"#;
+        write_r3_bag(
+            &path,
+            "/test_graph/n1/imu",
+            r3_valid_graph_yaml(),
+            &trace,
+            &[],
+            &[(
+                cerulion_bagd::FLASHBACK_ATTACHMENT,
+                "application/json",
+                flashback,
+            )],
+        );
+
+        let report = bag_info_report(&path, None).expect("report");
+        assert_eq!(
+            report.replayability.rerun_from_start.status,
+            CapabilityStatus::Supported,
+            "neutral --resim all supports single-worker unproven final step: {:?}",
+            report.replayability.rerun_from_start
+        );
+        assert_ne!(
+            report.next_step.action,
+            NextStepAction::ResimVerify,
+            "must not recommend --verify when only step is unproven"
+        );
+        let cmd = report
+            .next_step
+            .command
+            .as_deref()
+            .expect("neutral resim command");
+        assert!(
+            cmd.contains("--resim all"),
+            "expected neutral --resim all command, got: {cmd}"
+        );
+        assert!(
+            !cmd.contains("--verify"),
+            "command must not include --verify, got: {cmd}"
+        );
+    }
+
+    #[test]
+    fn r3_audit_malformed_env_json_blocks_replay() {
+        let dir = tempfile::tempdir().expect("tempdir");
+        let path = dir.path().join("bad_env.mcap");
+        let trace = vec![boundary_rec(0, 10_000_000), fire_rec(0, 10_000_000, 0)];
+        write_r3_bag(
+            &path,
+            "/test_graph/n1/imu",
+            r3_valid_graph_yaml(),
+            &trace,
+            &[],
+            &[(
+                cerulion_bagd::ENV_JSON_ATTACHMENT,
+                "application/json",
+                b"[1,2,3]",
+            )],
+        );
+        let report = bag_info_report(&path, None).expect("report");
+        assert_eq!(
+            report.replayability.rerun_from_start.status,
+            CapabilityStatus::Unsupported,
+            "non-object env.json must block replay: {:?}",
+            report.replayability.rerun_from_start
+        );
+    }
+
+    #[test]
+    fn r3_audit_unmodelled_topic_blocks_replay() {
+        let dir = tempfile::tempdir().expect("tempdir");
+        let path = dir.path().join("unmodelled_topic.mcap");
+        let trace = vec![boundary_rec(0, 10_000_000), fire_rec(0, 10_000_000, 0)];
+        write_r3_bag(
+            &path,
+            "/unmodelled/foreign",
+            r3_valid_graph_yaml(),
+            &trace,
+            &[],
+            &[],
+        );
+        let report = bag_info_report(&path, None).expect("report");
+        assert_eq!(
+            report.replayability.rerun_from_start.status,
+            CapabilityStatus::Unsupported,
+            "unmodelled topic not marked discovered must block replay: {:?}",
+            report.replayability.rerun_from_start
+        );
+    }
+
+    #[test]
+    fn r3_audit_graph_node_missing_from_rank_manifest_blocks_replay() {
+        let dir = tempfile::tempdir().expect("tempdir");
+        let path = dir.path().join("missing_node_manifest.mcap");
+        let two_node_graph = "prefix: test_graph\nnodes:\n  - id: n1\n    type: sensor\n    outputs:\n      - name: imu\n        schema: sensor_msgs/Imu\n  - id: n2\n    type: sink\n";
+        let trace = vec![boundary_rec(0, 10_000_000), fire_rec(0, 10_000_000, 0)];
+        let recorder = serde_json::json!({
+            "trace_format": cerulion_core::trace_ring::SUPPORTED_TRACE_FORMAT,
+            "coordination": "free_run",
+        });
+        let rec_bytes = serde_json::to_vec(&recorder).expect("recorder json");
+        write_r3_bag(
+            &path,
+            "/test_graph/n1/imu",
+            two_node_graph,
+            &trace,
+            &[],
+            &[(
+                cerulion_bagd::RECORDER_JSON_ATTACHMENT,
+                "application/json",
+                &rec_bytes,
+            )],
+        );
+        let report = bag_info_report(&path, None).expect("report");
+        assert_eq!(
+            report.replayability.rerun_from_start.status,
+            CapabilityStatus::Unsupported,
+            "free-run graph node missing from trace manifest must block replay: {:?}",
+            report.replayability.rerun_from_start
+        );
+    }
+
+    #[test]
+    fn r3_audit_unexpected_stop_record_on_old_trace_format_blocks_replay() {
+        let dir = tempfile::tempdir().expect("tempdir");
+        let path = dir.path().join("old_format_stop.mcap");
+        let trace = vec![
+            boundary_rec(0, 10_000_000),
+            fire_rec(0, 10_000_000, 0),
+            stop_rec(0, 10_000_000, 0),
+        ];
+        write_r3_bag(
+            &path,
+            "/test_graph/n1/imu",
+            r3_valid_graph_yaml(),
+            &trace,
+            &[],
+            &[(
+                cerulion_bagd::RECORDER_JSON_ATTACHMENT,
+                "application/json",
+                br#"{"trace_format":11}"#,
+            )],
+        );
+        let report = bag_info_report(&path, None).expect("report");
+        assert_eq!(
+            report.replayability.rerun_from_start.status,
+            CapabilityStatus::Unsupported,
+            "NODE_STOP record on trace_format < 12 must block replay: {:?}",
+            report.replayability.rerun_from_start
+        );
     }
 }

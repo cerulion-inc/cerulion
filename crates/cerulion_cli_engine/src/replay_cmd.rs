@@ -2093,30 +2093,7 @@ pub fn run_replay(bag: &Path, opts: ReplayOptions) -> Result<ReplayOutcome, Repl
     //    `node_ids` table (already bounds-checked by the gate loop above) is
     //    threaded into the engine below so the trace-divergence check can
     //    resolve each recorded FIRE record's `node_idx` → node id.
-    let env_json: Option<Vec<u8>> = if let Some(env_att) = reader
-        .attachment(ENV_ATTACHMENT)
-        .map_err(|source| ReplayError::BagOpen {
-            path: bag.to_path_buf(),
-            source,
-        })? {
-        match serde_json::from_slice::<serde_json::Value>(&env_att.data) {
-            Ok(serde_json::Value::Object(_)) => Some(env_att.data),
-            Ok(_) => {
-                return Err(ReplayError::BagInvalidAttachment {
-                    name: ENV_ATTACHMENT.to_string(),
-                    reason: "expected a JSON object at the top level".to_string(),
-                })
-            }
-            Err(e) => {
-                return Err(ReplayError::BagInvalidAttachment {
-                    name: ENV_ATTACHMENT.to_string(),
-                    reason: format!("did not parse as JSON: {e}"),
-                })
-            }
-        }
-    } else {
-        None
-    };
+    let env_json = validate_env_attachment(&reader, bag)?;
 
     // 6b. The driver stamp (`node_external`, read at 2b): refused when
     //     unreadable, and checked against the embedded graph (its ros2
@@ -2748,7 +2725,38 @@ fn advisory_u64(
 ///
 /// Only a bag READ error (corrupt summary) is a real `Err` (exit 2), same as
 /// every other attachment fetch.
-fn read_record_health(reader: &BagReader, bag: &Path) -> Result<RecordHealthReport, ReplayError> {
+pub(crate) fn validate_env_attachment(
+    reader: &BagReader,
+    bag: &Path,
+) -> Result<Option<Vec<u8>>, ReplayError> {
+    if let Some(env_att) =
+        reader
+            .attachment(ENV_ATTACHMENT)
+            .map_err(|source| ReplayError::BagOpen {
+                path: bag.to_path_buf(),
+                source,
+            })?
+    {
+        match serde_json::from_slice::<serde_json::Value>(&env_att.data) {
+            Ok(serde_json::Value::Object(_)) => Ok(Some(env_att.data)),
+            Ok(_) => Err(ReplayError::BagInvalidAttachment {
+                name: ENV_ATTACHMENT.to_string(),
+                reason: "expected a JSON object at the top level".to_string(),
+            }),
+            Err(e) => Err(ReplayError::BagInvalidAttachment {
+                name: ENV_ATTACHMENT.to_string(),
+                reason: format!("did not parse as JSON: {e}"),
+            }),
+        }
+    } else {
+        Ok(None)
+    }
+}
+
+pub(crate) fn read_record_health(
+    reader: &BagReader,
+    bag: &Path,
+) -> Result<RecordHealthReport, ReplayError> {
     let att = match reader
         .attachment(RECORD_HEALTH_ATTACHMENT)
         .map_err(|source| ReplayError::BagOpen {

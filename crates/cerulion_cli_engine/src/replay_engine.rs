@@ -7561,6 +7561,222 @@ fn capture_anchor_target_ns(reader: &cerulion_bag::BagReader) -> Option<u64> {
 /// legitimately out-step rank 0 — so [`resolve_covered_range`] DERIVES the
 /// range there (marked [`CoveredRangeReport::derived`]); this reader stays the
 /// declared-manifest half only.
+/// Result of running replay's bag-only pre-execution gates (everything
+/// `replay_engine::run` checks before loading workspace node cdylibs or
+/// stepping). Used by `bag_info_json` so its replayability report cannot
+/// disagree with `bag play --resim all` or `--resim all --verify`.
+#[derive(Debug, Default)]
+pub(crate) struct BagResimPrecheck {
+    /// When the bag starts mid-run (`first.step > 0`) and `resolve_resume`
+    /// succeeded, `(anchor_step, restored_node_count)`.
+    pub(crate) anchor_verified: Option<(u64, usize)>,
+    /// Refusal from `resolve_resume` specifically (mid-run checkpoint,
+    /// lossy re-executed topic, stopped-node fire, etc.).
+    pub(crate) resume_refusal: Option<String>,
+    /// Refusal from any post-resume pre-execution gate (`classify_topics`,
+    /// `validate_step_boundaries`, `build_rank_plans`, `mixed_start`,
+    /// neutral `resolve_covered_range`, `validate_recording_consistency`,
+    /// `validate_stop_records`, or `RecordedMessages::from_reader`).
+    pub(crate) refusal: Option<String>,
+    /// Refusal that applies ONLY to `--resim all --verify` (such as
+    /// `CaptureNoProvenSteps` on a single-worker capture whose only
+    /// boundary-only step has no recorded work or successor), while neutral
+    /// `--resim all` succeeds.
+    pub(crate) verify_only_refusal: Option<String>,
+}
+
+/// Run replay's bag-only pre-execution validation gates without loading
+/// workspace node binaries or constructing a runtime.
+pub(crate) fn precheck_bag_for_resim(
+    reader: &Arc<BagReader>,
+    config: &GraphConfig,
+    node_ids: &[String],
+    recorder: Option<&RecorderInfo>,
+    record_health: &RecordHealthReport,
+    coverage: Option<&RecordCoverage>,
+) -> BagResimPrecheck {
+    let mut out = BagResimPrecheck::default();
+    let recorded_messages = match RecordedMessages::from_reader(Arc::clone(reader)) {
+        Ok(m) => m,
+        Err(e) => {
+            out.refusal = Some(e.to_string());
+            return out;
+        }
+    };
+    let trace = RecordedTrace::new(Arc::clone(reader));
+    let coordination = recorder
+        .and_then(|r| r.coordination)
+        .unwrap_or(CoordinationMode::Lockstep);
+    let every_stop_flagged = recorder_states_anchor_stops_at(recorder);
+    let stops_recorded = recorder_records_node_stops_at(recorder);
+    let kind_width = kind_field_width(recorder);
+    let window_heads_named = recorder_names_window_heads_at(recorder);
+
+    let drivers: BTreeSet<String> = recorder
+        .and_then(|r| r.driver_stamp.as_ref())
+        .map(DriverStamp::drivers)
+        .unwrap_or_default();
+
+    let skipped_prefix = match resolve_resume(
+        config,
+        &trace,
+        node_ids,
+        &recorded_messages,
+        coverage,
+        record_health,
+        None,
+        coordination,
+        every_stop_flagged,
+        kind_width,
+        &drivers,
+    ) {
+        Ok(Some(plan)) => {
+            out.anchor_verified = Some((plan.anchor.step, plan.blobs.len()));
+            plan.skipped_prefix
+        }
+        Ok(None) => BTreeMap::new(),
+        Err(e) => {
+            out.resume_refusal = Some(e.to_string());
+            return out;
+        }
+    };
+
+    let classes = match classify_topics(config, &recorded_messages, coverage, &drivers) {
+        Ok(c) => c,
+        Err(e) => {
+            out.refusal = Some(e.to_string());
+            return out;
+        }
+    };
+
+    let arc_node_ids: Vec<Arc<str>> = node_ids.iter().map(|s| Arc::from(s.as_str())).collect();
+    let rank_tables = match load_rank_tables(&trace, arc_node_ids) {
+        Ok(t) => t,
+        Err(e) => {
+            out.refusal = Some(e.to_string());
+            return out;
+        }
+    };
+    let rank_count = rank_tables.len();
+
+    let BoundaryWalk {
+        summaries: boundary_summaries,
+        boundary_only_final_step,
+        ..
+    } = match validate_step_boundaries(
+        &trace,
+        rank_count,
+        coordination,
+        recorder
+            .map(|r| r.trace_format)
+            .filter(|_| window_heads_named),
+    ) {
+        Ok(w) => w,
+        Err(e) => {
+            out.refusal = Some(e.to_string());
+            return out;
+        }
+    };
+
+    let plans = match build_rank_plans(coordination, config, &rank_tables, &boundary_summaries) {
+        Ok(p) => p,
+        Err(e) => {
+            out.refusal = Some(e.to_string());
+            return out;
+        }
+    };
+    let rank_first_steps: BTreeMap<u32, u64> =
+        plans.iter().map(|p| (p.rank(), p.first_step())).collect();
+    if coordination == CoordinationMode::FreeRun && plans.len() > 1 {
+        if let Some(start) = cerulion_core::flashback::resim::mixed_start(&rank_first_steps) {
+            if coverage.is_some_and(|c| c.window_capture)
+                || crate::replay_state::is_flashback_capture(&recorded_messages.reader)
+            {
+                out.refusal = Some(start.sentence());
+                return out;
+            }
+        }
+    }
+
+    let derived_tail_topics: BTreeSet<String> =
+        if rank_count > 1 && coordination == CoordinationMode::Lockstep {
+            produced_topic_ranks(config, &rank_tables)
+                .into_iter()
+                .filter_map(|(topic, rank)| match rank {
+                    ProducingRank::Rank(rank) if rank != 0 => Some(topic),
+                    _ => None,
+                })
+                .collect()
+        } else {
+            BTreeSet::new()
+        };
+    let producing_rank = match coordination {
+        CoordinationMode::Lockstep => BTreeMap::new(),
+        CoordinationMode::FreeRun => produced_topic_ranks(config, &rank_tables),
+    };
+
+    let neutral_covered = match resolve_covered_range(
+        &recorded_messages,
+        &trace,
+        &classes.produced,
+        coordination,
+        CoverageRanks {
+            count: rank_count,
+            boundary_only_final_step: None,
+        },
+        &derived_tail_topics,
+        &producing_rank,
+    ) {
+        Ok(c) => c,
+        Err(e) => {
+            out.refusal = Some(e.to_string());
+            return out;
+        }
+    };
+
+    if boundary_only_final_step.is_some() {
+        if let Err(e) = resolve_covered_range(
+            &recorded_messages,
+            &trace,
+            &classes.produced,
+            coordination,
+            CoverageRanks {
+                count: rank_count,
+                boundary_only_final_step,
+            },
+            &derived_tail_topics,
+            &producing_rank,
+        ) {
+            out.verify_only_refusal = Some(e.to_string());
+        }
+    }
+
+    if let Err(e) = validate_recording_consistency(
+        &trace,
+        rank_count,
+        &classes.produced,
+        &recorded_messages,
+        &skipped_prefix,
+        neutral_covered.as_ref(),
+        &producing_rank,
+    ) {
+        out.refusal = Some(e.to_string());
+        return out;
+    }
+
+    if let Err(e) = validate_stop_records(
+        &trace,
+        &rank_tables,
+        stops_recorded,
+        recorder.map_or(1, |r| r.trace_format),
+    ) {
+        out.refusal = Some(e.to_string());
+        return out;
+    }
+
+    out
+}
+
 pub(crate) fn capture_coverage_claim(reader: &cerulion_bag::BagReader) -> Option<(u64, bool)> {
     let attachment = reader.attachment(FLASHBACK_MANIFEST_ATTACHMENT).ok()??;
     let parsed: serde_json::Value = serde_json::from_slice(&attachment.data).ok()?;

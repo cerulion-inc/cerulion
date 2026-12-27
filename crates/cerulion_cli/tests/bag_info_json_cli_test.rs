@@ -583,3 +583,157 @@ fn cli_leading_dash_and_non_utf8_bag_paths_are_handled_safely() {
         non_utf8_json["next_step"]["command"]
     );
 }
+
+/// Parity test: derive bags from the real `obstacle_avoidance.mcap`
+/// fixture and compare `cerulion bag info --json` directly against what
+/// `cerulion bag play --resim all` (and `--verify`) decides on the SAME bag.
+#[test]
+fn report_matches_replay_refusals_on_real_derived_bags() {
+    let source = real_sample_bag();
+    let tmp = tempfile::tempdir().expect("tempdir");
+
+    // 1. Finding 1: zstd-compressed real bag with 64 bytes flipped in the first chunk.
+    let zstd_bag = tmp.path().join("zstd_corrupt.mcap");
+    let slice_out = run_cli(&[
+        "bag",
+        "slice",
+        source.to_str().unwrap(),
+        "-o",
+        zstd_bag.to_str().unwrap(),
+        "--compression",
+        "zstd",
+    ]);
+    assert!(
+        slice_out.status.success(),
+        "bag slice --compression zstd failed: {}",
+        String::from_utf8_lossy(&slice_out.stderr)
+    );
+    let mut raw = std::fs::read(&zstd_bag).expect("read zstd bag");
+    let mut pos = 8usize;
+    let mut corrupted = false;
+    while pos + 9 <= raw.len() {
+        let op = raw[pos];
+        let len = u64::from_le_bytes(raw[pos + 1..pos + 9].try_into().unwrap()) as usize;
+        if op == 0x06 && len > 80 {
+            for b in &mut raw[pos + 9 + 48..pos + 9 + 80] {
+                *b ^= 0xff;
+            }
+            corrupted = true;
+            break;
+        }
+        pos = pos.saturating_add(9).saturating_add(len);
+    }
+    assert!(corrupted, "expected a zstd chunk in sliced bag");
+    std::fs::write(&zstd_bag, &raw).expect("write corrupt zstd bag");
+
+    let info_zstd = run_cli(&["bag", "info", zstd_bag.to_str().unwrap(), "--json"]);
+    let json_zstd = parse_json(&info_zstd);
+    assert_eq!(json_zstd["finalized"], false);
+    assert_eq!(json_zstd["completeness"]["status"], "torn_tail");
+    assert_eq!(
+        json_zstd["replayability"]["rerun_from_start"]["status"],
+        "unsupported"
+    );
+    let replay_zstd = run_cli(&["bag", "play", zstd_bag.to_str().unwrap(), "--resim", "all"]);
+    assert_eq!(
+        replay_zstd.status.code(),
+        Some(2),
+        "replay must refuse corrupt zstd bag with exit 2: {}",
+        String::from_utf8_lossy(&replay_zstd.stderr)
+    );
+
+    // 2. Finding 4: window_capture: true in record_coverage.json without flashback.json.
+    let win_no_fb = tmp.path().join("window_no_flashback.mcap");
+    let win_cov = serde_json::json!({
+        "version": 1,
+        "window_capture": true,
+        "armed_before_producers": false,
+        "enumerated": true,
+        "all_schemas_exact": true,
+        "tapped": {},
+        "untapped": {},
+        "drain_completed_before_close": true,
+        "enumeration_failures": 0
+    });
+    let win_cov_bytes = serde_json::to_vec(&win_cov).expect("win_cov json");
+    derive_from_real_bag(
+        &source,
+        &win_no_fb,
+        None,
+        |name| name != "__cerulion/flashback.json" && name != "__cerulion/record_coverage.json",
+        &[(
+            "__cerulion/record_coverage.json",
+            "application/json",
+            &win_cov_bytes,
+        )],
+    );
+    let info_win = run_cli(&["bag", "info", win_no_fb.to_str().unwrap(), "--json"]);
+    let json_win = parse_json(&info_win);
+    assert_eq!(json_win["kind"], "flashback_capture");
+    assert_eq!(json_win["trigger"]["status"], "unknown");
+
+    // 3. Finding 6: invalid node_external map in recorder.json.
+    let bad_driver = tmp.path().join("bad_driver_stamp.mcap");
+    let bad_rec = serde_json::json!({
+        "trace_format": cerulion_core::trace_ring::SUPPORTED_TRACE_FORMAT,
+        "coordination": "lockstep",
+        "node_external": {
+            "laser_scanner": false,
+            "safety_controller": "no"
+        }
+    });
+    let bad_rec_bytes = serde_json::to_vec(&bad_rec).expect("bad_rec json");
+    derive_from_real_bag(
+        &source,
+        &bad_driver,
+        None,
+        |name| name != "__cerulion/recorder.json",
+        &[(
+            "__cerulion/recorder.json",
+            "application/json",
+            &bad_rec_bytes,
+        )],
+    );
+    let info_drv = run_cli(&["bag", "info", bad_driver.to_str().unwrap(), "--json"]);
+    let json_drv = parse_json(&info_drv);
+    assert_eq!(
+        json_drv["replayability"]["rerun_from_start"]["status"],
+        "unsupported"
+    );
+    let replay_drv = run_cli(&[
+        "bag",
+        "play",
+        bad_driver.to_str().unwrap(),
+        "--resim",
+        "all",
+    ]);
+    assert_eq!(
+        replay_drv.status.code(),
+        Some(2),
+        "replay must refuse invalid node_external with exit 2: {}",
+        String::from_utf8_lossy(&replay_drv.stderr)
+    );
+
+    // 4. Audit Gap 1: non-object __cerulion/env.json.
+    let bad_env = tmp.path().join("bad_env.mcap");
+    derive_from_real_bag(
+        &source,
+        &bad_env,
+        None,
+        |name| name != "__cerulion/env.json",
+        &[("__cerulion/env.json", "application/json", b"[1, 2, 3]")],
+    );
+    let info_env = run_cli(&["bag", "info", bad_env.to_str().unwrap(), "--json"]);
+    let json_env = parse_json(&info_env);
+    assert_eq!(
+        json_env["replayability"]["rerun_from_start"]["status"],
+        "unsupported"
+    );
+    let replay_env = run_cli(&["bag", "play", bad_env.to_str().unwrap(), "--resim", "all"]);
+    assert_eq!(
+        replay_env.status.code(),
+        Some(2),
+        "replay must refuse non-object env.json with exit 2: {}",
+        String::from_utf8_lossy(&replay_env.stderr)
+    );
+}
