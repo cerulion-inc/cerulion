@@ -480,6 +480,8 @@ async fn daemon_stop_during_endpoint_close_stops_commands() {
     );
     let config = RemotedConfig::from_state_root(root.path(), RelayConfig::Disabled, false);
 
+    let (teardown_entered_tx, teardown_entered_rx) = oneshot::channel::<()>();
+    let (release_teardown_tx, release_teardown_rx) = oneshot::channel::<()>();
     let bound = bounded(
         "bind daemon plane",
         config.daemon_plane().bind(&MemoryKeys {
@@ -487,7 +489,8 @@ async fn daemon_stop_during_endpoint_close_stops_commands() {
         }),
     )
     .await
-    .expect("daemon plane binds");
+    .expect("daemon plane binds")
+    .with_before_outbound_drop_gate_for_test(teardown_entered_tx, release_teardown_rx);
     let robot_addr = loopback_addr(bound.endpoint_id(), &bound.bound_sockets());
 
     let (stop_tx, stop_rx) = oneshot::channel::<()>();
@@ -500,7 +503,7 @@ async fn daemon_stop_during_endpoint_close_stops_commands() {
     });
 
     // Freeze one connected peer so endpoint.close() exercises its bounded
-    // QUIC drain allowance while teardown runs.
+    // QUIC drain allowance once teardown releases into close.
     let _frozen = spawn_frozen_dialer(FROZEN_PEER_SEED, robot_addr.clone()).await;
 
     let repeat_topic = "/daemon_stop/close_repeat";
@@ -534,11 +537,30 @@ async fn daemon_stop_during_endpoint_close_stops_commands() {
 
     let stop_at = Instant::now();
     stop_tx.send(()).unwrap();
+    // Wait until serve() has observed shutdown and committed the shutdown gate
+    // while the endpoint is still open, so every refusal below comes from the
+    // shutdown flag rather than QUIC CONNECTION_CLOSE.
+    bounded("serve enters pre-close gate", teardown_entered_rx)
+        .await
+        .expect("serve observed shutdown before endpoint.close()");
+
+    let repeat_res = bounded(
+        "repeating publish aborts on shutdown before endpoint close",
+        tokio::task::spawn_blocking(move || repeat_handle.join().unwrap()),
+    )
+    .await
+    .unwrap();
+    let repeat_err = repeat_res
+        .expect_err("repeating topic-publish must abort on daemon shutdown")
+        .to_string();
+    assert!(
+        repeat_err.contains("the host is shutting down after"),
+        "expected shutdown abort for repeating publish, got: {repeat_err}"
+    );
 
     let (new_pub_res, new_svc_res) = bounded(
-        "post-stop calls during endpoint close",
+        "post-stop calls refused by shutdown flag before endpoint close",
         tokio::task::spawn_blocking(move || {
-            std::thread::sleep(Duration::from_millis(25));
             let pub_res = client_new.call(
                 "topic-publish",
                 serde_json::json!({
@@ -563,26 +585,24 @@ async fn daemon_stop_during_endpoint_close_stops_commands() {
     )
     .await
     .unwrap();
+    let new_pub_err = new_pub_res
+        .expect_err("new topic-publish after stop must be refused")
+        .to_string();
     assert!(
-        new_pub_res.is_err(),
-        "new topic-publish during endpoint close must fail"
+        new_pub_err.contains("the host is shutting down; refusing topic-publish"),
+        "expected shutdown refusal for new topic-publish, got: {new_pub_err}"
     );
+    let new_svc_err = new_svc_res
+        .expect_err("new service-call after stop must be refused")
+        .to_string();
     assert!(
-        new_svc_res.is_err(),
-        "new service-call during endpoint close must fail"
-    );
-
-    let repeat_res = bounded(
-        "repeating publish aborts during endpoint close",
-        tokio::task::spawn_blocking(move || repeat_handle.join().unwrap()),
-    )
-    .await
-    .unwrap();
-    assert!(
-        repeat_res.is_err(),
-        "repeating topic-publish during endpoint close must abort"
+        new_svc_err.contains("the host is shutting down; refusing service-call"),
+        "expected shutdown refusal for new service-call, got: {new_svc_err}"
     );
 
+    // Release into drop(outbound) and bounded endpoint.close() while the frozen
+    // peer remains connected.
+    let _ = release_teardown_tx.send(());
     bounded("daemon serve finishes", serve_task)
         .await
         .unwrap()

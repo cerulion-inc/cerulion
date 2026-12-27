@@ -506,6 +506,112 @@ fn is_shutting_down(shutdown: Option<&AtomicBool>) -> bool {
     shutdown.is_some_and(|flag| flag.load(std::sync::atomic::Ordering::Acquire))
 }
 
+/// Upper bound on how long daemon shutdown waits for an in-flight act-verb
+/// send holding [`EstopLease`]'s lock to finish before continuing teardown.
+/// In-memory sends complete in microseconds; the bound ensures shutdown never
+/// waits unboundedly if the lock is unexpectedly stalled.
+pub(crate) const SHUTDOWN_LOCK_BOUND: Duration = Duration::from_millis(250);
+
+/// Daemon shutdown gate serialized with [`EstopLease`]'s send-gate lock.
+///
+/// Act verbs read [`flag`](Self::flag) while holding `lease.lock()` inside
+/// [`send_unless_blocked_or_defer`] (the same mutex held across every
+/// `topic-publish` and `service-call` send). Signaling shutdown first sets
+/// `flag` so watchers stop, new requests are refused, and queued senders
+/// cannot starve the mutex, then acquires `lease.lock()` (bounded by
+/// [`SHUTDOWN_LOCK_BOUND`]) to drain any single send already holding the lock
+/// and records `committed` under that lock before returning.
+#[derive(Clone)]
+pub(crate) struct DaemonShutdownGate {
+    flag: Arc<AtomicBool>,
+    committed: Arc<AtomicBool>,
+    lease: EstopLease,
+}
+
+impl DaemonShutdownGate {
+    pub(crate) fn new(lease: EstopLease) -> Self {
+        Self {
+            flag: Arc::new(AtomicBool::new(false)),
+            committed: Arc::new(AtomicBool::new(false)),
+            lease,
+        }
+    }
+
+    /// Shared shutdown flag passed into `OpsHost::Daemon` and act verbs.
+    pub(crate) fn flag(&self) -> Arc<AtomicBool> {
+        Arc::clone(&self.flag)
+    }
+
+    /// Whether a synchronized shutdown commit under `lease.lock()` completed.
+    #[cfg(test)]
+    pub(crate) fn is_committed(&self) -> bool {
+        self.committed.load(std::sync::atomic::Ordering::Acquire)
+    }
+
+    /// Non-blocking path for `Drop` on async executor threads: sets `flag`
+    /// immediately and commits under `lease.try_lock()` when uncontended.
+    pub(crate) fn try_signal_nonblocking(&self) -> bool {
+        self.flag.store(true, std::sync::atomic::Ordering::Release);
+        if self.committed.load(std::sync::atomic::Ordering::Acquire) {
+            return true;
+        }
+        let _guard = match self.lease.try_lock() {
+            Ok(guard) => guard,
+            Err(std::sync::TryLockError::Poisoned(err)) => err.into_inner(),
+            Err(std::sync::TryLockError::WouldBlock) => return false,
+        };
+        self.committed
+            .store(true, std::sync::atomic::Ordering::Release);
+        true
+    }
+
+    /// Request shutdown and synchronize with the send gate by acquiring
+    /// `lease.lock()` within `max_wait`, guaranteeing any send already holding
+    /// the lock completes before returning and no subsequent send can start.
+    /// Returns `true` if synchronized under the lock, or `false` if `max_wait`
+    /// elapsed while the lock remained held.
+    pub(crate) fn signal_within(&self, max_wait: Duration) -> bool {
+        self.flag.store(true, std::sync::atomic::Ordering::Release);
+        if self.committed.load(std::sync::atomic::Ordering::Acquire) {
+            return true;
+        }
+        let deadline = Instant::now() + max_wait;
+        loop {
+            match self.lease.try_lock() {
+                Ok(_guard) => {
+                    self.committed
+                        .store(true, std::sync::atomic::Ordering::Release);
+                    return true;
+                }
+                Err(std::sync::TryLockError::Poisoned(err)) => {
+                    let _guard = err.into_inner();
+                    self.committed
+                        .store(true, std::sync::atomic::Ordering::Release);
+                    return true;
+                }
+                Err(std::sync::TryLockError::WouldBlock) => {
+                    let Some(remaining) = deadline.checked_duration_since(Instant::now()) else {
+                        tracing::warn!(
+                            wait_ms = max_wait.as_millis() as u64,
+                            "cerulion_remoted: lease lock remained held past shutdown gate bound; \
+                             continuing teardown with shutdown flag set"
+                        );
+                        return false;
+                    };
+                    std::thread::sleep(remaining.min(Duration::from_micros(200)));
+                    // ALLOW: bounded wait for in-flight act-verb send under lease lock
+                }
+            }
+        }
+    }
+
+    /// Request shutdown and synchronize with the send gate within
+    /// [`SHUTDOWN_LOCK_BOUND`].
+    pub(crate) fn signal(&self) -> bool {
+        self.signal_within(SHUTDOWN_LOCK_BOUND)
+    }
+}
+
 /// Run `op` with a running flag that a watcher thread clears when, given
 /// one, `deadline` passes, `shutdown` is set, or the e-stop on `lease` engages,
 /// checked every [`ESTOP_POLL`] in that order.
@@ -674,7 +780,10 @@ fn send_unless_blocked(
 
 /// [`send_unless_blocked`], except that once the checks pass, `proceed` runs
 /// while the lease lock is still held. When `proceed` returns false, `send`
-/// does not run, and the result is [`GateStep::Deferred`].
+/// does not run, and the result is [`GateStep::Deferred`]. Because
+/// [`DaemonShutdownGate::signal`] acquires the same lease lock before
+/// committing shutdown, every send either finishes before shutdown commits or
+/// observes the shutdown flag in `proceed` and aborts without sending.
 fn send_unless_blocked_or_defer(
     lease: &EstopLease,
     caller_id: Option<&str>,
@@ -5105,6 +5214,341 @@ mod tests {
         assert!(
             svc_text.contains("the host is shutting down; refusing service-call"),
             "unexpected error: {svc_text}"
+        );
+    }
+
+    #[test]
+    fn daemon_shutdown_gate_serializes_with_in_flight_send_and_blocks_queued_senders() {
+        let gate_lease = lease();
+        let gate = DaemonShutdownGate::new(gate_lease.clone());
+        let flag = gate.flag();
+        let running = Arc::new(AtomicBool::new(true));
+
+        let (in_send_tx, in_send_rx) = std::sync::mpsc::channel();
+        let (release_send_tx, release_send_rx) = std::sync::mpsc::channel();
+        let first_sent = Arc::new(std::sync::atomic::AtomicUsize::new(0));
+        let first_sent_c = Arc::clone(&first_sent);
+        let lease_first = gate_lease.clone();
+        let flag_first = Arc::clone(&flag);
+        let running_first = Arc::clone(&running);
+
+        let first_sender = std::thread::spawn(move || {
+            send_unless_blocked_if_running(
+                &lease_first,
+                None,
+                None,
+                &running_first,
+                Some(&flag_first),
+                None,
+                None,
+                &mut || {
+                    in_send_tx.send(()).unwrap();
+                    release_send_rx.recv().unwrap();
+                    first_sent_c.fetch_add(1, Ordering::Relaxed);
+                },
+            )
+        });
+
+        // Sender 1 holds lease.lock() inside send().
+        in_send_rx.recv().unwrap();
+
+        let (shutdown_done_tx, shutdown_done_rx) = std::sync::mpsc::channel();
+        let gate_bg = gate.clone();
+        let shutdown_thread = std::thread::spawn(move || {
+            let committed = gate_bg.signal();
+            let _ = shutdown_done_tx.send(committed);
+        });
+
+        // Wait until gate.signal() has set the shutdown flag and is waiting on lease.lock().
+        let wait_deadline = Instant::now() + Duration::from_secs(2);
+        while !flag.load(Ordering::Acquire) && Instant::now() < wait_deadline {
+            std::thread::yield_now();
+        }
+        assert!(flag.load(Ordering::Acquire), "shutdown flag must be set");
+
+        // While Sender 1 still holds lease.lock(), shutdown must NOT have committed yet.
+        assert!(
+            shutdown_done_rx
+                .recv_timeout(Duration::from_millis(25))
+                .is_err(),
+            "shutdown must wait for the in-flight lock-guarded send before committing"
+        );
+        assert!(
+            !gate.is_committed(),
+            "shutdown must not mark committed while a send holds lease.lock()"
+        );
+
+        // Queue two more senders (direct gate and liveness-probe gate) while shutdown waits.
+        let queued_direct_sent = Arc::new(std::sync::atomic::AtomicUsize::new(0));
+        let queued_direct_sent_c = Arc::clone(&queued_direct_sent);
+        let lease_q1 = gate_lease.clone();
+        let flag_q1 = Arc::clone(&flag);
+        let running_q1 = Arc::clone(&running);
+        let (q1_entered_tx, q1_entered_rx) = std::sync::mpsc::channel();
+        let queued_direct = std::thread::spawn(move || {
+            q1_entered_tx.send(()).unwrap();
+            send_unless_blocked_if_running(
+                &lease_q1,
+                None,
+                None,
+                &running_q1,
+                Some(&flag_q1),
+                None,
+                None,
+                &mut || {
+                    queued_direct_sent_c.fetch_add(1, Ordering::Relaxed);
+                },
+            )
+        });
+
+        let queued_probe_sent = Arc::new(std::sync::atomic::AtomicUsize::new(0));
+        let queued_probe_sent_c = Arc::clone(&queued_probe_sent);
+        let queued_probe_calls = Arc::new(std::sync::atomic::AtomicUsize::new(0));
+        let queued_probe_calls_c = Arc::clone(&queued_probe_calls);
+        let probe: cerud::verbs::ClientLivenessProbe = Arc::new(move |_, _| {
+            queued_probe_calls_c.fetch_add(1, Ordering::Relaxed);
+            LivenessProbeOutcome::Alive
+        });
+        let lease_q2 = gate_lease.clone();
+        let flag_q2 = Arc::clone(&flag);
+        let running_q2 = Arc::clone(&running);
+        let (q2_entered_tx, q2_entered_rx) = std::sync::mpsc::channel();
+        let queued_probe = std::thread::spawn(move || {
+            let mut checked = false;
+            q2_entered_tx.send(()).unwrap();
+            send_after_liveness_check(
+                &lease_q2,
+                None,
+                None,
+                Some(&probe),
+                Instant::now()
+                    .checked_sub(Duration::from_secs(1))
+                    .unwrap_or_else(Instant::now),
+                &mut checked,
+                &running_q2,
+                Some(&flag_q2),
+                None,
+                None,
+                &mut || {
+                    queued_probe_sent_c.fetch_add(1, Ordering::Relaxed);
+                },
+            )
+        });
+
+        q1_entered_rx.recv().unwrap();
+        q2_entered_rx.recv().unwrap();
+        std::thread::sleep(Duration::from_millis(5));
+
+        // Release Sender 1: it completes before shutdown commits, and neither queued sender sends.
+        release_send_tx.send(()).unwrap();
+
+        assert_eq!(first_sender.join().unwrap(), Ok(SendGateOutcome::Sent));
+        assert_eq!(first_sent.load(Ordering::Relaxed), 1);
+        assert!(
+            shutdown_done_rx
+                .recv_timeout(Duration::from_secs(2))
+                .unwrap(),
+            "shutdown must commit once Sender 1 releases lease.lock()"
+        );
+        shutdown_thread.join().unwrap();
+        assert!(gate.is_committed());
+
+        assert_eq!(
+            queued_direct.join().unwrap(),
+            Err(LivenessProbeOutcome::Interrupted)
+        );
+        assert_eq!(queued_direct_sent.load(Ordering::Relaxed), 0);
+        assert_eq!(
+            queued_probe.join().unwrap(),
+            Err(LivenessProbeOutcome::Interrupted)
+        );
+        assert_eq!(queued_probe_sent.load(Ordering::Relaxed), 0);
+        assert_eq!(queued_probe_calls.load(Ordering::Relaxed), 0);
+    }
+
+    #[test]
+    fn daemon_shutdown_gate_between_check_and_send_blocks_all_send_paths() {
+        // 1. Direct send gate (service-call and no-probe topic-publish) after shutdown commits.
+        {
+            let gate_lease = lease();
+            let gate = DaemonShutdownGate::new(gate_lease.clone());
+            let flag = gate.flag();
+            let running = AtomicBool::new(true);
+            let mut sent = 0usize;
+
+            assert!(!is_shutting_down(Some(&flag)));
+            assert!(gate.signal());
+            assert!(gate.is_committed());
+
+            let outcome = send_unless_blocked_if_running(
+                &gate_lease,
+                None,
+                None,
+                &running,
+                Some(&flag),
+                None,
+                None,
+                &mut || sent += 1,
+            );
+            assert_eq!(outcome, Err(LivenessProbeOutcome::Interrupted));
+            assert_eq!(sent, 0);
+        }
+
+        // 2. Post-probe send path: shutdown commits after liveness probe returns Alive,
+        // right before the second lock-guarded send.
+        {
+            let gate_lease = lease();
+            let gate = DaemonShutdownGate::new(gate_lease.clone());
+            let flag = gate.flag();
+            let running = AtomicBool::new(true);
+            let mut sent = 0usize;
+            let mut checked = false;
+            let gate_in_probe = gate.clone();
+            let probe: cerud::verbs::ClientLivenessProbe = Arc::new(move |running, _| {
+                assert!(running.load(Ordering::Acquire));
+                assert!(gate_in_probe.signal());
+                LivenessProbeOutcome::Alive
+            });
+            let aged = Instant::now()
+                .checked_sub(Duration::from_secs(1))
+                .unwrap_or_else(Instant::now);
+
+            let outcome = send_after_liveness_check(
+                &gate_lease,
+                None,
+                None,
+                Some(&probe),
+                aged,
+                &mut checked,
+                &running,
+                Some(&flag),
+                None,
+                None,
+                &mut || sent += 1,
+            );
+            assert!(checked, "liveness probe must have run before shutdown");
+            assert_eq!(outcome, Err(LivenessProbeOutcome::Interrupted));
+            assert_eq!(
+                sent, 0,
+                "post-probe send must not run when shutdown commits between probe and send"
+            );
+        }
+
+        // 3. End-to-end TopicPublishVerb (single-shot and repeating): shutdown commits
+        // inside the aged liveness probe, between admission/probe and the final send.
+        let manager =
+            cerulion_core::TransportManager::init(cerulion_core::TransportConfig::default())
+                .expect("init transport manager");
+        let caller = CallerIdentity::verified("desk-shutdown-gate");
+        for (times, rate_hz, suffix) in [(1u64, None, "single"), (5u64, Some(50.0), "repeat")] {
+            let topic = format!("/shutdown_gate/{suffix}_{}", std::process::id());
+            let sub = manager
+                .create_subscriber(&topic)
+                .expect("create_subscriber");
+            let gate_lease = lease();
+            let gate = DaemonShutdownGate::new(gate_lease.clone());
+            let gate_in_probe = gate.clone();
+            let probe: cerud::verbs::ClientLivenessProbe = Arc::new(move |_, _| {
+                assert!(gate_in_probe.signal());
+                LivenessProbeOutcome::Alive
+            });
+            let verb = TopicPublishVerb::new(gate_lease)
+                .with_transport(Arc::clone(&manager))
+                .with_shutdown_flag(gate.flag());
+            let ctx = ExecutionContext {
+                request_read_at: Some(
+                    Instant::now()
+                        .checked_sub(Duration::from_secs(1))
+                        .unwrap_or_else(Instant::now),
+                ),
+                cancel: None,
+                liveness_probe: Some(probe),
+            };
+            let mut args = json!({
+                "topic": topic,
+                "type": "std_msgs/msg/String",
+                "message": "{\"data\": \"must-not-send\"}",
+                "times": times,
+                "wait_subscribers_s": 0.0,
+            });
+            if let Some(hz) = rate_hz {
+                args["rate_hz"] = json!(hz);
+            }
+            let err = verb
+                .execute_with_context(&caller, &args, &ctx)
+                .expect_err("topic-publish must abort when shutdown commits before send");
+            let text = err.to_string();
+            assert_eq!(class_of(err), "unavailable");
+            assert!(
+                text.contains(&format!(
+                    "the host is shutting down after 0 of {times} frames"
+                )),
+                "unexpected error for times={times}: {text}"
+            );
+            let mut received = 0usize;
+            let _ = sub.try_receive(|_| received += 1);
+            assert_eq!(
+                received, 0,
+                "zero frames may be published for times={times} after shutdown commits"
+            );
+        }
+    }
+
+    #[test]
+    fn daemon_shutdown_gate_wait_is_bounded_and_keeps_estop_working() {
+        let gate_lease = lease();
+        let gate = DaemonShutdownGate::new(gate_lease.clone());
+        let flag = gate.flag();
+
+        let held = gate_lease.lock().unwrap();
+        let start = Instant::now();
+        let gate_bg = gate.clone();
+        let committed =
+            std::thread::spawn(move || gate_bg.signal_within(Duration::from_millis(20)))
+                .join()
+                .unwrap();
+        let elapsed = start.elapsed();
+
+        assert!(
+            !committed,
+            "signal_within must return false when lease.lock() stays held past its bound"
+        );
+        assert!(
+            elapsed < Duration::from_millis(250),
+            "shutdown wait must stay bounded, took {elapsed:?}"
+        );
+        assert!(
+            flag.load(Ordering::Acquire),
+            "shutdown flag must still be set even if the lock wait timed out"
+        );
+        assert!(!gate.is_committed());
+        drop(held);
+
+        // Even after a timed-out wait, no subsequent send can proceed.
+        let running = AtomicBool::new(true);
+        let mut sent = 0usize;
+        let outcome = send_unless_blocked_if_running(
+            &gate_lease,
+            None,
+            None,
+            &running,
+            Some(&flag),
+            None,
+            None,
+            &mut || sent += 1,
+        );
+        assert_eq!(outcome, Err(LivenessProbeOutcome::Interrupted));
+        assert_eq!(sent, 0);
+
+        // A second signal commits cleanly under the now-free lock.
+        assert!(gate.signal());
+        assert!(gate.is_committed());
+
+        // engage-estop continues to work after shutdown commits.
+        let _ = gate_lease.engage_in_memory("operator-during-shutdown");
+        assert!(
+            gate_lease.holds(),
+            "engage-estop must remain usable during daemon shutdown"
         );
     }
 

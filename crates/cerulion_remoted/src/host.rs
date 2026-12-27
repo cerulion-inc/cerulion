@@ -710,17 +710,16 @@ impl BoundPlane {
         };
         let (ops_host, server_name, rcp, daemon_shutdown) = match plane.host {
             HostKind::Daemon { rcp } => {
-                let shutdown_flag = Arc::new(AtomicBool::new(false));
-                (
-                    OpsHost::daemon_with_latch(
-                        plane.files.estop_latch_file.clone(),
-                        RemotedClock::wall(),
-                    )
-                    .with_shutdown_flag(shutdown_flag.clone()),
-                    DAEMON_SERVER_NAME,
-                    Some(rcp),
-                    Some(shutdown_flag),
-                )
+                let ops_host = OpsHost::daemon_with_latch(
+                    plane.files.estop_latch_file.clone(),
+                    RemotedClock::wall(),
+                );
+                let shutdown_gate = ops_host
+                    .estop_lease()
+                    .map(crate::act_verbs::DaemonShutdownGate::new)
+                    .expect("OpsHost::Daemon always carries an EstopLease");
+                let ops_host = ops_host.with_shutdown_flag(shutdown_gate.flag());
+                (ops_host, DAEMON_SERVER_NAME, Some(rcp), Some(shutdown_gate))
             }
             HostKind::Embedded => {
                 tracing::info!(
@@ -764,18 +763,22 @@ impl BoundPlane {
                 )
             }
         };
-        struct SetShutdownOnDrop(Option<Arc<AtomicBool>>);
+        struct SetShutdownOnDrop(Option<crate::act_verbs::DaemonShutdownGate>);
         impl Drop for SetShutdownOnDrop {
             fn drop(&mut self) {
-                if let Some(flag) = &self.0 {
-                    flag.store(true, std::sync::atomic::Ordering::Release);
+                if let Some(gate) = &self.0 {
+                    gate.try_signal_nonblocking();
                 }
             }
         }
+        let _outer_shutdown_guard = SetShutdownOnDrop(daemon_shutdown.clone());
         let shutdown_signal = daemon_shutdown.clone();
         let shutdown = async move {
-            let _guard = SetShutdownOnDrop(shutdown_signal);
+            let _guard = SetShutdownOnDrop(shutdown_signal.clone());
             shutdown.await;
+            if let Some(gate) = shutdown_signal {
+                let _ = tokio::task::spawn_blocking(move || gate.signal()).await;
+            }
         };
         let result = crate::daemon::serve_core(
             &plane.files,
@@ -792,8 +795,8 @@ impl BoundPlane {
             shutdown,
         )
         .await;
-        if let Some(flag) = daemon_shutdown {
-            flag.store(true, std::sync::atomic::Ordering::Release);
+        if let Some(gate) = daemon_shutdown {
+            let _ = tokio::task::spawn_blocking(move || gate.signal()).await;
         }
         #[cfg(any(test, feature = "test-seam"))]
         if let Some((entered, release)) = before_outbound_drop_for_test {
