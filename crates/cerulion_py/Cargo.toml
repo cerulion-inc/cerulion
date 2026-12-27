@@ -71,6 +71,19 @@ debug = "line-tables-only"
 [profile.dev.package."*"]
 debug = false
 
+# Keep file:line backtraces in the direct path dependencies outside this workspace.
+[profile.dev.package.cerulion_core]
+debug = "line-tables-only"
+
+[profile.dev.package.cerulion_bag]
+debug = "line-tables-only"
+
+[profile.dev.package.cerulion_tf]
+debug = "line-tables-only"
+
+[profile.dev.package.native_ros2_messages]
+debug = "line-tables-only"
+
 [profile.dev.build-override]
 debug = false
 
