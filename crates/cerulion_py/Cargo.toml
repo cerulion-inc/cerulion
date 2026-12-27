@@ -62,6 +62,18 @@ disallowed_methods = "deny"
 [lints]
 workspace = true
 
+# Mirrors the root workspace dev/test debuginfo trim (separate workspace).
+# Keeps file:line backtraces for workspace crates; override with
+# CARGO_PROFILE_DEV_DEBUG=2 for debugger sessions.
+[profile.dev]
+debug = "line-tables-only"
+
+[profile.dev.package."*"]
+debug = false
+
+[profile.dev.build-override]
+debug = false
+
 [profile.release]
 strip = true
 
