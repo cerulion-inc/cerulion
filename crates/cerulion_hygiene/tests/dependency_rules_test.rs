@@ -1639,15 +1639,11 @@ fn the_permissive_crates_reach_no_agpl_crate() {
 // Rule: the exclusions from default-members are still in place.
 // ---------------------------------------------------------------------------
 
-/// True when `manifest_path` lives under `crates/test_fixtures/` below `root`.
-///
-/// Mirrors `is_test_fixture` in `ci_test_coverage_test.rs`: checking components
-/// below the checkout root keeps the classification independent of any ancestor
-/// directory name on the host machine.
+/// True when `manifest_path` is beneath the workspace's `crates/test_fixtures/`.
 fn is_test_fixture_manifest(root: &Path, manifest_path: &Path) -> bool {
     manifest_path
         .strip_prefix(root)
-        .is_ok_and(|rel| rel.components().any(|c| c.as_os_str() == "test_fixtures"))
+        .is_ok_and(|rel| rel.starts_with("crates/test_fixtures"))
 }
 
 /// SOURCE SENTENCES. Root `Cargo.toml`: "`cerulion_netd` is a `members` entry
