@@ -522,8 +522,7 @@ impl Schedule {
             }
 
             let mut prev_drain_take_k: HashMap<u64, u64> = HashMap::new();
-            let mut last_take_on_thread_entity: HashMap<(u32, EntityId), (u64, Option<usize>)> =
-                HashMap::new();
+            let mut last_take_on_thread: HashMap<u32, (u64, Option<usize>)> = HashMap::new();
             let mut last_wait_for_thread: HashMap<u32, usize> = HashMap::new();
             let mut dwp = 0usize;
             for &t in lane_takes {
@@ -533,7 +532,7 @@ impl Schedule {
                 }
                 let cur_wait = last_wait_for_thread.get(&t.thread).copied();
                 if let Some((prev_k, prev_wait)) =
-                    last_take_on_thread_entity.insert((t.thread, t.entity), (t.k, cur_wait))
+                    last_take_on_thread.insert(t.thread, (t.k, cur_wait))
                 {
                     if prev_wait == cur_wait {
                         prev_drain_take_k.insert(t.k, prev_k);
@@ -649,10 +648,11 @@ impl Schedule {
                     && shared_key_ctx.is_none_or(|ctx| ctx.guards.contains(e))
             })
             .collect();
-        // Pinning a subscription unit earlier than a prior take on the same
-        // entity would block that prior take in `take_turn_for` behind this
-        // unit before a batch/drain callback can reach `take_k` to retire it,
-        // allowing a sibling worker to dequeue `take_k` out of the batch.
+        // Pinning a subscription unit earlier than an earlier take by the same
+        // thread from the same wait would block that earlier take in
+        // `take_turn_for` behind this unit before the thread can reach `take_k`
+        // to retire it, stalling replay or allowing a sibling worker to dequeue
+        // `take_k` out of the batch.
         let blocked_by_prior_take = |take_k: u64, pinned_k: u64| -> bool {
             shared_key_ctx.is_some_and(|ctx| {
                 ctx.prev_drain_take_k
