@@ -2,7 +2,8 @@
 //! End-to-end CLI tests for `cerulion bag info <BAG> --json`.
 //!
 //! Runs the real `cerulion` binary against the checked-in recorded bag
-//! `examples/obstacle_avoidance/samples/obstacle_avoidance.mcap` and bags
+//! `tests/fixtures/obstacle_avoidance.mcap` (copy of the checked-in sample
+//! recording) and bags
 //! derived directly from that real recording (copying its real channels,
 //! wire frames, graph, and trace records, modifying only the specific
 //! attachment, slice, or file bytes under test). Verifies:
@@ -30,8 +31,7 @@ fn bin() -> &'static str {
 }
 
 fn real_sample_bag() -> PathBuf {
-    Path::new(env!("CARGO_MANIFEST_DIR"))
-        .join("../../examples/obstacle_avoidance/samples/obstacle_avoidance.mcap")
+    Path::new(env!("CARGO_MANIFEST_DIR")).join("tests/fixtures/obstacle_avoidance.mcap")
 }
 
 fn run_cli(args: &[&str]) -> Output {
