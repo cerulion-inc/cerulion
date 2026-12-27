@@ -777,7 +777,7 @@ impl BoundPlane {
             let _guard = SetShutdownOnDrop(shutdown_signal.clone());
             shutdown.await;
             if let Some(gate) = shutdown_signal {
-                let _ = tokio::task::spawn_blocking(move || gate.signal()).await;
+                signal_daemon_shutdown(gate).await;
             }
         };
         let result = crate::daemon::serve_core(
@@ -796,7 +796,7 @@ impl BoundPlane {
         )
         .await;
         if let Some(gate) = daemon_shutdown {
-            let _ = tokio::task::spawn_blocking(move || gate.signal()).await;
+            signal_daemon_shutdown(gate).await;
         }
         #[cfg(any(test, feature = "test-seam"))]
         if let Some((entered, release)) = before_outbound_drop_for_test {
@@ -831,6 +831,22 @@ impl BoundPlane {
             );
         }
         result
+    }
+}
+
+/// Set the daemon shutdown flag synchronously before queuing any blocking
+/// work, committing inline when `lease.try_lock()` is uncontended and using a
+/// blocking worker only when an in-flight send holds the lease lock.
+async fn signal_daemon_shutdown(gate: crate::act_verbs::DaemonShutdownGate) {
+    gate.request();
+    if gate.try_signal_nonblocking() {
+        return;
+    }
+    if let Err(err) = tokio::task::spawn_blocking(move || gate.signal()).await {
+        tracing::warn!(
+            error = %err,
+            "cerulion_remoted: blocking shutdown gate commit did not run; shutdown flag remains set"
+        );
     }
 }
 
@@ -1119,5 +1135,113 @@ mod tests {
             panic!("OpsHost::Daemon must retain its shutdown flag after with_rcpd_estop");
         };
         assert!(Arc::ptr_eq(&wired, &flag));
+    }
+
+    #[test]
+    fn signal_daemon_shutdown_sets_flag_before_blocking_pool_runs() {
+        use std::future::Future as _;
+        use std::sync::atomic::Ordering;
+
+        use cerud::verbs::VerbHandler as _;
+
+        let runtime = tokio::runtime::Builder::new_current_thread()
+            .enable_all()
+            .max_blocking_threads(1)
+            .build()
+            .unwrap();
+        runtime.block_on(async {
+            // Saturate the single blocking worker so any queued spawn_blocking
+            // task cannot start until we release it.
+            let (blocker_started_tx, blocker_started_rx) = tokio::sync::oneshot::channel();
+            let (release_blocker_tx, release_blocker_rx) = std::sync::mpsc::channel::<()>();
+            let blocker = tokio::task::spawn_blocking(move || {
+                let _ = blocker_started_tx.send(());
+                let _ = release_blocker_rx.recv();
+            });
+            blocker_started_rx.await.unwrap();
+
+            // 1. Contended lease lock + saturated blocking pool: the blocking
+            // commit must wait, yet the shutdown flag is already set on the
+            // first poll and new act verbs refuse immediately once the lock
+            // frees even before the blocking worker runs.
+            let lease = EstopLease::new(Arc::new(Mutex::new(ControlLease::with_default_window())));
+            let gate = crate::act_verbs::DaemonShutdownGate::new(lease.clone());
+            let flag = gate.flag();
+            let held = lease.lock().unwrap();
+
+            let mut signal_fut = std::pin::pin!(signal_daemon_shutdown(gate.clone()));
+            let waker = std::task::Waker::noop();
+            let mut cx = std::task::Context::from_waker(waker);
+            assert!(
+                signal_fut.as_mut().poll(&mut cx).is_pending(),
+                "commit must wait while lease.lock() is held and the blocking pool is saturated"
+            );
+            assert!(
+                flag.load(Ordering::Acquire),
+                "shutdown flag must be set synchronously before the blocking worker runs"
+            );
+            assert!(
+                !gate.is_committed(),
+                "commit must not finish while the in-flight send still holds lease.lock()"
+            );
+
+            // In-flight send releases lease.lock(), while the blocking pool is
+            // STILL saturated so spawn_blocking has not started yet.
+            drop(held);
+            assert!(
+                !gate.is_committed(),
+                "blocking worker is still saturated and has not run commit yet"
+            );
+            let pub_verb = crate::act_verbs::TopicPublishVerb::new(lease.clone())
+                .with_shutdown_flag(Arc::clone(&flag));
+            let pub_err = pub_verb
+                .execute(&serde_json::json!({
+                    "topic": "/saturated_pool/pub",
+                    "type": "std_msgs/msg/String",
+                    "message": "{\"data\": \"blocked\"}",
+                }))
+                .expect_err("topic-publish must refuse even before the blocking worker runs");
+            assert!(
+                pub_err
+                    .to_string()
+                    .contains("the host is shutting down; refusing topic-publish"),
+                "unexpected error: {pub_err}"
+            );
+            let svc_verb = crate::act_verbs::ServiceCallVerb::new(lease.clone())
+                .with_shutdown_flag(Arc::clone(&flag));
+            let svc_err = svc_verb
+                .execute(&serde_json::json!({
+                    "service": "/saturated_pool/srv",
+                    "type": "std_srvs/srv/Trigger",
+                    "request": "{}",
+                }))
+                .expect_err("service-call must refuse even before the blocking worker runs");
+            assert!(
+                svc_err
+                    .to_string()
+                    .contains("the host is shutting down; refusing service-call"),
+                "unexpected error: {svc_err}"
+            );
+
+            // 2. Uncontended lease lock + saturated blocking pool: commits
+            // inline on the first poll without needing a blocking worker.
+            let uncontended_lease =
+                EstopLease::new(Arc::new(Mutex::new(ControlLease::with_default_window())));
+            let uncontended_gate = crate::act_verbs::DaemonShutdownGate::new(uncontended_lease);
+            let uncontended_flag = uncontended_gate.flag();
+            let mut fast_fut = std::pin::pin!(signal_daemon_shutdown(uncontended_gate.clone()));
+            assert!(
+                fast_fut.as_mut().poll(&mut cx).is_ready(),
+                "uncontended shutdown must commit synchronously without the blocking pool"
+            );
+            assert!(uncontended_flag.load(Ordering::Acquire));
+            assert!(uncontended_gate.is_committed());
+
+            // Unblock the blocking pool: the contended commit finishes cleanly.
+            release_blocker_tx.send(()).unwrap();
+            blocker.await.unwrap();
+            signal_fut.await;
+            assert!(gate.is_committed());
+        });
     }
 }

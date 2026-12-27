@@ -548,10 +548,16 @@ impl DaemonShutdownGate {
         self.committed.load(std::sync::atomic::Ordering::Acquire)
     }
 
-    /// Non-blocking path for `Drop` on async executor threads: sets `flag`
-    /// immediately and commits under `lease.try_lock()` when uncontended.
-    pub(crate) fn try_signal_nonblocking(&self) -> bool {
+    /// Mark shutdown requested synchronously with a plain atomic store,
+    /// without waiting for a blocking worker or acquiring `lease.lock()`.
+    pub(crate) fn request(&self) {
         self.flag.store(true, std::sync::atomic::Ordering::Release);
+    }
+
+    /// Non-blocking path for async callers and `Drop`: sets `flag`
+    /// synchronously and commits under `lease.try_lock()` when uncontended.
+    pub(crate) fn try_signal_nonblocking(&self) -> bool {
+        self.request();
         if self.committed.load(std::sync::atomic::Ordering::Acquire) {
             return true;
         }
@@ -571,7 +577,7 @@ impl DaemonShutdownGate {
     /// Returns `true` if synchronized under the lock, or `false` if `max_wait`
     /// elapsed while the lock remained held.
     pub(crate) fn signal_within(&self, max_wait: Duration) -> bool {
-        self.flag.store(true, std::sync::atomic::Ordering::Release);
+        self.request();
         if self.committed.load(std::sync::atomic::Ordering::Acquire) {
             return true;
         }
