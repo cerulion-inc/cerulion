@@ -432,6 +432,9 @@ impl SharedTrust {
             .set_allow_cloud(&account, allow)
             .map_err(|e| SetAllowCloudError::Trust(TrustError::Pairing(e)))?;
         drop(guard);
+        if crate::act_verbs::is_shutting_down(shutdown) {
+            return Err(SetAllowCloudError::ShuttingDown);
+        }
         if !self.mac_key.is_empty() {
             staged.save(&self.mac_key).map_err(|e| {
                 SetAllowCloudError::Trust(TrustError::Persist(format!(
