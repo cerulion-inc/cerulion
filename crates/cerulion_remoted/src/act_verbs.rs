@@ -72,6 +72,7 @@ use cerulion_msgio::{publish, service, snapshot};
 use serde_json::{json, Value};
 
 use crate::estop_lease::EstopLease;
+use crate::host::ShutdownFlag;
 
 /// Register the four act verbs in `verbs`; `topic-publish` and
 /// `service-call` check the e-stop and control lease on `lease`, the robot's
@@ -86,7 +87,7 @@ pub fn register(verbs: &mut cerud::verbs::VerbRegistry, lease: EstopLease) {
 pub(crate) fn register_with_shutdown(
     verbs: &mut cerud::verbs::VerbRegistry,
     lease: EstopLease,
-    shutdown: Option<Arc<AtomicBool>>,
+    shutdown: Option<Arc<ShutdownFlag>>,
 ) {
     let mut topic_publish = TopicPublishVerb::new(lease.clone());
     let mut service_call = ServiceCallVerb::new(lease);
@@ -502,8 +503,8 @@ fn remote_publish_span_refusal(times: u64, rate_hz: Option<f64>, span: Duration)
     ))
 }
 
-pub(crate) fn is_shutting_down(shutdown: Option<&AtomicBool>) -> bool {
-    shutdown.is_some_and(|flag| flag.load(std::sync::atomic::Ordering::Acquire))
+pub(crate) fn is_shutting_down(shutdown: Option<&ShutdownFlag>) -> bool {
+    shutdown.is_some_and(ShutdownFlag::is_requested)
 }
 
 /// The error a verb returns when host shutdown has been requested:
@@ -536,7 +537,7 @@ const SHUTDOWN_LOCK_POLL: Duration = Duration::from_millis(1);
 /// lock before returning.
 #[derive(Clone)]
 pub(crate) struct DaemonShutdownGate {
-    flag: Arc<AtomicBool>,
+    flag: Arc<ShutdownFlag>,
     committed: Arc<AtomicBool>,
     deadline: Arc<OnceLock<Instant>>,
     warned_timeout: Arc<AtomicBool>,
@@ -546,7 +547,7 @@ pub(crate) struct DaemonShutdownGate {
 impl DaemonShutdownGate {
     pub(crate) fn new(lease: EstopLease) -> Self {
         Self {
-            flag: Arc::new(AtomicBool::new(false)),
+            flag: Arc::new(ShutdownFlag::new()),
             committed: Arc::new(AtomicBool::new(false)),
             deadline: Arc::new(OnceLock::new()),
             warned_timeout: Arc::new(AtomicBool::new(false)),
@@ -555,7 +556,7 @@ impl DaemonShutdownGate {
     }
 
     /// Shared shutdown flag passed into `OpsHost::Daemon` and act verbs.
-    pub(crate) fn flag(&self) -> Arc<AtomicBool> {
+    pub(crate) fn flag(&self) -> Arc<ShutdownFlag> {
         Arc::clone(&self.flag)
     }
 
@@ -565,11 +566,11 @@ impl DaemonShutdownGate {
         self.committed.load(std::sync::atomic::Ordering::Acquire)
     }
 
-    /// Mark shutdown requested synchronously with a plain atomic store and
-    /// latch the single shared deadline `Instant::now() + max_wait` if it has
-    /// not been started yet.
+    /// Mark shutdown requested synchronously with a wait-free atomic `fetch_or`
+    /// on the shared shutdown/clear-admission word and latch the single shared
+    /// deadline `Instant::now() + max_wait` if it has not been started yet.
     fn request_with_bound(&self, max_wait: Duration) -> Instant {
-        self.flag.store(true, std::sync::atomic::Ordering::Release);
+        self.flag.request();
         *self.deadline.get_or_init(|| Instant::now() + max_wait)
     }
 
@@ -669,7 +670,7 @@ fn watched_with_shutdown<R>(
     lease: &EstopLease,
     verb: &'static str,
     deadline: Option<Instant>,
-    shutdown: Option<&Arc<AtomicBool>>,
+    shutdown: Option<&Arc<ShutdownFlag>>,
     op: impl FnOnce(&AtomicBool) -> R,
 ) -> (R, Option<Stop>) {
     watched_with_controls(lease, verb, deadline, shutdown, None, None, op)
@@ -679,7 +680,7 @@ fn watched_with_controls<R>(
     lease: &EstopLease,
     verb: &'static str,
     deadline: Option<Instant>,
-    shutdown: Option<&Arc<AtomicBool>>,
+    shutdown: Option<&Arc<ShutdownFlag>>,
     cancel: Option<&Arc<AtomicBool>>,
     slow_run: Option<SlowRunWatch>,
     op: impl FnOnce(&AtomicBool) -> R,
@@ -902,7 +903,7 @@ impl SendCutoff<'_> {
 
 fn gate_interrupted(
     running: &AtomicBool,
-    shutdown: Option<&AtomicBool>,
+    shutdown: Option<&ShutdownFlag>,
     cancel: Option<&AtomicBool>,
     cutoff: Option<SendCutoff<'_>>,
 ) -> bool {
@@ -913,7 +914,7 @@ fn gate_interrupted(
 }
 
 fn interrupted_send_stop(
-    shutdown: Option<&AtomicBool>,
+    shutdown: Option<&ShutdownFlag>,
     cancel: Option<&AtomicBool>,
     cutoff: Option<SendCutoff<'_>>,
     watcher_already_stopped: bool,
@@ -943,7 +944,7 @@ fn send_unless_blocked_if_running(
     caller_id: Option<&str>,
     admitted_token: Option<u64>,
     running: &AtomicBool,
-    shutdown: Option<&AtomicBool>,
+    shutdown: Option<&ShutdownFlag>,
     cancel: Option<&AtomicBool>,
     cutoff: Option<SendCutoff<'_>>,
     send: &mut dyn FnMut(),
@@ -979,7 +980,7 @@ fn send_after_liveness_check(
     request_received_at: Instant,
     checked: &mut bool,
     running: &AtomicBool,
-    shutdown: Option<&AtomicBool>,
+    shutdown: Option<&ShutdownFlag>,
     cancel: Option<&AtomicBool>,
     cutoff: Option<SendCutoff<'_>>,
     send: &mut dyn FnMut(),
@@ -1111,7 +1112,7 @@ pub struct TopicPublishVerb {
     single_shot_max_age: Duration,
     transport: Option<Arc<TransportManager>>,
     injectors: SharedInjectorCache,
-    shutdown: Option<Arc<AtomicBool>>,
+    shutdown: Option<Arc<ShutdownFlag>>,
     #[cfg(test)]
     post_send_delay: Option<Duration>,
     cutoff_clock: CutoffClock,
@@ -1192,7 +1193,7 @@ impl TopicPublishVerb {
     }
 
     /// Abort in-flight waits and repeated publishes when `shutdown` is set.
-    pub(crate) fn with_shutdown_flag(mut self, shutdown: Arc<AtomicBool>) -> Self {
+    pub(crate) fn with_shutdown_flag(mut self, shutdown: Arc<ShutdownFlag>) -> Self {
         self.shutdown = Some(shutdown);
         self
     }
@@ -2131,7 +2132,7 @@ impl VerbHandler for TopicPublishVerb {
 /// the live control lease re-checked under the lease's lock at the send.
 pub struct ServiceCallVerb {
     lease: EstopLease,
-    shutdown: Option<Arc<AtomicBool>>,
+    shutdown: Option<Arc<ShutdownFlag>>,
 }
 
 impl ServiceCallVerb {
@@ -2146,7 +2147,7 @@ impl ServiceCallVerb {
     }
 
     /// Refuse new calls and abort in-flight waits when `shutdown` is set.
-    pub(crate) fn with_shutdown_flag(mut self, shutdown: Arc<AtomicBool>) -> Self {
+    pub(crate) fn with_shutdown_flag(mut self, shutdown: Arc<ShutdownFlag>) -> Self {
         self.shutdown = Some(shutdown);
         self
     }
@@ -2913,7 +2914,7 @@ mod tests {
     #[test]
     fn watched_with_shutdown_aborts_immediately_when_shutdown_flag_fires() {
         let l = lease();
-        let shutdown = Arc::new(AtomicBool::new(false));
+        let shutdown = Arc::new(ShutdownFlag::new());
         let trigger = Arc::clone(&shutdown);
         let (_, stop) = watched_with_shutdown(
             &l,
@@ -2921,7 +2922,7 @@ mod tests {
             Some(Instant::now() + Duration::from_secs(5)),
             Some(&shutdown),
             |running| {
-                trigger.store(true, std::sync::atomic::Ordering::SeqCst);
+                trigger.request();
                 let until = Instant::now() + Duration::from_secs(2);
                 while running.load(std::sync::atomic::Ordering::Relaxed) && Instant::now() < until {
                     std::thread::sleep(Duration::from_millis(5));
@@ -2962,7 +2963,7 @@ mod tests {
     #[serial_test::serial]
     fn default_topic_publish_path_aborts_immediately_on_shutdown() {
         let l = lease();
-        let shutdown = Arc::new(AtomicBool::new(false));
+        let shutdown = Arc::new(ShutdownFlag::new());
         let trigger = Arc::clone(&shutdown);
         let verb = TopicPublishVerb::new(l).with_shutdown_flag(shutdown);
         let topic = format!("/c1_act/default_shutdown_{}", std::process::id());
@@ -2979,7 +2980,7 @@ mod tests {
                     std::thread::sleep(Duration::from_millis(5));
                 }
                 let shut_down = Instant::now();
-                trigger.store(true, std::sync::atomic::Ordering::SeqCst);
+                trigger.request();
                 shut_down
             }
         });
@@ -5067,7 +5068,8 @@ mod tests {
         );
 
         // Shutdown takes precedence over both cancel and cutoff, unless the watcher already stopped.
-        let shutdown = AtomicBool::new(true);
+        let shutdown = ShutdownFlag::new();
+        shutdown.request();
         assert_eq!(
             interrupted_send_stop(Some(&shutdown), Some(&cancel), Some(cutoff), false),
             Some(Stop::Shutdown)
@@ -5084,7 +5086,7 @@ mod tests {
         {
             let gate_lease = lease();
             let running = Arc::new(AtomicBool::new(true));
-            let shutdown = Arc::new(AtomicBool::new(false));
+            let shutdown = Arc::new(ShutdownFlag::new());
             let sent = Arc::new(std::sync::atomic::AtomicUsize::new(0));
             let (entered_tx, entered_rx) = std::sync::mpsc::channel();
 
@@ -5114,7 +5116,7 @@ mod tests {
             });
 
             entered_rx.recv().unwrap();
-            shutdown.store(true, Ordering::Release);
+            shutdown.request();
             drop(held);
 
             let outcome = publish.join().unwrap();
@@ -5144,7 +5146,7 @@ mod tests {
                 LivenessProbeOutcome::Alive
             });
             let running = Arc::new(AtomicBool::new(true));
-            let shutdown = Arc::new(AtomicBool::new(false));
+            let shutdown = Arc::new(ShutdownFlag::new());
             let sent = Arc::new(std::sync::atomic::AtomicUsize::new(0));
             let (entered_tx, entered_rx) = std::sync::mpsc::channel();
 
@@ -5174,7 +5176,7 @@ mod tests {
             });
 
             entered_rx.recv().unwrap();
-            shutdown.store(true, Ordering::Release);
+            shutdown.request();
             drop(held);
 
             let outcome = publish.join().unwrap();
@@ -5208,7 +5210,7 @@ mod tests {
                 LivenessProbeOutcome::Alive
             });
             let running = Arc::new(AtomicBool::new(true));
-            let shutdown = Arc::new(AtomicBool::new(false));
+            let shutdown = Arc::new(ShutdownFlag::new());
             let sent = Arc::new(std::sync::atomic::AtomicUsize::new(0));
             let request_received_at = Instant::now()
                 .checked_sub(Duration::from_secs(1))
@@ -5241,7 +5243,7 @@ mod tests {
             let held = gate_lease.lock().unwrap();
             probe_release.wait();
             probe_returning.wait();
-            shutdown.store(true, Ordering::Release);
+            shutdown.request();
             drop(held);
 
             let outcome = publish.join().unwrap();
@@ -5256,7 +5258,8 @@ mod tests {
 
     #[test]
     fn topic_publish_and_service_call_refuse_new_requests_when_shutdown_set() {
-        let shutdown = Arc::new(AtomicBool::new(true));
+        let shutdown = Arc::new(ShutdownFlag::new());
+        shutdown.request();
         let pub_verb = TopicPublishVerb::new(lease()).with_shutdown_flag(Arc::clone(&shutdown));
         let pub_err = pub_verb
             .execute(&json!({
@@ -5332,10 +5335,10 @@ mod tests {
 
         // Wait until gate.signal() has set the shutdown flag and is waiting on lease.lock().
         let wait_deadline = Instant::now() + Duration::from_secs(2);
-        while !flag.load(Ordering::Acquire) && Instant::now() < wait_deadline {
+        while !flag.is_requested() && Instant::now() < wait_deadline {
             std::thread::yield_now();
         }
-        assert!(flag.load(Ordering::Acquire), "shutdown flag must be set");
+        assert!(flag.is_requested(), "shutdown flag must be set");
 
         // While Sender 1 still holds lease.lock(), shutdown must NOT have committed yet.
         assert!(
@@ -5589,7 +5592,7 @@ mod tests {
             "shutdown wait must stay bounded, took {elapsed:?}"
         );
         assert!(
-            flag.load(Ordering::Acquire),
+            flag.is_requested(),
             "shutdown flag must still be set even if the lock wait timed out"
         );
         assert!(!gate.is_committed());
@@ -6119,7 +6122,7 @@ mod tests {
             let sub = process_mgr
                 .create_subscriber(&topic)
                 .expect("create_subscriber");
-            let shutdown = Arc::new(AtomicBool::new(false));
+            let shutdown = Arc::new(ShutdownFlag::new());
             let verb = TopicPublishVerb::new(lease()).with_shutdown_flag(Arc::clone(&shutdown));
             let topic_for_pub = topic.clone();
             let handle = std::thread::spawn(move || {
@@ -6147,7 +6150,7 @@ mod tests {
 
             // Signal shutdown while publish_message_gated is in its post-send linger.
             let signaled_at = Instant::now();
-            shutdown.store(true, Ordering::Release);
+            shutdown.request();
 
             let out = handle
                 .join()
@@ -6174,13 +6177,13 @@ mod tests {
             let sub = manager
                 .create_subscriber(&topic)
                 .expect("create_subscriber");
-            let shutdown = Arc::new(AtomicBool::new(false));
+            let shutdown = Arc::new(ShutdownFlag::new());
             let shutdown_hook = Arc::clone(&shutdown);
             let verb = TopicPublishVerb::new(lease())
                 .with_transport(Arc::clone(&manager))
                 .with_shutdown_flag(Arc::clone(&shutdown))
                 .with_after_last_send(Arc::new(move || {
-                    shutdown_hook.store(true, Ordering::Release);
+                    shutdown_hook.request();
                     std::thread::sleep(ESTOP_POLL * 4);
                 }));
 
@@ -6222,7 +6225,7 @@ mod tests {
             }
             .expect("create_subscriber");
 
-            let shutdown = Arc::new(AtomicBool::new(false));
+            let shutdown = Arc::new(ShutdownFlag::new());
             let mut verb = TopicPublishVerb::new(lease()).with_shutdown_flag(Arc::clone(&shutdown));
             if injected {
                 verb = verb.with_transport(Arc::clone(&injected_mgr));
@@ -6252,7 +6255,7 @@ mod tests {
                 "injected={injected}: subscriber must receive at least one frame before shutdown"
             );
 
-            shutdown.store(true, Ordering::Release);
+            shutdown.request();
 
             let err = handle
                 .join()

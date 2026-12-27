@@ -60,7 +60,7 @@
 use std::collections::BTreeSet;
 use std::net::SocketAddr;
 use std::path::{Path, PathBuf};
-use std::sync::atomic::AtomicBool;
+use std::sync::atomic::{AtomicU64, Ordering};
 use std::sync::{Arc, Mutex};
 
 use cerud::lease::ControlLease;
@@ -151,6 +151,78 @@ impl EmbeddedEstopNotifier {
         let engaged = self.lease.holds();
         (self.hook)(engaged);
     }
+
+    /// Synchronize the host hook unless `shutdown` is set once `delivery_lock`
+    /// is held, returning `false` without invoking the hook if refused. Used
+    /// for downstream-only `clear-estop` retries so a retry that waited on
+    /// `delivery_lock` cannot deliver `false` after shutdown is requested.
+    pub(crate) fn sync_unless_shutting_down(&self, shutdown: Option<&ShutdownFlag>) -> bool {
+        let _guard = self.delivery_lock.lock().unwrap_or_else(|e| e.into_inner());
+        if crate::act_verbs::is_shutting_down(shutdown) {
+            return false;
+        }
+        let engaged = self.lease.holds();
+        (self.hook)(engaged);
+        true
+    }
+}
+
+/// Shared host shutdown and `clear-estop` admission word.
+///
+/// Packs the host shutdown bit (bit 63) and a 63-bit `clear-estop` admission
+/// generation counter into one `AtomicU64` so shutdown (`fetch_or`) and
+/// `clear-estop` admission (`compare_exchange_weak`) are totally ordered in a
+/// single wait-free atomic step without holding any lock across disk I/O.
+#[derive(Debug, Default)]
+pub struct ShutdownFlag(AtomicU64);
+
+impl ShutdownFlag {
+    const SHUTDOWN_BIT: u64 = 1u64 << 63;
+    const CLEAR_GEN_MASK: u64 = !Self::SHUTDOWN_BIT;
+
+    /// Create a new shutdown flag with shutdown not requested.
+    pub const fn new() -> Self {
+        Self(AtomicU64::new(0))
+    }
+
+    /// Mark host shutdown as requested. Wait-free and idempotent.
+    pub fn request(&self) {
+        self.0.fetch_or(Self::SHUTDOWN_BIT, Ordering::SeqCst);
+    }
+
+    /// Return whether host shutdown has been requested.
+    pub fn is_requested(&self) -> bool {
+        (self.0.load(Ordering::Acquire) & Self::SHUTDOWN_BIT) != 0
+    }
+
+    /// Atomically order a `clear-estop` commit ahead of host shutdown.
+    ///
+    /// Returns `true` if the clear won the atomic step (shutdown bit was clear
+    /// and the admission generation counter was incremented), or `false` if
+    /// shutdown was already requested. Repeated clears each increment the lower
+    /// 63-bit generation counter without leaving any sticky committing state.
+    pub(crate) fn try_admit_clear(&self) -> bool {
+        let mut cur = self.0.load(Ordering::SeqCst);
+        loop {
+            if (cur & Self::SHUTDOWN_BIT) != 0 {
+                return false;
+            }
+            let next = cur.wrapping_add(1) & Self::CLEAR_GEN_MASK;
+            match self
+                .0
+                .compare_exchange_weak(cur, next, Ordering::SeqCst, Ordering::SeqCst)
+            {
+                Ok(_) => return true,
+                Err(observed) => cur = observed,
+            }
+        }
+    }
+
+    /// Current clear-admission generation counter (test inspection).
+    #[cfg(test)]
+    pub(crate) fn clear_generation(&self) -> u64 {
+        self.0.load(Ordering::SeqCst) & Self::CLEAR_GEN_MASK
+    }
 }
 
 /// Explicit opt-in embedded teleop + e-stop OpsHost profile for a library-hosted
@@ -164,7 +236,7 @@ impl EmbeddedEstopNotifier {
 pub struct EmbeddedTeleopProfile {
     allowed_publish_topics: BTreeSet<String>,
     estop_hook: Option<EmbeddedEstopHook>,
-    shutdown: Option<Arc<AtomicBool>>,
+    shutdown: Option<Arc<ShutdownFlag>>,
 }
 
 impl std::fmt::Debug for EmbeddedTeleopProfile {
@@ -221,9 +293,10 @@ impl EmbeddedTeleopProfile {
         self
     }
 
-    /// Attach a host shutdown flag; when set to `true`, any in-flight embedded
-    /// `topic-publish` waits and repeated sends abort immediately.
-    pub fn with_shutdown_flag(mut self, shutdown: Arc<AtomicBool>) -> Self {
+    /// Attach a host shutdown flag; once requested, any in-flight embedded
+    /// `topic-publish` waits and repeated sends abort immediately, and
+    /// `clear-estop` admission races shutdown on the same atomic word.
+    pub fn with_shutdown_flag(mut self, shutdown: Arc<ShutdownFlag>) -> Self {
         self.shutdown = Some(shutdown);
         self
     }
@@ -239,7 +312,7 @@ impl EmbeddedTeleopProfile {
     }
 
     /// The configured host shutdown flag, if any.
-    pub fn shutdown_flag(&self) -> Option<Arc<AtomicBool>> {
+    pub fn shutdown_flag(&self) -> Option<Arc<ShutdownFlag>> {
         self.shutdown.clone()
     }
 
@@ -267,7 +340,7 @@ pub(crate) enum OpsHost {
     Daemon {
         lease: EstopLease,
         rcpd: Option<Arc<RcpdEstop>>,
-        shutdown: Option<Arc<AtomicBool>>,
+        shutdown: Option<Arc<ShutdownFlag>>,
     },
     /// A library host: `restart`, `engage-estop` and the act verbs are refused
     /// by name, so it has no lease to engage and no rcpd to send to.
@@ -281,7 +354,7 @@ pub(crate) enum OpsHost {
         allowed_publish_topics: BTreeSet<String>,
         transport: Option<Arc<TransportManager>>,
         estop_notifier: Option<Arc<EmbeddedEstopNotifier>>,
-        shutdown: Option<Arc<AtomicBool>>,
+        shutdown: Option<Arc<ShutdownFlag>>,
     },
 }
 
@@ -315,7 +388,7 @@ impl OpsHost {
     /// Attach a host shutdown flag to a daemon ops host so in-flight repeating
     /// `topic-publish` loops abort and new `topic-publish`/`service-call`
     /// requests are refused immediately once stop is requested.
-    pub(crate) fn with_shutdown_flag(self, flag: Arc<AtomicBool>) -> Self {
+    pub(crate) fn with_shutdown_flag(self, flag: Arc<ShutdownFlag>) -> Self {
         match self {
             OpsHost::Daemon { lease, rcpd, .. } => OpsHost::Daemon {
                 lease,
@@ -327,7 +400,7 @@ impl OpsHost {
     }
 
     /// A clone of the daemon's or embedded teleop host's shutdown flag, if any.
-    pub(crate) fn shutdown_flag(&self) -> Option<Arc<AtomicBool>> {
+    pub(crate) fn shutdown_flag(&self) -> Option<Arc<ShutdownFlag>> {
         match self {
             OpsHost::Daemon { shutdown, .. } | OpsHost::EmbeddedTeleop { shutdown, .. } => {
                 shutdown.clone()
@@ -1110,7 +1183,7 @@ mod tests {
     #[tokio::test]
     async fn ops_host_daemon_preserves_shutdown_flag_through_with_rcpd_estop() {
         let dir = tempfile::tempdir().unwrap();
-        let flag = Arc::new(AtomicBool::new(false));
+        let flag = Arc::new(ShutdownFlag::new());
         let link = RcpLink::under(dir.path());
         let store = TrustStore::provision(
             cerulion_pairing::format::RobotId([5u8; 32]),
@@ -1141,7 +1214,6 @@ mod tests {
     #[test]
     fn signal_daemon_shutdown_finishes_within_bound_without_blocking_pool_or_second_wait() {
         use std::future::Future as _;
-        use std::sync::atomic::Ordering;
 
         use cerud::verbs::VerbHandler as _;
 
@@ -1178,7 +1250,7 @@ mod tests {
                 ),
                 "uncontended shutdown must commit synchronously without the blocking pool"
             );
-            assert!(uncontended_flag.load(Ordering::Acquire));
+            assert!(uncontended_flag.is_requested());
             assert!(uncontended_gate.is_committed());
 
             // 2. In-flight send releases lease.lock() while the blocking pool
@@ -1196,7 +1268,7 @@ mod tests {
                 "commit must wait while an in-flight send holds lease.lock()"
             );
             assert!(
-                flag.load(Ordering::Acquire),
+                flag.is_requested(),
                 "shutdown flag must be set synchronously on first poll"
             );
             assert!(
@@ -1274,7 +1346,7 @@ mod tests {
             );
             let first_elapsed = first_started.elapsed();
             assert!(!first_committed);
-            assert!(stalled_flag.load(Ordering::Acquire));
+            assert!(stalled_flag.is_requested());
             assert!(!stalled_gate.is_committed());
             assert!(
                 first_elapsed >= Duration::from_millis(200),

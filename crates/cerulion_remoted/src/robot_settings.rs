@@ -6,13 +6,13 @@
 //! requires the caller's own row to be an owner-account, non-cloud row
 //! ([`SharedTrust::set_allow_cloud`]).
 
-use std::sync::atomic::AtomicBool;
 use std::sync::Arc;
 
 use cerud::error::{CerudError, CerudResult};
 use cerud::transport::CallerIdentity;
 use cerud::verbs::VerbHandler;
 
+use crate::host::ShutdownFlag;
 use crate::pairing_verbs::caller_device_key;
 use crate::trust::{SetAllowCloudError, SharedTrust};
 use crate::verbs;
@@ -21,7 +21,7 @@ use crate::verbs;
 /// is `{"allow_cloud": bool}` with the value now in force.
 pub struct CloudAccessVerb {
     shared: SharedTrust,
-    shutdown: Option<Arc<AtomicBool>>,
+    shutdown: Option<Arc<ShutdownFlag>>,
 }
 
 impl CloudAccessVerb {
@@ -33,7 +33,7 @@ impl CloudAccessVerb {
         }
     }
 
-    pub(crate) fn with_shutdown_flag(mut self, shutdown: Arc<AtomicBool>) -> Self {
+    pub(crate) fn with_shutdown_flag(mut self, shutdown: Arc<ShutdownFlag>) -> Self {
         self.shutdown = Some(shutdown);
         self
     }

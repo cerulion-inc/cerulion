@@ -381,7 +381,7 @@ impl SharedTrust {
         &self,
         device_key: &[u8; 32],
         allow: bool,
-        shutdown: Option<&std::sync::atomic::AtomicBool>,
+        shutdown: Option<&crate::host::ShutdownFlag>,
     ) -> Result<(), SetAllowCloudError> {
         self.set_allow_cloud_inner(device_key, allow, shutdown, || {})
     }
@@ -390,7 +390,7 @@ impl SharedTrust {
         &self,
         device_key: &[u8; 32],
         allow: bool,
-        shutdown: Option<&std::sync::atomic::AtomicBool>,
+        shutdown: Option<&crate::host::ShutdownFlag>,
         before_writer_lock: impl FnOnce(),
     ) -> Result<(), SetAllowCloudError> {
         if crate::act_verbs::is_shutting_down(shutdown) {
@@ -1555,8 +1555,6 @@ mod tests {
 
     #[test]
     fn cloud_access_mutation_waiting_on_writer_lock_is_refused_after_shutdown() {
-        use std::sync::atomic::{AtomicBool, Ordering};
-
         let dir = tempfile::tempdir().unwrap();
         let shared = provision(dir.path());
         let owner_desk = [0x44u8; 32];
@@ -1565,7 +1563,7 @@ mod tests {
             .unwrap();
         assert!(shared.allow_cloud(), "baseline default is allow_cloud=true");
 
-        let shutdown = Arc::new(AtomicBool::new(false));
+        let shutdown = Arc::new(crate::host::ShutdownFlag::new());
         let shutdown_bg = Arc::clone(&shutdown);
         let shared_bg = shared.clone();
 
@@ -1583,7 +1581,7 @@ mod tests {
         entered_rx
             .recv_timeout(std::time::Duration::from_secs(5))
             .unwrap();
-        shutdown.store(true, Ordering::Release);
+        shutdown.request();
         drop(writer_guard);
 
         let err = handle.join().unwrap().expect_err(

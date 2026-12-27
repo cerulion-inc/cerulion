@@ -31,6 +31,7 @@
 //! [`RemotedClock`], the robot's trusted clock — never a client-supplied time.
 
 use std::collections::HashMap;
+#[cfg(test)]
 use std::sync::atomic::AtomicBool;
 use std::sync::{Arc, Mutex};
 
@@ -810,7 +811,7 @@ pub struct ClearEstopVerb {
     lease: EstopLease,
     rcpd: Option<Arc<RcpdEstop>>,
     estop_notifier: Option<Arc<crate::host::EmbeddedEstopNotifier>>,
-    shutdown: Option<Arc<AtomicBool>>,
+    shutdown: Option<Arc<crate::host::ShutdownFlag>>,
     #[cfg(test)]
     on_before_sync: Option<Arc<dyn Fn() + Send + Sync>>,
 }
@@ -846,7 +847,7 @@ impl ClearEstopVerb {
 
     /// Wire a host shutdown flag; once set, `clear-estop` is refused before
     /// modifying the latch or syncing downstream targets.
-    pub(crate) fn with_shutdown_flag(mut self, shutdown: Arc<AtomicBool>) -> Self {
+    pub(crate) fn with_shutdown_flag(mut self, shutdown: Arc<crate::host::ShutdownFlag>) -> Self {
         self.shutdown = Some(shutdown);
         self
     }
@@ -939,16 +940,31 @@ impl VerbHandler for ClearEstopVerb {
             hook();
         }
         if let Some(notifier) = &self.estop_notifier {
-            if !committed_local && crate::act_verbs::is_shutting_down(self.shutdown.as_deref()) {
+            if committed_local {
+                notifier.sync();
+            } else if !notifier.sync_unless_shutting_down(self.shutdown.as_deref()) {
                 return Err(crate::act_verbs::shutdown_refusal(verbs::CLEAR_ESTOP));
             }
-            notifier.sync();
         }
         let rcpd_status = if let Some(rcpd) = &self.rcpd {
-            if !committed_local && crate::act_verbs::is_shutting_down(self.shutdown.as_deref()) {
-                return Err(crate::act_verbs::shutdown_refusal(verbs::CLEAR_ESTOP));
+            if committed_local {
+                Some(rcpd.clear_sync(&clearer, reason, outcome.seen_seq, &self.lease))
+            } else {
+                if crate::act_verbs::is_shutting_down(self.shutdown.as_deref()) {
+                    return Err(crate::act_verbs::shutdown_refusal(verbs::CLEAR_ESTOP));
+                }
+                let status = rcpd.clear_sync_for_retry(
+                    &clearer,
+                    reason,
+                    outcome.seen_seq,
+                    &self.lease,
+                    self.shutdown.clone(),
+                );
+                if status.refused_for_shutdown {
+                    return Err(crate::act_verbs::shutdown_refusal(verbs::CLEAR_ESTOP));
+                }
+                Some(status)
             }
-            Some(rcpd.clear_sync(&clearer, reason, outcome.seen_seq, &self.lease))
         } else {
             None
         };
@@ -1238,5 +1254,80 @@ mod tests {
         assert!(!latch_path.exists());
         assert!(!clearing_path.exists());
         assert_eq!(*observed.lock().unwrap(), vec![false]);
+    }
+
+    #[test]
+    fn clear_estop_downstream_retry_waiting_on_notifier_delivery_lock_refuses_after_shutdown() {
+        let dir = tempfile::tempdir().unwrap();
+        let latch_path = dir.path().join("estop.latch");
+        let lease = EstopLease::open(
+            Arc::new(Mutex::new(ControlLease::with_default_window())),
+            latch_path,
+            RemotedClock::fixed(1_000_000_000),
+        );
+        assert!(!lease.holds());
+
+        let caller = CallerIdentity::verified(hex::encode([0x3bu8; 32]));
+        let gate = crate::act_verbs::DaemonShutdownGate::new(lease.clone());
+
+        let (in_hook_tx, in_hook_rx) = std::sync::mpsc::channel();
+        let (release_hook_tx, release_hook_rx) = std::sync::mpsc::channel();
+        let release_hook_rx = Arc::new(Mutex::new(Some(release_hook_rx)));
+        let observed = Arc::new(Mutex::new(Vec::<bool>::new()));
+        let seen = Arc::clone(&observed);
+        let gate_in_hook = gate.clone();
+
+        let notifier = Arc::new(crate::host::EmbeddedEstopNotifier::new(
+            lease.clone(),
+            Arc::new(move |engaged| {
+                seen.lock().unwrap().push(engaged);
+                if let Some(rx) = release_hook_rx.lock().unwrap().take() {
+                    let _ = in_hook_tx.send(());
+                    let _ = rx.recv_timeout(std::time::Duration::from_secs(5));
+                    // Request shutdown while still holding `delivery_lock`.
+                    gate_in_hook.request();
+                }
+            }),
+        ));
+
+        // Thread 1 acquires `delivery_lock` via `notifier.sync()`.
+        let notifier_t1 = Arc::clone(&notifier);
+        let t1 = std::thread::spawn(move || notifier_t1.sync());
+        in_hook_rx
+            .recv_timeout(std::time::Duration::from_secs(5))
+            .unwrap();
+
+        // Thread 2 runs a downstream-only retry (`was_engaged == false`, no
+        // durable latch), passes admission and `clear_with_shutdown` while
+        // shutdown is still false, and enters `sync_unless_shutting_down` where
+        // it waits on `delivery_lock`.
+        let (retry_entering_tx, retry_entering_rx) = std::sync::mpsc::channel();
+        let verb = ClearEstopVerb::new(lease)
+            .with_estop_notifier(Arc::clone(&notifier))
+            .with_shutdown_flag(gate.flag())
+            .with_on_before_sync_for_test(move || {
+                let _ = retry_entering_tx.send(());
+            });
+        let t2 =
+            std::thread::spawn(move || verb.execute_with_caller(&caller, &serde_json::json!({})));
+        retry_entering_rx
+            .recv_timeout(std::time::Duration::from_secs(5))
+            .unwrap();
+
+        // Release Thread 1: it sets shutdown before dropping `delivery_lock`.
+        let _ = release_hook_tx.send(());
+        t1.join().unwrap();
+
+        let err = t2.join().unwrap().unwrap_err();
+        assert!(
+            err.to_string()
+                .contains("the host is shutting down; refusing clear-estop"),
+            "unexpected error: {err}"
+        );
+        assert_eq!(
+            observed.lock().unwrap().len(),
+            1,
+            "downstream retry waiting on delivery_lock must not invoke hook after shutdown"
+        );
     }
 }

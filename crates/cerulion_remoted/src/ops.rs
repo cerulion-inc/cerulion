@@ -863,11 +863,11 @@ fn verb_registry(
 /// start answers `unavailable: ` followed by [`RESTART_STOPPED_SHUTTING_DOWN`].
 struct EstopRestartGate {
     lease: EstopLease,
-    shutdown: Option<Arc<AtomicBool>>,
+    shutdown: Option<Arc<crate::host::ShutdownFlag>>,
 }
 
 impl EstopRestartGate {
-    fn new(lease: EstopLease, shutdown: Option<Arc<AtomicBool>>) -> Self {
+    fn new(lease: EstopLease, shutdown: Option<Arc<crate::host::ShutdownFlag>>) -> Self {
         Self { lease, shutdown }
     }
 }

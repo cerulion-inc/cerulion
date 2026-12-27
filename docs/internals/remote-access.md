@@ -856,12 +856,19 @@ runs), and the daemon refuses `clear-estop`, `acquire-lease`, `renew-lease`,
 `release-lease`, mutating `cloud-access`, `topic-publish`, and `service-call`
 while `engage-estop` still works; `OpsHost::EmbeddedTeleop` refuses
 `clear-estop`, `topic-publish`, and mutating `cloud-access` when its shutdown
-flag is set. For `clear-estop`, unlinking `estop.latch.clearing` (or clearing
-memory when no latch file is configured) is the single commit point: refusal
-before that point leaves the latch engaged on disk, whereas after commit the
-clear completes and downstream notifier/`rcpd` sync runs and returns success
-without rollback (downstream-only retries when neither memory nor a durable
-latch/marker was cleared still check shutdown before syncing). A
+flag is set. For `clear-estop`, host shutdown and clear admission share one
+`AtomicU64` word (`ShutdownFlag`: bit 63 = shutdown bit set via wait-free
+`fetch_or`, lower 63 bits = clear admission generation counter incremented via
+CAS while bit 63 is clear). The atomic admission step (`try_admit_clear`)
+immediately before unlinking `estop.latch.clearing` (or under `self.lease`
+immediately before clearing memory when no durable marker is removed) is the
+single commit point: losing the atomic step refuses and renames the marker back
+(leaving the fail-closed marker on disk if rename fails), whereas winning the
+atomic step orders the clear ahead of shutdown so unlink/sync proceeds without
+rollback (unlink/sync errors and concurrent `engage-estop` overtakes keep their
+normal handling). Downstream-only retries when neither memory nor a durable
+latch/marker was cleared still check shutdown under the notifier's delivery lock
+and before `rcpd` sends `tools/call` `estop_clear`. A
 library host still refuses `restart` by name. The session reader engages the
 latch through `EstopLease::engage` for an
 authorized `RcpClass::Estop` message right after `rcp_authorize`, before the

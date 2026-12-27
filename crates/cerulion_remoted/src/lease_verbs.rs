@@ -7,7 +7,7 @@
 //! roles are derived exclusively from the live [`SharedTrust`] access row for
 //! the TLS-authenticated device key, never from client-supplied arguments.
 
-use std::sync::atomic::AtomicBool;
+use crate::host::ShutdownFlag;
 use std::sync::Arc;
 
 use cerud::error::{CerudError, CerudResult};
@@ -104,7 +104,7 @@ pub struct AcquireLeaseVerb {
     lease: EstopLease,
     shared: SharedTrust,
     clock: RemotedClock,
-    shutdown: Option<Arc<AtomicBool>>,
+    shutdown: Option<Arc<ShutdownFlag>>,
 }
 
 impl AcquireLeaseVerb {
@@ -119,7 +119,7 @@ impl AcquireLeaseVerb {
         }
     }
 
-    pub(crate) fn with_shutdown_flag(mut self, shutdown: Arc<AtomicBool>) -> Self {
+    pub(crate) fn with_shutdown_flag(mut self, shutdown: Arc<ShutdownFlag>) -> Self {
         self.shutdown = Some(shutdown);
         self
     }
@@ -278,7 +278,7 @@ struct RenewLeaseArgs {
 pub struct RenewLeaseVerb {
     lease: EstopLease,
     clock: RemotedClock,
-    shutdown: Option<Arc<AtomicBool>>,
+    shutdown: Option<Arc<ShutdownFlag>>,
 }
 
 impl RenewLeaseVerb {
@@ -291,7 +291,7 @@ impl RenewLeaseVerb {
         }
     }
 
-    pub(crate) fn with_shutdown_flag(mut self, shutdown: Arc<AtomicBool>) -> Self {
+    pub(crate) fn with_shutdown_flag(mut self, shutdown: Arc<ShutdownFlag>) -> Self {
         self.shutdown = Some(shutdown);
         self
     }
@@ -392,7 +392,7 @@ struct ReleaseLeaseArgs {
 /// `release-lease`: explicitly release the caller's active control lease.
 pub struct ReleaseLeaseVerb {
     lease: EstopLease,
-    shutdown: Option<Arc<AtomicBool>>,
+    shutdown: Option<Arc<ShutdownFlag>>,
 }
 
 impl ReleaseLeaseVerb {
@@ -405,7 +405,7 @@ impl ReleaseLeaseVerb {
         }
     }
 
-    pub(crate) fn with_shutdown_flag(mut self, shutdown: Arc<AtomicBool>) -> Self {
+    pub(crate) fn with_shutdown_flag(mut self, shutdown: Arc<ShutdownFlag>) -> Self {
         self.shutdown = Some(shutdown);
         self
     }

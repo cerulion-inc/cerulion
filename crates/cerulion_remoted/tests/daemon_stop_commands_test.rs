@@ -811,7 +811,7 @@ async fn embedded_teleop_refuses_clear_estop_when_shutdown_flag_set() {
         &[public(DESK_SEED_EMBEDDED)],
     );
     let latch_path = root.path().join("remoted/estop.latch");
-    let shutdown_flag = Arc::new(AtomicBool::new(false));
+    let shutdown_flag = Arc::new(cerulion_remoted::ShutdownFlag::new());
     let hook_events = Arc::new(Mutex::new(Vec::<bool>::new()));
     let hook_seen = Arc::clone(&hook_events);
 
@@ -875,7 +875,7 @@ async fn embedded_teleop_refuses_clear_estop_when_shutdown_flag_set() {
     assert_eq!(*hook_events.lock().unwrap(), vec![true, false, true]);
 
     // Signal host shutdown through the EmbeddedTeleopProfile flag.
-    shutdown_flag.store(true, Ordering::Release);
+    shutdown_flag.request();
 
     let latch_post = latch_path.clone();
     bounded(

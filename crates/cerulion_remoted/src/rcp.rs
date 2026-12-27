@@ -2446,6 +2446,9 @@ pub(crate) struct RcpdClearStatus {
     /// Diagnostic reason when `cerulion-rcpd` could not be cleared (for example
     /// unreachable, `limits.estop_clear: operator`, or overtaken by an engage).
     pub(crate) error: Option<String>,
+    /// True when a downstream-only retry was aborted before sending
+    /// `estop_clear` because host shutdown was requested.
+    pub(crate) refused_for_shutdown: bool,
 }
 
 /// Who triggered an ops-to-rcpd `estop` delivery.
@@ -2771,7 +2774,29 @@ impl RcpdEstop {
         seen_seq: u64,
         lease: &EstopLease,
     ) -> RcpdClearStatus {
-        self.clear_sync_with_wait(clearer, reason, seen_seq, lease, OPS_ESTOP_CLEAR_WAIT)
+        self.clear_sync_with_wait(clearer, reason, seen_seq, lease, OPS_ESTOP_CLEAR_WAIT, None)
+    }
+
+    /// [`Self::clear_sync`] for a downstream-only retry (when nothing local was
+    /// committed): observes `shutdown` before cancelling pre-clear deliveries
+    /// and again immediately before sending `tools/call` `estop_clear` after
+    /// MCP session initialization.
+    pub(crate) fn clear_sync_for_retry(
+        self: &Arc<Self>,
+        clearer: &[u8; 32],
+        reason: &str,
+        seen_seq: u64,
+        lease: &EstopLease,
+        shutdown: Option<Arc<crate::host::ShutdownFlag>>,
+    ) -> RcpdClearStatus {
+        self.clear_sync_with_wait(
+            clearer,
+            reason,
+            seen_seq,
+            lease,
+            OPS_ESTOP_CLEAR_WAIT,
+            shutdown,
+        )
     }
 
     fn clear_sync_with_wait(
@@ -2781,7 +2806,15 @@ impl RcpdEstop {
         seen_seq: u64,
         lease: &EstopLease,
         clear_wait: Duration,
+        shutdown: Option<Arc<crate::host::ShutdownFlag>>,
     ) -> RcpdClearStatus {
+        if crate::act_verbs::is_shutting_down(shutdown.as_deref()) {
+            return RcpdClearStatus {
+                cleared: false,
+                error: Some("the host is shutting down; refusing clear-estop".to_string()),
+                refused_for_shutdown: true,
+            };
+        }
         {
             let mut period = self
                 .owing
@@ -2792,6 +2825,14 @@ impl RcpdEstop {
                 return RcpdClearStatus {
                     cleared: false,
                     error: Some("overtaken by a concurrent e-stop".to_string()),
+                    refused_for_shutdown: false,
+                };
+            }
+            if crate::act_verbs::is_shutting_down(shutdown.as_deref()) {
+                return RcpdClearStatus {
+                    cleared: false,
+                    error: Some("the host is shutting down; refusing clear-estop".to_string()),
+                    refused_for_shutdown: true,
                 };
             }
             // Fence out any older engage (even one that has not yet called
@@ -2821,6 +2862,7 @@ impl RcpdEstop {
             .then(|| format_estop_gen(self.fence.lease_epoch, seen_seq));
         let lease_for_task = lease.clone();
         let rcpd_for_task = Arc::clone(self);
+        let shutdown_for_task = shutdown.clone();
         let (tx, rx) = std::sync::mpsc::sync_channel(1);
         self.runtime.spawn(async move {
             // Ensure that however this clear task settles (success, error,
@@ -2851,7 +2893,7 @@ impl RcpdEstop {
 
             let outcome = match tokio::time::timeout(clear_wait, async {
                 match target.upstream(caller) {
-                    Err(reason) => Err(reason),
+                    Err(reason) => Err(EstopClearSessionErr::Other(reason)),
                     Ok(upstream) => {
                         let res = estop_clear_session(
                             &upstream,
@@ -2860,6 +2902,7 @@ impl RcpdEstop {
                             &lease_for_task,
                             seen_seq,
                             estop_gen_header.as_deref(),
+                            shutdown_for_task.as_deref(),
                         )
                         .await;
                         if upstream.session_id().is_some() {
@@ -2874,10 +2917,10 @@ impl RcpdEstop {
             .await
             {
                 Ok(res) => res,
-                Err(_) => Err(format!(
+                Err(_) => Err(EstopClearSessionErr::Other(format!(
                     "rcpd clear-estop sync timed out after {}ms",
                     clear_wait.as_millis()
-                )),
+                ))),
             };
             drop(_restore);
             let _ = tx.send(outcome);
@@ -2887,10 +2930,10 @@ impl RcpdEstop {
         // settles and runs its restoration guard before we reply.
         let result = match rx.recv_timeout(clear_wait + Duration::from_secs(1)) {
             Ok(outcome) => outcome,
-            Err(_) => Err(format!(
+            Err(_) => Err(EstopClearSessionErr::Other(format!(
                 "rcpd clear-estop sync timed out after {}ms",
                 clear_wait.as_millis()
-            )),
+            ))),
         };
 
         if lease.engage_seq() != seen_seq || lease.holds() {
@@ -2902,6 +2945,7 @@ impl RcpdEstop {
             return RcpdClearStatus {
                 cleared: false,
                 error: Some("overtaken by a concurrent e-stop".to_string()),
+                refused_for_shutdown: false,
             };
         }
 
@@ -2914,9 +2958,15 @@ impl RcpdEstop {
                 RcpdClearStatus {
                     cleared: true,
                     error: None,
+                    refused_for_shutdown: false,
                 }
             }
-            Err(err) => {
+            Err(EstopClearSessionErr::ShuttingDown) => RcpdClearStatus {
+                cleared: false,
+                error: Some("the host is shutting down; refusing clear-estop".to_string()),
+                refused_for_shutdown: true,
+            },
+            Err(EstopClearSessionErr::Other(err)) => {
                 tracing::warn!(
                     by = %hex::encode(clearer),
                     error = %err,
@@ -2925,6 +2975,7 @@ impl RcpdEstop {
                 RcpdClearStatus {
                     cleared: false,
                     error: Some(err),
+                    refused_for_shutdown: false,
                 }
             }
         }
@@ -3217,10 +3268,17 @@ async fn estop_session(
     estop_attempt_outcome(&rpc_result(&answer, ESTOP_TOOL)?)
 }
 
+enum EstopClearSessionErr {
+    ShuttingDown,
+    Other(String),
+}
+
 /// Send one `estop_clear` MCP tool call on `upstream` for an authorized
 /// `clear-estop`, checking that no concurrent engage arrived on `lease` before
 /// sending the tool call and attaching [`ESTOP_GEN_HEADER`] so rcpd enforces
-/// generation ordering inside its latch lock.
+/// generation ordering inside its latch lock. When `shutdown` is `Some`
+/// (downstream-only retry), also aborts before sending `estop_clear` if host
+/// shutdown was requested during session initialization.
 async fn estop_clear_session(
     upstream: &Upstream,
     reason: &str,
@@ -3228,7 +3286,8 @@ async fn estop_clear_session(
     lease: &EstopLease,
     seen_seq: u64,
     estop_gen: Option<&str>,
-) -> Result<(), String> {
+    shutdown: Option<&crate::host::ShutdownFlag>,
+) -> Result<(), EstopClearSessionErr> {
     let initialize = json!({
         "jsonrpc": "2.0",
         "id": OPS_ESTOP_INITIALIZE_ID,
@@ -3240,14 +3299,24 @@ async fn estop_clear_session(
         },
     });
     let answer = ops_estop_post(upstream, &initialize, answer_timeout, None)
-        .await?
-        .ok_or_else(|| "rcpd answered initialize with no body".to_string())?;
-    rpc_result(&answer, "initialize")?;
+        .await
+        .map_err(EstopClearSessionErr::Other)?
+        .ok_or_else(|| {
+            EstopClearSessionErr::Other("rcpd answered initialize with no body".to_string())
+        })?;
+    rpc_result(&answer, "initialize").map_err(EstopClearSessionErr::Other)?;
     record_protocol(upstream, initialize.get("id"), &answer);
     let initialized = json!({ "jsonrpc": "2.0", "method": "notifications/initialized" });
-    ops_estop_post(upstream, &initialized, answer_timeout, None).await?;
+    ops_estop_post(upstream, &initialized, answer_timeout, None)
+        .await
+        .map_err(EstopClearSessionErr::Other)?;
     if lease.engage_seq() != seen_seq || lease.holds() {
-        return Err("overtaken by a concurrent e-stop".to_string());
+        return Err(EstopClearSessionErr::Other(
+            "overtaken by a concurrent e-stop".to_string(),
+        ));
+    }
+    if crate::act_verbs::is_shutting_down(shutdown) {
+        return Err(EstopClearSessionErr::ShuttingDown);
     }
     let call = json!({
         "jsonrpc": "2.0",
@@ -3256,9 +3325,17 @@ async fn estop_clear_session(
         "params": { "name": ESTOP_CLEAR_TOOL, "arguments": { "reason": reason } },
     });
     let answer = ops_estop_post(upstream, &call, answer_timeout, estop_gen)
-        .await?
-        .ok_or_else(|| "rcpd answered the estop_clear call with no body".to_string())?;
-    estop_clear_outcome(&rpc_result(&answer, ESTOP_CLEAR_TOOL)?)
+        .await
+        .map_err(EstopClearSessionErr::Other)?
+        .ok_or_else(|| {
+            EstopClearSessionErr::Other(
+                "rcpd answered the estop_clear call with no body".to_string(),
+            )
+        })?;
+    estop_clear_outcome(
+        &rpc_result(&answer, ESTOP_CLEAR_TOOL).map_err(EstopClearSessionErr::Other)?,
+    )
+    .map_err(EstopClearSessionErr::Other)
 }
 
 /// Validate rcpd's `estop_clear` tool result: succeeds when `isError` is not
@@ -6121,6 +6198,7 @@ mod tests {
                 cleared.seen_seq,
                 &lease_for_clear,
                 Duration::from_millis(50),
+                None,
             )
         })
         .await
@@ -6189,6 +6267,7 @@ mod tests {
                 cleared.seen_seq,
                 &lease_for_clear,
                 Duration::from_millis(150),
+                None,
             )
         })
         .await
@@ -6487,9 +6566,12 @@ mod tests {
         assert!(lease.holds());
         assert!(latch_path.exists());
 
-        let engage_verb = crate::pairing_verbs::EngageEstopVerb::new(lease.clone())
-            .with_estop_notifier(Arc::clone(&notifier))
-            .with_rcpd_estop(Arc::clone(&rcpd));
+        let engage_verb = crate::pairing_verbs::EngageEstopVerb::with_capture_ask(
+            lease.clone(),
+            Arc::new(NoCapture),
+        )
+        .with_estop_notifier(Arc::clone(&notifier))
+        .with_rcpd_estop(Arc::clone(&rcpd));
         let clear_verb = crate::pairing_verbs::ClearEstopVerb::new(lease.clone())
             .with_estop_notifier(Arc::clone(&notifier))
             .with_rcpd_estop(Arc::clone(&rcpd))
@@ -6587,7 +6669,10 @@ mod tests {
         // clear_sync is in flight, then the daemon exits before rcpd delivery
         // completes -> restarted daemon loads `estop.latch` engaged and startup
         // `rcpd.send_startup(...)` reconciles rcpd back to engaged.
-        let engage_verb = crate::pairing_verbs::EngageEstopVerb::new(restarted_a.clone());
+        let engage_verb = crate::pairing_verbs::EngageEstopVerb::with_capture_ask(
+            restarted_a.clone(),
+            Arc::new(NoCapture),
+        );
         let engaged = engage_verb
             .execute_with_caller(&engager, &json!({ "reason": "engage before crash" }))
             .unwrap();
@@ -6633,5 +6718,140 @@ mod tests {
             "startup reconciliation must deliver tools/call estop to rcpd"
         );
         rcpd_b.shut_down().await;
+    }
+
+    #[tokio::test(flavor = "multi_thread")]
+    async fn downstream_retry_clear_estop_aborts_before_sending_estop_clear_when_shutdown_arrives_during_rcpd_init(
+    ) {
+        use cerud::transport::CallerIdentity;
+        use cerud::verbs::VerbHandler;
+        use tokio::io::{AsyncReadExt, AsyncWriteExt};
+
+        let dir = tempfile::tempdir().unwrap();
+        let latch_path = dir.path().join("estop.latch");
+        let lease = EstopLease::open(
+            Arc::new(Mutex::new(ControlLease::new(1_000_000_000))),
+            latch_path,
+            crate::clock::RemotedClock::fixed(1_000_000),
+        );
+        // Memory is clear and no durable latch/marker exists -> downstream-only retry.
+        assert!(!lease.holds());
+
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let addr = listener.local_addr().unwrap();
+        let rcpd = Arc::new(RcpdEstop::new_with_epoch(
+            &RcpLink {
+                addr,
+                token_file: write_token(dir.path(), "token"),
+                limits: RcpLimits::default(),
+            },
+            bare_trust(),
+            tokio::runtime::Handle::current(),
+            lease.epoch(),
+        ));
+        let gate = crate::act_verbs::DaemonShutdownGate::new(lease.clone());
+
+        let saw_estop_clear = Arc::new(std::sync::atomic::AtomicBool::new(false));
+        let saw_estop_clear_srv = Arc::clone(&saw_estop_clear);
+        let gate_srv = gate.clone();
+        let server_task = tokio::spawn(async move {
+            async fn read_http(conn: &mut tokio::net::TcpStream) -> String {
+                let mut buf = Vec::new();
+                let mut chunk = [0u8; 4096];
+                loop {
+                    if let Some(end) = buf.windows(4).position(|w| w == b"\r\n\r\n") {
+                        let head = String::from_utf8_lossy(&buf[..end]).to_ascii_lowercase();
+                        let len = head
+                            .lines()
+                            .find_map(|l| l.strip_prefix("content-length:"))
+                            .map_or(0, |v| v.trim().parse::<usize>().unwrap());
+                        if buf.len() >= end + 4 + len {
+                            return String::from_utf8_lossy(&buf).into_owned();
+                        }
+                    }
+                    match conn.read(&mut chunk).await {
+                        Ok(0) | Err(_) => return String::from_utf8_lossy(&buf).into_owned(),
+                        Ok(n) => buf.extend_from_slice(&chunk[..n]),
+                    }
+                }
+            }
+
+            // Handle `initialize`, `notifications/initialized`, and `DELETE` (session cleanup).
+            for _ in 0..4 {
+                let Ok(Ok((mut conn, _))) =
+                    tokio::time::timeout(Duration::from_secs(5), listener.accept()).await
+                else {
+                    break;
+                };
+                let req = read_http(&mut conn).await;
+                if req.contains("\"estop_clear\"") {
+                    saw_estop_clear_srv.store(true, Ordering::SeqCst);
+                }
+                if req.starts_with("DELETE ") {
+                    let _ = conn
+                        .write_all(
+                            b"HTTP/1.1 200 OK\r\nContent-Length: 0\r\nConnection: close\r\n\r\n",
+                        )
+                        .await;
+                    break;
+                }
+                if req.contains("\"method\":\"initialize\"") {
+                    let body = serde_json::to_string(&json!({
+                        "jsonrpc": "2.0",
+                        "id": OPS_ESTOP_INITIALIZE_ID,
+                        "result": {
+                            "protocolVersion": OPS_ESTOP_PROTOCOL,
+                            "capabilities": {},
+                            "serverInfo": { "name": "stand-in", "version": "0.0.0" }
+                        }
+                    }))
+                    .unwrap();
+                    let resp = format!(
+                        "HTTP/1.1 200 OK\r\nContent-Type: application/json\r\nMcp-Session-Id: sess-1\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{}",
+                        body.len(),
+                        body
+                    );
+                    let _ = conn.write_all(resp.as_bytes()).await;
+                } else if req.contains("\"method\":\"notifications/initialized\"") {
+                    // Request shutdown during rcpd initialization, before the client
+                    // can proceed to send `tools/call` `estop_clear`.
+                    gate_srv.request();
+                    let _ = conn
+                        .write_all(b"HTTP/1.1 202 Accepted\r\nContent-Length: 0\r\nConnection: close\r\n\r\n")
+                        .await;
+                } else {
+                    let _ = conn
+                        .write_all(
+                            b"HTTP/1.1 200 OK\r\nContent-Length: 0\r\nConnection: close\r\n\r\n",
+                        )
+                        .await;
+                }
+            }
+        });
+
+        let caller = CallerIdentity::verified(hex::encode([0x55u8; 32]));
+        let verb = crate::pairing_verbs::ClearEstopVerb::new(lease)
+            .with_rcpd_estop(Arc::clone(&rcpd))
+            .with_shutdown_flag(gate.flag());
+        let err = tokio::task::spawn_blocking(move || {
+            verb.execute_with_caller(&caller, &json!({ "reason": "downstream retry" }))
+        })
+        .await
+        .unwrap()
+        .expect_err("downstream-only retry must refuse when shutdown fires during rcpd init");
+
+        assert!(
+            err.to_string()
+                .contains("the host is shutting down; refusing clear-estop"),
+            "unexpected error: {err}"
+        );
+        within("stand-in server finishes", server_task)
+            .await
+            .unwrap();
+        assert!(
+            !saw_estop_clear.load(Ordering::SeqCst),
+            "downstream-only retry must not send estop_clear after shutdown fires during init"
+        );
+        rcpd.shut_down().await;
     }
 }
