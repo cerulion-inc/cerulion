@@ -897,3 +897,17 @@ iceoryx2-pal-configuration = { git = "https://github.com/cerulion-inc/iceoryx2",
 iceoryx2-pal-os-api = { git = "https://github.com/cerulion-inc/iceoryx2", rev = "f8af8ffb7f4f2ade0b21ca107dc4a4ec46b27c17" }
 iceoryx2-pal-posix = { git = "https://github.com/cerulion-inc/iceoryx2", rev = "f8af8ffb7f4f2ade0b21ca107dc4a4ec46b27c17" }
 iceoryx2-pal-print = { git = "https://github.com/cerulion-inc/iceoryx2", rev = "f8af8ffb7f4f2ade0b21ca107dc4a4ec46b27c17" }
+
+# Trim debuginfo in dev and test builds (the test profile inherits from dev).
+# Keeps file:line backtraces for workspace crates while dropping multi-GB DWARF
+# variable tables from third-party dependencies and build scripts, matching
+# CI's CARGO_PROFILE_DEV_DEBUG=line-tables-only. Override for a debugger
+# session with CARGO_PROFILE_DEV_DEBUG=2.
+[profile.dev]
+debug = "line-tables-only"
+
+[profile.dev.package."*"]
+debug = false
+
+[profile.dev.build-override]
+debug = false
