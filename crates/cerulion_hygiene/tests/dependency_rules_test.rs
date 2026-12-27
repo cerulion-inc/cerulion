@@ -1639,8 +1639,21 @@ fn the_permissive_crates_reach_no_agpl_crate() {
 // Rule: the exclusions from default-members are still in place.
 // ---------------------------------------------------------------------------
 
+/// True when `manifest_path` lives under `crates/test_fixtures/` below `root`.
+///
+/// Mirrors `is_test_fixture` in `ci_test_coverage_test.rs`: checking components
+/// below the checkout root keeps the classification independent of any ancestor
+/// directory name on the host machine.
+fn is_test_fixture_manifest(root: &Path, manifest_path: &Path) -> bool {
+    manifest_path
+        .strip_prefix(root)
+        .is_ok_and(|rel| rel.components().any(|c| c.as_os_str() == "test_fixtures"))
+}
+
 /// SOURCE SENTENCES. Root `Cargo.toml`: "`cerulion_netd` is a `members` entry
-/// but is DELIBERATELY NOT in `default-members`."
+/// but is DELIBERATELY NOT in `default-members`." and "`crates/test_fixtures/*`
+/// stay in `members` (not `default-members`) so a plain `cargo build` skips
+/// linking 50+ test-only cdylibs and probes."
 /// `crates/cerulion_remoted/AGENTS.md`: "remoted, connectd, wireclient, link,
 /// accountd are OUT of `default-members`; build them with `-p` (a plain `cargo
 /// build` stays iroh-free)."
@@ -1649,12 +1662,34 @@ fn the_permissive_crates_reach_no_agpl_crate() {
 fn the_heavy_members_stay_out_of_default_members() {
     let meta = metadata();
     let g = Graph::new(meta);
+    let root = repo_root();
     let default: BTreeSet<&str> = meta
         .workspace_default_members
         .iter()
         .map(|id| g.name(id))
         .collect();
     let members: BTreeSet<&str> = meta.workspace_members.iter().map(|id| g.name(id)).collect();
+    let test_fixtures: BTreeSet<&str> = meta
+        .workspace_members
+        .iter()
+        .map(|id| g.by_id[id.as_str()])
+        .filter(|pkg| is_test_fixture_manifest(&root, Path::new(&pkg.manifest_path)))
+        .map(|pkg| pkg.name.as_str())
+        .collect();
+
+    assert!(
+        !test_fixtures.is_empty(),
+        "is_test_fixture_manifest matched no workspace member under crates/test_fixtures/, \
+         so the test-fixture default-members exclusion below would pass vacuously"
+    );
+
+    let fixtures_in_default: Vec<&&str> = test_fixtures.intersection(&default).collect();
+    assert!(
+        fixtures_in_default.is_empty(),
+        "{fixtures_in_default:?} live under crates/test_fixtures/ and entered `default-members`, \
+         which makes every plain `cargo build` compile and link test-only fixture crates. Keep \
+         them as `members` only and build fixtures explicitly with `-p <fixture>`."
+    );
 
     // Both directions, so neither half of the list can go stale on its own.
     let declared: BTreeSet<&str> = EXCLUDED_FROM_DEFAULT_MEMBERS
@@ -1663,7 +1698,7 @@ fn the_heavy_members_stay_out_of_default_members() {
         .collect();
     let unaccounted: Vec<&&str> = members
         .difference(&default)
-        .filter(|name| !declared.contains(**name))
+        .filter(|name| !declared.contains(**name) && !test_fixtures.contains(**name))
         .collect();
     assert!(
         unaccounted.is_empty(),
@@ -1677,6 +1712,11 @@ fn the_heavy_members_stay_out_of_default_members() {
             members.contains(package),
             "`{package}` is named here as a deliberate `default-members` exclusion but is not a \
              workspace member at all; a stale exclusion hides the next real one"
+        );
+        assert!(
+            !test_fixtures.contains(package),
+            "`{package}` is already covered by the crates/test_fixtures/ exclusion rule; remove \
+             the duplicate entry from EXCLUDED_FROM_DEFAULT_MEMBERS"
         );
         assert!(
             !default.contains(package),
