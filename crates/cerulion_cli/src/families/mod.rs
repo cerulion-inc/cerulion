@@ -39,6 +39,7 @@ mod nested;
 mod rcp;
 mod schema;
 mod service;
+mod welcome;
 
 /// One top-level verb family. See the module docs for the contract.
 ///
@@ -83,6 +84,7 @@ pub(crate) static FAMILIES: &[&dyn VerbFamily] = &[
     &rcp::Rcp,
     &doctor::Doctor,
     &fleet::Fleet,
+    &welcome::Welcome,
 ];
 
 /// Why a set of families cannot be registered.

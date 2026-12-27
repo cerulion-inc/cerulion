@@ -769,6 +769,20 @@ REF_EDGE = r'(?<![A-Za-z0-9._/#@-])'
 REF_SLUGGY = r'[A-Za-z0-9]+(?:[._-][A-Za-z0-9]+)+'
 REF_LINK_RX = re.compile(r'(?<![A-Za-z0-9._-])https?://(?:www\.)?' + re.escape(FORGE_HOST)
                          + r'/(' + REF_NAME + r')/(' + REF_NAME + r')(?![A-Za-z0-9_-])', re.I)
+# A file attached to an issue or a pull request is served under the forge's own
+# 'user-attachments' path, which the link shape above reads as owner
+# 'user-attachments', repository 'assets': a repository the API answers 404 for,
+# so every attached video or image in a body read ref-unopenable. Only the exact
+# https URL on the forge host, with a well formed UUID and nothing after it but
+# a query or a fragment, is asked about as an attachment. Every other spelling
+# under that path (http, www, another case, a malformed UUID, '/files/', an
+# extra segment) stays the repository reference it was.
+ATTACH_OWNER = 'user-attachments'
+ATTACH_REPO = 'assets'
+ATTACH_UUID = r'[0-9A-Fa-f]{8}-[0-9A-Fa-f]{4}-[0-9A-Fa-f]{4}-[0-9A-Fa-f]{4}-[0-9A-Fa-f]{12}'
+ATTACH_RX = re.compile(r'https://' + re.escape(FORGE_HOST) + '/' + ATTACH_OWNER + '/'
+                       + ATTACH_REPO + r'/(' + ATTACH_UUID + r')'
+                       + r'(?![0-9A-Za-z_~%/-]|\.[0-9A-Za-z]|%[0-9A-Fa-f]{2})')
 REF_SLUG_RX = re.compile(REF_EDGE + r'(' + REF_NAME + r')/(' + REF_NAME + r')' + REF_NUM)
 REF_BARE_RX = re.compile(REF_EDGE + r'(' + REF_SLUGGY + r')' + REF_NUM)
 REF_SELF_RX = re.compile(r'(?:' + re.escape(FORGE_HOST) + r'[:/])([A-Za-z0-9._-]+)/'
@@ -1052,6 +1066,109 @@ def forge_status(owner, repo, remaining=None, clock=time.monotonic, token=None,
     return None
 
 
+class NoRedirects(urllib.request.HTTPRedirectHandler):
+    """Follows no redirect at all. An attachment question is answered by the
+    forge's FIRST response, so the hop to the storage host is never made and the
+    file is never downloaded."""
+
+    def redirect_request(self, req, fp, code, msg, headers, newurl):
+        return None
+
+
+ATTACH_OPENER = [urllib.request.build_opener(NoRedirects())]
+# The one host GitHub redirects an attachment to. Seen live, anonymously, for
+# videos and png images alike: the first response is 302 with a Location on it.
+ATTACH_STORE_HOST = 'github-production-user-asset-6210df' + '.s3.amazonaws.com'
+# Cache keys for attachments carry this prefix, which no repository owner can
+# be, so an attachment and a repository reference spelled with the same UUID
+# never share a verdict.
+ATTACH_CACHE = chr(0) + 'attachment'
+
+
+def _attachment_location_ok(loc):
+    """True only for an absolute https URL whose host is exactly
+    ATTACH_STORE_HOST, with no userinfo and no port other than 443. Anything
+    else, a malformed URL included, is False and never raises."""
+    if not loc.lower().startswith('https://'):
+        return False
+    try:
+        parts = urllib.parse.urlsplit(loc)
+        if parts.scheme != 'https' or '@' in parts.netloc:
+            return False
+        if parts.username is not None or parts.password is not None:
+            return False
+        port = parts.port
+        host = parts.hostname
+    except ValueError:
+        return False
+    if port not in (None, 443):
+        return False
+    return host == ATTACH_STORE_HOST
+
+
+def attachment_status(uuid, remaining=None, clock=time.monotonic, note=None):
+    """Ask the forge whether a stranger is served one attached file. An anonymous
+    GET of the attachment URL itself, carrying no credential of any kind (the
+    GITHUB_TOKEN the repository question may carry is never read here), with no
+    redirect followed and no body read.
+
+    The forge's first response already separates the two verdicts: an attachment
+    a stranger can open answers 302 with a Location naming the storage host, and
+    one that is missing or closed to a stranger answers 404. So 302 is returned
+    as the served answer and 404 or 410 as the not-found one. A 302 with no
+    Location, any other 3xx, and every other status that is not a not-found say
+    nothing and are returned as they are, which the resolver records as no
+    answer. Throttles, server errors, transport errors and timeouts are retried
+    on the same terms as the repository question: REF_ATTEMPTS attempts, the
+    same waits, inside what is left of the run's time budget."""
+    url = ('https' + '://' + FORGE_HOST + '/' + ATTACH_OWNER + '/' + ATTACH_REPO + '/'
+           + urllib.parse.quote(uuid, safe=''))
+    req = urllib.request.Request(url, method='GET',
+                                 headers={'User-Agent': REF_AGENT, 'Accept': '*/*'})
+    started = clock()
+
+    def left():
+        if remaining is None:
+            return REF_TIMEOUT
+        return min(REF_TIMEOUT, max(0.0, remaining - (clock() - started)))
+
+    def say(what):
+        if note is not None:
+            note(what)
+
+    for attempt in range(REF_ATTEMPTS):
+        room = left()
+        wait = None
+        try:
+            with ATTACH_OPENER[0].open(req, timeout=max(0.1, room)) as resp:
+                # A 2xx is not what the forge answers for an attachment, so it is
+                # no verdict either way.
+                return resp.status
+        except urllib.error.HTTPError as e:
+            if e.code == 302:
+                if _attachment_location_ok(_header(e.headers, 'Location')):
+                    return 302
+                # A 302 that does not name the storage host, a sign-in page for
+                # one, serves nothing a stranger is known to be able to open.
+                say('status 302 unchecked redirect')
+                return None
+            say('status %d' % e.code)
+            if not _no_answer(e.code, e.headers):
+                return e.code
+            wait = _retry_wait(e.headers, attempt)
+        except Exception as e:
+            say('transport %s' % type(e).__name__)
+            wait = REF_BACKOFF * (2 ** attempt)
+        if wait is None or attempt + 1 >= REF_ATTEMPTS:
+            return None
+        if left() <= wait + 0.1:
+            return None
+        time.sleep(wait)
+        if left() <= 0.1:
+            return None
+    return None
+
+
 class RefResolver(object):
     """Is a repository openable by the identity this run asks with? One question
     per distinct repository per run, answered by the forge itself and cached in
@@ -1152,6 +1269,59 @@ class RefResolver(object):
         self.cache[key] = verdict
         return verdict
 
+    def attachment_verdict(self, uuid):
+        """The verdict on one attached file, on the same terms as verdict: one
+        question per distinct attachment per run, cached, counted against the
+        same budget and deadline, 'unverified' under --offline. 302 is served.
+        An injected fetch (the self-test's canned forge) is asked under the
+        owner 'user-attachments' and the UUID in place of a repository."""
+        key = (ATTACH_CACHE, uuid.lower())
+        if key in self.cache:
+            return self.cache[key]
+        if self.offline:
+            return 'unverified'
+        if self.out_of_budget():
+            self.spent = True
+            return self._unqueried(key, ATTACH_OWNER, ATTACH_REPO + '/' + uuid, 'budget spent')
+        if self.started is None:
+            self.started = self.clock()
+        self.asked += 1
+        remaining = max(0.0, self.deadline - (self.clock() - self.started))
+        seen = []
+        try:
+            code = (attachment_status(uuid, remaining, note=seen.append)
+                    if self.fetch is None
+                    else self.fetch(ATTACH_OWNER, uuid.lower(), remaining))
+        except Exception as e:
+            code = None
+            seen.append('transport %s' % type(e).__name__)
+        if code == 302:
+            verdict = 'public'
+        elif code in (404, 410):
+            verdict = 'closed'
+        else:
+            if code is not None:
+                why = 'status %d' % code
+            else:
+                why = seen[-1] if seen else 'no answer'
+            return self._unqueried(key, ATTACH_OWNER, ATTACH_REPO + '/' + uuid, why)
+        self.cache[key] = verdict
+        return verdict
+
+
+class _Span(object):
+    """The two offsets take() reads off a match, for a span a regex match does
+    not hand back on its own."""
+
+    def __init__(self, start, end):
+        self._start, self._end = start, end
+
+    def start(self):
+        return self._start
+
+    def end(self):
+        return self._end
+
 
 class RefScan(object):
     """The reference pass over one line. Finds the shapes, resolves each to a
@@ -1182,6 +1352,24 @@ class RefScan(object):
         not, and `findings` drops it so no row does."""
         return [(s, e, REF_UNVERIFIED if cid == REF_NOANSWER else cid)
                 for cid, _, s, e in self._scan(text, dedupe=False)]
+
+    def _attachment(self, line, m):
+        """(end, uuid) when the forge link matched at m is exactly an attachment
+        URL, else None. The link match ends inside 'assets', so the rest of the
+        URL is read off the line from the match start."""
+        a = ATTACH_RX.match(line, m.start())
+        if a is None or a.end() < m.end():
+            return None
+        return a.end(), a.group(1)
+
+    def _attachment_ref(self, uuid):
+        verdict = self.res.attachment_verdict(uuid)
+        if verdict == 'public':
+            return None
+        token = ATTACH_OWNER + '/' + ATTACH_REPO + '/' + uuid
+        if verdict == 'unqueried':
+            return (REF_NOANSWER, token)
+        return (REF_DEFECT if verdict == 'closed' else REF_UNVERIFIED, token)
 
     def _repo(self, owner, repo):
         """(class, token) for one resolved repository, or None when the forge
@@ -1220,6 +1408,13 @@ class RefScan(object):
         for m in self.tracker_rx.finditer(line):
             take(REF_DEFECT, m.group(1), m)
         for m in REF_LINK_RX.finditer(line):
+            att = self._attachment(line, m)
+            if att is not None:
+                got = self._attachment_ref(att[1])
+                if got:
+                    end = att[0]
+                    take(got[0], got[1], _Span(m.start(), end))
+                continue
             got = self._repo(m.group(1), m.group(2))
             if got:
                 take(got[0], got[1], m)
@@ -3662,7 +3857,7 @@ R_WITHDRAWN = 'qz' + 'rkv-withdrawn'     # 410: taken down, and still a not-foun
 R_ONEWORD = 'qz' + 'rkvsolo'             # no separator: the shape cannot see it
 CANNED_FORGE = {(RO, R_SELF): 200, (RO, R_PUB): 200, (RO, R_PRIV): 404, (RO, R_GONE): 404,
                 (RO, R_SLOW): 429, (RO, R_WITHDRAWN): 410, (RO, R_ONEWORD): 404}
-EXPECTED_ARMS = 294
+EXPECTED_ARMS = 314
 
 
 COND_RX = re.compile(r'^  conversation:$.*?^    if: >-\n(.*?)^    runs-on:', re.S | re.M)
@@ -6591,6 +6786,388 @@ def self_test(out, base_env, argv0):
             and self_slug(argparse.Namespace(self_repo=RO + '/' + R_PUB), {}, None)
             == (RO, R_PUB)
             and self_slug(argparse.Namespace(self_repo=None), {}, None) == (None, None))
+        # --- attachments: github.com/user-attachments/assets/<uuid> ---------------------
+        # Canned answers only, keyed by the UUID the attachment question carries in
+        # place of a repository. No arm here reaches the network.
+        A_OPEN = 'a1b2c3d4-0000-4000-8000-00000000aaaa'    # 302: a stranger is served it
+        A_GONE = 'a1b2c3d4-0000-4000-8000-00000000bbbb'    # 404: missing or closed
+        A_SLOW = 'a1b2c3d4-0000-4000-8000-00000000cccc'    # 429: no answer
+        A_QUIET = 'a1b2c3d4-0000-4000-8000-00000000dddd'   # the forge says nothing
+        ATTACH_ANSWERS = {A_OPEN: 302, A_GONE: 404, A_SLOW: 429, A_QUIET: None}
+        a_asked = []
+
+        def a_canned(owner, repo, remaining=None):
+            if owner.lower() == ATTACH_OWNER and repo.lower() in ATTACH_ANSWERS:
+                a_asked.append(repo.lower())
+                return ATTACH_ANSWERS[repo.lower()]
+            if owner.lower() == ATTACH_OWNER:
+                a_asked.append(owner.lower() + '/' + repo.lower())
+                return 404 if repo.lower() in (ATTACH_REPO, 'files') else 302
+            return canned(owner, repo, remaining)
+
+        def a_url(uuid, prefix='https://' + FORGE_HOST + '/user-attachments/assets/'):
+            return prefix + uuid
+
+        def a_body(text, extra=(), e=None, fetch=a_canned):
+            f = os.path.join(tmp, 'attach-body.md')
+            with open(f, 'w', encoding='utf-8') as fh:
+                fh.write(text + '\n')
+            del a_asked[:]
+            return run(['messages', '--conversation', '--skip-code', '--pr-body-file', f,
+                        '--hard', REF_UNVERIFIED, '--no-allow'] + mine + list(extra),
+                       e or refenv, repo_ref, fetch=fetch)
+
+        def a_hard(lines):
+            return [ln for ln in lines if 'ref-unopenable' in ln and 'by-class' not in ln]
+
+        rc, lines = a_body('walkthrough: ' + a_url(A_OPEN))
+        arm('ref-an-attachment-a-stranger-can-open-is-clean',
+            rc == EXIT_OK and not a_hard(lines) and a_asked == [A_OPEN],
+            'rc=%d asked=%s %s' % (rc, a_asked, lines[-3:]))
+        rc, lines = a_body('walkthrough: ' + a_url(A_OPEN) + '?raw=1 and again '
+                           + a_url(A_OPEN.upper()) + '.')
+        arm('ref-an-attachment-with-a-query-or-in-upper-case-is-the-same-attachment',
+            rc == EXIT_OK and a_asked == [A_OPEN], 'rc=%d asked=%s' % (rc, a_asked))
+        rc, lines = a_body('walkthrough: ' + a_url(A_GONE))
+        arm('ref-an-attachment-that-answers-404-still-fails',
+            rc == EXIT_HIT and len(a_hard(lines)) == 1 and a_asked == [A_GONE],
+            'rc=%d asked=%s %s' % (rc, a_asked, lines[-3:]))
+        rc, lines = a_body('see ' + FORGE + RO + '/' + R_PRIV + '/issues/945')
+        arm('ref-an-ordinary-private-repository-still-fails-beside-the-attachment-rule',
+            rc == EXIT_HIT and len(a_hard(lines)) == 1, 'rc=%d %s' % (rc, lines[-3:]))
+        rc, lines = a_body('walkthrough: ' + a_url(A_SLOW))
+        arm('ref-a-throttled-attachment-is-a-non-run-and-not-a-finding',
+            rc == EXIT_NORUN and not a_hard(lines)
+            and any(ln.startswith('NOT QUERIED ' + REF_NOANSWER + ': ')
+                    and ln.endswith(' (status 429)') for ln in lines),
+            'rc=%d %s' % (rc, lines[-4:]))
+        rc, lines = a_body('walkthrough: ' + a_url(A_QUIET))
+        arm('ref-an-attachment-the-forge-never-answered-about-is-a-non-run',
+            rc == EXIT_NORUN and not a_hard(lines)
+            and any(ln.startswith('NOT QUERIED ' + REF_NOANSWER + ': ') for ln in lines),
+            'rc=%d %s' % (rc, lines[-4:]))
+        rc, lines = a_body('walkthrough: ' + a_url(A_OPEN), ['--offline'])
+        arm('ref-offline-asks-nothing-about-an-attachment-and-reports-it-unverified',
+            rc == EXIT_HIT and not a_asked
+            and any(REF_UNVERIFIED in ln for ln in lines),
+            'rc=%d asked=%s %s' % (rc, a_asked, lines[-4:]))
+        # Every other spelling under that path stays the repository reference it
+        # was, asked of the API as user-attachments/assets and answered 404.
+        others = [
+            a_url(A_OPEN, 'http://' + FORGE_HOST + '/user-attachments/assets/'),
+            a_url(A_OPEN, 'https://www.' + FORGE_HOST + '/user-attachments/assets/'),
+            a_url(A_OPEN, 'https://' + FORGE_HOST + '/User-Attachments/assets/'),
+            a_url('a1b2c3d4-0000-4000-8000-00000000'),
+            a_url(A_OPEN) + '/extra',
+            a_url(A_OPEN) + '.png',
+            'https://' + FORGE_HOST + '/user-attachments/files/1/' + A_OPEN,
+            'https://' + FORGE_HOST + '/user-attachments/assets',
+        ]
+        other_bad = []
+        for o in others:
+            rc, lines = a_body('see ' + o)
+            if (rc != EXIT_HIT or len(a_hard(lines)) != 1 or len(a_asked) != 1
+                    or not a_asked[0].startswith(ATTACH_OWNER + '/')):
+                other_bad.append((o, rc, a_asked))
+        arm('ref-any-other-user-attachments-path-gains-no-exemption', not other_bad,
+            str(other_bad))
+        # The shipped probe, driven through a canned transport seated under the
+        # real no-redirect opener: method, URL, headers, and the hop not taken.
+        a_seen = []
+        s3 = 'https://' + 'github-production-user-asset-6210df.s3.amazonaws.com' + '/1/2-asset.mp4'
+
+        def a_table(u):
+            if u.endswith(A_OPEN):
+                return (302, {'Location': s3})
+            if u.endswith(A_GONE):
+                return (404, {})
+            if u.endswith(A_SLOW):
+                return (429, {})
+            return (302, {})
+
+        class _AttachHost(urllib.request.HTTPSHandler):
+            def https_open(self, req):
+                a_seen.append((req.full_url, req.get_method(), dict(req.header_items())))
+                code, headers = a_table(req.full_url)
+                if 'storage-' in req.full_url:
+                    return _Canned(req.full_url, 206, {'Content-Type': 'video/mp4'})
+                return _Canned(req.full_url, code, headers)
+
+        def a_through(call):
+            del a_seen[:]
+            was, was_env = ATTACH_OPENER[0], os.environ.get('GITHUB_TOKEN')
+            was_sleep = time.sleep
+            ATTACH_OPENER[0] = urllib.request.build_opener(_AttachHost(), NoRedirects())
+            os.environ['GITHUB_TOKEN'] = tok
+            time.sleep = lambda s: None
+            try:
+                return call()
+            finally:
+                ATTACH_OPENER[0] = was
+                time.sleep = was_sleep
+                if was_env is None:
+                    os.environ.pop('GITHUB_TOKEN', None)
+                else:
+                    os.environ['GITHUB_TOKEN'] = was_env
+
+        a_codes = a_through(lambda: [attachment_status(A_OPEN), attachment_status(A_GONE),
+                                     attachment_status(A_OPEN[:-1] + 'e')])
+        a_reqs = list(a_seen)
+        arm('ref-the-attachment-probe-is-an-anonymous-get-that-follows-no-redirect',
+            a_codes == [302, 404, None]
+            and len(a_reqs) == 3
+            and all(mth == 'GET' for _, mth, _ in a_reqs)
+            and all(u.startswith('https://' + FORGE_HOST + '/user-attachments/assets/')
+                    for u, _, _ in a_reqs)
+            and not any(k.lower() == 'authorization' for _, _, h in a_reqs for k in h)
+            and not any('github-production-user-asset-6210df.s3.amazonaws.com' in u for u, _, _ in a_reqs),
+            'codes=%s reqs=%s' % (a_codes, [(u, mth, sorted(h)) for u, mth, h in a_reqs]))
+        # A whole body scan through the default probes, with a token in the
+        # environment: the attachment question carries none of it.
+        a_body_file = os.path.join(tmp, 'attach-live-body.md')
+        with open(a_body_file, 'w', encoding='utf-8') as fh:
+            fh.write('walkthrough: ' + a_url(A_OPEN) + '\n')
+        (rc, lines) = a_through(lambda: run(
+            ['messages', '--conversation', '--skip-code', '--pr-body-file', a_body_file,
+             '--hard', REF_UNVERIFIED, '--no-allow'] + mine,
+            dict(refenv, GITHUB_TOKEN=tok), repo_ref, fetch=None))
+        arm('ref-a-body-scan-asks-about-an-attachment-with-no-credential',
+            rc == EXIT_OK and len(a_seen) == 1
+            and not any(k.lower() == 'authorization' for _, _, h in a_seen for k in h),
+            'rc=%d reqs=%s' % (rc, [(u, mth, sorted(h)) for u, mth, h in a_seen]))
+        rc_slow = a_through(lambda: attachment_status(A_SLOW))
+        slow_seen = len(a_seen)
+        rc_noloc = a_through(lambda: attachment_status(A_OPEN[:-1] + 'e'))
+        arm('ref-a-302-with-no-location-is-no-answer-and-a-throttle-is-retried-bounded',
+            rc_slow is None and slow_seen == REF_ATTEMPTS
+            and rc_noloc is None and len(a_seen) == 1,
+            'slow=%s seen=%d' % (rc_slow, len(a_seen)))
+
+        # WHERE A 302 POINTS. Only an absolute https Location on the storage host
+        # GitHub serves attachments from is the served verdict. Anything else a
+        # 302 can name is unchecked: no answer, never clean.
+        A_ELSE = 'a1b2c3d4-0000-4000-8000-00000000eeee'
+        store = 'https://' + 'github-production-user-asset-6210df.s3.amazonaws.com'
+        redirects = [
+            ('a-sign-in-page', {'Location': 'https://' + FORGE_HOST + '/login?return_to=x'}),
+            ('a-relative-location', {'Location': '/login'}),
+            ('an-http-location', {'Location': 'http://' + 'github-production-user-asset-6210df.s3.amazonaws.com' + '/1/2-asset.mp4'}),
+            ('another-host', {'Location': 'https://' + 'storage-' + 'stand' + '.invalid/a'}),
+            ('a-suffixed-lookalike', {'Location': store + '.evil.example/a'}),
+            ('a-prefixed-lookalike', {'Location': 'https://evil-' + 'github-production-user-asset-6210df.s3.amazonaws.com' + '/a'}),
+            ('userinfo', {'Location': 'https://' + 'github-production-user-asset-6210df.s3.amazonaws.com' + '@evil.example/a'}),
+            ('an-unexpected-port', {'Location': store + ':8443/a'}),
+            ('a-malformed-location', {'Location': 'https://[' + 'github-production-user-asset-6210df.s3.amazonaws.com' + '/a'}),
+            ('a-uri-header-and-no-location', {'URI': s3}),
+        ]
+        redirect_table = {}
+
+        class _RedirectHost(_AttachHost):
+            def https_open(self, req):
+                a_seen.append((req.full_url, req.get_method(), dict(req.header_items())))
+                if req.full_url in redirect_table:
+                    return _Canned(req.full_url, 302, redirect_table[req.full_url])
+                return _Canned(req.full_url, 206, {'Content-Type': 'video/mp4'})
+
+        def r_through(call):
+            del a_seen[:]
+            was, was_sleep = ATTACH_OPENER[0], time.sleep
+            ATTACH_OPENER[0] = urllib.request.build_opener(_RedirectHost(), NoRedirects())
+            time.sleep = lambda s: None
+            try:
+                return call()
+            finally:
+                ATTACH_OPENER[0], time.sleep = was, was_sleep
+
+        bad_redirects = []
+        for i, (label, headers) in enumerate(redirects):
+            uid = A_ELSE[:-1] + '%x' % i
+            url = 'https://' + FORGE_HOST + '/' + ATTACH_OWNER + '/' + ATTACH_REPO + '/' + uid
+            redirect_table[url] = headers
+            f = os.path.join(tmp, 'attach-redirect-body.md')
+            with open(f, 'w', encoding='utf-8') as fh:
+                fh.write('walkthrough: ' + url + '\n')
+            try:
+                code = r_through(lambda: attachment_status(uid))
+                rc, lines = r_through(lambda: run(
+                    ['messages', '--conversation', '--skip-code', '--pr-body-file', f,
+                     '--hard', REF_UNVERIFIED, '--no-allow'] + mine,
+                    refenv, repo_ref, fetch=None))
+            except Exception as e:
+                code, rc, lines = 'crash ' + type(e).__name__, None, []
+            if not (code is None and rc == EXIT_NORUN
+                    and any(ln.startswith('NOT QUERIED ' + REF_NOANSWER + ': ')
+                            for ln in lines)):
+                bad_redirects.append((label, code, rc))
+        arm('ref-an-attachment-302-that-does-not-name-the-storage-host-is-unchecked',
+            not bad_redirects, str(bad_redirects))
+        ok_ports = []
+        for loc in (store + ':443/a', 'HTTPS://' + 'github-production-user-asset-6210df.s3.amazonaws.com'.upper() + '/a'):
+            uid = A_ELSE[:-1] + 'f'
+            redirect_table['https://' + FORGE_HOST + '/' + ATTACH_OWNER + '/' + ATTACH_REPO
+                           + '/' + uid] = {'Location': loc}
+            ok_ports.append(r_through(lambda: attachment_status(uid)))
+        arm('ref-an-attachment-302-to-the-storage-host-is-served-with-default-port-or-case',
+            ok_ports == [302, 302] and a_through(lambda: attachment_status(A_OPEN)) == 302,
+            str(ok_ports))
+        # ONE CACHE, TWO KINDS OF REFERENCE. A served attachment must not clear
+        # the repository reference github.com/user-attachments/<same uuid>, in
+        # either order.
+        # Driven through the default probes: the attachment opener answers the
+        # attachment, the API opener answers 404 for the repository.
+        def c_through(call):
+            was_a, was_f = ATTACH_OPENER[0], FORGE_OPENER[0]
+            api_seen = []
+            ATTACH_OPENER[0] = urllib.request.build_opener(_AttachHost(), NoRedirects())
+            FORGE_OPENER[0] = urllib.request.build_opener(
+                _CannedHost(lambda u: (404, {}), api_seen), ApiHostRedirects())
+            try:
+                return call(), api_seen
+            finally:
+                ATTACH_OPENER[0], FORGE_OPENER[0] = was_a, was_f
+
+        cache_bad = []
+        for order in ('attachment-first', 'repository-first'):
+            att = a_url(A_OPEN)
+            repo_ref_url = 'https://' + FORGE_HOST + '/' + ATTACH_OWNER + '/' + A_OPEN
+            text = (att + ' then ' + repo_ref_url if order == 'attachment-first'
+                    else repo_ref_url + ' then ' + att)
+            f = os.path.join(tmp, 'attach-cache-body.md')
+            with open(f, 'w', encoding='utf-8') as fh:
+                fh.write(text + '\n')
+            (rc, lines), api_seen = c_through(lambda: run(
+                ['messages', '--conversation', '--skip-code', '--pr-body-file', f,
+                 '--hard', REF_UNVERIFIED, '--no-allow'] + mine,
+                refenv, repo_ref, fetch=None))
+            if not (rc == EXIT_HIT and len(a_hard(lines)) == 1):
+                cache_bad.append((order, rc, len(a_hard(lines)), len(api_seen)))
+        arm('ref-a-served-attachment-does-not-clear-a-repository-named-by-the-same-uuid',
+            not cache_bad, str(cache_bad))
+
+        # THE SHIPPED OPENER'S OWN REDIRECT POLICY. The arms above seat
+        # NoRedirects themselves, so this one keeps whatever redirect handler
+        # ATTACH_OPENER was built with and swaps only the transport under it.
+        def s_through(call):
+            del a_seen[:]
+            was = ATTACH_OPENER[0]
+            keep = [h for h in was.handlers
+                    if not isinstance(h, urllib.request.HTTPSHandler)]
+            ATTACH_OPENER[0] = urllib.request.build_opener(_AttachHost(), *keep)
+            try:
+                return call()
+            finally:
+                ATTACH_OPENER[0] = was
+
+        s_code = s_through(lambda: attachment_status(A_OPEN))
+        s_seen = list(a_seen)
+        arm('ref-the-shipped-attachment-opener-follows-no-redirect',
+            s_code == 302 and len(s_seen) == 1
+            and not any('github-production-user-asset-6210df.s3.amazonaws.com' in u for u, _, _ in s_seen),
+            'code=%s reqs=%s' % (s_code, [u for u, _, _ in s_seen]))
+
+        # The attachment probe's error arms, through a function seated in
+        # ATTACH_OPENER: transport errors, timeouts, and the deadline around a retry.
+        def a_seat(fn, call):
+            timeouts, waits = [], []
+
+            def wrapped(req, timeout=None):
+                timeouts.append(timeout)
+                return fn(req)
+
+            was, was_sleep = ATTACH_OPENER[0], time.sleep
+            ATTACH_OPENER[0] = _Seated(wrapped)
+            time.sleep = waits.append
+            try:
+                got = call()
+            finally:
+                ATTACH_OPENER[0], time.sleep = was, was_sleep
+            return got, timeouts, waits
+
+        def a_raise(exc):
+            def fn(req):
+                raise exc
+            return fn
+
+        down, down_t, down_w = a_seat(a_raise(urllib.error.URLError('down')),
+                                      lambda: attachment_status(A_OPEN))
+        quiet, quiet_t, quiet_w = a_seat(a_raise(TimeoutError('quiet')),
+                                         lambda: attachment_status(A_OPEN))
+        arm('ref-an-attachment-transport-error-or-timeout-is-retried-bounded-then-no-answer',
+            down is None and quiet is None
+            and len(down_t) == REF_ATTEMPTS and len(quiet_t) == REF_ATTEMPTS
+            and down_w == [REF_BACKOFF, REF_BACKOFF * 2]
+            and quiet_w == [REF_BACKOFF, REF_BACKOFF * 2],
+            'down=%s %s %s quiet=%s %s %s' % (down, down_t, down_w, quiet, quiet_t, quiet_w))
+
+        def a_busy(req):
+            raise urllib.error.HTTPError(req.full_url, 503, 'busy', {}, None)
+
+        busy, busy_t, busy_w = a_seat(a_busy, lambda: attachment_status(A_OPEN))
+        starved, starved_t, starved_w = a_seat(a_busy, lambda: attachment_status(A_OPEN, 0.05))
+        arm('ref-an-attachment-deadline-caps-the-request-timeout-and-stops-the-retry',
+            busy is None and len(busy_t) == REF_ATTEMPTS
+            and starved is None and len(starved_t) == 1 and not starved_w
+            and starved_t == [0.1],
+            'busy=%s %s %s starved=%s %s %s' % (busy, busy_t, busy_w,
+                                                starved, starved_t, starved_w))
+        # Clock driven: each attempt costs the full request timeout on a fake
+        # clock, so a budget of 7.6 s pays for one attempt and not for the
+        # backoff plus a second one.
+        a_clock, a_seen_t, a_slept = [0.0], [], []
+
+        def a_timed(req, timeout=None):
+            a_seen_t.append(timeout)
+            a_clock[0] += REF_TIMEOUT
+            raise urllib.error.HTTPError(req.full_url, 503, 'busy', {}, None)
+
+        was, was_sleep = ATTACH_OPENER[0], time.sleep
+        ATTACH_OPENER[0] = _Seated(a_timed)
+        time.sleep = lambda s: (a_slept.append(s),
+                                a_clock.__setitem__(0, a_clock[0] + s))
+        try:
+            a_short = attachment_status(A_OPEN, 7.6, clock=lambda: a_clock[0])
+        finally:
+            ATTACH_OPENER[0], time.sleep = was, was_sleep
+        arm('ref-an-attachment-budget-that-cannot-pay-for-a-retry-spends-no-backoff',
+            a_short is None and a_seen_t == [REF_TIMEOUT] and a_slept == []
+            and a_clock[0] <= 7.6,
+            'code=%s seen=%s slept=%s spent=%s' % (a_short, a_seen_t, a_slept, a_clock[0]))
+        # A backoff that overruns its wait: priced again after the sleep, the
+        # retry it had earned is dropped.
+        a_late, a_seen_l, a_slept_l = [0.0], [], []
+
+        def a_slow(req, timeout=None):
+            a_seen_l.append(timeout)
+            a_late[0] += 1.0
+            raise urllib.error.HTTPError(req.full_url, 503, 'busy', {}, None)
+
+        ATTACH_OPENER[0] = _Seated(a_slow)
+        time.sleep = lambda s: (a_slept_l.append(s),
+                                a_late.__setitem__(0, a_late[0] + 30.0))
+        try:
+            a_over = attachment_status(A_OPEN, 20.0, clock=lambda: a_late[0])
+        finally:
+            ATTACH_OPENER[0], time.sleep = was, was_sleep
+        arm('ref-an-attachment-backoff-that-overran-cancels-the-retry-it-had-earned',
+            a_over is None and a_slept_l == [REF_BACKOFF] and len(a_seen_l) == 1,
+            'code=%s seen=%s slept=%s' % (a_over, a_seen_l, a_slept_l))
+        # And the run's own verdict on an attachment nobody could reach.
+        res_down = RefResolver()
+        v_down = a_seat(a_raise(urllib.error.URLError('down')),
+                        lambda: res_down.attachment_verdict(A_OPEN))[0]
+        (rc_down, lines_down) = a_seat(
+            a_raise(TimeoutError('quiet')),
+            lambda: a_body('walkthrough: ' + a_url(A_OPEN), fetch=None))[0]
+        arm('ref-an-attachment-nobody-could-reach-is-unqueried-and-a-non-run',
+            v_down == 'unqueried'
+            and list(res_down.unqueried.values()) == [
+                (ATTACH_OWNER + '/' + ATTACH_REPO + '/' + A_OPEN, 'transport URLError')]
+            and rc_down == EXIT_NORUN
+            and any(ln.startswith('NOT QUERIED ' + REF_NOANSWER + ': ')
+                    and ln.endswith(' (transport TimeoutError)') for ln in lines_down),
+            'verdict=%s %s rc=%s %s' % (v_down, list(res_down.unqueried.values()), rc_down,
+                                       [ln for ln in lines_down if 'QUERIED' in ln]))
+
         # --- contract 9: the guard's own files scan clean; the control does not ----------
         guard_root = os.path.normpath(os.path.join(os.path.dirname(os.path.abspath(argv0)),
                                                    '..', '..'))

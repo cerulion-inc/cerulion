@@ -17,6 +17,8 @@ use serde::Deserialize;
 
 const BOOTSTRAP_TIMEOUT: Duration = Duration::from_secs(120);
 const POLL_INTERVAL: Duration = Duration::from_millis(50);
+const OUTBOUND_READY_POLL_INTERVAL: Duration = Duration::from_millis(20);
+const OUTBOUND_READY_TIMEOUT: Duration = Duration::from_secs(5);
 const FACT_REFRESH_WINDOW: Duration = Duration::from_secs(10);
 const FACT_REFRESH_INTERVAL: Duration = Duration::from_millis(250);
 const MAX_RESULT_BYTES: u64 = 16 * 1024;
@@ -368,11 +370,7 @@ fn serve(
         remoted_stop_grace(),
     );
     tracing::info!(endpoint_id = %provisioned.endpoint_id, "registered robot server started");
-    if let Err(error) = ownership.mirror.serving_ready() {
-        // The mirror controller queues retirement for affected holders after a
-        // bounded migration failure. Keep the live ops plane and its e-stop latch.
-        tracing::warn!(error = %error, "remote outbound reader migration failed; robot ops plane remains available");
-    }
+    let outbound_socket = outbound_socket_path(root);
     let period = epoch_sync_period_from_env();
     let mut epoch_sync = cli.map(|cli| {
         EpochSync::new(
@@ -388,6 +386,8 @@ fn serve(
         &mut epoch_sync,
         running,
         &provisioned.endpoint_id,
+        &outbound_socket,
+        ownership.mirror.as_ref(),
         &refresh_facts,
     );
     // Tell a running revocation fetch the stop began, gracefully reap the
@@ -404,22 +404,92 @@ fn serve(
     result
 }
 
-/// While `running`: watch the server child (its exit is an error), advance the
-/// revocation sync, and refresh the LAN advertisement's endpoint facts during
-/// the first [`FACT_REFRESH_WINDOW`].
+fn outbound_socket_path(root: &Path) -> PathBuf {
+    #[cfg(feature = "wan")]
+    {
+        crate::shared_endpoint::socket_path(root)
+    }
+    #[cfg(not(feature = "wan"))]
+    {
+        root.join("remoted/outbound.sock")
+    }
+}
+
+fn outbound_socket_ready(socket: &Path) -> bool {
+    std::os::unix::net::UnixStream::connect(socket).is_ok()
+}
+
+/// While `running`: watch the server child (its exit is an error), restore
+/// retained outbound reader pins once the child's outbound socket admits work
+/// (or once [`OUTBOUND_READY_TIMEOUT`] elapses), advance the revocation sync,
+/// and refresh the LAN advertisement's endpoint facts until
+/// [`FACT_REFRESH_WINDOW`] after `serving_ready` completes.
 fn supervise_server(
     child: &mut OwnedChild,
     epoch_sync: &mut Option<EpochSync>,
     running: &AtomicBool,
     endpoint_id: &str,
+    outbound_socket: &Path,
+    mirror: &dyn crate::mirror::MirrorPlane,
     refresh_facts: &impl Fn(&str) -> Result<bool, String>,
 ) -> Result<(), String> {
-    let refresh_deadline = Instant::now() + FACT_REFRESH_WINDOW;
-    let mut next_refresh = Instant::now();
+    supervise_server_with_timing(
+        child,
+        epoch_sync,
+        running,
+        endpoint_id,
+        outbound_socket,
+        mirror,
+        refresh_facts,
+        FACT_REFRESH_WINDOW,
+        FACT_REFRESH_INTERVAL,
+    )
+}
+
+/// [`supervise_server`] with the fact refresh window and interval supplied by
+/// the caller, so tests can drive a short window.
+#[allow(clippy::too_many_arguments)]
+fn supervise_server_with_timing(
+    child: &mut OwnedChild,
+    epoch_sync: &mut Option<EpochSync>,
+    running: &AtomicBool,
+    endpoint_id: &str,
+    outbound_socket: &Path,
+    mirror: &dyn crate::mirror::MirrorPlane,
+    refresh_facts: &impl Fn(&str) -> Result<bool, String>,
+    refresh_window: Duration,
+    refresh_interval: Duration,
+) -> Result<(), String> {
+    let started = Instant::now();
+    let mut refresh_deadline = started + refresh_window;
+    let outbound_ready_deadline = started + OUTBOUND_READY_TIMEOUT;
+    let mut next_refresh = started;
     let mut refresh_failed = false;
+    let mut readers_migrated = false;
     while running.load(Ordering::SeqCst) {
         if let Some(status) = child.0.try_wait().map_err(|error| error.to_string())? {
             return Err(format!("robot server exited ({status})"));
+        }
+        let now = Instant::now();
+        if !readers_migrated {
+            let ready = !mirror.holds_outbound_readers() || outbound_socket_ready(outbound_socket);
+            let timed_out = !ready && now >= outbound_ready_deadline;
+            if ready || timed_out {
+                readers_migrated = true;
+                if timed_out {
+                    tracing::warn!(
+                        timeout_s = OUTBOUND_READY_TIMEOUT.as_secs(),
+                        "remote outbound socket did not accept connections before deadline; \
+                         restoring outbound readers now while robot ops plane remains available"
+                    );
+                }
+                if let Err(error) = mirror.serving_ready() {
+                    // The mirror controller queues retirement for affected holders after a
+                    // bounded migration failure. Keep the live ops plane and its e-stop latch.
+                    tracing::warn!(error = %error, "remote outbound reader migration failed; robot ops plane remains available");
+                }
+                refresh_deadline = Instant::now() + refresh_window;
+            }
         }
         let now = Instant::now();
         if let Some(sync) = epoch_sync.as_mut() {
@@ -436,9 +506,14 @@ fn supervise_server(
                     tracing::warn!(error = %error, "robot endpoint facts refresh failed; LAN advertisement remains available");
                 }
             }
-            next_refresh = now + FACT_REFRESH_INTERVAL;
+            next_refresh = now + refresh_interval;
         }
-        std::thread::sleep(POLL_INTERVAL);
+        std::thread::sleep(if readers_migrated {
+            POLL_INTERVAL
+        } else {
+            OUTBOUND_READY_POLL_INTERVAL
+                .min(outbound_ready_deadline.saturating_duration_since(Instant::now()))
+        });
     }
     Ok(())
 }

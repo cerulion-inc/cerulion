@@ -3,16 +3,9 @@
 
     python3 -B tools/scripts/ci_test_router.py --base BASE --head HEAD [--json OUT]
     python3 -B tools/scripts/ci_test_router.py --self-test
-    python3 -B tools/scripts/ci_test_router.py --live-check
 
-SHADOW MODE. This script computes a selection and nothing reads it: no job,
-step or required context is gated on its answer. The `router-shadow` job in
-`.github/workflows/ci.yml` runs it on every pull request and merge-queue run,
-prints the answer and uploads it as an artifact. Run by hand on that artifact
-and the run's job logs, `tools/scripts/ci_router_escapes.py` scores it against
-the full run's verdicts.
-A binary that failed in the full run while this selection skipped it is an
-ESCAPE, and routing stays off until the shadow period shows none.
+Run the per-binary selection locally. CI calls only the Python client
+classifier, via `--python-client`, and does not use the per-binary result.
 
 WHAT IT ANSWERS. Given a base commit and a head commit it lists every test
 binary of the root workspace (package plus target, named the way nextest names
@@ -109,24 +102,18 @@ GLOBAL INPUTS select everything:
 OUTPUT. A summary on stdout, and with `--json` the selection as one JSON
 document: `selected` (each binary with its reasons), `skipped`, `global` (the
 triggers), the foreign workspace units, the dirty packages with their first
-cause, and `built_packages`, the packages the selected binaries compile, which
-the escape scorer reads to judge a library that failed to compile. The document
-is a function of the two commits alone: no clock, no hash order, no random.
+cause, and `built_packages`, the packages the selected binaries compile. The
+document is a function of the two commits alone: no clock, no hash order, no random.
 
-`--self-test` reads only its hand-built fixture. `--live-check` reads this
-checkout and pins shapes the real tree keeps; the shadow job runs it, never a
-required one.
+`--self-test` reads only its hand-built fixture.
 
 Stdlib only. Python 3.8 or newer. Exit 0 with an answer, 1 when the self-test
-or the live check found a miss, 2 on a usage error or a repository it cannot
-read.
+fails, and 2 on a usage error or a repository it cannot read.
 """
 
 import argparse
 import ast
 import bisect
-import contextlib
-import io
 import json
 import os
 import posixpath
@@ -3466,105 +3453,6 @@ def self_test():
     return 0
 
 
-LIVE_BINARY = 'cerulion-vizd'
-
-
-def live_self_check():
-    """Shapes the real workspace must keep. Returns the complaints.
-
-    `--live-check` runs this over the checkout: the wiring to git, to cargo
-    metadata and to the committed table and markers. The fixture rows pin the
-    rules; these pin shapes on the real tree no rule change should flip, so a
-    reader that finds nothing in the real tree reports it. It runs in the
-    shadow job, never in a required one.
-    """
-    repo = os.path.dirname(os.path.dirname(os.path.dirname(os.path.abspath(__file__))))
-    metadata = load_metadata(repo, None)
-    # The daemon's main file, read off the metadata rather than spelled here,
-    # so moving the crate moves this arm with it.
-    sources = [target.src for package in build_model(metadata).values()
-               for target in package.targets if target.kind == 'bin' and
-               target.name == LIVE_BINARY]
-    if len(sources) != 1:
-        return ['the workspace has %d `%s` binaries, not one' % (len(sources), LIVE_BINARY)]
-    reader = BlobReader(repo)
-    try:
-        head = GitTree(repo, git(repo, 'rev-parse', '--verify', 'HEAD^{commit}').strip(), reader)
-        docs = []
-        cache = {}
-        for _ in range(2):
-            docs.append(Router(metadata, head, head, sources, cache).run())
-        empty = Router(metadata, head, head, [], cache).run()
-    finally:
-        reader.close()
-    doc = docs[0]
-    out = []
-    if dump(docs[0]) != dump(docs[1]):
-        out.append('two runs over the same tree differ')
-    selected = {item['binary']: item['reasons'] for item in doc['selected']}
-    if doc['counts']['units'] < 500:
-        out.append('only %d test binaries found; the reader is not reaching the tree'
-                   % doc['counts']['units'])
-    if doc['global']:
-        out.append('a vizd source change hit a global input: %s' % doc['global'])
-    if 'cerulion_vizd::bin/cerulion-vizd' not in selected:
-        out.append('a vizd source change did not select the vizd binary')
-    if not any(binary.startswith('cerulion_cli_engine::') and
-               any(reason.startswith('spawns cerulion-vizd') for reason in reasons)
-               for binary, reasons in selected.items()):
-        out.append('no cli_engine test reaches cerulion-vizd through viz_client.rs')
-    if 'cerulion_tf' in selected:
-        out.append('a vizd source change selected cerulion_tf, which nothing connects to it')
-    if empty['selected']:
-        out.append('the empty change selected %d binaries' % len(empty['selected']))
-    # The command line refuses a head that is not the checkout when it has to
-    # read the metadata itself: `cargo metadata` would describe another tree.
-    parent = subprocess.run(['git', '-C', repo, 'rev-parse', '--verify', '-q', 'HEAD^1'],
-                            stdout=subprocess.PIPE, stderr=subprocess.DEVNULL)
-    if parent.returncode == 0:
-        err = io.StringIO()
-        with contextlib.redirect_stderr(err), contextlib.redirect_stdout(io.StringIO()):
-            code = main(['--repo', repo, '--base', 'HEAD', '--head',
-                         parent.stdout.decode().strip()])
-        if code != 2 or 'is not the checkout' not in err.getvalue():
-            out.append('a head other than the checkout was not refused (exit %d)' % code)
-    # Live code-derived Python client routing over this checkout.
-    py_meta_live = load_metadata(repo, None, manifest_path=os.path.join(
-        repo, PY_WORKSPACE_DIR, 'Cargo.toml'))
-    with open(os.path.join(repo, CI_WORKFLOW), encoding='utf-8') as handle:
-        ci_text_live = handle.read()
-    py_test_files = python_client_test_files(repo)
-    if 'docs/python.md' not in py_test_files:
-        out.append('python_client_test_files did not discover docs/python.md: %s'
-                   % sorted(py_test_files))
-    live_root_pkgs = build_model(metadata)
-    live_ci_pkgs = python_client_ci_packages(ci_text_live, set(live_root_pkgs))
-    live_closure = python_client_package_closure(live_root_pkgs, py_meta_live, live_ci_pkgs)
-    py_embedded = python_client_embedded_files(repo, live_root_pkgs, py_meta_live, live_closure)
-    starter_readme = 'crates/cerulion_cli_engine/src/starters/obstacle_avoidance/README.md'
-    if starter_readme not in py_embedded:
-        out.append('python_client_embedded_files did not discover %s' % starter_readme)
-    for label, paths, want in (
-            ('py source', ['crates/cerulion_py/src/lib.rs'], True),
-            ('docs/python.md', ['docs/python.md'], True),
-            ('starter README.md', [starter_readme], True),
-            ('cli_engine unembedded AGENTS.md', ['crates/cerulion_cli_engine/AGENTS.md'], False),
-            ('cerulion_core src', ['crates/cerulion_core/src/lib.rs'], True),
-            ('cerulion_core test only', ['crates/cerulion_core/tests/replay_test.rs'], False),
-            ('vizd unrelated', sources, False),
-            ('unrelated doc', ['docs/user-api.md'], False),
-            ('harness', ['harness/install.sh'], False),
-            ('ci.yml', ['.github/workflows/ci.yml'], True)):
-        got, reasons = classify_python_client_paths(
-            paths, repo, root_metadata=metadata, py_metadata=py_meta_live,
-            ci_text=ci_text_live, extra_test_files=py_test_files,
-            extra_embedded_files=py_embedded)
-        if got != want:
-            out.append('python-client live route %s -> %s (%s), wanted %s'
-                       % (label, got, reasons, want))
-    return out
-
-
 # ---------------------------------------------------------------------------
 # Command line
 # ---------------------------------------------------------------------------
@@ -3608,17 +3496,20 @@ def load_metadata(repo, path, manifest_path=None):
 
 PY_WORKSPACE_DIR = 'crates/cerulion_py'
 PY_JOB_ID = 'python-client'
+PY_JOB_IDS = (PY_JOB_ID, 'python-client-cli-e2e')
 
 
 def python_client_ci_packages(ci_text, members):
-    """Root-workspace packages named by `-p`/`--package` in ci.yml's python-client job."""
+    """Root-workspace packages named by `-p`/`--package` in ci.yml's python-client jobs."""
     found = set()
-    body = dict(ci_jobs(ci_text)).get(PY_JOB_ID, '')
-    for line in _code_lines(body):
-        for match in re.finditer(r'(?:^|\s)(?:-p|--package)(?:\s+|=)([A-Za-z0-9_-]+)', line):
-            pkg = match.group(1)
-            if pkg in members:
-                found.add(pkg)
+    jobs = dict(ci_jobs(ci_text))
+    for job_id in PY_JOB_IDS:
+        body = jobs.get(job_id, '')
+        for line in _code_lines(body):
+            for match in re.finditer(r'(?:^|\s)(?:-p|--package)(?:\s+|=)([A-Za-z0-9_-]+)', line):
+                pkg = match.group(1)
+                if pkg in members:
+                    found.add(pkg)
     return sorted(found)
 
 
@@ -3882,28 +3773,80 @@ def route(repo, base, head, metadata, scan_cache=None, reader=None):
 
 def summary_lines(doc):
     counts = doc['counts']
-    lines = ['router-shadow: %d of %d test binaries selected, %d skipped (shadow mode: '
+    lines = ['test router: %d of %d test binaries selected, %d skipped (shadow mode: '
              'nothing is gated on this)' % (counts['selected'], counts['units'],
                                             counts['skipped'])]
     for item in doc['global']:
-        lines.append('router-shadow: global input %s (%s)' % (item['path'], item['reason']))
+        lines.append('test router: global input %s (%s)' % (item['path'], item['reason']))
     for item in doc['selected']:
-        lines.append('router-shadow: run  %s: %s'
+        lines.append('test router: run  %s: %s'
                      % (item['binary'], '; '.join(item['reasons'][:3])))
     for name in doc['skipped']:
-        lines.append('router-shadow: skip %s' % name)
+        lines.append('test router: skip %s' % name)
     for item in doc['foreign_workspaces']['selected']:
-        lines.append('router-shadow: run  workspace %s: %s'
+        lines.append('test router: run  workspace %s: %s'
                      % (item['workspace'], '; '.join(item['reasons'])))
     for name in doc['foreign_workspaces']['skipped']:
-        lines.append('router-shadow: skip workspace %s' % name)
+        lines.append('test router: skip workspace %s' % name)
     for warning in doc['warnings']:
-        lines.append('router-shadow: warning: %s' % warning)
+        lines.append('test router: warning: %s' % warning)
     return lines
 
 
 def dump(doc):
     return json.dumps(doc, indent=1, sort_keys=True) + '\n'
+
+
+def _load_or_build_python_client_inputs(repo, cache_path):
+    """Load or populate cached static inputs for `--python-client` self-tests."""
+    if cache_path and os.path.isfile(cache_path) and os.path.getsize(cache_path) > 0:
+        try:
+            with open(cache_path, encoding='utf-8') as handle:
+                cached = json.load(handle)
+            return (
+                cached['root_metadata'],
+                cached['py_metadata'],
+                cached['ci_text'],
+                cached['test_files'],
+                cached['embedded_files'],
+            )
+        except (OSError, ValueError, KeyError):
+            pass
+
+    root_metadata = load_metadata(repo, None)
+    py_metadata = load_metadata(repo, None, manifest_path=os.path.join(
+        repo, PY_WORKSPACE_DIR, 'Cargo.toml'))
+    ci_path = os.path.join(repo, CI_WORKFLOW)
+    try:
+        with open(ci_path, encoding='utf-8') as handle:
+            ci_text = handle.read()
+    except OSError as err:
+        raise RouterError('cannot read %s: %s' % (ci_path, err))
+    root_packages = build_model(root_metadata)
+    ci_pkgs = python_client_ci_packages(ci_text, set(root_packages))
+    closure = python_client_package_closure(root_packages, py_metadata, ci_pkgs)
+    test_files = sorted(python_client_test_files(repo))
+    embedded_files = sorted(python_client_embedded_files(
+        repo, root_packages, py_metadata, closure))
+
+    if cache_path:
+        tmp_path = '%s.tmp.%d' % (cache_path, os.getpid())
+        try:
+            with open(tmp_path, 'w', encoding='utf-8') as handle:
+                json.dump({
+                    'root_metadata': root_metadata,
+                    'py_metadata': py_metadata,
+                    'ci_text': ci_text,
+                    'test_files': test_files,
+                    'embedded_files': embedded_files,
+                }, handle)
+            os.replace(tmp_path, cache_path)
+        except OSError:
+            try:
+                os.unlink(tmp_path)
+            except OSError:
+                pass
+    return root_metadata, py_metadata, ci_text, test_files, embedded_files
 
 
 def main(argv):
@@ -3915,8 +3858,6 @@ def main(argv):
                         help='a `cargo metadata --no-deps` document of the head tree')
     parser.add_argument('--json', default=None, help='write the selection document here')
     parser.add_argument('--self-test', action='store_true')
-    parser.add_argument('--live-check', action='store_true',
-                        help='check shapes the real workspace keeps, over this checkout')
     parser.add_argument('--python-client', action='store_true',
                         help='classify changed paths from stdin for crates/cerulion_py')
     parser.add_argument('--fixture-dump', action='store_true', help=argparse.SUPPRESS)
@@ -3928,23 +3869,22 @@ def main(argv):
             os.path.abspath(__file__))))
         try:
             paths = [line.strip() for line in sys.stdin.read().splitlines() if line.strip()]
-            selected, reasons = classify_python_client_paths(paths, repo)
+            cache_path = os.environ.get('CI_TEST_ROUTER_PY_INPUTS_CACHE') or ''
+            if cache_path:
+                root_md, py_md, ci_txt, test_files, embedded_files = (
+                    _load_or_build_python_client_inputs(repo, cache_path)
+                )
+                selected, reasons = classify_python_client_paths(
+                    paths, repo, root_metadata=root_md, py_metadata=py_md,
+                    ci_text=ci_txt, extra_test_files=test_files,
+                    extra_embedded_files=embedded_files)
+            else:
+                selected, reasons = classify_python_client_paths(paths, repo)
         except RouterError as err:
             print('ci_test_router: %s' % err, file=sys.stderr)
             return 2
         print('python_macos=%s' % ('true' if selected else 'false'))
         print('reason=%s' % (','.join(reasons) if reasons else 'none'))
-        return 0
-    if args.live_check:
-        try:
-            complaints = live_self_check()
-        except RouterError as err:
-            complaints = ['cannot read this checkout: %s' % err]
-        for line in complaints:
-            print('ci_test_router live check: %s' % line, file=sys.stderr)
-        if complaints:
-            return 1
-        print('ci_test_router: live check OK')
         return 0
     if args.fixture_dump:
         sys.stdout.write(fx_dump_all())

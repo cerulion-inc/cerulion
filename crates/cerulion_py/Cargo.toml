@@ -65,8 +65,12 @@ workspace = true
 [profile.release]
 strip = true
 
+[features]
+default = ["abi3"]
+abi3 = ["pyo3/abi3-py311"]
+
 [dependencies]
-pyo3 = { version = "=0.29.2", features = ["abi3-py311", "extension-module"] }
+pyo3 = { version = "=0.29.2", features = ["extension-module"] }
 cerulion_core = { path = "../cerulion_core" }
 cerulion_bag = { path = "../cerulion_bag" }
 cerulion_tf = { path = "../cerulion_tf" }

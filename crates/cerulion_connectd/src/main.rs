@@ -31,9 +31,11 @@ use clap::{Parser, Subcommand};
 
 use cerulion_connectd::config::{
     parse_account, parse_addrs, parse_eid, resolve_desk_seed, resolve_or_create_desk_seed,
-    ConnectConfig, DemandSet, DEFAULT_ROBOT_TIMEOUT,
+    verify_desk_seed_unchanged, ConnectConfig, DemandSet, DEFAULT_ROBOT_TIMEOUT,
 };
-use cerulion_connectd::pair::{run_pair, PairConfig, EXIT_INTERRUPTED, EXIT_USAGE};
+use cerulion_connectd::pair::{
+    run_pair_with_confirm, PairConfig, PairError, EXIT_INTERRUPTED, EXIT_USAGE,
+};
 use cerulion_connectd::rcp::{run_rcp, stdin_reader, RcpConfig};
 use cerulion_connectd::resolve_epoch_dir_from_env;
 use cerulion_connectd::sanitize_peer_text;
@@ -780,6 +782,7 @@ async fn run_pair_command(cli: PairCli) -> ExitCode {
         Ok(s) => s,
         Err(e) => return usage_error(e),
     };
+    let key_file_owned = key_file.to_path_buf();
     let account = match parse_account(cli.account.as_deref()) {
         Ok(a) => a,
         Err(e) => return usage_error(e),
@@ -808,10 +811,25 @@ async fn run_pair_command(cli: PairCli) -> ExitCode {
                 return ExitCode::from(EXIT_USAGE);
             }
             Err(e) => {
-                tracing::error!("cerulion pair: reading the pairing code failed: {e}");
+                tracing::error!(error = %e, "cerulion pair: reading the pairing code failed");
                 return ExitCode::from(EXIT_USAGE);
             }
         };
+        // Re-check the desk key after the code is entered so a key rotation
+        // while waiting at the prompt stops before dialing or enrolling the old key.
+        let key_for_precheck = key_file_owned.clone();
+        match tokio::task::spawn_blocking(move || {
+            verify_desk_seed_unchanged(&key_for_precheck, &desk_seed)
+        })
+        .await
+        {
+            Ok(Ok(())) => {}
+            Ok(Err(e)) => return usage_error(e),
+            Err(e) => {
+                tracing::error!(error = %e, "cerulion pair: verifying the desk key failed");
+                return ExitCode::from(EXIT_USAGE);
+            }
+        }
         let config = PairConfig {
             robot_eid,
             direct_addrs,
@@ -823,7 +841,13 @@ async fn run_pair_command(cli: PairCli) -> ExitCode {
             robot_display,
             timeout: DEFAULT_ROBOT_TIMEOUT,
         };
-        match run_pair(config).await {
+        let key_for_postcheck = key_file_owned;
+        match run_pair_with_confirm(config, move || {
+            verify_desk_seed_unchanged(&key_for_postcheck, &desk_seed)
+                .map_err(|e| PairError::Usage(e.to_string()))
+        })
+        .await
+        {
             Ok(_outcome) => ExitCode::SUCCESS,
             Err(e) => {
                 // Every `PairError` variant renders HERE, and the

@@ -781,6 +781,14 @@ pub(crate) static CASES: &[Case] = &[
                    account are reached by signing in with `cerulion login`",
         },
     },
+    // The hidden `__welcome` preview is local: it prints the welcome card
+    // and reaches no robot or daemon, so the switch does not refuse it and
+    // it never meets the login gate.
+    Case {
+        verb: &["__welcome"],
+        argv: &["__welcome"],
+        expect: Expect::LocalNoGate("a hidden local preview of the welcome card"),
+    },
     // ---- not spawned by the sweep ----
     Case {
         verb: &["ros2", "run"],

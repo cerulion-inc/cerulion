@@ -11,8 +11,7 @@
 //!
 //! Every `extern "C"` function upholds the rmw contract: null-check all
 //! pointers; verify the implementation identifier on entities whose
-//! `data` payload is dereferenced (pure-default getters like
-//! `rmw_publisher_get_actual_qos` only null-check); never unwind across the FFI
+//! `data` payload is dereferenced; never unwind across the FFI
 //! boundary. Substantive entry points — including the init.rs bootstrap
 //! surface — wrap their bodies in `ffi::ffi_guard` (catch_unwind →
 //! `RMW_RET_ERROR`/null + `tracing::error!`), so even an internal logic
@@ -551,7 +550,8 @@ mod dispatch_tests {
             );
             let disp = dispatcher("rosidl_typesupport_cpp", std::ptr::null(), cpp_leaf);
 
-            let bridge = super::pubsub::bridge_for(disp).expect("bridge_for must resolve cpp");
+            let bridge =
+                super::pubsub::bridge_for(disp, None).expect("bridge_for must resolve cpp");
             assert!(
                 matches!(&*bridge, AnyBridge::Cpp(_)),
                 "cpp dispatcher must yield the AnyBridge::Cpp arm"

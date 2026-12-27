@@ -47,6 +47,12 @@ the neutral renderer, `replay_cmd.rs` the entry gates and the stable exit-code s
 the graph, env snapshot, recorded frames, and scheduler trace, and the run re-executes the
 workspace's CURRENT cdylibs against it.
 
+For single-worker Flashback verification, a final boundary with no other work
+and no evidence of a successor is outside the comparison. Use a step index to
+stop the replay and keep the original trace endpoint for validating frame
+timestamps. Frames whose timestamps tie the last proven step stay in the
+comparison, since the shared timestamp cannot place them in the omitted step.
+
 There is no replay verb under `cerulion` and nothing hidden behind it: no behaviour and
 no stub variant that diagnoses the spelling. Typing `replay` after `cerulion` gets clap's plain
 `unrecognized subcommand`, exit 2. There is no `Replay` variant to intercept, above the
@@ -802,12 +808,17 @@ spins and never panics (`topic_list_dangling_shm_test`).
 - Local listing keeps SHM mirror provenance under REMOTE. Local observers
   refuse mirrors rather than take a daemon demand; they do not stop an existing
   daemon or remove another process's mirrors.
-- `mirror_origin` marks the shared desk mirrors (`cerulion-netd`'s demand plane,
-  the remote plane) before data exposure, independently of the best-effort robot
-  provenance registry. The per-run strict gateway registers its declared
-  `ingress:` topics unmarked (`register_run_ingress_topic`): they are the run's
-  own topics, so `classify_observed_topic` routes them LocalDirect and a local
-  observer may hold their lease. Listing
+- `mirror_origin` marks all network re-injection bridges (`cerulion-netd`'s
+  demand plane, the remote plane, and the per-run strict gateway's declared
+  `ingress:` bridges via `register_run_ingress_topic`) before data exposure and
+  retains the marker until after publisher teardown, independently of the
+  best-effort robot provenance registry, so another serving plane on the machine
+  cannot mistake an imported topic for a local producer. Declared run-gateway
+  ingress also carries the companion `is_run_ingress` marker so `topic list`
+  shows it under LOCAL and `echo`/`hz`/`info`/`list -t` attach a read-only
+  subscriber in both automatic and `--local` scope without taking a
+  `LocalObservationLease` or demanding a second writer from `cerulion-netd`.
+  Listing
   folds a marked, unattributed source under REMOTE as `origin unavailable`;
   malformed reserved marker identities fail closed. Availability checks both
   before and after opening a subscriber. Explicit local observation acquires a

@@ -156,3 +156,4 @@ indexmap = "2.8"
 # release on SIGINT. Path-only (publish-cycle clean, matches the notes above);
 # `default-features = false` keeps the iroh WAN plane out of the test build.
 cerulion_netd = { path = "../cerulion_netd", default-features = false }
+cerulion_pairing = { path = "../cerulion_pairing" }

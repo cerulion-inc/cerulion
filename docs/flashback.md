@@ -48,6 +48,8 @@ scheduler-trace rings without requiring `--record`. Declining those rings with
 it: its retained trace, its checkpoint boundary and every frame its trace reads.
 `cerulion flashback` prints that verdict when the capture lands, and
 `anchor.resimmable_reason` in the bag's `__cerulion/flashback.json` says why.
+`cerulion bag info` shows both fields. It does not run replay or verify its
+outputs.
 
 What makes that possible is that **every multi-process `cerulion graph run`
 provisions the scheduler-trace rings**, whether or not you asked it to record.
@@ -96,6 +98,10 @@ reaches the run's step 0: a mid-run free-run recording of several worker ranks
 is refused, since per-rank resume is not supported. A capture whose window
 reaches step 0 on every rank carries its whole trace from step 0, beside the
 checkpoints it holds, and `bag play --resim` re-executes it from the start.
+
+When replay is refused because worker rank 0 has no recorded step boundary,
+`anchor.resimmable_reason` names rank 0. Another worker's boundary cannot
+establish rank 0's starting step.
 
 ---
 
@@ -216,7 +222,18 @@ disables automatic stall captures for every topic.
 
 ## What a capture says about itself
 
-Open one with `cerulion bag info`. Beyond the frames, a capture carries:
+Open one with `cerulion bag info`. It lists the recorded triggers and replay
+verdict from the MCAP, even if you copy the file on its own. If the command
+identifies a capture but cannot read that evidence, it reports it as unknown.
+It reports how many distinct triggers the recorder omitted when that count
+is available, and labels an inexact count as a bound. If you slice or migrate
+the bag, the copied manifest describes the source capture. It cannot tell
+you whether the derived file is eligible for replay. For a late tap, the
+first observed wire timestamp and any report of missing frames apply to
+the file you opened. In a slice, filtering can move that first observation
+later or remove all frames for the topic.
+
+Beyond the frames, a capture carries:
 
 | Attachment | What it holds |
 |---|---|
@@ -260,12 +277,22 @@ A capture's trace ends at the last step each rank finished recording: a step
 is kept only when the trace also holds that rank's next step boundary, so a
 capture taken while a step was running never holds an output whose read record
 it lacks. A step that shares the final step's gating-clock target is removed
-with it, because their frames carry one stamp. `handoff.trace_end_cut` says how
-many steps this removed. Their frames stay in the bag at their own step's
+with it, because their frames carry one stamp. `handoff.trace_end_cut_steps`
+stores the number of removed steps, including zero. `handoff.trace_end_cut`
+describes the cut in words. Their frames stay in the bag at their own step's
 target, after the covered range (`anchor.resim_covered_through_ns`), and
 `bag play --resim --verify` reports them as trailing rather than comparing
 them. A capture that leaves some rank with no complete step while another rank
 keeps one is not resimmable, and `anchor.resimmable_reason` names the rank.
+
+For a single-worker bag, a positive cut count shows that the recorder saw a
+later boundary. Verification reads the description only for older bags that
+lack the count. If the bag still carries a final boundary with no other trace
+records for that step and no evidence of a successor, `--verify` stops before
+that step. The verdict names the unverified step, and the JSON report records
+it as `covered_range.unverified_final_step`. A pass covers only the preceding
+steps. The bag keeps its original frames and trace. If the trace proves no
+complete step, verification refuses the bag.
 
 A free-run capture with several workers can replay from startup when every
 worker's retained trace starts at step 0 and the bag holds the frames it

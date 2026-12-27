@@ -193,7 +193,7 @@ pub unsafe extern "C" fn rmw_publisher_wait_for_all_acked(
         let Some(data) = publisher.data.cast::<runtime::PublisherData>().as_ref() else {
             return RMW_RET_INVALID_ARGUMENT;
         };
-        if data.best_effort {
+        if data.reliability == ffi::RMW_QOS_POLICY_RELIABILITY_BEST_EFFORT {
             return RMW_RET_OK;
         }
         let _ = ffi::rcutils_set_error_state_cstr(
