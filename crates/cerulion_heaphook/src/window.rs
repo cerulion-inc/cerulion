@@ -545,4 +545,22 @@ mod tests {
         });
         assert_eq!(w.ledger_size(100), Some(32), "the most recent entry wins");
     }
+
+    #[test]
+    fn bump_align_up_overflow_latches_growth_past_tail() {
+        let mut w = BorrowWindow::new(usize::MAX, usize::MAX);
+        assert_eq!(w.bump(1, 8), BumpOutcome::Overflow);
+        assert_eq!(w.escape(), Some(EscapeKind::GrowthPastTail));
+        assert!(w.ledger().is_empty());
+        assert_eq!(w.cursor(), usize::MAX);
+    }
+
+    #[test]
+    fn bump_cursor_add_overflow_latches_growth_past_tail() {
+        let mut w = BorrowWindow::new(usize::MAX - 4, usize::MAX);
+        assert_eq!(w.bump(16, 1), BumpOutcome::Overflow);
+        assert_eq!(w.escape(), Some(EscapeKind::GrowthPastTail));
+        assert!(w.ledger().is_empty());
+        assert_eq!(w.cursor(), usize::MAX - 4);
+    }
 }

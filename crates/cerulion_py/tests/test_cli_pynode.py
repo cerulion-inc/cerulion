@@ -6,9 +6,8 @@ import sys
 import time
 from pathlib import Path
 
-import pytest
-
 import cerulion
+import pytest
 
 DYLIB = ".dylib" if sys.platform == "darwin" else ".so"
 
@@ -352,13 +351,16 @@ nodes:
     recorded = None
     try:
         if run.poll() is None:
+            # Recording time starts before the first frame. Leave room for a
+            # stopped graph to resume within the same recording.
             recorded = subprocess.run(
-                [CLI, "bag", "record", "/echo/echo/out", "-o", str(bag_path), "--duration", "2"],
+                [CLI, "bag", "record", "/echo/echo/out", "-o", str(bag_path), "--duration", "10"],
                 cwd=workspace,
                 env=env,
                 capture_output=True,
                 text=True,
                 timeout=60,
+                check=False,
             )
     finally:
         # A recorder that hangs or fails must not leave the graph running.

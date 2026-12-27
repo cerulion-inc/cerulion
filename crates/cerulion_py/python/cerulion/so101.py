@@ -3,7 +3,7 @@
 Implements the 6-DOF SO-101 Feetech STS3215 servo model, hardware bus protocol,
 safety invariants (idle torque-off, verified per-servo torque release, joint
 limit enforcement, slew-rate clamping, latched e-stop, command watchdog), and
-Cerulion topic/bag adapters using only the Python 3.11+ standard library.
+Cerulion topic/bag adapters using only the Python 3.10+ standard library.
 
 Importing ``cerulion.so101`` works with or without the compiled
 ``cerulion._native`` extension.
@@ -15,13 +15,14 @@ import importlib
 import json
 import math
 import struct
+import sys
 import threading
 import time
 import types
 from collections import deque
 from collections.abc import Callable, Mapping, Sequence
 from dataclasses import dataclass
-from typing import Any, Literal, Protocol, Self, runtime_checkable
+from typing import Any, Literal, Protocol, runtime_checkable
 
 SO101_JOINT_NAMES: tuple[str, ...] = (
     "shoulder_pan",
@@ -1158,6 +1159,21 @@ class InMemoryTopicAdapter:
         self.closed = True
 
 
+def _is_sendable_native_bag_writer(writer: Any) -> bool:
+    """Return ``True`` for a native ``cerulion.BagWriter``, which may move across threads.
+
+    The native writer guards its state with a mutex, so a writer created on one
+    thread can record and finalize on another. Other writer objects passed to
+    ``NativeTopicAdapter`` keep the thread-affinity check.
+    """
+    for module_name in ("cerulion._bag", "cerulion._native"):
+        module = sys.modules.get(module_name)
+        cls = getattr(module, "BagWriter", None)
+        if isinstance(cls, type) and type(writer) is cls:
+            return True
+    return False
+
+
 class NativeTopicAdapter:
     """Topic adapter binding ``So101Bridge`` to ``cerulion.Session`` and optional ``BagWriter``.
 
@@ -1267,11 +1283,47 @@ class NativeTopicAdapter:
             return
         register_fn = getattr(self._bag_writer, "register_topic", None)
         if callable(register_fn):
-            if self._schema is not None:
-                register_fn(topic, self._schema)
-            else:
-                register_fn(topic, "sensor_msgs/JointState", self._schema_hash)
+            try:
+                if self._schema is not None:
+                    register_fn(topic, self._schema)
+                else:
+                    register_fn(topic, "sensor_msgs/JointState", self._schema_hash)
+            except Exception as exc:
+                if type(exc).__name__ != "BagError" or "duplicate topic" not in str(exc).lower():
+                    raise
+                if not self._duplicate_registration_matches(topic):
+                    raise
         self._registered_bag_topics.add(topic)
+
+    def _duplicate_registration_matches(self, topic: str) -> bool:
+        """Return ``True`` when ``topic`` is already registered with the same registration this adapter would write."""
+        writer = self._bag_writer
+        lookup = getattr(writer, "_registered_topic_schema", None)
+        if not callable(lookup):
+            lookup = getattr(getattr(writer, "_native", None), "_registered_topic_schema", None)
+        if not callable(lookup):
+            return False
+        registered = lookup(topic)
+        if registered is None:
+            return False
+        from cerulion._bag import _topic_schema
+
+        if self._schema is not None:
+            expected = _topic_schema(topic, self._schema, None, 0, "NativeTopicAdapter")
+        else:
+            expected = _topic_schema(
+                topic, "sensor_msgs/JointState", self._schema_hash, 0, "NativeTopicAdapter"
+            )
+        if len(registered) != len(expected):
+            return False
+        reg_topic, name, schema_hash, wire_fixed_size = registered
+        exp_topic, expected_name, expected_hash, expected_size = expected
+        return (
+            reg_topic == exp_topic
+            and name == expected_name
+            and int(schema_hash) == int(expected_hash) & 0xFFFFFFFFFFFFFFFF
+            and int(wire_fixed_size) == int(expected_size)
+        )
 
     def _ensure_bound(self) -> None:
         current_tid = threading.get_ident()
@@ -1287,6 +1339,7 @@ class NativeTopicAdapter:
             self._bag_writer is not None
             and self._bag_writer_thread_id is not None
             and self._bag_writer_thread_id != current_tid
+            and not _is_sendable_native_bag_writer(self._bag_writer)
         ):
             raise So101Error(
                 f"BagWriter was created on thread {self._bag_writer_thread_id} "
@@ -1716,7 +1769,7 @@ class So101Bridge:
         if bg_stop_error is not None:
             raise bg_stop_error
 
-    def __enter__(self) -> Self:
+    def __enter__(self) -> So101Bridge:
         self.start()
         return self
 
@@ -1983,7 +2036,9 @@ class So101Bridge:
                 "pass an unbound NativeTopicAdapter to start_background()"
             )
         bag_tid = getattr(self._topics, "bag_writer_thread_id", None)
-        if bag_tid is not None:
+        if bag_tid is not None and not _is_sendable_native_bag_writer(
+            getattr(self._topics, "_bag_writer", None)
+        ):
             raise So101Error(
                 f"topic adapter holds a BagWriter created on thread {bag_tid}; "
                 "pass bag_writer_factory to NativeTopicAdapter instead of bag_writer "
@@ -2146,7 +2201,7 @@ class So101TeleopBridge:
         if errors:
             raise errors[0]
 
-    def __enter__(self) -> Self:
+    def __enter__(self) -> So101TeleopBridge:
         self.start()
         return self
 

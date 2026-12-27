@@ -421,12 +421,9 @@ const DECLARED_SITES: &[Declared] = &[
     // ── iroh-linking daemons (outside default-members) ───────────────────────
     Declared {
         path: "cerulion_connectd/src/main.rs",
-        interpolation: 2,
+        interpolation: 1,
         pass_through: 0,
-        messages: &[
-            "cerulion pair: reading the pairing code failed: {e}#6d530412",
-            "cerulion pair: {msg}#85d7648d",
-        ],
+        messages: &["cerulion pair: {msg}#85d7648d"],
         reason: "DEBT (iroh-linking daemon, outside `default-members`): \
                  lines splicing a runtime value into the message. Not migrated: \
                  a rewrite has to build and test the ~390-crate iroh tree. \
@@ -563,6 +560,25 @@ const DECLARED_SITES: &[Declared] = &[
                  is the whole message at one level per arm; `refuse` forwards \
                  the refusal paragraph `refusal_message` built, the same \
                  string set as the rcl error state",
+    },
+    Declared {
+        path: "rmw_cerulion/src/api/pubsub.rs",
+        interpolation: 0,
+        pass_through: 4,
+        messages: &[
+            "{fallback}#1fbb968f",
+            "{text}#bf0d7d04",
+            "{text}#bf0d7d04",
+            "{text}#bf0d7d04",
+        ],
+        reason: "PASS-THROUGH: `report_publish_failure` logs `fallback`, one of \
+                 the constant texts `publish failed`, `SHM loan failed` or \
+                 `serialized publish failed` the \
+                 publish paths logged before, when a publish fails for any \
+                 reason other than the slice ceiling; on a ceiling refusal it \
+                 logs `text`, the whole over-ceiling paragraph that names the \
+                 topic, type, size and limit, the same string set as the rcl \
+                 error state",
     },
 ];
 

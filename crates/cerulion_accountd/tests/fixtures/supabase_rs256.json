@@ -1,0 +1,13 @@
+{
+  "encoded_header": "eyJhbGciOiJSUzI1NiIsInR5cCI6IkpXVCIsImtpZCI6InRlc3Qta2V5In0",
+  "encoded_claims": "eyJzdWIiOiJyc2EtZml4dHVyZS1zdWIiLCJleHAiOjIwMCwiaWF0IjoxNDAsImlzcyI6Imh0dHBzOi8vZXhhbXBsZS5zdXBhYmFzZS5jby9hdXRoL3YxIiwiYXVkIjoiYXV0aGVudGljYXRlZCIsInJvbGUiOiJhdXRoZW50aWNhdGVkIn0",
+  "signature": "IJAJh9KF_Dpr8qQ2RLGgmSssHfUieT8C6BUpMwVpQQyellnGn8Yin57jtNs6KO4wR92Y7cmkg38bgDFCe9F_Xh3UAXktI1mGhPgMKC_v3N9ct4qHgmCVP_D5NpK6QPr3D6ofPolajl5kv9IVPeDs0rv2BLMQAaaCYV1Cm9SY-lpQDJ7BDpWxRGTVNRw8H04lUhOUayVGv1FI8ng9C2Nt_Dig4lsxL35kpCvXUO64QFoezcwpcF3W1cQRUli7V5Lm7oQ1cA67pt6jPHLnexaEAQLO3IGJ8AWfGP1rwboXbFBW6eEIbkSgsL982CnrrMJ_M6i_Y_blelNMIAvLClnxKA",
+  "jwk": {
+    "kty": "RSA",
+    "kid": "test-key",
+    "alg": "RS256",
+    "use": "sig",
+    "n": "mpeXCWrXiVACw0PwblCqfZMVnSTYhS0sxM-jZYhfnnwijVezuw-RluHvsI9xjDg9iecoU414Mfh8WKYCfDKcseCrRQsmq_yDHhRb-w3BaB-_sqVNriCNxQCimkbm13jVVb_1xnojgs1JATp9WXtI2v8K2NPnzDQE4lklBMTppWFw5WpU_81IigA2ZwwAjyy06jz2Dq79urI0EOQY-ctEtSIhkbiQZwEAmgNQzeQqzm6tXgqJ9M3UmWLS_qE5qhBaHqvY_PUs01NCb8b79nMtGlknkhZwC-NbzTQx4NruK5G-iGlfr2aUvV1S-fFrWt3VO8ji6CpE4Zas2GRf0tEptw",
+    "e": "AQAB"
+  }
+}
