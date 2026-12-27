@@ -4998,3 +4998,109 @@ Building Python nodes with `cerulion_pynode` requires a Cerulion source checkout
 
 Python-authored nodes must declare exactly one scheduling policy: `period_ms`,
 one input marked `trigger=True`, `sync_window_ms` or `unbounded_sync=True` for
+synchronized trigger inputs, or `external=True` for driver nodes (which must
+define `external_source()`). A `trigger=True` input is refused under
+`period_ms` or `external=True`, and under `trigger=` unless it names that same
+input. Consequently, `node new --lang python` requires `-T` or `--policy`, and
+`node modify` updates Python nodes in place. Python nodes also support typed
+`Param` declarations, injected clocks, `@cerulion.on_event` hooks, typed
+`NodeError` subclasses, Flashback state (`cerulion.state`), `Accumulated`
+inputs, and `ctx.raw_ingress()` for external nodes.
+
+The native PyO3 wheels give Python processes raw and schema-aware access to
+the local transport. Frames carry 40-byte wire headers plus payload bytes over
+iceoryx2 shared memory. One process-wide transport lives behind `connect()`:
+a Python process that loads it must not also load another module
+embedding `cerulion_core`.
+
+To build from a source checkout instead (Python 3.11 through 3.14 use the
+default `abi3` feature; Python 3.10 builds a non-`abi3` extension with
+`--no-default-features`):
+
+```bash
+pip install maturin
+cd crates/cerulion_py && RUSTUP_TOOLCHAIN=1.95.0 maturin develop --release
+```
+
+On Python 3.10:
+
+```bash
+pip install maturin
+cd crates/cerulion_py && RUSTUP_TOOLCHAIN=1.95.0 maturin develop --release --no-default-features
+```
+
+```python
+import cerulion
+
+session = cerulion.connect()                      # idempotent singleton
+pub = session.publisher("/demo/raw", 0xC0DE, max_payload_len=1 << 20)
+sub = session.subscriber("/demo/raw", depth=1)    # depth <= 16
+
+pub.publish(b"bytes", timestamp_ns=5)             # single-copy publish
+with pub.loan(4) as loan:                          # zero-copy publish path
+    loan.payload[:] = b"data"
+    loan.timestamp_ns = 7
+
+frame = sub.receive(timeout_ms=1000)              # blocks, GIL released
+frame.raw, frame.payload, frame.as_numpy()        # read-only zero-copy views
+frame.to_bytes()                                   # materialised (copies)
+frame.release()                                    # returns the borrowed slot
+```
+
+Typed clients load a `SchemaSet` and bind it to publishers and subscribers:
+
+```python
+schemas = cerulion.SchemaSet()
+schemas.add_yaml("""
+schemas:
+  Point:
+    fields:
+      float64 x: {}
+      float64 y: {}
+""")
+layout = schemas.layout("Point")
+topic = "/demo/typed"
+pub = session.publisher(topic, schema="Point", schemas=schemas)
+sub = session.subscriber(topic, schema="Point", schemas=schemas)
+with pub.loan() as point:                          # writable zero-copy loan
+    point.x, point.y = 1.5, -2.0
+frame = sub.receive(1000)
+point = frame.view()                                # read-only zero-copy view
+owned = point.copy()                                # materialised owned copy
+frame.release()
+```
+
+`publish()` requires a contiguous buffer of single-byte items (`bytes`,
+`bytearray`, `memoryview` of bytes, `np.uint8` arrays; other dtypes need
+`arr.view(np.uint8)`). Received frames hold borrowed loan slots
+(`sub.max_borrowed_samples`, default 2): `release()` them promptly, and
+drop their views first: a live view keeps the slot borrowed. Client errors
+derive from `cerulion.CerulionError` (`TransportError`, `SchemaMismatch`,
+`BorrowLimitExceeded`, `ReleasedFrame`, `EncodeError`, `DecodeError`,
+`SchemaError`, and `BagError`); invalid arguments raise the built-in exceptions listed in
+`docs/python.md`, while a typed `publish()` payload that is not a dict or
+`Message`, or has missing, extra or ill-typed fields, raises `EncodeError`.
+Schema-aware clients additionally expose `SchemaSet.layout(name)`
+and typed `Frame.view()`/`Publisher.loan(**lengths)` for read-only NumPy views
+and writable zero-copy loans. `Publisher.publish(dict)` encodes a typed
+frame straight into a loan; `Publisher.publish_frame(bytes)` is the advanced
+raw complete-frame path. `cerulion.open_bag(path)` reads a finalized
+`cerulion bag record` MCAP bag: `topics()` lists user channels and
+`messages(topics=None)` yields `(topic, Record)` pairs whose bytes are
+owned copies that can be decoded with `Record.view(T)` (a message class) or
+`Record.view("pkg/Name", schemas=s)`.
+
+Full contract, including the zero-copy wording and the interop fixture:
+`docs/python.md`.
+
+---
+
+## What this document is NOT
+
+- A tour of `cerulion_core`'s internal modules. Use `cargo doc --open` for the rustdoc if you need to read internals.
+- A specification of the wire format. See `crates/cerulion_core/src/wire.rs` for the 40-byte header layout.
+- A description of the `iceoryx2` or `zenoh` configuration surfaces. Those are framework-internal.
+- A guide to writing tests against `cerulion_core::graph::*` directly. The integration-test patterns in `crates/cerulion_core/tests/` are framework-internal: they will continue to be supported but are not the path application authors take.
+
+If something you want to do isn't possible through the surface above, open an issue rather than reaching into internals.
+
