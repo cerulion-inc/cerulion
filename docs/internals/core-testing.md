@@ -212,7 +212,7 @@ CI runs all three in the `fuzz` job (Linux, `continue-on-error`, non-blocking).
 | `open_file_limit_raise_test.rs` | A child process started at a soft `RLIMIT_NOFILE` of 256 builds its transport on the raised limit (the hard limit on Linux, at most 1048576 there, at most 1024 elsewhere); a child whose hard limit equals its soft limit keeps both; a child that first raises as an embedding host (as `rmw_cerulion` and `cerulion_py` do) reaches at most 1024 on every platform, and keeps a soft limit of 4096 it started with. | parallel (spawns child processes, isolated iceoryx2 root) | none |
 | `iceoryx2_version_lockstep_test.rs` | iceoryx2 family exact-pinned + single lockfile version (pure file-parse). | parallel | none |
 | `shm_footprint_probe.rs` | SHM pools are lazy/demand-paged; oversizing is latency-free (floor/p50/p99). | hardware-only `#[serial]` | none |
-| `shm_guard_madvise_iox2_test.rs` | The MADV_NOHUGEPAGE mitigation applies to every pool mapping (Linux smaps proof). | hardware-only tt1 | none |
+| `shm_guard_madvise_iox2_test.rs` | The MADV_NOHUGEPAGE mitigation applies to every pool mapping (Linux smaps proof); every iceoryx2 block carries `nh` and `dc`, including a custom prefix and late subscriber mappings; a real fork child cannot read any of them while shared anonymous memory stays readable; fork and cdylib DONTFORK outcomes reach the arm-time sweep. Linux only. | serial / hardware-only tt1 | none |
 
 ### Latches and flood suppression
 
