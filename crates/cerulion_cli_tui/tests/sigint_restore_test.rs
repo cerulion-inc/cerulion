@@ -50,7 +50,90 @@ env = os.environ.copy()
 env["CERULION_TUI_PTY_CHILD"] = mode
 env.setdefault("TERM", "xterm-256color")
 
-child_test = "pty_child_occupied_handler" if mode == "occupied" else "pty_child_run_tui"
+child_test = (
+    "pty_child_occupied_handler"
+    if mode == "occupied"
+    else "pty_child_stalled_startup"
+    if mode == "sigterm_stalled_startup"
+    else "pty_child_run_tui"
+)
+
+if mode == "sigterm_stalled_startup":
+    proc = subprocess.Popen(
+        [exe, "--exact", child_test, "--nocapture"],
+        stdin=slave,
+        stdout=slave,
+        stderr=subprocess.PIPE,
+        env=env,
+        close_fds=True,
+    )
+    ready = proc.stderr.readline()
+    if ready.strip() != b"READY":
+        proc.kill()
+        proc.wait()
+        os.close(master)
+        os.close(slave)
+        sys.stderr.write(f"mode=sigterm_stalled_startup: unexpected ready line {ready!r}\n")
+        sys.exit(2)
+    # Drain any test-harness banner already written to the PTY, then suspend
+    # PTY output via TCOOFF so the first startup write in terminal::init()
+    # blocks immediately after enable_raw_mode().
+    read_available(master, 0.1)
+    termios.tcflow(slave, termios.TCOOFF)
+    os.write(master, b"G\n")
+
+    deadline = time.monotonic() + 10.0
+    entered_raw = False
+    while time.monotonic() < deadline:
+        flags = tty_flags(slave)
+        if not flags["ICANON"] and not flags["ECHO"]:
+            entered_raw = True
+            break
+        time.sleep(0.01)
+
+    if not entered_raw:
+        proc.kill()
+        proc.wait()
+        flags = tty_flags(slave)
+        os.close(master)
+        os.close(slave)
+        sys.stderr.write(
+            f"mode=sigterm_stalled_startup: TUI never enabled raw mode; flags={flags}\n"
+        )
+        sys.exit(2)
+
+    os.kill(proc.pid, signal.SIGTERM)
+    exit_deadline = time.monotonic() + 3.0
+    while proc.poll() is None and time.monotonic() < exit_deadline:
+        time.sleep(0.05)
+
+    if proc.poll() is None:
+        flags = tty_flags(slave)
+        proc.kill()
+        proc.wait()
+        os.close(master)
+        os.close(slave)
+        sys.stderr.write(
+            f"mode=sigterm_stalled_startup: TUI hung after SIGTERM; flags={flags}\n"
+        )
+        sys.exit(4)
+
+    rc = proc.returncode
+    after = tty_flags(slave)
+    os.close(master)
+    os.close(slave)
+    checks = {
+        "returncode_is_0": rc == 0,
+        "icanon_restored": after["ICANON"],
+        "echo_restored": after["ECHO"],
+    }
+    failed = [k for k, ok in checks.items() if not ok]
+    if failed:
+        sys.stderr.write(
+            f"mode=sigterm_stalled_startup: failed checks {failed}; returncode={rc}, after={after}\n"
+        )
+        sys.exit(1)
+    sys.exit(0)
 
 proc = subprocess.Popen(
     [exe, "--exact", child_test, "--nocapture"],
@@ -239,6 +322,24 @@ fn pty_child_occupied_handler() {
 }
 
 #[test]
+fn pty_child_stalled_startup() {
+    use std::io::{Read, Write};
+    if std::env::var_os(CHILD_ENV).as_deref()
+        != Some(std::ffi::OsStr::new("sigterm_stalled_startup"))
+    {
+        return;
+    }
+    let mut stderr = std::io::stderr();
+    writeln!(stderr, "READY").expect("signal ready to parent");
+    stderr.flush().expect("flush ready signal");
+    let mut buf = [0u8; 1];
+    std::io::stdin()
+        .read_exact(&mut buf)
+        .expect("read go byte from parent");
+    cerulion_cli_tui::run().expect("TUI exited with error");
+}
+
+#[test]
 fn external_sigint_restores_terminal_and_exits_zero() {
     run_pty_case("sigint");
 }
@@ -251,6 +352,11 @@ fn external_sigterm_restores_terminal_and_exits_zero() {
 #[test]
 fn external_sigint_with_stalled_stdout_restores_raw_mode_and_exits_zero() {
     run_pty_case("sigint_stalled");
+}
+
+#[test]
+fn external_sigterm_during_stalled_startup_restores_raw_mode_and_exits_zero() {
+    run_pty_case("sigterm_stalled_startup");
 }
 
 #[test]

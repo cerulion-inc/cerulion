@@ -46,15 +46,26 @@ fn install_signal_handler() -> std::io::Result<()> {
     }
 }
 
+struct WatchdogState {
+    exited: bool,
+    shutting_down: bool,
+}
+
 struct ShutdownWatchdog {
-    state: Arc<(Mutex<bool>, Condvar)>,
+    state: Arc<(Mutex<WatchdogState>, Condvar)>,
     watchdog_handle: Option<std::thread::JoinHandle<()>>,
     restore_handle: Option<std::thread::JoinHandle<()>>,
 }
 
 impl ShutdownWatchdog {
     fn spawn() -> std::io::Result<Self> {
-        let state = Arc::new((Mutex::new(false), Condvar::new()));
+        let state = Arc::new((
+            Mutex::new(WatchdogState {
+                exited: false,
+                shutting_down: false,
+            }),
+            Condvar::new(),
+        ));
         let (restore_req_tx, restore_req_rx) = std::sync::mpsc::sync_channel::<()>(1);
         let (restore_done_tx, restore_done_rx) = std::sync::mpsc::sync_channel::<()>(1);
 
@@ -92,15 +103,31 @@ impl ShutdownWatchdog {
             restore_handle: Some(restore_handle),
         })
     }
+
+    // Serialize raw-mode activation with the watchdog's disable-and-exit path.
+    // The lock is held only across the raw-mode ioctl, never across stdout writes.
+    fn enable_raw_mode_or_wait_for_exit(&self) -> std::io::Result<()> {
+        let (lock, cvar) = &*self.state;
+        let mut state = lock.lock().unwrap_or_else(|e| e.into_inner());
+        if state.shutting_down {
+            // Watchdog already began disabling raw mode and exiting. Wait here
+            // instead of returning (dropping the watchdog would cancel exit).
+            while !state.exited {
+                state = cvar.wait(state).unwrap_or_else(|e| e.into_inner());
+            }
+            return Ok(());
+        }
+        crossterm::terminal::enable_raw_mode()
+    }
 }
 
 impl Drop for ShutdownWatchdog {
     fn drop(&mut self) {
         let (lock, cvar) = &*self.state;
-        let mut exited = lock.lock().unwrap_or_else(|e| e.into_inner());
-        *exited = true;
+        let mut state = lock.lock().unwrap_or_else(|e| e.into_inner());
+        state.exited = true;
         cvar.notify_all();
-        drop(exited);
+        drop(state);
         if let Some(handle) = self.watchdog_handle.take() {
             let _ = handle.join();
         }
@@ -115,41 +142,43 @@ impl Drop for ShutdownWatchdog {
 // Watchdog fallback when a signal arrives while shutdown is delayed (for
 // example during a slow refresh or while stdout is blocked on a stalled reader
 // under SA_RESTART). After giving the main thread a grace period to finish
-// normal teardown, restore raw mode via ioctl (which never writes to stdout),
-// signal the pre-spawned restore worker to write the remaining screen restore
-// sequences with a bounded wait so a stalled stdout cannot hang shutdown, and
-// exit cleanly with status 0.
+// normal teardown, record shutdown under the state lock, restore raw mode via
+// ioctl (which never writes to stdout), signal the pre-spawned restore worker
+// to write the remaining screen restore sequences with a bounded wait so a
+// stalled stdout cannot hang shutdown, and exit cleanly with status 0.
 #[allow(clippy::disallowed_methods)]
 fn watchdog_loop(
-    state: &(Mutex<bool>, Condvar),
+    state: &(Mutex<WatchdogState>, Condvar),
     restore_req_tx: std::sync::mpsc::SyncSender<()>,
     restore_done_rx: std::sync::mpsc::Receiver<()>,
 ) {
     let (lock, cvar) = state;
-    let mut exited = lock.lock().unwrap_or_else(|e| e.into_inner());
+    let mut guard = lock.lock().unwrap_or_else(|e| e.into_inner());
 
-    while !*exited {
+    while !guard.exited {
         if STOP_REQUESTED.load(Ordering::Relaxed) {
             let deadline = Instant::now() + WATCHDOG_GRACE_PERIOD;
-            while !*exited {
+            while !guard.exited {
                 let remaining = deadline.saturating_duration_since(Instant::now());
                 if remaining.is_zero() {
+                    guard.shutting_down = true;
                     let _ = crossterm::terminal::disable_raw_mode();
+                    drop(guard);
                     let _ = restore_req_tx.send(());
                     let _ = restore_done_rx.recv_timeout(WATCHDOG_RESTORE_TIMEOUT);
                     std::process::exit(0);
                 }
-                let (guard, _) = cvar
-                    .wait_timeout(exited, remaining)
+                let (next, _) = cvar
+                    .wait_timeout(guard, remaining)
                     .unwrap_or_else(|e| e.into_inner());
-                exited = guard;
+                guard = next;
             }
             return;
         }
-        let (guard, _) = cvar
-            .wait_timeout(exited, WATCHDOG_POLL_INTERVAL)
+        let (next, _) = cvar
+            .wait_timeout(guard, WATCHDOG_POLL_INTERVAL)
             .unwrap_or_else(|e| e.into_inner());
-        exited = guard;
+        guard = next;
     }
 }
 
@@ -167,14 +196,9 @@ pub fn run() -> std::io::Result<()> {
         return Ok(());
     }
 
-    let mut terminal = terminal::init()?;
-    let watchdog = match ShutdownWatchdog::spawn() {
-        Ok(watchdog) => watchdog,
-        Err(err) => {
-            let _ = terminal::restore(&mut terminal);
-            return Err(err);
-        }
-    };
+    let watchdog = ShutdownWatchdog::spawn()?;
+    watchdog.enable_raw_mode_or_wait_for_exit()?;
+    let mut terminal = terminal::init_after_raw_mode()?;
     let mut app = App::new();
 
     // Load initial data (best-effort; errors just leave lists empty)
