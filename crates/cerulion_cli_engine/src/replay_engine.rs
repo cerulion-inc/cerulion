@@ -7561,7 +7561,7 @@ fn capture_anchor_target_ns(reader: &cerulion_bag::BagReader) -> Option<u64> {
 /// legitimately out-step rank 0 — so [`resolve_covered_range`] DERIVES the
 /// range there (marked [`CoveredRangeReport::derived`]); this reader stays the
 /// declared-manifest half only.
-fn capture_coverage_claim(reader: &cerulion_bag::BagReader) -> Option<(u64, bool)> {
+pub(crate) fn capture_coverage_claim(reader: &cerulion_bag::BagReader) -> Option<(u64, bool)> {
     let attachment = reader.attachment(FLASHBACK_MANIFEST_ATTACHMENT).ok()??;
     let parsed: serde_json::Value = serde_json::from_slice(&attachment.data).ok()?;
     let through_ns = parsed
@@ -27344,9 +27344,9 @@ fn open_injectors(
 
 /// One recorded per-step clock target, decoded from a STEP_BOUNDARY record.
 #[derive(Debug, Clone, Copy)]
-struct StepBoundary {
+pub(crate) struct StepBoundary {
     /// The 0-based logical step index.
-    step: u64,
+    pub(crate) step: u64,
     /// The step's ADVANCED gating-clock value — what every same-step publish
     /// stamps into its wire `timestamp_ns`, and what replay re-advances to.
     target_ns: u64,
@@ -27496,7 +27496,7 @@ fn boundary_flags_refusal(
 /// whether a rank's FINAL boundary's step banked any fires (see
 /// [`TestifiedEnd`]) — so the fold rides here rather than buying a second
 /// full-trace walk for one `max` per rank.
-fn validate_step_boundaries(
+pub(crate) fn validate_step_boundaries(
     trace: &RecordedTrace,
     rank_count: usize,
     coordination: CoordinationMode,
@@ -27754,21 +27754,21 @@ fn validate_step_boundaries(
 /// and a fire fact is not part of that slice. Keeping it here also keeps the
 /// absence shapes distinct — a rank can have a summary and no fires, or fires
 /// and no summary (refused by `validate_recording_consistency` check 2).
-struct BoundaryWalk {
+pub(crate) struct BoundaryWalk {
     /// Per-rank `(first_step, last_step, first_target_ns)`; a rank with no
     /// boundary stream contributes NO entry (see [`validate_step_boundaries`]).
-    summaries: Vec<RankBoundarySummary>,
+    pub(crate) summaries: Vec<RankBoundarySummary>,
     /// `last_fire_step[rank]` = the highest step carrying a FIRE record for that
     /// rank, `None` when the rank recorded no fire at all. Indexed by rank, so
     /// always `rank_count` long. Discard-marked fires are INCLUDED — see the
     /// fold's comment and [`TestifiedEnd`].
-    last_fire_step: Vec<Option<u64>>,
-    boundary_only_final_step: Option<BoundaryOnlyFinalStep>,
+    pub(crate) last_fire_step: Vec<Option<u64>>,
+    pub(crate) boundary_only_final_step: Option<BoundaryOnlyFinalStep>,
 }
 
-struct BoundaryOnlyFinalStep {
-    step: u64,
-    previous: Option<StepBoundary>,
+pub(crate) struct BoundaryOnlyFinalStep {
+    pub(crate) step: u64,
+    pub(crate) previous: Option<StepBoundary>,
 }
 
 /// A streaming cursor over ONE RANK's STEP_BOUNDARY records in file order —

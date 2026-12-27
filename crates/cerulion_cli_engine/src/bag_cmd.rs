@@ -2542,15 +2542,24 @@ pub enum FlashbackReading {
     HeaderUnreadable,
 }
 
-#[derive(Clone, Copy, PartialEq, Eq)]
-enum CaptureMetadataScope {
+/// Whether copied capture metadata attachments (`__cerulion/flashback.json`,
+/// `__cerulion/record_coverage.json`, `__cerulion/state_coverage.json`)
+/// describe this bag file directly or were copied verbatim from a source
+/// capture by `bag slice` / `bag migrate`.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
+pub enum CaptureMetadataScope {
+    /// Attachments were written directly for this bag file.
+    #[default]
     ThisFile,
+    /// Attachments were copied from a source capture by `bag slice` or `bag migrate`.
     SourceCapture,
+    /// The MCAP header library could not be read to determine scope.
     Unknown,
 }
 
 impl CaptureMetadataScope {
-    fn read(reader: &BagReader) -> Self {
+    /// Read the metadata scope from the bag's MCAP header library field.
+    pub fn read(reader: &BagReader) -> Self {
         match reader.header_library().as_deref() {
             Some(crate::bag_slice::SLICE_LIBRARY | crate::bag_migrate::MIGRATE_LIBRARY) => {
                 Self::SourceCapture

@@ -275,8 +275,12 @@ fn derived_flashback_captures_report_trigger_resume_and_sliced_mismatch() {
     assert_eq!(json["report_version"], 1);
     assert_eq!(json["kind"], "flashback_capture");
     assert_eq!(json["trigger"]["status"], "known");
-    assert_eq!(json["trigger"]["timestamp_ns"], 40_000_000_000u64);
-    assert_eq!(json["trigger"]["timestamp_clock"], "recorder_clock");
+    assert!(
+        json["trigger"]["timestamp_ns"].is_null(),
+        "capture close (ended_ns) must not be reported as trigger timestamp_ns"
+    );
+    assert_eq!(json["trigger"]["timestamp_clock"], "unknown");
+    assert_eq!(json["trigger"]["window"]["ended_ns"], 40_000_000_000u64);
     assert_eq!(json["trigger"]["causes"][0]["kind"], "monitor_verdict");
     assert_eq!(
         json["trigger"]["causes"][0]["subject"],
@@ -292,12 +296,17 @@ fn derived_flashback_captures_report_trigger_resume_and_sliced_mismatch() {
         json["replayability"]["rerun_from_start"]["status"],
         "unsupported"
     );
+    // Derived mid-run bag carries no `__cerulion/state` records, so checkpoint
+    // verification refuses resume rather than trusting `resimmable: true` alone.
     assert_eq!(
         json["replayability"]["resume_saved_window"]["status"],
-        "supported"
+        "unsupported"
     );
-    assert!(json["limiting_reason"].is_null());
-    assert_eq!(json["next_step"]["action"], "resim_verify");
+    assert_eq!(
+        json["limiting_reason"]["code"],
+        "missing_or_invalid_checkpoint_records"
+    );
+    assert_eq!(json["next_step"]["action"], "play_recorded_messages");
 
     // 2. Sliced mid-run Flashback capture: trace trimmed to step 60 while keeping
     //    the source manifest's `anchor.step: 49` and `resimmable: true` verbatim.

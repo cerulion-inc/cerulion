@@ -1068,7 +1068,7 @@ impl std::fmt::Display for PrintableAscii<'_> {
 /// the one this build reads up to, which is the evidence. The unknown-value
 /// arm, [`ReplayError::CoordinationUnknown`], is what names the same skew on a
 /// bag whose format this build does read.
-fn newer_recording_refusal(
+pub(crate) fn newer_recording_refusal(
     trace_format: u32,
     supported: u32,
     unknown_coordination: Option<&str>,
@@ -2473,21 +2473,21 @@ fn warn_on_inert_tolerance(spec: &crate::tolerance::ToleranceSpec) {
 /// bare `Option` cannot express the one distinction the two CONTRACT gates
 /// need — "this bag says nothing" versus "this bag says something this binary
 /// does not understand".
-struct RecorderRead {
+pub(crate) struct RecorderRead {
     /// The parsed info, or `None` when the attachment is ABSENT (a
     /// pre-recorder.json bag).
-    info: Option<RecorderInfo>,
+    pub(crate) info: Option<RecorderInfo>,
     /// A `coordination` value present on the wire that this binary has no
     /// variant for — refused at the gate, NEVER inferred to lockstep. Carried
     /// out rather than refused here so the caller can order it AFTER the
     /// trace-format gate (see the gate block in [`run_replay`]).
-    unknown_coordination: Option<String>,
+    pub(crate) unknown_coordination: Option<String>,
     /// The `node_external` driver stamp as read, before it is checked against
     /// the bag's graph. Carried out rather than refused here for the same
     /// reason as `unknown_coordination`: an unreadable stamp on a bag from a
     /// NEWER Cerulion is refused by the version gate first, which names the
     /// cause.
-    driver_stamp: replay_engine::RecordedDriverStamp,
+    pub(crate) driver_stamp: replay_engine::RecordedDriverStamp,
 }
 
 /// The `trace_format` a bag's `recorder.json` stamps, read on its own for the
@@ -2555,7 +2555,10 @@ fn stamped_trace_format(reader: &BagReader) -> u32 {
 ///
 /// A bag READ error (corrupt summary) stays a real `Err` (exit 2), same as
 /// every other attachment fetch.
-fn read_recorder_info(reader: &BagReader, bag: &Path) -> Result<RecorderRead, ReplayError> {
+pub(crate) fn read_recorder_info(
+    reader: &BagReader,
+    bag: &Path,
+) -> Result<RecorderRead, ReplayError> {
     let att =
         match reader
             .attachment(RECORDER_ATTACHMENT)
