@@ -1189,6 +1189,14 @@ unsafe fn run_mt_multi_sub_clock() {
             st.1 = true;
             cv.notify_all();
         } else {
+            let (lock, cv) = &*w1_stage;
+            let mut st = lock.lock().unwrap();
+            let d = Instant::now() + Duration::from_secs(5);
+            while !st.0 && !w1_stop.load(Ordering::Acquire) && Instant::now() < d {
+                st = cv.wait_timeout(st, Duration::from_millis(20)).unwrap().0;
+            }
+            drop(st);
+
             let deadline = Instant::now() + Duration::from_secs(10);
             while Instant::now() < deadline {
                 if w1_stop.load(Ordering::Acquire) {
@@ -1234,6 +1242,12 @@ unsafe fn run_mt_multi_sub_clock() {
 
     {
         let _group = cb_group_lock.lock().unwrap();
+        if !recording {
+            let (lock, cv) = &*stage;
+            let mut st = lock.lock().unwrap();
+            st.0 = true;
+            cv.notify_all();
+        }
         let b1 = take_i64(sub_b).expect("expected /in_b(10)");
         assert_eq!(b1, 10);
         trace.push("take", "/in_b", b1);
