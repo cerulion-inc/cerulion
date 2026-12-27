@@ -48,19 +48,48 @@ fn install_signal_handler() -> std::io::Result<()> {
 
 struct ShutdownWatchdog {
     state: Arc<(Mutex<bool>, Condvar)>,
-    handle: Option<std::thread::JoinHandle<()>>,
+    watchdog_handle: Option<std::thread::JoinHandle<()>>,
+    restore_handle: Option<std::thread::JoinHandle<()>>,
 }
 
 impl ShutdownWatchdog {
     fn spawn() -> std::io::Result<Self> {
         let state = Arc::new((Mutex::new(false), Condvar::new()));
+        let (restore_req_tx, restore_req_rx) = std::sync::mpsc::sync_channel::<()>(1);
+        let (restore_done_tx, restore_done_rx) = std::sync::mpsc::sync_channel::<()>(1);
+
+        let restore_handle = std::thread::Builder::new()
+            .name("tui-watchdog-restore".to_string())
+            .spawn(move || {
+                if restore_req_rx.recv().is_ok() {
+                    let _ = crossterm::execute!(
+                        std::io::stdout(),
+                        crossterm::terminal::LeaveAlternateScreen,
+                        crossterm::event::DisableMouseCapture,
+                        crossterm::cursor::Show
+                    );
+                    let _ = restore_done_tx.send(());
+                }
+            })?;
+
         let worker_state = Arc::clone(&state);
-        let handle = std::thread::Builder::new()
+        let watchdog_handle = match std::thread::Builder::new()
             .name("tui-shutdown-watchdog".to_string())
-            .spawn(move || watchdog_loop(&worker_state))?;
+            .spawn(move || watchdog_loop(&worker_state, restore_req_tx, restore_done_rx))
+        {
+            Ok(handle) => handle,
+            Err(err) => {
+                // `restore_req_tx` was moved into the failed closure and dropped,
+                // so the restore worker exits its `recv()` immediately.
+                let _ = restore_handle.join();
+                return Err(err);
+            }
+        };
+
         Ok(Self {
             state,
-            handle: Some(handle),
+            watchdog_handle: Some(watchdog_handle),
+            restore_handle: Some(restore_handle),
         })
     }
 }
@@ -72,28 +101,14 @@ impl Drop for ShutdownWatchdog {
         *exited = true;
         cvar.notify_all();
         drop(exited);
-        if let Some(handle) = self.handle.take() {
+        if let Some(handle) = self.watchdog_handle.take() {
             let _ = handle.join();
         }
-    }
-}
-
-fn restore_screen_with_timeout(timeout: Duration) {
-    let (tx, rx) = std::sync::mpsc::sync_channel(1);
-    if std::thread::Builder::new()
-        .name("tui-watchdog-restore".to_string())
-        .spawn(move || {
-            let _ = crossterm::execute!(
-                std::io::stdout(),
-                crossterm::terminal::LeaveAlternateScreen,
-                crossterm::event::DisableMouseCapture,
-                crossterm::cursor::Show
-            );
-            let _ = tx.send(());
-        })
-        .is_ok()
-    {
-        let _ = rx.recv_timeout(timeout);
+        // Joining the watchdog drops `restore_req_tx`, unblocking the restore
+        // worker without triggering any stdout writes on normal teardown.
+        if let Some(handle) = self.restore_handle.take() {
+            let _ = handle.join();
+        }
     }
 }
 
@@ -101,10 +116,15 @@ fn restore_screen_with_timeout(timeout: Duration) {
 // example during a slow refresh or while stdout is blocked on a stalled reader
 // under SA_RESTART). After giving the main thread a grace period to finish
 // normal teardown, restore raw mode via ioctl (which never writes to stdout),
-// attempt the remaining screen restore sequences with a bounded timeout so a
-// stalled stdout cannot hang shutdown, and exit cleanly with status 0.
+// signal the pre-spawned restore worker to write the remaining screen restore
+// sequences with a bounded wait so a stalled stdout cannot hang shutdown, and
+// exit cleanly with status 0.
 #[allow(clippy::disallowed_methods)]
-fn watchdog_loop(state: &(Mutex<bool>, Condvar)) {
+fn watchdog_loop(
+    state: &(Mutex<bool>, Condvar),
+    restore_req_tx: std::sync::mpsc::SyncSender<()>,
+    restore_done_rx: std::sync::mpsc::Receiver<()>,
+) {
     let (lock, cvar) = state;
     let mut exited = lock.lock().unwrap_or_else(|e| e.into_inner());
 
@@ -115,7 +135,8 @@ fn watchdog_loop(state: &(Mutex<bool>, Condvar)) {
                 let remaining = deadline.saturating_duration_since(Instant::now());
                 if remaining.is_zero() {
                     let _ = crossterm::terminal::disable_raw_mode();
-                    restore_screen_with_timeout(WATCHDOG_RESTORE_TIMEOUT);
+                    let _ = restore_req_tx.send(());
+                    let _ = restore_done_rx.recv_timeout(WATCHDOG_RESTORE_TIMEOUT);
                     std::process::exit(0);
                 }
                 let (guard, _) = cvar
