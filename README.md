@@ -195,7 +195,7 @@ In another MCP client, add `http://127.0.0.1:8765/mcp` as a streamable HTTP serv
 <a id="give-your-model-cerulion"></a>
 
 <details>
-<summary>The hosted Cerulion MCP (early access, closed source)</summary>
+<summary>The hosted Cerulion MCP (closed source)</summary>
 
 The hosted Cerulion MCP needs no install. Its simulated arm runs in Cerulion's cloud at one sim credit for each second it is held open, and your model stops it with `sim_end`. The local simulator above spends no sim credits. Request access on the [Hindsight page](https://docs.cerulion.com/cerulion/hindsight). Hindsight is Cerulion's recording analysis.
 
@@ -447,7 +447,7 @@ Next: [the `cerulion ros2` commands](docs/ros2_compatibility.md#start-inspect-br
 | Python client | For a release listed on PyPI, run `pip install cerulion` ([platforms and source builds](docs/python.md#install)). |
 | From a source checkout | [Python nodes](docs/python.md#writing-nodes-in-python). |
 | Experimental | The harness, on a simulated arm only. |
-| Early access | The hosted Cerulion MCP (closed source). |
+| By request | The hosted Cerulion MCP (closed source). |
 | Not supported | The runtime and CLI on Windows, SROS2, Cerulion topics in `ros2 topic list` and rqt, and a packaged `rmw_cerulion` for macOS. |
 
 ## Evidence
@@ -563,7 +563,7 @@ The starter's laser scanner runs on a timer every 20 ms, and the safety controll
 <picture>
   <source media="(prefers-color-scheme: dark)" srcset="docs/media/architecture-flow-dark.svg">
   <source media="(prefers-color-scheme: light)" srcset="docs/media/architecture-flow-light.svg">
-  <img src="docs/media/architecture-flow.svg" alt="Robot-side graph scheduling and shared memory connect through separate LAN and WAN network planes to Cerulion Studio (early access), the CLI and coding agents.">
+  <img src="docs/media/architecture-flow.svg" alt="Robot-side graph scheduling and shared memory connect through separate LAN and WAN network planes to Cerulion Studio, the CLI and coding agents.">
 </picture>
 
 <picture>
