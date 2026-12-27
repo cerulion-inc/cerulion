@@ -927,20 +927,31 @@ impl VerbHandler for ClearEstopVerb {
                 cerulion_msgio::text::VerbError::Internal(err.to_string()).to_classed(),
             ),
         })?;
-        // Once `clear` / `clear_with_shutdown` returns Ok, the clear has
-        // committed on disk and in memory. Always sync downstream targets and
-        // report success so memory, disk, and downstream stay consistent.
+        // Once `clear` / `clear_with_shutdown` committed locally (cleared an
+        // engaged latch or unlinked a durable latch/marker), always sync
+        // downstream targets and report success so memory, disk, and
+        // downstream stay consistent. When nothing local was committed, this
+        // call is only a downstream retry: refuse before syncing downstream if
+        // shutdown arrived so downstream stays safely engaged.
+        let committed_local = outcome.was_engaged || outcome.removed_durable_latch;
         #[cfg(test)]
         if let Some(hook) = &self.on_before_sync {
             hook();
         }
         if let Some(notifier) = &self.estop_notifier {
+            if !committed_local && crate::act_verbs::is_shutting_down(self.shutdown.as_deref()) {
+                return Err(crate::act_verbs::shutdown_refusal(verbs::CLEAR_ESTOP));
+            }
             notifier.sync();
         }
-        let rcpd_status = self
-            .rcpd
-            .as_ref()
-            .map(|rcpd| rcpd.clear_sync(&clearer, reason, outcome.seen_seq, &self.lease));
+        let rcpd_status = if let Some(rcpd) = &self.rcpd {
+            if !committed_local && crate::act_verbs::is_shutting_down(self.shutdown.as_deref()) {
+                return Err(crate::act_verbs::shutdown_refusal(verbs::CLEAR_ESTOP));
+            }
+            Some(rcpd.clear_sync(&clearer, reason, outcome.seen_seq, &self.lease))
+        } else {
+            None
+        };
         tracing::warn!(
             by = %caller.id,
             was_engaged = outcome.was_engaged,
@@ -1135,5 +1146,97 @@ mod tests {
             "no-shutdown clear must not leave .clearing marker staged during notifier sync"
         );
         assert_eq!(*observed.lock().unwrap(), vec![true, false]);
+    }
+
+    #[test]
+    fn clear_estop_refuses_downstream_retry_when_not_engaged_and_shutdown_arrives_before_sync() {
+        let dir = tempfile::tempdir().unwrap();
+        let latch_path = dir.path().join("estop.latch");
+        let lease = EstopLease::open(
+            Arc::new(Mutex::new(ControlLease::with_default_window())),
+            latch_path.clone(),
+            RemotedClock::fixed(1_000_000_000),
+        );
+        assert!(!lease.holds());
+        assert!(!latch_path.exists());
+
+        let caller = CallerIdentity::verified(hex::encode([0x39u8; 32]));
+        let gate = crate::act_verbs::DaemonShutdownGate::new(lease.clone());
+        let observed = Arc::new(Mutex::new(Vec::<bool>::new()));
+        let seen = Arc::clone(&observed);
+        let notifier = Arc::new(crate::host::EmbeddedEstopNotifier::new(
+            lease.clone(),
+            Arc::new(move |engaged| seen.lock().unwrap().push(engaged)),
+        ));
+
+        // Memory is clear and no durable latch/marker exists -> downstream retry
+        // only. When shutdown arrives before notifier sync, refuse without syncing.
+        let gate_for_hook = gate.clone();
+        let verb = ClearEstopVerb::new(lease.clone())
+            .with_estop_notifier(Arc::clone(&notifier))
+            .with_shutdown_flag(gate.flag())
+            .with_on_before_sync_for_test(move || {
+                gate_for_hook.request();
+            });
+        let err = verb
+            .execute_with_caller(&caller, &serde_json::json!({}))
+            .unwrap_err();
+        assert!(
+            err.to_string()
+                .contains("the host is shutting down; refusing clear-estop"),
+            "unexpected error: {err}"
+        );
+        assert!(
+            observed.lock().unwrap().is_empty(),
+            "downstream retry must not call notifier.sync() after shutdown"
+        );
+    }
+
+    #[test]
+    fn clear_estop_commits_orphan_clearing_marker_and_syncs_downstream_on_post_commit_shutdown() {
+        let dir = tempfile::tempdir().unwrap();
+        let latch_path = dir.path().join("estop.latch");
+        let clearing_path = dir.path().join("estop.latch.clearing");
+        let lease = EstopLease::open(
+            Arc::new(Mutex::new(ControlLease::with_default_window())),
+            latch_path.clone(),
+            RemotedClock::fixed(1_000_000_000),
+        );
+        assert!(!lease.holds());
+
+        // Plant an orphan `.clearing` marker while memory is clear: unlinking it
+        // is a durable commit (`removed_durable_latch == true`), so post-commit
+        // shutdown still completes downstream sync and returns success.
+        std::fs::write(
+            &clearing_path,
+            br#"{"schema_version":1,"engaged_at_unix_ms":1000,"reason":"orphan","actor":"op-a"}"#,
+        )
+        .unwrap();
+
+        let caller = CallerIdentity::verified(hex::encode([0x3au8; 32]));
+        let gate = crate::act_verbs::DaemonShutdownGate::new(lease.clone());
+        let observed = Arc::new(Mutex::new(Vec::<bool>::new()));
+        let seen = Arc::clone(&observed);
+        let notifier = Arc::new(crate::host::EmbeddedEstopNotifier::new(
+            lease.clone(),
+            Arc::new(move |engaged| seen.lock().unwrap().push(engaged)),
+        ));
+
+        let gate_for_hook = gate.clone();
+        let verb = ClearEstopVerb::new(lease.clone())
+            .with_estop_notifier(Arc::clone(&notifier))
+            .with_shutdown_flag(gate.flag())
+            .with_on_before_sync_for_test(move || {
+                gate_for_hook.request();
+            });
+        let reply = verb
+            .execute_with_caller(&caller, &serde_json::json!({}))
+            .unwrap();
+        assert_eq!(reply["cleared"], true);
+        assert_eq!(reply["was_engaged"], false);
+        assert!(!lease.holds());
+        assert!(!latch_path.exists());
+        assert!(!clearing_path.exists());
+        assert_eq!(*observed.lock().unwrap(), vec![false]);
     }
 }

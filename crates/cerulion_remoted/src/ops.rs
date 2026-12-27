@@ -895,6 +895,10 @@ impl RestartGate for EstopRestartGate {
         }
         Ok(())
     }
+
+    fn recheck_before_spawn(&self, step: RestartStep) -> CerudResult<()> {
+        self.check(step)
+    }
 }
 
 /// A verb a library host refuses by name: it acts on something only the
@@ -1391,6 +1395,100 @@ mod verb_set_tests {
             *calls_mid.lock().unwrap(),
             vec![stop],
             "systemd-run must not execute after shutdown is requested"
+        );
+    }
+
+    #[test]
+    fn restart_recheck_before_spawn_refuses_stop_and_start_when_shutdown_fires_after_initial_check()
+    {
+        use cerud::verbs::restart::{build_stop_command, RestartRunner, RestartVerb};
+        use cerud::verbs::VerbHandler;
+
+        struct RecordingRunner {
+            calls: Arc<std::sync::Mutex<Vec<Vec<String>>>>,
+            on_supported: Option<Box<dyn Fn() + Send + Sync>>,
+        }
+        impl RestartRunner for RecordingRunner {
+            fn supported(&self) -> bool {
+                if let Some(hook) = &self.on_supported {
+                    hook();
+                }
+                true
+            }
+            fn run(&self, argv: &[String]) -> CerudResult<()> {
+                self.calls.lock().unwrap().push(argv.to_vec());
+                Ok(())
+            }
+        }
+
+        let args = serde_json::json!({ "graph": "recheck-demo" });
+        let stop = build_stop_command("recheck-demo").unwrap();
+
+        // 1. Shutdown fires after initial `check(Stop)` (inside `runner.supported()`),
+        //    before `runner.run(&stop)`: pre-spawn recheck refuses Stop and runs nothing.
+        let lease_stop = OpsHost::daemon().estop_lease().unwrap();
+        let gate_stop = crate::act_verbs::DaemonShutdownGate::new(lease_stop.clone());
+        let gate_stop_for_hook = gate_stop.clone();
+        let calls_stop = Arc::new(std::sync::Mutex::new(Vec::new()));
+        let verb_stop = RestartVerb::with_runner(Box::new(RecordingRunner {
+            calls: calls_stop.clone(),
+            on_supported: Some(Box::new(move || {
+                gate_stop_for_hook.request();
+            })),
+        }))
+        .with_gate(Box::new(EstopRestartGate::new(
+            lease_stop,
+            Some(gate_stop.flag()),
+        )));
+        let err_stop = verb_message(verb_stop.execute(&args).unwrap_err());
+        assert_eq!(
+            err_stop,
+            "unavailable: the host is shutting down; refusing restart"
+        );
+        assert!(
+            calls_stop.lock().unwrap().is_empty(),
+            "stop command must not spawn when shutdown arrives before pre-spawn recheck"
+        );
+
+        // 2. Shutdown fires after initial `check(Start)` and before `runner.run(&start)`:
+        //    pre-spawn recheck refuses Start and only Stop ran.
+        struct TriggerAfterStartCheck {
+            inner: EstopRestartGate,
+            shutdown: crate::act_verbs::DaemonShutdownGate,
+        }
+        impl RestartGate for TriggerAfterStartCheck {
+            fn check(&self, step: RestartStep) -> CerudResult<()> {
+                self.inner.check(step)?;
+                if step == RestartStep::Start {
+                    self.shutdown.request();
+                }
+                Ok(())
+            }
+            fn recheck_before_spawn(&self, step: RestartStep) -> CerudResult<()> {
+                self.inner.recheck_before_spawn(step)
+            }
+        }
+
+        let lease_start = OpsHost::daemon().estop_lease().unwrap();
+        let gate_start = crate::act_verbs::DaemonShutdownGate::new(lease_start.clone());
+        let calls_start = Arc::new(std::sync::Mutex::new(Vec::new()));
+        let verb_start = RestartVerb::with_runner(Box::new(RecordingRunner {
+            calls: calls_start.clone(),
+            on_supported: None,
+        }))
+        .with_gate(Box::new(TriggerAfterStartCheck {
+            inner: EstopRestartGate::new(lease_start, Some(gate_start.flag())),
+            shutdown: gate_start,
+        }));
+        let err_start = verb_message(verb_start.execute(&args).unwrap_err());
+        assert_eq!(
+            err_start,
+            format!("unavailable: {RESTART_STOPPED_SHUTTING_DOWN}")
+        );
+        assert_eq!(
+            *calls_start.lock().unwrap(),
+            vec![stop],
+            "start command must not spawn when shutdown arrives before Start pre-spawn recheck"
         );
     }
 

@@ -63,6 +63,14 @@ impl RestartVerb {
             None => Ok(()),
         }
     }
+
+    /// Final pre-spawn recheck immediately before `self.runner.run(...)`.
+    fn recheck_before_spawn(&self, step: RestartStep) -> CerudResult<()> {
+        match &self.gate {
+            Some(gate) => gate.recheck_before_spawn(step),
+            None => Ok(()),
+        }
+    }
 }
 
 /// The step of a restart a [`RestartGate`] is asked about.
@@ -79,6 +87,13 @@ pub enum RestartStep {
 pub trait RestartGate: Send + Sync {
     /// `Ok` lets `step` run; an `Err` is the verb's error.
     fn check(&self, step: RestartStep) -> CerudResult<()>;
+
+    /// Optional final recheck immediately before spawning `step`'s command.
+    /// Defaults to `Ok(())` so gates that only want one [`Self::check`] per
+    /// step keep their exact call count and behavior.
+    fn recheck_before_spawn(&self, _step: RestartStep) -> CerudResult<()> {
+        Ok(())
+    }
 }
 
 #[derive(Debug, Deserialize)]
@@ -110,9 +125,11 @@ impl VerbHandler for RestartVerb {
         // Stop is best-effort (the unit may not be running yet); start must
         // succeed. Both commands are built from the validated graph name.
         let stop = build_stop_command(&args.graph)?;
+        self.recheck_before_spawn(RestartStep::Stop)?;
         let _ = self.runner.run(&stop);
         self.check(RestartStep::Start)?;
         let start = build_start_command(&args.graph)?;
+        self.recheck_before_spawn(RestartStep::Start)?;
         self.runner.run(&start)?;
 
         Ok(serde_json::json!({

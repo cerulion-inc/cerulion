@@ -851,11 +851,17 @@ decision is `estop_policy::restart_check`. Each check takes the lease's lock
 at most once, for one read, and never holds it across a command, so an engage
 after the second check does not stop the graph that `systemd-run` starts. Once
 daemon shutdown is requested, `EstopRestartGate` also refuses both `Stop` and
-`Start`, and the daemon refuses `clear-estop`, `acquire-lease`, `renew-lease`,
+`Start` (including a `recheck_before_spawn` immediately before each command
+runs), and the daemon refuses `clear-estop`, `acquire-lease`, `renew-lease`,
 `release-lease`, mutating `cloud-access`, `topic-publish`, and `service-call`
 while `engage-estop` still works; `OpsHost::EmbeddedTeleop` refuses
 `clear-estop`, `topic-publish`, and mutating `cloud-access` when its shutdown
-flag is set. A
+flag is set. For `clear-estop`, unlinking `estop.latch.clearing` (or clearing
+memory when no latch file is configured) is the single commit point: refusal
+before that point leaves the latch engaged on disk, whereas after commit the
+clear completes and downstream notifier/`rcpd` sync runs and returns success
+without rollback (downstream-only retries when neither memory nor a durable
+latch/marker was cleared still check shutdown before syncing). A
 library host still refuses `restart` by name. The session reader engages the
 latch through `EstopLease::engage` for an
 authorized `RcpClass::Estop` message right after `rcp_authorize`, before the

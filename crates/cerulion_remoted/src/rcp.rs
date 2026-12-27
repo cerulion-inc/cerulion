@@ -6446,4 +6446,192 @@ mod tests {
         }
         until_delivered(&rcpd).await;
     }
+
+    #[tokio::test(flavor = "multi_thread")]
+    async fn concurrent_engage_during_clear_estop_rcpd_sync_wins_locally_and_reengages_rcpd() {
+        use cerud::transport::CallerIdentity;
+        use cerud::verbs::VerbHandler;
+
+        let dir = tempfile::tempdir().unwrap();
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let addr = listener.local_addr().unwrap();
+        let latch_path = dir.path().join("estop.latch");
+        let lease = EstopLease::open(
+            Arc::new(Mutex::new(ControlLease::new(1_000_000_000))),
+            latch_path.clone(),
+            crate::clock::RemotedClock::fixed(1_000_000),
+        );
+        let rcpd = Arc::new(RcpdEstop::new_with_epoch(
+            &RcpLink {
+                addr,
+                token_file: write_token(dir.path(), "token"),
+                limits: RcpLimits::default(),
+            },
+            bare_trust(),
+            tokio::runtime::Handle::current(),
+            lease.epoch(),
+        ));
+        let gate = crate::act_verbs::DaemonShutdownGate::new(lease.clone());
+
+        let observed = Arc::new(Mutex::new(Vec::<bool>::new()));
+        let seen = Arc::clone(&observed);
+        let notifier = Arc::new(crate::host::EmbeddedEstopNotifier::new(
+            lease.clone(),
+            Arc::new(move |engaged| seen.lock().unwrap().push(engaged)),
+        ));
+
+        let clearer = CallerIdentity::verified(hex::encode([0x41u8; 32]));
+        let engager = CallerIdentity::verified(hex::encode([0x42u8; 32]));
+        lease.engage_with_reason(&engager.id, "initial stop");
+        notifier.sync();
+        assert!(lease.holds());
+        assert!(latch_path.exists());
+
+        let engage_verb = crate::pairing_verbs::EngageEstopVerb::new(lease.clone())
+            .with_estop_notifier(Arc::clone(&notifier))
+            .with_rcpd_estop(Arc::clone(&rcpd));
+        let clear_verb = crate::pairing_verbs::ClearEstopVerb::new(lease.clone())
+            .with_estop_notifier(Arc::clone(&notifier))
+            .with_rcpd_estop(Arc::clone(&rcpd))
+            .with_shutdown_flag(gate.flag());
+
+        // Deterministic barrier: accept clear_sync's TCP connection, then run a
+        // real concurrent `engage-estop`, then drop the stalled clear connection
+        // and verify `rcpd` receives the newer engage connection.
+        let engager_bg = engager.clone();
+        let server_task = tokio::spawn(async move {
+            let (clear_conn, _) = within("clear_sync connects", listener.accept())
+                .await
+                .unwrap();
+            let engage_reply = tokio::task::spawn_blocking(move || {
+                engage_verb.execute_with_caller(
+                    &engager_bg,
+                    &json!({ "reason": "concurrent stop during clear_sync" }),
+                )
+            })
+            .await
+            .unwrap()
+            .expect("concurrent engage-estop must succeed");
+            assert_eq!(engage_reply["engaged"], true);
+            drop(clear_conn);
+
+            let (reengage_conn, _) = within("re-engage reaches rcpd", listener.accept())
+                .await
+                .unwrap();
+            drop(reengage_conn);
+        });
+
+        let clear_reply = tokio::task::spawn_blocking(move || {
+            clear_verb.execute_with_caller(&clearer, &json!({ "reason": "clear" }))
+        })
+        .await
+        .unwrap()
+        .expect("committed clear returns reply with rcpd_cleared=false when overtaken");
+
+        within("concurrent engage and rcpd re-engage", server_task)
+            .await
+            .unwrap();
+        assert_eq!(
+            clear_reply["rcpd_cleared"], false,
+            "overtaken clear_sync must not claim rcpd_cleared=true: {clear_reply}"
+        );
+        assert!(
+            lease.holds(),
+            "newer engage-estop must leave local latch engaged"
+        );
+        assert!(
+            latch_path.exists(),
+            "newer engage-estop must leave estop.latch persisted on disk"
+        );
+        assert_eq!(
+            observed.lock().unwrap().last().copied(),
+            Some(true),
+            "embedded notifier must end engaged (true)"
+        );
+        rcpd.shut_down().await;
+    }
+
+    #[tokio::test(flavor = "multi_thread")]
+    async fn daemon_restart_after_exit_during_clear_sync_reconciles_engaged_latch_to_rcpd() {
+        use cerud::transport::CallerIdentity;
+        use cerud::verbs::VerbHandler;
+
+        let dir = tempfile::tempdir().unwrap();
+        let latch_path = dir.path().join("estop.latch");
+        let token_file = write_token(dir.path(), "token");
+
+        // Sub-case A: clear committed (estop.latch unlinked) and daemon exits
+        // mid-clear_sync with no newer engage -> disk is clear, restarted daemon
+        // boots clear, and rcpd stayed engaged (never released without local clear).
+        let lease_a = EstopLease::open(
+            Arc::new(Mutex::new(ControlLease::new(1_000_000_000))),
+            latch_path.clone(),
+            crate::clock::RemotedClock::fixed(1_000_000),
+        );
+        let engager = CallerIdentity::verified(hex::encode([0x51u8; 32]));
+        lease_a.engage_with_reason(&engager.id, "pre-crash stop");
+        let outcome = lease_a.clear().unwrap();
+        assert!(outcome.was_engaged);
+        assert!(!latch_path.exists());
+        let restarted_a = EstopLease::open(
+            Arc::new(Mutex::new(ControlLease::new(1_000_000_000))),
+            latch_path.clone(),
+            crate::clock::RemotedClock::fixed(2_000_000),
+        );
+        assert!(
+            !restarted_a.holds(),
+            "restarted daemon reflects committed disk clear"
+        );
+
+        // Sub-case B: a newer engage-estop persists `estop.latch` while a prior
+        // clear_sync is in flight, then the daemon exits before rcpd delivery
+        // completes -> restarted daemon loads `estop.latch` engaged and startup
+        // `rcpd.send_startup(...)` reconciles rcpd back to engaged.
+        let engage_verb = crate::pairing_verbs::EngageEstopVerb::new(restarted_a.clone());
+        let engaged = engage_verb
+            .execute_with_caller(&engager, &json!({ "reason": "engage before crash" }))
+            .unwrap();
+        assert_eq!(engaged["engaged"], true);
+        assert!(latch_path.exists());
+
+        // Simulate daemon restart: fresh EstopLease::open + fresh RcpdEstop +
+        // startup reconciliation (`send_startup`, matching `daemon.rs`).
+        let restarted_b = EstopLease::open(
+            Arc::new(Mutex::new(ControlLease::new(1_000_000_000))),
+            latch_path.clone(),
+            crate::clock::RemotedClock::fixed(3_000_000),
+        );
+        assert!(
+            restarted_b.holds(),
+            "restarted daemon must load persisted estop.latch as engaged"
+        );
+        let mut stand_in = ScriptedRcpd::start(vec![]).await;
+        let rcpd_b = Arc::new(RcpdEstop::new_with_epoch(
+            &RcpLink {
+                addr: stand_in.addr,
+                token_file,
+                limits: RcpLimits::default(),
+            },
+            bare_trust(),
+            tokio::runtime::Handle::current(),
+            restarted_b.epoch(),
+        ));
+        let actor = restarted_b
+            .latched_actor()
+            .unwrap_or_else(|| "persisted-latch".to_string());
+        assert!(rcpd_b.send_startup(&actor, restarted_b.engage_seq()));
+        until_delivered(&rcpd_b).await;
+
+        let mut saw_estop = false;
+        while let Ok((method, body)) = stand_in.requests.try_recv() {
+            if method == "tools/call" && body.contains("\"name\":\"estop\"") {
+                saw_estop = true;
+            }
+        }
+        assert!(
+            saw_estop,
+            "startup reconciliation must deliver tools/call estop to rcpd"
+        );
+        rcpd_b.shut_down().await;
+    }
 }
