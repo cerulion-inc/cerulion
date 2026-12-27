@@ -31,6 +31,7 @@
 //! [`RemotedClock`], the robot's trusted clock — never a client-supplied time.
 
 use std::collections::HashMap;
+use std::sync::atomic::AtomicBool;
 use std::sync::{Arc, Mutex};
 
 use cerud::error::{CerudError, CerudResult};
@@ -809,6 +810,9 @@ pub struct ClearEstopVerb {
     lease: EstopLease,
     rcpd: Option<Arc<RcpdEstop>>,
     estop_notifier: Option<Arc<crate::host::EmbeddedEstopNotifier>>,
+    shutdown: Option<Arc<AtomicBool>>,
+    #[cfg(test)]
+    on_before_sync: Option<Arc<dyn Fn() + Send + Sync>>,
 }
 
 impl ClearEstopVerb {
@@ -818,6 +822,9 @@ impl ClearEstopVerb {
             lease,
             rcpd: None,
             estop_notifier: None,
+            shutdown: None,
+            #[cfg(test)]
+            on_before_sync: None,
         }
     }
 
@@ -835,6 +842,38 @@ impl ClearEstopVerb {
     ) -> Self {
         self.estop_notifier = Some(notifier);
         self
+    }
+
+    /// Wire a host shutdown flag; once set, `clear-estop` is refused before
+    /// modifying the latch or syncing downstream targets.
+    pub(crate) fn with_shutdown_flag(mut self, shutdown: Arc<AtomicBool>) -> Self {
+        self.shutdown = Some(shutdown);
+        self
+    }
+
+    #[cfg(test)]
+    pub(crate) fn with_on_before_sync_for_test(
+        mut self,
+        hook: impl Fn() + Send + Sync + 'static,
+    ) -> Self {
+        self.on_before_sync = Some(Arc::new(hook));
+        self
+    }
+
+    fn rollback_for_shutdown(&self, outcome: &crate::estop_lease::ClearOutcome) -> CerudError {
+        if outcome.was_engaged {
+            let actor = outcome
+                .previous_by
+                .as_deref()
+                .unwrap_or("persisted-latch:shutdown-rollback");
+            let (_, engage_gen) = self.lease.engage_in_memory(actor);
+            self.lease
+                .persist_engaged(actor, "clear-estop aborted by host shutdown", engage_gen);
+            if let Some(notifier) = &self.estop_notifier {
+                notifier.sync();
+            }
+        }
+        crate::act_verbs::shutdown_refusal(verbs::CLEAR_ESTOP)
     }
 }
 
@@ -862,6 +901,9 @@ impl VerbHandler for ClearEstopVerb {
         caller: &CallerIdentity,
         args: &serde_json::Value,
     ) -> CerudResult<serde_json::Value> {
+        if crate::act_verbs::is_shutting_down(self.shutdown.as_deref()) {
+            return Err(crate::act_verbs::shutdown_refusal(verbs::CLEAR_ESTOP));
+        }
         let clearer = caller_device_key(caller)?;
         let parsed: ClearEstopArgs = if args.is_null() {
             ClearEstopArgs { reason: None }
@@ -887,27 +929,43 @@ impl VerbHandler for ClearEstopVerb {
                 .to_classed(),
             ));
         }
-        let outcome = self.lease.clear().map_err(|err| match err {
-            RemotedError::EstopClearOvertaken => CerudError::Verb(
-                cerulion_msgio::text::VerbError::Unavailable(err.to_string()).to_classed(),
-            ),
-            _ => CerudError::Verb(
-                cerulion_msgio::text::VerbError::Internal(err.to_string()).to_classed(),
-            ),
-        })?;
+        let outcome = self
+            .lease
+            .clear_with_shutdown(self.shutdown.as_deref())
+            .map_err(|err| match err {
+                RemotedError::EstopClearOvertaken | RemotedError::EstopClearShuttingDown => {
+                    CerudError::Verb(
+                        cerulion_msgio::text::VerbError::Unavailable(err.to_string()).to_classed(),
+                    )
+                }
+                _ => CerudError::Verb(
+                    cerulion_msgio::text::VerbError::Internal(err.to_string()).to_classed(),
+                ),
+            })?;
+        #[cfg(test)]
+        if let Some(hook) = &self.on_before_sync {
+            hook();
+        }
+        if crate::act_verbs::is_shutting_down(self.shutdown.as_deref()) {
+            return Err(self.rollback_for_shutdown(&outcome));
+        }
         if let Some(notifier) = &self.estop_notifier {
             notifier.sync();
         }
+        let rcpd_status = if let Some(rcpd) = &self.rcpd {
+            if crate::act_verbs::is_shutting_down(self.shutdown.as_deref()) {
+                return Err(self.rollback_for_shutdown(&outcome));
+            }
+            Some(rcpd.clear_sync(&clearer, reason, outcome.seen_seq, &self.lease))
+        } else {
+            None
+        };
         tracing::warn!(
             by = %caller.id,
             was_engaged = outcome.was_engaged,
             previous_by = ?outcome.previous_by,
             "cerulion_remoted: e-stop CLEARED"
         );
-        let rcpd_status = self
-            .rcpd
-            .as_ref()
-            .map(|rcpd| rcpd.clear_sync(&clearer, reason, outcome.seen_seq, &self.lease));
         let mut reply = serde_json::json!({
             "cleared": true,
             "was_engaged": outcome.was_engaged,
@@ -1001,5 +1059,78 @@ mod tests {
         let msg = err.to_string();
         assert!(msg.contains("caller-bound bootstrap verb"), "{msg}");
         assert!(msg.contains("execute_with_caller"), "{msg}");
+    }
+
+    #[test]
+    fn clear_estop_rolls_back_latch_and_notifier_if_shutdown_arrives_before_sync() {
+        let dir = tempfile::tempdir().unwrap();
+        let latch_path = dir.path().join("estop.latch");
+        let lease = EstopLease::open(
+            Arc::new(Mutex::new(ControlLease::with_default_window())),
+            latch_path.clone(),
+            RemotedClock::fixed(1_000_000_000),
+        );
+        let caller = CallerIdentity::verified(hex::encode([0x33u8; 32]));
+        let gate = crate::act_verbs::DaemonShutdownGate::new(lease.clone());
+
+        let observed = Arc::new(Mutex::new(Vec::<bool>::new()));
+        let seen = Arc::clone(&observed);
+        let notifier = Arc::new(crate::host::EmbeddedEstopNotifier::new(
+            lease.clone(),
+            Arc::new(move |engaged| seen.lock().unwrap().push(engaged)),
+        ));
+
+        // Baseline: clear completes fully before shutdown and returns Ok.
+        lease.engage_with_reason(&caller.id, "pre-shutdown test");
+        notifier.sync();
+        let verb_ok = ClearEstopVerb::new(lease.clone())
+            .with_estop_notifier(Arc::clone(&notifier))
+            .with_shutdown_flag(gate.flag());
+        let ok = verb_ok
+            .execute_with_caller(&caller, &serde_json::json!({}))
+            .unwrap();
+        assert_eq!(ok["cleared"], true);
+        assert_eq!(ok["was_engaged"], true);
+        assert!(!lease.holds());
+        assert!(!latch_path.exists());
+        assert_eq!(*observed.lock().unwrap(), vec![true, false]);
+
+        // Re-engage, then trigger shutdown in the window after latch clear and
+        // before notifier sync: latch must roll back in memory and on disk, and
+        // the notifier must stay engaged (true).
+        observed.lock().unwrap().clear();
+        lease.engage_with_reason(&caller.id, "pre-sync shutdown test");
+        notifier.sync();
+        assert!(lease.holds());
+        assert!(latch_path.exists());
+
+        let gate_for_hook = gate.clone();
+        let verb_race = ClearEstopVerb::new(lease.clone())
+            .with_estop_notifier(Arc::clone(&notifier))
+            .with_shutdown_flag(gate.flag())
+            .with_on_before_sync_for_test(move || {
+                gate_for_hook.request();
+            });
+        let err = verb_race
+            .execute_with_caller(&caller, &serde_json::json!({}))
+            .unwrap_err();
+        assert!(
+            err.to_string()
+                .contains("the host is shutting down; refusing clear-estop"),
+            "unexpected error: {err}"
+        );
+        assert!(
+            lease.holds(),
+            "in-memory e-stop must be restored when shutdown aborts clear before sync"
+        );
+        assert!(
+            latch_path.exists(),
+            "estop.latch must be restored on disk when shutdown aborts clear before sync"
+        );
+        assert_eq!(
+            *observed.lock().unwrap(),
+            vec![true, true],
+            "estop hook must never observe false when clear rolls back on shutdown"
+        );
     }
 }

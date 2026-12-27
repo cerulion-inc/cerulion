@@ -6,6 +6,9 @@
 //! requires the caller's own row to be an owner-account, non-cloud row
 //! ([`SharedTrust::set_allow_cloud`]).
 
+use std::sync::atomic::AtomicBool;
+use std::sync::Arc;
+
 use cerud::error::{CerudError, CerudResult};
 use cerud::transport::CallerIdentity;
 use cerud::verbs::VerbHandler;
@@ -18,12 +21,21 @@ use crate::verbs;
 /// is `{"allow_cloud": bool}` with the value now in force.
 pub struct CloudAccessVerb {
     shared: SharedTrust,
+    shutdown: Option<Arc<AtomicBool>>,
 }
 
 impl CloudAccessVerb {
     /// A handler over the live trust state.
     pub fn new(shared: SharedTrust) -> Self {
-        Self { shared }
+        Self {
+            shared,
+            shutdown: None,
+        }
+    }
+
+    pub(crate) fn with_shutdown_flag(mut self, shutdown: Arc<AtomicBool>) -> Self {
+        self.shutdown = Some(shutdown);
+        self
     }
 }
 
@@ -48,10 +60,14 @@ impl VerbHandler for CloudAccessVerb {
         let device_key = caller_device_key(caller)?;
         match args.get("allow") {
             None => {}
-            Some(serde_json::Value::Bool(allow)) => self
-                .shared
-                .set_allow_cloud(&device_key, *allow)
-                .map_err(|e| CerudError::Verb(format!("cloud-access refused: {e}")))?,
+            Some(serde_json::Value::Bool(allow)) => {
+                if crate::act_verbs::is_shutting_down(self.shutdown.as_deref()) {
+                    return Err(crate::act_verbs::shutdown_refusal(verbs::CLOUD_ACCESS));
+                }
+                self.shared
+                    .set_allow_cloud(&device_key, *allow)
+                    .map_err(|e| CerudError::Verb(format!("cloud-access refused: {e}")))?;
+            }
             Some(_) => {
                 return Err(CerudError::Verb(
                     "cloud-access: 'allow' must be true or false".into(),

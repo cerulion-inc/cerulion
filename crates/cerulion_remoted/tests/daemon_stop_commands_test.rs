@@ -37,6 +37,12 @@ const ROBOT_SEED_CLOSE: u8 = 185;
 const DESK_SEED_CLOSE: u8 = 186;
 const FROZEN_PEER_SEED: u8 = 187;
 
+const ROBOT_SEED_MUTATING: u8 = 188;
+const DESK_SEED_MUTATING: u8 = 189;
+
+const ROBOT_SEED_EMBEDDED: u8 = 190;
+const DESK_SEED_EMBEDDED: u8 = 191;
+
 /// Valid under the 500 ms remote publish span cap: (25 - 1) / 50 Hz = 480 ms.
 const REPEAT_TIMES: u64 = 25;
 const REPEAT_RATE_HZ: f64 = 50.0;
@@ -634,4 +640,277 @@ async fn daemon_stop_during_endpoint_close_stops_commands() {
         "expected 0 post-stop new messages during close, got {}",
         new_stamps.len()
     );
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+#[serial]
+async fn daemon_stop_refuses_restart_clear_estop_lease_and_cloud_access_while_estop_works() {
+    let root = tempfile::tempdir().unwrap();
+    provision(
+        root.path(),
+        public(ROBOT_SEED_MUTATING),
+        &[public(DESK_SEED_MUTATING)],
+    );
+    let config = RemotedConfig::from_state_root(root.path(), RelayConfig::Disabled, false);
+    let latch_path = config.estop_latch_file.clone();
+
+    let (teardown_entered_tx, teardown_entered_rx) = oneshot::channel::<()>();
+    let (release_teardown_tx, release_teardown_rx) = oneshot::channel::<()>();
+    let bound = bounded(
+        "bind daemon plane",
+        config.daemon_plane().bind(&MemoryKeys {
+            seed: ROBOT_SEED_MUTATING,
+        }),
+    )
+    .await
+    .expect("daemon plane binds")
+    .with_before_outbound_drop_gate_for_test(teardown_entered_tx, release_teardown_rx);
+    let robot_addr = loopback_addr(bound.endpoint_id(), &bound.bound_sockets());
+
+    let (stop_tx, stop_rx) = oneshot::channel::<()>();
+    let serve_task = tokio::spawn(async move {
+        bound
+            .serve(async move {
+                let _ = stop_rx.await;
+            })
+            .await
+    });
+
+    let desk = disabled_endpoint([DESK_SEED_MUTATING; 32]).await;
+    let (_conn, mut client) = open_ops_client(&desk, robot_addr).await;
+
+    // Pre-shutdown baselines: engage/clear e-stop, lease lifecycle, cloud-access.
+    let latch_pre = latch_path.clone();
+    let client = bounded(
+        "pre-shutdown baselines",
+        tokio::task::spawn_blocking(move || {
+            let eng = client.call("engage-estop", serde_json::json!({})).unwrap();
+            assert_eq!(eng["engaged"], true);
+            assert!(latch_pre.exists());
+
+            let clr = client.call("clear-estop", serde_json::json!({})).unwrap();
+            assert_eq!(clr["cleared"], true);
+            assert_eq!(clr["was_engaged"], true);
+            assert!(!latch_pre.exists());
+
+            let acq = client.call("acquire-lease", serde_json::json!({})).unwrap();
+            assert_eq!(acq["status"], "granted");
+            let ren = client.call("renew-lease", serde_json::json!({})).unwrap();
+            assert_eq!(ren["status"], "renewed");
+            let rel = client.call("release-lease", serde_json::json!({})).unwrap();
+            assert_eq!(rel["status"], "released");
+
+            // Re-acquire so renew-lease and release-lease have an active holder during teardown.
+            let acq2 = client.call("acquire-lease", serde_json::json!({})).unwrap();
+            assert_eq!(acq2["status"], "granted");
+
+            let cloud = client
+                .call("cloud-access", serde_json::json!({"allow": true}))
+                .unwrap();
+            assert_eq!(cloud["allow_cloud"], true);
+
+            client
+        }),
+    )
+    .await
+    .unwrap();
+
+    // Trigger daemon shutdown and pause in teardown before endpoint close.
+    stop_tx.send(()).unwrap();
+    bounded("serve enters teardown gate", teardown_entered_rx)
+        .await
+        .expect("serve reached teardown gate");
+    assert!(
+        !serve_task.is_finished(),
+        "BoundPlane::serve() must stay paused in teardown"
+    );
+
+    let latch_post = latch_path.clone();
+    bounded(
+        "post-stop refusals on already-open connection",
+        tokio::task::spawn_blocking(move || {
+            let mut client = client;
+
+            // With e-stop clear, restart must be refused by the shutdown gate.
+            let restart_err = client
+                .call("restart", serde_json::json!({"graph": "demo"}))
+                .expect_err("restart must be refused during shutdown")
+                .to_string();
+            assert!(
+                restart_err.contains("the host is shutting down; refusing restart"),
+                "unexpected restart error: {restart_err}"
+            );
+
+            // Control-lease mutations must be refused during shutdown.
+            for verb in ["acquire-lease", "renew-lease", "release-lease"] {
+                let err = client
+                    .call(verb, serde_json::json!({}))
+                    .expect_err("lease mutation must be refused during shutdown")
+                    .to_string();
+                assert!(
+                    err.contains(&format!("the host is shutting down; refusing {verb}")),
+                    "unexpected {verb} error: {err}"
+                );
+            }
+
+            // cloud-access mutation refused; read-only query still works.
+            let cloud_err = client
+                .call("cloud-access", serde_json::json!({"allow": false}))
+                .expect_err("cloud-access mutation must be refused during shutdown")
+                .to_string();
+            assert!(
+                cloud_err.contains("the host is shutting down; refusing cloud-access"),
+                "unexpected cloud-access error: {cloud_err}"
+            );
+            let cloud_read = client.call("cloud-access", serde_json::json!({})).unwrap();
+            assert_eq!(cloud_read["allow_cloud"], true);
+
+            // engage-estop must still succeed during shutdown and persist estop.latch.
+            let estop = client
+                .call("engage-estop", serde_json::json!({}))
+                .expect("engage-estop must still work during shutdown");
+            assert_eq!(estop["engaged"], true);
+            assert!(
+                latch_post.exists(),
+                "engage-estop during shutdown must persist estop.latch"
+            );
+
+            // clear-estop must be refused during shutdown and leave estop.latch on disk.
+            let clear_err = client
+                .call("clear-estop", serde_json::json!({}))
+                .expect_err("clear-estop must be refused during shutdown")
+                .to_string();
+            assert!(
+                clear_err.contains("the host is shutting down; refusing clear-estop"),
+                "unexpected clear-estop error: {clear_err}"
+            );
+            assert!(
+                latch_post.exists(),
+                "estop.latch must remain on disk after refused clear-estop"
+            );
+        }),
+    )
+    .await
+    .unwrap();
+
+    let _ = release_teardown_tx.send(());
+    bounded("daemon serve finishes", serve_task)
+        .await
+        .unwrap()
+        .expect("BoundPlane::serve returned Ok");
+    bounded("desk close", desk.close()).await;
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+#[serial]
+async fn embedded_teleop_refuses_clear_estop_when_shutdown_flag_set() {
+    let root = tempfile::tempdir().unwrap();
+    provision(
+        root.path(),
+        public(ROBOT_SEED_EMBEDDED),
+        &[public(DESK_SEED_EMBEDDED)],
+    );
+    let latch_path = root.path().join("remoted/estop.latch");
+    let shutdown_flag = Arc::new(AtomicBool::new(false));
+    let hook_events = Arc::new(Mutex::new(Vec::<bool>::new()));
+    let hook_seen = Arc::clone(&hook_events);
+
+    let profile = cerulion_remoted::EmbeddedTeleopProfile::new(["/daemon_stop/embedded"])
+        .unwrap()
+        .with_estop_hook(Arc::new(move |engaged| {
+            hook_seen.lock().unwrap().push(engaged);
+        }))
+        .with_shutdown_flag(Arc::clone(&shutdown_flag));
+
+    let bound = bounded(
+        "bind embedded teleop plane",
+        cerulion_remoted::RemotePlane::in_process(
+            root.path(),
+            "embedded-stop-test",
+            RelayConfig::Disabled,
+            Arc::new(cerulion_core::SchemaServing::default),
+        )
+        .with_embedded_teleop_profile(profile)
+        .bind(&MemoryKeys {
+            seed: ROBOT_SEED_EMBEDDED,
+        }),
+    )
+    .await
+    .expect("embedded teleop plane binds");
+    let robot_addr = loopback_addr(bound.endpoint_id(), &bound.bound_sockets());
+
+    let (stop_tx, stop_rx) = oneshot::channel::<()>();
+    let serve_task = tokio::spawn(async move {
+        bound
+            .serve(async move {
+                let _ = stop_rx.await;
+            })
+            .await
+    });
+
+    let desk = disabled_endpoint([DESK_SEED_EMBEDDED; 32]).await;
+    let (_conn, mut client) = open_ops_client(&desk, robot_addr).await;
+
+    // Pre-shutdown baseline: engage -> clear -> re-engage.
+    let latch_pre = latch_path.clone();
+    let client = bounded(
+        "embedded pre-shutdown baseline",
+        tokio::task::spawn_blocking(move || {
+            let eng = client.call("engage-estop", serde_json::json!({})).unwrap();
+            assert_eq!(eng["engaged"], true);
+            assert!(latch_pre.exists());
+
+            let clr = client.call("clear-estop", serde_json::json!({})).unwrap();
+            assert_eq!(clr["cleared"], true);
+            assert!(!latch_pre.exists());
+
+            let reeng = client.call("engage-estop", serde_json::json!({})).unwrap();
+            assert_eq!(reeng["engaged"], true);
+            assert!(latch_pre.exists());
+            client
+        }),
+    )
+    .await
+    .unwrap();
+    assert_eq!(*hook_events.lock().unwrap(), vec![true, false, true]);
+
+    // Signal host shutdown through the EmbeddedTeleopProfile flag.
+    shutdown_flag.store(true, Ordering::Release);
+
+    let latch_post = latch_path.clone();
+    bounded(
+        "embedded post-shutdown clear-estop refusal and engage-estop",
+        tokio::task::spawn_blocking(move || {
+            let mut client = client;
+            let clear_err = client
+                .call("clear-estop", serde_json::json!({}))
+                .expect_err("embedded clear-estop must be refused when shutdown flag is set")
+                .to_string();
+            assert!(
+                clear_err.contains("the host is shutting down; refusing clear-estop"),
+                "unexpected clear-estop error: {clear_err}"
+            );
+            assert!(
+                latch_post.exists(),
+                "estop.latch must remain on disk after refused embedded clear-estop"
+            );
+
+            let estop = client
+                .call("engage-estop", serde_json::json!({}))
+                .expect("engage-estop must still work when embedded shutdown flag is set");
+            assert_eq!(estop["engaged"], true);
+        }),
+    )
+    .await
+    .unwrap();
+
+    // Hook must never have received `false` after shutdown was flagged.
+    assert_eq!(*hook_events.lock().unwrap(), vec![true, false, true, true]);
+
+    let _ = stop_tx.send(());
+    bounded("embedded serve finishes", serve_task)
+        .await
+        .unwrap()
+        .expect("embedded BoundPlane::serve returned Ok");
+    bounded("desk close", desk.close()).await;
 }

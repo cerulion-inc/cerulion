@@ -7,6 +7,9 @@
 //! roles are derived exclusively from the live [`SharedTrust`] access row for
 //! the TLS-authenticated device key, never from client-supplied arguments.
 
+use std::sync::atomic::AtomicBool;
+use std::sync::Arc;
+
 use cerud::error::{CerudError, CerudResult};
 use cerud::lease::{
     AcquireOutcome, EstopState, LeaseHolder, LeaseRole, LeaseViolation, DEFAULT_OPS_LEASE_TTL_MS,
@@ -101,6 +104,7 @@ pub struct AcquireLeaseVerb {
     lease: EstopLease,
     shared: SharedTrust,
     clock: RemotedClock,
+    shutdown: Option<Arc<AtomicBool>>,
 }
 
 impl AcquireLeaseVerb {
@@ -111,7 +115,13 @@ impl AcquireLeaseVerb {
             lease,
             shared,
             clock,
+            shutdown: None,
         }
+    }
+
+    pub(crate) fn with_shutdown_flag(mut self, shutdown: Arc<AtomicBool>) -> Self {
+        self.shutdown = Some(shutdown);
+        self
     }
 }
 
@@ -129,6 +139,9 @@ impl VerbHandler for AcquireLeaseVerb {
     }
 
     fn execute_with_caller(&self, caller: &CallerIdentity, args: &Value) -> CerudResult<Value> {
+        if crate::act_verbs::is_shutting_down(self.shutdown.as_deref()) {
+            return Err(crate::act_verbs::shutdown_refusal(verbs::ACQUIRE_LEASE));
+        }
         let device_key = authed_device_key(caller, verbs::ACQUIRE_LEASE)?;
         let parsed: AcquireLeaseArgs = if args.is_null() {
             AcquireLeaseArgs::default()
@@ -154,9 +167,13 @@ impl VerbHandler for AcquireLeaseVerb {
         };
 
         let wall_now = self.clock.now_ns();
-        let (outcome, holder_opt, mono_now) =
-            self.lease
-                .acquire_control_lease(&caller.id, lease_role, ttl_ns, allow_preempt)?;
+        let (outcome, holder_opt, mono_now) = self.lease.acquire_control_lease_with_shutdown(
+            &caller.id,
+            lease_role,
+            ttl_ns,
+            allow_preempt,
+            self.shutdown.as_deref(),
+        )?;
         match outcome {
             AcquireOutcome::Granted {
                 lease_id,
@@ -261,12 +278,22 @@ struct RenewLeaseArgs {
 pub struct RenewLeaseVerb {
     lease: EstopLease,
     clock: RemotedClock,
+    shutdown: Option<Arc<AtomicBool>>,
 }
 
 impl RenewLeaseVerb {
     /// Build `renew-lease` over the shared control lease and trusted clock.
     pub fn new(lease: EstopLease, clock: RemotedClock) -> Self {
-        Self { lease, clock }
+        Self {
+            lease,
+            clock,
+            shutdown: None,
+        }
+    }
+
+    pub(crate) fn with_shutdown_flag(mut self, shutdown: Arc<AtomicBool>) -> Self {
+        self.shutdown = Some(shutdown);
+        self
     }
 }
 
@@ -284,6 +311,9 @@ impl VerbHandler for RenewLeaseVerb {
     }
 
     fn execute_with_caller(&self, caller: &CallerIdentity, args: &Value) -> CerudResult<Value> {
+        if crate::act_verbs::is_shutting_down(self.shutdown.as_deref()) {
+            return Err(crate::act_verbs::shutdown_refusal(verbs::RENEW_LEASE));
+        }
         let _ = authed_device_key(caller, verbs::RENEW_LEASE)?;
         let parsed: RenewLeaseArgs = if args.is_null() {
             RenewLeaseArgs::default()
@@ -299,6 +329,9 @@ impl VerbHandler for RenewLeaseVerb {
         let mut guard = self.lease.lock().map_err(|_| {
             CerudError::Lease("lease_error: control lease lock is poisoned".to_string())
         })?;
+        if crate::act_verbs::is_shutting_down(self.shutdown.as_deref()) {
+            return Err(crate::act_verbs::shutdown_refusal(verbs::RENEW_LEASE));
+        }
         // Check supplied fencing_token / lease_id against active lease before renewing.
         if let Some(tok) = parsed.fencing_token {
             match guard.active_holder(mono_now) {
@@ -359,13 +392,22 @@ struct ReleaseLeaseArgs {
 /// `release-lease`: explicitly release the caller's active control lease.
 pub struct ReleaseLeaseVerb {
     lease: EstopLease,
+    shutdown: Option<Arc<AtomicBool>>,
 }
 
 impl ReleaseLeaseVerb {
     /// Build `release-lease` over the shared control lease (clock parameter
     /// kept for constructor symmetry with the other lease verbs).
     pub fn new(lease: EstopLease, _clock: RemotedClock) -> Self {
-        Self { lease }
+        Self {
+            lease,
+            shutdown: None,
+        }
+    }
+
+    pub(crate) fn with_shutdown_flag(mut self, shutdown: Arc<AtomicBool>) -> Self {
+        self.shutdown = Some(shutdown);
+        self
     }
 }
 
@@ -383,6 +425,9 @@ impl VerbHandler for ReleaseLeaseVerb {
     }
 
     fn execute_with_caller(&self, caller: &CallerIdentity, args: &Value) -> CerudResult<Value> {
+        if crate::act_verbs::is_shutting_down(self.shutdown.as_deref()) {
+            return Err(crate::act_verbs::shutdown_refusal(verbs::RELEASE_LEASE));
+        }
         let _ = authed_device_key(caller, verbs::RELEASE_LEASE)?;
         let parsed: ReleaseLeaseArgs = if args.is_null() {
             ReleaseLeaseArgs::default()
@@ -393,6 +438,9 @@ impl VerbHandler for ReleaseLeaseVerb {
         let mut guard = self.lease.lock().map_err(|_| {
             CerudError::Lease("lease_error: control lease lock is poisoned".to_string())
         })?;
+        if crate::act_verbs::is_shutting_down(self.shutdown.as_deref()) {
+            return Err(crate::act_verbs::shutdown_refusal(verbs::RELEASE_LEASE));
+        }
         let _ = guard.poll_deadman(mono_now);
         if let Some(tok) = parsed.fencing_token {
             match guard.holder() {

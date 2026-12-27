@@ -502,8 +502,16 @@ fn remote_publish_span_refusal(times: u64, rate_hz: Option<f64>, span: Duration)
     ))
 }
 
-fn is_shutting_down(shutdown: Option<&AtomicBool>) -> bool {
+pub(crate) fn is_shutting_down(shutdown: Option<&AtomicBool>) -> bool {
     shutdown.is_some_and(|flag| flag.load(std::sync::atomic::Ordering::Acquire))
+}
+
+/// The error a verb returns when host shutdown has been requested:
+/// `unavailable: the host is shutting down; refusing <verb>`.
+pub(crate) fn shutdown_refusal(verb: &str) -> CerudError {
+    verb_error(VerbError::Unavailable(format!(
+        "the host is shutting down; refusing {verb}"
+    )))
 }
 
 /// Upper bound on how long daemon shutdown waits for an in-flight act-verb

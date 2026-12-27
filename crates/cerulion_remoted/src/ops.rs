@@ -260,6 +260,12 @@ enum BootstrapPreloadError {
 pub const RESTART_STOPPED_NOT_STARTED: &str = "the robot's e-stop was engaged during the restart, \
                                                so the graph was not started again after its stop";
 
+/// The daemon's `restart` refusal when host shutdown was requested after the
+/// verb's stop command ran: the start command does not run. The verb's
+/// error is `unavailable: ` followed by this text.
+pub const RESTART_STOPPED_SHUTTING_DOWN: &str =
+    "the host is shutting down during the restart, so the graph was not started again after its stop";
+
 /// The ops-plane serving context: ONE shared [`OpsServer`] (the mechanical +
 /// bootstrap verb registry, the pairing authorizer over the live trust state, and
 /// the hash-chained receipt sink). Built once at daemon boot;
@@ -721,6 +727,11 @@ fn verb_registry(
 ) -> VerbRegistry {
     let mut verbs = VerbRegistry::new();
     // cerud's mechanical ops verbs.
+    let host_shutdown = host.shutdown_flag();
+    let mut cloud_access = crate::robot_settings::CloudAccessVerb::new(shared.clone());
+    if let Some(flag) = host_shutdown {
+        cloud_access = cloud_access.with_shutdown_flag(flag);
+    }
     verbs
         .register(Box::new(InventoryVerb))
         .register(Box::new(LogTailVerb::new(log_root)))
@@ -743,9 +754,7 @@ fn verb_registry(
             sessions,
             clock.clone(),
         )))
-        .register(Box::new(crate::robot_settings::CloudAccessVerb::new(
-            shared.clone(),
-        )));
+        .register(Box::new(cloud_access));
     match host {
         OpsHost::Daemon {
             lease,
@@ -759,28 +768,33 @@ fn verb_registry(
             // also sync with rcpd.
             let engage = EngageEstopVerb::new(lease.clone());
             let clear = ClearEstopVerb::new(lease.clone());
-            let (engage, clear) = match rcpd {
+            let (engage, mut clear) = match rcpd {
                 Some(rcpd) => (
                     engage.with_rcpd_estop(rcpd.clone()),
                     clear.with_rcpd_estop(rcpd),
                 ),
                 None => (engage, clear),
             };
-            let restart = RestartVerb::new().with_gate(Box::new(EstopRestartGate(lease.clone())));
+            let mut acquire = AcquireLeaseVerb::new(lease.clone(), shared.clone(), clock.clone());
+            let mut renew = RenewLeaseVerb::new(lease.clone(), clock.clone());
+            let mut release = ReleaseLeaseVerb::new(lease.clone(), clock.clone());
+            if let Some(ref flag) = shutdown {
+                clear = clear.with_shutdown_flag(Arc::clone(flag));
+                acquire = acquire.with_shutdown_flag(Arc::clone(flag));
+                renew = renew.with_shutdown_flag(Arc::clone(flag));
+                release = release.with_shutdown_flag(Arc::clone(flag));
+            }
+            let restart = RestartVerb::new().with_gate(Box::new(EstopRestartGate::new(
+                lease.clone(),
+                shutdown.clone(),
+            )));
             verbs
                 .register(Box::new(restart))
                 .register(Box::new(engage))
                 .register(Box::new(clear))
-                .register(Box::new(AcquireLeaseVerb::new(
-                    lease.clone(),
-                    shared.clone(),
-                    clock.clone(),
-                )))
-                .register(Box::new(RenewLeaseVerb::new(lease.clone(), clock.clone())))
-                .register(Box::new(ReleaseLeaseVerb::new(
-                    lease.clone(),
-                    clock.clone(),
-                )))
+                .register(Box::new(acquire))
+                .register(Box::new(renew))
+                .register(Box::new(release))
                 .register(Box::new(LeaseStatusVerb::new(lease.clone(), clock.clone())));
             crate::act_verbs::register_with_shutdown(&mut verbs, lease, shutdown);
         }
@@ -818,6 +832,7 @@ fn verb_registry(
                 topic_publish = topic_publish.with_transport(manager);
             }
             if let Some(flag) = shutdown {
+                clear = clear.with_shutdown_flag(Arc::clone(&flag));
                 topic_publish = topic_publish.with_shutdown_flag(flag);
             }
             verbs
@@ -837,22 +852,48 @@ fn verb_registry(
     verbs
 }
 
-/// The daemon's `restart` gate over the robot's e-stop on its lease. Each
-/// check reads [`EstopLease::holds`] once, taking the lease's lock at most
-/// once, for that read, and [`restart_check`] decides: a refused stop
-/// answers the act verbs' refusal for `restart`, and a refused start answers
-/// `unavailable: ` followed by [`RESTART_STOPPED_NOT_STARTED`].
-struct EstopRestartGate(EstopLease);
+/// The daemon's `restart` gate over the robot's e-stop on its lease and its
+/// optional host shutdown flag. Each check reads [`EstopLease::holds`] once,
+/// taking the lease's lock at most once, for that read, and [`restart_check`]
+/// decides: a refused stop answers the act verbs' refusal for `restart`, and a
+/// refused start answers `unavailable: ` followed by
+/// [`RESTART_STOPPED_NOT_STARTED`]. When the e-stop does not hold, the gate
+/// reads the shutdown flag (lock-free): a refused stop answers
+/// `unavailable: the host is shutting down; refusing restart`, and a refused
+/// start answers `unavailable: ` followed by [`RESTART_STOPPED_SHUTTING_DOWN`].
+struct EstopRestartGate {
+    lease: EstopLease,
+    shutdown: Option<Arc<AtomicBool>>,
+}
+
+impl EstopRestartGate {
+    fn new(lease: EstopLease, shutdown: Option<Arc<AtomicBool>>) -> Self {
+        Self { lease, shutdown }
+    }
+}
 
 impl RestartGate for EstopRestartGate {
     fn check(&self, step: RestartStep) -> CerudResult<()> {
-        match restart_check(step, self.0.holds()) {
-            RestartCheck::Go => Ok(()),
-            RestartCheck::RefuseStop => Err(crate::act_verbs::estop_refusal(verbs::RESTART)),
-            RestartCheck::RefuseStart => Err(CerudError::Verb(
-                VerbError::Unavailable(RESTART_STOPPED_NOT_STARTED.to_string()).to_classed(),
-            )),
+        match restart_check(step, self.lease.holds()) {
+            RestartCheck::Go => {}
+            RestartCheck::RefuseStop => {
+                return Err(crate::act_verbs::estop_refusal(verbs::RESTART))
+            }
+            RestartCheck::RefuseStart => {
+                return Err(CerudError::Verb(
+                    VerbError::Unavailable(RESTART_STOPPED_NOT_STARTED.to_string()).to_classed(),
+                ));
+            }
         }
+        if crate::act_verbs::is_shutting_down(self.shutdown.as_deref()) {
+            return match step {
+                RestartStep::Stop => Err(crate::act_verbs::shutdown_refusal(verbs::RESTART)),
+                RestartStep::Start => Err(CerudError::Verb(
+                    VerbError::Unavailable(RESTART_STOPPED_SHUTTING_DOWN.to_string()).to_classed(),
+                )),
+            };
+        }
+        Ok(())
     }
 }
 
@@ -1180,7 +1221,7 @@ mod verb_set_tests {
             calls: calls.clone(),
         };
         let verb = RestartVerb::with_runner(Box::new(runner))
-            .with_gate(Box::new(EstopRestartGate(lease.clone())));
+            .with_gate(Box::new(EstopRestartGate::new(lease.clone(), None)));
         (verb, calls)
     }
 
@@ -1235,6 +1276,241 @@ mod verb_set_tests {
              was not started again after its stop"
         );
         assert_eq!(*calls.lock().unwrap(), vec![stop]);
+    }
+
+    #[test]
+    fn restart_gate_refuses_stop_and_in_flight_start_when_daemon_shutdown_fires() {
+        let stop = argv(&["systemctl", "stop", "cerulion-graph-g1"]);
+        let start = argv(&[
+            "systemd-run",
+            "--unit=cerulion-graph-g1",
+            "--collect",
+            "cerulion",
+            "graph",
+            "run",
+            "g1",
+        ]);
+        let args = serde_json::json!({"graph": "g1"});
+
+        type PauseOnStop = (
+            std::sync::mpsc::Sender<()>,
+            std::sync::Mutex<Option<std::sync::mpsc::Receiver<()>>>,
+        );
+
+        struct PausingRunner {
+            calls: Calls,
+            pause_on_stop: Option<PauseOnStop>,
+        }
+
+        impl cerud::verbs::restart::RestartRunner for PausingRunner {
+            fn supported(&self) -> bool {
+                true
+            }
+            fn run(&self, argv: &[String]) -> CerudResult<()> {
+                self.calls.lock().unwrap().push(argv.to_vec());
+                if argv.first().map(String::as_str) == Some("systemctl") {
+                    if let Some((entered_tx, release_rx)) = &self.pause_on_stop {
+                        let _ = entered_tx.send(());
+                        if let Some(rx) = release_rx.lock().unwrap().take() {
+                            let _ = rx.recv_timeout(Duration::from_secs(5));
+                        }
+                    }
+                }
+                Ok(())
+            }
+        }
+
+        // 1. Pre-shutdown baseline: both commands run.
+        let lease = OpsHost::daemon().estop_lease().unwrap();
+        let shutdown_gate = crate::act_verbs::DaemonShutdownGate::new(lease.clone());
+        let calls_pre = Arc::new(std::sync::Mutex::new(Vec::new()));
+        let verb_pre = RestartVerb::with_runner(Box::new(PausingRunner {
+            calls: calls_pre.clone(),
+            pause_on_stop: None,
+        }))
+        .with_gate(Box::new(EstopRestartGate::new(
+            lease.clone(),
+            Some(shutdown_gate.flag()),
+        )));
+        let res_pre = verb_pre.execute(&args).unwrap();
+        assert_eq!(res_pre["restarted"], serde_json::json!(true));
+        assert_eq!(*calls_pre.lock().unwrap(), vec![stop.clone(), start]);
+
+        // 2. Post-shutdown: refused at Stop before any command runs.
+        assert!(shutdown_gate.signal());
+        let calls_post = Arc::new(std::sync::Mutex::new(Vec::new()));
+        let verb_post = RestartVerb::with_runner(Box::new(PausingRunner {
+            calls: calls_post.clone(),
+            pause_on_stop: None,
+        }))
+        .with_gate(Box::new(EstopRestartGate::new(
+            lease.clone(),
+            Some(shutdown_gate.flag()),
+        )));
+        let err_post = verb_message(verb_post.execute(&args).unwrap_err());
+        assert_eq!(
+            err_post,
+            "unavailable: the host is shutting down; refusing restart"
+        );
+        assert!(
+            calls_post.lock().unwrap().is_empty(),
+            "no command may run after shutdown"
+        );
+
+        // 3. Admitted before shutdown, paused inside systemctl stop, shutdown
+        //    signaled before release: Start is refused and systemd-run does not run.
+        let lease_mid = OpsHost::daemon().estop_lease().unwrap();
+        let gate_mid = crate::act_verbs::DaemonShutdownGate::new(lease_mid.clone());
+        let calls_mid = Arc::new(std::sync::Mutex::new(Vec::new()));
+        let (entered_tx, entered_rx) = std::sync::mpsc::channel();
+        let (release_tx, release_rx) = std::sync::mpsc::channel();
+        let verb_mid = Arc::new(
+            RestartVerb::with_runner(Box::new(PausingRunner {
+                calls: calls_mid.clone(),
+                pause_on_stop: Some((entered_tx, std::sync::Mutex::new(Some(release_rx)))),
+            }))
+            .with_gate(Box::new(EstopRestartGate::new(
+                lease_mid,
+                Some(gate_mid.flag()),
+            ))),
+        );
+        let verb_bg = Arc::clone(&verb_mid);
+        let args_bg = args.clone();
+        let handle = std::thread::spawn(move || verb_bg.execute(&args_bg));
+        entered_rx
+            .recv_timeout(Duration::from_secs(5))
+            .expect("restart entered systemctl stop");
+        assert!(gate_mid.signal());
+        release_tx.send(()).unwrap();
+        let err_mid = verb_message(handle.join().unwrap().unwrap_err());
+        assert_eq!(
+            err_mid,
+            format!("unavailable: {RESTART_STOPPED_SHUTTING_DOWN}")
+        );
+        assert_eq!(
+            *calls_mid.lock().unwrap(),
+            vec![stop],
+            "systemd-run must not execute after shutdown is requested"
+        );
+    }
+
+    #[test]
+    fn daemon_registry_refuses_mutating_verbs_on_shutdown_and_keeps_engage_estop() {
+        let dir = tempfile::tempdir().unwrap();
+        let latch_path = dir.path().join("estop.latch");
+        let root = PublicKey(
+            ed25519_dalek::SigningKey::from_bytes(&[1; 32])
+                .verifying_key()
+                .to_bytes(),
+        );
+        let owner_key = [9u8; 32];
+        let owner_account = cerulion_pairing::format::AccountId([11u8; 32]);
+        let mut store = TrustStore::provision(
+            RobotId([5; 32]),
+            PublicKey([7; 32]),
+            RootSet::new(vec![root], 1).unwrap(),
+            b"verb-set-chassis-secret",
+            0,
+        )
+        .unwrap();
+        store
+            .claim(
+                owner_account,
+                b"verb-set-chassis-secret",
+                cerulion_pairing::format::PrincipalKind::Human,
+                1,
+            )
+            .unwrap();
+        let mut index = DeviceAccountIndex::new();
+        index.bind(PublicKey(owner_key), owner_account);
+        let shared = SharedTrust::new(store, index, Vec::new());
+
+        let host = OpsHost::daemon_with_latch(latch_path.clone(), RemotedClock::fixed(10));
+        let lease = host.estop_lease().unwrap();
+        let gate = crate::act_verbs::DaemonShutdownGate::new(lease.clone());
+        let host = host.with_shutdown_flag(gate.flag());
+        let reg = verb_registry(
+            host,
+            &shared,
+            SharedCodePairSessions::new(),
+            RemotedClock::fixed(10),
+            PathBuf::from("logs"),
+        );
+        let caller = CallerIdentity::verified(hex::encode(owner_key));
+
+        // Pre-shutdown baseline: acquire lease and engage e-stop.
+        let acq = reg
+            .get(verbs::ACQUIRE_LEASE)
+            .unwrap()
+            .execute_with_caller(&caller, &serde_json::json!({}))
+            .unwrap();
+        assert_eq!(acq["status"], "granted");
+        reg.get(verbs::ENGAGE_ESTOP)
+            .unwrap()
+            .execute_with_caller(&caller, &serde_json::json!({}))
+            .unwrap();
+        assert!(latch_path.exists());
+
+        // Signal daemon shutdown through the real DaemonShutdownGate.
+        assert!(gate.signal());
+
+        // clear-estop refused and latch stays on disk + in memory.
+        let clear_err = verb_message(
+            reg.get(verbs::CLEAR_ESTOP)
+                .unwrap()
+                .execute_with_caller(&caller, &serde_json::json!({}))
+                .unwrap_err(),
+        );
+        assert_eq!(
+            clear_err,
+            "unavailable: the host is shutting down; refusing clear-estop"
+        );
+        assert!(lease.holds());
+        assert!(latch_path.exists());
+
+        // acquire-lease, renew-lease, release-lease refused.
+        for verb in [
+            verbs::ACQUIRE_LEASE,
+            verbs::RENEW_LEASE,
+            verbs::RELEASE_LEASE,
+        ] {
+            let err = verb_message(
+                reg.get(verb)
+                    .unwrap()
+                    .execute_with_caller(&caller, &serde_json::json!({}))
+                    .unwrap_err(),
+            );
+            assert_eq!(
+                err,
+                format!("unavailable: the host is shutting down; refusing {verb}")
+            );
+        }
+
+        // cloud-access mutation refused; read-only query still succeeds and shows unchanged default (true).
+        let cloud_err = verb_message(
+            reg.get(verbs::CLOUD_ACCESS)
+                .unwrap()
+                .execute_with_caller(&caller, &serde_json::json!({"allow": false}))
+                .unwrap_err(),
+        );
+        assert_eq!(
+            cloud_err,
+            "unavailable: the host is shutting down; refusing cloud-access"
+        );
+        let cloud_read = reg
+            .get(verbs::CLOUD_ACCESS)
+            .unwrap()
+            .execute_with_caller(&caller, &serde_json::json!({}))
+            .unwrap();
+        assert_eq!(cloud_read["allow_cloud"], true);
+
+        // engage-estop still works during shutdown.
+        let estop_ok = reg
+            .get(verbs::ENGAGE_ESTOP)
+            .unwrap()
+            .execute_with_caller(&caller, &serde_json::json!({}))
+            .unwrap();
+        assert_eq!(estop_ok["engaged"], true);
     }
 
     #[test]

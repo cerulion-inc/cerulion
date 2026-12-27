@@ -326,6 +326,16 @@ impl OpsHost {
         }
     }
 
+    /// A clone of the daemon's or embedded teleop host's shutdown flag, if any.
+    pub(crate) fn shutdown_flag(&self) -> Option<Arc<AtomicBool>> {
+        match self {
+            OpsHost::Daemon { shutdown, .. } | OpsHost::EmbeddedTeleop { shutdown, .. } => {
+                shutdown.clone()
+            }
+            OpsHost::Embedded => None,
+        }
+    }
+
     /// A clone of the daemon's or embedded teleop host's e-stop lease, sharing
     /// its latch and its engage count; `None` on a default library host, which
     /// has none.
