@@ -1643,7 +1643,13 @@ fn discover_attach_render_status_detach_e2e() {
     assert_eq!(client.banner["protocol"].as_u64(), Some(1));
 
     // discover lists the live topic with its RESOLVED schema + archetype.
-    let disc = client.request(r#"{"id":1,"method":"discover"}"#);
+    // An unattached topic resolves through a best-effort 250 ms transient peek
+    // (`PEEK_BOUND`), so retry only on a present row whose `schema` is still
+    // null (never masking a discover error or a missing topic).
+    let disc = discover_until(&mut client, LIVENESS_CEILING, |d| {
+        d["ok"].as_bool() != Some(true)
+            || entry_for(&d["topics"], "topic", topic).is_none_or(|r| !r["schema"].is_null())
+    });
     assert_eq!(disc["ok"].as_bool(), Some(true));
     let vel = entry_for(&disc["topics"], "topic", topic).expect("topic discovered");
     assert_eq!(vel["schema"].as_str(), Some("geometry_msgs/Vector3"));
@@ -12251,9 +12257,24 @@ fn a_detached_topic_reports_the_default_placement_again_on_discover_e2e() {
     ));
     assert_eq!(det["ok"].as_bool(), Some(true), "detach: {det}");
 
-    let disc = client.request(r#"{"id":5,"method":"discover"}"#);
+    // `detach` drops the cached tap stats, so `discover` resolves this topic
+    // via a best-effort 250 ms transient peek (`PEEK_BOUND`). Retry only while
+    // `discover` succeeds with this row present and `schema` still null, then
+    // assert placement on that first resolved row so a discover error, missing
+    // row, or stale-proof regression fails immediately.
+    let disc = discover_until(&mut client, LIVENESS_CEILING, |d| {
+        d["ok"].as_bool() != Some(true)
+            || entry_for(&d["topics"], "topic", topic).is_none_or(|r| !r["schema"].is_null())
+    });
+    assert_eq!(disc["ok"].as_bool(), Some(true), "discover: {disc}");
     let row = entry_for(&disc["topics"], "topic", topic)
         .unwrap_or_else(|| panic!("a detached topic is still discoverable: {disc}"));
+    assert_eq!(
+        row["schema"].as_str(),
+        Some("visualization_msgs/MarkerArray"),
+        "detached topic's transient discover peek must resolve its schema within \
+         {LIVENESS_CEILING:?}: {row}"
+    );
     assert_eq!(
         row["view_kinds"],
         serde_json::json!(["spatial3d", "text_document"]),
