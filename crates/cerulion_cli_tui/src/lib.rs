@@ -18,11 +18,15 @@ pub mod terminal;
 pub mod ui;
 
 use std::sync::atomic::{AtomicBool, Ordering};
-use std::sync::OnceLock;
-use std::time::Duration;
+use std::sync::{Arc, Condvar, Mutex, OnceLock};
+use std::time::{Duration, Instant};
 
 use app::{App, EchoEntry};
 use event::EventResult;
+
+const MAX_ECHO_BATCH_PER_TURN: usize = 64;
+const WATCHDOG_POLL_INTERVAL: Duration = Duration::from_millis(25);
+const WATCHDOG_GRACE_PERIOD: Duration = Duration::from_millis(500);
 
 static STOP_REQUESTED: AtomicBool = AtomicBool::new(false);
 static SIGNAL_HANDLER: OnceLock<Result<(), String>> = OnceLock::new();
@@ -30,16 +34,77 @@ static SIGNAL_HANDLER: OnceLock<Result<(), String>> = OnceLock::new();
 fn install_signal_handler() -> std::io::Result<()> {
     STOP_REQUESTED.store(false, Ordering::SeqCst);
     let res = SIGNAL_HANDLER.get_or_init(|| {
-        match ctrlc::set_handler(|| {
+        ctrlc::set_handler(|| {
             STOP_REQUESTED.store(true, Ordering::SeqCst);
-        }) {
-            Ok(()) | Err(ctrlc::Error::MultipleHandlers) => Ok(()),
-            Err(e) => Err(e.to_string()),
-        }
+        })
+        .map_err(|e| e.to_string())
     });
     match res {
         Ok(()) => Ok(()),
         Err(msg) => Err(std::io::Error::other(msg.clone())),
+    }
+}
+
+struct ShutdownWatchdog {
+    state: Arc<(Mutex<bool>, Condvar)>,
+    handle: Option<std::thread::JoinHandle<()>>,
+}
+
+impl ShutdownWatchdog {
+    fn spawn() -> Self {
+        let state = Arc::new((Mutex::new(false), Condvar::new()));
+        let worker_state = Arc::clone(&state);
+        let handle = std::thread::Builder::new()
+            .name("tui-shutdown-watchdog".to_string())
+            .spawn(move || watchdog_loop(&worker_state))
+            .ok();
+        Self { state, handle }
+    }
+}
+
+impl Drop for ShutdownWatchdog {
+    fn drop(&mut self) {
+        let (lock, cvar) = &*self.state;
+        let mut exited = lock.lock().unwrap_or_else(|e| e.into_inner());
+        *exited = true;
+        cvar.notify_all();
+        drop(exited);
+        if let Some(handle) = self.handle.take() {
+            let _ = handle.join();
+        }
+    }
+}
+
+// Watchdog fallback when a signal arrives while stdout is blocked on a stalled
+// reader: `ctrlc` installs its Unix handler with SA_RESTART, so a blocked write
+// in `terminal.draw` or `terminal::restore` will not return EINTR. After giving
+// the main thread a grace period to finish normal teardown, restore raw mode
+// via ioctl (which does not write to stdout) and exit cleanly with status 0.
+#[allow(clippy::disallowed_methods)]
+fn watchdog_loop(state: &(Mutex<bool>, Condvar)) {
+    let (lock, cvar) = state;
+    let mut exited = lock.lock().unwrap_or_else(|e| e.into_inner());
+
+    while !*exited {
+        if STOP_REQUESTED.load(Ordering::Relaxed) {
+            let deadline = Instant::now() + WATCHDOG_GRACE_PERIOD;
+            while !*exited {
+                let remaining = deadline.saturating_duration_since(Instant::now());
+                if remaining.is_zero() {
+                    let _ = crossterm::terminal::disable_raw_mode();
+                    std::process::exit(0);
+                }
+                let (guard, _) = cvar
+                    .wait_timeout(exited, remaining)
+                    .unwrap_or_else(|e| e.into_inner());
+                exited = guard;
+            }
+            return;
+        }
+        let (guard, _) = cvar
+            .wait_timeout(exited, WATCHDOG_POLL_INTERVAL)
+            .unwrap_or_else(|e| e.into_inner());
+        exited = guard;
     }
 }
 
@@ -58,6 +123,7 @@ pub fn run() -> std::io::Result<()> {
     }
 
     let mut terminal = terminal::init()?;
+    let watchdog = ShutdownWatchdog::spawn();
     let mut app = App::new();
 
     // Load initial data (best-effort; errors just leave lists empty)
@@ -81,7 +147,9 @@ pub fn run() -> std::io::Result<()> {
     // Restore panic hook before restoring terminal (avoid double-restore on future panics)
     let _ = std::panic::take_hook();
 
-    terminal::restore(&mut terminal)?;
+    let restore_result = terminal::restore(&mut terminal);
+    drop(watchdog);
+    restore_result?;
     result
 }
 
@@ -155,44 +223,53 @@ fn pump_echo(state: &mut Option<EchoSubscription>, app: &mut App) {
 
     let Some(sub) = state.as_ref() else { return };
 
-    let _ = sub.subscriber.try_receive(
-        |msg: cerulion_core::transport::subscriber::ReceivedMessage<'_>| {
-            let header = msg.header();
-            let payload = msg.payload();
-            // Layout-sensitive wire hash (layout + FQN): single source of truth for the
-            // pinned schema hashes — a `const fn` over the name alone cannot
-            // reproduce a layout-sensitive hash. Kept in sync with the
-            // generated constants by `pinned_hashes_match_generated_constants`
-            // in cerulion_cli_engine/tests/integration_test.rs.
-            const STD_MSGS_STRING: u64 =
-                cerulion_cli_engine::topic_cmd::STD_MSGS_STRING_SCHEMA_HASH;
-            const SENSOR_MSGS_IMAGE: u64 =
-                cerulion_cli_engine::topic_cmd::SENSOR_MSGS_IMAGE_SCHEMA_HASH;
+    for _ in 0..MAX_ECHO_BATCH_PER_TURN {
+        if STOP_REQUESTED.load(Ordering::Relaxed) {
+            break;
+        }
+        let received = sub.subscriber.try_receive_one(
+            |msg: cerulion_core::transport::subscriber::ReceivedMessage<'_>| {
+                let header = msg.header();
+                let payload = msg.payload();
+                // Layout-sensitive wire hash (layout + FQN): single source of truth for the
+                // pinned schema hashes — a `const fn` over the name alone cannot
+                // reproduce a layout-sensitive hash. Kept in sync with the
+                // generated constants by `pinned_hashes_match_generated_constants`
+                // in cerulion_cli_engine/tests/integration_test.rs.
+                const STD_MSGS_STRING: u64 =
+                    cerulion_cli_engine::topic_cmd::STD_MSGS_STRING_SCHEMA_HASH;
+                const SENSOR_MSGS_IMAGE: u64 =
+                    cerulion_cli_engine::topic_cmd::SENSOR_MSGS_IMAGE_SCHEMA_HASH;
 
-            let preview = match header.schema_hash {
-                STD_MSGS_STRING => decode_string(payload)
-                    .map(|s| format!("{:?}", s))
-                    .unwrap_or_else(|| "<undecodable string>".to_string()),
-                SENSOR_MSGS_IMAGE => decode_image_meta(payload)
-                    .map(|(w, h)| format!("Image {}×{} ({} bytes)", w, h, payload.len()))
-                    .unwrap_or_else(|| "<undecodable image>".to_string()),
-                _ => payload
-                    .iter()
-                    .take(32)
-                    .map(|b| format!("{:02x}", b))
-                    .collect::<Vec<_>>()
-                    .join(" "),
-            };
+                let preview = match header.schema_hash {
+                    STD_MSGS_STRING => decode_string(payload)
+                        .map(|s| format!("{:?}", s))
+                        .unwrap_or_else(|| "<undecodable string>".to_string()),
+                    SENSOR_MSGS_IMAGE => decode_image_meta(payload)
+                        .map(|(w, h)| format!("Image {}×{} ({} bytes)", w, h, payload.len()))
+                        .unwrap_or_else(|| "<undecodable image>".to_string()),
+                    _ => payload
+                        .iter()
+                        .take(32)
+                        .map(|b| format!("{:02x}", b))
+                        .collect::<Vec<_>>()
+                        .join(" "),
+                };
 
-            app.push_echo(EchoEntry {
-                sequence: header.sequence,
-                timestamp_ns: header.timestamp_ns,
-                schema_hash: header.schema_hash,
-                size: header.total_size,
-                payload_hex: preview,
-            });
-        },
-    );
+                app.push_echo(EchoEntry {
+                    sequence: header.sequence,
+                    timestamp_ns: header.timestamp_ns,
+                    schema_hash: header.schema_hash,
+                    size: header.total_size,
+                    payload_hex: preview,
+                });
+            },
+        );
+        match received {
+            Ok(true) => {}
+            Ok(false) | Err(_) => break,
+        }
+    }
 }
 
 fn new_subscription(topic: &str) -> Result<EchoSubscription, cerulion_core::TransportError> {

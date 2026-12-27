@@ -47,17 +47,51 @@ master, slave = pty.openpty()
 fcntl.ioctl(slave, termios.TIOCSWINSZ, struct.pack("HHHH", 24, 80, 0, 0))
 
 env = os.environ.copy()
-env["CERULION_TUI_PTY_CHILD"] = "1"
+env["CERULION_TUI_PTY_CHILD"] = mode
 env.setdefault("TERM", "xterm-256color")
 
+child_test = "pty_child_occupied_handler" if mode == "occupied" else "pty_child_run_tui"
+
 proc = subprocess.Popen(
-    [exe, "--exact", "pty_child_run_tui", "--nocapture"],
+    [exe, "--exact", child_test, "--nocapture"],
     stdin=slave,
     stdout=slave,
     stderr=slave,
     env=env,
     close_fds=True,
 )
+
+if mode == "occupied":
+    out = bytearray()
+    exit_deadline = time.monotonic() + 10.0
+    while proc.poll() is None and time.monotonic() < exit_deadline:
+        out.extend(read_available(master, 0.1))
+    out.extend(read_available(master, 0.2))
+    if proc.poll() is None:
+        proc.kill()
+        proc.wait()
+        os.close(master)
+        os.close(slave)
+        sys.stderr.write("mode=occupied: child did not exit within timeout\n")
+        sys.exit(4)
+    rc = proc.returncode
+    after = tty_flags(slave)
+    os.close(master)
+    os.close(slave)
+    raw = bytes(out)
+    checks = {
+        "returncode_is_0": rc == 0,
+        "icanon_stayed_on": after["ICANON"],
+        "echo_stayed_on": after["ECHO"],
+        "never_entered_altscreen": b"\x1b[?1049h" not in raw,
+    }
+    failed = [k for k, ok in checks.items() if not ok]
+    if failed:
+        sys.stderr.write(
+            f"mode=occupied: failed checks {failed}; returncode={rc}, after={after}\n"
+        )
+        sys.exit(1)
+    sys.exit(0)
 
 out = bytearray()
 deadline = time.monotonic() + 10.0
@@ -77,6 +111,43 @@ if not entered:
     os.close(slave)
     sys.stderr.write(f"mode={mode}: TUI never entered raw+altscreen; flags={flags}\n")
     sys.exit(2)
+
+if mode == "sigint_stalled":
+    # Stop draining master and alternate window sizes with Tab keypresses so
+    # full ratatui redraws fill the PTY output buffer and block terminal.draw
+    # on stdout write.
+    for i in range(60):
+        cols = 120 if i % 2 == 0 else 80
+        fcntl.ioctl(slave, termios.TIOCSWINSZ, struct.pack("HHHH", 40, cols, 0, 0))
+        os.write(master, b"\t")
+        time.sleep(0.01)
+    os.kill(proc.pid, signal.SIGINT)
+    exit_deadline = time.monotonic() + 10.0
+    while proc.poll() is None and time.monotonic() < exit_deadline:
+        time.sleep(0.05)
+    if proc.poll() is None:
+        proc.kill()
+        proc.wait()
+        os.close(master)
+        os.close(slave)
+        sys.stderr.write("mode=sigint_stalled: TUI did not exit within timeout\n")
+        sys.exit(4)
+    rc = proc.returncode
+    after = tty_flags(slave)
+    os.close(master)
+    os.close(slave)
+    checks = {
+        "returncode_is_0": rc == 0,
+        "icanon_restored": after["ICANON"],
+        "echo_restored": after["ECHO"],
+    }
+    failed = [k for k, ok in checks.items() if not ok]
+    if failed:
+        sys.stderr.write(
+            f"mode=sigint_stalled: failed checks {failed}; returncode={rc}, after={after}\n"
+        )
+        sys.exit(1)
+    sys.exit(0)
 
 if mode == "sigint":
     os.kill(proc.pid, signal.SIGINT)
@@ -154,6 +225,20 @@ fn pty_child_run_tui() {
 }
 
 #[test]
+fn pty_child_occupied_handler() {
+    if std::env::var_os(CHILD_ENV).as_deref() != Some(std::ffi::OsStr::new("occupied")) {
+        return;
+    }
+    ctrlc::set_handler(|| {}).expect("install pre-existing signal handler");
+    let err = cerulion_cli_tui::run()
+        .expect_err("run() must fail when another ctrlc handler is already installed");
+    assert!(
+        !err.to_string().is_empty(),
+        "expected non-empty error message on MultipleHandlers"
+    );
+}
+
+#[test]
 fn external_sigint_restores_terminal_and_exits_zero() {
     run_pty_case("sigint");
 }
@@ -161,6 +246,16 @@ fn external_sigint_restores_terminal_and_exits_zero() {
 #[test]
 fn external_sigterm_restores_terminal_and_exits_zero() {
     run_pty_case("sigterm");
+}
+
+#[test]
+fn external_sigint_with_stalled_stdout_restores_raw_mode_and_exits_zero() {
+    run_pty_case("sigint_stalled");
+}
+
+#[test]
+fn occupied_signal_handler_fails_before_entering_raw_mode() {
+    run_pty_case("occupied");
 }
 
 #[test]
