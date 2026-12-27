@@ -53,12 +53,12 @@
 //!
 //! # Pins
 //!
-//! 1. LIVENESS (FAILS without the predicate): all `WARMUP + N` lockstep steps complete within
-//!    a 3s wall bound. Without it, EVERY step parks the sink context for the full
-//!    250ms (its park has no listener, no doorbell — nothing can ring it):
-//!    `(4 + 20) × 250ms = 6s` — that exceeds the bound; with it the
-//!    barrier predicate wakes each park in ~one 100µs recheck (well under 1s
-//!    total).
+//! 1. LIVENESS (FAILS without the predicate): the sink context's MEDIAN lockstep step
+//!    over the `WARMUP + N` steps costs under half its park timeout. Without the
+//!    predicate, EVERY step parks the sink context for the full 250ms (its park has
+//!    no listener, no doorbell, nothing can ring it), so the median is 250ms; with
+//!    it the barrier predicate wakes each park in ~one 100µs recheck. A stall of a
+//!    shared runner moves one step, never the median.
 //! 2. ATTRIBUTION (FAILS on a revert of the `barrier_got` wake even if timing
 //!    flukes pass pin 1): the sink context's `park_wakes_barrier > 0` — its
 //!    park has no listener and no doorbell, so the barrier predicate is its
@@ -130,11 +130,11 @@ const PARK_SHORT: Duration = Duration::from_millis(5);
 /// long before it.
 const PARK_LONG: Duration = Duration::from_millis(250);
 
-/// Pin-1 wall bound over the whole concurrent run (WARMUP + N steps). Collapse
-/// floor: (4 + 20) × 250ms = 6s — the sink context's park is timeout-gated on
-/// EVERY step (no listener, no doorbell). With the wake: well under 1s. 3s splits
-/// them with ≥ 2× margin either side on a noisy CI VM.
-const WALL_BOUND: Duration = Duration::from_secs(3);
+/// Pin-1 bound on the sink context's MEDIAN step. Collapse: every step is
+/// timeout-gated and costs the full [`PARK_LONG`] (250ms), so the median is 250ms.
+/// With the wake a step is milliseconds. Half the park timeout splits them with a
+/// margin of 2× on each side, and one stalled step cannot move a median.
+const MEDIAN_STEP_BOUND: Duration = Duration::from_millis(125);
 
 /// Hard per-thread result deadline — a true wedge (worse than the timeout
 /// collapse) fails loudly here instead of hanging CI. Generous: even the
@@ -516,8 +516,6 @@ fn run_split_pins(barrier_tag: &str, park_on: bool) {
     rt_r.set_barrier_participant_for_test(peer_r, MAP_R.to_vec(), 1);
     rt_s.set_barrier_participant_for_test(peer_s, MAP_S.to_vec(), 2);
 
-    let wall_start = Instant::now();
-
     // Ticker thread: WARMUP silent iterations (no advance ⇒ no fire), then N
     // measured iterations advancing exactly one period each. Its short park
     // timeout makes it the step initiator.
@@ -550,20 +548,27 @@ fn run_split_pins(barrier_tag: &str, park_on: bool) {
     // Sink thread: WARMUP silent + N measured (advance ⇒ the sink fires and
     // records its held-input snapshot). Reads its park counters BEFORE
     // shutdown.
-    let (tx_s, rx_s) = mpsc::channel::<(u64, u64)>();
+    let (tx_s, rx_s) = mpsc::channel::<(u64, u64, Duration)>();
     let s_handle = thread::spawn(move || {
+        let mut step_walls = Vec::with_capacity((WARMUP + N) as usize);
         for _ in 0..WARMUP {
+            let started = Instant::now();
             rt_s.run_live_step_once_for_test(PARK_LONG);
+            step_walls.push(started.elapsed());
         }
         for _ in 0..N {
             clock_s.advance(ADVANCE.as_nanos() as u64);
+            let started = Instant::now();
             rt_s.run_live_step_once_for_test(PARK_LONG);
+            step_walls.push(started.elapsed());
         }
+        step_walls.sort();
+        let median_step = step_walls[step_walls.len() / 2];
         let barrier_wakes = rt_s.park_wakes_barrier_count_for_test();
         let park_entries = rt_s.park_entry_count_for_test();
         rt_s.shutdown();
         drop(mgr_s);
-        tx_s.send((barrier_wakes, park_entries))
+        tx_s.send((barrier_wakes, park_entries, median_step))
             .expect("report sink park counters");
     });
 
@@ -573,17 +578,17 @@ fn run_split_pins(barrier_tag: &str, park_on: bool) {
     // misreported as a JOIN_TIMEOUT wedge.
     let ticker_total = collect_worker(rx_t, t_handle, "ticker");
     collect_worker(rx_r, r_handle, "relay");
-    let (sink_barrier_wakes, sink_park_entries) = collect_worker(rx_s, s_handle, "sink");
-    let elapsed = wall_start.elapsed();
+    let (sink_barrier_wakes, sink_park_entries, median_step) =
+        collect_worker(rx_s, s_handle, "sink");
 
     // Pin 1 — LIVENESS. Without the barrier wake the sink context's park has no wake source at
     // all (no listener, no doorbell), so EVERY step costs the full PARK_LONG:
-    // (WARMUP + N) × 250ms = 6s > 3s. With it: comfortably < 1s.
+    // the median step is 250ms. With it: milliseconds.
     assert!(
-        elapsed < WALL_BOUND,
-        "the {} lockstep steps took {elapsed:?} (bound {WALL_BOUND:?}) — the \
-         split collapsed to the park-timeout cadence: the sink context's park \
-         was not woken by peer barrier arrivals (the barrier-arrival wake fix)",
+        median_step < MEDIAN_STEP_BOUND,
+        "the sink context's median lockstep step over {} steps took {median_step:?} (bound \
+         {MEDIAN_STEP_BOUND:?}), the split collapsed to the park-timeout cadence: the sink \
+         context's park was not woken by peer barrier arrivals (the barrier-arrival wake fix)",
         WARMUP + N
     );
 

@@ -87,6 +87,7 @@
 
 use std::io::{self, Read, Write};
 use std::path::{Path, PathBuf};
+use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::Arc;
 use std::time::Duration;
 
@@ -99,7 +100,10 @@ use cerud::receipt::ReceiptLog;
 use cerud::server::OpsServer;
 use cerud::transport::{CallerIdentity, OpsConnection};
 use cerud::verbs::restart::{RestartGate, RestartStep};
-use cerud::verbs::{InventoryVerb, LogTailVerb, RestartVerb, VerbHandler, VerbRegistry};
+use cerud::verbs::{
+    ClientLivenessProbe, ExecutionContext, InventoryVerb, LivenessProbeOutcome, LogTailVerb,
+    RestartVerb, VerbHandler, VerbRegistry,
+};
 use cerulion_msgio::text::VerbError;
 
 use crate::authorizer::PairingAuthorizer;
@@ -317,6 +321,7 @@ impl OpsServing {
             OpsHost::Daemon {
                 lease: lease.into(),
                 rcpd: None,
+                shutdown: None,
             },
             shared,
             sessions,
@@ -567,18 +572,80 @@ impl OpsServing {
         //    frames its own bytes inside the stream; QuicOpsStream is a raw
         //    byte pipe (wrapped in PreloadedRead when the opening frame was
         //    already read asynchronously).
-        let ops_stream = QuicOpsStream::new(send, recv);
+        let (ops_stream, mut writer_done) = QuicOpsStream::new_with_writer_handle(send, recv);
         let stream: Box<dyn cerud::transport::OpsStream> = if preloaded.is_empty() {
             Box::new(ops_stream)
         } else {
             Box::new(PreloadedRead::new(preloaded, ops_stream))
         };
+        struct AbortOnDrop(tokio::task::JoinHandle<()>);
+        impl Drop for AbortOnDrop {
+            fn drop(&mut self) {
+                self.0.abort();
+            }
+        }
+        let cancel = Arc::new(AtomicBool::new(false));
+        let cancel_on_close = Arc::clone(&cancel);
+        let closed_conn = connection.clone();
+        let _close_watcher = AbortOnDrop(tokio::spawn(async move {
+            let _ = closed_conn.closed().await;
+            cancel_on_close.store(true, Ordering::Release);
+        }));
+        let runtime_handle = tokio::runtime::Handle::current();
+        let probe_conn = connection.clone();
+        let liveness_probe: ClientLivenessProbe =
+            Arc::new(move |running: &AtomicBool, timeout: Duration| {
+                if !running.load(Ordering::Relaxed) {
+                    return LivenessProbeOutcome::Interrupted;
+                }
+                let conn = probe_conn.clone();
+                runtime_handle.block_on(async move {
+                    let probe_fut = async {
+                        let mut send = conn.open_uni().await.map_err(|_| ())?;
+                        send.write_all(&[0u8]).await.map_err(|_| ())?;
+                        send.finish().map_err(|_| ())?;
+                        // Both Ok(None) (peer ACKed data + FIN) and Ok(Some(_))
+                        // (peer sent STOP_SENDING) prove the peer's QUIC stack is reachable.
+                        send.stopped().await.map_err(|_| ())?;
+                        Ok::<(), ()>(())
+                    };
+                    let watch_running = async {
+                        loop {
+                            if !running.load(Ordering::Relaxed) {
+                                return;
+                            }
+                            tokio::time::sleep(Duration::from_millis(10)).await;
+                        }
+                    };
+                    tokio::select! {
+                        biased;
+                        _ = watch_running => LivenessProbeOutcome::Interrupted,
+                        res = tokio::time::timeout(timeout, probe_fut) => match res {
+                            Ok(Ok(())) => LivenessProbeOutcome::Alive,
+                            Ok(Err(())) | Err(_) => {
+                                if !running.load(Ordering::Relaxed) {
+                                    LivenessProbeOutcome::Interrupted
+                                } else {
+                                    LivenessProbeOutcome::Unconfirmed
+                                }
+                            }
+                        },
+                    }
+                })
+            });
+        let session_ctx = ExecutionContext {
+            cancel: Some(Arc::clone(&cancel)),
+            liveness_probe: Some(liveness_probe),
+            request_read_at: None,
+        };
+
         let server = self.server.clone();
         let mut join = tokio::task::spawn_blocking(move || {
             if server.receipt_sink_poisoned() {
                 Err(ReceiptSinkPoisoned)
             } else {
-                Ok(server.serve_connection(OpsConnection { stream, caller }))
+                Ok(server
+                    .serve_connection_with_context(OpsConnection { stream, caller }, session_ctx))
             }
         });
         #[cfg(any(test, feature = "test-seam"))]
@@ -586,24 +653,55 @@ impl OpsServing {
             hook();
         }
 
-        tokio::select! {
+        let drain_writer = tokio::select! {
             res = &mut join => match res {
-                Ok(Ok(Ok(()))) => tracing::debug!(remote_id = %remote_id, "cerulion_remoted ops: session ended cleanly"),
-                Ok(Ok(Err(e))) => tracing::warn!(remote_id = %remote_id, error = %e, "cerulion_remoted ops: session ended with error"),
+                Ok(Ok(Ok(()))) => {
+                    tracing::debug!(remote_id = %remote_id, "cerulion_remoted ops: session ended cleanly");
+                    true
+                }
+                Ok(Ok(Err(e))) => {
+                    tracing::warn!(remote_id = %remote_id, error = %e, "cerulion_remoted ops: session ended with error");
+                    true
+                }
                 Ok(Err(ReceiptSinkPoisoned)) => {
                     refuse_poisoned_receipt_sink(&remote_id, &connection);
+                    false
                 }
-                Err(join_err) => tracing::error!(remote_id = %remote_id, error = %join_err, "cerulion_remoted ops: session task panicked"),
+                Err(join_err) => {
+                    tracing::error!(remote_id = %remote_id, error = %join_err, "cerulion_remoted ops: session task panicked");
+                    false
+                }
             },
             _ = &mut overall => {
                 tracing::warn!(remote_id = %remote_id, deadline_secs = deadline.as_secs(),
                     "cerulion_remoted ops: session exceeded its deadline; closing the connection to \
                      unwedge the blocking session (an authed-then-stalled peer must not hold its \
                      session task/connection indefinitely) — other sessions are unaffected");
+                cancel.store(true, Ordering::Release);
                 close(&connection);
                 // Now bounded: the blocking read errors on the reset stream and
                 // serve_connection returns, freeing the session's blocking task.
                 let _ = join.await;
+                let _ = writer_done.await;
+                return;
+            }
+        };
+
+        if drain_writer {
+            // Keep the QUIC connection open until the writer drains any final
+            // reply, finishes the send stream, and sees peer acknowledgement
+            // (or connection close), bounded by the session deadline.
+            tokio::select! {
+                _ = &mut writer_done => {}
+                _ = &mut overall => {
+                    tracing::warn!(
+                        remote_id = %remote_id,
+                        deadline_secs = deadline.as_secs(),
+                        "cerulion_remoted ops: writer drain exceeded its deadline; closing the connection"
+                    );
+                    close(&connection);
+                    let _ = writer_done.await;
+                }
             }
         }
     }
@@ -649,7 +747,11 @@ fn verb_registry(
             shared.clone(),
         )));
     match host {
-        OpsHost::Daemon { lease, rcpd } => {
+        OpsHost::Daemon {
+            lease,
+            rcpd,
+            shutdown,
+        } => {
             // One `EstopLease` for the plane: the e-stop verbs engage and clear
             // through it, the control-lease verbs manage exclusive actuation
             // ownership on it, and the act verbs read both its e-stop count and
@@ -680,7 +782,7 @@ fn verb_registry(
                     clock.clone(),
                 )))
                 .register(Box::new(LeaseStatusVerb::new(lease.clone(), clock.clone())));
-            crate::act_verbs::register(&mut verbs, lease);
+            crate::act_verbs::register_with_shutdown(&mut verbs, lease, shutdown);
         }
         OpsHost::Embedded => {
             verbs
@@ -692,6 +794,41 @@ fn verb_registry(
                 .register(Box::new(DaemonOnlyVerb::RELEASE_LEASE))
                 .register(Box::new(DaemonOnlyVerb::LEASE_STATUS))
                 .register(Box::new(DaemonOnlyVerb::TOPIC_PUBLISH))
+                .register(Box::new(DaemonOnlyVerb::SERVICE_CALL))
+                .register(Box::new(DaemonOnlyVerb::TOPIC_SNAPSHOT))
+                .register(Box::new(DaemonOnlyVerb::TOPIC_ECHO_ONCE));
+        }
+        OpsHost::EmbeddedTeleop {
+            lease,
+            allowed_publish_topics,
+            transport,
+            estop_notifier,
+            shutdown,
+        } => {
+            let mut engage = EngageEstopVerb::new(lease.clone());
+            let mut clear = ClearEstopVerb::new(lease.clone());
+            if let Some(notifier) = estop_notifier {
+                engage = engage.with_estop_notifier(notifier.clone());
+                clear = clear.with_estop_notifier(notifier);
+            }
+            let mut topic_publish = crate::act_verbs::TopicPublishVerb::new(lease)
+                .with_allowed_topics(allowed_publish_topics)
+                .with_single_shot_only();
+            if let Some(manager) = transport {
+                topic_publish = topic_publish.with_transport(manager);
+            }
+            if let Some(flag) = shutdown {
+                topic_publish = topic_publish.with_shutdown_flag(flag);
+            }
+            verbs
+                .register(Box::new(DaemonOnlyVerb::RESTART))
+                .register(Box::new(engage))
+                .register(Box::new(clear))
+                .register(Box::new(DaemonOnlyVerb::ACQUIRE_LEASE))
+                .register(Box::new(DaemonOnlyVerb::RENEW_LEASE))
+                .register(Box::new(DaemonOnlyVerb::RELEASE_LEASE))
+                .register(Box::new(DaemonOnlyVerb::LEASE_STATUS))
+                .register(Box::new(topic_publish))
                 .register(Box::new(DaemonOnlyVerb::SERVICE_CALL))
                 .register(Box::new(DaemonOnlyVerb::TOPIC_SNAPSHOT))
                 .register(Box::new(DaemonOnlyVerb::TOPIC_ECHO_ONCE));

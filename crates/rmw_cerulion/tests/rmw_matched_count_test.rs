@@ -59,6 +59,9 @@ const WORKERS: u64 = 2;
 /// arrive before the test fails it. Never reached in a passing run.
 const ROUND_BOUND: Duration = Duration::from_secs(10);
 
+/// How many empty polls, after the publisher has sent, mean the message is lost.
+const POLLS_BEFORE_LOST: u64 = 100_000;
+
 const ROS_TYPE_DOUBLE: u8 = 2;
 
 fn cstr(s: &str) -> *const c_char {
@@ -360,13 +363,16 @@ unsafe fn fresh_publisher_shape(
                     &volatile(8),
                 );
                 let deadline = Instant::now() + ROUND_BOUND;
-                let mut sent_seen = None;
+                let mut polls_after_sent = 0_u64;
                 let mut got = None;
                 while got.is_none() && Instant::now() < deadline {
                     got = take(&subscription);
                     if got.is_none() && sent.load(Ordering::Acquire) {
-                        let seen = *sent_seen.get_or_insert_with(Instant::now);
-                        if seen.elapsed() > Duration::from_millis(100) {
+                        // Counted in polls, not milliseconds: a stalled runner stops
+                        // the polls too, so it cannot turn a delivered message into a
+                        // lost one, while a message that never comes still ends here.
+                        polls_after_sent += 1;
+                        if polls_after_sent > POLLS_BEFORE_LOST {
                             break;
                         }
                     }
@@ -520,6 +526,76 @@ fn a_publisher_created_after_its_subscription_counts_it_at_once() {
         };
         publish(&publisher, message);
         assert_eq!(take(&subscription), Some(message));
+    }
+}
+
+#[test]
+#[serial]
+fn ack_wait_uses_each_publishers_reliability_even_after_a_match_and_take() {
+    unsafe {
+        let suffix = unique_suffix();
+        let ts = point_ts(&format!("Ack{suffix}"));
+        let (_, node) = setup_owned_node(&format!("ack_wait_{suffix}"));
+        let topic = CString::new(format!("/ack_wait/{suffix}")).expect("topic");
+        let mut profile = volatile(8);
+        profile.reliability = ffi::RMW_QOS_POLICY_RELIABILITY_BEST_EFFORT;
+        let subscription = create_subscription(node.0, ts, &topic, &profile);
+        let best_effort = create_publisher(node.0, ts, &topic, &profile);
+        profile.reliability = ffi::RMW_QOS_POLICY_RELIABILITY_RELIABLE;
+        let reliable = create_publisher(node.0, ts, &topic, &profile);
+        profile.reliability = ffi::RMW_QOS_POLICY_RELIABILITY_SYSTEM_DEFAULT;
+        let system_default = create_publisher(node.0, ts, &topic, &profile);
+
+        for (publisher, expected, message) in [
+            (&best_effort, RMW_RET_OK, round_message(0)),
+            (&reliable, ffi::RMW_RET_UNSUPPORTED, round_message(1)),
+            (&system_default, ffi::RMW_RET_UNSUPPORTED, round_message(2)),
+        ] {
+            assert_eq!(matched(publisher), 1);
+            publish(publisher, message);
+            let check_wait = |sec| {
+                let timeout = ffi::rmw_time_t { sec, nsec: 0 };
+                let before = ffi::rcl_error_asks();
+                let result = rmw_publisher_wait_for_all_acked(publisher.ptr, timeout);
+                let after = ffi::rcl_error_asks();
+                assert_eq!(result, expected);
+                if expected == ffi::RMW_RET_UNSUPPORTED {
+                    assert_eq!(after, before + 1);
+                    assert_eq!(
+                        ffi::last_rcl_error_text().as_deref(),
+                        Some("rmw_cerulion does not support waiting for publisher acknowledgments")
+                    );
+                } else {
+                    assert_eq!(after, before);
+                }
+            };
+            check_wait(1);
+            assert_eq!(take(&subscription), Some(message));
+            check_wait(0);
+        }
+    }
+}
+
+#[test]
+#[serial]
+fn ack_wait_rejects_invalid_publishers_before_reading_their_data() {
+    unsafe {
+        let poll = ffi::rmw_time_t { sec: 0, nsec: 0 };
+        assert_eq!(
+            rmw_publisher_wait_for_all_acked(std::ptr::null(), poll),
+            ffi::RMW_RET_INVALID_ARGUMENT
+        );
+        let mut handle: ffi::rmw_publisher_t = std::mem::zeroed();
+        handle.implementation_identifier = c"other_rmw".as_ptr();
+        assert_eq!(
+            rmw_publisher_wait_for_all_acked(&handle, poll),
+            ffi::RMW_RET_INCORRECT_RMW_IMPLEMENTATION
+        );
+        handle.implementation_identifier = ffi::implementation_identifier_ptr();
+        assert_eq!(
+            rmw_publisher_wait_for_all_acked(&handle, poll),
+            ffi::RMW_RET_INVALID_ARGUMENT
+        );
     }
 }
 

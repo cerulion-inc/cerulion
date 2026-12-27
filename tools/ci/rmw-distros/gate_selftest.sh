@@ -17,6 +17,7 @@ expected="$here/fixtures/cargo-test-coloured.expected"
 plain="$(mktemp)"
 strip_ansi "$fixture" > "$plain"
 fail=0
+bash "$here/apt_selftest.sh" || fail=1
 # 1. Colour is really present in the fixture and really gone after stripping.
 grep -q "$(printf '\033')\[" "$fixture" || { echo "SELFTEST FAIL: the fixture carries no colour, the strip is unproven"; fail=1; }
 grep -q "$(printf '\033')\[" "$plain" && { echo "SELFTEST FAIL: colour survived strip_ansi"; fail=1; }

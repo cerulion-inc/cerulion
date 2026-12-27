@@ -198,6 +198,7 @@ pub fn replay_feed_topic_config(
     cfg.subscriber_max_buffer_size = cfg.subscriber_max_buffer_size.max(buffer);
     cfg.history_size = 0;
     cfg.create_history_floor = None;
+    cfg.create_buffer_floor = None;
     cfg.max_publishers = live_publishers.or(cfg.max_publishers);
     cfg.max_subscribers = None;
     cfg.publisher_provisioning = crate::transport::PublisherProvisioning::External;
@@ -945,6 +946,7 @@ mod tests {
             create_publisher_floor: None,
             create_subscriber_floor: None,
             create_history_floor: None,
+            create_buffer_floor: None,
             max_subscribers: Some(17),
             max_publishers: Some(16),
             publisher_provisioning: PublisherProvisioning::Multi,
@@ -982,6 +984,7 @@ mod tests {
             create_publisher_floor: None,
             create_subscriber_floor: None,
             create_history_floor: None,
+            create_buffer_floor: None,
             max_subscribers: None,
             max_publishers: None,
             publisher_provisioning: PublisherProvisioning::External,

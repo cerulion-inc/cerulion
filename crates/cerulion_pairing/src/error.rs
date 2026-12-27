@@ -314,15 +314,16 @@ pub enum PairingError {
     /// A certificate presented as a machine leaf is a CA certificate.
     #[error("machine leaf is a CA certificate")]
     TeamCertIsCa,
-    /// A machine leaf's keyUsage is absent, lacks digitalSignature or has
-    /// keyCertSign.
-    #[error("machine leaf keyUsage must be digitalSignature without keyCertSign")]
+    /// A machine leaf's keyUsage is absent, not critical, or does not contain
+    /// only digitalSignature.
+    #[error("machine leaf keyUsage must be critical and contain only digitalSignature")]
     TeamCertKeyUsage,
     /// A machine leaf has no extKeyUsage extension.
     #[error("machine leaf has no extKeyUsage; it must list serverAuth and clientAuth")]
     TeamCertMissingEku,
-    /// A machine leaf's extKeyUsage lacks serverAuth or clientAuth.
-    #[error("machine leaf extKeyUsage must list both serverAuth and clientAuth")]
+    /// A machine leaf's extKeyUsage does not list exactly serverAuth and
+    /// clientAuth.
+    #[error("machine leaf extKeyUsage must list exactly serverAuth and clientAuth")]
     TeamCertIncompleteEku,
     /// A machine leaf's validity does not match its role: a robot leaf must
     /// not expire, any other leaf must not outlive the role lifetime.
@@ -350,6 +351,13 @@ pub enum PairingError {
     /// A team statement is structurally invalid.
     #[error("team statement is invalid: {0}")]
     TeamStatementInvalid(&'static str),
+    /// A team statement carries a format version this build does not support.
+    #[error("{kind} format version {version} is not supported (expected {expected})")]
+    UnsupportedTeamStatementVersion {
+        kind: CertKind,
+        version: u16,
+        expected: u16,
+    },
     /// A team statement is for a different team than expected.
     #[error("team statement is for a different team")]
     TeamMismatch,
@@ -363,6 +371,10 @@ pub enum PairingError {
         held: u64,
         offered: u64,
     },
+    /// Two verified trust bundles for the same team, generation and issuance
+    /// time carry different contents.
+    #[error("conflicting team trust bundle at generation {generation}, issued_at {issued_at_ns}")]
+    TeamBundleConflict { generation: u32, issued_at_ns: u64 },
     // ---- machine identity on disk (`identity`) -----------------------------
     /// Neither `CERULION_HOME` nor a home directory resolves, so there is no
     /// place for the machine identity.

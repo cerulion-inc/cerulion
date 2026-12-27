@@ -1,28 +1,63 @@
 # Python client (`cerulion`)
 
-A raw, zero-copy Python client for the Cerulion transport: iceoryx2 shared
-memory on the local host; cross-host (zenoh) transport is not exposed by
-this client yet. Frames are 40-byte wire headers plus
-an opaque payload; there is no serialization envelope and no type registry.
+The `cerulion` package includes an RCP client for remote access to Cerulion
+robots. Native wheels also provide zero-copy transport over iceoryx2 shared
+memory on the local host. The Python transport does not expose cross-host
+zenoh. Raw frames contain a 40-byte wire header and an opaque payload.
 
 ## Install
 
-Prebuilt `abi3` wheels for Python 3.11, 3.12, and 3.13 (Linux `x86_64`,
-Linux `aarch64`, and macOS `arm64`) are published to PyPI on `python-v*` tagged
-releases:
+`cerulion` is not published to PyPI yet. Build and install from a Cerulion
+source checkout (see [Build from source](#build-from-source) below), or install
+a built wheel directly.
 
-```bash
-pip install cerulion
-```
+Wheel builds target Python 3.10 through 3.14 (a `cp311-abi3` wheel for Python
+3.11 through 3.14 and a separate non-`abi3` `cp310` wheel for Python 3.10).
+Every wheel includes `cerulion.rcp.RcpClient` and `cerulion.so101`. The local
+transport requires a native wheel. The `cerulion` Python package has its own
+version number (currently `0.1.0`), separate from the `cerulion` CLI and Rust
+workspace version (currently `2.2.0`).
 
-To build and install from a local checkout instead:
+| Python and platform | What pip installs |
+|---|---|
+| Standard CPython on Linux `x86_64` or `aarch64` with glibc 2.28 or later | Native wheel with RCP, local shared-memory transport, and `numpy>=1.26` as a dependency |
+| Standard CPython on macOS 11 or later on Apple silicon (`arm64`) | Native wheel with RCP, local shared-memory transport, and `numpy>=1.26` as a dependency |
+| Windows, Intel macOS, free-threaded CPython, and other environments without a compatible native wheel | Pure-Python wheel with RCP and `cerulion.so101` |
+
+The NumPy dependency marker checks the Python implementation, OS, and CPU
+architecture. It can also apply to a pure-Python install, for example on Linux
+with an older glibc. The RCP client itself uses only the standard library; on a
+host where no compatible NumPy wheel exists, `pip install --no-deps cerulion`
+installs the RCP client without NumPy.
+
+### Build from source
+
+To build the native client from a Cerulion source checkout, use a Python
+virtual environment (Python 3.11 through 3.14 use the default `abi3` feature;
+Python 3.10 builds a non-`abi3` extension with `--no-default-features`):
 
 ```bash
 pip install maturin
 cd crates/cerulion_py && RUSTUP_TOOLCHAIN=1.95.0 maturin develop --release
 ```
 
-A Python node also needs a `cerulion` CLI built from the same checkout:
+On Python 3.10:
+
+```bash
+pip install maturin
+cd crates/cerulion_py && RUSTUP_TOOLCHAIN=1.95.0 maturin develop --release --no-default-features
+```
+
+On supported Unix source-build hosts outside the wheel matrix, such as Intel
+macOS, install NumPy if the build did not install it:
+
+```console
+python -m pip install 'numpy>=1.26'
+```
+
+Building Python nodes with `cerulion_pynode` requires a Cerulion source
+checkout and a `cerulion` CLI built from that checkout. Run this command from
+the checkout root:
 
 ```bash
 cargo install --path crates/cerulion_cli
@@ -615,8 +650,15 @@ registered with, or `BagError` names both hashes. A topic that is unregistered,
 or reserved (`__cerulion/`), raises `BagError` and writes nothing.
 `write_metadata()` and `write_attachment()` add MCAP records, `flush()` ends the
 open chunk so what was written survives a crash, `finalize()` writes the summary
-and `abandon()` closes the file without one. As a context manager the writer
-finalizes on a normal exit and abandons on an exception.
+and `abandon()` closes the file without one. Prefer using `BagWriter` in a
+`with` block (or calling `finalize()` explicitly): as a context manager, the
+writer finalizes on a normal exit (raising any finalize error) and abandons on
+an exception. Dropping an open writer without `finalize()` or `abandon()` runs
+a best-effort finalize and emits a `ResourceWarning` (or `RuntimeWarning` if
+finalizing fails).
+A writer still held by a daemon thread when the interpreter exits is never
+dropped, so the bag stays unfinalized; use a `with` block or call `finalize()`
+explicitly.
 
 ```python
 import pathlib
@@ -691,16 +733,49 @@ DegenerateQuaternion
 [`examples/policy_replay/`](../crates/cerulion_py/examples/policy_replay/)
 holds a helper and a pytest template that replay a recorded bag through a
 policy and assert its actions against the recorded ones. Copy both files next
-to your tests. `recorded_steps(bag, observation_topics, action_topic)` pairs
-each record on the action topic with the newest record on every observation
-topic logged before it, in log order. That is the observation the policy acted
-on when the robot logs a new observation only after publishing the action for
-the previous one, and the recorder logged frames in the order the policy
-received them. A frame logged while the policy was still computing pairs a
-newer observation with that action, and the replayed action can then differ
-from the recorded one (for a policy that keeps state, so can the steps after
-it). Action records logged before every observation topic has a record are
-counted in `skipped`, not replayed. `assert_replay_matches(steps, policy,
+to your tests. `recorded_steps(bag, observation_topics, action_topic, *,
+observation_delay_ns=None)` pairs each record on the action topic with one
+record from every observation topic. When `observation_delay_ns` is set, each
+action is paired with the newest observation on each topic whose `log_time_ns`
+is at or before `action.log_time_ns - observation_delay_ns`. A fixed delay is
+approximate when inference time varies. When `observation_delay_ns` is not set,
+`recorded_steps` pairs each action with the newest record on every observation
+topic logged before it in log order, emits one warning, and marks the result
+with `pairing="assumed"`. That is the observation the policy acted on when the
+robot logs a new observation only after publishing the action for the previous
+one, and the recorder logged frames in the order the policy received them. A
+frame logged while the policy was still computing pairs a newer observation
+with that action, and the replayed action can then differ from the recorded one
+(for a policy that keeps state, so can the steps after it). Action records
+logged before every observation topic has an eligible record are counted in
+`skipped`, not replayed. The pairing follows `log_time_ns`, not the order of
+records in the file, so it stays correct when log times go back or jump, for
+example after a clock reset. To keep memory bounded, delay mode releases
+observations that later records superseded. An action with an earlier cutoff
+can still need one of them. A bag or a sequence of records is then scanned
+once more up to that action, and only the observation that pairs the action
+is kept. If a later action again needs a released observation, the records
+before it are read again and rebuilt into memory. The rebuilt history is kept
+whole while later cutoffs stay at or below the cutoff of the action that
+needed the rebuild, as when actions keep going back. Once a later cutoff
+passes it, observations stay in memory only within a look-back: from the
+highest cutoff seen so far back to the cutoff of the action that needed the
+rebuild. The highest cutoff is counted only within the current stretch of
+the timeline: when a cutoff goes back, as after a clock reset or a record
+dated far in the future, the count starts again from that cutoff. The
+look-back never shrinks, and it at least doubles whenever an
+action needs an observation older than it, which reads the records again. So
+the records are read again at most once, plus once per doubling of the
+look-back, however the backdated actions are spread out. Memory is bounded by
+the delay window until the second action that needs a released observation.
+After that it is bounded by the observations from the cutoff of the
+rebuilding action on while later cutoffs stay at or below it, and otherwise
+by the observations within the look-back. When backdated actions reach
+further back, the look-back, and with it the memory kept, grows to cover
+them.
+`RecordedSteps` over a one-shot iterator cannot read records again, so such an
+action raises `ValueError`. It raises when a released observation could
+pair the action; an action that no observation can pair is skipped. `assert_replay_matches(steps, policy,
 recorded_action, *, atol=0.0, rtol=0.0, max_report=5, min_steps=1)` calls
 `policy(step)` on every step in order and compares the result with
 `recorded_action(step.action)`. With both tolerances zero the arrays must
@@ -708,19 +783,24 @@ match in dtype, shape and bytes. Otherwise each element must equal the
 recorded one or satisfy `abs(replayed - recorded) <= atol + rtol *
 abs(recorded)`; under a tolerance, a NaN in either array is a mismatch and an
 infinity matches only an equal infinity. A failure counts every mismatching
-step and names the first `max_report` by index, sequence and timestamp; the
-check keeps only those report lines, not the steps, so a long failing replay
-does not hold its earlier camera frames. A replay of fewer than `min_steps`
-steps also fails. A policy that keeps state between calls (an action chunk
-queue, temporal ensembling) reproduces the recording only from the same
-starting state: start the recorder before the policy acts, reset the policy
-once, and replay every step in order.
+step, notes that wrong observation pairing is a possible cause, and names the
+first `max_report` by index, sequence and timestamp; the check keeps only those
+report lines, not the steps, so a long failing replay does not hold its earlier
+camera frames. A replay of fewer than `min_steps` steps also fails. A policy
+that keeps state between calls (an action chunk queue, temporal ensembling)
+reproduces the recording only from the same starting state: start the recorder
+before the policy acts, reset the policy once, and replay every step in order.
 
 ```python-source
 from policy_replay import assert_replay_matches, recorded_steps
 
 with cerulion.open_bag("session.mcap") as bag:
-    steps = recorded_steps(bag, ["/camera/top/image", "/arm/joint_states"], "/arm/command")
+    steps = recorded_steps(
+        bag,
+        ["/camera/top/image", "/arm/joint_states"],
+        "/arm/command",
+        observation_delay_ns=30_000_000,
+    )
     result = assert_replay_matches(steps, policy, recorded_action)
 ```
 
@@ -739,11 +819,26 @@ generator the same way (the template seeds 0 before loading the checkpoint).
 
 `cerulion.rcp.RcpClient` (also re-exported at top level as `cerulion.RcpClient`)
 is a pure-Python MCP Streamable HTTP client for `cerulion-rcpd` and hosted RCP
-gateways. It uses only the Python 3.11+ standard library (`http.client`,
+gateways. It uses only the Python 3.10+ standard library (`http.client`,
 `urllib.parse`, `json`), requires no third-party HTTP packages, and works
 whether or not the compiled `cerulion._native` extension is present.
 
-Use it as a context manager or call `connect()` and `close()` explicitly:
+To list the tools on a local server, set `CERULION_RCP_TOKEN` to the server's
+bearer token:
+
+```python-source
+import os
+from cerulion.rcp import RcpClient
+
+with RcpClient(
+    "http://127.0.0.1:7801/mcp",
+    token=os.environ["CERULION_RCP_TOKEN"],
+) as robot:
+    tools = robot.list_tools()
+```
+
+Use the client as a context manager or call `connect()` and `close()` explicitly.
+When the server requires a control lease, pass the lease ID and fencing token:
 
 ```python-source
 from cerulion.rcp import RcpClient, RcpEstopError, RcpLeaseLockedError
@@ -762,12 +857,12 @@ with RcpClient(
     rcp.clear_estop(reason="area clear")
 ```
 
-- `RcpClient(base_url, token=None, lease_id=None, fencing_token=None, protocol_version="2025-06-18", timeout=30.0, *, allow_insecure_http=False)`
+- `RcpClient(base_url, token=None, lease_id=None, fencing_token=None, protocol_version="2025-06-18", timeout=30.0, *, allow_insecure_http=False, ssl_context=None)`
   connects to `base_url` (an empty path or `/` defaults to `/mcp`; explicit paths
   such as `/v1/robots/<id>/mcp` are preserved). Sending a bearer token or lease
   credentials over plain `http://` to a non-loopback host raises `ValueError`
   unless `allow_insecure_http=True` is passed explicitly for a trusted private
-  LAN.
+  LAN. Pass `ssl_context` to supply a custom TLS context for HTTPS.
 - `connect()` sends `initialize` and `notifications/initialized`, records
   `Mcp-Session-Id` when returned by the server, and handles both
   `application/json` and `text/event-stream` SSE responses. If a request with a
@@ -803,6 +898,58 @@ RCP errors derive from `cerulion.rcp.RcpError` (also exported on `cerulion`):
   blocks a call or blocks clearing.
 - `RcpTransportError` - HTTP status, socket, timeout, SSE framing, or JSON
   protocol error.
+
+## SO-101 arm bridge (`cerulion.so101`)
+
+`cerulion.so101` (re-exported at top level on `cerulion`) is a pure-Python
+3.10+ standard-library bridge for 6-DOF SO-101 robotic arms using Feetech
+STS3215 servos (servo IDs 1..6: `shoulder_pan`, `shoulder_lift`, `elbow_flex`,
+`wrist_flex`, `wrist_roll`, `gripper`). Importing `cerulion.so101` works with
+or without the compiled `cerulion._native` extension. Real serial hardware via
+`FeetechSerialBus` imports `pyserial` lazily on `connect()` (`pip install
+pyserial`).
+
+```python-source
+from cerulion.so101 import (
+    FeetechSerialBus,
+    NativeTopicAdapter,
+    So101Bridge,
+    default_so101_calibrations,
+)
+
+bus = FeetechSerialBus("/dev/ttyACM0")
+topics = NativeTopicAdapter(use_typed_schema=True)
+with So101Bridge(
+    bus,
+    topics,
+    calibrations=default_so101_calibrations(),
+    limit_mode="clamp",
+    command_timeout_s=0.5,
+) as bridge:
+    bridge.start_background()
+```
+
+- **Calibration**: `JointCalibration(servo_id, name, zero_tick, direction,
+  min_rad, max_rad, max_step_rad)` maps 12-bit STS3215 ticks (`0..4095`) to
+  radians. `default_so101_calibrations()` returns standard 6-DOF limits and
+  per-step slew bounds.
+- **Verified torque-off**: torque starts OFF and is never held while idle.
+  `disable_torque_verified()` disables every servo with per-servo fault
+  isolation (one silent servo never blocks disabling the others), reads back
+  each servo's torque register, retries unresolved IDs, and raises
+  `So101TorqueOffError` if any servo refuses to release. It runs automatically
+  on `stop()`, `estop()`, context-manager exit, and watchdog expiry.
+- **Watchdog and e-stop**: `step()` (and `start_background()`, which calls
+  `step()` at `rate_hz`) enforces `command_timeout_s` against the last accepted
+  command, including when invalid commands are rejected. Standalone
+  `apply_command()` calls do not run the idle timeout until `step()` is called.
+  `estop()` latches under a shared lock, immediately runs verified torque-off,
+  and blocks goal writes until `clear_estop()` is called.
+- **Thread affinity and teleop**: native `Publisher`/`Subscriber` handles are
+  thread-bound, so `NativeTopicAdapter` binds lazily on first use; pass an
+  unbound adapter to `start_background()`. `So101TeleopBridge` keeps leader
+  torque strictly OFF, publishes teleop commands for Flashback/MCAP recording,
+  and stops the follower first on `estop()` or `stop()`.
 
 ## Errors
 

@@ -123,9 +123,11 @@ fn graph_publish_record_lifecycle_and_errors() {
     let subscriber = manager
         .create_subscriber(&graph_topic)
         .expect("subscribe to graph output");
+    // The wait returns as soon as the first tick arrives; 30 s only stops a graph
+    // that never produces, and a stalled runner cannot use it up.
     assert!(
         subscriber
-            .wait_for_message(Duration::from_secs(2), |_| {})
+            .wait_for_message(Duration::from_secs(30), |_| {})
             .expect("wait for graph output")
             > 0
     );

@@ -89,6 +89,8 @@ pub const ACTIVE_TEAM_FILENAME: &str = "active_team";
 pub const HIGH_WATER_LEN: usize = HIGH_WATER_FRAMED_LEN + 32;
 
 const SEED_LEN: usize = 32;
+const DEVICE_KEY_BACKUP_FILENAME: &str = "device.key.bak";
+const DEVICE_KEY_ROTATION_STATE_FILENAME: &str = "device.key.rotation";
 const HIGH_WATER_MAGIC: [u8; 8] = *b"CERHW001";
 const HIGH_WATER_FRAMED_LEN: usize = 8 + 8 + 4 + 8;
 const HIGH_WATER_MAC_DOMAIN: &[u8] = b"cerulion-identity-high-water:v1";
@@ -251,8 +253,56 @@ impl IdentityLayout {
     /// [`PairingError::MachineKeyConflict`], [`PairingError::MachineKeyMalformed`]
     /// or [`PairingError::IdentityIo`].
     pub fn load_or_create_machine_key(&self) -> Result<(MachineKey, KeyOrigin), PairingError> {
-        if let Some(found) = self.load_existing()? {
-            return Ok(found);
+        match self.resolve_pending_rotation_read_only()? {
+            PendingRotationRead::Resolved(Some(key)) => {
+                return Ok((key, KeyOrigin::Existing));
+            }
+            PendingRotationRead::Resolved(None) => {
+                return Err(io_err(
+                    "creating machine key during pending rotation",
+                    &self.device_key_rotation_state_path(),
+                    std::io::Error::new(
+                        ErrorKind::NotFound,
+                        "pending machine key rotation has no readable key file",
+                    ),
+                ));
+            }
+            PendingRotationRead::NoPendingRotation => {}
+        }
+        match self.load_existing_without_rotation() {
+            Ok(Some(found)) => return Ok(found),
+            Ok(None) => {}
+            Err(conflict @ PairingError::MachineKeyConflict { .. }) => {
+                // A concurrent rotation may have started after our initial
+                // check and written `device.key` before `desk.key`; re-check
+                // the rotation journal read-only before reporting a conflict.
+                match self.resolve_pending_rotation_read_only()? {
+                    PendingRotationRead::Resolved(Some(key)) => {
+                        return Ok((key, KeyOrigin::Existing));
+                    }
+                    PendingRotationRead::Resolved(None) => {
+                        return Err(io_err(
+                            "creating machine key during pending rotation",
+                            &self.device_key_rotation_state_path(),
+                            std::io::Error::new(
+                                ErrorKind::NotFound,
+                                "pending machine key rotation has no readable key file",
+                            ),
+                        ));
+                    }
+                    PendingRotationRead::NoPendingRotation => {
+                        // The rotation may also have committed after the
+                        // conflict was seen; re-read both names before
+                        // reporting it.
+                        match self.load_existing_without_rotation() {
+                            Ok(Some(found)) => return Ok(found),
+                            Ok(None) => return Err(conflict),
+                            Err(e) => return Err(e),
+                        }
+                    }
+                }
+            }
+            Err(e) => return Err(e),
         }
         create_secret_dir(&self.identity_dir())?;
         let canonical = self.device_key_path();
@@ -271,12 +321,32 @@ impl IdentityLayout {
     ///
     /// As [`IdentityLayout::load_or_create_machine_key`].
     pub fn load_machine_key(&self) -> Result<Option<MachineKey>, PairingError> {
-        Ok(self.load_existing()?.map(|(k, _)| k))
+        match self.resolve_pending_rotation_read_only()? {
+            PendingRotationRead::Resolved(opt) => Ok(opt),
+            PendingRotationRead::NoPendingRotation => match self.load_existing_without_rotation() {
+                Ok(found) => Ok(found.map(|(k, _)| k)),
+                Err(_conflict @ PairingError::MachineKeyConflict { .. }) => {
+                    match self.resolve_pending_rotation_read_only()? {
+                        PendingRotationRead::Resolved(opt) => Ok(opt),
+                        PendingRotationRead::NoPendingRotation => {
+                            // The rotation may also have committed after the
+                            // conflict was seen; re-read both names before
+                            // reporting it.
+                            self.load_existing_without_rotation()
+                                .map(|found| found.map(|(k, _)| k))
+                        }
+                    }
+                }
+                Err(e) => Err(e),
+            },
+        }
     }
 
-    /// The shared read path: canonical and legacy reconciled, `None` when
-    /// neither exists.
-    fn load_existing(&self) -> Result<Option<(MachineKey, KeyOrigin)>, PairingError> {
+    /// The shared read path when no machine-key rotation is pending: reconcile
+    /// canonical and legacy, returning `None` when neither exists.
+    fn load_existing_without_rotation(
+        &self,
+    ) -> Result<Option<(MachineKey, KeyOrigin)>, PairingError> {
         let canonical = self.device_key_path();
         let legacy = self.legacy_desk_key_path();
         let canonical_key = read_key_file_if_present(&canonical)?;
@@ -674,9 +744,120 @@ impl Drop for MachineKey {
 ///
 /// [`PairingError::IdentityIo`] (including a missing file) or
 /// [`PairingError::MachineKeyMalformed`].
+/// Open `path` for reading without blocking on a FIFO. A symlinked key still
+/// resolves, but the opened descriptor must be a regular file. On Unix the open uses `O_NONBLOCK`, so a
+/// FIFO returns immediately instead of waiting for a writer.
+fn open_regular_nonblocking(path: &Path, op: &'static str) -> Result<std::fs::File, PairingError> {
+    let mut options = std::fs::OpenOptions::new();
+    options.read(true);
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::OpenOptionsExt as _;
+        #[cfg(any(target_os = "linux", target_os = "android"))]
+        const O_NONBLOCK: i32 = 0o4000;
+        #[cfg(not(any(target_os = "linux", target_os = "android")))]
+        const O_NONBLOCK: i32 = 0x0004;
+        options.custom_flags(O_NONBLOCK);
+    }
+    let file = options.open(path).map_err(|e| io_err(op, path, e))?;
+    let metadata = file.metadata().map_err(|e| io_err(op, path, e))?;
+    if !metadata.is_file() {
+        return Err(io_err(
+            op,
+            path,
+            std::io::Error::new(ErrorKind::InvalidData, "expected a regular file"),
+        ));
+    }
+    Ok(file)
+}
+
+/// Read at most `max_bytes + 1` bytes, so the caller can tell an oversized file
+/// apart and report it in its own error type.
+/// Bounded prefix plus the opened file's length, so an oversized file can be
+/// reported with its real size.
+fn read_bounded_prefix_with_len(
+    path: &Path,
+    max_bytes: usize,
+    op: &'static str,
+) -> Result<(Vec<u8>, u64), PairingError> {
+    use std::io::Read as _;
+    let mut file = open_regular_nonblocking(path, op)?;
+    #[cfg(test)]
+    rotation_recovery_tests::run_before_bounded_read_hook(path);
+    let mut bytes = Vec::new();
+    (&file)
+        .take(max_bytes as u64 + 1)
+        .read_to_end(&mut bytes)
+        .map_err(|e| io_err(op, path, e))?;
+    // Length from the opened handle after the read, so growth that landed
+    // between open and read is counted.
+    let mut file_len = file.metadata().map_err(|e| io_err(op, path, e))?.len();
+    // The file can still grow past the prefix after that stat. Keep reading
+    // until the end, counting bytes without keeping them, so the reported
+    // size covers everything present when the read finished.
+    if bytes.len() > max_bytes {
+        let mut seen = bytes.len() as u64;
+        let mut buf = [0u8; 8192];
+        // Stop counting at a fixed multiple of the limit, so a huge or still
+        // growing file cannot keep this read going. A count that reaches the
+        // cap is a lower bound.
+        let cap = (max_bytes as u64).saturating_mul(OVERSIZED_COUNT_CAP_MULTIPLE);
+        while seen < cap {
+            let n = file.read(&mut buf).map_err(|e| io_err(op, path, e))?;
+            if n == 0 {
+                break;
+            }
+            seen += n as u64;
+        }
+        seen = seen.min(cap);
+        file_len = file_len.max(seen).min(cap);
+    }
+    Ok((bytes, file_len))
+}
+
+fn read_bounded_regular(
+    path: &Path,
+    max_bytes: usize,
+    op: &'static str,
+) -> Result<Vec<u8>, PairingError> {
+    use std::io::Read as _;
+    let file = open_regular_nonblocking(path, op)?;
+    let mut bytes = Vec::new();
+    file.take(max_bytes as u64 + 1)
+        .read_to_end(&mut bytes)
+        .map_err(|e| io_err(op, path, e))?;
+    if bytes.len() > max_bytes {
+        return Err(io_err(
+            op,
+            path,
+            std::io::Error::new(
+                ErrorKind::InvalidData,
+                format!("file exceeds {max_bytes}-byte limit"),
+            ),
+        ));
+    }
+    Ok(bytes)
+}
+
+/// Multiple of the key size limit at which counting an oversized file stops.
+const OVERSIZED_COUNT_CAP_MULTIPLE: u64 = 16;
+
+/// Largest accepted machine key file. A key is exactly 32 bytes; the bound only
+/// stops an oversized substitute from being read into memory.
+const MAX_KEY_FILE_BYTES: usize = 4096;
+
 pub fn read_key_file(path: &Path) -> Result<MachineKey, PairingError> {
-    let mut bytes = std::fs::read(path).map_err(|e| io_err("reading", path, e))?;
+    let (mut bytes, file_len) = read_bounded_prefix_with_len(path, MAX_KEY_FILE_BYTES, "reading")?;
     let len = bytes.len();
+    if len > MAX_KEY_FILE_BYTES {
+        // Report the file's real size, not the bounded read length.
+        let len = usize::try_from(file_len).map_or(len, |n| n.max(len));
+        bytes.zeroize();
+        return Err(PairingError::MachineKeyMalformed {
+            path: path.to_path_buf(),
+            len,
+        });
+    }
     let seed: Result<[u8; SEED_LEN], _> = bytes.as_slice().try_into();
     bytes.zeroize();
     match seed {
@@ -1008,4 +1189,504 @@ pub(crate) fn write_private_atomic(path: &Path, bytes: &[u8]) -> Result<(), Pair
         return Err(io_err("replacing", path, e));
     }
     sync_parent(path)
+}
+
+/// Phase recorded in `identity/device.key.rotation` during an in-flight
+/// machine-key rotation.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+enum RotationPhase {
+    /// Backup written, keys not yet committed to registration. Readers see the
+    /// old key from `device.key.bak` without mutating disk; locked repair
+    /// restores the old key onto both names and removes the backup and marker.
+    Prepared,
+    /// Both names replaced with the new key; registration may or may not have
+    /// completed upstream. Readers see the new key without mutating disk;
+    /// locked repair keeps the new key on both names and leaves the backup and
+    /// marker so the next login registers the new key and finishes the commit.
+    Replaced,
+    /// Upstream registration succeeded; commit is pending. Readers see the new
+    /// key without mutating disk; locked repair ensures both names hold the new
+    /// key, clears team credentials (`leaf.der`, `bundle`, `high_water`), and
+    /// removes the backup then the marker.
+    Registered,
+}
+
+enum PendingRotationRead {
+    /// Neither `device.key.bak` nor `device.key.rotation` exists.
+    NoPendingRotation,
+    /// A pending rotation exists and was resolved strictly read-only.
+    Resolved(Option<MachineKey>),
+}
+
+impl IdentityLayout {
+    fn device_key_backup_path(&self) -> PathBuf {
+        self.identity_dir().join(DEVICE_KEY_BACKUP_FILENAME)
+    }
+
+    fn device_key_rotation_state_path(&self) -> PathBuf {
+        self.identity_dir().join(DEVICE_KEY_ROTATION_STATE_FILENAME)
+    }
+
+    /// Reconcile an in-flight or interrupted machine-key rotation strictly
+    /// read-only from `device.key.bak` and `device.key.rotation`. Never writes,
+    /// links, or removes any file on disk; on-disk repair runs only under the
+    /// credential store lock during login.
+    fn resolve_pending_rotation_read_only(&self) -> Result<PendingRotationRead, PairingError> {
+        let backup_path = self.device_key_backup_path();
+        let state_path = self.device_key_rotation_state_path();
+
+        let state_text =
+            match read_bounded_regular(&state_path, 64, "reading machine key rotation state") {
+                Ok(bytes) => Some(String::from_utf8(bytes).map_err(|_| {
+                    io_err(
+                        "reading machine key rotation state",
+                        &state_path,
+                        std::io::Error::new(ErrorKind::InvalidData, "rotation state is not UTF-8"),
+                    )
+                })?),
+                Err(PairingError::IdentityIo { source, .. })
+                    if source.kind() == ErrorKind::NotFound =>
+                {
+                    None
+                }
+                Err(e) => return Err(e),
+            };
+        let backup_key = read_key_file_if_present(&backup_path)?;
+        if state_text.is_none() && backup_key.is_none() {
+            return Ok(PendingRotationRead::NoPendingRotation);
+        }
+
+        let phase = match state_text.as_deref().map(str::trim) {
+            None | Some("prepared") => RotationPhase::Prepared,
+            Some("replaced") => RotationPhase::Replaced,
+            Some("registered") => RotationPhase::Registered,
+            Some(other) => {
+                return Err(io_err(
+                    "reading machine key rotation state",
+                    &state_path,
+                    std::io::Error::new(
+                        ErrorKind::InvalidData,
+                        format!("unrecognized rotation phase '{other}'"),
+                    ),
+                ));
+            }
+        };
+
+        let resolved = match phase {
+            RotationPhase::Prepared => match backup_key {
+                Some(old_key) => Some(old_key),
+                None => self.read_key_names_read_only()?,
+            },
+            RotationPhase::Replaced | RotationPhase::Registered => match backup_key {
+                Some(old_key) => self.resolve_rotated_key_names_read_only(&old_key)?,
+                None => self.read_key_names_read_only()?,
+            },
+        };
+        Ok(PendingRotationRead::Resolved(resolved))
+    }
+
+    fn read_key_names_read_only(&self) -> Result<Option<MachineKey>, PairingError> {
+        let canonical = self.device_key_path();
+        let legacy = self.legacy_desk_key_path();
+        let canonical_key = read_key_file_if_present(&canonical)?;
+        let legacy_key = read_key_file_if_present(&legacy)?;
+        match (canonical_key, legacy_key) {
+            (Some(c), Some(l)) if crypto::ct_eq(c.seed(), l.seed()) => Ok(Some(c)),
+            (Some(_), Some(_)) => Err(PairingError::MachineKeyConflict { canonical, legacy }),
+            (Some(k), None) | (None, Some(k)) => Ok(Some(k)),
+            (None, None) => Ok(None),
+        }
+    }
+
+    /// When a rotation has moved past `prepared`, return the rotated key from
+    /// whichever name holds it without writing to disk.
+    fn resolve_rotated_key_names_read_only(
+        &self,
+        old_key: &MachineKey,
+    ) -> Result<Option<MachineKey>, PairingError> {
+        let canonical = self.device_key_path();
+        let legacy = self.legacy_desk_key_path();
+        let canonical_key = read_key_file_if_present(&canonical)?;
+        let legacy_key = read_key_file_if_present(&legacy)?;
+        match (canonical_key, legacy_key) {
+            (Some(c), Some(l)) if crypto::ct_eq(c.seed(), l.seed()) => Ok(Some(c)),
+            (Some(c), legacy_opt) if !crypto::ct_eq(c.seed(), old_key.seed()) => {
+                if legacy_opt
+                    .as_ref()
+                    .is_none_or(|l| crypto::ct_eq(l.seed(), old_key.seed()))
+                {
+                    Ok(Some(c))
+                } else {
+                    Err(PairingError::MachineKeyConflict { canonical, legacy })
+                }
+            }
+            (canonical_opt, Some(l)) if !crypto::ct_eq(l.seed(), old_key.seed()) => {
+                if canonical_opt
+                    .as_ref()
+                    .is_none_or(|c| crypto::ct_eq(c.seed(), old_key.seed()))
+                {
+                    Ok(Some(l))
+                } else {
+                    Err(PairingError::MachineKeyConflict { canonical, legacy })
+                }
+            }
+            (Some(k), _) | (None, Some(k)) => Ok(Some(k)),
+            (None, None) => Ok(None),
+        }
+    }
+}
+
+#[cfg(test)]
+mod rotation_recovery_tests {
+    use std::collections::BTreeMap;
+
+    use super::*;
+
+    const OLD_SEED: [u8; 32] = [0x11; 32];
+    const NEW_SEED: [u8; 32] = [0x22; 32];
+
+    fn seed_team(layout: &IdentityLayout, team_name: &str, key: &MachineKey) -> TeamDirName {
+        let team = TeamDirName::new(team_name).unwrap();
+        create_secret_dir(&layout.team_dir(&team)).unwrap();
+        write_private_atomic(&layout.leaf_path(&team), b"leaf-der").unwrap();
+        write_private_atomic(&layout.bundle_path(&team), b"bundle-bytes").unwrap();
+        layout
+            .raise_high_water(
+                &team,
+                key,
+                HighWater {
+                    clock_unix_s: 500,
+                    bundle_generation: 3,
+                    status_seq: 7,
+                },
+            )
+            .unwrap();
+        team
+    }
+
+    fn setup_base() -> (tempfile::TempDir, IdentityLayout, TeamDirName, TeamDirName) {
+        let dir = tempfile::tempdir().unwrap();
+        let layout = IdentityLayout::at(dir.path());
+        create_secret_dir(&layout.identity_dir()).unwrap();
+        write_private_atomic(&layout.device_key_path(), &OLD_SEED).unwrap();
+        write_private_atomic(&layout.legacy_desk_key_path(), &OLD_SEED).unwrap();
+        let old_key = MachineKey::from_seed(OLD_SEED);
+        let acme = seed_team(&layout, "acme", &old_key);
+        let beta = seed_team(&layout, "beta", &old_key);
+        (dir, layout, acme, beta)
+    }
+
+    fn snapshot_tree(root: &Path) -> BTreeMap<PathBuf, Vec<u8>> {
+        fn walk(root: &Path, dir: &Path, out: &mut BTreeMap<PathBuf, Vec<u8>>) {
+            for entry in std::fs::read_dir(dir).unwrap() {
+                let entry = entry.unwrap();
+                let path = entry.path();
+                let ft = entry.file_type().unwrap();
+                if ft.is_dir() {
+                    walk(root, &path, out);
+                } else {
+                    let rel = path.strip_prefix(root).unwrap().to_path_buf();
+                    out.insert(rel, std::fs::read(&path).unwrap());
+                }
+            }
+        }
+        let mut out = BTreeMap::new();
+        walk(root, root, &mut out);
+        out
+    }
+
+    #[test]
+    fn prepared_before_device_key_write_reads_old_key_without_mutating() {
+        let (dir, layout, _acme, _beta) = setup_base();
+        write_private_atomic(&layout.device_key_backup_path(), &OLD_SEED).unwrap();
+        write_private_atomic(&layout.device_key_rotation_state_path(), b"prepared\n").unwrap();
+
+        let before = snapshot_tree(dir.path());
+        let loaded = layout.load_machine_key().unwrap().unwrap();
+        let (loaded_or_created, _) = layout.load_or_create_machine_key().unwrap();
+        let after = snapshot_tree(dir.path());
+
+        assert_eq!(loaded.seed(), &OLD_SEED);
+        assert_eq!(loaded_or_created.seed(), &OLD_SEED);
+        assert_eq!(after, before, "lockless reader must not modify any file");
+    }
+
+    #[test]
+    fn backup_without_marker_reads_old_key_without_mutating() {
+        let (dir, layout, _acme, _beta) = setup_base();
+        write_private_atomic(&layout.device_key_backup_path(), &OLD_SEED).unwrap();
+
+        let before = snapshot_tree(dir.path());
+        let loaded = layout.load_machine_key().unwrap().unwrap();
+        let after = snapshot_tree(dir.path());
+
+        assert_eq!(loaded.seed(), &OLD_SEED);
+        assert_eq!(after, before, "lockless reader must not modify any file");
+    }
+
+    #[test]
+    fn prepared_after_device_key_write_split_state_reads_old_key_without_conflict_or_mutation() {
+        let (dir, layout, _acme, _beta) = setup_base();
+        write_private_atomic(&layout.device_key_backup_path(), &OLD_SEED).unwrap();
+        write_private_atomic(&layout.device_key_rotation_state_path(), b"prepared\n").unwrap();
+        write_private_atomic(&layout.device_key_path(), &NEW_SEED).unwrap();
+        // desk.key still holds OLD_SEED (split-brain window).
+
+        let before = snapshot_tree(dir.path());
+        let loaded = layout.load_machine_key().unwrap().unwrap();
+        let after = snapshot_tree(dir.path());
+
+        assert_eq!(loaded.seed(), &OLD_SEED);
+        assert_eq!(after, before, "lockless reader must not modify any file");
+    }
+
+    #[test]
+    fn prepared_after_both_writes_reads_old_key_without_mutating() {
+        let (dir, layout, _acme, _beta) = setup_base();
+        write_private_atomic(&layout.device_key_backup_path(), &OLD_SEED).unwrap();
+        write_private_atomic(&layout.device_key_rotation_state_path(), b"prepared\n").unwrap();
+        write_private_atomic(&layout.device_key_path(), &NEW_SEED).unwrap();
+        write_private_atomic(&layout.legacy_desk_key_path(), &NEW_SEED).unwrap();
+
+        let before = snapshot_tree(dir.path());
+        let loaded = layout.load_machine_key().unwrap().unwrap();
+        let after = snapshot_tree(dir.path());
+
+        assert_eq!(loaded.seed(), &OLD_SEED);
+        assert_eq!(after, before, "lockless reader must not modify any file");
+    }
+
+    #[test]
+    fn replaced_phase_reads_new_key_without_mutating() {
+        let (dir, layout, _acme, _beta) = setup_base();
+        write_private_atomic(&layout.device_key_backup_path(), &OLD_SEED).unwrap();
+        write_private_atomic(&layout.device_key_rotation_state_path(), b"replaced\n").unwrap();
+        write_private_atomic(&layout.device_key_path(), &NEW_SEED).unwrap();
+        write_private_atomic(&layout.legacy_desk_key_path(), &NEW_SEED).unwrap();
+
+        let before = snapshot_tree(dir.path());
+        let loaded = layout.load_machine_key().unwrap().unwrap();
+        let after = snapshot_tree(dir.path());
+
+        assert_eq!(loaded.seed(), &NEW_SEED);
+        assert_ne!(loaded.seed(), &OLD_SEED);
+        assert_eq!(after, before, "lockless reader must not modify any file");
+    }
+
+    #[test]
+    fn replaced_phase_with_split_names_reads_new_key_without_mutating() {
+        let (dir, layout, _acme, _beta) = setup_base();
+        write_private_atomic(&layout.device_key_backup_path(), &OLD_SEED).unwrap();
+        write_private_atomic(&layout.device_key_rotation_state_path(), b"replaced\n").unwrap();
+        write_private_atomic(&layout.device_key_path(), &NEW_SEED).unwrap();
+        // desk.key still holds OLD_SEED.
+
+        let before = snapshot_tree(dir.path());
+        let loaded = layout.load_machine_key().unwrap().unwrap();
+        let after = snapshot_tree(dir.path());
+
+        assert_eq!(loaded.seed(), &NEW_SEED);
+        assert_ne!(loaded.seed(), &OLD_SEED);
+        assert_eq!(after, before, "lockless reader must not modify any file");
+    }
+
+    #[test]
+    fn registered_and_mid_clearing_phases_read_new_key_without_mutating() {
+        let (dir, layout, acme, _beta) = setup_base();
+        write_private_atomic(&layout.device_key_backup_path(), &OLD_SEED).unwrap();
+        write_private_atomic(&layout.device_key_rotation_state_path(), b"registered\n").unwrap();
+        write_private_atomic(&layout.device_key_path(), &NEW_SEED).unwrap();
+        write_private_atomic(&layout.legacy_desk_key_path(), &NEW_SEED).unwrap();
+
+        let before_registered = snapshot_tree(dir.path());
+        let loaded = layout.load_machine_key().unwrap().unwrap();
+        assert_eq!(loaded.seed(), &NEW_SEED);
+        assert_ne!(loaded.seed(), &OLD_SEED);
+        assert_eq!(snapshot_tree(dir.path()), before_registered);
+
+        // Simulate partial team-state clearing before crash.
+        std::fs::remove_file(layout.leaf_path(&acme)).unwrap();
+        let before_mid_clear = snapshot_tree(dir.path());
+        let loaded_mid = layout.load_machine_key().unwrap().unwrap();
+        assert_eq!(loaded_mid.seed(), &NEW_SEED);
+        assert_ne!(loaded_mid.seed(), &OLD_SEED);
+        assert_eq!(snapshot_tree(dir.path()), before_mid_clear);
+    }
+
+    #[test]
+    fn registered_after_backup_removal_reads_new_key_without_mutating() {
+        let (dir, layout, acme, beta) = setup_base();
+        write_private_atomic(&layout.device_key_rotation_state_path(), b"registered\n").unwrap();
+        write_private_atomic(&layout.device_key_path(), &NEW_SEED).unwrap();
+        write_private_atomic(&layout.legacy_desk_key_path(), &NEW_SEED).unwrap();
+        for t in [&acme, &beta] {
+            std::fs::remove_file(layout.leaf_path(t)).unwrap();
+            std::fs::remove_file(layout.bundle_path(t)).unwrap();
+            std::fs::remove_file(layout.high_water_path(t)).unwrap();
+        }
+
+        let before = snapshot_tree(dir.path());
+        let loaded = layout.load_machine_key().unwrap().unwrap();
+        let after = snapshot_tree(dir.path());
+
+        assert_eq!(loaded.seed(), &NEW_SEED);
+        assert_ne!(loaded.seed(), &OLD_SEED);
+        assert_eq!(after, before, "lockless reader must not modify any file");
+    }
+
+    #[test]
+    fn load_or_create_machine_key_refuses_creation_when_pending_rotation_has_no_keys() {
+        let dir = tempfile::tempdir().unwrap();
+        let layout = IdentityLayout::at(dir.path());
+        create_secret_dir(&layout.identity_dir()).unwrap();
+        write_private_atomic(&layout.device_key_rotation_state_path(), b"replaced\n").unwrap();
+
+        let before = snapshot_tree(dir.path());
+        assert!(layout.load_machine_key().unwrap().is_none());
+        let err = layout
+            .load_or_create_machine_key()
+            .expect_err("must not create a fresh key during pending rotation");
+        assert!(
+            err.to_string()
+                .contains("creating machine key during pending rotation"),
+            "unexpected error: {err}"
+        );
+        let after = snapshot_tree(dir.path());
+        assert_eq!(
+            after, before,
+            "refused creation during pending rotation must not mutate disk"
+        );
+    }
+
+    #[cfg(unix)]
+    fn r3_mkfifo(path: &std::path::Path) {
+        let status = std::process::Command::new("mkfifo")
+            .arg(path)
+            .status()
+            .expect("run mkfifo");
+        assert!(status.success(), "mkfifo failed");
+    }
+
+    #[cfg(unix)]
+    fn r3_within<T: Send + 'static>(
+        limit: std::time::Duration,
+        f: impl FnOnce() -> T + Send + 'static,
+    ) -> T {
+        let (tx, rx) = std::sync::mpsc::channel();
+        std::thread::spawn(move || {
+            let _ = tx.send(f());
+        });
+        rx.recv_timeout(limit)
+            .expect("call did not return within the bound: it blocked on the file")
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn r3_read_key_file_refuses_a_fifo_without_blocking() {
+        let dir = tempfile::tempdir().unwrap();
+        let key = dir.path().join("k.key");
+        r3_mkfifo(&key);
+        let res = r3_within(std::time::Duration::from_secs(5), move || {
+            read_key_file(&key).map(|_| ()).map_err(|e| e.to_string())
+        });
+        let err = res.expect_err("a FIFO key must be refused");
+        assert!(err.contains("regular file"), "unexpected error: {err}");
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn r3_read_only_rotation_refuses_a_fifo_journal_without_blocking() {
+        let dir = tempfile::tempdir().unwrap();
+        let layout = IdentityLayout::at(dir.path());
+        std::fs::create_dir_all(layout.identity_dir()).unwrap();
+        std::fs::write(layout.device_key_path(), [0x44u8; 32]).unwrap();
+        r3_mkfifo(&layout.identity_dir().join("device.key.rotation"));
+        let res = r3_within(std::time::Duration::from_secs(5), move || {
+            layout
+                .load_machine_key()
+                .map(|_| ())
+                .map_err(|e| e.to_string())
+        });
+        let err = res.expect_err("a FIFO journal must be refused");
+        assert!(err.contains("regular file"), "unexpected error: {err}");
+    }
+
+    #[test]
+    fn r4_oversized_key_file_is_machine_key_malformed() {
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("device.key");
+        std::fs::write(&path, vec![7u8; MAX_KEY_FILE_BYTES + 1]).unwrap();
+        match read_key_file(&path) {
+            Err(PairingError::MachineKeyMalformed { len, .. }) => {
+                assert_eq!(len, MAX_KEY_FILE_BYTES + 1);
+            }
+            other => panic!("oversized key must be MachineKeyMalformed, got {other:?}"),
+        }
+        std::fs::write(&path, vec![7u8; 33]).unwrap();
+        assert!(matches!(
+            read_key_file(&path),
+            Err(PairingError::MachineKeyMalformed { len: 33, .. })
+        ));
+    }
+
+    #[test]
+    fn r7_oversized_key_error_reports_actual_file_size() {
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("device.key");
+        std::fs::write(&path, vec![7u8; 10000]).unwrap();
+        match read_key_file(&path) {
+            Err(PairingError::MachineKeyMalformed { len, .. }) => assert_eq!(len, 10000),
+            other => panic!("oversized key must be MachineKeyMalformed, got {other:?}"),
+        }
+    }
+
+    type BeforeBoundedReadHook = Box<dyn FnOnce(&Path)>;
+
+    thread_local! {
+        static BEFORE_BOUNDED_READ: std::cell::RefCell<Option<BeforeBoundedReadHook>> =
+            const { std::cell::RefCell::new(None) };
+    }
+
+    pub(super) fn run_before_bounded_read_hook(path: &Path) {
+        let hook = BEFORE_BOUNDED_READ.with(|h| h.borrow_mut().take());
+        if let Some(hook) = hook {
+            hook(path);
+        }
+    }
+
+    #[test]
+    fn r9_oversized_key_error_counts_growth_between_open_and_read() {
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("device.key");
+        std::fs::write(&path, vec![7u8; 32]).unwrap();
+        let grow = path.clone();
+        BEFORE_BOUNDED_READ.with(|h| {
+            *h.borrow_mut() = Some(Box::new(move |_| {
+                use std::io::Write as _;
+                let mut f = std::fs::OpenOptions::new()
+                    .append(true)
+                    .open(&grow)
+                    .unwrap();
+                f.write_all(&vec![7u8; 9968]).unwrap();
+            }));
+        });
+        match read_key_file(&path) {
+            Err(PairingError::MachineKeyMalformed { len, .. }) => assert_eq!(len, 10000),
+            other => panic!("oversized key must be MachineKeyMalformed, got {other:?}"),
+        }
+    }
+
+    #[test]
+    fn r10_oversized_key_length_count_stops_at_cap() {
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("device.key");
+        let size = MAX_KEY_FILE_BYTES * 16 + 5000;
+        std::fs::write(&path, vec![7u8; size]).unwrap();
+        match read_key_file(&path) {
+            Err(PairingError::MachineKeyMalformed { len, .. }) => {
+                assert_eq!(len, MAX_KEY_FILE_BYTES * 16)
+            }
+            other => panic!("oversized key must be MachineKeyMalformed, got {other:?}"),
+        }
+    }
 }

@@ -14,9 +14,12 @@ DYLIB = ".dylib" if sys.platform == "darwin" else ".so"
 
 
 FIXTURE = os.environ.get("CERULION_PY_FIXTURE")
-_DEFAULT_PYNODE_DIR = os.path.join(os.path.dirname(__file__), "..", "target", "pynodes")
+_DEFAULT_PYNODE_DIR = os.path.join(os.path.dirname(__file__), "..", "target")
+_LEGACY_PYNODE_DIR = os.path.join(_DEFAULT_PYNODE_DIR, "pynodes")
 PYNODE_DIR = os.environ.get("CERULION_PYNODE_DIR") or (
-    _DEFAULT_PYNODE_DIR if os.path.isdir(_DEFAULT_PYNODE_DIR) else None
+    _DEFAULT_PYNODE_DIR
+    if os.path.isfile(os.path.join(_DEFAULT_PYNODE_DIR, "release", "libcerulion_pynode_counter" + DYLIB))
+    else (_LEGACY_PYNODE_DIR if os.path.isdir(_LEGACY_PYNODE_DIR) else None)
 )
 
 
@@ -1684,7 +1687,8 @@ nodes:
                 ready += chunk
             else:
                 assert os.write(write_fd, ring) == len(ring)
-            out, err = child.communicate(timeout=30)
+            # Longer than the fixture's 30 s step, so its own error names a missed wake.
+            out, err = child.communicate(timeout=60)
         finally:
             if child.poll() is None:
                 child.kill()

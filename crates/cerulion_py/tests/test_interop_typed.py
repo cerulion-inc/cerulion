@@ -1,15 +1,13 @@
 import re
-
-import numpy as np
-import pytest
+import subprocess
 
 import cerulion
+import numpy as np
+import pytest
 from cerulion.msgs.geometry_msgs import PoseArray
 from cerulion.msgs.sensor_msgs import Image, JointState
 from cerulion.msgs.tf2_msgs import TFMessage
-
 from conftest import finish_proc, spawn_fixture, unique_topic, wait_ready
-
 
 VECTOR3_MSG = "float64 x\nfloat64 y\nfloat64 z\n"
 TIME_MSG = "int32 sec\nuint32 nanosec\n"
@@ -59,64 +57,93 @@ def output_frame_hex(output):
     return match.group(1)
 
 
-def test_rust_vector3_decodes_as_typed_message(session, fixture_bin):
-    schemas = ros_schemas()
-    topic = unique_topic("interop-rust-vector3")
-    proc = spawn_fixture(
+def start_typed_publisher(fixture_bin, topic, schema):
+    """Start `publish-typed` held on stdin: it publishes its one frame on the
+    request line, after the subscriber exists, and lives until stdin closes
+    (`finish_proc` closes it), so a stopped test machine cannot make it
+    publish early or exit before the subscriber maps its segment."""
+    return spawn_fixture(
         fixture_bin,
         [
             "publish-typed",
             "--topic",
             topic,
             "--schema",
-            "geometry_msgs/Vector3",
+            schema,
             "--count",
             "1",
+            "--hold-stdin",
+            "yes",
         ],
+        stdin=subprocess.PIPE,
     )
-    wait_ready(proc)
-    sub = session.subscriber(topic, schema="geometry_msgs/Vector3", schemas=schemas)
-    frame = sub.receive(5000)
-    assert frame is not None
-    message = frame.view()
-    assert (message.x, message.y, message.z) == (1.5, -2.25, 1e-3)
-    finish_proc(proc)
+
+
+def request_publish(proc):
+    proc.stdin.write("publish\n")
+    proc.stdin.flush()
+
+
+def _abort_proc(proc):
+    if proc.stdin is not None:
+        proc.stdin.close()
+    if proc.poll() is None:
+        proc.kill()
+    proc.wait()
+
+
+def test_rust_vector3_decodes_as_typed_message(session, fixture_bin):
+    schemas = ros_schemas()
+    topic = unique_topic("interop-rust-vector3")
+    proc = start_typed_publisher(fixture_bin, topic, "geometry_msgs/Vector3")
+    frame = None
+    try:
+        wait_ready(proc)
+        sub = session.subscriber(topic, schema="geometry_msgs/Vector3", schemas=schemas)
+        request_publish(proc)
+        frame = sub.receive(30000)
+        assert frame is not None
+        message = frame.view()
+        assert (message.x, message.y, message.z) == (1.5, -2.25, 1e-3)
+    except BaseException:
+        if frame is not None:
+            frame.release()
+        _abort_proc(proc)
+        raise
     frame.release()
+    finish_proc(proc)
 
 
 def test_rust_laserscan_decodes_as_typed_message(session, fixture_bin):
     schemas = ros_schemas()
     topic = unique_topic("interop-rust-laserscan")
-    proc = spawn_fixture(
-        fixture_bin,
-        [
-            "publish-typed",
-            "--topic",
-            topic,
-            "--schema",
-            "sensor_msgs/LaserScan",
-            "--count",
-            "1",
-        ],
-    )
-    wait_ready(proc)
-    sub = session.subscriber(topic, schema="sensor_msgs/LaserScan", schemas=schemas)
-    frame = sub.receive(5000)
-    assert frame is not None
-    message = frame.view()
-    assert message.angle_min == pytest.approx(-1.5)
-    assert message.angle_max == pytest.approx(1.5)
-    assert message.angle_increment == pytest.approx(0.25)
-    assert message.time_increment == pytest.approx(0.001)
-    assert message.scan_time == pytest.approx(0.1)
-    assert message.range_min == pytest.approx(0.2)
-    assert message.range_max == pytest.approx(30.0)
-    np.testing.assert_allclose(message.ranges, [1.5, 2.25, 3.0, 0.5])
-    np.testing.assert_allclose(message.intensities, [10.0, 20.0, 30.0, 40.0])
-    assert message.header.stamp.sec == 7
-    assert message.header.frame_id == "laser"
-    finish_proc(proc)
+    proc = start_typed_publisher(fixture_bin, topic, "sensor_msgs/LaserScan")
+    frame = None
+    try:
+        wait_ready(proc)
+        sub = session.subscriber(topic, schema="sensor_msgs/LaserScan", schemas=schemas)
+        request_publish(proc)
+        frame = sub.receive(30000)
+        assert frame is not None
+        message = frame.view()
+        assert message.angle_min == pytest.approx(-1.5)
+        assert message.angle_max == pytest.approx(1.5)
+        assert message.angle_increment == pytest.approx(0.25)
+        assert message.time_increment == pytest.approx(0.001)
+        assert message.scan_time == pytest.approx(0.1)
+        assert message.range_min == pytest.approx(0.2)
+        assert message.range_max == pytest.approx(30.0)
+        np.testing.assert_allclose(message.ranges, [1.5, 2.25, 3.0, 0.5])
+        np.testing.assert_allclose(message.intensities, [10.0, 20.0, 30.0, 40.0])
+        assert message.header.stamp.sec == 7
+        assert message.header.frame_id == "laser"
+    except BaseException:
+        if frame is not None:
+            frame.release()
+        _abort_proc(proc)
+        raise
     frame.release()
+    finish_proc(proc)
 
 
 def _python_to_rust(schema, payload, session, fixture_bin, schemas, name, expected_values):

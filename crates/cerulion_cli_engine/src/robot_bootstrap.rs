@@ -20,7 +20,7 @@ use crate::error::{CliError, CliResult};
 use crate::{account_cmd, account_identity, auth, login_cmd, owner_certificate, robot_cmd};
 
 const BUNDLE_FILE: &str = "robot-registration.json";
-const MAX_BUNDLE_BYTES: usize = 256 * 1024;
+const MAX_BUNDLE_BYTES: usize = login_cmd::MAX_ROBOT_REGISTRATION_BYTES;
 
 /// Public identity facts and the private handoff location; never contains a key seed.
 #[derive(Serialize, Deserialize, PartialEq, Eq, Debug)]
@@ -67,18 +67,44 @@ fn refused(message: &str) -> CliError {
 }
 
 fn login_snapshot() -> CliResult<LoginSnapshot> {
+    let layout = auth::identity_layout().ok_or_else(|| refused("no login key path"))?;
     let auth_path = auth::auth_json_path().ok_or_else(|| refused("no account directory"))?;
-    auth::with_store_lock(&auth_path, || {
+    login_snapshot_at(&layout, &auth_path)
+}
+
+fn login_snapshot_at(
+    layout: &cerulion_pairing::identity::IdentityLayout,
+    auth_path: &Path,
+) -> CliResult<LoginSnapshot> {
+    auth::with_store_lock(auth_path, || {
         Ok((|| {
-            let loaded = auth::load_from(&auth_path);
+            let loaded = auth::load_from(auth_path);
             let state = loaded
                 .state()
                 .filter(|s| s.logged_in_ever)
                 .ok_or_else(|| refused("run `cerulion login` before serving a robot"))?
                 .clone();
-            let key_file =
-                auth::machine_key_read_path().ok_or_else(|| refused("no login key path"))?;
-            let key = public_key_at(&key_file)?;
+            let key_file = layout.machine_key_read_path();
+            let key = if auth::has_pending_key_rotation(layout) {
+                auth::ensure_machine_key_not_rollbackable(layout).map_err(|_| {
+                    refused(
+                        "a machine key rotation is still in progress; run `cerulion login` first",
+                    )
+                })?;
+                let seed = auth::read_pending_rotation_machine_key_seed(layout)
+                    .map_err(|_| refused("the login key could not be read"))?;
+                let resolved = ed25519_dalek::SigningKey::from_bytes(&seed)
+                    .verifying_key()
+                    .to_bytes();
+                if public_key_at(&key_file).ok() != Some(resolved) {
+                    return Err(refused(
+                        "a machine key rotation is incomplete; run `cerulion login` first",
+                    ));
+                }
+                resolved
+            } else {
+                public_key_at(&key_file)?
+            };
             Ok(LoginSnapshot {
                 state,
                 key_file,
@@ -1266,5 +1292,70 @@ mod tests {
         assert!(trusted_root(&root.join("../escaped")).is_err());
         symlink(&root, root.join("directory-link")).unwrap();
         assert!(trusted_root(&root.join("directory-link/child")).is_err());
+    }
+
+    #[test]
+    fn login_snapshot_reconciles_mid_prepared_rotation_keeping_real_key_path() {
+        let temp = tempfile::tempdir().unwrap();
+        let layout = cerulion_pairing::identity::IdentityLayout::at(temp.path());
+        let auth_path = temp.path().join("auth.json");
+        auth::write_to(
+            &auth_path,
+            &auth::AuthState {
+                account_id: "00112233-4455-4677-8899-aabbccddeeff".into(),
+                session_token: "unit-session".into(),
+                refresh_token: "unit-refresh".into(),
+                expires_at_ns: 100,
+                logged_in_ever: true,
+                role: None,
+            },
+        )
+        .unwrap();
+
+        let old_seed = [0x31u8; 32];
+        let new_seed = [0x99u8; 32];
+        fs::create_dir_all(layout.identity_dir()).unwrap();
+        fs::write(layout.legacy_desk_key_path(), old_seed).unwrap();
+        fs::write(layout.identity_dir().join("device.key.bak"), old_seed).unwrap();
+        fs::write(
+            layout.identity_dir().join("device.key.rotation"),
+            b"prepared\n",
+        )
+        .unwrap();
+        fs::write(layout.device_key_path(), new_seed).unwrap();
+        // Production key files are private (mode 0600); match that here.
+        #[cfg(unix)]
+        {
+            use std::os::unix::fs::PermissionsExt as _;
+            for path in [
+                layout.legacy_desk_key_path(),
+                layout.device_key_path(),
+                layout.identity_dir().join("device.key.bak"),
+            ] {
+                fs::set_permissions(&path, fs::Permissions::from_mode(0o600)).unwrap();
+            }
+        }
+
+        let err = login_snapshot_at(&layout, &auth_path)
+            .err()
+            .expect("split prepared rotation must be refused rather than handing off a mismatched device.key");
+        assert!(
+            err.to_string().contains("incomplete") && err.to_string().contains("cerulion login"),
+            "unexpected error: {err}"
+        );
+        assert_eq!(fs::read(layout.device_key_path()).unwrap(), new_seed);
+        assert!(layout.identity_dir().join("device.key.bak").exists());
+        assert!(layout.identity_dir().join("device.key.rotation").exists());
+
+        // When device.key still matches .bak (unsplit prepared), snapshot succeeds with the real key path.
+        fs::write(layout.device_key_path(), old_seed).unwrap();
+        let snap = login_snapshot_at(&layout, &auth_path).unwrap();
+        let expected_old = cerulion_pairing::identity::MachineKey::from_seed(old_seed).public_key();
+        assert_eq!(snap.key, expected_old);
+        assert_eq!(
+            snap.key_file,
+            layout.device_key_path(),
+            "robot-registration.json device_key_file must point at the real key path, never .bak"
+        );
     }
 }

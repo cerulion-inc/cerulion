@@ -57,12 +57,14 @@
 //!   not seen recently connects. `CERULION_REMOTED_EPOCH_RECHECK_S` sets how long
 //!   a key counts as recently seen, as on the daemon.
 
+use std::collections::BTreeSet;
 use std::net::SocketAddr;
 use std::path::{Path, PathBuf};
+use std::sync::atomic::AtomicBool;
 use std::sync::{Arc, Mutex};
 
 use cerud::lease::ControlLease;
-use cerulion_core::TransportManager;
+use cerulion_core::{LanAccess, TransportManager};
 use cerulion_link::{build_endpoint, Endpoint, EndpointConfig, EndpointId, RelayConfig};
 use cerulion_pairing::verify::TrustStore;
 
@@ -121,6 +123,139 @@ impl KeyProvider for KeyFiles {
     }
 }
 
+/// Callback invoked when the embedded teleop profile's OpsHost engages (`true`)
+/// or clears (`false`) the e-stop latch.
+pub type EmbeddedEstopHook = Arc<dyn Fn(bool) + Send + Sync>;
+
+/// Serializes embedded e-stop hook deliveries against the live [`EstopLease`]
+/// state so a delayed `clear-estop` thread can never overwrite a newer
+/// `engage-estop` transition with `false`.
+pub(crate) struct EmbeddedEstopNotifier {
+    lease: EstopLease,
+    hook: EmbeddedEstopHook,
+    delivery_lock: Mutex<()>,
+}
+
+impl EmbeddedEstopNotifier {
+    pub(crate) fn new(lease: EstopLease, hook: EmbeddedEstopHook) -> Self {
+        Self {
+            lease,
+            hook,
+            delivery_lock: Mutex::new(()),
+        }
+    }
+
+    /// Synchronize the host hook to the current live e-stop latch state.
+    pub(crate) fn sync(&self) {
+        let _guard = self.delivery_lock.lock().unwrap_or_else(|e| e.into_inner());
+        let engaged = self.lease.holds();
+        (self.hook)(engaged);
+    }
+}
+
+/// Explicit opt-in embedded teleop + e-stop OpsHost profile for a library-hosted
+/// [`RemotePlane`].
+///
+/// Allowlists ONLY `engage-estop`, `clear-estop`, and `topic-publish`
+/// restricted to `allowed_publish_topics`. Refuses `restart`, `service-call`,
+/// control-lease verbs, and read act verbs, and explicitly forbids
+/// `lan_access: open`.
+#[derive(Clone)]
+pub struct EmbeddedTeleopProfile {
+    allowed_publish_topics: BTreeSet<String>,
+    estop_hook: Option<EmbeddedEstopHook>,
+    shutdown: Option<Arc<AtomicBool>>,
+}
+
+impl std::fmt::Debug for EmbeddedTeleopProfile {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.debug_struct("EmbeddedTeleopProfile")
+            .field("allowed_publish_topics", &self.allowed_publish_topics)
+            .field("has_estop_hook", &self.estop_hook.is_some())
+            .field("has_shutdown_flag", &self.shutdown.is_some())
+            .finish()
+    }
+}
+
+impl EmbeddedTeleopProfile {
+    /// Construct an embedded teleop profile allowlisting `allowed_publish_topics`.
+    ///
+    /// Rejects an empty list, non-canonical topics, or topics under `/__cerulion`.
+    pub fn new(
+        allowed_publish_topics: impl IntoIterator<Item = impl Into<String>>,
+    ) -> Result<Self, RemotedError> {
+        let mut set = BTreeSet::new();
+        for raw in allowed_publish_topics {
+            let topic = raw.into();
+            if !topic.starts_with('/')
+                || cerulion_core::graph::malformed_absolute_name(&topic).is_some()
+            {
+                return Err(RemotedError::Config(format!(
+                    "embedded teleop allowlist topic '{topic}' must be canonical and start with '/'"
+                )));
+            }
+            if topic == "/__cerulion" || topic.starts_with("/__cerulion/") {
+                return Err(RemotedError::Config(format!(
+                    "embedded teleop allowlist topic '{topic}' is under the reserved /__cerulion prefix"
+                )));
+            }
+            set.insert(topic);
+        }
+        if set.is_empty() {
+            return Err(RemotedError::Config(
+                "embedded teleop profile requires at least one allowlisted publish topic".into(),
+            ));
+        }
+        Ok(Self {
+            allowed_publish_topics: set,
+            estop_hook: None,
+            shutdown: None,
+        })
+    }
+
+    /// Attach a callback notified immediately on `engage-estop` (`true`) and
+    /// `clear-estop` (`false`), as well as on startup if a persisted latch is
+    /// already engaged.
+    pub fn with_estop_hook(mut self, hook: EmbeddedEstopHook) -> Self {
+        self.estop_hook = Some(hook);
+        self
+    }
+
+    /// Attach a host shutdown flag; when set to `true`, any in-flight embedded
+    /// `topic-publish` waits and repeated sends abort immediately.
+    pub fn with_shutdown_flag(mut self, shutdown: Arc<AtomicBool>) -> Self {
+        self.shutdown = Some(shutdown);
+        self
+    }
+
+    /// The canonical topics permitted for `topic-publish`.
+    pub fn allowed_publish_topics(&self) -> &BTreeSet<String> {
+        &self.allowed_publish_topics
+    }
+
+    /// The configured e-stop callback, if any.
+    pub fn estop_hook(&self) -> Option<EmbeddedEstopHook> {
+        self.estop_hook.clone()
+    }
+
+    /// The configured host shutdown flag, if any.
+    pub fn shutdown_flag(&self) -> Option<Arc<AtomicBool>> {
+        self.shutdown.clone()
+    }
+
+    /// Reject `lan_access: open`: the embedded teleop profile requires
+    /// authenticated paired transport only.
+    pub fn validate_lan_access(lan_access: LanAccess) -> Result<(), RemotedError> {
+        match lan_access {
+            LanAccess::Paired => Ok(()),
+            LanAccess::Open => Err(RemotedError::Config(
+                "embedded teleop profile forbids lan_access: open; use authenticated paired transport only"
+                    .into(),
+            )),
+        }
+    }
+}
+
 /// Which ops verb set a plane serves, with what each set needs.
 pub(crate) enum OpsHost {
     /// The `cerulion-remoted` daemon: every verb. `engage-estop` engages
@@ -132,10 +267,22 @@ pub(crate) enum OpsHost {
     Daemon {
         lease: EstopLease,
         rcpd: Option<Arc<RcpdEstop>>,
+        shutdown: Option<Arc<AtomicBool>>,
     },
     /// A library host: `restart`, `engage-estop` and the act verbs are refused
     /// by name, so it has no lease to engage and no rcpd to send to.
     Embedded,
+    /// Opt-in embedded teleop + e-stop host: allowlists ONLY `engage-estop`,
+    /// `clear-estop`, and `topic-publish` restricted to `allowed_publish_topics`.
+    /// Continues to refuse `restart`, `service-call`, control-lease verbs, and
+    /// read act verbs.
+    EmbeddedTeleop {
+        lease: EstopLease,
+        allowed_publish_topics: BTreeSet<String>,
+        transport: Option<Arc<TransportManager>>,
+        estop_notifier: Option<Arc<EmbeddedEstopNotifier>>,
+        shutdown: Option<Arc<AtomicBool>>,
+    },
 }
 
 impl OpsHost {
@@ -147,6 +294,7 @@ impl OpsHost {
         OpsHost::Daemon {
             lease: EstopLease::new(Arc::new(Mutex::new(ControlLease::with_default_window()))),
             rcpd: None,
+            shutdown: None,
         }
     }
 
@@ -160,14 +308,32 @@ impl OpsHost {
                 clock,
             ),
             rcpd: None,
+            shutdown: None,
         }
     }
 
-    /// A clone of the daemon's e-stop lease, sharing its latch and its engage
-    /// count; `None` on a library host, which has none.
+    /// Attach a host shutdown flag to a daemon ops host so in-flight repeating
+    /// `topic-publish` loops abort and new `topic-publish`/`service-call`
+    /// requests are refused immediately once stop is requested.
+    pub(crate) fn with_shutdown_flag(self, flag: Arc<AtomicBool>) -> Self {
+        match self {
+            OpsHost::Daemon { lease, rcpd, .. } => OpsHost::Daemon {
+                lease,
+                rcpd,
+                shutdown: Some(flag),
+            },
+            other => other,
+        }
+    }
+
+    /// A clone of the daemon's or embedded teleop host's e-stop lease, sharing
+    /// its latch and its engage count; `None` on a default library host, which
+    /// has none.
     pub(crate) fn estop_lease(&self) -> Option<EstopLease> {
         match self {
-            OpsHost::Daemon { lease, .. } => Some(lease.clone()),
+            OpsHost::Daemon { lease, .. } | OpsHost::EmbeddedTeleop { lease, .. } => {
+                Some(lease.clone())
+            }
             OpsHost::Embedded => None,
         }
     }
@@ -182,7 +348,12 @@ impl OpsHost {
     /// When the daemon is given a `link` outside a tokio runtime.
     pub(crate) fn with_rcpd_estop(self, link: Option<&RcpLink>, shared: &SharedTrust) -> Self {
         match (self, link) {
-            (OpsHost::Daemon { lease, .. }, Some(link)) => {
+            (
+                OpsHost::Daemon {
+                    lease, shutdown, ..
+                },
+                Some(link),
+            ) => {
                 let epoch = lease.epoch();
                 OpsHost::Daemon {
                     lease,
@@ -192,6 +363,7 @@ impl OpsHost {
                         tokio::runtime::Handle::current(),
                         epoch,
                     ))),
+                    shutdown,
                 }
             }
             (host, _) => host,
@@ -204,7 +376,7 @@ impl OpsHost {
     pub(crate) fn rcpd_estop(&self) -> Option<Arc<RcpdEstop>> {
         match self {
             OpsHost::Daemon { rcpd, .. } => rcpd.clone(),
-            OpsHost::Embedded => None,
+            OpsHost::Embedded | OpsHost::EmbeddedTeleop { .. } => None,
         }
     }
 }
@@ -217,6 +389,7 @@ enum HostKind {
         rcp: RcpLink,
     },
     Embedded,
+    EmbeddedTeleop(EmbeddedTeleopProfile),
 }
 
 /// The state files a plane reads and writes.
@@ -339,6 +512,19 @@ impl RemotePlane {
         self
     }
 
+    /// Opt this library-hosted plane into the allowlisted embedded teleop +
+    /// e-stop profile (`engage-estop`, `clear-estop`, and `topic-publish`
+    /// restricted to `profile.allowed_publish_topics()`).
+    ///
+    /// Default [`RemotePlane::new`] / [`RemotePlane::in_process`] callers that
+    /// do not invoke this method keep the read-only embedded verb set unchanged.
+    pub fn with_embedded_teleop_profile(mut self, profile: EmbeddedTeleopProfile) -> Self {
+        if !matches!(self.host, HostKind::Daemon { .. }) {
+            self.host = HostKind::EmbeddedTeleop(profile);
+        }
+        self
+    }
+
     /// Load the trust state through `keys` and bind the endpoint.
     ///
     /// The device key is read first, then the MAC key (required when a trust
@@ -404,6 +590,8 @@ impl RemotePlane {
             device_index,
             mac_key,
             device_key,
+            #[cfg(any(test, feature = "test-seam"))]
+            before_outbound_drop_for_test: None,
         })
     }
 }
@@ -418,9 +606,26 @@ pub struct BoundPlane {
     device_index: DeviceAccountIndex,
     mac_key: Vec<u8>,
     device_key: [u8; 32],
+    #[cfg(any(test, feature = "test-seam"))]
+    before_outbound_drop_for_test: Option<(
+        tokio::sync::oneshot::Sender<()>,
+        tokio::sync::oneshot::Receiver<()>,
+    )>,
 }
 
 impl BoundPlane {
+    /// Pause `serve()` right after `serve_core` returns, before `drop(outbound)`
+    /// and `endpoint.close()`, so tests can observe post-stop act-verb refusal
+    /// and working `engage-estop` on already-open connections before QUIC close.
+    #[cfg(any(test, feature = "test-seam"))]
+    pub fn with_before_outbound_drop_gate_for_test(
+        mut self,
+        entered: tokio::sync::oneshot::Sender<()>,
+        release: tokio::sync::oneshot::Receiver<()>,
+    ) -> Self {
+        self.before_outbound_drop_for_test = Some((entered, release));
+        self
+    }
     /// The endpoint id peers dial and authenticate: the device key's public half.
     pub fn endpoint_id(&self) -> EndpointId {
         self.endpoint.id()
@@ -434,8 +639,10 @@ impl BoundPlane {
 
     /// Serve the wire and ops planes (and the rcp plane, on the daemon) until
     /// `shutdown` resolves or the endpoint closes, then close the endpoint, on
-    /// an error too. Access checks read the wall clock. `shutdown` is dropped
-    /// as soon as the accept loop stops, before the shutdown stage runs.
+    /// an error too. The daemon first cancels its outbound demands still in
+    /// flight. The serve drives the close itself for at most 3 s. Access
+    /// checks read the wall clock. `shutdown` is dropped as soon as the accept
+    /// loop stops, before the shutdown stage runs.
     pub async fn serve(
         self,
         shutdown: impl std::future::Future<Output = ()>,
@@ -447,6 +654,8 @@ impl BoundPlane {
             device_index,
             mac_key,
             device_key,
+            #[cfg(any(test, feature = "test-seam"))]
+            before_outbound_drop_for_test,
         } = self;
         // Principle #8: serving and outbound mirrors use the same iceoryx2 node
         // and the same device endpoint.
@@ -490,6 +699,7 @@ impl BoundPlane {
         } else {
             None
         };
+        let transport_for_ops = plane.transport.clone();
         let base = match plane.transport {
             Some(manager) => WirePlane::with_manager(plane.robot, manager),
             None => WirePlane::lazy(plane.robot),
@@ -498,22 +708,76 @@ impl BoundPlane {
             LocalSchemaSource::Socket(socket) => base.with_local_schema_provider(socket),
             LocalSchemaSource::InProcess(source) => base.with_in_process_schema_provider(source),
         };
-        let (ops_host, server_name, rcp) = match plane.host {
-            HostKind::Daemon { rcp } => (
-                OpsHost::daemon_with_latch(
+        let (ops_host, server_name, rcp, daemon_shutdown) = match plane.host {
+            HostKind::Daemon { rcp } => {
+                let ops_host = OpsHost::daemon_with_latch(
                     plane.files.estop_latch_file.clone(),
                     RemotedClock::wall(),
-                ),
-                DAEMON_SERVER_NAME,
-                Some(rcp),
-            ),
+                );
+                let shutdown_gate = ops_host
+                    .estop_lease()
+                    .map(crate::act_verbs::DaemonShutdownGate::new)
+                    .expect("OpsHost::Daemon always carries an EstopLease");
+                let ops_host = ops_host.with_shutdown_flag(shutdown_gate.flag());
+                (ops_host, DAEMON_SERVER_NAME, Some(rcp), Some(shutdown_gate))
+            }
             HostKind::Embedded => {
                 tracing::info!(
                     "cerulion_remoted: serving as a library host; restart, engage-estop, \
                      clear-estop and the act verbs are refused and no rcp plane is served \
                      (daemon only)"
                 );
-                (OpsHost::Embedded, EMBEDDED_SERVER_NAME, None)
+                (OpsHost::Embedded, EMBEDDED_SERVER_NAME, None, None)
+            }
+            HostKind::EmbeddedTeleop(profile) => {
+                let lease = EstopLease::open(
+                    Arc::new(Mutex::new(ControlLease::with_default_window())),
+                    plane.files.estop_latch_file.clone(),
+                    RemotedClock::wall(),
+                );
+                let estop_notifier = profile
+                    .estop_hook()
+                    .map(|hook| Arc::new(EmbeddedEstopNotifier::new(lease.clone(), hook)));
+                if lease.holds() {
+                    if let Some(ref notifier) = estop_notifier {
+                        notifier.sync();
+                    }
+                }
+                tracing::info!(
+                    allowed_topics = profile.allowed_publish_topics().len(),
+                    "cerulion_remoted: serving as an embedded teleop library host; \
+                     engage-estop, clear-estop and allowlisted topic-publish are enabled; \
+                     restart and service-call remain refused"
+                );
+                (
+                    OpsHost::EmbeddedTeleop {
+                        lease,
+                        allowed_publish_topics: profile.allowed_publish_topics().clone(),
+                        transport: transport_for_ops,
+                        estop_notifier,
+                        shutdown: profile.shutdown_flag(),
+                    },
+                    EMBEDDED_SERVER_NAME,
+                    None,
+                    None,
+                )
+            }
+        };
+        struct SetShutdownOnDrop(Option<crate::act_verbs::DaemonShutdownGate>);
+        impl Drop for SetShutdownOnDrop {
+            fn drop(&mut self) {
+                if let Some(gate) = &self.0 {
+                    gate.try_signal_nonblocking();
+                }
+            }
+        }
+        let _outer_shutdown_guard = SetShutdownOnDrop(daemon_shutdown.clone());
+        let shutdown_signal = daemon_shutdown.clone();
+        let shutdown = async move {
+            let _guard = SetShutdownOnDrop(shutdown_signal.clone());
+            shutdown.await;
+            if let Some(gate) = shutdown_signal {
+                let _ = signal_daemon_shutdown(gate).await;
             }
         };
         let result = crate::daemon::serve_core(
@@ -531,13 +795,89 @@ impl BoundPlane {
             shutdown,
         )
         .await;
+        if let Some(gate) = daemon_shutdown {
+            let _ = signal_daemon_shutdown(gate).await;
+        }
+        #[cfg(any(test, feature = "test-seam"))]
+        if let Some((entered, release)) = before_outbound_drop_for_test {
+            let _ = entered.send(());
+            let _ = release.await;
+        }
         // Local readers settle on this runtime; keep its drivers running while
         // the blocking control threads join, including current-thread hosts.
         tokio::task::spawn_blocking(move || drop(outbound))
             .await
             .map_err(|_| RemotedError::Config("outbound control shutdown failed".into()))?;
-        endpoint.close().await;
+        // The close's first poll, here on the serve task, sends CONNECTION_CLOSE
+        // on every connection; the rest waits for peers to acknowledge it. The
+        // serve keeps driving that one close until it finishes or the allowance
+        // ends, so the daemon, which drops its runtime as soon as the serve
+        // returns, never cuts it short sooner. Past the allowance (a peer that
+        // died without closing never acknowledges) the same close moves to a
+        // task of its own, so a host whose runtime outlives the serve still
+        // finishes it; a runtime dropped first ends it and says so.
+        let allowance = crate::shutdown::ENDPOINT_CLOSE_ALLOWANCE;
+        let finished = close_within(async move { endpoint.close().await }, allowance, || {
+            tracing::warn!(
+                "cerulion_remoted: endpoint close ended before it finished; its runtime stopped first"
+            );
+        })
+        .await;
+        if !finished {
+            tracing::warn!(
+                allowance_ms = allowance.as_millis() as u64,
+                "cerulion_remoted: endpoint close did not finish within its allowance; \
+                 returning while it continues on its own task until the runtime stops"
+            );
+        }
         result
+    }
+}
+
+/// Set the daemon shutdown flag synchronously and wait asynchronously for any
+/// single in-flight send holding the lease lock within one shared deadline,
+/// without touching Tokio's blocking pool.
+async fn signal_daemon_shutdown(gate: crate::act_verbs::DaemonShutdownGate) -> bool {
+    gate.signal_async().await
+}
+
+/// Drive `close` on the calling task for at most `allowance`; true when it
+/// finished in time. Past the allowance the same close, with the progress it
+/// made, moves to a task of its own and keeps running for as long as the
+/// runtime does; `unfinished` runs if the runtime drops that task first.
+async fn close_within(
+    close: impl std::future::Future<Output = ()> + Send + 'static,
+    allowance: std::time::Duration,
+    unfinished: impl FnOnce() + Send + 'static,
+) -> bool {
+    // hot-path-alloc-ok: one pinned close at shutdown, so the timeout below
+    // borrows it and can hand the same future on.
+    let mut close = Box::pin(close);
+    if tokio::time::timeout(allowance, &mut close).await.is_ok() {
+        return true;
+    }
+    let notice = UnlessFinished(Some(unfinished));
+    drop(tokio::spawn(async move {
+        close.await;
+        notice.finished();
+    }));
+    false
+}
+
+/// Runs its callback when dropped before the work it watches cleared it.
+struct UnlessFinished<F: FnOnce()>(Option<F>);
+
+impl<F: FnOnce()> UnlessFinished<F> {
+    fn finished(mut self) {
+        self.0 = None;
+    }
+}
+
+impl<F: FnOnce()> Drop for UnlessFinished<F> {
+    fn drop(&mut self) {
+        if let Some(unfinished) = self.0.take() {
+            unfinished();
+        }
     }
 }
 
@@ -600,5 +940,367 @@ mod tests {
             lease.lock().unwrap().estop(),
             cerud::lease::EstopState::Clear
         ));
+    }
+
+    /// A close that ends within its allowance finishes on the calling task and
+    /// never runs its notice, whether it is ready at once or after it waited.
+    #[tokio::test]
+    async fn a_close_that_ends_in_time_finishes_on_the_calling_task() {
+        const ALLOWANCE: Duration = Duration::from_secs(10);
+        let (noticed_tx, noticed) = std::sync::mpsc::channel::<&str>();
+        let notice = |what: &'static str| {
+            let noticed = noticed_tx.clone();
+            move || noticed.send(what).unwrap()
+        };
+        assert!(close_within(async {}, ALLOWANCE, notice("ready")).await);
+        let (release, released) = tokio::sync::oneshot::channel::<()>();
+        let waited = async move {
+            let _ = released.await;
+        };
+        let waiting = tokio::spawn(close_within(waited, ALLOWANCE, notice("waited")));
+        release.send(()).unwrap();
+        assert!(
+            waiting.await.unwrap(),
+            "the close finished within its allowance"
+        );
+        drop(noticed_tx);
+        assert!(
+            noticed.iter().next().is_none(),
+            "no notice for a finished close"
+        );
+    }
+
+    /// Past its allowance the close returns false at the allowance and the same
+    /// close, not a new one, runs on to its end on a task of its own.
+    #[tokio::test]
+    async fn a_close_past_its_allowance_moves_on_and_keeps_its_progress() {
+        const ALLOWANCE: Duration = Duration::from_millis(50);
+        const STEP: Duration = Duration::from_secs(10);
+        let (noticed_tx, noticed) = std::sync::mpsc::channel::<&str>();
+        let (started_tx, started) = std::sync::mpsc::channel();
+        let (release, released) = tokio::sync::oneshot::channel::<()>();
+        let (ended_tx, ended) = tokio::sync::oneshot::channel();
+        let close = async move {
+            // Runs once per close future: a restarted close would start twice.
+            started_tx.send(()).unwrap();
+            let _ = released.await;
+            let _ = ended_tx.send(());
+        };
+        let finished = tokio::time::timeout(
+            STEP,
+            close_within(close, ALLOWANCE, move || noticed_tx.send("late").unwrap()),
+        )
+        .await
+        .expect("the wait returns at its allowance");
+        assert!(!finished, "an unfinished close reports false");
+        release.send(()).unwrap();
+        tokio::time::timeout(STEP, ended)
+            .await
+            .expect("the close kept running past its allowance")
+            .expect("the close ran to its end");
+        assert_eq!(started.try_iter().count(), 1, "the same close ran on");
+        assert!(
+            noticed.recv_timeout(STEP).is_err(),
+            "a finished close runs no notice"
+        );
+    }
+
+    /// A close still running past its allowance keeps running while its
+    /// runtime does; dropping the runtime, as the daemon does as soon as the
+    /// serve returns, ends it and runs its notice.
+    #[test]
+    fn dropping_the_runtime_ends_a_handed_on_close_and_runs_its_notice() {
+        const ALLOWANCE: Duration = Duration::from_millis(50);
+        const STEP: Duration = Duration::from_secs(10);
+        let runtime = tokio::runtime::Builder::new_multi_thread()
+            .worker_threads(2)
+            .enable_all()
+            .build()
+            .unwrap();
+        let (noticed_tx, noticed) = std::sync::mpsc::channel::<&str>();
+        let (beat_tx, beats) = std::sync::mpsc::channel();
+        let stalled = async move {
+            loop {
+                if beat_tx.send(()).is_err() {
+                    break;
+                }
+                tokio::time::sleep(ALLOWANCE).await;
+            }
+        };
+        let notice = noticed_tx.clone();
+        assert!(!runtime.block_on(close_within(stalled, ALLOWANCE, move || {
+            notice.send("stalled").unwrap()
+        })));
+        let notice = noticed_tx.clone();
+        assert!(runtime.block_on(close_within(async {}, ALLOWANCE, move || {
+            notice.send("finished").unwrap()
+        })));
+        let beaten = beats.try_iter().count();
+        beats
+            .recv_timeout(STEP)
+            .expect("the stalled close keeps running after the wait returned");
+        assert!(
+            beaten >= 1,
+            "the stalled close ran on the calling task first"
+        );
+        assert!(noticed.try_recv().is_err(), "nothing ended yet");
+
+        drop(runtime);
+        drop(noticed_tx);
+        assert_eq!(
+            noticed.recv_timeout(STEP),
+            Ok("stalled"),
+            "dropping the runtime ends the stalled close and runs its notice"
+        );
+        assert!(
+            noticed.recv_timeout(STEP).is_err(),
+            "a finished close runs no notice"
+        );
+    }
+
+    #[test]
+    fn embedded_teleop_profile_validates_topics_and_forbids_open_lan_access() {
+        assert!(EmbeddedTeleopProfile::new(Vec::<String>::new()).is_err());
+        assert!(EmbeddedTeleopProfile::new(["relative/topic"]).is_err());
+        assert!(EmbeddedTeleopProfile::new(["/__cerulion/internal"]).is_err());
+
+        let profile = EmbeddedTeleopProfile::new(["/teleop/cmd_requested"]).unwrap();
+        assert!(profile
+            .allowed_publish_topics()
+            .contains("/teleop/cmd_requested"));
+        assert!(EmbeddedTeleopProfile::validate_lan_access(LanAccess::Paired).is_ok());
+        assert!(EmbeddedTeleopProfile::validate_lan_access(LanAccess::Open).is_err());
+    }
+
+    #[test]
+    fn stale_clear_estop_notification_cannot_overwrite_newer_engage() {
+        let lease = EstopLease::new(Arc::new(Mutex::new(ControlLease::with_default_window())));
+        let observed = Arc::new(Mutex::new(Vec::<bool>::new()));
+        let seen = Arc::clone(&observed);
+        let notifier = Arc::new(EmbeddedEstopNotifier::new(
+            lease.clone(),
+            Arc::new(move |engaged| seen.lock().unwrap().push(engaged)),
+        ));
+
+        // 1. Engage, then clear (simulate Thread A clearing and stalling before sync).
+        let _ = lease.engage_in_memory("desk-a");
+        notifier.sync();
+        let _ = lease.clear().unwrap();
+        // Before Thread A calls notifier.sync(), Thread B engages again and syncs.
+        let _ = lease.engage_in_memory("desk-b");
+        notifier.sync();
+        // Now stale Thread A resumes and calls notifier.sync().
+        notifier.sync();
+
+        let history = observed.lock().unwrap().clone();
+        assert_eq!(history, vec![true, true, true]);
+        assert!(lease.holds());
+    }
+
+    #[tokio::test]
+    async fn ops_host_daemon_preserves_shutdown_flag_through_with_rcpd_estop() {
+        let dir = tempfile::tempdir().unwrap();
+        let flag = Arc::new(AtomicBool::new(false));
+        let link = RcpLink::under(dir.path());
+        let store = TrustStore::provision(
+            cerulion_pairing::format::RobotId([5u8; 32]),
+            cerulion_pairing::format::PublicKey([1u8; 32]),
+            cerulion_pairing::format::RootSet::new(
+                vec![cerulion_pairing::format::PublicKey([2u8; 32])],
+                1,
+            )
+            .unwrap(),
+            &[3u8; 16],
+            0,
+        )
+        .unwrap();
+        let shared = SharedTrust::new(store, DeviceAccountIndex::new(), vec![4u8; 32]);
+        let host = OpsHost::daemon()
+            .with_shutdown_flag(Arc::clone(&flag))
+            .with_rcpd_estop(Some(&link), &shared);
+        let OpsHost::Daemon {
+            shutdown: Some(wired),
+            ..
+        } = host
+        else {
+            panic!("OpsHost::Daemon must retain its shutdown flag after with_rcpd_estop");
+        };
+        assert!(Arc::ptr_eq(&wired, &flag));
+    }
+
+    #[test]
+    fn signal_daemon_shutdown_finishes_within_bound_without_blocking_pool_or_second_wait() {
+        use std::future::Future as _;
+        use std::sync::atomic::Ordering;
+
+        use cerud::verbs::VerbHandler as _;
+
+        let runtime = tokio::runtime::Builder::new_current_thread()
+            .enable_all()
+            .max_blocking_threads(1)
+            .build()
+            .unwrap();
+        runtime.block_on(async {
+            // Saturate the single blocking worker so any task queued on the
+            // blocking pool cannot run until the test explicitly releases it.
+            let (blocker_started_tx, blocker_started_rx) = tokio::sync::oneshot::channel();
+            let (release_blocker_tx, release_blocker_rx) = std::sync::mpsc::channel::<()>();
+            let blocker = tokio::task::spawn_blocking(move || {
+                let _ = blocker_started_tx.send(());
+                let _ = release_blocker_rx.recv();
+            });
+            blocker_started_rx.await.unwrap();
+
+            let waker = std::task::Waker::noop();
+            let mut cx = std::task::Context::from_waker(waker);
+
+            // 1. Uncontended lease lock + saturated blocking pool: commits
+            // inline on the first poll without touching the blocking pool.
+            let uncontended_lease =
+                EstopLease::new(Arc::new(Mutex::new(ControlLease::with_default_window())));
+            let uncontended_gate = crate::act_verbs::DaemonShutdownGate::new(uncontended_lease);
+            let uncontended_flag = uncontended_gate.flag();
+            let mut fast_fut = std::pin::pin!(signal_daemon_shutdown(uncontended_gate.clone()));
+            assert!(
+                matches!(
+                    fast_fut.as_mut().poll(&mut cx),
+                    std::task::Poll::Ready(true)
+                ),
+                "uncontended shutdown must commit synchronously without the blocking pool"
+            );
+            assert!(uncontended_flag.load(Ordering::Acquire));
+            assert!(uncontended_gate.is_committed());
+
+            // 2. In-flight send releases lease.lock() while the blocking pool
+            // stays saturated: flag is set synchronously on first poll, new
+            // act verbs refuse immediately, and the shutdown future commits
+            // cleanly while the blocking worker is still occupied.
+            let lease = EstopLease::new(Arc::new(Mutex::new(ControlLease::with_default_window())));
+            let gate = crate::act_verbs::DaemonShutdownGate::new(lease.clone());
+            let flag = gate.flag();
+            let held = lease.lock().unwrap();
+
+            let mut signal_fut = std::pin::pin!(signal_daemon_shutdown(gate.clone()));
+            assert!(
+                signal_fut.as_mut().poll(&mut cx).is_pending(),
+                "commit must wait while an in-flight send holds lease.lock()"
+            );
+            assert!(
+                flag.load(Ordering::Acquire),
+                "shutdown flag must be set synchronously on first poll"
+            );
+            assert!(
+                !gate.is_committed(),
+                "commit must not finish while the in-flight send still holds lease.lock()"
+            );
+
+            drop(held);
+            let committed = tokio::time::timeout(Duration::from_secs(2), signal_fut)
+                .await
+                .expect("shutdown future must finish while the blocking pool is still saturated");
+            assert!(committed);
+            assert!(gate.is_committed());
+
+            let pub_verb = crate::act_verbs::TopicPublishVerb::new(lease.clone())
+                .with_shutdown_flag(Arc::clone(&flag));
+            let pub_err = pub_verb
+                .execute(&serde_json::json!({
+                    "topic": "/saturated_pool/pub",
+                    "type": "std_msgs/msg/String",
+                    "message": "{\"data\": \"blocked\"}",
+                }))
+                .expect_err("topic-publish must refuse once shutdown is requested");
+            assert!(
+                pub_err
+                    .to_string()
+                    .contains("the host is shutting down; refusing topic-publish"),
+                "unexpected error: {pub_err}"
+            );
+            let svc_verb = crate::act_verbs::ServiceCallVerb::new(lease.clone())
+                .with_shutdown_flag(Arc::clone(&flag));
+            let svc_err = svc_verb
+                .execute(&serde_json::json!({
+                    "service": "/saturated_pool/srv",
+                    "type": "std_srvs/srv/Trigger",
+                    "request": "{}",
+                }))
+                .expect_err("service-call must refuse once shutdown is requested");
+            assert!(
+                svc_err
+                    .to_string()
+                    .contains("the host is shutting down; refusing service-call"),
+                "unexpected error: {svc_err}"
+            );
+
+            // 3. Lease lock held past the 250 ms bound by a simulated in-flight
+            // send thread while the blocking pool stays saturated: first call
+            // finishes within the bound (never stalling on the blocking pool),
+            // and the exit-path second call shares the same deadline without
+            // adding a second full wait.
+            let stalled_lease =
+                EstopLease::new(Arc::new(Mutex::new(ControlLease::with_default_window())));
+            let stalled_gate = crate::act_verbs::DaemonShutdownGate::new(stalled_lease.clone());
+            let stalled_flag = stalled_gate.flag();
+            let (locked_tx, locked_rx) = tokio::sync::oneshot::channel();
+            let (release_lock_tx, release_lock_rx) = std::sync::mpsc::channel::<()>();
+            let lock_holder = {
+                let stalled_lease = stalled_lease.clone();
+                std::thread::spawn(move || {
+                    let _held = stalled_lease.lock().unwrap();
+                    let _ = locked_tx.send(());
+                    let _ = release_lock_rx.recv();
+                })
+            };
+            locked_rx.await.unwrap();
+
+            let first_started = Instant::now();
+            let first_committed = tokio::time::timeout(
+                Duration::from_secs(2),
+                signal_daemon_shutdown(stalled_gate.clone()),
+            )
+            .await
+            .expect(
+                "first shutdown wait must finish within bound while blocking pool is saturated",
+            );
+            let first_elapsed = first_started.elapsed();
+            assert!(!first_committed);
+            assert!(stalled_flag.load(Ordering::Acquire));
+            assert!(!stalled_gate.is_committed());
+            assert!(
+                first_elapsed >= Duration::from_millis(200),
+                "first wait should respect the 250 ms bound before giving up, got {first_elapsed:?}"
+            );
+            assert!(
+                first_elapsed < Duration::from_secs(1),
+                "first wait must stay bounded, took {first_elapsed:?}"
+            );
+
+            // Exit path after serve_core returns must NOT start a second 250 ms wait.
+            let exit_started = Instant::now();
+            let exit_committed = tokio::time::timeout(
+                Duration::from_secs(2),
+                signal_daemon_shutdown(stalled_gate.clone()),
+            )
+            .await
+            .expect("exit path must return immediately once the shared deadline elapsed");
+            let exit_elapsed = exit_started.elapsed();
+            assert!(!exit_committed);
+            assert!(
+                exit_elapsed < Duration::from_millis(100),
+                "exit path must not add a second full wait, took {exit_elapsed:?}"
+            );
+
+            // Once the stalled lock frees, a subsequent signal commits and e-stop works.
+            release_lock_tx.send(()).unwrap();
+            lock_holder.join().unwrap();
+            assert!(signal_daemon_shutdown(stalled_gate.clone()).await);
+            assert!(stalled_gate.is_committed());
+            let _ = stalled_lease.engage_in_memory("operator-during-shutdown");
+            assert!(stalled_lease.holds());
+
+            // Release the blocking worker only after every shutdown wait finished.
+            release_blocker_tx.send(()).unwrap();
+            blocker.await.unwrap();
+        });
     }
 }

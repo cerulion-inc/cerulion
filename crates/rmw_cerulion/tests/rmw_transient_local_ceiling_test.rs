@@ -37,9 +37,7 @@ const WARN_SUBSTR: &str = "exceeds 75%";
 /// visible here.
 const DEPTH_WARN_MARKER: &str = "requested QoS depth differs from the depth Cerulion provisioned";
 
-/// The transport's default subscriber queue depth — the depth an rmw
-/// SUBSCRIPTION really gets, since `create_subscriber` forwards the defaults
-/// and the caller's `depth` is never applied to the queue.
+/// The transport's default subscriber queue depth bounds a KEEP_LAST request.
 ///
 /// HAND-WRITTEN, not read back from the transport: reading
 /// `subscriber_buffer_size()` would ask the production code to confirm its own
@@ -632,17 +630,10 @@ fn a_matching_depth_creates_without_a_depth_warn() {
     }
 }
 
-/// The SUBSCRIPTION half, where the decision is loudest: an rmw subscription's
-/// requested depth is not applied to its queue AT ALL, so
-/// endpoint info reports the transport default it really got — and the create
-/// warns, naming both numbers.
-///
-/// Reporting the request here would be the echo the decision kills, on the one
-/// endpoint class where the request changed literally nothing.
 #[test]
 #[traced_test]
 #[serial]
-fn a_subscription_reports_the_provisioned_default_depth_and_warns() {
+fn only_the_oversized_keep_last_subscription_warns_and_reports_the_limit() {
     unsafe {
         const ASKED: usize = 200;
         let suffix = unique_suffix();
@@ -672,9 +663,7 @@ fn a_subscription_reports_the_provisioned_default_depth_and_warns() {
         assert_eq!(
             (*arr.info_array).qos_profile.depth,
             PROVISIONED_DEFAULT_DEPTH,
-            "a subscription's endpoint info must report the queue depth it really got \
-             ({PROVISIONED_DEFAULT_DEPTH}), never an echo of the {ASKED} it asked for and \
-             that was never applied"
+            "endpoint info must report the bounded queue, not the requested {ASKED}"
         );
         // The non-depth axes are UNCHANGED by this decision — they still carry
         // the requested values, pending the getter rebuild.
@@ -683,6 +672,9 @@ fn a_subscription_reports_the_provisioned_default_depth_and_warns() {
             ffi::RMW_QOS_POLICY_DURABILITY_VOLATILE
         );
 
+        let small = rmw_create_subscription(node, ts, topic.as_ptr(), &volatile_qos(1), &sub_opts);
+        assert!(!small.is_null());
+        assert_eq!(rmw_destroy_subscription(node, small), RMW_RET_OK);
         logs_assert(move |lines: &[&str]| {
             let warns = count_at(lines, "WARN", DEPTH_WARN_MARKER);
             if warns != 1 {

@@ -246,6 +246,16 @@ fn start_configured(tag: &str, unsupported: bool, snapshot: Option<CatalogSnapsh
 /// loaded runner must never turn it into a failure.
 const BANNER_TIMEOUT: Duration = Duration::from_secs(10);
 
+/// How long a POSITIVE wait may take: a reply or an event that must arrive. These
+/// waits return as soon as the thing happens, so the limit only stops a stuck test,
+/// and a runner that stalls for a few seconds cannot fail one. The negative drains
+/// ("nothing arrives") keep their own short windows.
+const LIVENESS: Duration = Duration::from_secs(30);
+
+/// Budget for the first `list` reply (which can hit a cold provenance cache),
+/// matching the account suites' 15 s control-socket bound.
+const FIRST_LIST_REPLY_BOUND: Duration = Duration::from_secs(15);
+
 struct Controller {
     stream: UnixStream,
     reader: BufReader<UnixStream>,
@@ -299,6 +309,37 @@ impl Controller {
         Ok(line)
     }
 
+    /// Read one complete reply line under `bound`, panicking with the request
+    /// and elapsed time if the daemon does not answer in time.
+    fn read_reply_line(&mut self, request: &str, bound: Duration) -> String {
+        let previous = self.stream.read_timeout().ok().flatten();
+        self.stream.set_read_timeout(Some(bound)).unwrap();
+        let started = Instant::now();
+        let mut reply = String::new();
+        let result = self.reader.read_line(&mut reply);
+        let _ = self.stream.set_read_timeout(previous);
+        match result {
+            Ok(read) => assert_ne!(
+                read, 0,
+                "the daemon closed the connection before it answered {request}"
+            ),
+            Err(error)
+                if matches!(
+                    error.kind(),
+                    io::ErrorKind::WouldBlock | io::ErrorKind::TimedOut
+                ) =>
+            {
+                panic!(
+                    "no complete reply to {request} within {bound:?} ({:?} elapsed, \
+                     received {reply:?}): {error}",
+                    started.elapsed()
+                )
+            }
+            Err(error) => panic!("reading the reply to {request}: {error}"),
+        }
+        reply
+    }
+
     fn send(&mut self, req: &Request) {
         writeln!(self.stream, "{}", req.to_json_line()).expect("send");
         self.stream.flush().expect("flush");
@@ -308,7 +349,7 @@ impl Controller {
     /// that legitimately lands first.
     fn subscribe(&mut self, id: u64) -> serde_json::Value {
         self.send(&Request::SubscribeEvents { id });
-        let deadline = Instant::now() + Duration::from_secs(3);
+        let deadline = Instant::now() + LIVENESS;
         while Instant::now() < deadline {
             let Ok(line) = self.read_line() else { continue };
             let v: serde_json::Value = match serde_json::from_str(line.trim()) {
@@ -432,7 +473,7 @@ const PLAIN_READ_TIMEOUT: Duration = Duration::from_millis(150);
 /// pacing can miss a stray line entirely.
 fn round_trip_collecting_events(c: &mut Controller, id: u64) -> Vec<CatalogChangedEvent> {
     c.send(&Request::List { id });
-    let deadline = Instant::now() + Duration::from_secs(3);
+    let deadline = Instant::now() + LIVENESS;
     let mut events = Vec::new();
     while Instant::now() < deadline {
         let line = match c.read_line() {
@@ -492,16 +533,13 @@ fn a_catalog_change_reaches_a_subscribed_controller_unprompted() {
     assert_eq!(snapshot["version"], serde_json::json!(0));
     assert_eq!(snapshot["robots"], serde_json::json!([]));
     assert!(
-        wait_until(
-            || h.daemon.is_catalog_stream_connected(),
-            Duration::from_secs(3)
-        ),
+        wait_until(|| h.daemon.is_catalog_stream_connected(), LIVENESS),
         "the forwarder subscribes upstream at startup"
     );
 
     h.source.push(change(1, &["go2"], &["go2"], &[], 75));
     let event = c
-        .next_event(Duration::from_secs(3))
+        .next_event(LIVENESS)
         .expect("a catalog-change event must arrive with NOBODY asking for it");
     assert_eq!(event.event, CATALOG_CHANGED_EVENT);
     assert_eq!(event.version, 1);
@@ -530,7 +568,7 @@ fn a_controller_that_never_subscribed_receives_no_unsolicited_line() {
 
     h.source.push(change(1, &["go2"], &["go2"], &[], 3));
     assert!(
-        subscribed.next_event(Duration::from_secs(3)).is_some(),
+        subscribed.next_event(LIVENESS).is_some(),
         "anti-tautology: the subscribed controller MUST get the event"
     );
 
@@ -560,7 +598,7 @@ fn a_stalled_controller_never_blocks_a_healthy_sibling() {
     healthy.subscribe(2);
     assert!(wait_until(
         || h.daemon.event_subscriber_count() == 2,
-        Duration::from_secs(3)
+        LIVENESS
     ));
 
     // Hammer the upstream. The stalled controller reads NOTHING throughout.
@@ -569,16 +607,15 @@ fn a_stalled_controller_never_blocks_a_healthy_sibling() {
         std::thread::sleep(Duration::from_millis(20));
     }
 
-    let events = healthy.drain_events(Duration::from_secs(2));
     assert!(
-        !events.is_empty(),
+        healthy.next_event(LIVENESS).is_some(),
         "a stalled sibling must not starve a healthy controller"
     );
 
     // And the daemon is still responsive on a THIRD connection.
     let (mut third, _) = Controller::connect(&h.socket);
     third.send(&Request::Status { id: 7 });
-    let deadline = Instant::now() + Duration::from_secs(3);
+    let deadline = Instant::now() + LIVENESS;
     let mut ok = false;
     while Instant::now() < deadline && !ok {
         if let Ok(line) = third.read_line() {
@@ -608,7 +645,7 @@ fn a_mid_stream_controller_is_handed_the_current_snapshot() {
     // its first relayed change), which is what a controller compares against.
     h.source
         .push(change(5, &["go2", "orin"], &["go2", "orin"], &[], 12));
-    let seen = first.next_event(Duration::from_secs(3)).expect("an event");
+    let seen = first.next_event(LIVENESS).expect("an event");
     assert_eq!(seen.version, 1);
 
     let (mut late, _) = Controller::connect(&h.socket);
@@ -627,8 +664,8 @@ fn a_mid_stream_controller_is_handed_the_current_snapshot() {
 
     // A later change moves BOTH forward from that shared version.
     h.source.push(change(6, &["go2"], &[], &["orin"], 0));
-    let a = first.next_event(Duration::from_secs(3)).expect("first");
-    let b = late.next_event(Duration::from_secs(3)).expect("late");
+    let a = first.next_event(LIVENESS).expect("first");
+    let b = late.next_event(LIVENESS).expect("late");
     assert_eq!(a.version, 2);
     assert_eq!(b.version, 2);
     assert_eq!(a.robots_removed, vec!["orin".to_string()]);
@@ -654,10 +691,7 @@ fn a_not_watching_upstream_reaches_the_controller_as_disconnected() {
             watching: false,
         }),
     );
-    assert!(wait_until(
-        || h.source.subscribes() >= 1,
-        Duration::from_secs(3)
-    ));
+    assert!(wait_until(|| h.source.subscribes() >= 1, LIVENESS));
     let (mut c, _) = Controller::connect_with_timeout(&h.socket, Duration::from_millis(150));
     let snapshot = c.subscribe(1);
     assert_eq!(
@@ -698,7 +732,7 @@ fn a_restarted_vizd_serves_the_existing_catalog_with_no_change_pushed() {
     );
     assert!(wait_until(
         || h.daemon.is_catalog_stream_connected(),
-        Duration::from_secs(3)
+        LIVENESS
     ));
 
     let (mut c, _) = Controller::connect_with_timeout(&h.socket, Duration::from_millis(150));
@@ -727,10 +761,7 @@ fn a_restarted_vizd_serves_the_existing_catalog_with_no_change_pushed() {
 fn an_unsupported_upstream_is_reported_rather_than_pretended() {
     let h = start_with("unsupported", true);
     // The forwarder gives up at once on a permanent refusal (it does not spin).
-    assert!(wait_until(
-        || h.source.subscribes() >= 1,
-        Duration::from_secs(3)
-    ));
+    assert!(wait_until(|| h.source.subscribes() >= 1, LIVENESS));
     let (mut c, _) = Controller::connect_with_timeout(&h.socket, Duration::from_millis(150));
     let snapshot = c.subscribe(1);
     assert_eq!(
@@ -794,14 +825,11 @@ fn closing_the_connection_unsubscribes_it() {
     c.subscribe(1);
     assert!(wait_until(
         || h.daemon.event_subscriber_count() == 1,
-        Duration::from_secs(3)
+        LIVENESS
     ));
     drop(c);
     assert!(
-        wait_until(
-            || h.daemon.event_subscriber_count() == 0,
-            Duration::from_secs(5)
-        ),
+        wait_until(|| h.daemon.event_subscriber_count() == 0, LIVENESS),
         "the connection close must unsubscribe it, still {} subscribed",
         h.daemon.event_subscriber_count()
     );
@@ -811,7 +839,7 @@ fn closing_the_connection_unsubscribes_it() {
     h.source.push(change(9, &["go2"], &["go2"], &[], 1));
     assert!(wait_until(
         || h.daemon.catalog_event_version() == 1,
-        Duration::from_secs(3)
+        LIVENESS
     ));
 }
 
@@ -825,7 +853,7 @@ fn an_event_is_structurally_distinguishable_from_a_response() {
     c.subscribe(1);
     h.source.push(change(1, &["go2"], &["go2"], &[], 2));
 
-    let deadline = Instant::now() + Duration::from_secs(3);
+    let deadline = Instant::now() + LIVENESS;
     let mut raw_event: Option<serde_json::Value> = None;
     while Instant::now() < deadline && raw_event.is_none() {
         if let Ok(line) = c.read_line() {
@@ -849,7 +877,7 @@ fn an_event_is_structurally_distinguishable_from_a_response() {
 
     // A response is classified the other way.
     c.send(&Request::List { id: 33 });
-    let deadline = Instant::now() + Duration::from_secs(3);
+    let deadline = Instant::now() + LIVENESS;
     let mut saw = false;
     while Instant::now() < deadline && !saw {
         if let Ok(line) = c.read_line() {
@@ -872,10 +900,10 @@ fn a_subscribed_connection_still_serves_ordinary_requests() {
     let (mut c, _) = Controller::connect(&h.socket);
     c.subscribe(1);
     h.source.push(change(1, &["go2"], &["go2"], &[], 1));
-    assert!(c.next_event(Duration::from_secs(3)).is_some());
+    assert!(c.next_event(LIVENESS).is_some());
 
     c.send(&Request::Discover { id: 4 });
-    let deadline = Instant::now() + Duration::from_secs(5);
+    let deadline = Instant::now() + LIVENESS;
     let mut saw = false;
     while Instant::now() < deadline && !saw {
         if let Ok(line) = c.read_line() {
@@ -897,7 +925,7 @@ fn a_re_subscribe_is_idempotent() {
     let (mut c, _) = Controller::connect(&h.socket);
     c.subscribe(1);
     h.source.push(change(3, &["go2"], &["go2"], &[], 1));
-    assert!(c.next_event(Duration::from_secs(3)).is_some());
+    assert!(c.next_event(LIVENESS).is_some());
 
     let again = c.subscribe(2);
     // This daemon's generation after one relayed change — not the upstream's 3.
@@ -965,25 +993,39 @@ fn an_idle_controllers_read_loop_is_paced_by_the_read_timeout_not_spinning() {
     );
 
     // Serve one request so the handler is provably INSIDE its read loop (not still
-    // in accept) before the measured window opens.
-    c.send(&Request::List { id: 1 });
-    let first = c.read_line().expect("list response");
+    // in accept) before the measured window opens. The first `list` may hit a cold
+    // provenance cache, so give it the 15 s control-socket bound with diagnostics.
+    let first_list = Request::List { id: 1 };
+    c.send(&first_list);
+    let first = c.read_reply_line(&first_list.to_json_line(), FIRST_LIST_REPLY_BOUND);
     let first: serde_json::Value = serde_json::from_str(first.trim()).expect("json");
     assert_eq!(first["id"], serde_json::json!(1));
 
+    // Hold the window open for HOLD at least, and until the handler has gone round
+    // its loop twice. The window is MEASURED, not assumed: a stalled runner stalls
+    // the handler too, and the second iteration then comes later than a fixed sleep
+    // would allow for. A handler that never runs stops the wait at LIVENESS.
     const HOLD: Duration = Duration::from_millis(1500);
     let before = h.daemon.conn_read_loop_iterations();
-    std::thread::sleep(HOLD);
-    let delta = h.daemon.conn_read_loop_iterations() - before;
+    let window = Instant::now();
+    let (delta, elapsed) = loop {
+        std::thread::sleep(Duration::from_millis(10));
+        let elapsed = window.elapsed();
+        let delta = h.daemon.conn_read_loop_iterations() - before;
+        if (elapsed >= HOLD && delta >= 2) || elapsed >= LIVENESS {
+            break (delta, elapsed);
+        }
+    };
 
-    // Hand oracle: one iteration per CONN_READ_TIMEOUT ⇒ 1500/200 = 7. The ceiling
-    // is 5× that — unreachable by timer jitter, and ~5 orders of magnitude below a
-    // spinner (MEASURED without the read timeout: an idle read returns in ~0.6 µs).
-    let expected = HOLD.as_nanos() / cerulion_vizd::daemon::CONN_READ_TIMEOUT.as_nanos();
+    // Hand oracle: one iteration per CONN_READ_TIMEOUT ⇒ 1500/200 = 7 over HOLD. The
+    // ceiling is 5× that, unreachable by timer jitter, and ~5 orders of magnitude
+    // below a spinner (MEASURED without the read timeout: an idle read returns in
+    // ~0.6 µs).
+    let expected = elapsed.as_nanos() / cerulion_vizd::daemon::CONN_READ_TIMEOUT.as_nanos();
     let ceiling = (expected * 5) as u64;
     assert!(
         delta <= ceiling,
-        "an IDLE controller went round its read loop {delta} times in {HOLD:?} \
+        "an IDLE controller went round its read loop {delta} times in {elapsed:?} \
          (expected ~{expected}, ceiling {ceiling}) — the accepted socket is \
          nonblocking again and the handler is SPINNING"
     );
@@ -991,17 +1033,42 @@ fn an_idle_controllers_read_loop_is_paced_by_the_read_timeout_not_spinning() {
     // died (or never started) would satisfy the ceiling with a delta of 0.
     assert!(
         delta >= 2,
-        "the read loop ran only {delta} times in {HOLD:?} — the handler is not alive, \
+        "the read loop ran only {delta} times in {elapsed:?}: the handler is not alive, \
          so the ceiling above proves nothing"
     );
 
     // And the connection is still SERVING after the idle window (not merely alive).
-    c.send(&Request::List { id: 2 });
-    let after = c.read_line().expect("list response after idle");
+    let second_list = Request::List { id: 2 };
+    c.send(&second_list);
+    let after = c.read_reply_line(&second_list.to_json_line(), FIRST_LIST_REPLY_BOUND);
     let after: serde_json::Value = serde_json::from_str(after.trim()).expect("json");
     assert_eq!(
         after["id"],
         serde_json::json!(2),
         "the connection must still serve requests after an idle window"
+    );
+}
+
+#[test]
+fn read_reply_line_timeout_names_request_and_elapsed_time() {
+    let (client, _peer) = UnixStream::pair().expect("unix stream pair");
+    let reader = BufReader::new(client.try_clone().expect("clone"));
+    let mut controller = Controller {
+        stream: client,
+        reader,
+    };
+    let req = Request::List { id: 1 }.to_json_line();
+    let payload = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
+        controller.read_reply_line(&req, Duration::from_millis(50));
+    }))
+    .expect_err("silent peer must time out");
+    let message = payload
+        .downcast_ref::<String>()
+        .map(String::as_str)
+        .or_else(|| payload.downcast_ref::<&str>().copied())
+        .unwrap_or("");
+    assert!(
+        message.contains(&req) && message.contains("elapsed"),
+        "timeout panic must name the request and elapsed time, got: {message}"
     );
 }

@@ -191,16 +191,35 @@ pub(crate) fn capture() -> Option<Vec<NodeState>> {
         .collect()
 }
 
+#[cfg(test)]
 pub(crate) fn restore(states: &[NodeState]) -> Result<(), crate::replay::flashback::ResumeRefusal> {
+    restore_with(states, str::to_owned)
+}
+
+pub(crate) fn restore_with(
+    states: &[NodeState],
+    normalize: impl Fn(&str) -> String,
+) -> Result<(), crate::replay::flashback::ResumeRefusal> {
     use crate::replay::flashback::ResumeRefusal::{RestoreFailed, ShapeDrift, TimerPhaseDrift};
     use cerulion_core::state_restore::classify_shape;
     let batch = Batch::begin().ok_or_else(|| ShapeDrift("no registered nodes".into()))?;
-    if batch.0.len() != states.len() || !states.iter().map(|s| &s.node).eq(batch.0.keys()) {
+    let mut normalized_hooks = BTreeMap::new();
+    for (raw_node, hook) in &batch.0 {
+        let canon = normalize(raw_node);
+        if normalized_hooks.insert(canon.clone(), *hook).is_some() {
+            return Err(ShapeDrift(format!(
+                "duplicate normalized state hook node {canon}"
+            )));
+        }
+    }
+    if normalized_hooks.len() != states.len()
+        || !states.iter().map(|s| &s.node).eq(normalized_hooks.keys())
+    {
         return Err(ShapeDrift("registered nodes differ from the anchor".into()));
     }
     let mut decoded = Vec::with_capacity(states.len());
     for state in states {
-        let h = &batch.0[&state.node];
+        let h = &normalized_hooks[&state.node];
         let a =
             AnchorBlob::decode(&state.node, &state.blob).map_err(|e| ShapeDrift(e.to_string()))?;
         if !a.framework.is_empty() {
@@ -235,9 +254,24 @@ pub(crate) fn restore(states: &[NodeState]) -> Result<(), crate::replay::flashba
 
 #[cfg(test)]
 mod tests {
+    //! Every lib test that registers a hook is `#[serial(state_hooks)]`: the
+    //! registry is process-global, so a parallel capture would call another
+    //! test's hook.
     use super::*;
+    use serial_test::serial;
     use std::ffi::CString;
     use std::sync::{Arc, Barrier};
+
+    /// Unregisters on unwind, so a failed assertion cannot leave the registry
+    /// pointing at a context on a dead stack frame.
+    struct UnregisterOnDrop<'a>(&'a CStr);
+
+    impl Drop for UnregisterOnDrop<'_> {
+        fn drop(&mut self) {
+            // SAFETY: the name is a live C string.
+            unsafe { cerulion_rmw_unregister_state_hooks(self.0.as_ptr()) };
+        }
+    }
 
     unsafe extern "C" fn ok_capture(_: *mut c_void, out: *mut u8, cap: usize) -> isize {
         if !out.is_null() && cap >= 1 {
@@ -267,6 +301,7 @@ mod tests {
     }
 
     #[test]
+    #[serial(state_hooks)]
     fn registration_rejects_invalid_inputs_and_duplicates() {
         let valid_name = CString::new("/state_hooks_unit_valid").unwrap();
         let bad_name = CString::new("relative_name").unwrap();
@@ -329,6 +364,7 @@ mod tests {
     }
 
     #[test]
+    #[serial(state_hooks)]
     fn restore_failure_returns_restore_failed_and_concurrent_unregister_waits_for_capture() {
         struct BlockCtx {
             entered: Arc<Barrier>,
@@ -366,6 +402,7 @@ mod tests {
             restore: Some(fail_restore),
             timers: None,
         };
+        let _unregister = UnregisterOnDrop(&name);
         // SAFETY: `ctx` outlives the registration until unregister returns true below.
         unsafe {
             assert!(cerulion_rmw_register_state_hooks(name.as_ptr(), &table));

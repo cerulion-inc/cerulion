@@ -29,13 +29,56 @@ jobs:
        contains(github.event.comment.body, 'I have read the CLA Document and I hereby sign the CLA') ||
        github.event.comment.body == 'recheck')
     runs-on: ubuntu-latest
-    timeout-minutes: 10
+    timeout-minutes: 25
     permissions:
       actions: write
       contents: read # the signatures live in the store repository, written with its own token
       pull-requests: write # posts/updates the CLA comment
     steps:
       - name: CLA Assistant Lite
+        id: first
+        continue-on-error: true
+        uses: contributor-assistant/github-action@ca4a40a7d1004f18d9960b404b97e5f30a505a08 # v2.6.1
+        env:
+          GITHUB_TOKEN: ${{ secrets.GITHUB_TOKEN }}
+          # Writes the signatures file in the separate store repository below; a
+          # fine-grained token with contents read and write on that repository only.
+          PERSONAL_ACCESS_TOKEN: ${{ secrets.CLA_SIGNATURES_TOKEN }}
+        with:
+          path-to-signatures: signatures/version1/cla.json
+          path-to-document: https://github.com/cerulion-inc/cerulion/blob/main/.github/CLA/individual.md
+          # The store is its own repository, so signature commits never enter this
+          # repository's history and one store serves every Cerulion repository.
+          remote-organization-name: cerulion-inc
+          remote-repository-name: cla
+          branch: main
+          allowlist: lakshay2010sharma,raveenk9696,dependabot[bot],renovate[bot],github-actions[bot],claude[bot]
+          lock-pullrequest-aftermerge: false
+          custom-notsigned-prcomment: >-
+            Thank you for your contribution! Before we can merge your first
+            pull request, we ask you to sign our
+            [Contributor License Agreement](https://github.com/cerulion-inc/cerulion/blob/main/.github/CLA/individual.md).
+            It is a license grant, not a copyright assignment: you keep your
+            copyright. Signing takes one comment (below) and never blocks the
+            review conversation, only the final merge. Contributing on behalf
+            of your employer? See the
+            [Corporate CLA](https://github.com/cerulion-inc/cerulion/blob/main/.github/CLA/corporate.md)
+            or email licensing@cerulion.com.
+          custom-pr-sign-comment: I have read the CLA Document and I hereby sign the CLA
+          custom-allsigned-prcomment: >-
+            All contributors have signed the CLA. Thank you!
+
+      # Once everyone has signed, the action looks for this pull request's earlier run.
+      # GitHub can list a new run minutes late, and the action then fails on the empty
+      # list. A second try after the wait gives the real answer. It decides alone: a
+      # contributor who has not signed fails both tries, and one who signs during the
+      # wait passes the second.
+      - name: Wait for GitHub to list the runs
+        if: steps.first.outcome == 'failure'
+        run: sleep 600
+
+      - name: CLA Assistant Lite (second try)
+        if: steps.first.outcome == 'failure'
         uses: contributor-assistant/github-action@ca4a40a7d1004f18d9960b404b97e5f30a505a08 # v2.6.1
         env:
           GITHUB_TOKEN: ${{ secrets.GITHUB_TOKEN }}

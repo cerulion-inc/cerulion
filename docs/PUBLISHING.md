@@ -340,7 +340,11 @@ After every binary is activated and verified, `install.sh` links the
 programs (`cerulion`, `cerulion-netd`, `cerulion-connectd` and, when the
 archive carries them, `cerulion-remoted` and `cerulion-rcpd`) into `~/.local/bin` (and into `/usr/local/bin` when that directory is
 on the PATH, writable without sudo, reachable by every account from the install
-directory, and neither `~/.local/bin` nor another `cerulion` is on the PATH), never replacing
+directory, neither `~/.local/bin` nor another `cerulion` is on the PATH, and no
+other account can change that directory, the install directory, the directories
+above them or the programs; on refusal it removes any existing `/usr/local/bin`
+links that directly belong to this install when `/usr/local/bin` itself is safe
+to unlink in), never replacing
 a name that is not already its own link, then writes the PATH setup
 that makes the install one command: `<cerulion home>/env` and a fish twin, each
 prepending the install directory, and Cargo's `bin` when that run provisioned
@@ -361,9 +365,11 @@ home alone.
 The self-test covers the first write, the second run, both opt-outs, a
 symlinked profile, an unset `HOME`, fish, a shell that already searches
 `~/.local/bin`, a foreign `cerulion` there, the system bin directory and its
-three guards, an archive without `cerulion-remoted` (no file and no link for
+guards (writable or foreign-owned directories and programs, symlinked paths and
+symlinked programs, macOS ACLs, old-link removal on refusal, and ignoring an
+inherited reach-root variable), an archive without `cerulion-remoted` (no file and no link for
 it, a downgrade that removes both, a failed downgrade that restores the
-file, and an interrupted one that restores the file and the link), and `--uninstall` including a refused directory and a second copy.
+file, and an interrupted one that restores the file and the link), and `--uninstall` including a refused directory, a second copy, and uninstall through a symlink even after the install directory is removed.
 
 ## The Homebrew formula
 

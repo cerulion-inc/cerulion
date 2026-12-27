@@ -671,6 +671,32 @@ summary still reports slipped frames; those are the structural case above.
 The player retains no late-joiner history. A viewer that attaches mid-run sees
 what is published *after* it attaches; `--loop` gives it the next pass.
 
+### Rejected frames and exit status
+
+When `cerulion bag play` finishes with 0 frames published across all selected
+topics and at least one frame rejected, it prints the summary table, prints an
+error naming each topic with rejected frames and why, and exits **1**. For a
+channel whose recorded schema hash is 0, the error
+says the channel records schema hash 0, so no type was recorded for it, and the
+frames failed wire validation against hash 0. Hash 0 does not say how it arose:
+the bag may have been opened before the topic sent anything, or the publisher
+may stamp hash 0 itself; for other rejections, it says the frames failed wire validation against
+the channel's recorded schema hash. Frames that cannot be decoded as Cerulion wire
+frames (too short for the header, an unparseable header, or `total_size`
+different from the frame length) are reported as decode failures instead,
+because their schema hash was never compared. One exception: on a channel
+rewritten from an earlier schema hash, a frame whose header hash differs from
+the recorded hash is refused before its size is checked, so it is reported as a
+schema mismatch even if it is malformed. A topic with both schema hash
+mismatches and undecodable frames lists each cause with its own frame count.
+A mix of a fully rejected topic and empty
+(0-frame) topics with nothing published still exits 1.
+
+When at least one frame is published (partial rejection), `cerulion bag play`
+keeps exit **0** and prints a `warning:` line in the summary naming any topic
+where 0 frames were played and at least one was rejected, with the same reason.
+`--topics` scopes the check to the selected topics.
+
 ### A non-finalized bag is refused
 
 Playback needs the summary footer a clean recorder shutdown writes. A bag from a
@@ -739,7 +765,7 @@ limits).
 | `-b` / `--max-bag-size` | *(not mirrored)* | One recording is one file. Size-cap rotation is not supported: it would produce N sibling files with the coverage/health manifests in only the last one, so `bag info` on any earlier file would report a recorder that "never measured what else was live", false of a recording that measured it one file along. |
 | `-d` / `--max-bag-duration` | *(not mirrored)* | Neither splitting flag is mirrored. `--duration` STOPS the recording; it does not split it. |
 | `--storage` | *(not mirrored)* | Cerulion writes MCAP and nothing else. |
-| `--compression-*` | *(not mirrored)* | Cerulion bags are always uncompressed; the reader refuses a compressed chunk rather than mis-indexing it. |
+| `--compression-*` | `--compression none` (default) or `--compression zstd` | Controls MCAP chunk compression. Cerulion does not accept the ROS 2 flags. The reader enforces decompression limits for Zstd chunks and rejects other compression formats, including LZ4. |
 | `--max-cache-size`, `--polling-interval`, `--no-discovery`, `--snapshot-mode`, `--qos-profile-overrides-path` | *(not mirrored)* | No Cerulion equivalent. |
 
 Exactly ONE topic source is allowed: positional names, `-a`, or `-e`.
@@ -956,9 +982,13 @@ Consequences, stated plainly:
   graph, its env and the scheduler trace. Use `cerulion graph run --record` for
   a replay-grade bag.
 
-A topic that is silent through the whole `--schema-wait-ms` window gets a
-hash-0 placeholder, permanently for that bag: MCAP channels are immutable once
-written.
+A topic without a valid wire header through the whole `--schema-wait-ms` window
+has its channel registration deferred until its first valid frame arrives, at
+which point it is registered with its real wire schema hash and resolved name.
+If no valid wire header arrives before a normal stop, finalize registers a
+hash-0 placeholder channel (with 0 messages if silent, or any headerless frames
+it received), whereas a recording whose recorder was killed (`SIGKILL`) does
+not list topics that never received a valid frame.
 
 ### What sequence gaps tell you
 
@@ -1082,6 +1112,12 @@ better answer; migration is for a recording of something you cannot do again.
 cannot answer **"what existed, and did I tap it?"**. A bag can finalize with
 `frames_lost = 0`, truthfully, while live producers stream outside the tapped
 set entirely and contribute no loss to count.
+`frames_lost` also counts
+headerless frames (frames with no valid wire header) that a deferred topic
+received after its 4 MiB staging buffer filled with headerless frames and
+before its first valid frame arrived. Those frames are dropped so the recorder
+can reach the valid frame and register the topic with its real schema, and the
+count makes that loss visible.
 
 So every finalized bag carries a second, separate attachment:
 `__cerulion/record_coverage.json`.
@@ -1799,17 +1835,18 @@ Two consequences worth stating plainly:
 
 ### What `bag info` / the `bag play` banner report
 
-Each channel resolves to exactly one of SEVEN readings (six markers plus the
+Each channel resolves to exactly one of EIGHT readings (seven markers plus the
 unmarked case), and they are kept apart because they mean different things and
 carry different remedies:
 
-| Reading | Meaning | Renders? |
+| Reading | Meaning | Renders if the viewer resolves the frame's schema hash? |
 |---|---|---|
 | (no marker) | The hash resolves against THIS machine's own corpus | yes |
-| `[from the bag's own schema records]` | This machine never compiled it; the bag brought the definition | yes: `bag play` hands it to the viewer |
+| `[from the bag's own schema records]` | This machine never compiled it; the bag brought the definition | Only if the viewer can also resolve its nested types. A workspace override of a built-in dependency can prevent rendering. |
 | `[defined by the bag, but the viewer cannot use that form]` | The definition is workspace-YAML. `topic echo` / `bag info` read it; `cerulion-vizd` parses only ROS `.msg` (the YAML parser lives in the CLI engine, which the daemon must not depend on) | decodes, does not render: express the type as a `.msg` and re-record |
 | `[defined by the bag under a BUILT-IN name — the viewer refuses it]` | The bag carries a definition under a name that is ALSO a built-in; the viewer refuses to guess which one is meant | no: rename the type, or re-record against the built-in |
 | `[named, but this build cannot decode it]` | The bag says what the type is and carries no text, and this build's copy hashes differently, a corpus skew | no |
+| `[no schema recorded (placeholder hash 0)]` | The channel descriptor carries schema hash 0, so no type was recorded for it: either the bag was opened before the topic sent anything, or the publisher stamps hash 0 itself. `cerulion bag play` rejects frames whose wire hash differs from 0 and plays frames that carry hash 0 | only if its frames were rejected: record again with a longer `cerulion bag record --schema-wait-ms` (default 2000), or start the recording while the topic is publishing |
 | `[hash resolves to nothing here]` | Nothing local knows it and the bag says nothing about it | no: re-record so the bag carries the definitions, or point `DDS_BRIDGE_CONFIG` at a `msg_dirs` |
 | `[no Cerulion descriptor — unplayable]` | The channel carries no Cerulion descriptor at all, so there is no hash to resolve and the route is refused outright. Deliberately NOT folded in with the row above: that row's remedy is about resolving a hash, and cannot help a channel that has none | no: the channel was not recorded through Cerulion |
 
@@ -1819,6 +1856,13 @@ different definitions of one type name, which is exactly the shape that renders
 nothing while looking fine.
 
 ### How a played bag reaches the viewer
+
+The marker `[from the bag's own schema records]` tells you where the CLI found
+the definition. The viewer must also resolve the frame's schema hash. For
+example, if a custom message uses a workspace override of a built-in type,
+the viewer can accept the outer message but keep its own built-in definition.
+The resulting layout can have a different hash. Give the override its own
+package name and update the outer message before recording again.
 
 `cerulion-vizd` builds its `FrameWalker` at daemon boot from
 `native_ros2_messages::BUILTIN_MSGS` plus, if `DDS_BRIDGE_CONFIG` is set, that
@@ -1830,11 +1874,11 @@ it does so quietly: vizd attaches `ok: true`, `cerulion viz` prints
 `warn!` per unknown hash in `vizd.log`.
 
 So vizd takes a `schemas` control request that side-loads definitions into that
-walker, and `bag play` offers the bag's definitions over it while it plays:
+walker, and `bag play` offers the `.msg` definitions for selected topics and their dependencies:
 
 ```
 cerulion bag play go2.mcap        # publishes, and keeps offering its definitions
-cerulion viz /lowstate            # spawns vizd if needed; it learns the type and renders
+cerulion viz /lowstate            # starts vizd if needed; rendering requires a matching schema hash
 ```
 
 The offer REPEATS (every 2 s) rather than firing once, because of the order the

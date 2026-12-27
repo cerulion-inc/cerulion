@@ -489,6 +489,7 @@ const GATE_CARRIERS: &[&str] = &[
     "benches/latency/workspace/run_workspace.sh",
     "tools/ros2_migrate/run_matrix.sh",
     "tools/scripts/verify_rmw_deb_container.sh",
+    "tools/scripts/verify_rmw_humble_archive_container.sh",
     "tools/scripts/android_emulator_e2e.sh",
 ];
 

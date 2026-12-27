@@ -245,10 +245,6 @@ const ATTACH_COMPLETES: Duration = Duration::from_secs(180);
 const CO_TENANT_TAP_DEADLINE: Duration = Duration::from_secs(30);
 /// How often that wait asks.
 const CO_TENANT_TAP_POLL: Duration = Duration::from_millis(20);
-/// How long the co-tenant then publishes INTO its attached tap, so the rolling
-/// window has frames of it to hold. Pacing, not a rendezvous: the tap provably
-/// exists by then, so load can only make this span WIDER.
-const CO_TENANT_FILL: Duration = Duration::from_secs(2);
 
 /// A LIVENESS ceiling for the wait until the run's worker has provably executed
 /// steps (arm 3's mid-run precondition).
@@ -2036,77 +2032,119 @@ fn unmodelled_lines(stderr: &str) -> Vec<&str> {
 #[test]
 #[serial]
 fn a_capture_holding_a_co_tenants_topic_is_still_a_bag_resim_accepts() {
-    let tmp = tempfile::tempdir().expect("tempdir");
+    let window = WINDOW_HEAD_WINDOW_MS.to_string();
+    let cadence = WINDOW_HEAD_CADENCE_MS.to_string();
+    let mut env = DEFAULT_MODE_ENV.to_vec();
+    env.push(("CERULION_FLASHBACK_WINDOW_MS", window.as_str()));
+    env.push(("CERULION_FLASHBACK_CADENCE_MS", cadence.as_str()));
+
+    let mut frames_not_held = 0usize;
+    let mut accepted = None;
+    for attempt in 1..=CLEAN_CAPTURE_ATTEMPTS {
+        let tmp = tempfile::tempdir().expect("tempdir");
+        let root = tmp.path();
+        let prefix = unique_prefix("plainco");
+        build_workspace(root, &prefix);
+        let home = root.join("home");
+        let flashbacks = root.join("flashbacks");
+        std::fs::create_dir_all(&home).unwrap();
+        std::fs::create_dir_all(&flashbacks).unwrap();
+
+        // The stranger. Started BEFORE the run so the window recorder's arm-time
+        // scan (and every rescan after it) can see a live producer; its topic is
+        // process-unique for the reason `unique_prefix` exists - a fixed name
+        // collides with a service left behind by a SIGKILLed earlier run.
+        let stranger_topic = format!("/{}/stranger", unique_prefix("cotenant"));
+        let stranger = CoTenant::spawn(&stranger_topic);
+
+        // The DEFAULT execution mode, stated (see `DEFAULT_MODE_ENV`), with the
+        // rolling window and checkpoint cadence shortened to `WINDOW_HEAD_*` so
+        // pre-tap startup steps age out before capture.
+        let (mut run, stderr_path) = spawn_run(root, &home, &flashbacks, &[], &env);
+        wait_for_log_line(&mut run.0, &stderr_path, WINDOW_HELD);
+
+        // RENDEZVOUS on the tap, then wait until the worker has published past
+        // one rolling window plus two checkpoint cadences. The co-tenant
+        // publishes continuously into its attached tap throughout that wait and
+        // the post-window, so the capture holds stranger frames while pre-tap
+        // ticker startup steps age out before `cerulion flashback` captures.
+        stranger.await_tapped(&stranger_topic);
+        await_the_worker_has_published(&format!("/{prefix}/ticker/cmd"), WINDOW_HEAD_RUN_FRAMES);
+
+        let mut flash = ChildGuard::single_process(
+            Command::new(env!("CARGO_BIN_EXE_cerulion"))
+                .args(["flashback", "--note", "co-tenant probe"])
+                .current_dir(root)
+                .env_remove("CARGO_TARGET_DIR")
+                .env("CERULION_NETWORK", "off")
+                .env("CERULION_HOME", &home)
+                .env("CERULION_FLASHBACK_DIR", &flashbacks)
+                .stdout(Stdio::from(
+                    std::fs::File::create(root.join("flash.stdout")).unwrap(),
+                ))
+                .stderr(Stdio::from(
+                    std::fs::File::create(root.join("flash.stderr")).unwrap(),
+                ))
+                .spawn()
+                .expect("spawn cerulion flashback"),
+        );
+        let flash_status = flash
+            .wait_bounded(CAPTURE_COMPLETES)
+            .unwrap_or_else(|| panic!("`cerulion flashback` never returned"));
+        let flash_stdout = read_file(&root.join("flash.stdout"));
+        assert!(
+            flash_status.success(),
+            "a PLAIN `graph run` holds a rolling window, so `cerulion flashback` must capture: \
+             {flash_status:?}\nstdout:\n{flash_stdout}\nstderr:\n{}\nrun log:\n{}",
+            read_file(&root.join("flash.stderr")),
+            read_file(&stderr_path)
+        );
+
+        let captures = mcaps(&flashbacks);
+        assert_eq!(
+            captures.len(),
+            1,
+            "exactly one capture in this run's own directory, got {captures:?}\n{flash_stdout}"
+        );
+        let capture = captures[0].clone();
+
+        stop_run(&mut run, &stderr_path);
+        // The stranger has served its purpose; stop it before the resim so the
+        // replay's transport does not share a namespace with a live publisher.
+        drop(stranger);
+
+        let reader = cerulion_bag::BagReader::open(&capture).expect("open the capture");
+        let manifest: serde_json::Value = serde_json::from_slice(
+            &reader
+                .attachment("__cerulion/flashback.json")
+                .expect("read the capture manifest")
+                .expect("a capture carries its own manifest")
+                .data,
+        )
+        .expect("the capture manifest is valid JSON");
+        drop(reader);
+        if let Some(reason) = frames_begin_late(&manifest, &prefix) {
+            frames_not_held += 1;
+            eprintln!(
+                "attempt {attempt}: the capture judge refused the co-tenant capture with the \
+                 frames-begin-late reason, the window recorder's startup race: {reason}"
+            );
+            continue;
+        }
+        accepted = Some((tmp, prefix, stranger_topic, capture));
+        break;
+    }
+    eprintln!(
+        "co-tenant capture: {frames_not_held} capture(s) discarded as frames-not-held before an \
+         accepted one"
+    );
+    let Some((tmp, prefix, stranger_topic, capture)) = accepted else {
+        panic!(
+            "every one of {CLEAN_CAPTURE_ATTEMPTS} captures was refused with the frames-begin-late \
+             reason, so the window recorder never caught the ticker's first resumed frames"
+        );
+    };
     let root = tmp.path();
-    let prefix = unique_prefix("plainco");
-    build_workspace(root, &prefix);
-    let home = root.join("home");
-    let flashbacks = root.join("flashbacks");
-    std::fs::create_dir_all(&home).unwrap();
-    std::fs::create_dir_all(&flashbacks).unwrap();
-
-    // The stranger. Started BEFORE the run so the window recorder's arm-time
-    // scan (and every rescan after it) can see a live producer; its topic is
-    // process-unique for the reason `unique_prefix` exists — a fixed name
-    // collides with a service left behind by a SIGKILLed earlier run.
-    let stranger_topic = format!("/{}/stranger", unique_prefix("cotenant"));
-    let stranger = CoTenant::spawn(&stranger_topic);
-
-    // The DEFAULT execution mode, stated (see `DEFAULT_MODE_ENV`): this arm's
-    // subject is a co-tenant's topic inside the window, not the coordination
-    // contract, so it runs the mode a plain run resolves to and names it.
-    let (mut run, stderr_path) = spawn_run(root, &home, &flashbacks, &[], DEFAULT_MODE_ENV);
-    wait_for_log_line(&mut run.0, &stderr_path, WINDOW_HELD);
-
-    // RENDEZVOUS on the tap, then fill. The arm's verdict needs the stranger's
-    // FRAMES in the window (`classify_topics` walks recorded MESSAGES, not
-    // channels), and a tap has no back-fill — so waiting for the tap to exist
-    // before counting on the frames is what keeps a starved runner from
-    // inverting the verdict instead of failing the precondition.
-    stranger.await_tapped(&stranger_topic);
-    std::thread::sleep(CO_TENANT_FILL);
-
-    let mut flash = ChildGuard::single_process(
-        Command::new(env!("CARGO_BIN_EXE_cerulion"))
-            .args(["flashback", "--note", "co-tenant probe"])
-            .current_dir(root)
-            .env_remove("CARGO_TARGET_DIR")
-            .env("CERULION_NETWORK", "off")
-            .env("CERULION_HOME", &home)
-            .env("CERULION_FLASHBACK_DIR", &flashbacks)
-            .stdout(Stdio::from(
-                std::fs::File::create(root.join("flash.stdout")).unwrap(),
-            ))
-            .stderr(Stdio::from(
-                std::fs::File::create(root.join("flash.stderr")).unwrap(),
-            ))
-            .spawn()
-            .expect("spawn cerulion flashback"),
-    );
-    let flash_status = flash
-        .wait_bounded(CAPTURE_COMPLETES)
-        .unwrap_or_else(|| panic!("`cerulion flashback` never returned"));
-    let flash_stdout = read_file(&root.join("flash.stdout"));
-    assert!(
-        flash_status.success(),
-        "a PLAIN `graph run` holds a rolling window, so `cerulion flashback` must capture: \
-         {flash_status:?}\nstdout:\n{flash_stdout}\nstderr:\n{}\nrun log:\n{}",
-        read_file(&root.join("flash.stderr")),
-        read_file(&stderr_path)
-    );
-
-    let captures = mcaps(&flashbacks);
-    assert_eq!(
-        captures.len(),
-        1,
-        "exactly one capture in this run's own directory, got {captures:?}\n{flash_stdout}"
-    );
-    let capture = captures[0].clone();
-
-    stop_run(&mut run, &stderr_path);
-    // The stranger has served its purpose; stop it before the resim so the
-    // replay's transport does not share a namespace with a live publisher.
-    drop(stranger);
 
     // THE PRECONDITION, asserted rather than assumed: without the stranger IN
     // the capture this arm reduces to arm 1 and proves nothing about co-tenancy.
@@ -2128,9 +2166,9 @@ fn a_capture_holding_a_co_tenants_topic_is_still_a_bag_resim_accepts() {
         "PRECONDITION: the capture's window must hold FRAMES of `{stranger_topic}`, not just a \
          channel. The co-tenant publishes from before the run starts, and frames committed \
          BEFORE the recorder's tap attached are gone by construction (a data-only tap requests \
-         no late-joiner history) — so what must have landed is the \
-         {CO_TENANT_FILL:?} of publishing AFTER the rendezvous. Zero here means the window \
-         evicted even those, or the publisher thread died"
+         no late-joiner history), so what must have landed is the publishing AFTER the \
+         rendezvous (while the worker published {WINDOW_HEAD_RUN_FRAMES} ticker frames). Zero \
+         here means the window evicted even those, or the publisher thread died"
     );
 
     // The run's OWN frames still match the fixtures' hand oracle, so exit 0

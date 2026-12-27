@@ -97,4 +97,14 @@ fn main() {
     if env::var_os("DEP_ICEORYX2_CONNECTED_SUBSCRIBERS").is_some() {
         println!("cargo:rustc-cfg=iceoryx2_connected_subscribers");
     }
+
+    // The fork also sets `DEP_ICEORYX2_LIST_PUBLISH_SUBSCRIBE_PUBLISHERS`:
+    // `Service::list_publish_subscribe_publishers` inspects a topic's live
+    // publisher ports without registering a node slot. See
+    // `RmwGraphWriter::visit_remote_publishers`.
+    println!("cargo:rustc-check-cfg=cfg(iceoryx2_list_publish_subscribe_publishers)");
+    println!("cargo:rerun-if-env-changed=DEP_ICEORYX2_LIST_PUBLISH_SUBSCRIBE_PUBLISHERS");
+    if env::var_os("DEP_ICEORYX2_LIST_PUBLISH_SUBSCRIBE_PUBLISHERS").is_some() {
+        println!("cargo:rustc-cfg=iceoryx2_list_publish_subscribe_publishers");
+    }
 }
