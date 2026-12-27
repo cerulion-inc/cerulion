@@ -22,7 +22,7 @@ One endpoint: pubkey=EndpointId, 32B pairing seed; wire/2+ops/1.
 - Declared imports: Reliable/send_queue, native cap 1, one writer; observers best-effort/all writers; proxies keep flag; never re-export mirrors.
 - Same-user outbound shares endpoint/runtime/node; pre-dial key/ns gate; per-call metadata; refusals keep readers/idle fence; cleanup errors fence control; retire outbound only.
 - `OpsHost::EmbeddedTeleop` (`remote.teleop`): paired-only (`lan_access: "paired"`, never `"open"`); when present `enabled` required, `allowed_topics` defaults to `["/teleop/cmd_requested"]`; allows only `engage-estop`, `clear-estop`, `topic-publish` on `allowed_topics`; needs `TeleopHost` stop-hook synced on engage/clear; `shutdown` wired to `watched_with_shutdown`; single-shot publishes always go through `publish_on_manager` (process transport if none injected, never `publish_message_gated`), stamped at admission, refused unsent past `SINGLE_SHOT_MAX_AGE` (300 ms gate deadman).
-- Host shutdown refusals: once daemon shutdown is requested, `restart`, `clear-estop`, `acquire-lease`, `renew-lease`, `release-lease`, mutating `cloud-access`, `topic-publish`, and `service-call` are refused while `engage-estop` still works; `EmbeddedTeleop` refuses `clear-estop`, `topic-publish`, and mutating `cloud-access` when its shutdown flag is set.
+- Shutdown: refuses restart/clear-estop/lease/cloud-access(write)/acts; engage-estop stays on.
 
 ## Tests
 - `wire_plane_test`: `-- --test-threads=1` (macOS 256-fd/iceoryx).

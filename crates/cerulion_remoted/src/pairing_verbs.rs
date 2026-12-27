@@ -802,6 +802,9 @@ impl VerbHandler for EngageEstopVerb {
 /// `<data_dir>/estop.latch` atomically (with parent directory fsync), then
 /// syncs the clear to `cerulion-rcpd` when wired.
 ///
+#[cfg(test)]
+type CommitDirSyncHook = Arc<dyn Fn(&std::path::Path) -> std::io::Result<()> + Send + Sync>;
+
 /// Mutating: `cerud::OpsServer` writes a durable intent receipt before
 /// execution and fails closed if the audit receipt cannot be recorded.
 /// Authorization is enforced by [`crate::authorizer::PairingAuthorizer`]:
@@ -813,6 +816,8 @@ pub struct ClearEstopVerb {
     shutdown: Option<Arc<AtomicBool>>,
     #[cfg(test)]
     on_before_sync: Option<Arc<dyn Fn() + Send + Sync>>,
+    #[cfg(test)]
+    on_commit_dir_sync: Option<CommitDirSyncHook>,
 }
 
 impl ClearEstopVerb {
@@ -825,6 +830,8 @@ impl ClearEstopVerb {
             shutdown: None,
             #[cfg(test)]
             on_before_sync: None,
+            #[cfg(test)]
+            on_commit_dir_sync: None,
         }
     }
 
@@ -860,23 +867,42 @@ impl ClearEstopVerb {
         self
     }
 
+    #[cfg(test)]
+    pub(crate) fn with_on_commit_dir_sync_for_test(
+        mut self,
+        hook: impl Fn(&std::path::Path) -> std::io::Result<()> + Send + Sync + 'static,
+    ) -> Self {
+        self.on_commit_dir_sync = Some(Arc::new(hook));
+        self
+    }
+
+    fn reengage_memory_and_downstream(
+        &self,
+        staged: &crate::estop_lease::StagedClear,
+    ) -> Option<u64> {
+        if !staged.outcome.was_engaged {
+            return None;
+        }
+        let actor = staged
+            .outcome
+            .previous_by
+            .as_deref()
+            .unwrap_or("persisted-latch:shutdown-rollback");
+        let (_, engage_gen) = self.lease.engage_in_memory(actor);
+        // Notify the embedded safety-gate hook and rcpd before disk I/O so
+        // the restored stop is delivered immediately while preserving
+        // latch_io -> lease lock ordering.
+        if let Some(notifier) = &self.estop_notifier {
+            notifier.sync();
+        }
+        if let Some(rcpd) = &self.rcpd {
+            rcpd.send_startup(actor, engage_gen);
+        }
+        Some(engage_gen)
+    }
+
     fn abort_staged_clear(&self, staged: &crate::estop_lease::StagedClear) -> CerudError {
-        if staged.outcome.was_engaged {
-            let actor = staged
-                .outcome
-                .previous_by
-                .as_deref()
-                .unwrap_or("persisted-latch:shutdown-rollback");
-            let (_, engage_gen) = self.lease.engage_in_memory(actor);
-            // Notify the embedded safety-gate hook and rcpd before disk I/O so
-            // the restored stop is delivered immediately while preserving
-            // latch_io -> lease lock ordering.
-            if let Some(notifier) = &self.estop_notifier {
-                notifier.sync();
-            }
-            if let Some(rcpd) = &self.rcpd {
-                rcpd.send_startup(actor, engage_gen);
-            }
+        if let Some(engage_gen) = self.reengage_memory_and_downstream(staged) {
             if let Err(err) = self.lease.restore_staged_latch(staged, engage_gen) {
                 return CerudError::Verb(
                     cerulion_msgio::text::VerbError::Internal(format!(
@@ -993,13 +1019,37 @@ impl VerbHandler for ClearEstopVerb {
             } else {
                 None
             };
-            match self
-                .lease
-                .commit_staged_clear(&staged, self.shutdown.as_deref())
-            {
+            let commit_res = {
+                #[cfg(test)]
+                {
+                    if let Some(hook) = &self.on_commit_dir_sync {
+                        self.lease.commit_staged_clear_with_sync_dir(
+                            &staged,
+                            self.shutdown.as_deref(),
+                            |dir| hook(dir),
+                        )
+                    } else {
+                        self.lease
+                            .commit_staged_clear(&staged, self.shutdown.as_deref())
+                    }
+                }
+                #[cfg(not(test))]
+                {
+                    self.lease
+                        .commit_staged_clear(&staged, self.shutdown.as_deref())
+                }
+            };
+            match commit_res {
                 Ok(()) => {}
                 Err(RemotedError::EstopClearShuttingDown) => {
                     return Err(self.abort_staged_clear(&staged));
+                }
+                Err(err @ RemotedError::EstopLatchIo(_)) => {
+                    // Disk latch was restored inside commit_staged_clear;
+                    // re-engage memory and downstream targets so memory and
+                    // disk stay consistent.
+                    let _ = self.reengage_memory_and_downstream(&staged);
+                    return Err(map_clear_err(err));
                 }
                 Err(err) => return Err(map_clear_err(err)),
             }
@@ -1291,6 +1341,116 @@ mod tests {
             *observed.lock().unwrap(),
             vec![true],
             "embedded hook must still receive restored stop even when disk persist fails"
+        );
+    }
+
+    #[test]
+    fn clear_estop_rolls_back_when_shutdown_arrives_during_commit_dir_sync() {
+        let dir = tempfile::tempdir().unwrap();
+        let latch_path = dir.path().join("estop.latch");
+        let lease = EstopLease::open(
+            Arc::new(Mutex::new(ControlLease::with_default_window())),
+            latch_path.clone(),
+            RemotedClock::fixed(1_000_000_000),
+        );
+        let caller = CallerIdentity::verified(hex::encode([0x36u8; 32]));
+        let gate = crate::act_verbs::DaemonShutdownGate::new(lease.clone());
+
+        let observed = Arc::new(Mutex::new(Vec::<bool>::new()));
+        let seen = Arc::clone(&observed);
+        let notifier = Arc::new(crate::host::EmbeddedEstopNotifier::new(
+            lease.clone(),
+            Arc::new(move |engaged| seen.lock().unwrap().push(engaged)),
+        ));
+
+        lease.engage_with_reason(&caller.id, "commit dir sync shutdown test");
+        let original_bytes = std::fs::read(&latch_path).unwrap();
+        notifier.sync();
+        assert!(lease.holds());
+        assert!(latch_path.exists());
+
+        let gate_for_sync = gate.clone();
+        let verb = ClearEstopVerb::new(lease.clone())
+            .with_estop_notifier(Arc::clone(&notifier))
+            .with_shutdown_flag(gate.flag())
+            .with_on_commit_dir_sync_for_test(move |parent| {
+                // Shutdown arrives after `.clearing` was unlinked, during parent-dir sync.
+                gate_for_sync.request();
+                crate::private_file::sync_parent_dir(parent)
+            });
+        let err = verb
+            .execute_with_caller(&caller, &serde_json::json!({}))
+            .unwrap_err();
+        assert!(
+            err.to_string()
+                .contains("the host is shutting down; refusing clear-estop"),
+            "unexpected error: {err}"
+        );
+        assert!(
+            lease.holds(),
+            "in-memory latch must be restored when shutdown arrives during commit dir sync"
+        );
+        assert_eq!(
+            std::fs::read(&latch_path).unwrap(),
+            original_bytes,
+            "estop.latch must be restored with exact original bytes"
+        );
+        assert_eq!(
+            *observed.lock().unwrap(),
+            vec![true, false, true],
+            "embedded hook must end in engaged (true) state"
+        );
+    }
+
+    #[test]
+    fn clear_estop_reengages_memory_and_hook_when_commit_dir_sync_fails() {
+        let dir = tempfile::tempdir().unwrap();
+        let latch_path = dir.path().join("estop.latch");
+        let lease = EstopLease::open(
+            Arc::new(Mutex::new(ControlLease::with_default_window())),
+            latch_path.clone(),
+            RemotedClock::fixed(1_000_000_000),
+        );
+        let caller = CallerIdentity::verified(hex::encode([0x37u8; 32]));
+        let gate = crate::act_verbs::DaemonShutdownGate::new(lease.clone());
+
+        let observed = Arc::new(Mutex::new(Vec::<bool>::new()));
+        let seen = Arc::clone(&observed);
+        let notifier = Arc::new(crate::host::EmbeddedEstopNotifier::new(
+            lease.clone(),
+            Arc::new(move |engaged| seen.lock().unwrap().push(engaged)),
+        ));
+
+        lease.engage_with_reason(&caller.id, "commit dir sync io failure test");
+        let original_bytes = std::fs::read(&latch_path).unwrap();
+        notifier.sync();
+
+        let verb = ClearEstopVerb::new(lease.clone())
+            .with_estop_notifier(Arc::clone(&notifier))
+            .with_shutdown_flag(gate.flag())
+            .with_on_commit_dir_sync_for_test(|_| {
+                Err(std::io::Error::other("simulated commit fsync error"))
+            });
+        let err = verb
+            .execute_with_caller(&caller, &serde_json::json!({}))
+            .unwrap_err();
+        assert!(
+            err.to_string().contains("simulated commit fsync error"),
+            "unexpected error: {err}"
+        );
+        assert!(
+            lease.holds(),
+            "in-memory latch must be re-engaged when commit dir sync fails"
+        );
+        assert_eq!(
+            std::fs::read(&latch_path).unwrap(),
+            original_bytes,
+            "estop.latch must be restored with exact original bytes on dir sync failure"
+        );
+        assert_eq!(
+            *observed.lock().unwrap(),
+            vec![true, false, true],
+            "embedded hook must end in engaged (true) state after dir sync failure"
         );
     }
 }

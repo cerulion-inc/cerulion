@@ -1590,6 +1590,15 @@ impl EstopLease {
         staged: &StagedClear,
         shutdown: Option<&AtomicBool>,
     ) -> Result<(), RemotedError> {
+        self.commit_staged_clear_with_sync_dir(staged, shutdown, private_file::sync_parent_dir)
+    }
+
+    pub(crate) fn commit_staged_clear_with_sync_dir(
+        &self,
+        staged: &StagedClear,
+        shutdown: Option<&AtomicBool>,
+        sync_dir: impl FnOnce(&Path) -> io::Result<()>,
+    ) -> Result<(), RemotedError> {
         let _io = self
             .latch_io
             .lock()
@@ -1614,7 +1623,7 @@ impl EstopLease {
             }
             if let Some(parent) = path.parent().filter(|dir| !dir.as_os_str().is_empty()) {
                 if parent.exists() {
-                    if let Err(err) = private_file::sync_parent_dir(parent) {
+                    if let Err(err) = sync_dir(parent) {
                         if let Some(bytes) = &staged.recovery_bytes {
                             if let Err(restore_err) = restore_latch_with_fallback(path, bytes) {
                                 tracing::error!(
@@ -1628,6 +1637,29 @@ impl EstopLease {
                     }
                 }
             }
+        }
+        // Recheck shutdown and concurrent engage after unlink + dir sync while
+        // still holding `latch_io`.
+        if crate::act_verbs::is_shutting_down(shutdown) {
+            return Err(RemotedError::EstopClearShuttingDown);
+        }
+        if self.engage_pending()
+            || self.engage_seq.load(Ordering::SeqCst) != staged.outcome.seen_seq
+        {
+            // Restore the original latch bytes only if the overtaking engage
+            // has not already written a new `estop.latch` on disk.
+            if let (Some(path), Some(bytes)) = (&self.latch_file, &staged.recovery_bytes) {
+                if std::fs::symlink_metadata(path).is_err() {
+                    if let Err(restore_err) = restore_latch_with_fallback(path, bytes) {
+                        tracing::error!(
+                            path = %path.display(),
+                            error = %restore_err,
+                            "cerulion_remoted: failed to restore e-stop latch after overtaken staged clear"
+                        );
+                    }
+                }
+            }
+            return Err(RemotedError::EstopClearOvertaken);
         }
         Ok(())
     }
