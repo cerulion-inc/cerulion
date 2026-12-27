@@ -369,18 +369,20 @@ members = [
     # (the Jev eye's HTTP/2 client).
     "crates/cerulion_rcpd",
 ]
-# default-members: the LEAN build set — every workspace member EXCEPT the
-# heavy-tree crates: the `cerulion_viz/*` crates (the `rerun` SDK, ~39 crates) AND
-# the iroh-linking crates (`cerulion_link`, `cerulion_connectd`, `cerulion_remoted`,
-# `cerulion_wireclient`, and `cerulion_netd`, whose `wan`
-# feature is default-on, ~390 crates). `cargo build` / `cargo test` with no
-# `-p`/`--workspace` operate on THIS set, so NEITHER the rerun SDK NOR the iroh tree
-# is compiled on a plain build. This is the feature-flag mechanism for the
+# default-members: the LEAN build set - every workspace member EXCEPT the
+# heavy-tree crates (the `cerulion_viz/*` crates, the iroh-linking crates,
+# `cerulion_accountd`, `cerulion_heaphook`, `cerulion_android`) AND the
+# test-only `crates/test_fixtures/*` cdylibs/probes (built explicitly via `-p`
+# before fixture tests and covered by `lint-clippy-extra` in CI). `cargo build`
+# / `cargo test` with no `-p`/`--workspace` operate on THIS set, so NEITHER the
+# rerun SDK NOR the iroh tree NOR 50+ test fixture cdylibs are compiled on a
+# plain build. This is the feature-flag mechanism for the
 # viz stack (it is opt-in: `-p cerulion_viz`, `-p cerulion-vizd`, or
 # `--workspace`) AND the iroh leanness invariant: the CLI + vizd stay
 # iroh-free because netd (default-on `wan`) is out of this set. Pinned by
-# `default_member_build_is_iroh_free` and
-# `netd_per_package_build_pulls_the_iroh_wan_plane` in
+# `default_member_build_is_iroh_free`,
+# `netd_per_package_build_pulls_the_iroh_wan_plane`, and
+# `the_heavy_members_stay_out_of_default_members` in
 # `crates/cerulion_hygiene/tests/dependency_rules_test.rs`: the default-members
 # resolve reaches no iroh-family package AND the per-package netd still ships wan.
 # Globs expand the same way as `members`; every
@@ -410,7 +412,10 @@ default-members = [
     # Desk-half identity layer (light, permissive; no rerun/DDS pull).
     "crates/cerulion_pairing",
     "crates/cerulion_telemetry",
-    "crates/test_fixtures/*",
+    # NOTE: `crates/test_fixtures/*` stay in `members` (not `default-members`)
+    # so a plain `cargo build` skips linking 50+ test-only cdylibs and probes.
+    # Build fixtures explicitly via `-p <fixture>` when running fixture tests;
+    # CI's `lint-clippy-extra` still lints every non-default workspace member.
     # The tiny permissive wire decoder is lean (thiserror only), so it
     # IS in the default set. `cerulion_link` is NOT — it pulls the iroh tree.
     "crates/cerulion_wire",
@@ -892,3 +897,17 @@ iceoryx2-pal-configuration = { git = "https://github.com/cerulion-inc/iceoryx2",
 iceoryx2-pal-os-api = { git = "https://github.com/cerulion-inc/iceoryx2", rev = "f8af8ffb7f4f2ade0b21ca107dc4a4ec46b27c17" }
 iceoryx2-pal-posix = { git = "https://github.com/cerulion-inc/iceoryx2", rev = "f8af8ffb7f4f2ade0b21ca107dc4a4ec46b27c17" }
 iceoryx2-pal-print = { git = "https://github.com/cerulion-inc/iceoryx2", rev = "f8af8ffb7f4f2ade0b21ca107dc4a4ec46b27c17" }
+
+# Trim debuginfo in dev and test builds (the test profile inherits from dev).
+# Keeps file:line backtraces for workspace crates while dropping multi-GB DWARF
+# variable tables from third-party dependencies and build scripts, matching
+# CI's CARGO_PROFILE_DEV_DEBUG=line-tables-only. Override for a debugger
+# session with CARGO_PROFILE_DEV_DEBUG=2.
+[profile.dev]
+debug = "line-tables-only"
+
+[profile.dev.package."*"]
+debug = false
+
+[profile.dev.build-override]
+debug = false

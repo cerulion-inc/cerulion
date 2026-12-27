@@ -25,6 +25,7 @@ cerulion_cli_engine = { workspace = true }
 cerulion_core = { workspace = true }
 ratatui = "0.30"
 crossterm = "0.29"
+ctrlc = { version = "3", features = ["termination"] }
 
 [dev-dependencies]
 ratatui = { version = "0.30", features = ["unstable-backend-writer"] }
