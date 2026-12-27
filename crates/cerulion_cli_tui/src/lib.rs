@@ -27,6 +27,7 @@ use event::EventResult;
 const MAX_ECHO_BATCH_PER_TURN: usize = 64;
 const WATCHDOG_POLL_INTERVAL: Duration = Duration::from_millis(25);
 const WATCHDOG_GRACE_PERIOD: Duration = Duration::from_millis(500);
+const WATCHDOG_RESTORE_TIMEOUT: Duration = Duration::from_millis(100);
 
 static STOP_REQUESTED: AtomicBool = AtomicBool::new(false);
 static SIGNAL_HANDLER: OnceLock<Result<(), String>> = OnceLock::new();
@@ -51,14 +52,16 @@ struct ShutdownWatchdog {
 }
 
 impl ShutdownWatchdog {
-    fn spawn() -> Self {
+    fn spawn() -> std::io::Result<Self> {
         let state = Arc::new((Mutex::new(false), Condvar::new()));
         let worker_state = Arc::clone(&state);
         let handle = std::thread::Builder::new()
             .name("tui-shutdown-watchdog".to_string())
-            .spawn(move || watchdog_loop(&worker_state))
-            .ok();
-        Self { state, handle }
+            .spawn(move || watchdog_loop(&worker_state))?;
+        Ok(Self {
+            state,
+            handle: Some(handle),
+        })
     }
 }
 
@@ -75,11 +78,31 @@ impl Drop for ShutdownWatchdog {
     }
 }
 
-// Watchdog fallback when a signal arrives while stdout is blocked on a stalled
-// reader: `ctrlc` installs its Unix handler with SA_RESTART, so a blocked write
-// in `terminal.draw` or `terminal::restore` will not return EINTR. After giving
-// the main thread a grace period to finish normal teardown, restore raw mode
-// via ioctl (which does not write to stdout) and exit cleanly with status 0.
+fn restore_screen_with_timeout(timeout: Duration) {
+    let (tx, rx) = std::sync::mpsc::sync_channel(1);
+    if std::thread::Builder::new()
+        .name("tui-watchdog-restore".to_string())
+        .spawn(move || {
+            let _ = crossterm::execute!(
+                std::io::stdout(),
+                crossterm::terminal::LeaveAlternateScreen,
+                crossterm::event::DisableMouseCapture,
+                crossterm::cursor::Show
+            );
+            let _ = tx.send(());
+        })
+        .is_ok()
+    {
+        let _ = rx.recv_timeout(timeout);
+    }
+}
+
+// Watchdog fallback when a signal arrives while shutdown is delayed (for
+// example during a slow refresh or while stdout is blocked on a stalled reader
+// under SA_RESTART). After giving the main thread a grace period to finish
+// normal teardown, restore raw mode via ioctl (which never writes to stdout),
+// attempt the remaining screen restore sequences with a bounded timeout so a
+// stalled stdout cannot hang shutdown, and exit cleanly with status 0.
 #[allow(clippy::disallowed_methods)]
 fn watchdog_loop(state: &(Mutex<bool>, Condvar)) {
     let (lock, cvar) = state;
@@ -92,6 +115,7 @@ fn watchdog_loop(state: &(Mutex<bool>, Condvar)) {
                 let remaining = deadline.saturating_duration_since(Instant::now());
                 if remaining.is_zero() {
                     let _ = crossterm::terminal::disable_raw_mode();
+                    restore_screen_with_timeout(WATCHDOG_RESTORE_TIMEOUT);
                     std::process::exit(0);
                 }
                 let (guard, _) = cvar
@@ -123,7 +147,13 @@ pub fn run() -> std::io::Result<()> {
     }
 
     let mut terminal = terminal::init()?;
-    let watchdog = ShutdownWatchdog::spawn();
+    let watchdog = match ShutdownWatchdog::spawn() {
+        Ok(watchdog) => watchdog,
+        Err(err) => {
+            let _ = terminal::restore(&mut terminal);
+            return Err(err);
+        }
+    };
     let mut app = App::new();
 
     // Load initial data (best-effort; errors just leave lists empty)
