@@ -468,7 +468,7 @@ pub async fn serve_endpoint(
         None => WirePlane::lazy(robot)
             .with_local_schema_provider(cerulion_netd::hygiene::default_socket_path()),
     };
-    serve_core(
+    let (served, teardown) = serve_core(
         &PlaneFiles::of(config),
         OpsHost::daemon_with_latch(config.estop_latch_file.clone(), access_clock.clone()),
         DAEMON_SERVER_NAME,
@@ -482,7 +482,36 @@ pub async fn serve_endpoint(
         Some(config.rcp.clone()),
         shutdown,
     )
-    .await
+    .await;
+    if let Some(teardown) = teardown {
+        teardown.finish().await;
+    }
+    served
+}
+
+/// Deferred teardown returned by [`serve_core`] so [`crate::host::BoundPlane::serve`]
+/// can close the QUIC endpoint (stopping any new `engage-estop` from arriving on
+/// open connections) before draining `rcpd_estop`, stopping the epoch poller,
+/// and dropping the ops plane and its receipt sink.
+pub(crate) struct CoreTeardown {
+    rcpd_estop: Option<Arc<crate::rcp::RcpdEstop>>,
+    poller: AbortOnDrop,
+    ops: Arc<OpsServing>,
+}
+
+impl CoreTeardown {
+    /// Drain any in-flight `clear-estop` sync, in-flight `engage-estop`, and
+    /// owed `estop` delivery to rcpd within [`crate::rcp::CONNECT_TIMEOUT`],
+    /// stop the epoch poller, and drop the ops plane.
+    pub(crate) async fn finish(self) {
+        if let Some(rcpd_estop) = self.rcpd_estop {
+            rcpd_estop.shut_down().await;
+        }
+        self.poller.stop().await;
+        tracing::info!("cerulion_remoted: the rcpd e-stop sender and the epoch poller are stopped");
+        // The ops plane and its receipt sink stay alive until the teardown ends.
+        drop(self.ops);
+    }
 }
 
 /// The serving core every entry shares (its endpoint already built + device-bound):
@@ -490,9 +519,8 @@ pub async fn serve_endpoint(
 /// claim/pair takes effect at the next accept with no restart), the ops plane with the
 /// `ops_host` verb set announcing `server_name`, the authorizer-wired wire plane over
 /// `base`, and, when `rcp` names the robot's rcpd, the rcp plane, then serve until
-/// `shutdown`. When [`serve_planes`] returns, after its shutdown stage, it ends
-/// the rcpd e-stop delivery in flight and stops the epoch poller, then returns
-/// what `serve_planes` returned.
+/// `shutdown`. Returns what [`serve_planes`] returned together with [`CoreTeardown`]
+/// so the caller can close the endpoint before draining the rcpd e-stop sender.
 #[allow(clippy::too_many_arguments)]
 pub(crate) async fn serve_core(
     files: &PlaneFiles,
@@ -507,7 +535,7 @@ pub(crate) async fn serve_core(
     base: WirePlane,
     rcp: Option<RcpLink>,
     shutdown: impl std::future::Future<Output = ()>,
-) -> Result<(), RemotedError> {
+) -> (Result<(), RemotedError>, Option<CoreTeardown>) {
     let shared =
         SharedTrust::new_with_clock(trust_store, device_index, mac_key, access_clock.clone());
     let classify = Arc::new(PairingAuthorizer::from_shared(shared.clone()));
@@ -539,46 +567,65 @@ pub(crate) async fn serve_core(
             rcpd.send_startup(&actor, lease.engage_seq());
         }
     }
-    let serving_holds = if server_name == DAEMON_SERVER_NAME {
-        let root = files
-            .beacon_facts_file
-            .parent()
-            .and_then(std::path::Path::parent)
-            .ok_or_else(|| RemotedError::Config("remote state has no parent directory".into()))?;
-        let path = crate::serving_hold::fence_path(root);
-        let holds = crate::serving_hold::ServingHolds::open(&path)
-            .map_err(|error| RemotedError::Ops(format!("opening remote serving hold: {error}")))?;
-        {
-            let lease = estop_lease.clone().ok_or_else(|| {
-                RemotedError::Config("owned daemon is missing its e-stop idle hold source".into())
-            })?;
-            holds
-                .register_source(Arc::new(move || lease.holds()))
-                .map_err(|error| RemotedError::Ops(format!("registering e-stop hold: {error}")))?;
-        }
-        if let Some(rcpd) = rcpd_estop.clone() {
-            holds
-                .register_source(Arc::new(move || rcpd.is_owing()))
-                .map_err(|error| {
-                    RemotedError::Ops(format!("registering owed delivery hold: {error}"))
+    let setup: Result<_, RemotedError> = (|| {
+        let serving_holds = if server_name == DAEMON_SERVER_NAME {
+            let root = files
+                .beacon_facts_file
+                .parent()
+                .and_then(std::path::Path::parent)
+                .ok_or_else(|| {
+                    RemotedError::Config("remote state has no parent directory".into())
                 })?;
+            let path = crate::serving_hold::fence_path(root);
+            let holds = crate::serving_hold::ServingHolds::open(&path).map_err(|error| {
+                RemotedError::Ops(format!("opening remote serving hold: {error}"))
+            })?;
+            {
+                let lease = estop_lease.clone().ok_or_else(|| {
+                    RemotedError::Config(
+                        "owned daemon is missing its e-stop idle hold source".into(),
+                    )
+                })?;
+                holds
+                    .register_source(Arc::new(move || lease.holds()))
+                    .map_err(|error| {
+                        RemotedError::Ops(format!("registering e-stop hold: {error}"))
+                    })?;
+            }
+            if let Some(rcpd) = rcpd_estop.clone() {
+                holds
+                    .register_source(Arc::new(move || rcpd.is_owing()))
+                    .map_err(|error| {
+                        RemotedError::Ops(format!("registering owed delivery hold: {error}"))
+                    })?;
+            }
+            Some(holds)
+        } else {
+            None
+        };
+        let ops = Arc::new(
+            OpsServing::for_host(
+                ops_host,
+                shared,
+                sessions,
+                access_clock.clone(),
+                &files.receipt_file,
+                files.log_root.clone(),
+                server_name,
+            )?
+            .with_serving_holds(serving_holds),
+        );
+        Ok(ops)
+    })();
+    let ops = match setup {
+        Ok(ops) => ops,
+        Err(err) => {
+            if let Some(rcpd_estop) = rcpd_estop {
+                rcpd_estop.shut_down().await;
+            }
+            return (Err(err), None);
         }
-        Some(holds)
-    } else {
-        None
     };
-    let ops = Arc::new(
-        OpsServing::for_host(
-            ops_host,
-            shared,
-            sessions,
-            access_clock.clone(),
-            &files.receipt_file,
-            files.log_root.clone(),
-            server_name,
-        )?
-        .with_serving_holds(serving_holds),
-    );
 
     // Install the SAME `PairingAuthorizer` as the wire plane's per-demand
     // authorization gate (this line is the wiring a daemon-level test pins). The serving
@@ -646,15 +693,16 @@ pub(crate) async fn serve_core(
     )
     .await;
     // `serve_planes` ran the ops plane's shutdown stage before it returned,
-    // failed or not; the teardown below runs either way.
-    if let Some(rcpd_estop) = rcpd_estop {
-        rcpd_estop.shut_down().await;
-    }
-    poller.stop().await;
-    tracing::info!("cerulion_remoted: the rcpd e-stop sender and the epoch poller are stopped");
-    // The ops plane and its receipt sink stay alive until the teardown ends.
-    drop(ops);
-    served
+    // failed or not; the caller closes the endpoint and runs `teardown.finish()`
+    // either way.
+    (
+        served,
+        Some(CoreTeardown {
+            rcpd_estop,
+            poller,
+            ops,
+        }),
+    )
 }
 
 /// A spawned task aborted when this guard drops.

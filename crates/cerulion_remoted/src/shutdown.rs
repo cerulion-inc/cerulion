@@ -197,11 +197,14 @@ pub(crate) const ENDPOINT_CLOSE_ALLOWANCE: Duration = Duration::from_secs(3);
 const SCHEDULING_ALLOWANCE: Duration = Duration::from_secs(4);
 
 /// The default hard-exit deadline, 30 s, chosen as the sum of nominal shares
-/// one after another: the stage's participants (18 s), the wait for the task
-/// of an rcpd e-stop delivery that the stop has already ended, which gives the
-/// delivery no more time (5 s), the endpoint close (at most 3 s) and
-/// scheduling (4 s). The rcpd delivery wait and the endpoint close are held to
-/// their shares. The other shares bound no real work and the sum proves no
+/// one after another: the stage's participants (18 s), the endpoint close (at
+/// most 3 s, which closes open connections before the rcpd drain so no new
+/// `engage-estop` can be accepted after the drain), the rcpd e-stop shutdown
+/// wait (at most 5 s: up to 3 s to drain any in-flight committed `clear-estop`,
+/// in-flight `engage-estop`, and owed `estop` delivery with zero delay when
+/// idle, plus at least 2 s for cancellation and MCP session `DELETE` cleanup),
+/// and scheduling (4 s). The endpoint close and the rcpd delivery wait are held
+/// to their shares. The other shares bound no real work and the sum proves no
 /// cleanup completed: a participant may keep awaiting work past any of them,
 /// and that work stays pending until the process exits. Past the deadline, or
 /// on a second stop signal, the binary ends the process with exit status 4,

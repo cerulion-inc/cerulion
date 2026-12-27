@@ -914,3 +914,383 @@ async fn embedded_teleop_refuses_clear_estop_when_shutdown_flag_set() {
         .expect("embedded BoundPlane::serve returned Ok");
     bounded("desk close", desk.close()).await;
 }
+
+/// Stand-in rcpd HTTP/MCP server that tracks `estopped` state and can hold one
+/// `estop_clear` or `estop` tool call on a `Notify` gate for deterministic
+/// shutdown-drain tests.
+struct StandInRcpd {
+    addr: std::net::SocketAddr,
+    estopped: Arc<std::sync::atomic::AtomicBool>,
+    estop_calls: Arc<std::sync::atomic::AtomicUsize>,
+    clear_arrived: Arc<tokio::sync::Notify>,
+    release_clear: Arc<tokio::sync::Notify>,
+    estop_arrived: Arc<tokio::sync::Notify>,
+    release_estop: Arc<tokio::sync::Notify>,
+    stop_tx: Option<oneshot::Sender<()>>,
+    task: Option<tokio::task::JoinHandle<()>>,
+}
+
+impl StandInRcpd {
+    async fn start(hold_clear: bool, hold_estop: bool) -> Self {
+        use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
+        use tokio::io::{AsyncReadExt, AsyncWriteExt};
+
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let addr = listener.local_addr().unwrap();
+        let estopped = Arc::new(AtomicBool::new(false));
+        let estop_calls = Arc::new(AtomicUsize::new(0));
+        let clear_arrived = Arc::new(tokio::sync::Notify::new());
+        let release_clear = Arc::new(tokio::sync::Notify::new());
+        let estop_arrived = Arc::new(tokio::sync::Notify::new());
+        let release_estop = Arc::new(tokio::sync::Notify::new());
+        let (stop_tx, mut stop_rx) = oneshot::channel::<()>();
+
+        let estopped_srv = Arc::clone(&estopped);
+        let estop_calls_srv = Arc::clone(&estop_calls);
+        let clear_arrived_srv = Arc::clone(&clear_arrived);
+        let release_clear_srv = Arc::clone(&release_clear);
+        let estop_arrived_srv = Arc::clone(&estop_arrived);
+        let release_estop_srv = Arc::clone(&release_estop);
+
+        let task = tokio::spawn(async move {
+            loop {
+                tokio::select! {
+                    _ = &mut stop_rx => break,
+                    accepted = listener.accept() => {
+                        let Ok((mut stream, _)) = accepted else { break };
+                        let estopped = Arc::clone(&estopped_srv);
+                        let estop_calls = Arc::clone(&estop_calls_srv);
+                        let clear_arrived = Arc::clone(&clear_arrived_srv);
+                        let release_clear = Arc::clone(&release_clear_srv);
+                        let estop_arrived = Arc::clone(&estop_arrived_srv);
+                        let release_estop = Arc::clone(&release_estop_srv);
+                        tokio::spawn(async move {
+                            let mut buf = Vec::with_capacity(1024);
+                            let mut tmp = [0u8; 1024];
+                            let header_end = loop {
+                                let n = stream.read(&mut tmp).await.unwrap_or(0);
+                                if n == 0 {
+                                    return;
+                                }
+                                buf.extend_from_slice(&tmp[..n]);
+                                if let Some(pos) = buf.windows(4).position(|w| w == b"\r\n\r\n") {
+                                    break pos + 4;
+                                }
+                            };
+                            let headers = String::from_utf8_lossy(&buf[..header_end]);
+                            let content_len: usize = headers
+                                .lines()
+                                .find_map(|line| {
+                                    let (k, v) = line.split_once(':')?;
+                                    k.eq_ignore_ascii_case("content-length")
+                                        .then(|| v.trim().parse().ok())
+                                        .flatten()
+                                })
+                                .unwrap_or(0);
+                            while buf.len() < header_end + content_len {
+                                let n = stream.read(&mut tmp).await.unwrap_or(0);
+                                if n == 0 {
+                                    break;
+                                }
+                                buf.extend_from_slice(&tmp[..n]);
+                            }
+                            let req = String::from_utf8_lossy(&buf).to_string();
+                            if req.starts_with("DELETE ") {
+                                let _ = stream
+                                    .write_all(b"HTTP/1.1 200 OK\r\ncontent-length: 0\r\n\r\n")
+                                    .await;
+                                return;
+                            }
+                            if req.contains("\"method\":\"initialize\"") {
+                                let body = r#"{"jsonrpc":"2.0","id":0,"result":{"protocolVersion":"2025-11-25"}}"#;
+                                let resp = format!(
+                                    "HTTP/1.1 200 OK\r\ncontent-type: application/json\r\nmcp-session-id: s1\r\ncontent-length: {}\r\n\r\n{}",
+                                    body.len(),
+                                    body
+                                );
+                                let _ = stream.write_all(resp.as_bytes()).await;
+                                return;
+                            }
+                            if req.contains("\"method\":\"notifications/initialized\"") {
+                                let _ = stream
+                                    .write_all(b"HTTP/1.1 202 Accepted\r\ncontent-length: 0\r\n\r\n")
+                                    .await;
+                                return;
+                            }
+                            if req.contains("\"name\":\"estop_clear\"") {
+                                estopped.store(false, Ordering::SeqCst);
+                                clear_arrived.notify_one();
+                                if hold_clear {
+                                    release_clear.notified().await;
+                                }
+                                let body = r#"{"jsonrpc":"2.0","id":1,"result":{"content":[{"type":"text","text":"{\"estopped\":false}"}]}}"#;
+                                let resp = format!(
+                                    "HTTP/1.1 200 OK\r\ncontent-type: application/json\r\ncontent-length: {}\r\n\r\n{}",
+                                    body.len(),
+                                    body
+                                );
+                                let _ = stream.write_all(resp.as_bytes()).await;
+                                return;
+                            }
+                            if req.contains("\"name\":\"estop\"") {
+                                estop_arrived.notify_one();
+                                if hold_estop {
+                                    release_estop.notified().await;
+                                }
+                                estopped.store(true, Ordering::SeqCst);
+                                estop_calls.fetch_add(1, Ordering::SeqCst);
+                                let body = r#"{"jsonrpc":"2.0","id":1,"result":{"content":[{"type":"text","text":"{\"estopped\":true,\"graph_acknowledged\":true}"}]}}"#;
+                                let resp = format!(
+                                    "HTTP/1.1 200 OK\r\ncontent-type: application/json\r\ncontent-length: {}\r\n\r\n{}",
+                                    body.len(),
+                                    body
+                                );
+                                let _ = stream.write_all(resp.as_bytes()).await;
+                            }
+                        });
+                    }
+                }
+            }
+        });
+
+        Self {
+            addr,
+            estopped,
+            estop_calls,
+            clear_arrived,
+            release_clear,
+            estop_arrived,
+            release_estop,
+            stop_tx: Some(stop_tx),
+            task: Some(task),
+        }
+    }
+
+    async fn stop(mut self) {
+        if let Some(tx) = self.stop_tx.take() {
+            let _ = tx.send(());
+        }
+        if let Some(task) = self.task.take() {
+            let _ = task.await;
+        }
+    }
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+#[serial]
+async fn daemon_shutdown_drains_overtaken_clear_sync_and_leaves_rcpd_engaged() {
+    use std::sync::atomic::Ordering;
+
+    const ROBOT_SEED_DRAIN: u8 = 0x91;
+    const DESK_SEED_DRAIN: u8 = 0x92;
+
+    let root = tempfile::tempdir().unwrap();
+    provision(
+        root.path(),
+        public(ROBOT_SEED_DRAIN),
+        &[public(DESK_SEED_DRAIN)],
+    );
+    let rcpd = StandInRcpd::start(true, false).await;
+    let mut config = RemotedConfig::from_state_root(root.path(), RelayConfig::Disabled, false);
+    config.rcp.addr = rcpd.addr;
+    std::fs::write(&config.rcp.token_file, "CERULION_RCP_TOKEN=test-token\n").unwrap();
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::PermissionsExt;
+        std::fs::set_permissions(
+            &config.rcp.token_file,
+            std::fs::Permissions::from_mode(0o600),
+        )
+        .unwrap();
+    }
+    let latch_path = config.estop_latch_file.clone();
+
+    let bound = bounded(
+        "bind daemon plane",
+        config.daemon_plane().bind(&MemoryKeys {
+            seed: ROBOT_SEED_DRAIN,
+        }),
+    )
+    .await
+    .expect("daemon plane binds");
+    let robot_addr = loopback_addr(bound.endpoint_id(), &bound.bound_sockets());
+
+    let (stop_tx, stop_rx) = oneshot::channel::<()>();
+    let serve_task = tokio::spawn(async move {
+        bound
+            .serve(async move {
+                let _ = stop_rx.await;
+            })
+            .await
+    });
+
+    let desk = disabled_endpoint([DESK_SEED_DRAIN; 32]).await;
+    let (_conn1, mut client1) = open_ops_client(&desk, robot_addr.clone()).await;
+    let (_conn2, mut client2) = open_ops_client(&desk, robot_addr).await;
+
+    // 1. Engage e-stop and wait for stand-in rcpd to receive it.
+    let engaged = bounded(
+        "initial engage-estop",
+        tokio::task::spawn_blocking(move || {
+            let res = client1.call("engage-estop", serde_json::json!({})).unwrap();
+            (client1, res)
+        }),
+    )
+    .await
+    .unwrap();
+    let mut client1 = engaged.0;
+    assert_eq!(engaged.1["engaged"], true);
+    bounded("initial estop reaches rcpd", rcpd.estop_arrived.notified()).await;
+
+    // 2. Start clear-estop on client1; hold estop_clear inside stand-in rcpd.
+    let clear_task =
+        tokio::task::spawn_blocking(move || client1.call("clear-estop", serde_json::json!({})));
+    bounded("estop_clear reaches rcpd", rcpd.clear_arrived.notified()).await;
+    assert!(
+        !rcpd.estopped.load(Ordering::SeqCst),
+        "stand-in rcpd observed estop_clear"
+    );
+
+    // 3. Overtake with a newer engage-estop on client2 while clear_sync is in flight.
+    let overtake = bounded(
+        "overtaking engage-estop",
+        tokio::task::spawn_blocking(move || {
+            client2
+                .call("engage-estop", serde_json::json!({"reason": "overtake"}))
+                .unwrap()
+        }),
+    )
+    .await
+    .unwrap();
+    assert_eq!(overtake["engaged"], true);
+    assert!(
+        latch_path.exists(),
+        "overtaking engage must persist estop.latch"
+    );
+
+    // 4. Trigger real daemon shutdown, then release the held estop_clear response.
+    stop_tx.send(()).unwrap();
+    rcpd.release_clear.notify_one();
+
+    bounded("daemon serve finishes", serve_task)
+        .await
+        .unwrap()
+        .expect("daemon BoundPlane::serve returned Ok");
+    let _ = bounded("clear-estop call settles", clear_task).await;
+
+    assert!(
+        rcpd.estopped.load(Ordering::SeqCst),
+        "rcpd must be engaged before daemon exits after overtaken clear_sync"
+    );
+    assert!(
+        latch_path.exists(),
+        "estop.latch must remain engaged on disk"
+    );
+    bounded("desk close", desk.close()).await;
+    rcpd.stop().await;
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+#[serial]
+async fn daemon_shutdown_delivers_engage_estop_accepted_after_shutdown_flag() {
+    use std::sync::atomic::Ordering;
+
+    const ROBOT_SEED_POST: u8 = 0x93;
+    const DESK_SEED_POST: u8 = 0x94;
+
+    let root = tempfile::tempdir().unwrap();
+    provision(
+        root.path(),
+        public(ROBOT_SEED_POST),
+        &[public(DESK_SEED_POST)],
+    );
+    let rcpd = StandInRcpd::start(false, true).await;
+    let mut config = RemotedConfig::from_state_root(root.path(), RelayConfig::Disabled, false);
+    config.rcp.addr = rcpd.addr;
+    std::fs::write(&config.rcp.token_file, "CERULION_RCP_TOKEN=test-token\n").unwrap();
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::PermissionsExt;
+        std::fs::set_permissions(
+            &config.rcp.token_file,
+            std::fs::Permissions::from_mode(0o600),
+        )
+        .unwrap();
+    }
+    let latch_path = config.estop_latch_file.clone();
+
+    let (teardown_entered_tx, teardown_entered_rx) = oneshot::channel::<()>();
+    let (release_teardown_tx, release_teardown_rx) = oneshot::channel::<()>();
+    let bound = bounded(
+        "bind daemon plane",
+        config.daemon_plane().bind(&MemoryKeys {
+            seed: ROBOT_SEED_POST,
+        }),
+    )
+    .await
+    .expect("daemon plane binds")
+    .with_before_outbound_drop_gate_for_test(teardown_entered_tx, release_teardown_rx);
+    let robot_addr = loopback_addr(bound.endpoint_id(), &bound.bound_sockets());
+
+    let (stop_tx, stop_rx) = oneshot::channel::<()>();
+    let serve_task = tokio::spawn(async move {
+        bound
+            .serve(async move {
+                let _ = stop_rx.await;
+            })
+            .await
+    });
+
+    let desk = disabled_endpoint([DESK_SEED_POST; 32]).await;
+    let (_conn, mut client) = open_ops_client(&desk, robot_addr).await;
+
+    // 1. Trigger daemon shutdown and pause after ShutdownFlag is set, while
+    //    the ops endpoint is still open.
+    stop_tx.send(()).unwrap();
+    bounded("serve enters teardown gate", teardown_entered_rx)
+        .await
+        .expect("serve reached teardown gate");
+
+    // 2. Accept engage-estop after the shutdown flag is set.
+    let engaged = bounded(
+        "post-shutdown engage-estop",
+        tokio::task::spawn_blocking(move || {
+            client
+                .call(
+                    "engage-estop",
+                    serde_json::json!({"reason": "post-shutdown"}),
+                )
+                .unwrap()
+        }),
+    )
+    .await
+    .unwrap();
+    assert_eq!(engaged["engaged"], true);
+    assert!(latch_path.exists());
+
+    // 3. Release daemon teardown immediately so endpoint.close() + RcpdEstop::shut_down()
+    //    race with the in-flight estop delivery to rcpd, then let rcpd answer.
+    release_teardown_tx.send(()).unwrap();
+    bounded(
+        "post-shutdown estop reaches rcpd",
+        rcpd.estop_arrived.notified(),
+    )
+    .await;
+    rcpd.release_estop.notify_one();
+
+    bounded("daemon serve finishes", serve_task)
+        .await
+        .unwrap()
+        .expect("daemon BoundPlane::serve returned Ok");
+
+    assert!(
+        rcpd.estopped.load(Ordering::SeqCst),
+        "rcpd must be engaged before daemon exits after post-shutdown engage-estop"
+    );
+    assert!(
+        rcpd.estop_calls.load(Ordering::SeqCst) >= 1,
+        "rcpd must have completed at least one estop tool call"
+    );
+    bounded("desk close", desk.close()).await;
+    rcpd.stop().await;
+}

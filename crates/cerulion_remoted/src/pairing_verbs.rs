@@ -750,6 +750,10 @@ impl VerbHandler for EngageEstopVerb {
         // 1. Flip the in-memory latch immediately with zero disk I/O so Act
         //    verbs and RCP calls stop at once and we obtain a monotonic
         //    generation that orders downstream rcpd delivery against clears.
+        //    Hold an in-flight guard across memory engage + rcpd dispatch (but
+        //    not disk persistence) so graceful daemon shutdown drains this
+        //    engage to rcpd even if shutdown overlaps it.
+        let in_flight = self.rcpd.as_ref().map(|rcpd| rcpd.in_flight_guard());
         let (safe, engage_gen) = self.lease.engage_in_memory(&caller.id);
         if let Some(notifier) = &self.estop_notifier {
             notifier.sync();
@@ -768,6 +772,7 @@ impl VerbHandler for EngageEstopVerb {
                 ),
             }
         }
+        drop(in_flight);
         tracing::warn!(by = %caller.id, "cerulion_remoted: e-stop ENGAGED (safety floor)");
         // 3. Ask Flashback on a detached thread (non-blocking, best-effort).
         self.capture.ask(&caller.id);

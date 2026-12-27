@@ -869,7 +869,7 @@ impl BoundPlane {
                 let _ = signal_daemon_shutdown(gate).await;
             }
         };
-        let result = crate::daemon::serve_core(
+        let (result, teardown) = crate::daemon::serve_core(
             &plane.files,
             ops_host,
             server_name,
@@ -894,9 +894,14 @@ impl BoundPlane {
         }
         // Local readers settle on this runtime; keep its drivers running while
         // the blocking control threads join, including current-thread hosts.
-        tokio::task::spawn_blocking(move || drop(outbound))
+        let outbound_res = tokio::task::spawn_blocking(move || drop(outbound))
             .await
-            .map_err(|_| RemotedError::Config("outbound control shutdown failed".into()))?;
+            .map_err(|_| RemotedError::Config("outbound control shutdown failed".into()));
+        // Close the endpoint BEFORE draining `rcpd_estop` so no new
+        // `engage-estop` can be accepted on any open connection after the
+        // drain begins, while any `engage-estop` accepted during the shutdown
+        // stage or before `endpoint.close()` is covered by the drain.
+        //
         // The close's first poll, here on the serve task, sends CONNECTION_CLOSE
         // on every connection; the rest waits for peers to acknowledge it. The
         // serve keeps driving that one close until it finishes or the allowance
@@ -919,6 +924,10 @@ impl BoundPlane {
                  returning while it continues on its own task until the runtime stops"
             );
         }
+        if let Some(teardown) = teardown {
+            teardown.finish().await;
+        }
+        outbound_res?;
         result
     }
 }
