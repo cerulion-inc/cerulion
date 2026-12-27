@@ -484,6 +484,12 @@ pub async fn serve_endpoint(
     )
     .await;
     if let Some(teardown) = teardown {
+        // Close the borrowed endpoint before draining `rcpd_estop` so no new
+        // `engage-estop` can be accepted on open connections after the drain
+        // begins (matching `BoundPlane::serve`). `Endpoint::close` is
+        // idempotent for callers that also close the endpoint afterwards.
+        let _ =
+            tokio::time::timeout(crate::shutdown::ENDPOINT_CLOSE_ALLOWANCE, endpoint.close()).await;
         teardown.finish().await;
     }
     served

@@ -200,9 +200,11 @@ const SCHEDULING_ALLOWANCE: Duration = Duration::from_secs(4);
 /// one after another: the stage's participants (18 s), the endpoint close (at
 /// most 3 s, which closes open connections before the rcpd drain so no new
 /// `engage-estop` can be accepted after the drain), the rcpd e-stop shutdown
-/// wait (at most 5 s: up to 3 s to drain any in-flight committed `clear-estop`,
-/// in-flight `engage-estop`, and owed `estop` delivery with zero delay when
-/// idle, plus at least 2 s for cancellation and MCP session `DELETE` cleanup),
+/// wait (at most 5 s: up to 3 s to drain any in-flight committed `clear-estop`
+/// (whose remaining wait is capped to 1 s during drain so at least 2 s remain
+/// for any owed `estop` delivery) plus in-flight `engage-estop` and owed
+/// `estop` deliveries with zero delay when idle, and at least 2 s for
+/// cancellation and MCP session `DELETE` cleanup),
 /// and scheduling (4 s). The endpoint close and the rcpd delivery wait are held
 /// to their shares. The other shares bound no real work and the sum proves no
 /// cleanup completed: a participant may keep awaiting work past any of them,

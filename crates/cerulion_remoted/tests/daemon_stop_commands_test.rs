@@ -1294,3 +1294,133 @@ async fn daemon_shutdown_delivers_engage_estop_accepted_after_shutdown_flag() {
     bounded("desk close", desk.close()).await;
     rcpd.stop().await;
 }
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+#[serial]
+async fn daemon_shutdown_cuts_off_slow_overtaken_clear_sync_held_past_drain_and_leaves_rcpd_engaged(
+) {
+    use std::sync::atomic::Ordering;
+
+    const ROBOT_SEED_SLOW: u8 = 0x95;
+    const DESK_SEED_SLOW: u8 = 0x96;
+
+    let root = tempfile::tempdir().unwrap();
+    provision(
+        root.path(),
+        public(ROBOT_SEED_SLOW),
+        &[public(DESK_SEED_SLOW)],
+    );
+    // Hold estop_clear indefinitely (past the 3 s drain bound) so the clear
+    // can ONLY settle inside shutdown via `OPS_ESTOP_SHUTDOWN_CLEAR_CUTOFF`.
+    let rcpd = StandInRcpd::start(true, false).await;
+    let mut config = RemotedConfig::from_state_root(root.path(), RelayConfig::Disabled, false);
+    config.rcp.addr = rcpd.addr;
+    std::fs::write(&config.rcp.token_file, "CERULION_RCP_TOKEN=test-token\n").unwrap();
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::PermissionsExt;
+        std::fs::set_permissions(
+            &config.rcp.token_file,
+            std::fs::Permissions::from_mode(0o600),
+        )
+        .unwrap();
+    }
+    let latch_path = config.estop_latch_file.clone();
+
+    let bound = bounded(
+        "bind daemon plane",
+        config.daemon_plane().bind(&MemoryKeys {
+            seed: ROBOT_SEED_SLOW,
+        }),
+    )
+    .await
+    .expect("daemon plane binds");
+    let robot_addr = loopback_addr(bound.endpoint_id(), &bound.bound_sockets());
+
+    let (stop_tx, stop_rx) = oneshot::channel::<()>();
+    let serve_task = tokio::spawn(async move {
+        bound
+            .serve(async move {
+                let _ = stop_rx.await;
+            })
+            .await
+    });
+
+    let desk = disabled_endpoint([DESK_SEED_SLOW; 32]).await;
+    let (_conn1, mut client1) = open_ops_client(&desk, robot_addr.clone()).await;
+    let (_conn2, mut client2) = open_ops_client(&desk, robot_addr).await;
+
+    // 1. Engage e-stop and wait for stand-in rcpd to latch.
+    let engaged = bounded(
+        "initial engage-estop",
+        tokio::task::spawn_blocking(move || {
+            let res = client1.call("engage-estop", serde_json::json!({})).unwrap();
+            (client1, res)
+        }),
+    )
+    .await
+    .unwrap();
+    let mut client1 = engaged.0;
+    assert_eq!(engaged.1["engaged"], true);
+    bounded("initial estop reaches rcpd", rcpd.estop_arrived.notified()).await;
+
+    // 2. Start clear-estop; estop_clear reaches rcpd and clears it, and the
+    //    stand-in holds the response past the 3 s drain bound (never released
+    //    until after daemon exit).
+    let clear_task =
+        tokio::task::spawn_blocking(move || client1.call("clear-estop", serde_json::json!({})));
+    bounded("estop_clear reaches rcpd", rcpd.clear_arrived.notified()).await;
+    assert!(
+        !rcpd.estopped.load(Ordering::SeqCst),
+        "stand-in rcpd observed estop_clear"
+    );
+
+    // 3. Overtake with a newer engage-estop while estop_clear's response is
+    //    still held.
+    let overtake = bounded(
+        "overtaking engage-estop",
+        tokio::task::spawn_blocking(move || {
+            client2
+                .call("engage-estop", serde_json::json!({"reason": "overtake"}))
+                .unwrap()
+        }),
+    )
+    .await
+    .unwrap();
+    assert_eq!(overtake["engaged"], true);
+    assert!(
+        latch_path.exists(),
+        "overtaking engage must persist estop.latch"
+    );
+
+    // 4. Trigger real daemon shutdown WITHOUT releasing estop_clear's response.
+    //    The 1 s clear cutoff must cancel the held clear_sync, run
+    //    RestoreOnOvertake, and deliver the owed estop to rcpd inside the 3 s
+    //    drain before stop is set and before BoundPlane::serve returns.
+    let shutdown_started = Instant::now();
+    stop_tx.send(()).unwrap();
+
+    bounded("daemon serve finishes with held clear cut off", serve_task)
+        .await
+        .unwrap()
+        .expect("daemon BoundPlane::serve returned Ok");
+    let shutdown_elapsed = shutdown_started.elapsed();
+    assert!(
+        shutdown_elapsed < Duration::from_secs(5),
+        "daemon shutdown with held clear_sync must stay within the 5 s rcpd share, took {shutdown_elapsed:?}"
+    );
+    assert!(
+        rcpd.estopped.load(Ordering::SeqCst),
+        "rcpd must be engaged before daemon exits even when estop_clear response is held past 3 s"
+    );
+    assert!(
+        latch_path.exists(),
+        "estop.latch must remain engaged on disk"
+    );
+
+    // Release the held response so the client task cleans up cleanly.
+    rcpd.release_clear.notify_one();
+    let _ = bounded("clear-estop call settles", clear_task).await;
+    bounded("desk close", desk.close()).await;
+    rcpd.stop().await;
+}

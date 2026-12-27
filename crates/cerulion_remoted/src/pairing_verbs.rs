@@ -919,6 +919,11 @@ impl VerbHandler for ClearEstopVerb {
                 .to_classed(),
             ));
         }
+        // Acquire the rcpd in-flight guard BEFORE local commit so graceful
+        // shutdown drain never observes an idle gap between local commit,
+        // `notifier.sync()`, and `rcpd.clear_sync(...)`. Dropped automatically
+        // on any error or refusal before `clear_sync` takes ownership.
+        let rcpd_in_flight = self.rcpd.as_ref().map(|rcpd| rcpd.in_flight_guard());
         let outcome = match self.shutdown.as_deref() {
             Some(flag) => self.lease.clear_with_shutdown(Some(flag)),
             None => self.lease.clear(),
@@ -951,19 +956,26 @@ impl VerbHandler for ClearEstopVerb {
                 return Err(crate::act_verbs::shutdown_refusal(verbs::CLEAR_ESTOP));
             }
         }
-        let rcpd_status = if let Some(rcpd) = &self.rcpd {
+        let rcpd_status = if let (Some(rcpd), Some(in_flight)) = (&self.rcpd, rcpd_in_flight) {
             if committed_local {
-                Some(rcpd.clear_sync(&clearer, reason, outcome.seen_seq, &self.lease))
+                Some(rcpd.clear_sync_with_guard(
+                    &clearer,
+                    reason,
+                    outcome.seen_seq,
+                    &self.lease,
+                    in_flight,
+                ))
             } else {
                 if crate::act_verbs::is_shutting_down(self.shutdown.as_deref()) {
                     return Err(crate::act_verbs::shutdown_refusal(verbs::CLEAR_ESTOP));
                 }
-                let status = rcpd.clear_sync_for_retry(
+                let status = rcpd.clear_sync_for_retry_with_guard(
                     &clearer,
                     reason,
                     outcome.seen_seq,
                     &self.lease,
                     self.shutdown.clone(),
+                    in_flight,
                 );
                 if status.refused_for_shutdown {
                     return Err(crate::act_verbs::shutdown_refusal(verbs::CLEAR_ESTOP));

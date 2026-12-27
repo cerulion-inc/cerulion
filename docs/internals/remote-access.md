@@ -943,13 +943,18 @@ calling `CoreTeardown::finish` -> `RcpdEstop::shut_down`, so no new
 `engage-estop` can be accepted on any open connection after the drain begins,
 while any `engage-estop` accepted during the shutdown stage or before
 `endpoint.close()` is covered by the drain. `RcpdEstop::shut_down` first drains
-any in-flight committed `clear_sync`, in-flight `engage-estop` dispatch, and
-owed `estop` delivery within `OPS_ESTOP_SHUTDOWN_DRAIN` (3 s; zero delay when
-nothing is in flight or owed) so an overtaken `clear_sync` or post-shutdown
-`engage-estop` delivers `estop` to rcpd before exit. It then sets `stop = true`
-and awaits any still-running delivery task within the remaining share of
-`CONNECT_TIMEOUT` (5 s total, leaving at least `OPS_ESTOP_DELETE`, 2 s, for
-session `DELETE`), keeping total teardown inside `DEFAULT_HARD_EXIT` (30 s).
+any in-flight committed `clear_sync` (counted in flight from before local commit
+through `notifier.sync()`, `clear_sync`, and `RestoreOnOvertake`), in-flight
+`engage-estop` dispatch, and owed `estop` delivery within
+`OPS_ESTOP_SHUTDOWN_DRAIN` (3 s; zero delay when nothing is in flight or owed).
+During drain, any in-flight `clear_sync`'s remaining wait is capped to
+`OPS_ESTOP_SHUTDOWN_CLEAR_CUTOFF` (1 s) so its `RestoreOnOvertake` runs with at
+least 2 s remaining in the drain window for an owed `estop` delivery to reach
+rcpd before exit (without rolling back the committed clear). It then sets
+`stop = true` and awaits any still-running delivery task within the remaining
+share of `CONNECT_TIMEOUT` (5 s total, leaving at least `OPS_ESTOP_DELETE`,
+2 s, for session `DELETE`), keeping total teardown inside `DEFAULT_HARD_EXIT`
+(30 s).
 If rcpd stays unreachable past the 3 s drain bound or the daemon exits hard
 (SIGKILL, crash, or hard-exit `_exit(4)`), `estop.latch` remains engaged on
 disk and the next daemon startup reconciles rcpd via `send_startup`. A `Running`
