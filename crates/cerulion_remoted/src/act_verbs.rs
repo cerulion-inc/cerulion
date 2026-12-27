@@ -512,19 +512,26 @@ fn is_shutting_down(shutdown: Option<&AtomicBool>) -> bool {
 /// waits unboundedly if the lock is unexpectedly stalled.
 pub(crate) const SHUTDOWN_LOCK_BOUND: Duration = Duration::from_millis(250);
 
+/// Poll interval while waiting asynchronously for an in-flight act-verb send
+/// to release [`EstopLease`]'s lock during daemon shutdown.
+const SHUTDOWN_LOCK_POLL: Duration = Duration::from_millis(1);
+
 /// Daemon shutdown gate serialized with [`EstopLease`]'s send-gate lock.
 ///
 /// Act verbs read [`flag`](Self::flag) while holding `lease.lock()` inside
 /// [`send_unless_blocked_or_defer`] (the same mutex held across every
 /// `topic-publish` and `service-call` send). Signaling shutdown first sets
-/// `flag` so watchers stop, new requests are refused, and queued senders
-/// cannot starve the mutex, then acquires `lease.lock()` (bounded by
-/// [`SHUTDOWN_LOCK_BOUND`]) to drain any single send already holding the lock
-/// and records `committed` under that lock before returning.
+/// `flag` synchronously so watchers stop, new requests are refused, and queued
+/// senders cannot starve the mutex, then acquires `lease.lock()` within a
+/// single shared [`SHUTDOWN_LOCK_BOUND`] deadline across all callers to drain
+/// any single send already holding the lock and records `committed` under that
+/// lock before returning.
 #[derive(Clone)]
 pub(crate) struct DaemonShutdownGate {
     flag: Arc<AtomicBool>,
     committed: Arc<AtomicBool>,
+    deadline: Arc<OnceLock<Instant>>,
+    warned_timeout: Arc<AtomicBool>,
     lease: EstopLease,
 }
 
@@ -533,6 +540,8 @@ impl DaemonShutdownGate {
         Self {
             flag: Arc::new(AtomicBool::new(false)),
             committed: Arc::new(AtomicBool::new(false)),
+            deadline: Arc::new(OnceLock::new()),
+            warned_timeout: Arc::new(AtomicBool::new(false)),
             lease,
         }
     }
@@ -548,10 +557,18 @@ impl DaemonShutdownGate {
         self.committed.load(std::sync::atomic::Ordering::Acquire)
     }
 
+    /// Mark shutdown requested synchronously with a plain atomic store and
+    /// latch the single shared deadline `Instant::now() + max_wait` if it has
+    /// not been started yet.
+    fn request_with_bound(&self, max_wait: Duration) -> Instant {
+        self.flag.store(true, std::sync::atomic::Ordering::Release);
+        *self.deadline.get_or_init(|| Instant::now() + max_wait)
+    }
+
     /// Mark shutdown requested synchronously with a plain atomic store,
     /// without waiting for a blocking worker or acquiring `lease.lock()`.
     pub(crate) fn request(&self) {
-        self.flag.store(true, std::sync::atomic::Ordering::Release);
+        let _ = self.request_with_bound(SHUTDOWN_LOCK_BOUND);
     }
 
     /// Non-blocking path for async callers and `Drop`: sets `flag`
@@ -571,48 +588,67 @@ impl DaemonShutdownGate {
         true
     }
 
-    /// Request shutdown and synchronize with the send gate by acquiring
-    /// `lease.lock()` within `max_wait`, guaranteeing any send already holding
-    /// the lock completes before returning and no subsequent send can start.
-    /// Returns `true` if synchronized under the lock, or `false` if `max_wait`
-    /// elapsed while the lock remained held.
-    pub(crate) fn signal_within(&self, max_wait: Duration) -> bool {
-        self.request();
-        if self.committed.load(std::sync::atomic::Ordering::Acquire) {
+    /// Request shutdown synchronously and wait asynchronously for any single
+    /// in-flight send holding `lease.lock()` to finish, bounded by a single
+    /// shared `max_wait` deadline started on the first shutdown request. Never
+    /// queues on Tokio's blocking pool and never holds `lease.lock()` across
+    /// an await point.
+    pub(crate) async fn signal_async_within(&self, max_wait: Duration) -> bool {
+        let deadline = self.request_with_bound(max_wait);
+        if self.try_signal_nonblocking() {
             return true;
         }
-        let deadline = Instant::now() + max_wait;
         loop {
-            match self.lease.try_lock() {
-                Ok(_guard) => {
-                    self.committed
-                        .store(true, std::sync::atomic::Ordering::Release);
+            let Some(remaining) = deadline.checked_duration_since(Instant::now()) else {
+                if self.try_signal_nonblocking() {
                     return true;
                 }
-                Err(std::sync::TryLockError::Poisoned(err)) => {
-                    let _guard = err.into_inner();
-                    self.committed
-                        .store(true, std::sync::atomic::Ordering::Release);
-                    return true;
+                if !self
+                    .warned_timeout
+                    .swap(true, std::sync::atomic::Ordering::AcqRel)
+                {
+                    tracing::warn!(
+                        wait_ms = max_wait.as_millis() as u64,
+                        "cerulion_remoted: lease lock remained held past shutdown gate bound; \
+                         continuing teardown with shutdown flag set"
+                    );
                 }
-                Err(std::sync::TryLockError::WouldBlock) => {
-                    let Some(remaining) = deadline.checked_duration_since(Instant::now()) else {
-                        tracing::warn!(
-                            wait_ms = max_wait.as_millis() as u64,
-                            "cerulion_remoted: lease lock remained held past shutdown gate bound; \
-                             continuing teardown with shutdown flag set"
-                        );
-                        return false;
-                    };
-                    std::thread::sleep(remaining.min(Duration::from_micros(200)));
-                    // ALLOW: bounded wait for in-flight act-verb send under lease lock
-                }
+                return false;
+            };
+            tokio::time::sleep(remaining.min(SHUTDOWN_LOCK_POLL)).await;
+            if self.try_signal_nonblocking() {
+                return true;
             }
         }
     }
 
-    /// Request shutdown and synchronize with the send gate within
-    /// [`SHUTDOWN_LOCK_BOUND`].
+    /// Request shutdown synchronously and synchronize with the send gate
+    /// asynchronously within a single shared [`SHUTDOWN_LOCK_BOUND`] deadline.
+    pub(crate) async fn signal_async(&self) -> bool {
+        self.signal_async_within(SHUTDOWN_LOCK_BOUND).await
+    }
+
+    /// Synchronous bounded wait used by non-async unit tests.
+    #[cfg(test)]
+    pub(crate) fn signal_within(&self, max_wait: Duration) -> bool {
+        let deadline = self.request_with_bound(max_wait);
+        if self.try_signal_nonblocking() {
+            return true;
+        }
+        loop {
+            let Some(remaining) = deadline.checked_duration_since(Instant::now()) else {
+                return self.try_signal_nonblocking();
+            };
+            std::thread::sleep(remaining.min(Duration::from_micros(200)));
+            // ALLOW: test-only bounded wait for in-flight act-verb send under lease lock
+            if self.try_signal_nonblocking() {
+                return true;
+            }
+        }
+    }
+
+    /// Synchronous shutdown commit within [`SHUTDOWN_LOCK_BOUND`] for non-async unit tests.
+    #[cfg(test)]
     pub(crate) fn signal(&self) -> bool {
         self.signal_within(SHUTDOWN_LOCK_BOUND)
     }
@@ -787,7 +823,7 @@ fn send_unless_blocked(
 /// [`send_unless_blocked`], except that once the checks pass, `proceed` runs
 /// while the lease lock is still held. When `proceed` returns false, `send`
 /// does not run, and the result is [`GateStep::Deferred`]. Because
-/// [`DaemonShutdownGate::signal`] acquires the same lease lock before
+/// [`DaemonShutdownGate::signal_async`] acquires the same lease lock before
 /// committing shutdown, every send either finishes before shutdown commits or
 /// observes the shutdown flag in `proceed` and aborts without sending.
 fn send_unless_blocked_or_defer(
@@ -1081,6 +1117,10 @@ pub struct TopicPublishVerb {
     /// Added to the test clock after the last frame, before the tail.
     #[cfg(test)]
     cutoff_after_last: Duration,
+    /// Invoked in tests immediately after the final frame is sent, before the
+    /// publish loop returns.
+    #[cfg(test)]
+    after_last_send: Option<Arc<dyn Fn() + Send + Sync>>,
 }
 
 impl TopicPublishVerb {
@@ -1105,6 +1145,8 @@ impl TopicPublishVerb {
             cutoff_before_first: Duration::ZERO,
             #[cfg(test)]
             cutoff_after_last: Duration::ZERO,
+            #[cfg(test)]
+            after_last_send: None,
         }
     }
 
@@ -1170,6 +1212,13 @@ impl TopicPublishVerb {
     fn with_cutoff_edges(mut self, before_first: Duration, after_last: Duration) -> Self {
         self.cutoff_before_first = before_first;
         self.cutoff_after_last = after_last;
+        self
+    }
+
+    /// Run `hook` immediately after the final frame is sent in tests.
+    #[cfg(test)]
+    fn with_after_last_send(mut self, hook: Arc<dyn Fn() + Send + Sync>) -> Self {
+        self.after_last_send = Some(hook);
         self
     }
 
@@ -1452,6 +1501,9 @@ impl TopicPublishVerb {
                                         self.cutoff_clock.advance(self.cutoff_step);
                                     } else {
                                         self.cutoff_clock.advance(self.cutoff_after_last);
+                                        if let Some(ref hook) = self.after_last_send {
+                                            hook();
+                                        }
                                     }
                                 }
                                 SendGateOutcome::Estop => {
@@ -1597,6 +1649,9 @@ impl TopicPublishVerb {
                                         self.cutoff_clock.advance(self.cutoff_step);
                                     } else {
                                         self.cutoff_clock.advance(self.cutoff_after_last);
+                                        if let Some(ref hook) = self.after_last_send {
+                                            hook();
+                                        }
                                     }
                                 }
                                 SendGateOutcome::Estop => {
@@ -1664,11 +1719,13 @@ impl TopicPublishVerb {
                     "lease_required: control lease required after {sent} of {times} frames{skipped}"
                 )))
             }
-            Some(Stop::Shutdown) => {
+            // Never report a shutdown error if every requested frame already went out.
+            Some(Stop::Shutdown) if sent < times => {
                 return Err(verb_error(VerbError::Unavailable(format!(
                     "the host is shutting down after {sent} of {times} frames{skipped}"
                 ))))
             }
+            Some(Stop::Shutdown) => {}
             Some(Stop::ClientUnconfirmed) => {
                 return Err(verb_error(VerbError::Unavailable(
                     "Nothing was published: the robot could not confirm that the client was still connected. If you were trying to stop the robot, use its hardware stop."
@@ -6038,6 +6095,191 @@ mod tests {
                 panic!("injected={injected}: time before the first and after the last message must not count: {e}")
             });
             assert_eq!(out["frames"], 6, "injected={injected}");
+        }
+    }
+
+    #[test]
+    #[serial_test::serial]
+    fn topic_publish_reports_success_when_shutdown_starts_after_final_frame_on_both_paths() {
+        // 1. Default process-transport path (`publish::publish_message_gated`):
+        // signal shutdown during the real 500 ms post-send linger after the
+        // only requested frame has already reached the subscriber.
+        {
+            let process_mgr =
+                cerulion_core::TransportManager::get_or_init().expect("process transport");
+            let topic = format!("/shutdown_post_send_linger_{}", std::process::id());
+            let sub = process_mgr
+                .create_subscriber(&topic)
+                .expect("create_subscriber");
+            let shutdown = Arc::new(AtomicBool::new(false));
+            let verb = TopicPublishVerb::new(lease()).with_shutdown_flag(Arc::clone(&shutdown));
+            let topic_for_pub = topic.clone();
+            let handle = std::thread::spawn(move || {
+                verb.execute(&json!({
+                    "topic": topic_for_pub,
+                    "type": "std_msgs/msg/String",
+                    "message": "{\"data\": \"final\"}",
+                    "times": 1,
+                    "wait_subscribers_s": 2.0,
+                }))
+            });
+
+            let wait_deadline = Instant::now() + Duration::from_secs(5);
+            let mut received = 0usize;
+            while received == 0 && Instant::now() < wait_deadline {
+                let _ = sub.try_receive(|_| received += 1);
+                if received == 0 {
+                    std::thread::sleep(Duration::from_millis(2));
+                }
+            }
+            assert_eq!(
+                received, 1,
+                "subscriber must receive the final frame before shutdown starts"
+            );
+
+            // Signal shutdown while publish_message_gated is in its post-send linger.
+            let signaled_at = Instant::now();
+            shutdown.store(true, Ordering::Release);
+
+            let out = handle
+                .join()
+                .unwrap()
+                .expect("completed publish interrupted during post-send linger must succeed");
+            let after_signal = signaled_at.elapsed();
+            assert_eq!(out["frames"], 1);
+            assert_eq!(out["subscribers"], 1);
+            assert_eq!(out["skipped"], 0);
+            assert!(
+                after_signal < Duration::from_millis(400),
+                "shutdown should cut the 500 ms post-send linger short (took {after_signal:?})"
+            );
+        }
+
+        // 2. Injected-transport path (`publish_on_manager`): signal shutdown
+        // immediately after the final frame is sent and hold until the watcher
+        // observes Stop::Shutdown before returning.
+        {
+            let manager =
+                cerulion_core::TransportManager::init(cerulion_core::TransportConfig::default())
+                    .expect("init transport manager");
+            let topic = format!("/shutdown_post_send_mgr_{}", std::process::id());
+            let sub = manager
+                .create_subscriber(&topic)
+                .expect("create_subscriber");
+            let shutdown = Arc::new(AtomicBool::new(false));
+            let shutdown_hook = Arc::clone(&shutdown);
+            let verb = TopicPublishVerb::new(lease())
+                .with_transport(Arc::clone(&manager))
+                .with_shutdown_flag(Arc::clone(&shutdown))
+                .with_after_last_send(Arc::new(move || {
+                    shutdown_hook.store(true, Ordering::Release);
+                    std::thread::sleep(ESTOP_POLL * 4);
+                }));
+
+            let out = verb
+                .execute(&json!({
+                    "topic": topic,
+                    "type": "std_msgs/msg/String",
+                    "message": "{\"data\": \"final\"}",
+                    "times": 2,
+                    "rate_hz": 50.0,
+                    "wait_subscribers_s": 2.0,
+                }))
+                .expect("completed publish on publish_on_manager must succeed when shutdown starts after last frame");
+            assert_eq!(out["frames"], 2);
+            assert_eq!(out["subscribers"], 1);
+            assert_eq!(out["skipped"], 0);
+
+            let mut received = 0usize;
+            let _ = sub.try_receive(|_| received += 1);
+            assert_eq!(received, 2);
+        }
+    }
+
+    #[test]
+    #[serial_test::serial]
+    fn topic_publish_partial_publish_returns_shutdown_error_on_both_paths() {
+        let injected_mgr =
+            cerulion_core::TransportManager::init(cerulion_core::TransportConfig::default())
+                .expect("init transport manager");
+        let process_mgr =
+            cerulion_core::TransportManager::get_or_init().expect("process transport");
+
+        for injected in [true, false] {
+            let topic = format!("/shutdown_partial_{injected}_{}", std::process::id());
+            let sub = if injected {
+                injected_mgr.create_subscriber(&topic)
+            } else {
+                process_mgr.create_subscriber(&topic)
+            }
+            .expect("create_subscriber");
+
+            let shutdown = Arc::new(AtomicBool::new(false));
+            let mut verb = TopicPublishVerb::new(lease()).with_shutdown_flag(Arc::clone(&shutdown));
+            if injected {
+                verb = verb.with_transport(Arc::clone(&injected_mgr));
+            }
+            let topic_for_pub = topic.clone();
+            let handle = std::thread::spawn(move || {
+                verb.execute(&json!({
+                    "topic": topic_for_pub,
+                    "type": "std_msgs/msg/String",
+                    "message": "{\"data\": \"partial\"}",
+                    "times": 10,
+                    "rate_hz": 25.0,
+                    "wait_subscribers_s": 2.0,
+                }))
+            });
+
+            let wait_deadline = Instant::now() + Duration::from_secs(5);
+            let mut received = 0usize;
+            while received == 0 && Instant::now() < wait_deadline {
+                let _ = sub.try_receive(|_| received += 1);
+                if received == 0 {
+                    std::thread::sleep(Duration::from_millis(2));
+                }
+            }
+            assert!(
+                received >= 1,
+                "injected={injected}: subscriber must receive at least one frame before shutdown"
+            );
+
+            shutdown.store(true, Ordering::Release);
+
+            let err = handle
+                .join()
+                .unwrap()
+                .expect_err("partial publish interrupted by shutdown must return an error");
+            let text = err.to_string();
+            assert_eq!(class_of(err), "unavailable", "injected={injected}");
+            assert!(
+                text.contains("the host is shutting down after ") && text.contains(" of 10 frames"),
+                "injected={injected}: unexpected error: {text}"
+            );
+            let after_prefix = text
+                .split("the host is shutting down after ")
+                .nth(1)
+                .expect("prefix present");
+            let reported_sent: u64 = after_prefix
+                .split(" of 10 frames")
+                .next()
+                .expect("suffix present")
+                .parse()
+                .expect("sent count is an integer");
+            assert!(
+                (1..10).contains(&reported_sent),
+                "injected={injected}: expected partial count in 1..10, got {reported_sent}"
+            );
+
+            // Drain any frames already queued before execute returned, then prove no more arrive.
+            let _ = sub.try_receive(|_| {});
+            std::thread::sleep(Duration::from_millis(60));
+            let mut after_return = 0usize;
+            let _ = sub.try_receive(|_| after_return += 1);
+            assert_eq!(
+                after_return, 0,
+                "injected={injected}: no frames may arrive after shutdown aborted publish"
+            );
         }
     }
 }

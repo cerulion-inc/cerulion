@@ -777,7 +777,7 @@ impl BoundPlane {
             let _guard = SetShutdownOnDrop(shutdown_signal.clone());
             shutdown.await;
             if let Some(gate) = shutdown_signal {
-                signal_daemon_shutdown(gate).await;
+                let _ = signal_daemon_shutdown(gate).await;
             }
         };
         let result = crate::daemon::serve_core(
@@ -796,7 +796,7 @@ impl BoundPlane {
         )
         .await;
         if let Some(gate) = daemon_shutdown {
-            signal_daemon_shutdown(gate).await;
+            let _ = signal_daemon_shutdown(gate).await;
         }
         #[cfg(any(test, feature = "test-seam"))]
         if let Some((entered, release)) = before_outbound_drop_for_test {
@@ -834,20 +834,11 @@ impl BoundPlane {
     }
 }
 
-/// Set the daemon shutdown flag synchronously before queuing any blocking
-/// work, committing inline when `lease.try_lock()` is uncontended and using a
-/// blocking worker only when an in-flight send holds the lease lock.
-async fn signal_daemon_shutdown(gate: crate::act_verbs::DaemonShutdownGate) {
-    gate.request();
-    if gate.try_signal_nonblocking() {
-        return;
-    }
-    if let Err(err) = tokio::task::spawn_blocking(move || gate.signal()).await {
-        tracing::warn!(
-            error = %err,
-            "cerulion_remoted: blocking shutdown gate commit did not run; shutdown flag remains set"
-        );
-    }
+/// Set the daemon shutdown flag synchronously and wait asynchronously for any
+/// single in-flight send holding the lease lock within one shared deadline,
+/// without touching Tokio's blocking pool.
+async fn signal_daemon_shutdown(gate: crate::act_verbs::DaemonShutdownGate) -> bool {
+    gate.signal_async().await
 }
 
 /// Drive `close` on the calling task for at most `allowance`; true when it
@@ -1138,7 +1129,7 @@ mod tests {
     }
 
     #[test]
-    fn signal_daemon_shutdown_sets_flag_before_blocking_pool_runs() {
+    fn signal_daemon_shutdown_finishes_within_bound_without_blocking_pool_or_second_wait() {
         use std::future::Future as _;
         use std::sync::atomic::Ordering;
 
@@ -1150,8 +1141,8 @@ mod tests {
             .build()
             .unwrap();
         runtime.block_on(async {
-            // Saturate the single blocking worker so any queued spawn_blocking
-            // task cannot start until we release it.
+            // Saturate the single blocking worker so any task queued on the
+            // blocking pool cannot run until the test explicitly releases it.
             let (blocker_started_tx, blocker_started_rx) = tokio::sync::oneshot::channel();
             let (release_blocker_tx, release_blocker_rx) = std::sync::mpsc::channel::<()>();
             let blocker = tokio::task::spawn_blocking(move || {
@@ -1160,38 +1151,56 @@ mod tests {
             });
             blocker_started_rx.await.unwrap();
 
-            // 1. Contended lease lock + saturated blocking pool: the blocking
-            // commit must wait, yet the shutdown flag is already set on the
-            // first poll and new act verbs refuse immediately once the lock
-            // frees even before the blocking worker runs.
+            let waker = std::task::Waker::noop();
+            let mut cx = std::task::Context::from_waker(waker);
+
+            // 1. Uncontended lease lock + saturated blocking pool: commits
+            // inline on the first poll without touching the blocking pool.
+            let uncontended_lease =
+                EstopLease::new(Arc::new(Mutex::new(ControlLease::with_default_window())));
+            let uncontended_gate = crate::act_verbs::DaemonShutdownGate::new(uncontended_lease);
+            let uncontended_flag = uncontended_gate.flag();
+            let mut fast_fut = std::pin::pin!(signal_daemon_shutdown(uncontended_gate.clone()));
+            assert!(
+                matches!(
+                    fast_fut.as_mut().poll(&mut cx),
+                    std::task::Poll::Ready(true)
+                ),
+                "uncontended shutdown must commit synchronously without the blocking pool"
+            );
+            assert!(uncontended_flag.load(Ordering::Acquire));
+            assert!(uncontended_gate.is_committed());
+
+            // 2. In-flight send releases lease.lock() while the blocking pool
+            // stays saturated: flag is set synchronously on first poll, new
+            // act verbs refuse immediately, and the shutdown future commits
+            // cleanly while the blocking worker is still occupied.
             let lease = EstopLease::new(Arc::new(Mutex::new(ControlLease::with_default_window())));
             let gate = crate::act_verbs::DaemonShutdownGate::new(lease.clone());
             let flag = gate.flag();
             let held = lease.lock().unwrap();
 
             let mut signal_fut = std::pin::pin!(signal_daemon_shutdown(gate.clone()));
-            let waker = std::task::Waker::noop();
-            let mut cx = std::task::Context::from_waker(waker);
             assert!(
                 signal_fut.as_mut().poll(&mut cx).is_pending(),
-                "commit must wait while lease.lock() is held and the blocking pool is saturated"
+                "commit must wait while an in-flight send holds lease.lock()"
             );
             assert!(
                 flag.load(Ordering::Acquire),
-                "shutdown flag must be set synchronously before the blocking worker runs"
+                "shutdown flag must be set synchronously on first poll"
             );
             assert!(
                 !gate.is_committed(),
                 "commit must not finish while the in-flight send still holds lease.lock()"
             );
 
-            // In-flight send releases lease.lock(), while the blocking pool is
-            // STILL saturated so spawn_blocking has not started yet.
             drop(held);
-            assert!(
-                !gate.is_committed(),
-                "blocking worker is still saturated and has not run commit yet"
-            );
+            let committed = tokio::time::timeout(Duration::from_secs(2), signal_fut)
+                .await
+                .expect("shutdown future must finish while the blocking pool is still saturated");
+            assert!(committed);
+            assert!(gate.is_committed());
+
             let pub_verb = crate::act_verbs::TopicPublishVerb::new(lease.clone())
                 .with_shutdown_flag(Arc::clone(&flag));
             let pub_err = pub_verb
@@ -1200,7 +1209,7 @@ mod tests {
                     "type": "std_msgs/msg/String",
                     "message": "{\"data\": \"blocked\"}",
                 }))
-                .expect_err("topic-publish must refuse even before the blocking worker runs");
+                .expect_err("topic-publish must refuse once shutdown is requested");
             assert!(
                 pub_err
                     .to_string()
@@ -1215,7 +1224,7 @@ mod tests {
                     "type": "std_srvs/srv/Trigger",
                     "request": "{}",
                 }))
-                .expect_err("service-call must refuse even before the blocking worker runs");
+                .expect_err("service-call must refuse once shutdown is requested");
             assert!(
                 svc_err
                     .to_string()
@@ -1223,25 +1232,75 @@ mod tests {
                 "unexpected error: {svc_err}"
             );
 
-            // 2. Uncontended lease lock + saturated blocking pool: commits
-            // inline on the first poll without needing a blocking worker.
-            let uncontended_lease =
+            // 3. Lease lock held past the 250 ms bound by a simulated in-flight
+            // send thread while the blocking pool stays saturated: first call
+            // finishes within the bound (never stalling on the blocking pool),
+            // and the exit-path second call shares the same deadline without
+            // adding a second full wait.
+            let stalled_lease =
                 EstopLease::new(Arc::new(Mutex::new(ControlLease::with_default_window())));
-            let uncontended_gate = crate::act_verbs::DaemonShutdownGate::new(uncontended_lease);
-            let uncontended_flag = uncontended_gate.flag();
-            let mut fast_fut = std::pin::pin!(signal_daemon_shutdown(uncontended_gate.clone()));
-            assert!(
-                fast_fut.as_mut().poll(&mut cx).is_ready(),
-                "uncontended shutdown must commit synchronously without the blocking pool"
-            );
-            assert!(uncontended_flag.load(Ordering::Acquire));
-            assert!(uncontended_gate.is_committed());
+            let stalled_gate = crate::act_verbs::DaemonShutdownGate::new(stalled_lease.clone());
+            let stalled_flag = stalled_gate.flag();
+            let (locked_tx, locked_rx) = tokio::sync::oneshot::channel();
+            let (release_lock_tx, release_lock_rx) = std::sync::mpsc::channel::<()>();
+            let lock_holder = {
+                let stalled_lease = stalled_lease.clone();
+                std::thread::spawn(move || {
+                    let _held = stalled_lease.lock().unwrap();
+                    let _ = locked_tx.send(());
+                    let _ = release_lock_rx.recv();
+                })
+            };
+            locked_rx.await.unwrap();
 
-            // Unblock the blocking pool: the contended commit finishes cleanly.
+            let first_started = Instant::now();
+            let first_committed = tokio::time::timeout(
+                Duration::from_secs(2),
+                signal_daemon_shutdown(stalled_gate.clone()),
+            )
+            .await
+            .expect(
+                "first shutdown wait must finish within bound while blocking pool is saturated",
+            );
+            let first_elapsed = first_started.elapsed();
+            assert!(!first_committed);
+            assert!(stalled_flag.load(Ordering::Acquire));
+            assert!(!stalled_gate.is_committed());
+            assert!(
+                first_elapsed >= Duration::from_millis(200),
+                "first wait should respect the 250 ms bound before giving up, got {first_elapsed:?}"
+            );
+            assert!(
+                first_elapsed < Duration::from_secs(1),
+                "first wait must stay bounded, took {first_elapsed:?}"
+            );
+
+            // Exit path after serve_core returns must NOT start a second 250 ms wait.
+            let exit_started = Instant::now();
+            let exit_committed = tokio::time::timeout(
+                Duration::from_secs(2),
+                signal_daemon_shutdown(stalled_gate.clone()),
+            )
+            .await
+            .expect("exit path must return immediately once the shared deadline elapsed");
+            let exit_elapsed = exit_started.elapsed();
+            assert!(!exit_committed);
+            assert!(
+                exit_elapsed < Duration::from_millis(100),
+                "exit path must not add a second full wait, took {exit_elapsed:?}"
+            );
+
+            // Once the stalled lock frees, a subsequent signal commits and e-stop works.
+            release_lock_tx.send(()).unwrap();
+            lock_holder.join().unwrap();
+            assert!(signal_daemon_shutdown(stalled_gate.clone()).await);
+            assert!(stalled_gate.is_committed());
+            let _ = stalled_lease.engage_in_memory("operator-during-shutdown");
+            assert!(stalled_lease.holds());
+
+            // Release the blocking worker only after every shutdown wait finished.
             release_blocker_tx.send(()).unwrap();
             blocker.await.unwrap();
-            signal_fut.await;
-            assert!(gate.is_committed());
         });
     }
 }
