@@ -1641,6 +1641,18 @@ impl EstopLease {
         // Recheck shutdown and concurrent engage after unlink + dir sync while
         // still holding `latch_io`.
         if crate::act_verbs::is_shutting_down(shutdown) {
+            if let (Some(path), Some(bytes)) = (&self.latch_file, &staged.recovery_bytes) {
+                if std::fs::symlink_metadata(path).is_err() {
+                    if let Err(restore_err) = restore_latch_with_fallback(path, bytes) {
+                        tracing::error!(
+                            path = %path.display(),
+                            error = %restore_err,
+                            "cerulion_remoted: failed to restore e-stop latch after shutdown during staged clear commit"
+                        );
+                        return Err(RemotedError::EstopLatchIo(restore_err));
+                    }
+                }
+            }
             return Err(RemotedError::EstopClearShuttingDown);
         }
         if self.engage_pending()
@@ -1656,6 +1668,7 @@ impl EstopLease {
                             error = %restore_err,
                             "cerulion_remoted: failed to restore e-stop latch after overtaken staged clear"
                         );
+                        return Err(RemotedError::EstopLatchIo(restore_err));
                     }
                 }
             }
@@ -1701,6 +1714,11 @@ impl EstopLease {
                     return Err(rename_err);
                 }
             }
+        }
+        if std::fs::symlink_metadata(path).is_ok() {
+            // Either `commit_staged_clear` already restored `estop.latch` under
+            // `latch_io` or a newer engage wrote its own latch; do not clobber it.
+            return Ok(());
         }
         if let Some(bytes) = &staged.recovery_bytes {
             return restore_latch_with_fallback(path, bytes);

@@ -798,13 +798,13 @@ impl VerbHandler for EngageEstopVerb {
     }
 }
 
+#[cfg(test)]
+type CommitDirSyncHook = Arc<dyn Fn(&std::path::Path) -> std::io::Result<()> + Send + Sync>;
+
 /// `clear-estop`: clears the daemon's persisted e-stop latch and removes
 /// `<data_dir>/estop.latch` atomically (with parent directory fsync), then
 /// syncs the clear to `cerulion-rcpd` when wired.
 ///
-#[cfg(test)]
-type CommitDirSyncHook = Arc<dyn Fn(&std::path::Path) -> std::io::Result<()> + Send + Sync>;
-
 /// Mutating: `cerud::OpsServer` writes a durable intent receipt before
 /// execution and fails closed if the audit receipt cannot be recorded.
 /// Authorization is enforced by [`crate::authorizer::PairingAuthorizer`]:
