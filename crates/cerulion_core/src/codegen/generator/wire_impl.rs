@@ -429,6 +429,10 @@ const TIER_TINY: usize = 16 * 1024;
 ///   in-repo ⇒ loud `error!` + the catch-all — never a panic in a library.
 ///
 /// Do NOT add a third copy of the table; add callers of this match.
+// A type added here that was unlisted before keeps history 12, the history
+// it had as an unlisted type, with or without a CERULION_RMW_SLICE_CEILING
+// entry naming it. Add it to `NEWLY_LISTED_LARGE_SLICE_HISTORY_TYPES` in
+// crates/rmw_cerulion/src/api/pubsub.rs as well.
 pub(crate) fn variable_schema_listed_tier(qualified_name: &str) -> Option<usize> {
     match qualified_name {
         // ─────────────── TIER_HUGE — 128 MiB ───────────────
@@ -698,7 +702,23 @@ pub(crate) fn variable_schema_listed_tier(qualified_name: &str) -> Option<usize>
         | "vision_msgs/Detection2DArray"
         | "vision_msgs/Detection3DArray"
         | "vision_msgs/LabelInfo"
+        // nav_msgs and geometry_msgs types named by the unlisted-type audit:
+        // goal lists and trajectories are pose sequences like nav_msgs/Path.
+        | "nav_msgs/Goals"
+        | "nav_msgs/Trajectory"
+        // rcl_interfaces: /parameter_events carries robot_description URDFs
+        // (matching std_msgs/String at 4 MiB) and needs the full 32 subscriber
+        // slots across multi-node ROS 2 stacks such as Nav2.
+        | "rcl_interfaces/ParameterEvent"
+        | "rcl_interfaces/Parameter"
+        | "rcl_interfaces/ParameterValue"
+        | "rcl_interfaces/ParameterEventDescriptors"
         => Some(TIER_MEDIUM),
+
+        // rcl_interfaces: /rosout log lines. 1 MiB is not one of the five
+        // tiers; it holds a long log line with margin and still gives the
+        // full 32 subscriber slots (1 GiB / 1 MiB = 1024, clamped to 32).
+        "rcl_interfaces/Log" => Some(1024 * 1024),
 
         // ─────────────── TIER_SMALL — 256 KiB ───────────────
         // sensor_msgs: typical scans + joint states.
@@ -1019,6 +1039,9 @@ pub(crate) fn variable_schema_listed_tier(qualified_name: &str) -> Option<usize>
         | "vision_msgs/Classification"
         | "vision_msgs/Detection2D"
         | "vision_msgs/Detection3D"
+        // rcl_interfaces: parameter metadata.
+        | "rcl_interfaces/ParameterDescriptor"
+        | "rcl_interfaces/ListParametersResult"
         => Some(TIER_SMALL),
 
         // ─────────────── TIER_TINY — 16 KiB ───────────────
@@ -1173,6 +1196,19 @@ pub(crate) fn variable_schema_listed_tier(qualified_name: &str) -> Option<usize>
         | "vision_msgs/ObjectHypothesisWithPose"
         | "vision_msgs/VisionClass"
         | "vision_msgs/VisionInfo"
+        // rcl_interfaces, lifecycle_msgs, and bond: small system status and
+        // transition messages that share /bond or lifecycle topics across
+        // many ROS 2 nodes and need the full 32 subscriber slots.
+        | "rcl_interfaces/LoggerLevel"
+        | "rcl_interfaces/SetLoggerLevelsResult"
+        | "rcl_interfaces/SetParametersResult"
+        | "lifecycle_msgs/TransitionEvent"
+        | "lifecycle_msgs/TransitionDescription"
+        | "lifecycle_msgs/State"
+        | "lifecycle_msgs/Transition"
+        | "bond/Status"
+        // geometry_msgs: stamped velocity with two frame id strings; small like a twist.
+        | "geometry_msgs/VelocityWithCovarianceStamped"
         => Some(TIER_TINY),
 
         // ─────────────── Unlisted: `None` — POLICY LIVES IN THE CALLERS ───

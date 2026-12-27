@@ -60,7 +60,7 @@ pub use config::{
     decode_epoch_cache, encode_epoch_cache, epoch_cache_file_name, parse_account, parse_addrs,
     parse_desk_subject_cert, parse_device_cert, parse_eid, resolve_desk_account, resolve_desk_seed,
     resolve_epoch_sync, resolve_or_create_desk_seed, resolve_owner_grant, resolve_share_grant,
-    ConnectConfig, DemandSet, OwnerGrantBundle, DEFAULT_ROBOT_TIMEOUT,
+    verify_desk_seed_unchanged, ConnectConfig, DemandSet, OwnerGrantBundle, DEFAULT_ROBOT_TIMEOUT,
 };
 pub use error::{ConnectError, ConnectResult};
 pub use protocol::{

@@ -54,11 +54,40 @@ fn identity_only_never_opens_present_invalid_proof_and_returns_the_actual_key() 
         Some(SnapshotError::InvalidCertificate)
     );
     let lock = File::open(dir.path().join("auth.lock")).unwrap();
-    lock.try_lock().unwrap();
+    lock.lock().unwrap();
     assert_eq!(
         load_identity(dir.path(), &dir.path().join("auth.lock"), &open).err(),
         Some(SnapshotError::Busy)
     );
+    lock.unlock().unwrap();
+}
+
+#[cfg(unix)]
+#[test]
+fn load_identity_and_proof_unlock_before_drop_even_when_fd_is_duplicated() {
+    let dir = fixture();
+    let lock_path = dir.path().join("auth.lock");
+    let inherited = RefCell::new(Vec::new());
+    // Cloning the opened lock descriptor models a concurrent thread calling
+    // fork() while the shared flock is held and before the child execs.
+    let open = |path: &Path| {
+        let file = File::open(path)?;
+        if path == lock_path {
+            inherited.borrow_mut().push(file.try_clone()?);
+        }
+        Ok(file)
+    };
+    let _ = load_identity(dir.path(), &lock_path, &open).unwrap();
+    let _ = load_with_proof(dir.path(), &lock_path, &open).unwrap();
+    assert_eq!(inherited.borrow().len(), 2);
+
+    // Even while both duplicated fds remain open, an exclusive try_lock must
+    // succeed immediately because SharedLockGuard unlocks explicitly on drop.
+    let exclusive = File::open(&lock_path).unwrap();
+    exclusive
+        .try_lock()
+        .expect("shared lock must be released on drop even if a dup fd is still open");
+    exclusive.unlock().unwrap();
 }
 
 #[test]
@@ -118,5 +147,121 @@ fn session_presence_distinguishes_empty_logout_from_expired_credentials() {
     assert_eq!(
         load_identity(dir.path(), &lock, &open).err(),
         Some(SnapshotError::Auth(LoginProblem::Malformed))
+    );
+}
+
+#[test]
+fn locked_identity_reader_reconciles_pending_rotation_read_only() {
+    let dir = fixture();
+    let lock = dir.path().join("auth.lock");
+    let open = |path: &Path| File::open(path);
+    let identity_dir = dir.path().join("identity");
+    std::fs::create_dir_all(&identity_dir).unwrap();
+    let new_seed = [0x99u8; 32];
+
+    // Crash mid-prepared: device.key already holds the uncommitted new key while
+    // desk.key and device.key.bak hold the old SEED.
+    std::fs::write(identity_dir.join("device.key.bak"), SEED).unwrap();
+    std::fs::write(identity_dir.join("device.key.rotation"), b"prepared\n").unwrap();
+    std::fs::write(identity_dir.join("device.key"), new_seed).unwrap();
+
+    let during_prepared = load_identity(dir.path(), &lock, &open).unwrap();
+    assert_eq!(during_prepared.seed(), &SEED);
+    assert_eq!(
+        std::fs::read(identity_dir.join("device.key")).unwrap(),
+        new_seed
+    );
+    assert!(identity_dir.join("device.key.bak").exists());
+    assert!(identity_dir.join("device.key.rotation").exists());
+
+    // Once replaced, the reader observes new_seed without mutating disk.
+    std::fs::write(dir.path().join("desk.key"), new_seed).unwrap();
+    std::fs::write(identity_dir.join("device.key.rotation"), b"replaced\n").unwrap();
+    let during_replaced = load_identity(dir.path(), &lock, &open).unwrap();
+    assert_eq!(during_replaced.seed(), &new_seed);
+    assert!(identity_dir.join("device.key.bak").exists());
+    assert!(identity_dir.join("device.key.rotation").exists());
+}
+
+#[test]
+fn locked_identity_reader_rejects_oversized_pending_rotation_marker_and_backup() {
+    let dir = fixture();
+    let lock = dir.path().join("auth.lock");
+    let open = |path: &Path| File::open(path);
+    let identity_dir = dir.path().join("identity");
+    std::fs::create_dir_all(&identity_dir).unwrap();
+
+    // Oversized rotation marker (> 64 bytes) is rejected cleanly.
+    std::fs::write(identity_dir.join("device.key.bak"), SEED).unwrap();
+    std::fs::write(identity_dir.join("device.key.rotation"), vec![b'a'; 65]).unwrap();
+    assert_eq!(
+        load_identity(dir.path(), &lock, &open).err(),
+        Some(SnapshotError::Key(LoginProblem::TooLarge))
+    );
+
+    // Oversized backup key (> 32 bytes) is rejected cleanly.
+    std::fs::write(identity_dir.join("device.key.rotation"), b"prepared\n").unwrap();
+    std::fs::write(identity_dir.join("device.key.bak"), vec![0x11u8; 33]).unwrap();
+    assert_eq!(
+        load_identity(dir.path(), &lock, &open).err(),
+        Some(SnapshotError::Key(LoginProblem::TooLarge))
+    );
+}
+
+#[cfg(unix)]
+#[test]
+fn locked_identity_reader_rejects_fifo_pending_rotation_files_without_hanging() {
+    use std::os::unix::fs::OpenOptionsExt as _;
+    #[cfg(any(
+        target_os = "macos",
+        target_os = "ios",
+        target_os = "freebsd",
+        target_os = "openbsd",
+        target_os = "netbsd",
+        target_os = "dragonfly",
+    ))]
+    const O_NONBLOCK: i32 = 0x0004;
+    #[cfg(target_os = "linux")]
+    const O_NONBLOCK: i32 = 0x0800;
+
+    let open = |path: &Path| {
+        std::fs::OpenOptions::new()
+            .read(true)
+            .custom_flags(O_NONBLOCK)
+            .open(path)
+    };
+
+    // FIFO at device.key.rotation must fail immediately as NotRegular.
+    let dir1 = fixture();
+    let lock1 = dir1.path().join("auth.lock");
+    let id1 = dir1.path().join("identity");
+    std::fs::create_dir_all(&id1).unwrap();
+    std::fs::write(id1.join("device.key.bak"), SEED).unwrap();
+    let marker_fifo = id1.join("device.key.rotation");
+    let status = std::process::Command::new("mkfifo")
+        .arg(&marker_fifo)
+        .status()
+        .expect("spawn mkfifo");
+    assert!(status.success());
+    assert_eq!(
+        load_identity(dir1.path(), &lock1, &open).err(),
+        Some(SnapshotError::Key(LoginProblem::NotRegular))
+    );
+
+    // FIFO at device.key.bak must fail immediately as NotRegular.
+    let dir2 = fixture();
+    let lock2 = dir2.path().join("auth.lock");
+    let id2 = dir2.path().join("identity");
+    std::fs::create_dir_all(&id2).unwrap();
+    std::fs::write(id2.join("device.key.rotation"), b"prepared\n").unwrap();
+    let backup_fifo = id2.join("device.key.bak");
+    let status = std::process::Command::new("mkfifo")
+        .arg(&backup_fifo)
+        .status()
+        .expect("spawn mkfifo");
+    assert!(status.success());
+    assert_eq!(
+        load_identity(dir2.path(), &lock2, &open).err(),
+        Some(SnapshotError::Key(LoginProblem::NotRegular))
     );
 }

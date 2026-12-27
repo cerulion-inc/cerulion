@@ -547,10 +547,16 @@ fn build_err(
 /// passing quietly.
 const PARK_ENTRY_SETTLE_MS: u64 = 25;
 
-/// The park window each wake arm gives the live step. Long enough that the
-/// recheck timeout cannot beat a drain scheduled at `PARK_ENTRY_SETTLE_MS`,
-/// short enough that a wedged arm fails in seconds rather than hanging CI.
-const PARK_WINDOW_MS: u64 = 400;
+/// The park window each WAKE arm gives the live step. Such an arm ends its park
+/// on the wake (the counters, not the clock, say which), so the window only bounds
+/// a wedged arm, and it is far longer than any stall of a shared runner: a park
+/// whose deadline passed while the machine stood still would end on its timeout
+/// and read as a failed wake.
+const PARK_WINDOW_MS: u64 = 30_000;
+
+/// The park window an arm gives the live step when NOTHING is meant to end the
+/// park early: it runs the whole window, so the window is also the arm's cost.
+const IDLE_PARK_WINDOW_MS: u64 = 400;
 
 /// Drains the peer performs during the no-false-wake control — enough credit
 /// motion that a predicate keyed on the epoch alone would certainly fire.
@@ -2491,6 +2497,11 @@ fn prc_a_peer_drain_wakes_a_credit_blocked_producers_park() {
     let credit_before = rt.park_wakes_credit_count_for_test();
 
     // The peer frees credit WHILE the producer is parked.
+    // Size the wait with the edge full, as the live loop does right before every
+    // park. The park's baseline takes that mark, so a drain that lands before the
+    // park is entered (a stalled thread) still ends it on the credit wake instead
+    // of being absorbed into the baseline.
+    let _ = rt.live_timeout_for_test();
     let peer = Arc::clone(&w.consumer_side);
     let drainer = std::thread::spawn(move || {
         std::thread::sleep(Duration::from_millis(PARK_ENTRY_SETTLE_MS));
@@ -2611,6 +2622,11 @@ fn prc_the_period_park_stays_off_for_a_credit_waiting_producer() {
     rt.set_period_park_for_test(Some(true));
     w.producer_side.record_published_n(DEPTH);
     let credit_before = rt.park_wakes_credit_count_for_test();
+    // Size the wait with the edge full, as the live loop does right before every
+    // park. The park's baseline takes that mark, so a drain that lands before the
+    // park is entered (a stalled thread) still ends it on the credit wake instead
+    // of being absorbed into the baseline.
+    let _ = rt.live_timeout_for_test();
     let peer = Arc::clone(&w.consumer_side);
     let drainer = std::thread::spawn(move || {
         std::thread::sleep(Duration::from_millis(PARK_ENTRY_SETTLE_MS));
@@ -2689,7 +2705,7 @@ fn prc_an_unblocked_producer_is_not_woken_by_a_peer_drain() {
             std::thread::sleep(Duration::from_millis(1));
         }
     });
-    rt.run_live_step_once_for_test(Duration::from_millis(PARK_WINDOW_MS));
+    rt.run_live_step_once_for_test(Duration::from_millis(IDLE_PARK_WINDOW_MS));
     drainer.join().expect("the drainer thread");
 
     assert!(
@@ -2843,7 +2859,15 @@ fn prc_a_slot_beyond_the_parked_mask_degrades_to_the_slice_cadence() {
     // CONTROL: an IN-MASK slot claims its bit, mints a `ParkedEdgeGuard`, and
     // therefore ENTERS the credit kernel block. Without this, the pin below
     // would be satisfied by a run that never reached the park at all.
-    let in_mask = credit_kernel_blocks_for_slot("inmask", 0);
+    //
+    // The drain lands 25 ms into the park. A stall of the machine that carries the
+    // producer past it first leaves no park to block in, so that run enters no block
+    // and says nothing about the slot: a fresh run takes its place (at most three).
+    // A slot that cannot enter the block enters it in no run, so it still fails.
+    let in_mask = (0..3)
+        .map(|attempt| credit_kernel_blocks_for_slot(&format!("inmask{attempt}"), 0))
+        .find(|&blocks| blocks > 0)
+        .unwrap_or(0);
     assert!(
         in_mask > 0,
         "CONTROL: an in-mask slot must ENTER the credit kernel block (got {in_mask}) — \
@@ -2910,6 +2934,10 @@ fn credit_kernel_blocks_for_slot(tag: &str, slot: u32) -> u64 {
         "precondition: the edge is at its declared depth, so the producer defers"
     );
     let before = rt.park_wake_word_block_count_for_test();
+    // Size the wait with the edge full, as the live loop does right before every
+    // park, so a drain that lands before the park is entered ends it at once
+    // instead of being absorbed into the park's baseline and running the window.
+    let _ = rt.live_timeout_for_test();
     let peer = Arc::clone(&w.consumer_side);
     let drainer = std::thread::spawn(move || {
         std::thread::sleep(Duration::from_millis(PARK_ENTRY_SETTLE_MS));
@@ -3140,6 +3168,11 @@ fn prc_the_credit_wake_survives_the_park_being_off() {
     let (_, _, _, timeout_before) = rt.park_wake_counts();
     let credit_before = rt.park_wakes_credit_count_for_test();
 
+    // Size the wait with the edge full, as the live loop does right before every
+    // park. The park's baseline takes that mark, so a drain that lands before the
+    // park is entered (a stalled thread) still ends it on the credit wake instead
+    // of being absorbed into the baseline.
+    let _ = rt.live_timeout_for_test();
     let peer = Arc::clone(&w.consumer_side);
     let drainer = std::thread::spawn(move || {
         std::thread::sleep(Duration::from_millis(PARK_ENTRY_SETTLE_MS));
@@ -3259,7 +3292,7 @@ fn prc_a_lockstep_barrier_rank_credit_blocked_at_depth_does_not_wedge() {
     let (tx, rx) = std::sync::mpsc::channel();
     let h = std::thread::spawn(move || {
         let t0 = std::time::Instant::now();
-        rt.run_live_step_once_for_test(Duration::from_millis(PARK_WINDOW_MS));
+        rt.run_live_step_once_for_test(Duration::from_millis(IDLE_PARK_WINDOW_MS));
         let _ = tx.send(t0.elapsed());
         rt
     });

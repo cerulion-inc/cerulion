@@ -1,13 +1,12 @@
 // SPDX-License-Identifier: AGPL-3.0-only
 //! Daemon post-stop command refusal tests: once `BoundPlane::serve()` receives
 //! a stop signal, in-flight repeating `topic-publish` loops abort immediately
-//! with zero post-stop messages, new `topic-publish` and `service-call`
-//! requests on already-open connections are refused immediately, and
-//! `engage-estop` continues to work during teardown.
+//! with zero post-stop messages, in-flight `service-call` waits abort, new
+//! `topic-publish` and `service-call` requests on already-open connections are
+//! refused immediately, and `engage-estop` continues to work during teardown.
 
 mod common;
 
-use std::collections::HashMap;
 use std::path::Path;
 use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::{Arc, Mutex};
@@ -18,11 +17,9 @@ use cerulion_core::TransportManager;
 use cerulion_link::{
     alpn, dial, open_frame_stream, Endpoint, EndpointAddr, QuicOpsStream, RelayConfig,
 };
-use cerulion_netd::iroh_plane::IrohMirrorPlane;
-use cerulion_netd::wan::{WanRegistry, WanRobot};
-use cerulion_netd::{MirrorPlane, TopicKey};
 use cerulion_pairing::format::{PrincipalKind, PublicKey, RootSet};
 use cerulion_pairing::verify::TrustStore;
+use cerulion_remoted::act_verbs::SCHEMAS_DIR_ENV;
 use cerulion_remoted::{DeviceAccountIndex, KeyProvider, RemotedConfig, RemotedError};
 use common::{
     bounded, disabled_endpoint, loopback_addr, pk, sk, CHASSIS, MAC_KEY, OWNER, ROBOT_ID, T_NOW,
@@ -30,13 +27,19 @@ use common::{
 use serial_test::serial;
 use tokio::sync::oneshot;
 
-const ROBOT_SEED_OUTBOUND: u8 = 181;
-const DESK_SEED_OUTBOUND: u8 = 182;
-const STALLER_SEED_OUTBOUND: u8 = 183;
+const ROBOT_SEED_TEARDOWN: u8 = 181;
+const DESK_SEED_TEARDOWN: u8 = 182;
 
-const ROBOT_SEED_CLOSE: u8 = 184;
-const DESK_SEED_CLOSE: u8 = 185;
-const DARK_PEER_SEED: u8 = 186;
+const ROBOT_SEED_SVC: u8 = 183;
+const DESK_SEED_SVC: u8 = 184;
+
+const ROBOT_SEED_CLOSE: u8 = 185;
+const DESK_SEED_CLOSE: u8 = 186;
+const FROZEN_PEER_SEED: u8 = 187;
+
+/// Valid under the 500 ms remote publish span cap: (25 - 1) / 50 Hz = 480 ms.
+const REPEAT_TIMES: u64 = 25;
+const REPEAT_RATE_HZ: f64 = 50.0;
 
 struct MemoryKeys {
     seed: u8,
@@ -56,7 +59,20 @@ fn public(seed: u8) -> PublicKey {
     pk(&sk(seed))
 }
 
-fn provision(root: &Path, robot: PublicKey, desk: PublicKey) {
+fn schema_store() -> &'static Path {
+    static DIR: std::sync::OnceLock<tempfile::TempDir> = std::sync::OnceLock::new();
+    let dir = DIR.get_or_init(|| {
+        let dir = tempfile::tempdir().expect("tempdir");
+        let srv = dir.path().join("demo_srvs/srv");
+        std::fs::create_dir_all(&srv).unwrap();
+        std::fs::write(srv.join("Ping.srv"), "---\nbool ok\n").unwrap();
+        std::env::set_var(SCHEMAS_DIR_ENV, dir.path());
+        dir
+    });
+    dir.path()
+}
+
+fn provision(root: &Path, robot: PublicKey, desks: &[PublicKey]) {
     let remoted = root.join("remoted");
     std::fs::create_dir_all(&remoted).unwrap();
     let mut store = TrustStore::provision(
@@ -73,7 +89,9 @@ fn provision(root: &Path, robot: PublicKey, desk: PublicKey) {
         .unwrap();
     store.save(MAC_KEY).unwrap();
     let mut index = DeviceAccountIndex::new().with_path(remoted.join("device_index.json"));
-    index.bind(desk, OWNER);
+    for desk in desks {
+        index.bind(*desk, OWNER);
+    }
     index.save(MAC_KEY).unwrap();
 }
 
@@ -101,7 +119,6 @@ impl TopicObserver {
                     std::thread::sleep(Duration::from_millis(1));
                 }
             }
-            // Drain any remaining buffered messages before exiting.
             let _ = subscriber.try_receive(|_| {
                 stamps_bg.lock().unwrap().push(Instant::now());
             });
@@ -144,27 +161,58 @@ async fn open_ops_client(
     (conn, client)
 }
 
+/// A peer on its own runtime that dials the robot and then freezes its runtime
+/// without sending or acknowledging CONNECTION_CLOSE, so `endpoint.close()`
+/// exercises its bounded QUIC drain window.
+struct FrozenDialer {
+    _thaw: std::sync::mpsc::Sender<()>,
+}
+
+async fn spawn_frozen_dialer(seed: u8, robot_addr: EndpointAddr) -> FrozenDialer {
+    let (connected_tx, connected_rx) = oneshot::channel();
+    let (thaw, frozen) = std::sync::mpsc::channel::<()>();
+    std::thread::spawn(move || {
+        let runtime = tokio::runtime::Builder::new_current_thread()
+            .enable_all()
+            .build()
+            .unwrap();
+        runtime.block_on(async move {
+            let peer = disabled_endpoint([seed; 32]).await;
+            let (_conn, _client) = open_ops_client(&peer, robot_addr).await;
+            let _ = connected_tx.send(());
+            let _ = frozen.recv();
+            let _ = peer;
+        });
+    });
+    bounded("frozen peer connected", connected_rx)
+        .await
+        .expect("frozen peer connected");
+    FrozenDialer { _thaw: thaw }
+}
+
 #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
 #[serial]
-async fn daemon_stop_during_outbound_wait_stops_commands_and_keeps_estop_working() {
+async fn daemon_stop_during_teardown_stops_commands_and_keeps_estop_working() {
     let manager = TransportManager::get_or_init().expect("process transport");
     let root = tempfile::tempdir().unwrap();
     provision(
         root.path(),
-        public(ROBOT_SEED_OUTBOUND),
-        public(DESK_SEED_OUTBOUND),
+        public(ROBOT_SEED_TEARDOWN),
+        &[public(DESK_SEED_TEARDOWN)],
     );
     let config = RemotedConfig::from_state_root(root.path(), RelayConfig::Disabled, false);
-    let outbound_sock = config.store_file.parent().unwrap().join("outbound.sock");
 
+    let (teardown_entered_tx, teardown_entered_rx) = oneshot::channel::<()>();
+    let (release_teardown_tx, release_teardown_rx) = oneshot::channel::<()>();
     let bound = bounded(
         "bind daemon plane",
         config.daemon_plane().bind(&MemoryKeys {
-            seed: ROBOT_SEED_OUTBOUND,
+            seed: ROBOT_SEED_TEARDOWN,
         }),
     )
     .await
-    .expect("daemon plane binds");
+    .expect("daemon plane binds")
+    .with_before_outbound_drop_gate_for_test(teardown_entered_tx, release_teardown_rx);
     let robot_addr = loopback_addr(bound.endpoint_id(), &bound.bound_sockets());
 
     let (stop_tx, stop_rx) = oneshot::channel::<()>();
@@ -176,83 +224,15 @@ async fn daemon_stop_during_outbound_wait_stops_commands_and_keeps_estop_working
             .await
     });
 
-    // Wait for OutboundServer to bind outbound.sock.
-    let wait_sock_deadline = Instant::now() + Duration::from_secs(5);
-    while !outbound_sock.exists() && Instant::now() < wait_sock_deadline {
-        tokio::time::sleep(Duration::from_millis(10)).await;
-    }
-    assert!(outbound_sock.exists(), "outbound.sock must exist");
-
-    // Start a peer that accepts one outbound wire connection and stalls so
-    // `drop(outbound)` waits ~15 s before `endpoint.close()`.
-    let stalled = disabled_endpoint([STALLER_SEED_OUTBOUND; 32]).await;
-    let stalled_id = stalled.id();
-    let stalled_addrs: Vec<_> = stalled
-        .bound_sockets()
-        .iter()
-        .map(|addr| match addr {
-            std::net::SocketAddr::V4(v4) if v4.ip().is_unspecified() => {
-                std::net::SocketAddr::from((std::net::Ipv4Addr::LOCALHOST, v4.port()))
-            }
-            std::net::SocketAddr::V6(v6) if v6.ip().is_unspecified() => {
-                std::net::SocketAddr::from((std::net::Ipv6Addr::LOCALHOST, v6.port()))
-            }
-            other => *other,
-        })
-        .collect();
-    let (accepted_tx, accepted_rx) = oneshot::channel::<()>();
-    let (staller_stop_tx, mut staller_stop_rx) = oneshot::channel::<()>();
-    let staller_task = tokio::spawn(async move {
-        let mut held = Vec::new();
-        let mut tx = Some(accepted_tx);
-        loop {
-            tokio::select! {
-                _ = &mut staller_stop_rx => break,
-                accepted = cerulion_link::accept_one(&stalled) => {
-                    let Some(accepted) = accepted.unwrap() else { break; };
-                    held.push(accepted.connection);
-                    if let Some(tx) = tx.take() {
-                        let _ = tx.send(());
-                    }
-                }
-            }
-        }
-        stalled.close().await;
-    });
-
-    let outbound_plane = IrohMirrorPlane::new_shared(
-        Arc::clone(&manager),
-        Arc::new(WanRegistry::new(
-            HashMap::from([(
-                "stalled".into(),
-                WanRobot {
-                    eid: stalled_id,
-                    direct_addrs: stalled_addrs,
-                },
-            )]),
-            [ROBOT_SEED_OUTBOUND; 32],
-            RelayConfig::Disabled,
-        )),
-        outbound_sock.clone(),
-    )
-    .expect("IrohMirrorPlane::new_shared");
-    let outbound_worker = std::thread::spawn(move || {
-        outbound_plane.ensure_mirror(&TopicKey::new("stalled", "/daemon_stop_stall"), 7)
-    });
-    bounded("outbound dial accepted", accepted_rx)
-        .await
-        .expect("outbound peer accepted");
-
-    let repeat_topic = "/daemon_stop/daemon_outbound_repeat";
-    let new_topic = "/daemon_stop/daemon_outbound_new";
+    let repeat_topic = "/daemon_stop/teardown_repeat";
+    let new_topic = "/daemon_stop/teardown_new";
     let repeat_obs = TopicObserver::start(&manager, repeat_topic);
     let new_obs = TopicObserver::start(&manager, new_topic);
 
-    let desk = disabled_endpoint([DESK_SEED_OUTBOUND; 32]).await;
+    let desk = disabled_endpoint([DESK_SEED_TEARDOWN; 32]).await;
     let (_conn_repeat, mut client_repeat) = open_ops_client(&desk, robot_addr.clone()).await;
     let (_conn_new, mut client_new) = open_ops_client(&desk, robot_addr.clone()).await;
 
-    // Launch an in-flight repeating topic-publish (20 Hz x 400 = 20 s).
     let repeat_handle = std::thread::spawn(move || {
         client_repeat.call(
             "topic-publish",
@@ -260,29 +240,28 @@ async fn daemon_stop_during_outbound_wait_stops_commands_and_keeps_estop_working
                 "topic": repeat_topic,
                 "type": "std_msgs/msg/String",
                 "message": "{\"data\": \"repeating\"}",
-                "times": 400,
-                "rate_hz": 20.0,
+                "times": REPEAT_TIMES,
+                "rate_hz": REPEAT_RATE_HZ,
                 "wait_subscribers_s": 0.0,
             }),
         )
     });
 
-    // Wait until at least 3 pre-stop messages have been delivered.
     let pre_deadline = Instant::now() + Duration::from_secs(5);
-    while repeat_obs.count() < 3 && Instant::now() < pre_deadline {
-        tokio::time::sleep(Duration::from_millis(10)).await;
+    while repeat_obs.count() < 1 && Instant::now() < pre_deadline {
+        tokio::time::sleep(Duration::from_millis(1)).await;
     }
     assert!(
-        repeat_obs.count() >= 3,
-        "repeating publish must deliver pre-stop messages before stop"
+        repeat_obs.count() >= 1,
+        "repeating publish must deliver at least one pre-stop message before stop"
     );
 
-    // Request stop on BoundPlane::serve().
     let stop_at = Instant::now();
     stop_tx.send(()).unwrap();
+    bounded("serve enters teardown gate", teardown_entered_rx)
+        .await
+        .expect("serve reached teardown gate before drop(outbound) and endpoint.close()");
 
-    // Give the tokio runtime a brief moment to poll stop_rx and flip the flag,
-    // then verify the repeating publish aborts promptly.
     let repeat_res = bounded(
         "repeating publish aborts on stop",
         tokio::task::spawn_blocking(move || repeat_handle.join().unwrap()),
@@ -294,7 +273,7 @@ async fn daemon_stop_during_outbound_wait_stops_commands_and_keeps_estop_working
         .expect_err("repeating topic-publish must abort when daemon stops")
         .to_string();
     assert!(
-        repeat_err.contains("shutting down"),
+        repeat_err.contains("the host is shutting down after"),
         "expected shutdown refusal for repeating publish, got: {repeat_err}"
     );
     assert!(
@@ -302,10 +281,11 @@ async fn daemon_stop_during_outbound_wait_stops_commands_and_keeps_estop_working
         "repeating publish should abort immediately, took {repeat_aborted_ms} ms"
     );
 
-    // During the ~15 s outbound wait, test new topic-publish, new service-call,
-    // and engage-estop on the already-open connection.
+    // While BoundPlane::serve() is paused before drop(outbound) and
+    // endpoint.close(), already-open connections remain open: new act commands
+    // must be refused by the shutdown flag while engage-estop still works.
     let (new_pub_res, new_svc_res, estop_res) = bounded(
-        "post-stop commands on already-open connection during outbound wait",
+        "post-stop commands on already-open connection during teardown",
         tokio::task::spawn_blocking(move || {
             let pub_res = client_new.call(
                 "topic-publish",
@@ -337,7 +317,7 @@ async fn daemon_stop_during_outbound_wait_stops_commands_and_keeps_estop_working
         .expect_err("new topic-publish after stop must be refused")
         .to_string();
     assert!(
-        new_pub_err.contains("shutting down"),
+        new_pub_err.contains("the host is shutting down; refusing topic-publish"),
         "expected shutdown refusal for new topic-publish, got: {new_pub_err}"
     );
 
@@ -345,7 +325,7 @@ async fn daemon_stop_during_outbound_wait_stops_commands_and_keeps_estop_working
         .expect_err("new service-call after stop must be refused")
         .to_string();
     assert!(
-        new_svc_err.contains("shutting down"),
+        new_svc_err.contains("the host is shutting down; refusing service-call"),
         "expected shutdown refusal for new service-call, got: {new_svc_err}"
     );
 
@@ -353,15 +333,11 @@ async fn daemon_stop_during_outbound_wait_stops_commands_and_keeps_estop_working
     assert_eq!(estop_val["engaged"], true);
     assert!(
         !serve_task.is_finished(),
-        "BoundPlane::serve() must still be waiting in drop(outbound) when post-stop calls ran"
+        "BoundPlane::serve() must still be in teardown when post-stop calls ran"
     );
 
-    // Wait briefly to confirm no further messages leak out, then release the
-    // stalling peer cleanly so teardown finishes fast.
-    tokio::time::sleep(Duration::from_millis(200)).await;
-    let _ = staller_stop_tx.send(());
-    let _ = bounded("staller close", staller_task).await;
-    let _ = tokio::task::spawn_blocking(move || outbound_worker.join()).await;
+    tokio::time::sleep(Duration::from_millis(100)).await;
+    let _ = release_teardown_tx.send(());
     bounded("daemon serve finishes", serve_task)
         .await
         .unwrap()
@@ -371,14 +347,15 @@ async fn daemon_stop_during_outbound_wait_stops_commands_and_keeps_estop_working
     let repeat_stamps = repeat_obs.finish();
     let new_stamps = new_obs.finish();
 
-    // Allow at most 20 ms for a message already in shared memory before
-    // `stop_tx.send(())` was polled by the tokio task, and assert 0 messages
-    // after the shutdown flag flipped.
+    assert!(
+        (repeat_stamps.len() as u64) < REPEAT_TIMES,
+        "repeating publish must stop before all {REPEAT_TIMES} frames, sent {}",
+        repeat_stamps.len()
+    );
     let post_stop_repeat: Vec<_> = repeat_stamps
         .iter()
         .filter(|&&t| t > stop_at + Duration::from_millis(20))
         .collect();
-    let post_stop_new: Vec<_> = new_stamps.iter().filter(|&&t| t > stop_at).collect();
     assert!(
         post_stop_repeat.is_empty(),
         "expected 0 post-stop repeating messages, got {} (last at +{:?})",
@@ -388,10 +365,107 @@ async fn daemon_stop_during_outbound_wait_stops_commands_and_keeps_estop_working
             .map(|t| t.saturating_duration_since(stop_at))
     );
     assert!(
-        post_stop_new.is_empty(),
+        new_stamps.is_empty(),
         "expected 0 post-stop new topic-publish messages, got {}",
-        post_stop_new.len()
+        new_stamps.len()
     );
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+#[serial]
+async fn daemon_stop_aborts_in_flight_service_call() {
+    let _store = schema_store();
+    let manager = TransportManager::get_or_init().expect("process transport");
+    let root = tempfile::tempdir().unwrap();
+    provision(
+        root.path(),
+        public(ROBOT_SEED_SVC),
+        &[public(DESK_SEED_SVC)],
+    );
+    let config = RemotedConfig::from_state_root(root.path(), RelayConfig::Disabled, false);
+
+    let (teardown_entered_tx, teardown_entered_rx) = oneshot::channel::<()>();
+    let (release_teardown_tx, release_teardown_rx) = oneshot::channel::<()>();
+    let bound = bounded(
+        "bind daemon plane",
+        config.daemon_plane().bind(&MemoryKeys {
+            seed: ROBOT_SEED_SVC,
+        }),
+    )
+    .await
+    .expect("daemon plane binds")
+    .with_before_outbound_drop_gate_for_test(teardown_entered_tx, release_teardown_rx);
+    let robot_addr = loopback_addr(bound.endpoint_id(), &bound.bound_sockets());
+
+    let (stop_tx, stop_rx) = oneshot::channel::<()>();
+    let serve_task = tokio::spawn(async move {
+        bound
+            .serve(async move {
+                let _ = stop_rx.await;
+            })
+            .await
+    });
+
+    // Wait until service-call opens its request publisher (after the initial
+    // shutdown check and watcher start) and enters its 5 s server wait.
+    let service_name = "/daemon_stop/in_flight_srv";
+    let req_topic = cerulion_core::transport::service::request_topic(service_name);
+
+    let desk = disabled_endpoint([DESK_SEED_SVC; 32]).await;
+    let (_conn, mut client) = open_ops_client(&desk, robot_addr).await;
+
+    let svc_handle = std::thread::spawn(move || {
+        client.call(
+            "service-call",
+            serde_json::json!({
+                "service": service_name,
+                "type": "demo_srvs/Ping",
+                "request": "{}",
+                "timeout_s": 5.0,
+            }),
+        )
+    });
+
+    let req_deadline = Instant::now() + Duration::from_secs(5);
+    while manager.topic_publisher_count(&req_topic) == 0 && Instant::now() < req_deadline {
+        tokio::time::sleep(Duration::from_millis(1)).await;
+    }
+    assert!(
+        manager.topic_publisher_count(&req_topic) > 0,
+        "in-flight service-call request publisher must be open before stop"
+    );
+
+    let stop_at = Instant::now();
+    stop_tx.send(()).unwrap();
+    bounded("serve enters teardown gate", teardown_entered_rx)
+        .await
+        .expect("serve reached teardown gate");
+
+    let svc_res = bounded(
+        "in-flight service-call aborts on stop",
+        tokio::task::spawn_blocking(move || svc_handle.join().unwrap()),
+    )
+    .await
+    .unwrap();
+    let aborted_ms = stop_at.elapsed().as_millis();
+    let svc_err = svc_res
+        .expect_err("in-flight service-call must abort on daemon shutdown")
+        .to_string();
+    assert!(
+        svc_err.contains("the host is shutting down, so service-call stopped without a response"),
+        "expected shutdown abort for in-flight service-call, got: {svc_err}"
+    );
+    assert!(
+        aborted_ms < 2_000,
+        "in-flight service-call should abort well before its 5 s timeout, took {aborted_ms} ms"
+    );
+
+    let _ = release_teardown_tx.send(());
+    bounded("daemon serve finishes", serve_task)
+        .await
+        .unwrap()
+        .expect("BoundPlane::serve returned Ok");
+    bounded("desk close", desk.close()).await;
 }
 
 #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
@@ -402,7 +476,7 @@ async fn daemon_stop_during_endpoint_close_stops_commands() {
     provision(
         root.path(),
         public(ROBOT_SEED_CLOSE),
-        public(DESK_SEED_CLOSE),
+        &[public(DESK_SEED_CLOSE), public(FROZEN_PEER_SEED)],
     );
     let config = RemotedConfig::from_state_root(root.path(), RelayConfig::Disabled, false);
 
@@ -425,19 +499,12 @@ async fn daemon_stop_during_endpoint_close_stops_commands() {
             .await
     });
 
-    // Open a dark peer that vanishes without CONNECTION_CLOSE so endpoint.close()
-    // enters QUIC 3*PTO draining.
-    let dark_peer = disabled_endpoint([DARK_PEER_SEED; 32]).await;
-    let dark_conn = bounded(
-        "dark peer dial",
-        dial(&dark_peer, robot_addr.clone(), alpn::OPS),
-    )
-    .await
-    .expect("dark peer dials");
-    drop((dark_conn, dark_peer));
+    // Freeze one connected peer so endpoint.close() exercises its bounded
+    // QUIC drain allowance while teardown runs.
+    let _frozen = spawn_frozen_dialer(FROZEN_PEER_SEED, robot_addr.clone()).await;
 
-    let repeat_topic = "/daemon_stop/daemon_close_repeat";
-    let new_topic = "/daemon_stop/daemon_close_new";
+    let repeat_topic = "/daemon_stop/close_repeat";
+    let new_topic = "/daemon_stop/close_new";
     let repeat_obs = TopicObserver::start(&manager, repeat_topic);
     let new_obs = TopicObserver::start(&manager, new_topic);
 
@@ -452,24 +519,22 @@ async fn daemon_stop_during_endpoint_close_stops_commands() {
                 "topic": repeat_topic,
                 "type": "std_msgs/msg/String",
                 "message": "{\"data\": \"repeating-close\"}",
-                "times": 400,
-                "rate_hz": 20.0,
+                "times": REPEAT_TIMES,
+                "rate_hz": REPEAT_RATE_HZ,
                 "wait_subscribers_s": 0.0,
             }),
         )
     });
 
     let pre_deadline = Instant::now() + Duration::from_secs(5);
-    while repeat_obs.count() < 3 && Instant::now() < pre_deadline {
-        tokio::time::sleep(Duration::from_millis(10)).await;
+    while repeat_obs.count() < 1 && Instant::now() < pre_deadline {
+        tokio::time::sleep(Duration::from_millis(1)).await;
     }
-    assert!(repeat_obs.count() >= 3);
+    assert!(repeat_obs.count() >= 1);
 
     let stop_at = Instant::now();
     stop_tx.send(()).unwrap();
 
-    // Immediately attempt a new topic-publish and service-call on the already-open
-    // connection while endpoint.close() is running.
     let (new_pub_res, new_svc_res) = bounded(
         "post-stop calls during endpoint close",
         tokio::task::spawn_blocking(move || {
@@ -527,11 +592,15 @@ async fn daemon_stop_during_endpoint_close_stops_commands() {
     let repeat_stamps = repeat_obs.finish();
     let new_stamps = new_obs.finish();
 
+    assert!(
+        (repeat_stamps.len() as u64) < REPEAT_TIMES,
+        "repeating publish must stop before all {REPEAT_TIMES} frames, sent {}",
+        repeat_stamps.len()
+    );
     let post_stop_repeat: Vec<_> = repeat_stamps
         .iter()
         .filter(|&&t| t > stop_at + Duration::from_millis(20))
         .collect();
-    let post_stop_new: Vec<_> = new_stamps.iter().filter(|&&t| t > stop_at).collect();
     assert!(
         post_stop_repeat.is_empty(),
         "expected 0 post-stop repeating messages during close, got {} (last at +{:?})",
@@ -541,8 +610,8 @@ async fn daemon_stop_during_endpoint_close_stops_commands() {
             .map(|t| t.saturating_duration_since(stop_at))
     );
     assert!(
-        post_stop_new.is_empty(),
+        new_stamps.is_empty(),
         "expected 0 post-stop new messages during close, got {}",
-        post_stop_new.len()
+        new_stamps.len()
     );
 }

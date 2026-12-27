@@ -380,14 +380,14 @@ def read_metadata(source):
 LIVE_ORACLE_MEASURED = True
 LIVE_MEMBER_COUNT = 94
 LIVE_ORACLE = {
-    'cerulion_bag': (76, 10),
+    'cerulion_bag': (77, 10),
     'cerulion_cli': (1, 1),
-    'cerulion_cli_engine': (76, 6),
-    'cerulion_core': (76, 76),
+    'cerulion_cli_engine': (77, 6),
+    'cerulion_core': (77, 77),
     'cerulion_viz': (2, 2),
     'cerulion_vizd': (1, 1),
     'go2_tf': (4, 4),
-    'native_ros2_messages': (76, 65),
+    'native_ros2_messages': (77, 65),
 }
 
 

@@ -59,29 +59,55 @@ fn gather_all_merges_two_rungs() {
     );
 }
 
-/// Parallelism proof: two rungs each sleeping ~200 ms inside a 1 s ceiling both
-/// return AND the total wall is well under the 400 ms they would take serially
-/// (generous 800 ms margin — no flaky tight bound).
+/// Parallelism proof: each rung waits for the OTHER to start before it returns, so both
+/// results arrive only if the two rungs run at the same time. No clock is measured: a
+/// serial gather never meets the rendezvous, so its rungs come back empty (and the
+/// ceiling only stops a run that is stuck, far past any stall of the machine).
 #[test]
 fn rungs_run_in_parallel_within_budget() {
-    let start = Instant::now();
+    use std::sync::{Arc, Condvar, Mutex};
+
+    let started = Arc::new((Mutex::new(0usize), Condvar::new()));
+    // Count this rung in, then wait (bounded) until both are in. `true` only when the
+    // other rung was running at the same time.
+    let meet = move |started: Arc<(Mutex<usize>, Condvar)>| {
+        let (count, cv) = &*started;
+        let mut n = count.lock().unwrap();
+        *n += 1;
+        cv.notify_all();
+        let (n, _timed_out) = cv
+            .wait_timeout_while(n, Duration::from_secs(10), |n| *n < 2)
+            .unwrap();
+        *n >= 2
+    };
     let rungs = vec![
-        named("mdns", || {
-            thread::sleep(Duration::from_millis(200));
-            vec![peer("a", "tcp/10.0.0.1:7683", DiscoveryRung::Mdns)]
+        named("mdns", {
+            let started = Arc::clone(&started);
+            move || {
+                if meet(started) {
+                    vec![peer("a", "tcp/10.0.0.1:7683", DiscoveryRung::Mdns)]
+                } else {
+                    Vec::new()
+                }
+            }
         }),
-        named("cache", || {
-            thread::sleep(Duration::from_millis(200));
-            vec![peer("b", "tcp/10.0.0.2:7683", DiscoveryRung::Cache)]
+        named("cache", {
+            let started = Arc::clone(&started);
+            move || {
+                if meet(started) {
+                    vec![peer("b", "tcp/10.0.0.2:7683", DiscoveryRung::Cache)]
+                } else {
+                    Vec::new()
+                }
+            }
         }),
     ];
-    let got = gather_rungs(rungs, Duration::from_secs(1));
-    let wall = start.elapsed();
+    let got = gather_rungs(rungs, Duration::from_secs(30));
 
-    assert_eq!(got.len(), 2, "both rung results must be present");
-    assert!(
-        wall < Duration::from_millis(800),
-        "parallel gather wall {wall:?} must be well under 2×200ms serial — proves concurrency"
+    assert_eq!(
+        got.len(),
+        2,
+        "both rung results must be present, which needs both rungs running at once: {got:?}"
     );
 }
 

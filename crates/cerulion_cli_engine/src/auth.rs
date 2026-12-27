@@ -389,6 +389,153 @@ pub fn machine_key_read_path() -> Option<PathBuf> {
     identity_layout().map(|layout| layout.machine_key_read_path())
 }
 
+/// Whether `layout` has an in-flight or interrupted machine-key rotation
+/// (`identity/device.key.bak` or `identity/device.key.rotation`).
+pub(crate) fn has_pending_key_rotation(
+    layout: &cerulion_pairing::identity::IdentityLayout,
+) -> bool {
+    let identity_dir = layout.identity_dir();
+    std::fs::symlink_metadata(identity_dir.join("device.key.bak")).is_ok()
+        || std::fs::symlink_metadata(identity_dir.join("device.key.rotation")).is_ok()
+}
+
+/// Refuse durable key enrollment (such as pairing or robot registration) while
+/// a machine-key rotation is in the `replaced` phase without the publishing
+/// marker. In that window `cerulion login` has not yet published `auth.json`
+/// and may still roll back to the previous key.
+pub(crate) fn ensure_machine_key_not_rollbackable(
+    layout: &cerulion_pairing::identity::IdentityLayout,
+) -> Result<(), String> {
+    let identity_dir = layout.identity_dir();
+    let state_path = identity_dir.join("device.key.rotation");
+    match std::fs::symlink_metadata(&state_path) {
+        Ok(_) => {}
+        Err(e) if e.kind() == std::io::ErrorKind::NotFound => return Ok(()),
+        Err(e) => {
+            return Err(format!(
+                "inspecting machine key rotation state ({}): {e}",
+                state_path.display()
+            ));
+        }
+    }
+    let marker = read_regular_bounded_nonblock(&state_path, 64).map_err(|_| {
+        format!(
+            "reading machine key rotation state ({}): expected a regular file of at most 64 bytes",
+            state_path.display()
+        )
+    })?;
+    let text = std::str::from_utf8(&marker).map_err(|_| {
+        format!(
+            "reading machine key rotation state ({}): not valid UTF-8",
+            state_path.display()
+        )
+    })?;
+    if text.trim() == "replaced" {
+        let publishing_path = identity_dir.join("device.key.rotation.publishing");
+        match std::fs::symlink_metadata(&publishing_path) {
+            Ok(_) => {}
+            Err(e) if e.kind() == std::io::ErrorKind::NotFound => {
+                return Err(
+                    "a machine key rotation is still in progress; finish `cerulion login` and retry pairing"
+                        .to_string(),
+                );
+            }
+            Err(e) => {
+                return Err(format!(
+                    "inspecting machine key rotation state ({}): {e}",
+                    publishing_path.display()
+                ));
+            }
+        }
+    }
+    Ok(())
+}
+
+/// Typed failure for checked read-only machine-key reads during a pending
+/// rotation.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub(crate) enum PendingKeyReadError {
+    /// Opened descriptor is not a regular file or does not match the byte bound.
+    NotRegularOrSize,
+    /// File could not be opened, read, or parsed as a known rotation phase.
+    Io,
+}
+
+fn read_regular_bounded_nonblock(
+    path: &Path,
+    max_bytes: usize,
+) -> Result<Vec<u8>, PendingKeyReadError> {
+    use std::io::Read as _;
+    let mut options = std::fs::OpenOptions::new();
+    options.read(true);
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::OpenOptionsExt as _;
+        options.custom_flags(libc::O_NONBLOCK);
+    }
+    let file = options.open(path).map_err(|_| PendingKeyReadError::Io)?;
+    let metadata = file.metadata().map_err(|_| PendingKeyReadError::Io)?;
+    if !metadata.is_file() {
+        return Err(PendingKeyReadError::NotRegularOrSize);
+    }
+    let mut bytes = Vec::new();
+    file.take(max_bytes as u64 + 1)
+        .read_to_end(&mut bytes)
+        .map_err(|_| PendingKeyReadError::Io)?;
+    if bytes.len() > max_bytes {
+        return Err(PendingKeyReadError::NotRegularOrSize);
+    }
+    Ok(bytes)
+}
+
+/// Read the active 32-byte machine key seed read-only during a pending key
+/// rotation (`identity/device.key.bak` or `identity/device.key.rotation`),
+/// using `O_NONBLOCK`, `metadata().is_file()`, and bounded reads (max 64 bytes
+/// for the marker, max 32 bytes for the key) so non-regular or oversized files
+/// fail cleanly without hanging or mutating disk.
+pub(crate) fn read_pending_rotation_machine_key_seed(
+    layout: &cerulion_pairing::identity::IdentityLayout,
+) -> Result<[u8; 32], PendingKeyReadError> {
+    let identity_dir = layout.identity_dir();
+    let backup_path = identity_dir.join("device.key.bak");
+    let state_path = identity_dir.join("device.key.rotation");
+    let backup_present = match std::fs::symlink_metadata(&backup_path) {
+        Ok(_) => true,
+        Err(e) if e.kind() == std::io::ErrorKind::NotFound => false,
+        Err(_) => return Err(PendingKeyReadError::Io),
+    };
+    let state_present = match std::fs::symlink_metadata(&state_path) {
+        Ok(_) => true,
+        Err(e) if e.kind() == std::io::ErrorKind::NotFound => false,
+        Err(_) => return Err(PendingKeyReadError::Io),
+    };
+    let use_backup = if state_present {
+        let marker = read_regular_bounded_nonblock(&state_path, 64)?;
+        let text = std::str::from_utf8(&marker).map_err(|_| PendingKeyReadError::Io)?;
+        match text.trim() {
+            "prepared" => true,
+            "replaced" | "registered" => false,
+            _ => return Err(PendingKeyReadError::Io),
+        }
+    } else {
+        true
+    };
+    let chosen_path = if use_backup && backup_present {
+        backup_path
+    } else {
+        let canonical = layout.device_key_path();
+        match std::fs::symlink_metadata(&canonical) {
+            Ok(_) => canonical,
+            Err(e) if e.kind() == std::io::ErrorKind::NotFound => layout.legacy_desk_key_path(),
+            Err(_) => return Err(PendingKeyReadError::Io),
+        }
+    };
+    let bytes = read_regular_bounded_nonblock(&chosen_path, 32)?;
+    bytes
+        .try_into()
+        .map_err(|_| PendingKeyReadError::NotRegularOrSize)
+}
+
 /// The current Unix time in nanoseconds (saturating; monotone-enough for TTL
 /// comparisons).
 pub fn now_unix_ns() -> u64 {

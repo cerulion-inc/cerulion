@@ -590,6 +590,8 @@ impl RemotePlane {
             device_index,
             mac_key,
             device_key,
+            #[cfg(any(test, feature = "test-seam"))]
+            before_outbound_drop_for_test: None,
         })
     }
 }
@@ -604,9 +606,26 @@ pub struct BoundPlane {
     device_index: DeviceAccountIndex,
     mac_key: Vec<u8>,
     device_key: [u8; 32],
+    #[cfg(any(test, feature = "test-seam"))]
+    before_outbound_drop_for_test: Option<(
+        tokio::sync::oneshot::Sender<()>,
+        tokio::sync::oneshot::Receiver<()>,
+    )>,
 }
 
 impl BoundPlane {
+    /// Pause `serve()` right after `serve_core` returns, before `drop(outbound)`
+    /// and `endpoint.close()`, so tests can observe post-stop act-verb refusal
+    /// and working `engage-estop` on already-open connections before QUIC close.
+    #[cfg(any(test, feature = "test-seam"))]
+    pub fn with_before_outbound_drop_gate_for_test(
+        mut self,
+        entered: tokio::sync::oneshot::Sender<()>,
+        release: tokio::sync::oneshot::Receiver<()>,
+    ) -> Self {
+        self.before_outbound_drop_for_test = Some((entered, release));
+        self
+    }
     /// The endpoint id peers dial and authenticate: the device key's public half.
     pub fn endpoint_id(&self) -> EndpointId {
         self.endpoint.id()
@@ -620,8 +639,10 @@ impl BoundPlane {
 
     /// Serve the wire and ops planes (and the rcp plane, on the daemon) until
     /// `shutdown` resolves or the endpoint closes, then close the endpoint, on
-    /// an error too. Access checks read the wall clock. `shutdown` is dropped
-    /// as soon as the accept loop stops, before the shutdown stage runs.
+    /// an error too. The daemon first cancels its outbound demands still in
+    /// flight. The serve drives the close itself for at most 3 s. Access
+    /// checks read the wall clock. `shutdown` is dropped as soon as the accept
+    /// loop stops, before the shutdown stage runs.
     pub async fn serve(
         self,
         shutdown: impl std::future::Future<Output = ()>,
@@ -633,6 +654,8 @@ impl BoundPlane {
             device_index,
             mac_key,
             device_key,
+            #[cfg(any(test, feature = "test-seam"))]
+            before_outbound_drop_for_test,
         } = self;
         // Principle #8: serving and outbound mirrors use the same iceoryx2 node
         // and the same device endpoint.
@@ -741,12 +764,18 @@ impl BoundPlane {
                 )
             }
         };
+        struct SetShutdownOnDrop(Option<Arc<AtomicBool>>);
+        impl Drop for SetShutdownOnDrop {
+            fn drop(&mut self) {
+                if let Some(flag) = &self.0 {
+                    flag.store(true, std::sync::atomic::Ordering::Release);
+                }
+            }
+        }
         let shutdown_signal = daemon_shutdown.clone();
         let shutdown = async move {
+            let _guard = SetShutdownOnDrop(shutdown_signal);
             shutdown.await;
-            if let Some(flag) = shutdown_signal {
-                flag.store(true, std::sync::atomic::Ordering::Release);
-            }
         };
         let result = crate::daemon::serve_core(
             &plane.files,
@@ -766,38 +795,79 @@ impl BoundPlane {
         if let Some(flag) = daemon_shutdown {
             flag.store(true, std::sync::atomic::Ordering::Release);
         }
+        #[cfg(any(test, feature = "test-seam"))]
+        if let Some((entered, release)) = before_outbound_drop_for_test {
+            let _ = entered.send(());
+            let _ = release.await;
+        }
         // Local readers settle on this runtime; keep its drivers running while
         // the blocking control threads join, including current-thread hosts.
         tokio::task::spawn_blocking(move || drop(outbound))
             .await
             .map_err(|_| RemotedError::Config("outbound control shutdown failed".into()))?;
-        close_endpoint_bounded(endpoint, crate::shutdown::ENDPOINT_CLOSE_ALLOWANCE).await;
+        // The close's first poll, here on the serve task, sends CONNECTION_CLOSE
+        // on every connection; the rest waits for peers to acknowledge it. The
+        // serve keeps driving that one close until it finishes or the allowance
+        // ends, so the daemon, which drops its runtime as soon as the serve
+        // returns, never cuts it short sooner. Past the allowance (a peer that
+        // died without closing never acknowledges) the same close moves to a
+        // task of its own, so a host whose runtime outlives the serve still
+        // finishes it; a runtime dropped first ends it and says so.
+        let allowance = crate::shutdown::ENDPOINT_CLOSE_ALLOWANCE;
+        let finished = close_within(async move { endpoint.close().await }, allowance, || {
+            tracing::warn!(
+                "cerulion_remoted: endpoint close ended before it finished; its runtime stopped first"
+            );
+        })
+        .await;
+        if !finished {
+            tracing::warn!(
+                allowance_ms = allowance.as_millis() as u64,
+                "cerulion_remoted: endpoint close did not finish within its allowance; \
+                 returning while it continues on its own task until the runtime stops"
+            );
+        }
         result
     }
 }
 
-/// Close `endpoint` with an upper bound on waiting for peer drain timers.
-///
-/// `Endpoint::close` sends `CONNECTION_CLOSE` frames synchronously before
-/// awaiting `wait_all_draining()`, whose `3 * PTO` timer has no upper bound
-/// when a peer vanishes after RTT/jitter inflation. In iroh 1.0.2, cancelling
-/// `Endpoint::close()` mid-drain leaves `is_closing() == true`, which causes
-/// `EndpointInner::abort()` on drop to return early and leak the UDP socket
-/// and actor task until the runtime exits. Running `close()` in a spawned task
-/// and bounding only the caller's wait lets shutdown return within `budget`
-/// while still allowing iroh to finish teardown and release the socket once
-/// draining completes.
-async fn close_endpoint_bounded(endpoint: cerulion_link::Endpoint, budget: std::time::Duration) {
-    let (done_tx, done_rx) = tokio::sync::oneshot::channel();
-    tokio::spawn(async move {
-        endpoint.close().await;
-        let _ = done_tx.send(());
-    });
-    if tokio::time::timeout(budget, done_rx).await.is_err() {
-        tracing::warn!(
-            timeout_ms = budget.as_millis() as u64,
-            "cerulion_remoted: endpoint close timed out waiting for peers to drain; continuing shutdown while close finishes in background"
-        );
+/// Drive `close` on the calling task for at most `allowance`; true when it
+/// finished in time. Past the allowance the same close, with the progress it
+/// made, moves to a task of its own and keeps running for as long as the
+/// runtime does; `unfinished` runs if the runtime drops that task first.
+async fn close_within(
+    close: impl std::future::Future<Output = ()> + Send + 'static,
+    allowance: std::time::Duration,
+    unfinished: impl FnOnce() + Send + 'static,
+) -> bool {
+    // hot-path-alloc-ok: one pinned close at shutdown, so the timeout below
+    // borrows it and can hand the same future on.
+    let mut close = Box::pin(close);
+    if tokio::time::timeout(allowance, &mut close).await.is_ok() {
+        return true;
+    }
+    let notice = UnlessFinished(Some(unfinished));
+    drop(tokio::spawn(async move {
+        close.await;
+        notice.finished();
+    }));
+    false
+}
+
+/// Runs its callback when dropped before the work it watches cleared it.
+struct UnlessFinished<F: FnOnce()>(Option<F>);
+
+impl<F: FnOnce()> UnlessFinished<F> {
+    fn finished(mut self) {
+        self.0 = None;
+    }
+}
+
+impl<F: FnOnce()> Drop for UnlessFinished<F> {
+    fn drop(&mut self) {
+        if let Some(unfinished) = self.0.take() {
+            unfinished();
+        }
     }
 }
 
@@ -862,6 +932,122 @@ mod tests {
         ));
     }
 
+    /// A close that ends within its allowance finishes on the calling task and
+    /// never runs its notice, whether it is ready at once or after it waited.
+    #[tokio::test]
+    async fn a_close_that_ends_in_time_finishes_on_the_calling_task() {
+        const ALLOWANCE: Duration = Duration::from_secs(10);
+        let (noticed_tx, noticed) = std::sync::mpsc::channel::<&str>();
+        let notice = |what: &'static str| {
+            let noticed = noticed_tx.clone();
+            move || noticed.send(what).unwrap()
+        };
+        assert!(close_within(async {}, ALLOWANCE, notice("ready")).await);
+        let (release, released) = tokio::sync::oneshot::channel::<()>();
+        let waited = async move {
+            let _ = released.await;
+        };
+        let waiting = tokio::spawn(close_within(waited, ALLOWANCE, notice("waited")));
+        release.send(()).unwrap();
+        assert!(
+            waiting.await.unwrap(),
+            "the close finished within its allowance"
+        );
+        drop(noticed_tx);
+        assert!(
+            noticed.iter().next().is_none(),
+            "no notice for a finished close"
+        );
+    }
+
+    /// Past its allowance the close returns false at the allowance and the same
+    /// close, not a new one, runs on to its end on a task of its own.
+    #[tokio::test]
+    async fn a_close_past_its_allowance_moves_on_and_keeps_its_progress() {
+        const ALLOWANCE: Duration = Duration::from_millis(50);
+        const STEP: Duration = Duration::from_secs(10);
+        let (noticed_tx, noticed) = std::sync::mpsc::channel::<&str>();
+        let (started_tx, started) = std::sync::mpsc::channel();
+        let (release, released) = tokio::sync::oneshot::channel::<()>();
+        let (ended_tx, ended) = tokio::sync::oneshot::channel();
+        let close = async move {
+            // Runs once per close future: a restarted close would start twice.
+            started_tx.send(()).unwrap();
+            let _ = released.await;
+            let _ = ended_tx.send(());
+        };
+        let finished = tokio::time::timeout(
+            STEP,
+            close_within(close, ALLOWANCE, move || noticed_tx.send("late").unwrap()),
+        )
+        .await
+        .expect("the wait returns at its allowance");
+        assert!(!finished, "an unfinished close reports false");
+        release.send(()).unwrap();
+        tokio::time::timeout(STEP, ended)
+            .await
+            .expect("the close kept running past its allowance")
+            .expect("the close ran to its end");
+        assert_eq!(started.try_iter().count(), 1, "the same close ran on");
+        assert!(
+            noticed.recv_timeout(STEP).is_err(),
+            "a finished close runs no notice"
+        );
+    }
+
+    /// A close still running past its allowance keeps running while its
+    /// runtime does; dropping the runtime, as the daemon does as soon as the
+    /// serve returns, ends it and runs its notice.
+    #[test]
+    fn dropping_the_runtime_ends_a_handed_on_close_and_runs_its_notice() {
+        const ALLOWANCE: Duration = Duration::from_millis(50);
+        const STEP: Duration = Duration::from_secs(10);
+        let runtime = tokio::runtime::Builder::new_multi_thread()
+            .worker_threads(2)
+            .enable_all()
+            .build()
+            .unwrap();
+        let (noticed_tx, noticed) = std::sync::mpsc::channel::<&str>();
+        let (beat_tx, beats) = std::sync::mpsc::channel();
+        let stalled = async move {
+            loop {
+                if beat_tx.send(()).is_err() {
+                    break;
+                }
+                tokio::time::sleep(ALLOWANCE).await;
+            }
+        };
+        let notice = noticed_tx.clone();
+        assert!(!runtime.block_on(close_within(stalled, ALLOWANCE, move || {
+            notice.send("stalled").unwrap()
+        })));
+        let notice = noticed_tx.clone();
+        assert!(runtime.block_on(close_within(async {}, ALLOWANCE, move || {
+            notice.send("finished").unwrap()
+        })));
+        let beaten = beats.try_iter().count();
+        beats
+            .recv_timeout(STEP)
+            .expect("the stalled close keeps running after the wait returned");
+        assert!(
+            beaten >= 1,
+            "the stalled close ran on the calling task first"
+        );
+        assert!(noticed.try_recv().is_err(), "nothing ended yet");
+
+        drop(runtime);
+        drop(noticed_tx);
+        assert_eq!(
+            noticed.recv_timeout(STEP),
+            Ok("stalled"),
+            "dropping the runtime ends the stalled close and runs its notice"
+        );
+        assert!(
+            noticed.recv_timeout(STEP).is_err(),
+            "a finished close runs no notice"
+        );
+    }
+
     #[test]
     fn embedded_teleop_profile_validates_topics_and_forbids_open_lan_access() {
         assert!(EmbeddedTeleopProfile::new(Vec::<String>::new()).is_err());
@@ -901,126 +1087,34 @@ mod tests {
         assert!(lease.holds());
     }
 
-    fn loopback_addr(
-        id: cerulion_link::EndpointId,
-        sockets: &[SocketAddr],
-    ) -> cerulion_link::EndpointAddr {
-        let dialable = sockets.iter().map(|s| match s {
-            SocketAddr::V4(v4) if v4.ip().is_unspecified() => {
-                SocketAddr::from((std::net::Ipv4Addr::LOCALHOST, v4.port()))
-            }
-            SocketAddr::V6(v6) if v6.ip().is_unspecified() => {
-                SocketAddr::from((std::net::Ipv6Addr::LOCALHOST, v6.port()))
-            }
-            other => *other,
-        });
-        cerulion_link::direct_addr(id, dialable)
-    }
-
-    #[tokio::test(flavor = "current_thread")]
-    #[tracing_test::traced_test]
-    async fn close_endpoint_bounded_returns_after_budget_and_releases_udp_port_after_drain() {
-        let server =
-            build_endpoint(EndpointConfig::new([211; 32]).with_relay(RelayConfig::Disabled))
-                .await
-                .expect("server binds");
-        let server_sockets = server.bound_sockets();
-        assert!(!server_sockets.is_empty());
-        let server_addr = loopback_addr(server.id(), &server_sockets);
-
-        let peer = build_endpoint(EndpointConfig::new([212; 32]).with_relay(RelayConfig::Disabled))
-            .await
-            .expect("peer binds");
-
-        let accept_task = tokio::spawn({
-            let server = server.clone();
-            async move { cerulion_link::accept_one(&server).await.unwrap().unwrap() }
-        });
-        let peer_conn = cerulion_link::dial(&peer, server_addr, cerulion_link::alpn::OPS)
-            .await
-            .expect("peer dials server");
-        let (peer_send, peer_recv) = cerulion_link::open_frame_stream(&peer_conn)
-            .await
-            .expect("peer opens stream");
-        let accepted = accept_task.await.unwrap();
-
-        // Peer vanishes without sending CONNECTION_CLOSE so server.close()
-        // waits on QUIC's 3 * PTO draining timer.
-        drop((peer_send, peer_recv, peer_conn, peer));
-        drop(accepted);
-
-        let budget = std::time::Duration::from_millis(20);
-        let started = std::time::Instant::now();
-        close_endpoint_bounded(server, budget).await;
-        let elapsed = started.elapsed();
-
-        assert!(
-            elapsed < std::time::Duration::from_secs(2),
-            "bounded close should return near {budget:?}, took {elapsed:?}"
-        );
-        assert!(logs_contain(
-            "endpoint close timed out waiting for peers to drain"
-        ));
-
-        // The spawned close task finishes once the loopback 3 * PTO drain timer
-        // expires and releases every bound UDP port (no permanent socket leak).
-        let deadline = std::time::Instant::now() + std::time::Duration::from_secs(5);
-        for addr in &server_sockets {
-            loop {
-                match std::net::UdpSocket::bind(addr) {
-                    Ok(_) => break,
-                    Err(_) if std::time::Instant::now() < deadline => {
-                        tokio::time::sleep(std::time::Duration::from_millis(25)).await;
-                    }
-                    Err(err) => panic!(
-                        "UDP socket {addr} was not released within 5s after bounded close: {err}"
-                    ),
-                }
-            }
-        }
-    }
-
-    #[tokio::test(flavor = "current_thread")]
-    #[tracing_test::traced_test]
-    async fn close_endpoint_bounded_with_healthy_peer_closes_cleanly_without_warning() {
-        let server =
-            build_endpoint(EndpointConfig::new([213; 32]).with_relay(RelayConfig::Disabled))
-                .await
-                .expect("server binds");
-        let server_sockets = server.bound_sockets();
-        assert!(!server_sockets.is_empty());
-        let server_addr = loopback_addr(server.id(), &server_sockets);
-
-        let peer = build_endpoint(EndpointConfig::new([214; 32]).with_relay(RelayConfig::Disabled))
-            .await
-            .expect("peer binds");
-
-        let accept_task = tokio::spawn({
-            let server = server.clone();
-            async move { cerulion_link::accept_one(&server).await.unwrap().unwrap() }
-        });
-        let peer_conn = cerulion_link::dial(&peer, server_addr, cerulion_link::alpn::OPS)
-            .await
-            .expect("peer dials server");
-        let accepted = accept_task.await.unwrap();
-        drop(accepted);
-
-        // Healthy peer closes cleanly before/as server stops -> no drain timeout, no warning.
-        peer_conn.close(0u32.into(), b"done");
-        peer.close().await;
-
-        close_endpoint_bounded(server, crate::shutdown::ENDPOINT_CLOSE_ALLOWANCE).await;
-        assert!(
-            !logs_contain("endpoint close timed out"),
-            "healthy stop must not emit an endpoint close timeout warning"
-        );
-
-        for addr in &server_sockets {
-            let rebound = std::net::UdpSocket::bind(addr);
-            assert!(
-                rebound.is_ok(),
-                "expected UDP socket {addr} to be rebindable after healthy close, got: {rebound:?}"
-            );
-        }
+    #[tokio::test]
+    async fn ops_host_daemon_preserves_shutdown_flag_through_with_rcpd_estop() {
+        let dir = tempfile::tempdir().unwrap();
+        let flag = Arc::new(AtomicBool::new(false));
+        let link = RcpLink::under(dir.path());
+        let store = TrustStore::provision(
+            cerulion_pairing::format::RobotId([5u8; 32]),
+            cerulion_pairing::format::PublicKey([1u8; 32]),
+            cerulion_pairing::format::RootSet::new(
+                vec![cerulion_pairing::format::PublicKey([2u8; 32])],
+                1,
+            )
+            .unwrap(),
+            &[3u8; 16],
+            0,
+        )
+        .unwrap();
+        let shared = SharedTrust::new(store, DeviceAccountIndex::new(), vec![4u8; 32]);
+        let host = OpsHost::daemon()
+            .with_shutdown_flag(Arc::clone(&flag))
+            .with_rcpd_estop(Some(&link), &shared);
+        let OpsHost::Daemon {
+            shutdown: Some(wired),
+            ..
+        } = host
+        else {
+            panic!("OpsHost::Daemon must retain its shutdown flag after with_rcpd_estop");
+        };
+        assert!(Arc::ptr_eq(&wired, &flag));
     }
 }

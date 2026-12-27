@@ -148,6 +148,65 @@ fn default_qos() -> ffi::rmw_qos_profile_t {
     }
 }
 
+#[cfg(cerulion_has_message_lost_event)]
+#[test]
+#[serial]
+fn subscription_message_lost_reports_why_it_is_unsupported() {
+    unsafe {
+        let suffix = unique_suffix();
+        let (context, node, mut options) = setup_node(&format!("loss_event_{suffix}"));
+        let topic = CString::new(format!("/rmw_e2e/loss/{suffix}")).expect("topic");
+        let subscription = rmw_create_subscription(
+            node,
+            point_ts(&format!("LossEvent{suffix}")),
+            topic.as_ptr(),
+            &default_qos(),
+            &ffi::rmw_subscription_options_t::default(),
+        );
+        assert!(!subscription.is_null());
+
+        let mut matched = usize::MAX;
+        assert_eq!(
+            rmw_subscription_count_matched_publishers(subscription, &mut matched),
+            RMW_RET_OK
+        );
+        assert_eq!(matched, 0);
+
+        let mut event = ffi::rmw_event_t::default();
+        let asks = ffi::rcl_error_asks();
+        assert!(!rmw_event_type_is_supported(ffi::RMW_EVENT_MESSAGE_LOST));
+        assert_eq!(ffi::rcl_error_asks(), asks);
+        assert_eq!(
+            rmw_subscription_event_init(&mut event, subscription, ffi::RMW_EVENT_MESSAGE_LOST),
+            ffi::RMW_RET_UNSUPPORTED
+        );
+        assert_eq!(ffi::rcl_error_asks(), asks + 1);
+        assert_eq!(
+            ffi::last_rcl_error_text().as_deref(),
+            Some("rmw_cerulion does not support the MESSAGE_LOST subscription event")
+        );
+        assert!(event.implementation_identifier.is_null() && event.data.is_null());
+        assert_eq!(event.event_type, ffi::rmw_event_t::default().event_type);
+
+        assert_eq!(
+            rmw_subscription_event_init(
+                &mut event,
+                subscription,
+                ffi::RMW_EVENT_LIVELINESS_CHANGED
+            ),
+            ffi::RMW_RET_UNSUPPORTED
+        );
+        assert_eq!(ffi::rcl_error_asks(), asks + 1);
+
+        assert_eq!(rmw_destroy_subscription(node, subscription), RMW_RET_OK);
+        assert_eq!(rmw_destroy_node(node), RMW_RET_OK);
+        assert_eq!(rmw_shutdown(context), RMW_RET_OK);
+        assert_eq!(rmw_context_fini(context), RMW_RET_OK);
+        drop(Box::from_raw(context));
+        assert_eq!(rmw_init_options_fini(&mut *options), RMW_RET_OK);
+    }
+}
+
 // =====================================================================
 // Pub/sub through the C ABI over real iceoryx2
 // =====================================================================

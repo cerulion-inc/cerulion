@@ -34,7 +34,7 @@ use crate::protocol::{
 };
 use crate::receipt::{args_digest, ReceiptLog, ReceiptOutcome};
 use crate::transport::{CallerIdentity, OpsConnection, OpsListener};
-use crate::verbs::VerbRegistry;
+use crate::verbs::{ExecutionContext, VerbRegistry};
 
 /// The ops server: an authorizer, a verb registry, and the hash-chained receipt
 /// sink (behind a brief-append [`Mutex`] so one `Arc<OpsServer>` serves sessions
@@ -94,7 +94,16 @@ impl OpsServer {
     /// Serve one connection: handshake, then the request loop until the peer
     /// closes. `&self` (the only mutable state is the receipt sink's brief-append
     /// `Mutex`), so many sessions run concurrently over one `Arc<OpsServer>`.
-    pub fn serve_connection(&self, mut conn: OpsConnection) -> CerudResult<()> {
+    pub fn serve_connection(&self, conn: OpsConnection) -> CerudResult<()> {
+        self.serve_connection_with_context(conn, ExecutionContext::default())
+    }
+
+    /// Serve one connection with an explicit per-session [`ExecutionContext`].
+    pub fn serve_connection_with_context(
+        &self,
+        mut conn: OpsConnection,
+        mut ctx: ExecutionContext,
+    ) -> CerudResult<()> {
         self.handshake(&mut conn)?;
         loop {
             let frame = match protocol::read_frame(&mut conn.stream) {
@@ -103,7 +112,8 @@ impl OpsServer {
                 Err(e) => return Err(e),
             };
             let request: Request = protocol::decode(&frame)?;
-            let response = self.handle_request(&conn.caller, &request);
+            ctx.request_read_at = Some(std::time::Instant::now());
+            let response = self.handle_request(&conn.caller, &request, &ctx);
             let payload = protocol::encode(&response)?;
             protocol::write_frame(&mut conn.stream, &payload)?;
         }
@@ -167,7 +177,12 @@ impl OpsServer {
     /// mutating verb the INTENT receipt is written BEFORE the side effect, so a
     /// failed intent write means the side effect never runs (fail-closed), and
     /// a crash after the effect still leaves the intent on disk.
-    fn handle_request(&self, caller: &CallerIdentity, req: &Request) -> Response {
+    fn handle_request(
+        &self,
+        caller: &CallerIdentity,
+        req: &Request,
+        ctx: &ExecutionContext,
+    ) -> Response {
         let digest = args_digest(&req.args);
 
         // Receipt writes go through `record_receipt`, which locks the shared
@@ -228,7 +243,7 @@ impl OpsServer {
         //    proof IS the authenticated peer key (the remote-plane pairing/claim
         //    bootstrap verbs) can bind the transport-authenticated identity; a
         //    caller-agnostic verb ignores it via the default delegation.
-        let (outcome, response) = match handler.execute_with_caller(caller, &req.args) {
+        let (outcome, response) = match handler.execute_with_context(caller, &req.args, ctx) {
             Ok(value) => (
                 ReceiptOutcome::Ok,
                 Response::Ok {

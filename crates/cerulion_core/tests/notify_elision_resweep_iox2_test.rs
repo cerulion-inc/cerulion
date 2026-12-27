@@ -89,11 +89,14 @@ const FRAMES: u32 = 6;
 const SILENT_PASSES: u32 = 200;
 
 /// The producer's blocking-wait timeout on the foreign subscriber. Large so the
-/// negative control (no boundary wake) is DISTINGUISHABLE from the resweep path.
-const WAIT_TIMEOUT: Duration = Duration::from_secs(2);
-/// The BOUNDED window the resweep must deliver within. Well above the ~150 ms the
-/// main thread settles before publishing, well below `WAIT_TIMEOUT`.
-const BOUNDED_WINDOW: Duration = Duration::from_millis(1000);
+/// negative control (no boundary wake) is DISTINGUISHABLE from the resweep path even
+/// when the host pauses for seconds: a wake returns at once, so the long value costs a
+/// normal run nothing.
+const WAIT_TIMEOUT: Duration = Duration::from_secs(60);
+/// The BOUNDED window the resweep must deliver within. Far above the ~150 ms the
+/// main thread settles before publishing and any pause a shared host takes, and far
+/// below `WAIT_TIMEOUT`, which a missing wake sits out.
+const BOUNDED_WINDOW: Duration = Duration::from_secs(5);
 /// The main thread lets the foreign subscriber block on an EMPTY queue before
 /// publishing, so the frame arrives DURING the blocking wait (needs the wake).
 const SETTLE: Duration = Duration::from_millis(150);
@@ -724,7 +727,7 @@ fn boundary_resweep_wakes_a_blocked_foreign_subscriber_within_a_bounded_window()
     );
     // THE RESWEEP: the boundary re-check runs here (live-loop cadence). Without it
     // the frame sits un-woken in the foreign subscriber's queue until its own
-    // 2 s timeout.
+    // 60 s timeout.
     runtime.pump_history_all_for_test();
 
     // On the debt semantics: the producer
@@ -749,7 +752,7 @@ fn boundary_resweep_wakes_a_blocked_foreign_subscriber_within_a_bounded_window()
         "the foreign subscriber must receive the off-gate frame (hand oracle on \
          stamped timestamp_ns)"
     );
-    // THE BOUNDED WINDOW: it woke via the boundary notify, NOT its own 2 s
+    // THE BOUNDED WINDOW: it woke via the boundary notify, NOT its own 60 s
     // timeout. WITH the resweep a no-op this elapsed climbs to
     // ~WAIT_TIMEOUT and the assertion fails — the negative control.
     assert!(

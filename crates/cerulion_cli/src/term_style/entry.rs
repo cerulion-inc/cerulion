@@ -22,6 +22,8 @@ use super::tokens::Theme;
 /// Hidden subcommand token of the `__welcome` preview family.
 pub const INTERNAL_WELCOME_ARG: &str = "__welcome";
 
+const SUPPORTED_OPTIONS: &str = "--theme dark|light, --dark, --light, --ascii, --demo";
+
 /// Render the hidden `cerulion __welcome [options]` preview: the welcome card,
 /// plus the optional `--demo` showcase. `args` are the tokens AFTER the
 /// `__welcome` verb, which the hidden verb family in the binary's command tree
@@ -33,40 +35,19 @@ pub const INTERNAL_WELCOME_ARG: &str = "__welcome";
 /// - `--demo`: showcase the shared primitives and opt-in TTY motion engine
 ///
 /// Any other token, a missing or unknown `--theme` value, or a non-UTF-8
-/// token exits 2 silently. Safety gates (`NO_COLOR`, `CI`, `TERM=dumb`,
-/// non-TTY stdout) are ALWAYS enforced and can never be bypassed by these
-/// flags.
+/// token prints one short error line to stderr naming the bad option and
+/// listing the supported options, then exits 2. Safety gates (`NO_COLOR`,
+/// `CI`, `TERM=dumb`, non-TTY stdout) are ALWAYS enforced and can never be
+/// bypassed by these flags.
 pub fn run_internal_welcome(args: &[OsString]) -> ExitCode {
-    let mut config = StyleConfig::detect_stdout();
-    let mut demo = false;
-    let mut idx = 0;
-
-    while idx < args.len() {
-        let Some(flag) = args[idx].to_str() else {
+    let (config, demo) = match parse_welcome_args(args, StyleConfig::detect_stdout()) {
+        Ok(parsed) => parsed,
+        Err(msg) => {
+            let mut stderr = io::stderr().lock();
+            let _ = writeln!(stderr, "{msg}");
             return ExitCode::from(2);
-        };
-        match flag {
-            "--dark" => config = config.with_theme(Theme::Dark),
-            "--light" => config = config.with_theme(Theme::Light),
-            "--theme" => {
-                idx += 1;
-                let Some(val) = args.get(idx).and_then(|s| s.to_str()) else {
-                    return ExitCode::from(2);
-                };
-                if val.eq_ignore_ascii_case("dark") {
-                    config = config.with_theme(Theme::Dark);
-                } else if val.eq_ignore_ascii_case("light") {
-                    config = config.with_theme(Theme::Light);
-                } else {
-                    return ExitCode::from(2);
-                }
-            }
-            "--ascii" => config = config.with_ascii(),
-            "--demo" => demo = true,
-            _ => return ExitCode::from(2),
         }
-        idx += 1;
-    }
+    };
 
     let running = Arc::new(AtomicBool::new(true));
     if demo && config.allows_animation() {
@@ -89,6 +70,72 @@ pub fn run_internal_welcome(args: &[OsString]) -> ExitCode {
         Ok(()) => ExitCode::SUCCESS,
         Err(_) => ExitCode::FAILURE,
     }
+}
+
+pub(crate) fn parse_welcome_args(
+    args: &[OsString],
+    mut config: StyleConfig,
+) -> Result<(StyleConfig, bool), String> {
+    let mut demo = false;
+    let mut idx = 0;
+
+    while idx < args.len() {
+        let Some(flag) = args[idx].to_str() else {
+            return Err(format!(
+                "error: invalid non-UTF-8 option for {INTERNAL_WELCOME_ARG}; supported options: {SUPPORTED_OPTIONS}"
+            ));
+        };
+        match flag {
+            "--dark" => config = config.with_theme(Theme::Dark),
+            "--light" => config = config.with_theme(Theme::Light),
+            "--theme" => {
+                idx += 1;
+                let Some(raw) = args.get(idx) else {
+                    return Err(format!(
+                        "error: missing value for --theme; supported options: {SUPPORTED_OPTIONS}"
+                    ));
+                };
+                let Some(val) = raw.to_str() else {
+                    return Err(format!(
+                        "error: invalid non-UTF-8 value for --theme; supported options: {SUPPORTED_OPTIONS}"
+                    ));
+                };
+                if val.eq_ignore_ascii_case("dark") {
+                    config = config.with_theme(Theme::Dark);
+                } else if val.eq_ignore_ascii_case("light") {
+                    config = config.with_theme(Theme::Light);
+                } else {
+                    return Err(format!(
+                        "error: unknown --theme value '{}'; supported options: {SUPPORTED_OPTIONS}",
+                        sanitize_token(val)
+                    ));
+                }
+            }
+            "--ascii" => config = config.with_ascii(),
+            "--demo" => demo = true,
+            _ => {
+                return Err(format!(
+                    "error: unknown option '{}' for {INTERNAL_WELCOME_ARG}; supported options: {SUPPORTED_OPTIONS}",
+                    sanitize_token(flag)
+                ));
+            }
+        }
+        idx += 1;
+    }
+
+    Ok((config, demo))
+}
+
+fn sanitize_token(raw: &str) -> String {
+    let mut out = String::with_capacity(raw.len());
+    for ch in raw.chars() {
+        if ch.is_control() {
+            out.extend(ch.escape_default());
+        } else {
+            out.push(ch);
+        }
+    }
+    out
 }
 
 fn render_demo<W: Write>(

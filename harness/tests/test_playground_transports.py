@@ -4,6 +4,7 @@ bridge: no simulator runs). These need the MCP SDK in the interpreter that runs 
 without it they are skipped. The command line's refusals and the connection keep-alive need nothing and always
 run."""
 import asyncio
+import contextlib
 import importlib.util
 import json
 import os
@@ -29,6 +30,7 @@ from playground.settings import Settings
 
 HAS_MCP = importlib.util.find_spec("mcp") is not None and importlib.util.find_spec("starlette") is not None
 SERVER = os.path.join(HARNESS, "playground")
+REPEATED_STOP = os.path.join(HARNESS, "tests", "fixtures", "repeated_stop.py")
 FIRST_CELL = "pro_spatial_swap_t00_i00 libero_pro libero_spatial_swap 0 0 swap vnext all,place"
 
 
@@ -60,13 +62,13 @@ def answer_of(message, content_type, body):
 class Run:
     """One server process with the fixture settings, its log of launcher calls, and its folders."""
 
-    def __init__(self, test, *args, **changes):
+    def __init__(self, test, *args, entrypoint=SERVER, **changes):
         self.folder = Folder()
         test.addCleanup(self.folder.remove)
         self.settings = write_settings(self.folder, **changes)
         self.log = self.folder.at("sim.jsonl")
         env = dict(os.environ, FAKE_SIM_LOG=self.log, PYTHONDONTWRITEBYTECODE="1")
-        self.proc = subprocess.Popen([sys.executable, "-B", SERVER, "--settings", self.settings, *args],
+        self.proc = subprocess.Popen([sys.executable, "-B", entrypoint, "--settings", self.settings, *args],
                                      stdin=subprocess.PIPE, stdout=subprocess.PIPE, stderr=subprocess.PIPE,
                                      text=True, env=env)
         test.addCleanup(self.kill)
@@ -104,6 +106,21 @@ class Run:
     def launcher(self):
         with open(self.log, encoding="utf-8") as f:
             return [json.loads(line) for line in f]
+
+    def wait_for_verb(self, verb, timeout=60):
+        """The first call of the launcher with this verb once it is logged: proof that the server got that far."""
+        deadline = time.monotonic() + timeout
+        while time.monotonic() < deadline:
+            try:
+                found = [c for c in self.launcher() if c["verb"] == verb]
+            except (FileNotFoundError, json.JSONDecodeError):  # the log may still be getting written
+                found = []
+            if found:
+                return found[0]
+            if self.proc.poll() is not None:
+                break
+            time.sleep(0.02)
+        raise AssertionError(f"the launcher never ran {verb}")
 
     def history(self):
         db = sqlite3.connect(self.folder.at("data", "episodes.sqlite"))
@@ -198,25 +215,32 @@ class Stdio(unittest.TestCase):
         # a moment apart, while the live episode's simulator is still stopping (the fixture's stop takes 2 s).
         os.environ["FAKE_SIM_STOP_S"] = "2"
         self.addCleanup(os.environ.pop, "FAKE_SIM_STOP_S", None)
-        run = Run(self)
+        run = Run(self, entrypoint=REPEATED_STOP)
         run.answer(initialize())
-        run.proc.send_signal(signal.SIGINT)
-        time.sleep(0.1)
-        run.proc.send_signal(signal.SIGINT)
+        run.proc.send_signal(signal.SIGUSR1)
         self.assertEqual(run.proc.wait(timeout=60), 0)
-        self.assertEqual(run.history()[0][2], "server_stopped")
+        self.assertEqual([r[2] for r in run.history()], ["server_stopped"])
         self.assertEqual([c["verb"] for c in run.launcher()], ["start", "score", "stop"])
 
     def test_a_second_stop_signal_after_a_second_exits_at_once(self):
-        os.environ["FAKE_SIM_STOP_S"] = "5"
+        # The simulator's stop takes 60 s, so an exit within the 30 s below is the second signal's, not the stop's.
+        os.environ["FAKE_SIM_STOP_S"] = "60"
         self.addCleanup(os.environ.pop, "FAKE_SIM_STOP_S", None)
         run = Run(self)
         run.answer(initialize())
         run.proc.send_signal(signal.SIGINT)
+        stop = run.wait_for_verb("stop")   # the first signal is handled; the exit waits for this stop
+        self.addCleanup(self.end_stand_in, stop["pid"])
         time.sleep(1.5)
         run.proc.send_signal(signal.SIGINT)
-        self.assertEqual(run.proc.wait(timeout=4), 1)
+        self.assertEqual(run.proc.wait(timeout=30), 1)
         self.assertEqual(run.history(), [])
+
+    @staticmethod
+    def end_stand_in(pid):
+        """The stand-in stop outlives a server that exited at once: ended here, not left to run its 60 s."""
+        with contextlib.suppress(ProcessLookupError):
+            os.kill(pid, signal.SIGKILL)
 
     def test_a_simulator_that_does_not_start_is_an_error_with_its_reason(self):
         os.environ["FAKE_SIM_FAIL"] = "start"
@@ -237,10 +261,10 @@ def free_port():
 
 
 class Http:
-    def __init__(self, test):
+    def __init__(self, test, entrypoint=SERVER):
         self.port = free_port()
         self.base = f"http://127.0.0.1:{self.port}"
-        self.run = Run(test, "--http", f"127.0.0.1:{self.port}")
+        self.run = Run(test, "--http", f"127.0.0.1:{self.port}", entrypoint=entrypoint)
         deadline = time.monotonic() + 60
         while time.monotonic() < deadline:
             try:
@@ -495,13 +519,12 @@ class StreamableHttpStop(unittest.TestCase):
     def test_a_repeat_of_the_stop_signal_within_a_second_is_the_same_stop(self):
         os.environ["FAKE_SIM_STOP_S"] = "2"
         self.addCleanup(os.environ.pop, "FAKE_SIM_STOP_S", None)
-        http = Http(self)
-        http.mcp(initialize())
-        http.run.proc.send_signal(signal.SIGINT)
-        time.sleep(0.1)
-        http.run.proc.send_signal(signal.SIGINT)
+        http = Http(self, entrypoint=REPEATED_STOP)
+        self.assertEqual(http.mcp(initialize())[0], 200)
+        http.run.proc.send_signal(signal.SIGUSR1)
         self.assertEqual(http.run.proc.wait(timeout=60), 0)
         self.assertEqual([r[2] for r in http.run.history()], ["server_stopped"])
+        self.assertEqual([c["verb"] for c in http.run.launcher()], ["start", "score", "stop"])
 
 
 class CommandLine(unittest.TestCase):

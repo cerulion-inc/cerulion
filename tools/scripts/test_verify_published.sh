@@ -6,9 +6,11 @@
 # registry out of a directory tree (sparse-index entries, version metadata, the
 # `.crate` archives and a docs.rs status), the fake git answers `rev-parse` for
 # exactly the ref the provenance check must ask for and records every ref it was
-# asked, and the fake sleep records its argument and returns, except in the two
-# arms that hand it the real sleep so the wait budget runs out. jq, tar, date and
-# the sha256 tool are real, so the digest and size arms compare numbers this file
+# asked, and the fake sleep records its argument and returns. The two arms that
+# run the wait budget out put a fake clock in front: `date +%s` reads a file that
+# the clock's `sleep` advances, so the budget ends through the script's own nap
+# and a stalled host cannot spend it. jq, tar, the sha256 tool and every other
+# form of date are real, so the digest and size arms compare numbers this file
 # did not write by hand.
 #
 # Two fixture crates, so the licence table is exercised on both of its rows:
@@ -50,10 +52,9 @@ WANT_TAG_REF="refs/tags/v$VERSION^{commit}"
 # for a quarter of an hour inside the `Lint` job.
 DEFAULT_WAIT_SECONDS=30
 # The budget an arm gives a fixture that never answers. The script cuts each nap
-# to what the budget has left and `FAKE_SLEEP_REAL` makes the shim take that nap
-# for real, so the budget runs out after one probe and one nap instead of through
-# a spin of re-probes. Two seconds, so the run's own start-up lands inside the
-# budget on a loaded host and the first probe is one the deadline admits.
+# to what the budget has left and the fake clock advances by that nap, so the
+# budget runs out after one probe and one nap instead of through a spin of
+# re-probes.
 SPENT_WAIT_SECONDS=2
 # The arms below; the floor is this count, so a run that stops early reds.
 CASE_FLOOR=45
@@ -61,7 +62,7 @@ CASE_FLOOR=45
 cases=0
 case_name=
 case_dir=
-sleep_for_real=
+clock_file=
 output=
 status=0
 
@@ -96,9 +97,9 @@ byte_size_of() {
 
 shim_bin="$workdir/bin"
 mkdir -p "$shim_bin"
-# Read off PATH here, where PATH is still the host's: the shim below answers to
-# the name `sleep` for everything the script under test runs.
-real_sleep=$(command -v sleep)
+# Read off PATH here, where PATH is still the host's: the clock shim below
+# answers to the name `date` for everything the script under test runs.
+real_date=$(command -v date)
 
 cat >"$shim_bin/cargo" <<'SHIM'
 #!/bin/sh
@@ -209,22 +210,44 @@ fi
 cat "$FAKE_TAG_SHA"
 SHIM
 
-# The nap. It records its argument and returns at once, so an arm whose fixture
-# never answers is bounded by the budget's WALL CLOCK alone. An arm that needs
-# the budget to actually run out sets FAKE_SLEEP_REAL to the real sleep, which
-# this runs instead: the script cuts each nap to what the budget has left, so one
-# real nap of that length carries the clock to the deadline in one step rather
-# than through hundreds of re-probes.
+# The nap. It records its argument and returns at once.
 cat >"$shim_bin/sleep" <<'SHIM'
 #!/bin/sh
 printf '%s\n' "$1" >> "$FAKE_SLEEPS"
-if [ -n "${FAKE_SLEEP_REAL:-}" ]; then
-    exec "$FAKE_SLEEP_REAL" "$1"
-fi
 exit 0
 SHIM
 
 chmod 0755 "$shim_bin/cargo" "$shim_bin/curl" "$shim_bin/git" "$shim_bin/sleep"
+
+# The fake clock for the arms that run the wait budget out. The budget is a
+# difference of two `date +%s` reads. Only a nap advances this clock, so a
+# host pause cannot spend the budget. Cap reads to catch a poll that spins.
+clock_bin="$workdir/bin_clock"
+mkdir -p "$clock_bin"
+cat >"$clock_bin/date" <<'SHIM'
+#!/bin/sh
+if [ "$#" -ne 1 ] || [ "$1" != "+%s" ]; then
+    exec "$FAKE_REAL_DATE" "$@"
+fi
+reads=$(cat "$FAKE_CLOCK.reads" 2>/dev/null || printf 0)
+reads=$((reads + 1))
+printf '%s\n' "$reads" >"$FAKE_CLOCK.reads"
+if [ "$reads" -gt 200 ]; then
+    : >"$FAKE_CLOCK.spun"
+    printf 'fake date: the budget never ran out\n' >&2
+    clock=$(cat "$FAKE_CLOCK")
+    printf '%s\n' "$((clock + 1000000))"
+    exit 0
+fi
+cat "$FAKE_CLOCK"
+SHIM
+cat >"$clock_bin/sleep" <<'SHIM'
+#!/bin/sh
+printf '%s\n' "$1" >> "$FAKE_SLEEPS"
+clock=$(cat "$FAKE_CLOCK")
+printf '%s\n' "$((clock + $1))" >"$FAKE_CLOCK"
+SHIM
+chmod 0755 "$clock_bin/date" "$clock_bin/sleep"
 
 cat >"$workdir/metadata.json" <<'JSON'
 {"packages":[
@@ -392,10 +415,17 @@ new_case() {
     : >"$case_dir/urls"
     : >"$case_dir/sleeps"
     : >"$case_dir/git_refs"
-    # Empty unless the arm sets it: naps are recorded, not taken.
-    sleep_for_real=
+    # Empty unless the arm starts the fake clock: naps are recorded, not taken.
+    clock_file=
     output=
     status=0
+}
+
+# start_clock: the fake clock for this case, set to the real time now.
+start_clock() {
+    clock_file="$case_dir/clock"
+    date +%s >"$clock_file"
+    rm -f "$clock_file.reads" "$clock_file.spun"
 }
 
 # run_script [args...]: the script under test, in the case directory, over the
@@ -406,13 +436,14 @@ run_script() {
     set +e
     output=$(
         cd "$case_dir" &&
-            PATH="$shim_bin:$PATH" \
+            PATH="${clock_file:+$clock_bin:}$shim_bin:$PATH" \
+                FAKE_CLOCK="$clock_file" \
+                FAKE_REAL_DATE="$real_date" \
                 FAKE_METADATA="$case_dir/metadata.json" \
                 FAKE_WWW="$case_dir/www" \
                 FAKE_URLS="$case_dir/urls" \
                 FAKE_SLEEPS="$case_dir/sleeps" \
                 FAKE_TAG_SHA="$case_dir/tag_sha" \
-                FAKE_SLEEP_REAL="$sleep_for_real" \
                 FAKE_GIT_REF="$WANT_TAG_REF" \
                 FAKE_GIT_REFS="$case_dir/git_refs" \
                 "$script_dir/verify_published.sh" \
@@ -420,6 +451,8 @@ run_script() {
     )
     status=$?
     set -e
+    [ -z "$clock_file" ] || [ ! -e "$clock_file.spun" ] ||
+        fail "$case_name: fake clock exceeded 200 reads (spinning poll)"
 }
 
 expect_status() {
@@ -508,13 +541,15 @@ passed 'a docs 404 warns and does not fail'
 # asserted.
 new_case metadata_silent
 rm -f "$case_dir/www/api/demo_core.json"
-sleep_for_real=$real_sleep
+start_clock
 run_script "$VERSION" --crate demo_core --wait-seconds "$SPENT_WAIT_SECONDS"
 expect_status 1
 expect_output 'PASS demo_core 1.2.3 index: the sparse index carries this version'
 expect_output "FAIL demo_core 1.2.3 metadata: the version metadata did not answer within ${SPENT_WAIT_SECONDS}s"
 expect_absent 'demo_core 1.2.3 digest'
 expect_output '1 crate(s) at 1.2.3: 1 PASS, 0 WARN, 1 FAIL'
+[ "$(cat "$case_dir/sleeps")" = "$SPENT_WAIT_SECONDS" ] ||
+    fail "metadata_silent: expected a nap cut to the ${SPENT_WAIT_SECONDS}s budget"
 passed 'version metadata that answers nothing fails that crate'
 
 # Both surfaces answer and the archive host serves no bytes.
@@ -750,7 +785,7 @@ passed 'the index wait polls until the version appears'
 # fetched for it at all.
 new_case index_timeout
 printf '99' >"$case_dir/www/index/demo_core.delay"
-sleep_for_real=$real_sleep
+start_clock
 run_script "$VERSION" --wait-seconds "$SPENT_WAIT_SECONDS"
 expect_status 1
 expect_output "FAIL demo_core 1.2.3 index: the sparse index did not carry this version within ${SPENT_WAIT_SECONDS}s"

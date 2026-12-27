@@ -238,12 +238,21 @@ class Episodes(unittest.TestCase):
 
     def test_a_watch_check_that_raises_is_logged_once_and_the_clock_still_ends_the_episode(self):
         async def go():
-            pool = self.pool(clock_s=0.3)
-            ep = pool.open("bowl-on-plate", "k")
-            await ep.ready.wait()
-            with mock.patch.object(pool, "idle_limit", side_effect=RuntimeError("history unreadable")), \
+            pool = self.pool()
+            # Start the episode directly so only the watch below can check it.
+            ep = episode_mod.Episode(pool, "bowl-on-plate", "k")
+            await ep.start()
+
+            def unreadable_history():
+                # Let two checks fail before making the next tick reach the clock limit.
+                if check.call_count == 2:
+                    ep.started_m -= pool.s.clock_s
+                raise RuntimeError("history unreadable")
+
+            with mock.patch.object(pool, "idle_limit", side_effect=unreadable_history) as check, \
                     self.assertLogs("cerulion.sim", "WARNING") as logs:
-                await asyncio.wait_for(ep.watch(every_s=0.05), 10)
+                await asyncio.wait_for(ep.watch(every_s=0.05), 60)
+            self.assertEqual(check.call_count, 2)
             return pool, ep, logs
         pool, ep, logs = self.run_async(go())
         self.assertEqual((ep.status, ep.reason), ("ended", "clock"))

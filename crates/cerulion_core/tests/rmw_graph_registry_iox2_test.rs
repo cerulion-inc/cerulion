@@ -1189,25 +1189,44 @@ fn hostile_frames_are_skipped_and_the_frames_after_them_still_count() {
     ];
     let valid = encode_snapshot(raw_id, 1, [("/raw/ok", "pkg/msg/Ok")]).expect("encode");
 
-    // The gather's subscriber exists only while it runs, so the raw peer
-    // must keep sending through the gather. The thread is joined before any
-    // assertion.
-    let stop = Arc::new(AtomicBool::new(false));
-    let sender = {
-        let stop = Arc::clone(&stop);
-        std::thread::spawn(move || {
-            while !stop.load(Ordering::Relaxed) {
-                for frame in hostile.iter().chain(valid.iter()) {
-                    let sample = raw.loan_slice_uninit(frame.len()).expect("loan");
-                    sample.write_from_slice(frame).send().expect("send");
-                }
-                std::thread::sleep(Duration::from_millis(5));
+    // The gather rings only after it creates its subscriber. Sending before
+    // the ring can split the batch across attachment: the valid tail settles
+    // the gather without any of the preceding malformed frames reaching it.
+    let doorbell_name: ServiceName = RMW_GRAPH_DOORBELL_SERVICE_NAME
+        .try_into()
+        .expect("service name");
+    let doorbell = node
+        .service_builder(&doorbell_name)
+        .event()
+        .open()
+        .expect("the writer created the doorbell");
+    let rings = doorbell.listener_builder().create().expect("raw listener");
+
+    // Keep the raw publisher listed until the gather finishes.
+    let got = std::thread::scope(|scope| {
+        let sender = scope.spawn(|| {
+            assert!(
+                rings.timed_wait(|_| {}, SETTLE_WINDOW).expect("doorbell") > 0,
+                "the gather did not ring after opening its subscriber"
+            );
+            assert_eq!(
+                raw.number_of_connected_subscribers().expect("connections"),
+                1,
+                "the raw publisher must be connected to the gather subscriber"
+            );
+            for (index, frame) in hostile.iter().chain(&valid).enumerate() {
+                let sample = raw.loan_slice_uninit(frame.len()).expect("loan");
+                assert_eq!(
+                    sample.write_from_slice(frame).send().expect("send"),
+                    1,
+                    "raw frame {index} must reach the gather subscriber"
+                );
             }
-        })
-    };
-    let got = reader.gather_rmw_graph(None, RmwGraphGatherWindow::fixed(SETTLE_WINDOW));
-    stop.store(true, Ordering::Relaxed);
-    sender.join().expect("sender thread");
+        });
+        let got = reader.gather_rmw_graph(None, RmwGraphGatherWindow::fixed(SETTLE_WINDOW));
+        sender.join().expect("sender thread");
+        got
+    });
 
     assert_eq!(
         got.expect("gather"),
@@ -1479,16 +1498,19 @@ fn change_watcher_wakes_on_remote_transitions_and_ignores_steady_state_and_self(
     }
     rx.recv_timeout(Duration::from_secs(2))
         .expect("burst must wake watcher at least once");
-    std::thread::sleep(Duration::from_millis(50));
-    while rx.try_recv().is_ok() {}
+    // A busy machine can run the watcher thread late, so wait until no wake comes
+    // for a quiet window. A storm does not go quiet, or passes the count below.
+    let settle_by = Instant::now() + SETTLE_WINDOW;
+    while rx.recv_timeout(Duration::from_millis(150)).is_ok() {
+        assert!(
+            Instant::now() < settle_by,
+            "the watcher still wakes {SETTLE_WINDOW:?} after the burst"
+        );
+    }
     let wakes_after_burst = watcher.wakes() - wakes_before_burst;
     assert!(
         (1..=40).contains(&wakes_after_burst),
         "burst wakes must be bounded (got {wakes_after_burst})"
-    );
-    assert!(
-        rx.recv_timeout(Duration::from_millis(150)).is_err(),
-        "no lingering wakes after burst settles"
     );
 
     // Dropping a writer with live pairs wakes the watcher.

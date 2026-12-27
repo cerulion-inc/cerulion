@@ -8,14 +8,15 @@ Ports: `graph_cmd::stage_declared_node`.
 ## Rules
 - Check rank ownership pre-assembly. No fresh late Flashback starts.
 - Engine checks; CLI UX. See docs/internals/fleet.md.
+- Single-worker Flashback: verify proven steps; report unproven final step.
 - Sessions: literal argv; network refusal before lookup/spawn.
-- Catalogs bind account/key; resolve collisions. Paired skips implicit LAN; Open/locators/scan keep it; diagnose broken pairs. Refresh<=2s, save<=1s; enroll/renew<=2s once/process, existing keys, no browser. Cache debug. Unread catalogs prove no absence; unpaired account keys need login; warn on failed registration.
-- Scope precedes ports: off/inert excludes all, strict non-egress. Drop after ports/workers; recorder I/O absolute; output/status keep spelling.
+- Catalogs bind account/key, resolve collisions. Implicit LAN: Paired off, Open/locators/scan on. Diagnose broken pairs. Refresh<=2s, save<=1s, enroll/renew<=2s once/process, existing keys, no browser. Cache debug. Unread proves no absence; unpaired account keys need login; warn on failed registration.
+- Scope before ports: off/inert excludes all, strict non-egress. Drop after ports/workers; absolute recorder I/O; output/status keep spelling.
 - Paired graph producers need serving_authority; canonical ingress before GO retains pinned demands; refuse schema/QoS/writer mismatches.
 - Observers pin source/hash/channel; busy=unknown. Loss re-demands, graph rechecks identity. Epoch errors retain trust and route latches on reconnect.
 - Paired: quiet. Open: warn per plan using daemon posture.
-- `account_robot_access`: only netd opens WAN. Probes 4s/500ms per robot, no pair/demand; catalogs 4s, coalesce keys. LAN/account merge only on robot ID AND key. Auth keeps `/v1/me.account_id`; pairing maps via `account_identity::pairing_account_id`. Login checks mapping/challenge/registration/leaf/key before writing; `device-chain.json` commits LAST.
-- `node build` uses Cargo's rustc/MSRV, no pin; load checks the frozen boundary, never compiler provenance.
+- `account_robot_access`: WAN only via netd. Per-robot probes 4s/500ms, no pair/demand; catalogs 4s, coalesce keys. LAN/account merge needs robot ID AND key. Auth keeps `/v1/me.account_id`; pairing uses `account_identity::pairing_account_id`. Pre-write login checks: mapping/challenge/registration/leaf/key. Commit `device-chain.json` last.
+- `node build`: unpinned Cargo rustc/MSRV; load checks frozen boundary, never compiler provenance.
 - Android libs: <target>/<triple>/<profile>, then <target>/<profile>; viz refuses before connect/spawn; account TLS: system roots, no JVM.
 - Ports/triggers: only `node_metadata::parse_node_metadata`; INFO_END before INFO_START is fatal.
 - `topic_cmd.rs` pinned hashes come from `integration_test.rs` hand streams only.
@@ -23,9 +24,9 @@ Ports: `graph_cmd::stage_declared_node`.
 - Size ports before acceptance; unverifiable: `CliError::SchemaUnchecked`.
   Un-carryable duplicate bearers refuse.
 - Rewrite `node modify` with `syn` spans, never `str::replace`. Raw INFO has PORT_SCHEMAS names and typed wire facts.
-- iceoryx2 namespace prefixes must be prefix-free: fixed-length hashes and
+- iceoryx2 namespace prefixes: prefix-free, fixed-length hashes and
   `Config::global_config().clone()`, never `Config::default()`.
-- Interrupted waits check running; retry<=MAX_CONSECUTIVE_WAIT_ERRORS, never sleep-retry errors. Foreign SIGINT: child_signals (exec inherits ignore/blocks), self_exe excepted.
+- Interrupted waits check running; retry<=MAX_CONSECUTIVE_WAIT_ERRORS, never sleep-retry errors. Foreign SIGINT: child_signals (exec inherits ignore/blocks), except self_exe.
 - `templates.rs`: regenerate at root:
   `cargo run -p cerulion_cli_engine --example dump_raw_ffi_emit > crates/test_fixtures/test_node_raw_ffi_template_cdylib/src/lib.rs`.
 ## Dependencies
