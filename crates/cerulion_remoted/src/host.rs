@@ -173,6 +173,10 @@ impl EmbeddedEstopNotifier {
 /// generation counter into one `AtomicU64` so shutdown (`fetch_or`) and
 /// `clear-estop` admission (`compare_exchange_weak`) are totally ordered in a
 /// single wait-free atomic step without holding any lock across disk I/O.
+///
+/// Shutdown is latched one-way: create a fresh `Arc::new(ShutdownFlag::new())`
+/// for each new serving lifecycle, call [`ShutdownFlag::request`] when
+/// stopping, and inspect it with [`ShutdownFlag::is_requested`].
 #[derive(Debug, Default)]
 pub struct ShutdownFlag(AtomicU64);
 
@@ -293,9 +297,11 @@ impl EmbeddedTeleopProfile {
         self
     }
 
-    /// Attach a host shutdown flag; once requested, any in-flight embedded
-    /// `topic-publish` waits and repeated sends abort immediately, and
-    /// `clear-estop` admission races shutdown on the same atomic word.
+    /// Attach a host shutdown flag; once requested via [`ShutdownFlag::request`],
+    /// any in-flight embedded `topic-publish` waits and repeated sends abort
+    /// immediately, and `clear-estop` admission races shutdown on the same
+    /// atomic word. Allocate a fresh [`ShutdownFlag`] for each new serving
+    /// lifecycle.
     pub fn with_shutdown_flag(mut self, shutdown: Arc<ShutdownFlag>) -> Self {
         self.shutdown = Some(shutdown);
         self

@@ -3298,18 +3298,19 @@ async fn estop_clear_session(
             "clientInfo": { "name": "cerulion-remoted", "version": env!("CARGO_PKG_VERSION") },
         },
     });
-    let answer = ops_estop_post(upstream, &initialize, answer_timeout, None)
-        .await
-        .map_err(EstopClearSessionErr::Other)?
-        .ok_or_else(|| {
-            EstopClearSessionErr::Other("rcpd answered initialize with no body".to_string())
-        })?;
+    let answer =
+        ops_estop_post_with_shutdown(upstream, &initialize, answer_timeout, None, shutdown)
+            .await
+            .map_err(EstopClearSessionErr::from)?
+            .ok_or_else(|| {
+                EstopClearSessionErr::Other("rcpd answered initialize with no body".to_string())
+            })?;
     rpc_result(&answer, "initialize").map_err(EstopClearSessionErr::Other)?;
     record_protocol(upstream, initialize.get("id"), &answer);
     let initialized = json!({ "jsonrpc": "2.0", "method": "notifications/initialized" });
-    ops_estop_post(upstream, &initialized, answer_timeout, None)
+    ops_estop_post_with_shutdown(upstream, &initialized, answer_timeout, None, shutdown)
         .await
-        .map_err(EstopClearSessionErr::Other)?;
+        .map_err(EstopClearSessionErr::from)?;
     if lease.engage_seq() != seen_seq || lease.holds() {
         return Err(EstopClearSessionErr::Other(
             "overtaken by a concurrent e-stop".to_string(),
@@ -3324,9 +3325,9 @@ async fn estop_clear_session(
         "method": "tools/call",
         "params": { "name": ESTOP_CLEAR_TOOL, "arguments": { "reason": reason } },
     });
-    let answer = ops_estop_post(upstream, &call, answer_timeout, estop_gen)
+    let answer = ops_estop_post_with_shutdown(upstream, &call, answer_timeout, estop_gen, shutdown)
         .await
-        .map_err(EstopClearSessionErr::Other)?
+        .map_err(EstopClearSessionErr::from)?
         .ok_or_else(|| {
             EstopClearSessionErr::Other(
                 "rcpd answered the estop_clear call with no body".to_string(),
@@ -3427,6 +3428,21 @@ fn rpc_result(answer: &[u8], method: &str) -> Result<Value, String> {
         .ok_or_else(|| format!("rcpd's answer to {method} has no result"))
 }
 
+#[derive(Debug)]
+enum OpsEstopPostErr {
+    ShuttingDown,
+    Other(String),
+}
+
+impl From<OpsEstopPostErr> for EstopClearSessionErr {
+    fn from(err: OpsEstopPostErr) -> Self {
+        match err {
+            OpsEstopPostErr::ShuttingDown => Self::ShuttingDown,
+            OpsEstopPostErr::Other(msg) => Self::Other(msg),
+        }
+    }
+}
+
 /// POST `message` on a fresh connection to rcpd, recording the session id an
 /// `initialize` is answered with. The connection and the response head are
 /// bounded by the attempt's head timeout, [`estop_head_bound`] of
@@ -3445,6 +3461,50 @@ async fn ops_estop_post(
     answer_timeout: Duration,
     estop_gen: Option<&str>,
 ) -> Result<Option<Vec<u8>>, String> {
+    ops_estop_post_with_shutdown(upstream, message, answer_timeout, estop_gen, None)
+        .await
+        .map_err(|err| match err {
+            OpsEstopPostErr::ShuttingDown => {
+                unreachable!("ops_estop_post passed no shutdown flag")
+            }
+            OpsEstopPostErr::Other(msg) => msg,
+        })
+}
+
+/// [`ops_estop_post`] with an optional host shutdown gate for downstream-only
+/// `clear-estop` retries. Re-checks `shutdown` after the fresh TCP connection
+/// and HTTP client handshake complete, immediately before writing the request,
+/// so a retry whose connect/handshake overlapped shutdown drops the connection
+/// without sending `estop_clear`.
+async fn ops_estop_post_with_shutdown(
+    upstream: &Upstream,
+    message: &Value,
+    answer_timeout: Duration,
+    estop_gen: Option<&str>,
+    shutdown: Option<&crate::host::ShutdownFlag>,
+) -> Result<Option<Vec<u8>>, OpsEstopPostErr> {
+    ops_estop_post_inner(
+        upstream,
+        message,
+        answer_timeout,
+        estop_gen,
+        shutdown,
+        || {},
+    )
+    .await
+}
+
+async fn ops_estop_post_inner(
+    upstream: &Upstream,
+    message: &Value,
+    answer_timeout: Duration,
+    estop_gen: Option<&str>,
+    shutdown: Option<&crate::host::ShutdownFlag>,
+    after_connect: impl FnOnce(),
+) -> Result<Option<Vec<u8>>, OpsEstopPostErr> {
+    if crate::act_verbs::is_shutting_down(shutdown) {
+        return Err(OpsEstopPostErr::ShuttingDown);
+    }
     let method = message
         .get("method")
         .and_then(Value::as_str)
@@ -3459,21 +3519,27 @@ async fn ops_estop_post(
     }
     let request = builder
         .body(Full::new(Bytes::from(message.to_string())))
-        .map_err(|e| format!("cannot build the rcpd request: {e}"))?;
+        .map_err(|e| OpsEstopPostErr::Other(format!("cannot build the rcpd request: {e}")))?;
     let head = async {
-        let mut sender = connect::<Full<Bytes>>(upstream.addr).await?;
+        let mut sender = connect::<Full<Bytes>>(upstream.addr)
+            .await
+            .map_err(OpsEstopPostErr::Other)?;
+        after_connect();
+        if crate::act_verbs::is_shutting_down(shutdown) {
+            return Err(OpsEstopPostErr::ShuttingDown);
+        }
         sender
             .send_request(request)
             .await
-            .map_err(|e| format!("rcpd request failed: {e}"))
+            .map_err(|e| OpsEstopPostErr::Other(format!("rcpd request failed: {e}")))
     };
     let response = tokio::time::timeout(upstream.head_timeout, head)
         .await
         .map_err(|_| {
-            format!(
+            OpsEstopPostErr::Other(format!(
                 "rcpd sent no response head to {method} within {:?}",
                 upstream.head_timeout
-            )
+            ))
         })??;
     if method == "initialize" {
         if let Some(sid) = header_text(&response, "mcp-session-id") {
@@ -3488,10 +3554,14 @@ async fn ops_estop_post(
         return Ok(None);
     }
     if status == StatusCode::NOT_FOUND && sent_session {
-        return Err("rcpd lost the e-stop session (it restarted)".to_string());
+        return Err(OpsEstopPostErr::Other(
+            "rcpd lost the e-stop session (it restarted)".to_string(),
+        ));
     }
     if !status.is_success() {
-        return Err(format!("rcpd answered HTTP {status}"));
+        return Err(OpsEstopPostErr::Other(format!(
+            "rcpd answered HTTP {status}"
+        )));
     }
     let Some(id) = message.get("id") else {
         return Ok(None);
@@ -3499,8 +3569,11 @@ async fn ops_estop_post(
     tokio::time::timeout(answer_timeout, answer_of(response, id))
         .await
         .map_err(|_| {
-            format!("rcpd did not finish its answer to {method} within {answer_timeout:?}")
+            OpsEstopPostErr::Other(format!(
+                "rcpd did not finish its answer to {method} within {answer_timeout:?}"
+            ))
         })?
+        .map_err(OpsEstopPostErr::Other)
         .map(Some)
 }
 
@@ -6853,5 +6926,71 @@ mod tests {
             "downstream-only retry must not send estop_clear after shutdown fires during init"
         );
         rcpd.shut_down().await;
+    }
+
+    #[tokio::test]
+    async fn ops_estop_post_with_shutdown_aborts_after_connect_before_sending_request() {
+        use tokio::io::AsyncReadExt as _;
+
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let addr = listener.local_addr().unwrap();
+
+        let bytes_received = Arc::new(std::sync::atomic::AtomicUsize::new(0));
+        let bytes_received_srv = Arc::clone(&bytes_received);
+        let server_task = tokio::spawn(async move {
+            let (mut conn, _) = tokio::time::timeout(Duration::from_secs(5), listener.accept())
+                .await
+                .unwrap()
+                .unwrap();
+            let mut buf = Vec::new();
+            let _ = conn.read_to_end(&mut buf).await;
+            bytes_received_srv.store(buf.len(), Ordering::SeqCst);
+        });
+
+        let upstream = Upstream {
+            addr,
+            token: "test-token".to_string(),
+            caller: "remote:test".to_string(),
+            head_timeout: Duration::from_secs(5),
+            session_id: Mutex::new(Some("sess-1".to_string())),
+            protocol: Mutex::new(None),
+            lost: Notify::new(),
+        };
+        let call = json!({
+            "jsonrpc": "2.0",
+            "id": OPS_ESTOP_CALL_ID,
+            "method": "tools/call",
+            "params": { "name": ESTOP_CLEAR_TOOL, "arguments": { "reason": "post-connect retry" } },
+        });
+        let shutdown = Arc::new(crate::host::ShutdownFlag::new());
+        let shutdown_hook = Arc::clone(&shutdown);
+
+        let err = ops_estop_post_inner(
+            &upstream,
+            &call,
+            Duration::from_secs(5),
+            Some("1:1"),
+            Some(&shutdown),
+            move || {
+                // Shutdown arrives after TCP connect and HTTP client handshake,
+                // immediately before `sender.send_request(request)` runs.
+                shutdown_hook.request();
+            },
+        )
+        .await
+        .expect_err("retry post must abort when shutdown arrives during connect/handshake");
+
+        assert!(
+            matches!(err, OpsEstopPostErr::ShuttingDown),
+            "expected OpsEstopPostErr::ShuttingDown, got: {err:?}"
+        );
+        within("stand-in server observes EOF with zero bytes", server_task)
+            .await
+            .unwrap();
+        assert_eq!(
+            bytes_received.load(Ordering::SeqCst),
+            0,
+            "retry post must not write any estop_clear request bytes after shutdown"
+        );
     }
 }

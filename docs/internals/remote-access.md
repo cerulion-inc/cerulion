@@ -868,7 +868,12 @@ atomic step orders the clear ahead of shutdown so unlink/sync proceeds without
 rollback (unlink/sync errors and concurrent `engage-estop` overtakes keep their
 normal handling). Downstream-only retries when neither memory nor a durable
 latch/marker was cleared still check shutdown under the notifier's delivery lock
-and before `rcpd` sends `tools/call` `estop_clear`. A
+and inside `ops_estop_post_with_shutdown` after connecting and immediately
+before writing `tools/call` `estop_clear`. Embedded hosts migrating
+`EmbeddedTeleopProfile::with_shutdown_flag` / `shutdown_flag` from
+`Arc<AtomicBool>` construct `Arc::new(ShutdownFlag::new())` (fresh per serving
+lifecycle, since shutdown is latched one-way), replace `store(true, ...)` with
+`flag.request()`, and replace `load(...)` with `flag.is_requested()`. A
 library host still refuses `restart` by name. The session reader engages the
 latch through `EstopLease::engage` for an
 authorized `RcpClass::Estop` message right after `rcp_authorize`, before the
