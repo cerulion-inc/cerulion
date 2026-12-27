@@ -638,6 +638,9 @@ classify() {
     printf 'code=%s\n' "$code"
     printf 'docs=%s\n' "$docs"
     printf 'pkgs=%s\n' "$pkgs"
+    if [ "$touched" = "$EVERY" ]; then
+        printf 'full_workspace=true\n'
+    fi
     printf 'python_macos=%s\n' "$python_macos"
     printf 'android=%s\n' "$android"
 }
@@ -901,6 +904,24 @@ $name
             fails=$((fails + 1))
             ;;
     esac
+    # The queue reuse marker names a full selection, not a successful
+    # classifier run or a nonempty set of packages.
+    while IFS='|' read -r change switch want; do
+        cases=$((cases + 1))
+        got=$(printf '%s\n' "$change" \
+              | GITHUB_EVENT_NAME=merge_group CI_SELECTION="$switch" classify \
+              | sed -n 's/^full_workspace=//p')
+        if [ "$got" != "$want" ]; then
+            printf 'ci_changed_paths self-test: %s (%s) -> full_workspace=%s, wanted %s\n' \
+                "$change" "$switch" "$got" "$want" >&2
+            fails=$((fails + 1))
+        fi
+    done <<'FULL_WORKSPACE_CASES'
+harness/tests/test_verify.py|on|
+harness/tests/test_verify.py|off|true
+crates/cerulion_viz/bin/cerulion_vizd/src/main.rs|on|true
+FULL_WORKSPACE_CASES
+
     # A workspace-level input selects every member, spelled as the array, never
     # as the word `all`: `fromJSON` on that word is an expression error.
     cases=$((cases + 1))

@@ -198,6 +198,22 @@ pub struct PairOutcome {
 // The human-readable narration of the same steps DOES go through `tracing`.
 #[allow(clippy::print_stdout)]
 pub async fn run_pair(config: PairConfig) -> Result<PairOutcome, PairError> {
+    run_pair_with_confirm(config, || Ok(())).await
+}
+
+/// Run the desk-side CPace pairing ceremony and invoke `confirm_before_report`
+/// on a blocking thread before emitting the `paired:` state line or returning
+/// `Ok`. If `confirm_before_report` returns an error (for example, because the
+/// desk key changed while the ceremony was running), `paired:` is not printed
+/// and that error is returned.
+#[allow(clippy::print_stdout)]
+pub async fn run_pair_with_confirm<F>(
+    config: PairConfig,
+    confirm_before_report: F,
+) -> Result<PairOutcome, PairError>
+where
+    F: FnOnce() -> Result<(), PairError> + Send + 'static,
+{
     // The desk identity: its public half is the CPace initiator key AND the key
     // the robot access-lists. The self-account default derives from it.
     let desk_identity = DeviceIdentity::from_seed(&config.desk_seed);
@@ -292,6 +308,9 @@ pub async fn run_pair(config: PairConfig) -> Result<PairOutcome, PairError> {
     drop(connection);
 
     let (account_hex, source) = result?;
+    tokio::task::spawn_blocking(confirm_before_report)
+        .await
+        .map_err(|e| PairError::Usage(format!("verifying the desk key failed: {e}")))??;
     // The `paired:` state line (STDOUT, machine-parseable — the terminal success
     // signal a Studio driver parses, redundant with exit 0). The account echoed is
     // the robot's, which equals the one we sent.

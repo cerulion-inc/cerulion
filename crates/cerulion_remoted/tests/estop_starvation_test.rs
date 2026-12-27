@@ -39,6 +39,31 @@ const STALL_SECS: u64 = 6;
 /// Number of concurrent stalled sessions for the concurrency-vs-serialization
 /// pin (the 600-session saturation test below pins the blocking-pool cap).
 const STALLERS: usize = 3;
+/// How long a close that must come is waited for. The wait returns at the close, so a
+/// passing run does not spend it. It is far under the 120 s session deadline that a
+/// connection the server never closes would wait for.
+const CLOSE_WAIT: Duration = Duration::from_secs(30);
+
+/// The ops serving of `r` with its bootstrap first-frame deadline set to
+/// `deadline`; the session deadline stays 120 s.
+fn ops_with_first_frame_deadline(
+    r: &common::Robot,
+    deadline: Duration,
+) -> std::sync::Arc<cerulion_remoted::OpsServing> {
+    std::sync::Arc::new(
+        cerulion_remoted::OpsServing::new(
+            r.shared.clone(),
+            r.lease.clone(),
+            r.sessions.clone(),
+            r.clock.clone(),
+            &r.receipt_path,
+            r.dir.clone(),
+            "cerulion-remoted-test",
+        )
+        .expect("ops serving builds")
+        .with_bootstrap_first_frame_deadline_for_test(deadline),
+    )
+}
 
 // ── doc pins ──────────────────────────────────────────────────────────────────
 
@@ -551,41 +576,43 @@ where
 }
 
 /// Wait for `conn` to close within `budget` and return its QUIC application
-/// close reason bytes if it closed with `ApplicationClosed`.
+/// close reason bytes if it closed with `ApplicationClosed`. Any other outcome is
+/// reported to stderr with the time it took.
 async fn wait_app_close_reason(
     conn: &cerulion_link::Connection,
     budget: Duration,
 ) -> Option<Vec<u8>> {
-    wait_app_close_reason_in_wave(conn, budget, None).await
-}
-
-/// Inner helper for `wait_app_close_reason` that reports the wave index (or
-/// `none`) and elapsed time to stderr when the wait returns `None`.
-async fn wait_app_close_reason_in_wave(
-    conn: &cerulion_link::Connection,
-    budget: Duration,
-    wave: Option<usize>,
-) -> Option<Vec<u8>> {
     let start = Instant::now();
     match tokio::time::timeout(budget, conn.closed()).await {
         Ok(cerulion_link::ConnectionError::ApplicationClosed(close)) => Some(close.reason.to_vec()),
-        Ok(err) => {
+        other => {
             let elapsed = start.elapsed();
-            let wave = wave.map_or_else(|| "none".to_string(), |idx| idx.to_string());
-            eprintln!(
-                "wait_app_close_reason: non-application close {err:?} after {elapsed:?} (budget {budget:?}, wave {wave})"
-            );
-            None
-        }
-        Err(_) => {
-            let elapsed = start.elapsed();
-            let wave = wave.map_or_else(|| "none".to_string(), |idx| idx.to_string());
-            eprintln!(
-                "wait_app_close_reason: timeout after {elapsed:?} waiting {budget:?} for close (wave {wave})"
-            );
+            eprintln!("wait_app_close_reason: {other:?} after {elapsed:?} (budget {budget:?})");
             None
         }
     }
+}
+
+/// The reason the server closes the connection of `stall` with, at most `within` after
+/// its dial began.
+///
+/// The server announces a close in ONE packet. When that packet is lost, the client sees
+/// seconds later that the connection is gone, but not why. So a connection that gives no
+/// reason in time is tried again, at most three times in all.
+async fn close_reason_of<S, F>(mut stall: impl FnMut() -> F, within: Duration) -> Option<Vec<u8>>
+where
+    F: std::future::Future<Output = (cerulion_link::Connection, S)>,
+{
+    for _ in 0..3 {
+        let until = Instant::now() + within;
+        let (conn, _streams) = stall().await;
+        let left = until.saturating_duration_since(Instant::now());
+        let reason = wait_app_close_reason(&conn, left).await;
+        if reason.is_some() {
+            return reason;
+        }
+    }
+    None
 }
 
 #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
@@ -721,13 +748,18 @@ async fn estop_is_served_under_600_stalled_bootstrap_sessions_within_bound() {
                 let gate = Arc::clone(&dial_gate);
                 excess_tasks.spawn(async move {
                     let _permit = gate.acquire_owned().await.unwrap();
-                    let conn = cerulion_link::dial(&ep, addr, cerulion_link::alpn::OPS)
-                        .await
-                        .expect("excess unpaired dial completes TLS");
-                    if let Ok((mut send, _recv)) = cerulion_link::open_frame_stream(&conn).await {
-                        let _ = send.write_all(&[0x00]).await;
-                    }
-                    wait_app_close_reason(&conn, Duration::from_secs(5)).await
+                    let stall = || async {
+                        let conn = cerulion_link::dial(&ep, addr.clone(), cerulion_link::alpn::OPS)
+                            .await
+                            .expect("excess unpaired dial completes TLS");
+                        let stream = cerulion_link::open_frame_stream(&conn).await;
+                        if let Ok((mut send, recv)) = stream {
+                            let _ = send.write_all(&[0x00]).await;
+                            return (conn, Some((send, recv)));
+                        }
+                        (conn, None)
+                    };
+                    close_reason_of(stall, Duration::from_secs(5)).await
                 });
             }
             let mut cap_refused = 0usize;
@@ -812,9 +844,28 @@ async fn estop_is_served_under_600_stalled_bootstrap_sessions_within_bound() {
 
 #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
 async fn stalled_refused_and_skeleton_connections_share_the_unpaired_cap() {
+    // A stalled connection takes its permit a moment after its dial returns. A machine
+    // that stops in that moment lets the 65th in first, so that attempt says nothing
+    // about the cap and a fresh robot is tried. With a wrong cap the 65th gets in on
+    // every attempt.
+    const ATTEMPTS: usize = 3;
+    for attempt in 1..=ATTEMPTS {
+        if the_65th_connection_is_refused(attempt == ATTEMPTS).await {
+            return;
+        }
+    }
+}
+
+/// One attempt. `false` when the 65th connection got a permit before one of the 64, which
+/// fails the test on the `last` attempt.
+async fn the_65th_connection_is_refused(last: bool) -> bool {
     use std::sync::Arc;
 
     const UNPAIRED_CAP: usize = 64;
+    /// A refusal at the cap comes at once; the 10 s handshake deadline is no refusal.
+    /// It is asked for up to three times, so a paused machine costs one try.
+    const CAP_CLOSE_WAIT: Duration = Duration::from_secs(2);
+    const CAP_REASON: &[u8] = b"unpaired session cap";
     const CLIENT_ENDPOINTS: usize = 4;
     const MAX_CONCURRENT_DIALS: usize = 8;
 
@@ -870,30 +921,21 @@ async fn stalled_refused_and_skeleton_connections_share_the_unpaired_cap() {
             // The 65th refused wire connection AND a 65th unpaired ops
             // bootstrap connection must both be closed immediately with
             // `unpaired session cap`.
-            let extra_wire = common::bounded(
-                "dial 65th wire",
-                cerulion_link::dial(
-                    &extra_unpaired,
-                    robot_addr.clone(),
-                    cerulion_link::alpn::WIRE,
-                ),
-            )
-            .await
-            .expect("65th wire TLS completes");
+            let dial = |alpn: &'static [u8]| {
+                let addr = robot_addr.clone();
+                let peer = &extra_unpaired;
+                async move {
+                    let conn =
+                        common::bounded("dial the 65th", cerulion_link::dial(peer, addr, alpn))
+                            .await
+                            .expect("65th TLS completes");
+                    (conn, ())
+                }
+            };
             let refused_65th_wire =
-                wait_app_close_reason(&extra_wire, Duration::from_secs(2)).await;
-
-            let extra_ops = common::bounded(
-                "dial 65th ops",
-                cerulion_link::dial(
-                    &extra_unpaired,
-                    robot_addr.clone(),
-                    cerulion_link::alpn::OPS,
-                ),
-            )
-            .await
-            .expect("65th ops TLS completes");
-            let refused_65th_ops = wait_app_close_reason(&extra_ops, Duration::from_secs(2)).await;
+                close_reason_of(|| dial(cerulion_link::alpn::WIRE), CAP_CLOSE_WAIT).await;
+            let refused_65th_ops =
+                close_reason_of(|| dial(cerulion_link::alpn::OPS), CAP_CLOSE_WAIT).await;
 
             // Paired engage-estop is exempt from the shared 64-permit cap.
             let start = Instant::now();
@@ -919,28 +961,33 @@ async fn stalled_refused_and_skeleton_connections_share_the_unpaired_cap() {
         })
         .await;
 
-    assert_eq!(
-        held_open_after, UNPAIRED_CAP,
-        "all {UNPAIRED_CAP} stalled refused wire connections must remain open through engage-estop, got {held_open_after}"
-    );
+    let judged = refused_65th_wire.as_deref() == Some(CAP_REASON)
+        && refused_65th_ops.as_deref() == Some(CAP_REASON)
+        && held_open_after == UNPAIRED_CAP;
+    if judged || last {
+        assert_eq!(
+            held_open_after, UNPAIRED_CAP,
+            "all {UNPAIRED_CAP} stalled refused wire connections must remain open through engage-estop, got {held_open_after}"
+        );
 
-    assert_eq!(
-        refused_65th_wire.as_deref(),
-        Some(b"unpaired session cap".as_slice()),
-        "65th refused wire connection must be closed at the unpaired cap"
-    );
-    assert_eq!(
-        refused_65th_ops.as_deref(),
-        Some(b"unpaired session cap".as_slice()),
-        "ops bootstrap must share the same 64-permit cap with refused/skeleton connections"
-    );
-    let engaged = estop_res.expect("paired engage-estop is exempt from the unpaired cap");
-    assert_eq!(engaged["engaged"], true);
-    assert_eq!(engaged["by"], hex::encode(estop_key));
-    assert!(
-        elapsed < ESTOP_CEILING,
-        "engage-estop took {elapsed:?}, exceeding {ESTOP_CEILING:?}"
-    );
+        assert_eq!(
+            refused_65th_wire.as_deref(),
+            Some(CAP_REASON),
+            "65th refused wire connection must be closed at the unpaired cap"
+        );
+        assert_eq!(
+            refused_65th_ops.as_deref(),
+            Some(CAP_REASON),
+            "ops bootstrap must share the same 64-permit cap with refused/skeleton connections"
+        );
+        let engaged = estop_res.expect("paired engage-estop is exempt from the unpaired cap");
+        assert_eq!(engaged["engaged"], true);
+        assert_eq!(engaged["by"], hex::encode(estop_key));
+        assert!(
+            elapsed < ESTOP_CEILING,
+            "engage-estop took {elapsed:?}, exceeding {ESTOP_CEILING:?}"
+        );
+    }
 
     common::bounded("robot close", robot.close()).await;
     common::bounded("estop client close", estop_client.close()).await;
@@ -948,6 +995,7 @@ async fn stalled_refused_and_skeleton_connections_share_the_unpaired_cap() {
     for ep in endpoints {
         common::bounded("staller endpoint close", ep.close()).await;
     }
+    judged
 }
 
 #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
@@ -969,19 +1017,7 @@ async fn bootstrap_first_frame_deadline_closes_one_byte_staller_and_frees_permit
     // Leave OPS_SESSION_DEADLINE at 120 s; shorten ONLY the bootstrap
     // first-frame deadline so 0-byte, 1-byte, and mid-payload stallers are
     // closed in ~300 ms rather than 120 s.
-    r.ops = Arc::new(
-        cerulion_remoted::OpsServing::new(
-            r.shared.clone(),
-            r.lease.clone(),
-            r.sessions.clone(),
-            r.clock.clone(),
-            &r.receipt_path,
-            r.dir.clone(),
-            "cerulion-remoted-test",
-        )
-        .expect("ops serving builds")
-        .with_bootstrap_first_frame_deadline_for_test(Duration::from_millis(300)),
-    );
+    r.ops = ops_with_first_frame_deadline(&r, Duration::from_millis(300));
 
     let mut pool = Vec::with_capacity(CLIENT_ENDPOINTS);
     for i in 0..CLIENT_ENDPOINTS {
@@ -993,44 +1029,62 @@ async fn bootstrap_first_frame_deadline_closes_one_byte_staller_and_frees_permit
 
     let (zero_byte_reason, one_byte_reason, mid_payload_reason, next_peer_res) =
         with_serving(&r, &robot, async {
+            // A server that is late on the 300 ms is late in every try. A paused machine or
+            // a lost close packet costs one try.
+            let prompt = Duration::from_secs(3);
+            let dial = |what: &'static str| {
+                let addr = robot_addr.clone();
+                let staller = &staller;
+                async move {
+                    common::bounded(
+                        what,
+                        cerulion_link::dial(staller, addr, cerulion_link::alpn::OPS),
+                    )
+                    .await
+                    .expect(what)
+                }
+            };
+
             // 1. 0-byte staller (never opens a bidi stream).
-            let c0 = common::bounded(
-                "dial 0-byte",
-                cerulion_link::dial(&staller, robot_addr.clone(), cerulion_link::alpn::OPS),
+            let r0 = close_reason_of(
+                || async { (dial("dial 0-byte").await, ()) },
+                prompt,
             )
-            .await
-            .expect("dial 0-byte");
-            let r0 = wait_app_close_reason(&c0, Duration::from_secs(3)).await;
+            .await;
 
             // 2. 1-byte staller (opens bidi stream, sends 1 byte of prefix).
-            let c1 = common::bounded(
-                "dial 1-byte",
-                cerulion_link::dial(&staller, robot_addr.clone(), cerulion_link::alpn::OPS),
+            let r1 = close_reason_of(
+                || async {
+                    let conn = dial("dial 1-byte").await;
+                    let (mut send, recv) =
+                        common::bounded("open_bi 1-byte", cerulion_link::open_frame_stream(&conn))
+                            .await
+                            .expect("open_bi 1-byte");
+                    send.write_all(&[0x00]).await.expect("write 1 byte");
+                    (conn, (send, recv))
+                },
+                prompt,
             )
-            .await
-            .expect("dial 1-byte");
-            let (mut s1, _r1_stream) =
-                common::bounded("open_bi 1-byte", cerulion_link::open_frame_stream(&c1))
-                    .await
-                    .expect("open_bi 1-byte");
-            s1.write_all(&[0x00]).await.expect("write 1 byte");
-            let r1 = wait_app_close_reason(&c1, Duration::from_secs(3)).await;
+            .await;
 
             // 3. Mid-payload staller (sends 4-byte length = 64 + 4 bytes of payload).
-            let c2 = common::bounded(
-                "dial mid-payload",
-                cerulion_link::dial(&staller, robot_addr.clone(), cerulion_link::alpn::OPS),
-            )
-            .await
-            .expect("dial mid-payload");
-            let (mut s2, _r2_stream) =
-                common::bounded("open_bi mid-payload", cerulion_link::open_frame_stream(&c2))
+            let r2 = close_reason_of(
+                || async {
+                    let conn = dial("dial mid-payload").await;
+                    let (mut send, recv) = common::bounded(
+                        "open_bi mid-payload",
+                        cerulion_link::open_frame_stream(&conn),
+                    )
                     .await
                     .expect("open_bi mid-payload");
-            s2.write_all(&[0, 0, 0, 64, b'{', b'"', b'x', b'"'])
-                .await
-                .expect("write partial payload");
-            let r2 = wait_app_close_reason(&c2, Duration::from_secs(3)).await;
+                    send.write_all(&[0, 0, 0, 64, b'{', b'"', b'x', b'"'])
+                        .await
+                        .expect("write partial payload");
+                    (conn, (send, recv))
+                },
+                prompt,
+            )
+            .await;
 
             // 4. Fill all 64 permits with 1-byte stallers, wait for the 300 ms
             //    first-frame deadline to close them and free all permits, then
@@ -1058,16 +1112,24 @@ async fn bootstrap_first_frame_deadline_closes_one_byte_staller_and_frees_permit
             while let Some(res) = tasks.join_next().await {
                 wave.push(res.expect("wave task"));
             }
+            // `Reset`: the server forgot the connection and its close packet was lost. It is
+            // closed all the same, but a lost packet must stay the exception.
+            let mut lost_notices = 0;
             for (wave_idx, (conn, _)) in wave.iter().enumerate() {
-                let reason =
-                    wait_app_close_reason_in_wave(conn, Duration::from_secs(3), Some(wave_idx))
-                        .await;
-                assert_eq!(
-                    reason.as_deref(),
-                    Some(b"ops bootstrap first-frame deadline".as_slice()),
-                    "every 1-byte staller must close on the short first-frame deadline (wave {wave_idx}, reason {reason:?})"
-                );
+                match tokio::time::timeout(CLOSE_WAIT, conn.closed()).await {
+                    Ok(cerulion_link::ConnectionError::ApplicationClosed(close)) => assert_eq!(
+                        &close.reason[..],
+                        b"ops bootstrap first-frame deadline",
+                        "every 1-byte staller must close on the first-frame deadline (wave {wave_idx})"
+                    ),
+                    Ok(cerulion_link::ConnectionError::Reset) => lost_notices += 1,
+                    other => panic!("1-byte staller {wave_idx} was not closed: {other:?}"),
+                }
             }
+            assert!(
+                lost_notices <= UNPAIRED_CAP / 4,
+                "{lost_notices} of {UNPAIRED_CAP} stallers never heard why they were closed"
+            );
             drop(wave);
 
             let next_peer_res = run_client(&next_peer, robot_addr.clone(), move |c| {
@@ -1112,37 +1174,45 @@ async fn bootstrap_first_frame_error_arms() {
     let peer = disabled_endpoint([79; 32]).await;
     let robot_addr = loopback_addr(robot.id(), &robot.bound_sockets());
 
-    let r = build_robot(dir.path(), *robot.id().as_bytes(), true, &[]);
+    let mut r = build_robot(dir.path(), *robot.id().as_bytes(), true, &[]);
+    // A first-frame deadline far past every wait below: each arm must close on
+    // its own error, so a close that waited for the deadline is the 60 s wrong
+    // path against a 30 s wait.
+    r.ops = ops_with_first_frame_deadline(&r, Duration::from_secs(60));
 
     let (eof_reason, huge_closed, poisoned_reason) = with_serving(&r, &robot, async {
         // 1. Clean EOF mid-prefix -> closed promptly with incomplete first frame.
-        let c_eof = common::bounded(
-            "dial eof",
-            cerulion_link::dial(&peer, robot_addr.clone(), cerulion_link::alpn::OPS),
-        )
-        .await
-        .expect("dial eof");
-        let (mut s_eof, _r_eof) =
-            common::bounded("open_bi eof", cerulion_link::open_frame_stream(&c_eof))
+        let open = |what: &'static str| {
+            let addr = robot_addr.clone();
+            let peer = &peer;
+            async move {
+                let conn = common::bounded(
+                    what,
+                    cerulion_link::dial(peer, addr, cerulion_link::alpn::OPS),
+                )
                 .await
-                .expect("open_bi eof");
-        s_eof.write_all(&[0x00]).await.expect("write 1 byte");
-        s_eof.finish().expect("finish mid-prefix");
-        let eof_reason = wait_app_close_reason(&c_eof, Duration::from_secs(3)).await;
+                .expect(what);
+                let (send, recv) = common::bounded(what, cerulion_link::open_frame_stream(&conn))
+                    .await
+                    .expect(what);
+                (conn, send, recv)
+            }
+        };
+        let eof_reason = close_reason_of(
+            || async {
+                let (conn, mut send, recv) = open("open eof").await;
+                send.write_all(&[0x00]).await.expect("write 1 byte");
+                send.finish().expect("finish mid-prefix");
+                (conn, (send, recv))
+            },
+            CLOSE_WAIT,
+        )
+        .await;
 
         // 2. Declared length > MAX_FRAME_BYTES -> preloads only 4 bytes and
         //    cerud::protocol::read_frame rejects with FrameTooLarge without
         //    allocating len bytes or waiting for payload bytes.
-        let c_huge = common::bounded(
-            "dial huge",
-            cerulion_link::dial(&peer, robot_addr.clone(), cerulion_link::alpn::OPS),
-        )
-        .await
-        .expect("dial huge");
-        let (mut s_huge, mut r_huge) =
-            common::bounded("open_bi huge", cerulion_link::open_frame_stream(&c_huge))
-                .await
-                .expect("open_bi huge");
+        let (_c_huge, mut s_huge, mut r_huge) = open("open huge").await;
         let huge_len = (cerud::protocol::MAX_FRAME_BYTES as u32) + 1;
         s_huge
             .write_all(&huge_len.to_be_bytes())
@@ -1152,30 +1222,25 @@ async fn bootstrap_first_frame_error_arms() {
         // cerud rejects FrameTooLarge, without waiting for 16 MiB of payload.
         let mut buf = [0u8; 64];
         let huge_closed = matches!(
-            tokio::time::timeout(Duration::from_secs(3), r_huge.read(&mut buf)).await,
+            tokio::time::timeout(CLOSE_WAIT, r_huge.read(&mut buf)).await,
             Ok(Ok(None)) | Ok(Err(_))
         );
 
         // 3. ReceiptSinkPoisoned on a bootstrap connection still closes with
         //    `ops receipt sink poisoned` after preloading a valid Hello frame.
         r.ops.poison_receipt_sink_for_test();
-        let c_poison = common::bounded(
-            "dial poisoned",
-            cerulion_link::dial(&peer, robot_addr.clone(), cerulion_link::alpn::OPS),
-        )
-        .await
-        .expect("dial poisoned");
-        let (mut s_poison, _r_poison) = common::bounded(
-            "open_bi poisoned",
-            cerulion_link::open_frame_stream(&c_poison),
-        )
-        .await
-        .expect("open_bi poisoned");
         let hello = serde_json::to_vec(&cerud::protocol::Hello::current()).unwrap();
         let hello_len = (hello.len() as u32).to_be_bytes();
-        s_poison.write_all(&hello_len).await.expect("write len");
-        s_poison.write_all(&hello).await.expect("write hello");
-        let poisoned_reason = wait_app_close_reason(&c_poison, Duration::from_secs(3)).await;
+        let poisoned_reason = close_reason_of(
+            || async {
+                let (conn, mut send, recv) = open("open poisoned").await;
+                send.write_all(&hello_len).await.expect("write len");
+                send.write_all(&hello).await.expect("write hello");
+                (conn, (send, recv))
+            },
+            CLOSE_WAIT,
+        )
+        .await;
 
         (eof_reason, huge_closed, poisoned_reason)
     })

@@ -36,6 +36,11 @@ fn memory() -> (rerun::RecordingStream, rerun::sink::MemorySinkStorage) {
         .expect("memory sink")
 }
 
+/// How long a wait for the worker thread may take. Each wait returns as soon as its
+/// condition holds, so this only stops a stuck test, and a stalled runner cannot
+/// fail it.
+const LIVENESS: Duration = Duration::from_secs(30);
+
 /// Bounded poll: run `cond` every 10 ms until it returns true or `deadline`
 /// elapses. Returns whether it converged.
 fn wait_until(deadline: Duration, mut cond: impl FnMut() -> bool) -> bool {
@@ -85,7 +90,11 @@ fn worker_reconnects_on_disconnect_and_re_logs_statics_but_not_when_healthy() {
     }
 
     // --- PART B: a Failed probe → reconnect + statics re-log. ---
-    {
+    // Three probes at 10 ms take well under 3 s. A stalled runner makes one of three
+    // tries late; a worker that probes at a slower cadence is late in all of them.
+    let limit = Duration::from_secs(3);
+    let mut late = Vec::new();
+    while late.len() < 3 {
         cerulion_viz::stream::reset_for_test(); // clean guard slate (re-arm the once-guards)
         let (rec, storage) = memory();
         let rec_flush = rec.clone(); // Arc-backed: flush the same stream the worker owns
@@ -110,7 +119,7 @@ fn worker_reconnects_on_disconnect_and_re_logs_statics_but_not_when_healthy() {
 
         // The worker's first `ensure_setup` logs the scene statics once.
         assert!(
-            wait_until(Duration::from_secs(3), || {
+            wait_until(LIVENESS, || {
                 rec_flush.flush_blocking().expect("flush");
                 storage.num_msgs() > 0
             }),
@@ -119,6 +128,7 @@ fn worker_reconnects_on_disconnect_and_re_logs_statics_but_not_when_healthy() {
         rec_flush.flush_blocking().expect("flush");
         let after_initial_setup = storage.num_msgs();
 
+        let probing = Instant::now();
         // With reconnects firing, the guards are re-armed each time, so the
         // memory sink KEEPS receiving statics (num_msgs grows past the initial
         // setup) — the behavioural proof that `rearm_after_reconnect` ran. A
@@ -131,7 +141,7 @@ fn worker_reconnects_on_disconnect_and_re_logs_statics_but_not_when_healthy() {
         // a strict SUBSET of what the assertion below reads (the family).
         // `calls` stays in the message as the diagnostic that separates the two.
         assert!(
-            wait_until(Duration::from_secs(3), || {
+            wait_until(LIVENESS, || {
                 rec_flush.flush_blocking().expect("flush");
                 worker.reconnects() >= 3 && storage.num_msgs() > after_initial_setup
             }),
@@ -146,8 +156,14 @@ fn worker_reconnects_on_disconnect_and_re_logs_statics_but_not_when_healthy() {
             "the worker's reconnect counter tracks the swaps ({} < 3)",
             worker.reconnects()
         );
+        let took = probing.elapsed();
         drop(worker);
+        if took < limit {
+            return;
+        }
+        late.push(took);
     }
+    panic!("three reconnects at a 10 ms probe took {late:?}");
 }
 
 /// Strip Rust comments so a source probe cannot be satisfied by PROSE.

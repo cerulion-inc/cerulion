@@ -74,3 +74,7 @@ cerulion_bag = { path = ".", features = ["test-helpers"] }
 # `mcap` (the independent read oracle in the round-trip test) is already a
 # normal dependency, so it needs no dev-dependency entry — it is visible to
 # integration tests via `[dependencies]`.
+
+[[bench]]
+name = "legacy_first_walk"
+harness = false

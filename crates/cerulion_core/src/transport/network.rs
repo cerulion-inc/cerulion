@@ -1972,8 +1972,34 @@ impl PermissiveShmProbe {
             return ProbeVerdict::NotPermissive;
         }
 
+        // 2b. Loop safety for this gateway's OWN ingress topic (declared at boot
+        //     or registered dynamically): check BEFORE the general foreign-mirror
+        //     check so this gateway names the echo-loop hazard specifically.
+        //
+        //     Boot TOCTOU close: check the STATIC declared-ingress set
+        //     (known at probe construction) FIRST, then the DYNAMIC ingress map.
+        //     The dynamic map is populated only at the END of `register_ingress`,
+        //     but the ingress SHM service goes live EARLIER at
+        //     `create_ingress_publisher` - so a demand landing in that boot window
+        //     would find a live service the dynamic check has not yet recorded and
+        //     probe-serve the gateway's OWN ingress topic (a permanent echo loop).
+        //     The static set closes that window structurally; the dynamic check
+        //     stays to cover ingress ADDED at runtime.
+        if self.declared_ingress.contains(&canonical)
+            || manager
+                .network()
+                .map(|n| n.is_ingress_registered(&canonical))
+                .unwrap_or(false)
+        {
+            // Its local SHM service is this gateway's OWN re-injection - serving it
+            // back out would echo-loop.
+            self.record_loop_refusal(&canonical, "network INGRESS topic (echo-loop)");
+            return ProbeVerdict::LoopRefused;
+        }
+
         // Runs inside the demand's session callback: never waits for a mirror
-        // marker being torn down.
+        // marker being torn down. Refuses any foreign network mirror (including
+        // another process's run-gateway ingress) or unreadable marker.
         if !matches!(
             manager.is_network_mirror(&canonical, super::TeardownWait::Never),
             Ok(false)
@@ -2008,32 +2034,6 @@ impl PermissiveShmProbe {
         //     use - ONE source of truth).
         if is_reserved_topic(&canonical) {
             self.record_loop_refusal(&canonical, "reserved control-plane namespace");
-            return ProbeVerdict::LoopRefused;
-        }
-
-        // 4b. Loop safety: a topic this gateway INGRESSES has a live local SHM
-        //     service that is the gateway's OWN network re-injection. Serving it
-        //     back out is the re-inject → tap → egress → re-inject echo loop
-        //     the design refuses. NEVER probe-serve it.
-        //
-        //     Boot TOCTOU close: check the STATIC declared-ingress set
-        //     (known at probe construction) FIRST, then the DYNAMIC ingress map.
-        //     The dynamic map is populated only at the END of `register_ingress`,
-        //     but the ingress SHM service goes live EARLIER at
-        //     `create_ingress_publisher` - so a demand landing in that boot window
-        //     would find a live service the dynamic check has not yet recorded and
-        //     probe-serve the gateway's OWN ingress topic (a permanent echo loop).
-        //     The static set closes that window structurally; the dynamic check
-        //     stays to cover ingress ADDED at runtime.
-        if self.declared_ingress.contains(&canonical)
-            || manager
-                .network()
-                .map(|n| n.is_ingress_registered(&canonical))
-                .unwrap_or(false)
-        {
-            // Its local SHM service is this gateway's OWN re-injection - serving it
-            // back out would echo-loop.
-            self.record_loop_refusal(&canonical, "network INGRESS topic (echo-loop)");
             return ProbeVerdict::LoopRefused;
         }
 
@@ -3751,8 +3751,24 @@ pub struct IngressInjector {
     /// [`TransportManager::create_ingress_injector_with`].
     data_service: Option<super::DataServiceFactory>,
     // Identity and remote admission both outlive the injection publisher.
+    // Run-owned ingress identity drops BEFORE the publisher (see the `Drop`
+    // impl) so a replacement publisher cannot attach while the run-ingress
+    // marker is still present, and `_origin` drops after the publisher, so no
+    // serving plane ever sees an unmarked publisher.
+    _run_ingress: Option<super::mirror_origin::RunIngressOrigin>,
     _origin: Option<super::mirror_origin::MirrorOrigin>,
     remote_lease: Option<super::egress_scope::RemoteTopicLease>,
+}
+
+impl Drop for IngressInjector {
+    /// Drop the run-ingress marker BEFORE the injection publisher. A local
+    /// CLI observer pins the publisher attached while the marker is present,
+    /// so no replacement publisher may attach while the marker still says the
+    /// run gateway owns the topic. The mirror-origin marker still outlives
+    /// the publisher.
+    fn drop(&mut self) {
+        self._run_ingress = None;
+    }
 }
 
 impl IngressInjector {
@@ -3784,9 +3800,18 @@ impl IngressInjector {
             counters: Arc::new(IngressCounters::default()),
             warn: IngressWarnLatch::default(),
             data_service: None,
+            _run_ingress: None,
             _origin: origin,
             remote_lease: None,
         }
+    }
+
+    pub(crate) fn with_run_ingress(
+        mut self,
+        run_ingress: super::mirror_origin::RunIngressOrigin,
+    ) -> Self {
+        self._run_ingress = Some(run_ingress);
+        self
     }
 
     pub(crate) fn with_remote_lease(
@@ -4887,37 +4912,20 @@ impl NetworkManager {
         expected_schema_hash: u64,
         local_publisher: CerulionPublisher,
     ) -> TransportResult<()> {
-        self.register_ingress_with_origin(topic, expected_schema_hash, local_publisher, None)
-    }
-
-    pub(crate) fn register_ingress_with_origin(
-        &self,
-        topic: &str,
-        expected_schema_hash: u64,
-        local_publisher: CerulionPublisher,
-        origin: Option<super::mirror_origin::MirrorOrigin>,
-    ) -> TransportResult<()> {
-        self.register_ingress_with_scope(topic, expected_schema_hash, local_publisher, origin, None)
-    }
-
-    pub(crate) fn register_ingress_with_scope(
-        &self,
-        topic: &str,
-        expected_schema_hash: u64,
-        local_publisher: CerulionPublisher,
-        origin: Option<super::mirror_origin::MirrorOrigin>,
-        lease: Option<super::egress_scope::RemoteTopicLease>,
-    ) -> TransportResult<()> {
-        // Bundle before every fallible check: data ports drop before their leases.
         let canonical = canonical_topic(topic).into_owned();
-        let mut injector = IngressInjector::new_with_origin(
-            canonical.clone(),
-            expected_schema_hash,
-            local_publisher,
-            origin,
-        );
-        injector.remote_lease = lease;
+        let injector = IngressInjector::new(canonical, expected_schema_hash, local_publisher);
+        self.register_ingress_injector(topic, injector)
+    }
+
+    pub(crate) fn register_ingress_injector(
+        &self,
+        topic: &str,
+        injector: IngressInjector,
+    ) -> TransportResult<()> {
+        // Already bundled before every fallible check: data ports drop before
+        // their mirror-origin marker and remote-topic lease.
         let injector = Arc::new(injector);
+        let canonical = injector.topic().to_string();
         // Empty name would canonicalize to "/" - a bridge keyed by a malformed
         // name no data key can ever match (crib the bridge-registration guard).
         if topic.is_empty() {

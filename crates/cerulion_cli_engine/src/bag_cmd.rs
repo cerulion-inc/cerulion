@@ -251,6 +251,25 @@ pub struct TopicPlayback {
     /// Frames that validated but could not be published locally (loan-pool
     /// pressure). Investigate THIS machine.
     pub failed: u64,
+    /// Channel descriptor schema hash from the bag (`Some(0)` for a quiet-start
+    /// placeholder channel whose type was never observed before opening).
+    pub recorded_hash: Option<u64>,
+    /// How many of [`Self::rejected`] failed for each validation category.
+    pub rejected_by_cause: RejectedByCause,
+}
+
+/// Rejected frames of one topic, split by the validation category that
+/// refused them. The two counts sum to [`TopicPlayback::rejected`].
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq)]
+pub struct RejectedByCause {
+    /// Frames whose wire `schema_hash` did not match the channel's recorded
+    /// hash, including frames of a rewritten channel that did not carry its
+    /// recorded hash.
+    pub schema_mismatch: u64,
+    /// Frames structurally undecodable as a Cerulion wire frame: too short
+    /// for the header, an unparseable header, or `total_size` different from
+    /// the frame length.
+    pub decode_error: u64,
 }
 
 /// The outcome of a [`bag_play`] run.
@@ -316,6 +335,37 @@ impl PlaySummary {
     /// Total frames published across every topic and pass.
     pub fn total_injected(&self) -> u64 {
         self.topics.iter().map(|t| t.injected).sum()
+    }
+
+    /// Total frames rejected across every played topic and pass.
+    pub fn total_rejected(&self) -> u64 {
+        self.topics.iter().map(|t| t.rejected).sum()
+    }
+
+    /// Error message when playback published nothing (`total_injected() == 0`)
+    /// and rejected at least one frame, or `None` otherwise.
+    pub fn all_rejected_error(&self) -> Option<String> {
+        if self.total_injected() > 0 || self.total_rejected() == 0 {
+            return None;
+        }
+        let details: Vec<String> = self
+            .topics
+            .iter()
+            .filter(|t| t.rejected > 0)
+            .map(|t| {
+                format!(
+                    "  {}: {} frame(s) rejected ({})",
+                    t.topic,
+                    t.rejected,
+                    rejection_reason(t)
+                )
+            })
+            .collect();
+        Some(format!(
+            "bag play published 0 frames and rejected {} frame(s):\n{}",
+            self.total_rejected(),
+            details.join("\n")
+        ))
     }
 
     /// How far the run ran BEHIND the recording's own duration, or `None` when
@@ -724,6 +774,9 @@ pub enum SchemaReading {
     /// is and still cannot read it" is a completely different remedy from "we
     /// have never heard of this hash".
     NamedButUndecodable { name: String },
+    /// The channel carries placeholder schema hash 0: the bag was opened before
+    /// the topic sent anything, so no type was recorded for it.
+    Placeholder,
     /// The hash resolves to nothing anywhere: not locally, and the bag says
     /// nothing about it. A viewer will render nothing.
     Unresolvable,
@@ -739,7 +792,9 @@ impl SchemaReading {
             SchemaReading::Local { name }
             | SchemaReading::FromBag { name }
             | SchemaReading::NamedButUndecodable { name } => Some(name),
-            SchemaReading::Unresolvable | SchemaReading::NoDescriptor => None,
+            SchemaReading::Placeholder
+            | SchemaReading::Unresolvable
+            | SchemaReading::NoDescriptor => None,
         }
     }
 
@@ -804,6 +859,9 @@ pub fn resolve_schema(
     let Some(hash) = channel.schema_hash else {
         return SchemaReading::NoDescriptor;
     };
+    if hash == 0 {
+        return SchemaReading::Placeholder;
+    }
     // The walker knows the current hash of each type, the bag's own bindings
     // the hash it recorded: a channel recorded with the earlier hash recipe is
     // looked up by each in its own terms.
@@ -4120,6 +4178,7 @@ pub fn render_scan(
         "{:<40} {:>9}  {:>10}  {}\n",
         "TOPIC", "FRAMES", "MAX BYTES", "SCHEMA"
     ));
+    let mut placeholder: Vec<String> = Vec::new();
     let mut unresolvable: Vec<String> = Vec::new();
     let mut no_descriptor: Vec<String> = Vec::new();
     let mut from_bag: Vec<String> = Vec::new();
@@ -4147,6 +4206,10 @@ pub fn render_scan(
             SchemaReading::NamedButUndecodable { .. } => {
                 skewed.push(c.topic.clone());
                 "  [named, but this build cannot decode it]".to_string()
+            }
+            SchemaReading::Placeholder => {
+                placeholder.push(c.topic.clone());
+                "  [no schema recorded (placeholder hash 0)]".to_string()
             }
             SchemaReading::Unresolvable => {
                 unresolvable.push(c.topic.clone());
@@ -4228,6 +4291,20 @@ pub fn render_scan(
             skewed.join(", ")
         ));
     }
+    if !placeholder.is_empty() {
+        out.push_str(&format!(
+            "\nnote: {} topic(s) carry placeholder schema hash 0: {}.\n  \
+             Hash 0 means no type was recorded for the channel: either the bag was opened \
+             before the topic sent anything, or the publisher stamps hash 0 itself. \
+             `cerulion bag play` rejects frames whose wire hash differs from 0 and plays \
+             frames that carry hash 0.\n  \
+             If its frames were rejected, record again with a longer \
+             `cerulion bag record --schema-wait-ms` (default 2000), or start the recording \
+             while the topic is publishing.\n",
+            placeholder.len(),
+            placeholder.join(", ")
+        ));
+    }
     if !unresolvable.is_empty() {
         // A NON-finalized bag has no readable attachment index, so its schema
         // provenance could not be LOOKED AT — which is not the same as the bag
@@ -4289,6 +4366,7 @@ fn open_bag(path: &Path) -> CliResult<BagReader> {
 /// A topic wired up for playback.
 struct PlayRoute {
     topic: String,
+    recorded_hash: u64,
     injector: IngressInjector,
     /// `(recorded, current)` when the channel was recorded with the earlier
     /// hash recipe and its frames are published with another hash.
@@ -4300,6 +4378,10 @@ struct PlayRoute {
     /// They are refused here and never published, so a stray frame that
     /// already carries the current hash cannot pass for a rewritten one.
     unrewritten: u64,
+    /// Frames of a rewritten channel shorter than the 8 bytes that hold the
+    /// schema hash. Counted in [`Self::unrewritten`] and again here, so the
+    /// summary can report them as undecodable rather than as hash mismatches.
+    unrewritten_too_short: u64,
     /// Flood suppression for those frames: a loud first, counted repeats and
     /// one recovery line.
     unrewritten_latch: cerulion_core::transport::failure_regime_latch::FailureRegimeLatch,
@@ -4811,6 +4893,9 @@ pub fn bag_play_with_manager(
                         }
                         Err(miss) => {
                             route.unrewritten += 1;
+                            if matches!(miss, cerulion_bag::HashRemapMiss::TooShort { .. }) {
+                                route.unrewritten_too_short += 1;
+                            }
                             use cerulion_core::transport::failure_regime_latch::RegimeDecision;
                             match route.unrewritten_latch.on_failure() {
                                 RegimeDecision::Suppressed { suppressed } => tracing::debug!(
@@ -4860,6 +4945,12 @@ pub fn bag_play_with_manager(
                 injected: s.frames,
                 rejected: s.schema_mismatch_drops + s.decode_errors + r.unrewritten,
                 failed: s.reinject_failure_drops,
+                recorded_hash: Some(r.recorded_hash),
+                rejected_by_cause: RejectedByCause {
+                    schema_mismatch: s.schema_mismatch_drops + r.unrewritten
+                        - r.unrewritten_too_short,
+                    decode_error: s.decode_errors + r.unrewritten_too_short,
+                },
             }
         })
         .collect();
@@ -5190,10 +5281,12 @@ fn open_route(
         .map(|injector| {
             Some(PlayRoute {
                 topic: c.topic.clone(),
+                recorded_hash,
                 injector,
                 rewrite,
                 scratch: Vec::with_capacity(if rewrite.is_some() { slot } else { 0 }),
                 unrewritten: 0,
+                unrewritten_too_short: 0,
                 unrewritten_latch: Default::default(),
             })
         })
@@ -5218,6 +5311,37 @@ fn sleep_interruptible(ns: u64, running: &AtomicBool) -> bool {
     running.load(Ordering::Relaxed)
 }
 
+/// Human-readable reason why frames on `topic` were rejected during playback.
+///
+/// Schema-hash mismatches name the recorded hash. Frames that could not be
+/// decoded as Cerulion wire frames name the structural failure instead, since
+/// their hash was never compared. A topic with both reports each cause with
+/// its own frame count.
+fn rejection_reason(topic: &TopicPlayback) -> String {
+    let hash_zero = topic.recorded_hash == Some(0);
+    let cause = topic.rejected_by_cause;
+    let schema = if hash_zero {
+        "the channel records schema hash 0, so no type was recorded for it, and the frames failed wire validation against hash 0"
+    } else {
+        "frames failed wire validation against the channel's recorded schema hash"
+    };
+    let decode = "frames could not be decoded as Cerulion wire frames: too short for the header, an unparseable header, or total_size different from the frame length";
+    match (cause.schema_mismatch, cause.decode_error) {
+        (_, 0) => schema.to_string(),
+        (0, _) => decode.to_string(),
+        (schema_count, decode_count) => {
+            let against = if hash_zero {
+                "the channel records schema hash 0, so no type was recorded for it, and they failed wire validation against hash 0"
+            } else {
+                "they failed wire validation against the channel's recorded schema hash"
+            };
+            format!(
+                "{schema_count} schema hash mismatch(es): {against}; {decode_count} could not be decoded as Cerulion wire frames: too short for the header, an unparseable header, or total_size different from the frame length"
+            )
+        }
+    }
+}
+
 /// Human-readable run summary for [`bag_play`].
 pub fn render_play_summary(summary: &PlaySummary) -> String {
     let mut out = String::new();
@@ -5237,6 +5361,18 @@ pub fn render_play_summary(summary: &PlaySummary) -> String {
         ));
     }
     out.push_str(&format!("total published: {}\n", summary.total_injected()));
+    if summary.total_injected() > 0 {
+        for t in &summary.topics {
+            if t.injected == 0 && t.rejected > 0 {
+                out.push_str(&format!(
+                    "warning: {}: 0 frames played and {} rejected ({}).\n",
+                    t.topic,
+                    t.rejected,
+                    rejection_reason(t)
+                ));
+            }
+        }
+    }
     if summary.slipped_frames > 0 {
         // Slip alone does NOT mean the machine fell behind, and telling the
         // operator to lower --rate when it did not is the same false alarm the
@@ -10428,6 +10564,181 @@ mod tests {
                 .contains("/nohdr"),
             "the hash note must not claim the descriptor-less topic: {both}"
         );
+    }
+
+    #[test]
+    fn a_placeholder_hash_zero_channel_is_reported_apart_from_unresolvable_hashes() {
+        let walker = test_walker();
+        let mut scan = scan_of(&[("/quiet", 5)]);
+        scan.channels[0].schema_name = ATTACH_SCHEMA_NAME.to_string();
+        scan.channels[0].schema_hash = Some(0);
+
+        let reading = resolve_schema(&walker, None, &scan.channels[0]);
+        assert_eq!(reading, SchemaReading::Placeholder);
+        assert!(!reading.is_resolvable());
+        assert_eq!(reading.name(), None);
+
+        let text = render_scan(&scan, Path::new("/tmp/quiet.mcap"), &walker, None);
+        assert!(
+            text.contains("[no schema recorded (placeholder hash 0)]"),
+            "placeholder row marker missing: {text}"
+        );
+        assert!(
+            !text.contains("[hash resolves to nothing here]"),
+            "placeholder must not use unresolvable marker: {text}"
+        );
+        assert!(
+            text.contains("opened before the topic sent anything"),
+            "placeholder note must explain why no type was recorded: {text}"
+        );
+        assert!(
+            text.contains("rejects frames whose wire hash differs from 0 and plays"),
+            "placeholder note must say which frames bag play rejects: {text}"
+        );
+        assert!(
+            !text.contains("will reject its frames"),
+            "placeholder note must not claim every hash-0 channel is rejected: {text}"
+        );
+        assert!(
+            text.contains("--schema-wait-ms"),
+            "placeholder note must mention --schema-wait-ms: {text}"
+        );
+        assert!(
+            !text.contains("byte-verbatim"),
+            "placeholder note must not claim byte-verbatim playback: {text}"
+        );
+        assert!(
+            !text.contains("re-record from inside the workspace"),
+            "placeholder note must not suggest workspace .msg re-recording: {text}"
+        );
+
+        // Non-zero unresolvable hash keeps its existing wording byte-identical.
+        let mut nz = scan_of(&[("/rosout", 3)]);
+        nz.channels[0].schema_name = "rcl_interfaces/msg/Log".to_string();
+        nz.channels[0].schema_hash = Some(0xe991_2fed_ae44_cb8f);
+        let nz_text = render_scan(&nz, Path::new("/tmp/nz.mcap"), &walker, None);
+        assert!(
+            nz_text.contains("[hash resolves to nothing here]"),
+            "{nz_text}"
+        );
+        assert!(
+            nz_text.contains("Their frames still publish byte-verbatim"),
+            "{nz_text}"
+        );
+        assert!(
+            nz_text.contains(
+                "The fix is to re-record from inside the workspace holding those `.msg` files"
+            ),
+            "{nz_text}"
+        );
+        assert!(!nz_text.contains("placeholder schema hash 0"), "{nz_text}");
+    }
+
+    #[test]
+    fn play_summary_all_rejected_error_and_partial_rejection_warning() {
+        let base = PlaySummary {
+            topics: Vec::new(),
+            passes: 1,
+            refused: Vec::new(),
+            elapsed: Duration::from_secs(1),
+            max_slip_ns: 0,
+            slipped_frames: 0,
+            timeline_restarts: 0,
+            scheduled_span_ns: 0,
+            scheduled_advance_ns: 0,
+            catchup_channels: 0,
+        };
+
+        // All rejected (placeholder hash 0): non-zero error naming topic and reason.
+        let mut all_placeholder = base.clone();
+        all_placeholder.topics = vec![TopicPlayback {
+            topic: "/quiet".to_string(),
+            injected: 0,
+            rejected: 11,
+            failed: 0,
+            rejected_by_cause: RejectedByCause {
+                schema_mismatch: 11,
+                decode_error: 0,
+            },
+            recorded_hash: Some(0),
+        }];
+        let err = all_placeholder
+            .all_rejected_error()
+            .expect("0 injected and >0 rejected must fail");
+        assert!(err.contains("/quiet"), "{err}");
+        assert!(err.contains("records schema hash 0"), "{err}");
+
+        // All rejected (non-zero hash): wire validation reason.
+        let mut all_wire = base.clone();
+        all_wire.topics = vec![TopicPlayback {
+            topic: "/mismatch".to_string(),
+            injected: 0,
+            rejected: 4,
+            failed: 0,
+            rejected_by_cause: RejectedByCause {
+                schema_mismatch: 4,
+                decode_error: 0,
+            },
+            recorded_hash: Some(0x1234_5678),
+        }];
+        let err = all_wire
+            .all_rejected_error()
+            .expect("0 injected and >0 rejected must fail");
+        assert!(err.contains("/mismatch"), "{err}");
+        assert!(
+            err.contains("failed wire validation against the channel's recorded schema hash"),
+            "{err}"
+        );
+
+        // Partial rejection: exit 0 (None), summary warns about the 0-played topic.
+        let mut partial = base.clone();
+        partial.topics = vec![
+            TopicPlayback {
+                topic: "/normal".to_string(),
+                injected: 10,
+                rejected: 0,
+                failed: 0,
+                rejected_by_cause: RejectedByCause {
+                    schema_mismatch: 0,
+                    decode_error: 0,
+                },
+                recorded_hash: Some(0xabcd),
+            },
+            TopicPlayback {
+                topic: "/quiet".to_string(),
+                injected: 0,
+                rejected: 7,
+                failed: 0,
+                rejected_by_cause: RejectedByCause {
+                    schema_mismatch: 7,
+                    decode_error: 0,
+                },
+                recorded_hash: Some(0),
+            },
+        ];
+        assert_eq!(partial.all_rejected_error(), None);
+        let rendered = render_play_summary(&partial);
+        assert!(
+            rendered.contains("warning: /quiet: 0 frames played and 7 rejected"),
+            "{rendered}"
+        );
+        assert!(rendered.contains("records schema hash 0"), "{rendered}");
+
+        // No rejections: exit 0 (None) and no warning.
+        let mut clean = base;
+        clean.topics = vec![TopicPlayback {
+            topic: "/normal".to_string(),
+            injected: 10,
+            rejected: 0,
+            failed: 0,
+            rejected_by_cause: RejectedByCause {
+                schema_mismatch: 0,
+                decode_error: 0,
+            },
+            recorded_hash: Some(0xabcd),
+        }];
+        assert_eq!(clean.all_rejected_error(), None);
+        assert!(!render_play_summary(&clean).contains("warning:"));
     }
 
     #[test]

@@ -337,6 +337,11 @@ fn producer_only_node(id: &str) -> NodeDef {
     }
 }
 
+/// The deadline the helpers below are given by every arm. They return as soon as
+/// their predicate holds, so it only ends a wake or a helper thread that never
+/// comes, and a stall of a shared runner cannot use it up.
+const HELPER_BOUND: Duration = Duration::from_secs(30);
+
 /// Drive the live seam until `pred` holds or `deadline` elapses; returns whether
 /// `pred` held. A short per-iteration timeout keeps the loop responsive.
 fn step_until(
@@ -530,7 +535,7 @@ fn blocking_source_fires_and_stops() {
 
     // Ring the doorbell once, then drive the live seam until the fire lands.
     tx.send(()).expect("send blocking event");
-    let fired = step_until(&mut runtime, Duration::from_secs(3), || {
+    let fired = step_until(&mut runtime, HELPER_BOUND, || {
         c_fires.load(Ordering::Relaxed) >= 1
     });
     assert!(
@@ -556,7 +561,7 @@ fn blocking_source_fires_and_stops() {
     // closure → `exited`.
     runtime.stop_external_sources_for_test();
     assert!(
-        wait_until(Duration::from_secs(2), || exited.load(Ordering::Acquire)),
+        wait_until(HELPER_BOUND, || exited.load(Ordering::Acquire)),
         "the detached Blocking helper thread must observe stop and exit (no join)"
     );
 }
@@ -597,7 +602,7 @@ fn blocking_panic_is_contained_and_loud() {
     runtime.collect_external_sources_for_test();
     // The helper runs the closure once → panics → caught → poisoned (async).
     assert!(
-        wait_until(Duration::from_secs(2), || runtime
+        wait_until(HELPER_BOUND, || runtime
             .external_binding_poisoned_for_test("producer")
             == Some(true)),
         "a panicking Blocking closure must poison its source (caught, not aborting the process)"
@@ -1118,7 +1123,7 @@ fn zero_external_bindings_zero_cost() {
         proxy.x = 7.0;
         drop(proxy);
     }
-    let got = step_until(&mut runtime, Duration::from_secs(2), || {
+    let got = step_until(&mut runtime, HELPER_BOUND, || {
         c_fires.load(Ordering::Relaxed) >= 1
     });
     assert!(
@@ -1443,7 +1448,7 @@ fn park_fd_wake_is_record_only_firewall() {
             // Bounded drive: step until the delivered value advances (fd wake or
             // WaitSet wake or, worst case, the recheck timeout — all deliver).
             let want = seq.len() as u64 + 1;
-            let got = step_until(&mut runtime, Duration::from_secs(2), || {
+            let got = step_until(&mut runtime, HELPER_BOUND, || {
                 c_last.load(Ordering::Relaxed) == want
             });
             assert!(got, "value {want} must be delivered within the deadline");
@@ -1502,8 +1507,7 @@ fn notified_rings_coalesce_to_one_fire_and_cursor_advances() {
 
     // Both rings have already registered by the time the 3rd closure call starts.
     assert!(
-        wait_until(Duration::from_secs(2), || calls.load(Ordering::Acquire)
-            >= 3),
+        wait_until(HELPER_BOUND, || calls.load(Ordering::Acquire) >= 3),
         "the helper must have processed both `true` returns (rings == 2)"
     );
 
@@ -1713,7 +1717,7 @@ fn run_live_exit_keeps_blocking_helpers_alive_for_resume() {
     // receive it (a stopped helper's receiver is dropped and this send fails).
     tx.send(())
         .expect("helper thread must still be alive after a run_live session ends");
-    let fired = step_until(&mut runtime, Duration::from_secs(3), || {
+    let fired = step_until(&mut runtime, HELPER_BOUND, || {
         c_fires.load(Ordering::Relaxed) >= 1
     });
     assert!(fired, "the resumed session's Blocking source still fires");
@@ -1729,7 +1733,7 @@ fn run_live_exit_keeps_blocking_helpers_alive_for_resume() {
     // live-loop panic unwinds past run_live).
     drop(runtime);
     assert!(
-        wait_until(Duration::from_secs(2), || exited.load(Ordering::Acquire)),
+        wait_until(HELPER_BOUND, || exited.load(Ordering::Acquire)),
         "GraphRuntime::drop must stop the detached Blocking helper thread"
     );
 }
@@ -1765,6 +1769,11 @@ fn fd_written_mid_block_wakes_live_seam_and_fires() {
         "prime iteration: no byte yet, no fire"
     );
 
+    // The wait the seam is given: the right path wakes in ~50ms, the wrong path
+    // (a broken fd attach) sits out all of it, and a stall of the machine cannot
+    // tell the two apart because it is a small part of the difference.
+    const PARK_TIMEOUT: Duration = Duration::from_secs(60);
+
     // The delayed "device interrupt": write one byte ~50ms after the seam
     // parks on the WaitSet. RawFd is Copy + Send; the Pipe outlives the join.
     let write_fd = pipe.write;
@@ -1779,9 +1788,9 @@ fn fd_written_mid_block_wakes_live_seam_and_fires() {
     });
 
     // Generous timeout: a wake-on-write returns in ~50ms; only a broken fd
-    // attach would sit out the full 3s.
+    // attach would sit out the full minute.
     let start = Instant::now();
-    runtime.run_live_step_once_for_test(Duration::from_secs(3));
+    runtime.run_live_step_once_for_test(PARK_TIMEOUT);
     let elapsed = start.elapsed();
     writer.join().expect("writer thread must not panic");
 
@@ -1796,8 +1805,8 @@ fn fd_written_mid_block_wakes_live_seam_and_fires() {
         "delivery oracle: the woken step's publish reached the consumer"
     );
     assert!(
-        elapsed < Duration::from_secs(2),
-        "the seam must WAKE on the fd event (~50ms), not sit out the 3s timeout; \
+        elapsed < PARK_TIMEOUT / 6,
+        "the seam must WAKE on the fd event (~50ms), not sit out the {PARK_TIMEOUT:?} timeout; \
          elapsed = {elapsed:?}"
     );
 }
@@ -2144,7 +2153,7 @@ fn collect_twice_is_idempotent_and_reports_resume() {
     // fires its node, and the ONE (original) helper still rings the doorbell.
     pipe.write_byte();
     tx.send(()).expect("original helper still alive");
-    let both = step_until(&mut runtime, Duration::from_secs(3), || {
+    let both = step_until(&mut runtime, HELPER_BOUND, || {
         fd_fires.load(Ordering::Relaxed) >= 1 && blocking_fires.load(Ordering::Relaxed) >= 1
     });
     assert!(

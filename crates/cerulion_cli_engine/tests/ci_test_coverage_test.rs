@@ -359,7 +359,9 @@ fn job_is_gated(block: &str) -> bool {
     match job_if_of(block) {
         None => false,
         Some(Ok(cond)) => {
-            cond.trim() != JOB_IF_NOT_CANCELLED && condition_expression(&cond) != ALWAYS_CALL
+            let expr = condition_expression(&cond);
+            let expr = without_queue_reuse(block, &expr);
+            expr != GUARD_CALL && expr != ALWAYS_CALL
         }
         Some(Err(why)) => panic!(
             "{why}\n\nThe walk cannot say whether this JOB runs on a pull \
@@ -5113,6 +5115,26 @@ fn condition_expression(cond: &str) -> String {
     inner.split_whitespace().collect::<Vec<_>>().join(" ")
 }
 
+/// On a PR or queue run this exact last conjunct is true regardless of the
+/// classifier's output. A different event, job key or condition is not a reuse
+/// guard and must still be judged by the normal check.
+fn without_queue_reuse<'a>(block: &str, expr: &'a str) -> &'a str {
+    let Some(id) = block
+        .lines()
+        .next()
+        .and_then(|line| line.trim().strip_suffix(':'))
+    else {
+        return expr;
+    };
+    let suffix = format!(
+        " && (github.event_name != 'push' || !contains(needs.changes.outputs.queue_reused, '|{id}|'))"
+    );
+    expr.strip_suffix(&suffix).unwrap_or(expr)
+}
+
+const AGGREGATE_REUSE_ENV: &str =
+    "QUEUE_REUSED: ${{ github.event_name == 'push' && needs.changes.outputs.queue_reused || '' }}";
+
 /// Does this job condition keep the job running when a job it `needs:` FAILED?
 ///
 /// Exactly `!cancelled()`, or `!cancelled()` as the FIRST term of an `&&`
@@ -5184,7 +5206,9 @@ fn every_job_that_gates_a_step_on_the_selection_guards_itself() {
         guarded += jobs_of(&text)
             .iter()
             .filter(|(_, block)| {
-                matches!(job_if_of(block), Some(Ok(cond)) if cond.trim() == JOB_IF_NOT_CANCELLED)
+                matches!(job_if_of(block), Some(Ok(cond)) if
+                    without_queue_reuse(block, &condition_expression(&cond)) == GUARD_CALL
+                )
             })
             .count();
     }
@@ -6116,15 +6140,14 @@ fn a_shard_check_step_outside_a_blocking_lint_job_is_named() {
 /// one, a dependency that went red is the other, and a job that runs while
 /// every scanning step inside it skips is the third.
 ///
-/// The file mirrors two settings, the branch protection of `main` and the merge
-/// queue ruleset, and its own header carries the command that regenerates it.
-/// Comparing this file against those two settings on GitHub happens outside
-/// this test, before a pull request enters the merge queue; this walk reads the
-/// file and holds the workflows to it.
+/// The file mirrors the merge queue ruleset on `main`, and its own header
+/// carries the command that regenerates it. Comparing this file against the
+/// ruleset on GitHub happens outside this test, before a pull request enters
+/// the merge queue; this walk reads the file and holds the workflows to it.
 const REQUIRED_CONTEXTS_FILE: &str = "tools/ci/required_contexts.txt";
 
 /// How many names that export carries.
-const REQUIRED_CONTEXT_COUNT: usize = 22;
+const REQUIRED_CONTEXT_COUNT: usize = 23;
 
 /// The events a workflow that produces a required check name may trigger on.
 ///
@@ -6575,7 +6598,7 @@ type Skip = (String, Option<String>);
 /// with the guard is read on past it, so the tail of one is measured like any
 /// other condition and `!cancelled() && github.event_name == 'push'` still
 /// names every other trigger.
-fn events_a_job_skips(block: &str, triggers: &BTreeSet<String>) -> Vec<Skip> {
+fn events_a_job_skips(block: &str, triggers: &BTreeSet<String>, ci: bool) -> Vec<Skip> {
     let cond = match job_if_of(block) {
         None => return Vec::new(),
         Some(Ok(cond)) => cond,
@@ -6586,12 +6609,17 @@ fn events_a_job_skips(block: &str, triggers: &BTreeSet<String>) -> Vec<Skip> {
         ),
     };
     let expr = condition_expression(&cond);
+    let expr = if ci {
+        without_queue_reuse(block, &expr)
+    } else {
+        &expr
+    };
     let tail = if expr == GUARD_CALL || expr == ALWAYS_CALL {
         String::new()
     } else if let Some(tail) = expr.strip_prefix(GUARD_CALL_AND) {
         tail.to_string()
     } else {
-        expr
+        expr.to_string()
     };
     if tail.is_empty() {
         return Vec::new();
@@ -6876,12 +6904,13 @@ fn walk_required_context_jobs(file: &str, text: &str, contexts: &[String]) -> Re
             && (job.starts_with("test-macos-") || job.starts_with("crate-macos-"))
             && matches!(
                 job_if_of(&block),
-                Some(Ok(cond)) if condition_expression(&cond) == "!cancelled() && github.event_name != 'pull_request'"
+                Some(Ok(cond)) if without_queue_reuse(&block, &condition_expression(&cond))
+                    == "!cancelled() && github.event_name != 'pull_request'"
             );
         for (event, unreadable) in if is_merge_queue_macos_part {
             Vec::new()
         } else {
-            events_a_job_skips(&block, &triggers)
+            events_a_job_skips(&block, &triggers, file == "ci.yml")
         } {
             walk.skips.push(match unreadable {
                 None => format!(
@@ -7210,6 +7239,12 @@ fn the_required_parts_list_is_every_need_of_a_required_aggregate() {
         }
         aggregates += 1;
         for need in job_needs_of(block) {
+            // Queue reuse is a data dependency on a push. No queue part reads
+            // a verdict from `changes`; it still owns only its test jobs.
+            if need == SELECTION_JOB && block.lines().any(|line| line.trim() == AGGREGATE_REUSE_ENV)
+            {
+                continue;
+            }
             let (_, need_block) = jobs
                 .iter()
                 .find(|(job, _)| *job == need)
@@ -7244,13 +7279,15 @@ fn the_required_parts_list_is_every_need_of_a_required_aggregate() {
                 job_if_of(need_block).is_none() && job_needs_of(need_block).is_empty();
             let changes_guarded = matches!(
                 job_if_of(need_block),
-                Some(Ok(cond)) if condition_expression(&cond) == "!cancelled()"
+                Some(Ok(cond)) if without_queue_reuse(need_block, &condition_expression(&cond))
+                    == "!cancelled()"
             ) && job_needs_of(need_block) == vec![SELECTION_JOB.to_string()];
             let merge_queue_macos = (need.starts_with("test-macos-")
                 || need.starts_with("crate-macos-"))
                 && matches!(
                     job_if_of(need_block),
-                    Some(Ok(cond)) if condition_expression(&cond) == "!cancelled() && github.event_name != 'pull_request'"
+                    Some(Ok(cond)) if without_queue_reuse(need_block, &condition_expression(&cond))
+                        == "!cancelled() && github.event_name != 'pull_request'"
                 )
                 && job_needs_of(need_block) == vec![SELECTION_JOB.to_string()];
             assert!(
@@ -8690,11 +8727,10 @@ fn the_harness_path_rule_is_evaluated_per_path_and_per_event() {
     );
 }
 
-/// The `harness` job runs its checks on every event: no `needs:`, no job
-/// condition, no matrix and no step condition, so nothing the classifier
-/// answers can skip a check of the folder.
+/// Harness checks have no path or matrix gate. Only a proven queue result
+/// for this exact job can replace its check on a push.
 #[test]
-fn the_harness_job_runs_its_checks_on_every_event() {
+fn the_harness_job_runs_its_checks_without_queue_proof() {
     let texts = workflow_texts();
     let ci = texts
         .get("ci.yml")
@@ -8706,12 +8742,16 @@ fn the_harness_job_runs_its_checks_on_every_event() {
         .unwrap_or_else(|| panic!("ci.yml carries no `{HARNESS_JOB}` job"));
 
     assert!(
-        job_if_of(&job).is_none(),
-        "the `{HARNESS_JOB}` job carries a job condition, which can skip it"
+        matches!(job_if_of(&job), Some(Ok(cond)) if {
+            let expr = condition_expression(&cond);
+            expr != GUARD_CALL && without_queue_reuse(&job, &expr) == GUARD_CALL
+        }),
+        "the `{HARNESS_JOB}` job must use only the push reuse guard"
     );
-    assert!(
-        job_needs_of(&job).is_empty(),
-        "the `{HARNESS_JOB}` job lists `needs:`: a failed dependency skips it"
+    assert_eq!(
+        job_needs_of(&job),
+        vec![SELECTION_JOB],
+        "the `{HARNESS_JOB}` job needs only the reuse decision"
     );
     assert!(
         !job.lines().any(|l| l.trim() == "strategy:"),
