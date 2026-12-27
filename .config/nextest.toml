@@ -38,10 +38,9 @@
 #      data plane, but service-directory enumeration and dead-node sweeps see
 #      the whole namespace.
 #
-#   2. `threads-required = "num-cpus"` is applied to the wall-clock TIMING
-#      gates. Those do not need protection from a particular sibling - they need
-#      a QUIET MACHINE, because their verdict is a measured latency. Making such
-#      a test claim every runner slot is how nextest expresses "run this alone".
+#   2. `threads-required = "num-test-threads"` makes each wall-clock TIMING
+#      gate claim every slot in the active nextest run. The fence follows the
+#      effective test-thread count even if it differs from the CPU count.
 #      A mutex group would be the WRONG tool: it would let the whole rest of the
 #      suite run alongside and skew the measurement.
 #
@@ -158,7 +157,7 @@ filter = '''
 + binary(=period_park_latency_test)
 + binary(=streaming_latency_bench_test)
 '''
-threads-required = 'num-cpus'
+threads-required = 'num-test-threads'
 # First in the run, each alone, before anything long has started; see the
 # next block for why the order matters.
 priority = 100
@@ -210,6 +209,11 @@ test-group = 'trybuild'
 # ---------------------------------------------------------------------------
 
 [profile.default]
+# Cap local test concurrency so parallel worktrees do not multiply into
+# N * num-cpus test processes and spawned daemons competing for RAM and cores.
+# Timing gates reserve all four slots by default and follow any override
+# from NEXTEST_TEST_THREADS or `cargo nextest run -j <n>`.
+test-threads = 4
 slow-timeout = { period = "60s" }
 failure-output = "immediate-final"
 fail-fast = false
@@ -225,10 +229,11 @@ fail-fast = false
 # No `retries` key, deliberately. A retry turns a flake green and hides it, and
 # this repo's whole approach to flakes is to find the cause (its test table is
 # full of them, each with the measurement that identified it). The differences
-# from `default` are only about OUTPUT and patience on a shared runner: a longer
-# slow-report period, a quiet STREAMING log, and a final summary that names
-# every test.
+# from `default` are full runner concurrency (`num-cpus`), output formatting,
+# and patience on a shared runner: a longer slow-report period, a quiet
+# STREAMING log, and a final summary that names every test.
 [profile.ci]
+test-threads = "num-cpus"
 slow-timeout = { period = "120s" }
 # WHAT RIDES THE ARCHIVE BESIDE THE TEST BINARIES (CI's build-once job).
 #

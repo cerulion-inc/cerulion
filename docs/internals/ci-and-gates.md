@@ -221,7 +221,7 @@ different mechanisms ON PURPOSE:
 | Fence | Mechanism | Members | Why this mechanism |
 |---|---|---|---|
 | `default-namespace` | a test GROUP with `max-threads = 1` | binaries that create or enumerate services on the DEFAULT iceoryx2 namespace | they collide with each other, and only with each other |
-| wall-clock timing gates | `threads-required = "num-cpus"` | the latency gates | they need a QUIET MACHINE, not protection from one particular sibling; a mutex group would let the rest of the suite run alongside and skew the measurement |
+| wall-clock timing gates | `threads-required = "num-test-threads"` | the latency gates | each gate reserves every slot in the active nextest run so concurrent tests cannot skew its measurement |
 
 **Membership is GATED, not trusted.** `crates/cerulion_core/tests/serial_discipline_test.rs` reads
 the config and asserts fence membership equals a declared inventory in BOTH directions, and
