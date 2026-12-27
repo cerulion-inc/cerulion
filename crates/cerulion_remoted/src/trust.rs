@@ -96,6 +96,15 @@ pub enum TrustError {
     Persist(String),
 }
 
+/// Outcome of [`SharedTrust::set_allow_cloud_with_shutdown`].
+#[derive(Debug)]
+pub(crate) enum SetAllowCloudError {
+    /// Host shutdown was requested before the mutation was written.
+    ShuttingDown,
+    /// Trust-store authorization or persistence error.
+    Trust(TrustError),
+}
+
 /// The live, mutex-guarded trust state: the MAC'd trust store + the
 /// `device_key → account` side-map.
 struct TrustInner {
@@ -357,34 +366,84 @@ impl SharedTrust {
     /// store only after the write succeeds; on a write failure the live switch
     /// keeps its old value.
     pub fn set_allow_cloud(&self, device_key: &[u8; 32], allow: bool) -> Result<(), TrustError> {
+        match self.set_allow_cloud_with_shutdown(device_key, allow, None) {
+            Ok(()) => Ok(()),
+            Err(SetAllowCloudError::Trust(err)) => Err(err),
+            Err(SetAllowCloudError::ShuttingDown) => {
+                unreachable!("set_allow_cloud passed no shutdown flag")
+            }
+        }
+    }
+
+    /// [`Self::set_allow_cloud`] with an optional host shutdown flag re-checked
+    /// after acquiring the trust-store writer lock and before writing to disk.
+    pub(crate) fn set_allow_cloud_with_shutdown(
+        &self,
+        device_key: &[u8; 32],
+        allow: bool,
+        shutdown: Option<&std::sync::atomic::AtomicBool>,
+    ) -> Result<(), SetAllowCloudError> {
+        self.set_allow_cloud_inner(device_key, allow, shutdown, || {})
+    }
+
+    fn set_allow_cloud_inner(
+        &self,
+        device_key: &[u8; 32],
+        allow: bool,
+        shutdown: Option<&std::sync::atomic::AtomicBool>,
+        before_writer_lock: impl FnOnce(),
+    ) -> Result<(), SetAllowCloudError> {
+        if crate::act_verbs::is_shutting_down(shutdown) {
+            return Err(SetAllowCloudError::ShuttingDown);
+        }
+        before_writer_lock();
         let key = PublicKey(*device_key);
         let now_ns = self.clock.now_ns();
         let _writer = self.writer_lock();
+        if crate::act_verbs::is_shutting_down(shutdown) {
+            return Err(SetAllowCloudError::ShuttingDown);
+        }
         let guard = self.lock();
         if guard.store.is_device_revoked(&key) {
-            return Err(TrustError::Pairing(PairingError::NotOwner));
+            return Err(SetAllowCloudError::Trust(TrustError::Pairing(
+                PairingError::NotOwner,
+            )));
         }
         let account = guard
             .index
             .account_for(&key)
-            .ok_or(TrustError::Pairing(PairingError::NotOwner))?;
-        let row = guard
-            .store
-            .is_allowed(&account, &key, now_ns)
-            .ok_or(TrustError::Pairing(PairingError::NotOwner))?;
+            .ok_or(SetAllowCloudError::Trust(TrustError::Pairing(
+                PairingError::NotOwner,
+            )))?;
+        let row =
+            guard
+                .store
+                .is_allowed(&account, &key, now_ns)
+                .ok_or(SetAllowCloudError::Trust(TrustError::Pairing(
+                    PairingError::NotOwner,
+                )))?;
         if row.principal_kind == cerulion_pairing::format::PrincipalKind::Cloud {
-            return Err(TrustError::Pairing(PairingError::NotOwner));
+            return Err(SetAllowCloudError::Trust(TrustError::Pairing(
+                PairingError::NotOwner,
+            )));
         }
         let mut staged = guard.store.clone();
-        staged.set_allow_cloud(&account, allow)?;
+        staged
+            .set_allow_cloud(&account, allow)
+            .map_err(|e| SetAllowCloudError::Trust(TrustError::Pairing(e)))?;
         drop(guard);
         if !self.mac_key.is_empty() {
-            staged
-                .save(&self.mac_key)
-                .map_err(|e| TrustError::Persist(format!("trust store (allow-from-cloud): {e}")))?;
+            staged.save(&self.mac_key).map_err(|e| {
+                SetAllowCloudError::Trust(TrustError::Persist(format!(
+                    "trust store (allow-from-cloud): {e}"
+                )))
+            })?;
         }
         // The writer lock is still held, so no other mutation ran in between.
-        self.lock().store.set_allow_cloud(&account, allow)?;
+        self.lock()
+            .store
+            .set_allow_cloud(&account, allow)
+            .map_err(|e| SetAllowCloudError::Trust(TrustError::Pairing(e)))?;
         Ok(())
     }
 
@@ -1489,5 +1548,59 @@ mod tests {
             shared.snapshot_for_key(&healthy_desk).1,
             KeyAccess::Allowed(_)
         ));
+    }
+
+    #[test]
+    fn cloud_access_mutation_waiting_on_writer_lock_is_refused_after_shutdown() {
+        use std::sync::atomic::{AtomicBool, Ordering};
+
+        let dir = tempfile::tempdir().unwrap();
+        let shared = provision(dir.path());
+        let owner_desk = [0x44u8; 32];
+        shared
+            .claim(&owner_desk, OWNER, CHASSIS, PrincipalKind::Human, T_NOW)
+            .unwrap();
+        assert!(shared.allow_cloud(), "baseline default is allow_cloud=true");
+
+        let shutdown = Arc::new(AtomicBool::new(false));
+        let shutdown_bg = Arc::clone(&shutdown);
+        let shared_bg = shared.clone();
+
+        // Hold the trust-store writer lock so the mutation passes the entry
+        // shutdown check and parks waiting for writer_lock.
+        let writer_guard = shared.writer_lock();
+        let (entered_tx, entered_rx) = std::sync::mpsc::channel();
+        let handle = std::thread::spawn(move || {
+            shared_bg.set_allow_cloud_inner(&owner_desk, false, Some(&shutdown_bg), move || {
+                let _ = entered_tx.send(());
+            })
+        });
+        // Deterministic barrier: worker passed the entry check and is entering
+        // `self.writer_lock()` which we hold.
+        entered_rx
+            .recv_timeout(std::time::Duration::from_secs(5))
+            .unwrap();
+        shutdown.store(true, Ordering::Release);
+        drop(writer_guard);
+
+        let err = handle.join().unwrap().expect_err(
+            "cloud-access mutation waiting on writer_lock must be refused after shutdown",
+        );
+        assert!(
+            matches!(err, SetAllowCloudError::ShuttingDown),
+            "expected ShuttingDown, got: {err:?}"
+        );
+        assert!(
+            shared.allow_cloud(),
+            "in-memory allow_cloud must remain unchanged"
+        );
+        let reloaded = reload(
+            &dir.path().join("trust_store"),
+            &dir.path().join("device_index.json"),
+        );
+        assert!(
+            reloaded.allow_cloud(),
+            "persisted allow_cloud must remain unchanged"
+        );
     }
 }

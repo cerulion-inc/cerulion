@@ -849,7 +849,13 @@ the stop command and before the start command, so after an engage during
 `unavailable: ` followed by `ops::RESTART_STOPPED_NOT_STARTED`. The pure
 decision is `estop_policy::restart_check`. Each check takes the lease's lock
 at most once, for one read, and never holds it across a command, so an engage
-after the second check does not stop the graph that `systemd-run` starts. A
+after the second check does not stop the graph that `systemd-run` starts. Once
+daemon shutdown is requested, `EstopRestartGate` also refuses both `Stop` and
+`Start`, and the daemon refuses `clear-estop`, `acquire-lease`, `renew-lease`,
+`release-lease`, mutating `cloud-access`, `topic-publish`, and `service-call`
+while `engage-estop` still works; `OpsHost::EmbeddedTeleop` refuses
+`clear-estop`, `topic-publish`, and mutating `cloud-access` when its shutdown
+flag is set. A
 library host still refuses `restart` by name. The session reader engages the
 latch through `EstopLease::engage` for an
 authorized `RcpClass::Estop` message right after `rcp_authorize`, before the

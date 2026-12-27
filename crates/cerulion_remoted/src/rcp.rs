@@ -6446,4 +6446,80 @@ mod tests {
         }
         until_delivered(&rcpd).await;
     }
+
+    #[tokio::test(flavor = "multi_thread")]
+    async fn clear_estop_rolls_back_and_reengages_rcpd_if_shutdown_arrives_during_clear_sync() {
+        use cerud::transport::CallerIdentity;
+        use cerud::verbs::VerbHandler;
+
+        let dir = tempfile::tempdir().unwrap();
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let addr = listener.local_addr().unwrap();
+        let latch_path = dir.path().join("estop.latch");
+        let lease = EstopLease::open(
+            Arc::new(Mutex::new(ControlLease::new(1_000_000_000))),
+            latch_path.clone(),
+            crate::clock::RemotedClock::fixed(1_000_000),
+        );
+        let rcpd = Arc::new(RcpdEstop::new_with_epoch(
+            &RcpLink {
+                addr,
+                token_file: write_token(dir.path(), "token"),
+                limits: RcpLimits::default(),
+            },
+            bare_trust(),
+            tokio::runtime::Handle::current(),
+            lease.epoch(),
+        ));
+        let gate = crate::act_verbs::DaemonShutdownGate::new(lease.clone());
+
+        let caller_key = [0x66u8; 32];
+        let caller = CallerIdentity::verified(hex::encode(caller_key));
+        lease.engage_with_reason(&caller.id, "rcpd clear_sync shutdown test");
+        assert!(lease.holds());
+        assert!(latch_path.exists());
+
+        // Stand-in listener:
+        // 1. Accept clear_sync's connection, trigger host shutdown while
+        //    clear_sync is in flight, then drop the connection so clear_sync
+        //    returns promptly.
+        // 2. Accept the subsequent re-engage connection started by
+        //    rollback_for_shutdown -> rcpd.send_startup(...)!
+        let gate_for_server = gate.clone();
+        let server_task = tokio::spawn(async move {
+            let (clear_conn, _) = within("clear_sync connects", listener.accept())
+                .await
+                .unwrap();
+            gate_for_server.request();
+            drop(clear_conn);
+
+            let (reengage_conn, _) = within("rollback re-engage connects", listener.accept())
+                .await
+                .unwrap();
+            drop(reengage_conn);
+        });
+
+        let verb = crate::pairing_verbs::ClearEstopVerb::new(lease.clone())
+            .with_rcpd_estop(rcpd.clone())
+            .with_shutdown_flag(gate.flag());
+        let err = tokio::task::spawn_blocking(move || {
+            verb.execute_with_caller(&caller, &json!({ "reason": "clear during shutdown" }))
+        })
+        .await
+        .unwrap()
+        .expect_err(
+            "clear-estop must refuse and roll back when shutdown arrives during clear_sync",
+        );
+        assert!(
+            err.to_string()
+                .contains("the host is shutting down; refusing clear-estop"),
+            "unexpected error: {err}"
+        );
+        assert!(lease.holds(), "in-memory latch must be restored");
+        assert!(latch_path.exists(), "estop.latch must be restored on disk");
+        within("rollback re-engage reaches rcpd", server_task)
+            .await
+            .unwrap();
+        rcpd.shut_down().await;
+    }
 }

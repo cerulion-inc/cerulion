@@ -14,7 +14,7 @@ use cerud::transport::CallerIdentity;
 use cerud::verbs::VerbHandler;
 
 use crate::pairing_verbs::caller_device_key;
-use crate::trust::SharedTrust;
+use crate::trust::{SetAllowCloudError, SharedTrust};
 use crate::verbs;
 
 /// `cloud-access`: `{"allow": bool}` sets the switch; `{}` reads it. The reply
@@ -65,8 +65,15 @@ impl VerbHandler for CloudAccessVerb {
                     return Err(crate::act_verbs::shutdown_refusal(verbs::CLOUD_ACCESS));
                 }
                 self.shared
-                    .set_allow_cloud(&device_key, *allow)
-                    .map_err(|e| CerudError::Verb(format!("cloud-access refused: {e}")))?;
+                    .set_allow_cloud_with_shutdown(&device_key, *allow, self.shutdown.as_deref())
+                    .map_err(|e| match e {
+                        SetAllowCloudError::ShuttingDown => {
+                            crate::act_verbs::shutdown_refusal(verbs::CLOUD_ACCESS)
+                        }
+                        SetAllowCloudError::Trust(err) => {
+                            CerudError::Verb(format!("cloud-access refused: {err}"))
+                        }
+                    })?;
             }
             Some(_) => {
                 return Err(CerudError::Verb(

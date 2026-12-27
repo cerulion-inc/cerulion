@@ -860,17 +860,30 @@ impl ClearEstopVerb {
         self
     }
 
-    fn rollback_for_shutdown(&self, outcome: &crate::estop_lease::ClearOutcome) -> CerudError {
-        if outcome.was_engaged {
-            let actor = outcome
+    fn abort_staged_clear(&self, staged: &crate::estop_lease::StagedClear) -> CerudError {
+        if staged.outcome.was_engaged {
+            let actor = staged
+                .outcome
                 .previous_by
                 .as_deref()
                 .unwrap_or("persisted-latch:shutdown-rollback");
             let (_, engage_gen) = self.lease.engage_in_memory(actor);
-            self.lease
-                .persist_engaged(actor, "clear-estop aborted by host shutdown", engage_gen);
+            // Notify the embedded safety-gate hook and rcpd before disk I/O so
+            // the restored stop is delivered immediately while preserving
+            // latch_io -> lease lock ordering.
             if let Some(notifier) = &self.estop_notifier {
                 notifier.sync();
+            }
+            if let Some(rcpd) = &self.rcpd {
+                rcpd.send_startup(actor, engage_gen);
+            }
+            if let Err(err) = self.lease.restore_staged_latch(staged, engage_gen) {
+                return CerudError::Verb(
+                    cerulion_msgio::text::VerbError::Internal(format!(
+                        "the host is shutting down; refusing clear-estop, and failed to persist restored e-stop latch: {err}"
+                    ))
+                    .to_classed(),
+                );
             }
         }
         crate::act_verbs::shutdown_refusal(verbs::CLEAR_ESTOP)
@@ -929,36 +942,68 @@ impl VerbHandler for ClearEstopVerb {
                 .to_classed(),
             ));
         }
-        let outcome = self
-            .lease
-            .clear_with_shutdown(self.shutdown.as_deref())
-            .map_err(|err| match err {
-                RemotedError::EstopClearOvertaken | RemotedError::EstopClearShuttingDown => {
-                    CerudError::Verb(
-                        cerulion_msgio::text::VerbError::Unavailable(err.to_string()).to_classed(),
-                    )
-                }
-                _ => CerudError::Verb(
-                    cerulion_msgio::text::VerbError::Internal(err.to_string()).to_classed(),
-                ),
-            })?;
-        #[cfg(test)]
-        if let Some(hook) = &self.on_before_sync {
-            hook();
-        }
-        if crate::act_verbs::is_shutting_down(self.shutdown.as_deref()) {
-            return Err(self.rollback_for_shutdown(&outcome));
-        }
-        if let Some(notifier) = &self.estop_notifier {
-            notifier.sync();
-        }
-        let rcpd_status = if let Some(rcpd) = &self.rcpd {
-            if crate::act_verbs::is_shutting_down(self.shutdown.as_deref()) {
-                return Err(self.rollback_for_shutdown(&outcome));
+        let map_clear_err = |err: RemotedError| match err {
+            RemotedError::EstopClearOvertaken | RemotedError::EstopClearShuttingDown => {
+                CerudError::Verb(
+                    cerulion_msgio::text::VerbError::Unavailable(err.to_string()).to_classed(),
+                )
             }
-            Some(rcpd.clear_sync(&clearer, reason, outcome.seen_seq, &self.lease))
+            _ => CerudError::Verb(
+                cerulion_msgio::text::VerbError::Internal(err.to_string()).to_classed(),
+            ),
+        };
+        let (outcome, rcpd_status) = if self.estop_notifier.is_none() && self.rcpd.is_none() {
+            // No downstream syncs: single commit point under latch_io + lease.
+            let outcome = self
+                .lease
+                .clear_with_shutdown(self.shutdown.as_deref())
+                .map_err(map_clear_err)?;
+            (outcome, None)
         } else {
-            None
+            // Stage `estop.latch` -> `estop.latch.clearing` (fail-closed on
+            // startup) while downstream syncs run, then unlink at one commit
+            // point under `latch_io` or restore the exact original latch bytes.
+            let staged = self
+                .lease
+                .begin_staged_clear(self.shutdown.as_deref())
+                .map_err(map_clear_err)?;
+            #[cfg(test)]
+            if let Some(hook) = &self.on_before_sync {
+                hook();
+            }
+            if crate::act_verbs::is_shutting_down(self.shutdown.as_deref()) {
+                return Err(self.abort_staged_clear(&staged));
+            }
+            if let Some(notifier) = &self.estop_notifier {
+                notifier.sync();
+                if crate::act_verbs::is_shutting_down(self.shutdown.as_deref()) {
+                    return Err(self.abort_staged_clear(&staged));
+                }
+            }
+            let rcpd_status = if let Some(rcpd) = &self.rcpd {
+                if crate::act_verbs::is_shutting_down(self.shutdown.as_deref()) {
+                    return Err(self.abort_staged_clear(&staged));
+                }
+                let status =
+                    rcpd.clear_sync(&clearer, reason, staged.outcome.seen_seq, &self.lease);
+                if crate::act_verbs::is_shutting_down(self.shutdown.as_deref()) {
+                    return Err(self.abort_staged_clear(&staged));
+                }
+                Some(status)
+            } else {
+                None
+            };
+            match self
+                .lease
+                .commit_staged_clear(&staged, self.shutdown.as_deref())
+            {
+                Ok(()) => {}
+                Err(RemotedError::EstopClearShuttingDown) => {
+                    return Err(self.abort_staged_clear(&staged));
+                }
+                Err(err) => return Err(map_clear_err(err)),
+            }
+            (staged.outcome, rcpd_status)
         };
         tracing::warn!(
             by = %caller.id,
@@ -1095,11 +1140,13 @@ mod tests {
         assert!(!latch_path.exists());
         assert_eq!(*observed.lock().unwrap(), vec![true, false]);
 
-        // Re-engage, then trigger shutdown in the window after latch clear and
-        // before notifier sync: latch must roll back in memory and on disk, and
-        // the notifier must stay engaged (true).
+        // Re-engage, then trigger shutdown in the window after staging and
+        // before notifier sync: latch must roll back in memory and on disk with
+        // the exact original latch bytes preserved, and the notifier must stay
+        // engaged (true).
         observed.lock().unwrap().clear();
         lease.engage_with_reason(&caller.id, "pre-sync shutdown test");
+        let original_bytes = std::fs::read(&latch_path).unwrap();
         notifier.sync();
         assert!(lease.holds());
         assert!(latch_path.exists());
@@ -1123,14 +1170,127 @@ mod tests {
             lease.holds(),
             "in-memory e-stop must be restored when shutdown aborts clear before sync"
         );
-        assert!(
-            latch_path.exists(),
-            "estop.latch must be restored on disk when shutdown aborts clear before sync"
+        assert_eq!(
+            std::fs::read(&latch_path).unwrap(),
+            original_bytes,
+            "estop.latch must preserve exact original bytes (actor, reason, timestamp) on rollback"
         );
         assert_eq!(
             *observed.lock().unwrap(),
             vec![true, true],
             "estop hook must never observe false when clear rolls back on shutdown"
+        );
+    }
+
+    #[test]
+    fn clear_estop_rolls_back_when_shutdown_arrives_during_notifier_sync() {
+        let dir = tempfile::tempdir().unwrap();
+        let latch_path = dir.path().join("estop.latch");
+        let lease = EstopLease::open(
+            Arc::new(Mutex::new(ControlLease::with_default_window())),
+            latch_path.clone(),
+            RemotedClock::fixed(1_000_000_000),
+        );
+        let caller = CallerIdentity::verified(hex::encode([0x34u8; 32]));
+        let gate = crate::act_verbs::DaemonShutdownGate::new(lease.clone());
+
+        let observed = Arc::new(Mutex::new(Vec::<bool>::new()));
+        let seen = Arc::clone(&observed);
+        let gate_for_hook = gate.clone();
+        let notifier = Arc::new(crate::host::EmbeddedEstopNotifier::new(
+            lease.clone(),
+            Arc::new(move |engaged| {
+                seen.lock().unwrap().push(engaged);
+                // Simulate shutdown arriving while notifier.sync() is executing
+                // the false transition.
+                if !engaged {
+                    gate_for_hook.request();
+                }
+            }),
+        ));
+
+        lease.engage_with_reason(&caller.id, "notifier sync window test");
+        notifier.sync();
+        assert!(lease.holds());
+        assert!(latch_path.exists());
+
+        let verb = ClearEstopVerb::new(lease.clone())
+            .with_estop_notifier(Arc::clone(&notifier))
+            .with_shutdown_flag(gate.flag());
+        let err = verb
+            .execute_with_caller(&caller, &serde_json::json!({}))
+            .unwrap_err();
+        assert!(
+            err.to_string()
+                .contains("the host is shutting down; refusing clear-estop"),
+            "unexpected error: {err}"
+        );
+        assert!(lease.holds(), "in-memory e-stop must be rolled back");
+        assert!(latch_path.exists(), "estop.latch must be restored on disk");
+        let transitions = observed.lock().unwrap().clone();
+        assert_eq!(
+            transitions,
+            vec![true, false, true],
+            "hook must end in engaged (true) state after shutdown rollback"
+        );
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn clear_estop_rollback_surfaces_persist_failure_while_notifying_hook() {
+        use std::os::unix::fs::PermissionsExt;
+
+        let dir = tempfile::tempdir().unwrap();
+        let latch_dir = dir.path().join("latch_state");
+        std::fs::create_dir(&latch_dir).unwrap();
+        let latch_path = latch_dir.join("estop.latch");
+        let lease = EstopLease::open(
+            Arc::new(Mutex::new(ControlLease::with_default_window())),
+            latch_path.clone(),
+            RemotedClock::fixed(1_000_000_000),
+        );
+        let caller = CallerIdentity::verified(hex::encode([0x35u8; 32]));
+        let gate = crate::act_verbs::DaemonShutdownGate::new(lease.clone());
+
+        let observed = Arc::new(Mutex::new(Vec::<bool>::new()));
+        let seen = Arc::clone(&observed);
+        let notifier = Arc::new(crate::host::EmbeddedEstopNotifier::new(
+            lease.clone(),
+            Arc::new(move |engaged| seen.lock().unwrap().push(engaged)),
+        ));
+
+        lease.engage_with_reason(&caller.id, "rollback persist failure test");
+        notifier.sync();
+        observed.lock().unwrap().clear();
+
+        let gate_for_hook = gate.clone();
+        let latch_dir_for_hook = latch_dir.clone();
+        let verb = ClearEstopVerb::new(lease.clone())
+            .with_estop_notifier(Arc::clone(&notifier))
+            .with_shutdown_flag(gate.flag())
+            .with_on_before_sync_for_test(move || {
+                std::fs::set_permissions(
+                    &latch_dir_for_hook,
+                    std::fs::Permissions::from_mode(0o500),
+                )
+                .unwrap();
+                gate_for_hook.request();
+            });
+        let err = verb
+            .execute_with_caller(&caller, &serde_json::json!({}))
+            .unwrap_err();
+        std::fs::set_permissions(&latch_dir, std::fs::Permissions::from_mode(0o700)).unwrap();
+
+        let msg = err.to_string();
+        assert!(
+            msg.contains("internal:") && msg.contains("failed to persist restored e-stop latch"),
+            "persist failure during rollback must surface loudly: {msg}"
+        );
+        assert!(lease.holds(), "in-memory latch must remain engaged");
+        assert_eq!(
+            *observed.lock().unwrap(),
+            vec![true],
+            "embedded hook must still receive restored stop even when disk persist fails"
         );
     }
 }

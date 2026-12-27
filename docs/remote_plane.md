@@ -96,7 +96,10 @@ against the robot's monotonic clock (immune to NTP wall-clock steps): mutating
 desk are refused with `lease_held`, while read-only observation, read-only RCP
 manifest tools, and `engage-estop` remain available. An owner may preempt an
 active operator lease (`preempt: true`), bumping `fencing_token` so stale
-commands are refused with `stale_fencing_token`. The `teleop` verb is
+commands are refused with `stale_fencing_token`. Once host shutdown is
+requested, the daemon refuses `restart`, `clear-estop`, `acquire-lease`,
+`renew-lease`, `release-lease`, mutating `cloud-access`, `topic-publish`, and
+`service-call`, while `engage-estop` remains available. The `teleop` verb is
 classified (it needs `CAP_TELEOP` and at least the operator role) but has no
 handler.
 

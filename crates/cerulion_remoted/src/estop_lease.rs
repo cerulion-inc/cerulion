@@ -1066,7 +1066,7 @@ impl EstopLease {
             actor: sanitize_actor(&effective_actor),
         };
         match serialize_latch_record(&record)
-            .and_then(|bytes| private_file::write_private_atomic(path, &bytes))
+            .and_then(|bytes| restore_latch_with_fallback(path, &bytes))
         {
             Ok(()) => {
                 // Clean up any leftover `.clearing` marker once the active
@@ -1287,7 +1287,7 @@ impl EstopLease {
         &self,
         shutdown: Option<&AtomicBool>,
     ) -> Result<ClearOutcome, RemotedError> {
-        self.clear_with_hooks_and_shutdown(|_| {}, private_file::sync_parent_dir, shutdown)
+        self.clear_with_hooks_and_shutdown(|| {}, |_| {}, private_file::sync_parent_dir, shutdown)
     }
 
     #[cfg(test)]
@@ -1296,11 +1296,12 @@ impl EstopLease {
         before_unlink: impl FnOnce(&Path),
         sync_dir: impl FnOnce(&Path) -> io::Result<()>,
     ) -> Result<ClearOutcome, RemotedError> {
-        self.clear_with_hooks_and_shutdown(before_unlink, sync_dir, None)
+        self.clear_with_hooks_and_shutdown(|| {}, before_unlink, sync_dir, None)
     }
 
     fn clear_with_hooks_and_shutdown(
         &self,
+        before_latch_io: impl FnOnce(),
         before_unlink: impl FnOnce(&Path),
         sync_dir: impl FnOnce(&Path) -> io::Result<()>,
         shutdown: Option<&AtomicBool>,
@@ -1308,6 +1309,7 @@ impl EstopLease {
         if crate::act_verbs::is_shutting_down(shutdown) {
             return Err(RemotedError::EstopClearShuttingDown);
         }
+        before_latch_io();
         let seen_seq = self.engage_seq.load(Ordering::SeqCst);
         let _io = self
             .latch_io
@@ -1429,12 +1431,13 @@ impl EstopLease {
             // Host shutdown arrived during unlink/sync: restore `estop.latch`
             // while still holding `latch_io` so memory and disk stay engaged.
             if let (Some(path), Some(bytes)) = (&self.latch_file, &recovery_bytes) {
-                if let Err(restore_err) = private_file::write_private_atomic(path, bytes) {
+                if let Err(restore_err) = restore_latch_with_fallback(path, bytes) {
                     tracing::error!(
                         path = %path.display(),
                         error = %restore_err,
                         "cerulion_remoted: failed to restore e-stop latch after shutdown during clear"
                     );
+                    return Err(RemotedError::EstopLatchIo(restore_err));
                 }
             }
             return Err(RemotedError::EstopClearShuttingDown);
@@ -1468,6 +1471,211 @@ impl EstopLease {
         })
     }
 
+    /// Stage a `clear-estop` transaction while keeping `estop.latch.clearing`
+    /// on disk (fail-closed on startup) until downstream notifier/rcpd syncs
+    /// finish and [`Self::commit_staged_clear`] unlinks the marker at one
+    /// commit point.
+    pub(crate) fn begin_staged_clear(
+        &self,
+        shutdown: Option<&AtomicBool>,
+    ) -> Result<StagedClear, RemotedError> {
+        if crate::act_verbs::is_shutting_down(shutdown) {
+            return Err(RemotedError::EstopClearShuttingDown);
+        }
+        let seen_seq = self.engage_seq.load(Ordering::SeqCst);
+        let _io = self
+            .latch_io
+            .lock()
+            .map_err(|_| RemotedError::EstopLatchPoisoned)?;
+        if crate::act_verbs::is_shutting_down(shutdown) {
+            return Err(RemotedError::EstopClearShuttingDown);
+        }
+        if self.engage_pending() || self.engage_seq.load(Ordering::SeqCst) != seen_seq {
+            return Err(RemotedError::EstopClearOvertaken);
+        }
+        if self.lease.is_poisoned() {
+            return Err(RemotedError::EstopLatchPoisoned);
+        }
+
+        let mut recovery_bytes: Option<Vec<u8>> = None;
+        if let Some(path) = &self.latch_file {
+            let clearing = clearing_marker_path(path);
+            let current_actor = self
+                .latched_actor()
+                .unwrap_or_else(|| CORRUPT_LATCH_ACTOR.to_string());
+            let record = EstopLatchRecord {
+                schema_version: ESTOP_LATCH_SCHEMA_VERSION,
+                engaged_at_unix_ms: self.clock.now_ns() / 1_000_000,
+                reason: DEFAULT_ENGAGE_REASON.to_string(),
+                actor: sanitize_actor(&current_actor),
+            };
+            let fallback = serialize_latch_record(&record).map_err(RemotedError::EstopLatchIo)?;
+            match std::fs::symlink_metadata(path) {
+                Ok(meta) if meta.is_dir() => {
+                    return Err(RemotedError::EstopLatchIo(io::Error::other(
+                        "e-stop latch path is a directory",
+                    )));
+                }
+                Ok(_) => {
+                    let preserved =
+                        read_bounded_regular_file(path, MAX_ESTOP_LATCH_BYTES).unwrap_or(fallback);
+                    std::fs::rename(path, &clearing).map_err(RemotedError::EstopLatchIo)?;
+                    recovery_bytes = Some(preserved);
+                }
+                Err(err) if err.kind() == io::ErrorKind::NotFound => {
+                    if std::fs::symlink_metadata(&clearing).is_ok() {
+                        let preserved = read_bounded_regular_file(&clearing, MAX_ESTOP_LATCH_BYTES)
+                            .unwrap_or(fallback);
+                        recovery_bytes = Some(preserved);
+                    }
+                }
+                Err(err) => return Err(RemotedError::EstopLatchIo(err)),
+            }
+        }
+
+        let mut lease = match self.lease.lock() {
+            Ok(guard) => guard,
+            Err(_) => {
+                if let Some(path) = &self.latch_file {
+                    let clearing = clearing_marker_path(path);
+                    if std::fs::symlink_metadata(&clearing).is_ok() {
+                        let _ = std::fs::rename(&clearing, path);
+                    }
+                }
+                return Err(RemotedError::EstopLatchPoisoned);
+            }
+        };
+        if crate::act_verbs::is_shutting_down(shutdown) {
+            drop(lease);
+            if let Some(path) = &self.latch_file {
+                let clearing = clearing_marker_path(path);
+                if std::fs::symlink_metadata(&clearing).is_ok() {
+                    let _ = std::fs::rename(&clearing, path);
+                }
+            }
+            return Err(RemotedError::EstopClearShuttingDown);
+        }
+        if self.engage_pending() || self.engage_seq.load(Ordering::SeqCst) != seen_seq {
+            drop(lease);
+            if let Some(path) = &self.latch_file {
+                let clearing = clearing_marker_path(path);
+                if std::fs::symlink_metadata(&clearing).is_ok() {
+                    let _ = std::fs::rename(&clearing, path);
+                }
+            }
+            return Err(RemotedError::EstopClearOvertaken);
+        }
+        let (was_engaged, previous_by) = match lease.estop() {
+            EstopState::Clear => (false, None),
+            EstopState::Engaged { by } => (true, Some(by.clone())),
+        };
+        self.cleared_through_seq
+            .fetch_max(seen_seq, Ordering::SeqCst);
+        lease.clear_estop();
+        Ok(StagedClear {
+            outcome: ClearOutcome {
+                was_engaged,
+                previous_by,
+                seen_seq,
+            },
+            recovery_bytes,
+        })
+    }
+
+    /// Commit a staged clear at one point under `latch_io`: re-verify that
+    /// neither host shutdown nor a concurrent engage arrived, then unlink
+    /// `estop.latch.clearing` and fsync the parent directory.
+    pub(crate) fn commit_staged_clear(
+        &self,
+        staged: &StagedClear,
+        shutdown: Option<&AtomicBool>,
+    ) -> Result<(), RemotedError> {
+        let _io = self
+            .latch_io
+            .lock()
+            .map_err(|_| RemotedError::EstopLatchPoisoned)?;
+        if crate::act_verbs::is_shutting_down(shutdown) {
+            return Err(RemotedError::EstopClearShuttingDown);
+        }
+        if self.engage_pending()
+            || self.engage_seq.load(Ordering::SeqCst) != staged.outcome.seen_seq
+        {
+            return Err(RemotedError::EstopClearOvertaken);
+        }
+        if let Some(path) = &self.latch_file {
+            let clearing = clearing_marker_path(path);
+            match std::fs::remove_file(&clearing) {
+                Ok(()) => {}
+                Err(err) if err.kind() == io::ErrorKind::NotFound => {}
+                Err(err) => {
+                    let _ = std::fs::rename(&clearing, path);
+                    return Err(RemotedError::EstopLatchIo(err));
+                }
+            }
+            if let Some(parent) = path.parent().filter(|dir| !dir.as_os_str().is_empty()) {
+                if parent.exists() {
+                    if let Err(err) = private_file::sync_parent_dir(parent) {
+                        if let Some(bytes) = &staged.recovery_bytes {
+                            if let Err(restore_err) = restore_latch_with_fallback(path, bytes) {
+                                tracing::error!(
+                                    path = %path.display(),
+                                    error = %restore_err,
+                                    "cerulion_remoted: failed to restore e-stop latch after directory sync error"
+                                );
+                            }
+                        }
+                        return Err(RemotedError::EstopLatchIo(err));
+                    }
+                }
+            }
+        }
+        Ok(())
+    }
+
+    /// Restore `estop.latch` from a staged clear after shutdown abort,
+    /// preserving the exact original latch bytes (actor, reason, timestamp).
+    /// On I/O failure, leaves `estop.latch.clearing` on disk as a fail-closed
+    /// marker (or writes a best-effort fallback) and returns the error.
+    pub(crate) fn restore_staged_latch(
+        &self,
+        staged: &StagedClear,
+        engage_gen: u64,
+    ) -> io::Result<()> {
+        let Some(path) = &self.latch_file else {
+            return Ok(());
+        };
+        let _io = self.latch_io.lock().unwrap_or_else(PoisonError::into_inner);
+        if self.is_generation_cleared(engage_gen) {
+            return Ok(());
+        }
+        let clearing = clearing_marker_path(path);
+        if std::fs::symlink_metadata(&clearing).is_ok() {
+            match std::fs::rename(&clearing, path) {
+                Ok(()) => {
+                    if let Some(parent) = path.parent().filter(|dir| !dir.as_os_str().is_empty()) {
+                        if parent.exists() {
+                            private_file::sync_parent_dir(parent)?;
+                        }
+                    }
+                    return Ok(());
+                }
+                Err(rename_err) => {
+                    tracing::error!(
+                        path = %path.display(),
+                        clearing = %clearing.display(),
+                        error = %rename_err,
+                        "cerulion_remoted: failed to rename clearing marker back to e-stop latch; marker remains fail-closed on disk"
+                    );
+                    return Err(rename_err);
+                }
+            }
+        }
+        if let Some(bytes) = &staged.recovery_bytes {
+            return restore_latch_with_fallback(path, bytes);
+        }
+        Ok(())
+    }
+
     /// True from when an engage counts itself in until it counts itself out,
     /// after it has engaged the latch and released the lease's lock.
     pub fn engage_pending(&self) -> bool {
@@ -1493,9 +1701,29 @@ impl EstopLease {
     }
 }
 
+/// An in-flight `clear-estop` whose `estop.latch` has been moved to the
+/// fail-closed `.clearing` marker while downstream syncs execute.
+pub(crate) struct StagedClear {
+    pub(crate) outcome: ClearOutcome,
+    recovery_bytes: Option<Vec<u8>>,
+}
+
 impl From<Arc<Mutex<ControlLease>>> for EstopLease {
     fn from(lease: Arc<Mutex<ControlLease>>) -> Self {
         EstopLease::new(lease)
+    }
+}
+
+fn restore_latch_with_fallback(path: &Path, bytes: &[u8]) -> io::Result<()> {
+    match private_file::write_private_atomic(path, bytes) {
+        Ok(()) => Ok(()),
+        Err(err) => {
+            // Best-effort fail-closed durable marker: startup (`load_latch_file`)
+            // treats either `estop.latch` or `estop.latch.clearing` as engaged.
+            let clearing = clearing_marker_path(path);
+            let _ = private_file::write_private_atomic_no_dir_sync(&clearing, bytes);
+            Err(err)
+        }
     }
 }
 
@@ -1673,6 +1901,7 @@ mod tests {
         let gate_hook = gate.clone();
         let err = lease
             .clear_with_hooks_and_shutdown(
+                || {},
                 move |_| gate_hook.request(),
                 private_file::sync_parent_dir,
                 Some(&gate.flag()),
@@ -1697,6 +1926,7 @@ mod tests {
         let gate2_hook = gate2.clone();
         let err2 = lease2
             .clear_with_hooks_and_shutdown(
+                || {},
                 |_| {},
                 move |parent| {
                     gate2_hook.request();
@@ -1712,8 +1942,8 @@ mod tests {
         assert!(lease2.holds());
         assert_eq!(std::fs::read(&path2).unwrap(), original2);
 
-        // 3. Admitted before shutdown, parked waiting on latch_io -> aborts immediately
-        //    when latch_io releases after shutdown is requested.
+        // 3. Admitted before shutdown (past entry check), parked waiting on latch_io
+        //    -> aborts immediately when latch_io releases after shutdown is requested.
         let dir3 = tempfile::tempdir().unwrap();
         let path3 = dir3.path().join("estop.latch");
         let lease3 = persisted_lease(path3.clone(), 1_700_000_000_000_000_000);
@@ -1725,12 +1955,18 @@ mod tests {
         let lease3_bg = lease3.clone();
         let flag3_bg = Arc::clone(&flag3);
         let handle = std::thread::spawn(move || {
-            let _ = entered_tx.send(());
-            lease3_bg.clear_with_shutdown(Some(&flag3_bg))
+            lease3_bg.clear_with_hooks_and_shutdown(
+                move || {
+                    let _ = entered_tx.send(());
+                },
+                |_| {},
+                private_file::sync_parent_dir,
+                Some(&flag3_bg),
+            )
         });
+        // Deterministic barrier: worker has passed the entry shutdown check and
+        // is entering `self.latch_io.lock()` which we hold.
         entered_rx.recv_timeout(Duration::from_secs(5)).unwrap();
-        // Wait deterministically until the worker has entered clear_with_shutdown
-        // and is blocked on latch_io (or past the initial flag check).
         gate3.request();
         drop(held_io);
         let err3 = handle.join().unwrap().unwrap_err();
@@ -2287,6 +2523,55 @@ mod tests {
         assert!(
             l.lock().unwrap().holder().is_none(),
             "expired holder must be lazily evicted"
+        );
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn clear_with_shutdown_surfaces_restore_failure_and_keeps_in_memory_engaged() {
+        use std::os::unix::fs::PermissionsExt;
+
+        let dir = tempfile::tempdir().unwrap();
+        let latch_dir = dir.path().join("latch_state");
+        std::fs::create_dir(&latch_dir).unwrap();
+        let latch_path = latch_dir.join("estop.latch");
+        let lease = persisted_lease(latch_path.clone(), 1_000_000);
+        lease.engage_with_reason("desk-a", "restore failure test");
+        assert!(lease.holds());
+        assert!(latch_path.exists());
+
+        let shutdown = Arc::new(AtomicBool::new(false));
+        let shutdown_for_hook = Arc::clone(&shutdown);
+        let latch_dir_for_hook = latch_dir.clone();
+        let err = lease
+            .clear_with_hooks_and_shutdown(
+                || {},
+                |_| {},
+                move |_| {
+                    // Unlink already happened; now shutdown fires AND the latch
+                    // directory becomes read-only so restore fails.
+                    shutdown_for_hook.store(true, Ordering::Release);
+                    std::fs::set_permissions(
+                        &latch_dir_for_hook,
+                        std::fs::Permissions::from_mode(0o500),
+                    )
+                    .unwrap();
+                    Ok(())
+                },
+                Some(&shutdown),
+            )
+            .unwrap_err();
+
+        // Restore directory permissions so tempdir cleanup succeeds.
+        std::fs::set_permissions(&latch_dir, std::fs::Permissions::from_mode(0o700)).unwrap();
+
+        assert!(
+            matches!(err, RemotedError::EstopLatchIo(_)),
+            "restore I/O failure must surface as EstopLatchIo rather than EstopClearShuttingDown: {err:?}"
+        );
+        assert!(
+            lease.holds(),
+            "in-memory e-stop must remain engaged when restore fails"
         );
     }
 }
