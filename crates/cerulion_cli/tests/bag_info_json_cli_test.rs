@@ -1,0 +1,576 @@
+// SPDX-License-Identifier: AGPL-3.0-only
+//! End-to-end CLI tests for `cerulion bag info <BAG> --json`.
+//!
+//! Runs the real `cerulion` binary against the checked-in recorded bag
+//! `examples/obstacle_avoidance/samples/obstacle_avoidance.mcap` and bags
+//! derived directly from that real recording (copying its real channels,
+//! wire frames, graph, and trace records, modifying only the specific
+//! attachment, slice, or file bytes under test). Verifies:
+//! - JSON schema shape, version, field values, and allowed enums
+//! - Real multi-worker recording replayability and determinism
+//! - Flashback capture triggers, timestamps, evidence, and replayability
+//! - Short runs without checkpoints still allow `rerun_from_start`
+//! - Mid-run captures without checkpoints never claim `resume_saved_window`
+//! - Sliced captures with stale checkpoint steps are rejected
+//! - Unfinalized bags and missing files fail/report cleanly
+//! - Leading-dash and non-UTF-8 bag paths are handled safely in `next_step.command`
+//! - Human-readable `cerulion bag info <BAG>` output is unchanged without `--json`
+
+#![cfg(unix)]
+
+use std::ffi::OsString;
+use std::os::unix::ffi::OsStringExt;
+use std::path::{Path, PathBuf};
+use std::process::{Command, Output};
+
+use cerulion_bag::{BagReader, BagWriter, BagWriterConfig, TopicSchema};
+
+fn bin() -> &'static str {
+    env!("CARGO_BIN_EXE_cerulion")
+}
+
+fn real_sample_bag() -> PathBuf {
+    Path::new(env!("CARGO_MANIFEST_DIR"))
+        .join("../../examples/obstacle_avoidance/samples/obstacle_avoidance.mcap")
+}
+
+fn run_cli(args: &[&str]) -> Output {
+    Command::new(bin())
+        .args(args)
+        .env("CERULION_NETWORK", "off")
+        .output()
+        .expect("spawn cerulion binary")
+}
+
+fn parse_json(out: &Output) -> serde_json::Value {
+    assert!(
+        out.status.success(),
+        "expected exit 0, got {:?}\nstdout:\n{}\nstderr:\n{}",
+        out.status.code(),
+        String::from_utf8_lossy(&out.stdout),
+        String::from_utf8_lossy(&out.stderr)
+    );
+    serde_json::from_slice(&out.stdout).unwrap_or_else(|e| {
+        panic!(
+            "stdout is not valid JSON ({e}):\n{}",
+            String::from_utf8_lossy(&out.stdout)
+        )
+    })
+}
+
+/// Derive a test bag from a real recorded bag by re-writing its real channels
+/// and recorded user frames, optionally filtering/rewriting scheduler trace
+/// records and attachments. Used for scenarios that require modifying a real
+/// recording (for example, stripping attachments, slicing trace steps, or
+/// injecting a Flashback capture manifest or legacy `fuse:` graph key).
+fn derive_from_real_bag(
+    source: &Path,
+    dest: &Path,
+    include_trace_from_step: Option<u64>,
+    keep_attachment: impl Fn(&str) -> bool,
+    extra_attachments: &[(&str, &str, &[u8])],
+) {
+    let reader = BagReader::open(source).expect("open real source bag");
+    let channels = reader.channels().expect("read source channels");
+    let topics: Vec<TopicSchema> = channels
+        .iter()
+        .filter(|c| !c.topic.starts_with("__cerulion/"))
+        .map(|c| {
+            let desc = c
+                .descriptor
+                .as_ref()
+                .expect("source channel has Cerulion schema descriptor");
+            TopicSchema {
+                topic: c.topic.clone(),
+                schema_name: c.schema_name.clone(),
+                schema_hash: desc.schema_hash,
+                wire_fixed_size: desc.wire_fixed_size,
+            }
+        })
+        .collect();
+
+    let mut writer =
+        BagWriter::create(dest, BagWriterConfig::default(), &topics).expect("create derived bag");
+
+    let mut walk = reader
+        .user_frames_as_recorded()
+        .expect("walk source user frames");
+    let mut seq = 0u32;
+    while let Some((channel_id, span)) = walk.next_user_frame().expect("next source frame") {
+        let topic = walk.topic(channel_id);
+        let bytes = reader.frame(&span);
+        let ts = cerulion_core::wire::WireHeader::read_from_buf(bytes)
+            .map(|h| h.timestamp_ns)
+            .unwrap_or(0);
+        seq = seq.wrapping_add(1);
+        writer
+            .write_message(topic, seq, ts, ts, &[bytes])
+            .expect("write derived user frame");
+    }
+
+    if let Some(min_step) = include_trace_from_step {
+        let mut trace_seq = 0u32;
+        for item in reader.trace_records().expect("walk source trace") {
+            let rec = item.expect("decode source trace record");
+            if rec.step < min_step {
+                continue;
+            }
+            writer
+                .write_scheduler_trace(trace_seq, rec.fire_time_ns, rec.fire_time_ns, &rec)
+                .expect("write derived trace record");
+            trace_seq = trace_seq.wrapping_add(1);
+        }
+    }
+
+    for att in reader.attachments().expect("read source attachments") {
+        if keep_attachment(&att.name) {
+            writer
+                .write_attachment(&att.name, &att.media_type, 0, 0, &att.data)
+                .expect("copy source attachment");
+        }
+    }
+    for &(name, media_type, bytes) in extra_attachments {
+        writer
+            .write_attachment(name, media_type, 0, 0, bytes)
+            .expect("write extra attachment");
+    }
+
+    writer.finalize().expect("finalize derived bag");
+}
+
+#[test]
+fn real_recorded_bag_reports_schema_replayability_and_determinism() {
+    let bag = real_sample_bag();
+    let bag_str = bag.to_str().unwrap();
+
+    let out = run_cli(&["bag", "info", bag_str, "--json"]);
+    let json = parse_json(&out);
+
+    assert_eq!(json["report_version"], 1);
+    assert_eq!(json["kind"], "recording");
+    assert_eq!(json["finalized"], true);
+    assert_eq!(json["completeness"]["status"], "finalized");
+    assert_eq!(json["summary"]["total_frames"], 480);
+    assert_eq!(json["summary"]["topic_count"], 2);
+    assert_eq!(json["summary"]["span_ns"], 4_779_980_375u64);
+    assert_eq!(json["trigger"]["status"], "not_applicable");
+
+    assert_eq!(
+        json["replayability"]["play_recorded_messages"]["status"],
+        "supported"
+    );
+    assert_eq!(
+        json["replayability"]["rerun_from_start"]["status"],
+        "supported"
+    );
+    assert_eq!(
+        json["replayability"]["resume_saved_window"]["status"],
+        "unsupported"
+    );
+    assert!(json["limiting_reason"].is_null());
+    assert_eq!(json["next_step"]["action"], "resim_verify");
+    assert!(json["next_step"]["command"]
+        .as_str()
+        .unwrap()
+        .contains("--resim all --verify"));
+    assert!(!json["evidence"].as_array().unwrap().is_empty());
+    assert!(!json["unknowns"].as_array().unwrap().is_empty());
+
+    // Determinism: a second run produces byte-for-byte identical JSON.
+    let out2 = run_cli(&["bag", "info", bag_str, "--json"]);
+    assert_eq!(out.stdout, out2.stdout);
+
+    // Human-readable output without --json matches bag_cmd::bag_info byte-for-byte.
+    let human_cli = run_cli(&["bag", "info", bag_str]);
+    assert!(human_cli.status.success());
+    let human_engine = cerulion_cli_engine::bag_cmd::bag_info(&bag, None).expect("engine bag_info");
+    assert_eq!(
+        String::from_utf8(human_cli.stdout).unwrap(),
+        human_engine,
+        "human-readable output must stay byte-for-byte identical"
+    );
+}
+
+#[test]
+fn derived_flashback_captures_report_trigger_resume_and_sliced_mismatch() {
+    let source = real_sample_bag();
+    let reader = BagReader::open(&source).expect("open source");
+    // Find the real earliest rank's last step-boundary timestamp so the derived
+    // Flashback manifest's `resim_covered_through_ns` stays within the retained
+    // trace endpoint for every worker rank.
+    let mut per_rank_last_ns = std::collections::BTreeMap::<u32, u64>::new();
+    for rec in reader
+        .trace_records()
+        .expect("trace")
+        .filter_map(Result::ok)
+    {
+        if rec.record_type == cerulion_core::trace_ring::RECORD_TYPE_STEP_BOUNDARY
+            && !rec.is_departure_boundary()
+        {
+            per_rank_last_ns.insert(rec.rank(), rec.fire_time_ns);
+        }
+    }
+    let last_target_ns = *per_rank_last_ns
+        .values()
+        .min()
+        .expect("source has step boundaries");
+
+    let tmp = tempfile::tempdir().expect("tempdir");
+
+    // 1. Mid-run Flashback capture derived from real recording starting at step 50
+    //    with matching embedded checkpoint at step 49.
+    let mid_run = tmp.path().join("flashback_mid_run.mcap");
+    let mid_run_manifest = serde_json::json!({
+        "version": 1,
+        "seq": 4,
+        "pinned": true,
+        "recorder": "flashback",
+        "frames": 480,
+        "span_ms": 30000,
+        "achieved_span_ms": 20000,
+        "coverage_shortfall_ms": 10000,
+        "floor_ns": 10_000_000_000u64,
+        "achieved_from_ns": 20_000_000_000u64,
+        "ended_ns": 40_000_000_000u64,
+        "topics_with_no_frames": 0,
+        "window_span_ms": 30000,
+        "window_cap_bytes": 1_073_741_824u64,
+        "truncated_frames": 0,
+        "headerless_frames": 0,
+        "causes": [
+            {
+                "kind": "monitor_verdict",
+                "subject": "stalled:local:/cmd_vel",
+                "detail": "no frame for 500ms"
+            }
+        ],
+        "causes_dropped": 0,
+        "causes_dropped_exact": true,
+        "anchor": {
+            "embedded": true,
+            "run_id": 1,
+            "step": 49,
+            "nodes": 2,
+            "complete": 2,
+            "records": 2,
+            "resimmable": true,
+            "resim_covered_through_ns": last_target_ns,
+            "resimmable_reason": "Capture carries a complete anchor and trace."
+        }
+    });
+    derive_from_real_bag(
+        &source,
+        &mid_run,
+        Some(50),
+        |name| name != "__cerulion/flashback.json",
+        &[(
+            "__cerulion/flashback.json",
+            "application/json",
+            mid_run_manifest.to_string().as_bytes(),
+        )],
+    );
+
+    let out = run_cli(&["bag", "info", mid_run.to_str().unwrap(), "--json"]);
+    let json = parse_json(&out);
+    assert_eq!(json["report_version"], 1);
+    assert_eq!(json["kind"], "flashback_capture");
+    assert_eq!(json["trigger"]["status"], "known");
+    assert_eq!(json["trigger"]["timestamp_ns"], 40_000_000_000u64);
+    assert_eq!(json["trigger"]["timestamp_clock"], "recorder_clock");
+    assert_eq!(json["trigger"]["causes"][0]["kind"], "monitor_verdict");
+    assert_eq!(
+        json["trigger"]["causes"][0]["subject"],
+        "stalled:local:/cmd_vel"
+    );
+    assert_eq!(json["trigger"]["window"]["seq"], 4);
+    assert_eq!(json["trigger"]["window"]["pinned"], true);
+    assert_eq!(
+        json["replayability"]["play_recorded_messages"]["status"],
+        "supported"
+    );
+    assert_eq!(
+        json["replayability"]["rerun_from_start"]["status"],
+        "unsupported"
+    );
+    assert_eq!(
+        json["replayability"]["resume_saved_window"]["status"],
+        "supported"
+    );
+    assert!(json["limiting_reason"].is_null());
+    assert_eq!(json["next_step"]["action"], "resim_verify");
+
+    // 2. Sliced mid-run Flashback capture: trace trimmed to step 60 while keeping
+    //    the source manifest's `anchor.step: 49` and `resimmable: true` verbatim.
+    let sliced = tmp.path().join("flashback_sliced_head.mcap");
+    derive_from_real_bag(
+        &source,
+        &sliced,
+        Some(60),
+        |name| name != "__cerulion/flashback.json",
+        &[(
+            "__cerulion/flashback.json",
+            "application/json",
+            mid_run_manifest.to_string().as_bytes(),
+        )],
+    );
+    let out_sliced = run_cli(&["bag", "info", sliced.to_str().unwrap(), "--json"]);
+    let json_sliced = parse_json(&out_sliced);
+    assert_eq!(
+        json_sliced["replayability"]["resume_saved_window"]["status"],
+        "unsupported"
+    );
+    assert_eq!(
+        json_sliced["limiting_reason"]["code"],
+        "checkpoint_step_mismatch"
+    );
+    assert_eq!(json_sliced["next_step"]["action"], "play_recorded_messages");
+
+    // 3. Short Flashback capture from step 0 without a checkpoint still allows rerun.
+    let short = tmp.path().join("short_run.mcap");
+    let short_manifest = serde_json::json!({
+        "version": 1,
+        "seq": 1,
+        "pinned": false,
+        "ended_ns": 2_000_000_000u64,
+        "causes": [
+            {
+                "kind": "manual",
+                "subject": "operator",
+                "detail": "quick test"
+            }
+        ],
+        "anchor": {
+            "embedded": false,
+            "reason": "no_checkpoint_yet",
+            "resimmable": true,
+            "resimmable_reason": "Capture begins at step 0; no checkpoint required."
+        }
+    });
+    derive_from_real_bag(
+        &source,
+        &short,
+        Some(0),
+        |name| name != "__cerulion/flashback.json",
+        &[(
+            "__cerulion/flashback.json",
+            "application/json",
+            short_manifest.to_string().as_bytes(),
+        )],
+    );
+    let out_short = run_cli(&["bag", "info", short.to_str().unwrap(), "--json"]);
+    let json_short = parse_json(&out_short);
+    assert_eq!(
+        json_short["replayability"]["rerun_from_start"]["status"],
+        "supported"
+    );
+    assert_eq!(
+        json_short["replayability"]["resume_saved_window"]["status"],
+        "unsupported"
+    );
+    assert!(json_short["limiting_reason"].is_null());
+    assert_eq!(json_short["next_step"]["action"], "resim_verify");
+
+    // 4. Mid-run Flashback capture without checkpoint reports no_checkpoint.
+    let no_ckpt = tmp.path().join("mid_run_no_ckpt.mcap");
+    let no_ckpt_manifest = serde_json::json!({
+        "version": 1,
+        "seq": 2,
+        "ended_ns": 60_000_000_000u64,
+        "causes": [
+            {
+                "kind": "estop",
+                "subject": "safety",
+                "detail": "button pressed"
+            }
+        ],
+        "anchor": {
+            "embedded": false,
+            "reason": "evicted",
+            "resimmable": false,
+            "resimmable_reason": "No checkpoint available for step 50."
+        }
+    });
+    derive_from_real_bag(
+        &source,
+        &no_ckpt,
+        Some(50),
+        |name| name != "__cerulion/flashback.json",
+        &[(
+            "__cerulion/flashback.json",
+            "application/json",
+            no_ckpt_manifest.to_string().as_bytes(),
+        )],
+    );
+    let out_nc = run_cli(&["bag", "info", no_ckpt.to_str().unwrap(), "--json"]);
+    let json_nc = parse_json(&out_nc);
+    assert_eq!(
+        json_nc["replayability"]["play_recorded_messages"]["status"],
+        "supported"
+    );
+    assert_eq!(
+        json_nc["replayability"]["rerun_from_start"]["status"],
+        "unsupported"
+    );
+    assert_eq!(
+        json_nc["replayability"]["resume_saved_window"]["status"],
+        "unsupported"
+    );
+    assert_eq!(json_nc["limiting_reason"]["code"], "no_checkpoint");
+    assert_eq!(json_nc["next_step"]["action"], "play_recorded_messages");
+}
+
+#[test]
+fn derived_bare_recording_truncated_bag_and_missing_file() {
+    let source = real_sample_bag();
+    let tmp = tempfile::tempdir().expect("tempdir");
+
+    // 1. Bare topic recording derived from the real bag (user frames only, no graph/trace).
+    let bare = tmp.path().join("bare.mcap");
+    derive_from_real_bag(&source, &bare, None, |_| false, &[]);
+    let out = run_cli(&["bag", "info", bare.to_str().unwrap(), "--json"]);
+    let json = parse_json(&out);
+    assert_eq!(json["kind"], "recording");
+    assert_eq!(json["trigger"]["status"], "not_applicable");
+    assert_eq!(json["summary"]["total_frames"], 480);
+    assert_eq!(
+        json["replayability"]["play_recorded_messages"]["status"],
+        "supported"
+    );
+    assert_eq!(
+        json["replayability"]["rerun_from_start"]["status"],
+        "unsupported"
+    );
+    assert_eq!(
+        json["replayability"]["resume_saved_window"]["status"],
+        "unsupported"
+    );
+    assert_eq!(json["limiting_reason"]["code"], "missing_graph_yaml");
+    assert_eq!(json["next_step"]["action"], "play_recorded_messages");
+
+    // 2. Unfinalized/truncated bag derived by chopping the MCAP footer off the real bag.
+    let raw = std::fs::read(&source).expect("read real bag bytes");
+    let torn = tmp.path().join("torn.mcap");
+    std::fs::write(&torn, &raw[..raw.len().saturating_sub(128)]).expect("write truncated bag");
+    let torn_out = run_cli(&["bag", "info", torn.to_str().unwrap(), "--json"]);
+    let torn_json = parse_json(&torn_out);
+    assert_eq!(torn_json["finalized"], false);
+    assert_eq!(torn_json["kind"], "unknown");
+    assert_eq!(torn_json["trigger"]["status"], "unknown");
+    assert_eq!(
+        torn_json["replayability"]["play_recorded_messages"]["status"],
+        "unsupported"
+    );
+    assert_eq!(torn_json["limiting_reason"]["code"], "bag_not_finalized");
+    assert_eq!(torn_json["next_step"]["action"], "re_record");
+
+    // 3. Missing bag file: non-zero exit, stderr error, empty stdout.
+    let missing: PathBuf = tmp.path().join("does_not_exist.mcap");
+    let err_out = run_cli(&["bag", "info", missing.to_str().unwrap(), "--json"]);
+    assert!(!err_out.status.success());
+    assert!(
+        err_out.stdout.is_empty(),
+        "stdout must be empty on error, got: {}",
+        String::from_utf8_lossy(&err_out.stdout)
+    );
+    assert!(!err_out.stderr.is_empty());
+}
+
+#[test]
+fn derived_legacy_fuse_graph_and_missing_trace_manifest() {
+    let source = real_sample_bag();
+    let reader = BagReader::open(&source).expect("open source");
+    let orig_graph = reader
+        .attachment("graph.yaml")
+        .expect("read graph.yaml")
+        .expect("source has graph.yaml");
+    let orig_yaml = std::str::from_utf8(&orig_graph.data).expect("utf-8 graph");
+    let legacy_yaml = orig_yaml.replacen(
+        "- id: ",
+        "- fuse:\n    max_consecutive_panics: 3\n  id: ",
+        1,
+    );
+    assert_ne!(legacy_yaml, orig_yaml, "injected legacy fuse key");
+
+    let tmp = tempfile::tempdir().expect("tempdir");
+
+    // 1. Real recording with legacy `fuse:` key in graph.yaml is accepted.
+    let legacy_bag = tmp.path().join("legacy_fuse.mcap");
+    derive_from_real_bag(
+        &source,
+        &legacy_bag,
+        Some(0),
+        |name| name != "graph.yaml",
+        &[("graph.yaml", "application/yaml", legacy_yaml.as_bytes())],
+    );
+    let out = run_cli(&["bag", "info", legacy_bag.to_str().unwrap(), "--json"]);
+    let json = parse_json(&out);
+    assert_eq!(
+        json["replayability"]["rerun_from_start"]["status"],
+        "supported"
+    );
+    assert!(json["limiting_reason"].is_null());
+
+    // 2. Real recording with worker trace manifests stripped is rejected.
+    let no_manifest = tmp.path().join("no_trace_manifest.mcap");
+    derive_from_real_bag(
+        &source,
+        &no_manifest,
+        Some(0),
+        |name| !name.starts_with("__cerulion/trace_manifest_rank"),
+        &[],
+    );
+    let out_nm = run_cli(&["bag", "info", no_manifest.to_str().unwrap(), "--json"]);
+    let json_nm = parse_json(&out_nm);
+    assert_eq!(
+        json_nm["replayability"]["rerun_from_start"]["status"],
+        "unsupported"
+    );
+    assert_eq!(json_nm["limiting_reason"]["code"], "missing_trace_manifest");
+}
+
+#[test]
+fn cli_leading_dash_and_non_utf8_bag_paths_are_handled_safely() {
+    let source = real_sample_bag();
+    let tmp = tempfile::tempdir().expect("tempdir");
+
+    // 1. Relative path starting with `-`: `next_step.command` prefixes `./`.
+    let dash_path = tmp.path().join("-capture.mcap");
+    std::fs::copy(&source, &dash_path).expect("copy real bag to -capture.mcap");
+    let dash_out = Command::new(bin())
+        .current_dir(tmp.path())
+        .args(["bag", "info", "--json", "--", "-capture.mcap"])
+        .env("CERULION_NETWORK", "off")
+        .output()
+        .expect("spawn cerulion on leading-dash bag");
+    let dash_json = parse_json(&dash_out);
+    let cmd = dash_json["next_step"]["command"]
+        .as_str()
+        .expect("command present for valid UTF-8 path");
+    assert_eq!(
+        cmd,
+        "cerulion bag play ./-capture.mcap --resim all --verify"
+    );
+
+    // 2. Non-UTF-8 path: CLI succeeds and omits lossy `next_step.command`.
+    let mut raw_name = b"capture_".to_vec();
+    raw_name.push(0xff);
+    raw_name.extend_from_slice(b".mcap");
+    let non_utf8_path = tmp.path().join(OsString::from_vec(raw_name));
+    std::fs::copy(&source, &non_utf8_path).expect("copy real bag to non-utf8 path");
+    let non_utf8_out = Command::new(bin())
+        .arg("bag")
+        .arg("info")
+        .arg(&non_utf8_path)
+        .arg("--json")
+        .env("CERULION_NETWORK", "off")
+        .output()
+        .expect("spawn cerulion on non-utf8 bag");
+    let non_utf8_json = parse_json(&non_utf8_out);
+    assert_eq!(non_utf8_json["report_version"], 1);
+    assert_eq!(non_utf8_json["next_step"]["action"], "resim_verify");
+    assert!(
+        non_utf8_json["next_step"]["command"].is_null(),
+        "non-UTF-8 path must omit lossy command, got: {}",
+        non_utf8_json["next_step"]["command"]
+    );
+}
