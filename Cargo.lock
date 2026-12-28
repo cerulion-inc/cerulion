@@ -2086,6 +2086,7 @@ dependencies = [
 name = "codegen_fixture_msgs"
 version = "2.2.0"
 dependencies = [
+ "cerulion_codegen",
  "cerulion_core",
 ]
 

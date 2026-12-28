@@ -43,5 +43,5 @@ pub use wire_primitives::{
     FNV_OFFSET, FNV_PRIME, OFFSET_ENTRY_SIZE, SERDE_ARRAY_IMPL_CEILING, WIRE_HEADER_SIZE,
 };
 pub use workspace_schemas::{
-    load_workspace_dir, load_workspace_with_builtins, parse_rosmsg_checked,
+    load_workspace_dir, load_workspace_with_builtins, parse_rosmsg_checked, WorkspaceLoadOutput,
 };

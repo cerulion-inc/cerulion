@@ -13,6 +13,10 @@ use crate::rosmsg_parser::parse_rosmsg as parse_rosmsg_raw;
 use crate::schema::{FieldType, MessageSchema};
 use crate::schema_yaml::{parse_yaml_schemas, validate_fixed_lengths, SchemaLoadError};
 
+/// Settled schemas, file/shadow warnings, and resolution warnings returned by
+/// workspace schema loaders.
+pub type WorkspaceLoadOutput = (Vec<MessageSchema>, Vec<String>, Vec<String>);
+
 /// Load and settle a workspace's schemas (`<workspace>/schemas/*.yaml` plus
 /// `<workspace>/schemas/<pkg>/msg/*.msg`) without built-in overlays.
 ///
@@ -20,9 +24,7 @@ use crate::schema_yaml::{parse_yaml_schemas, validate_fixed_lengths, SchemaLoadE
 /// The returned schemas preserve insertion order and unresolved IR so a caller
 /// can either build a `FrameWalker` over them or feed them straight into
 /// `resolve_fixed_nested` and `generate_schema`.
-pub fn load_workspace_dir(
-    workspace: &Path,
-) -> Result<(Vec<MessageSchema>, Vec<String>, Vec<String>), SchemaLoadError> {
+pub fn load_workspace_dir(workspace: &Path) -> Result<WorkspaceLoadOutput, SchemaLoadError> {
     let (schemas, file_warnings) = read_workspace_schemas(workspace)?;
     Ok(settle_workspace_schemas(schemas, file_warnings))
 }
@@ -39,7 +41,7 @@ pub fn load_workspace_dir(
 pub fn load_workspace_with_builtins(
     workspace: &Path,
     builtins: Vec<MessageSchema>,
-) -> Result<(Vec<MessageSchema>, Vec<String>, Vec<String>), SchemaLoadError> {
+) -> Result<WorkspaceLoadOutput, SchemaLoadError> {
     let (workspace_schemas, mut warnings) = read_workspace_schemas(workspace)?;
     let workspace_names: BTreeSet<String> = workspace_schemas
         .iter()

@@ -136,6 +136,7 @@ strictest clippy accepts (`if let` over `is_some()`+`unwrap()`).
 | Area | Crates |
 |---|---|
 | Core runtime (wire, transport, scheduler, graph, codegen) | `cerulion_core`* |
+| Schema parsing and message codegen (build-dep) | `cerulion_codegen` |
 | Node-author macros | `cerulion_macros`* |
 | Generated ROS 2 message types | `native_ros2_messages`* |
 | CLI / Android | `cerulion_cli`*, `_cli_engine`*, `_cli_tui`, `_telemetry`, `_android`, `_android_remote` (remote plane an app hosts; unpublished) |
