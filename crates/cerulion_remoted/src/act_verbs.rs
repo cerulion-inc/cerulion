@@ -521,6 +521,21 @@ pub(crate) fn shutdown_refusal(verb: &str) -> CerudError {
 /// waits unboundedly if the lock is unexpectedly stalled.
 pub(crate) const SHUTDOWN_LOCK_BOUND: Duration = Duration::from_millis(250);
 
+/// Upper bound on how long daemon shutdown waits for any `restart`
+/// `Command::spawn()` already admitted before [`ShutdownFlag::request`] to
+/// return and drop its [`crate::host::RestartSpawnGuard`].
+///
+/// Kept bounded inside [`crate::shutdown::DEFAULT_HARD_EXIT`] (30 s) so a
+/// hung OS `spawn` syscall cannot stall shutdown indefinitely. Returns
+/// immediately with zero delay when no spawn is active and never waits on a
+/// running child process (the guard is dropped right after `Command::spawn()`
+/// returns and before `child.wait()`). If this bound expires while an admitted
+/// guard is still held, [`DaemonShutdownGate::signal_async_within`] records
+/// the timeout in observable state, logs an error noting that
+/// spawn-before-teardown ordering could not be guaranteed, and returns `false`
+/// so teardown stays within `DEFAULT_HARD_EXIT`.
+pub(crate) const RESTART_SPAWN_SETTLE_BOUND: Duration = Duration::from_secs(2);
+
 /// Poll interval while waiting asynchronously for an in-flight act-verb send
 /// to release [`EstopLease`]'s lock during daemon shutdown.
 const SHUTDOWN_LOCK_POLL: Duration = Duration::from_millis(1);
@@ -541,6 +556,8 @@ pub(crate) struct DaemonShutdownGate {
     committed: Arc<AtomicBool>,
     deadline: Arc<OnceLock<Instant>>,
     warned_timeout: Arc<AtomicBool>,
+    spawn_deadline: Arc<OnceLock<Instant>>,
+    spawn_settle_timed_out: Arc<AtomicBool>,
     lease: EstopLease,
 }
 
@@ -551,6 +568,8 @@ impl DaemonShutdownGate {
             committed: Arc::new(AtomicBool::new(false)),
             deadline: Arc::new(OnceLock::new()),
             warned_timeout: Arc::new(AtomicBool::new(false)),
+            spawn_deadline: Arc::new(OnceLock::new()),
+            spawn_settle_timed_out: Arc::new(AtomicBool::new(false)),
             lease,
         }
     }
@@ -564,6 +583,14 @@ impl DaemonShutdownGate {
     #[cfg(test)]
     pub(crate) fn is_committed(&self) -> bool {
         self.committed.load(std::sync::atomic::Ordering::Acquire)
+    }
+
+    /// Whether the bounded wait for admitted `restart` `Command::spawn()`
+    /// guards expired with at least one guard still held.
+    #[cfg(test)]
+    pub(crate) fn spawn_settle_timed_out(&self) -> bool {
+        self.spawn_settle_timed_out
+            .load(std::sync::atomic::Ordering::Acquire)
     }
 
     /// Mark shutdown requested synchronously with a wait-free atomic `fetch_or`
@@ -598,11 +625,22 @@ impl DaemonShutdownGate {
     }
 
     /// Request shutdown synchronously and wait asynchronously for any single
-    /// in-flight send holding `lease.lock()` to finish, bounded by a single
-    /// shared `max_wait` deadline started on the first shutdown request. Never
-    /// queues on Tokio's blocking pool and never holds `lease.lock()` across
-    /// an await point.
-    pub(crate) async fn signal_async_within(&self, max_wait: Duration) -> bool {
+    /// in-flight send holding `lease.lock()` to finish (bounded by `max_wait`)
+    /// and for any already-admitted `restart` `Command::spawn()` guard to drop
+    /// (bounded by `spawn_wait`, shared across repeated calls on the same
+    /// gate). Never queues on Tokio's blocking pool and never holds
+    /// `lease.lock()` across an await point.
+    ///
+    /// Returns `true` only when both the lease lock settled and all admitted
+    /// restart spawn guards dropped within their bounds. If `spawn_wait`
+    /// expires while a guard is still held, records `spawn_settle_timed_out`,
+    /// logs an error, and returns `false` rather than silently treating the
+    /// spawn as ordered.
+    pub(crate) async fn signal_async_with_bounds(
+        &self,
+        max_wait: Duration,
+        spawn_wait: Duration,
+    ) -> bool {
         let deadline = self.request_with_bound(max_wait);
         let lease_settled = if self.try_signal_nonblocking() {
             true
@@ -630,25 +668,38 @@ impl DaemonShutdownGate {
                 }
             }
         };
-        // Give any already-admitted `restart` `Command::spawn()` its own
-        // dedicated settle bound (independent of the lease-lock wait above) so
-        // an exhausted lease-lock deadline never skips waiting for an in-flight
-        // spawn syscall. Returns immediately with zero delay when idle and
-        // never waits on a running child process.
-        const RESTART_SPAWN_SETTLE_BOUND: Duration = Duration::from_millis(500);
-        let spawns_settled = self
-            .flag
-            .wait_for_restart_spawns(RESTART_SPAWN_SETTLE_BOUND)
-            .await;
-        if !spawns_settled {
-            tracing::warn!(
-                wait_ms = RESTART_SPAWN_SETTLE_BOUND.as_millis() as u64,
+        // Fast path: zero delay and no timer when no restart spawn is active.
+        let spawns_settled = if self.flag.active_restart_spawns() == 0 {
+            true
+        } else {
+            let spawn_deadline = *self
+                .spawn_deadline
+                .get_or_init(|| Instant::now() + spawn_wait);
+            let remaining = spawn_deadline.saturating_duration_since(Instant::now());
+            self.flag.wait_for_restart_spawns(remaining).await
+        };
+        if !spawns_settled
+            && !self
+                .spawn_settle_timed_out
+                .swap(true, std::sync::atomic::Ordering::AcqRel)
+        {
+            tracing::error!(
+                wait_ms = spawn_wait.as_millis() as u64,
                 active_spawns = self.flag.active_restart_spawns(),
-                "cerulion_remoted: restart spawn guard remained active past shutdown settle bound; \
-                 continuing teardown with shutdown flag set"
+                "cerulion_remoted: admitted restart spawn guard remained active past shutdown \
+                 settle bound; spawn-before-teardown ordering could not be guaranteed before \
+                 continuing teardown inside DEFAULT_HARD_EXIT"
             );
         }
         lease_settled && spawns_settled
+    }
+
+    /// Request shutdown synchronously and synchronize with the send gate
+    /// within `max_wait` and with admitted restart spawns within
+    /// [`RESTART_SPAWN_SETTLE_BOUND`].
+    pub(crate) async fn signal_async_within(&self, max_wait: Duration) -> bool {
+        self.signal_async_with_bounds(max_wait, RESTART_SPAWN_SETTLE_BOUND)
+            .await
     }
 
     /// Request shutdown synchronously and synchronize with the send gate

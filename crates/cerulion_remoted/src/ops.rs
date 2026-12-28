@@ -2082,5 +2082,123 @@ mod verb_set_tests {
             waiter.await.unwrap(),
             "wait_for_restart_spawns must settle as soon as spawn guard drops"
         );
+
+        // 4. Spawn error path inside `run_command_gated` releases the
+        //    `RestartSpawnGuard` via Drop so the atomic counter returns to 0.
+        let shutdown3 = Arc::new(crate::host::ShutdownFlag::new());
+        let gate3 = EstopRestartGate::new(lease.clone(), Some(Arc::clone(&shutdown3)));
+        let missing_bin = vec!["/nonexistent-cerulion-restart-binary-for-test".to_string()];
+        let spawn_err = cerud::verbs::restart::run_command_gated(&missing_bin, &mut || {
+            gate3.admit_spawn(RestartStep::Stop)
+        });
+        assert!(spawn_err.is_err(), "missing binary must fail to spawn");
+        assert_eq!(
+            shutdown3.active_restart_spawns(),
+            0,
+            "RestartSpawnGuard must drop on Command::spawn error"
+        );
+    }
+
+    #[cfg(unix)]
+    #[tokio::test]
+    async fn daemon_shutdown_gate_waits_for_admitted_spawn_guard_past_old_500ms_bound() {
+        use std::sync::Mutex;
+        use std::time::Instant;
+
+        let lease = EstopLease::new(Arc::new(Mutex::new(
+            cerud::lease::ControlLease::with_default_window(),
+        )));
+        let gate = crate::act_verbs::DaemonShutdownGate::new(lease);
+        let flag = gate.flag();
+
+        // Admit a spawn guard before shutdown and hold it across the old
+        // 500 ms bound.
+        let guard = flag
+            .try_begin_restart_spawn()
+            .expect("admitted before shutdown");
+        assert_eq!(flag.active_restart_spawns(), 1);
+
+        let gate_bg = gate.clone();
+        let signal_task = tokio::spawn(async move { gate_bg.signal_async().await });
+
+        // Wait past the old 500 ms bound and confirm shutdown has NOT
+        // continued while the admitted guard is still held.
+        tokio::time::sleep(Duration::from_millis(650)).await;
+        assert!(
+            flag.is_requested(),
+            "ShutdownFlag::request must already be visible while waiting"
+        );
+        assert!(
+            !signal_task.is_finished(),
+            "shutdown must not continue past spawn settle while an admitted guard is held"
+        );
+        assert!(
+            flag.try_begin_restart_spawn().is_none(),
+            "new spawns must be refused once shutdown is requested"
+        );
+
+        let released_at = Instant::now();
+        drop(guard);
+        assert!(
+            signal_task.await.unwrap(),
+            "signal_async must return true once the admitted guard drops within the 2 s bound"
+        );
+        assert!(
+            released_at.elapsed() < Duration::from_millis(250),
+            "shutdown should continue promptly once guard drops, took {:?}",
+            released_at.elapsed()
+        );
+        assert!(
+            !gate.spawn_settle_timed_out(),
+            "ordered settle must not record a spawn settle timeout"
+        );
+    }
+
+    #[tokio::test]
+    async fn daemon_shutdown_gate_records_spawn_settle_timeout_when_guard_exceeds_bound() {
+        use std::sync::Mutex;
+        use std::time::Instant;
+
+        let lease = EstopLease::new(Arc::new(Mutex::new(
+            cerud::lease::ControlLease::with_default_window(),
+        )));
+        let gate = crate::act_verbs::DaemonShutdownGate::new(lease);
+        let flag = gate.flag();
+
+        let guard = flag
+            .try_begin_restart_spawn()
+            .expect("admitted before shutdown");
+        let short_bound = Duration::from_millis(60);
+        let settled = gate
+            .signal_async_with_bounds(crate::act_verbs::SHUTDOWN_LOCK_BOUND, short_bound)
+            .await;
+        assert!(
+            !settled,
+            "expired spawn settle must return false, not silently claim ordering"
+        );
+        assert!(
+            gate.spawn_settle_timed_out(),
+            "expired spawn settle must be recorded in observable gate state"
+        );
+        assert_eq!(flag.active_restart_spawns(), 1);
+
+        // A second call on the same gate reuses the expired shared deadline
+        // rather than waiting another full bound.
+        let second_start = Instant::now();
+        let settled_again = gate
+            .signal_async_with_bounds(
+                crate::act_verbs::SHUTDOWN_LOCK_BOUND,
+                Duration::from_secs(2),
+            )
+            .await;
+        assert!(!settled_again);
+        assert!(
+            second_start.elapsed() < Duration::from_millis(50),
+            "second signal_async call must reuse the shared spawn deadline, took {:?}",
+            second_start.elapsed()
+        );
+
+        drop(guard);
+        assert_eq!(flag.active_restart_spawns(), 0);
     }
 }

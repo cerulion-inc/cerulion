@@ -197,7 +197,11 @@ pub(crate) const ENDPOINT_CLOSE_ALLOWANCE: Duration = Duration::from_secs(3);
 const SCHEDULING_ALLOWANCE: Duration = Duration::from_secs(4);
 
 /// The default hard-exit deadline, 30 s, chosen as the sum of nominal shares
-/// one after another: the stage's participants (18 s), the endpoint close (at
+/// one after another: the stage's participants (18 s, which also covers the
+/// bounded 250 ms lease-lock settle and 2 s `restart` `Command::spawn()`
+/// guard settle, both zero-delay when idle; if an admitted spawn guard
+/// remains held past 2 s, the timeout is recorded as unordered and teardown
+/// continues within this deadline), the endpoint close (at
 /// most 3 s, which closes open connections before the rcpd drain so no new
 /// `engage-estop` can be accepted after the drain), the rcpd e-stop shutdown
 /// wait (at most 5 s: up to 3 s to drain any in-flight committed `clear-estop`
