@@ -418,13 +418,20 @@ rollback) is `crates/cerulion_pairing/tests/chain_verify_test.rs`.
   in-place: once a save writes v6, a v5 daemon refuses the file with
   `StoreCorrupt("unsupported format version")` without loading it or dropping
   data. To keep rollback possible, back up `<state_root>/remoted/trust_store`
-  (mode 0600; see section 10) before upgrading or before the first v6 save; to
-  roll back, stop the daemon, restore that v5 copy, and start the previous
-  daemon. Restoring the backup discards every trust change made after the copy
-  was taken (owner revocations, readmissions, pairings, epochs, and
-  cloud-access changes), so re-apply revocations after rollback and check any
-  account revoked while it had no access row (v5 has no
-  `owner_revoked_accounts` set and cannot store a rowless owner revocation).
+  and `<state_root>/remoted/device_index.json` together from the same moment
+  (mode 0600; see section 10) before upgrading or before the first v6 save;
+  restoring only `trust_store` leaves newer bindings in `device_index.json`,
+  which can fall back to an account-wide row. To roll back, stop the daemon,
+  restore both files together, and keep the robot isolated from remote
+  connections (for example disconnected from the network) when starting the
+  previous daemon until the lost security state is restored. Restoring the
+  backup discards every trust change made after the copy was taken: it can
+  re-admit a device or account revoked after the backup and turn the
+  allow-from-cloud switch back on if it was turned off after the backup. Before
+  allowing remote connections again, re-apply owner revocations (including
+  checking accounts revoked while they had no access row, which v5 cannot store
+  without `owner_revoked_accounts`), device revocations, and the
+  allow-from-cloud setting as it stood before the rollback.
 - **Access rows are per device.** A row belongs to `(account, device)`; a new
   device of an account adds its own row and never rewrites another device's
   row, the owner row included. `device: None` is an account-wide row (the owner

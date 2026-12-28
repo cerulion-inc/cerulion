@@ -69,10 +69,13 @@ const STORE_MAGIC: [u8; 8] = *b"CERPAIR\x01";
 // `owner_revoked_accounts` from every account with a revoked row; the next
 // save writes v6. A v5-only daemon refuses a v6 file with
 // `StoreCorrupt("unsupported format version")` without loading it or dropping
-// data. To roll back, keep a pre-upgrade v5 copy of the store file, stop the
-// daemon, restore that copy, start the previous daemon, and re-apply any
-// revocations recorded after the copy (v5 cannot represent an owner revocation
-// for an account that had no access row).
+// data. To roll back, keep a pre-upgrade v5 copy of the store file and its
+// matching `device_index.json` from the same moment, stop the daemon, restore
+// both files together, and keep the robot isolated from remote connections
+// (for example disconnected from the network) after starting the previous
+// daemon until owner revocations (checking accounts revoked while they had no
+// access row, which v5 cannot represent), device revocations, and the
+// allow-from-cloud setting are restored.
 const STORE_FORMAT_VERSION: u16 = 6;
 const STORE_FORMAT_VERSION_V5: u16 = 5;
 const STORE_FORMAT_VERSION_V4: u16 = 4;
