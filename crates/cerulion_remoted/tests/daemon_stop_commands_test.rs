@@ -2157,6 +2157,7 @@ async fn daemon_shutdown_with_idle_open_ops_session_does_not_hold_drain() {
         .unwrap();
     }
 
+    let (drain_started_tx, drain_started_rx) = oneshot::channel::<()>();
     let bound = bounded(
         "bind daemon plane",
         config.daemon_plane().bind(&MemoryKeys {
@@ -2164,7 +2165,8 @@ async fn daemon_shutdown_with_idle_open_ops_session_does_not_hold_drain() {
         }),
     )
     .await
-    .expect("daemon plane binds");
+    .expect("daemon plane binds")
+    .with_on_rcpd_drain_start_for_test(drain_started_tx);
     let robot_addr = loopback_addr(bound.endpoint_id(), &bound.bound_sockets());
 
     let (stop_tx, stop_rx) = oneshot::channel::<()>();
@@ -2181,17 +2183,20 @@ async fn daemon_shutdown_with_idle_open_ops_session_does_not_hold_drain() {
     let desk = disabled_endpoint([DESK_SEED_IDLE; 32]).await;
     let (_conn, _idle_client) = open_ops_client(&desk, robot_addr).await;
 
-    let started = Instant::now();
     stop_tx.send(()).unwrap();
+    bounded("rcpd shutdown drain started", drain_started_rx)
+        .await
+        .expect("drain start seam notified");
+    let drain_started = Instant::now();
     bounded("daemon serve finishes with idle ops session", serve_task)
         .await
         .unwrap()
         .expect("daemon BoundPlane::serve returned Ok");
-    let elapsed = started.elapsed();
+    let drain_elapsed = drain_started.elapsed();
     assert!(
-        elapsed < Duration::from_secs(1),
+        drain_elapsed < Duration::from_secs(1),
         "idle open ops session must release its admission guard promptly on endpoint.close() \
-         instead of holding the 3 s drain; elapsed={elapsed:?}"
+         instead of holding the 3 s drain; drain_elapsed={drain_elapsed:?}"
     );
 
     bounded("desk close", desk.close()).await;
