@@ -3,7 +3,7 @@
 //!
 //! Parsed schemas are converted to this IR before code generation.
 
-use crate::wire::Fnv1aHasher;
+use crate::wire_primitives::Fnv1aHasher;
 
 /// Parsed message schema ready for code generation.
 #[derive(Debug, Clone)]
@@ -574,7 +574,7 @@ impl FieldDef {
 ///
 /// Serializes (serde) externally tagged (`"U32"`, `{"StringFixed":16}`,
 /// `{"DynamicArray":{"element_type":"F64"}}`, ...), the shape
-/// [`WireLayout::to_json`](crate::codegen::layout::WireLayout::to_json)
+/// [`WireLayout::to_json`](crate::layout::WireLayout::to_json)
 /// emits for language bindings.
 #[derive(Debug, Clone, PartialEq, serde::Serialize, serde::Deserialize)]
 pub enum FieldType {
@@ -617,7 +617,7 @@ pub enum FieldType {
         /// resolution never guesses on bare-name collisions.
         package: Option<String>,
         /// Resolution result from
-        /// [`resolve_fixed_nested`](crate::codegen::resolve_fixed_nested).
+        /// [`resolve_fixed_nested`](crate::resolve_fixed_nested).
         /// `Some(info)` when the target schema is RECURSIVELY fixed-size —
         /// the field then lives inline in the parent's fixed section as
         /// `<Target>Shm` and is zero-copy.
@@ -626,7 +626,7 @@ pub enum FieldType {
         fixed: Option<NestedFixedInfo>,
         /// The target schema's own resolved
         /// [`schema_hash`](MessageSchema::schema_hash), stamped by
-        /// [`resolve_fixed_nested`](crate::codegen::resolve_fixed_nested)
+        /// [`resolve_fixed_nested`](crate::resolve_fixed_nested)
         /// on a reference that is NOT inlined: a variable target, or any
         /// element under a `DynamicArray`. Exclusive with `fixed`: an
         /// inlined target carries its hash in
@@ -642,7 +642,7 @@ pub enum FieldType {
 
 /// Resolution metadata for a [`FieldType::Nested`] reference whose target
 /// schema is recursively fixed-size. Stamped by
-/// [`resolve_fixed_nested`](crate::codegen::resolve_fixed_nested), which
+/// [`resolve_fixed_nested`](crate::resolve_fixed_nested), which
 /// resolves targets **bottom-up** so every value here reflects the target's
 /// fully-resolved layout (nested-of-nested already populated).
 #[derive(Debug, Clone, Copy, PartialEq, serde::Serialize, serde::Deserialize)]
@@ -1353,7 +1353,7 @@ mod tests {
     /// stamps themselves are pinned by the `resolve.rs` tests.
     #[test]
     fn schema_hash_matches_hand_assembled_stream() {
-        use crate::wire::fnv1a_hash;
+        use crate::wire_primitives::fnv1a_hash;
         fn oracle(schema: &MessageSchema) -> u64 {
             let mut bytes = Vec::new();
             let q = schema.qualified_name();
@@ -1485,7 +1485,7 @@ mod tests {
                 bytes.extend_from_slice(&hash.to_le_bytes());
             }
         }
-        crate::wire::fnv1a_hash(&bytes)
+        crate::wire_primitives::fnv1a_hash(&bytes)
     }
 
     #[test]

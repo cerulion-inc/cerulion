@@ -20,7 +20,7 @@ use super::{
     escape_keyword, field_has_direct_large_array, field_has_large_array, field_has_nonzero_default,
     has_large_array, needs_manual_default,
 };
-use crate::codegen::schema::{DefaultLiteral, FieldDef, FieldType, MessageSchema, ScalarLiteral};
+use crate::schema::{DefaultLiteral, FieldDef, FieldType, MessageSchema, ScalarLiteral};
 use std::fmt::Write;
 
 /// Emit the unit marker `pub struct <Name>;` that carries `impl ShmMessage`.
@@ -1305,9 +1305,7 @@ fn emit_snapshot_field_serde_attr(out: &mut String, ft: &FieldType) {
 }
 
 /// True when a snapshot field's own type is a fixed array past serde's
-/// blanket-impl ceiling, and therefore needs the [`big_array`] helper.
-///
-/// [`big_array`]: crate::codegen::big_array
+/// blanket-impl ceiling, and therefore needs the `cerulion_core::codegen::big_array` helper.
 ///
 /// **This predicate MIRRORS [`field_type_to_rust_snapshot`], and must keep
 /// doing so** — the helper's signature is `&[T; N]`, so the attribute is
@@ -1338,12 +1336,12 @@ fn emit_snapshot_field_serde_attr(out: &mut String, ft: &FieldType) {
 ///   within serde's ceiling and its element is `Serialize`.
 ///
 /// A fixed array OF large fixed arrays would need this and cannot be served
-/// (see [`big_array`]'s module docs); no schema front end can express one.
+/// (see `cerulion_core::codegen::big_array`'s module docs); no schema front end can express one.
 fn field_needs_big_array_serde(ft: &FieldType) -> bool {
     // `Vec<u8>`-backed fields are handled by serde unaided — and CANNOT take a
     // `[T; N]` helper. Mirrors `field_type_to_rust_snapshot`'s own first line.
     !is_complex_variable(ft)
-        && matches!(ft, FieldType::FixedArray { length, .. } if *length > crate::codegen::big_array::SERDE_ARRAY_IMPL_CEILING)
+        && matches!(ft, FieldType::FixedArray { length, .. } if *length > crate::wire_primitives::SERDE_ARRAY_IMPL_CEILING)
 }
 
 /// Generate the heap-owned `<Name>Snapshot` struct for a fixed schema.
@@ -6749,7 +6747,7 @@ mod big_array_attr_tests {
         FieldType::Nested {
             schema_name: name.to_string(),
             package: None,
-            fixed: fixed.then_some(crate::codegen::NestedFixedInfo {
+            fixed: fixed.then_some(crate::NestedFixedInfo {
                 has_large_array: false,
                 fixed_size: 24,
                 alignment: 8,
@@ -6810,7 +6808,7 @@ mod big_array_attr_tests {
                 .and_then(|s| s.strip_suffix(']'))
                 .and_then(|s| s.rsplit_once("; "))
                 .and_then(|(_, n)| n.parse::<usize>().ok())
-                .is_some_and(|n| n > crate::codegen::big_array::SERDE_ARRAY_IMPL_CEILING);
+                .is_some_and(|n| n > crate::wire_primitives::SERDE_ARRAY_IMPL_CEILING);
 
             assert_eq!(
                 field_needs_big_array_serde(ft),

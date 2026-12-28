@@ -549,3 +549,44 @@ pub enum DynamicError {
         detail: String,
     },
 }
+
+impl From<cerulion_codegen::SchemaLoadError> for DynamicError {
+    fn from(err: cerulion_codegen::SchemaLoadError) -> Self {
+        use cerulion_codegen::SchemaLoadError as E;
+        match err {
+            E::Yaml(msg) => Self::Yaml(msg),
+            E::MissingSchemasKey => Self::MissingSchemasKey,
+            E::InvalidSchemaName(name) => Self::InvalidSchemaName(name),
+            E::SchemaNotMapping { schema } => Self::SchemaNotMapping { schema },
+            E::FieldsNotMapping { schema } => Self::FieldsNotMapping { schema },
+            E::InvalidFieldKey {
+                schema,
+                key,
+                reason,
+            } => Self::InvalidFieldKey {
+                schema,
+                key,
+                reason,
+            },
+            E::FixedLengthTooLarge {
+                schema,
+                key,
+                variant,
+                length,
+                max,
+            } => Self::FixedLengthTooLarge {
+                schema,
+                key,
+                variant,
+                length,
+                max,
+            },
+            E::Rosmsg { name, detail } => Self::Rosmsg { name, detail },
+            E::Io { path, detail } => Self::Io { path, detail },
+            E::SchemaNotWireRepresentable { schema, detail } => {
+                Self::SchemaNotWireRepresentable { schema, detail }
+            }
+            other => Self::Yaml(other.to_string()),
+        }
+    }
+}

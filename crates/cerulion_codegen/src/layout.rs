@@ -100,7 +100,7 @@ pub struct WireLayout {
     /// Qualified schema name (`"pkg/Name"` or bare).
     pub qualified_name: String,
     /// The wire `schema_hash`: the layout-sensitive hash from
-    /// [`MessageSchema::schema_hash`](crate::codegen::MessageSchema::schema_hash)
+    /// [`MessageSchema::schema_hash`](crate::MessageSchema::schema_hash)
     /// (FNV-1a over qualified name + `wire_fixed_size` + each field's
     /// name/canonical type + recursively-folded nested target hashes).
     /// NOT a name-only hash — the layout delegates the canonical method so
@@ -150,20 +150,23 @@ impl WireLayout {
         self.fixed_size
     }
 
-    /// Byte length of the offset table — one [`OffsetEntry`](crate::wire::OffsetEntry)
-    /// per variable field.
+    /// Byte length of the offset table — one offset-table entry
+    /// (`OFFSET_ENTRY_SIZE` = 8 bytes) per variable field.
     pub fn offset_table_bytes(&self) -> usize {
-        crate::wire::OffsetEntry::SIZE * self.variable_fields.len()
+        crate::wire_primitives::OFFSET_ENTRY_SIZE * self.variable_fields.len()
     }
 
     /// True when no frame of this layout fits the wire: its prefix — the
     /// 40-byte header, the fixed section and the offset table, i.e.
     /// `WireHeader::SIZE + data_floor()` — exceeds the `u32` `total_size`
-    /// ([`crate::wire::frame_prefix_exceeds_wire`], read off this layout's
-    /// own fixed size and offset-table length so the two cannot be paired
-    /// wrongly).
+    /// ([`crate::wire_primitives::frame_prefix_exceeds_wire`], read off this
+    /// layout's own fixed size and offset-table length so the two cannot be
+    /// paired wrongly).
     pub fn frame_prefix_exceeds_wire(&self) -> bool {
-        crate::wire::frame_prefix_exceeds_wire(self.fixed_size, self.variable_fields.len())
+        crate::wire_primitives::frame_prefix_exceeds_wire(
+            self.fixed_size,
+            self.variable_fields.len(),
+        )
     }
 
     /// The DATA FLOOR: the payload-relative offset where variable-field
@@ -186,8 +189,8 @@ impl WireLayout {
     /// field vectors keep schema declaration order, so the same layout
     /// always renders the same string (pinned against a hand-written
     /// oracle in `dynamic::tests`). This is the descriptor a language
-    /// binding reads to drive [`crate::dynamic::FrameEncoder`] /
-    /// [`crate::dynamic::FrameView`] field access by name.
+    /// binding reads to drive `cerulion_core::dynamic::FrameEncoder` /
+    /// `cerulion_core::dynamic::FrameView` field access by name.
     pub fn to_json(&self) -> Result<String, serde_json::Error> {
         serde_json::to_string(self)
     }
@@ -265,13 +268,15 @@ impl LayoutResolver {
     /// The schemas this resolver lays out, in input order (after its own
     /// resolution pass): index `i` here is index `i` of
     /// [`Self::layout_at`].
-    pub(crate) fn schemas(&self) -> &[MessageSchema] {
+    #[doc(hidden)]
+    pub fn schemas(&self) -> &[MessageSchema] {
         &self.schemas
     }
 
     /// The wire layout of the `idx`-th schema, by identity rather than by
     /// qualified text (two schemas can share the text, see [`NestedIndex`]).
-    pub(crate) fn layout_at(&mut self, idx: usize) -> Result<WireLayout, LayoutError> {
+    #[doc(hidden)]
+    pub fn layout_at(&mut self, idx: usize) -> Result<WireLayout, LayoutError> {
         self.layout_of_idx(idx)
     }
 
@@ -436,7 +441,8 @@ impl LayoutResolver {
     /// names (the later definition of the text wins, as in
     /// [`Self::layout_of`]). The entry point for a reader that then walks
     /// nested references by identity with [`Self::nested_target_idx`].
-    pub(crate) fn index_of(&self, qualified_name: &str) -> Option<usize> {
+    #[doc(hidden)]
+    pub fn index_of(&self, qualified_name: &str) -> Option<usize> {
         self.by_qualified.get(qualified_name).copied()
     }
 
@@ -449,7 +455,8 @@ impl LayoutResolver {
     /// [`Self::layout_at`], never going back through qualified text, so the
     /// type it reads is the type the writer embedded even when a second
     /// schema shares that text.
-    pub(crate) fn nested_target_idx(
+    #[doc(hidden)]
+    pub fn nested_target_idx(
         &self,
         schema_name: &str,
         package: &Option<String>,
@@ -473,7 +480,7 @@ fn checked_align_up(value: usize, align: usize) -> Option<usize> {
 #[cfg(test)]
 mod tests {
     use super::*;
-    use crate::codegen::schema::FieldDef;
+    use crate::schema::FieldDef;
 
     fn f64_field(name: &str) -> FieldDef {
         FieldDef::new(name, FieldType::F64)
@@ -486,7 +493,7 @@ mod tests {
     /// recipe-agnostically: the hash is layout + qualified name + nested
     /// fold, NOT a name-only `fnv1a` literal.
     fn resolved_hash(mut schemas: Vec<MessageSchema>, qname: &str) -> u64 {
-        crate::codegen::resolve_fixed_nested(&mut schemas);
+        crate::resolve_fixed_nested(&mut schemas);
         schemas
             .iter()
             .find(|m| m.qualified_name() == qname)

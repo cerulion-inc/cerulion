@@ -834,7 +834,7 @@ string name
     /// named messages in different packages never collide on the wire.
     #[test]
     fn test_fqn_schema_hash_distinguishes_packages() {
-        use crate::wire::fnv1a_hash;
+        use crate::wire_primitives::fnv1a_hash;
 
         let mesh = "geometry_msgs/Point[] vertices\n";
 
@@ -1120,7 +1120,7 @@ geometry_msgs/Pose[] poses
 #[cfg(test)]
 mod constant_and_default_tests {
     use super::*;
-    use crate::codegen::schema::ConstantDef;
+    use crate::schema::ConstantDef;
 
     fn one(text: &str) -> MessageSchema {
         parse_rosmsg(text, "M", Some("p")).unwrap()

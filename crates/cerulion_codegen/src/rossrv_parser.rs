@@ -199,7 +199,7 @@ pub fn parse_rossrv(
 #[cfg(test)]
 mod tests {
     use super::*;
-    use crate::codegen::schema::FieldType;
+    use crate::schema::FieldType;
 
     const FILE: &str = "pkg/Srv.srv";
 
