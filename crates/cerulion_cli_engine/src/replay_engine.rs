@@ -7573,6 +7573,10 @@ pub(crate) struct BagResimPrecheck {
     /// Refusal from `resolve_resume` specifically (mid-run checkpoint,
     /// lossy re-executed topic, stopped-node fire, etc.).
     pub(crate) resume_refusal: Option<String>,
+    /// Set when `node_external` is absent in `recorder.json` and whether
+    /// mid-run resume passes the lossy re-executed topic gate depends on which
+    /// nodes the workspace build marks `#[cerulion_node(external)]`.
+    pub(crate) resume_unknown: Option<String>,
     /// Refusal from any post-resume pre-execution gate (`classify_topics`,
     /// `validate_step_boundaries`, `build_rank_plans`, `mixed_start`,
     /// neutral `resolve_covered_range`, `validate_recording_consistency`,
@@ -7580,9 +7584,15 @@ pub(crate) struct BagResimPrecheck {
     pub(crate) refusal: Option<String>,
     /// Refusal that applies ONLY to `--resim all --verify` (such as
     /// `CaptureNoProvenSteps` on a single-worker capture whose only
-    /// boundary-only step has no recorded work or successor), while neutral
-    /// `--resim all` succeeds.
+    /// boundary-only step has no recorded work or successor, or bag-only
+    /// feed-admission preconditions on free-run read-identity recordings),
+    /// while neutral `--resim all` succeeds.
     pub(crate) verify_only_refusal: Option<String>,
+    /// Set when `--resim all --verify` depends on workspace node metadata
+    /// (`ConsumeMode` and trigger policy for free-run read-identity feed
+    /// admission), so `--verify` support cannot be established from the bag
+    /// alone while neutral `--resim all` is unaffected.
+    pub(crate) verify_only_unknown: Option<String>,
 }
 
 /// Run replay's bag-only pre-execution validation gates without loading
@@ -7612,10 +7622,8 @@ pub(crate) fn precheck_bag_for_resim(
     let kind_width = kind_field_width(recorder);
     let window_heads_named = recorder_names_window_heads_at(recorder);
 
-    let drivers: BTreeSet<String> = recorder
-        .and_then(|r| r.driver_stamp.as_ref())
-        .map(DriverStamp::drivers)
-        .unwrap_or_default();
+    let driver_stamp = recorder.and_then(|r| r.driver_stamp.as_ref());
+    let drivers: BTreeSet<String> = driver_stamp.map(DriverStamp::drivers).unwrap_or_default();
 
     let skipped_prefix = match resolve_resume(
         config,
@@ -7636,8 +7644,41 @@ pub(crate) fn precheck_bag_for_resim(
         }
         Ok(None) => BTreeMap::new(),
         Err(e) => {
-            out.resume_refusal = Some(e.to_string());
-            return out;
+            // When `node_external` is absent in `recorder.json`, replay's
+            // `resolve_driver_set` takes the external driver set from the
+            // workspace build (`DriverSetSource::ReplayedBuild`). Test whether
+            // marking graph nodes external changes the outcome: if so, only the
+            // lossy re-executed topic gate refused, so resume depends on the
+            // workspace build (`Unknown`) rather than being unconditionally
+            // `Unsupported`.
+            if driver_stamp.is_none() {
+                let all_nodes: BTreeSet<String> =
+                    config.nodes.iter().map(|n| n.id.clone()).collect();
+                if let Ok(maybe_plan) = resolve_resume(
+                    config,
+                    &trace,
+                    node_ids,
+                    &recorded_messages,
+                    coverage,
+                    record_health,
+                    None,
+                    coordination,
+                    every_stop_flagged,
+                    kind_width,
+                    &all_nodes,
+                ) {
+                    out.resume_unknown = Some(format!(
+                        "Recording omits `node_external` in `__cerulion/recorder.json`, so whether mid-run resume is refused ({e}) depends on which nodes the workspace build marks `#[cerulion_node(external)]`."
+                    ));
+                    maybe_plan.map(|p| p.skipped_prefix).unwrap_or_default()
+                } else {
+                    out.resume_refusal = Some(e.to_string());
+                    return out;
+                }
+            } else {
+                out.resume_refusal = Some(e.to_string());
+                return out;
+            }
         }
     };
 
@@ -7772,6 +7813,72 @@ pub(crate) fn precheck_bag_for_resim(
     ) {
         out.refusal = Some(e.to_string());
         return out;
+    }
+
+    // Free-run `--verify` feeds every consumed edge by recorded read identity
+    // (`plan_bag_side_admissions` + `replay_feed::plan_feeds`) when the
+    // recording carries read identity (`trace_format >= 8`). Check the bag-only
+    // preconditions first; full feed admission requires workspace node metadata
+    // (`ConsumeMode` and trigger policy from `factories`), so `--verify`
+    // support cannot be established from the bag alone when any rank consumes
+    // an edge.
+    let identity_recorded = recorder_records_read_identity_at(recorder);
+    let consumes = plans
+        .iter()
+        .any(|plan| !rank_consumed_edges(plan).is_empty());
+    if out.verify_only_refusal.is_none()
+        && coordination == CoordinationMode::FreeRun
+        && identity_recorded
+        && consumes
+    {
+        match load_recorded_input_tables(&trace) {
+            Err(refusal) => {
+                out.verify_only_refusal = Some(format!(
+                    "the bag's rank manifests cannot address its read log ({}), so no read can be fed its recorded frames",
+                    refusal.detail
+                ));
+            }
+            Ok((recorded_inputs, _producer_tokens, rims)) => {
+                if rims.per_edge.is_none() {
+                    out.verify_only_refusal = Some(
+                        "the bag states no per-stage staging rows, so no read can be placed on the stage that staged it"
+                            .to_string(),
+                    );
+                } else {
+                    for plan in &plans {
+                        if rank_consumed_topics(plan).is_empty() {
+                            continue;
+                        }
+                        match collect_rank_read_log(
+                            &trace,
+                            plan.rank(),
+                            &rank_tables,
+                            &recorded_inputs,
+                            kind_width,
+                            None,
+                            u64::MAX,
+                        ) {
+                            Ok(ReadLogCensus::Collected(_)) => {}
+                            Ok(ReadLogCensus::Declined(cause)) => {
+                                out.verify_only_refusal =
+                                    Some(declined_census_detail(plan.rank(), cause));
+                                break;
+                            }
+                            Err(e) => {
+                                out.verify_only_refusal = Some(e.to_string());
+                                break;
+                            }
+                        }
+                    }
+                    if out.verify_only_refusal.is_none() {
+                        out.verify_only_unknown = Some(
+                            "Free-run `--verify` feeds every consumed edge by recorded read identity (`plan_feeds`), which requires node metadata (`ConsumeMode` and trigger policy) from the workspace build and read-identity frame admission; `--verify` support is unknown from the bag alone, while neutral `--resim all` is unaffected."
+                                .to_string(),
+                        );
+                    }
+                }
+            }
+        }
     }
 
     out

@@ -168,11 +168,15 @@ fn real_recorded_bag_reports_schema_replayability_and_determinism() {
         "unsupported"
     );
     assert!(json["limiting_reason"].is_null());
-    assert_eq!(json["next_step"]["action"], "resim_verify");
+    assert_eq!(json["next_step"]["action"], "resim");
     assert!(json["next_step"]["command"]
         .as_str()
         .unwrap()
-        .contains("--resim all --verify"));
+        .contains("--resim all"));
+    assert!(!json["next_step"]["command"]
+        .as_str()
+        .unwrap()
+        .contains("--verify"));
     assert!(!json["evidence"].as_array().unwrap().is_empty());
     assert!(!json["unknowns"].as_array().unwrap().is_empty());
 
@@ -377,7 +381,7 @@ fn derived_flashback_captures_report_trigger_resume_and_sliced_mismatch() {
         "unsupported"
     );
     assert!(json_short["limiting_reason"].is_null());
-    assert_eq!(json_short["next_step"]["action"], "resim_verify");
+    assert_eq!(json_short["next_step"]["action"], "resim");
 
     // 4. Mid-run Flashback capture without checkpoint reports no_checkpoint.
     let no_ckpt = tmp.path().join("mid_run_no_ckpt.mcap");
@@ -555,10 +559,7 @@ fn cli_leading_dash_and_non_utf8_bag_paths_are_handled_safely() {
     let cmd = dash_json["next_step"]["command"]
         .as_str()
         .expect("command present for valid UTF-8 path");
-    assert_eq!(
-        cmd,
-        "cerulion bag play ./-capture.mcap --resim all --verify"
-    );
+    assert_eq!(cmd, "cerulion bag play ./-capture.mcap --resim all");
 
     // 2. Non-UTF-8 path: CLI succeeds and omits lossy `next_step.command`.
     let mut raw_name = b"capture_".to_vec();
@@ -576,7 +577,7 @@ fn cli_leading_dash_and_non_utf8_bag_paths_are_handled_safely() {
         .expect("spawn cerulion on non-utf8 bag");
     let non_utf8_json = parse_json(&non_utf8_out);
     assert_eq!(non_utf8_json["report_version"], 1);
-    assert_eq!(non_utf8_json["next_step"]["action"], "resim_verify");
+    assert_eq!(non_utf8_json["next_step"]["action"], "resim");
     assert!(
         non_utf8_json["next_step"]["command"].is_null(),
         "non-UTF-8 path must omit lossy command, got: {}",

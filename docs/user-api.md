@@ -5103,4 +5103,3 @@ Full contract, including the zero-copy wording and the interop fixture:
 - A guide to writing tests against `cerulion_core::graph::*` directly. The integration-test patterns in `crates/cerulion_core/tests/` are framework-internal: they will continue to be supported but are not the path application authors take.
 
 If something you want to do isn't possible through the surface above, open an issue rather than reaching into internals.
-
