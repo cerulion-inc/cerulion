@@ -195,10 +195,13 @@ fn concurrent_ros2_run_invocations_do_not_clash_on_prefix_staging() {
         let children: Vec<_> = reports
             .iter()
             .map(|report| {
-                sb.command(&["ros2", "run", "demo_nodes_cpp", "talker"])
-                    .env("CER_TEST_REPORT", report)
-                    .spawn()
-                    .expect("spawn cerulion")
+                let mut cmd = sb.command(&["ros2", "run", "demo_nodes_cpp", "talker"]);
+                cmd.env("CER_TEST_REPORT", report)
+                    // `CERULION_HOME` takes precedence over `HOME` for the
+                    // staging state dir; drop an inherited value so the
+                    // children stage inside this sandbox only.
+                    .env_remove("CERULION_HOME");
+                cmd.spawn().expect("spawn cerulion")
             })
             .collect();
 
