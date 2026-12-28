@@ -4114,6 +4114,8 @@ fn staging_cleans_up_dead_leftovers_even_when_prefix_is_valid() {
             .open(&dead_dir_lock)
             .expect("create dead dir lock");
         f.try_lock().expect("lock dead dir");
+        std::io::Write::write_all(&mut &f, b"cerulion-ros2-staging v1\npid=99999\n")
+            .expect("write lock marker");
         std::fs::create_dir_all(dead_dir.join("lib")).expect("create dead dir");
         std::os::unix::fs::symlink(
             lib.join(RMW_LIB_FILENAME),
@@ -4135,6 +4137,8 @@ fn staging_cleans_up_dead_leftovers_even_when_prefix_is_valid() {
             .open(&dead_link_lock)
             .expect("create dead link lock");
         f.try_lock().expect("lock dead link");
+        std::io::Write::write_all(&mut &f, b"cerulion-ros2-staging v1\npid=99999\n")
+            .expect("write lock marker");
         std::os::unix::fs::symlink(lib.join(RMW_LIB_FILENAME), &dead_link)
             .expect("create dead link");
         f.unlock().expect("unlock dead link");
@@ -4178,8 +4182,8 @@ fn staging_cleanup_preserves_in_progress_live_staging_entries() {
 
     // Hold live exclusive flock leases on both a hidden staging dir and a
     // hidden repair symlink.
-    let live_dir = state.join(".staging-live-0-cafe000000000001");
-    let live_dir_lock_path = state.join(".staging-live-0-cafe000000000001.lock");
+    let live_dir = state.join(".staging-401-0-cafe000000000001");
+    let live_dir_lock_path = state.join(".staging-401-0-cafe000000000001.lock");
     let live_dir_lock = std::fs::OpenOptions::new()
         .create_new(true)
         .read(true)
@@ -4187,10 +4191,15 @@ fn staging_cleanup_preserves_in_progress_live_staging_entries() {
         .open(&live_dir_lock_path)
         .expect("create live dir lock");
     live_dir_lock.try_lock().expect("lock live dir");
+    std::io::Write::write_all(
+        &mut &live_dir_lock,
+        b"cerulion-ros2-staging v1\npid=99999\n",
+    )
+    .expect("write lock marker");
     std::fs::create_dir_all(live_dir.join("lib")).expect("create live dir");
 
-    let live_link = staged_lib.join(".rmw-link-live-0-cafe000000000002");
-    let live_link_lock_path = staged_lib.join(".rmw-link-live-0-cafe000000000002.lock");
+    let live_link = staged_lib.join(".rmw-link-401-0-cafe000000000002");
+    let live_link_lock_path = staged_lib.join(".rmw-link-401-0-cafe000000000002.lock");
     let live_link_lock = std::fs::OpenOptions::new()
         .create_new(true)
         .read(true)
@@ -4198,6 +4207,11 @@ fn staging_cleanup_preserves_in_progress_live_staging_entries() {
         .open(&live_link_lock_path)
         .expect("create live link lock");
     live_link_lock.try_lock().expect("lock live link");
+    std::io::Write::write_all(
+        &mut &live_link_lock,
+        b"cerulion-ros2-staging v1\npid=99999\n",
+    )
+    .expect("write lock marker");
     std::os::unix::fs::symlink(lib.join(RMW_LIB_FILENAME), &live_link).expect("create live link");
 
     // Another run's cleanup must leave both live entries untouched.
@@ -4269,6 +4283,8 @@ fn staging_lease_child_helper() {
         .open(&lock_path)
         .expect("create child lock");
     lock_file.try_lock().expect("lock child lease");
+    std::io::Write::write_all(&mut &lock_file, b"cerulion-ros2-staging v1\npid=99999\n")
+        .expect("write lock marker");
     std::fs::create_dir_all(entry_path.join("lib")).expect("create child staging dir");
 
     // Signal readiness on stderr so libtest's stdout banner (e.g. under
@@ -4341,8 +4357,8 @@ fn staging_cleanup_removes_sigkilled_leftover_while_preserving_live_process() {
         child
     };
 
-    let live_base = ".staging-live-proc-0000000000000001";
-    let dead_base = ".staging-dead-proc-0000000000000002";
+    let live_base = ".staging-402-0-0000000000000001";
+    let dead_base = ".staging-402-0-0000000000000002";
     let mut live_child = spawn_builder(live_base);
     let mut dead_child = spawn_builder(dead_base);
 
@@ -4406,14 +4422,15 @@ fn staging_cleanup_leaves_published_prefix_and_unlockable_entries_alone() {
     let link_ino = std::fs::symlink_metadata(&link).expect("link meta").ino();
 
     // A hidden staging dir with no lock file at all.
-    let no_lock = state.join(".staging-nolock-0-0000000000000001");
+    let no_lock = state.join(".staging-403-0-0000000000000001");
     std::fs::create_dir_all(no_lock.join("lib")).expect("mkdir no-lock entry");
 
     // A hidden staging dir whose lock file exists but cannot be opened.
-    let locked_out = state.join(".staging-noperm-0-0000000000000002");
-    let locked_out_lock = state.join(".staging-noperm-0-0000000000000002.lock");
+    let locked_out = state.join(".staging-404-0-0000000000000002");
+    let locked_out_lock = state.join(".staging-404-0-0000000000000002.lock");
     std::fs::create_dir_all(locked_out.join("lib")).expect("mkdir noperm entry");
-    std::fs::write(&locked_out_lock, b"").expect("write noperm lock");
+    std::fs::write(&locked_out_lock, b"cerulion-ros2-staging v1\npid=99999\n")
+        .expect("write noperm lock");
     std::fs::set_permissions(&locked_out_lock, std::fs::Permissions::from_mode(0o000))
         .expect("chmod noperm lock");
     let cannot_open = std::fs::OpenOptions::new()
@@ -4423,17 +4440,15 @@ fn staging_cleanup_leaves_published_prefix_and_unlockable_entries_alone() {
         .is_err();
 
     // A repair symlink with no lock file inside the published prefix's lib/.
-    let no_lock_link = prefix
-        .join("lib")
-        .join(".rmw-link-nolock-0-0000000000000003");
+    let no_lock_link = prefix.join("lib").join(".rmw-link-403-0-0000000000000003");
     std::os::unix::fs::symlink(lib.join(RMW_LIB_FILENAME), &no_lock_link)
         .expect("plant no-lock repair symlink");
 
     // A dead leftover that cleanup is expected to remove, so the sweep is
     // known to have run.
-    let dead = state.join(".staging-dead-0-0000000000000004");
-    let dead_lock = state.join(".staging-dead-0-0000000000000004.lock");
-    std::fs::write(&dead_lock, b"").expect("write dead lock");
+    let dead = state.join(".staging-405-0-0000000000000004");
+    let dead_lock = state.join(".staging-405-0-0000000000000004.lock");
+    std::fs::write(&dead_lock, b"cerulion-ros2-staging v1\npid=99999\n").expect("write dead lock");
     std::fs::create_dir_all(dead.join("lib")).expect("mkdir dead entry");
 
     assert_eq!(
