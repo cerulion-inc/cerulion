@@ -187,17 +187,23 @@ impl<W: Write> MotionGuard<W> {
 
 /// Count how many screen rows `line` occupies on a terminal of width `max_cols`,
 /// ignoring ANSI CSI escape sequences.
-fn line_screen_rows(line: &str, max_cols: Option<usize>) -> usize {
-    let Some(cols) = max_cols else {
-        return 1;
-    };
-    let visible = visible_char_count(line);
-    visible.max(1).div_ceil(cols)
+pub(crate) fn line_screen_rows(line: &str, max_cols: Option<usize>) -> usize {
+    match max_cols {
+        Some(cols) => line
+            .split('\n')
+            .map(|seg| wrapped_segment_rows(seg, cols))
+            .sum(),
+        None => line.split('\n').count(),
+    }
 }
 
-fn visible_char_count(input: &str) -> usize {
-    let mut count = 0usize;
-    let mut chars = input.chars().peekable();
+/// Count screen rows for one newline-free segment on a terminal of width
+/// `max_cols`, accounting for two-cell glyphs that cannot fit in the final
+/// single column of a row and wrap early onto the next row.
+fn wrapped_segment_rows(seg: &str, max_cols: usize) -> usize {
+    let mut rows = 1usize;
+    let mut col = 0usize;
+    let mut chars = seg.chars().peekable();
     while let Some(ch) = chars.next() {
         if ch == '\x1b' && chars.peek() == Some(&'[') {
             chars.next();
@@ -206,12 +212,117 @@ fn visible_char_count(input: &str) -> usize {
                     break;
                 }
             }
+            continue;
+        }
+        let width = char_columns(ch).min(max_cols);
+        if col + width > max_cols {
+            rows += 1;
+            col = width;
         } else {
-            count += 1;
+            col += width;
         }
     }
-    count
+    rows
 }
+
+/// Query the current column width of standard output when it is a TTY.
+///
+/// Returns `None` when stdout is not a terminal or its width cannot be
+/// determined. On Unix, queries the stdout file descriptor directly via
+/// `stty size` so a separate controlling `/dev/tty` cannot mask stdout's PTY
+/// width, falling back to the `COLUMNS` environment variable.
+fn detect_stdout_width() -> Option<usize> {
+    use std::io::IsTerminal;
+
+    if !io::stdout().is_terminal() {
+        return None;
+    }
+    #[cfg(unix)]
+    if let Some(cols) = detect_stdout_width_unix() {
+        return Some(cols);
+    }
+    detect_width_from_env()
+}
+
+#[cfg(unix)]
+fn detect_stdout_width_unix() -> Option<usize> {
+    use std::os::fd::AsFd;
+    use std::process::{Command, Stdio};
+
+    let stdout_fd = io::stdout().as_fd().try_clone_to_owned().ok()?;
+    let out = Command::new("stty")
+        .arg("size")
+        .stdin(Stdio::from(stdout_fd))
+        .stdout(Stdio::piped())
+        .stderr(Stdio::null())
+        .output()
+        .ok()?;
+    if !out.status.success() {
+        return None;
+    }
+    let text = std::str::from_utf8(&out.stdout).ok()?;
+    parse_stty_size_cols(text)
+}
+
+pub(crate) fn parse_stty_size_cols(output: &str) -> Option<usize> {
+    let mut parts = output.split_whitespace();
+    let _rows: usize = parts.next()?.parse().ok()?;
+    let cols: usize = parts.next()?.parse().ok()?;
+    (cols > 0).then_some(cols)
+}
+
+fn detect_width_from_env() -> Option<usize> {
+    std::env::var("COLUMNS")
+        .ok()
+        .and_then(|v| v.trim().parse::<usize>().ok())
+        .filter(|&cols| cols > 0)
+}
+
+/// Terminal cells occupied by `ch`.
+///
+/// East Asian Wide and Fullwidth characters take two cells. Every other
+/// character, including East Asian Ambiguous glyphs, counts as one cell: a
+/// terminal's ambiguous-width policy cannot be read from the shell locale, and
+/// counting an ambiguous glyph as two cells on a terminal that draws it in one
+/// overcounts wrapped rows.
+fn char_columns(ch: char) -> usize {
+    let cp = ch as u32;
+    if cp < 0x80 {
+        return 1;
+    }
+    if in_ranges(cp, WIDE_RANGES) || in_ranges(cp, FULLWIDTH_RANGES) {
+        return 2;
+    }
+    1
+}
+
+fn in_ranges(cp: u32, ranges: &[(u32, u32)]) -> bool {
+    ranges
+        .binary_search_by(|&(lo, hi)| {
+            if cp < lo {
+                std::cmp::Ordering::Greater
+            } else if cp > hi {
+                std::cmp::Ordering::Less
+            } else {
+                std::cmp::Ordering::Equal
+            }
+        })
+        .is_ok()
+}
+
+/// East Asian Wide ranges that can appear in terminal text: Hangul Jamo,
+/// CJK radicals through Yi, Hangul syllables, CJK compatibility ideographs,
+/// and CJK compatibility forms.
+const WIDE_RANGES: &[(u32, u32)] = &[
+    (0x1100, 0x115F),
+    (0x2E80, 0xA4CF),
+    (0xAC00, 0xD7A3),
+    (0xF900, 0xFAFF),
+    (0xFE30, 0xFE4F),
+];
+
+/// Fullwidth forms.
+const FULLWIDTH_RANGES: &[(u32, u32)] = &[(0xFF01, 0xFF60), (0xFFE0, 0xFFE6)];
 
 impl<W: Write> Drop for MotionGuard<W> {
     fn drop(&mut self) {
@@ -238,6 +349,12 @@ pub fn build_motion_demo_frame(
         "Verifying deterministic replay"
     };
 
+    // Draw the animated frames with the single-cell ASCII glyph set. The
+    // Unicode block, dot, and spark glyphs are East Asian Ambiguous, so a
+    // terminal may draw them one or two cells wide, and the redraw cannot know
+    // which. Single-cell glyphs keep the wrapped-row count exact on every
+    // terminal. The static welcome card keeps its Unicode artwork.
+    let frame_config = config.with_ascii();
     let spinner = SpinnerState {
         verb,
         tick: clamped_step,
@@ -257,9 +374,13 @@ pub fn build_motion_demo_frame(
     let spark = Sparkline::new(&rotated);
 
     vec![
-        spinner.render(config),
-        bar.render(config),
-        format!("{}   {}", rec.render(config), spark.render(config)),
+        spinner.render(&frame_config),
+        bar.render(&frame_config),
+        format!(
+            "{}   {}",
+            rec.render(&frame_config),
+            spark.render(&frame_config)
+        ),
     ]
 }
 
@@ -272,6 +393,12 @@ pub fn build_motion_demo_frame(
 /// - When `config.allows_animation()` is `false` (piped stdout, `NO_COLOR`,
 ///   `CI`, `TERM=dumb`), writes a single plain-text final summary with zero
 ///   ANSI escapes and returns immediately without sleeping.
+///
+/// Wrapped rows are counted against the column width of process stdout,
+/// because the welcome preview passes locked stdout as `writer`. A `Write`
+/// value carries no terminal size of its own. A caller that sends the demo to
+/// a different terminal should draw through [`MotionGuard::with_width`] with
+/// that terminal's column count instead of calling this function.
 pub fn run_motion_demo<W: Write>(
     config: &StyleConfig,
     writer: &mut W,
@@ -285,6 +412,10 @@ pub fn run_motion_demo<W: Write>(
     if !guard.is_animating() {
         let final_frame = build_motion_demo_frame(config, steps, steps);
         return guard.write_plain_final(&final_frame);
+    }
+
+    if let Some(cols) = detect_stdout_width() {
+        guard = guard.with_width(cols);
     }
 
     for step in 0..=steps {

@@ -3682,9 +3682,9 @@ fn the_required_export_list_matches_what_the_rmw_resolves_and_the_hook_exports()
 /// exists FIRST would let a stale opposite-profile artifact stand in for
 /// the one under test. It selects the artifact for the profile this
 /// test is RUNNING in (honouring `CARGO_TARGET_DIR`) and fails loudly,
-/// naming the profile-specific build command, when it is absent. Linux CI
-/// runs `cargo build --workspace` before every test step, so the artifact
-/// is there; a bare `cargo test` on a fresh checkout is told what to run.
+/// naming the profile-specific build command when it is absent. The Linux
+/// shard builds `cerulion_heaphook` alongside this test binary; a bare
+/// `cargo test` on a fresh checkout is told what to run.
 ///
 /// It also asserts the EXPORTED symbols directly (the
 /// other half of the same requirement): the source-shape oracle above cannot see a

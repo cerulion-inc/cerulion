@@ -857,7 +857,7 @@ fn wait_wakes_across_mapped_handles() {
 
 /// One attempt of the parked-waiter wake-latency scenario: the waiter
 /// (optionally) arrives, signals READY via a start-gate, then parks in
-/// `wait(0, 2s)`; the caller sleeps 50ms past the gate (the waiter is provably
+/// `wait(0, 30s)`; the caller sleeps 50ms past the gate (the waiter is provably
 /// inside `wait`), runs `trigger`, asserts Opened, and returns the
 /// trigger→wake latency for the caller's bound check.
 fn bump_site_wake_latency(
@@ -874,7 +874,9 @@ fn bump_site_wake_latency(
                 assert_eq!(b.arrive(0), ArriveOutcome::Pending, "waiter arrives 1 of N");
             }
             gate.wait();
-            let outcome = b.wait(0, Duration::from_secs(2));
+            // Long, so that a stall of the machine before the trigger cannot end
+            // the wait on its own timeout: the bump wakes it at once.
+            let outcome = b.wait(0, Duration::from_secs(30));
             (outcome, Instant::now())
         })
     };

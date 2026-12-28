@@ -26,10 +26,12 @@ struct Producer {
 }
 
 /// What one catalog snapshot decides for a declared input that no check has
-/// refused. Of these verdicts, only a missing schema hash keeps discovery reading.
+/// refused. Discovery keeps reading while an input is missing a producer from
+/// an unanswered robot or has only an unknown schema hash.
 #[derive(Debug, PartialEq, Eq)]
 enum Selection {
     Ready(Producer),
+    ProducerMissing,
     SchemaUnknown,
 }
 
@@ -37,19 +39,28 @@ enum Selection {
 #[derive(Debug, PartialEq, Eq)]
 enum Judged<'a> {
     Ready(Vec<Producer>),
+    ProducerMissing(&'a GatewayIngressEntry),
     SchemaUnknown(&'a GatewayIngressEntry),
+}
+
+fn missing_producer_error(input: &GatewayIngressEntry, count: usize) -> CliError {
+    CliError::Validation(format!(
+        "graph ingress '{}': {} authorized producers found; start exactly one declared egress producer",
+        input.topic, count
+    ))
 }
 
 /// A declaration selects exactly one live authorized writer, never a matching
 /// hash among several writers. Unknown metadata cannot authorize a graph input.
-/// A refusal of any input is reported ahead of an input whose schema hash is
-/// still unknown, so an unknown schema is named only when it is all that is left.
+/// A refusal of any input is reported ahead of an input waiting on an
+/// unanswered robot or an unknown schema hash.
 fn select_producers(
     inputs: &[GatewayIngressEntry],
     robots: &[RobotCatalog],
 ) -> CliResult<Vec<Producer>> {
     match judge_inputs(inputs, robots)? {
         Judged::Ready(producers) => Ok(producers),
+        Judged::ProducerMissing(input) => Err(missing_producer_error(input, 0)),
         Judged::SchemaUnknown(input) => Err(CliError::Validation(format!(
             "graph ingress '{}': producer schema is unknown because the robot reported no schema hash for the topic within the discovery limit; check that the producer is publishing",
             input.topic
@@ -62,18 +73,25 @@ fn judge_inputs<'a>(
     robots: &[RobotCatalog],
 ) -> CliResult<Judged<'a>> {
     let mut producers = Vec::with_capacity(inputs.len());
+    let mut missing = None;
     let mut unknown = None;
     for input in inputs {
         match judge_producer(input, robots)? {
             Selection::Ready(producer) => producers.push(producer),
+            Selection::ProducerMissing => {
+                missing.get_or_insert(input);
+            }
             Selection::SchemaUnknown => {
                 unknown.get_or_insert(input);
             }
         }
     }
-    Ok(match unknown {
-        Some(input) => Judged::SchemaUnknown(input),
-        None => Judged::Ready(producers),
+    Ok(if let Some(input) = missing {
+        Judged::ProducerMissing(input)
+    } else if let Some(input) = unknown {
+        Judged::SchemaUnknown(input)
+    } else {
+        Judged::Ready(producers)
     })
 }
 
@@ -115,8 +133,11 @@ fn judge_producer(input: &GatewayIngressEntry, robots: &[RobotCatalog]) -> CliRe
         }
         candidates.push((robot, key, entries[0]));
     }
+    if candidates.is_empty() && any_unanswered(robots) {
+        return Ok(Selection::ProducerMissing);
+    }
     if candidates.len() != 1 {
-        return Err(CliError::Validation(format!("graph ingress '{}': {} authorized producers found; start exactly one declared egress producer", input.topic, candidates.len())));
+        return Err(missing_producer_error(input, candidates.len()));
     }
     let (robot, key, entry) = candidates[0];
     let policy = entry.egress_qos.as_ref().ok_or_else(|| {
@@ -146,30 +167,31 @@ fn judge_producer(input: &GatewayIngressEntry, robots: &[RobotCatalog]) -> CliRe
     }))
 }
 
-fn any_answered(robots: &[RobotCatalog]) -> bool {
+fn any_unanswered(robots: &[RobotCatalog]) -> bool {
     robots.iter().any(|robot| {
         robot
             .catalog
             .as_ref()
-            .is_some_and(|catalog| catalog.error.is_none())
+            .is_none_or(|catalog| catalog.error.is_some())
     })
 }
 
 /// A robot fills a catalog entry's schema hash from a message the producer
 /// publishes within a short per-catalog budget, so a catalog can list a live
 /// single writer with no hash and a later catalog can name it. Discovery has
-/// settled when no robot is known, or when a robot answered and the snapshot
-/// either refuses some declared input or names every hash it needs.
+/// settled when no declared input is waiting on an unanswered robot or a
+/// missing schema hash: either every input is ready or some input is refused.
 fn discovery_settled(inputs: &[GatewayIngressEntry], robots: &[RobotCatalog]) -> bool {
-    robots.is_empty()
-        || (any_answered(robots)
-            && !matches!(judge_inputs(inputs, robots), Ok(Judged::SchemaUnknown(_))))
+    !matches!(
+        judge_inputs(inputs, robots),
+        Ok(Judged::ProducerMissing(_) | Judged::SchemaUnknown(_))
+    )
 }
 
 /// Reads catalogs until discovery settles or `deadline` passes. At the deadline
-/// a last read in which no robot returned a catalog is replaced by the latest
-/// answered one, which says more about why the inputs are unresolved; a robot's
-/// refusal in the last read is kept.
+/// a last read that lost a producer to an unanswered robot is replaced by the
+/// latest snapshot where only a schema hash was missing, which says more about
+/// why the inputs are unresolved; a robot's refusal in the last read is kept.
 fn discover_until_settled(
     inputs: &[GatewayIngressEntry],
     graph: &str,
@@ -177,7 +199,7 @@ fn discover_until_settled(
     cancelled: &impl Fn() -> bool,
     mut discover: impl FnMut() -> CliResult<RemoteCatalogs>,
 ) -> CliResult<RemoteCatalogs> {
-    let mut answered_before = None;
+    let mut schema_unknown_before = None;
     let mut waiting = false;
     loop {
         check_cancelled(cancelled)?;
@@ -185,10 +207,19 @@ fn discover_until_settled(
         if discovery_settled(inputs, &catalogs.robots) {
             return Ok(catalogs);
         }
+        let schema_unknown = matches!(
+            judge_inputs(inputs, &catalogs.robots),
+            Ok(Judged::SchemaUnknown(_))
+        );
         if discovery_now() >= deadline {
-            let reached = catalogs.robots.iter().any(|robot| robot.catalog.is_some());
-            return Ok(match answered_before {
-                Some(earlier) if !reached => earlier,
+            let has_refusal = catalogs.robots.iter().any(|robot| {
+                robot
+                    .catalog
+                    .as_ref()
+                    .is_some_and(|catalog| catalog.error.is_some())
+            });
+            return Ok(match schema_unknown_before {
+                Some(earlier) if !has_refusal && !schema_unknown => earlier,
                 _ => catalogs,
             });
         }
@@ -200,8 +231,8 @@ fn discover_until_settled(
                 "graph ingress discovery is waiting for a robot to answer or for a producer schema hash"
             );
         }
-        if any_answered(&catalogs.robots) {
-            answered_before = Some(catalogs);
+        if schema_unknown {
+            schema_unknown_before = Some(catalogs);
         }
         discovery_pause(Duration::from_millis(100));
     }
@@ -1426,5 +1457,203 @@ mod tests {
             panic!("a failed discovery must pass its error through");
         };
         assert_eq!(failed.to_string(), "directory unavailable");
+    }
+
+    fn unrelated_robot(route: &str) -> RobotCatalog {
+        let mut source = robot(route);
+        let entry = &mut source.catalog.as_mut().unwrap().entries[0];
+        entry.topic = "/other/topic".into();
+        entry.egress_qos.as_mut().unwrap().topic = "/other/topic".into();
+        source
+    }
+
+    #[test]
+    fn discovery_retries_when_the_producer_misses_a_read_while_another_robot_answers() {
+        let mut sequence = vec![
+            snapshot(vec![unrelated_robot("other-robot"), robot("paired-camera")]),
+            snapshot(vec![
+                unrelated_robot("other-robot"),
+                with_schema("paired-camera", None),
+            ]),
+            snapshot(vec![unrelated_robot("other-robot"), unreachable_robot()]),
+        ];
+        let mut reads = 0;
+        let catalogs = discover_until_settled(
+            &[input()],
+            "ingress",
+            Instant::now() + Duration::from_secs(60),
+            &|| false,
+            || {
+                reads += 1;
+                Ok(sequence
+                    .pop()
+                    .expect("discovery read past the settled catalog"))
+            },
+        )
+        .unwrap();
+        assert_eq!(reads, 3);
+        assert_eq!(
+            select_one(&catalogs.robots).unwrap(),
+            Producer {
+                topic: "/camera/vector".into(),
+                route: "paired-camera".into(),
+                key: [3; 32],
+                schema_hash: 7,
+            }
+        );
+    }
+
+    #[test]
+    fn multi_robot_discovery_settles_on_refusals_and_ignores_unanswered_non_producers() {
+        let inputs = [input()];
+        let refused_producer = || {
+            let mut source = robot("paired-camera");
+            source.catalog.as_mut().unwrap().error = Some("not paired".into());
+            source
+        };
+        let mut unreached_other = robot("other-robot");
+        unreached_other.catalog = None;
+        for _ in 0..2 {
+            // Producer missed a read or refused while another robot answered -> keep waiting.
+            assert!(!discovery_settled(
+                &inputs,
+                &[unrelated_robot("other-robot"), unreachable_robot()]
+            ));
+            assert!(!discovery_settled(
+                &inputs,
+                &[unrelated_robot("other-robot"), refused_producer()]
+            ));
+            // Every robot answered and none offers the topic -> settle at once.
+            assert!(discovery_settled(
+                &inputs,
+                &[unrelated_robot("other-a"), unrelated_robot("other-b")]
+            ));
+            // Producer answered while another robot did not -> settle at once (ignore it).
+            assert!(discovery_settled(
+                &inputs,
+                &[robot("paired-camera"), unreached_other.clone()]
+            ));
+            // Two robots offer the same topic even while a third did not answer -> refuse at once.
+            assert!(discovery_settled(
+                &inputs,
+                &[robot("a"), robot("b"), unreached_other.clone()]
+            ));
+            // A refused input settles immediately even if another input is missing from an unanswered robot.
+            let best_effort_other = with_best_effort_arm(unrelated_robot("other-robot"));
+            for pair in [[input(), arm_input()], [arm_input(), input()]] {
+                assert!(discovery_settled(
+                    &pair,
+                    &[best_effort_other.clone(), unreachable_robot()]
+                ));
+                assert_eq!(
+                    select_producers(&pair, &[best_effort_other.clone(), unreachable_robot()])
+                        .unwrap_err()
+                        .to_string(),
+                    "graph ingress '/arm/state': authenticated wire ingress requires a declared \
+                     reliable producer policy"
+                );
+            }
+        }
+    }
+
+    #[test]
+    fn multi_robot_discovery_at_deadline_keeps_schema_unknown_or_last_refusal() {
+        let _clock = ScriptedDiscoveryClock::start();
+        // Producer never answers while another robot answers -> waits to deadline, 0 producers.
+        let deadline = discovery_now() + Duration::from_secs(1);
+        let mut reads = 0;
+        let catalogs = discover_until_settled(&[input()], "ingress", deadline, &|| false, || {
+            reads += 1;
+            Ok(snapshot(vec![
+                unrelated_robot("other-robot"),
+                unreachable_robot(),
+            ]))
+        })
+        .unwrap();
+        assert_eq!(reads, 11);
+        assert_eq!(discovery_now(), deadline);
+        assert!(select_one(&catalogs.robots)
+            .unwrap_err()
+            .to_string()
+            .contains("0 authorized producers"));
+
+        // Producer refuses with "not paired" while another robot answers -> waits to deadline, keeps refusal.
+        let deadline = discovery_now() + Duration::from_secs(1);
+        let mut reads = 0;
+        let catalogs = discover_until_settled(&[input()], "ingress", deadline, &|| false, || {
+            reads += 1;
+            let mut refused = robot("paired-camera");
+            refused.catalog.as_mut().unwrap().error = Some("not paired".into());
+            Ok(snapshot(vec![unrelated_robot("other-robot"), refused]))
+        })
+        .unwrap();
+        assert_eq!(reads, 11);
+        assert_eq!(
+            catalogs.robots[1]
+                .catalog
+                .as_ref()
+                .unwrap()
+                .error
+                .as_deref(),
+            Some("not paired")
+        );
+
+        // Producer reported unknown schema, then missed the final read while another robot answered -> keeps unknown schema.
+        let deadline = discovery_now() + Duration::from_secs(2);
+        let mut reads = 0;
+        let catalogs = discover_until_settled(&[input()], "ingress", deadline, &|| false, || {
+            reads += 1;
+            match reads {
+                1 => Ok(snapshot(vec![
+                    unrelated_robot("other-robot"),
+                    with_schema("paired-camera", None),
+                ])),
+                2 => {
+                    advance_discovery_clock_to(deadline);
+                    Ok(snapshot(vec![
+                        unrelated_robot("other-robot"),
+                        unreachable_robot(),
+                    ]))
+                }
+                _ => panic!("discovery read again past its deadline"),
+            }
+        })
+        .unwrap();
+        assert_eq!(reads, 2);
+        assert!(select_one(&catalogs.robots)
+            .unwrap_err()
+            .to_string()
+            .contains("producer schema is unknown"));
+
+        // Producer reported unknown schema, then refused at the deadline while another robot answered -> keeps refusal.
+        let deadline = discovery_now() + Duration::from_secs(2);
+        let mut reads = 0;
+        let catalogs = discover_until_settled(&[input()], "ingress", deadline, &|| false, || {
+            reads += 1;
+            match reads {
+                1 => Ok(snapshot(vec![
+                    unrelated_robot("other-robot"),
+                    with_schema("paired-camera", None),
+                ])),
+                2 => {
+                    advance_discovery_clock_to(deadline);
+                    let mut refused = robot("paired-camera");
+                    refused.catalog.as_mut().unwrap().error = Some("not paired".into());
+                    Ok(snapshot(vec![unrelated_robot("other-robot"), refused]))
+                }
+                _ => panic!("discovery read again past its deadline"),
+            }
+        })
+        .unwrap();
+        assert_eq!(reads, 2);
+        assert_eq!(
+            catalogs.robots[1]
+                .catalog
+                .as_ref()
+                .unwrap()
+                .error
+                .as_deref(),
+            Some("not paired")
+        );
     }
 }

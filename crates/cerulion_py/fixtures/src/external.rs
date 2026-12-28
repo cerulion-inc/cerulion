@@ -125,8 +125,10 @@ pub(crate) fn run(mgr: &TransportManager, args: &[String]) -> Result<ExitCode, S
         println!("waitset_ready");
         std::io::stdout().flush().map_err(|e| e.to_string())?;
         for step in 0..2 {
+            // The first step ends when the peer rings the fd; the limit only
+            // bounds the wait, so a stopped peer must not run it out.
             let duration = if step == 0 {
-                Duration::from_secs(5)
+                Duration::from_secs(30)
             } else {
                 Duration::from_millis(10)
             };

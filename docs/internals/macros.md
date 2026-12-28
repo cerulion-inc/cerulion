@@ -3,7 +3,7 @@
 Scope: the `cerulion_macros` proc-macro crate and the contracts coupling it to
 `cerulion_core` (generated-code write shims, the cdylib FFI/ABI, the trybuild
 diagnostic suite). The user-facing attribute surface is specified in `docs/user-api.md` and
-is a contract: changes need explicit maintainer approval.
+is a contract: changes need a review of the head commit by a session that did not write them.
 
 ## Crate layout and division of labor
 

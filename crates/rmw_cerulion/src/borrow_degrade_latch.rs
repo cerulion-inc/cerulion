@@ -95,16 +95,18 @@ fn observe_success(latch: &Mutex<FailureRegimeLatch>) -> (Option<u64>, u64) {
 fn headline(kind: BorrowDegrade) -> &'static str {
     match kind {
         BorrowDegrade::WindowUnavailable => {
-            "windowed borrow could not arm a window (another outstanding borrow \
-             already holds this thread's window, or the thread is tearing down) — \
-             the fill went to the heap and this publish COPIED; publish or return \
-             the other loan first to restore zero-copy"
+            "windowed borrow could not arm a window, so the fill went to the heap \
+             and this publish COPIED. Either another outstanding borrow holds this thread's \
+             window (publish or return that loan to restore zero-copy), the thread is exiting, \
+             the thread's window was poisoned by a mid-borrow fork, or thread-exit cleanup \
+             could not be registered (the process may be out of pthread keys or memory)"
         }
         BorrowDegrade::Escaped => {
-            "windowed publish COPIED escaped storage — a forgeable member's fill \
-             did not land in the borrow window (another thread's fill, growth past \
-             the reserved tail, or a foreign allocator); the frame is correct, at \
-             the cost of a copy"
+            "windowed publish COPIED escaped storage: a forgeable member's fill \
+             did not land in the borrow window (another thread's fill, growth past the \
+             reserved tail, a realloc out of the window, a foreign allocator, an \
+             element-misaligned landing, or no memory left to track the window's \
+             allocations); the frame is correct, at the cost of a copy"
         }
         BorrowDegrade::GapExcess => {
             "windowed publish fell back to a tight COPY frame — the adopted layout \
@@ -236,5 +238,36 @@ pub(crate) fn report_wrong_thread_return_healed(latch: &Mutex<FailureRegimeLatch
             total_failures = total,
             "held slot(s) released — the borrowing thread's sweep self-healed"
         );
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn window_unavailable_headline_lists_every_cause_without_typographic_dashes() {
+        let got = headline(BorrowDegrade::WindowUnavailable);
+        let expected = "windowed borrow could not arm a window, so the fill went to the heap \
+             and this publish COPIED. Either another outstanding borrow holds this thread's \
+             window (publish or return that loan to restore zero-copy), the thread is exiting, \
+             the thread's window was poisoned by a mid-borrow fork, or thread-exit cleanup \
+             could not be registered (the process may be out of pthread keys or memory)";
+        assert_eq!(got, expected);
+        assert!(!got.contains('\u{2014}'));
+        assert!(!got.contains('\u{2013}'));
+    }
+
+    #[test]
+    fn escaped_headline_lists_every_cause_without_typographic_dashes() {
+        let got = headline(BorrowDegrade::Escaped);
+        let expected = "windowed publish COPIED escaped storage: a forgeable member's fill \
+             did not land in the borrow window (another thread's fill, growth past the \
+             reserved tail, a realloc out of the window, a foreign allocator, an \
+             element-misaligned landing, or no memory left to track the window's \
+             allocations); the frame is correct, at the cost of a copy";
+        assert_eq!(got, expected);
+        assert!(!got.contains('\u{2014}'));
+        assert!(!got.contains('\u{2013}'));
     }
 }

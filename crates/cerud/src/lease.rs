@@ -2,8 +2,8 @@
 //! The control-lease / deadman / e-stop state machine (PURE).
 //!
 //! One actuation lease holder at a time, always visible. A holder must renew
-//! within the deadman window or the deadman fires and the robot enters the
-//! safe frame. A higher-role challenger may steal the lease. And e-stop is a
+//! within the deadman window or the lease lapses and is freed. A lapse sends
+//! no stop to the robot. A higher-role challenger may steal the lease. And e-stop is a
 //! PERMISSION FLOOR — **any** paired session may engage it, it is never
 //! lease-gated, and it always wins (no actuation while engaged).
 //!
@@ -104,8 +104,8 @@ pub enum EstopState {
     Engaged { by: String },
 }
 
-/// The safe frame the deadman/e-stop drives the robot into (a placeholder
-/// marker — its contents are ROBOT_CONFIRM).
+/// A placeholder description reported with a deadman or e-stop result (its
+/// contents are ROBOT_CONFIRM). Nothing publishes it to the robot.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct SafeFrame {
     /// A human-readable description (ROBOT_CONFIRM placeholder).
@@ -159,7 +159,7 @@ pub enum AcquireOutcome {
 pub struct DeadmanFired {
     /// The session whose missed renewal tripped the deadman.
     pub lapsed_session: String,
-    /// The safe frame the robot enters.
+    /// The placeholder safe frame description reported with the event.
     pub safe_frame: SafeFrame,
 }
 
@@ -477,8 +477,9 @@ impl ControlLease {
     }
 
     /// Poll the deadman. If a holder exists and has not renewed within its
-    /// TTL window, the deadman fires: the safe frame is entered and the lease is
-    /// dropped. A second poll returns `None` (it already fired).
+    /// TTL window, the deadman fires: the lease is dropped and the event
+    /// carries the placeholder safe frame description. Nothing acts on the
+    /// event to stop the robot. A second poll returns `None` (it already fired).
     pub fn poll_deadman(&mut self, now_ns: u64) -> Option<DeadmanFired> {
         let fired = self.holder.as_ref().is_some_and(|h| h.is_expired(now_ns));
         if fired {
@@ -494,7 +495,8 @@ impl ControlLease {
 
     /// Engage e-stop. The PERMISSION FLOOR: any session may engage it, it is
     /// never lease-gated, and it always wins. Idempotent (re-engaging keeps
-    /// the original engager). Returns the safe frame that is now in force.
+    /// the original engager). Returns a placeholder safe frame; nothing
+    /// enforces it.
     pub fn engage_estop(&mut self, session: &str) -> SafeFrame {
         if let EstopState::Clear = self.estop {
             self.estop = EstopState::Engaged {

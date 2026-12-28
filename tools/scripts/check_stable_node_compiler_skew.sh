@@ -4,7 +4,7 @@ set -euo pipefail
 repo_root=$(cd "$(dirname "$0")/../.." && pwd)
 cd "$repo_root"
 node_toolchain=${CERULION_ABI_NODE_TOOLCHAIN:-1.95.0}
-host_toolchain=${CERULION_ABI_HOST_TOOLCHAIN:-stable}
+host_toolchain=${CERULION_ABI_HOST_TOOLCHAIN:-$(bash tools/ci/read_rust_stable.sh)}
 abi_target_root=${CERULION_ABI_TARGET_ROOT:?set a dedicated target root for the compiler-skew check}
 node_target="$abi_target_root/node"
 host_target=${CERULION_ABI_HOST_TARGET:-"$abi_target_root/host"}

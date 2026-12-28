@@ -634,3 +634,259 @@ fn non_utf8_no_color_and_ci_values_still_force_plain_output() {
         "non-UTF-8 CI must disable animation"
     );
 }
+
+#[test]
+fn motion_guard_counts_wrapped_demo_rows_at_widths_41_40_and_20() {
+    let cfg = StyleConfig::truecolor(Theme::Dark);
+    let frame0 = build_motion_demo_frame(&cfg, 0, 20);
+    let frame1 = build_motion_demo_frame(&cfg, 1, 20);
+
+    // The ASCII demo frames are 26, 40, and 47 columns wide.
+    // At 45, 41, and 40 cols the third line wraps to 2 rows (total 4 -> rewind 3).
+    // At 20 cols lines wrap to 2 + 2 + 3 = 7 rows (total 7 -> rewind 6).
+    for &(cols, expected_rewind) in &[(45usize, 3usize), (41, 3), (40, 3), (20, 6)] {
+        let mut buf = Vec::new();
+        {
+            let mut guard = MotionGuard::new(&mut buf, &cfg).with_width(cols);
+            guard.draw_frame(&frame0).expect("frame 0");
+            guard.draw_frame(&frame1).expect("frame 1");
+            guard.finish().expect("finish");
+        }
+        let out = String::from_utf8(buf).expect("valid utf8");
+        let needle = format!("\x1b[{expected_rewind}A\r\x1b[J");
+        assert!(
+            out.contains(&needle),
+            "cols={cols}: expected rewind sequence {needle:?}, got: {out:?}"
+        );
+    }
+}
+
+#[test]
+fn parse_stty_size_cols_handles_valid_and_invalid_inputs() {
+    assert_eq!(motion::parse_stty_size_cols("24 80\n"), Some(80));
+    assert_eq!(motion::parse_stty_size_cols("120 41\r\n"), Some(41));
+    assert_eq!(motion::parse_stty_size_cols("40 20"), Some(20));
+    assert_eq!(motion::parse_stty_size_cols("24 0\n"), None);
+    assert_eq!(motion::parse_stty_size_cols("0 0"), None);
+    assert_eq!(motion::parse_stty_size_cols("24"), None);
+    assert_eq!(motion::parse_stty_size_cols(""), None);
+    assert_eq!(motion::parse_stty_size_cols("garbage text"), None);
+}
+
+#[test]
+fn parse_welcome_args_reports_bad_flags_and_sanitizes_control_chars() {
+    use std::ffi::OsString;
+
+    let base = StyleConfig::plain_unicode();
+
+    // Happy path
+    let (cfg, demo) = entry::parse_welcome_args(
+        &[
+            OsString::from("--theme"),
+            OsString::from("light"),
+            OsString::from("--ascii"),
+            OsString::from("--demo"),
+        ],
+        base,
+    )
+    .expect("valid flags");
+    assert_eq!(cfg.theme, Theme::Light);
+    assert!(!cfg.unicode);
+    assert!(demo);
+
+    // Unknown flag
+    let err = entry::parse_welcome_args(&[OsString::from("--bogus")], base).unwrap_err();
+    assert_eq!(
+        err,
+        "error: unknown option '--bogus' for __welcome; supported options: --theme dark|light, --dark, --light, --ascii, --demo"
+    );
+
+    // Missing --theme value
+    let err = entry::parse_welcome_args(&[OsString::from("--theme")], base).unwrap_err();
+    assert_eq!(
+        err,
+        "error: missing value for --theme; supported options: --theme dark|light, --dark, --light, --ascii, --demo"
+    );
+
+    // Unknown --theme value
+    let err =
+        entry::parse_welcome_args(&[OsString::from("--theme"), OsString::from("sepia")], base)
+            .unwrap_err();
+    assert_eq!(
+        err,
+        "error: unknown --theme value 'sepia'; supported options: --theme dark|light, --dark, --light, --ascii, --demo"
+    );
+
+    // Adversarial control characters in bad flag stay single-line and ESC-free
+    let err =
+        entry::parse_welcome_args(&[OsString::from("--bad\x1b[31m\nline")], base).unwrap_err();
+    assert!(!err.as_bytes().contains(&0x1b));
+    assert!(!err.contains('\n'));
+    assert!(err.contains("supported options: --theme dark|light, --dark, --light, --ascii, --demo"));
+}
+
+#[test]
+fn motion_demo_frames_use_only_single_cell_ascii_glyphs() {
+    let cfg = StyleConfig::truecolor(Theme::Dark);
+    assert!(
+        cfg.unicode,
+        "precondition: the dark truecolor config allows Unicode"
+    );
+    for step in 0..=20 {
+        for line in build_motion_demo_frame(&cfg, step, 20) {
+            assert!(
+                line.is_ascii(),
+                "step={step}: animated demo frame must use single-cell ASCII glyphs, got {line:?}"
+            );
+        }
+    }
+}
+
+#[test]
+fn screen_rows_ignore_locale_for_ambiguous_glyphs() {
+    // Block glyphs are East Asian Ambiguous. They count as one cell whatever
+    // the shell locale says, so 24 of them occupy two rows at 20 columns.
+    let line = "\u{2588}".repeat(24);
+    assert_eq!(motion::line_screen_rows(&line, Some(20)), 2);
+    // CJK ideographs are wide on every terminal.
+    assert_eq!(
+        motion::line_screen_rows(&"\u{6F22}".repeat(10), Some(20)),
+        1
+    );
+}
+
+/// Replay the demo stream on a screen of the given width where every character
+/// takes one cell. Returns the final rows, the row where the cursor was hidden,
+/// and how many cursor-up moves went above that row.
+fn replay_single_cell_screen(stream: &str, cols: usize) -> (Vec<String>, usize, usize) {
+    let mut lines: Vec<Vec<char>> = vec![Vec::new()];
+    let mut row = 0usize;
+    let mut col = 0usize;
+    let mut pending_wrap = false;
+    let mut animation_start: Option<usize> = None;
+    let mut over_rewinds = 0usize;
+    let mut chars = stream.chars().peekable();
+    while let Some(ch) = chars.next() {
+        if ch == '\x1b' && chars.peek() == Some(&'[') {
+            chars.next();
+            let mut params = String::new();
+            let mut final_ch = None;
+            for c in chars.by_ref() {
+                if ('@'..='~').contains(&c) {
+                    final_ch = Some(c);
+                    break;
+                }
+                params.push(c);
+            }
+            match final_ch {
+                Some('l') if params == "?25" => {
+                    animation_start.get_or_insert(row);
+                }
+                Some('A') => {
+                    let count = params.parse::<usize>().unwrap_or(1).max(1);
+                    if let Some(start) = animation_start {
+                        if count > row.saturating_sub(start) {
+                            over_rewinds += 1;
+                        }
+                    }
+                    row = row.saturating_sub(count);
+                    pending_wrap = false;
+                }
+                Some('J') if params.parse::<usize>().unwrap_or(0) == 0 => {
+                    lines[row].truncate(col);
+                    lines.truncate(row + 1);
+                    pending_wrap = false;
+                }
+                Some('K') if params.parse::<usize>().unwrap_or(0) == 2 => {
+                    lines[row].clear();
+                    pending_wrap = false;
+                }
+                _ => {}
+            }
+            continue;
+        }
+        match ch {
+            '\r' => {
+                col = 0;
+                pending_wrap = false;
+            }
+            '\n' => {
+                row += 1;
+                if lines.len() <= row {
+                    lines.resize_with(row + 1, Vec::new);
+                }
+                pending_wrap = false;
+                col = 0;
+            }
+            _ => {
+                if pending_wrap {
+                    row += 1;
+                    col = 0;
+                    pending_wrap = false;
+                    if lines.len() <= row {
+                        lines.resize_with(row + 1, Vec::new);
+                    }
+                }
+                if lines.len() <= row {
+                    lines.resize_with(row + 1, Vec::new);
+                }
+                let line = &mut lines[row];
+                if col >= line.len() {
+                    line.resize(col + 1, ' ');
+                }
+                line[col] = ch;
+                if col + 1 == cols {
+                    pending_wrap = true;
+                } else {
+                    col += 1;
+                }
+            }
+        }
+    }
+    let screen = lines
+        .into_iter()
+        .map(|r| r.into_iter().collect::<String>().trim_end().to_owned())
+        .collect();
+    (screen, animation_start.unwrap_or(0), over_rewinds)
+}
+
+#[test]
+fn japanese_locale_demo_never_rewinds_above_the_animation_on_single_cell_screens() {
+    // A Japanese shell locale does not make the terminal draw East Asian
+    // Ambiguous glyphs two cells wide. Draw the demo below a stand-in for the
+    // welcome card, replay it on a single-cell screen, and check that no
+    // redraw moves above the animation or erases the lines before it.
+    let cfg = StyleConfig::truecolor(Theme::Dark);
+    for cols in [45usize, 41, 40, 31, 20] {
+        let mut buf = Vec::new();
+        buf.extend_from_slice(b"welcome card row 1\nwelcome card row 2\nWorkspace ready\n\n");
+        {
+            let mut guard = MotionGuard::new(&mut buf, &cfg).with_width(cols);
+            for step in 0..=20 {
+                let frame = build_motion_demo_frame(&cfg, step, 20);
+                guard.draw_frame(&frame).expect("frame");
+            }
+            guard.finish().expect("finish");
+        }
+        let out = String::from_utf8(buf).expect("valid utf8");
+        let (screen, animation_start, over_rewinds) = replay_single_cell_screen(&out, cols);
+        assert!(
+            animation_start >= 4,
+            "cols={cols}: animation starts below the card, got {animation_start}"
+        );
+        assert_eq!(
+            over_rewinds, 0,
+            "cols={cols}: a redraw moved above the animation:\n{screen:#?}"
+        );
+        assert_eq!(
+            &screen[..animation_start],
+            &[
+                "welcome card row 1",
+                "welcome card row 2",
+                "Workspace ready",
+                ""
+            ],
+            "cols={cols}: output above the demo changed:\n{screen:#?}"
+        );
+    }
+}

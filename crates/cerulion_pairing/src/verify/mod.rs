@@ -455,12 +455,15 @@ impl EpochSyncWire {
 /// — the type system forbids it:
 ///
 /// A token is minted only for a **claimed** robot and a subject that is **not
-/// revoked** — neither by the current epoch nor by a sticky owner "revoke-now"
-/// (an owner-revoked leaf is refused at [`TrustStore::verify_new_pairing`], not
-/// silently minted). Holding one therefore reflects the subject's pairability at
-/// mint time. Persistence is gated a second time: [`TrustStore::establish_pairing`]
-/// independently refuses on an unclaimed robot, so a token minted while claimed
-/// cannot be replayed after a `factory_reset` returned the robot to unclaimed.
+/// revoked**: neither by the current epoch nor by a sticky per-account owner
+/// "revoke-now" (an owner-revoked leaf is refused at
+/// [`TrustStore::verify_new_pairing`], not silently minted). Holding one
+/// therefore reflects the subject's pairability at mint time. Persistence is
+/// gated a second time: [`TrustStore::establish_pairing`] independently refuses
+/// on an unclaimed robot (so a token minted while claimed cannot be replayed
+/// after a `factory_reset`), and if the owner revoked the subject after the
+/// token was minted, any row written or updated from it stays revoked until
+/// [`TrustStore::owner_readmit`].
 ///
 /// ```compile_fail
 /// use cerulion_pairing::verify::VerifiedPairing;

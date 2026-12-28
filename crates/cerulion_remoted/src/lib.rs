@@ -147,6 +147,7 @@ pub use estop_lease::EstopLease;
 pub use flashback::{EstopCaptureAsk, TransportAsk};
 pub use host::{
     BoundPlane, EmbeddedEstopHook, EmbeddedTeleopProfile, KeyFiles, KeyProvider, RemotePlane,
+    ShutdownFlag,
 };
 pub use local_schema::SchemaSource;
 pub use ops::OpsServing;

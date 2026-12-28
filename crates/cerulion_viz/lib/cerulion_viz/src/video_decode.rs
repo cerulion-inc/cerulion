@@ -314,88 +314,6 @@ pub fn classify_blob_load(path: PathBuf, loaded: Result<(), String>, exists: boo
     }
 }
 
-#[cfg(test)]
-mod backend_tests {
-    use super::*;
-
-    /// THE UNLOADABLE-BLOB ORACLE: a blob that is PRESENT but unloadable must reach
-    /// the fallback, exactly like an absent one.
-    ///
-    /// A rule gated on `exists()` reports a usable
-    /// backend for this case, every access unit then fails at decoder creation, and the sink
-    /// renders NOTHING — a black pane forever, on precisely the state a
-    /// partially-completed fetch leaves behind, while an ABSENT blob renders
-    /// fine through the fallback. The inversion is what makes it the headline.
-    #[test]
-    fn a_present_but_unloadable_blob_is_unavailable_not_usable() {
-        let path = PathBuf::from("/tmp/not-a-cisco-release.so");
-
-        let present_broken =
-            classify_blob_load(path.clone(), Err("InvalidHash(deadbeef)".into()), true);
-        match &present_broken {
-            Backend::Unavailable(why) => {
-                assert!(
-                    why.contains("present but could NOT be loaded"),
-                    "the message must distinguish broken from absent: {why}"
-                );
-                assert!(why.contains("InvalidHash"), "carry the cause: {why}");
-                assert!(
-                    why.contains(&path.display().to_string()),
-                    "name the path: {why}"
-                );
-            }
-            other => panic!("a present-but-unloadable blob must be Unavailable, got {other:?}"),
-        }
-
-        // The absent case is ALSO Unavailable, with its own message — and the two
-        // being distinguishable is the point of keeping `exists` at all.
-        let absent = classify_blob_load(path.clone(), Err("No such file".into()), false);
-        match &absent {
-            Backend::Unavailable(why) => assert!(
-                why.contains("is not cached at") && !why.contains("could NOT be loaded"),
-                "an absent blob gets the not-cached message: {why}"
-            ),
-            other => panic!("an absent blob must be Unavailable, got {other:?}"),
-        }
-        assert_ne!(
-            present_broken, absent,
-            "broken and absent must not collapse to one message"
-        );
-
-        // ANTI-TAUTOLOGY: a blob that LOADS is usable, so the arms above are not
-        // satisfied by a function that refuses everything.
-        assert_eq!(
-            classify_blob_load(path.clone(), Ok(()), true),
-            Backend::CiscoBlob(path),
-            "a loadable blob is the one path to a usable backend"
-        );
-    }
-
-    /// `exists` chooses the MESSAGE and never the verdict — the property that
-    /// makes a stat race harmless (a file deleted between the load attempt and the
-    /// check still yields a fallback, just the other wording).
-    #[test]
-    fn existence_only_selects_the_message_never_the_verdict() {
-        let path = PathBuf::from("/tmp/race.so");
-        for exists in [true, false] {
-            assert!(
-                matches!(
-                    classify_blob_load(path.clone(), Err("boom".into()), exists),
-                    Backend::Unavailable(_)
-                ),
-                "a load failure is Unavailable whatever `exists` says (exists={exists})"
-            );
-            assert!(
-                matches!(
-                    classify_blob_load(path.clone(), Ok(()), exists),
-                    Backend::CiscoBlob(_)
-                ),
-                "a load success is usable whatever `exists` says (exists={exists})"
-            );
-        }
-    }
-}
-
 /// Build the decoder API for a resolved backend.
 ///
 /// The blob arm goes through the CHECKSUM-verifying constructor, never the
@@ -1267,5 +1185,87 @@ fn report_decode_failure(input: &str, key: StreamKey, error: &str, state: &mut S
             "cerulion_viz: this rendition is STILL failing to decode — nothing has rendered on it \
              since the first failure"
         ),
+    }
+}
+
+#[cfg(test)]
+mod backend_tests {
+    use super::*;
+
+    /// THE UNLOADABLE-BLOB ORACLE: a blob that is PRESENT but unloadable must reach
+    /// the fallback, exactly like an absent one.
+    ///
+    /// A rule gated on `exists()` reports a usable
+    /// backend for this case, every access unit then fails at decoder creation, and the sink
+    /// renders NOTHING, a black pane forever, on precisely the state a
+    /// partially-completed fetch leaves behind, while an ABSENT blob renders
+    /// fine through the fallback. The inversion is what makes it the headline.
+    #[test]
+    fn a_present_but_unloadable_blob_is_unavailable_not_usable() {
+        let path = PathBuf::from("/tmp/not-a-cisco-release.so");
+
+        let present_broken =
+            classify_blob_load(path.clone(), Err("InvalidHash(deadbeef)".into()), true);
+        match &present_broken {
+            Backend::Unavailable(why) => {
+                assert!(
+                    why.contains("present but could NOT be loaded"),
+                    "the message must distinguish broken from absent: {why}"
+                );
+                assert!(why.contains("InvalidHash"), "carry the cause: {why}");
+                assert!(
+                    why.contains(&path.display().to_string()),
+                    "name the path: {why}"
+                );
+            }
+            other => panic!("a present-but-unloadable blob must be Unavailable, got {other:?}"),
+        }
+
+        // The absent case is ALSO Unavailable, with its own message, and the two
+        // being distinguishable is the point of keeping `exists` at all.
+        let absent = classify_blob_load(path.clone(), Err("No such file".into()), false);
+        match &absent {
+            Backend::Unavailable(why) => assert!(
+                why.contains("is not cached at") && !why.contains("could NOT be loaded"),
+                "an absent blob gets the not-cached message: {why}"
+            ),
+            other => panic!("an absent blob must be Unavailable, got {other:?}"),
+        }
+        assert_ne!(
+            present_broken, absent,
+            "broken and absent must not collapse to one message"
+        );
+
+        // ANTI-TAUTOLOGY: a blob that LOADS is usable, so the arms above are not
+        // satisfied by a function that refuses everything.
+        assert_eq!(
+            classify_blob_load(path.clone(), Ok(()), true),
+            Backend::CiscoBlob(path),
+            "a loadable blob is the one path to a usable backend"
+        );
+    }
+
+    /// `exists` chooses the MESSAGE and never the verdict, the property that
+    /// makes a stat race harmless (a file deleted between the load attempt and the
+    /// check still yields a fallback, just the other wording).
+    #[test]
+    fn existence_only_selects_the_message_never_the_verdict() {
+        let path = PathBuf::from("/tmp/race.so");
+        for exists in [true, false] {
+            assert!(
+                matches!(
+                    classify_blob_load(path.clone(), Err("boom".into()), exists),
+                    Backend::Unavailable(_)
+                ),
+                "a load failure is Unavailable whatever `exists` says (exists={exists})"
+            );
+            assert!(
+                matches!(
+                    classify_blob_load(path.clone(), Ok(()), exists),
+                    Backend::CiscoBlob(_)
+                ),
+                "a load success is usable whatever `exists` says (exists={exists})"
+            );
+        }
     }
 }
