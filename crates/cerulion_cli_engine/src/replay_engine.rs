@@ -3957,6 +3957,9 @@ pub struct RecordedMessages {
 struct TopicStats {
     /// Total recorded frames on the topic (the count-violation verdict input).
     frame_count: usize,
+    /// Recorded frames on the topic whose wire header parses cleanly (the
+    /// `collect_topic_frame_index` budget count, at O(1) per topic).
+    wire_header_frames: u64,
     /// The largest recorded frame length (sizes the injection loan).
     max_frame_len: usize,
     /// The longest run of equal consecutive wire timestamps in file order —
@@ -3989,6 +3992,7 @@ impl TopicStats {
     fn new() -> Self {
         Self {
             frame_count: 0,
+            wire_header_frames: 0,
             max_frame_len: 0,
             max_burst: 0,
             seq_runs: Vec::new(),
@@ -4011,6 +4015,9 @@ impl TopicStats {
         self.frame_count += 1;
         self.max_frame_len = self.max_frame_len.max(frame.len());
         let header = WireHeader::read_from_buf(frame);
+        if header.is_some() {
+            self.wire_header_frames = self.wire_header_frames.saturating_add(1);
+        }
         if self.first_schema_hash.is_none() {
             // First parseable header wins — the recorded schema identity for the
             // drift preflight (later frames on one topic carry the same hash).
@@ -7642,8 +7649,14 @@ pub(crate) struct BagResimPrecheck {
     /// Refusal from any post-resume pre-execution gate (`classify_topics`,
     /// `validate_step_boundaries`, `build_rank_plans`, `mixed_start`,
     /// neutral `resolve_covered_range`, `validate_recording_consistency`,
-    /// `validate_stop_records`, or `RecordedMessages::from_reader`).
+    /// `validate_stop_records`, free-run neutral prepare budgets, or
+    /// `RecordedMessages::from_reader`).
     pub(crate) refusal: Option<String>,
+    /// Set when neutral replay eligibility depends on workspace node metadata
+    /// (for example `node_external` is absent in `recorder.json` and a
+    /// free-run prepare gate refusal depends on whether graph nodes are
+    /// external drivers): `(limiting_reason_code, message)`.
+    pub(crate) neutral_unknown: Option<(String, String)>,
     /// Refusal that applies ONLY to `--resim all --verify` (such as
     /// `CaptureNoProvenSteps` on a single-worker capture whose only
     /// boundary-only step has no recorded work or successor, or bag-only
@@ -7659,6 +7672,11 @@ pub(crate) struct BagResimPrecheck {
 
 /// Run replay's bag-only pre-execution validation gates without loading
 /// workspace node binaries or constructing a runtime.
+///
+/// When `skip_frame_materialization` is true (legacy 32-byte wire headers or
+/// earlier-hash remaps), inspection skips `RecordedMessages::from_reader_for_inspect`
+/// (`reader.user_frames()`) and runs only the non-materializing gates so
+/// independent replay refusals still surface as `unsupported`.
 pub(crate) fn precheck_bag_for_resim(
     reader: &Arc<BagReader>,
     config: &GraphConfig,
@@ -7666,13 +7684,18 @@ pub(crate) fn precheck_bag_for_resim(
     recorder: Option<&RecorderInfo>,
     record_health: &RecordHealthReport,
     coverage: Option<&RecordCoverage>,
+    skip_frame_materialization: bool,
 ) -> BagResimPrecheck {
     let mut out = BagResimPrecheck::default();
-    let recorded_messages = match RecordedMessages::from_reader_for_inspect(Arc::clone(reader)) {
-        Ok(m) => m,
-        Err(e) => {
-            out.refusal = Some(e.to_string());
-            return out;
+    let recorded_messages = if skip_frame_materialization {
+        None
+    } else {
+        match RecordedMessages::from_reader_for_inspect(Arc::clone(reader)) {
+            Ok(m) => Some(m),
+            Err(e) => {
+                out.refusal = Some(e.to_string());
+                return out;
+            }
         }
     };
     let trace = RecordedTrace::new(Arc::clone(reader));
@@ -7692,7 +7715,8 @@ pub(crate) fn precheck_bag_for_resim(
         config,
         &trace,
         node_ids,
-        &recorded_messages,
+        reader,
+        recorded_messages.as_ref(),
         coverage,
         record_health,
         None,
@@ -7728,7 +7752,8 @@ pub(crate) fn precheck_bag_for_resim(
                     config,
                     &trace,
                     node_ids,
-                    &recorded_messages,
+                    reader,
+                    recorded_messages.as_ref(),
                     coverage,
                     record_health,
                     None,
@@ -7763,12 +7788,16 @@ pub(crate) fn precheck_bag_for_resim(
         }
     };
 
-    let classes = match classify_topics(config, &recorded_messages, coverage, &drivers) {
-        Ok(c) => c,
-        Err(e) => {
-            out.refusal = Some(e.to_string());
-            return out;
+    let classes = if let Some(rm) = recorded_messages.as_ref() {
+        match classify_topics(config, rm, coverage, &drivers) {
+            Ok(c) => Some(c),
+            Err(e) => {
+                out.refusal = Some(e.to_string());
+                return out;
+            }
         }
+    } else {
+        None
     };
 
     let arc_node_ids: Vec<Arc<str>> = node_ids.iter().map(|s| Arc::from(s.as_str())).collect();
@@ -7812,7 +7841,7 @@ pub(crate) fn precheck_bag_for_resim(
     if coordination == CoordinationMode::FreeRun && plans.len() > 1 {
         if let Some(start) = cerulion_core::flashback::resim::mixed_start(&rank_first_steps) {
             if coverage.is_some_and(|c| c.window_capture)
-                || crate::replay_state::is_flashback_capture(&recorded_messages.reader)
+                || crate::replay_state::is_flashback_capture(reader)
             {
                 out.refusal = Some(start.sentence());
                 return out;
@@ -7820,76 +7849,81 @@ pub(crate) fn precheck_bag_for_resim(
         }
     }
 
-    let derived_tail_topics: BTreeSet<String> =
-        if rank_count > 1 && coordination == CoordinationMode::Lockstep {
-            produced_topic_ranks(config, &rank_tables)
-                .into_iter()
-                .filter_map(|(topic, rank)| match rank {
-                    ProducingRank::Rank(rank) if rank != 0 => Some(topic),
-                    _ => None,
-                })
-                .collect()
-        } else {
-            BTreeSet::new()
+    if let (Some(rm), Some(cls)) = (recorded_messages.as_ref(), classes.as_ref()) {
+        let derived_tail_topics: BTreeSet<String> =
+            if rank_count > 1 && coordination == CoordinationMode::Lockstep {
+                produced_topic_ranks(config, &rank_tables)
+                    .into_iter()
+                    .filter_map(|(topic, rank)| match rank {
+                        ProducingRank::Rank(rank) if rank != 0 => Some(topic),
+                        _ => None,
+                    })
+                    .collect()
+            } else {
+                BTreeSet::new()
+            };
+        let producing_rank = match coordination {
+            CoordinationMode::Lockstep => BTreeMap::new(),
+            CoordinationMode::FreeRun => produced_topic_ranks(config, &rank_tables),
         };
-    let producing_rank = match coordination {
-        CoordinationMode::Lockstep => BTreeMap::new(),
-        CoordinationMode::FreeRun => produced_topic_ranks(config, &rank_tables),
-    };
 
-    let neutral_covered = match resolve_covered_range(
-        &recorded_messages,
-        &trace,
-        &classes.produced,
-        coordination,
-        CoverageRanks {
-            count: rank_count,
-            boundary_only_final_step: None,
-        },
-        &derived_tail_topics,
-        &producing_rank,
-    ) {
-        Ok(c) => c,
-        Err(e) => {
-            out.refusal = Some(e.to_string());
-            return out;
-        }
-    };
-
-    if boundary_only_final_step.is_some() {
-        if let Err(e) = resolve_covered_range(
-            &recorded_messages,
+        let neutral_covered = match resolve_covered_range(
+            rm,
             &trace,
-            &classes.produced,
+            &cls.produced,
             coordination,
             CoverageRanks {
                 count: rank_count,
-                boundary_only_final_step,
+                boundary_only_final_step: None,
             },
             &derived_tail_topics,
             &producing_rank,
         ) {
-            out.verify_only_refusal = Some(e.to_string());
-        }
-    }
+            Ok(c) => c,
+            Err(e) => {
+                out.refusal = Some(e.to_string());
+                return out;
+            }
+        };
 
-    // Checks 3 and 4 skip each topic's `skipped_prefix` frames, which a
-    // bounded inspection did not establish. Over the bound, run only the
-    // trace checks (1 and 2), which do not depend on the resume.
-    let consistency = if bound_exceeded {
-        validate_recording_trace_order(&trace, rank_count)
-    } else {
-        validate_recording_consistency(
-            &trace,
-            rank_count,
-            &classes.produced,
-            &recorded_messages,
-            &skipped_prefix,
-            neutral_covered.as_ref(),
-            &producing_rank,
-        )
-    };
-    if let Err(e) = consistency {
+        if boundary_only_final_step.is_some() {
+            if let Err(e) = resolve_covered_range(
+                rm,
+                &trace,
+                &cls.produced,
+                coordination,
+                CoverageRanks {
+                    count: rank_count,
+                    boundary_only_final_step,
+                },
+                &derived_tail_topics,
+                &producing_rank,
+            ) {
+                out.verify_only_refusal = Some(e.to_string());
+            }
+        }
+
+        // Checks 3 and 4 skip each topic's `skipped_prefix` frames, which a
+        // bounded inspection did not establish. Over the bound, run only the
+        // trace checks (1 and 2), which do not depend on the resume.
+        let consistency = if bound_exceeded {
+            validate_recording_trace_order(&trace, rank_count)
+        } else {
+            validate_recording_consistency(
+                &trace,
+                rank_count,
+                &cls.produced,
+                rm,
+                &skipped_prefix,
+                neutral_covered.as_ref(),
+                &producing_rank,
+            )
+        };
+        if let Err(e) = consistency {
+            out.refusal = Some(e.to_string());
+            return out;
+        }
+    } else if let Err(e) = validate_recording_trace_order(&trace, rank_count) {
         out.refusal = Some(e.to_string());
         return out;
     }
@@ -7902,6 +7936,45 @@ pub(crate) fn precheck_bag_for_resim(
     ) {
         out.refusal = Some(e.to_string());
         return out;
+    }
+
+    // Free-run neutral replay (`--resim all`, without `--verify`) still runs
+    // `prepare_pass_verification` for every rank that enforces locally produced
+    // and consumed topics (`rank_enforce_topics`). Check those prepare-time
+    // input-table, read-log budget, and frame-index budget gates in O(1)
+    // memory so inspection never recommends `--resim all` on a bag that
+    // neutral replay refuses before step 0.
+    if coordination == CoordinationMode::FreeRun {
+        let produced_topics: BTreeSet<String> = match classes.as_ref() {
+            Some(cls) => cls.produced.iter().cloned().collect(),
+            None => graph_produced_topics_for_non_drivers(config, &drivers),
+        };
+        match check_free_run_neutral_prepare_gates(
+            &plans,
+            &trace,
+            &rank_tables,
+            recorded_messages.as_ref(),
+            &produced_topics,
+            kind_width,
+        ) {
+            Ok(()) => {}
+            Err(e) => {
+                if driver_stamp.is_none() {
+                    // Marking all graph nodes external empties `enforce_topics`
+                    // and removes the refusal, so neutral replay eligibility
+                    // depends on which nodes the workspace build marks external.
+                    out.neutral_unknown = Some((
+                        "driver_stamp_missing".to_string(),
+                        format!(
+                            "Recording omits `node_external` in `__cerulion/recorder.json`, so whether free-run neutral replay is refused ({e}) depends on which nodes the workspace build marks `#[cerulion_node(external)]`."
+                        ),
+                    ));
+                } else {
+                    out.refusal = Some(e.to_string());
+                    return out;
+                }
+            }
+        }
     }
 
     // Free-run `--verify` feeds every consumed edge by recorded read identity
@@ -7947,6 +8020,190 @@ pub(crate) fn precheck_bag_for_resim(
     }
 
     out
+}
+
+fn graph_produced_topics_for_non_drivers(
+    config: &GraphConfig,
+    drivers: &BTreeSet<String>,
+) -> BTreeSet<String> {
+    let mut produced = BTreeSet::new();
+    for node in &config.nodes {
+        if drivers.contains(&node.id) {
+            continue;
+        }
+        for output in &node.outputs {
+            produced.insert(cerulion_core::graph::resolve_output_topic(
+                &config.prefix,
+                &node.id,
+                output,
+            ));
+        }
+    }
+    produced
+}
+
+/// Bounded O(1)-memory mirror of the neutral-replay prepare gates in
+/// `prepare_pass_verification` (`load_recorded_input_tables`, read-log budget /
+/// fold-run / unplaceable records, and frame-index wire-header budget) for
+/// `CoordinationMode::FreeRun` ranks that locally both produce and consume a
+/// graph topic (`enforce_topics`).
+fn check_free_run_neutral_prepare_gates(
+    plans: &[RankPlan],
+    trace: &RecordedTrace,
+    rank_tables: &[Vec<Arc<str>>],
+    recorded_messages: Option<&RecordedMessages>,
+    produced_topics: &BTreeSet<String>,
+    kind_width: KindFieldWidth,
+) -> Result<(), ReplayError> {
+    let mut cached_inputs: Option<Result<BTreeMap<String, Vec<String>>, ManifestRefusal>> = None;
+
+    for plan in plans {
+        let consumed_topics = rank_consumed_topics(plan);
+        let cross: BTreeSet<&str> = plan
+            .cross_rank_consumed()
+            .iter()
+            .map(|e| e.topic.as_str())
+            .collect();
+        let enforce_topics: Vec<String> = produced_topics
+            .iter()
+            .filter(|t| plan.produced().contains(*t))
+            .filter(|t| consumed_topics.contains(t.as_str()))
+            .filter(|t| !cross.contains(t.as_str()))
+            .cloned()
+            .collect();
+        if enforce_topics.is_empty() {
+            continue;
+        }
+
+        let inputs_res = cached_inputs
+            .get_or_insert_with(|| load_recorded_input_tables(trace).map(|(inputs, _, _)| inputs));
+        let recorded_inputs = match inputs_res {
+            Ok(inputs) => inputs,
+            Err(ManifestRefusal { cause, detail }) => {
+                if rank_has_read_records(trace, plan.rank())? {
+                    if let Some(refusal) =
+                        enforcement_blocked_by_decline(&enforce_topics, *cause, detail)
+                    {
+                        return Err(refusal);
+                    }
+                }
+                continue;
+            }
+        };
+
+        let has_reads = match check_rank_read_log_budget_for_inspect(
+            trace,
+            plan.rank(),
+            rank_tables,
+            recorded_inputs,
+            kind_width,
+            DEFAULT_VERIFIER_RECORD_BUDGET,
+        )? {
+            Ok(has_reads) => has_reads,
+            Err(cause) => {
+                if let Some(refusal) =
+                    enforcement_blocked_by_decline(&enforce_topics, cause, &cause.reason())
+                {
+                    return Err(refusal);
+                }
+                continue;
+            }
+        };
+
+        if has_reads {
+            if let Some(rm) = recorded_messages {
+                let mut total_frames: u64 = 0;
+                for topic in &consumed_topics {
+                    if let Some(st) = rm.stats.get(topic.as_str()) {
+                        total_frames = total_frames.saturating_add(st.wire_header_frames);
+                    }
+                }
+                let budget =
+                    verifier_record_budget(BudgetSite::FrameIndex, DEFAULT_VERIFIER_RECORD_BUDGET)
+                        as u64;
+                if total_frames > budget {
+                    let cause = VerifierDecline::FrameIndexBudget(FrameIndexOverrun {
+                        frames: total_frames,
+                        budget,
+                    });
+                    if let Some(refusal) =
+                        enforcement_blocked_by_decline(&enforce_topics, cause, &cause.reason())
+                    {
+                        return Err(refusal);
+                    }
+                }
+            }
+        }
+    }
+    Ok(())
+}
+
+/// Streaming O(1)-memory equivalent of `collect_rank_read_log` for inspection:
+/// checks per-step fold overrun, whole-recording read-log budget, and
+/// unresolvable read records without allocating `Vec<CollectedRead>`.
+/// Returns `Ok(Ok(has_reads))` on acceptance or `Ok(Err(decline))` on decline.
+fn check_rank_read_log_budget_for_inspect(
+    trace: &RecordedTrace,
+    rank: u32,
+    rank_tables: &[Vec<Arc<str>>],
+    recorded_inputs: &BTreeMap<String, Vec<String>>,
+    width: KindFieldWidth,
+    configured_budget: u64,
+) -> Result<Result<bool, VerifierDecline>, ReplayError> {
+    let Some(table) = rank_tables.get(rank as usize) else {
+        return Ok(Ok(false));
+    };
+    let mut cursor = trace.cursor()?;
+    let budget = verifier_record_budget(BudgetSite::ReadLog, configured_budget);
+    let mut tally = BudgetTally::default();
+    let mut step_reads: (u64, u64) = (0, 0);
+    let mut unresolvable: usize = 0;
+    let mut has_reads = false;
+    while let Some(r) = cursor.consume_next()? {
+        if r.record_type != RECORD_TYPE_READ_OUTCOME || r.rank() != rank {
+            continue;
+        }
+        let Some(node_id) = table.get(r.node_idx as usize) else {
+            unresolvable += 1;
+            continue;
+        };
+        let (input_idx, kind, _role) = decode_read_outcome_meta(r.global_level, width);
+        let has_input = recorded_inputs
+            .get(node_id.as_ref())
+            .and_then(|names| names.get(input_idx as usize))
+            .is_some();
+        if !has_input {
+            unresolvable += 1;
+            continue;
+        }
+        let runs = recorded_run_occurrences(kind, r.duration_ns);
+        if step_reads.0 != r.step {
+            step_reads = (r.step, 0);
+        }
+        step_reads.1 = step_reads.1.saturating_add(u64::from(runs));
+        if step_reads.1 > REPLAY_PER_STEP_FOLD_BUDGET as u64 {
+            return Ok(Err(VerifierDecline::ReadLogFoldRun(FoldRunOverrun {
+                step: r.step,
+                reads: step_reads.1,
+                budget: REPLAY_PER_STEP_FOLD_BUDGET as u64,
+            })));
+        }
+        if tally.add(r.step, runs, budget) && runs > 0 {
+            has_reads = true;
+        }
+    }
+    if let Some(step) = tally.over_at_step {
+        return Ok(Err(VerifierDecline::ReadLogBudget(ReadLogOverrun {
+            reads: tally.total,
+            budget: budget as u64,
+            step,
+            time: rank_step_time(trace, rank, step)?,
+        })));
+    }
+    if unresolvable > 0 {
+        return Ok(Err(VerifierDecline::ReadLogUnplaceable));
+    }
+    Ok(Ok(has_reads))
 }
 
 pub(crate) fn capture_coverage_claim(reader: &cerulion_bag::BagReader) -> Option<(u64, bool)> {
@@ -9161,7 +9418,8 @@ fn resolve_resume(
         config,
         trace,
         node_ids,
-        recorded_messages,
+        &recorded_messages.reader,
+        Some(recorded_messages),
         coverage,
         record_health,
         duration_bound_ns,
@@ -9182,7 +9440,8 @@ fn resolve_resume_for_inspect(
     config: &GraphConfig,
     trace: &RecordedTrace,
     node_ids: &[String],
-    recorded_messages: &RecordedMessages,
+    reader: &Arc<BagReader>,
+    recorded_messages: Option<&RecordedMessages>,
     coverage: Option<&RecordCoverage>,
     record_health: &RecordHealthReport,
     duration_bound_ns: Option<u64>,
@@ -9195,6 +9454,7 @@ fn resolve_resume_for_inspect(
         config,
         trace,
         node_ids,
+        reader,
         recorded_messages,
         coverage,
         record_health,
@@ -9212,7 +9472,8 @@ fn resolve_resume_inner(
     config: &GraphConfig,
     trace: &RecordedTrace,
     node_ids: &[String],
-    recorded_messages: &RecordedMessages,
+    reader: &Arc<BagReader>,
+    recorded_messages: Option<&RecordedMessages>,
     coverage: Option<&RecordCoverage>,
     record_health: &RecordHealthReport,
     duration_bound_ns: Option<u64>,
@@ -9230,10 +9491,7 @@ fn resolve_resume_inner(
     }
     // Inspection can separate workers, but this plan still has one clock.
     let anchors = if inspect_only {
-        match crate::replay_state::read_resume_anchors_for_step(
-            &recorded_messages.reader,
-            first.step - 1,
-        ) {
+        match crate::replay_state::read_resume_anchors_for_step(reader, first.step - 1) {
             Ok(a) => a,
             Err(crate::replay_state::InspectAnchorError::Refused(refusal)) => {
                 return Err(ReplayError::StateRestore {
@@ -9259,7 +9517,7 @@ fn resolve_resume_inner(
             }
         }
     } else {
-        crate::replay_state::read_resume_anchors(&recorded_messages.reader).map_err(|refusal| {
+        crate::replay_state::read_resume_anchors(reader).map_err(|refusal| {
             ReplayError::StateRestore {
                 reason: refusal.to_string(),
             }
@@ -9375,6 +9633,13 @@ fn resolve_resume_inner(
             reason: refusal.to_string(),
         }
     })?;
+
+    let Some(recorded_messages) = recorded_messages else {
+        // Legacy-materialization inspection skipped building the frame arena;
+        // every non-materializing resume gate above has passed, and the
+        // frame-level prefix split cannot run without materializing frames.
+        return Ok(None);
+    };
 
     let scan = if inspect_only {
         scan_frames_around_anchor_for_inspect(recorded_messages, anchor_clock_ns, &produced)?

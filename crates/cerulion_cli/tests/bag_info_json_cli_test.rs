@@ -334,7 +334,7 @@ fn derived_flashback_captures_report_trigger_resume_and_sliced_mismatch() {
     );
     assert_eq!(
         json_sliced["limiting_reason"]["code"],
-        "checkpoint_step_mismatch"
+        "missing_or_invalid_checkpoint_records"
     );
     assert_eq!(json_sliced["next_step"]["action"], "play_recorded_messages");
 

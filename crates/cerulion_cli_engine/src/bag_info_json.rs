@@ -607,8 +607,14 @@ pub struct BagInfoInputs {
     pub earlier_hash_remap_bytes: u64,
     /// Refusal from replay's bag-only pre-execution validation gates
     /// (`validate_env_attachment`, `classify_topics`, `build_rank_plans`,
-    /// `validate_recording_consistency`, `validate_stop_records`, etc.).
+    /// `validate_recording_consistency`, `validate_stop_records`, free-run
+    /// neutral prepare budgets, etc.).
     pub resim_precheck_refusal: Option<String>,
+    /// Workspace-dependent uncertainty for neutral replay (for example,
+    /// `node_external` is absent in `recorder.json` and a free-run neutral
+    /// prepare refusal depends on which nodes the workspace marks external):
+    /// `(limiting_reason_code, message)`.
+    pub resim_neutral_unknown: Option<(String, String)>,
     /// Refusal that applies only to `--resim all --verify` (while neutral
     /// `--resim all` succeeds), e.g. `CaptureNoProvenSteps`.
     pub verify_only_refusal: Option<String>,
@@ -724,6 +730,15 @@ pub fn bag_info_report(path: &Path, schemas_dir: Option<&Path>) -> CliResult<Bag
     let catalog = reader.schema_catalog();
     if scan.finalized {
         bag_cmd::apply_earlier_hashes(&mut scan, &reader, catalog.as_ref(), schemas_dir);
+        let walker = crate::topic_cmd::local_walker_from_workspace(schemas_dir);
+        for channel in &mut scan.channels {
+            if channel.schema_name == bag_cmd::ATTACH_SCHEMA_NAME {
+                let reading = bag_cmd::resolve_schema(&walker, catalog.as_ref(), channel);
+                if let Some(resolved) = reading.name() {
+                    channel.schema_name = resolved.to_string();
+                }
+            }
+        }
     }
 
     let flashback = read_flashback_full(&reader, scan.finalized);
@@ -776,6 +791,7 @@ pub fn bag_info_report(path: &Path, schemas_dir: Option<&Path>) -> CliResult<Bag
     let legacy_materializes = scan.legacy_upgrade_bytes > 0 || earlier_hash_remap_bytes > 0;
 
     let mut resim_precheck_refusal = None;
+    let mut resim_neutral_unknown = None;
     let mut verify_only_refusal = None;
     let mut verify_only_unknown = None;
     let mut anchor_check = AnchorCheckReading::Unchecked;
@@ -788,16 +804,14 @@ pub fn bag_info_report(path: &Path, schemas_dir: Option<&Path>) -> CliResult<Bag
         }
     }
 
-    // Avoid materializing legacy 32-byte wire-header upgrades or earlier-hash
-    // remaps into an arena just to inspect a bag (`RecordedMessages::from_reader`
-    // calls `reader.user_frames()`). When legacy materialization is required,
-    // skip `precheck_bag_for_resim` and report re-execution as `unknown` (unless
-    // already over the 2 GiB cap or refused by a non-materializing gate).
-    if scan.finalized
-        && !legacy_materializes
-        && recorder_refusal.is_none()
-        && resim_precheck_refusal.is_none()
-    {
+    // Run replay's bag-only precheck even when legacy materialization is
+    // required (`legacy_materializes`): passing `legacy_materializes` as
+    // `skip_frame_materialization` avoids calling `reader.user_frames()` /
+    // `RecordedMessages::from_reader_for_inspect` while still surfacing every
+    // independent non-materializing refusal (record health, missing checkpoints,
+    // invalid step boundaries, bad stop records, multi-worker free-run resume,
+    // and free-run neutral read-log budgets) as `unsupported`.
+    if scan.finalized && recorder_refusal.is_none() && resim_precheck_refusal.is_none() {
         if let (Some(cfg), Some(rank_tables)) = (parsed_graph.as_ref(), rank_node_ids.as_deref()) {
             if let Some(rank0_ids) = rank_tables.first() {
                 if matches!(trace, TraceReading::Present { .. }) {
@@ -820,6 +834,7 @@ pub fn bag_info_report(path: &Path, schemas_dir: Option<&Path>) -> CliResult<Bag
                             recorder_info.as_ref(),
                             &record_health,
                             cov_ref,
+                            legacy_materializes,
                         );
                         if let Some((code, reason)) = precheck.resume_unknown {
                             anchor_check = AnchorCheckReading::Unknown { code, reason };
@@ -833,6 +848,7 @@ pub fn bag_info_report(path: &Path, schemas_dir: Option<&Path>) -> CliResult<Bag
                             anchor_check = AnchorCheckReading::Refused(why);
                         }
                         resim_precheck_refusal = precheck.refusal;
+                        resim_neutral_unknown = precheck.neutral_unknown;
                         verify_only_refusal = precheck.verify_only_refusal;
                         verify_only_unknown = precheck.verify_only_unknown;
                     }
@@ -861,6 +877,7 @@ pub fn bag_info_report(path: &Path, schemas_dir: Option<&Path>) -> CliResult<Bag
         unproven_final_step,
         earlier_hash_remap_bytes,
         resim_precheck_refusal,
+        resim_neutral_unknown,
         verify_only_refusal,
         verify_only_unknown,
         driver_stamp_absent,
@@ -1371,6 +1388,7 @@ pub fn evaluate_bag_info(inputs: BagInfoInputs) -> BagInfoReport {
         unproven_final_step,
         earlier_hash_remap_bytes,
         resim_precheck_refusal,
+        resim_neutral_unknown,
         verify_only_refusal,
         verify_only_unknown,
         driver_stamp_absent,
@@ -1459,6 +1477,9 @@ pub fn evaluate_bag_info(inputs: BagInfoInputs) -> BagInfoReport {
         unproven_final_step,
         earlier_hash_remap_bytes,
         resim_precheck_refusal.as_deref(),
+        resim_neutral_unknown
+            .as_ref()
+            .map(|(c, r)| (c.as_str(), r.as_str())),
     );
     let verify_blocked = verify_only_refusal.is_some()
         || unproven_final_step.is_some_and(|t| t.previous_step.is_none());
@@ -1481,6 +1502,8 @@ pub fn evaluate_bag_info(inputs: BagInfoInputs) -> BagInfoReport {
         &coverage,
         &state_coverage,
         &state_rings,
+        &trace,
+        &anchor_check,
         &replayability,
         unproven_final_step,
         verify_only_refusal.as_deref(),
@@ -2046,6 +2069,7 @@ fn evaluate_replayability(
     _unproven_final_step: Option<UnprovenFinalStep>,
     earlier_hash_remap_bytes: u64,
     resim_precheck_refusal: Option<&str>,
+    resim_neutral_unknown: Option<(&str, &str)>,
 ) -> (ReplayabilityReport, Option<LimitingReason>) {
     if !scan.finalized {
         let report = ReplayabilityReport {
@@ -2645,7 +2669,7 @@ fn evaluate_replayability(
     }
 
     // Gate 4: Flashback capture manifest verdict (when present) vs ordinary recording
-    match flashback {
+    let (mut rep, mut lim) = match flashback {
         FlashbackFullReading::Malformed(err) => {
             if !starts_at_step_0 {
                 if let AnchorCheckReading::Refused(why) = anchor_check {
@@ -2833,114 +2857,55 @@ fn evaluate_replayability(
                             },
                             None,
                         )
-                    } else if embedded {
-                        // Replay requires checkpoints at `first_step - 1` for the retained trace.
-                        // A sliced capture that trimmed away the start keeps the source
-                        // `flashback.json` verbatim (`resimmable: true` and the old `anchor.step`),
-                        // so check `anchor.step` against the retained trace start here.
+                    } else {
+                        // Replay derives the resume checkpoint step directly from
+                        // `first_recorded_boundary(trace) - 1` and reads
+                        // `__cerulion/state` without gating on `flashback.json`'s
+                        // `anchor.step` or `anchor.embedded`. Use `anchor_check`
+                        // as the authoritative gate and surface stale/omitted
+                        // manifest fields as source evidence only.
                         let required_anchor_step = min_first_step.saturating_sub(1);
-                        let uniform_start = rank_first_steps.values().all(|&s| s == min_first_step);
-                        match anchor.and_then(|a| a.step) {
-                            Some(anchor_step)
-                                if anchor_step == required_anchor_step && uniform_start =>
-                            {
-                                match anchor_check {
-                                    AnchorCheckReading::Verified { .. } => (
-                                        ReplayabilityReport {
-                                            play_recorded_messages,
-                                            rerun_from_start: ModeAssessment {
-                                                status: CapabilityStatus::Unsupported,
-                                                reason: format!(
-                                                    "Recorded scheduler trace begins mid-run at step {min_first_step}, not step 0."
-                                                ),
-                                            },
-                                            resume_saved_window: ModeAssessment {
-                                                status: CapabilityStatus::Supported,
-                                                reason: "Recorded graph, mid-run scheduler trace, and verified embedded checkpoint covering the executed nodes are present to resume the saved window.".to_string(),
-                                            },
-                                        },
-                                        None,
-                                    ),
-                                    AnchorCheckReading::Refused(why) => {
-                                        let msg = format!(
-                                            "Flashback manifest claims `resimmable: true` at step {anchor_step}, but verifying `__cerulion/state` checkpoint records failed: {why}"
-                                        );
-                                        (
-                                            ReplayabilityReport {
-                                                play_recorded_messages,
-                                                rerun_from_start: ModeAssessment {
-                                                    status: CapabilityStatus::Unsupported,
-                                                    reason: format!(
-                                                        "Recorded scheduler trace begins mid-run at step {min_first_step}, not step 0."
-                                                    ),
-                                                },
-                                                resume_saved_window: ModeAssessment {
-                                                    status: CapabilityStatus::Unsupported,
-                                                    reason: msg.clone(),
-                                                },
-                                            },
-                                            Some(LimitingReason {
-                                                code: "missing_or_invalid_checkpoint_records"
-                                                    .to_string(),
-                                                message: msg,
-                                            }),
-                                        )
+                        let manifest_step = anchor.and_then(|a| a.step);
+                        match anchor_check {
+                            AnchorCheckReading::Verified { anchor_step, .. } => {
+                                let stale_note = if !embedded {
+                                    format!(
+                                        " (manifest `anchor.embedded` is false, but `__cerulion/state` verified at step {anchor_step})"
+                                    )
+                                } else if manifest_step != Some(*anchor_step) {
+                                    match manifest_step {
+                                        Some(ms) => format!(
+                                            " (manifest `anchor.step` is {ms}, but `__cerulion/state` verified at step {anchor_step})"
+                                        ),
+                                        None => format!(
+                                            " (manifest omits `anchor.step`, and `__cerulion/state` verified at step {anchor_step})"
+                                        ),
                                     }
-                                    AnchorCheckReading::Unknown { code, reason } => (
-                                        ReplayabilityReport {
-                                            play_recorded_messages,
-                                            rerun_from_start: ModeAssessment {
-                                                status: CapabilityStatus::Unsupported,
-                                                reason: format!(
-                                                    "Recorded scheduler trace begins mid-run at step {min_first_step}, not step 0."
-                                                ),
-                                            },
-                                            resume_saved_window: ModeAssessment {
-                                                status: CapabilityStatus::Unknown,
-                                                reason: reason.clone(),
-                                            },
+                                } else {
+                                    String::new()
+                                };
+                                (
+                                    ReplayabilityReport {
+                                        play_recorded_messages,
+                                        rerun_from_start: ModeAssessment {
+                                            status: CapabilityStatus::Unsupported,
+                                            reason: format!(
+                                                "Recorded scheduler trace begins mid-run at step {min_first_step}, not step 0."
+                                            ),
                                         },
-                                        Some(LimitingReason {
-                                            code: code.clone(),
-                                            message: reason.clone(),
-                                        }),
-                                    ),
-                                    AnchorCheckReading::Unchecked => {
-                                        if is_free_run && worker_rank_count > 1 {
-                                            return free_run_multi_worker_resume_refusal(
-                                                play_recorded_messages,
-                                                min_first_step,
-                                                worker_rank_count,
-                                            );
-                                        }
-                                        let msg = format!(
-                                            "Flashback manifest claims `resimmable: true` at step {anchor_step}, but `__cerulion/state` checkpoint records were not verified."
-                                        );
-                                        (
-                                            ReplayabilityReport {
-                                                play_recorded_messages,
-                                                rerun_from_start: ModeAssessment {
-                                                    status: CapabilityStatus::Unsupported,
-                                                    reason: format!(
-                                                        "Recorded scheduler trace begins mid-run at step {min_first_step}, not step 0."
-                                                    ),
-                                                },
-                                                resume_saved_window: ModeAssessment {
-                                                    status: CapabilityStatus::Unknown,
-                                                    reason: msg.clone(),
-                                                },
-                                            },
-                                            Some(LimitingReason {
-                                                code: "checkpoint_records_unverified".to_string(),
-                                                message: msg,
-                                            }),
-                                        )
-                                    }
-                                }
+                                        resume_saved_window: ModeAssessment {
+                                            status: CapabilityStatus::Supported,
+                                            reason: format!(
+                                                "Recorded graph, mid-run scheduler trace, and verified embedded checkpoint covering the executed nodes are present to resume the saved window{stale_note}."
+                                            ),
+                                        },
+                                    },
+                                    None,
+                                )
                             }
-                            Some(anchor_step) => {
+                            AnchorCheckReading::Refused(why) => {
                                 let msg = format!(
-                                    "Embedded checkpoint is at step {anchor_step}, but retained scheduler trace starts at step {min_first_step} (replay requires checkpoint step {required_anchor_step}); `cerulion bag play --resim` refuses mismatched checkpoint anchors."
+                                    "Mid-run checkpoint verification failed for step {required_anchor_step}: {why}"
                                 );
                                 (
                                     ReplayabilityReport {
@@ -2957,91 +2922,69 @@ fn evaluate_replayability(
                                         },
                                     },
                                     Some(LimitingReason {
-                                        code: "checkpoint_step_mismatch".to_string(),
+                                        code: "missing_or_invalid_checkpoint_records".to_string(),
                                         message: msg,
                                     }),
                                 )
                             }
-                            None => match anchor_check {
-                                AnchorCheckReading::Refused(why) => {
-                                    let msg = format!(
-                                        "Flashback manifest omits `anchor.step`, and verifying mid-run checkpoint records failed: {why}"
+                            AnchorCheckReading::Unknown { code, reason } => (
+                                ReplayabilityReport {
+                                    play_recorded_messages,
+                                    rerun_from_start: ModeAssessment {
+                                        status: CapabilityStatus::Unsupported,
+                                        reason: format!(
+                                            "Recorded scheduler trace begins mid-run at step {min_first_step}, not step 0."
+                                        ),
+                                    },
+                                    resume_saved_window: ModeAssessment {
+                                        status: CapabilityStatus::Unknown,
+                                        reason: reason.clone(),
+                                    },
+                                },
+                                Some(LimitingReason {
+                                    code: code.clone(),
+                                    message: reason.clone(),
+                                }),
+                            ),
+                            AnchorCheckReading::Unchecked => {
+                                if is_free_run && worker_rank_count > 1 {
+                                    return free_run_multi_worker_resume_refusal(
+                                        play_recorded_messages,
+                                        min_first_step,
+                                        worker_rank_count,
                                     );
-                                    (
-                                        ReplayabilityReport {
-                                            play_recorded_messages,
-                                            rerun_from_start: ModeAssessment {
-                                                status: CapabilityStatus::Unsupported,
-                                                reason: format!(
-                                                    "Recorded scheduler trace begins mid-run at step {min_first_step}, not step 0."
-                                                ),
-                                            },
-                                            resume_saved_window: ModeAssessment {
-                                                status: CapabilityStatus::Unsupported,
-                                                reason: msg.clone(),
-                                            },
-                                        },
-                                        Some(LimitingReason {
-                                            code: "missing_or_invalid_checkpoint_records"
-                                                .to_string(),
-                                            message: msg,
-                                        }),
-                                    )
                                 }
-                                _ => {
-                                    if is_free_run && worker_rank_count > 1 {
-                                        return free_run_multi_worker_resume_refusal(
-                                            play_recorded_messages,
-                                            min_first_step,
-                                            worker_rank_count,
-                                        );
-                                    }
-                                    let msg = format!(
-                                        "Flashback manifest marks an embedded checkpoint without recording `anchor.step`, so checkpoint alignment with retained start step {min_first_step} (required step {required_anchor_step}) cannot be confirmed."
-                                    );
-                                    (
-                                        ReplayabilityReport {
-                                            play_recorded_messages,
-                                            rerun_from_start: ModeAssessment {
-                                                status: CapabilityStatus::Unsupported,
-                                                reason: format!(
-                                                    "Recorded scheduler trace begins mid-run at step {min_first_step}, not step 0."
-                                                ),
-                                            },
-                                            resume_saved_window: ModeAssessment {
-                                                status: CapabilityStatus::Unknown,
-                                                reason: msg.clone(),
-                                            },
+                                let manifest_note = if !embedded {
+                                    "manifest `anchor.embedded` is false".to_string()
+                                } else if let Some(ms) = manifest_step {
+                                    format!("manifest `anchor.step` is {ms}")
+                                } else {
+                                    "manifest omits `anchor.step`".to_string()
+                                };
+                                let msg = format!(
+                                    "Flashback manifest claims `resimmable: true` ({manifest_note}), but `__cerulion/state` checkpoint records at required step {required_anchor_step} were not verified."
+                                );
+                                (
+                                    ReplayabilityReport {
+                                        play_recorded_messages,
+                                        rerun_from_start: ModeAssessment {
+                                            status: CapabilityStatus::Unsupported,
+                                            reason: format!(
+                                                "Recorded scheduler trace begins mid-run at step {min_first_step}, not step 0."
+                                            ),
                                         },
-                                        Some(LimitingReason {
-                                            code: "checkpoint_step_unverified".to_string(),
-                                            message: msg,
-                                        }),
-                                    )
-                                }
-                            },
+                                        resume_saved_window: ModeAssessment {
+                                            status: CapabilityStatus::Unknown,
+                                            reason: msg.clone(),
+                                        },
+                                    },
+                                    Some(LimitingReason {
+                                        code: "checkpoint_records_unverified".to_string(),
+                                        message: msg,
+                                    }),
+                                )
+                            }
                         }
-                    } else {
-                        let msg = "Mid-run resume requires an embedded checkpoint, which this capture does not carry.".to_string();
-                        (
-                            ReplayabilityReport {
-                                play_recorded_messages,
-                                rerun_from_start: ModeAssessment {
-                                    status: CapabilityStatus::Unsupported,
-                                    reason: format!(
-                                        "Recorded scheduler trace begins mid-run at step {min_first_step}, not step 0."
-                                    ),
-                                },
-                                resume_saved_window: ModeAssessment {
-                                    status: CapabilityStatus::Unsupported,
-                                    reason: msg.clone(),
-                                },
-                            },
-                            Some(LimitingReason {
-                                code: "no_checkpoint".to_string(),
-                                message: msg,
-                            }),
-                        )
                     }
                 }
                 None => {
@@ -3069,7 +3012,27 @@ fn evaluate_replayability(
                 anchor_check,
             )
         }
+    };
+
+    if let Some((code, reason)) = resim_neutral_unknown {
+        let applicable = if starts_at_step_0 {
+            &mut rep.rerun_from_start
+        } else {
+            &mut rep.resume_saved_window
+        };
+        if applicable.status == CapabilityStatus::Supported {
+            *applicable = ModeAssessment {
+                status: CapabilityStatus::Unknown,
+                reason: reason.to_string(),
+            };
+            lim = Some(LimitingReason {
+                code: code.to_string(),
+                message: reason.to_string(),
+            });
+        }
     }
+
+    (rep, lim)
 }
 
 fn free_run_multi_worker_resume_refusal(
@@ -3363,6 +3326,8 @@ fn build_unknowns(
     coverage: &CoverageReading,
     state_coverage: &StateCoverageReading,
     state_rings: &StateRingsReading,
+    trace: &TraceReading,
+    anchor_check: &AnchorCheckReading,
     replayability: &ReplayabilityReport,
     unproven_final_step: Option<UnprovenFinalStep>,
     verify_only_refusal: Option<&str>,
@@ -3399,6 +3364,36 @@ fn build_unknowns(
             "Window capture marker (`window_capture: true`) is set in `__cerulion/record_coverage.json`, but `__cerulion/flashback.json` is missing; capture trigger causes and recorded replay eligibility are unknown."
                 .to_string(),
         );
+    }
+
+    if let (
+        FlashbackFullReading::Present(m),
+        AnchorCheckReading::Verified { anchor_step, .. },
+        TraceReading::Present {
+            rank_first_steps, ..
+        },
+    ) = (flashback, anchor_check, trace)
+    {
+        let min_first_step = rank_first_steps.values().copied().min().unwrap_or(0);
+        if min_first_step > 0 {
+            if let Some(a) = m.anchor.as_ref() {
+                let embedded = a.embedded.unwrap_or(false);
+                if !embedded {
+                    unknowns.push(format!(
+                        "`__cerulion/flashback.json` records `anchor.embedded: false`, but `__cerulion/state` holds a verified checkpoint at step {anchor_step}; replay derives the resume step from the scheduler trace and does not gate on manifest anchor metadata."
+                    ));
+                } else if a.step != Some(*anchor_step) {
+                    match a.step {
+                        Some(ms) => unknowns.push(format!(
+                            "`__cerulion/flashback.json` records `anchor.step: {ms}`, which disagrees with the verified `__cerulion/state` checkpoint at step {anchor_step}; replay derives the resume step from the scheduler trace and does not gate on `anchor.step`."
+                        )),
+                        None => unknowns.push(format!(
+                            "`__cerulion/flashback.json` omits `anchor.step`, while `__cerulion/state` holds a verified checkpoint at step {anchor_step}; replay derives the resume step from the scheduler trace."
+                        )),
+                    }
+                }
+            }
+        }
     }
 
     if let Some(why) = verify_only_refusal {
@@ -3590,6 +3585,7 @@ mod tests {
             unproven_final_step: None,
             earlier_hash_remap_bytes: 0,
             resim_precheck_refusal: None,
+            resim_neutral_unknown: None,
             verify_only_refusal: None,
             verify_only_unknown: None,
             driver_stamp_absent: false,
@@ -4510,6 +4506,8 @@ mod tests {
             }),
             ..Default::default()
         }));
+        inputs.anchor_check =
+            AnchorCheckReading::Refused("no complete checkpoint at step 149".to_string());
 
         let report = evaluate_bag_info(inputs);
         assert_eq!(
@@ -7234,7 +7232,7 @@ mod tests {
     }
 
     #[test]
-    fn r7_missing_anchor_step_with_verified_checkpoint_stays_unknown() {
+    fn r7_missing_anchor_step_with_verified_checkpoint_reports_supported() {
         let mut inputs = base_inputs();
         inputs.trace = TraceReading::Present {
             records: 100,
@@ -7266,11 +7264,16 @@ mod tests {
         let report = evaluate_bag_info(inputs);
         assert_eq!(
             report.replayability.resume_saved_window.status,
-            CapabilityStatus::Unknown
+            CapabilityStatus::Supported
         );
-        assert_eq!(
-            report.limiting_reason.as_ref().map(|r| r.code.as_str()),
-            Some("checkpoint_step_unverified")
+        assert!(report.limiting_reason.is_none());
+        assert!(
+            report
+                .unknowns
+                .iter()
+                .any(|u| u.contains("omits `anchor.step`")),
+            "expected omitted anchor.step note in unknowns: {:?}",
+            report.unknowns
         );
     }
 
@@ -7779,5 +7782,592 @@ mod tests {
             "must not recommend --resim all when scheduler trace is unreadable: {:?}",
             report.next_step
         );
+    }
+
+    #[test]
+    fn r9_manifest_checkpoint_step_does_not_gate_verified_resume() {
+        let make_inputs = |embedded: Option<bool>, step: Option<u64>| {
+            let mut inputs = base_inputs();
+            inputs.trace = TraceReading::Present {
+                records: 100,
+                departure_records: 0,
+                rank_first_steps: BTreeMap::from([(0, 751)]),
+                rank_last_boundary_target_ns: BTreeMap::from([(0, 10_000_000_000)]),
+            };
+            inputs.flashback = FlashbackFullReading::Present(Box::new(FlashbackManifestFull {
+                causes: vec![FlashbackCauseRaw {
+                    kind: "manual".to_string(),
+                    subject: "operator".to_string(),
+                    detail: "manual".to_string(),
+                }],
+                anchor: Some(FlashbackAnchorRaw {
+                    embedded,
+                    step,
+                    nodes: Some(1),
+                    complete: Some(1),
+                    resimmable: Some(true),
+                    ..FlashbackAnchorRaw::default()
+                }),
+                ..FlashbackManifestFull::default()
+            }));
+            inputs.anchor_check = AnchorCheckReading::Verified {
+                anchor_step: 750,
+                restored_nodes: 1,
+            };
+            inputs
+        };
+
+        // (a) Stale anchor.step != required step (750)
+        let stale = evaluate_bag_info(make_inputs(Some(true), Some(49)));
+        assert_eq!(
+            stale.replayability.resume_saved_window.status,
+            CapabilityStatus::Supported,
+            "verified checkpoint must allow resume despite stale manifest anchor.step: {:?}",
+            stale.replayability.resume_saved_window
+        );
+        assert!(stale.limiting_reason.is_none());
+        assert!(
+            stale
+                .unknowns
+                .iter()
+                .any(|u| u.contains("flashback.json") && u.contains("49")),
+            "stale manifest anchor.step should be noted in unknowns: {:?}",
+            stale.unknowns
+        );
+
+        // (b) Omitted anchor.step
+        let omitted = evaluate_bag_info(make_inputs(Some(true), None));
+        assert_eq!(
+            omitted.replayability.resume_saved_window.status,
+            CapabilityStatus::Supported,
+            "verified checkpoint must allow resume when manifest omits anchor.step: {:?}",
+            omitted.replayability.resume_saved_window
+        );
+        assert!(omitted.limiting_reason.is_none());
+
+        // (c) Manifest claims embedded: false despite verified checkpoint in __cerulion/state
+        let not_embedded = evaluate_bag_info(make_inputs(Some(false), Some(750)));
+        assert_eq!(
+            not_embedded.replayability.resume_saved_window.status,
+            CapabilityStatus::Supported,
+            "verified checkpoint must allow resume despite manifest embedded=false: {:?}",
+            not_embedded.replayability.resume_saved_window
+        );
+        assert!(not_embedded.limiting_reason.is_none());
+    }
+
+    #[test]
+    fn r9_placeholder_schema_name_resolved_from_builtin_hash() {
+        use cerulion_bag::{BagWriter, BagWriterConfig, TopicSchema};
+        use cerulion_core::wire::WireHeader;
+
+        let walker = crate::topic_cmd::local_walker_from_workspace(None);
+        let schema_hash = walker
+            .schema_for_name("geometry_msgs/Vector3")
+            .expect("built-in geometry_msgs/Vector3 must exist")
+            .schema_hash();
+
+        let dir = tempfile::tempdir().expect("tempdir");
+        let path = dir.path().join("r9_attach_placeholder.mcap");
+        let topics = [TopicSchema {
+            topic: "/robot/vel".to_string(),
+            schema_name: bag_cmd::ATTACH_SCHEMA_NAME.to_string(),
+            schema_hash,
+            wire_fixed_size: 24,
+        }];
+        let mut writer =
+            BagWriter::create(&path, BagWriterConfig::default(), &topics).expect("create bag");
+        let mut frame = vec![0u8; WireHeader::SIZE + 24];
+        let mut hdr = WireHeader::new(schema_hash, 1, 10_000_000);
+        hdr.total_size = frame.len() as u32;
+        hdr.write_to_buf(&mut frame);
+        writer
+            .write_message("/robot/vel", 1, 10_000_000, 10_000_000, &[&frame])
+            .expect("write frame");
+        writer.finalize().expect("finalize");
+
+        let report = bag_info_report(&path, None).expect("report");
+        let channels = report.summary.channels.expect("finalized channels");
+        assert_eq!(channels.len(), 1);
+        assert_eq!(channels[0].schema_name, "geometry_msgs/Vector3");
+    }
+
+    fn r9_crc32(bytes: &[u8]) -> u32 {
+        let mut crc = 0xFFFF_FFFFu32;
+        for &b in bytes {
+            crc ^= u32::from(b);
+            for _ in 0..8 {
+                let mask = (crc & 1).wrapping_neg();
+                crc = (crc >> 1) ^ (0xEDB8_8320u32 & mask);
+            }
+        }
+        !crc
+    }
+
+    /// Rewrite every 20-byte SchemaDescriptor in a finalized MCAP from
+    /// `wire_header_version = 2` to `1` and update chunk/data-end/footer CRCs
+    /// so `BagReader::legacy_wire_header_topics()` reports the user topic.
+    fn r9_patch_bag_to_v1_wire_header(path: &std::path::Path) {
+        let mut raw = std::fs::read(path).expect("read bag");
+        let mut pos = 8usize;
+        let mut summary_start = None;
+        while pos + 9 <= raw.len() {
+            let op = raw[pos];
+            let rlen = u64::from_le_bytes(raw[pos + 1..pos + 9].try_into().unwrap()) as usize;
+            let body_start = pos + 9;
+            let body_end = body_start + rlen;
+            match op {
+                0x03 => {
+                    // Top-level Schema record (data or summary): last 2 bytes of 20-byte
+                    // SchemaDescriptor are `wire_header_version` (2 -> 1).
+                    if rlen >= 20 && raw[body_end - 2..body_end] == 2u16.to_le_bytes() {
+                        raw[body_end - 2..body_end].copy_from_slice(&1u16.to_le_bytes());
+                    }
+                }
+                0x06 => {
+                    // Chunk record: patch inner Schema records and refresh chunk CRC.
+                    let clen = u32::from_le_bytes(
+                        raw[body_start + 28..body_start + 32].try_into().unwrap(),
+                    ) as usize;
+                    let dlen = u64::from_le_bytes(
+                        raw[body_start + 32 + clen..body_start + 40 + clen]
+                            .try_into()
+                            .unwrap(),
+                    ) as usize;
+                    let inner_start = body_start + 40 + clen;
+                    let inner_end = inner_start + dlen;
+                    let mut ipos = inner_start;
+                    while ipos + 9 <= inner_end {
+                        let iop = raw[ipos];
+                        let ilen = u64::from_le_bytes(raw[ipos + 1..ipos + 9].try_into().unwrap())
+                            as usize;
+                        let ibody_end = ipos + 9 + ilen;
+                        if iop == 0x03
+                            && ilen >= 20
+                            && raw[ibody_end - 2..ibody_end] == 2u16.to_le_bytes()
+                        {
+                            raw[ibody_end - 2..ibody_end].copy_from_slice(&1u16.to_le_bytes());
+                        }
+                        ipos = ibody_end;
+                    }
+                    let crc = r9_crc32(&raw[inner_start..inner_end]);
+                    raw[body_start + 24..body_start + 28].copy_from_slice(&crc.to_le_bytes());
+                }
+                0x0F => {
+                    // DataEnd: recompute CRC over bytes [8..pos]
+                    let crc = r9_crc32(&raw[8..pos]);
+                    raw[body_start..body_start + 4].copy_from_slice(&crc.to_le_bytes());
+                    summary_start = Some(body_end);
+                }
+                0x02 => {
+                    // Footer: recompute summary CRC over [summary_start..pos]
+                    if let Some(ss) = summary_start {
+                        let crc = r9_crc32(&raw[ss..pos]);
+                        raw[body_start + 16..body_start + 20].copy_from_slice(&crc.to_le_bytes());
+                    }
+                    break;
+                }
+                _ => {}
+            }
+            pos = body_end;
+        }
+        std::fs::write(path, &raw).expect("write patched bag");
+    }
+
+    #[test]
+    fn r9_legacy_bag_keeps_non_materializing_replay_refusals() {
+        use cerulion_bag::{BagWriter, BagWriterConfig, TopicSchema};
+        use cerulion_core::trace_ring::{TraceRingRecord, RECORD_TYPE_FIRE, RECORD_TYPE_NODE_STOP};
+
+        let make_legacy_32_frame = |schema_hash: u64, seq: u32, ts_ns: u64| -> Vec<u8> {
+            // Version 1 32-byte wire header + 8-byte payload = 40 bytes total.
+            let mut f = Vec::with_capacity(40);
+            f.extend_from_slice(&schema_hash.to_le_bytes());
+            f.extend_from_slice(&40u32.to_le_bytes()); // total_size
+            f.extend_from_slice(&40u32.to_le_bytes()); // offset_table_offset
+            f.extend_from_slice(&0u32.to_le_bytes()); // offset_table_count
+            f.extend_from_slice(&seq.to_le_bytes()); // sequence
+            f.extend_from_slice(&ts_ns.to_le_bytes()); // timestamp_ns
+            f.extend_from_slice(&[0u8; 8]); // payload
+            f
+        };
+
+        let schema_hash = 0x1111_2222_3333_4444u64;
+        let topics = [TopicSchema {
+            topic: "/test_graph/n1/imu".to_string(),
+            schema_name: "sensor_msgs/Imu".to_string(),
+            schema_hash,
+            wire_fixed_size: 8,
+        }];
+        let manifest_rank0 = serde_json::json!({
+            "version": 1,
+            "rank": 0,
+            "node_ids": ["n1"],
+        })
+        .to_string();
+        let recorder_json = serde_json::json!({
+            "version": 1,
+            "trace_format": 12,
+            "coordination": "lockstep",
+            "node_external": { "n1": false },
+        })
+        .to_string();
+
+        // (a) Legacy mid-run bag with an executed node and no checkpoint in __cerulion/state.
+        let dir = tempfile::tempdir().expect("tempdir");
+        let midrun_path = dir.path().join("r9_legacy_midrun_no_ckpt.mcap");
+        {
+            let mut w = BagWriter::create(&midrun_path, BagWriterConfig::default(), &topics)
+                .expect("create");
+            let frame = make_legacy_32_frame(schema_hash, 1, 100_000_000);
+            w.write_message("/test_graph/n1/imu", 1, 100_000_000, 100_000_000, &[&frame])
+                .expect("write frame");
+            let b10 = boundary_rec(10, 100_000_000);
+            let f10 = TraceRingRecord {
+                step: 10,
+                fire_time_ns: 100_000_000,
+                duration_ns: 1_000,
+                node_idx: 0,
+                record_type: RECORD_TYPE_FIRE,
+                global_level: 0,
+                reserved: 0,
+            };
+            w.write_scheduler_trace(0, b10.fire_time_ns, b10.fire_time_ns, &b10)
+                .expect("b10");
+            w.write_scheduler_trace(1, f10.fire_time_ns, f10.fire_time_ns, &f10)
+                .expect("f10");
+            w.write_attachment(
+                cerulion_bagd::GRAPH_YAML_ATTACHMENT,
+                "application/yaml",
+                100_000_000,
+                100_000_000,
+                r3_valid_graph_yaml().as_bytes(),
+            )
+            .expect("graph");
+            w.write_attachment(
+                "__cerulion/trace_manifest_rank0.json",
+                "application/json",
+                100_000_000,
+                100_000_000,
+                manifest_rank0.as_bytes(),
+            )
+            .expect("manifest");
+            w.write_attachment(
+                "__cerulion/recorder.json",
+                "application/json",
+                100_000_000,
+                100_000_000,
+                recorder_json.as_bytes(),
+            )
+            .expect("recorder");
+            w.finalize().expect("finalize");
+        }
+        r9_patch_bag_to_v1_wire_header(&midrun_path);
+        assert_eq!(
+            cerulion_bag::BagReader::open(&midrun_path)
+                .expect("open midrun")
+                .legacy_wire_header_topics()
+                .expect("legacy topics"),
+            vec!["/test_graph/n1/imu"]
+        );
+        let midrun_rep = bag_info_report(&midrun_path, None).expect("midrun report");
+        assert_eq!(
+            midrun_rep.replayability.resume_saved_window.status,
+            CapabilityStatus::Unsupported,
+            "legacy mid-run bag without checkpoint must report resume unsupported, not unknown: {:?} (limiting: {:?})",
+            midrun_rep.replayability.resume_saved_window,
+            midrun_rep.limiting_reason
+        );
+        assert_eq!(
+            midrun_rep.limiting_reason.as_ref().map(|r| r.code.as_str()),
+            Some("missing_or_invalid_checkpoint_records"),
+            "expected checkpoint refusal on legacy mid-run bag without checkpoint: {:?}",
+            midrun_rep.limiting_reason
+        );
+        assert!(
+            !midrun_rep
+                .next_step
+                .command
+                .as_deref()
+                .unwrap_or("")
+                .contains("--resim"),
+            "must not recommend --resim on legacy mid-run bag without checkpoint: {:?}",
+            midrun_rep.next_step
+        );
+
+        // (b) Legacy step-0 bag with an unexpected stop record on trace_format=1
+        // (passes read_trace_summary, refused by precheck's validate_stop_records).
+        let bad_stop_path = dir.path().join("r9_legacy_bad_stop.mcap");
+        let old_recorder_json = serde_json::json!({
+            "version": 1,
+            "trace_format": 1,
+            "coordination": "lockstep",
+            "node_external": { "n1": false },
+        })
+        .to_string();
+        {
+            let mut w = BagWriter::create(&bad_stop_path, BagWriterConfig::default(), &topics)
+                .expect("create");
+            let frame = make_legacy_32_frame(schema_hash, 1, 10_000_000);
+            w.write_message("/test_graph/n1/imu", 1, 10_000_000, 10_000_000, &[&frame])
+                .expect("write frame");
+            let b0 = boundary_rec(0, 10_000_000);
+            let bad_stop = TraceRingRecord {
+                step: 0,
+                fire_time_ns: 10_000_000,
+                duration_ns: 1,
+                node_idx: 0,
+                record_type: RECORD_TYPE_NODE_STOP,
+                global_level: 0,
+                reserved: 0,
+            };
+            w.write_scheduler_trace(0, b0.fire_time_ns, b0.fire_time_ns, &b0)
+                .expect("b0");
+            w.write_scheduler_trace(1, bad_stop.fire_time_ns, bad_stop.fire_time_ns, &bad_stop)
+                .expect("bad_stop");
+            w.write_attachment(
+                cerulion_bagd::GRAPH_YAML_ATTACHMENT,
+                "application/yaml",
+                10_000_000,
+                10_000_000,
+                r3_valid_graph_yaml().as_bytes(),
+            )
+            .expect("graph");
+            w.write_attachment(
+                "__cerulion/trace_manifest_rank0.json",
+                "application/json",
+                10_000_000,
+                10_000_000,
+                manifest_rank0.as_bytes(),
+            )
+            .expect("manifest");
+            w.write_attachment(
+                "__cerulion/recorder.json",
+                "application/json",
+                10_000_000,
+                10_000_000,
+                old_recorder_json.as_bytes(),
+            )
+            .expect("recorder");
+            w.finalize().expect("finalize");
+        }
+        r9_patch_bag_to_v1_wire_header(&bad_stop_path);
+        assert_eq!(
+            cerulion_bag::BagReader::open(&bad_stop_path)
+                .expect("open bad_stop")
+                .legacy_wire_header_topics()
+                .expect("legacy topics"),
+            vec!["/test_graph/n1/imu"]
+        );
+        let stop_rep = bag_info_report(&bad_stop_path, None).expect("stop report");
+        assert_eq!(
+            stop_rep.replayability.rerun_from_start.status,
+            CapabilityStatus::Unsupported,
+            "legacy bag with invalid stop record must report rerun unsupported, not unknown: {:?} (limiting: {:?})",
+            stop_rep.replayability.rerun_from_start,
+            stop_rep.limiting_reason
+        );
+        assert_eq!(
+            stop_rep.limiting_reason.as_ref().map(|r| r.code.as_str()),
+            Some("replay_precheck_refused"),
+            "expected precheck refusal on legacy bag with invalid stop record: {:?}",
+            stop_rep.limiting_reason
+        );
+        assert!(
+            !stop_rep
+                .next_step
+                .command
+                .as_deref()
+                .unwrap_or("")
+                .contains("--resim"),
+            "must not recommend --resim on legacy bag with invalid stop record: {:?}",
+            stop_rep.next_step
+        );
+    }
+
+    #[test]
+    fn r9_free_run_neutral_replay_refuses_when_read_log_or_frame_index_exceeds_budget() {
+        use cerulion_bag::{BagWriter, BagWriterConfig, TopicSchema};
+        use cerulion_core::trace_ring::{
+            TraceRingRecord, RECORD_TYPE_FIRE, RECORD_TYPE_READ_OUTCOME,
+        };
+        use cerulion_core::wire::WireHeader;
+
+        let graph_yaml = r#"
+prefix: test_graph
+nodes:
+  - id: n1
+    type: test_pub
+    outputs:
+      - name: out
+        schema: geometry_msgs/Vector3
+  - id: n2
+    type: test_sub
+    inputs:
+      - name: inp
+        source: n1/out
+"#;
+        let schema_hash = 0x1111_2222_3333_4444u64;
+        let topic = "/test_graph/n1/out";
+        let topics = [TopicSchema {
+            topic: topic.to_string(),
+            schema_name: "geometry_msgs/Vector3".to_string(),
+            schema_hash,
+            wire_fixed_size: 24,
+        }];
+        let manifest_rank0 = serde_json::json!({
+            "version": 1,
+            "rank": 0,
+            "node_ids": ["n1", "n2"],
+            "inputs": {
+                "n1": [],
+                "n2": ["inp"]
+            },
+            "producer_tokens": {},
+            "rim": {
+                "version": 1,
+                "per_edge": {}
+            }
+        })
+        .to_string();
+        let recorder_json = serde_json::json!({
+            "version": 1,
+            "trace_format": 12,
+            "coordination": "free_run",
+            "node_external": { "n1": false, "n2": false },
+        })
+        .to_string();
+
+        let dir = tempfile::tempdir().expect("tempdir");
+        let path = dir.path().join("r9_freerun_budget.mcap");
+        {
+            let mut w =
+                BagWriter::create(&path, BagWriterConfig::default(), &topics).expect("create");
+            let mut tseq = 0u32;
+            for step in 0u64..3u64 {
+                let ts = (step + 1) * 100_000_000;
+                let mut frame = vec![0u8; WireHeader::SIZE + 24];
+                let mut hdr = WireHeader::new(schema_hash, (step + 1) as u32, ts);
+                hdr.total_size = frame.len() as u32;
+                hdr.write_to_buf(&mut frame);
+                w.write_message(topic, (step + 1) as u32, ts, ts, &[&frame])
+                    .expect("write frame");
+
+                let b = boundary_rec(step, ts);
+                w.write_scheduler_trace(tseq, ts, ts, &b).expect("b");
+                tseq += 1;
+                let f1 = TraceRingRecord {
+                    step,
+                    fire_time_ns: ts,
+                    duration_ns: 1_000,
+                    node_idx: 0,
+                    record_type: RECORD_TYPE_FIRE,
+                    global_level: 0,
+                    reserved: 0,
+                };
+                w.write_scheduler_trace(tseq, ts, ts, &f1).expect("f1");
+                tseq += 1;
+                let f2 = TraceRingRecord {
+                    step,
+                    fire_time_ns: ts,
+                    duration_ns: 1_000,
+                    node_idx: 1,
+                    record_type: RECORD_TYPE_FIRE,
+                    global_level: 0,
+                    reserved: 0,
+                };
+                w.write_scheduler_trace(tseq, ts, ts, &f2).expect("f2");
+                tseq += 1;
+                // Kind-6 read outcome for n2 (node_idx=1), input_idx=0, kind=0 (Ok), role=0.
+                let r6 = TraceRingRecord {
+                    step,
+                    fire_time_ns: step + 1,
+                    duration_ns: 1, // popped=1, run_count=0 -> 1 occurrence
+                    node_idx: 1,
+                    record_type: RECORD_TYPE_READ_OUTCOME,
+                    global_level: 0,
+                    reserved: 0,
+                };
+                w.write_scheduler_trace(tseq, ts, ts, &r6).expect("r6");
+                tseq += 1;
+            }
+            w.write_attachment(
+                cerulion_bagd::GRAPH_YAML_ATTACHMENT,
+                "application/yaml",
+                100_000_000,
+                100_000_000,
+                graph_yaml.as_bytes(),
+            )
+            .expect("graph");
+            w.write_attachment(
+                "__cerulion/trace_manifest_rank0.json",
+                "application/json",
+                100_000_000,
+                100_000_000,
+                manifest_rank0.as_bytes(),
+            )
+            .expect("manifest");
+            w.write_attachment(
+                "__cerulion/recorder.json",
+                "application/json",
+                100_000_000,
+                100_000_000,
+                recorder_json.as_bytes(),
+            )
+            .expect("recorder");
+            w.finalize().expect("finalize");
+        }
+
+        // Baseline (default 3,000,000 budget): neutral replay is supported.
+        let baseline = bag_info_report(&path, None).expect("baseline report");
+        assert_eq!(
+            baseline.replayability.rerun_from_start.status,
+            CapabilityStatus::Supported,
+            "baseline free-run bag under budget must be supported: {:?} (limiting: {:?})",
+            baseline.replayability.rerun_from_start,
+            baseline.limiting_reason
+        );
+
+        // Under read-log budget = 1 (3 reads in bag), neutral replay refuses.
+        {
+            let _guard = crate::replay_engine::override_read_log_record_budget(1);
+            let rep = bag_info_report(&path, None).expect("report over read-log budget");
+            assert_eq!(
+                rep.replayability.rerun_from_start.status,
+                CapabilityStatus::Unsupported,
+                "free-run neutral replay over read-log budget must report unsupported: {:?}",
+                rep.replayability.rerun_from_start
+            );
+            assert!(
+                !rep.next_step
+                    .command
+                    .as_deref()
+                    .unwrap_or("")
+                    .contains("--resim"),
+                "must not recommend --resim when read-log budget refuses neutral replay: {:?}",
+                rep.next_step
+            );
+        }
+
+        // Under frame-index budget = 1 (3 wire-header frames in bag), neutral replay refuses.
+        {
+            let _guard = crate::replay_engine::override_frame_index_record_budget(1);
+            let rep = bag_info_report(&path, None).expect("report over frame-index budget");
+            assert_eq!(
+                rep.replayability.rerun_from_start.status,
+                CapabilityStatus::Unsupported,
+                "free-run neutral replay over frame-index budget must report unsupported: {:?}",
+                rep.replayability.rerun_from_start
+            );
+            assert!(
+                !rep.next_step
+                    .command
+                    .as_deref()
+                    .unwrap_or("")
+                    .contains("--resim"),
+                "must not recommend --resim when frame-index budget refuses neutral replay: {:?}",
+                rep.next_step
+            );
+        }
     }
 }
