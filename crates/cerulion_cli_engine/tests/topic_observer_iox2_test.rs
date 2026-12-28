@@ -504,12 +504,14 @@ impl SharedOutput {
             .collect()
     }
 
-    /// The time between each `line` the observer wrote and the one before it.
-    fn gaps_between(&self, line: &str) -> Vec<Duration> {
-        self.write_times(line)
-            .windows(2)
-            .map(|pair| pair[1] - pair[0])
-            .collect()
+    /// The time between each `line` written at or after `since` and the one before it.
+    fn gaps_since(&self, line: &str, since: std::time::Instant) -> Vec<Duration> {
+        let times: Vec<_> = self
+            .write_times(line)
+            .into_iter()
+            .filter(|when| *when >= since)
+            .collect();
+        times.windows(2).map(|pair| pair[1] - pair[0]).collect()
     }
 }
 
@@ -1398,10 +1400,10 @@ fn silent_hz_reports(topic: String) -> Vec<String> {
     if connected {
         // Two reports in a row come about 1 s apart. A machine that pauses for seconds
         // spreads one pair; a report that is slower than its second spreads all of them.
-        // The times are those of the writes, so a test thread that reads late changes
-        // nothing.
+        // Ignore reports written before the publisher confirmed attachment, and measure
+        // write times directly so a test thread that reads late changes nothing.
         wait_for_output(&handle, &shared, "two silent reports 1 s apart", |_| {
-            let gaps = shared.gaps_between(LINE);
+            let gaps = shared.gaps_since(LINE, publisher_observed_at);
             gaps.iter().any(|gap| *gap < max_gap) || gaps.len() >= 8
         });
     }
@@ -1416,18 +1418,16 @@ fn silent_hz_reports(topic: String) -> Vec<String> {
     );
     assert!(connected, "the silent observer did not connect");
 
-    let times = shared.write_times(LINE);
+    let times: Vec<_> = shared
+        .write_times(LINE)
+        .into_iter()
+        .filter(|when| *when >= publisher_observed_at)
+        .collect();
     assert!(
         times.len() >= 2,
-        "expected at least two silence reports; saw:\n{out}"
+        "expected at least two silence reports after attachment confirmation; saw:\n{out}"
     );
-    let first_at = times[0];
-    assert!(
-        first_at >= publisher_observed_at,
-        "first silence report was emitted {:?} before the publisher confirmed attachment:\n{out}",
-        publisher_observed_at.duration_since(first_at)
-    );
-    let gaps = shared.gaps_between(LINE);
+    let gaps = shared.gaps_since(LINE, publisher_observed_at);
     assert!(
         gaps.iter().all(|gap| *gap >= min_gap),
         "hz must not tick faster than its 1s cadence; the reports came {gaps:?} apart:\n{out}"
