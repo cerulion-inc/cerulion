@@ -964,7 +964,7 @@ async fn signal_daemon_shutdown(gate: crate::act_verbs::DaemonShutdownGate) -> b
 /// finished in time. Past the allowance the same close, with the progress it
 /// made, moves to a task of its own and keeps running for as long as the
 /// runtime does; `unfinished` runs if the runtime drops that task first.
-async fn close_within(
+pub(crate) async fn close_within(
     close: impl std::future::Future<Output = ()> + Send + 'static,
     allowance: std::time::Duration,
     unfinished: impl FnOnce() + Send + 'static,

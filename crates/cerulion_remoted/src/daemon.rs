@@ -486,10 +486,29 @@ pub async fn serve_endpoint(
     if let Some(teardown) = teardown {
         // Close the borrowed endpoint before draining `rcpd_estop` so no new
         // `engage-estop` can be accepted on open connections after the drain
-        // begins (matching `BoundPlane::serve`). `Endpoint::close` is
-        // idempotent for callers that also close the endpoint afterwards.
-        let _ =
-            tokio::time::timeout(crate::shutdown::ENDPOINT_CLOSE_ALLOWANCE, endpoint.close()).await;
+        // begins (matching `BoundPlane::serve`). Cloning the `iroh::Endpoint`
+        // handle shares the same underlying endpoint and close state so
+        // `close_within` can keep driving the same close future past the
+        // allowance instead of dropping it mid-close.
+        let endpoint = endpoint.clone();
+        let allowance = crate::shutdown::ENDPOINT_CLOSE_ALLOWANCE;
+        let finished = crate::host::close_within(
+            async move { endpoint.close().await },
+            allowance,
+            || {
+                tracing::warn!(
+                    "cerulion_remoted: endpoint close ended before it finished; its runtime stopped first"
+                );
+            },
+        )
+        .await;
+        if !finished {
+            tracing::warn!(
+                allowance_ms = allowance.as_millis() as u64,
+                "cerulion_remoted: endpoint close did not finish within its allowance; \
+                 returning while it continues on its own task until the runtime stops"
+            );
+        }
         teardown.finish().await;
     }
     served
