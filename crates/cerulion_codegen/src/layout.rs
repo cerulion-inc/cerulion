@@ -858,25 +858,25 @@ mod tests {
             .iter()
             .map(|(target, level, message)| (target.as_str(), level.as_str(), message.as_str()))
             .collect();
-        assert_eq!(
-            actual,
-            vec![
-                (
-                    "cerulion_core::codegen::layout",
-                    "WARN",
-                    "schema layout resolution warning"
-                ),
-                (
-                    "cerulion_core::codegen::layout",
-                    "WARN",
-                    "schema has no wire layout"
-                ),
-                (
-                    "cerulion_core::dynamic::schema_set",
-                    "DEBUG",
-                    "no schemas/ directory"
-                ),
-            ]
-        );
+        let mut expected = vec![
+            (
+                "cerulion_core::codegen::layout",
+                "WARN",
+                "schema layout resolution warning",
+            ),
+            (
+                "cerulion_core::codegen::layout",
+                "WARN",
+                "schema has no wire layout",
+            ),
+        ];
+        if tracing::Level::DEBUG <= tracing::level_filters::STATIC_MAX_LEVEL {
+            expected.push((
+                "cerulion_core::dynamic::schema_set",
+                "DEBUG",
+                "no schemas/ directory",
+            ));
+        }
+        assert_eq!(actual, expected);
     }
 }
