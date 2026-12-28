@@ -27,7 +27,6 @@
 
 use std::net::SocketAddr;
 use std::str::FromStr;
-use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::Arc;
 use std::time::Duration;
 
@@ -38,7 +37,7 @@ use cerulion_android::RemoteRelay;
 use cerulion_link::{RelayConfig, RelayUrl};
 use cerulion_remoted::{
     BoundPlane, EmbeddedEstopHook, EmbeddedTeleopProfile, KeyFiles, RemotePlane, RemotedConfig,
-    RemotedError, SchemaSource,
+    RemotedError, SchemaSource, ShutdownFlag,
 };
 use tokio::runtime::Runtime;
 use tokio::sync::oneshot;
@@ -87,7 +86,7 @@ fn bind_with_optional_hook(
     estop_hook: Option<EmbeddedEstopHook>,
 ) -> Result<Box<dyn BoundRemote>, RemoteStartError> {
     let relay = relay_config(&start.relay)?;
-    let stopping = Arc::new(AtomicBool::new(false));
+    let stopping = Arc::new(ShutdownFlag::new());
     let teleop_profile = if !start.teleop_allowed_topics.is_empty() {
         let hook = estop_hook.ok_or_else(|| {
             RemoteStartError::Failed(
@@ -191,7 +190,7 @@ enum State {
     Bound(Box<BoundPlane>),
     Serving {
         stop: oneshot::Sender<()>,
-        stopping: Arc<AtomicBool>,
+        stopping: Arc<ShutdownFlag>,
         task: JoinHandle<Result<(), String>>,
     },
     /// Only while `serve` swaps the state.
@@ -203,7 +202,7 @@ enum State {
 /// for the stop to report, and never call `exit`.
 async fn watch(
     serving: JoinHandle<Result<(), RemotedError>>,
-    stopping: Arc<AtomicBool>,
+    stopping: Arc<ShutdownFlag>,
     exit: RemoteExit,
 ) -> Result<(), String> {
     let ended = match serving.await {
@@ -211,7 +210,7 @@ async fn watch(
         Ok(Err(error)) => Err(error.to_string()),
         Err(error) => Err(format!("the plane task ended: {error}")),
     };
-    if stopping.load(Ordering::SeqCst) {
+    if stopping.is_requested() {
         return ended;
     }
     exit(match ended {
@@ -224,7 +223,7 @@ async fn watch(
 struct Hosted {
     endpoint_id: String,
     bound_sockets: Vec<SocketAddr>,
-    stopping: Arc<AtomicBool>,
+    stopping: Arc<ShutdownFlag>,
     state: State,
     runtime: Runtime,
 }
@@ -269,7 +268,7 @@ impl BoundRemote for Hosted {
             runtime,
             ..
         } = *self;
-        stopping.store(true, Ordering::SeqCst);
+        stopping.request();
         let deadline = std::time::Instant::now() + STOP_BUDGET;
         let result = match state {
             State::Serving {
@@ -277,7 +276,7 @@ impl BoundRemote for Hosted {
                 stopping,
                 task,
             } => {
-                stopping.store(true, Ordering::SeqCst);
+                stopping.request();
                 let _ = stop.send(());
                 // The timer is made inside the runtime: it needs its clock.
                 match runtime.block_on(async { tokio::time::timeout(STOP_BUDGET, task).await }) {
@@ -325,7 +324,11 @@ mod tests {
         let exit: RemoteExit = Box::new(move |reason| seen.lock().unwrap().push(reason));
         let result = runtime.block_on(async {
             let serving = tokio::spawn(ends);
-            watch(serving, Arc::new(AtomicBool::new(stopped)), exit).await
+            let flag = Arc::new(ShutdownFlag::new());
+            if stopped {
+                flag.request();
+            }
+            watch(serving, flag, exit).await
         });
         let exits = exits.lock().unwrap().clone();
         (result, exits)
