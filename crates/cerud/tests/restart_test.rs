@@ -374,53 +374,64 @@ fn a_verb_with_no_gate_runs_stop_then_start_and_new_builds_none() {
 #[test]
 fn run_command_gated_drops_admit_guard_before_waiting_for_child() {
     use std::sync::atomic::{AtomicBool, Ordering};
-    use std::time::{Duration, Instant};
+    use std::time::Duration;
 
+    let dir = tempfile::tempdir().unwrap();
+    let release_file = dir.path().join("release_child");
     let guard_dropped = Arc::new(AtomicBool::new(false));
-    let (dropped_tx, dropped_rx) = std::sync::mpsc::channel::<Instant>();
+    let child_done = Arc::new(AtomicBool::new(false));
+    let (dropped_tx, dropped_rx) = std::sync::mpsc::channel::<()>();
     let guard_dropped_bg = Arc::clone(&guard_dropped);
+    let child_done_bg = Arc::clone(&child_done);
+    let release_path_str = release_file.to_string_lossy().into_owned();
 
     struct DropNotify {
         flag: Arc<AtomicBool>,
-        tx: Option<std::sync::mpsc::Sender<Instant>>,
+        tx: Option<std::sync::mpsc::Sender<()>>,
     }
     impl Drop for DropNotify {
         fn drop(&mut self) {
             self.flag.store(true, Ordering::SeqCst);
             if let Some(tx) = self.tx.take() {
-                let _ = tx.send(Instant::now());
+                let _ = tx.send(());
             }
         }
     }
 
-    let started = Instant::now();
     let handle = std::thread::spawn(move || {
-        let cmd = argv(&["/bin/sh", "-c", "sleep 0.35"]);
+        let script = format!("while [ ! -f '{release_path_str}' ]; do sleep 0.01; done");
+        let cmd = argv(&["/bin/sh", "-c", &script]);
         let mut tx = Some(dropped_tx);
-        cerud::verbs::restart::run_command_gated(&cmd, &mut || {
+        let res = cerud::verbs::restart::run_command_gated(&cmd, &mut || {
             Ok(Some(Box::new(DropNotify {
                 flag: Arc::clone(&guard_dropped_bg),
                 tx: tx.take(),
             })))
-        })
+        });
+        child_done_bg.store(true, Ordering::SeqCst);
+        res
     });
 
-    let dropped_at = dropped_rx
-        .recv_timeout(Duration::from_secs(2))
+    // Guard must drop immediately after `Command::spawn()` while the child is
+    // still blocked waiting for `release_file` to be created.
+    dropped_rx
+        .recv_timeout(Duration::from_secs(5))
         .expect("admit guard must drop immediately after Command::spawn");
     assert!(
         guard_dropped.load(Ordering::SeqCst),
         "admit guard flag must be set once spawned"
     );
     assert!(
-        dropped_at.duration_since(started) < Duration::from_millis(250),
-        "admit guard must drop before the 350 ms child exits, took {:?}",
-        dropped_at.duration_since(started)
+        !child_done.load(Ordering::SeqCst),
+        "run_command_gated must still be waiting on the child after dropping the admit guard"
     );
+
+    // Release the child and verify `run_command_gated` waits for it to exit 0.
+    std::fs::write(&release_file, b"go").unwrap();
     handle.join().unwrap().expect("child command exits 0");
     assert!(
-        started.elapsed() >= Duration::from_millis(300),
-        "run_command_gated must still wait for the child after dropping the guard"
+        child_done.load(Ordering::SeqCst),
+        "worker thread must finish once the child exits"
     );
 }
 

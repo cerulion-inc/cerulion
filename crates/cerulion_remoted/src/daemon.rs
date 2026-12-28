@@ -540,12 +540,19 @@ impl CoreTeardown {
     /// owed `estop` delivery to rcpd within [`crate::rcp::CONNECT_TIMEOUT`],
     /// stop the epoch poller, and drop the ops plane.
     pub(crate) async fn finish(self) {
+        self.finish_with_embedded_drain_bound(crate::rcp::OPS_ESTOP_SHUTDOWN_DRAIN)
+            .await;
+    }
+
+    /// Same as [`Self::finish`], but bounds the `EmbeddedTeleop` (non-rcpd)
+    /// `engage-estop` drain to `embedded_drain_bound` so embedded hosts stay
+    /// inside their stop budget after `endpoint.close()` without shortening
+    /// the daemon's 5 s `rcpd` shutdown budget.
+    pub(crate) async fn finish_with_embedded_drain_bound(self, embedded_drain_bound: Duration) {
         if let Some(rcpd_estop) = self.rcpd_estop {
             rcpd_estop.shut_down().await;
         } else if let Some(engage_in_flight) = self.engage_in_flight {
-            engage_in_flight
-                .drain(crate::rcp::OPS_ESTOP_SHUTDOWN_DRAIN)
-                .await;
+            engage_in_flight.drain(embedded_drain_bound).await;
         }
         self.poller.stop().await;
         tracing::info!("cerulion_remoted: the rcpd e-stop sender and the epoch poller are stopped");

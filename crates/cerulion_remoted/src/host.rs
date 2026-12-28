@@ -1024,6 +1024,7 @@ impl BoundPlane {
         // died without closing never acknowledges) the same close moves to a
         // task of its own, so a host whose runtime outlives the serve still
         // finishes it; a runtime dropped first ends it and says so.
+        let teardown_start = tokio::time::Instant::now();
         let allowance = crate::shutdown::ENDPOINT_CLOSE_ALLOWANCE;
         let finished = close_within(async move { endpoint.close().await }, allowance, || {
             tracing::warn!(
@@ -1043,7 +1044,17 @@ impl BoundPlane {
             if let Some(started) = on_rcpd_drain_start_for_test {
                 teardown.set_on_rcpd_drain_start_for_test(started);
             }
-            teardown.finish().await;
+            // Embedded hosts (e.g. Android `Hosted::stop`) carry a 5 s total
+            // stop budget; cap `endpoint.close() + EngageInFlight::drain` at
+            // 4 s so 1 s headroom remains for poller stop, ops drop, and
+            // runtime teardown without shortening the daemon's 5 s rcpd budget.
+            const EMBEDDED_TEARDOWN_BUDGET: std::time::Duration = std::time::Duration::from_secs(4);
+            let embedded_drain_bound = EMBEDDED_TEARDOWN_BUDGET
+                .saturating_sub(teardown_start.elapsed())
+                .min(crate::rcp::OPS_ESTOP_SHUTDOWN_DRAIN);
+            teardown
+                .finish_with_embedded_drain_bound(embedded_drain_bound)
+                .await;
         }
         outbound_res?;
         result

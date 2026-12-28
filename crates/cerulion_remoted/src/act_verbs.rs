@@ -630,8 +630,24 @@ impl DaemonShutdownGate {
                 }
             }
         };
-        let remaining = deadline.saturating_duration_since(Instant::now());
-        let spawns_settled = self.flag.wait_for_restart_spawns(remaining).await;
+        // Give any already-admitted `restart` `Command::spawn()` its own
+        // dedicated settle bound (independent of the lease-lock wait above) so
+        // an exhausted lease-lock deadline never skips waiting for an in-flight
+        // spawn syscall. Returns immediately with zero delay when idle and
+        // never waits on a running child process.
+        const RESTART_SPAWN_SETTLE_BOUND: Duration = Duration::from_millis(500);
+        let spawns_settled = self
+            .flag
+            .wait_for_restart_spawns(RESTART_SPAWN_SETTLE_BOUND)
+            .await;
+        if !spawns_settled {
+            tracing::warn!(
+                wait_ms = RESTART_SPAWN_SETTLE_BOUND.as_millis() as u64,
+                active_spawns = self.flag.active_restart_spawns(),
+                "cerulion_remoted: restart spawn guard remained active past shutdown settle bound; \
+                 continuing teardown with shutdown flag set"
+            );
+        }
         lease_settled && spawns_settled
     }
 

@@ -929,6 +929,7 @@ struct StandInRcpd {
     clear_arrived: Arc<tokio::sync::Notify>,
     release_clear: Arc<tokio::sync::Notify>,
     estop_arrived: Arc<tokio::sync::Notify>,
+    estop_completed: Arc<tokio::sync::Notify>,
     release_estop: Arc<tokio::sync::Notify>,
     stop_tx: Option<oneshot::Sender<()>>,
     task: Option<tokio::task::JoinHandle<()>>,
@@ -951,6 +952,7 @@ impl StandInRcpd {
         let clear_arrived = Arc::new(tokio::sync::Notify::new());
         let release_clear = Arc::new(tokio::sync::Notify::new());
         let estop_arrived = Arc::new(tokio::sync::Notify::new());
+        let estop_completed = Arc::new(tokio::sync::Notify::new());
         let release_estop = Arc::new(tokio::sync::Notify::new());
         let (stop_tx, mut stop_rx) = oneshot::channel::<()>();
 
@@ -964,6 +966,7 @@ impl StandInRcpd {
         let clear_arrived_srv = Arc::clone(&clear_arrived);
         let release_clear_srv = Arc::clone(&release_clear);
         let estop_arrived_srv = Arc::clone(&estop_arrived);
+        let estop_completed_srv = Arc::clone(&estop_completed);
         let release_estop_srv = Arc::clone(&release_estop);
 
         let task = tokio::spawn(async move {
@@ -982,6 +985,7 @@ impl StandInRcpd {
                         let clear_arrived = Arc::clone(&clear_arrived_srv);
                         let release_clear = Arc::clone(&release_clear_srv);
                         let estop_arrived = Arc::clone(&estop_arrived_srv);
+                        let estop_completed = Arc::clone(&estop_completed_srv);
                         let release_estop = Arc::clone(&release_estop_srv);
                         tokio::spawn(async move {
                             let mut buf = Vec::with_capacity(1024);
@@ -1091,6 +1095,7 @@ impl StandInRcpd {
                                     return;
                                 }
                                 estopped.store(true, Ordering::SeqCst);
+                                estop_completed.notify_one();
                                 let body = r#"{"jsonrpc":"2.0","id":1,"result":{"content":[{"type":"text","text":"{\"estopped\":true,\"graph_acknowledged\":true}"}]}}"#;
                                 let resp = format!(
                                     "HTTP/1.1 200 OK\r\ncontent-type: application/json\r\ncontent-length: {}\r\n\r\n{}",
@@ -1116,6 +1121,7 @@ impl StandInRcpd {
             clear_arrived,
             release_clear,
             estop_arrived,
+            estop_completed,
             release_estop,
             stop_tx: Some(stop_tx),
             task: Some(task),
@@ -1198,7 +1204,11 @@ async fn daemon_shutdown_drains_overtaken_clear_sync_and_leaves_rcpd_engaged() {
     .unwrap();
     let mut client1 = engaged.0;
     assert_eq!(engaged.1["engaged"], true);
-    bounded("initial estop reaches rcpd", rcpd.estop_arrived.notified()).await;
+    bounded(
+        "initial estop reaches rcpd",
+        rcpd.estop_completed.notified(),
+    )
+    .await;
 
     // 2. Start clear-estop on client1; hold estop_clear inside stand-in rcpd.
     let clear_task =
@@ -1473,7 +1483,11 @@ async fn daemon_shutdown_cuts_off_slow_overtaken_clear_sync_held_past_drain_and_
     .unwrap();
     let mut client1 = engaged.0;
     assert_eq!(engaged.1["engaged"], true);
-    bounded("initial estop reaches rcpd", rcpd.estop_arrived.notified()).await;
+    bounded(
+        "initial estop reaches rcpd",
+        rcpd.estop_completed.notified(),
+    )
+    .await;
 
     // 2. Start clear-estop; estop_clear reaches rcpd and clears it, and the
     //    stand-in holds the response past the 3 s drain bound (never released
@@ -1632,7 +1646,11 @@ async fn daemon_shutdown_retries_transiently_failed_reengage_during_drain_and_le
     .unwrap();
     let mut client1 = engaged.0;
     assert_eq!(engaged.1["engaged"], true);
-    bounded("initial estop reaches rcpd", rcpd.estop_arrived.notified()).await;
+    bounded(
+        "initial estop reaches rcpd",
+        rcpd.estop_completed.notified(),
+    )
+    .await;
     assert_eq!(rcpd.estop_calls.load(Ordering::SeqCst), 1);
 
     // 2. Start clear-estop; estop_clear reaches rcpd and clears it, held until
@@ -1932,7 +1950,11 @@ async fn daemon_shutdown_deletes_mcp_session_when_clear_sync_is_cut_off() {
     .unwrap();
     let mut client1 = engaged.0;
     assert_eq!(engaged.1["engaged"], true);
-    bounded("initial estop reaches rcpd", rcpd.estop_arrived.notified()).await;
+    bounded(
+        "initial estop reaches rcpd",
+        rcpd.estop_completed.notified(),
+    )
+    .await;
 
     // 2. Start clear-estop; stand-in rcpd issues a session ID and holds the
     //    estop_clear response through the 1 s shutdown cutoff.
