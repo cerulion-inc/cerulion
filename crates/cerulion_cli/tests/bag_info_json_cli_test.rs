@@ -19,8 +19,6 @@
 
 #![cfg(unix)]
 
-use std::ffi::OsString;
-use std::os::unix::ffi::OsStringExt;
 use std::path::{Path, PathBuf};
 use std::process::{Command, Output};
 
@@ -565,27 +563,34 @@ fn cli_leading_dash_and_non_utf8_bag_paths_are_handled_safely() {
     assert_eq!(cmd, "cerulion bag play ./-capture.mcap --resim all");
 
     // 2. Non-UTF-8 path: CLI succeeds and omits lossy `next_step.command`.
-    let mut raw_name = b"capture_".to_vec();
-    raw_name.push(0xff);
-    raw_name.extend_from_slice(b".mcap");
-    let non_utf8_path = tmp.path().join(OsString::from_vec(raw_name));
-    std::fs::copy(&source, &non_utf8_path).expect("copy real bag to non-utf8 path");
-    let non_utf8_out = Command::new(bin())
-        .arg("bag")
-        .arg("info")
-        .arg(&non_utf8_path)
-        .arg("--json")
-        .env("CERULION_NETWORK", "off")
-        .output()
-        .expect("spawn cerulion on non-utf8 bag");
-    let non_utf8_json = parse_json(&non_utf8_out);
-    assert_eq!(non_utf8_json["report_version"], 1);
-    assert_eq!(non_utf8_json["next_step"]["action"], "resim");
-    assert!(
-        non_utf8_json["next_step"]["command"].is_null(),
-        "non-UTF-8 path must omit lossy command, got: {}",
-        non_utf8_json["next_step"]["command"]
-    );
+    // macOS APFS rejects non-UTF-8 filenames with EILSEQ (os error 92).
+    #[cfg(target_os = "linux")]
+    {
+        use std::ffi::OsString;
+        use std::os::unix::ffi::OsStringExt;
+
+        let mut raw_name = b"capture_".to_vec();
+        raw_name.push(0xff);
+        raw_name.extend_from_slice(b".mcap");
+        let non_utf8_path = tmp.path().join(OsString::from_vec(raw_name));
+        std::fs::copy(&source, &non_utf8_path).expect("copy real bag to non-utf8 path");
+        let non_utf8_out = Command::new(bin())
+            .arg("bag")
+            .arg("info")
+            .arg(&non_utf8_path)
+            .arg("--json")
+            .env("CERULION_NETWORK", "off")
+            .output()
+            .expect("spawn cerulion on non-utf8 bag");
+        let non_utf8_json = parse_json(&non_utf8_out);
+        assert_eq!(non_utf8_json["report_version"], 1);
+        assert_eq!(non_utf8_json["next_step"]["action"], "resim");
+        assert!(
+            non_utf8_json["next_step"]["command"].is_null(),
+            "non-UTF-8 path must omit lossy command, got: {}",
+            non_utf8_json["next_step"]["command"]
+        );
+    }
 }
 
 /// Parity test: derive bags from the real `obstacle_avoidance.mcap`

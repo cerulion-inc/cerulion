@@ -4681,6 +4681,22 @@ mod tests {
     }
 
     #[test]
+    fn f7_non_utf8_bag_path_flag_omits_command_on_all_platforms() {
+        let mut inputs = base_inputs();
+        inputs.bag_path = "bag_\u{fffd}.mcap".to_string();
+        inputs.bag_path_utf8 = false;
+        let report = build_report(inputs);
+        assert_eq!(report.next_step.action, NextStepAction::Resim);
+        assert!(
+            report.next_step.command.is_none(),
+            "non-UTF-8 path must omit lossy command, got: {:?}",
+            report.next_step.command
+        );
+    }
+
+    // macOS APFS rejects non-UTF-8 filenames with EILSEQ (os error 92).
+    #[cfg(target_os = "linux")]
+    #[test]
     fn f7_non_utf8_bag_path_never_emits_replacement_char_command() {
         use cerulion_bag::{BagWriter, BagWriterConfig, TopicSchema};
         use cerulion_core::wire::WireHeader;
