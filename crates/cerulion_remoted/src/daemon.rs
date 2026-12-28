@@ -978,6 +978,16 @@ pub async fn serve_planes(
                         let wire = wire.clone();
                         let rcp = rcp.clone();
                         let unpaired_cap = unpaired_cap.clone();
+                        // Acquire the ops session admission guard BEFORE
+                        // spawning the per-connection task so no accepted ops
+                        // connection can sit unscheduled while a shutdown
+                        // drain concludes idle. Dropped automatically on every
+                        // refusal or non-ops path.
+                        let ops_admission_guard = if a.alpn == cerulion_link::alpn::OPS {
+                            ops.as_ref().and_then(|o| o.begin_session_admission())
+                        } else {
+                            None
+                        };
                         tokio::spawn(async move {
                             let _hold = hold;
                             handle_accepted_planes_inner(
@@ -987,6 +997,7 @@ pub async fn serve_planes(
                                 wire,
                                 rcp,
                                 Some(unpaired_cap),
+                                ops_admission_guard,
                             )
                             .await;
                         });
@@ -1154,7 +1165,7 @@ pub async fn handle_accepted_planes(
     wire: Option<Arc<WirePlane>>,
     rcp: Option<Arc<RcpPlane>>,
 ) {
-    handle_accepted_planes_inner(accepted, classify, ops, wire, rcp, None).await
+    handle_accepted_planes_inner(accepted, classify, ops, wire, rcp, None, None).await
 }
 
 async fn handle_accepted_planes_inner(
@@ -1164,6 +1175,7 @@ async fn handle_accepted_planes_inner(
     wire: Option<Arc<WirePlane>>,
     rcp: Option<Arc<RcpPlane>>,
     unpaired_cap: Option<Arc<UnpairedSessionCap>>,
+    ops_admission_guard: Option<cerud::server::RequestAdmissionGuard>,
 ) {
     let (decision, unpaired) = classify
         .classify_accept_with_enrollment_hint(&accepted.alpn, accepted.remote_id.as_bytes());
@@ -1233,11 +1245,13 @@ async fn handle_accepted_planes_inner(
     // the shorter opening-frame deadline.
     match (&decision, ops) {
         (AcceptDecision::OpsAdmit, Some(ops)) => {
-            ops.serve_session(accepted).await;
+            ops.serve_session_with_admission(accepted, ops_admission_guard)
+                .await;
             return;
         }
         (AcceptDecision::OpsBootstrapOnly, Some(ops)) => {
-            ops.serve_bootstrap_session(accepted).await;
+            ops.serve_bootstrap_session_with_admission(accepted, ops_admission_guard)
+                .await;
             return;
         }
         _ => {}

@@ -564,6 +564,14 @@ impl OpsServing {
         self.server.poison_receipt_sink_for_test();
     }
 
+    /// Acquire a session-level admission guard from the ops server's tracker
+    /// (covering both `RcpdEstop` and local `EngageInFlight`) when a new ops
+    /// connection is accepted, before it is spawned or waits on
+    /// `accept_frame_stream` / `spawn_blocking`.
+    pub(crate) fn begin_session_admission(&self) -> Option<RequestAdmissionGuard> {
+        self.server.begin_session_admission()
+    }
+
     /// Serve ONE accepted `cerulion/ops/1` connection to its clean close (or the
     /// session deadline), CONCURRENTLY with every other in-flight session — there
     /// is no whole-session serialization. The shared [`OpsServer`] is
@@ -571,6 +579,14 @@ impl OpsServing {
     /// stalled or hostile session (parked on a blocking read, holding NO lock)
     /// never delays another session — in particular never the `engage-estop`
     /// safety floor.
+    ///
+    /// Shutdown drains track each accepted ops session from connection accept
+    /// through `handshake`, `read_frame`, and `decode`, keeping the guard
+    /// across `engage-estop` execution and response write, while dropping it
+    /// right after `decode` for non-`engage-estop` verbs so shutdown never
+    /// waits on an unrelated slow verb. By design, frames pipelined behind an
+    /// already-executing non-`engage-estop` verb are untracked while that verb
+    /// runs.
     ///
     /// The session — accepting the bidi stream AND running `serve_connection` — is
     /// bounded by ONE session-deadline window (the [`OPS_SESSION_DEADLINE`]
@@ -584,23 +600,48 @@ impl OpsServing {
     /// closed with the accurate reason `ops receipt sink poisoned` — appending to a
     /// possibly-corrupt audit log is never attempted.
     pub async fn serve_session(self: Arc<Self>, accepted: Accepted) {
-        self.serve_session_with_first_frame_deadline(accepted, None)
+        self.serve_session_with_first_frame_deadline(accepted, None, None)
+            .await;
+    }
+
+    /// [`Self::serve_session`] carrying a pre-acquired session admission guard
+    /// from the accept loop.
+    pub(crate) async fn serve_session_with_admission(
+        self: Arc<Self>,
+        accepted: Accepted,
+        admission_guard: Option<RequestAdmissionGuard>,
+    ) {
+        self.serve_session_with_first_frame_deadline(accepted, None, admission_guard)
             .await;
     }
 
     /// Serve ONE accepted unpaired `OpsBootstrapOnly` connection with a short
     /// opening-frame deadline before spawning onto the blocking pool.
-    pub(crate) async fn serve_bootstrap_session(self: Arc<Self>, accepted: Accepted) {
+    pub(crate) async fn serve_bootstrap_session_with_admission(
+        self: Arc<Self>,
+        accepted: Accepted,
+        admission_guard: Option<RequestAdmissionGuard>,
+    ) {
         let first_frame_deadline = self.bootstrap_first_frame_deadline;
-        self.serve_session_with_first_frame_deadline(accepted, Some(first_frame_deadline))
-            .await;
+        self.serve_session_with_first_frame_deadline(
+            accepted,
+            Some(first_frame_deadline),
+            admission_guard,
+        )
+        .await;
     }
 
     async fn serve_session_with_first_frame_deadline(
         self: Arc<Self>,
         accepted: Accepted,
         first_frame_deadline: Option<Duration>,
+        admission_guard: Option<RequestAdmissionGuard>,
     ) {
+        // Track the session from entry (before `accept_frame_stream` and any
+        // bootstrap first-frame preload) so no accepted ops session can be
+        // observed as idle by a shutdown drain before reaching `spawn_blocking`.
+        // Every early return below drops `admission_guard` automatically.
+        let admission_guard = admission_guard.or_else(|| self.begin_session_admission());
         let Accepted {
             connection,
             remote_id,
@@ -766,10 +807,6 @@ impl OpsServing {
         };
 
         let server = self.server.clone();
-        // Acquire the session-level admission guard BEFORE queuing onto the
-        // blocking pool so shutdown drains cannot observe a queued session or
-        // buffered `QuicOpsStream` bytes as idle before `read_frame`/decode.
-        let admission_guard = server.begin_session_admission();
         let mut join = tokio::task::spawn_blocking(move || {
             if server.receipt_sink_poisoned() {
                 drop(admission_guard);

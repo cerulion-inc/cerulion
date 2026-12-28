@@ -182,7 +182,14 @@ impl OpsServer {
     /// buffered channel bytes after endpoint close is never treated as idle by
     /// a shutdown drain, while dropping the guard right after `decode` when
     /// `keep_for_verb` is `false` ensures shutdown never waits on an unrelated
-    /// slow verb.
+    /// slow verb. Re-acquiring the next guard immediately after
+    /// `handle_request` (before dropping the previous guard and before
+    /// encoding/writing the response) prevents an untracked zero gap across
+    /// response write when another tracked frame is already buffered.
+    ///
+    /// By design, bytes pipelined behind an already-executing non-tracked verb
+    /// are untracked while that verb runs so shutdown never waits on a slow
+    /// unrelated verb.
     pub fn serve_connection_with_admission(
         &self,
         mut conn: OpsConnection,
@@ -216,7 +223,12 @@ impl OpsServer {
             }
             ctx.request_read_at = Some(std::time::Instant::now());
             let response = self.handle_request(&conn.caller, &request, &ctx);
-            drop(admission_guard.take());
+            // Re-acquire the next guard BEFORE dropping the previous one so
+            // the in-flight count never drops to zero across encode/write_frame
+            // when another tracked request is already buffered on the stream.
+            let next_guard = self.begin_session_admission();
+            drop(admission_guard);
+            admission_guard = next_guard;
             let payload = protocol::encode(&response)?;
             protocol::write_frame(&mut conn.stream, &payload)?;
         }

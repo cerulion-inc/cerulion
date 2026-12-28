@@ -2130,3 +2130,70 @@ async fn daemon_shutdown_drains_engage_estop_held_before_decode_after_frame_read
     bounded("desk close", desk.close()).await;
     rcpd.stop().await;
 }
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+#[serial]
+async fn daemon_shutdown_with_idle_open_ops_session_does_not_hold_drain() {
+    const ROBOT_SEED_IDLE: u8 = 0x9D;
+    const DESK_SEED_IDLE: u8 = 0x9E;
+
+    let root = tempfile::tempdir().unwrap();
+    provision(
+        root.path(),
+        public(ROBOT_SEED_IDLE),
+        &[public(DESK_SEED_IDLE)],
+    );
+    let rcpd = StandInRcpd::start(false, false).await;
+    let mut config = RemotedConfig::from_state_root(root.path(), RelayConfig::Disabled, false);
+    config.rcp.addr = rcpd.addr;
+    std::fs::write(&config.rcp.token_file, "CERULION_RCP_TOKEN=test-token\n").unwrap();
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::PermissionsExt;
+        std::fs::set_permissions(
+            &config.rcp.token_file,
+            std::fs::Permissions::from_mode(0o600),
+        )
+        .unwrap();
+    }
+
+    let bound = bounded(
+        "bind daemon plane",
+        config.daemon_plane().bind(&MemoryKeys {
+            seed: ROBOT_SEED_IDLE,
+        }),
+    )
+    .await
+    .expect("daemon plane binds");
+    let robot_addr = loopback_addr(bound.endpoint_id(), &bound.bound_sockets());
+
+    let (stop_tx, stop_rx) = oneshot::channel::<()>();
+    let serve_task = tokio::spawn(async move {
+        bound
+            .serve(async move {
+                let _ = stop_rx.await;
+            })
+            .await
+    });
+
+    // Open an ops client and complete handshake, leaving the server's blocking
+    // worker parked in `read_frame` while holding its session admission guard.
+    let desk = disabled_endpoint([DESK_SEED_IDLE; 32]).await;
+    let (_conn, _idle_client) = open_ops_client(&desk, robot_addr).await;
+
+    let started = Instant::now();
+    stop_tx.send(()).unwrap();
+    bounded("daemon serve finishes with idle ops session", serve_task)
+        .await
+        .unwrap()
+        .expect("daemon BoundPlane::serve returned Ok");
+    let elapsed = started.elapsed();
+    assert!(
+        elapsed < Duration::from_secs(1),
+        "idle open ops session must release its admission guard promptly on endpoint.close() \
+         instead of holding the 3 s drain; elapsed={elapsed:?}"
+    );
+
+    bounded("desk close", desk.close()).await;
+    rcpd.stop().await;
+}

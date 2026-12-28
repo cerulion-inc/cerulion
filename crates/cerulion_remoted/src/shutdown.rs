@@ -197,9 +197,11 @@ pub(crate) const ENDPOINT_CLOSE_ALLOWANCE: Duration = Duration::from_secs(3);
 const SCHEDULING_ALLOWANCE: Duration = Duration::from_secs(4);
 
 /// The default hard-exit deadline, 30 s, chosen as the sum of nominal shares
-/// one after another: the stage's participants (18 s, which also covers the
-/// bounded 250 ms lease-lock settle and 2 s `restart` `Command::spawn()`
-/// guard settle, both zero-delay when idle; if an admitted spawn guard
+/// one after another: `STAGE_ALLOWANCE` (18 s, shared between the pre-stage
+/// daemon shutdown gate that runs before `ShutdownStage::run` - up to 250 ms
+/// lease-lock settle plus up to 2 s `restart` `Command::spawn()` guard settle,
+/// both zero-delay when idle, leaving 15.75 s for registered
+/// `ShutdownParticipant`s in the worst case; if an admitted spawn guard
 /// remains held past 2 s, a single error log records that spawn ordering
 /// could not be guaranteed and teardown continues within this deadline), the endpoint close (at
 /// most 3 s, which closes open connections before the rcpd drain so no new
