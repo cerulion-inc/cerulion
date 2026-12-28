@@ -2403,16 +2403,18 @@ fn evaluate_replayability(
             );
         }
         TraceReading::Unreadable(err) => {
-            let msg = format!("Scheduler trace could not be decoded ({err}).");
+            let msg = format!(
+                "Scheduler trace could not be decoded ({err}); `cerulion bag play --resim` refuses bags with unreadable scheduler traces."
+            );
             return (
                 ReplayabilityReport {
                     play_recorded_messages,
                     rerun_from_start: ModeAssessment {
-                        status: CapabilityStatus::Unknown,
+                        status: CapabilityStatus::Unsupported,
                         reason: msg.clone(),
                     },
                     resume_saved_window: ModeAssessment {
-                        status: CapabilityStatus::Unknown,
+                        status: CapabilityStatus::Unsupported,
                         reason: msg.clone(),
                     },
                 },
@@ -2592,6 +2594,13 @@ fn evaluate_replayability(
                     }),
                 );
             }
+            if is_free_run && worker_rank_count > 1 {
+                return free_run_multi_worker_resume_refusal(
+                    play_recorded_messages,
+                    min_first_step,
+                    worker_rank_count,
+                );
+            }
         }
         let msg = format!(
             "Bag requires materializing {resim_materialize_bytes} byte(s) of legacy wire-header upgrades or earlier-hash remaps; inspection skipped building the upgraded frame arena, so re-execution support is unknown without running replay."
@@ -2661,6 +2670,13 @@ fn evaluate_replayability(
                             code: "missing_or_invalid_checkpoint_records".to_string(),
                             message: msg,
                         }),
+                    );
+                }
+                if is_free_run && worker_rank_count > 1 {
+                    return free_run_multi_worker_resume_refusal(
+                        play_recorded_messages,
+                        min_first_step,
+                        worker_rank_count,
                     );
                 }
             }
@@ -2890,6 +2906,13 @@ fn evaluate_replayability(
                                         }),
                                     ),
                                     AnchorCheckReading::Unchecked => {
+                                        if is_free_run && worker_rank_count > 1 {
+                                            return free_run_multi_worker_resume_refusal(
+                                                play_recorded_messages,
+                                                min_first_step,
+                                                worker_rank_count,
+                                            );
+                                        }
                                         let msg = format!(
                                             "Flashback manifest claims `resimmable: true` at step {anchor_step}, but `__cerulion/state` checkpoint records were not verified."
                                         );
@@ -2966,6 +2989,13 @@ fn evaluate_replayability(
                                     )
                                 }
                                 _ => {
+                                    if is_free_run && worker_rank_count > 1 {
+                                        return free_run_multi_worker_resume_refusal(
+                                            play_recorded_messages,
+                                            min_first_step,
+                                            worker_rank_count,
+                                        );
+                                    }
                                     let msg = format!(
                                         "Flashback manifest marks an embedded checkpoint without recording `anchor.step`, so checkpoint alignment with retained start step {min_first_step} (required step {required_anchor_step}) cannot be confirmed."
                                     );
@@ -3042,6 +3072,35 @@ fn evaluate_replayability(
     }
 }
 
+fn free_run_multi_worker_resume_refusal(
+    play_recorded_messages: ModeAssessment,
+    min_first_step: u64,
+    worker_rank_count: usize,
+) -> (ReplayabilityReport, Option<LimitingReason>) {
+    let msg = format!(
+        "Mid-run resume of multi-worker free-run recordings ({worker_rank_count} worker ranks) is not supported."
+    );
+    (
+        ReplayabilityReport {
+            play_recorded_messages,
+            rerun_from_start: ModeAssessment {
+                status: CapabilityStatus::Unsupported,
+                reason: format!(
+                    "Recorded scheduler trace begins mid-run at step {min_first_step}, not step 0."
+                ),
+            },
+            resume_saved_window: ModeAssessment {
+                status: CapabilityStatus::Unsupported,
+                reason: msg.clone(),
+            },
+        },
+        Some(LimitingReason {
+            code: "free_run_resume_unsupported".to_string(),
+            message: msg,
+        }),
+    )
+}
+
 fn evaluate_without_flashback_verdict(
     play_recorded_messages: ModeAssessment,
     starts_at_step_0: bool,
@@ -3076,22 +3135,10 @@ fn evaluate_without_flashback_verdict(
     };
 
     if is_free_run && worker_rank_count > 1 {
-        let msg = format!(
-            "Mid-run resume of multi-worker free-run recordings ({worker_rank_count} worker ranks) is not supported."
-        );
-        return (
-            ReplayabilityReport {
-                play_recorded_messages,
-                rerun_from_start,
-                resume_saved_window: ModeAssessment {
-                    status: CapabilityStatus::Unsupported,
-                    reason: msg.clone(),
-                },
-            },
-            Some(LimitingReason {
-                code: "free_run_resume_unsupported".to_string(),
-                message: msg,
-            }),
+        return free_run_multi_worker_resume_refusal(
+            play_recorded_messages,
+            min_first_step,
+            worker_rank_count,
         );
     }
 
@@ -7513,7 +7560,11 @@ mod tests {
         let source = "../cerulion_cli/tests/fixtures/obstacle_avoidance.mcap";
         let over = crate::replay_state::INSPECT_ITEM_BOUND + 1;
         let mut failures = Vec::new();
-        for (name, duplicates) in [("under", 0usize), ("over", over)] {
+        for (name, duplicates, later_steps) in [
+            ("under", 0usize, 0usize),
+            ("over", over, 0usize),
+            ("over_later_steps", 0usize, over),
+        ] {
             let reader = BagReader::open(source).expect("open");
             let channels = reader.channels().expect("channels");
             let topics: Vec<TopicSchema> = channels
@@ -7607,6 +7658,29 @@ mod tests {
                         c.write_message(state_id, 0, 1_000, 1_000, &[s])?;
                     }
                 }
+                if later_steps > 0 {
+                    use cerulion_core::state_ring::{
+                        encode_record, RECORD_KIND_CHUNK_V2, STATE_RECORD_FORMAT_VERSION,
+                        STATE_RECORD_PAYLOAD,
+                    };
+                    let payload = vec![0xAAu8; STATE_RECORD_PAYLOAD];
+                    for i in 0..later_steps {
+                        let rec = encode_record(
+                            &StateRecordHeader {
+                                run_id: 7,
+                                step: 1_000 + i as u64,
+                                node_idx: 0,
+                                part: 0,
+                                kind: RECORD_KIND_CHUNK_V2,
+                                len: payload.len() as u32,
+                                rank: 0,
+                                format_version: STATE_RECORD_FORMAT_VERSION,
+                            },
+                            &payload,
+                        );
+                        c.write_message(state_id, 0, 1_000, 1_000, &[&rec])?;
+                    }
+                }
                 Ok(())
             })
             .expect("chunk");
@@ -7627,5 +7701,83 @@ mod tests {
             std::fs::remove_dir_all(&dir).ok();
         }
         assert!(failures.is_empty(), "{failures:#?}");
+    }
+
+    #[test]
+    fn r8_legacy_mid_run_multi_worker_free_run_refuses_resume() {
+        let mut inputs = base_inputs();
+        inputs.coordination = Some(RecordedCoordination::FreeRun);
+        inputs.trace_manifests = TraceManifestsReading::Valid {
+            worker_ranks: vec![0, 1],
+        };
+        inputs.trace = TraceReading::Present {
+            records: 100,
+            departure_records: 0,
+            rank_first_steps: BTreeMap::from([(0, 51), (1, 51)]),
+            rank_last_boundary_target_ns: BTreeMap::from([
+                (0, 10_000_000_000),
+                (1, 10_000_000_000),
+            ]),
+        };
+        inputs.earlier_hash_remap_bytes = 4096;
+        inputs.anchor_check = AnchorCheckReading::Unchecked;
+
+        let report = evaluate_bag_info(inputs);
+        assert_eq!(
+            report.replayability.resume_saved_window.status,
+            CapabilityStatus::Unsupported
+        );
+        assert_eq!(
+            report.limiting_reason.as_ref().map(|r| r.code.as_str()),
+            Some("free_run_resume_unsupported")
+        );
+        assert_eq!(
+            report.next_step.action,
+            NextStepAction::PlayRecordedMessages
+        );
+        assert!(
+            !report
+                .next_step
+                .command
+                .as_deref()
+                .unwrap_or("")
+                .contains("--resim"),
+            "must not recommend --resim all for legacy multi-worker free-run mid-run bag: {:?}",
+            report.next_step
+        );
+    }
+
+    #[test]
+    fn r8_unreadable_scheduler_trace_reports_reexecution_unsupported() {
+        let mut inputs = base_inputs();
+        inputs.trace = TraceReading::Unreadable("corrupt trace record payload length".to_string());
+
+        let report = evaluate_bag_info(inputs);
+        assert_eq!(
+            report.replayability.rerun_from_start.status,
+            CapabilityStatus::Unsupported
+        );
+        assert_eq!(
+            report.replayability.resume_saved_window.status,
+            CapabilityStatus::Unsupported
+        );
+        assert_eq!(
+            report.limiting_reason.as_ref().map(|r| r.code.as_str()),
+            Some("unreadable_scheduler_trace")
+        );
+        assert_eq!(
+            report.next_step.action,
+            NextStepAction::PlayRecordedMessages
+        );
+        assert!(
+            !report
+                .next_step
+                .command
+                .as_deref()
+                .unwrap_or("")
+                .contains("--resim"),
+            "must not recommend --resim all when scheduler trace is unreadable: {:?}",
+            report.next_step
+        );
     }
 }

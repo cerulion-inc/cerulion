@@ -741,3 +741,143 @@ fn report_matches_replay_refusals_on_real_derived_bags() {
         String::from_utf8_lossy(&replay_env.stderr)
     );
 }
+
+#[test]
+fn r8_unreadable_trace_refuses_resim_and_matches_bag_play() {
+    let source = real_sample_bag();
+    let tmp = tempfile::tempdir().expect("tempdir");
+    let bad_trace = tmp.path().join("unreadable_trace.mcap");
+
+    let reader = BagReader::open(&source).expect("open source bag");
+    let channels = reader.channels().expect("channels");
+    let topics: Vec<TopicSchema> = channels
+        .iter()
+        .filter(|c| !c.topic.starts_with("__cerulion/"))
+        .map(|c| {
+            let desc = c
+                .descriptor
+                .as_ref()
+                .expect("source channel has Cerulion schema descriptor");
+            TopicSchema {
+                topic: c.topic.clone(),
+                schema_name: c.schema_name.clone(),
+                schema_hash: desc.schema_hash,
+                wire_fixed_size: desc.wire_fixed_size,
+            }
+        })
+        .collect();
+    let mut writer = BagWriter::create(&bad_trace, BagWriterConfig::default(), &topics)
+        .expect("create bad trace bag");
+    let mut walk = reader
+        .user_frames_as_recorded()
+        .expect("walk source user frames");
+    let mut seq = 0u32;
+    while let Some((channel_id, span)) = walk.next_user_frame().expect("next source frame") {
+        let topic = walk.topic(channel_id);
+        let bytes = reader.frame(&span);
+        let ts = cerulion_core::wire::WireHeader::read_from_buf(bytes)
+            .map(|h| h.timestamp_ns)
+            .unwrap_or(0);
+        seq = seq.wrapping_add(1);
+        writer
+            .write_message(topic, seq, ts, ts, &[bytes])
+            .expect("write derived user frame");
+    }
+    // Isolate two scheduler trace records into their own chunk, then merge them
+    // into one valid MCAP Message record whose payload is larger than
+    // TRACE_RECORD_SIZE (keeping total chunk length, all MCAP offsets, and
+    // framing intact). `completeness()` stays Finalized and user frames stay
+    // playable while `reader.trace_records()` fails with BadTraceRecordLen.
+    writer.flush_chunk().expect("flush user chunk");
+    let mut trace_seq = 0u32;
+    for item in reader.trace_records().expect("walk source trace").take(2) {
+        let rec = item.expect("decode source trace record");
+        writer
+            .write_scheduler_trace(trace_seq, rec.fire_time_ns, rec.fire_time_ns, &rec)
+            .expect("write trace record");
+        trace_seq = trace_seq.wrapping_add(1);
+    }
+    assert_eq!(
+        trace_seq, 2,
+        "source bag must carry at least 2 trace records"
+    );
+    for att in reader.attachments().expect("read source attachments") {
+        writer
+            .write_attachment(&att.name, &att.media_type, 0, 0, &att.data)
+            .expect("copy source attachment");
+    }
+    writer.finalize().expect("finalize");
+
+    let mut raw = std::fs::read(&bad_trace).expect("read finalized bag");
+    let mut pos = 8usize;
+    let mut last_chunk_body = None;
+    let mut data_end_body = None;
+    while pos + 9 <= raw.len() {
+        let op = raw[pos];
+        let len = u64::from_le_bytes(raw[pos + 1..pos + 9].try_into().unwrap()) as usize;
+        let body = pos + 9;
+        if op == 0x06 && body + len <= raw.len() {
+            last_chunk_body = Some((body, len));
+        }
+        if op == 0x0F && body + 4 <= raw.len() {
+            data_end_body = Some(body);
+            break;
+        }
+        pos = body + len;
+    }
+    let (body, _len) = last_chunk_body.expect("trace chunk present");
+    raw[body + 24..body + 28].copy_from_slice(&0u32.to_le_bytes());
+    let comp_len = u32::from_le_bytes(raw[body + 28..body + 32].try_into().unwrap()) as usize;
+    let records_len = u64::from_le_bytes(
+        raw[body + 32 + comp_len..body + 32 + comp_len + 8]
+            .try_into()
+            .unwrap(),
+    );
+    let first_rec = body + 32 + comp_len + 8;
+    assert_eq!(
+        raw[first_rec], 0x05,
+        "expected Message opcode in trace chunk"
+    );
+    let merged_len = records_len - 9;
+    raw[first_rec + 1..first_rec + 9].copy_from_slice(&merged_len.to_le_bytes());
+    if let Some(de) = data_end_body {
+        raw[de..de + 4].copy_from_slice(&0u32.to_le_bytes());
+    }
+    std::fs::write(&bad_trace, &raw).expect("write corrupted trace chunk");
+
+    let info = run_cli(&["bag", "info", bad_trace.to_str().unwrap(), "--json"]);
+    let json = parse_json(&info);
+    assert_eq!(
+        json["replayability"]["rerun_from_start"]["status"],
+        "unsupported"
+    );
+    assert_eq!(
+        json["replayability"]["resume_saved_window"]["status"],
+        "unsupported"
+    );
+    assert_eq!(
+        json["limiting_reason"]["code"],
+        "unreadable_scheduler_trace"
+    );
+    assert_eq!(json["next_step"]["action"], "play_recorded_messages");
+    assert!(
+        !json["next_step"]["command"]
+            .as_str()
+            .unwrap_or("")
+            .contains("--resim"),
+        "must not recommend --resim all for unreadable trace: {}",
+        json["next_step"]
+    );
+
+    let replay = run_cli(&["bag", "play", bad_trace.to_str().unwrap(), "--resim", "all"]);
+    assert!(
+        !replay.status.success(),
+        "bag play --resim all must exit nonzero on undecodable scheduler trace"
+    );
+    assert_eq!(
+        replay.status.code(),
+        Some(2),
+        "replay must exit 2 on undecodable scheduler trace: {}",
+        String::from_utf8_lossy(&replay.stderr)
+    );
+}
