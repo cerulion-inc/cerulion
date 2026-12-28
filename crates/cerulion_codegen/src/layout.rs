@@ -150,7 +150,7 @@ impl WireLayout {
         self.fixed_size
     }
 
-    /// Byte length of the offset table — one offset-table entry
+    /// Byte length of the offset table: one offset-table entry
     /// (`OFFSET_ENTRY_SIZE` = 8 bytes) per variable field.
     pub fn offset_table_bytes(&self) -> usize {
         crate::wire_primitives::OFFSET_ENTRY_SIZE * self.variable_fields.len()
