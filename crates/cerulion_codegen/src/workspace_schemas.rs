@@ -106,7 +106,7 @@ fn read_workspace_schemas(
     match std::fs::metadata(&schemas_dir) {
         Ok(_) => {}
         Err(e) if e.kind() == std::io::ErrorKind::NotFound => {
-            tracing::debug!(dir = %schemas_dir.display(), "no schemas/ directory");
+            tracing::debug!(target: "cerulion_core::dynamic::schema_set", dir = %schemas_dir.display(), "no schemas/ directory");
             return Ok((yaml, file_warnings));
         }
         Err(e) => return Err(io_err(&schemas_dir, &e)),

@@ -223,7 +223,7 @@ impl LayoutResolver {
         // inference (the loud-inference rule: a caller that drops
         // the Vec must not be able to silence it).
         for warning in &warnings {
-            tracing::warn!(warning = %warning, "schema layout resolution warning");
+            tracing::warn!(target: "cerulion_core::codegen::layout", warning = %warning, "schema layout resolution warning");
         }
         let mut by_qualified = BTreeMap::new();
         for (idx, schema) in schemas.iter().enumerate() {
@@ -249,7 +249,7 @@ impl LayoutResolver {
             Ok(layout) => Some(layout),
             Err(LayoutError::UnknownSchema(_)) => None,
             Err(error) => {
-                tracing::warn!(schema = %qualified_name, error = %error, "schema has no wire layout");
+                tracing::warn!(target: "cerulion_core::codegen::layout", schema = %qualified_name, error = %error, "schema has no wire layout");
                 None
             }
         }
@@ -779,6 +779,104 @@ mod tests {
                 .expect("point")
                 .fixed_size,
             24
+        );
+    }
+
+    #[test]
+    fn moved_codegen_diagnostics_keep_the_core_tracing_targets() {
+        #[derive(Clone, Default)]
+        struct Capture(std::sync::Arc<std::sync::Mutex<Vec<(String, tracing::Level, String)>>>);
+        struct Message(String);
+        impl tracing::field::Visit for Message {
+            fn record_debug(&mut self, field: &tracing::field::Field, value: &dyn std::fmt::Debug) {
+                if field.name() == "message" {
+                    self.0 = format!("{value:?}");
+                }
+            }
+        }
+        impl tracing::Subscriber for Capture {
+            fn enabled(&self, _: &tracing::Metadata<'_>) -> bool {
+                true
+            }
+            fn register_callsite(
+                &self,
+                _: &'static tracing::Metadata<'static>,
+            ) -> tracing::subscriber::Interest {
+                tracing::subscriber::Interest::always()
+            }
+            fn new_span(&self, _: &tracing::span::Attributes<'_>) -> tracing::span::Id {
+                tracing::span::Id::from_u64(1)
+            }
+            fn record(&self, _: &tracing::span::Id, _: &tracing::span::Record<'_>) {}
+            fn record_follows_from(&self, _: &tracing::span::Id, _: &tracing::span::Id) {}
+            fn event(&self, event: &tracing::Event<'_>) {
+                let mut message = Message(String::new());
+                event.record(&mut message);
+                let meta = event.metadata();
+                self.0
+                    .lock()
+                    .unwrap()
+                    .push((meta.target().to_string(), *meta.level(), message.0));
+            }
+            fn enter(&self, _: &tracing::span::Id) {}
+            fn exit(&self, _: &tracing::span::Id) {}
+        }
+
+        let capture = Capture::default();
+        tracing::subscriber::with_default(capture.clone(), || {
+            let mut set = schema_set();
+            set.push(set[0].clone());
+            let (mut resolver, warnings) = LayoutResolver::new(set);
+            assert!(!warnings.is_empty());
+
+            let pose = resolver
+                .schemas
+                .iter_mut()
+                .find(|s| s.name == "Pose")
+                .expect("pose");
+            let FieldType::Nested { fixed, .. } = &pose.fields[0].field_type else {
+                panic!("position is nested");
+            };
+            pose.fields[0].field_type = FieldType::Nested {
+                schema_name: "Ghost".into(),
+                package: Some("nope".into()),
+                fixed: *fixed,
+                target_hash: None,
+            };
+            assert!(resolver.layout_of("geometry_msgs/Pose").is_none());
+
+            let missing = std::env::temp_dir().join(format!(
+                "cerulion-codegen-missing-schemas-{}",
+                std::process::id()
+            ));
+            crate::workspace_schemas::load_workspace_dir(&missing)
+                .expect("missing schemas directory");
+        });
+
+        let events = capture.0.lock().unwrap();
+        let actual: Vec<(&str, &str, &str)> = events
+            .iter()
+            .map(|(target, level, message)| (target.as_str(), level.as_str(), message.as_str()))
+            .collect();
+        assert_eq!(
+            actual,
+            vec![
+                (
+                    "cerulion_core::codegen::layout",
+                    "WARN",
+                    "schema layout resolution warning"
+                ),
+                (
+                    "cerulion_core::codegen::layout",
+                    "WARN",
+                    "schema has no wire layout"
+                ),
+                (
+                    "cerulion_core::dynamic::schema_set",
+                    "DEBUG",
+                    "no schemas/ directory"
+                ),
+            ]
         );
     }
 }
