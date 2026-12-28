@@ -1662,53 +1662,140 @@ fn remove_staging_path(path: &Path) -> bool {
         return true;
     };
     if meta.file_type().is_symlink() {
+        // `remove_file` unlinks the symlink itself and never follows it.
         let _ = std::fs::remove_file(path);
     } else if meta.is_dir() {
-        let Some(names) = dir_entry_names(path) else {
+        let Some(parent) = path.parent() else {
+            return false;
+        };
+        let Some(name) = path.file_name() else {
+            return false;
+        };
+        let Ok(parent_fd) = open_dir_nofollow(parent) else {
+            return false;
+        };
+        // Open the staging directory itself with `O_NOFOLLOW`, then inspect
+        // and remove only through that descriptor. A later path swap, including
+        // replacing `lib` with a symlink, cannot redirect the removals.
+        let Ok(staging_fd) = openat_dir_nofollow(&parent_fd, name) else {
+            return false;
+        };
+        let Some(names) = dir_entry_names_fd(&staging_fd) else {
             return false;
         };
         if names.iter().any(|n| n != "lib") {
             return false;
         }
-        if !names.is_empty() && !remove_staged_lib_dir(&path.join("lib")) {
+        if !names.is_empty() && !remove_staged_lib_dir(&staging_fd) {
             return false;
         }
-        let _ = std::fs::remove_dir(path);
+        if !fd_matches_name(&parent_fd, name, &staging_fd) {
+            return false;
+        }
+        let _ = rustix::fs::unlinkat(&parent_fd, name, rustix::fs::AtFlags::REMOVEDIR);
     }
     std::fs::symlink_metadata(path).is_err()
 }
 
-/// Remove `<staging>/lib` only when it is a real directory holding nothing
-/// besides an optional `librmw_cerulion.so` symlink.
+/// Remove `lib` inside an already-opened staging directory, only when `lib` is
+/// a real directory holding nothing besides an optional `librmw_cerulion.so`
+/// symlink. Every lookup is relative to `staging_fd` and refuses to follow a
+/// symlink.
 #[cfg(unix)]
-fn remove_staged_lib_dir(lib: &Path) -> bool {
-    let Ok(meta) = std::fs::symlink_metadata(lib) else {
-        return true;
+fn remove_staged_lib_dir(staging_fd: &rustix::fd::OwnedFd) -> bool {
+    let Ok(lib_fd) = openat_dir_nofollow(staging_fd, "lib") else {
+        // Missing `lib` is fine; a symlink or non-directory is left alone.
+        return rustix::fs::statat(staging_fd, "lib", rustix::fs::AtFlags::SYMLINK_NOFOLLOW)
+            .is_err();
     };
-    if !meta.is_dir() {
-        return false;
-    }
-    let Some(names) = dir_entry_names(lib) else {
+    let Some(names) = dir_entry_names_fd(&lib_fd) else {
         return false;
     };
     if names.iter().any(|n| n != RMW_LIB_FILENAME) {
         return false;
     }
     if !names.is_empty() {
-        let link = lib.join(RMW_LIB_FILENAME);
-        let Ok(link_meta) = std::fs::symlink_metadata(&link) else {
+        let Ok(link_stat) = rustix::fs::statat(
+            &lib_fd,
+            RMW_LIB_FILENAME,
+            rustix::fs::AtFlags::SYMLINK_NOFOLLOW,
+        ) else {
             return false;
         };
-        if !link_meta.file_type().is_symlink() {
+        if !rustix::fs::FileType::from_raw_mode(link_stat.st_mode).is_symlink() {
             return false;
         }
-        let _ = std::fs::remove_file(&link);
+        let _ = rustix::fs::unlinkat(&lib_fd, RMW_LIB_FILENAME, rustix::fs::AtFlags::empty());
     }
-    let _ = std::fs::remove_dir(lib);
-    std::fs::symlink_metadata(lib).is_err()
+    if !fd_matches_name(staging_fd, "lib", &lib_fd) {
+        return false;
+    }
+    let _ = rustix::fs::unlinkat(staging_fd, "lib", rustix::fs::AtFlags::REMOVEDIR);
+    rustix::fs::statat(staging_fd, "lib", rustix::fs::AtFlags::SYMLINK_NOFOLLOW).is_err()
 }
 
 #[cfg(unix)]
+fn open_dir_nofollow(path: &Path) -> std::io::Result<rustix::fd::OwnedFd> {
+    rustix::fs::open(
+        path,
+        rustix::fs::OFlags::RDONLY
+            | rustix::fs::OFlags::DIRECTORY
+            | rustix::fs::OFlags::NOFOLLOW
+            | rustix::fs::OFlags::CLOEXEC,
+        rustix::fs::Mode::empty(),
+    )
+    .map_err(Into::into)
+}
+
+#[cfg(unix)]
+fn openat_dir_nofollow(
+    dir: &rustix::fd::OwnedFd,
+    name: impl rustix::path::Arg,
+) -> std::io::Result<rustix::fd::OwnedFd> {
+    rustix::fs::openat(
+        dir,
+        name,
+        rustix::fs::OFlags::RDONLY
+            | rustix::fs::OFlags::DIRECTORY
+            | rustix::fs::OFlags::NOFOLLOW
+            | rustix::fs::OFlags::CLOEXEC,
+        rustix::fs::Mode::empty(),
+    )
+    .map_err(Into::into)
+}
+
+#[cfg(unix)]
+fn dir_entry_names_fd(fd: &rustix::fd::OwnedFd) -> Option<Vec<String>> {
+    let mut dir = rustix::fs::Dir::read_from(fd).ok()?;
+    let mut names = Vec::new();
+    while let Some(entry) = dir.read() {
+        let entry = entry.ok()?;
+        let name = entry.file_name().to_str().ok()?;
+        if name == "." || name == ".." {
+            continue;
+        }
+        names.push(name.to_string());
+    }
+    Some(names)
+}
+
+/// True when `name` under `dir` is still the directory opened as `opened`.
+#[cfg(unix)]
+fn fd_matches_name(
+    dir: &rustix::fd::OwnedFd,
+    name: impl rustix::path::Arg,
+    opened: &rustix::fd::OwnedFd,
+) -> bool {
+    let Ok(named) = rustix::fs::statat(dir, name, rustix::fs::AtFlags::SYMLINK_NOFOLLOW) else {
+        return false;
+    };
+    let Ok(opened_stat) = rustix::fs::fstat(opened) else {
+        return false;
+    };
+    named.st_dev == opened_stat.st_dev && named.st_ino == opened_stat.st_ino
+}
+
+#[cfg(all(unix, test))]
 fn dir_entry_names(dir: &Path) -> Option<Vec<String>> {
     let mut names = Vec::new();
     for entry in std::fs::read_dir(dir).ok()? {
@@ -2035,12 +2122,30 @@ fn repair_existing_prefix(
     stage_err: &dyn Fn(std::io::Error) -> CliError,
 ) -> CliResult<()> {
     if !std::fs::read_link(link).is_ok_and(|existing| existing == target) {
+        // A prefix symlink can make `prefix/lib` resolve to the source `lib_dir`.
+        // Then `link` is the real library. `read_link` fails on that regular
+        // file, and renaming a symlink over it would delete the library.
+        if entry_is_same_file(link, target) {
+            sweep_stale_entries(state_dir, STAGING_DIR_PREFIX);
+            sweep_stale_entries(staged_lib, STAGING_LINK_PREFIX);
+            return Ok(());
+        }
         ensure_prefix_lib_dir(prefix, staged_lib).map_err(stage_err)?;
         replace_link_atomically(staged_lib, target, link).map_err(stage_err)?;
     }
     sweep_stale_entries(state_dir, STAGING_DIR_PREFIX);
     sweep_stale_entries(staged_lib, STAGING_LINK_PREFIX);
     Ok(())
+}
+
+/// True when both paths exist and name the same inode, following symlinks.
+#[cfg(unix)]
+fn entry_is_same_file(a: &Path, b: &Path) -> bool {
+    use std::os::unix::fs::MetadataExt;
+    let (Ok(a), Ok(b)) = (std::fs::metadata(a), std::fs::metadata(b)) else {
+        return false;
+    };
+    a.dev() == b.dev() && a.ino() == b.ino()
 }
 
 /// Make sure `prefix/lib` is a directory without ever replacing something that
@@ -4030,5 +4135,55 @@ mod staging_safety_tests {
             std::fs::read_link(real.join("lib").join(RMW_LIB_FILENAME)).expect("link"),
             target
         );
+    }
+
+    #[test]
+    fn sweep_does_not_follow_a_symlinked_staging_lib() {
+        use std::os::unix::fs::symlink;
+        let (_root, state, lib, _target) = setup();
+        let prefix = stage_ament_prefix_under(&state, &lib).expect("seed");
+
+        let victim = state.join("victim-lib");
+        std::fs::create_dir(&victim).expect("victim");
+        let victim_lib = victim.join(RMW_LIB_FILENAME);
+        std::fs::write(&victim_lib, b"live library").expect("victim lib");
+
+        let staged = state.join(".staging-swapped");
+        std::fs::create_dir(&staged).expect("staging");
+        symlink(&victim, staged.join("lib")).expect("lib symlink");
+        write_lock(&state.join(".staging-swapped.lock"));
+
+        assert_eq!(
+            stage_ament_prefix_under(&state, &lib).expect("sweep"),
+            prefix
+        );
+        assert_eq!(
+            std::fs::read(&victim_lib).expect("victim library kept"),
+            b"live library"
+        );
+        assert!(staged.join("lib").exists(), "symlinked lib is left alone");
+    }
+
+    #[test]
+    fn symlinked_prefix_does_not_replace_the_source_library() {
+        use std::os::unix::fs::symlink;
+        let (root, state, lib, _target) = setup();
+        // `lib_dir` is not named `lib`, so staging is required. The prefix is a
+        // symlink to a directory whose `lib` resolves to that same `lib_dir`.
+        let library = lib.join(RMW_LIB_FILENAME);
+        let alias_prefix = root.path().join("alias-prefix");
+        std::fs::create_dir(&alias_prefix).expect("alias prefix");
+        symlink(&lib, alias_prefix.join("lib")).expect("lib symlink");
+
+        let prefix = ament_prefix_path_under(&state, &lib);
+        symlink(&alias_prefix, &prefix).expect("prefix symlink");
+
+        assert_eq!(
+            stage_ament_prefix_under(&state, &lib).expect("alias repair"),
+            prefix
+        );
+        let meta = std::fs::symlink_metadata(&library).expect("library metadata");
+        assert!(meta.is_file(), "source library stays a regular file");
+        assert_eq!(std::fs::read(&library).expect("library bytes"), b"so");
     }
 }
