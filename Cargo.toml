@@ -14,6 +14,7 @@ members = [
     # decode), shared by the CLI engine and cerulion-remoted.
     "crates/cerulion_msgio",
     "crates/cerulion_android",
+    "crates/temi_safety_gate",
     # Local Studio workspace engine daemon. It links cli_engine, so it inherits
     # the workspace AGPL license rather than being a proprietary client library.
     "crates/cerulion_wsd",
@@ -368,18 +369,20 @@ members = [
     # (the Jev eye's HTTP/2 client).
     "crates/cerulion_rcpd",
 ]
-# default-members: the LEAN build set — every workspace member EXCEPT the
-# heavy-tree crates: the `cerulion_viz/*` crates (the `rerun` SDK, ~39 crates) AND
-# the iroh-linking crates (`cerulion_link`, `cerulion_connectd`, `cerulion_remoted`,
-# `cerulion_wireclient`, and `cerulion_netd`, whose `wan`
-# feature is default-on, ~390 crates). `cargo build` / `cargo test` with no
-# `-p`/`--workspace` operate on THIS set, so NEITHER the rerun SDK NOR the iroh tree
-# is compiled on a plain build. This is the feature-flag mechanism for the
+# default-members: the LEAN build set - every workspace member EXCEPT the
+# heavy-tree crates (the `cerulion_viz/*` crates, the iroh-linking crates,
+# `cerulion_accountd`, `cerulion_heaphook`, `cerulion_android`) AND the
+# test-only `crates/test_fixtures/*` cdylibs/probes (built explicitly via `-p`
+# before fixture tests and covered by `lint-clippy-extra` in CI). `cargo build`
+# / `cargo test` with no `-p`/`--workspace` operate on THIS set, so NEITHER the
+# rerun SDK NOR the iroh tree NOR 50+ test fixture cdylibs are compiled on a
+# plain build. This is the feature-flag mechanism for the
 # viz stack (it is opt-in: `-p cerulion_viz`, `-p cerulion-vizd`, or
 # `--workspace`) AND the iroh leanness invariant: the CLI + vizd stay
 # iroh-free because netd (default-on `wan`) is out of this set. Pinned by
-# `default_member_build_is_iroh_free` and
-# `netd_per_package_build_pulls_the_iroh_wan_plane` in
+# `default_member_build_is_iroh_free`,
+# `netd_per_package_build_pulls_the_iroh_wan_plane`, and
+# `the_heavy_members_stay_out_of_default_members` in
 # `crates/cerulion_hygiene/tests/dependency_rules_test.rs`: the default-members
 # resolve reaches no iroh-family package AND the per-package netd still ships wan.
 # Globs expand the same way as `members`; every
@@ -409,7 +412,10 @@ default-members = [
     # Desk-half identity layer (light, permissive; no rerun/DDS pull).
     "crates/cerulion_pairing",
     "crates/cerulion_telemetry",
-    "crates/test_fixtures/*",
+    # NOTE: `crates/test_fixtures/*` stay in `members` (not `default-members`)
+    # so a plain `cargo build` skips linking 50+ test-only cdylibs and probes.
+    # Build fixtures explicitly via `-p <fixture>` when running fixture tests;
+    # CI's `lint-clippy-extra` still lints every non-default workspace member.
     # The tiny permissive wire decoder is lean (thiserror only), so it
     # IS in the default set. `cerulion_link` is NOT — it pulls the iroh tree.
     "crates/cerulion_wire",
@@ -418,6 +424,7 @@ default-members = [
     "crates/cerulion_ops_proto",
     # Pure SE(3) transform math, std + thiserror only.
     "crates/cerulion_tf",
+    "crates/temi_safety_gate",
     # The RCP daemon adds only rmcp, sse-stream, a second base64 and `h2` to
     # the default build: its HTTP server and its Jev client run on hyper,
     # already here.
@@ -578,6 +585,7 @@ cerulion_pairing = { path = "crates/cerulion_pairing", version = "=2.2.0" }
 cerulion_telemetry = { path = "crates/cerulion_telemetry", version = "=2.2.0" }
 cerulion_wireclient = { path = "crates/cerulion_wireclient", version = "=2.2.0" }
 native_ros2_messages = { path = "crates/native_ros2_messages", version = "=2.2.0" }
+temi_safety_gate = { path = "crates/temi_safety_gate", version = "=2.2.0" }
 
 # ───────────────────────────── Published DDS forks ─────────────────────────
 # The DDS stack is published as the distinct crates
@@ -666,6 +674,73 @@ native_ros2_messages = { path = "crates/native_ros2_messages", version = "=2.2.0
 # those features on `rerun`, those upstream literals would need the fields. Watch
 # on any `rerun` feature change.
 re_grpc_server = { git = "https://github.com/cerulion-inc/re_grpc_server", rev = "92d8feeeb583289b5b976ab121f90b50d4eb2e50" }
+
+# UPSTREAM PIN of eclipse-zenoh/zenoh (1.10.2 + 8 commits through
+# eclipse-zenoh/zenoh#2910).
+#
+# In released zenoh-link-tls 1.10.2, `LinkUnicastTls` holds one
+# `TlsStream<TcpStream>` inside an `UnsafeCell` behind separate `read_mtx` and
+# `write_mtx` locks, so the transport RX task and TX task enter the same
+# `rustls::Connection` concurrently on different threads. `rustls` does not
+# permit concurrent read and write on one connection (rustls/rustls#288): during
+# a read, `process_new_packets` temporarily replaces the connection state and
+# may append TLS 1.3 key updates or alerts to the send queue while a concurrent
+# write reads or refreshes traffic-key state (reached frequently on rustls
+# 0.23.46). Ordinary full-duplex TLS traffic therefore causes either TLS record
+# errors (spurious link drop and reconnect, producing local `ResponseFinal` in
+# tens of microseconds and dropped puts/queries) or memory corruption
+# (SIGBUS/SIGSEGV).
+#
+# Upstream eclipse-zenoh/zenoh#2910 (commit
+# 169d9182cb4d2b947741226370ab9b9ac5cc60d9, merged after 1.10.2) splits the
+# `TlsStream` with `tokio::io::split` so each poll takes the stream lock for
+# the poll duration only, flushes ciphertext before `write_all` returns, and
+# sends TLS `close_notify` on close. Commit b11a111d80
+# (eclipse-zenoh/zenoh#2897, in the same 8-commit window) also makes pending
+# connect and listener retry tasks observe close cancellation instead of
+# stalling `Runtime::close`.
+#
+# SCOPE: this reaches THIS root workspace's builds only. `[patch.crates-io]`
+# does not follow published crates or standalone in-repo workspaces with their
+# own lockfiles (`crates/cerulion_py`, `crates/cerulion_android/android/runtime`,
+# `examples/*`, `benches/*`), which resolve crates.io `zenoh` until upstream
+# publishes a release carrying eclipse-zenoh/zenoh#2910 and we bump the `zenoh`
+# version requirement.
+#
+# EXIT CONDITION: drop this entire `zenoh*` block, the
+# `https://github.com/eclipse-zenoh/zenoh` entry in `tools/release/deny.toml`,
+# and the `zenoh` stub entries in `tools/scripts/test_git_dep_cache.sh` once
+# upstream publishes `zenoh >= 1.10.3` (or `1.11.0`) carrying
+# eclipse-zenoh/zenoh#2910 and `cerulion` updates its `zenoh` requirement to
+# that release.
+#
+# THE WHOLE FAMILY, one rev: upstream workspace members depend on each other by
+# relative `path`, so every `zenoh*` crate in the resolved graph is listed at
+# the same commit to keep a single copy of each type.
+zenoh = { git = "https://github.com/eclipse-zenoh/zenoh", rev = "169d9182cb4d2b947741226370ab9b9ac5cc60d9" }
+zenoh-buffers = { git = "https://github.com/eclipse-zenoh/zenoh", rev = "169d9182cb4d2b947741226370ab9b9ac5cc60d9" }
+zenoh-codec = { git = "https://github.com/eclipse-zenoh/zenoh", rev = "169d9182cb4d2b947741226370ab9b9ac5cc60d9" }
+zenoh-collections = { git = "https://github.com/eclipse-zenoh/zenoh", rev = "169d9182cb4d2b947741226370ab9b9ac5cc60d9" }
+zenoh-config = { git = "https://github.com/eclipse-zenoh/zenoh", rev = "169d9182cb4d2b947741226370ab9b9ac5cc60d9" }
+zenoh-core = { git = "https://github.com/eclipse-zenoh/zenoh", rev = "169d9182cb4d2b947741226370ab9b9ac5cc60d9" }
+zenoh-crypto = { git = "https://github.com/eclipse-zenoh/zenoh", rev = "169d9182cb4d2b947741226370ab9b9ac5cc60d9" }
+zenoh-keyexpr = { git = "https://github.com/eclipse-zenoh/zenoh", rev = "169d9182cb4d2b947741226370ab9b9ac5cc60d9" }
+zenoh-link = { git = "https://github.com/eclipse-zenoh/zenoh", rev = "169d9182cb4d2b947741226370ab9b9ac5cc60d9" }
+zenoh-link-commons = { git = "https://github.com/eclipse-zenoh/zenoh", rev = "169d9182cb4d2b947741226370ab9b9ac5cc60d9" }
+zenoh-link-quic = { git = "https://github.com/eclipse-zenoh/zenoh", rev = "169d9182cb4d2b947741226370ab9b9ac5cc60d9" }
+zenoh-link-quic_datagram = { git = "https://github.com/eclipse-zenoh/zenoh", rev = "169d9182cb4d2b947741226370ab9b9ac5cc60d9" }
+zenoh-link-tcp = { git = "https://github.com/eclipse-zenoh/zenoh", rev = "169d9182cb4d2b947741226370ab9b9ac5cc60d9" }
+zenoh-link-tls = { git = "https://github.com/eclipse-zenoh/zenoh", rev = "169d9182cb4d2b947741226370ab9b9ac5cc60d9" }
+zenoh-link-udp = { git = "https://github.com/eclipse-zenoh/zenoh", rev = "169d9182cb4d2b947741226370ab9b9ac5cc60d9" }
+zenoh-macros = { git = "https://github.com/eclipse-zenoh/zenoh", rev = "169d9182cb4d2b947741226370ab9b9ac5cc60d9" }
+zenoh-plugin-trait = { git = "https://github.com/eclipse-zenoh/zenoh", rev = "169d9182cb4d2b947741226370ab9b9ac5cc60d9" }
+zenoh-protocol = { git = "https://github.com/eclipse-zenoh/zenoh", rev = "169d9182cb4d2b947741226370ab9b9ac5cc60d9" }
+zenoh-result = { git = "https://github.com/eclipse-zenoh/zenoh", rev = "169d9182cb4d2b947741226370ab9b9ac5cc60d9" }
+zenoh-runtime = { git = "https://github.com/eclipse-zenoh/zenoh", rev = "169d9182cb4d2b947741226370ab9b9ac5cc60d9" }
+zenoh-sync = { git = "https://github.com/eclipse-zenoh/zenoh", rev = "169d9182cb4d2b947741226370ab9b9ac5cc60d9" }
+zenoh-task = { git = "https://github.com/eclipse-zenoh/zenoh", rev = "169d9182cb4d2b947741226370ab9b9ac5cc60d9" }
+zenoh-transport = { git = "https://github.com/eclipse-zenoh/zenoh", rev = "169d9182cb4d2b947741226370ab9b9ac5cc60d9" }
+zenoh-util = { git = "https://github.com/eclipse-zenoh/zenoh", rev = "169d9182cb4d2b947741226370ab9b9ac5cc60d9" }
 
 # A FORK of iceoryx2 0.10.0 with five fixes: it removes the process umask from
 # `UnixDatagramSocket::bind` (iceoryx2-bb-posix), fixes the macOS shm descriptor
@@ -822,3 +897,17 @@ iceoryx2-pal-configuration = { git = "https://github.com/cerulion-inc/iceoryx2",
 iceoryx2-pal-os-api = { git = "https://github.com/cerulion-inc/iceoryx2", rev = "f8af8ffb7f4f2ade0b21ca107dc4a4ec46b27c17" }
 iceoryx2-pal-posix = { git = "https://github.com/cerulion-inc/iceoryx2", rev = "f8af8ffb7f4f2ade0b21ca107dc4a4ec46b27c17" }
 iceoryx2-pal-print = { git = "https://github.com/cerulion-inc/iceoryx2", rev = "f8af8ffb7f4f2ade0b21ca107dc4a4ec46b27c17" }
+
+# Trim debuginfo in dev and test builds (the test profile inherits from dev).
+# Keeps file:line backtraces for workspace crates while dropping multi-GB DWARF
+# variable tables from third-party dependencies and build scripts, matching
+# CI's CARGO_PROFILE_DEV_DEBUG=line-tables-only. Override for a debugger
+# session with CARGO_PROFILE_DEV_DEBUG=2.
+[profile.dev]
+debug = "line-tables-only"
+
+[profile.dev.package."*"]
+debug = false
+
+[profile.dev.build-override]
+debug = false

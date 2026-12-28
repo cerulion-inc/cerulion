@@ -1,0 +1,105 @@
+# Build librmw_cerulion.so for ROS 2 Humble the way the release does on both Linux
+# architectures and check it, without cutting a release.
+#
+# The release workflow builds the Humble library the same way it builds the
+# Jazzy and Lyrical ones, tools/scripts/build_rmw.sh DISTRO, but it runs only
+# on a version tag. This workflow runs that build on pull requests and pushes
+# to main that touch the build scripts or the rmw crate, natively on an
+# x86_64 runner and on an arm64 runner, and checks the three files the
+# release job uploads: librmw_cerulion.so, librmw_cerulion.so.evidence.txt and
+# build-env.txt. tools/scripts/verify_rmw_release_build.sh holds the checks:
+# the files exist, the library is for the runner's architecture, its glibc
+# requirements fit Ubuntu 22.04, and stock rclpy loads it inside
+# ros:humble-ros-base.
+name: Humble rmw release build
+
+on:
+  pull_request:
+    paths:
+      - 'tools/scripts/build_rmw.sh'
+      - 'tools/scripts/build_rmw_container.sh'
+      - 'tools/scripts/verify_rmw_release_build.sh'
+      - 'tools/scripts/test_verify_rmw_release_build.sh'
+      - '.cargo/**'
+      - '.github/workflows/rmw-humble-release-build.yml'
+      - 'crates/rmw_cerulion/**'
+      - 'crates/cerulion_core/**'
+      - 'crates/cerulion_bag/**'
+      - 'crates/cerulion_macros/**'
+      - 'crates/cerulion_node_abi/**'
+      - 'crates/cerulion_pairing/**'
+      - 'crates/cerulion_heaphook/**'
+      - 'crates/native_ros2_messages/**'
+      - 'Cargo.toml'
+      - 'Cargo.lock'
+  push:
+    branches: [main]
+    paths:
+      - 'tools/scripts/build_rmw.sh'
+      - 'tools/scripts/build_rmw_container.sh'
+      - 'tools/scripts/verify_rmw_release_build.sh'
+      - 'tools/scripts/test_verify_rmw_release_build.sh'
+      - '.cargo/**'
+      - '.github/workflows/rmw-humble-release-build.yml'
+      - 'crates/rmw_cerulion/**'
+      - 'crates/cerulion_core/**'
+      - 'crates/cerulion_bag/**'
+      - 'crates/cerulion_macros/**'
+      - 'crates/cerulion_node_abi/**'
+      - 'crates/cerulion_pairing/**'
+      - 'crates/cerulion_heaphook/**'
+      - 'crates/native_ros2_messages/**'
+      - 'Cargo.toml'
+      - 'Cargo.lock'
+  workflow_dispatch:
+
+concurrency:
+  group: rmw-humble-release-build-${{ github.event_name == 'pull_request' && github.ref || github.run_id }}
+  cancel-in-progress: ${{ github.event_name == 'pull_request' }}
+
+permissions:
+  contents: read
+
+jobs:
+  build:
+    name: Humble rmw release build (${{ matrix.target }})
+    runs-on: ${{ matrix.runs_on }}
+    timeout-minutes: 45
+    strategy:
+      fail-fast: false
+      matrix:
+        include:
+          - target: x86_64-unknown-linux-gnu
+            runs_on: ubuntu-22.04
+          # Native arm64, the runner the release workflow uses for its arm64
+          # rmw builds.
+          - target: aarch64-unknown-linux-gnu
+            runs_on: ubuntu-22.04-arm
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+
+      - name: Self-test the output checks
+        run: tools/scripts/test_verify_rmw_release_build.sh
+
+      - name: Build librmw_cerulion.so inside ros:humble
+        env:
+          # The toolchain the release workflow pins for its rmw builds.
+          CERULION_RMW_TOOLCHAIN: 1.95.0
+        run: tools/scripts/build_rmw.sh humble . "$RUNNER_TEMP/rmw"
+
+      - name: Check the outputs, architecture, glibc floor and load in Humble
+        run: |
+          tools/scripts/verify_rmw_release_build.sh humble "$RUNNER_TEMP/rmw"
+          cat "$RUNNER_TEMP/rmw/librmw_cerulion.so.evidence.txt"
+
+      - name: Upload the Humble rmw library and evidence
+        if: always()
+        uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
+        with:
+          name: rmw-humble-${{ matrix.target }}
+          path: |
+            ${{ runner.temp }}/rmw/librmw_cerulion.so
+            ${{ runner.temp }}/rmw/librmw_cerulion.so.evidence.txt
+            ${{ runner.temp }}/rmw/build-env.txt
+            ${{ runner.temp }}/rmw/load-check.txt
+          if-no-files-found: warn

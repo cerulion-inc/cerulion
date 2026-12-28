@@ -13,7 +13,8 @@
 //! cRLSign).
 //!
 //! The serial number is 16 bytes of SHA-256 over the subject name, the subject
-//! key, the issuer name and notBefore, so the same inputs give the same bytes.
+//! key, the issuer name, notBefore and the extensions, so the same inputs give
+//! the same bytes.
 
 use ed25519_dalek::SigningKey;
 use sha2::{Digest, Sha256};
@@ -156,7 +157,14 @@ fn decode_time(t: &Tlv<'_>) -> Result<u64, PairingError> {
             let yy = num(0..2)?;
             (if yy < 50 { 2000 + yy } else { 1900 + yy }, 2)
         }
-        (der::TAG_GENERALIZED_TIME, 14) => (num(0..4)?, 4),
+        (der::TAG_GENERALIZED_TIME, 14) => {
+            let yyyy = num(0..4)?;
+            // RFC 5280 section 4.1.2.5 requires UTCTime through 2049.
+            if yyyy < 2050 {
+                return Err(bad());
+            }
+            (yyyy, 4)
+        }
         _ => return Err(bad()),
     };
     let mo = num(rest..rest + 2)? as u32;
@@ -221,13 +229,20 @@ fn extension(ext_oid: &[u8], critical: bool, value: &[u8]) -> Vec<u8> {
     der::constructed(der::TAG_SEQUENCE, &refs)
 }
 
-fn serial(subject_cn: &str, key: &PublicKey, issuer_cn: &str, not_before: u64) -> [u8; 16] {
+fn serial(
+    subject_cn: &str,
+    key: &PublicKey,
+    issuer_cn: &str,
+    not_before: u64,
+    extensions: &[u8],
+) -> [u8; 16] {
     let mut h = Sha256::new();
     for part in [
         SERIAL_DOMAIN,
         subject_cn.as_bytes(),
         &key.0,
         issuer_cn.as_bytes(),
+        extensions,
     ] {
         h.update((part.len() as u32).to_le_bytes());
         h.update(part);
@@ -255,6 +270,11 @@ fn build_cert(inputs: CertInputs<'_>, signer: &SigningKey) -> Result<Vec<u8>, Pa
         der::TAG_CTX0_CONSTRUCTED,
         &der::tlv_vec(der::TAG_INTEGER, &[2]),
     );
+    let ext_refs: Vec<&[u8]> = inputs.extensions.iter().map(Vec::as_slice).collect();
+    let exts = der::tlv_vec(
+        der::TAG_CTX3_CONSTRUCTED,
+        &der::constructed(der::TAG_SEQUENCE, &ext_refs),
+    );
     let serial = der::tlv_vec(
         der::TAG_INTEGER,
         &serial(
@@ -262,6 +282,7 @@ fn build_cert(inputs: CertInputs<'_>, signer: &SigningKey) -> Result<Vec<u8>, Pa
             inputs.subject_key,
             inputs.issuer_cn,
             inputs.not_before,
+            &exts,
         ),
     );
     let validity = der::constructed(
@@ -270,11 +291,6 @@ fn build_cert(inputs: CertInputs<'_>, signer: &SigningKey) -> Result<Vec<u8>, Pa
             &encode_time(inputs.not_before)?,
             &encode_time(inputs.not_after)?,
         ],
-    );
-    let ext_refs: Vec<&[u8]> = inputs.extensions.iter().map(Vec::as_slice).collect();
-    let exts = der::tlv_vec(
-        der::TAG_CTX3_CONSTRUCTED,
-        &der::constructed(der::TAG_SEQUENCE, &ext_refs),
     );
     let tbs = der::constructed(
         der::TAG_SEQUENCE,
@@ -371,8 +387,7 @@ pub fn issue_leaf(params: &LeafParams, ca_key: &SigningKey) -> Result<Vec<u8>, P
 }
 
 /// Issue the self-signed issuing CA certificate for `team` at `generation`.
-/// notBefore is backdated like a leaf; notAfter is [`NO_EXPIRY_UNIX_SECS`],
-/// because a generation ends by rotation, not by time.
+/// notBefore is backdated like a leaf; notAfter is [`NO_EXPIRY_UNIX_SECS`].
 pub fn issue_team_ca(
     team: &TeamShort,
     generation: u32,
@@ -414,15 +429,32 @@ pub fn issue_team_ca(
 // Parsing
 // ---------------------------------------------------------------------------
 
+#[derive(Clone, Copy, PartialEq, Eq)]
+struct BasicConstraints {
+    critical: bool,
+    ca: bool,
+    path_len: Option<u64>,
+}
+
+#[derive(Clone, Copy, PartialEq, Eq)]
+struct KeyUsage {
+    critical: bool,
+    bits: u16,
+}
+
+#[derive(Clone, Copy, Default, PartialEq, Eq)]
+struct ExtKeyUsage {
+    server: bool,
+    client: bool,
+    extra_or_duplicate: bool,
+}
+
 #[derive(Default)]
 struct Extensions {
-    /// (cA, pathLenConstraint)
-    basic_constraints: Option<(bool, Option<u64>)>,
+    basic_constraints: Option<BasicConstraints>,
     /// Key usage bits, bit 0 = digitalSignature as the most significant bit.
-    key_usage: Option<u16>,
-    eku_server: bool,
-    eku_client: bool,
-    eku_present: bool,
+    key_usage: Option<KeyUsage>,
+    eku: Option<ExtKeyUsage>,
     san_uris: Vec<String>,
 }
 
@@ -528,7 +560,11 @@ fn parse_extensions(content: &[u8]) -> Result<Extensions, PairingError> {
                     None
                 };
                 bc.finish("basic constraints")?;
-                out.basic_constraints = Some((ca, path_len));
+                out.basic_constraints = Some(BasicConstraints {
+                    critical,
+                    ca,
+                    path_len,
+                });
             }
             o if o == oid::KEY_USAGE => {
                 let mut outer = Reader::new(value);
@@ -545,19 +581,31 @@ fn parse_extensions(content: &[u8]) -> Result<Extensions, PairingError> {
                 if v & ((1u16 << (*unused as u16 + 8 * (2 - data.len()) as u16)) - 1) != 0 {
                     return Err(malformed("key usage unused bits"));
                 }
-                out.key_usage = Some(v);
+                out.key_usage = Some(KeyUsage { critical, bits: v });
             }
             o if o == oid::EXT_KEY_USAGE => {
                 let mut outer = Reader::new(value);
                 let seq = outer.expect(der::TAG_SEQUENCE, "extended key usage")?;
                 outer.finish("extended key usage")?;
                 let mut r = Reader::new(seq.content);
-                out.eku_present = true;
+                let mut eku = ExtKeyUsage::default();
                 while !r.is_empty() {
                     let purpose = r.expect(der::TAG_OID, "key purpose")?.content;
-                    out.eku_server |= purpose == oid::KP_SERVER_AUTH;
-                    out.eku_client |= purpose == oid::KP_CLIENT_AUTH;
+                    if purpose == oid::KP_SERVER_AUTH {
+                        if eku.server {
+                            eku.extra_or_duplicate = true;
+                        }
+                        eku.server = true;
+                    } else if purpose == oid::KP_CLIENT_AUTH {
+                        if eku.client {
+                            eku.extra_or_duplicate = true;
+                        }
+                        eku.client = true;
+                    } else {
+                        eku.extra_or_duplicate = true;
+                    }
                 }
+                out.eku = Some(eku);
             }
             o if o == oid::SUBJECT_ALT_NAME => {
                 let mut outer = Reader::new(value);
@@ -658,29 +706,30 @@ const KU_KEY_CERT_SIGN: u16 = 0x0400;
 /// Check a machine leaf against the profile and return what it names.
 ///
 /// Refuses: malformed DER, a key or signature algorithm other than ed25519,
-/// a CA certificate, a keyUsage without digitalSignature or with
-/// keyCertSign, a missing extKeyUsage, an extKeyUsage without both
-/// serverAuth and clientAuth, a common name that is not a role name, an
-/// issuer name that is not the CA name of the same team and generation, a
-/// lifetime longer than the role allows (a robot must carry
-/// [`NO_EXPIRY_UNIX_SECS`]), a device URI that does not name the subject key,
-/// and any other alt name. It does not check the signature; see
+/// a missing or non-critical basicConstraints, a CA certificate or a
+/// pathLenConstraint on a leaf, a missing, non-critical or non-exact
+/// keyUsage (must be strictly digitalSignature), a missing extKeyUsage, an
+/// extKeyUsage that does not list exactly serverAuth and clientAuth, a common
+/// name that is not a role name, an issuer name that is not the CA name of the
+/// same team and generation, a lifetime longer than the role allows (a robot
+/// must carry [`NO_EXPIRY_UNIX_SECS`]), a device URI that does not name the
+/// subject key, and any other alt name. It does not check the signature; see
 /// [`verify_leaf_issued_by`].
 pub fn check_leaf(cert_der: &[u8]) -> Result<LeafFacts, PairingError> {
     let p = parse_cert(cert_der)?;
     match p.ext.basic_constraints {
-        Some((true, _)) => return Err(PairingError::TeamCertIsCa),
-        Some((false, Some(_))) => return Err(malformed("path length on a leaf")),
-        _ => {}
+        None => return Err(malformed("basicConstraints is required on a leaf")),
+        Some(bc) if bc.ca => return Err(PairingError::TeamCertIsCa),
+        Some(bc) if !bc.critical => return Err(malformed("basicConstraints must be critical")),
+        Some(bc) if bc.path_len.is_some() => return Err(malformed("path length on a leaf")),
+        Some(_) => {}
     }
     match p.ext.key_usage {
-        Some(ku) if ku & KU_DIGITAL_SIGNATURE != 0 && ku & KU_KEY_CERT_SIGN == 0 => {}
+        Some(ku) if ku.critical && ku.bits == KU_DIGITAL_SIGNATURE => {}
         _ => return Err(PairingError::TeamCertKeyUsage),
     }
-    if !p.ext.eku_present {
-        return Err(PairingError::TeamCertMissingEku);
-    }
-    if !(p.ext.eku_server && p.ext.eku_client) {
+    let eku = p.ext.eku.ok_or(PairingError::TeamCertMissingEku)?;
+    if !(eku.server && eku.client) || eku.extra_or_duplicate {
         return Err(PairingError::TeamCertIncompleteEku);
     }
     let (role, generation, team) = parse_common_name(&p.subject_cn)?;
@@ -688,7 +737,7 @@ pub fn check_leaf(cert_der: &[u8]) -> Result<LeafFacts, PairingError> {
         return Err(PairingError::TeamCertIssuerName);
     }
     let lifetime_ok = match role.lifetime_secs() {
-        None => p.not_after == NO_EXPIRY_UNIX_SECS,
+        None => p.not_after == NO_EXPIRY_UNIX_SECS && p.not_before <= p.not_after,
         Some(life) => {
             p.not_after > p.not_before && p.not_after - p.not_before <= life + BACKDATE_SECS
         }
@@ -732,24 +781,34 @@ pub fn check_leaf(cert_der: &[u8]) -> Result<LeafFacts, PairingError> {
 }
 
 /// Check a team issuing CA certificate against the profile: self-issued under
-/// a `ca.g<N>.<team>` name, basicConstraints CA with pathLenConstraint 0,
-/// keyUsage with keyCertSign, and a valid self-signature.
+/// a `ca.g<N>.<team>` name, notAfter equal to [`NO_EXPIRY_UNIX_SECS`] with
+/// `notBefore <= notAfter`, critical basicConstraints CA with
+/// pathLenConstraint 0, critical keyUsage with keyCertSign, no alt names, and
+/// a valid self-signature.
 pub fn check_team_ca(cert_der: &[u8]) -> Result<TeamCaFacts, PairingError> {
     let p = parse_cert(cert_der)?;
     let (generation, team) = parse_ca_common_name(&p.subject_cn)?;
     if p.issuer_cn != p.subject_cn {
         return Err(PairingError::TeamCertIssuerName);
     }
-    if p.ext.basic_constraints != Some((true, Some(0))) {
+    if p.not_after != NO_EXPIRY_UNIX_SECS || p.not_before > p.not_after {
         return Err(PairingError::TeamCaProfile(
-            "basicConstraints must be CA with path length 0",
+            "validity must not expire and notBefore must not exceed notAfter",
         ));
     }
-    match p.ext.key_usage {
-        Some(ku) if ku & KU_KEY_CERT_SIGN != 0 => {}
+    match p.ext.basic_constraints {
+        Some(bc) if bc.critical && bc.ca && bc.path_len == Some(0) => {}
         _ => {
             return Err(PairingError::TeamCaProfile(
-                "keyUsage must include keyCertSign",
+                "basicConstraints must be critical, CA, with path length 0",
+            ))
+        }
+    }
+    match p.ext.key_usage {
+        Some(ku) if ku.critical && ku.bits & KU_KEY_CERT_SIGN != 0 => {}
+        _ => {
+            return Err(PairingError::TeamCaProfile(
+                "keyUsage must be critical and include keyCertSign",
             ))
         }
     }
@@ -833,5 +892,30 @@ mod tests {
         assert!(decode_time(&Reader::new(&ok).read().unwrap()).is_ok());
         let bad = der::tlv_vec(der::TAG_GENERALIZED_TIME, b"21000229000000Z");
         assert!(decode_time(&Reader::new(&bad).read().unwrap()).is_err());
+    }
+
+    #[test]
+    fn decode_time_refuses_generalized_time_before_2050() {
+        for bad in [
+            &b"20491231235959Z"[..],
+            b"20261020000000Z",
+            b"19700101000000Z",
+        ] {
+            let enc = der::tlv_vec(der::TAG_GENERALIZED_TIME, bad);
+            let t = Reader::new(&enc).read().unwrap();
+            assert!(
+                matches!(
+                    decode_time(&t),
+                    Err(PairingError::TeamCertMalformed("time"))
+                ),
+                "{:?}",
+                core::str::from_utf8(bad)
+            );
+        }
+        let ok = der::tlv_vec(der::TAG_GENERALIZED_TIME, b"20500101000000Z");
+        assert_eq!(
+            decode_time(&Reader::new(&ok).read().unwrap()).unwrap(),
+            2_524_608_000
+        );
     }
 }

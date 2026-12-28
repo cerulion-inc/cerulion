@@ -5298,6 +5298,7 @@ pub fn run_engine(inputs: ReplayInputs, nodes: ReplayNodes) -> Result<ReplayOutc
     let BoundaryWalk {
         summaries: boundary_summaries,
         last_fire_step,
+        boundary_only_final_step,
     } = validate_step_boundaries(
         &trace,
         rank_count,
@@ -5399,7 +5400,11 @@ pub fn run_engine(inputs: ReplayInputs, nodes: ReplayNodes) -> Result<ReplayOutc
         &trace,
         &classes.produced,
         coordination,
-        rank_count,
+        CoverageRanks {
+            count: rank_count,
+            boundary_only_final_step: boundary_only_final_step
+                .filter(|_| purpose == ReplayPurpose::Verify),
+        },
         &derived_tail_topics,
         &producing_rank,
     )?;
@@ -5615,6 +5620,7 @@ pub fn run_engine(inputs: ReplayInputs, nodes: ReplayNodes) -> Result<ReplayOutc
                 ragged: &ragged,
                 skipped_prefix: &skipped_prefix,
                 trailing_frames: &trailing_frames,
+                unverified_final_step: covered_range.as_ref().and_then(|c| c.unverified_final_step),
                 record_health: &record_health,
                 tolerance: tolerance.as_ref(),
                 multi_output_nodes: &multi_output_nodes,
@@ -6795,14 +6801,12 @@ fn assemble_outcome(
         unmodelled_topics,
         driver_inputs,
         resume: resume_report,
-        // The range this bag declared — or the reader
-        // derived — carried into the verdict so the exclusion is REPORTED
-        // rather than silent. Built from the SAME resolved value the gates ran
-        // under, never re-derived.
+        // Report the same comparison range the gates used.
         covered_range: covered_range.map(|c| CoveredRangeReport {
             through_ns: c.through_ns,
             trailing_frames: c.trailing,
             derived: c.derived,
+            unverified_final_step: c.unverified_final_step,
         }),
         read_log_divergence,
         read_log: read_log_status,
@@ -7127,9 +7131,12 @@ struct ResumePlan {
 /// and a trailing count with no `through_ns` names frames a reader cannot place.
 #[derive(Debug, Clone, Default, serde::Serialize, serde::Deserialize, PartialEq, Eq)]
 pub struct CoveredRangeReport {
-    /// The last gating-clock instant this replay re-executed to — the target of
-    /// the last step boundary the bag carries.
+    /// The last gating-clock target covered by this range.
     pub through_ns: u64,
+    /// A final step whose boundary was recorded without evidence it completed.
+    /// Verification compares only the steps before it.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub unverified_final_step: Option<u64>,
     /// Per GRAPH-PRODUCED topic, recorded frames stamped beyond `through_ns`:
     /// present in the bag, outside the range, excluded from the comparison.
     ///
@@ -7554,13 +7561,27 @@ fn capture_anchor_target_ns(reader: &cerulion_bag::BagReader) -> Option<u64> {
 /// legitimately out-step rank 0 — so [`resolve_covered_range`] DERIVES the
 /// range there (marked [`CoveredRangeReport::derived`]); this reader stays the
 /// declared-manifest half only.
-fn capture_resim_covered_through_ns(reader: &cerulion_bag::BagReader) -> Option<u64> {
+fn capture_coverage_claim(reader: &cerulion_bag::BagReader) -> Option<(u64, bool)> {
     let attachment = reader.attachment(FLASHBACK_MANIFEST_ATTACHMENT).ok()??;
     let parsed: serde_json::Value = serde_json::from_slice(&attachment.data).ok()?;
-    parsed
+    let through_ns = parsed
         .get("anchor")?
         .get("resim_covered_through_ns")?
-        .as_u64()
+        .as_u64()?;
+    // The recorder only cuts at a later boundary. A positive end-cut count
+    // witnesses completion even if the last step left in the bag was idle.
+    let had_successor = match parsed.pointer("/handoff/trace_end_cut_steps") {
+        Some(count) => count.as_u64().is_some_and(|steps| steps > 0),
+        // Older bags only carried the sentence. A present count, including
+        // zero or a malformed value, prevents this fallback.
+        None => parsed
+            .pointer("/handoff/trace_end_cut")
+            .and_then(serde_json::Value::as_str)
+            .and_then(|cut| cut.split_once(" step(s) removed from the end of the trace ("))
+            .and_then(|(steps, _)| steps.parse::<u64>().ok())
+            .is_some_and(|steps| steps > 0),
+    };
+    Some((through_ns, had_successor))
 }
 
 /// The target of the LAST authoritative-rank `STEP_BOUNDARY` in the trace.
@@ -7637,12 +7658,8 @@ fn earliest_last_boundary_target(
 
 /// Is this frame past the end of the covered range?
 ///
-/// STRICTLY above, because the boundary target itself IS a legal stamp: the step
-/// that ran at `through_ns` published at `through_ns`, and its frames are the
-/// last ones the replay reproduces. Its own function so the SCAN that counts
-/// them and the CHECK that skips them cannot disagree about which frames they
-/// are — two spellings of one predicate is how a count and a gate come to
-/// describe different sets.
+/// Frames stamped at the endpoint stay in range, including when two steps
+/// share that target and a frame cannot be assigned to one of them.
 #[inline]
 fn is_beyond_covered(ts: u64, through_ns: u64) -> bool {
     ts > through_ns
@@ -7667,8 +7684,11 @@ fn is_beyond_covered(ts: u64, through_ns: u64) -> bool {
 /// the bag declares, and per graph-produced topic the frames beyond it.
 #[derive(Debug, Clone)]
 struct CoveredRange {
-    /// The last instant a resume of this bag re-executes.
+    /// The end of the frame comparison.
     through_ns: u64,
+    /// The original trace-supported range used to validate frame timestamps.
+    trace_through_ns: u64,
+    unverified_final_step: Option<u64>,
     /// Per GRAPH-PRODUCED topic, recorded frames stamped beyond `through_ns`.
     trailing: BTreeMap<String, usize>,
     /// Per GRAPH-PRODUCED topic, the subset of [`Self::trailing`] the REPLAY
@@ -7695,12 +7715,20 @@ struct CoveredRange {
     derived: bool,
 }
 
+struct CoverageRanks {
+    count: usize,
+    boundary_only_final_step: Option<BoundaryOnlyFinalStep>,
+}
+
 /// Resolve the covered range a bag DECLARES — or, for a multi-rank lockstep
 /// bag that declares nothing, DERIVE it — and count what falls outside it.
 ///
 /// `None` — every single-rank `--record` bag, every free-run bag, and every
 /// single-rank capture that declared no range — leaves every gate below
 /// byte-identical to what it was before covered ranges existed.
+///
+/// Verification of a single-worker capture can end before an unproven final
+/// step. Frame timestamps are still validated against the original trace range.
 ///
 /// # The DERIVED range for a multi-rank lockstep bag
 ///
@@ -7856,17 +7884,21 @@ fn resolve_covered_range(
     trace: &RecordedTrace,
     produced: &[String],
     coordination: CoordinationMode,
-    rank_count: usize,
+    ranks: CoverageRanks,
     derived_tail_topics: &BTreeSet<String>,
     // Per produced topic, the rank whose boundary stream describes its stamps.
     // EMPTY under lockstep, where every pass is driven from rank 0's stream and
     // rank 0's last boundary is the ceiling for all of them.
     producing_rank: &BTreeMap<String, ProducingRank>,
 ) -> Result<Option<CoveredRange>, ReplayError> {
-    let (declared, derived) = match capture_resim_covered_through_ns(&recorded_messages.reader) {
-        // A DECLARED range always wins (the declared-range contract, clamp/refusal
-        // arms below included).
-        Some(declared) => (declared, false),
+    let rank_count = ranks.count;
+    let (declared, derived, unproven_tail) = match capture_coverage_claim(&recorded_messages.reader)
+    {
+        Some((declared, had_successor)) => (
+            declared,
+            false,
+            ranks.boundary_only_final_step.filter(|_| !had_successor),
+        ),
         // No declaration — derive for a multi-rank LOCKSTEP bag
         // (see the doc above). Single-rank and free-run bags keep
         // `None`.
@@ -7886,7 +7918,7 @@ fn resolve_covered_range(
                 // A capture's DECLARED value is a different question: there the
                 // recorder has already measured the fold and the reader's job is
                 // to honour it rather than widen it.
-                Some(last) => (last, true),
+                Some(last) => (last, true, None),
                 // No rank-0 boundary at all: `BagNoStepBoundaries` refuses
                 // this bag in `validate_step_boundaries` (which ran before
                 // this resolver); deriving nothing keeps that precedence.
@@ -7902,7 +7934,7 @@ fn resolve_covered_range(
     // whose peer ring was cut a step early, which is the ordinary multi-rank
     // shape. MEASURED on this suite: adjudicating the derived value reds 17 arms
     // of the ragged-tail and mp families.
-    let through_ns = if derived {
+    let trace_through_ns = if derived {
         declared
     } else {
         match earliest_last_boundary_target(trace, rank_count)? {
@@ -7942,6 +7974,14 @@ fn resolve_covered_range(
             // second refusal here.
             None => declared,
         }
+    };
+    let through_ns = match unproven_tail.as_ref() {
+        Some(tail) => {
+            tail.previous
+                .ok_or(ReplayError::CaptureNoProvenSteps { step: tail.step })?
+                .target_ns
+        }
+        None => trace_through_ns,
     };
     // ONE streaming walk over every recorded frame (`for_each_frame` — built
     // for exactly this: "a feed is a per-topic PULL: draining topic A to EOF
@@ -8008,9 +8048,8 @@ fn resolve_covered_range(
         if let Some(header) = WireHeader::read_from_buf(frame) {
             if is_beyond_covered(header.timestamp_ns, through_ns) {
                 *trailing.entry(topic.to_string()).or_default() += 1;
-                // Inside the band its OWN pass still runs, so this frame has a
-                // replayed twin that must come off that side too.
-                if header.timestamp_ns <= ceiling_of(topic) {
+                // Deduct a replayed twin only where the pass still runs at this stamp.
+                if unproven_tail.is_none() && header.timestamp_ns <= ceiling_of(topic) {
                     *reproduced.entry(topic.to_string()).or_default() += 1;
                 }
             }
@@ -8037,6 +8076,8 @@ fn resolve_covered_range(
     }
     Ok(Some(CoveredRange {
         through_ns,
+        trace_through_ns,
+        unverified_final_step: unproven_tail.map(|tail| tail.step),
         trailing,
         reproduced,
         derived,
@@ -10406,6 +10447,8 @@ struct PassInputs<'a> {
     trailing_frames: &'a BTreeMap<String, usize>,
     record_health: &'a RecordHealthReport,
     tolerance: Option<&'a CompiledTolerance>,
+    /// A single-worker capture boundary that verification must not execute.
+    unverified_final_step: Option<u64>,
     multi_output_nodes: &'a std::collections::HashSet<&'a str>,
     /// The `--duration` bound: stop re-executing once a boundary's
     /// recorded clock target passes `run_epoch_ns + D`. The ranks share one
@@ -10455,6 +10498,10 @@ struct PassInputs<'a> {
 impl PassInputs<'_> {
     fn is_lockstep(&self) -> bool {
         self.coordination == CoordinationMode::Lockstep
+    }
+
+    fn excludes_final_step(&self, boundary: StepBoundary) -> bool {
+        self.unverified_final_step == Some(boundary.step)
     }
 }
 
@@ -11159,10 +11206,11 @@ fn fold_step_fire_plan(
 // ===========================================================================
 
 /// Every step of this rank's recording at which a FIFO `Data` node's burst
-/// ended on a trailing refill ([`fifo_trailing_refills`]), from one walk of the
+/// ([`fifo_trailing_refills`]) or a per-set `Sync` node's burst
+/// ([`sync_trailing_refills`]) ended on a trailing refill, from one walk of the
 /// rank's recorded boundaries and fires up to the `--duration` bound. Run
-/// before step 0. Empty, with no walk, when the rank declares no FIFO `Data`
-/// node with a refill hook or its verification declined.
+/// before step 0. Empty, with no walk, when the rank declares no refillable
+/// `Data` or per-set `Sync` node or its verification declined.
 ///
 /// # Errors
 ///
@@ -11176,11 +11224,12 @@ fn derive_trailing_refills(
     stops: &replay_rederive::PassStops,
 ) -> Result<BTreeMap<u64, Vec<String>>, ReplayError> {
     let mut out = BTreeMap::new();
-    let any_fifo = verification.decls.iter().any(|d| {
-        matches!(d.trigger, replay_rederive::TriggerDecl::Data { .. })
-            && runtime.has_trigger_refill(&d.node_id)
+    let any_refillable = verification.decls.iter().any(|d| match d.trigger {
+        replay_rederive::TriggerDecl::Data { .. } => runtime.has_trigger_refill(&d.node_id),
+        replay_rederive::TriggerDecl::Sync { .. } => runtime.has_sync_ops(&d.node_id),
+        _ => false,
     });
-    if !any_fifo || verification.declined.is_some() {
+    if !any_refillable || verification.declined.is_some() {
         return Ok(out);
     }
     let trust =
@@ -11190,31 +11239,30 @@ fn derive_trailing_refills(
     let mut fires: Vec<RecordedFire> = Vec::new();
     let mut carries: std::collections::HashMap<String, replay_rederive::FifoCarry> =
         std::collections::HashMap::new();
-    // The main loop's `--duration` bound: a step it never executes plans
-    // nothing.
-    let executes = |target_ns: u64| {
-        pass.duration_bound_ns.is_none_or(|d| {
-            !crate::replay_rank::beyond_duration_bound(
-                target_ns.saturating_sub(pass.run_epoch_ns),
-                d,
-            )
-        })
+    let mut sync_carries: std::collections::HashMap<String, replay_rederive::SyncTrailingCarry> =
+        std::collections::HashMap::new();
+    // A step the main loop does not execute needs no refill plan.
+    let executes = |boundary: StepBoundary| {
+        !pass.excludes_final_step(boundary)
+            && pass.duration_bound_ns.is_none_or(|d| {
+                !crate::replay_rank::beyond_duration_bound(
+                    boundary.target_ns.saturating_sub(pass.run_epoch_ns),
+                    d,
+                )
+            })
     };
     // One boundary ahead: a frame whose stamp several steps share counts at
     // the last of them, so each step needs the next one's clock.
     let mut next = boundaries.next()?;
     while let Some(boundary) = next.take() {
-        if !executes(boundary.target_ns) {
+        if !executes(boundary) {
             break;
         }
         next = boundaries.next()?;
-        let next_clock_ns = next
-            .as_ref()
-            .map(|b| b.target_ns)
-            .filter(|&target| executes(target));
+        let next_clock_ns = next.filter(|&b| executes(b)).map(|b| b.target_ns);
         fires.clear();
         fire_cursors.pull_merged_step_fires(boundary.step, pass.rank_tables, &mut fires)?;
-        let trailing = fifo_trailing_refills(
+        let mut trailing = fifo_trailing_refills(
             verification,
             &fires,
             boundary.step,
@@ -11226,6 +11274,18 @@ fn derive_trailing_refills(
             &|node: &str| runtime.has_trigger_refill(node),
             &mut carries,
         );
+        trailing.extend(sync_trailing_refills(
+            verification,
+            &fires,
+            boundary.step,
+            boundary.target_ns,
+            next_clock_ns,
+            trust,
+            resumed,
+            stops,
+            &|node: &str| runtime.has_sync_ops(node),
+            &mut sync_carries,
+        ));
         if !trailing.is_empty() {
             out.insert(boundary.step, trailing);
         }
@@ -11323,6 +11383,62 @@ fn fifo_trailing_refills(
             trust,
         );
         if judged.outcome == Ok(1) && fired > 0 {
+            out.push(decl.node_id.clone());
+        }
+    }
+    out
+}
+
+/// The per-set `Sync` nodes whose recorded burst at `step` ended on a
+/// post-fire refill pop (`replay_rederive::SyncTrailingCarry`): the node fired
+/// at least once, the read log holds a trigger-input drain pop beyond the
+/// fired sets, and the cap or a pre-fire check that could defer the node at
+/// this step (its throttle window, a full `block` slot, or a cross-rank
+/// `block` edge) left the refilled set unfired.
+#[allow(clippy::too_many_arguments)]
+fn sync_trailing_refills(
+    verification: &PassVerification,
+    fires: &[RecordedFire],
+    step: u64,
+    clock_ns: u64,
+    next_clock_ns: Option<u64>,
+    trust: replay_rederive::RoleTrust,
+    resumed: bool,
+    stops: &replay_rederive::PassStops,
+    has_sync_ops: &dyn Fn(&str) -> bool,
+    carries: &mut std::collections::HashMap<String, replay_rederive::SyncTrailingCarry>,
+) -> Vec<String> {
+    let mut out = Vec::new();
+    if verification.declined.is_some() {
+        return out;
+    }
+    let no_reads = Vec::new();
+    let reads = verification.reads_by_step.get(&step).unwrap_or(&no_reads);
+    let step_fires: Vec<(&str, u64)> = fires
+        .iter()
+        .map(|f| (f.node_id.as_ref(), f.fire_time_ns))
+        .collect();
+    for decl in &verification.decls {
+        let replay_rederive::TriggerDecl::Sync { trigger_inputs, .. } = &decl.trigger else {
+            continue;
+        };
+        if !has_sync_ops(&decl.node_id) {
+            continue;
+        }
+        let carry = carries.entry(decl.node_id.clone()).or_insert_with(|| {
+            replay_rederive::SyncTrailingCarry::new(decl, trigger_inputs, resumed, stops)
+        });
+        let fired = u32::try_from(fires.iter().filter(|f| *f.node_id == *decl.node_id).count())
+            .unwrap_or(u32::MAX);
+        if carry.step(
+            fired,
+            step,
+            clock_ns,
+            next_clock_ns,
+            &step_fires,
+            reads,
+            trust,
+        ) {
             out.push(decl.node_id.clone());
         }
     }
@@ -17754,8 +17870,9 @@ fn run_rank_pass(
     let mut rederive_stops = resume.map_or_else(replay_rederive::PassStops::none, |r| {
         replay_rederive::PassStops::at_anchor(r.anchor.step, r.stops.stopped())
     });
-    // Per step, the FIFO `Data` nodes whose recorded burst ended on a trailing
-    // refill (`fifo_trailing_refills`), derived from the recording alone in a
+    // Per step, the FIFO `Data` and per-set `Sync` nodes whose recorded burst
+    // ended on a trailing refill (`fifo_trailing_refills` /
+    // `sync_trailing_refills`), derived from the recording alone in a
     // walk of this rank's boundaries and fires before step 0, so a fed pass
     // refuses an inconsistent recording before it executes anything.
     let trailing_refills = if lockstep {
@@ -17818,9 +17935,10 @@ fn run_rank_pass(
     // lockstep pass (one runtime holds every rank's nodes there).
     let window_heads_named = pass.window_heads_named;
     let node_rank = pass.node_rank;
-    // `while let` over the boundary source: it ends when this pass's stream
-    // does, i.e. when every recorded boundary in it has been replayed.
     while let Some(boundary) = boundaries.next()? {
+        if pass.excludes_final_step(boundary) {
+            break;
+        }
         let target = boundary.target_ns;
         // The `--duration` bound, stated in RECORDED time rather than in steps:
         // "re-execute the first D of this recording". The ranks share one bag-time
@@ -27401,7 +27519,13 @@ fn validate_step_boundaries(
     // The highest step carrying a FIRE record for each rank.
     let mut last_fire_step: Vec<Option<u64>> = vec![None; rank_count];
     let mut seen_rank0 = false;
+    let mut previous_rank0_boundary = None;
+    let mut last_single_rank_work: Option<u64> = None;
     trace.for_each(|r| {
+        if rank_count == 1 && r.rank() == 0 && r.record_type != RECORD_TYPE_STEP_BOUNDARY {
+            last_single_rank_work =
+                Some(last_single_rank_work.map_or(r.step, |prev| prev.max(r.step)));
+        }
         // Fold the fire fact FIRST — the rest of this walk is the
         // boundary contract and returns early on every other record type.
         if r.record_type == RECORD_TYPE_FIRE {
@@ -27443,6 +27567,9 @@ fn validate_step_boundaries(
         } else {
             String::new()
         };
+        if rank_count == 1 {
+            previous_rank0_boundary = prev[0];
+        }
         if rank == 0 {
             seen_rank0 = true;
         }
@@ -27513,6 +27640,16 @@ fn validate_step_boundaries(
         })
         .collect();
 
+    let boundary_only_final_step = match prev.as_slice() {
+        [Some(last)] if last_single_rank_work.is_none_or(|step| step < last.step) => {
+            Some(BoundaryOnlyFinalStep {
+                step: last.step,
+                previous: previous_rank0_boundary,
+            })
+        }
+        _ => None,
+    };
+
     // Validation phase 2 (multi-rank only): cross-rank boundary
     // AGREEMENT. Barrier-lockstep workers advance the SAME handed quantum per
     // step, so on every SHARED step the per-rank streams must carry EQUAL
@@ -27552,6 +27689,7 @@ fn validate_step_boundaries(
         return Ok(BoundaryWalk {
             summaries,
             last_fire_step,
+            boundary_only_final_step,
         });
     }
     for peer in 1..rank_count {
@@ -27603,6 +27741,7 @@ fn validate_step_boundaries(
     Ok(BoundaryWalk {
         summaries,
         last_fire_step,
+        boundary_only_final_step,
     })
 }
 
@@ -27624,6 +27763,12 @@ struct BoundaryWalk {
     /// always `rank_count` long. Discard-marked fires are INCLUDED — see the
     /// fold's comment and [`TestifiedEnd`].
     last_fire_step: Vec<Option<u64>>,
+    boundary_only_final_step: Option<BoundaryOnlyFinalStep>,
+}
+
+struct BoundaryOnlyFinalStep {
+    step: u64,
+    previous: Option<StepBoundary>,
 }
 
 /// A streaming cursor over ONE RANK's STEP_BOUNDARY records in file order —
@@ -28296,9 +28441,9 @@ fn validate_recording_consistency(
         // so refusing it here refuses a hand-edit, never a shutdown artifact.
         // (A pre-declaration mp CAPTURE reaching the derived path gets this
         // refusal too; see `resolve_covered_range`.)
-        if covered
-            .is_some_and(|c| is_beyond_covered(ts, c.through_ns) && c.trailing.contains_key(topic))
-        {
+        if covered.is_some_and(|c| {
+            is_beyond_covered(ts, c.trace_through_ns) && c.trailing.contains_key(topic)
+        }) {
             check.prev_ts = Some(ts);
             continue;
         }
@@ -33917,20 +34062,24 @@ pub fn render_verdict(outcome: &ReplayOutcome, bag: &Path) -> String {
         let _ = writeln!(s, "NOTE: ragged-tail tolerance: {note}");
     }
 
-    // The COVERED RANGE a Flashback capture declared, rendered in BOTH
-    // the PASS and the FAIL path whenever frames fell outside it.
-    //
-    // Without this the trim is SILENT, and a silent trim is the same class of
-    // problem as the confident-false verdict the trim prevents: a PASS line reports how
-    // many topics matched, and a reader must be able to see that the bag also
-    // carried frames the comparison deliberately did not reach.
-    //
-    // Gated on a NON-EMPTY trailing set, not on the range's presence: a capture
-    // whose two windows closed together covered everything it holds, and
-    // announcing a limitation nobody paid for would train an operator to ignore
-    // the line on the runs where it means something.
+    // Explain exclusions on both pass and fail, including when an unverified
+    // step left no frames behind.
     if let Some(range) = &outcome.covered_range {
-        if !range.trailing_frames.is_empty() {
+        if let Some(step) = range.unverified_final_step {
+            let _ = writeln!(
+                s,
+                "NOTE: final step {step} has only a recorded boundary and was not verified. \
+                 The covered range ends at {} ns.",
+                range.through_ns,
+            );
+            if !range.trailing_frames.is_empty() {
+                let total: usize = range.trailing_frames.values().sum();
+                let _ = writeln!(
+                    s,
+                    "NOTE: {total} recorded frame(s) lie beyond the covered range and remain in the bag."
+                );
+            }
+        } else if !range.trailing_frames.is_empty() {
             let total: usize = range.trailing_frames.values().sum();
             let topics: Vec<String> = range
                 .trailing_frames
@@ -43887,6 +44036,270 @@ mod trailing_refill_tests {
         let v = verification(vec![unified("n")], &rows);
         let got = derive(&v, &rows, STAMPED, true, true);
         assert_eq!(got, vec![(5, vec![]), (6, vec!["n".to_string()])]);
+    }
+
+    fn sync_decl(
+        id: &str,
+        throttle_ns: Option<u64>,
+        holds: replay_rederive::BlockHoldEdges,
+    ) -> replay_rederive::NodeDecl {
+        replay_rederive::NodeDecl {
+            node_id: id.to_string(),
+            trigger: replay_rederive::TriggerDecl::Sync {
+                trigger_inputs: vec!["a".to_string(), "b".to_string()],
+                window_ns: Some(50 * MS),
+            },
+            throttle_ns,
+            may_be_held_by: holds,
+            held_across_ranks: false,
+            has_non_trigger_inputs: false,
+            trigger_input_capacities: BTreeMap::new(),
+        }
+    }
+
+    fn sync_read(
+        id: &str,
+        input: &str,
+        kind: ReadOutcomeKind,
+        role: ReadSiteRole,
+    ) -> replay_rederive::RecordedRead {
+        replay_rederive::RecordedRead {
+            node_id: id.to_string(),
+            input: input.to_string(),
+            kind,
+            served_seq: Some(1),
+            popped: 1,
+            wire_stamp_ns: None,
+            role,
+            writer: None,
+        }
+    }
+
+    fn sync_verification(decls: Vec<replay_rederive::NodeDecl>, rows: &[Row]) -> PassVerification {
+        let mut v = PassVerification::inert();
+        v.decls = decls;
+        v.reads_by_step =
+            rows.iter()
+                .map(|(step, _, nodes)| {
+                    let reads = nodes
+                        .iter()
+                        .flat_map(|&(id, pops, _, body)| {
+                            let drain_reads: Vec<replay_rederive::RecordedRead> = if id == "fusion"
+                            {
+                                (0..pops)
+                                    .flat_map(|_| {
+                                        [
+                                            sync_read(
+                                                id,
+                                                "a",
+                                                ReadOutcomeKind::DrainedBatch,
+                                                ReadSiteRole::Drain,
+                                            ),
+                                            sync_read(
+                                                id,
+                                                "b",
+                                                ReadOutcomeKind::DrainedBatch,
+                                                ReadSiteRole::Drain,
+                                            ),
+                                        ]
+                                    })
+                                    .collect()
+                            } else {
+                                (0..pops)
+                                    .map(|_| {
+                                        read(id, ReadOutcomeKind::DrainedBatch, ReadSiteRole::Drain)
+                                    })
+                                    .collect()
+                            };
+                            drain_reads.into_iter().chain((0..body).map(move |_| {
+                                read(id, ReadOutcomeKind::Served, ReadSiteRole::Body)
+                            }))
+                        })
+                        .collect();
+                    (*step, reads)
+                })
+                .collect();
+        v
+    }
+
+    fn derive_sync(
+        v: &PassVerification,
+        rows: &[Row],
+        trust: replay_rederive::RoleTrust,
+        resumed: bool,
+        has_sync_ops: bool,
+    ) -> Vec<(u64, Vec<String>)> {
+        let mut carries = std::collections::HashMap::new();
+        rows.iter()
+            .enumerate()
+            .map(|(i, (step, clock_us, nodes))| {
+                let at = clock_us * 1_000;
+                let next_clock_ns = rows.get(i + 1).map(|(_, us, _)| us * 1_000);
+                let fires: Vec<RecordedFire> = nodes
+                    .iter()
+                    .flat_map(|&(id, _, fired, _)| {
+                        (0..fired).map(move |_| RecordedFire {
+                            node_id: Arc::from(id),
+                            step: *step,
+                            fire_time_ns: at,
+                            global_level: 0,
+                            rank: None,
+                            discarded: false,
+                        })
+                    })
+                    .collect();
+                let marked = sync_trailing_refills(
+                    v,
+                    &fires,
+                    *step,
+                    at,
+                    next_clock_ns,
+                    trust,
+                    resumed,
+                    &replay_rederive::PassStops::none(),
+                    &|_: &str| has_sync_ops,
+                    &mut carries,
+                );
+                (*step, marked)
+            })
+            .collect()
+    }
+
+    /// A held per-set `Sync` node marks its post-fire refill steps (11, 21, 31)
+    /// deterministically; an unheld `Sync` node on the same rows marks nothing.
+    #[test]
+    fn a_block_held_sync_node_marks_its_post_fire_refill_steps() {
+        let rows: Vec<Row> = vec![
+            (0, 0, vec![("fusion", 1, 1, 0), ("sink", 1, 1, 1)]),
+            (1, 5_000, vec![("fusion", 1, 1, 0), ("sink", 1, 0, 0)]),
+            (2, 10_000, vec![("fusion", 1, 1, 0), ("sink", 1, 0, 0)]),
+            (3, 15_000, vec![("fusion", 1, 0, 0), ("sink", 0, 0, 0)]),
+            (10, 50_000, vec![("fusion", 0, 0, 0), ("sink", 0, 1, 1)]),
+            (11, 55_000, vec![("fusion", 1, 1, 0), ("sink", 1, 0, 0)]),
+            (20, 100_000, vec![("fusion", 0, 0, 0), ("sink", 0, 1, 1)]),
+            (21, 105_000, vec![("fusion", 1, 1, 0), ("sink", 1, 0, 0)]),
+            (30, 150_000, vec![("fusion", 0, 0, 0), ("sink", 0, 1, 1)]),
+            (31, 155_000, vec![("fusion", 1, 1, 0), ("sink", 1, 0, 0)]),
+        ];
+        let held = sync_verification(
+            vec![
+                sync_decl("fusion", None, holds("fusion", "sink", 2, &rows)),
+                decl(
+                    "sink",
+                    replay_rederive::FifoDrain::Separate,
+                    Some(50 * MS),
+                    replay_rederive::BlockHoldEdges::none(),
+                ),
+            ],
+            &rows,
+        );
+        assert_eq!(
+            marked(derive_sync(&held, &rows, STAMPED, false, true)),
+            vec![11, 21, 31]
+        );
+        assert_eq!(
+            derive_sync(&held, &rows, STAMPED, false, true),
+            derive_sync(&held, &rows, STAMPED, false, true),
+            "two walks of one recording are one plan"
+        );
+
+        let unheld = sync_verification(
+            vec![sync_decl(
+                "fusion",
+                None,
+                replay_rederive::BlockHoldEdges::none(),
+            )],
+            &rows,
+        );
+        assert!(marked(derive_sync(&unheld, &rows, STAMPED, false, true)).is_empty());
+    }
+
+    /// A cross-rank held `Sync` node marks its post-fire refill steps; no
+    /// `sync_ops`, a declined verification, or a truncated read marks nothing.
+    #[test]
+    fn sync_trailing_refills_cross_rank_and_guards() {
+        let rows: Vec<Row> = vec![
+            (0, 0, vec![("fusion", 1, 0, 0)]),
+            (1, 5_000, vec![("fusion", 1, 1, 0)]),
+            (2, 10_000, vec![("fusion", 0, 1, 0)]),
+        ];
+        let mut cross_rank = sync_decl("fusion", None, replay_rederive::BlockHoldEdges::none());
+        cross_rank.held_across_ranks = true;
+        let v = sync_verification(vec![cross_rank.clone()], &rows);
+        assert_eq!(
+            marked(derive_sync(&v, &rows, STAMPED, false, true)),
+            vec![1]
+        );
+        // No sync_ops -> marks nothing.
+        assert!(marked(derive_sync(&v, &rows, STAMPED, false, false)).is_empty());
+        // Declined verification -> marks nothing.
+        let mut declined = sync_verification(vec![cross_rank.clone()], &rows);
+        declined.declined = Some(VerifierDecline::ReadLogBudget(ReadLogOverrun {
+            reads: 2,
+            budget: 1,
+            step: 0,
+            time: None,
+        }));
+        assert!(marked(derive_sync(&declined, &rows, STAMPED, false, true)).is_empty());
+        // Truncated read clears carry and marks nothing at that step.
+        let mut trunc = sync_verification(vec![cross_rank], &rows);
+        trunc.reads_by_step.entry(1).or_default().push(sync_read(
+            "fusion",
+            "a",
+            ReadOutcomeKind::Truncated,
+            ReadSiteRole::Drain,
+        ));
+        assert!(marked(derive_sync(&trunc, &rows, STAMPED, false, true)).is_empty());
+    }
+
+    /// A held `Sync` node with a non-trigger context input
+    /// (`has_non_trigger_inputs == true`) preserves unread trigger heads across
+    /// an early-returning tick (step 0: pops pair A, fires once, sends nothing
+    /// because context is absent) so when context arrives at step 1 (fires on
+    /// re-offered pair A, fills depth-1 `block` slot, live refills pair B) the
+    /// planner still marks step 1 for a trailing refill.
+    #[test]
+    fn sync_trailing_refills_preserves_carry_across_early_return_on_missing_context() {
+        // Step 0: fusion fires once (early return, no frame sent to sink) after
+        // popping pair A. Step 1: context arrives, fusion fires once on pair A,
+        // sends 1 frame into depth-1 sink, and live refills pair B (1 pop).
+        let rows: Vec<Row> = vec![
+            (0, 0, vec![("fusion", 1, 1, 0)]),
+            (1, 5_000, vec![("fusion", 1, 1, 0)]),
+        ];
+        // Depth-1 block slot holding only step 1's single emitted frame.
+        let slot = replay_rederive::BlockHoldEdges::new(vec![replay_rederive::BlockHoldEdge {
+            consumer_node: "sink".to_string(),
+            consumer_input: "inp".to_string(),
+            depth: 1,
+            record: replay_rederive::SlotRecord::Counted {
+                frame_stamps: vec![5_000 * 1_000],
+                drain: replay_rederive::BodyDrain::PerFrame,
+            },
+            reads_before: replay_rederive::ReadsBefore::Unknown,
+            producer_sends: replay_rederive::SendsPerFire::AtMostOne,
+        }]);
+
+        let mut with_ctx = sync_decl("fusion", None, slot.clone());
+        with_ctx.has_non_trigger_inputs = true;
+        let v_ctx = sync_verification(vec![with_ctx], &rows);
+        assert_eq!(
+            marked(derive_sync(&v_ctx, &rows, STAMPED, false, true)),
+            vec![1],
+            "unread heads from step 0 must survive so step 1's refill pop is marked"
+        );
+
+        // Control 1: without non-trigger inputs, step 0 consumes pair A so step
+        // 1 has carried_in=0, popped=1, fired=1 and marks nothing.
+        let no_ctx = sync_decl("fusion", None, slot);
+        let v_no_ctx = sync_verification(vec![no_ctx], &rows);
+        assert!(marked(derive_sync(&v_no_ctx, &rows, STAMPED, false, true)).is_empty());
+
+        // Control 2: unheld node with non-trigger inputs marks nothing.
+        let mut unheld_ctx = sync_decl("fusion", None, replay_rederive::BlockHoldEdges::none());
+        unheld_ctx.has_non_trigger_inputs = true;
+        let v_unheld = sync_verification(vec![unheld_ctx], &rows);
+        assert!(marked(derive_sync(&v_unheld, &rows, STAMPED, false, true)).is_empty());
     }
 }
 

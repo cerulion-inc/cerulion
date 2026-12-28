@@ -48,6 +48,8 @@ scheduler-trace rings without requiring `--record`. Declining those rings with
 it: its retained trace, its checkpoint boundary and every frame its trace reads.
 `cerulion flashback` prints that verdict when the capture lands, and
 `anchor.resimmable_reason` in the bag's `__cerulion/flashback.json` says why.
+`cerulion bag info` shows both fields. It does not run replay or verify its
+outputs.
 
 What makes that possible is that **every multi-process `cerulion graph run`
 provisions the scheduler-trace rings**, whether or not you asked it to record.
@@ -96,6 +98,10 @@ reaches the run's step 0: a mid-run free-run recording of several worker ranks
 is refused, since per-rank resume is not supported. A capture whose window
 reaches step 0 on every rank carries its whole trace from step 0, beside the
 checkpoints it holds, and `bag play --resim` re-executes it from the start.
+
+When replay is refused because worker rank 0 has no recorded step boundary,
+`anchor.resimmable_reason` names rank 0. Another worker's boundary cannot
+establish rank 0's starting step.
 
 ---
 
@@ -185,6 +191,23 @@ alongside them. The
 [environment-variable reference](user-api.md#environment-variables) lists the
 same switches.
 
+Automatic captures have a **60-second cooldown per cause**. A cause is a
+trigger kind and subject. For example, stalls on two topics are separate
+causes. The cooldown starts when a cause starts or joins a capture. A new
+request can still join an open capture. Recovery does not reset the cooldown.
+On restart, the recorder uses each saved bag's modification time and
+`.mcap.cause` file to restore the cooldown.
+
+A continuous stall triggers only once. If the cooldown prevents a new stall
+from starting a capture, the recorder retries once at expiry unless the
+monitor has cleared that stall. A stall that joins an open capture gets no
+separate retry. The recorder also does not retry a stall request refused
+because the writer is busy or the hourly cap is full.
+
+When a retry starts a capture, the bag records the original verdict time on
+the monitor clock. The capture window covers the retry, so earlier frames
+may already have left the window.
+
 If a topic publishes only on request, set `CERULION_FLASHBACK_STALL_EXCLUDE_TOPICS`
 to its exact name before starting the run. For example, run
 `export CERULION_FLASHBACK_STALL_EXCLUDE_TOPICS=/camera/image` to prevent normal
@@ -199,15 +222,32 @@ disables automatic stall captures for every topic.
 
 ## What a capture says about itself
 
-Open one with `cerulion bag info`. Beyond the frames, a capture carries:
+Open one with `cerulion bag info`. It lists the recorded triggers and replay
+verdict from the MCAP, even if you copy the file on its own. If the command
+identifies a capture but cannot read that evidence, it reports it as unknown.
+It reports how many distinct triggers the recorder omitted when that count
+is available, and labels an inexact count as a bound. If you slice or migrate
+the bag, the copied manifest describes the source capture. It cannot tell
+you whether the derived file is eligible for replay. For a late tap, the
+first observed wire timestamp and any report of missing frames apply to
+the file you opened. In a slice, filtering can move that first observation
+later or remove all frames for the topic.
+
+Beyond the frames, a capture carries:
 
 | Attachment | What it holds |
 |---|---|
 | `__cerulion/flashback.json` | What the capture was ABOUT: `causes[]` (each with the `detail` your `--note` became), the window it claimed (`span_ms`) against the window it achieved (`achieved_span_ms`), a `handoff` object saying what this recorder was given, and `anchor.resimmable`, whether `bag play --resim all --verify` can judge this bag: its trace, its checkpoint and every frame its trace reads are in it. |
+| `__cerulion/capture_recorder_health.json` | Per-topic recorder drain health (`frames_recorded`, `frames_lost`, `gap_events`, `headerless`, and absorbance diagnostics) snapshotted when the capture closes. Counts are **cumulative over the standing recorder's lifetime** up to capture close, not scoped only to frames still retained inside the rolling window. A gap does not identify its cause. |
 | `__cerulion/state_coverage.json` | The node-state side: which nodes have an anchor, and which were skipped and why. Absent when the recorder had nothing to say about the state plane. |
 | `graph.yaml`, `env.json` | The graph as executed and the environment it ran in. Bare names, not `__cerulion/`-prefixed: that namespace is reserved for manifests the recorder mints itself. |
 | `__cerulion/recorder.json` | The host that wrote the bag, so a reader can warn about cross-architecture float skew, and the replay contract its trace is judged under (`trace_format`, `coordination`, `node_external`, `node_inputs`). A run that could not write it into its run directory warns, and a capture of it that carries the trace carries no `graph.yaml` either, so `anchor.resimmable` is false. A capture whose `recorder.json` cannot be read as a JSON object, or stamps a `coordination` this build does not know, is not resimmable either, since `bag play --resim` refuses it. |
 | `__cerulion/trace_manifest_rank<N>.json` | Which node ids the rank's trace records refer to. `bag play --resim` needs it to resolve a FIRE to a node. |
+
+The first sequence a tap sees sets its baseline. Frames before attachment
+and frames that age out of the window do not count as gaps. A zero count
+does not prove a complete capture. Check `gap_detection_disabled_reason`
+for topics with multiple publishers or nonmonotonic sequences.
 
 `anchor.resimmable` is the field to read first: a plain `true`/`false`, always
 present. (The three-valued one is `cerulion flashback`'s own verdict LINE, which
@@ -237,12 +277,22 @@ A capture's trace ends at the last step each rank finished recording: a step
 is kept only when the trace also holds that rank's next step boundary, so a
 capture taken while a step was running never holds an output whose read record
 it lacks. A step that shares the final step's gating-clock target is removed
-with it, because their frames carry one stamp. `handoff.trace_end_cut` says how
-many steps this removed. Their frames stay in the bag at their own step's
+with it, because their frames carry one stamp. `handoff.trace_end_cut_steps`
+stores the number of removed steps, including zero. `handoff.trace_end_cut`
+describes the cut in words. Their frames stay in the bag at their own step's
 target, after the covered range (`anchor.resim_covered_through_ns`), and
 `bag play --resim --verify` reports them as trailing rather than comparing
 them. A capture that leaves some rank with no complete step while another rank
 keeps one is not resimmable, and `anchor.resimmable_reason` names the rank.
+
+For a single-worker bag, a positive cut count shows that the recorder saw a
+later boundary. Verification reads the description only for older bags that
+lack the count. If the bag still carries a final boundary with no other trace
+records for that step and no evidence of a successor, `--verify` stops before
+that step. The verdict names the unverified step, and the JSON report records
+it as `covered_range.unverified_final_step`. A pass covers only the preceding
+steps. The bag keeps its original frames and trace. If the trace proves no
+complete step, verification refuses the bag.
 
 A free-run capture with several workers can replay from startup when every
 worker's retained trace starts at step 0 and the bag holds the frames it
@@ -406,6 +456,18 @@ slowly may never reach it.
 The rolling frame window is separate, and sized from the memory this process may
 actually use: that figure divided by 16, floored at 320 MiB and ceilinged at
 8 GiB. `CERULION_FLASHBACK_WINDOW_MAX_MB` overrides it.
+
+On a window-only Flashback run (Flashback enabled, without `--record` or
+`--no-rings`), the runtime also raises the **create-only** iceoryx2 service
+buffer floor so high-rate topics do not clamp to the stock 16-slot ceiling:
+graph-owned single-writer topics scale from `CERULION_FLASHBACK_TAP_BUDGET_MB`
+(default 64 MiB) divided by the topic's slot size, bounded between 16 and 1024
+slots (large-slice topics stay at 16, small high-rate topics scale up to 1024),
+and external or discovered topics use a create-only floor of 64 slots. Neither
+raises the open requirement, so a producer graph still attaches cleanly when a
+consumer graph or CLI tool created the topic first at a shallower buffer, and
+runs with `CERULION_FLASHBACK=off` or `--no-rings` keep the stock 16-slot
+default.
 
 "May actually use" is the tighter of the machine's own total and the cgroup
 ceiling binding the process, so a container sizes its window from its own share

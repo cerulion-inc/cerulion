@@ -121,8 +121,9 @@ const DETAILS_URL: &str = "https://cerulion.com/telemetry";
 
 /// Verbs that record no `cli_command_run`: the consent verb itself (an
 /// opt-out must not be counted), the completion hook a shell runs on every
-/// start, the recorder daemon, and the fleet commands.
-const UNRECORDED_VERBS: &[&str] = &["telemetry", "completions", "bagd", "fleet"];
+/// start, the recorder daemon, the fleet commands, and the hidden `__welcome`
+/// preview, which prints only the welcome card and never the first-run notice.
+const UNRECORDED_VERBS: &[&str] = &["telemetry", "completions", "bagd", "fleet", "__welcome"];
 
 /// Subprocesses a recorded parent spawns; the parent's event covers them.
 const UNRECORDED_SUBVERBS: &[&str] = &["run-worker", "run-gateway"];
@@ -813,6 +814,7 @@ mod tests {
         assert!(!is_recorded("fleet", Some("collector-id")));
         assert!(!is_recorded("fleet", Some("fingerprint")));
         assert!(!is_recorded("fleet", Some("test")));
+        assert!(!is_recorded("__welcome", None));
         assert!(!is_recorded("graph", Some("run-worker")));
         assert!(!is_recorded("graph", Some("run-gateway")));
         assert!(is_recorded("graph", Some("run")));

@@ -70,6 +70,28 @@ pub struct RemoteConfig {
     /// `remote` unless set.
     #[serde(default = "default_remote_state_dir")]
     pub state_dir: String,
+    /// Optional embedded teleop + e-stop profile. When enabled, `lan_access`
+    /// must be `paired` (`open` is refused at validation) and only
+    /// `engage-estop`, `clear-estop`, and `topic-publish` on `allowed_topics`
+    /// are enabled on the embedded OpsHost.
+    #[serde(default)]
+    pub teleop: Option<RemoteTeleopConfig>,
+}
+
+#[derive(Debug, Clone, Deserialize, PartialEq, Eq)]
+#[serde(deny_unknown_fields)]
+/// Opt-in embedded teleop + e-stop configuration under `remote.teleop`.
+pub struct RemoteTeleopConfig {
+    /// Enable the allowlisted embedded teleop + e-stop OpsHost profile.
+    pub enabled: bool,
+    /// Canonical topics permitted for remote `topic-publish` (defaults to
+    /// `["/teleop/cmd_requested"]`).
+    #[serde(default = "default_teleop_allowed_topics")]
+    pub allowed_topics: Vec<String>,
+}
+
+fn default_teleop_allowed_topics() -> Vec<String> {
+    vec!["/teleop/cmd_requested".to_string()]
 }
 
 #[derive(Debug, Clone, Default, PartialEq, Eq)]
@@ -328,14 +350,14 @@ impl EmbeddedConfig {
             }
         }
         if let Some(remote) = &self.remote {
-            remote.validate()?;
+            remote.validate(self.lan_access)?;
         }
         Ok(())
     }
 }
 
 impl RemoteConfig {
-    fn validate(&self) -> Result<(), EmbedError> {
+    fn validate(&self, lan_access: LanAccessConfig) -> Result<(), EmbedError> {
         let state_dir = Path::new(&self.state_dir);
         let inside = !self.state_dir.is_empty()
             && state_dir
@@ -352,6 +374,37 @@ impl RemoteConfig {
             return Err(EmbedError::InvalidArgument(
                 "remote.relay must name at least one relay URL".into(),
             ));
+        }
+        if let Some(teleop) = &self.teleop {
+            if teleop.enabled {
+                if !self.enabled {
+                    return Err(EmbedError::InvalidArgument(
+                        "remote.teleop.enabled requires remote.enabled to be true".into(),
+                    ));
+                }
+                if lan_access == LanAccessConfig::Open {
+                    return Err(EmbedError::InvalidArgument(
+                        "remote.teleop forbids lan_access \"open\"; use authenticated \"paired\" \
+                         transport only"
+                            .into(),
+                    ));
+                }
+                if teleop.allowed_topics.is_empty() {
+                    return Err(EmbedError::InvalidArgument(
+                        "remote.teleop.allowed_topics must name at least one canonical topic"
+                            .into(),
+                    ));
+                }
+                validate_topics(&teleop.allowed_topics, "remote.teleop.allowed_topics")?;
+                let mut unique = BTreeSet::new();
+                for topic in &teleop.allowed_topics {
+                    if !unique.insert(topic.as_str()) {
+                        return Err(EmbedError::InvalidArgument(format!(
+                            "duplicate remote.teleop.allowed_topics entry '{topic}'"
+                        )));
+                    }
+                }
+            }
         }
         Ok(())
     }
@@ -547,6 +600,35 @@ mod tests {
     fn rejects_a_remote_block_without_enabled_or_with_an_unknown_key() {
         assert!(refusal(r#"{"relay":"disabled"}"#).contains("missing field `enabled`"));
         assert!(refusal(r#"{"enabled":true,"keys":"x"}"#).contains("unknown field `keys`"));
+    }
+
+    #[test]
+    fn remote_teleop_requires_paired_lan_access_and_valid_topics() {
+        let ok = EmbeddedConfig::parse(
+            r#"{"lan_access":"paired","remote":{"enabled":true,"teleop":{"enabled":true}}}"#,
+        )
+        .unwrap();
+        let files = tempfile::tempdir().unwrap();
+        ok.validate_paths(files.path()).unwrap();
+        let teleop = ok.remote.unwrap().teleop.unwrap();
+        assert!(teleop.enabled);
+        assert_eq!(teleop.allowed_topics, vec!["/teleop/cmd_requested"]);
+
+        // lan_access: open must be rejected when remote.teleop.enabled is true.
+        let open = EmbeddedConfig::parse(
+            r#"{"lan_access":"open","remote":{"enabled":true,"teleop":{"enabled":true}}}"#,
+        )
+        .unwrap();
+        let err = open.validate_paths(files.path()).unwrap_err();
+        assert_eq!(err.code(), crate::codes::INVALID_ARGUMENT);
+        assert!(err.to_string().contains("open"), "{err}");
+
+        // Empty allowed_topics must be rejected.
+        let empty = EmbeddedConfig::parse(
+            r#"{"lan_access":"paired","remote":{"enabled":true,"teleop":{"enabled":true,"allowed_topics":[]}}}"#,
+        )
+        .unwrap();
+        assert!(empty.validate_paths(files.path()).is_err());
     }
 
     #[test]

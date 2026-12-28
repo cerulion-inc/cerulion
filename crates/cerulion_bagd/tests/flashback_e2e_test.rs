@@ -1580,3 +1580,109 @@ fn an_excluded_topic_is_absent_from_the_capture_while_its_sibling_is_carried() {
     std::fs::remove_dir_all(&dir).ok();
     std::fs::remove_file(&ready).ok();
 }
+
+/// Regression: window-only Flashback captures must populate `frames_recorded`,
+/// `frames_lost`, and `gap_events` accurately in
+/// `__cerulion/capture_recorder_health.json` (both on a clean topic and on a
+/// topic with wire-sequence gaps).
+#[test]
+fn window_only_capture_health_populates_frames_recorded_lost_and_gap_events() {
+    let mgr = make_manager(64);
+    let clean_topic = unique_topic("/fb/health_clean");
+    let gapped_topic = unique_topic("/fb/health_gapped");
+    let dir = temp_dir("health_counts");
+    let mut cfg = BagdConfig::new(
+        unique_out("fb_health_counts"),
+        vec![
+            TapSpec::attach(&clean_topic),
+            TapSpec::attach(&gapped_topic),
+        ],
+    );
+    cfg.flush_interval = Duration::from_millis(20);
+    cfg.schema_wait = Duration::from_millis(200);
+    cfg.status_period = None;
+    cfg.flashback = Some(settings(&dir, true));
+    let ready = unique_ready_file("health_counts");
+    cfg.ready_file = Some(ready.clone());
+
+    let mut pub_clean = publisher(&mgr, &clean_topic, 256);
+    let mut pub_gapped = publisher(&mgr, &gapped_topic, 256);
+
+    let shutdown = Arc::new(AtomicBool::new(false));
+    let rec_mgr = Arc::clone(&mgr);
+    let rec_cfg = cfg.clone();
+    let rec_shutdown = Arc::clone(&shutdown);
+    let handle = std::thread::spawn(move || run_bagd(rec_mgr, rec_cfg, rec_shutdown));
+    await_bagd_ready(&ready, "window-only health counters arm");
+
+    // Clean topic: 6 contiguous frames (seq 0..6) -> recorded=6, lost=0, gaps=0.
+    for seq in 0..6u32 {
+        pub_clean
+            .publish_raw(&build_frame(0xABCD, seq, 1_000 + u64::from(seq), b"ok"))
+            .expect("publish clean");
+    }
+    // Gapped topic: seqs [0, 1, 5, 6, 10] -> recorded=5, lost=(5-2)+(10-7)=6,
+    // gap_events=2.
+    for seq in [0u32, 1, 5, 6, 10] {
+        pub_gapped
+            .publish_raw(&build_frame(0xABCD, seq, 1_000 + u64::from(seq), b"gap"))
+            .expect("publish gapped");
+    }
+
+    // Trigger a manual capture immediately: `await_bagd_ready` already proved
+    // both taps are attached, and bagd drains taps before servicing triggers
+    // and throughout the capture's post-window before reporting `Finished`.
+    let requester = FlashbackRequester::open_on_manager(&mgr).expect("requester");
+    let request_id = requester
+        .request(&CaptureRequest::manual("health counters"))
+        .expect("request");
+    let mut finished = false;
+    assert!(
+        await_condition(CAPTURE_DEADLINE, || {
+            for frame in requester.drain_outcomes(request_id) {
+                if matches!(frame.outcome, FlashbackOutcome::Finished { .. }) {
+                    finished = true;
+                }
+            }
+            finished
+        }),
+        "the recorder must report the capture FINISHED"
+    );
+
+    shutdown.store(true, Ordering::Relaxed);
+    let summary =
+        join_bagd(handle, &shutdown, "window-only health counters arm").expect("recorder");
+
+    let bags = captures(&dir);
+    assert_eq!(bags.len(), 1, "exactly one capture, got {bags:?}");
+    let reader = cerulion_bag::BagReader::open(&bags[0]).expect("open capture");
+    let health_bytes = reader
+        .attachment(cerulion_bagd::CAPTURE_RECORDER_HEALTH_ATTACHMENT)
+        .expect("attachment lookup")
+        .expect("capture_recorder_health.json must be present")
+        .data;
+    let health: cerulion_bagd::RecordHealth =
+        serde_json::from_slice(&health_bytes).expect("decode capture_recorder_health.json");
+
+    let clean_row = health
+        .topics
+        .get(&clean_topic)
+        .expect("clean topic health row");
+    assert_eq!(clean_row.frames_recorded, 6);
+    assert_eq!(clean_row.frames_lost, 0);
+    assert_eq!(clean_row.gap_events, 0);
+
+    let gapped_row = health
+        .topics
+        .get(&gapped_topic)
+        .expect("gapped topic health row");
+    assert_eq!(gapped_row.frames_recorded, 5);
+    assert_eq!(gapped_row.frames_lost, 6);
+    assert_eq!(gapped_row.gap_events, 2);
+
+    // Finalize summary also reflects the window-only loss count.
+    assert_eq!(summary.frames_lost, 6);
+
+    std::fs::remove_dir_all(&dir).ok();
+    std::fs::remove_file(&ready).ok();
+}

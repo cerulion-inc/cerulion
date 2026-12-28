@@ -87,9 +87,15 @@ the same entry instead of running the daemon.
   participant that returns an error, panics or is cancelled never stops a later
   one; `serve_planes` returns `RemotedError::Shutdown` naming each. `serve_core`
   then ends the rcpd e-stop delivery in flight (at most 5 s) and stops the
-  epoch poller, failed stage or not, and logs that it did; the entry closes the
-  endpoint (about 3 s with default parameters, longer on a high round-trip
-  path), and the runtime teardown waits for the work left on the blocking pool,
+  epoch poller, failed stage or not, and logs that it did; the entry stops its
+  outbound control, which cancels the outbound demands still in flight, and
+  closes the endpoint, driving the close on its own task for at most 3 s
+  (its first poll sends the close to every peer; a peer that died without
+  closing never acknowledges it, and the entry then logs a warning, hands the
+  same close to a task of its own and returns; a runtime that ends that task
+  first, as the daemon's does at exit, logs a second warning that the close
+  did not finish), and the runtime
+  teardown waits for the work left on the blocking pool,
   such as a running ops verb. The exit status is 0, also when the stop started
   because the accept loop stopped on its own, or 3 with one error line per
   participant (`participant`, `kind`) that failed, panicked or was cancelled;
@@ -103,8 +109,9 @@ the same entry instead of running the daemon.
   already counts as that second one. The default was chosen as a sum of
   nominal shares: 18 s reserved for the participants the host registers, 5 s for
   the wait for the task of an rcpd delivery that the stop has already ended,
-  which gives the delivery no more time, about 3 s for the endpoint close and
-  4 s of scheduling. The shares bound no real work: a
+  which gives the delivery no more time, at most 3 s for the endpoint close and
+  4 s of scheduling. The rcpd delivery wait and the endpoint close are held to
+  their shares. The other shares bound no real work: a
   participant may keep awaiting work past its share, and that work stays
   pending until the process exits; a participant that needs more than its share
   needs the deadline raised with it. The deadline is a separate failure policy:
@@ -116,7 +123,8 @@ the same entry instead of running the daemon.
   and logs nothing. Under `cerulion-netd`'s robot supervisor, a netd stop sends
   SIGTERM and waits `CERULION_REMOTED_HARD_EXIT_MS` plus 500 ms before SIGKILL,
   so the graceful stop runs within its own deadline. Pinned by `daemon_stop_signal_test.rs`,
-  `shutdown_stage_test.rs` and the stage tests in `shutdown.rs`.
+  `shutdown_stage_test.rs`, the stage tests in `shutdown.rs`, and, for the outbound
+  cancel and the bounded endpoint close, `remote_plane_library_test.rs`.
 
 - **Logging** (`log_writer.rs`, `main.rs`). The binary's fmt subscriber writes
   through a `LogWriter`: fmt formats each event on the thread that logs it,
@@ -538,7 +546,8 @@ binds each session to its pairing key over an authenticated transport and
 authorizes each peer and each demanded topic, with revocation. Its wire protocol
 carries the observe direction only (robot to desk topic data). The teleop
 command direction is classified (`teleop` needs `CAP_TELEOP`) but has no
-handler, so no verb takes the control lease or runs under the deadman. The
+handler. The ops protocol's `acquire-lease`, `renew-lease`, `release-lease`
+and `lease-status` verbs take and report the control lease. The
 ops protocol still runs the verbs the robot registers (for example `restart` and
 `engage-estop`), the act verbs among them (§5.1): with `CAP_TELEOP` and
 role ≥ OPERATOR a desk publishes a message on a robot topic (`topic-publish`) or
@@ -612,9 +621,14 @@ preempting an active operator lease additionally requires role `OWNER`.
   TLS-authenticated device key, not the QUIC connection id; e-stop is robot
   state persisting across reconnects until cleared, and a different paired key
   cannot take the floor from the first engager (`crates/cerud/tests/lease_test.rs`
-  pure; `estop_starvation_test.rs` e2e). The deadman window is
-  `LEASE_DEADMAN_WINDOW_MS_ROBOT_CONFIRM` (500 ms); it requires validation
-  against the deployed robot's own stopping behavior before it can be relied on.
+  pure; `estop_starvation_test.rs` e2e). `acquire-lease` sets the lease TTL
+  with `ttl_ms` (30 s by default, 100 ms to 5 minutes). The deadman window
+  `LEASE_DEADMAN_WINDOW_MS_ROBOT_CONFIRM` (500 ms) is the lease state's default
+  window, used as the TTL only when a lease is granted with none. A lease that
+  is not renewed within its TTL lapses. The lapse is noticed only when a later
+  request calls `poll_deadman`, whose result every non-test caller discards, and
+  it frees the lease without sending any stop to the robot. Only an explicit
+  e-stop makes `cerulion-rcpd` publish an `estop` frame.
   See `docs/remote_plane.md`; the doc's figure is pinned against the constant by
   `crates/cerud/tests/constants_test.rs`.
 - **Receipts**: every ops request is authorized, dispatched and receipted into
@@ -655,11 +669,37 @@ stopped before its request goes out sends none, and a publish sends each
 frame, and a call its request, only while it holds the lease's lock and reads
 the latch clear. The rcp plane shares this latch: an rcp `estop` engages it,
 and while it is engaged rcp tool calls other than `estop` are refused (the rcp
-plane below). A
-publish is
-refused when its subscriber wait plus its frames at the rate exceed 90 s, and
-is stopped if it is still running 100 s after it started (a frame that takes
-longer to send than its period delays the rest). A topic under
+plane below). A remote `topic-publish` request is refused before publishing
+when its first-to-last frame span `(times - 1) / rate_hz` exceeds 500 ms (exact
+500 ms is allowed; default `rate_hz` is 1.0, so `times: 2` without `rate_hz`
+is refused; `times: 1` has span 0). A running remote publish is stopped if
+it runs more than 500 ms plus a 50 ms margin past its first send, or when the
+client's QUIC connection closes or the session deadline fires (the session's
+`ExecutionContext` carries a per-session `cancel` flag, re-checked along with
+the slow-run cutoff under the lease lock; closing only the client's write half
+of the bidi stream does not cancel a healthy call, and `OpsServing` awaits the
+`QuicOpsStream` writer task to drain and observe peer acknowledgement before
+dropping the connection). A disconnect before or at the send gate sends zero
+frames, and a frame already in flight when the disconnect lands may complete. A
+client that stops waiting (Ctrl+C) or a lost link does not stop frames the
+robot has already accepted at once: up to 500 ms of them can still go out,
+and a send already in progress cannot be interrupted. If
+the first frame of a non-single-shot publish would go out more than 100 ms
+after the robot read the request (whether the subscriber wait matched or
+timed out), the robot runs one transport reachability probe on a separate
+one-way QUIC stream with a 1 s total budget (outside the e-stop lease lock,
+watching e-stop, shutdown, and connection close) and publishes nothing if it
+is not acknowledged. Worst case is about 1.5 s of publishing after the
+client's last sign of life (up to 1 s for the probe acknowledgement plus up
+to a 500 ms first-to-last span). The probe only proves the client's network process
+is alive (killing only the parent `cerulion` CLI process can leave its
+`cerulion-connectd act` child alive and still acknowledging probes); Ctrl+C during the subscriber wait publishes nothing only when the signal reaches the whole process group, and a SIGINT sent to only the parent `cerulion` process leaves `cerulion-connectd act` running and it still publishes, the same as in 2.2.0; a request
+delayed in transit that finds a subscriber immediately skips the probe; if the
+client never receives the reply, the outcome is unknown; and the actuator
+node still needs its own command timeout. Embedded single-shot publishing
+(`with_single_shot_only`) keeps its own freshness window and never runs the
+probe or connection-close cancel. The outer 90 s wait-plus-frames cap and
+100 s total-run stop remain in place. A topic under
 `/__cerulion` is refused. `service-call` also returns `response_text`.
 
 Each verb answers in one order: `topic-publish` and `service-call` read the
@@ -816,7 +856,36 @@ the stop command and before the start command, so after an engage during
 `unavailable: ` followed by `ops::RESTART_STOPPED_NOT_STARTED`. The pure
 decision is `estop_policy::restart_check`. Each check takes the lease's lock
 at most once, for one read, and never holds it across a command, so an engage
-after the second check does not stop the graph that `systemd-run` starts. A
+after the second check does not stop the graph that `systemd-run` starts. Once
+daemon shutdown is requested, `EstopRestartGate` also refuses both `Stop` and
+`Start` (including a `recheck_before_spawn` immediately before each command
+runs), and the daemon refuses `clear-estop`, `acquire-lease`, `renew-lease`,
+`release-lease`, mutating `cloud-access`, `topic-publish`, and `service-call`
+while `engage-estop` still works; `OpsHost::EmbeddedTeleop` refuses
+`clear-estop`, `topic-publish`, and mutating `cloud-access` when its shutdown
+flag is set. For `clear-estop` and `restart`, host shutdown, restart subprocess-spawn
+admission, and clear admission share one `AtomicU64` word (`ShutdownFlag`: bit
+63 = shutdown bit set via wait-free `fetch_or`, bits 48..62 = active `restart`
+`Command::spawn()` counter incremented via CAS in `try_begin_restart_spawn` and
+dropped before `child.wait()` through `run_command_gated` so shutdown settles
+in-progress spawns without ever waiting on a running child, and bits 0..47 =
+clear admission generation counter incremented via CAS while bit 63 is clear). The atomic admission step (`try_admit_clear`)
+immediately before unlinking `estop.latch.clearing` (or under `self.lease`
+immediately before clearing memory when no durable marker is removed) is the
+single commit point: losing the atomic step refuses and renames the marker back
+(leaving the fail-closed marker on disk if rename fails), whereas winning the
+atomic step orders the clear ahead of shutdown so unlink/sync proceeds without
+rollback (unlink/sync errors and concurrent `engage-estop` overtakes keep their
+normal handling). Downstream-only retries when neither memory nor a durable
+latch/marker was cleared still check shutdown under the notifier's delivery lock
+and inside `ops_estop_post_with_shutdown` after connecting and immediately
+before writing `tools/call` `estop_clear`; every `clear_sync` also re-checks
+for a concurrent `engage-estop` overtake at that same post-connect point so an
+overtaken committed clear never writes `estop_clear` to rcpd. Embedded hosts migrating
+`EmbeddedTeleopProfile::with_shutdown_flag` / `shutdown_flag` from
+`Arc<AtomicBool>` construct `Arc::new(ShutdownFlag::new())` (fresh per serving
+lifecycle, since shutdown is latched one-way), replace `store(true, ...)` with
+`flag.request()`, and replace `load(...)` with `flag.is_requested()`. A
 library host still refuses `restart` by name. The session reader engages the
 latch through `EstopLease::engage` for an
 authorized `RcpClass::Estop` message right after `rcp_authorize`, before the
@@ -878,11 +947,39 @@ per delivery (the first failure and each decade of failures at warn with
 with `suppressed`), then sleeps `retry_in` (`OPS_ESTOP_RETRY_FIRST`, 100 ms,
 doubled after each failure up to `OPS_ESTOP_RETRY_CAP`, 2 s).
 Both the attempt and the sleep race the stop flag, a `watch` that
-`RcpdEstop::shut_down` sets once `serve_planes` returns; `shut_down` then
-waits for the task within `CONNECT_TIMEOUT`; a delivery whose `send` has
-not yet stored its handle is not awaited, and it reads the stop and ends
-as on any stop. A `Running` guard in the delivery clears `running` on any
-other end (a stop by Ctrl-C or SIGTERM, which `serve_core`'s teardown sends
+`RcpdEstop::shut_down` sets during teardown. In `BoundPlane::serve`, teardown
+closes the QUIC endpoint (`ENDPOINT_CLOSE_ALLOWANCE`, at most 3 s) BEFORE
+calling `CoreTeardown::finish` -> `RcpdEstop::shut_down`, so no new
+`engage-estop` can be accepted on any open connection after the drain begins,
+while any `engage-estop` accepted during the shutdown stage or before
+`endpoint.close()` is covered by the drain. `RcpdEstop::shut_down` first drains
+any in-flight committed `clear_sync` (counted in flight from before local commit
+through `notifier.sync()`, `clear_sync`, and `RestoreOnOvertake`), any accepted
+`engage-estop` request (tracked from `read_frame` through authorization and
+downstream dispatch via `cerud::server::RequestAdmissionTracker`, dropping
+immediately after decode for unrelated verbs so slow verbs never stall shutdown;
+`OpsHost::EmbeddedTeleop` drains the same tracker in `CoreTeardown::finish`),
+and owed `estop` delivery within
+`OPS_ESTOP_SHUTDOWN_DRAIN` (3 s; zero delay when nothing is in flight or owed).
+During drain, any in-flight `clear_sync`'s remaining wait is capped to
+`OPS_ESTOP_SHUTDOWN_CLEAR_CUTOFF` (1 s) so its `RestoreOnOvertake` runs promptly
+with at least 2 s remaining in the drain window for an owed `estop` delivery to
+reach rcpd before exit (without rolling back the committed clear), while keeping
+`upstream` outside the timed future so any issued MCP session ID is cleaned up
+with `DELETE` within the remaining 5 s rcpd teardown budget. Transient delivery
+failures (including error answers from rcpd) keep retrying while drain time
+remains; only a clearly absent rcpd (failed token check or refused TCP
+connection) stops retrying early during drain so an absent rcpd does not hold
+teardown open. It then sets
+`stop = true` and awaits any still-running delivery task within the remaining
+share of `CONNECT_TIMEOUT` (5 s total, leaving at least `OPS_ESTOP_DELETE`,
+2 s, for session `DELETE`), keeping total teardown inside `DEFAULT_HARD_EXIT`
+(30 s).
+If rcpd stays unreachable past the 3 s drain bound or the daemon exits hard
+(SIGKILL, crash, or hard-exit `_exit(4)`), `estop.latch` remains engaged on
+disk and the next daemon startup reconciles rcpd via `send_startup`. A `Running`
+guard in the delivery clears `running` on any
+other end (a stop by Ctrl-C or SIGTERM, which `CoreTeardown::finish` sends
 through `RcpdEstop::shut_down`; a panic; a runtime dropped with the task; or a
 `spawn` on a runtime that has shut down, which drops the delivery on `send`'s
 thread) through `Owing::clear_mark`, which under `period` swaps the guard's id
@@ -1323,7 +1420,7 @@ platforms: most in the crate-tests job; `cerulion_connectd` and
 | `crates/cerulion_remoted/tests/daemon_stop_signal_test.rs` | The real binary: SIGTERM and Ctrl-C stop it gracefully with exit 0 and the teardown line; a test-seam stage participant that never finishes is ended by `CERULION_REMOTED_HARD_EXIT_MS` with status 4, also when the endpoint's own close (a test seam) started the stop with no signal; a second signal during the stop exits 4 long before the deadline; after the endpoint's own close, the first stop signal exits 4 as a second one does; a participant that fails exits 3 after the teardown ran; the stage runs before the rcpd e-stop sender is stopped; with stderr full the deadline still exits 4, a graceful stop exits 0, and a graceful stop waits for its queued lines until the pipe drains |
 | `crates/cerulion_remoted/tests/estop_full_stderr_test.rs` | The real binary with its stderr pipe full and a log queue of one line (test seam): an rcp `estop` and an ops `engage-estop` each reach a stand-in rcpd within 5 s, with the desk's caller; `status` counts two or more dropped lines while the pipe is full; once it drains, the warn drop line and the info caught-up line are written, and every line `status` then counts is named by them or by a later drop or caught-up line |
 | `crates/cerulion_remoted/tests/shutdown_stage_test.rs` | `serve_planes` drops its shutdown future before the stage, on a stop request (endpoint open during the stage) and when the endpoint closes on its own (endpoint closed), and before the line that says the loop stopped; `run` under the kill switch drops it before its warn line; the drop before the endpoint-closed stop line and before the kill-switch warn is pinned against a log writer that blocks |
-| `crates/cerulion_remoted/tests/remote_plane_library_test.rs` | The library entry: temp state root, in-memory keys, catalog through the injected control socket or an in-process schema source, a fresh state root refused before any write, daemon-only verbs refused, key provider error arms |
+| `crates/cerulion_remoted/tests/remote_plane_library_test.rs` | The library entry: temp state root, in-memory keys, catalog through the injected control socket or an in-process schema source, a fresh state root refused before any write, daemon-only verbs refused, key provider error arms; the daemon stops within 6 s while an outbound demand waits on a peer that died without closing, an e-stop answered before that stop stays receipted and latched, an e-stop reply still in flight when that stop cancels the demand reaches the desk on the connection that stayed open through it, and a daemon that drops its runtime as soon as the serve returns still ends a served connection with its CONNECTION_CLOSE, also when peers that stop answering hold its close past the 3 s allowance |
 | `crates/cerulion_connectd/tests/act_network_switch_test.rs` | The real `cerulion-connectd act` under `CERULION_NETWORK=off` or `--network off` exits 1 with the refusal and sends no datagram to the robot's address; with no switch the same call dials it |
 | `crates/cerulion_connectd/tests/rcp_network_switch_test.rs` | The real `cerulion-connectd rcp` under `CERULION_NETWORK=off` or `--network off` exits 1 with the refusal and sends no datagram to the robot's address; with no switch the same command dials it |
 | `crates/cerulion_connectd/tests/protocol_parity_test.rs` | Desk protocol mirror == robot serve types, byte-for-byte |

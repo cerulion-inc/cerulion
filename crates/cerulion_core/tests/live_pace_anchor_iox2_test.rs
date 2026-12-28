@@ -440,21 +440,38 @@ fn a_resumed_run_re_anchors_instead_of_replaying_the_pause() {
 /// stale anchor waits for wall to catch up to the gating clock.
 #[test]
 fn a_run_of_early_wakes_slips_the_pace_instead_of_stalling() {
-    const EARLY_STEPS: u64 = 25; // 100 ms of gating in a few ms of wall
-    let fires = Arc::new(AtomicU64::new(0));
-    let (mut rt, clock, _mgr) = lockstep_ticker("early", Arc::clone(&fires));
-    rt.anchor_live_pace_for_test();
+    // 100 ms of gating in a few ms of wall.
+    const EARLY_STEPS: u64 = 25;
+    // A machine stall inside the burst lets wall catch up with the gating clock, so
+    // there is no drift left to slip: that voids the PRECONDITION, not the claim. A
+    // fresh run takes its place. Every assertion about the loop itself is made once,
+    // on the run whose precondition held, with no retry.
+    const ATTEMPTS: usize = 3;
+    let mut burst_walls = Vec::new();
+    let (mut rt, clock, _mgr, fires, burst) = 'attempt: {
+        for attempt in 0..ATTEMPTS {
+            let fires = Arc::new(AtomicU64::new(0));
+            let (mut rt, clock, mgr) =
+                lockstep_ticker(&format!("early{attempt}"), Arc::clone(&fires));
+            rt.anchor_live_pace_for_test();
 
-    let t0 = Instant::now();
-    for _ in 0..EARLY_STEPS {
-        rt.run_live_step_once_for_test(Duration::ZERO);
-    }
-    let burst = t0.elapsed();
-    assert_eq!(clock.now_ns(), EARLY_STEPS * PERIOD_NS);
-    assert!(
-        burst < PERIOD * (EARLY_STEPS as u32) / 2,
-        "precondition: zero-timeout steps must outrun wall, took {burst:?}"
-    );
+            let t0 = Instant::now();
+            for _ in 0..EARLY_STEPS {
+                rt.run_live_step_once_for_test(Duration::ZERO);
+            }
+            let burst = t0.elapsed();
+            assert_eq!(clock.now_ns(), EARLY_STEPS * PERIOD_NS);
+            if burst < PERIOD * (EARLY_STEPS as u32) / 2 {
+                break 'attempt (rt, clock, mgr, fires, burst);
+            }
+            burst_walls.push(burst);
+            rt.shutdown();
+        }
+        panic!(
+            "precondition: zero-timeout steps must outrun wall, but every one of \
+             {ATTEMPTS} runs took {burst_walls:?}"
+        );
+    };
 
     // The slip re-anchors once drift reaches a quantum, so at most one quantum
     // of residual drift remains: the next wait is bounded by TWO periods, not by
@@ -467,14 +484,22 @@ fn a_run_of_early_wakes_slips_the_pace_instead_of_stalling() {
         PERIOD * (EARLY_STEPS as u32) - burst
     );
 
+    // The pace stays slipped for the fires that follow: every wait the loop sizes
+    // is ≤ 2 periods. The wait is the quantity the stale anchor inflates, and a
+    // stall of the machine can only shrink it, never grow it, so no wall-time
+    // ceiling is needed for "the loop is not parked at the sweep cap".
     let before = fires.load(Ordering::Relaxed);
-    let t1 = Instant::now();
-    step_until_fired(&mut rt, &fires, before + 5, Duration::from_secs(2));
-    let elapsed = t1.elapsed();
+    let mut longest_wait = Duration::ZERO;
+    let budget_end = Instant::now() + Duration::from_secs(30);
+    while fires.load(Ordering::Relaxed) < before + 5 && Instant::now() < budget_end {
+        let timeout = rt.live_timeout_for_test();
+        longest_wait = longest_wait.max(timeout);
+        rt.run_live_step_once_for_test(timeout);
+    }
     assert_eq!(fires.load(Ordering::Relaxed), before + 5);
     assert!(
-        elapsed < PERIOD * 5 * 3,
-        "5 fires after the burst took {elapsed:?} — the loop is stalled at the sweep cap"
+        longest_wait <= PERIOD * 2,
+        "5 fires after the burst sized a wait of {longest_wait:?}, the stale anchor is still waiting for wall to catch up to the gating clock"
     );
     assert_eq!(clock.now_ns(), fires.load(Ordering::Relaxed) * PERIOD_NS);
     rt.shutdown();

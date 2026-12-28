@@ -92,6 +92,11 @@ pub enum RemotedError {
     #[error("an e-stop engaged while clear-estop was running; e-stop remains engaged")]
     EstopClearOvertaken,
 
+    /// Host shutdown was requested while `clear-estop` was running; the e-stop
+    /// remains engaged in memory and on disk.
+    #[error("the host is shutting down; refusing clear-estop")]
+    EstopClearShuttingDown,
+
     /// An internal mutex protecting the e-stop latch is poisoned; the e-stop
     /// remains engaged.
     #[error("e-stop latch lock is poisoned; e-stop remains engaged")]

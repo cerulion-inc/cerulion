@@ -7,7 +7,7 @@ use std::ptr::{null, null_mut};
 use std::{env, fs};
 
 use cerulion_core::state::StateShape;
-use cerulion_core::testing::IsolatedRoot;
+use cerulion_core::testing::{cdylib_file_name, IsolatedRoot};
 use cerulion_core::wire::MaxSliceLen;
 use rmw_cerulion::{
     ffi,
@@ -726,15 +726,30 @@ fn shape_timer_and_unsettled_drain_refuse_before_any_suffix_publish() {
     assert_eq!(v["verdict"], "identical");
 }
 
+/// The library cargo built for this test run. Before cargo 1.100 it sits beside
+/// the test binary in `deps/`. Cargo 1.100 gives each build unit its own
+/// `build/rmw_cerulion/<hash>/out/`, one per feature set, so take the last one
+/// written, which is also what the single file in `deps/` holds.
 fn cdylib() -> PathBuf {
-    env::current_exe()
+    let file = cdylib_file_name("rmw_cerulion");
+    let exe = env::current_exe().unwrap();
+    let out = exe.parent().unwrap();
+    let beside = out.join(&file);
+    if beside.exists() {
+        return beside;
+    }
+    let units = out.ancestors().nth(2).unwrap();
+    fs::read_dir(units)
         .unwrap()
-        .parent()
-        .unwrap()
-        .join(if cfg!(target_os = "macos") {
-            "librmw_cerulion.dylib"
-        } else {
-            "librmw_cerulion.so"
+        .map(|unit| unit.unwrap().path().join("out").join(&file))
+        .filter(|path| path.exists())
+        .max_by_key(|path| fs::metadata(path).unwrap().modified().unwrap())
+        .unwrap_or_else(|| {
+            panic!(
+                "no {file} beside {} or under {}",
+                exe.display(),
+                units.display()
+            )
         })
 }
 fn checked(cmd: &mut Command) -> String {

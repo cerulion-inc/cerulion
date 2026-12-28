@@ -108,6 +108,29 @@ forge is not a candidate and is not checked; a reference there is a reviewer's j
 | a qualified shorthand | `<owner>/<repo>#<n>` | that owner and repository |
 | a bare shorthand | `<repo>#<n>` | `<repo>` under this repository's own owner |
 | a tracker link | `https://<tracker host>/...`, shipped or private-tier | nothing: a tracker is closed to a stranger already |
+| an attached file | `github.com/user-attachments/assets/<uuid>` | the attachment itself, not a repository |
+
+An attached file is the one forge link that names no repository. Read as one, its path is
+owner `user-attachments` and repository `assets`, which the API answers 404 for, so every
+body carrying an attached video or image read `ref-unopenable`. Only the exact `https` URL of
+the spelling in the table is asked about as an attachment: `https` on `github.com`, lower case path, a well
+formed UUID, and nothing after it but a query, a fragment or punctuation. Any other
+spelling under that path (`http`, `www.`, another case, a malformed UUID, `/files/`, an
+extra segment) stays the repository reference it was. The question is an anonymous `GET`
+of the attachment URL, which carries no credential even when `GITHUB_TOKEN` is set, follows
+no redirect and reads no body. The forge's first response already separates the verdicts:
+an attachment a stranger can open answers `302` with an absolute `https` `Location` on
+GitHub's attachment storage host, `github-production-user-asset-6210df.s3.amazonaws.com`,
+compared lower case, and one that is missing or closed to a stranger answers `404`. So only that
+`302` is clean, and `404` and `410` are `ref-unopenable`. The `Location` is parsed, and a
+`302` whose `Location` is missing, relative, `http`, on any other host or a lookalike of
+the storage host, or carries userinfo or a port other than 443, and a `Location` that does
+not parse, is unchecked and follows the no-answer rules below, as does any other redirect
+or status. A `URI` header is not read. Attachments are cached apart from repository
+references, so a served attachment never clears a repository reference that shares its
+UUID. Throttles, server
+errors, transport errors and timeouts follow the no-answer rules below, with the same retries, budget, deadline, cache and
+`--offline` behaviour as a repository reference.
 
 `200` means public and is clean. `404` and `410` mean private, renamed away, taken down or
 never there, and a stranger is given nothing in every one of those cases, so all of them

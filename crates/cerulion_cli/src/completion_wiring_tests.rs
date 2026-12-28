@@ -748,6 +748,10 @@ fn every_arg_that_completes_nothing_is_a_declared_free_form_value() {
         // swallows the old argv so `main` can print its refusal, and
         // completing anything would suggest the verb works.
         "cerulion pair::args",
+        // ---- The hidden `cerulion __welcome` preview. Its options are
+        // captured verbatim for the preview's own parser, and the command is
+        // `hide = true`, so the shells never offer it.
+        "cerulion __welcome::options",
         // ---- Topics whose set is NOT locally knowable. `connect --topic`
         // names a topic on a robot this desk has not mirrored yet — that is
         // the entire point of the verb — so the local SHM scan would offer

@@ -28,7 +28,9 @@ const WARN_MARKER: &str = "catalog reply from this robot could not be used";
 /// The window ONE catalog GET waits — GENEROUS on purpose: the warm-up below
 /// confirms the link is up, so the garbage reply arrives well within this; a
 /// single GET yields a single reply → a single warn (cardinality is per-call).
-const CATALOG_WINDOW: Duration = Duration::from_secs(1);
+/// The GET ends when its reply stream closes, not when the window does, so the
+/// window only bounds a lost reply and a stalled machine cannot use it up.
+const CATALOG_WINDOW: Duration = Duration::from_secs(30);
 const GATHER_WINDOW: Duration = Duration::from_millis(300);
 
 /// Declare a RAW zenoh queryable on `cerulion_q/{robot}/catalog` that replies

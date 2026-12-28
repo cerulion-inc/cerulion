@@ -2907,6 +2907,7 @@ pub fn stage_base_child_env(
             env.push(("LD_PRELOAD".to_string(), composed));
         }
     }
+    crate::ros2_loan_check::warn_if_loaned_messages_unsafe(&env);
     Ok(env)
 }
 

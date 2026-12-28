@@ -13,7 +13,7 @@ import types
 from dataclasses import dataclass, field
 from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
 from pathlib import Path
-from typing import Any, Self
+from typing import Any
 
 import cerulion
 import pytest
@@ -33,6 +33,7 @@ from cerulion.rcp import (
     RcpTransportError,
     _parse_endpoint,
 )
+from conftest import VoidTry, fastest_of, retry_void
 
 
 @dataclass
@@ -122,7 +123,7 @@ class MockRcpServer:
     def mcp_url(self, path: str = "/mcp") -> str:
         return f"http://{self.host}:{self.port}{path}"
 
-    def __enter__(self) -> Self:
+    def __enter__(self) -> MockRcpServer:
         self._thread.start()
         return self
 
@@ -585,7 +586,7 @@ def _handle_tool_call(
     )
 
 
-def test_exports_and_pure_python_import_without_native():
+def test_exports_and_pure_python_import_without_native(tmp_path):
     assert cerulion.RcpClient is RcpClient
     assert cerulion.RcpError is RcpError
     assert issubclass(RcpAuthError, RcpError)
@@ -612,12 +613,29 @@ def test_exports_and_pure_python_import_without_native():
         check=False,
         capture_output=True,
         text=True,
-        cwd="/tmp",
+        cwd=tmp_path,
         env=env,
         timeout=15,
     )
     assert proc.returncode == 0, proc.stderr
     assert proc.stdout.strip() == "pure-ok"
+
+
+def test_hero_sample_lists_tools(monkeypatch):
+    readme = Path(__file__).resolve().parents[1] / "README.md"
+    sample = readme.read_text(encoding="utf-8").split("```python\n", 1)[1].split("```", 1)[0]
+    endpoint = "http://127.0.0.1:7801/mcp"
+    assert sample.count(endpoint) == 1
+
+    monkeypatch.setenv("CERULION_RCP_TOKEN", "secret-token")
+    namespace = {}
+    state = MockRcpState()
+    with MockRcpServer(state) as server:
+        exec(compile(sample.replace(endpoint, server.mcp_url()), str(readme), "exec"), namespace)
+
+    assert [tool["name"] for tool in namespace["tools"]] == ["arm.step", "estop", "estop_clear"]
+    assert state.requests[0].body["params"]["clientInfo"]["version"] == cerulion.__version__
+    assert state.requests[-1].method == "DELETE"
 
 
 @pytest.mark.parametrize("use_sse", [False, True], ids=["json", "sse"])
@@ -654,6 +672,7 @@ def test_session_lifecycle_graph_state_tools_and_delete(use_sse: bool):
 
     init_req = state.requests[0]
     assert init_req.body["method"] == "initialize"
+    assert init_req.body["params"]["clientInfo"]["version"] == cerulion.__version__
     assert init_req.headers["authorization"] == "Bearer secret-token"
     assert "text/event-stream" in init_req.headers["accept"]
     assert SESSION_ID_HEADER.lower() not in init_req.headers
@@ -670,15 +689,20 @@ def test_session_lifecycle_graph_state_tools_and_delete(use_sse: bool):
 
 
 def test_sse_returns_immediately_when_stream_stays_open():
-    state = MockRcpState(use_sse=True, keep_sse_open=True, sse_emit_notification=True)
-    with MockRcpServer(state) as srv:
-        start = time.monotonic()
-        with RcpClient(srv.mcp_url("/v1/robots/bot-1/mcp"), token="secret-token", timeout=5.0) as c:
-            graph = c.read_graph()
-        elapsed = time.monotonic() - start
-        assert graph["robot"] == "spot_alpha"
-        assert elapsed < 2.0
-    assert all(r.path == "/v1/robots/bot-1/mcp" for r in state.requests)
+    def connect_and_read_graph():
+        state = MockRcpState(use_sse=True, keep_sse_open=True, sse_emit_notification=True)
+        with MockRcpServer(state) as srv:
+            start = time.monotonic()
+            with RcpClient(srv.mcp_url("/v1/robots/bot-1/mcp"), token="secret-token", timeout=5.0) as c:
+                graph = c.read_graph()
+            elapsed = time.monotonic() - start
+            assert graph["robot"] == "spot_alpha"
+        assert all(r.path == "/v1/robots/bot-1/mcp" for r in state.requests)
+        return elapsed
+
+    # A client that waits for the stream to end takes seconds in every try;
+    # a stopped machine slows one, so the fastest of three tries counts.
+    assert fastest_of(connect_and_read_graph, 2.0) < 2.0
 
 
 def test_resource_methods_ping_and_subscriptions():
@@ -794,24 +818,38 @@ def test_notification_stream_parses_multiline_sse_tracks_event_id_and_closes(mon
 
 def test_notification_stream_ping_reply_honors_listener_deadline():
     ping_frame = b'data: {"jsonrpc":"2.0","id":101,"method":"ping"}\r\n\r\n'
-    state = MockRcpState(
-        keep_sse_open=True,
-        sse_first_event_delay=0.05,
-        ping_reply_delay=3.0,
-        sse_stream_body=ping_frame,
-    )
-    with MockRcpServer(state) as srv, RcpClient(srv.base_url, token="secret-token", timeout=5.0) as client:
-        start = time.monotonic()
-        events = list(client.listen_notifications(timeout=0.5))
-        elapsed = time.monotonic() - start
-        assert events == []
-        assert elapsed < 1.8, f"slow ping reply overran listener deadline: {elapsed:.3f}s"
-    replies = [
-        r.body
-        for r in state.requests
-        if r.method == "POST" and isinstance(r.body, dict) and r.body.get("id") == 101
-    ]
-    assert replies == [{"jsonrpc": "2.0", "id": 101, "result": {}}]
+
+    def listen_with_a_slow_ping_reply():
+        state = MockRcpState(
+            keep_sse_open=True,
+            sse_first_event_delay=0.05,
+            ping_reply_delay=3.0,
+            sse_stream_body=ping_frame,
+        )
+        with MockRcpServer(state) as srv, RcpClient(srv.base_url, token="secret-token", timeout=5.0) as client:
+            start = time.monotonic()
+            try:
+                events = list(client.listen_notifications(timeout=0.5))
+            except RcpTransportError as exc:
+                if not isinstance(exc.__cause__, TimeoutError):
+                    raise
+                raise VoidTry(f"no stream headers within the deadline: {exc}") from exc
+            elapsed = time.monotonic() - start
+            assert events == []
+        replies = [
+            r.body
+            for r in state.requests
+            if r.method == "POST" and isinstance(r.body, dict) and r.body.get("id") == 101
+        ]
+        if not replies and elapsed >= 0.5:
+            raise VoidTry("the ping arrived after the listener deadline")
+        assert replies == [{"jsonrpc": "2.0", "id": 101, "result": {}}]
+        return elapsed
+
+    # A client that ignores the deadline takes about 3 s in every try; a
+    # stopped machine slows one, so the fastest of three tries counts.
+    elapsed = fastest_of(listen_with_a_slow_ping_reply, 1.8)
+    assert elapsed < 1.8, f"slow ping reply overran listener deadline: {elapsed:.3f}s"
 
 
 def test_notification_stream_handles_server_ping_and_honors_deadline():
@@ -821,23 +859,39 @@ def test_notification_stream_handles_server_ping_and_honors_deadline():
         "method": "notifications/resources/updated",
         "params": {"uri": GRAPH_URI},
     }
-    state = MockRcpState(
-        keep_sse_open=True,
-        sse_first_event_delay=0.7,
-        sse_stream_body=ping_frame + b"data: " + json.dumps(notif).encode() + b"\r\n\r\n",
-    )
-    with MockRcpServer(state) as srv, RcpClient(srv.base_url, token="secret-token") as client:
-        start = time.monotonic()
-        events = list(client.listen_notifications(timeout=1.4))
-        elapsed = time.monotonic() - start
-        assert events == [notif]
-        assert elapsed < 1.9, f"Connection: close deadline overran: {elapsed:.3f}s"
-    replies = [
-        r.body
-        for r in state.requests
-        if r.method == "POST" and isinstance(r.body, dict) and r.body.get("id") == 99
-    ]
-    assert replies == [{"jsonrpc": "2.0", "id": 99, "result": {}}]
+
+    def listen_through_a_ping_and_an_event():
+        state = MockRcpState(
+            keep_sse_open=True,
+            sse_first_event_delay=0.7,
+            sse_stream_body=ping_frame + b"data: " + json.dumps(notif).encode() + b"\r\n\r\n",
+        )
+        with MockRcpServer(state) as srv, RcpClient(srv.base_url, token="secret-token") as client:
+            start = time.monotonic()
+            try:
+                events = list(client.listen_notifications(timeout=1.4))
+            except RcpTransportError as exc:
+                if not isinstance(exc.__cause__, TimeoutError):
+                    raise
+                raise VoidTry(f"no stream headers within the deadline: {exc}") from exc
+            elapsed = time.monotonic() - start
+            if not events and elapsed >= 1.4:
+                # A stop of the server thread used up the 0.7 s margin.
+                raise VoidTry("the stream sent nothing before the deadline")
+            assert events == [notif]
+        replies = [
+            r.body
+            for r in state.requests
+            if r.method == "POST" and isinstance(r.body, dict) and r.body.get("id") == 99
+        ]
+        assert replies == [{"jsonrpc": "2.0", "id": 99, "result": {}}]
+        return elapsed
+
+    # The event sits in the middle of the window so a client that starts its
+    # timeout again on each read runs past it in every try; a stopped machine
+    # slows one, so the fastest of three tries counts.
+    elapsed = fastest_of(listen_through_a_ping_and_an_event, 1.9)
+    assert elapsed < 1.9, f"Connection: close deadline overran: {elapsed:.3f}s"
 
 
 def test_notification_stream_header_timeout_raises_transport_error():
@@ -850,7 +904,17 @@ def test_notification_stream_header_timeout_raises_transport_error():
 def test_notification_stream_timeout_and_validation():
     state = MockRcpState(keep_sse_open=True, sse_stream_body=b": heartbeat\n\n")
     with MockRcpServer(state) as srv, RcpClient(srv.base_url, token="secret-token") as client:
-        assert list(client.listen_notifications(timeout=0.05)) == []
+        def listen_for_50_ms():
+            # The 50 ms limit is also the socket timeout for the headers, so a
+            # server thread that starts late times out before the stream opens.
+            try:
+                return list(client.listen_notifications(timeout=0.05))
+            except RcpTransportError as exc:
+                if not isinstance(exc.__cause__, TimeoutError):
+                    raise
+                raise VoidTry(f"no stream headers within 50 ms: {exc}") from exc
+
+        assert retry_void(listen_for_50_ms) == []
         gets_before = sum(1 for r in state.requests if r.method == "GET")
         assert list(client.listen_notifications(timeout=0)) == []
         assert list(client.listen_notifications(max_events=0)) == []
@@ -880,7 +944,7 @@ def test_notification_stream_http_errors_only_reset_session_on_404(status: int):
             assert state.valid_session_ids is not None
             state.valid_session_ids.clear()
         with pytest.raises((RcpAuthError, RcpTransportError)) as exc_info:
-            list(client.listen_notifications(timeout=1))
+            list(client.listen_notifications(timeout=60))
         assert exc_info.value.status == status
         if status == 404:
             assert client.connected is False

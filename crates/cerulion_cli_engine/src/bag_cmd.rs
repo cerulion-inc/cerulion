@@ -251,6 +251,25 @@ pub struct TopicPlayback {
     /// Frames that validated but could not be published locally (loan-pool
     /// pressure). Investigate THIS machine.
     pub failed: u64,
+    /// Channel descriptor schema hash from the bag (`Some(0)` for a quiet-start
+    /// placeholder channel whose type was never observed before opening).
+    pub recorded_hash: Option<u64>,
+    /// How many of [`Self::rejected`] failed for each validation category.
+    pub rejected_by_cause: RejectedByCause,
+}
+
+/// Rejected frames of one topic, split by the validation category that
+/// refused them. The two counts sum to [`TopicPlayback::rejected`].
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq)]
+pub struct RejectedByCause {
+    /// Frames whose wire `schema_hash` did not match the channel's recorded
+    /// hash, including frames of a rewritten channel that did not carry its
+    /// recorded hash.
+    pub schema_mismatch: u64,
+    /// Frames structurally undecodable as a Cerulion wire frame: too short
+    /// for the header, an unparseable header, or `total_size` different from
+    /// the frame length.
+    pub decode_error: u64,
 }
 
 /// The outcome of a [`bag_play`] run.
@@ -316,6 +335,37 @@ impl PlaySummary {
     /// Total frames published across every topic and pass.
     pub fn total_injected(&self) -> u64 {
         self.topics.iter().map(|t| t.injected).sum()
+    }
+
+    /// Total frames rejected across every played topic and pass.
+    pub fn total_rejected(&self) -> u64 {
+        self.topics.iter().map(|t| t.rejected).sum()
+    }
+
+    /// Error message when playback published nothing (`total_injected() == 0`)
+    /// and rejected at least one frame, or `None` otherwise.
+    pub fn all_rejected_error(&self) -> Option<String> {
+        if self.total_injected() > 0 || self.total_rejected() == 0 {
+            return None;
+        }
+        let details: Vec<String> = self
+            .topics
+            .iter()
+            .filter(|t| t.rejected > 0)
+            .map(|t| {
+                format!(
+                    "  {}: {} frame(s) rejected ({})",
+                    t.topic,
+                    t.rejected,
+                    rejection_reason(t)
+                )
+            })
+            .collect();
+        Some(format!(
+            "bag play published 0 frames and rejected {} frame(s):\n{}",
+            self.total_rejected(),
+            details.join("\n")
+        ))
     }
 
     /// How far the run ran BEHIND the recording's own duration, or `None` when
@@ -724,6 +774,9 @@ pub enum SchemaReading {
     /// is and still cannot read it" is a completely different remedy from "we
     /// have never heard of this hash".
     NamedButUndecodable { name: String },
+    /// The channel carries placeholder schema hash 0: the bag was opened before
+    /// the topic sent anything, so no type was recorded for it.
+    Placeholder,
     /// The hash resolves to nothing anywhere: not locally, and the bag says
     /// nothing about it. A viewer will render nothing.
     Unresolvable,
@@ -739,7 +792,9 @@ impl SchemaReading {
             SchemaReading::Local { name }
             | SchemaReading::FromBag { name }
             | SchemaReading::NamedButUndecodable { name } => Some(name),
-            SchemaReading::Unresolvable | SchemaReading::NoDescriptor => None,
+            SchemaReading::Placeholder
+            | SchemaReading::Unresolvable
+            | SchemaReading::NoDescriptor => None,
         }
     }
 
@@ -804,6 +859,9 @@ pub fn resolve_schema(
     let Some(hash) = channel.schema_hash else {
         return SchemaReading::NoDescriptor;
     };
+    if hash == 0 {
+        return SchemaReading::Placeholder;
+    }
     // The walker knows the current hash of each type, the bag's own bindings
     // the hash it recorded: a channel recorded with the earlier hash recipe is
     // looked up by each in its own terms.
@@ -1181,18 +1239,15 @@ pub fn bag_info(path: &Path, schemas_dir: Option<&Path>) -> CliResult<String> {
     // second terminal line: the two answer different questions (what was on the
     // wire vs what state was captured) and escalate on different conditions.
     let state = read_state_coverage(&reader, scan.finalized);
-    // The FLASHBACK section. A capture's manifest states what it
-    // CLAIMS to cover and what it actually holds, and until this it was written
-    // into the bag and surfaced by nothing — so the one number that says a
-    // capture covers two seconds of the thirty it advertises was readable only by
-    // opening the JSON by hand.
-    let flashback = read_flashback_manifest(&reader, scan.finalized);
+    let capture_scope = CaptureMetadataScope::read(&reader);
+    let flashback = read_flashback_manifest_with_scope(&reader, capture_scope);
+    let capture_coverage = matches!(&coverage, CoverageReading::Present(c) if c.window_capture);
     // The record-time PRODUCER ATTRIBUTION. Its own block for the same
     // reason the state one has its own: a `__cerulion/frame_producers` channel
     // written into a bag that no shipped command surfaces is a claim nobody can
     // check (the `prefix_lost` / `mirrors_established` precedent — the PR that
     // adds a durable field renders it).
-    let labels = read_producer_labels(&reader, scan.finalized);
+    let (labels, labels_origin) = read_producer_labels_with_origin(&reader, scan.finalized);
     // The per-topic ABSORBANCE VERDICT. The
     // always-on Flashback plane trades absorbance for a bounded standing
     // footprint. We accept that trade on one condition: the
@@ -1211,14 +1266,48 @@ pub fn bag_info(path: &Path, schemas_dir: Option<&Path>) -> CliResult<String> {
     let state_rings = read_state_rings(&reader, scan.finalized);
     let ros2 = read_ros2_entries(&reader, scan.finalized);
     let mut out = render_scan(&scan, path, &walker, catalog.as_ref());
+    let late_taps = match &coverage {
+        CoverageReading::Present(c) => render_capture_late_taps(c, &scan.channels, capture_scope),
+        _ => String::new(),
+    };
+    if capture_scope != CaptureMetadataScope::ThisFile {
+        out.push_str(&late_taps);
+    }
+    let source_metadata = capture_scope == CaptureMetadataScope::SourceCapture
+        && (capture_coverage
+            || !matches!(
+                flashback,
+                FlashbackReading::Absent | FlashbackReading::IndexUnreadable
+            ));
+    let labels_in_this_file = source_metadata && labels_origin == ProducerLabelOrigin::FileRecords;
+    if labels_in_this_file {
+        out.push_str(&render_producer_labels_in_this_file(&labels));
+    }
+    if source_metadata {
+        out.push_str("\nRecording metadata below describes the source capture.\n");
+    }
     out.push_str(&render_coverage_section(&coverage));
-    if let CoverageReading::Present(coverage) = &coverage {
-        render_capture_late_taps(&mut out, coverage, &scan.channels);
+    if capture_scope == CaptureMetadataScope::ThisFile {
+        out.push_str(&late_taps);
     }
     out.push_str(&render_state_coverage_section(&state));
     out.push_str(&render_state_rings_section(&state_rings));
-    out.push_str(&render_flashback_section(&flashback));
-    out.push_str(&render_producer_labels_section(&labels));
+    if matches!(flashback, FlashbackReading::Absent) && capture_coverage {
+        out.push_str(if source_metadata {
+            "\nflashback source capture:\n"
+        } else {
+            "\nflashback capture:\n"
+        });
+        out.push_str(
+            "  capture triggers: unknown (capture manifest missing)\n  \
+             recorded replay eligibility: unknown (capture manifest missing)\n",
+        );
+    } else {
+        out.push_str(&render_flashback_section(&flashback));
+    }
+    if !labels_in_this_file {
+        out.push_str(&render_producer_labels_section(&labels));
+    }
     out.push_str(&render_absorbance_section(&absorbance));
     out.push_str(&render_ros2_entries_section(&ros2));
     Ok(out)
@@ -1431,27 +1520,50 @@ pub enum ProducerLabelReading {
 /// An older bag has no such channel and no such records, so the fallback
 /// finds nothing and renders nothing — exactly what [`ProducerLabelReading::Absent`]
 /// rendered for it before.
+#[derive(Clone, Copy, PartialEq, Eq)]
+enum ProducerLabelOrigin {
+    HealthManifest,
+    FileRecords,
+}
+
+#[cfg(test)]
 fn read_producer_labels(reader: &BagReader, finalized: bool) -> ProducerLabelReading {
+    read_producer_labels_with_origin(reader, finalized).0
+}
+
+fn read_producer_labels_with_origin(
+    reader: &BagReader,
+    finalized: bool,
+) -> (ProducerLabelReading, ProducerLabelOrigin) {
     match reader.attachment(cerulion_bagd::RECORD_HEALTH_ATTACHMENT) {
-        Ok(Some(att)) => match serde_json::from_slice::<cerulion_bagd::RecordHealth>(&att.data) {
-            Ok(h) => ProducerLabelReading::Present {
-                rows: h
-                    .topics
-                    .into_iter()
-                    .filter(|(_, t)| t.producer_labels > 0 || t.label_catch_up)
-                    .map(|(topic, t)| (topic, t.producer_labels, t.label_catch_up))
-                    .collect(),
-                // The manifest states its own totals; nothing was skipped
-                // reading it.
-                unreportable: 0,
+        Ok(Some(att)) => (
+            match serde_json::from_slice::<cerulion_bagd::RecordHealth>(&att.data) {
+                Ok(h) => ProducerLabelReading::Present {
+                    rows: h
+                        .topics
+                        .into_iter()
+                        .filter(|(_, t)| t.producer_labels > 0 || t.label_catch_up)
+                        .map(|(topic, t)| (topic, t.producer_labels, t.label_catch_up))
+                        .collect(),
+                    // The manifest states its own totals; nothing was skipped
+                    // reading it.
+                    unreportable: 0,
+                },
+                Err(e) => ProducerLabelReading::Malformed {
+                    artifact: cerulion_bagd::RECORD_HEALTH_ATTACHMENT.to_string(),
+                    detail: e.to_string(),
+                },
             },
-            Err(e) => ProducerLabelReading::Malformed {
-                artifact: cerulion_bagd::RECORD_HEALTH_ATTACHMENT.to_string(),
-                detail: e.to_string(),
-            },
-        },
-        Ok(None) if finalized => count_producer_labels_in_place(reader),
-        Ok(None) => ProducerLabelReading::IndexUnreadable,
+            ProducerLabelOrigin::HealthManifest,
+        ),
+        Ok(None) if finalized => (
+            count_producer_labels_in_place(reader),
+            ProducerLabelOrigin::FileRecords,
+        ),
+        Ok(None) => (
+            ProducerLabelReading::IndexUnreadable,
+            ProducerLabelOrigin::HealthManifest,
+        ),
         Err(e) => {
             tracing::debug!(
                 attachment = cerulion_bagd::RECORD_HEALTH_ATTACHMENT,
@@ -1459,7 +1571,10 @@ fn read_producer_labels(reader: &BagReader, finalized: bool) -> ProducerLabelRea
                 "bag info: could not read the attachment index while looking for the producer \
                  labels"
             );
-            ProducerLabelReading::IndexUnreadable
+            (
+                ProducerLabelReading::IndexUnreadable,
+                ProducerLabelOrigin::HealthManifest,
+            )
         }
     }
 }
@@ -1696,6 +1811,15 @@ pub fn render_producer_labels_section(reading: &ProducerLabelReading) -> String 
             }
             out
         }
+    }
+}
+
+fn render_producer_labels_in_this_file(reading: &ProducerLabelReading) -> String {
+    let rendered = render_producer_labels_section(reading);
+    if let Some(rest) = rendered.strip_prefix("\nproducers:") {
+        format!("\nproducers in this file:{rest}")
+    } else {
+        rendered
     }
 }
 
@@ -2400,45 +2524,67 @@ pub fn render_state_rings_section(reading: &StateRingsReading) -> String {
 // The capture manifest, as `bag info` reports it
 // ---------------------------------------------------------------------------
 
-/// What `bag info` found when it went looking for a bag's
-/// [`cerulion_bagd::FLASHBACK_ATTACHMENT`].
-///
-/// The same four arms, and the same reasons, as [`StateCoverageReading`]:
-/// "this is not a capture", "the manifest could not be LOOKED AT", "it is there
-/// and unreadable" and "here is what it says" are four situations with four
-/// remedies.
-///
-/// ABSENT claims nothing about the RECORDER, on the state-manifest precedent: an
-/// ordinary recording carries no capture manifest, and neither does a capture
-/// written before these fields existed.
+/// The result of inspecting the bag's embedded Flashback manifest.
 #[derive(Debug, Clone, PartialEq)]
 pub enum FlashbackReading {
-    /// The bag is FINALIZED and carries no capture manifest — an ordinary
-    /// recording, not a flashback.
+    /// The finalized bag has no capture manifest. This alone does not identify its origin.
     Absent,
     /// The attachment index could not be read, so the manifest could not be
     /// looked at. NOT evidence that none exists.
     IndexUnreadable,
     /// The manifest is present but its JSON did not decode.
     Malformed(String),
-    /// The manifest decoded.
+    /// Recorded claims about this capture. Inspection does not validate them.
     Present(Box<cerulion_bagd::FlashbackManifest>),
+    /// A derived bag copied the manifest. Its claims apply only to the source capture.
+    SourceOnly(Box<cerulion_bagd::FlashbackManifest>),
+    /// The manifest decoded, but the writer header could not be read to establish its scope.
+    HeaderUnreadable,
 }
 
-/// Read the OPTIONAL capture manifest out of a bag.
-///
-/// WARN-NEVER-REFUSE, the `record_coverage.json` precedent exactly: this is
-/// ADDITIVE reporting, so no failure here may turn a readable bag into an
-/// unreadable one.
-fn read_flashback_manifest(reader: &BagReader, finalized: bool) -> FlashbackReading {
+#[derive(Clone, Copy, PartialEq, Eq)]
+enum CaptureMetadataScope {
+    ThisFile,
+    SourceCapture,
+    Unknown,
+}
+
+impl CaptureMetadataScope {
+    fn read(reader: &BagReader) -> Self {
+        match reader.header_library().as_deref() {
+            Some(crate::bag_slice::SLICE_LIBRARY | crate::bag_migrate::MIGRATE_LIBRARY) => {
+                Self::SourceCapture
+            }
+            Some(_) => Self::ThisFile,
+            None => Self::Unknown,
+        }
+    }
+}
+
+/// Read the capture manifest, if present, directly from the MCAP.
+/// This reports what the recorder wrote without running or validating replay.
+pub fn read_flashback_manifest(reader: &BagReader) -> FlashbackReading {
+    read_flashback_manifest_with_scope(reader, CaptureMetadataScope::read(reader))
+}
+
+fn read_flashback_manifest_with_scope(
+    reader: &BagReader,
+    scope: CaptureMetadataScope,
+) -> FlashbackReading {
     match reader.attachment(cerulion_bagd::FLASHBACK_ATTACHMENT) {
         Ok(Some(att)) => {
             match serde_json::from_slice::<cerulion_bagd::FlashbackManifest>(&att.data) {
-                Ok(m) => FlashbackReading::Present(Box::new(m)),
+                Ok(m) => match scope {
+                    CaptureMetadataScope::ThisFile => FlashbackReading::Present(Box::new(m)),
+                    CaptureMetadataScope::SourceCapture => {
+                        FlashbackReading::SourceOnly(Box::new(m))
+                    }
+                    CaptureMetadataScope::Unknown => FlashbackReading::HeaderUnreadable,
+                },
                 Err(e) => FlashbackReading::Malformed(e.to_string()),
             }
         }
-        Ok(None) if finalized => FlashbackReading::Absent,
+        Ok(None) if reader.has_readable_footer() => FlashbackReading::Absent,
         Ok(None) => FlashbackReading::IndexUnreadable,
         Err(e) => {
             tracing::debug!(
@@ -2463,26 +2609,30 @@ pub fn render_flashback_section(reading: &FlashbackReading) -> String {
         FlashbackReading::Absent | FlashbackReading::IndexUnreadable => String::new(),
         FlashbackReading::Malformed(e) => format!(
             "\nflashback: the bag's `{}` is present but MALFORMED ({}), so what this capture \
-             claims to cover cannot be read. The frames themselves are unaffected — only the \
-             report is unavailable for this bag.\n",
+             claims to cover cannot be read. The frames themselves are unaffected.\n  \
+             capture triggers: unknown\n  omitted distinct triggers: unknown\n  \
+             recorded replay eligibility: unknown\n",
             cerulion_bagd::FLASHBACK_ATTACHMENT,
             crate::topic_cmd::sanitize_display(e)
         ),
-        FlashbackReading::Present(m) => render_flashback_manifest(m),
+        FlashbackReading::Present(m) => render_flashback_manifest(m, false),
+        FlashbackReading::SourceOnly(m) => render_flashback_manifest(m, true),
+        FlashbackReading::HeaderUnreadable => String::from(
+            "\nflashback: cannot tell whether the manifest describes this file (MCAP header unreadable).\n  \
+             capture triggers: unknown\n  omitted distinct triggers: unknown\n  \
+             recorded replay eligibility: unknown\n",
+        ),
     }
 }
 
-/// Render a decoded capture manifest. PURE.
-///
-/// # Why the shortfall gets its own sentence
-///
-/// The CLAIM and the ACHIEVEMENT are two numbers an operator has to subtract,
-/// and a report that offers only the claim hides the shortfall. So the
-/// shortfall is stated in words when there is one, and the block stays a single
-/// quiet line when there is not — a capture that covered everything it promised
-/// should not read like a report about coverage.
-fn render_flashback_manifest(m: &cerulion_bagd::FlashbackManifest) -> String {
-    let mut out = String::from("\nflashback capture");
+fn render_flashback_manifest(m: &cerulion_bagd::FlashbackManifest, source_only: bool) -> String {
+    use crate::topic_cmd::sanitize_display;
+
+    let mut out = String::from(if source_only {
+        "\nflashback source capture"
+    } else {
+        "\nflashback capture"
+    });
     if let Some(seq) = m.seq {
         out.push_str(&format!(" #{seq}"));
     }
@@ -2490,6 +2640,62 @@ fn render_flashback_manifest(m: &cerulion_bagd::FlashbackManifest) -> String {
         out.push_str(" (PINNED — excluded from retention eviction)");
     }
     out.push_str(":\n");
+
+    match m.causes.as_deref() {
+        None => out.push_str("  capture triggers: unknown (not recorded)\n"),
+        Some([]) => out.push_str("  capture triggers: none recorded\n"),
+        Some(causes) => {
+            out.push_str("  capture triggers:\n");
+            for cause in causes {
+                out.push_str("    ");
+                out.push_str(&sanitize_display(&cause.kind));
+                if !cause.subject.is_empty() {
+                    out.push_str(" [");
+                    out.push_str(&sanitize_display(&cause.subject));
+                    out.push(']');
+                }
+                out.push_str(": ");
+                out.push_str(&sanitize_display(&cause.detail));
+                out.push('\n');
+            }
+        }
+    }
+    let omissions = match (m.causes_dropped, m.causes_dropped_exact) {
+        (Some(0), Some(true)) => None,
+        (None, _) => Some("unknown (not recorded)".to_string()),
+        (Some(0), _) => Some("unknown (recorded count: 0; exactness unknown)".to_string()),
+        (Some(n), Some(true)) => Some(format!("{n} (exact)")),
+        (Some(n), Some(false)) => Some(format!("at least 1, at most {n}")),
+        (Some(n), None) => Some(format!(
+            "at least 1 (recorded count: {n}; exactness unknown)"
+        )),
+    };
+    if let Some(omissions) = omissions {
+        out.push_str(&format!("  omitted distinct triggers: {omissions}\n"));
+    }
+    if source_only {
+        out.push_str("  replay eligibility: unknown (manifest describes the source capture)\n");
+    } else {
+        let anchor = m.anchor.as_ref();
+        let recorded = anchor.and_then(|anchor| anchor.resimmable);
+        let verdict = match recorded {
+            Some(true) => "yes (replay not run)",
+            Some(false) => "no",
+            None => "unknown (not recorded)",
+        };
+        out.push_str(&format!("  recorded replay eligibility: {verdict}\n"));
+        if let Some(reason) = anchor
+            .and_then(|anchor| anchor.resimmable_reason.as_deref())
+            .filter(|reason| !reason.trim().is_empty())
+        {
+            out.push_str(&format!(
+                "  recorded reason: {}\n",
+                sanitize_display(reason)
+            ));
+        } else if recorded.is_some() {
+            out.push_str("  recorded reason: unknown (not recorded)\n");
+        }
+    }
 
     // The two spans, and the difference. `None` on either side means the bag
     // predates the field, so nothing is asserted about it rather than a zero
@@ -2499,8 +2705,9 @@ fn render_flashback_manifest(m: &cerulion_bagd::FlashbackManifest) -> String {
             let shortfall = m
                 .coverage_shortfall_ms
                 .unwrap_or_else(|| claimed.saturating_sub(achieved));
+            let precision = if (1..1000).contains(&shortfall) { 3 } else { 1 };
             out.push_str(&format!(
-                "  covers {:.1}s of the {:.1}s it claims (recorder clock)\n",
+                "  covers {:.precision$}s of the {:.precision$}s it claims (recorder clock)\n",
                 achieved as f64 / 1000.0,
                 claimed as f64 / 1000.0
             ));
@@ -2513,7 +2720,7 @@ fn render_flashback_manifest(m: &cerulion_bagd::FlashbackManifest) -> String {
                 // and the byte-ceiling remediation is then wrong twice over,
                 // sending an operator to raise a cap that never bound.
                 out.push_str(&format!(
-                    "  SHORT BY {:.1}s (recorder clock)\n",
+                    "  SHORT BY {:.precision$}s (recorder clock)\n",
                     shortfall as f64 / 1000.0
                 ));
                 // …and the CAUSE, only on the manifest's own evidence. `None`
@@ -2934,14 +3141,14 @@ pub fn render_coverage_section(reading: &CoverageReading) -> String {
 }
 
 fn render_capture_late_taps(
-    out: &mut String,
     coverage: &cerulion_bagd::RecordCoverage,
     channels: &[ChannelScan],
-) {
+    scope: CaptureMetadataScope,
+) -> String {
     use std::fmt::Write as _;
 
     if !coverage.window_capture {
-        return;
+        return String::new();
     }
     let mut late = coverage
         .tapped
@@ -2949,9 +3156,19 @@ fn render_capture_late_taps(
         .filter(|(_, tap)| tap.attached_late)
         .peekable();
     if late.peek().is_none() {
-        return;
+        return String::new();
     }
-    out.push_str("late source coverage (taps attached after recording started):\n");
+    let mut out = String::from(match scope {
+        CaptureMetadataScope::ThisFile => {
+            "late source coverage (taps attached after recording started):\n"
+        }
+        CaptureMetadataScope::SourceCapture => {
+            "\nlate source observations in this file (taps attached late in the source recording):\n"
+        }
+        CaptureMetadataScope::Unknown => {
+            "\nlate source observations in this file (taps marked late in coverage metadata):\n"
+        }
+    });
     for (topic, _) in late {
         let channel = channels
             .binary_search_by(|channel| channel.topic.cmp(topic))
@@ -2972,13 +3189,20 @@ fn render_capture_late_taps(
                     out.push_str("frames observed, but no readable wire timestamp.\n");
                 }
             }
-            _ => out.push_str("no frame observed in this capture.\n"),
+            _ => out.push_str(if scope == CaptureMetadataScope::ThisFile {
+                "no frame observed in this capture.\n"
+            } else {
+                "no frame observed in this file.\n"
+            }),
         }
     }
-    out.push_str(
-        "  If you can repeat the operation, confirm a test frame appears in a capture \
-         before retrying.\n",
-    );
+    if scope == CaptureMetadataScope::ThisFile {
+        out.push_str(
+            "  If you can repeat the operation, confirm a test frame appears in a capture \
+             before retrying.\n",
+        );
+    }
+    out
 }
 
 /// The environment variable that widens bagd's discovery SETTLE window —
@@ -3138,8 +3362,8 @@ pub fn render_coverage(coverage: &cerulion_bagd::RecordCoverage) -> String {
             "  this is a FLASHBACK CAPTURE, not a continuous recording: the FRAMES column below \
              is what this WINDOW holds (its recorder kept draining before and after it), and the \
              bag begins no earlier than the window's floor on any topic — so it makes no claim \
-             about the START of any stream. What the capture was ABOUT — its span, its causes \
-             and whether it can be resumed — is in its own `{}`.\n",
+             about the START of any stream. The capture's span, triggers and recorded replay \
+             verdict come from its `{}` attachment.\n",
             cerulion_bagd::FLASHBACK_ATTACHMENT
         ));
     }
@@ -3954,6 +4178,7 @@ pub fn render_scan(
         "{:<40} {:>9}  {:>10}  {}\n",
         "TOPIC", "FRAMES", "MAX BYTES", "SCHEMA"
     ));
+    let mut placeholder: Vec<String> = Vec::new();
     let mut unresolvable: Vec<String> = Vec::new();
     let mut no_descriptor: Vec<String> = Vec::new();
     let mut from_bag: Vec<String> = Vec::new();
@@ -3981,6 +4206,10 @@ pub fn render_scan(
             SchemaReading::NamedButUndecodable { .. } => {
                 skewed.push(c.topic.clone());
                 "  [named, but this build cannot decode it]".to_string()
+            }
+            SchemaReading::Placeholder => {
+                placeholder.push(c.topic.clone());
+                "  [no schema recorded (placeholder hash 0)]".to_string()
             }
             SchemaReading::Unresolvable => {
                 unresolvable.push(c.topic.clone());
@@ -4062,6 +4291,20 @@ pub fn render_scan(
             skewed.join(", ")
         ));
     }
+    if !placeholder.is_empty() {
+        out.push_str(&format!(
+            "\nnote: {} topic(s) carry placeholder schema hash 0: {}.\n  \
+             Hash 0 means no type was recorded for the channel: either the bag was opened \
+             before the topic sent anything, or the publisher stamps hash 0 itself. \
+             `cerulion bag play` rejects frames whose wire hash differs from 0 and plays \
+             frames that carry hash 0.\n  \
+             If its frames were rejected, record again with a longer \
+             `cerulion bag record --schema-wait-ms` (default 2000), or start the recording \
+             while the topic is publishing.\n",
+            placeholder.len(),
+            placeholder.join(", ")
+        ));
+    }
     if !unresolvable.is_empty() {
         // A NON-finalized bag has no readable attachment index, so its schema
         // provenance could not be LOOKED AT — which is not the same as the bag
@@ -4123,6 +4366,7 @@ fn open_bag(path: &Path) -> CliResult<BagReader> {
 /// A topic wired up for playback.
 struct PlayRoute {
     topic: String,
+    recorded_hash: u64,
     injector: IngressInjector,
     /// `(recorded, current)` when the channel was recorded with the earlier
     /// hash recipe and its frames are published with another hash.
@@ -4134,6 +4378,10 @@ struct PlayRoute {
     /// They are refused here and never published, so a stray frame that
     /// already carries the current hash cannot pass for a rewritten one.
     unrewritten: u64,
+    /// Frames of a rewritten channel shorter than the 8 bytes that hold the
+    /// schema hash. Counted in [`Self::unrewritten`] and again here, so the
+    /// summary can report them as undecodable rather than as hash mismatches.
+    unrewritten_too_short: u64,
     /// Flood suppression for those frames: a loud first, counted repeats and
     /// one recovery line.
     unrewritten_latch: cerulion_core::transport::failure_regime_latch::FailureRegimeLatch,
@@ -4645,6 +4893,9 @@ pub fn bag_play_with_manager(
                         }
                         Err(miss) => {
                             route.unrewritten += 1;
+                            if matches!(miss, cerulion_bag::HashRemapMiss::TooShort { .. }) {
+                                route.unrewritten_too_short += 1;
+                            }
                             use cerulion_core::transport::failure_regime_latch::RegimeDecision;
                             match route.unrewritten_latch.on_failure() {
                                 RegimeDecision::Suppressed { suppressed } => tracing::debug!(
@@ -4694,6 +4945,12 @@ pub fn bag_play_with_manager(
                 injected: s.frames,
                 rejected: s.schema_mismatch_drops + s.decode_errors + r.unrewritten,
                 failed: s.reinject_failure_drops,
+                recorded_hash: Some(r.recorded_hash),
+                rejected_by_cause: RejectedByCause {
+                    schema_mismatch: s.schema_mismatch_drops + r.unrewritten
+                        - r.unrewritten_too_short,
+                    decode_error: s.decode_errors + r.unrewritten_too_short,
+                },
             }
         })
         .collect();
@@ -5024,10 +5281,12 @@ fn open_route(
         .map(|injector| {
             Some(PlayRoute {
                 topic: c.topic.clone(),
+                recorded_hash,
                 injector,
                 rewrite,
                 scratch: Vec::with_capacity(if rewrite.is_some() { slot } else { 0 }),
                 unrewritten: 0,
+                unrewritten_too_short: 0,
                 unrewritten_latch: Default::default(),
             })
         })
@@ -5052,6 +5311,37 @@ fn sleep_interruptible(ns: u64, running: &AtomicBool) -> bool {
     running.load(Ordering::Relaxed)
 }
 
+/// Human-readable reason why frames on `topic` were rejected during playback.
+///
+/// Schema-hash mismatches name the recorded hash. Frames that could not be
+/// decoded as Cerulion wire frames name the structural failure instead, since
+/// their hash was never compared. A topic with both reports each cause with
+/// its own frame count.
+fn rejection_reason(topic: &TopicPlayback) -> String {
+    let hash_zero = topic.recorded_hash == Some(0);
+    let cause = topic.rejected_by_cause;
+    let schema = if hash_zero {
+        "the channel records schema hash 0, so no type was recorded for it, and the frames failed wire validation against hash 0"
+    } else {
+        "frames failed wire validation against the channel's recorded schema hash"
+    };
+    let decode = "frames could not be decoded as Cerulion wire frames: too short for the header, an unparseable header, or total_size different from the frame length";
+    match (cause.schema_mismatch, cause.decode_error) {
+        (_, 0) => schema.to_string(),
+        (0, _) => decode.to_string(),
+        (schema_count, decode_count) => {
+            let against = if hash_zero {
+                "the channel records schema hash 0, so no type was recorded for it, and they failed wire validation against hash 0"
+            } else {
+                "they failed wire validation against the channel's recorded schema hash"
+            };
+            format!(
+                "{schema_count} schema hash mismatch(es): {against}; {decode_count} could not be decoded as Cerulion wire frames: too short for the header, an unparseable header, or total_size different from the frame length"
+            )
+        }
+    }
+}
+
 /// Human-readable run summary for [`bag_play`].
 pub fn render_play_summary(summary: &PlaySummary) -> String {
     let mut out = String::new();
@@ -5071,6 +5361,18 @@ pub fn render_play_summary(summary: &PlaySummary) -> String {
         ));
     }
     out.push_str(&format!("total published: {}\n", summary.total_injected()));
+    if summary.total_injected() > 0 {
+        for t in &summary.topics {
+            if t.injected == 0 && t.rejected > 0 {
+                out.push_str(&format!(
+                    "warning: {}: 0 frames played and {} rejected ({}).\n",
+                    t.topic,
+                    t.rejected,
+                    rejection_reason(t)
+                ));
+            }
+        }
+    }
     if summary.slipped_frames > 0 {
         // Slip alone does NOT mean the machine fell behind, and telling the
         // operator to lower --rate when it did not is the same false alarm the
@@ -10265,6 +10567,181 @@ mod tests {
     }
 
     #[test]
+    fn a_placeholder_hash_zero_channel_is_reported_apart_from_unresolvable_hashes() {
+        let walker = test_walker();
+        let mut scan = scan_of(&[("/quiet", 5)]);
+        scan.channels[0].schema_name = ATTACH_SCHEMA_NAME.to_string();
+        scan.channels[0].schema_hash = Some(0);
+
+        let reading = resolve_schema(&walker, None, &scan.channels[0]);
+        assert_eq!(reading, SchemaReading::Placeholder);
+        assert!(!reading.is_resolvable());
+        assert_eq!(reading.name(), None);
+
+        let text = render_scan(&scan, Path::new("/tmp/quiet.mcap"), &walker, None);
+        assert!(
+            text.contains("[no schema recorded (placeholder hash 0)]"),
+            "placeholder row marker missing: {text}"
+        );
+        assert!(
+            !text.contains("[hash resolves to nothing here]"),
+            "placeholder must not use unresolvable marker: {text}"
+        );
+        assert!(
+            text.contains("opened before the topic sent anything"),
+            "placeholder note must explain why no type was recorded: {text}"
+        );
+        assert!(
+            text.contains("rejects frames whose wire hash differs from 0 and plays"),
+            "placeholder note must say which frames bag play rejects: {text}"
+        );
+        assert!(
+            !text.contains("will reject its frames"),
+            "placeholder note must not claim every hash-0 channel is rejected: {text}"
+        );
+        assert!(
+            text.contains("--schema-wait-ms"),
+            "placeholder note must mention --schema-wait-ms: {text}"
+        );
+        assert!(
+            !text.contains("byte-verbatim"),
+            "placeholder note must not claim byte-verbatim playback: {text}"
+        );
+        assert!(
+            !text.contains("re-record from inside the workspace"),
+            "placeholder note must not suggest workspace .msg re-recording: {text}"
+        );
+
+        // Non-zero unresolvable hash keeps its existing wording byte-identical.
+        let mut nz = scan_of(&[("/rosout", 3)]);
+        nz.channels[0].schema_name = "rcl_interfaces/msg/Log".to_string();
+        nz.channels[0].schema_hash = Some(0xe991_2fed_ae44_cb8f);
+        let nz_text = render_scan(&nz, Path::new("/tmp/nz.mcap"), &walker, None);
+        assert!(
+            nz_text.contains("[hash resolves to nothing here]"),
+            "{nz_text}"
+        );
+        assert!(
+            nz_text.contains("Their frames still publish byte-verbatim"),
+            "{nz_text}"
+        );
+        assert!(
+            nz_text.contains(
+                "The fix is to re-record from inside the workspace holding those `.msg` files"
+            ),
+            "{nz_text}"
+        );
+        assert!(!nz_text.contains("placeholder schema hash 0"), "{nz_text}");
+    }
+
+    #[test]
+    fn play_summary_all_rejected_error_and_partial_rejection_warning() {
+        let base = PlaySummary {
+            topics: Vec::new(),
+            passes: 1,
+            refused: Vec::new(),
+            elapsed: Duration::from_secs(1),
+            max_slip_ns: 0,
+            slipped_frames: 0,
+            timeline_restarts: 0,
+            scheduled_span_ns: 0,
+            scheduled_advance_ns: 0,
+            catchup_channels: 0,
+        };
+
+        // All rejected (placeholder hash 0): non-zero error naming topic and reason.
+        let mut all_placeholder = base.clone();
+        all_placeholder.topics = vec![TopicPlayback {
+            topic: "/quiet".to_string(),
+            injected: 0,
+            rejected: 11,
+            failed: 0,
+            rejected_by_cause: RejectedByCause {
+                schema_mismatch: 11,
+                decode_error: 0,
+            },
+            recorded_hash: Some(0),
+        }];
+        let err = all_placeholder
+            .all_rejected_error()
+            .expect("0 injected and >0 rejected must fail");
+        assert!(err.contains("/quiet"), "{err}");
+        assert!(err.contains("records schema hash 0"), "{err}");
+
+        // All rejected (non-zero hash): wire validation reason.
+        let mut all_wire = base.clone();
+        all_wire.topics = vec![TopicPlayback {
+            topic: "/mismatch".to_string(),
+            injected: 0,
+            rejected: 4,
+            failed: 0,
+            rejected_by_cause: RejectedByCause {
+                schema_mismatch: 4,
+                decode_error: 0,
+            },
+            recorded_hash: Some(0x1234_5678),
+        }];
+        let err = all_wire
+            .all_rejected_error()
+            .expect("0 injected and >0 rejected must fail");
+        assert!(err.contains("/mismatch"), "{err}");
+        assert!(
+            err.contains("failed wire validation against the channel's recorded schema hash"),
+            "{err}"
+        );
+
+        // Partial rejection: exit 0 (None), summary warns about the 0-played topic.
+        let mut partial = base.clone();
+        partial.topics = vec![
+            TopicPlayback {
+                topic: "/normal".to_string(),
+                injected: 10,
+                rejected: 0,
+                failed: 0,
+                rejected_by_cause: RejectedByCause {
+                    schema_mismatch: 0,
+                    decode_error: 0,
+                },
+                recorded_hash: Some(0xabcd),
+            },
+            TopicPlayback {
+                topic: "/quiet".to_string(),
+                injected: 0,
+                rejected: 7,
+                failed: 0,
+                rejected_by_cause: RejectedByCause {
+                    schema_mismatch: 7,
+                    decode_error: 0,
+                },
+                recorded_hash: Some(0),
+            },
+        ];
+        assert_eq!(partial.all_rejected_error(), None);
+        let rendered = render_play_summary(&partial);
+        assert!(
+            rendered.contains("warning: /quiet: 0 frames played and 7 rejected"),
+            "{rendered}"
+        );
+        assert!(rendered.contains("records schema hash 0"), "{rendered}");
+
+        // No rejections: exit 0 (None) and no warning.
+        let mut clean = base;
+        clean.topics = vec![TopicPlayback {
+            topic: "/normal".to_string(),
+            injected: 10,
+            rejected: 0,
+            failed: 0,
+            rejected_by_cause: RejectedByCause {
+                schema_mismatch: 0,
+                decode_error: 0,
+            },
+            recorded_hash: Some(0xabcd),
+        }];
+        assert_eq!(clean.all_rejected_error(), None);
+        assert!(!render_play_summary(&clean).contains("warning:"));
+    }
+
+    #[test]
     fn the_banner_warns_only_when_the_hash_really_resolves_to_nothing() {
         let walker = test_walker();
         let mut scan = scan_of(&[("/a", 3)]);
@@ -14841,6 +15318,7 @@ mod state_section {
             window_cap_bytes: Some(335_544_320),
             truncated_frames: Some(63_451),
             topics_with_no_frames: Some(4),
+            ..Default::default()
         };
         let out = render_flashback_section(&FlashbackReading::Present(Box::new(short.clone())));
         assert!(out.contains("flashback capture #7"), "{out}");
@@ -14882,6 +15360,54 @@ mod state_section {
             !out.contains("contribute NO frame"),
             "no topic was missing, so nothing is said about one: {out}"
         );
+    }
+
+    #[test]
+    fn the_flashback_block_keeps_subsecond_shortfalls_visible() {
+        for (achieved, saved_shortfall, coverage, shortfall) in [
+            (
+                3_999,
+                Some(1),
+                "3.999s of the 4.000s",
+                Some("0.001s (recorder clock)"),
+            ),
+            (
+                3_985,
+                Some(15),
+                "3.985s of the 4.000s",
+                Some("0.015s (recorder clock)"),
+            ),
+            (
+                3_001,
+                None,
+                "3.001s of the 4.000s",
+                Some("0.999s (recorder clock)"),
+            ),
+            (
+                3_000,
+                Some(1_000),
+                "3.0s of the 4.0s",
+                Some("1.0s (recorder clock)"),
+            ),
+            (4_000, Some(0), "4.0s of the 4.0s", None),
+        ] {
+            let out = render_flashback_section(&FlashbackReading::Present(Box::new(
+                cerulion_bagd::FlashbackManifest {
+                    span_ms: Some(4_000),
+                    achieved_span_ms: Some(achieved),
+                    coverage_shortfall_ms: saved_shortfall,
+                    ..Default::default()
+                },
+            )));
+            assert_eq!(
+                out.lines()
+                    .find_map(|line| line.strip_prefix("  SHORT BY ")),
+                shortfall,
+                "{out}"
+            );
+            let coverage_line = format!("  covers {coverage} it claims (recorder clock)");
+            assert!(out.lines().any(|line| line == coverage_line), "{out}");
+        }
     }
 
     /// The CAUSE is claimed only on evidence.
