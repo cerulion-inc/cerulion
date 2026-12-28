@@ -5565,6 +5565,7 @@ dependencies = [
 name = "native_ros2_messages"
 version = "2.2.0"
 dependencies = [
+ "cerulion_codegen",
  "cerulion_core",
  "paste",
  "serde_json",
