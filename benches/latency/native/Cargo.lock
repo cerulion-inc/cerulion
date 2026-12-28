@@ -270,10 +270,22 @@ dependencies = [
 ]
 
 [[package]]
+name = "cerulion_codegen"
+version = "2.2.0"
+dependencies = [
+ "serde",
+ "serde_json",
+ "serde_yaml",
+ "thiserror 2.0.20",
+ "tracing",
+]
+
+[[package]]
 name = "cerulion_core"
 version = "2.2.0"
 dependencies = [
  "base64 0.22.1",
+ "cerulion_codegen",
  "cerulion_macros",
  "cerulion_node_abi",
  "cerulion_pairing",
