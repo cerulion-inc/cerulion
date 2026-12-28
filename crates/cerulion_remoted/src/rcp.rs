@@ -1953,7 +1953,14 @@ async fn forward_and_relay(
 }
 
 /// Open a fresh loopback HTTP/1 connection to rcpd.
-async fn connect<B>(addr: SocketAddr) -> Result<hyper::client::conn::http1::SendRequest<B>, String>
+struct ConnectError {
+    message: String,
+    refused: bool,
+}
+
+async fn connect_classified<B>(
+    addr: SocketAddr,
+) -> Result<hyper::client::conn::http1::SendRequest<B>, ConnectError>
 where
     B: hyper::body::Body + Send + 'static,
     B::Data: Send,
@@ -1961,15 +1968,33 @@ where
 {
     let stream = tokio::time::timeout(CONNECT_TIMEOUT, TcpStream::connect(addr))
         .await
-        .map_err(|_| format!("rcpd at {addr} did not accept within {CONNECT_TIMEOUT:?}"))?
-        .map_err(|e| format!("rcpd at {addr}: {e}"))?;
+        .map_err(|_| ConnectError {
+            message: format!("rcpd at {addr} did not accept within {CONNECT_TIMEOUT:?}"),
+            refused: false,
+        })?
+        .map_err(|e| ConnectError {
+            refused: e.kind() == std::io::ErrorKind::ConnectionRefused,
+            message: format!("rcpd at {addr}: {e}"),
+        })?;
     let (sender, conn) = hyper::client::conn::http1::handshake(TokioIo::new(stream))
         .await
-        .map_err(|e| format!("rcpd at {addr}: {e}"))?;
+        .map_err(|e| ConnectError {
+            message: format!("rcpd at {addr}: {e}"),
+            refused: false,
+        })?;
     tokio::spawn(async move {
         let _ = conn.await;
     });
     Ok(sender)
+}
+
+async fn connect<B>(addr: SocketAddr) -> Result<hyper::client::conn::http1::SendRequest<B>, String>
+where
+    B: hyper::body::Body + Send + 'static,
+    B::Data: Send,
+    B::Error: Into<Box<dyn std::error::Error + Send + Sync>>,
+{
+    connect_classified(addr).await.map_err(|e| e.message)
 }
 
 /// POST one admitted message to rcpd. Waits for the response head, within
@@ -2576,6 +2601,10 @@ pub(crate) struct RcpdEstop {
     /// `RestoreOnOvertake` before the drain expires) instead of outlasting the
     /// drain up to [`OPS_ESTOP_CLEAR_WAIT`].
     drain_clear_cutoff: watch::Sender<Option<tokio::time::Instant>>,
+    /// Test seam notified right after [`Self::shut_down`] publishes
+    /// `drain_clear_cutoff` and enters the drain loop.
+    #[cfg(any(test, feature = "test-seam"))]
+    on_drain_start_for_test: Mutex<Option<tokio::sync::oneshot::Sender<()>>>,
 }
 
 /// RAII guard keeping [`RcpdEstop::shut_down`]'s bounded drain waiting while an
@@ -2721,6 +2750,8 @@ impl RcpdEstop {
             in_flight: Arc::new(AtomicUsize::new(0)),
             drain_notify,
             drain_clear_cutoff: watch::channel(None).0,
+            #[cfg(any(test, feature = "test-seam"))]
+            on_drain_start_for_test: Mutex::new(None),
         }
     }
 
@@ -3114,18 +3145,31 @@ impl RcpdEstop {
         *self.stop.borrow()
     }
 
+    /// Notify `tx` once [`Self::shut_down`] has published `drain_clear_cutoff`
+    /// and entered its drain loop.
+    #[cfg(any(test, feature = "test-seam"))]
+    pub(crate) fn set_on_drain_start_for_test(&self, tx: tokio::sync::oneshot::Sender<()>) {
+        *self
+            .on_drain_start_for_test
+            .lock()
+            .unwrap_or_else(PoisonError::into_inner) = Some(tx);
+    }
+
     /// Drain any in-flight `clear-estop` syncs, in-flight `engage-estop`
     /// dispatches, and owed `estop` deliveries within
     /// [`OPS_ESTOP_SHUTDOWN_DRAIN`] (3 s), capping any in-flight committed
     /// `clear_sync`'s remaining wait to [`OPS_ESTOP_SHUTDOWN_CLEAR_CUTOFF`]
     /// (1 s) so its `RestoreOnOvertake` runs with at least 2 s remaining in the
     /// drain for an owed `estop` delivery to reach rcpd before `stop = true` is
-    /// set. Then marks the daemon stopping and waits for any remaining delivery
-    /// task within the rest of [`CONNECT_TIMEOUT`] (5 s total, keeping at least
-    /// [`OPS_ESTOP_DELETE`], 2 s, so a cancelled attempt can `DELETE` its MCP
-    /// session). When nothing is in flight or owed, this returns immediately
-    /// with zero delay. A delivery that rcpd had not answered when cancelled
-    /// logs at error.
+    /// set. Transient delivery failures (including error answers from rcpd)
+    /// keep retrying while drain time remains; only a clearly absent rcpd
+    /// (failed token check or refused TCP connection) stops retrying early
+    /// during drain. Then marks the daemon stopping and waits for any remaining
+    /// delivery task within the rest of [`CONNECT_TIMEOUT`] (5 s total, keeping
+    /// at least [`OPS_ESTOP_DELETE`], 2 s, so a cancelled attempt can `DELETE`
+    /// its MCP session). When nothing is in flight or owed, this returns
+    /// immediately with zero delay. A delivery that rcpd had not answered when
+    /// cancelled logs at error.
     pub(crate) async fn shut_down(&self) {
         self.shut_down_with_bounds(
             OPS_ESTOP_SHUTDOWN_CLEAR_CUTOFF,
@@ -3146,6 +3190,15 @@ impl RcpdEstop {
         let drain_deadline = now + drain_bound.min(total_bound);
         let cutoff_deadline = now + clear_cutoff.min(drain_bound).min(total_bound);
         self.drain_clear_cutoff.send_replace(Some(cutoff_deadline));
+        #[cfg(any(test, feature = "test-seam"))]
+        if let Some(tx) = self
+            .on_drain_start_for_test
+            .lock()
+            .unwrap_or_else(PoisonError::into_inner)
+            .take()
+        {
+            let _ = tx.send(());
+        }
 
         loop {
             let notified = self.drain_notify.notified();
@@ -3256,7 +3309,6 @@ impl Delivery {
         let mut failures = FailureRegimeLatch::new();
         let mut retry_in = self.retry_first;
         loop {
-            let draining = self.draining.borrow().is_some();
             let engages_at_start = self.guard.owing.engages.load(Ordering::Acquire);
             let current_gen = self.fence.max_engage_gen.load(Ordering::Acquire);
             if current_gen > 0
@@ -3270,7 +3322,7 @@ impl Delivery {
             self.guard.attempts += 1;
             let caller = self.engager.header(&self.shared);
             let outcome = match self.target.upstream(caller.clone()) {
-                Err(reason) => Some(Err(reason)),
+                Err(reason) => Some(Err(EstopAttemptError::Absent(reason))),
                 Ok(upstream) => {
                     let outcome = tokio::select! {
                         biased;
@@ -3297,7 +3349,7 @@ impl Delivery {
             let Some(outcome) = outcome else {
                 return;
             };
-            let reason = match outcome {
+            let err = match outcome {
                 Ok(EstopAttemptOutcome::Engaged { graph_acknowledged }) => {
                     let _ = failures.on_success();
                     tracing::warn!(
@@ -3333,22 +3385,28 @@ impl Delivery {
                         }
                     }
                 }
-                Err(reason) => reason,
+                Err(err) => err,
             };
-            log_failure(&mut failures, &self.guard, &caller, &reason);
-            // During shutdown drain, do not enter retry backoff after a failed
-            // attempt: an unreachable or absent rcpd (missing token, refused
-            // connection) must not hold the drain open for the full 3 s.
-            if draining || self.draining.borrow().is_some() {
+            let absent = err.is_absent();
+            log_failure(&mut failures, &self.guard, &caller, err.reason());
+            // During shutdown drain, stop retrying early only when rcpd is
+            // clearly absent (failed token check or refused TCP connection).
+            // Transient failures (including error answers from rcpd) keep
+            // retrying within the remaining drain window.
+            if absent && self.draining.borrow().is_some() {
                 return;
             }
-            tokio::select! {
-                () = tokio::time::sleep(retry_in) => {}
-                // If shutdown drain starts while sleeping in backoff after an
-                // earlier failure, wake immediately for one final attempt (and
-                // exit immediately if it still fails).
-                () = wait_draining(&mut self.draining) => {}
-                () = stopping_or_cancelled(&mut self.stop, &mut self.cancel_epoch, self.start_cancel_epoch) => return,
+            if absent {
+                tokio::select! {
+                    () = tokio::time::sleep(retry_in) => {}
+                    () = wait_draining(&mut self.draining) => return,
+                    () = stopping_or_cancelled(&mut self.stop, &mut self.cancel_epoch, self.start_cancel_epoch) => return,
+                }
+            } else {
+                tokio::select! {
+                    () = tokio::time::sleep(retry_in) => {}
+                    () = stopping_or_cancelled(&mut self.stop, &mut self.cancel_epoch, self.start_cancel_epoch) => return,
+                }
             }
             retry_in = retry_in.saturating_mul(2).min(self.retry_cap);
         }
@@ -3424,12 +3482,32 @@ enum EstopAttemptOutcome {
     Superseded,
 }
 
+enum EstopAttemptError {
+    /// rcpd is clearly absent (token check failed or TCP connect refused).
+    Absent(String),
+    /// A transient failure (rcpd error answer, HTTP error, timeout, reset,
+    /// lost session) that should keep retrying while drain time remains.
+    Transient(String),
+}
+
+impl EstopAttemptError {
+    fn is_absent(&self) -> bool {
+        matches!(self, Self::Absent(_))
+    }
+
+    fn reason(&self) -> &str {
+        match self {
+            Self::Absent(msg) | Self::Transient(msg) => msg,
+        }
+    }
+}
+
 async fn estop_session(
     upstream: &Upstream,
     reason: &str,
     answer_timeout: Duration,
     estop_gen: Option<&str>,
-) -> Result<EstopAttemptOutcome, String> {
+) -> Result<EstopAttemptOutcome, EstopAttemptError> {
     let initialize = json!({
         "jsonrpc": "2.0",
         "id": OPS_ESTOP_INITIALIZE_ID,
@@ -3442,8 +3520,10 @@ async fn estop_session(
     });
     let answer = ops_estop_post(upstream, &initialize, answer_timeout, None)
         .await?
-        .ok_or_else(|| "rcpd answered initialize with no body".to_string())?;
-    rpc_result(&answer, "initialize")?;
+        .ok_or_else(|| {
+            EstopAttemptError::Transient("rcpd answered initialize with no body".to_string())
+        })?;
+    rpc_result(&answer, "initialize").map_err(EstopAttemptError::Transient)?;
     record_protocol(upstream, initialize.get("id"), &answer);
     let initialized = json!({ "jsonrpc": "2.0", "method": "notifications/initialized" });
     ops_estop_post(upstream, &initialized, answer_timeout, None).await?;
@@ -3455,8 +3535,11 @@ async fn estop_session(
     });
     let answer = ops_estop_post(upstream, &call, answer_timeout, estop_gen)
         .await?
-        .ok_or_else(|| "rcpd answered the estop call with no body".to_string())?;
-    estop_attempt_outcome(&rpc_result(&answer, ESTOP_TOOL)?)
+        .ok_or_else(|| {
+            EstopAttemptError::Transient("rcpd answered the estop call with no body".to_string())
+        })?;
+    let result = rpc_result(&answer, ESTOP_TOOL).map_err(EstopAttemptError::Transient)?;
+    estop_attempt_outcome(&result).map_err(EstopAttemptError::Transient)
 }
 
 enum EstopClearSessionErr {
@@ -3640,6 +3723,7 @@ fn rpc_result(answer: &[u8], method: &str) -> Result<Value, String> {
 #[derive(Debug)]
 enum OpsEstopPostErr {
     ShuttingDown,
+    ConnectionRefused(String),
     Other(String),
 }
 
@@ -3647,7 +3731,9 @@ impl From<OpsEstopPostErr> for EstopClearSessionErr {
     fn from(err: OpsEstopPostErr) -> Self {
         match err {
             OpsEstopPostErr::ShuttingDown => Self::ShuttingDown,
-            OpsEstopPostErr::Other(msg) => Self::Other(msg),
+            OpsEstopPostErr::ConnectionRefused(msg) | OpsEstopPostErr::Other(msg) => {
+                Self::Other(msg)
+            }
         }
     }
 }
@@ -3661,22 +3747,22 @@ impl From<OpsEstopPostErr> for EstopClearSessionErr {
 ///
 /// # Errors
 ///
-/// Why rcpd gave no answer: no connection, an HTTP error status, a lost
-/// session, a body cut off or past the relay bound, or no head or answer in
-/// time.
+/// A refused TCP connect (`Absent`) or any other HTTP/protocol/timeout failure
+/// (`Transient`).
 async fn ops_estop_post(
     upstream: &Upstream,
     message: &Value,
     answer_timeout: Duration,
     estop_gen: Option<&str>,
-) -> Result<Option<Vec<u8>>, String> {
+) -> Result<Option<Vec<u8>>, EstopAttemptError> {
     ops_estop_post_with_shutdown(upstream, message, answer_timeout, estop_gen, None, None)
         .await
         .map_err(|err| match err {
             OpsEstopPostErr::ShuttingDown => {
                 unreachable!("ops_estop_post passed no shutdown flag")
             }
-            OpsEstopPostErr::Other(msg) => msg,
+            OpsEstopPostErr::ConnectionRefused(msg) => EstopAttemptError::Absent(msg),
+            OpsEstopPostErr::Other(msg) => EstopAttemptError::Transient(msg),
         })
 }
 
@@ -3742,9 +3828,15 @@ async fn ops_estop_post_inner(
         .body(Full::new(Bytes::from(message.to_string())))
         .map_err(|e| OpsEstopPostErr::Other(format!("cannot build the rcpd request: {e}")))?;
     let head = async {
-        let mut sender = connect::<Full<Bytes>>(upstream.addr)
+        let mut sender = connect_classified::<Full<Bytes>>(upstream.addr)
             .await
-            .map_err(OpsEstopPostErr::Other)?;
+            .map_err(|err| {
+                if err.refused {
+                    OpsEstopPostErr::ConnectionRefused(err.message)
+                } else {
+                    OpsEstopPostErr::Other(err.message)
+                }
+            })?;
         after_connect();
         if let Some((lease, seen_seq)) = overtake {
             if lease.engage_seq() != seen_seq || lease.holds() {

@@ -506,6 +506,14 @@ pub(crate) struct CoreTeardown {
 }
 
 impl CoreTeardown {
+    /// Notify `tx` once `RcpdEstop::shut_down` enters its drain loop.
+    #[cfg(any(test, feature = "test-seam"))]
+    pub(crate) fn set_on_rcpd_drain_start_for_test(&self, tx: tokio::sync::oneshot::Sender<()>) {
+        if let Some(rcpd_estop) = &self.rcpd_estop {
+            rcpd_estop.set_on_drain_start_for_test(tx);
+        }
+    }
+
     /// Drain any in-flight `clear-estop` sync, in-flight `engage-estop`, and
     /// owed `estop` delivery to rcpd within [`crate::rcp::CONNECT_TIMEOUT`],
     /// stop the epoch poller, and drop the ops plane.

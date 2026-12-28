@@ -681,6 +681,8 @@ impl RemotePlane {
             device_key,
             #[cfg(any(test, feature = "test-seam"))]
             before_outbound_drop_for_test: None,
+            #[cfg(any(test, feature = "test-seam"))]
+            on_rcpd_drain_start_for_test: None,
         })
     }
 }
@@ -700,9 +702,22 @@ pub struct BoundPlane {
         tokio::sync::oneshot::Sender<()>,
         tokio::sync::oneshot::Receiver<()>,
     )>,
+    #[cfg(any(test, feature = "test-seam"))]
+    on_rcpd_drain_start_for_test: Option<tokio::sync::oneshot::Sender<()>>,
 }
 
 impl BoundPlane {
+    /// Notify `started` once `RcpdEstop::shut_down` has published its drain
+    /// cutoff and entered the shutdown drain loop.
+    #[cfg(any(test, feature = "test-seam"))]
+    pub fn with_on_rcpd_drain_start_for_test(
+        mut self,
+        started: tokio::sync::oneshot::Sender<()>,
+    ) -> Self {
+        self.on_rcpd_drain_start_for_test = Some(started);
+        self
+    }
+
     /// Pause `serve()` right after `serve_core` returns, before `drop(outbound)`
     /// and `endpoint.close()`, so tests can observe post-stop act-verb refusal
     /// and working `engage-estop` on already-open connections before QUIC close.
@@ -745,6 +760,8 @@ impl BoundPlane {
             device_key,
             #[cfg(any(test, feature = "test-seam"))]
             before_outbound_drop_for_test,
+            #[cfg(any(test, feature = "test-seam"))]
+            on_rcpd_drain_start_for_test,
         } = self;
         // Principle #8: serving and outbound mirrors use the same iceoryx2 node
         // and the same device endpoint.
@@ -925,6 +942,10 @@ impl BoundPlane {
             );
         }
         if let Some(teardown) = teardown {
+            #[cfg(any(test, feature = "test-seam"))]
+            if let Some(started) = on_rcpd_drain_start_for_test {
+                teardown.set_on_rcpd_drain_start_for_test(started);
+            }
             teardown.finish().await;
         }
         outbound_res?;

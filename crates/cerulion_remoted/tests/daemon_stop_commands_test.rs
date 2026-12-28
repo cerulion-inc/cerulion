@@ -922,6 +922,8 @@ struct StandInRcpd {
     addr: std::net::SocketAddr,
     estopped: Arc<std::sync::atomic::AtomicBool>,
     estop_calls: Arc<std::sync::atomic::AtomicUsize>,
+    fail_next_estop: Arc<std::sync::atomic::AtomicBool>,
+    hold_next_estop: Arc<std::sync::atomic::AtomicBool>,
     clear_arrived: Arc<tokio::sync::Notify>,
     release_clear: Arc<tokio::sync::Notify>,
     estop_arrived: Arc<tokio::sync::Notify>,
@@ -939,6 +941,8 @@ impl StandInRcpd {
         let addr = listener.local_addr().unwrap();
         let estopped = Arc::new(AtomicBool::new(false));
         let estop_calls = Arc::new(AtomicUsize::new(0));
+        let fail_next_estop = Arc::new(AtomicBool::new(false));
+        let hold_next_estop = Arc::new(AtomicBool::new(false));
         let clear_arrived = Arc::new(tokio::sync::Notify::new());
         let release_clear = Arc::new(tokio::sync::Notify::new());
         let estop_arrived = Arc::new(tokio::sync::Notify::new());
@@ -947,6 +951,8 @@ impl StandInRcpd {
 
         let estopped_srv = Arc::clone(&estopped);
         let estop_calls_srv = Arc::clone(&estop_calls);
+        let fail_next_estop_srv = Arc::clone(&fail_next_estop);
+        let hold_next_estop_srv = Arc::clone(&hold_next_estop);
         let clear_arrived_srv = Arc::clone(&clear_arrived);
         let release_clear_srv = Arc::clone(&release_clear);
         let estop_arrived_srv = Arc::clone(&estop_arrived);
@@ -960,6 +966,8 @@ impl StandInRcpd {
                         let Ok((mut stream, _)) = accepted else { break };
                         let estopped = Arc::clone(&estopped_srv);
                         let estop_calls = Arc::clone(&estop_calls_srv);
+                        let fail_next_estop = Arc::clone(&fail_next_estop_srv);
+                        let hold_next_estop = Arc::clone(&hold_next_estop_srv);
                         let clear_arrived = Arc::clone(&clear_arrived_srv);
                         let release_clear = Arc::clone(&release_clear_srv);
                         let estop_arrived = Arc::clone(&estop_arrived_srv);
@@ -1034,11 +1042,21 @@ impl StandInRcpd {
                             }
                             if req.contains("\"name\":\"estop\"") {
                                 estop_arrived.notify_one();
-                                if hold_estop {
+                                if hold_estop || hold_next_estop.swap(false, Ordering::SeqCst) {
                                     release_estop.notified().await;
                                 }
-                                estopped.store(true, Ordering::SeqCst);
                                 estop_calls.fetch_add(1, Ordering::SeqCst);
+                                if fail_next_estop.swap(false, Ordering::SeqCst) {
+                                    let body = r#"{"jsonrpc":"2.0","id":1,"error":{"code":-32603,"message":"transient rcpd failure"}}"#;
+                                    let resp = format!(
+                                        "HTTP/1.1 200 OK\r\ncontent-type: application/json\r\ncontent-length: {}\r\n\r\n{}",
+                                        body.len(),
+                                        body
+                                    );
+                                    let _ = stream.write_all(resp.as_bytes()).await;
+                                    return;
+                                }
+                                estopped.store(true, Ordering::SeqCst);
                                 let body = r#"{"jsonrpc":"2.0","id":1,"result":{"content":[{"type":"text","text":"{\"estopped\":true,\"graph_acknowledged\":true}"}]}}"#;
                                 let resp = format!(
                                     "HTTP/1.1 200 OK\r\ncontent-type: application/json\r\ncontent-length: {}\r\n\r\n{}",
@@ -1057,6 +1075,8 @@ impl StandInRcpd {
             addr,
             estopped,
             estop_calls,
+            fail_next_estop,
+            hold_next_estop,
             clear_arrived,
             release_clear,
             estop_arrived,
@@ -1419,6 +1439,197 @@ async fn daemon_shutdown_cuts_off_slow_overtaken_clear_sync_held_past_drain_and_
     );
 
     // Release the held response so the client task cleans up cleanly.
+    rcpd.release_clear.notify_one();
+    let _ = bounded("clear-estop call settles", clear_task).await;
+    bounded("desk close", desk.close()).await;
+    rcpd.stop().await;
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+#[serial]
+async fn daemon_shutdown_retries_transiently_failed_reengage_during_drain_and_leaves_rcpd_engaged()
+{
+    use std::sync::atomic::Ordering;
+
+    const ROBOT_SEED_RETRY: u8 = 0x97;
+    const DESK_SEED_RETRY: u8 = 0x98;
+
+    let root = tempfile::tempdir().unwrap();
+    provision(
+        root.path(),
+        public(ROBOT_SEED_RETRY),
+        &[public(DESK_SEED_RETRY)],
+    );
+    // Hold estop_clear past the 1 s cutoff so RestoreOnOvertake runs during
+    // shutdown drain, and fail the first re-engage estop with a JSON-RPC error
+    // so the drain must retry it within the remaining 2 s drain window.
+    let rcpd = StandInRcpd::start(true, false).await;
+    let mut config = RemotedConfig::from_state_root(root.path(), RelayConfig::Disabled, false);
+    config.rcp.addr = rcpd.addr;
+    std::fs::write(&config.rcp.token_file, "CERULION_RCP_TOKEN=test-token\n").unwrap();
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::PermissionsExt;
+        std::fs::set_permissions(
+            &config.rcp.token_file,
+            std::fs::Permissions::from_mode(0o600),
+        )
+        .unwrap();
+    }
+    let latch_path = config.estop_latch_file.clone();
+
+    let (drain_started_tx, drain_started_rx) = oneshot::channel::<()>();
+    let bound = bounded(
+        "bind daemon plane",
+        config.daemon_plane().bind(&MemoryKeys {
+            seed: ROBOT_SEED_RETRY,
+        }),
+    )
+    .await
+    .expect("daemon plane binds")
+    .with_on_rcpd_drain_start_for_test(drain_started_tx);
+    let robot_addr = loopback_addr(bound.endpoint_id(), &bound.bound_sockets());
+
+    let (stop_tx, stop_rx) = oneshot::channel::<()>();
+    let serve_task = tokio::spawn(async move {
+        bound
+            .serve(async move {
+                let _ = stop_rx.await;
+            })
+            .await
+    });
+
+    let desk = disabled_endpoint([DESK_SEED_RETRY; 32]).await;
+    let (conn1, mut client1) = open_ops_client(&desk, robot_addr.clone()).await;
+    let (conn2, mut client2) = open_ops_client(&desk, robot_addr).await;
+
+    // 1. Engage e-stop and wait for stand-in rcpd to latch.
+    let engaged = bounded(
+        "initial engage-estop",
+        tokio::task::spawn_blocking(move || {
+            let res = client1.call("engage-estop", serde_json::json!({})).unwrap();
+            (client1, res)
+        }),
+    )
+    .await
+    .unwrap();
+    let mut client1 = engaged.0;
+    assert_eq!(engaged.1["engaged"], true);
+    bounded("initial estop reaches rcpd", rcpd.estop_arrived.notified()).await;
+    assert_eq!(rcpd.estop_calls.load(Ordering::SeqCst), 1);
+
+    // 2. Start clear-estop; estop_clear reaches rcpd and clears it, held until
+    //    after daemon shutdown.
+    let clear_task =
+        tokio::task::spawn_blocking(move || client1.call("clear-estop", serde_json::json!({})));
+    bounded("estop_clear reaches rcpd", rcpd.clear_arrived.notified()).await;
+    assert!(
+        !rcpd.estopped.load(Ordering::SeqCst),
+        "stand-in rcpd observed estop_clear"
+    );
+
+    // 3. Hold and fail the next estop call so the overtaking engage-estop's
+    //    first delivery attempt cannot fail or retry before shutdown drain.
+    rcpd.hold_next_estop.store(true, Ordering::SeqCst);
+    rcpd.fail_next_estop.store(true, Ordering::SeqCst);
+    let overtake = bounded(
+        "overtaking engage-estop",
+        tokio::task::spawn_blocking(move || {
+            client2
+                .call("engage-estop", serde_json::json!({"reason": "overtake"}))
+                .unwrap()
+        }),
+    )
+    .await
+    .unwrap();
+    assert_eq!(overtake["engaged"], true);
+    assert!(latch_path.exists());
+    bounded(
+        "overtaking re-engage arrives at stand-in and is held",
+        rcpd.estop_arrived.notified(),
+    )
+    .await;
+    assert!(
+        !rcpd.estopped.load(Ordering::SeqCst),
+        "re-engage must still be held before shutdown starts"
+    );
+    assert_eq!(
+        rcpd.estop_calls.load(Ordering::SeqCst),
+        1,
+        "re-engage must not have completed before shutdown starts"
+    );
+
+    // 4. Trigger real daemon shutdown and wait for RcpdEstop::shut_down() to
+    //    enter its drain loop before releasing the held re-engage to fail once.
+    let shutdown_started = Instant::now();
+    stop_tx.send(()).unwrap();
+    bounded("conn1 closed by shutdown", conn1.closed()).await;
+    bounded("conn2 closed by shutdown", conn2.closed()).await;
+    bounded("rcpd shutdown drain started", drain_started_rx)
+        .await
+        .expect("drain start seam notified");
+    assert!(
+        !serve_task.is_finished(),
+        "daemon must be blocked in shutdown drain while clear_sync and re-engage are held"
+    );
+    assert!(
+        !rcpd.estopped.load(Ordering::SeqCst),
+        "rcpd must still be unlatched when drain begins"
+    );
+    assert!(
+        rcpd.fail_next_estop.load(Ordering::SeqCst),
+        "transient failure must not have been consumed before drain"
+    );
+    assert_eq!(
+        rcpd.estop_calls.load(Ordering::SeqCst),
+        1,
+        "no re-engage response may have been sent before drain"
+    );
+
+    // Release the held re-engage during drain: it receives the transient
+    // JSON-RPC error (call #2), and Delivery::run must retry (call #3) and
+    // latch rcpd within the drain before BoundPlane::serve exits.
+    rcpd.release_estop.notify_one();
+    bounded(
+        "retried re-engage arrives at stand-in during drain",
+        rcpd.estop_arrived.notified(),
+    )
+    .await;
+    assert!(
+        !serve_task.is_finished(),
+        "retried re-engage must happen during shutdown drain before serve exits"
+    );
+
+    bounded(
+        "daemon serve finishes after retrying transiently failed re-engage",
+        serve_task,
+    )
+    .await
+    .unwrap()
+    .expect("daemon BoundPlane::serve returned Ok");
+    let shutdown_elapsed = shutdown_started.elapsed();
+    assert!(
+        shutdown_elapsed < Duration::from_secs(5),
+        "daemon shutdown with fail-once re-engage must stay within the 5 s rcpd share, took {shutdown_elapsed:?}"
+    );
+    assert!(
+        !rcpd.fail_next_estop.load(Ordering::SeqCst),
+        "transient failure must have been consumed during drain"
+    );
+    assert!(
+        rcpd.estopped.load(Ordering::SeqCst),
+        "rcpd must be engaged before daemon exits after retrying a single transient failure during drain"
+    );
+    assert!(
+        rcpd.estop_calls.load(Ordering::SeqCst) >= 3,
+        "expected initial estop (1) + failed re-engage during drain (2) + retried re-engage during drain (3) (+ optional RestoreOnOvertake), got {}",
+        rcpd.estop_calls.load(Ordering::SeqCst)
+    );
+    assert!(
+        latch_path.exists(),
+        "estop.latch must remain engaged on disk"
+    );
+
     rcpd.release_clear.notify_one();
     let _ = bounded("clear-estop call settles", clear_task).await;
     bounded("desk close", desk.close()).await;

@@ -950,7 +950,11 @@ through `notifier.sync()`, `clear_sync`, and `RestoreOnOvertake`), in-flight
 During drain, any in-flight `clear_sync`'s remaining wait is capped to
 `OPS_ESTOP_SHUTDOWN_CLEAR_CUTOFF` (1 s) so its `RestoreOnOvertake` runs with at
 least 2 s remaining in the drain window for an owed `estop` delivery to reach
-rcpd before exit (without rolling back the committed clear). It then sets
+rcpd before exit (without rolling back the committed clear). Transient delivery
+failures (including error answers from rcpd) keep retrying while drain time
+remains; only a clearly absent rcpd (failed token check or refused TCP
+connection) stops retrying early during drain so an absent rcpd does not hold
+teardown open. It then sets
 `stop = true` and awaits any still-running delivery task within the remaining
 share of `CONNECT_TIMEOUT` (5 s total, leaving at least `OPS_ESTOP_DELETE`,
 2 s, for session `DELETE`), keeping total teardown inside `DEFAULT_HARD_EXIT`
