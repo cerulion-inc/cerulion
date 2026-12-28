@@ -4682,11 +4682,18 @@ mod tests {
 
     #[test]
     fn f7_non_utf8_bag_path_flag_omits_command_on_all_platforms() {
+        let mut utf8_inputs = base_inputs();
+        utf8_inputs.bag_path = "bag.mcap".to_string();
+        utf8_inputs.bag_path_utf8 = true;
+        let utf8_report = evaluate_bag_info(utf8_inputs);
+        assert_eq!(utf8_report.next_step.action, NextStepAction::ResimVerify);
+        assert!(utf8_report.next_step.command.is_some());
+
         let mut inputs = base_inputs();
         inputs.bag_path = "bag_\u{fffd}.mcap".to_string();
         inputs.bag_path_utf8 = false;
-        let report = build_report(inputs);
-        assert_eq!(report.next_step.action, NextStepAction::Resim);
+        let report = evaluate_bag_info(inputs);
+        assert_eq!(report.next_step.action, NextStepAction::ResimVerify);
         assert!(
             report.next_step.command.is_none(),
             "non-UTF-8 path must omit lossy command, got: {:?}",
