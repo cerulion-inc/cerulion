@@ -6546,6 +6546,8 @@ pub fn bag_record_with_manager(
     // this the manifest would stamp `None` — no claim — over a topic selection
     // that was in fact made on mirror evidence, possibly timed out. This verb
     // did its own gather; the bag records what that gather actually settled.
+    // With discovery ON the recorder gathers again, and an incomplete verdict
+    // here still stands: it is the one that selected the initial topics.
     config.mirrors_established = Some(mirrors_established);
     // The recorder's OWN status topic is off: this verb reports through its
     // summary and `tracing`, and a status publisher would put a `/bagd/status`

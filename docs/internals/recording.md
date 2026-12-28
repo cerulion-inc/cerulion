@@ -76,9 +76,11 @@ backpressure. A tap registers only after a frame with a valid header names its
 schema. A tap that never sees one receives a placeholder at finalization. Each
 file opens with its nonempty schema catalog, including on rotation. A late
 registration that changes the catalog appends a full copy before its first
-message, so a killed recorder still leaves the definition. A later copy that
-carries a type but not its earlier hash binding withdraws the binding; the
-reader merges copies in file order. Earlier definitions take
+message, so a killed recorder still leaves the definition. The reader
+merges copies in file order, and a version 1 copy only ever adds. A binding the
+new catalog drops is taken back by a separate version 2 copy that holds nothing
+but its `withdrawn` list, so a reader that knows only version 1 skips that copy
+and keeps every definition. Earlier definitions take
 precedence. At registration, recheck every channel against the merged
 catalog without changing its wire identity, including channels queued for
 the writer. If a definition disagrees with a wire hash, omit the
@@ -236,6 +238,10 @@ keyed by type NAME. So the recorder's resolver (`src/schema_resolve.rs`):
   and never a daemon spawn: a recorder must not inherit a desk-interactive
   wait, and a structural source-walk in `schema_resolve.rs` pins the verb
   choice;
+- gives each topic its own budget, counted from when the recorder asks about it.
+  A late channel whose hash this machine cannot name asks again and waits for
+  the answer with its frames staged, never blocking the drain. The wait ends
+  with an answer, the budget, an unreachable daemon or a full staging buffer;
 - can name a channel only before registration. A later answer cannot
   change that channel's descriptor (section 2).
 
@@ -289,9 +295,15 @@ by definition and must stay so:
   Discovery also checks the transport marker before admitting a new topic.
   A marker without attribution reports `remote_mirror` with origin unavailable.
   A marker read error reports `attach_failed` and leaves the tap slot free.
-  Each discovered tap acquires a local observation lease before opening the
-  subscriber. The subscriber drops first. This prevents a network injector
-  from replacing a local publisher while the recorder holds the tap.
+  A caller that chose the topics from its own incomplete gather keeps
+  `Some(false)`, whatever the recorder's gather settles.
+- A discovered tap identifies its source before it drains a frame
+  (`SourceGuard`). A local publisher gets a local observation lease, held until
+  after the subscriber drops, so no network injector can replace it. The run's
+  own network ingress is recorded, pinned to its publisher id, so a mirror that
+  later takes the name is not. A topic with subscribers only takes no lease,
+  which would refuse the ingress it waits for; its source is identified when a
+  producer attaches, and the tap is released if that is another robot's mirror.
 - `all_channels_exact` is deprecated in place; readers consult `replay_grade`.
 - Replay's side of the contract: a recorded topic outside the bag's embedded
   graph marked `source: discovered` lands in the unmodelled class and is

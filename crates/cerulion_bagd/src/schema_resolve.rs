@@ -89,8 +89,7 @@
 //! a daemon on the machine being recorded. A cold plane simply yields R5.
 
 use std::collections::{BTreeMap, BTreeSet};
-use std::sync::mpsc::{Receiver, Sender};
-use std::sync::{Arc, Mutex};
+use std::sync::{Arc, Condvar, Mutex, MutexGuard, PoisonError};
 use std::time::{Duration, Instant};
 
 use cerulion_core::codegen::{
@@ -817,7 +816,8 @@ pub(crate) trait SchemaOracle: Send {
 
 /// What the resolver needs to run.
 pub(crate) struct ResolverInputs {
-    /// The demand budget — how long the resolver keeps TRYING. Zero means the
+    /// The demand budget: how long the resolver keeps TRYING for one topic,
+    /// counted from the moment it is asked about that topic. Zero means the
     /// networked rungs are off entirely (the local corpus is still built, so R1
     /// still upgrades descriptors).
     pub(crate) budget: Duration,
@@ -829,24 +829,103 @@ pub(crate) struct ResolverInputs {
     /// Opens the netd seam. An `Err` means the networked rungs are unavailable
     /// and the ladder falls through to R5, which is a NORMAL outcome on a robot
     /// with no daemon running — never an error the recording reports.
-    pub(crate) open_oracle: Box<dyn FnOnce() -> Result<Box<dyn SchemaOracle>, String> + Send>,
+    pub(crate) open_oracle: Box<dyn FnMut() -> Result<Box<dyn SchemaOracle>, String> + Send>,
+}
+
+/// The topics the resolver is asking about, shared with the recorder.
+#[derive(Default)]
+struct Wanted {
+    /// Topic → when to stop asking. A topic leaves on an answer or on its
+    /// deadline.
+    until: BTreeMap<String, Instant>,
+    closed: bool,
+}
+
+#[derive(Default)]
+struct WantedTopics {
+    state: Mutex<Wanted>,
+    changed: Condvar,
+}
+
+impl WantedTopics {
+    // Every update leaves `Wanted` consistent, so a poisoned lock is usable.
+    fn lock(&self) -> MutexGuard<'_, Wanted> {
+        self.state.lock().unwrap_or_else(PoisonError::into_inner)
+    }
+
+    /// Block until there is a topic to ask about. `None` once the recorder is
+    /// gone.
+    fn next_round(&self) -> Option<Vec<String>> {
+        let mut state = self.lock();
+        loop {
+            if state.closed {
+                return None;
+            }
+            let now = Instant::now();
+            state.until.retain(|_, until| now < *until);
+            if !state.until.is_empty() {
+                return Some(state.until.keys().cloned().collect());
+            }
+            state = self
+                .changed
+                .wait(state)
+                .unwrap_or_else(PoisonError::into_inner);
+        }
+    }
+
+    /// Pace retry rounds. The recorder shares ONE `cerulion-netd` with every
+    /// other consumer on the machine, so without this a topic no robot serves
+    /// would put the resolver into a tight catalog round trip.
+    fn pause_between_rounds(&self) {
+        let state = self.lock();
+        let _state = self
+            .changed
+            .wait_timeout_while(state, RESOLVER_RETRY_INTERVAL, |s| !s.closed)
+            .unwrap_or_else(PoisonError::into_inner);
+    }
+
+    /// Whether this topic's budget is still running and the recorder is alive.
+    fn is_open(&self, topic: &str) -> bool {
+        let state = self.lock();
+        !state.closed
+            && state
+                .until
+                .get(topic)
+                .is_some_and(|until| Instant::now() < *until)
+    }
+
+    fn stop_asking(&self, topics: &[String]) {
+        let mut state = self.lock();
+        for topic in topics {
+            state.until.remove(topic);
+        }
+    }
 }
 
 /// A handle on the background resolver.
 pub(crate) struct SchemaResolver {
     answers: Arc<Mutex<Arc<ResolverAnswers>>>,
-    topics_tx: Option<Sender<String>>,
+    wanted: Arc<WantedTopics>,
+    budget: Duration,
 }
 
 impl SchemaResolver {
     /// Start the resolver over `topics`, returning IMMEDIATELY.
     pub(crate) fn start(inputs: ResolverInputs, topics: Vec<String>) -> Self {
         let answers = Arc::new(Mutex::new(Arc::new(ResolverAnswers::default())));
-        let (topics_tx, topics_rx) = std::sync::mpsc::channel::<String>();
-        let shared = Arc::clone(&answers);
+        let budget = inputs.budget;
+        let wanted = Arc::new(WantedTopics::default());
+        let resolver = Self {
+            answers: Arc::clone(&answers),
+            wanted: Arc::clone(&wanted),
+            budget,
+        };
+        for topic in &topics {
+            resolver.note_topic(topic);
+        }
         if let Err(e) = std::thread::Builder::new()
             .name("bagd-schema-resolver".to_string())
-            .spawn(move || run_resolver(inputs, topics, topics_rx, shared))
+            .spawn(move || run_resolver(inputs, &wanted, &answers))
         {
             tracing::warn!(
                 error = %e,
@@ -854,10 +933,7 @@ impl SchemaResolver {
                  cannot name from the graph will record hash-only"
             );
         }
-        Self {
-            answers,
-            topics_tx: Some(topics_tx),
-        }
+        resolver
     }
 
     /// The latest published answers. Holds the lock for a pointer clone ONLY.
@@ -870,38 +946,41 @@ impl SchemaResolver {
         }
     }
 
-    /// Tell the resolver about a topic discovered AFTER arm time.
+    /// Ask about a topic for one demand budget, counted from this call.
     ///
     /// Load-bearing, not a refinement: the dynamically-registered producers
-    /// that live discovery exists to record are found by the RESCAN, so a
-    /// resolver that only ever saw the arm-time set would be inert on exactly
-    /// the path this feature is for. A closed channel (the resolver finished)
-    /// is a silent no-op.
+    /// that live discovery exists to record are found by the RESCAN, often after
+    /// the arm-time topics' budget is spent. Asking again restarts the budget.
     pub(crate) fn note_topic(&self, topic: &str) {
-        if let Some(tx) = &self.topics_tx {
-            let _ = tx.send(topic.to_string());
+        if self.budget.is_zero() {
+            return;
         }
+        let until = Instant::now() + self.budget;
+        self.wanted.lock().until.insert(topic.to_string(), until);
+        self.wanted.changed.notify_all();
+    }
+
+    /// Whether an answer for this topic can still arrive.
+    pub(crate) fn is_asking(&self, topic: &str) -> bool {
+        self.wanted.is_open(topic)
     }
 }
 
 impl Drop for SchemaResolver {
     fn drop(&mut self) {
-        // Dropping the sender is how the worker learns nothing more is coming;
-        // it also exits on its own budget. Deliberately NOT joined: a recorder
-        // must never wait on a diagnostic thread at teardown, and the worker
-        // holds nothing the process needs back.
-        self.topics_tx = None;
+        // Wakes the worker so it exits. Deliberately NOT joined: a recorder must
+        // never wait on a diagnostic thread at teardown, and the worker holds
+        // nothing the process needs back.
+        self.wanted.lock().closed = true;
+        self.wanted.changed.notify_all();
     }
 }
 
 fn run_resolver(
-    inputs: ResolverInputs,
-    seed_topics: Vec<String>,
-    topics_rx: Receiver<String>,
-    shared: Arc<Mutex<Arc<ResolverAnswers>>>,
+    mut inputs: ResolverInputs,
+    wanted: &WantedTopics,
+    shared: &Mutex<Arc<ResolverAnswers>>,
 ) {
-    let deadline = Instant::now() + inputs.budget;
-
     // Step 1 — the LOCAL corpus, parsed ONCE and published immediately. This is
     // R1, and it needs no network at all: a machine with no netd still gets its
     // `"unknown"` channels named AND their `wire_fixed_size` derived.
@@ -914,7 +993,7 @@ fn run_resolver(
         "bagd schema resolver: local corpus ready"
     );
     publish(
-        &shared,
+        shared,
         local_corpus.clone(),
         local_corpus.clone(),
         BTreeMap::new(),
@@ -924,21 +1003,6 @@ fn run_resolver(
     if inputs.budget.is_zero() {
         return;
     }
-
-    // Step 2 — open the netd seam. An absent netd is a NORMAL outcome: the
-    // recorder never starts one (see `NetdClient::connect_existing`).
-    let mut oracle = match (inputs.open_oracle)() {
-        Ok(o) => o,
-        Err(e) => {
-            tracing::debug!(
-                reason = %e,
-                "bagd schema resolver: no reachable cerulion-netd, so the demand rungs are \
-                 unavailable — channels this machine's own corpus cannot name will record \
-                 hash-only (see record_coverage.json's schema_source)"
-            );
-            return;
-        }
-    };
 
     // Step 3 — a catalog fan-out names the types, then one schema query per
     // still-UNANSWERED topic. Every answer's CLOSURE is folded into the
@@ -953,27 +1017,36 @@ fn run_resolver(
     // which is the coldest netd's discovery plane is ever going to be, and the
     // dynamically-registered producers that live discovery exists to record
     // arrive later still (`note_topic`). So a topic leaves `todo` only when it
-    // has been ANSWERED; anything else is retried on the next round, paced by
-    // `RESOLVER_RETRY_INTERVAL` so the retry can never become a spin against the
-    // one daemon this machine shares.
-    let mut wanted: BTreeSet<String> = seed_topics.into_iter().collect();
+    // has been ANSWERED or its own budget is spent; anything else is retried on
+    // the next round, paced by `RESOLVER_RETRY_INTERVAL` so the retry can never
+    // become a spin against the one daemon this machine shares.
+    //
+    // The budget is PER TOPIC, so one discovered after the arm-time topics'
+    // budget is spent still gets its own. With nothing to ask, the thread waits.
+    let mut connection: Option<Box<dyn SchemaOracle>> = None;
     let mut candidates: BTreeMap<String, DemandCandidate> = BTreeMap::new();
     let mut served_docs: BTreeMap<String, SchemaDoc> = BTreeMap::new();
-    let mut answered: BTreeSet<String> = BTreeSet::new();
     let mut rounds = 0usize;
 
-    while Instant::now() < deadline {
-        wanted.extend(topics_rx.try_iter());
-        let todo: Vec<String> = wanted
-            .iter()
-            .filter(|t| !answered.contains(*t))
-            .cloned()
-            .collect();
-        if todo.is_empty() {
-            let left = deadline.saturating_duration_since(Instant::now());
-            std::thread::sleep(RESOLVER_IDLE_POLL.min(left));
-            continue;
-        }
+    while let Some(todo) = wanted.next_round() {
+        let oracle = match &mut connection {
+            Some(open) => open,
+            // An absent netd is a NORMAL outcome: the recorder never starts one
+            // (see `NetdClient::connect_existing`). The next topic tries again.
+            closed => match (inputs.open_oracle)() {
+                Ok(open) => closed.insert(open),
+                Err(e) => {
+                    tracing::debug!(
+                        reason = %e,
+                        "bagd schema resolver: no reachable cerulion-netd, so the demand rungs \
+                         are unavailable: channels this machine's own corpus cannot name will \
+                         record hash-only (see record_coverage.json's schema_source)"
+                    );
+                    wanted.stop_asking(&todo);
+                    continue;
+                }
+            },
+        };
 
         rounds += 1;
         let catalogs = match oracle.catalog() {
@@ -984,7 +1057,7 @@ fn run_resolver(
                 // the budget is FOR — and the sleep below is what keeps a
                 // permanently-broken daemon from becoming a hot loop.
                 tracing::debug!(error = %e, "bagd schema resolver: catalog query failed");
-                sleep_until_next_round(deadline);
+                wanted.pause_between_rounds();
                 continue;
             }
         };
@@ -1002,10 +1075,10 @@ fn run_resolver(
             }
         }
 
-        let mut gained = false;
+        let mut answered: Vec<String> = Vec::new();
         for topic in todo {
-            if Instant::now() >= deadline {
-                break;
+            if !wanted.is_open(&topic) {
+                continue;
             }
             // NOT retired here — only an ANSWER retires a topic (see above).
             let Some((robot, name)) = serves.get(&topic) else {
@@ -1051,11 +1124,10 @@ fn run_resolver(
             // RESIDUAL, disclosed rather than papered over: if the answer is
             // refused at stamp time, this run will not go looking for a
             // different robot's version of that type.
-            answered.insert(topic);
-            gained = true;
+            answered.push(topic);
         }
 
-        if gained {
+        if !answered.is_empty() {
             // Rebuild ONCE per round, not per topic: `resolve_fixed_nested` must
             // see the whole set anyway, and re-parsing 250-odd built-ins per
             // topic would make a 71-topic robot pay ~18k parses for nothing.
@@ -1068,38 +1140,27 @@ fn run_resolver(
                 &served_docs.values().cloned().collect::<Vec<_>>(),
             ));
             publish(
-                &shared,
+                shared,
                 local_corpus.clone(),
                 ResolvedCorpus::build(merged),
                 candidates.clone(),
                 served_docs.clone(),
             );
+            // After the publish: a recorder that sees a topic leave the wanted
+            // set must already be able to read its answer.
+            wanted.stop_asking(&answered);
         }
-        sleep_until_next_round(deadline);
+        wanted.pause_between_rounds();
     }
     tracing::debug!(
         candidates = candidates.len(),
         rounds,
-        unanswered = wanted.len().saturating_sub(answered.len()),
-        "bagd schema resolver: budget spent"
+        "bagd schema resolver: recorder finished"
     );
 }
 
-/// Pace one retry round against the remaining budget.
-///
-/// The recorder shares ONE `cerulion-netd` with every other consumer on the
-/// machine, so a re-asking loop must be a PACED loop: without this a topic no
-/// robot serves would put the resolver into a tight catalog round trip for the
-/// whole budget.
-fn sleep_until_next_round(deadline: Instant) {
-    let left = deadline.saturating_duration_since(Instant::now());
-    if !left.is_zero() {
-        std::thread::sleep(RESOLVER_RETRY_INTERVAL.min(left));
-    }
-}
-
 fn publish(
-    shared: &Arc<Mutex<Arc<ResolverAnswers>>>,
+    shared: &Mutex<Arc<ResolverAnswers>>,
     local_corpus: ResolvedCorpus,
     corpus: ResolvedCorpus,
     candidates: BTreeMap<String, DemandCandidate>,
@@ -1117,11 +1178,8 @@ fn publish(
     }
 }
 
-/// How long the resolver sleeps when it has nothing to ask about.
-const RESOLVER_IDLE_POLL: Duration = Duration::from_millis(50);
-
 /// How long the resolver waits between RETRY rounds for topics nothing has
-/// answered yet. See [`sleep_until_next_round`].
+/// answered yet. See [`WantedTopics::pause_between_rounds`].
 pub(crate) const RESOLVER_RETRY_INTERVAL: Duration = Duration::from_millis(250);
 
 // ===========================================================================
@@ -1907,9 +1965,9 @@ mod tests {
                 local_identity: "desk".to_string(),
                 open_oracle: Box::new(move || {
                     Ok(Box::new(ColdThenWarm {
-                        calls: oracle_calls,
+                        calls: oracle_calls.clone(),
                         warm_after: 2,
-                        topic: oracle_topic,
+                        topic: oracle_topic.clone(),
                     }) as Box<dyn SchemaOracle>)
                 }),
             },
@@ -1958,7 +2016,7 @@ mod tests {
                 local_identity: "desk".to_string(),
                 open_oracle: Box::new(move || {
                     Ok(Box::new(ColdThenWarm {
-                        calls: oracle_calls,
+                        calls: oracle_calls.clone(),
                         // Never warms: every catalog is empty.
                         warm_after: usize::MAX,
                         topic: "/never".to_string(),

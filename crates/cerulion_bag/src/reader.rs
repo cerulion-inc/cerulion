@@ -2886,8 +2886,9 @@ impl BagReader {
     /// `schema_hash` -> name bindings its recorder resolved, merged across
     /// every [`SCHEMA_DOCS_ATTACHMENT`](crate::SCHEMA_DOCS_ATTACHMENT)
     /// attachment copy in file order (later copies extend earlier ones and win
-    /// on key collision). A later copy that carries a type's text but not an
-    /// earlier copy's hash binding for it withdraws that binding.
+    /// on key collision). Only an explicit withdrawal
+    /// ([`BagSchemaCatalog::withdrawn`](crate::BagSchemaCatalog::withdrawn))
+    /// takes a binding back.
     ///
     /// A recorder writes an initial catalog at bag creation for types already
     /// known then, and may append a fuller copy later if a quiet topic resolves
@@ -2951,12 +2952,6 @@ impl BagReader {
             match crate::BagSchemaCatalog::decode(&copy.data) {
                 Ok(c) => {
                     any_valid = true;
-                    // A copy that redefines a type without repeating its binding
-                    // withdraws it: the definition no longer reproduces that hash.
-                    merged.hashes.retain(|h| {
-                        c.name_for_hash(h.schema_hash).is_some()
-                            || !c.docs.iter().any(|d| d.qualified == h.qualified)
-                    });
                     merged.merge(c);
                 }
                 Err(e) => {
