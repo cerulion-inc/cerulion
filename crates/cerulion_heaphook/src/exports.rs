@@ -329,6 +329,7 @@ extern "C" fn heaphook_ctor() {
 }
 
 fn on_load() {
+    crate::tls_ie::install_destructor_key();
     state::ensure_resolved();
 
     // Cache the debug flag once (failure-path breadcrumbs read it, not getenv).

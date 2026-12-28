@@ -20,13 +20,8 @@
 #   notice          every crate in the resolved graph. `error[notice]`, nonzero.
 #   unmaintained    the `unmaintained` scope key, which that file leaves at its
 #                   default `all`: every crate. `error[unmaintained]`, nonzero.
-#   unsound         the `unsound` scope key, which that file leaves at its
-#                   default `workspace`: only a crate at least one of whose
-#                   DIRECT dependents is a workspace member. `error[unsound]`,
-#                   nonzero. An unsound advisory on a crate reached only through
-#                   third-party edges emits no diagnostic at all and the check
-#                   exits 0, so nothing below sees it and this script reports
-#                   nothing about it.
+#   unsound         `unsound = "all"` in that file: every crate in the resolved
+#                   graph. `error[unsound]`, nonzero.
 #   yanked          `yanked = "warn"` in that file: `warning[yanked]`, exit 0.
 #   an `ignore` id  a `note`, which the default `--log-level warn` keeps out of
 #                   the log altogether.
@@ -36,17 +31,21 @@
 # status alone is what catches a yanked crate, which exits 0; the severity bound
 # is what keeps an advisory accepted in the `ignore` table out.
 #
-# TWO SHAPES ROUTE TO EXIT 3 INSTEAD, each writing nothing, each leaving an open
-# issue exactly as it stands, each naming the run URL so the run goes red:
+# THREE SHAPES ROUTE TO EXIT 3 INSTEAD, each writing nothing, each leaving an
+# open issue exactly as it stands, each naming the run URL so the run goes red:
 #
 #   * `warning[index-failure]` in the log, at any exit status. cargo-deny emits
 #     it per crate whose registry index query failed, while `yanked` is not
 #     `allow`, at WARNING severity and exit 0. The registry query failed, so the
 #     yanked half of the check did not run for the crates it names, and a clean
-#     verdict on that log would close the issue over an unrun check.
+#     verdict on that log would close the issue over an unrun check. If the same
+#     log also holds advisory diagnostics, the refusal line reports that count.
 #   * a nonzero exit carrying no advisory diagnostic: `cargo metadata` failed,
 #     the advisory database would not fetch, the index cache would not load
 #     (`error[index-cache-load-failure]`).
+#   * an exit 0 carrying no advisory diagnostic and no trailing `summary`
+#     object: a truncated or empty log must not read as a clean run and close
+#     an open issue.
 #
 # WHAT IT WRITES. One issue carries the result. It is found among the open
 # issues labelled `security` by the exact title in TITLE below.
@@ -159,7 +158,12 @@ if [ "$index_count" -gt 0 ]; then
         $2 == c { n++; if (n <= max) { s = s (s == "" ? "" : "; ") $3 } }
         END { if (n > max) { s = s "; and " (n - max) " more" } print s }
     ' "$rows_file")
-    die "cargo deny exited ${status} carrying ${index_count} \`warning[${TOOL_CLASS}]\` diagnostic(s), on ${index_crates}: the registry query failed, so the yanked half of the check did not run for those crates and no issue was written. Run: ${run_url}" 3
+    advisory_count=$(awk -F'\t' -v c="$TOOL_CLASS" '$2 != c { n++ } END { print n + 0 }' "$rows_file")
+    also_findings=
+    if [ "$advisory_count" -gt 0 ]; then
+        also_findings="; the log also carries ${advisory_count} advisory diagnostic(s)"
+    fi
+    die "cargo deny exited ${status} carrying ${index_count} \`warning[${TOOL_CLASS}]\` diagnostic(s), on ${index_crates}${also_findings}: the registry query failed, so the yanked half of the check did not run for those crates and no issue was written. Run: ${run_url}" 3
 fi
 
 row_count=$(awk 'END { print NR + 0 }' "$rows_file")
@@ -168,6 +172,17 @@ row_count=$(awk 'END { print NR + 0 }' "$rows_file")
 # any `gh` call, so this path writes nothing at all.
 if [ "$row_count" -eq 0 ] && [ "$status" -ne 0 ]; then
     die "cargo deny exited ${status} and its log carries no advisory diagnostic: the check did not complete, so no issue was written. Run: ${run_url}" 3
+fi
+
+# A clean verdict requires the trailing summary object cargo-deny emits at the
+# end of a completed advisories check, so a truncated log never closes an issue.
+if [ "$row_count" -eq 0 ]; then
+    if ! summary_lines=$(jq -R 'fromjson? | objects | select(.type == "summary" and (.fields | type) == "object" and (.fields.advisories | type) == "object") | 1' "$log" 2> "$jq_err_file"); then
+        die "jq could not read ${log}: $(tr '\n' ' ' < "$jq_err_file")" 2
+    fi
+    if [ -z "$summary_lines" ]; then
+        die "cargo deny exited 0 with no advisory diagnostic and no summary object: the check did not produce a complete log, so no issue was written. Run: ${run_url}" 3
+    fi
 fi
 
 # The reported diagnostics, printed where the step log shows them beside the
@@ -230,7 +245,7 @@ if [ "$row_count" -gt 0 ]; then
         ' "$rows_file"
         printf '\n'
         printf 'Run: %s\n\n' "$run_url"
-        printf '%s\n\n' "\`${POLICY}\` is the policy this check and the per-change dependency audit both read. A vulnerability or notice advisory on any crate in the resolved graph fails the check, and so does an unmaintained advisory, which that file leaves at scope \`all\`. An unsound advisory is checked at scope \`workspace\`: it is reported only when at least one direct dependent of the crate is a workspace member, so an unsound advisory on a crate reached only through third-party edges is neither reported here nor failing the check. A yanked crate warns and is reported here as well. An advisory accepted in the \`ignore\` table of that file renders below warn level and is not reported here."
+        printf '%s\n\n' "\`${POLICY}\` is the policy this check and the per-change dependency audit both read. A vulnerability, notice, unmaintained (default scope \`all\`) or unsound (\`unsound = \"all\"\`) advisory on any crate in the resolved graph fails the check. A yanked crate warns and is reported here as well. An advisory accepted in the \`ignore\` table of that file renders below warn level and is not reported here."
         printf '%s\n' "Every crate named above is a third-party dependency of this workspace, and every \`RUSTSEC-\` id above is already public in the RustSec database. A vulnerability in Cerulion itself goes to the address in \`.github/SECURITY.md\`, not here."
     } > "$body_file"
     if [ "$count" -eq 0 ]; then
@@ -249,7 +264,7 @@ if [ "$count" -eq 0 ]; then
 fi
 
 {
-    printf '%s\n\n' "\`${CHECK}\` exited 0 on the lockfile committed at \`${commit}\`, and its log carries no \`error[...]\` advisory diagnostic, no \`warning[yanked]\`, and no \`warning[index-failure]\`: every crate's registry index query answered."
+    printf '%s\n\n' "\`${CHECK}\` exited 0 on the lockfile committed at \`${commit}\`, and its log carries no \`error[...]\` advisory diagnostic, no \`warning[yanked]\`, and no \`warning[index-failure]\`: no registry index query failed."
     printf 'Run: %s\n' "$run_url"
 } > "$body_file"
 gh issue comment "$matches" --body-file "$body_file"

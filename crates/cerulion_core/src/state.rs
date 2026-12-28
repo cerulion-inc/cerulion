@@ -207,6 +207,7 @@
 //! [`cer_probe`]: CerulionState::cer_probe
 
 mod cursor;
+pub mod dynamic;
 mod error;
 mod impls;
 mod shape;

@@ -1,0 +1,74 @@
+name: DDS Attach Interop (Humble + Jazzy)
+
+on:
+  pull_request:
+    paths:
+      - 'crates/cerulion_dds/**'
+      - 'crates/cerulion_cli_engine/src/ros_cmd.rs'
+      - '.github/workflows/dds-humble-interop.yml'
+      - 'tools/ci/rust_stable.txt'
+      - 'tools/ci/read_rust_stable.sh'
+      - '.github/actions/setup-rust/action.yml'
+  push:
+    branches: [main]
+    paths:
+      - 'crates/cerulion_dds/**'
+      - 'crates/cerulion_cli_engine/src/ros_cmd.rs'
+      - '.github/workflows/dds-humble-interop.yml'
+      - 'tools/ci/rust_stable.txt'
+      - 'tools/ci/read_rust_stable.sh'
+      - '.github/actions/setup-rust/action.yml'
+  workflow_dispatch:
+
+permissions:
+  contents: read
+
+jobs:
+  dds-interop:
+    name: cerulion_dds live interop (${{ matrix.distro }})
+    runs-on: ubuntu-latest
+    timeout-minutes: 20
+    strategy:
+      fail-fast: false
+      matrix:
+        distro: [humble, jazzy]
+    container:
+      image: ros:${{ matrix.distro }}-ros-base
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+
+      - name: Install demo_nodes_cpp and build tools
+        run: |
+          apt-get update
+          DEBIAN_FRONTEND=noninteractive apt-get install -y --no-install-recommends ca-certificates build-essential pkg-config clang libclang-dev ros-${{ matrix.distro }}-demo-nodes-cpp
+
+      - name: Install Rust toolchain
+        uses: ./.github/actions/setup-rust
+
+      - name: Run cerulion_dds live interop against real ROS 2 talker and listener
+        shell: bash
+        env:
+          ROS_DOMAIN_ID: '42'
+          DDS_DOMAIN: '42'
+          DDS_IFACE: '127.0.0.1'
+          LISTENER_LOG: '/tmp/ros2-listener.log'
+        run: |
+          set -euo pipefail
+          set +u
+          source /opt/ros/${{ matrix.distro }}/setup.bash
+          set -u
+          : > "$LISTENER_LOG"
+          stdbuf -oL -eL ros2 run demo_nodes_cpp talker > /tmp/ros2-talker.log 2>&1 &
+          TALKER_PID=$!
+          stdbuf -oL -eL ros2 run demo_nodes_cpp listener > "$LISTENER_LOG" 2>&1 &
+          LISTENER_PID=$!
+          cleanup() {
+            kill "$TALKER_PID" "$LISTENER_PID" 2>/dev/null || true
+          }
+          trap cleanup EXIT
+
+          cargo test --locked -p cerulion_dds --test live_humble_interop_test -- --ignored --nocapture
+
+      - name: Check cerulion_dds humble feature still compiles
+        if: matrix.distro == 'humble'
+        run: cargo check --locked -p cerulion_dds --no-default-features --features humble

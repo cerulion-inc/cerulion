@@ -21,7 +21,8 @@
 use std::path::{Path, PathBuf};
 
 use cerud::receipt::{
-    compute_entry_hash, read_all, rotated_path, Receipt, GENESIS_HASH, ROTATION_VERB,
+    compute_entry_hash_with_fencing_token, read_all, rotated_path, Receipt, GENESIS_HASH,
+    ROTATION_VERB,
 };
 
 /// How far past a missing rotated file to look for a later one (a gap).
@@ -94,7 +95,7 @@ pub fn verify_log(path: &Path) -> Result<AuditReport, String> {
                 r.seq, r.prev_hash
             ));
         }
-        let recomputed = compute_entry_hash(
+        let recomputed = compute_entry_hash_with_fencing_token(
             &r.prev_hash,
             r.seq,
             r.timestamp_ns,
@@ -102,6 +103,7 @@ pub fn verify_log(path: &Path) -> Result<AuditReport, String> {
             &r.verb,
             &r.args_digest,
             &r.outcome,
+            r.fencing_token,
         );
         if recomputed != r.entry_hash {
             return Err(format!(

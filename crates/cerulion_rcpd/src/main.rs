@@ -363,15 +363,27 @@ fn init_tracing() {
 }
 
 async fn run(args: Args, rcp: Rcp) -> Result<(), RcpdError> {
+    let manifest = args.manifest.unwrap_or_default();
+    // The RCP 2 operator-clear refusal is checked before the HTTP token, so
+    // that combination gets its documented one-line refusal and exit 2. A
+    // manifest that fails to load keeps the earlier order: a missing token is
+    // reported first.
+    let loaded = match RcpManifest::load_full(&manifest) {
+        Ok(loaded) => loaded,
+        Err(e) => {
+            if args.http.is_some() {
+                BearerToken::from_env_value(std::env::var(TOKEN_ENV).ok())?;
+            }
+            return Err(e);
+        }
+    };
+    if rcp.is_v2() && loaded.limits.estop_clear == EstopClear::Operator {
+        return Err(RcpdError::Rcp2OperatorClear);
+    }
     let token = match args.http {
         Some(_) => Some(BearerToken::from_env_value(std::env::var(TOKEN_ENV).ok())?),
         None => None,
     };
-    let manifest = args.manifest.unwrap_or_default();
-    let loaded = RcpManifest::load_full(&manifest)?;
-    if rcp.is_v2() && loaded.limits.estop_clear == EstopClear::Operator {
-        return Err(RcpdError::Rcp2OperatorClear);
-    }
     let receipts = receipts_path(&manifest, args.receipts.as_deref());
     let eye_settings = eye_settings(&manifest, &loaded, &receipts)?;
     let manager = cerulion_core::TransportManager::init_default()?;

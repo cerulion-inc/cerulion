@@ -139,8 +139,8 @@ cerulion_bagd = { path = ".", features = ["test-helpers"] }
 cerulion_core = { workspace = true, features = ["test-helpers"] }
 # Independent read oracle: bags on disk ARE standard MCAP, so the round-trip
 # test cross-checks message count + payloads with the upstream `mcap` crate.
-# Same version/features as cerulion_bag (uncompressed bags only).
-mcap = { version = "0.25", default-features = false }
+# Same version/features as cerulion_bag (uncompressed and zstd bags).
+mcap = { version = "0.25", default-features = false, features = ["zstd"] }
 serial_test = "3"
 tempfile = "3"
 # `#[traced_test]` pin for the pre-writer drop-oldest loud warn. no-env-filter

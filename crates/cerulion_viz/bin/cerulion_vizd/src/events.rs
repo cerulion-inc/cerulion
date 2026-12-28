@@ -1116,19 +1116,33 @@ mod tests {
     /// spinning forever.
     #[test]
     fn an_unsupported_source_stops_the_forwarder_instead_of_spinning() {
-        let hub = Arc::new(EventHub::new());
-        let shutdown = Arc::new(AtomicBool::new(false));
-        let started = std::time::Instant::now();
-        run_forwarder(
-            Arc::new(NoCatalogEventSource),
-            Arc::clone(&hub),
-            Arc::clone(&shutdown),
-        );
-        assert!(
-            started.elapsed() < RESUBSCRIBE_BACKOFF,
-            "it must return at once, not after a backoff"
-        );
-        assert!(!hub.is_connected());
+        // A backoff of a minute: a forwarder that backs off before it returns is late in
+        // every try. A machine that pauses for seconds makes one try late.
+        let prompt = (0..3).any(|_| {
+            let hub = Arc::new(EventHub::new());
+            let shutdown = Arc::new(AtomicBool::new(false));
+            let (done, finished) = std::sync::mpsc::channel();
+            let forwarder = {
+                let (hub, shutdown) = (Arc::clone(&hub), Arc::clone(&shutdown));
+                std::thread::spawn(move || {
+                    run_forwarder_with_backoff(
+                        Arc::new(NoCatalogEventSource),
+                        hub,
+                        shutdown,
+                        Duration::from_secs(60),
+                    );
+                    let _ = done.send(());
+                })
+            };
+            let returned = finished.recv_timeout(RESUBSCRIBE_BACKOFF).is_ok();
+            // Ends a forwarder that is still backing off, so a failure here does not
+            // leave a thread behind.
+            shutdown.store(true, Ordering::Release);
+            forwarder.join().expect("the forwarder thread");
+            assert!(!hub.is_connected());
+            returned
+        });
+        assert!(prompt, "it must return at once, not after a backoff");
     }
 
     /// A scripted source drives the whole forwarder loop: changes reach the hub, a

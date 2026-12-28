@@ -331,8 +331,29 @@ pub fn wan_gate(state: &AuthState, now_ns: u64) -> WanGate {
 }
 
 // ===========================================================================
-// Path resolution
+// Environment token & path resolution
 // ===========================================================================
+
+/// Environment variable carrying a non-interactive bearer token (such as a
+/// service-account token `cer_sa_...`) for CI and automation.
+///
+/// When set to a non-empty, non-whitespace value, the CLI authenticates
+/// directly with this bearer token without reading or writing `auth.json` or
+/// anything under `CERULION_HOME` / `~/.cerulion`.
+pub const TOKEN_ENV: &str = "CERULION_TOKEN";
+
+/// Read [`TOKEN_ENV`] from the process environment, trimmed of surrounding
+/// whitespace. Returns `None` when unset, empty, whitespace-only, or
+/// non-Unicode.
+pub fn env_token() -> Option<String> {
+    let raw = std::env::var(TOKEN_ENV).ok()?;
+    let trimmed = raw.trim();
+    if trimmed.is_empty() {
+        None
+    } else {
+        Some(trimmed.to_owned())
+    }
+}
 
 /// The Cerulion config directory: `CERULION_HOME` verbatim when set (the test /
 /// deployment isolation knob), else `~/.cerulion`. `None` only when there is no
@@ -366,6 +387,153 @@ pub fn identity_layout() -> Option<cerulion_pairing::identity::IdentityLayout> {
 /// [`cerulion_config_dir`]). `None` when no config directory resolves.
 pub fn machine_key_read_path() -> Option<PathBuf> {
     identity_layout().map(|layout| layout.machine_key_read_path())
+}
+
+/// Whether `layout` has an in-flight or interrupted machine-key rotation
+/// (`identity/device.key.bak` or `identity/device.key.rotation`).
+pub(crate) fn has_pending_key_rotation(
+    layout: &cerulion_pairing::identity::IdentityLayout,
+) -> bool {
+    let identity_dir = layout.identity_dir();
+    std::fs::symlink_metadata(identity_dir.join("device.key.bak")).is_ok()
+        || std::fs::symlink_metadata(identity_dir.join("device.key.rotation")).is_ok()
+}
+
+/// Refuse durable key enrollment (such as pairing or robot registration) while
+/// a machine-key rotation is in the `replaced` phase without the publishing
+/// marker. In that window `cerulion login` has not yet published `auth.json`
+/// and may still roll back to the previous key.
+pub(crate) fn ensure_machine_key_not_rollbackable(
+    layout: &cerulion_pairing::identity::IdentityLayout,
+) -> Result<(), String> {
+    let identity_dir = layout.identity_dir();
+    let state_path = identity_dir.join("device.key.rotation");
+    match std::fs::symlink_metadata(&state_path) {
+        Ok(_) => {}
+        Err(e) if e.kind() == std::io::ErrorKind::NotFound => return Ok(()),
+        Err(e) => {
+            return Err(format!(
+                "inspecting machine key rotation state ({}): {e}",
+                state_path.display()
+            ));
+        }
+    }
+    let marker = read_regular_bounded_nonblock(&state_path, 64).map_err(|_| {
+        format!(
+            "reading machine key rotation state ({}): expected a regular file of at most 64 bytes",
+            state_path.display()
+        )
+    })?;
+    let text = std::str::from_utf8(&marker).map_err(|_| {
+        format!(
+            "reading machine key rotation state ({}): not valid UTF-8",
+            state_path.display()
+        )
+    })?;
+    if text.trim() == "replaced" {
+        let publishing_path = identity_dir.join("device.key.rotation.publishing");
+        match std::fs::symlink_metadata(&publishing_path) {
+            Ok(_) => {}
+            Err(e) if e.kind() == std::io::ErrorKind::NotFound => {
+                return Err(
+                    "a machine key rotation is still in progress; finish `cerulion login` and retry pairing"
+                        .to_string(),
+                );
+            }
+            Err(e) => {
+                return Err(format!(
+                    "inspecting machine key rotation state ({}): {e}",
+                    publishing_path.display()
+                ));
+            }
+        }
+    }
+    Ok(())
+}
+
+/// Typed failure for checked read-only machine-key reads during a pending
+/// rotation.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub(crate) enum PendingKeyReadError {
+    /// Opened descriptor is not a regular file or does not match the byte bound.
+    NotRegularOrSize,
+    /// File could not be opened, read, or parsed as a known rotation phase.
+    Io,
+}
+
+fn read_regular_bounded_nonblock(
+    path: &Path,
+    max_bytes: usize,
+) -> Result<Vec<u8>, PendingKeyReadError> {
+    use std::io::Read as _;
+    let mut options = std::fs::OpenOptions::new();
+    options.read(true);
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::OpenOptionsExt as _;
+        options.custom_flags(libc::O_NONBLOCK);
+    }
+    let file = options.open(path).map_err(|_| PendingKeyReadError::Io)?;
+    let metadata = file.metadata().map_err(|_| PendingKeyReadError::Io)?;
+    if !metadata.is_file() {
+        return Err(PendingKeyReadError::NotRegularOrSize);
+    }
+    let mut bytes = Vec::new();
+    file.take(max_bytes as u64 + 1)
+        .read_to_end(&mut bytes)
+        .map_err(|_| PendingKeyReadError::Io)?;
+    if bytes.len() > max_bytes {
+        return Err(PendingKeyReadError::NotRegularOrSize);
+    }
+    Ok(bytes)
+}
+
+/// Read the active 32-byte machine key seed read-only during a pending key
+/// rotation (`identity/device.key.bak` or `identity/device.key.rotation`),
+/// using `O_NONBLOCK`, `metadata().is_file()`, and bounded reads (max 64 bytes
+/// for the marker, max 32 bytes for the key) so non-regular or oversized files
+/// fail cleanly without hanging or mutating disk.
+pub(crate) fn read_pending_rotation_machine_key_seed(
+    layout: &cerulion_pairing::identity::IdentityLayout,
+) -> Result<[u8; 32], PendingKeyReadError> {
+    let identity_dir = layout.identity_dir();
+    let backup_path = identity_dir.join("device.key.bak");
+    let state_path = identity_dir.join("device.key.rotation");
+    let backup_present = match std::fs::symlink_metadata(&backup_path) {
+        Ok(_) => true,
+        Err(e) if e.kind() == std::io::ErrorKind::NotFound => false,
+        Err(_) => return Err(PendingKeyReadError::Io),
+    };
+    let state_present = match std::fs::symlink_metadata(&state_path) {
+        Ok(_) => true,
+        Err(e) if e.kind() == std::io::ErrorKind::NotFound => false,
+        Err(_) => return Err(PendingKeyReadError::Io),
+    };
+    let use_backup = if state_present {
+        let marker = read_regular_bounded_nonblock(&state_path, 64)?;
+        let text = std::str::from_utf8(&marker).map_err(|_| PendingKeyReadError::Io)?;
+        match text.trim() {
+            "prepared" => true,
+            "replaced" | "registered" => false,
+            _ => return Err(PendingKeyReadError::Io),
+        }
+    } else {
+        true
+    };
+    let chosen_path = if use_backup && backup_present {
+        backup_path
+    } else {
+        let canonical = layout.device_key_path();
+        match std::fs::symlink_metadata(&canonical) {
+            Ok(_) => canonical,
+            Err(e) if e.kind() == std::io::ErrorKind::NotFound => layout.legacy_desk_key_path(),
+            Err(_) => return Err(PendingKeyReadError::Io),
+        }
+    };
+    let bytes = read_regular_bounded_nonblock(&chosen_path, 32)?;
+    bytes
+        .try_into()
+        .map_err(|_| PendingKeyReadError::NotRegularOrSize)
 }
 
 /// The current Unix time in nanoseconds (saturating; monotone-enough for TTL
@@ -1183,6 +1351,19 @@ pub(crate) struct StoreLock {
     _file: std::fs::File,
 }
 
+#[cfg(unix)]
+impl Drop for StoreLock {
+    fn drop(&mut self) {
+        // Release the kernel `flock` on the open file description explicitly
+        // before `close(2)`. If another thread forked a child while this lock
+        // was held, the child holds a duplicate fd to the same open file
+        // description until `execve(2)` closes `O_CLOEXEC` descriptors, so
+        // `close(2)` alone leaves the lock held and causes an immediate
+        // non-blocking re-acquire to hit `WouldBlock`.
+        let _ = self._file.unlock();
+    }
+}
+
 /// Non-Unix: no `flock`, nothing held. `~/.cerulion` is a Unix path story and a
 /// fake lock claiming exclusion would be worse than none.
 #[cfg(not(unix))]
@@ -1216,6 +1397,10 @@ pub(crate) fn hold_refresh_lock_within(
 /// device-cert renewal at a time across processes.
 pub const DEVICE_RENEW_LOCK_FILE: &str = ".device-renew.lock";
 
+/// The never-renamed sibling of `auth.json` whose exclusive lock admits one
+/// share-grant renewal pass at a time across processes.
+pub const GRANT_RENEW_LOCK_FILE: &str = ".grant-renew.lock";
+
 /// The device-cert renewal lock, taken without waiting: a contended lock means a
 /// peer is renewing the same cert right now, so the caller skips its own renewal
 /// instead of waiting on that peer's requests.
@@ -1226,6 +1411,18 @@ pub(crate) fn try_hold_device_renew_lock(auth_path: &Path) -> std::io::Result<St
         auth_path,
         std::time::Duration::ZERO,
         "renewing the device certificate in",
+    )
+}
+
+/// The share-grant renewal lock, taken without waiting: a contended lock means
+/// a peer is renewing cached share grants right now, so the caller skips its pass.
+#[cfg(unix)]
+pub(crate) fn try_hold_grant_renew_lock(auth_path: &Path) -> std::io::Result<StoreLock> {
+    hold_lock_file(
+        &auth_path.with_file_name(GRANT_RENEW_LOCK_FILE),
+        auth_path,
+        std::time::Duration::ZERO,
+        "renewing share grants in",
     )
 }
 
@@ -2650,6 +2847,24 @@ mod refresh_lock_tests {
         assert!(held);
         assert!(waited < REFRESH_LOCK_WAIT, "{waited:?}");
     }
+
+    #[cfg(unix)]
+    #[test]
+    fn dropping_store_lock_releases_flock_even_with_duplicate_open_description_fd() {
+        let dir = tempfile::tempdir().unwrap();
+        let auth_path = dir.path().join("auth.json");
+        let lock = try_hold_grant_renew_lock(&auth_path).unwrap();
+        // A duplicate fd (as inherited by a concurrently forked child before
+        // `execve` closes `O_CLOEXEC` descriptors) keeps the open file
+        // description alive after `lock` closes its own fd.
+        let inherited_fd = lock._file.try_clone().unwrap();
+        drop(lock);
+
+        let reacquired = try_hold_grant_renew_lock(&auth_path)
+            .expect("dropping StoreLock must unlock the open file description immediately");
+        drop(reacquired);
+        drop(inherited_fd);
+    }
 }
 
 #[cfg(test)]
@@ -2670,5 +2885,31 @@ mod debug_redaction_tests {
         assert!(pretty.contains("[REDACTED]"));
         assert!(!pretty.contains("session-sensitive-vector-7f"));
         assert!(!pretty.contains("refresh-sensitive-vector-9b"));
+    }
+
+    #[test]
+    fn env_token_trims_and_ignores_empty_or_whitespace() {
+        struct TokenGuard(Option<String>);
+        impl Drop for TokenGuard {
+            fn drop(&mut self) {
+                match &self.0 {
+                    Some(v) => std::env::set_var(TOKEN_ENV, v),
+                    None => std::env::remove_var(TOKEN_ENV),
+                }
+            }
+        }
+        let _lock = crate::test_env::env_lock();
+        let _guard = TokenGuard(std::env::var(TOKEN_ENV).ok());
+
+        std::env::remove_var(TOKEN_ENV);
+        assert_eq!(env_token(), None);
+
+        for blank in ["", " ", "  \t\n  "] {
+            std::env::set_var(TOKEN_ENV, blank);
+            assert_eq!(env_token(), None, "blank {blank:?} must resolve to None");
+        }
+
+        std::env::set_var(TOKEN_ENV, "  cer_sa_abc123 \n");
+        assert_eq!(env_token().as_deref(), Some("cer_sa_abc123"));
     }
 }

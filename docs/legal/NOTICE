@@ -81,6 +81,9 @@ native_ros2_messages
             https://github.com/autowarefoundation/autoware_msgs at `main`
             Declared as: Apache License 2.0
             Copyright 2022 The Autoware Foundation.
+            Some of the messages within this repository are based on
+            autoware_auto_msgs messages that were developed in cooperation
+            with Apex.AI, Inc.
             These two are not rosdistro packages, so no Jazzy revision exists
             for them and the recorded revision is a moving branch.
 
@@ -138,11 +141,14 @@ native_ros2_messages
             https://github.com/ros2-gbp/object_recognition_msgs-release at
             `release/jazzy/object_recognition_msgs/2.0.0-5`
             Declared as: BSD
-            No variant, no license file and no copyright holder are stated
-            upstream. A license file is absent from the released package and
-            from the development repository,
-            https://github.com/wg-perception/object_recognition_msgs
-            The package changelog records the copyright tag being removed.
-            It is treated as BSD-3-Clause here
-            because that is the stricter reading of a bare BSD declaration,
-            so honoring it also satisfies the two-clause form.
+            Copyright (c) 2012, Willow Garage, Inc. (from upstream git
+            history; no license file or copyright holder appears in the
+            released package or on the current branches of the development
+            repository,
+            https://github.com/wg-perception/object_recognition_msgs).
+            Earlier commits in the development repository carried
+            `<copyright>Willow Garage</copyright>` (removed in `5da9469` and
+            `67acda5`) and a BSD 3-Clause header with `Copyright (c) 2012,
+            Willow Garage, Inc.` in `shape_conversion.h` (`9530c0e`, removed
+            with the `include/` directory in `3211e1a`), confirming
+            BSD-3-Clause.

@@ -1,6 +1,6 @@
 // SPDX-License-Identifier: AGPL-3.0-only
 //! Fresh-process oracle for a Python buffer that survives node destruction.
-use super::{load_pynode, ExitCode, TransportManager};
+use super::{load_pynode, ExitCode, HarnessClock, TransportManager};
 use cerulion_core::graph::node_host_abi::{
     register_context, with_context, HostContext, HostPortSpec, HOST_API,
 };
@@ -9,7 +9,7 @@ use cerulion_core::transport::plugin_lease::{LeaseDirection, PluginWireLayout};
 use std::sync::Arc;
 
 pub(super) fn run(manager: &TransportManager, path: &str) -> Result<ExitCode, String> {
-    let mut loaded = load_pynode(manager, path, None)?;
+    let mut loaded = load_pynode(manager, path, None, HarnessClock::Real.build())?;
     // SAFETY (U01): this is the built Python fixture's checked stable export;
     // its immutable descriptors and native constructors obey the loader contract.
     let library =

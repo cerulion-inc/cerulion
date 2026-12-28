@@ -1,11 +1,11 @@
 // SPDX-License-Identifier: AGPL-3.0-only
 
-use std::io::{BufRead, BufReader, Write};
+use std::io::{BufRead, BufReader, ErrorKind, Write};
 use std::os::unix::fs::DirBuilderExt;
 use std::os::unix::net::UnixStream;
 use std::path::{Path, PathBuf};
 use std::sync::Arc;
-use std::time::Duration;
+use std::time::{Duration, Instant};
 
 use cerulion_core::transport::network::NetworkConfig;
 use cerulion_core::{TransportConfig, TransportManager};
@@ -87,6 +87,44 @@ pub fn manager(root: &Path, name: &str) -> Arc<TransportManager> {
     .unwrap()
 }
 
+fn read_line_with_diagnostic(
+    reader: &mut BufReader<UnixStream>,
+    request: &str,
+    bound: Duration,
+) -> String {
+    let started = Instant::now();
+    let mut reply = String::new();
+    match reader.read_line(&mut reply) {
+        Ok(read) => assert_ne!(
+            read, 0,
+            "the daemon closed the connection before it answered {request}"
+        ),
+        Err(error) if matches!(error.kind(), ErrorKind::WouldBlock | ErrorKind::TimedOut) => {
+            panic!(
+                "no complete reply to {request} within {bound:?} ({:?} elapsed, \
+                 received {reply:?}): {error}",
+                started.elapsed()
+            )
+        }
+        Err(error) => panic!("reading the reply to {request}: {error}"),
+    }
+    reply
+}
+
+fn write_line_with_diagnostic(writer: &mut UnixStream, request: &Value, bound: Duration) {
+    let started = Instant::now();
+    match writeln!(writer, "{request}") {
+        Ok(()) => {}
+        Err(error) if matches!(error.kind(), ErrorKind::WouldBlock | ErrorKind::TimedOut) => {
+            panic!(
+                "writing {request} did not finish within {bound:?} ({:?} elapsed): {error}",
+                started.elapsed()
+            )
+        }
+        Err(error) => panic!("writing {request}: {error}"),
+    }
+}
+
 pub struct Client {
     writer: UnixStream,
     reader: BufReader<UnixStream>,
@@ -97,15 +135,13 @@ impl Client {
         writer.set_read_timeout(Some(BOUND)).unwrap();
         writer.set_write_timeout(Some(BOUND)).unwrap();
         let mut reader = BufReader::new(writer.try_clone().unwrap());
-        let mut hello = String::new();
-        assert_ne!(reader.read_line(&mut hello).unwrap(), 0);
+        let hello = read_line_with_diagnostic(&mut reader, "hello", BOUND);
         let _: Value = serde_json::from_str(&hello).unwrap();
         Self { writer, reader }
     }
     pub fn request(&mut self, request: Value) -> Value {
-        writeln!(self.writer, "{request}").unwrap();
-        let mut reply = String::new();
-        assert_ne!(self.reader.read_line(&mut reply).unwrap(), 0);
+        write_line_with_diagnostic(&mut self.writer, &request, BOUND);
+        let reply = read_line_with_diagnostic(&mut self.reader, &request.to_string(), BOUND);
         let reply: Value = serde_json::from_str(&reply).unwrap();
         assert_eq!(reply["id"], request["id"]);
         reply

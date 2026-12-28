@@ -880,6 +880,7 @@ fn a_record_committed_while_the_writer_holds_a_span_is_written_not_just_counted(
 
     let gate = std::sync::Arc::new(cerulion_bagd::WriterStallGate::default());
     let shutdown = Arc::new(AtomicBool::new(false));
+    let _guard = StallAndShutdownGuard::new(gate.clone(), shutdown.clone());
     let mut cfg = base_cfg(out.clone(), &topic, ready.clone());
     cfg.state_rings = vec![owner.name().to_string()];
     cfg.fault_inject_writer_stall_gate = Some(gate.clone());

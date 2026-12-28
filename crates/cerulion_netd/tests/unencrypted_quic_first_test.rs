@@ -208,14 +208,16 @@ fn a_closed_udp_port_falls_back_to_tcp_with_one_loud_line() {
         &twins,
         None,
         UnencryptedQuic::On,
-        real_probe(Duration::from_millis(1000)),
+        // A probe bound a minute away: the closed port answers `Refused` at
+        // once, and a probe that waited it out would be `NoAnswer` after 60 s.
+        real_probe(Duration::from_secs(60)),
     );
     let took = started.elapsed();
     assert_eq!(fold.connect, vec![tcp.clone()]);
     assert_eq!(outcome.fell_back.len(), 1);
     assert_eq!(outcome.fell_back[0].reason, QuicProbeOutcome::Refused);
     assert!(
-        took < Duration::from_millis(900),
+        took < Duration::from_secs(5),
         "a closed port answers at once; the fold took {took:?}"
     );
 
