@@ -608,6 +608,12 @@ const UNDENIED_TYPES: &[(&str, &str, Classification, &str)] = &[
         "a REMOTE SERVICE's response body, not a document anybody authors. Denying an unknown key here is a self-inflicted outage: the account service adding a field would break every CLI already in the field, and the CLI reads only the keys it names. Forward-compat is the requirement, silence the correct behaviour",
     ),
     (
+        "cerulion_cli_engine/src/login_cmd.rs",
+        "RobotRegistrationKeyRef",
+        Classification::ExemptWithReason,
+        "a deliberately PARTIAL view of the machine-written `robot-registration.json` process handoff (`robot_bootstrap::RegistrationBundle`): reads only `device_key_file` to guard against rotating a key shared with a robot, so real bundles carrying all registration fields and future additive fields parse without false refusals",
+    ),
+    (
         "cerulion_cli_engine/src/robot_cmd.rs",
         "RegisterRobotResponse",
         Classification::ExemptWithReason,

@@ -520,79 +520,174 @@ pub fn run_login_carrying(
     let mut discard_cert = false;
     let mut issued_cert: Option<String> = None;
     let mut issued_intermediate: Option<String> = None;
-    let account_id = match register_device(&client, &base, &tokens.session_token)? {
-        Some(issued) => {
-            let profile = fetch_account_profile(&client, &base, &tokens.session_token)?;
-            let account = verified_session_account(profile, &issued)?;
-            issued_cert = Some(issued.response.device_cert);
-            issued_intermediate = Some(issued.response.intermediate);
-            account
-        }
-        None => {
-            let service = redact_service_url(&base);
-            tracing::info!(
-                service = %service,
-                "the account service issues no device certificates; resolving the account id via /v1/me"
-            );
-            discard_cert = true;
-            fetch_account_profile(&client, &base, &tokens.session_token)?.account_id
+    let LoginDeviceRegistration {
+        issued,
+        registered_seed,
+        pending_rotation,
+    } = register_device_for_login(&client, &base, &tokens.session_token)?;
+    let auth_path_for_rollback = auth::auth_json_path();
+    let pre_publish = (|| -> CliResult<(String, PathBuf, PathBuf)> {
+        let account_id = match issued {
+            Some(issued) => {
+                let profile = fetch_account_profile(&client, &base, &tokens.session_token)?;
+                let account = verified_session_account(profile, &issued)?;
+                issued_cert = Some(issued.response.device_cert);
+                issued_intermediate = Some(issued.response.intermediate);
+                account
+            }
+            None => {
+                let service = redact_service_url(&base);
+                tracing::info!(
+                    service = %service,
+                    "the account service issues no device certificates; resolving the account id via /v1/me"
+                );
+                discard_cert = true;
+                fetch_account_profile(&client, &base, &tokens.session_token)?.account_id
+            }
+        };
+
+        // 5. Persist the durable local state (logged_in_ever: true).
+        //    Carry this machine's install-determined role FORWARD (a
+        //    re-login must NOT wipe a role the install funnel stamped). A fresh machine
+        //    (no prior auth.json) reads None -> resolves to Desk (the documented default);
+        //    the install funnel is the writer that sets Robot (deferred; see
+        //    `auth::MachineRole`).
+        //    The role read and the write that carries it forward are ONE
+        //    read-modify-write, so they run under the store lock Studio takes too
+        //    (`auth::with_store_lock`): a Studio refresh landing between them would
+        //    otherwise be overwritten by a state derived from the store as it was
+        //    before that refresh.
+        let auth_path = auth::auth_json_path().ok_or_else(|| {
+            CliError::Login(
+                "no home directory (set CERULION_HOME) to store ~/.cerulion/auth.json".to_string(),
+            )
+        })?;
+        //    The stale-cert discard rides in this same critical section, BEFORE the
+        //    write. The two transitions are separately durable and nothing can fuse
+        //    them, so one of the two interruption windows has to be chosen, and they
+        //    are not symmetric: a kill AFTER the write and before the discard leaves
+        //    the new account's tokens beside the OLD account's cert, and the resolver
+        //    reads that cert as truth: a cross-account binding no one is told about.
+        //    A kill after the discard and before the write leaves the previous
+        //    sign-in with no cached cert, which resolves to the account `auth.json`
+        //    still names and re-caches on the next certifying login. Losing a cache
+        //    beats misbinding an identity, so the discard goes first and a write that
+        //    then fails puts the certs back.
+        //    A login that WAS issued a cert commits in that same order, for the same
+        //    reason (clear, publish the store, then cache the new cert) so no window
+        //    holds a cert and an `auth.json` naming different accounts. Its clear runs
+        //    when the account changes OR when the machine key rotated: re-signing in
+        //    to the same account with the same key cannot misbind, and clearing there
+        //    would drop netd's relocated cache for nothing, since the new cert is
+        //    written to `~/.cerulion/device.cert` and netd resolves its own path.
+        let cert_path = auth::device_cert_path().ok_or_else(|| {
+            CliError::Login(
+                "no home directory (set CERULION_HOME) to store ~/.cerulion/device.cert"
+                    .to_string(),
+            )
+        })?;
+        // The netd overrides are validated on EVERY login, before anything is
+        // published, including the ones that clear nothing (a same-account re-login,
+        // an identity-only service with nothing cached). A relative override is a
+        // property of the configuration, not of the branch this login takes, and a
+        // login that skipped the check would report a binding netd resolves against
+        // its own working directory instead.
+        auth::check_netd_cert_paths().map_err(CliError::Login)?;
+        Ok((account_id, auth_path, cert_path))
+    })();
+    let (account_id, auth_path, cert_path) = match pre_publish {
+        Ok(values) => values,
+        Err(err) => {
+            return Err(rollback_pending_rotation_on_error(
+                auth_path_for_rollback.as_deref(),
+                pending_rotation,
+                err,
+            ));
         }
     };
-
-    // 5. Persist the durable local state (logged_in_ever: true).
-    //    Carry this machine's install-determined role FORWARD (a
-    //    re-login must NOT wipe a role the install funnel stamped). A fresh machine
-    //    (no prior auth.json) reads None → resolves to Desk (the documented default);
-    //    the install funnel is the writer that sets Robot (deferred — see
-    //    `auth::MachineRole`).
-    //    The role read and the write that carries it forward are ONE
-    //    read-modify-write, so they run under the store lock Studio takes too
-    //    (`auth::with_store_lock`): a Studio refresh landing between them would
-    //    otherwise be overwritten by a state derived from the store as it was
-    //    before that refresh.
-    let auth_path = auth::auth_json_path().ok_or_else(|| {
-        CliError::Login(
-            "no home directory (set CERULION_HOME) to store ~/.cerulion/auth.json".to_string(),
-        )
-    })?;
-    //    The stale-cert discard rides in this same critical section, BEFORE the
-    //    write. The two transitions are separately durable and nothing can fuse
-    //    them, so one of the two interruption windows has to be chosen, and they
-    //    are not symmetric: a kill AFTER the write and before the discard leaves
-    //    the new account's tokens beside the OLD account's cert, and the resolver
-    //    reads that cert as truth — a cross-account binding no one is told about.
-    //    A kill after the discard and before the write leaves the previous
-    //    sign-in with no cached cert, which resolves to the account `auth.json`
-    //    still names and re-caches on the next certifying login. Losing a cache
-    //    beats misbinding an identity, so the discard goes first and a write that
-    //    then fails puts the certs back.
-    //    A login that WAS issued a cert commits in that same order, for the same
-    //    reason — clear, publish the store, then cache the new cert — so no window
-    //    holds a cert and an `auth.json` naming different accounts. Its clear runs
-    //    only when the account actually CHANGES: re-signing in to the same account
-    //    cannot misbind, and clearing there would drop netd's relocated cache for
-    //    nothing, since the new cert is written to `~/.cerulion/device.cert` and
-    //    netd resolves its own path.
-    let cert_path = auth::device_cert_path().ok_or_else(|| {
-        CliError::Login(
-            "no home directory (set CERULION_HOME) to store ~/.cerulion/device.cert".to_string(),
-        )
-    })?;
-    // The netd overrides are validated on EVERY login, before anything is
-    // published — including the ones that clear nothing (a same-account re-login,
-    // an identity-only service with nothing cached). A relative override is a
-    // property of the configuration, not of the branch this login takes, and a
-    // login that skipped the check would report a binding netd resolves against
-    // its own working directory instead.
-    auth::check_netd_cert_paths().map_err(CliError::Login)?;
+    let key_rotated = !matches!(pending_rotation, PendingLoginRotation::None);
+    let mut pending_rotation = Some(pending_rotation);
     let now = auth::now_unix_ns();
+    let mut key_changed_failure: Option<String> = None;
     let mut cert_failure: Option<auth::ClearCertError> = None;
     let mut cert_target_failure: Option<String> = None;
     let mut cert_commit_failure: Option<String> = None;
+    let mut rotation_commit_failure: Option<String> = None;
+    let mut rotation_rollback_failure: Option<String> = None;
+    let mut rotation_announcement: Option<(String, String)> = None;
     let mut certs_cached: Vec<String> = Vec::new();
     let mut certs_lost: Vec<String> = Vec::new();
     let mut switched_account = false;
     let written = auth::with_store_lock(&auth_path, || {
+        // Verify that the machine key on disk still matches the seed we
+        // registered before clearing certs or writing auth.json. If a
+        // concurrent login replaced it or left a partial prepared rotation on
+        // disk, refuse to publish stale bindings.
+        if let Some(expected_seed) = registered_seed {
+            let verify_res: Result<(), String> = (|| {
+                let layout = auth::identity_layout()
+                    .ok_or_else(|| "no home directory to verify machine key".to_string())?;
+                if has_pending_rotation_files(&layout) {
+                    let phase_text = read_bounded_regular_string_if_present(
+                        &rotation_state_path(&layout),
+                        MAX_ROTATION_STATE_BYTES,
+                        "reading machine key rotation state",
+                    )
+                    .map_err(|e| format!("could not read machine key rotation state: {e}"))?;
+                    match phase_text.as_deref().map(str::trim) {
+                        Some("replaced") | Some("registered") => {}
+                        None | Some("prepared") => {
+                            return Err(
+                                "a peer machine key rotation left a partial prepared state on disk"
+                                    .to_string(),
+                            );
+                        }
+                        Some(other) => {
+                            return Err(format!(
+                                "unrecognized machine key rotation phase '{other}'"
+                            ));
+                        }
+                    }
+                    if let Some(PendingLoginRotation::Rotated(ref rotation)) = pending_rotation {
+                        rotation
+                            .verify_pending_ownership()
+                            .map_err(|e| e.to_string())?;
+                    }
+                }
+                let current_seed = layout
+                    .load_machine_key()
+                    .map_err(|e| format!("could not read the machine key on disk: {e}"))?;
+                match current_seed {
+                    Some(key) if seeds_eq(key.seed(), &expected_seed) => {}
+                    Some(_) => {
+                        return Err("the machine key on disk changed concurrently".to_string());
+                    }
+                    None => {
+                        return Err("the machine key on disk is missing".to_string());
+                    }
+                }
+                for path in [layout.device_key_path(), layout.legacy_desk_key_path()] {
+                    if let Some(key) = read_key_file_if_present(&path)
+                        .map_err(|e| format!("could not read the machine key on disk: {e}"))?
+                    {
+                        if !seeds_eq(key.seed(), &expected_seed) {
+                            return Err(format!(
+                                "machine key file {} disagrees with the registered key",
+                                path.display()
+                            ));
+                        }
+                    }
+                }
+                Ok(())
+            })();
+            if let Err(detail) = verify_res {
+                key_changed_failure = Some(format!(
+                    "verifying machine key before publishing login state: {detail}; \
+                     refusing to publish auth.json or device certificates"
+                ));
+                return Err(std::io::Error::other("machine key changed concurrently"));
+            }
+        }
         // An earlier login may have been killed between its clear and its
         // publication, leaving a cert moved aside. Under this same lock, and
         // before this login clears anything, that is finished one way or the
@@ -614,7 +709,9 @@ pub fn run_login_carrying(
         // including a corrupt `auth.json` (a recovery artifact, never deleted).
         let switching_accounts = prior_account.is_none_or(|p| p != state.account_id);
         switched_account = prior_account.is_some_and(|p| p != state.account_id);
-        let cleared = if discard_cert || (issued_cert.is_some() && switching_accounts) {
+        let cleared = if discard_cert
+            || (issued_cert.is_some() && (switching_accounts || key_rotated))
+        {
             match auth::clear_device_cert(prior_account) {
                 Ok(cleared) => {
                     if cleared.any() {
@@ -629,6 +726,16 @@ pub fn run_login_carrying(
                 }
                 Err(e) => {
                     cert_failure = Some(e);
+                    if let Some(PendingLoginRotation::Rotated(rotation)) = pending_rotation.take() {
+                        let rollback = match rotation.still_owns_pending_rotation() {
+                            Ok(true) => rotation.rollback(),
+                            Ok(false) => Ok(()),
+                            Err(e) => Err(e),
+                        };
+                        if let Err(rollback_err) = rollback {
+                            rotation_rollback_failure = Some(rollback_err.to_string());
+                        }
+                    }
                     return Err(std::io::Error::other("stale device cert"));
                 }
             }
@@ -638,7 +745,7 @@ pub fn run_login_carrying(
         // The cert is cached at every path the clear above EMPTIED as well as this
         // CLI's own: netd resolves the cert from its own environment, so a switch
         // that cleared a relocated cache and wrote only `~/.cerulion/device.cert`
-        // would leave netd reading nothing — a desk with no WAN binding after a
+        // would leave netd reading nothing: a desk with no WAN binding after a
         // login that reported success. Paths the clear did not touch are left
         // alone: on a same-account re-login they already hold that account's cert,
         // and rewriting one would replace a symlink netd rotates with a regular
@@ -667,7 +774,7 @@ pub fn run_login_carrying(
             // A consumer holding NOTHING is cached too, cleared or not. Its two
             // causes are a login killed part-way through the per-consumer commits
             // (the ones after the kill never took it) and an override pointed at a
-            // path that has never held one — in both, there is nothing to clear and
+            // path that has never held one: in both, there is nothing to clear and
             // nothing at the path to preserve, and leaving it empty is a consumer
             // with no device binding after a login that reported success. Paths
             // that DO hold something are still left alone.
@@ -679,8 +786,8 @@ pub fn run_login_carrying(
             for path in &targets {
                 // A path that already holds THIS cert through a symlink is left
                 // exactly as it is. The rewrite would be a no-op in bytes and a
-                // change in kind — replacing the link with a regular file, which
-                // takes the path out of whatever rotates the link's target — and
+                // change in kind (replacing the link with a regular file, which
+                // takes the path out of whatever rotates the link's target) and
                 // the only case it arises in is the same-account re-login, where
                 // there is nothing to update.
                 if symlink_already_holds(path, cert) {
@@ -701,6 +808,18 @@ pub fn run_login_carrying(
                         if let Some(cleared) = &cleared {
                             if let Err(lost) = cleared.put_back() {
                                 certs_lost = lost;
+                            }
+                        }
+                        if let Some(PendingLoginRotation::Rotated(rotation)) =
+                            pending_rotation.take()
+                        {
+                            let rollback = match rotation.still_owns_pending_rotation() {
+                                Ok(true) => rotation.rollback(),
+                                Ok(false) => Ok(()),
+                                Err(e) => Err(e),
+                            };
+                            if let Err(rollback_err) = rollback {
+                                rotation_rollback_failure = Some(rollback_err.to_string());
                             }
                         }
                         return Err(std::io::Error::other("device cert target"));
@@ -727,17 +846,113 @@ pub fn run_login_carrying(
                             certs_lost = lost;
                         }
                     }
+                    if let Some(PendingLoginRotation::Rotated(rotation)) = pending_rotation.take() {
+                        let rollback = match rotation.still_owns_pending_rotation() {
+                            Ok(true) => rotation.rollback(),
+                            Ok(false) => Ok(()),
+                            Err(e) => Err(e),
+                        };
+                        if let Err(rollback_err) = rollback {
+                            rotation_rollback_failure = Some(rollback_err.to_string());
+                        }
+                    }
                     return Err(std::io::Error::other("device chain target"));
+                }
+            }
+        }
+        // A login publishing a rotated key, whether it rotated the key
+        // itself or is finishing a rotation another login started, records
+        // that it is publishing before it writes auth.json. From here on the
+        // rotation counts as finished for rollback, so a peer login cannot
+        // restore the revoked key if this login stops between publishing
+        // auth.json and committing, or its commit fails. The journal itself
+        // stays `replaced` until the commit, so if this login fails to publish
+        // or stops before publishing, repair does not clear team credentials.
+        let mut publishing_marker_preexisted = false;
+        let rotation_layout_to_mark = match pending_rotation.as_ref() {
+            Some(PendingLoginRotation::PendingReplaced { layout }) => Some(layout),
+            Some(PendingLoginRotation::Rotated(rotation)) => Some(&rotation.layout),
+            Some(PendingLoginRotation::None) | None => None,
+        };
+        if let Some(layout) = rotation_layout_to_mark {
+            if has_pending_rotation_files(layout) {
+                // A marker already here belongs to an earlier login that
+                // published, so a failure of this login must leave it.
+                publishing_marker_preexisted = match rotation_is_publishing(layout) {
+                    Ok(preexisted) => preexisted,
+                    Err(e) => {
+                        if let Some(cleared) = &cleared {
+                            if let Err(lost) = cleared.put_back() {
+                                certs_lost = lost;
+                            }
+                        }
+                        return Err(std::io::Error::other(e.to_string()));
+                    }
+                };
+                if let Err(e) = write_private_atomic(
+                    &rotation_publishing_path(layout),
+                    b"publishing\n",
+                    "recording publishing machine key rotation state before publishing login",
+                ) {
+                    if let Some(cleared) = &cleared {
+                        if let Err(lost) = cleared.put_back() {
+                            certs_lost = lost;
+                        }
+                    }
+                    // The marker may have been renamed into place before the
+                    // failure, which would stop this login's own rollback.
+                    if !publishing_marker_preexisted {
+                        if let Err(marker_err) = remove_if_present_and_sync(
+                            &rotation_publishing_path(layout),
+                            "removing publishing machine key rotation state",
+                        ) {
+                            rotation_rollback_failure = Some(marker_err.to_string());
+                        }
+                    }
+                    if let Some(PendingLoginRotation::Rotated(rotation)) = pending_rotation.take() {
+                        let rollback = match rotation.still_owns_pending_rotation() {
+                            Ok(true) => rotation.rollback(),
+                            Ok(false) => Ok(()),
+                            Err(e) => Err(e),
+                        };
+                        if let Err(rollback_err) = rollback {
+                            rotation_rollback_failure = Some(rollback_err.to_string());
+                        }
+                    }
+                    return Err(std::io::Error::other(e.to_string()));
                 }
             }
         }
         if let Err(e) = auth::write_to(&auth_path, &state) {
             // The switch did not happen, so the certs it discarded belong back
             // where they were. Ones that cannot be put back are a LOST binding
-            // and are named — the failure is no longer just "could not write".
+            // and are named: the failure is no longer just "could not write".
             if let Some(cleared) = &cleared {
                 if let Err(lost) = cleared.put_back() {
                     certs_lost = lost;
+                }
+            }
+            // Nothing was published, so this login's publishing marker goes
+            // away and its own rotation can roll back as before. A marker an
+            // earlier login left after publishing stays.
+            if let Some(layout) = pending_rotation_layout(pending_rotation.as_ref()) {
+                if !publishing_marker_preexisted {
+                    if let Err(marker_err) = remove_if_present_and_sync(
+                        &rotation_publishing_path(layout),
+                        "removing publishing machine key rotation state",
+                    ) {
+                        rotation_rollback_failure = Some(marker_err.to_string());
+                    }
+                }
+            }
+            if let Some(PendingLoginRotation::Rotated(rotation)) = pending_rotation.take() {
+                let rollback = match rotation.still_owns_pending_rotation() {
+                    Ok(true) => rotation.rollback(),
+                    Ok(false) => Ok(()),
+                    Err(e) => Err(e),
+                };
+                if let Err(rollback_err) = rollback {
+                    rotation_rollback_failure = Some(rollback_err.to_string());
                 }
             }
             return Err(e);
@@ -749,7 +964,7 @@ pub fn run_login_carrying(
         // than returning success. The ones that landed KEEP it: every one of them
         // names the account the store now names, so nothing is misbound, and taking
         // them back out would turn a desk that is partly bound into one that is not
-        // bound at all — including a path that held a perfectly good cert for this
+        // bound at all, including a path that held a perfectly good cert for this
         // same account before this login touched it. What is left empty is filled by
         // the next command that resolves the binding (which caches the cert it
         // verified at every consumer that has none) or by the next login.
@@ -767,7 +982,7 @@ pub fn run_login_carrying(
         }
         // Published: the asides hold a cert for an account this machine is no
         // longer signed in to, so there is nothing left to roll back to and they
-        // are dropped — including on the commit failure below, whose recovery is a
+        // are dropped, including on the commit failure below, whose recovery is a
         // fresh login, never the previous account's cert.
         if let Some(cleared) = &cleared {
             cleared.discard();
@@ -778,18 +993,58 @@ pub fn run_login_carrying(
                 .map(|p| p.display().to_string())
                 .collect::<Vec<_>>();
         }
+        #[cfg(test)]
+        tests::publish_commit_barrier::pause_if_armed(&auth_path);
+        // Commit any pending machine-key rotation only now that auth.json has
+        // been written durably, so a failed login never deletes team credentials.
+        match pending_rotation.take() {
+            Some(PendingLoginRotation::Rotated(rotation)) => {
+                let old_fp = rotation.old_fingerprint();
+                let new_fp = rotation.new_fingerprint();
+                match rotation.commit() {
+                    Ok(()) => {
+                        rotation_announcement = Some((old_fp, new_fp));
+                    }
+                    Err(e) => {
+                        rotation_commit_failure = Some(format!(
+                            "re-registered rotated device key ({old_fp} -> {new_fp}), \
+                             but finalizing local key rotation failed: {e}"
+                        ));
+                    }
+                }
+            }
+            Some(PendingLoginRotation::PendingReplaced { layout }) => {
+                if let Err(e) = finish_pending_replaced_rotation(&layout) {
+                    rotation_commit_failure =
+                        Some(format!("finalizing pending local key rotation failed: {e}"));
+                }
+            }
+            None | Some(PendingLoginRotation::None) => {}
+        }
         Ok(state)
     });
+    let append_rollback_failure = |base: CliError, rb: Option<String>| match rb {
+        Some(rollback_err) => CliError::Login(format!(
+            "{base}; rolling back the rotated device key also failed: {rollback_err}"
+        )),
+        None => base,
+    };
     let state = match written {
         Ok(state) => state,
-        // Nothing was published, so this refusal changed nothing — unless the
+        Err(_) if key_changed_failure.is_some() => {
+            return Err(CliError::Login(key_changed_failure.unwrap()));
+        }
+        // Nothing was published, so this refusal changed nothing, unless the
         // all-or-nothing clear could not put a cert back, which the message says.
         Err(_) if cert_failure.is_some() => {
             let e = cert_failure.unwrap();
-            return Err(stale_cert_error(&e, e.unrestored(), discard_cert));
+            return Err(append_rollback_failure(
+                stale_cert_error(&e, e.unrestored(), discard_cert),
+                rotation_rollback_failure,
+            ));
         }
         // A cert target that could not even be staged: the session is NOT
-        // published, so the sign-in has to be re-run once the path is writable —
+        // published, so the sign-in has to be re-run once the path is writable;
         // claiming success here would name the new account in the store while a
         // consumer netd reads holds nothing.
         Err(_) if cert_target_failure.is_some() => {
@@ -797,35 +1052,59 @@ pub fn run_login_carrying(
                 String::new()
             } else {
                 format!(
-                    " — and the device cert(s) this login discarded could not be put back ({}), \
+                    "; and the device cert(s) this login discarded could not be put back ({}), \
                      so this machine has no cached device binding at all",
                     certs_lost.join("; ")
                 )
             };
-            return Err(CliError::Login(format!(
-                "signed in upstream, but the issued device cert cannot be cached where a \
-                 consumer reads it ({}), so nothing was published locally: every consumer \
-                 still reads what it read before{lost}. Make that path writable and run \
-                 `cerulion login` again",
-                cert_target_failure.unwrap()
-            )));
+            return Err(append_rollback_failure(
+                CliError::Login(format!(
+                    "signed in upstream, but the issued device cert cannot be cached where a \
+                     consumer reads it ({}), so nothing was published locally: every consumer \
+                     still reads what it read before{lost}. Make that path writable and run \
+                     `cerulion login` again",
+                    cert_target_failure.unwrap()
+                )),
+                rotation_rollback_failure,
+            ));
         }
         Err(e) => {
             let lost = if certs_lost.is_empty() {
                 String::new()
             } else {
                 format!(
-                    " — and the device cert(s) this login discarded could not be put back \
+                    "; and the device cert(s) this login discarded could not be put back \
                      ({}), so this machine has no cached device binding: run `cerulion login` \
                      again once the store is writable",
                     certs_lost.join("; ")
                 )
             };
-            return Err(CliError::Login(format!(
-                "could not write ~/.cerulion/auth.json: {e}{lost}"
-            )));
+            let base_err =
+                CliError::Login(format!("could not write ~/.cerulion/auth.json: {e}{lost}"));
+            if let Some(remaining) = pending_rotation.take() {
+                return Err(rollback_pending_rotation_on_error(
+                    Some(&auth_path),
+                    remaining,
+                    base_err,
+                ));
+            }
+            return Err(append_rollback_failure(base_err, rotation_rollback_failure));
         }
     };
+    if let Some(failed) = rotation_commit_failure {
+        return Err(CliError::Login(failed));
+    }
+    if let Some((old_fp, new_fp)) = rotation_announcement {
+        tracing::info!(
+            old_fingerprint = %old_fp,
+            new_fingerprint = %new_fp,
+            "rotated revoked device key, cleared team credentials, and re-registered"
+        );
+        writeln!(
+            out,
+            "Rotated revoked device key ({old_fp} -> {new_fp}), cleared local team credentials, and re-registered this machine."
+        )?;
+    }
     // The session is published and correct; the cert cache is not, and a caller
     // told "signed in" would go on to use a WAN plane with no device binding. It
     // is reported as a failure of THIS login, naming the path to fix.
@@ -1567,13 +1846,1215 @@ fn refresh_publication(
 /// challenge and signs it with the key before presenting it, so the account service
 /// certifies only a key the caller actually controls (closing the device-key
 /// registration-squatting DoS).
-fn register_device(
+enum DeviceRegistrationAttempt {
+    Issued(IssuedRegistration),
+    Unsupported,
+    Revoked { detail: String },
+}
+
+/// Classify a non-success `POST /v1/devices` response as a revoked device key
+/// conflict (HTTP 409). Matches `error: "device_revoked"` or `error: "conflict"`
+/// with a revoked-key description; does not match other 409s such as
+/// `other_owner` ("registered to a different account").
+fn is_revoked_device_conflict(status: reqwest::StatusCode, err: &ErrorBody) -> bool {
+    if status != reqwest::StatusCode::CONFLICT {
+        return false;
+    }
+    if err.error.eq_ignore_ascii_case("device_revoked") {
+        return true;
+    }
+    if err.error.eq_ignore_ascii_case("conflict") {
+        let desc = err.error_description.to_ascii_lowercase();
+        return desc.contains("device key is revoked");
+    }
+    false
+}
+
+#[derive(Deserialize)]
+struct RobotRegistrationKeyRef {
+    #[serde(default)]
+    device_key_file: Option<PathBuf>,
+}
+
+fn robot_shared_key_refusal(reason: &str) -> CliError {
+    CliError::Login(format!(
+        "refused to rotate revoked device key while checking robot state ({reason}): \
+         this machine is also a robot sharing the machine key, so a new key alone will not \
+         restore robot access and the robot must be paired again"
+    ))
+}
+
+fn paths_refer_to_same_file(a: &Path, b: &Path) -> bool {
+    if a == b {
+        return true;
+    }
+    match (std::fs::canonicalize(a), std::fs::canonicalize(b)) {
+        (Ok(ca), Ok(cb)) => ca == cb,
+        _ => false,
+    }
+}
+
+fn key_file_matches_seed(path: &Path, seed: &[u8; 32]) -> Result<bool, String> {
+    // Nonblocking and bounded: a FIFO robot key must not stall login while it
+    // holds the credential store lock, and an oversized file is not read whole.
+    let key = cerulion_pairing::identity::read_key_file(path)
+        .map_err(|e| format!("reading {} failed: {e}", path.display()))?;
+    let found: [u8; 32] = *key.seed();
+    let diff = found
+        .iter()
+        .zip(seed.iter())
+        .fold(0u8, |acc, (a, b)| acc | (a ^ b));
+    Ok(diff == 0)
+}
+
+const DEVICE_KEY_BACKUP_FILENAME: &str = "device.key.bak";
+const DEVICE_KEY_ROTATION_STATE_FILENAME: &str = "device.key.rotation";
+const ROTATION_PHASE_PREPARED: &[u8] = b"prepared\n";
+const ROTATION_PHASE_REPLACED: &[u8] = b"replaced\n";
+const ROTATION_PHASE_REGISTERED: &[u8] = b"registered\n";
+
+fn rotation_backup_path(layout: &cerulion_pairing::identity::IdentityLayout) -> PathBuf {
+    layout.identity_dir().join(DEVICE_KEY_BACKUP_FILENAME)
+}
+
+fn rotation_state_path(layout: &cerulion_pairing::identity::IdentityLayout) -> PathBuf {
+    layout
+        .identity_dir()
+        .join(DEVICE_KEY_ROTATION_STATE_FILENAME)
+}
+
+/// Present from just before a login publishes `auth.json` for a rotated key
+/// until that rotation is committed. While it exists the journal stays in the
+/// `replaced` phase, so rollback leaves the new key alone but a repair after a
+/// failed or interrupted publish does not clear team credentials.
+const DEVICE_KEY_ROTATION_PUBLISHING_FILENAME: &str = "device.key.rotation.publishing";
+
+fn rotation_publishing_path(layout: &cerulion_pairing::identity::IdentityLayout) -> PathBuf {
+    layout
+        .identity_dir()
+        .join(DEVICE_KEY_ROTATION_PUBLISHING_FILENAME)
+}
+
+const MAX_ROTATION_STATE_BYTES: usize = 64;
+pub(crate) const MAX_ROBOT_REGISTRATION_BYTES: usize = 256 * 1024;
+
+/// Read a regular file nonblocking (on Unix, `O_NONBLOCK | O_NOFOLLOW`) with a
+/// hard size bound so a substituted FIFO, symlink, or oversized file cannot
+/// hang or exhaust memory while the caller holds the credential store lock.
+fn read_bounded_regular_file(
+    path: &Path,
+    max_bytes: usize,
+    step: &str,
+) -> std::io::Result<Vec<u8>> {
+    use std::io::Read as _;
+    let mut options = std::fs::OpenOptions::new();
+    options.read(true);
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::OpenOptionsExt as _;
+        options.custom_flags(libc::O_NONBLOCK | libc::O_NOFOLLOW);
+    }
+    let file = options.open(path)?;
+    let metadata = file.metadata()?;
+    if !metadata.file_type().is_file() {
+        return Err(std::io::Error::new(
+            std::io::ErrorKind::InvalidData,
+            format!("{step}: expected a regular file"),
+        ));
+    }
+    let mut bytes = Vec::new();
+    file.take(max_bytes as u64 + 1).read_to_end(&mut bytes)?;
+    if bytes.len() > max_bytes {
+        return Err(std::io::Error::new(
+            std::io::ErrorKind::InvalidData,
+            format!("{step}: file exceeds {max_bytes}-byte limit"),
+        ));
+    }
+    Ok(bytes)
+}
+
+fn read_bounded_regular_string_if_present(
+    path: &Path,
+    max_bytes: usize,
+    step: &str,
+) -> std::io::Result<Option<String>> {
+    match read_bounded_regular_file(path, max_bytes, step) {
+        Ok(bytes) => String::from_utf8(bytes)
+            .map(Some)
+            .map_err(|e| std::io::Error::new(std::io::ErrorKind::InvalidData, e)),
+        Err(e) if e.kind() == std::io::ErrorKind::NotFound => Ok(None),
+        Err(e) => Err(e),
+    }
+}
+
+fn read_bounded_key_file(
+    path: &Path,
+    step: &str,
+) -> CliResult<cerulion_pairing::identity::MachineKey> {
+    let mut bytes = read_bounded_regular_file(path, 32, step)
+        .map_err(|e| CliError::Login(format!("{step} ({}): {e}", path.display())))?;
+    let seed: Result<[u8; 32], _> = bytes.as_slice().try_into();
+    let len = bytes.len();
+    bytes.fill(0);
+    match seed {
+        Ok(seed) => Ok(cerulion_pairing::identity::MachineKey::from_seed(seed)),
+        Err(_) => Err(CliError::Login(format!(
+            "{step} ({}): expected 32 bytes, found {len}",
+            path.display()
+        ))),
+    }
+}
+
+fn rotation_is_publishing(layout: &cerulion_pairing::identity::IdentityLayout) -> CliResult<bool> {
+    let path = rotation_publishing_path(layout);
+    match std::fs::symlink_metadata(&path) {
+        Ok(_) => Ok(true),
+        Err(e) if e.kind() == std::io::ErrorKind::NotFound => Ok(false),
+        Err(e) => Err(CliError::Login(format!(
+            "inspecting machine key rotation state ({}): {e}",
+            path.display()
+        ))),
+    }
+}
+
+fn create_secret_dir(dir: &Path, step: &'static str) -> CliResult<()> {
+    let mut builder = std::fs::DirBuilder::new();
+    builder.recursive(true);
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::DirBuilderExt;
+        builder.mode(0o700);
+    }
+    builder
+        .create(dir)
+        .map_err(|e| CliError::Login(format!("{step} ({}): {e}", dir.display())))
+}
+
+fn open_private_new(path: &Path) -> std::io::Result<std::fs::File> {
+    let mut opts = std::fs::OpenOptions::new();
+    opts.write(true).create_new(true);
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::OpenOptionsExt;
+        opts.mode(0o600);
+    }
+    opts.open(path)
+}
+
+fn sync_parent_dir(path: &Path, step: &'static str) -> CliResult<()> {
+    #[cfg(unix)]
+    if let Some(dir) = path.parent().filter(|p| !p.as_os_str().is_empty()) {
+        std::fs::File::open(dir)
+            .and_then(|d| d.sync_all())
+            .map_err(|e| CliError::Login(format!("{step} ({}): {e}", dir.display())))?;
+    }
+    #[cfg(not(unix))]
+    let _ = (path, step);
+    Ok(())
+}
+
+fn unique_rotation_sibling(path: &Path) -> PathBuf {
+    use std::sync::atomic::{AtomicU64, Ordering};
+    static NEXT: AtomicU64 = AtomicU64::new(0);
+    let mut name = std::ffi::OsString::from(".");
+    name.push(path.file_name().unwrap_or_default());
+    name.push(format!(
+        ".rot.{}.{}",
+        std::process::id(),
+        NEXT.fetch_add(1, Ordering::Relaxed)
+    ));
+    path.with_file_name(name)
+}
+
+fn write_private_atomic(path: &Path, bytes: &[u8], step: &'static str) -> CliResult<()> {
+    const ATTEMPTS: usize = 1024;
+    let mut attempt = 0;
+    let (tmp, mut file) = loop {
+        let tmp = unique_rotation_sibling(path);
+        match open_private_new(&tmp) {
+            Ok(file) => break (tmp, file),
+            Err(e) if e.kind() == std::io::ErrorKind::AlreadyExists && attempt + 1 < ATTEMPTS => {
+                attempt += 1;
+            }
+            Err(e) => {
+                return Err(CliError::Login(format!("{step} ({}): {e}", path.display())));
+            }
+        }
+    };
+    let write_res = file.write_all(bytes).and_then(|()| file.sync_all());
+    drop(file);
+    if let Err(e) = write_res {
+        let _ = std::fs::remove_file(&tmp);
+        return Err(CliError::Login(format!("{step} ({}): {e}", path.display())));
+    }
+    if let Err(e) = std::fs::rename(&tmp, path) {
+        let _ = std::fs::remove_file(&tmp);
+        return Err(CliError::Login(format!("{step} ({}): {e}", path.display())));
+    }
+    sync_parent_dir(path, step)
+}
+
+fn remove_if_present_and_sync(path: &Path, step: &'static str) -> CliResult<bool> {
+    match std::fs::remove_file(path) {
+        Ok(()) => {
+            sync_parent_dir(path, step)?;
+            Ok(true)
+        }
+        Err(e) if e.kind() == std::io::ErrorKind::NotFound => Ok(false),
+        Err(e) => Err(CliError::Login(format!("{step} ({}): {e}", path.display()))),
+    }
+}
+
+/// Exclusive lock on a team's sibling `high_water.lock`, the same lock
+/// [`cerulion_pairing::identity::IdentityLayout::raise_high_water`] holds
+/// across its read and atomic replace. Never unlinks the lock file.
+fn lock_high_water(team_dir: &Path) -> CliResult<std::fs::File> {
+    let lock_path = team_dir.join(format!(
+        "{}.lock",
+        cerulion_pairing::identity::HIGH_WATER_FILENAME
+    ));
+    let mut opts = std::fs::OpenOptions::new();
+    opts.write(true).create(true).truncate(false);
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::OpenOptionsExt;
+        opts.mode(0o600);
+    }
+    let lock = opts.open(&lock_path).map_err(|e| {
+        CliError::Login(format!(
+            "locking high-water state ({}): {e}",
+            lock_path.display()
+        ))
+    })?;
+    lock.lock().map_err(|e| {
+        CliError::Login(format!(
+            "locking high-water state ({}): {e}",
+            lock_path.display()
+        ))
+    })?;
+    Ok(lock)
+}
+
+/// Remove `leaf.der`, `bundle`, and `high_water` from every team directory
+/// under `identity_dir`. Holds that team's `high_water.lock` while removing
+/// `high_water`, so a peer `raise_high_water` cannot rename an old-key file
+/// back after this removal. Never unlinks `high_water.lock` because another
+/// process may hold an exclusive lock on its inode.
+fn clear_all_team_credentials(identity_dir: &Path) -> CliResult<()> {
+    let entries = match std::fs::read_dir(identity_dir) {
+        Ok(entries) => entries,
+        Err(e) if e.kind() == std::io::ErrorKind::NotFound => return Ok(()),
+        Err(e) => {
+            return Err(CliError::Login(format!(
+                "clearing team credentials ({}): {e}",
+                identity_dir.display()
+            )));
+        }
+    };
+    for entry in entries {
+        let entry = entry.map_err(|e| {
+            CliError::Login(format!(
+                "clearing team credentials ({}): {e}",
+                identity_dir.display()
+            ))
+        })?;
+        let file_type = entry.file_type().map_err(|e| {
+            CliError::Login(format!(
+                "clearing team credentials ({}): {e}",
+                entry.path().display()
+            ))
+        })?;
+        if !file_type.is_dir() {
+            continue;
+        }
+        let team_dir = entry.path();
+        let high_water_lock = lock_high_water(&team_dir)?;
+        let mut removed_any = false;
+        for name in [
+            cerulion_pairing::identity::LEAF_FILENAME,
+            cerulion_pairing::identity::BUNDLE_FILENAME,
+            cerulion_pairing::identity::HIGH_WATER_FILENAME,
+        ] {
+            let target = team_dir.join(name);
+            match std::fs::remove_file(&target) {
+                Ok(()) => removed_any = true,
+                Err(e) if e.kind() == std::io::ErrorKind::NotFound => {}
+                Err(e) => {
+                    return Err(CliError::Login(format!(
+                        "clearing team credentials ({}): {e}",
+                        target.display()
+                    )));
+                }
+            }
+        }
+        if removed_any {
+            sync_parent_dir(
+                &team_dir.join(cerulion_pairing::identity::LEAF_FILENAME),
+                "clearing team credentials",
+            )?;
+        }
+        drop(high_water_lock);
+    }
+    Ok(())
+}
+
+/// Phase recorded in `identity/device.key.rotation` during an in-flight
+/// machine-key rotation.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+enum RotationPhase {
+    Prepared,
+    Replaced,
+    Registered,
+}
+
+fn seeds_eq(a: &[u8; 32], b: &[u8; 32]) -> bool {
+    a.iter()
+        .zip(b.iter())
+        .fold(0u8, |acc, (x, y)| acc | (x ^ y))
+        == 0
+}
+
+fn read_key_file_if_present(
+    path: &Path,
+) -> CliResult<Option<cerulion_pairing::identity::MachineKey>> {
+    match std::fs::symlink_metadata(path) {
+        Err(e) if e.kind() == std::io::ErrorKind::NotFound => Ok(None),
+        Err(e) => Err(CliError::Login(format!(
+            "inspecting machine key ({}): {e}",
+            path.display()
+        ))),
+        Ok(_) => cerulion_pairing::identity::read_key_file(path)
+            .map(Some)
+            .map_err(|e| CliError::Login(format!("reading machine key ({}): {e}", path.display()))),
+    }
+}
+
+/// Ensure neither `device.key` nor `desk.key` still holds `old_key` (or is
+/// missing) when the other holds the rotated key. Caller holds `auth.lock`.
+fn reconcile_rotated_key_names_locked(
+    layout: &cerulion_pairing::identity::IdentityLayout,
+    old_key: &cerulion_pairing::identity::MachineKey,
+) -> CliResult<()> {
+    let canonical = layout.device_key_path();
+    let legacy = layout.legacy_desk_key_path();
+    let canonical_key = read_key_file_if_present(&canonical)?;
+    let legacy_key = read_key_file_if_present(&legacy)?;
+    match (canonical_key, legacy_key) {
+        (Some(c), Some(l)) if seeds_eq(c.seed(), l.seed()) => Ok(()),
+        (Some(c), legacy_opt) if !seeds_eq(c.seed(), old_key.seed()) => {
+            if legacy_opt
+                .as_ref()
+                .is_none_or(|l| seeds_eq(l.seed(), old_key.seed()))
+            {
+                write_private_atomic(&legacy, c.seed(), "updating legacy desk.key")?;
+            }
+            Ok(())
+        }
+        (canonical_opt, Some(l)) if !seeds_eq(l.seed(), old_key.seed()) => {
+            if canonical_opt
+                .as_ref()
+                .is_none_or(|c| seeds_eq(c.seed(), old_key.seed()))
+            {
+                write_private_atomic(&canonical, l.seed(), "writing new machine key")?;
+            }
+            Ok(())
+        }
+        _ => Ok(()),
+    }
+}
+
+/// Repair an interrupted machine-key rotation on disk from `device.key.bak` and
+/// `device.key.rotation`. A fast no-op when neither file exists.
+///
+/// Caller MUST hold `auth::with_store_lock`: lockless readers never mutate
+/// rotation files and instead compute the reconciled key read-only.
+fn repair_pending_rotation_locked(
+    layout: &cerulion_pairing::identity::IdentityLayout,
+) -> CliResult<()> {
+    let backup_path = rotation_backup_path(layout);
+    let state_path = rotation_state_path(layout);
+
+    let state_text = match read_bounded_regular_string_if_present(
+        &state_path,
+        MAX_ROTATION_STATE_BYTES,
+        "reading machine key rotation state",
+    ) {
+        Ok(text) => text,
+        Err(e) => {
+            return Err(CliError::Login(format!(
+                "reading machine key rotation state ({}): {e}",
+                state_path.display()
+            )));
+        }
+    };
+    let backup_exists = match std::fs::symlink_metadata(&backup_path) {
+        Ok(_) => true,
+        Err(e) if e.kind() == std::io::ErrorKind::NotFound => false,
+        Err(e) => {
+            return Err(CliError::Login(format!(
+                "inspecting machine key backup ({}): {e}",
+                backup_path.display()
+            )));
+        }
+    };
+    if state_text.is_none() && !backup_exists {
+        // A publishing marker left alone, after its rotation's backup and
+        // journal were removed, belongs to no rotation. Left in place, it
+        // would stop the rollback of a later rotation.
+        remove_if_present_and_sync(
+            &rotation_publishing_path(layout),
+            "removing publishing machine key rotation state",
+        )?;
+        return Ok(());
+    }
+
+    let phase = match state_text.as_deref().map(str::trim) {
+        None | Some("prepared") => RotationPhase::Prepared,
+        Some("replaced") => RotationPhase::Replaced,
+        Some("registered") => RotationPhase::Registered,
+        Some(other) => {
+            return Err(CliError::Login(format!(
+                "reading machine key rotation state ({}): unrecognized rotation phase '{other}'",
+                state_path.display()
+            )));
+        }
+    };
+
+    let canonical = layout.device_key_path();
+    let legacy = layout.legacy_desk_key_path();
+
+    match phase {
+        RotationPhase::Prepared => {
+            if backup_exists {
+                let old_key = read_bounded_key_file(&backup_path, "reading machine key backup")?;
+                write_private_atomic(&canonical, old_key.seed(), "restoring old machine key")?;
+                write_private_atomic(&legacy, old_key.seed(), "restoring legacy desk.key")?;
+                remove_if_present_and_sync(&backup_path, "removing machine key backup")?;
+            }
+            remove_if_present_and_sync(&state_path, "removing machine key rotation state")?;
+            remove_if_present_and_sync(
+                &rotation_publishing_path(layout),
+                "removing publishing machine key rotation state",
+            )?;
+        }
+        RotationPhase::Replaced => {
+            if backup_exists {
+                let old_key = read_bounded_key_file(&backup_path, "reading machine key backup")?;
+                reconcile_rotated_key_names_locked(layout, &old_key)?;
+            } else {
+                remove_if_present_and_sync(&state_path, "removing machine key rotation state")?;
+                remove_if_present_and_sync(
+                    &rotation_publishing_path(layout),
+                    "removing publishing machine key rotation state",
+                )?;
+            }
+        }
+        RotationPhase::Registered => {
+            if backup_exists {
+                let old_key = read_bounded_key_file(&backup_path, "reading machine key backup")?;
+                reconcile_rotated_key_names_locked(layout, &old_key)?;
+            }
+            clear_all_team_credentials(&layout.identity_dir())?;
+            remove_if_present_and_sync(
+                &rotation_publishing_path(layout),
+                "removing publishing machine key rotation state",
+            )?;
+            remove_if_present_and_sync(&backup_path, "removing machine key backup")?;
+            remove_if_present_and_sync(&state_path, "removing machine key rotation state")?;
+        }
+    }
+    Ok(())
+}
+
+/// In-flight atomic rotation of this machine's Ed25519 key.
+///
+/// Writes a small phase journal at `identity/device.key.rotation` alongside the
+/// 0600 backup `identity/device.key.bak`:
+/// - `prepared`: backup written; keys may not yet be replaced. Lockless readers
+///   compute the old key from `.bak` read-only; locked repair restores the old
+///   key onto both `identity/device.key` and `desk.key` and removes the backup
+///   and marker.
+/// - `replaced`: both `identity/device.key` and `desk.key` hold the new key and
+///   registration is pending. Lockless readers compute the new key read-only;
+///   locked repair keeps the new key on both names and leaves the backup and
+///   marker so the next login registers the new key and completes the commit.
+/// - `registered`: retry registration succeeded; commit is pending. Lockless
+///   readers compute the new key read-only; locked repair clears team
+///   `leaf.der`, `bundle`, and `high_water` (never `high_water.lock`), then
+///   removes the backup and marker.
+struct MachineKeyRotation {
+    layout: cerulion_pairing::identity::IdentityLayout,
+    old_key: cerulion_pairing::identity::MachineKey,
+    new_key: cerulion_pairing::identity::MachineKey,
+}
+
+impl MachineKeyRotation {
+    fn begin(layout: &cerulion_pairing::identity::IdentityLayout) -> CliResult<Self> {
+        let canonical = layout.device_key_path();
+        let old_key = layout
+            .load_machine_key()
+            .map_err(|e| CliError::Login(format!("reading existing machine key before rotation: {e}")))?
+            .ok_or_else(|| {
+                CliError::Login(format!(
+                    "reading existing machine key before rotation ({}): no existing machine key to rotate",
+                    canonical.display()
+                ))
+            })?;
+        create_secret_dir(&layout.identity_dir(), "creating identity directory")?;
+
+        let mut seed = [0u8; 32];
+        getrandom::fill(&mut seed).map_err(|e| {
+            CliError::Login(format!(
+                "generating new machine key ({}): {e}",
+                canonical.display()
+            ))
+        })?;
+        let new_key = cerulion_pairing::identity::MachineKey::from_seed(seed);
+        seed.fill(0);
+
+        let backup_path = rotation_backup_path(layout);
+        let state_path = rotation_state_path(layout);
+        let legacy = layout.legacy_desk_key_path();
+
+        write_private_atomic(&backup_path, old_key.seed(), "backing up old machine key")?;
+        if let Err(err) = write_private_atomic(
+            &state_path,
+            ROTATION_PHASE_PREPARED,
+            "recording prepared machine key rotation state",
+        ) {
+            if std::fs::symlink_metadata(&state_path).is_err() {
+                let _ = remove_if_present_and_sync(&backup_path, "removing machine key backup");
+            }
+            return Err(err);
+        }
+
+        // Once `prepared` is written, leave `.bak` and `prepared` intact on any
+        // error writing `canonical`, `legacy`, or `replaced` so lockless readers
+        // continue reading the old key from `.bak` and locked repair restores
+        // both names cleanly.
+        write_private_atomic(&canonical, new_key.seed(), "writing new machine key")?;
+        write_private_atomic(&legacy, new_key.seed(), "updating legacy desk.key")?;
+        write_private_atomic(
+            &state_path,
+            ROTATION_PHASE_REPLACED,
+            "recording replaced machine key rotation state",
+        )?;
+
+        Ok(Self {
+            layout: layout.clone(),
+            old_key,
+            new_key,
+        })
+    }
+
+    fn new_key(&self) -> &cerulion_pairing::identity::MachineKey {
+        &self.new_key
+    }
+
+    fn old_fingerprint(&self) -> String {
+        self.old_key.short_fingerprint()
+    }
+
+    fn new_fingerprint(&self) -> String {
+        self.new_key.short_fingerprint()
+    }
+
+    /// Verify that a pending rotation journal on disk still belongs to this
+    /// rotation: the phase is `replaced` or `registered`, any present backup
+    /// holds `self.old_key` (required for `replaced`), and both `device.key`
+    /// and `desk.key` exist and hold `self.new_key`. Caller holds the store lock.
+    fn verify_pending_ownership(&self) -> CliResult<()> {
+        let backup_path = rotation_backup_path(&self.layout);
+        let state_path = rotation_state_path(&self.layout);
+        let has_backup = match std::fs::symlink_metadata(&backup_path) {
+            Ok(_) => true,
+            Err(e) if e.kind() == std::io::ErrorKind::NotFound => false,
+            Err(e) => {
+                return Err(CliError::Login(format!(
+                    "inspecting machine key backup ({}): {e}",
+                    backup_path.display()
+                )));
+            }
+        };
+        let phase_text = read_bounded_regular_string_if_present(
+            &state_path,
+            MAX_ROTATION_STATE_BYTES,
+            "reading machine key rotation state",
+        )
+        .map_err(|e| {
+            CliError::Login(format!(
+                "reading machine key rotation state ({}): {e}",
+                state_path.display()
+            ))
+        })?;
+        match phase_text.as_deref().map(str::trim) {
+            Some("replaced") => {
+                if !has_backup {
+                    return Err(CliError::Login(format!(
+                        "refusing to commit machine key rotation: backup {} is missing while journal {} is in replaced phase; journal was kept",
+                        backup_path.display(),
+                        state_path.display()
+                    )));
+                }
+            }
+            Some("registered") => {}
+            None | Some("prepared") => {
+                return Err(CliError::Login(format!(
+                    "refusing to commit machine key rotation: journal {} is in prepared phase and does not belong to this rotation; journal and backup were kept",
+                    state_path.display()
+                )));
+            }
+            Some(other) => {
+                return Err(CliError::Login(format!(
+                    "refusing to commit machine key rotation: unrecognized rotation phase '{other}' in {}; journal and backup were kept",
+                    state_path.display()
+                )));
+            }
+        }
+        if has_backup {
+            let backup_key = read_bounded_key_file(&backup_path, "reading machine key backup")?;
+            if !seeds_eq(backup_key.seed(), self.old_key.seed()) {
+                return Err(CliError::Login(format!(
+                    "refusing to commit machine key rotation: backup {} belongs to a different rotation; journal and backup were kept",
+                    backup_path.display()
+                )));
+            }
+        }
+        for path in [
+            self.layout.device_key_path(),
+            self.layout.legacy_desk_key_path(),
+        ] {
+            match read_key_file_if_present(&path)? {
+                Some(key) if seeds_eq(key.seed(), self.new_key.seed()) => {}
+                Some(_) => {
+                    return Err(CliError::Login(format!(
+                        "refusing to commit machine key rotation: {} does not hold this rotation's new key; journal and backup were kept",
+                        path.display()
+                    )));
+                }
+                None => {
+                    return Err(CliError::Login(format!(
+                        "refusing to commit machine key rotation: {} is missing; journal and backup were kept",
+                        path.display()
+                    )));
+                }
+            }
+        }
+        Ok(())
+    }
+
+    fn commit(self) -> CliResult<()> {
+        let backup_path = rotation_backup_path(&self.layout);
+        let state_path = rotation_state_path(&self.layout);
+        // Caller holds the store lock. If another login already committed this
+        // rotation, its journal and backup are gone. Committing again would
+        // recreate the journal and delete team credentials issued since then.
+        let present = |path: &Path| -> CliResult<bool> {
+            match std::fs::symlink_metadata(path) {
+                Ok(_) => Ok(true),
+                Err(e) if e.kind() == std::io::ErrorKind::NotFound => Ok(false),
+                Err(e) => Err(CliError::Login(format!(
+                    "inspecting machine key rotation state ({}): {e}",
+                    path.display()
+                ))),
+            }
+        };
+        if !present(&state_path)? && !present(&backup_path)? {
+            return Ok(());
+        }
+        self.verify_pending_ownership()?;
+        write_private_atomic(
+            &state_path,
+            ROTATION_PHASE_REGISTERED,
+            "recording registered machine key rotation state",
+        )?;
+        clear_all_team_credentials(&self.layout.identity_dir())?;
+        remove_if_present_and_sync(
+            &rotation_publishing_path(&self.layout),
+            "removing publishing machine key rotation state",
+        )?;
+        remove_if_present_and_sync(&backup_path, "removing machine key backup")?;
+        remove_if_present_and_sync(&state_path, "removing machine key rotation state")?;
+        Ok(())
+    }
+
+    /// Whether this rotation is still pending on disk with its own new key on
+    /// both `identity/device.key` and `desk.key`. False once another login
+    /// committed it (journal removed) or replaced the key. Caller holds the
+    /// store lock.
+    fn still_owns_pending_rotation(&self) -> CliResult<bool> {
+        if !has_pending_rotation_files(&self.layout) {
+            return Ok(false);
+        }
+        // A login records that it is publishing before it writes auth.json,
+        // and writes the registered phase only once it has published. If
+        // cleanup then fails, the marker or journal stays behind, but the
+        // rotation is finished for rollback and rolling it back could restore
+        // the revoked key under that published login.
+        if rotation_is_publishing(&self.layout)? {
+            return Ok(false);
+        }
+        match read_bounded_regular_string_if_present(
+            &rotation_state_path(&self.layout),
+            MAX_ROTATION_STATE_BYTES,
+            "reading machine key rotation state before rollback",
+        ) {
+            Ok(Some(text)) if text.trim() == "registered" => return Ok(false),
+            Ok(_) => {}
+            Err(e) => {
+                return Err(CliError::Login(format!(
+                    "reading machine key rotation state before rollback: {e}"
+                )));
+            }
+        }
+        let holds_new = |path: &Path| -> CliResult<bool> {
+            match std::fs::symlink_metadata(path) {
+                Err(e) if e.kind() == std::io::ErrorKind::NotFound => Ok(false),
+                Err(e) => Err(CliError::Login(format!(
+                    "inspecting machine key ({}) before rollback: {e}",
+                    path.display()
+                ))),
+                Ok(_) => {
+                    let key = cerulion_pairing::identity::read_key_file(path).map_err(|e| {
+                        CliError::Login(format!(
+                            "reading machine key ({}) before rollback: {e}",
+                            path.display()
+                        ))
+                    })?;
+                    Ok(seeds_eq(key.seed(), self.new_key.seed()))
+                }
+            }
+        };
+        Ok(holds_new(&self.layout.device_key_path())?
+            && holds_new(&self.layout.legacy_desk_key_path())?)
+    }
+
+    fn rollback(self) -> CliResult<()> {
+        // Every rollback goes through this check, so no caller can restore the
+        // revoked key once another login has published or finished this
+        // rotation. Caller holds the store lock.
+        if !self.still_owns_pending_rotation()? {
+            return Ok(());
+        }
+        let canonical = self.layout.device_key_path();
+        let legacy = self.layout.legacy_desk_key_path();
+        let backup_path = rotation_backup_path(&self.layout);
+        let state_path = rotation_state_path(&self.layout);
+        write_private_atomic(
+            &state_path,
+            ROTATION_PHASE_PREPARED,
+            "recording prepared machine key rotation state for rollback",
+        )?;
+        write_private_atomic(&canonical, self.old_key.seed(), "restoring old machine key")?;
+        write_private_atomic(&legacy, self.old_key.seed(), "restoring legacy desk.key")?;
+        remove_if_present_and_sync(&backup_path, "removing machine key backup")?;
+        remove_if_present_and_sync(&state_path, "removing machine key rotation state")?;
+        Ok(())
+    }
+}
+
+/// Complete a prior rotation that crashed in the `replaced` phase once a
+/// subsequent login has successfully registered the new key.
+fn finish_pending_replaced_rotation(
+    layout: &cerulion_pairing::identity::IdentityLayout,
+) -> CliResult<bool> {
+    let backup_path = rotation_backup_path(layout);
+    let state_path = rotation_state_path(layout);
+    let has_backup = std::fs::symlink_metadata(&backup_path).is_ok();
+    let has_state = std::fs::symlink_metadata(&state_path).is_ok();
+    if !has_backup && !has_state {
+        return Ok(false);
+    }
+    // Read the phase under the caller's store lock. A rotation another login
+    // left in `prepared` has not finished replacing the key, so the two key
+    // names can disagree. Recover it the way crash repair does (restore the
+    // backup to both names) instead of finishing it.
+    let phase = read_bounded_regular_string_if_present(
+        &state_path,
+        MAX_ROTATION_STATE_BYTES,
+        "reading machine key rotation state",
+    )
+    .map_err(|e| {
+        CliError::Login(format!(
+            "reading machine key rotation state ({}): {e}",
+            state_path.display()
+        ))
+    })?;
+    let phase = phase.as_deref().map(str::trim);
+    if let Some(other) = phase {
+        if !matches!(other, "prepared" | "replaced" | "registered") {
+            return Err(CliError::Login(format!(
+                "reading machine key rotation state ({}): unrecognized rotation phase '{other}'; the rotation journal and backup were kept",
+                state_path.display()
+            )));
+        }
+    }
+    if matches!(phase, None | Some("prepared")) {
+        if has_backup {
+            let old_key = read_bounded_key_file(&backup_path, "reading machine key backup")?;
+            write_private_atomic(
+                &layout.device_key_path(),
+                old_key.seed(),
+                "restoring old machine key",
+            )?;
+            write_private_atomic(
+                &layout.legacy_desk_key_path(),
+                old_key.seed(),
+                "restoring legacy desk.key",
+            )?;
+            remove_if_present_and_sync(&backup_path, "removing machine key backup")?;
+        }
+        remove_if_present_and_sync(&state_path, "removing machine key rotation state")?;
+        remove_if_present_and_sync(
+            &rotation_publishing_path(layout),
+            "removing publishing machine key rotation state",
+        )?;
+        return Ok(false);
+    }
+    // Only a replaced or registered rotation whose two key names agree may be
+    // finished. Never delete the journal or backup while they disagree.
+    let canonical = read_key_file_if_present(&layout.device_key_path())?;
+    let legacy = read_key_file_if_present(&layout.legacy_desk_key_path())?;
+    let agree = match (&canonical, &legacy) {
+        (Some(c), Some(l)) => seeds_eq(c.seed(), l.seed()),
+        (Some(_), None) | (None, Some(_)) => true,
+        (None, None) => false,
+    };
+    if !agree {
+        return Err(CliError::Login(format!(
+            "finalizing pending local key rotation refused: {} and {} hold different machine keys; the rotation journal and backup were kept",
+            layout.device_key_path().display(),
+            layout.legacy_desk_key_path().display()
+        )));
+    }
+    write_private_atomic(
+        &state_path,
+        ROTATION_PHASE_REGISTERED,
+        "recording registered machine key rotation state",
+    )?;
+    clear_all_team_credentials(&layout.identity_dir())?;
+    remove_if_present_and_sync(
+        &rotation_publishing_path(layout),
+        "removing publishing machine key rotation state",
+    )?;
+    remove_if_present_and_sync(&backup_path, "removing machine key backup")?;
+    remove_if_present_and_sync(&state_path, "removing machine key rotation state")?;
+    Ok(true)
+}
+
+/// Refuse to rotate the machine key if this machine is also a robot sharing
+/// that key under the resolved robot state root (`CERULION_STATE_ROOT`, else
+/// `<config>/robot-state`). Fails safe if robot state exists and cannot be read
+/// or parsed.
+fn ensure_not_shared_with_robot(
+    layout: &cerulion_pairing::identity::IdentityLayout,
+    current_seed: &[u8; 32],
+) -> CliResult<()> {
+    let robot_state_dir = cerulion_discovery::robot_state::resolve_from(
+        std::env::var_os("CERULION_STATE_ROOT").as_deref(),
+        Some(layout.config_dir().as_os_str()),
+        None,
+    )
+    .unwrap_or_else(|| layout.config_dir().join("robot-state"));
+    let reg_path = robot_state_dir.join("robot-registration.json");
+    match std::fs::symlink_metadata(&reg_path) {
+        Err(e) if e.kind() == std::io::ErrorKind::NotFound => {}
+        Err(e) => {
+            return Err(robot_shared_key_refusal(&format!(
+                "inspecting {} failed: {e}",
+                reg_path.display()
+            )));
+        }
+        Ok(_) => {
+            let bytes = read_bounded_regular_file(
+                &reg_path,
+                MAX_ROBOT_REGISTRATION_BYTES,
+                "reading robot registration",
+            )
+            .map_err(|e| {
+                robot_shared_key_refusal(&format!("reading {} failed: {e}", reg_path.display()))
+            })?;
+            let text = String::from_utf8(bytes).map_err(|e| {
+                robot_shared_key_refusal(&format!("reading {} failed: {e}", reg_path.display()))
+            })?;
+            let parsed: RobotRegistrationKeyRef = serde_json::from_str(&text).map_err(|e| {
+                robot_shared_key_refusal(&format!("parsing {} failed: {e}", reg_path.display()))
+            })?;
+            let key_path = parsed.device_key_file.ok_or_else(|| {
+                robot_shared_key_refusal(&format!(
+                    "{} is present without device_key_file",
+                    reg_path.display()
+                ))
+            })?;
+            let resolved = if key_path.is_relative() {
+                robot_state_dir.join(&key_path)
+            } else {
+                key_path
+            };
+            if paths_refer_to_same_file(&resolved, &layout.device_key_path())
+                || paths_refer_to_same_file(&resolved, &layout.legacy_desk_key_path())
+            {
+                return Err(robot_shared_key_refusal(&format!(
+                    "{} references this machine's device key at {}",
+                    reg_path.display(),
+                    resolved.display()
+                )));
+            }
+            match key_file_matches_seed(&resolved, current_seed) {
+                Ok(true) => {
+                    return Err(robot_shared_key_refusal(&format!(
+                        "{} points to {} holding the same machine key",
+                        reg_path.display(),
+                        resolved.display()
+                    )));
+                }
+                Ok(false) => {}
+                Err(reason) => {
+                    return Err(robot_shared_key_refusal(&format!(
+                        "{} references {} ({reason})",
+                        reg_path.display(),
+                        resolved.display()
+                    )));
+                }
+            }
+        }
+    }
+
+    let remoted_key_path = robot_state_dir.join("remoted").join("device_key");
+    match std::fs::symlink_metadata(&remoted_key_path) {
+        Err(e) if e.kind() == std::io::ErrorKind::NotFound => {}
+        Err(e) => {
+            return Err(robot_shared_key_refusal(&format!(
+                "inspecting {} failed: {e}",
+                remoted_key_path.display()
+            )));
+        }
+        Ok(_) => match key_file_matches_seed(&remoted_key_path, current_seed) {
+            Ok(true) => {
+                return Err(robot_shared_key_refusal(&format!(
+                    "{} holds the same machine key",
+                    remoted_key_path.display()
+                )));
+            }
+            Ok(false) => {}
+            Err(reason) => {
+                return Err(robot_shared_key_refusal(&reason));
+            }
+        },
+    }
+
+    Ok(())
+}
+
+enum PendingLoginRotation {
+    None,
+    Rotated(MachineKeyRotation),
+    PendingReplaced {
+        layout: cerulion_pairing::identity::IdentityLayout,
+    },
+}
+
+struct LoginDeviceRegistration {
+    issued: Option<IssuedRegistration>,
+    registered_seed: Option<[u8; 32]>,
+    pending_rotation: PendingLoginRotation,
+}
+
+fn pending_rotation_layout(
+    pending_rotation: Option<&PendingLoginRotation>,
+) -> Option<&cerulion_pairing::identity::IdentityLayout> {
+    match pending_rotation {
+        Some(PendingLoginRotation::PendingReplaced { layout }) => Some(layout),
+        Some(PendingLoginRotation::Rotated(rotation)) => Some(&rotation.layout),
+        Some(PendingLoginRotation::None) | None => None,
+    }
+}
+
+fn has_pending_rotation_files(layout: &cerulion_pairing::identity::IdentityLayout) -> bool {
+    std::fs::symlink_metadata(rotation_backup_path(layout)).is_ok()
+        || std::fs::symlink_metadata(rotation_state_path(layout)).is_ok()
+}
+
+fn rollback_pending_rotation_on_error(
+    auth_path: Option<&Path>,
+    pending_rotation: PendingLoginRotation,
+    err: CliError,
+) -> CliError {
+    let PendingLoginRotation::Rotated(rotation) = pending_rotation else {
+        // PendingReplaced is intentionally left pending in `replaced` phase so
+        // team credentials remain untouched.
+        return err;
+    };
+    // Another login may have registered this rotation's new key and finished
+    // (committed) the rotation while this login was outside the store lock.
+    // Under the lock, roll back only while the journal is still present and
+    // both key names still hold this rotation's new key.
+    let guarded = || -> CliResult<()> {
+        if rotation.still_owns_pending_rotation()? {
+            rotation.rollback()
+        } else {
+            Ok(())
+        }
+    };
+    let rollback_res = match auth_path {
+        Some(path) => auth::with_store_lock(path, || Ok(guarded()))
+            .map_err(|e| CliError::Login(format!("locking credential store for rollback: {e}")))
+            .and_then(|inner| inner),
+        None => guarded(),
+    };
+    match rollback_res {
+        Ok(()) => err,
+        Err(rollback_err) => CliError::Login(format!(
+            "{err}; rolling back the rotated device key also failed: {rollback_err}"
+        )),
+    }
+}
+
+/// Register this machine's ed25519 device key during `cerulion login`,
+/// rotating the key atomically and retrying once if the service reports the
+/// existing key is revoked (409). Any pending rotation is returned uncommitted
+/// so the caller commits it only after `auth.json` is written durably.
+fn register_device_for_login(
     client: &reqwest::blocking::Client,
     base: &str,
     session_token: &str,
-) -> CliResult<Option<IssuedRegistration>> {
-    let seed = ensure_device_key_seed()?;
-    register_device_with_seed(client, base, session_token, seed)
+) -> CliResult<LoginDeviceRegistration> {
+    let layout = auth::identity_layout().ok_or_else(|| {
+        CliError::Login("no home directory (set CERULION_HOME) to store the device key".into())
+    })?;
+    let auth_path = auth::auth_json_path().ok_or_else(|| {
+        CliError::Login(
+            "no home directory (set CERULION_HOME) to store ~/.cerulion/auth.json".into(),
+        )
+    })?;
+    // Run any pending crash recovery and machine-key load under the store lock.
+    let seed = auth::with_store_lock(&auth_path, || {
+        Ok((|| -> CliResult<[u8; 32]> {
+            repair_pending_rotation_locked(&layout)?;
+            ensure_device_key_seed_in(&layout)
+        })())
+    })
+    .map_err(|e| CliError::Login(format!("locking credential store for device key load: {e}")))??;
+    match register_device_key_attempt(client, base, session_token, &seed, "human")? {
+        DeviceRegistrationAttempt::Issued(issued) => {
+            let pending_rotation = if has_pending_rotation_files(&layout) {
+                PendingLoginRotation::PendingReplaced { layout }
+            } else {
+                PendingLoginRotation::None
+            };
+            Ok(LoginDeviceRegistration {
+                issued: Some(issued),
+                registered_seed: Some(seed),
+                pending_rotation,
+            })
+        }
+        DeviceRegistrationAttempt::Unsupported => {
+            // The service issues no device certificates, but a rotation left by
+            // an earlier crash is still pending. Carry it so this login marks
+            // it publishing and finishes it once auth.json is written, instead
+            // of reporting success while pairing stays blocked.
+            let pending_rotation = if has_pending_rotation_files(&layout) {
+                PendingLoginRotation::PendingReplaced { layout }
+            } else {
+                PendingLoginRotation::None
+            };
+            Ok(LoginDeviceRegistration {
+                issued: None,
+                registered_seed: None,
+                pending_rotation,
+            })
+        }
+        DeviceRegistrationAttempt::Revoked { .. } => {
+            auth::with_store_lock(&auth_path, || {
+                Ok((|| -> CliResult<LoginDeviceRegistration> {
+                    repair_pending_rotation_locked(&layout)?;
+                    let locked_seed = ensure_device_key_seed_in(&layout)?;
+                    if !seeds_eq(&locked_seed, &seed) {
+                        // Another login already rotated the key before we
+                        // acquired the lock; register the fresh key once
+                        // without rotating it again.
+                        return match register_device_with_seed(
+                            client,
+                            base,
+                            session_token,
+                            locked_seed,
+                        )? {
+                            Some(issued) => {
+                                // The other login rotated the key and may not
+                                // have finished its rotation yet. Carry that
+                                // pending rotation so this login finishes it
+                                // once its own login state is published.
+                                let pending_rotation = if has_pending_rotation_files(&layout) {
+                                    PendingLoginRotation::PendingReplaced {
+                                        layout: layout.clone(),
+                                    }
+                                } else {
+                                    PendingLoginRotation::None
+                                };
+                                Ok(LoginDeviceRegistration {
+                                    issued: Some(issued),
+                                    registered_seed: Some(locked_seed),
+                                    pending_rotation,
+                                })
+                            }
+                            None => {
+                                // The service issues no device certificates.
+                                // Carry a rotation the other login left so
+                                // this login settles it after auth.json.
+                                let pending_rotation = if has_pending_rotation_files(&layout) {
+                                    PendingLoginRotation::PendingReplaced {
+                                        layout: layout.clone(),
+                                    }
+                                } else {
+                                    PendingLoginRotation::None
+                                };
+                                Ok(LoginDeviceRegistration {
+                                    issued: None,
+                                    registered_seed: None,
+                                    pending_rotation,
+                                })
+                            }
+                        };
+                    }
+                    ensure_not_shared_with_robot(&layout, &locked_seed)?;
+                    let rotation = MachineKeyRotation::begin(&layout).map_err(|e| {
+                        CliError::Login(format!("rotating revoked device key failed: {e}"))
+                    })?;
+                    let retry_seed = *rotation.new_key().seed();
+                    match register_device_with_seed(client, base, session_token, retry_seed) {
+                        Ok(Some(issued)) => Ok(LoginDeviceRegistration {
+                            issued: Some(issued),
+                            registered_seed: Some(retry_seed),
+                            pending_rotation: PendingLoginRotation::Rotated(rotation),
+                        }),
+                        retry_failure => {
+                            let retry_msg = match retry_failure {
+                                Err(e) => e.to_string(),
+                                Ok(None) => {
+                                    "account service returned 404 for device registration on retry"
+                                        .to_string()
+                                }
+                                Ok(Some(_)) => unreachable!(),
+                            };
+                            match rotation.rollback() {
+                                Ok(()) => Err(CliError::Login(format!(
+                                    "re-registering rotated device key failed ({retry_msg}); restored the previous device key"
+                                ))),
+                                Err(rollback_err) => Err(CliError::Login(format!(
+                                    "re-registering rotated device key failed ({retry_msg}); rolling back to the previous device key also failed: {rollback_err}"
+                                ))),
+                            }
+                        }
+                    }
+                })())
+            })
+            .map_err(|e| {
+                CliError::Login(format!(
+                    "locking credential store for device key rotation: {e}"
+                ))
+            })?
+        }
+    }
 }
 
 fn register_device_with_seed(
@@ -1622,11 +3103,27 @@ fn register_device_key(
     seed: &[u8; 32],
     principal_kind: &str,
 ) -> CliResult<Option<IssuedRegistration>> {
+    match register_device_key_attempt(client, base, session_token, seed, principal_kind)? {
+        DeviceRegistrationAttempt::Issued(issued) => Ok(Some(issued)),
+        DeviceRegistrationAttempt::Unsupported => Ok(None),
+        DeviceRegistrationAttempt::Revoked { detail } => Err(CliError::Login(format!(
+            "device registration refused (409 Conflict): {detail}"
+        ))),
+    }
+}
+
+fn register_device_key_attempt(
+    client: &reqwest::blocking::Client,
+    base: &str,
+    session_token: &str,
+    seed: &[u8; 32],
+    principal_kind: &str,
+) -> CliResult<DeviceRegistrationAttempt> {
     let signing = ed25519_dalek::SigningKey::from_bytes(seed);
     let public_key = signing.verifying_key().to_bytes();
     let Some((pop_challenge, pop_account)) = fetch_pop_challenge(client, base, session_token)?
     else {
-        return Ok(None);
+        return Ok(DeviceRegistrationAttempt::Unsupported);
     };
     let pop_signature = sign_pop(
         &signing,
@@ -1648,23 +3145,26 @@ fn register_device_key(
         .send()
         .map_err(|e| CliError::Login(format!("registering the device key failed: {e}")))?;
     if resp.status().as_u16() == 404 {
-        return Ok(None);
+        return Ok(DeviceRegistrationAttempt::Unsupported);
     }
     if !resp.status().is_success() {
         let status = resp.status();
         let err: ErrorBody = resp.json().unwrap_or_default();
+        let detail = if err.error_description.is_empty() {
+            err.error.clone()
+        } else {
+            err.error_description.clone()
+        };
+        if is_revoked_device_conflict(status, &err) {
+            return Ok(DeviceRegistrationAttempt::Revoked { detail });
+        }
         return Err(CliError::Login(format!(
-            "device registration refused ({status}): {}",
-            if err.error_description.is_empty() {
-                err.error
-            } else {
-                err.error_description
-            }
+            "device registration refused ({status}): {detail}"
         )));
     }
     resp.json::<RegisterDeviceResponse>()
         .map(|response| {
-            Some(IssuedRegistration {
+            DeviceRegistrationAttempt::Issued(IssuedRegistration {
                 response,
                 challenge_account: pop_account,
                 device_key: public_key,
@@ -1686,13 +3186,13 @@ struct ChallengeResponse {
 }
 
 /// Fetch a fresh proof-of-possession challenge (`POST /v1/devices/challenge`,
-/// session-authed) and return `(challenge, account)` — the account is the 32-byte
+/// session-authed) and return `(challenge, account)`: the account is the 32-byte
 /// `AccountId` the challenge is bound to, decoded from the response so the caller signs
 /// the exact message the service rebuilds. Shared by the device-registration
 /// (login) + robot-registration (install) PoP paths so both fetch challenges the same
 /// way. A stale session (401) names the fix (`cerulion login`).
 ///
-/// `None` means this service has no such endpoint (404) — the hosted
+/// `None` means this service has no such endpoint (404): the hosted
 /// Supabase-backed issuer is identity-only, and a caller that needs a
 /// certificate must say so itself rather than read a 404 as a network fault.
 pub(crate) fn fetch_pop_challenge(
@@ -1724,7 +3224,7 @@ pub(crate) fn fetch_pop_challenge(
         };
         if status.as_u16() == 401 {
             return Err(CliError::Login(format!(
-                "the account service refused the session ({status}): {detail} — run `cerulion login`"
+                "the account service refused the session ({status}): {detail}; run `cerulion login`"
             )));
         }
         return Err(CliError::Login(format!(
@@ -1868,7 +3368,7 @@ fn build_secure_http_client(
     timeout: Duration,
 ) -> CliResult<reqwest::blocking::Client> {
     // `install_default` refuses a second install and hands the provider back in
-    // the Err — the already-installed case (an earlier client here, or a host
+    // the Err: the already-installed case (an earlier client here, or a host
     // that set one), not a failure.
     let _ = rustls::crypto::ring::default_provider().install_default();
     let mut headers = reqwest::header::HeaderMap::new();
@@ -1940,6 +3440,58 @@ fn post_json<T: for<'de> Deserialize<'de>>(
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn clearing_team_credentials_waits_for_the_high_water_lock() {
+        let dir = tempfile::tempdir().unwrap();
+        let layout = cerulion_pairing::identity::IdentityLayout::at(dir.path().to_path_buf());
+        let team = cerulion_pairing::identity::TeamDirName::new("acme").unwrap();
+        let team_dir = layout.team_dir(&team);
+        std::fs::create_dir_all(&team_dir).unwrap();
+        let old_key = cerulion_pairing::identity::MachineKey::from_seed([0x11; 32]);
+        layout
+            .raise_high_water(
+                &team,
+                &old_key,
+                cerulion_pairing::identity::HighWater {
+                    clock_unix_s: 500,
+                    bundle_generation: 3,
+                    status_seq: 7,
+                },
+            )
+            .unwrap();
+        let lock_path = team_dir.join("high_water.lock");
+        let held = std::fs::OpenOptions::new()
+            .write(true)
+            .open(&lock_path)
+            .unwrap();
+        held.lock().unwrap();
+
+        let identity_dir = layout.identity_dir();
+        let worker = std::thread::spawn(move || clear_all_team_credentials(&identity_dir));
+        std::thread::sleep(Duration::from_millis(300));
+        assert!(
+            layout.high_water_path(&team).exists(),
+            "high_water was removed while a peer held high_water.lock"
+        );
+        // The peer that holds the lock finishes its old-key replace.
+        let rewritten = cerulion_pairing::identity::encode_high_water(
+            &cerulion_pairing::identity::HighWater {
+                clock_unix_s: 900,
+                bundle_generation: 4,
+                status_seq: 8,
+            },
+            &old_key,
+        );
+        std::fs::write(layout.high_water_path(&team), rewritten).unwrap();
+        held.unlock().unwrap();
+        worker.join().unwrap().unwrap();
+        assert!(
+            !layout.high_water_path(&team).exists(),
+            "high_water must be gone after the lock is released"
+        );
+        assert!(lock_path.exists(), "high_water.lock must never be unlinked");
+    }
 
     #[test]
     fn the_refresh_budget_left_is_read_off_the_given_instant_and_stops_at_zero() {
@@ -2438,7 +3990,7 @@ mod tests {
 
     #[test]
     fn refresh_is_noop_and_zero_network_when_never_logged_in() {
-        // Never logged in ⇒ nothing to refresh — the dead endpoint MUST NOT be
+        // Never logged in ⇒ nothing to refresh: the dead endpoint MUST NOT be
         // dialed (a network call would hang/error on 127.0.0.1:1).
         let _g = env_lock();
         let dir = tempfile::tempdir().unwrap();
@@ -3161,7 +4713,7 @@ mod tests {
     fn challenge_response_parses_and_decodes_the_bound_account() {
         // The challenge DTO (shared by the device + robot PoP paths) deserializes a
         // SERVER-shaped body and the account_id decodes back to the exact 32 bytes the
-        // client signs the PoP over — a mismatch here would make the client sign the
+        // client signs the PoP over: a mismatch here would make the client sign the
         // wrong message and fail verify.
         let account_bytes = [0x33u8; 32];
         let account_b64 = URL_SAFE_NO_PAD.encode(account_bytes);
@@ -3180,7 +4732,7 @@ mod tests {
             .unwrap();
         assert_eq!(decoded, account_bytes);
 
-        // A signature built from the decoded account round-trips through verify —
+        // A signature built from the decoded account round-trips through verify:
         // proving the client half signs exactly what the issuer half rebuilds (the
         // device-registration purpose here; the robot purpose is the same shape).
         let sk = ed25519_dalek::SigningKey::from_bytes(&[9u8; 32]);
@@ -3207,25 +4759,25 @@ mod tests {
     /// Two pins cover the TLS-less reqwest build (the production default
     /// account service is HTTPS, so `http_client` MUST carry a TLS backend):
     /// building the client at all, and the manifest declaration. A runtime
-    /// request probe cannot discriminate here — `is_connect()` is true for
+    /// request probe cannot discriminate here: `is_connect()` is true for
     /// both a refused CONNECT (TLS present) and hyper-util's https-scheme
     /// refusal (TLS absent).
     ///
-    /// Pin one — behavioural: the lib-test build dev-depends on
+    /// Pin one, behavioural: the lib-test build dev-depends on
     /// `cerulion_accountd`, whose reqwest `rustls` feature unifies aws-lc-rs
     /// alongside our ring, so the build below panics inside
     /// `ClientConfig::builder()` ("Could not automatically determine the
     /// process-level CryptoProvider") the moment `http_client`'s provider
     /// install is removed.
     ///
-    /// Pin two — structural: the lib tests can never be TLS-less (that same
+    /// Pin two, structural: the lib tests can never be TLS-less (that same
     /// unification always supplies a backend), so only the manifest assertion
     /// catches a TLS-less `cargo build -p cerulion_cli`.
     #[test]
     fn reqwest_declares_a_tls_backend_and_the_client_builds_under_unified_providers() {
         let _environment = crate::test_env::env_lock();
         let _client = http_client().expect(
-            "the client builds under unified aws-lc-rs + ring providers — \
+            "the client builds under unified aws-lc-rs + ring providers: \
              without `http_client`'s ring install this panics in \
              ClientConfig::builder()",
         );
@@ -3240,7 +4792,7 @@ mod tests {
         assert!(
             reqwest_decl.contains("rustls"),
             "cerulion_cli_engine's own reqwest declaration must enable a TLS \
-             backend — the HTTPS default cannot rely on another crate's \
+             backend: the HTTPS default cannot rely on another crate's \
              feature unification: {reqwest_decl}"
         );
     }
@@ -3280,8 +4832,2419 @@ mod tests {
             ["login_cmd.rs"],
             "a second reqwest::blocking::Client::builder() skips the ring \
              provider install in login_cmd::http_client and panics \
-             ClientConfig::builder() in two-provider builds — build through \
+             ClientConfig::builder() in two-provider builds: build through \
              http_client instead; found builders in: {builders:?}"
         );
+    }
+
+    #[test]
+    fn revoked_device_conflict_classifier_distinguishes_revoked_from_other_conflicts() {
+        let conflict = reqwest::StatusCode::CONFLICT;
+        assert!(is_revoked_device_conflict(
+            conflict,
+            &ErrorBody {
+                error: "conflict".into(),
+                error_description: "this device key is REVOKED and cannot obtain a new device cert"
+                    .into(),
+            }
+        ));
+        assert!(is_revoked_device_conflict(
+            conflict,
+            &ErrorBody {
+                error: "device_revoked".into(),
+                error_description: String::new(),
+            }
+        ));
+        assert!(!is_revoked_device_conflict(
+            conflict,
+            &ErrorBody {
+                error: "conflict".into(),
+                error_description: "this device key is registered to a different account".into(),
+            }
+        ));
+        assert!(!is_revoked_device_conflict(
+            conflict,
+            &ErrorBody {
+                error: "other_owner".into(),
+                error_description: "this device key is registered to a different account".into(),
+            }
+        ));
+        assert!(!is_revoked_device_conflict(
+            reqwest::StatusCode::INTERNAL_SERVER_ERROR,
+            &ErrorBody {
+                error: "device_revoked".into(),
+                error_description: "this device key is REVOKED".into(),
+            }
+        ));
+    }
+
+    #[derive(Clone)]
+    struct MockDeviceReply {
+        status: &'static str,
+        body: String,
+    }
+
+    fn spawn_login_mock_server(
+        device_replies: Vec<MockDeviceReply>,
+    ) -> (
+        String,
+        std::sync::Arc<std::sync::Mutex<Vec<String>>>,
+        std::thread::JoinHandle<()>,
+    ) {
+        spawn_login_mock_server_with_hooks(
+            device_replies,
+            (
+                "200 OK",
+                serde_json::json!({ "account_id": "acct-1" }).to_string(),
+            ),
+            None,
+            None,
+        )
+    }
+
+    fn spawn_login_mock_server_with_hooks(
+        device_replies: Vec<MockDeviceReply>,
+        me_reply: (&'static str, String),
+        mut on_first_device: Option<Box<dyn FnOnce() + Send>>,
+        mut on_me: Option<Box<dyn FnOnce() + Send>>,
+    ) -> (
+        String,
+        std::sync::Arc<std::sync::Mutex<Vec<String>>>,
+        std::thread::JoinHandle<()>,
+    ) {
+        use std::io::{Read as _, Write as _};
+        let listener = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
+        listener.set_nonblocking(false).expect("blocking listener");
+        let port = listener.local_addr().unwrap().port();
+        let base = format!("http://127.0.0.1:{port}");
+        let seen_pubkeys = std::sync::Arc::new(std::sync::Mutex::new(Vec::new()));
+        let seen_clone = std::sync::Arc::clone(&seen_pubkeys);
+        let account_b64 = URL_SAFE_NO_PAD.encode([0x11u8; 32]);
+        let handle = std::thread::spawn(move || {
+            let mut reply_iter = device_replies.into_iter();
+            let mut done = false;
+            listener.set_nonblocking(false).expect("blocking listener");
+            while !done {
+                let Ok((mut stream, _)) = listener.accept() else {
+                    break;
+                };
+                let _ = stream.set_read_timeout(Some(Duration::from_secs(5)));
+                let mut raw = Vec::new();
+                let mut buf = [0u8; 4096];
+                let mut header_end = None;
+                let mut content_len = 0usize;
+                while let Ok(n) = stream.read(&mut buf) {
+                    if n == 0 {
+                        break;
+                    }
+                    raw.extend_from_slice(&buf[..n]);
+                    if header_end.is_none() {
+                        if let Some(pos) = raw.windows(4).position(|w| w == b"\r\n\r\n") {
+                            header_end = Some(pos + 4);
+                            let headers = String::from_utf8_lossy(&raw[..pos]);
+                            for line in headers.lines() {
+                                if let Some((k, v)) = line.split_once(':') {
+                                    if k.trim().eq_ignore_ascii_case("content-length") {
+                                        content_len = v.trim().parse().unwrap_or(0);
+                                    }
+                                }
+                            }
+                        }
+                    }
+                    if let Some(end) = header_end {
+                        if raw.len() >= end + content_len {
+                            break;
+                        }
+                    }
+                }
+                let head_end = header_end.unwrap_or(raw.len());
+                let head = String::from_utf8_lossy(&raw[..head_end]);
+                let first_line = head.lines().next().unwrap_or("");
+                let path = first_line.split_whitespace().nth(1).unwrap_or("");
+                let body_bytes = &raw[head_end..raw.len().min(head_end + content_len)];
+
+                let (status, resp_body) = match path {
+                    "/v1/auth/device/start" => (
+                        "200 OK",
+                        serde_json::json!({
+                            "device_code": "dc-1",
+                            "user_code": "ABCD-EFGH",
+                            "verification_uri": format!("http://127.0.0.1:{port}/verify"),
+                            "verification_uri_complete": format!("http://127.0.0.1:{port}/verify?code=ABCD-EFGH"),
+                            "expires_in": 60,
+                            "interval": 0
+                        })
+                        .to_string(),
+                    ),
+                    "/v1/auth/device/poll" => (
+                        "200 OK",
+                        serde_json::json!({
+                            "session_token": "sess-1",
+                            "refresh_token": "ref-1",
+                            "expires_in": 3600
+                        })
+                        .to_string(),
+                    ),
+                    "/v1/devices/challenge" => (
+                        "200 OK",
+                        serde_json::json!({
+                            "challenge": "chal-1",
+                            "account_id": account_b64,
+                            "expires_in": 300
+                        })
+                        .to_string(),
+                    ),
+                    "/v1/devices" => {
+                        if let Ok(v) = serde_json::from_slice::<serde_json::Value>(body_bytes) {
+                            if let Some(pk) = v.get("public_key").and_then(|p| p.as_str()) {
+                                seen_clone.lock().unwrap().push(pk.to_string());
+                            }
+                        }
+                        if let Some(hook) = on_first_device.take() {
+                            hook();
+                        }
+                        if let Some(next) = reply_iter.next() {
+                            (next.status, next.body)
+                        } else {
+                            (
+                                "500 Internal Server Error",
+                                r#"{"error":"unexpected","error_description":"unexpected extra /v1/devices call"}"#.to_string(),
+                            )
+                        }
+                    }
+                    "/v1/me" => {
+                        if let Some(hook) = on_me.take() {
+                            hook();
+                        }
+                        done = true;
+                        (me_reply.0, me_reply.1.clone())
+                    }
+                    "/__shutdown" => {
+                        done = true;
+                        ("200 OK", "{}".to_string())
+                    }
+                    _ => ("404 Not Found", "{}".to_string()),
+                };
+
+                let response = format!(
+                    "HTTP/1.1 {status}\r\nContent-Type: application/json\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{resp_body}",
+                    resp_body.len()
+                );
+                let _ = stream.write_all(response.as_bytes());
+                let _ = stream.flush();
+            }
+        });
+        (base, seen_pubkeys, handle)
+    }
+
+    fn shutdown_mock_server(base: &str, handle: std::thread::JoinHandle<()>) {
+        let _ = http_client()
+            .unwrap()
+            .get(format!("{base}/__shutdown"))
+            .send();
+        let _ = handle.join();
+    }
+
+    fn seed_home_with_key_and_team(
+        home: &Path,
+    ) -> (
+        cerulion_pairing::identity::IdentityLayout,
+        [u8; 32],
+        String,
+        cerulion_pairing::identity::TeamDirName,
+    ) {
+        let layout = cerulion_pairing::identity::IdentityLayout::at(home);
+        let (key, _) = layout.load_or_create_machine_key().unwrap();
+        let old_seed = *key.seed();
+        let old_fp = key.short_fingerprint();
+        let team = cerulion_pairing::identity::TeamDirName::new("acme").unwrap();
+        layout.set_active_team(&team).unwrap();
+        std::fs::create_dir_all(layout.team_dir(&team)).unwrap();
+        std::fs::write(layout.leaf_path(&team), b"old-leaf").unwrap();
+        std::fs::write(layout.bundle_path(&team), b"old-bundle").unwrap();
+        layout
+            .raise_high_water(
+                &team,
+                &key,
+                cerulion_pairing::identity::HighWater {
+                    clock_unix_s: 123,
+                    bundle_generation: 2,
+                    status_seq: 4,
+                },
+            )
+            .unwrap();
+        (layout, old_seed, old_fp, team)
+    }
+
+    #[test]
+    fn login_rotates_revoked_device_key_clears_team_state_retries_once_and_succeeds() {
+        let _g = env_lock();
+        let dir = tempfile::tempdir().unwrap();
+        let (layout, old_seed, old_fp, team) = seed_home_with_key_and_team(dir.path());
+        let (base, seen_pubkeys, handle) = spawn_login_mock_server(vec![
+            MockDeviceReply {
+                status: "409 Conflict",
+                body: serde_json::json!({
+                    "error": "conflict",
+                    "error_description": "this device key is REVOKED and cannot obtain a new device cert"
+                })
+                .to_string(),
+            },
+            MockDeviceReply {
+                status: "200 OK",
+                body: serde_json::json!({
+                    "device_id": "dev-new",
+                    "device_cert": "cert-new",
+                    "intermediate": "inter-new",
+                    "account_id": "acct-1"
+                })
+                .to_string(),
+            },
+        ]);
+        let _home = EnvGuard::set("CERULION_HOME", dir.path().to_str().unwrap());
+        let _svc = EnvGuard::set(ACCOUNT_SERVICE_ENV, &base);
+
+        let mut out = Vec::new();
+        let waits = PollWaitLog::default();
+        let result = waits.shorten_during(|| run_login(&mut out));
+        shutdown_mock_server(&base, handle);
+        let state = result.expect("login must succeed after rotating revoked key");
+
+        assert_eq!(state.account_id, "acct-1");
+        let seen = seen_pubkeys.lock().unwrap().clone();
+        assert_eq!(seen.len(), 2, "must attempt registration exactly twice");
+        assert_ne!(seen[0], seen[1], "retry must present the rotated key");
+
+        let new_seed = std::fs::read(layout.device_key_path()).unwrap();
+        assert_ne!(new_seed.as_slice(), &old_seed);
+        assert_eq!(
+            std::fs::read(layout.legacy_desk_key_path()).unwrap(),
+            new_seed
+        );
+        assert!(!rotation_backup_path(&layout).exists());
+        assert!(!rotation_state_path(&layout).exists());
+        assert!(!layout.leaf_path(&team).exists());
+        assert!(!layout.bundle_path(&team).exists());
+        assert!(!layout.high_water_path(&team).exists());
+        assert!(
+            layout.team_dir(&team).join("high_water.lock").exists(),
+            "high_water.lock must never be unlinked during rotation"
+        );
+
+        let new_key = layout.load_machine_key().unwrap().unwrap();
+        let new_fp = new_key.short_fingerprint();
+        let output = String::from_utf8(out).unwrap();
+        assert!(
+            output.contains(&old_fp)
+                && output.contains(&new_fp)
+                && output.contains("cleared local team credentials")
+                && output.contains("re-registered"),
+            "login output must report rotation details: {output}"
+        );
+    }
+
+    #[test]
+    fn login_rolls_back_revoked_key_rotation_on_retry_failure_and_retries_only_once() {
+        let _g = env_lock();
+        let dir = tempfile::tempdir().unwrap();
+        let (layout, old_seed, _old_fp, team) = seed_home_with_key_and_team(dir.path());
+        let (base, seen_pubkeys, handle) = spawn_login_mock_server(vec![
+            MockDeviceReply {
+                status: "409 Conflict",
+                body: serde_json::json!({
+                    "error": "device_revoked",
+                    "error_description": "device key revoked"
+                })
+                .to_string(),
+            },
+            MockDeviceReply {
+                status: "503 Service Unavailable",
+                body: serde_json::json!({
+                    "error": "unavailable",
+                    "error_description": "backend down during retry"
+                })
+                .to_string(),
+            },
+        ]);
+        let _home = EnvGuard::set("CERULION_HOME", dir.path().to_str().unwrap());
+        let _svc = EnvGuard::set(ACCOUNT_SERVICE_ENV, &base);
+
+        let mut out = Vec::new();
+        let waits = PollWaitLog::default();
+        let err = waits
+            .shorten_during(|| run_login(&mut out))
+            .expect_err("retry failure must fail login");
+        shutdown_mock_server(&base, handle);
+
+        let msg = err.to_string();
+        assert!(
+            msg.contains("re-registering rotated device key failed")
+                && msg.contains("restored the previous device key"),
+            "error must name failed step and rollback: {msg}"
+        );
+        assert_eq!(
+            seen_pubkeys.lock().unwrap().len(),
+            2,
+            "must retry only once"
+        );
+        assert_eq!(std::fs::read(layout.device_key_path()).unwrap(), old_seed);
+        assert_eq!(
+            std::fs::read(layout.legacy_desk_key_path()).unwrap(),
+            old_seed
+        );
+        assert!(!rotation_backup_path(&layout).exists());
+        assert!(!rotation_state_path(&layout).exists());
+        assert!(layout.leaf_path(&team).exists());
+        assert!(layout.bundle_path(&team).exists());
+        assert!(layout.high_water_path(&team).exists());
+    }
+
+    #[test]
+    fn login_does_not_rotate_on_other_owner_409_conflict() {
+        let _g = env_lock();
+        let dir = tempfile::tempdir().unwrap();
+        let (layout, old_seed, _old_fp, team) = seed_home_with_key_and_team(dir.path());
+        let (base, seen_pubkeys, handle) = spawn_login_mock_server(vec![MockDeviceReply {
+            status: "409 Conflict",
+            body: serde_json::json!({
+                "error": "other_owner",
+                "error_description": "this device key is registered to a different account"
+            })
+            .to_string(),
+        }]);
+        let _home = EnvGuard::set("CERULION_HOME", dir.path().to_str().unwrap());
+        let _svc = EnvGuard::set(ACCOUNT_SERVICE_ENV, &base);
+
+        let mut out = Vec::new();
+        let waits = PollWaitLog::default();
+        let err = waits
+            .shorten_during(|| run_login(&mut out))
+            .expect_err("other_owner 409 must fail without rotating");
+        shutdown_mock_server(&base, handle);
+
+        assert!(
+            err.to_string()
+                .contains("this device key is registered to a different account"),
+            "unexpected error: {err}"
+        );
+        assert_eq!(
+            seen_pubkeys.lock().unwrap().len(),
+            1,
+            "must not retry on other_owner conflict"
+        );
+        assert_eq!(std::fs::read(layout.device_key_path()).unwrap(), old_seed);
+        assert_eq!(
+            std::fs::read(layout.legacy_desk_key_path()).unwrap(),
+            old_seed
+        );
+        assert!(layout.leaf_path(&team).exists());
+        assert!(layout.bundle_path(&team).exists());
+        assert!(layout.high_water_path(&team).exists());
+    }
+
+    #[test]
+    fn login_refuses_rotation_when_robot_registration_json_shares_machine_key() {
+        let _g = env_lock();
+        let dir = tempfile::tempdir().unwrap();
+        let (layout, old_seed, _old_fp, team) = seed_home_with_key_and_team(dir.path());
+        let robot_state = dir.path().join("robot-state");
+        std::fs::create_dir_all(&robot_state).unwrap();
+        std::fs::write(
+            robot_state.join("robot-registration.json"),
+            serde_json::json!({
+                "version": 1,
+                "device_key_file": layout.device_key_path()
+            })
+            .to_string(),
+        )
+        .unwrap();
+
+        let (base, seen_pubkeys, handle) = spawn_login_mock_server(vec![MockDeviceReply {
+            status: "409 Conflict",
+            body: serde_json::json!({
+                "error": "conflict",
+                "error_description": "this device key is REVOKED"
+            })
+            .to_string(),
+        }]);
+        let _home = EnvGuard::set("CERULION_HOME", dir.path().to_str().unwrap());
+        let _svc = EnvGuard::set(ACCOUNT_SERVICE_ENV, &base);
+
+        let mut out = Vec::new();
+        let waits = PollWaitLog::default();
+        let err = waits
+            .shorten_during(|| run_login(&mut out))
+            .expect_err("robot-computer sharing machine key must refuse rotation");
+        shutdown_mock_server(&base, handle);
+
+        let msg = err.to_string();
+        assert!(
+            msg.contains("checking robot state")
+                && msg.contains("new key alone will not restore robot access")
+                && msg.contains("robot must be paired again"),
+            "refusal message must name step and pairing requirement: {msg}"
+        );
+        assert_eq!(seen_pubkeys.lock().unwrap().len(), 1);
+        assert_eq!(std::fs::read(layout.device_key_path()).unwrap(), old_seed);
+        assert_eq!(
+            std::fs::read(layout.legacy_desk_key_path()).unwrap(),
+            old_seed
+        );
+        assert!(!rotation_backup_path(&layout).exists());
+        assert!(!rotation_state_path(&layout).exists());
+        assert!(layout.leaf_path(&team).exists());
+        assert!(layout.bundle_path(&team).exists());
+        assert!(layout.high_water_path(&team).exists());
+    }
+
+    #[test]
+    fn login_refuses_rotation_when_remoted_device_key_shares_machine_key() {
+        let _g = env_lock();
+        let dir = tempfile::tempdir().unwrap();
+        let (layout, old_seed, _old_fp, team) = seed_home_with_key_and_team(dir.path());
+        let remoted_dir = dir.path().join("robot-state").join("remoted");
+        std::fs::create_dir_all(&remoted_dir).unwrap();
+        std::fs::write(remoted_dir.join("device_key"), old_seed).unwrap();
+
+        let (base, seen_pubkeys, handle) = spawn_login_mock_server(vec![MockDeviceReply {
+            status: "409 Conflict",
+            body: serde_json::json!({
+                "error": "conflict",
+                "error_description": "this device key is REVOKED"
+            })
+            .to_string(),
+        }]);
+        let _home = EnvGuard::set("CERULION_HOME", dir.path().to_str().unwrap());
+        let _svc = EnvGuard::set(ACCOUNT_SERVICE_ENV, &base);
+
+        let mut out = Vec::new();
+        let waits = PollWaitLog::default();
+        let err = waits
+            .shorten_during(|| run_login(&mut out))
+            .expect_err("robot-state/remoted/device_key sharing machine key must refuse rotation");
+        shutdown_mock_server(&base, handle);
+
+        let msg = err.to_string();
+        assert!(
+            msg.contains("checking robot state")
+                && msg.contains("new key alone will not restore robot access")
+                && msg.contains("robot must be paired again"),
+            "refusal message must name step and pairing requirement: {msg}"
+        );
+        assert_eq!(seen_pubkeys.lock().unwrap().len(), 1);
+        assert_eq!(std::fs::read(layout.device_key_path()).unwrap(), old_seed);
+        assert_eq!(
+            std::fs::read(layout.legacy_desk_key_path()).unwrap(),
+            old_seed
+        );
+        assert!(!rotation_backup_path(&layout).exists());
+        assert!(!rotation_state_path(&layout).exists());
+        assert!(layout.leaf_path(&team).exists());
+        assert!(layout.bundle_path(&team).exists());
+        assert!(layout.high_water_path(&team).exists());
+    }
+
+    #[test]
+    fn login_refuses_rotation_when_cerulion_state_root_points_to_robot_elsewhere() {
+        let _g = env_lock();
+        let home_dir = tempfile::tempdir().unwrap();
+        let state_dir = tempfile::tempdir().unwrap();
+        let (layout, old_seed, _old_fp, team) = seed_home_with_key_and_team(home_dir.path());
+        std::fs::write(
+            state_dir.path().join("robot-registration.json"),
+            serde_json::json!({
+                "version": 1,
+                "robot_id": "00112233445566778899aabbccddeeff00112233445566778899aabbccddeeff",
+                "owner_account": "acct-1",
+                "device_key_file": layout.device_key_path(),
+                "root_set_postcard": "root",
+                "intermediate_postcard": "inter",
+                "device_cert_postcard": "cert",
+                "owner_grant_postcard": "grant"
+            })
+            .to_string(),
+        )
+        .unwrap();
+
+        let (base, seen_pubkeys, handle) = spawn_login_mock_server(vec![MockDeviceReply {
+            status: "409 Conflict",
+            body: serde_json::json!({
+                "error": "conflict",
+                "error_description": "this device key is REVOKED"
+            })
+            .to_string(),
+        }]);
+        let _home = EnvGuard::set("CERULION_HOME", home_dir.path().to_str().unwrap());
+        let _state = EnvGuard::set("CERULION_STATE_ROOT", state_dir.path().to_str().unwrap());
+        let _svc = EnvGuard::set(ACCOUNT_SERVICE_ENV, &base);
+
+        let mut out = Vec::new();
+        let waits = PollWaitLog::default();
+        let err = waits
+            .shorten_during(|| run_login(&mut out))
+            .expect_err("robot under CERULION_STATE_ROOT sharing key must refuse rotation");
+        shutdown_mock_server(&base, handle);
+
+        let msg = err.to_string();
+        assert!(
+            msg.contains("checking robot state") && msg.contains("robot must be paired again"),
+            "unexpected error: {msg}"
+        );
+        assert_eq!(seen_pubkeys.lock().unwrap().len(), 1);
+        assert_eq!(std::fs::read(layout.device_key_path()).unwrap(), old_seed);
+        assert!(layout.leaf_path(&team).exists());
+    }
+
+    #[test]
+    fn robot_guard_parses_full_registration_bundle_and_allows_unrelated_key() {
+        let _g = env_lock();
+        let home_dir = tempfile::tempdir().unwrap();
+        let state_dir = tempfile::tempdir().unwrap();
+        let (layout, old_seed, _old_fp, _team) = seed_home_with_key_and_team(home_dir.path());
+        let other_key_path = state_dir.path().join("other_robot.key");
+        let other_seed = [0xABu8; 32];
+        assert_ne!(other_seed, old_seed);
+        std::fs::write(&other_key_path, other_seed).unwrap();
+        std::fs::write(
+            state_dir.path().join("robot-registration.json"),
+            serde_json::json!({
+                "version": 1,
+                "robot_id": "00112233445566778899aabbccddeeff00112233445566778899aabbccddeeff",
+                "owner_account": "acct-1",
+                "device_key_file": other_key_path,
+                "root_set_postcard": "root",
+                "intermediate_postcard": "inter",
+                "device_cert_postcard": "cert",
+                "owner_grant_postcard": "grant"
+            })
+            .to_string(),
+        )
+        .unwrap();
+
+        let _state = EnvGuard::set("CERULION_STATE_ROOT", state_dir.path().to_str().unwrap());
+        ensure_not_shared_with_robot(&layout, &old_seed)
+            .expect("full RegistrationBundle pointing at a different key must allow rotation");
+    }
+
+    #[test]
+    fn robot_guard_accepts_registration_between_64k_and_256k_and_refuses_above_limit() {
+        let _g = env_lock();
+        let home_dir = tempfile::tempdir().unwrap();
+        let state_dir = tempfile::tempdir().unwrap();
+        let (layout, old_seed, _old_fp, _team) = seed_home_with_key_and_team(home_dir.path());
+        let other_key_path = state_dir.path().join("other_robot.key");
+        let other_seed = [0xCDu8; 32];
+        assert_ne!(other_seed, old_seed);
+        std::fs::write(&other_key_path, other_seed).unwrap();
+
+        let reg_path = state_dir.path().join("robot-registration.json");
+        let _state = EnvGuard::set("CERULION_STATE_ROOT", state_dir.path().to_str().unwrap());
+
+        // Valid registration > 64 KiB and <= MAX_ROBOT_REGISTRATION_BYTES (256 KiB)
+        // with an unrelated device key must not refuse rotation.
+        let large_bundle = serde_json::json!({
+            "version": 1,
+            "robot_id": "00112233445566778899aabbccddeeff00112233445566778899aabbccddeeff",
+            "owner_account": "acct-1",
+            "device_key_file": other_key_path,
+            "root_set_postcard": "a".repeat(80 * 1024),
+            "intermediate_postcard": "inter",
+            "device_cert_postcard": "cert",
+            "owner_grant_postcard": "grant"
+        })
+        .to_string();
+        assert!(large_bundle.len() > 64 * 1024);
+        assert!(large_bundle.len() <= 256 * 1024);
+        std::fs::write(&reg_path, &large_bundle).unwrap();
+        ensure_not_shared_with_robot(&layout, &old_seed).expect(
+            "valid robot registration over 64 KiB within 256 KiB limit must allow rotation",
+        );
+
+        // Registration over MAX_ROBOT_REGISTRATION_BYTES (256 KiB) is still refused.
+        let oversized = serde_json::json!({
+            "device_key_file": other_key_path,
+            "root_set_postcard": "a".repeat(256 * 1024 + 1)
+        })
+        .to_string();
+        assert!(oversized.len() > 256 * 1024);
+        std::fs::write(&reg_path, &oversized).unwrap();
+        let err = ensure_not_shared_with_robot(&layout, &old_seed)
+            .expect_err("robot registration exceeding 256 KiB limit must still be refused");
+        assert!(
+            err.to_string().contains("byte limit"),
+            "unexpected oversized robot registration error: {err}"
+        );
+    }
+
+    #[test]
+    fn commit_refuses_peer_partial_prepared_rotation_and_keeps_backup_and_team_creds() {
+        let dir = tempfile::tempdir().unwrap();
+        let (layout, _k0_seed, _k0_fp, team) = seed_home_with_key_and_team(dir.path());
+        // Login A rotates K0 -> K1 and pauses before committing.
+        let rotation_a = MachineKeyRotation::begin(&layout).unwrap();
+        let k1_seed = *rotation_a.new_key().seed();
+        // Login B commits rotation A, then new team creds are issued for K1.
+        rotation_a_commit_by_peer(&layout);
+        std::fs::write(layout.leaf_path(&team), b"k1-leaf").unwrap();
+        std::fs::write(layout.bundle_path(&team), b"k1-bundle").unwrap();
+        // Login C starts rotating K1 -> K2 and fails after writing device.key
+        // and before writing desk.key, leaving prepared + backup K1 + split keys.
+        let k2_seed = [0x91u8; 32];
+        assert_ne!(k2_seed, k1_seed);
+        write_private_atomic(&rotation_backup_path(&layout), &k1_seed, "peer backup").unwrap();
+        write_private_atomic(
+            &rotation_state_path(&layout),
+            ROTATION_PHASE_PREPARED,
+            "peer prepared",
+        )
+        .unwrap();
+        write_private_atomic(&layout.device_key_path(), &k2_seed, "peer split device.key").unwrap();
+
+        let err = rotation_a
+            .commit()
+            .expect_err("commit must refuse a peer's partial prepared journal");
+        assert!(
+            err.to_string().contains("prepared phase"),
+            "unexpected commit refusal: {err}"
+        );
+        assert_eq!(
+            std::fs::read(rotation_state_path(&layout)).unwrap(),
+            ROTATION_PHASE_PREPARED,
+            "commit refusal must keep the peer's prepared journal intact"
+        );
+        assert_eq!(
+            std::fs::read(rotation_backup_path(&layout)).unwrap(),
+            k1_seed,
+            "commit refusal must keep the peer's backup key intact"
+        );
+        assert_eq!(
+            std::fs::read(layout.leaf_path(&team)).unwrap(),
+            b"k1-leaf",
+            "commit refusal must not delete team credentials"
+        );
+        assert_eq!(
+            std::fs::read(layout.bundle_path(&team)).unwrap(),
+            b"k1-bundle"
+        );
+
+        // Locked repair restores both key names cleanly back to K1.
+        repair_pending_rotation_locked(&layout).unwrap();
+        assert_eq!(std::fs::read(layout.device_key_path()).unwrap(), k1_seed);
+        assert_eq!(
+            std::fs::read(layout.legacy_desk_key_path()).unwrap(),
+            k1_seed
+        );
+        assert!(!rotation_backup_path(&layout).exists());
+        assert!(!rotation_state_path(&layout).exists());
+    }
+
+    #[test]
+    fn login_refuses_to_publish_when_peer_fails_mid_begin_between_key_writes() {
+        let _g = env_lock();
+        let dir = tempfile::tempdir().unwrap();
+        let (layout, _k0_seed, _k0_fp, team) = seed_home_with_key_and_team(dir.path());
+        let auth_path = dir.path().join("auth.json");
+        let cert_path = dir.path().join("device.cert");
+        let k2_seed = [0x92u8; 32];
+
+        // Login A rotates K0 -> K1 and registers K1. While Login A is calling
+        // /v1/me (outside the store lock), Login B commits rotation A and then
+        // Login C crashes mid-begin (K1 -> K2) between device.key and desk.key.
+        let layout_for_me = layout.clone();
+        let team_for_me = team.clone();
+        let (base, seen_pubkeys, handle) = spawn_login_mock_server_with_hooks(
+            vec![
+                MockDeviceReply {
+                    status: "409 Conflict",
+                    body: serde_json::json!({
+                        "error": "device_revoked",
+                        "error_description": "device key revoked"
+                    })
+                    .to_string(),
+                },
+                MockDeviceReply {
+                    status: "200 OK",
+                    body: serde_json::json!({
+                        "device_id": "dev-k1",
+                        "device_cert": "cert-k1",
+                        "intermediate": "inter-k1",
+                        "account_id": "acct-1"
+                    })
+                    .to_string(),
+                },
+            ],
+            (
+                "200 OK",
+                serde_json::json!({ "account_id": "acct-1" }).to_string(),
+            ),
+            None,
+            Some(Box::new(move || {
+                let k1_seed = std::fs::read(layout_for_me.device_key_path()).unwrap();
+                rotation_a_commit_by_peer(&layout_for_me);
+                std::fs::write(layout_for_me.leaf_path(&team_for_me), b"k1-leaf").unwrap();
+                write_private_atomic(
+                    &rotation_backup_path(&layout_for_me),
+                    &k1_seed,
+                    "peer backup k1",
+                )
+                .unwrap();
+                write_private_atomic(
+                    &rotation_state_path(&layout_for_me),
+                    ROTATION_PHASE_PREPARED,
+                    "peer prepared",
+                )
+                .unwrap();
+                write_private_atomic(
+                    &layout_for_me.device_key_path(),
+                    &k2_seed,
+                    "peer split device.key",
+                )
+                .unwrap();
+            })),
+        );
+        let _home = EnvGuard::set("CERULION_HOME", dir.path().to_str().unwrap());
+        let _svc = EnvGuard::set(ACCOUNT_SERVICE_ENV, &base);
+
+        let mut out = Vec::new();
+        let waits = PollWaitLog::default();
+        let result = waits.shorten_during(|| run_login(&mut out));
+        shutdown_mock_server(&base, handle);
+
+        let err = result.expect_err(
+            "login must refuse to publish against the backup key of a peer's partial prepared rotation",
+        );
+        assert!(
+            err.to_string().contains("prepared"),
+            "unexpected error: {err}"
+        );
+        assert_eq!(seen_pubkeys.lock().unwrap().len(), 2);
+        assert!(!auth_path.exists(), "auth.json must not be published");
+        assert!(!cert_path.exists(), "device.cert must not be published");
+        assert!(
+            !rotation_publishing_path(&layout).exists(),
+            "publishing marker must not be created over a peer's prepared journal"
+        );
+        assert_eq!(
+            std::fs::read(rotation_state_path(&layout)).unwrap(),
+            ROTATION_PHASE_PREPARED,
+            "peer's prepared journal must be left intact"
+        );
+        let backup_k1 = std::fs::read(rotation_backup_path(&layout)).unwrap();
+        assert_eq!(
+            std::fs::read(layout.legacy_desk_key_path()).unwrap(),
+            backup_k1
+        );
+        assert_eq!(
+            std::fs::read(layout.device_key_path()).unwrap(),
+            k2_seed,
+            "split device.key must remain guarded by the prepared journal until repair"
+        );
+        assert_eq!(
+            std::fs::read(layout.leaf_path(&team)).unwrap(),
+            b"k1-leaf",
+            "team credentials must not be cleared"
+        );
+
+        // Next locked repair recovers both key names back to K1.
+        repair_pending_rotation_locked(&layout).unwrap();
+        assert_eq!(std::fs::read(layout.device_key_path()).unwrap(), backup_k1);
+        assert_eq!(
+            std::fs::read(layout.legacy_desk_key_path()).unwrap(),
+            backup_k1
+        );
+        assert!(!rotation_backup_path(&layout).exists());
+        assert!(!rotation_state_path(&layout).exists());
+    }
+
+    #[test]
+    fn login_finishes_pending_replaced_rotation_after_crash_and_clears_team_state() {
+        let _g = env_lock();
+        let dir = tempfile::tempdir().unwrap();
+        let (layout, old_seed, _old_fp, team) = seed_home_with_key_and_team(dir.path());
+        let new_seed = [0x77u8; 32];
+        assert_ne!(new_seed, old_seed);
+        // Reconstruct on-disk state after a crash in the `replaced` phase.
+        write_private_atomic(&rotation_backup_path(&layout), &old_seed, "test backup").unwrap();
+        write_private_atomic(&layout.device_key_path(), &new_seed, "test new key").unwrap();
+        write_private_atomic(&layout.legacy_desk_key_path(), &new_seed, "test new desk").unwrap();
+        write_private_atomic(
+            &rotation_state_path(&layout),
+            ROTATION_PHASE_REPLACED,
+            "test replaced marker",
+        )
+        .unwrap();
+
+        let (base, seen_pubkeys, handle) = spawn_login_mock_server(vec![MockDeviceReply {
+            status: "200 OK",
+            body: serde_json::json!({
+                "device_id": "dev-new",
+                "device_cert": "cert-new",
+                "intermediate": "inter-new",
+                "account_id": "acct-1"
+            })
+            .to_string(),
+        }]);
+        let _home = EnvGuard::set("CERULION_HOME", dir.path().to_str().unwrap());
+        let _svc = EnvGuard::set(ACCOUNT_SERVICE_ENV, &base);
+
+        let mut out = Vec::new();
+        let waits = PollWaitLog::default();
+        let result = waits.shorten_during(|| run_login(&mut out));
+        shutdown_mock_server(&base, handle);
+        let state =
+            result.expect("login after replaced crash must register new key and finish commit");
+
+        assert_eq!(state.account_id, "acct-1");
+        assert_eq!(seen_pubkeys.lock().unwrap().len(), 1);
+        assert_eq!(std::fs::read(layout.device_key_path()).unwrap(), new_seed);
+        assert_eq!(
+            std::fs::read(layout.legacy_desk_key_path()).unwrap(),
+            new_seed
+        );
+        assert!(!rotation_backup_path(&layout).exists());
+        assert!(!rotation_state_path(&layout).exists());
+        assert!(!layout.leaf_path(&team).exists());
+        assert!(!layout.bundle_path(&team).exists());
+        assert!(!layout.high_water_path(&team).exists());
+        assert!(layout.team_dir(&team).join("high_water.lock").exists());
+    }
+
+    /// Test hook between the durable auth.json write and the rotation commit,
+    /// so a test can run another login's failed rollback exactly there.
+    #[cfg(test)]
+    pub(super) mod publish_commit_barrier {
+        use std::path::{Path, PathBuf};
+        use std::sync::Mutex;
+
+        struct Armed {
+            auth_path: PathBuf,
+            action: Box<dyn FnOnce() + Send>,
+        }
+
+        static ARMED: Mutex<Option<Armed>> = Mutex::new(None);
+
+        pub(in crate::login_cmd) fn pause_if_armed(auth_path: &Path) {
+            let armed = {
+                let mut slot = ARMED.lock().unwrap();
+                match slot.as_ref() {
+                    Some(a) if a.auth_path == auth_path => slot.take(),
+                    _ => None,
+                }
+            };
+            if let Some(armed) = armed {
+                (armed.action)();
+            }
+        }
+
+        pub(super) fn arm(auth_path: &Path, action: Box<dyn FnOnce() + Send>) {
+            *ARMED.lock().unwrap() = Some(Armed {
+                auth_path: auth_path.to_path_buf(),
+                action,
+            });
+        }
+    }
+
+    #[test]
+    fn failed_login_rollback_between_peer_publish_and_commit_keeps_peer_key() {
+        let _g = env_lock();
+        let dir = tempfile::tempdir().unwrap();
+        let (layout, old_seed, _old_fp, _team) = seed_home_with_key_and_team(dir.path());
+        // Login A rotated the revoked key and registered the new key, then
+        // released the store lock before its own later steps.
+        let rotation_a = MachineKeyRotation::begin(&layout).unwrap();
+        let new_seed = *rotation_a.new_key().seed();
+        assert_ne!(new_seed, old_seed);
+        let auth_path = dir.path().join("auth.json");
+
+        let (base, _seen, handle) = spawn_login_mock_server(vec![MockDeviceReply {
+            status: "200 OK",
+            body: serde_json::json!({
+                "device_id": "dev-new",
+                "device_cert": "cert-new",
+                "intermediate": "inter-new",
+                "account_id": "acct-1"
+            })
+            .to_string(),
+        }]);
+        let _home = EnvGuard::set("CERULION_HOME", dir.path().to_str().unwrap());
+        let _svc = EnvGuard::set(ACCOUNT_SERVICE_ENV, &base);
+
+        // Login B loads the rotated key and registers it. Right after B writes
+        // auth.json and before B commits the pending rotation, login A fails
+        // (for example its /v1/me request) and rolls back. This is the state
+        // left when B stops between those two steps and releases the lock.
+        let fired = std::sync::Arc::new(std::sync::atomic::AtomicBool::new(false));
+        let fired_hook = std::sync::Arc::clone(&fired);
+        let observed = std::sync::Arc::new(std::sync::Mutex::new(None));
+        let observed_hook = std::sync::Arc::clone(&observed);
+        let layout_hook = layout.clone();
+        let auth_hook = auth_path.clone();
+        publish_commit_barrier::arm(
+            &auth_path,
+            Box::new(move || {
+                assert!(auth_hook.exists(), "login B must have published auth.json");
+                let err = rollback_pending_rotation_on_error(
+                    Some(&auth_hook),
+                    PendingLoginRotation::Rotated(rotation_a),
+                    CliError::Login("login A failed after registering".into()),
+                );
+                assert!(err.to_string().contains("login A failed"));
+                *observed_hook.lock().unwrap() = Some((
+                    std::fs::read(layout_hook.device_key_path()).unwrap(),
+                    std::fs::read(layout_hook.legacy_desk_key_path()).unwrap(),
+                ));
+                fired_hook.store(true, std::sync::atomic::Ordering::SeqCst);
+            }),
+        );
+
+        let mut out = Vec::new();
+        let waits = PollWaitLog::default();
+        let result = waits.shorten_during(|| run_login(&mut out));
+        shutdown_mock_server(&base, handle);
+        result.expect("login B must succeed");
+        assert!(
+            fired.load(std::sync::atomic::Ordering::SeqCst),
+            "the publish/commit hook must have run"
+        );
+        let (key_after_a, legacy_after_a) = observed.lock().unwrap().clone().unwrap();
+
+        assert_eq!(
+            key_after_a, new_seed,
+            "login A's failed rollback must not restore the revoked key under login B's published login"
+        );
+        assert_eq!(legacy_after_a, new_seed);
+        assert_eq!(std::fs::read(layout.device_key_path()).unwrap(), new_seed);
+        assert_eq!(
+            std::fs::read(layout.legacy_desk_key_path()).unwrap(),
+            new_seed
+        );
+    }
+
+    #[test]
+    fn peer_rollback_between_own_rotation_publish_and_commit_keeps_new_key() {
+        let _g = env_lock();
+        let dir = tempfile::tempdir().unwrap();
+        let (layout, old_seed, _old_fp, _team) = seed_home_with_key_and_team(dir.path());
+        let auth_path = dir.path().join("auth.json");
+
+        // Login A finds its key revoked, rotates it, and registers the new key.
+        let (base, seen, handle) = spawn_login_mock_server(vec![
+            MockDeviceReply {
+                status: "409 Conflict",
+                body: serde_json::json!({
+                    "error": "device_revoked",
+                    "error_description": "device key revoked"
+                })
+                .to_string(),
+            },
+            MockDeviceReply {
+                status: "200 OK",
+                body: serde_json::json!({
+                    "device_id": "dev-new",
+                    "device_cert": "cert-new",
+                    "intermediate": "inter-new",
+                    "account_id": "acct-1"
+                })
+                .to_string(),
+            },
+        ]);
+        let _home = EnvGuard::set("CERULION_HOME", dir.path().to_str().unwrap());
+        let _svc = EnvGuard::set(ACCOUNT_SERVICE_ENV, &base);
+
+        // Right after login A writes auth.json and before A commits its own
+        // rotation, a peer login's failed rollback runs. This is the state left
+        // when A stops between those two steps, or its commit fails before
+        // recording the registered phase, and releases the lock.
+        let fired = std::sync::Arc::new(std::sync::atomic::AtomicBool::new(false));
+        let fired_hook = std::sync::Arc::clone(&fired);
+        let observed = std::sync::Arc::new(std::sync::Mutex::new(None));
+        let observed_hook = std::sync::Arc::clone(&observed);
+        let layout_hook = layout.clone();
+        let auth_hook = auth_path.clone();
+        publish_commit_barrier::arm(
+            &auth_path,
+            Box::new(move || {
+                assert!(auth_hook.exists(), "login A must have published auth.json");
+                let rotation_peer = MachineKeyRotation {
+                    layout: layout_hook.clone(),
+                    old_key: cerulion_pairing::identity::read_key_file(&rotation_backup_path(
+                        &layout_hook,
+                    ))
+                    .unwrap(),
+                    new_key: cerulion_pairing::identity::read_key_file(
+                        &layout_hook.device_key_path(),
+                    )
+                    .unwrap(),
+                };
+                let err = rollback_pending_rotation_on_error(
+                    Some(&auth_hook),
+                    PendingLoginRotation::Rotated(rotation_peer),
+                    CliError::Login("peer login failed after registering".into()),
+                );
+                assert!(err.to_string().contains("peer login failed"));
+                *observed_hook.lock().unwrap() = Some((
+                    std::fs::read(layout_hook.device_key_path()).unwrap(),
+                    std::fs::read(layout_hook.legacy_desk_key_path()).unwrap(),
+                ));
+                fired_hook.store(true, std::sync::atomic::Ordering::SeqCst);
+            }),
+        );
+
+        let mut out = Vec::new();
+        let waits = PollWaitLog::default();
+        let result = waits.shorten_during(|| run_login(&mut out));
+        shutdown_mock_server(&base, handle);
+        result.expect("login A must succeed");
+        assert_eq!(
+            seen.lock().unwrap().len(),
+            2,
+            "login A must rotate and retry"
+        );
+        assert!(
+            fired.load(std::sync::atomic::Ordering::SeqCst),
+            "the publish/commit hook must have run"
+        );
+        let (key_after_peer, legacy_after_peer) = observed.lock().unwrap().clone().unwrap();
+        assert_ne!(
+            key_after_peer, old_seed,
+            "a peer rollback must not restore the revoked key under login A's published login"
+        );
+        assert_ne!(legacy_after_peer, old_seed);
+        let final_key = std::fs::read(layout.device_key_path()).unwrap();
+        assert_ne!(final_key, old_seed);
+        assert_eq!(key_after_peer, final_key);
+        assert_eq!(legacy_after_peer, final_key);
+    }
+
+    #[test]
+    fn failed_auth_write_after_own_rotation_rolls_back_and_keeps_team_state() {
+        let _g = env_lock();
+        let dir = tempfile::tempdir().unwrap();
+        let (layout, old_seed, _old_fp, team) = seed_home_with_key_and_team(dir.path());
+        let auth_path = dir.path().join("auth.json");
+        let prior_state = AuthState {
+            account_id: "acct-prior".to_string(),
+            session_token: "prior-sess".to_string(),
+            refresh_token: "prior-ref".to_string(),
+            expires_at_ns: 99999,
+            logged_in_ever: true,
+            role: None,
+        };
+        auth::write_to(&auth_path, &prior_state).unwrap();
+        std::fs::write(dir.path().join("device.cert"), "prior-cert").unwrap();
+        // The auth.json staging file name is a directory, so staging the
+        // auth.json write fails after the rotation registered its new key.
+        let blocker = dir
+            .path()
+            .join(format!(".auth.json.{}.tmp", std::process::id()));
+        std::fs::create_dir(&blocker).unwrap();
+
+        let (base, seen, handle) = spawn_login_mock_server(vec![
+            MockDeviceReply {
+                status: "409 Conflict",
+                body: serde_json::json!({
+                    "error": "device_revoked",
+                    "error_description": "device key revoked"
+                })
+                .to_string(),
+            },
+            MockDeviceReply {
+                status: "200 OK",
+                body: serde_json::json!({
+                    "device_id": "dev-new",
+                    "device_cert": "cert-new",
+                    "intermediate": "inter-new",
+                    "account_id": "acct-1"
+                })
+                .to_string(),
+            },
+        ]);
+        let _home = EnvGuard::set("CERULION_HOME", dir.path().to_str().unwrap());
+        let _svc = EnvGuard::set(ACCOUNT_SERVICE_ENV, &base);
+
+        let mut out = Vec::new();
+        let waits = PollWaitLog::default();
+        let result = waits.shorten_during(|| run_login(&mut out));
+        shutdown_mock_server(&base, handle);
+        let err = result.expect_err("a failed auth.json write must fail login");
+        assert!(
+            err.to_string().contains("could not write"),
+            "unexpected error: {err}"
+        );
+        assert_eq!(seen.lock().unwrap().len(), 2, "login must rotate and retry");
+        assert_eq!(auth::load_from(&auth_path).state(), Some(&prior_state));
+        assert_eq!(
+            std::fs::read(layout.device_key_path()).unwrap(),
+            old_seed,
+            "a login that never published must roll its own rotation back"
+        );
+        assert_eq!(
+            std::fs::read(layout.legacy_desk_key_path()).unwrap(),
+            old_seed
+        );
+        assert_eq!(
+            std::fs::read_to_string(dir.path().join("device.cert")).unwrap(),
+            "prior-cert"
+        );
+
+        std::fs::remove_dir(&blocker).unwrap();
+        repair_pending_rotation_locked(&layout).unwrap();
+        assert!(
+            layout.leaf_path(&team).exists()
+                && layout.bundle_path(&team).exists()
+                && layout.high_water_path(&team).exists(),
+            "repair after a login that never published must keep team credentials"
+        );
+        assert_eq!(std::fs::read(layout.device_key_path()).unwrap(), old_seed);
+    }
+
+    fn block_pre_publish_marker(layout: &cerulion_pairing::identity::IdentityLayout) {
+        std::fs::create_dir(rotation_publishing_path(layout)).unwrap();
+    }
+
+    fn unblock_pre_publish_marker(layout: &cerulion_pairing::identity::IdentityLayout) {
+        let _ = std::fs::remove_dir(rotation_publishing_path(layout));
+    }
+
+    #[test]
+    fn failed_marker_write_before_publish_puts_cleared_device_cert_back() {
+        let _g = env_lock();
+        let dir = tempfile::tempdir().unwrap();
+        let (layout, old_seed, _old_fp, _team) = seed_home_with_key_and_team(dir.path());
+        let auth_path = dir.path().join("auth.json");
+        let prior_state = AuthState {
+            account_id: "acct-prior".to_string(),
+            session_token: "prior-sess".to_string(),
+            refresh_token: "prior-ref".to_string(),
+            expires_at_ns: 99999,
+            logged_in_ever: true,
+            role: None,
+        };
+        auth::write_to(&auth_path, &prior_state).unwrap();
+        std::fs::write(dir.path().join("device.cert"), "prior-cert").unwrap();
+        // A rotation another login left in the `replaced` phase.
+        let new_seed = [0x77u8; 32];
+        write_private_atomic(&rotation_backup_path(&layout), &old_seed, "test backup").unwrap();
+        write_private_atomic(&layout.device_key_path(), &new_seed, "test new key").unwrap();
+        write_private_atomic(&layout.legacy_desk_key_path(), &new_seed, "test new desk").unwrap();
+        write_private_atomic(
+            &rotation_state_path(&layout),
+            ROTATION_PHASE_REPLACED,
+            "test replaced marker",
+        )
+        .unwrap();
+        // Make the pre-publish marker write fail after the stale device cert
+        // was moved aside.
+        block_pre_publish_marker(&layout);
+
+        let (base, seen, handle) = spawn_login_mock_server(vec![MockDeviceReply {
+            status: "200 OK",
+            body: serde_json::json!({
+                "device_id": "dev-new",
+                "device_cert": "cert-new",
+                "intermediate": "inter-new",
+                "account_id": "acct-1"
+            })
+            .to_string(),
+        }]);
+        let _home = EnvGuard::set("CERULION_HOME", dir.path().to_str().unwrap());
+        let _svc = EnvGuard::set(ACCOUNT_SERVICE_ENV, &base);
+
+        let mut out = Vec::new();
+        let waits = PollWaitLog::default();
+        let result = waits.shorten_during(|| run_login(&mut out));
+        shutdown_mock_server(&base, handle);
+        unblock_pre_publish_marker(&layout);
+        result.expect_err("a failed pre-publish marker write must fail login");
+        assert_eq!(seen.lock().unwrap().len(), 1);
+        assert_eq!(auth::load_from(&auth_path).state(), Some(&prior_state));
+        assert_eq!(
+            std::fs::read_to_string(dir.path().join("device.cert"))
+                .ok()
+                .as_deref(),
+            Some("prior-cert"),
+            "a failed pre-publish marker write must put the cleared device cert back"
+        );
+    }
+
+    #[test]
+    fn failed_auth_write_while_finishing_pending_rotation_keeps_team_state_for_repair() {
+        let _g = env_lock();
+        let dir = tempfile::tempdir().unwrap();
+        let (layout, old_seed, _old_fp, team) = seed_home_with_key_and_team(dir.path());
+        let auth_path = dir.path().join("auth.json");
+        let prior_state = AuthState {
+            account_id: "acct-prior".to_string(),
+            session_token: "prior-sess".to_string(),
+            refresh_token: "prior-ref".to_string(),
+            expires_at_ns: 99999,
+            logged_in_ever: true,
+            role: None,
+        };
+        auth::write_to(&auth_path, &prior_state).unwrap();
+        let new_seed = [0x77u8; 32];
+        write_private_atomic(&rotation_backup_path(&layout), &old_seed, "test backup").unwrap();
+        write_private_atomic(&layout.device_key_path(), &new_seed, "test new key").unwrap();
+        write_private_atomic(&layout.legacy_desk_key_path(), &new_seed, "test new desk").unwrap();
+        write_private_atomic(
+            &rotation_state_path(&layout),
+            ROTATION_PHASE_REPLACED,
+            "test replaced marker",
+        )
+        .unwrap();
+        let blocker = dir
+            .path()
+            .join(format!(".auth.json.{}.tmp", std::process::id()));
+        std::fs::create_dir(&blocker).unwrap();
+
+        let (base, _seen, handle) = spawn_login_mock_server(vec![MockDeviceReply {
+            status: "200 OK",
+            body: serde_json::json!({
+                "device_id": "dev-new",
+                "device_cert": "cert-new",
+                "intermediate": "inter-new",
+                "account_id": "acct-1"
+            })
+            .to_string(),
+        }]);
+        let _home = EnvGuard::set("CERULION_HOME", dir.path().to_str().unwrap());
+        let _svc = EnvGuard::set(ACCOUNT_SERVICE_ENV, &base);
+
+        let mut out = Vec::new();
+        let waits = PollWaitLog::default();
+        let result = waits.shorten_during(|| run_login(&mut out));
+        shutdown_mock_server(&base, handle);
+        result.expect_err("a failed auth.json write must fail login");
+        assert_eq!(auth::load_from(&auth_path).state(), Some(&prior_state));
+
+        std::fs::remove_dir(&blocker).unwrap();
+        repair_pending_rotation_locked(&layout).unwrap();
+        assert!(
+            layout.leaf_path(&team).exists()
+                && layout.bundle_path(&team).exists()
+                && layout.high_water_path(&team).exists(),
+            "repair after a login that never published must keep team credentials"
+        );
+        assert_eq!(std::fs::read(layout.device_key_path()).unwrap(), new_seed);
+    }
+
+    #[test]
+    fn failed_auth_write_keeps_publishing_marker_left_by_peer_publish() {
+        let _g = env_lock();
+        let dir = tempfile::tempdir().unwrap();
+        let (layout, old_seed, _old_fp, _team) = seed_home_with_key_and_team(dir.path());
+        let auth_path = dir.path().join("auth.json");
+        // Login B published auth.json for the rotated key and stopped before
+        // its commit: journal `replaced`, publishing marker present.
+        let new_seed = [0x77u8; 32];
+        write_private_atomic(&rotation_backup_path(&layout), &old_seed, "test backup").unwrap();
+        write_private_atomic(&layout.device_key_path(), &new_seed, "test new key").unwrap();
+        write_private_atomic(&layout.legacy_desk_key_path(), &new_seed, "test new desk").unwrap();
+        write_private_atomic(
+            &rotation_state_path(&layout),
+            ROTATION_PHASE_REPLACED,
+            "test replaced marker",
+        )
+        .unwrap();
+        write_private_atomic(
+            &rotation_publishing_path(&layout),
+            b"publishing\n",
+            "test publishing marker",
+        )
+        .unwrap();
+        let blocker = dir
+            .path()
+            .join(format!(".auth.json.{}.tmp", std::process::id()));
+        std::fs::create_dir(&blocker).unwrap();
+
+        let (base, _seen, handle) = spawn_login_mock_server(vec![MockDeviceReply {
+            status: "200 OK",
+            body: serde_json::json!({
+                "device_id": "dev-new",
+                "device_cert": "cert-new",
+                "intermediate": "inter-new",
+                "account_id": "acct-1"
+            })
+            .to_string(),
+        }]);
+        let _home = EnvGuard::set("CERULION_HOME", dir.path().to_str().unwrap());
+        let _svc = EnvGuard::set(ACCOUNT_SERVICE_ENV, &base);
+
+        let mut out = Vec::new();
+        let waits = PollWaitLog::default();
+        let result = waits.shorten_during(|| run_login(&mut out));
+        shutdown_mock_server(&base, handle);
+        result.expect_err("a failed auth.json write must fail login");
+        std::fs::remove_dir(&blocker).unwrap();
+        assert!(
+            rotation_publishing_path(&layout).exists(),
+            "a failed login must keep the publishing marker left by a peer that published"
+        );
+
+        // The login that started the rotation fails later and rolls back.
+        let rotation_a = MachineKeyRotation {
+            layout: layout.clone(),
+            old_key: cerulion_pairing::identity::read_key_file(&rotation_backup_path(&layout))
+                .unwrap(),
+            new_key: cerulion_pairing::identity::read_key_file(&layout.device_key_path()).unwrap(),
+        };
+        let err = rollback_pending_rotation_on_error(
+            Some(&auth_path),
+            PendingLoginRotation::Rotated(rotation_a),
+            CliError::Login("peer login failed after registering".into()),
+        );
+        assert!(err.to_string().contains("peer login failed"));
+        assert_eq!(
+            std::fs::read(layout.device_key_path()).unwrap(),
+            new_seed,
+            "a rollback must not restore the revoked key under the peer's published login"
+        );
+        assert_eq!(
+            std::fs::read(layout.legacy_desk_key_path()).unwrap(),
+            new_seed
+        );
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn repair_and_robot_guard_reject_fifo_files_without_blocking() {
+        let dir = tempfile::tempdir().unwrap();
+        let (layout, old_seed, _old_fp, _team) = seed_home_with_key_and_team(dir.path());
+        let state_path = rotation_state_path(&layout);
+        let c_state = std::ffi::CString::new(state_path.to_str().unwrap()).unwrap();
+        assert_eq!(unsafe { libc::mkfifo(c_state.as_ptr(), 0o600) }, 0);
+
+        let err = repair_pending_rotation_locked(&layout)
+            .expect_err("repair must reject a FIFO rotation state without blocking");
+        assert!(
+            err.to_string().contains("regular file"),
+            "unexpected repair FIFO error: {err}"
+        );
+        std::fs::remove_file(&state_path).unwrap();
+
+        let state_root = tempfile::tempdir().unwrap();
+        let reg_path = state_root.path().join("robot-registration.json");
+        let c_reg = std::ffi::CString::new(reg_path.to_str().unwrap()).unwrap();
+        assert_eq!(unsafe { libc::mkfifo(c_reg.as_ptr(), 0o600) }, 0);
+        let _g = env_lock();
+        let _root = EnvGuard::set("CERULION_STATE_ROOT", state_root.path().to_str().unwrap());
+        let err = ensure_not_shared_with_robot(&layout, &old_seed)
+            .expect_err("robot guard must reject a FIFO robot-registration.json without blocking");
+        assert!(
+            err.to_string().contains("regular file"),
+            "unexpected robot guard FIFO error: {err}"
+        );
+    }
+
+    #[test]
+    fn r7_delayed_commit_keeps_team_credentials_after_peer_committed() {
+        let dir = tempfile::tempdir().unwrap();
+        let (layout, _old_seed, _old_fp, team) = seed_home_with_key_and_team(dir.path());
+        // Login A rotated the key and registered it, then paused.
+        let rotation_a = MachineKeyRotation::begin(&layout).unwrap();
+        // Login B finishes the same rotation and commits it.
+        rotation_a_commit_by_peer(&layout);
+        assert!(!rotation_state_path(&layout).exists());
+        // The user joins a team with the new key.
+        std::fs::write(layout.leaf_path(&team), b"new-leaf").unwrap();
+        std::fs::write(layout.bundle_path(&team), b"new-bundle").unwrap();
+        // Login A resumes and commits.
+        rotation_a.commit().unwrap();
+        assert_eq!(
+            std::fs::read(layout.leaf_path(&team)).ok().as_deref(),
+            Some(&b"new-leaf"[..]),
+            "a delayed commit must not delete team credentials issued after the rotation committed"
+        );
+        assert!(!rotation_state_path(&layout).exists());
+    }
+
+    #[test]
+    fn r12_finish_rejects_unknown_rotation_phase_and_keeps_files() {
+        let dir = tempfile::tempdir().unwrap();
+        let (layout, old_seed, _old_fp, _team) = seed_home_with_key_and_team(dir.path());
+        let new_seed = [0x43u8; 32];
+        write_private_atomic(&layout.device_key_path(), &new_seed, "test key").unwrap();
+        write_private_atomic(&layout.legacy_desk_key_path(), &new_seed, "test key").unwrap();
+        write_private_atomic(&rotation_backup_path(&layout), &old_seed, "test backup").unwrap();
+        for phase in [&b""[..], &b"bogus\n"[..]] {
+            std::fs::write(rotation_state_path(&layout), phase).unwrap();
+            let err = finish_pending_replaced_rotation(&layout)
+                .expect_err("an unknown rotation phase must be rejected");
+            assert!(
+                err.to_string().contains("unrecognized rotation phase"),
+                "unexpected error: {err}"
+            );
+            assert!(
+                rotation_state_path(&layout).exists(),
+                "journal must be kept"
+            );
+            assert!(
+                rotation_backup_path(&layout).exists(),
+                "backup must be kept"
+            );
+        }
+    }
+
+    fn rotation_a_commit_by_peer(layout: &cerulion_pairing::identity::IdentityLayout) {
+        for p in [rotation_backup_path(layout), rotation_state_path(layout)] {
+            let _ = std::fs::remove_file(p);
+        }
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn r5_robot_guard_rejects_fifo_robot_key_files_without_blocking() {
+        // Runs `f` on a helper thread, which a blocking FIFO read needs, and
+        // always joins it before returning. If `f` has not finished within
+        // 10 s, the FIFO is opened read-write so a blocked open or read
+        // returns, the worker is joined, and the test fails.
+        fn within<T: Send + 'static>(fifo: &Path, f: impl FnOnce() -> T + Send + 'static) -> T {
+            let (tx, rx) = std::sync::mpsc::channel();
+            let worker = std::thread::spawn(move || {
+                let _ = tx.send(f());
+            });
+            let outcome = rx.recv_timeout(std::time::Duration::from_secs(10));
+            if outcome.is_err() {
+                let c = std::ffi::CString::new(fifo.to_str().unwrap()).unwrap();
+                let fd = unsafe { libc::open(c.as_ptr(), libc::O_RDWR | libc::O_NONBLOCK) };
+                if fd >= 0 {
+                    unsafe { libc::close(fd) };
+                }
+            }
+            worker.join().expect("robot guard worker panicked");
+            outcome.expect("robot guard did not return within 10 s: it blocked on a robot key file")
+        }
+        fn mkfifo(path: &Path) {
+            let c = std::ffi::CString::new(path.to_str().unwrap()).unwrap();
+            assert_eq!(unsafe { libc::mkfifo(c.as_ptr(), 0o600) }, 0);
+        }
+
+        // remoted/device_key is a FIFO.
+        let dir = tempfile::tempdir().unwrap();
+        let (layout, old_seed, _old_fp, _team) = seed_home_with_key_and_team(dir.path());
+        let state_root = tempfile::tempdir().unwrap();
+        let remoted = state_root.path().join("remoted");
+        std::fs::create_dir_all(&remoted).unwrap();
+        mkfifo(&remoted.join("device_key"));
+        let root = state_root.path().to_path_buf();
+        let layout2 = layout.clone();
+        let _g = env_lock();
+        let _root = EnvGuard::set("CERULION_STATE_ROOT", root.to_str().unwrap());
+        let err = within(&remoted.join("device_key"), move || {
+            ensure_not_shared_with_robot(&layout2, &old_seed).map_err(|e| e.to_string())
+        })
+        .expect_err("a FIFO remoted/device_key must be refused");
+        assert!(err.contains("regular file"), "unexpected error: {err}");
+
+        // The key named by robot-registration.json is a FIFO.
+        let state_root = tempfile::tempdir().unwrap();
+        let robot_key = state_root.path().join("robot.key");
+        mkfifo(&robot_key);
+        std::fs::write(
+            state_root.path().join("robot-registration.json"),
+            serde_json::json!({ "device_key_file": "robot.key" }).to_string(),
+        )
+        .unwrap();
+        let root = state_root.path().to_path_buf();
+        let layout3 = layout.clone();
+        let _root = EnvGuard::set("CERULION_STATE_ROOT", root.to_str().unwrap());
+        let err = within(&robot_key, move || {
+            ensure_not_shared_with_robot(&layout3, &old_seed).map_err(|e| e.to_string())
+        })
+        .expect_err("a FIFO robot key named by robot-registration.json must be refused");
+        assert!(err.contains("regular file"), "unexpected error: {err}");
+    }
+
+    #[test]
+    fn repair_removes_publishing_marker_left_without_rotation_files() {
+        let dir = tempfile::tempdir().unwrap();
+        let (layout, old_seed, _old_fp, _team) = seed_home_with_key_and_team(dir.path());
+        // A publishing marker left behind with no backup or journal (for
+        // example from an older build or manual cleanup).
+        write_private_atomic(
+            &rotation_publishing_path(&layout),
+            b"publishing\n",
+            "test publishing marker",
+        )
+        .unwrap();
+        repair_pending_rotation_locked(&layout).unwrap();
+        assert!(
+            !rotation_publishing_path(&layout).exists(),
+            "repair must remove a publishing marker whose rotation files are gone"
+        );
+        assert_eq!(std::fs::read(layout.device_key_path()).unwrap(), old_seed);
+
+        // A later rotation that fails must still be able to roll back.
+        let rotation = MachineKeyRotation::begin(&layout).unwrap();
+        let new_seed = *rotation.new_key().seed();
+        assert_ne!(new_seed, old_seed);
+        rotation.rollback().unwrap();
+        assert_eq!(
+            std::fs::read(layout.device_key_path()).unwrap(),
+            old_seed,
+            "a leftover publishing marker must not stop a later rotation's rollback"
+        );
+        assert_eq!(
+            std::fs::read(layout.legacy_desk_key_path()).unwrap(),
+            old_seed
+        );
+    }
+
+    #[test]
+    fn machine_key_rotation_commit_rollback_and_missing_key_behaviour() {
+        let dir = tempfile::tempdir().unwrap();
+        let layout = cerulion_pairing::identity::IdentityLayout::at(dir.path());
+        let missing = MachineKeyRotation::begin(&layout)
+            .err()
+            .expect("rotation without an existing key must fail");
+        assert!(
+            missing
+                .to_string()
+                .contains("reading existing machine key before rotation"),
+            "unexpected error: {missing}"
+        );
+
+        let (old_key, _) = layout.load_or_create_machine_key().unwrap();
+        let old_seed = *old_key.seed();
+        let acme = cerulion_pairing::identity::TeamDirName::new("acme").unwrap();
+        std::fs::create_dir_all(layout.team_dir(&acme)).unwrap();
+        std::fs::write(layout.leaf_path(&acme), b"leaf").unwrap();
+        std::fs::write(layout.bundle_path(&acme), b"bundle").unwrap();
+        layout
+            .raise_high_water(
+                &acme,
+                &old_key,
+                cerulion_pairing::identity::HighWater {
+                    clock_unix_s: 10,
+                    bundle_generation: 1,
+                    status_seq: 2,
+                },
+            )
+            .unwrap();
+
+        let rot1 = MachineKeyRotation::begin(&layout).unwrap();
+        assert!(rotation_backup_path(&layout).exists());
+        assert_eq!(
+            std::fs::read(rotation_state_path(&layout)).unwrap(),
+            ROTATION_PHASE_REPLACED
+        );
+        #[cfg(unix)]
+        {
+            use std::os::unix::fs::PermissionsExt;
+            let mode = |p: &Path| std::fs::metadata(p).unwrap().permissions().mode() & 0o777;
+            assert_eq!(mode(&rotation_backup_path(&layout)), 0o600);
+            assert_eq!(mode(&rotation_state_path(&layout)), 0o600);
+            assert_eq!(mode(&layout.device_key_path()), 0o600);
+            assert_eq!(mode(&layout.legacy_desk_key_path()), 0o600);
+        }
+        rot1.rollback().unwrap();
+        assert_eq!(std::fs::read(layout.device_key_path()).unwrap(), old_seed);
+        assert_eq!(
+            std::fs::read(layout.legacy_desk_key_path()).unwrap(),
+            old_seed
+        );
+        assert!(!rotation_backup_path(&layout).exists());
+        assert!(!rotation_state_path(&layout).exists());
+        assert!(layout.leaf_path(&acme).exists());
+
+        let rot2 = MachineKeyRotation::begin(&layout).unwrap();
+        let new_seed = *rot2.new_key().seed();
+        assert_ne!(new_seed, old_seed);
+        rot2.commit().unwrap();
+        assert_eq!(std::fs::read(layout.device_key_path()).unwrap(), new_seed);
+        assert_eq!(
+            std::fs::read(layout.legacy_desk_key_path()).unwrap(),
+            new_seed
+        );
+        assert!(!rotation_backup_path(&layout).exists());
+        assert!(!rotation_state_path(&layout).exists());
+        assert!(!layout.leaf_path(&acme).exists());
+        assert!(!layout.bundle_path(&acme).exists());
+        assert!(!layout.high_water_path(&acme).exists());
+        assert!(layout.team_dir(&acme).join("high_water.lock").exists());
+    }
+
+    #[test]
+    fn lockless_readers_never_mutate_pending_rotation_and_locked_repair_finishes_each_phase() {
+        fn snapshot_tree(root: &Path) -> std::collections::BTreeMap<PathBuf, Vec<u8>> {
+            fn walk(
+                root: &Path,
+                dir: &Path,
+                out: &mut std::collections::BTreeMap<PathBuf, Vec<u8>>,
+            ) {
+                for entry in std::fs::read_dir(dir).unwrap() {
+                    let entry = entry.unwrap();
+                    let path = entry.path();
+                    let ft = entry.file_type().unwrap();
+                    if ft.is_dir() {
+                        walk(root, &path, out);
+                    } else {
+                        let rel = path.strip_prefix(root).unwrap().to_path_buf();
+                        out.insert(rel, std::fs::read(&path).unwrap());
+                    }
+                }
+            }
+            let mut out = std::collections::BTreeMap::new();
+            walk(root, root, &mut out);
+            out
+        }
+
+        #[derive(Clone, Copy)]
+        enum PhaseCase {
+            PreparedBeforeDeviceKeyWrite,
+            PreparedAfterDeviceKeyWriteSplit,
+            PreparedAfterBothWrites,
+            Replaced,
+            Registered,
+            MidTeamStateClearing,
+        }
+
+        let cases = [
+            PhaseCase::PreparedBeforeDeviceKeyWrite,
+            PhaseCase::PreparedAfterDeviceKeyWriteSplit,
+            PhaseCase::PreparedAfterBothWrites,
+            PhaseCase::Replaced,
+            PhaseCase::Registered,
+            PhaseCase::MidTeamStateClearing,
+        ];
+
+        for case in cases {
+            let dir = tempfile::tempdir().unwrap();
+            let (layout, old_seed, _old_fp, acme) = seed_home_with_key_and_team(dir.path());
+            let beta = cerulion_pairing::identity::TeamDirName::new("beta").unwrap();
+            let old_key = cerulion_pairing::identity::MachineKey::from_seed(old_seed);
+            std::fs::create_dir_all(layout.team_dir(&beta)).unwrap();
+            std::fs::write(layout.leaf_path(&beta), b"leaf-beta").unwrap();
+            std::fs::write(layout.bundle_path(&beta), b"bundle-beta").unwrap();
+            layout
+                .raise_high_water(
+                    &beta,
+                    &old_key,
+                    cerulion_pairing::identity::HighWater {
+                        clock_unix_s: 20,
+                        bundle_generation: 2,
+                        status_seq: 4,
+                    },
+                )
+                .unwrap();
+
+            let new_seed = [0x88u8; 32];
+            assert_ne!(new_seed, old_seed);
+            write_private_atomic(&rotation_backup_path(&layout), &old_seed, "test backup").unwrap();
+
+            match case {
+                PhaseCase::PreparedBeforeDeviceKeyWrite => {
+                    write_private_atomic(
+                        &rotation_state_path(&layout),
+                        ROTATION_PHASE_PREPARED,
+                        "test prepared",
+                    )
+                    .unwrap();
+                }
+                PhaseCase::PreparedAfterDeviceKeyWriteSplit => {
+                    write_private_atomic(
+                        &rotation_state_path(&layout),
+                        ROTATION_PHASE_PREPARED,
+                        "test prepared",
+                    )
+                    .unwrap();
+                    write_private_atomic(&layout.device_key_path(), &new_seed, "test new device")
+                        .unwrap();
+                }
+                PhaseCase::PreparedAfterBothWrites => {
+                    write_private_atomic(
+                        &rotation_state_path(&layout),
+                        ROTATION_PHASE_PREPARED,
+                        "test prepared",
+                    )
+                    .unwrap();
+                    write_private_atomic(&layout.device_key_path(), &new_seed, "test new device")
+                        .unwrap();
+                    write_private_atomic(
+                        &layout.legacy_desk_key_path(),
+                        &new_seed,
+                        "test new desk",
+                    )
+                    .unwrap();
+                }
+                PhaseCase::Replaced => {
+                    write_private_atomic(&layout.device_key_path(), &new_seed, "test new device")
+                        .unwrap();
+                    write_private_atomic(
+                        &layout.legacy_desk_key_path(),
+                        &new_seed,
+                        "test new desk",
+                    )
+                    .unwrap();
+                    write_private_atomic(
+                        &rotation_state_path(&layout),
+                        ROTATION_PHASE_REPLACED,
+                        "test replaced",
+                    )
+                    .unwrap();
+                }
+                PhaseCase::Registered => {
+                    write_private_atomic(&layout.device_key_path(), &new_seed, "test new device")
+                        .unwrap();
+                    write_private_atomic(
+                        &layout.legacy_desk_key_path(),
+                        &new_seed,
+                        "test new desk",
+                    )
+                    .unwrap();
+                    write_private_atomic(
+                        &rotation_state_path(&layout),
+                        ROTATION_PHASE_REGISTERED,
+                        "test registered",
+                    )
+                    .unwrap();
+                }
+                PhaseCase::MidTeamStateClearing => {
+                    write_private_atomic(&layout.device_key_path(), &new_seed, "test new device")
+                        .unwrap();
+                    write_private_atomic(
+                        &layout.legacy_desk_key_path(),
+                        &new_seed,
+                        "test new desk",
+                    )
+                    .unwrap();
+                    write_private_atomic(
+                        &rotation_state_path(&layout),
+                        ROTATION_PHASE_REGISTERED,
+                        "test registered",
+                    )
+                    .unwrap();
+                    std::fs::remove_file(layout.leaf_path(&acme)).unwrap();
+                }
+            }
+
+            // Lockless readers must never modify any file on disk.
+            let before = snapshot_tree(dir.path());
+            let loaded = layout.load_machine_key().unwrap().unwrap();
+            let (loaded_or_created, _) = layout.load_or_create_machine_key().unwrap();
+            let after = snapshot_tree(dir.path());
+            assert_eq!(after, before, "lockless reader modified files on disk");
+
+            let expect_new = matches!(
+                case,
+                PhaseCase::Replaced | PhaseCase::Registered | PhaseCase::MidTeamStateClearing
+            );
+            if expect_new {
+                assert_eq!(loaded.seed(), &new_seed);
+                assert_ne!(loaded.seed(), &old_seed);
+                assert_eq!(loaded_or_created.seed(), &new_seed);
+            } else {
+                assert_eq!(loaded.seed(), &old_seed);
+                assert_eq!(loaded_or_created.seed(), &old_seed);
+            }
+
+            // Locked repair produces the documented end state for every phase.
+            let auth_path = dir.path().join("auth.json");
+            auth::with_store_lock(&auth_path, || Ok(repair_pending_rotation_locked(&layout)))
+                .unwrap()
+                .unwrap();
+
+            match case {
+                PhaseCase::PreparedBeforeDeviceKeyWrite
+                | PhaseCase::PreparedAfterDeviceKeyWriteSplit
+                | PhaseCase::PreparedAfterBothWrites => {
+                    assert_eq!(std::fs::read(layout.device_key_path()).unwrap(), old_seed);
+                    assert_eq!(
+                        std::fs::read(layout.legacy_desk_key_path()).unwrap(),
+                        old_seed
+                    );
+                    assert!(!rotation_backup_path(&layout).exists());
+                    assert!(!rotation_state_path(&layout).exists());
+                    for t in [&acme, &beta] {
+                        assert!(layout.leaf_path(t).exists());
+                        assert!(layout.bundle_path(t).exists());
+                        assert!(layout.high_water_path(t).exists());
+                        assert!(layout.team_dir(t).join("high_water.lock").exists());
+                    }
+                }
+                PhaseCase::Replaced => {
+                    assert_eq!(std::fs::read(layout.device_key_path()).unwrap(), new_seed);
+                    assert_eq!(
+                        std::fs::read(layout.legacy_desk_key_path()).unwrap(),
+                        new_seed
+                    );
+                    assert!(rotation_backup_path(&layout).exists());
+                    assert!(rotation_state_path(&layout).exists());
+                    for t in [&acme, &beta] {
+                        assert!(layout.leaf_path(t).exists());
+                        assert!(layout.bundle_path(t).exists());
+                        assert!(layout.high_water_path(t).exists());
+                    }
+                }
+                PhaseCase::Registered | PhaseCase::MidTeamStateClearing => {
+                    assert_eq!(std::fs::read(layout.device_key_path()).unwrap(), new_seed);
+                    assert_eq!(
+                        std::fs::read(layout.legacy_desk_key_path()).unwrap(),
+                        new_seed
+                    );
+                    assert!(!rotation_backup_path(&layout).exists());
+                    assert!(!rotation_state_path(&layout).exists());
+                    for t in [&acme, &beta] {
+                        assert!(!layout.leaf_path(t).exists());
+                        assert!(!layout.bundle_path(t).exists());
+                        assert!(!layout.high_water_path(t).exists());
+                        assert!(
+                            layout.team_dir(t).join("high_water.lock").exists(),
+                            "high_water.lock must never be unlinked"
+                        );
+                    }
+                }
+            }
+        }
+    }
+
+    #[test]
+    fn login_does_not_rotate_fresh_key_when_disk_key_changes_before_rotation_lock() {
+        let _g = env_lock();
+        let dir = tempfile::tempdir().unwrap();
+        let (layout, old_seed, _old_fp, team) = seed_home_with_key_and_team(dir.path());
+        let fresh_seed = [0x5Au8; 32];
+        assert_ne!(fresh_seed, old_seed);
+        let fresh_pubkey_b64 = URL_SAFE_NO_PAD
+            .encode(cerulion_pairing::identity::MachineKey::from_seed(fresh_seed).public_key());
+
+        let dev_path = layout.device_key_path();
+        let leg_path = layout.legacy_desk_key_path();
+        let on_first_device: Box<dyn FnOnce() + Send> = Box::new(move || {
+            // Simulate an overlapping login rotating the key on disk before
+            // this login acquires the rotation lock.
+            write_private_atomic(&dev_path, &fresh_seed, "test concurrent device key").unwrap();
+            write_private_atomic(&leg_path, &fresh_seed, "test concurrent desk key").unwrap();
+        });
+
+        let (base, seen_pubkeys, handle) = spawn_login_mock_server_with_hooks(
+            vec![
+                MockDeviceReply {
+                    status: "409 Conflict",
+                    body: serde_json::json!({
+                        "error": "device_revoked",
+                        "error_description": "device key revoked"
+                    })
+                    .to_string(),
+                },
+                MockDeviceReply {
+                    status: "200 OK",
+                    body: serde_json::json!({
+                        "device_id": "dev-fresh",
+                        "device_cert": "cert-fresh",
+                        "intermediate": "inter-fresh",
+                        "account_id": "acct-1"
+                    })
+                    .to_string(),
+                },
+            ],
+            (
+                "200 OK",
+                serde_json::json!({ "account_id": "acct-1" }).to_string(),
+            ),
+            Some(on_first_device),
+            None,
+        );
+        let _home = EnvGuard::set("CERULION_HOME", dir.path().to_str().unwrap());
+        let _svc = EnvGuard::set(ACCOUNT_SERVICE_ENV, &base);
+
+        let mut out = Vec::new();
+        let waits = PollWaitLog::default();
+        let result = waits.shorten_during(|| run_login(&mut out));
+        shutdown_mock_server(&base, handle);
+        let state =
+            result.expect("login must register the freshly rotated key without re-rotating");
+
+        assert_eq!(state.account_id, "acct-1");
+        let seen = seen_pubkeys.lock().unwrap().clone();
+        assert_eq!(seen.len(), 2);
+        assert_eq!(seen[1], fresh_pubkey_b64);
+        assert_eq!(std::fs::read(layout.device_key_path()).unwrap(), fresh_seed);
+        assert_eq!(
+            std::fs::read(layout.legacy_desk_key_path()).unwrap(),
+            fresh_seed
+        );
+        assert!(!rotation_backup_path(&layout).exists());
+        assert!(!rotation_state_path(&layout).exists());
+        assert!(
+            layout.leaf_path(&team).exists(),
+            "team credentials must not be cleared when this login did not rotate"
+        );
+        let output = String::from_utf8(out).unwrap();
+        assert!(!output.contains("Rotated revoked device key"));
+    }
+
+    #[test]
+    fn login_refuses_to_publish_when_disk_key_changes_before_final_store_lock() {
+        let _g = env_lock();
+        let dir = tempfile::tempdir().unwrap();
+        let (layout, old_seed, _old_fp, _team) = seed_home_with_key_and_team(dir.path());
+        let auth_path = dir.path().join("auth.json");
+        let prior_state = AuthState {
+            account_id: "acct-prior".to_string(),
+            session_token: "prior-sess".to_string(),
+            refresh_token: "prior-ref".to_string(),
+            expires_at_ns: 12345,
+            logged_in_ever: true,
+            role: None,
+        };
+        auth::write_to(&auth_path, &prior_state).unwrap();
+        std::fs::write(dir.path().join("device.cert"), "prior-cert").unwrap();
+
+        let other_seed = [0xC3u8; 32];
+        assert_ne!(other_seed, old_seed);
+        let dev_path = layout.device_key_path();
+        let leg_path = layout.legacy_desk_key_path();
+        let on_me: Box<dyn FnOnce() + Send> = Box::new(move || {
+            // Simulate a concurrent writer replacing the key on disk right
+            // before this login enters the final publication lock.
+            write_private_atomic(&dev_path, &other_seed, "test concurrent device key").unwrap();
+            write_private_atomic(&leg_path, &other_seed, "test concurrent desk key").unwrap();
+        });
+
+        let (base, _seen_pubkeys, handle) = spawn_login_mock_server_with_hooks(
+            vec![MockDeviceReply {
+                status: "200 OK",
+                body: serde_json::json!({
+                    "device_id": "dev-1",
+                    "device_cert": "cert-new",
+                    "intermediate": "inter-new",
+                    "account_id": "acct-1"
+                })
+                .to_string(),
+            }],
+            (
+                "200 OK",
+                serde_json::json!({ "account_id": "acct-1" }).to_string(),
+            ),
+            None,
+            Some(on_me),
+        );
+        let _home = EnvGuard::set("CERULION_HOME", dir.path().to_str().unwrap());
+        let _svc = EnvGuard::set(ACCOUNT_SERVICE_ENV, &base);
+
+        let mut out = Vec::new();
+        let waits = PollWaitLog::default();
+        let result = waits.shorten_during(|| run_login(&mut out));
+        shutdown_mock_server(&base, handle);
+        let err = result.expect_err("login must refuse to publish when machine key changed");
+
+        assert!(
+            err.to_string()
+                .contains("verifying machine key before publishing login state"),
+            "unexpected error: {err}"
+        );
+        assert_eq!(auth::load_from(&auth_path).state(), Some(&prior_state));
+        assert_eq!(
+            std::fs::read_to_string(dir.path().join("device.cert")).unwrap(),
+            "prior-cert"
+        );
+        assert_eq!(std::fs::read(layout.device_key_path()).unwrap(), other_seed);
+    }
+
+    #[test]
+    fn split_prepared_rotation_with_backup_is_repaired_back_to_old_key() {
+        let dir = tempfile::tempdir().unwrap();
+        let (layout, old_seed, _old_fp, team) = seed_home_with_key_and_team(dir.path());
+        let uncommitted_seed = [0x6Bu8; 32];
+        assert_ne!(uncommitted_seed, old_seed);
+
+        // Leave a split state as would occur if writing desk.key or replaced
+        // failed after device.key was written with .bak + prepared intact.
+        write_private_atomic(&rotation_backup_path(&layout), &old_seed, "test backup").unwrap();
+        write_private_atomic(
+            &rotation_state_path(&layout),
+            ROTATION_PHASE_PREPARED,
+            "test prepared",
+        )
+        .unwrap();
+        write_private_atomic(&layout.device_key_path(), &uncommitted_seed, "test split").unwrap();
+
+        assert_eq!(
+            layout.load_machine_key().unwrap().unwrap().seed(),
+            &old_seed,
+            "lockless reader must observe old_seed during split prepared state"
+        );
+
+        let auth_path = dir.path().join("auth.json");
+        auth::with_store_lock(&auth_path, || Ok(repair_pending_rotation_locked(&layout)))
+            .unwrap()
+            .unwrap();
+
+        assert_eq!(std::fs::read(layout.device_key_path()).unwrap(), old_seed);
+        assert_eq!(
+            std::fs::read(layout.legacy_desk_key_path()).unwrap(),
+            old_seed
+        );
+        assert!(!rotation_backup_path(&layout).exists());
+        assert!(!rotation_state_path(&layout).exists());
+        assert!(layout.leaf_path(&team).exists());
+        assert!(layout.bundle_path(&team).exists());
+        assert!(layout.high_water_path(&team).exists());
+    }
+
+    #[test]
+    fn login_rolls_back_rotation_and_preserves_team_state_when_me_fails_after_retry() {
+        let _g = env_lock();
+        let dir = tempfile::tempdir().unwrap();
+        let (layout, old_seed, _old_fp, team) = seed_home_with_key_and_team(dir.path());
+        let auth_path = dir.path().join("auth.json");
+        let prior_state = AuthState {
+            account_id: "acct-prior".to_string(),
+            session_token: "prior-sess".to_string(),
+            refresh_token: "prior-ref".to_string(),
+            expires_at_ns: 99999,
+            logged_in_ever: true,
+            role: None,
+        };
+        auth::write_to(&auth_path, &prior_state).unwrap();
+        std::fs::write(dir.path().join("device.cert"), "prior-cert").unwrap();
+
+        let (base, seen_pubkeys, handle) = spawn_login_mock_server_with_hooks(
+            vec![
+                MockDeviceReply {
+                    status: "409 Conflict",
+                    body: serde_json::json!({
+                        "error": "device_revoked",
+                        "error_description": "device key revoked"
+                    })
+                    .to_string(),
+                },
+                MockDeviceReply {
+                    status: "200 OK",
+                    body: serde_json::json!({
+                        "device_id": "dev-new",
+                        "device_cert": "cert-new",
+                        "intermediate": "inter-new",
+                        "account_id": "acct-1"
+                    })
+                    .to_string(),
+                },
+            ],
+            (
+                "500 Internal Server Error",
+                serde_json::json!({
+                    "error": "server_error",
+                    "error_description": "me endpoint failed"
+                })
+                .to_string(),
+            ),
+            None,
+            None,
+        );
+        let _home = EnvGuard::set("CERULION_HOME", dir.path().to_str().unwrap());
+        let _svc = EnvGuard::set(ACCOUNT_SERVICE_ENV, &base);
+
+        let mut out = Vec::new();
+        let waits = PollWaitLog::default();
+        let result = waits.shorten_during(|| run_login(&mut out));
+        shutdown_mock_server(&base, handle);
+        assert!(result.is_err(), "/v1/me 500 must fail login");
+
+        assert_eq!(seen_pubkeys.lock().unwrap().len(), 2);
+        assert_eq!(std::fs::read(layout.device_key_path()).unwrap(), old_seed);
+        assert_eq!(
+            std::fs::read(layout.legacy_desk_key_path()).unwrap(),
+            old_seed
+        );
+        assert!(!rotation_backup_path(&layout).exists());
+        assert!(!rotation_state_path(&layout).exists());
+        assert!(layout.leaf_path(&team).exists());
+        assert!(layout.bundle_path(&team).exists());
+        assert!(layout.high_water_path(&team).exists());
+        assert_eq!(auth::load_from(&auth_path).state(), Some(&prior_state));
+        assert_eq!(
+            std::fs::read_to_string(dir.path().join("device.cert")).unwrap(),
+            "prior-cert"
+        );
+    }
+
+    #[test]
+    fn login_same_account_key_rotation_updates_netd_device_cert_override() {
+        let _g = env_lock();
+        let dir = tempfile::tempdir().unwrap();
+        let (layout, old_seed, _old_fp, _team) = seed_home_with_key_and_team(dir.path());
+        let auth_path = dir.path().join("auth.json");
+        let prior_state = AuthState {
+            account_id: "acct-1".to_string(),
+            session_token: "prior-sess".to_string(),
+            refresh_token: "prior-ref".to_string(),
+            expires_at_ns: 99999,
+            logged_in_ever: true,
+            role: None,
+        };
+        auth::write_to(&auth_path, &prior_state).unwrap();
+        std::fs::write(dir.path().join("device.cert"), "old-default-cert").unwrap();
+        let custom_cert = dir.path().join("custom-netd-device.cert");
+        std::fs::write(&custom_cert, "old-custom-cert").unwrap();
+
+        let (base, _seen_pubkeys, handle) = spawn_login_mock_server(vec![
+            MockDeviceReply {
+                status: "409 Conflict",
+                body: serde_json::json!({
+                    "error": "device_revoked",
+                    "error_description": "device key revoked"
+                })
+                .to_string(),
+            },
+            MockDeviceReply {
+                status: "200 OK",
+                body: serde_json::json!({
+                    "device_id": "dev-new",
+                    "device_cert": "cert-rotated-same-acct",
+                    "intermediate": "inter-new",
+                    "account_id": "acct-1"
+                })
+                .to_string(),
+            },
+        ]);
+        let _home = EnvGuard::set("CERULION_HOME", dir.path().to_str().unwrap());
+        let _netd_cert = EnvGuard::set("CERULION_NETD_DEVICE_CERT", custom_cert.to_str().unwrap());
+        let _svc = EnvGuard::set(ACCOUNT_SERVICE_ENV, &base);
+
+        let mut out = Vec::new();
+        let waits = PollWaitLog::default();
+        let result = waits.shorten_during(|| run_login(&mut out));
+        shutdown_mock_server(&base, handle);
+        let state = result.expect("same-account rotation must succeed");
+
+        assert_eq!(state.account_id, "acct-1");
+        assert_ne!(std::fs::read(layout.device_key_path()).unwrap(), old_seed);
+        assert_eq!(
+            std::fs::read_to_string(dir.path().join("device.cert")).unwrap(),
+            "cert-rotated-same-acct"
+        );
+        assert_eq!(
+            std::fs::read_to_string(&custom_cert).unwrap(),
+            "cert-rotated-same-acct"
+        );
+    }
+
+    #[test]
+    fn concurrent_readers_observe_consistent_keys_without_mutating_disk_during_rotation() {
+        use std::sync::atomic::{AtomicBool, Ordering};
+        use std::sync::Arc;
+
+        fn snapshot_tree(root: &Path) -> std::collections::BTreeMap<PathBuf, Vec<u8>> {
+            fn walk(
+                root: &Path,
+                dir: &Path,
+                out: &mut std::collections::BTreeMap<PathBuf, Vec<u8>>,
+            ) {
+                for entry in std::fs::read_dir(dir).unwrap() {
+                    let entry = entry.unwrap();
+                    let path = entry.path();
+                    if entry.file_type().unwrap().is_dir() {
+                        walk(root, &path, out);
+                    } else {
+                        let rel = path.strip_prefix(root).unwrap().to_path_buf();
+                        out.insert(rel, std::fs::read(&path).unwrap());
+                    }
+                }
+            }
+            let mut out = std::collections::BTreeMap::new();
+            walk(root, root, &mut out);
+            out
+        }
+
+        fn run_four_readers(
+            layout: &cerulion_pairing::identity::IdentityLayout,
+            expected_seed: [u8; 32],
+            forbid_seed: Option<[u8; 32]>,
+        ) {
+            let mut handles = Vec::new();
+            for _ in 0..4 {
+                let l = layout.clone();
+                handles.push(std::thread::spawn(move || {
+                    for _ in 0..25 {
+                        let k1 = l
+                            .load_machine_key()
+                            .expect("load_machine_key must not fail");
+                        let s1 = *k1.expect("machine key must exist").seed();
+                        let (k2, origin) = l
+                            .load_or_create_machine_key()
+                            .expect("load_or_create_machine_key must not fail");
+                        assert_eq!(origin, cerulion_pairing::identity::KeyOrigin::Existing);
+                        let s2 = *k2.seed();
+                        assert_eq!(s1, expected_seed);
+                        assert_eq!(s2, expected_seed);
+                        if let Some(forbidden) = forbid_seed {
+                            assert_ne!(s1, forbidden);
+                            assert_ne!(s2, forbidden);
+                        }
+                    }
+                }));
+            }
+            for h in handles {
+                h.join().expect("reader thread panicked");
+            }
+        }
+
+        // Part 1: Phase-by-phase synchronized checks across prepared -> replaced
+        // -> registered -> committed, asserting zero disk mutation by readers.
+        let dir = tempfile::tempdir().unwrap();
+        let (layout, old_seed, _old_fp, _team) = seed_home_with_key_and_team(dir.path());
+        let new_seed = [0x91u8; 32];
+        assert_ne!(new_seed, old_seed);
+
+        // prepared (with split device.key already written)
+        write_private_atomic(&rotation_backup_path(&layout), &old_seed, "test backup").unwrap();
+        write_private_atomic(
+            &rotation_state_path(&layout),
+            ROTATION_PHASE_PREPARED,
+            "test prepared",
+        )
+        .unwrap();
+        write_private_atomic(&layout.device_key_path(), &new_seed, "test split key").unwrap();
+        let before = snapshot_tree(dir.path());
+        run_four_readers(&layout, old_seed, None);
+        assert_eq!(snapshot_tree(dir.path()), before);
+
+        // replaced
+        write_private_atomic(&layout.legacy_desk_key_path(), &new_seed, "test desk key").unwrap();
+        write_private_atomic(
+            &rotation_state_path(&layout),
+            ROTATION_PHASE_REPLACED,
+            "test replaced",
+        )
+        .unwrap();
+        let before = snapshot_tree(dir.path());
+        run_four_readers(&layout, new_seed, Some(old_seed));
+        assert_eq!(snapshot_tree(dir.path()), before);
+
+        // registered
+        write_private_atomic(
+            &rotation_state_path(&layout),
+            ROTATION_PHASE_REGISTERED,
+            "test registered",
+        )
+        .unwrap();
+        let before = snapshot_tree(dir.path());
+        run_four_readers(&layout, new_seed, Some(old_seed));
+        assert_eq!(snapshot_tree(dir.path()), before);
+
+        // committed (via locked repair of registered)
+        let auth_path = dir.path().join("auth.json");
+        auth::with_store_lock(&auth_path, || Ok(repair_pending_rotation_locked(&layout)))
+            .unwrap()
+            .unwrap();
+        let before = snapshot_tree(dir.path());
+        run_four_readers(&layout, new_seed, Some(old_seed));
+        assert_eq!(snapshot_tree(dir.path()), before);
+
+        // Part 2: Unsynchronized continuous pass during MachineKeyRotation::begin + commit.
+        // Synchronize on per-reader observation counts so every reader samples
+        // before begin, during the replaced phase, and after commit.
+        let dir2 = tempfile::tempdir().unwrap();
+        let (layout2, old_seed2, _old_fp2, _team2) = seed_home_with_key_and_team(dir2.path());
+        let stop = Arc::new(AtomicBool::new(false));
+        let reader_exited = Arc::new(AtomicBool::new(false));
+        let counts: Arc<[std::sync::atomic::AtomicUsize; 4]> = Arc::new([
+            std::sync::atomic::AtomicUsize::new(0),
+            std::sync::atomic::AtomicUsize::new(0),
+            std::sync::atomic::AtomicUsize::new(0),
+            std::sync::atomic::AtomicUsize::new(0),
+        ]);
+        let mut readers = Vec::new();
+        for idx in 0..4 {
+            let l = layout2.clone();
+            let stop_flag = Arc::clone(&stop);
+            let exited_flag = Arc::clone(&reader_exited);
+            let counts_ref = Arc::clone(&counts);
+            readers.push(std::thread::spawn(move || {
+                struct ExitGuard(Arc<AtomicBool>);
+                impl Drop for ExitGuard {
+                    fn drop(&mut self) {
+                        self.0.store(true, Ordering::Release);
+                    }
+                }
+                let _guard = ExitGuard(exited_flag);
+                let mut observed = Vec::new();
+                while !stop_flag.load(Ordering::Acquire) {
+                    let k1 = l.load_machine_key().expect("concurrent load_machine_key");
+                    let s1 = *k1.expect("key must remain present").seed();
+                    let (k2, origin) = l
+                        .load_or_create_machine_key()
+                        .expect("concurrent load_or_create_machine_key");
+                    assert_eq!(origin, cerulion_pairing::identity::KeyOrigin::Existing);
+                    observed.push(s1);
+                    observed.push(*k2.seed());
+                    counts_ref[idx].fetch_add(1, Ordering::Release);
+                }
+                observed
+            }));
+        }
+
+        let wait_all_advance = |targets: [usize; 4]| {
+            let deadline = std::time::Instant::now() + Duration::from_secs(10);
+            while counts
+                .iter()
+                .zip(targets.iter())
+                .any(|(c, target)| c.load(Ordering::Acquire) < *target)
+            {
+                if reader_exited.load(Ordering::Acquire) || std::time::Instant::now() >= deadline {
+                    break;
+                }
+                std::thread::yield_now();
+            }
+        };
+
+        // Ensure every reader has sampled at least once before begin starts.
+        wait_all_advance([1, 1, 1, 1]);
+
+        let auth_path2 = dir2.path().join("auth.json");
+        let rotation_result = auth::with_store_lock(&auth_path2, || {
+            Ok((|| -> CliResult<[u8; 32]> {
+                let rot = MachineKeyRotation::begin(&layout2)?;
+                let new_s = *rot.new_key().seed();
+                // Wait for every reader to observe while the rotation is live.
+                let mid_targets = [
+                    counts[0].load(Ordering::Acquire) + 1,
+                    counts[1].load(Ordering::Acquire) + 1,
+                    counts[2].load(Ordering::Acquire) + 1,
+                    counts[3].load(Ordering::Acquire) + 1,
+                ];
+                wait_all_advance(mid_targets);
+                rot.commit()?;
+                Ok(new_s)
+            })())
+        });
+
+        let post_targets = [
+            counts[0].load(Ordering::Acquire) + 1,
+            counts[1].load(Ordering::Acquire) + 1,
+            counts[2].load(Ordering::Acquire) + 1,
+            counts[3].load(Ordering::Acquire) + 1,
+        ];
+        wait_all_advance(post_targets);
+
+        stop.store(true, Ordering::Release);
+        // Join all reader threads before asserting so a failure never leaks threads.
+        let joined: Vec<_> = readers.into_iter().map(|h| h.join()).collect();
+        let committed_seed = rotation_result.unwrap().unwrap();
+        assert_ne!(committed_seed, old_seed2);
+
+        for (idx, res) in joined.into_iter().enumerate() {
+            let observed = res.expect("continuous reader panicked");
+            assert!(
+                !observed.is_empty(),
+                "reader {idx} must observe at least once during rotation"
+            );
+            assert!(
+                observed.contains(&old_seed2),
+                "reader {idx} must observe the pre-rotation key before begin"
+            );
+            assert!(
+                observed.contains(&committed_seed),
+                "reader {idx} must observe the rotated key during/after rotation"
+            );
+            for s in observed {
+                assert!(
+                    s == old_seed2 || s == committed_seed,
+                    "concurrent reader observed unexpected seed"
+                );
+            }
+        }
+        run_four_readers(&layout2, committed_seed, Some(old_seed2));
     }
 }

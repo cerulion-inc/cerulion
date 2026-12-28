@@ -1201,25 +1201,31 @@ fn hostile_frames_are_skipped_and_the_frames_after_them_still_count() {
         .open()
         .expect("the writer created the doorbell");
     let rings = doorbell.listener_builder().create().expect("raw listener");
+
+    // Keep the raw publisher listed until the gather finishes.
     let got = std::thread::scope(|scope| {
-        let raw = &raw;
-        let sender = scope.spawn(move || {
+        let sender = scope.spawn(|| {
             assert!(
-                rings
-                    .timed_wait(|_| {}, SETTLE_WINDOW)
-                    .expect("read the doorbell")
-                    > 0,
-                "the gather rang after creating its subscriber"
+                rings.timed_wait(|_| {}, SETTLE_WINDOW).expect("doorbell") > 0,
+                "the gather did not ring after opening its subscriber"
             );
-            for frame in hostile.iter().chain(valid.iter()) {
+            assert_eq!(
+                raw.number_of_connected_subscribers().expect("connections"),
+                1,
+                "the raw publisher must be connected to the gather subscriber"
+            );
+            for (index, frame) in hostile.iter().chain(&valid).enumerate() {
                 let sample = raw.loan_slice_uninit(frame.len()).expect("loan");
-                let readers = sample.write_from_slice(frame).send().expect("send");
-                assert_eq!(readers, 1, "every frame reached the gather");
+                assert_eq!(
+                    sample.write_from_slice(frame).send().expect("send"),
+                    1,
+                    "raw frame {index} must reach the gather subscriber"
+                );
             }
         });
-        let result = reader.gather_rmw_graph(None, RmwGraphGatherWindow::fixed(SETTLE_WINDOW));
+        let got = reader.gather_rmw_graph(None, RmwGraphGatherWindow::fixed(SETTLE_WINDOW));
         sender.join().expect("sender thread");
-        result
+        got
     });
 
     assert_eq!(
@@ -1492,16 +1498,19 @@ fn change_watcher_wakes_on_remote_transitions_and_ignores_steady_state_and_self(
     }
     rx.recv_timeout(Duration::from_secs(2))
         .expect("burst must wake watcher at least once");
-    std::thread::sleep(Duration::from_millis(50));
-    while rx.try_recv().is_ok() {}
+    // A busy machine can run the watcher thread late, so wait until no wake comes
+    // for a quiet window. A storm does not go quiet, or passes the count below.
+    let settle_by = Instant::now() + SETTLE_WINDOW;
+    while rx.recv_timeout(Duration::from_millis(150)).is_ok() {
+        assert!(
+            Instant::now() < settle_by,
+            "the watcher still wakes {SETTLE_WINDOW:?} after the burst"
+        );
+    }
     let wakes_after_burst = watcher.wakes() - wakes_before_burst;
     assert!(
         (1..=40).contains(&wakes_after_burst),
         "burst wakes must be bounded (got {wakes_after_burst})"
-    );
-    assert!(
-        rx.recv_timeout(Duration::from_millis(150)).is_err(),
-        "no lingering wakes after burst settles"
     );
 
     // Dropping a writer with live pairs wakes the watcher.

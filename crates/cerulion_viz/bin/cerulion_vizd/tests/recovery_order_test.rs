@@ -3,6 +3,9 @@
 
 #![cfg(unix)]
 
+#[path = "support/idle_spy.rs"]
+mod idle_spy;
+
 use std::collections::BTreeMap;
 use std::io::{BufRead, BufReader, Write};
 use std::os::unix::net::{UnixListener, UnixStream};
@@ -55,9 +58,7 @@ struct Client {
 impl Client {
     fn new(path: &std::path::Path) -> Self {
         let writer = UnixStream::connect(path).unwrap();
-        writer
-            .set_read_timeout(Some(Duration::from_secs(5)))
-            .unwrap();
+        writer.set_read_timeout(Some(LIVENESS)).unwrap();
         let mut reader = BufReader::new(writer.try_clone().unwrap());
         let mut hello = String::new();
         reader.read_line(&mut hello).unwrap();
@@ -152,38 +153,50 @@ impl Spy {
                     manager.clone(),
                 );
                 workers.push(std::thread::spawn(move || {
-                    stream.set_nonblocking(false).unwrap();
-                    stream.set_read_timeout(Some(Duration::from_millis(50))).unwrap();
-                    writeln!(stream, "{}", cerulion_netd::Hello::new().to_json_line()).unwrap();
-                    let mut reader = BufReader::new(stream.try_clone().unwrap());
+                    let Some(mut reader) =
+                        idle_spy::accept_and_greet(&mut stream, Duration::from_millis(50))
+                    else {
+                        return;
+                    };
                     let mut source: Option<String> = None;
+                    let mut line = String::new();
                     while r.load(Ordering::Acquire) {
                         if l.load(Ordering::Acquire) && source.as_deref().is_some_and(|s| s == "B" || s == "C") {
                             let robot = source.as_ref().unwrap();
                             let topic = format!("/{}", robot.to_lowercase());
-                            h.lock().unwrap().remove(&id);
-                            t.lock().unwrap().entry(robot.clone()).or_default().push((id, "lost".into()));
+                            // Queue mirror_lost, close the socket, and log "lost" BEFORE
+                            // removing from `held` so waiting on `holder(robot).is_none()`
+                            // guarantees the client's next poll observes the loss.
                             let _ = writeln!(stream, "{}", json!({"event":"mirror_lost","robot":robot,"topic":topic}));
-                            break;
+                            drop(reader);
+                            drop(stream);
+                            t.lock().unwrap().entry(robot.clone()).or_default().push((id, "lost".into()));
+                            h.lock().unwrap().remove(&id);
+                            return;
                         }
-                        let mut line = String::new();
                         match reader.read_line(&mut line) {
-                            Ok(0) => break,
+                            Ok(0) => {
+                                assert!(line.is_empty(), "spy client closed a partial request: {line:?}");
+                                break;
+                            }
                             Ok(_) => {}
                             Err(error) if matches!(error.kind(), std::io::ErrorKind::WouldBlock | std::io::ErrorKind::TimedOut) => continue,
+                            Err(error) if idle_spy::is_peer_closed(&error) && line.is_empty() => break,
                             Err(error) => panic!("spy request: {error}"),
                         }
                         let request: Value = serde_json::from_str(&line).unwrap();
+                        line.clear();
                         let request_id = request["id"].as_u64().unwrap();
                         let reply = match request["method"].as_str().unwrap() {
                             "observe" => {
                                 // The same registry lock serializes observe and status.
-                                let _registry = gate.lock().unwrap();
+                                let registry = gate.lock().unwrap();
                                 let robot = request["robot"].as_str().unwrap().to_string();
                                 if robot == "B" && l.load(Ordering::Acquire) {
                                     b.store(true, Ordering::Release);
                                     t.lock().unwrap().entry(robot.clone()).or_default().push((id, "offline".into()));
                                     std::thread::sleep(Duration::from_secs(12));
+                                    drop(registry);
                                     b.store(false, Ordering::Release);
                                     json!({"id":request_id,"error":"B is offline","robot":robot,"topic":"/b"})
                                 } else {
@@ -256,12 +269,19 @@ impl Spy {
             ReinjectOutcome::Injected { .. }
         ));
     }
+    fn finish(mut self) {
+        self.running.store(false, Ordering::Release);
+        self.thread.take().unwrap().join().unwrap();
+    }
 }
 impl Drop for Spy {
     fn drop(&mut self) {
         self.running.store(false, Ordering::Release);
         if let Some(thread) = self.thread.take() {
-            thread.join().unwrap();
+            let result = thread.join();
+            if !std::thread::panicking() {
+                result.unwrap();
+            }
         }
     }
 }
@@ -287,6 +307,16 @@ fn frame(hash: u64, seq: u32, payload: [u8; 8]) -> [u8; 48] {
     frame
 }
 
+/// A limit that only stops a stuck test: every wait it bounds returns as soon as
+/// its condition holds, so a runner that stalls cannot fail it.
+const LIVENESS: Duration = Duration::from_secs(30);
+
+/// How long C may take to recover while B's offline observe is NOT in the way.
+/// B's observe holds the spy's registry lock for 12 s, so a recovery that went
+/// behind B's retry would take at least that long: this limit sits between the
+/// two paths (a few seconds of stall on one side, 12 s on the other).
+const RECOVERY_BEFORE_RETRY: Duration = Duration::from_secs(8);
+
 fn delivered(client: &mut Client, topic: &str, seq: u32, data: f64) {
     assert!(
         wait(
@@ -298,7 +328,7 @@ fn delivered(client: &mut Client, topic: &str, seq: u32, data: f64) {
                 assert_eq!(reply["rows"][0]["fields"], json!({"data":data}));
                 true
             },
-            Duration::from_secs(2)
+            LIVENESS
         ),
         "vizd did not deliver {topic} sequence {seq}"
     );
@@ -331,7 +361,12 @@ fn reachable_lost_source_recovers_before_offline_retry_and_vizd_delivers_oracle_
             .unwrap();
         let socket = root.path().join("netd.sock");
         let spy = Spy::start(&socket, manager.clone(), hash);
-        let plane = Arc::new(NetdDemandPlane::with_socket(socket));
+        // Manual passes drive check_remote_readers once against an idle spy;
+        // do not let a >200 ms CI scheduling stall turn a status probe into a
+        // silent busy-skip.
+        let plane = Arc::new(
+            NetdDemandPlane::with_socket(socket).with_status_probe_timeout_for_test(LIVENESS),
+        );
         let (recording, _storage) = rerun::RecordingStreamBuilder::new("recovery_order")
             .memory()
             .unwrap();
@@ -363,14 +398,11 @@ fn reachable_lost_source_recovers_before_offline_retry_and_vizd_delivers_oracle_
         spy.lose.store(true, Ordering::Release);
         assert!(wait(
             || spy.holder("B").is_none() && spy.holder("C").is_none(),
-            Duration::from_secs(2)
+            LIVENESS
         ));
         let first_plane = plane.clone();
         let first = std::thread::spawn(move || first_plane.check_remote_readers());
-        assert!(wait(
-            || spy.busy.load(Ordering::Acquire),
-            Duration::from_secs(2)
-        ));
+        assert!(wait(|| spy.busy.load(Ordering::Acquire), LIVENESS));
         assert_eq!(
             client.request(json!({"method":"sample","topic":"/a"}))["ok"],
             true
@@ -382,16 +414,20 @@ fn reachable_lost_source_recovers_before_offline_retry_and_vizd_delivers_oracle_
         let local_plane = plane.clone();
         let lookup =
             std::thread::spawn(move || sent.send(local_plane.local_channel("A", "/a")).unwrap());
+        // The lookup must return while B's observe is STILL held, and this stays a
+        // short clock on purpose. The plane gives up on that observe after its own
+        // couple of seconds, long before the spy's 12 s hold ends, so a lookup that
+        // waited behind it would still come back with the spy busy: a state check or
+        // a long limit cannot tell it from a prompt one (measured: a lock held over
+        // the observe passed that check). A stall inside these 250 ms is the one
+        // exposure left in this test.
         let unlocked = received.recv_timeout(Duration::from_millis(250)).is_ok();
         assert!(first.join().unwrap().is_err());
         lookup.join().unwrap();
-        assert!(wait(
-            || !spy.busy.load(Ordering::Acquire),
-            Duration::from_secs(15)
-        ));
+        assert!(wait(|| !spy.busy.load(Ordering::Acquire), LIVENESS));
         let second_plane = plane.clone();
         let second = std::thread::spawn(move || second_plane.check_remote_readers());
-        let recovered = wait(|| spy.holder("C").is_some(), Duration::from_secs(2));
+        let recovered = wait(|| spy.holder("C").is_some(), RECOVERY_BEFORE_RETRY);
         if recovered {
             assert_ne!(
                 spy.holder("C"),
@@ -405,10 +441,7 @@ fn reachable_lost_source_recovers_before_offline_retry_and_vizd_delivers_oracle_
             spy.send("C", &frame(hash, 0, [0, 0, 0, 0, 0, 0, 0x04, 0xc0]));
             delivered(&mut client, "/c", 0, -2.5);
         }
-        assert!(wait(
-            || spy.busy.load(Ordering::Acquire),
-            Duration::from_secs(2)
-        ));
+        assert!(wait(|| spy.busy.load(Ordering::Acquire), LIVENESS));
         assert_eq!(
             client.request(json!({"method":"sample","topic":"/a"}))["ok"],
             true
@@ -417,15 +450,12 @@ fn reachable_lost_source_recovers_before_offline_retry_and_vizd_delivers_oracle_
         delivered(&mut client, "/a", 1, 3.5);
         assert_eq!(spy.holder("A"), Some(a));
         assert!(second.join().unwrap().is_err());
-        assert!(wait(
-            || !spy.busy.load(Ordering::Acquire),
-            Duration::from_secs(15)
-        ));
+        assert!(wait(|| !spy.busy.load(Ordering::Acquire), LIVENESS));
         daemon.shutdown();
         drop(client);
         drop(plane);
         let trace = spy.trace.lock().unwrap().clone();
-        drop(spy);
+        spy.finish();
         assert!(
             recovered,
             "C stayed dark in the first non-busy pass while B timed out again"
@@ -473,4 +503,18 @@ fn reachable_lost_source_recovers_before_offline_retry_and_vizd_delivers_oracle_
         traces.push(normalized);
     }
     assert_eq!(traces[0], traces[1]);
+}
+
+#[test]
+fn spy_accept_and_greet_exits_cleanly_when_peer_closes_before_setup() {
+    let root = Directory::new(99);
+    let socket = root.path().join("early-close.sock");
+    let listener = UnixListener::bind(&socket).unwrap();
+    let client = UnixStream::connect(&socket).unwrap();
+    drop(client);
+    let (mut server, _) = listener.accept().unwrap();
+    assert!(
+        idle_spy::accept_and_greet(&mut server, Duration::from_millis(50)).is_none(),
+        "accept_and_greet must treat a peer closed before setup as a clean disconnect"
+    );
 }

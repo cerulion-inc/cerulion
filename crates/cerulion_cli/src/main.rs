@@ -731,13 +731,23 @@ fn run_bag(action: BagAction) -> CliResult<()> {
                 running,
                 &mut out,
             );
+            let all_rejected = summary
+                .as_ref()
+                .ok()
+                .and_then(bag_cmd::PlaySummary::all_rejected_error);
             telemetry::emit(
                 telemetry_events::BAG_REPLAY_COMPLETED,
-                telemetry_events::bag_replay_completed(started.elapsed(), summary.is_ok()),
+                telemetry_events::bag_replay_completed(
+                    started.elapsed(),
+                    summary.is_ok() && all_rejected.is_none(),
+                ),
             );
             let summary = summary?;
             print!("{}", bag_cmd::render_play_summary(&summary));
             out.flush()?;
+            if let Some(err) = all_rejected {
+                return Err(cerulion_cli_engine::error::CliError::Validation(err));
+            }
             Ok(())
         }
         BagAction::Record {

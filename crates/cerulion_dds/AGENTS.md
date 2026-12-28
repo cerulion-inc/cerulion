@@ -20,10 +20,9 @@ engines only - the live DDS path is pinned by an ignored hardware test.
   live peer (unit tests cannot see a SEDP USER_DATA / snapshot change; the failure
   is a silent zero-hash harvest): run the ignored `live_discovery_box_test` and a
   `ros2 attach --dry-run` against a Jazzy talker, diff the report with the prior pin.
-- Distro features select the GID width: default `jazzy` = 16-byte (Iron and newer -
-  the wire rung's functional domain); `humble` = explicit 24-byte pre-Iron opt-in.
-  A default build CANNOT decode pre-Iron `ros_discovery_info`, so an empty node
-  table on such a network is expected, not a bug.
+- Dual-width `ros_discovery_info` decoding (`pei_cdr.rs`): `LiveDiscovery` reads
+  directly over `rustdds` (no `ros2_client::Context`, never publishes) and decodes
+  16-byte (Iron/Jazzy+) and 24-byte (Humble) GIDs in one binary.
 - ONE discovery window: `SchemaAcquirer::acquire` consumes the engine's single
   `DiscoveryResult`. Never open a second window to re-enumerate.
 - Drive DDS through the node spinner + async status stream on one

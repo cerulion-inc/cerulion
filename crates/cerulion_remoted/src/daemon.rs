@@ -444,6 +444,10 @@ pub async fn run(
 /// sweep + an isolated SHM root and observe a mid-session revoke EVICT through the SAME
 /// `.with_demand_authorizer(classify)` wiring `run` uses. `#[doc(hidden)]`, not a public
 /// API. A host embeds [`crate::RemotePlane`] instead.
+///
+/// This test seam does not attach the daemon shutdown gate (`DaemonShutdownGate`)
+/// used in production by `BoundPlane::serve`; daemon shutdown gating behavior is
+/// tested through [`crate::RemotePlane::daemon`] (`daemon_plane`).
 #[doc(hidden)]
 #[allow(clippy::too_many_arguments)]
 pub async fn serve_endpoint(
@@ -468,7 +472,7 @@ pub async fn serve_endpoint(
         None => WirePlane::lazy(robot)
             .with_local_schema_provider(cerulion_netd::hygiene::default_socket_path()),
     };
-    serve_core(
+    let (served, teardown) = serve_core(
         &PlaneFiles::of(config),
         OpsHost::daemon_with_latch(config.estop_latch_file.clone(), access_clock.clone()),
         DAEMON_SERVER_NAME,
@@ -480,9 +484,87 @@ pub async fn serve_endpoint(
         sweep_interval,
         base,
         Some(config.rcp.clone()),
+        #[cfg(any(test, feature = "test-seam"))]
+        None,
+        #[cfg(any(test, feature = "test-seam"))]
+        None,
         shutdown,
     )
-    .await
+    .await;
+    if let Some(teardown) = teardown {
+        // Close the borrowed endpoint before draining `rcpd_estop` so no new
+        // `engage-estop` can be accepted on open connections after the drain
+        // begins (matching `BoundPlane::serve`). Cloning the `iroh::Endpoint`
+        // handle shares the same underlying endpoint and close state so
+        // `close_within` can keep driving the same close future past the
+        // allowance instead of dropping it mid-close.
+        let endpoint = endpoint.clone();
+        let allowance = crate::shutdown::ENDPOINT_CLOSE_ALLOWANCE;
+        let finished = crate::host::close_within(
+            async move { endpoint.close().await },
+            allowance,
+            || {
+                tracing::warn!(
+                    "cerulion_remoted: endpoint close ended before it finished; its runtime stopped first"
+                );
+            },
+        )
+        .await;
+        if !finished {
+            tracing::warn!(
+                allowance_ms = allowance.as_millis() as u64,
+                "cerulion_remoted: endpoint close did not finish within its allowance; \
+                 returning while it continues on its own task until the runtime stops"
+            );
+        }
+        teardown.finish().await;
+    }
+    served
+}
+
+/// Deferred teardown returned by [`serve_core`] so [`crate::host::BoundPlane::serve`]
+/// can close the QUIC endpoint (stopping any new `engage-estop` from arriving on
+/// open connections) before draining `rcpd_estop`, stopping the epoch poller,
+/// and dropping the ops plane and its receipt sink.
+pub(crate) struct CoreTeardown {
+    rcpd_estop: Option<Arc<crate::rcp::RcpdEstop>>,
+    engage_in_flight: Option<Arc<crate::ops::EngageInFlight>>,
+    poller: AbortOnDrop,
+    ops: Arc<OpsServing>,
+}
+
+impl CoreTeardown {
+    /// Notify `tx` once `RcpdEstop::shut_down` enters its drain loop.
+    #[cfg(any(test, feature = "test-seam"))]
+    pub(crate) fn set_on_rcpd_drain_start_for_test(&self, tx: tokio::sync::oneshot::Sender<()>) {
+        if let Some(rcpd_estop) = &self.rcpd_estop {
+            rcpd_estop.set_on_drain_start_for_test(tx);
+        }
+    }
+
+    /// Drain any in-flight `clear-estop` sync, in-flight `engage-estop`, and
+    /// owed `estop` delivery to rcpd within [`crate::rcp::CONNECT_TIMEOUT`],
+    /// stop the epoch poller, and drop the ops plane.
+    pub(crate) async fn finish(self) {
+        self.finish_with_embedded_drain_bound(crate::rcp::OPS_ESTOP_SHUTDOWN_DRAIN)
+            .await;
+    }
+
+    /// Same as [`Self::finish`], but bounds the `EmbeddedTeleop` (non-rcpd)
+    /// `engage-estop` drain to `embedded_drain_bound` so embedded hosts stay
+    /// inside their stop budget after `endpoint.close()` without shortening
+    /// the daemon's 5 s `rcpd` shutdown budget.
+    pub(crate) async fn finish_with_embedded_drain_bound(self, embedded_drain_bound: Duration) {
+        if let Some(rcpd_estop) = self.rcpd_estop {
+            rcpd_estop.shut_down().await;
+        } else if let Some(engage_in_flight) = self.engage_in_flight {
+            engage_in_flight.drain(embedded_drain_bound).await;
+        }
+        self.poller.stop().await;
+        tracing::info!("cerulion_remoted: the rcpd e-stop sender and the epoch poller are stopped");
+        // The ops plane and its receipt sink stay alive until the teardown ends.
+        drop(self.ops);
+    }
 }
 
 /// The serving core every entry shares (its endpoint already built + device-bound):
@@ -490,9 +572,8 @@ pub async fn serve_endpoint(
 /// claim/pair takes effect at the next accept with no restart), the ops plane with the
 /// `ops_host` verb set announcing `server_name`, the authorizer-wired wire plane over
 /// `base`, and, when `rcp` names the robot's rcpd, the rcp plane, then serve until
-/// `shutdown`. When [`serve_planes`] returns, after its shutdown stage, it ends
-/// the rcpd e-stop delivery in flight and stops the epoch poller, then returns
-/// what `serve_planes` returned.
+/// `shutdown`. Returns what [`serve_planes`] returned together with [`CoreTeardown`]
+/// so the caller can close the endpoint before draining the rcpd e-stop sender.
 #[allow(clippy::too_many_arguments)]
 pub(crate) async fn serve_core(
     files: &PlaneFiles,
@@ -506,8 +587,14 @@ pub(crate) async fn serve_core(
     sweep_interval: Option<Duration>,
     base: WirePlane,
     rcp: Option<RcpLink>,
+    #[cfg(any(test, feature = "test-seam"))] hold_engage_authz_for_test: Option<
+        crate::authorizer::EngageAuthzHoldForTest,
+    >,
+    #[cfg(any(test, feature = "test-seam"))] before_decode_for_test: Option<
+        Arc<dyn Fn() + Send + Sync>,
+    >,
     shutdown: impl std::future::Future<Output = ()>,
-) -> Result<(), RemotedError> {
+) -> (Result<(), RemotedError>, Option<CoreTeardown>) {
     let shared =
         SharedTrust::new_with_clock(trust_store, device_index, mac_key, access_clock.clone());
     let classify = Arc::new(PairingAuthorizer::from_shared(shared.clone()));
@@ -531,6 +618,11 @@ pub(crate) async fn serve_core(
     // in flight ends when the planes stop.
     let ops_host = ops_host.with_rcpd_estop(rcp.as_ref(), &shared);
     let rcpd_estop = ops_host.rcpd_estop();
+    let engage_in_flight = if rcpd_estop.is_none() && estop_lease.is_some() {
+        Some(Arc::new(crate::ops::EngageInFlight::new()))
+    } else {
+        None
+    };
     // If startup loaded a persisted e-stop latch (valid or corrupt), sync that
     // engaged state to rcpd immediately so rcpd's own latch closes even after a
     // crash between persisting estop.latch and delivering the previous estop.
@@ -539,46 +631,70 @@ pub(crate) async fn serve_core(
             rcpd.send_startup(&actor, lease.engage_seq());
         }
     }
-    let serving_holds = if server_name == DAEMON_SERVER_NAME {
-        let root = files
-            .beacon_facts_file
-            .parent()
-            .and_then(std::path::Path::parent)
-            .ok_or_else(|| RemotedError::Config("remote state has no parent directory".into()))?;
-        let path = crate::serving_hold::fence_path(root);
-        let holds = crate::serving_hold::ServingHolds::open(&path)
-            .map_err(|error| RemotedError::Ops(format!("opening remote serving hold: {error}")))?;
-        {
-            let lease = estop_lease.clone().ok_or_else(|| {
-                RemotedError::Config("owned daemon is missing its e-stop idle hold source".into())
-            })?;
-            holds
-                .register_source(Arc::new(move || lease.holds()))
-                .map_err(|error| RemotedError::Ops(format!("registering e-stop hold: {error}")))?;
-        }
-        if let Some(rcpd) = rcpd_estop.clone() {
-            holds
-                .register_source(Arc::new(move || rcpd.is_owing()))
-                .map_err(|error| {
-                    RemotedError::Ops(format!("registering owed delivery hold: {error}"))
+    let setup: Result<_, RemotedError> = (|| {
+        let serving_holds = if server_name == DAEMON_SERVER_NAME {
+            let root = files
+                .beacon_facts_file
+                .parent()
+                .and_then(std::path::Path::parent)
+                .ok_or_else(|| {
+                    RemotedError::Config("remote state has no parent directory".into())
                 })?;
+            let path = crate::serving_hold::fence_path(root);
+            let holds = crate::serving_hold::ServingHolds::open(&path).map_err(|error| {
+                RemotedError::Ops(format!("opening remote serving hold: {error}"))
+            })?;
+            {
+                let lease = estop_lease.clone().ok_or_else(|| {
+                    RemotedError::Config(
+                        "owned daemon is missing its e-stop idle hold source".into(),
+                    )
+                })?;
+                holds
+                    .register_source(Arc::new(move || lease.holds()))
+                    .map_err(|error| {
+                        RemotedError::Ops(format!("registering e-stop hold: {error}"))
+                    })?;
+            }
+            if let Some(rcpd) = rcpd_estop.clone() {
+                holds
+                    .register_source(Arc::new(move || rcpd.is_owing()))
+                    .map_err(|error| {
+                        RemotedError::Ops(format!("registering owed delivery hold: {error}"))
+                    })?;
+            }
+            Some(holds)
+        } else {
+            None
+        };
+        let ops = Arc::new(
+            OpsServing::for_host_with_tracking(
+                ops_host,
+                shared,
+                sessions,
+                access_clock.clone(),
+                &files.receipt_file,
+                files.log_root.clone(),
+                server_name,
+                engage_in_flight.clone(),
+                #[cfg(any(test, feature = "test-seam"))]
+                hold_engage_authz_for_test,
+                #[cfg(any(test, feature = "test-seam"))]
+                before_decode_for_test,
+            )?
+            .with_serving_holds(serving_holds),
+        );
+        Ok(ops)
+    })();
+    let ops = match setup {
+        Ok(ops) => ops,
+        Err(err) => {
+            if let Some(rcpd_estop) = rcpd_estop {
+                rcpd_estop.shut_down().await;
+            }
+            return (Err(err), None);
         }
-        Some(holds)
-    } else {
-        None
     };
-    let ops = Arc::new(
-        OpsServing::for_host(
-            ops_host,
-            shared,
-            sessions,
-            access_clock.clone(),
-            &files.receipt_file,
-            files.log_root.clone(),
-            server_name,
-        )?
-        .with_serving_holds(serving_holds),
-    );
 
     // Install the SAME `PairingAuthorizer` as the wire plane's per-demand
     // authorization gate (this line is the wiring a daemon-level test pins). The serving
@@ -646,15 +762,17 @@ pub(crate) async fn serve_core(
     )
     .await;
     // `serve_planes` ran the ops plane's shutdown stage before it returned,
-    // failed or not; the teardown below runs either way.
-    if let Some(rcpd_estop) = rcpd_estop {
-        rcpd_estop.shut_down().await;
-    }
-    poller.stop().await;
-    tracing::info!("cerulion_remoted: the rcpd e-stop sender and the epoch poller are stopped");
-    // The ops plane and its receipt sink stay alive until the teardown ends.
-    drop(ops);
-    served
+    // failed or not; the caller closes the endpoint and runs `teardown.finish()`
+    // either way.
+    (
+        served,
+        Some(CoreTeardown {
+            rcpd_estop,
+            engage_in_flight,
+            poller,
+            ops,
+        }),
+    )
 }
 
 /// A spawned task aborted when this guard drops.
@@ -860,6 +978,16 @@ pub async fn serve_planes(
                         let wire = wire.clone();
                         let rcp = rcp.clone();
                         let unpaired_cap = unpaired_cap.clone();
+                        // Acquire the ops session admission guard BEFORE
+                        // spawning the per-connection task so no accepted ops
+                        // connection can sit unscheduled while a shutdown
+                        // drain concludes idle. Dropped automatically on every
+                        // refusal or non-ops path.
+                        let ops_admission_guard = if a.alpn == cerulion_link::alpn::OPS {
+                            ops.as_ref().and_then(|o| o.begin_session_admission())
+                        } else {
+                            None
+                        };
                         tokio::spawn(async move {
                             let _hold = hold;
                             handle_accepted_planes_inner(
@@ -869,6 +997,7 @@ pub async fn serve_planes(
                                 wire,
                                 rcp,
                                 Some(unpaired_cap),
+                                ops_admission_guard,
                             )
                             .await;
                         });
@@ -1036,7 +1165,7 @@ pub async fn handle_accepted_planes(
     wire: Option<Arc<WirePlane>>,
     rcp: Option<Arc<RcpPlane>>,
 ) {
-    handle_accepted_planes_inner(accepted, classify, ops, wire, rcp, None).await
+    handle_accepted_planes_inner(accepted, classify, ops, wire, rcp, None, None).await
 }
 
 async fn handle_accepted_planes_inner(
@@ -1046,6 +1175,7 @@ async fn handle_accepted_planes_inner(
     wire: Option<Arc<WirePlane>>,
     rcp: Option<Arc<RcpPlane>>,
     unpaired_cap: Option<Arc<UnpairedSessionCap>>,
+    ops_admission_guard: Option<cerud::server::RequestAdmissionGuard>,
 ) {
     let (decision, unpaired) = classify
         .classify_accept_with_enrollment_hint(&accepted.alpn, accepted.remote_id.as_bytes());
@@ -1115,11 +1245,13 @@ async fn handle_accepted_planes_inner(
     // the shorter opening-frame deadline.
     match (&decision, ops) {
         (AcceptDecision::OpsAdmit, Some(ops)) => {
-            ops.serve_session(accepted).await;
+            ops.serve_session_with_admission(accepted, ops_admission_guard)
+                .await;
             return;
         }
         (AcceptDecision::OpsBootstrapOnly, Some(ops)) => {
-            ops.serve_bootstrap_session(accepted).await;
+            ops.serve_bootstrap_session_with_admission(accepted, ops_admission_guard)
+                .await;
             return;
         }
         _ => {}

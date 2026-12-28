@@ -588,6 +588,8 @@ fn child_mt_rmw_process() {
             "tf2_extra_listener" => run_tf2_extra_listener(),
             "mt_shared_ws" => run_mt_shared_ws(),
             "produce_mt_shared_ws" => produce_mt_shared_ws(),
+            "mt_multi_sub_clock" => run_mt_multi_sub_clock(),
+            "produce_mt_multi_sub_clock" => produce_mt_multi_sub_clock(),
             "mt_leftover_take" => run_mt_leftover_take(),
             "produce_mt_leftover" => produce_mt_leftover(),
             "mt_sibling_timer" => run_mt_sibling_timer(),
@@ -844,6 +846,7 @@ unsafe fn produce_mt_shared_ws() {
     publish_i64(pub_a, 10);
     wait_marker("cb_a_entered");
     publish_i64(pub_b, 100);
+    wait_marker("overlap_reached");
     for round in 2..=4i64 {
         publish_i64(pub_a, round * 10);
         publish_i64(pub_b, round * 100);
@@ -952,8 +955,24 @@ unsafe fn run_mt_shared_ws() {
                     continue;
                 };
                 // Outside wait_mutex: acquire this subscription's MutuallyExclusive
-                // callback group, take, and execute callback.
-                let _group_guard = cb_group_locks[idx].lock().unwrap();
+                // callback group, take, and execute callback. During recording,
+                // use try_lock so a sibling worker that observed a duplicate
+                // readiness for /in_a while cbA(10) is waiting for overlap
+                // yields back into rmw_wait instead of deadlocking for 5 s.
+                let _group_guard = if recording {
+                    match cb_group_locks[idx].try_lock() {
+                        Ok(guard) => guard,
+                        Err(std::sync::TryLockError::WouldBlock) => {
+                            std::thread::yield_now();
+                            continue;
+                        }
+                        Err(std::sync::TryLockError::Poisoned(e)) => {
+                            panic!("cb_group_lock poisoned: {e}");
+                        }
+                    }
+                } else {
+                    cb_group_locks[idx].lock().unwrap()
+                };
                 if let Some(val) = take_i64(sub_slice[idx]) {
                     trace.push("take", if idx == 0 { "/in_a" } else { "/in_b" }, val);
                     if recording && idx == 0 && val == 10 {
@@ -973,6 +992,12 @@ unsafe fn run_mt_shared_ws() {
                         while !st.1 && Instant::now() < d {
                             st = cv.wait_timeout(st, Duration::from_millis(20)).unwrap().0;
                         }
+                        assert!(
+                            st.1,
+                            "recording overlap was never reached: sibling worker did not enter rmw_wait while cbA(10) held /in_a"
+                        );
+                        trace.push("overlap", "shared_ws", 1);
+                        touch_marker("overlap_reached");
                     }
                     let out_val = if idx == 1 && mutate && val == 200 {
                         val + 999
@@ -1009,6 +1034,13 @@ unsafe fn run_mt_shared_ws() {
         touch_marker("done");
     } else if !edit_mode {
         drain_until_verdict(ws, &[sub_a, sub_b]);
+        if let Some(vp) = verdict_path.as_ref() {
+            assert!(
+                verdict_ready(vp),
+                "timed out waiting for replay verdict at {}",
+                vp.display()
+            );
+        }
     }
 
     assert_eq!(rmw_destroy_publisher(node, pub_a), RMW_RET_OK);
@@ -1016,6 +1048,289 @@ unsafe fn run_mt_shared_ws() {
     assert_eq!(rmw_destroy_subscription(node, sub_a), RMW_RET_OK);
     assert_eq!(rmw_destroy_subscription(node, sub_b), RMW_RET_OK);
     assert_eq!(rmw_destroy_wait_set(ws), RMW_RET_OK);
+    assert_eq!(rmw_destroy_node(node), RMW_RET_OK);
+    assert_eq!(rmw_shutdown(&mut ctx), RMW_RET_OK);
+    assert_eq!(rmw_context_fini(&mut ctx), RMW_RET_OK);
+    assert_eq!(rmw_init_options_fini(&mut opts), RMW_RET_OK);
+}
+
+unsafe fn produce_mt_multi_sub_clock() {
+    let ts = int64_ts();
+    let (mut opts, mut ctx) = init_context();
+    let node = make_node(&mut ctx, "multi_sub_stim", "/");
+    let pub_a = make_pub(node, "/in_a", ts);
+    let pub_b = make_pub(node, "/in_b", ts);
+    let pub_c = make_pub(node, "/in_c", ts);
+    let pub_clock = make_pub(node, "/clock", ts);
+    wait_matched(pub_a, 1);
+    wait_matched(pub_b, 1);
+    wait_matched(pub_c, 1);
+    wait_matched(pub_clock, 1);
+    wait_marker("ready");
+    publish_i64(pub_b, 10);
+    wait_marker("w0_took_b");
+    publish_i64(pub_a, 20);
+    wait_marker("w1_waited_a");
+    publish_i64(pub_c, 100);
+    wait_marker("w0_took_c");
+    publish_i64(pub_clock, 100);
+    wait_marker("done");
+    assert_eq!(rmw_destroy_publisher(node, pub_a), RMW_RET_OK);
+    assert_eq!(rmw_destroy_publisher(node, pub_b), RMW_RET_OK);
+    assert_eq!(rmw_destroy_publisher(node, pub_c), RMW_RET_OK);
+    assert_eq!(rmw_destroy_publisher(node, pub_clock), RMW_RET_OK);
+    assert_eq!(rmw_destroy_node(node), RMW_RET_OK);
+    assert_eq!(rmw_shutdown(&mut ctx), RMW_RET_OK);
+    assert_eq!(rmw_context_fini(&mut ctx), RMW_RET_OK);
+    assert_eq!(rmw_init_options_fini(&mut opts), RMW_RET_OK);
+}
+
+unsafe fn run_mt_multi_sub_clock() {
+    let recording = std::env::var_os(RECORD_ENV).is_some();
+    let ts = int64_ts();
+    let (mut opts, mut ctx) = init_context();
+    let node = make_node(&mut ctx, "default_group_node", "/");
+    assert!(!node.is_null());
+    let sub_a = make_sub(node, "/in_a", ts);
+    let sub_b = make_sub(node, "/in_b", ts);
+    let sub_c = make_sub(node, "/in_c", ts);
+    let sub_clock = make_sub(node, "/clock", ts);
+    let pub_a = make_pub(node, "/out_a", ts);
+    let pub_b = make_pub(node, "/out_b", ts);
+    let pub_c = make_pub(node, "/out_c", ts);
+    let ws = rmw_create_wait_set(&mut ctx, 8);
+    let ws_clock = rmw_create_wait_set(&mut ctx, 4);
+    assert!(!ws.is_null() && !ws_clock.is_null());
+
+    // Single default MutuallyExclusive callback group for /in_a, /in_b, /in_c.
+    let cb_group_lock = Arc::new(Mutex::new(()));
+    let wait_mutex = Arc::new(Mutex::new(()));
+    let stage = Arc::new((Mutex::new((false, false, false)), Condvar::new()));
+    let stop = Arc::new(AtomicBool::new(false));
+    let trace = TraceLog::new();
+    let verdict_path: Arc<Option<PathBuf>> = Arc::new(
+        (!recording)
+            .then(|| std::env::var(REPLAY_ENV).ok())
+            .flatten()
+            .map(|p| append_suffix(Path::new(&p), ".verdict.json")),
+    );
+
+    // Dedicated /clock thread on its own wait set.
+    let clk_stage = Arc::clone(&stage);
+    let clk_stop = Arc::clone(&stop);
+    let clk_vp = Arc::clone(&verdict_path);
+    let clk_sub = SendPtr(sub_clock);
+    let clk_ws = SendPtr(ws_clock);
+    let clk_handle = std::thread::spawn(move || {
+        let deadline = Instant::now() + Duration::from_secs(10);
+        let mut got_clock = false;
+        while Instant::now() < deadline {
+            if got_clock && clk_stop.load(Ordering::Acquire) {
+                match clk_vp.as_ref() {
+                    Some(vp) if verdict_ready(vp) => break,
+                    None => break,
+                    Some(_) => {}
+                }
+            }
+            let (ret, ready) = wait_subs(clk_ws.get(), &[clk_sub.get()], 20);
+            if ret == RMW_RET_OK && !ready.is_empty() {
+                if let Some(val) = take_i64(clk_sub.get()) {
+                    assert_eq!(val, 100);
+                    got_clock = true;
+                    let (lock, cv) = &*clk_stage;
+                    let mut st = lock.lock().unwrap();
+                    st.2 = true;
+                    cv.notify_all();
+                }
+            }
+        }
+        assert!(got_clock, "clock thread timed out waiting for /clock(100)");
+    });
+
+    if recording {
+        touch_marker("ready");
+    }
+
+    let w1_ws = SendPtr(ws);
+    let w1_subs = [SendPtr(sub_a), SendPtr(sub_b), SendPtr(sub_c)];
+    let w1_cb_group = Arc::clone(&cb_group_lock);
+    let w1_wait_mutex = Arc::clone(&wait_mutex);
+    let w1_stage = Arc::clone(&stage);
+    let w1_stop = Arc::clone(&stop);
+    let w1_vp = Arc::clone(&verdict_path);
+    let w1 = std::thread::spawn(move || {
+        let sub_slice = [w1_subs[0].get(), w1_subs[1].get(), w1_subs[2].get()];
+        if recording {
+            let (lock, cv) = &*w1_stage;
+            let mut st = lock.lock().unwrap();
+            let d = Instant::now() + Duration::from_secs(5);
+            while !st.0 && Instant::now() < d {
+                st = cv.wait_timeout(st, Duration::from_millis(20)).unwrap().0;
+            }
+            assert!(st.0, "worker 1 timed out waiting for w0_took_b");
+            drop(st);
+
+            let wait_deadline = Instant::now() + Duration::from_secs(5);
+            let mut saw_a = false;
+            while Instant::now() < wait_deadline {
+                let _wm = w1_wait_mutex.lock().unwrap();
+                let (ret, ready) = wait_subs(w1_ws.get(), &sub_slice, 20);
+                if ret == RMW_RET_OK && ready.contains(&0) {
+                    saw_a = true;
+                    break;
+                }
+            }
+            assert!(
+                saw_a,
+                "worker 1 timed out waiting for /in_a(20) on shared wait set"
+            );
+            touch_marker("w1_waited_a");
+            let mut st = lock.lock().unwrap();
+            st.1 = true;
+            cv.notify_all();
+        } else {
+            let (lock, cv) = &*w1_stage;
+            let mut st = lock.lock().unwrap();
+            let d = Instant::now() + Duration::from_secs(5);
+            while !st.0 && !w1_stop.load(Ordering::Acquire) && Instant::now() < d {
+                st = cv.wait_timeout(st, Duration::from_millis(20)).unwrap().0;
+            }
+            drop(st);
+
+            let deadline = Instant::now() + Duration::from_secs(10);
+            while Instant::now() < deadline {
+                if w1_stop.load(Ordering::Acquire) {
+                    if let Some(vp) = w1_vp.as_ref() {
+                        if verdict_ready(vp) {
+                            break;
+                        }
+                    } else {
+                        break;
+                    }
+                }
+                let _g = w1_cb_group.lock().unwrap();
+                let _wm = w1_wait_mutex.lock().unwrap();
+                let _ = wait_subs(w1_ws.get(), &sub_slice, 20);
+            }
+        }
+    });
+
+    // Worker 0: waits once for [B, C], takes B(10), lets Worker 1 wait for [A],
+    // then under the single default callback group lock takes C(100), waits for
+    // /clock(100), and takes A(20) without returning to rmw_wait.
+    let sub_slice = [sub_a, sub_b, sub_c];
+    {
+        let wait_deadline = Instant::now() + Duration::from_secs(5);
+        let mut ready_ok = false;
+        while Instant::now() < wait_deadline {
+            let _wm = wait_mutex.lock().unwrap();
+            let (ret, ready) = wait_subs(ws, &sub_slice, 20);
+            if ret == RMW_RET_OK {
+                if recording {
+                    if ready.contains(&1) {
+                        ready_ok = true;
+                        break;
+                    }
+                } else if !ready.is_empty() {
+                    ready_ok = true;
+                    break;
+                }
+            }
+        }
+        assert!(ready_ok, "worker 0 timed out on initial shared wait");
+    }
+
+    {
+        let _group = cb_group_lock.lock().unwrap();
+        if !recording {
+            let (lock, cv) = &*stage;
+            let mut st = lock.lock().unwrap();
+            st.0 = true;
+            cv.notify_all();
+        }
+        let b1 = take_i64(sub_b).expect("expected /in_b(10)");
+        assert_eq!(b1, 10);
+        trace.push("take", "/in_b", b1);
+        publish_i64(pub_b, b1 + 1);
+        trace.push("pub", "/out_b", b1 + 1);
+
+        if recording {
+            touch_marker("w0_took_b");
+            let (lock, cv) = &*stage;
+            {
+                let mut st = lock.lock().unwrap();
+                st.0 = true;
+                cv.notify_all();
+            }
+            let mut st = lock.lock().unwrap();
+            let d = Instant::now() + Duration::from_secs(5);
+            while !st.1 && Instant::now() < d {
+                st = cv.wait_timeout(st, Duration::from_millis(20)).unwrap().0;
+            }
+            assert!(st.1, "worker 0 timed out waiting for worker 1 sibling wait");
+        }
+
+        let c1 = {
+            let d = Instant::now() + Duration::from_secs(5);
+            let mut got = None;
+            while Instant::now() < d {
+                if let Some(v) = take_i64(sub_c) {
+                    got = Some(v);
+                    break;
+                }
+                std::thread::yield_now();
+            }
+            got.expect("expected /in_c(100)")
+        };
+        assert_eq!(c1, 100);
+        trace.push("take", "/in_c", c1);
+        publish_i64(pub_c, c1 + 1);
+        trace.push("pub", "/out_c", c1 + 1);
+
+        if recording {
+            touch_marker("w0_took_c");
+            let (lock, cv) = &*stage;
+            let mut st = lock.lock().unwrap();
+            let d = Instant::now() + Duration::from_secs(5);
+            while !st.2 && Instant::now() < d {
+                st = cv.wait_timeout(st, Duration::from_millis(20)).unwrap().0;
+            }
+            assert!(st.2, "worker 0 timed out waiting for /clock(100)");
+        }
+
+        let a2 = take_i64(sub_a).expect("expected /in_a(20)");
+        assert_eq!(a2, 20);
+        trace.push("take", "/in_a", a2);
+        publish_i64(pub_a, a2 + 1);
+        trace.push("pub", "/out_a", a2 + 1);
+    }
+
+    stop.store(true, Ordering::Release);
+    if recording {
+        touch_marker("done");
+    } else {
+        drain_until_verdict(ws, &sub_slice);
+        if let Some(vp) = verdict_path.as_ref() {
+            assert!(
+                verdict_ready(vp),
+                "timed out waiting for replay verdict at {}",
+                vp.display()
+            );
+        }
+    }
+    w1.join().unwrap();
+    clk_handle.join().unwrap();
+    trace.flush_env();
+
+    assert_eq!(rmw_destroy_publisher(node, pub_a), RMW_RET_OK);
+    assert_eq!(rmw_destroy_publisher(node, pub_b), RMW_RET_OK);
+    assert_eq!(rmw_destroy_publisher(node, pub_c), RMW_RET_OK);
+    assert_eq!(rmw_destroy_subscription(node, sub_a), RMW_RET_OK);
+    assert_eq!(rmw_destroy_subscription(node, sub_b), RMW_RET_OK);
+    assert_eq!(rmw_destroy_subscription(node, sub_c), RMW_RET_OK);
+    assert_eq!(rmw_destroy_subscription(node, sub_clock), RMW_RET_OK);
+    assert_eq!(rmw_destroy_wait_set(ws), RMW_RET_OK);
+    assert_eq!(rmw_destroy_wait_set(ws_clock), RMW_RET_OK);
     assert_eq!(rmw_destroy_node(node), RMW_RET_OK);
     assert_eq!(rmw_shutdown(&mut ctx), RMW_RET_OK);
     assert_eq!(rmw_context_fini(&mut ctx), RMW_RET_OK);
@@ -2794,6 +3109,12 @@ fn shared_wait_set_multithreaded_executor_replays_identically_detects_divergence
         &[(TRACE_ENV, t_rec.display().to_string())],
     );
     assert_eq!(
+        read_trace_values(&t_rec, "overlap", "shared_ws"),
+        vec![1],
+        "recording overlap was never reached"
+    );
+    eprintln!("OVERLAP_REACHED");
+    assert_eq!(
         read_trace_values(&t_rec, "take", "/in_a"),
         vec![10, 20, 30, 40]
     );
@@ -2823,6 +3144,10 @@ fn shared_wait_set_multithreaded_executor_replays_identically_detects_divergence
         );
         let v = read_verdict(&log);
         assert_eq!(v["verdict"], "identical", "run {run_idx}: {v:#}");
+        assert!(
+            v["watchdog"].is_null(),
+            "run {run_idx} unexpected watchdog: {v:#}"
+        );
         assert_eq!(v["segments_divergent"], 0, "run {run_idx}: {v:#}");
         assert_eq!(v["takes_not_replayed"], 0, "run {run_idx}: {v:#}");
         assert_eq!(v["outputs_compared"], 8, "run {run_idx}: {v:#}");
@@ -2862,6 +3187,10 @@ fn shared_wait_set_multithreaded_executor_replays_identically_detects_divergence
     );
     let v_div = read_verdict(&log);
     assert_eq!(v_div["verdict"], "diverged", "{v_div:#}");
+    assert!(
+        v_div["watchdog"].is_null(),
+        "mutate unexpected watchdog: {v_div:#}"
+    );
     assert!(v_div["input_mismatch"].is_null(), "{v_div:#}");
     assert_eq!(v_div["culprit"]["node"], "/bt_navigator", "{v_div:#}");
     assert_eq!(v_div["culprit"]["topic"], "/out_b", "{v_div:#}");
@@ -2892,6 +3221,51 @@ fn shared_wait_set_multithreaded_executor_replays_identically_detects_divergence
         read_trace_values(&t_edit, "pub", "/out_b"),
         vec![102, 202, 302, 402]
     );
+}
+
+#[test]
+#[serial]
+fn shared_wait_set_same_thread_multi_sub_drain_with_clock_replays_without_stall() {
+    let f = Fixture::new("mt-multi-sub-clock");
+    let t_rec = f.path.join("mt-multi-sub-clock-rec.trace");
+    let log = f.record_with_producer(
+        "mt_multi_sub_clock",
+        "produce_mt_multi_sub_clock",
+        &[(TRACE_ENV, t_rec.display().to_string())],
+    );
+    assert_eq!(read_trace_values(&t_rec, "take", "/in_a"), vec![20]);
+    assert_eq!(read_trace_values(&t_rec, "take", "/in_b"), vec![10]);
+    assert_eq!(read_trace_values(&t_rec, "take", "/in_c"), vec![100]);
+    assert_eq!(read_trace_values(&t_rec, "pub", "/out_a"), vec![21]);
+    assert_eq!(read_trace_values(&t_rec, "pub", "/out_b"), vec![11]);
+    assert_eq!(read_trace_values(&t_rec, "pub", "/out_c"), vec![101]);
+
+    for run_idx in 1..=2 {
+        let t_rep = f
+            .path
+            .join(format!("mt-multi-sub-clock-rep-{run_idx}.trace"));
+        f.run_expect(
+            "mt_multi_sub_clock",
+            &[
+                (REPLAY_ENV, log.display().to_string()),
+                (TRACE_ENV, t_rep.display().to_string()),
+            ],
+            true,
+        );
+        let v = read_verdict(&log);
+        assert_eq!(v["verdict"], "identical", "run {run_idx}: {v:#}");
+        assert!(
+            v["watchdog"].is_null(),
+            "run {run_idx} unexpected watchdog: {v:#}"
+        );
+        assert_eq!(v["takes_not_replayed"], 0, "run {run_idx}: {v:#}");
+        assert_eq!(read_trace_values(&t_rep, "take", "/in_a"), vec![20]);
+        assert_eq!(read_trace_values(&t_rep, "take", "/in_b"), vec![10]);
+        assert_eq!(read_trace_values(&t_rep, "take", "/in_c"), vec![100]);
+        assert_eq!(read_trace_values(&t_rep, "pub", "/out_a"), vec![21]);
+        assert_eq!(read_trace_values(&t_rep, "pub", "/out_b"), vec![11]);
+        assert_eq!(read_trace_values(&t_rep, "pub", "/out_c"), vec![101]);
+    }
 }
 
 #[test]

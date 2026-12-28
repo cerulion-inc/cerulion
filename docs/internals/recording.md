@@ -72,9 +72,13 @@ contract; its drop guard is pure error containment.
 Each registered channel is immutable. With discovery on, the recorder can
 add a channel to an open file. Its first batch carries the descriptor, so
 `BagWriter::register_topic` runs before the first message even after queue
-backpressure. A silent late tap receives a placeholder at finalization. Each
-file gets its nonempty schema catalog at close, including on rotation. The
-library size cap counts the pending attachment. Earlier definitions take
+backpressure. A tap registers only after a frame with a valid header names its
+schema. A tap that never sees one receives a placeholder at finalization. Each
+file opens with its nonempty schema catalog, including on rotation. A late
+registration that changes the catalog appends a full copy before its first
+message, so a killed recorder still leaves the definition. A later copy that
+carries a type but not its earlier hash binding withdraws the binding; the
+reader merges copies in file order. Earlier definitions take
 precedence. At registration, recheck every channel against the merged
 catalog without changing its wire identity, including channels queued for
 the writer. If a definition disagrees with a wire hash, omit the
@@ -86,8 +90,7 @@ For ROS messages, replay also requires the viewer's schema set
 to reproduce the hash, including nested types. A package-less YAML name
 does not replace a packaged ROS dependency with the same spelling.
 Workspace YAML needs its original document and binding;
-opaque YAML can keep only an unambiguous original binding. With discovery
-off, the catalog is written at open.
+opaque YAML can keep only an unambiguous original binding.
 
 Independent-oracle rule: round-trip and crash tests re-read every bag with the
 upstream `mcap` crate, never only our own reader; the format claim is
@@ -171,11 +174,12 @@ upstream `mcap` crate, never only our own reader; the format claim is
   working lets the recorder settle on a tap set that is already stale and report
   it as complete, which is the outcome the settle contract exists to prevent.
 - **Defaults.** Live topic discovery is ON for `--topics-json` (the argv shape
-  `graph run --record` generates) and for `--run`; OFF for `--topic`, `--all`,
-  `--regex`, and `BagdConfig::new`. Rationale: a derived tap set (inferred from
+  `graph run --record` generates) and for `bag record --run` and `--all`; OFF
+  for `--topic`, `--regex`, and `BagdConfig::new`. Rationale: a derived tap set (inferred from
   the graph, or declared by a run) admits topics it does not name, so live
-  discovery may add them; an explicitly enumerated set is fixed, and stays
-  exactly what the operator listed.
+  discovery may add them, and `--all` asks for them; an explicitly enumerated
+  set is fixed, and stays exactly what the operator listed. `--regex` stays
+  fixed because discovery takes exclusions but no inclusion pattern.
 - **Levers.** `graph run --record` builds bagd's argv itself, so the bagd
   flags (`--no-live-discovery`, `--discovery-settle-ms`) are unreachable from
   that path; the env switches `CERULION_RECORD_DISCOVERY=off` and

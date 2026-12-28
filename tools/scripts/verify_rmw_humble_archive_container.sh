@@ -78,14 +78,20 @@ start_ros2() {
     setsid cerulion ros2 run "$@" > "$start_log" 2>&1 &
     started_pid=$!
     start_tries=0
+    # Allow a delayed setsid; stop polling as soon as the group is ready.
     while :; do
         start_pgid=$(ps -o pgid= -p "$started_pid" 2>/dev/null | tr -d ' ' || true)
         [ "$start_pgid" != "$started_pid" ] || break
         if [ -z "$start_pgid" ]; then
             return 0
         fi
-        [ "$start_tries" -lt 50 ] ||
+        if [ "$start_tries" -ge 600 ]; then
+            kill -TERM "$started_pid" 2>/dev/null || true
+            sleep 0.1
+            kill -KILL "$started_pid" 2>/dev/null || true
+            wait "$started_pid" 2>/dev/null || true
             die "launcher $started_pid never became its own process group leader"
+        fi
         sleep 0.1
         start_tries=$((start_tries + 1))
     done

@@ -10,11 +10,11 @@ Only ignored firehose benches measure high-rate loss.
 - Both `room == 0` drain arms wait, never evict. Topic SHM depth sets the loss boundary.
 - Drain always copies payloads into the MCAP chunk arena. Taps arm at any
   `subscriber_max_borrowed_samples >= 1`.
-- `bagd` closes chunks at the size cap or `CHUNK_TIME_FLOOR_MS`, whichever
-  comes first. `cerulion_bag` stays clock-free.
-- Per-tap staging is bounded (`RECORDING_TAP_STAGING_MAX_BYTES`); hitting it
-  STOPS that tap's drain for the pass (counted in
-  `TopicHealth::staging_full_passes`) - never blocks other taps, never evicts.
+- Chunks close at the size cap or `CHUNK_TIME_FLOOR_MS`. `cerulion_bag` stays clock-free.
+- Per-tap staging is bounded (`RECORDING_TAP_STAGING_MAX_BYTES`); hitting it STOPS
+  that tap's drain for the pass (`TopicHealth::staging_full_passes`) -
+  never blocks other taps, never evicts. Except: a schema-less deferred tap at cap
+  drops headerless frames (`frames_lost`) to reach a valid one.
 - `dropped_unwritten` has exactly ONE producer: the dead-writer hand-off.
   Keep the loss vocabulary disjoint (see the dossier).
 - Count gaps once.
@@ -41,15 +41,15 @@ Only ignored firehose benches measure high-rate loss.
   only on a change, so an idle machine runs ZERO walks. An inline walk starves the drain;
   a cadence burns a core. The recorder detects worker exit or heartbeat loss
   and counts each interruption once in the bag's enumeration failures.
-- Live discovery defaults ON only for `--topics-json` and `--run`; OFF for
-  `--topic`/`--all`/`--regex` and `BagdConfig::new`. `graph run --record` builds bagd's argv
+- Live discovery defaults ON for `--topics-json`, `--run`, `--all`; OFF for
+  `--topic`/`--regex` and `BagdConfig::new`. `graph run --record` builds bagd's argv
   itself: retune with `CERULION_RECORD_DISCOVERY=off` / `CERULION_RECORD_DISCOVERY_SETTLE_MS`.
 - Settle needs DISCOVERY_SETTLE_MIN with no new taps and no walk_pending
   (baseline, change, tail or hand-over). Arm-time finds do not start it.
 - BagdSummary::channel_set_closed_after measures max(settle, schema wait). Late channels
-  join with their first batch even on deferral. Only finalize gives silent late taps placeholders.
-- Discovery taps iox2_ co-tenants up to DISCOVERY_MAX_TAPS. Check mirrors and hold local leases.
-- Regrade all channels on registration. Check shipped bindings and viewer dependencies. Count catalog bytes for rotation.
+  join with their first valid header even on deferral. Only finalize gives placeholders.
+- Discovery taps iox2_ co-tenants up to DISCOVERY_MAX_TAPS. Check mirrors, hold local leases.
+  Regrade all channels on registration. Check shipped bindings and viewer dependencies.
 - MULTI-PROCESS trace rings ride `!no_rings`, not `record` (single-process ones ride
   `--record`); either way read `run.json`/`trace_rings`, never infer one from the run shape.
 - Mid-run attach uses `open_at_live`; from-start uses `open` on every state ring and refuses lapped rings.

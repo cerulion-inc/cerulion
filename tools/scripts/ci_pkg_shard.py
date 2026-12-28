@@ -132,6 +132,13 @@ CLI_DEV_DEP_SENTINEL = "scaffold_dir_test"
 CORE_DEV_DEP_SENTINEL = "doc_inventory_discipline_test"
 
 
+# A production shared library read by a test is a build prerequisite even
+# when it is not a Cargo dependency or a test_node_* fixture.
+LINUX_SHARD_CDYLIBS = {
+    ("cerulion_cli_engine", "ros2_cmd_test"): "cerulion_heaphook",
+}
+
+
 def die(msg):
     print(f"ci_pkg_shard: error: {msg}", file=sys.stderr)
     sys.exit(2)
@@ -802,10 +809,16 @@ def _pkg_own_bin_needed(bname, sel_txt, run_bins, build_bins):
     )
 
 
-def _plan_pkg_prereqs(pkg, sel, run_lib, run_bins, pkg_dirs, fixtures):
+def _plan_pkg_prereqs(pkg, sel, run_lib, run_bins, pkg_dirs, fixtures, platform=sys.platform):
     """Return (extra_bins, shard_fixtures) required by the selected targets of `pkg`."""
     txt = _read_concat(_collect_test_sources(pkg_dirs[pkg], sel))
     needed_fixtures = {c for c in fixtures if c in txt}
+    if platform == "linux":
+        needed_fixtures.update(
+            cdylib
+            for (owner, test), cdylib in LINUX_SHARD_CDYLIBS.items()
+            if owner == pkg and test in sel
+        )
     if run_lib or run_bins:
         needed_fixtures |= _collect_src_quoted_fixtures(pkg_dirs[pkg], fixtures)
     return _shard_extra_prereq_bins(pkg, txt), sorted(needed_fixtures)
@@ -1752,6 +1765,17 @@ def self_test():
             td, {"test_node_macro_param_cdylib", "test_node_fake_fn", "test_node_other"}
         )
         check("src_quoted_fixtures", sorted(found), ["test_node_macro_param_cdylib"])
+
+        for platform, tests, expected in (
+            ("linux", ["ros2_cmd_test"], ["cerulion_heaphook"]),
+            ("linux", ["other_test"], []),
+            ("darwin", ["ros2_cmd_test"], []),
+        ):
+            _, cdylibs = _plan_pkg_prereqs(
+                "cerulion_cli_engine", tests, False, False,
+                {"cerulion_cli_engine": td}, set(), platform=platform,
+            )
+            check(f"heaphook_prereq_{platform}_{tests[0]}", cdylibs, expected)
 
         # Verify --exec-only skips non-matching CARGO_PKG_NAME and runs matching one
         cnt_file = os.path.join(td, "cnt")

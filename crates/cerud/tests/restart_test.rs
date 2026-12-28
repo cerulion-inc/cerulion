@@ -369,3 +369,121 @@ fn a_verb_with_no_gate_runs_stop_then_start_and_new_builds_none() {
         ]
     );
 }
+
+#[cfg(unix)]
+#[test]
+fn run_command_gated_drops_admit_guard_before_waiting_for_child() {
+    use std::sync::atomic::{AtomicBool, Ordering};
+    use std::time::Duration;
+
+    let dir = tempfile::tempdir().unwrap();
+    let release_file = dir.path().join("release_child");
+    let guard_dropped = Arc::new(AtomicBool::new(false));
+    let child_done = Arc::new(AtomicBool::new(false));
+    let (dropped_tx, dropped_rx) = std::sync::mpsc::channel::<()>();
+    let guard_dropped_bg = Arc::clone(&guard_dropped);
+    let child_done_bg = Arc::clone(&child_done);
+    let release_path_str = release_file.to_string_lossy().into_owned();
+
+    struct DropNotify {
+        flag: Arc<AtomicBool>,
+        tx: Option<std::sync::mpsc::Sender<()>>,
+    }
+    impl Drop for DropNotify {
+        fn drop(&mut self) {
+            self.flag.store(true, Ordering::SeqCst);
+            if let Some(tx) = self.tx.take() {
+                let _ = tx.send(());
+            }
+        }
+    }
+
+    let handle = std::thread::spawn(move || {
+        // Redirect stdio to /dev/null and bound the loop so a failed test
+        // never leaks a background shell holding test output handles.
+        let script = format!(
+            "exec </dev/null >/dev/null 2>&1; i=0; while [ ! -f '{release_path_str}' ] && [ $i -lt 1000 ]; do sleep 0.01; i=$((i+1)); done"
+        );
+        let cmd = argv(&["/bin/sh", "-c", &script]);
+        let mut tx = Some(dropped_tx);
+        let res = cerud::verbs::restart::run_command_gated(&cmd, &mut || {
+            Ok(Some(Box::new(DropNotify {
+                flag: Arc::clone(&guard_dropped_bg),
+                tx: tx.take(),
+            })))
+        });
+        child_done_bg.store(true, Ordering::SeqCst);
+        res
+    });
+
+    // Always release and join the child even if an assertion panics, before
+    // `dir` is removed on scope exit.
+    struct ReleaseChildOnDrop {
+        release_file: std::path::PathBuf,
+        handle: Option<std::thread::JoinHandle<cerud::CerudResult<()>>>,
+    }
+    impl Drop for ReleaseChildOnDrop {
+        fn drop(&mut self) {
+            let _ = std::fs::write(&self.release_file, b"go");
+            if let Some(handle) = self.handle.take() {
+                let _ = handle.join();
+            }
+        }
+    }
+    let mut cleanup = ReleaseChildOnDrop {
+        release_file: release_file.clone(),
+        handle: Some(handle),
+    };
+
+    // Guard must drop immediately after `Command::spawn()` while the child is
+    // still blocked waiting for `release_file` to be created.
+    dropped_rx
+        .recv_timeout(Duration::from_secs(5))
+        .expect("admit guard must drop immediately after Command::spawn");
+    assert!(
+        guard_dropped.load(Ordering::SeqCst),
+        "admit guard flag must be set once spawned"
+    );
+    assert!(
+        !child_done.load(Ordering::SeqCst),
+        "run_command_gated must still be waiting on the child after dropping the admit guard"
+    );
+
+    // Release the child and verify `run_command_gated` waits for it to exit 0.
+    std::fs::write(&release_file, b"go").unwrap();
+    cleanup
+        .handle
+        .take()
+        .unwrap()
+        .join()
+        .unwrap()
+        .expect("child command exits 0");
+    assert!(
+        child_done.load(Ordering::SeqCst),
+        "worker thread must finish once the child exits"
+    );
+}
+
+#[cfg(unix)]
+#[test]
+fn run_command_gated_refusal_never_spawns_subprocess() {
+    let dir = tempfile::tempdir().unwrap();
+    let sentinel = dir.path().join("spawned");
+    let cmd = argv(&[
+        "/bin/sh",
+        "-c",
+        &format!("touch '{}'", sentinel.to_string_lossy()),
+    ]);
+    let err = cerud::verbs::restart::run_command_gated(&cmd, &mut || {
+        Err(CerudError::Verb("refused before spawn".to_string()))
+    })
+    .unwrap_err();
+    match err {
+        CerudError::Verb(msg) => assert_eq!(msg, "refused before spawn"),
+        other => panic!("expected Verb error, got {other:?}"),
+    }
+    assert!(
+        !sentinel.exists(),
+        "refused admit must prevent subprocess from ever spawning"
+    );
+}

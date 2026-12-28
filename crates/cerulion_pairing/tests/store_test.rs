@@ -664,15 +664,34 @@ fn code_pairing_cannot_readmit_an_owner_revoked_account() {
     s.owner_revoke(&acct(OWNER), &acct(GUEST)).unwrap();
     assert!(s.account_access(&acct(GUEST), T_NOW).is_none());
 
-    // Re-code-pair the SAME account id — must STAY denied (sticky revocation).
-    code_pair(&mut s, acct(GUEST), "phone-again", T_NOW);
+    // Re-code-pairing the SAME account id is refused before writing any row.
+    let rows_before = s.access_rows().to_vec();
+    let err = s
+        .establish_code_pairing(
+            &code_confirm(acct(GUEST)),
+            acct(GUEST),
+            "phone-again".into(),
+            Scope::CODE_PAIR_DEFAULT,
+            T_NOW,
+        )
+        .unwrap_err();
+    assert!(matches!(err, PairingError::RevokedByOwner), "got {err:?}");
+    assert_eq!(s.access_rows(), rows_before.as_slice());
     assert!(
         s.account_access(&acct(GUEST), T_NOW).is_none(),
         "a code pairing must not readmit an owner-revoked account"
     );
-    // Only an explicit owner_readmit restores access.
+    // Only an explicit owner_readmit restores access and allows pairing again.
     s.owner_readmit(&acct(OWNER), &acct(GUEST)).unwrap();
     assert!(s.account_access(&acct(GUEST), T_NOW).is_some());
+    code_pair(&mut s, acct(GUEST), "phone-again", T_NOW);
+    assert_eq!(
+        s.account_access(&acct(GUEST), T_NOW)
+            .unwrap()
+            .name
+            .as_deref(),
+        Some("phone-again")
+    );
 }
 
 #[test]
@@ -684,28 +703,300 @@ fn code_pairing_from_a_new_device_cannot_readmit_an_owner_revoked_account() {
     s.owner_revoke(&acct(OWNER), &acct(GUEST)).unwrap();
     assert!(s.account_access(&acct(GUEST), T_NOW).is_none());
 
-    // A second device of the same account completes a code pairing.
+    // A second device of the same account is refused before writing any row.
     let other_device = code_confirm_from_device(acct(GUEST), pk(&sk(ROBOT_TRANSPORT_SEED)), 62);
-    s.establish_code_pairing(
-        &other_device,
-        acct(GUEST),
-        "laptop".into(),
-        Scope::CODE_PAIR_DEFAULT,
-        T_NOW,
-    )
-    .unwrap();
+    let rows_before = s.access_rows().to_vec();
+    let err = s
+        .establish_code_pairing(
+            &other_device,
+            acct(GUEST),
+            "laptop".into(),
+            Scope::CODE_PAIR_DEFAULT,
+            T_NOW,
+        )
+        .unwrap_err();
+    assert!(matches!(err, PairingError::RevokedByOwner), "got {err:?}");
+    assert_eq!(s.access_rows(), rows_before.as_slice());
     assert!(
         s.account_access(&acct(GUEST), T_NOW).is_none(),
         "a new device's code pairing must not readmit an owner-revoked account"
     );
     let laptop = pk(&sk(62));
     assert!(s.is_allowed(&acct(GUEST), &laptop, T_NOW).is_none());
+
+    // After owner_readmit, laptop still has no row until it completes a pairing.
     s.owner_readmit(&acct(OWNER), &acct(GUEST)).unwrap();
-    assert!(s.account_access(&acct(GUEST), T_NOW).is_some());
+    assert!(s.is_allowed(&acct(GUEST), &laptop, T_NOW).is_none());
+    s.establish_code_pairing(
+        &other_device,
+        acct(GUEST),
+        "laptop".into(),
+        Scope::CODE_PAIR_DEFAULT,
+        T_NOW + 1,
+    )
+    .unwrap();
+    assert!(s.account_access(&acct(GUEST), T_NOW + 1).is_some());
     assert_eq!(
-        s.is_allowed(&acct(GUEST), &laptop, T_NOW).unwrap().device,
+        s.is_allowed(&acct(GUEST), &laptop, T_NOW + 1)
+            .unwrap()
+            .device,
         Some(laptop)
     );
+}
+
+#[test]
+fn owner_revoke_of_account_with_no_row_persists_and_blocks_later_pairings() {
+    let dir = tempfile::tempdir().unwrap();
+    let path = dir.path().join("trust.store");
+    let mut s = store().with_path(&path);
+    s.claim(acct(OWNER), CHASSIS, PrincipalKind::Human, T_NOW)
+        .unwrap();
+
+    let never_paired = acct(0x71);
+    let never_paired_2 = acct(0x72);
+    let dev1 = pk(&sk(71));
+    let dev2 = pk(&sk(72));
+
+    // Pre-mint a VerifiedPairing before the owner revokes the no-row account.
+    let pre_revoke = s
+        .verify_new_pairing(&presentation_for(71, never_paired), &dev1, T_NOW)
+        .unwrap();
+
+    // Revoking an account with no row records the revocation without creating
+    // a synthetic access row, and calling it twice is idempotent.
+    s.owner_revoke(&acct(OWNER), &never_paired).unwrap();
+    s.owner_revoke(&acct(OWNER), &never_paired).unwrap();
+    s.owner_revoke(&acct(OWNER), &never_paired_2).unwrap();
+    assert_eq!(s.access_rows().len(), 1, "no synthetic row is written");
+
+    // Persistence round-trip keeps the no-row owner revocation intact.
+    s.save(MAC_KEY).unwrap();
+    let mut s = TrustStore::load(&path, MAC_KEY).unwrap();
+
+    // Fresh strong-chain verify and code pairing both refuse with RevokedByOwner.
+    assert!(matches!(
+        s.verify_new_pairing(&presentation_for(71, never_paired), &dev1, T_NOW),
+        Err(PairingError::RevokedByOwner)
+    ));
+    let code_witness = code_confirm_from_device(never_paired, pk(&sk(ROBOT_TRANSPORT_SEED)), 71);
+    assert!(matches!(
+        s.establish_code_pairing(
+            &code_witness,
+            never_paired,
+            "first".into(),
+            Scope::CODE_PAIR_DEFAULT,
+            T_NOW,
+        ),
+        Err(PairingError::RevokedByOwner)
+    ));
+    assert_eq!(s.access_rows().len(), 1, "refused pairings write no row");
+
+    // A pairing verified before owner_revoke writes its first row revoked.
+    s.establish_pairing(&pre_revoke, PairingSource::StrongChain, None, T_NOW, None)
+        .unwrap();
+    assert_eq!(s.access_rows().len(), 2);
+    assert!(s.access_rows()[1].revoked);
+    assert!(s.is_allowed(&never_paired, &dev1, T_NOW).is_none());
+    assert!(s.account_access(&never_paired, T_NOW).is_none());
+
+    // Readmitting a no-row account grants no access on its own, then allows
+    // its first pairing to succeed and become active.
+    s.owner_readmit(&acct(OWNER), &never_paired_2).unwrap();
+    assert!(s.account_access(&never_paired_2, T_NOW).is_none());
+    assert!(s.is_allowed(&never_paired_2, &dev2, T_NOW).is_none());
+    s.verify_and_establish(&presentation_for(72, never_paired_2), &dev2, T_NOW, None)
+        .unwrap();
+    assert!(s.is_allowed(&never_paired_2, &dev2, T_NOW).is_some());
+
+    // Factory reset clears owner-revoked accounts for the next owner.
+    s.factory_reset(CHASSIS).unwrap();
+    s.claim(acct(OWNER), CHASSIS, PrincipalKind::Human, T_NOW + 1)
+        .unwrap();
+    s.verify_and_establish(&presentation_for(71, never_paired), &dev1, T_NOW + 1, None)
+        .unwrap();
+    assert!(s.is_allowed(&never_paired, &dev1, T_NOW + 1).is_some());
+}
+
+#[test]
+fn new_row_is_written_revoked_only_for_the_owner_revoked_account() {
+    let mut s = store();
+    s.claim(acct(OWNER), CHASSIS, PrincipalKind::Human, T_NOW)
+        .unwrap();
+
+    let owner_revoked = acct(0x61);
+    let epoch_revoked = acct(0x62);
+    let other_guest = acct(0x63);
+
+    // Pair owner_revoked on device 20, mint a witness for device 21, then owner-revoke.
+    s.verify_and_establish(
+        &presentation_for(20, owner_revoked),
+        &pk(&sk(20)),
+        T_NOW,
+        None,
+    )
+    .unwrap();
+    let owner_revoked_new = s
+        .verify_new_pairing(&presentation_for(21, owner_revoked), &pk(&sk(21)), T_NOW)
+        .unwrap();
+    s.owner_revoke(&acct(OWNER), &owner_revoked).unwrap();
+
+    // Mint a witness for epoch_revoked on device 22, then revoke it by signed epoch only.
+    let epoch_revoked_new = s
+        .verify_new_pairing(&presentation_for(22, epoch_revoked), &pk(&sk(22)), T_NOW)
+        .unwrap();
+    let e1 = make_epoch(rob(ROBOT), 1, vec![epoch_revoked], pk(&sk(10)), ISSUED).sign(&sk(10));
+    s.apply_epoch(&e1, &good_intermediate(), T_NOW).unwrap();
+
+    // 1. Owner-revoked account: new row is written revoked.
+    s.establish_pairing(
+        &owner_revoked_new,
+        PairingSource::StrongChain,
+        None,
+        T_NOW,
+        None,
+    )
+    .unwrap();
+    let revoked_row = s
+        .access_rows()
+        .iter()
+        .find(|r| r.account == owner_revoked && r.device == Some(pk(&sk(21))))
+        .unwrap();
+    assert!(revoked_row.revoked);
+    assert!(s.is_allowed(&owner_revoked, &pk(&sk(21)), T_NOW).is_none());
+
+    // 2. Epoch-only revoked account: new rows (strong + code) are written active
+    //    (revoked == false); denied only by the epoch and admitted as soon as a
+    //    newer epoch drops it, without owner_readmit.
+    s.establish_pairing(
+        &epoch_revoked_new,
+        PairingSource::StrongChain,
+        None,
+        T_NOW,
+        None,
+    )
+    .unwrap();
+    let epoch_code_witness =
+        code_confirm_from_device(epoch_revoked, pk(&sk(ROBOT_TRANSPORT_SEED)), 25);
+    s.establish_code_pairing(
+        &epoch_code_witness,
+        epoch_revoked,
+        "epoch-phone".into(),
+        Scope::CODE_PAIR_DEFAULT,
+        T_NOW,
+    )
+    .unwrap();
+    for dev in [pk(&sk(22)), pk(&sk(25))] {
+        let row = s
+            .access_rows()
+            .iter()
+            .find(|r| r.account == epoch_revoked && r.device == Some(dev))
+            .unwrap();
+        assert!(
+            !row.revoked,
+            "epoch-only revocation must not set row.revoked"
+        );
+        assert!(s.is_allowed(&epoch_revoked, &dev, T_NOW).is_none());
+    }
+    let e2 = make_epoch(rob(ROBOT), 2, vec![], pk(&sk(10)), ISSUED).sign(&sk(10));
+    s.apply_epoch(&e2, &good_intermediate(), T_NOW).unwrap();
+    for dev in [pk(&sk(22)), pk(&sk(25))] {
+        assert!(
+            s.is_allowed(&epoch_revoked, &dev, T_NOW).is_some(),
+            "dropping epoch revocation admits active row without owner_readmit"
+        );
+    }
+
+    // 3. Another unrevoked account gets active new rows.
+    s.verify_and_establish(
+        &presentation_for(23, other_guest),
+        &pk(&sk(23)),
+        T_NOW,
+        None,
+    )
+    .unwrap();
+    let other_row = s
+        .access_rows()
+        .iter()
+        .find(|r| r.account == other_guest && r.device == Some(pk(&sk(23))))
+        .unwrap();
+    assert!(!other_row.revoked);
+    assert!(s.is_allowed(&other_guest, &pk(&sk(23)), T_NOW).is_some());
+
+    // 4. The owner gets active new rows.
+    s.verify_and_establish(
+        &presentation_for(24, acct(OWNER)),
+        &pk(&sk(24)),
+        T_NOW,
+        None,
+    )
+    .unwrap();
+    let owner_dev_row = s
+        .access_rows()
+        .iter()
+        .find(|r| r.account == acct(OWNER) && r.device == Some(pk(&sk(24))))
+        .unwrap();
+    assert!(!owner_dev_row.revoked);
+    assert!(s.is_allowed(&acct(OWNER), &pk(&sk(24)), T_NOW).is_some());
+}
+
+#[test]
+fn establish_pairing_update_branch_keeps_a_revoked_row_revoked() {
+    let mut s = store();
+    s.claim(acct(OWNER), CHASSIS, PrincipalKind::Human, T_NOW)
+        .unwrap();
+
+    let phone = pk(&sk(20));
+    let pres = presentation_for(20, acct(GUEST));
+    let initial = s.verify_new_pairing(&pres, &phone, T_NOW).unwrap();
+    s.establish_pairing(
+        &initial,
+        PairingSource::StrongChain,
+        Some("phone-v1".into()),
+        T_NOW,
+        Some(T_NOW + 100),
+    )
+    .unwrap();
+
+    // Mint a second verified pairing for the SAME (GUEST, phone) before revoking.
+    let renewal = s.verify_new_pairing(&pres, &phone, T_NOW + 1).unwrap();
+    s.owner_revoke(&acct(OWNER), &acct(GUEST)).unwrap();
+    assert!(s.is_allowed(&acct(GUEST), &phone, T_NOW + 1).is_none());
+
+    let count_before = s.access_rows().len();
+    // Hits the establish_pairing update branch for the existing revoked row.
+    s.establish_pairing(
+        &renewal,
+        PairingSource::StrongChain,
+        Some("phone-v2".into()),
+        T_NOW + 10,
+        Some(T_NOW + 200),
+    )
+    .unwrap();
+    assert_eq!(
+        s.access_rows().len(),
+        count_before,
+        "update branch must overwrite the existing row in place"
+    );
+    let updated = s
+        .access_rows()
+        .iter()
+        .find(|r| r.account == acct(GUEST) && r.device == Some(phone))
+        .unwrap();
+    assert_eq!(updated.name.as_deref(), Some("phone-v2"));
+    assert_eq!(updated.added_at_ns, T_NOW + 10);
+    assert_eq!(updated.expires_at_ns, Some(T_NOW + 200));
+    assert!(
+        updated.revoked,
+        "establish_pairing update branch must keep a revoked row revoked"
+    );
+    assert!(s.is_allowed(&acct(GUEST), &phone, T_NOW + 10).is_none());
+    assert!(s.account_access(&acct(GUEST), T_NOW + 10).is_none());
+
+    // Explicit owner_readmit restores access with the updated row fields.
+    s.owner_readmit(&acct(OWNER), &acct(GUEST)).unwrap();
+    let active = s.is_allowed(&acct(GUEST), &phone, T_NOW + 10).unwrap();
+    assert_eq!(active.name.as_deref(), Some("phone-v2"));
+    assert_eq!(active.expires_at_ns, Some(T_NOW + 200));
 }
 
 #[test]
