@@ -67,7 +67,12 @@ const STORE_MAGIC: [u8; 8] = *b"CERPAIR\x01";
 // persists per account even when the target account has no access row yet.
 // v3, v4 and v5 files are migrated on load by populating
 // `owner_revoked_accounts` from every account with a revoked row; the next
-// save writes v6.
+// save writes v6. A v5-only daemon refuses a v6 file with
+// `StoreCorrupt("unsupported format version")` without loading it or dropping
+// data. To roll back, keep a pre-upgrade v5 copy of the store file, stop the
+// daemon, restore that copy, start the previous daemon, and re-apply any
+// revocations recorded after the copy (v5 cannot represent an owner revocation
+// for an account that had no access row).
 const STORE_FORMAT_VERSION: u16 = 6;
 const STORE_FORMAT_VERSION_V5: u16 = 5;
 const STORE_FORMAT_VERSION_V4: u16 = 4;

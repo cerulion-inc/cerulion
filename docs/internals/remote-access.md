@@ -414,7 +414,17 @@ rollback) is `crates/cerulion_pairing/tests/chain_verify_test.rs`.
   `owner_revoked_accounts` so `owner_revoke` persists even for accounts with no
   access row yet. A v3, v4, or v5 store is MIGRATED on load (MAC verified first,
   one warning) and saved as v6 on the next write. Any other
-  version is REFUSED (the bump policy in `store.rs`).
+  version is REFUSED (the bump policy in `store.rs`). Downgrade is not
+  in-place: once a save writes v6, a v5 daemon refuses the file with
+  `StoreCorrupt("unsupported format version")` without loading it or dropping
+  data. To keep rollback possible, back up `<state_root>/remoted/trust_store`
+  (mode 0600; see section 10) before upgrading or before the first v6 save; to
+  roll back, stop the daemon, restore that v5 copy, and start the previous
+  daemon. Restoring the backup discards every trust change made after the copy
+  was taken (owner revocations, readmissions, pairings, epochs, and
+  cloud-access changes), so re-apply revocations after rollback and check any
+  account revoked while it had no access row (v5 has no
+  `owner_revoked_accounts` set and cannot store a rowless owner revocation).
 - **Access rows are per device.** A row belongs to `(account, device)`; a new
   device of an account adds its own row and never rewrites another device's
   row, the owner row included. `device: None` is an account-wide row (the owner
