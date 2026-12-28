@@ -197,11 +197,22 @@ pub(crate) const ENDPOINT_CLOSE_ALLOWANCE: Duration = Duration::from_secs(3);
 const SCHEDULING_ALLOWANCE: Duration = Duration::from_secs(4);
 
 /// The default hard-exit deadline, 30 s, chosen as the sum of nominal shares
-/// one after another: the stage's participants (18 s), the wait for the task
-/// of an rcpd e-stop delivery that the stop has already ended, which gives the
-/// delivery no more time (5 s), the endpoint close (at most 3 s) and
-/// scheduling (4 s). The rcpd delivery wait and the endpoint close are held to
-/// their shares. The other shares bound no real work and the sum proves no
+/// one after another: `STAGE_ALLOWANCE` (18 s, shared between the pre-stage
+/// daemon shutdown gate that runs before `ShutdownStage::run` - up to 250 ms
+/// lease-lock settle plus up to 2 s `restart` `Command::spawn()` guard settle,
+/// both zero-delay when idle, leaving 15.75 s for registered
+/// `ShutdownParticipant`s in the worst case; if an admitted spawn guard
+/// remains held past 2 s, a single error log records that spawn ordering
+/// could not be guaranteed and teardown continues within this deadline), the endpoint close (at
+/// most 3 s, which closes open connections before the rcpd drain so no new
+/// `engage-estop` can be accepted after the drain), the rcpd e-stop shutdown
+/// wait (at most 5 s: up to 3 s to drain any in-flight committed `clear-estop`
+/// (whose remaining wait is capped to 1 s during drain so at least 2 s remain
+/// for any owed `estop` delivery) plus in-flight `engage-estop` and owed
+/// `estop` deliveries with zero delay when idle, and at least 2 s for
+/// cancellation and MCP session `DELETE` cleanup),
+/// and scheduling (4 s). The endpoint close and the rcpd delivery wait are held
+/// to their shares. The other shares bound no real work and the sum proves no
 /// cleanup completed: a participant may keep awaiting work past any of them,
 /// and that work stays pending until the process exits. Past the deadline, or
 /// on a second stop signal, the binary ends the process with exit status 4,

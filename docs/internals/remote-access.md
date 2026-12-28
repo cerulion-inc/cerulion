@@ -849,7 +849,36 @@ the stop command and before the start command, so after an engage during
 `unavailable: ` followed by `ops::RESTART_STOPPED_NOT_STARTED`. The pure
 decision is `estop_policy::restart_check`. Each check takes the lease's lock
 at most once, for one read, and never holds it across a command, so an engage
-after the second check does not stop the graph that `systemd-run` starts. A
+after the second check does not stop the graph that `systemd-run` starts. Once
+daemon shutdown is requested, `EstopRestartGate` also refuses both `Stop` and
+`Start` (including a `recheck_before_spawn` immediately before each command
+runs), and the daemon refuses `clear-estop`, `acquire-lease`, `renew-lease`,
+`release-lease`, mutating `cloud-access`, `topic-publish`, and `service-call`
+while `engage-estop` still works; `OpsHost::EmbeddedTeleop` refuses
+`clear-estop`, `topic-publish`, and mutating `cloud-access` when its shutdown
+flag is set. For `clear-estop` and `restart`, host shutdown, restart subprocess-spawn
+admission, and clear admission share one `AtomicU64` word (`ShutdownFlag`: bit
+63 = shutdown bit set via wait-free `fetch_or`, bits 48..62 = active `restart`
+`Command::spawn()` counter incremented via CAS in `try_begin_restart_spawn` and
+dropped before `child.wait()` through `run_command_gated` so shutdown settles
+in-progress spawns without ever waiting on a running child, and bits 0..47 =
+clear admission generation counter incremented via CAS while bit 63 is clear). The atomic admission step (`try_admit_clear`)
+immediately before unlinking `estop.latch.clearing` (or under `self.lease`
+immediately before clearing memory when no durable marker is removed) is the
+single commit point: losing the atomic step refuses and renames the marker back
+(leaving the fail-closed marker on disk if rename fails), whereas winning the
+atomic step orders the clear ahead of shutdown so unlink/sync proceeds without
+rollback (unlink/sync errors and concurrent `engage-estop` overtakes keep their
+normal handling). Downstream-only retries when neither memory nor a durable
+latch/marker was cleared still check shutdown under the notifier's delivery lock
+and inside `ops_estop_post_with_shutdown` after connecting and immediately
+before writing `tools/call` `estop_clear`; every `clear_sync` also re-checks
+for a concurrent `engage-estop` overtake at that same post-connect point so an
+overtaken committed clear never writes `estop_clear` to rcpd. Embedded hosts migrating
+`EmbeddedTeleopProfile::with_shutdown_flag` / `shutdown_flag` from
+`Arc<AtomicBool>` construct `Arc::new(ShutdownFlag::new())` (fresh per serving
+lifecycle, since shutdown is latched one-way), replace `store(true, ...)` with
+`flag.request()`, and replace `load(...)` with `flag.is_requested()`. A
 library host still refuses `restart` by name. The session reader engages the
 latch through `EstopLease::engage` for an
 authorized `RcpClass::Estop` message right after `rcp_authorize`, before the
@@ -911,11 +940,39 @@ per delivery (the first failure and each decade of failures at warn with
 with `suppressed`), then sleeps `retry_in` (`OPS_ESTOP_RETRY_FIRST`, 100 ms,
 doubled after each failure up to `OPS_ESTOP_RETRY_CAP`, 2 s).
 Both the attempt and the sleep race the stop flag, a `watch` that
-`RcpdEstop::shut_down` sets once `serve_planes` returns; `shut_down` then
-waits for the task within `CONNECT_TIMEOUT`; a delivery whose `send` has
-not yet stored its handle is not awaited, and it reads the stop and ends
-as on any stop. A `Running` guard in the delivery clears `running` on any
-other end (a stop by Ctrl-C or SIGTERM, which `serve_core`'s teardown sends
+`RcpdEstop::shut_down` sets during teardown. In `BoundPlane::serve`, teardown
+closes the QUIC endpoint (`ENDPOINT_CLOSE_ALLOWANCE`, at most 3 s) BEFORE
+calling `CoreTeardown::finish` -> `RcpdEstop::shut_down`, so no new
+`engage-estop` can be accepted on any open connection after the drain begins,
+while any `engage-estop` accepted during the shutdown stage or before
+`endpoint.close()` is covered by the drain. `RcpdEstop::shut_down` first drains
+any in-flight committed `clear_sync` (counted in flight from before local commit
+through `notifier.sync()`, `clear_sync`, and `RestoreOnOvertake`), any accepted
+`engage-estop` request (tracked from `read_frame` through authorization and
+downstream dispatch via `cerud::server::RequestAdmissionTracker`, dropping
+immediately after decode for unrelated verbs so slow verbs never stall shutdown;
+`OpsHost::EmbeddedTeleop` drains the same tracker in `CoreTeardown::finish`),
+and owed `estop` delivery within
+`OPS_ESTOP_SHUTDOWN_DRAIN` (3 s; zero delay when nothing is in flight or owed).
+During drain, any in-flight `clear_sync`'s remaining wait is capped to
+`OPS_ESTOP_SHUTDOWN_CLEAR_CUTOFF` (1 s) so its `RestoreOnOvertake` runs promptly
+with at least 2 s remaining in the drain window for an owed `estop` delivery to
+reach rcpd before exit (without rolling back the committed clear), while keeping
+`upstream` outside the timed future so any issued MCP session ID is cleaned up
+with `DELETE` within the remaining 5 s rcpd teardown budget. Transient delivery
+failures (including error answers from rcpd) keep retrying while drain time
+remains; only a clearly absent rcpd (failed token check or refused TCP
+connection) stops retrying early during drain so an absent rcpd does not hold
+teardown open. It then sets
+`stop = true` and awaits any still-running delivery task within the remaining
+share of `CONNECT_TIMEOUT` (5 s total, leaving at least `OPS_ESTOP_DELETE`,
+2 s, for session `DELETE`), keeping total teardown inside `DEFAULT_HARD_EXIT`
+(30 s).
+If rcpd stays unreachable past the 3 s drain bound or the daemon exits hard
+(SIGKILL, crash, or hard-exit `_exit(4)`), `estop.latch` remains engaged on
+disk and the next daemon startup reconciles rcpd via `send_startup`. A `Running`
+guard in the delivery clears `running` on any
+other end (a stop by Ctrl-C or SIGTERM, which `CoreTeardown::finish` sends
 through `RcpdEstop::shut_down`; a panic; a runtime dropped with the task; or a
 `spawn` on a runtime that has shut down, which drops the delivery on `send`'s
 thread) through `Owing::clear_mark`, which under `period` swaps the guard's id
