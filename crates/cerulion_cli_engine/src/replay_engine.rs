@@ -4004,6 +4004,10 @@ impl TopicStats {
     /// injection loan's max length, and the capture tripwire's seq set
     /// (unparseable headers contribute no seq).
     fn fold_frame(&mut self, frame: &[u8]) {
+        self.fold_frame_inner(frame, true);
+    }
+
+    fn fold_frame_inner(&mut self, frame: &[u8], record_seq_runs: bool) {
         self.frame_count += 1;
         self.max_frame_len = self.max_frame_len.max(frame.len());
         let header = WireHeader::read_from_buf(frame);
@@ -4020,8 +4024,10 @@ impl TopicStats {
             self.run_ts = ts;
         }
         self.max_burst = self.max_burst.max(self.run);
-        if let Some(h) = header {
-            fold_seq(&mut self.seq_runs, h.sequence);
+        if record_seq_runs {
+            if let Some(h) = header {
+                fold_seq(&mut self.seq_runs, h.sequence);
+            }
         }
     }
 }
@@ -4075,6 +4081,23 @@ impl RecordedMessages {
     /// with the bag path (never exit-5 `Internal`, which would misroute the
     /// operator to "file a tool bug" for a bag).
     pub fn from_reader(reader: Arc<BagReader>) -> Result<Self, cerulion_bag::BagError> {
+        Self::from_reader_inner(reader, true)
+    }
+
+    /// Inspection-only streaming fold: computes every per-topic aggregate used
+    /// by [`precheck_bag_for_resim`] while skipping `seq_runs` compression so
+    /// pathological alternating wire sequences cannot grow memory with frame
+    /// count. Replay continues to use [`from_reader`](Self::from_reader).
+    pub(crate) fn from_reader_for_inspect(
+        reader: Arc<BagReader>,
+    ) -> Result<Self, cerulion_bag::BagError> {
+        Self::from_reader_inner(reader, false)
+    }
+
+    fn from_reader_inner(
+        reader: Arc<BagReader>,
+        record_seq_runs: bool,
+    ) -> Result<Self, cerulion_bag::BagError> {
         let mut stats: IndexMap<String, TopicStats> = IndexMap::new();
         {
             let mut walk = reader.user_frames()?;
@@ -4087,10 +4110,10 @@ impl RecordedMessages {
                 let frame = reader.frame(&span);
                 let topic = walk.topic(channel_id);
                 match stats.get_mut(topic) {
-                    Some(st) => st.fold_frame(frame),
+                    Some(st) => st.fold_frame_inner(frame, record_seq_runs),
                     None => {
                         let mut st = TopicStats::new();
-                        st.fold_frame(frame);
+                        st.fold_frame_inner(frame, record_seq_runs);
                         stats.insert(topic.to_string(), st);
                     }
                 }
@@ -7606,7 +7629,7 @@ pub(crate) fn precheck_bag_for_resim(
     coverage: Option<&RecordCoverage>,
 ) -> BagResimPrecheck {
     let mut out = BagResimPrecheck::default();
-    let recorded_messages = match RecordedMessages::from_reader(Arc::clone(reader)) {
+    let recorded_messages = match RecordedMessages::from_reader_for_inspect(Arc::clone(reader)) {
         Ok(m) => m,
         Err(e) => {
             out.refusal = Some(e.to_string());
@@ -7625,7 +7648,7 @@ pub(crate) fn precheck_bag_for_resim(
     let driver_stamp = recorder.and_then(|r| r.driver_stamp.as_ref());
     let drivers: BTreeSet<String> = driver_stamp.map(DriverStamp::drivers).unwrap_or_default();
 
-    let skipped_prefix = match resolve_resume(
+    let skipped_prefix = match resolve_resume_for_inspect(
         config,
         &trace,
         node_ids,
@@ -7654,7 +7677,7 @@ pub(crate) fn precheck_bag_for_resim(
             if driver_stamp.is_none() {
                 let all_nodes: BTreeSet<String> =
                     config.nodes.iter().map(|n| n.id.clone()).collect();
-                if let Ok(maybe_plan) = resolve_resume(
+                if let Ok(maybe_plan) = resolve_resume_for_inspect(
                     config,
                     &trace,
                     node_ids,
@@ -8977,6 +9000,67 @@ fn resolve_resume(
     kind_width: KindFieldWidth,
     drivers: &BTreeSet<String>,
 ) -> Result<Option<ResumePlan>, ReplayError> {
+    resolve_resume_inner(
+        config,
+        trace,
+        node_ids,
+        recorded_messages,
+        coverage,
+        record_health,
+        duration_bound_ns,
+        coordination,
+        every_stop_flagged,
+        kind_width,
+        drivers,
+        false,
+    )
+}
+
+#[allow(clippy::too_many_arguments)]
+fn resolve_resume_for_inspect(
+    config: &GraphConfig,
+    trace: &RecordedTrace,
+    node_ids: &[String],
+    recorded_messages: &RecordedMessages,
+    coverage: Option<&RecordCoverage>,
+    record_health: &RecordHealthReport,
+    duration_bound_ns: Option<u64>,
+    coordination: CoordinationMode,
+    every_stop_flagged: bool,
+    kind_width: KindFieldWidth,
+    drivers: &BTreeSet<String>,
+) -> Result<Option<ResumePlan>, ReplayError> {
+    resolve_resume_inner(
+        config,
+        trace,
+        node_ids,
+        recorded_messages,
+        coverage,
+        record_health,
+        duration_bound_ns,
+        coordination,
+        every_stop_flagged,
+        kind_width,
+        drivers,
+        true,
+    )
+}
+
+#[allow(clippy::too_many_arguments)]
+fn resolve_resume_inner(
+    config: &GraphConfig,
+    trace: &RecordedTrace,
+    node_ids: &[String],
+    recorded_messages: &RecordedMessages,
+    coverage: Option<&RecordCoverage>,
+    record_health: &RecordHealthReport,
+    duration_bound_ns: Option<u64>,
+    coordination: CoordinationMode,
+    every_stop_flagged: bool,
+    kind_width: KindFieldWidth,
+    drivers: &BTreeSet<String>,
+    inspect_only: bool,
+) -> Result<Option<ResumePlan>, ReplayError> {
     let Some(first) = first_recorded_boundary(trace)? else {
         return Ok(None); // no boundaries at all — the existing refusal owns it.
     };
@@ -8984,12 +9068,14 @@ fn resolve_resume(
         return Ok(None); // from start: the constructor's state IS the state.
     }
     // Inspection can separate workers, but this plan still has one clock.
-    let anchors =
-        crate::replay_state::read_resume_anchors(&recorded_messages.reader).map_err(|refusal| {
-            ReplayError::StateRestore {
-                reason: refusal.to_string(),
-            }
-        })?;
+    let anchors = if inspect_only {
+        crate::replay_state::read_resume_anchors_for_step(&recorded_messages.reader, first.step - 1)
+    } else {
+        crate::replay_state::read_resume_anchors(&recorded_messages.reader)
+    }
+    .map_err(|refusal| ReplayError::StateRestore {
+        reason: refusal.to_string(),
+    })?;
     let arc_node_ids: Vec<Arc<str>> = node_ids.iter().map(|s| Arc::from(s.as_str())).collect();
     let rank_tables = load_rank_tables(trace, arc_node_ids)?;
     // The mid-run RESUME gate, narrowed to the shape it is TRUE of. Everything
@@ -46926,5 +47012,53 @@ mod boundary_flag_tests {
         drop(cursors);
         drop(trace);
         std::fs::remove_file(&path).unwrap();
+    }
+
+    #[test]
+    fn r6_from_reader_for_inspect_skips_seq_runs_on_alternating_sequences() {
+        use cerulion_bag::{BagWriter, BagWriterConfig, TopicSchema};
+
+        let dir = tempfile::tempdir().expect("tempdir");
+        let path = dir.path().join("r6_alternating_seqs.mcap");
+        let schema_hash = 0xaaaa_bbbb_cccc_dddd_u64;
+        let topic = "/test/alternating";
+        let topics = [TopicSchema {
+            topic: topic.to_string(),
+            schema_name: "sensor_msgs/Imu".to_string(),
+            schema_hash,
+            wire_fixed_size: 8,
+        }];
+        let mut writer =
+            BagWriter::create(&path, BagWriterConfig::default(), &topics).expect("create bag");
+        for i in 0u32..200 {
+            let seq = i * 2;
+            let ts = (i as u64 + 1) * 1_000_000;
+            let mut frame = vec![0u8; WireHeader::SIZE + 8];
+            let mut hdr = WireHeader::new(schema_hash, seq, ts);
+            hdr.total_size = frame.len() as u32;
+            hdr.write_to_buf(&mut frame);
+            writer
+                .write_message(topic, seq, ts, ts, &[&frame])
+                .expect("write frame");
+        }
+        writer.finalize().expect("finalize");
+
+        let reader = Arc::new(BagReader::open(&path).expect("open"));
+        let full = RecordedMessages::from_reader(Arc::clone(&reader)).expect("full read");
+        assert_eq!(
+            full.stats[topic].seq_runs.len(),
+            200,
+            "replay path preserves full seq_runs for alternating sequences"
+        );
+
+        let inspect =
+            RecordedMessages::from_reader_for_inspect(Arc::clone(&reader)).expect("inspect read");
+        assert!(
+            inspect.stats[topic].seq_runs.is_empty(),
+            "inspection path must not accumulate seq_runs on alternating sequences"
+        );
+        assert_eq!(inspect.stats[topic].frame_count, 200);
+        assert_eq!(inspect.stats[topic].first_schema_hash, Some(schema_hash));
+        assert_eq!(inspect.stats[topic].max_frame_len, WireHeader::SIZE + 8);
     }
 }

@@ -701,9 +701,21 @@ pub(crate) fn read_resume_anchors(reader: &BagReader) -> Result<BagAnchors, Anch
     read_anchors(reader, AnchorUse::Resume)
 }
 
+/// Inspection-only resume anchor read: enforces every resume authorization
+/// check of [`read_resume_anchors`] while retaining facts and payload blobs
+/// only for `target_step` (`first_recorded_step - 1`).
+pub(crate) fn read_resume_anchors_for_step(
+    reader: &BagReader,
+    target_step: u64,
+) -> Result<BagAnchors, AnchorReadRefusal> {
+    read_anchors(reader, AnchorUse::ResumeForStep(target_step))
+}
+
+#[derive(Clone, Copy)]
 enum AnchorUse {
     Inspect,
     Resume,
+    ResumeForStep(u64),
 }
 
 fn read_anchors(reader: &BagReader, purpose: AnchorUse) -> Result<BagAnchors, AnchorReadRefusal> {
@@ -722,7 +734,7 @@ fn read_anchors(reader: &BagReader, purpose: AnchorUse) -> Result<BagAnchors, An
         ranks_missing: coverage.ranks_missing.clone(),
         from_a_capture: is_flashback_capture(reader),
     };
-    if matches!(purpose, AnchorUse::Resume) && streams > 1 {
+    if matches!(purpose, AnchorUse::Resume | AnchorUse::ResumeForStep(_)) && streams > 1 {
         return Err(ambiguous());
     }
     let table = index_table(&coverage).ok_or_else(ambiguous)?;
@@ -833,6 +845,11 @@ fn read_anchors(reader: &BagReader, purpose: AnchorUse) -> Result<BagAnchors, An
         }
     };
 
+    let keep_step = |step: u64| match purpose {
+        AnchorUse::Inspect | AnchorUse::Resume => true,
+        AnchorUse::ResumeForStep(target) => step == target,
+    };
+
     for message in messages {
         // A mid-stream read error ENDS the walk with whatever was assembled,
         // which is exactly what `recover_messages` did: it returned the
@@ -873,6 +890,9 @@ fn read_anchors(reader: &BagReader, purpose: AnchorUse) -> Result<BagAnchors, An
                 bytes,
                 ..
             } => {
+                if !keep_step(step) {
+                    continue;
+                }
                 let Some(node) = resolve(rank, node_idx, &mut out) else {
                     continue;
                 };
@@ -893,6 +913,9 @@ fn read_anchors(reader: &BagReader, purpose: AnchorUse) -> Result<BagAnchors, An
                 node_idx,
                 ..
             } => {
+                if !keep_step(step) {
+                    continue;
+                }
                 let Some(node) = resolve(rank, node_idx, &mut out) else {
                     continue;
                 };
@@ -938,6 +961,9 @@ fn read_anchors(reader: &BagReader, purpose: AnchorUse) -> Result<BagAnchors, An
                 cause,
                 ..
             } => {
+                if !keep_step(step) {
+                    continue;
+                }
                 let Some(node) = resolve(rank, node_idx, &mut out) else {
                     continue;
                 };
@@ -968,6 +994,9 @@ fn read_anchors(reader: &BagReader, purpose: AnchorUse) -> Result<BagAnchors, An
                 ..
             } = event
             {
+                if !keep_step(step) {
+                    continue;
+                }
                 let Some(node) = resolve(rank, node_idx, &mut out) else {
                     continue;
                 };
@@ -2658,5 +2687,86 @@ mod tests {
         assert_eq!(arm.tag, "run-1");
         assert_eq!(arm.cadence_steps, 30_000);
         assert_eq!(arm.first_anchor_step, 7);
+    }
+
+    #[test]
+    fn r6_read_resume_anchors_for_step_retains_only_target_step() {
+        use cerulion_core::state_ring::{
+            encode_record, StateRecordHeader, RECORD_KIND_FINAL_V2, STATE_RECORD_FORMAT_VERSION,
+        };
+        let mut cov = coverage(&[("alpha", Some(0))], 1);
+        cov.ring_ranks = BTreeMap::from([("r0".into(), 0)]);
+        let records: Vec<Vec<u8>> = (0u64..10)
+            .map(|step| {
+                let payload = vec![step as u8; 64];
+                encode_record(
+                    &StateRecordHeader {
+                        run_id: 7,
+                        step,
+                        node_idx: 0,
+                        part: 0,
+                        kind: RECORD_KIND_FINAL_V2,
+                        len: payload.len() as u32,
+                        rank: 0,
+                        format_version: STATE_RECORD_FORMAT_VERSION,
+                    },
+                    &payload,
+                )
+                .to_vec()
+            })
+            .collect();
+        let dir = tempfile::tempdir().expect("tempdir");
+        let path = dir.path().join("r6_many_checkpoints.mcap");
+        {
+            let mut w = cerulion_bag::BagWriter::create(
+                &path,
+                cerulion_bag::BagWriterConfig::default(),
+                &[],
+            )
+            .expect("create bag");
+            w.write_attachment(
+                STATE_COVERAGE_ATTACHMENT,
+                "application/json",
+                0,
+                0,
+                serde_json::to_string(&cov)
+                    .expect("serialize coverage")
+                    .as_bytes(),
+            )
+            .expect("write coverage");
+            w.write_attachment(
+                "__cerulion/trace_manifest_rank0.json",
+                "application/json",
+                0,
+                0,
+                &serde_json::to_vec(&serde_json::json!({"rank": 0, "node_ids": ["alpha"]}))
+                    .expect("serialize rank0"),
+            )
+            .expect("write rank0");
+            let state_id = w.state_channel_id();
+            w.write_chunk(|c| {
+                for (i, r) in records.iter().enumerate() {
+                    c.write_message(state_id, i as u32, 1_000, 1_000, &[r])?;
+                }
+                Ok(())
+            })
+            .expect("write records");
+            w.finalize().expect("finalize");
+        }
+        let reader = BagReader::open(&path).expect("open");
+
+        let full = read_resume_anchors(&reader).expect("full resume read");
+        assert_eq!(full.blobs.len(), 10, "replay path keeps all 10 steps");
+        assert_eq!(full.facts.len(), 10);
+
+        let bounded = read_resume_anchors_for_step(&reader, 9).expect("step-filtered inspect read");
+        assert_eq!(
+            bounded.blobs.len(),
+            1,
+            "inspection path must retain only the target resume step"
+        );
+        assert_eq!(bounded.facts.len(), 1);
+        assert_eq!(bounded.blobs_at(7, 9).get("alpha"), Some(&vec![9u8; 64]));
+        assert!(bounded.blobs_at(7, 0).is_empty());
     }
 }

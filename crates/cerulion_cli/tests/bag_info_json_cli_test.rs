@@ -428,7 +428,10 @@ fn derived_flashback_captures_report_trigger_resume_and_sliced_mismatch() {
         json_nc["replayability"]["resume_saved_window"]["status"],
         "unsupported"
     );
-    assert_eq!(json_nc["limiting_reason"]["code"], "no_checkpoint");
+    assert_eq!(
+        json_nc["limiting_reason"]["code"],
+        "free_run_resume_unsupported"
+    );
     assert_eq!(json_nc["next_step"]["action"], "play_recorded_messages");
 }
 

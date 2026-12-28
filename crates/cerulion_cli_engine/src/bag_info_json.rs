@@ -1080,7 +1080,7 @@ fn read_trace_summary(
                 executed_nodes.insert(node_id.clone());
             }
         }
-        if rec.record_type == RECORD_TYPE_STEP_BOUNDARY {
+        if rec.record_type == RECORD_TYPE_STEP_BOUNDARY && rank_node_ids.is_some() {
             rank_first_steps.entry(rank).or_insert(rec.step);
             rank_last_boundary_target_ns.insert(rank, rec.fire_time_ns);
         }
@@ -1838,7 +1838,11 @@ fn build_evidence(
             ..
         } => {
             let steps_desc = if rank_first_steps.is_empty() {
-                "no step boundaries".to_string()
+                if matches!(trace_manifests, TraceManifestsReading::Valid { .. }) {
+                    "no step boundaries".to_string()
+                } else {
+                    "per-rank boundaries not aggregated without valid trace manifests".to_string()
+                }
             } else {
                 let parts: Vec<String> = rank_first_steps
                     .iter()
@@ -2683,72 +2687,52 @@ fn evaluate_replayability(
                 }
             }
 
-            // When this file was produced by `bag slice` or `bag migrate`
-            // (`CaptureMetadataScope::SourceCapture`), `__cerulion/flashback.json`
-            // is copied verbatim from the source capture; replay does not gate
-            // on a copied `resimmable: false` verdict. Judge the current file
-            // using replay's own checks (`evaluate_without_flashback_verdict`).
-            if capture_scope == bag_cmd::CaptureMetadataScope::SourceCapture
-                && resimmable == Some(false)
-            {
-                return evaluate_without_flashback_verdict(
-                    play_recorded_messages,
-                    starts_at_step_0,
-                    min_first_step,
-                    is_free_run,
-                    worker_rank_count,
-                    state_coverage,
-                    anchor_check,
-                );
-            }
-
+            // `anchor.resimmable` is advisory recorder evidence; replay never
+            // gates on it. For both own and copied (`bag slice` / `bag migrate`)
+            // manifests, first preserve every refusal established from the bag
+            // itself. If no bag check refuses, report the applicable neutral
+            // mode as `unknown` rather than `unsupported` or `supported`, and
+            // never branch on `resimmable_reason` prose.
             match resimmable {
                 Some(false) => {
-                    let fallback = if !embedded && !starts_at_step_0 {
-                        "No checkpoint is embedded in this mid-run capture, so the saved window cannot be resumed."
+                    let (mut rep, lim) = evaluate_without_flashback_verdict(
+                        play_recorded_messages,
+                        starts_at_step_0,
+                        min_first_step,
+                        is_free_run,
+                        worker_rank_count,
+                        state_coverage,
+                        anchor_check,
+                    );
+                    let applicable = if starts_at_step_0 {
+                        &mut rep.rerun_from_start
                     } else {
-                        "Capture manifest marks this capture as not resimmable."
+                        &mut rep.resume_saved_window
                     };
-                    let why = manifest_reason.unwrap_or(fallback).to_string();
-                    let code = if !embedded && !starts_at_step_0 {
-                        "no_checkpoint"
-                    } else {
-                        "flashback_not_resimmable"
-                    };
-                    let (rerun_from_start, resume_saved_window) = if starts_at_step_0 {
-                        (
-                            ModeAssessment {
-                                status: CapabilityStatus::Unsupported,
-                                reason: why.clone(),
-                            },
-                            ModeAssessment {
-                                status: CapabilityStatus::Unsupported,
-                                reason: "No usable mid-run checkpoint; capture begins at step 0 and is marked not resimmable.".to_string(),
-                            },
-                        )
-                    } else {
-                        (
-                            ModeAssessment {
-                                status: CapabilityStatus::Unsupported,
-                                reason: format!(
-                                    "Recorded scheduler trace begins at step {min_first_step}, not step 0."
-                                ),
-                            },
-                            ModeAssessment {
-                                status: CapabilityStatus::Unsupported,
-                                reason: why.clone(),
-                            },
-                        )
+                    if applicable.status != CapabilityStatus::Supported {
+                        return (rep, lim);
+                    }
+                    let quoted = manifest_reason
+                        .map(|r| format!(" Recorded reason: \"{r}\"."))
+                        .unwrap_or_default();
+                    let scope_prefix =
+                        if capture_scope == bag_cmd::CaptureMetadataScope::SourceCapture {
+                            "Copied capture manifest records `resimmable: false`"
+                        } else {
+                            "Capture manifest records `resimmable: false`"
+                        };
+                    let reason = format!(
+                        "{scope_prefix}; replay does not gate on this verdict, and whether neutral re-execution runs cannot be established from the bag alone because the verdict may reflect a frame missing only for `--verify`, recorder-only evidence, or a refusal replay repeats.{quoted}"
+                    );
+                    *applicable = ModeAssessment {
+                        status: CapabilityStatus::Unknown,
+                        reason: reason.clone(),
                     };
                     (
-                        ReplayabilityReport {
-                            play_recorded_messages,
-                            rerun_from_start,
-                            resume_saved_window,
-                        },
+                        rep,
                         Some(LimitingReason {
-                            code: code.to_string(),
-                            message: why,
+                            code: "flashback_resimmable_false".to_string(),
+                            message: reason,
                         }),
                     )
                 }
@@ -5655,9 +5639,25 @@ mod tests {
         let report = bag_info_report(&migrated, None).expect("report migrated");
         assert_eq!(
             report.replayability.rerun_from_start.status,
-            CapabilityStatus::Supported,
-            "migrated bag must not be blocked by copied source-capture resimmable: false: {:?}",
+            CapabilityStatus::Unknown,
+            "migrated bag with copied resimmable=false must report rerun_from_start=unknown (neither unsupported nor supported): {:?}",
             report.replayability.rerun_from_start
+        );
+        assert_eq!(
+            report.next_step.action,
+            NextStepAction::Resim,
+            "migrated bag with copied resimmable=false must offer neutral --resim all without --verify: {:?}",
+            report.next_step
+        );
+        assert!(
+            !report
+                .next_step
+                .command
+                .as_deref()
+                .unwrap_or("")
+                .contains("--verify"),
+            "migrated bag with copied resimmable=false must not recommend --verify: {:?}",
+            report.next_step.command
         );
     }
 
@@ -6824,6 +6824,202 @@ mod tests {
                 .any(|u| u.contains("legacy") && u.contains("materializ")),
             "unknowns must note skipped legacy materialization: {:?}",
             report.unknowns
+        );
+    }
+
+    #[test]
+    fn r6_step0_capture_resimmable_false_frame_gap_reports_unknown_not_unsupported_or_verify() {
+        let mut inputs = base_inputs();
+        inputs.flashback = FlashbackFullReading::Present(Box::new(FlashbackManifestFull {
+            causes: vec![FlashbackCauseRaw {
+                kind: "manual".to_string(),
+                subject: "operator".to_string(),
+                detail: "manual".to_string(),
+            }],
+            anchor: Some(FlashbackAnchorRaw {
+                embedded: Some(true),
+                step: Some(0),
+                complete: Some(1),
+                nodes: Some(1),
+                resimmable: Some(false),
+                resimmable_reason: Some(
+                    "this capture's frames on '/test_graph/n1/imu' begin at sequence 2, but its trace resumes at step 0; `cerulion bag play --resim all --verify` cannot judge it."
+                        .to_string(),
+                ),
+                resim_covered_through_ns: None,
+                ..FlashbackAnchorRaw::default()
+            }),
+            ..FlashbackManifestFull::default()
+        }));
+        let report = evaluate_bag_info(inputs);
+        assert_eq!(
+            report.replayability.rerun_from_start.status,
+            CapabilityStatus::Unknown,
+            "step-0 capture with resimmable=false must report rerun_from_start=unknown, not unsupported: {:?}",
+            report.replayability.rerun_from_start
+        );
+        assert_eq!(
+            report.next_step.action,
+            NextStepAction::Resim,
+            "must offer neutral --resim all, not playback or --verify: {:?}",
+            report.next_step
+        );
+        let cmd = report.next_step.command.as_deref().unwrap_or("");
+        assert!(
+            cmd.contains("--resim all") && !cmd.contains("--verify"),
+            "recommended command must be neutral --resim all without --verify: {cmd}"
+        );
+    }
+
+    #[test]
+    fn r6_sliced_mid_run_capture_copied_resimmable_false_reports_unknown_not_supported() {
+        let mut inputs = base_inputs();
+        inputs.capture_scope = bag_cmd::CaptureMetadataScope::SourceCapture;
+        inputs.trace = TraceReading::Present {
+            records: 20,
+            departure_records: 0,
+            rank_first_steps: BTreeMap::from([(0, 40)]),
+            rank_last_boundary_target_ns: BTreeMap::from([(0, 4_000_000_000)]),
+        };
+        inputs.anchor_check = AnchorCheckReading::Verified {
+            anchor_step: 39,
+            restored_nodes: 2,
+        };
+        inputs.flashback = FlashbackFullReading::Present(Box::new(FlashbackManifestFull {
+            causes: vec![FlashbackCauseRaw {
+                kind: "manual".to_string(),
+                subject: "operator".to_string(),
+                detail: "manual".to_string(),
+            }],
+            anchor: Some(FlashbackAnchorRaw {
+                embedded: Some(true),
+                step: Some(39),
+                complete: Some(2),
+                nodes: Some(2),
+                resimmable: Some(false),
+                resimmable_reason: Some(
+                    "recorder observed TraceLapped while reading the trace ring".to_string(),
+                ),
+                resim_covered_through_ns: Some(4_000_000_000),
+                ..FlashbackAnchorRaw::default()
+            }),
+            ..FlashbackManifestFull::default()
+        }));
+        let report = evaluate_bag_info(inputs);
+        assert_eq!(
+            report.replayability.resume_saved_window.status,
+            CapabilityStatus::Unknown,
+            "copied resimmable=false must report resume_saved_window=unknown, not supported: {:?}",
+            report.replayability.resume_saved_window
+        );
+        assert_eq!(
+            report.next_step.action,
+            NextStepAction::Resim,
+            "must offer neutral --resim all without --verify: {:?}",
+            report.next_step
+        );
+        let cmd = report.next_step.command.as_deref().unwrap_or("");
+        assert!(
+            cmd.contains("--resim all") && !cmd.contains("--verify"),
+            "recommended command must omit --verify: {cmd}"
+        );
+    }
+
+    #[test]
+    fn r6_capture_resimmable_false_with_bag_refusal_stays_unsupported() {
+        let mut inputs = base_inputs();
+        inputs.trace = TraceReading::Present {
+            records: 5,
+            departure_records: 0,
+            rank_first_steps: BTreeMap::new(),
+            rank_last_boundary_target_ns: BTreeMap::new(),
+        };
+        inputs.flashback = FlashbackFullReading::Present(Box::new(FlashbackManifestFull {
+            causes: vec![FlashbackCauseRaw {
+                kind: "manual".to_string(),
+                subject: "operator".to_string(),
+                detail: "manual".to_string(),
+            }],
+            anchor: Some(FlashbackAnchorRaw {
+                embedded: Some(false),
+                step: None,
+                complete: Some(0),
+                nodes: Some(1),
+                resimmable: Some(false),
+                resimmable_reason: Some("no step boundary".to_string()),
+                resim_covered_through_ns: None,
+                ..FlashbackAnchorRaw::default()
+            }),
+            ..FlashbackManifestFull::default()
+        }));
+        let report = evaluate_bag_info(inputs);
+        assert_eq!(
+            report.replayability.rerun_from_start.status,
+            CapabilityStatus::Unsupported
+        );
+        assert_eq!(
+            report.replayability.resume_saved_window.status,
+            CapabilityStatus::Unsupported
+        );
+    }
+
+    #[test]
+    fn r6_missing_manifests_with_many_distinct_ranks_bounds_rank_maps_and_evidence() {
+        use cerulion_bag::{BagWriter, BagWriterConfig, TopicSchema};
+        use cerulion_core::wire::WireHeader;
+
+        let dir = tempfile::tempdir().expect("tempdir");
+        let path = dir.path().join("r6_many_unvalidated_ranks.mcap");
+        let schema_hash = 0x1111_2222_3333_4444u64;
+        let topics = [TopicSchema {
+            topic: "/test_graph/n1/imu".to_string(),
+            schema_name: "sensor_msgs/Imu".to_string(),
+            schema_hash,
+            wire_fixed_size: 8,
+        }];
+        let mut writer =
+            BagWriter::create(&path, BagWriterConfig::default(), &topics).expect("create bag");
+        let mut frame = vec![0u8; WireHeader::SIZE + 8];
+        let mut hdr = WireHeader::new(schema_hash, 1, 10_000_000);
+        hdr.total_size = frame.len() as u32;
+        hdr.write_to_buf(&mut frame);
+        writer
+            .write_message("/test_graph/n1/imu", 1, 10_000_000, 10_000_000, &[&frame])
+            .expect("write frame");
+        for rank in 1u32..=50u32 {
+            let mut rec = boundary_rec(rank as u64, 10_000_000 * rank as u64);
+            rec.reserved = rank;
+            writer
+                .write_scheduler_trace(rank, rec.fire_time_ns, rec.fire_time_ns, &rec)
+                .expect("write trace");
+        }
+        writer
+            .write_attachment(
+                cerulion_bagd::GRAPH_YAML_ATTACHMENT,
+                "application/yaml",
+                10_000_000,
+                10_000_000,
+                r3_valid_graph_yaml().as_bytes(),
+            )
+            .expect("write graph");
+        writer.finalize().expect("finalize");
+
+        let report = bag_info_report(&path, None).expect("report");
+        let trace_ev = report
+            .evidence
+            .iter()
+            .find(|e| e.source == cerulion_bag::SCHEDULER_TRACE_TOPIC)
+            .expect("scheduler trace evidence");
+        assert!(
+            !trace_ev.detail.contains("rank 25 starts at step"),
+            "evidence must not list unvalidated ranks when manifests are absent: {}",
+            trace_ev.detail
+        );
+        assert!(
+            trace_ev.detail.len() < 256,
+            "evidence detail must stay bounded without valid manifests (len={}): {}",
+            trace_ev.detail.len(),
+            trace_ev.detail
         );
     }
 }
