@@ -463,3 +463,58 @@ fn rcp2_operator_clear_refusal_precedes_the_http_token_check() {
     assert_eq!(out.status.code(), Some(1));
     assert!(String::from_utf8_lossy(&out.stderr).contains("bearer token"));
 }
+
+/// docs/rcp.md, RCP version switch: under RCP 1, `--http` without a token refuses with the
+/// missing-token error before the manifest is read. The manifest path is a FIFO with no writer,
+/// so a read of it would block instead of returning.
+#[cfg(unix)]
+#[test]
+#[serial]
+fn rcp1_http_without_token_refuses_before_reading_the_manifest() {
+    use std::io::Read;
+    let dir = tempfile::tempdir().unwrap();
+    let fifo = dir.path().join("stalled.yaml");
+    assert!(Command::new("mkfifo")
+        .arg(&fifo)
+        .status()
+        .unwrap()
+        .success());
+    let receipts = dir.path().join("state/receipts.jsonl");
+    for val in [None, Some("1")] {
+        let mut c = bin_cmd(&fifo, &receipts, val.map(OsStr::new));
+        c.arg("--http")
+            .env_remove("CERULION_RCP_TOKEN")
+            .stdin(Stdio::null())
+            .stdout(Stdio::piped())
+            .stderr(Stdio::piped());
+        let mut child = c.spawn().unwrap();
+        let start = std::time::Instant::now();
+        let status = loop {
+            if let Some(st) = child.try_wait().unwrap() {
+                break st;
+            }
+            if start.elapsed() > Duration::from_secs(10) {
+                let _ = child.kill();
+                let _ = child.wait();
+                panic!("RCP 1 ({val:?}) --http without a token blocked reading the manifest");
+            }
+            std::thread::sleep(Duration::from_millis(20));
+        };
+        let mut err = String::new();
+        child
+            .stderr
+            .take()
+            .unwrap()
+            .read_to_string(&mut err)
+            .unwrap();
+        assert_eq!(status.code(), Some(1), "{err}");
+        assert!(
+            err.contains("the HTTP transport needs a bearer token: set CERULION_RCP_TOKEN"),
+            "{err}"
+        );
+        assert!(
+            !err.contains("manifest") && !err.contains("stalled.yaml"),
+            "{err}"
+        );
+    }
+}

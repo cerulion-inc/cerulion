@@ -364,14 +364,19 @@ fn init_tracing() {
 
 async fn run(args: Args, rcp: Rcp) -> Result<(), RcpdError> {
     let manifest = args.manifest.unwrap_or_default();
-    // The RCP 2 operator-clear refusal is checked before the HTTP token, so
-    // that combination gets its documented one-line refusal and exit 2. A
-    // manifest that fails to load keeps the earlier order: a missing token is
+    // Under RCP 1 the HTTP token is checked before any manifest or graph
+    // I/O, as it was before the RCP switch. Under RCP 2 the manifest is
+    // loaded first, so the operator-clear refusal comes before the HTTP
+    // token and gets its documented one-line refusal and exit 2. A manifest
+    // that fails to load keeps the earlier order: a missing token is
     // reported first.
+    if !rcp.is_v2() && args.http.is_some() {
+        BearerToken::from_env_value(std::env::var(TOKEN_ENV).ok())?;
+    }
     let loaded = match RcpManifest::load_full(&manifest) {
         Ok(loaded) => loaded,
         Err(e) => {
-            if args.http.is_some() {
+            if rcp.is_v2() && args.http.is_some() {
                 BearerToken::from_env_value(std::env::var(TOKEN_ENV).ok())?;
             }
             return Err(e);
