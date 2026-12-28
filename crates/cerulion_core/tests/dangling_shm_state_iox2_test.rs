@@ -54,11 +54,14 @@ fn transport_config(node_name: &str) -> TransportConfig {
     }
 }
 
-/// Run `call` on a helper thread and return its result and duration, or fail
-/// the test when it is still running after [`WATCHDOG`]. The helper thread is
-/// what lets a spinning call fail the test instead of hanging it; a panic in
-/// `call` is raised again here.
-fn bounded<T: Send + 'static>(call: impl FnOnce() -> T + Send + 'static) -> (T, Duration) {
+/// Run `call` on a helper thread and return its result and duration, or run
+/// `on_timeout` and fail the test when it is still running after [`WATCHDOG`].
+/// The helper thread is what lets a spinning call fail the test instead of
+/// hanging it; a panic in `call` is raised again here.
+fn bounded_with_cleanup<T: Send + 'static>(
+    call: impl FnOnce() -> T + Send + 'static,
+    on_timeout: impl FnOnce(),
+) -> (T, Duration) {
     let (done, finished) = std::sync::mpsc::channel();
     let worker = std::thread::spawn(move || {
         let start = Instant::now();
@@ -76,9 +79,16 @@ fn bounded<T: Send + 'static>(call: impl FnOnce() -> T + Send + 'static) -> (T, 
             Ok(_) => unreachable!("the worker sends before it returns"),
         },
         Err(std::sync::mpsc::RecvTimeoutError::Timeout) => {
+            on_timeout();
             panic!("the call was still running after {WATCHDOG:?}: it spins instead of failing")
         }
     }
+}
+
+/// Run `call` on a helper thread and return its result and duration, or fail
+/// the test when it is still running after [`WATCHDOG`].
+fn bounded<T: Send + 'static>(call: impl FnOnce() -> T + Send + 'static) -> (T, Duration) {
+    bounded_with_cleanup(call, || {})
 }
 
 fn registered_nodes(config: &Config) -> usize {
@@ -370,8 +380,9 @@ mod unfinished_service_cleanup {
     use std::io::{BufRead, BufReader, Read, Write};
     use std::os::unix::fs::{MetadataExt, PermissionsExt};
     use std::path::{Path, PathBuf};
-    use std::process::{Child, Command, Stdio};
-    use std::sync::mpsc;
+    use std::process::{Child, ChildStderr, ChildStdout, Command, ExitStatus, Stdio};
+    use std::sync::{mpsc, Arc, Mutex};
+    use std::thread::JoinHandle;
     use std::time::Duration;
 
     use cerulion_core::testing::iceoryx_test_config;
@@ -393,21 +404,146 @@ mod unfinished_service_cleanup {
     /// strictly shorter than the outer 20 s [`super::WATCHDOG`].
     const CHILD_READY_TIMEOUT: Duration = Duration::from_secs(10);
 
+    #[derive(Clone, Default)]
+    struct ChildDiagnostics {
+        status: Option<ExitStatus>,
+        stdout: String,
+        stderr: String,
+    }
+
+    struct ChildState {
+        child: Option<Child>,
+        stdout_thread: Option<JoinHandle<String>>,
+        stderr_thread: Option<JoinHandle<String>>,
+        diagnostics: ChildDiagnostics,
+    }
+
+    impl ChildState {
+        fn new(child: Child) -> Self {
+            Self {
+                child: Some(child),
+                stdout_thread: None,
+                stderr_thread: None,
+                diagnostics: ChildDiagnostics::default(),
+            }
+        }
+
+        /// Kill the child, reap it with `wait()`, then join both drain threads
+        /// and retain their captured diagnostics. Idempotent across explicit
+        /// teardown, `Drop`, and watchdog timeout cleanup.
+        fn kill_reap_and_join(&mut self) -> ChildDiagnostics {
+            if let Some(mut child) = self.child.take() {
+                let _ = child.kill();
+                self.diagnostics.status = child.wait().ok();
+            }
+            if let Some(handle) = self.stdout_thread.take() {
+                self.diagnostics.stdout = handle.join().unwrap_or_default();
+            }
+            if let Some(handle) = self.stderr_thread.take() {
+                self.diagnostics.stderr = handle.join().unwrap_or_default();
+            }
+            self.diagnostics.clone()
+        }
+    }
+
+    #[derive(Clone, Default)]
+    struct ChildReaper {
+        children: Arc<Mutex<Vec<Arc<Mutex<ChildState>>>>>,
+    }
+
+    impl ChildReaper {
+        fn register(&self, state: Arc<Mutex<ChildState>>) {
+            let mut children = self
+                .children
+                .lock()
+                .unwrap_or_else(std::sync::PoisonError::into_inner);
+            children.push(state);
+        }
+
+        fn kill_and_wait_all(&self) {
+            let states: Vec<Arc<Mutex<ChildState>>> = {
+                let children = self
+                    .children
+                    .lock()
+                    .unwrap_or_else(std::sync::PoisonError::into_inner);
+                children.clone()
+            };
+            for state in states {
+                let mut inner = state
+                    .lock()
+                    .unwrap_or_else(std::sync::PoisonError::into_inner);
+                inner.kill_reap_and_join();
+            }
+        }
+    }
+
     struct ChildGuard {
-        child: Child,
+        state: Arc<Mutex<ChildState>>,
     }
 
     impl ChildGuard {
-        fn kill_and_wait(&mut self) {
-            let _ = self.child.kill();
-            let _ = self.child.wait();
+        fn new(child: Child, reaper: &ChildReaper) -> Self {
+            let state = Arc::new(Mutex::new(ChildState::new(child)));
+            reaper.register(Arc::clone(&state));
+            Self { state }
+        }
+
+        fn take_stdio(&self) -> (ChildStdout, ChildStderr) {
+            let mut inner = self
+                .state
+                .lock()
+                .unwrap_or_else(std::sync::PoisonError::into_inner);
+            let child = inner
+                .child
+                .as_mut()
+                .expect("child handle must be present before taking stdio");
+            let stdout = child.stdout.take().expect("capture child stdout");
+            let stderr = child.stderr.take().expect("capture child stderr");
+            (stdout, stderr)
+        }
+
+        fn set_stdout_thread(&self, handle: JoinHandle<String>) {
+            let mut inner = self
+                .state
+                .lock()
+                .unwrap_or_else(std::sync::PoisonError::into_inner);
+            inner.stdout_thread = Some(handle);
+        }
+
+        fn set_stderr_thread(&self, handle: JoinHandle<String>) {
+            let mut inner = self
+                .state
+                .lock()
+                .unwrap_or_else(std::sync::PoisonError::into_inner);
+            inner.stderr_thread = Some(handle);
+        }
+
+        fn kill_and_wait(&mut self) -> ChildDiagnostics {
+            let mut inner = self
+                .state
+                .lock()
+                .unwrap_or_else(std::sync::PoisonError::into_inner);
+            inner.kill_reap_and_join()
         }
     }
 
     impl Drop for ChildGuard {
         fn drop(&mut self) {
-            self.kill_and_wait();
+            let _ = self.kill_and_wait();
         }
+    }
+
+    fn bounded_with_children<T: Send + 'static>(
+        call: impl FnOnce(ChildReaper) -> T + Send + 'static,
+    ) -> (T, Duration) {
+        let reaper = ChildReaper::default();
+        let watchdog_reaper = reaper.clone();
+        super::bounded_with_cleanup(
+            move || call(reaper),
+            move || {
+                watchdog_reaper.kill_and_wait_all();
+            },
+        )
     }
 
     struct PermissionRestoreGuard {
@@ -477,7 +613,12 @@ mod unfinished_service_cleanup {
         found
     }
 
-    fn spawn_child_and_wait_ready(config_path: &Path, topic: &str, mode: &str) -> ChildGuard {
+    fn spawn_child_and_wait_ready(
+        reaper: &ChildReaper,
+        config_path: &Path,
+        topic: &str,
+        mode: &str,
+    ) -> ChildGuard {
         let exe = std::env::current_exe().expect("locate current test executable");
         let child = Command::new(exe)
             .arg("--exact")
@@ -493,17 +634,21 @@ mod unfinished_service_cleanup {
             .spawn()
             .expect("spawn child test process");
 
-        // Guard the child immediately so any panic, timeout, or early return reaps it.
-        let mut guard = ChildGuard { child };
-        let stdout = guard.child.stdout.take().expect("capture child stdout");
-        let mut stderr = guard.child.stderr.take().expect("capture child stderr");
+        // Guard the child immediately and register it with the watchdog reaper
+        // so any panic, readiness failure, timeout, or outer watchdog firing
+        // kills, reaps, and joins both drain threads through the same path.
+        let mut guard = ChildGuard::new(child, reaper);
+        let (stdout, mut stderr) = guard.take_stdio();
 
         // Drain stderr continuously so a noisy child cannot block on a full pipe.
         let stderr_thread = std::thread::spawn(move || {
             let mut stderr_buf = String::new();
-            let _ = stderr.read_to_string(&mut stderr_buf);
+            if let Err(err) = stderr.read_to_string(&mut stderr_buf) {
+                stderr_buf.push_str(&format!("[stderr read error: {err}]\n"));
+            }
             stderr_buf
         });
+        guard.set_stderr_thread(stderr_thread);
 
         let (ready_tx, ready_rx) = mpsc::channel();
         let stdout_thread = std::thread::spawn(move || {
@@ -523,7 +668,10 @@ mod unfinished_service_cleanup {
                             captured_stdout.push_str(&line);
                         }
                     }
-                    Err(_) => break,
+                    Err(err) => {
+                        captured_stdout.push_str(&format!("[stdout read error: {err}]\n"));
+                        break;
+                    }
                 }
             }
             if !signaled {
@@ -531,23 +679,22 @@ mod unfinished_service_cleanup {
             }
             captured_stdout
         });
+        guard.set_stdout_thread(stdout_thread);
 
         match ready_rx.recv_timeout(CHILD_READY_TIMEOUT) {
             Ok(true) => guard,
             Ok(false) => {
-                let status = guard.child.wait().expect("wait for failed child");
-                let captured_stdout = stdout_thread.join().unwrap_or_default();
-                let stderr_buf = stderr_thread.join().unwrap_or_default();
+                let diag = guard.kill_and_wait();
                 panic!(
-                    "child exited before signaling ready (status={status:?})\nstdout:\n{captured_stdout}\nstderr:\n{stderr_buf}"
+                    "child exited or closed stdout before signaling ready (status={:?})\nstdout:\n{}\nstderr:\n{}",
+                    diag.status, diag.stdout, diag.stderr
                 );
             }
             Err(err) => {
-                guard.kill_and_wait();
-                let captured_stdout = stdout_thread.join().unwrap_or_default();
-                let stderr_buf = stderr_thread.join().unwrap_or_default();
+                let diag = guard.kill_and_wait();
                 panic!(
-                    "child failed to signal ready within {CHILD_READY_TIMEOUT:?} ({err:?})\nstdout:\n{captured_stdout}\nstderr:\n{stderr_buf}"
+                    "child failed to signal ready within {CHILD_READY_TIMEOUT:?} ({err:?}, status={:?})\nstdout:\n{}\nstderr:\n{}",
+                    diag.status, diag.stdout, diag.stderr
                 );
             }
         }
@@ -600,7 +747,7 @@ mod unfinished_service_cleanup {
     #[test]
     #[serial]
     fn dead_node_cleanup_reclaims_unfinished_service_file_so_a_new_node_can_create_it() {
-        super::bounded(|| {
+        bounded_with_children(|reaper| {
             let temp = tempfile::tempdir().expect("create isolated tempdir");
             let cfg = isolated_temp_config(temp.path());
             let config_path = temp.path().join("iox2_config.json");
@@ -611,7 +758,7 @@ mod unfinished_service_cleanup {
             .expect("write config file");
 
             let topic = "unfinished_service_cleanup_reclaim";
-            let mut child = spawn_child_and_wait_ready(&config_path, topic, "create");
+            let mut child = spawn_child_and_wait_ready(&reaper, &config_path, topic, "create");
             child.kill_and_wait();
 
             let service_files = find_files_with_suffix(temp.path(), ".service");
@@ -687,7 +834,7 @@ mod unfinished_service_cleanup {
     #[test]
     #[serial]
     fn dead_node_cleanup_never_removes_a_live_creators_service_file() {
-        super::bounded(|| {
+        bounded_with_children(|reaper| {
             let temp = tempfile::tempdir().expect("create isolated tempdir");
             let cfg = isolated_temp_config(temp.path());
             let config_path = temp.path().join("iox2_config.json");
@@ -712,7 +859,7 @@ mod unfinished_service_cleanup {
                 .expect("live creator creates service");
 
             // Another process opens the same service (acquiring a service tag) and is killed.
-            let mut dead_peer = spawn_child_and_wait_ready(&config_path, topic, "open");
+            let mut dead_peer = spawn_child_and_wait_ready(&reaper, &config_path, topic, "open");
             dead_peer.kill_and_wait();
 
             let service_files = find_files_with_suffix(temp.path(), ".service");
