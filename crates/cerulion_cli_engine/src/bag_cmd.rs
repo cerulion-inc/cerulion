@@ -919,7 +919,7 @@ pub fn display_schema_name(channel: &ChannelScan, reading: &SchemaReading) -> St
 // Scan (zero-copy)
 // ---------------------------------------------------------------------------
 
-fn bag_err(path: &Path, what: &str, e: BagError) -> CliError {
+pub(crate) fn bag_err(path: &Path, what: &str, e: BagError) -> CliError {
     CliError::Validation(format!("{what} '{}': {e}", path.display()))
 }
 

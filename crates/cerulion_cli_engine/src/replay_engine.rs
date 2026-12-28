@@ -7817,11 +7817,13 @@ pub(crate) fn precheck_bag_for_resim(
 
     // Free-run `--verify` feeds every consumed edge by recorded read identity
     // (`plan_bag_side_admissions` + `replay_feed::plan_feeds`) when the
-    // recording carries read identity (`trace_format >= 8`). Check the bag-only
-    // preconditions first; full feed admission requires workspace node metadata
-    // (`ConsumeMode` and trigger policy from `factories`), so `--verify`
-    // support cannot be established from the bag alone when any rank consumes
-    // an edge.
+    // recording carries read identity (`trace_format >= 8`). Replay loads the
+    // rank input tables before checking `consumes`, so a missing or unusable
+    // `inputs` table refuses `--verify` even when no edge is consumed. When
+    // `consumes` is true, check per-stage staging rows and then report
+    // `--verify` as unknown (dropping the unbounded read-log census) because
+    // full feed admission requires workspace node metadata (`ConsumeMode` and
+    // trigger policy from `factories`).
     let identity_recorded = recorder_records_read_identity_at(recorder);
     let consumes = plans
         .iter()
@@ -7829,7 +7831,6 @@ pub(crate) fn precheck_bag_for_resim(
     if out.verify_only_refusal.is_none()
         && coordination == CoordinationMode::FreeRun
         && identity_recorded
-        && consumes
     {
         match load_recorded_input_tables(&trace) {
             Err(refusal) => {
@@ -7838,39 +7839,14 @@ pub(crate) fn precheck_bag_for_resim(
                     refusal.detail
                 ));
             }
-            Ok((recorded_inputs, _producer_tokens, rims)) => {
-                if rims.per_edge.is_none() {
-                    out.verify_only_refusal = Some(
-                        "the bag states no per-stage staging rows, so no read can be placed on the stage that staged it"
-                            .to_string(),
-                    );
-                } else {
-                    for plan in &plans {
-                        if rank_consumed_topics(plan).is_empty() {
-                            continue;
-                        }
-                        match collect_rank_read_log(
-                            &trace,
-                            plan.rank(),
-                            &rank_tables,
-                            &recorded_inputs,
-                            kind_width,
-                            None,
-                            u64::MAX,
-                        ) {
-                            Ok(ReadLogCensus::Collected(_)) => {}
-                            Ok(ReadLogCensus::Declined(cause)) => {
-                                out.verify_only_refusal =
-                                    Some(declined_census_detail(plan.rank(), cause));
-                                break;
-                            }
-                            Err(e) => {
-                                out.verify_only_refusal = Some(e.to_string());
-                                break;
-                            }
-                        }
-                    }
-                    if out.verify_only_refusal.is_none() {
+            Ok((_recorded_inputs, _producer_tokens, rims)) => {
+                if consumes {
+                    if rims.per_edge.is_none() {
+                        out.verify_only_refusal = Some(
+                            "the bag states no per-stage staging rows, so no read can be placed on the stage that staged it"
+                                .to_string(),
+                        );
+                    } else {
                         out.verify_only_unknown = Some(
                             "Free-run `--verify` feeds every consumed edge by recorded read identity (`plan_feeds`), which requires node metadata (`ConsumeMode` and trigger policy) from the workspace build and read-identity frame admission; `--verify` support is unknown from the bag alone, while neutral `--resim all` is unaffected."
                                 .to_string(),

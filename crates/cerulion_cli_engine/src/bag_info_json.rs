@@ -610,11 +610,6 @@ pub struct BagInfoInputs {
     /// (free-run read-identity feed admission), so `--verify` is not
     /// recommended while neutral `--resim all` is unaffected.
     pub verify_only_unknown: Option<String>,
-    /// Set when this build cannot read the bag because of a reader limit
-    /// (`UnsupportedWireHeader`, `LegacyUpgrade`, or compression
-    /// `LimitExceeded` / `Unsupported`), rather than file truncation or
-    /// corruption.
-    pub reader_limit: Option<String>,
     /// Whether `__cerulion/recorder.json` omitted `node_external` (driver
     /// classification then depends on the workspace build being replayed).
     pub driver_stamp_absent: bool,
@@ -631,12 +626,6 @@ fn is_reader_limit_bag_error(err: &cerulion_bag::BagError) -> bool {
                 ..
             }
     )
-}
-
-fn reader_limit_scan(completeness: String, finalized: bool) -> BagScan {
-    let mut scan = unfinalized_scan(completeness);
-    scan.finalized = finalized;
-    scan
 }
 
 fn unfinalized_scan(completeness: String) -> BagScan {
@@ -662,118 +651,88 @@ pub fn bag_info_report(path: &Path, schemas_dir: Option<&Path>) -> CliResult<Bag
     // Run `reader.completeness()` BEFORE `scan_bag`: a bag with a readable
     // footer and a corrupted compressed/uncompressed chunk would otherwise fail
     // inside `scan_bag` with exit 1 instead of producing a torn-tail JSON report.
-    // Classify typed reader limits (`UnsupportedWireHeader`, `LegacyUpgrade`,
-    // compression `LimitExceeded` / `Unsupported`) as `reader_limit`, never as
-    // a torn or unfinalized recording.
-    let (mut scan, completeness_status, reader_limit) = match reader.completeness() {
+    // Typed reader limits (`UnsupportedWireHeader`, `LegacyUpgrade`,
+    // compression `LimitExceeded` / `Unsupported`) propagate out with the exact
+    // same error text and exit code as human `bag info`, rather than returning
+    // a partial JSON report.
+    let (mut scan, completeness_status) = match reader.completeness() {
         Ok(BagCompleteness::Finalized) if reader.has_readable_footer() => {
-            match reader.legacy_wire_header_topics() {
-                Err(ref e) if is_reader_limit_bag_error(e) => {
-                    let why = e.to_string();
-                    (
-                        reader_limit_scan(format!("FINALIZED (reader limit: {why})"), true),
-                        CompletenessStatus::Finalized,
-                        Some(why),
-                    )
+            match bag_cmd::scan_bag(&reader, path) {
+                Ok(s) if s.finalized => (s, CompletenessStatus::Finalized),
+                Ok(mut s) => {
+                    s.finalized = false;
+                    (s, CompletenessStatus::NotFinalized)
                 }
-                _ => match bag_cmd::scan_bag(&reader, path) {
-                    Ok(s) if s.finalized => (s, CompletenessStatus::Finalized, None),
-                    Ok(mut s) => {
-                        s.finalized = false;
-                        (s, CompletenessStatus::NotFinalized, None)
-                    }
-                    Err(e) => (
-                        unfinalized_scan(format!("TORN TAIL ({e})")),
-                        CompletenessStatus::TornTail,
-                        None,
-                    ),
-                },
+                Err(e) => return Err(e),
             }
         }
         Ok(BagCompleteness::Finalized) => (
             unfinalized_scan("NOT FINALIZED - no readable summary footer".to_string()),
             CompletenessStatus::NotFinalized,
-            None,
         ),
         Ok(BagCompleteness::TruncatedAtChunkBoundary) => (
             unfinalized_scan(
                 "TRUNCATED at a chunk boundary - the recorder never finalized it".to_string(),
             ),
             CompletenessStatus::TruncatedAtChunkBoundary,
-            None,
         ),
-        Ok(BagCompleteness::TornTail(ref e)) if is_reader_limit_bag_error(e) => {
-            let why = e.to_string();
-            let has_footer = reader.has_readable_footer();
-            let status = if has_footer {
-                CompletenessStatus::Finalized
-            } else {
-                CompletenessStatus::Unreadable
-            };
-            let detail = if has_footer {
-                format!("FINALIZED (reader limit: {why})")
-            } else {
-                format!("READER LIMIT ({why})")
-            };
-            (reader_limit_scan(detail, has_footer), status, Some(why))
+        // A reader limit only fails `bag info` when the bag has a readable
+        // footer, because only then does `scan_bag` walk the frames. Without a
+        // footer, human `bag info` reports the completeness state and exits 0,
+        // so the JSON report does the same instead of failing.
+        Ok(BagCompleteness::TornTail(e)) if is_reader_limit_bag_error(&e) => {
+            if reader.has_readable_footer() {
+                bag_cmd::scan_bag(&reader, path)?;
+                return Err(bag_cmd::bag_err(path, "cannot walk the frames of bag", e));
+            }
+            (
+                unfinalized_scan(format!("TORN TAIL ({e})")),
+                CompletenessStatus::TornTail,
+            )
+        }
+        Err(e) if is_reader_limit_bag_error(&e) => {
+            if reader.has_readable_footer() {
+                bag_cmd::scan_bag(&reader, path)?;
+                return Err(bag_cmd::bag_err(path, "cannot walk the frames of bag", e));
+            }
+            (
+                unfinalized_scan(format!("UNREADABLE ({e})")),
+                CompletenessStatus::Unreadable,
+            )
         }
         Ok(BagCompleteness::TornTail(e)) => (
             unfinalized_scan(format!("TORN TAIL ({e})")),
             CompletenessStatus::TornTail,
-            None,
         ),
         Ok(other) => (
             unfinalized_scan(format!("{other:?}")),
             CompletenessStatus::NotFinalized,
-            None,
         ),
-        Err(ref e) if is_reader_limit_bag_error(e) => {
-            let why = e.to_string();
-            let has_footer = reader.has_readable_footer();
-            let status = if has_footer {
-                CompletenessStatus::Finalized
-            } else {
-                CompletenessStatus::Unreadable
-            };
-            let detail = if has_footer {
-                format!("FINALIZED (reader limit: {why})")
-            } else {
-                format!("READER LIMIT ({why})")
-            };
-            (reader_limit_scan(detail, has_footer), status, Some(why))
-        }
         Err(e) => (
             unfinalized_scan(format!("UNREADABLE ({e})")),
             CompletenessStatus::Unreadable,
-            None,
         ),
     };
 
-    let readable = scan.finalized && reader_limit.is_none();
-    // Attachments are read through the summary's attachment index, which a
-    // reader limit on the channel frames does not affect. Read them whenever
-    // the summary footer is readable so a reader-limit bag does not report
-    // its attachments as unreadable because the bag is not finalized.
-    let attachments_readable = scan.finalized;
     let capture_scope = bag_cmd::CaptureMetadataScope::read(&reader);
     let catalog = reader.schema_catalog();
-    if readable {
+    if scan.finalized {
         bag_cmd::apply_earlier_hashes(&mut scan, &reader, catalog.as_ref(), schemas_dir);
     }
 
-    let flashback = read_flashback_full(&reader, attachments_readable);
-    let coverage = bag_cmd::read_record_coverage(&reader, attachments_readable);
-    let state_coverage = bag_cmd::read_state_coverage(&reader, attachments_readable);
-    let state_rings = bag_cmd::read_state_rings(&reader, attachments_readable);
-    let (graph, mut parsed_graph) = read_graph_attachment(&reader, attachments_readable);
+    let flashback = read_flashback_full(&reader, scan.finalized);
+    let coverage = bag_cmd::read_record_coverage(&reader, scan.finalized);
+    let state_coverage = bag_cmd::read_state_coverage(&reader, scan.finalized);
+    let state_rings = bag_cmd::read_state_rings(&reader, scan.finalized);
+    let (graph, mut parsed_graph) = read_graph_attachment(&reader, scan.finalized);
     if let Some(cfg) = parsed_graph.as_mut() {
         // Match `replay_cmd.rs` step 4: lift `ros2:` entries out before
         // `DriverStamp::admit`, `classify_topics`, and `precheck_bag_for_resim`.
         let _ = cfg.take_ros2_nodes();
     }
     let (coordination, mut recorder_refusal, trace_format, mut recorder_info, driver_stamp) =
-        read_recorder_contract(&reader, path, attachments_readable);
-    let driver_stamp_absent = readable
+        read_recorder_contract(&reader, path, scan.finalized);
+    let driver_stamp_absent = scan.finalized
         && matches!(
             driver_stamp,
             crate::replay_engine::RecordedDriverStamp::Absent
@@ -794,21 +753,28 @@ pub fn bag_info_report(path: &Path, schemas_dir: Option<&Path>) -> CliResult<Bag
             }
         }
     }
-    let (trace_manifests, rank_node_ids) = read_trace_manifests(&reader, attachments_readable);
+    let (trace_manifests, rank_node_ids) = read_trace_manifests(&reader, scan.finalized);
     let (trace, _executed_nodes, unproven_final_step) = read_trace_summary(
         &reader,
-        readable,
+        scan.finalized,
         rank_node_ids.as_deref(),
         coordination.as_ref(),
         trace_format,
     );
+
+    let (frame_validity, earlier_hash_remap_bytes) = if scan.finalized {
+        read_frame_validity(&reader, &scan)
+    } else {
+        (FrameValiditySummary::default(), 0)
+    };
+    let legacy_materializes = scan.legacy_upgrade_bytes > 0 || earlier_hash_remap_bytes > 0;
 
     let mut resim_precheck_refusal = None;
     let mut verify_only_refusal = None;
     let mut verify_only_unknown = None;
     let mut anchor_check = AnchorCheckReading::Unchecked;
 
-    if readable {
+    if scan.finalized {
         // Match `replay_cmd.rs` step 6: `__cerulion/env.json`, if present, must
         // be a JSON object.
         if let Err(e) = crate::replay_cmd::validate_env_attachment(&reader, path) {
@@ -816,7 +782,16 @@ pub fn bag_info_report(path: &Path, schemas_dir: Option<&Path>) -> CliResult<Bag
         }
     }
 
-    if readable && recorder_refusal.is_none() && resim_precheck_refusal.is_none() {
+    // Avoid materializing legacy 32-byte wire-header upgrades or earlier-hash
+    // remaps into an arena just to inspect a bag (`RecordedMessages::from_reader`
+    // calls `reader.user_frames()`). When legacy materialization is required,
+    // skip `precheck_bag_for_resim` and report re-execution as `unknown` (unless
+    // already over the 2 GiB cap or refused by a non-materializing gate).
+    if scan.finalized
+        && !legacy_materializes
+        && recorder_refusal.is_none()
+        && resim_precheck_refusal.is_none()
+    {
         if let (Some(cfg), Some(rank_tables)) = (parsed_graph.as_ref(), rank_node_ids.as_deref()) {
             if let Some(rank0_ids) = rank_tables.first() {
                 if matches!(trace, TraceReading::Present { .. }) {
@@ -859,11 +834,6 @@ pub fn bag_info_report(path: &Path, schemas_dir: Option<&Path>) -> CliResult<Bag
             }
         }
     }
-    let (frame_validity, earlier_hash_remap_bytes) = if readable {
-        read_frame_validity(&reader, &scan)
-    } else {
-        (FrameValiditySummary::default(), 0)
-    };
 
     Ok(evaluate_bag_info(BagInfoInputs {
         bag_path: path.display().to_string(),
@@ -887,7 +857,6 @@ pub fn bag_info_report(path: &Path, schemas_dir: Option<&Path>) -> CliResult<Bag
         resim_precheck_refusal,
         verify_only_refusal,
         verify_only_unknown,
-        reader_limit,
         driver_stamp_absent,
     }))
 }
@@ -1398,13 +1367,11 @@ pub fn evaluate_bag_info(inputs: BagInfoInputs) -> BagInfoReport {
         resim_precheck_refusal,
         verify_only_refusal,
         verify_only_unknown,
-        reader_limit,
         driver_stamp_absent,
     } = inputs;
 
-    let scanned = scan.finalized && reader_limit.is_none();
     let capture_coverage = matches!(&coverage, CoverageReading::Present(c) if c.window_capture);
-    let kind = if !scanned {
+    let kind = if !scan.finalized {
         BagKind::Unknown
     } else {
         match &flashback {
@@ -1417,7 +1384,7 @@ pub fn evaluate_bag_info(inputs: BagInfoInputs) -> BagInfoReport {
         }
     };
 
-    let summary = if scanned {
+    let summary = if scan.finalized {
         let channels: Vec<ChannelSummaryReport> = scan
             .channels
             .iter()
@@ -1455,10 +1422,9 @@ pub fn evaluate_bag_info(inputs: BagInfoInputs) -> BagInfoReport {
         detail: scan.completeness.clone(),
     };
 
-    let trigger = build_trigger(&flashback, capture_coverage, scanned);
+    let trigger = build_trigger(&flashback, capture_coverage, scan.finalized);
     let evidence = build_evidence(
         &scan,
-        reader_limit.as_deref(),
         capture_scope,
         &flashback,
         &coverage,
@@ -1473,7 +1439,6 @@ pub fn evaluate_bag_info(inputs: BagInfoInputs) -> BagInfoReport {
     );
     let (replayability, limiting_reason) = evaluate_replayability(
         &scan,
-        reader_limit.as_deref(),
         capture_scope,
         &frame_validity,
         &flashback,
@@ -1499,12 +1464,10 @@ pub fn evaluate_bag_info(inputs: BagInfoInputs) -> BagInfoReport {
         &replayability,
         verify_blocked,
         verify_only_unknown.as_deref(),
-        reader_limit.as_deref(),
         legacy_upgrade_exceeded,
     );
     let mut unknowns = build_unknowns(
         &scan,
-        reader_limit.as_deref(),
         capture_scope,
         capture_coverage,
         &trigger,
@@ -1516,6 +1479,7 @@ pub fn evaluate_bag_info(inputs: BagInfoInputs) -> BagInfoReport {
         unproven_final_step,
         verify_only_refusal.as_deref(),
         verify_only_unknown.as_deref(),
+        earlier_hash_remap_bytes,
         driver_stamp_absent,
     );
     if !bag_path_utf8
@@ -1644,7 +1608,6 @@ fn build_trigger(
 #[allow(clippy::too_many_arguments)]
 fn build_evidence(
     scan: &BagScan,
-    reader_limit: Option<&str>,
     capture_scope: bag_cmd::CaptureMetadataScope,
     flashback: &FlashbackFullReading,
     coverage: &CoverageReading,
@@ -1668,29 +1631,7 @@ fn build_evidence(
         }
     };
 
-    if let Some(limit) = reader_limit {
-        if scan.finalized {
-            items.push(EvidenceItem {
-                source: "mcap_footer".to_string(),
-                fact: "finalized".to_string(),
-                detail: "MCAP summary footer is readable.".to_string(),
-            });
-        }
-        items.push(EvidenceItem {
-            source: "mcap_reader".to_string(),
-            fact: "reader_limit".to_string(),
-            detail: format!(
-                "This build cannot scan the bag because of a reader limit ({limit}); the file is not torn or unfinalized."
-            ),
-        });
-        items.push(EvidenceItem {
-            source: "mcap_channels".to_string(),
-            fact: "unscanned".to_string(),
-            detail:
-                "User frames and channels were not scanned because this build hit a reader limit."
-                    .to_string(),
-        });
-    } else if scan.finalized {
+    if scan.finalized {
         items.push(EvidenceItem {
             source: "mcap_footer".to_string(),
             fact: "finalized".to_string(),
@@ -1823,13 +1764,8 @@ fn build_evidence(
             items.push(EvidenceItem {
                 source: cerulion_bagd::FLASHBACK_ATTACHMENT.to_string(),
                 fact: "index_unreadable".to_string(),
-                detail: if reader_limit.is_some() && scan.finalized {
-                    "Attachment index could not be read, so the flashback manifest was not inspected; this build hit a reader limit on the bag's frames."
-                        .to_string()
-                } else {
-                    "Attachment index is unreadable because the bag is not finalized."
-                        .to_string()
-                },
+                detail: "Attachment index is unreadable because the bag is not finalized."
+                    .to_string(),
             });
         }
     }
@@ -2086,7 +2022,6 @@ fn build_evidence(
 #[allow(clippy::too_many_arguments)]
 fn evaluate_replayability(
     scan: &BagScan,
-    reader_limit: Option<&str>,
     capture_scope: bag_cmd::CaptureMetadataScope,
     frame_validity: &FrameValiditySummary,
     flashback: &FlashbackFullReading,
@@ -2102,33 +2037,6 @@ fn evaluate_replayability(
     earlier_hash_remap_bytes: u64,
     resim_precheck_refusal: Option<&str>,
 ) -> (ReplayabilityReport, Option<LimitingReason>) {
-    if let Some(limit) = reader_limit {
-        let msg = format!(
-            "This build cannot read the bag because of a reader limit ({limit}); the file is not torn or unfinalized."
-        );
-        let report = ReplayabilityReport {
-            play_recorded_messages: ModeAssessment {
-                status: CapabilityStatus::Unsupported,
-                reason: msg.clone(),
-            },
-            rerun_from_start: ModeAssessment {
-                status: CapabilityStatus::Unsupported,
-                reason: msg.clone(),
-            },
-            resume_saved_window: ModeAssessment {
-                status: CapabilityStatus::Unsupported,
-                reason: msg.clone(),
-            },
-        };
-        return (
-            report,
-            Some(LimitingReason {
-                code: "reader_limit".to_string(),
-                message: msg,
-            }),
-        );
-    }
-
     if !scan.finalized {
         let report = ReplayabilityReport {
             play_recorded_messages: ModeAssessment {
@@ -2641,6 +2549,54 @@ fn evaluate_replayability(
 
     let starts_at_step_0 = rank_first_steps.get(&0).copied() == Some(0);
     let min_first_step = rank_first_steps.values().copied().min().unwrap_or(0);
+
+    // Gate 3.5: when the bag carries legacy 32-byte wire headers or earlier
+    // schema-hash remapped frames, inspection skips materializing the upgraded
+    // frame arena (`RecordedMessages::from_reader` / `reader.user_frames()`), so
+    // replay's frame-level precheck did not run and re-execution support is
+    // unknown rather than claimed supported.
+    if resim_materialize_bytes > 0 {
+        let msg = format!(
+            "Bag requires materializing {resim_materialize_bytes} byte(s) of legacy wire-header upgrades or earlier-hash remaps; inspection skipped building the upgraded frame arena, so re-execution support is unknown without running replay."
+        );
+        let (rerun_from_start, resume_saved_window) = if starts_at_step_0 {
+            (
+                ModeAssessment {
+                    status: CapabilityStatus::Unknown,
+                    reason: msg.clone(),
+                },
+                ModeAssessment {
+                    status: CapabilityStatus::Unsupported,
+                    reason: "Recorded trace begins at step 0; mid-run resume does not apply."
+                        .to_string(),
+                },
+            )
+        } else {
+            (
+                ModeAssessment {
+                    status: CapabilityStatus::Unsupported,
+                    reason: format!(
+                        "Recorded scheduler trace begins mid-run at step {min_first_step}, not step 0."
+                    ),
+                },
+                ModeAssessment {
+                    status: CapabilityStatus::Unknown,
+                    reason: msg.clone(),
+                },
+            )
+        };
+        return (
+            ReplayabilityReport {
+                play_recorded_messages,
+                rerun_from_start,
+                resume_saved_window,
+            },
+            Some(LimitingReason {
+                code: "legacy_materialization_skipped".to_string(),
+                message: msg,
+            }),
+        );
+    }
 
     // Gate 4: Flashback capture manifest verdict (when present) vs ordinary recording
     match flashback {
@@ -3199,18 +3155,9 @@ fn choose_next_step(
     replayability: &ReplayabilityReport,
     verify_blocked: bool,
     verify_only_unknown: Option<&str>,
-    reader_limit: Option<&str>,
     legacy_upgrade_exceeded: bool,
 ) -> NextStep {
     let quoted = format_cli_path_arg(bag_path);
-    if reader_limit.is_some() {
-        return NextStep {
-            action: NextStepAction::UpgradeOrMigrate,
-            command: None,
-            summary: "Open the bag with a Cerulion build that can read it; do not discard or re-record an intact file."
-                .to_string(),
-        };
-    }
     if replayability.rerun_from_start.status == CapabilityStatus::Supported
         || replayability.resume_saved_window.status == CapabilityStatus::Supported
     {
@@ -3254,8 +3201,8 @@ fn choose_next_step(
     } else if legacy_upgrade_exceeded {
         NextStep {
             action: NextStepAction::UpgradeOrMigrate,
-            command: bag_path_utf8.then(|| format!("cerulion bag migrate {quoted}")),
-            summary: "Migrate legacy wire headers in place (`cerulion bag migrate`) to fit within this build's in-memory upgrade cap; do not discard or re-record an intact file."
+            command: None,
+            summary: "Write a migrated copy into a new bag with `cerulion bag migrate` to fit within this build's in-memory upgrade cap (migration may refuse unupgradable frames, unmatched schema hashes, or damaged graph YAML; if migration refuses this bag, open it with a recording-era Cerulion build)."
                 .to_string(),
         }
     } else {
@@ -3292,7 +3239,6 @@ fn shell_quote_arg(s: &str) -> String {
 #[allow(clippy::too_many_arguments)]
 fn build_unknowns(
     scan: &BagScan,
-    reader_limit: Option<&str>,
     capture_scope: bag_cmd::CaptureMetadataScope,
     capture_coverage: bool,
     trigger: &TriggerReport,
@@ -3304,22 +3250,10 @@ fn build_unknowns(
     unproven_final_step: Option<UnprovenFinalStep>,
     verify_only_refusal: Option<&str>,
     verify_only_unknown: Option<&str>,
+    earlier_hash_remap_bytes: u64,
     driver_stamp_absent: bool,
 ) -> Vec<String> {
     let mut unknowns = Vec::new();
-
-    if let Some(limit) = reader_limit {
-        if scan.finalized {
-            unknowns.push(format!(
-                "User frame counts, topic list, and time span were not scanned because this build hit a reader limit ({limit}); attachment manifests were read from the summary's attachment index, but the scheduler trace was not."
-            ));
-        } else {
-            unknowns.push(format!(
-                "User frame counts, topic list, time span, and attachment manifests were not scanned because this build hit a reader limit ({limit})."
-            ));
-        }
-        return unknowns;
-    }
 
     if !scan.finalized {
         unknowns.push(
@@ -3367,6 +3301,17 @@ fn build_unknowns(
                 tail.step
             )),
         }
+    }
+
+    let legacy_materialize_bytes = scan
+        .legacy_upgrade_bytes
+        .saturating_add(earlier_hash_remap_bytes);
+    if legacy_materialize_bytes > 0
+        && legacy_materialize_bytes <= cerulion_bag::LEGACY_UPGRADE_CAP_BYTES as u64
+    {
+        unknowns.push(format!(
+            "Inspection skipped materializing {legacy_materialize_bytes} byte(s) of legacy wire-header upgrades or earlier-hash remaps; replay's frame-level precheck did not run."
+        ));
     }
 
     if driver_stamp_absent
@@ -3530,7 +3475,6 @@ mod tests {
             resim_precheck_refusal: None,
             verify_only_refusal: None,
             verify_only_unknown: None,
-            reader_limit: None,
             driver_stamp_absent: false,
         }
     }
@@ -4481,10 +4425,7 @@ mod tests {
             CapabilityStatus::Unsupported
         );
         assert_eq!(report.next_step.action, NextStepAction::UpgradeOrMigrate);
-        assert_eq!(
-            report.next_step.command.as_deref(),
-            Some("cerulion bag migrate test.mcap")
-        );
+        assert!(report.next_step.command.is_none());
     }
 
     #[test]
@@ -6232,9 +6173,9 @@ mod tests {
     }
 
     #[test]
-    fn unsupported_wire_header_reports_reader_limit_not_torn_tail_or_re_record() {
+    fn r5_real_torn_or_crc_damaged_bag_still_returns_json_report() {
         let dir = tempfile::tempdir().expect("tempdir");
-        let path = dir.path().join("wire_header_v7.mcap");
+        let path = dir.path().join("r5_crc_damaged.mcap");
         let trace = vec![boundary_rec(0, 10_000_000), fire_rec(0, 10_000_000, 0)];
         write_r3_bag(
             &path,
@@ -6244,69 +6185,26 @@ mod tests {
             &[],
             &[],
         );
-        // Patch every 20-byte SchemaDescriptor occurrence (data section and
-        // summary section) so its wire_header_version (bytes 18..20) becomes 7
-        // (unsupported by this build) while keeping both Schema records identical.
-        let needle = cerulion_bag::SchemaDescriptor::new(0x1234_5678_9abc_def0u64, 8).encode();
-        let mut patched_desc = needle;
-        patched_desc[18..20].copy_from_slice(&7u16.to_le_bytes());
+        // Corrupt a data byte inside the bag while keeping the MCAP footer
+        // readable so `reader.completeness()` reports a real CRC/torn-tail
+        // damage rather than a typed reader limit.
         let mut bytes = std::fs::read(&path).expect("read bag");
-        let mut patched_count = 0usize;
-        let mut idx = 0usize;
-        while let Some(rel) = bytes[idx..].windows(needle.len()).position(|w| w == needle) {
-            let pos = idx + rel;
-            bytes[pos..pos + needle.len()].copy_from_slice(&patched_desc);
-            idx = pos + needle.len();
-            patched_count += 1;
-        }
-        assert!(
-            patched_count >= 1,
-            "expected at least one SchemaDescriptor in bag"
-        );
-        // Zero `DataEnd.data_section_crc` (opcode 0x0f, u64 length 4, u32 crc)
-        // and `Footer.summary_crc` (4 bytes before the 8-byte trailing magic).
-        // In MCAP, CRC 0 means "not computed", so the bag remains a valid
-        // finalized MCAP and `legacy_wire_header_topics()` surfaces the typed
-        // `BagError::UnsupportedWireHeader { version: 7 }` reader limit.
-        let data_end_hdr: [u8; 9] = [0x0f, 4, 0, 0, 0, 0, 0, 0, 0];
-        let de_pos = bytes
-            .windows(data_end_hdr.len())
-            .rposition(|w| w == data_end_hdr)
-            .expect("locate DataEnd record");
-        bytes[de_pos + 9..de_pos + 13].copy_from_slice(&0u32.to_le_bytes());
-        let len = bytes.len();
-        bytes[len - 12..len - 8].copy_from_slice(&0u32.to_le_bytes());
-        std::fs::write(&path, &bytes).expect("write v7 bag");
+        let mid = bytes.len() / 2;
+        bytes[mid] ^= 0xff;
+        std::fs::write(&path, &bytes).expect("write damaged bag");
 
-        let report = bag_info_report(&path, None).expect("reader limit must return JSON report");
+        let report = bag_info_report(&path, None)
+            .expect("genuine CRC/torn-tail damage must still return a JSON report");
+        assert!(!report.finalized);
         assert!(
-            report.finalized,
-            "finalized bag with unsupported wire header must remain finalized=true; completeness={:?}, limiting_reason={:?}",
-            report.completeness,
-            report.limiting_reason
-        );
-        assert_ne!(
-            report.completeness.status,
-            CompletenessStatus::TornTail,
-            "unsupported wire header must not be reported as torn_tail: {:?}",
+            matches!(
+                report.completeness.status,
+                CompletenessStatus::TornTail | CompletenessStatus::Unreadable
+            ),
+            "expected torn_tail or unreadable for CRC-damaged bag, got {:?}",
             report.completeness
         );
-        assert_eq!(
-            report.limiting_reason.as_ref().map(|r| r.code.as_str()),
-            Some("reader_limit"),
-            "limiting_reason must be reader_limit: {:?}",
-            report.limiting_reason
-        );
-        assert_eq!(
-            report.next_step.action,
-            NextStepAction::UpgradeOrMigrate,
-            "reader limit must advise upgrade/migrate, not re-recording: {:?}",
-            report.next_step
-        );
-        assert!(
-            report.summary.total_frames.is_none(),
-            "unscanned reader-limit bag must report null total_frames, not 0"
-        );
+        assert_eq!(report.next_step.action, NextStepAction::ReRecord);
     }
 
     #[test]
@@ -6568,36 +6466,28 @@ mod tests {
     }
 
     #[test]
-    fn reader_limit_bag_reads_flashback_attachment_and_does_not_offer_migrate() {
+    fn r5_wire_header_v7_fails_identically_to_human_bag_info() {
         let dir = tempfile::tempdir().expect("tempdir");
-        let path = dir.path().join("wire_header_v7_flashback.mcap");
+        let path = dir.path().join("r5_wire_header_v7.mcap");
         let trace = vec![boundary_rec(0, 10_000_000), fire_rec(0, 10_000_000, 0)];
-        let flashback: &[u8] = br#"{"causes":[{"subject":"operator","detail":"test"}]}"#;
         write_r3_bag(
             &path,
             "/test_graph/n1/imu",
             r3_valid_graph_yaml(),
             &trace,
             &[],
-            &[(
-                cerulion_bagd::FLASHBACK_ATTACHMENT,
-                "application/json",
-                flashback,
-            )],
+            &[],
         );
         let needle = cerulion_bag::SchemaDescriptor::new(0x1234_5678_9abc_def0u64, 8).encode();
         let mut patched_desc = needle;
         patched_desc[18..20].copy_from_slice(&7u16.to_le_bytes());
         let mut bytes = std::fs::read(&path).expect("read bag");
-        let mut patched_count = 0usize;
         let mut idx = 0usize;
         while let Some(rel) = bytes[idx..].windows(needle.len()).position(|w| w == needle) {
             let pos = idx + rel;
             bytes[pos..pos + needle.len()].copy_from_slice(&patched_desc);
             idx = pos + needle.len();
-            patched_count += 1;
         }
-        assert!(patched_count >= 1, "expected a SchemaDescriptor in bag");
         let data_end_hdr: [u8; 9] = [0x0f, 4, 0, 0, 0, 0, 0, 0, 0];
         let de_pos = bytes
             .windows(data_end_hdr.len())
@@ -6608,40 +6498,332 @@ mod tests {
         bytes[len - 12..len - 8].copy_from_slice(&0u32.to_le_bytes());
         std::fs::write(&path, &bytes).expect("write v7 bag");
 
-        let report = bag_info_report(&path, None).expect("reader limit report");
-        assert!(report.finalized, "wire v7 bag stays finalized");
-        assert_eq!(
-            report.limiting_reason.as_ref().map(|r| r.code.as_str()),
-            Some("reader_limit")
+        let human_err = bag_cmd::bag_info(&path, None)
+            .expect_err("human bag info must fail on wire header v7")
+            .to_string();
+        let json_err = bag_info_report(&path, None)
+            .expect_err("bag info --json must fail on wire header v7 instead of partial report")
+            .to_string();
+        assert_eq!(json_err, human_err);
+    }
+
+    #[test]
+    fn r5_unsupported_compression_fails_identically_to_human_bag_info() {
+        let dir = tempfile::tempdir().expect("tempdir");
+        let src = dir.path().join("r5_src.mcap");
+        let path = dir.path().join("r5_lz4_chunk.mcap");
+        let trace = vec![boundary_rec(0, 10_000_000)];
+        write_r3_bag(
+            &src,
+            "/test_graph/n1/imu",
+            r3_valid_graph_yaml(),
+            &trace,
+            &[],
+            &[],
         );
-        for item in &report.evidence {
-            assert!(
-                !item.detail.contains("not finalized"),
-                "finalized reader-limit bag must not claim it is not finalized: {item:?}"
-            );
-            assert_ne!(
-                item.fact, "index_unreadable",
-                "readable attachment index must not be reported unreadable: {item:?}"
-            );
+        crate::bag_slice::bag_slice(
+            &src,
+            &path,
+            &crate::bag_slice::SliceOptions {
+                t0: None,
+                t1: None,
+                topics: Vec::new(),
+                compression: Some(cerulion_bag::ChunkCompression::Zstd { level: 3 }),
+            },
+        )
+        .expect("slice with zstd");
+
+        // Replace compression string "zstd" with unsupported "lz4 " in chunk
+        // header and chunk index, and zero DataEnd / summary CRCs.
+        let mut bytes = std::fs::read(&path).expect("read");
+        let mut patched = 0usize;
+        let mut idx = 0usize;
+        while let Some(rel) = bytes[idx..].windows(4).position(|w| w == b"zstd") {
+            let pos = idx + rel;
+            bytes[pos..pos + 4].copy_from_slice(b"lz4 ");
+            idx = pos + 4;
+            patched += 1;
         }
-        assert!(
-            report.evidence.iter().any(|e| {
-                e.source == cerulion_bagd::FLASHBACK_ATTACHMENT && e.fact == "present"
-            }),
-            "flashback attachment is readable through the summary index: {:?}",
-            report.evidence
+        assert!(patched >= 1, "expected zstd compression tag in bag");
+        let data_end_hdr: [u8; 9] = [0x0f, 4, 0, 0, 0, 0, 0, 0, 0];
+        let de_pos = bytes
+            .windows(data_end_hdr.len())
+            .rposition(|w| w == data_end_hdr)
+            .expect("locate DataEnd");
+        bytes[de_pos + 9..de_pos + 13].copy_from_slice(&0u32.to_le_bytes());
+        let len = bytes.len();
+        bytes[len - 12..len - 8].copy_from_slice(&0u32.to_le_bytes());
+        std::fs::write(&path, &bytes).expect("write lz4 bag");
+
+        let human_err = bag_cmd::bag_info(&path, None)
+            .expect_err("human bag info must fail on unsupported compression")
+            .to_string();
+        let json_err = bag_info_report(&path, None)
+            .expect_err("bag info --json must fail on unsupported compression")
+            .to_string();
+        assert_eq!(json_err, human_err);
+    }
+
+    #[test]
+    fn r5_unfinalized_unsupported_compression_still_returns_json_report() {
+        let dir = tempfile::tempdir().expect("tempdir");
+        let src = dir.path().join("r5_nofooter_src.mcap");
+        let zpath = dir.path().join("r5_nofooter_zstd.mcap");
+        let trace = vec![boundary_rec(0, 10_000_000)];
+        write_r3_bag(
+            &src,
+            "/test_graph/n1/imu",
+            r3_valid_graph_yaml(),
+            &trace,
+            &[],
+            &[],
         );
+        crate::bag_slice::bag_slice(
+            &src,
+            &zpath,
+            &crate::bag_slice::SliceOptions {
+                t0: None,
+                t1: None,
+                topics: Vec::new(),
+                compression: Some(cerulion_bag::ChunkCompression::Zstd { level: 3 }),
+            },
+        )
+        .expect("slice with zstd");
+        let mut bytes = std::fs::read(&zpath).expect("read");
+        let mut idx = 0usize;
+        while let Some(rel) = bytes[idx..].windows(4).position(|w| w == b"zstd") {
+            let pos = idx + rel;
+            bytes[pos..pos + 4].copy_from_slice(b"lz4 ");
+            idx = pos + 4;
+        }
+        // Drop the summary section from the Footer record on, and close the
+        // file with the trailing magic, as a recorder killed before finalize
+        // leaves it.
+        let magic: &[u8] = b"\x89MCAP0\r\n";
+        let footer = (bytes.len() / 2..bytes.len() - 8 - 20)
+            .rev()
+            .find(|&p| {
+                bytes[p] == 0x02
+                    && u64::from_le_bytes(bytes[p + 1..p + 9].try_into().unwrap()) == 20
+            })
+            .expect("locate Footer");
+        let mut cut = bytes[..footer].to_vec();
+        cut.extend_from_slice(magic);
+        let path = dir.path().join("r5_nofooter_lz4.mcap");
+        std::fs::write(&path, &cut).expect("write unfinalized lz4 bag");
+
+        let human =
+            bag_cmd::bag_info(&path, None).expect("human bag info reports an unfinalized bag");
+        assert!(
+            human.contains(
+                "TORN TAIL (bag chunk compression error: chunk uses unsupported compression"
+            ),
+            "human bag info reports the torn tail: {human}"
+        );
+        let report =
+            bag_info_report(&path, None).expect("an unfinalized bag still returns its JSON report");
+        assert!(!report.finalized);
+        assert_eq!(report.completeness.status, CompletenessStatus::TornTail);
+        assert!(report.completeness.detail.starts_with("TORN TAIL ("));
+    }
+
+    #[test]
+    fn r5_free_run_no_inputs_missing_inputs_table_refuses_verify() {
+        let dir = tempfile::tempdir().expect("tempdir");
+        let path = dir.path().join("r5_timer_no_inputs_bad_manifest.mcap");
+        let trace = vec![
+            boundary_rec(0, 10_000_000),
+            fire_rec(0, 10_000_000, 0),
+            boundary_rec(1, 20_000_000),
+        ];
+        // One-node timer graph with no consumed edges (`!consumes`).
+        let recorder = serde_json::json!({
+            "trace_format": 13,
+            "coordination": "free_run",
+            "node_external": { "n1": false }
+        });
+        // Manifest omits usable `inputs` table (`inputz` instead of `inputs`).
+        let bad_manifest = serde_json::json!({
+            "rank": 0,
+            "node_ids": ["n1"],
+            "inputz": { "n1": [] }
+        });
+        write_r3_bag(
+            &path,
+            "/test_graph/n1/imu",
+            r3_valid_graph_yaml(),
+            &trace,
+            &[],
+            &[
+                (
+                    cerulion_bagd::RECORDER_JSON_ATTACHMENT,
+                    "application/json",
+                    recorder.to_string().as_bytes(),
+                ),
+                (
+                    "__cerulion/trace_manifest_rank0.json",
+                    "application/json",
+                    bad_manifest.to_string().as_bytes(),
+                ),
+            ],
+        );
+
+        let report = bag_info_report(&path, None).expect("report");
+        assert_eq!(
+            report.replayability.rerun_from_start.status,
+            CapabilityStatus::Supported,
+            "neutral --resim all is unaffected: {:?}",
+            report.replayability.rerun_from_start
+        );
+        assert_eq!(
+            report.next_step.action,
+            NextStepAction::Resim,
+            "missing inputs table must block --verify even when no edge is consumed: {:?}",
+            report.next_step
+        );
+        let cmd = report.next_step.command.as_deref().unwrap_or("");
+        assert!(
+            cmd.contains("--resim all") && !cmd.contains("--verify"),
+            "recommended command must omit --verify: {cmd}"
+        );
+        assert!(
+            report
+                .unknowns
+                .iter()
+                .any(|u| u.contains("--verify") && u.contains("refuses")),
+            "unknowns must explain that --verify refuses the missing inputs table: {:?}",
+            report.unknowns
+        );
+    }
+
+    #[test]
+    fn r5_legacy_upgrade_cap_exceeded_omits_migrate_command_and_does_not_say_in_place() {
+        let mut inputs = base_inputs();
+        inputs.graph = GraphAttachmentReading::Absent;
+        inputs.trace = TraceReading::Present {
+            records: 0,
+            departure_records: 0,
+            rank_first_steps: BTreeMap::new(),
+            rank_last_boundary_target_ns: BTreeMap::new(),
+        };
+        inputs.trace_manifests = TraceManifestsReading::Missing;
+        inputs.scan.legacy_wire_header_topics = vec!["/imu".to_string()];
+        inputs.scan.legacy_upgrade_bytes = cerulion_bag::LEGACY_UPGRADE_CAP_BYTES as u64 + 1;
+
+        let report = evaluate_bag_info(inputs);
         assert_eq!(report.next_step.action, NextStepAction::UpgradeOrMigrate);
         assert!(
             report.next_step.command.is_none(),
-            "no migrate command for a bag this build cannot read: {:?}",
+            "must not emit an unchecked `cerulion bag migrate` command: {:?}",
             report.next_step
         );
         assert!(
-            !report.next_step.summary.contains("migrate"),
-            "bag migrate cannot read wire header version 7, so do not offer migrate: {:?}",
-            report.next_step
+            !report.next_step.summary.contains("in place"),
+            "bag migrate writes a new bag and never modifies in place: {:?}",
+            report.next_step.summary
         );
-        assert_eq!(report.report_version, REPORT_VERSION);
+        assert!(
+            report.next_step.summary.contains("new bag")
+                && report.next_step.summary.contains("recording-era"),
+            "summary must note new bag and recording-era alternative: {:?}",
+            report.next_step.summary
+        );
+    }
+
+    #[test]
+    fn r5_legacy_v1_bag_skips_materialization_and_reports_resim_unknown() {
+        use cerulion_bag::{BagWriter, BagWriterConfig, TopicSchema};
+
+        let dir = tempfile::tempdir().expect("tempdir");
+        let path = dir.path().join("r5_legacy_v1_resim.mcap");
+        let schema_hash = 0x1234_5678_9abc_def0u64;
+        let topics = vec![TopicSchema {
+            topic: "/test_graph/n1/imu".to_string(),
+            schema_name: "sensor_msgs/Imu".to_string(),
+            schema_hash,
+            wire_fixed_size: 8,
+        }];
+        let mut writer =
+            BagWriter::create(&path, BagWriterConfig::default(), &topics).expect("create bag");
+        // Build a valid 32-byte V1 wire frame (first 32 bytes of WireHeader + 8B payload).
+        let mut v2_buf = vec![0u8; cerulion_core::wire::WireHeader::SIZE];
+        let mut hdr = cerulion_core::wire::WireHeader::new(schema_hash, 1, 10_000_000);
+        hdr.total_size = (cerulion_core::wire::V1_HEADER_SIZE + 8) as u32;
+        hdr.write_to_buf(&mut v2_buf);
+        let mut v1_frame = Vec::with_capacity(cerulion_core::wire::V1_HEADER_SIZE + 8);
+        v1_frame.extend_from_slice(&v2_buf[..cerulion_core::wire::V1_HEADER_SIZE]);
+        v1_frame.extend_from_slice(&0u64.to_le_bytes());
+        writer
+            .write_message(
+                "/test_graph/n1/imu",
+                1,
+                10_000_000,
+                10_000_000,
+                &[&v1_frame],
+            )
+            .expect("write v1 frame");
+        let trace = [boundary_rec(0, 10_000_000), fire_rec(0, 10_000_000, 0)];
+        for (i, rec) in trace.iter().enumerate() {
+            writer
+                .write_scheduler_trace(i as u32, rec.fire_time_ns, rec.fire_time_ns, rec)
+                .expect("write trace");
+        }
+        writer
+            .write_attachment(
+                cerulion_bagd::GRAPH_YAML_ATTACHMENT,
+                "text/yaml",
+                0,
+                0,
+                r3_valid_graph_yaml().as_bytes(),
+            )
+            .expect("graph");
+        let manifest = serde_json::json!({ "rank": 0, "node_ids": ["n1"] });
+        writer
+            .write_attachment(
+                "__cerulion/trace_manifest_rank0.json",
+                "application/json",
+                0,
+                0,
+                manifest.to_string().as_bytes(),
+            )
+            .expect("manifest");
+        writer.finalize().expect("finalize");
+
+        // Patch SchemaDescriptor wire_header_version from 2 -> 1.
+        let needle = cerulion_bag::SchemaDescriptor::new(schema_hash, 8).encode();
+        let mut patched_desc = needle;
+        patched_desc[18..20].copy_from_slice(&1u16.to_le_bytes());
+        let mut bytes = std::fs::read(&path).expect("read");
+        let mut idx = 0usize;
+        while let Some(rel) = bytes[idx..].windows(needle.len()).position(|w| w == needle) {
+            let pos = idx + rel;
+            bytes[pos..pos + needle.len()].copy_from_slice(&patched_desc);
+            idx = pos + needle.len();
+        }
+        let data_end_hdr: [u8; 9] = [0x0f, 4, 0, 0, 0, 0, 0, 0, 0];
+        let de_pos = bytes
+            .windows(data_end_hdr.len())
+            .rposition(|w| w == data_end_hdr)
+            .expect("locate DataEnd");
+        bytes[de_pos + 9..de_pos + 13].copy_from_slice(&0u32.to_le_bytes());
+        let len = bytes.len();
+        bytes[len - 12..len - 8].copy_from_slice(&0u32.to_le_bytes());
+        std::fs::write(&path, &bytes).expect("write v1 bag");
+
+        let report = bag_info_report(&path, None).expect("report on legacy v1 bag");
+        assert_eq!(
+            report.replayability.rerun_from_start.status,
+            CapabilityStatus::Unknown,
+            "legacy v1 bag must skip arena materialization and report rerun unknown: {:?}",
+            report.replayability.rerun_from_start
+        );
+        assert!(
+            report
+                .unknowns
+                .iter()
+                .any(|u| u.contains("legacy") && u.contains("materializ")),
+            "unknowns must note skipped legacy materialization: {:?}",
+            report.unknowns
+        );
     }
 }
