@@ -62,20 +62,16 @@ const STORE_MAGIC: [u8; 8] = *b"CERPAIR\x01";
 // v5: `TrustStoreInner` gained `min_robot_epoch` and `pruned_before_ns` (the
 // monotonic revocation prune floor carried by `access-epoch:v3`). Both v3 and v4
 // files are migrated on load with `min_robot_epoch: 0` and `pruned_before_ns: 0`;
-// the next save writes v6.
+// the next save writes v5 (or v6 if an owner-revoked account has no revoked row).
 // v6: `TrustStoreInner` gained `owner_revoked_accounts` so `owner_revoke`
 // persists per account even when the target account has no access row yet.
-// v3, v4 and v5 files are migrated on load by populating
-// `owner_revoked_accounts` from every account with a revoked row; the next
-// save writes v6. A v5-only daemon refuses a v6 file with
-// `StoreCorrupt("unsupported format version")` without loading it or dropping
-// data. To roll back, keep a pre-upgrade v5 copy of the store file and its
-// matching `device_index.json` from the same moment, stop the daemon, restore
-// both files together, and keep the robot isolated from remote connections
-// (for example disconnected from the network) after starting the previous
-// daemon until owner revocations (checking accounts revoked while they had no
-// access row, which v5 cannot represent), device revocations, and the
-// allow-from-cloud setting are restored.
+// v3, v4 and v5 files are loaded by populating `owner_revoked_accounts` from
+// every account with a revoked row. Saves stay v5 unless an owner-revoked
+// account has no revoked row, in which case save writes v6. While the file is
+// v5, a previous daemon loads it unchanged. A v6 file is refused by a previous
+// daemon with `StoreCorrupt("unsupported format version")` and is left intact.
+// The next save writes v5 again once every owner-revoked account has a revoked
+// row or has been readmitted through `TrustStore::owner_readmit`.
 const STORE_FORMAT_VERSION: u16 = 6;
 const STORE_FORMAT_VERSION_V5: u16 = 5;
 const STORE_FORMAT_VERSION_V4: u16 = 4;
@@ -149,8 +145,22 @@ fn owner_revoked_accounts_from_rows(access_rows: &[AccessRow]) -> Vec<AccountId>
     accounts
 }
 
-/// The v5 body, kept only to migrate a v5 file (field order is the wire).
-#[derive(Deserialize)]
+impl TrustStoreInner {
+    /// Whether every account in `owner_revoked_accounts` has a revoked access
+    /// row, so a v5 file (which has no `owner_revoked_accounts`) keeps every
+    /// owner revocation in its rows.
+    fn can_encode_v5(&self) -> bool {
+        self.owner_revoked_accounts.iter().all(|account| {
+            self.access_rows
+                .iter()
+                .any(|row| &row.account == account && row.revoked)
+        })
+    }
+}
+
+/// The v5 body, used to load v5 files and to save as v5 when no rowless owner
+/// revocation exists (field order is the wire).
+#[derive(Serialize, Deserialize)]
 struct TrustStoreInnerV5 {
     store_version: u16,
     robot: RobotId,
@@ -170,6 +180,27 @@ struct TrustStoreInnerV5 {
 }
 
 impl TrustStoreInnerV5 {
+    /// Project the current inner state onto the v5 wire body.
+    fn from_inner(inner: &TrustStoreInner) -> Self {
+        TrustStoreInnerV5 {
+            store_version: STORE_FORMAT_VERSION_V5,
+            robot: inner.robot,
+            robot_transport_key: inner.robot_transport_key,
+            root_set: inner.root_set.clone(),
+            ownership: inner.ownership,
+            chassis_secret_hash: inner.chassis_secret_hash,
+            access_rows: inner.access_rows.clone(),
+            current_epoch: inner.current_epoch,
+            revoked_accounts: inner.revoked_accounts.clone(),
+            revoked_devices: inner.revoked_devices.clone(),
+            high_water_ns: inner.high_water_ns,
+            allow_cloud: inner.allow_cloud,
+            min_robot_epoch: inner.min_robot_epoch,
+            pruned_before_ns: inner.pruned_before_ns,
+            device_pruned_before_ns: inner.device_pruned_before_ns,
+        }
+    }
+
     /// Migrate a v5 store body to v6, seeding `owner_revoked_accounts` from any
     /// revoked access rows.
     fn migrate(self) -> TrustStoreInner {
@@ -449,10 +480,21 @@ impl TrustStore {
     }
 
     fn encode(&self, mac_key: &[u8]) -> Result<Vec<u8>, PairingError> {
-        let body = postcard::to_stdvec(&self.inner).map_err(ser_err)?;
+        let (version, body) = if self.inner.can_encode_v5() {
+            let v5 = TrustStoreInnerV5::from_inner(&self.inner);
+            (
+                STORE_FORMAT_VERSION_V5,
+                postcard::to_stdvec(&v5).map_err(ser_err)?,
+            )
+        } else {
+            (
+                STORE_FORMAT_VERSION,
+                postcard::to_stdvec(&self.inner).map_err(ser_err)?,
+            )
+        };
         let mut framed = Vec::with_capacity(HEADER_LEN + body.len() + TAG_LEN);
         framed.extend_from_slice(&STORE_MAGIC);
-        framed.extend_from_slice(&STORE_FORMAT_VERSION.to_le_bytes());
+        framed.extend_from_slice(&version.to_le_bytes());
         // Use the crate's checked length rule (never a silent `as u32` truncation
         // >4 GiB — a truncated body_len would desync the on-disk framing). Mirrors
         // `format::canonical::checked_len_u32` / `OVERFLOW_MSG`.
@@ -498,9 +540,9 @@ impl TrustStore {
             let rows = v3.access_rows.len();
             tracing::warn!(
                 rows,
-                "trust store migrated from format v3 to v6: every access row is now an \
+                "trust store migrated from format v3: every access row is now an \
                  account-wide row, allow-from-cloud is on, prune floor starts at 0, and \
-                 owner-revoked accounts are tracked per account; the next save writes v6"
+                 owner-revoked accounts are tracked per account"
             );
             return Ok(v3.migrate());
         }
@@ -510,8 +552,8 @@ impl TrustStore {
                 return Err(PairingError::StoreCorrupt("format version mismatch"));
             }
             tracing::warn!(
-                "trust store migrated from format v4 to v6: prune floor starts at 0 and \
-                 owner-revoked accounts are tracked per account; the next save writes v6"
+                "trust store migrated from format v4: prune floor starts at 0 and \
+                 owner-revoked accounts are tracked per account"
             );
             return Ok(v4.migrate());
         }
@@ -520,10 +562,6 @@ impl TrustStore {
             if v5.store_version != STORE_FORMAT_VERSION_V5 {
                 return Err(PairingError::StoreCorrupt("format version mismatch"));
             }
-            tracing::warn!(
-                "trust store migrated from format v5 to v6: owner-revoked accounts are now \
-                 tracked per account; the next save writes v6"
-            );
             return Ok(v5.migrate());
         }
         let inner: TrustStoreInner = postcard::from_bytes(body).map_err(ser_err)?;
@@ -3183,7 +3221,7 @@ mod owner_certificate_state_tests {
     }
 
     #[test]
-    fn a_v3_store_migrates_every_row_account_wide_in_order_and_saves_as_v6() {
+    fn a_v3_store_migrates_every_row_account_wide_in_order_and_saves_as_v5() {
         let mac = [0x33; 32];
         let dir = tempfile::tempdir().unwrap();
         let path = dir.path().join("trust.store");
@@ -3211,7 +3249,11 @@ mod owner_certificate_state_tests {
         );
         store.save(&mac).unwrap();
         let saved = std::fs::read(&path).unwrap();
-        assert_eq!(&saved[8..10], &6u16.to_le_bytes());
+        assert_eq!(&saved[8..10], &5u16.to_le_bytes());
+        let body_len = u32::from_le_bytes([saved[10], saved[11], saved[12], saved[13]]) as usize;
+        let v5_body: TrustStoreInnerV5 =
+            postcard::from_bytes(&saved[HEADER_LEN..HEADER_LEN + body_len]).unwrap();
+        assert_eq!(v5_body.store_version, STORE_FORMAT_VERSION_V5);
         let reloaded = TrustStore::load(&path, &mac).unwrap();
         assert_eq!(reloaded.access_rows(), store.access_rows());
         assert_eq!(reloaded.min_robot_epoch(), 0);
@@ -3310,7 +3352,7 @@ mod owner_certificate_state_tests {
     }
 
     #[test]
-    fn a_v4_store_migrates_with_zero_prune_floor_and_saves_as_v6() {
+    fn a_v4_store_migrates_with_zero_prune_floor_and_saves_as_v5() {
         let mac = [0x44; 32];
         let dir = tempfile::tempdir().unwrap();
         let path = dir.path().join("trust.store");
@@ -3328,7 +3370,7 @@ mod owner_certificate_state_tests {
         assert_eq!(store.access_rows()[1].expires_at_ns, Some(900));
         store.save(&mac).unwrap();
         let saved = std::fs::read(&path).unwrap();
-        assert_eq!(&saved[8..10], &6u16.to_le_bytes());
+        assert_eq!(&saved[8..10], &5u16.to_le_bytes());
         let reloaded = TrustStore::load(&path, &mac).unwrap();
         assert_eq!(reloaded.access_rows(), store.access_rows());
         assert_eq!(reloaded.min_robot_epoch(), 0);
@@ -3414,11 +3456,12 @@ mod owner_certificate_state_tests {
     }
 
     #[test]
-    fn a_v5_store_migrates_owner_revocations_and_saves_as_v6() {
+    fn a_v5_store_loads_owner_revocations_and_saves_as_v5() {
         let mac = [0x55; 32];
         let dir = tempfile::tempdir().unwrap();
         let path = dir.path().join("trust.store");
-        std::fs::write(&path, v5_file(&mac, 5)).unwrap();
+        let expected_v5 = v5_file(&mac, 5);
+        std::fs::write(&path, &expected_v5).unwrap();
         let store = TrustStore::load(&path, &mac).unwrap();
         assert_eq!(store.owner(), Some(OWNER));
         assert_eq!(store.current_epoch(), 5);
@@ -3427,9 +3470,11 @@ mod owner_certificate_state_tests {
         assert_eq!(store.device_pruned_before_ns(), 25);
         assert!(!store.allow_cloud());
         assert_eq!(store.inner.owner_revoked_accounts, vec![AccountId([6; 32])]);
+        assert_eq!(store.inner.store_version, STORE_FORMAT_VERSION);
         store.save(&mac).unwrap();
         let saved = std::fs::read(&path).unwrap();
-        assert_eq!(&saved[8..10], &6u16.to_le_bytes());
+        assert_eq!(&saved[8..10], &5u16.to_le_bytes());
+        assert_eq!(saved, expected_v5);
         let reloaded = TrustStore::load(&path, &mac).unwrap();
         assert_eq!(reloaded.access_rows(), store.access_rows());
         assert_eq!(
@@ -3572,5 +3617,142 @@ mod owner_certificate_state_tests {
             Some(laptop)
         );
         assert!(store.account_access(&guest, 51).is_some());
+    }
+
+    #[test]
+    fn fresh_store_saves_as_v5_and_round_trips() {
+        let mac = [0x61; 32];
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("trust.store");
+        let root = SigningKey::from_bytes(&[1; 32]);
+        let roots = RootSet::new(vec![PublicKey(root.verifying_key().to_bytes())], 1).unwrap();
+        let store = TrustStore::provision(RobotId([5; 32]), key(3), roots, b"chassis", 1)
+            .unwrap()
+            .with_path(&path);
+        assert_eq!(store.inner.store_version, STORE_FORMAT_VERSION);
+        store.save(&mac).unwrap();
+
+        let saved = std::fs::read(&path).unwrap();
+        assert_eq!(&saved[8..10], &5u16.to_le_bytes());
+        let body_len = u32::from_le_bytes([saved[10], saved[11], saved[12], saved[13]]) as usize;
+        let v5_body: TrustStoreInnerV5 =
+            postcard::from_bytes(&saved[HEADER_LEN..HEADER_LEN + body_len]).unwrap();
+        assert_eq!(v5_body.store_version, STORE_FORMAT_VERSION_V5);
+
+        let expected_body = postcard::to_stdvec(&V5Body {
+            store_version: STORE_FORMAT_VERSION_V5,
+            robot: store.inner.robot,
+            robot_transport_key: store.inner.robot_transport_key,
+            root_set: store.inner.root_set.clone(),
+            ownership: store.inner.ownership,
+            chassis_secret_hash: store.inner.chassis_secret_hash,
+            access_rows: store.inner.access_rows.clone(),
+            current_epoch: store.inner.current_epoch,
+            revoked_accounts: store.inner.revoked_accounts.clone(),
+            revoked_devices: store.inner.revoked_devices.clone(),
+            high_water_ns: store.inner.high_water_ns,
+            allow_cloud: store.inner.allow_cloud,
+            min_robot_epoch: store.inner.min_robot_epoch,
+            pruned_before_ns: store.inner.pruned_before_ns,
+            device_pruned_before_ns: store.inner.device_pruned_before_ns,
+        })
+        .unwrap();
+        let mut expected = Vec::new();
+        expected.extend_from_slice(&STORE_MAGIC);
+        expected.extend_from_slice(&5u16.to_le_bytes());
+        expected.extend_from_slice(&(expected_body.len() as u32).to_le_bytes());
+        expected.extend_from_slice(&expected_body);
+        expected.extend_from_slice(&crypto::hmac_sha256(&mac, &expected));
+        assert_eq!(saved, expected);
+
+        let reloaded = TrustStore::load(&path, &mac).unwrap();
+        assert_eq!(reloaded.robot_id(), store.robot_id());
+        assert_eq!(reloaded.robot_transport_key(), store.robot_transport_key());
+        assert_eq!(reloaded.ownership(), store.ownership());
+        assert_eq!(reloaded.inner.store_version, STORE_FORMAT_VERSION);
+        assert!(reloaded.inner.owner_revoked_accounts.is_empty());
+    }
+
+    #[test]
+    fn rowless_owner_revocation_saves_as_v6_and_readmit_returns_to_v5() {
+        let mac = [0x62; 32];
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("trust.store");
+        let root = SigningKey::from_bytes(&[1; 32]);
+        let roots = RootSet::new(vec![PublicKey(root.verifying_key().to_bytes())], 1).unwrap();
+        let mut store = TrustStore::provision(RobotId([5; 32]), key(3), roots, b"chassis", 1)
+            .unwrap()
+            .with_path(&path);
+        store
+            .claim(OWNER, b"chassis", PrincipalKind::Human, 10)
+            .unwrap();
+        store.save(&mac).unwrap();
+        assert_eq!(&std::fs::read(&path).unwrap()[8..10], &5u16.to_le_bytes());
+
+        let rowless_guest = AccountId([9; 32]);
+        store.owner_revoke(&OWNER, &rowless_guest).unwrap();
+        store.save(&mac).unwrap();
+        let saved_v6 = std::fs::read(&path).unwrap();
+        assert_eq!(&saved_v6[8..10], &6u16.to_le_bytes());
+
+        let mut reloaded = TrustStore::load(&path, &mac).unwrap();
+        assert_eq!(reloaded.inner.owner_revoked_accounts, vec![rowless_guest]);
+        assert!(reloaded.is_account_owner_revoked(&rowless_guest));
+
+        reloaded.owner_readmit(&OWNER, &rowless_guest).unwrap();
+        reloaded.save(&mac).unwrap();
+        let saved_v5 = std::fs::read(&path).unwrap();
+        assert_eq!(&saved_v5[8..10], &5u16.to_le_bytes());
+        let body_len =
+            u32::from_le_bytes([saved_v5[10], saved_v5[11], saved_v5[12], saved_v5[13]]) as usize;
+        let v5_body: TrustStoreInnerV5 =
+            postcard::from_bytes(&saved_v5[HEADER_LEN..HEADER_LEN + body_len]).unwrap();
+        assert_eq!(v5_body.store_version, STORE_FORMAT_VERSION_V5);
+
+        let after_readmit = TrustStore::load(&path, &mac).unwrap();
+        assert!(after_readmit.inner.owner_revoked_accounts.is_empty());
+        assert!(!after_readmit.is_account_owner_revoked(&rowless_guest));
+    }
+
+    #[test]
+    fn row_backed_owner_revocations_save_as_v5_regardless_of_order_or_duplicates() {
+        let mac = [0x63; 32];
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("trust.store");
+        let root = SigningKey::from_bytes(&[1; 32]);
+        let roots = RootSet::new(vec![PublicKey(root.verifying_key().to_bytes())], 1).unwrap();
+        let mut store = TrustStore::provision(RobotId([5; 32]), key(3), roots, b"chassis", 1)
+            .unwrap()
+            .with_path(&path);
+        store
+            .claim(OWNER, b"chassis", PrincipalKind::Human, 10)
+            .unwrap();
+        let guest_a = AccountId([6; 32]);
+        let guest_b = AccountId([7; 32]);
+        for (guest, dev) in [(guest_a, key(21)), (guest_b, key(22))] {
+            let pairing = VerifiedPairing::new(
+                guest,
+                Scope::CODE_PAIR_DEFAULT,
+                PrincipalKind::Human,
+                dev,
+                u64::MAX,
+                None,
+                20,
+            );
+            store
+                .establish_pairing(&pairing, PairingSource::StrongChain, None, 20, None)
+                .unwrap();
+            store.owner_revoke(&OWNER, &guest).unwrap();
+        }
+        // Reversed order + duplicates must still compare equal as sets and encode as v5.
+        store.inner.owner_revoked_accounts = vec![guest_b, guest_a, guest_b];
+        store.save(&mac).unwrap();
+        let saved = std::fs::read(&path).unwrap();
+        assert_eq!(&saved[8..10], &5u16.to_le_bytes());
+
+        let reloaded = TrustStore::load(&path, &mac).unwrap();
+        assert!(reloaded.inner.owner_revoked_accounts.contains(&guest_a));
+        assert!(reloaded.inner.owner_revoked_accounts.contains(&guest_b));
+        assert_eq!(reloaded.inner.owner_revoked_accounts.len(), 2);
     }
 }

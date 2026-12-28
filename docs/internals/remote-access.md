@@ -412,26 +412,14 @@ rollback) is `crates/cerulion_pairing/tests/chain_verify_test.rs`.
   by `(account, device)` and added the allow-from-cloud switch; format v5 added
   the monotonic revocation prune floor; format v6 added per-account
   `owner_revoked_accounts` so `owner_revoke` persists even for accounts with no
-  access row yet. A v3, v4, or v5 store is MIGRATED on load (MAC verified first,
-  one warning) and saved as v6 on the next write. Any other
-  version is REFUSED (the bump policy in `store.rs`). Downgrade is not
-  in-place: once a save writes v6, a v5 daemon refuses the file with
-  `StoreCorrupt("unsupported format version")` without loading it or dropping
-  data. To keep rollback possible, back up `<state_root>/remoted/trust_store`
-  and `<state_root>/remoted/device_index.json` together from the same moment
-  (mode 0600; see section 10) before upgrading or before the first v6 save;
-  restoring only `trust_store` leaves newer bindings in `device_index.json`,
-  which can fall back to an account-wide row. To roll back, stop the daemon,
-  restore both files together, and keep the robot isolated from remote
-  connections (for example disconnected from the network) when starting the
-  previous daemon until the lost security state is restored. Restoring the
-  backup discards every trust change made after the copy was taken: it can
-  re-admit a device or account revoked after the backup and turn the
-  allow-from-cloud switch back on if it was turned off after the backup. Before
-  allowing remote connections again, re-apply owner revocations (including
-  checking accounts revoked while they had no access row, which v5 cannot store
-  without `owner_revoked_accounts`), device revocations, and the
-  allow-from-cloud setting as it stood before the rollback.
+  access row yet. A v3 or v4 store is MIGRATED on load (MAC verified first, one
+  warning); v5 loads directly with no warning. Saves stay v5 unless an
+  owner-revoked account has no revoked row, in which case save writes v6. Any
+  other version is REFUSED (the bump policy in `store.rs`). While the file is
+  v5, a previous daemon loads it unchanged. A v6 file is refused by a previous
+  daemon with `StoreCorrupt("unsupported format version")` and is left intact.
+  The next save writes v5 again once every owner-revoked account has a revoked
+  row or has been readmitted through `TrustStore::owner_readmit`.
 - **Access rows are per device.** A row belongs to `(account, device)`; a new
   device of an account adds its own row and never rewrites another device's
   row, the owner row included. `device: None` is an account-wide row (the owner
