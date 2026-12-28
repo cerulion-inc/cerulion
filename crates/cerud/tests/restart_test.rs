@@ -399,7 +399,11 @@ fn run_command_gated_drops_admit_guard_before_waiting_for_child() {
     }
 
     let handle = std::thread::spawn(move || {
-        let script = format!("while [ ! -f '{release_path_str}' ]; do sleep 0.01; done");
+        // Redirect stdio to /dev/null and bound the loop so a failed test
+        // never leaks a background shell holding test output handles.
+        let script = format!(
+            "exec </dev/null >/dev/null 2>&1; i=0; while [ ! -f '{release_path_str}' ] && [ $i -lt 1000 ]; do sleep 0.01; i=$((i+1)); done"
+        );
         let cmd = argv(&["/bin/sh", "-c", &script]);
         let mut tx = Some(dropped_tx);
         let res = cerud::verbs::restart::run_command_gated(&cmd, &mut || {
@@ -411,6 +415,25 @@ fn run_command_gated_drops_admit_guard_before_waiting_for_child() {
         child_done_bg.store(true, Ordering::SeqCst);
         res
     });
+
+    // Always release and join the child even if an assertion panics, before
+    // `dir` is removed on scope exit.
+    struct ReleaseChildOnDrop {
+        release_file: std::path::PathBuf,
+        handle: Option<std::thread::JoinHandle<cerud::CerudResult<()>>>,
+    }
+    impl Drop for ReleaseChildOnDrop {
+        fn drop(&mut self) {
+            let _ = std::fs::write(&self.release_file, b"go");
+            if let Some(handle) = self.handle.take() {
+                let _ = handle.join();
+            }
+        }
+    }
+    let mut cleanup = ReleaseChildOnDrop {
+        release_file: release_file.clone(),
+        handle: Some(handle),
+    };
 
     // Guard must drop immediately after `Command::spawn()` while the child is
     // still blocked waiting for `release_file` to be created.
@@ -428,7 +451,13 @@ fn run_command_gated_drops_admit_guard_before_waiting_for_child() {
 
     // Release the child and verify `run_command_gated` waits for it to exit 0.
     std::fs::write(&release_file, b"go").unwrap();
-    handle.join().unwrap().expect("child command exits 0");
+    cleanup
+        .handle
+        .take()
+        .unwrap()
+        .join()
+        .unwrap()
+        .expect("child command exits 0");
     assert!(
         child_done.load(Ordering::SeqCst),
         "worker thread must finish once the child exits"

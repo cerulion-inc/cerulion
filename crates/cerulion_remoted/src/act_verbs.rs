@@ -531,9 +531,11 @@ pub(crate) const SHUTDOWN_LOCK_BOUND: Duration = Duration::from_millis(250);
 /// running child process (the guard is dropped right after `Command::spawn()`
 /// returns and before `child.wait()`). If this bound expires while an admitted
 /// guard is still held, [`DaemonShutdownGate::signal_async_within`] records
-/// the timeout in observable state, logs an error noting that
-/// spawn-before-teardown ordering could not be guaranteed, and returns `false`
-/// so teardown stays within `DEFAULT_HARD_EXIT`.
+/// the timeout in observable state, logs a single `tracing::error!` noting
+/// that spawn-before-teardown ordering could not be guaranteed, and returns
+/// `false` so teardown stays within `DEFAULT_HARD_EXIT`. Production callers
+/// (`BoundPlane::serve`) do not abort teardown on `false`, so that error log
+/// is the runtime record of the ordering limit.
 pub(crate) const RESTART_SPAWN_SETTLE_BOUND: Duration = Duration::from_secs(2);
 
 /// Poll interval while waiting asynchronously for an in-flight act-verb send

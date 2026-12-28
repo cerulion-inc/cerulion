@@ -84,6 +84,8 @@ pub struct OpsServer {
     /// the `engage-estop` safety floor)..
     receipts: Mutex<ReceiptLog>,
     admission_tracker: Option<Arc<dyn RequestAdmissionTracker>>,
+    #[cfg(any(test, feature = "test-seam"))]
+    before_decode_for_test: Option<Arc<dyn Fn() + Send + Sync>>,
 }
 
 impl OpsServer {
@@ -102,14 +104,35 @@ impl OpsServer {
             verbs,
             receipts: Mutex::new(receipts),
             admission_tracker: None,
+            #[cfg(any(test, feature = "test-seam"))]
+            before_decode_for_test: None,
         }
     }
 
-    /// Attach a [`RequestAdmissionTracker`] that observes accepted requests
-    /// from frame read through verb execution.
+    /// Attach a [`RequestAdmissionTracker`] that observes accepted sessions
+    /// from queue/read through verb execution.
     pub fn with_admission_tracker(mut self, tracker: Arc<dyn RequestAdmissionTracker>) -> Self {
         self.admission_tracker = Some(tracker);
         self
+    }
+
+    /// Test-only: invoke `hook` immediately after `protocol::read_frame`
+    /// returns and before decoding the request frame.
+    #[doc(hidden)]
+    #[cfg(any(test, feature = "test-seam"))]
+    pub fn with_before_decode_for_test(mut self, hook: Arc<dyn Fn() + Send + Sync>) -> Self {
+        self.before_decode_for_test = Some(hook);
+        self
+    }
+
+    /// Acquire a session-level admission guard from the attached
+    /// [`RequestAdmissionTracker`], if any, before queuing the session onto a
+    /// blocking worker so graceful shutdown drains do not observe a queued or
+    /// buffered session as idle.
+    pub fn begin_session_admission(&self) -> Option<RequestAdmissionGuard> {
+        self.admission_tracker
+            .as_ref()
+            .and_then(|t| t.on_frame_read())
     }
 
     /// Accept and fully serve connections one at a time until the listener
@@ -144,20 +167,45 @@ impl OpsServer {
     /// Serve one connection with an explicit per-session [`ExecutionContext`].
     pub fn serve_connection_with_context(
         &self,
+        conn: OpsConnection,
+        ctx: ExecutionContext,
+    ) -> CerudResult<()> {
+        self.serve_connection_with_admission(conn, ctx, None)
+    }
+
+    /// Serve one connection with an explicit per-session [`ExecutionContext`]
+    /// and an optional pre-acquired [`RequestAdmissionGuard`] (from
+    /// [`Self::begin_session_admission`]).
+    ///
+    /// Holding the admission guard across `handshake`, `read_frame`, and
+    /// `decode` ensures a session queued on the blocking pool or draining
+    /// buffered channel bytes after endpoint close is never treated as idle by
+    /// a shutdown drain, while dropping the guard right after `decode` when
+    /// `keep_for_verb` is `false` ensures shutdown never waits on an unrelated
+    /// slow verb.
+    pub fn serve_connection_with_admission(
+        &self,
         mut conn: OpsConnection,
         mut ctx: ExecutionContext,
+        mut admission_guard: Option<RequestAdmissionGuard>,
     ) -> CerudResult<()> {
+        if admission_guard.is_none() {
+            admission_guard = self.begin_session_admission();
+        }
         self.handshake(&mut conn)?;
         loop {
+            if admission_guard.is_none() {
+                admission_guard = self.begin_session_admission();
+            }
             let frame = match protocol::read_frame(&mut conn.stream) {
                 Ok(f) => f,
                 Err(CerudError::ConnectionClosed) => return Ok(()),
                 Err(e) => return Err(e),
             };
-            let mut admission_guard = self
-                .admission_tracker
-                .as_ref()
-                .and_then(|t| t.on_frame_read());
+            #[cfg(any(test, feature = "test-seam"))]
+            if let Some(hook) = &self.before_decode_for_test {
+                hook();
+            }
             let request: Request = protocol::decode(&frame)?;
             if !self
                 .admission_tracker
@@ -168,7 +216,7 @@ impl OpsServer {
             }
             ctx.request_read_at = Some(std::time::Instant::now());
             let response = self.handle_request(&conn.caller, &request, &ctx);
-            drop(admission_guard);
+            drop(admission_guard.take());
             let payload = protocol::encode(&response)?;
             protocol::write_frame(&mut conn.stream, &payload)?;
         }

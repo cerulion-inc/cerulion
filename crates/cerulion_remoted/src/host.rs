@@ -761,6 +761,8 @@ impl RemotePlane {
             on_rcpd_drain_start_for_test: None,
             #[cfg(any(test, feature = "test-seam"))]
             hold_engage_authz_for_test: None,
+            #[cfg(any(test, feature = "test-seam"))]
+            before_decode_for_test: None,
         })
     }
 }
@@ -784,6 +786,8 @@ pub struct BoundPlane {
     on_rcpd_drain_start_for_test: Option<tokio::sync::oneshot::Sender<()>>,
     #[cfg(any(test, feature = "test-seam"))]
     hold_engage_authz_for_test: Option<crate::authorizer::EngageAuthzHoldForTest>,
+    #[cfg(any(test, feature = "test-seam"))]
+    before_decode_for_test: Option<Arc<dyn Fn() + Send + Sync>>,
 }
 
 impl BoundPlane {
@@ -808,6 +812,15 @@ impl BoundPlane {
         release: std::sync::mpsc::Receiver<()>,
     ) -> Self {
         self.hold_engage_authz_for_test = Some(Arc::new(Mutex::new(Some((entered, release)))));
+        self
+    }
+
+    /// Invoke `hook` on the ops session worker immediately after
+    /// `protocol::read_frame` returns and before decoding the request frame
+    /// (where per-frame admission previously ran).
+    #[cfg(any(test, feature = "test-seam"))]
+    pub fn with_before_decode_for_test(mut self, hook: Arc<dyn Fn() + Send + Sync>) -> Self {
+        self.before_decode_for_test = Some(hook);
         self
     }
 
@@ -857,6 +870,8 @@ impl BoundPlane {
             on_rcpd_drain_start_for_test,
             #[cfg(any(test, feature = "test-seam"))]
             hold_engage_authz_for_test,
+            #[cfg(any(test, feature = "test-seam"))]
+            before_decode_for_test,
         } = self;
         // Principle #8: serving and outbound mirrors use the same iceoryx2 node
         // and the same device endpoint.
@@ -995,6 +1010,8 @@ impl BoundPlane {
             rcp,
             #[cfg(any(test, feature = "test-seam"))]
             hold_engage_authz_for_test,
+            #[cfg(any(test, feature = "test-seam"))]
+            before_decode_for_test,
             shutdown,
         )
         .await;
@@ -1062,8 +1079,15 @@ impl BoundPlane {
 }
 
 /// Set the daemon shutdown flag synchronously and wait asynchronously for any
-/// single in-flight send holding the lease lock within one shared deadline,
-/// without touching Tokio's blocking pool.
+/// single in-flight send holding the lease lock (up to `SHUTDOWN_LOCK_BOUND`)
+/// and any admitted `restart` `Command::spawn()` guard (up to
+/// `RESTART_SPAWN_SETTLE_BOUND`, 2 s), without touching Tokio's blocking pool.
+///
+/// Callers (`BoundPlane::serve`) do not abort teardown when this returns
+/// `false`: if a spawn guard remains held past 2 s, the single
+/// `tracing::error!` emitted by `DaemonShutdownGate` is the runtime record
+/// that spawn-before-teardown ordering could not be guaranteed, and teardown
+/// continues inside `DEFAULT_HARD_EXIT`.
 async fn signal_daemon_shutdown(gate: crate::act_verbs::DaemonShutdownGate) -> bool {
     gate.signal_async().await
 }

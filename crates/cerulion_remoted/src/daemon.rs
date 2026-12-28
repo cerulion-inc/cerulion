@@ -444,6 +444,10 @@ pub async fn run(
 /// sweep + an isolated SHM root and observe a mid-session revoke EVICT through the SAME
 /// `.with_demand_authorizer(classify)` wiring `run` uses. `#[doc(hidden)]`, not a public
 /// API. A host embeds [`crate::RemotePlane`] instead.
+///
+/// This test seam does not attach the daemon shutdown gate (`DaemonShutdownGate`)
+/// used in production by `BoundPlane::serve`; daemon shutdown gating behavior is
+/// tested through [`crate::RemotePlane::daemon`] (`daemon_plane`).
 #[doc(hidden)]
 #[allow(clippy::too_many_arguments)]
 pub async fn serve_endpoint(
@@ -480,6 +484,8 @@ pub async fn serve_endpoint(
         sweep_interval,
         base,
         Some(config.rcp.clone()),
+        #[cfg(any(test, feature = "test-seam"))]
+        None,
         #[cfg(any(test, feature = "test-seam"))]
         None,
         shutdown,
@@ -584,6 +590,9 @@ pub(crate) async fn serve_core(
     #[cfg(any(test, feature = "test-seam"))] hold_engage_authz_for_test: Option<
         crate::authorizer::EngageAuthzHoldForTest,
     >,
+    #[cfg(any(test, feature = "test-seam"))] before_decode_for_test: Option<
+        Arc<dyn Fn() + Send + Sync>,
+    >,
     shutdown: impl std::future::Future<Output = ()>,
 ) -> (Result<(), RemotedError>, Option<CoreTeardown>) {
     let shared =
@@ -670,6 +679,8 @@ pub(crate) async fn serve_core(
                 engage_in_flight.clone(),
                 #[cfg(any(test, feature = "test-seam"))]
                 hold_engage_authz_for_test,
+                #[cfg(any(test, feature = "test-seam"))]
+                before_decode_for_test,
             )?
             .with_serving_holds(serving_holds),
         );

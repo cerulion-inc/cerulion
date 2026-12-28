@@ -2007,3 +2007,126 @@ async fn daemon_shutdown_deletes_mcp_session_when_clear_sync_is_cut_off() {
     bounded("desk close", desk.close()).await;
     rcpd.stop().await;
 }
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+#[serial]
+async fn daemon_shutdown_drains_engage_estop_held_before_decode_after_frame_read() {
+    use std::sync::atomic::Ordering;
+
+    const ROBOT_SEED_PREDECODE: u8 = 0x9B;
+    const DESK_SEED_PREDECODE: u8 = 0x9C;
+
+    let root = tempfile::tempdir().unwrap();
+    provision(
+        root.path(),
+        public(ROBOT_SEED_PREDECODE),
+        &[public(DESK_SEED_PREDECODE)],
+    );
+    let rcpd = StandInRcpd::start(false, false).await;
+    let mut config = RemotedConfig::from_state_root(root.path(), RelayConfig::Disabled, false);
+    config.rcp.addr = rcpd.addr;
+    std::fs::write(&config.rcp.token_file, "CERULION_RCP_TOKEN=test-token\n").unwrap();
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::PermissionsExt;
+        std::fs::set_permissions(
+            &config.rcp.token_file,
+            std::fs::Permissions::from_mode(0o600),
+        )
+        .unwrap();
+    }
+
+    let (stop_tx, stop_rx) = oneshot::channel::<()>();
+    let (drain_started_tx, drain_started_rx) = oneshot::channel::<()>();
+    let (before_decode_entered_tx, before_decode_entered_rx) = oneshot::channel::<()>();
+    let (before_decode_release_tx, before_decode_release_rx) = std::sync::mpsc::channel::<()>();
+    let before_decode_gate = Arc::new(std::sync::Mutex::new(Some((
+        before_decode_entered_tx,
+        before_decode_release_rx,
+    ))));
+    let before_decode_hook: Arc<dyn Fn() + Send + Sync> = Arc::new(move || {
+        if let Some((entered, release)) = before_decode_gate.lock().unwrap().take() {
+            let _ = entered.send(());
+            let _ = release.recv();
+        }
+    });
+
+    let bound = bounded(
+        "bind daemon plane",
+        config.daemon_plane().bind(&MemoryKeys {
+            seed: ROBOT_SEED_PREDECODE,
+        }),
+    )
+    .await
+    .expect("daemon plane binds")
+    .with_on_rcpd_drain_start_for_test(drain_started_tx)
+    .with_before_decode_for_test(before_decode_hook);
+    let robot_addr = loopback_addr(bound.endpoint_id(), &bound.bound_sockets());
+
+    let mut serve_task = tokio::spawn(async move {
+        bound
+            .serve(async move {
+                let _ = stop_rx.await;
+            })
+            .await
+    });
+
+    let desk = disabled_endpoint([DESK_SEED_PREDECODE; 32]).await;
+    let (_conn, mut client) = open_ops_client(&desk, robot_addr).await;
+
+    // 1. Send engage-estop so its frame is read by the daemon, then held
+    //    before decode (where per-frame `on_frame_read` previously ran).
+    let engage_task = tokio::task::spawn_blocking(move || {
+        client.call(
+            "engage-estop",
+            serde_json::json!({"reason": "pre-decode-during-shutdown"}),
+        )
+    });
+    bounded(
+        "engage-estop frame read and paused before decode",
+        before_decode_entered_rx,
+    )
+    .await
+    .expect("before_decode hook entered");
+
+    // 2. Start daemon shutdown while the received engage-estop frame is still
+    //    held before decode. The drain must NOT observe the session as idle.
+    stop_tx.send(()).unwrap();
+    bounded("rcpd shutdown drain started", drain_started_rx)
+        .await
+        .expect("drain start seam notified");
+    tokio::select! {
+        res = &mut serve_task => panic!(
+            "daemon serve exited while received engage-estop was held before decode (drain saw idle): {res:?}"
+        ),
+        _ = tokio::time::sleep(Duration::from_millis(50)) => {}
+    }
+    assert!(
+        !rcpd.estopped.load(Ordering::SeqCst),
+        "rcpd should not be engaged yet while engage-estop is paused before decode"
+    );
+
+    // 3. Release the paused worker; engage-estop must decode, execute, and
+    //    deliver estop to rcpd before daemon shutdown returns.
+    before_decode_release_tx.send(()).unwrap();
+    bounded(
+        "daemon serve finishes after draining pre-decode engage",
+        serve_task,
+    )
+    .await
+    .unwrap()
+    .expect("daemon BoundPlane::serve returned Ok");
+
+    assert!(
+        rcpd.estopped.load(Ordering::SeqCst),
+        "rcpd must be engaged before shutdown returns"
+    );
+    assert!(
+        rcpd.estop_calls.load(Ordering::SeqCst) >= 1,
+        "rcpd must have received the estop call"
+    );
+
+    let _ = bounded("engage-estop client settles", engage_task).await;
+    bounded("desk close", desk.close()).await;
+    rcpd.stop().await;
+}

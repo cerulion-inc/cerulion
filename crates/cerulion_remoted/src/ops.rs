@@ -430,6 +430,8 @@ impl OpsServing {
             None,
             #[cfg(any(test, feature = "test-seam"))]
             None,
+            #[cfg(any(test, feature = "test-seam"))]
+            None,
         )
     }
 
@@ -447,6 +449,9 @@ impl OpsServing {
         engage_in_flight: Option<Arc<EngageInFlight>>,
         #[cfg(any(test, feature = "test-seam"))] hold_engage_authz_for_test: Option<
             crate::authorizer::EngageAuthzHoldForTest,
+        >,
+        #[cfg(any(test, feature = "test-seam"))] before_decode_for_test: Option<
+            Arc<dyn Fn() + Send + Sync>,
         >,
     ) -> Result<Self, RemotedError> {
         let shutdown = ShutdownStage::default();
@@ -474,6 +479,10 @@ impl OpsServing {
         let mut server = OpsServer::new(server_name, authorizer, verbs, receipts);
         if let Some(tracker) = admission_tracker {
             server = server.with_admission_tracker(tracker);
+        }
+        #[cfg(any(test, feature = "test-seam"))]
+        if let Some(hook) = before_decode_for_test {
+            server = server.with_before_decode_for_test(hook);
         }
         Ok(OpsServing {
             serving_holds: None,
@@ -757,12 +766,20 @@ impl OpsServing {
         };
 
         let server = self.server.clone();
+        // Acquire the session-level admission guard BEFORE queuing onto the
+        // blocking pool so shutdown drains cannot observe a queued session or
+        // buffered `QuicOpsStream` bytes as idle before `read_frame`/decode.
+        let admission_guard = server.begin_session_admission();
         let mut join = tokio::task::spawn_blocking(move || {
             if server.receipt_sink_poisoned() {
+                drop(admission_guard);
                 Err(ReceiptSinkPoisoned)
             } else {
-                Ok(server
-                    .serve_connection_with_context(OpsConnection { stream, caller }, session_ctx))
+                Ok(server.serve_connection_with_admission(
+                    OpsConnection { stream, caller },
+                    session_ctx,
+                    admission_guard,
+                ))
             }
         });
         #[cfg(any(test, feature = "test-seam"))]
