@@ -4275,6 +4275,45 @@ impl RecordedMessages {
         }
         Ok(())
     }
+
+    /// Stream user frames one at a time without retaining spans, stopping early
+    /// as soon as `f` returns [`std::ops::ControlFlow::Break`].
+    fn for_each_frame_until<E, F>(&self, mut f: F) -> Result<(), E>
+    where
+        E: From<ReplayError>,
+        F: FnMut(&str, &[u8]) -> Result<std::ops::ControlFlow<()>, E>,
+    {
+        match &self.packed {
+            Some(by_topic) => {
+                for (topic, spans) in by_topic {
+                    for span in spans {
+                        if f(topic, self.reader.frame(span))?.is_break() {
+                            return Ok(());
+                        }
+                    }
+                }
+            }
+            None => {
+                let mut walk = self.reader.user_frames().map_err(frame_walk_error)?;
+                let mut advise = cerulion_bag::AdviseCursor::new();
+                while let Some((channel_id, span)) =
+                    walk.next_user_frame().map_err(frame_walk_error)?
+                {
+                    let frame = self.reader.frame(&span);
+                    let topic = walk.topic(channel_id);
+                    let flow = f(topic, frame)?;
+                    self.reader
+                        .advise_evict_behind_scoped(&mut advise, walk.file_frontier());
+                    if flow.is_break() {
+                        break;
+                    }
+                }
+                self.reader
+                    .advise_evict_behind_scoped(&mut advise, walk.file_frontier());
+            }
+        }
+        Ok(())
+    }
 }
 
 /// Streaming per-topic frame dispenser for the replay loop:
@@ -7596,10 +7635,10 @@ pub(crate) struct BagResimPrecheck {
     /// Refusal from `resolve_resume` specifically (mid-run checkpoint,
     /// lossy re-executed topic, stopped-node fire, etc.).
     pub(crate) resume_refusal: Option<String>,
-    /// Set when `node_external` is absent in `recorder.json` and whether
-    /// mid-run resume passes the lossy re-executed topic gate depends on which
-    /// nodes the workspace build marks `#[cerulion_node(external)]`.
-    pub(crate) resume_unknown: Option<String>,
+    /// Set when mid-run resume cannot be established from inspection alone
+    /// (for example `node_external` is absent in `recorder.json`, or the bag
+    /// exceeds `INSPECT_ITEM_BOUND`): `(limiting_reason_code, message)`.
+    pub(crate) resume_unknown: Option<(String, String)>,
     /// Refusal from any post-resume pre-execution gate (`classify_topics`,
     /// `validate_step_boundaries`, `build_rank_plans`, `mixed_start`,
     /// neutral `resolve_covered_range`, `validate_recording_consistency`,
@@ -7666,7 +7705,11 @@ pub(crate) fn precheck_bag_for_resim(
             plan.skipped_prefix
         }
         Ok(None) => BTreeMap::new(),
-        Err(e) => {
+        Err(InspectResumeError::BoundExceeded(msg)) => {
+            out.resume_unknown = Some(("inspection_bound_exceeded".to_string(), msg));
+            return out;
+        }
+        Err(InspectResumeError::Replay(e)) => {
             // When `node_external` is absent in `recorder.json`, replay's
             // `resolve_driver_set` takes the external driver set from the
             // workspace build (`DriverSetSource::ReplayedBuild`). Test whether
@@ -7677,7 +7720,7 @@ pub(crate) fn precheck_bag_for_resim(
             if driver_stamp.is_none() {
                 let all_nodes: BTreeSet<String> =
                     config.nodes.iter().map(|n| n.id.clone()).collect();
-                if let Ok(maybe_plan) = resolve_resume_for_inspect(
+                match resolve_resume_for_inspect(
                     config,
                     &trace,
                     node_ids,
@@ -7690,13 +7733,23 @@ pub(crate) fn precheck_bag_for_resim(
                     kind_width,
                     &all_nodes,
                 ) {
-                    out.resume_unknown = Some(format!(
-                        "Recording omits `node_external` in `__cerulion/recorder.json`, so whether mid-run resume is refused ({e}) depends on which nodes the workspace build marks `#[cerulion_node(external)]`."
-                    ));
-                    maybe_plan.map(|p| p.skipped_prefix).unwrap_or_default()
-                } else {
-                    out.resume_refusal = Some(e.to_string());
-                    return out;
+                    Ok(maybe_plan) => {
+                        out.resume_unknown = Some((
+                            "driver_stamp_missing".to_string(),
+                            format!(
+                                "Recording omits `node_external` in `__cerulion/recorder.json`, so whether mid-run resume is refused ({e}) depends on which nodes the workspace build marks `#[cerulion_node(external)]`."
+                            ),
+                        ));
+                        maybe_plan.map(|p| p.skipped_prefix).unwrap_or_default()
+                    }
+                    Err(InspectResumeError::BoundExceeded(msg)) => {
+                        out.resume_unknown = Some(("inspection_bound_exceeded".to_string(), msg));
+                        return out;
+                    }
+                    Err(InspectResumeError::Replay(_)) => {
+                        out.resume_refusal = Some(e.to_string());
+                        return out;
+                    }
                 }
             } else {
                 out.resume_refusal = Some(e.to_string());
@@ -8460,7 +8513,8 @@ fn external_prefix_below_capture_anchor(
     recorded_messages: &RecordedMessages,
     produced: &[String],
     anchor_clock_ns: u64,
-) -> Result<BTreeMap<String, usize>, ReplayError> {
+    inspect_only: bool,
+) -> Result<BTreeMap<String, usize>, InspectResumeError> {
     // Falling through on EQUALITY is exactly right: the scan pivots on
     // `target_ns` and takes `below` (STRICTLY below), while `at_anchor` frames —
     // published during the anchor step — stay in the band the first replayed
@@ -8483,7 +8537,11 @@ fn external_prefix_below_capture_anchor(
     // the resume clock. `at_anchor` is deliberately NOT deducted: a frame
     // stamped exactly `target(S−1)` was published DURING the anchor step, which
     // is the band the first replayed step must still inject.
-    let scan = scan_frames_around_anchor(recorded_messages, target_ns, &external)?;
+    let scan = if inspect_only {
+        scan_frames_around_anchor_for_inspect(recorded_messages, target_ns, &external)?
+    } else {
+        scan_frames_around_anchor(recorded_messages, target_ns, &external)?
+    };
     let skipped: BTreeMap<String, usize> = scan
         .into_iter()
         .map(|(topic, s)| (topic, s.below))
@@ -8538,6 +8596,92 @@ fn scan_frames_around_anchor(
             }
         }
     }
+    Ok(out)
+}
+
+/// Error returned by the inspection-only resume path.
+#[derive(Debug)]
+enum InspectResumeError {
+    Replay(ReplayError),
+    BoundExceeded(String),
+}
+
+impl From<ReplayError> for InspectResumeError {
+    fn from(e: ReplayError) -> Self {
+        Self::Replay(e)
+    }
+}
+
+/// Inspection-only single-pass streaming equivalent of
+/// [`scan_frames_around_anchor`]. Uses [`RecordedMessages::for_each_frame_until`]
+/// so unrelated topics never queue [`FrameSpan`]s, and enforces
+/// [`crate::replay_state::INSPECT_ITEM_BOUND`] on each topic's tie-band
+/// sequence list (`at_anchor`).
+fn scan_frames_around_anchor_for_inspect(
+    recorded_messages: &RecordedMessages,
+    anchor_clock_ns: u64,
+    topics: &[String],
+) -> Result<BTreeMap<String, AnchorFrameScan>, InspectResumeError> {
+    let mut out: BTreeMap<String, AnchorFrameScan> = BTreeMap::new();
+    let mut remaining: usize = 0;
+    let mut done: BTreeMap<String, bool> = BTreeMap::new();
+    for topic in topics {
+        if !recorded_messages.topics().any(|t| t == topic) {
+            continue;
+        }
+        if !out.contains_key(topic) {
+            out.insert(topic.clone(), AnchorFrameScan::default());
+            done.insert(topic.clone(), false);
+            remaining += 1;
+        }
+    }
+    if remaining == 0 {
+        return Ok(out);
+    }
+    let bound = crate::replay_state::INSPECT_ITEM_BOUND;
+    recorded_messages.for_each_frame_until(|topic, frame| {
+        let Some(is_done) = done.get_mut(topic) else {
+            return Ok(std::ops::ControlFlow::Continue(()));
+        };
+        if *is_done {
+            return Ok(std::ops::ControlFlow::Continue(()));
+        }
+        let entry = out.get_mut(topic).expect("topic registered above");
+        let Some(header) = WireHeader::read_from_buf(frame) else {
+            entry.first_seq_above.get_or_insert(0);
+            *is_done = true;
+            remaining -= 1;
+            return Ok(if remaining == 0 {
+                std::ops::ControlFlow::Break(())
+            } else {
+                std::ops::ControlFlow::Continue(())
+            });
+        };
+        match header.timestamp_ns.cmp(&anchor_clock_ns) {
+            std::cmp::Ordering::Less => {
+                entry.below += 1;
+                entry.last_seq_below = Some(header.sequence);
+            }
+            std::cmp::Ordering::Equal => {
+                if entry.at_anchor.len() >= bound {
+                    return Err(InspectResumeError::BoundExceeded(format!(
+                        "Tie-band frames at anchor clock on topic `{topic}` exceed the inspection bound of {bound} items; run `cerulion bag play --resim all` to evaluate mid-run resume."
+                    )));
+                }
+                entry.at_anchor.push(header.sequence);
+            }
+            std::cmp::Ordering::Greater => {
+                entry.first_seq_above = Some(header.sequence);
+                entry.first_headered_seq_above = Some(header.sequence);
+                *is_done = true;
+                remaining -= 1;
+                if remaining == 0 {
+                    return Ok(std::ops::ControlFlow::Break(()));
+                }
+            }
+        }
+        Ok(std::ops::ControlFlow::Continue(()))
+    })?;
     Ok(out)
 }
 
@@ -9014,6 +9158,10 @@ fn resolve_resume(
         drivers,
         false,
     )
+    .map_err(|e| match e {
+        InspectResumeError::Replay(err) => err,
+        InspectResumeError::BoundExceeded(msg) => ReplayError::StateRestore { reason: msg },
+    })
 }
 
 #[allow(clippy::too_many_arguments)]
@@ -9029,7 +9177,7 @@ fn resolve_resume_for_inspect(
     every_stop_flagged: bool,
     kind_width: KindFieldWidth,
     drivers: &BTreeSet<String>,
-) -> Result<Option<ResumePlan>, ReplayError> {
+) -> Result<Option<ResumePlan>, InspectResumeError> {
     resolve_resume_inner(
         config,
         trace,
@@ -9060,7 +9208,7 @@ fn resolve_resume_inner(
     kind_width: KindFieldWidth,
     drivers: &BTreeSet<String>,
     inspect_only: bool,
-) -> Result<Option<ResumePlan>, ReplayError> {
+) -> Result<Option<ResumePlan>, InspectResumeError> {
     let Some(first) = first_recorded_boundary(trace)? else {
         return Ok(None); // no boundaries at all — the existing refusal owns it.
     };
@@ -9069,13 +9217,28 @@ fn resolve_resume_inner(
     }
     // Inspection can separate workers, but this plan still has one clock.
     let anchors = if inspect_only {
-        crate::replay_state::read_resume_anchors_for_step(&recorded_messages.reader, first.step - 1)
+        match crate::replay_state::read_resume_anchors_for_step(
+            &recorded_messages.reader,
+            first.step - 1,
+        ) {
+            Ok(a) => a,
+            Err(crate::replay_state::InspectAnchorError::Refused(refusal)) => {
+                return Err(ReplayError::StateRestore {
+                    reason: refusal.to_string(),
+                }
+                .into());
+            }
+            Err(crate::replay_state::InspectAnchorError::BoundExceeded(msg)) => {
+                return Err(InspectResumeError::BoundExceeded(msg));
+            }
+        }
     } else {
-        crate::replay_state::read_resume_anchors(&recorded_messages.reader)
-    }
-    .map_err(|refusal| ReplayError::StateRestore {
-        reason: refusal.to_string(),
-    })?;
+        crate::replay_state::read_resume_anchors(&recorded_messages.reader).map_err(|refusal| {
+            ReplayError::StateRestore {
+                reason: refusal.to_string(),
+            }
+        })?
+    };
     let arc_node_ids: Vec<Arc<str>> = node_ids.iter().map(|s| Arc::from(s.as_str())).collect();
     let rank_tables = load_rank_tables(trace, arc_node_ids)?;
     // The mid-run RESUME gate, narrowed to the shape it is TRUE of. Everything
@@ -9105,7 +9268,8 @@ fn resolve_resume_inner(
         return Err(ReplayError::FreeRunResumeUnsupported {
             first_step: first.step,
             ranks: rank_tables.len(),
-        });
+        }
+        .into());
     }
     let anchor_step = first.step - 1;
     let anchor_clock_ns = first.target_ns;
@@ -9168,7 +9332,7 @@ fn resolve_resume_inner(
         every_stop_flagged,
     );
     if let Some(refusal) = stopped_fire_refusal(&stops, &fires.first_fire, anchor.step) {
-        return Err(refusal);
+        return Err(refusal.into());
     }
 
     // A re-executed topic whose recording is lossy cannot have its
@@ -9186,7 +9350,11 @@ fn resolve_resume_inner(
         }
     })?;
 
-    let scan = scan_frames_around_anchor(recorded_messages, anchor_clock_ns, &produced)?;
+    let scan = if inspect_only {
+        scan_frames_around_anchor_for_inspect(recorded_messages, anchor_clock_ns, &produced)?
+    } else {
+        scan_frames_around_anchor(recorded_messages, anchor_clock_ns, &produced)?
+    };
     let producers = topic_producers(config);
 
     // THE SPLIT: how many of each produced topic's leading recorded frames
@@ -9380,6 +9548,7 @@ fn resolve_resume_inner(
         recorded_messages,
         &produced,
         anchor_clock_ns,
+        inspect_only,
     )?;
     // This half is named `produced_*` because the SERVICE CURSOR adds a
     // second, independently-derived external skip below, and the two are
@@ -9410,6 +9579,7 @@ fn resolve_resume_inner(
         &stops,
         &produced,
         anchor_clock_ns,
+        inspect_only,
     )?;
 
     // A fire the recorded run had DECIDED and not yet run.
@@ -9456,6 +9626,7 @@ fn resolve_resume_inner(
         &stops,
         &produced,
         anchor_clock_ns,
+        inspect_only,
     )?;
     // ONE map for the injector's exhaustion guard, the shared frame feed and
     // the produced-topic counts — the tie `open_injectors`' own doc asks for,
@@ -9723,7 +9894,8 @@ fn resolve_backlog_admission(
     stops: &AnchorStops,
     produced: &[String],
     anchor_clock_ns: u64,
-) -> Result<BacklogAdmission, ReplayError> {
+    inspect_only: bool,
+) -> Result<BacklogAdmission, InspectResumeError> {
     let mut claims: Vec<BacklogClaim> = Vec::new();
     for node in &config.nodes {
         // A stopped node's count is arrivals it will never consume, so it
@@ -9773,7 +9945,11 @@ fn resolve_backlog_admission(
     // captured none of, so nothing a replay does can put that consumer back in
     // the state it was captured in — and dropping the claim would turn that
     // into a silent pass.
-    let scan = scan_frames_around_anchor(recorded_messages, anchor_clock_ns, &claimed)?;
+    let scan = if inspect_only {
+        scan_frames_around_anchor_for_inspect(recorded_messages, anchor_clock_ns, &claimed)?
+    } else {
+        scan_frames_around_anchor(recorded_messages, anchor_clock_ns, &claimed)?
+    };
     let available: Vec<TopicFrameCount> = claimed
         .iter()
         .map(|topic| {
@@ -9788,8 +9964,11 @@ fn resolve_backlog_admission(
         })
         .collect();
 
-    plan_backlog_admission(&claims, &available).map_err(|refusal| ReplayError::StateRestore {
-        reason: refusal.to_string(),
+    plan_backlog_admission(&claims, &available).map_err(|refusal| {
+        ReplayError::StateRestore {
+            reason: refusal.to_string(),
+        }
+        .into()
     })
 }
 
@@ -9852,6 +10031,70 @@ fn scan_pre_anchor_bands(
             entry.sequences.push(header.sequence);
         }
     }
+    Ok(out)
+}
+
+/// Inspection-only single-pass streaming equivalent of [`scan_pre_anchor_bands`].
+/// Uses [`RecordedMessages::for_each_frame_until`] with zero [`FrameFeed`]
+/// queuing and enforces [`crate::replay_state::INSPECT_ITEM_BOUND`] on each
+/// topic's pre-anchor sequence list.
+fn scan_pre_anchor_bands_for_inspect(
+    recorded_messages: &RecordedMessages,
+    anchor_clock_ns: u64,
+    topics: &[String],
+) -> Result<BTreeMap<String, PreAnchorBand>, InspectResumeError> {
+    let mut out: BTreeMap<String, PreAnchorBand> = BTreeMap::new();
+    let mut remaining: usize = 0;
+    let mut done: BTreeMap<String, bool> = BTreeMap::new();
+    for topic in topics {
+        if !recorded_messages.topics().any(|t| t == topic) {
+            continue;
+        }
+        if !out.contains_key(topic) {
+            out.insert(topic.clone(), PreAnchorBand::default());
+            done.insert(topic.clone(), false);
+            remaining += 1;
+        }
+    }
+    if remaining == 0 {
+        return Ok(out);
+    }
+    let bound = crate::replay_state::INSPECT_ITEM_BOUND;
+    recorded_messages.for_each_frame_until(|topic, frame| {
+        let Some(is_done) = done.get_mut(topic) else {
+            return Ok(std::ops::ControlFlow::Continue(()));
+        };
+        if *is_done {
+            return Ok(std::ops::ControlFlow::Continue(()));
+        }
+        let entry = out.get_mut(topic).expect("topic registered above");
+        let Some(header) = WireHeader::read_from_buf(frame) else {
+            entry.stopped_headerless = true;
+            *is_done = true;
+            remaining -= 1;
+            return Ok(if remaining == 0 {
+                std::ops::ControlFlow::Break(())
+            } else {
+                std::ops::ControlFlow::Continue(())
+            });
+        };
+        if header.timestamp_ns >= anchor_clock_ns {
+            *is_done = true;
+            remaining -= 1;
+            return Ok(if remaining == 0 {
+                std::ops::ControlFlow::Break(())
+            } else {
+                std::ops::ControlFlow::Continue(())
+            });
+        }
+        if entry.sequences.len() >= bound {
+            return Err(InspectResumeError::BoundExceeded(format!(
+                "Pre-anchor frames on topic `{topic}` exceed the inspection bound of {bound} items; run `cerulion bag play --resim all` to evaluate mid-run resume."
+            )));
+        }
+        entry.sequences.push(header.sequence);
+        Ok(std::ops::ControlFlow::Continue(()))
+    })?;
     Ok(out)
 }
 
@@ -9955,7 +10198,8 @@ fn resolve_pre_anchor_service(
     stops: &AnchorStops,
     produced: &[String],
     anchor_clock_ns: u64,
-) -> Result<PreAnchorService, ReplayError> {
+    inspect_only: bool,
+) -> Result<PreAnchorService, InspectResumeError> {
     // Per EXTERNAL topic, what each of its in-graph consumers says about it.
     let mut consumers: BTreeMap<String, Vec<(String, String, ConsumerKind)>> = BTreeMap::new();
     for node in &config.nodes {
@@ -10002,7 +10246,11 @@ fn resolve_pre_anchor_service(
     }
 
     let topics: Vec<String> = consumers.keys().cloned().collect();
-    let bands = scan_pre_anchor_bands(recorded_messages, anchor_clock_ns, &topics)?;
+    let bands = if inspect_only {
+        scan_pre_anchor_bands_for_inspect(recorded_messages, anchor_clock_ns, &topics)?
+    } else {
+        scan_pre_anchor_bands(recorded_messages, anchor_clock_ns, &topics)?
+    };
 
     let mut out = PreAnchorService::default();
     for (topic, readers) in &consumers {
@@ -47060,5 +47308,134 @@ mod boundary_flag_tests {
         assert_eq!(inspect.stats[topic].frame_count, 200);
         assert_eq!(inspect.stats[topic].first_schema_hash, Some(schema_hash));
         assert_eq!(inspect.stats[topic].max_frame_len, WireHeader::SIZE + 8);
+    }
+
+    #[test]
+    fn r7_streaming_anchor_scan_matches_feed_without_queuing_unrelated_topics() {
+        use cerulion_bag::{BagWriter, BagWriterConfig, TopicSchema};
+
+        let dir = tempfile::tempdir().expect("tempdir");
+        let path = dir.path().join("r7_short_topic_trailing_other.mcap");
+        let schema_hash = 0x1111_2222_3333_4444_u64;
+        let short_topic = "/test/short";
+        let long_topic = "/test/long";
+        let topics = [
+            TopicSchema {
+                topic: short_topic.to_string(),
+                schema_name: "sensor_msgs/Imu".to_string(),
+                schema_hash,
+                wire_fixed_size: 8,
+            },
+            TopicSchema {
+                topic: long_topic.to_string(),
+                schema_name: "sensor_msgs/Imu".to_string(),
+                schema_hash,
+                wire_fixed_size: 8,
+            },
+        ];
+        let anchor_ns = 10_000_000u64;
+        let mut writer =
+            BagWriter::create(&path, BagWriterConfig::default(), &topics).expect("create bag");
+        let make_frame = |seq: u32, ts: u64| {
+            let mut frame = vec![0u8; WireHeader::SIZE + 8];
+            let mut hdr = WireHeader::new(schema_hash, seq, ts);
+            hdr.total_size = frame.len() as u32;
+            hdr.write_to_buf(&mut frame);
+            frame
+        };
+        // Short topic has frames strictly below and at the anchor clock, and NONE above it.
+        for (seq, ts) in [(0, 5_000_000), (1, 8_000_000), (2, anchor_ns)] {
+            let frame = make_frame(seq, ts);
+            writer
+                .write_message(short_topic, seq, ts, ts, &[&frame])
+                .expect("write short");
+        }
+        // Long topic has 5,000 trailing frames after the anchor clock.
+        for i in 0u32..5_000 {
+            let ts = anchor_ns + (i as u64 + 1) * 1_000;
+            let frame = make_frame(i, ts);
+            writer
+                .write_message(long_topic, i, ts, ts, &[&frame])
+                .expect("write long");
+        }
+        writer.finalize().expect("finalize");
+
+        let reader = Arc::new(BagReader::open(&path).expect("open"));
+        let rm = RecordedMessages::from_reader_for_inspect(reader).expect("inspect read");
+        let produced = vec![short_topic.to_string(), long_topic.to_string()];
+
+        let streamed =
+            scan_frames_around_anchor_for_inspect(&rm, anchor_ns, &produced).expect("streamed");
+        let via_feed = scan_frames_around_anchor(&rm, anchor_ns, &produced).expect("feed");
+
+        for topic in &produced {
+            let s = &streamed[topic];
+            let f = &via_feed[topic];
+            assert_eq!(s.below, f.below, "below mismatch on {topic}");
+            assert_eq!(
+                s.last_seq_below, f.last_seq_below,
+                "last_seq_below on {topic}"
+            );
+            assert_eq!(s.at_anchor, f.at_anchor, "at_anchor mismatch on {topic}");
+            assert_eq!(
+                s.first_seq_above, f.first_seq_above,
+                "first_seq_above mismatch on {topic}"
+            );
+            assert_eq!(
+                s.first_headered_seq_above, f.first_headered_seq_above,
+                "first_headered_seq_above mismatch on {topic}"
+            );
+        }
+        assert_eq!(streamed[short_topic].below, 2);
+        assert_eq!(streamed[short_topic].at_anchor, vec![2]);
+        assert_eq!(streamed[short_topic].first_seq_above, None);
+        assert_eq!(streamed[long_topic].below, 0);
+        assert_eq!(streamed[long_topic].first_seq_above, Some(0));
+    }
+
+    #[test]
+    fn r7_tie_band_above_bound_returns_bound_exceeded() {
+        use cerulion_bag::{BagWriter, BagWriterConfig, TopicSchema};
+
+        let dir = tempfile::tempdir().expect("tempdir");
+        let path = dir.path().join("r7_tie_band_bound.mcap");
+        let schema_hash = 0x5555_6666_7777_8888_u64;
+        let topic = "/test/tie";
+        let topics = [TopicSchema {
+            topic: topic.to_string(),
+            schema_name: "sensor_msgs/Imu".to_string(),
+            schema_hash,
+            wire_fixed_size: 8,
+        }];
+        let anchor_ns = 10_000_000u64;
+        let bound = crate::replay_state::INSPECT_ITEM_BOUND;
+        let mut writer =
+            BagWriter::create(&path, BagWriterConfig::default(), &topics).expect("create bag");
+        let mut frame = vec![0u8; WireHeader::SIZE + 8];
+        for i in 0u32..=(bound as u32) {
+            let mut hdr = WireHeader::new(schema_hash, i, anchor_ns);
+            hdr.total_size = frame.len() as u32;
+            hdr.write_to_buf(&mut frame);
+            writer
+                .write_message(topic, i, anchor_ns, anchor_ns, &[&frame])
+                .expect("write tie frame");
+        }
+        writer.finalize().expect("finalize");
+
+        let reader = Arc::new(BagReader::open(&path).expect("open"));
+        let rm = RecordedMessages::from_reader_for_inspect(reader).expect("inspect read");
+        let err = scan_frames_around_anchor_for_inspect(&rm, anchor_ns, &[topic.to_string()])
+            .expect_err("tie band above INSPECT_ITEM_BOUND must return BoundExceeded");
+        match err {
+            InspectResumeError::BoundExceeded(msg) => {
+                assert!(
+                    msg.contains(&bound.to_string()),
+                    "BoundExceeded message must name the bound: {msg}"
+                );
+            }
+            InspectResumeError::Replay(e) => {
+                panic!("expected BoundExceeded, got Replay({e})");
+            }
+        }
     }
 }

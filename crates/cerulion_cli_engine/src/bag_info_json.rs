@@ -536,11 +536,17 @@ pub enum AnchorCheckReading {
     },
     /// Replay's anchor reader or restore planner refused the checkpoint.
     Refused(String),
-    /// Checkpoint / mid-run resume eligibility depends on workspace-only inputs
-    /// (for example, `node_external` is absent from `__cerulion/recorder.json`
-    /// and a recorded topic has loss, so whether resume is refused depends on
-    /// which nodes the workspace build marks `#[cerulion_node(external)]`).
-    Unknown(String),
+    /// Checkpoint / mid-run resume eligibility cannot be established from
+    /// inspection alone (for example, `node_external` is absent from
+    /// `__cerulion/recorder.json` and a recorded topic has loss, or a
+    /// mid-run list exceeds `INSPECT_ITEM_BOUND`).
+    Unknown {
+        /// Machine-readable limiting reason code (`driver_stamp_missing` or
+        /// `inspection_bound_exceeded`).
+        code: String,
+        /// Human-readable explanation.
+        reason: String,
+    },
 }
 
 /// Unproven boundary-only final step on a single-worker capture (no non-boundary
@@ -815,8 +821,8 @@ pub fn bag_info_report(path: &Path, schemas_dir: Option<&Path>) -> CliResult<Bag
                             &record_health,
                             cov_ref,
                         );
-                        if let Some(why) = precheck.resume_unknown {
-                            anchor_check = AnchorCheckReading::Unknown(why);
+                        if let Some((code, reason)) = precheck.resume_unknown {
+                            anchor_check = AnchorCheckReading::Unknown { code, reason };
                         } else if let Some((anchor_step, restored_nodes)) = precheck.anchor_verified
                         {
                             anchor_check = AnchorCheckReading::Verified {
@@ -2560,6 +2566,33 @@ fn evaluate_replayability(
     // replay's frame-level precheck did not run and re-execution support is
     // unknown rather than claimed supported.
     if resim_materialize_bytes > 0 {
+        if !starts_at_step_0 {
+            if let AnchorCheckReading::Refused(why) = anchor_check {
+                let msg = format!(
+                    "Mid-run checkpoint verification failed for step {}: {why}",
+                    min_first_step.saturating_sub(1)
+                );
+                return (
+                    ReplayabilityReport {
+                        play_recorded_messages,
+                        rerun_from_start: ModeAssessment {
+                            status: CapabilityStatus::Unsupported,
+                            reason: format!(
+                                "Recorded scheduler trace begins mid-run at step {min_first_step}, not step 0."
+                            ),
+                        },
+                        resume_saved_window: ModeAssessment {
+                            status: CapabilityStatus::Unsupported,
+                            reason: msg.clone(),
+                        },
+                    },
+                    Some(LimitingReason {
+                        code: "missing_or_invalid_checkpoint_records".to_string(),
+                        message: msg,
+                    }),
+                );
+            }
+        }
         let msg = format!(
             "Bag requires materializing {resim_materialize_bytes} byte(s) of legacy wire-header upgrades or earlier-hash remaps; inspection skipped building the upgraded frame arena, so re-execution support is unknown without running replay."
         );
@@ -2605,6 +2638,32 @@ fn evaluate_replayability(
     // Gate 4: Flashback capture manifest verdict (when present) vs ordinary recording
     match flashback {
         FlashbackFullReading::Malformed(err) => {
+            if !starts_at_step_0 {
+                if let AnchorCheckReading::Refused(why) = anchor_check {
+                    let msg = format!(
+                        "Flashback manifest `__cerulion/flashback.json` is malformed ({err}), and verifying mid-run checkpoint records failed: {why}"
+                    );
+                    return (
+                        ReplayabilityReport {
+                            play_recorded_messages,
+                            rerun_from_start: ModeAssessment {
+                                status: CapabilityStatus::Unsupported,
+                                reason: format!(
+                                    "Recorded scheduler trace begins mid-run at step {min_first_step}, not step 0."
+                                ),
+                            },
+                            resume_saved_window: ModeAssessment {
+                                status: CapabilityStatus::Unsupported,
+                                reason: msg.clone(),
+                            },
+                        },
+                        Some(LimitingReason {
+                            code: "missing_or_invalid_checkpoint_records".to_string(),
+                            message: msg,
+                        }),
+                    );
+                }
+            }
             let msg = format!(
                 "Flashback manifest `__cerulion/flashback.json` is malformed ({err}); capture replayability cannot be confirmed."
             );
@@ -2811,7 +2870,7 @@ fn evaluate_replayability(
                                             }),
                                         )
                                     }
-                                    AnchorCheckReading::Unknown(why) => (
+                                    AnchorCheckReading::Unknown { code, reason } => (
                                         ReplayabilityReport {
                                             play_recorded_messages,
                                             rerun_from_start: ModeAssessment {
@@ -2822,12 +2881,12 @@ fn evaluate_replayability(
                                             },
                                             resume_saved_window: ModeAssessment {
                                                 status: CapabilityStatus::Unknown,
-                                                reason: why.clone(),
+                                                reason: reason.clone(),
                                             },
                                         },
                                         Some(LimitingReason {
-                                            code: "driver_stamp_missing".to_string(),
-                                            message: why.clone(),
+                                            code: code.clone(),
+                                            message: reason.clone(),
                                         }),
                                     ),
                                     AnchorCheckReading::Unchecked => {
@@ -2880,30 +2939,57 @@ fn evaluate_replayability(
                                     }),
                                 )
                             }
-                            None => {
-                                let msg = format!(
-                                    "Flashback manifest marks an embedded checkpoint without recording `anchor.step`, so checkpoint alignment with retained start step {min_first_step} (required step {required_anchor_step}) cannot be confirmed."
-                                );
-                                (
-                                    ReplayabilityReport {
-                                        play_recorded_messages,
-                                        rerun_from_start: ModeAssessment {
-                                            status: CapabilityStatus::Unsupported,
-                                            reason: format!(
-                                                "Recorded scheduler trace begins mid-run at step {min_first_step}, not step 0."
-                                            ),
+                            None => match anchor_check {
+                                AnchorCheckReading::Refused(why) => {
+                                    let msg = format!(
+                                        "Flashback manifest omits `anchor.step`, and verifying mid-run checkpoint records failed: {why}"
+                                    );
+                                    (
+                                        ReplayabilityReport {
+                                            play_recorded_messages,
+                                            rerun_from_start: ModeAssessment {
+                                                status: CapabilityStatus::Unsupported,
+                                                reason: format!(
+                                                    "Recorded scheduler trace begins mid-run at step {min_first_step}, not step 0."
+                                                ),
+                                            },
+                                            resume_saved_window: ModeAssessment {
+                                                status: CapabilityStatus::Unsupported,
+                                                reason: msg.clone(),
+                                            },
                                         },
-                                        resume_saved_window: ModeAssessment {
-                                            status: CapabilityStatus::Unknown,
-                                            reason: msg.clone(),
+                                        Some(LimitingReason {
+                                            code: "missing_or_invalid_checkpoint_records"
+                                                .to_string(),
+                                            message: msg,
+                                        }),
+                                    )
+                                }
+                                _ => {
+                                    let msg = format!(
+                                        "Flashback manifest marks an embedded checkpoint without recording `anchor.step`, so checkpoint alignment with retained start step {min_first_step} (required step {required_anchor_step}) cannot be confirmed."
+                                    );
+                                    (
+                                        ReplayabilityReport {
+                                            play_recorded_messages,
+                                            rerun_from_start: ModeAssessment {
+                                                status: CapabilityStatus::Unsupported,
+                                                reason: format!(
+                                                    "Recorded scheduler trace begins mid-run at step {min_first_step}, not step 0."
+                                                ),
+                                            },
+                                            resume_saved_window: ModeAssessment {
+                                                status: CapabilityStatus::Unknown,
+                                                reason: msg.clone(),
+                                            },
                                         },
-                                    },
-                                    Some(LimitingReason {
-                                        code: "checkpoint_step_unverified".to_string(),
-                                        message: msg,
-                                    }),
-                                )
-                            }
+                                        Some(LimitingReason {
+                                            code: "checkpoint_step_unverified".to_string(),
+                                            message: msg,
+                                        }),
+                                    )
+                                }
+                            },
                         }
                     } else {
                         let msg = "Mid-run resume requires an embedded checkpoint, which this capture does not carry.".to_string();
@@ -3048,19 +3134,19 @@ fn evaluate_without_flashback_verdict(
                 }),
             );
         }
-        AnchorCheckReading::Unknown(why) => {
+        AnchorCheckReading::Unknown { code, reason } => {
             return (
                 ReplayabilityReport {
                     play_recorded_messages,
                     rerun_from_start,
                     resume_saved_window: ModeAssessment {
                         status: CapabilityStatus::Unknown,
-                        reason: why.clone(),
+                        reason: reason.clone(),
                     },
                 },
                 Some(LimitingReason {
-                    code: "driver_stamp_missing".to_string(),
-                    message: why.clone(),
+                    code: code.clone(),
+                    message: reason.clone(),
                 }),
             );
         }
@@ -7020,6 +7106,180 @@ mod tests {
             "evidence detail must stay bounded without valid manifests (len={}): {}",
             trace_ev.detail.len(),
             trace_ev.detail
+        );
+    }
+
+    #[test]
+    fn r7_malformed_flashback_manifest_preserves_mid_run_checkpoint_refusal() {
+        let mut inputs = base_inputs();
+        inputs.trace = TraceReading::Present {
+            records: 100,
+            departure_records: 0,
+            rank_first_steps: BTreeMap::from([(0, 751)]),
+            rank_last_boundary_target_ns: BTreeMap::from([(0, 10_000_000_000)]),
+        };
+        inputs.flashback = FlashbackFullReading::Malformed("expected value at line 1".to_string());
+        inputs.anchor_check = AnchorCheckReading::Refused(
+            "lossy re-executed topic `/test_graph/n1/imu` cannot be seeded".to_string(),
+        );
+
+        let report = evaluate_bag_info(inputs);
+        assert_eq!(
+            report.replayability.resume_saved_window.status,
+            CapabilityStatus::Unsupported,
+            "malformed flashback.json must not hide a mid-run checkpoint refusal"
+        );
+        assert_eq!(
+            report.limiting_reason.as_ref().map(|r| r.code.as_str()),
+            Some("missing_or_invalid_checkpoint_records")
+        );
+        assert_ne!(
+            report.next_step.action,
+            NextStepAction::Resim,
+            "must not recommend --resim all when checkpoint verification refused"
+        );
+    }
+
+    #[test]
+    fn r7_missing_anchor_step_preserves_mid_run_checkpoint_refusal() {
+        let mut inputs = base_inputs();
+        inputs.trace = TraceReading::Present {
+            records: 100,
+            departure_records: 0,
+            rank_first_steps: BTreeMap::from([(0, 751)]),
+            rank_last_boundary_target_ns: BTreeMap::from([(0, 10_000_000_000)]),
+        };
+        inputs.flashback = FlashbackFullReading::Present(Box::new(FlashbackManifestFull {
+            causes: vec![FlashbackCauseRaw {
+                kind: "manual".to_string(),
+                subject: "operator".to_string(),
+                detail: "manual".to_string(),
+            }],
+            anchor: Some(FlashbackAnchorRaw {
+                embedded: Some(true),
+                step: None,
+                nodes: Some(1),
+                complete: Some(1),
+                resimmable: Some(true),
+                ..FlashbackAnchorRaw::default()
+            }),
+            ..FlashbackManifestFull::default()
+        }));
+        inputs.anchor_check = AnchorCheckReading::Refused(
+            "lossy re-executed topic `/test_graph/n1/imu` cannot be seeded".to_string(),
+        );
+
+        let report = evaluate_bag_info(inputs);
+        assert_eq!(
+            report.replayability.resume_saved_window.status,
+            CapabilityStatus::Unsupported,
+            "missing anchor.step must not hide a mid-run checkpoint refusal"
+        );
+        assert_eq!(
+            report.limiting_reason.as_ref().map(|r| r.code.as_str()),
+            Some("missing_or_invalid_checkpoint_records")
+        );
+        assert_ne!(
+            report.next_step.action,
+            NextStepAction::Resim,
+            "must not recommend --resim all when checkpoint verification refused"
+        );
+    }
+
+    #[test]
+    fn r7_missing_anchor_step_with_verified_checkpoint_stays_unknown() {
+        let mut inputs = base_inputs();
+        inputs.trace = TraceReading::Present {
+            records: 100,
+            departure_records: 0,
+            rank_first_steps: BTreeMap::from([(0, 751)]),
+            rank_last_boundary_target_ns: BTreeMap::from([(0, 10_000_000_000)]),
+        };
+        inputs.flashback = FlashbackFullReading::Present(Box::new(FlashbackManifestFull {
+            causes: vec![FlashbackCauseRaw {
+                kind: "manual".to_string(),
+                subject: "operator".to_string(),
+                detail: "manual".to_string(),
+            }],
+            anchor: Some(FlashbackAnchorRaw {
+                embedded: Some(true),
+                step: None,
+                nodes: Some(1),
+                complete: Some(1),
+                resimmable: Some(true),
+                ..FlashbackAnchorRaw::default()
+            }),
+            ..FlashbackManifestFull::default()
+        }));
+        inputs.anchor_check = AnchorCheckReading::Verified {
+            anchor_step: 750,
+            restored_nodes: 1,
+        };
+
+        let report = evaluate_bag_info(inputs);
+        assert_eq!(
+            report.replayability.resume_saved_window.status,
+            CapabilityStatus::Unknown
+        );
+        assert_eq!(
+            report.limiting_reason.as_ref().map(|r| r.code.as_str()),
+            Some("checkpoint_step_unverified")
+        );
+    }
+
+    #[test]
+    fn r7_inspection_bound_exceeded_reports_resume_unknown() {
+        let mut inputs = base_inputs();
+        inputs.trace = TraceReading::Present {
+            records: 100,
+            departure_records: 0,
+            rank_first_steps: BTreeMap::from([(0, 751)]),
+            rank_last_boundary_target_ns: BTreeMap::from([(0, 10_000_000_000)]),
+        };
+        inputs.flashback = FlashbackFullReading::Present(Box::new(FlashbackManifestFull {
+            causes: vec![FlashbackCauseRaw {
+                kind: "manual".to_string(),
+                subject: "operator".to_string(),
+                detail: "manual".to_string(),
+            }],
+            anchor: Some(FlashbackAnchorRaw {
+                embedded: Some(true),
+                step: Some(750),
+                nodes: Some(1),
+                complete: Some(1),
+                resimmable: Some(true),
+                ..FlashbackAnchorRaw::default()
+            }),
+            ..FlashbackManifestFull::default()
+        }));
+        inputs.anchor_check = AnchorCheckReading::Unknown {
+            code: "inspection_bound_exceeded".to_string(),
+            reason: "Tie-band frames at anchor clock on topic `/test/tie` exceed the inspection bound of 65536 items; run `cerulion bag play --resim all` to evaluate mid-run resume.".to_string(),
+        };
+
+        let report = evaluate_bag_info(inputs);
+        assert_eq!(
+            report.replayability.resume_saved_window.status,
+            CapabilityStatus::Unknown
+        );
+        assert_eq!(
+            report.limiting_reason.as_ref().map(|r| r.code.as_str()),
+            Some("inspection_bound_exceeded")
+        );
+        assert!(report
+            .replayability
+            .resume_saved_window
+            .reason
+            .contains("65536"));
+        assert_eq!(report.next_step.action, NextStepAction::Resim);
+        assert!(
+            !report
+                .next_step
+                .command
+                .as_deref()
+                .unwrap_or("")
+                .contains("--verify"),
+            "bound-exceeded unknown must not recommend --verify"
         );
     }
 }

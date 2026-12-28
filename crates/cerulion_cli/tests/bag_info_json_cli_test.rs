@@ -383,7 +383,7 @@ fn derived_flashback_captures_report_trigger_resume_and_sliced_mismatch() {
     assert!(json_short["limiting_reason"].is_null());
     assert_eq!(json_short["next_step"]["action"], "resim");
 
-    // 4. Mid-run Flashback capture without checkpoint reports no_checkpoint.
+    // 4. Multi-worker free-run mid-run Flashback capture reports free_run_resume_unsupported.
     let no_ckpt = tmp.path().join("mid_run_no_ckpt.mcap");
     let no_ckpt_manifest = serde_json::json!({
         "version": 1,
