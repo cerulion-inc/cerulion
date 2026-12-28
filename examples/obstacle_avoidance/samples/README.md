@@ -6,7 +6,7 @@ It is not an arbitrary ROS 2 rosbag. Deterministic re-simulation (`cerulion bag 
 
 ## CLI version note
 
-The public `v2.2.0` release replays this sample without signing in. On Ubuntu 24.04 x86_64, `cerulion bag play --resim all --verify` prints `replay PASS` and exits 0. This recording uses scheduler-trace format version 13.
+The public `v2.2.0` release replays this sample without signing in. On both Ubuntu 24.04 x86_64 and Apple silicon macOS 26.6.2, `cerulion bag play --resim all --verify` printed `replay PASS` and exited 0. This recording uses scheduler-trace format version 13.
 
 ## How it was generated
 
@@ -24,6 +24,8 @@ cerulion graph run obstacle_avoidance --release --record --network off
 ## Replay against the starter workspace
 
 From inside a built `safety_demo` workspace created with `cerulion workspace create safety_demo --starter obstacle_avoidance`:
+
+The `BAG` path below is relative to a `safety_demo` workspace created inside a clone of this repository. If your workspace is elsewhere, point `BAG` at your copy of `obstacle_avoidance.mcap`.
 
 ```bash
 BAG=../examples/obstacle_avoidance/samples/obstacle_avoidance.mcap
