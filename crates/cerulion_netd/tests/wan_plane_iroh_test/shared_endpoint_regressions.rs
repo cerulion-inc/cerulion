@@ -10,6 +10,27 @@ use cerulion_netd::account_controller::{AccountControllerConfig, AccountWanContr
 use cerulion_netd::registry::DemandRegistry;
 use cerulion_netd::shared_endpoint::OutboundServer;
 
+fn schema_query_error_diagnostic(error: &str) -> &'static str {
+    const PUBLIC_REASONS: &[&str] = &[
+        "'/__cerulion' is in Cerulion's reserved control-plane namespace",
+        "robot schema query exceeded its time budget",
+        "outbound metadata operation exceeded its time budget",
+        "outbound control connection ended",
+        "robot returned an incompatible schema reply",
+        "robot returned an inconsistent schema result",
+        "robot returned an unexpected schema reply",
+        "outbound schema reply is invalid",
+    ];
+    if error.starts_with("dial robot 'producer' over iroh: failed to dial peer ") {
+        return "failed to dial peer over iroh";
+    }
+    PUBLIC_REASONS
+        .iter()
+        .copied()
+        .find(|&reason| reason == error)
+        .unwrap_or("unknown schema query error (details withheld)")
+}
+
 #[test]
 fn shared_endpoint_operation_errors_preserve_canonical_and_observer_delivery() {
     let seed = unique_secret();
@@ -66,10 +87,16 @@ fn shared_endpoint_operation_errors_preserve_canonical_and_observer_delivery() {
                     ORACLE_SCHEMA_HASH
                 )
                 .is_err()),
-            2 => assert!(plane
-                .query_schema("producer", "/__cerulion", Duration::from_millis(500))
-                .unwrap_err()
-                .contains("is in Cerulion's reserved control-plane namespace")),
+            2 => {
+                let error = plane
+                    .query_schema("producer", "/__cerulion", Duration::from_millis(500))
+                    .unwrap_err();
+                assert!(
+                    error.contains("is in Cerulion's reserved control-plane namespace"),
+                    "schema query for /__cerulion returned {}",
+                    schema_query_error_diagnostic(&error)
+                );
+            }
             _ => unreachable!(),
         }
         assert!(
@@ -82,7 +109,7 @@ fn shared_endpoint_operation_errors_preserve_canonical_and_observer_delivery() {
         );
         assert_oracle_and_gap_free(&collect_frames(&manager, &canonical.local_topic(), 3));
         assert_oracle_and_gap_free(&collect_frames(&manager, &observed.local_topic(), 3));
-        let deadline = Instant::now() + Duration::from_secs(2);
+        let deadline = Instant::now() + Duration::from_secs(30);
         while service.active_clients().unwrap() != 1 {
             assert!(
                 Instant::now() < deadline,

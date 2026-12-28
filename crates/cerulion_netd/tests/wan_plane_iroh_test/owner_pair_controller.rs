@@ -315,7 +315,7 @@ fn key_change_and_logout_retire_live_holds_before_reenrollment() {
     let old_seed = login.seed;
     login.seed = unique_secret();
     login.write(&proof(login.seed, OWNER));
-    let deadline = Instant::now() + Duration::from_secs(3);
+    let deadline = Instant::now() + Duration::from_secs(30);
     while desk.daemon.active_demand_count() != 0 {
         assert!(
             Instant::now() < deadline,
@@ -337,7 +337,7 @@ fn key_change_and_logout_retire_live_holds_before_reenrollment() {
     assert_eq!(robot.binding(&login.seed), Some(OWNER));
     assert_eq!(pairs(&robot), 2);
     std::fs::remove_file(login.directory.path().join("auth.json")).unwrap();
-    let deadline = Instant::now() + Duration::from_secs(3);
+    let deadline = Instant::now() + Duration::from_secs(30);
     while desk.daemon.active_demand_count() != 0 {
         assert!(
             Instant::now() < deadline,

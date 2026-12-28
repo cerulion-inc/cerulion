@@ -299,18 +299,38 @@ class Iox2ConfigRestore(unittest.TestCase):
             self.assertEqual(cfg.read_text(), "keep")
 
 
+def start_descendant(test, pidfile, leader):
+    # Publish the PID by rename so the test never reads a half-written file.
+    child = 'trap "" TERM; echo "$$" > "$1.new"; mv "$1.new" "$1"; exec sleep 60'
+    proc = subprocess.Popen(["bash", "-c", leader, "leader", child, "child", str(pidfile)],
+                            start_new_session=True)
+
+    def clean_up():
+        try:
+            os.killpg(proc.pid, signal.SIGKILL)
+        except ProcessLookupError:
+            pass
+        proc.wait(timeout=30)
+
+    test.addCleanup(clean_up)
+    return proc
+
+
+def read_child_pid(test, pidfile):
+    deadline = time.monotonic() + 30
+    while not pidfile.exists() and time.monotonic() < deadline:
+        time.sleep(0.05)
+    test.assertTrue(pidfile.exists(), "the descendant never published its PID")
+    return int(pidfile.read_text())
+
+
 class Stop(unittest.TestCase):
     def test_stop_kills_a_descendant_that_outlives_the_leader(self):
         with tempfile.TemporaryDirectory() as d:
             pidfile = Path(d) / "child.pid"
             # The leader exits on TERM; its background child ignores TERM.
-            script = (f"(trap '' TERM; echo $BASHPID > {pidfile}; exec sleep 60) & "
-                      "trap 'exit 0' TERM; wait")
-            proc = subprocess.Popen(["bash", "-c", script], start_new_session=True)
-            deadline = time.monotonic() + 5
-            while not pidfile.exists() and time.monotonic() < deadline:
-                time.sleep(0.05)
-            child = int(pidfile.read_text())
+            proc = start_descendant(self, pidfile, """trap 'exit 0' TERM; bash -c "$@" & wait""")
+            child = read_child_pid(self, pidfile)
             xh.stop(proc, signal.SIGTERM, grace=1.0)
             time.sleep(0.2)
             with self.assertRaises(ProcessLookupError):
@@ -321,13 +341,9 @@ class StopAfterLeaderExit(unittest.TestCase):
     def test_stop_reaps_descendants_of_a_leader_that_already_exited(self):
         with tempfile.TemporaryDirectory() as d:
             pidfile = Path(d) / "child.pid"
-            script = f"(trap '' TERM; echo $BASHPID > {pidfile}; exec sleep 60) & exit 0"
-            proc = subprocess.Popen(["bash", "-c", script], start_new_session=True)
-            proc.wait()
-            deadline = time.monotonic() + 5
-            while not pidfile.exists() and time.monotonic() < deadline:
-                time.sleep(0.05)
-            child = int(pidfile.read_text())
+            proc = start_descendant(self, pidfile, 'bash -c "$@" & exit 0')
+            proc.wait(timeout=30)
+            child = read_child_pid(self, pidfile)
             xh.stop(proc, signal.SIGTERM, grace=0.5)
             with self.assertRaises(ProcessLookupError):
                 os.kill(child, 0)

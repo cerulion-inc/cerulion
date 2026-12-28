@@ -56,35 +56,9 @@ unsound = "all"
 # Warnings stay visible in the job log; bump the lockfile when one appears.
 yanked = "warn"
 
-# Accepted advisories, each with a reason. Vulnerability and unsound advisories
-# are ignored here only when the lockfile cannot fix them; RUSTSEC-2026-0041 and
-# RUSTSEC-2026-0620 (vulnerability) plus RUSTSEC-2026-0002 and RUSTSEC-2026-0253
-# (unsound) below are the entries, and each comment says when it goes.
+# Accepted advisories, each with a reason and a condition for removal.
+# Ignore vulnerabilities only when the current lockfile cannot fix them.
 ignore = [
-    # lru 0.12.5, RUSTSEC-2026-0002 (`IterMut` violates Stacked Borrows by
-    # invalidating an internal key pointer). The fix is lru >= 0.16.3, and the
-    # lockfile cannot reach it: ratatui 0.29.0 (pulled only by cerulion_cli_tui)
-    # requires lru ^0.12.0 as a non-optional dependency, and 0.12.5 is the final
-    # 0.12 release (`cargo update -p lru@0.12.5` locks 0 packages). ratatui
-    # 0.29.0 uses LruCache only for its thread-local LAYOUT_CACHE in
-    # src/layout/layout.rs (new, resize, get_or_insert) and never calls
-    # iter_mut(), so the affected iterator is unreachable. DROP this entry when
-    # cerulion_cli_tui upgrades to ratatui >= 0.30.1 (whose ratatui-core >=
-    # 0.1.1 requires lru ^0.18, deduplicating onto the patched 0.18.x release).
-    # Ignores this advisory id only.
-    { id = "RUSTSEC-2026-0002", reason = "lru 0.12.5 via cerulion_cli_tui -> ratatui 0.29.0: final 0.12 release, no lockfile upgrade, ratatui never calls IterMut so affected path is unreachable" },
-    # lru 0.12.5, RUSTSEC-2026-0253 (lack of panic safety in `LruCache::pop()`
-    # can leave dangling list pointers if a key's Drop impl panics and unwinds
-    # across catch_unwind). The fix is lru >= 0.18.2 (iroh-relay's lru 0.18.x
-    # copy is already patched at 0.18.5); ratatui 0.29.0 still pins lru ^0.12.0,
-    # so `cargo update -p lru@0.12.5` cannot move it. ratatui 0.29.0's
-    # LAYOUT_CACHE in src/layout/layout.rs calls only new, resize (which calls
-    # pop_lru -> remove_last, detaching before drop) and get_or_insert, never
-    # LruCache::pop(), and its key type `(Rect, Layout)` holds only plain u16,
-    # enum and Vec<Constraint> fields with no panicking Drop impl. DROP this
-    # entry when cerulion_cli_tui upgrades to ratatui >= 0.30.1. Ignores this
-    # advisory id only.
-    { id = "RUSTSEC-2026-0253", reason = "lru 0.12.5 via cerulion_cli_tui -> ratatui 0.29.0 (lru 0.18.x copy already patched at 0.18.5): final 0.12 release, ratatui never calls LruCache::pop() and its (Rect, Layout) key has no panicking Drop" },
     # lz4_flex 0.10.0, RUSTSEC-2026-0041 (block decompression can expose
     # uninitialised memory). zenoh-transport 1.10.1 requires lz4_flex ^0.10
     # as a NON-optional dependency (zenoh-transport-1.10.1/Cargo.toml.orig:65),
@@ -388,11 +362,12 @@ name = "rerun"
 wrappers = ["cerulion_viz", "cerulion_vizd"]
 
 # -----------------------------------------------------------------------------
-# Sources: crates.io plus the re_grpc_server fork
+# Sources: crates.io plus the pinned git sources below
 # -----------------------------------------------------------------------------
 [sources]
-# Cargo.lock resolves from the crates.io registry plus the pinned re_grpc_server
-# source below.
+# Cargo.lock resolves from the crates.io registry plus the pinned git sources
+# listed in `allow-git` below (re_grpc_server, iceoryx2, and
+# eclipse-zenoh/zenoh).
 # re_grpc_server fork - a sparse single-crate fork of 0.34.1
 #      adding TWO `ServerOptions` modes for cerulion-vizd's instant-only live viz,
 #      one per buffer on that path: `drop_temporal_history` (the
@@ -402,13 +377,22 @@ wrappers = ["cerulion_viz", "cerulion_vizd"]
 #      rather than a backlog), plus one test-only change: the forwarder behind
 #      `spawn_with_recv` runs on a blocking-pool thread, so a receiver left
 #      undrained parks no runtime worker. Pinned until upstream ships equivalents.
-# zenoh still comes from crates.io; iceoryx2 comes from the pinned fork below.
+# zenoh comes from the pinned upstream commit below (1.10.2 +
+# eclipse-zenoh/zenoh#2910); iceoryx2 comes from the pinned fork below.
 unknown-registry = "deny"
 unknown-git = "deny"
 # The pinned re_grpc_server fork. PRUNE this the moment the
 # root `[patch.crates-io]` is dropped (upstream re_grpc_server ships BOTH a
 # statics-only / drop-temporal history mode and a bounded, non-blocking live
 # queue, and runs the `spawn_with_recv` forwarder's send off its runtime workers).
+#
+# The pinned upstream eclipse-zenoh/zenoh commit (169d9182cb, 8 commits past
+# 1.10.2) pulls in eclipse-zenoh/zenoh#2910, which replaces `LinkUnicastTls`'s
+# `UnsafeCell` around `TlsStream<TcpStream>` with `tokio::io::split` so
+# concurrent RX and TX tasks never enter `rustls::Connection` simultaneously
+# (fixing spurious TLS link drops and SIGBUS/SIGSEGV under full-duplex
+# traffic). PRUNE this the moment upstream publishes a release carrying
+# eclipse-zenoh/zenoh#2910 and we bump `zenoh`.
 #
 # The iceoryx2 fork removes the process umask from the unix datagram socket
 # bind. The released 0.10.0 sets a process global umask for the duration of a
@@ -436,4 +420,5 @@ unknown-git = "deny"
 allow-git = [
     "https://github.com/cerulion-inc/re_grpc_server",
     "https://github.com/cerulion-inc/iceoryx2",
+    "https://github.com/eclipse-zenoh/zenoh",
 ]

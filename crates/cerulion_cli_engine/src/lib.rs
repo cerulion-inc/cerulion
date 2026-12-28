@@ -33,6 +33,9 @@ pub mod account_robots;
 // like `replay_cmd`.
 #[cfg(unix)]
 pub mod bag_cmd;
+// Machine-readable JSON report for `cerulion bag info <BAG> --json`.
+#[cfg(unix)]
+pub mod bag_info_json;
 // Which current schema hash a recording made with the earlier hash recipe maps
 // to: the table `bag play` and `bag play --resim` apply on read. Reads bags via
 // `cerulion_bag`, so `cfg(unix)` like `bag_cmd`.

@@ -841,6 +841,12 @@ fn a_32_byte_header_kept_hash_channel_counts_a_stray_frame_during_its_upgrade() 
     assert_eq!(r.hash_remap_miss_count(), 2, "stream counts it again");
 }
 
+static ORDERED_LOGS: std::sync::Mutex<Option<Vec<(std::thread::ThreadId, String)>>> =
+    std::sync::Mutex::new(None);
+
+/// Serializes tests that install the process-wide ordered log.
+static ORDERED_LOG_TEST: std::sync::Mutex<()> = std::sync::Mutex::new(());
+
 thread_local! {
     static CAPTURED_LOGS: std::cell::RefCell<Option<Vec<String>>> =
         const { std::cell::RefCell::new(None) };
@@ -862,11 +868,17 @@ impl tracing::Subscriber for ThreadLocalSink {
     fn record(&self, _: &tracing::Id, _: &tracing::span::Record<'_>) {}
     fn record_follows_from(&self, _: &tracing::Id, _: &tracing::Id) {}
     fn event(&self, event: &tracing::Event<'_>) {
+        let thread_local = CAPTURED_LOGS.with(|slot| slot.borrow().is_some());
+        let global = ORDERED_LOGS
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner)
+            .is_some();
+        if !thread_local && !global {
+            return;
+        }
         CAPTURED_LOGS.with(|slot| {
             let mut slot = slot.borrow_mut();
-            let Some(lines) = slot.as_mut() else {
-                return;
-            };
+            let lines = slot.as_mut();
             #[derive(Default)]
             struct Msg {
                 message: String,
@@ -894,12 +906,24 @@ impl tracing::Subscriber for ThreadLocalSink {
             }
             let mut msg = Msg::default();
             event.record(&mut msg);
-            lines.push(format!(
+            let line = format!(
                 "{} {} | {}",
                 event.metadata().level(),
                 msg.message,
                 msg.fields.join(" ")
-            ));
+            );
+            if let Some(lines) = lines {
+                lines.push(line.clone());
+            }
+            if global {
+                if let Some(lines) = ORDERED_LOGS
+                    .lock()
+                    .unwrap_or_else(std::sync::PoisonError::into_inner)
+                    .as_mut()
+                {
+                    lines.push((std::thread::current().id(), line));
+                }
+            }
         });
     }
     fn enter(&self, _: &tracing::Id) {}
@@ -1165,4 +1189,662 @@ fn concurrent_first_walks_failing_the_build_then_a_retry_count_each_miss_once() 
         assert_eq!(walked(&r).len(), 501);
         assert_eq!(r.hash_remap_miss_count(), 1, "later walks do not recount");
     });
+}
+
+/// The loud first warning of a failure regime on `topic`, naming the hash
+/// the frame carries and the hash its channel recorded.
+fn loud_line(topic: &str, found: u64, recorded: u64) -> String {
+    format!(
+        "WARN a frame does not carry the schema hash its channel recorded, so it is served \
+         as recorded; later ones on this topic are counted only | topic={topic} error=the frame \
+         carries schema hash 0x{found:016x}, not the recorded 0x{recorded:016x}"
+    )
+}
+
+/// A suppressed repeat inside an open regime.
+fn suppressed_line(topic: &str, found: u64, recorded: u64, suppressed: u64) -> String {
+    format!(
+        "DEBUG a frame does not carry the schema hash its channel recorded | topic={topic} \
+         error=the frame carries schema hash 0x{found:016x}, not the recorded \
+         0x{recorded:016x} suppressed={suppressed}"
+    )
+}
+
+/// A decade re-announcement (running miss total 10, 100, ...).
+fn decade_line(topic: &str, found: u64, recorded: u64, total: u64, suppressed: u64) -> String {
+    format!(
+        "WARN frames on this topic still do not carry the schema hash their channel recorded, \
+         so they are served as recorded | topic={topic} error=the frame carries schema hash \
+         0x{found:016x}, not the recorded 0x{recorded:016x} total_failures={total} \
+         suppressed={suppressed}"
+    )
+}
+
+/// The recovery line that closes a regime which hid `suppressed` repeats.
+fn recovery_line(topic: &str, suppressed: u64) -> String {
+    format!(
+        "INFO frames on this topic carry the schema hash their channel recorded again | \
+         topic={topic} suppressed={suppressed}"
+    )
+}
+
+/// Drop `DEBUG` lines when the build compiles them out (`release_max_level_info`).
+fn visible(lines: Vec<String>) -> Vec<String> {
+    if tracing::level_filters::STATIC_MAX_LEVEL >= tracing::Level::DEBUG {
+        lines
+    } else {
+        lines
+            .into_iter()
+            .filter(|l| !l.starts_with("DEBUG"))
+            .collect()
+    }
+}
+
+/// In-cap (<= 64 notes) and overflow fallback (> 64 notes) paths must produce
+/// identical counter increments, log event sequences, and repeat-limiter state
+/// carried into a later message stream.
+#[test]
+fn in_cap_and_overflow_fallback_produce_identical_counters_and_events() {
+    // 20 (miss, miss, hit) cycles = 60 notes (in-cap, <= 64).
+    // 22 (miss, miss, hit) cycles = 66 notes (overflows 64, triggers replay fallback).
+    for (label, cycles) in [("in-cap", 20usize), ("overflow", 22usize)] {
+        let mut changed_frames = Vec::with_capacity(cycles * 3);
+        let mut kept_frames = Vec::with_capacity(cycles * 3);
+        for i in 0..cycles {
+            let seq = (i % 200) as u8;
+            changed_frames.push(frame(STRAY_A, seq));
+            changed_frames.push(frame(STRAY_B, seq));
+            changed_frames.push(frame(POSE_STAMPED_R3, seq));
+            kept_frames.push(frame(STRAY_A, seq));
+            kept_frames.push(frame(STRAY_B, seq));
+            kept_frames.push(frame(POSE, seq));
+        }
+
+        // Single-channel changed-hash bag.
+        let r_changed = BagReader::from_bytes(bag(&[pose_stamped_spec(
+            3,
+            POSE_STAMPED_R3,
+            changed_frames,
+        )]));
+        r_changed.install_hash_remap(table()).unwrap();
+        let changed_events = hash_check_events(captured_events(|| {
+            assert_eq!(walked(&r_changed).len(), cycles * 3);
+        }));
+        assert_eq!(
+            r_changed.hash_remap_miss_count(),
+            (cycles * 2) as u64,
+            "{label} changed-hash miss count"
+        );
+        // Hand-computed oracle: each (miss A, miss B, hit) cycle opens a
+        // regime with a loud warning naming A, suppresses the B miss, and
+        // closes with a recovery line. The 10th miss (cycle 4, the B miss)
+        // is the decade re-announcement, so that regime hid nothing and
+        // closes without a recovery line.
+        let oracle = |topic: &str, recorded: u64| {
+            let mut want = Vec::new();
+            for c in 0..cycles {
+                let second = 2 * c as u64 + 2;
+                want.push(loud_line(topic, STRAY_A, recorded));
+                if second == 10 {
+                    want.push(decade_line(topic, STRAY_B, recorded, second, 0));
+                } else {
+                    want.push(suppressed_line(topic, STRAY_B, recorded, 1));
+                    want.push(recovery_line(topic, 1));
+                }
+            }
+            visible(want)
+        };
+        assert_eq!(
+            changed_events,
+            oracle("/pose", POSE_STAMPED_R3),
+            "{label} changed-hash event sequence"
+        );
+
+        // Single-channel kept-hash bag must emit the same sequence, with its
+        // own topic and recorded hash.
+        let r_kept = BagReader::from_bytes(bag(&[kept_spec(kept_frames)]));
+        r_kept.install_hash_remap(table()).unwrap();
+        let kept_events = hash_check_events(captured_events(|| {
+            assert_eq!(walked(&r_kept).len(), cycles * 3);
+        }));
+        assert_eq!(
+            r_kept.hash_remap_miss_count(),
+            r_changed.hash_remap_miss_count(),
+            "{label} kept-hash miss count matches changed-hash"
+        );
+        assert_eq!(
+            kept_events,
+            oracle("/pose_fixed", POSE),
+            "{label} kept-hash event sequence"
+        );
+    }
+}
+
+/// An exact-cap bag (64 misses) stays on the in-cap path; 65 misses crosses
+/// into the overflow fallback. Both emit the exact same prefix of events and
+/// leave the reader's repeat limiter in the matching state for a later stream.
+#[test]
+fn cap_boundary_64_and_65_misses_match_events_and_carry_limiter_state() {
+    let build_and_walk = |n: usize| {
+        let frames: Vec<Vec<u8>> = (0..n)
+            .map(|i| frame(if i % 2 == 0 { STRAY_A } else { STRAY_B }, (i % 200) as u8))
+            .collect();
+        let r = BagReader::from_bytes(bag(&[kept_spec(frames)]));
+        r.install_hash_remap(table()).unwrap();
+        let walk_events = hash_check_events(captured_events(|| {
+            assert_eq!(walked(&r).len(), n);
+        }));
+        assert_eq!(r.hash_remap_miss_count(), n as u64);
+        // A later stream must not re-emit the loud head warning.
+        let stream_warns = captured_warnings(|| {
+            assert_eq!(streamed(&r).len(), n);
+        });
+        assert!(
+            stream_warns
+                .iter()
+                .all(|l| l.contains("still do not carry")),
+            "n={n}: later stream must not re-open a loud warning; got {stream_warns:?}"
+        );
+        assert!(
+            stream_warns
+                .iter()
+                .any(|l| l.contains("still do not carry") && l.contains("total_failures=100")),
+            "n={n}: later stream must emit its decade warning; got {stream_warns:?}"
+        );
+        walk_events
+    };
+
+    let events_64 = build_and_walk(64);
+    let events_65 = build_and_walk(65);
+    // Hand-computed oracle: one loud warning naming the first stray hash A,
+    // then suppressed repeats whose count grows by one per miss, except the
+    // 10th miss (hash B, since index 9 is odd), which is the decade
+    // re-announcement and reports the 8 repeats suppressed before it.
+    let oracle = |n: u64| {
+        let mut want = vec![loud_line("/pose_fixed", STRAY_A, POSE)];
+        let mut suppressed = 0;
+        for k in 2..=n {
+            let hash = if (k - 1).is_multiple_of(2) {
+                STRAY_A
+            } else {
+                STRAY_B
+            };
+            if k == 10 {
+                want.push(decade_line("/pose_fixed", hash, POSE, k, suppressed));
+            } else {
+                suppressed += 1;
+                want.push(suppressed_line("/pose_fixed", hash, POSE, suppressed));
+            }
+        }
+        visible(want)
+    };
+    assert_eq!(events_64, oracle(64), "64 misses (in-cap) event sequence");
+    assert_eq!(events_65, oracle(65), "65 misses (overflow) event sequence");
+    assert_eq!(
+        &events_65[..events_64.len()],
+        &events_64[..],
+        "visible events must be identical across in-cap (64) and overflow (65) paths"
+    );
+}
+
+/// When an earlier message stream opened a failure regime on a topic, a later
+/// first frame walk on the in-cap path whose frame carries the recorded hash
+/// must still close that regime and emit the recovery line.
+#[test]
+fn prior_stream_miss_recovered_by_in_cap_first_walk_emits_recovery() {
+    let r = BagReader::from_bytes(bag(&[kept_spec(vec![
+        frame(STRAY_A, 1),
+        frame(STRAY_A, 2),
+    ])]));
+    r.install_hash_remap(table()).unwrap();
+    // Stream first: opens regime (1 loud + 1 suppressed), without building legacy_frames.
+    let stream_events = hash_check_events(captured_events(|| {
+        assert_eq!(streamed(&r).len(), 2);
+    }));
+    let expected_stream_events =
+        if tracing::level_filters::STATIC_MAX_LEVEL >= tracing::Level::DEBUG {
+            2
+        } else {
+            1
+        };
+    assert_eq!(stream_events.len(), expected_stream_events);
+    assert_eq!(r.hash_remap_miss_count(), 2);
+
+    // Now test a bag with 2 stray frames + 1 valid frame: stream opens and closes,
+    // or a reader with 2 misses then a walk seeing a hit recovers.
+    let r2 = BagReader::from_bytes(bag(&[kept_spec(vec![
+        frame(POSE, 1),
+        frame(STRAY_A, 2),
+        frame(STRAY_A, 3),
+    ])]));
+    r2.install_hash_remap(table()).unwrap();
+    // Stream leaves regime open at end of stream (frame 2 loud, frame 3 suppressed).
+    let _ = captured_events(|| {
+        assert_eq!(streamed(&r2).len(), 3);
+    });
+    assert_eq!(r2.hash_remap_miss_count(), 2);
+    // First walk sees frame 1 (valid POSE) first -> must recover the open regime from the stream!
+    let walk_events = hash_check_events(captured_events(|| {
+        assert_eq!(walked(&r2).len(), 3);
+    }));
+    assert!(
+        walk_events[0].starts_with("INFO") && walk_events[0].contains("suppressed=1"),
+        "in-cap first walk must close the regime opened by the prior stream: {walk_events:#?}"
+    );
+    assert_eq!(r2.hash_remap_miss_count(), 4);
+}
+
+fn kept_probe_reader() -> BagReader {
+    let r = BagReader::from_bytes(bag(&[kept_spec(vec![
+        frame(POSE, 1),
+        frame(STRAY_A, 2),
+        frame(STRAY_A, 3),
+        frame(STRAY_B, 4),
+    ])]));
+    r.install_hash_remap(table()).unwrap();
+    r
+}
+
+/// A message stream that runs to completion before the first frame walk, and
+/// the same stream whose miss is recorded after the build has re-read the
+/// miss count and before it publishes its buffered notes, must log the same
+/// hash-check events. The leading frame carries the recorded hash, so the
+/// build records no hit for it unless a regime was already open when the
+/// build started.
+#[test]
+fn a_stream_inside_the_legacy_publish_window_logs_like_a_stream_before_the_walk() {
+    let _ordered_log_test = ORDERED_LOG_TEST
+        .lock()
+        .unwrap_or_else(std::sync::PoisonError::into_inner);
+    let topic = "/pose_fixed";
+    let want = visible(vec![
+        loud_line(topic, STRAY_A, POSE),
+        suppressed_line(topic, STRAY_A, POSE, 1),
+        suppressed_line(topic, STRAY_B, POSE, 2),
+        recovery_line(topic, 2),
+        loud_line(topic, STRAY_A, POSE),
+        suppressed_line(topic, STRAY_A, POSE, 1),
+        suppressed_line(topic, STRAY_B, POSE, 2),
+    ]);
+
+    let ordered = kept_probe_reader();
+    let ordered_events = hash_check_events(captured_events(|| {
+        assert_eq!(streamed(&ordered).len(), 4);
+        assert_eq!(walked(&ordered).len(), 4);
+    }));
+    assert_eq!(ordered_events, want, "stream first, then the first walk");
+
+    static INIT: std::sync::Once = std::sync::Once::new();
+    INIT.call_once(|| {
+        let _ = tracing::subscriber::set_global_default(ThreadLocalSink);
+    });
+    tracing::callsite::rebuild_interest_cache();
+
+    let raced = std::sync::Arc::new(kept_probe_reader());
+    let gate = std::sync::Arc::new(cerulion_bag::reader::LegacyPublishGate::default());
+    raced.set_legacy_publish_gate_for_test(std::sync::Arc::clone(&gate));
+    let walker = {
+        let raced = std::sync::Arc::clone(&raced);
+        std::thread::spawn(move || {
+            assert_eq!(walked(&raced).len(), 4);
+        })
+    };
+    gate.wait_until_reached();
+    *ORDERED_LOGS
+        .lock()
+        .unwrap_or_else(std::sync::PoisonError::into_inner) = Some(Vec::new());
+    let streamer = {
+        let raced = std::sync::Arc::clone(&raced);
+        std::thread::spawn(move || {
+            assert_eq!(streamed(&raced).len(), 4);
+        })
+    };
+    let walk_id = walker.thread().id();
+    let stream_id = streamer.thread().id();
+    // The stream has counted a miss and is about to take the latch lock.
+    // If the paused build holds that lock, the stream waits here.
+    gate.wait_until_stream_miss();
+    gate.release();
+    walker.join().expect("the paused first walk finished");
+    streamer.join().expect("the message stream finished");
+    let lines = ORDERED_LOGS
+        .lock()
+        .unwrap_or_else(std::sync::PoisonError::into_inner)
+        .take()
+        .unwrap_or_default();
+    let raced_events = hash_check_events(
+        lines
+            .into_iter()
+            .filter(|(id, _)| *id == walk_id || *id == stream_id)
+            .map(|(_, line)| line)
+            .collect(),
+    );
+    assert_eq!(
+        raced_events, want,
+        "stream miss recorded after the locked re-read, then the walk publishes"
+    );
+}
+
+/// A leading recorded-hash frame followed by 65 misses overflows the note
+/// buffer, so the build replays its checks. That replay must not leave its
+/// own leading hit queued for a later message stream. The later stream sees
+/// the leading hit, which closes the build's open regime, and then repeats
+/// the misses as one failure run.
+#[test]
+fn a_leading_hit_overflow_build_does_not_reset_warnings_in_a_later_stream() {
+    let mut frames = vec![frame(POSE, 1)];
+    for i in 0..65u8 {
+        frames.push(frame(STRAY_A, i));
+    }
+    let r = BagReader::from_bytes(bag(&[kept_spec(frames)]));
+    r.install_hash_remap(table()).unwrap();
+    let topic = "/pose_fixed";
+    let events = hash_check_events(captured_events(|| {
+        assert_eq!(walked(&r).len(), 66);
+        assert_eq!(streamed(&r).len(), 66);
+    }));
+    let mut want = vec![loud_line(topic, STRAY_A, POSE)];
+    for suppressed in 1..64 {
+        want.push(suppressed_line(topic, STRAY_A, POSE, suppressed));
+        if suppressed == 8 {
+            want.push(decade_line(topic, STRAY_A, POSE, 10, suppressed));
+        }
+    }
+    want.push(recovery_line(topic, 63));
+    want.push(loud_line(topic, STRAY_A, POSE));
+    for suppressed in 1..64 {
+        want.push(suppressed_line(topic, STRAY_A, POSE, suppressed));
+        if suppressed == 33 {
+            want.push(decade_line(topic, STRAY_A, POSE, 100, suppressed));
+        }
+    }
+    assert_eq!(events, visible(want), "overflow build, then a later stream");
+}
+
+/// A message stream that finishes after the legacy build has marked its
+/// checks pending, and before that build re-reads the miss count, saves its
+/// leading hit and records its misses. Those misses make the build replay
+/// its checks in file order. The replay applies the leading hit, which
+/// closes the stream's regime, and then the misses. The saved stream hit
+/// must not be applied again after those misses.
+#[test]
+fn a_stream_finished_before_the_fallback_replay_does_not_recover_after_misses() {
+    let _ordered_log_test = ORDERED_LOG_TEST
+        .lock()
+        .unwrap_or_else(std::sync::PoisonError::into_inner);
+    let r = std::sync::Arc::new(BagReader::from_bytes(bag(&[kept_spec(vec![
+        frame(POSE, 1),
+        frame(STRAY_A, 2),
+        frame(STRAY_A, 3),
+    ])])));
+    r.install_hash_remap(table()).unwrap();
+    let topic = "/pose_fixed";
+    let want = visible(vec![
+        loud_line(topic, STRAY_A, POSE),
+        suppressed_line(topic, STRAY_A, POSE, 1),
+        recovery_line(topic, 1),
+        loud_line(topic, STRAY_A, POSE),
+        suppressed_line(topic, STRAY_A, POSE, 1),
+    ]);
+
+    static INIT: std::sync::Once = std::sync::Once::new();
+    INIT.call_once(|| {
+        let _ = tracing::subscriber::set_global_default(ThreadLocalSink);
+    });
+    tracing::callsite::rebuild_interest_cache();
+
+    let gate = std::sync::Arc::new(cerulion_bag::reader::LegacyPublishGate::default());
+    r.set_legacy_scan_gate_for_test(std::sync::Arc::clone(&gate));
+    let walker = {
+        let r = std::sync::Arc::clone(&r);
+        std::thread::spawn(move || {
+            assert_eq!(walked(&r).len(), 3);
+        })
+    };
+    gate.wait_until_reached();
+    *ORDERED_LOGS
+        .lock()
+        .unwrap_or_else(std::sync::PoisonError::into_inner) = Some(Vec::new());
+    let stream_id = std::thread::current().id();
+    assert_eq!(streamed(&r).len(), 3);
+    let walk_id = walker.thread().id();
+    gate.release();
+    walker.join().expect("the paused first walk finished");
+    let lines = ORDERED_LOGS
+        .lock()
+        .unwrap_or_else(std::sync::PoisonError::into_inner)
+        .take()
+        .unwrap_or_default();
+    let events = hash_check_events(
+        lines
+            .into_iter()
+            .filter(|(id, _)| *id == walk_id || *id == stream_id)
+            .map(|(_, line)| line)
+            .collect(),
+    );
+    assert_eq!(
+        events, want,
+        "stream finished while the build was pending, then the fallback replay"
+    );
+}
+
+/// A stream reads its leading valid frame while the legacy build is pending,
+/// then the build fails at the copy limit before the stream reads two bad
+/// frames. The failed build must drop the saved hit, so the two misses stay
+/// one failure run.
+#[test]
+fn a_failed_legacy_build_drops_a_stream_hit_saved_while_it_was_pending() {
+    let _ordered_log_test = ORDERED_LOG_TEST
+        .lock()
+        .unwrap_or_else(std::sync::PoisonError::into_inner);
+    let r = std::sync::Arc::new(BagReader::from_bytes(bag(&[pose_stamped_spec(
+        3,
+        POSE_STAMPED_R3,
+        vec![
+            frame(POSE_STAMPED_R3, 1),
+            frame(STRAY_A, 2),
+            frame(STRAY_A, 3),
+        ],
+    )])));
+    r.install_hash_remap(table()).unwrap();
+    r.set_legacy_upgrade_cap_for_test(1);
+    let topic = "/pose";
+    let want = visible(vec![
+        loud_line(topic, STRAY_A, POSE_STAMPED_R3),
+        suppressed_line(topic, STRAY_A, POSE_STAMPED_R3, 1),
+    ]);
+
+    static INIT: std::sync::Once = std::sync::Once::new();
+    INIT.call_once(|| {
+        let _ = tracing::subscriber::set_global_default(ThreadLocalSink);
+    });
+    tracing::callsite::rebuild_interest_cache();
+
+    let gate = std::sync::Arc::new(cerulion_bag::reader::LegacyPublishGate::default());
+    r.set_legacy_scan_gate_for_test(std::sync::Arc::clone(&gate));
+    let walker = {
+        let r = std::sync::Arc::clone(&r);
+        std::thread::spawn(move || r.user_frames().err())
+    };
+    gate.wait_until_reached();
+    *ORDERED_LOGS
+        .lock()
+        .unwrap_or_else(std::sync::PoisonError::into_inner) = Some(Vec::new());
+    let stream_id = std::thread::current().id();
+    let mut stream = r.messages().unwrap();
+    let first = stream.next().unwrap().unwrap();
+    assert_eq!(first.topic, topic);
+    let walk_id = walker.thread().id();
+    gate.release();
+    let err = walker.join().expect("the paused first walk finished");
+    assert!(
+        matches!(err, Some(BagError::LegacyUpgrade { .. })),
+        "expected the copy limit refusal, got {err:?}"
+    );
+    let rest = stream
+        .filter_map(|m| m.ok())
+        .filter(|m| !m.topic.starts_with("__cerulion/"))
+        .count();
+    assert_eq!(rest, 2);
+    let lines = ORDERED_LOGS
+        .lock()
+        .unwrap_or_else(std::sync::PoisonError::into_inner)
+        .take()
+        .unwrap_or_default();
+    let events = hash_check_events(
+        lines
+            .into_iter()
+            .filter(|(id, _)| *id == walk_id || *id == stream_id)
+            .map(|(_, line)| line)
+            .collect(),
+    );
+    assert_eq!(
+        events, want,
+        "leading hit saved while the build was pending, then the build failed"
+    );
+}
+
+/// A stream leading hit checks that the build is pending, then pauses before
+/// it inserts. The build publishes and clears saved hits during that pause.
+/// The resumed insert must not queue the hit after cleanup.
+#[test]
+fn a_stream_hit_paused_before_insert_is_not_queued_after_publication() {
+    let _ordered_log_test = ORDERED_LOG_TEST
+        .lock()
+        .unwrap_or_else(std::sync::PoisonError::into_inner);
+    let r = std::sync::Arc::new(BagReader::from_bytes(bag(&[kept_spec(vec![
+        frame(POSE, 1),
+        frame(STRAY_A, 2),
+        frame(STRAY_A, 3),
+    ])])));
+    r.install_hash_remap(table()).unwrap();
+    let topic = "/pose_fixed";
+    let want = visible(vec![
+        loud_line(topic, STRAY_A, POSE),
+        suppressed_line(topic, STRAY_A, POSE, 1),
+        suppressed_line(topic, STRAY_A, POSE, 2),
+        suppressed_line(topic, STRAY_A, POSE, 3),
+    ]);
+
+    static INIT: std::sync::Once = std::sync::Once::new();
+    INIT.call_once(|| {
+        let _ = tracing::subscriber::set_global_default(ThreadLocalSink);
+    });
+    tracing::callsite::rebuild_interest_cache();
+
+    let publish = std::sync::Arc::new(cerulion_bag::reader::LegacyPublishGate::default());
+    let hit = std::sync::Arc::new(cerulion_bag::reader::LegacyPublishGate::default());
+    r.set_legacy_publish_gate_for_test(std::sync::Arc::clone(&publish));
+    r.set_legacy_hit_gate_for_test(std::sync::Arc::clone(&hit));
+    let walker = {
+        let r = std::sync::Arc::clone(&r);
+        std::thread::spawn(move || {
+            assert_eq!(walked(&r).len(), 3);
+        })
+    };
+    publish.wait_until_reached();
+    *ORDERED_LOGS
+        .lock()
+        .unwrap_or_else(std::sync::PoisonError::into_inner) = Some(Vec::new());
+    let streamer = {
+        let r = std::sync::Arc::clone(&r);
+        std::thread::spawn(move || {
+            assert_eq!(streamed(&r).len(), 3);
+        })
+    };
+    hit.wait_until_reached();
+    let walk_id = walker.thread().id();
+    let stream_id = streamer.thread().id();
+    publish.release();
+    walker.join().expect("the paused first walk finished");
+    hit.release();
+    streamer.join().expect("the message stream finished");
+    let lines = ORDERED_LOGS
+        .lock()
+        .unwrap_or_else(std::sync::PoisonError::into_inner)
+        .take()
+        .unwrap_or_default();
+    let events = hash_check_events(
+        lines
+            .into_iter()
+            .filter(|(id, _)| *id == walk_id || *id == stream_id)
+            .map(|(_, line)| line)
+            .collect(),
+    );
+    assert_eq!(
+        events, want,
+        "stream hit paused before insert, then the build published"
+    );
+}
+
+#[test]
+fn a_stream_leading_hit_only_then_buffered_publish_does_not_recover_after_misses() {
+    let _ordered_log_test = ORDERED_LOG_TEST
+        .lock()
+        .unwrap_or_else(std::sync::PoisonError::into_inner);
+    let r = std::sync::Arc::new(BagReader::from_bytes(bag(&[kept_spec(vec![
+        frame(POSE, 1),
+        frame(STRAY_A, 2),
+        frame(STRAY_A, 3),
+    ])])));
+    r.install_hash_remap(table()).unwrap();
+    let topic = "/pose_fixed";
+    // The build publishes its two misses. The stream then reads the same two
+    // misses. Its leading hit was read before any miss, so it must not close
+    // the build's run after those misses.
+    let want = visible(vec![
+        loud_line(topic, STRAY_A, POSE),
+        suppressed_line(topic, STRAY_A, POSE, 1),
+        suppressed_line(topic, STRAY_A, POSE, 2),
+        suppressed_line(topic, STRAY_A, POSE, 3),
+    ]);
+    static INIT: std::sync::Once = std::sync::Once::new();
+    INIT.call_once(|| {
+        let _ = tracing::subscriber::set_global_default(ThreadLocalSink);
+    });
+    tracing::callsite::rebuild_interest_cache();
+    let gate = std::sync::Arc::new(cerulion_bag::reader::LegacyPublishGate::default());
+    // Pause after the scan and the locked miss-count re-read, immediately
+    // before the buffered notes are published. The stream then reads only
+    // its leading valid frame while publication cannot proceed, so that hit
+    // is saved before the publish decision on every run.
+    r.set_legacy_publish_gate_for_test(std::sync::Arc::clone(&gate));
+    let walker = {
+        let r = std::sync::Arc::clone(&r);
+        std::thread::spawn(move || {
+            assert_eq!(walked(&r).len(), 3);
+        })
+    };
+    gate.wait_until_reached();
+    *ORDERED_LOGS
+        .lock()
+        .unwrap_or_else(std::sync::PoisonError::into_inner) = Some(Vec::new());
+    let stream_id = std::thread::current().id();
+    let mut stream = r.messages().unwrap();
+    let first = stream.next().unwrap().unwrap();
+    assert_eq!(first.topic, topic);
+    let walk_id = walker.thread().id();
+    gate.release();
+    walker.join().expect("the paused first walk finished");
+    let rest = stream
+        .filter_map(|m| m.ok())
+        .filter(|m| !m.topic.starts_with("__cerulion/"))
+        .count();
+    assert_eq!(rest, 2);
+    let lines = ORDERED_LOGS
+        .lock()
+        .unwrap_or_else(std::sync::PoisonError::into_inner)
+        .take()
+        .unwrap_or_default();
+    let events = hash_check_events(
+        lines
+            .into_iter()
+            .filter(|(id, _)| *id == walk_id || *id == stream_id)
+            .map(|(_, line)| line)
+            .collect(),
+    );
+    assert_eq!(
+        events, want,
+        "stream read only its leading hit before the buffered publish"
+    );
 }

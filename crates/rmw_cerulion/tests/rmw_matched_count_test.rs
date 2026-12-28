@@ -59,6 +59,9 @@ const WORKERS: u64 = 2;
 /// arrive before the test fails it. Never reached in a passing run.
 const ROUND_BOUND: Duration = Duration::from_secs(10);
 
+/// How many empty polls, after the publisher has sent, mean the message is lost.
+const POLLS_BEFORE_LOST: u64 = 100_000;
+
 const ROS_TYPE_DOUBLE: u8 = 2;
 
 fn cstr(s: &str) -> *const c_char {
@@ -360,13 +363,16 @@ unsafe fn fresh_publisher_shape(
                     &volatile(8),
                 );
                 let deadline = Instant::now() + ROUND_BOUND;
-                let mut sent_seen = None;
+                let mut polls_after_sent = 0_u64;
                 let mut got = None;
                 while got.is_none() && Instant::now() < deadline {
                     got = take(&subscription);
                     if got.is_none() && sent.load(Ordering::Acquire) {
-                        let seen = *sent_seen.get_or_insert_with(Instant::now);
-                        if seen.elapsed() > Duration::from_millis(100) {
+                        // Counted in polls, not milliseconds: a stalled runner stops
+                        // the polls too, so it cannot turn a delivered message into a
+                        // lost one, while a message that never comes still ends here.
+                        polls_after_sent += 1;
+                        if polls_after_sent > POLLS_BEFORE_LOST {
                             break;
                         }
                     }

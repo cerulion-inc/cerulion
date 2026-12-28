@@ -608,6 +608,12 @@ const UNDENIED_TYPES: &[(&str, &str, Classification, &str)] = &[
         "a REMOTE SERVICE's response body, not a document anybody authors. Denying an unknown key here is a self-inflicted outage: the account service adding a field would break every CLI already in the field, and the CLI reads only the keys it names. Forward-compat is the requirement, silence the correct behaviour",
     ),
     (
+        "cerulion_cli_engine/src/login_cmd.rs",
+        "RobotRegistrationKeyRef",
+        Classification::ExemptWithReason,
+        "a deliberately PARTIAL view of the machine-written `robot-registration.json` process handoff (`robot_bootstrap::RegistrationBundle`): reads only `device_key_file` to guard against rotating a key shared with a robot, so real bundles carrying all registration fields and future additive fields parse without false refusals",
+    ),
+    (
         "cerulion_cli_engine/src/robot_cmd.rs",
         "RegisterRobotResponse",
         Classification::ExemptWithReason,
@@ -822,6 +828,30 @@ const UNDENIED_TYPES: &[(&str, &str, Classification, &str)] = &[
         "ReportStatus",
         Classification::ExemptWithReason,
         "not user-authored: internal child-to-supervisor JSON probe reading only `status` from the edit-replay status file emitted by rmw_cerulion",
+    ),
+    (
+        "cerulion_cli_engine/src/bag_info_json.rs",
+        "FlashbackManifestFull",
+        Classification::ExemptWithReason,
+        "not user-authored: machine-written `__cerulion/flashback.json` bag manifest reader; forward-compatibility requires ignoring additive fields written by newer recorders",
+    ),
+    (
+        "cerulion_cli_engine/src/bag_info_json.rs",
+        "FlashbackCauseRaw",
+        Classification::ExemptWithReason,
+        "not user-authored: `causes[]` entry inside machine-written `__cerulion/flashback.json`; extra fields from newer recorders must be ignored by design",
+    ),
+    (
+        "cerulion_cli_engine/src/bag_info_json.rs",
+        "FlashbackAnchorRaw",
+        Classification::ExemptWithReason,
+        "not user-authored: `anchor` block inside machine-written `__cerulion/flashback.json`; extra fields from newer recorders must be ignored by design",
+    ),
+    (
+        "cerulion_cli_engine/src/bag_info_json.rs",
+        "FlashbackHandoffRaw",
+        Classification::ExemptWithReason,
+        "not user-authored: `handoff` block inside machine-written `__cerulion/flashback.json`; extra fields from newer recorders must be ignored by design",
     ),
 ];
 

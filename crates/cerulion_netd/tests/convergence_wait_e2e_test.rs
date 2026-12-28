@@ -52,6 +52,17 @@ fn policy() -> ConvergenceWait {
     ConvergenceWait::new(TEST_CEILING, TEST_POLL)
 }
 
+/// The ceiling of a wait that must END ON AN ANSWER, a cancel or an error, never
+/// on the ceiling. A machine that pauses for seconds inside the 300 ms
+/// [`TEST_CEILING`] would turn each of those into a give-up; against this one it
+/// cannot, and a loop that did spend it would be a minute long, far past every
+/// bound below. The tests that must reach the ceiling keep [`policy`].
+const PATIENT_CEILING: Duration = Duration::from_secs(60);
+
+fn patient() -> ConvergenceWait {
+    ConvergenceWait::new(PATIENT_CEILING, TEST_POLL)
+}
+
 /// The most polls the shipped cadence can fit in `TEST_CEILING`, plus generous slack.
 ///
 /// This is the SLEEP oracle: with the sleep deleted the fake
@@ -84,11 +95,11 @@ const NOT_CONVERGED_EMPTY: Answer = Answer {
     plane_unsettled_ms: Some(0),
 };
 /// The same, from a daemon whose plane has ALREADY been trying longer than the
-/// ceiling — the robot-less-desk shape after the first command.
+/// [`PATIENT_CEILING`], the robot-less-desk shape after the first command.
 const NOT_CONVERGED_OLD_PLANE: Answer = Answer {
     discovery: DiscoveryState::NotConverged,
     non_empty: false,
-    plane_unsettled_ms: Some(TEST_CEILING.as_millis() as u64 + 1),
+    plane_unsettled_ms: Some(PATIENT_CEILING.as_millis() as u64 + 1),
 };
 const SETTLED_EMPTY: Answer = Answer {
     discovery: DiscoveryState::Settled,
@@ -278,7 +289,7 @@ fn a_not_converged_daemon_is_re_asked_until_it_converges() {
     let started = Instant::now();
     let out = {
         let mut sink = |_: Duration| progress_calls += 1;
-        let mut wait = FirstContactWait::new(policy(), &mut sink, Some(&running));
+        let mut wait = FirstContactWait::new(patient(), &mut sink, Some(&running));
         client
             .query_catalog_converged(None, &mut wait)
             .expect("the catalog query runs")
@@ -340,7 +351,7 @@ fn a_settled_empty_answer_is_returned_without_a_single_extra_query() {
 
     let out = {
         let mut sink = |_: Duration| progress_calls += 1;
-        let mut wait = FirstContactWait::new(policy(), &mut sink, Some(&running));
+        let mut wait = FirstContactWait::new(patient(), &mut sink, Some(&running));
         client
             .query_catalog_converged(None, &mut wait)
             .expect("the catalog query runs")
@@ -360,8 +371,8 @@ fn a_settled_empty_answer_is_returned_without_a_single_extra_query() {
         "only the pre-flight announcement — no wait decision was ever taken"
     );
     assert!(
-        out.waited < TEST_CEILING,
-        "the immediate path costs one UDS round trip, not a poll: {:?}",
+        out.waited < PATIENT_CEILING / 2,
+        "the immediate path costs one UDS round trip, not a poll or the ceiling: {:?}",
         out.waited
     );
 }
@@ -407,11 +418,10 @@ fn a_never_converging_daemon_gives_the_honest_unknown_after_a_bounded_wait() {
         wall < GENEROUS_WALL_CEILING,
         "and it is BOUNDED, not a hang: {wall:?}"
     );
+    // That the loop re-asks at all is pinned by the arms that end on an
+    // answer: here a machine that pauses inside the short ceiling gives up
+    // after one query, so no lower bound is asserted.
     let served = daemon.queries_served();
-    assert!(
-        served >= 2,
-        "at least one re-ask must have happened, got {served}"
-    );
     assert!(
         served <= EXPECTED_MAX_POLLS,
         "the loop must SLEEP between polls — {served} queries in a {TEST_CEILING:?} \
@@ -444,7 +454,7 @@ fn the_schema_verb_runs_the_same_wait() {
 
     let out = {
         let mut sink = |_: Duration| progress_calls += 1;
-        let mut wait = FirstContactWait::new(policy(), &mut sink, Some(&running));
+        let mut wait = FirstContactWait::new(patient(), &mut sink, Some(&running));
         client
             .query_schema_converged(None, "msgs/Probe", &mut wait)
             .expect("the schema query runs")
@@ -475,7 +485,7 @@ fn a_settled_empty_schema_answer_does_not_loop() {
 
     let out = {
         let mut sink = |_: Duration| {};
-        let mut wait = FirstContactWait::new(policy(), &mut sink, Some(&running));
+        let mut wait = FirstContactWait::new(patient(), &mut sink, Some(&running));
         client
             .query_schema_converged(None, "msgs/Probe", &mut wait)
             .expect("the schema query runs")
@@ -510,7 +520,7 @@ fn a_stale_daemons_non_empty_answer_is_used_without_waiting() {
 
     let out = {
         let mut sink = |_: Duration| {};
-        let mut wait = FirstContactWait::new(policy(), &mut sink, Some(&running));
+        let mut wait = FirstContactWait::new(patient(), &mut sink, Some(&running));
         client
             .query_catalog_converged(None, &mut wait)
             .expect("the catalog query runs")
@@ -554,7 +564,7 @@ fn a_stale_daemon_that_answers_on_a_later_poll_did_not_give_up() {
 
     let out = {
         let mut sink = |_: Duration| {};
-        let mut wait = FirstContactWait::new(policy(), &mut sink, Some(&running));
+        let mut wait = FirstContactWait::new(patient(), &mut sink, Some(&running));
         client
             .query_catalog_converged(None, &mut wait)
             .expect("the catalog query runs")
@@ -623,7 +633,6 @@ fn a_stale_daemons_empty_answer_waits_the_ceiling_by_design() {
     );
     assert!(wall < GENEROUS_WALL_CEILING, "bounded, as always: {wall:?}");
     let served = daemon.queries_served();
-    assert!(served >= 2, "and it really did re-ask");
     assert!(
         served <= EXPECTED_MAX_POLLS,
         "sleeping between polls, not hammering: {served} > {EXPECTED_MAX_POLLS}"
@@ -649,7 +658,7 @@ fn a_daemon_whose_plane_already_out_waited_the_ceiling_is_not_re_asked() {
     let started = Instant::now();
     let out = {
         let mut sink = |_: Duration| progress_calls += 1;
-        let mut wait = FirstContactWait::new(policy(), &mut sink, Some(&running));
+        let mut wait = FirstContactWait::new(patient(), &mut sink, Some(&running));
         client
             .query_catalog_converged(None, &mut wait)
             .expect("the catalog query runs")
@@ -665,7 +674,7 @@ fn a_daemon_whose_plane_already_out_waited_the_ceiling_is_not_re_asked() {
     assert_eq!(out.outcome, WaitOutcome::GaveUp);
     assert_eq!(out.answer.discovery, DiscoveryState::NotConverged);
     assert!(
-        out.waited < TEST_CEILING,
+        out.waited < PATIENT_CEILING / 2,
         "and it answered in one round trip, not a ceiling: {:?}",
         out.waited
     );
@@ -681,24 +690,29 @@ fn a_daemon_whose_plane_already_out_waited_the_ceiling_is_not_re_asked() {
 /// arm above.
 #[test]
 fn a_young_plane_still_gets_the_full_wait() {
-    let daemon = spawn_fake_daemon("younplan", PROTOCOL_VERSION, vec![NOT_CONVERGED_EMPTY]);
+    let daemon = spawn_fake_daemon(
+        "younplan",
+        PROTOCOL_VERSION,
+        vec![NOT_CONVERGED_EMPTY, SETTLED_FOUND],
+    );
     let mut client = connect(&daemon);
     let running = live();
 
     let out = {
         let mut sink = |_: Duration| {};
-        let mut wait = FirstContactWait::new(policy(), &mut sink, Some(&running));
+        let mut wait = FirstContactWait::new(patient(), &mut sink, Some(&running));
         client
             .query_catalog_converged(None, &mut wait)
             .expect("the catalog query runs")
     };
 
-    assert!(
-        daemon.queries_served() >= 2,
+    assert_eq!(
+        daemon.queries_served(),
+        2,
         "a young plane must still be re-asked — otherwise the cap has swallowed the \
          whole feature"
     );
-    assert_eq!(out.outcome, WaitOutcome::GaveUp);
+    assert_eq!(out.outcome, WaitOutcome::Answered);
 }
 
 // ─── (g) cancellation ────────────────────────────────────────────────────────
@@ -747,43 +761,52 @@ fn a_cleared_running_flag_ends_the_wait_promptly() {
     );
 }
 
-/// The control: with the flag left SET, the same shape runs its wait to the ceiling.
-/// Without it, a loop that treated every flag as cancelled would pass the arm above.
+/// The control: with the flag left SET, the same shape runs its wait until the
+/// daemon converges. Without it, a loop that treated every flag as cancelled would
+/// pass the arm above.
 #[test]
 fn a_set_running_flag_never_cancels() {
-    let daemon = spawn_fake_daemon("nocancel", PROTOCOL_VERSION, vec![NOT_CONVERGED_EMPTY]);
+    let daemon = spawn_fake_daemon(
+        "nocancel",
+        PROTOCOL_VERSION,
+        vec![NOT_CONVERGED_EMPTY, SETTLED_FOUND],
+    );
     let mut client = connect(&daemon);
     let running = live();
 
     let out = {
         let mut sink = |_: Duration| {};
-        let mut wait = FirstContactWait::new(policy(), &mut sink, Some(&running));
+        let mut wait = FirstContactWait::new(patient(), &mut sink, Some(&running));
         client
             .query_catalog_converged(None, &mut wait)
             .expect("the catalog query runs")
     };
 
-    assert_eq!(out.outcome, WaitOutcome::GaveUp);
-    assert!(daemon.queries_served() >= 2);
+    assert_eq!(out.outcome, WaitOutcome::Answered);
+    assert_eq!(daemon.queries_served(), 2);
 }
 
 /// A caller with NO cancellation source (`topic info`, `schema info`) is never
 /// cancelled — `None` must not read as "already cancelled".
 #[test]
 fn no_cancellation_source_is_not_cancellation() {
-    let daemon = spawn_fake_daemon("nosource", PROTOCOL_VERSION, vec![NOT_CONVERGED_EMPTY]);
+    let daemon = spawn_fake_daemon(
+        "nosource",
+        PROTOCOL_VERSION,
+        vec![NOT_CONVERGED_EMPTY, SETTLED_FOUND],
+    );
     let mut client = connect(&daemon);
 
     let out = {
         let mut sink = |_: Duration| {};
-        let mut wait = FirstContactWait::new(policy(), &mut sink, None);
+        let mut wait = FirstContactWait::new(patient(), &mut sink, None);
         client
             .query_catalog_converged(None, &mut wait)
             .expect("the catalog query runs")
     };
 
-    assert_eq!(out.outcome, WaitOutcome::GaveUp);
-    assert!(daemon.queries_served() >= 2);
+    assert_eq!(out.outcome, WaitOutcome::Answered);
+    assert_eq!(daemon.queries_served(), 2);
 }
 
 // ─── (h) the off switch ──────────────────────────────────────────────────────
@@ -875,7 +898,7 @@ fn a_mid_poll_transport_error_reports_how_long_the_wait_had_run() {
     let running = live();
     let abort = {
         let mut sink = |_: Duration| progress_calls += 1;
-        let mut wait = FirstContactWait::new(policy(), &mut sink, Some(&running));
+        let mut wait = FirstContactWait::new(patient(), &mut sink, Some(&running));
         client
             .query_catalog_converged(None, &mut wait)
             .expect_err("the second poll must fail once the daemon hangs up")
@@ -988,7 +1011,7 @@ fn the_wait_loop_does_not_reconnect_on_an_early_close() {
     let running = live();
     let abort = {
         let mut sink = |_: Duration| {};
-        let mut wait = FirstContactWait::new(policy(), &mut sink, Some(&running));
+        let mut wait = FirstContactWait::new(patient(), &mut sink, Some(&running));
         client
             .query_catalog_converged(None, &mut wait)
             .expect_err("the first round trip must fail on the early close")
@@ -1022,9 +1045,10 @@ fn the_wait_loop_does_not_reconnect_on_an_early_close() {
 fn cancellation_is_noticed_inside_a_long_sleep_not_only_at_poll_boundaries() {
     let daemon = spawn_fake_daemon("slice", PROTOCOL_VERSION, vec![NOT_CONVERGED_EMPTY]);
     let mut client = connect(&daemon);
-    // A 5 s poll interval: 50× the cancel slice. A loop that sleeps it whole cannot
-    // observe the flag until the sleep ends.
-    let long_poll = ConvergenceWait::new(Duration::from_secs(60), Duration::from_secs(5));
+    // A 60 s poll interval: 600× the cancel slice. A loop that sleeps it whole
+    // cannot observe the flag until the sleep ends, a minute away from a 5 s
+    // bound that a machine pausing for seconds does not reach.
+    let long_poll = ConvergenceWait::new(Duration::from_secs(600), Duration::from_secs(60));
     let running = Arc::new(AtomicBool::new(true));
     let flipper = Arc::clone(&running);
     std::thread::spawn(move || {
@@ -1044,8 +1068,8 @@ fn cancellation_is_noticed_inside_a_long_sleep_not_only_at_poll_boundaries() {
 
     assert_eq!(out.outcome, WaitOutcome::Cancelled);
     assert!(
-        wall < Duration::from_secs(3),
-        "the flag flipped 150 ms in, inside a 5 s sleep — an unsliced sleep would not \
+        wall < Duration::from_secs(5),
+        "the flag flipped 150 ms in, inside a 60 s sleep, an unsliced sleep would not \
          notice until it ended. wall={wall:?}"
     );
 }

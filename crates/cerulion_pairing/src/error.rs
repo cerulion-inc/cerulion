@@ -140,11 +140,12 @@ pub enum PairingError {
     /// re-admit — re-presenting an old signed grant cannot resurrect it (tombstone).
     #[error("device key is revoked by the current access-list epoch (epoch {epoch})")]
     RevokedDeviceByEpoch { epoch: u64 },
-    /// The subject account is locally revoked by an owner "revoke-now" (the sticky
-    /// `revoked` flag on its access-list row) rather than by an epoch push. Kept
-    /// distinct from [`PairingError::RevokedByEpoch`] so the operator signal is
-    /// accurate about WHICH revocation fired; an explicit owner re-admit is required
-    /// to restore pairability.
+    /// The subject account is locally revoked by an owner "revoke-now" (a sticky
+    /// per-account owner revocation covering all existing and future rows of the
+    /// account) rather than by an epoch push. Kept distinct from
+    /// [`PairingError::RevokedByEpoch`] so the operator signal is accurate about
+    /// WHICH revocation fired; an explicit owner re-admit is required to restore
+    /// pairability.
     #[error("account is locally revoked by the owner (revoke-now); an owner re-admit is required before it can pair again")]
     RevokedByOwner,
     /// The presented time is behind the persisted anti-rollback high-water mark.

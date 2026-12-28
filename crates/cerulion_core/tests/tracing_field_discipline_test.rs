@@ -421,12 +421,9 @@ const DECLARED_SITES: &[Declared] = &[
     // ── iroh-linking daemons (outside default-members) ───────────────────────
     Declared {
         path: "cerulion_connectd/src/main.rs",
-        interpolation: 2,
+        interpolation: 1,
         pass_through: 0,
-        messages: &[
-            "cerulion pair: reading the pairing code failed: {e}#6d530412",
-            "cerulion pair: {msg}#85d7648d",
-        ],
+        messages: &["cerulion pair: {msg}#85d7648d"],
         reason: "DEBT (iroh-linking daemon, outside `default-members`): \
                  lines splicing a runtime value into the message. Not migrated: \
                  a rewrite has to build and test the ~390-crate iroh tree. \

@@ -64,6 +64,18 @@ fn until(mut ready: impl FnMut() -> bool) {
     }
 }
 
+/// The daemon syncs its state to disk before some replies and while it stops.
+/// Keep that state in memory where the system has a memory file system, so a
+/// slow disk cannot use up the time limits, which are about serving.
+fn state_root() -> tempfile::TempDir {
+    let memory = Path::new("/dev/shm");
+    if memory.is_dir() {
+        tempfile::tempdir_in(memory).unwrap()
+    } else {
+        tempfile::tempdir().unwrap()
+    }
+}
+
 fn paired_state(root: &Path) {
     let dir = root.join("robot-state/remoted");
     std::fs::create_dir_all(&dir).unwrap();
@@ -116,7 +128,7 @@ impl Daemon {
         binary: Option<&Path>,
         configure: impl FnOnce(&mut Command, &Path),
     ) -> Self {
-        let root = tempfile::tempdir().unwrap();
+        let root = state_root();
         paired_state(root.path());
         if expired_login {
             std::fs::write(root.path().join("auth.json"), br#"{"account_id":"saved-account","session_token":"expired-session","refresh_token":"expired-refresh","expires_at_ns":0,"logged_in_ever":true}"#).unwrap();

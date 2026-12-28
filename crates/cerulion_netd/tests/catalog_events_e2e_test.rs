@@ -130,7 +130,17 @@ const TEST_WINDOW: Duration = Duration::from_millis(60);
 /// request/response exchange. It is deliberately far larger than any scheduling delay a
 /// loaded CI runner can impose, because none of these reads is an assertion about
 /// TIMING — they assert that the daemon answers AT ALL.
-const PROTOCOL_READ_TIMEOUT: Duration = Duration::from_secs(3);
+const PROTOCOL_READ_TIMEOUT: Duration = Duration::from_secs(30);
+
+/// How long one read of a client built by [`Client::connect`] waits before it
+/// lets its caller re-check its own deadline. It is a granularity, not a limit:
+/// a drain that expects no more lines spends one of these.
+const READ_GRANULARITY: Duration = Duration::from_secs(3);
+
+/// How long a wait for an event that must happen is allowed to run. Every such
+/// wait returns at the event, so a passing run does not spend it; it only stops
+/// a test that is stuck, and a machine that pauses for seconds cannot spend it.
+const EVENT_WAIT: Duration = Duration::from_secs(30);
 
 fn unique_socket(tag: &str) -> (tempfile::TempDir, PathBuf) {
     let dir = tempfile::tempdir().expect("tempdir");
@@ -201,7 +211,7 @@ struct Client {
 
 impl Client {
     fn connect(sock: &Path) -> (Client, Hello) {
-        Self::connect_with_timeout(sock, PROTOCOL_READ_TIMEOUT)
+        Self::connect_with_timeout(sock, READ_GRANULARITY)
     }
 
     /// `read_timeout` is the POLLING GRANULARITY the caller wants for its *drain* loops
@@ -384,7 +394,7 @@ fn a_robot_announcing_pushes_a_change_to_a_subscriber_unprompted() {
     announce.push_alive("go2", Some("/odom"));
 
     let push = c
-        .next_push(Duration::from_secs(3))
+        .next_push(EVENT_WAIT)
         .expect("a catalog-change push must arrive with NOBODY asking for it");
     assert_eq!(push.event, CATALOG_CHANGED_EVENT);
     assert_eq!(push.version, 1, "the first published change");
@@ -1013,9 +1023,12 @@ fn a_seventy_five_topic_attach_burst_arrives_as_exactly_one_push() {
         announce.push_alive("go2", Some(&format!("/attach/topic{i}")));
     }
 
-    // Drain for several windows so a per-event implementation would have delivered
-    // its storm by now.
-    let pushes = c.drain_pushes(TEST_WINDOW * 12);
+    // The push itself is an event to wait for; the lines that would follow it
+    // are drained for several windows, so a per-event implementation would
+    // have delivered its storm by now.
+    let first = c.next_push(EVENT_WAIT).expect("the burst's push");
+    let rest = c.drain_pushes(TEST_WINDOW * 12);
+    let pushes: Vec<CatalogChanged> = std::iter::once(first).chain(rest).collect();
     assert_eq!(
         pushes.len(),
         1,
@@ -1047,9 +1060,7 @@ fn a_dying_gateway_arrives_as_one_robot_level_removal() {
     for i in 0..20 {
         announce.push_alive("go2", Some(&format!("/t{i}")));
     }
-    let up = c
-        .next_push(Duration::from_secs(3))
-        .expect("the arrival push");
+    let up = c.next_push(EVENT_WAIT).expect("the arrival push");
     assert_eq!(up.robots_added, vec!["go2".to_string()]);
 
     // Session death: every token the gateway held goes at once.
@@ -1057,7 +1068,9 @@ fn a_dying_gateway_arrives_as_one_robot_level_removal() {
     for i in 0..20 {
         announce.push_lost("go2", Some(&format!("/t{i}")));
     }
-    let pushes = c.drain_pushes(TEST_WINDOW * 12);
+    let first = c.next_push(EVENT_WAIT).expect("the removal push");
+    let rest = c.drain_pushes(TEST_WINDOW * 12);
+    let pushes: Vec<CatalogChanged> = std::iter::once(first).chain(rest).collect();
     assert_eq!(
         pushes.len(),
         1,
@@ -1095,7 +1108,7 @@ fn a_connection_that_never_subscribed_receives_no_unsolicited_line() {
     announce.push_alive("go2", Some("/tf"));
 
     assert!(
-        subscribed.next_push(Duration::from_secs(3)).is_some(),
+        subscribed.next_push(EVENT_WAIT).is_some(),
         "anti-tautology: the subscribed connection MUST get the push, or the \
          'no unsolicited line' assertion below proves nothing"
     );
@@ -1114,7 +1127,7 @@ fn a_connection_that_never_subscribed_receives_no_unsolicited_line() {
     // quick), and a single `read_line` would then be a race with daemon scheduling
     // rather than an assertion about the protocol.
     plain.send(&Request::Status { id: 9 });
-    let deadline = Instant::now() + Duration::from_secs(3);
+    let deadline = Instant::now() + EVENT_WAIT;
     let mut answered = false;
     while Instant::now() < deadline && !answered {
         let line = match plain.read_line() {
@@ -1168,7 +1181,7 @@ fn a_stalled_subscriber_never_blocks_a_healthy_sibling() {
     let mut healthy = healthy_conn;
     assert!(wait_until(
         || netd.catalog_subscriber_count() == 2,
-        Duration::from_secs(3)
+        EVENT_WAIT
     ));
 
     // Hammer the announce space. The stalled consumer reads NOTHING throughout.
@@ -1178,11 +1191,12 @@ fn a_stalled_subscriber_never_blocks_a_healthy_sibling() {
     }
 
     // The healthy sibling still receives changes.
-    let pushes = healthy.drain_pushes(Duration::from_secs(3));
-    assert!(
-        !pushes.is_empty(),
-        "a stalled sibling must not starve a healthy subscriber"
-    );
+    let first = healthy
+        .next_push(EVENT_WAIT)
+        .expect("a stalled sibling must not starve a healthy subscriber");
+    let pushes: Vec<CatalogChanged> = std::iter::once(first)
+        .chain(healthy.drain_pushes(TEST_WINDOW * 6))
+        .collect();
     let last = pushes.last().expect("at least one");
     assert!(
         last.version >= 1,
@@ -1217,7 +1231,7 @@ fn a_mid_stream_subscriber_is_handed_the_current_snapshot() {
     announce.push_alive("go2", None);
     announce.push_alive("go2", Some("/tf"));
     announce.push_alive("orin", None);
-    let push = first.next_push(Duration::from_secs(3)).expect("a push");
+    let push = first.next_push(EVENT_WAIT).expect("a push");
     assert_eq!(push.robots, vec!["go2".to_string(), "orin".to_string()]);
 
     // A SECOND consumer arrives now — it missed everything above.
@@ -1235,12 +1249,8 @@ fn a_mid_stream_subscriber_is_handed_the_current_snapshot() {
 
     // A later change moves BOTH consumers forward from that shared version.
     announce.push_lost("orin", None);
-    let a = first
-        .next_push(Duration::from_secs(3))
-        .expect("first sees it");
-    let b = late
-        .next_push(Duration::from_secs(3))
-        .expect("late sees it");
+    let a = first.next_push(EVENT_WAIT).expect("first sees it");
+    let b = late.next_push(EVENT_WAIT).expect("late sees it");
     assert_eq!(a.version, snapshot.version + 1);
     assert_eq!(b.version, snapshot.version + 1);
     assert_eq!(a.robots_removed, vec!["orin".to_string()]);
@@ -1305,14 +1315,11 @@ fn closing_the_connection_unsubscribes_it() {
     c.subscribe(1);
     assert!(wait_until(
         || netd.catalog_subscriber_count() == 1,
-        Duration::from_secs(3)
+        EVENT_WAIT
     ));
     drop(c);
     assert!(
-        wait_until(
-            || netd.catalog_subscriber_count() == 0,
-            Duration::from_secs(5)
-        ),
+        wait_until(|| netd.catalog_subscriber_count() == 0, EVENT_WAIT),
         "the connection close must unsubscribe it, still {} subscribed",
         netd.catalog_subscriber_count()
     );
@@ -1320,10 +1327,7 @@ fn closing_the_connection_unsubscribes_it() {
     // change still bumps the version — a subscriber-less daemon publishes to nobody
     // rather than losing track of the world.
     announce.push_alive("go2", None);
-    assert!(wait_until(
-        || netd.catalog_version() >= 1,
-        Duration::from_secs(3)
-    ));
+    assert!(wait_until(|| netd.catalog_version() >= 1, EVENT_WAIT));
 }
 
 /// A re-subscribe on the SAME connection is idempotent (one subscriber, not two) and
@@ -1334,7 +1338,7 @@ fn a_re_subscribe_is_idempotent_and_re_reports_the_snapshot() {
     let (mut c, _) = Client::connect(&sock);
     c.subscribe(1);
     announce.push_alive("go2", None);
-    let push = c.next_push(Duration::from_secs(3)).expect("a push");
+    let push = c.next_push(EVENT_WAIT).expect("a push");
 
     let again = c.subscribe(2);
     assert_eq!(again.id, 2);
@@ -1370,14 +1374,20 @@ fn pushes_that_pile_up_behind_a_slow_consumer_merge_losslessly() {
     announce.push_alive("go2", Some("/tf"));
     std::thread::sleep(TEST_WINDOW * 3);
     assert!(
-        wait_until(|| netd.catalog_version() >= 3, Duration::from_secs(3)),
+        wait_until(|| netd.catalog_version() >= 3, EVENT_WAIT),
         "three separate windows must have published three versions, got {}",
         netd.catalog_version()
     );
 
-    // Now read. Everything that happened is described by what arrives.
-    let pushes = c.drain_pushes(TEST_WINDOW * 6);
-    assert!(!pushes.is_empty(), "the consumer is not starved");
+    // Now read. Everything that happened is described by what arrives: read
+    // until the newest version is in, however late the daemon wrote it.
+    let mut pushes: Vec<CatalogChanged> = Vec::new();
+    while pushes.last().is_none_or(|p| p.version < 3) {
+        pushes.push(
+            c.next_push(EVENT_WAIT)
+                .expect("the consumer is not starved"),
+        );
+    }
     let last = pushes.last().expect("at least one");
     assert_eq!(
         last.version,
@@ -1416,9 +1426,7 @@ fn re_delivered_tokens_produce_no_push_at_all() {
 
     announce.push_alive("go2", None);
     announce.push_alive("go2", Some("/tf"));
-    let first = c
-        .next_push(Duration::from_secs(3))
-        .expect("the real change");
+    let first = c.next_push(EVENT_WAIT).expect("the real change");
     assert_eq!(first.version, 1);
 
     // The SAME tokens again — a replay, not a change.
@@ -1445,7 +1453,7 @@ fn a_push_is_structurally_distinguishable_from_a_response_on_the_wire() {
     announce.push_alive("go2", None);
 
     // Read RAW lines and classify by shape, not by order.
-    let deadline = Instant::now() + Duration::from_secs(3);
+    let deadline = Instant::now() + EVENT_WAIT;
     let mut raw_push: Option<String> = None;
     while Instant::now() < deadline && raw_push.is_none() {
         if let Ok(line) = c.read_line() {
@@ -1469,7 +1477,7 @@ fn a_push_is_structurally_distinguishable_from_a_response_on_the_wire() {
 
     // And a response is classified the other way.
     c.send(&Request::Status { id: 42 });
-    let deadline = Instant::now() + Duration::from_secs(3);
+    let deadline = Instant::now() + EVENT_WAIT;
     let mut saw_response = false;
     while Instant::now() < deadline && !saw_response {
         if let Ok(line) = c.read_line() {
@@ -1496,7 +1504,7 @@ fn a_subscriber_that_dies_mid_burst_is_cleaned_up_and_the_rest_continue() {
     victim.subscribe(2);
     assert!(wait_until(
         || netd.catalog_subscriber_count() == 2,
-        Duration::from_secs(3)
+        EVENT_WAIT
     ));
 
     // Kill the victim abruptly while changes are flowing.
@@ -1511,16 +1519,12 @@ fn a_subscriber_that_dies_mid_burst_is_cleaned_up_and_the_rest_continue() {
         announce.push_alive("go2", Some(&format!("/t{i}")));
     }
     assert!(
-        wait_until(
-            || netd.catalog_subscriber_count() == 1,
-            Duration::from_secs(5)
-        ),
+        wait_until(|| netd.catalog_subscriber_count() == 1, EVENT_WAIT),
         "the dead subscriber must be reaped, still {} subscribed",
         netd.catalog_subscriber_count()
     );
-    let pushes = survivor.drain_pushes(Duration::from_secs(2));
     assert!(
-        !pushes.is_empty(),
+        survivor.next_push(EVENT_WAIT).is_some(),
         "the survivor keeps receiving after a sibling dies"
     );
 }
@@ -1536,10 +1540,10 @@ fn a_subscribed_connection_still_serves_ordinary_requests() {
     c.subscribe(1);
     announce.push_alive("go2", None);
     // Wait for the push to be queued so a response and a push really do interleave.
-    assert!(c.next_push(Duration::from_secs(3)).is_some());
+    assert!(c.next_push(EVENT_WAIT).is_some());
 
     c.send(&Request::Status { id: 5 });
-    let deadline = Instant::now() + Duration::from_secs(3);
+    let deadline = Instant::now() + EVENT_WAIT;
     let mut got = None;
     while Instant::now() < deadline && got.is_none() {
         if let Ok(line) = c.read_line() {
@@ -1591,7 +1595,7 @@ fn the_oversized_line_guard_still_applies_to_a_subscribed_connection() {
     std::thread::sleep(Duration::from_millis(50));
     c.stream.write_all(b",\"id\":11}\n").expect("write");
     c.stream.flush().expect("flush");
-    let deadline = Instant::now() + Duration::from_secs(3);
+    let deadline = Instant::now() + EVENT_WAIT;
     let mut ok = false;
     while Instant::now() < deadline && !ok {
         if let Ok(line) = c.read_line() {
