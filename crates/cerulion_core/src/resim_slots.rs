@@ -1004,6 +1004,142 @@ pub fn reclaim_resim_slot(
     reclaim_resim_slot_with_ops(ix_config, slot, segment_dir, budget, &RealReclaimWalkOps)
 }
 
+/// The suffix `iceoryx2` appends to per-service advisory lock files in
+/// `global.service.directory` on Unix targets.
+#[cfg(unix)]
+const SERVICE_LOCK_SUFFIX: &str = ".service_lock";
+
+/// Fallback suffix `iceoryx2` uses when `static_config_storage_suffix` is
+/// itself `.service_lock`.
+#[cfg(unix)]
+const SERVICE_LOCK_FALLBACK_SUFFIX: &str = ".service_lock.lock";
+
+#[cfg(unix)]
+fn service_lock_suffix(ix_config: &Config) -> &'static str {
+    use iceoryx2::prelude::SemanticString;
+    if ix_config
+        .global
+        .service
+        .static_config_storage_suffix
+        .as_bytes()
+        == SERVICE_LOCK_SUFFIX.as_bytes()
+    {
+        SERVICE_LOCK_FALLBACK_SUFFIX
+    } else {
+        SERVICE_LOCK_SUFFIX
+    }
+}
+
+/// Remove leftover `.service_lock` files belonging to `slot` in `ix_config`'s
+/// service directory once the slot is confirmed dead (`nodes_left == Ok(0)`).
+///
+/// Each candidate is opened without following symlinks and locked exclusively
+/// without blocking before unlinking so a lock file still held by another
+/// process is never unlinked out from under its holder.
+#[cfg(unix)]
+fn remove_leftover_service_locks(
+    ix_config: &Config,
+    slot: u32,
+    started: Instant,
+    budget: Duration,
+) {
+    use std::os::unix::fs::{MetadataExt, OpenOptionsExt};
+
+    if started.elapsed() >= budget {
+        return;
+    }
+    let lock_suffix = service_lock_suffix(ix_config);
+    let service_dir = PathBuf::from(String::from(ix_config.global.root_path()))
+        .join(String::from(&ix_config.global.service.directory));
+    let entries = match std::fs::read_dir(&service_dir) {
+        Ok(entries) => entries,
+        Err(error) if error.kind() == std::io::ErrorKind::NotFound => return,
+        Err(error) => {
+            tracing::warn!(
+                slot,
+                error = %error,
+                "replay: could not list the service directory to reclaim leftover resim service \
+                 locks; they stay until a later resim on the slot lists them"
+            );
+            return;
+        }
+    };
+    for entry in entries {
+        if started.elapsed() >= budget {
+            break;
+        }
+        let Ok(entry) = entry else {
+            continue;
+        };
+        let file_name = entry.file_name();
+        let Some(name) = file_name.to_str() else {
+            continue;
+        };
+        if !name.ends_with(lock_suffix) || resim_namespace_slot(name) != Some(slot) {
+            continue;
+        }
+        let path = entry.path();
+        let Ok(lstat) = std::fs::symlink_metadata(&path) else {
+            continue;
+        };
+        if !lstat.file_type().is_file() {
+            continue;
+        }
+        let file = match std::fs::OpenOptions::new()
+            .read(true)
+            .write(false)
+            .custom_flags(libc::O_NOFOLLOW | libc::O_NONBLOCK)
+            .open(&path)
+        {
+            Ok(file) => file,
+            Err(error) if error.kind() == std::io::ErrorKind::NotFound => continue,
+            Err(error) => {
+                tracing::warn!(
+                    slot,
+                    error = %error,
+                    "replay: could not open leftover resim service lock before removal"
+                );
+                continue;
+            }
+        };
+        let Ok(fstat) = file.metadata() else {
+            continue;
+        };
+        if !fstat.file_type().is_file() || fstat.dev() != lstat.dev() || fstat.ino() != lstat.ino()
+        {
+            continue;
+        }
+        match file.try_lock() {
+            Ok(()) => {}
+            Err(std::fs::TryLockError::WouldBlock) => continue,
+            Err(std::fs::TryLockError::Error(error)) => {
+                tracing::warn!(
+                    slot,
+                    error = %error,
+                    "replay: could not probe leftover resim service lock before removal"
+                );
+                continue;
+            }
+        }
+        // Re-verify the path still names the exact inode we hold locked before unlinking.
+        let still_same_inode = std::fs::symlink_metadata(&path).is_ok_and(|cur| {
+            cur.file_type().is_file() && cur.dev() == fstat.dev() && cur.ino() == fstat.ino()
+        });
+        if !still_same_inode {
+            continue;
+        }
+        if let Err(error) = std::fs::remove_file(&path) {
+            if error.kind() != std::io::ErrorKind::NotFound {
+                tracing::warn!(
+                    slot,
+                    error = %error,
+                    "replay: could not remove leftover resim service lock"
+                );
+            }
+        }
+    }
+}
+
 /// Reclaim one slot using injectable [`ReclaimWalkOps`] (for panic-containment tests).
 #[cfg(unix)]
 #[must_use]
@@ -1027,6 +1163,7 @@ pub fn reclaim_resim_slot_with_ops(
     if reclaim.nodes_left != Ok(0) {
         return reclaim;
     }
+    remove_leftover_service_locks(ix_config, slot, started, budget);
     let Some(dir) = segment_dir else {
         return reclaim;
     };

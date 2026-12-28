@@ -862,7 +862,7 @@ zenoh-util = { git = "https://github.com/eclipse-zenoh/zenoh", rev = "169d9182cb
 # an unfinished mode-0600 `.service` file only when no live creator holds a
 # tag for that service, never removing a live creator's `.service` file. On
 # non-Unix and `no_std` targets, live-creator protection is preserved. Pinned
-# by `crates/cerulion_core/tests/unfinished_service_cleanup_iox2_test.rs`.
+# by `crates/cerulion_core/tests/dangling_shm_state_iox2_test.rs`.
 #
 # SCOPE: this reaches THIS workspace's builds only. `[patch.crates-io]` does not
 # follow our published crates, so anyone depending on a released `cerulion_core`
