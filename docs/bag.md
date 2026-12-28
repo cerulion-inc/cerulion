@@ -758,8 +758,8 @@ limits).
 | ros2 | cerulion | Notes |
 |---|---|---|
 | `ros2 bag record <topics>` | same | |
-| `-a` / `--all` | `-a` / `--all` | Cerulion's internal channels (`__cerulion/*`, `/bagd/*`) and `cerulion-netd` MIRRORS of other robots' topics are never auto-selected. |
-| `-e` / `--regex` | `-e` / `--regex` | |
+| `-a` / `--all` | `-a` / `--all` | Topics that appear after recording starts are recorded too, from the moment the recorder attaches. Cerulion's internal channels (`__cerulion/*`, `/bagd/*`) and `cerulion-netd` MIRRORS of other robots' topics are never auto-selected. |
+| `-e` / `--regex` | `-e` / `--regex` | The pattern is applied once, when recording starts. Topics that appear later are not added. |
 | `-x` / `--exclude` | `-x` / `--exclude` | Narrows any selection, including an explicit list. |
 | `-o` / `--output` | `-o` / `--out` | |
 | `-b` / `--max-bag-size` | *(not mirrored)* | One recording is one file. Size-cap rotation is not supported: it would produce N sibling files with the coverage/health manifests in only the last one, so `bag info` on any earlier file would report a recorder that "never measured what else was live", false of a recording that measured it one file along. |
@@ -803,7 +803,7 @@ viewed but not re-executed.
 | With `--run` alone, the run's declared outputs are the starting set | Live discovery can add other eligible topics, including topics from another graph on the same machine. |
 | A declared topic with **no producer** costs that topic only | A graph legitimately holds outputs that have not fired yet; refusing the run over one would make the flag unusable. It is named on stdout and recorded in `record_coverage.json` as `declared_not_live`. |
 | **Zero** live declared topics REFUSES | Nothing about the run would be captured, so a bag would be worse than the refusal. |
-| Discovery is on by default when the run supplies the topic set | Set `CERULION_RECORD_DISCOVERY=off` to keep that set fixed. If you supply topics, `--all` or `--regex`, your selection takes precedence and discovery stays off. |
+| Discovery is on by default when the run supplies the topic set | Set `CERULION_RECORD_DISCOVERY=off` to keep that set fixed. `--run` with `--all` keeps discovery on too. If you supply topics or `--regex`, your selection takes precedence and discovery stays off. |
 | Several live runs and no id REFUSES | Recording the wrong run looks exactly like recording the right one. |
 | **No** live run records standalone, loudly | An earlier `graph run` publishes no run record and is indistinguishable from no run. |
 | Declared taps on a running graph are marked `attached_late` | Continuous recording excludes frames sent before each tap connects. A topic found in the initial scan can already be live even if its marker is false. |
@@ -1129,8 +1129,9 @@ So every finalized bag carries a second, separate attachment:
 
 With live discovery enabled, a new topic can join an open recording. Its tap
 receives only frames published after it attaches. The recorder uses the first
-frame to register the channel before writing its messages. If the tap stays
-silent until shutdown, its channel has a placeholder schema and no frames.
+frame with a valid wire header to register the channel before writing its
+messages. If no such frame arrives before shutdown, its channel has a
+placeholder schema.
 
 Older recordings can report `appeared_after_bag_creation`, as in the example
 below. That recorder could not add a channel after opening the file. The
@@ -1212,10 +1213,13 @@ missing, so the manifest could not be *looked at* (it may well be in the file).
 
 By default, `cerulion graph run --record` and `cerulion bag record --run`
 start from the graph's declared outputs and look for other live topics.
-The recorder keeps looking after the file opens. A directly invoked
-`cerulion bagd` does the same with `--topics-json`.
+`cerulion bag record --all` starts from every live local topic. All three
+keep looking after the file opens. A directly invoked `cerulion bagd` does
+the same with `--topics-json`. `--exclude` also applies to topics found later.
+If the recorder finds a topic it cannot add, it names the topic in a warning
+and in `record_coverage.json`.
 
-If you name topics or use `--all` or `--regex`, `bag record` selects topics
+If you name topics or use `--regex`, `bag record` selects topics
 at startup and does not add new ones later. This also applies with `--run`.
 For example, `cerulion bag record --run /odom /tf` takes the run's identity
 but records only the two named topics. For `bagd`, use `--topic` for a fixed
@@ -1919,7 +1923,7 @@ holding those `.msg` files, or point `DDS_BRIDGE_CONFIG` at a config whose
 | The 4x bound does not apply to a channel whose consecutive stamps are identical | There is no recorded cadence to divide; such frames publish as fast as the loop runs | None: faithful to the recording (it says those frames were simultaneous) |
 | bagd's **declared** tap attach is all-or-nothing, so the preflight narrows but cannot close the exit-between-probe-and-attach window | The preflight probe is itself a TOCTOU: a producer can exit between it and bagd's own attach. (A DISCOVERED tap is deliberately not all-or-nothing: an inference is not a request, so its failed open is ledgered as `attach_failed` and retried, never fatal) | None: the declared attach fails as a whole, so start the recorder once every declared producer is stable |
 | **With discovery on**, a topic that starts later can miss its first frames | Discovery continues after the file opens. Continuous recording requests zero history. The recorder adds the channel to the open file and marks the topic `attached_late` in `record_coverage.json` | If the first frame matters, wait for the recorder to attach before publishing. The settle window controls initial file creation only |
-| **With discovery off**, the recorder does not add new topics after startup | The topic set is fixed. An empty `untapped` list with `enumerated: false` does not mean every live topic was recorded. | To pick up new topics, use `graph run --record` or let `bag record --run` select the run's topics with `CERULION_RECORD_DISCOVERY` unset. The settle interval has no effect when discovery is off. |
+| **With discovery off**, the recorder does not add new topics after startup | The topic set is fixed. An empty `untapped` list with `enumerated: false` does not mean every live topic was recorded. | To pick up new topics, use `graph run --record`, `bag record --all`, or let `bag record --run` select the run's topics, with `CERULION_RECORD_DISCOVERY` unset. The settle interval has no effect when discovery is off. |
 | A non-finalized bag cannot be played | The zero-copy frame walk needs the summary footer | None: only a finalized bag is playable |
 | A type NEITHER this machine NOR the bag defines still renders nothing | Nothing anywhere knows it: the bag can only carry what its recording machine could resolve | Re-record from a workspace that holds the `.msg` files |
 | A replay of a free-run recording holds each rank's reads, the recorded frames it consumes and each pass's recorded schedule in memory, up to `--verifier-record-budget` records of each (default 3000000), so over the read log or the frames a rank whose recorded reads it feeds or gates is refused (exit 2) before its first step, and any other rank runs with its re-derivation verdict stood down. A lockstep recording is not limited | The replay plans those reads from the recording before the first step. `--duration` limits the read-log count to the steps inside its window, but the frame index still covers the whole recording | Raise `--verifier-record-budget <COUNT>` (about 330 bytes of memory for each read), bound the replay with `--duration`, or replay a shorter recording. The refusal names the count, the budget and, for the reads, the step and time at which the rank ran past it. Which ranks a replay feeds or gates is under "Read identity" above |

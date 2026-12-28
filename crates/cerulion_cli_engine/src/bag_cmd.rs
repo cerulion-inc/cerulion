@@ -5538,6 +5538,21 @@ pub enum TopicSelection {
     Run,
 }
 
+impl TopicSelection {
+    /// Whether topics that appear after recording starts join the recording.
+    ///
+    /// Only the two OPEN sets do: "everything" and "this run". A named list and
+    /// a pattern are bounded by the operator, and the recorder's discovery takes
+    /// exclusions but no inclusion pattern, so following new topics under
+    /// `--regex` would record topics the pattern rejects.
+    pub fn follows_new_topics(self) -> bool {
+        match self {
+            Self::All | Self::Run => true,
+            Self::Explicit | Self::Regex => false,
+        }
+    }
+}
+
 /// Options for [`bag_record`].
 #[derive(Debug, Clone)]
 pub struct RecordOptions {
@@ -6478,13 +6493,14 @@ pub fn bag_record_with_manager(
     // WHOSE universe is this? — resolved through bagd's OWN shared
     // policy, never a boolean re-derived here.
     //
-    // An explicit `--topic` list or a `--all`/`--regex` auto-select is an
-    // operator's CHOSEN set, and letting bagd auto-add every live topic
-    // underneath it would silently overrule someone who named three topics — so
-    // discovery stays OFF and the manifest's `enumerated: false` says the empty
-    // untapped list is not a coverage claim.
+    // A named list or a `--regex` match is an operator's CHOSEN set, and
+    // letting bagd auto-add every live topic underneath it would silently
+    // overrule someone who named three topics, so discovery stays OFF and the
+    // manifest's `enumerated: false` says the empty untapped list is not a
+    // coverage claim. `--all` asks for everything, including what appears
+    // later, so discovery is ON (see `TopicSelection::follows_new_topics`).
     //
-    // `--run` is the OTHER kind, and the live-discovery rule decides it: the
+    // `--run` is open too, and the live-discovery rule decides it: the
     // run-declared set is `config.nodes[].outputs[]`, literally the static
     // declaration that was proved insufficient (on the flagship `ros2 attach`
     // run it names FOUR topics while ~71 per-DDS-topic bridge routes stream
@@ -6506,7 +6522,7 @@ pub fn bag_record_with_manager(
     // across the two halves.
     cerulion_bagd::apply_discovery_settings(
         &mut config,
-        /* explicit_topic_selection */ selection != TopicSelection::Run,
+        /* explicit_topic_selection */ !selection.follows_new_topics(),
         /* no_live_discovery */ false,
         cerulion_bagd::DEFAULT_DISCOVERY_SETTLE_MS,
         cerulion_bagd::discovery_disabled_by_env(),

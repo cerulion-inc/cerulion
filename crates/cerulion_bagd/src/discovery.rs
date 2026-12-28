@@ -555,9 +555,23 @@ pub(crate) fn plan_with_mirror_check(
             ));
             continue;
         }
+        // A network injector creates its marker before its data publisher.
+        // Check before allocating a tap slot, even without registry attribution.
+        // A marker outranks an exclusion, like the registry fold above.
+        let marker = is_mirror(topic);
+        if marker == Ok(true) {
+            decision.skipped.push((
+                topic.clone(),
+                UntappedReason::RemoteMirror {
+                    robot: "origin unavailable".into(),
+                },
+            ));
+            continue;
+        }
         // The operator's own fold. Evaluated HERE, on
         // every scan, so a producer that registers mid-recording is held out
-        // too — a name set resolved at arm time could not see it.
+        // too: a name set resolved at arm time could not see it. It outranks an
+        // unreadable marker, which would report a gap nobody asked to cover.
         if let Some(pattern) = excludes.matched(topic) {
             decision.skipped.push((
                 topic.clone(),
@@ -567,25 +581,11 @@ pub(crate) fn plan_with_mirror_check(
             ));
             continue;
         }
-        // A network injector creates its marker before its data publisher.
-        // Check before allocating a tap slot, even without registry attribution.
-        match is_mirror(topic) {
-            Ok(false) => {}
-            Ok(true) => {
-                decision.skipped.push((
-                    topic.clone(),
-                    UntappedReason::RemoteMirror {
-                        robot: "origin unavailable".into(),
-                    },
-                ));
-                continue;
-            }
-            Err(error) => {
-                decision
-                    .skipped
-                    .push((topic.clone(), UntappedReason::AttachFailed { error }));
-                continue;
-            }
+        if let Err(error) = marker {
+            decision
+                .skipped
+                .push((topic.clone(), UntappedReason::AttachFailed { error }));
+            continue;
         }
         if discovered_taps + decision.attach.len() >= DISCOVERY_MAX_TAPS {
             decision.skipped.push((
@@ -850,6 +850,40 @@ mod tests {
                         error: "incompatible marker".into()
                     }
                 ),
+            ]
+        );
+    }
+
+    #[test]
+    fn an_excluded_marker_mirror_is_reported_as_a_mirror() {
+        let excludes = ExcludePatterns::compile(&["^/skip".to_string()]).unwrap();
+        let plan = plan_with_mirror_check(
+            &live(&["/skip/local", "/skip/mirror", "/skip/unreadable"]),
+            &known(&[]),
+            &no_mirrors(),
+            &excludes,
+            0,
+            |topic| match topic {
+                "/skip/mirror" => Ok(true),
+                "/skip/unreadable" => Err("incompatible marker".into()),
+                _ => Ok(false),
+            },
+        );
+        assert!(plan.attach.is_empty());
+        let excluded = || UntappedReason::ExcludedByRequest {
+            pattern: "^/skip".into(),
+        };
+        assert_eq!(
+            plan.skipped,
+            [
+                ("/skip/local".into(), excluded()),
+                (
+                    "/skip/mirror".into(),
+                    UntappedReason::RemoteMirror {
+                        robot: "origin unavailable".into()
+                    }
+                ),
+                ("/skip/unreadable".into(), excluded()),
             ]
         );
     }
