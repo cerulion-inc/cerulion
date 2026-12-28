@@ -1671,7 +1671,7 @@ fn remove_staging_path(path: &Path) -> bool {
         let Some(name) = path.file_name() else {
             return false;
         };
-        let Ok(parent_fd) = open_dir_nofollow(parent) else {
+        let Ok(parent_fd) = open_staging_parent_dir(parent) else {
             return false;
         };
         // Open the staging directory itself with `O_NOFOLLOW`, then inspect
@@ -1734,14 +1734,15 @@ fn remove_staged_lib_dir(staging_fd: &rustix::fd::OwnedFd) -> bool {
     rustix::fs::statat(staging_fd, "lib", rustix::fs::AtFlags::SYMLINK_NOFOLLOW).is_err()
 }
 
+/// Open the directory that contains staging entries. The user may configure
+/// this directory as a symlink (for example ~/.cerulion/ros2 pointing at a
+/// data partition), so it is followed. Staging entries below it are opened
+/// with openat_dir_nofollow.
 #[cfg(unix)]
-fn open_dir_nofollow(path: &Path) -> std::io::Result<rustix::fd::OwnedFd> {
+fn open_staging_parent_dir(path: &Path) -> std::io::Result<rustix::fd::OwnedFd> {
     rustix::fs::open(
         path,
-        rustix::fs::OFlags::RDONLY
-            | rustix::fs::OFlags::DIRECTORY
-            | rustix::fs::OFlags::NOFOLLOW
-            | rustix::fs::OFlags::CLOEXEC,
+        rustix::fs::OFlags::RDONLY | rustix::fs::OFlags::DIRECTORY | rustix::fs::OFlags::CLOEXEC,
         rustix::fs::Mode::empty(),
     )
     .map_err(Into::into)
@@ -1942,8 +1943,11 @@ impl Drop for StagingLease {
             remove_staging_path(&self.entry_path);
         }
         // An unleased builder created no lock file, so it removes none.
-        if self._lock_file.is_some() {
+        if let Some(lock_file) = &self._lock_file {
             let _ = std::fs::remove_file(&self.lock_path);
+            // Release only after cleanup. An explicit unlock releases the
+            // flock even if a forked child inherited this descriptor.
+            let _ = lock_file.unlock();
         }
     }
 }
@@ -1980,12 +1984,13 @@ fn sweep_stale_entries(dir: &Path, entry_prefix: &str) {
                 if lock_file.try_lock().is_err() {
                     continue;
                 }
-                if !same_inode(&lock_file, &lock_path) {
-                    continue;
-                }
-                if remove_staging_path(&entry_path) {
+                if same_inode(&lock_file, &lock_path) && remove_staging_path(&entry_path) {
                     let _ = std::fs::remove_file(&lock_path);
                 }
+                // A lock file kept beside unexpected contents must be
+                // available to the next sweep even if a forked child still
+                // holds this descriptor.
+                let _ = lock_file.unlock();
             }
             // No lock file: either a builder that could not create one, or a
             // leftover from a build that predates lock files. Neither can be
@@ -4134,6 +4139,38 @@ mod staging_safety_tests {
         assert_eq!(
             std::fs::read_link(real.join("lib").join(RMW_LIB_FILENAME)).expect("link"),
             target
+        );
+    }
+
+    #[test]
+    fn sweep_cleans_stale_staging_when_state_dir_is_a_symlink() {
+        use std::os::unix::fs::symlink;
+        let (root, state, lib, target) = setup();
+        let linked_state = root.path().join("linked-state");
+        symlink(&state, &linked_state).expect("state dir symlink");
+        let prefix = stage_ament_prefix_under(&linked_state, &lib).expect("seed");
+
+        let dead = state.join(".staging-dead-through-symlink");
+        std::fs::create_dir_all(dead.join("lib")).expect("mkdir dead");
+        symlink(&target, dead.join("lib").join(RMW_LIB_FILENAME)).expect("dead link");
+        let dead_lock = state.join(".staging-dead-through-symlink.lock");
+        write_lock(&dead_lock);
+
+        assert_eq!(
+            stage_ament_prefix_under(&linked_state, &lib).expect("sweep"),
+            prefix
+        );
+        assert!(
+            !dead.exists(),
+            "dead staging dir is swept through symlinked state dir"
+        );
+        assert!(
+            !dead_lock.exists(),
+            "dead staging lock is swept through symlinked state dir"
+        );
+        assert!(
+            linked_state.is_symlink(),
+            "state dir symlink itself is kept"
         );
     }
 

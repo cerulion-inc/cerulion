@@ -4120,6 +4120,9 @@ fn staging_cleans_up_dead_leftovers_even_when_prefix_is_valid() {
             dead_dir.join("lib").join(RMW_LIB_FILENAME),
         )
         .expect("dead dir link");
+        // Closing the file does not release the flock while a concurrently
+        // forked child still holds a duplicate descriptor, so unlock explicitly.
+        f.unlock().expect("unlock dead dir");
     }
 
     let dead_link = staged_lib.join(".rmw-link-99999-0-deadbeef00000000");
@@ -4134,6 +4137,7 @@ fn staging_cleans_up_dead_leftovers_even_when_prefix_is_valid() {
         f.try_lock().expect("lock dead link");
         std::os::unix::fs::symlink(lib.join(RMW_LIB_FILENAME), &dead_link)
             .expect("create dead link");
+        f.unlock().expect("unlock dead link");
     }
 
     // Prefix is already valid (fast path): cleanup must still sweep the dead
@@ -4217,6 +4221,8 @@ fn staging_cleanup_preserves_in_progress_live_staging_entries() {
 
     // Once the live locks are released (builder dies), the next run cleans
     // everything up.
+    live_dir_lock.unlock().expect("unlock live dir");
+    live_link_lock.unlock().expect("unlock live link");
     drop(live_dir_lock);
     drop(live_link_lock);
     assert_eq!(
@@ -4274,6 +4280,7 @@ fn staging_lease_child_helper() {
     // Block until parent closes stdin (or SIGKILLs us); hold `lock_file` alive.
     let mut buf = [0u8; 1];
     let _ = std::io::stdin().read(&mut buf);
+    lock_file.unlock().expect("unlock child lease");
     drop(lock_file);
 }
 
