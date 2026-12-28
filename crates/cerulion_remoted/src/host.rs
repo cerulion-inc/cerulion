@@ -167,12 +167,16 @@ impl EmbeddedEstopNotifier {
     }
 }
 
-/// Shared host shutdown and `clear-estop` admission word.
+/// Shared host shutdown, `clear-estop` admission, and `restart` spawn-ordering
+/// word.
 ///
-/// Packs the host shutdown bit (bit 63) and a 63-bit `clear-estop` admission
-/// generation counter into one `AtomicU64` so shutdown (`fetch_or`) and
-/// `clear-estop` admission (`compare_exchange_weak`) are totally ordered in a
-/// single wait-free atomic step without holding any lock across disk I/O.
+/// Packs the host shutdown bit (bit 63), an active `restart` subprocess-spawn
+/// counter (bits 48..62), and a 48-bit `clear-estop` admission generation
+/// counter (bits 0..47) into one `AtomicU64` so shutdown (`fetch_or`),
+/// `clear-estop` admission (`compare_exchange_weak`), and `restart` spawn
+/// admission (`compare_exchange_weak`) are totally ordered in a single
+/// wait-free atomic step without holding any lock across disk I/O or waiting on
+/// a running child process.
 ///
 /// Shutdown is latched one-way: create a fresh `Arc::new(ShutdownFlag::new())`
 /// for each new serving lifecycle, call [`ShutdownFlag::request`] when
@@ -180,9 +184,26 @@ impl EmbeddedEstopNotifier {
 #[derive(Debug, Default)]
 pub struct ShutdownFlag(AtomicU64);
 
+/// Guard returned by [`ShutdownFlag::try_begin_restart_spawn`], held ONLY
+/// across `Command::spawn()` and dropped before waiting on the child process.
+pub struct RestartSpawnGuard {
+    flag: Arc<ShutdownFlag>,
+}
+
+impl Drop for RestartSpawnGuard {
+    fn drop(&mut self) {
+        self.flag
+            .0
+            .fetch_sub(ShutdownFlag::SPAWN_UNIT, Ordering::SeqCst);
+    }
+}
+
 impl ShutdownFlag {
     const SHUTDOWN_BIT: u64 = 1u64 << 63;
-    const CLEAR_GEN_MASK: u64 = !Self::SHUTDOWN_BIT;
+    const SPAWN_SHIFT: u32 = 48;
+    const SPAWN_UNIT: u64 = 1u64 << Self::SPAWN_SHIFT;
+    const SPAWN_MASK: u64 = 0x7FFF_u64 << Self::SPAWN_SHIFT;
+    const CLEAR_GEN_MASK: u64 = (1u64 << Self::SPAWN_SHIFT) - 1;
 
     /// Create a new shutdown flag with shutdown not requested.
     pub const fn new() -> Self {
@@ -204,14 +225,15 @@ impl ShutdownFlag {
     /// Returns `true` if the clear won the atomic step (shutdown bit was clear
     /// and the admission generation counter was incremented), or `false` if
     /// shutdown was already requested. Repeated clears each increment the lower
-    /// 63-bit generation counter without leaving any sticky committing state.
+    /// 48-bit generation counter without leaving any sticky committing state.
     pub(crate) fn try_admit_clear(&self) -> bool {
         let mut cur = self.0.load(Ordering::SeqCst);
         loop {
             if (cur & Self::SHUTDOWN_BIT) != 0 {
                 return false;
             }
-            let next = cur.wrapping_add(1) & Self::CLEAR_GEN_MASK;
+            let next_gen = (cur & Self::CLEAR_GEN_MASK).wrapping_add(1) & Self::CLEAR_GEN_MASK;
+            let next = (cur & Self::SPAWN_MASK) | next_gen;
             match self
                 .0
                 .compare_exchange_weak(cur, next, Ordering::SeqCst, Ordering::SeqCst)
@@ -219,6 +241,60 @@ impl ShutdownFlag {
                 Ok(_) => return true,
                 Err(observed) => cur = observed,
             }
+        }
+    }
+
+    /// Atomically admit a `restart` subprocess spawn ahead of host shutdown.
+    ///
+    /// Returns a [`RestartSpawnGuard`] held ONLY across `Command::spawn()`
+    /// (dropped before waiting on the child) if shutdown was not yet requested,
+    /// or `None` if shutdown has already been requested. Wait-free.
+    pub fn try_begin_restart_spawn(self: &Arc<Self>) -> Option<RestartSpawnGuard> {
+        let mut cur = self.0.load(Ordering::SeqCst);
+        loop {
+            if (cur & Self::SHUTDOWN_BIT) != 0 {
+                return None;
+            }
+            if (cur & Self::SPAWN_MASK) == Self::SPAWN_MASK {
+                return None;
+            }
+            let next = cur + Self::SPAWN_UNIT;
+            match self
+                .0
+                .compare_exchange_weak(cur, next, Ordering::SeqCst, Ordering::SeqCst)
+            {
+                Ok(_) => {
+                    return Some(RestartSpawnGuard {
+                        flag: Arc::clone(self),
+                    });
+                }
+                Err(observed) => cur = observed,
+            }
+        }
+    }
+
+    /// Number of `restart` subprocess spawns currently inside `Command::spawn()`.
+    pub fn active_restart_spawns(&self) -> u64 {
+        (self.0.load(Ordering::Acquire) & Self::SPAWN_MASK) >> Self::SPAWN_SHIFT
+    }
+
+    /// Wait up to `max_wait` for any `restart` subprocess spawn already
+    /// admitted before [`Self::request`] to return from `Command::spawn()`.
+    /// Never waits on a running child process; returns immediately when zero
+    /// spawns are active.
+    pub async fn wait_for_restart_spawns(&self, max_wait: std::time::Duration) -> bool {
+        if self.active_restart_spawns() == 0 {
+            return true;
+        }
+        let deadline = tokio::time::Instant::now() + max_wait;
+        loop {
+            if self.active_restart_spawns() == 0 {
+                return true;
+            }
+            if tokio::time::Instant::now() >= deadline {
+                return self.active_restart_spawns() == 0;
+            }
+            tokio::time::sleep(std::time::Duration::from_millis(1)).await;
         }
     }
 
@@ -683,6 +759,8 @@ impl RemotePlane {
             before_outbound_drop_for_test: None,
             #[cfg(any(test, feature = "test-seam"))]
             on_rcpd_drain_start_for_test: None,
+            #[cfg(any(test, feature = "test-seam"))]
+            hold_engage_authz_for_test: None,
         })
     }
 }
@@ -704,6 +782,8 @@ pub struct BoundPlane {
     )>,
     #[cfg(any(test, feature = "test-seam"))]
     on_rcpd_drain_start_for_test: Option<tokio::sync::oneshot::Sender<()>>,
+    #[cfg(any(test, feature = "test-seam"))]
+    hold_engage_authz_for_test: Option<crate::authorizer::EngageAuthzHoldForTest>,
 }
 
 impl BoundPlane {
@@ -715,6 +795,19 @@ impl BoundPlane {
         started: tokio::sync::oneshot::Sender<()>,
     ) -> Self {
         self.on_rcpd_drain_start_for_test = Some(started);
+        self
+    }
+
+    /// Hold the next `engage-estop` request inside `PairingAuthorizer::authorize`
+    /// (before entering `EngageEstopVerb::execute_with_caller`), notifying
+    /// `entered` and waiting on `release`.
+    #[cfg(any(test, feature = "test-seam"))]
+    pub fn with_hold_engage_authz_for_test(
+        mut self,
+        entered: tokio::sync::oneshot::Sender<()>,
+        release: std::sync::mpsc::Receiver<()>,
+    ) -> Self {
+        self.hold_engage_authz_for_test = Some(Arc::new(Mutex::new(Some((entered, release)))));
         self
     }
 
@@ -762,6 +855,8 @@ impl BoundPlane {
             before_outbound_drop_for_test,
             #[cfg(any(test, feature = "test-seam"))]
             on_rcpd_drain_start_for_test,
+            #[cfg(any(test, feature = "test-seam"))]
+            hold_engage_authz_for_test,
         } = self;
         // Principle #8: serving and outbound mirrors use the same iceoryx2 node
         // and the same device endpoint.
@@ -898,6 +993,8 @@ impl BoundPlane {
             None,
             base,
             rcp,
+            #[cfg(any(test, feature = "test-seam"))]
+            hold_engage_authz_for_test,
             shutdown,
         )
         .await;

@@ -604,31 +604,35 @@ impl DaemonShutdownGate {
     /// an await point.
     pub(crate) async fn signal_async_within(&self, max_wait: Duration) -> bool {
         let deadline = self.request_with_bound(max_wait);
-        if self.try_signal_nonblocking() {
-            return true;
-        }
-        loop {
-            let Some(remaining) = deadline.checked_duration_since(Instant::now()) else {
+        let lease_settled = if self.try_signal_nonblocking() {
+            true
+        } else {
+            loop {
+                let Some(remaining) = deadline.checked_duration_since(Instant::now()) else {
+                    if self.try_signal_nonblocking() {
+                        break true;
+                    }
+                    if !self
+                        .warned_timeout
+                        .swap(true, std::sync::atomic::Ordering::AcqRel)
+                    {
+                        tracing::warn!(
+                            wait_ms = max_wait.as_millis() as u64,
+                            "cerulion_remoted: lease lock remained held past shutdown gate bound; \
+                             continuing teardown with shutdown flag set"
+                        );
+                    }
+                    break false;
+                };
+                tokio::time::sleep(remaining.min(SHUTDOWN_LOCK_POLL)).await;
                 if self.try_signal_nonblocking() {
-                    return true;
+                    break true;
                 }
-                if !self
-                    .warned_timeout
-                    .swap(true, std::sync::atomic::Ordering::AcqRel)
-                {
-                    tracing::warn!(
-                        wait_ms = max_wait.as_millis() as u64,
-                        "cerulion_remoted: lease lock remained held past shutdown gate bound; \
-                         continuing teardown with shutdown flag set"
-                    );
-                }
-                return false;
-            };
-            tokio::time::sleep(remaining.min(SHUTDOWN_LOCK_POLL)).await;
-            if self.try_signal_nonblocking() {
-                return true;
             }
-        }
+        };
+        let remaining = deadline.saturating_duration_since(Instant::now());
+        let spawns_settled = self.flag.wait_for_restart_spawns(remaining).await;
+        lease_settled && spawns_settled
     }
 
     /// Request shutdown synchronously and synchronize with the send gate

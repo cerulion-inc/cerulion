@@ -25,7 +25,7 @@
 //! `Mutex` serializes each `record` (read-prev-hash → write → advance) as one
 //! atomic critical section; the interleaved entries still form one valid chain.
 
-use std::sync::Mutex;
+use std::sync::{Arc, Mutex};
 
 use crate::authz::{Authorizer, AuthzDecision};
 use crate::error::{CerudError, CerudResult};
@@ -35,6 +35,40 @@ use crate::protocol::{
 use crate::receipt::{args_digest, ReceiptLog, ReceiptOutcome};
 use crate::transport::{CallerIdentity, OpsConnection, OpsListener};
 use crate::verbs::{ExecutionContext, VerbRegistry};
+
+/// Guard held while an accepted ops request is being decoded or dispatched.
+pub struct RequestAdmissionGuard(Option<Box<dyn FnOnce() + Send>>);
+
+impl RequestAdmissionGuard {
+    /// Create a guard that runs `on_drop` when dropped.
+    pub fn new(on_drop: impl FnOnce() + Send + 'static) -> Self {
+        Self(Some(Box::new(on_drop)))
+    }
+}
+
+impl Drop for RequestAdmissionGuard {
+    fn drop(&mut self) {
+        if let Some(on_drop) = self.0.take() {
+            on_drop();
+        }
+    }
+}
+
+/// Tracks accepted ops requests from frame read through verb dispatch so a
+/// host's graceful shutdown drain does not treat an already-read request
+/// between `read_frame` and verb entry as idle.
+pub trait RequestAdmissionTracker: Send + Sync {
+    /// Called immediately after a complete request frame is read, before
+    /// decoding the verb name. Dropped right after decode if
+    /// [`Self::keep_for_verb`] returns `false`, or kept across authorization
+    /// and verb execution if it returns `true`.
+    fn on_frame_read(&self) -> Option<RequestAdmissionGuard>;
+
+    /// Whether to keep the admission guard alive across authorization and verb
+    /// execution for `verb`. Return `false` for unrelated or slow verbs so
+    /// they never stall shutdown.
+    fn keep_for_verb(&self, verb: &str) -> bool;
+}
 
 /// The ops server: an authorizer, a verb registry, and the hash-chained receipt
 /// sink (behind a brief-append [`Mutex`] so one `Arc<OpsServer>` serves sessions
@@ -49,6 +83,7 @@ pub struct OpsServer {
     /// never holds it, so it never delays another session's receipt (and never
     /// the `engage-estop` safety floor)..
     receipts: Mutex<ReceiptLog>,
+    admission_tracker: Option<Arc<dyn RequestAdmissionTracker>>,
 }
 
 impl OpsServer {
@@ -66,7 +101,15 @@ impl OpsServer {
             authorizer,
             verbs,
             receipts: Mutex::new(receipts),
+            admission_tracker: None,
         }
+    }
+
+    /// Attach a [`RequestAdmissionTracker`] that observes accepted requests
+    /// from frame read through verb execution.
+    pub fn with_admission_tracker(mut self, tracker: Arc<dyn RequestAdmissionTracker>) -> Self {
+        self.admission_tracker = Some(tracker);
+        self
     }
 
     /// Accept and fully serve connections one at a time until the listener
@@ -111,9 +154,21 @@ impl OpsServer {
                 Err(CerudError::ConnectionClosed) => return Ok(()),
                 Err(e) => return Err(e),
             };
+            let mut admission_guard = self
+                .admission_tracker
+                .as_ref()
+                .and_then(|t| t.on_frame_read());
             let request: Request = protocol::decode(&frame)?;
+            if !self
+                .admission_tracker
+                .as_ref()
+                .is_some_and(|t| t.keep_for_verb(&request.verb))
+            {
+                drop(admission_guard.take());
+            }
             ctx.request_read_at = Some(std::time::Instant::now());
             let response = self.handle_request(&conn.caller, &request, &ctx);
+            drop(admission_guard);
             let payload = protocol::encode(&response)?;
             protocol::write_frame(&mut conn.stream, &payload)?;
         }

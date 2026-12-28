@@ -64,11 +64,11 @@ impl RestartVerb {
         }
     }
 
-    /// Final pre-spawn recheck immediately before `self.runner.run(...)`.
-    fn recheck_before_spawn(&self, step: RestartStep) -> CerudResult<()> {
+    /// Final pre-spawn admission immediately before `Command::spawn()`.
+    fn admit_spawn(&self, step: RestartStep) -> CerudResult<Option<Box<dyn Send>>> {
         match &self.gate {
-            Some(gate) => gate.recheck_before_spawn(step),
-            None => Ok(()),
+            Some(gate) => gate.admit_spawn(step),
+            None => Ok(None),
         }
     }
 }
@@ -93,6 +93,15 @@ pub trait RestartGate: Send + Sync {
     /// step keep their exact call count and behavior.
     fn recheck_before_spawn(&self, _step: RestartStep) -> CerudResult<()> {
         Ok(())
+    }
+
+    /// Optional atomic spawn-admission hook called immediately before spawning
+    /// `step`'s subprocess. The returned guard is held ONLY across
+    /// `Command::spawn()` and dropped before waiting on the child. Returning
+    /// `Err` aborts before spawning. Defaults to [`Self::recheck_before_spawn`].
+    fn admit_spawn(&self, step: RestartStep) -> CerudResult<Option<Box<dyn Send>>> {
+        self.recheck_before_spawn(step)?;
+        Ok(None)
     }
 }
 
@@ -124,13 +133,25 @@ impl VerbHandler for RestartVerb {
 
         // Stop is best-effort (the unit may not be running yet); start must
         // succeed. Both commands are built from the validated graph name.
+        // Gate refusals propagate immediately without running the step.
         let stop = build_stop_command(&args.graph)?;
-        self.recheck_before_spawn(RestartStep::Stop)?;
-        let _ = self.runner.run(&stop);
+        let mut stop_gate_err = None;
+        let _ = self
+            .runner
+            .run_gated(&stop, &mut || match self.admit_spawn(RestartStep::Stop) {
+                Ok(guard) => Ok(guard),
+                Err(err) => {
+                    stop_gate_err = Some(err);
+                    Err(CerudError::Verb("restart stop refused by gate".to_string()))
+                }
+            });
+        if let Some(err) = stop_gate_err {
+            return Err(err);
+        }
         self.check(RestartStep::Start)?;
         let start = build_start_command(&args.graph)?;
-        self.recheck_before_spawn(RestartStep::Start)?;
-        self.runner.run(&start)?;
+        self.runner
+            .run_gated(&start, &mut || self.admit_spawn(RestartStep::Start))?;
 
         Ok(serde_json::json!({
             "graph": args.graph,
@@ -211,6 +232,47 @@ pub trait RestartRunner: Send + Sync {
 
     /// Run `argv` to completion.
     fn run(&self, argv: &[String]) -> CerudResult<()>;
+
+    /// Run `argv` to completion, calling `admit` immediately before spawning
+    /// the subprocess and holding its returned guard ONLY across the spawn
+    /// (dropping it before waiting on the child).
+    fn run_gated(
+        &self,
+        argv: &[String],
+        admit: &mut dyn FnMut() -> CerudResult<Option<Box<dyn Send>>>,
+    ) -> CerudResult<()> {
+        let _guard = admit()?;
+        self.run(argv)
+    }
+}
+
+/// Spawn `argv` while holding the admission guard returned by `admit`, then
+/// drop the guard before waiting for the child to exit.
+///
+/// This is the production runner seam used by `SystemdRunner` on Linux so a
+/// shutdown transition can serialize against subprocess spawn without ever
+/// waiting on a running child.
+pub fn run_command_gated(
+    argv: &[String],
+    admit: &mut dyn FnMut() -> CerudResult<Option<Box<dyn Send>>>,
+) -> CerudResult<()> {
+    let (program, rest) = argv
+        .split_first()
+        .ok_or_else(|| CerudError::Verb("restart: empty command".to_string()))?;
+    let mut cmd = std::process::Command::new(program);
+    cmd.args(rest);
+    let mut child = {
+        let _guard = admit()?;
+        cmd.spawn()?
+    };
+    let status = child.wait()?;
+    if !status.success() {
+        return Err(CerudError::Verb(format!(
+            "restart: command '{}' exited with {status}",
+            argv.join(" ")
+        )));
+    }
+    Ok(())
 }
 
 /// The production runner for a non-Linux host: restart is unsupported.
@@ -241,17 +303,15 @@ impl RestartRunner for SystemdRunner {
     }
 
     fn run(&self, argv: &[String]) -> CerudResult<()> {
-        let (program, rest) = argv
-            .split_first()
-            .ok_or_else(|| CerudError::Verb("restart: empty command".to_string()))?;
-        let status = std::process::Command::new(program).args(rest).status()?;
-        if !status.success() {
-            return Err(CerudError::Verb(format!(
-                "restart: command '{}' exited with {status}",
-                argv.join(" ")
-            )));
-        }
-        Ok(())
+        run_command_gated(argv, &mut || Ok(None))
+    }
+
+    fn run_gated(
+        &self,
+        argv: &[String],
+        admit: &mut dyn FnMut() -> CerudResult<Option<Box<dyn Send>>>,
+    ) -> CerudResult<()> {
+        run_command_gated(argv, admit)
     }
 }
 

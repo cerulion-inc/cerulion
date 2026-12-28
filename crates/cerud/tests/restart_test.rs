@@ -369,3 +369,81 @@ fn a_verb_with_no_gate_runs_stop_then_start_and_new_builds_none() {
         ]
     );
 }
+
+#[cfg(unix)]
+#[test]
+fn run_command_gated_drops_admit_guard_before_waiting_for_child() {
+    use std::sync::atomic::{AtomicBool, Ordering};
+    use std::time::{Duration, Instant};
+
+    let guard_dropped = Arc::new(AtomicBool::new(false));
+    let (dropped_tx, dropped_rx) = std::sync::mpsc::channel::<Instant>();
+    let guard_dropped_bg = Arc::clone(&guard_dropped);
+
+    struct DropNotify {
+        flag: Arc<AtomicBool>,
+        tx: Option<std::sync::mpsc::Sender<Instant>>,
+    }
+    impl Drop for DropNotify {
+        fn drop(&mut self) {
+            self.flag.store(true, Ordering::SeqCst);
+            if let Some(tx) = self.tx.take() {
+                let _ = tx.send(Instant::now());
+            }
+        }
+    }
+
+    let started = Instant::now();
+    let handle = std::thread::spawn(move || {
+        let cmd = argv(&["/bin/sh", "-c", "sleep 0.35"]);
+        let mut tx = Some(dropped_tx);
+        cerud::verbs::restart::run_command_gated(&cmd, &mut || {
+            Ok(Some(Box::new(DropNotify {
+                flag: Arc::clone(&guard_dropped_bg),
+                tx: tx.take(),
+            })))
+        })
+    });
+
+    let dropped_at = dropped_rx
+        .recv_timeout(Duration::from_secs(2))
+        .expect("admit guard must drop immediately after Command::spawn");
+    assert!(
+        guard_dropped.load(Ordering::SeqCst),
+        "admit guard flag must be set once spawned"
+    );
+    assert!(
+        dropped_at.duration_since(started) < Duration::from_millis(250),
+        "admit guard must drop before the 350 ms child exits, took {:?}",
+        dropped_at.duration_since(started)
+    );
+    handle.join().unwrap().expect("child command exits 0");
+    assert!(
+        started.elapsed() >= Duration::from_millis(300),
+        "run_command_gated must still wait for the child after dropping the guard"
+    );
+}
+
+#[cfg(unix)]
+#[test]
+fn run_command_gated_refusal_never_spawns_subprocess() {
+    let dir = tempfile::tempdir().unwrap();
+    let sentinel = dir.path().join("spawned");
+    let cmd = argv(&[
+        "/bin/sh",
+        "-c",
+        &format!("touch '{}'", sentinel.to_string_lossy()),
+    ]);
+    let err = cerud::verbs::restart::run_command_gated(&cmd, &mut || {
+        Err(CerudError::Verb("refused before spawn".to_string()))
+    })
+    .unwrap_err();
+    match err {
+        CerudError::Verb(msg) => assert_eq!(msg, "refused before spawn"),
+        other => panic!("expected Verb error, got {other:?}"),
+    }
+    assert!(
+        !sentinel.exists(),
+        "refused admit must prevent subprocess from ever spawning"
+    );
+}

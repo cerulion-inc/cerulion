@@ -480,6 +480,8 @@ pub async fn serve_endpoint(
         sweep_interval,
         base,
         Some(config.rcp.clone()),
+        #[cfg(any(test, feature = "test-seam"))]
+        None,
         shutdown,
     )
     .await;
@@ -520,6 +522,7 @@ pub async fn serve_endpoint(
 /// and dropping the ops plane and its receipt sink.
 pub(crate) struct CoreTeardown {
     rcpd_estop: Option<Arc<crate::rcp::RcpdEstop>>,
+    engage_in_flight: Option<Arc<crate::ops::EngageInFlight>>,
     poller: AbortOnDrop,
     ops: Arc<OpsServing>,
 }
@@ -539,6 +542,10 @@ impl CoreTeardown {
     pub(crate) async fn finish(self) {
         if let Some(rcpd_estop) = self.rcpd_estop {
             rcpd_estop.shut_down().await;
+        } else if let Some(engage_in_flight) = self.engage_in_flight {
+            engage_in_flight
+                .drain(crate::rcp::OPS_ESTOP_SHUTDOWN_DRAIN)
+                .await;
         }
         self.poller.stop().await;
         tracing::info!("cerulion_remoted: the rcpd e-stop sender and the epoch poller are stopped");
@@ -567,6 +574,9 @@ pub(crate) async fn serve_core(
     sweep_interval: Option<Duration>,
     base: WirePlane,
     rcp: Option<RcpLink>,
+    #[cfg(any(test, feature = "test-seam"))] hold_engage_authz_for_test: Option<
+        crate::authorizer::EngageAuthzHoldForTest,
+    >,
     shutdown: impl std::future::Future<Output = ()>,
 ) -> (Result<(), RemotedError>, Option<CoreTeardown>) {
     let shared =
@@ -592,6 +602,11 @@ pub(crate) async fn serve_core(
     // in flight ends when the planes stop.
     let ops_host = ops_host.with_rcpd_estop(rcp.as_ref(), &shared);
     let rcpd_estop = ops_host.rcpd_estop();
+    let engage_in_flight = if rcpd_estop.is_none() && estop_lease.is_some() {
+        Some(Arc::new(crate::ops::EngageInFlight::new()))
+    } else {
+        None
+    };
     // If startup loaded a persisted e-stop latch (valid or corrupt), sync that
     // engaged state to rcpd immediately so rcpd's own latch closes even after a
     // crash between persisting estop.latch and delivering the previous estop.
@@ -637,7 +652,7 @@ pub(crate) async fn serve_core(
             None
         };
         let ops = Arc::new(
-            OpsServing::for_host(
+            OpsServing::for_host_with_tracking(
                 ops_host,
                 shared,
                 sessions,
@@ -645,6 +660,9 @@ pub(crate) async fn serve_core(
                 &files.receipt_file,
                 files.log_root.clone(),
                 server_name,
+                engage_in_flight.clone(),
+                #[cfg(any(test, feature = "test-seam"))]
+                hold_engage_authz_for_test,
             )?
             .with_serving_holds(serving_holds),
         );
@@ -732,6 +750,7 @@ pub(crate) async fn serve_core(
         served,
         Some(CoreTeardown {
             rcpd_estop,
+            engage_in_flight,
             poller,
             ops,
         }),

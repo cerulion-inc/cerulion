@@ -856,10 +856,13 @@ runs), and the daemon refuses `clear-estop`, `acquire-lease`, `renew-lease`,
 `release-lease`, mutating `cloud-access`, `topic-publish`, and `service-call`
 while `engage-estop` still works; `OpsHost::EmbeddedTeleop` refuses
 `clear-estop`, `topic-publish`, and mutating `cloud-access` when its shutdown
-flag is set. For `clear-estop`, host shutdown and clear admission share one
-`AtomicU64` word (`ShutdownFlag`: bit 63 = shutdown bit set via wait-free
-`fetch_or`, lower 63 bits = clear admission generation counter incremented via
-CAS while bit 63 is clear). The atomic admission step (`try_admit_clear`)
+flag is set. For `clear-estop` and `restart`, host shutdown, restart subprocess-spawn
+admission, and clear admission share one `AtomicU64` word (`ShutdownFlag`: bit
+63 = shutdown bit set via wait-free `fetch_or`, bits 48..62 = active `restart`
+`Command::spawn()` counter incremented via CAS in `try_begin_restart_spawn` and
+dropped before `child.wait()` through `run_command_gated` so shutdown settles
+in-progress spawns without ever waiting on a running child, and bits 0..47 =
+clear admission generation counter incremented via CAS while bit 63 is clear). The atomic admission step (`try_admit_clear`)
 immediately before unlinking `estop.latch.clearing` (or under `self.lease`
 immediately before clearing memory when no durable marker is removed) is the
 single commit point: losing the atomic step refuses and renames the marker back
@@ -944,13 +947,19 @@ calling `CoreTeardown::finish` -> `RcpdEstop::shut_down`, so no new
 while any `engage-estop` accepted during the shutdown stage or before
 `endpoint.close()` is covered by the drain. `RcpdEstop::shut_down` first drains
 any in-flight committed `clear_sync` (counted in flight from before local commit
-through `notifier.sync()`, `clear_sync`, and `RestoreOnOvertake`), in-flight
-`engage-estop` dispatch, and owed `estop` delivery within
+through `notifier.sync()`, `clear_sync`, and `RestoreOnOvertake`), any accepted
+`engage-estop` request (tracked from `read_frame` through authorization and
+downstream dispatch via `cerud::server::RequestAdmissionTracker`, dropping
+immediately after decode for unrelated verbs so slow verbs never stall shutdown;
+`OpsHost::EmbeddedTeleop` drains the same tracker in `CoreTeardown::finish`),
+and owed `estop` delivery within
 `OPS_ESTOP_SHUTDOWN_DRAIN` (3 s; zero delay when nothing is in flight or owed).
 During drain, any in-flight `clear_sync`'s remaining wait is capped to
-`OPS_ESTOP_SHUTDOWN_CLEAR_CUTOFF` (1 s) so its `RestoreOnOvertake` runs with at
-least 2 s remaining in the drain window for an owed `estop` delivery to reach
-rcpd before exit (without rolling back the committed clear). Transient delivery
+`OPS_ESTOP_SHUTDOWN_CLEAR_CUTOFF` (1 s) so its `RestoreOnOvertake` runs promptly
+with at least 2 s remaining in the drain window for an owed `estop` delivery to
+reach rcpd before exit (without rolling back the committed clear), while keeping
+`upstream` outside the timed future so any issued MCP session ID is cleaned up
+with `DELETE` within the remaining 5 s rcpd teardown budget. Transient delivery
 failures (including error answers from rcpd) keep retrying while drain time
 remains; only a clearly absent rcpd (failed token check or refused TCP
 connection) stops retrying early during drain so an absent rcpd does not hold

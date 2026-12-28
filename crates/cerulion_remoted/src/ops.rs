@@ -87,7 +87,7 @@
 
 use std::io::{self, Read, Write};
 use std::path::{Path, PathBuf};
-use std::sync::atomic::{AtomicBool, Ordering};
+use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
 use std::sync::Arc;
 use std::time::Duration;
 
@@ -97,7 +97,7 @@ use tokio::io::{AsyncRead, AsyncReadExt};
 use cerud::authz::Authorizer;
 use cerud::error::{CerudError, CerudResult};
 use cerud::receipt::ReceiptLog;
-use cerud::server::OpsServer;
+use cerud::server::{OpsServer, RequestAdmissionGuard, RequestAdmissionTracker};
 use cerud::transport::{CallerIdentity, OpsConnection};
 use cerud::verbs::restart::{RestartGate, RestartStep};
 use cerud::verbs::{
@@ -120,6 +120,73 @@ use crate::pairing_verbs::{
 use crate::shutdown::ShutdownStage;
 use crate::trust::SharedTrust;
 use crate::verbs;
+
+/// Tracks accepted `engage-estop` requests for hosts without an
+/// [`RcpdEstop`](crate::rcp::RcpdEstop) (such as [`OpsHost::EmbeddedTeleop`])
+/// so graceful shutdown drains any already-accepted `engage-estop` before
+/// returning.
+pub(crate) struct EngageInFlight {
+    count: Arc<AtomicUsize>,
+    notify: Arc<tokio::sync::Notify>,
+}
+
+impl EngageInFlight {
+    pub(crate) fn new() -> Self {
+        Self {
+            count: Arc::new(AtomicUsize::new(0)),
+            notify: Arc::new(tokio::sync::Notify::new()),
+        }
+    }
+
+    fn guard(&self) -> RequestAdmissionGuard {
+        self.count.fetch_add(1, Ordering::AcqRel);
+        let count = Arc::clone(&self.count);
+        let notify = Arc::clone(&self.notify);
+        RequestAdmissionGuard::new(move || {
+            if count.fetch_sub(1, Ordering::AcqRel) == 1 {
+                notify.notify_waiters();
+            }
+        })
+    }
+
+    /// Wait up to `bound` for all tracked `engage-estop` requests to settle.
+    /// Returns immediately with zero delay when idle.
+    pub(crate) async fn drain(&self, bound: Duration) {
+        let deadline = tokio::time::Instant::now() + bound;
+        loop {
+            let notified = self.notify.notified();
+            tokio::pin!(notified);
+            notified.as_mut().enable();
+            if self.count.load(Ordering::Acquire) == 0 {
+                break;
+            }
+            if tokio::time::timeout_at(deadline, notified).await.is_err() {
+                break;
+            }
+        }
+    }
+}
+
+enum EstopAdmissionTracker {
+    Rcpd(Arc<crate::rcp::RcpdEstop>),
+    Local(Arc<EngageInFlight>),
+}
+
+impl RequestAdmissionTracker for EstopAdmissionTracker {
+    fn on_frame_read(&self) -> Option<RequestAdmissionGuard> {
+        match self {
+            EstopAdmissionTracker::Rcpd(rcpd) => {
+                let guard = rcpd.in_flight_guard();
+                Some(RequestAdmissionGuard::new(move || drop(guard)))
+            }
+            EstopAdmissionTracker::Local(local) => Some(local.guard()),
+        }
+    }
+
+    fn keep_for_verb(&self, verb: &str) -> bool {
+        verb == verbs::ENGAGE_ESTOP
+    }
+}
 
 /// Sentinel returned by the blocking session worker when the shared
 /// [`OpsServer`]'s hash-chained receipt sink is poisoned (a prior session
@@ -352,18 +419,62 @@ impl OpsServing {
         log_root: PathBuf,
         server_name: impl Into<String>,
     ) -> Result<Self, RemotedError> {
+        Self::for_host_with_tracking(
+            host,
+            shared,
+            sessions,
+            clock,
+            receipt_path,
+            log_root,
+            server_name,
+            None,
+            #[cfg(any(test, feature = "test-seam"))]
+            None,
+        )
+    }
+
+    /// [`Self::for_host`] with optional local `engage-estop` in-flight tracking
+    /// (for hosts without `rcpd`, such as `EmbeddedTeleop`) and test seams.
+    #[allow(clippy::too_many_arguments)]
+    pub(crate) fn for_host_with_tracking(
+        host: OpsHost,
+        shared: SharedTrust,
+        sessions: SharedCodePairSessions,
+        clock: RemotedClock,
+        receipt_path: &Path,
+        log_root: PathBuf,
+        server_name: impl Into<String>,
+        engage_in_flight: Option<Arc<EngageInFlight>>,
+        #[cfg(any(test, feature = "test-seam"))] hold_engage_authz_for_test: Option<
+            crate::authorizer::EngageAuthzHoldForTest,
+        >,
+    ) -> Result<Self, RemotedError> {
         let shutdown = ShutdownStage::default();
+        let rcpd_for_tracker = host.rcpd_estop();
         #[cfg(feature = "test-seam")]
-        crate::shutdown::register_probe_for_test(&shutdown, host.rcpd_estop());
+        crate::shutdown::register_probe_for_test(&shutdown, rcpd_for_tracker.clone());
+        let admission_tracker: Option<Arc<dyn RequestAdmissionTracker>> = if let Some(rcpd) =
+            rcpd_for_tracker
+        {
+            Some(Arc::new(EstopAdmissionTracker::Rcpd(rcpd)))
+        } else {
+            engage_in_flight.map(|local| Arc::new(EstopAdmissionTracker::Local(local)) as Arc<_>)
+        };
         let verbs = verb_registry(host, &shared, sessions, clock, log_root);
-        let authorizer: Box<dyn Authorizer> = Box::new(PairingAuthorizer::from_shared(shared));
+        let authorizer = PairingAuthorizer::from_shared(shared);
+        #[cfg(any(test, feature = "test-seam"))]
+        let authorizer = authorizer.with_hold_engage_authz_for_test(hold_engage_authz_for_test);
+        let authorizer: Box<dyn Authorizer> = Box::new(authorizer);
         let receipts = ReceiptLog::open(receipt_path).map_err(|e| {
             RemotedError::Ops(format!(
                 "opening the ops receipt log {}: {e}",
                 receipt_path.display()
             ))
         })?;
-        let server = OpsServer::new(server_name, authorizer, verbs, receipts);
+        let mut server = OpsServer::new(server_name, authorizer, verbs, receipts);
+        if let Some(tracker) = admission_tracker {
+            server = server.with_admission_tracker(tracker);
+        }
         Ok(OpsServing {
             serving_holds: None,
             server: Arc::new(server),
@@ -898,6 +1009,33 @@ impl RestartGate for EstopRestartGate {
 
     fn recheck_before_spawn(&self, step: RestartStep) -> CerudResult<()> {
         self.check(step)
+    }
+
+    fn admit_spawn(&self, step: RestartStep) -> CerudResult<Option<Box<dyn Send>>> {
+        match restart_check(step, self.lease.holds()) {
+            RestartCheck::Go => {}
+            RestartCheck::RefuseStop => {
+                return Err(crate::act_verbs::estop_refusal(verbs::RESTART));
+            }
+            RestartCheck::RefuseStart => {
+                return Err(CerudError::Verb(
+                    VerbError::Unavailable(RESTART_STOPPED_NOT_STARTED.to_string()).to_classed(),
+                ));
+            }
+        }
+        if let Some(shutdown) = &self.shutdown {
+            let Some(guard) = shutdown.try_begin_restart_spawn() else {
+                return match step {
+                    RestartStep::Stop => Err(crate::act_verbs::shutdown_refusal(verbs::RESTART)),
+                    RestartStep::Start => Err(CerudError::Verb(
+                        VerbError::Unavailable(RESTART_STOPPED_SHUTTING_DOWN.to_string())
+                            .to_classed(),
+                    )),
+                };
+            };
+            return Ok(Some(Box::new(guard)));
+        }
+        Ok(None)
     }
 }
 
@@ -1831,5 +1969,118 @@ mod verb_set_tests {
             FirstFrameError::Io(e) => assert_eq!(e.kind(), io::ErrorKind::BrokenPipe),
             other => panic!("expected Io error, got {other:?}"),
         }
+    }
+
+    #[cfg(unix)]
+    #[tokio::test]
+    async fn restart_spawn_ordering_with_shutdown_flag_at_production_runner_boundary() {
+        use std::sync::Mutex;
+        use std::time::Instant;
+
+        let lease = EstopLease::new(Arc::new(Mutex::new(
+            cerud::lease::ControlLease::with_default_window(),
+        )));
+        let shutdown = Arc::new(crate::host::ShutdownFlag::new());
+        let gate = EstopRestartGate::new(lease.clone(), Some(Arc::clone(&shutdown)));
+
+        // 1. A slow child spawned through `run_command_gated` releases its
+        //    `RestartSpawnGuard` immediately after `Command::spawn()`, so
+        //    shutdown does not wait on the running child.
+        let dir = tempfile::tempdir().unwrap();
+        let started_file = dir.path().join("child_started");
+        let cmd = vec![
+            "/bin/sh".to_string(),
+            "-c".to_string(),
+            format!("touch '{}' && sleep 0.4", started_file.to_string_lossy()),
+        ];
+        let gate_for_thread = EstopRestartGate::new(lease.clone(), Some(Arc::clone(&shutdown)));
+        let child_handle = std::thread::spawn(move || {
+            cerud::verbs::restart::run_command_gated(&cmd, &mut || {
+                gate_for_thread.admit_spawn(RestartStep::Stop)
+            })
+        });
+
+        let wait_started = Instant::now();
+        while !started_file.exists() && wait_started.elapsed() < Duration::from_secs(2) {
+            tokio::time::sleep(Duration::from_millis(5)).await;
+        }
+        assert!(started_file.exists(), "slow child should have spawned");
+
+        let shutdown_at = Instant::now();
+        shutdown.request();
+        assert!(
+            shutdown
+                .wait_for_restart_spawns(Duration::from_secs(1))
+                .await,
+            "shutdown must not wait for a running child process"
+        );
+        assert!(
+            shutdown_at.elapsed() < Duration::from_millis(200),
+            "shutdown waited too long on running child: {:?}",
+            shutdown_at.elapsed()
+        );
+        child_handle.join().unwrap().expect("slow child exited 0");
+
+        // 2. Once shutdown is requested, `admit_spawn` refuses both Stop and
+        //    Start with the exact existing refusal strings and never spawns.
+        let sentinel = dir.path().join("must_not_spawn");
+        let start_cmd = vec![
+            "/bin/sh".to_string(),
+            "-c".to_string(),
+            format!("touch '{}'", sentinel.to_string_lossy()),
+        ];
+        let stop_err = cerud::verbs::restart::run_command_gated(&start_cmd, &mut || {
+            gate.admit_spawn(RestartStep::Stop)
+        })
+        .unwrap_err()
+        .to_string();
+        assert!(
+            stop_err.contains("the host is shutting down; refusing restart"),
+            "unexpected Stop refusal: {stop_err}"
+        );
+        let start_err = cerud::verbs::restart::run_command_gated(&start_cmd, &mut || {
+            gate.admit_spawn(RestartStep::Start)
+        })
+        .unwrap_err()
+        .to_string();
+        assert!(
+            start_err.contains(RESTART_STOPPED_SHUTTING_DOWN),
+            "unexpected Start refusal: {start_err}"
+        );
+        assert!(
+            !sentinel.exists(),
+            "refused spawn must never launch subprocess"
+        );
+
+        // 3. When a spawn guard is actively held inside `Command::spawn()`,
+        //    `ShutdownFlag::request()` stays wait-free and
+        //    `wait_for_restart_spawns` waits until the guard drops.
+        let shutdown2 = Arc::new(crate::host::ShutdownFlag::new());
+        let guard = shutdown2
+            .try_begin_restart_spawn()
+            .expect("admitted before shutdown");
+        assert_eq!(shutdown2.active_restart_spawns(), 1);
+        shutdown2.request();
+        assert!(shutdown2.is_requested());
+        assert!(
+            shutdown2.try_begin_restart_spawn().is_none(),
+            "no new spawn may be admitted after shutdown"
+        );
+        let shutdown2_bg = Arc::clone(&shutdown2);
+        let waiter = tokio::spawn(async move {
+            shutdown2_bg
+                .wait_for_restart_spawns(Duration::from_secs(2))
+                .await
+        });
+        tokio::time::sleep(Duration::from_millis(20)).await;
+        assert!(
+            !waiter.is_finished(),
+            "wait_for_restart_spawns must wait for an in-progress spawn guard"
+        );
+        drop(guard);
+        assert!(
+            waiter.await.unwrap(),
+            "wait_for_restart_spawns must settle as soon as spawn guard drops"
+        );
     }
 }

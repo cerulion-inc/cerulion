@@ -2601,6 +2601,10 @@ pub(crate) struct RcpdEstop {
     /// `RestoreOnOvertake` before the drain expires) instead of outlasting the
     /// drain up to [`OPS_ESTOP_CLEAR_WAIT`].
     drain_clear_cutoff: watch::Sender<Option<tokio::time::Instant>>,
+    /// Best-effort `DELETE` tasks spawned when a `clear_sync` is cut off after
+    /// rcpd already issued an MCP session ID, awaited within the remaining
+    /// teardown budget in [`Self::shut_down_with_bounds`].
+    clear_delete_tasks: Mutex<Vec<tokio::task::JoinHandle<()>>>,
     /// Test seam notified right after [`Self::shut_down`] publishes
     /// `drain_clear_cutoff` and enters the drain loop.
     #[cfg(any(test, feature = "test-seam"))]
@@ -2750,6 +2754,7 @@ impl RcpdEstop {
             in_flight: Arc::new(AtomicUsize::new(0)),
             drain_notify,
             drain_clear_cutoff: watch::channel(None).0,
+            clear_delete_tasks: Mutex::new(Vec::new()),
             #[cfg(any(test, feature = "test-seam"))]
             on_drain_start_for_test: Mutex::new(None),
         }
@@ -2996,6 +3001,7 @@ impl RcpdEstop {
             .then(|| format_estop_gen(self.fence.lease_epoch, seen_seq));
         let lease_for_task = lease.clone();
         let rcpd_for_task = Arc::clone(self);
+        let rcpd_for_delete = Arc::clone(self);
         let shutdown_for_task = shutdown.clone();
         let mut cutoff_rx = self.drain_clear_cutoff.subscribe();
         let (tx, rx) = std::sync::mpsc::sync_channel(1);
@@ -3030,29 +3036,6 @@ impl RcpdEstop {
                 seen_seq,
             };
 
-            let clear_fut = async {
-                match target.upstream(caller) {
-                    Err(reason) => Err(EstopClearSessionErr::Other(reason)),
-                    Ok(upstream) => {
-                        let res = estop_clear_session(
-                            &upstream,
-                            &clear_reason,
-                            target.answer_timeout,
-                            &lease_for_task,
-                            seen_seq,
-                            estop_gen_header.as_deref(),
-                            shutdown_for_task.as_deref(),
-                        )
-                        .await;
-                        if upstream.session_id().is_some() {
-                            let _ =
-                                tokio::time::timeout(OPS_ESTOP_DELETE, delete_session(&upstream))
-                                    .await;
-                        }
-                        res
-                    }
-                }
-            };
             let drain_cutoff_fut = async {
                 loop {
                     let deadline = *cutoff_rx.borrow_and_update();
@@ -3066,21 +3049,75 @@ impl RcpdEstop {
                 }
             };
 
-            let outcome = tokio::select! {
-                biased;
-                res = tokio::time::timeout(clear_wait, clear_fut) => match res {
-                    Ok(outcome) => outcome,
-                    Err(_) => Err(EstopClearSessionErr::Other(format!(
-                        "rcpd clear-estop sync timed out after {}ms",
-                        clear_wait.as_millis()
-                    ))),
-                },
-                () = drain_cutoff_fut => Err(EstopClearSessionErr::Other(format!(
-                    "rcpd clear-estop sync cut off during daemon shutdown drain after {}ms",
-                    OPS_ESTOP_SHUTDOWN_CLEAR_CUTOFF.as_millis()
-                ))),
+            // Keep `upstream` outside the timed `clear_fut` so cutting off the
+            // clear on shutdown (or on `clear_wait`) does not drop the issued
+            // MCP session ID before we can `DELETE` it.
+            let (outcome, upstream_to_delete, was_cut_off) = match target.upstream(caller) {
+                Err(reason) => (Err(EstopClearSessionErr::Other(reason)), None, false),
+                Ok(upstream) => {
+                    let clear_fut = estop_clear_session(
+                        &upstream,
+                        &clear_reason,
+                        target.answer_timeout,
+                        &lease_for_task,
+                        seen_seq,
+                        estop_gen_header.as_deref(),
+                        shutdown_for_task.as_deref(),
+                    );
+                    let (outcome, was_cut_off) = tokio::select! {
+                        biased;
+                        res = tokio::time::timeout(clear_wait, clear_fut) => match res {
+                            Ok(outcome) => (outcome, false),
+                            Err(_) => (
+                                Err(EstopClearSessionErr::Other(format!(
+                                    "rcpd clear-estop sync timed out after {}ms",
+                                    clear_wait.as_millis()
+                                ))),
+                                false,
+                            ),
+                        },
+                        () = drain_cutoff_fut => (
+                            Err(EstopClearSessionErr::Other(format!(
+                                "rcpd clear-estop sync cut off during daemon shutdown drain after {}ms",
+                                OPS_ESTOP_SHUTDOWN_CLEAR_CUTOFF.as_millis()
+                            ))),
+                            true,
+                        ),
+                    };
+                    (outcome, Some(upstream), was_cut_off)
+                }
             };
+
+            // Restore on overtake PROMPTLY at cutoff (before any session DELETE)
+            // so the owed `estop` delivery starts immediately.
             drop(_restore);
+
+            if let Some(upstream) = upstream_to_delete {
+                if upstream.session_id().is_some() {
+                    if was_cut_off {
+                        // Spawn the session DELETE and register its handle
+                        // BEFORE dropping `_in_flight` so `shut_down` awaits
+                        // it within the remaining teardown budget without
+                        // delaying the overtake restoration or drain wakeup.
+                        let handle = rcpd_for_delete.runtime.spawn(async move {
+                            let _ =
+                                tokio::time::timeout(OPS_ESTOP_DELETE, delete_session(&upstream))
+                                    .await;
+                        });
+                        let mut tasks = rcpd_for_delete
+                            .clear_delete_tasks
+                            .lock()
+                            .unwrap_or_else(PoisonError::into_inner);
+                        tasks.retain(|h| !h.is_finished());
+                        tasks.push(handle);
+                    } else {
+                        let _ =
+                            tokio::time::timeout(OPS_ESTOP_DELETE, delete_session(&upstream)).await;
+                    }
+                }
+            }
+
+            drop(_in_flight);
             let _ = tx.send(outcome);
         });
 
@@ -3226,6 +3263,20 @@ impl RcpdEstop {
             if !remaining.is_zero() {
                 let _ = tokio::time::timeout(remaining, task).await;
             }
+        }
+        let delete_tasks = std::mem::take(
+            &mut *self
+                .clear_delete_tasks
+                .lock()
+                .unwrap_or_else(PoisonError::into_inner),
+        );
+        for delete_task in delete_tasks {
+            let remaining = total_deadline.saturating_duration_since(tokio::time::Instant::now());
+            if remaining.is_zero() {
+                delete_task.abort();
+                continue;
+            }
+            let _ = tokio::time::timeout(remaining, delete_task).await;
         }
     }
 }
