@@ -7506,4 +7506,126 @@ mod tests {
         }
         assert!(failures.is_empty(), "{failures:#?}");
     }
+    #[test]
+    fn r8_inspection_bound_exceeded_still_reports_multi_worker_free_run_refusal() {
+        use cerulion_bag::{BagReader, BagWriter, BagWriterConfig, TopicSchema};
+        use cerulion_core::state_ring::{StateRecordHeader, STATE_RECORD_HEADER_SIZE};
+        let source = "../cerulion_cli/tests/fixtures/obstacle_avoidance.mcap";
+        let over = crate::replay_state::INSPECT_ITEM_BOUND + 1;
+        let mut failures = Vec::new();
+        for (name, duplicates) in [("under", 0usize), ("over", over)] {
+            let reader = BagReader::open(source).expect("open");
+            let channels = reader.channels().expect("channels");
+            let topics: Vec<TopicSchema> = channels
+                .iter()
+                .filter(|c| !c.topic.starts_with("__cerulion/"))
+                .map(|c| {
+                    let d = c.descriptor.as_ref().expect("desc");
+                    TopicSchema {
+                        topic: c.topic.clone(),
+                        schema_name: c.schema_name.clone(),
+                        schema_hash: d.schema_hash,
+                        wire_fixed_size: d.wire_fixed_size,
+                    }
+                })
+                .collect();
+            let dir = std::env::temp_dir().join(format!("r8nit_one_{name}_{}", std::process::id()));
+            std::fs::create_dir_all(&dir).unwrap();
+            let path = dir.join("bag.mcap");
+            let mut w =
+                BagWriter::create(&path, BagWriterConfig::default(), &topics).expect("create");
+            let ids: std::collections::BTreeMap<u16, String> =
+                channels.iter().map(|c| (c.id, c.topic.clone())).collect();
+            let mut walk = reader.user_frames_as_recorded().expect("walk");
+            let mut seq = 0u32;
+            while let Some((cid, span)) = walk.next_user_frame().expect("next") {
+                let topic = ids[&cid].clone();
+                let bytes = reader.frame(&span).to_vec();
+                let ts = cerulion_core::wire::WireHeader::read_from_buf(&bytes)
+                    .map(|h| h.timestamp_ns)
+                    .unwrap_or(0);
+                seq = seq.wrapping_add(1);
+                w.write_message(&topic, seq, ts, ts, &[&bytes])
+                    .expect("frame");
+            }
+            drop(walk);
+            let mut tseq = 0u32;
+            for item in reader.trace_records().expect("trace") {
+                let rec = item.expect("rec");
+                if rec.step < 1 {
+                    continue;
+                }
+                w.write_scheduler_trace(tseq, rec.fire_time_ns, rec.fire_time_ns, &rec)
+                    .expect("trace");
+                tseq += 1;
+            }
+            for att in reader.attachments().expect("atts") {
+                if att.name == "__cerulion/state_coverage.json" {
+                    let mut sc: serde_json::Value = serde_json::from_slice(&att.data).unwrap();
+                    sc["ring_ranks"] = serde_json::json!({"/cer_rg_3359a8857f916958": 0});
+                    sc["ranks_discovered"] = serde_json::json!([0]);
+                    sc["nodes"]
+                        .as_object_mut()
+                        .unwrap()
+                        .remove("safety_controller");
+                    w.write_attachment(&att.name, &att.media_type, 0, 0, sc.to_string().as_bytes())
+                        .expect("sc");
+                    continue;
+                }
+                w.write_attachment(&att.name, &att.media_type, 0, 0, &att.data)
+                    .expect("att");
+            }
+            let fb = serde_json::json!({"version": 1, "causes": [{"kind": "manual", "subject": "", "detail": "test"}], "anchor": {"embedded": true, "step": 0, "nodes": 1, "complete": 1, "records": 1, "resimmable": true}});
+            w.write_attachment(
+                "__cerulion/flashback.json",
+                "application/json",
+                0,
+                0,
+                fb.to_string().as_bytes(),
+            )
+            .expect("fb");
+            let state_id = w.state_channel_id();
+            let mut rank0 = Vec::new();
+            for m in reader
+                .recover_messages_on_topic("__cerulion/state")
+                .expect("state")
+            {
+                let m = m.expect("m");
+                let h = StateRecordHeader::from_bytes(
+                    m.data.first_chunk::<STATE_RECORD_HEADER_SIZE>().unwrap(),
+                );
+                if h.rank == 0 {
+                    rank0.push(m.data.to_vec());
+                }
+            }
+            w.write_chunk(|c| {
+                for s in &rank0 {
+                    c.write_message(state_id, 0, 1_000, 1_000, &[s])?;
+                }
+                for _ in 0..duplicates {
+                    for s in &rank0 {
+                        c.write_message(state_id, 0, 1_000, 1_000, &[s])?;
+                    }
+                }
+                Ok(())
+            })
+            .expect("chunk");
+            w.finalize().expect("finalize");
+            let json = bag_info_json(&path, None).expect("json");
+            let v: serde_json::Value = serde_json::from_str(&json).expect("parse");
+            let status = v["replayability"]["resume_saved_window"]["status"]
+                .as_str()
+                .unwrap_or("")
+                .to_string();
+            let reason = v["replayability"]["resume_saved_window"]["reason"]
+                .as_str()
+                .unwrap_or("")
+                .to_string();
+            if status != "unsupported" || !reason.contains("2 worker ranks") {
+                failures.push(format!("{name}: resume {status}: {reason}"));
+            }
+            std::fs::remove_dir_all(&dir).ok();
+        }
+        assert!(failures.is_empty(), "{failures:#?}");
+    }
 }

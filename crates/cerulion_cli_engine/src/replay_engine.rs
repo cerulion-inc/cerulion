@@ -9242,6 +9242,19 @@ fn resolve_resume_inner(
                 .into());
             }
             Err(crate::replay_state::InspectAnchorError::BoundExceeded(msg)) => {
+                // The multi-worker free-run refusal below does not read the
+                // anchor records, so it still decides when they exceed the
+                // bound.
+                let arc_node_ids: Vec<Arc<str>> =
+                    node_ids.iter().map(|s| Arc::from(s.as_str())).collect();
+                let rank_tables = load_rank_tables(trace, arc_node_ids)?;
+                if coordination == CoordinationMode::FreeRun && rank_tables.len() > 1 {
+                    return Err(ReplayError::FreeRunResumeUnsupported {
+                        first_step: first.step,
+                        ranks: rank_tables.len(),
+                    }
+                    .into());
+                }
                 return Err(InspectResumeError::BoundExceeded(msg));
             }
         }
