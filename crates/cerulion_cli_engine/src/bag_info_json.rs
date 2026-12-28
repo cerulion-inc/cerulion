@@ -7282,4 +7282,228 @@ mod tests {
             "bound-exceeded unknown must not recommend --verify"
         );
     }
+    #[test]
+    fn r8_inspection_bound_exceeded_still_reports_later_gate_refusal() {
+        use cerulion_bag::{BagWriter, BagWriterConfig, TopicSchema};
+        use cerulion_core::state_ring::{
+            encode_record, StateRecordHeader, RECORD_KIND_FINAL_V2, STATE_RECORD_FORMAT_VERSION,
+        };
+        use cerulion_core::trace_ring::{
+            TraceRingRecord, RECORD_TYPE_FIRE, RECORD_TYPE_STEP_BOUNDARY,
+        };
+        use cerulion_core::wire::WireHeader;
+
+        let graph = "prefix: obstacle_avoidance\nnodes:\n- id: laser_scanner\n  type: laser_scanner\n  inputs: []\n  outputs:\n  - name: scan\n    schema: sensor_msgs/LaserScan\n    max_slice_len: 4096\n- id: safety_controller\n  type: safety_controller\n  inputs:\n  - name: scan\n    source: laser_scanner/scan\n  outputs:\n  - name: linear_velocity\n    schema: geometry_msgs/Vector3\n";
+        let recorder = serde_json::json!({"coordination": "lockstep", "node_external": {"laser_scanner": false, "safety_controller": false}, "trace_format": 13});
+        let manifest = serde_json::json!({"rank": 0, "node_ids": ["laser_scanner", "safety_controller"], "inputs": {"laser_scanner": [], "safety_controller": ["scan"]}});
+        let coverage = serde_json::json!({"version": 1, "window_capture": true, "enumerated": true, "all_channels_exact": true, "replay_grade": "full", "rings_declared": 1, "tapped": {"/obstacle_avoidance/laser_scanner/scan": {"source": "declared", "frames_recorded": 4, "attached_late": false, "schema_source": "declared"}, "/obstacle_avoidance/safety_controller/linear_velocity": {"source": "declared", "frames_recorded": 4, "attached_late": false, "schema_source": "declared"}}, "untapped": {}});
+        let state_coverage = serde_json::json!({"version": 2, "armed": {"tag": "cer_run_r8", "cadence_steps": 750, "first_anchor_step": 0}, "rings_declared": 1, "ring_ranks": {"/cer_rg_r8": 0}, "state_record_format_version": 1, "records": 2, "nodes": {"laser_scanner": {"ring": "/cer_rg_r8", "node_idx": 0, "anchors_complete": 1, "last_complete_step": 750, "bytes": 8}, "safety_controller": {"ring": "/cer_rg_r8", "node_idx": 1, "anchors_complete": 1, "last_complete_step": 750, "bytes": 8}}});
+        let flashback = serde_json::json!({"version": 1, "causes": [{"kind": "manual", "subject": "", "detail": "test"}], "anchor_target_ns": 751_000_000u64, "anchor": {"embedded": true, "step": 750, "nodes": 2, "complete": 2, "records": 2, "resimmable": true}});
+
+        let build = |name: &str, duplicates: usize, extra_topic: bool| {
+            let dir_path =
+                std::env::temp_dir().join(format!("r8_bound_{name}_{}", std::process::id()));
+            std::fs::create_dir_all(&dir_path).expect("mkdir");
+            let path = dir_path.join("bag.mcap");
+            let scan_hash = 0x5555_6666_7777_8888_u64;
+            let vel_hash = 0x1111_2222_3333_4444_u64;
+            let mut topics = vec![
+                TopicSchema {
+                    topic: "/obstacle_avoidance/laser_scanner/scan".to_string(),
+                    schema_name: "sensor_msgs/LaserScan".to_string(),
+                    schema_hash: scan_hash,
+                    wire_fixed_size: 8,
+                },
+                TopicSchema {
+                    topic: "/obstacle_avoidance/safety_controller/linear_velocity".to_string(),
+                    schema_name: "geometry_msgs/Vector3".to_string(),
+                    schema_hash: vel_hash,
+                    wire_fixed_size: 8,
+                },
+            ];
+            if extra_topic {
+                topics.push(TopicSchema {
+                    topic: "/r8/unmodelled".to_string(),
+                    schema_name: "sensor_msgs/LaserScan".to_string(),
+                    schema_hash: scan_hash,
+                    wire_fixed_size: 8,
+                });
+            }
+            let mut w =
+                BagWriter::create(&path, BagWriterConfig::default(), &topics).expect("create");
+            for (att, media, bytes) in [
+                ("graph.yaml", "application/yaml", graph.as_bytes().to_vec()),
+                (
+                    "__cerulion/recorder.json",
+                    "application/json",
+                    recorder.to_string().into_bytes(),
+                ),
+                (
+                    "__cerulion/trace_manifest_rank0.json",
+                    "application/json",
+                    manifest.to_string().into_bytes(),
+                ),
+                (
+                    "__cerulion/record_coverage.json",
+                    "application/json",
+                    coverage.to_string().into_bytes(),
+                ),
+                (
+                    "__cerulion/state_coverage.json",
+                    "application/json",
+                    state_coverage.to_string().into_bytes(),
+                ),
+                (
+                    "__cerulion/flashback.json",
+                    "application/json",
+                    flashback.to_string().into_bytes(),
+                ),
+            ] {
+                w.write_attachment(att, media, 0, 0, &bytes)
+                    .expect("attachment");
+            }
+            let trace_id = w.scheduler_trace_channel_id();
+            let state_id = w.state_channel_id();
+            let frame = |hash: u64, seq: u32, ts: u64| {
+                let mut buf = vec![0u8; WireHeader::SIZE + 8];
+                let mut hdr = WireHeader::new(hash, seq, ts);
+                hdr.total_size = buf.len() as u32;
+                hdr.write_to_buf(&mut buf);
+                buf
+            };
+            let trace = |step: u64, ts: u64, node: u32, level: u32, kind: u32| {
+                TraceRingRecord {
+                    step,
+                    fire_time_ns: ts,
+                    duration_ns: 0,
+                    node_idx: node,
+                    global_level: level,
+                    record_type: kind,
+                    reserved: 0,
+                }
+                .as_bytes()
+            };
+            let state = |node: u32| {
+                encode_record(
+                    &StateRecordHeader {
+                        run_id: 7,
+                        step: 750,
+                        node_idx: node,
+                        part: 0,
+                        kind: RECORD_KIND_FINAL_V2,
+                        len: 8,
+                        rank: 0,
+                        format_version: STATE_RECORD_FORMAT_VERSION,
+                    },
+                    &[node as u8; 8],
+                )
+                .to_vec()
+            };
+            w.write_chunk(|c| {
+                for step in 751u64..=754 {
+                    let ts = step * 1_000_000;
+                    c.write_message(
+                        trace_id,
+                        0,
+                        ts,
+                        ts,
+                        &[&trace(step, ts, 0, 0, RECORD_TYPE_FIRE)],
+                    )?;
+                    c.write_message(
+                        trace_id,
+                        0,
+                        ts,
+                        ts,
+                        &[&trace(step, ts, 1, 1, RECORD_TYPE_FIRE)],
+                    )?;
+                    c.write_message(
+                        trace_id,
+                        0,
+                        ts,
+                        ts,
+                        &[&trace(step, ts, 0, 0, RECORD_TYPE_STEP_BOUNDARY)],
+                    )?;
+                    c.write_message(
+                        "/obstacle_avoidance/laser_scanner/scan",
+                        step as u32,
+                        ts,
+                        ts,
+                        &[&frame(scan_hash, step as u32, ts)],
+                    )?;
+                    c.write_message(
+                        "/obstacle_avoidance/safety_controller/linear_velocity",
+                        step as u32,
+                        ts,
+                        ts,
+                        &[&frame(vel_hash, step as u32, ts)],
+                    )?;
+                }
+                if extra_topic {
+                    let ts = 752_000_000;
+                    c.write_message("/r8/unmodelled", 0, ts, ts, &[&frame(scan_hash, 0, ts)])?;
+                }
+                for node in 0..2 {
+                    c.write_message(state_id, node, 1_000, 1_000, &[&state(node)])?;
+                }
+                for _ in 0..duplicates {
+                    for node in 0..2 {
+                        c.write_message(state_id, node, 1_000, 1_000, &[&state(node)])?;
+                    }
+                }
+                Ok(())
+            })
+            .expect("write chunk");
+            w.finalize().expect("finalize");
+            (dir_path, path)
+        };
+
+        let over = crate::replay_state::INSPECT_ITEM_BOUND / 2 + 1;
+        let mut failures = Vec::new();
+        for (name, duplicates, extra, want_status, want_code) in [
+            (
+                "over_bound_with_unmodelled_topic",
+                over,
+                true,
+                "unsupported",
+                Some("replay_precheck_refused"),
+            ),
+            (
+                "over_bound",
+                over,
+                false,
+                "unknown",
+                Some("inspection_bound_exceeded"),
+            ),
+            (
+                "under_bound_with_unmodelled_topic",
+                0,
+                true,
+                "unsupported",
+                None,
+            ),
+        ] {
+            let (dir_path, path) = build(name, duplicates, extra);
+            let json = bag_info_json(&path, None).expect("bag info json");
+            let v: serde_json::Value = serde_json::from_str(&json).expect("json");
+            let status = v["replayability"]["resume_saved_window"]["status"]
+                .as_str()
+                .unwrap_or("")
+                .to_string();
+            let code = v["limiting_reason"]["code"].as_str().map(str::to_string);
+            println!(
+                "R8 {name}: resume {status} limiting {code:?} reason {}",
+                v["replayability"]["resume_saved_window"]["reason"]
+                    .as_str()
+                    .unwrap_or("")
+            );
+            if status != want_status || want_code.is_some_and(|want| code.as_deref() != Some(want))
+            {
+                failures.push(format!(
+                    "{name}: resume {status} limiting {code:?}, want {want_status} {want_code:?}"
+                ));
+            }
+            std::fs::remove_dir_all(&dir_path).ok();
+        }
+        assert!(failures.is_empty(), "{failures:#?}");
+    }
 }

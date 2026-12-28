@@ -7687,6 +7687,7 @@ pub(crate) fn precheck_bag_for_resim(
     let driver_stamp = recorder.and_then(|r| r.driver_stamp.as_ref());
     let drivers: BTreeSet<String> = driver_stamp.map(DriverStamp::drivers).unwrap_or_default();
 
+    let mut bound_exceeded = false;
     let skipped_prefix = match resolve_resume_for_inspect(
         config,
         &trace,
@@ -7706,8 +7707,11 @@ pub(crate) fn precheck_bag_for_resim(
         }
         Ok(None) => BTreeMap::new(),
         Err(InspectResumeError::BoundExceeded(msg)) => {
+            // Resume is unknown, but the later gates that do not read the
+            // bounded lists still run, and a refusal from one of them wins.
             out.resume_unknown = Some(("inspection_bound_exceeded".to_string(), msg));
-            return out;
+            bound_exceeded = true;
+            BTreeMap::new()
         }
         Err(InspectResumeError::Replay(e)) => {
             // When `node_external` is absent in `recorder.json`, replay's
@@ -7744,7 +7748,8 @@ pub(crate) fn precheck_bag_for_resim(
                     }
                     Err(InspectResumeError::BoundExceeded(msg)) => {
                         out.resume_unknown = Some(("inspection_bound_exceeded".to_string(), msg));
-                        return out;
+                        bound_exceeded = true;
+                        BTreeMap::new()
                     }
                     Err(InspectResumeError::Replay(_)) => {
                         out.resume_refusal = Some(e.to_string());
@@ -7868,15 +7873,23 @@ pub(crate) fn precheck_bag_for_resim(
         }
     }
 
-    if let Err(e) = validate_recording_consistency(
-        &trace,
-        rank_count,
-        &classes.produced,
-        &recorded_messages,
-        &skipped_prefix,
-        neutral_covered.as_ref(),
-        &producing_rank,
-    ) {
+    // Checks 3 and 4 skip each topic's `skipped_prefix` frames, which a
+    // bounded inspection did not establish. Over the bound, run only the
+    // trace checks (1 and 2), which do not depend on the resume.
+    let consistency = if bound_exceeded {
+        validate_recording_trace_order(&trace, rank_count)
+    } else {
+        validate_recording_consistency(
+            &trace,
+            rank_count,
+            &classes.produced,
+            &recorded_messages,
+            &skipped_prefix,
+            neutral_covered.as_ref(),
+            &producing_rank,
+        )
+    };
+    if let Err(e) = consistency {
         out.refusal = Some(e.to_string());
         return out;
     }
@@ -28689,46 +28702,12 @@ fn validate_stop_records(
 /// on multi-fault bags. Per-topic FIRST faults are collected during the walk
 /// and reported in `produced` order — the precedence a per-topic loop
 /// would give.
-fn validate_recording_consistency(
+/// Checks 1 and 2 of [`validate_recording_consistency`]: FIRE records
+/// non-decreasing in (step, global_level) per rank, and each FIRE at or before
+/// its own rank's step boundary. Neither reads the resume's skipped prefix.
+fn validate_recording_trace_order(
     trace: &RecordedTrace,
     rank_count: usize,
-    produced: &[String],
-    recorded_messages: &RecordedMessages,
-    // Per topic, the leading recorded frames a mid-run resume
-    // does not reproduce. Empty on a from-start replay, where every check below
-    // runs over exactly the frames it always has.
-    skipped_prefix: &BTreeMap<String, usize>,
-    // The last instant this bag's covered range reaches — DECLARED
-    // by a Flashback capture, or DERIVED for a multi-rank lockstep
-    // bag as rank 0's last boundary target (its frames and its k per-rank
-    // trace rings are cut independently at shutdown, so a surviving rank's
-    // final-step frames can out-run the authoritative stream the boundary
-    // gate already tolerates being out-run). `None` for every SINGLE-RANK
-    // `--record` bag — and then checks 3+4 run over exactly the frames they
-    // always have, which is the point: on a single-rank continuous recording
-    // the frames and the trace are written by ONE thread from ONE batch, so a
-    // frame past the last boundary there is genuine corruption.
-    //
-    // The WHOLE resolved range, not just its `through_ns`:
-    // the check-3 skip below is gated on membership in `covered.trailing`, the
-    // ONE map that also drives the diff deduction and the report, so the three
-    // cannot disagree (which is why the range itself is passed rather than two
-    // values that could drift apart). A topic outside the map (a rank-0-owned
-    // or unattributable topic under a DERIVED range) is judged at full
-    // strength even past `through_ns`. For a DECLARED range the gating is
-    // unchanged from before derived ranges existed (every produced topic with a
-    // beyond-range frame is in the map; one without such frames never
-    // triggers the skip condition anyway).
-    covered: Option<&CoveredRange>,
-    // Which rank's boundary stream check 3 resolves a
-    // produced topic's frame stamps against. EMPTY (and never consulted) under
-    // `CoordinationMode::Lockstep`, where rank 0's targets are authoritative for
-    // every topic; under `FreeRun` it carries an entry for EVERY produced topic
-    // — `Some(rank)` when this bag's manifests name its producer, `None` when
-    // they do not, in which case check 3 is SKIPPED for that topic with a loud
-    // per-topic warn rather than joined against rank 0. See
-    // [`produced_topic_ranks`].
-    producing_rank: &BTreeMap<String, ProducingRank>,
 ) -> Result<(), ReplayError> {
     // The `(rank N)` suffix is appended only for multi-rank bags, keeping
     // single-rank messages byte-identical to the rank-less form.
@@ -28855,6 +28834,52 @@ fn validate_recording_consistency(
         index += 1;
         Ok(())
     })?;
+
+    Ok(())
+}
+
+fn validate_recording_consistency(
+    trace: &RecordedTrace,
+    rank_count: usize,
+    produced: &[String],
+    recorded_messages: &RecordedMessages,
+    // Per topic, the leading recorded frames a mid-run resume
+    // does not reproduce. Empty on a from-start replay, where every check below
+    // runs over exactly the frames it always has.
+    skipped_prefix: &BTreeMap<String, usize>,
+    // The last instant this bag's covered range reaches - DECLARED
+    // by a Flashback capture, or DERIVED for a multi-rank lockstep
+    // bag as rank 0's last boundary target (its frames and its k per-rank
+    // trace rings are cut independently at shutdown, so a surviving rank's
+    // final-step frames can out-run the authoritative stream the boundary
+    // gate already tolerates being out-run). `None` for every SINGLE-RANK
+    // `--record` bag - and then checks 3+4 run over exactly the frames they
+    // always have, which is the point: on a single-rank continuous recording
+    // the frames and the trace are written by ONE thread from ONE batch, so a
+    // frame past the last boundary there is genuine corruption.
+    //
+    // The WHOLE resolved range, not just its `through_ns`:
+    // the check-3 skip below is gated on membership in `covered.trailing`, the
+    // ONE map that also drives the diff deduction and the report, so the three
+    // cannot disagree (which is why the range itself is passed rather than two
+    // values that could drift apart). A topic outside the map (a rank-0-owned
+    // or unattributable topic under a DERIVED range) is judged at full
+    // strength even past `through_ns`. For a DECLARED range the gating is
+    // unchanged from before derived ranges existed (every produced topic with a
+    // beyond-range frame is in the map; one without such frames never
+    // triggers the skip condition anyway).
+    covered: Option<&CoveredRange>,
+    // Which rank's boundary stream check 3 resolves a
+    // produced topic's frame stamps against. EMPTY (and never consulted) under
+    // `CoordinationMode::Lockstep`, where rank 0's targets are authoritative for
+    // every topic; under `FreeRun` it carries an entry for EVERY produced topic
+    // - `Some(rank)` when this bag's manifests name its producer, `None` when
+    // they do not, in which case check 3 is SKIPPED for that topic with a loud
+    // per-topic warn rather than joined against rank 0. See
+    // [`produced_topic_ranks`].
+    producing_rank: &BTreeMap<String, ProducingRank>,
+) -> Result<(), ReplayError> {
+    validate_recording_trace_order(trace, rank_count)?;
 
     // 3 + 4. Frames on graph-produced topics vs the boundary targets +
     // per-topic monotonicity — ONE user-frame walk, per-topic state, faults

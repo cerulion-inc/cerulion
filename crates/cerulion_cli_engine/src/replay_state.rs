@@ -978,6 +978,11 @@ fn read_resume_anchors_for_step_with_stats(
 }
 
 #[derive(Debug)]
+enum LaterStepState {
+    Open { next_part: u32 },
+    Voided,
+}
+
 enum TargetAnchorState {
     Open { next_part: u32, buf: Vec<u8> },
     Voided,
@@ -994,7 +999,9 @@ struct TargetStepAssembler {
     discarded: u64,
     open: BTreeMap<(u64, u32), TargetAnchorState>,
     completed: BTreeMap<(u64, u32), u64>,
-    non_target_progress: BTreeMap<(u64, u32), (u64, u32)>,
+    /// Part sequence of each anchor above `target_step`, keyed like
+    /// `StateAssembler::open` by `(run_id, step, node_idx)`. No payloads.
+    later_steps: BTreeMap<(u64, u64, u32), LaterStepState>,
 }
 
 impl TargetStepAssembler {
@@ -1005,7 +1012,7 @@ impl TargetStepAssembler {
             discarded: 0,
             open: BTreeMap::new(),
             completed: BTreeMap::new(),
-            non_target_progress: BTreeMap::new(),
+            later_steps: BTreeMap::new(),
         }
     }
 
@@ -1020,6 +1027,65 @@ impl TargetStepAssembler {
     fn note_completed(&mut self, run_id: u64, step: u64, node_idx: u32) {
         let slot = self.completed.entry((run_id, node_idx)).or_insert(step);
         *slot = (*slot).max(step);
+    }
+
+    /// Mirror `StateAssembler::feed` for a record above `target_step`, keeping
+    /// only its part sequence, and note the anchor when it completes.
+    fn track_later_step(
+        &mut self,
+        header: &cerulion_core::state_ring::StateRecordHeader,
+        node_key: (u64, u32),
+    ) {
+        use cerulion_core::state_ring::{
+            RECORD_KIND_FINAL_V2, RECORD_KIND_SKIP_V2, STATE_RECORD_PAYLOAD,
+        };
+        let key = (header.run_id, header.step, header.node_idx);
+        if header.kind == RECORD_KIND_SKIP_V2 {
+            self.later_steps.remove(&key);
+            return;
+        }
+        let is_final = header.kind == RECORD_KIND_FINAL_V2;
+        let full_chunk = header.len as usize == STATE_RECORD_PAYLOAD;
+        match self.later_steps.get(&key) {
+            None => {
+                if header.part != 0 || (!is_final && !full_chunk) {
+                    if !is_final {
+                        self.later_steps.insert(key, LaterStepState::Voided);
+                    }
+                } else if is_final {
+                    self.note_completed(header.run_id, header.step, node_key.1);
+                } else {
+                    self.later_steps
+                        .insert(key, LaterStepState::Open { next_part: 1 });
+                }
+            }
+            Some(LaterStepState::Voided) => {
+                if is_final {
+                    self.later_steps.remove(&key);
+                }
+            }
+            Some(&LaterStepState::Open { next_part }) => {
+                if header.part != next_part {
+                    if is_final {
+                        self.later_steps.remove(&key);
+                    } else {
+                        self.later_steps.insert(key, LaterStepState::Voided);
+                    }
+                } else if !is_final && !full_chunk {
+                    self.later_steps.insert(key, LaterStepState::Voided);
+                } else if is_final {
+                    self.later_steps.remove(&key);
+                    self.note_completed(header.run_id, header.step, node_key.1);
+                } else {
+                    self.later_steps.insert(
+                        key,
+                        LaterStepState::Open {
+                            next_part: next_part + 1,
+                        },
+                    );
+                }
+            }
+        }
     }
 
     fn feed(
@@ -1058,42 +1124,13 @@ impl TargetStepAssembler {
         let key = (header.run_id, header.node_idx);
 
         // Non-target steps: never copy or buffer payloads and never grow `open`.
-        // Still advance completion precedence when a later step (> target_step)
-        // completes for a `(run_id, node_idx)` that already completed `target_step`.
+        // Their records still drive completion precedence exactly as in
+        // `StateAssembler`: only a step above `target_step` can make the newest
+        // completed step differ from `target_step`, so track each such anchor's
+        // part sequence (without its payload) and note it when it completes.
         if header.step != self.target_step {
-            if header.step > self.target_step && self.completed.get(&key) == Some(&self.target_step)
-            {
-                let is_final = header.kind == RECORD_KIND_FINAL_V2;
-                if header.kind == RECORD_KIND_SKIP_V2 {
-                    if let Some(&(s, _)) = self.non_target_progress.get(&key) {
-                        if s == header.step {
-                            self.non_target_progress.remove(&key);
-                        }
-                    }
-                } else if header.part == 0 {
-                    if is_final {
-                        self.non_target_progress.remove(&key);
-                        self.note_completed(header.run_id, header.step, header.node_idx);
-                    } else if header.len as usize == STATE_RECORD_PAYLOAD {
-                        self.non_target_progress.insert(key, (header.step, 1));
-                    } else {
-                        self.non_target_progress.remove(&key);
-                    }
-                } else if let Some(&(s, expected)) = self.non_target_progress.get(&key) {
-                    if s == header.step && header.part == expected {
-                        if is_final {
-                            self.non_target_progress.remove(&key);
-                            self.note_completed(header.run_id, header.step, header.node_idx);
-                        } else if header.len as usize == STATE_RECORD_PAYLOAD {
-                            self.non_target_progress
-                                .insert(key, (header.step, expected + 1));
-                        } else {
-                            self.non_target_progress.remove(&key);
-                        }
-                    } else if s == header.step {
-                        self.non_target_progress.remove(&key);
-                    }
-                }
+            if header.step > self.target_step {
+                self.track_later_step(&header, key);
             }
             return Ok(None);
         }
@@ -3495,5 +3532,171 @@ mod tests {
                 panic!("expected BoundExceeded, got Refused({r})");
             }
         }
+    }
+    #[test]
+    fn r8_inspect_anchor_facts_match_replay_for_reordered_checkpoints() {
+        use cerulion_core::state_ring::{
+            encode_record, StateRecordHeader, RECORD_KIND_CHUNK_V2, RECORD_KIND_FINAL_V2,
+            RECORD_KIND_SKIP_V2, STATE_RECORD_FORMAT_VERSION, STATE_RECORD_PAYLOAD,
+        };
+        // (step, part, kind, payload len)
+        type Rec = (u64, u32, u32, usize);
+        let chunk = RECORD_KIND_CHUNK_V2;
+        let fin = RECORD_KIND_FINAL_V2;
+        let skip = RECORD_KIND_SKIP_V2;
+        let full = STATE_RECORD_PAYLOAD;
+        let cases: Vec<(&str, Vec<Rec>)> = vec![
+            (
+                "later,target,skip",
+                vec![(751, 0, fin, 8), (750, 0, fin, 8), (750, 0, skip, 4)],
+            ),
+            (
+                "target,later,skip",
+                vec![(750, 0, fin, 8), (751, 0, fin, 8), (750, 0, skip, 4)],
+            ),
+            ("target,skip", vec![(750, 0, fin, 8), (750, 0, skip, 4)]),
+            ("later,skip", vec![(751, 0, fin, 8), (750, 0, skip, 4)]),
+            (
+                "skip,target,later",
+                vec![(750, 0, skip, 4), (750, 0, fin, 8), (751, 0, fin, 8)],
+            ),
+            (
+                "later multipart started before target,target,skip",
+                vec![
+                    (751, 0, chunk, full),
+                    (750, 0, fin, 8),
+                    (751, 1, fin, 8),
+                    (750, 0, skip, 4),
+                ],
+            ),
+            (
+                "two later steps interleaved before target,target,skip",
+                vec![
+                    (751, 0, chunk, full),
+                    (752, 0, chunk, full),
+                    (750, 0, fin, 8),
+                    (752, 1, fin, 8),
+                    (751, 1, fin, 8),
+                    (750, 0, skip, 4),
+                ],
+            ),
+            (
+                "later torn before target,target,skip",
+                vec![
+                    (751, 0, chunk, full),
+                    (751, 5, chunk, full),
+                    (750, 0, fin, 8),
+                    (751, 6, fin, 8),
+                    (750, 0, skip, 4),
+                ],
+            ),
+            (
+                "later skipped before target,target,skip",
+                vec![
+                    (751, 0, chunk, full),
+                    (751, 0, skip, 4),
+                    (750, 0, fin, 8),
+                    (751, 1, fin, 8),
+                    (750, 0, skip, 4),
+                ],
+            ),
+            (
+                "earlier,later,target,skip",
+                vec![
+                    (749, 0, fin, 8),
+                    (751, 0, fin, 8),
+                    (750, 0, fin, 8),
+                    (750, 0, skip, 4),
+                ],
+            ),
+        ];
+        let mut mismatches = Vec::new();
+        for (name, records) in cases {
+            let mut cov = coverage(&[("alpha", Some(0))], 1);
+            cov.ring_ranks = BTreeMap::from([("r0".into(), 0)]);
+            let dir = tempfile::tempdir().expect("tempdir");
+            let path = dir.path().join("r8_reorder.mcap");
+            {
+                let mut w = cerulion_bag::BagWriter::create(
+                    &path,
+                    cerulion_bag::BagWriterConfig::default(),
+                    &[],
+                )
+                .expect("create bag");
+                w.write_attachment(
+                    STATE_COVERAGE_ATTACHMENT,
+                    "application/json",
+                    0,
+                    0,
+                    serde_json::to_string(&cov)
+                        .expect("serialize coverage")
+                        .as_bytes(),
+                )
+                .expect("write coverage");
+                w.write_attachment(
+                    "__cerulion/trace_manifest_rank0.json",
+                    "application/json",
+                    0,
+                    0,
+                    &serde_json::to_vec(&serde_json::json!({"rank": 0, "node_ids": ["alpha"]}))
+                        .expect("serialize rank0"),
+                )
+                .expect("write rank0");
+                let state_id = w.state_channel_id();
+                w.write_chunk(|c| {
+                    for (i, &(step, part, kind, len)) in records.iter().enumerate() {
+                        let payload: Vec<u8> = if kind == skip {
+                            vec![1, 0, 0, 0]
+                        } else {
+                            vec![step as u8; len]
+                        };
+                        let rec = encode_record(
+                            &StateRecordHeader {
+                                run_id: 7,
+                                step,
+                                node_idx: 0,
+                                part,
+                                kind,
+                                len: payload.len() as u32,
+                                rank: 0,
+                                format_version: STATE_RECORD_FORMAT_VERSION,
+                            },
+                            &payload,
+                        );
+                        c.write_message(state_id, i as u32, 1_000, 1_000, &[&rec])?;
+                    }
+                    Ok(())
+                })
+                .expect("write records");
+                w.finalize().expect("finalize");
+            }
+            let reader = BagReader::open(&path).expect("open");
+            let replay = read_resume_anchors(&reader).expect("replay read");
+            let replay_facts: Vec<String> = replay
+                .facts
+                .iter()
+                .filter(|f| f.step == 750)
+                .map(|f| format!("{:?}", f.outcome))
+                .collect();
+            let inspect = read_resume_anchors_for_step(&reader, 750).expect("inspect read");
+            let inspect_facts: Vec<String> = inspect
+                .facts
+                .iter()
+                .map(|f| format!("{:?}", f.outcome))
+                .collect();
+            println!("R8 {name}: replay {replay_facts:?} inspect {inspect_facts:?}");
+            if replay_facts != inspect_facts
+                || inspect.facts.iter().any(|f| f.step != 750)
+                || replay.blobs_at(7, 750) != inspect.blobs_at(7, 750)
+            {
+                mismatches.push(format!(
+                    "{name}: replay {replay_facts:?} inspect {inspect_facts:?}"
+                ));
+            }
+        }
+        assert!(
+            mismatches.is_empty(),
+            "inspection facts must match replay facts at the target step: {mismatches:#?}"
+        );
     }
 }
