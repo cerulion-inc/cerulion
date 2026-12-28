@@ -183,6 +183,68 @@ fn launch_verb_inherits_exit_code_and_forwards_args() {
     assert_eq!(line(&lines, "rmw"), "rmw_cerulion");
 }
 
+/// Concurrent `cerulion ros2 run` invocations against a fresh HOME must all
+/// succeed without racing on `~/.cerulion/ros2/prefix-*` creation.
+#[test]
+fn concurrent_ros2_run_invocations_do_not_clash_on_prefix_staging() {
+    for round in 0..8 {
+        let sb = Sandbox::new();
+        let reports: Vec<PathBuf> = (0..6)
+            .map(|i| sb.root.path().join(format!("report-{round}-{i}.txt")))
+            .collect();
+        let children: Vec<_> = reports
+            .iter()
+            .map(|report| {
+                sb.command(&["ros2", "run", "demo_nodes_cpp", "talker"])
+                    .env("CER_TEST_REPORT", report)
+                    .spawn()
+                    .expect("spawn cerulion")
+            })
+            .collect();
+
+        for (i, mut child) in children.into_iter().enumerate() {
+            let status = child.wait().expect("wait cerulion");
+            assert!(
+                status.success(),
+                "concurrent ros2 run #{i} failed in round {round}: {status}"
+            );
+        }
+
+        let staging_root = sb.home.join(".cerulion").join("ros2");
+        let entries: Vec<_> = std::fs::read_dir(&staging_root)
+            .expect("read staging root")
+            .map(|e| e.expect("entry").file_name())
+            .collect();
+        assert_eq!(
+            entries.len(),
+            1,
+            "expected exactly one staged prefix in round {round}, got {entries:?}"
+        );
+
+        let mut expected_ament: Option<String> = None;
+        for report in &reports {
+            let lines: Vec<String> = std::fs::read_to_string(report)
+                .expect("read child report")
+                .lines()
+                .map(str::to_string)
+                .collect();
+            let ament = line(&lines, "ament").to_string();
+            assert!(Path::new(&ament).starts_with(&staging_root));
+            if let Some(ref prev) = expected_ament {
+                assert_eq!(&ament, prev);
+            } else {
+                expected_ament = Some(ament);
+            }
+        }
+        let ament = expected_ament.expect("at least one report");
+        assert_eq!(
+            std::fs::read_link(Path::new(&ament).join("lib").join("librmw_cerulion.so"))
+                .expect("staged symlink"),
+            sb.lib_dir.join("librmw_cerulion.so")
+        );
+    }
+}
+
 /// THE forwarding pin: a LEADING hyphenated token after the verb reaches
 /// `ros2` untouched on BOTH verbs — `--prefix` and `-s` are ros2's flags,
 /// and only the raw-argv intercept (clap never sees these argv) can forward
