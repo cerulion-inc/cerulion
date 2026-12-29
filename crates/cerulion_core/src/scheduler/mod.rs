@@ -2030,6 +2030,9 @@ pub struct Scheduler {
     /// nothing is inside a tick, so no pair can dwell). Bumped once in
     /// [`Self::begin_step`].
     wedge_page: Option<Arc<dyn WedgeMarker>>,
+    /// Set once [`Self::restore_period_schedule`] is called so `run_live`'s
+    /// first-entry `RealClock` re-baseline never overwrites a restored schedule.
+    period_schedule_restored: bool,
 }
 
 /// What the scheduler needs of a cross-process wedge page.
@@ -2172,6 +2175,7 @@ impl Scheduler {
             replay_paused_nodes: Vec::new(),
             replay_pauses_armed: false,
             wedge_page: None,
+            period_schedule_restored: false,
         }
     }
 
@@ -2203,6 +2207,7 @@ impl Scheduler {
             replay_paused_nodes: Vec::new(),
             replay_pauses_armed: false,
             wedge_page: None,
+            period_schedule_restored: false,
         }
     }
 
@@ -2245,6 +2250,7 @@ impl Scheduler {
             replay_paused_nodes: Vec::new(),
             replay_pauses_armed: false,
             wedge_page: None,
+            period_schedule_restored: false,
         }
     }
 
@@ -2281,6 +2287,7 @@ impl Scheduler {
             replay_paused_nodes: Vec::new(),
             replay_pauses_armed: false,
             wedge_page: None,
+            period_schedule_restored: false,
         }
     }
 
@@ -3786,6 +3793,7 @@ impl Scheduler {
     /// un-named node's deadline is exactly one interval up and the pull-back is
     /// a no-op by construction.
     pub fn restore_period_schedule(&mut self, baselines: &std::collections::BTreeMap<String, u64>) {
+        self.period_schedule_restored = true;
         let now = self.clock.now_ns();
         for (node_id, node) in self.nodes.iter_mut() {
             let TriggerPolicy::Period { interval, .. } = &node.policy else {
@@ -3900,6 +3908,37 @@ impl Scheduler {
     /// ONCE that an armed-for-`run_live` epoch is being stepped past.
     pub(crate) fn steps_begun(&self) -> u64 {
         self.steps_begun
+    }
+
+    /// Whether this scheduler runs on a wall-time `RealClock` (excluding
+    /// `VirtualClock`, `Barrier`, and `ExternalClock`).
+    pub(crate) fn is_real_clock(&self) -> bool {
+        matches!(
+            &self.clock,
+            ClockInner::Real(c) if c.ext_ns().is_none() && c.virt_ns().is_none()
+        )
+    }
+
+    /// Whether [`Self::restore_period_schedule`] has been applied.
+    pub(crate) fn period_schedule_restored(&self) -> bool {
+        self.period_schedule_restored
+    }
+
+    /// Re-anchor every `Period` node's `next_fire_ns` to `anchor + interval`
+    /// (reading `self.clock.now_ns()` when `anchor_ns` is `None`).
+    ///
+    /// Called at the end of `GraphRuntime::build_with_scheduler` (after every
+    /// node's transport resources, liveliness watches, and doorbells are wired)
+    /// and at first `run_live` entry for `RealClock` builds so bring-up time
+    /// never replays as a step-1 catch-up burst. Under `VirtualClock`
+    /// (`now_ns() == 0` at build) this is a no-op (`0 + interval`).
+    pub(crate) fn rebaseline_period_deadlines(&mut self, anchor_ns: Option<u64>) {
+        let anchor = anchor_ns.unwrap_or_else(|| self.clock.now_ns());
+        for node in self.nodes.values_mut() {
+            if let TriggerPolicy::Period { interval, .. } = &node.policy {
+                node.next_fire_ns = Some(anchor.saturating_add(interval.as_nanos() as u64));
+            }
+        }
     }
 
     // hot-path-alloc-ok-fn: cold: the refusal text of a build-time placement check

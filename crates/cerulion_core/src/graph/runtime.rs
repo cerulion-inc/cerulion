@@ -10868,6 +10868,13 @@ impl GraphRuntime {
             }
         }
 
+        // Re-anchor every Period node to build completion (after all nodes'
+        // transport resources, liveliness watches, and doorbells are wired) so
+        // earlier-loop Period nodes never accumulate catch-up debt while later
+        // nodes finish bring-up on a RealClock. Under VirtualClock (now_ns == 0)
+        // this is a no-op.
+        scheduler.rebaseline_period_deadlines(None);
+
         Ok(Self {
             config,
             scheduler,
@@ -16685,6 +16692,22 @@ impl GraphRuntime {
             SharedStart::Missed { .. } | SharedStart::Unarmed => None,
         };
         self.place_pending_live_epoch(placed_at)?;
+        // Under RealClock, re-anchor Period deadlines at first live-loop entry
+        // (after external-source collection, reactor build, and any shared-start
+        // wait) so bring-up or pre-loop setup never replays as a step-1 catch-up
+        // burst. Guarded on `steps_begun == 0` and `!period_schedule_restored`
+        // so resumed runs and restored schedules stay untouched; VirtualClock,
+        // Barrier, and ExternalClock builds are excluded.
+        if self.scheduler.is_real_clock()
+            && self.scheduler.steps_begun() == 0
+            && !self.scheduler.period_schedule_restored()
+        {
+            let anchor = match start {
+                SharedStart::OnTime(epoch_ns) => Some(epoch_ns),
+                SharedStart::Stopped(_) | SharedStart::Missed { .. } | SharedStart::Unarmed => None,
+            };
+            self.scheduler.rebaseline_period_deadlines(anchor);
+        }
         // The back-date is read AFTER the placement, so it covers the
         // placement's own time; the anchors' wall reads follow it.
         let back_date = match start {
