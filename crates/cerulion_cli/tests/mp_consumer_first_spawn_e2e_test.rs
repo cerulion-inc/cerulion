@@ -403,6 +403,33 @@ fn wait_for_workers(supervisor_pid: u32, n: usize, deadline: Duration) -> Vec<u3
     }
 }
 
+/// Spawn `cerulion topic echo <topic>` (local only, like the supervisor's children),
+/// wait until it has displayed a frame, then SIGINT it and return its stdout. The
+/// 30 s deadline only stops an echo that never shows a frame.
+fn echo_until_frame(root: &Path, topic: &str) -> String {
+    let stdout_path = root.join("echo.stdout");
+    let child = Command::new(env!("CARGO_BIN_EXE_cerulion"))
+        .args(["topic", "echo", topic])
+        .current_dir(root)
+        .env_remove("CARGO_TARGET_DIR")
+        .env("CERULION_NETWORK", "off")
+        .stdout(Stdio::from(std::fs::File::create(&stdout_path).unwrap()))
+        .stderr(Stdio::null())
+        .spawn()
+        .expect("spawn cerulion topic echo");
+    let pid = child.id();
+    let mut child = ChildGuard::single_process(child);
+    let start = Instant::now();
+    while !read_file(&stdout_path).contains("seq=") && start.elapsed() < Duration::from_secs(30) {
+        std::thread::sleep(Duration::from_millis(50));
+    }
+    send_signal(pid, libc::SIGINT);
+    child
+        .wait_bounded(Duration::from_secs(10))
+        .expect("cerulion topic echo did not exit after SIGINT");
+    read_file(&stdout_path)
+}
+
 /// Count fire-trace entries for nodes whose id starts with `node_prefix` in a
 /// worker's `CERULION_MP_TRACE_DIR` dump (`[{node_id, step, fire_time_ns,
 /// global_level}, ..]` — structured JSON, no ANSI/formatter concerns).
@@ -538,9 +565,20 @@ fn consumer_first_spawn_survives_via_supervisor_precreation() {
         "a 2-group deployment must have >= 2 run-worker children, saw {pids:?}"
     );
 
-    // A data window: prod ticks at 50ms, so ~30 fires reach the dt consumers
-    // through the pre-created service before shutdown.
-    std::thread::sleep(Duration::from_millis(1500));
+    // Wait until both consumers have fired, instead of a fixed data window. Seeing the
+    // worker pids does not mean their nodes have fired: they still load their cdylibs,
+    // build services and reach GO. A `dt0` frame exists only after `dt0` fired on a
+    // delivered frame, and a `c_snap` frame only after the early worker's node fired.
+    for topic in [
+        format!("/{prefix}/dt0/cmd"),
+        format!("/{prefix}/c_snap/out"),
+    ] {
+        let echoed = echo_until_frame(tmp.path(), &topic);
+        assert!(
+            echoed.contains("seq="),
+            "no frame was seen on {topic}, so its node never fired; echo stdout:\n{echoed}"
+        );
+    }
 
     // (4) Clean shutdown: directed SIGINT to the supervisor (the production
     // Ctrl-C; the supervisor fans it out to the workers) -> exit 0.

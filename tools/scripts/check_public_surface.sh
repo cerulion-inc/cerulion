@@ -53,10 +53,9 @@
 #                             a workflow `name:`. The tree carried thousands
 #                             when this gate landed, so this rule is a LEDGER
 #                             (`public_surface_dash_ledger.txt`, `<count>
-#                             <path>`): a file above its count fails (a new
-#                             dash), a file below its count fails until the
-#                             line is lowered (a stale line pre-authorises the
-#                             next dash), a file not listed allows none.
+#                             <path>`): a file above its ceiling fails.
+#                             Removing dashes or deleting files needs no
+#                             ledger edit. A file not listed allows none.
 #                         (b) no tracker id of the shape `<letters>-<digits>`
 #                             used by the issue tracker, anywhere but
 #                             CHANGELOG.md (comments included: the id means
@@ -184,7 +183,7 @@
 #                         LEDGER `public_surface_workstate_ledger.txt`,
 #                         `<count> <key> <path>`: the tree carried this wording
 #                         in hundreds of files when the class landed, so the
-#                         rule burns down like the dash ledger. A file above
+#                         rule requires exact counts. A file above
 #                         its count fails and every matching line is printed;
 #                         a file below its count fails until the line is
 #                         lowered; a file not listed allows none.

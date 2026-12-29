@@ -27,13 +27,16 @@ tokio = { version = "1", default-features = false, features = ["rt-multi-thread"
 tracing = "0.1"
 
 [dev-dependencies]
+cerud = { path = "../cerud" }
 cerulion_android = { path = "../cerulion_android", features = ["test-helpers"] }
+cerulion_bag = { path = "../cerulion_bag" }
 cerulion_core = { workspace = true, features = ["test-helpers"] }
 # The test provisions a real trust store and dials as a paired desk.
 cerulion_pairing = { workspace = true }
 ed25519-dalek = "2"
 serde_json = "1"
 tempfile = "3"
+temi_safety_gate = { path = "../temi_safety_gate" }
 tokio = { version = "1", features = ["rt-multi-thread", "macros", "time"] }
 
 [features]

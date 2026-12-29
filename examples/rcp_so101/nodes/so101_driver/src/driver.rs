@@ -40,11 +40,27 @@ pub(crate) enum Input {
     CommandUnreadable(Option<u64>),
 }
 
+#[derive(Debug, Default, PartialEq, Clone, Copy, CerulionState)]
+pub(crate) enum Ack {
+    #[default]
+    Ordinary,
+    Estop,
+    Clear(u64),
+}
+
 #[derive(Debug, Default, PartialEq)]
 pub(crate) struct Outputs {
+    pub(crate) ack: Ack,
     pub(crate) target_stamp: Option<u64>,
     pub(crate) observation: Option<Observation>,
     pub(crate) outcomes: Vec<Outcome>,
+    /// These replies describe a freeze.
+    pub(crate) froze: bool,
+    /// An unsent freeze settled on this observation and stop status.
+    pub(crate) settled: Option<(u64, StopStatus)>,
+    /// An admitted move or a change of latch state or generation detaches
+    /// earlier replies from the unsent freeze.
+    pub(crate) detached: bool,
 }
 
 impl Driver {
@@ -79,12 +95,12 @@ impl Driver {
             Command::EstopClear {
                 stop_generation, ..
             } => {
-                // A retained clear may have crossed a stop that was lost in this batch.
-                if fenced || !self.latched() || stop_generation != self.generation {
+                if !self.clears(stop_generation, fenced) {
                     return self.rejected(call_id, "estop_overtaken");
                 }
                 self.state = self.held_state();
                 return Outputs {
+                    ack: Ack::Clear(call_id),
                     observation: self.observe(),
                     outcomes: vec![self.outcome(call_id, OutcomeKind::Completed, None)],
                     ..Outputs::default()
@@ -92,10 +108,14 @@ impl Driver {
             }
         };
         self.generation = self.generation.max(generation);
-        self.stop(latch, reason, Some((call_id, OutcomeKind::Completed)))
+        let mut output = self.stop(latch, reason, Some((call_id, OutcomeKind::Completed)));
+        if latch {
+            output.ack = Ack::Estop;
+        }
+        output
     }
 
-    fn fault(&mut self, reason: &str, id: Option<u64>) -> Outputs {
+    pub(crate) fn fault(&mut self, reason: &str, id: Option<u64>) -> Outputs {
         self.generation = self.next_generation();
         self.stop(true, reason, id.map(|id| (id, OutcomeKind::Rejected)))
     }
@@ -105,11 +125,11 @@ impl Driver {
         self.state = if latch || self.latched() {
             State::Latched
         } else {
-            self.held_state()
+            // An accepted hold stands even before the first sample, which
+            // then becomes the held pose.
+            State::Holding
         };
-        if !self.measured.is_empty() {
-            self.setpoints.clone_from(&self.measured);
-        }
+        self.freeze();
         let observation = self.observe();
         let preempted =
             interrupted.map(|id| self.outcome(id, OutcomeKind::Preempted, Some(reason)));
@@ -120,16 +140,94 @@ impl Driver {
         Outputs {
             target_stamp: self.stamp(),
             observation,
+            ack: Ack::Ordinary,
             outcomes: preempted.into_iter().chain(acknowledgement).collect(),
+            froze: true,
+            ..Outputs::default()
         }
     }
 
-    fn start_move(
+    fn freeze(&mut self) {
+        if !self.measured.is_empty() {
+            self.setpoints.clone_from(&self.measured);
+        }
+    }
+
+    /// Move an unsent freeze to the sample just recorded.
+    pub(crate) fn follow(&mut self, output: &mut Outputs) {
+        self.freeze();
+        output.target_stamp = self.stamp();
+    }
+
+    /// Observe the sample an unsent freeze settled on, reusing the newest
+    /// observation when it already shows that sample.
+    pub(crate) fn settle(&mut self) -> Outputs {
+        let observation = if self.unobserved_feedback {
+            self.observe()
+        } else {
+            None
+        };
+        Outputs {
+            observation,
+            settled: Some((self.observation_seq, self.stop_status())),
+            ..Outputs::default()
+        }
+    }
+
+    /// Before `input` admits a move or changes the latch state or generation,
+    /// settle earlier replies under the state they were issued in and detach
+    /// them. A reply never cites an observation of another stop.
+    pub(crate) fn close_before(
         &mut self,
-        id: u64,
+        input: &Input,
+        fenced: bool,
+        moved: bool,
+    ) -> Option<Outputs> {
+        let now = (self.latched(), self.generation);
+        let closes = match input {
+            Input::JointState(_) => false,
+            Input::FrameDropped | Input::CommandUnreadable(_) => {
+                now != (true, self.next_generation())
+            }
+            Input::Command(CommandFrame { command, .. }) => match command {
+                Command::MoveJoints {
+                    targets,
+                    stop_generation,
+                } => self.admit(*stop_generation, targets.clone()).is_ok(),
+                Command::Hold { stop_generation } => *stop_generation > self.generation,
+                Command::Estop {
+                    stop_generation, ..
+                } => {
+                    let next = stop_generation.unwrap_or_else(|| self.next_generation());
+                    now != (true, self.generation.max(next))
+                }
+                Command::EstopClear {
+                    stop_generation, ..
+                } => self.clears(*stop_generation, fenced),
+            },
+        };
+        if !closes {
+            return None;
+        }
+        let mut closed = if moved {
+            self.settle()
+        } else {
+            Outputs::default()
+        };
+        closed.detached = true;
+        Some(closed)
+    }
+
+    fn clears(&self, generation: u64, fenced: bool) -> bool {
+        // A retained clear may have crossed a stop that was lost in this batch.
+        !fenced && self.latched() && generation == self.generation && generation != u64::MAX
+    }
+
+    fn admit(
+        &self,
         generation: u64,
         targets: IndexMap<String, JointTarget>,
-    ) -> Result<Outputs, &'static str> {
+    ) -> Result<(&JointSample, Trajectory), &'static str> {
         if self.latched() {
             return Err("estopped");
         }
@@ -140,11 +238,21 @@ impl Driver {
             return Err("operation_in_progress");
         }
         let sample = self.latest.as_ref().ok_or("source_stale")?;
-        let trajectory = Trajectory::plan(sample, targets)?;
-        for (name, _) in trajectory.targets() {
-            self.setpoints
-                .insert(name.to_owned(), sample.joints[name].position);
-        }
+        Ok((sample, Trajectory::plan(sample, targets)?))
+    }
+
+    fn start_move(
+        &mut self,
+        id: u64,
+        generation: u64,
+        targets: IndexMap<String, JointTarget>,
+    ) -> Result<Outputs, &'static str> {
+        let (sample, trajectory) = self.admit(generation, targets)?;
+        let starts: Vec<_> = trajectory
+            .targets()
+            .map(|(name, _)| (name.to_owned(), sample.joints[name].position))
+            .collect();
+        self.setpoints.extend(starts);
         self.state = State::Moving(id, trajectory);
         Ok(Outputs {
             target_stamp: self.stamp(),
@@ -153,13 +261,23 @@ impl Driver {
         })
     }
 
+    // Bound both the lifetime union and the worst-case escaped JSON payload.
+    pub(crate) fn accepts(&self, sample: &JointSample) -> bool {
+        let new = sample
+            .joints
+            .keys()
+            .filter(|name| !self.measured.contains_key(*name));
+        sample.joints.keys().all(|name| name.len() <= 128)
+            && self.measured.len() + new.count() <= 32
+    }
+
     pub(crate) fn retain_measurement(&mut self, sample: JointSample) {
         if self.is_new_measurement(&sample) {
             self.record_measurement(sample);
         }
     }
 
-    fn is_new_measurement(&self, sample: &JointSample) -> bool {
+    pub(crate) fn is_new_measurement(&self, sample: &JointSample) -> bool {
         self.stamp().is_none_or(|last| sample.stamp_ns > last)
     }
 
@@ -215,6 +333,7 @@ impl Driver {
         };
         self.record_measurement(sample);
         let observe = first || terminal.is_some() || self.sample_phase == 0;
+        let froze = matches!(terminal, Some((_, OutcomeKind::Unknown, ..)));
         let observation = observe.then(|| self.observe()).flatten();
         let outcomes = terminal
             .into_iter()
@@ -224,16 +343,19 @@ impl Driver {
             })
             .collect();
         Outputs {
+            ack: Ack::Ordinary,
             target_stamp: (first || moving).then_some(stamp),
             observation,
             outcomes,
+            froze,
+            ..Outputs::default()
         }
     }
 
     fn observe(&mut self) -> Option<Observation> {
         let sample = self.latest.as_ref()?;
         self.unobserved_feedback = false;
-        self.observation_seq += 1;
+        self.observation_seq = self.observation_seq.saturating_add(1);
         Some(Observation {
             seq: self.observation_seq,
             observed_at_ns: sample.stamp_ns,
@@ -265,24 +387,36 @@ impl Driver {
         }
     }
 
-    fn outcome(&self, call_id: u64, outcome: OutcomeKind, reason: Option<&str>) -> Outcome {
+    fn stop_motion(&self) -> StopMotion {
         let quiet = self.latest.as_ref().is_some_and(JointSample::is_quiet);
-        let motion = match self.operation() {
+        match self.operation() {
             Some(_) => StopMotion::Moving,
             None if quiet => StopMotion::Stopped,
             None => StopMotion::Stopping,
-        };
+        }
+    }
+
+    pub(crate) fn outcome(
+        &self,
+        call_id: u64,
+        outcome: OutcomeKind,
+        reason: Option<&str>,
+    ) -> Outcome {
         Outcome {
             call_id,
             outcome,
             reason: reason.map(str::to_owned),
             observation_seq: self.observation_seq,
             joints: None,
-            stop: StopStatus {
-                latched: self.latched(),
-                generation: self.generation,
-                motion,
-            },
+            stop: self.stop_status(),
+        }
+    }
+
+    pub(crate) fn stop_status(&self) -> StopStatus {
+        StopStatus {
+            latched: self.latched(),
+            generation: self.generation,
+            motion: self.stop_motion(),
         }
     }
 
@@ -309,8 +443,12 @@ impl Driver {
         }
     }
 
-    fn stamp(&self) -> Option<u64> {
+    pub(crate) fn stamp(&self) -> Option<u64> {
         self.latest.as_ref().map(|sample| sample.stamp_ns)
+    }
+
+    pub(crate) fn measured(&self) -> &Setpoints {
+        &self.measured
     }
 
     pub(crate) fn setpoints(&self) -> &Setpoints {

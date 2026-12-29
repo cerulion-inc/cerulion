@@ -18,7 +18,7 @@ native_ros2_messages = { workspace = true }
 # at build time (see build.rs): reading the SAME yaml the replayer parses keeps
 # the stamped wire schema_hash in lockstep with the expected one.
 [build-dependencies]
-cerulion_core = { workspace = true }
+cerulion_codegen = { workspace = true }
 serde_yaml = { workspace = true }
 
 [dev-dependencies]

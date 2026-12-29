@@ -1393,7 +1393,7 @@ pub enum RestoreRefusal {
     },
 }
 
-fn render_problems(problems: &[(String, NodeAnchorProblem)]) -> String {
+pub(crate) fn render_problems(problems: &[(String, NodeAnchorProblem)]) -> String {
     problems
         .iter()
         .map(|(node, problem)| format!("{node} ({problem})"))

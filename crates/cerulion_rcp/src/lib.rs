@@ -113,7 +113,8 @@ pub enum Command {
         #[serde(skip_serializing_if = "Option::is_none")]
         stop_generation: Option<u64>,
     },
-    /// Clear the emergency-stop latch for a specific stop generation.
+    /// RCP 2 requires `stop_generation` so a stale clear cannot release a newer stop.
+    /// Only [`Command::Estop`] accepts an RCP 1 stop without a generation.
     EstopClear {
         /// Human-readable reason for clearing emergency stop.
         reason: String,
@@ -122,10 +123,34 @@ pub enum Command {
     },
 }
 
+mod call_id {
+    use super::*;
+
+    pub fn check(id: u64) -> Result<(), FrameError> {
+        if id >= 1u64 << 53 {
+            return Err(FrameError::Json(format!("call_id {id} must be below 2^53")));
+        }
+        Ok(())
+    }
+
+    pub fn serialize<S: serde::Serializer>(id: &u64, serializer: S) -> Result<S::Ok, S::Error> {
+        check(*id).map_err(serde::ser::Error::custom)?;
+        serializer.serialize_u64(*id)
+    }
+
+    pub fn deserialize<'de, D: Deserializer<'de>>(d: D) -> Result<u64, D::Error> {
+        let id = u64::deserialize(d)?;
+        check(id).map_err(serde::de::Error::custom)?;
+        Ok(id)
+    }
+}
+
 /// One journal command frame published on `driver.command_topic`.
 #[derive(Debug, Clone, PartialEq, Serialize)]
 pub struct CommandFrame {
     /// Monotonic call identifier echoed by the driver in its [`Outcome`].
+    /// Must be below 2^53 for exact JSON representation.
+    #[serde(with = "call_id")]
     pub call_id: u64,
     /// The tool command and its arguments.
     #[serde(flatten)]
@@ -203,6 +228,7 @@ impl CommandFrame {
 
     /// Validate all value invariants on this command frame.
     pub fn validate(&self) -> Result<(), FrameError> {
+        call_id::check(self.call_id)?;
         if let Command::MoveJoints { targets, .. } = &self.command {
             if targets.is_empty() {
                 return Err(FrameError::EmptyTargets);
@@ -284,6 +310,8 @@ pub struct JointResult {
 #[serde(deny_unknown_fields)]
 pub struct Outcome {
     /// Call identifier copied from the [`CommandFrame`] this answers.
+    /// Must be below 2^53 for exact JSON representation.
+    #[serde(with = "call_id")]
     pub call_id: u64,
     /// Terminal classification of the command execution.
     pub outcome: OutcomeKind,
@@ -311,8 +339,9 @@ impl Outcome {
         frame.validate().map(|()| frame)
     }
 
-    /// Validate all floating-point fields in this outcome.
+    /// Validate the call identifier and floating-point fields in this outcome.
     pub fn validate(&self) -> Result<(), FrameError> {
+        call_id::check(self.call_id)?;
         if let Some(joints) = &self.joints {
             for (joint, result) in joints {
                 check_finite(result.target, || format!("joints.{joint}.target"))?;

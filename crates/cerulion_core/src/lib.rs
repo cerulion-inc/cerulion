@@ -185,6 +185,7 @@ pub mod posix_shm;
 pub mod prelude;
 pub mod read_outcome;
 pub mod replay_feed;
+pub mod resim_slots;
 // Compiler provenance supports diagnostics and reproducible workspace defaults.
 // The stable node boundary is independent of this compiler fingerprint.
 pub mod rustc_fingerprint;

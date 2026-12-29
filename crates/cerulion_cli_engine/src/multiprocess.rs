@@ -1191,6 +1191,17 @@ pub struct WorkerPlan {
     /// which drives a key-less plan through a real deserialize.
     #[serde(default)]
     pub state_arm_tag: Option<String>,
+    /// Resolved window-only Flashback per-topic tap budget (bytes), stamped by
+    /// the SUPERVISOR post-plan from its single resolution of
+    /// `record.is_none() && !no_rings && !flashback_switched_off()`.
+    ///
+    /// Kept separate from [`state_arm_tag`](Self::state_arm_tag) because
+    /// `--no-rings` disables the rolling-window recorder while checkpoints can
+    /// still be armed; workers must not infer window-recorder tap provisioning
+    /// from checkpoint arming. `#[serde(default)]` (= `None`) so plans written
+    /// by older builds deserialize cleanly without raising tap floors.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub flashback_tap_budget_bytes: Option<u64>,
     /// This run's DIRECTORY, so the worker can flock its own
     /// `worker-<rank>.lock` inside it before signalling READY.
     ///
@@ -2445,6 +2456,7 @@ pub fn plan_deployment(
             // Stamped post-plan by the supervisor, like
             // `recording_ring` — the pure planner reads no environment.
             state_arm_tag: None,
+            flashback_tap_budget_bytes: None,
             run_dir: None,
             // The pure planner mints no wedge page; the SUPERVISOR
             // creates it and stamps the binding post-plan (the `state_arm_tag` /

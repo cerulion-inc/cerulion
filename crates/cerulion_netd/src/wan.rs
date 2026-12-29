@@ -493,6 +493,31 @@ impl WanRegistry {
         self.desk_seed
     }
 
+    /// Captured desk-path inputs when this registry was built from the
+    /// environment or configured via [`Self::with_desk_paths`].
+    pub fn desk_paths(&self) -> Option<&DeskPathInputs> {
+        self.desk_paths.as_ref()
+    }
+
+    /// Clone this registry with a newly loaded desk seed, clearing lazy
+    /// account/epoch caches so the next dial resolves them against the new key.
+    pub fn with_reloaded_seed(&self, desk_seed: [u8; 32]) -> Result<Self, String> {
+        let robots = self
+            .robots
+            .read()
+            .map_err(|_| "WAN robot membership lock is poisoned".to_string())?
+            .clone();
+        Ok(Self {
+            robots: Arc::new(RwLock::new(robots)),
+            desk_seed,
+            relay: self.relay.clone(),
+            account: OnceLock::new(),
+            epoch_dir: OnceLock::new(),
+            desk_paths: self.desk_paths.clone(),
+            owner_certificate: Arc::new(RwLock::new(None)),
+        })
+    }
+
     /// The relay posture for every WAN dial.
     pub fn relay(&self) -> &RelayConfig {
         &self.relay

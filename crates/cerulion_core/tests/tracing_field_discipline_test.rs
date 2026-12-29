@@ -421,12 +421,9 @@ const DECLARED_SITES: &[Declared] = &[
     // ── iroh-linking daemons (outside default-members) ───────────────────────
     Declared {
         path: "cerulion_connectd/src/main.rs",
-        interpolation: 2,
+        interpolation: 1,
         pass_through: 0,
-        messages: &[
-            "cerulion pair: reading the pairing code failed: {e}#6d530412",
-            "cerulion pair: {msg}#85d7648d",
-        ],
+        messages: &["cerulion pair: {msg}#85d7648d"],
         reason: "DEBT (iroh-linking daemon, outside `default-members`): \
                  lines splicing a runtime value into the message. Not migrated: \
                  a rewrite has to build and test the ~390-crate iroh tree. \
@@ -564,6 +561,25 @@ const DECLARED_SITES: &[Declared] = &[
                  the refusal paragraph `refusal_message` built, the same \
                  string set as the rcl error state",
     },
+    Declared {
+        path: "rmw_cerulion/src/api/pubsub.rs",
+        interpolation: 0,
+        pass_through: 4,
+        messages: &[
+            "{fallback}#1fbb968f",
+            "{text}#bf0d7d04",
+            "{text}#bf0d7d04",
+            "{text}#bf0d7d04",
+        ],
+        reason: "PASS-THROUGH: `report_publish_failure` logs `fallback`, one of \
+                 the constant texts `publish failed`, `SHM loan failed` or \
+                 `serialized publish failed` the \
+                 publish paths logged before, when a publish fails for any \
+                 reason other than the slice ceiling; on a ceiling refusal it \
+                 logs `text`, the whole over-ceiling paragraph that names the \
+                 topic, type, size and limit, the same string set as the rcl \
+                 error state",
+    },
 ];
 
 /// The documented **Standard Fields** (`AGENTS.md`, Conventions → Logging), and for each the
@@ -628,7 +644,7 @@ struct Stripped {
 /// a false positive. This walk is the opposite shape: the literal is the
 /// EVIDENCE. So literals are preserved, and the positions that are inside one
 /// are recorded in `in_literal` so the macro scanner can refuse to match there —
-/// without that mask, `cerulion_core/src/codegen/generator/structs.rs`, which
+/// without that mask, `cerulion_codegen/src/generator/structs.rs`, which
 /// EMITS `tracing::warn!(` as text into a generated file, would be read as a
 /// call site of its own.
 ///
@@ -1738,7 +1754,7 @@ fn the_macro_matcher_accepts_tracing_and_rejects_look_alikes() {
     let s = code_only("self.warn!(x)");
     assert!(tracing_sites(&s).is_empty(), "method-position");
     // THE mask pin: a generator that EMITS a tracing call as TEXT is not a
-    // call site. `cerulion_core/src/codegen/generator/structs.rs` does exactly
+    // call site. `cerulion_codegen/src/generator/structs.rs` does exactly
     // this, and without the literal mask it would be read as one.
     let s = code_only(r#"writeln!(out, "    tracing::warn!(\"x {}\", y);").unwrap();"#);
     assert!(
@@ -2250,12 +2266,10 @@ fn a_const_declared_only_inside_a_string_literal_is_not_evidence_of_anything() {
 
 /// A const the walked tree declares ONLY inside a string literal — a code
 /// generator emitting Rust as text. Pins that a quoted declaration is not
-/// evidence. (`cerulion_core/src/codegen/generator/structs.rs` writes
+/// evidence. (`cerulion_codegen/src/generator/structs.rs` writes
 /// `const NS_PER_SEC: u64 = 1_000_000_000;` into the file it generates.)
-const CONST_DECLARED_ONLY_IN_A_LITERAL: (&str, &str) = (
-    "cerulion_core/src/codegen/generator/structs.rs",
-    "NS_PER_SEC",
-);
+const CONST_DECLARED_ONLY_IN_A_LITERAL: (&str, &str) =
+    ("cerulion_codegen/src/generator/structs.rs", "NS_PER_SEC");
 
 /// A file declaring BOTH an interior-mutable static and a plain const, and the
 /// const's name. Pins that the exclusion is scoped to one declaration.

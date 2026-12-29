@@ -298,12 +298,13 @@ fn every_iceoryx2_patch_tracks_the_root_fork_rev() {
         return;
     };
     // A walk that stops short of the deepest patched manifests passes every
-    // assert below without reading them. Fourteen manifests patch: the root
-    // block and its copies in `crates/cerulion_py`, the Android runtime,
-    // `examples/aspire_arm`, `examples/basic_timer` and the nine Python node
-    // fixtures under `crates/cerulion_py/fixtures/pynodes`.
+    // assert below without reading them. Five workspace manifests patch: the
+    // root block and its copies in `crates/cerulion_py`, the Android runtime,
+    // `examples/aspire_arm`, and `examples/basic_timer` (the Python node
+    // fixtures under `crates/cerulion_py/fixtures/pynodes` are members of
+    // `crates/cerulion_py` and inherit its patch and lockfile).
     assert!(
-        patched.len() >= 14,
+        patched.len() >= 5,
         "the manifest walk found only {} manifests that patch iceoryx2, so a stale copy \
          of the root block could pass unread: {:?}",
         patched.len(),

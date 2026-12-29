@@ -497,7 +497,10 @@ async fn run_serves_the_ops_plane_over_a_shared_rcp_token_file() {
     );
     assert_eq!(
         answer["error"]["message"],
-        serde_json::json!("rcpd is not reachable on this robot"),
+        serde_json::json!(
+            "rcpd is not reachable on this stream; the robot's ops e-stop is engaged and delivery \
+             to rcpd is pending"
+        ),
         "{answer}"
     );
     rcp.close(0u32.into(), b"done");

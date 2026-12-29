@@ -16,5 +16,5 @@ native_ros2_messages = { workspace = true }
 
 # Consumes the DetectionArray, so it codegens the same type from the shared yaml.
 [build-dependencies]
-cerulion_core = { workspace = true }
+cerulion_codegen = { workspace = true }
 serde_yaml = { workspace = true }

@@ -83,6 +83,7 @@ default = ["jazzy"]
 # the default features, so a `--workspace` build still compiles + deny-checks the
 # whole DDS tree.
 live = [
+    "dep:cerulion_core",
     "dep:ros2-client",
     "dep:smol",
     "dep:futures",
@@ -99,6 +100,7 @@ jazzy = ["live", "ros2-client/jazzy"]
 # always-compiled `ChainedAcquirer` warns loudly on a rung's unsolicited
 # result (the trust-boundary contract the engine driver can't see past the
 # chain), and the engine consumer already depends on tracing itself.
+cerulion_core = { workspace = true, optional = true }
 ros2-client = { package = "cerulion-ros2-client", version = "0.10.1", default-features = false, optional = true }
 # REP-2011 GetTypeDescription request/response structs (wire_acquirer, live-only):
 # derive-only serde, matching the version ros2-client itself serializes with.

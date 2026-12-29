@@ -455,12 +455,15 @@ impl EpochSyncWire {
 /// — the type system forbids it:
 ///
 /// A token is minted only for a **claimed** robot and a subject that is **not
-/// revoked** — neither by the current epoch nor by a sticky owner "revoke-now"
-/// (an owner-revoked leaf is refused at [`TrustStore::verify_new_pairing`], not
-/// silently minted). Holding one therefore reflects the subject's pairability at
-/// mint time. Persistence is gated a second time: [`TrustStore::establish_pairing`]
-/// independently refuses on an unclaimed robot, so a token minted while claimed
-/// cannot be replayed after a `factory_reset` returned the robot to unclaimed.
+/// revoked**: neither by the current epoch nor by a sticky per-account owner
+/// "revoke-now" (an owner-revoked leaf is refused at
+/// [`TrustStore::verify_new_pairing`], not silently minted). Holding one
+/// therefore reflects the subject's pairability at mint time. Persistence is
+/// gated a second time: [`TrustStore::establish_pairing`] independently refuses
+/// on an unclaimed robot (so a token minted while claimed cannot be replayed
+/// after a `factory_reset`), and if the owner revoked the subject after the
+/// token was minted, any row written or updated from it stays revoked until
+/// [`TrustStore::owner_readmit`].
 ///
 /// ```compile_fail
 /// use cerulion_pairing::verify::VerifiedPairing;
@@ -480,6 +483,8 @@ pub struct VerifiedPairing {
     principal_kind: PrincipalKind,
     device_key: PublicKey,
     cert_not_after_ns: u64,
+    grant_issued_at_ns: Option<u64>,
+    device_cert_issued_at_ns: u64,
 }
 
 impl VerifiedPairing {
@@ -491,6 +496,8 @@ impl VerifiedPairing {
         principal_kind: PrincipalKind,
         device_key: PublicKey,
         cert_not_after_ns: u64,
+        grant_issued_at_ns: Option<u64>,
+        device_cert_issued_at_ns: u64,
     ) -> Self {
         VerifiedPairing {
             account,
@@ -498,6 +505,8 @@ impl VerifiedPairing {
             principal_kind,
             device_key,
             cert_not_after_ns,
+            grant_issued_at_ns,
+            device_cert_issued_at_ns,
         }
     }
 
@@ -521,5 +530,13 @@ impl VerifiedPairing {
     /// cloud row's expiry.
     pub fn cert_not_after_ns(&self) -> u64 {
         self.cert_not_after_ns
+    }
+    /// Issuance timestamp (Unix ns) of the verified grant, if any.
+    pub fn grant_issued_at_ns(&self) -> Option<u64> {
+        self.grant_issued_at_ns
+    }
+    /// Issuance timestamp (Unix ns) of the verified device certificate.
+    pub fn device_cert_issued_at_ns(&self) -> u64 {
+        self.device_cert_issued_at_ns
     }
 }

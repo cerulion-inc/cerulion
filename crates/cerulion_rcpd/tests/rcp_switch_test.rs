@@ -274,6 +274,38 @@ fn bad_values_refuse_in_one_line_with_exit_2_before_lock_or_transport() {
     let want = "invalid CERULION_RCP value \"3\": allowed values are 1, 2 (or unset for 1)";
     assert_eq!(out.status.code(), Some(2));
     assert!(stderr_lines(&out) == [want] && !estop.exists());
+
+    // Transport init made to fail: a project-local iceoryx2 config whose root
+    // path is a regular file. A valid value then fails in transport init, so
+    // an invalid value that still exits 2 with its one line was refused
+    // before the transport opened.
+    let cwd = dir.path().join("cwd");
+    std::fs::create_dir_all(cwd.join("config")).unwrap();
+    let rootfile = dir.path().join("rootfile");
+    std::fs::write(&rootfile, "").unwrap();
+    std::fs::write(
+        cwd.join("config/iceoryx2.toml"),
+        format!("[global]\nroot-path = {:?}\n", rootfile.to_str().unwrap()),
+    )
+    .unwrap();
+    let (_d2, _, vm, vr, _) = env("bad_transport", "");
+    let probe = |val: &str| {
+        let mut c = bin_cmd(&vm, &vr, Some(OsStr::new(val)));
+        c.current_dir(&cwd).stdin(Stdio::null()).output().unwrap()
+    };
+    let control = probe("1");
+    let control_err = String::from_utf8_lossy(&control.stderr);
+    assert!(
+        control.status.code() == Some(1) && control_err.contains("transport"),
+        "control run must fail in transport init: {control_err}"
+    );
+    for bad in ["3", ""] {
+        let out = probe(bad);
+        let want =
+            format!("invalid {RCP_ENV} value {bad:?}: allowed values are 1, 2 (or unset for 1)");
+        assert_eq!(out.status.code(), Some(2));
+        assert_eq!(stderr_lines(&out), vec![want]);
+    }
 }
 
 /// docs/rcp.md, RCP version switch: RCP 2 starts latched, refuses until clear, keeps `.estop`,
@@ -450,6 +482,57 @@ fn invalid_body_refuses_on_one_stderr_line_before_starting() {
     );
 }
 
+#[test]
+#[serial]
+fn body_path_validation_rejects_rooted_or_prefixed_windows_paths() {
+    let dir = tempfile::tempdir().unwrap();
+    let manifest = dir.path().join("rcp.yaml");
+    let body = dir.path().join("body");
+    std::fs::create_dir(&body).unwrap();
+    std::fs::write(body.join("robot-card.yaml"), BODY_CARD).unwrap();
+    std::fs::write(body.join("robot.urdf"), BODY_URDF).unwrap();
+
+    for bad in [
+        r"\outside\card.yaml",
+        r"\\server\share\card.yaml",
+        "C:relative.yaml",
+        r"C:\outside\card.yaml",
+        "c:/outside/card.yaml",
+        "/outside/card.yaml",
+    ] {
+        for yaml in [
+            format!("body: {{card: '{bad}', urdf: body/robot.urdf}}\n"),
+            format!("body: {{card: body/robot-card.yaml, urdf: '{bad}'}}\n"),
+        ] {
+            std::fs::write(&manifest, &yaml).unwrap();
+            let err = RcpManifest::load_full_for(&manifest, Rcp::V2)
+                .expect_err(&format!("should reject {bad:?}"))
+                .to_string();
+            assert!(
+                err.contains("must be relative file paths"),
+                "{bad:?}: {err}"
+            );
+        }
+    }
+
+    // An ordinary manifest-relative filename containing an internal backslash
+    // remains valid on Unix (and is a relative path on Windows).
+    #[cfg(unix)]
+    {
+        let card_rel = r"body/arm\v1-card.yaml";
+        let urdf_rel = r"body/arm\v1.urdf";
+        std::fs::write(dir.path().join(card_rel), BODY_CARD).unwrap();
+        std::fs::write(dir.path().join(urdf_rel), BODY_URDF).unwrap();
+        std::fs::write(
+            &manifest,
+            format!("body: {{card: '{card_rel}', urdf: '{urdf_rel}'}}\n"),
+        )
+        .unwrap();
+        let loaded = RcpManifest::load_full_for(&manifest, Rcp::V2).unwrap();
+        assert!(loaded.body.is_some());
+    }
+}
+
 fn assert_body_startup_refusal(
     manifest: &Path,
     receipts: &Path,
@@ -546,6 +629,25 @@ fn a_dangling_default_body_link_counts_as_present_and_refuses_startup() {
         place(&body.join("robot.urdf"), &urdf);
         assert_body_startup_refusal(&manifest, &receipts, "2", file, reason);
     }
+}
+
+#[cfg(unix)]
+#[test]
+#[serial]
+fn a_dangling_default_body_directory_link_refuses_startup() {
+    let (dir, _, manifest, receipts, _) = env("dangling_body_dir", "");
+    std::os::unix::fs::symlink("missing-dir", dir.path().join("body")).unwrap();
+    assert_body_startup_refusal(&manifest, &receipts, "2", "body", "cannot read");
+
+    // A directory link whose target exists still loads the default Body.
+    let (dir, _, manifest, _, _) = env("linked_body_dir", "");
+    let release = dir.path().join("release");
+    std::fs::create_dir(&release).unwrap();
+    std::fs::write(release.join("robot-card.yaml"), BODY_CARD).unwrap();
+    std::fs::write(release.join("robot.urdf"), BODY_URDF).unwrap();
+    std::os::unix::fs::symlink("release", dir.path().join("body")).unwrap();
+    let loaded = RcpManifest::load_full_for(&manifest, Rcp::V2).unwrap();
+    assert!(loaded.body.is_some());
 }
 
 #[cfg(unix)]
@@ -822,4 +924,237 @@ fn a_mismatched_body_with_incomplete_limits_still_serves_reads_and_denies_custom
     assert_eq!(denied["error"]["code"], "limits_missing");
     assert!(!daemon.call("arm.peek", json!({})).0);
     assert_eq!(graph.tools(), ["arm.peek"]);
+}
+
+#[test]
+#[serial]
+fn explicit_non_default_body_paths_serve_the_configured_files_not_the_defaults() {
+    // docs/rcp.md: The Body (RCP 2, experimental); explicit body.card and
+    // body.urdf paths must be parsed instead of the implicit defaults.
+    let custom_stanza = "body: {card: custom/alt-card.yaml, urdf: custom/alt.urdf}\n";
+    let (dir, _, manifest, receipts, _) = env("custom_body", custom_stanza);
+
+    // Keep valid default files present so a loader that mistakenly parses the
+    // defaults would still start and serve the wrong Body.
+    let default_dir = dir.path().join("body");
+    std::fs::create_dir(&default_dir).unwrap();
+    std::fs::write(default_dir.join("robot-card.yaml"), BODY_CARD).unwrap();
+    std::fs::write(default_dir.join("robot.urdf"), BODY_URDF).unwrap();
+
+    let custom_dir = dir.path().join("custom");
+    std::fs::create_dir(&custom_dir).unwrap();
+    let alt_card = BODY_CARD
+        .replace("model: Arm", "model: CustomArm")
+        .replace("shoulder", "base_yaw");
+    let alt_urdf = BODY_URDF.replace("shoulder", "base_yaw");
+    std::fs::write(custom_dir.join("alt-card.yaml"), &alt_card).unwrap();
+    std::fs::write(custom_dir.join("alt.urdf"), &alt_urdf).unwrap();
+
+    let default_oracle: Value =
+        serde_json::from_str(include_str!("fixtures/body-arm-expected.json")).unwrap();
+
+    let mut daemon = Daemon::spawn(&manifest, &receipts, Some("2"));
+    let read = daemon.req("resources/read", json!({"uri": "robot://body"}));
+    let tool = daemon.req(
+        "tools/call",
+        json!({"name": "describe_robot", "arguments": {}}),
+    );
+    let resource_text = read["result"]["contents"][0]["text"].as_str().unwrap();
+    assert_eq!(
+        tool.pointer("/result/content/0/text")
+            .and_then(Value::as_str),
+        Some(resource_text)
+    );
+    let served: Value = serde_json::from_str(resource_text).unwrap();
+    assert_eq!(served["identity"]["model"], json!("CustomArm"));
+    assert_eq!(served["joints"][0]["name"], json!("base_yaw"));
+    assert_eq!(served["differences"], json!([]));
+    assert_eq!(served["limits"]["complete"], json!(true));
+    assert_eq!(
+        served["sources"],
+        json!([
+            {
+                "role": "robot_card",
+                "path": "custom/alt-card.yaml",
+                "sha256": cerud::hash::sha256_hex(alt_card.as_bytes()),
+            },
+            {
+                "role": "urdf",
+                "path": "custom/alt.urdf",
+                "sha256": cerud::hash::sha256_hex(alt_urdf.as_bytes()),
+            }
+        ])
+    );
+    assert_ne!(
+        served["confirmation"]["fingerprint"],
+        default_oracle["confirmation"]["fingerprint"]
+    );
+    let _ = daemon.stop();
+
+    // Removing the default directory must not affect loading explicit paths.
+    std::fs::remove_dir_all(&default_dir).unwrap();
+    let loaded = RcpManifest::load_full_for(&manifest, Rcp::V2).unwrap();
+    assert_eq!(loaded.body.expect("a Body").body_json(), served);
+}
+
+/// docs/rcp.md, RCP version switch: the RCP 2 operator refusal comes before the HTTP token check.
+#[test]
+#[serial]
+fn rcp2_operator_clear_refusal_precedes_the_http_token_check() {
+    let (_d, _, m, r, estop) = env("rcp2_op_http", "limits:\n  estop_clear: operator\n");
+    let http = |manifest: &Path, val: &str| {
+        let mut c = bin_cmd(manifest, &r, Some(OsStr::new(val)));
+        c.arg("--http")
+            .env_remove("CERULION_RCP_TOKEN")
+            .stdin(Stdio::null())
+            .output()
+            .unwrap()
+    };
+    let out = http(&m, "2");
+    assert_eq!((out.status.code(), out.stdout.is_empty()), (Some(2), true));
+    assert_eq!(stderr_lines(&out), vec![OP_REFUSAL]);
+    assert!(!estop.exists());
+    // Without the refusal, a missing token is still reported first.
+    let out = http(&m, "1");
+    assert_eq!(out.status.code(), Some(1));
+    assert!(String::from_utf8_lossy(&out.stderr).contains("bearer token"));
+    let bad = m.with_file_name("bad.yaml");
+    std::fs::write(&bad, "not: [valid: yaml").unwrap();
+    let out = http(&bad, "2");
+    assert_eq!(out.status.code(), Some(1));
+    assert!(String::from_utf8_lossy(&out.stderr).contains("bearer token"));
+}
+
+/// docs/rcp.md, RCP version switch: the RCP 2 operator refusal comes before the Body sources are resolved.
+#[test]
+#[serial]
+fn rcp2_operator_clear_refusal_precedes_body_source_errors() {
+    let (dir, _, m, r, estop) = env(
+        "rcp2_op_body",
+        "limits:\n  estop_clear: operator\nbody: {card: body/missing-card.yaml, urdf: body/missing.urdf}\n",
+    );
+    let out = run_bin(&m, &r, "2");
+    assert_eq!((out.status.code(), out.stdout.is_empty()), (Some(2), true));
+    assert_eq!(stderr_lines(&out), vec![OP_REFUSAL]);
+    assert!(!estop.exists());
+
+    let mut http = bin_cmd(&m, &r, Some(OsStr::new("2")));
+    let out = http
+        .arg("--http")
+        .env_remove("CERULION_RCP_TOKEN")
+        .stdin(Stdio::null())
+        .output()
+        .unwrap();
+    assert_eq!((out.status.code(), out.stdout.is_empty()), (Some(2), true));
+    assert_eq!(stderr_lines(&out), vec![OP_REFUSAL]);
+
+    // With the agent setting, the missing Body source is still the refusal.
+    let agent = dir.path().join("agent.yaml");
+    let text = std::fs::read_to_string(&m)
+        .unwrap()
+        .replace("estop_clear: operator", "estop_clear: agent");
+    std::fs::write(&agent, text).unwrap();
+    let out = run_bin(&agent, &dir.path().join("agent/r.jsonl"), "2");
+    assert_ne!(out.status.code(), Some(0));
+    assert_ne!(stderr_lines(&out), vec![OP_REFUSAL]);
+    assert!(String::from_utf8_lossy(&out.stderr).contains("missing-card.yaml"));
+}
+
+/// The Body refusal comes before graph resolution, and a graph error still comes before the operator-clear refusal.
+#[test]
+#[serial]
+fn body_refusal_precedes_graph_errors_and_graph_errors_precede_operator_clear() {
+    let missing_body = "body: {card: body/missing-card.yaml, urdf: body/missing.urdf}\n";
+
+    // Agent mode: a missing Body and a missing graph report the Body file.
+    let (_d, _, m, r, _) = env(
+        "agent_body_graph",
+        &format!("graph: missing-graph.yaml\n{missing_body}"),
+    );
+    let out = run_bin(&m, &r, "2");
+    let err = String::from_utf8_lossy(&out.stderr);
+    assert_ne!(out.status.code(), Some(0));
+    assert!(err.contains("missing-card.yaml"), "{err}");
+    assert!(!err.contains("missing-graph.yaml"), "{err}");
+
+    // Operator mode with a valid Body and a missing graph: the graph error, as on main.
+    let (dir, _, m, r, _) = env(
+        "op_graph",
+        "graph: missing-graph.yaml\nlimits:\n  estop_clear: operator\n",
+    );
+    let body = dir.path().join("body");
+    std::fs::create_dir(&body).unwrap();
+    std::fs::write(body.join("robot-card.yaml"), BODY_CARD).unwrap();
+    std::fs::write(body.join("robot.urdf"), BODY_URDF).unwrap();
+    let out = run_bin(&m, &r, "2");
+    let err = String::from_utf8_lossy(&out.stderr);
+    assert_ne!(stderr_lines(&out), vec![OP_REFUSAL]);
+    assert!(err.contains("cannot read graph"), "{err}");
+    assert!(err.contains("missing-graph.yaml"), "{err}");
+
+    // Operator mode with a missing Body and a missing graph: the Body error, not the operator refusal.
+    let (_d, _, m, r, _) = env(
+        "op_body_graph",
+        &format!("graph: missing-graph.yaml\nlimits:\n  estop_clear: operator\n{missing_body}"),
+    );
+    let out = run_bin(&m, &r, "2");
+    let err = String::from_utf8_lossy(&out.stderr);
+    assert_ne!(stderr_lines(&out), vec![OP_REFUSAL]);
+    assert!(err.contains("missing-card.yaml"), "{err}");
+    assert!(!err.contains("missing-graph.yaml"), "{err}");
+}
+
+/// docs/rcp.md, RCP version switch: under RCP 1, `--http` without a token refuses with the
+/// missing-token error before the manifest is read. The manifest path is a FIFO with no writer,
+/// so a read of it would block instead of returning.
+#[cfg(unix)]
+#[test]
+#[serial]
+fn rcp1_http_without_token_refuses_before_reading_the_manifest() {
+    use std::io::Read;
+    let dir = tempfile::tempdir().unwrap();
+    let fifo = dir.path().join("stalled.yaml");
+    assert!(Command::new("mkfifo")
+        .arg(&fifo)
+        .status()
+        .unwrap()
+        .success());
+    let receipts = dir.path().join("state/receipts.jsonl");
+    for val in [None, Some("1")] {
+        let mut c = bin_cmd(&fifo, &receipts, val.map(OsStr::new));
+        c.arg("--http")
+            .env_remove("CERULION_RCP_TOKEN")
+            .stdin(Stdio::null())
+            .stdout(Stdio::piped())
+            .stderr(Stdio::piped());
+        let mut child = c.spawn().unwrap();
+        let start = std::time::Instant::now();
+        let status = loop {
+            if let Some(st) = child.try_wait().unwrap() {
+                break st;
+            }
+            if start.elapsed() > Duration::from_secs(10) {
+                let _ = child.kill();
+                let _ = child.wait();
+                panic!("RCP 1 ({val:?}) --http without a token blocked reading the manifest");
+            }
+            std::thread::sleep(Duration::from_millis(20));
+        };
+        let mut err = String::new();
+        child
+            .stderr
+            .take()
+            .unwrap()
+            .read_to_string(&mut err)
+            .unwrap();
+        assert_eq!(status.code(), Some(1), "{err}");
+        assert!(
+            err.contains("the HTTP transport needs a bearer token: set CERULION_RCP_TOKEN"),
+            "{err}"
+        );
+        assert!(
+            !err.contains("manifest") && !err.contains("stalled.yaml"),
+            "{err}"
+        );
+    }
 }

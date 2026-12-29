@@ -89,8 +89,7 @@
 //! a daemon on the machine being recorded. A cold plane simply yields R5.
 
 use std::collections::{BTreeMap, BTreeSet};
-use std::sync::mpsc::{Receiver, Sender};
-use std::sync::{Arc, Mutex};
+use std::sync::{Arc, Condvar, Mutex, MutexGuard, PoisonError};
 use std::time::{Duration, Instant};
 
 use cerulion_core::codegen::{
@@ -201,29 +200,121 @@ impl ReplayGrade {
     }
 }
 
-/// Build the corpus a READER of this bag would have: the ROS 2 types every
-/// reader compiles in, plus exactly the docs the bag ships.
-///
-/// This is what turns "the bag carries a doc under that name" — a question that
-/// cannot see a definition arriving from the wrong machine — into "this closure
-/// reproduces this channel's recorded identity", which is the only claim
-/// `replay_grade` is entitled to make.
-///
-/// Built-ins go FIRST, so the dedupe keeps the VENDORED definition on a name a
-/// shipped doc also declares — which mirrors what a reader gets: a reader
-/// resolves a vendored name from its own compiled corpus, and `bag_cmd`'s
-/// `bag_doc_is_viewable` says so directly by returning `false` for any
-/// built-in-named doc, whatever the bag carries under it.
-///
-/// SCOPE, and it is load-bearing: [`schemas_from_docs`] parses `.msg` text only,
-/// because the workspace YAML parser lives in `cerulion_cli_engine`, which
-/// depends on this crate. So a YAML-encoded doc contributes NOTHING here, and a
-/// caller must read its absence as "not checked" rather than "not describable"
-/// — see the `describes` predicate in `resolve_recording_schemas`.
-pub(crate) fn corpus_from_bag_closure(docs: &[SchemaDoc]) -> ResolvedCorpus {
-    let mut schemas = builtin_schemas();
-    schemas.extend(schemas_from_docs(docs));
-    ResolvedCorpus::build(schemas)
+#[derive(Default)]
+pub(crate) struct RecordingDoc {
+    pub(crate) binding: Option<u64>,
+    pub(crate) replayable: bool,
+}
+
+/// Recompute bindings against the definitions actually shipped. A workspace
+/// can override a built-in, including one nested inside another custom type.
+/// Even an unreadable override must not silently fall back to the built-in.
+pub(crate) fn recording_docs<'a>(
+    docs: &'a [SchemaDoc],
+    workspace: Option<&cerulion_bag::BagSchemaCatalog>,
+) -> BTreeMap<&'a str, RecordingDoc> {
+    let mut checked: BTreeMap<_, _> = docs
+        .iter()
+        .map(|doc| (doc.qualified.as_str(), RecordingDoc::default()))
+        .collect();
+    if docs.is_empty() {
+        return checked;
+    }
+    let mut builtins = builtin_schemas();
+    let messages = schemas_from_docs(docs);
+    let msg_names: BTreeSet<_> = docs
+        .iter()
+        .filter(|d| d.encoding == SchemaEncoding::Msg)
+        .map(|d| d.qualified.as_str())
+        .collect();
+    // The viewer accepts ROS messages except overrides of compiled names.
+    // Only resolve twice when that set differs from the shipped closure.
+    let viewer = (msg_names.len() != docs.len()
+        || builtins
+            .iter()
+            .any(|s| msg_names.contains(s.qualified_name().as_str())))
+    .then(|| ResolvedCorpus::build(builtins.iter().chain(&messages).cloned().collect()));
+    builtins.retain(|s| !msg_names.contains(s.qualified_name().as_str()));
+    let mut schemas = messages;
+    // Workspace files may contain multiple entries. Resolve only the entry
+    // selected by the catalog key, hashing its original spelling.
+    let mut yaml_names = BTreeMap::new();
+    for doc in docs.iter().filter(|d| d.encoding == SchemaEncoding::Yaml) {
+        let Some(local) = workspace.filter(|c| c.docs.contains(doc)) else {
+            continue;
+        };
+        let name = doc.qualified.as_str();
+        match cerulion_core::dynamic::parse_yaml_schemas(&doc.text) {
+            Ok(entries) => {
+                if let Some(schema) = entries
+                    .into_iter()
+                    .find(|s| s.name.replace("::", "/") == name)
+                {
+                    yaml_names.insert(name, schema.name.clone());
+                    schemas.push(schema);
+                }
+            }
+            Err(_) => {
+                // Opaque workspace YAML keeps its original binding only if
+                // unambiguous. A compiled binding exists independently of
+                // workspace text, so it cannot vouch for an opaque document.
+                let mut original = local.hashes.iter().filter(|h| h.qualified == name);
+                if let (Some(binding), None) = (original.next(), original.next()) {
+                    if builtin_identity(name).is_some_and(|(hash, _)| hash == binding.schema_hash) {
+                        continue;
+                    }
+                    checked.insert(
+                        name,
+                        RecordingDoc {
+                            binding: Some(binding.schema_hash),
+                            replayable: true,
+                        },
+                    );
+                }
+            }
+        }
+    }
+    // YAML "pkg/Type" has no package. Keep both it and the packaged
+    // built-in for nested lookup. Index the shipped entry first by text.
+    schemas.extend(builtins);
+    let corpus = ResolvedCorpus::resolve_distinct(schemas, BTreeSet::new());
+    for doc in docs {
+        let name = doc.qualified.as_str();
+        let hash = match doc.encoding {
+            SchemaEncoding::Msg => corpus.identity_of(name).map(|(h, _)| h),
+            SchemaEncoding::Yaml => {
+                let Some(key) = yaml_names.get(name) else {
+                    continue;
+                };
+                corpus
+                    .identity_of(key)
+                    .map(|(h, _)| h)
+                    .filter(|&h| workspace.and_then(|c| c.name_for_hash(h)) == Some(name))
+            }
+        };
+        let replayable = hash.is_some()
+            && (doc.encoding == SchemaEncoding::Yaml
+                || viewer
+                    .as_ref()
+                    .is_none_or(|v| v.identity_of(name).map(|(h, _)| h) == hash));
+        checked.insert(
+            name,
+            RecordingDoc {
+                binding: hash,
+                replayable,
+            },
+        );
+    }
+    checked
+}
+
+/// A reader's compiled types are independent of workspace overrides. In
+/// particular a custom Vector3 must not change the identity of built-in Twist.
+pub(crate) fn builtin_identity(name: &str) -> Option<(u64, u32)> {
+    static BUILTINS: std::sync::OnceLock<ResolvedCorpus> = std::sync::OnceLock::new();
+    BUILTINS
+        .get_or_init(|| ResolvedCorpus::build(builtin_schemas()))
+        .identity_of(name)
 }
 
 /// Every qualified name in the ROS 2 corpus this binary compiled in.
@@ -231,9 +322,8 @@ pub(crate) fn corpus_from_bag_closure(docs: &[SchemaDoc]) -> ResolvedCorpus {
 /// A channel named with one of these needs no text in the bag: every reader
 /// links the same generated types, and `bag_cmd`'s `bag_doc_is_viewable`
 /// refuses a built-in-named doc outright for that reason. It is therefore the
-/// one class where "no doc in the bag" is not "renders nowhere" — and, read the
-/// other way, the one class whose text must never TRAVEL, which is what the
-/// closure walk in `promoted_served_closure` uses this set for.
+/// one class where "no doc in the bag" is not "renders nowhere". A peer
+/// must never supply the text of a built-in. The workspace may override it.
 pub(crate) fn builtin_qualified_names() -> BTreeSet<String> {
     native_ros2_messages::BUILTIN_MSGS
         .iter()
@@ -321,7 +411,12 @@ impl ResolvedCorpus {
                  can only be verified against ours"
             );
         }
-        let mut schemas = deduped;
+        Self::resolve_distinct(deduped, shadowed)
+    }
+
+    /// Inputs have distinct (package, name) identities. When two identities
+    /// print the same qualified name, the first owns the textual index.
+    fn resolve_distinct(mut schemas: Vec<MessageSchema>, shadowed: BTreeSet<String>) -> Self {
         // Preflight composed overflows before
         // resolution — `resolve_fixed_nested` PANICS materializing a
         // composed-overflow definition referenced as a fixed nested target
@@ -331,8 +426,7 @@ impl ResolvedCorpus {
         // core's (the ONE mirror of the resolver's lookup + fixedness rules,
         // shared with the CLI engine's preflight); run to a fixpoint because a
         // drop can flip a bare reference's resolution. Removal is plain
-        // index removal: the dedupe above leaves ONE definition per qualified
-        // name, so the CLI engine's winner-sweep policy has nothing to sweep.
+        // index removal: the input has ONE definition per (package, name), so the CLI engine's winner-sweep policy has nothing to sweep.
         loop {
             let overflow = composed_overflow_indices(&schemas);
             if overflow.is_empty() {
@@ -463,8 +557,7 @@ pub(crate) fn builtin_schemas() -> Vec<MessageSchema> {
 }
 
 /// Parse served [`SchemaDoc`]s into schemas, skipping (loudly, at debug) any
-/// that will not parse. Only `Msg` docs are understood here — a `Yaml` doc needs
-/// `cerulion_cli_engine`'s workspace parser, which this crate cannot reach.
+/// that will not parse. Demand resolution verifies ROS messages only.
 fn schemas_from_docs(docs: &[SchemaDoc]) -> Vec<MessageSchema> {
     let mut out = Vec::with_capacity(docs.len());
     for doc in docs {
@@ -484,8 +577,7 @@ fn schemas_from_docs(docs: &[SchemaDoc]) -> Vec<MessageSchema> {
             }
             SchemaEncoding::Yaml => tracing::debug!(
                 qualified = %doc.qualified,
-                "bagd cannot parse a YAML schema doc (that parser lives in the CLI engine, \
-                 which depends on this crate) — this type stays unresolved"
+                "bagd uses the workspace catalog for YAML bindings"
             ),
         }
     }
@@ -724,7 +816,8 @@ pub(crate) trait SchemaOracle: Send {
 
 /// What the resolver needs to run.
 pub(crate) struct ResolverInputs {
-    /// The demand budget — how long the resolver keeps TRYING. Zero means the
+    /// The demand budget: how long the resolver keeps TRYING for one topic,
+    /// counted from the moment it is asked about that topic. Zero means the
     /// networked rungs are off entirely (the local corpus is still built, so R1
     /// still upgrades descriptors).
     pub(crate) budget: Duration,
@@ -736,24 +829,124 @@ pub(crate) struct ResolverInputs {
     /// Opens the netd seam. An `Err` means the networked rungs are unavailable
     /// and the ladder falls through to R5, which is a NORMAL outcome on a robot
     /// with no daemon running — never an error the recording reports.
-    pub(crate) open_oracle: Box<dyn FnOnce() -> Result<Box<dyn SchemaOracle>, String> + Send>,
+    pub(crate) open_oracle: Box<dyn FnMut() -> Result<Box<dyn SchemaOracle>, String> + Send>,
+}
+
+#[derive(Clone, Copy)]
+struct Request {
+    until: Instant,
+    id: u64,
+    /// The hash seen on the wire. An answer that does not match it does not
+    /// end the request.
+    wire_hash: Option<u64>,
+}
+
+/// The topics the resolver is asking about, shared with the recorder.
+#[derive(Default)]
+struct Wanted {
+    /// Topic → when to stop asking. A topic leaves on an answer or on its
+    /// deadline.
+    until: BTreeMap<String, Request>,
+    /// Counts requests, so a round can tell its own from a newer one.
+    asked: u64,
+    closed: bool,
+}
+
+#[derive(Default)]
+struct WantedTopics {
+    state: Mutex<Wanted>,
+    changed: Condvar,
+}
+
+impl WantedTopics {
+    // Every update leaves `Wanted` consistent, so a poisoned lock is usable.
+    fn lock(&self) -> MutexGuard<'_, Wanted> {
+        self.state.lock().unwrap_or_else(PoisonError::into_inner)
+    }
+
+    /// Block until there is a topic to ask about. `None` once the recorder is
+    /// gone.
+    fn next_round(&self) -> Option<Vec<(String, Request)>> {
+        let mut state = self.lock();
+        loop {
+            if state.closed {
+                return None;
+            }
+            let now = Instant::now();
+            state.until.retain(|_, r| now < r.until);
+            if !state.until.is_empty() {
+                return Some(state.until.iter().map(|(t, r)| (t.clone(), *r)).collect());
+            }
+            state = self
+                .changed
+                .wait(state)
+                .unwrap_or_else(PoisonError::into_inner);
+        }
+    }
+
+    /// Pace retry rounds. The recorder shares ONE `cerulion-netd` with every
+    /// other consumer on the machine, so without this a topic no robot serves
+    /// would put the resolver into a tight catalog round trip.
+    fn pause_between_rounds(&self) {
+        let state = self.lock();
+        let _state = self
+            .changed
+            .wait_timeout_while(state, RESOLVER_RETRY_INTERVAL, |s| !s.closed)
+            .unwrap_or_else(PoisonError::into_inner);
+    }
+
+    /// Whether this topic's budget is still running and the recorder is alive.
+    fn is_open(&self, topic: &str) -> bool {
+        let state = self.lock();
+        !state.closed
+            && state
+                .until
+                .get(topic)
+                .is_some_and(|r| Instant::now() < r.until)
+    }
+
+    /// Retire the requests a round processed. One made since then for the same
+    /// topic has its own budget and stays.
+    fn stop_asking(&self, round: &[(String, Request)]) {
+        let mut state = self.lock();
+        for (topic, asked) in round {
+            if state.until.get(topic).is_some_and(|r| r.id == asked.id) {
+                state.until.remove(topic);
+            }
+        }
+    }
 }
 
 /// A handle on the background resolver.
 pub(crate) struct SchemaResolver {
     answers: Arc<Mutex<Arc<ResolverAnswers>>>,
-    topics_tx: Option<Sender<String>>,
+    wanted: Arc<WantedTopics>,
+    budget: Duration,
+    /// Runs once inside the next [`Self::is_asking`], before it reads: a test
+    /// lands an answer between a caller's two reads.
+    #[cfg(test)]
+    pub(crate) before_is_asking: Mutex<Option<Box<dyn FnOnce() + Send>>>,
 }
 
 impl SchemaResolver {
     /// Start the resolver over `topics`, returning IMMEDIATELY.
     pub(crate) fn start(inputs: ResolverInputs, topics: Vec<String>) -> Self {
         let answers = Arc::new(Mutex::new(Arc::new(ResolverAnswers::default())));
-        let (topics_tx, topics_rx) = std::sync::mpsc::channel::<String>();
-        let shared = Arc::clone(&answers);
+        let budget = inputs.budget;
+        let wanted = Arc::new(WantedTopics::default());
+        let resolver = Self {
+            answers: Arc::clone(&answers),
+            wanted: Arc::clone(&wanted),
+            budget,
+            #[cfg(test)]
+            before_is_asking: Mutex::new(None),
+        };
+        for topic in &topics {
+            resolver.note_topic(topic);
+        }
         if let Err(e) = std::thread::Builder::new()
             .name("bagd-schema-resolver".to_string())
-            .spawn(move || run_resolver(inputs, topics, topics_rx, shared))
+            .spawn(move || run_resolver(inputs, &wanted, &answers))
         {
             tracing::warn!(
                 error = %e,
@@ -761,10 +954,7 @@ impl SchemaResolver {
                  cannot name from the graph will record hash-only"
             );
         }
-        Self {
-            answers,
-            topics_tx: Some(topics_tx),
-        }
+        resolver
     }
 
     /// The latest published answers. Holds the lock for a pointer clone ONLY.
@@ -777,38 +967,84 @@ impl SchemaResolver {
         }
     }
 
-    /// Tell the resolver about a topic discovered AFTER arm time.
+    /// Ask about a topic for one demand budget, counted from this call.
     ///
     /// Load-bearing, not a refinement: the dynamically-registered producers
-    /// that live discovery exists to record are found by the RESCAN, so a
-    /// resolver that only ever saw the arm-time set would be inert on exactly
-    /// the path this feature is for. A closed channel (the resolver finished)
-    /// is a silent no-op.
+    /// that live discovery exists to record are found by the RESCAN, often after
+    /// the arm-time topics' budget is spent. Asking again restarts the budget.
     pub(crate) fn note_topic(&self, topic: &str) {
-        if let Some(tx) = &self.topics_tx {
-            let _ = tx.send(topic.to_string());
+        self.ask(topic, None);
+    }
+
+    /// [`Self::note_topic`] once a frame showed the topic's wire hash. A stale
+    /// answer no longer ends the request, only a match or the budget does.
+    pub(crate) fn note_wire_hash(&self, topic: &str, wire_hash: u64) {
+        self.ask(topic, Some(wire_hash));
+    }
+
+    fn ask(&self, topic: &str, wire_hash: Option<u64>) {
+        if self.budget.is_zero() {
+            return;
         }
+        let until = Instant::now() + self.budget;
+        let mut state = self.wanted.lock();
+        state.asked += 1;
+        let id = state.asked;
+        state.until.insert(
+            topic.to_string(),
+            Request {
+                until,
+                id,
+                wire_hash,
+            },
+        );
+        drop(state);
+        self.wanted.changed.notify_all();
+    }
+
+    /// Whether an answer for this topic can still arrive.
+    pub(crate) fn is_asking(&self, topic: &str) -> bool {
+        #[cfg(test)]
+        if let Some(hook) = self.before_is_asking.lock().unwrap().take() {
+            hook();
+            while self.wanted.is_open(topic) {
+                std::thread::yield_now();
+            }
+        }
+        self.wanted.is_open(topic)
     }
 }
 
 impl Drop for SchemaResolver {
     fn drop(&mut self) {
-        // Dropping the sender is how the worker learns nothing more is coming;
-        // it also exits on its own budget. Deliberately NOT joined: a recorder
-        // must never wait on a diagnostic thread at teardown, and the worker
-        // holds nothing the process needs back.
-        self.topics_tx = None;
+        // Wakes the worker so it exits. Deliberately NOT joined: a recorder must
+        // never wait on a diagnostic thread at teardown, and the worker holds
+        // nothing the process needs back.
+        self.wanted.lock().closed = true;
+        self.wanted.changed.notify_all();
+    }
+}
+
+impl ResolverAnswers {
+    /// Whether a peer's answer for `topic` describes the type on its wire.
+    pub(crate) fn names(&self, topic: &str, wire_hash: u64) -> bool {
+        self.candidates
+            .get(topic)
+            .is_some_and(|c| c.matches(&self.corpus, wire_hash))
+    }
+}
+
+impl DemandCandidate {
+    fn matches(&self, corpus: &ResolvedCorpus, wire_hash: u64) -> bool {
+        verify_served_schema(&self.schema_name, corpus, wire_hash, self.source.clone()).is_ok()
     }
 }
 
 fn run_resolver(
-    inputs: ResolverInputs,
-    seed_topics: Vec<String>,
-    topics_rx: Receiver<String>,
-    shared: Arc<Mutex<Arc<ResolverAnswers>>>,
+    mut inputs: ResolverInputs,
+    wanted: &WantedTopics,
+    shared: &Mutex<Arc<ResolverAnswers>>,
 ) {
-    let deadline = Instant::now() + inputs.budget;
-
     // Step 1 — the LOCAL corpus, parsed ONCE and published immediately. This is
     // R1, and it needs no network at all: a machine with no netd still gets its
     // `"unknown"` channels named AND their `wire_fixed_size` derived.
@@ -821,7 +1057,7 @@ fn run_resolver(
         "bagd schema resolver: local corpus ready"
     );
     publish(
-        &shared,
+        shared,
         local_corpus.clone(),
         local_corpus.clone(),
         BTreeMap::new(),
@@ -831,21 +1067,6 @@ fn run_resolver(
     if inputs.budget.is_zero() {
         return;
     }
-
-    // Step 2 — open the netd seam. An absent netd is a NORMAL outcome: the
-    // recorder never starts one (see `NetdClient::connect_existing`).
-    let mut oracle = match (inputs.open_oracle)() {
-        Ok(o) => o,
-        Err(e) => {
-            tracing::debug!(
-                reason = %e,
-                "bagd schema resolver: no reachable cerulion-netd, so the demand rungs are \
-                 unavailable — channels this machine's own corpus cannot name will record \
-                 hash-only (see record_coverage.json's schema_source)"
-            );
-            return;
-        }
-    };
 
     // Step 3 — a catalog fan-out names the types, then one schema query per
     // still-UNANSWERED topic. Every answer's CLOSURE is folded into the
@@ -860,27 +1081,46 @@ fn run_resolver(
     // which is the coldest netd's discovery plane is ever going to be, and the
     // dynamically-registered producers that live discovery exists to record
     // arrive later still (`note_topic`). So a topic leaves `todo` only when it
-    // has been ANSWERED; anything else is retried on the next round, paced by
-    // `RESOLVER_RETRY_INTERVAL` so the retry can never become a spin against the
-    // one daemon this machine shares.
-    let mut wanted: BTreeSet<String> = seed_topics.into_iter().collect();
+    // has been ANSWERED or its own budget is spent; anything else is retried on
+    // the next round, paced by `RESOLVER_RETRY_INTERVAL` so the retry can never
+    // become a spin against the one daemon this machine shares.
+    //
+    // The budget is PER TOPIC, so one discovered after the arm-time topics'
+    // budget is spent still gets its own. With nothing to ask, the thread waits.
+    let mut connection: Option<Box<dyn SchemaOracle>> = None;
+    let mut ever_connected = false;
+    let mut corpus = local_corpus.clone();
     let mut candidates: BTreeMap<String, DemandCandidate> = BTreeMap::new();
     let mut served_docs: BTreeMap<String, SchemaDoc> = BTreeMap::new();
-    let mut answered: BTreeSet<String> = BTreeSet::new();
     let mut rounds = 0usize;
 
-    while Instant::now() < deadline {
-        wanted.extend(topics_rx.try_iter());
-        let todo: Vec<String> = wanted
-            .iter()
-            .filter(|t| !answered.contains(*t))
-            .cloned()
-            .collect();
-        if todo.is_empty() {
-            let left = deadline.saturating_duration_since(Instant::now());
-            std::thread::sleep(RESOLVER_IDLE_POLL.min(left));
-            continue;
-        }
+    while let Some(todo) = wanted.next_round() {
+        let oracle = match &mut connection {
+            Some(open) => open,
+            // An absent netd is a NORMAL outcome: the recorder never starts one
+            // (see `NetdClient::connect_existing`). The next topic tries again.
+            closed => match (inputs.open_oracle)() {
+                Ok(open) => {
+                    ever_connected = true;
+                    closed.insert(open)
+                }
+                // A daemon that answered before is probably restarting.
+                Err(_) if ever_connected => {
+                    wanted.pause_between_rounds();
+                    continue;
+                }
+                Err(e) => {
+                    tracing::debug!(
+                        reason = %e,
+                        "bagd schema resolver: no reachable cerulion-netd, so the demand rungs \
+                         are unavailable: channels this machine's own corpus cannot name will \
+                         record hash-only (see record_coverage.json's schema_source)"
+                    );
+                    wanted.stop_asking(&todo);
+                    continue;
+                }
+            },
+        };
 
         rounds += 1;
         let catalogs = match oracle.catalog() {
@@ -891,7 +1131,10 @@ fn run_resolver(
                 // the budget is FOR — and the sleep below is what keeps a
                 // permanently-broken daemon from becoming a hot loop.
                 tracing::debug!(error = %e, "bagd schema resolver: catalog query failed");
-                sleep_until_next_round(deadline);
+                // A failed exchange can leave the client unusable for good.
+                // `open_oracle` reaches a RUNNING daemon and never starts one.
+                connection = None;
+                wanted.pause_between_rounds();
                 continue;
             }
         };
@@ -909,10 +1152,12 @@ fn run_resolver(
             }
         }
 
-        let mut gained = false;
-        for topic in todo {
-            if Instant::now() >= deadline {
-                break;
+        let mut answered: Vec<(String, Request)> = Vec::new();
+        let mut news = false;
+        let mut broken = false;
+        for (topic, asked) in todo {
+            if !wanted.is_open(&topic) {
+                continue;
             }
             // NOT retired here — only an ANSWER retires a topic (see above).
             let Some((robot, name)) = serves.get(&topic) else {
@@ -926,6 +1171,7 @@ fn run_resolver(
                 Err(e) => {
                     tracing::debug!(topic = %topic, robot = %robot, error = %e,
                         "bagd schema resolver: schema query failed");
+                    broken = true;
                     continue;
                 }
             };
@@ -933,36 +1179,27 @@ fn run_resolver(
                 continue;
             }
             for doc in docs {
+                news |= served_docs.get(&doc.qualified) != Some(&doc);
                 served_docs.insert(doc.qualified.clone(), doc);
             }
-            candidates.insert(
-                topic.clone(),
-                DemandCandidate {
-                    schema_name: name.clone(),
-                    source: if robot == &inputs.local_identity {
-                        SchemaSource::LocalCatalog
-                    } else {
-                        SchemaSource::Demanded {
-                            robot: robot.clone(),
-                        }
-                    },
+            let candidate = DemandCandidate {
+                schema_name: name.clone(),
+                source: if robot == &inputs.local_identity {
+                    SchemaSource::LocalCatalog
+                } else {
+                    SchemaSource::Demanded {
+                        robot: robot.clone(),
+                    }
                 },
-            );
-            // Marked ANSWERED on receipt, not on acceptance — and that is a
-            // limit of this layer, not an oversight. Verification needs the WIRE
-            // hash, which only the recorder has, and only once a frame has
-            // arrived; the resolver never learns whether the doc it fetched was
-            // ultimately stamped or refused. Re-asking anyway would be inert on
-            // the shape that matters: `serves` is built first-wins over a sorted
-            // reply set, so a second round returns the SAME robot's SAME doc.
-            // RESIDUAL, disclosed rather than papered over: if the answer is
-            // refused at stamp time, this run will not go looking for a
-            // different robot's version of that type.
-            answered.insert(topic);
-            gained = true;
+            };
+            news |= candidates.get(&topic) != Some(&candidate);
+            candidates.insert(topic.clone(), candidate);
+            // A request made before a frame arrived has no hash to check, so any
+            // answer ends it. One with a hash ends below, on a match.
+            answered.push((topic, asked));
         }
 
-        if gained {
+        if news {
             // Rebuild ONCE per round, not per topic: `resolve_fixed_nested` must
             // see the whole set anyway, and re-parsing 250-odd built-ins per
             // topic would make a 71-topic robot pay ~18k parses for nothing.
@@ -974,39 +1211,37 @@ fn run_resolver(
             merged.extend(schemas_from_docs(
                 &served_docs.values().cloned().collect::<Vec<_>>(),
             ));
+            corpus = ResolvedCorpus::build(merged);
             publish(
-                &shared,
+                shared,
                 local_corpus.clone(),
-                ResolvedCorpus::build(merged),
+                corpus.clone(),
                 candidates.clone(),
                 served_docs.clone(),
             );
         }
-        sleep_until_next_round(deadline);
+        // After the publish: a recorder that sees a topic leave the wanted set
+        // must already be able to read its answer.
+        answered.retain(|(topic, asked)| {
+            asked
+                .wire_hash
+                .is_none_or(|hash| candidates[topic].matches(&corpus, hash))
+        });
+        wanted.stop_asking(&answered);
+        if broken {
+            connection = None;
+        }
+        wanted.pause_between_rounds();
     }
     tracing::debug!(
         candidates = candidates.len(),
         rounds,
-        unanswered = wanted.len().saturating_sub(answered.len()),
-        "bagd schema resolver: budget spent"
+        "bagd schema resolver: recorder finished"
     );
 }
 
-/// Pace one retry round against the remaining budget.
-///
-/// The recorder shares ONE `cerulion-netd` with every other consumer on the
-/// machine, so a re-asking loop must be a PACED loop: without this a topic no
-/// robot serves would put the resolver into a tight catalog round trip for the
-/// whole budget.
-fn sleep_until_next_round(deadline: Instant) {
-    let left = deadline.saturating_duration_since(Instant::now());
-    if !left.is_zero() {
-        std::thread::sleep(RESOLVER_RETRY_INTERVAL.min(left));
-    }
-}
-
 fn publish(
-    shared: &Arc<Mutex<Arc<ResolverAnswers>>>,
+    shared: &Mutex<Arc<ResolverAnswers>>,
     local_corpus: ResolvedCorpus,
     corpus: ResolvedCorpus,
     candidates: BTreeMap<String, DemandCandidate>,
@@ -1024,11 +1259,8 @@ fn publish(
     }
 }
 
-/// How long the resolver sleeps when it has nothing to ask about.
-const RESOLVER_IDLE_POLL: Duration = Duration::from_millis(50);
-
 /// How long the resolver waits between RETRY rounds for topics nothing has
-/// answered yet. See [`sleep_until_next_round`].
+/// answered yet. See [`WantedTopics::pause_between_rounds`].
 pub(crate) const RESOLVER_RETRY_INTERVAL: Duration = Duration::from_millis(250);
 
 // ===========================================================================
@@ -1814,9 +2046,9 @@ mod tests {
                 local_identity: "desk".to_string(),
                 open_oracle: Box::new(move || {
                     Ok(Box::new(ColdThenWarm {
-                        calls: oracle_calls,
+                        calls: oracle_calls.clone(),
                         warm_after: 2,
-                        topic: oracle_topic,
+                        topic: oracle_topic.clone(),
                     }) as Box<dyn SchemaOracle>)
                 }),
             },
@@ -1850,6 +2082,93 @@ mod tests {
         );
     }
 
+    fn wait_until(what: &str, done: impl Fn() -> bool) {
+        let deadline = Instant::now() + Duration::from_secs(30);
+        while !done() {
+            assert!(Instant::now() < deadline, "{what}");
+            std::thread::yield_now();
+        }
+    }
+
+    /// A connection that never recovers, as a daemon that restarted leaves it.
+    struct DeadConnection;
+
+    impl SchemaOracle for DeadConnection {
+        fn catalog(&mut self) -> Result<Vec<CatalogReply>, String> {
+            Err("connection poisoned".into())
+        }
+
+        fn schema(&mut self, _: &str, _: &str) -> Result<Vec<SchemaReply>, String> {
+            Err("connection poisoned".into())
+        }
+    }
+
+    /// The daemon dies, is unreachable for one dial, then comes back.
+    #[test]
+    fn a_failed_connection_is_reopened_once_the_daemon_is_back() {
+        let mut dials = 0;
+        let resolver = SchemaResolver::start(
+            ResolverInputs {
+                budget: Duration::from_secs(600),
+                local_docs: Vec::new(),
+                local_identity: "desk".to_string(),
+                open_oracle: Box::new(move || {
+                    dials += 1;
+                    match dials {
+                        1 => Ok(Box::new(DeadConnection) as Box<dyn SchemaOracle>),
+                        2 => Err("restarting".into()),
+                        _ => Ok(Box::new(ColdThenWarm {
+                            calls: Arc::default(),
+                            warm_after: 0,
+                            topic: "/late".to_string(),
+                        })),
+                    }
+                }),
+            },
+            vec!["/late".to_string()],
+        );
+        wait_until("the dead connection was never replaced", || {
+            resolver.answers().candidates.contains_key("/late")
+        });
+    }
+
+    #[test]
+    fn a_failed_round_does_not_retire_a_request_made_while_it_ran() {
+        let (dialing, dialed) = std::sync::mpsc::channel::<()>();
+        let (release, released) = std::sync::mpsc::channel::<()>();
+        let mut first = true;
+        let resolver = SchemaResolver::start(
+            ResolverInputs {
+                budget: Duration::from_secs(600),
+                local_docs: Vec::new(),
+                local_identity: "desk".to_string(),
+                open_oracle: Box::new(move || {
+                    if std::mem::take(&mut first) {
+                        dialing.send(()).unwrap();
+                        released.recv().unwrap();
+                        return Err("no daemon yet".into());
+                    }
+                    Ok(Box::new(ColdThenWarm {
+                        calls: Arc::default(),
+                        warm_after: 0,
+                        topic: "/late".to_string(),
+                    }) as Box<dyn SchemaOracle>)
+                }),
+            },
+            vec!["/late".to_string()],
+        );
+        dialed.recv().unwrap();
+        resolver.note_topic("/late");
+        release.send(()).unwrap();
+        wait_until("the newer request was retired or never answered", || {
+            assert!(
+                resolver.is_asking("/late") || resolver.answers().candidates.contains_key("/late"),
+                "the older round retired the newer request"
+            );
+            resolver.answers().candidates.contains_key("/late")
+        });
+    }
+
     /// …and the retry is PACED. A topic nothing ever serves must not turn the
     /// resolver into a tight round-trip loop against the one daemon this machine
     /// shares with every other consumer.
@@ -1865,7 +2184,7 @@ mod tests {
                 local_identity: "desk".to_string(),
                 open_oracle: Box::new(move || {
                     Ok(Box::new(ColdThenWarm {
-                        calls: oracle_calls,
+                        calls: oracle_calls.clone(),
                         // Never warms: every catalog is empty.
                         warm_after: usize::MAX,
                         topic: "/never".to_string(),

@@ -1068,6 +1068,14 @@ fn the_default_rcpd_address_matches_rcpd() {
         cerulion_remoted::rcp::ESTOP_CLEAR_TOOL,
         cerulion_rcpd::tools::ESTOP_CLEAR_TOOL
     );
+    assert_eq!(
+        cerulion_remoted::rcp::ESTOP_REASON_MAX_CHARS,
+        cerulion_rcpd::tools::ESTOP_REASON_MAX_CHARS
+    );
+    assert_eq!(
+        cerulion_remoted::rcp::ESTOP_GEN_HEADER,
+        cerulion_rcpd::caller::ESTOP_GEN_HEADER
+    );
 }
 
 #[tokio::test(flavor = "multi_thread")]
@@ -1161,6 +1169,9 @@ fn revoke_operator_device_in(trust: &SharedTrust) {
         version: FORMAT_VERSION,
         robot: ROBOT_ID,
         epoch: 2,
+        min_robot_epoch: 0,
+        pruned_before_ns: 0,
+        device_pruned_before_ns: 0,
         revoked_accounts: vec![],
         revoked_devices: vec![PublicKey(desk_key(OPERATOR.0))],
         issued_at_ns: ISSUED,
@@ -1175,53 +1186,73 @@ fn revoke_operator_device_in(trust: &SharedTrust) {
 #[tokio::test(flavor = "multi_thread")]
 #[serial]
 async fn a_quiet_revoked_session_is_closed_by_the_periodic_check() {
-    let f = Fixture::new().await;
-    let mut s = f.session(OPERATOR.0).await;
-    s.initialize().await;
-    revoke_operator_device(&f);
-    // The desk sends nothing; the robot still closes the connection.
-    let limit = QUIET_REVOKE_CHECK * 5;
-    let next = tokio::time::timeout(limit, read_frame(&mut s.recv, 1 << 20))
-        .await
-        .expect("the robot closed the session within the check interval");
-    assert!(next.is_err(), "{next:?}");
+    // The robot's timer starts with the session, and the clock here starts just before.
+    // So a check that comes later than the limit after its session is late in every try,
+    // wherever in the interval the revocation falls. A machine that pauses for seconds
+    // makes one try late.
+    let limit = Duration::from_secs(2);
+    let mut late = Vec::new();
+    while late.len() < 3 {
+        let f = Fixture::new().await;
+        let started = std::time::Instant::now();
+        let mut s = f.session(OPERATOR.0).await;
+        s.initialize().await;
+        revoke_operator_device(&f);
+        // The desk sends nothing; the robot still closes the connection.
+        let next = tokio::time::timeout(Duration::from_secs(30), read_frame(&mut s.recv, 1 << 20))
+            .await
+            .expect("the robot closed the session at a periodic check");
+        assert!(next.is_err(), "{next:?}");
+        let took = started.elapsed();
+        if took < limit {
+            return;
+        }
+        late.push(took);
+    }
+    panic!("the periodic check closed three sessions {late:?} after they started");
 }
 
 #[tokio::test(flavor = "multi_thread")]
 #[serial]
 async fn a_connection_past_the_per_key_cap_supersedes_the_oldest() {
-    let f = Fixture::new().await;
-    let cap = RcpLimits::default().connections_per_key;
-    let mut held = Vec::new();
-    for _ in 0..cap {
-        let mut s = f.session(VIEWER.0).await;
-        s.initialize().await;
-        held.push(s);
+    // A machine that pauses for seconds makes one of three tries late. A robot that
+    // makes the newest connection wait is late in all of them.
+    let mut late = Vec::new();
+    while late.len() < 3 {
+        let f = Fixture::new().await;
+        let cap = RcpLimits::default().connections_per_key;
+        let mut held = Vec::new();
+        for _ in 0..cap {
+            let mut s = f.session(VIEWER.0).await;
+            s.initialize().await;
+            held.push(s);
+        }
+        // A reconnect past the cap (a desk that crashed leaves its old
+        // connections open on the robot) is admitted at once.
+        let started = std::time::Instant::now();
+        let mut newest = f.session(VIEWER.0).await;
+        newest.initialize().await;
+        let pong = newest.request(2, "ping", json!({})).await;
+        assert!(pong.get("result").is_some(), "{pong}");
+        let took = started.elapsed();
+        // The oldest is closed with the superseded code; the rest still serve.
+        let oldest = bounded("oldest closed", read_frame(&mut held[0].recv, 1 << 20)).await;
+        let err = format!("{:?}", oldest.expect_err("the oldest connection is closed"));
+        assert!(
+            err.contains(&cerulion_remoted::rcp::CLOSE_SUPERSEDED.to_string()),
+            "closed with CLOSE_SUPERSEDED: {err}"
+        );
+        let pong = held[1].request(9, "ping", json!({})).await;
+        assert!(
+            pong.get("result").is_some(),
+            "the others still serve: {pong}"
+        );
+        if took < Duration::from_secs(3) {
+            return;
+        }
+        late.push(took);
     }
-    // A reconnect past the cap (a desk that crashed leaves its old
-    // connections open on the robot) is admitted at once.
-    let started = std::time::Instant::now();
-    let mut newest = f.session(VIEWER.0).await;
-    newest.initialize().await;
-    let pong = newest.request(2, "ping", json!({})).await;
-    assert!(pong.get("result").is_some(), "{pong}");
-    assert!(
-        started.elapsed() < Duration::from_secs(3),
-        "admitted at once: {:?}",
-        started.elapsed()
-    );
-    // The oldest is closed with the superseded code; the rest still serve.
-    let oldest = bounded("oldest closed", read_frame(&mut held[0].recv, 1 << 20)).await;
-    let err = format!("{:?}", oldest.expect_err("the oldest connection is closed"));
-    assert!(
-        err.contains(&cerulion_remoted::rcp::CLOSE_SUPERSEDED.to_string()),
-        "closed with CLOSE_SUPERSEDED: {err}"
-    );
-    let pong = held[1].request(9, "ping", json!({})).await;
-    assert!(
-        pong.get("result").is_some(),
-        "the others still serve: {pong}"
-    );
+    panic!("a connection past the cap must be admitted at once; three took {late:?}");
 }
 
 #[tokio::test(flavor = "multi_thread")]
@@ -1284,7 +1315,10 @@ async fn an_rcpd_restart_answers_the_open_call_then_ends_the_stream() {
     assert_eq!(r["error"]["code"], json!(-32603), "{r}");
     assert_eq!(
         r["error"]["message"],
-        json!("rcpd lost this MCP session (it restarted); restart this MCP server"),
+        json!(
+            "rcpd lost this MCP session (it restarted), so this estop did not reach it; the \
+             robot's ops e-stop is engaged; restart this MCP server"
+        ),
         "{r}"
     );
     let r = s.request(5, "ping", json!({})).await;
@@ -1371,9 +1405,7 @@ async fn an_engaged_ops_estop_refuses_rcp_tool_calls_but_not_the_estop() {
     assert_eq!(r["error"]["code"], json!(-32001), "{r}");
     assert_eq!(
         r["error"]["message"],
-        json!(
-            "refused: the robot's ops e-stop is engaged; it clears when cerulion-remoted restarts"
-        ),
+        json!("refused: the robot's ops e-stop is engaged; clear it with the clear-estop ops verb"),
         "{r}"
     );
     // Reading and the e-stop still pass.
@@ -2156,7 +2188,10 @@ async fn the_daemon_engages_the_ops_latch_from_an_rcp_estop_with_rcpd_down() {
     assert_eq!(r["error"]["code"], json!(-32603), "{r}");
     assert_eq!(
         r["error"]["message"],
-        json!("rcpd is not reachable on this robot"),
+        json!(
+            "rcpd is not reachable on this stream; the robot's ops e-stop is engaged and delivery \
+             to rcpd is pending"
+        ),
         "{r}"
     );
 

@@ -23,19 +23,16 @@ pub(crate) fn decode(mut bytes: &[u8]) -> Option<Vec<String>> {
     bytes.is_empty().then_some(names)
 }
 
-pub(crate) fn encode<'a>(
-    names: impl ExactSizeIterator<Item = &'a str>,
-    bytes: &mut Vec<u8>,
-) -> Option<()> {
-    let count = u32::try_from(names.len()).ok()?;
+pub(crate) fn encode<'a>(names: impl ExactSizeIterator<Item = &'a str>, bytes: &mut Vec<u8>) {
+    // The driver admits at most 32 names of at most 128 bytes each.
+    let count = names.len() as u32;
     bytes.clear();
     bytes.extend_from_slice(&count.to_le_bytes());
     for name in names {
-        let len = u32::try_from(name.len()).ok()?;
+        let len = name.len() as u32;
         bytes.extend_from_slice(&len.to_le_bytes());
         bytes.extend_from_slice(name.as_bytes());
     }
-    Some(())
 }
 
 #[cfg(test)]
@@ -48,9 +45,9 @@ mod tests {
         let names = ["gripper", "wrist_roll"];
         assert_eq!(decode(bytes).unwrap(), names);
         let mut encoded = Vec::new();
-        encode(names.into_iter(), &mut encoded).unwrap();
+        encode(names.into_iter(), &mut encoded);
         assert_eq!(encoded, bytes);
-        encode(["a"].into_iter(), &mut encoded).unwrap();
+        encode(["a"].into_iter(), &mut encoded);
         assert_eq!(encoded, b"\x01\0\0\0\x01\0\0\0a");
     }
 }
