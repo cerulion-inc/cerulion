@@ -2,6 +2,13 @@
 
 use super::*;
 
+/// Why an already-open clear was not committed.
+enum Uncommitted {
+    Overtaken,
+    Stale,
+    LocalOnly(String),
+}
+
 impl ToolHost {
     pub(in crate::tools) async fn driver_estop(
         &self,
@@ -227,22 +234,47 @@ impl ToolHost {
                             Value::Null,
                         )
                     })?;
+                // The observation may have aged or changed while the intent
+                // was written. Remote admission is rechecked here, outside
+                // `latch_io`; the cached sample is read again inside it.
+                let remote = crate::caller::remote().is_some();
+                if remote {
+                    self.driver_observation(true)
+                        .map_err(|reason| call.deny("local_only", &reason))?;
+                }
                 let committed = {
                     let _io = self.latch_io.lock().unwrap_or_else(PoisonError::into_inner);
+                    let latest = self
+                        .journal
+                        .state_sample(DRIVER_OBSERVATION, remote)
+                        .map_err(Uncommitted::LocalOnly)
+                        .and_then(|sample| {
+                            sample
+                                .filter(|(_, arrived)| arrived.elapsed() < FRESH)
+                                .and_then(|(text, _)| Observation::parse(&text).ok())
+                                .ok_or(Uncommitted::Stale)
+                        });
                     let mut state = self
                         .remote_gen
                         .lock()
                         .unwrap_or_else(PoisonError::into_inner);
                     if overtaken_locked(&state) || self.estopped() {
-                        false
+                        Err(Uncommitted::Overtaken)
                     } else {
-                        commit_gen_locked(&mut state);
-                        true
+                        latest.and_then(|latest| {
+                            if latest.stop.latched || latest.stop.generation != generation {
+                                return Err(Uncommitted::Overtaken);
+                            }
+                            commit_gen_locked(&mut state);
+                            Ok(())
+                        })
                     }
                 };
-                if !committed {
-                    return Err(refuse_overtaken());
-                }
+                committed.map_err(|why| match why {
+                    Uncommitted::Overtaken => refuse_overtaken(),
+                    Uncommitted::Stale => call.dispatch_failure(JournalError::SourceStale),
+                    Uncommitted::LocalOnly(reason) => call.deny("local_only", &reason),
+                })?;
                 reset_hold_if_answered();
                 // The clear has taken effect, so a failed `ok` is only logged.
                 let receipt = self.record(ESTOP_CLEAR_TOOL, &call.digest, ReceiptOutcome::Ok);

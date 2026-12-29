@@ -2868,4 +2868,60 @@ mod tests {
         assert_eq!(stages, ["Intent", "Denied"]);
         assert_eq!(host.remote_gen.lock().unwrap().cleared_through_seq, 0);
     }
+
+    #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+    async fn an_already_open_clear_rereads_the_observation_before_committing() {
+        // (later stop state, or None to let the observation expire; refusal)
+        let cases = [
+            (Some((true, 0)), Some("estop_overtaken")),
+            (Some((false, 1)), Some("estop_overtaken")),
+            (None, Some("source_stale")),
+            (Some((false, 0)), None),
+        ];
+        for (case, (later, expected)) in cases.into_iter().enumerate() {
+            let dir = tempfile::tempdir().expect("tempdir");
+            let (host, mgr, commands) = arm_host(&format!("open_clear_reread{case}"), dir.path());
+            host.needs_local_clear.store(1, Ordering::SeqCst);
+            let mut publisher = mgr
+                .create_publisher_simple(
+                    &commands.replace("/commands", "/observations"),
+                    cerulion_core::wire::MaxSliceLen::const_new(4096),
+                )
+                .expect("observation publisher");
+            let mut observe = async |seq: u64, latched: bool, generation: u64| {
+                tokio::time::timeout(Duration::from_secs(15), async {
+                    while !matches!(
+                        host.driver_observation(false),
+                        Ok(Some((seen, _))) if seen.seq == seq
+                    ) {
+                        let mut proxy = publisher.loan_proxy::<RosString>().expect("loan");
+                        proxy
+                            .set_data(&open_clear_observation(seq, latched, generation))
+                            .expect("set");
+                        drop(proxy);
+                        tokio::time::sleep(Duration::from_millis(5)).await;
+                    }
+                })
+                .await
+                .expect("the journal saw the observation");
+            };
+            observe(1, false, 0).await;
+            let (code, stages) = interfere_with_open_clear(&host, dir.path(), None, || async {
+                match later {
+                    Some((latched, generation)) => observe(2, latched, generation).await,
+                    None => tokio::time::sleep(crate::journal::DRIVER_FRESHNESS).await,
+                }
+            })
+            .await;
+            assert_eq!(code.as_deref(), expected, "case {case}");
+            let held = host.needs_local_clear.load(Ordering::SeqCst);
+            if expected.is_some() {
+                assert_eq!(stages, ["Intent", "Denied"], "case {case}");
+                assert_eq!(held, 1, "case {case}");
+            } else {
+                assert_eq!(stages, ["Intent", "Ok"], "case {case}");
+                assert_eq!(held, 0, "case {case}");
+            }
+        }
+    }
 }

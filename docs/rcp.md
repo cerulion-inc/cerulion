@@ -893,9 +893,11 @@ field. A published clear is receipted `ok` or `error:<outcome>`, and any
 outcome other than an acknowledged clear leaves the latch closed. When
 neither side is latched, `estop_clear` writes an `intent` receipt before it
 takes effect; if that receipt cannot be written, it returns
-`receipt_failed` and changes nothing. It then writes `ok`, or `denied` when
-a newer stop overtook it. An `ok` that cannot be written is logged as an
-error, the clear stands, and the result carries the `intent` receipt.
+`receipt_failed` and changes nothing. Before committing, it reads the
+observation again: a stale one is refused as `source_stale`, and a newer
+stop or a changed driver stop state as `estop_overtaken`. It then writes
+`ok`, or `denied` for a refusal. An `ok` that cannot be written is logged as
+an error, the clear stands, and the result carries the `intent` receipt.
 A driver `estop` does not rewrite
 `<receipts>.estop`, which RCP 2 creates at startup. The daemon parses each
 outcome frame exactly as published, so a repeated key makes it `unknown`.
