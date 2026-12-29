@@ -432,7 +432,7 @@ impl RcpManifest {
     /// Agent mode returns false after reading the manifest and does not
     /// resolve the graph.
     pub fn operator_clear_without_body(path: &Path) -> bool {
-        let Ok(manifest) = Self::read(path) else {
+        let Ok((_, manifest)) = Self::read(path) else {
             return false;
         };
         if manifest.limits.estop_clear != EstopClear::Operator {
