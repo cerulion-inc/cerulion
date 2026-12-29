@@ -103,12 +103,12 @@
 27 crates/cerulion_core/src/barrier.rs
 4 crates/cerulion_core/src/clock.rs
 6 crates/cerulion_core/src/codegen/cdr_codec.rs
-50 crates/cerulion_core/src/codegen/generator/structs.rs
-2 crates/cerulion_core/src/codegen/generator/wire_impl.rs
-1 crates/cerulion_core/src/codegen/layout.rs
-4 crates/cerulion_core/src/codegen/resolve.rs
+50 crates/cerulion_codegen/src/generator/structs.rs
+2 crates/cerulion_codegen/src/generator/wire_impl.rs
+1 crates/cerulion_codegen/src/layout.rs
+4 crates/cerulion_codegen/src/resolve.rs
 1 crates/cerulion_core/src/codegen/route_budget.rs
-1 crates/cerulion_core/src/codegen/schema.rs
+1 crates/cerulion_codegen/src/schema.rs
 9 crates/cerulion_core/src/codegen/slice_ceiling.rs
 9 crates/cerulion_core/src/codegen/unknown_hash.rs
 15 crates/cerulion_core/src/credit.rs

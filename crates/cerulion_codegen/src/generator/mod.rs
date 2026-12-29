@@ -38,9 +38,7 @@ pub use wire_impl::{variable_schema_max_slice_len, IN_REPO_PACKAGES};
 // (the RUNTIME lookup): the pure table MATCH, the shared in-repo guard, and
 // the catch-all byte count — crate-internal, so the public surface stays the
 // two functions above plus `slice_ceiling`'s own.
-pub(crate) use wire_impl::{
-    in_repo_package, variable_schema_listed_tier, UNLISTED_SCHEMA_FALLBACK_BYTES,
-};
+pub use wire_impl::{in_repo_package, variable_schema_listed_tier, UNLISTED_SCHEMA_FALLBACK_BYTES};
 
 use super::schema::{FieldDef, FieldType, MessageSchema};
 
@@ -243,7 +241,7 @@ fn generate_schema_constants(out: &mut String, schema: &MessageSchema) {
 #[cfg(test)]
 mod tests {
     use super::*;
-    use crate::codegen::schema::{FieldDef, FieldType};
+    use crate::schema::{FieldDef, FieldType};
 
     /// Every schema emits a unit marker `pub struct <Name>;`
     /// plus `impl ShmMessage for <Name>` wiring the GATs to `<Name>Shm[<'a>]`.

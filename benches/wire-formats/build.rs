@@ -2,7 +2,7 @@
 //! parse, resolve and generate steps `crates/native_ros2_messages/build.rs`
 //! uses. The FlatBuffers and Cap'n Proto code is vendored in `src/` instead,
 //! so a build needs no `flatc` or `capnp` binary (README.md, "Generated code").
-use cerulion_core::codegen::{generate_schema, parse_rosmsg, resolve_fixed_nested};
+use cerulion_codegen::{generate_schema, parse_rosmsg, resolve_fixed_nested};
 use std::fs;
 use std::path::Path;
 

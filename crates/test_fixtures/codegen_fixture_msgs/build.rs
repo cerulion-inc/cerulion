@@ -6,7 +6,7 @@
 use std::fs;
 use std::path::{Path, PathBuf};
 
-use cerulion_core::codegen::{
+use cerulion_codegen::{
     generate_schema, parse_rosmsg, parse_rossrv, resolve_fixed_nested, MessageSchema,
 };
 

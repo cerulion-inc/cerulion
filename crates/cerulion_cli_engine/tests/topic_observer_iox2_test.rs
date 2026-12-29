@@ -30,7 +30,7 @@ mod fresh_executable;
 use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::Arc;
 use std::thread::JoinHandle;
-use std::time::{Duration, SystemTime, UNIX_EPOCH};
+use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
 
 use cerulion_cli_engine::topic_cmd::{
     topic_echo, topic_hz, topic_info, STD_MSGS_STRING_SCHEMA_HASH,
@@ -491,17 +491,25 @@ impl SharedOutput {
         String::from_utf8_lossy(&self.0.lock().expect("output lock").bytes).into_owned()
     }
 
-    /// The time between each `line` the observer wrote and the one before it.
-    fn gaps_between(&self, line: &str) -> Vec<Duration> {
+    /// The time the observer finished writing each occurrence of `line`.
+    fn write_times(&self, line: &str) -> Vec<std::time::Instant> {
         let written = self.0.lock().expect("output lock");
         let text = String::from_utf8_lossy(&written.bytes);
-        let times: Vec<_> = text
-            .match_indices(line)
+        text.match_indices(line)
             .filter_map(|(at, _)| {
                 let end = at + line.len();
                 let write = written.writes.iter().find(|(len, _)| *len >= end);
                 write.map(|(_, when)| *when)
             })
+            .collect()
+    }
+
+    /// The time between each `line` written at or after `since` and the one before it.
+    fn gaps_since(&self, line: &str, since: std::time::Instant) -> Vec<Duration> {
+        let times: Vec<_> = self
+            .write_times(line)
+            .into_iter()
+            .filter(|when| *when >= since)
             .collect();
         times.windows(2).map(|pair| pair[1] - pair[0]).collect()
     }
@@ -1056,27 +1064,12 @@ fn echo_displays_non_notifying_publisher_via_timeout_drain() {
 #[test]
 #[serial]
 fn hz_reports_tick_on_silent_topic() {
-    let topic = unique_topic("hz_silent");
-    let _writer = RawTopicWriter::new(&topic, /* notifying = */ false);
-
-    let (handle, shared) = spawn_hz_watched(topic.clone());
-
-    // Two reports in a row come about 1 s apart. A machine that pauses for seconds
-    // spreads one pair; a report that is slower than its second spreads all of them. The
-    // times are those of the writes, so a test thread that reads late changes nothing.
-    const LINE: &str = "no messages received";
-    let limit = Duration::from_millis(1200);
-    wait_for_output(&handle, &shared, "two silent reports 1 s apart", |_| {
-        let gaps = shared.gaps_between(LINE);
-        gaps.iter().any(|gap| *gap < limit) || gaps.len() >= 8
-    });
-
-    let (res, _out) = handle.finish();
-    res.expect("topic_hz must return Ok on a silent topic");
-    let gaps = shared.gaps_between(LINE);
+    let reports = silent_hz_reports(unique_topic("hz_silent"));
     assert!(
-        gaps.iter().any(|gap| *gap < limit),
-        "hz must tick its 1s report on a silent topic; the reports came {gaps:?} apart"
+        reports
+            .iter()
+            .all(|line| line.starts_with("no messages received ")),
+        "hz must report silence on every line: {reports:?}"
     );
 }
 
@@ -1276,30 +1269,28 @@ fn echo_gap_marker_accounts_for_queue_overflow_loss() {
 // yields `Schema: pkg/Type (0x…)`; a frame carrying an unknown hash yields
 // `Schema hash: 0x… (…unresolved…)`. Driven over the real observer harness.
 // ─────────────────────────────────────────────────────────────────────
-#[test]
-#[serial]
-fn topic_info_names_known_builtin_schema() {
-    let _network = EnvGuard::set("CERULION_NETWORK", "off");
-    let topic = unique_topic("info_known");
-    let writer = RawTopicWriter::new(&topic, /* notifying = */ true);
-
-    // topic_info blocks up to 1s for a frame; run it on a thread, wait for its
-    // subscriber to connect on this publisher, then send a std_msgs/String frame
-    // (a built-in the local walker names).
-    let handle = {
-        let topic = topic.clone();
-        ObserverThread::spawn(move |_| topic_info(&topic, None))
-    };
-    let deadline = std::time::Instant::now() + Duration::from_secs(10);
-    assert!(
-        writer.await_connected(1, deadline, || handle.is_finished()),
-        "topic_info subscriber and listener must connect before send"
-    );
-    writer.publish_to_reader(&build_string_frame(0, 1_000, "info-known"));
-
+fn topic_info_after_one_frame(topic: &str, frame: &[u8]) -> String {
+    let writer = RawTopicWriter::new(topic, true);
+    let observer_topic = topic.to_owned();
+    let deadline = Instant::now() + Duration::from_secs(10);
+    let handle = ObserverThread::spawn(move |_| topic_info(&observer_topic, None));
+    let connected = writer.await_connected(1, deadline, || handle.is_finished());
+    if connected {
+        writer.publish_to_reader(frame);
+    }
     let info = handle
         .finish()
         .expect("topic_info must return Ok on a live topic");
+    assert!(connected, "no subscriber connected to {topic}: {info}");
+    info
+}
+
+#[test]
+#[serial]
+fn topic_info_names_known_builtin_schema() {
+    let _guard = EnvGuard::set("CERULION_NETWORK", "off");
+    let topic = unique_topic("info_known");
+    let info = topic_info_after_one_frame(&topic, &build_string_frame(0, 1_000, "info-known"));
     assert!(
         info.contains(&format!(
             "Schema: std_msgs/String (0x{STD_MSGS_STRING_SCHEMA_HASH:016x})"
@@ -1312,39 +1303,35 @@ fn topic_info_names_known_builtin_schema() {
 #[test]
 #[serial]
 fn topic_info_reports_unknown_hash_with_hint() {
-    // CERULION_NETWORK=off makes the unknown-hash REMOTE fallback a fast,
-    // hermetic local-only no-op (the LOCAL topic path is unaffected — the
-    // kill-switch only gates the remote branch).
     let _guard = EnvGuard::set("CERULION_NETWORK", "off");
     let topic = unique_topic("info_unknown");
-    let writer = RawTopicWriter::new(&topic, /* notifying = */ true);
-
-    let handle = {
-        let topic = topic.clone();
-        ObserverThread::spawn(move |_| topic_info(&topic, None))
-    };
-    // Send only once topic_info's subscriber and listener are connected. The
-    // service keeps no history, so a single frame sent before the subscriber
-    // attaches reaches nobody and topic_info reports "no messages yet".
-    let deadline = std::time::Instant::now() + Duration::from_secs(10);
+    let frame = build_frame_with_hash(0x0123_4567_89AB_CDEF, 0, 2_000);
+    let info = topic_info_after_one_frame(&topic, &frame);
     assert!(
-        writer.await_connected(1, deadline, || handle.is_finished()),
-        "topic_info subscriber and listener must connect before send"
-    );
-    // A frame carrying a bogus schema hash no walker knows.
-    let bogus = 0x0123_4567_89AB_CDEFu64;
-    writer.publish_to_reader(&build_frame_with_hash(bogus, 0, 2_000));
-
-    let info = handle
-        .finish()
-        .expect("topic_info must return Ok on a live topic");
-    assert!(
-        info.contains(&format!("Schema hash: 0x{bogus:016x}")),
-        "an unknown hash is shown verbatim: {info}"
+        info.contains("Schema hash: 0x0123456789abcdef ("),
+        "the delivered frame's unknown hash must be shown verbatim: {info}"
     );
     assert!(
-        info.contains("schema name unresolved"),
+        info.contains("schema name unresolved")
+            && info.contains("add the robot's `.msg` under `schemas/` to name it"),
         "an unknown hash carries the resolution hint: {info}"
+    );
+    assert!(
+        info.ends_with("Last sequence: 0\nLast timestamp: 2000ns"),
+        "topic_info must describe the one delivered frame: {info}"
+    );
+}
+
+#[test]
+#[serial]
+fn topic_info_silent_topic_reports_no_messages() {
+    let _guard = EnvGuard::set("CERULION_NETWORK", "off");
+    let topic = unique_topic("info_silent");
+    let _writer = RawTopicWriter::new(&topic, true);
+    let info = topic_info(&topic, None).expect("topic_info must return Ok on a silent topic");
+    assert_eq!(
+        info,
+        format!("Topic: {topic}\nStatus: active (no messages yet)")
     );
 }
 
@@ -1399,42 +1386,83 @@ fn echo_missing_topic_under_kill_switch_says_network_off() {
 // frames still flow — plus the silence surface itself.
 // ═════════════════════════════════════════════════════════════════════
 
-/// The silence surface: on a topic that exists but never publishes, hz's
-/// empty-window line must name WHERE the frames were supposed to come from
-/// and HOW LONG none have arrived. A bare "no messages
-/// received" leaves an operator unable to tell
-/// "about to stream" from "the data plane is dead".
+fn silent_hz_reports(topic: String) -> Vec<String> {
+    const LINE: &str = "no messages received";
+    let min_gap = Duration::from_millis(750);
+    let max_gap = Duration::from_millis(1200);
+
+    let _guard = EnvGuard::set("CERULION_NETWORK", "off");
+    let writer = RawTopicWriter::new(&topic, /* notifying = */ false);
+    let (handle, shared) = spawn_hz_watched(topic);
+    let connect_deadline = Instant::now() + EVENT_WAIT;
+    let connected = writer.await_connected(1, connect_deadline, || handle.is_finished());
+    let publisher_observed_at = Instant::now();
+    if connected {
+        // Two reports in a row come about 1 s apart. A machine that pauses for seconds
+        // spreads one pair; a report that is slower than its second spreads all of them.
+        // Ignore reports written before the publisher confirmed attachment, and measure
+        // write times directly so a test thread that reads late changes nothing.
+        wait_for_output(&handle, &shared, "two silent reports 1 s apart", |_| {
+            let gaps = shared.gaps_since(LINE, publisher_observed_at);
+            gaps.iter().any(|gap| *gap < max_gap) || gaps.len() >= 8
+        });
+    }
+
+    let stop_at = Instant::now();
+    let (res, out) = handle.finish();
+    let exit_latency = stop_at.elapsed();
+    res.expect("topic_hz must return Ok on a silent topic");
+    assert!(
+        exit_latency < EXIT_WAIT,
+        "topic_hz must exit within {EXIT_WAIT:?} after running=false; took {exit_latency:?}"
+    );
+    assert!(connected, "the silent observer did not connect");
+
+    let times: Vec<_> = shared
+        .write_times(LINE)
+        .into_iter()
+        .filter(|when| *when >= publisher_observed_at)
+        .collect();
+    assert!(
+        times.len() >= 2,
+        "expected at least two silence reports after attachment confirmation; saw:\n{out}"
+    );
+    let gaps = shared.gaps_since(LINE, publisher_observed_at);
+    assert!(
+        gaps.iter().all(|gap| *gap >= min_gap),
+        "hz must not tick faster than its 1s cadence; the reports came {gaps:?} apart:\n{out}"
+    );
+    assert!(
+        gaps.iter().any(|gap| *gap < max_gap),
+        "hz must tick its 1s report on a silent topic; the reports came {gaps:?} apart:\n{out}"
+    );
+    out.lines().map(str::to_owned).collect()
+}
+
 #[test]
 #[serial]
 fn hz_silent_report_names_the_source_and_the_elapsed_silence() {
-    let topic = unique_topic("hz_silence_named");
-    let _writer = RawTopicWriter::new(&topic, /* notifying = */ false);
-
-    let (handle, shared) = spawn_hz_watched(topic.clone());
-    wait_for_output(&handle, &shared, "two silent reports", |out| {
-        out.matches("no messages received").count() >= 2
-    });
-
-    let (res, out) = handle.finish();
-    res.expect("topic_hz must return Ok on a silent topic");
-
-    // The existing cadence contract is untouched…
-    assert!(
-        out.matches("no messages received").count() >= 2,
-        "hz must still tick its 1s report on a silent topic; saw:\n{out}"
-    );
-    // …and every empty report now carries the two facts the operator needs.
-    assert!(
-        out.contains("attached to a local producer"),
-        "the silent report must name the frame source; saw:\n{out}"
-    );
-    // DECODABLE, not just "frames": the count includes only frames surviving
-    // the wire filter, so claiming "0 frames" during a malformed-frame storm
-    // would be an affirmatively wrong claim about the network.
-    assert!(
-        out.contains("0 decodable frames in"),
-        "the silent report must state how long nothing has arrived; saw:\n{out}"
-    );
+    let reports = silent_hz_reports(unique_topic("hz_silence_named"));
+    let mut prev_seconds = 0u64;
+    for line in &reports {
+        assert!(
+            line.starts_with("no messages received ")
+                && line.contains("attached to a local producer"),
+            "silence report must name the local source: {line}"
+        );
+        let seconds: u64 = line
+            .rsplit_once("; 0 decodable frames in ")
+            .and_then(|(_, rest)| rest.strip_suffix('s'))
+            .and_then(|n| n.parse().ok())
+            .unwrap_or_else(|| {
+                panic!("silence report must state elapsed silence in seconds: {line}")
+            });
+        assert!(
+            seconds > prev_seconds,
+            "elapsed silence must advance across reports (prev {prev_seconds}s, got {seconds}s): {reports:?}"
+        );
+        prev_seconds = seconds;
+    }
 }
 
 /// THE SHAPE: an external event source rings `{topic}/event` as fast

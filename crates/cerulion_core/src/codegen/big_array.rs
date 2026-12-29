@@ -57,11 +57,9 @@ use serde::{Deserialize, Deserializer, Serialize, Serializer};
 /// Largest `N` for which `serde` implements `Serialize`/`Deserialize` on
 /// `[T; N]` without help (serde 1.0.229: `array_impls! { 1 2 ... 32 }`).
 ///
-/// Defined HERE, beside the helper that exists because of it, and read by
-/// [`crate::codegen::generate_schema`] to decide which snapshot fields get a
-/// `#[serde(with = ...)]` — so the number the generator keys on and the number
-/// this module's tests probe cannot drift apart.
-pub const SERDE_ARRAY_IMPL_CEILING: usize = 32;
+/// Re-exported from `cerulion_codegen` so the number the generator keys on and
+/// the number this module's tests probe cannot drift apart.
+pub use cerulion_codegen::SERDE_ARRAY_IMPL_CEILING;
 
 /// Serialize `[T; N]` as a fixed-length tuple, for any `N`.
 ///

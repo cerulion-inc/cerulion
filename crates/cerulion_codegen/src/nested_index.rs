@@ -31,17 +31,17 @@ use std::collections::BTreeMap;
 
 /// A bound reference: the target's index in the indexed schema slice.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
-pub(crate) struct Bound {
+pub struct Bound {
     /// Index of the target schema.
-    pub(crate) idx: usize,
+    pub idx: usize,
     /// The reference bound through the global bare namespace (step 4),
     /// a binding rosidl would reject.
-    pub(crate) cross_package_bare: bool,
+    pub cross_package_bare: bool,
 }
 
 /// Why a reference did not bind.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
-pub(crate) enum Miss {
+pub enum Miss {
     /// No schema carries the referenced identity or bare name.
     Unknown,
     /// An unqualified name that more than one schema carries.
@@ -53,7 +53,7 @@ pub(crate) enum Miss {
 
 /// Identity registry over one schema slice (see the module docs).
 #[derive(Debug, Clone, Default)]
-pub(crate) struct NestedIndex {
+pub struct NestedIndex {
     /// `package` → `name` → index, for packaged schemas.
     packaged: BTreeMap<String, BTreeMap<String, usize>>,
     /// `name` → index, for package-less schemas.
@@ -64,7 +64,7 @@ pub(crate) struct NestedIndex {
 
 impl NestedIndex {
     /// Index `schemas` by identity, later duplicates winning.
-    pub(crate) fn from_schemas(schemas: &[MessageSchema]) -> Self {
+    pub fn from_schemas(schemas: &[MessageSchema]) -> Self {
         let mut index = Self::default();
         for (idx, schema) in schemas.iter().enumerate() {
             index.insert(schema, idx);
@@ -76,7 +76,7 @@ impl NestedIndex {
     /// identity was already registered (the later definition wins on every
     /// ladder step, the bare namespace included, so a duplicate never
     /// counts twice as an ambiguity).
-    pub(crate) fn insert(&mut self, schema: &MessageSchema, idx: usize) -> Option<usize> {
+    pub fn insert(&mut self, schema: &MessageSchema, idx: usize) -> Option<usize> {
         let slot = match &schema.package {
             Some(pkg) => self
                 .packaged
@@ -98,7 +98,7 @@ impl NestedIndex {
     }
 
     /// The index registered for exactly this identity.
-    pub(crate) fn get(&self, package: Option<&str>, name: &str) -> Option<usize> {
+    pub fn get(&self, package: Option<&str>, name: &str) -> Option<usize> {
         match package {
             Some(pkg) => self.packaged.get(pkg)?.get(name).copied(),
             None => self.loose.get(name).copied(),
@@ -107,14 +107,14 @@ impl NestedIndex {
 
     /// True when `schema`, registered at `idx`, is the active (not
     /// shadowed) definition of its identity.
-    pub(crate) fn is_active(&self, schema: &MessageSchema, idx: usize) -> bool {
+    pub fn is_active(&self, schema: &MessageSchema, idx: usize) -> bool {
         self.get(schema.package.as_deref(), &schema.name) == Some(idx)
     }
 
     /// Bind a nested reference `reference_pkg`/`name` written inside a
     /// schema whose own package is `parent_package` (see the module docs
     /// for the ladder).
-    pub(crate) fn bind(
+    pub fn bind(
         &self,
         reference_pkg: Option<&str>,
         name: &str,

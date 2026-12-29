@@ -38,21 +38,14 @@ test-helpers = []
 
 # cargo-machete cannot see this crate's use of `cerulion_core`: `src/lib.rs` is
 # nothing but `include!(concat!(env!("OUT_DIR"), "/unitree_go.rs"))`, and the
-# GENERATED text is what names `::cerulion_core::…` (the `ShmMessage` impls, the
+# GENERATED text is what names `::cerulion_core::...` (the `ShmMessage` impls, the
 # `#[serde(crate = "::cerulion_core::serde")]` on every `<Name>Snapshot`). The
 # tool reads `use` statements in the checked-in sources, and to it this crate's
-# `src/` is empty — so the dependency is real and the report is a false
+# `src/` is empty, so the dependency is real and the report is a false
 # positive. Waived here rather than left visible, which is the opposite of the
 # `regex` call in `cerulion_core/Cargo.toml`: a waiver for a TRUE positive is
 # how a dead dependency becomes permanent, but leaving a FALSE one visible is
 # how a red gate stays red and stops being read.
-#
-# ⚠ `cerulion_core` is ALSO a `[build-dependencies]` entry below, and that one
-# IS `use`d (build.rs). cargo-machete resolves `ignored` against the union, so
-# if a future version starts reporting "was marked as ignored, but is actually
-# used" for this name, DELETE the waiver rather than restructuring the manifest
-# — the same condition the `iceoryx2-bb-posix` note in `cerulion_core` records.
-# Verified with cargo-machete 0.9.2: clean, no such warning.
 [package.metadata.cargo-machete]
 ignored = ["cerulion_core"]
 
@@ -64,7 +57,7 @@ cerulion_core = { workspace = true }
 # so a bare `::serde` path is never emitted and a local dep would go unused.
 
 [build-dependencies]
-cerulion_core = { workspace = true }
+cerulion_codegen = { workspace = true }
 
 # The demo workspace mirrors the root `[workspace.lints]` table (see
 # `examples/go2/Cargo.toml`), so every member here inherits the SAME strict lints as

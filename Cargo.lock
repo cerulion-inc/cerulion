@@ -1429,6 +1429,17 @@ dependencies = [
 ]
 
 [[package]]
+name = "cerulion_codegen"
+version = "2.2.0"
+dependencies = [
+ "serde",
+ "serde_json",
+ "serde_yaml",
+ "thiserror 2.0.21",
+ "tracing",
+]
+
+[[package]]
 name = "cerulion_connectd"
 version = "2.2.0"
 dependencies = [
@@ -1458,6 +1469,7 @@ dependencies = [
  "bytemuck",
  "cerulion-wire",
  "cerulion_cli_engine",
+ "cerulion_codegen",
  "cerulion_core",
  "cerulion_macros",
  "cerulion_node_abi",
@@ -1713,6 +1725,7 @@ dependencies = [
  "serde",
  "serde_json",
  "serde_yaml",
+ "serial_test",
  "tempfile",
  "thiserror 2.0.21",
  "tokio",
@@ -2074,6 +2087,7 @@ dependencies = [
 name = "codegen_fixture_msgs"
 version = "2.2.0"
 dependencies = [
+ "cerulion_codegen",
  "cerulion_core",
 ]
 
@@ -5553,6 +5567,7 @@ dependencies = [
 name = "native_ros2_messages"
 version = "2.2.0"
 dependencies = [
+ "cerulion_codegen",
  "cerulion_core",
  "paste",
  "serde_json",

@@ -522,10 +522,22 @@ dependencies = [
 ]
 
 [[package]]
+name = "cerulion_codegen"
+version = "2.2.0"
+dependencies = [
+ "serde",
+ "serde_json",
+ "serde_yaml",
+ "thiserror 2.0.18",
+ "tracing",
+]
+
+[[package]]
 name = "cerulion_core"
 version = "2.2.0"
 dependencies = [
  "base64 0.22.1",
+ "cerulion_codegen",
  "cerulion_macros",
  "cerulion_node_abi",
  "cerulion_pairing",
@@ -2714,6 +2726,7 @@ dependencies = [
 name = "native_ros2_messages"
 version = "2.2.0"
 dependencies = [
+ "cerulion_codegen",
  "cerulion_core",
 ]
 
@@ -4875,6 +4888,7 @@ checksum = "ebc1c04c71510c7f702b52b7c350734c9ff1295c464a03335b00bb84fc54f853"
 name = "unitree_go"
 version = "0.1.0"
 dependencies = [
+ "cerulion_codegen",
  "cerulion_core",
 ]
 

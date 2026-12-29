@@ -64,9 +64,9 @@
 1 candour-voice crates/cerulion_cli_engine/tests/graph_profile_iox2_test.rs
 2 candour-voice crates/cerulion_cli_engine/tests/replay_engine_test.rs
 2 candour-voice crates/cerulion_cli_engine/tests/ros_attach_test.rs
+1 plan-step crates/cerulion_codegen/src/generator/structs.rs
 1 candour-voice crates/cerulion_connectd/tests/reinject_e2e_test.rs
 1 candour-voice crates/cerulion_core/build.rs
-1 plan-step crates/cerulion_core/src/codegen/generator/structs.rs
 2 plan-step crates/cerulion_core/src/flashback.rs
 1 candour-voice crates/cerulion_core/src/flashback/retention.rs
 11 plan-step crates/cerulion_core/src/graph/topology.rs
