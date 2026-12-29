@@ -782,6 +782,31 @@ mod tests {
         );
     }
 
+    /// Enables every callsite and records nothing.
+    ///
+    /// See the comment in `moved_codegen_diagnostics_keep_the_core_tracing_targets`.
+    fn arm_tracing_capture() {
+        struct GlobalFloor;
+        impl tracing::Subscriber for GlobalFloor {
+            fn enabled(&self, _: &tracing::Metadata<'_>) -> bool {
+                true
+            }
+            fn new_span(&self, _: &tracing::span::Attributes<'_>) -> tracing::span::Id {
+                tracing::span::Id::from_u64(1)
+            }
+            fn record(&self, _: &tracing::span::Id, _: &tracing::span::Record<'_>) {}
+            fn record_follows_from(&self, _: &tracing::span::Id, _: &tracing::span::Id) {}
+            fn event(&self, _: &tracing::Event<'_>) {}
+            fn enter(&self, _: &tracing::span::Id) {}
+            fn exit(&self, _: &tracing::span::Id) {}
+        }
+        static ARMED: std::sync::Once = std::sync::Once::new();
+        ARMED.call_once(|| {
+            let _ = tracing::subscriber::set_global_default(GlobalFloor);
+        });
+        tracing::callsite::rebuild_interest_cache();
+    }
+
     #[test]
     fn moved_codegen_diagnostics_keep_the_core_tracing_targets() {
         #[derive(Clone, Default)]
@@ -821,6 +846,14 @@ mod tests {
             fn enter(&self, _: &tracing::span::Id) {}
             fn exit(&self, _: &tracing::span::Id) {}
         }
+
+        // A sibling test can hit the same warn callsite on a thread with no
+        // subscriber. With one registered dispatcher, tracing-core caches that
+        // thread's Interest::never, and this capture then misses the event.
+        // A process-wide subscriber that enables events keeps the cache from
+        // recording never. The rebuild repairs a callsite poisoned before this
+        // subscriber was installed. The thread-local capture still records.
+        arm_tracing_capture();
 
         let capture = Capture::default();
         tracing::subscriber::with_default(capture.clone(), || {
