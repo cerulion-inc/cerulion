@@ -1,0 +1,14 @@
+schema: rcp.card/1
+identity:
+  make: TheRobotStudio
+  model: SO-101
+  serial: unknown
+  hardware_revision: unknown
+  firmware: unknown
+embodiment: arm
+groups:
+  arm: [shoulder_pan, shoulder_lift, elbow_flex, wrist_flex, wrist_roll]
+  gripper: [gripper]
+sensors:
+  - { name: front, kind: camera }
+  - { name: wrist, kind: camera }
