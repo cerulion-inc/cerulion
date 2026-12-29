@@ -48,7 +48,7 @@ capnp = "=0.27.3"
 [build-dependencies]
 # build.rs runs Cerulion's own schema codegen for msg/ImuSample.msg, the
 # same steps crates/native_ros2_messages/build.rs uses.
-cerulion_core = { path = "../../crates/cerulion_core" }
+cerulion_codegen = { path = "../../crates/cerulion_codegen" }
 
 [dev-dependencies]
 criterion = { version = "=0.8.2", default-features = false, features = ["cargo_bench_support"] }

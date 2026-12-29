@@ -587,49 +587,11 @@ impl OffsetEntry {
 /// The bytes of a frame that PRECEDE its variable data, for a schema whose
 /// fixed section is `fixed_size` bytes and whose offset table has
 /// `offset_table_entries` entries: the 40-byte [`WireHeader`], the fixed
-/// section, then one [`OffsetEntry`] per variable field (the layout the
-/// publisher writes — `total_size = WireHeader::SIZE + payload.len()`, the
-/// payload being fixed section + offset table + variable data) — i.e.
-/// `WireHeader::SIZE + WireLayout::data_floor()`, for a layout. `None` when
-/// the sum overflows `usize`.
-///
-/// This is the ONE wire-representability rule every size fold consults
-/// (the CLI engine's schema surfaces, the recorder's schema corpus): a
-/// schema is representable iff even its EMPTY frame — this prefix and not a
-/// single variable byte — fits the `u32` `total_size`. A ceiling stated on
-/// the fixed section alone (`fixed_size <= u32::MAX`) accepts a schema whose
-/// smallest frame is `u32::MAX + 32` bytes, which no publisher can emit.
-pub const fn frame_prefix_size(fixed_size: usize, offset_table_entries: usize) -> Option<usize> {
-    let Some(table) = offset_table_entries.checked_mul(OffsetEntry::SIZE) else {
-        return None;
-    };
-    let Some(payload) = fixed_size.checked_add(table) else {
-        return None;
-    };
-    payload.checked_add(WireHeader::SIZE)
-}
-
-/// True when NO frame of this shape can declare its `total_size`: the
-/// prefix alone ([`frame_prefix_size`]) exceeds `u32::MAX`, or overflows
-/// `usize` computing it.
-pub const fn frame_prefix_exceeds_wire(fixed_size: usize, offset_table_entries: usize) -> bool {
-    match frame_prefix_size(fixed_size, offset_table_entries) {
-        Some(prefix) => prefix > u32::MAX as usize,
-        None => true,
-    }
-}
-
-/// The largest fixed section a frame carrying `offset_table_entries`
-/// variable fields can declare: `u32::MAX − WireHeader::SIZE −
-/// OffsetEntry::SIZE · entries`, saturating at 0 (an offset table that
-/// alone fills the wire leaves no room for a fixed section). The boundary
-/// [`frame_prefix_exceeds_wire`] accepts at and refuses one byte past.
-pub const fn max_wire_fixed_size(offset_table_entries: usize) -> usize {
-    let table = offset_table_entries.saturating_mul(OffsetEntry::SIZE);
-    (u32::MAX as usize)
-        .saturating_sub(WireHeader::SIZE)
-        .saturating_sub(table)
-}
+/// section, then one [`OffsetEntry`] per variable field.
+pub use cerulion_codegen::{
+    fnv1a_hash, frame_prefix_exceeds_wire, frame_prefix_size, max_wire_fixed_size, Fnv1aHasher,
+};
+pub(crate) use cerulion_codegen::{FNV_OFFSET, FNV_PRIME};
 
 /// Wire format errors.
 #[derive(Debug, Clone, PartialEq, Eq, thiserror::Error)]
@@ -666,81 +628,11 @@ pub const fn align8(size: usize) -> usize {
     (size + 7) & !7
 }
 
-/// FNV-1a 64-bit hash primitive.
-///
-/// This provides a fast, deterministic hash. The schema hash in
-/// `WireHeader.schema_hash` is NOT `fnv1a_hash(schema_name)` — it is the
-/// layout-sensitive recipe implemented in
-/// `crate::codegen::MessageSchema::schema_hash`, which feeds a
-/// length-prefixed byte stream (name + wire fixed size + per-field
-/// name/type strings) through this primitive.
-pub const fn fnv1a_hash(bytes: &[u8]) -> u64 {
-    let mut hash = FNV_OFFSET;
-    let mut i = 0;
-    while i < bytes.len() {
-        hash ^= bytes[i] as u64;
-        hash = hash.wrapping_mul(FNV_PRIME);
-        i += 1;
-    }
-    hash
-}
-
-/// FNV-1a 64-bit offset basis (initial hash state).
-///
-/// `pub(crate)` so `crate::state::StateShape` folds `STATE_SHAPE` through the
-/// SAME constants rather than carrying a second copy — one definition of the
-/// hash, exactly as `MessageSchema::schema_hash` already relies on.
-pub(crate) const FNV_OFFSET: u64 = 0xcbf29ce484222325;
-/// FNV-1a 64-bit prime multiplier. `pub(crate)` for the same reason as
-/// [`FNV_OFFSET`].
-pub(crate) const FNV_PRIME: u64 = 0x100000001b3;
-
-/// Streaming FNV-1a 64-bit accumulator.
-///
-/// Feeds bytes incrementally so callers building a length-prefixed byte
-/// stream (e.g. [`crate::codegen::MessageSchema::schema_hash`]) can hash
-/// without first assembling the whole stream into a `Vec<u8>`. The result
-/// of feeding chunks `c0, c1, ..., cn` then calling [`Self::finish`] is
-/// byte-for-byte identical to `fnv1a_hash(&[c0, c1, ..., cn].concat())` —
-/// FNV-1a is a pure left-fold over the byte sequence, so only the order of
-/// bytes matters, not how they are chunked.
-pub struct Fnv1aHasher {
-    hash: u64,
-}
-
-impl Fnv1aHasher {
-    /// Create a hasher seeded with the FNV-1a offset basis.
-    #[inline]
-    pub fn new() -> Self {
-        Self { hash: FNV_OFFSET }
-    }
-
-    /// Fold `bytes` into the running hash.
-    #[inline]
-    pub fn feed(&mut self, bytes: &[u8]) {
-        for &b in bytes {
-            self.hash ^= b as u64;
-            self.hash = self.hash.wrapping_mul(FNV_PRIME);
-        }
-    }
-
-    /// Consume the accumulated state and return the 64-bit hash.
-    #[inline]
-    pub fn finish(self) -> u64 {
-        self.hash
-    }
-}
-
-impl Default for Fnv1aHasher {
-    fn default() -> Self {
-        Self::new()
-    }
-}
-
 // Compile-time size assertions
 const _: () = {
     assert!(size_of::<WireHeader>() == 40, "WireHeader must be 40 bytes");
     assert!(size_of::<WireHeader>() == WireHeader::SIZE);
+    assert!(WireHeader::SIZE == cerulion_codegen::WIRE_HEADER_SIZE);
     assert!(std::mem::offset_of!(WireHeader, timestamp_ns) == 24);
     assert!(std::mem::offset_of!(WireHeader, step_tag) == V1_HEADER_SIZE);
     assert!(size_of::<StepTag>() == 8);
@@ -749,6 +641,7 @@ const _: () = {
         size_of::<OffsetEntry>() == OffsetEntry::SIZE,
         "OffsetEntry::SIZE must equal its wire size"
     );
+    assert!(OffsetEntry::SIZE == cerulion_codegen::OFFSET_ENTRY_SIZE);
     // The zero-entry frame ceiling and `MaxPayloadCapacity`'s upper bound are
     // ONE number — the largest payload a `u32`-sized slot can hold — stated
     // twice (a schema's smallest frame vs a writer's largest payload); this

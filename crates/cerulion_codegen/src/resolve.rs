@@ -988,7 +988,7 @@ impl ComposedSizeProbe<'_> {
 #[cfg(test)]
 mod tests {
     use super::*;
-    use crate::codegen::schema::{FieldDef, MessageSchema};
+    use crate::schema::{FieldDef, MessageSchema};
 
     fn nested(name: &str, package: Option<&str>) -> FieldType {
         FieldType::Nested {
@@ -1098,8 +1098,8 @@ mod tests {
     /// snapshot already holds the qualified `Span`.
     #[test]
     fn one_resolution_pass_folds_a_fixed_target_with_its_references_qualified() {
-        use crate::codegen::layout::LayoutResolver;
-        use crate::codegen::parse_rosmsg;
+        use crate::layout::LayoutResolver;
+        use crate::parse_rosmsg;
         let window_hash = |schemas: Vec<MessageSchema>| {
             let (mut resolver, warnings) = LayoutResolver::new(schemas);
             assert!(warnings.is_empty(), "{warnings:?}");
@@ -1773,7 +1773,7 @@ mod tests {
                 bytes.extend_from_slice(&hash.to_le_bytes());
             }
         }
-        crate::wire::fnv1a_hash(&bytes)
+        crate::wire_primitives::fnv1a_hash(&bytes)
     }
 
     /// A qualified reference as the rewrite leaves a non-inlined one.

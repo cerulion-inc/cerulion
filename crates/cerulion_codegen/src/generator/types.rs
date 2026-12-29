@@ -4,7 +4,7 @@
 //! Maps `FieldType` variants to Rust type strings and provides
 //! primitive type introspection helpers.
 
-use crate::codegen::schema::FieldType;
+use crate::schema::FieldType;
 
 /// Convert FieldType to Rust type string (for fixed structs/views).
 ///

@@ -1008,6 +1008,9 @@ jobs:
       - name: Wait for crates.io publication
         run: |
           crates="cerulion_macros cerulion_core native_ros2_messages cerulion_netd cerulion_cli cerulion_wsd"
+          if [ -f source-checkout/crates/cerulion_codegen/Cargo.toml ]; then
+            crates="$crates cerulion_codegen"
+          fi
           if [ -f source-checkout/crates/cerulion/Cargo.toml ]; then
             crates="$crates cerulion"
           fi
