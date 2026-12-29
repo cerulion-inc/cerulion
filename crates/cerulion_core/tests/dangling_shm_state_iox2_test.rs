@@ -363,7 +363,7 @@ mod dangling_state_file {
 #[cfg(unix)]
 mod unfinished_service_cleanup {
     //! Regression tests for dead-node cleanup of unfinished `.service` files
-    //! and `.service_lock` reclamation under publisher churn.
+    //! and `.sl.<32 hex>` service lock-file reclamation under publisher churn.
     //!
     //! 1. When a node is killed while creating a service, it can leave a mode-0600
     //!    `.service` file alongside its `.service_tag`. Dead-node cleanup must
@@ -374,7 +374,7 @@ mod unfinished_service_cleanup {
     //!    creator's `.service` file.
     //! 3. Repeatedly creating, advertising, withdrawing, and dropping ROS
     //!    publisher markers via `advertise_publisher` must not accumulate
-    //!    `.service_lock` files, leaving zero after teardown.
+    //!    `.sl.<32 hex>` service lock files, leaving zero after teardown.
 
     use std::fs::{self, Permissions};
     use std::io::{BufRead, BufReader, Read, Write};
@@ -587,6 +587,36 @@ mod unfinished_service_cleanup {
         config.global.set_root_path(&iox_root);
         config.global.creation_timeout = Duration::from_millis(200);
         config
+    }
+
+    fn is_service_lock_file_name(name: &str) -> bool {
+        name.strip_prefix(".sl.").is_some_and(|hex| {
+            hex.len() == 32 && hex.bytes().all(|b| matches!(b, b'0'..=b'9' | b'a'..=b'f'))
+        })
+    }
+
+    fn find_service_lock_files(root: &Path) -> Vec<PathBuf> {
+        let mut found = Vec::new();
+        let mut stack = vec![root.to_path_buf()];
+        while let Some(dir) = stack.pop() {
+            let Ok(entries) = fs::read_dir(&dir) else {
+                continue;
+            };
+            for entry in entries.flatten() {
+                let path = entry.path();
+                if path.is_dir() {
+                    stack.push(path);
+                } else if path
+                    .file_name()
+                    .and_then(|name| name.to_str())
+                    .is_some_and(is_service_lock_file_name)
+                {
+                    found.push(path);
+                }
+            }
+        }
+        found.sort();
+        found
     }
 
     fn find_files_with_suffix(root: &Path, suffix: &str) -> Vec<PathBuf> {
@@ -964,7 +994,7 @@ mod unfinished_service_cleanup {
             let topic = "/publisher_churn_lock_reclaim";
             let topic_config = tm.default_topic_config();
 
-            let baseline_locks = find_files_with_suffix(temp.path(), ".service_lock").len();
+            let baseline_locks = find_service_lock_files(temp.path()).len();
 
             for _ in 0..CHURN_ITERATIONS {
                 let port = tm
@@ -995,21 +1025,22 @@ mod unfinished_service_cleanup {
                 drop(port);
             }
 
-            let locks_after_churn = find_files_with_suffix(temp.path(), ".service_lock");
+            let locks_after_churn = find_service_lock_files(temp.path());
             assert!(
                 locks_after_churn.len() <= baseline_locks,
-                "expected .service_lock count after {CHURN_ITERATIONS} publisher churn iterations \
-                 to stay <= baseline ({baseline_locks}), got {} files",
-                locks_after_churn.len()
+                "expected .sl.<32 hex> service lock count after {CHURN_ITERATIONS} publisher churn \
+                 iterations to stay <= baseline ({baseline_locks}), got {} files: {:?}",
+                locks_after_churn.len(),
+                locks_after_churn
             );
 
             drop(writer);
             drop(tm);
 
-            let locks_after_teardown = find_files_with_suffix(temp.path(), ".service_lock");
+            let locks_after_teardown = find_service_lock_files(temp.path());
             assert!(
                 locks_after_teardown.is_empty(),
-                "expected 0 .service_lock files remaining after teardown, got {}: {:?}",
+                "expected 0 .sl.<32 hex> service lock files remaining after teardown, got {}: {:?}",
                 locks_after_teardown.len(),
                 locks_after_teardown
             );
