@@ -529,6 +529,7 @@ pub async fn serve_endpoint(
 pub(crate) struct CoreTeardown {
     rcpd_estop: Option<Arc<crate::rcp::RcpdEstop>>,
     engage_in_flight: Option<Arc<crate::ops::EngageInFlight>>,
+    estop_lease: Option<crate::estop_lease::EstopLease>,
     poller: AbortOnDrop,
     ops: Arc<OpsServing>,
 }
@@ -555,10 +556,20 @@ impl CoreTeardown {
     /// inside their stop budget after `endpoint.close()` without shortening
     /// the daemon's 5 s `rcpd` shutdown budget.
     pub(crate) async fn finish_with_embedded_drain_bound(self, embedded_drain_bound: Duration) {
-        if let Some(rcpd_estop) = self.rcpd_estop {
+        let start = tokio::time::Instant::now();
+        let persist_bound = if let Some(rcpd_estop) = self.rcpd_estop {
             rcpd_estop.shut_down().await;
+            crate::rcp::ESTOP_PERSIST_SHUTDOWN_DRAIN
         } else if let Some(engage_in_flight) = self.engage_in_flight {
             engage_in_flight.drain(embedded_drain_bound).await;
+            embedded_drain_bound
+                .saturating_sub(start.elapsed())
+                .min(crate::rcp::ESTOP_PERSIST_SHUTDOWN_DRAIN)
+        } else {
+            embedded_drain_bound.min(crate::rcp::ESTOP_PERSIST_SHUTDOWN_DRAIN)
+        };
+        if let Some(lease) = self.estop_lease {
+            lease.drain_persist(persist_bound).await;
         }
         self.poller.stop().await;
         tracing::info!("cerulion_remoted: the rcpd e-stop sender and the epoch poller are stopped");
@@ -692,6 +703,11 @@ pub(crate) async fn serve_core(
             if let Some(rcpd_estop) = rcpd_estop {
                 rcpd_estop.shut_down().await;
             }
+            if let Some(lease) = estop_lease {
+                lease
+                    .drain_persist(crate::rcp::ESTOP_PERSIST_SHUTDOWN_DRAIN)
+                    .await;
+            }
             return (Err(err), None);
         }
     };
@@ -719,7 +735,7 @@ pub(crate) async fn serve_core(
     // The rcp plane authorizes each MCP message against the SAME live handle,
     // under the SAME e-stop lease as the ops verbs.
     let rcpd = rcp.as_ref().map(|link| link.addr);
-    let rcp = match (rcp, estop_lease) {
+    let rcp = match (rcp, estop_lease.clone()) {
         (Some(link), Some(lease)) => {
             let mut plane = RcpPlane::new(link, classify.shared().clone(), lease);
             if let Some(estop) = rcpd_estop.clone() {
@@ -771,6 +787,7 @@ pub(crate) async fn serve_core(
         Some(CoreTeardown {
             rcpd_estop,
             engage_in_flight,
+            estop_lease,
             poller,
             ops,
         }),

@@ -34,7 +34,13 @@ whether a graph node answered the frame within 2 s; an answer does not show
 that motion stopped.
 The engaged state is persisted atomically to `<state_root>/remoted/estop.latch`
 (mode `0600`, with file and parent directory sync) and holds across
-`cerulion-remoted` restarts, crashes and machine reboots. If `estop.latch` is
+`cerulion-remoted` restarts, crashes and machine reboots. If writing
+`estop.latch` fails or does not finish within 2 s, `cerulion-remoted` keeps the
+in-memory e-stop engaged and RCP fallback replies report plainly that the stop
+may not survive a restart while retrying delivery to `cerulion-rcpd` continues.
+Graceful teardown waits (bounded) for already-read `estop` frames to finish
+admission and for scheduled `estop.latch` writes to complete after draining
+`cerulion-rcpd` delivery. If `estop.latch` is
 present at startup in any corrupt, unreadable or non-regular form,
 `cerulion-remoted` logs a warning and starts with the e-stop engaged (fail
 closed). An authorized operator or owner on a non-cloud device clears it with
@@ -395,10 +401,12 @@ out re-presents the same identity, so a teleop handler renews the same lease: no
 fresh grant, no re-arbitration, no gap in actuation. An engaged e-stop stays
 engaged across a dropped connection and its reconnect while `cerulion-remoted`
 keeps running, and an engage from a second paired device keeps the first
-engager on record. The `clear-estop` verb clears it. It is persisted to
-`estop.latch`, so it also stays engaged across a crash, a stop or restart of
+engager on record. The `clear-estop` verb clears it. When `estop.latch` is
+persisted, it also stays engaged across a crash, a stop or restart of
 `cerulion-netd` (which stops `cerulion-remoted` too) or a restart of the
-machine. After a crash, `cerulion-netd` starts `cerulion-remoted` again, after
+machine; if writing `estop.latch` fails, the in-memory e-stop stays engaged
+while `cerulion-remoted` runs and RCP fallback replies warn that the stop may
+not survive a restart. After a crash, `cerulion-netd` starts `cerulion-remoted` again, after
 a wait of at least 5 s, only while this machine still serves. A
 drop **longer** than the lease TTL lapses the lease. The lapse frees the lease
 and sends no stop, so the robot keeps doing what its last command told it.

@@ -361,6 +361,127 @@ impl PersistCoalescer {
     }
 }
 
+struct PersistWorkerGuard {
+    lease: EstopLease,
+    started: bool,
+    active_gen: Option<u64>,
+}
+
+impl Drop for PersistWorkerGuard {
+    fn drop(&mut self) {
+        let (spawn_fallback, completed) = {
+            let mut state = self
+                .lease
+                .persister
+                .state
+                .lock()
+                .unwrap_or_else(PoisonError::into_inner);
+            if !self.started && state.pending.is_some() {
+                // `spawn_blocking` dropped the closure without running it.
+                // Keep `worker_running = true` while handing off to a fallback
+                // OS thread so the pending write still runs.
+                (true, state.completed_gen)
+            } else {
+                if let Some(failed_gen) = self.active_gen.take() {
+                    state.completed_gen = state.completed_gen.max(failed_gen);
+                    state.last_error = Some((
+                        failed_gen,
+                        "e-stop latch persistence worker aborted".to_string(),
+                    ));
+                }
+                state.worker_running = false;
+                (false, state.completed_gen)
+            }
+        };
+        if spawn_fallback {
+            spawn_fallback_persist_thread(self.lease.clone());
+        } else {
+            self.lease
+                .persister
+                .progress
+                .send_modify(|v| *v = completed);
+        }
+    }
+}
+
+fn spawn_fallback_persist_thread(lease: EstopLease) {
+    let fallback_lease = lease.clone();
+    let res = std::thread::Builder::new()
+        .name("estop-persist".into())
+        .spawn(move || {
+            let mut guard = PersistWorkerGuard {
+                lease: fallback_lease,
+                started: true,
+                active_gen: None,
+            };
+            run_persist_worker(&mut guard);
+        });
+    if res.is_err() {
+        let completed = {
+            let mut state = lease
+                .persister
+                .state
+                .lock()
+                .unwrap_or_else(PoisonError::into_inner);
+            if let Some((failed_gen, _, _)) = state.pending.take() {
+                state.completed_gen = state.completed_gen.max(failed_gen);
+                state.last_error = Some((
+                    failed_gen,
+                    "e-stop latch persistence worker could not start".to_string(),
+                ));
+            }
+            state.worker_running = false;
+            state.completed_gen
+        };
+        lease.persister.progress.send_modify(|v| *v = completed);
+    }
+}
+
+fn run_persist_worker(guard: &mut PersistWorkerGuard) {
+    let lease = &guard.lease;
+    loop {
+        let next = {
+            let mut state = lease
+                .persister
+                .state
+                .lock()
+                .unwrap_or_else(PoisonError::into_inner);
+            match state.pending.take() {
+                Some(item) => Some(item),
+                None => {
+                    state.worker_running = false;
+                    None
+                }
+            }
+        };
+        let Some((target_gen, actor, reason)) = next else {
+            guard.active_gen = None;
+            return;
+        };
+        guard.active_gen = Some(target_gen);
+        let result = lease.persist_engaged_result(&actor, &reason, target_gen);
+        guard.active_gen = None;
+        let completed = {
+            let mut state = lease
+                .persister
+                .state
+                .lock()
+                .unwrap_or_else(PoisonError::into_inner);
+            state.completed_gen = state.completed_gen.max(target_gen);
+            match result {
+                Ok(()) => {
+                    state.last_ok_gen = state.last_ok_gen.max(target_gen);
+                }
+                Err(err) => {
+                    state.last_error = Some((target_gen, err.to_string()));
+                }
+            }
+            state.completed_gen
+        };
+        lease.persister.progress.send_modify(|v| *v = completed);
+    }
+}
+
 /// Structured, versioned metadata persisted in `<data_dir>/lease.fencing`.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(deny_unknown_fields)]
@@ -1138,78 +1259,70 @@ impl EstopLease {
         if !should_spawn {
             return;
         }
-        let lease = self.clone();
+        // Construct the guard before `spawn_blocking` so if the runtime drops
+        // the closure without running it (for example during shutdown), `Drop`
+        // recovers the pending write on a fallback OS thread and wakes waiters.
+        let mut guard = PersistWorkerGuard {
+            lease: self.clone(),
+            started: false,
+            active_gen: None,
+        };
         runtime.spawn_blocking(move || {
-            struct WorkerGuard {
-                persister: Arc<PersistCoalescer>,
-                active_gen: Option<u64>,
-            }
-            impl Drop for WorkerGuard {
-                fn drop(&mut self) {
+            guard.started = true;
+            run_persist_worker(&mut guard);
+        });
+    }
+
+    /// Whether `target_gen` is already durably persisted (or this lease has no
+    /// latch file on disk). Never blocks.
+    pub(crate) fn is_persisted_sync(&self, target_gen: u64) -> bool {
+        if self.latch_file.is_none() {
+            return true;
+        }
+        let state = self
+            .persister
+            .state
+            .lock()
+            .unwrap_or_else(PoisonError::into_inner);
+        state.completed_gen >= target_gen && state.last_ok_gen >= target_gen
+    }
+
+    /// Wait up to `bound` for any scheduled or running `<data_dir>/estop.latch`
+    /// write to finish. Returns at once when no write is pending or running.
+    pub(crate) async fn drain_persist(&self, bound: std::time::Duration) {
+        if self.latch_file.is_none() {
+            return;
+        }
+        let mut rx = self.persister.progress.subscribe();
+        let drain = async {
+            loop {
+                let (idle, needs_recovery) = {
                     let mut state = self
                         .persister
                         .state
                         .lock()
                         .unwrap_or_else(PoisonError::into_inner);
-                    if let Some(failed_gen) = self.active_gen.take() {
-                        state.completed_gen = state.completed_gen.max(failed_gen);
-                        state.last_error = Some((
-                            failed_gen,
-                            "e-stop latch persistence worker aborted".to_string(),
-                        ));
+                    if !state.worker_running && state.pending.is_none() {
+                        (true, false)
+                    } else if !state.worker_running && state.pending.is_some() {
+                        state.worker_running = true;
+                        (false, true)
+                    } else {
+                        (false, false)
                     }
-                    state.worker_running = false;
-                    let completed = state.completed_gen;
-                    drop(state);
-                    let _ = self.persister.progress.send(completed);
+                };
+                if idle {
+                    return;
+                }
+                if needs_recovery {
+                    spawn_fallback_persist_thread(self.clone());
+                }
+                if rx.changed().await.is_err() {
+                    return;
                 }
             }
-            let mut guard = WorkerGuard {
-                persister: lease.persister.clone(),
-                active_gen: None,
-            };
-            loop {
-                let next = {
-                    let mut state = lease
-                        .persister
-                        .state
-                        .lock()
-                        .unwrap_or_else(PoisonError::into_inner);
-                    match state.pending.take() {
-                        Some(item) => Some(item),
-                        None => {
-                            state.worker_running = false;
-                            None
-                        }
-                    }
-                };
-                let Some((target_gen, actor, reason)) = next else {
-                    guard.active_gen = None;
-                    return;
-                };
-                guard.active_gen = Some(target_gen);
-                let result = lease.persist_engaged_result(&actor, &reason, target_gen);
-                guard.active_gen = None;
-                let completed = {
-                    let mut state = lease
-                        .persister
-                        .state
-                        .lock()
-                        .unwrap_or_else(PoisonError::into_inner);
-                    state.completed_gen = state.completed_gen.max(target_gen);
-                    match result {
-                        Ok(()) => {
-                            state.last_ok_gen = state.last_ok_gen.max(target_gen);
-                        }
-                        Err(err) => {
-                            state.last_error = Some((target_gen, err.to_string()));
-                        }
-                    }
-                    state.completed_gen
-                };
-                let _ = lease.persister.progress.send(completed);
-            }
-        });
+        };
+        let _ = tokio::time::timeout(bound, drain).await;
     }
 
     /// Wait until the coalesced persistence worker has finished covering
@@ -1222,8 +1335,8 @@ impl EstopLease {
         }
         let mut rx = self.persister.progress.subscribe();
         loop {
-            {
-                let state = self
+            let needs_recovery = {
+                let mut state = self
                     .persister
                     .state
                     .lock()
@@ -1239,6 +1352,22 @@ impl EstopLease {
                         .unwrap_or_else(|| "e-stop latch persistence failed".to_string());
                     return Err(msg);
                 }
+                if !state.worker_running {
+                    if state.pending.is_some() {
+                        state.worker_running = true;
+                        true
+                    } else {
+                        if self.is_generation_cleared(target_gen) {
+                            return Ok(());
+                        }
+                        return Err("e-stop latch persistence worker stopped".to_string());
+                    }
+                } else {
+                    false
+                }
+            };
+            if needs_recovery {
+                spawn_fallback_persist_thread(self.clone());
             }
             if rx.changed().await.is_err() {
                 return Err("e-stop latch persistence notifier closed".to_string());

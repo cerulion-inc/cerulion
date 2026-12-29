@@ -170,7 +170,7 @@ use std::borrow::Cow;
 use std::collections::HashMap;
 use std::net::SocketAddr;
 use std::path::{Path, PathBuf};
-use std::sync::atomic::{AtomicU64, AtomicUsize, Ordering};
+use std::sync::atomic::{AtomicBool, AtomicU64, AtomicUsize, Ordering};
 use std::sync::{Arc, Mutex, PoisonError, Weak};
 use std::time::Duration;
 
@@ -391,12 +391,30 @@ const ESTOP_SUPERSEDED_REFUSAL: &str = "refused: this e-stop was superseded by a
 /// id it carried, and of every later request on that stream but `estop`.
 const SESSION_LOST: &str = "rcpd lost this MCP session (it restarted); restart this MCP server";
 
+/// How long an RCP `estop` fallback reply waits for `<data_dir>/estop.latch`
+/// persistence before answering that the stop may not survive a
+/// restart.
+pub(crate) const ESTOP_PERSIST_REPLY_WAIT: Duration = Duration::from_secs(2);
+
+/// How long daemon teardown waits for an in-flight `<data_dir>/estop.latch`
+/// write after draining `rcpd` delivery.
+pub(crate) const ESTOP_PERSIST_SHUTDOWN_DRAIN: Duration = Duration::from_secs(2);
+
+/// Per-stream cap on deferred RCP `estop` fallback replies waiting on
+/// `<data_dir>/estop.latch` persistence.
+const MAX_DEFERRED_ESTOP_REPLIES: usize = 16;
+
 /// The error message of an `estop` on a lost session when no retrying ops
 /// delivery is configured (standalone plane without `RcpdEstop`).
 const ESTOP_SESSION_LOST: &str =
     "rcpd lost this MCP session (it restarted), so this estop did not \
                                   reach it; the robot's ops e-stop is engaged; restart this MCP \
                                   server";
+
+const ESTOP_SESSION_LOST_UNPERSISTED: &str =
+    "rcpd lost this MCP session (it restarted), so this estop did not reach it; \
+     the robot's ops e-stop is engaged in memory, but persisting the latch did not finish \
+     so the stop may not survive a restart; restart this MCP server";
 
 /// The error message of an `estop` on a lost session (both the first request
 /// that got HTTP 404 and any later `estop` on that stream) when the retrying
@@ -405,11 +423,22 @@ const ESTOP_SESSION_LOST_PENDING: &str =
     "rcpd lost this MCP session (it restarted), so this estop did not reach it on this stream; \
      the robot's ops e-stop is engaged and delivery to rcpd is pending; restart this MCP server";
 
+const ESTOP_SESSION_LOST_PENDING_UNPERSISTED: &str =
+    "rcpd lost this MCP session (it restarted), so this estop did not reach it on this stream; \
+     the robot's ops e-stop is engaged in memory and delivery to rcpd is pending, \
+     but persisting the latch did not finish so the stop may not survive a restart; \
+     restart this MCP server";
+
 /// The error message of an `estop` on a stream with no upstream when the
 /// retrying ops delivery to rcpd is pending.
 const ESTOP_NO_UPSTREAM_PENDING: &str =
     "rcpd is not reachable on this stream; the robot's ops e-stop is engaged and delivery to rcpd \
      is pending";
+
+const ESTOP_NO_UPSTREAM_PENDING_UNPERSISTED: &str =
+    "rcpd is not reachable on this stream; the robot's ops e-stop is engaged in memory and \
+     delivery to rcpd is pending, but persisting the latch did not finish so the stop may not \
+     survive a restart";
 
 /// The error message of an `estop` refused by the per-stream estop-in-flight
 /// bound when the retrying ops delivery to rcpd is pending.
@@ -417,11 +446,21 @@ const ESTOP_IN_FLIGHT_PENDING: &str =
     "refused: an e-stop is already in flight on this rcp stream; the robot's ops e-stop is \
      engaged and delivery to rcpd is pending";
 
+const ESTOP_IN_FLIGHT_PENDING_UNPERSISTED: &str =
+    "refused: an e-stop is already in flight on this rcp stream; the robot's ops e-stop is \
+     engaged in memory and delivery to rcpd is pending, but persisting the latch did not finish \
+     so the stop may not survive a restart";
+
 /// The error message of an `estop` whose hand-off to the stream's forwarder
 /// failed when the retrying ops delivery to rcpd is pending.
 const ESTOP_QUEUE_FULL_PENDING: &str =
     "refused: this rcp stream's forward queue is full; the robot's ops e-stop is engaged and \
      delivery to rcpd is pending";
+
+const ESTOP_QUEUE_FULL_PENDING_UNPERSISTED: &str =
+    "refused: this rcp stream's forward queue is full; the robot's ops e-stop is engaged in \
+     memory and delivery to rcpd is pending, but persisting the latch did not finish so the \
+     stop may not survive a restart";
 
 /// The error message of an `estop` that received no response head from rcpd
 /// (connect failure, send/connection drop, or head timeout) when the retrying
@@ -430,11 +469,21 @@ const ESTOP_FORWARD_FAILED_PENDING: &str =
     "rcpd did not answer this estop on this stream; the robot's ops e-stop is engaged and \
      delivery to rcpd is pending";
 
+const ESTOP_FORWARD_FAILED_PENDING_UNPERSISTED: &str =
+    "rcpd did not answer this estop on this stream; the robot's ops e-stop is engaged in memory \
+     and delivery to rcpd is pending, but persisting the latch did not finish so the stop may \
+     not survive a restart";
+
 /// The error message of an `estop` answered by rcpd with a non-2xx HTTP status
 /// (4xx or 5xx) when the retrying ops delivery to rcpd is pending.
 const ESTOP_HTTP_REJECTED_PENDING: &str =
     "rcpd rejected this estop on this stream; the robot's ops e-stop is engaged and delivery to \
      rcpd is pending";
+
+const ESTOP_HTTP_REJECTED_PENDING_UNPERSISTED: &str =
+    "rcpd rejected this estop on this stream; the robot's ops e-stop is engaged in memory and \
+     delivery to rcpd is pending, but persisting the latch did not finish so the stop may not \
+     survive a restart";
 
 /// The error message of an `estop` whose response body failed, timed out, or
 /// ended without confirming rcpd's latch when the retrying ops delivery to rcpd
@@ -442,6 +491,11 @@ const ESTOP_HTTP_REJECTED_PENDING: &str =
 const ESTOP_BODY_FAILED_PENDING: &str =
     "rcpd's answer to this estop did not confirm the latch; the robot's ops e-stop is engaged and \
      delivery to rcpd is pending";
+
+const ESTOP_BODY_FAILED_PENDING_UNPERSISTED: &str =
+    "rcpd's answer to this estop did not confirm the latch; the robot's ops e-stop is engaged in \
+     memory and delivery to rcpd is pending, but persisting the latch did not finish so the stop \
+     may not survive a restart";
 
 /// What an account's scope must hold for a class: ALL of `required_caps`, and
 /// a role value <= `max_role` (a lower [`Role`] value is more privileged).
@@ -986,6 +1040,12 @@ pub struct RcpPlane {
     loss_seen: Notify,
     #[cfg(test)]
     estop_body_timeout: Duration,
+    #[cfg(test)]
+    estop_persist_wait: Duration,
+    #[cfg(test)]
+    max_deferred_estop_replies: usize,
+    #[cfg(test)]
+    before_engage_holds: Mutex<Vec<Arc<ConnectHold>>>,
 }
 
 /// TEST SEAM: a hold on the forward of one request, between its open
@@ -1041,6 +1101,12 @@ impl RcpPlane {
             loss_seen: Notify::new(),
             #[cfg(test)]
             estop_body_timeout: OPS_ESTOP_ANSWER,
+            #[cfg(test)]
+            estop_persist_wait: ESTOP_PERSIST_REPLY_WAIT,
+            #[cfg(test)]
+            max_deferred_estop_replies: MAX_DEFERRED_ESTOP_REPLIES,
+            #[cfg(test)]
+            before_engage_holds: Mutex::new(Vec::new()),
         }
     }
 
@@ -1050,6 +1116,70 @@ impl RcpPlane {
     pub(crate) fn with_estop_body_timeout_for_test(mut self, timeout: Duration) -> Self {
         self.estop_body_timeout = timeout;
         self
+    }
+
+    /// TEST SEAM: override the persistence wait bound for fallback replies.
+    #[cfg(test)]
+    pub(crate) fn with_estop_persist_wait_for_test(mut self, timeout: Duration) -> Self {
+        self.estop_persist_wait = timeout;
+        self
+    }
+
+    /// TEST SEAM: override the per-stream cap on deferred fallback replies.
+    #[cfg(test)]
+    pub(crate) fn with_max_deferred_estop_replies_for_test(mut self, cap: usize) -> Self {
+        self.max_deferred_estop_replies = cap;
+        self
+    }
+
+    fn estop_persist_wait(&self) -> Duration {
+        #[cfg(test)]
+        {
+            self.estop_persist_wait
+        }
+        #[cfg(not(test))]
+        {
+            ESTOP_PERSIST_REPLY_WAIT
+        }
+    }
+
+    fn max_deferred_estop_replies(&self) -> usize {
+        #[cfg(test)]
+        {
+            self.max_deferred_estop_replies
+        }
+        #[cfg(not(test))]
+        {
+            MAX_DEFERRED_ESTOP_REPLIES
+        }
+    }
+
+    /// TEST SEAM: hold the next admitted frame in `serve_session` right after
+    /// it is received from the reader task and before `engage_estop_for_rcp`.
+    #[cfg(test)]
+    pub(crate) fn hold_before_engage_for_test(&self) -> Arc<ConnectHold> {
+        let hold = Arc::new(ConnectHold::default());
+        self.before_engage_holds
+            .lock()
+            .unwrap_or_else(PoisonError::into_inner)
+            .push(hold.clone());
+        hold
+    }
+
+    #[cfg(test)]
+    async fn before_engage_for_test(&self) {
+        let hold = {
+            let mut holds = self
+                .before_engage_holds
+                .lock()
+                .unwrap_or_else(PoisonError::into_inner);
+            if holds.is_empty() {
+                return;
+            }
+            holds.remove(0)
+        };
+        hold.connected.notify_one();
+        hold.release.notified().await;
     }
 
     /// Attach the daemon's retrying ops e-stop delivery so authorized
@@ -1195,6 +1325,91 @@ impl Drop for ConnectionSlot {
     }
 }
 
+/// Tracks frames already read from QUIC on a connection that have not yet
+/// finished admission (classification, authorization, and for an `estop`,
+/// latch engagement and fallback handoff). `wait_zero` returns immediately
+/// when no frame is pending so ordinary disconnects and evictions are not
+/// slowed.
+struct PendingReadTracker {
+    count: AtomicUsize,
+    zero: Notify,
+}
+
+impl PendingReadTracker {
+    fn new() -> Self {
+        Self {
+            count: AtomicUsize::new(0),
+            zero: Notify::new(),
+        }
+    }
+
+    fn acquire(self: &Arc<Self>) -> PendingReadGuard {
+        self.count.fetch_add(1, Ordering::AcqRel);
+        PendingReadGuard {
+            tracker: Arc::clone(self),
+        }
+    }
+
+    async fn wait_zero(&self, bound: Duration) {
+        if self.count.load(Ordering::Acquire) == 0 {
+            return;
+        }
+        let _ = tokio::time::timeout(bound, async {
+            loop {
+                let notified = self.zero.notified();
+                tokio::pin!(notified);
+                notified.as_mut().enable();
+                if self.count.load(Ordering::Acquire) == 0 {
+                    return;
+                }
+                notified.await;
+            }
+        })
+        .await;
+    }
+}
+
+struct PendingReadGuard {
+    tracker: Arc<PendingReadTracker>,
+}
+
+impl Drop for PendingReadGuard {
+    fn drop(&mut self) {
+        if self.tracker.count.fetch_sub(1, Ordering::AcqRel) == 1 {
+            self.tracker.zero.notify_waiters();
+        }
+    }
+}
+
+struct ReadFrame {
+    bytes: Vec<u8>,
+    in_flight: Option<InFlightGuard>,
+    _pending_read: PendingReadGuard,
+}
+
+async fn admit_estop_on_close(
+    plane: &RcpPlane,
+    device_key: &[u8; 32],
+    caller: &str,
+    read_frame: ReadFrame,
+) {
+    #[cfg(test)]
+    plane.before_engage_for_test().await;
+    let Ok(message) = classify_message(&read_frame.bytes) else {
+        return;
+    };
+    if message.class != RcpClass::Estop {
+        return;
+    }
+    if authorize_key(&plane.shared, device_key, Some(RcpClass::Estop)).is_err() {
+        return;
+    }
+    let (_, seq) = engage_estop_for_rcp(&plane.lease, caller);
+    let reason = extract_estop_reason(&message.canonical);
+    let _ = plane.deliver_estop_fallback(device_key, seq, reason);
+    drop(read_frame);
+}
+
 /// Serve one admitted rcp connection from `device_key` until it closes: each
 /// bidi stream is one session, at most [`RcpLimits::sessions_per_connection`]
 /// at once; past [`RcpLimits::connections_per_key`] a key's oldest connection
@@ -1207,6 +1422,8 @@ pub async fn serve_rcp_connection(
     let _slot = plane.admit_connection(device_key, &connection);
     let slots = Arc::new(Semaphore::new(plane.link.limits.sessions_per_connection));
     let mut sessions = JoinSet::new();
+    let closing = Arc::new(AtomicBool::new(false));
+    let pending_reads = Arc::new(PendingReadTracker::new());
     loop {
         while sessions.try_join_next().is_some() {}
         let Ok(permit) = slots.clone().acquire_owned().await else {
@@ -1221,11 +1438,15 @@ pub async fn serve_rcp_connection(
         };
         let plane = plane.clone();
         let conn = connection.clone();
+        let closing = closing.clone();
+        let pending_reads = pending_reads.clone();
         sessions.spawn(async move {
-            serve_session(send, recv, conn, device_key, plane).await;
+            serve_session(send, recv, conn, device_key, plane, closing, pending_reads).await;
             drop(permit);
         });
     }
+    closing.store(true, Ordering::Release);
+    pending_reads.wait_zero(OPS_ESTOP_SHUTDOWN_DRAIN).await;
     sessions.shutdown().await;
 }
 
@@ -1711,14 +1932,28 @@ struct EstopFallbackGuard {
 impl EstopFallbackGuard {
     /// Returns `None` on a standalone plane with no [`RcpdEstop`] attached so
     /// standalone streams keep their original relay behavior unchanged.
+    #[cfg(test)]
     fn new(
         plane: Arc<RcpPlane>,
         device_key: [u8; 32],
         seq: u64,
         reason: Cow<'static, str>,
     ) -> Option<Self> {
+        Self::new_with_guard(plane, device_key, seq, reason, None)
+    }
+
+    /// Same as [`Self::new`], taking ownership of an already-held
+    /// [`InFlightGuard`] acquired when the frame was read so there is no gap
+    /// during shutdown drain.
+    fn new_with_guard(
+        plane: Arc<RcpPlane>,
+        device_key: [u8; 32],
+        seq: u64,
+        reason: Cow<'static, str>,
+        in_flight: Option<InFlightGuard>,
+    ) -> Option<Self> {
         let rcpd_estop = plane.rcpd_estop.as_ref()?.clone();
-        let in_flight = rcpd_estop.in_flight_guard();
+        let in_flight = in_flight.unwrap_or_else(|| rcpd_estop.in_flight_guard());
         let mut pending = rcpd_estop
             .pending_rcp_estops
             .lock()
@@ -1788,15 +2023,189 @@ impl Drop for EstopFallbackGuard {
     }
 }
 
-fn estop_fallback_reply(
+#[derive(Clone, Copy)]
+enum FallbackReplyKind {
+    SessionLost,
+    NoUpstream,
+    InFlight,
+    QueueFull,
+    ForwardFailed,
+    HttpRejected,
+    BodyFailed { unavailable: &'static str },
+}
+
+impl FallbackReplyKind {
+    fn claims_engaged(self, status: FallbackStatus) -> bool {
+        match status {
+            FallbackStatus::Pending => true,
+            FallbackStatus::Unavailable => matches!(self, Self::SessionLost),
+            FallbackStatus::Superseded => false,
+        }
+    }
+
+    fn pending_persisted(self) -> &'static str {
+        match self {
+            Self::SessionLost => ESTOP_SESSION_LOST_PENDING,
+            Self::NoUpstream => ESTOP_NO_UPSTREAM_PENDING,
+            Self::InFlight => ESTOP_IN_FLIGHT_PENDING,
+            Self::QueueFull => ESTOP_QUEUE_FULL_PENDING,
+            Self::ForwardFailed => ESTOP_FORWARD_FAILED_PENDING,
+            Self::HttpRejected => ESTOP_HTTP_REJECTED_PENDING,
+            Self::BodyFailed { .. } => ESTOP_BODY_FAILED_PENDING,
+        }
+    }
+
+    fn pending_unpersisted(self) -> &'static str {
+        match self {
+            Self::SessionLost => ESTOP_SESSION_LOST_PENDING_UNPERSISTED,
+            Self::NoUpstream => ESTOP_NO_UPSTREAM_PENDING_UNPERSISTED,
+            Self::InFlight => ESTOP_IN_FLIGHT_PENDING_UNPERSISTED,
+            Self::QueueFull => ESTOP_QUEUE_FULL_PENDING_UNPERSISTED,
+            Self::ForwardFailed => ESTOP_FORWARD_FAILED_PENDING_UNPERSISTED,
+            Self::HttpRejected => ESTOP_HTTP_REJECTED_PENDING_UNPERSISTED,
+            Self::BodyFailed { .. } => ESTOP_BODY_FAILED_PENDING_UNPERSISTED,
+        }
+    }
+
+    fn unavailable_persisted(self) -> &'static str {
+        match self {
+            Self::SessionLost => ESTOP_SESSION_LOST,
+            Self::NoUpstream => "rcpd is not reachable on this robot",
+            Self::InFlight => "refused: an e-stop is already in flight on this rcp stream",
+            Self::QueueFull => TOO_MANY_IN_FLIGHT,
+            Self::ForwardFailed | Self::HttpRejected => "rcpd did not answer this request",
+            Self::BodyFailed { unavailable } => unavailable,
+        }
+    }
+
+    fn unavailable_unpersisted(self) -> &'static str {
+        match self {
+            Self::SessionLost => ESTOP_SESSION_LOST_UNPERSISTED,
+            _ => self.unavailable_persisted(),
+        }
+    }
+}
+
+/// Single choke point for every RCP `estop` fallback reply. Any reply claiming
+/// the ops e-stop is engaged waits up to `wait_bound` for `estop.latch`
+/// persistence, rechecks `is_generation_cleared(seq)` afterward, and reports an
+/// in-memory warning on write failure or timeout without cancelling the
+/// background write.
+async fn resolve_estop_fallback_reply(
+    lease: &EstopLease,
+    seq: u64,
     status: FallbackStatus,
-    pending_text: &'static str,
-    unavailable_text: &'static str,
+    kind: FallbackReplyKind,
+    wait_bound: Duration,
 ) -> (i64, &'static str) {
-    match status {
-        FallbackStatus::Pending => (UPSTREAM_CODE, pending_text),
-        FallbackStatus::Superseded => (DENIED_CODE, ESTOP_SUPERSEDED_REFUSAL),
-        FallbackStatus::Unavailable => (UPSTREAM_CODE, unavailable_text),
+    if status == FallbackStatus::Superseded || lease.is_generation_cleared(seq) {
+        return (DENIED_CODE, ESTOP_SUPERSEDED_REFUSAL);
+    }
+    if !kind.claims_engaged(status) {
+        return (UPSTREAM_CODE, kind.unavailable_persisted());
+    }
+    let persisted = matches!(
+        tokio::time::timeout(wait_bound, lease.wait_for_persist(seq)).await,
+        Ok(Ok(()))
+    );
+    if lease.is_generation_cleared(seq) {
+        return (DENIED_CODE, ESTOP_SUPERSEDED_REFUSAL);
+    }
+    match (status, persisted) {
+        (FallbackStatus::Pending, true) => (UPSTREAM_CODE, kind.pending_persisted()),
+        (FallbackStatus::Pending, false) => (UPSTREAM_CODE, kind.pending_unpersisted()),
+        (FallbackStatus::Unavailable, true) => (UPSTREAM_CODE, kind.unavailable_persisted()),
+        (FallbackStatus::Unavailable, false) => (UPSTREAM_CODE, kind.unavailable_unpersisted()),
+        (FallbackStatus::Superseded, _) => (DENIED_CODE, ESTOP_SUPERSEDED_REFUSAL),
+    }
+}
+
+fn resolve_estop_fallback_reply_now(
+    lease: &EstopLease,
+    seq: u64,
+    status: FallbackStatus,
+    kind: FallbackReplyKind,
+) -> (i64, &'static str) {
+    if status == FallbackStatus::Superseded || lease.is_generation_cleared(seq) {
+        return (DENIED_CODE, ESTOP_SUPERSEDED_REFUSAL);
+    }
+    if !kind.claims_engaged(status) {
+        return (UPSTREAM_CODE, kind.unavailable_persisted());
+    }
+    let persisted = lease.is_persisted_sync(seq);
+    if lease.is_generation_cleared(seq) {
+        return (DENIED_CODE, ESTOP_SUPERSEDED_REFUSAL);
+    }
+    match (status, persisted) {
+        (FallbackStatus::Pending, true) => (UPSTREAM_CODE, kind.pending_persisted()),
+        (FallbackStatus::Pending, false) => (UPSTREAM_CODE, kind.pending_unpersisted()),
+        (FallbackStatus::Unavailable, true) => (UPSTREAM_CODE, kind.unavailable_persisted()),
+        (FallbackStatus::Unavailable, false) => (UPSTREAM_CODE, kind.unavailable_unpersisted()),
+        (FallbackStatus::Superseded, _) => (DENIED_CODE, ESTOP_SUPERSEDED_REFUSAL),
+    }
+}
+
+/// Bounded per-stream set of deferred `estop` fallback replies waiting on
+/// `estop.latch` persistence off the `serve_session` reader loop.
+struct DeferredEstopReplies {
+    tasks: JoinSet<()>,
+    slots: Arc<Semaphore>,
+}
+
+impl DeferredEstopReplies {
+    fn new(cap: usize) -> Self {
+        Self {
+            tasks: JoinSet::new(),
+            slots: Arc::new(Semaphore::new(cap)),
+        }
+    }
+
+    fn reap(&mut self) {
+        while self.tasks.try_join_next().is_some() {}
+    }
+
+    fn send(
+        &mut self,
+        plane: &RcpPlane,
+        out: &Outlet,
+        id: Value,
+        seq: u64,
+        status: FallbackStatus,
+        kind: FallbackReplyKind,
+    ) {
+        self.reap();
+        let needs_wait = kind.claims_engaged(status)
+            && !plane.lease.is_generation_cleared(seq)
+            && !plane.lease.is_persisted_sync(seq);
+        if !needs_wait {
+            let (code, text) = resolve_estop_fallback_reply_now(&plane.lease, seq, status, kind);
+            out.try_error(id, code, text);
+            return;
+        }
+        let Ok(permit) = self.slots.clone().try_acquire_owned() else {
+            let (code, text) = resolve_estop_fallback_reply_now(&plane.lease, seq, status, kind);
+            out.try_error(id, code, text);
+            return;
+        };
+        let lease = plane.lease.clone();
+        let wait_bound = plane.estop_persist_wait();
+        let out = out.clone();
+        self.tasks.spawn(async move {
+            let (code, text) =
+                resolve_estop_fallback_reply(&lease, seq, status, kind, wait_bound).await;
+            let _ = out.error(id, code, text).await;
+            drop(permit);
+        });
+    }
+
+    async fn drain(&mut self, bound: Duration) {
+        let drained = tokio::time::timeout(bound, async {
+            while self.tasks.join_next().await.is_some() {}
+        })
+        .await;
+        if drained.is_err() {
+            self.tasks.shutdown().await;
+        }
     }
 }
 
@@ -1815,6 +2224,8 @@ async fn serve_session(
     connection: Connection,
     device_key: [u8; 32],
     plane: Arc<RcpPlane>,
+    closing: Arc<AtomicBool>,
+    pending_reads: Arc<PendingReadTracker>,
 ) {
     let limits = plane.link.limits;
     let caller = caller_identity(&device_key, plane.shared.account_for_key(&device_key));
@@ -1916,18 +2327,35 @@ async fn serve_session(
     };
     // The reader task owns `recv`: `read_frame` is not cancel-safe, so the
     // loop below selects on this channel, never on the framing. It reads one
-    // frame ahead and ends after the first read that fails; the guard aborts
-    // it when the session ends.
-    let (frame_tx, mut frames) = mpsc::channel::<Result<Vec<u8>, cerulion_link::LinkError>>(1);
+    // frame ahead, acquires the in-flight estop guard and pending-read guard
+    // immediately on `Ok`, and ends after the first read that fails; the guard
+    // aborts it when the session ends.
+    let (frame_tx, mut frames) = mpsc::channel::<Result<ReadFrame, cerulion_link::LinkError>>(1);
+    let reader_rcpd = plane.rcpd_estop.clone();
+    let reader_pending = pending_reads.clone();
     let _reader = AbortOnDrop(Some(tokio::spawn(async move {
         loop {
-            let read = read_frame(&mut recv, MAX_REQUEST_FRAME).await;
-            let failed = read.is_err();
-            if frame_tx.send(read).await.is_err() || failed {
-                break;
+            match read_frame(&mut recv, MAX_REQUEST_FRAME).await {
+                Ok(bytes) => {
+                    let pending_read = reader_pending.acquire();
+                    let in_flight = reader_rcpd.as_ref().map(|r| r.in_flight_guard());
+                    let item = ReadFrame {
+                        bytes,
+                        in_flight,
+                        _pending_read: pending_read,
+                    };
+                    if frame_tx.send(Ok(item)).await.is_err() {
+                        break;
+                    }
+                }
+                Err(err) => {
+                    let _ = frame_tx.send(Err(err)).await;
+                    break;
+                }
             }
         }
     })));
+    let mut deferred_replies = DeferredEstopReplies::new(plane.max_deferred_estop_replies());
     let mut initialized = false;
     let mut initialize_seen = false;
     // When rcpd lost the stream's MCP session. The reader then reads on until
@@ -1941,7 +2369,7 @@ async fn serve_session(
         let deadline = lost_at.map_or_else(tokio::time::Instant::now, |at| at + limits.drain);
         // Biased: a frame already read is taken before the loss, so a queued
         // `estop` goes the normal way.
-        let frame = tokio::select! {
+        let read_frame = tokio::select! {
             biased;
             read = frames.recv() => match read {
                 Some(Ok(f)) => f,
@@ -1960,12 +2388,42 @@ async fn serve_session(
             }
             () = tokio::time::sleep_until(deadline), if lost_at.is_some() => break,
         };
-        if out.is_closed() {
+        if closing.load(Ordering::Acquire) || out.is_closed() {
+            admit_estop_on_close(&plane, &device_key, &caller, read_frame).await;
+            while let Ok(Ok(extra)) = frames.try_recv() {
+                admit_estop_on_close(&plane, &device_key, &caller, extra).await;
+            }
+            break;
+        }
+        #[cfg(test)]
+        plane.before_engage_for_test().await;
+        let ReadFrame {
+            bytes: frame,
+            in_flight: mut estop_in_flight,
+            _pending_read,
+        } = read_frame;
+        if closing.load(Ordering::Acquire) || out.is_closed() {
+            admit_estop_on_close(
+                &plane,
+                &device_key,
+                &caller,
+                ReadFrame {
+                    bytes: frame,
+                    in_flight: estop_in_flight,
+                    _pending_read,
+                },
+            )
+            .await;
+            while let Ok(Ok(extra)) = frames.try_recv() {
+                admit_estop_on_close(&plane, &device_key, &caller, extra).await;
+            }
             break;
         }
         let message = match classify_message(&frame) {
             Ok(m) => m,
             Err(refusal) => {
+                drop(estop_in_flight);
+                drop(_pending_read);
                 tracing::info!(reason = %refusal.reason, %caller, "cerulion_remoted: rcp message refused");
                 if let Some(id) = refusal.reply_id {
                     let reason = format!("refused: {}", refusal.reason);
@@ -1975,6 +2433,8 @@ async fn serve_session(
             }
         };
         if let Err(reason) = authorize_key(&plane.shared, &device_key, Some(message.class)) {
+            drop(estop_in_flight);
+            drop(_pending_read);
             tracing::info!(method = %message.method, %reason, %caller, "cerulion_remoted: rcp message denied");
             if let Some(id) = message.id {
                 let text = format!("denied: {} needs more access: {reason}", message.method);
@@ -1982,21 +2442,34 @@ async fn serve_session(
             }
             continue;
         }
+        if message.class != RcpClass::Estop {
+            estop_in_flight = None;
+        }
         // rcpd no longer knows this stream's session: nothing more is sent to
         // it on this stream. An `estop` engages the ops latch and starts the
         // retrying ops delivery; a notification is dropped.
         if lost_at.is_some() {
-            let estop = message.class == RcpClass::Estop;
-            let (code, text) = if estop {
+            if message.class == RcpClass::Estop {
                 let (_, seq) = engage_estop_for_rcp(&plane.lease, &caller);
                 let reason = extract_estop_reason(&message.canonical);
                 let status = plane.deliver_estop_fallback(&device_key, seq, reason);
-                estop_fallback_reply(status, ESTOP_SESSION_LOST_PENDING, ESTOP_SESSION_LOST)
+                drop(estop_in_flight);
+                drop(_pending_read);
+                if let Some(id) = message.id {
+                    deferred_replies.send(
+                        &plane,
+                        &out,
+                        id,
+                        seq,
+                        status,
+                        FallbackReplyKind::SessionLost,
+                    );
+                }
             } else {
-                (UPSTREAM_CODE, SESSION_LOST)
-            };
-            if let Some(id) = message.id {
-                out.try_error(id, code, text);
+                drop(_pending_read);
+                if let Some(id) = message.id {
+                    out.try_error(id, UPSTREAM_CODE, SESSION_LOST);
+                }
             }
             continue;
         }
@@ -2009,10 +2482,19 @@ async fn serve_session(
             RcpClass::Estop => {
                 let gen = engage_estop_for_rcp(&plane.lease, &caller);
                 let reason = extract_estop_reason(&message.canonical);
-                let guard = EstopFallbackGuard::new(plane.clone(), device_key, gen.1, reason);
+                let guard = EstopFallbackGuard::new_with_guard(
+                    plane.clone(),
+                    device_key,
+                    gen.1,
+                    reason,
+                    estop_in_flight.take(),
+                );
+                drop(estop_in_flight);
+                drop(_pending_read);
                 (Some(gen), guard, None)
             }
             RcpClass::Act => {
+                drop(_pending_read);
                 if let Some(text) = estop_refusal(&plane.lease, &message) {
                     tracing::info!(method = %message.method, %caller, "cerulion_remoted: rcp tool call refused under the e-stop");
                     if let Some(id) = message.id {
@@ -2032,20 +2514,27 @@ async fn serve_session(
                 };
                 (None, None, Some(snapshot))
             }
-            RcpClass::Session | RcpClass::Observe => (None, None, None),
+            RcpClass::Session | RcpClass::Observe => {
+                drop(_pending_read);
+                (None, None, None)
+            }
         };
         let Some(to_forwarder) = &to_forwarder else {
-            let (code, text) = if let Some(mut guard) = estop_fallback.take() {
-                estop_fallback_reply(
-                    guard.trigger(),
-                    ESTOP_NO_UPSTREAM_PENDING,
-                    "rcpd is not reachable on this robot",
-                )
-            } else {
-                (UPSTREAM_CODE, "rcpd is not reachable on this robot")
-            };
-            if let Some(id) = message.id {
-                out.try_error(id, code, text);
+            if let Some(mut guard) = estop_fallback.take() {
+                let status = guard.trigger();
+                if let Some(id) = message.id {
+                    let seq = estop_gen.map_or(0, |(_, s)| s);
+                    deferred_replies.send(
+                        &plane,
+                        &out,
+                        id,
+                        seq,
+                        status,
+                        FallbackReplyKind::NoUpstream,
+                    );
+                }
+            } else if let Some(id) = message.id {
+                out.try_error(id, UPSTREAM_CODE, "rcpd is not reachable on this robot");
             }
             continue;
         };
@@ -2069,23 +2558,28 @@ async fn serve_session(
         let permit = match message.class {
             // The e-stop takes no Observe/Act slot and never waits: it has its
             // own small bound, past which it starts the retrying ops delivery
-            // and is answered at once.
+            // and is answered once persistence settles (off the reader loop).
             RcpClass::Estop => {
                 let Ok(permit) = estops.clone().try_acquire_owned() else {
-                    let (code, text) = if let Some(mut guard) = estop_fallback.take() {
-                        estop_fallback_reply(
-                            guard.trigger(),
-                            ESTOP_IN_FLIGHT_PENDING,
-                            "refused: an e-stop is already in flight on this rcp stream",
-                        )
-                    } else {
-                        (
+                    if let Some(mut guard) = estop_fallback.take() {
+                        let status = guard.trigger();
+                        if let Some(id) = message.id {
+                            let seq = estop_gen.map_or(0, |(_, s)| s);
+                            deferred_replies.send(
+                                &plane,
+                                &out,
+                                id,
+                                seq,
+                                status,
+                                FallbackReplyKind::InFlight,
+                            );
+                        }
+                    } else if let Some(id) = message.id {
+                        out.try_error(
+                            id,
                             UPSTREAM_CODE,
                             "refused: an e-stop is already in flight on this rcp stream",
-                        )
-                    };
-                    if let Some(id) = message.id {
-                        out.try_error(id, code, text);
+                        );
                     }
                     continue;
                 };
@@ -2122,7 +2616,7 @@ async fn serve_session(
             }
         };
         let method = message.method.clone();
-        if hand_off(
+        if hand_off_with_deferred(
             to_forwarder,
             &out,
             message,
@@ -2130,6 +2624,7 @@ async fn serve_session(
             estop_gen,
             estop_fallback,
             admitted_lease,
+            Some(&mut deferred_replies),
         ) {
             match method.as_str() {
                 "initialize" => initialize_seen = true,
@@ -2139,18 +2634,23 @@ async fn serve_session(
         }
     }
     // The desk sent its last message: the forwarder sends what the reader
-    // admitted, then requests already forwarded may still answer, within the
-    // drain bound, which runs from the loss when rcpd lost the session; the
-    // standalone stream never ends by itself.
+    // admitted, then requests already forwarded and any deferred estop fallback
+    // replies may still answer, within the drain bound, which runs from the
+    // loss when rcpd lost the session; the standalone stream never ends by
+    // itself.
     drop(to_forwarder);
     let (mut tasks, mut streams) = forwarding.join().await.unwrap_or_default();
     streams.shutdown().await;
     let drain = lost_at.map_or(limits.drain, |at| limits.drain.saturating_sub(at.elapsed()));
+    let drain_start = tokio::time::Instant::now();
     let drained =
         tokio::time::timeout(drain, async { while tasks.join_next().await.is_some() {} }).await;
     if drained.is_err() {
         tasks.shutdown().await;
     }
+    deferred_replies
+        .drain(drain.saturating_sub(drain_start.elapsed()))
+        .await;
     if let Ok(u) = &upstream {
         if u.session_id().is_some() {
             let _ = tokio::time::timeout(CONNECT_TIMEOUT, delete_session(u)).await;
@@ -2174,6 +2674,7 @@ struct Admitted {
 /// queued. A full (or ended) forward queue answers a request with
 /// [`UPSTREAM_CODE`] (starting the retrying ops delivery for an `estop`) and
 /// drops a notification; the slot or notification place is released either way.
+#[cfg(test)]
 fn hand_off(
     to_forwarder: &mpsc::Sender<Admitted>,
     out: &Outlet,
@@ -2182,6 +2683,29 @@ fn hand_off(
     estop_gen: Option<(u64, u64)>,
     estop_fallback: Option<EstopFallbackGuard>,
     admitted_lease: Option<AdmittedLease>,
+) -> bool {
+    hand_off_with_deferred(
+        to_forwarder,
+        out,
+        message,
+        permit,
+        estop_gen,
+        estop_fallback,
+        admitted_lease,
+        None,
+    )
+}
+
+#[allow(clippy::too_many_arguments)]
+fn hand_off_with_deferred(
+    to_forwarder: &mpsc::Sender<Admitted>,
+    out: &Outlet,
+    message: RcpMessage,
+    permit: Option<OwnedSemaphorePermit>,
+    estop_gen: Option<(u64, u64)>,
+    estop_fallback: Option<EstopFallbackGuard>,
+    admitted_lease: Option<AdmittedLease>,
+    deferred_replies: Option<&mut DeferredEstopReplies>,
 ) -> bool {
     let Err(full) = to_forwarder.try_send(Admitted {
         message,
@@ -2194,21 +2718,38 @@ fn hand_off(
     };
     let Admitted {
         message,
+        estop_gen,
         mut estop_fallback,
         ..
     } = full.into_inner();
-    let (code, text) = if let Some(mut guard) = estop_fallback.take() {
-        estop_fallback_reply(
-            guard.trigger(),
-            ESTOP_QUEUE_FULL_PENDING,
-            TOO_MANY_IN_FLIGHT,
-        )
-    } else {
-        (UPSTREAM_CODE, TOO_MANY_IN_FLIGHT)
-    };
+    if let Some(mut guard) = estop_fallback.take() {
+        let plane = guard.slot.plane.clone();
+        let seq = estop_gen.map_or(guard.slot.seq, |(_, s)| s);
+        let status = guard.trigger();
+        match message.id {
+            Some(id) => {
+                if let Some(deferred) = deferred_replies {
+                    deferred.send(&plane, out, id, seq, status, FallbackReplyKind::QueueFull);
+                } else {
+                    let (code, text) = resolve_estop_fallback_reply_now(
+                        &plane.lease,
+                        seq,
+                        status,
+                        FallbackReplyKind::QueueFull,
+                    );
+                    out.try_error(id, code, text);
+                }
+            }
+            None => tracing::debug!(
+                method = %message.method,
+                "cerulion_remoted: rcp notification dropped: the stream's forward queue is full"
+            ),
+        }
+        return false;
+    }
     match message.id {
         Some(id) => {
-            out.try_error(id, code, text);
+            out.try_error(id, UPSTREAM_CODE, TOO_MANY_IN_FLIGHT);
         }
         None => tracing::debug!(
             method = %message.method,
@@ -2550,15 +3091,20 @@ async fn forward(
     };
     let head = tokio::time::timeout(upstream.head_timeout, head).await;
     drop(head_in);
+    let estop_seq = estop_gen.map(|(_, s)| s);
+    let persist_wait = check.plane.estop_persist_wait();
     let response = match head {
         Ok(Ok(r)) => r,
         Ok(Err(NoHead::AlreadyHandedOff(status))) => {
             drop(estop_fallback);
-            let (code, text) = estop_fallback_reply(
+            let (code, text) = resolve_estop_fallback_reply(
+                &check.plane.lease,
+                estop_seq.unwrap_or(0),
                 status,
-                ESTOP_FORWARD_FAILED_PENDING,
-                "rcpd did not answer this request",
-            );
+                FallbackReplyKind::ForwardFailed,
+                persist_wait,
+            )
+            .await;
             send_error(code, text).await;
             return None;
         }
@@ -2577,11 +3123,15 @@ async fn forward(
         }
         Ok(Err(NoHead::Failed(reason))) => {
             let (code, text) = if let Some(mut guard) = estop_fallback.take() {
-                estop_fallback_reply(
-                    guard.trigger(),
-                    ESTOP_FORWARD_FAILED_PENDING,
-                    "rcpd did not answer this request",
+                let status = guard.trigger();
+                resolve_estop_fallback_reply(
+                    &check.plane.lease,
+                    estop_seq.unwrap_or(0),
+                    status,
+                    FallbackReplyKind::ForwardFailed,
+                    persist_wait,
                 )
+                .await
             } else {
                 (UPSTREAM_CODE, "rcpd did not answer this request")
             };
@@ -2590,11 +3140,15 @@ async fn forward(
         }
         Err(_) => {
             let (code, text) = if let Some(mut guard) = estop_fallback.take() {
-                estop_fallback_reply(
-                    guard.trigger(),
-                    ESTOP_FORWARD_FAILED_PENDING,
-                    "rcpd did not answer this request",
+                let status = guard.trigger();
+                resolve_estop_fallback_reply(
+                    &check.plane.lease,
+                    estop_seq.unwrap_or(0),
+                    status,
+                    FallbackReplyKind::ForwardFailed,
+                    persist_wait,
                 )
+                .await
             } else {
                 (UPSTREAM_CODE, "rcpd did not answer this request")
             };
@@ -2623,11 +3177,16 @@ async fn forward(
     if status == StatusCode::ACCEPTED {
         if let Some(mut guard) = estop_fallback.take() {
             if let Some(fb) = guard.trigger_once() {
-                let (code, text) = estop_fallback_reply(
+                let (code, text) = resolve_estop_fallback_reply(
+                    &check.plane.lease,
+                    estop_seq.unwrap_or(0),
                     fb,
-                    ESTOP_BODY_FAILED_PENDING,
-                    "rcpd did not answer this request",
-                );
+                    FallbackReplyKind::BodyFailed {
+                        unavailable: "rcpd did not answer this request",
+                    },
+                    persist_wait,
+                )
+                .await;
                 send_error(code, text).await;
             }
         }
@@ -2636,13 +3195,24 @@ async fn forward(
     if status == StatusCode::NOT_FOUND && sent_session {
         tracing::warn!("cerulion_remoted: rcpd answered HTTP 404 for the rcp stream's MCP session");
         let (code, text) = if let Some(mut guard) = estop_fallback.take() {
-            estop_fallback_reply(
-                guard.trigger(),
-                ESTOP_SESSION_LOST_PENDING,
-                ESTOP_SESSION_LOST,
+            let fb = guard.trigger();
+            resolve_estop_fallback_reply(
+                &check.plane.lease,
+                estop_seq.unwrap_or(0),
+                fb,
+                FallbackReplyKind::SessionLost,
+                persist_wait,
             )
+            .await
         } else if class == RcpClass::Estop {
-            (UPSTREAM_CODE, ESTOP_SESSION_LOST)
+            resolve_estop_fallback_reply(
+                &check.plane.lease,
+                estop_seq.unwrap_or(0),
+                FallbackStatus::Unavailable,
+                FallbackReplyKind::SessionLost,
+                persist_wait,
+            )
+            .await
         } else {
             (UPSTREAM_CODE, SESSION_LOST)
         };
@@ -2652,11 +3222,15 @@ async fn forward(
     }
     if !status.is_success() {
         let (code, text) = if let Some(mut guard) = estop_fallback.take() {
-            estop_fallback_reply(
-                guard.trigger(),
-                ESTOP_HTTP_REJECTED_PENDING,
-                "rcpd did not answer this request",
+            let fb = guard.trigger();
+            resolve_estop_fallback_reply(
+                &check.plane.lease,
+                estop_seq.unwrap_or(0),
+                fb,
+                FallbackReplyKind::HttpRejected,
+                persist_wait,
             )
+            .await
         } else {
             (UPSTREAM_CODE, "rcpd did not answer this request")
         };
@@ -2679,6 +3253,7 @@ async fn forward(
         class,
         out,
         persist,
+        persist_wait,
         estop_fallback,
     );
     if is_initialize {
@@ -2840,8 +3415,28 @@ async fn relay_body(
     class: RcpClass,
     out: Outlet,
     persist: Option<(EstopLease, u64)>,
+    persist_wait: Duration,
     mut estop_fallback: Option<EstopFallbackGuard>,
 ) {
+    let resolve_body_fallback =
+        |status: FallbackStatus, unavailable: &'static str, persist: Option<&(EstopLease, u64)>| {
+            let persist = persist.cloned();
+            async move {
+                match persist {
+                    Some((lease, seq)) => {
+                        resolve_estop_fallback_reply(
+                            &lease,
+                            seq,
+                            status,
+                            FallbackReplyKind::BodyFailed { unavailable },
+                            persist_wait,
+                        )
+                        .await
+                    }
+                    None => (UPSTREAM_CODE, unavailable),
+                }
+            }
+        };
     let sse = header_text(&response, CONTENT_TYPE.as_str())
         .is_some_and(|ct| ct.starts_with("text/event-stream"));
     let estop_deadline = estop_fallback
@@ -2873,11 +3468,12 @@ async fn relay_body(
                         .and_then(EstopFallbackGuard::trigger_once)
                     {
                         if let Some(id) = request_id.filter(|_| !answered) {
-                            let (code, text) = estop_fallback_reply(
+                            let (code, text) = resolve_body_fallback(
                                 status,
-                                ESTOP_BODY_FAILED_PENDING,
                                 "rcpd did not answer this request",
-                            );
+                                persist.as_ref(),
+                            )
+                            .await;
                             let _ = out.error(id, code, text).await;
                         }
                     }
@@ -2910,11 +3506,12 @@ async fn relay_body(
                 {
                     answered = true;
                     if let Some(id) = request_id.clone() {
-                        let (code, text) = estop_fallback_reply(
+                        let (code, text) = resolve_body_fallback(
                             status,
-                            ESTOP_BODY_FAILED_PENDING,
                             "rcpd's answer to this request was cut off",
-                        );
+                            persist.as_ref(),
+                        )
+                        .await;
                         if !out.error(id, code, text).await {
                             return;
                         }
@@ -2945,11 +3542,14 @@ async fn relay_body(
             .and_then(EstopFallbackGuard::trigger_once);
         if let Some(id) = request_id.filter(|_| !answered) {
             let (code, text) = match fb {
-                Some(status) => estop_fallback_reply(
-                    status,
-                    ESTOP_BODY_FAILED_PENDING,
-                    "rcpd's answer to this request was cut off",
-                ),
+                Some(status) => {
+                    resolve_body_fallback(
+                        status,
+                        "rcpd's answer to this request was cut off",
+                        persist.as_ref(),
+                    )
+                    .await
+                }
                 None => (UPSTREAM_CODE, "rcpd's answer to this request was cut off"),
             };
             out.error(id, code, text).await;
@@ -2964,11 +3564,12 @@ async fn relay_body(
             handle_estop_relay_message(&mut estop_fallback, request_id.as_ref(), &whole)
         {
             if let Some(id) = request_id.clone() {
-                let (code, text) = estop_fallback_reply(
+                let (code, text) = resolve_body_fallback(
                     status,
-                    ESTOP_BODY_FAILED_PENDING,
                     "rcpd's answer to this request was cut off",
-                );
+                    persist.as_ref(),
+                )
+                .await;
                 let _ = out.error(id, code, text).await;
             }
             return;
@@ -2986,11 +3587,14 @@ async fn relay_body(
         .and_then(EstopFallbackGuard::trigger_once);
     if let Some(id) = request_id.filter(|_| !answered) {
         let (code, text) = match fb {
-            Some(status) => estop_fallback_reply(
-                status,
-                ESTOP_BODY_FAILED_PENDING,
-                "rcpd ended its answer without a response",
-            ),
+            Some(status) => {
+                resolve_body_fallback(
+                    status,
+                    "rcpd ended its answer without a response",
+                    persist.as_ref(),
+                )
+                .await
+            }
             None => (UPSTREAM_CODE, "rcpd ended its answer without a response"),
         };
         out.error(id, code, text).await;
@@ -3051,6 +3655,7 @@ async fn standalone_stream(upstream: Arc<Upstream>, out: Outlet) {
         RcpClass::Observe,
         out,
         None,
+        ESTOP_PERSIST_REPLY_WAIT,
         None,
     )
     .await;
@@ -4797,6 +5402,10 @@ impl SseBuffer {
 #[cfg(test)]
 #[path = "rcp_estop_fallback_tests.rs"]
 mod estop_fallback_tests;
+
+#[cfg(test)]
+#[path = "rcp_estop_persist_tests.rs"]
+mod estop_persist_tests;
 
 #[cfg(test)]
 mod tests {
