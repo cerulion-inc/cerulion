@@ -1315,7 +1315,10 @@ async fn an_rcpd_restart_answers_the_open_call_then_ends_the_stream() {
     assert_eq!(r["error"]["code"], json!(-32603), "{r}");
     assert_eq!(
         r["error"]["message"],
-        json!("rcpd lost this MCP session (it restarted); restart this MCP server"),
+        json!(
+            "rcpd lost this MCP session (it restarted), so this estop did not reach it; the \
+             robot's ops e-stop is engaged; restart this MCP server"
+        ),
         "{r}"
     );
     let r = s.request(5, "ping", json!({})).await;
@@ -2185,7 +2188,10 @@ async fn the_daemon_engages_the_ops_latch_from_an_rcp_estop_with_rcpd_down() {
     assert_eq!(r["error"]["code"], json!(-32603), "{r}");
     assert_eq!(
         r["error"]["message"],
-        json!("rcpd is not reachable on this robot"),
+        json!(
+            "rcpd is not reachable on this stream; the robot's ops e-stop is engaged and delivery \
+             to rcpd is pending"
+        ),
         "{r}"
     );
 

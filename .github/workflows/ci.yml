@@ -2352,6 +2352,16 @@ jobs:
       - name: Simulated arm plant (examples/aspire_arm)
         if: matrix.shard == 3
         run: cd examples/aspire_arm && cargo test --timings -p arm_sim --lib
+
+      # Standard library only: the tests that need MuJoCo or the fetched
+      # assets skip themselves.
+      - name: MuJoCo World Python tests (examples/rcp_so101)
+        if: matrix.shard == 0
+        run: |
+          cd examples/rcp_so101
+          python3 -B -I -m unittest discover -s tools -v
+          python3 -B -I -m unittest discover -s nodes/mujoco_world/worker -v
+
       - name: Collect the cargo timing reports
         if: always()
         timeout-minutes: 2

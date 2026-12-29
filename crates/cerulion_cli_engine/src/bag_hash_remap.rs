@@ -142,7 +142,7 @@ impl EarlierHashes {
     /// definitions themselves are unchanged.
     pub fn catalog_as_served(&self, catalog: Option<BagSchemaCatalog>) -> Option<BagSchemaCatalog> {
         let mut catalog = catalog?;
-        for binding in &mut catalog.hashes {
+        for binding in catalog.hashes.iter_mut().chain(&mut catalog.withdrawn) {
             if let Some(current) = self.remap.get(binding.schema_hash) {
                 binding.schema_hash = current;
             }

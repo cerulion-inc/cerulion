@@ -744,8 +744,29 @@ fn duplicate_quiet_topic_rejected_without_overwriting_existing_file() {
 //    catalog + duplicate publishing topic sha256 preservation.
 // ============================================================================
 
-const EARLY_CUSTOM_HASH: u64 = 0xCAFE_1111_0000_0001;
-const LATE_CUSTOM_HASH: u64 = 0xCAFE_2222_0000_0002;
+// The layout hashes of the two definitions in `custom_two_type_catalog`. The
+// recorder drops a binding that its definition does not reproduce.
+const EARLY_CUSTOM_HASH: u64 = 0x154D_3CC0_F294_D65E;
+const LATE_CUSTOM_HASH: u64 = 0x4F95_245F_DFD5_4C61;
+
+#[test]
+fn the_custom_catalog_binds_each_definition_to_its_own_hash() {
+    for (name, text, hash) in [
+        (
+            "EarlySensor",
+            "uint32 seq\nfloat32 val\n",
+            EARLY_CUSTOM_HASH,
+        ),
+        (
+            "LateSensor",
+            "int64 stamp\nfloat64 reading\n",
+            LATE_CUSTOM_HASH,
+        ),
+    ] {
+        let schema = cerulion_core::codegen::parse_rosmsg(text, name, Some("acme")).unwrap();
+        assert_eq!(schema.schema_hash(), hash, "{name}");
+    }
+}
 
 fn custom_two_type_catalog() -> BagSchemaCatalog {
     use cerulion_core::{SchemaDoc, SchemaEncoding, SchemaHashName};

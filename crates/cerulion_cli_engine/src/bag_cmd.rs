@@ -3249,7 +3249,7 @@ fn untapped_detail(reason: &cerulion_bagd::UntappedReason) -> String {
     use cerulion_bagd::UntappedReason as R;
     match reason {
         R::RemoteMirror { robot } => format!(
-            "{} (robot {})",
+            "{} (mirror of robot {} seen, excluded for the rest of the recording)",
             reason.tag(),
             crate::topic_cmd::sanitize_display(robot)
         ),
@@ -3527,14 +3527,11 @@ pub fn render_coverage(coverage: &cerulion_bagd::RecordCoverage) -> String {
             cerulion_bagd::TapSource::Declared => "declared",
             cerulion_bagd::TapSource::Discovered => "discovered",
         };
-        // A late tap covers its topic only from the moment it attached: a
-        // data-only tap requests no late-joiner history, so whatever that
-        // producer emitted earlier is simply not in the bag.
-        //
-        // For a capture, bag info reports the first observation from the
-        // saved frames alongside the manifest's late tap marker.
+        // The marker records timing, not what a publisher retained. Continuous
+        // taps request zero history. For a capture report the first observation
+        // from the saved frames, since window-only taps can receive history.
         let late = if tap.attached_late && !coverage.window_capture {
-            "  [attached after the recording started — no back-fill]"
+            "  [attached after the recording started; no back-fill guaranteed]"
         } else {
             ""
         };
@@ -5550,6 +5547,21 @@ pub enum TopicSelection {
     Run,
 }
 
+impl TopicSelection {
+    /// Whether topics that appear after recording starts join the recording.
+    ///
+    /// Only the two OPEN sets do: "everything" and "this run". A named list and
+    /// a pattern are bounded by the operator, and the recorder's discovery takes
+    /// exclusions but no inclusion pattern, so following new topics under
+    /// `--regex` would record topics the pattern rejects.
+    pub fn follows_new_topics(self) -> bool {
+        match self {
+            Self::All | Self::Run => true,
+            Self::Explicit | Self::Regex => false,
+        }
+    }
+}
+
 /// Options for [`bag_record`].
 #[derive(Debug, Clone)]
 pub struct RecordOptions {
@@ -5834,7 +5846,7 @@ pub fn derive_record_topics(
     // L4: an auto-selection that silently skipped a topic the operator can SEE
     // in `topic list` is a surprise. Name them once, with their origin.
     if (opts.all || opts.regex.is_some()) && !streaming.is_empty() {
-        tracing::info!(
+        tracing::warn!(
             count = streaming.len(),
             topics = %streaming
                 .iter()
@@ -6382,7 +6394,20 @@ pub fn bag_record_with_manager(
         }
         None => {
             let (topics, selection) = derive_record_topics(&live, &mirrors, &opts)?;
-            (topics, selection, Vec::new())
+            // Under `--all` the recorder follows new topics, so it must know
+            // which ones this selection already excluded for good.
+            let untapped = mirrors
+                .iter()
+                .filter(|(t, _)| selection.follows_new_topics() && live.contains(t))
+                .map(|(t, robot)| {
+                    let robot = robot.clone();
+                    (
+                        t.clone(),
+                        cerulion_bagd::discovery::UntappedReason::RemoteMirror { robot },
+                    )
+                })
+                .collect();
+            (topics, selection, untapped)
         }
     };
 
@@ -6490,13 +6515,14 @@ pub fn bag_record_with_manager(
     // WHOSE universe is this? — resolved through bagd's OWN shared
     // policy, never a boolean re-derived here.
     //
-    // An explicit `--topic` list or a `--all`/`--regex` auto-select is an
-    // operator's CHOSEN set, and letting bagd auto-add every live topic
-    // underneath it would silently overrule someone who named three topics — so
-    // discovery stays OFF and the manifest's `enumerated: false` says the empty
-    // untapped list is not a coverage claim.
+    // A named list or a `--regex` match is an operator's CHOSEN set, and
+    // letting bagd auto-add every live topic underneath it would silently
+    // overrule someone who named three topics, so discovery stays OFF and the
+    // manifest's `enumerated: false` says the empty untapped list is not a
+    // coverage claim. `--all` asks for everything, including what appears
+    // later, so discovery is ON (see `TopicSelection::follows_new_topics`).
     //
-    // `--run` is the OTHER kind, and the live-discovery rule decides it: the
+    // `--run` is open too, and the live-discovery rule decides it: the
     // run-declared set is `config.nodes[].outputs[]`, literally the static
     // declaration that was proved insufficient (on the flagship `ros2 attach`
     // run it names FOUR topics while ~71 per-DDS-topic bridge routes stream
@@ -6518,7 +6544,7 @@ pub fn bag_record_with_manager(
     // across the two halves.
     cerulion_bagd::apply_discovery_settings(
         &mut config,
-        /* explicit_topic_selection */ selection != TopicSelection::Run,
+        /* explicit_topic_selection */ !selection.follows_new_topics(),
         /* no_live_discovery */ false,
         cerulion_bagd::DEFAULT_DISCOVERY_SETTLE_MS,
         cerulion_bagd::discovery_disabled_by_env(),
@@ -6529,10 +6555,13 @@ pub fn bag_record_with_manager(
     // producer. Seeded whether or not discovery runs, because they are a fact
     // about the SELECTION rather than about any enumeration.
     config.declared_untapped = declared_untapped;
+    config.exclude_mirrored_taps = matches!(selection, TopicSelection::All | TopicSelection::Regex);
     // Discovery being OFF means the recorder never gathers, so WITHOUT
     // this the manifest would stamp `None` — no claim — over a topic selection
     // that was in fact made on mirror evidence, possibly timed out. This verb
     // did its own gather; the bag records what that gather actually settled.
+    // With discovery ON the recorder gathers again, and an incomplete verdict
+    // here still stands: it is the one that selected the initial topics.
     config.mirrors_established = Some(mirrors_established);
     // The recorder's OWN status topic is off: this verb reports through its
     // summary and `tracing`, and a status publisher would put a `/bagd/status`
@@ -9315,12 +9344,9 @@ pub fn classify_loss(health: Option<&cerulion_bagd::TopicHealth>) -> LossReading
 /// per-tap accounting so nothing is re-derived (and nothing can disagree with
 /// the `__cerulion/record_health.json` attachment in the bag).
 ///
-/// The row source is `record_health.topics`, NOT `per_topic`. `per_topic` is
-/// built per FRAME on bagd's inline path, so a tapped topic that published
-/// nothing contributes no key and its row VANISHED — leaving an operator unable
-/// to tell "never selected" from "selected but silent", which on a `-a` capture
-/// is the difference between a working robot and a dead sensor. `build_record_health`
-/// maps over the taps themselves, so every tap has a row including the silent ones.
+/// `record_health.topics` has one row per tap, including those on which the
+/// recorder observed no frames. A frame count cannot establish publisher activity
+/// before attachment.
 pub fn render_record_summary(summary: &cerulion_bagd::BagdSummary) -> String {
     let mut out = String::new();
     out.push_str("\nbag record finalized:\n");
@@ -9372,9 +9398,7 @@ pub fn render_record_summary(summary: &cerulion_bagd::BagdSummary) -> String {
     }
     if !silent.is_empty() {
         out.push_str(&format!(
-            "silent: {} topic(s) were tapped but never published to during the window — {}. A tap \
-             has no listener, so it is never sent late-joiner history: it records only what is \
-             published after it attaches.\n",
+            "silent: {} topic(s). The recorder observed no frames on {}.\n",
             silent.len(),
             silent.join(", ")
         ));
@@ -11493,10 +11517,7 @@ mod tests {
 
     #[test]
     fn a_selected_but_silent_topic_still_gets_a_row() {
-        // A renderer that iterates `per_topic`, which bagd's
-        // INLINE path builds PER FRAME, drops a tapped topic that published
-        // nothing: it contributes no key and its row VANISHES, leaving the operator
-        // unable to tell "never selected" from "selected but silent".
+        // A per-frame tally alone would omit the selected but silent topic.
         let text = render_record_summary(&summary_with(vec![
             ("/loud", health(100, 0, 0, false, false)),
             ("/silent", health(0, 0, 0, false, false)),
@@ -11507,7 +11528,8 @@ mod tests {
             "a tapped-but-silent topic must still have a row: {text}"
         );
         assert!(text.contains("silent: 1 topic(s)"), "{text}");
-        assert!(text.contains("never sent late-joiner history"), "{text}");
+        assert!(text.contains("observed no frames on /silent"), "{text}");
+        assert!(!text.contains("never published"), "{text}");
         // Anti-tautology: an all-publishing capture carries no silent note.
         let text = render_record_summary(&summary_with(vec![(
             "/loud",
@@ -11712,7 +11734,7 @@ mod tests {
         let discovered = coverage_row(&text, "/lowstate");
         assert!(discovered.contains("discovered"), "{discovered}");
         assert!(
-            discovered.contains("no back-fill"),
+            discovered.contains("no back-fill guaranteed"),
             "a tap that attached mid-run must SAY its topic is not covered from the start: \
              {discovered}"
         );
@@ -11737,7 +11759,7 @@ mod tests {
         assert!(
             text.contains(
                 "by rule (not a coverage gap): /bagd/status [excluded_internal], /go2/lidar \
-                 [remote_mirror (robot go2)]"
+                 [remote_mirror (mirror of robot go2 seen, excluded for the rest of the recording)]"
             ),
             "BOTH exclusions by rule are still ACCOUNTED FOR, just not as gaps — and the mirror \
              names the robot it belongs to (F10): {text}"
@@ -12427,11 +12449,14 @@ mod tests {
         // The two mirrors are DISTINGUISHABLE — the whole point of the variant
         // carrying a robot at all.
         assert!(
-            text.contains("/go2/lidar [remote_mirror (robot go2)]"),
+            text.contains(
+                "/go2/lidar [remote_mirror (mirror of robot go2 seen, excluded for the rest of \
+                 the recording)]"
+            ),
             "{text}"
         );
         assert!(
-            text.contains("/spot/lidar [remote_mirror (robot spot)]"),
+            text.contains("/spot/lidar [remote_mirror (mirror of robot spot seen,"),
             "{text}"
         );
         // The transport's own message rides the GAP row, beside its topic.
