@@ -36,3 +36,21 @@ nodes:
       front_camera: front
       wrist_camera: wrist_cam
       headless: ${headless}
+
+  - id: so101_driver
+    type: so101_driver
+    inputs:
+      - name: command
+        source: /so101/rcp/command
+      - name: joint_state
+        source: /so101/world/joint_state
+    outputs:
+      - name: outcome
+        schema: std_msgs/String
+        topic: /so101/rcp/outcome
+      - name: observation
+        schema: std_msgs/String
+        topic: /so101/rcp/observation
+      - name: joint_target
+        schema: sensor_msgs/JointState
+        topic: /so101/world/joint_target

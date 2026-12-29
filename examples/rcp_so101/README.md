@@ -61,8 +61,6 @@ directory:
 ```bash
 uv sync --project sim                 # Python 3.12 environment with mujoco 4.0.1, in sim/.venv
 python3 -I tools/fetch_assets.py      # the pinned model files, into assets/ and body/
-cerulion node build mujoco_world --release
-cerulion graph validate sim
 ```
 
 `tools/fetch_assets.py` downloads each file that `assets.lock` names from its
@@ -80,22 +78,38 @@ with `mujoco==4.0.1` installed, set `MUJOCO_WORLD_PYTHON` to its path before
 
 ## Run it
 
-```bash
-cerulion graph run sim --release                   # viewer window; Ctrl+C stops it
-cerulion graph run sim --release headless:=true    # no window
-```
-
-In a second terminal:
+Use the Cerulion CLI built from this checkout. Build both nodes, validate
+the graph and open the viewer:
 
 ```bash
-cerulion topic hz /so101/cameras/front
-cerulion topic echo /world/truth
-cerulion topic pub /so101/world/joint_target sensor_msgs/JointState \
-  '{name: [shoulder_pan, gripper], position: [0.8, 0.2]}'
+cerulion node build mujoco_world --release
+cerulion node build so101_driver --release
+cerulion graph validate sim
+cerulion graph run sim --release --network off
 ```
 
-The arm turns and the gripper closes in the viewer. Closing the viewer window
-stops the run. When the worker exits without that (for example the assets are
+Add `headless:=true` to run without a window. Ctrl+C stops the graph.
+
+Wait for joint feedback on `/so101/rcp/observation`, then switch the echo to
+`/so101/rcp/outcome`:
+
+```bash
+cerulion topic echo --local /so101/rcp/observation    # Ctrl+C after the first observation
+cerulion topic echo --local /so101/rcp/outcome
+```
+
+With no Endpoint publishing commands, send one move from another terminal:
+
+```bash
+cerulion topic pub --local /so101/rcp/command std_msgs/String \
+  '{"data":"{\"call_id\":1,\"tool\":\"move_joints\",\"args\":{\"targets\":{\"shoulder_pan\":{\"position\":0.35,\"speed\":0.5}},\"stop_generation\":0}}"}'
+```
+
+The arm turns in the viewer and the outcome for call 1 reports `completed`.
+The driver is the only writer on `/so101/world/joint_target`.
+Use `cerulion topic hz --local /so101/cameras/front` to see the front camera
+rate and `cerulion topic echo --local /world/truth` to follow object poses.
+Closing the viewer window stops the run. When the worker exits without that (for example the assets are
 not fetched, so it cannot load the scene; its error is in the log), the run
 stops by itself and `cerulion graph run` exits with status 3, naming the
 `mujoco_world` error.
@@ -103,14 +117,23 @@ stops by itself and `cerulion graph run` exits with status 3, naming the
 ## Record and replay
 
 ```bash
-cerulion graph run sim --release --record           # Ctrl+C stops it and finalizes the bag
-cerulion bag play recordings/sim_<ts>.mcap --resim all --verify
+cerulion graph run sim --release --network off --record
+```
+
+To record a move, have a publisher on `/so101/rcp/command` present when the
+recorder opens the bag. If the publisher creates that service before the
+graph, set its iceoryx2 `subscriber-max-borrowed-samples` to at least 3.
+Send the move after the first observation. Stop the graph with Ctrl+C to
+finalize the bag. Set `bag` to the printed path and verify it:
+
+```bash
+cerulion bag play "$bag" --resim all --verify
 ```
 
 A resim never calls `external_source()`, so it starts no worker and opens no
-window: the World's frames are recorded inputs, fed to the nodes that read
-them. With the World as the only node, nothing reads them, so the verdict
-compares no topic (`0/0`) and says so in its `NOTE:` lines.
+window. It feeds recorded joint states and commands to the driver and
+compares its three outputs byte for byte: `/so101/rcp/outcome`,
+`/so101/rcp/observation` and `/so101/world/joint_target`.
 
 ## Scope
 
@@ -157,3 +180,66 @@ backend choice, the node's protocol decoder and setpoint rule against
 hand-written bytes, the node's socket handling and what each of its four
 outputs delivers against a scripted worker, and that the graph, the scene and
 the node name the same topics and cameras.
+
+## SO-101 driver
+
+The driver holds the first measured pose. A `move_joints` command ramps each
+named joint from its measured position at the requested speed, using the
+simulation timestamps in `/so101/world/joint_state`. Other joints keep their
+setpoints. Once every ramp reaches its target, the driver reports completion
+if the commanded joints are within 0.02 rad of their targets, or every joint
+is below 0.02 rad/s for five consecutive samples. The second rule lets a
+gripper finish closing against an object. The outcome reports the measured
+final position for each commanded joint.
+
+An emergency stop takes priority over queued observations. With feedback,
+the driver sends the frozen target, latched observation and first e-stop
+acknowledgement in the same tick. The topics can arrive in either order.
+A failed target write delays acknowledgement until the frozen target
+stages successfully. A failed observation alone does not. The acknowledgement
+does not prove delivery to the arm or physical standstill. Before the first
+measurement there is no pose to publish; the driver answers an
+identifiable e-stop with sequence zero.
+
+The driver sends one reply per tick, with e-stops first. It skips older
+unsent observations but keeps the original move and hold results. These
+can cite a skipped sequence and wait for that observation or a newer one.
+A new stop rejects any pending clear. A clear needs a later batch and a
+matching generation. Its reply follows successful target and observation writes.
+
+A write failure latches the driver and blocks clears through retry. The
+driver reserves space for a due target but chooses its positions only
+after the other writes. If an observation or reply fails during motion,
+the target freezes at the measured pose in that same tick. If no target
+was due, the failure creates one whenever feedback is available. A failed
+reply also switches the observation to stopped before it is sent. A clear
+can share a tick with other writes, but cannot succeed if one fails.
+
+A broken port can stay silent, and the driver cannot see a send that fails
+after its tick returns. Check measured motion independently.
+A transport fault during recording may not recur during replay and can
+cause resimulation to differ.
+
+Call IDs must be below 2^53. An invalid ID latches the driver without a
+reply for that ID. The driver tracks up to 32 distinct joint names of up
+to 128 bytes each and buffers up to 64 frames per output queue. Exceeding
+these limits stops motion. Reply overload can discard pending replies.
+Treat a missing reply as an unknown result. Restart the driver if the stop
+generation is exhausted.
+
+`hold` and `estop` freeze the joints at the latest measured pose and preempt
+the active move, even if the command names an older generation. Until that
+target is staged or a later move is admitted, the pose follows newer
+feedback, and the stop's unsent replies cite an observation of that sample.
+A change of latch state or generation ends that for earlier replies: they
+keep their own latch state and generation and cite an observation from
+before the change. A `hold` accepted before the first measurement reports
+`holding` once feedback arrives. An e-stop rejects further moves until a clear names its current generation. If either
+input loses a frame, the driver freezes at the newest measured pose, including
+any feedback retained in that batch. A dropped frame or unreadable command
+latches a new generation and requires a clear from a later input batch. An
+unreadable command with a recoverable call ID gets a `command_unreadable`
+rejection. Malformed joint state is ignored; every sample must include one
+position, velocity and effort per joint.
+Observations carry the measured joints and latch state every fifth sample
+and on state changes.

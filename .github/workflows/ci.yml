@@ -2356,6 +2356,7 @@ jobs:
         run: cd examples/obstacle_avoidance && cargo test --timings -p laser_scanner -p safety_controller --lib -- --test-threads=1
 
       - name: MuJoCo World node (examples/rcp_so101)
+        if: matrix.shard == 4
         run: cd examples/rcp_so101 && cargo test --timings -p mujoco_world --lib
 
       - name: Simulated arm plant (examples/aspire_arm)
@@ -2370,6 +2371,10 @@ jobs:
           cd examples/rcp_so101
           python3 -B -I -m unittest discover -s tools -v
           python3 -B -I -m unittest discover -s nodes/mujoco_world/worker -v
+
+      - name: SO-101 driver state machine (examples/rcp_so101)
+        if: matrix.shard == 4
+        run: cd examples/rcp_so101 && cargo test --locked --timings -p so101_driver --lib
 
       - name: Collect the cargo timing reports
         if: always()
