@@ -544,8 +544,10 @@ verbs, the ops verb `restart` and the rcp plane. An `estop` call from a desk eng
 call reaches rcpd, then rcpd engages its own latch as for any `estop`; if the
 desk's stream cannot confirm that rcpd received the `estop`, `cerulion-remoted` starts
 the retrying ops delivery to rcpd under the same engager generation and with the
-first engager's `reason` (sanitized and bounded to 200 characters, or the default
-ops reason when absent or not a string). That fallback delivers the `estop` at
+`reason` of the same `estop` whose identity the delivery uses (when several
+`estop` calls share one delivery, that is the `estop` that started it; sanitized
+and bounded to 200 characters, or the default ops reason when absent or not a
+string). That fallback delivers the `estop` at
 least once: when `cerulion-remoted` cannot confirm that rcpd received it, it sends
 the `estop` again with the same generation, so the graph may see the same stop
 twice, and a newer `clear-estop` still fences that repeat. The

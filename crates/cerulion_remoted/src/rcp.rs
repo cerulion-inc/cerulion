@@ -121,8 +121,10 @@
 //! that fails, outgrows the relay bound, ends without a confirming `estop`
 //! result, returns a non-superseded error, or exceeds `OPS_ESTOP_ANSWER`, or
 //! an aborted stream, dropped relay task, or stopped outbound writer before
-//! confirmation. Fallback deliveries carry the desk's sanitized `reason`
-//! (bounded to 200 characters, falling back to [`OPS_ESTOP_REASON`]), and
+//! confirmation. Fallback deliveries carry the sanitized `reason` (bounded to 200 characters,
+//! falling back to [`OPS_ESTOP_REASON`]) of the same `estop` whose caller
+//! identity and generation the delivery uses (when several `estop` calls share
+//! one delivery, that is the `estop` that started it), and
 //! `RcpdEstop::shut_down` hands off any still-unconfirmed rcp `estop` at
 //! shutdown start so it is delivered within the drain bound. A library host
 //! has no rcp link and refuses `engage-estop`.
@@ -1565,6 +1567,22 @@ fn extract_estop_reason(canonical: &[u8]) -> Cow<'static, str> {
     }
 }
 
+/// Lifecycle of an admitted rcp-plane `estop` fallback slot.
+enum EstopFallbackState {
+    /// Armed, not yet handed to `sender.send_request`, and accounted for in
+    /// `RcpdEstop` shutdown drain.
+    ArmedUnsent(InFlightGuard),
+    /// Armed after `begin_send` committed to sending the HTTP request; still
+    /// accounted for in `RcpdEstop` shutdown drain until confirmed or triggered.
+    ArmedSent(InFlightGuard),
+    /// Disarmed by a confirming `estop` result or `estop_superseded`.
+    Disarmed,
+    /// Already handed off to retrying ops delivery (or refused as superseded);
+    /// retains the winning [`FallbackStatus`] so later reply paths report the
+    /// real outcome without starting a second delivery.
+    Triggered(FallbackStatus),
+}
+
 /// Shared single-shot state for an admitted rcp-plane `estop` so both the
 /// stream/relay guard and [`RcpdEstop::shut_down`] can hand off its fallback
 /// delivery at most once while holding [`InFlightGuard`] from admission until
@@ -1575,15 +1593,43 @@ struct EstopFallbackSlot {
     device_key: [u8; 32],
     seq: u64,
     reason: Cow<'static, str>,
-    armed: Mutex<Option<InFlightGuard>>,
+    state: Mutex<EstopFallbackState>,
 }
 
 impl EstopFallbackSlot {
     fn is_armed(&self) -> bool {
-        self.armed
-            .lock()
-            .unwrap_or_else(PoisonError::into_inner)
-            .is_some()
+        matches!(
+            *self.state.lock().unwrap_or_else(PoisonError::into_inner),
+            EstopFallbackState::ArmedUnsent(_) | EstopFallbackState::ArmedSent(_)
+        )
+    }
+
+    fn already_triggered(&self) -> Option<FallbackStatus> {
+        match *self.state.lock().unwrap_or_else(PoisonError::into_inner) {
+            EstopFallbackState::Triggered(status) => Some(status),
+            EstopFallbackState::ArmedUnsent(_)
+            | EstopFallbackState::ArmedSent(_)
+            | EstopFallbackState::Disarmed => None,
+        }
+    }
+
+    /// Atomically claim send ownership for an unsent `estop` right before
+    /// `sender.send_request`. Synchronizes with [`Self::trigger_once`] under
+    /// `self.state` so shutdown takeover cannot land between this check and
+    /// the start of the send.
+    fn begin_send(&self) -> Result<(), FallbackStatus> {
+        let mut state = self.state.lock().unwrap_or_else(PoisonError::into_inner);
+        match std::mem::replace(&mut *state, EstopFallbackState::Disarmed) {
+            EstopFallbackState::ArmedUnsent(guard) | EstopFallbackState::ArmedSent(guard) => {
+                *state = EstopFallbackState::ArmedSent(guard);
+                Ok(())
+            }
+            EstopFallbackState::Triggered(status) => {
+                *state = EstopFallbackState::Triggered(status);
+                Err(status)
+            }
+            EstopFallbackState::Disarmed => Ok(()),
+        }
     }
 
     fn unregister(&self) {
@@ -1598,11 +1644,21 @@ impl EstopFallbackSlot {
     }
 
     fn disarm(&self) {
-        let in_flight = self
-            .armed
-            .lock()
-            .unwrap_or_else(PoisonError::into_inner)
-            .take();
+        let in_flight = {
+            let mut state = self.state.lock().unwrap_or_else(PoisonError::into_inner);
+            if matches!(
+                *state,
+                EstopFallbackState::ArmedUnsent(_) | EstopFallbackState::ArmedSent(_)
+            ) {
+                match std::mem::replace(&mut *state, EstopFallbackState::Disarmed) {
+                    EstopFallbackState::ArmedUnsent(guard)
+                    | EstopFallbackState::ArmedSent(guard) => Some(guard),
+                    EstopFallbackState::Disarmed | EstopFallbackState::Triggered(_) => None,
+                }
+            } else {
+                None
+            }
+        };
         if in_flight.is_some() {
             self.unregister();
         }
@@ -1610,20 +1666,34 @@ impl EstopFallbackSlot {
     }
 
     /// Start the fallback delivery at most once. Returns `None` if the slot
-    /// was already disarmed or triggered. Keeps `in_flight` alive across
-    /// `deliver_estop_fallback` so `RcpdEstop::shut_down` never observes an
-    /// idle gap between releasing the admission guard and starting the
-    /// retrying delivery.
+    /// was disarmed by confirmation or `estop_superseded`, and returns the
+    /// stored winning [`FallbackStatus`] if another path (such as shutdown
+    /// handoff) already triggered it without starting a second delivery. Keeps
+    /// `in_flight` alive across `deliver_estop_fallback` so
+    /// `RcpdEstop::shut_down` never observes an idle gap between releasing the
+    /// admission guard and starting the retrying delivery.
     fn trigger_once(&self) -> Option<FallbackStatus> {
-        let in_flight = self
-            .armed
-            .lock()
-            .unwrap_or_else(PoisonError::into_inner)
-            .take()?;
+        let (status, in_flight) = {
+            let mut state = self.state.lock().unwrap_or_else(PoisonError::into_inner);
+            match &*state {
+                EstopFallbackState::Disarmed => return None,
+                EstopFallbackState::Triggered(status) => return Some(*status),
+                EstopFallbackState::ArmedUnsent(_) | EstopFallbackState::ArmedSent(_) => {}
+            }
+            let status =
+                self.plane
+                    .deliver_estop_fallback(&self.device_key, self.seq, self.reason.clone());
+            let in_flight =
+                match std::mem::replace(&mut *state, EstopFallbackState::Triggered(status)) {
+                    EstopFallbackState::ArmedUnsent(guard)
+                    | EstopFallbackState::ArmedSent(guard) => guard,
+                    EstopFallbackState::Disarmed | EstopFallbackState::Triggered(_) => {
+                        unreachable!("checked Armed above under the same lock")
+                    }
+                };
+            (status, in_flight)
+        };
         self.unregister();
-        let status =
-            self.plane
-                .deliver_estop_fallback(&self.device_key, self.seq, self.reason.clone());
         drop(in_flight);
         Some(status)
     }
@@ -1661,7 +1731,7 @@ impl EstopFallbackGuard {
             device_key,
             seq,
             reason,
-            armed: Mutex::new(Some(in_flight)),
+            state: Mutex::new(EstopFallbackState::ArmedUnsent(in_flight)),
         });
         if pending.draining {
             drop(pending);
@@ -1688,12 +1758,21 @@ impl EstopFallbackGuard {
         self.slot.is_armed()
     }
 
+    fn already_triggered(&self) -> Option<FallbackStatus> {
+        self.slot.already_triggered()
+    }
+
+    fn begin_send(&self) -> Result<(), FallbackStatus> {
+        self.slot.begin_send()
+    }
+
     fn disarm(&mut self) {
         self.slot.disarm();
     }
 
     /// Start the fallback delivery at most once. Returns `None` if the guard
-    /// was already disarmed or triggered.
+    /// was disarmed by confirmation or `estop_superseded`, and returns the
+    /// stored [`FallbackStatus`] if already triggered.
     fn trigger_once(&mut self) -> Option<FallbackStatus> {
         self.slot.trigger_once()
     }
@@ -2409,6 +2488,12 @@ async fn forward(
     let sent_session = upstream.session_id().is_some();
     let canonical = Bytes::from(canonical);
     let head = async {
+        if let Some(status) = estop_fallback
+            .as_ref()
+            .and_then(EstopFallbackGuard::already_triggered)
+        {
+            return Err(NoHead::AlreadyHandedOff(status));
+        }
         let mut sender = connect::<Full<Bytes>>(upstream.addr)
             .await
             .map_err(NoHead::Failed)?;
@@ -2453,6 +2538,11 @@ async fn forward(
         let request = builder
             .body(Full::new(canonical.clone()))
             .map_err(|e| NoHead::Failed(format!("cannot build the rcpd request: {e}")))?;
+        if let Some(guard) = estop_fallback.as_ref() {
+            if let Err(status) = guard.begin_send() {
+                return Err(NoHead::AlreadyHandedOff(status));
+            }
+        }
         sender
             .send_request(request)
             .await
@@ -2462,6 +2552,16 @@ async fn forward(
     drop(head_in);
     let response = match head {
         Ok(Ok(r)) => r,
+        Ok(Err(NoHead::AlreadyHandedOff(status))) => {
+            drop(estop_fallback);
+            let (code, text) = estop_fallback_reply(
+                status,
+                ESTOP_FORWARD_FAILED_PENDING,
+                "rcpd did not answer this request",
+            );
+            send_error(code, text).await;
+            return None;
+        }
         Ok(Err(NoHead::Refused(text))) => {
             if let Some(guard) = estop_fallback.as_mut() {
                 guard.disarm();
@@ -2592,6 +2692,8 @@ async fn forward(
 
 /// Why [`forward`] got no response head.
 enum NoHead {
+    /// Shutdown or fallback already took over this `estop` before it was sent.
+    AlreadyHandedOff(FallbackStatus),
     /// The checks just before the send refused the request; the reply text.
     Refused(String),
     /// rcpd could not be reached or failed the request.
@@ -2750,9 +2852,10 @@ async fn relay_body(
     let mut whole: Vec<u8> = Vec::new();
     let mut answered = false;
     let failed = loop {
-        let next = if estop_fallback
-            .as_ref()
-            .is_some_and(EstopFallbackGuard::is_armed)
+        let next = if !answered
+            && estop_fallback
+                .as_ref()
+                .is_some_and(|g| g.is_armed() || g.already_triggered().is_some())
         {
             let deadline = estop_deadline.expect("deadline set when estop_fallback is Some");
             tokio::select! {
@@ -3241,7 +3344,8 @@ struct Period {
     /// The caller of the period's first engage, which every attempt of
     /// the period names.
     engager: Option<EstopCaller>,
-    /// The reason of the period's first engage, paired with `engager`.
+    /// The reason of the same `estop` whose caller identity `engager` carries
+    /// (the `estop` that started the delivery when several share one delivery).
     reason: Option<Cow<'static, str>>,
     /// The id of the last delivery started.
     last_id: u64,
