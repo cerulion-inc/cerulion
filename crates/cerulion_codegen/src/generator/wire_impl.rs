@@ -13,7 +13,7 @@
 //! `from_wire_bytes` codegen used to live in this module; all of it has been
 //! deleted.
 
-use crate::codegen::schema::MessageSchema;
+use crate::schema::MessageSchema;
 use std::fmt::Write;
 
 /// Generate `impl ShmMessage for <Name>` for a fixed schema.
@@ -345,10 +345,10 @@ pub(super) fn generate_variable_shm_message_trait_impl(out: &mut String, schema:
 /// Lowering a tier is not free — and, on one path, lowering it is the whole
 /// point. A dynamically-created ingress route (a `ros2 attach` bridge route)
 /// derives its receive-queue DEPTH from its slice
-/// ([`crate::transport::ingress_route_buffer_depth`] = `clamp(64 MiB / slice,
+/// (`cerulion_core::transport::ingress_route_buffer_depth` = `clamp(64 MiB / slice,
 /// 16, 1024)`), and that depth is the frame-loss boundary.
 /// The bridge composes it as `min(bridge default 1 MiB, tier)`
-/// ([`crate::codegen::route_budget`]), so in bridge terms TIER_TINY buys depth
+/// (`cerulion_core::codegen::route_budget`), so in bridge terms TIER_TINY buys depth
 /// 1024, TIER_SMALL 256, and every tier from MEDIUM up stays at the default's
 /// 64. That is why the SMALL and TINY downshifts below are described as
 /// "buying 4x depth": each moves a genuinely streaming type across one of
@@ -356,16 +356,16 @@ pub(super) fn generate_variable_shm_message_trait_impl(out: &mut String, schema:
 /// first — absorption never bought at the cost of a reachable
 /// `PayloadTooLarge`.
 ///
-/// `pub` (re-exported as [`crate::codegen::variable_schema_max_slice_len`])
+/// `pub` (re-exported as [`crate::variable_schema_max_slice_len`])
 /// because a dynamically-created ingress route resolves its schema by NAME at
 /// run time and has no generated type to read `MAX_SLICE_LEN` from — see
-/// [`crate::codegen::route_budget`].
+/// `cerulion_core::codegen::route_budget`.
 ///
 /// This wrapper is the CODEGEN-policy face over the shared table
 /// match (`variable_schema_listed_tier`) — an unlisted in-repo name PANICS
 /// here (a build-time gate: codegen only ever asks for variable schemas, so
 /// an unlisted in-repo variable schema is a forgotten arm). The RUNTIME
-/// lookup ([`crate::codegen::slice_ceiling_for_type`]) resolves through the
+/// lookup (`cerulion_core::codegen::slice_ceiling_for_type`) resolves through the
 /// SAME match but degrades loudly instead of panicking, because at run time
 /// the caller may hand it any name (a fixed-layout type's, say) and a library
 /// must not panic on that.
@@ -391,15 +391,15 @@ pub fn variable_schema_max_slice_len(qualified_name: &str) -> usize {
 /// runtime lookup). ONE number, exported crate-wide, so the runtime lookup
 /// (`codegen::slice_ceiling`) can never drift from the codegen
 /// wrapper.
-pub(crate) const UNLISTED_SCHEMA_FALLBACK_BYTES: usize = TIER_HUGE;
+pub const UNLISTED_SCHEMA_FALLBACK_BYTES: usize = TIER_HUGE;
 
 /// The package half of the catch-all guard: `Some(pkg)` iff `qualified_name`
 /// is `pkg/Type`-spelled AND `pkg` is a vendored `crates/native_ros2_messages/msg/`
 /// directory ([`IN_REPO_PACKAGES`]). Shared by the codegen wrapper's panic arm
 /// above and the runtime lookup's loud-degrade arm
-/// ([`crate::codegen::slice_ceiling_for_type`]) so the two faces can never
+/// (`cerulion_core::codegen::slice_ceiling_for_type`) so the two faces can never
 /// disagree on what "in-repo" means.
-pub(crate) fn in_repo_package(qualified_name: &str) -> Option<&str> {
+pub fn in_repo_package(qualified_name: &str) -> Option<&str> {
     let (pkg, _) = qualified_name.split_once('/')?;
     IN_REPO_PACKAGES.contains(&pkg).then_some(pkg)
 }
@@ -425,7 +425,7 @@ const TIER_TINY: usize = 16 * 1024;
 ///
 /// * [`variable_schema_max_slice_len`] (codegen): unlisted in-repo ⇒ PANIC
 ///   (build-time gate), otherwise the 128 MiB user-schema catch-all.
-/// * [`crate::codegen::slice_ceiling_for_type`] (runtime): unlisted
+/// * `cerulion_core::codegen::slice_ceiling_for_type` (runtime): unlisted
 ///   in-repo ⇒ loud `error!` + the catch-all — never a panic in a library.
 ///
 /// Do NOT add a third copy of the table; add callers of this match.
@@ -433,7 +433,7 @@ const TIER_TINY: usize = 16 * 1024;
 // it had as an unlisted type, with or without a CERULION_RMW_SLICE_CEILING
 // entry naming it. Add it to `NEWLY_LISTED_LARGE_SLICE_HISTORY_TYPES` in
 // crates/rmw_cerulion/src/api/pubsub.rs as well.
-pub(crate) fn variable_schema_listed_tier(qualified_name: &str) -> Option<usize> {
+pub fn variable_schema_listed_tier(qualified_name: &str) -> Option<usize> {
     match qualified_name {
         // ─────────────── TIER_HUGE — 128 MiB ───────────────
         // sensor_msgs: raw frames + dense clouds.

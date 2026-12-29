@@ -100,7 +100,7 @@ pub struct WireLayout {
     /// Qualified schema name (`"pkg/Name"` or bare).
     pub qualified_name: String,
     /// The wire `schema_hash`: the layout-sensitive hash from
-    /// [`MessageSchema::schema_hash`](crate::codegen::MessageSchema::schema_hash)
+    /// [`MessageSchema::schema_hash`](crate::MessageSchema::schema_hash)
     /// (FNV-1a over qualified name + `wire_fixed_size` + each field's
     /// name/canonical type + recursively-folded nested target hashes).
     /// NOT a name-only hash — the layout delegates the canonical method so
@@ -150,20 +150,23 @@ impl WireLayout {
         self.fixed_size
     }
 
-    /// Byte length of the offset table — one [`OffsetEntry`](crate::wire::OffsetEntry)
-    /// per variable field.
+    /// Byte length of the offset table: one offset-table entry
+    /// (`OFFSET_ENTRY_SIZE` = 8 bytes) per variable field.
     pub fn offset_table_bytes(&self) -> usize {
-        crate::wire::OffsetEntry::SIZE * self.variable_fields.len()
+        crate::wire_primitives::OFFSET_ENTRY_SIZE * self.variable_fields.len()
     }
 
     /// True when no frame of this layout fits the wire: its prefix — the
     /// 40-byte header, the fixed section and the offset table, i.e.
     /// `WireHeader::SIZE + data_floor()` — exceeds the `u32` `total_size`
-    /// ([`crate::wire::frame_prefix_exceeds_wire`], read off this layout's
-    /// own fixed size and offset-table length so the two cannot be paired
-    /// wrongly).
+    /// ([`crate::wire_primitives::frame_prefix_exceeds_wire`], read off this
+    /// layout's own fixed size and offset-table length so the two cannot be
+    /// paired wrongly).
     pub fn frame_prefix_exceeds_wire(&self) -> bool {
-        crate::wire::frame_prefix_exceeds_wire(self.fixed_size, self.variable_fields.len())
+        crate::wire_primitives::frame_prefix_exceeds_wire(
+            self.fixed_size,
+            self.variable_fields.len(),
+        )
     }
 
     /// The DATA FLOOR: the payload-relative offset where variable-field
@@ -186,8 +189,8 @@ impl WireLayout {
     /// field vectors keep schema declaration order, so the same layout
     /// always renders the same string (pinned against a hand-written
     /// oracle in `dynamic::tests`). This is the descriptor a language
-    /// binding reads to drive [`crate::dynamic::FrameEncoder`] /
-    /// [`crate::dynamic::FrameView`] field access by name.
+    /// binding reads to drive `cerulion_core::dynamic::FrameEncoder` /
+    /// `cerulion_core::dynamic::FrameView` field access by name.
     pub fn to_json(&self) -> Result<String, serde_json::Error> {
         serde_json::to_string(self)
     }
@@ -220,7 +223,7 @@ impl LayoutResolver {
         // inference (the loud-inference rule: a caller that drops
         // the Vec must not be able to silence it).
         for warning in &warnings {
-            tracing::warn!(warning = %warning, "schema layout resolution warning");
+            tracing::warn!(target: "cerulion_core::codegen::layout", warning = %warning, "schema layout resolution warning");
         }
         let mut by_qualified = BTreeMap::new();
         for (idx, schema) in schemas.iter().enumerate() {
@@ -246,7 +249,7 @@ impl LayoutResolver {
             Ok(layout) => Some(layout),
             Err(LayoutError::UnknownSchema(_)) => None,
             Err(error) => {
-                tracing::warn!(schema = %qualified_name, error = %error, "schema has no wire layout");
+                tracing::warn!(target: "cerulion_core::codegen::layout", schema = %qualified_name, error = %error, "schema has no wire layout");
                 None
             }
         }
@@ -265,13 +268,15 @@ impl LayoutResolver {
     /// The schemas this resolver lays out, in input order (after its own
     /// resolution pass): index `i` here is index `i` of
     /// [`Self::layout_at`].
-    pub(crate) fn schemas(&self) -> &[MessageSchema] {
+    #[doc(hidden)]
+    pub fn schemas(&self) -> &[MessageSchema] {
         &self.schemas
     }
 
     /// The wire layout of the `idx`-th schema, by identity rather than by
     /// qualified text (two schemas can share the text, see [`NestedIndex`]).
-    pub(crate) fn layout_at(&mut self, idx: usize) -> Result<WireLayout, LayoutError> {
+    #[doc(hidden)]
+    pub fn layout_at(&mut self, idx: usize) -> Result<WireLayout, LayoutError> {
         self.layout_of_idx(idx)
     }
 
@@ -436,7 +441,8 @@ impl LayoutResolver {
     /// names (the later definition of the text wins, as in
     /// [`Self::layout_of`]). The entry point for a reader that then walks
     /// nested references by identity with [`Self::nested_target_idx`].
-    pub(crate) fn index_of(&self, qualified_name: &str) -> Option<usize> {
+    #[doc(hidden)]
+    pub fn index_of(&self, qualified_name: &str) -> Option<usize> {
         self.by_qualified.get(qualified_name).copied()
     }
 
@@ -449,7 +455,8 @@ impl LayoutResolver {
     /// [`Self::layout_at`], never going back through qualified text, so the
     /// type it reads is the type the writer embedded even when a second
     /// schema shares that text.
-    pub(crate) fn nested_target_idx(
+    #[doc(hidden)]
+    pub fn nested_target_idx(
         &self,
         schema_name: &str,
         package: &Option<String>,
@@ -473,7 +480,7 @@ fn checked_align_up(value: usize, align: usize) -> Option<usize> {
 #[cfg(test)]
 mod tests {
     use super::*;
-    use crate::codegen::schema::FieldDef;
+    use crate::schema::FieldDef;
 
     fn f64_field(name: &str) -> FieldDef {
         FieldDef::new(name, FieldType::F64)
@@ -486,7 +493,7 @@ mod tests {
     /// recipe-agnostically: the hash is layout + qualified name + nested
     /// fold, NOT a name-only `fnv1a` literal.
     fn resolved_hash(mut schemas: Vec<MessageSchema>, qname: &str) -> u64 {
-        crate::codegen::resolve_fixed_nested(&mut schemas);
+        crate::resolve_fixed_nested(&mut schemas);
         schemas
             .iter()
             .find(|m| m.qualified_name() == qname)
@@ -773,5 +780,103 @@ mod tests {
                 .fixed_size,
             24
         );
+    }
+
+    #[test]
+    fn moved_codegen_diagnostics_keep_the_core_tracing_targets() {
+        #[derive(Clone, Default)]
+        struct Capture(std::sync::Arc<std::sync::Mutex<Vec<(String, tracing::Level, String)>>>);
+        struct Message(String);
+        impl tracing::field::Visit for Message {
+            fn record_debug(&mut self, field: &tracing::field::Field, value: &dyn std::fmt::Debug) {
+                if field.name() == "message" {
+                    self.0 = format!("{value:?}");
+                }
+            }
+        }
+        impl tracing::Subscriber for Capture {
+            fn enabled(&self, _: &tracing::Metadata<'_>) -> bool {
+                true
+            }
+            fn register_callsite(
+                &self,
+                _: &'static tracing::Metadata<'static>,
+            ) -> tracing::subscriber::Interest {
+                tracing::subscriber::Interest::always()
+            }
+            fn new_span(&self, _: &tracing::span::Attributes<'_>) -> tracing::span::Id {
+                tracing::span::Id::from_u64(1)
+            }
+            fn record(&self, _: &tracing::span::Id, _: &tracing::span::Record<'_>) {}
+            fn record_follows_from(&self, _: &tracing::span::Id, _: &tracing::span::Id) {}
+            fn event(&self, event: &tracing::Event<'_>) {
+                let mut message = Message(String::new());
+                event.record(&mut message);
+                let meta = event.metadata();
+                self.0
+                    .lock()
+                    .unwrap()
+                    .push((meta.target().to_string(), *meta.level(), message.0));
+            }
+            fn enter(&self, _: &tracing::span::Id) {}
+            fn exit(&self, _: &tracing::span::Id) {}
+        }
+
+        let capture = Capture::default();
+        tracing::subscriber::with_default(capture.clone(), || {
+            let mut set = schema_set();
+            set.push(set[0].clone());
+            let (mut resolver, warnings) = LayoutResolver::new(set);
+            assert!(!warnings.is_empty());
+
+            let pose = resolver
+                .schemas
+                .iter_mut()
+                .find(|s| s.name == "Pose")
+                .expect("pose");
+            let FieldType::Nested { fixed, .. } = &pose.fields[0].field_type else {
+                panic!("position is nested");
+            };
+            pose.fields[0].field_type = FieldType::Nested {
+                schema_name: "Ghost".into(),
+                package: Some("nope".into()),
+                fixed: *fixed,
+                target_hash: None,
+            };
+            assert!(resolver.layout_of("geometry_msgs/Pose").is_none());
+
+            let missing = std::env::temp_dir().join(format!(
+                "cerulion-codegen-missing-schemas-{}",
+                std::process::id()
+            ));
+            crate::workspace_schemas::load_workspace_dir(&missing)
+                .expect("missing schemas directory");
+        });
+
+        let events = capture.0.lock().unwrap();
+        let actual: Vec<(&str, &str, &str)> = events
+            .iter()
+            .map(|(target, level, message)| (target.as_str(), level.as_str(), message.as_str()))
+            .collect();
+        let mut expected = vec![
+            (
+                "cerulion_core::codegen::layout",
+                "WARN",
+                "schema layout resolution warning",
+            ),
+            (
+                "cerulion_core::codegen::layout",
+                "WARN",
+                "schema has no wire layout",
+            ),
+        ];
+        if tracing::Level::DEBUG <= tracing::level_filters::STATIC_MAX_LEVEL {
+            expected.push((
+                "cerulion_core::dynamic::schema_set",
+                "DEBUG",
+                "no schemas/ directory",
+            ));
+        }
+        assert_eq!(actual, expected);
     }
 }

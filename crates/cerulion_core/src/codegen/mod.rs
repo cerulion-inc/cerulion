@@ -15,19 +15,14 @@ pub mod big_array;
 pub mod cdr_codec;
 pub mod element_codec;
 pub mod frame_walker;
-mod generator;
 // Hidden: capture-time Sync matching has no user-facing opt-in yet.
 #[doc(hidden)]
 pub mod header_stamp;
-pub mod layout;
+pub use cerulion_codegen::layout;
 #[cfg(test)]
 mod nested_identity_tests;
-mod nested_index;
-mod resolve;
-mod rosmsg_parser;
-mod rossrv_parser;
+pub(crate) use cerulion_codegen::nested_index;
 pub mod route_budget;
-mod schema;
 pub mod slice_ceiling;
 pub mod unknown_hash;
 
@@ -35,26 +30,22 @@ pub use cdr_codec::{
     resolve_nested_qname_ladder, split_encapsulation, CdrCodec, CdrCodecError, CdrEndianness,
     MAX_CDR_FRAME_BYTES, MAX_CDR_TRAILING_PAD,
 };
+pub use cerulion_codegen::{
+    composed_overflow_indices, generate_schema, parse_rosmsg, parse_rossrv, resolve_fixed_nested,
+    split_rossrv, srv_request_name, srv_response_name, variable_schema_max_slice_len, ConstantDef,
+    DefaultLiteral, FieldBounds, FieldDef, FieldType, MessageSchema, NestedFixedInfo,
+    ScalarLiteral, ServiceDefinition, SrvErrorKind, SrvParseError, SrvParts, IN_REPO_PACKAGES,
+    SRV_SEPARATOR,
+};
 pub use element_codec::{
     variable_payload_align, CanonicalBodyBuilder, CanonicalBodyReader, ElementBodyError,
 };
 pub use frame_walker::{
     FrameValue, FrameValueKind, FrameWalker, NamedValue, PrimArray, PrimType, WalkError,
 };
-pub use generator::{generate_schema, variable_schema_max_slice_len, IN_REPO_PACKAGES};
 #[doc(hidden)]
 pub use header_stamp::{header_stamp_location, HeaderStampSchemaError};
-pub use resolve::{composed_overflow_indices, resolve_fixed_nested};
-pub use rosmsg_parser::parse_rosmsg;
-pub use rossrv_parser::{
-    parse_rossrv, split_rossrv, srv_request_name, srv_response_name, ServiceDefinition,
-    SrvErrorKind, SrvParseError, SrvParts, SRV_SEPARATOR,
-};
 pub use route_budget::{route_slice_budget, route_slice_budget_capped};
-pub use schema::{
-    ConstantDef, DefaultLiteral, FieldBounds, FieldDef, FieldType, MessageSchema, NestedFixedInfo,
-    ScalarLiteral,
-};
 pub use slice_ceiling::{
     resolve_rmw_slice_ceiling, slice_ceiling_for_type, SliceCeilingOverrides, RMW_SLICE_CEILING_ENV,
 };

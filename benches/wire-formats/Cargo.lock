@@ -266,10 +266,22 @@ dependencies = [
 ]
 
 [[package]]
+name = "cerulion_codegen"
+version = "2.2.0"
+dependencies = [
+ "serde",
+ "serde_json",
+ "serde_yaml",
+ "thiserror",
+ "tracing",
+]
+
+[[package]]
 name = "cerulion_core"
 version = "2.2.0"
 dependencies = [
  "base64 0.22.1",
+ "cerulion_codegen",
  "cerulion_macros",
  "cerulion_node_abi",
  "cerulion_pairing",
@@ -358,6 +370,7 @@ version = "0.1.0"
 dependencies = [
  "bytes",
  "capnp",
+ "cerulion_codegen",
  "cerulion_core",
  "criterion",
  "flatbuffers",
@@ -1934,6 +1947,7 @@ dependencies = [
 name = "native_ros2_messages"
 version = "2.2.0"
 dependencies = [
+ "cerulion_codegen",
  "cerulion_core",
 ]
 

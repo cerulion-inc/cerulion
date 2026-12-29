@@ -56,6 +56,7 @@ disallowed_macros = "deny"
 disallowed_methods = "deny"
 
 [workspace.dependencies]
+cerulion_codegen = { path = "../../crates/cerulion_codegen" }
 cerulion_core = { path = "../../crates/cerulion_core" }
 native_ros2_messages = { path = "../../crates/native_ros2_messages" }
 # The DDS-interop support lib (lib/cerulion_go2_dds) uses ros2-client
