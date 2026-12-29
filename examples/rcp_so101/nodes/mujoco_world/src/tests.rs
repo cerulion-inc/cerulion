@@ -585,7 +585,6 @@ fn stopping_reports_a_worker_that_exits_nonzero_or_by_a_signal() {
     worker::stop(shell_child("exit 0"), grace).unwrap();
     for script in ["exit 3", "kill -9 $$"] {
         let child = shell_child(script);
-        std::thread::sleep(Duration::from_millis(300));
         let err = worker::stop(child, grace).unwrap_err();
         assert!(err.to_string().contains("exited with"), "{script}: {err}");
     }
@@ -593,7 +592,7 @@ fn stopping_reports_a_worker_that_exits_nonzero_or_by_a_signal() {
 
 #[test]
 fn stopping_reports_a_worker_it_had_to_kill() {
-    let err = worker::stop(shell_child("sleep 30"), Duration::from_millis(100)).unwrap_err();
+    let err = worker::stop(shell_child("exec sleep 30"), Duration::from_millis(100)).unwrap_err();
     assert!(err.to_string().contains("was killed"), "{err}");
 }
 
