@@ -836,6 +836,9 @@ pub(crate) struct ResolverInputs {
 struct Request {
     until: Instant,
     id: u64,
+    /// The hash seen on the wire. An answer that does not match it does not
+    /// end the request.
+    wire_hash: Option<u64>,
 }
 
 /// The topics the resolver is asking about, shared with the recorder.
@@ -863,7 +866,7 @@ impl WantedTopics {
 
     /// Block until there is a topic to ask about. `None` once the recorder is
     /// gone.
-    fn next_round(&self) -> Option<Vec<(String, u64)>> {
+    fn next_round(&self) -> Option<Vec<(String, Request)>> {
         let mut state = self.lock();
         loop {
             if state.closed {
@@ -872,7 +875,7 @@ impl WantedTopics {
             let now = Instant::now();
             state.until.retain(|_, r| now < r.until);
             if !state.until.is_empty() {
-                return Some(state.until.iter().map(|(t, r)| (t.clone(), r.id)).collect());
+                return Some(state.until.iter().map(|(t, r)| (t.clone(), *r)).collect());
             }
             state = self
                 .changed
@@ -904,10 +907,10 @@ impl WantedTopics {
 
     /// Retire the requests a round processed. One made since then for the same
     /// topic has its own budget and stays.
-    fn stop_asking(&self, round: &[(String, u64)]) {
+    fn stop_asking(&self, round: &[(String, Request)]) {
         let mut state = self.lock();
-        for (topic, id) in round {
-            if state.until.get(topic).is_some_and(|r| r.id == *id) {
+        for (topic, asked) in round {
+            if state.until.get(topic).is_some_and(|r| r.id == asked.id) {
                 state.until.remove(topic);
             }
         }
@@ -970,6 +973,16 @@ impl SchemaResolver {
     /// that live discovery exists to record are found by the RESCAN, often after
     /// the arm-time topics' budget is spent. Asking again restarts the budget.
     pub(crate) fn note_topic(&self, topic: &str) {
+        self.ask(topic, None);
+    }
+
+    /// [`Self::note_topic`] once a frame showed the topic's wire hash. A stale
+    /// answer no longer ends the request, only a match or the budget does.
+    pub(crate) fn note_wire_hash(&self, topic: &str, wire_hash: u64) {
+        self.ask(topic, Some(wire_hash));
+    }
+
+    fn ask(&self, topic: &str, wire_hash: Option<u64>) {
         if self.budget.is_zero() {
             return;
         }
@@ -977,7 +990,14 @@ impl SchemaResolver {
         let mut state = self.wanted.lock();
         state.asked += 1;
         let id = state.asked;
-        state.until.insert(topic.to_string(), Request { until, id });
+        state.until.insert(
+            topic.to_string(),
+            Request {
+                until,
+                id,
+                wire_hash,
+            },
+        );
         drop(state);
         self.wanted.changed.notify_all();
     }
@@ -1002,6 +1022,21 @@ impl Drop for SchemaResolver {
         // nothing the process needs back.
         self.wanted.lock().closed = true;
         self.wanted.changed.notify_all();
+    }
+}
+
+impl ResolverAnswers {
+    /// Whether a peer's answer for `topic` describes the type on its wire.
+    pub(crate) fn names(&self, topic: &str, wire_hash: u64) -> bool {
+        self.candidates
+            .get(topic)
+            .is_some_and(|c| c.matches(&self.corpus, wire_hash))
+    }
+}
+
+impl DemandCandidate {
+    fn matches(&self, corpus: &ResolvedCorpus, wire_hash: u64) -> bool {
+        verify_served_schema(&self.schema_name, corpus, wire_hash, self.source.clone()).is_ok()
     }
 }
 
@@ -1054,6 +1089,7 @@ fn run_resolver(
     // budget is spent still gets its own. With nothing to ask, the thread waits.
     let mut connection: Option<Box<dyn SchemaOracle>> = None;
     let mut ever_connected = false;
+    let mut corpus = local_corpus.clone();
     let mut candidates: BTreeMap<String, DemandCandidate> = BTreeMap::new();
     let mut served_docs: BTreeMap<String, SchemaDoc> = BTreeMap::new();
     let mut rounds = 0usize;
@@ -1116,9 +1152,10 @@ fn run_resolver(
             }
         }
 
-        let mut answered: Vec<(String, u64)> = Vec::new();
+        let mut answered: Vec<(String, Request)> = Vec::new();
+        let mut news = false;
         let mut broken = false;
-        for (topic, id) in todo {
+        for (topic, asked) in todo {
             if !wanted.is_open(&topic) {
                 continue;
             }
@@ -1142,35 +1179,27 @@ fn run_resolver(
                 continue;
             }
             for doc in docs {
+                news |= served_docs.get(&doc.qualified) != Some(&doc);
                 served_docs.insert(doc.qualified.clone(), doc);
             }
-            candidates.insert(
-                topic.clone(),
-                DemandCandidate {
-                    schema_name: name.clone(),
-                    source: if robot == &inputs.local_identity {
-                        SchemaSource::LocalCatalog
-                    } else {
-                        SchemaSource::Demanded {
-                            robot: robot.clone(),
-                        }
-                    },
+            let candidate = DemandCandidate {
+                schema_name: name.clone(),
+                source: if robot == &inputs.local_identity {
+                    SchemaSource::LocalCatalog
+                } else {
+                    SchemaSource::Demanded {
+                        robot: robot.clone(),
+                    }
                 },
-            );
-            // Marked ANSWERED on receipt, not on acceptance — and that is a
-            // limit of this layer, not an oversight. Verification needs the WIRE
-            // hash, which only the recorder has, and only once a frame has
-            // arrived; the resolver never learns whether the doc it fetched was
-            // ultimately stamped or refused. Re-asking anyway would be inert on
-            // the shape that matters: `serves` is built first-wins over a sorted
-            // reply set, so a second round returns the SAME robot's SAME doc.
-            // RESIDUAL, disclosed rather than papered over: if the answer is
-            // refused at stamp time, this run will not go looking for a
-            // different robot's version of that type.
-            answered.push((topic, id));
+            };
+            news |= candidates.get(&topic) != Some(&candidate);
+            candidates.insert(topic.clone(), candidate);
+            // A request made before a frame arrived has no hash to check, so any
+            // answer ends it. One with a hash ends below, on a match.
+            answered.push((topic, asked));
         }
 
-        if !answered.is_empty() {
+        if news {
             // Rebuild ONCE per round, not per topic: `resolve_fixed_nested` must
             // see the whole set anyway, and re-parsing 250-odd built-ins per
             // topic would make a 71-topic robot pay ~18k parses for nothing.
@@ -1182,17 +1211,23 @@ fn run_resolver(
             merged.extend(schemas_from_docs(
                 &served_docs.values().cloned().collect::<Vec<_>>(),
             ));
+            corpus = ResolvedCorpus::build(merged);
             publish(
                 shared,
                 local_corpus.clone(),
-                ResolvedCorpus::build(merged),
+                corpus.clone(),
                 candidates.clone(),
                 served_docs.clone(),
             );
-            // After the publish: a recorder that sees a topic leave the wanted
-            // set must already be able to read its answer.
-            wanted.stop_asking(&answered);
         }
+        // After the publish: a recorder that sees a topic leave the wanted set
+        // must already be able to read its answer.
+        answered.retain(|(topic, asked)| {
+            asked
+                .wire_hash
+                .is_none_or(|hash| candidates[topic].matches(&corpus, hash))
+        });
+        wanted.stop_asking(&answered);
         if broken {
             connection = None;
         }

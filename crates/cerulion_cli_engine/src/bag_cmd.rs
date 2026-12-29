@@ -5846,7 +5846,7 @@ pub fn derive_record_topics(
     // L4: an auto-selection that silently skipped a topic the operator can SEE
     // in `topic list` is a surprise. Name them once, with their origin.
     if (opts.all || opts.regex.is_some()) && !streaming.is_empty() {
-        tracing::info!(
+        tracing::warn!(
             count = streaming.len(),
             topics = %streaming
                 .iter()
@@ -6394,7 +6394,20 @@ pub fn bag_record_with_manager(
         }
         None => {
             let (topics, selection) = derive_record_topics(&live, &mirrors, &opts)?;
-            (topics, selection, Vec::new())
+            // Under `--all` the recorder follows new topics, so it must know
+            // which ones this selection already excluded for good.
+            let untapped = mirrors
+                .iter()
+                .filter(|(t, _)| selection.follows_new_topics() && live.contains(t))
+                .map(|(t, robot)| {
+                    let robot = robot.clone();
+                    (
+                        t.clone(),
+                        cerulion_bagd::discovery::UntappedReason::RemoteMirror { robot },
+                    )
+                })
+                .collect();
+            (topics, selection, untapped)
         }
     };
 
@@ -6542,6 +6555,7 @@ pub fn bag_record_with_manager(
     // producer. Seeded whether or not discovery runs, because they are a fact
     // about the SELECTION rather than about any enumeration.
     config.declared_untapped = declared_untapped;
+    config.exclude_mirrored_taps = matches!(selection, TopicSelection::All | TopicSelection::Regex);
     // Discovery being OFF means the recorder never gathers, so WITHOUT
     // this the manifest would stamp `None` — no claim — over a topic selection
     // that was in fact made on mirror evidence, possibly timed out. This verb

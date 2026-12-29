@@ -6,11 +6,14 @@
 //!
 //! ```text
 //! Undecided -> Local       a local publisher is attached under our lease
-//!           -> RunIngress  every publisher is the run's own network ingress
+//!           -> RunIngress  the run's own network ingress is attached
 //!           -> End         a network mirror was seen, or no proof in time
-//! RunIngress -> End        another publisher that is not the run's ingress
+//! RunIngress -> End        any other publisher is attached
 //! Local                    final: the lease refuses mirrors
 //! ```
+//!
+//! An injector states its role in its publisher's own port name, so identity
+//! never rests on the markers of a topic, which several publishers can share.
 //!
 //! Publishers change between drive passes and a queue can hold frames of one
 //! that left, so a frame is recorded only if its own publisher was proven.
@@ -19,7 +22,7 @@ use std::time::{Duration, Instant};
 
 use cerulion_core::transport::mirror_origin::LocalObservationLease;
 use cerulion_core::transport::subscriber::OwnedInboundSample;
-use cerulion_core::transport::{TeardownWait, TransportManager};
+use cerulion_core::transport::{PublisherRole, TeardownWait, TransportManager};
 
 /// How often a tap whose source is not proven yet looks again.
 const RETRY_INTERVAL: Duration = Duration::from_millis(50);
@@ -28,8 +31,8 @@ const RETRY_INTERVAL: Duration = Duration::from_millis(50);
 /// ingress restart overlaps its predecessor for far less.
 const PROOF_LIMIT: Duration = Duration::from_secs(2);
 
-/// Visits the id of every publisher attached to the topic right now.
-pub(crate) type PublisherIds<'a> = dyn Fn(&mut dyn FnMut(u128)) + 'a;
+/// Visits every publisher attached to the topic right now, with its role.
+pub(crate) type Publishers<'a> = dyn Fn(&mut dyn FnMut(u128, PublisherRole)) + 'a;
 
 enum State {
     Undecided,
@@ -55,21 +58,20 @@ pub(crate) enum Verdict {
 }
 
 /// Why a tap ends for the rest of the recording.
-#[derive(Debug, PartialEq, Eq)]
-pub(crate) enum End {
-    /// A network mirror was seen before any publisher was proven. `only` is its
-    /// publisher when no other one was attached.
-    MirrorSeen { only: Option<u128> },
-    /// The run's ingress was replaced, or no proof arrived in time.
-    Unproven(String),
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub(crate) enum Why {
+    /// A network mirror was seen before the source was decided.
+    MirrorSeen,
+    /// The recording lost a source it had or could not prove one.
+    Gap(String),
 }
 
-/// The attached publishers of a topic, by what their markers prove.
-enum Attached {
-    Nobody,
-    Local(Box<LocalObservationLease>, Vec<u128>),
-    RunIngress(Vec<u128>),
-    Mirror(Vec<u128>),
+#[derive(Debug)]
+pub(crate) struct End {
+    pub(crate) why: Why,
+    /// The mirrors attached at the end. Their frames were never this
+    /// recording's to lose.
+    mirrors: Vec<u128>,
 }
 
 pub(crate) struct SourceGate {
@@ -81,21 +83,12 @@ pub(crate) struct SourceGate {
 }
 
 impl SourceGate {
-    /// Look at a topic once, with the tap's subscriber already open.
-    pub(crate) fn open(
-        mgr: &TransportManager,
-        topic: &str,
-        ids: &PublisherIds<'_>,
-    ) -> Result<Self, String> {
-        let mut gate = Self {
+    pub(crate) fn new() -> Self {
+        Self {
             state: State::Undecided,
             parked: None,
             unproven_since: None,
             retry_at: None,
-        };
-        match gate.step(mgr, topic, ids)? {
-            None => Ok(gate),
-            Some(end) => Err(end.to_string()),
         }
     }
 
@@ -108,20 +101,20 @@ impl SourceGate {
         &mut self,
         mgr: &TransportManager,
         topic: &str,
-        ids: &PublisherIds<'_>,
+        publishers: &Publishers<'_>,
         origin: u128,
     ) -> Verdict {
         if self.trusts(origin) {
             return Verdict::Record;
         }
-        if let Some(end) = self.look(mgr, topic, ids) {
+        if let Some(end) = self.look(mgr, topic, publishers) {
             return Verdict::End(end);
         }
         if self.trusts(origin) {
             return Verdict::Record;
         }
         let mut attached = false;
-        ids(&mut |id| attached |= id == origin);
+        publishers(&mut |id, _| attached |= id == origin);
         if attached {
             Verdict::Wait
         } else {
@@ -135,13 +128,13 @@ impl SourceGate {
         &mut self,
         mgr: &TransportManager,
         topic: &str,
-        ids: &PublisherIds<'_>,
+        publishers: &Publishers<'_>,
     ) -> Option<End> {
         if let State::Local { backlog, .. } = &mut self.state {
             *backlog = None;
             return None;
         }
-        self.look(mgr, topic, ids)
+        self.look(mgr, topic, publishers)
     }
 
     /// Whether publisher `origin` is proven. Looks at nothing new.
@@ -154,12 +147,17 @@ impl SourceGate {
     }
 
     /// [`Self::step`], paced and bounded while it cannot decide.
-    fn look(&mut self, mgr: &TransportManager, topic: &str, ids: &PublisherIds<'_>) -> Option<End> {
+    fn look(
+        &mut self,
+        mgr: &TransportManager,
+        topic: &str,
+        publishers: &Publishers<'_>,
+    ) -> Option<End> {
         let now = Instant::now();
         if self.retry_at.is_some_and(|t| now < t) {
             return None;
         }
-        match self.step(mgr, topic, ids) {
+        match self.step(mgr, topic, publishers) {
             Ok(end) => {
                 self.unproven_since = None;
                 self.retry_at = None;
@@ -168,78 +166,115 @@ impl SourceGate {
             Err(error) => {
                 let since = *self.unproven_since.get_or_insert(now);
                 self.retry_at = Some(now + RETRY_INTERVAL);
-                (now.duration_since(since) >= PROOF_LIMIT).then_some(End::Unproven(error))
+                (now.duration_since(since) >= PROOF_LIMIT).then(|| End::gap(error))
             }
         }
     }
 
-    fn step(
+    /// Look once at the attached publishers. `Err` if they cannot be told
+    /// apart yet.
+    pub(crate) fn step(
         &mut self,
         mgr: &TransportManager,
         topic: &str,
-        ids: &PublisherIds<'_>,
+        publishers: &Publishers<'_>,
     ) -> Result<Option<End>, String> {
-        let mut unproven = false;
-        ids(&mut |id| unproven |= !self.trusts(id));
-        if !unproven {
+        let mut all_proven = true;
+        publishers(&mut |id, _| all_proven &= self.trusts(id));
+        if all_proven {
             return Ok(None);
         }
         if let State::Local { backlog, .. } = &mut self.state {
             // Nothing but a local publisher can attach under the lease.
             if let Some(ours) = backlog {
-                ids(&mut |id| {
-                    if !ours.contains(&id) {
-                        ours.push(id);
-                    }
-                });
+                ours.extend(with_role(publishers, PublisherRole::Unmarked));
             }
             return Ok(None);
         }
-        let attached = attached(mgr, topic, ids)?;
-        Ok(match (&mut self.state, attached) {
-            (_, Attached::Nobody) => None,
-            (State::RunIngress(ours), Attached::RunIngress(now)) => {
-                for id in now {
-                    if !ours.contains(&id) {
-                        ours.push(id);
-                    }
-                }
-                None
-            }
-            (State::RunIngress(_), _) => Some(End::Unproven(
-                "the run's own network ingress was replaced by another publisher".into(),
-            )),
-            (_, Attached::RunIngress(ours)) => {
-                self.state = State::RunIngress(ours);
-                None
-            }
-            (_, Attached::Local(lease, ours)) => {
-                self.state = State::Local {
-                    _lease: lease,
-                    backlog: Some(ours),
-                };
-                None
-            }
-            (_, Attached::Mirror(seen)) => Some(End::MirrorSeen {
-                only: (seen.len() == 1).then(|| seen[0]),
-            }),
-        })
+        let mirrors = with_role(publishers, PublisherRole::NetworkMirror);
+        if !mirrors.is_empty() {
+            let had_ingress = matches!(self.state, State::RunIngress(_))
+                || !with_role(publishers, PublisherRole::RunIngress).is_empty();
+            let why = if had_ingress {
+                Why::Gap(
+                    "a network mirror was seen on the topic of the run's own network ingress"
+                        .into(),
+                )
+            } else {
+                Why::MirrorSeen
+            };
+            return Ok(Some(End { why, mirrors }));
+        }
+        let ingress = with_role(publishers, PublisherRole::RunIngress);
+        let others = with_role(publishers, PublisherRole::Unmarked);
+        match &mut self.state {
+            State::RunIngress(ours) => ours.extend(ingress),
+            _ if !ingress.is_empty() => self.state = State::RunIngress(ingress),
+            _ => {}
+        }
+        if others.is_empty() {
+            return Ok(None);
+        }
+        if matches!(self.state, State::RunIngress(_)) {
+            return Ok(Some(End::gap(
+                "another publisher took or shares the topic of the run's own network ingress",
+            )));
+        }
+        if mgr
+            .is_network_mirror(topic, TeardownWait::Never)
+            .map_err(|e| e.to_string())?
+        {
+            return Err("a network injector holds it and none of its publishers says so".into());
+        }
+        let lease = mgr
+            .acquire_local_topic_lease(topic)
+            .map_err(|e| e.to_string())?;
+        // Kept only for a publisher attached under it: a lease without one
+        // would refuse the ingress a subscriber waits for.
+        let under = with_role(publishers, PublisherRole::Unmarked);
+        if !under.is_empty() {
+            self.state = State::Local {
+                _lease: Box::new(lease),
+                backlog: Some(under),
+            };
+        }
+        Ok(None)
     }
+}
+
+fn with_role(publishers: &Publishers<'_>, role: PublisherRole) -> Vec<u128> {
+    let mut ids = Vec::new();
+    publishers(&mut |id, r| {
+        if r == role {
+            ids.push(id);
+        }
+    });
+    ids
 }
 
 impl End {
-    /// Whether an unproven frame of `origin` is a loss. A mirror's own frames
-    /// were never this recording's to lose.
+    fn gap(why: impl Into<String>) -> Self {
+        Self {
+            why: Why::Gap(why.into()),
+            mirrors: Vec::new(),
+        }
+    }
+
+    pub(crate) fn saw_mirror(&self) -> bool {
+        !self.mirrors.is_empty()
+    }
+
+    /// Whether an unproven frame of `origin` is a loss.
     pub(crate) fn loses(&self, origin: u128) -> bool {
-        !matches!(self, Self::MirrorSeen { only: Some(id) } if *id == origin)
+        !self.mirrors.contains(&origin)
     }
 }
 
-impl std::fmt::Display for End {
+impl std::fmt::Display for Why {
     fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
         match self {
-            Self::MirrorSeen { .. } => f.write_str("a network mirror was seen on this topic"),
-            Self::Unproven(why) => write!(
+            Self::MirrorSeen => f.write_str("a network mirror was seen on this topic"),
+            Self::Gap(why) => write!(
                 f,
                 "recording of this topic ended because its source could not be proven: {why}"
             ),
@@ -247,66 +282,13 @@ impl std::fmt::Display for End {
     }
 }
 
-/// An injector holds its markers from before its publisher attaches until after
-/// it detaches, so markers read between two equal publisher lists cover them.
-fn attached(
-    mgr: &TransportManager,
-    topic: &str,
-    ids: &PublisherIds<'_>,
-) -> Result<Attached, String> {
-    let list = || {
-        let mut all = Vec::new();
-        ids(&mut |id| all.push(id));
-        all
-    };
-    let before = list();
-    if before.is_empty() {
-        return Ok(Attached::Nobody);
-    }
-    let injectors = mgr
-        .network_injectors(topic, TeardownWait::Never)
-        .map_err(|e| e.to_string())?;
-    if injectors.total == 0 {
-        let lease = mgr
-            .acquire_local_topic_lease(topic)
-            .map_err(|e| e.to_string())?;
-        // Kept only for a publisher attached under it: a lease without one
-        // would refuse the ingress a subscriber waits for.
-        let under = list();
-        return Ok(if under.is_empty() {
-            Attached::Nobody
-        } else {
-            Attached::Local(Box::new(lease), under)
-        });
-    }
-    if list() != before {
-        return Err("its publishers are changing".into());
-    }
-    if injectors.run_owned == 0 {
-        return Ok(Attached::Mirror(before));
-    }
-    if injectors.run_owned == injectors.total && before.len() == injectors.total {
-        return Ok(Attached::RunIngress(before));
-    }
-    Err("the run's network ingress shares it with another publisher".into())
-}
-
-/// Whether a topic that is not tapped yet has a network mirror on it.
+/// Whether a topic that is not tapped yet has a network mirror on it, and
+/// nothing of the run's own to lose. The gate judges a topic that has both.
 pub(crate) fn mirror_seen(mgr: &TransportManager, topic: &str) -> Result<bool, String> {
-    let injectors = mgr
-        .network_injectors(topic, TeardownWait::Never)
-        .map_err(|e| e.to_string())?;
-    if injectors.total == injectors.run_owned {
-        return Ok(false);
-    }
-    // A marker with no publisher is an injector that starts or stops. The tap
-    // decides once a publisher is attached.
-    let publishers = mgr.topic_publisher_ids(topic).map_err(|e| e.to_string())?;
-    if publishers.is_empty() {
-        return Ok(false);
-    }
-    if injectors.run_owned == 0 {
-        return Ok(true);
-    }
-    Err("the run's network ingress shares it with another publisher".into())
+    mgr.topic_publisher_roles(topic)
+        .map(|roles| {
+            roles.contains(&PublisherRole::NetworkMirror)
+                && !roles.contains(&PublisherRole::RunIngress)
+        })
+        .map_err(|e| e.to_string())
 }

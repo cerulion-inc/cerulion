@@ -1439,6 +1439,39 @@ pub const MAX_REASONABLE_PORTS: usize = 4096;
 /// reads as one that retains nothing.
 pub const RETAINING_PUBLISHER_NAME: &str = "cerulion.retains";
 
+/// Who feeds a data publisher, stated in its iceoryx2 port name.
+///
+/// The name is set when the port is created and leaves the service with it, so
+/// it belongs to one publisher id. The mirror and run-ingress markers belong to
+/// a topic and cannot say which of its publishers they cover.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum PublisherRole {
+    /// A running graph's own declared network ingress.
+    RunIngress,
+    /// A mirror of another machine's topic.
+    NetworkMirror,
+    /// Any other publisher. An injector from a build without this mark reads
+    /// as one too, so check the markers before taking it for a local one.
+    Unmarked,
+}
+
+impl PublisherRole {
+    fn port_name(self) -> Option<&'static str> {
+        match self {
+            Self::RunIngress => Some("cerulion.run_ingress"),
+            Self::NetworkMirror => Some("cerulion.network_mirror"),
+            Self::Unmarked => None,
+        }
+    }
+
+    pub(crate) fn of_port_name(name: &str) -> Self {
+        [Self::RunIngress, Self::NetworkMirror]
+            .into_iter()
+            .find(|role| role.port_name() == Some(name))
+            .unwrap_or(Self::Unmarked)
+    }
+}
+
 /// Whether an iceoryx2 publisher port name is [`RETAINING_PUBLISHER_NAME`].
 pub(crate) fn publisher_name_retains(name: &str) -> bool {
     name == RETAINING_PUBLISHER_NAME
@@ -3491,6 +3524,7 @@ impl TransportManager {
             history_size,
             topic_config,
             full_queue,
+            PublisherRole::Unmarked,
             &map_err,
         )
     }
@@ -3525,6 +3559,7 @@ impl TransportManager {
         history_size: usize,
         topic_config: TopicServiceConfig,
         full_queue: FullQueueSend,
+        role: PublisherRole,
         map_err: &impl Fn(String) -> TransportError,
     ) -> TransportResult<CerulionPublisher> {
         // Cross-graph same-topic guard: iceoryx2's port cap
@@ -3604,9 +3639,15 @@ impl TransportManager {
         // name, which other processes read from the service's dynamic config
         // (`topic_publisher_retain_marks`). The service history alone cannot
         // say it: it is the most any publisher on the topic may retain.
-        if history_size > 0 {
-            let name = PortName::new(RETAINING_PUBLISHER_NAME)
-                .map_err(|e| map_err(format!("retaining publisher port name: {e:?}")))?;
+        // An injector asks for no history, so its role never competes for the name.
+        let port_name = if history_size > 0 {
+            Some(RETAINING_PUBLISHER_NAME)
+        } else {
+            role.port_name()
+        };
+        if let Some(port_name) = port_name {
+            let name = PortName::new(port_name)
+                .map_err(|e| map_err(format!("publisher port name: {e:?}")))?;
             publisher_builder = publisher_builder.name(&name);
         }
         // On a service whose history is a create-leg floor (the
@@ -3878,6 +3919,7 @@ impl TransportManager {
             history_size,
             topic_config,
             FullQueueSend::ConfigDefault,
+            PublisherRole::Unmarked,
             &map_err,
         )
     }
@@ -3931,8 +3973,13 @@ impl TransportManager {
         topic: &str,
         max_slice_len: MaxSliceLen,
     ) -> TransportResult<CerulionPublisher> {
-        self.ingress_publisher_and_service(topic, max_slice_len, FullQueueSend::ConfigDefault)
-            .map(|(publisher, _data_service)| publisher)
+        self.ingress_publisher_and_service(
+            topic,
+            max_slice_len,
+            FullQueueSend::ConfigDefault,
+            PublisherRole::Unmarked,
+        )
+        .map(|(publisher, _data_service)| publisher)
     }
 
     /// [`Self::create_ingress_publisher`] with the publisher port's
@@ -3950,7 +3997,24 @@ impl TransportManager {
         max_slice_len: MaxSliceLen,
         full_queue: FullQueueSend,
     ) -> TransportResult<CerulionPublisher> {
-        self.ingress_publisher_and_service(topic, max_slice_len, full_queue)
+        self.ingress_publisher_and_service(
+            topic,
+            max_slice_len,
+            full_queue,
+            PublisherRole::Unmarked,
+        )
+        .map(|(publisher, _data_service)| publisher)
+    }
+
+    /// [`Self::create_ingress_publisher`] for a network injector, which states
+    /// its `role` in the port name.
+    fn injector_publisher(
+        &self,
+        topic: &str,
+        max_slice_len: MaxSliceLen,
+        role: PublisherRole,
+    ) -> TransportResult<CerulionPublisher> {
+        self.ingress_publisher_and_service(topic, max_slice_len, FullQueueSend::ConfigDefault, role)
             .map(|(publisher, _data_service)| publisher)
     }
 
@@ -3961,6 +4025,7 @@ impl TransportManager {
         topic: &str,
         max_slice_len: MaxSliceLen,
         full_queue: FullQueueSend,
+        role: PublisherRole,
     ) -> TransportResult<(CerulionPublisher, DataServiceFactory)> {
         // Loop refusal: this gateway must not both ANNOUNCE (egress-tap) and
         // INGRESS the same topic (re-inject → tap → egress → a remote
@@ -4051,6 +4116,7 @@ impl TransportManager {
             0, // history_size — ingress retains no late-joiner history
             topic_config,
             full_queue,
+            role,
             &map_err,
         )?;
         // A raw-INGRESS publisher wakes its FOREIGN consumers from
@@ -4274,8 +4340,12 @@ impl TransportManager {
         max_slice_len: MaxSliceLen,
         full_queue: FullQueueSend,
     ) -> TransportResult<IngressInjector> {
-        let (publisher, data_service) =
-            self.ingress_publisher_and_service(topic, max_slice_len, full_queue)?;
+        let (publisher, data_service) = self.ingress_publisher_and_service(
+            topic,
+            max_slice_len,
+            full_queue,
+            PublisherRole::Unmarked,
+        )?;
         Ok(
             IngressInjector::new(topic.to_string(), expected_schema_hash, publisher)
                 .with_data_service(data_service),
@@ -4294,7 +4364,8 @@ impl TransportManager {
     ) -> TransportResult<IngressInjector> {
         let remote_lease = self.acquire_remote_topic_lease(topic)?;
         let marker = mirror_origin::MirrorOrigin::open(&self.node, topic)?;
-        let publisher = self.create_ingress_publisher(topic, max_slice_len)?;
+        let publisher =
+            self.injector_publisher(topic, max_slice_len, PublisherRole::NetworkMirror)?;
         Ok(IngressInjector::new_with_origin(
             topic.to_string(),
             expected_schema_hash,
@@ -4390,18 +4461,6 @@ impl TransportManager {
     /// granting a local-producer lease.
     pub fn is_run_ingress(&self, topic: &str, wait: TeardownWait) -> TransportResult<bool> {
         mirror_origin::is_run_ingress(&self.node, topic, wait)
-    }
-
-    /// How many network injectors are live on this topic, and how many of them
-    /// belong to a running graph's own ingress. The two checks above answer
-    /// separately, so they cannot tell a run's ingress from one that shares the
-    /// topic with a mirror.
-    pub fn network_injectors(
-        &self,
-        topic: &str,
-        wait: TeardownWait,
-    ) -> TransportResult<mirror_origin::NetworkInjectors> {
-        mirror_origin::network_injectors(&self.node, topic, wait)
     }
 
     /// Hold an explicitly local observer's source local until its subscriber drops.
@@ -4527,7 +4586,12 @@ impl TransportManager {
         } else {
             None
         };
-        let publisher = self.create_ingress_publisher(topic, max_slice_len)?;
+        let role = if run_owned {
+            PublisherRole::RunIngress
+        } else {
+            PublisherRole::NetworkMirror
+        };
+        let publisher = self.injector_publisher(topic, max_slice_len, role)?;
         let mut injector = network::IngressInjector::new_with_origin(
             canonical,
             expected_schema_hash,
@@ -6740,6 +6804,28 @@ impl TransportManager {
     /// is not a valid service name, the service cannot be opened for a reason
     /// other than not existing, or it states another wire header version.
     pub fn topic_publisher_ids(&self, topic: &str) -> TransportResult<Vec<u128>> {
+        self.map_topic_publishers(topic, |details| details.publisher_id.value())
+    }
+
+    /// The [`PublisherRole`] of every publisher [`Self::topic_publisher_ids`]
+    /// lists.
+    ///
+    /// # Errors
+    ///
+    /// As [`Self::topic_publisher_ids`].
+    pub fn topic_publisher_roles(&self, topic: &str) -> TransportResult<Vec<PublisherRole>> {
+        self.map_topic_publishers(topic, |details| {
+            PublisherRole::of_port_name(details.publisher_name.as_str())
+        })
+    }
+
+    fn map_topic_publishers<T>(
+        &self,
+        topic: &str,
+        mut map: impl FnMut(
+            &iceoryx2::service::dynamic_config::publish_subscribe::PublisherDetails,
+        ) -> T,
+    ) -> TransportResult<Vec<T>> {
         use iceoryx2::service::builder::publish_subscribe::PublishSubscribeOpenError;
         let map_err = |reason: String| TransportError::TopicPublishers {
             topic: topic.to_string(),
@@ -6758,12 +6844,12 @@ impl TransportManager {
             Ok(service) => {
                 wire_header_attribute::check_opened(topic, service.attributes())
                     .map_err(map_err)?;
-                let mut ids = Vec::new();
+                let mut out = Vec::new();
                 service.dynamic_config().list_publishers(|details| {
-                    ids.push(details.publisher_id.value());
+                    out.push(map(details));
                     CallbackProgression::Continue
                 });
-                Ok(ids)
+                Ok(out)
             }
             Err(PublishSubscribeOpenError::DoesNotExist) => Ok(Vec::new()),
             Err(e) => Err(map_err(format!("{e}"))),
@@ -6783,34 +6869,9 @@ impl TransportManager {
     /// is not a valid service name, the service cannot be opened for a reason
     /// other than not existing, or it states another wire header version.
     pub fn topic_publisher_retain_marks(&self, topic: &str) -> TransportResult<Vec<bool>> {
-        use iceoryx2::service::builder::publish_subscribe::PublishSubscribeOpenError;
-        let map_err = |reason: String| TransportError::TopicPublishers {
-            topic: topic.to_string(),
-            reason,
-        };
-        let name: ServiceName = format!("{}/data", topic)
-            .as_str()
-            .try_into()
-            .map_err(|e| map_err(format!("{e}")))?;
-        match self
-            .node
-            .service_builder(&name)
-            .publish_subscribe::<[u8]>()
-            .open()
-        {
-            Ok(service) => {
-                wire_header_attribute::check_opened(topic, service.attributes())
-                    .map_err(map_err)?;
-                let mut marks = Vec::new();
-                service.dynamic_config().list_publishers(|details| {
-                    marks.push(publisher_name_retains(details.publisher_name.as_str()));
-                    CallbackProgression::Continue
-                });
-                Ok(marks)
-            }
-            Err(PublishSubscribeOpenError::DoesNotExist) => Ok(Vec::new()),
-            Err(e) => Err(map_err(format!("{e}"))),
-        }
+        self.map_topic_publishers(topic, |details| {
+            publisher_name_retains(details.publisher_name.as_str())
+        })
     }
 
     /// One entry per publisher attached to `topic`'s data service right now,
@@ -8478,6 +8539,21 @@ mod tests {
             assert!(!publisher_name_retains(other), "{other:?}");
         }
         assert!(PortName::new(RETAINING_PUBLISHER_NAME).is_ok());
+    }
+
+    #[test]
+    fn a_publisher_role_is_read_back_from_its_own_port_name_only() {
+        for (role, name) in [
+            (PublisherRole::RunIngress, "cerulion.run_ingress"),
+            (PublisherRole::NetworkMirror, "cerulion.network_mirror"),
+        ] {
+            assert_eq!(role.port_name(), Some(name));
+            assert_eq!(PublisherRole::of_port_name(name), role);
+            assert!(PortName::new(name).is_ok());
+        }
+        for other in ["", RETAINING_PUBLISHER_NAME, "cerulion.run_ingress "] {
+            assert_eq!(PublisherRole::of_port_name(other), PublisherRole::Unmarked);
+        }
     }
 
     /// The startup sweep's FAILED-removal arm is the only surface of a fault

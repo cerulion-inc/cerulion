@@ -309,11 +309,16 @@ by definition and must stay so:
     kept only if a publisher is still attached under it. It then refuses every
     network mirror until the tap closes, and a local replacement still records.
   - The run's own network ingress is recorded without a lease. A restarted
-    ingress is proven by its markers before its first frame is recorded, so that
-    frame is kept. Any other publisher in its place ends the tap: its frames
-    count as lost and the topic is a coverage gap.
+    ingress is proven before its first frame is recorded, so that frame is kept.
+    The proof is the role each injector states in its own publisher's port name
+    (`PublisherRole`). The markers belong to the topic and prove no publisher.
+    Any other publisher beside it or in its place ends the tap: its frames count
+    as lost, unless it is a mirror, and the topic is a coverage gap.
   - A network mirror ends the tap before anything is recorded, even with a local
-    publisher beside it.
+    publisher beside it. One that attaches while the tap opens is just as final.
+- The topics `bag record --all` and `--regex` pick at the start follow the same
+  rule (`BagdConfig::exclude_mirrored_taps`). A topic given by name is recorded
+  from whoever publishes it.
 - **A mirror's frames are never recorded.** A queue can hold frames of a
   publisher that already left, so each frame is checked against the publishers
   proven so far. Under a lease the check stops once the queue was empty.
@@ -322,8 +327,11 @@ by definition and must stay so:
   two seconds, and those queued when a tap ends. A frame known to be a mirror's
   is not a loss. One pass discards at most one queue's worth per tap. An ending
   tap reads that much once and then closes, so with several full publisher
-  queues its count is a lower bound. A publisher that attaches, sends and leaves
-  between two drains never connects to the tap, so its frames are not counted.
+  queues its count is a lower bound. The end of the recording counts every
+  queue behind a waiting frame. Such a frame, and any discard, also keeps a
+  capture's pre-close drain and the shutdown drain from reading as finished
+  early. A publisher that attaches, sends and leaves between two drains never
+  connects to the tap, so its frames are not counted.
 - **An excluded mirror topic stays out for the rest of the recording**, even if a
   local producer takes the name later. `remote_mirror` says that a mirror was
   seen, not that the current producer is one. A warning names the topic, and the

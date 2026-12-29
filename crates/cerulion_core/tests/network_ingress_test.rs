@@ -723,31 +723,29 @@ fn run_gateway_ingress_carries_mirror_origin_and_refuses_local_source_lease() {
         .expect("releasing the run-gateway bridge clears the mirror marker");
 }
 
+/// The role belongs to one publisher, so publishers that share a topic and its
+/// markers still tell themselves apart.
 #[test]
-fn network_injectors_tells_a_runs_ingress_from_a_mirror_beside_it() {
-    use cerulion_core::transport::mirror_origin::NetworkInjectors;
-    let (transport, topic) = setup_with_network("injectors");
+fn every_publisher_of_a_shared_topic_states_its_own_role() {
+    use cerulion_core::transport::PublisherRole::{NetworkMirror, RunIngress, Unmarked};
+    let (transport, topic) = setup_with_network("roles");
     let slice = MaxSliceLen::const_new(256);
-    let injectors = || {
-        let counts = transport
-            .network_injectors(&topic, cerulion_core::transport::TeardownWait::Bounded)
-            .unwrap();
-        let NetworkInjectors { total, run_owned } = counts;
-        (total, run_owned)
-    };
-    assert_eq!(injectors(), (0, 0));
+    let roles = || transport.topic_publisher_roles(&topic).unwrap();
+    assert_eq!(roles(), []);
+    let local = transport.create_publisher(&topic, slice, 0).unwrap();
     transport
         .register_run_ingress_topic(&topic, 1, slice)
         .unwrap();
-    assert_eq!(injectors(), (1, 1));
+    assert_eq!(roles(), [Unmarked, RunIngress]);
+    transport.unregister_ingress_topic(&topic).unwrap();
     let mirror = transport
         .create_remote_ingress_injector(&topic, 1, slice)
         .unwrap();
-    assert_eq!(injectors(), (2, 1));
-    transport.unregister_ingress_topic(&topic).unwrap();
-    assert_eq!(injectors(), (1, 0));
+    assert_eq!(roles(), [Unmarked, NetworkMirror]);
     drop(mirror);
-    assert_eq!(injectors(), (0, 0));
+    transport.register_ingress_topic(&topic, 1, slice).unwrap();
+    assert_eq!(roles(), [Unmarked, NetworkMirror]);
+    drop(local);
 }
 
 /// Under the paired default (`LanAccess::Paired`), `register_run_ingress_topic`

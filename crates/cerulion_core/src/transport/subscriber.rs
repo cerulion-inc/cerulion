@@ -1075,15 +1075,18 @@ impl DataOnlySubscriber {
         self.data_service.dynamic_config().number_of_publishers() as u32
     }
 
-    /// Visit the id of every publisher attached right now, in every process: the
-    /// value [`OwnedInboundSample::origin`] reports for its frames. Reads the
-    /// port already open; opens nothing and allocates nothing.
-    pub fn visit_publisher_ids(&self, mut visit: impl FnMut(u128)) {
+    /// Visit every publisher attached right now, in every process: its id, which
+    /// [`OwnedInboundSample::origin`] reports for its frames, and its role. Reads
+    /// the port already open; opens nothing and allocates nothing.
+    pub fn visit_publishers(&self, mut visit: impl FnMut(u128, super::PublisherRole)) {
         use iceoryx2::prelude::PortFactory as _;
         self.data_service
             .dynamic_config()
             .list_publishers(|details| {
-                visit(details.publisher_id.value());
+                visit(
+                    details.publisher_id.value(),
+                    super::PublisherRole::of_port_name(details.publisher_name.as_str()),
+                );
                 iceoryx2::prelude::CallbackProgression::Continue
             });
     }

@@ -2963,6 +2963,10 @@ pub struct BagdConfig {
     /// failure here is an internal inconsistency — and continuing would record
     /// precisely what was excluded.
     pub discovery_excludes: Vec<String>,
+    /// The caller selected [`Self::taps`] automatically, so they must exclude
+    /// network mirrors like discovered topics do (`bag record --all` and
+    /// `--regex`). `false` when the topics were named: a named mirror records.
+    pub exclude_mirrored_taps: bool,
     /// TEST SEAM (`test-helpers` feature): after the tap at index `.0` has
     /// successfully drained `.1` samples, its NEXT receive attempt fails —
     /// pins the mid-drain-error salvage contract without real
@@ -3311,6 +3315,7 @@ impl BagdConfig {
             // `--exclude` belongs to the verb that owns
             // the SELECTION; `new` is handed the result of one.
             discovery_excludes: Vec::new(),
+            exclude_mirrored_taps: false,
             #[cfg(any(test, feature = "test-helpers"))]
             ingress_stall_window_override: None,
             #[cfg(any(test, feature = "test-helpers"))]
@@ -5648,8 +5653,8 @@ struct TapState {
     topic: String,
     /// `None` once the tap ended for the rest of the recording.
     sub: Option<DataOnlySubscriber>,
-    /// Whose frames a DISCOVERED tap may record. `None` for a declared topic,
-    /// which the caller chose. Declared after `sub`, which must drop first.
+    /// Whose frames a tap may record. `None` for a topic the caller named, whose
+    /// source is the caller's choice. Declared after `sub`, which must drop first.
     gate: Option<tap_source::SourceGate>,
     /// Frames counted as lost because their publisher was never proven.
     unproven_dropped: u64,
@@ -6196,6 +6201,17 @@ impl GapObserver {
 }
 
 impl TapState {
+    /// Look once at who publishes a gated topic.
+    fn look_at_source(
+        &mut self,
+        mgr: &TransportManager,
+    ) -> Result<Option<tap_source::End>, String> {
+        let (Some(gate), Some(sub)) = (&mut self.gate, &self.sub) else {
+            return Ok(None);
+        };
+        gate.step(mgr, &self.topic, &|visit| sub.visit_publishers(visit))
+    }
+
     /// Total frames lost on this tap: wire-sequence gaps plus any headerless
     /// frames dropped past the staging cap while scanning for a valid header.
     fn total_frames_lost(&self) -> u64 {
@@ -11395,18 +11411,20 @@ fn awaits_schema_answer(
         return false;
     };
     let hash = learned.schema_hash;
-    if budget.is_zero()
+    // No answer can be checked against a hash of 0.
+    if hash == 0
+        || budget.is_zero()
         || tap.held.staging_full()
         || learned.schema_name != ATTACH_MODE_SCHEMA_NAME
         || catalog.is_some_and(|c| c.name_for_hash(hash).is_some())
         || answers.local_corpus.name_for_wire_hash(hash).is_some()
-        || answers.candidates.contains_key(&tap.topic)
+        || answers.names(&tap.topic, hash)
     {
         return false;
     }
     match tap.schema_hold_until {
         None => {
-            resolver.note_topic(&tap.topic);
+            resolver.note_wire_hash(&tap.topic, hash);
             tap.schema_hold_until = Some(Instant::now() + budget);
             true
         }
@@ -11430,6 +11448,26 @@ fn should_settle_skipped(reason: &UntappedReason, attached_discovered_taps: usiz
     }
 }
 
+#[cfg(test)]
+thread_local! {
+    /// Runs once, between the check that planned a tap and its opening.
+    static BEFORE_TAP_OPENS: std::cell::Cell<Option<Box<dyn FnOnce()>>> =
+        const { std::cell::Cell::new(None) };
+}
+
+/// How the manifest names a topic whose tap ended or never opened for `why`.
+fn untapped_by(why: &tap_source::Why) -> UntappedReason {
+    match why {
+        tap_source::Why::MirrorSeen => UntappedReason::RemoteMirror {
+            robot: "origin unavailable".into(),
+        },
+        tap_source::Why::Gap(_) => UntappedReason::AttachFailed {
+            error: why.to_string(),
+        },
+    }
+}
+
+#[allow(clippy::too_many_arguments)]
 fn open_tap(
     mgr: &TransportManager,
     topic: &str,
@@ -11438,7 +11476,12 @@ fn open_tap(
     source: TapSource,
     attached_late: bool,
     depth_mode: TapDepthMode,
+    gated: bool,
 ) -> Result<TapState, BagdError> {
+    #[cfg(test)]
+    if let Some(hook) = BEFORE_TAP_OPENS.take() {
+        hook();
+    }
     // The tap is a DATA-ONLY subscriber — it opens only the
     // topic's data service, registers no data notification listener, and drains SHM via
     // `drain_owned` polling. With no listener, the graph publishers' notifier
@@ -11455,13 +11498,6 @@ fn open_tap(
         TapDepthMode::Budgeted { budget_bytes } => {
             mgr.create_data_only_subscriber_budgeted(topic, budget_bytes)?
         }
-    };
-    let gate = match source {
-        TapSource::Discovered => Some(
-            tap_source::SourceGate::open(mgr, topic, &|visit| sub.visit_publisher_ids(visit))
-                .map_err(|e| BagdError::Config(format!("tap '{topic}': {e}")))?,
-        ),
-        TapSource::Declared => None,
     };
     let max_borrowed = sub.max_borrowed_samples();
     // What this tap ACTUALLY got. Read once here rather than
@@ -11520,7 +11556,7 @@ fn open_tap(
     Ok(TapState {
         topic: topic.to_string(),
         sub: Some(sub),
-        gate,
+        gate: gated.then(tap_source::SourceGate::new),
         unproven_dropped: 0,
         held: StagedFrames::default(),
         window_harvested: 0,
@@ -11970,6 +12006,7 @@ impl Recorder {
                 // cannot make about a run that was already going.
                 cfg.attached_mid_run,
                 depth_mode,
+                cfg.exclude_mirrored_taps,
             )?;
             taps.push(tap);
         }
@@ -12431,6 +12468,25 @@ impl Recorder {
         // The declared set is already tapped — discovery must never
         // re-consider (and so never double-tap) it.
         rec.discovery_known = rec.taps.iter().map(|t| t.topic.clone()).collect();
+        // A mirror the caller's own selection saw is as final as one seen here.
+        rec.discovery_known.extend(
+            rec.discovery_ledger
+                .iter()
+                .filter(|(_, r)| matches!(r, UntappedReason::RemoteMirror { .. }))
+                .map(|(t, _)| t.clone()),
+        );
+        for tap in &mut rec.taps {
+            // An undecided source stays open: the drain asks again.
+            if let Ok(Some(end)) = tap.look_at_source(mgr) {
+                Self::end_tap(
+                    tap,
+                    end.why,
+                    0,
+                    &mut rec.discovery_known,
+                    &mut rec.discovery_ledger,
+                );
+            }
+        }
         rec.gather_mirrors_once(mgr, shutdown);
         // The ARM-TIME scan. On the `graph run --record` path this typically
         // finds nothing new — the recorder is armed BEFORE the graph is released
@@ -13506,10 +13562,11 @@ impl Recorder {
         );
 
         let first_new = self.taps.len();
+        let mut mirrored = Vec::new();
         for topic in decision.attach {
             // A late attachment cannot establish coverage before it opened.
             let attached_late = self.discovery_armed;
-            match open_tap(
+            let opened = open_tap(
                 mgr,
                 &topic,
                 None,
@@ -13523,8 +13580,19 @@ impl Recorder {
                 // four of the Go2's ~75), so leaving this arm ceiling-deep would
                 // bound almost nothing.
                 tap_depth_mode(self.flashback.as_ref().map(|p| p.settings())),
-            ) {
-                Ok(tap) => {
+                true,
+            )
+            .map_err(|e| e.to_string())
+            .and_then(|mut tap| Ok((tap.look_at_source(mgr)?, tap)));
+            match opened {
+                // It attached after the check that planned this topic.
+                Ok((Some(end), _)) if end.saw_mirror() => {
+                    self.discovery_known.insert(topic.clone());
+                    self.discovery_ledger
+                        .insert(topic.clone(), untapped_by(&end.why));
+                    mirrored.push(topic);
+                }
+                Ok((None, tap)) => {
                     tracing::info!(
                         topic = %topic,
                         attached_late,
@@ -13546,16 +13614,20 @@ impl Recorder {
                         self.unregistered_taps += 1;
                     }
                 }
-                Err(e) => {
+                refused => {
+                    let error = match refused {
+                        Ok((end, _)) => end.map(|e| e.why.to_string()).unwrap_or_default(),
+                        Err(error) => error,
+                    };
                     let reason = UntappedReason::AttachFailed {
-                        error: e.to_string(),
+                        error: error.clone(),
                     };
                     // Loud only on a CHANGED verdict: a slot-exhausted topic
                     // re-fails every 250 ms and must not flood.
                     if self.discovery_ledger.get(&topic) != Some(&reason) {
                         tracing::warn!(
                             topic = %topic,
-                            error = %e,
+                            error = %error,
                             "bagd discovered a live producer but could NOT tap it — it will be \
                              named in the recording's coverage manifest as untapped"
                         );
@@ -13566,7 +13638,6 @@ impl Recorder {
         }
 
         let attached_discovered_taps = discovered_taps + (self.taps.len() - first_new);
-        let mut mirrored = Vec::new();
         for (topic, reason) in decision.skipped {
             if should_settle_skipped(&reason, attached_discovered_taps) {
                 self.discovery_known.insert(topic.clone());
@@ -13891,7 +13962,7 @@ impl Recorder {
         self.taps
             .iter()
             .filter(|t| matches!(t.source, TapSource::Declared))
-            .all(|t| t.learned.is_some())
+            .all(|t| t.learned.is_some() || t.sub.is_none())
     }
 
     /// The continuous writer has started. Its initial channels are fixed,
@@ -13915,7 +13986,7 @@ impl Recorder {
     /// is how many of its queued frames were discarded.
     fn end_tap(
         tap: &mut TapState,
-        end: tap_source::End,
+        why: tap_source::Why,
         lost: u64,
         known: &mut BTreeSet<String>,
         ledger: &mut BTreeMap<String, UntappedReason>,
@@ -13926,20 +13997,12 @@ impl Recorder {
         tap.unproven_dropped += lost;
         tracing::warn!(
             topic = %tap.topic,
-            why = %end,
+            why = %why,
             frames_recorded = tap.drained_total,
             frames_lost = lost,
             "bagd stopped recording a topic for the rest of this recording"
         );
-        let reason = match end {
-            tap_source::End::MirrorSeen { .. } => UntappedReason::RemoteMirror {
-                robot: "origin unavailable".into(),
-            },
-            end @ tap_source::End::Unproven(_) => UntappedReason::AttachFailed {
-                error: end.to_string(),
-            },
-        };
-        ledger.insert(tap.topic.clone(), reason);
+        ledger.insert(tap.topic.clone(), untapped_by(&why));
         // The freed slot can take a topic the full budget refused.
         known.retain(|t| !matches!(ledger.get(t), Some(UntappedReason::BudgetExhausted { .. })));
     }
@@ -13972,7 +14035,9 @@ impl Recorder {
             if gate.parked.take().is_none() {
                 continue;
             }
-            let lost = 1 + Self::discard_queue(sub, tap.tap_buffer_depth, |_| true)?;
+            // Every publisher slot can have left a full queue behind.
+            let depth = tap.tap_buffer_depth * sub.max_publishers();
+            let lost = 1 + Self::discard_queue(sub, depth, |_| true)?;
             tap.unproven_dropped += lost;
             tracing::warn!(
                 topic = %tap.topic,
@@ -14256,7 +14321,7 @@ impl Recorder {
                 for sample in scratch.drain(..) {
                     if let (Some(gate), Some(mgr)) = (&mut tap.gate, self.mgr.as_deref()) {
                         let origin = sample.origin();
-                        let ids = |visit: &mut dyn FnMut(u128)| sub.visit_publisher_ids(visit);
+                        let ids = |visit: &mut dyn FnMut(u128, _)| sub.visit_publishers(visit);
                         if let Some(why) = &end {
                             // Frames proven before the end are still recorded.
                             left_after_end -= 1;
@@ -14282,6 +14347,8 @@ impl Recorder {
                                     );
                                 }
                                 tap.unproven_dropped += 1;
+                                // The queue moved: a shutdown must look again.
+                                any = true;
                                 unproven_this_pass += 1;
                                 // One queue's worth, so other taps get their turn.
                                 if unproven_this_pass >= tap.tap_buffer_depth {
@@ -14416,7 +14483,7 @@ impl Recorder {
                     obs_emptied = true;
                     tap.last_pass_exit = DrainExit::Emptied;
                     if let (Some(gate), Some(mgr)) = (&mut tap.gate, self.mgr.as_deref()) {
-                        let ids = |visit: &mut dyn FnMut(u128)| sub.visit_publisher_ids(visit);
+                        let ids = |visit: &mut dyn FnMut(u128, _)| sub.visit_publishers(visit);
                         end = end.or_else(|| gate.queue_empty(mgr, &tap.topic, &ids));
                     }
                     break;
@@ -14585,13 +14652,13 @@ impl Recorder {
                 };
                 v.note_drain(&tap.topic, obs);
             }
-            if let Some(why) = end {
+            if let Some(end) = end {
                 // Left behind only if the staging budget stopped the loop.
                 let lost = lost_at_end
-                    + Self::discard_queue(sub, left_after_end, |origin| why.loses(origin))?;
+                    + Self::discard_queue(sub, left_after_end, |origin| end.loses(origin))?;
                 Self::end_tap(
                     tap,
-                    why,
+                    end.why,
                     lost,
                     &mut self.discovery_known,
                     &mut self.discovery_ledger,
@@ -17143,7 +17210,12 @@ impl Recorder {
                 if t.last_pass_exit == DrainExit::Emptied {
                     return None;
                 }
-                let queued = t.sub.as_ref().and_then(|s| s.has_samples().ok());
+                // A frame that waits for proof has left the queue unrecorded.
+                let queued = if t.gate.as_ref().is_some_and(|g| g.parked.is_some()) {
+                    Some(true)
+                } else {
+                    t.sub.as_ref().and_then(|s| s.has_samples().ok())
+                };
                 classify_pre_close_exit(t.last_pass_exit, queued, &t.topic)
             })
             .collect()
@@ -19531,11 +19603,10 @@ impl Recorder {
         let late: Vec<&str> = self
             .schema_sources
             .iter()
-            .filter(|(topic, source)| {
-                matches!(source, schema_resolve::SchemaSource::Unresolved)
-                    && answers.candidates.contains_key(*topic)
-            })
-            .map(|(topic, _)| topic.as_str())
+            .filter(|(_, source)| matches!(source, schema_resolve::SchemaSource::Unresolved))
+            .filter_map(|(topic, _)| self.registered_topics.iter().find(|t| t.topic == *topic))
+            .filter(|t| answers.names(&t.topic, t.schema_hash))
+            .map(|t| t.topic.as_str())
             .collect();
         if late.is_empty() {
             return;
@@ -33222,7 +33293,7 @@ mod tap_source_tests {
     use cerulion_core::clock::VirtualClock;
     use cerulion_core::testing::iceoryx_test_config;
     use cerulion_core::transport::network::{NetworkConfig, ReinjectOutcome};
-    use cerulion_core::transport::TransportConfig;
+    use cerulion_core::transport::{PublisherRole, TransportConfig};
     use cerulion_core::wire::MaxSliceLen;
     use serial_test::serial;
 
@@ -33230,11 +33301,15 @@ mod tap_source_tests {
     const SLICE: MaxSliceLen = MaxSliceLen::const_new(64);
 
     fn manager(network: bool) -> Arc<TransportManager> {
+        manager_with_depth(network, 64)
+    }
+
+    fn manager_with_depth(network: bool, depth: usize) -> Arc<TransportManager> {
         let mgr = TransportManager::init_for_test(
             TransportConfig {
                 node_name: "bagd_source".into(),
                 clock: Arc::new(VirtualClock::new()),
-                subscriber_buffer_size: 64,
+                subscriber_buffer_size: depth,
                 network: network.then(NetworkConfig::default),
             },
             iceoryx_test_config(),
@@ -33360,7 +33435,7 @@ mod tap_source_tests {
             rec.discovery_ledger["/input"],
             UntappedReason::AttachFailed { .. }
         ));
-        assert!(lost(&rec, "/input") >= 1, "the discarded frame is counted");
+        assert_eq!(lost(&rec, "/input"), 0, "a mirror's frames are not a loss");
         // It recorded a frame, so it stays listed as recorded.
         let coverage = rec.finalize().unwrap().record_coverage;
         assert_eq!(coverage.tapped["/input"].frames_recorded, 1);
@@ -33516,8 +33591,8 @@ mod tap_source_tests {
         assert!(summary.record_coverage.untapped["/input"].is_coverage_gap());
     }
 
-    /// The run's ingress still publishes while an unproven frame waits. Its
-    /// frame behind the waiting one is recorded when the tap ends.
+    /// The run's ingress still publishes beside an intruder. Its queued frame is
+    /// recorded when the intruder ends the tap.
     #[test]
     #[serial]
     fn a_frame_of_the_runs_ingress_behind_an_unproven_one_is_recorded_at_the_end() {
@@ -33529,9 +33604,18 @@ mod tap_source_tests {
         let mut rec = recorder(&mgr, dir.path());
         let mut intruder = mgr.create_publisher("/input", SLICE, 0).unwrap();
         intruder.publish_raw(&frame(HASH, 0, 7)).unwrap();
-        pass(&mut rec);
-        let tap = rec.taps.iter().find(|t| t.topic == "/input").unwrap();
-        assert!(tap.gate.as_ref().unwrap().parked.is_some());
+        // Read past the intruder's frame, so only the ingress is waited for.
+        let tap = rec.taps.iter_mut().find(|t| t.topic == "/input").unwrap();
+        let mut first = Vec::new();
+        assert_eq!(
+            tap.sub
+                .as_mut()
+                .unwrap()
+                .drain_owned(1, &mut first)
+                .unwrap(),
+            1
+        );
+        tap.gate.as_mut().unwrap().parked = first.pop();
         mgr.network()
             .unwrap()
             .publish_to_network("/input", frame(HASH, 0, 1))
@@ -33644,16 +33728,17 @@ mod tap_source_tests {
     fn a_lease_no_publisher_was_verified_under_is_given_back() {
         let mgr = manager(false);
         let _input = mgr.create_subscriber("/input").unwrap();
-        // Attached for the first two looks, gone once the lease is taken.
+        // Attached for the first four looks, gone once the lease is taken.
         let looks = std::cell::Cell::new(0);
-        let ids = |visit: &mut dyn FnMut(u128)| {
+        let ids = |visit: &mut dyn FnMut(u128, PublisherRole)| {
             looks.set(looks.get() + 1);
-            if looks.get() <= 2 {
-                visit(7);
+            if looks.get() <= 4 {
+                visit(7, PublisherRole::Unmarked);
             }
         };
-        let gate = tap_source::SourceGate::open(&mgr, "/input", &ids).unwrap();
-        assert_eq!(looks.get(), 3);
+        let mut gate = tap_source::SourceGate::new();
+        assert!(gate.step(&mgr, "/input", &ids).unwrap().is_none());
+        assert_eq!(looks.get(), 5);
         assert!(!gate.is_decided());
         mgr.create_remote_ingress_injector("/input", HASH, SLICE)
             .expect("no lease may refuse the ingress the subscriber waits for");
@@ -33664,11 +33749,12 @@ mod tap_source_tests {
     fn a_proven_local_tap_stops_looking_at_publishers() {
         let mgr = manager(false);
         let looks = std::cell::Cell::new(0);
-        let ids = |visit: &mut dyn FnMut(u128)| {
+        let ids = |visit: &mut dyn FnMut(u128, PublisherRole)| {
             looks.set(looks.get() + 1);
-            visit(7);
+            visit(7, PublisherRole::Unmarked);
         };
-        let mut gate = tap_source::SourceGate::open(&mgr, "/local", &ids).unwrap();
+        let mut gate = tap_source::SourceGate::new();
+        assert!(gate.step(&mgr, "/local", &ids).unwrap().is_none());
         assert!(gate.is_decided());
         assert!(gate.queue_empty(&mgr, "/local", &ids).is_none());
         looks.set(0);
@@ -33800,24 +33886,30 @@ mod tap_source_tests {
         assert_eq!(lost(&rec, "/a"), 2);
     }
 
-    /// A mirror beside the run's ingress leaves no proof for either publisher.
-    /// The frame waits, but never for the whole recording.
+    /// Every local source lease a topic allows. A tap that needs one more cannot
+    /// prove a local publisher until they drop.
+    fn exhaust_leases(
+        mgr: &TransportManager,
+        topic: &str,
+    ) -> Vec<cerulion_core::transport::mirror_origin::LocalObservationLease> {
+        std::iter::from_fn(|| mgr.acquire_local_topic_lease(topic).ok()).collect()
+    }
+
+    /// The frame waits for its proof, but never for the whole recording.
     #[test]
     #[serial]
     fn a_frame_that_waits_for_proof_is_counted_when_the_wait_or_the_recording_ends() {
-        let mgr = manager(true);
+        let mgr = manager(false);
         let _initial = mgr.create_publisher("/initial", SLICE, 0).unwrap();
         let _a = mgr.create_subscriber("/a").unwrap();
-        let _b = mgr.create_subscriber("/b").unwrap();
+        let _leases = exhaust_leases(&mgr, "/a");
         for finish_early in [true, false] {
             let dir = tempfile::tempdir().unwrap();
             let mut rec = recorder(&mgr, dir.path());
-            let mirror = mgr
-                .create_remote_ingress_injector("/a", HASH, SLICE)
-                .unwrap();
-            mgr.register_run_ingress_topic("/a", HASH, SLICE).unwrap();
-            mirror.reinject_raw(&frame(HASH, 0, 1));
-            mirror.reinject_raw(&frame(HASH, 1, 1));
+            let mut local = mgr.create_publisher("/a", SLICE, 0).unwrap();
+            for seq in 0..2 {
+                local.publish_raw(&frame(HASH, seq, 1)).unwrap();
+            }
             pass(&mut rec);
             assert!(!ended(&rec, "/a"));
             assert!(held(&rec, "/a").is_empty());
@@ -33830,8 +33922,307 @@ mod tap_source_tests {
             let summary = rec.finalize().unwrap();
             assert_eq!(summary.record_health.topics["/a"].frames_lost, 2);
             assert_eq!(summary.record_health.topics["/a"].frames_recorded, 0);
-            mgr.unregister_ingress_topic("/a").unwrap();
         }
+    }
+
+    #[test]
+    #[serial]
+    fn a_frame_that_waits_for_proof_leaves_the_pre_close_drain_incomplete() {
+        let mgr = manager(false);
+        let _initial = mgr.create_publisher("/initial", SLICE, 0).unwrap();
+        let _a = mgr.create_subscriber("/a").unwrap();
+        let leases = exhaust_leases(&mgr, "/a");
+        let dir = tempfile::tempdir().unwrap();
+        let mut cfg = BagdConfig::new(
+            dir.path().join("bag.mcap"),
+            vec![TapSpec::attach("/initial")],
+        );
+        cfg.discover_live = true;
+        cfg.status_period = None;
+        cfg.flashback = Some(pre_close_drain_marker_tests::settings(dir.path(), true));
+        let mut rec = Recorder::setup(&mgr, cfg, &AtomicBool::new(false)).unwrap();
+        let mut local = mgr.create_publisher("/a", SLICE, 0).unwrap();
+        local.publish_raw(&frame(HASH, 0, 1)).unwrap();
+        pass(&mut rec);
+        let stops = rec.taps_left_undrained_after_pass();
+        assert_eq!(
+            stops.len(),
+            1,
+            "the waiting frame is not recorded: {stops:?}"
+        );
+        assert!(format!("{stops:?}").contains("/a"));
+
+        drop(leases);
+        let deadline = Instant::now() + Duration::from_secs(30);
+        while held(&rec, "/a").is_empty() {
+            assert!(Instant::now() < deadline, "the frame was never proven");
+            pass(&mut rec);
+            std::thread::yield_now();
+        }
+        assert!(rec.taps_left_undrained_after_pass().is_empty());
+    }
+
+    /// Two publishers that fill their queues on `/a`.
+    fn fill_two_queues(
+        mgr: &Arc<TransportManager>,
+        rec: &Recorder,
+    ) -> (
+        Vec<cerulion_core::transport::publisher::CerulionPublisher>,
+        u64,
+    ) {
+        let tap = rec.taps.iter().find(|t| t.topic == "/a").unwrap();
+        let depth = tap.tap_buffer_depth as u64;
+        let mut ports: Vec<_> = (0..2)
+            .map(|_| mgr.create_publisher("/a", SLICE, 0).unwrap())
+            .collect();
+        connect(rec, "/a");
+        for port in &mut ports {
+            for seq in 0..depth as u32 {
+                port.publish_raw(&frame(HASH, seq, 1)).unwrap();
+            }
+        }
+        (ports, depth)
+    }
+
+    /// A shutdown drains until a pass reports no progress. One frame is a whole
+    /// queue's worth here, so each pass only discards.
+    #[test]
+    #[serial]
+    fn a_shutdown_counts_every_queue_that_departed_publishers_left() {
+        let mgr = manager_with_depth(false, 1);
+        let _initial = mgr.create_publisher("/initial", SLICE, 0).unwrap();
+        let _input = mgr.create_subscriber("/a").unwrap();
+        let dir = tempfile::tempdir().unwrap();
+        let mut rec = recorder(&mgr, dir.path());
+        let (left, depth) = fill_two_queues(&mgr, &rec);
+        assert_eq!(depth, 1, "a pass stops at its first discarded frame");
+        drop(left);
+        while rec.drain_taps().unwrap() {}
+        assert_eq!(lost(&rec, "/a"), 2 * depth);
+    }
+
+    #[test]
+    #[serial]
+    fn the_last_count_reads_the_queue_of_every_publisher() {
+        let mgr = manager(false);
+        let _initial = mgr.create_publisher("/initial", SLICE, 0).unwrap();
+        let _input = mgr.create_subscriber("/a").unwrap();
+        let _leases = exhaust_leases(&mgr, "/a");
+        let dir = tempfile::tempdir().unwrap();
+        let mut rec = recorder(&mgr, dir.path());
+        let (_ports, depth) = fill_two_queues(&mgr, &rec);
+        while rec.drain_taps().unwrap() {}
+        let summary = rec.finalize().unwrap();
+        assert_eq!(summary.record_health.topics["/a"].frames_lost, 2 * depth);
+    }
+
+    #[test]
+    #[serial]
+    #[tracing_test::traced_test]
+    fn a_mirror_that_attaches_while_its_tap_opens_is_excluded_for_good() {
+        let mgr = manager(false);
+        let _initial = mgr.create_publisher("/initial", SLICE, 0).unwrap();
+        let dir = tempfile::tempdir().unwrap();
+        let mut rec = recorder(&mgr, dir.path());
+        let taps = rec.taps.len();
+        let _input = mgr.create_subscriber("/shared").unwrap();
+        let mirror = Arc::new(std::sync::Mutex::new(None));
+        let (hook_mgr, slot) = (Arc::clone(&mgr), Arc::clone(&mirror));
+        BEFORE_TAP_OPENS.set(Some(Box::new(move || {
+            let injector = hook_mgr.create_remote_ingress_injector("/shared", HASH, SLICE);
+            *slot.lock().unwrap() = Some(injector.unwrap());
+        })));
+        rec.rescan_discovery(&mgr);
+        assert!(mirror.lock().unwrap().take().is_some(), "the hook ran");
+        assert!(logs_contain(
+            "bagd excluded topics for the rest of this recording"
+        ));
+
+        let mut local = mgr.create_publisher("/shared", SLICE, 0).unwrap();
+        local.publish_raw(&frame(HASH, 0, 2)).unwrap();
+        assert_eq!(rec.retry_refused_attaches(&mgr), 0);
+        rec.rescan_discovery(&mgr);
+        assert_eq!(rec.taps.len(), taps, "an excluded mirror uses no tap slot");
+        assert!(matches!(
+            rec.discovery_ledger["/shared"],
+            UntappedReason::RemoteMirror { .. }
+        ));
+    }
+
+    /// The run loses an input here, so this is a gap and not a plain exclusion.
+    #[test]
+    #[serial]
+    fn a_mirror_beside_the_runs_ingress_is_a_gap_and_is_final() {
+        let mgr = manager(true);
+        let _initial = mgr.create_publisher("/initial", SLICE, 0).unwrap();
+        let mirror = mgr
+            .create_remote_ingress_injector("/input", HASH, SLICE)
+            .unwrap();
+        mgr.register_run_ingress_topic("/input", HASH, SLICE)
+            .unwrap();
+        let dir = tempfile::tempdir().unwrap();
+        let mut rec = recorder(&mgr, dir.path());
+        assert!(rec.discovery_ledger["/input"].is_coverage_gap());
+        drop(mirror);
+        assert_eq!(rec.retry_refused_attaches(&mgr), 0);
+        rec.rescan_discovery(&mgr);
+        assert!(!rec.taps.iter().any(|t| t.topic == "/input"));
+    }
+
+    /// The markers of a run's ingress exist before its publisher attaches.
+    #[test]
+    #[serial]
+    fn a_local_publisher_is_never_taken_for_the_runs_ingress() {
+        let mgr = manager(true);
+        mgr.register_run_ingress_topic("/input", HASH, SLICE)
+            .unwrap();
+        let ids = |visit: &mut dyn FnMut(u128, PublisherRole)| visit(7, PublisherRole::Unmarked);
+        let mut gate = tap_source::SourceGate::new();
+        assert!(gate.step(&mgr, "/input", &ids).is_err());
+        assert!(!gate.trusts(7));
+    }
+
+    /// `bag record --all` picks its first topics itself, so a mirror that shows
+    /// up after the pick is excluded like a discovered one.
+    #[test]
+    #[serial]
+    fn a_mirror_on_an_automatically_selected_topic_is_excluded_from_the_start() {
+        let mgr = manager(false);
+        let mut initial = mgr.create_publisher("/initial", SLICE, 0).unwrap();
+        for automatic in [true, false] {
+            let mirror = mgr
+                .create_remote_ingress_injector("/m", HASH, SLICE)
+                .unwrap();
+            let dir = tempfile::tempdir().unwrap();
+            let mut cfg = BagdConfig::new(
+                dir.path().join("bag.mcap"),
+                vec![TapSpec::attach("/initial"), TapSpec::attach("/m")],
+            );
+            cfg.discover_live = true;
+            cfg.status_period = None;
+            cfg.exclude_mirrored_taps = automatic;
+            let mut rec = Recorder::setup(&mgr, cfg, &AtomicBool::new(false)).unwrap();
+            assert_eq!(ended(&rec, "/m"), automatic);
+            initial.publish_raw(&frame(HASH, 0, 0)).unwrap();
+            mirror.reinject_raw(&frame(HASH, 0, 1));
+            drop(mirror);
+            pass(&mut rec);
+            rec.rescan_discovery(&mgr);
+            let coverage = rec.finalize().unwrap().record_coverage;
+            assert_eq!(coverage.tapped.contains_key("/m"), !automatic);
+            assert_eq!(coverage.untapped.contains_key("/m"), automatic);
+            assert_eq!(coverage.tapped["/initial"].frames_recorded, 1);
+        }
+    }
+
+    #[test]
+    #[serial]
+    fn a_mirror_the_callers_selection_saw_is_never_tapped_later() {
+        let mgr = manager(false);
+        let _initial = mgr.create_publisher("/initial", SLICE, 0).unwrap();
+        let _local = mgr.create_publisher("/was_mirror", SLICE, 0).unwrap();
+        let dir = tempfile::tempdir().unwrap();
+        let mut cfg = BagdConfig::new(
+            dir.path().join("bag.mcap"),
+            vec![TapSpec::attach("/initial")],
+        );
+        cfg.discover_live = true;
+        cfg.status_period = None;
+        let reason = UntappedReason::RemoteMirror {
+            robot: "go2".into(),
+        };
+        cfg.declared_untapped = vec![("/was_mirror".into(), reason.clone())];
+        let mut rec = Recorder::setup(&mgr, cfg, &AtomicBool::new(false)).unwrap();
+        rec.rescan_discovery(&mgr);
+        assert_eq!(rec.discovery_ledger["/was_mirror"], reason);
+        assert!(!rec.taps.iter().any(|t| t.topic == "/was_mirror"));
+    }
+
+    /// Serves an outdated `probe/Late` until the gate opens.
+    struct StaleOracle(Arc<AtomicBool>);
+
+    impl schema_resolve::SchemaOracle for StaleOracle {
+        fn catalog(&mut self) -> Result<Vec<cerulion_core::CatalogReply>, String> {
+            GatedOracle(Arc::new(AtomicBool::new(true))).catalog()
+        }
+
+        fn schema(
+            &mut self,
+            robot: &str,
+            requested: &str,
+        ) -> Result<Vec<cerulion_core::SchemaReply>, String> {
+            let text = if self.0.load(Ordering::Acquire) {
+                LATE_TEXT
+            } else {
+                "float64 outdated\n"
+            };
+            Ok(vec![cerulion_core::SchemaReply::found(
+                robot,
+                requested,
+                vec![cerulion_core::SchemaDoc {
+                    qualified: "probe/Late".into(),
+                    encoding: cerulion_core::SchemaEncoding::Msg,
+                    text: text.into(),
+                    deps: Vec::new(),
+                }],
+            )])
+        }
+    }
+
+    #[test]
+    #[serial]
+    fn an_answer_for_another_wire_hash_does_not_end_the_schema_wait() {
+        let hash = cerulion_core::codegen::parse_rosmsg(LATE_TEXT, "Late", Some("probe"))
+            .unwrap()
+            .schema_hash();
+        let mgr = manager(false);
+        let mut initial = mgr.create_publisher("/initial", SLICE, 0).unwrap();
+        let _input = mgr.create_subscriber("/late").unwrap();
+        let dir = tempfile::tempdir().unwrap();
+        let mut rec = recorder(&mgr, dir.path());
+        let gate = Arc::new(AtomicBool::new(false));
+        let oracle_gate = Arc::clone(&gate);
+        let budget = Duration::from_secs(600);
+        rec.cfg.schema_demand = budget;
+        rec.schema_resolver = Some(schema_resolve::SchemaResolver::start(
+            schema_resolve::ResolverInputs {
+                budget,
+                local_docs: Vec::new(),
+                local_identity: "desk".into(),
+                open_oracle: Box::new(move || Ok(Box::new(StaleOracle(oracle_gate.clone())))),
+            },
+            vec!["/late".into()],
+        ));
+        let deadline = Instant::now() + Duration::from_secs(30);
+        while rec.schema_resolver.as_ref().unwrap().is_asking("/late") {
+            assert!(Instant::now() < deadline, "the outdated answer never came");
+            std::thread::yield_now();
+        }
+        initial.publish_raw(&frame(HASH, 0, 0)).unwrap();
+        pass(&mut rec);
+        rec.ensure_writer(true).unwrap();
+        let mut late = mgr.create_publisher("/late", SLICE, 0).unwrap();
+        late.publish_raw(&frame(hash, 0, 1)).unwrap();
+        pass(&mut rec);
+        rec.flush_threaded(false).unwrap();
+        rec.flush_threaded(false).unwrap();
+        assert!(
+            !rec.schema_sources.contains_key("/late"),
+            "an answer for another type must not end the wait"
+        );
+        gate.store(true, Ordering::Release);
+        while !rec.schema_sources.contains_key("/late") {
+            assert!(Instant::now() < deadline, "the correct answer was not used");
+            rec.flush_threaded(false).unwrap();
+            std::thread::yield_now();
+        }
+        assert_eq!(
+            rec.schema_sources["/late"],
+            schema_resolve::SchemaSource::Demanded {
+                robot: "go2".into()
+            }
+        );
+        rec.finalize().unwrap();
     }
 
     #[test]
