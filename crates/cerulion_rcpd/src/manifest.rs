@@ -257,6 +257,27 @@ pub struct RobotIdentity {
     pub nodes: Vec<DeclaredNode>,
 }
 
+/// Accepts only manifest-relative paths across platforms, rejecting roots and
+/// Windows drive or UNC prefixes while keeping ordinary relative names
+/// (including Unix filenames that contain an internal backslash).
+fn is_relative_body_path(raw: &str) -> bool {
+    if raw.trim().is_empty() {
+        return false;
+    }
+    let bytes = raw.as_bytes();
+    if bytes.starts_with(b"\\")
+        || (bytes.len() >= 2 && bytes[0].is_ascii_alphabetic() && bytes[1] == b':')
+    {
+        return false;
+    }
+    !Path::new(raw).components().any(|c| {
+        matches!(
+            c,
+            std::path::Component::Prefix(_) | std::path::Component::RootDir
+        )
+    })
+}
+
 fn resolve_body(
     path: &Path,
     base: &Path,
@@ -273,10 +294,7 @@ fn resolve_body(
     if let Some(section) = section {
         let paths: BodyPaths = serde_yaml::from_value(section)
             .map_err(|e| body_error(path, format!("`body` requires card and urdf paths: {e}")))?;
-        if [&paths.card, &paths.urdf]
-            .iter()
-            .any(|s| s.trim().is_empty() || Path::new(s).is_absolute())
-        {
+        if !is_relative_body_path(&paths.card) || !is_relative_body_path(&paths.urdf) {
             return Err(body_error(
                 path,
                 "`body.card` and `body.urdf` must be relative file paths",

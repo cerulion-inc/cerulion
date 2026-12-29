@@ -450,6 +450,56 @@ fn invalid_body_refuses_on_one_stderr_line_before_starting() {
     );
 }
 
+#[test]
+fn body_path_validation_rejects_rooted_or_prefixed_windows_paths() {
+    let dir = tempfile::tempdir().unwrap();
+    let manifest = dir.path().join("rcp.yaml");
+    let body = dir.path().join("body");
+    std::fs::create_dir(&body).unwrap();
+    std::fs::write(body.join("robot-card.yaml"), BODY_CARD).unwrap();
+    std::fs::write(body.join("robot.urdf"), BODY_URDF).unwrap();
+
+    for bad in [
+        r"\outside\card.yaml",
+        r"\\server\share\card.yaml",
+        "C:relative.yaml",
+        r"C:\outside\card.yaml",
+        "c:/outside/card.yaml",
+        "/outside/card.yaml",
+    ] {
+        for yaml in [
+            format!("body: {{card: '{bad}', urdf: body/robot.urdf}}\n"),
+            format!("body: {{card: body/robot-card.yaml, urdf: '{bad}'}}\n"),
+        ] {
+            std::fs::write(&manifest, &yaml).unwrap();
+            let err = RcpManifest::load_full_for(&manifest, Rcp::V2)
+                .expect_err(&format!("should reject {bad:?}"))
+                .to_string();
+            assert!(
+                err.contains("must be relative file paths"),
+                "{bad:?}: {err}"
+            );
+        }
+    }
+
+    // An ordinary manifest-relative filename containing an internal backslash
+    // remains valid on Unix (and is a relative path on Windows).
+    #[cfg(unix)]
+    {
+        let card_rel = r"body/arm\v1-card.yaml";
+        let urdf_rel = r"body/arm\v1.urdf";
+        std::fs::write(dir.path().join(card_rel), BODY_CARD).unwrap();
+        std::fs::write(dir.path().join(urdf_rel), BODY_URDF).unwrap();
+        std::fs::write(
+            &manifest,
+            format!("body: {{card: '{card_rel}', urdf: '{urdf_rel}'}}\n"),
+        )
+        .unwrap();
+        let loaded = RcpManifest::load_full_for(&manifest, Rcp::V2).unwrap();
+        assert!(loaded.body.is_some());
+    }
+}
+
 fn assert_body_startup_refusal(
     manifest: &Path,
     receipts: &Path,
