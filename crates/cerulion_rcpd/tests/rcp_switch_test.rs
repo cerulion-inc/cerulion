@@ -873,3 +873,74 @@ fn a_mismatched_body_with_incomplete_limits_still_serves_reads_and_denies_custom
     assert!(!daemon.call("arm.peek", json!({})).0);
     assert_eq!(graph.tools(), ["arm.peek"]);
 }
+
+#[test]
+#[serial]
+fn explicit_non_default_body_paths_serve_the_configured_files_not_the_defaults() {
+    // docs/rcp.md: The Body (RCP 2, experimental); explicit body.card and
+    // body.urdf paths must be parsed instead of the implicit defaults.
+    let custom_stanza = "body: {card: custom/alt-card.yaml, urdf: custom/alt.urdf}\n";
+    let (dir, _, manifest, receipts, _) = env("custom_body", custom_stanza);
+
+    // Keep valid default files present so a loader that mistakenly parses the
+    // defaults would still start and serve the wrong Body.
+    let default_dir = dir.path().join("body");
+    std::fs::create_dir(&default_dir).unwrap();
+    std::fs::write(default_dir.join("robot-card.yaml"), BODY_CARD).unwrap();
+    std::fs::write(default_dir.join("robot.urdf"), BODY_URDF).unwrap();
+
+    let custom_dir = dir.path().join("custom");
+    std::fs::create_dir(&custom_dir).unwrap();
+    let alt_card = BODY_CARD
+        .replace("model: Arm", "model: CustomArm")
+        .replace("shoulder", "base_yaw");
+    let alt_urdf = BODY_URDF.replace("shoulder", "base_yaw");
+    std::fs::write(custom_dir.join("alt-card.yaml"), &alt_card).unwrap();
+    std::fs::write(custom_dir.join("alt.urdf"), &alt_urdf).unwrap();
+
+    let default_oracle: Value =
+        serde_json::from_str(include_str!("fixtures/body-arm-expected.json")).unwrap();
+
+    let mut daemon = Daemon::spawn(&manifest, &receipts, Some("2"));
+    let read = daemon.req("resources/read", json!({"uri": "robot://body"}));
+    let tool = daemon.req(
+        "tools/call",
+        json!({"name": "describe_robot", "arguments": {}}),
+    );
+    let resource_text = read["result"]["contents"][0]["text"].as_str().unwrap();
+    assert_eq!(
+        tool.pointer("/result/content/0/text")
+            .and_then(Value::as_str),
+        Some(resource_text)
+    );
+    let served: Value = serde_json::from_str(resource_text).unwrap();
+    assert_eq!(served["identity"]["model"], json!("CustomArm"));
+    assert_eq!(served["joints"][0]["name"], json!("base_yaw"));
+    assert_eq!(served["differences"], json!([]));
+    assert_eq!(served["limits"]["complete"], json!(true));
+    assert_eq!(
+        served["sources"],
+        json!([
+            {
+                "role": "robot_card",
+                "path": "custom/alt-card.yaml",
+                "sha256": cerud::hash::sha256_hex(alt_card.as_bytes()),
+            },
+            {
+                "role": "urdf",
+                "path": "custom/alt.urdf",
+                "sha256": cerud::hash::sha256_hex(alt_urdf.as_bytes()),
+            }
+        ])
+    );
+    assert_ne!(
+        served["confirmation"]["fingerprint"],
+        default_oracle["confirmation"]["fingerprint"]
+    );
+    let _ = daemon.stop();
+
+    // Removing the default directory must not affect loading explicit paths.
+    std::fs::remove_dir_all(&default_dir).unwrap();
+    let loaded = RcpManifest::load_full_for(&manifest, Rcp::V2).unwrap();
+    assert_eq!(loaded.body.expect("a Body").body_json(), served);
+}
