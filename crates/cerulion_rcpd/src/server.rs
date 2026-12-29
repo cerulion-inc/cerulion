@@ -386,13 +386,16 @@ impl ServerHandler for RcpServer {
             return Err(ErrorData::invalid_params("this server has no tools", None));
         };
         let is_estop = request.name == crate::tools::ESTOP_TOOL;
+        // Warnings about dropped headers wait until the call returns, so a
+        // blocked stderr cannot hold an `estop` before its latch closes.
+        let mut dropped: Vec<(&'static str, std::borrow::Cow<'static, str>)> = Vec::new();
         let caller = match remote_caller(&context) {
             Ok(caller) => caller,
             Err(error) if is_estop => {
-                tracing::warn!(
-                    error = %error.message,
-                    "ignoring malformed or repeated caller header on estop"
-                );
+                dropped.push((
+                    "ignoring malformed or repeated caller header on estop",
+                    error.message,
+                ));
                 context
                     .extensions
                     .get::<hyper::http::request::Parts>()
@@ -405,10 +408,10 @@ impl ServerHandler for RcpServer {
         let estop_gen = match remote_estop_gen(&context) {
             Ok(estop_gen) => estop_gen,
             Err(error) if is_estop => {
-                tracing::warn!(
-                    error = %error.message,
-                    "ignoring malformed or repeated e-stop generation header on estop"
-                );
+                dropped.push((
+                    "ignoring malformed or repeated e-stop generation header on estop",
+                    error.message,
+                ));
                 None
             }
             Err(error) => return Err(error),
@@ -416,10 +419,10 @@ impl ServerHandler for RcpServer {
         let lease = match remote_lease(&context, || host.stamp_arrival()) {
             Ok(lease) => lease,
             Err(error) if is_estop => {
-                tracing::warn!(
-                    error = %error.message,
-                    "ignoring malformed or repeated control-lease header on estop"
-                );
+                dropped.push((
+                    "ignoring malformed or repeated control-lease header on estop",
+                    error.message,
+                ));
                 None
             }
             Err(error) => return Err(error),
@@ -431,6 +434,9 @@ impl ServerHandler for RcpServer {
             host.call(&request.name, request.arguments),
         )
         .await;
+        for (message, error) in dropped {
+            tracing::warn!(error = %error, "{message}");
+        }
         Ok(result.into())
     }
 
