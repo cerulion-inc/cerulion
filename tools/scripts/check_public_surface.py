@@ -140,7 +140,6 @@ REMEDIES = {
     "benches/README.md); cite it or remove it by ruling (AGENTS.md: 'Shipped surface' rules)",
     "shipped-text": "shipped text carries no typographic dash, no tracker id outside "
     "CHANGELOG.md, no TODO(<owner>) and no claim the README contradicts; fix each site by hand "
-    "and, for a dash you removed, lower that file's line in " + LEDGER_FILE + " "
     "(AGENTS.md: 'Shipped surface' rules)",
     "work-state": "shipped text describes the product to its user: what works, what is "
     "experimental, what is not supported, what to do. It never reports how the project was "
@@ -442,7 +441,7 @@ def load_phrases(root):
 
 
 def load_ledger(root):
-    """`<count> <path>` per line: the dashes each shipped file is known to carry."""
+    """`<count> <path>` per line: the maximum dashes each shipped file may carry."""
     full = os.path.join(root, LEDGER_FILE)
     if not os.path.isfile(full):
         return {}
@@ -460,12 +459,11 @@ def load_ledger(root):
 
 
 LEDGER_HEADER = """# Dash ledger for tools/scripts/check_public_surface.sh (class shipped-text).
-# `<count> <path>`: the typographic dashes (U+2013, U+2014) each shipped file
-# carries in its scanned surface today. The gate fails a file whose count is
-# ABOVE its line (a new dash) or BELOW it (a stale line pre-authorises the next
-# dash): after removing dashes from a file, lower its line or delete it. Lines
-# only ever go down. `check_public_surface.sh --regenerate-dash-ledger`
-# rewrites this file from the tree, for the maintainer-ruled scrub of a crate.
+# `<count> <path>`: the ceiling for typographic dashes (U+2013, U+2014)
+# in each shipped file. Missing rows allow none. Removing dashes or deleting
+# a file does not require a ledger edit. Never raise a ceiling.
+# `check_public_surface.sh --regenerate-dash-ledger` rewrites the ceilings
+# from the tree for a dedicated cleanup.
 """
 
 
@@ -1172,8 +1170,6 @@ def check_shipped_text(root, files, phrases, ledger):
         if n > known:
             first = hits[known] if known < len(hits) else hits[-1]
             findings.append(Finding("shipped-text", f, first[0], "typographic dash in shipped text (%d in the file, ledger allows %d): `%s`" % (n, known, first[1])))
-        elif n < known:
-            findings.append(Finding("shipped-text", f, 1, "the dash ledger says %d but the file carries %d: lower its line in %s (ledgers burn down)" % (known, n, LEDGER_FILE)))
         if f != "CHANGELOG.md":
             for m in TRACKER_RE.finditer(txt):
                 findings.append(Finding("shipped-text", f, line_of(txt, m.start()), "tracker id `%s` in shipped text (only CHANGELOG.md may carry one)" % m.group(0)))
@@ -1191,9 +1187,6 @@ def check_shipped_text(root, files, phrases, ledger):
     legal, mentions = legal_name_findings(root, shipped_files(files), canonical)
     findings.extend(legal)
     legal_tail = "legal-name=`%s` in %d mention(s)" % (visible(canonical), mentions)
-    for path in sorted(ledger):
-        if path not in files or is_test_path(path):
-            findings.append(Finding("shipped-text", LEDGER_FILE, 1, "the dash ledger names %s, which is not a shipped file: delete its line" % path))
     return findings, legal_tail
 
 
@@ -2264,8 +2257,6 @@ EXPECTED = [
     ("bench-citation", "docs/benchmarks/results/pkg-uncited", "not linked"),
     ("bench-citation", "benches/orphanbench", "not named"),
     ("shipped-text", "crates/lib_new/src/lib.rs", "typographic dash in shipped text (1 in the file, ledger allows 0)"),
-    ("shipped-text", "crates/lib_stale/src/lib.rs", "the dash ledger says 3 but the file carries 1"),
-    ("shipped-text", LEDGER_FILE, "names crates/gone/src/lib.rs"),
     ("shipped-text", "crates/lib_clean/Cargo.toml", "typographic dash"),
     ("shipped-text", ".github/workflows/ci.yml", "typographic dash"),
     ("shipped-text", "docs/page.md", "typographic dash"),

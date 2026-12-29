@@ -23,11 +23,21 @@ pub fn id_32() -> Result<[u8; 32]> {
     fill::<32>()
 }
 
+/// Prefix carried by every minted service-account bearer token.
+pub const SERVICE_ACCOUNT_TOKEN_PREFIX: &str = "cer_sa_";
+
 /// An opaque high-entropy token (32 bytes → base64url, no padding). Used for
 /// session tokens, refresh tokens, device codes, and magic-link tokens. We store
 /// only the SHA-256 hash of the returned string — never the plaintext.
 pub fn opaque_token() -> Result<String> {
     Ok(URL_SAFE_NO_PAD.encode(fill::<32>()?))
+}
+
+/// A high-entropy service-account bearer token prefixed with
+/// [`SERVICE_ACCOUNT_TOKEN_PREFIX`] (`cer_sa_<base64url>`). Only its SHA-256
+/// digest is persisted.
+pub fn service_account_token() -> Result<String> {
+    Ok(format!("{SERVICE_ACCOUNT_TOKEN_PREFIX}{}", opaque_token()?))
 }
 
 /// The RFC 8628 human `user_code`: 8 characters from an unambiguous base-20

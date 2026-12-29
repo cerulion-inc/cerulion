@@ -72,7 +72,7 @@ now_ms() {
 # self_test: the clock checks, with no device, cargo or adb.
 self_test() {
   require_ms_clock
-  local got want input first second wall
+  local got want input first second before after
   while IFS='|' read -r input want; do
     got=$(ms_from_epochrealtime "$input")
     [[ "$got" == "$want" ]] ||
@@ -91,16 +91,19 @@ EOF
     fi
   done
   echo "PASS ms_from_epochrealtime: refuses a malformed value"
+  # now_ms is read between two reads of date +%s, so a stall only widens the
+  # bracket and cannot push the clocks apart.
+  before=$(date +%s)
   first=$(now_ms)
   second=$(now_ms)
-  wall=$(date +%s)
+  after=$(date +%s)
   [[ "$first" =~ ^[0-9]+$ && "$second" =~ ^[0-9]+$ ]] ||
     { echo "FAIL now_ms: not only digits: '$first' '$second'" >&2; exit 1; }
   (( second >= first )) ||
     { echo "FAIL now_ms: went back: $first then $second" >&2; exit 1; }
-  (( first / 1000 - wall <= 2 && wall - first / 1000 <= 2 )) ||
-    { echo "FAIL now_ms: $first ms is not within 2 s of date +%s ($wall s)" >&2; exit 1; }
-  echo "PASS now_ms: digits only, $first then $second, within 2 s of date +%s"
+  (( before <= first / 1000 && second / 1000 <= after )) ||
+    { echo "FAIL now_ms: $first then $second ms is outside date +%s $before to $after s" >&2; exit 1; }
+  echo "PASS now_ms: digits only, $first then $second, inside date +%s $before to $after"
 }
 
 if [[ "${1:-}" == build ]]; then

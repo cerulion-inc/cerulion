@@ -164,7 +164,10 @@ fn stale_stops_and_input_drop_preempt_and_freeze_every_setpoint() {
         let reply = out.outcomes.get(1).map(result);
         assert_eq!(reply, ack.map(|id| (id, Completed, None)));
         if !latched {
-            assert!(d.test_frame(movement(generation, PAN)).outcomes.is_empty());
+            let resumed = d.test_frame(movement(generation, PAN));
+            assert!(resumed.outcomes.is_empty());
+            assert_eq!(resumed.target_stamp, Some(250_000_000));
+            assert_eq!(d.operation(), Some(1));
         }
     }
 }
@@ -198,7 +201,10 @@ fn stops_without_feedback_have_no_targets_and_hold_keeps_the_latch() {
     assert!(!out.outcomes[0].stop.latched);
     assert_eq!(out.target_stamp, None);
     refusal(&mut d, move_pan(1), "stale_generation");
-    assert!(d.test_frame(move_pan(2)).outcomes.is_empty());
+    let resumed = d.test_frame(move_pan(2));
+    assert!(resumed.outcomes.is_empty());
+    assert_eq!(resumed.target_stamp, Some(0));
+    assert_eq!(d.operation(), Some(1));
 }
 
 #[test]
@@ -242,7 +248,7 @@ fn losing_a_commanded_joint_freezes_its_last_measured_pose() {
 
 #[test]
 fn typed_frames_are_deterministic_and_report_sim_time_and_effort() {
-    let run = || {
+    for _ in 0..2 {
         let mut d = Driver::default();
         let mut out: Vec<_> = (0..=10)
             .map(|i| d.test_frame(sample(i * 10, HOME, [0.0; 3])))
@@ -250,19 +256,66 @@ fn typed_frames_are_deterministic_and_report_sim_time_and_effort() {
         out.push(d.test_frame(movement(0, PAN)));
         out.push(d.test_frame(sample(250, [0.125, 1.0, 0.5], [0.25; 3])));
         out.push(d.test_frame(estop(Some(2))));
-        out
-    };
-    let out = run();
-    assert_eq!(out, run());
-    let first = out[0].observation.as_ref().unwrap().to_json().unwrap();
-    assert_eq!(
-        first,
-        r#"{"seq":1,"observed_at_ns":0,"joints":{"grip":{"position":0.5,"velocity":0.0,"effort":0.25},"pan":{"position":0.0,"velocity":0.0,"effort":0.0},"roll":{"position":1.0,"velocity":0.0,"effort":0.0}},"stop":{"latched":false,"generation":0},"motion":"idle","operation":null}"#
-    );
-    let observations = out[..11].iter().filter_map(|o| o.observation.as_ref());
-    let stamps: Vec<_> = observations.map(|o| (o.seq, o.observed_at_ns)).collect();
-    assert_eq!(stamps, [(1, 0), (2, 40_000_000), (3, 90_000_000)]);
-    assert_eq!(result(&out[13].outcomes[0]), (1, Preempted, Some("estop")));
+        let stamps: Vec<_> = out.iter().map(|o| o.target_stamp).collect();
+        assert_eq!(
+            stamps,
+            [
+                Some(0),
+                None,
+                None,
+                None,
+                None,
+                None,
+                None,
+                None,
+                None,
+                None,
+                None,
+                Some(100_000_000),
+                Some(250_000_000),
+                Some(250_000_000)
+            ]
+        );
+        assert!(out[..13].iter().all(|o| o.outcomes.is_empty()));
+        assert!(out[12].observation.is_none());
+        let first = out[0].observation.as_ref().unwrap().to_json().unwrap();
+        assert_eq!(
+            first,
+            r#"{"seq":1,"observed_at_ns":0,"joints":{"grip":{"position":0.5,"velocity":0.0,"effort":0.25},"pan":{"position":0.0,"velocity":0.0,"effort":0.0},"roll":{"position":1.0,"velocity":0.0,"effort":0.0}},"stop":{"latched":false,"generation":0},"motion":"idle","operation":null}"#
+        );
+        let observations = out[..11].iter().filter_map(|o| o.observation.as_ref());
+        let stamps: Vec<_> = observations.map(|o| (o.seq, o.observed_at_ns)).collect();
+        assert_eq!(stamps, [(1, 0), (2, 40_000_000), (3, 90_000_000)]);
+        let moving = out[11].observation.as_ref().unwrap();
+        assert_eq!(
+            (
+                moving.seq,
+                moving.observed_at_ns,
+                moving.operation,
+                moving.motion
+            ),
+            (4, 100_000_000, Some(1), MotionState::Moving)
+        );
+        let stopped = out[13].observation.as_ref().unwrap();
+        assert_eq!(
+            (
+                stopped.seq,
+                stopped.observed_at_ns,
+                stopped.operation,
+                stopped.motion
+            ),
+            (5, 250_000_000, None, MotionState::Stopped)
+        );
+        assert_eq!((stopped.stop.latched, stopped.stop.generation), (true, 2));
+        assert_eq!(
+            out[13].outcomes.iter().map(result).collect::<Vec<_>>(),
+            [(1, Preempted, Some("estop")), (3, Completed, None)]
+        );
+        for reply in &out[13].outcomes {
+            assert_eq!(reply.observation_seq, 5);
+            assert_eq!(stop_tuple(reply), (true, 2, StopMotion::Stopping));
+        }
+    }
 }
 
 #[test]
@@ -279,4 +332,14 @@ fn a_stop_freezes_a_joint_the_newest_sample_omits_at_its_last_measured_pose() {
             "roll and grip keep their last measured pose"
         );
     }
+}
+
+#[test]
+fn an_exhausted_generation_cannot_clear_a_later_fault() {
+    let mut d = moving(0);
+    d.test_frame(estop(Some(u64::MAX)));
+    d.test_frame(Input::FrameDropped);
+    let reply = refusal(&mut d, clear(u64::MAX), "estop_overtaken");
+    assert_eq!(stop_tuple(&reply), (true, u64::MAX, StopMotion::Stopping));
+    assert_eq!(pose(&d), [0.125, 0.75, 0.5]);
 }

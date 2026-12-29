@@ -20,7 +20,10 @@ User-facing recording docs live in `docs/bag.md`.
   metadata, and `node_inputs`, each native node's inputs with the
   backpressure and depth the run's topology reads them with
   (`replay_engine::node_input_queues`), and `env_names_left_out`, the count of names `env.json` left out
-  for not being valid UTF-8), `record_health.json` (per-topic drain health),
+  for not being valid UTF-8), `record_health.json` (per-topic drain health;
+  Flashback captures carry `capture_recorder_health.json` with cumulative
+  recorder-lifetime counts snapshotted at capture close, matching `--record`
+  accounting rather than only frames retained inside the rolling window),
   `record_coverage.json` (what was and was not recorded, and why), plus
   `graph.yaml` and `env.json` for replay.
 - The bag's `env.json` attachment and the run directory's `env.json` are
@@ -66,10 +69,31 @@ shared-memory slot and the recorder reads a tap. Chunk-scoped writing
 exists as a convenience (`write_chunk` / `ChunkScope`) with no lifetime
 contract; its drop guard is pure error containment.
 
-The channel set **freezes at bag creation**; there is no `add_channel`.
-Anything learned after creation (a late schema resolution, a late-discovered
-topic on an already-created bag) cannot extend the open bag; it can only be
-reported in the coverage attachment.
+Each registered channel is immutable. With discovery on, the recorder can
+add a channel to an open file. Its first batch carries the descriptor, so
+`BagWriter::register_topic` runs before the first message even after queue
+backpressure. A tap registers only after a frame with a valid header names its
+schema. A tap that never sees one receives a placeholder at finalization. Each
+file opens with its nonempty schema catalog, including on rotation. A late
+registration that changes the catalog appends a full copy before its first
+message, so a killed recorder still leaves the definition. The reader
+merges copies in file order, and a version 1 copy only ever adds. A binding the
+new catalog drops is taken back by a separate version 2 copy that holds nothing
+but its `withdrawn` list, so a reader that knows only version 1 skips that copy
+and keeps every definition. The withdrawal is written first, so a recorder
+killed between the two never leaves a stale binding. Earlier definitions take
+precedence. At registration, recheck every channel against the merged
+catalog without changing its wire identity, including channels queued for
+the writer. If a definition disagrees with a wire hash, omit the
+hash binding so readers cannot infer decodability from the name alone. Keep
+the channel descriptor. A workspace override supplies its own layout for
+catalog bindings. A native channel keeps verbatim workspace text only
+when its definition and reached dependencies reproduce the native hash.
+For ROS messages, replay also requires the viewer's schema set
+to reproduce the hash, including nested types. A package-less YAML name
+does not replace a packaged ROS dependency with the same spelling.
+Workspace YAML needs its original document and binding;
+opaque YAML can keep only an unambiguous original binding.
 
 Independent-oracle rule: round-trip and crash tests re-read every bag with the
 upstream `mcap` crate, never only our own reader; the format claim is
@@ -79,9 +103,10 @@ upstream `mcap` crate, never only our own reader; the format claim is
 
 - Taps are **listener-less `DataOnlySubscriber`s**; they add no event-service
   load to the producer and are structurally un-attachable to a wait set.
-  A data-only tap has **no back-fill**: frames published before the tap
-  attached are gone, which is why tests rendezvous on `topic_subscriber_count`
-  (a condition poll) rather than a sleep.
+  Continuous recording, including recording with Flashback, sets
+  `history_request(0)`. Window-only taps may receive retained frames when
+  the publisher updates connections. Neither mode guarantees earlier frames.
+  Tests rendezvous on `topic_subscriber_count` rather than a sleep.
 - **bagd never evicts.** Both `room == 0` arms of the tap drain WAIT. The
   recording loss boundary is the topic's own provisioned SHM queue depth; no
   recorder-side policy discards a frame it has seen.
@@ -113,7 +138,7 @@ upstream `mcap` crate, never only our own reader; the format claim is
   does not run at all. `discovery_scan::DiscoveryScanner` owns the walk on its
   own thread and publishes an immutable snapshot the drive loop takes in O(1)
   (`next_scan`). What the recorder DECIDES from that snapshot lives in
-  `apply_discovery` → `plan_discovery`; `next_scan` TAKES the snapshot, so one
+  `apply_discovery` → `plan_with_mirror_check`; `next_scan` TAKES the snapshot, so one
   enumeration yields exactly one applied scan. Never put a directory walk back
   on that loop.
 - **Enumeration is driven by EVENTS, not a cadence.** iceoryx2 0.10 exposes no
@@ -146,15 +171,18 @@ upstream `mcap` crate, never only our own reader; the format claim is
   worker is legitimately silent on a settled machine, so classifying that as a
   stall would warn on every healthy recording. The heartbeat verdict is
   classified by `classify_scanner_silence` and reported once per regime through
-  `ScanSilenceLatch`. Nothing here may be silent: a scanner that has stopped
+  `ScanSilenceLatch`. An exited worker is detected without waiting for the
+  heartbeat timeout. Each interruption increments `enumeration_failures` in
+  the saved coverage manifest. Nothing here may be silent: a scanner that has stopped
   working lets the recorder settle on a tap set that is already stale and report
   it as complete, which is the outcome the settle contract exists to prevent.
 - **Defaults.** Live topic discovery is ON for `--topics-json` (the argv shape
-  `graph run --record` generates) and for `--run`; OFF for `--topic`, `--all`,
-  `--regex`, and `BagdConfig::new`. Rationale: a derived tap set (inferred from
+  `graph run --record` generates) and for `bag record --run` and `--all`; OFF
+  for `--topic`, `--regex`, and `BagdConfig::new`. Rationale: a derived tap set (inferred from
   the graph, or declared by a run) admits topics it does not name, so live
-  discovery may add them; an explicitly enumerated set is fixed, and stays
-  exactly what the operator listed.
+  discovery may add them, and `--all` asks for them; an explicitly enumerated
+  set is fixed, and stays exactly what the operator listed. `--regex` stays
+  fixed because discovery takes exclusions but no inclusion pattern.
 - **Levers.** `graph run --record` builds bagd's argv itself, so the bagd
   flags (`--no-live-discovery`, `--discovery-settle-ms`) are unreachable from
   that path; the env switches `CERULION_RECORD_DISCOVERY=off` and
@@ -211,8 +239,15 @@ keyed by type NAME. So the recorder's resolver (`src/schema_resolve.rs`):
   and never a daemon spawn: a recorder must not inherit a desk-interactive
   wait, and a structural source-walk in `schema_resolve.rs` pins the verb
   choice;
-- can bound only how many channels get a NAME; channels freeze at creation
-  (section 2), so resolution never extends the bag.
+- gives each topic its own budget, counted from when the recorder asks about it.
+  A late channel whose hash this machine cannot name asks again and waits for
+  the answer with its frames staged, never blocking the drain. The wait ends
+  with an answer, the budget, an unreachable daemon or a full staging buffer;
+- drops its connection after a failed query and opens a new one to a running
+  daemon on the next paced round, so a daemon restart costs a round, not the
+  rest of the recording. A round retires only the requests it started with;
+- can name a channel only before registration. A later answer cannot
+  change that channel's descriptor (section 2).
 
 ## 6. Coverage and loss vocabulary
 
@@ -221,7 +256,7 @@ by definition and must stay so:
 
 | Counter | Meaning | Producer |
 |---|---|---|
-| `frames_lost` | Never reached the recorder: the topic's SHM queue overflowed before the drain got there | Wire sequence-gap accounting in the tap drain (`record_health.json`, `TopicHealth`) |
+| `frames_lost` | Missing wire sequences between observations on a tap. A gap alone does not establish the cause. | Count once at continuous flush commit or window-only harvest, before retention cuts (`TopicHealth`). |
 | `prefix_lost` | Committed on the wire before the tap's first recorded frame: head truncation, proven by sequence arithmetic | The pure `prove_prefix_loss` predicate (`TappedTopic::prefix_lost`) |
 | `dropped_unwritten` | Reached the recorder but never reached the bag: the writer thread died with frames handed off | The dead-writer hand-off, its ONLY producer |
 
@@ -251,7 +286,9 @@ by definition and must stay so:
 - `record_coverage.json` reporting rules: `enumerated` records the OUTCOME of
   scanning, never configured intent; `is_incomplete()`, not `gap_count()`,
   escalates bagd's terminal summary line; a live producer that is NOT recorded
-  is named with its reason.
+  is named with its reason when discovery saw it. The bag reports incomplete
+  coverage after a discovery worker interruption even if no missing producer
+  could be named.
 - `RecordCoverage::mirrors_established: Option<bool>`: `Some(false)`
   escalates `is_incomplete()` and prints an UNVERIFIED coverage line; `None`
   means NO CLAIM (unknown, not failure). Additive field, no
@@ -259,6 +296,64 @@ by definition and must stay so:
   (`gather_mirror_provenance_checked`; an empty windowed listen is not
   evidence of absence), retried at arm time up to `MIRROR_GATHER_ATTEMPTS` ×
   `MIRROR_GATHER_WINDOW`; the retry cost is paid only on an incomplete gather.
+  Discovery also checks the transport marker before admitting a new topic
+  (`tap_source::mirror_seen`).
+  A marker without attribution reports `remote_mirror` with origin unavailable.
+  A marker read error reports `attach_failed` and leaves the tap slot free.
+  A caller that chose the topics from its own incomplete gather keeps
+  `Some(false)`, whatever the recorder's gather settles.
+- **A discovered topic's source is decided once** (`tap_source::SourceGate`), and
+  a tap that ended is never reopened. A topic with subscribers only stays
+  undecided and holds no lease, which would refuse the ingress it waits for.
+  - A local publisher makes the tap take a local observation lease. The lease is
+    kept only if a publisher is still attached under it. It then refuses every
+    network mirror until the tap closes, and a local replacement still records.
+  - The run's own network ingress is recorded without a lease. A restarted
+    ingress is proven before its first frame is recorded, so that frame is kept.
+    The proof is the role each injector states in its own publisher's port name
+    (`PublisherRole`). The markers belong to the topic and prove no publisher.
+    Any other publisher beside it or in its place ends the tap: its frames count
+    as lost, unless it is a mirror, and the topic is a coverage gap.
+  - A network mirror ends the tap before anything is recorded, even with a local
+    publisher beside it.
+  - The first look, right after a tap opens, follows the same rules as the drain:
+    a verdict is final, and a source that cannot be proven yet keeps the tap for
+    the bounded wait. A tap that opened is never opened again.
+- The topics `bag record --all` and `--regex` pick at the start follow the same
+  rule (`BagdConfig::exclude_mirrored_taps`). A topic given by name is recorded
+  from whoever publishes it.
+- **Limitation: older injectors.** An injector from an older build states no role
+  in its publisher's port name. If the topic carries a network marker, no
+  publisher on it states a role and the mirror registry does not name it, a tap
+  under this rule ends as a coverage gap after two seconds. Upgrade and restart
+  gateways and network daemons together with the recorder. A topic given by name
+  still records.
+- **Limitation: lease quota.** A topic that `--all` or `--regex` picks at the
+  start takes a local observation lease when a local publisher feeds it, like a
+  discovered topic. If the topic already has as many local observers as its limit
+  allows (16 by default) and none leaves within two seconds, the tap ends as a
+  coverage gap. A topic given by name takes no lease.
+- **A mirror's frames are never recorded.** A queue can hold frames of a
+  publisher that already left, so each frame is checked against the publishers
+  proven so far. Under a lease the check stops once the queue was empty.
+- **Frames that are dropped are counted** in `frames_lost`: those of a publisher
+  that left before it was proven, those of a publisher that is not proven within
+  two seconds, and those queued when a tap ends. A frame known to be a mirror's
+  is not a loss. One pass discards at most one queue's worth per tap. An ending
+  tap reads that much once and then closes, so with several full publisher
+  queues its count is a lower bound. The end of the recording counts every
+  queue behind a waiting frame. A tap that lost frames and never had a proven
+  source is then a coverage gap; one that saw no frame is not. A capture that
+  shutdown closes counts them after its drain check and before its coverage and
+  health are written. One that closes earlier leaves them waiting. A capture whose
+  window holds a waiting frame or a counted drop reads `pre_close_drain_incomplete`.
+  A publisher that attaches, sends and leaves between two drains never connects
+  to the tap, so its frames are not counted.
+- **An excluded mirror topic stays out for the rest of the recording**, even if a
+  local producer takes the name later. `remote_mirror` says that a mirror was
+  seen, not that the current producer is one. A warning names the topic, and the
+  tap gives its slot back: topics the tap limit refused are considered again.
+- A tap that recorded or lost a frame stays listed as tapped after it ends.
 - `all_channels_exact` is deprecated in place; readers consult `replay_grade`.
 - Replay's side of the contract: a recorded topic outside the bag's embedded
   graph marked `source: discovered` lands in the unmodelled class and is

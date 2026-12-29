@@ -78,8 +78,11 @@ async fn look(core: &mut EyeCore, client: JevClient, id: u64) -> Answer {
         "numbers": { "case": 0 },
     })
     .to_string();
+    // Stamped a minute ahead, so the ask's 1.5 s deadline is far from a round
+    // trip that a paused machine delays: the outcome is the stub's reply.
     let now = Instant::now();
-    let Admit::Send(dispatch) = core.admit(&ask, now, now, now, &frames) else {
+    let sent = now + Duration::from_secs(60);
+    let Admit::Send(dispatch) = core.admit(&ask, sent, now, now, &frames) else {
         panic!("the ask must be sent");
     };
     let (tx, rx) = mpsc::channel();

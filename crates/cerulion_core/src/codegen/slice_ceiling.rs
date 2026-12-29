@@ -58,7 +58,7 @@
 
 use crate::wire::MaxSliceLen;
 
-use super::generator::{
+use cerulion_codegen::{
     in_repo_package, variable_schema_listed_tier, UNLISTED_SCHEMA_FALLBACK_BYTES,
 };
 

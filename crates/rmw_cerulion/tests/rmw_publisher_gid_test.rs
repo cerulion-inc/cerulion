@@ -299,7 +299,13 @@ fn every_take_path_reports_the_publishing_rmw_publishers_gid() {
         let pub_opts: ffi::rmw_publisher_options_t = std::mem::zeroed();
         let sub_opts: ffi::rmw_subscription_options_t = std::mem::zeroed();
 
+        let prev_loan_env = std::env::var_os("ROS_DISABLE_LOANED_MESSAGES");
+        std::env::set_var("ROS_DISABLE_LOANED_MESSAGES", "0");
         let subscription = rmw_create_subscription(node, ts, topic.as_ptr(), &qos, &sub_opts);
+        match prev_loan_env {
+            Some(v) => std::env::set_var("ROS_DISABLE_LOANED_MESSAGES", v),
+            None => std::env::remove_var("ROS_DISABLE_LOANED_MESSAGES"),
+        }
         assert!(!subscription.is_null());
         assert!(
             (*subscription).can_loan_messages,

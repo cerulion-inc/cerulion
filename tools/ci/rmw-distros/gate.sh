@@ -137,7 +137,7 @@ case "$expect" in
         nm -D --defined-only target/release/librmw_cerulion.so > "$nmlog" || { echo "GATE FAIL: nm could not read librmw_cerulion.so"; exit 1; }
         symbol_audit "$nmlog" "$absent_symbols" || { echo "GATE FAIL: $distro exports a symbol its headers do not declare"; exit 1; }
         absent_n=$(printf '%s\n' "$absent_symbols" | sed '/^$/d' | wc -l | tr -d ' ')
-        echo "SYMBOL AUDIT PASS: $NM_CONTROL_SYMBOL defined and $absent_n header-absent symbol(s) undefined"
+        echo "SYMBOL AUDIT PASS: $NM_CONTROL_SYMBOL and $NM_STATE_HOOKS defined and $absent_n header-absent symbol(s) undefined"
         # The in-process serial suite runs on every lane EXCEPT when a caller sets
         # RMW_GATE_SKIP_SERIAL_SUITE=1 AND the lane is not x86_64 (serial_suite_runs in harvest.sh,
         # self-tested in gate_selftest.sh). The emulated aarch64 leg sets it; the x86_64 lanes run the
@@ -403,12 +403,8 @@ case "$expect" in
         # both are installed here.
         # -------------------------------------------------------------------
         if rclcpp_pairs_run "$distro"; then
-            for pkg in demo-nodes-cpp demo-nodes-py; do
-                if [ ! -d "/opt/ros/$distro/lib/${pkg//-/_}" ]; then
-                    DEBIAN_FRONTEND=noninteractive apt-get install -y --no-install-recommends "ros-$distro-$pkg" >/dev/null 2>&1 \
-                        || { echo "GATE FAIL: $distro rclcpp pair - could not install ros-$distro-$pkg"; exit 1; }
-                fi
-            done
+            bash "$(dirname "$0")/apt_install.sh" demos \
+                || { echo "GATE FAIL: $distro rclcpp pairs require a fresh signed snapshot and both demo packages"; exit 1; }
             PAIR_SECS="${RCLCPP_PAIR_SECS:-15}"
             PAIR_MIN_HEARD="${RCLCPP_PAIR_MIN_HEARD:-3}"
             PAIRS_EXPECTED=3
@@ -498,7 +494,7 @@ case "$expect" in
                 rmw_replay_rclcpp_probe_test:the_rclcpp_wall_timer_talker_is_named \
                 rmw_replay_rclcpp_mixer_test:the_rclcpp_probe_replays_byte_identical_five_times \
                 rmw_replay_rclcpp_mixer_test:an_rclcpp_wall_clock_read_is_named_as_the_divergence \
-                rmw_replay_rclcpp_mixer_test:an_rclcpp_multithreaded_executor_is_refused_and_a_single_thread_is_not \
+                rmw_replay_rclcpp_mixer_test:an_rclcpp_multithreaded_executor_replays_identically \
                 rmw_replay_refusal_test:an_rclpy_multithreaded_executor_is_refused_and_a_single_thread_is_not \
                 rmw_replay_refusal_test:both_variables_set_is_refused_by_name \
                 rmw_replay_refusal_test:a_log_of_another_process_is_refused \

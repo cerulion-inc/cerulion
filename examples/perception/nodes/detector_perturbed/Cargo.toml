@@ -19,7 +19,7 @@ native_ros2_messages = { workspace = true }
 # libdetector.<dylib> and loaded by the perception_min graph unchanged. The ONLY
 # source difference is DETECTION_SHIFT (see src/lib.rs).
 [build-dependencies]
-cerulion_core = { workspace = true }
+cerulion_codegen = { workspace = true }
 serde_yaml = { workspace = true }
 
 [dev-dependencies]

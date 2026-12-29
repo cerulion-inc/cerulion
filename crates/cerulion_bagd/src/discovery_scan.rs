@@ -106,7 +106,8 @@
 //!   coverage, with one `warn!`.
 //! * The thread was spawned and stopped heart-beating - classified by the pure
 //!   [`classify_scanner_silence`] and reported once per regime by the pure
-//!   [`ScanSilenceLatch`], with a recovery line when it resumes.
+//!   [`ScanSilenceLatch`]. The recorder counts the interruption as an
+//!   enumeration failure in the bag, even if discovery later resumes.
 //!
 //! # Thread lifetime
 //!
@@ -114,11 +115,8 @@
 //! touches outlives it by construction. It is strictly a READER: `list_topics`
 //! walks the service directory and mutates nothing.
 //!
-//! Its `JoinHandle` is DROPPED (detached) and `Drop` only sets the stop flag - a
-//! recorder must never wait on a diagnostic thread at teardown (the
-//! `schema_resolve::SchemaResolver` precedent). The flag is checked between
-//! waits, so the worker exits within one [`SCANNER_STOP_SLICE`] plus at most one
-//! in-flight enumeration.
+//! The join handle detects a dead worker without waiting for the heartbeat
+//! timeout. Drop sets the stop flag and detaches the worker without joining it.
 
 use std::path::PathBuf;
 use std::sync::atomic::{AtomicBool, AtomicU64, AtomicU8, Ordering};
@@ -202,14 +200,9 @@ const _: () = assert!(EVENT_COALESCE_WINDOW.as_millis() < EVENT_CONFIRM_DELAY.as
 pub const SCANNER_SILENCE_INTERVALS: u32 = 8;
 
 /// One completed enumeration of the live topic set.
-///
-/// The `Err` arm is CARRIED rather than swallowed: the coverage manifest counts
-/// enumeration failures and refuses to claim `enumerated` on a run whose every
-/// scan failed, so a scanner that quietly dropped errors would restore the exact
-/// false claim that flag exists to prevent.
 #[derive(Debug)]
 pub struct TopicScan {
-    /// The live topic set, or the enumeration error rendered for the report.
+    /// The live topic set, or the enumeration error.
     pub result: Result<Vec<String>, String>,
 }
 
@@ -471,6 +464,7 @@ struct ThreadedScanner {
     /// [`DiscoveryScanner::wake_source`].
     source: Arc<AtomicU8>,
     stop: Arc<AtomicBool>,
+    worker: std::thread::JoinHandle<()>,
 }
 
 /// Everything the worker body needs, gathered so the spawn site stays readable.
@@ -512,8 +506,7 @@ impl ThreadedScanner {
             .name("bagd-discovery-scan".to_string())
             .spawn(move || scan_loop(mgr, interval, watch_root, channels))
         {
-            // The handle is DROPPED on purpose — see the module docs.
-            Ok(_handle) => Some(Self {
+            Ok(worker) => Some(Self {
                 latest,
                 scans_run,
                 wakes,
@@ -521,6 +514,7 @@ impl ThreadedScanner {
                 walk_pending,
                 source,
                 stop,
+                worker,
             }),
             Err(e) => {
                 tracing::warn!(
@@ -888,6 +882,19 @@ pub struct DiscoveryScanner {
 }
 
 impl DiscoveryScanner {
+    #[cfg(test)]
+    pub(crate) fn stop_worker_for_test(&self) {
+        let ScanEngine::Threaded(worker) = &self.engine else {
+            panic!("expected a threaded scanner");
+        };
+        worker.stop.store(true, Ordering::Relaxed);
+        let deadline = Instant::now() + Duration::from_secs(5);
+        while !worker.worker.is_finished() {
+            assert!(Instant::now() < deadline, "discovery worker did not stop");
+            std::thread::yield_now();
+        }
+    }
+
     /// Start watching `mgr`'s namespace, unless `discover_live` is off.
     pub fn start(mgr: &Arc<TransportManager>, discover_live: bool) -> Self {
         Self::start_with_interval(mgr, discover_live, DISCOVERY_RESCAN_INTERVAL)
@@ -940,7 +947,7 @@ impl DiscoveryScanner {
     /// O(1) on the threaded path (a mutex take). On the inline fallback it is
     /// the old cadence-gated `list_topics()` call, cost and all.
     pub fn next_scan(&mut self, mgr: &TransportManager) -> Option<TopicScan> {
-        let scan = match &mut self.engine {
+        match &mut self.engine {
             ScanEngine::Off => None,
             ScanEngine::Threaded(t) => t.take(),
             ScanEngine::Inline { last } => {
@@ -954,42 +961,40 @@ impl DiscoveryScanner {
                     None
                 }
             }
-        };
-        self.report_health();
-        scan
+        }
     }
 
-    /// Map this pass's liveness verdict onto a log line.
-    ///
-    /// Reads the HEARTBEAT, not the scan count. That distinction is the whole
-    /// difference an event-driven engine makes: a settled machine produces no
-    /// scans at all and is perfectly healthy, so classifying scan silence would
-    /// warn on every well-behaved recording. Only the THREADED engine can go
-    /// silent independently of the caller - the inline fallback runs on the
-    /// drive loop itself, so its silence would be the loop's own, and `Off` has
-    /// nothing to be silent about.
-    fn report_health(&mut self) {
+    /// Reports an interruption once, separately from any completed scan.
+    pub(crate) fn observe_worker_interruption(&mut self) -> bool {
         let ScanEngine::Threaded(t) = &self.engine else {
-            return;
+            return false;
         };
         let beat = t.heartbeat_ms.load(Ordering::Relaxed);
         if beat != self.last_heartbeat_ms {
             self.last_heartbeat_ms = beat;
             self.last_seen_alive = Instant::now();
         }
-        let health = classify_scanner_silence(self.last_seen_alive.elapsed(), self.interval);
+        let (health, reason) = if t.worker.is_finished() {
+            (ScannerHealth::Stalled, "the discovery worker exited")
+        } else {
+            (
+                classify_scanner_silence(self.last_seen_alive.elapsed(), self.interval),
+                "the discovery worker stopped reporting its heartbeat",
+            )
+        };
         match self.silence.observe(health) {
-            SilenceReport::Quiet => {}
-            SilenceReport::Loud => tracing::warn!(
-                silent_for_ms = self.last_seen_alive.elapsed().as_millis() as u64,
-                cadence_ms = self.interval.as_millis() as u64,
-                "bagd's discovery-scan thread has shown NO sign of life for many cadences - \
-                 live-topic discovery is not running, so a producer appearing from here on will \
-                 be neither recorded nor named in this bag's coverage manifest"
-            ),
-            SilenceReport::Recovered => tracing::info!(
-                "bagd's discovery-scan thread is alive again - live-topic discovery has resumed"
-            ),
+            SilenceReport::Quiet => false,
+            SilenceReport::Loud => {
+                tracing::warn!(
+                    reason,
+                    "bagd live-topic discovery was interrupted; coverage of new topics is unknown"
+                );
+                true
+            }
+            SilenceReport::Recovered => {
+                tracing::info!("bagd's discovery worker is responding again");
+                false
+            }
         }
     }
 

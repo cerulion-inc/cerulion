@@ -407,6 +407,182 @@ fn supervisor_delivery(expired_account: Option<bool>) {
     robot.kill();
 }
 
+/// One robot topic for a startup that must refuse: `hash` is what its producer
+/// publishes, or `None` for a live writer that never publishes a message.
+struct RefusedInput {
+    topic: &'static str,
+    hash: Option<u64>,
+    reliability: cerulion_core::EgressReliability,
+}
+
+/// Starts a real consuming graph against a paired robot and returns its log and
+/// how long it ran once startup has refused.
+fn refused_startup(inputs: &[RefusedInput]) -> (String, Duration) {
+    let source_manager = test_manager("refused_source");
+    let mut publishers: Vec<_> = inputs
+        .iter()
+        .map(|input| {
+            let publisher = source_manager
+                .create_publisher_simple(input.topic, MaxSliceLen::const_new(256))
+                .unwrap();
+            (publisher, input.hash)
+        })
+        .collect();
+    let desk_seed = unique_secret();
+    let robot = RobotFixture::start_graph(
+        "refused",
+        Arc::new(claimed_paired(public_of(&desk_seed))),
+        source_manager.clone(),
+        cerulion_core::SchemaServing {
+            served_topics: inputs.iter().map(|input| input.topic.into()).collect(),
+            egress_qos: inputs
+                .iter()
+                .map(|input| cerulion_core::EgressQos {
+                    topic: input.topic.into(),
+                    reliability: input.reliability,
+                    send_queue: None,
+                })
+                .collect(),
+            ..Default::default()
+        },
+        unique_secret(),
+    );
+    let home = tempfile::tempdir_in("/tmp").unwrap();
+    std::fs::write(home.path().join("desk.key"), desk_seed).unwrap();
+    std::fs::write(
+        home.path().join("robots.toml"),
+        format!("[robots]\npaired = \"{}\"\n", robot.eid),
+    )
+    .unwrap();
+    std::fs::write(home.path().join("auth.json"), br#"{"account_id":"offline","session_token":"","refresh_token":"","expires_at_ns":0,"logged_in_ever":true}"#).unwrap();
+    let manager = TransportManager::get_or_init().unwrap();
+    let controller = Arc::new(
+        AccountWanController::new(
+            manager.clone(),
+            one_robot_registry("paired", &robot, desk_seed),
+            Arc::new(AllowAllAuthorizer),
+            AccountControllerConfig {
+                config_home: Some(home.path().into()),
+                network_enabled: true,
+                serving_gateway: false,
+                epoch_dir: None,
+                trusted_direct: HashMap::new(),
+            },
+        )
+        .unwrap(),
+    );
+    let socket = home.path().join("netd.sock");
+    let mut daemon = cerulion_netd::start_with_egress(
+        socket.clone(),
+        controller,
+        Arc::new(ConsumerNamespace(manager)),
+        NetdConfig::default(),
+    )
+    .unwrap();
+    let workspace = tempfile::tempdir_in("/tmp").unwrap();
+    let prefix = format!("graph_refused_{}", unique_id());
+    stage_workspace(workspace.path(), &prefix, inputs[0].topic);
+    let mut graph = format!("name: ingress\nprefix: {prefix}\nnodes:\n");
+    for (index, input) in inputs.iter().enumerate() {
+        graph += &format!("  - id: consumer{index}\n    type: consumer\n    inputs:\n      - name: trigger_in\n        source: {}\n    outputs:\n      - name: cmd\n        schema: geometry_msgs/Vector3\n", input.topic);
+    }
+    let names: Vec<_> = (0..inputs.len()).map(|i| format!("consumer{i}")).collect();
+    let topics: Vec<_> = inputs.iter().map(|input| input.topic).collect();
+    graph += &format!(
+        "process_groups:\n  worker: [{}]\nnetwork:\n  mode: peer\n  ingress: [{}]\n",
+        names.join(", "),
+        topics.join(", ")
+    );
+    std::fs::write(workspace.path().join("graphs/ingress.yaml"), graph).unwrap();
+    let stdout = workspace.path().join("run.out");
+    let stderr = workspace.path().join("run.err");
+    let started = Instant::now();
+    let mut graph = GraphChild::spawn(
+        cli(workspace.path(), home.path(), &socket, &stdout, &stderr)
+            .env("RUST_LOG", "cerulion_cli_engine=debug"),
+    );
+    let mut sequence = 0;
+    let status = loop {
+        if let Some(status) = graph.poll() {
+            break status;
+        }
+        assert!(
+            started.elapsed() < Duration::from_secs(60),
+            "{}",
+            std::fs::read_to_string(&stderr).unwrap()
+        );
+        for (publisher, hash) in &mut publishers {
+            if let Some(hash) = hash {
+                publisher
+                    .publish_raw(&make_wire_frame(*hash, sequence, 1, &[0; 24]))
+                    .unwrap();
+            }
+        }
+        sequence += 1;
+        std::thread::sleep(Duration::from_millis(5));
+    };
+    let elapsed = started.elapsed();
+    let log = std::fs::read_to_string(&stderr).unwrap();
+    assert!(!status.success(), "{log}");
+    assert!(!log.contains("GO signaled"), "{log}");
+    assert_eq!(daemon.active_demand_count(), 0, "{log}");
+    daemon.shutdown();
+    robot.kill();
+    (log, elapsed)
+}
+
+const WAITS_FOR_SCHEMA: &str = "graph ingress discovery is waiting for a robot to answer";
+const VECTOR_HASH: u64 = native_ros2_messages::geometry_msgs::Vector3::SCHEMA_HASH;
+const QUATERNION_HASH: u64 = native_ros2_messages::geometry_msgs::Quaternion::SCHEMA_HASH;
+
+#[test]
+fn supervisor_refuses_a_producer_with_a_different_schema() {
+    let (log, _) = refused_startup(&[RefusedInput {
+        topic: "/robot/source/vector",
+        hash: Some(QUATERNION_HASH),
+        reliability: cerulion_core::EgressReliability::Reliable,
+    }]);
+    assert!(
+        log.contains(&format!("graph ingress '/robot/source/vector': producer schema 0x{QUATERNION_HASH:016x} does not match the consuming graph's 0x{VECTOR_HASH:016x}")),
+        "{log}"
+    );
+    assert!(!log.contains("producer schema is unknown"), "{log}");
+}
+
+#[test]
+fn supervisor_refuses_a_producer_that_never_reports_a_schema_at_the_discovery_limit() {
+    let (log, _) = refused_startup(&[RefusedInput {
+        topic: "/robot/source/vector",
+        hash: None,
+        reliability: cerulion_core::EgressReliability::Reliable,
+    }]);
+    assert!(
+        log.contains("graph ingress '/robot/source/vector': producer schema is unknown"),
+        "{log}"
+    );
+    assert_eq!(log.matches(WAITS_FOR_SCHEMA).count(), 1, "{log}");
+}
+
+#[test]
+fn supervisor_refuses_a_wrong_input_without_waiting_for_another_inputs_schema() {
+    let (log, _) = refused_startup(&[
+        RefusedInput {
+            topic: "/robot/source/vector",
+            hash: None,
+            reliability: cerulion_core::EgressReliability::Reliable,
+        },
+        RefusedInput {
+            topic: "/robot/source/other",
+            hash: None,
+            reliability: cerulion_core::EgressReliability::BestEffort,
+        },
+    ]);
+    assert!(
+        log.contains("graph ingress '/robot/source/other': authenticated wire ingress requires a declared reliable producer policy"),
+        "{log}"
+    );
+}
+
 #[test]
 fn pairing_only_ros2_attachment_passes_local_serving_authority() {
     let home = tempfile::tempdir_in("/tmp").unwrap();

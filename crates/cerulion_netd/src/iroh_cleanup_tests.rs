@@ -190,3 +190,127 @@ fn delayed_old_cleanup_cannot_remove_replacement_provenance() {
     let record = records.iter().find(|record| record.topic == topic).unwrap();
     assert_eq!(record.origin_robot, "replacement-owner");
 }
+
+/// A stop that lands while a demand retires a poisoned connection lets the
+/// retirement finish: the removed connection's reader provenance is gone once
+/// the demand returns. The retirement is held at its reader join by a reader
+/// task that blocks its thread, so an abort cannot end it until the test lets
+/// it go; the robot seeing the connection close says the retirement reached
+/// that join.
+#[test]
+fn a_stop_during_retirement_leaves_no_reader_provenance_behind() {
+    const STEP: Duration = Duration::from_secs(10);
+    let server_runtime = tokio::runtime::Runtime::new().unwrap();
+    let server_endpoint = server_runtime
+        .block_on(cerulion_link::build_endpoint(
+            cerulion_link::EndpointConfig::new([0x53; 32])
+                .with_relay(cerulion_link::RelayConfig::Disabled),
+        ))
+        .unwrap();
+    let addresses = server_endpoint
+        .bound_sockets()
+        .into_iter()
+        .map(|address| {
+            let ip = if address.is_ipv4() {
+                std::net::IpAddr::V4(std::net::Ipv4Addr::LOCALHOST)
+            } else {
+                std::net::IpAddr::V6(std::net::Ipv6Addr::LOCALHOST)
+            };
+            std::net::SocketAddr::new(ip, address.port())
+        })
+        .collect::<Vec<_>>();
+    let server = server_endpoint.clone();
+    let (closed_tx, closed_rx) = mpsc::sync_channel(1);
+    let serving = server_runtime.spawn(async move {
+        let accepted = cerulion_link::accept_one(&server).await.unwrap().unwrap();
+        let (_send, _recv) = cerulion_link::accept_frame_stream(&accepted.connection)
+            .await
+            .unwrap();
+        accepted.connection.closed().await;
+        closed_tx.send(()).unwrap();
+    });
+    let manager = TransportManager::init_for_test(
+        TransportConfig {
+            node_name: "netd_stop_mid_retire".into(),
+            ..Default::default()
+        },
+        cerulion_core::testing::iceoryx_test_config(),
+    )
+    .unwrap();
+    let registry = Arc::new(WanRegistry::new(
+        HashMap::new(),
+        [0x54; 32],
+        cerulion_link::RelayConfig::Disabled,
+    ));
+    let (stop, stopped) = tokio::sync::watch::channel(false);
+    let plane = IrohMirrorPlane::new(manager.clone(), registry)
+        .unwrap()
+        .with_owner_stop(stopped);
+    let endpoint = plane.rt.block_on(plane.build_desk_endpoint()).unwrap();
+    let connection = plane
+        .rt
+        .block_on(dial(
+            &endpoint,
+            direct_addr(server_endpoint.id(), addresses),
+            alpn::WIRE,
+        ))
+        .unwrap();
+    let (mut send, recv) = plane.rt.block_on(open_frame_stream(&connection)).unwrap();
+    // A first frame makes the robot accept the control stream.
+    plane.rt.block_on(write_frame(&mut send, b"{}")).unwrap();
+
+    // The mirrored topic: its provenance and a reader that blocks its thread.
+    let mirrored = TopicKey::new("robot", "/retire/held");
+    manager
+        .register_mirror_provenance(&mirrored.local_topic(), "robot")
+        .unwrap();
+    let (entered_tx, entered_rx) = mpsc::sync_channel(1);
+    let (release_tx, release_rx) = mpsc::sync_channel::<()>(1);
+    let reader = plane.rt.spawn(async move {
+        entered_tx.send(()).unwrap();
+        let _released = release_rx.recv_timeout(Duration::from_secs(30));
+    });
+    entered_rx.recv_timeout(STEP).unwrap();
+    plane.rt.block_on(async {
+        let mut state = plane.inner.lock().await;
+        state.endpoint = Some(endpoint);
+        state.robots.insert(
+            ("robot".into(), false),
+            RobotConn {
+                connection,
+                control_send: send,
+                control_recv: recv,
+                readers: HashMap::from([(mirrored.topic.clone(), reader)]),
+                control_poisoned: true,
+            },
+        );
+    });
+
+    // A demand on the poisoned connection retires it first.
+    let plane = Arc::new(plane);
+    let demanding = plane.clone();
+    let demand = std::thread::spawn(move || {
+        demanding.ensure_mirror(&TopicKey::new("robot", "/retire/next"), 11)
+    });
+    closed_rx
+        .recv_timeout(STEP)
+        .expect("the retirement closed the connection");
+    // The retirement now waits on the held reader; the owner stops.
+    stop.send_replace(true);
+    release_tx.send(()).unwrap();
+    let demanded = demand.join().unwrap();
+    assert!(demanded.is_err(), "the stopped demand reports no mirror");
+
+    let left_behind = manager
+        .unregister_mirror_provenance(&mirrored.local_topic())
+        .unwrap();
+    assert!(
+        !left_behind,
+        "the stop cut the retirement short and left the reader's provenance"
+    );
+    server_runtime.block_on(async {
+        tokio::time::timeout(STEP, serving).await.unwrap().unwrap();
+    });
+    plane.invalidate_account().unwrap();
+    server_runtime.block_on(server_endpoint.close());
+}

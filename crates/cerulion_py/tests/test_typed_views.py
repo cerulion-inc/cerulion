@@ -249,14 +249,42 @@ def test_string_dynamic_array_decodes_from_counted_framing(session):
     frame.release()
 
 
-def test_string_dynamic_array_rejects_element_wise_publish(session):
+def test_string_dynamic_array_accepts_elements_and_rejects_other_values(session):
     schemas = cerulion.SchemaSet()
     schemas.add_yaml("schemas:\n  Names2:\n    fields:\n      string[] names: {}\n")
-    pub = session.publisher(
-        unique_topic("typed-string-array-elements"), schema="Names2", schemas=schemas
+    topic = unique_topic("typed-string-array-elements")
+    pub = session.publisher(topic, schema="Names2", schemas=schemas)
+    sub = session.subscriber(topic, schema="Names2", schemas=schemas)
+
+    pub.publish({"names": ["é", b"x", ""]})
+    frame = sub.receive(1000)
+    assert frame.view().names == ["é", "x", ""]
+    assert bytes(frame.payload[8:]) == (
+        b"\x03\0\0\0\x02\0\0\0\xc3\xa9\x01\0\0\0x\0\0\0\0"
     )
-    with pytest.raises(cerulion.EncodeError, match="pre-framed bytes"):
-        pub.publish({"names": ["a", "b"]})
+    frame.release()
+
+    for value in (
+        3,
+        True,
+        np.int64(3),
+        np.bool_(True),
+        "abc",
+        ["ok", 3],
+        [b"\xff"],
+        ["\ud800"],
+        np.array(["a", "bb"]),
+        np.array([object()], dtype=object),
+    ):
+        with pytest.raises(cerulion.EncodeError):
+            pub.publish({"names": value})
+    assert pub.sequence == 1
+    with pub.loan(names=[]) as message:
+        assert bytes(message.names) == b"\0" * 4
+    frame = sub.receive(1000)
+    assert frame is not None
+    assert frame.view().names == []
+    frame.release()
 
 
 def test_fixed_string_invalid_utf8_is_decode_error(session):

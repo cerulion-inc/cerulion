@@ -81,7 +81,7 @@
 //!   emitted in table order with no gaps beyond that alignment padding.
 
 use super::layout::WireLayout;
-use super::schema::FieldType;
+use super::FieldType;
 use crate::shm_runtime::{read_offset_entry, write_offset_entry};
 
 /// Hard ceiling on one encoded body (1 GiB). A corrupt or hostile length must

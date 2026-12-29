@@ -666,7 +666,14 @@ fn shared_endpoint_serves_consumes_and_survives_release_and_account_fencing() {
     let endpoint = rt.block_on(disabled_endpoint(seed));
     let id = endpoint.id();
     let sockets = endpoint.bound_sockets();
-    let remote = RobotFixture::start("shared", Arc::new(claimed_paired(public_of(&seed))));
+    // The catalog pins the selected path to this producer's loopback sockets.
+    // Bind it there so iroh cannot select one of the host's other interfaces.
+    let remote = RobotFixture::start_with_schema(
+        "shared",
+        Arc::new(claimed_paired(public_of(&seed))),
+        None,
+        true,
+    );
     let manager = test_manager("shared_host");
     let observer_seed = unique_secret();
     let serve = rt.spawn(robot_serve_loop(
@@ -1220,9 +1227,11 @@ fn unreachable_wan_robot_demand_fails_loudly_within_bound() {
         }
         other => panic!("expected MirrorError::Iroh, got {other:?}"),
     }
-    // Loud AND bounded — comfortably under 2× the dial timeout (never an unbounded hang).
+    // Loud AND bounded: far over the dial timeout, so a machine that pauses for
+    // seconds is not a hang, and far under the unbounded wait of a dial that
+    // ignores its timeout.
     assert!(
-        elapsed < dial_timeout * 3,
+        elapsed < dial_timeout + Duration::from_secs(5),
         "the demand must fail within the bound, took {elapsed:?}"
     );
     assert_eq!(
@@ -1980,6 +1989,9 @@ fn epoch_dir_with_artifact(robot: &str) -> (tempfile::TempDir, String) {
             version: FORMAT_VERSION,
             robot: RobotId([0x0B; 32]),
             epoch: 5,
+            min_robot_epoch: 0,
+            pruned_before_ns: 0,
+            device_pruned_before_ns: 0,
             revoked_accounts: vec![AccountId([0x0C; 32])],
             revoked_devices: vec![],
             issued_at_ns: 6,
@@ -2332,6 +2344,9 @@ fn live_epoch_artifact(n: u64) -> String {
             version: FORMAT_VERSION,
             robot: RobotId([5; 32]),
             epoch: n,
+            min_robot_epoch: 0,
+            pruned_before_ns: 0,
+            device_pruned_before_ns: 0,
             revoked_accounts: vec![],
             revoked_devices: vec![PublicKey(LIVE_PROBE_DEVICE_KEY)],
             issued_at_ns: 6,

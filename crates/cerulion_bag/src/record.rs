@@ -43,10 +43,47 @@ pub mod op {
     pub const ATTACHMENT_INDEX: u8 = 0x0A;
     /// Statistics record.
     pub const STATISTICS: u8 = 0x0B;
+    /// Metadata record.
+    pub const METADATA: u8 = 0x0C;
+    /// Metadata Index record.
+    pub const METADATA_INDEX: u8 = 0x0D;
     /// Summary Offset record.
     pub const SUMMARY_OFFSET: u8 = 0x0E;
     /// Data End record.
     pub const DATA_END: u8 = 0x0F;
+}
+
+/// Default Zstd compression level for MCAP chunks.
+pub const DEFAULT_ZSTD_LEVEL: i32 = 3;
+
+/// MCAP chunk compression mode for [`crate::BagWriter`].
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
+pub enum ChunkCompression {
+    /// Uncompressed MCAP chunks (`compression = ""`).
+    #[default]
+    None,
+    /// Single-threaded deterministic Zstd compression (`compression = "zstd"`).
+    Zstd {
+        /// Zstd compression level (for example [`DEFAULT_ZSTD_LEVEL`]).
+        level: i32,
+    },
+}
+
+impl ChunkCompression {
+    /// Single-threaded deterministic Zstd compression at [`DEFAULT_ZSTD_LEVEL`].
+    pub const fn zstd_default() -> Self {
+        Self::Zstd {
+            level: DEFAULT_ZSTD_LEVEL,
+        }
+    }
+
+    /// The MCAP Chunk / ChunkIndex `compression` field name.
+    pub const fn mcap_name(&self) -> &'static str {
+        match self {
+            Self::None => "",
+            Self::Zstd { .. } => "zstd",
+        }
+    }
 }
 
 // ---------------------------------------------------------------------------
@@ -176,13 +213,14 @@ pub fn encode_chunk_index(
     chunk_length: u64,
     message_index_offsets: &[MessageIndexOffset],
     message_index_length: u64,
+    compression: &str,
     compressed_size: u64,
     uncompressed_size: u64,
 ) {
     // message_index_offsets map: u32 byte-length + (u16 + u64) per entry.
     let map_bytes = (message_index_offsets.len() * 10) as u32;
-    // compression string is empty ("") → 4 bytes.
-    let content_len = (8 + 8 + 8 + 8 + 4 + map_bytes as usize + 8 + 4 + 8 + 8) as u64;
+    let content_len =
+        (8 + 8 + 8 + 8 + 4 + map_bytes as usize + 8 + 4 + compression.len() + 8 + 8) as u64;
     put_frame(out, op::CHUNK_INDEX, content_len);
     put_u64(out, message_start_time);
     put_u64(out, message_end_time);
@@ -194,7 +232,7 @@ pub fn encode_chunk_index(
         put_u64(out, *offset);
     }
     put_u64(out, message_index_length);
-    put_str(out, ""); // compression = ""
+    put_str(out, compression);
     put_u64(out, compressed_size);
     put_u64(out, uncompressed_size);
 }
@@ -253,6 +291,34 @@ pub fn encode_attachment_index(
     put_u64(out, data_size);
     put_str(out, name);
     put_str(out, media_type);
+}
+
+/// Metadata record (data section): `name` and a sorted `Map<string, string>`.
+/// Returns the number of framed bytes appended.
+pub fn encode_metadata(out: &mut Vec<u8>, name: &str, metadata: &[(String, String)]) -> usize {
+    let map_bytes: usize = metadata
+        .iter()
+        .map(|(k, v)| 4 + k.len() + 4 + v.len())
+        .sum();
+    let content_len = (4 + name.len() + 4 + map_bytes) as u64;
+    let start = out.len();
+    put_frame(out, op::METADATA, content_len);
+    put_str(out, name);
+    put_u32(out, map_bytes as u32);
+    for (k, v) in metadata {
+        put_str(out, k);
+        put_str(out, v);
+    }
+    out.len() - start
+}
+
+/// Metadata Index record (summary section).
+pub fn encode_metadata_index(out: &mut Vec<u8>, offset: u64, length: u64, name: &str) {
+    let content_len = (8 + 8 + 4 + name.len()) as u64;
+    put_frame(out, op::METADATA_INDEX, content_len);
+    put_u64(out, offset);
+    put_u64(out, length);
+    put_str(out, name);
 }
 
 /// Summary Offset record (summary-offset section).
@@ -328,31 +394,40 @@ pub fn encode_message_frame(
     out.len() - start
 }
 
-/// The fixed serialized size of a Chunk record's header (message_start_time +
-/// message_end_time + uncompressed_size + uncompressed_crc + empty compression
-/// string + compressed_size), excluding the body.
+/// The fixed serialized size of an uncompressed Chunk record's header
+/// (`message_start_time` + `message_end_time` + `uncompressed_size` +
+/// `uncompressed_crc` + empty `compression` string + `compressed_size`),
+/// excluding the body.
 pub const CHUNK_HEADER_LEN: usize = 8 + 8 + 8 + 4 + 4 + 8;
 
+/// Serialized size of a Chunk record's header fields (excluding the 9-byte
+/// record frame and excluding the chunk body) for a given `compression` name.
+#[inline]
+pub const fn chunk_header_len(compression: &str) -> usize {
+    CHUNK_HEADER_LEN + compression.len()
+}
+
 /// Chunk record header FRAME only (opcode + content-length + chunk header
-/// fields). The chunk body (the framed message records + their payloads) is NOT
-/// appended — it rides to `writev` after this frame. `compression` is always
-/// the empty string and `compressed_size == uncompressed_size == body_len`
-/// (this crate never compresses). Returns the number of frame bytes appended.
+/// fields). The chunk body (uncompressed or compressed payload bytes) is NOT
+/// appended and rides to `writev` after this frame. `uncompressed_crc` is
+/// always the CRC-32/ISO-HDLC of the uncompressed body bytes per the MCAP spec.
 pub fn encode_chunk_header(
     out: &mut Vec<u8>,
     message_start_time: u64,
     message_end_time: u64,
+    uncompressed_size: u64,
     uncompressed_crc: u32,
-    body_len: u64,
+    compression: &str,
+    compressed_size: u64,
 ) {
-    let content_len = (CHUNK_HEADER_LEN as u64) + body_len;
+    let content_len = (chunk_header_len(compression) as u64) + compressed_size;
     put_frame(out, op::CHUNK, content_len);
     put_u64(out, message_start_time);
     put_u64(out, message_end_time);
-    put_u64(out, body_len); // uncompressed_size
+    put_u64(out, uncompressed_size);
     put_u32(out, uncompressed_crc);
-    put_str(out, ""); // compression = "" (uncompressed)
-    put_u64(out, body_len); // compressed_size == uncompressed_size
+    put_str(out, compression);
+    put_u64(out, compressed_size);
 }
 
 /// Footer PREFIX: opcode + content-length + `summary_start` +
@@ -407,11 +482,58 @@ mod tests {
     #[test]
     fn chunk_header_reclen_includes_body() {
         let mut out = Vec::new();
-        encode_chunk_header(&mut out, 10, 20, 0xABCD, 100);
+        encode_chunk_header(&mut out, 10, 20, 100, 0xABCD, "", 100);
         assert_eq!(out[0], op::CHUNK);
         // reclen = CHUNK_HEADER_LEN(40) + body(100) = 140
         assert_eq!(u64::from_le_bytes(out[1..9].try_into().unwrap()), 140);
         assert_eq!(out.len(), 9 + CHUNK_HEADER_LEN);
+    }
+
+    #[test]
+    fn chunk_header_zstd_includes_compression_name_and_sizes() {
+        let mut out = Vec::new();
+        encode_chunk_header(&mut out, 10, 20, 500, 0xABCD, "zstd", 80);
+        assert_eq!(out[0], op::CHUNK);
+        // reclen = CHUNK_HEADER_LEN(40) + len("zstd")(4) + compressed(80) = 124
+        assert_eq!(u64::from_le_bytes(out[1..9].try_into().unwrap()), 124);
+        assert_eq!(out.len(), 9 + chunk_header_len("zstd"));
+        assert_eq!(u64::from_le_bytes(out[25..33].try_into().unwrap()), 500);
+        assert_eq!(u32::from_le_bytes(out[33..37].try_into().unwrap()), 0xABCD);
+        assert_eq!(u32::from_le_bytes(out[37..41].try_into().unwrap()), 4);
+        assert_eq!(&out[41..45], b"zstd");
+        assert_eq!(u64::from_le_bytes(out[45..53].try_into().unwrap()), 80);
+    }
+
+    #[test]
+    fn chunk_index_zstd_carries_compression_and_both_sizes() {
+        let mut out = Vec::new();
+        encode_chunk_index(
+            &mut out,
+            10,
+            20,
+            1000,
+            133,
+            &[(0, 1133)],
+            22,
+            "zstd",
+            80,
+            500,
+        );
+        assert_eq!(out[0], op::CHUNK_INDEX);
+        let parsed =
+            mcap::parse_record(out[0], &out[9..]).expect("upstream mcap parses ChunkIndex");
+        match parsed {
+            mcap::records::Record::ChunkIndex(ci) => {
+                assert_eq!(ci.message_start_time, 10);
+                assert_eq!(ci.message_end_time, 20);
+                assert_eq!(ci.chunk_start_offset, 1000);
+                assert_eq!(ci.chunk_length, 133);
+                assert_eq!(ci.compression, "zstd");
+                assert_eq!(ci.compressed_size, 80);
+                assert_eq!(ci.uncompressed_size, 500);
+            }
+            other => panic!("expected ChunkIndex, got {other:?}"),
+        }
     }
 
     #[test]

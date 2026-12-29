@@ -47,10 +47,11 @@
 //! The gateway registers one network→local ingress bridge per declared ingress
 //! topic ([`super::TransportManager::register_run_ingress_topic`]): it validates
 //! every inbound frame against the topic's expected schema hash and re-injects
-//! it into local SHM for the graph process to read. The bridge carries NO
-//! network mirror identity marker: a declared ingress topic belongs to this
-//! run's topic set, so a topic observer on the machine reads it from shared
-//! memory directly, in automatic and local scope alike.
+//! it into local SHM for the graph process to read. The bridge carries the same
+//! required native mirror-origin identity marker as shared remote mirrors before
+//! its re-injection publisher becomes visible, retained until after publisher
+//! teardown, so another serving plane on the machine cannot treat the imported
+//! topic as a local producer and re-export it.
 //!
 //! # Loop safety
 //!
@@ -63,6 +64,8 @@
 use std::collections::{HashMap, HashSet};
 use std::fmt;
 use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
+#[cfg(any(test, feature = "test-helpers"))]
+use std::sync::{mpsc, OnceLock};
 use std::sync::{Arc, Mutex};
 use std::time::Duration;
 
@@ -173,6 +176,8 @@ pub struct GatewayDriveStats {
     passes: AtomicU64,
     zero_demand_waits: AtomicU64,
     demand_wakes: AtomicU64,
+    #[cfg(any(test, feature = "test-helpers"))]
+    demanded_wait_samples: OnceLock<mpsc::SyncSender<(Duration, Duration)>>,
 }
 
 impl GatewayDriveStats {
@@ -195,6 +200,36 @@ impl GatewayDriveStats {
     /// A LOWER bound load can delay but never fake: a timeout cannot increment it.
     pub fn demand_wakes(&self) -> u64 {
         self.demand_wakes.load(Ordering::Relaxed)
+    }
+
+    /// Observe completed demanded idle waits as (requested duration, elapsed time).
+    /// Install once before enabling demand. The bounded buffer holds the first
+    /// samples even if the receiver has not been scheduled; a full buffer never
+    /// blocks the drive thread.
+    #[cfg(any(test, feature = "test-helpers"))]
+    #[doc(hidden)]
+    pub fn observe_demanded_waits_for_test(
+        &self,
+        capacity: usize,
+    ) -> mpsc::Receiver<(Duration, Duration)> {
+        let (tx, rx) = mpsc::sync_channel(capacity);
+        self.demanded_wait_samples
+            .set(tx)
+            .expect("one demanded wait observer per gateway");
+        rx
+    }
+
+    fn sleep_with_demand(&self, duration: Duration) {
+        #[cfg(any(test, feature = "test-helpers"))]
+        let sample = self
+            .demanded_wait_samples
+            .get()
+            .map(|tx| (tx, std::time::Instant::now()));
+        std::thread::sleep(duration);
+        #[cfg(any(test, feature = "test-helpers"))]
+        if let Some((tx, started)) = sample {
+            let _ = tx.try_send((duration, started.elapsed()));
+        }
     }
 }
 
@@ -1283,13 +1318,37 @@ impl GatewayRuntime {
 
         // 4. Open each ingress bridge (validate + re-inject; the loop-exclusion
         //    guard rejects a topic already announced — belt-and-suspenders with
-        //    `plan.validate` above).
+        //    `plan.validate` above). Each bridge acquires the required native
+        //    mirror-origin marker before its injector publisher becomes visible
+        //    and retains it until after publisher teardown. An RAII rollback
+        //    guard cleans up already-registered bridges on error or unwind.
+        struct IngressRollback<'a> {
+            manager: &'a TransportManager,
+            topics: Vec<String>,
+        }
+        impl Drop for IngressRollback<'_> {
+            fn drop(&mut self) {
+                if let Some(network) = self.manager.network() {
+                    for topic in &self.topics {
+                        network.remove_ingress_demand_keepalive(topic);
+                    }
+                }
+                for topic in &self.topics {
+                    let _ = self.manager.unregister_ingress_topic(topic);
+                }
+            }
+        }
+        let mut registered_ingress = IngressRollback {
+            manager: &manager,
+            topics: Vec::with_capacity(plan.ingress.len()),
+        };
         for entry in &plan.ingress {
             manager.register_run_ingress_topic(
                 &entry.topic,
                 entry.schema_hash,
                 MaxSliceLen::const_new(crate::graph::config::DEFAULT_MAX_SLICE_LEN as u32),
             )?;
+            registered_ingress.topics.push(entry.topic.clone());
         }
 
         // 4b. DEMANDER half (this gateway has INGRESS): start the demand-GET loop
@@ -1311,6 +1370,9 @@ impl GatewayRuntime {
             }
             Some(network.ingress_demand_state())
         };
+        // Disarm rollback now that all fallible boot steps succeeded.
+        registered_ingress.topics.clear();
+        drop(registered_ingress);
 
         // Open the READER on the runtime-registration control service.
         // Non-fatal on failure: a gateway with only boot-plan topics must still
@@ -1511,7 +1573,7 @@ impl GatewayRuntime {
         // Snapshot FIRST — see the ordering note above.
         let seen = self.demand_signal.generation();
         if self.any_demand_on() {
-            std::thread::sleep(GATEWAY_IDLE_POLL);
+            self.drive_stats.sleep_with_demand(GATEWAY_IDLE_POLL);
             return;
         }
         // Test seam: run INSIDE the race window (between the scan and the wait).
@@ -2887,6 +2949,27 @@ impl GatewayRuntime {
             .unwrap_or_default()
     }
 
+    /// Observable state (Principle #3): harvested producer identities the DEMANDER
+    /// refused because its identity set was full (`0` on a pure-egress gateway).
+    /// Not 0 means [`Self::harvested_identities`] is incomplete.
+    pub fn harvested_identity_overflow_count(&self) -> u64 {
+        self.demand_get_state
+            .as_ref()
+            .map(|s| s.harvested_identity_overflow_count())
+            .unwrap_or(0)
+    }
+
+    /// Observable state (Principle #3): harvested producer identities the DEMANDER
+    /// refused because the identity was longer than 256 bytes (`0` on a
+    /// pure-egress gateway). Not 0 means [`Self::harvested_identities`] is
+    /// incomplete.
+    pub fn harvested_identity_overlong_count(&self) -> u64 {
+        self.demand_get_state
+            .as_ref()
+            .map(|s| s.harvested_identity_overlong_count())
+            .unwrap_or(0)
+    }
+
     /// SYNC SEAM (DEMANDER): run exactly ONE demand-GET pass inline (no
     /// thread) — the deterministic driver for the inversion e2e. Harvests
     /// identities + GETs every ingress topic once. No-op `Ok(())` on a
@@ -3506,5 +3589,14 @@ mod hosted_runs_tests {
             gone.run_id, run_id,
             "a withdrawn run is unknown to the next GET"
         );
+    }
+
+    #[test]
+    fn pure_egress_gateway_reports_zero_for_harvested_identity_bound_counters() {
+        let (_manager, gateway, _port) = listening_gateway();
+        assert_eq!(gateway.harvested_identity_count(), 0);
+        assert!(gateway.harvested_identities().is_empty());
+        assert_eq!(gateway.harvested_identity_overflow_count(), 0);
+        assert_eq!(gateway.harvested_identity_overlong_count(), 0);
     }
 }

@@ -17,6 +17,35 @@ pub struct RawFrameRead {
     _not_send: PhantomData<Rc<()>>,
 }
 impl RawFrameRead {
+    pub(super) fn from_slot(
+        client: HostClient,
+        topic: &str,
+        slot: ReadSlotV1,
+        hash: u64,
+    ) -> TransportResult<Self> {
+        let mut frame = Self {
+            client,
+            slot,
+            length: slot.size as usize,
+            hash,
+            _not_send: PhantomData,
+        };
+        if slot.alignment < crate::shm_runtime::FRAME_ALIGN as u32 || slot.schema_hash != hash {
+            return Err(super::argument_error(
+                "raw input descriptor has invalid alignment or schema",
+            ));
+        }
+        // SAFETY (U08): the live lease retains the entire immutable slot,
+        // including all validation failure paths; no byte pointer escapes it.
+        let raw =
+            unsafe { bytes::read(slot.data, slot.size.into(), crate::shm_runtime::FRAME_ALIGN) }
+                .map_err(|error| super::span_error(topic, error))?;
+        let (_, payload) =
+            crate::transport::input_view::validate_wire_frame_raw(topic, raw, Some(hash))?;
+        frame.length = payload.end;
+        Ok(frame)
+    }
+
     pub fn schema_hash(&self) -> u64 {
         self.hash
     }
@@ -43,27 +72,7 @@ impl AnySubscriber {
         let Some(slot) = self.client.receive_input(self.handle, self.read_mode)? else {
             return Ok(None);
         };
-        let mut frame = RawFrameRead {
-            client: HostClient::share(&self.client),
-            slot,
-            length: slot.size as usize,
-            hash,
-            _not_send: PhantomData,
-        };
-        if slot.alignment < crate::shm_runtime::FRAME_ALIGN as u32 || slot.schema_hash != hash {
-            return Err(super::argument_error(
-                "raw input descriptor has invalid alignment or schema",
-            ));
-        }
-        // SAFETY (U08): the live lease retains the entire immutable slot,
-        // including all validation failure paths; no byte pointer escapes it.
-        let raw =
-            unsafe { bytes::read(slot.data, slot.size.into(), crate::shm_runtime::FRAME_ALIGN) }
-                .map_err(|error| super::span_error(self.topic(), error))?;
-        let (_, payload) =
-            crate::transport::input_view::validate_wire_frame_raw(self.topic(), raw, Some(hash))?;
-        frame.length = payload.end;
-        Ok(Some(frame))
+        RawFrameRead::from_slot(HostClient::share(&self.client), self.topic(), slot, hash).map(Some)
     }
 }
 
