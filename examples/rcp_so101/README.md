@@ -215,7 +215,8 @@ was due, the failure creates one whenever feedback is available. A failed
 reply also switches the observation to stopped before it is sent. A clear
 can share a tick with other writes, but cannot succeed if one fails.
 
-A broken port can stay silent. Check measured motion independently.
+A broken port can stay silent, and the driver cannot see a send that fails
+after its tick returns. Check measured motion independently.
 A transport fault during recording may not recur during replay and can
 cause resimulation to differ.
 
@@ -227,7 +228,8 @@ Treat a missing reply as an unknown result. Restart the driver if the stop
 generation is exhausted.
 
 `hold` and `estop` freeze the joints at the latest measured pose and preempt
-the active move, even if the command names an older generation. An e-stop
+the active move, even if the command names an older generation. That pose
+includes feedback that arrived after the stop in the same tick. An e-stop
 rejects further moves until a clear names its current generation. If either
 input loses a frame, the driver freezes at the newest measured pose, including
 any feedback retained in that batch. A dropped frame or unreadable command

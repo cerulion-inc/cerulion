@@ -57,13 +57,24 @@ pub(crate) struct Outputs {
 }
 
 impl Driver {
-    pub(crate) fn on_frame(&mut self, input: Input, fenced: bool) -> Outputs {
-        match input {
-            Input::Command(frame) => self.command(frame, fenced),
-            Input::JointState(sample) => self.on_measurement(sample),
+    /// Apply one frame. `frozen` says an unsent freeze is pending, so newer
+    /// feedback moves that freeze to the newest pose before it is sent.
+    pub(crate) fn on_frame(&mut self, input: Input, fenced: bool, frozen: &mut bool) -> Outputs {
+        let output = match input {
+            Input::JointState(sample) => return self.on_measurement(sample, frozen),
+            Input::Command(frame) => {
+                let stops = matches!(frame.command, Command::Hold { .. } | Command::Estop { .. });
+                let output = self.command(frame, fenced);
+                if output.target_stamp.is_some() || stops {
+                    *frozen = stops;
+                }
+                return output;
+            }
             Input::FrameDropped => self.fault("input_dropped", None),
             Input::CommandUnreadable(id) => self.fault("command_unreadable", id),
-        }
+        };
+        *frozen = true;
+        output
     }
 
     fn command(&mut self, frame: CommandFrame, fenced: bool) -> Outputs {
@@ -125,9 +136,7 @@ impl Driver {
         } else {
             self.held_state()
         };
-        if !self.measured.is_empty() {
-            self.setpoints.clone_from(&self.measured);
-        }
+        self.freeze();
         let observation = self.observe();
         let preempted =
             interrupted.map(|id| self.outcome(id, OutcomeKind::Preempted, Some(reason)));
@@ -140,6 +149,12 @@ impl Driver {
             observation,
             ack: Ack::Ordinary,
             outcomes: preempted.into_iter().chain(acknowledgement).collect(),
+        }
+    }
+
+    fn freeze(&mut self) {
+        if !self.measured.is_empty() {
+            self.setpoints.clone_from(&self.measured);
         }
     }
 
@@ -199,7 +214,7 @@ impl Driver {
         self.sample_phase = (self.sample_phase + 1) % 5;
     }
 
-    fn on_measurement(&mut self, sample: JointSample) -> Outputs {
+    fn on_measurement(&mut self, sample: JointSample, frozen: &mut bool) -> Outputs {
         if !self.is_new_measurement(&sample) {
             return Outputs::default();
         }
@@ -233,6 +248,7 @@ impl Driver {
                     }
                     self.setpoints.extend(sample.measured_positions());
                     self.state = State::Holding;
+                    *frozen = true;
                     Some((id, OutcomeKind::Unknown, Some(reason), None))
                 }
             }
@@ -243,6 +259,9 @@ impl Driver {
             None
         };
         self.record_measurement(sample);
+        if *frozen {
+            self.freeze();
+        }
         let observe = first || terminal.is_some() || self.sample_phase == 0;
         let observation = observe.then(|| self.observe()).flatten();
         let outcomes = terminal
@@ -254,7 +273,7 @@ impl Driver {
             .collect();
         Outputs {
             ack: Ack::Ordinary,
-            target_stamp: (first || moving).then_some(stamp),
+            target_stamp: (first || moving || *frozen).then_some(stamp),
             observation,
             outcomes,
         }
@@ -360,7 +379,7 @@ impl Driver {
 #[cfg(test)]
 impl Driver {
     pub(crate) fn test_frame(&mut self, input: Input) -> Outputs {
-        self.on_frame(input, false)
+        self.on_frame(input, false, &mut false)
     }
 }
 
