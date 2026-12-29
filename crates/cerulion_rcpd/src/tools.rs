@@ -2952,6 +2952,17 @@ mod tests {
         .await
         .expect("the journal saw the observation");
         let (code, stages) = interfere_with_open_clear(&host, dir.path(), None, None, || async {
+            // The clear decodes while it waits for the lock.
+            tokio::time::timeout(Duration::from_secs(10), async {
+                while matches!(
+                    host.journal.driver_stop(false),
+                    Ok(crate::journal::DriverStop::Undecoded)
+                ) {
+                    tokio::time::sleep(Duration::from_millis(5)).await;
+                }
+            })
+            .await
+            .expect("the clear decodes outside latch_io");
             host.journal.overwrite_driver_text("not an observation");
         })
         .await;
@@ -3005,5 +3016,45 @@ mod tests {
         assert_eq!(code.as_deref(), Some("cancelled"));
         assert_eq!(stages, ["Intent", "Denied"]);
         assert_eq!(host.needs_local_clear.load(Ordering::SeqCst), 1);
+    }
+    #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+    async fn the_journal_thread_does_not_decode_driver_observations() {
+        // Text replaced after arrival is what a later reader decodes, so the
+        // journal thread that publishes urgent commands did not decode it.
+        let dir = tempfile::tempdir().expect("tempdir");
+        let (host, mgr, commands) = arm_host("journal_no_decode", dir.path());
+        let mut publisher = mgr
+            .create_publisher_simple(
+                &commands.replace("/commands", "/observations"),
+                cerulion_core::wire::MaxSliceLen::const_new(4096),
+            )
+            .expect("observation publisher");
+        tokio::time::timeout(Duration::from_secs(15), async {
+            while !matches!(host.driver_observation(false), Ok(Some(_))) {
+                let mut proxy = publisher.loan_proxy::<RosString>().expect("loan");
+                proxy
+                    .set_data(&open_clear_observation(1, false, 5))
+                    .expect("set");
+                drop(proxy);
+                tokio::time::sleep(Duration::from_millis(5)).await;
+            }
+        })
+        .await
+        .expect("the journal saw the observation");
+        host.journal
+            .overwrite_driver_text(&open_clear_observation(1, false, 9));
+
+        assert!(host.admit_estop(None));
+        let h = Arc::clone(&host);
+        let stop = tokio::spawn(async move { h.driver_estop("d".into(), None).await });
+        tokio::time::timeout(Duration::from_secs(10), async {
+            while host.stops.driver_stops_queued.load(Ordering::SeqCst) == 0 {
+                tokio::time::sleep(Duration::from_millis(5)).await;
+            }
+        })
+        .await
+        .expect("the stop was queued");
+        stop.abort();
+        assert_eq!(host.stops.stop_generation.load(Ordering::SeqCst), 10);
     }
 }

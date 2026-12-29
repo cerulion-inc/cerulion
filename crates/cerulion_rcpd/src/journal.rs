@@ -35,7 +35,7 @@
 use std::collections::{BTreeMap, HashSet};
 use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
 use std::sync::mpsc;
-use std::sync::{Arc, Mutex, PoisonError};
+use std::sync::{Arc, Mutex, OnceLock, PoisonError};
 use std::time::{Duration, Instant};
 
 use cerulion_core::message::ShmMessage;
@@ -236,8 +236,18 @@ struct StateFrame {
     text: String,
     remotely_visible: bool,
     arrived: Instant,
-    /// The stop state of a valid driver observation, decoded on arrival.
-    stop: Option<cerulion_rcp::ObservedStop>,
+    /// The stop state of a driver observation, filled by the first reader
+    /// that decodes it. The journal thread never decodes observations.
+    stop: Arc<OnceLock<Option<cerulion_rcp::ObservedStop>>>,
+}
+
+/// What [`Journal::driver_stop`] found.
+pub(crate) enum DriverStop {
+    /// No valid observation.
+    Missing,
+    /// A newer frame arrived and nobody has decoded it yet.
+    Undecoded,
+    Decoded(cerulion_rcp::ObservedStop, Instant),
 }
 
 fn captured_state_visible(
@@ -529,21 +539,41 @@ impl Journal {
         }
     }
 
-    /// The stop state decoded from the newest driver observation and when
-    /// that frame arrived. Copies two fixed-size values and decodes nothing,
+    /// Decode the stop state of the newest driver observation and remember
+    /// it for that frame. Call it outside the stop lock.
+    pub(crate) fn decode_driver_stop(&self) -> Option<cerulion_rcp::ObservedStop> {
+        let (text, cell) = {
+            let state = self.state.lock().unwrap_or_else(PoisonError::into_inner);
+            let frame = state.get(DRIVER_OBSERVATION)?.as_ref()?;
+            if let Some(stop) = frame.stop.get() {
+                return *stop;
+            }
+            (frame.text.clone(), Arc::clone(&frame.stop))
+        };
+        *cell.get_or_init(|| {
+            cerulion_rcp::Observation::parse(&text)
+                .ok()
+                .map(|observation| observation.stop)
+        })
+    }
+
+    /// The stop state already decoded from the newest driver observation and
+    /// when that frame arrived. Copies fixed-size values and decodes nothing,
     /// so it is safe under the stop lock. `remote` applies the capture-time
     /// check of [`Self::state_sample`].
-    pub(crate) fn driver_stop(
-        &self,
-        remote: bool,
-    ) -> Result<Option<(cerulion_rcp::ObservedStop, Instant)>, String> {
+    pub(crate) fn driver_stop(&self, remote: bool) -> Result<DriverStop, String> {
         let state = self.state.lock().unwrap_or_else(PoisonError::into_inner);
         match state.get(DRIVER_OBSERVATION).and_then(Option::as_ref) {
             Some(frame) if remote && !frame.remotely_visible => {
                 self.manager.record_remote_access_refusal();
                 Err("cached state belongs to an excluded or unavailable producer".into())
             }
-            frame => Ok(frame.and_then(|frame| frame.stop.map(|stop| (stop, frame.arrived)))),
+            Some(frame) => Ok(match frame.stop.get() {
+                None => DriverStop::Undecoded,
+                Some(None) => DriverStop::Missing,
+                Some(Some(stop)) => DriverStop::Decoded(*stop, frame.arrived),
+            }),
+            None => Ok(DriverStop::Missing),
         }
     }
 
@@ -1064,10 +1094,6 @@ impl Ports {
                             )
                         });
                 drop(local_scope);
-                let stop = (port.name == DRIVER_OBSERVATION)
-                    .then(|| cerulion_rcp::Observation::parse(&frame.text).ok())
-                    .flatten()
-                    .map(|observation| observation.stop);
                 self.newest
                     .lock()
                     .unwrap_or_else(PoisonError::into_inner)
@@ -1077,7 +1103,7 @@ impl Ports {
                             text: frame.text,
                             remotely_visible,
                             arrived,
-                            stop,
+                            stop: Arc::default(),
                         }),
                     );
             }
