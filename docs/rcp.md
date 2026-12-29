@@ -787,3 +787,11 @@ with `asset_changed`. A lock that pins more than 4096 files, or more than
 256 MiB in total, is refused the same way (`asset_entry_limit`,
 `asset_size_limit`). Files under `assets/` that the lock does not pin are not
 checked.
+
+The URDF and `assets.lock` are read once for these checks. The mesh copies
+that are required, and the location of the fetched URDF, come from the bytes
+that were hashed or checked against their pins, not from a later read.
+
+Confirmation covers the workspace files at startup. It does not inspect the
+running graph or the built node libraries. Rebuild the nodes from the
+unmodified sources, and do not run other processes on the simulation's topics.

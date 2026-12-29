@@ -600,7 +600,8 @@ fn only_the_meshes_the_pinned_urdf_names_need_a_body_copy() {
         &URDF_WITH_MESH.replace("assets/base.stl", "assets/other.stl"),
     );
     let fixture = fingerprint(base, GRAPH, &[node("arm")]).unwrap();
-    assert_eq!(fixture.body_copies(base), Err("asset_unavailable"));
+    let urdf = fs::read(base.join(URDF_ASSET)).unwrap();
+    assert_eq!(fixture.body_copies(&urdf), Err("asset_unavailable"));
 }
 
 #[test]
@@ -675,4 +676,38 @@ fn mesh_names_map_to_the_copies_each_fetcher_makes() {
         mesh_paths("assets/so_arm100/Simulation/SO101", "../../../../x.stl"),
         None
     );
+}
+
+#[test]
+fn the_mesh_list_comes_from_the_verified_urdf_and_lock_bytes() {
+    // docs/rcp.md: Release-listed simulations. Replacing the fetched URDF or
+    // `assets.lock` after they were read must not change which body mesh
+    // copies are required.
+    let dir = body_copy_fixture();
+    let base = dir.path();
+    let fixture = fingerprint(base, GRAPH, &[node("arm")]).unwrap();
+    let verified = fs::read(base.join(URDF_ASSET)).unwrap();
+    let copies = fixture.body_copies(&verified).unwrap();
+    assert_eq!(
+        copies.get(BODY_MESH).map(String::as_str),
+        Some(BODY_MESH_PIN)
+    );
+
+    // A mesh-free URDF on disk names no copy, but the verified bytes still do.
+    put(base, URDF_ASSET, ROBOT);
+    assert_eq!(fixture.body_copies(&verified).unwrap(), copies);
+    let mut room = MAX_ASSET_BYTES;
+    assert_eq!(
+        fixture.check_body_copies(base, &mut room, &verified),
+        Ok(())
+    );
+    fs::remove_file(base.join(BODY_MESH)).unwrap();
+    let mut room = MAX_ASSET_BYTES;
+    assert_eq!(
+        fixture.check_body_copies(base, &mut room, &verified),
+        Err("asset_unavailable")
+    );
+
+    // The fingerprint locates the URDF from the lock bytes it hashed.
+    assert_eq!(fixture.urdf_source, URDF_ASSET);
 }

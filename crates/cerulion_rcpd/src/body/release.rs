@@ -112,6 +112,7 @@ impl Fixture {
             return Err("asset_entry_limit");
         }
         let mut room = MAX_ASSET_BYTES;
+        let mut urdf = None;
         for (path, pin) in &self.assets {
             let entry = safe_entry(base, path)
                 .filter(fs::Metadata::is_file)
@@ -124,15 +125,26 @@ impl Fixture {
             if bytes.len() as u64 != entry.len() || !sha256_hex(&bytes).eq_ignore_ascii_case(pin) {
                 return Err("asset_changed");
             }
+            if *path == self.urdf_source {
+                urdf = Some(bytes);
+            }
         }
-        self.check_body_copies(base, &mut room)
+        // The mesh list comes from the URDF bytes just checked against their
+        // pin, not from a second read that could see a different file.
+        let urdf = urdf.ok_or("asset_unavailable")?;
+        self.check_body_copies(base, &mut room, &urdf)
     }
 
     // The fetcher copies the URDF and each mesh it names beside
     // `body/robot.urdf`, at the same path relative to the copy. Each mesh copy
     // must be there and hold the pinned bytes of the file it was copied from.
-    fn check_body_copies(&self, base: &Path, room: &mut u64) -> Result<(), &'static str> {
-        for (copy, pin) in self.body_copies(base)? {
+    fn check_body_copies(
+        &self,
+        base: &Path,
+        room: &mut u64,
+        urdf: &[u8],
+    ) -> Result<(), &'static str> {
+        for (copy, pin) in self.body_copies(urdf)? {
             let entry = safe_entry(base, &copy)
                 .filter(fs::Metadata::is_file)
                 .ok_or("asset_unavailable")?;
@@ -149,14 +161,14 @@ impl Fixture {
     }
 
     // Each mesh copy's path under `body/`, with the pin of its source.
-    fn body_copies(&self, base: &Path) -> Result<BTreeMap<String, String>, &'static str> {
+    // `urdf` holds the verified bytes of the fetched URDF at `urdf_source`.
+    fn body_copies(&self, urdf: &[u8]) -> Result<BTreeMap<String, String>, &'static str> {
         let source_dir = self
             .urdf_source
             .rsplit_once('/')
             .map(|(dir, _)| dir)
             .ok_or("assets_lock_urdf_pin")?;
-        let bytes = fs::read(base.join(&self.urdf_source)).map_err(|_| "asset_unavailable")?;
-        let text = std::str::from_utf8(&bytes).map_err(|_| "asset_unavailable")?;
+        let text = std::str::from_utf8(urdf).map_err(|_| "asset_unavailable")?;
         let document = roxmltree::Document::parse(text).map_err(|_| "asset_unavailable")?;
         let mut copies = BTreeMap::new();
         for mesh in document
@@ -226,6 +238,7 @@ fn fingerprint(base: &Path, graph: &str, nodes: &[DeclaredNode]) -> Result<Fixtu
     record.extend((files.len() as u32).to_be_bytes());
     let mut hashes = [None, None, None, None];
     let mut assets = None;
+    let mut urdf_path = None;
     for path in files {
         if !safe_entry(base, &path).is_some_and(|entry| entry.is_file()) {
             return Err("fixture_entry_unavailable");
@@ -248,6 +261,8 @@ fn fingerprint(base: &Path, graph: &str, nodes: &[DeclaredNode]) -> Result<Fixtu
         if path == ASSETS {
             hashes[3] = Some(pinned_urdf(&bytes).ok_or("assets_lock_urdf_pin")?);
             assets = Some(pinned_assets(&bytes).ok_or("assets_lock_pins")?);
+            // Where the fetched URDF is, from the same lock bytes the digest covers.
+            urdf_path = Some(urdf_source(&bytes).ok_or("assets_lock_urdf_pin")?);
         }
         for field in [path.as_bytes(), &bytes] {
             record.extend((field.len() as u64).to_be_bytes());
@@ -259,8 +274,7 @@ fn fingerprint(base: &Path, graph: &str, nodes: &[DeclaredNode]) -> Result<Fixtu
     else {
         return Err("fixture_witness_missing");
     };
-    let lock = fs::read(base.join(ASSETS)).map_err(|_| "fixture_entry_unavailable")?;
-    let urdf_source = urdf_source(&lock).ok_or("assets_lock_urdf_pin")?;
+    let urdf_source = urdf_path.ok_or("fixture_witness_missing")?;
     Ok(Fixture {
         digest: sha256_hex(&record),
         manifest,
