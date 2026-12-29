@@ -958,23 +958,18 @@ impl Drop for HangUpNetd {
     }
 }
 
-/// The recorder touches the daemon socket EXACTLY ONCE against a netd that
-/// hangs up after its `Hello`.
+/// The recorder re-dials a netd that hung up, once per paced round and never
+/// through the client's own retry.
 ///
-/// `connect_existing` exists so a recorder never STARTS a network daemon on the
-/// machine it is recording — but that contract covered the constructor only.
-/// The plain `query_catalog` carries the first-request retry, whose
-/// `reconnect()` runs the whole connect-or-SPAWN ladder, and `first_request` is
-/// `next_id == 1`, always true of the recorder's first query. MEASURED against
-/// this exact shape: a daemon started and the call blocked 10.06 s.
-///
-/// The oracle is the ACCEPT COUNT rather than a wall, because load cannot fake
-/// a second dial. It is the BEHAVIOURAL twin of the structural adoption pin in
-/// `schema_resolve.rs` — that one proves the call site names the right verb,
-/// this one proves the socket is only ever touched once.
+/// A failed exchange leaves the client unusable, so the recorder must open a new
+/// connection or every later lookup in the recording fails. It must open it
+/// itself: the plain `query_catalog` retries through `reconnect()`, which runs
+/// the connect-or-SPAWN ladder and could START a daemon on the machine being
+/// recorded. Against this netd that retry is a second dial in every round, so
+/// the accept count tells the two apart. Load only lowers the count.
 #[test]
 #[serial_test::serial]
-fn the_recorder_never_re_dials_a_daemon_that_hangs_up_after_its_hello() {
+fn the_recorder_re_dials_a_daemon_that_hung_up_once_per_round() {
     let (netd, sock) = HangUpNetd::spawn("srhu");
     let _env = EnvGuard::set(cerulion_netd::SOCKET_ENV, &sock);
 
@@ -985,31 +980,27 @@ fn the_recorder_never_re_dials_a_daemon_that_hangs_up_after_its_hello() {
     let mut pubr = producer(&mgr, &topic);
     let shutdown = Arc::new(AtomicBool::new(false));
     let mut cfg = cfg_for(out.clone(), vec![TapSpec::attach(&topic)], ready.clone());
-    // Long enough that the retry loop runs several rounds against the dead
-    // daemon — a re-dialling verb would take its second accept in the first one.
+    // Several rounds at the resolver's 250 ms retry pace.
     cfg.schema_demand = Duration::from_secs(2);
     let handle = spawn_bagd(mgr.clone(), cfg, shutdown.clone());
     assert!(wait_for_file(&ready, Duration::from_secs(10)), "bagd ready");
 
     publish_n(&mut pubr, Twist::SCHEMA_HASH, 2);
-    // ANTI-VACUITY: the resolver must really have reached the daemon, or the
-    // count below is 0 for the wrong reason.
     assert!(
-        await_condition(Duration::from_secs(8), || netd.accepts() >= 1),
-        "precondition: the schema resolver must have CONNECTED to the hang-up netd"
+        await_condition(Duration::from_secs(8), || netd.accepts() >= 2),
+        "the resolver must open a new connection after the first one failed"
     );
-    // Let the retry loop spend its budget against the dead connection.
+    // Let the retry loop spend its budget.
     std::thread::sleep(Duration::from_millis(2500));
     finish(handle, &shutdown);
 
     let accepts = netd.accepts();
     drop(netd);
-    assert_eq!(
-        accepts, 1,
-        "the recorder must touch the daemon socket exactly ONCE. A second accept is a RE-DIAL \
-         — the client's retry arm is the one that exists today, and its `reconnect()` runs the \
-         connect-or-SPAWN ladder `connect_existing` exists to keep the recorder out of, but the \
-         assertion is on the dial itself, so a future non-spawning reconnect is caught too"
+    // 2 s of budget at 250 ms per round is at most 9 rounds.
+    assert!(
+        accepts <= 9,
+        "{accepts} dials: more than one per round is the client's own retry, which can start \
+         a daemon"
     );
 
     // …and the recording is otherwise normal — the LOCAL rung still named it.

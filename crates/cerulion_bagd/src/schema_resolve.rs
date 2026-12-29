@@ -832,12 +832,20 @@ pub(crate) struct ResolverInputs {
     pub(crate) open_oracle: Box<dyn FnMut() -> Result<Box<dyn SchemaOracle>, String> + Send>,
 }
 
+#[derive(Clone, Copy)]
+struct Request {
+    until: Instant,
+    id: u64,
+}
+
 /// The topics the resolver is asking about, shared with the recorder.
 #[derive(Default)]
 struct Wanted {
     /// Topic → when to stop asking. A topic leaves on an answer or on its
     /// deadline.
-    until: BTreeMap<String, Instant>,
+    until: BTreeMap<String, Request>,
+    /// Counts requests, so a round can tell its own from a newer one.
+    asked: u64,
     closed: bool,
 }
 
@@ -855,16 +863,16 @@ impl WantedTopics {
 
     /// Block until there is a topic to ask about. `None` once the recorder is
     /// gone.
-    fn next_round(&self) -> Option<Vec<String>> {
+    fn next_round(&self) -> Option<Vec<(String, u64)>> {
         let mut state = self.lock();
         loop {
             if state.closed {
                 return None;
             }
             let now = Instant::now();
-            state.until.retain(|_, until| now < *until);
+            state.until.retain(|_, r| now < r.until);
             if !state.until.is_empty() {
-                return Some(state.until.keys().cloned().collect());
+                return Some(state.until.iter().map(|(t, r)| (t.clone(), r.id)).collect());
             }
             state = self
                 .changed
@@ -891,13 +899,17 @@ impl WantedTopics {
             && state
                 .until
                 .get(topic)
-                .is_some_and(|until| Instant::now() < *until)
+                .is_some_and(|r| Instant::now() < r.until)
     }
 
-    fn stop_asking(&self, topics: &[String]) {
+    /// Retire the requests a round processed. One made since then for the same
+    /// topic has its own budget and stays.
+    fn stop_asking(&self, round: &[(String, u64)]) {
         let mut state = self.lock();
-        for topic in topics {
-            state.until.remove(topic);
+        for (topic, id) in round {
+            if state.until.get(topic).is_some_and(|r| r.id == *id) {
+                state.until.remove(topic);
+            }
         }
     }
 }
@@ -907,6 +919,10 @@ pub(crate) struct SchemaResolver {
     answers: Arc<Mutex<Arc<ResolverAnswers>>>,
     wanted: Arc<WantedTopics>,
     budget: Duration,
+    /// Runs once inside the next [`Self::is_asking`], before it reads: a test
+    /// lands an answer between a caller's two reads.
+    #[cfg(test)]
+    pub(crate) before_is_asking: Mutex<Option<Box<dyn FnOnce() + Send>>>,
 }
 
 impl SchemaResolver {
@@ -919,6 +935,8 @@ impl SchemaResolver {
             answers: Arc::clone(&answers),
             wanted: Arc::clone(&wanted),
             budget,
+            #[cfg(test)]
+            before_is_asking: Mutex::new(None),
         };
         for topic in &topics {
             resolver.note_topic(topic);
@@ -956,12 +974,23 @@ impl SchemaResolver {
             return;
         }
         let until = Instant::now() + self.budget;
-        self.wanted.lock().until.insert(topic.to_string(), until);
+        let mut state = self.wanted.lock();
+        state.asked += 1;
+        let id = state.asked;
+        state.until.insert(topic.to_string(), Request { until, id });
+        drop(state);
         self.wanted.changed.notify_all();
     }
 
     /// Whether an answer for this topic can still arrive.
     pub(crate) fn is_asking(&self, topic: &str) -> bool {
+        #[cfg(test)]
+        if let Some(hook) = self.before_is_asking.lock().unwrap().take() {
+            hook();
+            while self.wanted.is_open(topic) {
+                std::thread::yield_now();
+            }
+        }
         self.wanted.is_open(topic)
     }
 }
@@ -1024,6 +1053,7 @@ fn run_resolver(
     // The budget is PER TOPIC, so one discovered after the arm-time topics'
     // budget is spent still gets its own. With nothing to ask, the thread waits.
     let mut connection: Option<Box<dyn SchemaOracle>> = None;
+    let mut ever_connected = false;
     let mut candidates: BTreeMap<String, DemandCandidate> = BTreeMap::new();
     let mut served_docs: BTreeMap<String, SchemaDoc> = BTreeMap::new();
     let mut rounds = 0usize;
@@ -1034,7 +1064,15 @@ fn run_resolver(
             // An absent netd is a NORMAL outcome: the recorder never starts one
             // (see `NetdClient::connect_existing`). The next topic tries again.
             closed => match (inputs.open_oracle)() {
-                Ok(open) => closed.insert(open),
+                Ok(open) => {
+                    ever_connected = true;
+                    closed.insert(open)
+                }
+                // A daemon that answered before is probably restarting.
+                Err(_) if ever_connected => {
+                    wanted.pause_between_rounds();
+                    continue;
+                }
                 Err(e) => {
                     tracing::debug!(
                         reason = %e,
@@ -1057,6 +1095,9 @@ fn run_resolver(
                 // the budget is FOR — and the sleep below is what keeps a
                 // permanently-broken daemon from becoming a hot loop.
                 tracing::debug!(error = %e, "bagd schema resolver: catalog query failed");
+                // A failed exchange can leave the client unusable for good.
+                // `open_oracle` reaches a RUNNING daemon and never starts one.
+                connection = None;
                 wanted.pause_between_rounds();
                 continue;
             }
@@ -1075,8 +1116,9 @@ fn run_resolver(
             }
         }
 
-        let mut answered: Vec<String> = Vec::new();
-        for topic in todo {
+        let mut answered: Vec<(String, u64)> = Vec::new();
+        let mut broken = false;
+        for (topic, id) in todo {
             if !wanted.is_open(&topic) {
                 continue;
             }
@@ -1092,6 +1134,7 @@ fn run_resolver(
                 Err(e) => {
                     tracing::debug!(topic = %topic, robot = %robot, error = %e,
                         "bagd schema resolver: schema query failed");
+                    broken = true;
                     continue;
                 }
             };
@@ -1124,7 +1167,7 @@ fn run_resolver(
             // RESIDUAL, disclosed rather than papered over: if the answer is
             // refused at stamp time, this run will not go looking for a
             // different robot's version of that type.
-            answered.push(topic);
+            answered.push((topic, id));
         }
 
         if !answered.is_empty() {
@@ -1149,6 +1192,9 @@ fn run_resolver(
             // After the publish: a recorder that sees a topic leave the wanted
             // set must already be able to read its answer.
             wanted.stop_asking(&answered);
+        }
+        if broken {
+            connection = None;
         }
         wanted.pause_between_rounds();
     }
@@ -1999,6 +2045,93 @@ mod tests {
             answers.served_docs.contains_key("p/Late"),
             "and the served text is kept, so it can reach the bag's schema closure"
         );
+    }
+
+    fn wait_until(what: &str, done: impl Fn() -> bool) {
+        let deadline = Instant::now() + Duration::from_secs(30);
+        while !done() {
+            assert!(Instant::now() < deadline, "{what}");
+            std::thread::yield_now();
+        }
+    }
+
+    /// A connection that never recovers, as a daemon that restarted leaves it.
+    struct DeadConnection;
+
+    impl SchemaOracle for DeadConnection {
+        fn catalog(&mut self) -> Result<Vec<CatalogReply>, String> {
+            Err("connection poisoned".into())
+        }
+
+        fn schema(&mut self, _: &str, _: &str) -> Result<Vec<SchemaReply>, String> {
+            Err("connection poisoned".into())
+        }
+    }
+
+    /// The daemon dies, is unreachable for one dial, then comes back.
+    #[test]
+    fn a_failed_connection_is_reopened_once_the_daemon_is_back() {
+        let mut dials = 0;
+        let resolver = SchemaResolver::start(
+            ResolverInputs {
+                budget: Duration::from_secs(600),
+                local_docs: Vec::new(),
+                local_identity: "desk".to_string(),
+                open_oracle: Box::new(move || {
+                    dials += 1;
+                    match dials {
+                        1 => Ok(Box::new(DeadConnection) as Box<dyn SchemaOracle>),
+                        2 => Err("restarting".into()),
+                        _ => Ok(Box::new(ColdThenWarm {
+                            calls: Arc::default(),
+                            warm_after: 0,
+                            topic: "/late".to_string(),
+                        })),
+                    }
+                }),
+            },
+            vec!["/late".to_string()],
+        );
+        wait_until("the dead connection was never replaced", || {
+            resolver.answers().candidates.contains_key("/late")
+        });
+    }
+
+    #[test]
+    fn a_failed_round_does_not_retire_a_request_made_while_it_ran() {
+        let (dialing, dialed) = std::sync::mpsc::channel::<()>();
+        let (release, released) = std::sync::mpsc::channel::<()>();
+        let mut first = true;
+        let resolver = SchemaResolver::start(
+            ResolverInputs {
+                budget: Duration::from_secs(600),
+                local_docs: Vec::new(),
+                local_identity: "desk".to_string(),
+                open_oracle: Box::new(move || {
+                    if std::mem::take(&mut first) {
+                        dialing.send(()).unwrap();
+                        released.recv().unwrap();
+                        return Err("no daemon yet".into());
+                    }
+                    Ok(Box::new(ColdThenWarm {
+                        calls: Arc::default(),
+                        warm_after: 0,
+                        topic: "/late".to_string(),
+                    }) as Box<dyn SchemaOracle>)
+                }),
+            },
+            vec!["/late".to_string()],
+        );
+        dialed.recv().unwrap();
+        resolver.note_topic("/late");
+        release.send(()).unwrap();
+        wait_until("the newer request was retired or never answered", || {
+            assert!(
+                resolver.is_asking("/late") || resolver.answers().candidates.contains_key("/late"),
+                "the older round retired the newer request"
+            );
+            resolver.answers().candidates.contains_key("/late")
+        });
     }
 
     /// …and the retry is PACED. A topic nothing ever serves must not turn the

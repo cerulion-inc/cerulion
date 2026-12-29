@@ -80,7 +80,8 @@ message, so a killed recorder still leaves the definition. The reader
 merges copies in file order, and a version 1 copy only ever adds. A binding the
 new catalog drops is taken back by a separate version 2 copy that holds nothing
 but its `withdrawn` list, so a reader that knows only version 1 skips that copy
-and keeps every definition. Earlier definitions take
+and keeps every definition. The withdrawal is written first, so a recorder
+killed between the two never leaves a stale binding. Earlier definitions take
 precedence. At registration, recheck every channel against the merged
 catalog without changing its wire identity, including channels queued for
 the writer. If a definition disagrees with a wire hash, omit the
@@ -242,6 +243,9 @@ keyed by type NAME. So the recorder's resolver (`src/schema_resolve.rs`):
   A late channel whose hash this machine cannot name asks again and waits for
   the answer with its frames staged, never blocking the drain. The wait ends
   with an answer, the budget, an unreachable daemon or a full staging buffer;
+- drops its connection after a failed query and opens a new one to a running
+  daemon on the next paced round, so a daemon restart costs a round, not the
+  rest of the recording. A round retires only the requests it started with;
 - can name a channel only before registration. A later answer cannot
   change that channel's descriptor (section 2).
 
@@ -297,13 +301,22 @@ by definition and must stay so:
   A marker read error reports `attach_failed` and leaves the tap slot free.
   A caller that chose the topics from its own incomplete gather keeps
   `Some(false)`, whatever the recorder's gather settles.
-- A discovered tap identifies its source before it drains a frame
-  (`SourceGuard`). A local publisher gets a local observation lease, held until
-  after the subscriber drops, so no network injector can replace it. The run's
-  own network ingress is recorded, pinned to its publisher id, so a mirror that
-  later takes the name is not. A topic with subscribers only takes no lease,
-  which would refuse the ingress it waits for; its source is identified when a
-  producer attaches, and the tap is released if that is another robot's mirror.
+- A discovered tap decides whose frames it records per publisher, never per
+  topic (`SourceTracker`): publishers change between drive passes, and a queue
+  can hold frames of one that already left. Each frame carries its publisher's
+  id. An id is attributed once, while that publisher is attached: the run's own
+  network ingress and local publishers are recorded, another robot's mirror is
+  not. The first local publisher makes the tap take a local observation lease,
+  held until after the subscriber drops, so no injector can replace it. A topic
+  with subscribers only takes no lease, which would refuse the ingress it waits
+  for. A frame whose attached publisher cannot be attributed yet is parked and
+  blocks the drain. One whose publisher left unattributed is dropped and counted
+  in `frames_lost`, because nothing can say it was not a mirror's. A publisher
+  that attaches, sends and leaves between two drains never connects to the tap,
+  so its frames do not arrive and are not counted.
+- A tap whose topic only a mirror produces releases its subscriber and its place
+  in the tap limit, and the topic leaves the known set. Discovery reopens the
+  same tap, with its channel, for the next producer.
 - `all_channels_exact` is deprecated in place; readers consult `replay_grade`.
 - Replay's side of the contract: a recorded topic outside the bag's embedded
   graph marked `source: discovered` lands in the unmodelled class and is
