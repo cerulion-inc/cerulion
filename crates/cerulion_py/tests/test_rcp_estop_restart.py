@@ -459,7 +459,7 @@ def test_the_next_listener_reports_subscriptions_lost_to_an_estop(
         "estop",
     ]
     with pytest.raises(RcpTransportError, match="session was replaced") as caught:
-        client.listen_notifications()
+        next(client.listen_notifications())
     assert str(caught.value).endswith(f"subscribe again to: {GRAPH_URI}, {ARM}")
     assert caught.value.status is None
     assert rcpd.headers_of("listen") == []
@@ -468,6 +468,25 @@ def test_the_next_listener_reports_subscriptions_lost_to_an_estop(
     client.subscribe_graph()
     client.subscribe_resource(ARM)
     assert updated_uris(client) == [GRAPH_URI, ARM]
+
+
+def test_the_loss_is_raised_by_the_iterator_not_by_the_call(rcpd: FakeRcpd) -> None:
+    client = estop_after_losing(rcpd, GRAPH_URI, ARM)
+    rcpd.seen.clear()
+
+    listener = client.listen_notifications()
+    with pytest.raises(ValueError, match="timeout"):
+        client.listen_notifications(timeout=-1)
+    with pytest.raises(ValueError, match="max_events"):
+        client.listen_notifications(max_events=-1)
+
+    with pytest.raises(RcpTransportError) as caught:
+        next(listener)
+    assert str(caught.value).endswith(f"subscribe again to: {GRAPH_URI}, {ARM}")
+    assert rcpd.seen == []
+
+    client.subscribe_graph()
+    assert updated_uris(client) == [GRAPH_URI]
 
 
 def test_a_listener_created_before_the_estop_reports_the_loss(rcpd: FakeRcpd) -> None:
@@ -496,7 +515,7 @@ def test_the_report_names_only_uris_not_subscribed_again(rcpd: FakeRcpd) -> None
     client.subscribe_graph()
 
     with pytest.raises(RcpTransportError) as caught:
-        client.listen_notifications()
+        next(client.listen_notifications())
 
     assert str(caught.value).endswith(f"subscribe again to: {ARM}")
     assert updated_uris(client) == [GRAPH_URI]
@@ -541,4 +560,4 @@ def test_the_loss_is_still_reported_when_the_resend_fails(rcpd: FakeRcpd, failin
     assert client.estop() == {"estopped": True}
 
     with pytest.raises(RcpTransportError, match="subscriptions were lost"):
-        client.listen_notifications()
+        next(client.listen_notifications())

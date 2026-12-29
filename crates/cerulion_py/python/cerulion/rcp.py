@@ -782,7 +782,6 @@ class RcpClient:
             isinstance(max_events, bool) or not isinstance(max_events, int) or max_events < 0
         ):
             raise ValueError("max_events must be a non-negative integer or None")
-        self._raise_lost_subscriptions()
 
         def stream() -> Iterator[RcpNotification]:
             self._raise_lost_subscriptions()
