@@ -88,15 +88,31 @@ pub fn spawn(mut cmd: Command) -> io::Result<(Child, UnixStream)> {
     Ok((cmd.spawn()?, ours))
 }
 
+/// The error for a worker that did not exit successfully.
+fn exit_error(pid: u32, status: std::process::ExitStatus, killed: bool) -> io::Error {
+    let how = if killed {
+        "did not exit after its socket closed, was killed and ended with"
+    } else {
+        "exited with"
+    };
+    io::Error::other(format!("MuJoCo worker (pid {pid}) {how} {status}"))
+}
+
 /// Wait for the worker to exit after its socket closed; kill it after
-/// `grace`. Runs at teardown only, never on the tick path.
+/// `grace`. Runs at teardown only, never on the tick path. A worker that
+/// exits with a nonzero status or a signal, or that has to be killed, is an
+/// error, so `shutdown()` does not report a crashed worker as a clean stop.
 pub fn stop(mut child: Child, grace: Duration) -> io::Result<()> {
     let pid = child.id();
     let deadline = Instant::now() + grace;
     while Instant::now() < deadline {
         if let Some(status) = child.try_wait()? {
             tracing::info!(node_id = "mujoco_world", pid, %status, "MuJoCo worker exited");
-            return Ok(());
+            return if status.success() {
+                Ok(())
+            } else {
+                Err(exit_error(pid, status, false))
+            };
         }
         std::thread::sleep(Duration::from_millis(10));
     }
@@ -108,5 +124,5 @@ pub fn stop(mut child: Child, grace: Duration) -> io::Result<()> {
         %status,
         "MuJoCo worker did not exit after its socket closed and was killed"
     );
-    Ok(())
+    Err(exit_error(pid, status, true))
 }
