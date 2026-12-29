@@ -5052,7 +5052,7 @@ jobs:
       - name: Build bag-small package tests once and run their doctests
         env:
           CI_SELECTED_PACKAGES: ${{ needs.changes.outputs.pkgs }}
-        run: python3 -B tools/scripts/ci_built_tests.py build --group packages cerulion_bag cerulion_macros cerulion_msgio cerulion_cli_tui
+        run: python3 -B tools/scripts/ci_built_tests.py build --group packages cerulion_bag cerulion_codegen cerulion_macros cerulion_msgio cerulion_cli_tui
       - name: cerulion_bag tests
         if: contains(fromJSON(needs.changes.outputs.pkgs), 'cerulion_bag')
         run: python3 -B tools/scripts/ci_built_tests.py run -- cargo test -p cerulion_bag
@@ -5062,6 +5062,15 @@ jobs:
           SELECTED: ${{ needs.changes.outputs.pkgs }}
         run: |
           echo "selection: skipped cerulion_bag (selected: $SELECTED)"
+      - name: cerulion_codegen tests
+        if: contains(fromJSON(needs.changes.outputs.pkgs), 'cerulion_codegen')
+        run: python3 -B tools/scripts/ci_built_tests.py run -- cargo test -p cerulion_codegen
+      - name: selection marker, cerulion_codegen
+        if: ${{ !contains(fromJSON(needs.changes.outputs.pkgs), 'cerulion_codegen') }}
+        env:
+          SELECTED: ${{ needs.changes.outputs.pkgs }}
+        run: |
+          echo "selection: skipped cerulion_codegen (selected: $SELECTED)"
       - name: cerulion_macros tests
         if: contains(fromJSON(needs.changes.outputs.pkgs), 'cerulion_macros')
         run: python3 -B tools/scripts/ci_built_tests.py run -- cargo test -p cerulion_macros
@@ -7313,7 +7322,7 @@ jobs:
       - name: Build misc-a & small crate package tests once and run their doctests
         env:
           CI_SELECTED_PACKAGES: ${{ needs.changes.outputs.pkgs }}
-        run: python3 -B tools/scripts/ci_built_tests.py build --group packages cerulion_pairing cerud cerulion_ops_proto +cerulion_hygiene native_ros2_messages cerulion_macros cerulion_discovery go2_tf
+        run: python3 -B tools/scripts/ci_built_tests.py build --group packages cerulion_pairing cerud cerulion_ops_proto +cerulion_hygiene native_ros2_messages cerulion_codegen cerulion_macros cerulion_discovery go2_tf
       - name: cerulion_pairing tests
         if: contains(fromJSON(needs.changes.outputs.pkgs), 'cerulion_pairing')
         run: python3 -B tools/scripts/ci_built_tests.py run -- cargo test -p cerulion_pairing
@@ -7361,6 +7370,15 @@ jobs:
           SELECTED: ${{ needs.changes.outputs.pkgs }}
         run: |
           echo "selection: skipped native_ros2_messages (selected: $SELECTED)"
+      - name: cerulion_codegen tests
+        if: contains(fromJSON(needs.changes.outputs.pkgs), 'cerulion_codegen')
+        run: python3 -B tools/scripts/ci_built_tests.py run -- cargo test -p cerulion_codegen
+      - name: selection marker, cerulion_codegen
+        if: ${{ !contains(fromJSON(needs.changes.outputs.pkgs), 'cerulion_codegen') }}
+        env:
+          SELECTED: ${{ needs.changes.outputs.pkgs }}
+        run: |
+          echo "selection: skipped cerulion_codegen (selected: $SELECTED)"
       - name: cerulion_macros tests
         if: contains(fromJSON(needs.changes.outputs.pkgs), 'cerulion_macros')
         run: python3 -B tools/scripts/ci_built_tests.py run -- cargo test -p cerulion_macros

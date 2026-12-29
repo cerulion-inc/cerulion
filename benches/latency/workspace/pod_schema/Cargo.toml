@@ -24,7 +24,7 @@ build = "build.rs"
 cerulion_core = { workspace = true }
 
 [build-dependencies]
-cerulion_core = { workspace = true }
+cerulion_codegen = { workspace = true }
 
 # cargo-machete reports `cerulion_core` as an unused normal dependency here.
 # It is a FALSE POSITIVE and the dependency must stay: this crate's whole body

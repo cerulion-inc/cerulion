@@ -13,7 +13,7 @@
 //! so the generated source is byte-identical across builds (Principle #7 —
 //! codegen output ordering must be deterministic).
 
-use cerulion_core::codegen::{generate_schema, parse_rosmsg, resolve_fixed_nested, MessageSchema};
+use cerulion_codegen::{generate_schema, parse_rosmsg, resolve_fixed_nested, MessageSchema};
 use std::path::{Path, PathBuf};
 
 /// The ROS package these `.msg` files belong to. It is the DIRECTORY name in

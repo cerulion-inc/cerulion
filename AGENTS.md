@@ -133,20 +133,20 @@ strictest clippy accepts (`if let` over `is_some()`+`unwrap()`).
 
 ## Workspace map (* = has a scoped `AGENTS.md`)
 
-| Area | Crates |
+|Area|Crates|
 |---|---|
-| Core runtime (wire, transport, scheduler, graph, codegen) | `cerulion_core`* |
-| Node-author macros | `cerulion_macros`* |
-| Generated ROS 2 message types | `native_ros2_messages`* |
-| CLI / Android | `cerulion_cli`*, `_cli_engine`*, `_cli_tui`, `_telemetry`, `_android`, `_android_remote` (remote plane an app hosts; unpublished) |
-| Recording: MCAP writer/reader + daemon | `cerulion_bag`*, `cerulion_bagd`* |
-| ROS 2 RMW layer (via `cerulion ros2 run/launch`) | `rmw_cerulion`* |
-| Network & discovery daemons | `cerulion_netd`*, `_dds`*, `_discovery`, `_mdns` |
-| Local workspace engine daemon | `cerulion_wsd`* |
-| Remote access / pairing / accounts | `cerulion_{connectd,remoted*,pairing,accountd,wire,wireclient,link}`, `cerud` |
-| Robot Context Protocol (MCP server) | `cerulion_rcpd`* |
-| Visualization (not in default-members) | `cerulion_viz`* (`lib/*`, `bin/cerulion_vizd`) |
-| Fixtures, benches, examples | `crates/test_fixtures/*`, `benches/`*, `examples/`* |
+|Core runtime (wire, transport, scheduler, graph, codegen)|`cerulion_core`*, `cerulion_codegen` (schema parsing and message codegen, build-dep)|
+|Node-author macros|`cerulion_macros`*|
+|Generated ROS 2 message types|`native_ros2_messages`*|
+|CLI / Android|`cerulion_cli`*, `_cli_engine`*, `_cli_tui`, `_telemetry`, `_android`, `_android_remote` (remote plane an app hosts; unpublished)|
+|Recording: MCAP writer/reader + daemon|`cerulion_bag`*, `cerulion_bagd`*|
+|ROS 2 RMW layer (via `cerulion ros2 run/launch`)|`rmw_cerulion`*|
+|Network & discovery daemons|`cerulion_netd`*, `_dds`*, `_discovery`, `_mdns`|
+|Local workspace engine daemon|`cerulion_wsd`*|
+|Remote access / pairing / accounts|`cerulion_{connectd,remoted*,pairing,accountd,wire,wireclient,link}`, `cerud`|
+|Robot Context Protocol (MCP server)|`cerulion_rcpd`*|
+|Visualization (not in default-members)|`cerulion_viz`* (`lib/*`, `bin/cerulion_vizd`)|
+|Fixtures, benches, examples|`crates/test_fixtures/*`, `benches/`*, `examples/`*|
 
 Unmarked crates have no scoped file: use this page plus the area dossier
 (`network-daemons.md`: `_discovery`/`_mdns`; `remote-access.md` + the

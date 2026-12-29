@@ -191,6 +191,14 @@ struct LeanCrate {
 
 const LEAN_CRATES: &[LeanCrate] = &[
     LeanCrate {
+        package: "cerulion_codegen",
+        allowed: &["serde", "serde_json", "serde_yaml", "thiserror", "tracing"],
+        source: "crates/cerulion_codegen/Cargo.toml: build-script schema parser, layout \
+                 resolver, and Rust code generator. Pure std + serde + serde_json + \
+                 serde_yaml + thiserror + tracing ONLY (no cerulion_core, no transport \
+                 crates), so build scripts never compile the runtime closure on the host.",
+    },
+    LeanCrate {
         package: "cerulion_discovery",
         // The sentence names four things and the manifest declares five. Its
         // "serde" is the serialization dependency as a whole, and the crate's
