@@ -634,6 +634,7 @@ async fn failed_handoff_queue_full_starts_delivery_and_reports_pending() {
     let device_key = [7u8; 32];
     let caller = caller_identity(&device_key, Some(AccountId([8u8; 32])));
     let (epoch, seq) = engage_estop_for_rcp(&lease, &caller);
+    lease.wait_for_persist(seq).await.unwrap();
     let guard = test_guard(plane.clone(), device_key, seq);
 
     // A capacity-1 channel already full forces `hand_off` to fail.
