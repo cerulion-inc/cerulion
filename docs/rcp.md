@@ -96,6 +96,34 @@ with RcpClient(
 See the [Python RCP client reference](python.md#remote-control-over-rcp-cerulionrcp)
 for session and tool methods.
 
+## RCP version switch
+
+`CERULION_RCP` selects which protocol behaviour `cerulion-rcpd` serves, read
+once at launch:
+
+- unset or `1` selects RCP 1, the default;
+- `2` selects RCP 2, which is experimental and incomplete;
+- any other value, including the empty string, refuses to start with one
+  stderr line naming the allowed values and the given value, and exits with
+  status 2 before opening the manifest, the transport or the receipt lock.
+
+At launch `cerulion-rcpd` logs the resolved RCP number at `info` level
+(`rcp = 1` or `rcp = 2`) and reports it in the MCP `initialize` result under
+`capabilities.experimental["cerulion.rcp"]` as `{"number": 1}` or
+`{"number": 2}`.
+
+Under RCP 2, `cerulion-rcpd` starts stopped on every start: after taking
+`<receipts>.lock`, it creates `<receipts>.estop` when absent (holding the
+fixed note `rcp 2 start`, not a reason) and leaves an existing file untouched.
+Calling `estop_clear` under `limits.estop_clear: agent` opens only the
+in-memory latch and never deletes `<receipts>.estop`, so every restart and any
+later RCP 1 launch on the same receipt log starts with the e-stop engaged. Deleting `<receipts>.estop`
+clears only RCP 1 and never releases RCP 2. Under RCP 2,
+`limits.estop_clear: operator` refuses to start with one stderr line and exit
+status 2 before opening the transport or the receipt lock (operator mode needs
+the Operator clear verb, which is not built yet; `limits.estop_clear: agent`
+works). Under RCP 1, behaviour is unchanged.
+
 ## The manifest
 
 ```yaml
@@ -142,7 +170,7 @@ all differ.
 
 | Key | Values | Effect |
 |---|---|---|
-| `estop_clear` | `agent` (default), `operator` | `agent`: the built-in `estop_clear` tool is listed and clears the e-stop. `operator`: `estop_clear` is not listed, a call to it is refused (`estop_clear_disabled`), and only deleting the latch file and restarting the daemon clears the e-stop. |
+| `estop_clear` | `agent` (default), `operator` | `agent`: the built-in `estop_clear` tool is listed and clears the e-stop. `operator`: under RCP 1, `estop_clear` is not listed, a call to it is refused (`estop_clear_disabled`), and only deleting the latch file and restarting the daemon clears the e-stop; under RCP 2, `operator` refuses to start (see [RCP version switch](#rcp-version-switch)). |
 | `irreversible` | `allow` (default), `refuse` | `allow`: a tool whose `safety_class` is `irreversible` is served. `refuse`: the manifest fails to load, naming the first such tool, and the daemon exits with status 1. |
 
 ## Safety classes
@@ -218,8 +246,10 @@ already accepted but not yet published. A `reversible` or `irreversible`
 call whose MCP request is cancelled before it is published is never
 published. The latch is also written to `<receipts>.estop`, a file holding
 the `reason` of the `estop` that wrote it (cut to 200 characters), then a
-newline, and a daemon that starts and finds that file starts with the latch
-closed (so does one that cannot tell whether the file exists).
+newline (under RCP 2, the start file holds a fixed note, not a reason; see
+[RCP version switch](#rcp-version-switch)), and a daemon that starts and finds
+that file starts with the latch closed (so does one that cannot tell whether
+the file exists).
 
 `estop_clear` takes the same optional `reason` (at most 200 characters; any
 other argument is refused as `invalid_args`, receipted
@@ -229,9 +259,11 @@ other argument is refused as `invalid_args`, receipted
    nothing changed, when an `estop` was called after the clear was
    requested (the refusal carries `estopped`, the state of the latch);
    otherwise appends an `intent` receipt and syncs it to disk;
-2. deletes `<receipts>.estop` and opens the latch (a file that cannot be
-   deleted leaves the latch closed and returns `clear_failed`, receipted
-   `error:clear_failed`);
+2. under RCP 1, deletes `<receipts>.estop` and opens the latch (a file that
+   cannot be deleted leaves the latch closed and returns `clear_failed`,
+   receipted `error:clear_failed`); under RCP 2, opens only the in-memory
+   latch without deleting `<receipts>.estop` (see
+   [RCP version switch](#rcp-version-switch));
 3. when the latch was closed, publishes
    `{"call_id": N, "tool": "estop_clear", "args": {"reason": ...}}` on the
    calls topic, latch-gated like a motion call, and waits up to 2 s for the
@@ -251,8 +283,8 @@ the file again.
 `estop` closes the latch, then, inside a lock, closes it again, writes the
 file and its `intent` receipt, and queues its frame ahead of everything else,
 so a clear that follows it publishes after that frame; `estop_clear` writes
-its `intent`, deletes the
-file and opens the latch inside the same lock. The receipt log therefore
+its `intent`, deletes the file (under RCP 1) and opens the latch inside the
+same lock. The receipt log therefore
 orders engages and clears as they took effect. An `estop` that lands while
 a clear holds that lock closes the latch at once and publishes its frame
 after the clear's receipt write. When `estop` cannot write the latch file or
@@ -269,8 +301,9 @@ already cancelled when the journal takes it from its queue is dropped, not
 published. A
 cancelled `estop_clear` that already opened the latch leaves it open without
 an `estop_clear` frame on the calls topic.
-Deleting the file and restarting the daemon clears the e-stop under either
-`limits.estop_clear` value.
+Under RCP 1, deleting the file and restarting the daemon clears the e-stop
+under either `limits.estop_clear` value (under RCP 2 it never releases the
+latch; see [RCP version switch](#rcp-version-switch)).
 
 ## Receipts
 
@@ -605,7 +638,7 @@ cancels any pre-clear `estop` retries, and sends `estop_clear` to rcpd. If
 removing or syncing `estop.latch` fails, the e-stop stays engaged. If rcpd runs
 under `limits.estop_clear: operator`, rcpd refuses `estop_clear` and its own
 latch must still be cleared locally by deleting `<receipts>.estop` and
-restarting rcpd. rcpd's latch holds across rcpd restarts through that file. If
+restarting rcpd (under RCP 1; deleting the file never releases RCP 2). rcpd's latch holds across rcpd restarts through that file. If
 rcpd cannot write the file, it logs an error and its e-stop may not survive an
 rcpd restart: after one, engage the e-stop again. While the ops latch is clear,
 `estop_clear` reaches rcpd like any other tool call. Clients that talk to rcpd
