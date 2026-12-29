@@ -634,6 +634,25 @@ fn a_dangling_default_body_link_counts_as_present_and_refuses_startup() {
 #[cfg(unix)]
 #[test]
 #[serial]
+fn a_dangling_default_body_directory_link_refuses_startup() {
+    let (dir, _, manifest, receipts, _) = env("dangling_body_dir", "");
+    std::os::unix::fs::symlink("missing-dir", dir.path().join("body")).unwrap();
+    assert_body_startup_refusal(&manifest, &receipts, "2", "body", "cannot read");
+
+    // A directory link whose target exists still loads the default Body.
+    let (dir, _, manifest, _, _) = env("linked_body_dir", "");
+    let release = dir.path().join("release");
+    std::fs::create_dir(&release).unwrap();
+    std::fs::write(release.join("robot-card.yaml"), BODY_CARD).unwrap();
+    std::fs::write(release.join("robot.urdf"), BODY_URDF).unwrap();
+    std::os::unix::fs::symlink("release", dir.path().join("body")).unwrap();
+    let loaded = RcpManifest::load_full_for(&manifest, Rcp::V2).unwrap();
+    assert!(loaded.body.is_some());
+}
+
+#[cfg(unix)]
+#[test]
+#[serial]
 fn default_body_links_to_regular_files_build_the_body_oracle_twice() {
     // docs/rcp.md: The Body (RCP 2, experimental) and Body JSON.
     let (dir, _, manifest, _, _) = env("linked_body", "");
@@ -1039,6 +1058,50 @@ fn rcp2_operator_clear_refusal_precedes_body_source_errors() {
     assert_ne!(out.status.code(), Some(0));
     assert_ne!(stderr_lines(&out), vec![OP_REFUSAL]);
     assert!(String::from_utf8_lossy(&out.stderr).contains("missing-card.yaml"));
+}
+
+/// The Body refusal comes before graph resolution, and a graph error still comes before the operator-clear refusal.
+#[test]
+#[serial]
+fn body_refusal_precedes_graph_errors_and_graph_errors_precede_operator_clear() {
+    let missing_body = "body: {card: body/missing-card.yaml, urdf: body/missing.urdf}\n";
+
+    // Agent mode: a missing Body and a missing graph report the Body file.
+    let (_d, _, m, r, _) = env(
+        "agent_body_graph",
+        &format!("graph: missing-graph.yaml\n{missing_body}"),
+    );
+    let out = run_bin(&m, &r, "2");
+    let err = String::from_utf8_lossy(&out.stderr);
+    assert_ne!(out.status.code(), Some(0));
+    assert!(err.contains("missing-card.yaml"), "{err}");
+    assert!(!err.contains("missing-graph.yaml"), "{err}");
+
+    // Operator mode with a valid Body and a missing graph: the graph error, as on main.
+    let (dir, _, m, r, _) = env(
+        "op_graph",
+        "graph: missing-graph.yaml\nlimits:\n  estop_clear: operator\n",
+    );
+    let body = dir.path().join("body");
+    std::fs::create_dir(&body).unwrap();
+    std::fs::write(body.join("robot-card.yaml"), BODY_CARD).unwrap();
+    std::fs::write(body.join("robot.urdf"), BODY_URDF).unwrap();
+    let out = run_bin(&m, &r, "2");
+    let err = String::from_utf8_lossy(&out.stderr);
+    assert_ne!(stderr_lines(&out), vec![OP_REFUSAL]);
+    assert!(err.contains("cannot read graph"), "{err}");
+    assert!(err.contains("missing-graph.yaml"), "{err}");
+
+    // Operator mode with a missing Body and a missing graph: the Body error, not the operator refusal.
+    let (_d, _, m, r, _) = env(
+        "op_body_graph",
+        &format!("graph: missing-graph.yaml\nlimits:\n  estop_clear: operator\n{missing_body}"),
+    );
+    let out = run_bin(&m, &r, "2");
+    let err = String::from_utf8_lossy(&out.stderr);
+    assert_ne!(stderr_lines(&out), vec![OP_REFUSAL]);
+    assert!(err.contains("missing-card.yaml"), "{err}");
+    assert!(!err.contains("missing-graph.yaml"), "{err}");
 }
 
 /// docs/rcp.md, RCP version switch: under RCP 1, `--http` without a token refuses with the

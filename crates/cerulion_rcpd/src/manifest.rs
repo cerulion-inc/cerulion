@@ -229,31 +229,6 @@ pub struct LoadedManifest {
     pub body: Option<Arc<BodyView>>,
 }
 
-impl LoadedManifest {
-    /// Resolve the Body sources returned by [`RcpManifest::load_before_body`].
-    ///
-    /// # Errors
-    ///
-    /// A Body error if the section or a source is invalid.
-    pub fn with_body_sources(
-        mut self,
-        path: &Path,
-        rcp: Rcp,
-        section: Option<serde_yaml::Value>,
-    ) -> Result<Self, RcpdError> {
-        let base = path.parent().unwrap_or_else(|| Path::new(""));
-        let body = resolve_body(path, base, section, rcp)?;
-        if body.is_some() && self.tools.iter().any(|tool| tool.name == DESCRIBE_ROBOT) {
-            return Err(body_error(
-                path,
-                "`describe_robot` is built in and cannot be declared with a Body",
-            ));
-        }
-        self.body = body.map(Arc::new);
-        Ok(self)
-    }
-}
-
 /// The manifest as the one-shot commands (`jev`, `--verify-bag`) load it:
 /// [`RcpManifest::load_settings`].
 #[derive(Debug, Clone, PartialEq)]
@@ -328,6 +303,14 @@ fn resolve_body(
         return BodyView::load(base, &paths.card, &paths.urdf).map(Some);
     }
 
+    // A dangling link named `body` hides both default files, which would
+    // otherwise look absent and start without a Body.
+    let body_dir = base.join("body");
+    if std::fs::symlink_metadata(&body_dir).is_ok_and(|meta| meta.file_type().is_symlink())
+        && std::fs::metadata(&body_dir).is_err()
+    {
+        return Err(body_error(&body_dir, "cannot read"));
+    }
     // A link counts as present even when its target is gone, so a broken
     // link fails the load instead of starting without a Body.
     let exists = |name| {
@@ -429,42 +412,21 @@ impl RcpManifest {
         })
     }
 
-    /// Load the manifest without resolving the Body sources, and return the
-    /// `body` section so the caller can resolve it later with
-    /// [`LoadedManifest::with_body_sources`]. Under RCP 1 a `body` key is
-    /// refused here, as [`Self::load_full_for`] refuses it.
+    /// Whether a failed RCP 2 load should still be the operator-clear refusal.
     ///
-    /// # Errors
-    ///
-    /// As [`Self::load`], or the RCP 1 `body` refusal.
-    pub fn load_before_body(
-        path: &Path,
-        rcp: Rcp,
-    ) -> Result<(LoadedManifest, Option<serde_yaml::Value>), RcpdError> {
-        let mut manifest = Self::read(path)?;
-        let section = manifest.body.take();
-        if !rcp.is_v2() && section.is_some() {
-            return Err(body_error(path, BODY_REQUIRES_RCP2));
+    /// Loads the manifest without its Body sources, as main does. True only
+    /// when that load succeeds and `limits.estop_clear` is `operator`.
+    /// Agent mode returns false after reading the manifest and does not
+    /// resolve the graph.
+    pub fn operator_clear_without_body(path: &Path) -> bool {
+        let Ok(manifest) = Self::read(path) else {
+            return false;
+        };
+        if manifest.limits.estop_clear != EstopClear::Operator {
+            return false;
         }
-        let journal = manifest.journal.clone();
-        let limits = manifest.limits;
-        let state = manifest.state.clone();
-        let tools = manifest.tools.clone();
-        let eyes = manifest.eyes.clone();
         let base = path.parent().unwrap_or_else(|| Path::new(""));
-        let identity = manifest.resolve(base)?;
-        Ok((
-            LoadedManifest {
-                identity,
-                journal,
-                limits,
-                state,
-                tools,
-                eyes,
-                body: None,
-            },
-            section,
-        ))
+        manifest.resolve(base).is_ok()
     }
 
     /// Load the manifest for a one-shot command (`jev`, `--verify-bag`).
