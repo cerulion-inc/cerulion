@@ -67,21 +67,6 @@ class GlBackend(unittest.TestCase):
             self.assertEqual(world.gl_backend(headless, system, environ), want, (headless, system, environ))
 
 
-class ApplySetpoints(unittest.TestCase):
-    def test_a_frame_with_any_non_finite_position_is_refused_whole(self):
-        actuator = [2, 0, 3, 1]
-        for bad in (float("nan"), float("inf"), float("-inf")):
-            ctrl = [0.25, -0.5, 1.0, 0.75]
-            self.assertFalse(world.apply_setpoints(ctrl, actuator, [(1, 0.4), (0, bad)]))
-            self.assertEqual(ctrl, [0.25, -0.5, 1.0, 0.75])
-
-    def test_a_frame_with_all_finite_positions_updates_each_joint(self):
-        ctrl = [0.25, -0.5, 1.0, 0.75]
-        actuator = [2, 0, 3, 1]
-        self.assertTrue(world.apply_setpoints(ctrl, actuator, [(1, 0.4), (3, -0.2)]))
-        self.assertEqual(ctrl, [0.4, -0.2, 1.0, 0.75])
-
-
 def read_exactly(sock, n):
     """`n` bytes from `sock`, however the stream splits them."""
     buf = bytearray()
@@ -172,40 +157,43 @@ class HeadlessRun(unittest.TestCase):
         self.assertAlmostEqual(pan[-1], 0.5, delta=0.02)
         self.assertEqual(proc.returncode, 0)
 
-    def test_a_non_finite_setpoint_frame_is_refused_whole_in_the_worker_loop(self):
+    def test_a_non_finite_setpoint_frame_ends_the_worker_with_exit_2(self):
         ours, theirs = socket.socketpair()
         ours.settimeout(30)
         proc = subprocess.Popen(
             [sys.executable, "-B", "-I", "nodes/mujoco_world/worker/world.py", "--scene", "scene/kitchen.xml",
              "--urdf", "body/robot.urdf", "--front-camera", "front", "--wrist-camera", "wrist_cam", "--headless"],
-            stdin=theirs, stdout=theirs, cwd=WORKSPACE)
+            stdin=theirs, stdout=theirs, stderr=subprocess.PIPE, cwd=WORKSPACE)
         theirs.close()
+        kinds = []
+        pan, lift = [], []
         try:
             kind, _ = read_frame(ours)
             self.assertEqual(kind, "H")
-            # Finite setpoint for shoulder_pan (joint 0), followed by frames pairing
-            # NaN/+inf on joint 0 with a finite target on shoulder_lift (joint 1).
+            # shoulder_pan to 0.5, then a frame pairing NaN on joint 0 with 0.5 on shoulder_lift.
             ours.sendall(b"\x0b\x00\x00\x00S\x01\x00" + struct.pack("<d", 0.5))
-            for bad in (float("nan"), float("inf")):
-                body = b"\x02\x00" + struct.pack("<d", bad) + b"\x01" + struct.pack("<d", 0.5)
-                ours.sendall(struct.pack("<IB", len(body) + 1, ord("S")) + body)
-            pan, lift = [], []
-            last_t = 0
-            while last_t < 1_500_000_000:
-                kind, body = read_frame(ours)
+            body = b"\x02\x00" + struct.pack("<d", float("nan")) + b"\x01" + struct.pack("<d", 0.5)
+            ours.sendall(struct.pack("<IB", len(body) + 1, ord("S")) + body)
+            while True:
+                try:
+                    kind, frame = read_frame(ours)
+                except AssertionError:
+                    break
+                kinds.append(kind)
                 if kind == "J":
-                    last_t = struct.unpack_from("<Q", body)[0]
-                    pan.append(struct.unpack_from("<d", body, 9)[0])
-                    lift.append(struct.unpack_from("<d", body, 9 + 24)[0])
+                    pan.append(struct.unpack_from("<d", frame, 9)[0])
+                    lift.append(struct.unpack_from("<d", frame, 9 + 24)[0])
         finally:
             ours.close()
+            err = proc.stderr.read().decode()
+            proc.stderr.close()
             proc.wait(10)
-        self.assertTrue(math.isfinite(pan[-1]), pan[-1])
-        self.assertAlmostEqual(pan[-1], 0.5, delta=0.05)
-        self.assertTrue(math.isfinite(lift[-1]), lift[-1])
+        self.assertNotIn("B", kinds)
+        self.assertEqual(proc.returncode, 2, err)
+        self.assertIn("not finite", err)
+        self.assertTrue(pan)
+        self.assertTrue(all(math.isfinite(x) for x in pan + lift))
         self.assertAlmostEqual(lift[-1], lift[0], delta=0.05)
-        self.assertEqual(proc.returncode, 0)
-
 
 if __name__ == "__main__":
     unittest.main()

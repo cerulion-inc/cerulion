@@ -18,7 +18,6 @@ The protocol is in wire.py.
 """
 
 import argparse
-import math
 import os
 import platform
 import queue
@@ -235,18 +234,6 @@ def load(mujoco, args):
     return m, d, robot, camera_ids
 
 
-def apply_setpoints(ctrl, actuator, frame):
-    """Apply one setpoint frame to `ctrl` all or nothing.
-
-    Returns True when every position is finite and applied, False when any
-    entry is non-finite (leaving `ctrl` unchanged)."""
-    if not all(math.isfinite(position) for _, position in frame):
-        return False
-    for joint, position in frame:
-        ctrl[actuator[joint]] = position
-    return True
-
-
 def run(sock, args):
     import mujoco
 
@@ -273,7 +260,6 @@ def run(sock, args):
     step = 0
     next_joint = next_truth = next_camera = 0
     late_restarts = 0
-    refused_frames = 0
     reason = "the node closed the socket"
     bye = None
     period_s = timestep_ns / 1e9
@@ -301,10 +287,8 @@ def run(sock, args):
                 break
             if data:
                 for frame in reader.feed(data):
-                    if not apply_setpoints(d.ctrl, robot.actuator, frame):
-                        if refused_frames == 0:
-                            log("refusing setpoint frame with a non-finite position; keeping previous joint targets")
-                        refused_frames += 1
+                    for joint, position in frame:
+                        d.ctrl[robot.actuator[joint]] = position
 
             mujoco.mj_step(m, d)
             step += 1
@@ -332,7 +316,7 @@ def run(sock, args):
             viewer.close()
     log(f"exiting: {reason}; {step} steps ({step * timestep_ns / 1e9:.2f} s simulated), "
         f"{late_restarts} pacer restarts, {cameras.skipped} camera snapshots skipped, "
-        f"{sender.dropped} frames dropped, {refused_frames} setpoint frames refused")
+        f"{sender.dropped} frames dropped")
 
 
 def take_protocol_fd():
