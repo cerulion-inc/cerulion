@@ -1978,6 +1978,10 @@ impl EstopFallbackGuard {
         Some(Self { slot })
     }
 
+    fn seq(&self) -> u64 {
+        self.slot.seq
+    }
+
     fn body_timeout(&self) -> Duration {
         #[cfg(test)]
         {
@@ -2086,6 +2090,20 @@ impl FallbackReplyKind {
     }
 }
 
+fn fallback_reply_for(
+    status: FallbackStatus,
+    kind: FallbackReplyKind,
+    persisted: bool,
+) -> (i64, &'static str) {
+    match (status, persisted) {
+        (FallbackStatus::Pending, true) => (UPSTREAM_CODE, kind.pending_persisted()),
+        (FallbackStatus::Pending, false) => (UPSTREAM_CODE, kind.pending_unpersisted()),
+        (FallbackStatus::Unavailable, true) => (UPSTREAM_CODE, kind.unavailable_persisted()),
+        (FallbackStatus::Unavailable, false) => (UPSTREAM_CODE, kind.unavailable_unpersisted()),
+        (FallbackStatus::Superseded, _) => (DENIED_CODE, ESTOP_SUPERSEDED_REFUSAL),
+    }
+}
+
 /// Single choke point for every RCP `estop` fallback reply. Any reply claiming
 /// the ops e-stop is engaged waits up to `wait_bound` for `estop.latch`
 /// persistence, rechecks `is_generation_cleared(seq)` afterward, and reports an
@@ -2111,13 +2129,7 @@ async fn resolve_estop_fallback_reply(
     if lease.is_generation_cleared(seq) {
         return (DENIED_CODE, ESTOP_SUPERSEDED_REFUSAL);
     }
-    match (status, persisted) {
-        (FallbackStatus::Pending, true) => (UPSTREAM_CODE, kind.pending_persisted()),
-        (FallbackStatus::Pending, false) => (UPSTREAM_CODE, kind.pending_unpersisted()),
-        (FallbackStatus::Unavailable, true) => (UPSTREAM_CODE, kind.unavailable_persisted()),
-        (FallbackStatus::Unavailable, false) => (UPSTREAM_CODE, kind.unavailable_unpersisted()),
-        (FallbackStatus::Superseded, _) => (DENIED_CODE, ESTOP_SUPERSEDED_REFUSAL),
-    }
+    fallback_reply_for(status, kind, persisted)
 }
 
 fn resolve_estop_fallback_reply_now(
@@ -2136,13 +2148,7 @@ fn resolve_estop_fallback_reply_now(
     if lease.is_generation_cleared(seq) {
         return (DENIED_CODE, ESTOP_SUPERSEDED_REFUSAL);
     }
-    match (status, persisted) {
-        (FallbackStatus::Pending, true) => (UPSTREAM_CODE, kind.pending_persisted()),
-        (FallbackStatus::Pending, false) => (UPSTREAM_CODE, kind.pending_unpersisted()),
-        (FallbackStatus::Unavailable, true) => (UPSTREAM_CODE, kind.unavailable_persisted()),
-        (FallbackStatus::Unavailable, false) => (UPSTREAM_CODE, kind.unavailable_unpersisted()),
-        (FallbackStatus::Superseded, _) => (DENIED_CODE, ESTOP_SUPERSEDED_REFUSAL),
-    }
+    fallback_reply_for(status, kind, persisted)
 }
 
 /// Bounded per-stream set of deferred `estop` fallback replies waiting on
@@ -2333,7 +2339,7 @@ async fn serve_session(
     let (frame_tx, mut frames) = mpsc::channel::<Result<ReadFrame, cerulion_link::LinkError>>(1);
     let reader_rcpd = plane.rcpd_estop.clone();
     let reader_pending = pending_reads.clone();
-    let _reader = AbortOnDrop(Some(tokio::spawn(async move {
+    let reader = AbortOnDrop(Some(tokio::spawn(async move {
         loop {
             match read_frame(&mut recv, MAX_REQUEST_FRAME).await {
                 Ok(bytes) => {
@@ -2388,37 +2394,17 @@ async fn serve_session(
             }
             () = tokio::time::sleep_until(deadline), if lost_at.is_some() => break,
         };
-        if closing.load(Ordering::Acquire) || out.is_closed() {
-            admit_estop_on_close(&plane, &device_key, &caller, read_frame).await;
-            while let Ok(Ok(extra)) = frames.try_recv() {
-                admit_estop_on_close(&plane, &device_key, &caller, extra).await;
-            }
-            break;
-        }
         #[cfg(test)]
         plane.before_engage_for_test().await;
+        if closing.load(Ordering::Acquire) || out.is_closed() {
+            admit_estop_on_close(&plane, &device_key, &caller, read_frame).await;
+            break;
+        }
         let ReadFrame {
             bytes: frame,
             in_flight: mut estop_in_flight,
             _pending_read,
         } = read_frame;
-        if closing.load(Ordering::Acquire) || out.is_closed() {
-            admit_estop_on_close(
-                &plane,
-                &device_key,
-                &caller,
-                ReadFrame {
-                    bytes: frame,
-                    in_flight: estop_in_flight,
-                    _pending_read,
-                },
-            )
-            .await;
-            while let Ok(Ok(extra)) = frames.try_recv() {
-                admit_estop_on_close(&plane, &device_key, &caller, extra).await;
-            }
-            break;
-        }
         let message = match classify_message(&frame) {
             Ok(m) => m,
             Err(refusal) => {
@@ -2523,12 +2509,11 @@ async fn serve_session(
             if let Some(mut guard) = estop_fallback.take() {
                 let status = guard.trigger();
                 if let Some(id) = message.id {
-                    let seq = estop_gen.map_or(0, |(_, s)| s);
                     deferred_replies.send(
                         &plane,
                         &out,
                         id,
-                        seq,
+                        guard.seq(),
                         status,
                         FallbackReplyKind::NoUpstream,
                     );
@@ -2564,12 +2549,11 @@ async fn serve_session(
                     if let Some(mut guard) = estop_fallback.take() {
                         let status = guard.trigger();
                         if let Some(id) = message.id {
-                            let seq = estop_gen.map_or(0, |(_, s)| s);
                             deferred_replies.send(
                                 &plane,
                                 &out,
                                 id,
-                                seq,
+                                guard.seq(),
                                 status,
                                 FallbackReplyKind::InFlight,
                             );
@@ -2631,6 +2615,17 @@ async fn serve_session(
                 "notifications/initialized" => initialized = true,
                 _ => {}
             }
+        }
+    }
+    // Stop the reader and drain any already-read frames before joining the
+    // forwarder and waiting out the session drain, so no reader-held
+    // `InFlightGuard` or `PendingReadGuard` outlives the read loop and no
+    // queued `estop` is silently dropped.
+    drop(reader);
+    frames.close();
+    while let Ok(item) = frames.try_recv() {
+        if let Ok(extra) = item {
+            admit_estop_on_close(&plane, &device_key, &caller, extra).await;
         }
     }
     // The desk sent its last message: the forwarder sends what the reader
@@ -3096,15 +3091,19 @@ async fn forward(
     let response = match head {
         Ok(Ok(r)) => r,
         Ok(Err(NoHead::AlreadyHandedOff(status))) => {
-            drop(estop_fallback);
-            let (code, text) = resolve_estop_fallback_reply(
-                &check.plane.lease,
-                estop_seq.unwrap_or(0),
-                status,
-                FallbackReplyKind::ForwardFailed,
-                persist_wait,
-            )
-            .await;
+            let seq = estop_fallback.take().map(|g| g.seq()).or(estop_seq);
+            let (code, text) = if let Some(seq) = seq {
+                resolve_estop_fallback_reply(
+                    &check.plane.lease,
+                    seq,
+                    status,
+                    FallbackReplyKind::ForwardFailed,
+                    persist_wait,
+                )
+                .await
+            } else {
+                (UPSTREAM_CODE, "rcpd did not answer this request")
+            };
             send_error(code, text).await;
             return None;
         }
@@ -3126,7 +3125,7 @@ async fn forward(
                 let status = guard.trigger();
                 resolve_estop_fallback_reply(
                     &check.plane.lease,
-                    estop_seq.unwrap_or(0),
+                    guard.seq(),
                     status,
                     FallbackReplyKind::ForwardFailed,
                     persist_wait,
@@ -3143,7 +3142,7 @@ async fn forward(
                 let status = guard.trigger();
                 resolve_estop_fallback_reply(
                     &check.plane.lease,
-                    estop_seq.unwrap_or(0),
+                    guard.seq(),
                     status,
                     FallbackReplyKind::ForwardFailed,
                     persist_wait,
@@ -3179,7 +3178,7 @@ async fn forward(
             if let Some(fb) = guard.trigger_once() {
                 let (code, text) = resolve_estop_fallback_reply(
                     &check.plane.lease,
-                    estop_seq.unwrap_or(0),
+                    guard.seq(),
                     fb,
                     FallbackReplyKind::BodyFailed {
                         unavailable: "rcpd did not answer this request",
@@ -3198,21 +3197,25 @@ async fn forward(
             let fb = guard.trigger();
             resolve_estop_fallback_reply(
                 &check.plane.lease,
-                estop_seq.unwrap_or(0),
+                guard.seq(),
                 fb,
                 FallbackReplyKind::SessionLost,
                 persist_wait,
             )
             .await
         } else if class == RcpClass::Estop {
-            resolve_estop_fallback_reply(
-                &check.plane.lease,
-                estop_seq.unwrap_or(0),
-                FallbackStatus::Unavailable,
-                FallbackReplyKind::SessionLost,
-                persist_wait,
-            )
-            .await
+            if let Some(seq) = estop_seq {
+                resolve_estop_fallback_reply(
+                    &check.plane.lease,
+                    seq,
+                    FallbackStatus::Unavailable,
+                    FallbackReplyKind::SessionLost,
+                    persist_wait,
+                )
+                .await
+            } else {
+                (UPSTREAM_CODE, ESTOP_SESSION_LOST)
+            }
         } else {
             (UPSTREAM_CODE, SESSION_LOST)
         };
@@ -3225,7 +3228,7 @@ async fn forward(
             let fb = guard.trigger();
             resolve_estop_fallback_reply(
                 &check.plane.lease,
-                estop_seq.unwrap_or(0),
+                guard.seq(),
                 fb,
                 FallbackReplyKind::HttpRejected,
                 persist_wait,

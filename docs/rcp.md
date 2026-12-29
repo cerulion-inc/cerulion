@@ -660,7 +660,8 @@ delivery to rcpd is pending). If a newer `clear-estop` lands during the wait,
 the reply returns the superseded refusal and a late write never resurrects the
 cleared latch. Graceful teardown waits (bounded) for already-read RCP `estop`
 frames to finish admission and for scheduled `estop.latch` writes to finish
-after draining rcpd delivery. If `estop.latch` is present at startup but corrupt, truncated,
+after draining rcpd delivery.
+If `estop.latch` is present at startup but corrupt, truncated,
 unreadable, oversized or not a regular file, `cerulion-remoted` logs a warning
 and starts with the e-stop engaged (fail closed), and syncs that engaged state
 to rcpd. To clear the ops latch, an operator or owner from a non-cloud device

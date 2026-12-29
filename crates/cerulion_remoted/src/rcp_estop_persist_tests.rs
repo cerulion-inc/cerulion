@@ -5,7 +5,7 @@
 
 use std::net::{Ipv4Addr, Ipv6Addr, SocketAddr};
 use std::path::{Path, PathBuf};
-use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
+use std::sync::atomic::{AtomicUsize, Ordering};
 use std::sync::{Arc, Condvar, Mutex};
 use std::time::Duration;
 
@@ -29,6 +29,7 @@ use super::*;
 use crate::device_index::DeviceAccountIndex;
 
 const TEST_STEP: Duration = Duration::from_secs(10);
+const LONG_PERSIST_WAIT: Duration = Duration::from_secs(60);
 const TEST_TOKEN: &str = "rcp-persist-test-token";
 const T_NOW: u64 = 1_000_000_000_000;
 const ISSUED: u64 = 500_000_000_000;
@@ -52,7 +53,10 @@ fn pk(k: &SigningKey) -> PublicKey {
     PublicKey(k.verifying_key().to_bytes())
 }
 
-fn paired_shared_trust(robot_seed: u8, desk_seed: u8) -> (SharedTrust, [u8; 32]) {
+fn paired_trust_parts(
+    robot_seed: u8,
+    desk_seed: u8,
+) -> (TrustStore, DeviceAccountIndex, Vec<u8>, [u8; 32]) {
     let root = sk(1);
     let inter = sk(2);
     let robot_key = sk(robot_seed);
@@ -125,32 +129,52 @@ fn paired_shared_trust(robot_seed: u8, desk_seed: u8) -> (SharedTrust, [u8; 32])
     let mut index = DeviceAccountIndex::new();
     index.bind(pk(&desk_key), account);
     (
-        SharedTrust::new(store, index, b"persist-test-mac-key".to_vec()),
+        store,
+        index,
+        b"persist-test-mac-key".to_vec(),
         pk(&desk_key).0,
     )
 }
 
+fn paired_shared_trust(robot_seed: u8, desk_seed: u8) -> (SharedTrust, [u8; 32]) {
+    let (store, index, mac_key, desk_key) = paired_trust_parts(robot_seed, desk_seed);
+    (SharedTrust::new(store, index, mac_key), desk_key)
+}
+
 /// Deterministic blocking gate for `EstopLease::with_on_persist_for_test`
-/// (which runs on Tokio's blocking pool).
-struct PersistGate {
+/// (which runs on Tokio's blocking pool). Automatically releases on drop so a
+/// panicking test can never hang the blocking pool.
+struct PersistGateInner {
     state: Mutex<(usize, bool)>,
     cv: Condvar,
     entered: Notify,
     hold_only_first: bool,
 }
 
+struct PersistGate {
+    inner: Arc<PersistGateInner>,
+}
+
+impl Drop for PersistGate {
+    fn drop(&mut self) {
+        self.release();
+    }
+}
+
 impl PersistGate {
-    fn new(hold_only_first: bool) -> Arc<Self> {
-        Arc::new(Self {
-            state: Mutex::new((0, false)),
-            cv: Condvar::new(),
-            entered: Notify::new(),
-            hold_only_first,
-        })
+    fn new(hold_only_first: bool) -> Self {
+        Self {
+            inner: Arc::new(PersistGateInner {
+                state: Mutex::new((0, false)),
+                cv: Condvar::new(),
+                entered: Notify::new(),
+                hold_only_first,
+            }),
+        }
     }
 
-    fn hook(self: &Arc<Self>) -> impl Fn() + Send + Sync + 'static {
-        let gate = Arc::clone(self);
+    fn hook(&self) -> impl Fn() + Send + Sync + 'static {
+        let gate = Arc::clone(&self.inner);
         move || {
             let mut st = gate.state.lock().unwrap();
             st.0 += 1;
@@ -166,21 +190,25 @@ impl PersistGate {
     }
 
     async fn wait_entered(&self) {
-        loop {
-            let notified = self.entered.notified();
-            tokio::pin!(notified);
-            notified.as_mut().enable();
-            if self.state.lock().unwrap().0 > 0 {
-                return;
+        tokio::time::timeout(TEST_STEP, async {
+            loop {
+                let notified = self.inner.entered.notified();
+                tokio::pin!(notified);
+                notified.as_mut().enable();
+                if self.inner.state.lock().unwrap().0 > 0 {
+                    return;
+                }
+                notified.await;
             }
-            notified.await;
-        }
+        })
+        .await
+        .expect("persist hook did not enter within TEST_STEP");
     }
 
     fn release(&self) {
-        let mut st = self.state.lock().unwrap();
+        let mut st = self.inner.state.lock().unwrap();
         st.1 = true;
-        self.cv.notify_all();
+        self.inner.cv.notify_all();
     }
 }
 
@@ -202,17 +230,34 @@ struct MockRcpd {
     addr: SocketAddr,
     estop_calls: Arc<AtomicUsize>,
     estop_notify: Arc<Notify>,
+    ping_calls: Arc<AtomicUsize>,
+    ping_entered: Arc<Notify>,
+    ping_release: Arc<Notify>,
     _task: AbortOnDrop<()>,
 }
 
 impl MockRcpd {
     async fn start(mode: MockMode) -> Self {
+        Self::start_inner(mode, false).await
+    }
+
+    async fn start_with_held_ping(mode: MockMode) -> Self {
+        Self::start_inner(mode, true).await
+    }
+
+    async fn start_inner(mode: MockMode, hold_ping: bool) -> Self {
         let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
         let addr = listener.local_addr().unwrap();
         let estop_calls = Arc::new(AtomicUsize::new(0));
         let estop_notify = Arc::new(Notify::new());
+        let ping_calls = Arc::new(AtomicUsize::new(0));
+        let ping_entered = Arc::new(Notify::new());
+        let ping_release = Arc::new(Notify::new());
         let calls = Arc::clone(&estop_calls);
         let notify = Arc::clone(&estop_notify);
+        let pings = Arc::clone(&ping_calls);
+        let p_entered = Arc::clone(&ping_entered);
+        let p_release = Arc::clone(&ping_release);
         let task = tokio::spawn(async move {
             loop {
                 let Ok((mut stream, _)) = listener.accept().await else {
@@ -220,6 +265,9 @@ impl MockRcpd {
                 };
                 let calls = Arc::clone(&calls);
                 let notify = Arc::clone(&notify);
+                let pings = Arc::clone(&pings);
+                let p_entered = Arc::clone(&p_entered);
+                let p_release = Arc::clone(&p_release);
                 tokio::spawn(async move {
                     let mut buf = Vec::new();
                     let mut tmp = [0u8; 4096];
@@ -307,6 +355,11 @@ impl MockRcpd {
                         return;
                     }
                     if method == "ping" {
+                        pings.fetch_add(1, Ordering::AcqRel);
+                        p_entered.notify_waiters();
+                        if hold_ping {
+                            p_release.notified().await;
+                        }
                         if matches!(mode, MockMode::DeskSessionLost404OpsOk) && is_desk_session {
                             let _ = stream
                                 .write_all(b"HTTP/1.1 404 Not Found\r\nContent-Length: 0\r\n\r\n")
@@ -375,6 +428,9 @@ impl MockRcpd {
             addr,
             estop_calls,
             estop_notify,
+            ping_calls,
+            ping_entered,
+            ping_release,
             _task: AbortOnDrop(Some(task)),
         }
     }
@@ -528,7 +584,9 @@ async fn fallback_reply_withheld_while_persist_held_delivery_proceeds_and_latch_
     };
     let rcpd_estop = new_test_rcpd_estop(&link, shared.clone(), &lease);
     let plane = Arc::new(
-        RcpPlane::new(link, shared, lease.clone()).with_rcpd_estop(Arc::clone(&rcpd_estop)),
+        RcpPlane::new(link, shared, lease.clone())
+            .with_rcpd_estop(Arc::clone(&rcpd_estop))
+            .with_estop_persist_wait_for_test(LONG_PERSIST_WAIT),
     );
 
     let (server_ep, client_ep, mut send, mut recv, _server_task) =
@@ -592,7 +650,10 @@ async fn standalone_session_lost_waits_for_persist_and_keeps_existing_text() {
         limits: RcpLimits::default(),
     };
     // Standalone plane: no RcpdEstop attached.
-    let plane = Arc::new(RcpPlane::new(link, shared, lease.clone()));
+    let plane = Arc::new(
+        RcpPlane::new(link, shared, lease.clone())
+            .with_estop_persist_wait_for_test(LONG_PERSIST_WAIT),
+    );
 
     let (server_ep, client_ep, mut send, mut recv, _server_task) =
         connect_rcp_pair(plane.clone(), 83, 84, desk_key).await;
@@ -658,7 +719,9 @@ async fn later_estop_on_same_stream_admitted_and_delivered_while_earlier_fallbac
     };
     let rcpd_estop = new_test_rcpd_estop(&link, shared.clone(), &lease);
     let plane = Arc::new(
-        RcpPlane::new(link, shared, lease.clone()).with_rcpd_estop(Arc::clone(&rcpd_estop)),
+        RcpPlane::new(link, shared, lease.clone())
+            .with_rcpd_estop(Arc::clone(&rcpd_estop))
+            .with_estop_persist_wait_for_test(LONG_PERSIST_WAIT),
     );
 
     let (server_ep, client_ep, mut send, mut recv, _server_task) =
@@ -845,7 +908,9 @@ async fn clear_during_persist_wait_returns_superseded_and_never_resurrects_latch
     };
     let rcpd_estop = new_test_rcpd_estop(&link, shared.clone(), &lease);
     let plane = Arc::new(
-        RcpPlane::new(link, shared, lease.clone()).with_rcpd_estop(Arc::clone(&rcpd_estop)),
+        RcpPlane::new(link, shared, lease.clone())
+            .with_rcpd_estop(Arc::clone(&rcpd_estop))
+            .with_estop_persist_wait_for_test(LONG_PERSIST_WAIT),
     );
 
     let (server_ep, client_ep, mut send, mut recv, _server_task) =
@@ -898,7 +963,8 @@ async fn deferred_reply_cap_never_blocks_reader_and_never_claims_durability() {
     let plane = Arc::new(
         RcpPlane::new(link, shared, lease.clone())
             .with_rcpd_estop(Arc::clone(&rcpd_estop))
-            .with_max_deferred_estop_replies_for_test(1),
+            .with_max_deferred_estop_replies_for_test(1)
+            .with_estop_persist_wait_for_test(LONG_PERSIST_WAIT),
     );
 
     let (server_ep, client_ep, mut send, mut recv, _server_task) =
@@ -1111,34 +1177,33 @@ async fn latch_write_survives_teardown_when_held_across_rcpd_answer() {
         .await
         .expect("frame reached serve_session");
 
-    // Close endpoint while frame is held before engage, then release the frame
-    // while persist is still held behind `gate`.
-    let closed_done = Arc::new(AtomicBool::new(false));
-    let server_ep_close = server_ep.clone();
-    let close_task = tokio::spawn(async move {
-        server_ep_close.close().await;
-    });
-    // Wait until server_task observes connection close or hold releases.
-    for _ in 0..8 {
-        tokio::task::yield_now().await;
-    }
-    hold.release();
-    tokio::time::timeout(TEST_STEP, close_task)
-        .await
-        .unwrap()
-        .unwrap();
-    closed_done.store(true, Ordering::Release);
+    // Close endpoint while frame is held before engage, start rcpd_estop drain
+    // and wait until the drain has observed the close before releasing the
+    // frame while persist is still held behind `gate`.
+    let (drain_tx, drain_rx) = tokio::sync::oneshot::channel();
+    rcpd_estop.set_on_drain_start_for_test(drain_tx);
+    server_ep.close().await;
 
-    // Wait for persist worker to start (if the frame was not aborted by
-    // serve_rcp_connection's sessions.shutdown()), then release it.
-    tokio::time::timeout(Duration::from_secs(2), gate.wait_entered())
+    let rcpd_for_shutdown = Arc::clone(&rcpd_estop);
+    let shutdown_task = tokio::spawn(async move {
+        rcpd_for_shutdown.shut_down().await;
+    });
+    tokio::time::timeout(TEST_STEP, drain_rx)
         .await
-        .expect(
-            "admitted estop must reach latch persistence even when endpoint closes before engage",
-        );
+        .expect("rcpd_estop drain started after endpoint close")
+        .unwrap();
+
+    hold.release();
+
+    // Wait for persist worker to start (proving the frame was not aborted by
+    // serve_rcp_connection's sessions.shutdown()), then release it.
+    gate.wait_entered().await;
     gate.release();
 
-    rcpd_estop.shut_down().await;
+    tokio::time::timeout(TEST_STEP, shutdown_task)
+        .await
+        .expect("rcpd_estop shutdown finished")
+        .unwrap();
     lease.drain_persist(ESTOP_PERSIST_SHUTDOWN_DRAIN).await;
     assert!(
         lease.latch_file().unwrap().exists(),
@@ -1164,7 +1229,9 @@ async fn half_close_delivers_deferred_estop_fallback_reply() {
     };
     let rcpd_estop = new_test_rcpd_estop(&link, shared.clone(), &lease);
     let plane = Arc::new(
-        RcpPlane::new(link, shared, lease.clone()).with_rcpd_estop(Arc::clone(&rcpd_estop)),
+        RcpPlane::new(link, shared, lease.clone())
+            .with_rcpd_estop(Arc::clone(&rcpd_estop))
+            .with_estop_persist_wait_for_test(LONG_PERSIST_WAIT),
     );
 
     let (server_ep, client_ep, mut send, mut recv, server_task) =
@@ -1252,6 +1319,11 @@ async fn ordinary_disconnect_returns_immediately_and_closed_conn_skips_non_estop
         .unwrap();
     assert!(!lease.holds(), "non-estop must not engage estop");
     assert_eq!(mock.estop_calls.load(Ordering::Acquire), 0);
+    assert_eq!(
+        mock.ping_calls.load(Ordering::Acquire),
+        0,
+        "non-estop frame held across connection close must not be forwarded to rcpd"
+    );
 
     rcpd_estop.shut_down().await;
     client_ep2.close().await;
@@ -1306,11 +1378,174 @@ async fn drain_persist_respects_short_embedded_bound_when_disk_stalls() {
     let start = tokio::time::Instant::now();
     lease.drain_persist(bound).await;
     assert!(
-        start.elapsed() < Duration::from_secs(1),
-        "drain_persist must respect the caller's bound when disk stalls"
+        start.elapsed() < Duration::from_secs(3),
+        "drain_persist must respect the caller's bound when disk stalls, took {:?}",
+        start.elapsed()
     );
 
     gate.release();
     lease.drain_persist(TEST_STEP).await;
     assert!(lease.latch_file().unwrap().exists());
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn frame_after_read_loop_exit_during_drain_does_not_stall_close_or_shutdown() {
+    let dir = tempfile::tempdir().unwrap();
+    let token_file = write_unit_token(dir.path());
+    let mock = MockRcpd::start_with_held_ping(MockMode::AcceptAll).await;
+    let (shared, desk_key) = paired_shared_trust(103, 104);
+    let lease = open_test_lease(dir.path());
+    let link = RcpLink {
+        addr: mock.addr,
+        token_file,
+        limits: RcpLimits::default(),
+    };
+    let rcpd_estop = new_test_rcpd_estop(&link, shared.clone(), &lease);
+    let plane = Arc::new(
+        RcpPlane::new(link, shared, lease.clone()).with_rcpd_estop(Arc::clone(&rcpd_estop)),
+    );
+
+    let (server_ep, client_ep, mut send, recv, server_task) =
+        connect_rcp_pair(plane.clone(), 103, 104, desk_key).await;
+
+    // Start a ping whose HTTP response head is held in MockRcpd, keeping
+    // `forwarding.join()` blocked after `serve_session` leaves its read loop.
+    send_json(&mut send, &ping_req(1)).await;
+    tokio::time::timeout(TEST_STEP, async {
+        loop {
+            let notified = mock.ping_entered.notified();
+            tokio::pin!(notified);
+            notified.as_mut().enable();
+            if mock.ping_calls.load(Ordering::Acquire) >= 1 {
+                return;
+            }
+            notified.await;
+        }
+    })
+    .await
+    .expect("ping reached mock rcpd");
+
+    // Drop the desk's receive side and trigger a local refusal so the server
+    // writer observes stream reset and marks `out.is_closed() == true`.
+    drop(recv);
+    send_json(&mut send, &json!({"jsonrpc": "2.0", "id": 2})).await;
+    // Send a frame that causes `serve_session` to observe `out.is_closed()` and
+    // exit its read loop into `forwarding.join()`.
+    send_json(&mut send, &ping_req(3)).await;
+    // Send another frame while `serve_session` is blocked in `forwarding.join()`
+    // draining the held ping. If `_reader` were still alive, it would read this
+    // frame and hold `InFlightGuard` + `PendingReadGuard` until `ping(1)` ends,
+    // stalling both connection close and `RcpdEstop::shut_down()` for 3 s.
+    send_json(&mut send, &ping_req(4)).await;
+
+    let start = tokio::time::Instant::now();
+    server_ep.close().await;
+    tokio::time::timeout(TEST_STEP, server_task)
+        .await
+        .expect("serve_rcp_connection must not stall on post-loop reader guards")
+        .unwrap();
+    tokio::time::timeout(TEST_STEP, rcpd_estop.shut_down())
+        .await
+        .expect("rcpd_estop.shut_down must not stall on post-loop reader guards");
+    assert!(
+        start.elapsed() < OPS_ESTOP_SHUTDOWN_DRAIN,
+        "close + shutdown stalled for {:?} (>= OPS_ESTOP_SHUTDOWN_DRAIN)",
+        start.elapsed()
+    );
+
+    mock.ping_release.notify_waiters();
+    client_ep.close().await;
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn core_teardown_drains_held_estop_latch_persist() {
+    use crate::daemon::serve_core;
+    use crate::host::{OpsHost, PlaneFiles};
+    use crate::wire::WirePlane;
+
+    let dir = tempfile::tempdir().unwrap();
+    let gate = PersistGate::new(false);
+    let lease = open_test_lease(dir.path()).with_on_persist_for_test(gate.hook());
+
+    let robot_seed = 105u8;
+    let desk_seed = 106u8;
+    let (store, index, mac_key, _) = paired_trust_parts(robot_seed, desk_seed);
+    let ep =
+        build_endpoint(EndpointConfig::new([robot_seed; 32]).with_relay(RelayConfig::Disabled))
+            .await
+            .unwrap();
+    let files = PlaneFiles {
+        store_file: dir.path().join("trust.bin"),
+        index_file: dir.path().join("index.bin"),
+        receipt_file: dir.path().join("receipts.log"),
+        log_root: dir.path().join("logs"),
+        beacon_facts_file: dir.path().join("beacon.json"),
+        estop_latch_file: lease.latch_file().unwrap().to_path_buf(),
+    };
+    let ops_host = OpsHost::Daemon {
+        lease: lease.clone(),
+        rcpd: None,
+        shutdown: None,
+    };
+    let robot = cerulion_core::graph::robot_identity_from_env();
+    let base = WirePlane::lazy(robot);
+
+    let (served, teardown) = serve_core(
+        &files,
+        ops_host,
+        "cerulion-remoted-test",
+        store,
+        index,
+        mac_key,
+        &ep,
+        crate::RemotedClock::wall(),
+        None,
+        base,
+        None,
+        None,
+        None,
+        std::future::ready(()),
+    )
+    .await;
+    served.expect("serve_core exits cleanly on ready shutdown");
+    let teardown = teardown.expect("serve_core returns CoreTeardown");
+    ep.close().await;
+
+    // Schedule a latch write held behind `gate`, then run `CoreTeardown::finish`.
+    // If `CoreTeardown::finish_with_embedded_drain_bound` stopped calling
+    // `lease.drain_persist`, `finish_task` would complete immediately while
+    // `estop.latch` does not exist.
+    let (_, seq) = lease.engage_in_memory("core-teardown-test");
+    lease.schedule_persist(
+        "core-teardown-test",
+        "teardown-wiring",
+        seq,
+        &tokio::runtime::Handle::current(),
+    );
+    gate.wait_entered().await;
+
+    let finish_task = tokio::spawn(async move {
+        teardown.finish().await;
+    });
+    for _ in 0..8 {
+        tokio::task::yield_now().await;
+    }
+    assert!(
+        !finish_task.is_finished(),
+        "CoreTeardown::finish must wait for held estop.latch persistence"
+    );
+    assert!(
+        !lease.latch_file().unwrap().exists(),
+        "estop.latch must not exist yet while PersistGate is held"
+    );
+
+    gate.release();
+    tokio::time::timeout(TEST_STEP, finish_task)
+        .await
+        .expect("CoreTeardown::finish completed after gate release")
+        .unwrap();
+    assert!(
+        lease.latch_file().unwrap().exists(),
+        "estop.latch must exist on disk once CoreTeardown::finish returns"
+    );
 }

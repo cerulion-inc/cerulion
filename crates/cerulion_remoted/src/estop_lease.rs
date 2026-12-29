@@ -364,11 +364,15 @@ impl PersistCoalescer {
 struct PersistWorkerGuard {
     lease: EstopLease,
     started: bool,
+    owns_flag: bool,
     active_gen: Option<u64>,
 }
 
 impl Drop for PersistWorkerGuard {
     fn drop(&mut self) {
+        if !self.owns_flag {
+            return;
+        }
         let (spawn_fallback, completed) = {
             let mut state = self
                 .lease
@@ -376,10 +380,11 @@ impl Drop for PersistWorkerGuard {
                 .state
                 .lock()
                 .unwrap_or_else(PoisonError::into_inner);
+            self.owns_flag = false;
             if !self.started && state.pending.is_some() {
                 // `spawn_blocking` dropped the closure without running it.
-                // Keep `worker_running = true` while handing off to a fallback
-                // OS thread so the pending write still runs.
+                // Keep `worker_running = true` while handing off ownership to a
+                // fallback OS thread so the pending write still runs.
                 (true, state.completed_gen)
             } else {
                 if let Some(failed_gen) = self.active_gen.take() {
@@ -399,7 +404,7 @@ impl Drop for PersistWorkerGuard {
             self.lease
                 .persister
                 .progress
-                .send_modify(|v| *v = completed);
+                .send_modify(|v| *v = (*v).max(completed));
         }
     }
 }
@@ -412,6 +417,7 @@ fn spawn_fallback_persist_thread(lease: EstopLease) {
             let mut guard = PersistWorkerGuard {
                 lease: fallback_lease,
                 started: true,
+                owns_flag: true,
                 active_gen: None,
             };
             run_persist_worker(&mut guard);
@@ -433,29 +439,37 @@ fn spawn_fallback_persist_thread(lease: EstopLease) {
             state.worker_running = false;
             state.completed_gen
         };
-        lease.persister.progress.send_modify(|v| *v = completed);
+        lease
+            .persister
+            .progress
+            .send_modify(|v| *v = (*v).max(completed));
     }
 }
 
 fn run_persist_worker(guard: &mut PersistWorkerGuard) {
     let lease = &guard.lease;
     loop {
-        let next = {
+        let (next, exit_completed) = {
             let mut state = lease
                 .persister
                 .state
                 .lock()
                 .unwrap_or_else(PoisonError::into_inner);
             match state.pending.take() {
-                Some(item) => Some(item),
+                Some(item) => (Some(item), 0),
                 None => {
                     state.worker_running = false;
-                    None
+                    guard.owns_flag = false;
+                    (None, state.completed_gen)
                 }
             }
         };
         let Some((target_gen, actor, reason)) = next else {
             guard.active_gen = None;
+            lease
+                .persister
+                .progress
+                .send_modify(|v| *v = (*v).max(exit_completed));
             return;
         };
         guard.active_gen = Some(target_gen);
@@ -1265,6 +1279,7 @@ impl EstopLease {
         let mut guard = PersistWorkerGuard {
             lease: self.clone(),
             started: false,
+            owns_flag: true,
             active_gen: None,
         };
         runtime.spawn_blocking(move || {

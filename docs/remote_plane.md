@@ -406,8 +406,8 @@ persisted, it also stays engaged across a crash, a stop or restart of
 `cerulion-netd` (which stops `cerulion-remoted` too) or a restart of the
 machine; if writing `estop.latch` fails, the in-memory e-stop stays engaged
 while `cerulion-remoted` runs and RCP fallback replies warn that the stop may
-not survive a restart. After a crash, `cerulion-netd` starts `cerulion-remoted` again, after
-a wait of at least 5 s, only while this machine still serves. A
+not survive a restart. After a crash, `cerulion-netd` starts `cerulion-remoted`
+again, after a wait of at least 5 s, only while this machine still serves. A
 drop **longer** than the lease TTL lapses the lease. The lapse frees the lease
 and sends no stop, so the robot keeps doing what its last command told it.
 An actuator node's command timeout helps only once commands stop arriving. A
