@@ -11,10 +11,11 @@ import ipaddress
 import json
 import math
 import ssl
+import threading
 import time
 import types
 from collections.abc import Iterator
-from dataclasses import dataclass
+from dataclasses import dataclass, field
 from typing import Any, TypedDict
 from urllib.parse import urlsplit
 
@@ -141,6 +142,21 @@ class _Endpoint:
 class _Lease:
     lease_id: str
     fencing_token: str
+
+
+@dataclass(eq=False)
+class _Session:
+    """One MCP session. It is ready once the handshake sets ``initialize_result``."""
+
+    protocol_version: str
+    session_id: str | None = None
+    initialize_result: dict[str, Any] | None = None
+    last_event_id: str | None = None
+    subscriptions: set[str] = field(default_factory=set)
+
+    @property
+    def ready(self) -> bool:
+        return self.initialize_result is not None
 
 
 def _validate_header_value(name: str, value: str) -> str:
@@ -487,13 +503,11 @@ class RcpClient:
                 raise ValueError("lease_id and fencing_token must both be provided together")
             self.set_lease(lease_id, fencing_token)
 
-        self._session_id: str | None = None
-        self._last_event_id: str | None = None
-        self._negotiated_protocol_version: str = self._protocol_version
-        self._initialize_result: dict[str, Any] | None = None
-        self._connected = False
+        # Guards the fields below. Never held during network I/O, so no other
+        # call can hold up an estop.
+        self._lock = threading.Lock()
+        self._session: _Session | None = None
         self._next_id = 0
-        self._subscriptions: set[str] = set()
         self._lost_subscriptions: set[str] = set()
 
     @property
@@ -502,24 +516,28 @@ class RcpClient:
 
     @property
     def session_id(self) -> str | None:
-        return self._session_id
+        session = self._session
+        return session.session_id if session is not None else None
 
     @property
     def protocol_version(self) -> str:
-        return self._negotiated_protocol_version
+        session = self._session
+        return session.protocol_version if session is not None else self._protocol_version
 
     @property
     def server_info(self) -> dict[str, Any] | None:
-        if self._initialize_result is None:
+        session = self._session
+        if session is None or session.initialize_result is None:
             return None
-        info = self._initialize_result.get("serverInfo")
+        info = session.initialize_result.get("serverInfo")
         return info if isinstance(info, dict) else None
 
     @property
     def capabilities(self) -> dict[str, Any] | None:
-        if self._initialize_result is None:
+        session = self._session
+        if session is None or session.initialize_result is None:
             return None
-        caps = self._initialize_result.get("capabilities")
+        caps = session.initialize_result.get("capabilities")
         return caps if isinstance(caps, dict) else None
 
     @property
@@ -532,7 +550,8 @@ class RcpClient:
 
     @property
     def connected(self) -> bool:
-        return self._connected
+        session = self._session
+        return session is not None and session.ready
 
     def _require_secure_transport(self, credential_kind: str) -> None:
         if (
@@ -545,13 +564,17 @@ class RcpClient:
                 f"{self._endpoint.host!r}; use https:// or pass allow_insecure_http=True"
             )
 
-    def _reset_session(self) -> None:
-        self._session_id = None
-        self._last_event_id = None
-        self._initialize_result = None
-        self._connected = False
-        self._negotiated_protocol_version = self._protocol_version
-        self._subscriptions = set()
+    def _adopt_session(self, session: _Session) -> None:
+        """Make ``session`` current unless another thread already has a ready one."""
+        with self._lock:
+            if self._session is None or not self._session.ready:
+                self._session = session
+
+    def _expire_session(self, session: _Session) -> None:
+        """Drop ``session``, but not a newer one that has already replaced it."""
+        with self._lock:
+            if self._session is session:
+                self._session = None
 
     def set_lease(self, lease_id: str, fencing_token: int | str) -> None:
         """Attach a control lease and fencing token to subsequent requests."""
@@ -568,12 +591,14 @@ class RcpClient:
 
     def connect(self) -> dict[str, Any]:
         """Perform MCP ``initialize`` and ``notifications/initialized`` handshake."""
-        if self._connected and self._initialize_result is not None:
-            return self._initialize_result
-        return self._handshake()
+        session = self._ensure_connected()
+        assert session.initialize_result is not None
+        return session.initialize_result
 
-    def _handshake(self, *, attach_lease: bool = True) -> dict[str, Any]:
+    def _handshake(self, *, attach_lease: bool = True) -> _Session:
+        session = _Session(self._protocol_version)
         result = self._rpc_request(
+            session,
             "initialize",
             {
                 "protocolVersion": self._protocol_version,
@@ -587,21 +612,23 @@ class RcpClient:
             raise RcpTransportError("initialize returned a non-object result", payload=result)
         negotiated = result.get("protocolVersion")
         if isinstance(negotiated, str) and negotiated.strip():
-            self._negotiated_protocol_version = negotiated
-        self._rpc_notify("notifications/initialized", attach_lease=attach_lease)
-        self._initialize_result = result
-        self._connected = True
-        return result
+            session.protocol_version = negotiated
+        # Adopted before it is ready so close() can end a half-opened session.
+        self._adopt_session(session)
+        self._rpc_notify(session, "notifications/initialized", attach_lease=attach_lease)
+        session.initialize_result = result
+        self._adopt_session(session)
+        return session
 
     def close(self) -> None:
         """Terminate the active MCP session with HTTP DELETE, if one was assigned."""
-        self._lost_subscriptions = set()
-        session_id = self._session_id
-        if session_id is None:
-            self._reset_session()
+        with self._lock:
+            session = self._session
+            self._session = None
+            self._lost_subscriptions = set()
+        if session is None or session.session_id is None:
             return
-        headers = self._base_headers(session_id_override=session_id)
-        self._reset_session()
+        headers = self._base_headers(session)
         conn = self._open_connection()
         try:
             conn.request("DELETE", self._endpoint.target, headers=headers)
@@ -667,13 +694,13 @@ class RcpClient:
 
     def list_resources(self) -> list[dict[str, Any]]:
         """Return all resources advertised by the server, following cursors."""
-        self._ensure_connected()
+        session = self._ensure_connected()
         resources: list[dict[str, Any]] = []
         cursor: str | None = None
         seen_cursors: set[str] = set()
         while True:
             params: dict[str, Any] | None = {"cursor": cursor} if cursor is not None else None
-            result = self._rpc_request("resources/list", params)
+            result = self._rpc_request(session, "resources/list", params)
             if not isinstance(result, dict):
                 raise RcpTransportError(
                     "resources/list returned a non-object result", payload=result
@@ -697,13 +724,13 @@ class RcpClient:
 
     def list_tools(self) -> list[dict[str, Any]]:
         """Return all tools advertised by the server (following pagination cursors)."""
-        self._ensure_connected()
+        session = self._ensure_connected()
         tools: list[dict[str, Any]] = []
         cursor: str | None = None
         seen_cursors: set[str] = set()
         while True:
             params: dict[str, Any] | None = {"cursor": cursor} if cursor is not None else None
-            result = self._rpc_request("tools/list", params)
+            result = self._rpc_request(session, "tools/list", params)
             if not isinstance(result, dict):
                 raise RcpTransportError("tools/list returned a non-object result", payload=result)
             page = result.get("tools")
@@ -721,8 +748,8 @@ class RcpClient:
 
     def ping(self) -> dict[str, Any]:
         """Send the MCP ``ping`` request."""
-        self._ensure_connected()
-        result = self._rpc_request("ping")
+        session = self._ensure_connected()
+        result = self._rpc_request(session, "ping")
         if not isinstance(result, dict):
             raise RcpTransportError("ping returned a non-object result", payload=result)
         return result
@@ -731,19 +758,21 @@ class RcpClient:
         """Subscribe to updates for a resource URI."""
         if not isinstance(uri, str) or not uri.strip():
             raise ValueError("resource URI must be a non-empty string")
-        self._ensure_connected()
-        self._rpc_request("resources/subscribe", {"uri": uri})
-        self._subscriptions.add(uri)
-        self._lost_subscriptions.discard(uri)
+        session = self._ensure_connected()
+        self._rpc_request(session, "resources/subscribe", {"uri": uri})
+        with self._lock:
+            session.subscriptions.add(uri)
+            self._lost_subscriptions.discard(uri)
 
     def unsubscribe_resource(self, uri: str) -> None:
         """Unsubscribe from updates for a resource URI."""
         if not isinstance(uri, str) or not uri.strip():
             raise ValueError("resource URI must be a non-empty string")
-        self._ensure_connected()
-        self._rpc_request("resources/unsubscribe", {"uri": uri})
-        self._subscriptions.discard(uri)
-        self._lost_subscriptions.discard(uri)
+        session = self._ensure_connected()
+        self._rpc_request(session, "resources/unsubscribe", {"uri": uri})
+        with self._lock:
+            session.subscriptions.discard(uri)
+            self._lost_subscriptions.discard(uri)
 
     def subscribe_graph(self) -> None:
         """Subscribe to updates for ``robot://graph``."""
@@ -787,18 +816,17 @@ class RcpClient:
             self._raise_lost_subscriptions()
             if max_events == 0 or timeout == 0:
                 return
-            self._ensure_connected()
+            session = self._ensure_connected()
             max_socket_timeout = 86_400.0
             deadline = time.monotonic() + float(timeout) if timeout is not None else None
             conn = self._open_connection()
             response: http.client.HTTPResponse | None = None
-            sent_session = self._session_id is not None
             reading_stream = False
             try:
-                headers = self._base_headers()
+                headers = self._base_headers(session)
                 headers["Accept"] = "text/event-stream"
-                if self._last_event_id is not None:
-                    headers["Last-Event-ID"] = self._last_event_id
+                if session.last_event_id is not None:
+                    headers["Last-Event-ID"] = session.last_event_id
                 if timeout is not None:
                     conn.timeout = min(self._timeout, float(timeout), max_socket_timeout)
                 conn.request("GET", self._endpoint.target, headers=headers)
@@ -806,9 +834,7 @@ class RcpClient:
                 response = conn.getresponse()
                 if response.status < 200 or response.status >= 300:
                     body = response.read()
-                    if response.status == 404 and sent_session:
-                        self._reset_session()
-                    raise _http_error(response.status, response.reason, body)
+                    raise self._response_error(response, body, session)
                 if _media_type(response.getheader("Content-Type")) != "text/event-stream":
                     body = response.read()
                     raise RcpTransportError(
@@ -817,7 +843,7 @@ class RcpClient:
                         payload=body.decode("utf-8", errors="replace"),
                     )
                 reading_stream = True
-                parser = _SseNotificationParser(last_event_id=self._last_event_id)
+                parser = _SseNotificationParser(last_event_id=session.last_event_id)
                 count = 0
                 while max_events is None or count < max_events:
                     if deadline is not None:
@@ -836,10 +862,10 @@ class RcpClient:
                     if not raw_line:
                         break
                     event = parser.feed(raw_line)
-                    self._last_event_id = parser.last_event_id
+                    session.last_event_id = parser.last_event_id
                     if isinstance(event, tuple):
                         try:
-                            self._rpc_reply(event[1], {}, deadline=deadline)
+                            self._rpc_reply(session, event[1], {}, deadline=deadline)
                         except TimeoutError:
                             if deadline is not None:
                                 break
@@ -873,8 +899,8 @@ class RcpClient:
         if name == _ESTOP_TOOL:
             result = self._request_estop(params)
         else:
-            self._ensure_connected()
-            result = self._rpc_request("tools/call", params)
+            session = self._ensure_connected()
+            result = self._rpc_request(session, "tools/call", params)
         if not isinstance(result, dict):
             raise RcpTransportError("tools/call returned a non-object result", payload=result)
         if result.get("isError"):
@@ -907,33 +933,44 @@ class RcpClient:
         handshake omits the lease too, so a bad lease cannot block the stop.
         Lost subscriptions are left for the next listener to report.
         """
-        subscriptions = self._subscriptions
+        failed = self._session
         try:
-            return self._request_estop_once(params)
+            return self._request_estop_once(failed, params)
         except RcpTransportError as exc:
             if not exc._session_expired:
                 raise
-        self._lost_subscriptions |= subscriptions
-        return self._request_estop_once(params)
+        with self._lock:
+            current = self._session
+            if failed is not None:
+                kept = current.subscriptions if current is not None else set()
+                self._lost_subscriptions |= failed.subscriptions - kept
+                failed.subscriptions = set()
+        return self._request_estop_once(current, params)
 
-    def _request_estop_once(self, params: dict[str, Any]) -> Any:
-        if not self._connected:
-            self._handshake(attach_lease=False)
-        return self._rpc_request("tools/call", params, attach_lease=False)
+    def _request_estop_once(self, session: _Session | None, params: dict[str, Any]) -> Any:
+        if session is None or not session.ready:
+            session = self._handshake(attach_lease=False)
+        return self._rpc_request(session, "tools/call", params, attach_lease=False)
 
     def _raise_lost_subscriptions(self) -> None:
-        if not self._lost_subscriptions:
+        with self._lock:
+            uris = self._lost_subscriptions
+            self._lost_subscriptions = set()
+        if not uris:
             return
-        lost = ", ".join(sorted(self._lost_subscriptions))
-        self._lost_subscriptions = set()
+        lost = ", ".join(sorted(uris))
         raise RcpTransportError(
             "the RCP session was replaced while sending estop and its subscriptions "
             f"were lost; subscribe again to: {lost}"
         )
 
-    def _ensure_connected(self) -> None:
-        if not self._connected:
-            self.connect()
+    def _ensure_connected(self) -> _Session:
+        session = self._session
+        if session is not None and session.ready:
+            return session
+        opened = self._handshake()
+        session = self._session
+        return session if session is not None and session.ready else opened
 
     def _open_connection(self) -> http.client.HTTPConnection:
         if self._endpoint.scheme == "https":
@@ -951,40 +988,41 @@ class RcpClient:
 
     def _base_headers(
         self,
+        session: _Session,
         *,
-        session_id_override: str | None = None,
         attach_lease: bool = True,
     ) -> dict[str, str]:
         headers = {
             "Accept": "application/json, text/event-stream",
-            PROTOCOL_VERSION_HEADER: self._negotiated_protocol_version,
+            PROTOCOL_VERSION_HEADER: session.protocol_version,
         }
         if self._token is not None:
             headers["Authorization"] = f"Bearer {self._token}"
-        sid = session_id_override if session_id_override is not None else self._session_id
-        if sid is not None:
-            headers[SESSION_ID_HEADER] = sid
+        if session.session_id is not None:
+            headers[SESSION_ID_HEADER] = session.session_id
         if attach_lease and self._lease is not None:
             headers[LEASE_ID_HEADER] = self._lease.lease_id
             headers[FENCING_TOKEN_HEADER] = self._lease.fencing_token
         return headers
 
     def _next_request_id(self) -> int:
-        self._next_id += 1
-        return self._next_id
+        with self._lock:
+            self._next_id += 1
+            return self._next_id
 
     def _response_error(
-        self, resp: http.client.HTTPResponse, body: bytes, sent_session: bool
+        self, resp: http.client.HTTPResponse, body: bytes, session: _Session
     ) -> RcpError:
         error = _http_error(resp.status, resp.reason, body)
-        if resp.status == 404 and sent_session:
-            self._reset_session()
+        if resp.status == 404 and session.session_id is not None:
+            self._expire_session(session)
             if isinstance(error, RcpTransportError):
                 error._session_expired = True
         return error
 
     def _rpc_request(
         self,
+        session: _Session,
         method: str,
         params: dict[str, Any] | None = None,
         *,
@@ -996,21 +1034,18 @@ class RcpClient:
         if params is not None:
             payload["params"] = params
         encoded = json.dumps(payload).encode("utf-8")
-        headers = self._base_headers(attach_lease=attach_lease)
+        headers = self._base_headers(session, attach_lease=attach_lease)
         headers["Content-Type"] = "application/json"
 
         conn = self._open_connection()
-        sent_session = SESSION_ID_HEADER in headers
         try:
             conn.request("POST", self._endpoint.target, body=encoded, headers=headers)
             resp = conn.getresponse()
-            if capture_session:
-                sid = resp.getheader(SESSION_ID_HEADER)
-                if sid:
-                    self._session_id = sid
             if resp.status < 200 or resp.status >= 300:
                 body = resp.read()
-                raise self._response_error(resp, body, sent_session)
+                raise self._response_error(resp, body, session)
+            if capture_session:
+                session.session_id = resp.getheader(SESSION_ID_HEADER) or None
             media = _media_type(resp.getheader("Content-Type"))
             if media == "text/event-stream":
                 message = _read_sse_response(resp, req_id)
@@ -1045,17 +1080,17 @@ class RcpClient:
 
     def _rpc_reply(
         self,
+        session: _Session,
         req_id: Any,
         result: dict[str, Any],
         *,
         deadline: float | None = None,
     ) -> None:
         encoded = json.dumps({"jsonrpc": "2.0", "id": req_id, "result": result}).encode("utf-8")
-        headers = self._base_headers()
+        headers = self._base_headers(session)
         headers["Content-Type"] = "application/json"
         max_socket_timeout = 86_400.0
         conn = self._open_connection()
-        sent_session = SESSION_ID_HEADER in headers
         try:
             if deadline is not None:
                 remaining = deadline - time.monotonic()
@@ -1080,9 +1115,7 @@ class RcpClient:
                     active_sock.settimeout(min(self._timeout, remaining, max_socket_timeout))
             body = resp.read()
             if resp.status < 200 or resp.status >= 300:
-                if resp.status == 404 and sent_session:
-                    self._reset_session()
-                raise _http_error(resp.status, resp.reason, body)
+                raise self._response_error(resp, body, session)
         except RcpError:
             raise
         except TimeoutError:
@@ -1096,6 +1129,7 @@ class RcpClient:
 
     def _rpc_notify(
         self,
+        session: _Session,
         method: str,
         params: dict[str, Any] | None = None,
         *,
@@ -1105,17 +1139,16 @@ class RcpClient:
         if params is not None:
             payload["params"] = params
         encoded = json.dumps(payload).encode("utf-8")
-        headers = self._base_headers(attach_lease=attach_lease)
+        headers = self._base_headers(session, attach_lease=attach_lease)
         headers["Content-Type"] = "application/json"
 
         conn = self._open_connection()
-        sent_session = SESSION_ID_HEADER in headers
         try:
             conn.request("POST", self._endpoint.target, body=encoded, headers=headers)
             resp = conn.getresponse()
             body = resp.read()
             if resp.status < 200 or resp.status >= 300:
-                raise self._response_error(resp, body, sent_session)
+                raise self._response_error(resp, body, session)
         except RcpError:
             raise
         except (OSError, http.client.HTTPException) as exc:
@@ -1124,8 +1157,8 @@ class RcpClient:
             conn.close()
 
     def _read_text_resource(self, uri: str) -> str:
-        self._ensure_connected()
-        result = self._rpc_request("resources/read", {"uri": uri})
+        session = self._ensure_connected()
+        result = self._rpc_request(session, "resources/read", {"uri": uri})
         if not isinstance(result, dict):
             raise RcpTransportError(
                 f"resources/read for {uri} returned a non-object result", payload=result

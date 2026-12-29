@@ -40,6 +40,7 @@ class FakeRcpd:
     ``faults`` maps an operation (a tool name or JSON-RPC method) to answers served
     in order, one per request: an HTTP status, ``"drop"``, ``"hang"`` or
     ``"rpc_error"``. An operation with no faults left is handled normally.
+    ``on_arrival`` runs in the request's own thread before the request is handled.
     """
 
     def __init__(self) -> None:
@@ -51,6 +52,8 @@ class FakeRcpd:
         self.graph_frames: list[tuple[str, dict[str, Any]]] = []
         self.seen: list[tuple[str, dict[str, str]]] = []
         self.faults: dict[str, list[int | str]] = {}
+        self.on_arrival: Callable[[str], None] = lambda operation: None
+        self.ping_listeners = False
         self.release = threading.Event()
         self._server = ThreadingHTTPServer(("127.0.0.1", 0), self._handler())
         self._thread = threading.Thread(
@@ -119,6 +122,7 @@ class FakeRcpd:
                 """Send one update per URI this session subscribed to, then end the stream."""
                 headers = {key.lower(): value for key, value in self.headers.items()}
                 rcpd.seen.append(("listen", headers))
+                rcpd.on_arrival("listen")
                 session = headers.get(SESSION_ID_HEADER.lower(), "")
                 if session not in rcpd.sessions:
                     self.reply(404, b"Not Found: Session not found")
@@ -133,6 +137,9 @@ class FakeRcpd:
                         "params": {"uri": uri},
                     }
                     self.wfile.write(f"data: {json.dumps(update)}\n\n".encode())
+                if rcpd.ping_listeners:
+                    ping = {"jsonrpc": "2.0", "id": "ping-1", "method": "ping"}
+                    self.wfile.write(f"data: {json.dumps(ping)}\n\n".encode())
 
             def do_DELETE(self) -> None:
                 rcpd.sessions.discard(self.headers.get(SESSION_ID_HEADER, ""))
@@ -140,13 +147,17 @@ class FakeRcpd:
 
             def do_POST(self) -> None:
                 request = json.loads(self.rfile.read(int(self.headers["Content-Length"])))
-                method = request["method"]
+                method = request.get("method", "ping reply")
                 params = request.get("params", {})
                 operation = params["name"] if method == "tools/call" else method
                 headers = {key.lower(): value for key, value in self.headers.items()}
                 rcpd.seen.append((operation, headers))
+                rcpd.on_arrival(operation)
 
                 presented = headers.get(SESSION_ID_HEADER.lower())
+                if presented is None and rcpd.issue_sessions and method != "initialize":
+                    self.reply(400, b"Bad Request: Session ID is required")
+                    return
                 if presented is not None and presented not in rcpd.sessions:
                     self.reply(404, b"Not Found: Session not found")
                     return

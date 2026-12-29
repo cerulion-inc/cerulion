@@ -871,7 +871,9 @@ with RcpClient(
   exception is `estop`: the client opens a new session and resends it once, and
   an error from that second attempt is raised. No other call is resent, and
   other `estop` failures (timeouts, connection errors, other HTTP statuses) are
-  raised without a resend. `close()`
+  raised without a resend. Threads can share one client: a `404` clears only
+  the session its request was sent on, never one another thread has opened
+  since, and `estop` does not wait for other calls. `close()`
   sends `HTTP DELETE` with `Mcp-Session-Id` to terminate the session.
 - `set_lease(lease_id, fencing_token)` and `clear_lease()` update or remove the
   `x-cerulion-lease-id` and `x-cerulion-fencing-token` request headers.
