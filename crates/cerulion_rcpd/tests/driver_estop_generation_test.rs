@@ -46,10 +46,13 @@ enum ClearReply {
     WrongGeneration(u64),
 }
 
+type ClearPark = (tokio::sync::oneshot::Sender<()>, mpsc::Receiver<()>);
+
 struct StandInDriver {
     stop: Arc<AtomicBool>,
     frames: Arc<Mutex<Vec<Value>>>,
     clear_replies: Arc<Mutex<VecDeque<ClearReply>>>,
+    clear_park: Arc<Mutex<Option<ClearPark>>>,
     obs_tx: mpsc::Sender<(u64, bool)>,
     thread: Option<JoinHandle<()>>,
 }
@@ -64,11 +67,13 @@ impl StandInDriver {
         let stop = Arc::new(AtomicBool::new(false));
         let frames = Arc::new(Mutex::new(Vec::new()));
         let clear_replies = Arc::new(Mutex::new(VecDeque::new()));
+        let clear_park: Arc<Mutex<Option<ClearPark>>> = Arc::new(Mutex::new(None));
         let (obs_tx, obs_rx) = mpsc::channel::<(u64, bool)>();
-        let (stop_c, frames_c, replies_c) = (
+        let (stop_c, frames_c, replies_c, park_c) = (
             Arc::clone(&stop),
             Arc::clone(&frames),
             Arc::clone(&clear_replies),
+            Arc::clone(&clear_park),
         );
         let (ready_tx, ready_rx) = mpsc::channel();
         let thread = std::thread::spawn(move || {
@@ -80,9 +85,24 @@ impl StandInDriver {
                 .create_publisher_simple(&observation_topic, MaxSliceLen::const_new(4096))
                 .expect("pub observations");
             let mut obs_seq = 1u64;
+            let mut parked_clear: Option<(Value, mpsc::Receiver<()>)> = None;
             ready_tx.send(()).expect("ready");
             while !stop_c.load(Ordering::Relaxed) {
                 let mut did_work = false;
+                if let Some((reply, release_rx)) = parked_clear.take() {
+                    match release_rx.try_recv() {
+                        Ok(()) => {
+                            did_work = true;
+                            let mut proxy =
+                                outcomes.loan_proxy::<RosString>().expect("loan outcome");
+                            proxy.set_data(&reply.to_string()).expect("set outcome");
+                        }
+                        Err(mpsc::TryRecvError::Empty) => {
+                            parked_clear = Some((reply, release_rx));
+                        }
+                        Err(mpsc::TryRecvError::Disconnected) => {}
+                    }
+                }
                 while let Ok((generation, latched)) = obs_rx.try_recv() {
                     did_work = true;
                     let obs = json!({
@@ -168,7 +188,17 @@ impl StandInDriver {
                                 },
                             }),
                         };
+                        let is_clear = tool == ESTOP_CLEAR_TOOL;
                         frames_c.lock().expect("lock").push(frame);
+                        if is_clear {
+                            if let Some((arrived_tx, release_rx)) =
+                                park_c.lock().expect("lock").take()
+                            {
+                                parked_clear = Some((reply, release_rx));
+                                let _ = arrived_tx.send(());
+                                return;
+                            }
+                        }
                         let mut proxy = outcomes.loan_proxy::<RosString>().expect("loan outcome");
                         proxy.set_data(&reply.to_string()).expect("set outcome");
                     })
@@ -183,9 +213,17 @@ impl StandInDriver {
             stop,
             frames,
             clear_replies,
+            clear_park,
             obs_tx,
             thread: Some(thread),
         }
+    }
+
+    fn park_next_clear(&self) -> (tokio::sync::oneshot::Receiver<()>, mpsc::Sender<()>) {
+        let (arrived_tx, arrived_rx) = tokio::sync::oneshot::channel();
+        let (release_tx, release_rx) = mpsc::channel();
+        *self.clear_park.lock().expect("lock") = Some((arrived_tx, release_rx));
+        (arrived_rx, release_tx)
     }
 
     fn push_clear_reply(&self, reply: ClearReply) {
@@ -841,4 +879,117 @@ async fn driver_already_open_tagged_clear_records_cleared_through_seq() {
     assert_eq!(reply["error"]["code"], "estop_superseded");
     assert!(!h.latch.load(Ordering::SeqCst));
     assert_eq!(h.driver.count_tool(ESTOP_TOOL), 0);
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn driver_inflight_local_clear_overtaken_by_unreadable_estop_keeps_latch_and_hold() {
+    let h = DriverHarness::start("inflight_unreadable_estop", false).await;
+
+    // Start from a clean, ordinary estop with no earlier unreadable-header hold.
+    let (err, reply) = h
+        .call_tool(ESTOP_TOOL, json!({ "reason": "initial stop" }), &[])
+        .await;
+    assert!(!err, "{reply}");
+    assert_eq!(reply["estopped"], true);
+    assert!(h.latch.load(Ordering::SeqCst));
+    h.observe_and_wait(1, true).await;
+
+    // Park a local untagged estop_clear at the stand-in driver so it is in
+    // flight through the spawned call_mcp path while withholding its reply,
+    // then admit an estop with an unreadable header before releasing the ack.
+    let (arrived_rx, release_tx) = h.driver.park_next_clear();
+    let ((clear_err, clear_reply), (estop_err, estop_reply)) = tokio::join!(
+        h.call_tool(
+            ESTOP_CLEAR_TOOL,
+            json!({ "reason": "in-flight local clear" }),
+            &[],
+        ),
+        async {
+            tokio::time::timeout(TIMEOUT, arrived_rx)
+                .await
+                .expect("timed out waiting for clear at driver")
+                .expect("driver arrived channel closed");
+            let res = h
+                .call_tool(
+                    ESTOP_TOOL,
+                    json!({ "reason": "unreadable while clear in flight" }),
+                    &[(ESTOP_GEN_HEADER, "not-a-valid-gen")],
+                )
+                .await;
+            release_tx.send(()).expect("release parked clear");
+            res
+        }
+    );
+    assert!(!estop_err, "{estop_reply}");
+    assert_eq!(estop_reply["estopped"], true);
+    assert_eq!(estop_reply["graph_acknowledged"], true);
+    assert!(
+        clear_err,
+        "overtaken in-flight clear must not report success: {clear_reply}"
+    );
+    assert_eq!(clear_reply["error"]["code"], "estop_overtaken");
+
+    // The latch must remain closed: observable refusal of hold.
+    assert!(h.latch.load(Ordering::SeqCst));
+    let (hold_err, hold_reply) = h.call_tool("hold", json!({}), &[]).await;
+    assert!(hold_err, "hold must be refused while latched: {hold_reply}");
+    assert_eq!(hold_reply["error"]["code"], "estopped");
+
+    // The unreadable-header local-clear hold must still be active: both a
+    // tagged clear and a caller-bearing clear get estop_overtaken with the
+    // held message and publish nothing to the driver.
+    h.observe_and_wait(2, true).await;
+    let clears_before = h.driver.count_tool(ESTOP_CLEAR_TOOL);
+    let held_message =
+        "an estop arrived with a repeated or malformed x-cerulion-estop-gen header; \
+         a local estop_clear over stdio or loopback without x-cerulion-estop-gen or \
+         x-cerulion-caller is required, or a restart of cerulion-rcpd";
+    for (header_name, header_val) in [
+        (ESTOP_GEN_HEADER, "0123456789abcdef:9"),
+        (CALLER_HEADER, "remoted:operator-1"),
+    ] {
+        let (err, reply) = h
+            .call_tool(
+                ESTOP_CLEAR_TOOL,
+                json!({ "reason": "remote clear while held" }),
+                &[(header_name, header_val)],
+            )
+            .await;
+        assert!(err, "held clear with {header_name} must fail: {reply}");
+        assert_eq!(reply["error"]["code"], "estop_overtaken");
+        assert_eq!(reply["error"]["message"], held_message);
+    }
+    assert_eq!(h.driver.count_tool(ESTOP_CLEAR_TOOL), clears_before);
+    assert!(h.latch.load(Ordering::SeqCst));
+
+    // A fresh local untagged estop_clear recovers both the latch and the hold.
+    let (err, reply) = h
+        .call_tool(
+            ESTOP_CLEAR_TOOL,
+            json!({ "reason": "fresh local recovery" }),
+            &[],
+        )
+        .await;
+    assert!(!err, "fresh local clear must recover: {reply}");
+    assert_eq!(reply["outcome"], "completed");
+    assert_eq!(reply["estopped"], false);
+    assert!(!h.latch.load(Ordering::SeqCst));
+
+    let (hold_err, hold_reply) = h.call_tool("hold", json!({}), &[]).await;
+    assert!(!hold_err, "hold must succeed after recovery: {hold_reply}");
+    assert_eq!(hold_reply["outcome"], "completed");
+
+    // Confirm the unreadable-header hold actually ended: a tagged clear now succeeds.
+    let (tagged_err, tagged_reply) = h
+        .call_tool(
+            ESTOP_CLEAR_TOOL,
+            json!({ "reason": "tagged clear after recovery" }),
+            &[(ESTOP_GEN_HEADER, "0123456789abcdef:10")],
+        )
+        .await;
+    assert!(
+        !tagged_err,
+        "tagged clear must succeed once hold ended: {tagged_reply}"
+    );
+    assert_eq!(tagged_reply["estopped"], false);
 }
