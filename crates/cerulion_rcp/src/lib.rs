@@ -113,13 +113,13 @@ pub enum Command {
         #[serde(skip_serializing_if = "Option::is_none")]
         stop_generation: Option<u64>,
     },
-    /// Clear the emergency-stop latch.
+    /// RCP 2 requires `stop_generation` so a stale clear cannot release a newer stop.
+    /// Only [`Command::Estop`] accepts an RCP 1 stop without a generation.
     EstopClear {
         /// Human-readable reason for clearing emergency stop.
         reason: String,
-        /// Stop generation being cleared, if supplied by the endpoint.
-        #[serde(skip_serializing_if = "Option::is_none")]
-        stop_generation: Option<u64>,
+        /// Stop generation being cleared.
+        stop_generation: u64,
     },
 }
 
@@ -182,9 +182,9 @@ struct HoldArgs {
 }
 #[derive(Deserialize)]
 #[serde(deny_unknown_fields)]
-struct ReasonArgs {
+struct ReasonArgs<G> {
     reason: String,
-    stop_generation: Option<u64>,
+    stop_generation: G,
 }
 
 impl CommandFrame {
@@ -206,14 +206,14 @@ impl CommandFrame {
                 Command::Hold { stop_generation }
             }
             "estop" => {
-                let a: ReasonArgs = serde_json::from_str(args)?;
+                let a: ReasonArgs<Option<u64>> = serde_json::from_str(args)?;
                 Command::Estop {
                     reason: a.reason,
                     stop_generation: a.stop_generation,
                 }
             }
             "estop_clear" => {
-                let a: ReasonArgs = serde_json::from_str(args)?;
+                let a: ReasonArgs<u64> = serde_json::from_str(args)?;
                 Command::EstopClear {
                     reason: a.reason,
                     stop_generation: a.stop_generation,

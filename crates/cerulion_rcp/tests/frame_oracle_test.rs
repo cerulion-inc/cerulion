@@ -104,7 +104,7 @@ fn command_frame_variants_round_trip_exact_oracle_bytes() {
     };
     let clear = Command::EstopClear {
         reason: "workspace clear".into(),
-        stop_generation: Some(8),
+        stop_generation: 8,
     };
     let cases = [
         (
@@ -126,16 +126,6 @@ fn command_frame_variants_round_trip_exact_oracle_bytes() {
         (
             r#"{"call_id":46,"tool":"estop_clear","args":{"reason":"workspace clear","stop_generation":8}}"#,
             cmd(46, clear),
-        ),
-        (
-            r#"{"call_id":47,"tool":"estop_clear","args":{"reason":"ok"}}"#,
-            cmd(
-                47,
-                Command::EstopClear {
-                    reason: "ok".into(),
-                    stop_generation: None,
-                },
-            ),
         ),
         (
             r#"{"call_id":9007199254740991,"tool":"move_joints","args":{"targets":{"j1":{"position":0.0,"speed":2.2250738585072014e-308}},"stop_generation":18446744073709551615}}"#,
@@ -308,6 +298,8 @@ fn invalid_frames_are_refused_across_all_three_parsers() {
             r#"{"call_id":1,"tool":"move_joints","args":{"stop_generation":0}}"#,
             r#"{"call_id":1,"tool":"move_joints","args":{"targets":{"j1":{"position":0.0}},"stop_generation":0}}"#,
             r#"{"call_id":1,"tool":"estop","args":{"stop_generation":1}}"#,
+            r#"{"call_id":1,"tool":"estop_clear","args":{"reason":"ok"}}"#,
+            r#"{"call_id":1,"tool":"estop_clear","args":{"reason":"ok","stop_generation":null}}"#,
             r#"{"call_id":1,"tool":"estop_clear","args":{"stop_generation":1}}"#,
             // Wrong type, negative/fractional/overflow integers, non-finite JSON, truncated, trailing.
             "[]",
