@@ -824,7 +824,13 @@ argument, an array included, returns `invalid_args` and publishes nothing.
 `estop` never refuses its arguments: a `reason` that is not a string is
 sent as an empty one. An answered command returns `operation_id`,
 `outcome`, optional `reason`, `observation_seq`, `stop` and a terminal
-`receipt`. `estop` also returns `estopped: true` (the daemon's latch is closed) and
+`receipt`. An answered driver command returns `isError: false` even when the driver
+rejects it, so callers must read `outcome` and, for `estop_clear`,
+`estopped`. An answered clear succeeded only when `outcome` is `"completed"`
+and `estopped` is false. If neither the daemon nor the driver is latched,
+`estop_clear` publishes nothing and returns `estopped: false` and
+`was_estopped: false` with no `outcome`.
+`estop` also returns `estopped: true` (the daemon's latch is closed) and
 `graph_acknowledged` (whether the driver acknowledged a latched stop of its
 generation), which the ops plane reads. `estop_clear` also returns `estopped:
 false` only when the daemon's latch was opened and `estopped: true` otherwise,
