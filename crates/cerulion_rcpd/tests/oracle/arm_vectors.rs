@@ -849,6 +849,37 @@ async fn estop_clear_refuses_without_a_fresh_synchronized_stop() {
 }
 
 #[tokio::test]
+async fn an_already_open_clear_whose_receipt_fails_fences_no_estop() {
+    // docs/rcp.md, Arm driver tools: a clear with nothing to clear is refused
+    // when its receipt cannot be written, and changes nothing.
+    use cerulion_rcpd::caller::{estop_gen_scope, EstopGeneration};
+    let mut rig = Rig::start(CARD, URDF, false, false).await;
+    rig.observe(0, false).await;
+    let generation = EstopGeneration {
+        epoch: 0x0123_4567_89ab_cdef,
+        seq: 10,
+    };
+    rig.sink.fail_next_sync_for_test();
+    let reply = estop_gen_scope(generation, rig.host.call("estop_clear", None)).await;
+    let body: Value = serde_json::from_str(&reply.content[0].as_text().unwrap().text).unwrap();
+    assert_eq!(reply.is_error, Some(true), "{body}");
+    assert_eq!(body["error"]["code"], "receipt_failed");
+
+    // The refused clear did not advance the generation, so this estop lands.
+    let (stopped, frame) = tokio::join!(
+        estop_gen_scope(generation, rig.host.call("estop", None)),
+        async {
+            let frame = rig.driver.next().await;
+            rig.driver.outcome(&frame, "completed", None, true, 1);
+            frame
+        }
+    );
+    assert_eq!(frame["tool"], "estop");
+    assert_ne!(stopped.is_error, Some(true));
+    assert!(rig.latch.load(Ordering::SeqCst));
+}
+
+#[tokio::test]
 async fn estop_clear_is_overtaken_by_a_newer_stop() {
     // docs/rcp.md, Arm driver tools: "A newer stop wins, and the latch file
     // stays on disk."

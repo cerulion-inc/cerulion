@@ -216,6 +216,18 @@ impl ToolHost {
                         "call estop to synchronize the driver's stop before clearing",
                     ));
                 }
+                // The receipt is durable before the clear advances the
+                // generation or resets the hold.
+                let receipt = self
+                    .record(ESTOP_CLEAR_TOOL, &call.digest, ReceiptOutcome::Ok)
+                    .ok_or_else(|| {
+                        refusal(
+                            "receipt_failed",
+                            "the clear was not applied: its receipt could not be written",
+                            None,
+                            Value::Null,
+                        )
+                    })?;
                 let committed = {
                     let _io = self.latch_io.lock().unwrap_or_else(PoisonError::into_inner);
                     let mut state = self
@@ -233,10 +245,9 @@ impl ToolHost {
                     return Err(refuse_overtaken());
                 }
                 reset_hold_if_answered();
-                let receipt = self.record(ESTOP_CLEAR_TOOL, &call.digest, ReceiptOutcome::Ok);
                 return Ok(receipted_read(
                     json!({"estopped":false,"was_estopped":false}),
-                    receipt.as_ref(),
+                    Some(&receipt),
                 ));
             }
             let frame = command_frame(
